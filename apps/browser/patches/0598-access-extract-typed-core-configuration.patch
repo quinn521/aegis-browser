@@ -1,0 +1,186 @@
+From 7a178979c8f7918343a952b38547d521035d13ea Mon Sep 17 00:00:00 2001
+From: Aegis verification <aegis@gcsa.local>
+Date: Sun, 29 Nov 2026 00:13:36 +0800
+Subject: [PATCH] refactor(access): extract a typed core configuration builder
+
+Track gcsagroup/aegis-browser#253.
+---
+ chrome/browser/aegis/access/BUILD.gn          |  2 +-
+ .../access/access_test_node_native_config.cc  | 28 +++++++++++----
+ .../access/access_test_node_native_config.h   | 19 ++++++++++
+ ...access_test_node_native_config_unittest.cc | 36 +++++++++++++++++++
+ 4 files changed, 78 insertions(+), 7 deletions(-)
+
+diff --git a/chrome/browser/aegis/access/BUILD.gn b/chrome/browser/aegis/access/BUILD.gn
+index d9fe68db98f60b05d326020d18384eb4e7114e57..097d093cd9d9de83a654207e253ebae10267d351 100644
+--- a/chrome/browser/aegis/access/BUILD.gn
++++ b/chrome/browser/aegis/access/BUILD.gn
+@@ -895,11 +895,11 @@ test("access_options_store_unittests") {
+ source_set("access_test_node_native_config") {
+   sources = [ "access_test_node_native_config.cc", "access_test_node_native_config.h" ]
+   public_deps = [
++    "//base",
+     "//components/aegis_access:access_inbound_preferences",
+     "//components/aegis_access:access_test_node",
+     "//components/aegis_access:aegis_access",
+   ]
+-  deps = [ "//base" ]
+ }
+ 
+ test("access_test_node_native_config_unittests") {
+diff --git a/chrome/browser/aegis/access/access_test_node_native_config.cc b/chrome/browser/aegis/access/access_test_node_native_config.cc
+index b7fe53a3c3676511f7614c7bb474e71861077e29..f6022ef49ea20fe9913f0abf403b7d5c723bb2c3 100644
+--- a/chrome/browser/aegis/access/access_test_node_native_config.cc
++++ b/chrome/browser/aegis/access/access_test_node_native_config.cc
+@@ -3,6 +3,7 @@
+ 
+ #include <utility>
+ 
++#include "base/containers/span.h"
+ #include "base/json/json_writer.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/values.h"
+@@ -89,12 +90,17 @@ std::optional<aegis_access::AccessTestNode> ValidateAccessTestNodeNative(
+   return parsed.node == node ? std::move(parsed.node) : std::nullopt;
+ }
+ 
+-std::optional<std::string> BuildAccessTestNodeCoreConfiguration(
+-    const aegis_access::AccessTestNode& node,
+-    const aegis_access::AccessInboundPreferences& preferences,
+-    aegis_access::RegisteredProxyTransport selected_transport) {
++std::optional<base::DictValue> BuildAccessCoreConfig(
++    const AccessNodeGroup& group,
++    const AccessInboundPlan& plan) {
+   using Protocol = aegis_access::AccessInboundProtocolPreference;
+   using Transport = aegis_access::RegisteredProxyTransport;
++  const auto& preferences = plan.preferences;
++  const auto selected_transport = plan.transport;
++  if (group.lanes.size() != 1) {
++    return std::nullopt;
++  }
++  const auto& node = group.lanes.front();
+   if (aegis_access::ValidateAccessInboundPreferences(preferences) !=
+           aegis_access::AccessInboundPreferenceError::kNone ||
+       (selected_transport != Transport::kHttp && selected_transport != Transport::kSocks5) ||
+@@ -162,11 +168,21 @@ std::optional<std::string> BuildAccessTestNodeCoreConfiguration(
+   auto settings = base::DictValue().Set("vnext", base::ListValue().Append(std::move(server)));
+   auto outbound = base::DictValue().Set("protocol", "vless").Set("settings", std::move(settings))
+       .Set("streamSettings", std::move(stream));
+-  auto configuration = base::DictValue().Set("log", base::DictValue().Set("loglevel", "none"))
++  return base::DictValue().Set("log", base::DictValue().Set("loglevel", "none"))
+       .Set("inbounds", base::ListValue().Append(std::move(inbound)))
+       .Set("outbounds", base::ListValue().Append(std::move(outbound)));
++}
++
++std::optional<std::string> BuildAccessTestNodeCoreConfiguration(
++    const aegis_access::AccessTestNode& node,
++    const aegis_access::AccessInboundPreferences& preferences,
++    aegis_access::RegisteredProxyTransport selected_transport) {
++  auto configuration =
++      BuildAccessCoreConfig({base::span_from_ref(node)},
++                            {preferences, selected_transport});
+   std::string serialized;
+-  if (!base::JSONWriter::Write(configuration, &serialized) || serialized.size() > 8192)
++  if (!configuration || !base::JSONWriter::Write(*configuration, &serialized) ||
++      serialized.size() > 8192)
+     return std::nullopt;
+   return serialized;
+ }
+diff --git a/chrome/browser/aegis/access/access_test_node_native_config.h b/chrome/browser/aegis/access/access_test_node_native_config.h
+index 0b3179520fc09a716e84fb1da9dc9644e715e229..ece812c5e8bab05143bf944a9a8564c63f9afc2e 100644
+--- a/chrome/browser/aegis/access/access_test_node_native_config.h
++++ b/chrome/browser/aegis/access/access_test_node_native_config.h
+@@ -5,6 +5,8 @@
+ #include <optional>
+ #include <string>
+ 
++#include "base/memory/raw_span.h"
++#include "base/values.h"
+ #include "components/aegis_access/access_inbound_preferences.h"
+ #include "components/aegis_access/access_proxy_route_adapter.h"
+ #include "components/aegis_access/access_test_node.h"
+@@ -22,6 +24,23 @@ std::optional<aegis_access::AccessTestNode> ValidateAccessTestNodeNative(
+     AccessTestNodeNativeValidation validation =
+         AccessTestNodeNativeValidation::kStored);
+ 
++struct AccessNodeGroup {
++  base::raw_span<const aegis_access::AccessTestNode> lanes;
++};
++
++struct AccessInboundPlan {
++  aegis_access::AccessInboundPreferences preferences;
++  aegis_access::RegisteredProxyTransport transport =
++      aegis_access::RegisteredProxyTransport::kInvalid;
++};
++
++// Builds a single-lane configuration from validated, typed inputs. The
++// configuration contains upstream credentials and stays on the native path.
++// Listener ownership and runtime admission belong to the caller.
++std::optional<base::DictValue> BuildAccessCoreConfig(
++    const AccessNodeGroup& group,
++    const AccessInboundPlan& inbound);
++
+ // Ephemeral secret bytes for an anonymous pipe to the exact admitted core.
+ // Callers must not persist, log or export this result. This serializer neither
+ // grants channel/runtime admission nor selects a fallback, binds or publishes.
+diff --git a/chrome/browser/aegis/access/access_test_node_native_config_unittest.cc b/chrome/browser/aegis/access/access_test_node_native_config_unittest.cc
+index 795b888f3132c570b480ed2b91269ee04454956a..f18bf886edce174872888f5df49d2cf0de36c212 100644
+--- a/chrome/browser/aegis/access/access_test_node_native_config_unittest.cc
++++ b/chrome/browser/aegis/access/access_test_node_native_config_unittest.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2026 GCSA
+ #include "chrome/browser/aegis/access/access_test_node_native_config.h"
+ 
++#include <array>
++
+ #include "base/json/json_reader.h"
+ #include "components/aegis_access/access_test_node_test_fixture.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+@@ -18,6 +20,37 @@ aegis_access::AccessTestNode Node() {
+               .node;
+ }
+ 
++TEST(AccessTestNodeNativeConfigTest, PreservesSingleRealityLaneConfigBytes) {
++  constexpr char kOutbound[] =
++      R"("outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":)"
++      R"("192.0.2.10","port":443,"users":[{"encryption":"none","flow":)"
++      R"("xtls-rprx-vision","id":"00000000-0000-4000-8000-000000000001"}]}]},)"
++      R"("streamSettings":{"network":"tcp","realitySettings":{"fingerprint":)"
++      R"("chrome","publicKey":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",)"
++      R"("serverName":"cert.example.com","shortId":"01020304","spiderX":"/test"},)"
++      R"("security":"reality"}}]})";
++  const auto http = BuildAccessTestNodeCoreConfiguration(Node(), {}, Transport::kHttp);
++  const auto socks = BuildAccessTestNodeCoreConfiguration(Node(), {}, Transport::kSocks5);
++  ASSERT_TRUE(http);
++  ASSERT_TRUE(socks);
++  EXPECT_EQ(*http,
++            std::string(R"({"inbounds":[{"listen":"127.0.0.1","port":"0",)"
++                        R"("protocol":"http","settings":{}}],"log":{"loglevel":"none"},)") +
++                kOutbound);
++  EXPECT_EQ(*socks,
++            std::string(R"({"inbounds":[{"listen":"127.0.0.1","port":"0",)"
++                        R"("protocol":"socks","settings":{"auth":"noauth","udp":false}}],)"
++                        R"("log":{"loglevel":"none"},)") +
++                kOutbound);
++}
++
++TEST(AccessTestNodeNativeConfigTest, RejectsMissingOrMultipleLanes) {
++  const AccessInboundPlan plan{{}, Transport::kHttp};
++  const std::array lanes{Node(), Node()};
++  EXPECT_FALSE(BuildAccessCoreConfig({}, plan));
++  EXPECT_FALSE(BuildAccessCoreConfig({lanes}, plan));
++}
++
+ TEST(AccessTestNodeNativeConfigTest, SocksUsesSameSocketPortZeroNoAuthAndKeepsUpstreamIndependent) {
+   auto node = Node();
+   node.port = 1080;
+@@ -159,6 +192,9 @@ TEST(AccessTestNodeNativeConfigTest, WebSocketKeepsExplicitAlpnAndWireQuery) {
+       outbound.FindStringByDottedPath("streamSettings.wsSettings.path");
+   ASSERT_TRUE(path);
+   EXPECT_EQ(*path, "/ws?token=%74est-value&opaque=%E9");
++  const auto* log = root->FindStringByDottedPath("log.loglevel");
++  ASSERT_TRUE(log);
++  EXPECT_EQ(*log, "none");
+   EXPECT_EQ(encoded->find("vless://"), std::string::npos);
+ }
+ 
