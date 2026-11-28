@@ -252,6 +252,22 @@ func TestLoopbackRejectsUnsupportedRequests(t *testing.T) {
 	}
 }
 
+func TestLoopbackTargetDNSRootDotLength(t *testing.T) {
+	label := strings.Repeat("a", 63)
+	maximum := strings.Join([]string{label, label, label, strings.Repeat("b", 61)}, ".")
+	for _, host := range []string{maximum, maximum + "."} {
+		target, ok := connectTarget(host, 443)
+		if !ok || target.host != host {
+			t.Fatalf("valid maximum-length hostname was rejected or changed: %q", host)
+		}
+	}
+	for _, host := range []string{maximum + "b", maximum + "b.", maximum + ".."} {
+		if _, ok := connectTarget(host, 443); ok {
+			t.Fatalf("invalid hostname was accepted: %q", host)
+		}
+	}
+}
+
 func TestLoopbackRetriesTransientAcceptErrors(t *testing.T) {
 	for _, cause := range []error{syscall.EMFILE, syscall.ENOBUFS, syscall.ENOMEM} {
 		transient := &net.OpError{Op: "accept", Net: "tcp4", Err: cause}

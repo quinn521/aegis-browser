@@ -265,7 +265,8 @@ func writeSOCKS5Status(output io.Writer, code byte) error {
 }
 
 func connectTarget(host string, port uint16) (loopbackTarget, bool) {
-	if port == 0 || host == "" || len(host) > 253 {
+	name := strings.TrimSuffix(host, ".")
+	if port == 0 || name == "" || len(name) > 253 {
 		return loopbackTarget{}, false
 	}
 	if address, err := netip.ParseAddr(host); err == nil {
@@ -274,7 +275,7 @@ func connectTarget(host string, port uint16) (loopbackTarget, bool) {
 		}
 		return loopbackTarget{host: address.String(), port: port}, true
 	}
-	for label := range strings.SplitSeq(strings.TrimSuffix(host, "."), ".") {
+	for label := range strings.SplitSeq(name, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return loopbackTarget{}, false
 		}
