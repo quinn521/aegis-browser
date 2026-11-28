@@ -78,21 +78,19 @@ func readLoopbackHTTP(input *bufio.Reader, output io.Writer) (loopbackRequest, b
 	// leaves any following tunnel bytes in input.
 	request, err := http.ReadRequest(httpMessageReader(header, input))
 	if err != nil || request.ProtoMajor != 1 || request.ProtoMinor > 1 {
-		if limit > maxLoopbackHeader {
-			writeLoopbackHTTPStatus(output, http.StatusBadRequest)
-		}
+		writeLoopbackHTTPStatus(output, http.StatusBadRequest)
 		return loopbackRequest{}, false
 	}
-	if request.ProtoMinor == 0 || request.Method != http.MethodConnect {
-		fields, err := readLoopbackWireFields(header)
-		if err != nil || (request.ProtoMinor == 0 && len(fields.Values("Transfer-Encoding")) != 0) {
-			writeLoopbackHTTPStatus(output, http.StatusBadRequest)
-			return loopbackRequest{}, false
-		}
-		if hosts := fields.Values("Host"); request.ProtoMinor == 1 && (len(hosts) != 1 || !validHTTPHost(hosts[0])) {
-			writeLoopbackHTTPStatus(output, http.StatusBadRequest)
-			return loopbackRequest{}, false
-		}
+	fields, err := readLoopbackWireFields(header)
+	if err != nil || (request.ProtoMinor == 0 && len(fields.Values("Transfer-Encoding")) != 0) {
+		writeLoopbackHTTPStatus(output, http.StatusBadRequest)
+		return loopbackRequest{}, false
+	}
+	// For CONNECT, ReadRequest supplies Host from the request target. Check
+	// the original field to enforce the HTTP/1.1 header requirement.
+	if hosts := fields.Values("Host"); request.ProtoMinor == 1 && (len(hosts) != 1 || !validHTTPHost(hosts[0])) {
+		writeLoopbackHTTPStatus(output, http.StatusBadRequest)
+		return loopbackRequest{}, false
 	}
 	if request.Method == http.MethodConnect {
 		target, ok := httpConnectTarget(request)

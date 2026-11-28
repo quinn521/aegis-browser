@@ -23,7 +23,6 @@ const (
 	loopbackForwardUploadIdle   = 30 * time.Second
 	loopbackForwardExchangeIdle = 2 * time.Minute
 	loopbackForwardCloseGrace   = 250 * time.Millisecond
-	loopbackForwardOriginDrain  = 2 * time.Second
 	maxForwardDiscard           = 256 << 10
 )
 
@@ -249,12 +248,10 @@ func (l *loopback) forwardHTTP(client *net.TCPConn, inbound loopbackRequest, str
 			<-uploadDone
 			uploadIdle.stop()
 			if body != nil && uploadSucceeded {
-				// Xray's writer can return while the last upload bytes are
-				// still queued. Allow the origin to finish its connection
-				// after the request's Connection: close before cancelling.
-				drain := time.AfterFunc(loopbackForwardOriginDrain, func() { l.core.closeStream(stream) })
+				// Xray can still be forwarding the queued upload. Let the
+				// origin finish its Connection: close exchange within the
+				// existing exchange idle and authorization lease bounds.
 				io.CopyN(io.Discard, origin, maxForwardDiscard)
-				drain.Stop()
 			}
 		}
 	}

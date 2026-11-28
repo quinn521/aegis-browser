@@ -174,6 +174,9 @@ func TestHTTPForwardFinishesUploadAfterEarlySuccess(t *testing.T) {
 	client := dialLoopback(t, address)
 	writeHTTPFixture(t, client, "POST http://origin.invalid:443/accepted HTTP/1.1\r\nHost: origin.invalid:443\r\nContent-Length: 131074\r\n\r\nda")
 	peer := acceptLoopbackOrigin(t, origin)
+	if err := peer.SetReadDeadline(time.Now().Add(6 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	request, err := http.ReadRequest(bufio.NewReader(peer))
 	if err != nil {
 		t.Fatal(err)
@@ -188,7 +191,8 @@ func TestHTTPForwardFinishesUploadAfterEarlySuccess(t *testing.T) {
 	}
 	rest := strings.Repeat("b", 128<<10)
 	writeHTTPFixture(t, client, rest)
-	time.Sleep(100 * time.Millisecond)
+	// Keep the origin open longer than the former fixed drain deadline.
+	time.Sleep(2200 * time.Millisecond)
 	core.streamsMu.Lock()
 	activeStreams := len(core.streams)
 	core.streamsMu.Unlock()
@@ -205,7 +209,7 @@ func TestHTTPForwardFinishesUploadAfterEarlySuccess(t *testing.T) {
 }
 
 func TestHTTPForwardBoundsOriginDrain(t *testing.T) {
-	client, peer := startTimedHTTPForward(t, 3*time.Second, 10*time.Second)
+	client, peer := startTimedHTTPForward(t, 3*time.Second, 500*time.Millisecond)
 	writeHTTPFixture(t, client, "POST http://origin.invalid/accepted HTTP/1.1\r\nHost: origin.invalid\r\nContent-Length: 4\r\n\r\ndata")
 	origin := bufio.NewReader(peer)
 	readHTTPFixtureRequest(t, origin, http.MethodPost, "origin.invalid", "/accepted", "data")

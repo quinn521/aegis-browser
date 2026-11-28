@@ -182,6 +182,9 @@ func TestLoopbackRejectsUnsupportedRequests(t *testing.T) {
 			strings.Repeat("x", maxForwardHTTPRequestHead) + "\r\n\r\n", "HTTP/1.1 431 "},
 		"HTTP too many fields": {loopbackHTTP, "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n" +
 			strings.Repeat("X-Field: x\r\n", maxLoopbackHTTPFields) + "\r\n", "HTTP/1.1 431 "},
+		"CONNECT missing Host":   {loopbackHTTP, "CONNECT example.test:443 HTTP/1.1\r\n\r\n", "HTTP/1.1 400 "},
+		"CONNECT invalid Host":   {loopbackHTTP, "CONNECT example.test:443 HTTP/1.1\r\nHost: bad host\r\n\r\n", "HTTP/1.1 400 "},
+		"CONNECT duplicate Host": {loopbackHTTP, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nHost: other.test:443\r\n\r\n", "HTTP/1.1 400 "},
 		"HTTP body": {loopbackHTTP,
 			"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1\r\n\r\nx", ""},
 		"oversized HTTP header": {loopbackHTTP, "CONNECT example.test:443 HTTP/1.1\r\nX-Large: " +
