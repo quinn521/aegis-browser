@@ -5,9 +5,12 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -31,12 +34,13 @@ const (
 // Revoking forwarding keeps the socket leased until the native owner destroys
 // the core after the Network Service registration has been retired.
 type loopback struct {
-	core     *coreInstance
-	protocol loopbackProtocol
-	socket   *net.TCPListener
-	done     chan struct{}
-	closing  chan struct{}
-	sessions sync.WaitGroup
+	core        *coreInstance
+	protocol    loopbackProtocol
+	reservation *os.File
+	socket      *net.TCPListener
+	done        chan struct{}
+	closing     chan struct{}
+	sessions    sync.WaitGroup
 
 	mu          sync.Mutex
 	state       listenerState
@@ -54,22 +58,46 @@ func (c *coreInstance) prepareLoopback(protocol loopbackProtocol, requested uint
 	if c.retired.Load() || !c.runtime.IsRunning() || c.listener != nil {
 		return statusUnavailable
 	}
-	socket, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(requested)})
+	reservation, port, err := reserveLoopbackTCP(requested)
 	if err != nil {
 		return statusCoreError
 	}
-	port := socket.Addr().(*net.TCPAddr).Port
 	if port == 0 || (protocol == loopbackSOCKS5 && port == 1080) {
-		socket.Close()
+		reservation.Close()
 		return statusCoreError
 	}
 	c.listener = &loopback{
-		core: c, protocol: protocol, socket: socket, done: make(chan struct{}),
-		closing:     make(chan struct{}),
+		core: c, protocol: protocol, reservation: reservation,
+		done: make(chan struct{}), closing: make(chan struct{}),
 		connections: make(map[*net.TCPConn]int64),
 	}
-	go c.listener.accept()
 	return port
+}
+
+// Bind without listening so the kernel cannot queue preauthorization traffic.
+func reserveLoopbackTCP(port uint16) (*os.File, int, error) {
+	// Darwin does not provide SOCK_CLOEXEC. Hold the fork lock while creating
+	// and marking the descriptor, just as net does for sockets without it.
+	syscall.ForkLock.RLock()
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM, unix.IPPROTO_TCP)
+	if err == nil {
+		unix.CloseOnExec(fd)
+	}
+	syscall.ForkLock.RUnlock()
+	if err != nil {
+		return nil, 0, err
+	}
+	address := &unix.SockaddrInet4{Port: int(port), Addr: [4]byte{127, 0, 0, 1}}
+	if err := unix.Bind(fd, address); err != nil {
+		unix.Close(fd)
+		return nil, 0, err
+	}
+	bound, err := unix.Getsockname(fd)
+	if err != nil {
+		unix.Close(fd)
+		return nil, 0, err
+	}
+	return os.NewFile(uintptr(fd), "Access loopback"), bound.(*unix.SockaddrInet4).Port, nil
 }
 
 func (c *coreInstance) activateLoopback(remaining time.Duration) int {
@@ -108,9 +136,32 @@ func (l *loopback) activate(deadline loopbackDeadline) bool {
 	if err != nil {
 		return false
 	}
+	// A failed activation can leave the reservation listening. Keep the
+	// address owned and unavailable for any further activation attempt.
+	l.state = listenerRevoked
+	fd := int(l.reservation.Fd())
+	if err := unix.Listen(fd, unix.SOMAXCONN); err != nil {
+		stop()
+		return false
+	}
+	// Set address reuse only after listen, when other sockets can no
+	// longer compete for the bound-but-inactive address.
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		stop()
+		return false
+	}
+	socket, err := net.FileListener(l.reservation)
+	if err != nil {
+		stop()
+		return false
+	}
+	l.reservation.Close()
+	l.reservation = nil
+	l.socket = socket.(*net.TCPListener)
 	l.state = listenerActive
 	l.deadline = deadline
 	l.stopExpiry = stop
+	go l.accept()
 	return true
 }
 
@@ -170,6 +221,10 @@ func nextAcceptBackoff(err error, previous time.Duration) time.Duration {
 }
 
 func (l *loopback) release() {
+	if l.reservation != nil {
+		l.reservation.Close()
+		return
+	}
 	close(l.closing)
 	l.socket.Close()
 	<-l.done
@@ -203,6 +258,11 @@ func (l *loopback) serve(conn *net.TCPConn) {
 		return
 	}
 	defer l.core.closeStream(stream)
+	// Once a stream is registered, revocation must interrupt an unfinished
+	// download with a reset. The relay restores orderly close on clean EOF.
+	if err := conn.SetLinger(0); err != nil {
+		return
+	}
 
 	l.mu.Lock()
 	allowed := l.allowedLocked()
@@ -269,7 +329,7 @@ func (l *loopback) relay(conn *net.TCPConn, input *bufio.Reader, stream int64, d
 		if len(data) == 0 || err != nil {
 			// A clean upstream EOF ends only the client download.
 			drain.start()
-			if conn.CloseWrite() == nil {
+			if conn.SetLinger(-1) == nil && conn.CloseWrite() == nil {
 				<-uploadDone
 			}
 			return

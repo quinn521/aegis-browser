@@ -68,8 +68,8 @@ func TestOwnedLoopbackThroughVLESS(t *testing.T) {
 			assertLoopbackPayload(t, serverFirstPeer, request)
 
 			assertLoopbackStatus(t, core.revokeLoopback(), statusOK)
-			assertLoopbackClosed(t, clientFirst)
-			assertLoopbackClosed(t, serverFirst)
+			assertLoopbackReset(t, clientFirstReader)
+			assertLoopbackReset(t, serverFirstReader)
 			assertLoopbackClosed(t, clientFirstPeer)
 			assertLoopbackClosed(t, serverFirstPeer)
 			assertLoopbackClosed(t, dialLoopback(t, listenerAddr))

@@ -93,14 +93,29 @@ func TestLoopbackRelaysAndKeepsRevokedPortLeased(t *testing.T) {
 			core := &coreInstance{runtime: upstream}
 			t.Cleanup(func() { core.close() })
 			port := core.prepareLoopback(protocol, 0)
-			if port <= 0 || !core.listener.socket.Addr().(*net.TCPAddr).IP.Equal(net.IPv4(127, 0, 0, 1)) {
+			if port <= 0 {
 				t.Fatalf("prepare loopback returned %d", port)
 			}
 			address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-			assertLoopbackClosed(t, dialLoopback(t, address))
+			if other, err := net.Listen("tcp4", address); err == nil {
+				other.Close()
+				t.Fatal("preparation did not reserve the address")
+			} else if !errors.Is(err, syscall.EADDRINUSE) {
+				t.Fatalf("expected the address to be reserved: %v", err)
+			}
+			var dialError net.Error
+			if early, err := net.DialTimeout("tcp4", address, 100*time.Millisecond); err == nil {
+				early.Close()
+				t.Fatal("prepared socket accepted a connection before activation")
+			} else if !errors.Is(err, syscall.ECONNREFUSED) && !(errors.As(err, &dialError) && dialError.Timeout()) {
+				t.Fatalf("unexpected connection result during preparation: %v", err)
+			}
 
 			if status := core.activateLoopback(time.Minute); status != statusOK {
 				t.Fatalf("activate returned %d", status)
+			}
+			if listenAddress := core.listener.socket.Addr().String(); listenAddress != address {
+				t.Fatalf("active listener address %s, want %s", listenAddress, address)
 			}
 			conn := dialLoopback(t, address)
 			reader := bufio.NewReader(conn)
@@ -111,7 +126,7 @@ func TestLoopbackRelaysAndKeepsRevokedPortLeased(t *testing.T) {
 				t.Fatalf("relay returned %q, %v", got, err)
 			}
 			assertLoopbackStatus(t, core.revokeLoopback(), statusOK)
-			assertLoopbackClosed(t, conn)
+			assertLoopbackReset(t, conn)
 			assertLoopbackClosed(t, dialLoopback(t, address))
 			assertLoopbackStatus(t, core.activateLoopback(time.Minute), statusUnavailable)
 			assertLoopbackStatus(t, core.prepareLoopback(protocol, 0), statusUnavailable)
@@ -154,8 +169,11 @@ func TestLoopbackExpiryAndBindFailure(t *testing.T) {
 	assertLoopbackStatus(t, core.prepareLoopback(loopbackHTTP, uint16(port)), port)
 	assertLoopbackStatus(t, core.activateLoopback(500*time.Millisecond), statusOK)
 	conn := dialLoopback(t, collision.Addr().String())
-	openLoopbackTunnel(t, loopbackHTTP, conn, bufio.NewReader(conn), loopbackTarget{host: "example.test", port: 443}, "")
-	assertLoopbackClosed(t, conn)
+	reader := bufio.NewReader(conn)
+	const partialResponse = "partial reply before expiry"
+	openLoopbackTunnel(t, loopbackHTTP, conn, reader, loopbackTarget{host: "example.test", port: 443}, partialResponse)
+	assertLoopbackPayload(t, reader, partialResponse)
+	assertLoopbackReset(t, reader)
 	assertLoopbackClosed(t, dialLoopback(t, collision.Addr().String()))
 	assertLoopbackStatus(t, core.activateLoopback(time.Minute), statusUnavailable)
 }
@@ -387,7 +405,7 @@ func assertLoopbackClosed(t *testing.T, conn net.Conn) {
 	}
 }
 
-func assertLoopbackReset(t *testing.T, conn net.Conn) {
+func assertLoopbackReset(t *testing.T, conn io.Reader) {
 	t.Helper()
 	if n, err := conn.Read(make([]byte, 1)); n != 0 || !errors.Is(err, syscall.ECONNRESET) {
 		t.Fatalf("expected loopback reset, read %d and %v", n, err)
