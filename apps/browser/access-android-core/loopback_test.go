@@ -300,6 +300,9 @@ func dialLoopback(t *testing.T, address string) net.Conn {
 
 func assertLoopbackClosed(t *testing.T, conn net.Conn) {
 	t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	if n, err := conn.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
 		t.Fatalf("expected closed listener connection, read %d and %v", n, err)
 	}
@@ -314,17 +317,29 @@ func assertLoopbackStatus(t *testing.T, got, want int) {
 
 func openLoopbackTunnel(t *testing.T, protocol loopbackProtocol, conn net.Conn, reader *bufio.Reader, target loopbackTarget, payload string) {
 	t.Helper()
+	sendLoopbackConnect(t, protocol, conn, reader, target, payload)
 	if protocol == loopbackHTTP {
-		authority := net.JoinHostPort(target.host, strconv.Itoa(int(target.port)))
-		if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n%s", authority, authority, payload); err != nil {
-			t.Fatal(err)
-		}
 		header, err := reader.ReadString('\n')
 		if err != nil || !strings.HasPrefix(header, "HTTP/1.1 200 ") {
 			t.Fatalf("HTTP tunnel response %q, %v", header, err)
 		}
 		if line, err := reader.ReadString('\n'); err != nil || line != "\r\n" {
 			t.Fatalf("HTTP tunnel response terminator %q, %v", line, err)
+		}
+		return
+	}
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(reader, reply); err != nil || string(reply) != "\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00" {
+		t.Fatalf("SOCKS5 tunnel response %x, %v", reply, err)
+	}
+}
+
+func sendLoopbackConnect(t *testing.T, protocol loopbackProtocol, conn net.Conn, reader *bufio.Reader, target loopbackTarget, payload string) {
+	t.Helper()
+	if protocol == loopbackHTTP {
+		authority := net.JoinHostPort(target.host, strconv.Itoa(int(target.port)))
+		if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n%s", authority, authority, payload); err != nil {
+			t.Fatal(err)
 		}
 		return
 	}
@@ -335,13 +350,16 @@ func openLoopbackTunnel(t *testing.T, protocol loopbackProtocol, conn net.Conn, 
 	if _, err := io.ReadFull(reader, method); err != nil || string(method) != "\x05\x00" {
 		t.Fatalf("SOCKS5 method %x, %v", method, err)
 	}
-	request := append([]byte{5, 1, 0, 3, byte(len(target.host))}, target.host...)
+	request := []byte{5, 1, 0}
+	if ip := net.ParseIP(target.host).To4(); ip != nil {
+		request = append(request, 1)
+		request = append(request, ip...)
+	} else {
+		request = append(request, 3, byte(len(target.host)))
+		request = append(request, target.host...)
+	}
 	request = binary.BigEndian.AppendUint16(request, target.port)
 	if _, err := conn.Write(append(request, payload...)); err != nil {
 		t.Fatal(err)
-	}
-	reply := make([]byte, 10)
-	if _, err := io.ReadFull(reader, reply); err != nil || string(reply) != "\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00" {
-		t.Fatalf("SOCKS5 tunnel response %x, %v", reply, err)
 	}
 }
