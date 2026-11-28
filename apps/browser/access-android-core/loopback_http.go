@@ -23,6 +23,7 @@ const (
 	loopbackForwardUploadIdle   = 30 * time.Second
 	loopbackForwardExchangeIdle = 2 * time.Minute
 	loopbackForwardCloseGrace   = 250 * time.Millisecond
+	loopbackForwardOriginDrain  = 2 * time.Second
 	maxForwardDiscard           = 256 << 10
 )
 
@@ -108,6 +109,7 @@ func (l *loopback) forwardHTTP(client *net.TCPConn, inbound loopbackRequest, str
 	request.RequestURI = ""
 	request.Close = true
 	request.Trailer = nil
+	explicitZeroLength := request.ContentLength == 0 && len(request.Header.Values("Content-Length")) != 0
 	if request.Method == http.MethodOptions && request.URL.Path == "" && request.URL.RawQuery == "" && !request.URL.ForceQuery {
 		request.URL.Path = "*"
 	}
@@ -150,11 +152,13 @@ func (l *loopback) forwardHTTP(client *net.TCPConn, inbound loopbackRequest, str
 		uploadIdle: &uploadIdle, exchangeIdle: &exchangeIdle,
 	}
 	var malformedBody atomic.Bool
+	uploadSucceeded := false
 	go func() {
 		defer close(uploadDone)
-		err := request.Write(&httpHeadWriter{destination: upstream})
+		err := request.Write(&httpHeadWriter{destination: upstream, explicitZeroLength: explicitZeroLength})
 		uploadIdle.stop()
 		if err == nil {
+			uploadSucceeded = true
 			return
 		}
 		select {
@@ -197,10 +201,11 @@ func (l *loopback) forwardHTTP(client *net.TCPConn, inbound loopbackRequest, str
 		}
 	}()
 
-	response, err := readForwardHTTPResponse(bufio.NewReaderSize(upstream, maxLoopbackHeader), request, client, localContinue)
+	origin := bufio.NewReaderSize(upstream, maxLoopbackHeader)
+	response, err := readForwardHTTPResponse(origin, request, client, localContinue)
 	close(finalHead)
 	uploadIdle.stop()
-	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+	if err != nil || response.StatusCode == http.StatusSwitchingProtocols || response.StatusCode == http.StatusProxyAuthRequired {
 		close(stopUpload)
 		client.SetReadDeadline(time.Now())
 	}
@@ -242,6 +247,15 @@ func (l *loopback) forwardHTTP(client *net.TCPConn, inbound loopbackRequest, str
 		if downlinkClosed {
 			uploadIdle.start()
 			<-uploadDone
+			uploadIdle.stop()
+			if body != nil && uploadSucceeded {
+				// Xray's writer can return while the last upload bytes are
+				// still queued. Allow the origin to finish its connection
+				// after the request's Connection: close before cancelling.
+				drain := time.AfterFunc(loopbackForwardOriginDrain, func() { l.core.closeStream(stream) })
+				io.CopyN(io.Discard, origin, maxForwardDiscard)
+				drain.Stop()
+			}
 		}
 	}
 }
@@ -387,9 +401,10 @@ func (upstream httpForwardStream) Write(p []byte) (int, error) {
 // Batch the HTTP head, then send each body fragment immediately. The
 // ByteWriter method keeps Request.Write from wrapping this in a second buffer.
 type httpHeadWriter struct {
-	destination io.Writer
-	head        bytes.Buffer
-	headSent    bool
+	destination        io.Writer
+	head               bytes.Buffer
+	headSent           bool
+	explicitZeroLength bool
 }
 
 func (writer *httpHeadWriter) Write(p []byte) (int, error) {
@@ -398,9 +413,17 @@ func (writer *httpHeadWriter) Write(p []byte) (int, error) {
 	}
 	scanStart := max(0, writer.head.Len()-3)
 	writer.head.Write(p)
-	if bytes.Contains(writer.head.Bytes()[scanStart:], []byte("\r\n\r\n")) {
-		if _, err := writer.head.WriteTo(writer.destination); err != nil {
+	if offset := bytes.Index(writer.head.Bytes()[scanStart:], []byte("\r\n\r\n")); offset >= 0 {
+		head := writer.head.Bytes()
+		boundary := scanStart + offset + 2
+		if writer.explicitZeroLength && !bytes.Contains(head[:boundary], []byte("\r\nContent-Length:")) {
+			// Request.Write omits an explicit zero on some methods.
+			head = bytes.Join([][]byte{head[:boundary], []byte("Content-Length: 0\r\n"), head[boundary:]}, nil)
+		}
+		if n, err := writer.destination.Write(head); err != nil {
 			return 0, err
+		} else if n != len(head) {
+			return 0, io.ErrShortWrite
 		}
 		writer.head = bytes.Buffer{}
 		writer.headSent = true

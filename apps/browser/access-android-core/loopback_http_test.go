@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -62,8 +63,14 @@ func TestHTTPForwardThroughVLESS(t *testing.T) {
 	if got := strings.Join(response.Header.Values("Via"), ", "); got != "1.0 origin-hop, 1.1 aegis-loopback" {
 		t.Errorf("client Via %q", got)
 	}
-	if _, err := originReader.Peek(1); err != io.EOF {
-		t.Fatalf("origin connection did not close after the first exchange: %v", err)
+	if err := peer.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := originReader.Peek(1); err != io.EOF && !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("unexpected data after the first exchange: %v", err)
+	}
+	if err := peer.Close(); err != nil {
+		t.Fatal(err)
 	}
 
 	// A different listening socket is the direct destination. Only the node
@@ -163,8 +170,10 @@ func TestHTTPForwardStreamsSuccessfulResponseDuringUpload(t *testing.T) {
 }
 
 func TestHTTPForwardFinishesUploadAfterEarlySuccess(t *testing.T) {
-	client, peer := startTimedHTTPForward(t, 3*time.Second, 3*time.Second)
-	writeHTTPFixture(t, client, "POST http://origin.invalid/accepted HTTP/1.1\r\nHost: origin.invalid\r\nContent-Length: 4\r\n\r\nda")
+	core, address, origin, _, _ := startHTTPForwardFixture(t)
+	client := dialLoopback(t, address)
+	writeHTTPFixture(t, client, "POST http://origin.invalid:443/accepted HTTP/1.1\r\nHost: origin.invalid:443\r\nContent-Length: 131074\r\n\r\nda")
+	peer := acceptLoopbackOrigin(t, origin)
 	request, err := http.ReadRequest(bufio.NewReader(peer))
 	if err != nil {
 		t.Fatal(err)
@@ -177,8 +186,62 @@ func TestHTTPForwardFinishesUploadAfterEarlySuccess(t *testing.T) {
 	if _, err := reader.Peek(1); err != io.EOF {
 		t.Fatalf("client response direction remained open: %v", err)
 	}
+	rest := strings.Repeat("b", 128<<10)
+	writeHTTPFixture(t, client, rest)
+	time.Sleep(100 * time.Millisecond)
+	core.streamsMu.Lock()
+	activeStreams := len(core.streams)
+	core.streamsMu.Unlock()
+	if activeStreams != 1 {
+		t.Fatalf("Access closed the stream before the origin drained the upload: %d active streams", activeStreams)
+	}
+	body, err := io.ReadAll(request.Body)
+	if err != nil || string(body) != rest {
+		t.Fatalf("origin received %d remaining upload bytes, %v", len(body), err)
+	}
+	if err := peer.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHTTPForwardBoundsOriginDrain(t *testing.T) {
+	client, peer := startTimedHTTPForward(t, 3*time.Second, 10*time.Second)
+	writeHTTPFixture(t, client, "POST http://origin.invalid/accepted HTTP/1.1\r\nHost: origin.invalid\r\nContent-Length: 4\r\n\r\ndata")
+	origin := bufio.NewReader(peer)
+	readHTTPFixtureRequest(t, origin, http.MethodPost, "origin.invalid", "/accepted", "data")
+	writeHTTPFixture(t, peer, "HTTP/1.1 204 No Content\r\n\r\n")
+	readBodylessHTTPFixtureResponse(t, bufio.NewReader(client), http.StatusNoContent)
+	if err := peer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	assertForwardPipeClosed(t, peer)
+}
+
+func TestHTTPForwardKeepsUploadingDuringAnErrorResponse(t *testing.T) {
+	client, peer := startTimedHTTPForward(t, 3*time.Second, 3*time.Second)
+	writeHTTPFixture(t, client, "POST http://origin.invalid/diagnosis HTTP/1.1\r\nHost: origin.invalid\r\nContent-Length: 4\r\n\r\nda")
+	request, err := http.ReadRequest(bufio.NewReader(peer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertLoopbackPayload(t, request.Body, "da")
+	writeHTTPFixture(t, peer, "HTTP/1.1 422 Unprocessable Content\r\nContent-Length: 4\r\n\r\n")
+	response := readHTTPFixtureResponse(t, bufio.NewReader(client), http.StatusUnprocessableEntity)
 	writeHTTPFixture(t, client, "ta")
 	assertLoopbackPayload(t, request.Body, "ta")
+	writeHTTPFixture(t, peer, "diag")
+	assertLoopbackPayload(t, response.Body, "diag")
+}
+
+func TestHTTPForwardPreservesExplicitZeroLength(t *testing.T) {
+	client, peer := startTimedHTTPForward(t, 3*time.Second, 3*time.Second)
+	writeHTTPFixture(t, client, "PROPFIND http://origin.invalid/dav HTTP/1.1\r\nHost: origin.invalid\r\nContent-Length: 0\r\n\r\n")
+	request := readHTTPFixtureRequest(t, bufio.NewReader(peer), "PROPFIND", "origin.invalid", "/dav", "")
+	if lengths := request.Header.Values("Content-Length"); len(lengths) != 1 || lengths[0] != "0" {
+		t.Fatalf("origin Content-Length: %v", lengths)
+	}
+	writeHTTPFixture(t, peer, "HTTP/1.1 204 No Content\r\n\r\n")
+	readBodylessHTTPFixtureResponse(t, bufio.NewReader(client), http.StatusNoContent)
 }
 
 func TestHTTPForwardKeepsDownloadingWhenUploadStopsAfterSuccess(t *testing.T) {
