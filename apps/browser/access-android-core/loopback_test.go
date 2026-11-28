@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -202,28 +203,86 @@ func TestLoopbackRetriesTransientAcceptErrors(t *testing.T) {
 	}
 }
 
-type recordedUpload struct {
-	streamRuntime
-	data string
+func TestLoopbackRelayAfterClientCloseWrite(t *testing.T) {
+	t.Run("late reply remains readable", func(t *testing.T) {
+		client, remote, _ := halfClosedLoopbackRelay(t, 2*time.Second)
+		if err := client.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("client read side closed before the response: %v", err)
+		}
+		if err := client.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		const response = "delayed reply"
+		if _, err := io.WriteString(remote, response); err != nil {
+			t.Fatal(err)
+		}
+		data := make([]byte, len(response))
+		if _, err := io.ReadFull(client, data); err != nil || string(data) != response {
+			t.Fatalf("half-closed tunnel returned %q, %v", data, err)
+		}
+	})
+
+	t.Run("silent upstream is retired", func(t *testing.T) {
+		client, _, done := halfClosedLoopbackRelay(t, 50*time.Millisecond)
+		assertLoopbackClosed(t, client)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("idle drain did not retire the relay")
+		}
+	})
 }
 
-func (r *recordedUpload) Write(_ int64, data []byte) error {
-	r.data += string(data)
-	return nil
-}
-
-func TestLoopbackCleanUploadEOFLeavesDownlinkReadable(t *testing.T) {
-	upstream := &recordedUpload{}
+func halfClosedLoopbackRelay(t *testing.T, idle time.Duration) (*net.TCPConn, net.Conn, <-chan struct{}) {
+	t.Helper()
+	socket, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	client := dialLoopback(t, socket.Addr().String()).(*net.TCPConn)
+	server, err := socket.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	upstreamConn, remote := net.Pipe()
+	t.Cleanup(func() { upstreamConn.Close(); remote.Close() })
+	if err := remote.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	upstream := &echoLoopbackRuntime{streams: map[int64]net.Conn{1: upstreamConn}}
 	core := &coreInstance{runtime: upstream, streams: map[int64]*coreStream{1: {}}}
 	deadline, err := newLoopbackDeadline(time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	listener := &loopback{core: core, state: listenerActive, deadline: deadline}
-	if !listener.upload(strings.NewReader("last bytes"), 1) || upstream.data != "last bytes" ||
-		!listener.upload(strings.NewReader(""), 1) || core.stream(1) == nil {
-		t.Fatal("clean EOF discarded the upload bytes or retired the response stream")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		listener.relay(server, bufio.NewReader(server), 1, idle)
+	}()
+	t.Cleanup(func() {
+		server.Close()
+		remote.Close()
+		<-done
+	})
+	const request = "last bytes"
+	if _, err := io.WriteString(client, request); err != nil {
+		t.Fatal(err)
 	}
+	if err := client.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, len(request))
+	if _, err := io.ReadFull(remote, data); err != nil || string(data) != request {
+		t.Fatalf("upstream received %q, %v", data, err)
+	}
+	return client, remote, done
 }
 
 func dialLoopback(t *testing.T, address string) net.Conn {

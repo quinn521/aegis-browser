@@ -13,6 +13,7 @@ import (
 const (
 	maxLoopbackConnections = 128
 	loopbackHandshakeLimit = 15 * time.Second
+	loopbackDownloadIdle   = 30 * time.Second
 	fixedSOCKS5Port        = 10806
 	minAcceptBackoff       = 5 * time.Millisecond
 	maxAcceptBackoff       = time.Second
@@ -206,16 +207,22 @@ func (l *loopback) serve(conn *net.TCPConn) {
 	if !allowed || l.protocol.reply(conn, true) != nil || conn.SetDeadline(time.Time{}) != nil {
 		return
 	}
-	l.relay(conn, input, stream)
+	l.relay(conn, input, stream, loopbackDownloadIdle)
 }
 
-func (l *loopback) relay(conn io.ReadWriteCloser, input *bufio.Reader, stream int64) {
+func (l *loopback) relay(conn io.ReadWriteCloser, input *bufio.Reader, stream int64, drainIdle time.Duration) {
+	abort := func() {
+		conn.Close()
+		l.core.closeStream(stream)
+	}
+	drain := downloadDrain{interval: drainIdle, abort: abort}
 	uploadDone := make(chan struct{})
 	go func() {
 		defer close(uploadDone)
-		if !l.upload(input, stream) {
-			conn.Close()
-			l.core.closeStream(stream)
+		if l.upload(input, stream) {
+			drain.start()
+		} else {
+			abort()
 		}
 	}()
 	for l.allowsForwarding() {
@@ -226,15 +233,16 @@ func (l *loopback) relay(conn io.ReadWriteCloser, input *bufio.Reader, stream in
 		if _, err := conn.Write(data); err != nil {
 			break
 		}
+		drain.progress()
 	}
-	conn.Close()
-	l.core.closeStream(stream)
+	abort()
 	<-uploadDone
+	drain.stop()
 }
 
 // The pinned Xray stream exposes a full close. A clean client write EOF
 // ends local upload and leaves the response readable until it completes
-// or the listener lease is revoked.
+// or the drain or listener lease expires.
 func (l *loopback) upload(input io.Reader, stream int64) bool {
 	data := make([]byte, 16*1024)
 	for l.allowsForwarding() {
@@ -247,6 +255,59 @@ func (l *loopback) upload(input io.Reader, stream int64) bool {
 		}
 	}
 	return false
+}
+
+// A client EOF can also mean the client has fully closed. Track download
+// activity after EOF so a silent upstream cannot retain a connection slot.
+type downloadDrain struct {
+	mu       sync.Mutex
+	interval time.Duration
+	abort    func()
+	deadline time.Time
+	timer    *time.Timer
+}
+
+func (d *downloadDrain) start() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.deadline = time.Now().Add(d.interval)
+	d.timer = time.AfterFunc(d.interval, d.check)
+}
+
+func (d *downloadDrain) progress() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.timer == nil {
+		return
+	}
+	if now := time.Now(); now.Before(d.deadline) {
+		d.deadline = now.Add(d.interval)
+	}
+}
+
+func (d *downloadDrain) check() {
+	d.mu.Lock()
+	if d.timer == nil {
+		d.mu.Unlock()
+		return
+	}
+	if remaining := time.Until(d.deadline); remaining > 0 {
+		d.timer.Reset(remaining)
+		d.mu.Unlock()
+		return
+	}
+	d.timer = nil
+	d.mu.Unlock()
+	d.abort()
+}
+
+func (d *downloadDrain) stop() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
+	}
 }
 
 func (l *loopback) revoke() {
