@@ -239,8 +239,8 @@ func TestHTTPForwardKeepsUploadingDuringAnErrorResponse(t *testing.T) {
 
 func TestHTTPForwardPreservesExplicitZeroLength(t *testing.T) {
 	client, peer := startTimedHTTPForward(t, 3*time.Second, 3*time.Second)
-	writeHTTPFixture(t, client, "PROPFIND http://origin.invalid/dav HTTP/1.1\r\nHost: origin.invalid\r\nContent-Length: 0\r\n\r\n")
-	request := readHTTPFixtureRequest(t, bufio.NewReader(peer), "PROPFIND", "origin.invalid", "/dav", "")
+	writeHTTPFixture(t, client, "PROPFIND http://build_cache.example/dav HTTP/1.1\r\nHost: build_cache.example\r\nContent-Length: 0\r\n\r\n")
+	request := readHTTPFixtureRequest(t, bufio.NewReader(peer), "PROPFIND", "build_cache.example", "/dav", "")
 	if lengths := request.Header.Values("Content-Length"); len(lengths) != 1 || lengths[0] != "0" {
 		t.Fatalf("origin Content-Length: %v", lengths)
 	}

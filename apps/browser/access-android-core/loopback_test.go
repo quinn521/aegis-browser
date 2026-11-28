@@ -120,7 +120,8 @@ func TestLoopbackRelaysAndKeepsRevokedPortLeased(t *testing.T) {
 			conn := dialLoopback(t, address)
 			reader := bufio.NewReader(conn)
 			const payload = "coalesced payload"
-			openLoopbackTunnel(t, protocol, conn, reader, loopbackTarget{host: "example.test", port: 443}, payload)
+			target := loopbackTarget{host: "build_cache.example", port: 443}
+			openLoopbackTunnel(t, protocol, conn, reader, target, payload)
 			got := make([]byte, len(payload))
 			if _, err := io.ReadFull(reader, got); err != nil || string(got) != payload {
 				t.Fatalf("relay returned %q, %v", got, err)
@@ -135,7 +136,7 @@ func TestLoopbackRelaysAndKeepsRevokedPortLeased(t *testing.T) {
 			dials := append([]loopbackTarget(nil), upstream.dials...)
 			active := len(upstream.streams)
 			upstream.mu.Unlock()
-			if len(dials) != 1 || dials[0] != (loopbackTarget{host: "example.test", port: 443}) || active != 0 {
+			if len(dials) != 1 || dials[0] != target || active != 0 {
 				t.Fatalf("after revocation, dials %v and %d live streams", dials, active)
 			}
 
