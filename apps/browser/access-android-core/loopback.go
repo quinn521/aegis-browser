@@ -13,7 +13,7 @@ import (
 const (
 	maxLoopbackConnections = 128
 	loopbackHandshakeLimit = 15 * time.Second
-	loopbackDownloadIdle   = 30 * time.Second
+	loopbackHalfCloseIdle  = 30 * time.Second
 	fixedSOCKS5Port        = 10806
 	minAcceptBackoff       = 5 * time.Millisecond
 	maxAcceptBackoff       = time.Second
@@ -220,48 +220,75 @@ func (l *loopback) serve(conn *net.TCPConn) {
 	if l.protocol.reply(conn, true) != nil || conn.SetDeadline(time.Time{}) != nil {
 		return
 	}
-	l.relay(conn, input, stream, loopbackDownloadIdle)
+	l.relay(conn, input, stream, loopbackHalfCloseIdle)
 }
 
-func (l *loopback) relay(conn io.ReadWriteCloser, input *bufio.Reader, stream int64, drainIdle time.Duration) {
-	abort := func() {
-		conn.Close()
-		l.core.closeStream(stream)
+func (l *loopback) relay(conn *net.TCPConn, input *bufio.Reader, stream int64, drainIdle time.Duration) {
+	var closeOnce sync.Once
+	closeTunnel := func(reset bool) {
+		closeOnce.Do(func() {
+			if reset {
+				conn.SetLinger(0)
+			}
+			conn.Close()
+			l.core.closeStream(stream)
+		})
 	}
-	drain := loopbackIdleTimer{interval: drainIdle, abort: abort}
+	drain := loopbackIdleTimer{interval: drainIdle, abort: func() { closeTunnel(true) }}
 	uploadDone := make(chan struct{})
 	go func() {
 		defer close(uploadDone)
-		if l.upload(input, stream) {
+		if l.upload(input, stream, drain.progress) {
 			drain.start()
 		} else {
-			abort()
+			closeTunnel(l.allowsForwarding())
 		}
 	}()
+	defer func() {
+		closeTunnel(false)
+		<-uploadDone
+		drain.stop()
+	}()
+
 	for l.allowsForwarding() {
 		data, err := l.core.read(stream, 16*1024)
-		if err != nil || len(data) == 0 || !l.allowsForwarding() {
-			break
+		if !l.allowsForwarding() {
+			return
 		}
-		if _, err := conn.Write(data); err != nil {
-			break
+		if err != nil && !errors.Is(err, io.EOF) {
+			closeTunnel(true)
+			return
 		}
-		drain.progress()
+		if len(data) > 0 {
+			if n, err := conn.Write(data); err != nil || n != len(data) {
+				closeTunnel(true)
+				return
+			}
+			drain.progress()
+		}
+		if len(data) == 0 || err != nil {
+			// A clean upstream EOF ends only the client download.
+			drain.start()
+			if conn.CloseWrite() == nil {
+				<-uploadDone
+			}
+			return
+		}
 	}
-	abort()
-	<-uploadDone
-	drain.stop()
 }
 
 // The pinned Xray stream exposes a full close. A clean client write EOF
 // ends local upload and leaves the response readable until it completes
 // or the drain or listener lease expires.
-func (l *loopback) upload(input io.Reader, stream int64) bool {
+func (l *loopback) upload(input io.Reader, stream int64, progress func()) bool {
 	data := make([]byte, 16*1024)
 	for l.allowsForwarding() {
 		n, err := input.Read(data)
-		if n > 0 && (!l.allowsForwarding() || l.core.write(stream, data[:n]) != nil) {
-			return false
+		if n > 0 {
+			if !l.allowsForwarding() || l.core.write(stream, data[:n]) != nil {
+				return false
+			}
+			progress()
 		}
 		if err != nil {
 			return errors.Is(err, io.EOF)
@@ -282,6 +309,9 @@ type loopbackIdleTimer struct {
 func (d *loopbackIdleTimer) start() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.timer != nil {
+		return
+	}
 	d.deadline = time.Now().Add(d.interval)
 	d.timer = time.AfterFunc(d.interval, d.check)
 }

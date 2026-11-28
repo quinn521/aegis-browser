@@ -245,7 +245,7 @@ func TestLoopbackRelayAfterClientCloseWrite(t *testing.T) {
 
 	t.Run("silent upstream is retired", func(t *testing.T) {
 		client, _, done := halfClosedLoopbackRelay(t, 50*time.Millisecond)
-		assertLoopbackClosed(t, client)
+		assertLoopbackReset(t, client)
 		select {
 		case <-done:
 		case <-time.After(3 * time.Second):
@@ -254,24 +254,84 @@ func TestLoopbackRelayAfterClientCloseWrite(t *testing.T) {
 	})
 }
 
+func TestLoopbackRelayAfterUpstreamCloseWrite(t *testing.T) {
+	t.Run("upload remains writable", func(t *testing.T) {
+		upstream, remote := loopbackTCPPair(t)
+		client, done := startLoopbackRelayFixture(t, upstream, time.Second)
+		if err := remote.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		assertLoopbackClosed(t, client)
+
+		const request = "upload after response EOF"
+		if _, err := io.WriteString(client, request); err != nil {
+			t.Fatal(err)
+		}
+		assertLoopbackPayload(t, remote, request)
+		if err := client.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("relay did not exit after both directions closed")
+		}
+	})
+
+	t.Run("idle upload is retired", func(t *testing.T) {
+		upstream, remote := loopbackTCPPair(t)
+		client, done := startLoopbackRelayFixture(t, upstream, 50*time.Millisecond)
+		if err := remote.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		assertLoopbackClosed(t, client)
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("idle upload did not retire the relay")
+		}
+	})
+}
+
+func TestLoopbackRelayResetsAfterUpstreamReadFailure(t *testing.T) {
+	upstream, remote := loopbackTCPPair(t)
+	client, _ := startLoopbackRelayFixture(t, upstream, time.Second)
+	const response = "partial response"
+	if _, err := io.WriteString(remote, response); err != nil {
+		t.Fatal(err)
+	}
+	assertLoopbackPayload(t, client, response)
+	if err := remote.SetLinger(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertLoopbackReset(t, client)
+}
+
 func halfClosedLoopbackRelay(t *testing.T, idle time.Duration) (*net.TCPConn, net.Conn, <-chan struct{}) {
 	t.Helper()
-	socket, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer socket.Close()
-	client := dialLoopback(t, socket.Addr().String()).(*net.TCPConn)
-	server, err := socket.AcceptTCP()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { server.Close() })
-	upstreamConn, remote := net.Pipe()
-	t.Cleanup(func() { upstreamConn.Close(); remote.Close() })
+	upstream, remote := net.Pipe()
+	t.Cleanup(func() { remote.Close() })
 	if err := remote.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
+	client, done := startLoopbackRelayFixture(t, upstream, idle)
+	const request = "last bytes"
+	if _, err := io.WriteString(client, request); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	assertLoopbackPayload(t, remote, request)
+	return client, remote, done
+}
+
+func startLoopbackRelayFixture(t *testing.T, upstreamConn net.Conn, idle time.Duration) (*net.TCPConn, <-chan struct{}) {
+	t.Helper()
+	client, server := loopbackTCPPair(t)
 	upstream := &echoLoopbackRuntime{streams: map[int64]net.Conn{1: upstreamConn}}
 	core := &coreInstance{runtime: upstream, streams: map[int64]*coreStream{1: {}}}
 	deadline, err := newLoopbackDeadline(time.Minute)
@@ -286,21 +346,22 @@ func halfClosedLoopbackRelay(t *testing.T, idle time.Duration) (*net.TCPConn, ne
 	}()
 	t.Cleanup(func() {
 		server.Close()
-		remote.Close()
+		core.closeStream(1)
 		<-done
 	})
-	const request = "last bytes"
-	if _, err := io.WriteString(client, request); err != nil {
+	return client, done
+}
+
+func loopbackTCPPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
+	t.Helper()
+	socket, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := client.CloseWrite(); err != nil {
-		t.Fatal(err)
-	}
-	data := make([]byte, len(request))
-	if _, err := io.ReadFull(remote, data); err != nil || string(data) != request {
-		t.Fatalf("upstream received %q, %v", data, err)
-	}
-	return client, remote, done
+	defer socket.Close()
+	client := dialLoopback(t, socket.Addr().String()).(*net.TCPConn)
+	server := acceptLoopbackOrigin(t, socket)
+	return client, server
 }
 
 func dialLoopback(t *testing.T, address string) net.Conn {
@@ -323,6 +384,13 @@ func assertLoopbackClosed(t *testing.T, conn net.Conn) {
 	}
 	if n, err := conn.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
 		t.Fatalf("expected closed listener connection, read %d and %v", n, err)
+	}
+}
+
+func assertLoopbackReset(t *testing.T, conn net.Conn) {
+	t.Helper()
+	if n, err := conn.Read(make([]byte, 1)); n != 0 || !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("expected loopback reset, read %d and %v", n, err)
 	}
 }
 
