@@ -213,17 +213,9 @@ func (l *loopback) relay(conn io.ReadWriteCloser, input *bufio.Reader, stream in
 	uploadDone := make(chan struct{})
 	go func() {
 		defer close(uploadDone)
-		defer l.core.closeStream(stream)
-		defer conn.Close()
-		data := make([]byte, 16*1024)
-		for l.allowsForwarding() {
-			n, err := input.Read(data)
-			if n > 0 && (!l.allowsForwarding() || l.core.write(stream, data[:n]) != nil) {
-				return
-			}
-			if err != nil {
-				return
-			}
+		if !l.upload(input, stream) {
+			conn.Close()
+			l.core.closeStream(stream)
 		}
 	}()
 	for l.allowsForwarding() {
@@ -238,6 +230,23 @@ func (l *loopback) relay(conn io.ReadWriteCloser, input *bufio.Reader, stream in
 	conn.Close()
 	l.core.closeStream(stream)
 	<-uploadDone
+}
+
+// The pinned Xray stream exposes a full close. A clean client write EOF
+// ends local upload and leaves the response readable until it completes
+// or the listener lease is revoked.
+func (l *loopback) upload(input io.Reader, stream int64) bool {
+	data := make([]byte, 16*1024)
+	for l.allowsForwarding() {
+		n, err := input.Read(data)
+		if n > 0 && (!l.allowsForwarding() || l.core.write(stream, data[:n]) != nil) {
+			return false
+		}
+		if err != nil {
+			return errors.Is(err, io.EOF)
+		}
+	}
+	return false
 }
 
 func (l *loopback) revoke() {

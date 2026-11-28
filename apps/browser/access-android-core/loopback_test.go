@@ -202,6 +202,30 @@ func TestLoopbackRetriesTransientAcceptErrors(t *testing.T) {
 	}
 }
 
+type recordedUpload struct {
+	streamRuntime
+	data string
+}
+
+func (r *recordedUpload) Write(_ int64, data []byte) error {
+	r.data += string(data)
+	return nil
+}
+
+func TestLoopbackCleanUploadEOFLeavesDownlinkReadable(t *testing.T) {
+	upstream := &recordedUpload{}
+	core := &coreInstance{runtime: upstream, streams: map[int64]*coreStream{1: {}}}
+	deadline, err := newLoopbackDeadline(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener := &loopback{core: core, state: listenerActive, deadline: deadline}
+	if !listener.upload(strings.NewReader("last bytes"), 1) || upstream.data != "last bytes" ||
+		!listener.upload(strings.NewReader(""), 1) || core.stream(1) == nil {
+		t.Fatal("clean EOF discarded the upload bytes or retired the response stream")
+	}
+}
+
 func dialLoopback(t *testing.T, address string) net.Conn {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp4", address, 3*time.Second)
