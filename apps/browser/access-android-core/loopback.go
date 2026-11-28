@@ -74,30 +74,35 @@ func (c *coreInstance) prepareLoopback(protocol loopbackProtocol, requested uint
 	return port
 }
 
-// Bind without listening so the kernel cannot queue preauthorization traffic.
+// Hold the address before authorization without admitting client connections.
 func reserveLoopbackTCP(port uint16) (*os.File, int, error) {
-	// Darwin does not provide SOCK_CLOEXEC. Hold the fork lock while creating
-	// and marking the descriptor, just as net does for sockets without it.
-	syscall.ForkLock.RLock()
-	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM, unix.IPPROTO_TCP)
-	if err == nil {
-		unix.CloseOnExec(fd)
-	}
-	syscall.ForkLock.RUnlock()
+	fd, err := newLoopbackSocket()
 	if err != nil {
+		return nil, 0, err
+	}
+	reservation := os.NewFile(uintptr(fd), "Access loopback")
+	ready := false
+	defer func() {
+		if !ready {
+			reservation.Close()
+		}
+	}()
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
 		return nil, 0, err
 	}
 	address := &unix.SockaddrInet4{Port: int(port), Addr: [4]byte{127, 0, 0, 1}}
 	if err := unix.Bind(fd, address); err != nil {
-		unix.Close(fd)
+		return nil, 0, err
+	}
+	if err := holdLoopbackSocket(fd); err != nil {
 		return nil, 0, err
 	}
 	bound, err := unix.Getsockname(fd)
 	if err != nil {
-		unix.Close(fd)
 		return nil, 0, err
 	}
-	return os.NewFile(uintptr(fd), "Access loopback"), bound.(*unix.SockaddrInet4).Port, nil
+	ready = true
+	return reservation, bound.(*unix.SockaddrInet4).Port, nil
 }
 
 func (c *coreInstance) activateLoopback(remaining time.Duration) int {
@@ -139,19 +144,13 @@ func (l *loopback) activate(deadline loopbackDeadline) bool {
 	// A failed activation can leave the reservation listening. Keep the
 	// address owned and unavailable for any further activation attempt.
 	l.state = listenerRevoked
-	fd := int(l.reservation.Fd())
-	if err := unix.Listen(fd, unix.SOMAXCONN); err != nil {
-		stop()
-		return false
-	}
-	// Set address reuse only after listen, when other sockets can no
-	// longer compete for the bound-but-inactive address.
-	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
-		stop()
-		return false
-	}
 	socket, err := net.FileListener(l.reservation)
 	if err != nil {
+		stop()
+		return false
+	}
+	if err := enableLoopbackSocket(int(l.reservation.Fd())); err != nil {
+		socket.Close()
 		stop()
 		return false
 	}

@@ -153,6 +153,36 @@ func TestLoopbackRelaysAndKeepsRevokedPortLeased(t *testing.T) {
 	}
 }
 
+func TestLoopbackReservesRetiredFixedPortAfterOrderlyClose(t *testing.T) {
+	first := &coreInstance{runtime: &echoLoopbackRuntime{}}
+	t.Cleanup(func() { first.close() })
+	next := &coreInstance{runtime: &echoLoopbackRuntime{}}
+	t.Cleanup(func() { next.close() })
+
+	port := first.prepareLoopback(loopbackHTTP, 0)
+	if port <= 0 {
+		t.Fatalf("prepare loopback returned %d", port)
+	}
+	assertLoopbackStatus(t, next.prepareLoopback(loopbackHTTP, uint16(port)), statusCoreError)
+	assertLoopbackStatus(t, first.activateLoopback(time.Minute), statusOK)
+
+	client := dialLoopback(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port))).(*net.TCPConn)
+	writeHTTPFixture(t, client, "OPTIONS http://origin.invalid HTTP/1.1\r\nHost: origin.invalid\r\nMax-Forwards: 0\r\n\r\n")
+	reader := bufio.NewReader(client)
+	readHTTPFixtureResponse(t, reader, 200)
+	if n, err := reader.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("expected orderly closure, read %d and %v", n, err)
+	}
+	if err := client.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	first.listener.sessions.Wait()
+	assertLoopbackStatus(t, first.revokeLoopback(), statusOK)
+	assertLoopbackStatus(t, next.prepareLoopback(loopbackHTTP, uint16(port)), statusCoreError)
+	assertLoopbackStatus(t, first.close(), statusOK)
+	assertLoopbackStatus(t, next.prepareLoopback(loopbackHTTP, uint16(port)), port)
+}
+
 func TestLoopbackExpiryAndBindFailure(t *testing.T) {
 	core := &coreInstance{runtime: &echoLoopbackRuntime{}}
 	t.Cleanup(func() { core.close() })
