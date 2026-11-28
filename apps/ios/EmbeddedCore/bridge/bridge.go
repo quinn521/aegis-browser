@@ -429,6 +429,10 @@ func (r *Runtime) IsRunning() bool {
 // Dial opens one TCP path through the running instance to host:port.
 // Returns a stream id used by Read / Write / CloseStream.
 func (r *Runtime) Dial(host string, port int) (int64, error) {
+	return r.dial(host, port, core.Dial)
+}
+
+func (r *Runtime) dial(host string, port int, dialStream func(context.Context, *core.Instance, net.Destination) (net.Conn, error)) (int64, error) {
 	host = strings.TrimSpace(host)
 	if host == "" || port <= 0 || port > 65535 {
 		return 0, errEmptyDial
@@ -441,7 +445,7 @@ func (r *Runtime) Dial(host string, port int) (int64, error) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	dest := net.TCPDestination(net.ParseAddress(host), net.Port(port))
-	conn, err := core.Dial(ctx, inst, dest)
+	conn, err := dialStream(ctx, inst, dest)
 	if err != nil {
 		cancel()
 		return 0, err

@@ -24,6 +24,10 @@ type echoLoopbackRuntime struct {
 
 func (*echoLoopbackRuntime) Start(string) error { return nil }
 func (*echoLoopbackRuntime) IsRunning() bool    { return true }
+func (r *echoLoopbackRuntime) DialHalfClose(host string, port int) (int64, error) {
+	return r.Dial(host, port)
+}
+func (*echoLoopbackRuntime) CloseWrite(int64) error { return nil }
 func (r *echoLoopbackRuntime) Dial(host string, port int) (int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -199,6 +203,39 @@ func TestLoopbackRetriesTransientAcceptErrors(t *testing.T) {
 	}
 	if got := nextAcceptBackoff(net.ErrClosed, minAcceptBackoff); got != 0 {
 		t.Errorf("retry delay after listener closure: %v", got)
+	}
+}
+
+type uploadRuntime struct {
+	streamRuntime
+	written     string
+	closedWrite int64
+}
+
+func (r *uploadRuntime) Write(_ int64, data []byte) error {
+	r.written += string(data)
+	return nil
+}
+
+func (r *uploadRuntime) CloseWrite(id int64) error {
+	r.closedWrite = id
+	return nil
+}
+
+func TestLoopbackUploadEOFLeavesDownlinkOpen(t *testing.T) {
+	const stream = 1
+	upstream := &uploadRuntime{}
+	core := &coreInstance{runtime: upstream, streams: map[int64]*coreStream{stream: {}}}
+	deadline, err := newLoopbackDeadline(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener := &loopback{core: core, state: listenerActive, deadline: deadline}
+	if !listener.upload(bufio.NewReader(strings.NewReader("last bytes")), stream) {
+		t.Fatal("clean EOF aborted the loopback tunnel")
+	}
+	if upstream.written != "last bytes" || upstream.closedWrite != stream || core.stream(stream) == nil {
+		t.Fatalf("upload wrote %q and closed write for stream %d", upstream.written, upstream.closedWrite)
 	}
 }
 

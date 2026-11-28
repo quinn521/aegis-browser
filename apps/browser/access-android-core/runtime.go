@@ -253,8 +253,10 @@ type streamRuntime interface {
 	Stop() error
 	IsRunning() bool
 	Dial(string, int) (int64, error)
+	DialHalfClose(string, int) (int64, error)
 	Read(int64, int) ([]byte, error)
 	Write(int64, []byte) error
+	CloseWrite(int64) error
 	CloseStream(int64)
 }
 
@@ -311,7 +313,14 @@ func (c *coreInstance) close() int {
 }
 
 func (c *coreInstance) dial(host string, port int) (int64, error) {
-	id, err := c.runtime.Dial(host, port)
+	return c.trackStream(c.runtime.Dial(host, port))
+}
+
+func (c *coreInstance) dialTunnel(host string, port int) (int64, error) {
+	return c.trackStream(c.runtime.DialHalfClose(host, port))
+}
+
+func (c *coreInstance) trackStream(id int64, err error) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
@@ -353,6 +362,16 @@ func (c *coreInstance) write(id int64, data []byte) error {
 	stream.writeMu.Lock()
 	defer stream.writeMu.Unlock()
 	return c.runtime.Write(id, data)
+}
+
+func (c *coreInstance) closeWrite(id int64) error {
+	stream := c.stream(id)
+	if stream == nil {
+		return errStream
+	}
+	stream.writeMu.Lock()
+	defer stream.writeMu.Unlock()
+	return c.runtime.CloseWrite(id)
 }
 
 func (c *coreInstance) closeStream(id int64) {
