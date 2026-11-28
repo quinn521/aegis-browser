@@ -190,7 +190,7 @@ func (l *loopback) serve(conn *net.TCPConn) {
 	if !accepted || !l.allowsForwarding() {
 		return
 	}
-	stream, err := l.core.dialTunnel(target.host, int(target.port))
+	stream, err := l.core.dial(target.host, int(target.port))
 	if err != nil {
 		l.protocol.reply(conn, false)
 		return
@@ -213,9 +213,17 @@ func (l *loopback) relay(conn io.ReadWriteCloser, input *bufio.Reader, stream in
 	uploadDone := make(chan struct{})
 	go func() {
 		defer close(uploadDone)
-		if !l.upload(input, stream) {
-			conn.Close()
-			l.core.closeStream(stream)
+		defer l.core.closeStream(stream)
+		defer conn.Close()
+		data := make([]byte, 16*1024)
+		for l.allowsForwarding() {
+			n, err := input.Read(data)
+			if n > 0 && (!l.allowsForwarding() || l.core.write(stream, data[:n]) != nil) {
+				return
+			}
+			if err != nil {
+				return
+			}
 		}
 	}()
 	for l.allowsForwarding() {
@@ -230,20 +238,6 @@ func (l *loopback) relay(conn io.ReadWriteCloser, input *bufio.Reader, stream in
 	conn.Close()
 	l.core.closeStream(stream)
 	<-uploadDone
-}
-
-func (l *loopback) upload(input *bufio.Reader, stream int64) bool {
-	data := make([]byte, 16*1024)
-	for l.allowsForwarding() {
-		n, err := input.Read(data)
-		if n > 0 && (!l.allowsForwarding() || l.core.write(stream, data[:n]) != nil) {
-			return false
-		}
-		if err != nil {
-			return errors.Is(err, io.EOF) && l.allowsForwarding() && l.core.closeWrite(stream) == nil
-		}
-	}
-	return false
 }
 
 func (l *loopback) revoke() {
