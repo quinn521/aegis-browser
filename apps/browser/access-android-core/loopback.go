@@ -1,0 +1,225 @@
+package main
+
+import (
+	"bufio"
+	"io"
+	"net"
+	"sync"
+	"time"
+)
+
+const (
+	maxLoopbackConnections = 128
+	loopbackHandshakeLimit = 15 * time.Second
+	fixedSOCKS5Port        = 10806
+)
+
+type listenerState uint8
+
+const (
+	listenerPaused listenerState = iota
+	listenerActive
+	listenerRevoked
+)
+
+// One listener owns its protocol, socket and streams for one registration.
+// Revoking forwarding keeps the socket leased until the native owner destroys
+// the core after the Network Service registration has been retired.
+type loopback struct {
+	core     *coreInstance
+	protocol loopbackProtocol
+	socket   *net.TCPListener
+	done     chan struct{}
+	sessions sync.WaitGroup
+
+	mu          sync.Mutex
+	state       listenerState
+	connections map[*net.TCPConn]int64
+	deadline    time.Time
+	expiry      *time.Timer
+}
+
+func (c *coreInstance) prepareLoopback(protocol loopbackProtocol, requested uint16) int {
+	if !protocol.validPort(requested) {
+		return statusInvalid
+	}
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	if c.retired.Load() || !c.runtime.IsRunning() || c.listener != nil {
+		return statusUnavailable
+	}
+	socket, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(requested)})
+	if err != nil {
+		return statusCoreError
+	}
+	port := socket.Addr().(*net.TCPAddr).Port
+	if port == 0 || (protocol == loopbackSOCKS5 && port == 1080) {
+		socket.Close()
+		return statusCoreError
+	}
+	c.listener = &loopback{
+		core: c, protocol: protocol, socket: socket, done: make(chan struct{}),
+		connections: make(map[*net.TCPConn]int64),
+	}
+	go c.listener.accept()
+	return port
+}
+
+func (c *coreInstance) activateLoopback(remaining time.Duration) int {
+	if remaining <= 0 {
+		return statusInvalid
+	}
+	deadline := time.Now().Add(remaining)
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	if c.retired.Load() || c.listener == nil || !c.runtime.IsRunning() || !c.listener.activate(deadline) {
+		return statusUnavailable
+	}
+	return statusOK
+}
+
+func (c *coreInstance) revokeLoopback() int {
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	if c.retired.Load() || c.listener == nil {
+		return statusUnavailable
+	}
+	c.listener.revoke()
+	return statusOK
+}
+
+func (l *loopback) activate(deadline time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	remaining := time.Until(deadline)
+	if l.state != listenerPaused || remaining <= 0 {
+		return false
+	}
+	l.state = listenerActive
+	l.deadline = deadline
+	l.expiry = time.AfterFunc(remaining, l.revoke)
+	return true
+}
+
+func (l *loopback) allowedLocked() bool {
+	now := time.Now()
+	// The monotonic clock can pause during device suspend. Also check the
+	// wall deadline so forwarding cannot resume on an expired lease.
+	return l.state == listenerActive && now.Before(l.deadline) &&
+		now.Round(0).Before(l.deadline.Round(0))
+}
+
+func (l *loopback) allowsForwarding() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.allowedLocked()
+}
+
+func (l *loopback) accept() {
+	defer close(l.done)
+	defer l.revoke()
+	for {
+		conn, err := l.socket.AcceptTCP()
+		if err != nil {
+			return
+		}
+		l.mu.Lock()
+		admitted := l.allowedLocked() && len(l.connections) < maxLoopbackConnections
+		if admitted {
+			l.connections[conn] = 0
+			l.sessions.Add(1)
+		}
+		l.mu.Unlock()
+		if !admitted {
+			conn.Close()
+			continue
+		}
+		go l.serve(conn)
+	}
+}
+
+func (l *loopback) serve(conn *net.TCPConn) {
+	defer l.sessions.Done()
+	defer func() {
+		l.mu.Lock()
+		delete(l.connections, conn)
+		l.mu.Unlock()
+		conn.Close()
+	}()
+	if err := conn.SetDeadline(time.Now().Add(loopbackHandshakeLimit)); err != nil {
+		return
+	}
+	input := bufio.NewReaderSize(conn, maxLoopbackHeader)
+	target, accepted := l.protocol.negotiate(input, conn)
+	if !accepted || !l.allowsForwarding() {
+		return
+	}
+	stream, err := l.core.dial(target.host, int(target.port))
+	if err != nil {
+		l.protocol.reply(conn, false)
+		return
+	}
+	defer l.core.closeStream(stream)
+
+	l.mu.Lock()
+	allowed := l.allowedLocked()
+	if allowed {
+		l.connections[conn] = stream
+	}
+	l.mu.Unlock()
+	if !allowed || l.protocol.reply(conn, true) != nil || conn.SetDeadline(time.Time{}) != nil {
+		return
+	}
+	l.relay(conn, input, stream)
+}
+
+func (l *loopback) relay(conn io.ReadWriteCloser, input *bufio.Reader, stream int64) {
+	uploadDone := make(chan struct{})
+	go func() {
+		defer close(uploadDone)
+		defer l.core.closeStream(stream)
+		defer conn.Close()
+		data := make([]byte, 16*1024)
+		for l.allowsForwarding() {
+			n, err := input.Read(data)
+			if n > 0 && (!l.allowsForwarding() || l.core.write(stream, data[:n]) != nil) {
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	for l.allowsForwarding() {
+		data, err := l.core.read(stream, 16*1024)
+		if err != nil || len(data) == 0 || !l.allowsForwarding() {
+			break
+		}
+		if _, err := conn.Write(data); err != nil {
+			break
+		}
+	}
+	conn.Close()
+	l.core.closeStream(stream)
+	<-uploadDone
+}
+
+func (l *loopback) revoke() {
+	l.mu.Lock()
+	l.state = listenerRevoked
+	if l.expiry != nil {
+		l.expiry.Stop()
+	}
+	// No one can add to the WaitGroup after the state change. Closing local
+	// sockets and virtual streams interrupts blocked reads and writes.
+	connections := l.connections
+	l.connections = nil
+	l.mu.Unlock()
+	for conn, stream := range connections {
+		conn.Close()
+		if stream != 0 {
+			l.core.closeStream(stream)
+		}
+	}
+	l.sessions.Wait()
+}

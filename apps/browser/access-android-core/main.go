@@ -9,11 +9,17 @@ enum AegisAndroidCoreStatus {
   AEGIS_ANDROID_CORE_UNAVAILABLE = -2,
   AEGIS_ANDROID_CORE_ERROR = -3,
 };
+
+enum AegisAndroidLoopbackProtocol {
+  AEGIS_ANDROID_LOOPBACK_HTTP_CONNECT = 1,
+  AEGIS_ANDROID_LOOPBACK_SOCKS5 = 2,
+};
 */
 import "C"
 
 import (
 	"bytes"
+	"time"
 	"unicode/utf8"
 	"unsafe"
 )
@@ -26,6 +32,11 @@ const (
 )
 
 var cores coreRegistry
+
+const (
+	loopbackHTTP   = loopbackProtocol(C.AEGIS_ANDROID_LOOPBACK_HTTP_CONNECT)
+	loopbackSOCKS5 = loopbackProtocol(C.AEGIS_ANDROID_LOOPBACK_SOCKS5)
+)
 
 // AegisAndroidCoreCreate returns a new isolated, stopped core. Zero indicates
 // failure.
@@ -142,6 +153,45 @@ func AegisAndroidCoreCloseStream(id C.uint64_t, stream C.int64_t) C.int {
 	}
 	instance.closeStream(int64(stream))
 	return C.AEGIS_ANDROID_CORE_OK
+}
+
+// AegisAndroidCorePrepareLoopback reserves one paused 127.0.0.1 listener on
+// a running core. Zero selects an OS-assigned port. The return is the actual
+// positive port or a negative status.
+//
+//export AegisAndroidCorePrepareLoopback
+func AegisAndroidCorePrepareLoopback(id C.uint64_t, protocol C.int, requestedPort C.uint16_t) C.int {
+	instance := cores.lookup(uint64(id))
+	if instance == nil {
+		return C.AEGIS_ANDROID_CORE_UNAVAILABLE
+	}
+	return C.int(instance.prepareLoopback(loopbackProtocol(protocol), uint16(requestedPort)))
+}
+
+// AegisAndroidCoreActivateLoopback begins accepting tunnels for the remaining
+// native authorization lease. The owner calls it after checking the upstream
+// and installing the exact listener registration.
+//
+//export AegisAndroidCoreActivateLoopback
+func AegisAndroidCoreActivateLoopback(id C.uint64_t, remainingMilliseconds C.uint32_t) C.int {
+	instance := cores.lookup(uint64(id))
+	if instance == nil {
+		return C.AEGIS_ANDROID_CORE_UNAVAILABLE
+	}
+	return C.int(instance.activateLoopback(time.Duration(remainingMilliseconds) * time.Millisecond))
+}
+
+// AegisAndroidCoreRevokeLoopback drains tunnels and permanently stops
+// forwarding. The native owner retains the port until it destroys the core
+// after the listener registration is removed or if it has never published it.
+//
+//export AegisAndroidCoreRevokeLoopback
+func AegisAndroidCoreRevokeLoopback(id C.uint64_t) C.int {
+	instance := cores.lookup(uint64(id))
+	if instance == nil {
+		return C.AEGIS_ANDROID_CORE_UNAVAILABLE
+	}
+	return C.int(instance.revokeLoopback())
 }
 
 // AegisAndroidCoreDestroy withdraws the handle and stops the runtime and streams.

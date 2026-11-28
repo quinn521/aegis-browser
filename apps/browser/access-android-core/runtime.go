@@ -267,6 +267,7 @@ type coreInstance struct {
 	lifecycle sync.Mutex
 	retired   atomic.Bool
 	runtime   streamRuntime
+	listener  *loopback
 	streamsMu sync.Mutex
 	streams   map[int64]*coreStream
 }
@@ -292,10 +293,19 @@ func (c *coreInstance) close() int {
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
 	c.retired.Store(true)
+	if c.listener != nil {
+		c.listener.revoke()
+	}
 	c.streamsMu.Lock()
 	c.streams = nil
 	c.streamsMu.Unlock()
-	if err := c.runtime.Stop(); err != nil {
+	err := c.runtime.Stop()
+	if c.listener != nil {
+		c.listener.socket.Close()
+		<-c.listener.done
+		c.listener = nil
+	}
+	if err != nil {
 		return statusCoreError
 	}
 	return statusOK

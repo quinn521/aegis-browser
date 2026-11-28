@@ -1,0 +1,245 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type echoLoopbackRuntime struct {
+	mu      sync.Mutex
+	streams map[int64]net.Conn
+	dials   []loopbackTarget
+}
+
+func (*echoLoopbackRuntime) Start(string) error { return nil }
+func (*echoLoopbackRuntime) IsRunning() bool    { return true }
+func (r *echoLoopbackRuntime) Dial(host string, port int) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.streams == nil {
+		r.streams = make(map[int64]net.Conn)
+	}
+	r.dials = append(r.dials, loopbackTarget{host: host, port: uint16(port)})
+	id := int64(len(r.dials))
+	client, peer := net.Pipe()
+	r.streams[id] = client
+	go func() {
+		defer peer.Close()
+		io.Copy(peer, peer)
+	}()
+	return id, nil
+}
+
+func (r *echoLoopbackRuntime) stream(id int64) net.Conn {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.streams[id]
+}
+
+func (r *echoLoopbackRuntime) Read(id int64, limit int) ([]byte, error) {
+	conn := r.stream(id)
+	if conn == nil {
+		return nil, net.ErrClosed
+	}
+	data := make([]byte, limit)
+	n, err := conn.Read(data)
+	return data[:n], err
+}
+
+func (r *echoLoopbackRuntime) Write(id int64, data []byte) error {
+	conn := r.stream(id)
+	if conn == nil {
+		return net.ErrClosed
+	}
+	_, err := conn.Write(data)
+	return err
+}
+
+func (r *echoLoopbackRuntime) CloseStream(id int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if conn := r.streams[id]; conn != nil {
+		conn.Close()
+		delete(r.streams, id)
+	}
+}
+
+func (r *echoLoopbackRuntime) Stop() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, conn := range r.streams {
+		conn.Close()
+	}
+	r.streams = nil
+	return nil
+}
+
+func TestLoopbackRelaysAndKeepsRevokedPortLeased(t *testing.T) {
+	for name, protocol := range map[string]loopbackProtocol{"HTTP": loopbackHTTP, "SOCKS5": loopbackSOCKS5} {
+		t.Run(name, func(t *testing.T) {
+			upstream := &echoLoopbackRuntime{}
+			core := &coreInstance{runtime: upstream}
+			t.Cleanup(func() { core.close() })
+			port := core.prepareLoopback(protocol, 0)
+			if port <= 0 || !core.listener.socket.Addr().(*net.TCPAddr).IP.Equal(net.IPv4(127, 0, 0, 1)) {
+				t.Fatalf("prepare loopback returned %d", port)
+			}
+			address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+			assertLoopbackClosed(t, dialLoopback(t, address))
+
+			if status := core.activateLoopback(time.Minute); status != statusOK {
+				t.Fatalf("activate returned %d", status)
+			}
+			conn := dialLoopback(t, address)
+			reader := bufio.NewReader(conn)
+			const payload = "coalesced payload"
+			openLoopbackTunnel(t, protocol, conn, reader, loopbackTarget{host: "example.test", port: 443}, payload)
+			got := make([]byte, len(payload))
+			if _, err := io.ReadFull(reader, got); err != nil || string(got) != payload {
+				t.Fatalf("relay returned %q, %v", got, err)
+			}
+			assertLoopbackStatus(t, core.revokeLoopback(), statusOK)
+			assertLoopbackClosed(t, conn)
+			assertLoopbackClosed(t, dialLoopback(t, address))
+			assertLoopbackStatus(t, core.activateLoopback(time.Minute), statusUnavailable)
+			assertLoopbackStatus(t, core.prepareLoopback(protocol, 0), statusUnavailable)
+
+			upstream.mu.Lock()
+			dials := append([]loopbackTarget(nil), upstream.dials...)
+			active := len(upstream.streams)
+			upstream.mu.Unlock()
+			if len(dials) != 1 || dials[0] != (loopbackTarget{host: "example.test", port: 443}) || active != 0 {
+				t.Fatalf("after revocation, dials %v and %d live streams", dials, active)
+			}
+
+			if other, err := net.Listen("tcp4", address); err == nil {
+				other.Close()
+				t.Fatal("revocation released the registered address")
+			}
+			core.close()
+			other, err := net.Listen("tcp4", address)
+			if err != nil {
+				t.Fatalf("destroy did not release the address: %v", err)
+			}
+			other.Close()
+		})
+	}
+}
+
+func TestLoopbackExpiryAndBindFailure(t *testing.T) {
+	core := &coreInstance{runtime: &echoLoopbackRuntime{}}
+	t.Cleanup(func() { core.close() })
+	assertLoopbackStatus(t, core.prepareLoopback(loopbackSOCKS5, 1080), statusInvalid)
+	assertLoopbackStatus(t, core.activateLoopback(0), statusInvalid)
+	collision, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { collision.Close() })
+	port := collision.Addr().(*net.TCPAddr).Port
+	assertLoopbackStatus(t, core.prepareLoopback(loopbackHTTP, uint16(port)), statusCoreError)
+	collision.Close()
+	assertLoopbackStatus(t, core.prepareLoopback(loopbackHTTP, uint16(port)), port)
+	assertLoopbackStatus(t, core.activateLoopback(500*time.Millisecond), statusOK)
+	conn := dialLoopback(t, collision.Addr().String())
+	openLoopbackTunnel(t, loopbackHTTP, conn, bufio.NewReader(conn), loopbackTarget{host: "example.test", port: 443}, "")
+	assertLoopbackClosed(t, conn)
+	assertLoopbackClosed(t, dialLoopback(t, collision.Addr().String()))
+	assertLoopbackStatus(t, core.activateLoopback(time.Minute), statusUnavailable)
+}
+
+func TestLoopbackRejectsUnsupportedRequests(t *testing.T) {
+	for name, fixture := range map[string]struct {
+		protocol loopbackProtocol
+		request  string
+		reply    string
+	}{
+		"HTTP forward": {loopbackHTTP, "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n", "HTTP/1.1 405 "},
+		"HTTP body": {loopbackHTTP,
+			"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1\r\n\r\nx", ""},
+		"oversized HTTP header": {loopbackHTTP, "CONNECT example.test:443 HTTP/1.1\r\nX-Large: " +
+			strings.Repeat("x", maxLoopbackHeader) + "\r\n\r\n", ""},
+		"SOCKS5 authentication": {loopbackSOCKS5, "\x05\x01\x02", "\x05\xff"},
+		"SOCKS5 UDP":            {loopbackSOCKS5, "\x05\x01\x00\x05\x03\x00\x01", "\x05\x00\x05\x07"},
+		"SOCKS5 unknown type":   {loopbackSOCKS5, "\x05\x01\x00\x05\x01\x00\x02", "\x05\x00\x05\x08"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			input := bufio.NewReaderSize(strings.NewReader(fixture.request), maxLoopbackHeader)
+			var reply bytes.Buffer
+			if _, ok := fixture.protocol.negotiate(input, &reply); ok || !strings.HasPrefix(reply.String(), fixture.reply) {
+				t.Fatalf("invalid request admitted or unexpected reply %q", reply.String())
+			}
+		})
+	}
+}
+
+func dialLoopback(t *testing.T, address string) net.Conn {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp4", address, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+func assertLoopbackClosed(t *testing.T, conn net.Conn) {
+	t.Helper()
+	if n, err := conn.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("expected closed listener connection, read %d and %v", n, err)
+	}
+}
+
+func assertLoopbackStatus(t *testing.T, got, want int) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("loopback status got %d, want %d", got, want)
+	}
+}
+
+func openLoopbackTunnel(t *testing.T, protocol loopbackProtocol, conn net.Conn, reader *bufio.Reader, target loopbackTarget, payload string) {
+	t.Helper()
+	if protocol == loopbackHTTP {
+		authority := net.JoinHostPort(target.host, strconv.Itoa(int(target.port)))
+		if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n%s", authority, authority, payload); err != nil {
+			t.Fatal(err)
+		}
+		header, err := reader.ReadString('\n')
+		if err != nil || !strings.HasPrefix(header, "HTTP/1.1 200 ") {
+			t.Fatalf("HTTP tunnel response %q, %v", header, err)
+		}
+		if line, err := reader.ReadString('\n'); err != nil || line != "\r\n" {
+			t.Fatalf("HTTP tunnel response terminator %q, %v", line, err)
+		}
+		return
+	}
+	if _, err := conn.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	method := make([]byte, 2)
+	if _, err := io.ReadFull(reader, method); err != nil || string(method) != "\x05\x00" {
+		t.Fatalf("SOCKS5 method %x, %v", method, err)
+	}
+	request := append([]byte{5, 1, 0, 3, byte(len(target.host))}, target.host...)
+	request = binary.BigEndian.AppendUint16(request, target.port)
+	if _, err := conn.Write(append(request, payload...)); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(reader, reply); err != nil || string(reply) != "\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00" {
+		t.Fatalf("SOCKS5 tunnel response %x, %v", reply, err)
+	}
+}
