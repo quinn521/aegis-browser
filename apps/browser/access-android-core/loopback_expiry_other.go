@@ -11,7 +11,9 @@ func newLoopbackDeadline(remaining time.Duration) (loopbackDeadline, error) {
 }
 
 func (d loopbackDeadline) active() bool {
-	return time.Now().Before(time.Time(d))
+	now, deadline := time.Now(), time.Time(d)
+	// The host's monotonic clock may pause during system sleep.
+	return now.Before(deadline) && now.Round(0).Before(deadline.Round(0))
 }
 
 func (d loopbackDeadline) startTimer(expired func()) (func(), error) {
