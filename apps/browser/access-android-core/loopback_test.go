@@ -166,7 +166,22 @@ func TestLoopbackRejectsUnsupportedRequests(t *testing.T) {
 		request  string
 		reply    string
 	}{
-		"HTTP forward": {loopbackHTTP, "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n", "HTTP/1.1 405 "},
+		"HTTP origin form":                   {loopbackHTTP, "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n", "HTTP/1.1 400 "},
+		"HTTP HTTPS scheme":                  {loopbackHTTP, "GET https://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n", "HTTP/1.1 400 "},
+		"HTTP userinfo":                      {loopbackHTTP, "GET http://user@example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n", "HTTP/1.1 400 "},
+		"HTTP empty port":                    {loopbackHTTP, "GET http://example.test:/ HTTP/1.1\r\nHost: example.test\r\n\r\n", "HTTP/1.1 400 "},
+		"HTTP fragment":                      {loopbackHTTP, "GET http://example.test/path#fragment HTTP/1.1\r\nHost: example.test\r\n\r\n", "HTTP/1.1 400 "},
+		"HTTP upgrade":                       {loopbackHTTP, "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\n\r\n", "HTTP/1.1 400 "},
+		"HTTP unknown expectation":           {loopbackHTTP, "POST http://example.test/ HTTP/1.1\r\nHost: example.test\r\nExpect: other\r\n\r\n", "HTTP/1.1 417 "},
+		"HTTP missing Host":                  {loopbackHTTP, "GET http://example.test/ HTTP/1.1\r\n\r\n", "HTTP/1.1 400 "},
+		"HTTP invalid Host":                  {loopbackHTTP, "GET http://example.test/ HTTP/1.1\r\nHost: bad host\r\n\r\n", "HTTP/1.1 400 "},
+		"HTTP/1.0 transfer coding":           {loopbackHTTP, "POST http://example.test/ HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", "HTTP/1.1 400 "},
+		"HTTP whitespace before field colon": {loopbackHTTP, "POST http://example.test/ HTTP/1.1\r\nContent-Length : 4\r\n\r\nbody", "HTTP/1.1 400 "},
+		"HTTP conflicting content lengths":   {loopbackHTTP, "POST http://example.test/ HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\n", "HTTP/1.1 400 "},
+		"oversized HTTP forwarding header": {loopbackHTTP, "GET http://example.test/ HTTP/1.1\r\nCookie: " +
+			strings.Repeat("x", maxForwardHTTPRequestHead) + "\r\n\r\n", "HTTP/1.1 431 "},
+		"HTTP too many fields": {loopbackHTTP, "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n" +
+			strings.Repeat("X-Field: x\r\n", maxLoopbackHTTPFields) + "\r\n", "HTTP/1.1 431 "},
 		"HTTP body": {loopbackHTTP,
 			"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1\r\n\r\nx", ""},
 		"oversized HTTP header": {loopbackHTTP, "CONNECT example.test:443 HTTP/1.1\r\nX-Large: " +

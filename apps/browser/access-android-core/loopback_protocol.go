@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/textproto"
 	"strconv"
 	"strings"
 )
@@ -16,21 +17,28 @@ import (
 type loopbackProtocol int
 
 const maxLoopbackHeader = 8192
+const maxLoopbackHTTPFields = 256
 
 type loopbackTarget struct {
 	host string
 	port uint16
 }
 
+type loopbackRequest struct {
+	target  loopbackTarget
+	forward *http.Request
+}
+
 func (p loopbackProtocol) validPort(port uint16) bool {
 	return p == loopbackHTTP || (p == loopbackSOCKS5 && (port == 0 || port == fixedSOCKS5Port))
 }
 
-func (p loopbackProtocol) negotiate(input *bufio.Reader, output io.Writer) (loopbackTarget, bool) {
+func (p loopbackProtocol) negotiate(input *bufio.Reader, output io.Writer) (loopbackRequest, bool) {
 	if p == loopbackSOCKS5 {
-		return readSOCKS5Connect(input, output)
+		target, ok := readSOCKS5Connect(input, output)
+		return loopbackRequest{target: target}, ok
 	}
-	return readHTTPConnect(input, output)
+	return readLoopbackHTTP(input, output)
 }
 
 func (p loopbackProtocol) reply(output io.Writer, connected bool) error {
@@ -49,29 +57,128 @@ func (p loopbackProtocol) reply(output io.Writer, connected bool) error {
 	return err
 }
 
-func readHTTPConnect(input *bufio.Reader, output io.Writer) (loopbackTarget, bool) {
-	// Consume at most one header block. Keep any coalesced tunnel bytes in
-	// the original buffered reader for the relay.
+func readLoopbackHTTP(input *bufio.Reader, output io.Writer) (loopbackRequest, bool) {
+	limit := maxForwardHTTPRequestHead
+	if prefix, err := input.Peek(len("CONNECT ")); err == nil && string(prefix) == "CONNECT " {
+		limit = maxLoopbackHeader
+	}
+	header, err := readLoopbackHTTPHeader(input, limit)
+	if err != nil {
+		if limit > maxLoopbackHeader {
+			switch err {
+			case errLoopbackHTTPHeaderTooLarge:
+				writeLoopbackHTTPStatus(output, http.StatusRequestHeaderFieldsTooLarge)
+			case errLoopbackHTTP:
+				writeLoopbackHTTPStatus(output, http.StatusBadRequest)
+			}
+		}
+		return loopbackRequest{}, false
+	}
+	// MultiReader supplies the bounded header first. Parsing a CONNECT
+	// leaves any following tunnel bytes in input.
+	request, err := http.ReadRequest(httpMessageReader(header, input))
+	if err != nil || request.ProtoMajor != 1 || request.ProtoMinor > 1 {
+		if limit > maxLoopbackHeader {
+			writeLoopbackHTTPStatus(output, http.StatusBadRequest)
+		}
+		return loopbackRequest{}, false
+	}
+	if request.ProtoMinor == 0 || request.Method != http.MethodConnect {
+		fields, err := readLoopbackWireFields(header)
+		if err != nil || (request.ProtoMinor == 0 && len(fields.Values("Transfer-Encoding")) != 0) {
+			writeLoopbackHTTPStatus(output, http.StatusBadRequest)
+			return loopbackRequest{}, false
+		}
+		if hosts := fields.Values("Host"); request.ProtoMinor == 1 && (len(hosts) != 1 || !validHTTPHost(hosts[0])) {
+			writeLoopbackHTTPStatus(output, http.StatusBadRequest)
+			return loopbackRequest{}, false
+		}
+	}
+	if request.Method == http.MethodConnect {
+		target, ok := httpConnectTarget(request)
+		return loopbackRequest{target: target}, ok
+	}
+
+	target, status := httpForwardTarget(request)
+	if status == 0 {
+		status = applyHTTPMaxForwards(request)
+	}
+	if status != 0 {
+		writeLoopbackHTTPStatus(output, status)
+		return loopbackRequest{}, false
+	}
+	return loopbackRequest{target: target, forward: request}, true
+}
+
+func readLoopbackHTTPHeader(input *bufio.Reader, limit int) ([]byte, error) {
 	var header bytes.Buffer
+	lineStart := 0
+	fields := 0
 	for {
 		line, err := input.ReadSlice('\n')
-		if err != nil || header.Len()+len(line) > maxLoopbackHeader || !bytes.HasSuffix(line, []byte("\r\n")) {
-			return loopbackTarget{}, false
+		if header.Len()+len(line) > limit {
+			return nil, errLoopbackHTTPHeaderTooLarge
 		}
 		header.Write(line)
-		if len(line) == 2 {
-			break
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.HasSuffix(header.Bytes(), []byte("\r\n")) {
+			return nil, errLoopbackHTTP
+		}
+		field := header.Bytes()[lineStart : header.Len()-2]
+		for _, char := range field {
+			if (char < ' ' && char != '\t') || char == 0x7f {
+				return nil, errLoopbackHTTP
+			}
+		}
+		if len(field) == 0 {
+			return header.Bytes(), nil
+		}
+		if lineStart > 0 {
+			fields++
+			if fields > maxLoopbackHTTPFields {
+				return nil, errLoopbackHTTPHeaderTooLarge
+			}
+			name, _, _ := bytes.Cut(field, []byte(":"))
+			if len(name) == len(field) || !validHTTPFieldName(name) {
+				return nil, errLoopbackHTTP
+			}
+		}
+		lineStart = header.Len()
+	}
+}
+
+func validHTTPFieldName(name []byte) bool {
+	if len(name) == 0 {
+		return false
+	}
+	for _, char := range name {
+		if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' ||
+			char >= '0' && char <= '9' || strings.ContainsRune("!#$%&'*+-.^`_|~", rune(char))) {
+			return false
 		}
 	}
-	request, err := http.ReadRequest(bufio.NewReader(&header))
-	if err != nil {
-		return loopbackTarget{}, false
+	return true
+}
+
+func httpMessageReader(header []byte, input *bufio.Reader) *bufio.Reader {
+	return bufio.NewReaderSize(io.MultiReader(bytes.NewReader(header), input), maxLoopbackHeader)
+}
+
+func readLoopbackWireFields(header []byte) (textproto.MIMEHeader, error) {
+	wire := textproto.NewReader(bufio.NewReader(bytes.NewReader(header)))
+	if _, err := wire.ReadLine(); err != nil {
+		return nil, err
 	}
-	if request.Method != http.MethodConnect {
-		io.WriteString(output, "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-		return loopbackTarget{}, false
-	}
-	if request.ProtoMajor != 1 || request.ProtoMinor > 1 || len(request.TransferEncoding) != 0 || request.ContentLength != 0 {
+	return wire.ReadMIMEHeader()
+}
+
+func httpConnectTarget(request *http.Request) (loopbackTarget, bool) {
+	if len(request.TransferEncoding) != 0 || request.ContentLength != 0 {
 		return loopbackTarget{}, false
 	}
 	host, rawPort, err := net.SplitHostPort(request.RequestURI)

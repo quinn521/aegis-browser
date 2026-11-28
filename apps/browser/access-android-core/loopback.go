@@ -187,11 +187,17 @@ func (l *loopback) serve(conn *net.TCPConn) {
 		return
 	}
 	input := bufio.NewReaderSize(conn, maxLoopbackHeader)
-	target, accepted := l.protocol.negotiate(input, conn)
-	if !accepted || !l.allowsForwarding() {
+	request, accepted := l.protocol.negotiate(input, conn)
+	if !accepted {
+		if l.protocol == loopbackHTTP {
+			finishForwardHTTP(conn, false)
+		}
 		return
 	}
-	stream, err := l.core.dial(target.host, int(target.port))
+	if !l.allowsForwarding() {
+		return
+	}
+	stream, err := l.core.dial(request.target.host, int(request.target.port))
 	if err != nil {
 		l.protocol.reply(conn, false)
 		return
@@ -204,7 +210,14 @@ func (l *loopback) serve(conn *net.TCPConn) {
 		l.connections[conn] = stream
 	}
 	l.mu.Unlock()
-	if !allowed || l.protocol.reply(conn, true) != nil || conn.SetDeadline(time.Time{}) != nil {
+	if !allowed {
+		return
+	}
+	if request.forward != nil {
+		l.forwardHTTP(conn, request, stream, loopbackForwardUploadIdle, loopbackForwardExchangeIdle)
+		return
+	}
+	if l.protocol.reply(conn, true) != nil || conn.SetDeadline(time.Time{}) != nil {
 		return
 	}
 	l.relay(conn, input, stream, loopbackDownloadIdle)
@@ -215,7 +228,7 @@ func (l *loopback) relay(conn io.ReadWriteCloser, input *bufio.Reader, stream in
 		conn.Close()
 		l.core.closeStream(stream)
 	}
-	drain := downloadDrain{interval: drainIdle, abort: abort}
+	drain := loopbackIdleTimer{interval: drainIdle, abort: abort}
 	uploadDone := make(chan struct{})
 	go func() {
 		defer close(uploadDone)
@@ -257,9 +270,8 @@ func (l *loopback) upload(input io.Reader, stream int64) bool {
 	return false
 }
 
-// A client EOF can also mean the client has fully closed. Track download
-// activity after EOF so a silent upstream cannot retain a connection slot.
-type downloadDrain struct {
+// Close both sides once a transfer stops making progress.
+type loopbackIdleTimer struct {
 	mu       sync.Mutex
 	interval time.Duration
 	abort    func()
@@ -267,14 +279,14 @@ type downloadDrain struct {
 	timer    *time.Timer
 }
 
-func (d *downloadDrain) start() {
+func (d *loopbackIdleTimer) start() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.deadline = time.Now().Add(d.interval)
 	d.timer = time.AfterFunc(d.interval, d.check)
 }
 
-func (d *downloadDrain) progress() {
+func (d *loopbackIdleTimer) progress() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.timer == nil {
@@ -285,7 +297,7 @@ func (d *downloadDrain) progress() {
 	}
 }
 
-func (d *downloadDrain) check() {
+func (d *loopbackIdleTimer) check() {
 	d.mu.Lock()
 	if d.timer == nil {
 		d.mu.Unlock()
@@ -301,7 +313,7 @@ func (d *downloadDrain) check() {
 	d.abort()
 }
 
-func (d *downloadDrain) stop() {
+func (d *loopbackIdleTimer) stop() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.timer != nil {

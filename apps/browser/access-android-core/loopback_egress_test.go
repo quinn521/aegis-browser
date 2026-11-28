@@ -36,25 +36,7 @@ func TestOwnedLoopbackThroughVLESS(t *testing.T) {
 			directAddr := directTarget.Addr().(*net.TCPAddr)
 			node, nodePort := startLoopbackVLESSNode(t, identity, originAddr, directAddr.Port)
 
-			var registry coreRegistry
-			config := fmt.Sprintf(`{
-				"outbounds":[{"protocol":"vless","settings":{"vnext":[
-					{"address":"127.0.0.1","port":%d,"users":[{"id":%q,"encryption":"none"}]}
-				]}}]
-			}`, nodePort, identity)
-			activate := func() (*coreInstance, string) {
-				id := registry.create()
-				t.Cleanup(func() { registry.close(id) })
-				core := registry.lookup(id)
-				assertLoopbackStatus(t, core.start([]byte(config)), statusOK)
-				port := core.prepareLoopback(protocol, 0)
-				if port <= 0 {
-					t.Fatalf("could not reserve local listener: %d", port)
-				}
-				assertLoopbackStatus(t, core.activateLoopback(time.Minute), statusOK)
-				return core, net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-			}
-			core, listenerAddr := activate()
+			core, listenerAddr := startVLESSLoopback(t, nodePort, identity, protocol)
 
 			// Only the node knows where to deliver this reserved test name.
 			target := loopbackTarget{host: "origin.invalid", port: 443}
@@ -91,7 +73,7 @@ func TestOwnedLoopbackThroughVLESS(t *testing.T) {
 			assertLoopbackClosed(t, clientFirstPeer)
 			assertLoopbackClosed(t, serverFirstPeer)
 			assertLoopbackClosed(t, dialLoopback(t, listenerAddr))
-			_, secondListenerAddr := activate()
+			_, secondListenerAddr := startVLESSLoopback(t, nodePort, identity, protocol)
 			numericTarget := loopbackTarget{host: directAddr.IP.String(), port: uint16(directAddr.Port)}
 			online := dialLoopback(t, secondListenerAddr)
 			openLoopbackTunnel(t, protocol, online, bufio.NewReader(online), numericTarget, request)
@@ -119,6 +101,26 @@ func TestOwnedLoopbackThroughVLESS(t *testing.T) {
 			assertNoLoopbackConnection(t, directTarget)
 		})
 	}
+}
+
+func startVLESSLoopback(t *testing.T, nodePort int, identity string, protocol loopbackProtocol) (*coreInstance, string) {
+	t.Helper()
+	config := fmt.Sprintf(`{
+		"outbounds":[{"protocol":"vless","settings":{"vnext":[
+			{"address":"127.0.0.1","port":%d,"users":[{"id":%q,"encryption":"none"}]}
+		]}}]
+	}`, nodePort, identity)
+	var registry coreRegistry
+	id := registry.create()
+	t.Cleanup(func() { registry.close(id) })
+	core := registry.lookup(id)
+	assertLoopbackStatus(t, core.start([]byte(config)), statusOK)
+	port := core.prepareLoopback(protocol, 0)
+	if port <= 0 {
+		t.Fatalf("could not reserve local listener: %d", port)
+	}
+	assertLoopbackStatus(t, core.activateLoopback(time.Minute), statusOK)
+	return core, net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 }
 
 func assertNoLoopbackConnection(t *testing.T, listener *net.TCPListener) {
