@@ -301,8 +301,7 @@ func (c *coreInstance) close() int {
 	c.streamsMu.Unlock()
 	err := c.runtime.Stop()
 	if c.listener != nil {
-		c.listener.socket.Close()
-		<-c.listener.done
+		c.listener.release()
 		c.listener = nil
 	}
 	if err != nil {

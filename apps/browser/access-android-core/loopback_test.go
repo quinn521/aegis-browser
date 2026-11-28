@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -180,6 +181,22 @@ func TestLoopbackRejectsUnsupportedRequests(t *testing.T) {
 				t.Fatalf("invalid request admitted or unexpected reply %q", reply.String())
 			}
 		})
+	}
+}
+
+func TestLoopbackRetriesTransientAcceptErrors(t *testing.T) {
+	transient := &net.OpError{Op: "accept", Net: "tcp4", Err: syscall.EMFILE}
+	for previous, want := range map[time.Duration]time.Duration{
+		0:                minAcceptBackoff,
+		minAcceptBackoff: 2 * minAcceptBackoff,
+		maxAcceptBackoff: maxAcceptBackoff,
+	} {
+		if got := nextAcceptBackoff(transient, previous); got != want {
+			t.Errorf("retry delay after %v: got %v, want %v", previous, got, want)
+		}
+	}
+	if got := nextAcceptBackoff(net.ErrClosed, minAcceptBackoff); got != 0 {
+		t.Errorf("retry delay after listener closure: %v", got)
 	}
 }
 

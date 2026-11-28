@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -12,6 +13,8 @@ const (
 	maxLoopbackConnections = 128
 	loopbackHandshakeLimit = 15 * time.Second
 	fixedSOCKS5Port        = 10806
+	minAcceptBackoff       = 5 * time.Millisecond
+	maxAcceptBackoff       = time.Second
 )
 
 type listenerState uint8
@@ -30,13 +33,14 @@ type loopback struct {
 	protocol loopbackProtocol
 	socket   *net.TCPListener
 	done     chan struct{}
+	closing  chan struct{}
 	sessions sync.WaitGroup
 
 	mu          sync.Mutex
 	state       listenerState
 	connections map[*net.TCPConn]int64
 	deadline    time.Time
-	expiry      *time.Timer
+	stopExpiry  func()
 }
 
 func (c *coreInstance) prepareLoopback(protocol loopbackProtocol, requested uint16) int {
@@ -59,6 +63,7 @@ func (c *coreInstance) prepareLoopback(protocol loopbackProtocol, requested uint
 	}
 	c.listener = &loopback{
 		core: c, protocol: protocol, socket: socket, done: make(chan struct{}),
+		closing:     make(chan struct{}),
 		connections: make(map[*net.TCPConn]int64),
 	}
 	go c.listener.accept()
@@ -91,13 +96,17 @@ func (c *coreInstance) revokeLoopback() int {
 func (l *loopback) activate(deadline time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	remaining := time.Until(deadline)
+	remaining := min(time.Until(deadline), time.Until(deadline.Round(0)))
 	if l.state != listenerPaused || remaining <= 0 {
+		return false
+	}
+	stop, err := startLoopbackExpiry(deadline, l.revoke)
+	if err != nil {
 		return false
 	}
 	l.state = listenerActive
 	l.deadline = deadline
-	l.expiry = time.AfterFunc(remaining, l.revoke)
+	l.stopExpiry = stop
 	return true
 }
 
@@ -118,11 +127,24 @@ func (l *loopback) allowsForwarding() bool {
 func (l *loopback) accept() {
 	defer close(l.done)
 	defer l.revoke()
+	var backoff time.Duration
 	for {
 		conn, err := l.socket.AcceptTCP()
 		if err != nil {
-			return
+			backoff = nextAcceptBackoff(err, backoff)
+			if backoff == 0 {
+				return
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-l.closing:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			continue
 		}
+		backoff = 0
 		l.mu.Lock()
 		admitted := l.allowedLocked() && len(l.connections) < maxLoopbackConnections
 		if admitted {
@@ -136,6 +158,20 @@ func (l *loopback) accept() {
 		}
 		go l.serve(conn)
 	}
+}
+
+func nextAcceptBackoff(err error, previous time.Duration) time.Duration {
+	var networkErr net.Error
+	if !errors.As(err, &networkErr) || !networkErr.Temporary() {
+		return 0
+	}
+	return min(maxAcceptBackoff, max(minAcceptBackoff, 2*previous))
+}
+
+func (l *loopback) release() {
+	close(l.closing)
+	l.socket.Close()
+	<-l.done
 }
 
 func (l *loopback) serve(conn *net.TCPConn) {
@@ -207,8 +243,9 @@ func (l *loopback) relay(conn io.ReadWriteCloser, input *bufio.Reader, stream in
 func (l *loopback) revoke() {
 	l.mu.Lock()
 	l.state = listenerRevoked
-	if l.expiry != nil {
-		l.expiry.Stop()
+	if l.stopExpiry != nil {
+		l.stopExpiry()
+		l.stopExpiry = nil
 	}
 	// No one can add to the WaitGroup after the state change. Closing local
 	// sockets and virtual streams interrupts blocked reads and writes.
