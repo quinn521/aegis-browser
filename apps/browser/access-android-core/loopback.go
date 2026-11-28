@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -39,7 +40,7 @@ type loopback struct {
 	mu          sync.Mutex
 	state       listenerState
 	connections map[*net.TCPConn]int64
-	deadline    time.Time
+	deadline    loopbackDeadline
 	stopExpiry  func()
 }
 
@@ -74,7 +75,10 @@ func (c *coreInstance) activateLoopback(remaining time.Duration) int {
 	if remaining <= 0 {
 		return statusInvalid
 	}
-	deadline := time.Now().Add(remaining)
+	deadline, err := newLoopbackDeadline(remaining)
+	if err != nil {
+		return statusCoreError
+	}
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
 	if c.retired.Load() || c.listener == nil || !c.runtime.IsRunning() || !c.listener.activate(deadline) {
@@ -93,14 +97,13 @@ func (c *coreInstance) revokeLoopback() int {
 	return statusOK
 }
 
-func (l *loopback) activate(deadline time.Time) bool {
+func (l *loopback) activate(deadline loopbackDeadline) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	remaining := min(time.Until(deadline), time.Until(deadline.Round(0)))
-	if l.state != listenerPaused || remaining <= 0 {
+	if l.state != listenerPaused || !deadline.active() {
 		return false
 	}
-	stop, err := startLoopbackExpiry(deadline, l.revoke)
+	stop, err := deadline.startTimer(l.revoke)
 	if err != nil {
 		return false
 	}
@@ -111,11 +114,7 @@ func (l *loopback) activate(deadline time.Time) bool {
 }
 
 func (l *loopback) allowedLocked() bool {
-	now := time.Now()
-	// The monotonic clock can pause during device suspend. Also check the
-	// wall deadline so forwarding cannot resume on an expired lease.
-	return l.state == listenerActive && now.Before(l.deadline) &&
-		now.Round(0).Before(l.deadline.Round(0))
+	return l.state == listenerActive && l.deadline.active()
 }
 
 func (l *loopback) allowsForwarding() bool {
@@ -162,7 +161,8 @@ func (l *loopback) accept() {
 
 func nextAcceptBackoff(err error, previous time.Duration) time.Duration {
 	var networkErr net.Error
-	if !errors.As(err, &networkErr) || !networkErr.Temporary() {
+	temporary := errors.As(err, &networkErr) && networkErr.Temporary()
+	if !temporary && !errors.Is(err, syscall.ENOBUFS) && !errors.Is(err, syscall.ENOMEM) {
 		return 0
 	}
 	return min(maxAcceptBackoff, max(minAcceptBackoff, 2*previous))

@@ -185,14 +185,16 @@ func TestLoopbackRejectsUnsupportedRequests(t *testing.T) {
 }
 
 func TestLoopbackRetriesTransientAcceptErrors(t *testing.T) {
-	transient := &net.OpError{Op: "accept", Net: "tcp4", Err: syscall.EMFILE}
-	for previous, want := range map[time.Duration]time.Duration{
-		0:                minAcceptBackoff,
-		minAcceptBackoff: 2 * minAcceptBackoff,
-		maxAcceptBackoff: maxAcceptBackoff,
-	} {
-		if got := nextAcceptBackoff(transient, previous); got != want {
-			t.Errorf("retry delay after %v: got %v, want %v", previous, got, want)
+	for _, cause := range []error{syscall.EMFILE, syscall.ENOBUFS, syscall.ENOMEM} {
+		transient := &net.OpError{Op: "accept", Net: "tcp4", Err: cause}
+		for previous, want := range map[time.Duration]time.Duration{
+			0:                minAcceptBackoff,
+			minAcceptBackoff: 2 * minAcceptBackoff,
+			maxAcceptBackoff: maxAcceptBackoff,
+		} {
+			if got := nextAcceptBackoff(transient, previous); got != want {
+				t.Errorf("retry %v after %v: got %v, want %v", cause, previous, got, want)
+			}
 		}
 	}
 	if got := nextAcceptBackoff(net.ErrClosed, minAcceptBackoff); got != 0 {
