@@ -561,6 +561,11 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 path = depot / name
                 path.write_text(contents)
                 path.chmod(0o755)
+            for name, relative in (('gn', 'buildtools/linux64/gn'), ('autoninja', 'third_party/ninja/ninja')):
+                tool = chromium / 'src' / relative
+                tool.parent.mkdir(parents=True)
+                tool.write_text(commands[name])
+                tool.chmod(0o755)
             effective_args = json.dumps([
                 {'name': 'aegis_android_internal_access_options', 'default': {'value': 'false'}},
                 {'name': 'aegis_android_access_product_channel', 'default': {'value': '"unknown"'}},

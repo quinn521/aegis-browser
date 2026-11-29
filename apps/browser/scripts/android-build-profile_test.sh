@@ -197,11 +197,6 @@ check_default_build_rejects_enabled_args
   }
   python3() {
     if [[ "$1" == */verify-build-source.py ]]; then return 0; fi
-    # Cache admission has its own regression. These fixtures exercise GN profile handling.
-    if [[ "$1" == -B && "$2" == - && "${3:-}" == */scripts && "${4:-}" == */out/* &&
-          ( "${6:-}" == begin || "${6:-}" == complete ) ]]; then
-      return 0
-    fi
     if [[ "$1" == -B && "$2" == - && "${5:-}" == */args.gn ]]; then
       printf '{"testFixture":true}\n'
       return 0
@@ -277,10 +272,15 @@ check_default_build_rejects_enabled_args
   autoninja() {
     touch "$CHROMIUM_ROOT/ninja-invoked"
     cp "$2/build.ninja" "$CHROMIUM_ROOT/ninja-graph"
+    cp "$2/args.gn" "$CHROMIUM_ROOT/ninja-args"
     printf '%s\n' "${@:3}" > "$CHROMIUM_ROOT/ninja-targets"
     return 1
   }
   export -f uname python3 format_fixture_gn gn_fixture_arg gn autoninja
+  mkdir -p "$CHROMIUM_ROOT/src/buildtools/linux64" "$CHROMIUM_ROOT/src/third_party/ninja"
+  printf '%s\n' '#!/usr/bin/env bash' 'gn "$@"' > "$CHROMIUM_ROOT/src/buildtools/linux64/gn"
+  printf '%s\n' '#!/usr/bin/env bash' 'autoninja "$@"' > "$CHROMIUM_ROOT/src/third_party/ninja/ninja"
+  chmod +x "$CHROMIUM_ROOT/src/buildtools/linux64/gn" "$CHROMIUM_ROOT/src/third_party/ninja/ninja"
 
   check_build_rejects_args() {
     local expected="$1" output
@@ -334,15 +334,20 @@ check_default_build_rejects_enabled_args
   { cat "$ARGS_FILE"; printf '%s\n' 'android_override_version_name += " test version"'; } \
     > "$fixture/args/aegis-android.gn"
   internal_out="$CHROMIUM_ROOT/src/out/AegisAndroidInternalAlpha"
+  mkdir -p "$internal_out"
   aegis_android_gn_args "$fixture/args/aegis-android.gn" internal-alpha |
     sed 's/" test version"/"testversion"/' > "$internal_out/args.gn"
-  check_build_rejects_args \
-    '已有内部 Android 构建参数与当前配置不同' --internal-access-options alpha
+  if aegis_android_gn_args_match <(aegis_android_gn_args "$fixture/args/aegis-android.gn" internal-alpha) \
+      "$internal_out/args.gn"; then
+    fail "内部参数比较忽略了引号内的空白"
+  fi
 
   { cat "$ARGS_FILE"; printf '%s\n' 'android_override_version_name += " # expected"'; } \
     > "$fixture/args/aegis-android.gn"
   sed 's/ # expected"/ # stale"/' "$fixture/args/aegis-android.gn" > "$fixture_out/args.gn"
-  check_build_rejects_args '已有 Android 构建参数与当前配置不同'
+  if aegis_android_gn_args_match "$fixture/args/aegis-android.gn" "$fixture_out/args.gn"; then
+    fail "默认参数比较忽略了引号内的井号"
+  fi
 
   # Smuggle a stale graph behind equivalent arguments. A successful args query
   # describes the current profile, while Ninja must use a freshly generated graph.
@@ -350,13 +355,14 @@ check_default_build_rejects_enabled_args
     "$fixture/args/aegis-android.gn" > "$fixture_out/args.gn"
   printf '%s\n' 'host_cpu = "x64"' >> "$fixture_out/args.gn"
   printf '%s\n' stale-internal-profile > "$fixture_out/build.ninja"
+  commit_profile_fixture
   if AEGIS_TEST_UNAME_MACHINE=aarch64 AEGIS_ANDROID_ALLOW_ARM64_HOST=1 \
       bash "$fixture/scripts/build-android.sh" > /dev/null 2>&1; then
     fail "模拟 autoninja 应以失败状态结束"
   fi
   [[ -e "$CHROMIUM_ROOT/ninja-invoked" ]] || fail "只改注释和排版时没有进入构建"
   grep -Fxq generated-profile "$CHROMIUM_ROOT/ninja-graph" || fail "普通 APK 使用了旧构建图"
-  grep -Fxq 'host_cpu = "x64"' "$fixture_out/args.gn" || fail "ARM64 普通 APK 未设置 x64 宿主工具链"
+  grep -Fxq 'host_cpu = "x64"' "$CHROMIUM_ROOT/ninja-args" || fail "ARM64 普通 APK 未设置 x64 宿主工具链"
   [[ "$(cat "$CHROMIUM_ROOT/ninja-targets")" == chrome_public_apk ]] || fail "ARM64 默认 APK 构建目标错误"
 
   rm "$CHROMIUM_ROOT/ninja-graph"
@@ -367,11 +373,11 @@ check_default_build_rejects_enabled_args
     fail "模拟 autoninja 应以失败状态结束"
   fi
   grep -Fxq generated-profile "$CHROMIUM_ROOT/ninja-graph" || fail "内部 APK 使用了旧构建图"
-  grep -Fxq 'host_cpu = "x64"' "$internal_out/args.gn" || fail "ARM64 内部 APK 未设置 x64 宿主工具链"
+  grep -Fxq 'host_cpu = "x64"' "$CHROMIUM_ROOT/ninja-args" || fail "ARM64 内部 APK 未设置 x64 宿主工具链"
   [[ "$(cat "$CHROMIUM_ROOT/ninja-targets")" == $'chrome_public_apk\naegis_access_options_test_apk' ]] ||
     fail "ARM64 内部 Alpha 构建缺少产品 APK 或专用测试 APK"
 
-  # A second build accepts the canonical cache written by the first generation.
+  # Each attempt regenerates the canonical graph from the profile template.
   { cat "$ARGS_FILE"; printf '%s\n' 'import("//z.gni")' 'import("//a.gni")'; } > "$fixture/args/aegis-android.gn"
   format_fixture_gn < "$fixture/args/aegis-android.gn" > "$fixture_out/args.gn"
   commit_profile_fixture
@@ -380,7 +386,7 @@ check_default_build_rejects_enabled_args
     if bash "$fixture/scripts/build-android.sh" > /dev/null 2>&1; then
       fail "模拟 autoninja 应以失败状态结束"
     fi
-    [[ -e "$CHROMIUM_ROOT/ninja-invoked" ]] || fail "第 $attempt 次构建拒绝了 GN 的规范化缓存"
+    [[ -e "$CHROMIUM_ROOT/ninja-invoked" ]] || fail "第 $attempt 次未生成规范化 GN 构建图"
   done
 )
 

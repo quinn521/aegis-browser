@@ -262,8 +262,10 @@ EOF
   cat > "$tools/autoninja" <<'EOF'
 #!/bin/sh
 set -eu
+if [ "$1" = --version ]; then echo fixture-ninja; exit 0; fi
 test "$1" = -C
 test "$3" = chrome_public_apk
+test ! -e "$2/obj/old-intermediate.dex"
 mkdir -p "$2/apks"
 if [ "$#" -eq 4 ]; then
   printf 'internal Alpha APK\n' > "$2/apks/ChromePublic.apk"
@@ -307,7 +309,8 @@ EOF
   cp "$tools/gn" "$src/buildtools/mac/gn"
   cp "$tools/gn" "$src/buildtools/linux64/gn"
   local tool
-  for tool in "$llvm/clang" "$llvm/ld64.lld" "$llvm/ld.lld" "$src/third_party/ninja/ninja"; do
+  cp "$tools/autoninja" "$src/third_party/ninja/ninja"
+  for tool in "$llvm/clang" "$llvm/ld64.lld" "$llvm/ld.lld"; do
     printf '#!/bin/sh\necho "fixture tool"\n' > "$tool"
     chmod +x "$tool"
   done
@@ -339,12 +342,8 @@ assert.match(identity.build.packagingToolchain.gn.sha256, /^[0-9a-f]{64}$/);
 assert.equal(identity.build.toolchain, undefined);
 NODE
   local default_out="$src/out/AegisAndroid"
-  local cache_marker="$default_out/.aegis-android-cache-inputs"
-  cp "$cache_marker" "$fixture/cache-marker"
-  unlink "$cache_marker"
-  expect_failure "未绑定的旧编译图被重新用于 APK" "Android build cache does not match these inputs" \
-    bash "$browser/scripts/build-android.sh"
-  cp "$fixture/cache-marker" "$cache_marker"
+  mkdir "$default_out/obj"
+  printf 'untrusted old intermediate\n' > "$default_out/obj/old-intermediate.dex"
   cp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
   cp "$default_out/args.gn" "$fixture/default-args.gn"
   local clean_product alternate_product
@@ -354,13 +353,11 @@ NODE
     env TEST_SWITCH_PRODUCT_HEAD="$alternate_product" TEST_PRODUCT_REPO="$fixture/product" \
       bash "$browser/scripts/build-android.sh"
   git -C "$fixture/product" checkout -q --detach "$clean_product"
-  test ! -e "$cache_marker"
-  cp "$fixture/cache-marker" "$cache_marker"
+  test -f "$default_out/obj/old-intermediate.dex"
   expect_failure "构建中替换已安装的 AAPT2 仍签发回执" "build tools changed during compilation" \
     env TEST_CHANGE_AAPT2=1 TEST_DEFAULT_APK=unexpected bash "$browser/scripts/build-android.sh"
   printf 'aapt2 build tool original\n' > "$aapt2"
-  test ! -e "$cache_marker"
-  cp "$fixture/cache-marker" "$cache_marker"
+  test -f "$default_out/obj/old-intermediate.dex"
   mkdir "$CHROMIUM_ROOT/.aegis-ci-lock"
   expect_failure "候选 CI 持锁时仍进入本地构建" "Another Chromium build holds" \
     bash "$browser/scripts/build-android.sh"
@@ -417,14 +414,10 @@ NODE
   expect_failure "构建中切换 V8 Git 依赖仍签发回执" "Git dependencies differ from the pinned checkout" \
     env TEST_DEFAULT_APK=unexpected TEST_CHANGED_DEPENDENCY=1 bash "$browser/scripts/build-android.sh"
   git -C "$src/v8/fixture-dependency" checkout -q --detach HEAD^
-  test ! -e "$cache_marker"
-  cp "$fixture/cache-marker" "$cache_marker"
   expect_failure "构建中移除依赖仍签发回执" "changed during compilation" \
     env TEST_DEFAULT_APK=unexpected TEST_DEPENDENCY_QUARANTINE="$fixture/moved-v8-dependency" \
       bash "$browser/scripts/build-android.sh"
   mv "$fixture/moved-v8-dependency" "$src/v8/fixture-dependency"
-  test ! -e "$cache_marker"
-  cp "$fixture/cache-marker" "$cache_marker"
   mv "$chromium_dep" "$fixture/moved-chromium-dependency"
   expect_failure "打包时依赖集合与 APK 回执不一致" "receipt does not match the staged APK or its source" \
     env DIST_DIR="$fixture/dependency-drift-dist" bash "$browser/scripts/package-android.sh"
@@ -438,15 +431,12 @@ NODE
   cmp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
   cmp "$default_out/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
   cp "$fixture/default-args.gn" "$default_out/args.gn"
-  test ! -e "$cache_marker"
-  cp "$fixture/cache-marker" "$cache_marker"
   expect_failure "无法写入回执时仍发布 APK" "simulated receipt write failure" \
     env TEST_DEFAULT_APK=unexpected TEST_FAIL_RECEIPT=1 bash "$browser/scripts/build-android.sh"
-  test ! -e "$cache_marker"
   cmp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
   cmp "$default_out/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
   grep -Fxq 'default APK signature' "$default_out/apks/ChromePublic.apk.idsig"
-  [[ ! -e "$default_out/.aegis-apk-build.lock" ]] || fail "重建失败残留了 APK 构建锁"
+  [[ ! -e "$CHROMIUM_ROOT/.aegis-ci-lock" ]] || fail "重建失败残留了 APK 构建锁"
 
   bash "$browser/scripts/build-android.sh" --internal-access-options alpha >/dev/null
   local internal_out="$src/out/AegisAndroidInternalAlpha"
@@ -476,8 +466,10 @@ NODE
     bash "$browser/scripts/package-android.sh"
   [[ ! -e "$fixture/internal-dist" ]] || fail "内部目录负例生成了侧载包"
 
-  mv "$default_out" "$fixture/archived-arm64-output"
   TEST_HOST_ARCH=x86_64 bash "$browser/scripts/build-android.sh" >/dev/null
+  test ! -e "$default_out/obj/old-intermediate.dex"
+  [[ -n "$(find "$src/out" -path '*/previous/obj/old-intermediate.dex' -print -quit)" ]] || \
+    fail "旧编译产物没有保留在归档目录"
   if grep -Fq 'host_cpu =' "$src/out/AegisAndroid/args.gn"; then
     fail "原生 x64 构建写入了模拟宿主参数"
   fi

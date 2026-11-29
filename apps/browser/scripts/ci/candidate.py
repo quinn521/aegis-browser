@@ -63,6 +63,7 @@ def android_tools_digest(src):
         'third_party/android_build_tools',
         'third_party/androidx/cipd',
         'third_party/android_system_sdk/cipd',
+        'third_party/r8/cipd',
         'third_party/android_sdk/public/build-tools',
         'third_party/android_sdk/public/platforms',
         'third_party/android_toolchain/ndk/source.properties',
@@ -94,20 +95,6 @@ def require_android_candidate_paths(out):
                  tracking / 'build-number.json.tmp', out / 'apks'):
         if path.is_symlink():
             raise ValueError(f'Android candidate output must not use symlinks: {path}')
-
-
-def android_output_cache(out, input_key, *, complete=False):
-    marker = out / '.aegis-android-cache-inputs'
-    if marker.is_symlink():
-        raise ValueError(f'Android build cache marker must be a real file: {marker}')
-    if complete:
-        with marker.open('x', encoding='ascii') as handle:
-            handle.write(input_key + '\n')
-        return
-    if marker.is_file() and marker.read_text(encoding='ascii').strip() == input_key:
-        marker.unlink()  # An interrupted or rejected build cannot qualify its intermediates for reuse.
-    elif any(path.name != '.aegis-ci' for path in out.iterdir()):
-        raise ValueError(f'Android build cache does not match these inputs; preserve {out} and rebuild in a fresh output directory')
 
 
 @contextmanager
@@ -469,6 +456,7 @@ def build(name, evidence):
             if name == 'android':
                 # The APK output moved; preserve the version floor from the old output directory.
                 counters.append(out.parent / 'AegisAndroid/.aegis-ci/build-number.json')
+                counters.extend(out.parent.glob('.aegis-apk-history.AegisAndroid.*/previous/.aegis-ci/build-number.json'))
             previous = max((json.loads(path.read_text())['number'] for path in counters if path.exists()), default=0)
             app_info = out / 'Aegis Browser.app/Contents/Info.plist'
             if name == 'mac' and app_info.exists():

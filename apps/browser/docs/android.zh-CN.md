@@ -62,7 +62,7 @@ sha256sum "$out/AegisAndroid/apks/ChromePublic.apk" \
 
 默认产品用 `pnpm --filter @gcsa-aegis/browser package:android` 生成侧载包 `apps/browser/dist/GCSA-aegis.apk`，启动器名称为 `GCSA-aegis`。打包会核对 `out/AegisAndroid` 中默认构建写入的 APK 摘要与 Git 依赖快照。清单的 `packagingToolchain` 字段记录打包时观察到的工具链。回执缺失或 APK 被替换时，重跑默认构建。内部配置使用 `out/AegisAndroidInternalAlpha` 或 `out/AegisAndroidInternalDebug`。
 
-只有输出目录记录了输入完全一致的已完成构建，APK 构建才会复用中间产物。缓存检查失败时，先归档现有输出目录，再在预期路径使用新目录重新构建。
+APK 构建从空输出目录开始，直接调用 Chromium 固定版本的 GN 和 Ninja。旧输出归档到同级目录，构建失败时会恢复旧输出。
 
 在专用设备上运行生成的 Chromium launcher。它会安装 `AegisAccessOptionsTest.apk` 和 `ChromiumNetTestSupport.apk`，并推送测试数据。专用测试 APK 会替换已安装的 `com.gcsa.aegis`。
 

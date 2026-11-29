@@ -309,21 +309,15 @@ class CandidateTests(unittest.TestCase):
                     ci.require_android_candidate_paths(output)
                 self.assertEqual(list(target.iterdir()), [])
 
-    def test_android_cache_refuses_unbound_and_superseded_intermediates(self):
+    def test_android_tool_digest_tracks_installed_r8_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory)
-            ci.android_output_cache(output, 'source-a')
-            library = output / 'libchrome.so'
-            library.write_bytes(b'compiled by source A')
-            with self.assertRaisesRegex(ValueError, 'cache does not match'):
-                ci.android_output_cache(output, 'source-a')
-            ci.android_output_cache(output, 'source-a', complete=True)
-            with self.assertRaisesRegex(ValueError, 'cache does not match'):
-                ci.android_output_cache(output, 'source-b')
-            ci.android_output_cache(output, 'source-a')
-            with self.assertRaisesRegex(ValueError, 'cache does not match'):
-                ci.android_output_cache(output, 'source-a')
-            self.assertEqual(library.read_bytes(), b'compiled by source A')
+            source = Path(directory)
+            jar = source / 'third_party/r8/cipd/lib/r8.jar'
+            jar.parent.mkdir(parents=True)
+            jar.write_bytes(b'R8 A')
+            original = ci.android_tools_digest(source)
+            jar.write_bytes(b'R8 B')
+            self.assertNotEqual(ci.android_tools_digest(source), original)
 
     def test_android_candidate_requires_ninja_to_replace_cached_apk(self):
         with tempfile.TemporaryDirectory() as directory:

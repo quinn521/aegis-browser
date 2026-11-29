@@ -103,6 +103,13 @@ verify_android_source_unchanged() {
     return 1
   fi
 }
+gn_bin="$SRC/buildtools/linux64/gn"
+ninja_bin="$SRC/third_party/ninja/ninja"
+if [[ ! -x "$gn_bin" || ! -x "$ninja_bin" ]]; then
+  echo 'Android builds require the pinned Chromium GN and Ninja binaries.' >&2
+  exit 1
+fi
+ensure_depot_tools_on_path
 if [[ -n "$bundle_profile" ]]; then
   if [[ ! "${GITHUB_RUN_ID:-}" =~ ^[1-9][0-9]{0,15}$ || "${GITHUB_RUN_ATTEMPT:-}" != 1 ||
         ! "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ||
@@ -111,7 +118,6 @@ if [[ -n "$bundle_profile" ]]; then
     echo "Android App Bundle requires a new output directory for this producer run." >&2
     exit 1
   fi
-  ensure_depot_tools_on_path
   cd "$SRC"
   mkdir -p out
   mkdir "$OUT"
@@ -132,11 +138,11 @@ if [[ -n "$bundle_profile" ]]; then
     fi
   fi
   args="$(printf '%s\n%s' "$args" 'debuggable_apks = false')"
-  args="$(gn format --stdin <<< "$args")"
-  gn gen "$OUT" --args="$args"
-  aegis_android_verify_gn_args "$OUT" default
+  args="$("$gn_bin" format --stdin <<< "$args")"
+  "$gn_bin" gen "$OUT" --args="$args"
+  aegis_android_verify_gn_args "$OUT" default "$gn_bin"
   verified_bundle_args="$(git hash-object --no-filters -- "$OUT/args.gn")"
-  autoninja -C "$OUT" chrome_public_bundle
+  "$ninja_bin" -C "$OUT" chrome_public_bundle
   if [[ -L "$OUT/args.gn" || "$(git hash-object --no-filters -- "$OUT/args.gn")" != "$verified_bundle_args" ]]; then
     echo "Android App Bundle GN arguments changed during compilation." >&2
     exit 1
@@ -178,18 +184,6 @@ print(json.dumps({
 PYINPUT
 }
 
-android_record_output_cache() {
-  python3 -B - "$ROOT_DIR/scripts" "$OUT" "$1" "$2" <<'PYCACHE'
-from pathlib import Path
-import sys
-
-sys.path.insert(0, sys.argv[1])
-from ci.candidate import android_output_cache
-
-android_output_cache(Path(sys.argv[2]), sys.argv[3], complete=sys.argv[4] == 'complete')
-PYCACHE
-}
-
 build_profile_apks() (
   local profile="$1" args="$2"
   local -a names=(ChromePublic.apk) targets=(chrome_public_apk)
@@ -197,96 +191,59 @@ build_profile_apks() (
     names+=(AegisAccessOptionsTest.apk)
     targets+=(aegis_access_options_test_apk)
   fi
-  local -a artifacts=()
   local name apk product_status
   product_status="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all --ignore-submodules=none)"
   if [[ -z "$product_sha" || "$product_sha" != "$(git -C "$REPO_ROOT" rev-parse HEAD)" || -n "$product_status" ]]; then
     echo "Android APK builds require a clean product checkout." >&2
     exit 1
   fi
-  for name in "${names[@]}"; do
-    artifacts+=("$name" "$name.idsig")
-  done
-
-  ensure_depot_tools_on_path
   cd "$SRC"
-  mkdir -p "$OUT"
-  args="$(gn format --stdin <<< "$args")"
-  local cache_key
-  cache_key="$(printf '%s\0' "$product_sha" "$verified_source" "$profile" "$host_arch" "$args" |
-    git hash-object --stdin)"
-  android_record_output_cache "$cache_key" begin
-  local backup="$OUT/.aegis-apk-build.lock"
-  if ! mkdir "$backup"; then
-    echo "Another APK build holds $backup." >&2
+  args="$("$gn_bin" format --stdin <<< "$args")"
+  if [[ -e "$OUT" && ! -d "$OUT" ]]; then
+    echo "Android APK output must be a directory: $OUT" >&2
     exit 1
   fi
-  local prepared=0 committed=0
+  mkdir -p "$SRC/out"
+  local history started=0 committed=0
+  history="$(mktemp -d "$SRC/out/.aegis-apk-history.${OUT##*/}.XXXXXX")"
   cleanup_apk_build() {
-    local rc=$? index name apk
+    local rc=$?
     trap - EXIT
     set +e
-    for ((index = 0; index < prepared; index++)); do
-      name="${artifacts[$index]}"
-      apk="$OUT/apks/$name"
-      if [[ "$committed" == 1 ]]; then
-        [[ ! -f "$backup/$name" ]] || unlink "$backup/$name"
-      elif [[ ! -L "$OUT/apks" && ( ! -d "$apk" || -L "$apk" ) ]]; then
-        [[ ! -e "$apk" && ! -L "$apk" ]] || unlink "$apk"
-        if [[ -f "$backup/$name" ]]; then
-          mv "$backup/$name" "$apk"
-        fi
+    if [[ "$committed" == 0 ]]; then
+      if [[ "$started" == 1 && ( -e "$OUT" || -L "$OUT" ) ]]; then
+        mv "$OUT" "$history/failed"
       fi
-    done
-    if [[ "$committed" == 0 && -f "$OUT/.aegis-android-cache-inputs" ]]; then
-      unlink "$OUT/.aegis-android-cache-inputs"
+      if [[ -d "$history/previous" && ! -e "$OUT" && ! -L "$OUT" ]]; then
+        mv "$history/previous" "$OUT"
+      fi
     fi
-    [[ ! -f "$backup/receipt" ]] || unlink "$backup/receipt"
-    rmdir "$backup" || echo "APK recovery files remain at $backup." >&2
+    rmdir "$history" 2>/dev/null || echo "Android build history: $history" >&2
     exit "$rc"
   }
   trap cleanup_apk_build EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
-  if [[ -f "$OUT/build.ninja" ]] &&
-      ! aegis_android_gn_args_match <(printf '%s\n' "$args") "$OUT/args.gn"; then
-    if [[ "$profile" != default ]]; then
-      echo "已有内部 Android 构建参数与当前配置不同；请先核对并重新生成，禁止沿用旧构建图。" >&2
-    else
-      echo "已有 Android 构建参数与当前配置不同；请先核对并重新生成，禁止沿用旧构建图。" >&2
-    fi
-    exit 1
-  fi
-  gn gen "$OUT" --args="$args"
-  aegis_android_verify_gn_args "$OUT" "$profile"
+  # Start with an empty graph. Prior outputs remain available for rollback and inspection.
+  [[ ! -d "$OUT" ]] || mv "$OUT" "$history/previous"
+  started=1
+  mkdir "$OUT"
+  "$gn_bin" gen "$OUT" --args="$args"
+  aegis_android_verify_gn_args "$OUT" "$profile" "$gn_bin"
 
   local inputs
   inputs="$(android_apk_inputs)"
-  # A restored APK may be newer than its graph. Build every required APK again.
-  for name in "${artifacts[@]}"; do
-    apk="$OUT/apks/$name"
-    if [[ -L "$OUT/apks" || -L "$apk" || ( -e "$apk" && ! -f "$apk" ) ]]; then
-      echo "Android APK output must use real paths inside $OUT." >&2
-      exit 1
-    fi
-    if [[ -f "$apk" ]]; then
-      mv "$apk" "$backup/$name"
-    fi
-    prepared=$((prepared + 1))
-  done
-
   echo "Building Android $profile APKs at $OUT…"
-  autoninja -C "$OUT" "${targets[@]}"
-  for name in "${artifacts[@]}"; do
-    apk="$OUT/apks/$name"
-    if [[ -L "$OUT/apks" || -L "$apk" || ( -e "$apk" && ! -f "$apk" ) ]]; then
-      echo "Android APK output must use real paths inside $OUT." >&2
-      exit 1
-    fi
-  done
+  "$ninja_bin" -C "$OUT" "${targets[@]}"
   for name in "${names[@]}"; do
     apk="$OUT/apks/$name"
-    if [[ ! -f "$apk" ]]; then
+    if [[ -L "$OUT/apks" || -L "$apk" || ! -f "$apk" ]]; then
       echo "Missing real APK from the Android $profile build: $apk" >&2
+      exit 1
+    fi
+    if [[ -L "$apk.idsig" || ( -e "$apk.idsig" && ! -f "$apk.idsig" ) ]]; then
+      echo "Invalid APK signature path: $apk.idsig" >&2
       exit 1
     fi
   done
@@ -295,9 +252,8 @@ build_profile_apks() (
     echo "Android APK build inputs changed during compilation." >&2
     exit 1
   fi
-  android_record_output_cache "$cache_key" complete
   if [[ "$profile" == default ]]; then
-    python3 -B - "$OUT/apks/ChromePublic.apk" "$inputs" > "$backup/receipt" <<'PYRECEIPT'
+    python3 -B - "$OUT/apks/ChromePublic.apk" "$inputs" > "$OUT/.aegis-default-apk.json.tmp" <<'PYRECEIPT'
 import hashlib
 import json
 import sys
@@ -313,7 +269,7 @@ PYRECEIPT
       echo "Android default APK receipt path must be a file." >&2
       exit 1
     fi
-    mv -f "$backup/receipt" "$OUT/.aegis-default-apk.json"
+    mv -f "$OUT/.aegis-default-apk.json.tmp" "$OUT/.aegis-default-apk.json"
   fi
   committed=1
   for name in "${names[@]}"; do
