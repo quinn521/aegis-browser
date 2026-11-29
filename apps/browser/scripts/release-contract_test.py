@@ -165,6 +165,21 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'new-function'):
             self.validate(receipt)
 
+    def test_android_receipt_requires_default_access_options_admission(self):
+        browser = Path(__file__).resolve().parents[1]
+        features, sha = contract.load(browser)
+        feature_id = 'android-access-options-admission'
+        admission = next(feature for feature in features['features'] if feature['id'] == feature_id)
+        self.assertEqual(admission['platforms'], ['android-arm64'])
+        entry = self.receipt()['featureChecks']['kAegisEnabled']
+        receipt = {'featureContractSha256': sha, 'featureChecks': {
+            feature['id']: entry for feature in features['features'] if feature['id'] != feature_id}}
+        with self.assertRaisesRegex(ValueError, feature_id):
+            contract.validate_features(receipt, features, sha, 'android-arm64', self.root)
+        contract.validate_features(receipt, features, sha, 'mac-arm64', self.root)
+        receipt['featureChecks'][feature_id] = entry
+        contract.validate_features(receipt, features, sha, 'android-arm64', self.root)
+
     def test_passed_receipt_needs_nonzero_real_log(self):
         good = self.receipt()
         self.validate(good)

@@ -324,7 +324,7 @@ class CandidateTests(unittest.TestCase):
             jar.write_bytes(b'R8 B')
             self.assertNotEqual(ci.android_tools_digest(source), original)
 
-    def test_android_candidate_requires_ninja_to_replace_cached_apk(self):
+    def test_android_candidate_requires_a_real_apk_in_its_run_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             default_apk = root / 'AegisAndroid/apks/ChromePublic.apk'
@@ -332,30 +332,15 @@ class CandidateTests(unittest.TestCase):
             default_apk.write_bytes(b'packageable default apk')
             default_receipt = default_apk.parent.parent / '.aegis-default-apk.json'
             default_receipt.write_text('default receipt')
-            output = root / ci.PLATFORMS['android'][-1]
+            output = root / ci.PLATFORMS['android'][-1] / 'run'
             apk = output / 'apks/ChromePublic.apk'
             apk.parent.mkdir(parents=True)
-            apk.write_bytes(b'cached internal apk')
+            with self.assertRaisesRegex(ValueError, 'did not produce a real APK'):
+                ci.require_android_candidate_apk(output)
+            apk.write_bytes(b'fresh default apk')
             signature = apk.with_suffix('.apk.idsig')
-            signature.write_bytes(b'cached signature')
-            with self.assertRaisesRegex(ValueError, 'did not produce a new APK'):
-                with ci.fresh_android_candidate_apk(output):
-                    self.assertFalse(apk.exists())
-                    self.assertFalse(signature.exists())
-            with self.assertRaisesRegex(RuntimeError, 'failure after signing'):
-                with ci.fresh_android_candidate_apk(output):
-                    apk.write_bytes(b'new apk')
-                    signature.write_bytes(b'new signature')
-                    raise RuntimeError('failure after signing')
-            self.assertEqual(apk.read_bytes(), b'cached internal apk')
-            self.assertEqual(signature.read_bytes(), b'cached signature')
-            with ci.fresh_android_candidate_apk(output):
-                self.assertFalse(apk.exists())
-                apk.write_bytes(b'fresh default apk')
-                signature.write_bytes(b'fresh signature')
-            self.assertEqual(apk.read_bytes(), b'fresh default apk')
-            self.assertEqual(signature.read_bytes(), b'fresh signature')
-            self.assertEqual(list(output.iterdir()), [apk.parent])
+            signature.write_bytes(b'fresh signature')
+            ci.require_android_candidate_apk(output)
             self.assertEqual(default_apk.read_bytes(), b'packageable default apk')
             self.assertEqual(default_receipt.read_text(), 'default receipt')
 
@@ -402,6 +387,7 @@ class CandidateTests(unittest.TestCase):
                               'cat effective-args.json\n')
                 ninja.write_text('#!/bin/sh\nset -eu\ntouch ninja-invoked\n'
                                  'mkdir -p "$2/apks"\nprintf APK > "$2/apks/ChromePublic.apk"\n'
+                                 'printf idsig > "$2/apks/ChromePublic.apk.idsig"\n'
                                  'printf "\\n# changed during compilation\\n" >> "$2/args.gn"\n')
                 for tool in (gn, ninja):
                     tool.chmod(0o755)
@@ -449,7 +435,9 @@ class CandidateTests(unittest.TestCase):
                 self.assertEqual(json.loads(current_counter.read_text())['number'], counter)
                 self.assertEqual((source / 'ninja-invoked').exists(), ninja_changes_args)
                 self.assertFalse((evidence / 'candidate.apk').exists())
-                self.assertEqual(list(current_counter.parents[1].glob('*/apks/ChromePublic.apk')), [])
+                for name in ('ChromePublic.apk', 'ChromePublic.apk.idsig'):
+                    self.assertEqual(len(list(current_counter.parents[1].glob(f'*/apks/{name}'))),
+                                     2 if ninja_changes_args else 0)
                 self.assertEqual(len(list(current_counter.parents[1].glob('*/args.gn'))),
                                  2 if ninja_changes_args else int(log == 'gn-profile.log'))
                 if not ninja_changes_args:

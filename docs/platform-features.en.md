@@ -62,6 +62,7 @@ Source: supported by source or the product contract. Partial: defined difference
 | DevTools and MCP connection isolation | Source | Source | Source | Partial |
 | Windows account, local core and diagnostic sharing | Not ported | Source | Not ported | Not ported |
 | Mac internal Access Options | Source | Not ported | Not ported | Not ported |
+| Android Access Options channel admission | Not ported | Not ported | Source | Not ported |
 
 ## iOS scope and evidence
 
@@ -494,6 +495,14 @@ Runtime acceptance not completed for this item in this work。
 `mac-access-options` — This item describes the macOS implementation. It is not ported to this platform and does not describe other account or proxy capabilities.
 
 Source：[apps/browser/overlay/chrome/browser/aegis/access/access_options_service.cc](../apps/browser/overlay/chrome/browser/aegis/access/access_options_service.cc) · [apps/browser/overlay/chrome/browser/aegis/access/access_options_store.cc](../apps/browser/overlay/chrome/browser/aegis/access/access_options_store.cc)
+
+Runtime acceptance not completed for this item in this work。
+
+### Android Access Options channel admission
+
+`android-access-options-admission` — This entry tracks channel admission for the standard Android APK.
+
+Source：[apps/browser/patches-android/0361-open-android-access-options-from-trusted-tab.patch](../apps/browser/patches-android/0361-open-android-access-options-from-trusted-tab.patch)
 
 Runtime acceptance not completed for this item in this work。
 

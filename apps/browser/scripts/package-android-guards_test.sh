@@ -321,13 +321,16 @@ EOF
   local java_dependency="$src/third_party/android_deps/cipd/libs/fixture.jar"
   local webui_dependency="$src/third_party/node/node_modules/fixture/bundler.js"
   local chromium_node="$src/third_party/node/linux/node-linux-x64/bin/node"
+  local turbine="$src/third_party/turbine/cipd/turbine"
   mkdir -p "$(dirname "$aapt2")" "$src/build/config" "$(dirname "$java_dependency")" \
-    "$(dirname "$webui_dependency")" "$(dirname "$chromium_node")" "$src/third_party/gperf/cipd/bin"
+    "$(dirname "$webui_dependency")" "$(dirname "$chromium_node")" "$(dirname "$turbine")" \
+    "$src/third_party/gperf/cipd/bin"
   printf 'aapt2 build tool original\n' > "$aapt2"
   printf 'Linux gperf package\n' > "$src/third_party/gperf/cipd/bin/gperf"
   printf 'Java dependency original\n' > "$java_dependency"
   printf 'WebUI dependency original\n' > "$webui_dependency"
   printf 'Chromium Node binary original\n' > "$chromium_node"
+  printf 'Turbine compiler original\n' > "$turbine"
   printf 'checkout_android = true\n' > "$src/build/config/gclient_args.gni"
   export CHROMIUM_ROOT="$fixture/chromium" DEPOT_TOOLS_DIR="$tools" PYTHONDONTWRITEBYTECODE=1
   export PATH="$tools:$PATH" AEGIS_ANDROID_ALLOW_ARM64_HOST=1 AEGIS_ANDROID_MIN_FREE_GB=0
@@ -345,6 +348,10 @@ EOF
   expect_failure "WebUI 工具变化后仍接受旧 APK 回执" "receipt does not match the staged APK or its source" \
     env DIST_DIR="$fixture/webui-dependency-drift-dist" bash "$browser/scripts/package-android.sh"
   printf 'WebUI dependency original\n' > "$webui_dependency"
+  printf 'Turbine compiler modified\n' > "$turbine"
+  expect_failure "Java 编译器变化后仍接受旧 APK 回执" "receipt does not match the staged APK or its source" \
+    env DIST_DIR="$fixture/turbine-drift-dist" bash "$browser/scripts/package-android.sh"
+  printf 'Turbine compiler original\n' > "$turbine"
   node - "$fixture/dist/"*.build-identity.json "$chromium_base" <<'NODE'
 const assert = require('node:assert/strict');
 const identity = require(process.argv[2]);

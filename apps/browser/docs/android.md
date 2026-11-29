@@ -79,6 +79,8 @@ Run the generated Chromium launcher on a dedicated device. It installs `AegisAcc
 
 Verify A210-01/02 on physical arm64 hardware using the corresponding product APK and record the device, OS and artifact digest with each result.
 
+For the `android-access-options-admission` receipt, install the exact default APK on an isolated device and open an ordinary HTTP(S) tab. Open the browser menu and confirm standard items such as New tab are visible. Check that the Access Options row and dialog are absent, then retain the menu capture and device log with the APK digest. Record the internal Alpha or DEV instrumentation results separately.
+
 ## Acceptance criteria
 
 1. Verify the complete source trees against the Android pin and both series listed in its patch directory, then check the product version.

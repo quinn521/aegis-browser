@@ -73,6 +73,8 @@ APK 构建从空输出目录开始，直接调用 Chromium 固定版本的 GN �
 
 随后用对应产品 APK 在 arm64 真机验证 A210-01/02，每份结果记录设备、系统与 APK 摘要。
 
+`android-access-options-admission` 的回执使用本次普通 APK。在隔离设备安装后打开普通 HTTP(S) 标签，打开浏览器菜单并确认「新标签页」等标准菜单项已显示。核对 Access Options 一行及对话框均未显示，保留菜单快照、设备日志与 APK 摘要。内部 Alpha 或 DEV 的专用测试结果单独记录。
+
 ## 验收条件
 
 1. 按 Android pin 和对应补丁目录中的两套序列核对完整源码树及产品版本。

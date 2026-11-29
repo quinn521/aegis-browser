@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """专用构建机的三平台候选流程；失败保留源码、产物及日志。"""
 import argparse
-from contextlib import contextmanager, nullcontext
 import datetime as dt
 import hashlib
 import importlib.util
@@ -65,6 +64,8 @@ def android_tools_digest(src):
         'third_party/androidx/cipd',
         'third_party/android_system_sdk/cipd',
         'third_party/r8/cipd',
+        'third_party/turbine/cipd',
+        'third_party/kotlinc/current',
         'third_party/android_sdk/public/build-tools',
         'third_party/android_sdk/public/platforms',
         'third_party/android_toolchain/ndk/source.properties',
@@ -100,41 +101,13 @@ def require_android_candidate_paths(out):
             raise ValueError(f'Android candidate output must not use symlinks: {path}')
 
 
-@contextmanager
-def fresh_android_candidate_apk(out):
+def require_android_candidate_apk(out):
     apk = out / 'apks/ChromePublic.apk'
     signature = apk.with_suffix('.apk.idsig')
-    artifacts = (apk, signature)
-    if (apk.parent.is_symlink() or (apk.parent.exists() and not apk.parent.is_dir())
-            or any(path.is_symlink() or (path.exists() and not path.is_file()) for path in artifacts)):
-        raise ValueError(f'Android APK output must use real paths inside {out}')
-    backup = Path(tempfile.mkdtemp(prefix='.aegis-candidate-apk-', dir=out))
-    prepared = []
-    try:
-        for path in artifacts:
-            if path.is_file():
-                path.rename(backup / path.name)
-            prepared.append(path)
-        yield
-        if apk.parent.is_symlink() or not apk.is_file() or any(path.is_symlink() for path in artifacts):
-            raise ValueError(f'Android candidate build did not produce a new APK: {apk}')
-        if signature.exists() and not signature.is_file():
-            raise ValueError(f'Android candidate produced an invalid APK signature path: {signature}')
-    except BaseException:
-        if not apk.parent.is_symlink() and (not apk.parent.exists() or apk.parent.is_dir()):
-            for path in prepared:
-                if not path.is_dir() or path.is_symlink():
-                    path.unlink(missing_ok=True)
-                    old = backup / path.name
-                    if old.is_file():
-                        old.rename(path)
-        raise
-    else:
-        for path in prepared:
-            (backup / path.name).unlink(missing_ok=True)
-    finally:
-        if not any(backup.iterdir()):
-            backup.rmdir()
+    if apk.parent.is_symlink() or apk.is_symlink() or not apk.is_file():
+        raise ValueError(f'Android candidate build did not produce a real APK: {apk}')
+    if signature.is_symlink() or (signature.exists() and not signature.is_file()):
+        raise ValueError(f'Android candidate produced an invalid APK signature path: {signature}')
 
 
 def system_tool(name):
@@ -518,22 +491,22 @@ def build(name, evidence):
                     run(['bash', profile_script, '--verify', out, 'default', gn],
                         src, evidence / 'gn-profile.log', src, minimum)
                     write_json(counter, next_counter)
-                with fresh_android_candidate_apk(out) if name == 'android' else nullcontext():
-                    run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets],
-                        src, evidence / 'build.log', src, minimum)
-                    if name == 'android':
-                        if args_file.is_symlink() or not args_file.is_file() or args_file.read_bytes() != verified_args:
-                            raise ValueError('Android candidate GN arguments changed during compilation')
-                        require_visible_android_product_inputs(ROOT)
-                        if git(ROOT, 'rev-parse', 'HEAD') != product_commit or product_status(ROOT):
-                            raise ValueError('Android product inputs changed during compilation')
-                        if (git(src, 'rev-parse', 'HEAD^{tree}') != source_tree
-                                or git(src / 'v8', 'rev-parse', 'HEAD^{tree}') != v8_tree):
-                            raise ValueError('Android source trees changed during compilation')
-                        if android_dependency_digest(src, BROWSER) != dependency_digest:
-                            raise ValueError('Android Git dependencies changed during compilation')
-                        if android_tools_digest(src) != tools_digest:
-                            raise ValueError('Android build tools changed during compilation')
+                run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets],
+                    src, evidence / 'build.log', src, minimum)
+                if name == 'android':
+                    require_android_candidate_apk(out)
+                    if args_file.is_symlink() or not args_file.is_file() or args_file.read_bytes() != verified_args:
+                        raise ValueError('Android candidate GN arguments changed during compilation')
+                    require_visible_android_product_inputs(ROOT)
+                    if git(ROOT, 'rev-parse', 'HEAD') != product_commit or product_status(ROOT):
+                        raise ValueError('Android product inputs changed during compilation')
+                    if (git(src, 'rev-parse', 'HEAD^{tree}') != source_tree
+                            or git(src / 'v8', 'rev-parse', 'HEAD^{tree}') != v8_tree):
+                        raise ValueError('Android source trees changed during compilation')
+                    if android_dependency_digest(src, BROWSER) != dependency_digest:
+                        raise ValueError('Android Git dependencies changed during compilation')
+                    if android_tools_digest(src) != tools_digest:
+                        raise ValueError('Android build tools changed during compilation')
                 result['build'] = 'passed'
                 if name != 'android':
                     for target in targets[1:3]:

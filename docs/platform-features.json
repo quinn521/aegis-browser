@@ -3544,6 +3544,69 @@
           "evidence": []
         }
       }
+    },
+    {
+      "id": "android-access-options-admission",
+      "name": {
+        "zh-CN": "Android Access Options 渠道准入",
+        "en": "Android Access Options channel admission",
+        "zh-TW": "Android Access Options 渠道准入"
+      },
+      "platforms": {
+        "macOS": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项跟踪 Android 普通 APK 的渠道准入。",
+            "en": "This entry tracks channel admission for the standard Android APK.",
+            "zh-TW": "此項追蹤 Android 一般 APK 的渠道准入。"
+          },
+          "source": [
+            "apps/browser/patches-android/0361-open-android-access-options-from-trusted-tab.patch"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Windows": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项跟踪 Android 普通 APK 的渠道准入。",
+            "en": "This entry tracks channel admission for the standard Android APK.",
+            "zh-TW": "此項追蹤 Android 一般 APK 的渠道准入。"
+          },
+          "source": [
+            "apps/browser/patches-android/0361-open-android-access-options-from-trusted-tab.patch"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Android": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "DEV 和内部 Alpha 源码接入只读入口。普通产品 APK 的菜单和对话框拒绝仍待真机验收。",
+            "en": "DEV and internal Alpha include the read-only entry. Denial of the menu entry and dialog in the standard APK awaits physical-device acceptance.",
+            "zh-TW": "DEV 與內部 Alpha 原始碼接入唯讀入口。一般產品 APK 的選單與對話框拒絕仍待實機驗收。"
+          },
+          "source": [
+            "apps/browser/patches-android/0361-open-android-access-options-from-trusted-tab.patch",
+            "apps/browser/scripts/android-build-profile_test.sh"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "iOS": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项跟踪 Android 普通 APK 的渠道准入。",
+            "en": "This entry tracks channel admission for the standard Android APK.",
+            "zh-TW": "此項追蹤 Android 一般 APK 的渠道准入。"
+          },
+          "source": [
+            "apps/browser/patches-android/0361-open-android-access-options-from-trusted-tab.patch"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        }
+      }
     }
   ]
 }
