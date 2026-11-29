@@ -29,6 +29,7 @@ class Profile;
 
 namespace content {
 class RenderFrameHost;
+class RenderProcessHost;
 class StoragePartition;
 class WebContents;
 }
@@ -50,7 +51,7 @@ class AccessProxyingURLTrackedRequest;
 // remain bound to one stable logical request identity. Search/browser-process
 // prefetch outside LoadingPredictor, explicit ServiceWorker update-check,
 // preconnect,
-// WebSocket, BFCache, and prerender remain later slices.
+// BFCache and prerender remain later slices.
 // Each request is re-evaluated from its browser-owned attribution source and the
 // latest published Access state
 // before it may reach the target Network Service factory.
@@ -84,6 +85,15 @@ class AccessProxyingURLLoaderFactory : public network::mojom::URLLoaderFactory {
   AccessProxyingURLLoaderFactory& operator=(
       const AccessProxyingURLLoaderFactory&) = delete;
   ~AccessProxyingURLLoaderFactory() override;
+
+#if BUILDFLAG(IS_MAC)
+  static void PrepareWebSocketAccessRoute(
+      content::RenderProcessHost& process,
+      content::RenderFrameHost* creator_frame,
+      const GURL& url,
+      base::OnceCallback<void(
+          int, network::mojom::AegisAccessWebSocketRoutePtr)> callback);
+#endif
 
   static void MaybeProxyDocumentSubresource(
       Profile* profile,

@@ -11,10 +11,13 @@
 #include "base/check.h"
 #include "base/uuid.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/ptr_util.h"
+#include "base/memory/ref_counted.h"
 #include "base/memory/weak_ptr.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/supports_user_data.h"
+#include "base/timer/timer.h"
 #include "chrome/browser/aegis/access/access_browser_request_adapter.h"
 #include "chrome/browser/aegis/access/access_navigation_retry_tab_helper.h"
 #include "chrome/browser/aegis/access/access_site_proxy_bubble_controller.h"
@@ -31,6 +34,7 @@
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/page.h"
 #include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_process_host.h"
 // BindOnce 在创建异步回调时需要完整类型来检查分区指针的绑定约束。
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/web_contents.h"
@@ -41,6 +45,7 @@
 #include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/cpp/url_loader_completion_status.h"
 #include "url/origin.h"
+#include "url/url_constants.h"
 
 namespace aegis::access {
 namespace {
@@ -339,6 +344,43 @@ class BrowserContextData : public base::SupportsUserData::Data {
   BrowserContextData& operator=(const BrowserContextData&) = delete;
   ~BrowserContextData() override = default;
 
+#if BUILDFLAG(IS_MAC)
+  static base::ScopedClosureRunner ReserveWebSocketPreparation(Profile* profile) {
+    auto* self = GetOrCreate(profile);
+    constexpr size_t kMaxPendingWebSocketPreparations = 128;
+    if (self->pending_websocket_preparations_ >=
+        kMaxPendingWebSocketPreparations) {
+      return {};
+    }
+    ++self->pending_websocket_preparations_;
+    return base::ScopedClosureRunner(base::BindOnce(
+        [](base::WeakPtr<BrowserContextData> context) {
+          if (context)
+            --context->pending_websocket_preparations_;
+        },
+        self->weak_factory_.GetWeakPtr()));
+  }
+  static void RequestWebSocketClose(
+      Profile* profile,
+      const std::string& id,
+      mojo::Remote<network::mojom::AegisAccessWebSocketControl> control) {
+    auto* self = GetOrCreate(profile);
+    auto [found, inserted] =
+        self->pending_websocket_closures_.emplace(id, std::move(control));
+    CHECK(inserted);
+    // Keep the pipe alive until Network Service releases the channel and
+    // closes its receiver. A lost Network Service also destroys the channel.
+    found->second->Close();
+  }
+
+  static void ConfirmWebSocketClose(Profile* profile, const std::string& id) {
+    auto* self = static_cast<BrowserContextData*>(
+        profile->GetUserData(kBrowserContextDataKey));
+    if (self)
+      self->pending_websocket_closures_.erase(id);
+  }
+#endif
+
   static void StartProxying(Profile* profile,
       content::FrameTreeNodeId frame_tree_node_id,
       std::optional<int64_t> navigation_id,
@@ -562,6 +604,11 @@ class BrowserContextData : public base::SupportsUserData::Data {
   std::set<std::unique_ptr<AccessProxyingURLLoaderFactory>, base::UniquePtrComparator> proxies_;
   std::map<uint64_t, std::unique_ptr<PendingDocumentFactory>> pending_documents_;
   uint64_t next_pending_id_ = 0;
+#if BUILDFLAG(IS_MAC)
+  size_t pending_websocket_preparations_ = 0;
+  std::map<std::string, mojo::Remote<network::mojom::AegisAccessWebSocketControl>>
+      pending_websocket_closures_;
+#endif
   base::WeakPtrFactory<BrowserContextData> weak_factory_{this};
 };
 
@@ -754,6 +801,441 @@ void AccessProxyingURLLoaderFactory::BindPrivateFactoryForTesting(
        .owner = owner,
        .attribution_kind = aegis_access::RequestAttributionKind::kProfileOnly},
       factory_builder);
+}
+#endif
+
+#if BUILDFLAG(IS_MAC)
+namespace {
+
+using SocketRouteCallback =
+    base::OnceCallback<void(int, network::mojom::AegisAccessWebSocketRoutePtr)>;
+
+class AccessWebSocketTermination final
+    : public aegis_access::RequestTerminationHandle {
+ public:
+  AccessWebSocketTermination(
+      base::WeakPtr<Profile> profile,
+      std::string request_id,
+      mojo::Remote<network::mojom::AegisAccessWebSocketControl> control)
+      : profile_(std::move(profile)),
+        request_id_(std::move(request_id)),
+        control_(std::move(control)) {}
+
+  void Terminate() override {
+    if (profile_ && control_.is_bound() && control_.is_connected()) {
+      BrowserContextData::RequestWebSocketClose(
+          profile_.get(), request_id_, std::move(control_));
+    }
+  }
+
+  bool WaitsForRemoteTermination() const override {
+    return profile_ && control_.is_bound() && control_.is_connected();
+  }
+
+ private:
+  const base::WeakPtr<Profile> profile_;
+  const std::string request_id_;
+  mojo::Remote<network::mojom::AegisAccessWebSocketControl> control_;
+};
+
+class AccessWebSocketPreparation
+    : public base::RefCounted<AccessWebSocketPreparation> {
+ public:
+  AccessWebSocketPreparation(
+      Profile& profile,
+      content::ChildProcessId process_id,
+      std::optional<content::WeakDocumentPtr> document,
+      aegis_access::BrowserOwnedRequestMetadata metadata,
+      base::ScopedClosureRunner pending_slot,
+      const GURL& url,
+      SocketRouteCallback callback)
+      : profile_(profile.GetWeakPtr()),
+        process_id_(process_id),
+        document_(std::move(document)),
+        metadata_(std::move(metadata)),
+        pending_slot_(std::move(pending_slot)),
+        url_(url),
+        callback_(std::move(callback)) {}
+
+  void Start() {
+    auto* coordinator = AccessServiceCoordinator::GetOrCreate(profile_.get());
+    if (!coordinator) {
+      Finish(net::ERR_NETWORK_CHANGED);
+      return;
+    }
+    coordinator->InitializeForProfile(
+        metadata_.owner,
+        base::BindOnce(&AccessWebSocketPreparation::OnPolicyRestored,
+                       base::WrapRefCounted(this)));
+  }
+
+ private:
+  friend class base::RefCounted<AccessWebSocketPreparation>;
+  ~AccessWebSocketPreparation() = default;
+
+  content::RenderProcessHost* CurrentProcess() const {
+    auto* process = content::RenderProcessHost::FromID(process_id_);
+    if (!profile_ || !process || process->GetBrowserContext() != profile_.get())
+      return nullptr;
+    if (document_) {
+      auto* frame = document_->AsRenderFrameHostIfValid();
+      if (!frame || !frame->GetPage().IsPrimary())
+        return nullptr;
+      if (!IsUnattributedDocument()) {
+        auto frame_metadata =
+            CaptureProxyFactoryMetadata(profile_.get(), frame, std::nullopt);
+        if (!frame_metadata ||
+            !SameAttributionScope(*frame_metadata, metadata_))
+          return nullptr;
+      }
+    }
+    return process;
+  }
+
+  bool IsUnattributedDocument() const {
+    return document_ &&
+           metadata_.attribution_kind !=
+               aegis_access::RequestAttributionKind::kDocument;
+  }
+
+  bool CanDispatch() const {
+    auto* coordinator =
+        profile_ ? AccessServiceCoordinator::Get(profile_.get()) : nullptr;
+    return coordinator && coordinator->CanDispatch(metadata_.owner) &&
+           CurrentProcess();
+  }
+
+  void OnPolicyRestored(bool restored) {
+    auto* process = CurrentProcess();
+    auto* transport =
+        profile_ ? AccessNetworkContextTransport::Get(profile_.get()) : nullptr;
+    if (!restored || !process || !transport || !CanDispatch()) {
+      Finish(net::ERR_NETWORK_CHANGED);
+      return;
+    }
+    transport->BindPrivateContext(
+        metadata_.owner, process->GetStoragePartition()->GetNetworkContext(),
+        base::BindOnce(&AccessWebSocketPreparation::OnContextBound,
+                       base::WrapRefCounted(this)));
+  }
+
+  void OnContextBound(std::shared_ptr<AccessPrivateContextClient> context) {
+    auto* process = CurrentProcess();
+    if (!context || !process || !CanDispatch()) {
+      Finish(net::ERR_NETWORK_CHANGED);
+      return;
+    }
+    context_ = std::move(context);
+    if (!url_.SchemeIs(url::kWsScheme)) {
+      OnEffectiveTargetSelected(/*hsts=*/false);
+      return;
+    }
+    // WebSocket requests always use IsolationInfo::RequestType::kOther.
+    hsts_deadline_.Start(
+        FROM_HERE, base::Seconds(5),
+        base::BindOnce(&AccessWebSocketPreparation::OnHstsLookupTimeout,
+                       base::WrapRefCounted(this)));
+    process->GetStoragePartition()->GetNetworkContext()->IsHSTSActiveForHost(
+        url_.GetHost(), /*is_top_level_nav=*/false,
+        base::BindOnce(&AccessWebSocketPreparation::OnEffectiveTargetSelected,
+                       hsts_weak_factory_.GetWeakPtr()));
+  }
+
+  void OnHstsLookupTimeout() {
+    hsts_weak_factory_.InvalidateWeakPtrs();
+    Finish(net::ERR_TIMED_OUT);
+  }
+
+  void OnEffectiveTargetSelected(bool hsts) {
+    // The HSTS timer owns this operation until a result or the deadline.
+    scoped_refptr<AccessWebSocketPreparation> keep_alive(this);
+    hsts_deadline_.Stop();
+    if (!CanDispatch()) {
+      Finish(net::ERR_NETWORK_CHANGED);
+      return;
+    }
+    if (hsts) {
+      GURL::Replacements replacement;
+      replacement.SetSchemeStr(url::kWssScheme);
+      url_ = url_.ReplaceComponents(replacement);
+    }
+    auto* runtime = AccessPublishedRequestRuntime::Get(profile_.get());
+    const auto* policy = runtime
+                             ? runtime->GetPublishedPolicySnapshot(metadata_.owner)
+                             : nullptr;
+    const auto canonical =
+        aegis_access::CanonicalizeBrowserOwnedRequest(metadata_, url_);
+    if (!policy || !canonical.context ||
+        (IsUnattributedDocument() && !policy->rules.empty())) {
+      Finish(net::ERR_BLOCKED_BY_CLIENT);
+      return;
+    }
+
+    const auto match =
+        aegis_access::EvaluateAccessPolicy(*canonical.context, *policy);
+    const auto disposition = ClassifyPolicyMatch(match);
+    if (disposition == MatchedPolicyDisposition::kBlock) {
+      Finish(net::ERR_BLOCKED_BY_CLIENT);
+      return;
+    }
+    const auto& group = match.effective_proxy_group_id;
+    if (disposition == MatchedPolicyDisposition::kProxy &&
+        (group == AccessSiteProxyBubbleController::LocalProxyGroup(metadata_.owner) ||
+         AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group))) {
+      auto* controller =
+          AccessSiteProxyBubbleController::GetOrCreate(profile_.get());
+      if (!controller) {
+        Finish(net::ERR_PROXY_CONNECTION_FAILED);
+        return;
+      }
+      controller->EnsureLocalCoreForRequest(
+          metadata_.owner, group,
+          base::BindOnce(&AccessWebSocketPreparation::OnCoreReady,
+                         base::WrapRefCounted(this), policy->policy_generation));
+      return;
+    }
+    PublishPolicy(policy->policy_generation);
+  }
+
+  void OnCoreReady(uint64_t expected_policy_generation, bool ready) {
+    if (!ready) {
+      Finish(net::ERR_PROXY_CONNECTION_FAILED);
+      return;
+    }
+    PublishPolicy(expected_policy_generation);
+  }
+
+  void PublishPolicy(uint64_t expected_policy_generation) {
+    if (!CanDispatch() || !context_->is_connected()) {
+      Finish(net::ERR_NETWORK_CHANGED);
+      return;
+    }
+    auto* runtime = AccessPublishedRequestRuntime::Get(profile_.get());
+    auto* transport = AccessNetworkContextTransport::Get(profile_.get());
+    const auto* policy = runtime
+                             ? runtime->GetPublishedPolicySnapshot(metadata_.owner)
+                             : nullptr;
+    const auto common = runtime
+                            ? runtime->CaptureCommonGenerationTupleOnUiThread(
+                                  metadata_.owner)
+                            : std::nullopt;
+    if (!transport || !policy || !common ||
+        policy->policy_generation != expected_policy_generation) {
+      Finish(net::ERR_NETWORK_CHANGED);
+      return;
+    }
+    transport->PublishPrivatePolicy(
+        *policy, *common,
+        base::BindOnce(&AccessWebSocketPreparation::OnPolicyAcknowledged,
+                       base::WrapRefCounted(this), *common));
+  }
+
+  void OnPolicyAcknowledged(const aegis_access::GenerationTuple& expected,
+                           bool acknowledged) {
+    if (!acknowledged || !CanDispatch() || !context_->is_connected()) {
+      Finish(net::ERR_NETWORK_CHANGED);
+      return;
+    }
+    auto* runtime = AccessPublishedRequestRuntime::Get(profile_.get());
+    auto* transport = AccessNetworkContextTransport::Get(profile_.get());
+    const auto* policy = runtime
+                             ? runtime->GetPublishedPolicySnapshot(metadata_.owner)
+                             : nullptr;
+    const auto common = runtime
+                            ? runtime->CaptureCommonGenerationTupleOnUiThread(
+                                  metadata_.owner)
+                            : std::nullopt;
+    const auto canonical =
+        aegis_access::CanonicalizeBrowserOwnedRequest(metadata_, url_);
+    if (!transport || !policy || !common || *common != expected ||
+        !transport->HasCurrentPrivatePolicy(metadata_.owner, expected) ||
+        !canonical.context ||
+        (IsUnattributedDocument() && !policy->rules.empty())) {
+      Finish(net::ERR_NETWORK_CHANGED);
+      return;
+    }
+
+    const auto match =
+        aegis_access::EvaluateAccessPolicy(*canonical.context, *policy);
+    const auto disposition = ClassifyPolicyMatch(match);
+    if (disposition == MatchedPolicyDisposition::kBlock) {
+      Finish(net::ERR_BLOCKED_BY_CLIENT);
+      return;
+    }
+    auto generation = expected;
+    std::string registration;
+    const bool proxy = disposition == MatchedPolicyDisposition::kProxy;
+    if (proxy) {
+      const auto selected = runtime->CaptureProxyGenerationTupleOnUiThread(
+          metadata_.owner, match.effective_proxy_group_id);
+      const auto endpoint = transport->CaptureSelectedProxyEndpoint(
+          metadata_.owner, match.effective_proxy_group_id,
+          canonical.context->exact_host());
+      if (!selected.generations || !endpoint ||
+          endpoint->generations != *selected.generations) {
+        Finish(net::ERR_PROXY_CONNECTION_FAILED);
+        return;
+      }
+      generation = *selected.generations;
+      registration = endpoint->registration_id;
+    }
+
+    auto ownership = canonical.context->ToOwnershipRecord(generation);
+    ownership.route = proxy ? aegis_access::RequestOwnershipRoute::kProxy
+                            : aegis_access::RequestOwnershipRoute::kNative;
+    auto* dispatch = AccessRequestDispatchState::GetOrCreate(profile_.get());
+    if (!dispatch) {
+      Finish(net::ERR_BLOCKED_BY_CLIENT);
+      return;
+    }
+    const auto barrier = dispatch->barriers().EvaluateRequest(ownership);
+    if (barrier.status != aegis_access::RequestDispatchBarrierStatus::kOk ||
+        barrier.decision != aegis_access::RequestDispatchDecision::kAllow ||
+        dispatch->ownership().Register(ownership) !=
+            aegis_access::RequestOwnershipStatus::kOk) {
+      Finish(net::ERR_BLOCKED_BY_CLIENT);
+      return;
+    }
+    mojo::Remote<network::mojom::AegisAccessWebSocketControl> control;
+    auto receiver = control.BindNewPipeAndPassReceiver();
+    control.set_disconnect_with_reason_handler(base::BindOnce(
+        &AccessWebSocketPreparation::OnSocketClosed, profile_, ownership,
+        registration));
+    if (dispatch->ownership().MarkDispatched(
+            ownership.request_id, ownership.owner, ownership.generations,
+            std::make_unique<AccessWebSocketTermination>(
+                profile_, ownership.request_id, std::move(control))) !=
+        aegis_access::RequestOwnershipStatus::kOk) {
+      CompleteOwnership(profile_, ownership);
+      Finish(net::ERR_BLOCKED_BY_CLIENT);
+      return;
+    }
+
+    using network::mojom::AegisAccessAttribution;
+    auto binding = network::mojom::AegisAccessFactoryBinding::New();
+    binding->owner = context_->owner_for_binding();
+    binding->incarnation = context_->incarnation();
+    binding->attribution =
+        document_ && !IsUnattributedDocument()
+            ? AegisAccessAttribution::kDocument
+            : AegisAccessAttribution::kProfileOnly;
+    binding->document_token = metadata_.document_token;
+    if (metadata_.top_frame_site)
+      binding->top_frame_site = metadata_.top_frame_site->GetURL();
+
+    auto envelope = network::mojom::AegisAccessRequestEnvelope::New();
+    envelope->request_token = metadata_.request_id;
+    envelope->incarnation = context_->incarnation();
+    envelope->target = url_;
+    envelope->method = "GET";
+    envelope->generations = network::mojom::AegisAccessGenerations::New(
+        generation.policy_generation, generation.identity_generation,
+        generation.selection_generation, generation.network_epoch,
+        generation.base_proxy_config_generation);
+    envelope->registration_id = std::move(registration);
+    Finish(net::OK, network::mojom::AegisAccessWebSocketRoute::New(
+                        std::move(binding), std::move(envelope),
+                        std::move(receiver)));
+  }
+
+  static void OnSocketClosed(
+      base::WeakPtr<Profile> profile,
+      const aegis_access::RequestOwnershipRecord& record,
+      const std::string& registration,
+      uint32_t reason,
+      const std::string& description) {
+    if (!profile)
+      return;
+    BrowserContextData::ConfirmWebSocketClose(profile.get(), record.request_id);
+    if (!registration.empty() &&
+        reason == network::mojom::kAegisAccessWebSocketListenerAuthFault) {
+      if (auto* controller = AccessSiteProxyBubbleController::Get(profile.get())) {
+        controller->OnTestProfileListenerAuthFault(
+            record.owner, record.generations, registration);
+      }
+    }
+    CompleteOwnership(profile, record);
+  }
+
+  static void CompleteOwnership(
+      base::WeakPtr<Profile> profile,
+      const aegis_access::RequestOwnershipRecord& record) {
+    if (!profile)
+      return;
+    if (auto* dispatch = AccessRequestDispatchState::Get(profile.get())) {
+      dispatch->ownership().Complete(record.request_id, record.owner,
+                                     record.generations);
+    }
+  }
+
+  void Finish(int error,
+              network::mojom::AegisAccessWebSocketRoutePtr route = nullptr) {
+    pending_slot_.RunAndReset();
+    std::move(callback_).Run(error, std::move(route));
+  }
+
+  const base::WeakPtr<Profile> profile_;
+  const content::ChildProcessId process_id_;
+  const std::optional<content::WeakDocumentPtr> document_;
+  const aegis_access::BrowserOwnedRequestMetadata metadata_;
+  base::ScopedClosureRunner pending_slot_;
+  GURL url_;
+  SocketRouteCallback callback_;
+  std::shared_ptr<AccessPrivateContextClient> context_;
+  base::OneShotTimer hsts_deadline_;
+  base::WeakPtrFactory<AccessWebSocketPreparation> hsts_weak_factory_{this};
+};
+
+}  // namespace
+
+// static
+void AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
+    content::RenderProcessHost& process,
+    content::RenderFrameHost* creator_frame,
+    const GURL& url,
+    SocketRouteCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  auto* profile = Profile::FromBrowserContext(process.GetBrowserContext());
+  if (!aegis::IsAegisProfileSupported(profile)) {
+    std::move(callback).Run(net::OK, nullptr);
+    return;
+  }
+  auto* partition = process.GetStoragePartition();
+  // Creating the terminal registers this partition with Access.
+  partition->GetNetworkContext();
+  auto partition_metadata =
+      BuildBrowserOwnedProfileRequestMetadata(profile, partition);
+  if (partition_metadata.status ==
+      AccessBrowserRequestMetadataStatus::kUnconfiguredPartition) {
+    std::move(callback).Run(net::OK, nullptr);
+    return;
+  }
+  if (!partition_metadata.metadata) {
+    std::move(callback).Run(net::ERR_BLOCKED_BY_CLIENT, nullptr);
+    return;
+  }
+  std::optional<content::WeakDocumentPtr> document;
+  if (creator_frame) {
+    auto metadata =
+        CaptureProxyFactoryMetadata(profile, creator_frame, std::nullopt);
+    if (metadata && metadata->owner != partition_metadata.metadata->owner) {
+      std::move(callback).Run(net::ERR_BLOCKED_BY_CLIENT, nullptr);
+      return;
+    }
+    if (metadata)
+      partition_metadata.metadata = std::move(metadata);
+    document = creator_frame->GetWeakDocumentPtr();
+  }
+  auto slot = BrowserContextData::ReserveWebSocketPreparation(profile);
+  if (!slot) {
+    std::move(callback).Run(net::ERR_INSUFFICIENT_RESOURCES, nullptr);
+    return;
+  }
+  base::MakeRefCounted<AccessWebSocketPreparation>(
+      *profile, process.GetID(), std::move(document),
+      std::move(*partition_metadata.metadata), std::move(slot), url,
+      std::move(callback))
+      ->Start();
 }
 #endif
 
