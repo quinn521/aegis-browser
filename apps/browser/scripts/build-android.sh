@@ -232,6 +232,9 @@ build_profile_apks() (
         fi
       fi
     done
+    if [[ "$committed" == 0 && -f "$OUT/.aegis-android-cache-inputs" ]]; then
+      unlink "$OUT/.aegis-android-cache-inputs"
+    fi
     [[ ! -f "$backup/receipt" ]] || unlink "$backup/receipt"
     rmdir "$backup" || echo "APK recovery files remain at $backup." >&2
     exit "$rc"

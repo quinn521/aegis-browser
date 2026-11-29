@@ -14,7 +14,6 @@ def verify_source(source, browser=BROWSER, platform='desktop'):
         if Path(git(repository, 'rev-parse', '--show-toplevel')).resolve() != repository:
             raise ValueError('构建依赖缺少独立 Git 来源，不能借用父仓库身份：' + str(repository))
     if platform == 'android':
-        require_visible_android_product_inputs(browser.parents[1])
         pin = json.loads((browser / 'ci-pins/android.json').read_text())
         base = pin['commit']
         patches = (browser / pin['patchDirectory']).resolve(strict=True)
@@ -61,6 +60,8 @@ if __name__ == '__main__':
     parser.add_argument('--platform', choices=['desktop', 'android'], default='desktop')
     args = parser.parse_args()
     try:
+        if args.platform == 'android':
+            require_visible_android_product_inputs(BROWSER.parents[1])
         print(json.dumps(verify_source(args.source, platform=args.platform), ensure_ascii=False, indent=2))
     except Exception as error:
         print('构建前源码核对未通过：' + str(error), file=sys.stderr)

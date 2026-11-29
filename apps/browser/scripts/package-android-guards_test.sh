@@ -417,6 +417,7 @@ NODE
   cp "$fixture/cache-marker" "$cache_marker"
   expect_failure "无法写入回执时仍发布 APK" "simulated receipt write failure" \
     env TEST_DEFAULT_APK=unexpected TEST_FAIL_RECEIPT=1 bash "$browser/scripts/build-android.sh"
+  test ! -e "$cache_marker"
   cmp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
   cmp "$default_out/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
   grep -Fxq 'default APK signature' "$default_out/apks/ChromePublic.apk.idsig"

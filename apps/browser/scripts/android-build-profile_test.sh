@@ -147,15 +147,17 @@ expect_profile_failure "接受了缺失的基础参数文件" "$TEST_ROOT/missin
 
 check_default_build_rejects_enabled_args() {
   local output
-  if output="$(CHROMIUM_ROOT="$fixture/chromium" bash "$fixture/scripts/build-android.sh" "$@" 2>&1)"; then
+  if output="$(CHROMIUM_ROOT="$fixture_chromium" bash "$fixture/scripts/build-android.sh" "$@" 2>&1)"; then
     fail "build-android.sh 接受了开启内部功能的基础参数"
   fi
   [[ "$output" == *"Android 基础参数不得开启内部 Access Options。"* ]] ||
     fail "普通构建没有在 profile 校验处失败：$output"
 }
 
-fixture="$TEST_ROOT/build"
-fixture_out="$fixture/chromium/src/out/AegisAndroid"
+fixture_product="$TEST_ROOT/product"
+fixture="$fixture_product/apps/browser"
+fixture_chromium="$TEST_ROOT/chromium"
+fixture_out="$fixture_chromium/src/out/AegisAndroid"
 mkdir -p "$fixture/scripts" "$fixture/args" "$fixture_out"
 cp "$SCRIPT_DIR/"{build-android.sh,android-build-profile.sh,common.sh} "$fixture/scripts/"
 cp "$enabled_base" "$fixture/args/aegis-android.gn"
@@ -167,7 +169,7 @@ touch "$fixture_out/build.ninja"
 check_default_build_rejects_enabled_args
 
 (
-  export CHROMIUM_ROOT="$fixture/chromium"
+  export CHROMIUM_ROOT="$fixture_chromium"
   export DEPOT_TOOLS_DIR="$fixture/no-depot-tools"
   export AEGIS_ANDROID_MIN_FREE_GB=0
   unset OUT_DIR AEGIS_TEST_UNAME_MACHINE AEGIS_ANDROID_ALLOW_ARM64_HOST AEGIS_ANDROID_EXPERIMENTAL_ARM64
@@ -175,6 +177,16 @@ check_default_build_rejects_enabled_args
   printf 'target_os = ["android"]\n' > "$CHROMIUM_ROOT/.gclient"
   { cat "$commented_base"; echo 'import("//internal.gni")'; } > "$fixture/args/aegis-android.gn"
   cp "$fixture/args/aegis-android.gn" "$fixture_out/args.gn"
+  git -C "$fixture_product" init -q
+  git -C "$fixture_product" config user.name 'Aegis fixture'
+  git -C "$fixture_product" config user.email 'fixture@example.invalid'
+  git -C "$fixture_product" config commit.gpgsign false
+  commit_profile_fixture() {
+    git -C "$fixture_product" add apps/browser
+    if ! git -C "$fixture_product" diff --cached --quiet; then
+      git -C "$fixture_product" commit -qm 'Profile input fixture'
+    fi
+  }
 
   uname() {
     case "$1" in
@@ -185,6 +197,11 @@ check_default_build_rejects_enabled_args
   }
   python3() {
     if [[ "$1" == */verify-build-source.py ]]; then return 0; fi
+    # Cache admission has its own regression. These fixtures exercise GN profile handling.
+    if [[ "$1" == -B && "$2" == - && "${3:-}" == */scripts && "${4:-}" == */out/* &&
+          ( "${6:-}" == begin || "${6:-}" == complete ) ]]; then
+      return 0
+    fi
     if [[ "$1" == -B && "$2" == - && "${5:-}" == */args.gn ]]; then
       printf '{"testFixture":true}\n'
       return 0
@@ -268,6 +285,7 @@ check_default_build_rejects_enabled_args
   check_build_rejects_args() {
     local expected="$1" output
     shift
+    commit_profile_fixture
     if output="$(bash "$fixture/scripts/build-android.sh" "$@" 2>&1)"; then
       fail "build-android.sh 接受了不合规的 GN 参数"
     fi
@@ -356,6 +374,7 @@ check_default_build_rejects_enabled_args
   # A second build accepts the canonical cache written by the first generation.
   { cat "$ARGS_FILE"; printf '%s\n' 'import("//z.gni")' 'import("//a.gni")'; } > "$fixture/args/aegis-android.gn"
   format_fixture_gn < "$fixture/args/aegis-android.gn" > "$fixture_out/args.gn"
+  commit_profile_fixture
   for attempt in 1 2; do
     rm "$CHROMIUM_ROOT/ninja-invoked"
     if bash "$fixture/scripts/build-android.sh" > /dev/null 2>&1; then
