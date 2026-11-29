@@ -85,11 +85,36 @@ fi
 
 # The dedicated candidate job uses this same source-level lock.
 shared_lock="$(cd -P "$SRC/.." && pwd -P)/.aegis-ci-lock"
+apk_history=""
+apk_started=0
+apk_committed=0
+cleanup_android_build() {
+  local rc=$?
+  trap - EXIT
+  trap '' INT TERM
+  set +e
+  if [[ -n "$apk_history" ]]; then
+    if [[ "$apk_committed" == 0 ]]; then
+      if [[ "$apk_started" == 1 && ( -e "$OUT" || -L "$OUT" ) ]]; then
+        mv "$OUT" "$apk_history/failed"
+      fi
+      if [[ -d "$apk_history/previous" && ! -e "$OUT" && ! -L "$OUT" ]]; then
+        mv "$apk_history/previous" "$OUT"
+      fi
+    fi
+    rmdir "$apk_history" 2>/dev/null || echo "Android build history: $apk_history" >&2
+  fi
+  rmdir "$shared_lock"
+  exit "$rc"
+}
 if ! mkdir "$shared_lock"; then
   echo "Another Chromium build holds $shared_lock." >&2
   exit 1
 fi
-trap 'rmdir "$shared_lock"' EXIT
+trap cleanup_android_build EXIT
+# Bash defers trapped signals until foreground tools exit. Keep Ninja in this shell's foreground.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # 旧实现会先覆盖 overlay，再直接复用旧 build.ninja，可能把 151 缓存
 # 和 153 产品输入混在一起。构建只接受已完成迁移且可重放的干净源码。
@@ -184,7 +209,7 @@ print(json.dumps({
 PYINPUT
 }
 
-build_profile_apks() (
+build_profile_apks() {
   local profile="$1" args="$2"
   local -a names=(ChromePublic.apk) targets=(chrome_public_apk)
   if [[ "$profile" != default ]]; then
@@ -204,30 +229,11 @@ build_profile_apks() (
     exit 1
   fi
   mkdir -p "$SRC/out"
-  local history started=0 committed=0
-  history="$(mktemp -d "$SRC/out/.aegis-apk-history.${OUT##*/}.XXXXXX")"
-  cleanup_apk_build() {
-    local rc=$?
-    trap - EXIT
-    set +e
-    if [[ "$committed" == 0 ]]; then
-      if [[ "$started" == 1 && ( -e "$OUT" || -L "$OUT" ) ]]; then
-        mv "$OUT" "$history/failed"
-      fi
-      if [[ -d "$history/previous" && ! -e "$OUT" && ! -L "$OUT" ]]; then
-        mv "$history/previous" "$OUT"
-      fi
-    fi
-    rmdir "$history" 2>/dev/null || echo "Android build history: $history" >&2
-    exit "$rc"
-  }
-  trap cleanup_apk_build EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
+  apk_history="$(mktemp -d "$SRC/out/.aegis-apk-history.${OUT##*/}.XXXXXX")"
 
   # Start with an empty graph. Prior outputs remain available for rollback and inspection.
-  [[ ! -d "$OUT" ]] || mv "$OUT" "$history/previous"
-  started=1
+  [[ ! -d "$OUT" ]] || mv "$OUT" "$apk_history/previous"
+  apk_started=1
   mkdir "$OUT"
   "$gn_bin" gen "$OUT" --args="$args"
   aegis_android_verify_gn_args "$OUT" "$profile" "$gn_bin"
@@ -271,11 +277,11 @@ PYRECEIPT
     fi
     mv -f "$OUT/.aegis-default-apk.json.tmp" "$OUT/.aegis-default-apk.json"
   fi
-  committed=1
+  apk_committed=1
   for name in "${names[@]}"; do
     echo "APK: $OUT/apks/$name"
   done
-)
+}
 
 if [[ -n "$internal_profile" ]]; then
   OUT="$SRC/out/$(aegis_android_internal_out_name "$internal_profile")"

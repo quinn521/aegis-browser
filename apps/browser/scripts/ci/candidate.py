@@ -79,6 +79,7 @@ def android_tools_digest(src):
         'third_party/jdk/linux-amd64/lib',
         'third_party/node/linux',
         'third_party/node/node_modules',
+        'third_party/typescript/linux-amd64/src',
         'third_party/cpython3/linux-amd64',
         'third_party/gperf/cipd',
     )

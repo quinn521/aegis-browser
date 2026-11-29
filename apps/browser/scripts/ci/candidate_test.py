@@ -315,15 +315,17 @@ class CandidateTests(unittest.TestCase):
                     ci.require_android_candidate_paths(output)
                 self.assertEqual(list(target.iterdir()), [])
 
-    def test_android_tool_digest_tracks_installed_r8_bytes(self):
+    def test_android_tool_digest_tracks_installed_compiler_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory)
-            jar = source / 'third_party/r8/cipd/lib/r8.jar'
-            jar.parent.mkdir(parents=True)
-            jar.write_bytes(b'R8 A')
-            original = ci.android_tools_digest(source)
-            jar.write_bytes(b'R8 B')
-            self.assertNotEqual(ci.android_tools_digest(source), original)
+            for relative in ('third_party/r8/cipd/lib/r8.jar', 'third_party/typescript/linux-amd64/src/bin/tsc'):
+                with self.subTest(relative=relative):
+                    compiler = source / relative
+                    compiler.parent.mkdir(parents=True)
+                    compiler.write_bytes(b'original compiler')
+                    original = ci.android_tools_digest(source)
+                    compiler.write_bytes(b'modified compiler')
+                    self.assertNotEqual(ci.android_tools_digest(source), original)
 
     def test_android_candidate_requires_a_real_apk_in_its_run_directory(self):
         with tempfile.TemporaryDirectory() as directory:

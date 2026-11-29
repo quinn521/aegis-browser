@@ -294,6 +294,11 @@ else
   if [ "${TEST_CHANGE_AAPT2:-0}" -eq 1 ]; then
     printf 'aapt2 build tool changed\n' > third_party/android_build_tools/aapt2/cipd/aapt2
   fi
+  if [ -n "${TEST_CANCEL_FIXTURE:-}" ]; then
+    touch "$TEST_CANCEL_FIXTURE/started"
+    while [ ! -e "$TEST_CANCEL_FIXTURE/release" ]; do sleep 0.05; done
+    touch "$TEST_CANCEL_FIXTURE/finished"
+  fi
 fi
 EOF
   export TEST_REAL_PYTHON="$(command -v python3)"
@@ -401,6 +406,33 @@ NODE
     env CHROMIUM_ROOT="$linked_root" bash "$browser/scripts/build-android.sh"
   [[ ! -e "$linked_root/.aegis-ci-lock" ]] || fail "构建在链接路径留下了锁"
   rmdir "$CHROMIUM_ROOT/.aegis-ci-lock"
+  local cancel_fixture="$fixture/cancel"
+  mkdir "$cancel_fixture"
+  (
+    env TEST_CANCEL_FIXTURE="$cancel_fixture" TEST_DEFAULT_APK=canceled \
+      bash "$browser/scripts/build-android.sh" > "$cancel_fixture/build.log" 2>&1 &
+    build_pid=$!
+    trap 'touch "$cancel_fixture/release"; wait "$build_pid" 2>/dev/null || true' EXIT
+    for ((attempt = 0; attempt < 200; attempt++)); do
+      [[ ! -e "$cancel_fixture/started" ]] || break
+      kill -0 "$build_pid" 2>/dev/null || fail "取消测试中 Ninja 未启动"
+      sleep 0.05
+    done
+    [[ -e "$cancel_fixture/started" ]] || fail "取消测试等待 Ninja 超时"
+    kill -TERM "$build_pid"
+    sleep 0.15
+    [[ -d "$CHROMIUM_ROOT/.aegis-ci-lock" && ! -e "$cancel_fixture/finished" ]] || \
+      fail "Ninja 尚在工作时共享锁已释放"
+    expect_failure "取消过程中并发构建取得了共享锁" "Another Chromium build holds" \
+      bash "$browser/scripts/build-android.sh"
+    touch "$cancel_fixture/release"
+    cancel_status=0
+    wait "$build_pid" || cancel_status=$?
+    [[ "$cancel_status" == 143 && -e "$cancel_fixture/finished" ]] || fail "取消未等到 Ninja 退出"
+    [[ ! -e "$CHROMIUM_ROOT/.aegis-ci-lock" ]] || fail "取消后共享锁未释放"
+  )
+  cmp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
+  cmp "$default_out/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
   printf '\n# uncommitted driver change\n' >> "$browser/scripts/build-android.sh"
   expect_failure "未提交的构建脚本仍生成回执" "require a clean product checkout" \
     bash "$browser/scripts/build-android.sh"
