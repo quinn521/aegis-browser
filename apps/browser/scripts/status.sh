@@ -310,18 +310,23 @@ check_desktop_output() {
 }
 
 check_android_output() {
+  source "$ROOT_DIR/scripts/android-build-profile.sh"
   local out_dir="$SRC/out/AegisAndroid"
   local args_template="$ROOT_DIR/args/aegis-android.gn"
   local args_file="$out_dir/args.gn"
   local apk="$out_dir/apks/ChromePublic.apk"
-  local apk_type
+  local apk_type native_args emulated_args
 
   if [[ ! -d "$out_dir" ]]; then
     warn "Android 产物尚未构建（需要 Linux 主机）"
     return
   fi
-  if [[ ! -f "$args_file" ]] || ! gn_args_match "$args_template" "$args_file"; then
-    fail "Android args.gn 缺失或与 aegis-android.gn 不一致"
+  if [[ ! -f "$args_file" ]] ||
+      ! native_args="$(aegis_android_gn_args "$args_template" default x86_64)" ||
+      ! emulated_args="$(aegis_android_gn_args "$args_template" default arm64)" ||
+      { ! aegis_android_gn_args_match <(printf '%s\n' "$native_args") "$args_file" &&
+        ! aegis_android_gn_args_match <(printf '%s\n' "$emulated_args") "$args_file"; }; then
+    fail "Android args.gn 缺失或与默认构建配置不一致"
   fi
   if [[ ! -f "$apk" ]]; then
     fail "Android 产物不完整；缺少 $apk"

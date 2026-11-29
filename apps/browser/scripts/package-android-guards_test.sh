@@ -203,6 +203,7 @@ check_arm64_build_and_package() (
   printf 'base\n' > "$src/fixture.txt"
   git -C "$src" add .gitignore fixture.txt
   git -C "$src" update-index --add --cacheinfo "160000,$v8_base,v8"
+  git -C "$src" update-index --add --cacheinfo "160000,$v8_base,platform-only-dependency"
   git -C "$src" commit -qm 'Chromium base'
   local chromium_base
   chromium_base="$(git -C "$src" rev-parse HEAD)"
@@ -302,6 +303,8 @@ EOF
   done
   export CHROMIUM_ROOT="$fixture/chromium" DEPOT_TOOLS_DIR="$tools" PYTHONDONTWRITEBYTECODE=1
   export PATH="$tools:$PATH" AEGIS_ANDROID_ALLOW_ARM64_HOST=1 AEGIS_ANDROID_MIN_FREE_GB=0
+  python3 -B "$browser/scripts/verify-build-source.py" --source "$src" --platform android >/dev/null
+  mkdir "$src/platform-only-dependency"
   bash "$browser/scripts/build-android.sh" >/dev/null
   grep -Fxq 'host_cpu = "x64"' "$src/out/AegisAndroid/args.gn"
   TEST_HOST_ARCH=x86_64 DIST_DIR="$fixture/dist" bash "$browser/scripts/package-android.sh" >/dev/null
@@ -338,6 +341,10 @@ NODE
   cmp "$default_out/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
 
   local chromium_dep="$src/third_party/fixture-dependency"
+  mv "$chromium_dep/.git" "$fixture/dependency.git"
+  expect_failure "只有缓存文件的依赖被当成受钉扎的 Git checkout" "populated without a Git checkout" \
+    bash "$browser/scripts/build-android.sh"
+  mv "$fixture/dependency.git" "$chromium_dep/.git"
   git -C "$chromium_dep" commit --allow-empty -qm 'Wrong Chromium dependency revision'
   expect_failure "Chromium Git 依赖版本不符仍开始构建" "Git dependencies differ from the pinned checkout" \
     bash "$browser/scripts/build-android.sh"

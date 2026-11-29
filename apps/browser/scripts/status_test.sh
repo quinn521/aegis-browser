@@ -205,4 +205,24 @@ if [[ "$gitlink_status" != *third_party/dependency* ]]; then
   exit 1
 fi
 
+(
+  SRC="$fixture_root/android-src"
+  android_out="$SRC/out/AegisAndroid"
+  mkdir -p "$android_out/apks"
+  touch "$android_out/apks/ChromePublic.apk"
+  file() { printf 'Android package (APK)\n'; }
+  check_freshness() { :; }
+  for build_host in x86_64 arm64; do
+    bash "$ROOT_DIR/scripts/android-build-profile.sh" --default-args \
+      "$ROOT_DIR/args/aegis-android.gn" "$build_host" > "$android_out/args.gn"
+    errors=0
+    check_android_output >/dev/null
+    assert_eq 0 "$errors" "Android $build_host 默认参数应通过状态检查"
+  done
+  printf '\naegis_android_internal_access_options = true\n' >> "$android_out/args.gn"
+  errors=0
+  check_android_output >/dev/null
+  assert_eq 1 "$errors" "Android 状态检查仍须拒绝内部参数"
+)
+
 printf 'PASS: status.sh fixture\n'

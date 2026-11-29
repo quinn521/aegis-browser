@@ -190,10 +190,35 @@ def require_clean_android_dependencies(src, browser):
     excludes = browser / 'config/source-identity-excludes'
     offline = dict(os.environ, GIT_NO_LAZY_FETCH='1')
     for checkout, paths in ((src, ('.', ':(exclude)v8')), (src / 'v8', ('.',))):
-        status = git(checkout, '-c', f'core.excludesFile={excludes}', 'status', '--porcelain',
-                     '--untracked-files=all', '--ignore-submodules=none', '--', *paths, env=offline)
-        if status:
-            raise ValueError(f'Android source or Git dependencies differ from the pinned checkout: {checkout}\n{status}')
+        absent = set()
+        for record in git(checkout, 'ls-tree', '-rz', 'HEAD', env=offline).split('\0'):
+            if not record.startswith('160000 '):
+                continue
+            metadata, relative = record.split('\t', 1)
+            if checkout == src and relative == 'v8':
+                continue
+            dependency = checkout / relative
+            if dependency.is_symlink() or dependency.resolve() != dependency:
+                raise ValueError(f'Android Git dependency must use its real checkout path: {dependency}')
+            if not dependency.exists():
+                # gclient omits repositories for unused platforms and configurations.
+                absent.add(relative)
+                continue
+            if dependency.is_dir() and not any(dependency.iterdir()):
+                continue
+            expected = metadata.split()[2]
+            if not (dependency / '.git').exists():
+                raise ValueError(f'Android Git dependency is populated without a Git checkout: {dependency}')
+            identity = git(dependency, 'rev-parse', '--show-toplevel', 'HEAD', env=offline).splitlines()
+            if identity != [str(dependency), expected]:
+                raise ValueError(f'Android Git dependencies differ from the pinned checkout: {dependency}')
+        status = git(checkout, '-c', f'core.excludesFile={excludes}', 'status', '--porcelain=v2',
+                     '-z', '--untracked-files=all', '--ignore-submodules=none', '--', *paths, env=offline)
+        drift = [entry for entry in status.split('\0') if entry and not (
+            entry.startswith('1 .D ') and entry.split(' ', 8)[8] in absent)]
+        if drift:
+            raise ValueError(f'Android source or Git dependencies differ from the pinned checkout: {checkout}\n'
+                             + '\n'.join(drift))
 
 
 def read_candidate_pin(name, browser=BROWSER, *, require_override=False):

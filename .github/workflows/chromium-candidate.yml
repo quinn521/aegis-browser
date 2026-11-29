@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       android_native_x64:
-        description: '本次 Android 候选使用已配置的原生 Linux x64 构建机'
+        description: '仅在已配置的原生 Linux x64 构建机试编 Android 候选'
         type: boolean
         default: false
       windows_preflight_only:
@@ -41,7 +41,7 @@ jobs:
           RUNNERS_READY: ${{ vars.AEGIS_BUILD_RUNNERS_READY }}
         run: |
           if [ "$RUNNERS_READY" != true ]; then
-            echo '::error::三平台专用构建机尚未确认就绪，请按 docs/github-upstream-ci.zh-CN.md 接入。'
+            echo '::error::候选构建机尚未确认就绪，请按 docs/github-upstream-ci.zh-CN.md 接入。'
             exit 1
           fi
       - name: 获取本次官方版本证据
@@ -59,18 +59,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: mac
-            labels: '["self-hosted", "macOS", "ARM64", "aegis-upstream"]'
-          - platform: windows
-            labels: '["self-hosted", "Windows", "X64", "aegis-upstream"]'
-          - platform: android
-            labels: '["self-hosted", "Linux", "ARM64", "aegis-upstream", "aegis-android-linux-arm64"]'
-            native_x64_labels: '["self-hosted", "Linux", "X64", "aegis-upstream"]'
+        platform: ${{ fromJSON(inputs.android_native_x64 && '["android"]' || '["mac","windows","android"]') }}
     runs-on: >-
-      ${{ fromJSON(matrix.platform == 'android' &&
+      ${{ fromJSON('{
+          "mac":["self-hosted","macOS","ARM64","aegis-upstream"],
+          "windows":["self-hosted","Windows","X64","aegis-upstream"],
+          "android":["self-hosted","Linux","ARM64","aegis-upstream","aegis-android-linux-arm64"],
+          "android-x64":["self-hosted","Linux","X64","aegis-upstream"]
+          }')[matrix.platform == 'android' &&
           (inputs.android_native_x64 || vars.AEGIS_ANDROID_CANDIDATE_NATIVE_X64 == 'true') &&
-          matrix.native_x64_labels || matrix.labels) }}
+          'android-x64' || matrix.platform] }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -100,12 +98,13 @@ jobs:
     if: ${{ always() && !inputs.windows_hosted_trial && !inputs.windows_preflight_only }}
     runs-on: ubuntu-latest
     steps:
-      - name: 三平台完成状态
+      - name: 候选完成状态
         env:
           PREFLIGHT: ${{ needs.preflight.result }}
           BUILDS: ${{ needs.build.result }}
+          BUILD_SCOPE: ${{ inputs.android_native_x64 && 'Android 原生 x64' || '三平台' }}
         run: |
-          echo "前置检查：$PREFLIGHT；三平台构建与配置的验收：$BUILDS" >> "$GITHUB_STEP_SUMMARY"
+          echo "前置检查：$PREFLIGHT；$BUILD_SCOPE 构建与配置的验收：$BUILDS" >> "$GITHUB_STEP_SUMMARY"
           echo '安装包、运行验收、漏洞回归和正式发布是独立状态；本流程不发布 Release 或替换用户 App。' >> "$GITHUB_STEP_SUMMARY"
           test "$PREFLIGHT" = success && test "$BUILDS" = success
 

@@ -18,21 +18,23 @@ spec.loader.exec_module(ci)
 class CandidateTests(unittest.TestCase):
     def test_candidate_workflow_routes_to_supported_host_architectures(self):
         workflow = (ci.ROOT / '.github/workflows/chromium-candidate.yml').read_text()
-        routes = dict(re.findall(r"- platform: (\w+)\s+labels: '([^']+)'", workflow))
+        route_table = re.search(r"fromJSON\('(\{\s*\"mac\".*?\})'\)\[", workflow, re.S)
+        routes = json.loads(route_table[1])
+        native_labels = routes.pop('android-x64')
         self.assertEqual(set(routes), set(ci.PLATFORMS))
-        self.assertEqual(set(json.loads(routes['android'])),
+        self.assertEqual(set(routes['android']),
                          {'self-hosted', 'Linux', 'ARM64', 'aegis-upstream', 'aegis-android-linux-arm64'})
         self.assertRegex(workflow, r"android_native_x64:\n[^\n]*\n\s+type: boolean\n\s+default: false")
-        android_route = workflow.split('- platform: android\n', 1)[1].split('    steps:', 1)[0]
-        native_labels = re.search(r"native_x64_labels: '([^']+)'", android_route)
-        self.assertEqual(set(json.loads(native_labels[1])), {'self-hosted', 'Linux', 'X64', 'aegis-upstream'})
-        self.assertIn("fromJSON(matrix.platform == 'android' && (inputs.android_native_x64 || "
-                      "vars.AEGIS_ANDROID_CANDIDATE_NATIVE_X64 == 'true') && matrix.native_x64_labels || matrix.labels)",
-                      ' '.join(android_route.split()))
+        self.assertEqual(set(native_labels), {'self-hosted', 'Linux', 'X64', 'aegis-upstream'})
+        matrix = re.search(r"platform: \$\{\{ fromJSON\(inputs\.android_native_x64 && '(.*?)' \|\| '(.*?)'\)", workflow)
+        self.assertEqual(json.loads(matrix[1]), ['android'])
+        self.assertEqual(set(json.loads(matrix[2])), set(ci.PLATFORMS))
+        self.assertIn("[matrix.platform == 'android' && (inputs.android_native_x64 || "
+                      "vars.AEGIS_ANDROID_CANDIDATE_NATIVE_X64 == 'true') && 'android-x64' || matrix.platform]",
+                      ' '.join(workflow.split()))
         label_architectures = {'X64': {'amd64', 'x86_64'},
                                'ARM64': {'arm64', 'aarch64'}}
-        for platform, route in routes.items():
-            labels = json.loads(route)
+        for platform, labels in routes.items():
             with self.subTest(platform=platform):
                 self.assertIn('self-hosted', labels)
                 self.assertTrue(any(architectures & ci.PLATFORMS[platform][2]
