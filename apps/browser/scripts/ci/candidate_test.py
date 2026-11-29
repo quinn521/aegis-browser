@@ -32,6 +32,11 @@ class CandidateTests(unittest.TestCase):
         self.assertIn("[matrix.platform == 'android' && (inputs.android_native_x64 || "
                       "vars.AEGIS_ANDROID_CANDIDATE_NATIVE_X64 == 'true') && 'android-x64' || matrix.platform]",
                       ' '.join(workflow.split()))
+        self.assertIn('if: ${{ inputs.android_native_x64 && '
+                      '(inputs.windows_hosted_trial || inputs.windows_preflight_only) }}', workflow)
+        for job in ('windows-trial-preflight', 'windows-hosted-trial'):
+            condition = workflow.split(f'  {job}:\n', 1)[1].split('    if: ', 1)[1].splitlines()[0]
+            self.assertTrue(condition.startswith('${{ !inputs.android_native_x64 &&'), condition)
         label_architectures = {'X64': {'amd64', 'x86_64'},
                                'ARM64': {'arm64', 'aarch64'}}
         for platform, labels in routes.items():
@@ -400,7 +405,7 @@ class CandidateTests(unittest.TestCase):
                       patch.object(ci, 'candidate_pin', return_value=(pin, browser / 'patches')),
                       patch.object(ci.shutil, 'disk_usage') as usage,
                       patch.object(ci, 'apply_if_base'), patch.object(ci, 'verify_tree', return_value='tree'),
-                      patch.object(ci, 'require_clean_android_dependencies')):
+                      patch.object(ci, 'android_dependency_digest', return_value='dependencies')):
                     usage.return_value.free = 200 * 1024**3
                     with self.assertRaisesRegex(RuntimeError, re.escape(log)):
                         ci.build('android', evidence)

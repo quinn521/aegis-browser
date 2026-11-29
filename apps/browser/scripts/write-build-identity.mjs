@@ -253,10 +253,10 @@ function filteredGitStatus(path, excludedPaths) {
   return run('git', statusArgs, path);
 }
 
-function gitIdentity(path, detailed = false, excludedPaths = []) {
+function gitIdentity(path, detailed = false, excludedPaths = [], verifiedClean = false) {
   const sha = run('git', ['rev-parse', 'HEAD'], path);
   const tree = run('git', ['rev-parse', 'HEAD^{tree}'], path);
-  const status = filteredGitStatus(path, excludedPaths);
+  const status = verifiedClean ? '' : filteredGitStatus(path, excludedPaths);
   const identity = {sha, tree, dirty: status.length > 0};
   if (detailed) {
     identity.statusEntryCount = status.split(/\r?\n/u).filter(Boolean).length;
@@ -469,12 +469,14 @@ function collectSourceSnapshot(outDir) {
     );
     overlay = {repository, applied, exactCheckoutMatch: true};
   }
-  // Count the separately verified V8 gitlink only in the V8 identity.
-  const chromium = gitIdentity(chromiumSrc, true, ['v8']);
-  const v8 = gitIdentity(v8Source, true);
+  // Use the Android verifier's classification for populated and platform-omitted gitlinks.
+  const verifiedClean = androidVerification?.sourceVerified === true;
+  const chromium = gitIdentity(chromiumSrc, true, ['v8'], verifiedClean);
+  const v8 = gitIdentity(v8Source, true, [], verifiedClean);
   if (androidVerification) {
-    assert(androidVerification.sourceVerified === true && androidVerification.sourceHead === chromium.sha &&
-      androidVerification.chromiumTree === chromium.tree && androidVerification.v8Tree === v8.tree,
+    assert(verifiedClean && androidVerification.sourceHead === chromium.sha &&
+      androidVerification.v8Head === v8.sha && androidVerification.chromiumTree === chromium.tree &&
+      androidVerification.v8Tree === v8.tree && /^[0-9a-f]{64}$/u.test(androidVerification.dependenciesSha256),
     'Android source changed during the exact-tree verification');
   }
   const source = {
@@ -493,6 +495,7 @@ function collectSourceSnapshot(outDir) {
     overlay,
     releaseArgsTemplate: fileEvidence(releaseArgsPath),
     buildDrivers: buildDriverEvidence(identityTarget),
+    ...(android ? {androidDependenciesSha256: androidVerification.dependenciesSha256} : {}),
   };
   const build = {
     target: identityTarget === 'android' ? 'chrome_public_apk' : 'chrome',
@@ -1098,10 +1101,11 @@ function snapshotArtifacts(args) {
     assert(existsSync(path) && lstatSync(path).isFile(),
       'missing default Android build receipt; run build:android before packaging');
     const receipt = JSON.parse(readFileSync(path, 'utf8'));
-    assert(receipt.schemaVersion === 1 && receipt.profile === 'default' &&
+    assert(receipt.schemaVersion === 2 && receipt.profile === 'default' &&
       receipt.productSha === snapshot.source.root.sha &&
       receipt.chromiumSha === snapshot.source.chromium.sha &&
       receipt.v8Sha === snapshot.source.v8.checkout.sha &&
+      receipt.androidDependenciesSha256 === snapshot.source.androidDependenciesSha256 &&
       receipt.gnArgsSha256 === snapshot.graph.gnArgsSha256 &&
       artifacts.every((artifact) => artifact.kind === 'file' && artifact.sha256 === receipt.apkSha256),
     'default Android build receipt does not match the staged APK or its source');

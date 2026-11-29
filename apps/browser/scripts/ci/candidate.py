@@ -185,17 +185,18 @@ def verify_tree(src, base, patches):
         return actual
 
 
-def require_clean_android_dependencies(src, browser):
-    # V8 has its own patched tree. Verify its dependencies separately from Chromium's gitlinks.
+def android_dependency_digest(src, browser):
     excludes = browser / 'config/source-identity-excludes'
     offline = dict(os.environ, GIT_NO_LAZY_FETCH='1')
-    for checkout, paths in ((src, ('.', ':(exclude)v8')), (src / 'v8', ('.',))):
+    populated = {}
+
+    def verify_checkout(checkout, excluded=None):
         absent = set()
         for record in git(checkout, 'ls-tree', '-rz', 'HEAD', env=offline).split('\0'):
             if not record.startswith('160000 '):
                 continue
             metadata, relative = record.split('\t', 1)
-            if checkout == src and relative == 'v8':
+            if relative == excluded:
                 continue
             dependency = checkout / relative
             if dependency.is_symlink() or dependency.resolve() != dependency:
@@ -212,13 +213,22 @@ def require_clean_android_dependencies(src, browser):
             identity = git(dependency, 'rev-parse', '--show-toplevel', 'HEAD', env=offline).splitlines()
             if identity != [str(dependency), expected]:
                 raise ValueError(f'Android Git dependencies differ from the pinned checkout: {dependency}')
+            populated[dependency.relative_to(src).as_posix()] = expected
+            verify_checkout(dependency)
+        paths = ('.', f':(exclude){excluded}') if excluded else ('.',)
+        # Each populated gitlink was verified in its own checkout, even if its parent index hides it.
         status = git(checkout, '-c', f'core.excludesFile={excludes}', 'status', '--porcelain=v2',
-                     '-z', '--untracked-files=all', '--ignore-submodules=none', '--', *paths, env=offline)
+                     '-z', '--untracked-files=all', '--ignore-submodules=dirty', '--', *paths, env=offline)
         drift = [entry for entry in status.split('\0') if entry and not (
             entry.startswith('1 .D ') and entry.split(' ', 8)[8] in absent)]
         if drift:
             raise ValueError(f'Android source or Git dependencies differ from the pinned checkout: {checkout}\n'
                              + '\n'.join(drift))
+
+    # V8 has its own patched tree; use that tree's gitlinks instead of Chromium's V8 revision.
+    verify_checkout(src, excluded='v8')
+    verify_checkout(src / 'v8')
+    return hashlib.sha256(json.dumps(populated, sort_keys=True).encode()).hexdigest()
 
 
 def read_candidate_pin(name, browser=BROWSER, *, require_override=False):
@@ -360,7 +370,8 @@ def build(name, evidence):
             apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log')
             v8_tree = verify_tree(src / 'v8', v8_base, patches / 'v8')
             if name == 'android':
-                require_clean_android_dependencies(src, BROWSER)
+                dependency_digest = android_dependency_digest(src, BROWSER)
+                result['androidDependenciesSha256'] = dependency_digest
             out.mkdir(parents=True, exist_ok=True)
             tracking = out / '.aegis-ci'
             tracking.mkdir(exist_ok=True)
@@ -411,8 +422,8 @@ def build(name, evidence):
                 with fresh_android_candidate_apk(out) if name == 'android' else nullcontext():
                     run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets],
                         src, evidence / 'build.log', src, minimum)
-                    if name == 'android':
-                        require_clean_android_dependencies(src, BROWSER)
+                    if name == 'android' and android_dependency_digest(src, BROWSER) != dependency_digest:
+                        raise ValueError('Android Git dependencies changed during compilation')
                 result['build'] = 'passed'
                 if name != 'android':
                     for target in targets[1:3]:
@@ -457,8 +468,8 @@ def build(name, evidence):
                     if (git(checkout, 'rev-parse', 'HEAD^{tree}') != expected
                             or git(checkout, 'status', '--porcelain', '--ignore-submodules=all')):
                         raise ValueError('验收期间Chromium或V8源码发生变化')
-                if name == 'android':
-                    require_clean_android_dependencies(src, BROWSER)
+                if name == 'android' and android_dependency_digest(src, BROWSER) != dependency_digest:
+                    raise ValueError('Android Git dependencies changed during acceptance')
                 result.update(status='candidate_validated', nativeTests='passed', runtimeAcceptance='passed')
             finally:
                 if old_args is None:

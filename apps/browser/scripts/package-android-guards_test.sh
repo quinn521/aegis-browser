@@ -279,6 +279,9 @@ else
   if [ "${TEST_CHANGED_DEPENDENCY:-0}" -eq 1 ]; then
     git -C v8/fixture-dependency commit --allow-empty -qm 'Changed V8 dependency revision'
   fi
+  if [ -n "${TEST_DEPENDENCY_QUARANTINE:-}" ]; then
+    mv v8/fixture-dependency "$TEST_DEPENDENCY_QUARANTINE"
+  fi
 fi
 EOF
   export TEST_REAL_PYTHON="$(command -v python3)"
@@ -303,8 +306,6 @@ EOF
   done
   export CHROMIUM_ROOT="$fixture/chromium" DEPOT_TOOLS_DIR="$tools" PYTHONDONTWRITEBYTECODE=1
   export PATH="$tools:$PATH" AEGIS_ANDROID_ALLOW_ARM64_HOST=1 AEGIS_ANDROID_MIN_FREE_GB=0
-  python3 -B "$browser/scripts/verify-build-source.py" --source "$src" --platform android >/dev/null
-  mkdir "$src/platform-only-dependency"
   bash "$browser/scripts/build-android.sh" >/dev/null
   grep -Fxq 'host_cpu = "x64"' "$src/out/AegisAndroid/args.gn"
   TEST_HOST_ARCH=x86_64 DIST_DIR="$fixture/dist" bash "$browser/scripts/package-android.sh" >/dev/null
@@ -318,6 +319,8 @@ assert.equal(identity.source.patches.method, 'exact-tree-replay');
 assert.equal(identity.build.expectedGnArgsMatch, true);
 assert.equal(identity.build.androidProducer.profile, 'default');
 assert.equal(identity.build.androidProducer.apkSha256, identity.artifacts[0].sha256);
+assert.equal(identity.build.androidProducer.androidDependenciesSha256, identity.source.androidDependenciesSha256);
+assert.match(identity.source.androidDependenciesSha256, /^[0-9a-f]{64}$/);
 NODE
   local default_out="$src/out/AegisAndroid"
   cp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
@@ -349,9 +352,23 @@ NODE
   expect_failure "Chromium Git 依赖版本不符仍开始构建" "Git dependencies differ from the pinned checkout" \
     bash "$browser/scripts/build-android.sh"
   git -C "$chromium_dep" checkout -q --detach HEAD^
+  git -C "$src" update-index --assume-unchanged third_party/fixture-dependency
+  printf 'locally altered\n' > "$chromium_dep/header.h"
+  expect_failure "父索引隐藏了依赖中的已修改文件" "Git dependencies differ from the pinned checkout" \
+    bash "$browser/scripts/build-android.sh"
+  git -C "$chromium_dep" restore -- header.h
+  git -C "$src" update-index --no-assume-unchanged third_party/fixture-dependency
   expect_failure "构建中切换 V8 Git 依赖仍签发回执" "Git dependencies differ from the pinned checkout" \
     env TEST_DEFAULT_APK=unexpected TEST_CHANGED_DEPENDENCY=1 bash "$browser/scripts/build-android.sh"
   git -C "$src/v8/fixture-dependency" checkout -q --detach HEAD^
+  expect_failure "构建中移除依赖仍签发回执" "Git dependencies changed during compilation" \
+    env TEST_DEFAULT_APK=unexpected TEST_DEPENDENCY_QUARANTINE="$fixture/moved-v8-dependency" \
+      bash "$browser/scripts/build-android.sh"
+  mv "$fixture/moved-v8-dependency" "$src/v8/fixture-dependency"
+  mv "$chromium_dep" "$fixture/moved-chromium-dependency"
+  expect_failure "打包时依赖集合与 APK 回执不一致" "receipt does not match the staged APK or its source" \
+    env DIST_DIR="$fixture/dependency-drift-dist" bash "$browser/scripts/package-android.sh"
+  mv "$fixture/moved-chromium-dependency" "$chromium_dep"
   cmp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
   cmp "$default_out/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
   grep -Fxq 'default APK signature' "$default_out/apks/ChromePublic.apk.idsig"

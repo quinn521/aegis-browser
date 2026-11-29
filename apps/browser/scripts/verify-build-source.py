@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 
-from ci.candidate import BROWSER, git, require_clean_android_dependencies, verify_tree
+from ci.candidate import BROWSER, android_dependency_digest, git, verify_tree
 
 
 def verify_source(source, browser=BROWSER, platform='desktop'):
@@ -27,8 +27,6 @@ def verify_source(source, browser=BROWSER, platform='desktop'):
     chromium_tree = verify_tree(source, base, patches)
     v8_base = git(source, 'rev-parse', base + ':v8')
     v8_tree = verify_tree(source / 'v8', v8_base, patches / 'v8')
-    if platform == 'android':
-        require_clean_android_dependencies(source, browser)
     checked = 0
     # Android 的独立补丁序列已经参与完整树比对；桌面 overlay 并非其构建输入。
     overlay = sorted((browser / 'overlay').rglob('*')) if platform == 'desktop' else []
@@ -44,12 +42,16 @@ def verify_source(source, browser=BROWSER, platform='desktop'):
         checked += 1
     if platform == 'desktop' and not checked:
         raise ValueError('overlay 为空，不能建立构建来源')
-    return {'platform': platform, 'chromiumBase': base,
-            'patchDirectory': patches.relative_to(browser).as_posix(),
-            'sourceHead': git(source, 'rev-parse', 'HEAD'),
-            'chromiumTree': chromium_tree, 'v8Tree': v8_tree,
-            'overlayFilesChecked': checked, 'sourceVerified': True,
-            'built': False, 'runtimeTested': False}
+    result = {'platform': platform, 'chromiumBase': base,
+              'patchDirectory': patches.relative_to(browser).as_posix(),
+              'sourceHead': git(source, 'rev-parse', 'HEAD'),
+              'chromiumTree': chromium_tree, 'v8Tree': v8_tree,
+              'overlayFilesChecked': checked, 'sourceVerified': True,
+              'built': False, 'runtimeTested': False}
+    if platform == 'android':
+        result.update(v8Head=git(source / 'v8', 'rev-parse', 'HEAD'),
+                      dependenciesSha256=android_dependency_digest(source, browser))
+    return result
 
 
 if __name__ == '__main__':

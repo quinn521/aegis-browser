@@ -92,7 +92,16 @@ trap 'rmdir "$shared_lock"' EXIT
 
 # 旧实现会先覆盖 overlay，再直接复用旧 build.ninja，可能把 151 缓存
 # 和 153 产品输入混在一起。构建只接受已完成迁移且可重放的干净源码。
-python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android
+verified_source="$(python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android)"
+printf '%s\n' "$verified_source"
+verify_android_source_unchanged() {
+  local current
+  current="$(python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android)"
+  if [[ "$current" != "$verified_source" ]]; then
+    echo "Android source or Git dependencies changed during compilation." >&2
+    return 1
+  fi
+}
 if [[ -n "$bundle_profile" ]]; then
   if [[ ! "${GITHUB_RUN_ID:-}" =~ ^[1-9][0-9]{0,15}$ || "${GITHUB_RUN_ATTEMPT:-}" != 1 ||
         ! "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ||
@@ -126,18 +135,19 @@ if [[ -n "$bundle_profile" ]]; then
   gn gen "$OUT" --args="$args"
   aegis_android_verify_gn_args "$OUT" default
   autoninja -C "$OUT" chrome_public_bundle
-  python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android
+  verify_android_source_unchanged
   exit 0
 fi
 android_apk_inputs() {
-  python3 -B - "$REPO_ROOT" "$SRC" "$OUT/args.gn" <<'PYINPUT'
+  python3 -B - "$REPO_ROOT" "$SRC" "$OUT/args.gn" "$verified_source" <<'PYINPUT'
 import hashlib
 import json
 from pathlib import Path
 import subprocess
 import sys
 
-product, chromium, gn_args = map(Path, sys.argv[1:])
+product, chromium, gn_args = map(Path, sys.argv[1:4])
+verified_source = json.loads(sys.argv[4])
 
 if subprocess.check_output(['git', '-C', str(product), 'status', '--porcelain',
                             '--untracked-files=all', '--ignore-submodules=none'], text=True):
@@ -152,6 +162,7 @@ print(json.dumps({
     'chromiumSha': head(chromium),
     'v8Sha': head(chromium / 'v8'),
     'gnArgsSha256': hashlib.sha256(gn_args.read_bytes()).hexdigest(),
+    'androidDependenciesSha256': verified_source['dependenciesSha256'],
 }, sort_keys=True))
 PYINPUT
 }
@@ -244,7 +255,7 @@ build_profile_apks() (
       exit 1
     fi
   done
-  python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android
+  verify_android_source_unchanged
   if [[ "$(android_apk_inputs)" != "$inputs" ]]; then
     echo "Android APK build inputs changed during compilation." >&2
     exit 1
@@ -259,7 +270,7 @@ apk, inputs = sys.argv[1:]
 with open(apk, 'rb') as stream:
     apk_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
 receipt = json.loads(inputs)
-receipt.update(schemaVersion=1, profile='default', apkSha256=apk_digest)
+receipt.update(schemaVersion=2, profile='default', apkSha256=apk_digest)
 print(json.dumps(receipt, sort_keys=True))
 PYRECEIPT
     if [[ -d "$OUT/.aegis-default-apk.json" ]]; then

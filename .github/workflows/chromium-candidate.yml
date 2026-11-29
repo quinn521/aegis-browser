@@ -23,6 +23,13 @@ concurrency:
   group: aegis-candidate-build
   cancel-in-progress: false
 jobs:
+  reject-conflicting-trials:
+    if: ${{ inputs.android_native_x64 && (inputs.windows_hosted_trial || inputs.windows_preflight_only) }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo '::error::Android x64 和 Windows 试跑选项不能同时启用。'
+          exit 1
   preflight:
     if: ${{ !inputs.windows_hosted_trial && !inputs.windows_preflight_only }}
     runs-on: ubuntu-latest
@@ -109,7 +116,7 @@ jobs:
           test "$PREFLIGHT" = success && test "$BUILDS" = success
 
   windows-trial-preflight:
-    if: ${{ (inputs.windows_hosted_trial || inputs.windows_preflight_only) && github.repository == 'gcsagroup/aegis-browser' && github.run_attempt == 1 }}
+    if: ${{ !inputs.android_native_x64 && (inputs.windows_hosted_trial || inputs.windows_preflight_only) && github.repository == 'gcsagroup/aegis-browser' && github.run_attempt == 1 }}
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
@@ -142,7 +149,7 @@ jobs:
 
   windows-hosted-trial:
     needs: windows-trial-preflight
-    if: ${{ inputs.windows_hosted_trial && !inputs.windows_preflight_only && github.repository == 'gcsagroup/aegis-browser' && github.run_attempt == 1 }}
+    if: ${{ !inputs.android_native_x64 && inputs.windows_hosted_trial && !inputs.windows_preflight_only && github.repository == 'gcsagroup/aegis-browser' && github.run_attempt == 1 }}
     runs-on: aegis-windows-32
     timeout-minutes: 240
     steps:
