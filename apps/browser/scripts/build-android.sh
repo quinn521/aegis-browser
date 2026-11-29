@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 在 Linux 上编 chrome_public_apk。macOS 会立刻退出并说明原因。
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 source "$ROOT_DIR/scripts/android-build-profile.sh"
 
@@ -123,9 +124,18 @@ cancel_android_build() {
   exit "$cancel_requested"
 }
 run_android_ninja() {
-  local rc=0
+  local rc=0 jobs
+  jobs="$(python3 -c '
+import os
+import sys
+
+cores = os.cpu_count() or 1
+if sys.argv[1] == "x86_64":
+    cores //= 2
+print(max(1, cores + int(os.environ.get("NINJA_CORE_ADDITION", "2"))))
+' "$host_arch")"
   ninja_starting=1
-  python3 -B "$ROOT_DIR/scripts/build_processes.py" "$ninja_bin" -C "$OUT" "$@" &
+  python3 -B "$ROOT_DIR/scripts/build_processes.py" "$ninja_bin" -j "$jobs" -C "$OUT" "$@" &
   ninja_worker=$!
   ninja_starting=0
   if [[ "$cancel_requested" != 0 ]]; then

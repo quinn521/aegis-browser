@@ -555,6 +555,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                       '  *) exit 2 ;;\n'
                       'esac\n',
                 'autoninja': '#!/bin/bash\n'
+                             '[[ "$1" == -j ]] || exit 2\nshift 2\n'
                              'if [[ "${TEST_MUTATE_GN:-0}" == 1 ]]; then echo "# drift" >> "$2/args.gn"; fi\n',
             }
             for name, contents in commands.items():

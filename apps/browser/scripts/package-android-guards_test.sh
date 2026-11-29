@@ -266,6 +266,10 @@ EOF
 #!/bin/sh
 set -eu
 if [ "$1" = --version ]; then echo fixture-ninja; exit 0; fi
+test "$1" = -j
+test "$PYTHONDONTWRITEBYTECODE" = 1
+if [ -n "${TEST_NINJA_JOBS:-}" ]; then test "$2" = "$TEST_NINJA_JOBS"; fi
+shift 2
 test "$1" = -C
 test "$3" = chrome_public_apk
 test ! -e "$2/obj/old-intermediate.dex"
@@ -372,7 +376,8 @@ EOF
   sed 's/^target_cpu = "arm64"$/target_cpu = "x64"/' "$browser/args/aegis-android.gn" > "$fixture/modified.gn"
   cmp -s "$browser/args/aegis-android.gn" "$fixture/modified.gn" && fail "GN 切换夹具未修改目标架构"
   cp "$fixture/modified.gn" "$browser/args/aegis-android.gn"
-  TEST_RESTORE_PRODUCT_GN="$fixture/product" bash "$browser/scripts/build-android.sh" >/dev/null
+  NINJA_CORE_ADDITION=-100000 TEST_NINJA_JOBS=1 TEST_RESTORE_PRODUCT_GN="$fixture/product" \
+    bash "$browser/scripts/build-android.sh" >/dev/null
   grep -Fxq 'host_cpu = "x64"' "$src/out/AegisAndroid/args.gn"
   grep -Fxq 'target_cpu = "arm64"' "$src/out/AegisAndroid/args.gn"
   TEST_HOST_ARCH=x86_64 DIST_DIR="$fixture/dist" bash "$browser/scripts/package-android.sh" >/dev/null

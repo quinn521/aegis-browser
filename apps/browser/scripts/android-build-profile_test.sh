@@ -270,6 +270,8 @@ check_default_build_rejects_enabled_args
     esac
   }
   autoninja() {
+    [[ "$1" == -j ]] || return 1
+    shift 2
     touch "$CHROMIUM_ROOT/ninja-invoked"
     cp "$2/build.ninja" "$CHROMIUM_ROOT/ninja-graph"
     cp "$2/args.gn" "$CHROMIUM_ROOT/ninja-args"

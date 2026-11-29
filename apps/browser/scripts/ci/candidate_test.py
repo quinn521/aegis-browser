@@ -43,6 +43,8 @@ class CandidateTests(unittest.TestCase):
                       "vars.AEGIS_ANDROID_CANDIDATE_NATIVE_X64 == 'true' }}", readiness_step)
         self.assertIn('if [ "$ANDROID_NATIVE_X64" = true ] && [ "$ANDROID_X64_READY" != true ]; then', readiness_step)
         self.assertIn('if [ "$ANDROID_ONLY" != true ] && [ "$RUNNERS_READY" != true ]; then', readiness_step)
+        self.assertIn("AEGIS_ANDROID_CANDIDATE_HOST_ARCH: ${{ matrix.platform == 'android' && "
+                      "(needs.preflight.outputs.android-native-x64 == 'true' && 'x86_64' || 'aarch64') || '' }}", workflow)
         label_architectures = {'X64': {'amd64', 'x86_64'},
                                'ARM64': {'arm64', 'aarch64'}}
         for platform, labels in routes.items():
@@ -345,6 +347,41 @@ class CandidateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'directory link loops'):
                 ci.android_tools_digest(source)
 
+    @unittest.skipIf(ci.os.name == 'nt', 'Android 构建机使用 Linux 工具')
+    def test_android_tool_digest_rejects_external_tool_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'source'
+            external = root / 'outside'
+            external.write_bytes(b'host tool')
+            gperf = source / 'third_party/gperf/cipd/bin/gperf'
+            gperf.parent.mkdir(parents=True)
+            gperf.symlink_to(external)
+            with patch.object(ci, 'system_tool', return_value=str(external.resolve())):
+                self.assertEqual(len(ci.android_tools_digest(source)), 64)
+                gn = source / 'buildtools/linux64/gn'
+                gn.parent.mkdir(parents=True)
+                gn.symlink_to(external)
+                with self.assertRaisesRegex(ValueError, 'tool file link escapes the checkout'):
+                    ci.android_tools_digest(source)
+
+    def test_android_native_trial_rejects_mismatched_host_before_source_access(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / 'config.json'
+            config.write_text(json.dumps({'sourceRoot': str(root / 'missing')}))
+            commit = '1' * 40
+            with (patch.dict(ci.os.environ, {'AEGIS_CI_CONFIG': str(config), 'GITHUB_SHA': commit,
+                                             'AEGIS_ANDROID_CANDIDATE_HOST_ARCH': 'x86_64'}),
+                  patch.object(ci, 'product_status', return_value=''), patch.object(ci, 'git', return_value=commit),
+                  patch.object(ci.contract, 'load', return_value=({'features': []}, 'contract')),
+                  patch.object(ci.platform, 'machine', return_value='aarch64')):
+                with self.assertRaisesRegex(ValueError, 'host architecture is aarch64, expected x86_64'):
+                    ci.build('android', root / 'evidence')
+            result = json.loads((root / 'evidence/result.json').read_text())
+            self.assertEqual((result['status'], result['hostArchitecture'], result['expectedHostArchitecture']),
+                             ('failed', 'aarch64', 'x86_64'))
+
     def test_android_candidate_requires_a_real_apk_in_its_run_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -402,11 +439,12 @@ class CandidateTests(unittest.TestCase):
                 ci.write_json(source / 'effective-args.json', [
                     {'name': name, 'default': {'value': value}} for name, value in effective.items()])
                 gn.write_text('#!/bin/sh\n'
+                              '[ "$PYTHONDONTWRITEBYTECODE" = 1 ] || exit 22\n'
                               'if [ "$1" = gen ]; then cp "$2/args.gn" generated-args.gn; exit $?; fi\n'
                               '[ "$1" = args ] && [ "$3" = --list ] && [ "$4" = --short ] &&\n'
                               '[ "$5" = --json ] && [ "$6" = -q ] &&\n'
                               'cat effective-args.json\n')
-                ninja.write_text('#!/bin/sh\nset -eu\ntouch ninja-invoked\n'
+                ninja.write_text('#!/bin/sh\nset -eu\ntest "$PYTHONDONTWRITEBYTECODE" = 1\ntouch ninja-invoked\n'
                                  'mkdir -p "$2/apks"\nprintf APK > "$2/apks/ChromePublic.apk"\n'
                                  'printf idsig > "$2/apks/ChromePublic.apk.idsig"\n'
                                  'if [ "${TEST_CHANGE_SOURCE_COMMIT:-0}" = 1 ]; then touch source-head-changed;\n'
@@ -432,7 +470,8 @@ class CandidateTests(unittest.TestCase):
                     return commit
 
                 with (patch.dict(ci.os.environ, {'AEGIS_CI_CONFIG': str(config), 'GITHUB_SHA': commit,
-                                                 'RUNNER_NAME': 'test-android', 'RUNNER_ARCH': runner_arch}),
+                                                 'RUNNER_NAME': 'test-android', 'RUNNER_ARCH': runner_arch,
+                                                 'AEGIS_ANDROID_CANDIDATE_HOST_ARCH': host_arch}),
                       patch.object(ci, 'BROWSER', browser), patch.object(ci, 'product_status', return_value=''),
                       patch.object(ci, 'git', side_effect=fixture_git),
                       patch.object(ci.contract, 'load', return_value=({'features': []}, 'contract')),

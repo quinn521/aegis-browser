@@ -107,6 +107,10 @@ def android_tools_digest(src):
                 record(child, ancestors | {resolved})
         elif path.is_file():
             resolved = path.resolve(strict=True)
+            if not resolved.is_relative_to(src):
+                # enable-android-gclient.sh can link the explicitly provisioned host gperf.
+                if relative != 'third_party/gperf/cipd/bin/gperf' or str(resolved) != system_tool('gperf'):
+                    raise ValueError(f'Android tool file link escapes the checkout: {path}')
             if resolved not in digests:
                 digests[resolved] = sha256(resolved)
             snapshot[relative] = [link, stat.S_IMODE(resolved.stat().st_mode), digests[resolved]]
@@ -156,6 +160,22 @@ def git(src, *args, env=None, binary=False):
     output = subprocess.check_output([git_executable(), '-C', str(src), *args],  # nosec B603
                                      env=env, text=not binary, shell=False)
     return output if binary else output.strip()
+
+
+def git_records(src, *args, env):
+    argv = [git_executable(), '-C', str(src), *args]
+    # Only literal Git commands that produce NUL-terminated records reach this helper.
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, env=env, shell=False) as process:  # nosec B603
+        remainder = b''
+        for chunk in iter(lambda: process.stdout.read(64 * 1024), b''):
+            records = (remainder + chunk).split(b'\0')
+            remainder = records.pop()
+            yield from records
+        if process.wait():
+            raise subprocess.CalledProcessError(process.returncode, argv)
+        if remainder:
+            raise ValueError('Git output contains an unterminated record')
 
 
 def product_status(root):
@@ -237,9 +257,9 @@ def android_dependency_digest(src, browser):
 
     def verify_checkout(checkout, excluded=None):
         absent = set()
-        for record in git(checkout, 'ls-tree', '-rz', 'HEAD', env=offline).split('\0'):
-            if not record.startswith('160000 '):
-                continue
+        gitlinks = [os.fsdecode(row) for row in git_records(checkout, 'ls-tree', '-rz', 'HEAD', env=offline)
+                    if row.startswith(b'160000 ')]
+        for record in gitlinks:
             metadata, relative = record.split('\t', 1)
             if relative == excluded:
                 continue
@@ -275,9 +295,9 @@ def android_dependency_digest(src, browser):
             raise ValueError(f'Android source or Git dependencies differ from the pinned checkout: {checkout}\n'
                              + '\n'.join(drift))
         # Parent index flags are safe for gitlinks only after verifying the checkout above.
-        for entry in git(checkout, 'ls-files', '-vsz', env=offline).split('\0'):
-            if not entry or (entry[0] != 'S' and not entry[0].islower()):
-                continue
+        hidden = [os.fsdecode(row) for row in git_records(checkout, 'ls-files', '-vsz', env=offline)
+                  if row[:1] == b'S' or row[:1].islower()]
+        for entry in hidden:
             metadata, relative = entry.split('\t', 1)
             _, mode, oid, _ = metadata.split()
             if mode == '160000':
@@ -374,11 +394,12 @@ def windows_system_executable(name):
     return str(executable)
 
 
-def run(command, cwd, log, source, minimum, *, allow_path_lookup=True):
+def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, env=None):
     argv = command_argv(command, allow_path_lookup=allow_path_lookup)
     with log.open('w', encoding='utf-8') as stream:
         options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
-        process = subprocess.Popen(argv, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, shell=False, **options)
+        process = subprocess.Popen(argv, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                                   shell=False, **options)
         started = time.monotonic()
         while process.poll() is None:
             if shutil.disk_usage(source).free < minimum * 1024**3 or time.monotonic() - started > 23 * 3600:
@@ -423,10 +444,15 @@ def build(name, evidence):
         _, host, arch, args_name, out_name = PLATFORMS[name]
         host_arch = platform.machine().lower()
         if name == 'android':
+            expected_arch = os.environ.get('AEGIS_ANDROID_CANDIDATE_HOST_ARCH')
+            canonical_arch = {'amd64': 'x86_64', 'arm64': 'aarch64'}.get(host_arch, host_arch)
             result.update(hostArchitecture=host_arch, runnerName=os.environ.get('RUNNER_NAME'),
-                          runnerArchitecture=os.environ.get('RUNNER_ARCH'))
+                          runnerArchitecture=os.environ.get('RUNNER_ARCH'), expectedHostArchitecture=expected_arch)
+            if expected_arch and canonical_arch != expected_arch:
+                raise ValueError(f'Android candidate host architecture is {host_arch}, expected {expected_arch}')
         if platform.system() != host or host_arch not in arch:
             raise ValueError(f'{name} 构建机系统或架构不匹配')
+        command_env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1') if name == 'android' else None
         src = Path(config['sourceRoot']).resolve(strict=True)
         if not (src / 'BUILD.gn').is_file() or not (src.parent / '.gclient').is_file():
             raise ValueError('需要独立、已同步依赖的 Chromium 候选源码')
@@ -513,14 +539,14 @@ def build(name, evidence):
                     targets.append('mini_installer')
                 if name == 'android':
                     targets = ['chrome_public_apk', 'aegis_agent_core_unittests']
-                run([gn, 'gen', out, '--check'], src, evidence / 'gn.log', src, minimum)
+                run([gn, 'gen', out, '--check'], src, evidence / 'gn.log', src, minimum, env=command_env)
                 if name == 'android':
                     verified_args = args_file.read_bytes()
                     run(['bash', profile_script, '--verify', out, 'default', gn],
-                        src, evidence / 'gn-profile.log', src, minimum)
+                        src, evidence / 'gn-profile.log', src, minimum, env=command_env)
                     write_json(counter, next_counter)
                 run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets],
-                    src, evidence / 'build.log', src, minimum)
+                    src, evidence / 'build.log', src, minimum, env=command_env)
                 if name == 'android':
                     require_android_candidate_apk(out)
                     if args_file.is_symlink() or not args_file.is_file() or args_file.read_bytes() != verified_args:
