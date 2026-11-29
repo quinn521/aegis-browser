@@ -322,8 +322,9 @@ EOF
   local webui_dependency="$src/third_party/node/node_modules/fixture/bundler.js"
   local chromium_node="$src/third_party/node/linux/node-linux-x64/bin/node"
   local turbine="$src/third_party/turbine/cipd/turbine"
+  local libclang="$src/third_party/llvm-libclang/lib/libclang.so"
   mkdir -p "$(dirname "$aapt2")" "$src/build/config" "$(dirname "$java_dependency")" \
-    "$(dirname "$webui_dependency")" "$(dirname "$chromium_node")" "$(dirname "$turbine")" \
+    "$(dirname "$webui_dependency")" "$(dirname "$chromium_node")" "$(dirname "$turbine")" "$(dirname "$libclang")" \
     "$src/third_party/gperf/cipd/bin"
   printf 'aapt2 build tool original\n' > "$aapt2"
   printf 'Linux gperf package\n' > "$src/third_party/gperf/cipd/bin/gperf"
@@ -331,6 +332,7 @@ EOF
   printf 'WebUI dependency original\n' > "$webui_dependency"
   printf 'Chromium Node binary original\n' > "$chromium_node"
   printf 'Turbine compiler original\n' > "$turbine"
+  printf 'Rust bindgen libclang original\n' > "$libclang"
   printf 'checkout_android = true\n' > "$src/build/config/gclient_args.gni"
   export CHROMIUM_ROOT="$fixture/chromium" DEPOT_TOOLS_DIR="$tools" PYTHONDONTWRITEBYTECODE=1
   export PATH="$tools:$PATH" AEGIS_ANDROID_ALLOW_ARM64_HOST=1 AEGIS_ANDROID_MIN_FREE_GB=0
@@ -352,6 +354,10 @@ EOF
   expect_failure "Java 编译器变化后仍接受旧 APK 回执" "receipt does not match the staged APK or its source" \
     env DIST_DIR="$fixture/turbine-drift-dist" bash "$browser/scripts/package-android.sh"
   printf 'Turbine compiler original\n' > "$turbine"
+  printf 'Rust bindgen libclang modified\n' > "$libclang"
+  expect_failure "宿主 libclang 变化后仍接受旧 APK 回执" "receipt does not match the staged APK or its source" \
+    env DIST_DIR="$fixture/libclang-drift-dist" bash "$browser/scripts/package-android.sh"
+  printf 'Rust bindgen libclang original\n' > "$libclang"
   node - "$fixture/dist/"*.build-identity.json "$chromium_base" <<'NODE'
 const assert = require('node:assert/strict');
 const identity = require(process.argv[2]);

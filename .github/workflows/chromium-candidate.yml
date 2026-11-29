@@ -34,6 +34,8 @@ jobs:
     if: ${{ !inputs.windows_hosted_trial && !inputs.windows_preflight_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      android-native-x64: ${{ steps.readiness.outputs.android-native-x64 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,20 +46,22 @@ jobs:
       - name: 验证编排脚本
         run: python -m unittest discover -s apps/browser/scripts/ci -p '*_test.py'
       - name: 检查构建机接入状态
+        id: readiness
         env:
-          ANDROID_NATIVE_X64: ${{ inputs.android_native_x64 }}
+          ANDROID_ONLY: ${{ inputs.android_native_x64 }}
+          ANDROID_NATIVE_X64: ${{ inputs.android_native_x64 || vars.AEGIS_ANDROID_CANDIDATE_NATIVE_X64 == 'true' }}
           ANDROID_X64_READY: ${{ vars.AEGIS_ANDROID_NATIVE_X64_READY }}
           RUNNERS_READY: ${{ vars.AEGIS_BUILD_RUNNERS_READY }}
         run: |
-          if [ "$ANDROID_NATIVE_X64" = true ]; then
-            if [ "$ANDROID_X64_READY" != true ]; then
-              echo '::error::Android 原生 x64 构建机尚未确认就绪，请按 docs/github-upstream-ci.zh-CN.md 接入。'
-              exit 1
-            fi
-          elif [ "$RUNNERS_READY" != true ]; then
+          if [ "$ANDROID_ONLY" != true ] && [ "$RUNNERS_READY" != true ]; then
             echo '::error::候选构建机尚未确认就绪，请按 docs/github-upstream-ci.zh-CN.md 接入。'
             exit 1
           fi
+          if [ "$ANDROID_NATIVE_X64" = true ] && [ "$ANDROID_X64_READY" != true ]; then
+            echo '::error::Android 原生 x64 构建机尚未确认就绪，请按 docs/github-upstream-ci.zh-CN.md 接入。'
+            exit 1
+          fi
+          echo "android-native-x64=$ANDROID_NATIVE_X64" >> "$GITHUB_OUTPUT"
       - name: 获取本次官方版本证据
         run: python apps/browser/scripts/check-chromium-upstream.py --output ci-evidence/upstream
       - uses: actions/upload-artifact@v4
@@ -80,8 +84,7 @@ jobs:
           "windows":["self-hosted","Windows","X64","aegis-upstream"],
           "android":["self-hosted","Linux","ARM64","aegis-upstream","aegis-android-linux-arm64"],
           "android-x64":["self-hosted","Linux","X64","aegis-upstream"]
-          }')[matrix.platform == 'android' &&
-          (inputs.android_native_x64 || vars.AEGIS_ANDROID_CANDIDATE_NATIVE_X64 == 'true') &&
+          }')[matrix.platform == 'android' && needs.preflight.outputs.android-native-x64 == 'true' &&
           'android-x64' || matrix.platform] }}
     steps:
       - uses: actions/checkout@v4

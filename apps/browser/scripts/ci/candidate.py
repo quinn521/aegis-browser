@@ -53,10 +53,12 @@ def sha256(path):
 def android_tools_digest(src):
     inputs = (
         'build/config/gclient_args.gni',
+        'build/linux/debian_bullseye_amd64-sysroot',
         'buildtools/linux64/gn',
         'third_party/ninja/ninja',
         'third_party/llvm-build/Release+Asserts/bin',
         'third_party/llvm-build/Release+Asserts/lib',
+        'third_party/llvm-libclang',
         'third_party/rust-toolchain/bin',
         'third_party/rust-toolchain/lib',
         'third_party/android_build_tools',
@@ -77,6 +79,7 @@ def android_tools_digest(src):
         'third_party/jdk/linux-amd64/lib',
         'third_party/node/linux',
         'third_party/node/node_modules',
+        'third_party/cpython3/linux-amd64',
         'third_party/gperf/cipd',
     )
     snapshot = {}
@@ -425,10 +428,14 @@ def build(name, evidence):
             v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')
             apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log')
             v8_tree = verify_tree(src / 'v8', v8_base, patches / 'v8')
+            source_head = git(src, 'rev-parse', 'HEAD')
+            v8_head = git(src / 'v8', 'rev-parse', 'HEAD') if name == 'android' else None
+            checkouts = ((src, source_head, source_tree), (src / 'v8', v8_head, v8_tree))
             if name == 'android':
                 dependency_digest = android_dependency_digest(src, BROWSER)
                 tools_digest = android_tools_digest(src)
-                result.update(androidDependenciesSha256=dependency_digest, androidBuildToolsSha256=tools_digest)
+                result.update(v8Head=v8_head, androidDependenciesSha256=dependency_digest,
+                              androidBuildToolsSha256=tools_digest)
             out.mkdir(parents=True, exist_ok=True)
             tracking = out / '.aegis-ci'
             tracking.mkdir(exist_ok=True)
@@ -448,7 +455,7 @@ def build(name, evidence):
             next_counter = {'number': number, 'version': version, 'runId': run_id}
             if name != 'android':
                 write_json(counter, next_counter)
-            result.update(chromium=pin, sourceHead=git(src, 'rev-parse', 'HEAD'), sourceTree=source_tree,
+            result.update(chromium=pin, sourceHead=source_head, sourceTree=source_tree,
                           v8Tree=v8_tree, productVersion=version, status='building')
             write_json(state, result)
             baseline = {'productCommit': product_commit, 'productVersion': version,
@@ -470,7 +477,8 @@ def build(name, evidence):
                     gn_args += '\nhost_cpu = "x64"\n'
                 gn_args += '\nuse_siso = false\nv8_enable_memory_corruption_api = false\n'
                 if name == 'android':
-                    cache_inputs = [product_commit, source_tree, v8_tree, dependency_digest, tools_digest, host_arch, gn_args]
+                    cache_inputs = [product_commit, source_head, v8_head, source_tree, v8_tree,
+                                    dependency_digest, tools_digest, host_arch, gn_args]
                     cache_key = hashlib.sha256(json.dumps(cache_inputs).encode()).hexdigest()
                     out = Path(tempfile.mkdtemp(prefix=cache_key + '-', dir=out))
                     args_file = out / 'args.gn'
@@ -500,9 +508,9 @@ def build(name, evidence):
                     require_visible_android_product_inputs(ROOT)
                     if git(ROOT, 'rev-parse', 'HEAD') != product_commit or product_status(ROOT):
                         raise ValueError('Android product inputs changed during compilation')
-                    if (git(src, 'rev-parse', 'HEAD^{tree}') != source_tree
-                            or git(src / 'v8', 'rev-parse', 'HEAD^{tree}') != v8_tree):
-                        raise ValueError('Android source trees changed during compilation')
+                    for checkout, head, tree in checkouts:
+                        if git(checkout, 'rev-parse', 'HEAD', 'HEAD^{tree}').splitlines() != [head, tree]:
+                            raise ValueError(f'Android source commit or tree changed during compilation: {checkout}')
                     if android_dependency_digest(src, BROWSER) != dependency_digest:
                         raise ValueError('Android Git dependencies changed during compilation')
                     if android_tools_digest(src) != tools_digest:
@@ -549,8 +557,9 @@ def build(name, evidence):
                     raise ValueError('验收期间产品提交或文件发生变化')
                 if name == 'android':
                     require_visible_android_product_inputs(ROOT)
-                for checkout, expected in [(src, source_tree), (src / 'v8', v8_tree)]:
-                    if (git(checkout, 'rev-parse', 'HEAD^{tree}') != expected
+                for checkout, head, tree in checkouts:
+                    if (git(checkout, 'rev-parse', 'HEAD^{tree}') != tree
+                            or (name == 'android' and git(checkout, 'rev-parse', 'HEAD') != head)
                             or git(checkout, 'status', '--porcelain', '--ignore-submodules=all')):
                         raise ValueError('验收期间Chromium或V8源码发生变化')
                 if name == 'android' and android_dependency_digest(src, BROWSER) != dependency_digest:

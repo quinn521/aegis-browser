@@ -29,8 +29,8 @@ class CandidateTests(unittest.TestCase):
         matrix = re.search(r"platform: \$\{\{ fromJSON\(inputs\.android_native_x64 && '(.*?)' \|\| '(.*?)'\)", workflow)
         self.assertEqual(json.loads(matrix[1]), ['android'])
         self.assertEqual(set(json.loads(matrix[2])), set(ci.PLATFORMS))
-        self.assertIn("[matrix.platform == 'android' && (inputs.android_native_x64 || "
-                      "vars.AEGIS_ANDROID_CANDIDATE_NATIVE_X64 == 'true') && 'android-x64' || matrix.platform]",
+        self.assertIn("[matrix.platform == 'android' && needs.preflight.outputs.android-native-x64 == 'true' && "
+                      "'android-x64' || matrix.platform]",
                       ' '.join(workflow.split()))
         self.assertIn('if: ${{ inputs.android_native_x64 && '
                       '(inputs.windows_hosted_trial || inputs.windows_preflight_only) }}', workflow)
@@ -39,9 +39,10 @@ class CandidateTests(unittest.TestCase):
             self.assertTrue(condition.startswith('${{ !inputs.android_native_x64 &&'), condition)
         readiness_step = workflow.split('      - name: 检查构建机接入状态\n', 1)[1].split('      - name:', 1)[0]
         self.assertIn('ANDROID_X64_READY: ${{ vars.AEGIS_ANDROID_NATIVE_X64_READY }}', readiness_step)
-        self.assertRegex(readiness_step, r'if \[ "\$ANDROID_NATIVE_X64" = true \]; then\s+'
-                        r'if \[ "\$ANDROID_X64_READY" != true \]; then')
-        self.assertIn('elif [ "$RUNNERS_READY" != true ]; then', readiness_step)
+        self.assertIn("ANDROID_NATIVE_X64: ${{ inputs.android_native_x64 || "
+                      "vars.AEGIS_ANDROID_CANDIDATE_NATIVE_X64 == 'true' }}", readiness_step)
+        self.assertIn('if [ "$ANDROID_NATIVE_X64" = true ] && [ "$ANDROID_X64_READY" != true ]; then', readiness_step)
+        self.assertIn('if [ "$ANDROID_ONLY" != true ] && [ "$RUNNERS_READY" != true ]; then', readiness_step)
         label_architectures = {'X64': {'amd64', 'x86_64'},
                                'ARM64': {'arm64', 'aarch64'}}
         for platform, labels in routes.items():
@@ -388,7 +389,8 @@ class CandidateTests(unittest.TestCase):
                 ninja.write_text('#!/bin/sh\nset -eu\ntouch ninja-invoked\n'
                                  'mkdir -p "$2/apks"\nprintf APK > "$2/apks/ChromePublic.apk"\n'
                                  'printf idsig > "$2/apks/ChromePublic.apk.idsig"\n'
-                                 'printf "\\n# changed during compilation\\n" >> "$2/args.gn"\n')
+                                 'if [ "${TEST_CHANGE_SOURCE_COMMIT:-0}" = 1 ]; then touch source-head-changed;\n'
+                                 'else printf "\\n# changed during compilation\\n" >> "$2/args.gn"; fi\n')
                 for tool in (gn, ninja):
                     tool.chmod(0o755)
                 (evidence / 'upstream').mkdir(parents=True)
@@ -402,10 +404,17 @@ class CandidateTests(unittest.TestCase):
                 commit = '1' * 40
                 pin = {'commit': commit, 'version': '158.0.8127.92'}
                 runner_arch = 'ARM64' if host_arch == 'aarch64' else 'X64'
+
+                def fixture_git(checkout, *args):
+                    if args == ('rev-parse', 'HEAD', 'HEAD^{tree}'):
+                        current = '2' * 40 if (checkout / 'source-head-changed').exists() else commit
+                        return current + '\ntree'
+                    return commit
+
                 with (patch.dict(ci.os.environ, {'AEGIS_CI_CONFIG': str(config), 'GITHUB_SHA': commit,
                                                  'RUNNER_NAME': 'test-android', 'RUNNER_ARCH': runner_arch}),
                       patch.object(ci, 'BROWSER', browser), patch.object(ci, 'product_status', return_value=''),
-                      patch.object(ci, 'git', return_value=commit),
+                      patch.object(ci, 'git', side_effect=fixture_git),
                       patch.object(ci.contract, 'load', return_value=({'features': []}, 'contract')),
                       patch.object(ci.contract, 'validate_version', return_value=('2.0.0.13', 13)) as validate_version,
                       patch.object(ci.platform, 'system', return_value='Linux'),
@@ -424,7 +433,8 @@ class CandidateTests(unittest.TestCase):
                     if ninja_changes_args:
                         first = json.loads((evidence / 'result.json').read_text())['outputDirectory']
                         validate_version.return_value = ('2.0.0.14', 14)
-                        with self.assertRaisesRegex(ValueError, re.escape(diagnostic)):
+                        with (patch.dict(ci.os.environ, {'TEST_CHANGE_SOURCE_COMMIT': '1'}),
+                              self.assertRaisesRegex(ValueError, 'source commit or tree changed during compilation')):
                             ci.build('android', evidence)
                         second = json.loads((evidence / 'result.json').read_text())['outputDirectory']
                         self.assertNotEqual(first, second)
