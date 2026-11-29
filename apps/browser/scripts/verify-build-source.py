@@ -4,7 +4,8 @@ import json
 from pathlib import Path
 import sys
 
-from ci.candidate import BROWSER, android_dependency_digest, git, require_visible_android_product_inputs, verify_tree
+from ci.candidate import (BROWSER, android_dependency_digest, android_tools_digest, git,
+                          require_visible_android_product_inputs, verify_tree)
 
 
 def verify_source(source, browser=BROWSER, platform='desktop'):
@@ -50,7 +51,8 @@ def verify_source(source, browser=BROWSER, platform='desktop'):
               'built': False, 'runtimeTested': False}
     if platform == 'android':
         result.update(v8Head=git(source / 'v8', 'rev-parse', 'HEAD'),
-                      dependenciesSha256=android_dependency_digest(source, browser))
+                      dependenciesSha256=android_dependency_digest(source, browser),
+                      buildToolsSha256=android_tools_digest(source))
     return result
 
 

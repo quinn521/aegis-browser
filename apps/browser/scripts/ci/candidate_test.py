@@ -436,14 +436,23 @@ class CandidateTests(unittest.TestCase):
                     validate_version.assert_called_once_with(source.resolve(), browser,
                                                             9 if host_arch == 'aarch64' else 12,
                                                             enforce_history=True)
+                    if ninja_changes_args:
+                        first = json.loads((evidence / 'result.json').read_text())['outputDirectory']
+                        validate_version.return_value = ('2.0.0.14', 14)
+                        with self.assertRaisesRegex(ValueError, re.escape(diagnostic)):
+                            ci.build('android', evidence)
+                        second = json.loads((evidence / 'result.json').read_text())['outputDirectory']
+                        self.assertNotEqual(first, second)
+                        validate_version.assert_called_with(source.resolve(), browser, 13, enforce_history=True)
 
                 self.assertEqual(json.loads(legacy_counter.read_text())['number'], 9)
-                counter = 13 if ninja_changes_args else 5 if host_arch == 'aarch64' else 12
+                counter = 14 if ninja_changes_args else 5 if host_arch == 'aarch64' else 12
                 self.assertEqual(json.loads(current_counter.read_text())['number'], counter)
                 self.assertEqual((source / 'ninja-invoked').exists(), ninja_changes_args)
                 self.assertFalse((evidence / 'candidate.apk').exists())
-                self.assertFalse((current_counter.parents[1] / 'apks/ChromePublic.apk').exists())
-                self.assertFalse((current_counter.parents[1] / 'args.gn').exists())
+                self.assertEqual(list(current_counter.parents[1].glob('*/apks/ChromePublic.apk')), [])
+                self.assertEqual(len(list(current_counter.parents[1].glob('*/args.gn'))),
+                                 2 if ninja_changes_args else int(log == 'gn-profile.log'))
                 if not ninja_changes_args:
                     self.assertIn(diagnostic, (evidence / log).read_text())
                 self.assertEqual((evidence / 'gn.log').exists(), log != 'gn-profile-template.log')

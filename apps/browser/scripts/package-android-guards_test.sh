@@ -199,7 +199,7 @@ check_arm64_build_and_package() (
 
   init_repo "$src"
   add_gitlink "$src" third_party/fixture-dependency
-  printf '/out/\n/buildtools/\n/third_party/\n' > "$src/.gitignore"
+  printf '/out/\n/buildtools/\n/third_party/\n/build/config/gclient_args.gni\n' > "$src/.gitignore"
   printf 'base\n' > "$src/fixture.txt"
   printf 'infra/3pp/tools/gperf/${{platform}}\n' > "$src/DEPS"
   git -C "$src" add .gitignore fixture.txt DEPS
@@ -233,6 +233,9 @@ case "$1" in
     mkdir -p "$2"
     printf '%s\n' "$3" | sed '1s/^--args=//' > "$2/args.gn"
     printf 'fixture graph\n' > "$2/build.ninja"
+    if [ -n "${TEST_SWITCH_PRODUCT_HEAD:-}" ]; then
+      git -C "$TEST_PRODUCT_REPO" checkout -q --detach "$TEST_SWITCH_PRODUCT_HEAD"
+    fi
     ;;
   args)
     if grep -Fxq 'aegis_android_internal_access_options = true' "$2/args.gn"; then
@@ -283,6 +286,9 @@ else
   if [ -n "${TEST_DEPENDENCY_QUARANTINE:-}" ]; then
     mv v8/fixture-dependency "$TEST_DEPENDENCY_QUARANTINE"
   fi
+  if [ "${TEST_CHANGE_AAPT2:-0}" -eq 1 ]; then
+    printf 'aapt2 build tool changed\n' > third_party/android_build_tools/aapt2/cipd/aapt2
+  fi
 fi
 EOF
   export TEST_REAL_PYTHON="$(command -v python3)"
@@ -305,6 +311,10 @@ EOF
     printf '#!/bin/sh\necho "fixture tool"\n' > "$tool"
     chmod +x "$tool"
   done
+  local aapt2="$src/third_party/android_build_tools/aapt2/cipd/aapt2"
+  mkdir -p "$(dirname "$aapt2")" "$src/build/config"
+  printf 'aapt2 build tool original\n' > "$aapt2"
+  printf 'checkout_android = true\n' > "$src/build/config/gclient_args.gni"
   export CHROMIUM_ROOT="$fixture/chromium" DEPOT_TOOLS_DIR="$tools" PYTHONDONTWRITEBYTECODE=1
   export PATH="$tools:$PATH" AEGIS_ANDROID_ALLOW_ARM64_HOST=1 AEGIS_ANDROID_MIN_FREE_GB=0
   git -C "$src" update-index --skip-worktree DEPS
@@ -324,6 +334,7 @@ assert.equal(identity.build.androidProducer.profile, 'default');
 assert.equal(identity.build.androidProducer.apkSha256, identity.artifacts[0].sha256);
 assert.equal(identity.build.androidProducer.androidDependenciesSha256, identity.source.androidDependenciesSha256);
 assert.match(identity.source.androidDependenciesSha256, /^[0-9a-f]{64}$/);
+assert.equal(identity.build.androidProducer.androidBuildToolsSha256, identity.source.androidBuildToolsSha256);
 assert.match(identity.build.packagingToolchain.gn.sha256, /^[0-9a-f]{64}$/);
 assert.equal(identity.build.toolchain, undefined);
 NODE
@@ -336,6 +347,20 @@ NODE
   cp "$fixture/cache-marker" "$cache_marker"
   cp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
   cp "$default_out/args.gn" "$fixture/default-args.gn"
+  local clean_product alternate_product
+  clean_product="$(git -C "$fixture/product" rev-parse HEAD)"
+  alternate_product="$(git -C "$fixture/product" commit-tree HEAD^{tree} -p HEAD -m 'Concurrent product commit')"
+  expect_failure "生成 GN 期间切换产品提交仍继续编译" "product commit changed during compilation" \
+    env TEST_SWITCH_PRODUCT_HEAD="$alternate_product" TEST_PRODUCT_REPO="$fixture/product" \
+      bash "$browser/scripts/build-android.sh"
+  git -C "$fixture/product" checkout -q --detach "$clean_product"
+  test ! -e "$cache_marker"
+  cp "$fixture/cache-marker" "$cache_marker"
+  expect_failure "构建中替换已安装的 AAPT2 仍签发回执" "build tools changed during compilation" \
+    env TEST_CHANGE_AAPT2=1 TEST_DEFAULT_APK=unexpected bash "$browser/scripts/build-android.sh"
+  printf 'aapt2 build tool original\n' > "$aapt2"
+  test ! -e "$cache_marker"
+  cp "$fixture/cache-marker" "$cache_marker"
   mkdir "$CHROMIUM_ROOT/.aegis-ci-lock"
   expect_failure "候选 CI 持锁时仍进入本地构建" "Another Chromium build holds" \
     bash "$browser/scripts/build-android.sh"
@@ -394,7 +419,7 @@ NODE
   git -C "$src/v8/fixture-dependency" checkout -q --detach HEAD^
   test ! -e "$cache_marker"
   cp "$fixture/cache-marker" "$cache_marker"
-  expect_failure "构建中移除依赖仍签发回执" "Git dependencies changed during compilation" \
+  expect_failure "构建中移除依赖仍签发回执" "changed during compilation" \
     env TEST_DEFAULT_APK=unexpected TEST_DEPENDENCY_QUARANTINE="$fixture/moved-v8-dependency" \
       bash "$browser/scripts/build-android.sh"
   mv "$fixture/moved-v8-dependency" "$src/v8/fixture-dependency"

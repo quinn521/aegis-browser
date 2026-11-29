@@ -51,6 +51,43 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def android_tools_digest(src):
+    inputs = (
+        'build/config/gclient_args.gni',
+        'buildtools/linux64/gn',
+        'third_party/ninja/ninja',
+        'third_party/llvm-build/Release+Asserts/bin',
+        'third_party/llvm-build/Release+Asserts/lib',
+        'third_party/rust-toolchain/bin',
+        'third_party/rust-toolchain/lib',
+        'third_party/android_build_tools',
+        'third_party/androidx/cipd',
+        'third_party/android_system_sdk/cipd',
+        'third_party/android_sdk/public/build-tools',
+        'third_party/android_sdk/public/platforms',
+        'third_party/android_toolchain/ndk/source.properties',
+        'third_party/android_toolchain/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin',
+        'third_party/android_toolchain/ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot',
+        'third_party/jdk/current/bin',
+        'third_party/jdk/current/lib',
+        'third_party/jdk/linux-amd64/bin',
+        'third_party/jdk/linux-amd64/lib',
+        'third_party/gperf/cipd/bin',
+    )
+    snapshot = {}
+    digests = {}
+    for name in inputs:
+        root = src / name
+        files = sorted(root.rglob('*')) if root.is_dir() else [root]
+        for path in files:
+            if path.is_file():
+                resolved = path.resolve()
+                if resolved not in digests:
+                    digests[resolved] = sha256(resolved)
+                snapshot[path.relative_to(src).as_posix()] = (stat.S_IMODE(resolved.stat().st_mode), digests[resolved])
+    return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+
+
 def require_android_candidate_paths(out):
     tracking = out / '.aegis-ci'
     for path in (out.parent, out, out / 'args.gn', tracking, tracking / 'build-number.json',
@@ -422,7 +459,8 @@ def build(name, evidence):
             v8_tree = verify_tree(src / 'v8', v8_base, patches / 'v8')
             if name == 'android':
                 dependency_digest = android_dependency_digest(src, BROWSER)
-                result['androidDependenciesSha256'] = dependency_digest
+                tools_digest = android_tools_digest(src)
+                result.update(androidDependenciesSha256=dependency_digest, androidBuildToolsSha256=tools_digest)
             out.mkdir(parents=True, exist_ok=True)
             tracking = out / '.aegis-ci'
             tracking.mkdir(exist_ok=True)
@@ -463,9 +501,12 @@ def build(name, evidence):
                     gn_args += '\nhost_cpu = "x64"\n'
                 gn_args += '\nuse_siso = false\nv8_enable_memory_corruption_api = false\n'
                 if name == 'android':
-                    cache_inputs = [product_commit, source_tree, v8_tree, dependency_digest, host_arch, gn_args]
+                    cache_inputs = [product_commit, source_tree, v8_tree, dependency_digest, tools_digest, host_arch, gn_args]
                     cache_key = hashlib.sha256(json.dumps(cache_inputs).encode()).hexdigest()
-                    android_output_cache(out, cache_key)
+                    out = Path(tempfile.mkdtemp(prefix=cache_key + '-', dir=out))
+                    args_file = out / 'args.gn'
+                    result['outputDirectory'] = out.relative_to(src).as_posix()
+                    write_json(state, result)
                 args_modified = True
                 args_file.write_text(gn_args, encoding='utf-8')
                 gn = src / 'buildtools' / {'mac': 'mac', 'windows': 'win', 'android': 'linux64'}[name] / ('gn.exe' if name == 'windows' else 'gn')
@@ -495,8 +536,8 @@ def build(name, evidence):
                             raise ValueError('Android source trees changed during compilation')
                         if android_dependency_digest(src, BROWSER) != dependency_digest:
                             raise ValueError('Android Git dependencies changed during compilation')
-                if name == 'android':
-                    android_output_cache(out, cache_key, complete=True)
+                        if android_tools_digest(src) != tools_digest:
+                            raise ValueError('Android build tools changed during compilation')
                 result['build'] = 'passed'
                 if name != 'android':
                     for target in targets[1:3]:
@@ -547,9 +588,7 @@ def build(name, evidence):
                     raise ValueError('Android Git dependencies changed during acceptance')
                 result.update(status='candidate_validated', nativeTests='passed', runtimeAcceptance='passed')
             finally:
-                if args_modified:
-                    if name == 'android' and args_file.is_symlink():
-                        args_file.unlink()
+                if args_modified and name != 'android':
                     if old_args is None:
                         args_file.unlink(missing_ok=True)
                     else:

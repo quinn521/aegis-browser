@@ -476,7 +476,8 @@ function collectSourceSnapshot(outDir) {
   if (androidVerification) {
     assert(verifiedClean && androidVerification.sourceHead === chromium.sha &&
       androidVerification.v8Head === v8.sha && androidVerification.chromiumTree === chromium.tree &&
-      androidVerification.v8Tree === v8.tree && /^[0-9a-f]{64}$/u.test(androidVerification.dependenciesSha256),
+      androidVerification.v8Tree === v8.tree && /^[0-9a-f]{64}$/u.test(androidVerification.dependenciesSha256) &&
+      /^[0-9a-f]{64}$/u.test(androidVerification.buildToolsSha256),
     'Android source changed during the exact-tree verification');
   }
   const source = {
@@ -495,7 +496,8 @@ function collectSourceSnapshot(outDir) {
     overlay,
     releaseArgsTemplate: fileEvidence(releaseArgsPath),
     buildDrivers: buildDriverEvidence(identityTarget),
-    ...(android ? {androidDependenciesSha256: androidVerification.dependenciesSha256} : {}),
+    ...(android ? {androidDependenciesSha256: androidVerification.dependenciesSha256,
+      androidBuildToolsSha256: androidVerification.buildToolsSha256} : {}),
   };
   const toolchain = {
     git: run('git', ['--version'], repoRoot),
@@ -1101,6 +1103,7 @@ function snapshotArtifacts(args) {
       receipt.chromiumSha === snapshot.source.chromium.sha &&
       receipt.v8Sha === snapshot.source.v8.checkout.sha &&
       receipt.androidDependenciesSha256 === snapshot.source.androidDependenciesSha256 &&
+      receipt.androidBuildToolsSha256 === snapshot.source.androidBuildToolsSha256 &&
       receipt.gnArgsSha256 === snapshot.graph.gnArgsSha256 &&
       artifacts.every((artifact) => artifact.kind === 'file' && artifact.sha256 === receipt.apkSha256),
     'default Android build receipt does not match the staged APK or its source');

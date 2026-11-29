@@ -22,6 +22,7 @@ if [[ "$#" -ne 0 ]]; then
 fi
 
 host_arch="$(uname -m)"
+product_sha="$(git -C "$REPO_ROOT" rev-parse --verify HEAD 2>/dev/null || true)"
 if [[ -z "$internal_profile" ]]; then
   default_args="$(aegis_android_gn_args "$ARGS_FILE" default "$host_arch")"
 fi
@@ -98,7 +99,7 @@ verify_android_source_unchanged() {
   local current
   current="$(python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android)"
   if [[ "$current" != "$verified_source" ]]; then
-    echo "Android source or Git dependencies changed during compilation." >&2
+    echo "Android source, Git dependencies or build tools changed during compilation." >&2
     return 1
   fi
 }
@@ -144,7 +145,7 @@ if [[ -n "$bundle_profile" ]]; then
   exit 0
 fi
 android_apk_inputs() {
-  python3 -B - "$REPO_ROOT" "$SRC" "$OUT/args.gn" "$verified_source" <<'PYINPUT'
+  python3 -B - "$REPO_ROOT" "$SRC" "$OUT/args.gn" "$verified_source" "$product_sha" <<'PYINPUT'
 import hashlib
 import json
 from pathlib import Path
@@ -153,6 +154,7 @@ import sys
 
 product, chromium, gn_args = map(Path, sys.argv[1:4])
 verified_source = json.loads(sys.argv[4])
+product_sha = sys.argv[5]
 
 if subprocess.check_output(['git', '-C', str(product), 'status', '--porcelain',
                             '--untracked-files=all', '--ignore-submodules=none'], text=True):
@@ -162,12 +164,16 @@ def head(checkout):
     return subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'],
                                    text=True).strip()
 
+if head(product) != product_sha:
+    sys.exit('Android APK product commit changed during compilation.')
+
 print(json.dumps({
-    'productSha': head(product),
+    'productSha': product_sha,
     'chromiumSha': head(chromium),
     'v8Sha': head(chromium / 'v8'),
     'gnArgsSha256': hashlib.sha256(gn_args.read_bytes()).hexdigest(),
     'androidDependenciesSha256': verified_source['dependenciesSha256'],
+    'androidBuildToolsSha256': verified_source['buildToolsSha256'],
 }, sort_keys=True))
 PYINPUT
 }
@@ -194,7 +200,7 @@ build_profile_apks() (
   local -a artifacts=()
   local name apk product_status
   product_status="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all --ignore-submodules=none)"
-  if [[ -n "$product_status" ]]; then
+  if [[ -z "$product_sha" || "$product_sha" != "$(git -C "$REPO_ROOT" rev-parse HEAD)" || -n "$product_status" ]]; then
     echo "Android APK builds require a clean product checkout." >&2
     exit 1
   fi
@@ -207,7 +213,7 @@ build_profile_apks() (
   mkdir -p "$OUT"
   args="$(gn format --stdin <<< "$args")"
   local cache_key
-  cache_key="$(printf '%s\0' "$(git -C "$REPO_ROOT" rev-parse HEAD)" "$verified_source" "$profile" "$host_arch" "$args" |
+  cache_key="$(printf '%s\0' "$product_sha" "$verified_source" "$profile" "$host_arch" "$args" |
     git hash-object --stdin)"
   android_record_output_cache "$cache_key" begin
   local backup="$OUT/.aegis-apk-build.lock"
