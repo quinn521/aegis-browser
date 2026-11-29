@@ -83,7 +83,7 @@ if ! grep -q "android" "$CHROMIUM_ROOT/.gclient" 2>/dev/null; then
 fi
 
 # The dedicated candidate job uses this same source-level lock.
-shared_lock="$(cd "$SRC/.." && pwd -P)/.aegis-ci-lock"
+shared_lock="$(cd -P "$SRC/.." && pwd -P)/.aegis-ci-lock"
 if ! mkdir "$shared_lock"; then
   echo "Another Chromium build holds $shared_lock." >&2
   exit 1

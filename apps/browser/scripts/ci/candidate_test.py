@@ -369,6 +369,10 @@ class CandidateTests(unittest.TestCase):
                 (evidence / 'upstream/latest.json').write_text('{}')
                 config = root / 'config.json'
                 config.write_text(json.dumps({'sourceRoot': str(source)}))
+                legacy_counter = source / 'out/AegisAndroid/.aegis-ci/build-number.json'
+                ci.write_json(legacy_counter, {'number': 9})
+                current_counter = source / 'out/AegisAndroidCandidate/.aegis-ci/build-number.json'
+                ci.write_json(current_counter, {'number': 5 if host_arch == 'aarch64' else 12})
                 commit = '1' * 40
                 pin = {'commit': commit, 'version': '158.0.8127.92'}
                 runner_arch = 'ARM64' if host_arch == 'aarch64' else 'X64'
@@ -377,7 +381,7 @@ class CandidateTests(unittest.TestCase):
                       patch.object(ci, 'BROWSER', browser), patch.object(ci, 'product_status', return_value=''),
                       patch.object(ci, 'git', return_value=commit),
                       patch.object(ci.contract, 'load', return_value=({'features': []}, 'contract')),
-                      patch.object(ci.contract, 'validate_version', return_value=('2.0.0.1', 1)),
+                      patch.object(ci.contract, 'validate_version', return_value=('2.0.0.13', 13)) as validate_version,
                       patch.object(ci.platform, 'system', return_value='Linux'),
                       patch.object(ci.platform, 'machine', return_value=host_arch),
                       patch.object(ci, 'candidate_pin', return_value=(pin, browser / 'patches')),
@@ -386,7 +390,12 @@ class CandidateTests(unittest.TestCase):
                     usage.return_value.free = 200 * 1024**3
                     with self.assertRaisesRegex(RuntimeError, re.escape(log)):
                         ci.build('android', evidence)
+                    validate_version.assert_called_once_with(source.resolve(), browser,
+                                                            9 if host_arch == 'aarch64' else 12,
+                                                            enforce_history=True)
 
+                self.assertEqual(json.loads(legacy_counter.read_text())['number'], 9)
+                self.assertEqual(json.loads(current_counter.read_text())['number'], 13)
                 self.assertFalse((source / 'ninja-invoked').exists())
                 self.assertIn(diagnostic, (evidence / log).read_text())
                 self.assertEqual((evidence / 'gn.log').exists(), log == 'gn-profile.log')

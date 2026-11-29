@@ -304,6 +304,13 @@ NODE
   mkdir "$CHROMIUM_ROOT/.aegis-ci-lock"
   expect_failure "候选 CI 持锁时仍进入本地构建" "Another Chromium build holds" \
     bash "$browser/scripts/build-android.sh"
+  local linked_root="$fixture/chromium-link"
+  mkdir "$linked_root"
+  cp "$CHROMIUM_ROOT/.gclient" "$linked_root/.gclient"
+  ln -s "$src" "$linked_root/src"
+  expect_failure "经由符号链接的源码绕过候选 CI 的锁" "Another Chromium build holds" \
+    env CHROMIUM_ROOT="$linked_root" bash "$browser/scripts/build-android.sh"
+  [[ ! -e "$linked_root/.aegis-ci-lock" ]] || fail "构建在链接路径留下了锁"
   rmdir "$CHROMIUM_ROOT/.aegis-ci-lock"
   printf '\n# uncommitted driver change\n' >> "$browser/scripts/build-android.sh"
   expect_failure "未提交的构建脚本仍生成回执" "require a clean product checkout" \

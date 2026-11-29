@@ -51,7 +51,9 @@ def sha256(path):
 
 
 def require_android_candidate_paths(out):
-    for path in (out.parent, out, out / 'args.gn', out / '.aegis-ci', out / 'apks'):
+    tracking = out / '.aegis-ci'
+    for path in (out.parent, out, out / 'args.gn', tracking, tracking / 'build-number.json',
+                 tracking / 'build-number.json.tmp', out / 'apks'):
         if path.is_symlink():
             raise ValueError(f'Android candidate output must not use symlinks: {path}')
 
@@ -314,7 +316,11 @@ def build(name, evidence):
             tracking = out / '.aegis-ci'
             tracking.mkdir(exist_ok=True)
             counter = tracking / 'build-number.json'
-            previous = json.loads(counter.read_text())['number'] if counter.exists() else 0
+            counters = [counter]
+            if name == 'android':
+                # The APK output moved; preserve the version floor from the old output directory.
+                counters.append(out.parent / 'AegisAndroid/.aegis-ci/build-number.json')
+            previous = max((json.loads(path.read_text())['number'] for path in counters if path.exists()), default=0)
             app_info = out / 'Aegis Browser.app/Contents/Info.plist'
             if name == 'mac' and app_info.exists():
                 built = plistlib.loads(app_info.read_bytes()).get('AegisProductVersion', '')
