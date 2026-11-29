@@ -30,7 +30,20 @@ S1 開發前期，Android APK 使用上游 `aegis-android-linux-arm64` runner �
 
 ## 建置 S1 的三個 APK
 
-在 runner 上將 `CHROMIUM_ROOT` 指向已備妥的 Android 原始碼目錄，其中包含 `src/` 與 `.gclient`。依照 `apps/browser/ci-pins/android.json` 同步依賴並套用其 Android 與 V8 補丁序列，接著在產品儲存庫執行下列命令。
+將 `CHROMIUM_ROOT` 指向含有 `src/` 與 `.gclient` 的專用目錄，並在 `.gclient` 設定 `target_os = ['android']`。在 ARM64 runner 上，首次同步及 hooks 在 QEMU 下的 x86-64 Linux 使用者空間執行，使用該環境的 x86-64 depot_tools、Python 和 CIPD。Chromium DEPS 依偵測到的主機架構選擇 NDK、AAPT2 和 JDK。
+
+```bash
+set -e
+python3 -c 'import platform; assert platform.machine() == "x86_64"'
+pin="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["commit"])' apps/browser/ci-pins/android.json)"
+(cd "$CHROMIUM_ROOT" && gclient sync -D --revision "src@$pin")
+src="$CHROMIUM_ROOT/src"
+"$src/third_party/android_toolchain/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
+"$src/third_party/android_build_tools/aapt2/cipd/aapt2" version
+"$src/third_party/jdk/current/bin/java" -version
+```
+
+同步後套用固定的 Android 與 V8 補丁序列，再回到 runner 的一般 shell 執行下列建置命令。
 
 ```bash
 set -e
@@ -49,7 +62,14 @@ sha256sum "$out/AegisAndroid/apks/ChromePublic.apk" \
 
 預設產品用 `pnpm --filter @gcsa-aegis/browser package:android` 產生側載套件 `apps/browser/dist/GCSA-aegis.apk`，啟動器名稱為 `GCSA-aegis`。內部設定使用 `out/AegisAndroidInternalAlpha` 或 `out/AegisAndroidInternalDebug`。
 
-`AegisAccessOptionsTest.apk` 會取代已安裝的 `com.gcsa.aegis`，因此在專用裝置上執行 instrumentation。隨後用對應的產品 APK 在 arm64 實機驗證 A210-01/02，每份結果都記錄裝置、系統與 APK 摘要。
+在專用裝置上執行產生的 Chromium launcher。它會安裝 `AegisAccessOptionsTest.apk` 與 `ChromiumNetTestSupport.apk`，並推送測試資料。專用測試 APK 會取代已安裝的 `com.gcsa.aegis`。
+
+```bash
+"$CHROMIUM_ROOT/src/out/AegisAndroidInternalAlpha/bin/run_aegis_access_options_test_apk" \
+  --device "$ANDROID_SERIAL"
+```
+
+隨後用對應的產品 APK 在 arm64 實機驗證 A210-01/02，每份結果都記錄裝置、系統與 APK 摘要。
 
 ## 驗收條件
 

@@ -72,7 +72,7 @@ aegis_android_gn_args_match() {
   [[ "$expected" == "$actual" ]]
 }
 
-# 用法：aegis_android_gn_args <args-file> default|internal-alpha|internal-debug
+# 用法：aegis_android_gn_args <args-file> default|internal-alpha|internal-debug [host-arch]
 aegis_android_gn_args() {
   local args_file="$1"
   local profile="$2" host_arch="${3:-}"
@@ -170,10 +170,12 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   set -euo pipefail
   if [[ "$#" == 2 && "$1" == --validate-template ]]; then
     aegis_android_gn_args "$2" default >/dev/null
+  elif [[ "$#" == 3 && "$1" == --default-args ]]; then
+    aegis_android_gn_args "$2" default "$3"
   elif [[ "$#" == 4 && "$1" == --verify ]]; then
     aegis_android_verify_gn_args "$2" "$3" "$4"
   else
-    echo "用法：android-build-profile.sh --validate-template <args-file> | --verify <out-dir> <profile> <gn>" >&2
+    echo "用法：android-build-profile.sh --validate-template <args-file> | --default-args <args-file> <host-arch> | --verify <out-dir> <profile> <gn>" >&2
     exit 2
   fi
 fi

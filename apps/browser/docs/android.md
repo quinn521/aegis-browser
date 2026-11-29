@@ -36,7 +36,20 @@ Prepare a dedicated Linux checkout with the following resources.
 
 ## Build the S1 APKs
 
-On the runner, set `CHROMIUM_ROOT` to its prepared Android checkout containing `src/` and `.gclient`. Sync the dependencies for `apps/browser/ci-pins/android.json` and apply its Android and V8 series before running the commands below from the product repository.
+Set `CHROMIUM_ROOT` to the dedicated checkout containing `src/` and `.gclient`, and set `target_os = ['android']` in `.gclient`. On an ARM64 runner, run the initial sync and hooks inside an x86-64 Linux userspace under QEMU, using that userspace's x86-64 depot_tools, Python and CIPD. Chromium's DEPS uses the detected host to select the NDK, AAPT2 and JDK.
+
+```bash
+set -e
+python3 -c 'import platform; assert platform.machine() == "x86_64"'
+pin="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["commit"])' apps/browser/ci-pins/android.json)"
+(cd "$CHROMIUM_ROOT" && gclient sync -D --revision "src@$pin")
+src="$CHROMIUM_ROOT/src"
+"$src/third_party/android_toolchain/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
+"$src/third_party/android_build_tools/aapt2/cipd/aapt2" version
+"$src/third_party/jdk/current/bin/java" -version
+```
+
+After the sync, apply the pinned Android and V8 patch series. Run the build steps below in the runner's normal shell.
 
 ```bash
 set -e
@@ -55,7 +68,14 @@ Ordinary APK and App Bundle builds keep Access Options disabled. The internal Al
 
 For sideloading the default product, `pnpm --filter @gcsa-aegis/browser package:android` writes `apps/browser/dist/GCSA-aegis.apk` (launcher `GCSA-aegis`). The internal profiles use `out/AegisAndroidInternalAlpha` or `out/AegisAndroidInternalDebug`.
 
-Run `AegisAccessOptionsTest.apk` on a dedicated device because it replaces the installed `com.gcsa.aegis` package. Verify A210-01/02 on physical arm64 hardware using the corresponding product APK and record the device, OS and artifact digest with each result.
+Run the generated Chromium launcher on a dedicated device. It installs `AegisAccessOptionsTest.apk` and `ChromiumNetTestSupport.apk` and stages the test data. The test APK replaces the installed `com.gcsa.aegis` package.
+
+```bash
+"$CHROMIUM_ROOT/src/out/AegisAndroidInternalAlpha/bin/run_aegis_access_options_test_apk" \
+  --device "$ANDROID_SERIAL"
+```
+
+Verify A210-01/02 on physical arm64 hardware using the corresponding product APK and record the device, OS and artifact digest with each result.
 
 ## Acceptance criteria
 

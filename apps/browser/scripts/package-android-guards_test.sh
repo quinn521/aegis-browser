@@ -152,4 +152,131 @@ ln -s "$MOUNT_SRC" "$TEST_ROOT/mounted-link"
 expect_failure "CHROMIUM_SRC 绕过了符号链接保护" "Chromium source must be a real directory" \
   env CHROMIUM_SRC="$TEST_ROOT/mounted-link" bash "$SCRIPT_DIR/package-android.sh"
 
+check_arm64_build_and_package() (
+  unset CHROMIUM_SRC OUT_DIR
+  local fixture="$TEST_ROOT/arm64-build-package"
+  local browser="$fixture/product/apps/browser"
+  local src="$fixture/chromium/src"
+  local tools="$fixture/tools"
+  mkdir -p "$browser"/{args,ci-pins,config,patches-android/v8,scripts/ci} "$src/v8" "$tools"
+  cp "$SCRIPT_DIR"/{aegis-mac-app.mjs,android-build-profile.sh,apply-patches.sh,build-android.sh,build-release.sh,common.sh,package-android.sh,patch-lineage.mjs,release-contract.py,status.sh,verify-build-source.py,write-build-identity.mjs} "$browser/scripts/"
+  cp "$SCRIPT_DIR/ci/candidate.py" "$browser/scripts/ci/"
+  cp "$SCRIPT_DIR/../args/aegis-android.gn" "$browser/args/"
+  cp "$SCRIPT_DIR/../config/source-identity-excludes" "$browser/config/"
+  printf '158.0.8127.89\n' > "$browser/CHROMIUM_VERSION"
+  printf 'target_os = ["android"]\n' > "$fixture/chromium/.gclient"
+
+  init_repo() {
+    git -C "$1" init -q
+    git -C "$1" config user.name 'Aegis test'
+    git -C "$1" config user.email 'aegis@example.invalid'
+    git -C "$1" config commit.gpgsign false
+  }
+  record_patch() {
+    local checkout="$1" directory="$2"
+    printf 'patched\n' > "$checkout/fixture.txt"
+    git -C "$checkout" commit -qam 'fixture patch'
+    git -C "$checkout" format-patch -1 --stdout > "$directory/fixture.patch"
+    printf 'fixture.patch\n' > "$directory/series"
+  }
+  init_repo "$src/v8"
+  printf 'base\n' > "$src/v8/fixture.txt"
+  git -C "$src/v8" add fixture.txt
+  git -C "$src/v8" commit -qm 'V8 base'
+  local v8_base
+  v8_base="$(git -C "$src/v8" rev-parse HEAD)"
+  record_patch "$src/v8" "$browser/patches-android/v8"
+
+  init_repo "$src"
+  printf '/out/\n/buildtools/\n/third_party/\n' > "$src/.gitignore"
+  printf 'base\n' > "$src/fixture.txt"
+  git -C "$src" add .gitignore fixture.txt
+  git -C "$src" update-index --add --cacheinfo "160000,$v8_base,v8"
+  git -C "$src" commit -qm 'Chromium base'
+  local chromium_base
+  chromium_base="$(git -C "$src" rev-parse HEAD)"
+  printf '{"version":"158.0.8127.92","commit":"%s","patchDirectory":"patches-android"}\n' \
+    "$chromium_base" > "$browser/ci-pins/android.json"
+  record_patch "$src" "$browser/patches-android"
+  init_repo "$fixture/product"
+  git -C "$fixture/product" add apps
+  git -C "$fixture/product" commit -qm 'Product fixture'
+
+  cat > "$tools/uname" <<'EOF'
+#!/bin/sh
+case "$1" in
+  -m) echo aarch64 ;;
+  -s) echo Linux ;;
+  *) exit 2 ;;
+esac
+EOF
+  cat > "$tools/gn" <<'EOF'
+#!/bin/sh
+set -eu
+case "$1" in
+  --version) echo fixture-gn ;;
+  format) cat ;;
+  gen)
+    mkdir -p "$2"
+    printf '%s\n' "$3" | sed '1s/^--args=//' > "$2/args.gn"
+    printf 'fixture graph\n' > "$2/build.ninja"
+    ;;
+  args)
+    if grep -Fxq 'aegis_android_internal_access_options = true' "$2/args.gn"; then
+      cat <<'JSON'
+[{"name":"aegis_android_internal_access_options","default":{"value":"true"}},
+ {"name":"aegis_android_access_product_channel","default":{"value":"\"alpha\""}},
+ {"name":"android_channel","default":{"value":"\"canary\""}},
+ {"name":"chrome_public_manifest_package","default":{"value":"\"com.gcsa.aegis\""}}]
+JSON
+    else
+      cat <<'JSON'
+[{"name":"aegis_android_internal_access_options","default":{"value":"false"}},
+ {"name":"aegis_android_access_product_channel","default":{"value":"\"unknown\""}}]
+JSON
+    fi
+    ;;
+  *) exit 2 ;;
+esac
+EOF
+  cat > "$tools/autoninja" <<'EOF'
+#!/bin/sh
+set -eu
+test "$1" = -C
+test "$3" = chrome_public_apk
+mkdir -p "$2/apks"
+printf 'build-to-package APK\n' > "$2/apks/ChromePublic.apk"
+EOF
+  chmod +x "$tools/"*
+  local llvm="$src/third_party/llvm-build/Release+Asserts/bin"
+  mkdir -p "$src/buildtools"/{mac,linux64} "$llvm" "$src/third_party/ninja"
+  cp "$tools/gn" "$src/buildtools/mac/gn"
+  cp "$tools/gn" "$src/buildtools/linux64/gn"
+  local tool
+  for tool in "$llvm/clang" "$llvm/ld64.lld" "$llvm/ld.lld" "$src/third_party/ninja/ninja"; do
+    printf '#!/bin/sh\necho "fixture tool"\n' > "$tool"
+    chmod +x "$tool"
+  done
+  export CHROMIUM_ROOT="$fixture/chromium" DEPOT_TOOLS_DIR="$tools" PYTHONDONTWRITEBYTECODE=1
+  export PATH="$tools:$PATH" AEGIS_ANDROID_ALLOW_ARM64_HOST=1 AEGIS_ANDROID_MIN_FREE_GB=0
+  bash "$browser/scripts/build-android.sh" >/dev/null
+  grep -Fxq 'host_cpu = "x64"' "$src/out/AegisAndroid/args.gn"
+  DIST_DIR="$fixture/dist" bash "$browser/scripts/package-android.sh" >/dev/null
+  cmp "$src/out/AegisAndroid/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
+  node - "$fixture/dist/"*.build-identity.json "$chromium_base" <<'NODE'
+const assert = require('node:assert/strict');
+const identity = require(process.argv[2]);
+assert.equal(identity.source.chromiumBase, process.argv[3]);
+assert.equal(identity.source.chromiumVersion, '158.0.8127.92');
+assert.equal(identity.source.patches.method, 'exact-tree-replay');
+assert.equal(identity.build.expectedGnArgsMatch, true);
+NODE
+  bash "$browser/scripts/build-android.sh" --internal-access-options alpha >/dev/null
+  expect_failure "内部 APK 被接受为默认侧载包" "does not semantically match" \
+    env OUT_DIR="$src/out/AegisAndroidInternalAlpha" DIST_DIR="$fixture/internal-dist" \
+    bash "$browser/scripts/package-android.sh"
+  [[ ! -e "$fixture/internal-dist" ]] || fail "内部配置负例生成了侧载包"
+)
+
+check_arm64_build_and_package
 printf 'PASS: Android package path and publish guards\n'

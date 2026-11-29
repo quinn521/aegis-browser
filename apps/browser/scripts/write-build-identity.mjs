@@ -367,8 +367,8 @@ function mappedTreeEvidence(sourceRoot, targetRoot) {
   };
 }
 
-function buildDriverEvidence() {
-  return [
+function buildDriverEvidence(identityTarget) {
+  const drivers = [
     'config/source-identity-excludes',
     'scripts/apply-patches.sh',
     'scripts/build-release.sh',
@@ -376,13 +376,18 @@ function buildDriverEvidence() {
     'scripts/patch-lineage.mjs',
     'scripts/status.sh',
     'scripts/write-build-identity.mjs',
-  ].map((name) => ({name, ...fileEvidence(join(browserRoot, name))}));
+  ];
+  if (identityTarget === 'android') {
+    drivers.push('scripts/android-build-profile.sh', 'scripts/build-android.sh',
+      'scripts/package-android.sh', 'scripts/verify-build-source.py', 'scripts/ci/candidate.py');
+  }
+  return drivers.map((name) => ({name, ...fileEvidence(join(browserRoot, name))}));
 }
 
-function gnToolPath(chromiumSrc) {
+function gnToolPath(chromiumSrc, identityTarget) {
   const gnPlatform = {
     darwin: 'mac',
-    linux: process.arch === 'arm64' ? 'linux_arm64' : 'linux64',
+    linux: identityTarget !== 'android' && process.arch === 'arm64' ? 'linux_arm64' : 'linux64',
     win32: 'win',
   }[process.platform];
   assert(gnPlatform, `unsupported host platform for GN identity: ${process.platform}`);
@@ -393,6 +398,22 @@ function normalizedGnArgs(gnPath, value) {
   return runWithInput(gnPath, ['format', '--stdin'], repoRoot, value);
 }
 
+function expectedGnArgs(gnPath, argsPath, identityTarget, hostArch) {
+  const args = identityTarget === 'android'
+    ? run('bash', [join(scriptDir, 'android-build-profile.sh'), '--default-args', argsPath, hostArch], repoRoot) + '\n'
+    : readFileSync(argsPath, 'utf8');
+  return normalizedGnArgs(gnPath, args);
+}
+
+function verifyGnArgs(gnPath, args, expectedSha256) {
+  const normalized = normalizedGnArgs(gnPath, args);
+  assert(
+    sha256Buffer(normalized) === expectedSha256,
+    'generated args.gn does not semantically match the selected target template',
+  );
+  return normalized;
+}
+
 function collectSourceSnapshot(outDir) {
   const resolvedOutDir = realpathSync(outDir);
   const chromiumSrc = configuredChromiumSource();
@@ -400,54 +421,72 @@ function collectSourceSnapshot(outDir) {
     pathIsInside(chromiumSrc, resolvedOutDir),
     `out-dir must be inside Chromium source: ${resolvedOutDir}`,
   );
-  const chromiumBase = readFileSync(join(browserRoot, 'CHROMIUM_COMMIT'), 'utf8').trim();
-  assert(/^[0-9a-f]{40}$/u.test(chromiumBase), 'CHROMIUM_COMMIT is invalid');
+  const identityTarget = process.env.AEGIS_IDENTITY_TARGET || 'desktop';
+  assert(['desktop', 'android'].includes(identityTarget), 'unsupported identity target');
+  const android = identityTarget === 'android';
+  const pin = android
+    ? JSON.parse(readFileSync(join(browserRoot, 'ci-pins/android.json'), 'utf8'))
+    : {
+      commit: readFileSync(join(browserRoot, 'CHROMIUM_COMMIT'), 'utf8').trim(),
+      version: readFileSync(join(browserRoot, 'CHROMIUM_VERSION'), 'utf8').trim(),
+      patchDirectory: 'patches',
+    };
+  const chromiumBase = pin.commit;
+  assert(/^[0-9a-f]{40}$/u.test(chromiumBase), 'Chromium pin is invalid');
+  const patches = realpathSync(resolve(browserRoot, pin.patchDirectory));
+  assert(pathIsInside(browserRoot, patches), 'patch directory must be inside apps/browser');
   const v8Source = realpathSync(join(chromiumSrc, 'v8'));
   const v8Base = run('git', ['rev-parse', `${chromiumBase}:v8`], chromiumSrc);
   assert(/^[0-9a-f]{40}$/u.test(v8Base), 'pinned Chromium commit has no V8 gitlink');
-  const gnPath = gnToolPath(chromiumSrc);
-  const identityTarget = process.env.AEGIS_IDENTITY_TARGET || 'desktop';
-  assert(['desktop', 'android'].includes(identityTarget), 'unsupported identity target');
-  const releaseArgsPath = join(browserRoot, 'args',
-      identityTarget === 'android' ? 'aegis-android.gn' : 'aegis-release.gn');
-  const releaseArgs = readFileSync(releaseArgsPath, 'utf8');
-  const expectedGnArgs = normalizedGnArgs(gnPath, releaseArgs);
-  const overlayRepository = treeEvidence(join(browserRoot, 'overlay'));
-  const overlayApplied = mappedTreeEvidence(join(browserRoot, 'overlay'), chromiumSrc);
-  assert(
-    canonical(overlayRepository) === canonical(overlayApplied),
-    'Chromium checkout does not exactly contain the repository overlay',
-  );
+  const gnPath = gnToolPath(chromiumSrc, identityTarget);
+  const releaseArgsPath = join(browserRoot, 'args', android ? 'aegis-android.gn' : 'aegis-release.gn');
+  const hostArch = android && run('uname', ['-s'], repoRoot) === 'Linux'
+    ? run('uname', ['-m'], repoRoot)
+    : '';
+  const canonicalArgs = expectedGnArgs(gnPath, releaseArgsPath, identityTarget, hostArch);
+  const androidVerification = android
+    ? JSON.parse(run('python3', ['-B', join(scriptDir, 'verify-build-source.py'), '--platform', 'android',
+      '--source', chromiumSrc], repoRoot))
+    : null;
+  let overlay = null;
+  if (!android) {
+    const repository = treeEvidence(join(browserRoot, 'overlay'));
+    const applied = mappedTreeEvidence(join(browserRoot, 'overlay'), chromiumSrc);
+    assert(
+      canonical(repository) === canonical(applied),
+      'Chromium checkout does not exactly contain the repository overlay',
+    );
+    overlay = {repository, applied, exactCheckoutMatch: true};
+  }
+  // Count the separately verified V8 gitlink only in the V8 identity.
+  const chromium = gitIdentity(chromiumSrc, true, ['v8']);
+  const v8 = gitIdentity(v8Source, true);
+  if (androidVerification) {
+    assert(androidVerification.sourceVerified === true && androidVerification.sourceHead === chromium.sha &&
+      androidVerification.chromiumTree === chromium.tree && androidVerification.v8Tree === v8.tree,
+    'Android source changed during the exact-tree verification');
+  }
   const source = {
     root: gitIdentity(repoRoot),
-    // Chromium's V8 gitlink is intentionally advanced by a separately
-    // evidenced nested patch series; do not count it twice as top-level dirt.
-    chromium: gitIdentity(chromiumSrc, true, ['v8']),
+    chromium,
     v8: {
       base: v8Base,
-      checkout: gitIdentity(v8Source, true),
-      patches: collectPatchEvidence(
-        v8Source,
-        v8Base,
-        join(browserRoot, 'patches', 'v8'),
-        'V8',
-      ),
+      checkout: v8,
+      patches: android ? {method: 'exact-tree-replay', tree: v8.tree}
+        : collectPatchEvidence(v8Source, v8Base, join(patches, 'v8'), 'V8'),
     },
     chromiumBase,
-    chromiumVersion: readFileSync(join(browserRoot, 'CHROMIUM_VERSION'), 'utf8').trim(),
-    patches: collectPatchEvidence(chromiumSrc, chromiumBase, join(browserRoot, 'patches')),
-    overlay: {
-      repository: overlayRepository,
-      applied: overlayApplied,
-      exactCheckoutMatch: true,
-    },
+    chromiumVersion: pin.version,
+    patches: android ? {method: 'exact-tree-replay', tree: chromium.tree}
+      : collectPatchEvidence(chromiumSrc, chromiumBase, patches),
+    overlay,
     releaseArgsTemplate: fileEvidence(releaseArgsPath),
-    buildDrivers: buildDriverEvidence(),
+    buildDrivers: buildDriverEvidence(identityTarget),
   };
   const build = {
     target: identityTarget === 'android' ? 'chrome_public_apk' : 'chrome',
     outDir: relative(chromiumSrc, resolvedOutDir).split(sep).join('/'),
-    expectedGnArgsSha256: sha256Buffer(expectedGnArgs),
+    expectedGnArgsSha256: sha256Buffer(canonicalArgs),
     host: {
       platform: process.platform,
       architecture: process.arch,
@@ -492,15 +531,16 @@ function collectBuildGraphSnapshot(outDir) {
   assert(existsSync(gnArgsPath), `missing GN args: ${gnArgsPath}`);
   assert(existsSync(buildNinjaPath), `missing build graph: ${buildNinjaPath}`);
   const gnArgs = readFileSync(gnArgsPath, 'utf8');
-  const normalized = normalizedGnArgs(gnToolPath(chromiumSrc), gnArgs);
-  const normalizedSha256 = sha256Buffer(normalized);
-  assert(
-    normalizedSha256 === input.build.expectedGnArgsSha256,
-    'generated args.gn does not semantically match the selected target template',
-  );
+  const android = input.build.target === 'chrome_public_apk';
+  const gnPath = gnToolPath(chromiumSrc, android ? 'android' : 'desktop');
+  const normalized = verifyGnArgs(gnPath, gnArgs, input.build.expectedGnArgsSha256);
+  if (android) {
+    run('bash', [join(scriptDir, 'android-build-profile.sh'), '--verify', resolvedOutDir,
+      'default', gnPath], chromiumSrc);
+  }
   const graph = {
     gnArgsSha256: sha256Buffer(gnArgs),
-    normalizedGnArgsSha256: normalizedSha256,
+    normalizedGnArgsSha256: input.build.expectedGnArgsSha256,
     expectedGnArgsMatch: true,
     isComponentBuild: /(?:^|\n)\s*is_component_build\s*=\s*true\s*(?:\n|$)/u.test(
       normalized,
@@ -1020,7 +1060,7 @@ function verifyBuild(args) {
       patchLineageMatches:
         isVerifiedPatchLineage(manifest.source.patches.lineage) &&
         isVerifiedPatchLineage(manifest.source.v8.patches.lineage),
-      overlayMatches: manifest.source.overlay.exactCheckoutMatch === true,
+      overlayMatches: manifest.source.overlay?.exactCheckoutMatch === true,
       gnArgsMatch: manifest.build.expectedGnArgsMatch === true,
       localWorkflowConstructionObserved: true,
       trustedBuildAttestation: false,
