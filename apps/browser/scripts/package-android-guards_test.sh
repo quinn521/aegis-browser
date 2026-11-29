@@ -204,13 +204,16 @@ check_arm64_build_and_package() (
   printf 'infra/3pp/tools/gperf/${{platform}}\n' > "$src/DEPS"
   git -C "$src" add .gitignore fixture.txt DEPS
   git -C "$src" update-index --add --cacheinfo "160000,$v8_base,v8"
+  mkdir -p "$src/platform-only-dependency" "$src/third_party/gperf"
   git -C "$src" update-index --add --cacheinfo "160000,$v8_base,platform-only-dependency"
+  git -C "$src" update-index --add --cacheinfo "160000,$v8_base,third_party/gperf"
   git -C "$src" commit -qm 'Chromium base'
   local chromium_base
   chromium_base="$(git -C "$src" rev-parse HEAD)"
   printf '{"version":"158.0.8127.92","commit":"%s","patchDirectory":"patches-android"}\n' \
     "$chromium_base" > "$browser/ci-pins/android.json"
   record_patch "$src" "$browser/patches-android"
+  rmdir "$src/platform-only-dependency"
   init_repo "$fixture/product"
   git -C "$fixture/product" add apps
   git -C "$fixture/product" commit -qm 'Product fixture'
@@ -315,8 +318,12 @@ EOF
     chmod +x "$tool"
   done
   local aapt2="$src/third_party/android_build_tools/aapt2/cipd/aapt2"
-  mkdir -p "$(dirname "$aapt2")" "$src/build/config"
+  local java_dependency="$src/third_party/android_deps/cipd/libs/fixture.jar"
+  mkdir -p "$(dirname "$aapt2")" "$src/build/config" "$(dirname "$java_dependency")" \
+    "$src/third_party/gperf/cipd/bin"
   printf 'aapt2 build tool original\n' > "$aapt2"
+  printf 'Linux gperf package\n' > "$src/third_party/gperf/cipd/bin/gperf"
+  printf 'Java dependency original\n' > "$java_dependency"
   printf 'checkout_android = true\n' > "$src/build/config/gclient_args.gni"
   export CHROMIUM_ROOT="$fixture/chromium" DEPOT_TOOLS_DIR="$tools" PYTHONDONTWRITEBYTECODE=1
   export PATH="$tools:$PATH" AEGIS_ANDROID_ALLOW_ARM64_HOST=1 AEGIS_ANDROID_MIN_FREE_GB=0
@@ -326,6 +333,10 @@ EOF
   grep -Fxq 'host_cpu = "x64"' "$src/out/AegisAndroid/args.gn"
   TEST_HOST_ARCH=x86_64 DIST_DIR="$fixture/dist" bash "$browser/scripts/package-android.sh" >/dev/null
   cmp "$src/out/AegisAndroid/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
+  printf 'Java dependency modified\n' > "$java_dependency"
+  expect_failure "Java 依赖变化后仍接受旧 APK 回执" "receipt does not match the staged APK or its source" \
+    env DIST_DIR="$fixture/java-dependency-drift-dist" bash "$browser/scripts/package-android.sh"
+  printf 'Java dependency original\n' > "$java_dependency"
   node - "$fixture/dist/"*.build-identity.json "$chromium_base" <<'NODE'
 const assert = require('node:assert/strict');
 const identity = require(process.argv[2]);
@@ -377,6 +388,10 @@ NODE
   cmp "$default_out/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
 
   local chromium_dep="$src/third_party/fixture-dependency"
+  printf 'untracked sibling source\n' > "$src/third_party/gperf/untracked-source.cc"
+  expect_failure "gperf Gitlink 的 CIPD 例外扩展到旁路源码" "populated without a Git checkout" \
+    bash "$browser/scripts/build-android.sh"
+  unlink "$src/third_party/gperf/untracked-source.cc"
   git -C "$fixture/product" update-index --assume-unchanged apps/browser/scripts/build-android.sh
   expect_failure "产品依赖被索引隐藏后仍签发回执" "Android product source has an index-hidden path" \
     bash "$browser/scripts/build-android.sh"

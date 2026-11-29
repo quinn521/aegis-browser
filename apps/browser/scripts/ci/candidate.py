@@ -61,6 +61,7 @@ def android_tools_digest(src):
         'third_party/rust-toolchain/bin',
         'third_party/rust-toolchain/lib',
         'third_party/android_build_tools',
+        'third_party/android_deps/cipd',
         'third_party/androidx/cipd',
         'third_party/android_system_sdk/cipd',
         'third_party/r8/cipd',
@@ -73,7 +74,7 @@ def android_tools_digest(src):
         'third_party/jdk/current/lib',
         'third_party/jdk/linux-amd64/bin',
         'third_party/jdk/linux-amd64/lib',
-        'third_party/gperf/cipd/bin',
+        'third_party/gperf/cipd',
     )
     snapshot = {}
     digests = {}
@@ -255,6 +256,11 @@ def android_dependency_digest(src, browser):
                 continue
             expected = metadata.split()[2]
             if not (dependency / '.git').exists():
+                # Chromium's DEPS uses a Windows-only gitlink with a separate Linux CIPD child.
+                cipd = dependency / 'cipd'
+                if (checkout == src and relative == 'third_party/gperf' and cipd.is_dir()
+                        and not cipd.is_symlink() and tuple(dependency.iterdir()) == (cipd,)):
+                    continue
                 raise ValueError(f'Android Git dependency is populated without a Git checkout: {dependency}')
             identity = git(dependency, 'rev-parse', '--show-toplevel', 'HEAD', env=offline).splitlines()
             if identity != [str(dependency), expected]:
