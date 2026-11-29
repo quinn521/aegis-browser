@@ -149,6 +149,15 @@ bool ValidOptionalPort(std::string_view port) {
           std::ranges::all_of(port.substr(1), base::IsAsciiDigit<char>));
 }
 
+bool HasUriScheme(std::string_view value) {
+  const auto colon = value.find(':');
+  return colon != value.npos && colon > 0 && base::IsAsciiAlpha(value[0]) &&
+         std::ranges::all_of(value.substr(1, colon - 1), [](char c) {
+           return base::IsAsciiAlphaNumeric(c) || c == '+' || c == '-' ||
+                  c == '.';
+         });
+}
+
 bool IsGoAsciiHostByte(unsigned char c) {
   constexpr std::string_view kPunctuation = "!\"$&'()*+,-.:;<=>[]_~";
   return base::IsAsciiAlphaNumeric(c) ||
@@ -588,10 +597,13 @@ class ProtectedValues {
       }
       if (destinations_hidden_)
         continue;
-      AddQueryValue(encoded);
-      AddQueryValue(decoded);
-      AddQueryValue(base::UnescapeBinaryURLComponent(
-          encoded, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE));
+      // Interpret the query's structure once. Keep both spellings so the
+      // escaped authority of a URL can still supply its host.
+      AddQueryValue(encoded, /*encoded=*/true);
+      AddQueryValue(decoded, /*encoded=*/false);
+      const auto form_decoded = base::UnescapeBinaryURLComponent(
+          encoded, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
+      AddQueryValue(form_decoded, /*encoded=*/false);
     }
   }
 
@@ -631,36 +643,42 @@ class ProtectedValues {
      AddDestination(CanonicalLogHost(host));
    }
 
-  void AddQueryValue(std::string_view value) {
+  void AddQueryValue(std::string_view value, bool encoded) {
     AddDestination(value);
     const std::string trimmed = TrimEndpointWhitespace(value);
     value = trimmed;
     AddDestination(value);
-    AddQueryTarget(value);
+    const auto add_target = [&](std::string_view target) {
+      const std::string interpreted = encoded
+          ? TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(target))
+          : std::string(target);
+      AddQueryTarget(target, CanDeriveBareEndpoint(interpreted));
+    };
+    add_target(value);
     // The access-log grammar ends its target at the first space.
     const size_t space = value.find(' ');
     if (space != value.npos)
-      AddQueryTarget(value.substr(0, space));
+      add_target(value.substr(0, space));
   }
 
-  void AddQueryTarget(std::string_view value) {
+  void AddQueryTarget(std::string_view value, bool allow_bare_endpoint) {
     const auto unprefixed = WithoutTargetTransport(value);
     // A numeric suffix can be the port of a bare host named tcp or udp.
-    if (!std::ranges::all_of(unprefixed, base::IsAsciiDigit<char>))
+    const bool has_transport_prefix =
+        unprefixed.size() != value.size() &&
+        !std::ranges::all_of(unprefixed, base::IsAsciiDigit<char>);
+    if (has_transport_prefix)
       value = unprefixed;
     if (value.empty() || exhausted_)
       return;
     if (AddIpHost(value))
       return;
-    if (value.find_first_of("/?#\\") == value.npos) {
-      const GURL bare("https://" + std::string(value));
-      if (bare.has_host())
-        AddHost(bare.host());
-      AddAuthorityHost(value);
-    }
     const bool relative_authority = value.starts_with("//");
     const GURL normalized(relative_authority ? "https:" + std::string(value)
                                              : std::string(value));
+    if (allow_bare_endpoint && value.find_first_of("/?#\\") == value.npos) {
+      AddBareEndpointHost(value);
+    }
     // A query value can name any URL authority, regardless of the scheme.
     if (normalized.has_host())
       AddHost(normalized.host());
@@ -679,6 +697,37 @@ class ProtectedValues {
     // A malformed port or a non-special URL scheme can prevent standard
     // host canonicalization. Extract the authority using the log's grammar.
     AddAuthorityHost(value.substr(0, value.find_first_of("/?#\\")));
+  }
+
+  static bool CanDeriveBareEndpoint(std::string_view value) {
+    if (value.starts_with('/') || value.starts_with('\\'))
+      return false;
+    // A separate URL authority is extracted by AddQueryTarget. An @ in
+    // an opaque URI or network path does not identify bare endpoint userinfo.
+    const auto at = value.rfind('@');
+    return at == value.npos || WithoutTargetTransport(value).size() != value.size() ||
+           !HasUriScheme(value.substr(0, at));
+  }
+
+  void AddBareEndpointHost(std::string_view authority) {
+    const auto userinfo = authority.rfind('@');
+    const auto endpoint = userinfo == authority.npos
+                              ? authority
+                              : authority.substr(userinfo + 1);
+    if (endpoint.starts_with('[')) {
+      const auto close = endpoint.find(']');
+      if (close == endpoint.npos ||
+          !ValidOptionalPort(endpoint.substr(close + 1))) {
+        return;
+      }
+    } else {
+      const auto separator = endpoint.find(':');
+      if (separator != endpoint.npos &&
+          !ValidOptionalPort(endpoint.substr(separator))) {
+        return;
+      }
+    }
+    AddAuthorityHost(authority);
   }
 
   bool AddIpHost(std::string_view value) {
@@ -758,15 +807,18 @@ bool AccessCoreLog::ContainsProtectedTarget(
     std::string_view target,
     const std::vector<std::string>& active,
     const std::vector<std::string>& history) {
-  if (ContainsProtectedText(target, active, MatchScope::kDestination) ||
-      ContainsProtectedText(target, history, MatchScope::kDestination)) {
+  const auto authority = LogTargetEndpoint(target);
+  if (ContainsProtectedText(authority, active, MatchScope::kDestination) ||
+      ContainsProtectedText(authority, history, MatchScope::kDestination) ||
+      (authority.size() != target.size() &&
+       (ContainsProtectedValue(target, active) ||
+        ContainsProtectedValue(target, history)))) {
     return true;
   }
   if (active.empty() && history.empty())
     return false;
-  target = WithoutTargetTransport(target);
   // SafeTarget has already restricted this token to an authority.
-  const GURL canonical("https://" + std::string(target));
+  const GURL canonical("https://" + std::string(authority));
   if (!canonical.is_valid())
     return false;
   const auto host = CanonicalLogHost(canonical.host());

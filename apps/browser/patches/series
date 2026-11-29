@@ -608,3 +608,4 @@
 0608-access-reject-oversize-share-before-preview.patch
 0609-access-extract-typed-core-configuration.patch
 0610-access-redact-effective-xray-query-fields.patch
+0611-access-limit-query-log-redaction-to-endpoints.patch

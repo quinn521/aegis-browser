@@ -201,12 +201,16 @@ class AccessCoreLog {
       const std::vector<std::string>& active,
       const std::vector<std::string>& history);
 
+  static std::string_view LogTargetEndpoint(std::string_view target) {
+    if (target.starts_with("tcp:") || target.starts_with("udp:"))
+      target.remove_prefix(4);
+    return target;
+  }
+
   // Only expose a narrow host:port token. No URL/userinfo, paths, queries,
   // HTTP headers, access email, tags or node parameters can pass this grammar.
   static bool SafeTarget(std::string_view target) {
-    auto endpoint = target;
-    if (endpoint.starts_with("tcp:") || endpoint.starts_with("udp:"))
-      endpoint.remove_prefix(4);
+    const auto endpoint = LogTargetEndpoint(target);
     const auto colon = endpoint.rfind(':');
     if (colon == endpoint.npos || endpoint.size() > 265 || colon == 0)
       return false;

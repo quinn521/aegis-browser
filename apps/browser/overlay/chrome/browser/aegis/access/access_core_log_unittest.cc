@@ -204,6 +204,7 @@ TEST(AccessCoreLogTest, ProtectsOutboundCredentialsAndDecodedQueryValues) {
         "tcp:[2001:db8::7]:443", "private.example:443", "tcp:192.0.2.1:443",
         "tcp:[::ffff:c000:202]:443", "target-secret.example:443",
         "https:443"}) {
+    SCOPED_TRACE(target);
     const std::string line =
         std::string(kTime) + "from [redacted] accepted " + target;
     ASSERT_TRUE(log.Add(line, values));
@@ -299,6 +300,125 @@ TEST(AccessCoreLogTest, QueryValuesAffectOnlyDestinationFields) {
   EXPECT_NE(log.Snapshot().find("Xray 26.11.9 started"), std::string::npos);
   EXPECT_EQ(log.Snapshot().find("2.example"), std::string::npos);
   EXPECT_NE(log.Snapshot().find("safe.example:443"), std::string::npos);
+}
+
+TEST(AccessCoreLogTest, QueryValuesDoNotMatchTransportPrefix) {
+  base::DictValue outbound;
+  outbound.SetByDottedPath("streamSettings.network", "ws");
+  outbound.SetByDottedPath("streamSettings.wsSettings.path", "/ws?mode=tcp");
+  std::vector<std::string> values;
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+
+  AccessCoreLog log;
+  log.SetLevel("info");
+  for (bool historical : {false, true}) {
+    log.Clear();
+    const auto add = [&](std::string_view target) {
+      return log.Add(std::string(kTime) + "from source accepted " +
+                         std::string(target),
+                     historical ? std::vector<std::string>() : values,
+                     historical ? values : std::vector<std::string>());
+    };
+    ASSERT_TRUE(add("tcp:public.example:443"));
+    ASSERT_TRUE(add("tcp:tcp:443"));
+    ASSERT_TRUE(add("TCP:443"));
+    EXPECT_NE(log.Snapshot().find("tcp:public.example:443"), std::string::npos);
+    EXPECT_EQ(log.Snapshot().find("tcp:tcp:443"), std::string::npos);
+    EXPECT_EQ(log.Snapshot().find("TCP:443"), std::string::npos);
+  }
+}
+
+TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
+  base::DictValue outbound;
+  outbound.SetByDottedPath("streamSettings.network", "ws");
+  outbound.SetByDottedPath(
+      "streamSettings.wsSettings.path",
+      "/ws?key=urn:uuid:1234&mail=mailto:test@return.example"
+      "&payload=urn:example:contact@public.example:443"
+      "&escaped=%20urn%3Aexample%3Acontact@visible.example:443"
+      "&endpoint=protected.example:8443&userinfo=123:pass@private.example"
+      "&dial=tcp:fixture:fixture-pass@dial.example:8443"
+      "&url=https://account%2Fteam@url.example/path"
+      "&bare=account%2Fteam@bare.example:8443"
+      "&escaped-dial=tcp%3Aaccount%2Fteam@escaped-dial.example:8443"
+      "&encoded-username=account%253Ateam%40account.example%3A8443"
+      "&network-path=%2F%2Fservice.example%2Fcontact@path-only.example:443"
+      "&first-token=first.example:8443%20contact@trailing.example"
+      "&mixed=first.example:8443%20contact@mixed-space.example extra"
+      "&mapped=[::ffff:192.0.2.1]:");
+  std::vector<std::string> values;
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_TRUE(HasDestinationRedactor(values, "urn:uuid:1234"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "urn"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "return.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "public.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "visible.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "path-only.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "protected.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "private.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "dial.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "url.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "bare.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "escaped-dial.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "account.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "service.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "first.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "trailing.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "mixed-space.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "192.0.2.1"));
+
+  AccessCoreLog log;
+  log.SetLevel("info");
+  ASSERT_TRUE(log.Add(std::string(kTime) +
+                          "from source accepted tcp:return.example:443",
+                      values));
+  ASSERT_TRUE(log.Add(std::string(kTime) +
+                          "from source accepted tcp:protected.example:443",
+                      {}, values));
+  ASSERT_TRUE(log.Add(std::string(kTime) +
+                          "from source accepted tcp:public.example:443",
+                      {}, values));
+  ASSERT_TRUE(log.Add(std::string(kTime) +
+                          "from source accepted tcp:private.example:443",
+                      values));
+  ASSERT_TRUE(log.Add(std::string(kTime) +
+                          "from source accepted tcp:visible.example:443",
+                      values));
+  ASSERT_TRUE(log.Add(std::string(kTime) +
+                          "from source accepted tcp:dial.example:443",
+                      values));
+  ASSERT_TRUE(log.Add(std::string(kTime) +
+                          "from source accepted tcp:dial.example:443",
+                      {}, values));
+  ASSERT_TRUE(log.Add(
+      std::string(kTime) + "from source accepted tcp:url.example:443",
+      values));
+  ASSERT_TRUE(log.Add(
+      std::string(kTime) + "from source accepted tcp:bare.example:443",
+      {}, values));
+  ASSERT_TRUE(log.Add(
+      std::string(kTime) + "from source accepted tcp:account.example:443",
+      {}, values));
+  ASSERT_TRUE(log.Add(
+      std::string(kTime) + "from source accepted tcp:path-only.example:443",
+      values));
+  ASSERT_TRUE(log.Add(
+      std::string(kTime) + "from source accepted tcp:first.example:443",
+      {}, values));
+  ASSERT_TRUE(log.Add(
+      std::string(kTime) + "from source accepted tcp:192.0.2.1:443", {}, values));
+  EXPECT_NE(log.Snapshot().find("tcp:return.example:443"), std::string::npos);
+  EXPECT_NE(log.Snapshot().find("tcp:public.example:443"), std::string::npos);
+  EXPECT_NE(log.Snapshot().find("tcp:visible.example:443"), std::string::npos);
+  EXPECT_NE(log.Snapshot().find("tcp:path-only.example:443"), std::string::npos);
+  EXPECT_EQ(log.Snapshot().find("protected.example"), std::string::npos);
+  EXPECT_EQ(log.Snapshot().find("private.example"), std::string::npos);
+  EXPECT_EQ(log.Snapshot().find("dial.example"), std::string::npos);
+  EXPECT_EQ(log.Snapshot().find("url.example"), std::string::npos);
+  EXPECT_EQ(log.Snapshot().find("bare.example"), std::string::npos);
+  EXPECT_EQ(log.Snapshot().find("account.example"), std::string::npos);
+  EXPECT_EQ(log.Snapshot().find("first.example"), std::string::npos);
+  EXPECT_EQ(log.Snapshot().find("192.0.2.1"), std::string::npos);
 }
 
 TEST(AccessCoreLogTest, SkipsRealityControlsConsumedByXray) {
