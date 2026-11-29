@@ -497,6 +497,16 @@ function collectSourceSnapshot(outDir) {
     buildDrivers: buildDriverEvidence(identityTarget),
     ...(android ? {androidDependenciesSha256: androidVerification.dependenciesSha256} : {}),
   };
+  const toolchain = {
+    git: run('git', ['--version'], repoRoot),
+    clang: toolIdentity(
+      'Chromium clang',
+      join(chromiumSrc, 'third_party/llvm-build/Release+Asserts/bin/clang'),
+    ),
+    lld: linkerIdentity(join(chromiumSrc, 'third_party/llvm-build/Release+Asserts')),
+    gn: toolIdentity('Chromium GN', gnPath),
+    ninja: toolIdentity('Chromium Ninja', join(chromiumSrc, 'third_party/ninja/ninja')),
+  };
   const build = {
     target: identityTarget === 'android' ? 'chrome_public_apk' : 'chrome',
     outDir: relative(chromiumSrc, resolvedOutDir).split(sep).join('/'),
@@ -507,22 +517,7 @@ function collectSourceSnapshot(outDir) {
       osRelease: osRelease(),
       node: process.version,
     },
-    toolchain: {
-      git: run('git', ['--version'], repoRoot),
-      clang: toolIdentity(
-        'Chromium clang',
-        join(chromiumSrc, 'third_party/llvm-build/Release+Asserts/bin/clang'),
-      ),
-      lld: linkerIdentity(join(chromiumSrc, 'third_party/llvm-build/Release+Asserts')),
-      gn: toolIdentity(
-        'Chromium GN',
-        gnPath,
-      ),
-      ninja: toolIdentity(
-        'Chromium Ninja',
-        join(chromiumSrc, 'third_party/ninja/ninja'),
-      ),
-    },
+    ...(android ? {packagingToolchain: toolchain} : {toolchain}),
   };
   return {
     source,

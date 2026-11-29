@@ -201,7 +201,8 @@ check_arm64_build_and_package() (
   add_gitlink "$src" third_party/fixture-dependency
   printf '/out/\n/buildtools/\n/third_party/\n' > "$src/.gitignore"
   printf 'base\n' > "$src/fixture.txt"
-  git -C "$src" add .gitignore fixture.txt
+  printf 'infra/3pp/tools/gperf/${{platform}}\n' > "$src/DEPS"
+  git -C "$src" add .gitignore fixture.txt DEPS
   git -C "$src" update-index --add --cacheinfo "160000,$v8_base,v8"
   git -C "$src" update-index --add --cacheinfo "160000,$v8_base,platform-only-dependency"
   git -C "$src" commit -qm 'Chromium base'
@@ -306,6 +307,8 @@ EOF
   done
   export CHROMIUM_ROOT="$fixture/chromium" DEPOT_TOOLS_DIR="$tools" PYTHONDONTWRITEBYTECODE=1
   export PATH="$tools:$PATH" AEGIS_ANDROID_ALLOW_ARM64_HOST=1 AEGIS_ANDROID_MIN_FREE_GB=0
+  git -C "$src" update-index --skip-worktree DEPS
+  printf 'infra/3pp/tools/gperf/linux-amd64\n' > "$src/DEPS"
   bash "$browser/scripts/build-android.sh" >/dev/null
   grep -Fxq 'host_cpu = "x64"' "$src/out/AegisAndroid/args.gn"
   TEST_HOST_ARCH=x86_64 DIST_DIR="$fixture/dist" bash "$browser/scripts/package-android.sh" >/dev/null
@@ -321,6 +324,8 @@ assert.equal(identity.build.androidProducer.profile, 'default');
 assert.equal(identity.build.androidProducer.apkSha256, identity.artifacts[0].sha256);
 assert.equal(identity.build.androidProducer.androidDependenciesSha256, identity.source.androidDependenciesSha256);
 assert.match(identity.source.androidDependenciesSha256, /^[0-9a-f]{64}$/);
+assert.match(identity.build.packagingToolchain.gn.sha256, /^[0-9a-f]{64}$/);
+assert.equal(identity.build.toolchain, undefined);
 NODE
   local default_out="$src/out/AegisAndroid"
   cp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
@@ -344,6 +349,16 @@ NODE
   cmp "$default_out/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
 
   local chromium_dep="$src/third_party/fixture-dependency"
+  printf 'unexpected dependency inputs\n' >> "$src/DEPS"
+  expect_failure "额外修改的 ARM64 DEPS 被接受" "tracked build input hidden by an index flag differs" \
+    bash "$browser/scripts/build-android.sh"
+  printf 'infra/3pp/tools/gperf/linux-amd64\n' > "$src/DEPS"
+  git -C "$chromium_dep" update-index --assume-unchanged header.h
+  printf 'changed and hidden\n' > "$chromium_dep/header.h"
+  expect_failure "被依赖索引隐藏的文件修改被接受" "tracked build input hidden by an index flag differs" \
+    bash "$browser/scripts/build-android.sh"
+  git -C "$chromium_dep" update-index --no-assume-unchanged header.h
+  git -C "$chromium_dep" restore -- header.h
   mv "$chromium_dep/.git" "$fixture/dependency.git"
   expect_failure "只有缓存文件的依赖被当成受钉扎的 Git checkout" "populated without a Git checkout" \
     bash "$browser/scripts/build-android.sh"

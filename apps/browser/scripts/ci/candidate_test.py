@@ -345,15 +345,17 @@ class CandidateTests(unittest.TestCase):
             self.assertEqual(default_receipt.read_text(), 'default receipt')
 
     @unittest.skipIf(ci.os.name == 'nt', 'Android 候选使用 Linux 工具')
-    def test_android_candidate_rejects_unsupported_profiles_before_ninja(self):
+    def test_android_candidate_rejects_unsupported_profiles_and_build_time_drift(self):
         cases = (
             ('aarch64', 'import("//internal.gni")\n', 'gn-profile.log', 'aegis_android_internal_access_options = false'),
             ('x86_64', 'aegis_android_internal_access_options = false\n', 'gn-profile-template.log',
              'Android 基础参数不得开启内部 Access Options'),
+            ('x86_64', 'android_channel = "default"\n', 'build.log', 'GN arguments changed during compilation'),
         )
         for host_arch, template, log, diagnostic in cases:
             with self.subTest(host=host_arch, log=log), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
+                ninja_changes_args = log == 'build.log'
                 source, browser, evidence = root / 'source', root / 'browser', root / 'evidence'
                 gn = source / 'buildtools/linux64/gn'
                 ninja = source / 'third_party/ninja/ninja'
@@ -369,18 +371,23 @@ class CandidateTests(unittest.TestCase):
                 (source / 'internal.gni').write_text(
                     'aegis_android_internal_access_options = true\n'
                     'aegis_android_access_product_channel = "alpha"\n')
-                (source / 'effective-args.json').write_text(json.dumps([
-                    {'name': 'aegis_android_internal_access_options',
-                     'current': {'value': 'true'}, 'default': {'value': 'false'}},
-                    {'name': 'aegis_android_access_product_channel',
-                     'current': {'value': '"alpha"'}, 'default': {'value': '"unknown"'}},
-                ]))
+                effective = {'aegis_android_internal_access_options': 'false',
+                             'aegis_android_access_product_channel': '"unknown"',
+                             'android_channel': '"default"',
+                             'chrome_public_manifest_package': '"com.gcsa.aegis"', 'host_cpu': '"x64"'}
+                if log == 'gn-profile.log':
+                    effective.update(aegis_android_internal_access_options='true',
+                                     aegis_android_access_product_channel='"alpha"')
+                ci.write_json(source / 'effective-args.json', [
+                    {'name': name, 'default': {'value': value}} for name, value in effective.items()])
                 gn.write_text('#!/bin/sh\n'
                               'if [ "$1" = gen ]; then cp "$2/args.gn" generated-args.gn; exit $?; fi\n'
                               '[ "$1" = args ] && [ "$3" = --list ] && [ "$4" = --short ] &&\n'
                               '[ "$5" = --json ] && [ "$6" = -q ] &&\n'
-                              "grep -Fxq 'import(\"//internal.gni\")' \"$2/args.gn\" && cat effective-args.json\n")
-                ninja.write_text('#!/bin/sh\ntouch ninja-invoked\nexit 19\n')
+                              'cat effective-args.json\n')
+                ninja.write_text('#!/bin/sh\nset -eu\ntouch ninja-invoked\n'
+                                 'mkdir -p "$2/apks"\nprintf APK > "$2/apks/ChromePublic.apk"\n'
+                                 'printf "\\n# changed during compilation\\n" >> "$2/args.gn"\n')
                 for tool in (gn, ninja):
                     tool.chmod(0o755)
                 (evidence / 'upstream').mkdir(parents=True)
@@ -407,7 +414,8 @@ class CandidateTests(unittest.TestCase):
                       patch.object(ci, 'apply_if_base'), patch.object(ci, 'verify_tree', return_value='tree'),
                       patch.object(ci, 'android_dependency_digest', return_value='dependencies')):
                     usage.return_value.free = 200 * 1024**3
-                    with self.assertRaisesRegex(RuntimeError, re.escape(log)):
+                    with self.assertRaisesRegex(ValueError if ninja_changes_args else RuntimeError,
+                                                re.escape(diagnostic if ninja_changes_args else log)):
                         ci.build('android', evidence)
                     validate_version.assert_called_once_with(source.resolve(), browser,
                                                             9 if host_arch == 'aarch64' else 12,
@@ -415,9 +423,13 @@ class CandidateTests(unittest.TestCase):
 
                 self.assertEqual(json.loads(legacy_counter.read_text())['number'], 9)
                 self.assertEqual(json.loads(current_counter.read_text())['number'], 13)
-                self.assertFalse((source / 'ninja-invoked').exists())
-                self.assertIn(diagnostic, (evidence / log).read_text())
-                self.assertEqual((evidence / 'gn.log').exists(), log == 'gn-profile.log')
+                self.assertEqual((source / 'ninja-invoked').exists(), ninja_changes_args)
+                self.assertFalse((evidence / 'candidate.apk').exists())
+                self.assertFalse((current_counter.parents[1] / 'apks/ChromePublic.apk').exists())
+                self.assertFalse((current_counter.parents[1] / 'args.gn').exists())
+                if not ninja_changes_args:
+                    self.assertIn(diagnostic, (evidence / log).read_text())
+                self.assertEqual((evidence / 'gn.log').exists(), log != 'gn-profile-template.log')
                 if host_arch == 'aarch64':
                     self.assertIn('host_cpu = "x64"', (source / 'generated-args.gn').read_text().splitlines())
                 result = json.loads((evidence / 'result.json').read_text())

@@ -110,13 +110,14 @@ def git_executable():
     return executable
 
 
-def git(src, *args, env=None):
+def git(src, *args, env=None, binary=False):
     """执行脚本选定的 Git 操作；参数保持独立字面值，不接受远端提供的命令或工具。"""
     # 可执行文件来自构建机可信 PATH 并解析为绝对路径；调用方固定 Git 操作，环境仅承载隔离设置。
     # 路径和对象表达式必须保持原值，不能 shell 引号转义；真实进程回归覆盖空格、& 和 ^。
     # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
-    return subprocess.check_output([git_executable(), '-C', str(src), *args],  # nosec B603
-                                   env=env, text=True, shell=False).strip()
+    output = subprocess.check_output([git_executable(), '-C', str(src), *args],  # nosec B603
+                                     env=env, text=not binary, shell=False)
+    return output if binary else output.strip()
 
 
 def product_status(root):
@@ -224,6 +225,31 @@ def android_dependency_digest(src, browser):
         if drift:
             raise ValueError(f'Android source or Git dependencies differ from the pinned checkout: {checkout}\n'
                              + '\n'.join(drift))
+        # Parent index flags are safe for gitlinks only after verifying the checkout above.
+        for entry in git(checkout, 'ls-files', '-vsz', env=offline).split('\0'):
+            if not entry or (entry[0] != 'S' and not entry[0].islower()):
+                continue
+            metadata, relative = entry.split('\t', 1)
+            _, mode, oid, _ = metadata.split()
+            if mode == '160000':
+                continue
+            path = checkout / relative
+            expected = git(checkout, 'cat-file', 'blob', oid, env=offline, binary=True)
+            if mode == '120000' and path.is_symlink():
+                actual = os.fsencode(os.readlink(path))
+            elif mode in ('100644', '100755') and path.is_file() and path.resolve() == path:
+                actual = path.read_bytes()
+            else:
+                raise ValueError(f'Android tracked build input has an unexpected file type or is missing: {path}')
+            if actual == expected:
+                continue
+            # fetch-chromium.sh permits exactly this gperf host-tool substitution on Linux ARM64.
+            if (checkout == src and relative == 'DEPS' and b'infra/3pp/tools/gperf/${{platform}}' in expected
+                    and actual == expected.replace(b'infra/3pp/tools/gperf/${{platform}}',
+                                                   b'infra/3pp/tools/gperf/linux-amd64', 1)):
+                populated[relative] = hashlib.sha256(actual).hexdigest()
+                continue
+            raise ValueError(f'Android tracked build input hidden by an index flag differs: {path}')
 
     # V8 has its own patched tree; use that tree's gitlinks instead of Chromium's V8 revision.
     verify_checkout(src, excluded='v8')
@@ -417,13 +443,17 @@ def build(name, evidence):
                     targets = ['chrome_public_apk', 'aegis_agent_core_unittests']
                 run([gn, 'gen', out, '--check'], src, evidence / 'gn.log', src, minimum)
                 if name == 'android':
+                    verified_args = args_file.read_bytes()
                     run(['bash', profile_script, '--verify', out, 'default', gn],
                         src, evidence / 'gn-profile.log', src, minimum)
                 with fresh_android_candidate_apk(out) if name == 'android' else nullcontext():
                     run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets],
                         src, evidence / 'build.log', src, minimum)
-                    if name == 'android' and android_dependency_digest(src, BROWSER) != dependency_digest:
-                        raise ValueError('Android Git dependencies changed during compilation')
+                    if name == 'android':
+                        if args_file.is_symlink() or not args_file.is_file() or args_file.read_bytes() != verified_args:
+                            raise ValueError('Android candidate GN arguments changed during compilation')
+                        if android_dependency_digest(src, BROWSER) != dependency_digest:
+                            raise ValueError('Android Git dependencies changed during compilation')
                 result['build'] = 'passed'
                 if name != 'android':
                     for target in targets[1:3]:
@@ -472,6 +502,8 @@ def build(name, evidence):
                     raise ValueError('Android Git dependencies changed during acceptance')
                 result.update(status='candidate_validated', nativeTests='passed', runtimeAcceptance='passed')
             finally:
+                if name == 'android' and args_file.is_symlink():
+                    args_file.unlink()
                 if old_args is None:
                     args_file.unlink(missing_ok=True)
                 else:
