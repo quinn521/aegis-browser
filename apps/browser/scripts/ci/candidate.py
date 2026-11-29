@@ -74,6 +74,8 @@ def android_tools_digest(src):
         'third_party/jdk/current/lib',
         'third_party/jdk/linux-amd64/bin',
         'third_party/jdk/linux-amd64/lib',
+        'third_party/node/linux',
+        'third_party/node/node_modules',
         'third_party/gperf/cipd',
     )
     snapshot = {}

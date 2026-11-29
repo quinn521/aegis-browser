@@ -45,9 +45,16 @@ jobs:
         run: python -m unittest discover -s apps/browser/scripts/ci -p '*_test.py'
       - name: 检查构建机接入状态
         env:
+          ANDROID_NATIVE_X64: ${{ inputs.android_native_x64 }}
+          ANDROID_X64_READY: ${{ vars.AEGIS_ANDROID_NATIVE_X64_READY }}
           RUNNERS_READY: ${{ vars.AEGIS_BUILD_RUNNERS_READY }}
         run: |
-          if [ "$RUNNERS_READY" != true ]; then
+          if [ "$ANDROID_NATIVE_X64" = true ]; then
+            if [ "$ANDROID_X64_READY" != true ]; then
+              echo '::error::Android 原生 x64 构建机尚未确认就绪，请按 docs/github-upstream-ci.zh-CN.md 接入。'
+              exit 1
+            fi
+          elif [ "$RUNNERS_READY" != true ]; then
             echo '::error::候选构建机尚未确认就绪，请按 docs/github-upstream-ci.zh-CN.md 接入。'
             exit 1
           fi

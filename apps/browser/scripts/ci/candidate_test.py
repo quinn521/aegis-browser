@@ -37,6 +37,11 @@ class CandidateTests(unittest.TestCase):
         for job in ('windows-trial-preflight', 'windows-hosted-trial'):
             condition = workflow.split(f'  {job}:\n', 1)[1].split('    if: ', 1)[1].splitlines()[0]
             self.assertTrue(condition.startswith('${{ !inputs.android_native_x64 &&'), condition)
+        readiness_step = workflow.split('      - name: 检查构建机接入状态\n', 1)[1].split('      - name:', 1)[0]
+        self.assertIn('ANDROID_X64_READY: ${{ vars.AEGIS_ANDROID_NATIVE_X64_READY }}', readiness_step)
+        self.assertRegex(readiness_step, r'if \[ "\$ANDROID_NATIVE_X64" = true \]; then\s+'
+                        r'if \[ "\$ANDROID_X64_READY" != true \]; then')
+        self.assertIn('elif [ "$RUNNERS_READY" != true ]; then', readiness_step)
         label_architectures = {'X64': {'amd64', 'x86_64'},
                                'ARM64': {'arm64', 'aarch64'}}
         for platform, labels in routes.items():
