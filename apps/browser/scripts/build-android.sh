@@ -134,7 +134,12 @@ if [[ -n "$bundle_profile" ]]; then
   args="$(gn format --stdin <<< "$args")"
   gn gen "$OUT" --args="$args"
   aegis_android_verify_gn_args "$OUT" default
+  verified_bundle_args="$(git hash-object --no-filters -- "$OUT/args.gn")"
   autoninja -C "$OUT" chrome_public_bundle
+  if [[ -L "$OUT/args.gn" || "$(git hash-object --no-filters -- "$OUT/args.gn")" != "$verified_bundle_args" ]]; then
+    echo "Android App Bundle GN arguments changed during compilation." >&2
+    exit 1
+  fi
   verify_android_source_unchanged
   exit 0
 fi
@@ -167,6 +172,18 @@ print(json.dumps({
 PYINPUT
 }
 
+android_record_output_cache() {
+  python3 -B - "$ROOT_DIR/scripts" "$OUT" "$1" "$2" <<'PYCACHE'
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from ci.candidate import android_output_cache
+
+android_output_cache(Path(sys.argv[2]), sys.argv[3], complete=sys.argv[4] == 'complete')
+PYCACHE
+}
+
 build_profile_apks() (
   local profile="$1" args="$2"
   local -a names=(ChromePublic.apk) targets=(chrome_public_apk)
@@ -175,7 +192,12 @@ build_profile_apks() (
     targets+=(aegis_access_options_test_apk)
   fi
   local -a artifacts=()
-  local name apk
+  local name apk product_status
+  product_status="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all --ignore-submodules=none)"
+  if [[ -n "$product_status" ]]; then
+    echo "Android APK builds require a clean product checkout." >&2
+    exit 1
+  fi
   for name in "${names[@]}"; do
     artifacts+=("$name" "$name.idsig")
   done
@@ -183,6 +205,11 @@ build_profile_apks() (
   ensure_depot_tools_on_path
   cd "$SRC"
   mkdir -p "$OUT"
+  args="$(gn format --stdin <<< "$args")"
+  local cache_key
+  cache_key="$(printf '%s\0' "$(git -C "$REPO_ROOT" rev-parse HEAD)" "$verified_source" "$profile" "$host_arch" "$args" |
+    git hash-object --stdin)"
+  android_record_output_cache "$cache_key" begin
   local backup="$OUT/.aegis-apk-build.lock"
   if ! mkdir "$backup"; then
     echo "Another APK build holds $backup." >&2
@@ -211,7 +238,6 @@ build_profile_apks() (
   }
   trap cleanup_apk_build EXIT
 
-  args="$(gn format --stdin <<< "$args")"
   if [[ -f "$OUT/build.ninja" ]] &&
       ! aegis_android_gn_args_match <(printf '%s\n' "$args") "$OUT/args.gn"; then
     if [[ "$profile" != default ]]; then
@@ -260,6 +286,7 @@ build_profile_apks() (
     echo "Android APK build inputs changed during compilation." >&2
     exit 1
   fi
+  android_record_output_cache "$cache_key" complete
   if [[ "$profile" == default ]]; then
     python3 -B - "$OUT/apks/ChromePublic.apk" "$inputs" > "$backup/receipt" <<'PYRECEIPT'
 import hashlib

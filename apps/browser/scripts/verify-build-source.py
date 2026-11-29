@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 
-from ci.candidate import BROWSER, android_dependency_digest, git, verify_tree
+from ci.candidate import BROWSER, android_dependency_digest, git, require_visible_android_product_inputs, verify_tree
 
 
 def verify_source(source, browser=BROWSER, platform='desktop'):
@@ -14,6 +14,7 @@ def verify_source(source, browser=BROWSER, platform='desktop'):
         if Path(git(repository, 'rev-parse', '--show-toplevel')).resolve() != repository:
             raise ValueError('构建依赖缺少独立 Git 来源，不能借用父仓库身份：' + str(repository))
     if platform == 'android':
+        require_visible_android_product_inputs(browser.parents[1])
         pin = json.loads((browser / 'ci-pins/android.json').read_text())
         base = pin['commit']
         patches = (browser / pin['patchDirectory']).resolve(strict=True)

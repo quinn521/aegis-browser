@@ -67,6 +67,8 @@ Mac 桌面、Windows UI 验收需要可交互的测试会话。不要将允许�
 
 Windows 使用相应 Windows 路径，Android 使用 Linux 路径。`minFreeGiB` 不得小于 30；监测低于阈值时中止进程树，保留文件。`.aegis-ci-lock` 位于源码父目录；已有锁时直接停止，只有确认原进程已退出才能由维护者处理遗留锁。源码目录必须由此 runner 独占，不能与本地构建或另一任务同时使用。
 
+Android 候选的中间产物与已完成构建的输入绑定。需要归档旧输出时，把 `.aegis-ci/build-number.json` 保留在新的 `AegisAndroidCandidate` 输出目录，避免丢失构建号历史。
+
 三个 runner 在线且接受对应标签、依赖与验收程序均准备好后，才将仓库变量 `AEGIS_BUILD_RUNNERS_READY` 设为 `true`。变量不存在时工作流前置检查明确失败，不会无限等待不存在的机器。
 
 ## 各平台版本与补丁

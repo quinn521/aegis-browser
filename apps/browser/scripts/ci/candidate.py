@@ -12,6 +12,7 @@ import platform
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -56,6 +57,20 @@ def require_android_candidate_paths(out):
                  tracking / 'build-number.json.tmp', out / 'apks'):
         if path.is_symlink():
             raise ValueError(f'Android candidate output must not use symlinks: {path}')
+
+
+def android_output_cache(out, input_key, *, complete=False):
+    marker = out / '.aegis-android-cache-inputs'
+    if marker.is_symlink():
+        raise ValueError(f'Android build cache marker must be a real file: {marker}')
+    if complete:
+        with marker.open('x', encoding='ascii') as handle:
+            handle.write(input_key + '\n')
+        return
+    if marker.is_file() and marker.read_text(encoding='ascii').strip() == input_key:
+        marker.unlink()  # An interrupted or rejected build cannot qualify its intermediates for reuse.
+    elif any(path.name != '.aegis-ci' for path in out.iterdir()):
+        raise ValueError(f'Android build cache does not match these inputs; preserve {out} and rebuild in a fresh output directory')
 
 
 @contextmanager
@@ -125,6 +140,12 @@ def product_status(root):
     if git(root, 'ls-files', '--', 'ci-evidence'):
         raise ValueError('ci-evidence不得包含已跟踪的产品文件')
     return git(root, 'status', '--porcelain', '--', '.', ':(exclude)ci-evidence')
+
+
+def require_visible_android_product_inputs(root):
+    for entry in git(root, 'ls-files', '-vz').split('\0'):
+        if entry and (entry[0] == 'S' or entry[0].islower()):
+            raise ValueError(f'Android product source has an index-hidden path: {entry[2:]}')
 
 
 def series(directory):
@@ -238,6 +259,8 @@ def android_dependency_digest(src, browser):
             if mode == '120000' and path.is_symlink():
                 actual = os.fsencode(os.readlink(path))
             elif mode in ('100644', '100755') and path.is_file() and path.resolve() == path:
+                if bool(path.stat().st_mode & stat.S_IXUSR) != (mode == '100755'):
+                    raise ValueError(f'Android tracked build input has a different executable mode: {path}')
                 actual = path.read_bytes()
             else:
                 raise ValueError(f'Android tracked build input has an unexpected file type or is missing: {path}')
@@ -360,6 +383,8 @@ def build(name, evidence):
         if not config_path:
             raise ValueError('缺少构建机环境 AEGIS_CI_CONFIG，参见接入文档')
         config = json.loads(Path(config_path).read_text(encoding='utf-8'))
+        if name == 'android':
+            require_visible_android_product_inputs(ROOT)
         if product_status(ROOT):
             raise ValueError('产品仓库存在未提交改动，不能绑定发行基线')
         product_commit = git(ROOT, 'rev-parse', 'HEAD')
@@ -413,7 +438,9 @@ def build(name, evidence):
                 if re.fullmatch(r'\d+\.\d+\.\d+\.\d+', built):
                     previous = max(previous, int(built.rsplit('.', 1)[1]))
             version, number = contract.validate_version(src, BROWSER, previous, enforce_history=True)
-            write_json(counter, {'number': number, 'version': version, 'runId': run_id})
+            next_counter = {'number': number, 'version': version, 'runId': run_id}
+            if name != 'android':
+                write_json(counter, next_counter)
             result.update(chromium=pin, sourceHead=git(src, 'rev-parse', 'HEAD'), sourceTree=source_tree,
                           v8Tree=v8_tree, productVersion=version, status='building')
             write_json(state, result)
@@ -423,6 +450,7 @@ def build(name, evidence):
             write_json(evidence / 'feature-baseline.json', baseline)
             args_file = out / 'args.gn'
             old_args = args_file.read_bytes() if args_file.exists() else None
+            args_modified = False
             try:
                 template = BROWSER / 'args' / args_name
                 profile_script = BROWSER / 'scripts/android-build-profile.sh'
@@ -433,7 +461,13 @@ def build(name, evidence):
                 gn_args = re.sub(r'^use_siso\s*=.*$', '', gn_args, flags=re.M)
                 if name == 'android' and host_arch in {'aarch64', 'arm64'}:
                     gn_args += '\nhost_cpu = "x64"\n'
-                args_file.write_text(gn_args + '\nuse_siso = false\nv8_enable_memory_corruption_api = false\n', encoding='utf-8')
+                gn_args += '\nuse_siso = false\nv8_enable_memory_corruption_api = false\n'
+                if name == 'android':
+                    cache_inputs = [product_commit, source_tree, v8_tree, dependency_digest, host_arch, gn_args]
+                    cache_key = hashlib.sha256(json.dumps(cache_inputs).encode()).hexdigest()
+                    android_output_cache(out, cache_key)
+                args_modified = True
+                args_file.write_text(gn_args, encoding='utf-8')
                 gn = src / 'buildtools' / {'mac': 'mac', 'windows': 'win', 'android': 'linux64'}[name] / ('gn.exe' if name == 'windows' else 'gn')
                 ninja = src / 'third_party/ninja' / ('ninja.exe' if name == 'windows' else 'ninja')
                 targets = ['chrome', 'aegis_agent_core_unittests', 'aegis_github_update_unittests']
@@ -446,14 +480,23 @@ def build(name, evidence):
                     verified_args = args_file.read_bytes()
                     run(['bash', profile_script, '--verify', out, 'default', gn],
                         src, evidence / 'gn-profile.log', src, minimum)
+                    write_json(counter, next_counter)
                 with fresh_android_candidate_apk(out) if name == 'android' else nullcontext():
                     run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets],
                         src, evidence / 'build.log', src, minimum)
                     if name == 'android':
                         if args_file.is_symlink() or not args_file.is_file() or args_file.read_bytes() != verified_args:
                             raise ValueError('Android candidate GN arguments changed during compilation')
+                        require_visible_android_product_inputs(ROOT)
+                        if git(ROOT, 'rev-parse', 'HEAD') != product_commit or product_status(ROOT):
+                            raise ValueError('Android product inputs changed during compilation')
+                        if (git(src, 'rev-parse', 'HEAD^{tree}') != source_tree
+                                or git(src / 'v8', 'rev-parse', 'HEAD^{tree}') != v8_tree):
+                            raise ValueError('Android source trees changed during compilation')
                         if android_dependency_digest(src, BROWSER) != dependency_digest:
                             raise ValueError('Android Git dependencies changed during compilation')
+                if name == 'android':
+                    android_output_cache(out, cache_key, complete=True)
                 result['build'] = 'passed'
                 if name != 'android':
                     for target in targets[1:3]:
@@ -494,6 +537,8 @@ def build(name, evidence):
                         raise ValueError('验收日志缺失或超出本次证据目录')
                 if git(ROOT, 'rev-parse', 'HEAD') != product_commit or product_status(ROOT):
                     raise ValueError('验收期间产品提交或文件发生变化')
+                if name == 'android':
+                    require_visible_android_product_inputs(ROOT)
                 for checkout, expected in [(src, source_tree), (src / 'v8', v8_tree)]:
                     if (git(checkout, 'rev-parse', 'HEAD^{tree}') != expected
                             or git(checkout, 'status', '--porcelain', '--ignore-submodules=all')):
@@ -502,12 +547,13 @@ def build(name, evidence):
                     raise ValueError('Android Git dependencies changed during acceptance')
                 result.update(status='candidate_validated', nativeTests='passed', runtimeAcceptance='passed')
             finally:
-                if name == 'android' and args_file.is_symlink():
-                    args_file.unlink()
-                if old_args is None:
-                    args_file.unlink(missing_ok=True)
-                else:
-                    args_file.write_bytes(old_args)
+                if args_modified:
+                    if name == 'android' and args_file.is_symlink():
+                        args_file.unlink()
+                    if old_args is None:
+                        args_file.unlink(missing_ok=True)
+                    else:
+                        args_file.write_bytes(old_args)
         finally:
             lock.rmdir()
     except Exception as error:

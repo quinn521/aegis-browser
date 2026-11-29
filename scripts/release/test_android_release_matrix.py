@@ -545,7 +545,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 'gn': '#!/bin/bash\n'
                       'case "$1" in\n'
                       '  format) test "$2" = --stdin && cat ;;\n'
-                      '  gen) printf "%s\n" "${3#--args=}" > "$TEST_GN_ARGS" ;;\n'
+                      '  gen) printf "%s\n" "${3#--args=}" > "$2/args.gn"; cp "$2/args.gn" "$TEST_GN_ARGS" ;;\n'
                       '  args)\n'
                       '    cpu=arm64\n'
                       '    if [[ "$TEST_HOST_ARCH" == x86_64 ]] || grep -Fxq \'host_cpu = "x64"\' "$TEST_GN_ARGS"; then\n'
@@ -554,7 +554,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                       '    printf "%s\n" "$TEST_GN_EFFECTIVE_ARGS" | sed "s/FIXTURE_HOST_CPU/$cpu/g" ;;\n'
                       '  *) exit 2 ;;\n'
                       'esac\n',
-                'autoninja': '#!/bin/bash\nexit 0\n',
+                'autoninja': '#!/bin/bash\n'
+                             'if [[ "${TEST_MUTATE_GN:-0}" == 1 ]]; then echo "# drift" >> "$2/args.gn"; fi\n',
             }
             for name, contents in commands.items():
                 path = depot / name
@@ -571,7 +572,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     ('41', 'aarch64', 'true', '', True),
                     ('42', 'arm64', 'true', '', True),
                     ('43', 'x86_64', 'true', '', False),
-                    ('44', 'aarch64', '', '1', True)):
+                    ('44', 'aarch64', '', '1', True),
+                    ('45', 'x86_64', '', '', False)):
                 with self.subTest(arch=arch, experimental=experimental):
                     captured = root / f'gn-{run_id}.txt'
                     env = {**os.environ, 'CHROMIUM_ROOT': str(chromium), 'DEPOT_TOOLS_DIR': str(depot),
@@ -582,8 +584,14 @@ class DeliveryCommandMatrix(unittest.TestCase):
                            'AEGIS_ANDROID_VERSION_NAME': '0.8.0', 'AEGIS_ANDROID_VERSION_CODE': '1',
                            'GITHUB_RUN_ID': run_id, 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': SHA,
                            'OUT_DIR': str(chromium / 'src/out' / f'AegisAndroidDelivery-{run_id}-1')}
-                    subprocess.run(['bash', str(delivery.ROOT / 'apps/browser/scripts/build-android.sh'),
-                                    '--app-bundle', 'alpha'], env=env, check=True, capture_output=True, text=True)
+                    env['TEST_MUTATE_GN'] = '1' if run_id == '45' else '0'
+                    result = subprocess.run(['bash', str(delivery.ROOT / 'apps/browser/scripts/build-android.sh'),
+                                             '--app-bundle', 'alpha'], env=env, capture_output=True, text=True)
+                    if run_id == '45':
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn('App Bundle GN arguments changed during compilation', result.stderr)
+                    else:
+                        result.check_returncode()
                     args = captured.read_text()
                     self.assertEqual('host_cpu = "x64"' in args, expected)
                     self.assertIn('android_override_version_name = "0.8.0"', args)

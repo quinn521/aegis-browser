@@ -309,6 +309,22 @@ class CandidateTests(unittest.TestCase):
                     ci.require_android_candidate_paths(output)
                 self.assertEqual(list(target.iterdir()), [])
 
+    def test_android_cache_refuses_unbound_and_superseded_intermediates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            ci.android_output_cache(output, 'source-a')
+            library = output / 'libchrome.so'
+            library.write_bytes(b'compiled by source A')
+            with self.assertRaisesRegex(ValueError, 'cache does not match'):
+                ci.android_output_cache(output, 'source-a')
+            ci.android_output_cache(output, 'source-a', complete=True)
+            with self.assertRaisesRegex(ValueError, 'cache does not match'):
+                ci.android_output_cache(output, 'source-b')
+            ci.android_output_cache(output, 'source-a')
+            with self.assertRaisesRegex(ValueError, 'cache does not match'):
+                ci.android_output_cache(output, 'source-a')
+            self.assertEqual(library.read_bytes(), b'compiled by source A')
+
     def test_android_candidate_requires_ninja_to_replace_cached_apk(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -422,7 +438,8 @@ class CandidateTests(unittest.TestCase):
                                                             enforce_history=True)
 
                 self.assertEqual(json.loads(legacy_counter.read_text())['number'], 9)
-                self.assertEqual(json.loads(current_counter.read_text())['number'], 13)
+                counter = 13 if ninja_changes_args else 5 if host_arch == 'aarch64' else 12
+                self.assertEqual(json.loads(current_counter.read_text())['number'], counter)
                 self.assertEqual((source / 'ninja-invoked').exists(), ninja_changes_args)
                 self.assertFalse((evidence / 'candidate.apk').exists())
                 self.assertFalse((current_counter.parents[1] / 'apks/ChromePublic.apk').exists())

@@ -68,6 +68,8 @@ Ordinary APK and App Bundle builds keep Access Options disabled. The internal Al
 
 For sideloading the default product, `pnpm --filter @gcsa-aegis/browser package:android` writes `apps/browser/dist/GCSA-aegis.apk` (launcher `GCSA-aegis`). Packaging verifies the APK digest and Git dependency snapshot recorded by the successful default build in `out/AegisAndroid`. The manifest records tools observed during packaging under `packagingToolchain`. Rerun the default build if the receipt is missing or the APK was replaced. The internal profiles use `out/AegisAndroidInternalAlpha` or `out/AegisAndroidInternalDebug`.
 
+APK builds reuse intermediates only when the output directory records a completed build with matching inputs. If the cache check fails, archive the existing output directory and run the build in a fresh directory at the expected path.
+
 Run the generated Chromium launcher on a dedicated device. It installs `AegisAccessOptionsTest.apk` and `ChromiumNetTestSupport.apk` and stages the test data. The test APK replaces the installed `com.gcsa.aegis` package.
 
 ```bash

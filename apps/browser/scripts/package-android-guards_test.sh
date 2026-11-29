@@ -328,6 +328,12 @@ assert.match(identity.build.packagingToolchain.gn.sha256, /^[0-9a-f]{64}$/);
 assert.equal(identity.build.toolchain, undefined);
 NODE
   local default_out="$src/out/AegisAndroid"
+  local cache_marker="$default_out/.aegis-android-cache-inputs"
+  cp "$cache_marker" "$fixture/cache-marker"
+  unlink "$cache_marker"
+  expect_failure "未绑定的旧编译图被重新用于 APK" "Android build cache does not match these inputs" \
+    bash "$browser/scripts/build-android.sh"
+  cp "$fixture/cache-marker" "$cache_marker"
   cp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
   cp "$default_out/args.gn" "$fixture/default-args.gn"
   mkdir "$CHROMIUM_ROOT/.aegis-ci-lock"
@@ -349,6 +355,10 @@ NODE
   cmp "$default_out/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
 
   local chromium_dep="$src/third_party/fixture-dependency"
+  git -C "$fixture/product" update-index --assume-unchanged apps/browser/scripts/build-android.sh
+  expect_failure "产品依赖被索引隐藏后仍签发回执" "Android product source has an index-hidden path" \
+    bash "$browser/scripts/build-android.sh"
+  git -C "$fixture/product" update-index --no-assume-unchanged apps/browser/scripts/build-android.sh
   printf 'unexpected dependency inputs\n' >> "$src/DEPS"
   expect_failure "额外修改的 ARM64 DEPS 被接受" "tracked build input hidden by an index flag differs" \
     bash "$browser/scripts/build-android.sh"
@@ -359,6 +369,12 @@ NODE
     bash "$browser/scripts/build-android.sh"
   git -C "$chromium_dep" update-index --no-assume-unchanged header.h
   git -C "$chromium_dep" restore -- header.h
+  git -C "$chromium_dep" update-index --assume-unchanged header.h
+  chmod u+x "$chromium_dep/header.h"
+  expect_failure "被依赖索引隐藏的执行权限变化被接受" "different executable mode" \
+    bash "$browser/scripts/build-android.sh"
+  chmod u-x "$chromium_dep/header.h"
+  git -C "$chromium_dep" update-index --no-assume-unchanged header.h
   mv "$chromium_dep/.git" "$fixture/dependency.git"
   expect_failure "只有缓存文件的依赖被当成受钉扎的 Git checkout" "populated without a Git checkout" \
     bash "$browser/scripts/build-android.sh"
@@ -376,10 +392,14 @@ NODE
   expect_failure "构建中切换 V8 Git 依赖仍签发回执" "Git dependencies differ from the pinned checkout" \
     env TEST_DEFAULT_APK=unexpected TEST_CHANGED_DEPENDENCY=1 bash "$browser/scripts/build-android.sh"
   git -C "$src/v8/fixture-dependency" checkout -q --detach HEAD^
+  test ! -e "$cache_marker"
+  cp "$fixture/cache-marker" "$cache_marker"
   expect_failure "构建中移除依赖仍签发回执" "Git dependencies changed during compilation" \
     env TEST_DEFAULT_APK=unexpected TEST_DEPENDENCY_QUARANTINE="$fixture/moved-v8-dependency" \
       bash "$browser/scripts/build-android.sh"
   mv "$fixture/moved-v8-dependency" "$src/v8/fixture-dependency"
+  test ! -e "$cache_marker"
+  cp "$fixture/cache-marker" "$cache_marker"
   mv "$chromium_dep" "$fixture/moved-chromium-dependency"
   expect_failure "打包时依赖集合与 APK 回执不一致" "receipt does not match the staged APK or its source" \
     env DIST_DIR="$fixture/dependency-drift-dist" bash "$browser/scripts/package-android.sh"
@@ -393,6 +413,8 @@ NODE
   cmp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
   cmp "$default_out/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
   cp "$fixture/default-args.gn" "$default_out/args.gn"
+  test ! -e "$cache_marker"
+  cp "$fixture/cache-marker" "$cache_marker"
   expect_failure "无法写入回执时仍发布 APK" "simulated receipt write failure" \
     env TEST_DEFAULT_APK=unexpected TEST_FAIL_RECEIPT=1 bash "$browser/scripts/build-android.sh"
   cmp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
@@ -428,7 +450,7 @@ NODE
     bash "$browser/scripts/package-android.sh"
   [[ ! -e "$fixture/internal-dist" ]] || fail "内部目录负例生成了侧载包"
 
-  rm "$src/out/AegisAndroid/build.ninja"
+  mv "$default_out" "$fixture/archived-arm64-output"
   TEST_HOST_ARCH=x86_64 bash "$browser/scripts/build-android.sh" >/dev/null
   if grep -Fq 'host_cpu =' "$src/out/AegisAndroid/args.gn"; then
     fail "原生 x64 构建写入了模拟宿主参数"
