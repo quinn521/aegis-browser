@@ -251,10 +251,26 @@ test "$3" = chrome_public_apk
 mkdir -p "$2/apks"
 if [ "$#" -eq 4 ]; then
   printf 'internal Alpha APK\n' > "$2/apks/ChromePublic.apk"
+  if [ "${TEST_MISSING_INSTRUMENTATION:-0}" -eq 0 ]; then
+    printf 'instrumentation APK\n' > "$2/apks/AegisAccessOptionsTest.apk"
+  fi
 else
   test ! -e "$2/apks/ChromePublic.apk"
-  printf 'default APK\n' > "$2/apks/ChromePublic.apk"
+  printf '%s\n' "${TEST_DEFAULT_APK:-default APK}" > "$2/apks/ChromePublic.apk"
+  if [ "${TEST_CHANGED_INPUTS:-0}" -eq 1 ]; then
+    printf '\n# changed during build\n' >> "$2/args.gn"
+  fi
 fi
+EOF
+  export TEST_REAL_PYTHON="$(command -v python3)"
+  cat > "$tools/python3" <<'EOF'
+#!/bin/sh
+if [ "${TEST_FAIL_RECEIPT:-0}" -eq 1 ] && [ "$1" = -B ] && [ "$2" = - ]; then
+  case "$3" in
+    */apks/ChromePublic.apk) echo "simulated receipt write failure" >&2; exit 23 ;;
+  esac
+fi
+exec "$TEST_REAL_PYTHON" "$@"
 EOF
   chmod +x "$tools/"*
   local llvm="$src/third_party/llvm-build/Release+Asserts/bin"
@@ -282,7 +298,27 @@ assert.equal(identity.build.expectedGnArgsMatch, true);
 assert.equal(identity.build.androidProducer.profile, 'default');
 assert.equal(identity.build.androidProducer.apkSha256, identity.artifacts[0].sha256);
 NODE
+  local default_out="$src/out/AegisAndroid"
+  cp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
+  cp "$default_out/args.gn" "$fixture/default-args.gn"
+  expect_failure "输入在构建中变化仍发布 APK" "build inputs changed during compilation" \
+    env TEST_DEFAULT_APK=unexpected TEST_CHANGED_INPUTS=1 bash "$browser/scripts/build-android.sh"
+  cmp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
+  cmp "$default_out/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
+  cp "$fixture/default-args.gn" "$default_out/args.gn"
+  expect_failure "无法写入回执时仍发布 APK" "simulated receipt write failure" \
+    env TEST_DEFAULT_APK=unexpected TEST_FAIL_RECEIPT=1 bash "$browser/scripts/build-android.sh"
+  cmp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
+  cmp "$default_out/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
+  [[ ! -e "$default_out/.aegis-apk-build.lock" ]] || fail "重建失败残留了 APK 构建锁"
+
   bash "$browser/scripts/build-android.sh" --internal-access-options alpha >/dev/null
+  local internal_out="$src/out/AegisAndroidInternalAlpha"
+  test -f "$internal_out/apks/AegisAccessOptionsTest.apk"
+  expect_failure "专用测试 APK 缺失时仍报告成功" "Missing real APK from the Android internal-alpha build" \
+    env TEST_MISSING_INSTRUMENTATION=1 bash "$browser/scripts/build-android.sh" --internal-access-options alpha
+  [[ "$(cat "$internal_out/apks/AegisAccessOptionsTest.apk")" == "instrumentation APK" ]] || \
+    fail "内部 APK 构建失败没有还原专用测试 APK"
   cp "$src/out/AegisAndroidInternalAlpha/apks/ChromePublic.apk" "$src/out/AegisAndroid/apks/ChromePublic.apk"
   expect_failure "标准目录中缓存的内部 APK 被接受" "receipt does not match the staged APK" \
     env DIST_DIR="$fixture/swapped-apk-dist" bash "$browser/scripts/package-android.sh"

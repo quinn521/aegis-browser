@@ -185,6 +185,10 @@ check_default_build_rejects_enabled_args
   }
   python3() {
     if [[ "$1" == */verify-build-source.py ]]; then return 0; fi
+    if [[ "$1" == -B && "$2" == - && "${5:-}" == */args.gn ]]; then
+      printf '{"testFixture":true}\n'
+      return 0
+    fi
     command python3 "$@"
   }
   format_fixture_gn() {

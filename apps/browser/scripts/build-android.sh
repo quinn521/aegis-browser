@@ -23,11 +23,7 @@ fi
 
 host_arch="$(uname -m)"
 if [[ -z "$internal_profile" ]]; then
-  gn_host_arch="$host_arch"
-  if [[ -n "$bundle_profile" && "${AEGIS_ANDROID_EXPERIMENTAL_ARM64:-}" != true ]]; then
-    gn_host_arch=""
-  fi
-  default_args="$(aegis_android_gn_args "$ARGS_FILE" default "$gn_host_arch")"
+  default_args="$(aegis_android_gn_args "$ARGS_FILE" default "$host_arch")"
 fi
 
 need_gb="${AEGIS_ANDROID_MIN_FREE_GB:-80}"
@@ -125,112 +121,147 @@ if [[ -n "$bundle_profile" ]]; then
   python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android
   exit 0
 fi
+android_apk_inputs() {
+  python3 -B - "$REPO_ROOT" "$SRC" "$OUT/args.gn" <<'PYINPUT'
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+product, chromium, gn_args = map(Path, sys.argv[1:])
+
+def head(checkout):
+    return subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'],
+                                   text=True).strip()
+
+print(json.dumps({
+    'productSha': head(product),
+    'chromiumSha': head(chromium),
+    'v8Sha': head(chromium / 'v8'),
+    'gnArgsSha256': hashlib.sha256(gn_args.read_bytes()).hexdigest(),
+}, sort_keys=True))
+PYINPUT
+}
+
+build_profile_apks() (
+  local profile="$1" args="$2"
+  local -a names=(ChromePublic.apk) targets=(chrome_public_apk)
+  if [[ "$profile" != default ]]; then
+    names+=(AegisAccessOptionsTest.apk)
+    targets+=(aegis_access_options_test_apk)
+  fi
+
+  ensure_depot_tools_on_path
+  cd "$SRC"
+  mkdir -p "$OUT"
+  local backup="$OUT/.aegis-apk-build.lock"
+  if ! mkdir "$backup"; then
+    echo "Another APK build holds $backup." >&2
+    exit 1
+  fi
+  local prepared=0 committed=0
+  cleanup_apk_build() {
+    local rc=$? index name apk
+    trap - EXIT
+    set +e
+    for ((index = 0; index < prepared; index++)); do
+      name="${names[$index]}"
+      apk="$OUT/apks/$name"
+      if [[ "$committed" == 1 ]]; then
+        [[ ! -f "$backup/$name" ]] || unlink "$backup/$name"
+      elif [[ ! -L "$OUT/apks" && ( ! -d "$apk" || -L "$apk" ) ]]; then
+        [[ ! -e "$apk" && ! -L "$apk" ]] || unlink "$apk"
+        if [[ -f "$backup/$name" ]]; then
+          mv "$backup/$name" "$apk"
+        fi
+      fi
+    done
+    [[ ! -f "$backup/receipt" ]] || unlink "$backup/receipt"
+    rmdir "$backup" || echo "APK recovery files remain at $backup." >&2
+    exit "$rc"
+  }
+  trap cleanup_apk_build EXIT
+
+  args="$(gn format --stdin <<< "$args")"
+  if [[ -f "$OUT/build.ninja" ]] &&
+      ! aegis_android_gn_args_match <(printf '%s\n' "$args") "$OUT/args.gn"; then
+    if [[ "$profile" != default ]]; then
+      echo "已有内部 Android 构建参数与当前配置不同；请先核对并重新生成，禁止沿用旧构建图。" >&2
+    else
+      echo "已有 Android 构建参数与当前配置不同；请先核对并重新生成，禁止沿用旧构建图。" >&2
+    fi
+    exit 1
+  fi
+  gn gen "$OUT" --args="$args"
+  aegis_android_verify_gn_args "$OUT" "$profile"
+
+  local inputs name apk
+  inputs="$(android_apk_inputs)"
+  # A restored APK may be newer than its graph. Build every required APK again.
+  for name in "${names[@]}"; do
+    apk="$OUT/apks/$name"
+    if [[ -L "$OUT/apks" || -L "$apk" || ( -e "$apk" && ! -f "$apk" ) ]]; then
+      echo "Android APK output must use real paths inside $OUT." >&2
+      exit 1
+    fi
+    if [[ -f "$apk" ]]; then
+      mv "$apk" "$backup/$name"
+    fi
+    prepared=$((prepared + 1))
+  done
+
+  echo "Building Android $profile APKs at $OUT…"
+  autoninja -C "$OUT" "${targets[@]}"
+  for name in "${names[@]}"; do
+    apk="$OUT/apks/$name"
+    if [[ -L "$OUT/apks" || ! -f "$apk" || -L "$apk" ]]; then
+      echo "Missing real APK from the Android $profile build: $apk" >&2
+      exit 1
+    fi
+  done
+  python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android
+  if [[ "$(android_apk_inputs)" != "$inputs" ]]; then
+    echo "Android APK build inputs changed during compilation." >&2
+    exit 1
+  fi
+  if [[ "$profile" == default ]]; then
+    python3 -B - "$OUT/apks/ChromePublic.apk" "$inputs" > "$backup/receipt" <<'PYRECEIPT'
+import hashlib
+import json
+import sys
+
+apk, inputs = sys.argv[1:]
+with open(apk, 'rb') as stream:
+    apk_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+receipt = json.loads(inputs)
+receipt.update(schemaVersion=1, profile='default', apkSha256=apk_digest)
+print(json.dumps(receipt, sort_keys=True))
+PYRECEIPT
+    if [[ -d "$OUT/.aegis-default-apk.json" ]]; then
+      echo "Android default APK receipt path must be a file." >&2
+      exit 1
+    fi
+    mv -f "$backup/receipt" "$OUT/.aegis-default-apk.json"
+  fi
+  committed=1
+  for name in "${names[@]}"; do
+    echo "APK: $OUT/apks/$name"
+  done
+)
+
 if [[ -n "$internal_profile" ]]; then
-  # 内部 DEV / Alpha 构建使用独立输出目录，不进入 package:android 产物路径。
   OUT="$SRC/out/$(aegis_android_internal_out_name "$internal_profile")"
   if [[ -n "${OUT_DIR:-}" || -L "$SRC/out" || -L "$OUT" ]]; then
     echo "内部 Access Options 构建只使用固定的实际输出目录：$OUT" >&2
     exit 1
   fi
   internal_args="$(aegis_android_gn_args "$ARGS_FILE" "internal-$internal_profile" "$host_arch")"
-  ensure_depot_tools_on_path
-  cd "$SRC"
-  internal_args="$(gn format --stdin <<< "$internal_args")"
-  if [[ -f "$OUT/build.ninja" ]] &&
-      ! aegis_android_gn_args_match <(printf '%s\n' "$internal_args") "$OUT/args.gn"; then
-    echo "已有内部 Android 构建参数与当前配置不同；请先核对并重新生成，禁止沿用旧构建图。" >&2
-    exit 1
-  fi
-  echo "Generating $OUT with internal $internal_profile Access Options…"
-  gn gen "$OUT" --args="$internal_args"
-  aegis_android_verify_gn_args "$OUT" "internal-$internal_profile"
-  autoninja -C "$OUT" chrome_public_apk aegis_access_options_test_apk
-  echo "Internal APK: $OUT/apks/ChromePublic.apk"
-  echo "Instrumentation APK: $OUT/apks/AegisAccessOptionsTest.apk"
+  build_profile_apks "internal-$internal_profile" "$internal_args"
   exit 0
 fi
 if [[ "$OUT" != "$SRC/out/AegisAndroid" || -L "$SRC/out" || -L "$OUT" ]]; then
   echo "Android 只使用固定的实际输出目录：$SRC/out/AegisAndroid" >&2
   exit 1
 fi
-ensure_depot_tools_on_path
-cd "$SRC"
-# GN formats args.gn as it writes it. Use that same form for the graph and cache check.
-default_args="$(gn format --stdin <<< "$default_args")"
-if [[ -f "$OUT/build.ninja" ]] &&
-    ! aegis_android_gn_args_match <(printf '%s\n' "$default_args") "$OUT/args.gn"; then
-  echo "已有 Android 构建参数与当前配置不同；请先核对并重新生成，禁止沿用旧构建图。" >&2
-  exit 1
-fi
-# Re-evaluate imports and their environment before the effective profile check.
-# Equivalent args.gn text alone cannot identify the configuration in build.ninja.
-echo "Generating $OUT with aegis-android.gn…"
-gn gen "$OUT" --args="$default_args"
-aegis_android_verify_gn_args "$OUT" default
-
-apk="$OUT/apks/ChromePublic.apk"
-if [[ -L "$OUT/apks" || -L "$apk" || ( -e "$apk" && ! -f "$apk" ) ]]; then
-  echo "Android APK output must use real paths inside $OUT." >&2
-  exit 1
-fi
-# Ninja may otherwise reuse an APK restored independently of its build graph.
-# Set the old output aside so a successful build must produce the APK again.
-previous_apk_dir=""
-restore_previous_apk() {
-  if [[ -n "$previous_apk_dir" && ! -e "$apk" && ! -L "$apk" ]]; then
-    mv "$previous_apk_dir/ChromePublic.apk" "$apk"
-    rmdir "$previous_apk_dir"
-  fi
-}
-if [[ -f "$apk" ]]; then
-  previous_apk_dir="$(mktemp -d "$OUT/.aegis-previous-apk.XXXXXX")"
-  mv "$apk" "$previous_apk_dir/"
-  trap restore_previous_apk EXIT
-fi
-echo "Building chrome_public_apk at $OUT…"
-autoninja -C "$OUT" chrome_public_apk
-python3 -B - "$REPO_ROOT" "$SRC" "$OUT" "$apk" <<'PY'
-import hashlib
-import json
-from pathlib import Path
-import subprocess
-import sys
-import tempfile
-
-product, chromium, out, apk = map(Path, sys.argv[1:])
-if (out / 'apks').is_symlink() or apk.is_symlink() or not apk.is_file():
-    sys.exit(f"Missing real APK from the default Android build: {apk}")
-
-def digest(path):
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
-
-def head(checkout):
-    return subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'],
-                                   text=True).strip()
-
-receipt = {
-    'schemaVersion': 1,
-    'profile': 'default',
-    'productSha': head(product),
-    'chromiumSha': head(chromium),
-    'v8Sha': head(chromium / 'v8'),
-    'gnArgsSha256': digest(out / 'args.gn'),
-    'apkSha256': digest(apk),
-}
-with tempfile.NamedTemporaryFile(mode='w', dir=out, prefix='.aegis-default-apk.', delete=False) as temporary:
-    temporary_path = Path(temporary.name)
-    json.dump(receipt, temporary, sort_keys=True)
-    temporary.write('\n')
-try:
-    temporary_path.replace(out / '.aegis-default-apk.json')
-finally:
-    temporary_path.unlink(missing_ok=True)
-PY
-trap - EXIT
-if [[ -n "$previous_apk_dir" ]]; then
-  unlink "$previous_apk_dir/ChromePublic.apk"
-  rmdir "$previous_apk_dir"
-fi
-echo "APK: $apk"
-ls -lh "$apk"
+build_profile_apks default "$default_args"

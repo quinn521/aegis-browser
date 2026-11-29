@@ -546,7 +546,12 @@ class DeliveryCommandMatrix(unittest.TestCase):
                       'case "$1" in\n'
                       '  format) test "$2" = --stdin && cat ;;\n'
                       '  gen) printf "%s\n" "${3#--args=}" > "$TEST_GN_ARGS" ;;\n'
-                      '  args) printf "%s\n" "$TEST_GN_EFFECTIVE_ARGS" ;;\n'
+                      '  args)\n'
+                      '    cpu=arm64\n'
+                      '    if [[ "$TEST_HOST_ARCH" == x86_64 ]] || grep -Fxq \'host_cpu = "x64"\' "$TEST_GN_ARGS"; then\n'
+                      '      cpu=x64\n'
+                      '    fi\n'
+                      '    printf "%s\n" "$TEST_GN_EFFECTIVE_ARGS" | sed "s/FIXTURE_HOST_CPU/$cpu/g" ;;\n'
                       '  *) exit 2 ;;\n'
                       'esac\n',
                 'autoninja': '#!/bin/bash\nexit 0\n',
@@ -560,13 +565,13 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 {'name': 'aegis_android_access_product_channel', 'default': {'value': '"unknown"'}},
                 {'name': 'android_channel', 'default': {'value': '"default"'}},
                 {'name': 'chrome_public_manifest_package', 'default': {'value': '"com.gcsa.aegis"'}},
-                {'name': 'host_cpu', 'default': {'value': '"x64"'}},
+                {'name': 'host_cpu', 'default': {'value': '"FIXTURE_HOST_CPU"'}},
             ])
             for run_id, arch, experimental, allowed, expected in (
                     ('41', 'aarch64', 'true', '', True),
                     ('42', 'arm64', 'true', '', True),
                     ('43', 'x86_64', 'true', '', False),
-                    ('44', 'aarch64', '', '1', False)):
+                    ('44', 'aarch64', '', '1', True)):
                 with self.subTest(arch=arch, experimental=experimental):
                     captured = root / f'gn-{run_id}.txt'
                     env = {**os.environ, 'CHROMIUM_ROOT': str(chromium), 'DEPOT_TOOLS_DIR': str(depot),
