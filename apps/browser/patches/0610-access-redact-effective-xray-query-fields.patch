@@ -1,4 +1,4 @@
-From 30804ab29cdb7e393be188ef1240269039dab7d0 Mon Sep 17 00:00:00 2001
+From 42683b132af636c050a074c7fa2c9131313f14b9 Mon Sep 17 00:00:00 2001
 From: Aegis verification <aegis@gcsa.local>
 Date: Sun, 29 Nov 2026 16:47:40 +0800
 Subject: [PATCH] fix(access): redact effective Xray query fields in core
