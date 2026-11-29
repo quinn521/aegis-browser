@@ -168,7 +168,69 @@ echo "Generating $OUT with aegis-android.gn…"
 gn gen "$OUT" --args="$default_args"
 aegis_android_verify_gn_args "$OUT" default
 
+apk="$OUT/apks/ChromePublic.apk"
+if [[ -L "$OUT/apks" || -L "$apk" || ( -e "$apk" && ! -f "$apk" ) ]]; then
+  echo "Android APK output must use real paths inside $OUT." >&2
+  exit 1
+fi
+# Ninja may otherwise reuse an APK restored independently of its build graph.
+# Set the old output aside so a successful build must produce the APK again.
+previous_apk_dir=""
+restore_previous_apk() {
+  if [[ -n "$previous_apk_dir" && ! -e "$apk" && ! -L "$apk" ]]; then
+    mv "$previous_apk_dir/ChromePublic.apk" "$apk"
+    rmdir "$previous_apk_dir"
+  fi
+}
+if [[ -f "$apk" ]]; then
+  previous_apk_dir="$(mktemp -d "$OUT/.aegis-previous-apk.XXXXXX")"
+  mv "$apk" "$previous_apk_dir/"
+  trap restore_previous_apk EXIT
+fi
 echo "Building chrome_public_apk at $OUT…"
 autoninja -C "$OUT" chrome_public_apk
-echo "APK: $OUT/apks/ChromePublic.apk"
-ls -lh "$OUT/apks/ChromePublic.apk"
+python3 -B - "$REPO_ROOT" "$SRC" "$OUT" "$apk" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+product, chromium, out, apk = map(Path, sys.argv[1:])
+if (out / 'apks').is_symlink() or apk.is_symlink() or not apk.is_file():
+    sys.exit(f"Missing real APK from the default Android build: {apk}")
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+def head(checkout):
+    return subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'],
+                                   text=True).strip()
+
+receipt = {
+    'schemaVersion': 1,
+    'profile': 'default',
+    'productSha': head(product),
+    'chromiumSha': head(chromium),
+    'v8Sha': head(chromium / 'v8'),
+    'gnArgsSha256': digest(out / 'args.gn'),
+    'apkSha256': digest(apk),
+}
+with tempfile.NamedTemporaryFile(mode='w', dir=out, prefix='.aegis-default-apk.', delete=False) as temporary:
+    temporary_path = Path(temporary.name)
+    json.dump(receipt, temporary, sort_keys=True)
+    temporary.write('\n')
+try:
+    temporary_path.replace(out / '.aegis-default-apk.json')
+finally:
+    temporary_path.unlink(missing_ok=True)
+PY
+trap - EXIT
+if [[ -n "$previous_apk_dir" ]]; then
+  unlink "$previous_apk_dir/ChromePublic.apk"
+  rmdir "$previous_apk_dir"
+fi
+echo "APK: $apk"
+ls -lh "$apk"

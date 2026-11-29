@@ -60,7 +60,7 @@ sha256sum "$out/AegisAndroid/apks/ChromePublic.apk" \
 
 普通 APK 和 App Bundle 关闭 Access Options。内部 Alpha 配置同时构建产品 APK 和专用测试 APK。内部 DEV 使用 `bash apps/browser/scripts/build-android.sh --internal-access-options debug`。
 
-默认产品用 `pnpm --filter @gcsa-aegis/browser package:android` 生成侧载包 `apps/browser/dist/GCSA-aegis.apk`，启动器名称为 `GCSA-aegis`。内部配置使用 `out/AegisAndroidInternalAlpha` 或 `out/AegisAndroidInternalDebug`。
+默认产品用 `pnpm --filter @gcsa-aegis/browser package:android` 生成侧载包 `apps/browser/dist/GCSA-aegis.apk`，启动器名称为 `GCSA-aegis`。打包会核对 `out/AegisAndroid` 中默认构建完成后写入的 APK 摘要。回执缺失或 APK 被替换时，重跑默认构建。内部配置使用 `out/AegisAndroidInternalAlpha` 或 `out/AegisAndroidInternalDebug`。
 
 在专用设备上运行生成的 Chromium launcher。它会安装 `AegisAccessOptionsTest.apk` 和 `ChromiumNetTestSupport.apk`，并推送测试数据。专用测试 APK 会替换已安装的 `com.gcsa.aegis`。
 

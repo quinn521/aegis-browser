@@ -249,7 +249,12 @@ set -eu
 test "$1" = -C
 test "$3" = chrome_public_apk
 mkdir -p "$2/apks"
-printf 'build-to-package APK\n' > "$2/apks/ChromePublic.apk"
+if [ "$#" -eq 4 ]; then
+  printf 'internal Alpha APK\n' > "$2/apks/ChromePublic.apk"
+else
+  test ! -e "$2/apks/ChromePublic.apk"
+  printf 'default APK\n' > "$2/apks/ChromePublic.apk"
+fi
 EOF
   chmod +x "$tools/"*
   local llvm="$src/third_party/llvm-build/Release+Asserts/bin"
@@ -274,8 +279,15 @@ assert.equal(identity.source.chromiumBase, process.argv[3]);
 assert.equal(identity.source.chromiumVersion, '158.0.8127.92');
 assert.equal(identity.source.patches.method, 'exact-tree-replay');
 assert.equal(identity.build.expectedGnArgsMatch, true);
+assert.equal(identity.build.androidProducer.profile, 'default');
+assert.equal(identity.build.androidProducer.apkSha256, identity.artifacts[0].sha256);
 NODE
   bash "$browser/scripts/build-android.sh" --internal-access-options alpha >/dev/null
+  cp "$src/out/AegisAndroidInternalAlpha/apks/ChromePublic.apk" "$src/out/AegisAndroid/apks/ChromePublic.apk"
+  expect_failure "标准目录中缓存的内部 APK 被接受" "receipt does not match the staged APK" \
+    env DIST_DIR="$fixture/swapped-apk-dist" bash "$browser/scripts/package-android.sh"
+  [[ ! -e "$fixture/swapped-apk-dist" ]] || fail "缓存 APK 负例生成了侧载包"
+
   cp "$src/out/AegisAndroidInternalAlpha/args.gn" "$src/out/AegisAndroid/args.gn"
   expect_failure "标准目录中的内部 GN 配置被接受" "does not semantically match" \
     env DIST_DIR="$fixture/internal-args-dist" bash "$browser/scripts/package-android.sh"

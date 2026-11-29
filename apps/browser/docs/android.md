@@ -66,7 +66,7 @@ sha256sum "$out/AegisAndroid/apks/ChromePublic.apk" \
 
 Ordinary APK and App Bundle builds keep Access Options disabled. The internal Alpha profile builds both its product APK and its instrumentation APK. For internal DEV use `bash apps/browser/scripts/build-android.sh --internal-access-options debug`.
 
-For sideloading the default product, `pnpm --filter @gcsa-aegis/browser package:android` writes `apps/browser/dist/GCSA-aegis.apk` (launcher `GCSA-aegis`). The internal profiles use `out/AegisAndroidInternalAlpha` or `out/AegisAndroidInternalDebug`.
+For sideloading the default product, `pnpm --filter @gcsa-aegis/browser package:android` writes `apps/browser/dist/GCSA-aegis.apk` (launcher `GCSA-aegis`). Packaging uses the APK digest recorded by a successful default build in `out/AegisAndroid`. Rerun the default build if the receipt is missing or the APK was replaced. The internal profiles use `out/AegisAndroidInternalAlpha` or `out/AegisAndroidInternalDebug`.
 
 Run the generated Chromium launcher on a dedicated device. It installs `AegisAccessOptionsTest.apk` and `ChromiumNetTestSupport.apk` and stages the test data. The test APK replaces the installed `com.gcsa.aegis` package.
 

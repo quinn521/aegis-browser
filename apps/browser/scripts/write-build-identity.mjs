@@ -1092,6 +1092,21 @@ function snapshotArtifacts(args) {
   const artifactRoot = args.artifactRoot ?? args.outDir;
   const artifacts = args.artifacts.map((path) => artifactEvidence(artifactRoot, path));
   ensureUniqueArtifacts(artifacts);
+  let androidProducer = null;
+  if (snapshot.build.target === 'chrome_public_apk') {
+    const path = join(realpathSync(args.outDir), '.aegis-default-apk.json');
+    assert(existsSync(path) && lstatSync(path).isFile(),
+      'missing default Android build receipt; run build:android before packaging');
+    const receipt = JSON.parse(readFileSync(path, 'utf8'));
+    assert(receipt.schemaVersion === 1 && receipt.profile === 'default' &&
+      receipt.productSha === snapshot.source.root.sha &&
+      receipt.chromiumSha === snapshot.source.chromium.sha &&
+      receipt.v8Sha === snapshot.source.v8.checkout.sha &&
+      receipt.gnArgsSha256 === snapshot.graph.gnArgsSha256 &&
+      artifacts.every((artifact) => artifact.kind === 'file' && artifact.sha256 === receipt.apkSha256),
+    'default Android build receipt does not match the staged APK or its source');
+    androidProducer = receipt;
+  }
   let parentBuild = null;
   if (args.parentManifest) {
     const parent = readDocument(args.parentManifest, args.parentManifestSha256);
@@ -1120,7 +1135,7 @@ function snapshotArtifacts(args) {
       releaseBoundary,
       qualification: 'diagnostic-only',
       source: snapshot.source,
-      build: {...snapshot.build, ...snapshot.graph},
+      build: {...snapshot.build, ...snapshot.graph, ...(androidProducer ? {androidProducer} : {})},
       artifactRoot: basename(realpathSync(artifactRoot)),
       parentBuild,
       artifacts,
