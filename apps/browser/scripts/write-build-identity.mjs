@@ -398,11 +398,25 @@ function normalizedGnArgs(gnPath, value) {
   return runWithInput(gnPath, ['format', '--stdin'], repoRoot, value);
 }
 
-function expectedGnArgs(gnPath, argsPath, identityTarget, hostArch) {
-  const args = identityTarget === 'android'
-    ? run('bash', [join(scriptDir, 'android-build-profile.sh'), '--default-args', argsPath, hostArch], repoRoot) + '\n'
-    : readFileSync(argsPath, 'utf8');
-  return normalizedGnArgs(gnPath, args);
+function expectedGnArgs(gnPath, argsPath, identityTarget, outDir) {
+  if (identityTarget !== 'android') {
+    return normalizedGnArgs(gnPath, readFileSync(argsPath, 'utf8'));
+  }
+  const argsPathInGraph = join(outDir, 'args.gn');
+  assert(existsSync(argsPathInGraph), `missing GN args: ${argsPathInGraph}`);
+  const generated = normalizedGnArgs(gnPath, readFileSync(argsPathInGraph, 'utf8'));
+  // The producing shell can be native x64 or ARM64 with the x64 override.
+  // Compare against both controlled templates and require effective x64 below.
+  for (const hostArch of ['x86_64', 'arm64']) {
+    const args = run('bash', [
+      join(scriptDir, 'android-build-profile.sh'), '--default-args', argsPath, hostArch,
+    ], repoRoot);
+    const expected = normalizedGnArgs(gnPath, args + '\n');
+    if (expected === generated) {
+      return expected;
+    }
+  }
+  fail('generated args.gn does not semantically match the selected target template');
 }
 
 function verifyGnArgs(gnPath, args, expectedSha256) {
@@ -440,10 +454,7 @@ function collectSourceSnapshot(outDir) {
   assert(/^[0-9a-f]{40}$/u.test(v8Base), 'pinned Chromium commit has no V8 gitlink');
   const gnPath = gnToolPath(chromiumSrc, identityTarget);
   const releaseArgsPath = join(browserRoot, 'args', android ? 'aegis-android.gn' : 'aegis-release.gn');
-  const hostArch = android && run('uname', ['-s'], repoRoot) === 'Linux'
-    ? run('uname', ['-m'], repoRoot)
-    : '';
-  const canonicalArgs = expectedGnArgs(gnPath, releaseArgsPath, identityTarget, hostArch);
+  const canonicalArgs = expectedGnArgs(gnPath, releaseArgsPath, identityTarget, resolvedOutDir);
   const androidVerification = android
     ? JSON.parse(run('python3', ['-B', join(scriptDir, 'verify-build-source.py'), '--platform', 'android',
       '--source', chromiumSrc], repoRoot))

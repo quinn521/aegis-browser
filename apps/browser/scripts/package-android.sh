@@ -35,6 +35,10 @@ case "$OUT" in
     exit 1
     ;;
 esac
+if [[ "$OUT" != "$SRC/out/AegisAndroid" || -L "$SRC/out" ]]; then
+  echo "Default Android packaging requires the canonical out/AegisAndroid directory." >&2
+  exit 1
+fi
 
 APK_DIR="$OUT/apks"
 APK_SRC="$APK_DIR/ChromePublic.apk"

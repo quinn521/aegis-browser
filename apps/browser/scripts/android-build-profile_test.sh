@@ -220,9 +220,12 @@ check_default_build_rejects_enabled_args
           enabled=true product='\"alpha\"'
         elif grep -Fxq 'aegis_android_internal_access_options = true' "$2/args.gn"; then
           enabled=true product='\"alpha\"' channel='\"canary\"'
-          if grep -Fxq 'chrome_public_manifest_package += ".internal"' "$2/args.gn"; then
-            package='\"com.gcsa.aegis.internal\"'
-          fi
+        fi
+        if grep -Fxq 'chrome_public_manifest_package += ".internal"' "$2/args.gn"; then
+          package='\"com.gcsa.aegis.internal\"'
+        fi
+        if [[ "${GN_PROFILE_WRONG_CHANNEL:-}" == 1 ]]; then
+          channel='\"dev\"'
         fi
         if [[ "${GN_PROFILE_DIAGNOSTICS:-}" == 1 && "${6:-}" != -q ]]; then
           printf '%s\n' 'aegis_android_internal_access_options = false' \
@@ -243,6 +246,8 @@ check_default_build_rejects_enabled_args
         gn_fixture_arg android_channel "$channel"
         printf ','
         gn_fixture_arg chrome_public_manifest_package "$package"
+        printf ','
+        gn_fixture_arg host_cpu '\"x64\"'
         printf ']\n'
         ;;
       *) return 1 ;;
@@ -296,8 +301,13 @@ check_default_build_rejects_enabled_args
 
   { cat "$ARGS_FILE"; echo 'chrome_public_manifest_package += ".internal"'; } > "$fixture/args/aegis-android.gn"
   package_error='生效 GN 参数必须包含：chrome_public_manifest_package = "com.gcsa.aegis"'
+  rm -f "$fixture_out/build.ninja"
+  check_build_rejects_args "$package_error"
   check_build_rejects_args "$package_error" --internal-access-options alpha
   check_build_rejects_args "$package_error" --internal-access-options alpha
+  cp "$ARGS_FILE" "$fixture/args/aegis-android.gn"
+  rm -f "$fixture_out/build.ninja"
+  GN_PROFILE_WRONG_CHANNEL=1 check_build_rejects_args '生效 GN 参数必须包含：android_channel = "default"'
 
   { cat "$ARGS_FILE"; printf '%s\n' 'android_override_version_name += " test version"'; } \
     > "$fixture/args/aegis-android.gn"

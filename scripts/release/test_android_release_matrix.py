@@ -558,6 +558,9 @@ class DeliveryCommandMatrix(unittest.TestCase):
             effective_args = json.dumps([
                 {'name': 'aegis_android_internal_access_options', 'default': {'value': 'false'}},
                 {'name': 'aegis_android_access_product_channel', 'default': {'value': '"unknown"'}},
+                {'name': 'android_channel', 'default': {'value': '"default"'}},
+                {'name': 'chrome_public_manifest_package', 'default': {'value': '"com.gcsa.aegis"'}},
+                {'name': 'host_cpu', 'default': {'value': '"x64"'}},
             ])
             for run_id, arch, experimental, allowed, expected in (
                     ('41', 'aarch64', 'true', '', True),

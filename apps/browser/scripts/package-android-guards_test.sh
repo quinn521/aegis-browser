@@ -205,7 +205,7 @@ check_arm64_build_and_package() (
   cat > "$tools/uname" <<'EOF'
 #!/bin/sh
 case "$1" in
-  -m) echo aarch64 ;;
+  -m) echo "${TEST_HOST_ARCH:-aarch64}" ;;
   -s) echo Linux ;;
   *) exit 2 ;;
 esac
@@ -227,12 +227,16 @@ case "$1" in
 [{"name":"aegis_android_internal_access_options","default":{"value":"true"}},
  {"name":"aegis_android_access_product_channel","default":{"value":"\"alpha\""}},
  {"name":"android_channel","default":{"value":"\"canary\""}},
- {"name":"chrome_public_manifest_package","default":{"value":"\"com.gcsa.aegis\""}}]
+ {"name":"chrome_public_manifest_package","default":{"value":"\"com.gcsa.aegis\""}},
+ {"name":"host_cpu","default":{"value":"\"x64\""}}]
 JSON
     else
       cat <<'JSON'
 [{"name":"aegis_android_internal_access_options","default":{"value":"false"}},
- {"name":"aegis_android_access_product_channel","default":{"value":"\"unknown\""}}]
+ {"name":"aegis_android_access_product_channel","default":{"value":"\"unknown\""}},
+ {"name":"android_channel","default":{"value":"\"default\""}},
+ {"name":"chrome_public_manifest_package","default":{"value":"\"com.gcsa.aegis\""}},
+ {"name":"host_cpu","default":{"value":"\"x64\""}}]
 JSON
     fi
     ;;
@@ -261,7 +265,7 @@ EOF
   export PATH="$tools:$PATH" AEGIS_ANDROID_ALLOW_ARM64_HOST=1 AEGIS_ANDROID_MIN_FREE_GB=0
   bash "$browser/scripts/build-android.sh" >/dev/null
   grep -Fxq 'host_cpu = "x64"' "$src/out/AegisAndroid/args.gn"
-  DIST_DIR="$fixture/dist" bash "$browser/scripts/package-android.sh" >/dev/null
+  TEST_HOST_ARCH=x86_64 DIST_DIR="$fixture/dist" bash "$browser/scripts/package-android.sh" >/dev/null
   cmp "$src/out/AegisAndroid/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
   node - "$fixture/dist/"*.build-identity.json "$chromium_base" <<'NODE'
 const assert = require('node:assert/strict');
@@ -272,10 +276,28 @@ assert.equal(identity.source.patches.method, 'exact-tree-replay');
 assert.equal(identity.build.expectedGnArgsMatch, true);
 NODE
   bash "$browser/scripts/build-android.sh" --internal-access-options alpha >/dev/null
-  expect_failure "内部 APK 被接受为默认侧载包" "does not semantically match" \
+  cp "$src/out/AegisAndroidInternalAlpha/args.gn" "$src/out/AegisAndroid/args.gn"
+  expect_failure "标准目录中的内部 GN 配置被接受" "does not semantically match" \
+    env DIST_DIR="$fixture/internal-args-dist" bash "$browser/scripts/package-android.sh"
+  [[ ! -e "$fixture/internal-args-dist" ]] || fail "内部 GN 配置负例生成了侧载包"
+
+  # Regenerate the internal graph as default while leaving its old APK intact.
+  local aegis_default_args
+  aegis_default_args="$(bash "$browser/scripts/android-build-profile.sh" \
+    --default-args "$browser/args/aegis-android.gn" aarch64)"
+  gn gen "$src/out/AegisAndroidInternalAlpha" --args="$aegis_default_args"
+  expect_failure "内部目录中的旧 APK 被接受为默认侧载包" "requires the canonical out/AegisAndroid" \
     env OUT_DIR="$src/out/AegisAndroidInternalAlpha" DIST_DIR="$fixture/internal-dist" \
     bash "$browser/scripts/package-android.sh"
-  [[ ! -e "$fixture/internal-dist" ]] || fail "内部配置负例生成了侧载包"
+  [[ ! -e "$fixture/internal-dist" ]] || fail "内部目录负例生成了侧载包"
+
+  rm "$src/out/AegisAndroid/build.ninja"
+  TEST_HOST_ARCH=x86_64 bash "$browser/scripts/build-android.sh" >/dev/null
+  if grep -Fq 'host_cpu =' "$src/out/AegisAndroid/args.gn"; then
+    fail "原生 x64 构建写入了模拟宿主参数"
+  fi
+  DIST_DIR="$fixture/native-dist" bash "$browser/scripts/package-android.sh" >/dev/null
+  cmp "$src/out/AegisAndroid/apks/ChromePublic.apk" "$fixture/native-dist/GCSA-aegis.apk"
 )
 
 check_arm64_build_and_package

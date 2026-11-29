@@ -114,7 +114,7 @@ aegis_android_verify_gn_args() {
   local effective_args enabled product channel
   local -a expected_args
   case "$profile" in
-    default) enabled=false product=unknown ;;
+    default) enabled=false product=unknown channel=default ;;
     internal-alpha) enabled=true product=alpha channel=canary ;;
     internal-debug) enabled=true product=debug channel=dev ;;
     *) return 1 ;;
@@ -122,13 +122,10 @@ aegis_android_verify_gn_args() {
   expected_args=(
     "aegis_android_internal_access_options = $enabled"
     "aegis_android_access_product_channel = \"$product\""
+    "android_channel = \"$channel\""
+    'chrome_public_manifest_package = "com.gcsa.aegis"'
+    'host_cpu = "x64"'
   )
-  if [[ "$enabled" == true ]]; then
-    expected_args+=(
-      "android_channel = \"$channel\""
-      'chrome_public_manifest_package = "com.gcsa.aegis"'
-    )
-  fi
   # GN print() diagnostics share stdout with the listing unless GN is quiet.
   if ! effective_args="$("$gn_bin" args "$out_dir" --list --short --json -q)"; then
     echo "无法读取 Android $profile 构建的生效 GN 参数。" >&2
