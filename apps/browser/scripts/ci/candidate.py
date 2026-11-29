@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """专用构建机的三平台候选流程；失败保留源码、产物及日志。"""
 import argparse
+from contextlib import contextmanager, nullcontext
 import datetime as dt
 import hashlib
 import importlib.util
@@ -47,6 +48,32 @@ def sha256(path):
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+@contextmanager
+def fresh_android_candidate_apk(out):
+    apk = out / 'apks/ChromePublic.apk'
+    if apk.parent.is_symlink() or apk.is_symlink() or (apk.exists() and not apk.is_file()):
+        raise ValueError(f'Android APK output must use real paths inside {out}')
+    backup = None
+    if apk.is_file():
+        backup = Path(tempfile.mkdtemp(prefix='.aegis-candidate-apk-', dir=out)) / apk.name
+        apk.rename(backup)
+    try:
+        yield
+        if apk.parent.is_symlink() or apk.is_symlink() or not apk.is_file():
+            raise ValueError(f'Android candidate build did not produce a new APK: {apk}')
+    except BaseException:
+        if not apk.parent.is_symlink() and (not apk.is_dir() or apk.is_symlink()):
+            apk.unlink(missing_ok=True)
+            if backup:
+                backup.rename(apk)
+                backup.parent.rmdir()
+        raise
+    else:
+        if backup:
+            backup.unlink()
+            backup.parent.rmdir()
 
 
 def system_tool(name):
@@ -318,7 +345,9 @@ def build(name, evidence):
                 if name == 'android':
                     run(['bash', profile_script, '--verify', out, 'default', gn],
                         src, evidence / 'gn-profile.log', src, minimum)
-                run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src, evidence / 'build.log', src, minimum)
+                with fresh_android_candidate_apk(out) if name == 'android' else nullcontext():
+                    run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets],
+                        src, evidence / 'build.log', src, minimum)
                 result['build'] = 'passed'
                 if name != 'android':
                     for target in targets[1:3]:

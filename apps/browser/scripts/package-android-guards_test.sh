@@ -301,6 +301,17 @@ NODE
   local default_out="$src/out/AegisAndroid"
   cp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
   cp "$default_out/args.gn" "$fixture/default-args.gn"
+  mkdir "$CHROMIUM_ROOT/.aegis-ci-lock"
+  expect_failure "候选 CI 持锁时仍进入本地构建" "Another Chromium build holds" \
+    bash "$browser/scripts/build-android.sh"
+  rmdir "$CHROMIUM_ROOT/.aegis-ci-lock"
+  printf '\n# uncommitted driver change\n' >> "$browser/scripts/build-android.sh"
+  expect_failure "未提交的构建脚本仍生成回执" "require a clean product checkout" \
+    bash "$browser/scripts/build-android.sh"
+  git -C "$fixture/product" restore -- apps/browser/scripts/build-android.sh
+  cmp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
+  cmp "$default_out/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
+
   expect_failure "输入在构建中变化仍发布 APK" "build inputs changed during compilation" \
     env TEST_DEFAULT_APK=unexpected TEST_CHANGED_INPUTS=1 bash "$browser/scripts/build-android.sh"
   cmp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"

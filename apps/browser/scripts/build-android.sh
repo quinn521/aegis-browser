@@ -82,6 +82,14 @@ if ! grep -q "android" "$CHROMIUM_ROOT/.gclient" 2>/dev/null; then
   exit 1
 fi
 
+# The dedicated candidate job uses this same source-level lock.
+shared_lock="$(cd "$SRC/.." && pwd -P)/.aegis-ci-lock"
+if ! mkdir "$shared_lock"; then
+  echo "Another Chromium build holds $shared_lock." >&2
+  exit 1
+fi
+trap 'rmdir "$shared_lock"' EXIT
+
 # 旧实现会先覆盖 overlay，再直接复用旧 build.ninja，可能把 151 缓存
 # 和 153 产品输入混在一起。构建只接受已完成迁移且可重放的干净源码。
 python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android
@@ -130,6 +138,10 @@ import subprocess
 import sys
 
 product, chromium, gn_args = map(Path, sys.argv[1:])
+
+if subprocess.check_output(['git', '-C', str(product), 'status', '--porcelain',
+                            '--untracked-files=all', '--ignore-submodules=none'], text=True):
+    sys.exit('Android APK builds require a clean product checkout.')
 
 def head(checkout):
     return subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'],

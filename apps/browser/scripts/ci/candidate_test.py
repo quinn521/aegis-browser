@@ -287,6 +287,22 @@ class CandidateTests(unittest.TestCase):
             self.assertFalse(result['releaseReady'])
             self.assertEqual(result['runtimeAcceptance'], 'pending')
 
+    def test_android_candidate_requires_ninja_to_replace_cached_apk(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            apk = output / 'apks/ChromePublic.apk'
+            apk.parent.mkdir()
+            apk.write_bytes(b'cached internal apk')
+            with self.assertRaisesRegex(ValueError, 'did not produce a new APK'):
+                with ci.fresh_android_candidate_apk(output):
+                    self.assertFalse(apk.exists())
+            self.assertEqual(apk.read_bytes(), b'cached internal apk')
+            with ci.fresh_android_candidate_apk(output):
+                self.assertFalse(apk.exists())
+                apk.write_bytes(b'fresh default apk')
+            self.assertEqual(apk.read_bytes(), b'fresh default apk')
+            self.assertEqual(list(output.iterdir()), [apk.parent])
+
     @unittest.skipIf(ci.os.name == 'nt', 'Android 候选使用 Linux 工具')
     def test_android_candidate_rejects_unsupported_profiles_before_ninja(self):
         cases = (
