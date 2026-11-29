@@ -24,7 +24,7 @@ fi
 host_arch="$(uname -m)"
 product_sha="$(git -C "$REPO_ROOT" rev-parse --verify HEAD 2>/dev/null || true)"
 if [[ -z "$internal_profile" ]]; then
-  default_args="$(aegis_android_gn_args "$ARGS_FILE" default "$host_arch")"
+  aegis_android_gn_args "$ARGS_FILE" default "$host_arch" >/dev/null
 fi
 
 need_gb="${AEGIS_ANDROID_MIN_FREE_GB:-80}"
@@ -120,6 +120,14 @@ trap 'exit 143' TERM
 # 和 153 产品输入混在一起。构建只接受已完成迁移且可重放的干净源码。
 verified_source="$(python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android)"
 printf '%s\n' "$verified_source"
+if [[ -z "$product_sha" ]]; then
+  echo 'Android builds require a committed product checkout.' >&2
+  exit 1
+fi
+committed_args="$(git -C "$REPO_ROOT" show "${product_sha}:apps/browser/args/aegis-android.gn")"
+if [[ -z "$internal_profile" ]]; then
+  default_args="$(aegis_android_gn_args <(printf '%s\n' "$committed_args") default "$host_arch")"
+fi
 verify_android_source_unchanged() {
   local current
   current="$(python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android)"
@@ -289,7 +297,7 @@ if [[ -n "$internal_profile" ]]; then
     echo "内部 Access Options 构建只使用固定的实际输出目录：$OUT" >&2
     exit 1
   fi
-  internal_args="$(aegis_android_gn_args "$ARGS_FILE" "internal-$internal_profile" "$host_arch")"
+  internal_args="$(aegis_android_gn_args <(printf '%s\n' "$committed_args") "internal-$internal_profile" "$host_arch")"
   build_profile_apks "internal-$internal_profile" "$internal_args"
   exit 0
 fi

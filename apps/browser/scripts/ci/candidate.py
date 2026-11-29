@@ -51,6 +51,7 @@ def sha256(path):
 
 
 def android_tools_digest(src):
+    src = src.resolve()
     inputs = (
         'build/config/gclient_args.gni',
         'build/linux/debian_bullseye_amd64-sysroot',
@@ -81,19 +82,31 @@ def android_tools_digest(src):
         'third_party/node/node_modules',
         'third_party/typescript/linux-amd64/src',
         'third_party/cpython3/linux-amd64',
+        'third_party/cpython3/host',
         'third_party/gperf/cipd',
     )
     snapshot = {}
     digests = {}
+
+    def record(path, ancestors):
+        relative = path.relative_to(src).as_posix()
+        link = os.readlink(path) if path.is_symlink() else None
+        if link is not None:
+            snapshot[relative] = [link]
+        if path.is_dir():
+            resolved = path.resolve(strict=True)
+            if resolved in ancestors or not resolved.is_relative_to(src):
+                raise ValueError(f'Android tool directory link loops or escapes the checkout: {path}')
+            for child in path.iterdir():
+                record(child, ancestors | {resolved})
+        elif path.is_file():
+            resolved = path.resolve(strict=True)
+            if resolved not in digests:
+                digests[resolved] = sha256(resolved)
+            snapshot[relative] = [link, stat.S_IMODE(resolved.stat().st_mode), digests[resolved]]
+
     for name in inputs:
-        root = src / name
-        files = sorted(root.rglob('*')) if root.is_dir() else [root]
-        for path in files:
-            if path.is_file():
-                resolved = path.resolve()
-                if resolved not in digests:
-                    digests[resolved] = sha256(resolved)
-                snapshot[path.relative_to(src).as_posix()] = (stat.S_IMODE(resolved.stat().st_mode), digests[resolved])
+        record(src / name, set())
     return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
 
 

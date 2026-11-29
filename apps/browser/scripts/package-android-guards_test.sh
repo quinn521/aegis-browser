@@ -296,7 +296,12 @@ else
   fi
   if [ -n "${TEST_CANCEL_FIXTURE:-}" ]; then
     touch "$TEST_CANCEL_FIXTURE/started"
-    while [ ! -e "$TEST_CANCEL_FIXTURE/release" ]; do sleep 0.05; done
+    attempts=240
+    while [ ! -e "$TEST_CANCEL_FIXTURE/release" ]; do
+      if [ "$attempts" -eq 0 ]; then exit 24; fi
+      attempts=$((attempts - 1))
+      sleep 0.05
+    done
     touch "$TEST_CANCEL_FIXTURE/finished"
   fi
 fi
@@ -304,6 +309,12 @@ EOF
   export TEST_REAL_PYTHON="$(command -v python3)"
   cat > "$tools/python3" <<'EOF'
 #!/bin/sh
+if [ -n "${TEST_RESTORE_PRODUCT_GN:-}" ]; then
+  case "$1" in
+    */verify-build-source.py)
+      git -C "$TEST_RESTORE_PRODUCT_GN" restore -- apps/browser/args/aegis-android.gn ;;
+  esac
+fi
 if [ "${TEST_FAIL_RECEIPT:-0}" -eq 1 ] && [ "$1" = -B ] && [ "$2" = - ]; then
   case "$3" in
     */apks/ChromePublic.apk) echo "simulated receipt write failure" >&2; exit 23 ;;
@@ -328,9 +339,10 @@ EOF
   local chromium_node="$src/third_party/node/linux/node-linux-x64/bin/node"
   local turbine="$src/third_party/turbine/cipd/turbine"
   local libclang="$src/third_party/llvm-libclang/lib/libclang.so"
+  local host_python="$src/third_party/cpython3/host/bin/python3"
   mkdir -p "$(dirname "$aapt2")" "$src/build/config" "$(dirname "$java_dependency")" \
     "$(dirname "$webui_dependency")" "$(dirname "$chromium_node")" "$(dirname "$turbine")" "$(dirname "$libclang")" \
-    "$src/third_party/gperf/cipd/bin"
+    "$(dirname "$host_python")" "$src/third_party/gperf/cipd/bin"
   printf 'aapt2 build tool original\n' > "$aapt2"
   printf 'Linux gperf package\n' > "$src/third_party/gperf/cipd/bin/gperf"
   printf 'Java dependency original\n' > "$java_dependency"
@@ -338,13 +350,18 @@ EOF
   printf 'Chromium Node binary original\n' > "$chromium_node"
   printf 'Turbine compiler original\n' > "$turbine"
   printf 'Rust bindgen libclang original\n' > "$libclang"
+  printf 'GN host Python original\n' > "$host_python"
   printf 'checkout_android = true\n' > "$src/build/config/gclient_args.gni"
   export CHROMIUM_ROOT="$fixture/chromium" DEPOT_TOOLS_DIR="$tools" PYTHONDONTWRITEBYTECODE=1
   export PATH="$tools:$PATH" AEGIS_ANDROID_ALLOW_ARM64_HOST=1 AEGIS_ANDROID_MIN_FREE_GB=0
   git -C "$src" update-index --skip-worktree DEPS
   printf 'infra/3pp/tools/gperf/linux-amd64\n' > "$src/DEPS"
-  bash "$browser/scripts/build-android.sh" >/dev/null
+  sed 's/^target_cpu = "arm64"$/target_cpu = "x64"/' "$browser/args/aegis-android.gn" > "$fixture/modified.gn"
+  cmp -s "$browser/args/aegis-android.gn" "$fixture/modified.gn" && fail "GN 切换夹具未修改目标架构"
+  cp "$fixture/modified.gn" "$browser/args/aegis-android.gn"
+  TEST_RESTORE_PRODUCT_GN="$fixture/product" bash "$browser/scripts/build-android.sh" >/dev/null
   grep -Fxq 'host_cpu = "x64"' "$src/out/AegisAndroid/args.gn"
+  grep -Fxq 'target_cpu = "arm64"' "$src/out/AegisAndroid/args.gn"
   TEST_HOST_ARCH=x86_64 DIST_DIR="$fixture/dist" bash "$browser/scripts/package-android.sh" >/dev/null
   cmp "$src/out/AegisAndroid/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
   printf 'Java dependency modified\n' > "$java_dependency"
@@ -363,6 +380,10 @@ EOF
   expect_failure "宿主 libclang 变化后仍接受旧 APK 回执" "receipt does not match the staged APK or its source" \
     env DIST_DIR="$fixture/libclang-drift-dist" bash "$browser/scripts/package-android.sh"
   printf 'Rust bindgen libclang original\n' > "$libclang"
+  printf 'GN host Python modified\n' > "$host_python"
+  expect_failure "宿主 Python 变化后仍接受旧 APK 回执" "receipt does not match the staged APK or its source" \
+    env DIST_DIR="$fixture/host-python-drift-dist" bash "$browser/scripts/package-android.sh"
+  printf 'GN host Python original\n' > "$host_python"
   node - "$fixture/dist/"*.build-identity.json "$chromium_base" <<'NODE'
 const assert = require('node:assert/strict');
 const identity = require(process.argv[2]);

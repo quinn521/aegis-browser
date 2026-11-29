@@ -327,6 +327,24 @@ class CandidateTests(unittest.TestCase):
                     compiler.write_bytes(b'modified compiler')
                     self.assertNotEqual(ci.android_tools_digest(source), original)
 
+    @unittest.skipIf(ci.os.name == 'nt', 'Android 构建机使用 Linux 工具')
+    def test_android_tool_digest_follows_linked_packages_and_rejects_cycles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            modules = source / 'third_party/node/node_modules'
+            modules.mkdir(parents=True)
+            package = source / 'installed-package'
+            package.mkdir()
+            (modules / 'fixture').symlink_to(package, target_is_directory=True)
+            script = package / 'compile.js'
+            script.write_text('first')
+            original = ci.android_tools_digest(source)
+            script.write_text('second')
+            self.assertNotEqual(ci.android_tools_digest(source), original)
+            (package / 'cyclic').symlink_to(package, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, 'directory link loops'):
+                ci.android_tools_digest(source)
+
     def test_android_candidate_requires_a_real_apk_in_its_run_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
