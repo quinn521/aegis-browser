@@ -88,6 +88,9 @@ shared_lock="$(cd -P "$SRC/.." && pwd -P)/.aegis-ci-lock"
 apk_history=""
 apk_started=0
 apk_committed=0
+ninja_starting=0
+ninja_worker=""
+cancel_requested=0
 cleanup_android_build() {
   local rc=$?
   trap - EXIT
@@ -107,14 +110,38 @@ cleanup_android_build() {
   rmdir "$shared_lock"
   exit "$rc"
 }
+cancel_android_build() {
+  cancel_requested="$1"
+  if [[ "$ninja_starting" == 1 ]]; then
+    return
+  fi
+  trap '' INT TERM
+  if [[ -n "$ninja_worker" ]]; then
+    kill -TERM "$ninja_worker" 2>/dev/null || true
+    wait "$ninja_worker" || true
+  fi
+  exit "$cancel_requested"
+}
+run_android_ninja() {
+  local rc=0
+  ninja_starting=1
+  python3 -B "$ROOT_DIR/scripts/build_processes.py" "$ninja_bin" -C "$OUT" "$@" &
+  ninja_worker=$!
+  ninja_starting=0
+  if [[ "$cancel_requested" != 0 ]]; then
+    cancel_android_build "$cancel_requested"
+  fi
+  wait "$ninja_worker" || rc=$?
+  ninja_worker=""
+  return "$rc"
+}
 if ! mkdir "$shared_lock"; then
   echo "Another Chromium build holds $shared_lock." >&2
   exit 1
 fi
 trap cleanup_android_build EXIT
-# Bash defers trapped signals until foreground tools exit. Keep Ninja in this shell's foreground.
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'cancel_android_build 130' INT
+trap 'cancel_android_build 143' TERM
 
 # 旧实现会先覆盖 overlay，再直接复用旧 build.ninja，可能把 151 缓存
 # 和 153 产品输入混在一起。构建只接受已完成迁移且可重放的干净源码。
@@ -175,7 +202,7 @@ if [[ -n "$bundle_profile" ]]; then
   "$gn_bin" gen "$OUT" --args="$args"
   aegis_android_verify_gn_args "$OUT" default "$gn_bin"
   verified_bundle_args="$(git hash-object --no-filters -- "$OUT/args.gn")"
-  "$ninja_bin" -C "$OUT" chrome_public_bundle
+  run_android_ninja chrome_public_bundle
   if [[ -L "$OUT/args.gn" || "$(git hash-object --no-filters -- "$OUT/args.gn")" != "$verified_bundle_args" ]]; then
     echo "Android App Bundle GN arguments changed during compilation." >&2
     exit 1
@@ -249,7 +276,7 @@ build_profile_apks() {
   local inputs
   inputs="$(android_apk_inputs)"
   echo "Building Android $profile APKs at $OUT…"
-  "$ninja_bin" -C "$OUT" "${targets[@]}"
+  run_android_ninja "${targets[@]}"
   for name in "${names[@]}"; do
     apk="$OUT/apks/$name"
     if [[ -L "$OUT/apks" || -L "$apk" || ! -f "$apk" ]]; then

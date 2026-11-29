@@ -159,7 +159,7 @@ fixture="$fixture_product/apps/browser"
 fixture_chromium="$TEST_ROOT/chromium"
 fixture_out="$fixture_chromium/src/out/AegisAndroid"
 mkdir -p "$fixture/scripts" "$fixture/args" "$fixture_out"
-cp "$SCRIPT_DIR/"{build-android.sh,android-build-profile.sh,common.sh} "$fixture/scripts/"
+cp "$SCRIPT_DIR/"{build-android.sh,android-build-profile.sh,build_processes.py,common.sh} "$fixture/scripts/"
 cp "$enabled_base" "$fixture/args/aegis-android.gn"
 check_default_build_rejects_enabled_args
 check_default_build_rejects_enabled_args --app-bundle alpha

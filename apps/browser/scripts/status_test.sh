@@ -208,13 +208,26 @@ fi
 (
   SRC="$fixture_root/android-src"
   android_out="$SRC/out/AegisAndroid"
-  mkdir -p "$android_out/apks"
+  browser_fixture="$fixture_root/android-product"
+  mkdir -p "$android_out/apks" "$browser_fixture/scripts" "$browser_fixture/args" "$SRC/buildtools/linux64"
+  cp "$ROOT_DIR/scripts/android-build-profile.sh" "$browser_fixture/scripts/"
+  cat "$ROOT_DIR/args/aegis-android.gn" > "$browser_fixture/args/aegis-android.gn"
+  printf '%s\n' 'import("//z.gni")' 'import("//a.gni")' >> "$browser_fixture/args/aegis-android.gn"
+  ROOT_DIR="$browser_fixture"
+  host=Linux
+  cat > "$SRC/buildtools/linux64/gn" <<'GN'
+#!/bin/sh
+test "$1" = format && test "$2" = --stdin || exit 1
+awk '/^import\("\/\/z\.gni"\)$/ { last = $0; next } { print } END { if (last != "") print last }'
+GN
+  chmod +x "$SRC/buildtools/linux64/gn"
   touch "$android_out/apks/ChromePublic.apk"
   file() { printf 'Android package (APK)\n'; }
   check_freshness() { :; }
   for build_host in x86_64 arm64; do
     bash "$ROOT_DIR/scripts/android-build-profile.sh" --default-args \
-      "$ROOT_DIR/args/aegis-android.gn" "$build_host" > "$android_out/args.gn"
+      "$ROOT_DIR/args/aegis-android.gn" "$build_host" |
+      "$SRC/buildtools/linux64/gn" format --stdin > "$android_out/args.gn"
     errors=0
     check_android_output >/dev/null
     assert_eq 0 "$errors" "Android $build_host 默认参数应通过状态检查"

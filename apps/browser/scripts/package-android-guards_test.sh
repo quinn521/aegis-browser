@@ -159,7 +159,7 @@ check_arm64_build_and_package() (
   local src="$fixture/chromium/src"
   local tools="$fixture/tools"
   mkdir -p "$browser"/{args,ci-pins,config,patches-android/v8,scripts/ci} "$src/v8" "$tools"
-  cp "$SCRIPT_DIR"/{aegis-mac-app.mjs,android-build-profile.sh,apply-patches.sh,build-android.sh,build-release.sh,common.sh,package-android.sh,patch-lineage.mjs,release-contract.py,status.sh,verify-build-source.py,write-build-identity.mjs} "$browser/scripts/"
+  cp "$SCRIPT_DIR"/{aegis-mac-app.mjs,android-build-profile.sh,apply-patches.sh,build-android.sh,build-release.sh,build_processes.py,common.sh,package-android.sh,patch-lineage.mjs,release-contract.py,status.sh,verify-build-source.py,write-build-identity.mjs} "$browser/scripts/"
   cp "$SCRIPT_DIR/ci/candidate.py" "$browser/scripts/ci/"
   cp "$SCRIPT_DIR/../args/aegis-android.gn" "$browser/args/"
   cp "$SCRIPT_DIR/../config/source-identity-excludes" "$browser/config/"
@@ -199,7 +199,7 @@ check_arm64_build_and_package() (
 
   init_repo "$src"
   add_gitlink "$src" third_party/fixture-dependency
-  printf '/out/\n/buildtools/\n/third_party/\n/build/config/gclient_args.gni\n' > "$src/.gitignore"
+  printf '/out/\n/buildtools/\n/third_party/\n/build/config/gclient_args.gni\n/build/util/LASTCHANGE\n' > "$src/.gitignore"
   printf 'base\n' > "$src/fixture.txt"
   printf 'infra/3pp/tools/gperf/${{platform}}\n' > "$src/DEPS"
   git -C "$src" add .gitignore fixture.txt DEPS
@@ -295,6 +295,18 @@ else
     printf 'aapt2 build tool changed\n' > third_party/android_build_tools/aapt2/cipd/aapt2
   fi
   if [ -n "${TEST_CANCEL_FIXTURE:-}" ]; then
+    finish_cancelled_ninja() {
+      touch "$TEST_CANCEL_FIXTURE/signal"
+      attempts=240
+      while [ ! -e "$TEST_CANCEL_FIXTURE/release" ]; do
+        if [ "$attempts" -eq 0 ]; then exit 24; fi
+        attempts=$((attempts - 1))
+        sleep 0.05
+      done
+      touch "$TEST_CANCEL_FIXTURE/finished"
+      exit 143
+    }
+    trap finish_cancelled_ninja TERM
     touch "$TEST_CANCEL_FIXTURE/started"
     attempts=240
     while [ ! -e "$TEST_CANCEL_FIXTURE/release" ]; do
@@ -302,7 +314,6 @@ else
       attempts=$((attempts - 1))
       sleep 0.05
     done
-    touch "$TEST_CANCEL_FIXTURE/finished"
   fi
 fi
 EOF
@@ -340,9 +351,10 @@ EOF
   local turbine="$src/third_party/turbine/cipd/turbine"
   local libclang="$src/third_party/llvm-libclang/lib/libclang.so"
   local host_python="$src/third_party/cpython3/host/bin/python3"
+  local lastchange="$src/build/util/LASTCHANGE"
   mkdir -p "$(dirname "$aapt2")" "$src/build/config" "$(dirname "$java_dependency")" \
     "$(dirname "$webui_dependency")" "$(dirname "$chromium_node")" "$(dirname "$turbine")" "$(dirname "$libclang")" \
-    "$(dirname "$host_python")" "$src/third_party/gperf/cipd/bin"
+    "$(dirname "$host_python")" "$(dirname "$lastchange")" "$src/third_party/gperf/cipd/bin"
   printf 'aapt2 build tool original\n' > "$aapt2"
   printf 'Linux gperf package\n' > "$src/third_party/gperf/cipd/bin/gperf"
   printf 'Java dependency original\n' > "$java_dependency"
@@ -351,6 +363,7 @@ EOF
   printf 'Turbine compiler original\n' > "$turbine"
   printf 'Rust bindgen libclang original\n' > "$libclang"
   printf 'GN host Python original\n' > "$host_python"
+  printf 'LASTCHANGE=original\n' > "$lastchange"
   printf 'checkout_android = true\n' > "$src/build/config/gclient_args.gni"
   export CHROMIUM_ROOT="$fixture/chromium" DEPOT_TOOLS_DIR="$tools" PYTHONDONTWRITEBYTECODE=1
   export PATH="$tools:$PATH" AEGIS_ANDROID_ALLOW_ARM64_HOST=1 AEGIS_ANDROID_MIN_FREE_GB=0
@@ -384,6 +397,10 @@ EOF
   expect_failure "宿主 Python 变化后仍接受旧 APK 回执" "receipt does not match the staged APK or its source" \
     env DIST_DIR="$fixture/host-python-drift-dist" bash "$browser/scripts/package-android.sh"
   printf 'GN host Python original\n' > "$host_python"
+  printf 'LASTCHANGE=modified\n' > "$lastchange"
+  expect_failure "同步生成的 LASTCHANGE 变化后仍接受旧 APK 回执" "receipt does not match the staged APK or its source" \
+    env DIST_DIR="$fixture/lastchange-drift-dist" bash "$browser/scripts/package-android.sh"
+  printf 'LASTCHANGE=original\n' > "$lastchange"
   node - "$fixture/dist/"*.build-identity.json "$chromium_base" <<'NODE'
 const assert = require('node:assert/strict');
 const identity = require(process.argv[2]);
@@ -441,7 +458,11 @@ NODE
     done
     [[ -e "$cancel_fixture/started" ]] || fail "取消测试等待 Ninja 超时"
     kill -TERM "$build_pid"
-    sleep 0.15
+    for ((attempt = 0; attempt < 160; attempt++)); do
+      [[ ! -e "$cancel_fixture/signal" ]] || break
+      sleep 0.05
+    done
+    [[ -e "$cancel_fixture/signal" ]] || fail "取消信号未转发到 Ninja"
     [[ -d "$CHROMIUM_ROOT/.aegis-ci-lock" && ! -e "$cancel_fixture/finished" ]] || \
       fail "Ninja 尚在工作时共享锁已释放"
     expect_failure "取消过程中并发构建取得了共享锁" "Another Chromium build holds" \

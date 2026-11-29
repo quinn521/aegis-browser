@@ -54,6 +54,12 @@ def android_tools_digest(src):
     src = src.resolve()
     inputs = (
         'build/config/gclient_args.gni',
+        'build/util/LASTCHANGE',
+        'build/util/LASTCHANGE.committime',
+        'build/util/MINIBRANCH',
+        'gpu/config/gpu_lists_version.h',
+        'gpu/webgpu/dawn_commit_hash.h',
+        'skia/ext/skia_commit_hash.h',
         'build/linux/debian_bullseye_amd64-sysroot',
         'buildtools/linux64/gn',
         'third_party/ninja/ninja',

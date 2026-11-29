@@ -3,6 +3,7 @@ import os
 import signal
 import shutil
 import subprocess  # nosec B404 - 使用参数数组且不启用 shell。
+import sys
 import time
 
 
@@ -83,3 +84,39 @@ def stop_process_tree(pid, timeout=15):
                 os.kill(pid, signal.SIGCONT)
             except ProcessLookupError:
                 pass
+
+
+def run_owned_process(argv):
+    """Forward cancellation to the owned session and return after its workers stop."""
+    interrupted = 0
+
+    def cancel(signum, _frame):
+        nonlocal interrupted
+        interrupted = interrupted or signum
+
+    previous = {sig: signal.signal(sig, cancel) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        # The caller supplies Chromium's pinned build tool and literal argv.
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
+        with subprocess.Popen(argv, start_new_session=True, shell=False) as process:  # nosec B603
+            while not interrupted:
+                try:
+                    code = process.wait(timeout=0.1)
+                except subprocess.TimeoutExpired:
+                    continue
+                return code if code >= 0 else 128 - code
+            try:
+                groups = stop_process_tree(process.pid)['groups']
+            except ProcessLookupError:
+                groups = []
+            process.wait()
+            while groups and any(g in groups and not state.startswith('Z') for _, _, g, state in processes()):
+                time.sleep(0.05)
+            return 128 + interrupted
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+if __name__ == '__main__':
+    sys.exit(run_owned_process(sys.argv[1:]))

@@ -315,17 +315,29 @@ check_android_output() {
   local args_template="$ROOT_DIR/args/aegis-android.gn"
   local args_file="$out_dir/args.gn"
   local apk="$out_dir/apks/ChromePublic.apk"
-  local apk_type native_args emulated_args
+  local apk_type args_host expected formatted
+  local gn_bin="$SRC/buildtools/linux64/gn"
+  local matched=false
+  if [[ "$host" == Darwin ]]; then
+    gn_bin="$SRC/buildtools/mac/gn"
+  fi
 
   if [[ ! -d "$out_dir" ]]; then
     warn "Android 产物尚未构建（需要 Linux 主机）"
     return
   fi
-  if [[ ! -f "$args_file" ]] ||
-      ! native_args="$(aegis_android_gn_args "$args_template" default x86_64)" ||
-      ! emulated_args="$(aegis_android_gn_args "$args_template" default arm64)" ||
-      { ! aegis_android_gn_args_match <(printf '%s\n' "$native_args") "$args_file" &&
-        ! aegis_android_gn_args_match <(printf '%s\n' "$emulated_args") "$args_file"; }; then
+  if [[ -f "$args_file" ]]; then
+    for args_host in x86_64 arm64; do
+      expected="$(aegis_android_gn_args "$args_template" default "$args_host")" || break
+      if aegis_android_gn_args_match <(printf '%s\n' "$expected") "$args_file" ||
+          { [[ -x "$gn_bin" ]] && formatted="$("$gn_bin" format --stdin <<< "$expected")" &&
+            aegis_android_gn_args_match <(printf '%s\n' "$formatted") "$args_file"; }; then
+        matched=true
+        break
+      fi
+    done
+  fi
+  if [[ "$matched" != true ]]; then
     fail "Android args.gn 缺失或与默认构建配置不一致"
   fi
   if [[ ! -f "$apk" ]]; then

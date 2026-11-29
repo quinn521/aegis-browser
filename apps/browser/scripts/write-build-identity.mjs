@@ -379,7 +379,7 @@ function buildDriverEvidence(identityTarget) {
   ];
   if (identityTarget === 'android') {
     drivers.push('scripts/android-build-profile.sh', 'scripts/build-android.sh',
-      'scripts/package-android.sh', 'scripts/verify-build-source.py', 'scripts/ci/candidate.py');
+      'scripts/build_processes.py', 'scripts/package-android.sh', 'scripts/verify-build-source.py', 'scripts/ci/candidate.py');
   }
   return drivers.map((name) => ({name, ...fileEvidence(join(browserRoot, name))}));
 }
