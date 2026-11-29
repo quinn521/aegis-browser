@@ -10,7 +10,18 @@
 #include <utility>
 #include <vector>
 
+namespace base {
+class DictValue;
+}
+
 namespace aegis::access {
+// Adds outbound fields to the listener's existing protected values. Derived
+// query values only match diagnostic destinations. Over budget, the empty
+// sentinel suppresses every record, including history. Returns false for
+// unsafe input.
+bool CollectAccessCoreLogProtectedValues(const base::DictValue& outbound,
+                                         std::vector<std::string>& values);
+
 inline constexpr std::array<std::string_view, 5> kCoreLogLevels = {
     "debug", "info", "warning", "error", "none"};
 inline int CoreLogRank(std::string_view value) {
@@ -98,8 +109,8 @@ class AccessCoreLog {
           normalized += https ? ":443" : ":80";
         target = normalized;
       }
-      safe += SafeTarget(target) && !ContainsProtectedValue(target, protected_values) &&
-                      !ContainsProtectedValue(target, history_values)
+      safe += SafeTarget(target) &&
+                      !ContainsProtectedTarget(target, protected_values, history_values)
                   ? target : "[redacted]";
     } else {
       constexpr std::array<std::string_view, 4> tags = {
@@ -185,6 +196,11 @@ class AccessCoreLog {
   }
 
  private:
+  static bool ContainsProtectedTarget(
+      std::string_view target,
+      const std::vector<std::string>& active,
+      const std::vector<std::string>& history);
+
   // Only expose a narrow host:port token. No URL/userinfo, paths, queries,
   // HTTP headers, access email, tags or node parameters can pass this grammar.
   static bool SafeTarget(std::string_view target) {
@@ -218,16 +234,7 @@ class AccessCoreLog {
     return true;
   }
   static bool ContainsProtectedValue(std::string_view text,
-                                     const std::vector<std::string>& secrets) {
-    if (secrets.empty())
-      return false;
-    std::string normalized(text);
-    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
-                   [](char c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; });
-    return std::any_of(secrets.begin(), secrets.end(), [&](const auto& secret) {
-      return normalized.find(secret) != normalized.npos;
-    });
-  }
+                                     const std::vector<std::string>& secrets);
   static bool Digit(char c) { return c >= '0' && c <= '9'; }
   static bool Digits(std::string_view s) {
     return !s.empty() && std::all_of(s.begin(), s.end(), Digit);

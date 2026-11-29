@@ -1,6 +1,7 @@
 // Copyright 2026 GCSA
 #include "chrome/browser/aegis/access/access_core_log.h"
 
+#include "base/values.h"
 #include "chrome/browser/aegis/access/access_build_channel.h"
 #include "chrome/browser/aegis/access/access_buildflags.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -8,6 +9,11 @@
 namespace aegis::access {
 namespace {
 constexpr char kTime[] = "2026/11/11 13:14:15.123456 ";
+
+bool HasDestinationRedactor(const std::vector<std::string>& values,
+                            std::string_view target) {
+  return std::ranges::find(values, '\0' + std::string(target)) != values.end();
+}
 // Run with each unbranded Aegis build variant, using the actual compiled
 // channel resolver instead of substituting a Chromium DEV enum value.
 TEST(AccessCoreLogTest, CurrentUnbrandedBuildChoosesDiagnosticDefault) {
@@ -137,6 +143,475 @@ TEST(AccessCoreLogTest, ProtectsNumericFieldsAndWholeRecord) {
   EXPECT_TRUE(log.Snapshot().empty());
   EXPECT_TRUE(log.Add(std::string(kTime) + "[Warning] core: Xray 26.1.18 started",
                       {"12345678"}));
+}
+
+TEST(AccessCoreLogTest, ProtectsOutboundCredentialsAndDecodedQueryValues) {
+  base::DictValue outbound;
+  outbound.SetByDottedPath("streamSettings.network", "ws");
+  outbound.SetByDottedPath("streamSettings.security", "tls");
+  outbound.SetByDottedPath("streamSettings.wsSettings.path",
+                           "/ws?token=%73ecret-host&opaque=%E9&phrase=one+two");
+  outbound.SetByDottedPath(
+      "settings.vnext",
+      base::ListValue().Append(base::DictValue().Set(
+          "users", base::ListValue().Append(
+                       base::DictValue().Set("id", "synthetic-user-id")))));
+  std::vector<std::string> values{"local-password"};
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+
+  base::DictValue reality;
+  reality.SetByDottedPath("streamSettings.network", "raw");
+  reality.SetByDottedPath("streamSettings.security", "reality");
+  reality.SetByDottedPath("streamSettings.realitySettings.shortId", "abcd1234");
+  reality.SetByDottedPath(
+      "streamSettings.realitySettings.\xC5\xBF"
+      "piderX",
+      "/spider?token=hidden-host"
+      "&next=%20https://callback.example/path"
+      "&socket=wss%3A%2F%2Fsocket-secret.example%2Fpath"
+      "&plain=Ws://plain-secret.example:80/path"
+      "&custom=custom://custom-secret.example./path"
+      "&userinfo=user@userinfo-secret.example:8443"
+      "&spaced=%C2%A0trimmed-secret.example%C2%A0"
+      "&bracket=[bracketed-secret.example]:8443"
+      "&padded=[%20padded-secret.example%20]:8443"
+      "&zone=[fe80::1%25en0]:8443"
+      "&next6=https://[2001:0db8:0:0:0:0:0:1]:65536/path"
+      "&peer=[2001:0db8:0:0:0:0:0:2]"
+      "&bare=2001:0db8:0:0:0:0:0:7"
+      "&root=https://private.example./path"
+      "&mapped=https://[::ffff:c000:201]/&ipv4=192.0.2.2"
+      "&target=tcp:target-secret.example:8443&authority=https:8443");
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(reality, values));
+  for (std::string_view secret :
+       {"synthetic-user-id", "abcd1234", "local-password"}) {
+    EXPECT_NE(std::ranges::find(values, secret), values.end());
+  }
+  for (std::string_view secret :
+       {"%73ecret-host", "secret-host", "%e9", "one+two", "one two",
+        "hidden-host", "[2001:db8::1]", "[2001:db8::2]"}) {
+    EXPECT_TRUE(HasDestinationRedactor(values, secret));
+  }
+  AccessCoreLog log;
+  log.SetLevel("info");
+  for (const auto* target :
+       {"SYNTHETIC-USER-ID.example:443", "hidden-host:443",
+        "callback.example:443", "socket-secret.example:443",
+        "plain-secret.example:80", "custom-secret.example:443",
+        "userinfo-secret.example:8443", "trimmed-secret.example:443",
+        "bracketed-secret.example:8443", "padded-secret.example:8443",
+        "[fe80::1]:443", "tcp:[2001:0db8::1]:443", "tcp:[2001:db8::2]:443",
+        "tcp:[2001:db8::7]:443", "private.example:443", "tcp:192.0.2.1:443",
+        "tcp:[::ffff:c000:202]:443", "target-secret.example:443",
+        "https:443"}) {
+    const std::string line =
+        std::string(kTime) + "from [redacted] accepted " + target;
+    ASSERT_TRUE(log.Add(line, values));
+    ASSERT_TRUE(log.Add(line, {}, values));
+    EXPECT_EQ(log.Snapshot().find(target), std::string::npos);
+  }
+  EXPECT_TRUE(log.Add(
+      std::string(kTime) + "from source accepted safe.example:443", values));
+  EXPECT_NE(log.Snapshot().find("safe.example:443"), std::string::npos);
+}
+
+TEST(AccessCoreLogTest, DecodesActiveTcpRequestTargets) {
+  base::DictValue outbound;
+  outbound.SetByDottedPath("streamSettings.network", "tcp");
+  outbound.SetByDottedPath("streamSettings.rawSettings.header.type", "HTTP");
+  constexpr std::string_view kRequestPath =
+      "streamSettings.rawSettings.header.reque\xC5\xBF"
+      "t.path";
+  outbound.SetByDottedPath(kRequestPath, "/header?peer=known.example");
+  outbound.SetByDottedPath(
+      "streamSettings.rawSettings.header.reque\xC5\xBF"
+      "t.headers.Path",
+      base::ListValue().Append("literal?text=%0A"));
+  std::vector<std::string> values;
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_TRUE(HasDestinationRedactor(values, "known.example"));
+  EXPECT_NE(std::ranges::find(values, "literal?text=%0a"), values.end());
+  EXPECT_EQ(std::ranges::find(values, ""), values.end());
+
+  outbound.SetByDottedPath(
+      kRequestPath,
+      "/a#version?peer=first-list.example,/b?peer=second-list.example");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_TRUE(HasDestinationRedactor(values, "first-list.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "second-list.example"));
+  outbound.SetByDottedPath(kRequestPath,
+                           base::ListValue()
+                               .Append("/connect?peer=array-secret.example")
+                               .Append("/connect?pair=left,right"));
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_TRUE(HasDestinationRedactor(values, "array-secret.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "left,right"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "left"));
+}
+
+TEST(AccessCoreLogTest, IgnoresUnusedAndDiscardedQueryValues) {
+  base::DictValue outbound;
+  outbound.SetByDottedPath("streamSettings.network", "tcp");
+  outbound.SetByDottedPath("streamSettings.security", "reality");
+  outbound.SetByDottedPath("streamSettings.tcpSettings.header.type", "none");
+  outbound.SetByDottedPath("streamSettings.tcpSettings.header.request.path",
+                           "/unused?raw=%0A");
+  outbound.SetByDottedPath("streamSettings.wsSettings.path", "/unused?key=%0A");
+  outbound.SetByDottedPath("streamSettings.tlsSettings.echConfigList",
+                           "https://dns.example/resolve?unused=%0A");
+  outbound.SetByDottedPath(
+      "streamSettings.realitySettings.spiderX",
+      "/entry?wrong%zz=%0A&separator=discard;%0D&peer=active-secret.example");
+  std::vector<std::string> values;
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_TRUE(HasDestinationRedactor(values, "active-secret.example"));
+  EXPECT_EQ(std::ranges::find(values, ""), values.end());
+  AccessCoreLog log;
+  log.SetLevel("info");
+  ASSERT_TRUE(
+      log.Add(std::string(kTime) + "from source accepted safe.example:443", {},
+              values));
+  EXPECT_NE(log.Snapshot().find("safe.example:443"), std::string::npos);
+}
+
+TEST(AccessCoreLogTest, QueryValuesAffectOnlyDestinationFields) {
+  base::DictValue outbound;
+  outbound.SetByDottedPath("streamSettings.security", "reality");
+  outbound.SetByDottedPath("streamSettings.realitySettings.spiderX",
+                           "/probe?v=2");
+  std::vector<std::string> values;
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  AccessCoreLog log;
+  log.SetLevel("info");
+  const auto warning =
+      std::string(kTime) + "[Warning] core: Xray 26.11.9 started";
+  const auto match = std::string(kTime) + "from source accepted 2.example:443";
+  const auto unrelated =
+      std::string(kTime) + "from source accepted safe.example:443";
+  ASSERT_TRUE(log.Add(warning, values));
+  ASSERT_TRUE(log.Add(warning, {}, values));
+  ASSERT_TRUE(log.Add(match, values));
+  ASSERT_TRUE(log.Add(match, {}, values));
+  ASSERT_TRUE(log.Add(unrelated, values));
+  ASSERT_TRUE(log.Add(unrelated, {}, values));
+  EXPECT_NE(log.Snapshot().find("Xray 26.11.9 started"), std::string::npos);
+  EXPECT_EQ(log.Snapshot().find("2.example"), std::string::npos);
+  EXPECT_NE(log.Snapshot().find("safe.example:443"), std::string::npos);
+}
+
+TEST(AccessCoreLogTest, SkipsRealityControlsConsumedByXray) {
+  base::DictValue outbound;
+  outbound.SetByDottedPath("streamSettings.security", "reality");
+  outbound.SetByDottedPath("streamSettings.realitySettings.spiderX",
+                           "/probe?p&%70=%0A&%63=4&t=4&i=4&r=4"
+                           "&peer=retained.example");
+  std::vector<std::string> values;
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_TRUE(HasDestinationRedactor(values, "retained.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "4"));
+  AccessCoreLog log;
+  log.SetLevel("info");
+  ASSERT_TRUE(
+      log.Add(std::string(kTime) + "from source accepted safe.example:443", {},
+              values));
+  EXPECT_NE(log.Snapshot().find("safe.example:443"), std::string::npos);
+}
+
+TEST(AccessCoreLogTest, SkipsOnlyEarlyDataRemovedFromTheSentQuery) {
+  base::DictValue outbound;
+  outbound.SetByDottedPath("streamSettings.network", "ws");
+  constexpr std::string_view kPath = "streamSettings.wsSettings.path";
+  outbound.SetByDottedPath(kPath, "/ws?%65d=4&ed=%0A&peer=retained.example");
+  std::vector<std::string> values;
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_TRUE(HasDestinationRedactor(values, "retained.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "4"));
+  EXPECT_EQ(std::ranges::find(values, ""), values.end());
+
+  outbound.SetByDottedPath(kPath, "/ws?ed=&ed=still-private.example");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_TRUE(HasDestinationRedactor(values, "still-private.example"));
+
+  outbound.SetByDottedPath(kPath, "9:ws?ed=parse-failed.example");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_TRUE(HasDestinationRedactor(values, "parse-failed.example"));
+
+  outbound.SetByDottedPath(kPath, "//edge/stream?ed=4&ed=%0A");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(std::ranges::find(values, ""), values.end());
+  EXPECT_FALSE(HasDestinationRedactor(values, "4"));
+
+  outbound.SetByDottedPath(kPath, "//user@edge/stream?ed=4&ed=%0A");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(std::ranges::find(values, ""), values.end());
+
+  outbound.SetByDottedPath(kPath, "//edge ?ed=space-authority.example");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_TRUE(HasDestinationRedactor(values, "space-authority.example"));
+
+  outbound.SetByDottedPath(
+      kPath, "//user@[::ffff:192.0.2.01]/stream?ed=ip-authority.example");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_TRUE(HasDestinationRedactor(values, "ip-authority.example"));
+
+  outbound.SetByDottedPath(kPath,
+                           "//[fe80::1%25Ethernet%202]/stream?ed=4&ed=%0A");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(std::ranges::find(values, ""), values.end());
+
+  outbound.SetByDottedPath(kPath, "//edge<test>/stream?ed=4&ed=%0A");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(std::ranges::find(values, ""), values.end());
+
+  outbound.SetByDottedPath(kPath, "ws://edge.example/stream?ed=4&ed=%0A");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(std::ranges::find(values, ""), values.end());
+
+  outbound.SetByDottedPath(kPath, "//[fe80::1%25eth[0]/stream?ed=peer.example");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_TRUE(HasDestinationRedactor(values, "peer.example"));
+
+  outbound.SetByDottedPath(kPath, "//[fe80::1%25eth%5B0]/stream?ed=4&ed=%0A");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(std::ranges::find(values, ""), values.end());
+}
+
+TEST(AccessCoreLogTest, HidesOpaqueDestinationsButKeepsDiagnosticRecords) {
+  auto check = [](const base::DictValue& outbound) {
+    std::vector<std::string> values;
+    ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+    AccessCoreLog log;
+    log.SetLevel("info");
+    ASSERT_TRUE(log.Add(
+        std::string(kTime) + "from [redacted] accepted expanded.example:443",
+        values));
+    ASSERT_TRUE(log.Add(
+        std::string(kTime) + "from [redacted] accepted expanded.example:443",
+        {}, values));
+    ASSERT_TRUE(
+        log.Add(std::string(kTime) + "[Warning] core: Xray 26.11.9 started", values));
+    EXPECT_EQ(log.Snapshot().find("expanded.example"), std::string::npos);
+    EXPECT_NE(log.Snapshot().find("[redacted]"), std::string::npos);
+    EXPECT_NE(log.Snapshot().find("core: Xray 26.11.9 started"), std::string::npos);
+  };
+
+  base::DictValue outbound;
+  outbound.SetByDottedPath("streamSettings.network", "tcp");
+  outbound.SetByDottedPath("streamSettings.method", "xdrive");
+  outbound.SetByDottedPath("streamSettings.XDriveSettings.service", "template");
+  outbound.SetByDottedPath("streamSettings.xdriveSettings.template.put.url",
+                           "https://files.example/put?peer={secret0}");
+  check(outbound);
+
+  outbound = base::DictValue();
+  outbound.SetByDottedPath("streamSettings.network", "tcp");
+  outbound.SetByDottedPath("streamSettings.finalmask", base::DictValue());
+  check(outbound);
+
+  outbound = base::DictValue();
+  outbound.SetByDottedPath("streamSettings.network", "tcp");
+  outbound.SetByDottedPath("streamSettings.security", "tls");
+  outbound.SetByDottedPath(
+      "streamSettings.tlsSettings.echConfigList",
+      "query.example+https://dns.example/resolve?peer=value");
+  check(outbound);
+
+  outbound = base::DictValue();
+  outbound.SetByDottedPath("StreamSettings.security", "reality");
+  outbound.SetByDottedPath("streamSettings.network", "tcp");
+  check(outbound);
+}
+
+TEST(AccessCoreLogTest, ChecksActivePathControlsWithAndWithoutAMask) {
+  base::DictValue outbound;
+  outbound.SetByDottedPath("streamSettings.network", "tcp");
+  outbound.SetByDottedPath("streamSettings.security", "reality");
+  outbound.SetByDottedPath("streamSettings.realitySettings.spiderX",
+                           "/probe?value=first%0Asecond");
+  std::vector<std::string> values;
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(values, (std::vector<std::string>{""}));
+
+  outbound.SetByDottedPath("streamSettings.finalmask", base::DictValue());
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(values, (std::vector<std::string>{""}));
+}
+
+TEST(AccessCoreLogTest, ChecksActiveControlsInOpaqueAndMergedConfigurations) {
+  base::DictValue outbound;
+  outbound.SetByDottedPath("streamSettings.network", "tcp");
+  outbound.SetByDottedPath("streamSettings.security", "reality");
+  outbound.SetByDottedPath("streamSettings.RawSettings", base::DictValue());
+  outbound.SetByDottedPath("streamSettings.rawSettings", base::DictValue());
+  outbound.SetByDottedPath("streamSettings.realitySettings.spiderX",
+                           "/probe?value=first%0Asecond");
+  std::vector<std::string> values;
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(values, (std::vector<std::string>{""}));
+
+  outbound = base::DictValue();
+  outbound.SetByDottedPath("streamSettings.network", "tcp");
+  outbound.SetByDottedPath("streamSettings.security", "reality");
+  outbound.SetByDottedPath("streamSettings.Method", "xhttp");
+  outbound.SetByDottedPath("streamSettings.method", "xhttp");
+  outbound.SetByDottedPath("streamSettings.xhttpSettings.path",
+                           "/stream?value=first%0Asecond");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(values, (std::vector<std::string>{""}));
+
+  outbound.SetByDottedPath("streamSettings.xhttpSettings.path", "/stream");
+  outbound.SetByDottedPath("streamSettings.xhttpSettings.extra.path",
+                           "/ignored?value=first%0Asecond");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(std::ranges::find(values, ""), values.end());
+}
+
+TEST(AccessCoreLogTest, MatchesXraySelectorsAndIgnoresInactivePaths) {
+  base::DictValue outbound;
+  outbound.SetByDottedPath("streamSettings.network", "tcp");
+  outbound.SetByDottedPath("streamSettings.security", "reality");
+  constexpr std::string_view kSecurity =
+      "streamSettings.\xC5\xBF"
+      "ecurity";
+  outbound.SetByDottedPath(kSecurity,
+                           "REAL\xC4\xB0"
+                           "TY");
+  outbound.SetByDottedPath("streamSettings.realitySettings.spiderX",
+                           "/probe?peer=active.example");
+  std::vector<std::string> values;
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_TRUE(HasDestinationRedactor(values, "active.example"));
+
+  outbound.SetByDottedPath(kSecurity, "TLS");
+  outbound.SetByDottedPath("streamSettings.method",
+                           "\xE2\x84\xAA"
+                           "CP");
+  outbound.SetByDottedPath("streamSettings.wsSettings.path", "/unused?v=%0A");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(std::ranges::find(values, ""), values.end());
+
+  outbound.SetByDottedPath("streamSettings.method", "httpupgrade");
+  outbound.SetByDottedPath("streamSettings.httpupgradeSettings.path",
+                           "/upgrade?v=%0A");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(std::ranges::find(values, ""), values.end());
+
+  outbound.SetByDottedPath("streamSettings.method", "xhttp");
+  outbound.SetByDottedPath("streamSettings.xhttpSettings.path", "/stream");
+  outbound.SetByDottedPath("streamSettings.xhttpSettings.extra", base::Value());
+  outbound.SetByDottedPath(
+      "streamSettings.xhttpSettings.downloadSettings.network", "xhttp");
+  outbound.SetByDottedPath(
+      "streamSettings.xhttpSettings.downloadSettings.xhttpSettings.path",
+      "/unused-download?v=%0A");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(std::ranges::find(values, ""), values.end());
+}
+
+TEST(AccessCoreLogTest, PreservesEffectiveSettingsAndOneDownloadHop) {
+  base::DictValue outbound;
+  outbound.SetByDottedPath("streamSettings.network", "tcp");
+  outbound.SetByDottedPath("streamSettings.security", "reality");
+  outbound.SetByDottedPath("streamSettings.RawSettings", base::DictValue());
+  outbound.SetByDottedPath("streamSettings.rawSettings", base::DictValue());
+  outbound.SetByDottedPath("streamSettings.tcpSettings.header.type", "http");
+  outbound.SetByDottedPath("streamSettings.tcpSettings.header.request.path",
+                           "/unused?v=%0A");
+  std::vector<std::string> values;
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(std::ranges::find(values, ""), values.end());
+
+  outbound.SetByDottedPath("streamSettings.method", "xhttp");
+  outbound.SetByDottedPath("streamSettings.xhttpSettings.path", "/up");
+  constexpr std::string_view kDownload =
+      "streamSettings.xhttpSettings.downloadSettings.";
+  outbound.SetByDottedPath(std::string(kDownload) + "network", "xhttp");
+  outbound.SetByDottedPath(std::string(kDownload) + "xhttpSettings.path",
+                           "/down");
+  outbound.SetByDottedPath(
+      std::string(kDownload) + "xhttpSettings.downloadSettings.network",
+      "xhttp");
+  outbound.SetByDottedPath(
+      std::string(kDownload) +
+          "xhttpSettings.downloadSettings.xhttpSettings.path",
+      "/unused-grandchild?v=%0A");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(std::ranges::find(values, ""), values.end());
+
+  outbound.SetByDottedPath(std::string(kDownload) + "xhttpSettings.path",
+                           "/down?v=%0A");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(values, (std::vector<std::string>{""}));
+}
+
+TEST(AccessCoreLogTest, SuppressesEveryRecordWhenQueryValuesExceedBudget) {
+  std::vector<std::string> values;
+  for (int i = 0; i < 253; ++i)
+    values.push_back("synthetic-value-" + std::to_string(i));
+  base::DictValue outbound;
+  outbound.SetByDottedPath("streamSettings.network", "ws");
+  outbound.SetByDottedPath("streamSettings.wsSettings.path", "/ws?key=value");
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  ASSERT_EQ(values.size(), 256u);
+  AccessCoreLog log;
+  const auto record = std::string(kTime) + "[Warning] core: Xray 26.11.9 started";
+  EXPECT_TRUE(log.Add(record, values));
+  outbound.SetByDottedPath("streamSettings.wsSettings.path", "/ws?key=another");
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(values, (std::vector<std::string>{""}));
+  EXPECT_FALSE(log.Add(record, values));
+  EXPECT_FALSE(log.Add(record, {}, values));
+}
+
+TEST(AccessCoreLogTest, AppliesUrlQueryRulesAndBoundsWorkOnActiveFields) {
+  base::DictValue outbound;
+  outbound.SetByDottedPath("streamSettings.network", "ws");
+  outbound.SetByDottedPath("streamSettings.wsSettings.path",
+                           "/ws?key=before%0Aafter");
+  std::vector<std::string> values;
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(values, (std::vector<std::string>{""}));
+
+  outbound.SetByDottedPath("streamSettings.wsSettings.path",
+                           "/entry#note?key=before%0Aafter");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(values,
+            (std::vector<std::string>{"ws", "/entry#note?key=before%0aafter"}));
+
+  std::string path = "/ws?key=value";
+  for (int i = 0; i < 255; ++i)
+    path += "&key=value";
+  outbound.SetByDottedPath("streamSettings.wsSettings.path", path);
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(values.size(), 3u);
+  outbound.SetByDottedPath("streamSettings.wsSettings.path",
+                           path + "&key=value");
+  values.clear();
+  ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+  EXPECT_EQ(values, (std::vector<std::string>{""}));
 }
 
 TEST(AccessCoreLogTest, ClearDiscardsUnreadBytesAndPartialRecord) {

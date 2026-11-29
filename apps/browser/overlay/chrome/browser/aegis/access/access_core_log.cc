@@ -1,7 +1,776 @@
 // Copyright 2026 GCSA
 #include "chrome/browser/aegis/access/access_core_log.h"
 
+#include <optional>
+#include <utility>
+
+#include "base/memory/raw_ref.h"
+#include "base/strings/escape.h"
+#include "base/strings/string_split.h"
+#include "base/strings/string_tokenizer.h"
+#include "base/strings/string_util.h"
+#include "base/strings/utf_string_conversions.h"
+#include "base/values.h"
+#include "net/base/ip_address.h"
+#include "url/gurl.h"
+
 namespace aegis::access {
+namespace {
+
+constexpr size_t kMaxProtectedValues = 256;
+constexpr size_t kMaxQueryFields = 256;
+constexpr size_t kMaxQueryBytes = 8192;
+constexpr std::string_view kLongS = "\xC5\xBF";
+constexpr std::string_view kKelvinSign = "\xE2\x84\xAA";
+
+// Outbound strings containing control bytes are rejected. A NUL prefix
+// marks destination-only values. An empty suffix hides every destination.
+constexpr char kDestinationOnly = '\0';
+
+enum class PathFormat { kUrl, kRealityUrl, kTcpRequestTarget, kXhttpPath };
+enum class MatchScope { kRecord, kDestination };
+
+bool ContainsProtectedText(std::string_view text,
+                           const std::vector<std::string>& values,
+                           MatchScope scope) {
+  if (values.empty())
+    return false;
+  const auto normalized = base::ToLowerASCII(text);
+  return std::ranges::any_of(values, [&](std::string_view value) {
+    if (value.starts_with(kDestinationOnly)) {
+      if (scope == MatchScope::kRecord)
+        return false;
+      value.remove_prefix(1);
+    }
+    return normalized.find(value) != normalized.npos;
+  });
+}
+
+bool HasControlBytes(std::string_view value) {
+  return std::ranges::any_of(value, [](unsigned char c) {
+    return c < 0x20 || c == 0x7f;
+  });
+}
+
+bool HasEscapedControl(std::string_view text) {
+  for (size_t at = text.find('%'); at != text.npos;
+       at = text.find('%', at + 1)) {
+    if (text.size() - at < 3 || !base::IsHexDigit(text[at + 1]) ||
+        !base::IsHexDigit(text[at + 2])) {
+      continue;
+    }
+    const int decoded = base::HexDigitToInt(text[at + 1]) * 16 +
+                        base::HexDigitToInt(text[at + 2]);
+    if (decoded < 0x20 || decoded == 0x7f)
+      return true;
+  }
+  return false;
+}
+
+bool ValueHasEscapedControl(const base::Value& value);
+
+bool DictHasEscapedControl(const base::DictValue& dict) {
+  return std::ranges::any_of(dict, [](const auto& entry) {
+    return ValueHasEscapedControl(entry.second);
+  });
+}
+
+bool ValueHasEscapedControl(const base::Value& value) {
+  if (const auto* text = value.GetIfString())
+    return HasEscapedControl(*text);
+  if (const auto* list = value.GetIfList())
+    return std::ranges::any_of(*list, ValueHasEscapedControl);
+  const auto* dict = value.GetIfDict();
+  return dict && DictHasEscapedControl(*dict);
+}
+
+std::string CanonicalIpHost(const net::IPAddress &address) {
+  if (address.IsIPv4MappedIPv6())
+    return net::ConvertIPv4MappedIPv6ToIPv4(address).ToString();
+  return address.IsIPv6() ? "[" + address.ToString() + "]" : address.ToString();
+}
+
+std::string CanonicalLogHost(std::string_view host) {
+  if (host.starts_with('[') && host.ends_with(']')) {
+    net::IPAddress address;
+    if (address.AssignFromIPLiteral(host.substr(1, host.size() - 2)))
+      return CanonicalIpHost(address);
+  }
+  if (host.ends_with('.'))
+    host.remove_suffix(1);
+  return std::string(host);
+}
+
+std::string_view WithoutTargetTransport(std::string_view target) {
+  constexpr auto kIgnoreCase = base::CompareCase::INSENSITIVE_ASCII;
+  if (base::StartsWith(target, "tcp:", kIgnoreCase) ||
+      base::StartsWith(target, "udp:", kIgnoreCase)) {
+    target.remove_prefix(4);
+  }
+  return target;
+}
+
+// Go's JSON matching folds long s and the Kelvin sign onto ASCII letters.
+bool MatchesTransportKey(std::string_view field, std::string_view key) {
+  for (char expected : key) {
+    if (field.empty())
+      return false;
+    if (expected == 's' && field.starts_with(kLongS)) {
+      field.remove_prefix(kLongS.size());
+    } else if (expected == 'k' && field.starts_with(kKelvinSign)) {
+      field.remove_prefix(kKelvinSign.size());
+    } else if (base::ToLowerASCII(field.front()) == expected) {
+      field.remove_prefix(1);
+    } else {
+      return false;
+    }
+  }
+  return field.empty();
+}
+
+bool HasValidPercentEscapes(std::string_view field) {
+  for (size_t percent = field.find('%'); percent != field.npos;
+       percent = field.find('%', percent + 3)) {
+    if (field.size() - percent < 3 || !base::IsHexDigit(field[percent + 1]) ||
+        !base::IsHexDigit(field[percent + 2])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsGoQueryField(std::string_view field) {
+  return field.find(';') == field.npos && HasValidPercentEscapes(field);
+}
+
+bool ValidOptionalPort(std::string_view port) {
+  return port.empty() ||
+         (port.starts_with(':') &&
+          std::ranges::all_of(port.substr(1), base::IsAsciiDigit<char>));
+}
+
+bool IsGoAsciiHostByte(unsigned char c) {
+  constexpr std::string_view kPunctuation = "!\"$&'()*+,-.:;<=>[]_~";
+  return base::IsAsciiAlphaNumeric(c) ||
+         kPunctuation.find(c) != kPunctuation.npos;
+}
+
+bool ValidGoHostBytes(std::string_view text, bool zone) {
+  for (size_t i = 0; i < text.size(); ++i) {
+    const unsigned char c = text[i];
+    if (c == '%') {
+      if (text.size() - i < 3 || !base::IsHexDigit(text[i + 1]) ||
+          !base::IsHexDigit(text[i + 2])) {
+        return false;
+      }
+      const auto decoded =
+          static_cast<unsigned char>(base::HexDigitToInt(text[i + 1]) * 16 +
+                                     base::HexDigitToInt(text[i + 2]));
+      // Escaped ASCII is restricted to the IPv6 zone, apart from '%25'.
+      if (decoded != '%' &&
+          (zone ? decoded != ' ' && !IsGoAsciiHostByte(decoded)
+                : decoded < 128)) {
+        return false;
+      }
+      i += 2;
+    } else if (c < 0x80 && !IsGoAsciiHostByte(c)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool HasStrictEmbeddedIpv4(std::string_view literal) {
+  if (literal.find('.') == literal.npos)
+    return true;
+  const size_t colon = literal.rfind(':');
+  if (colon == literal.npos)
+    return false;
+  const auto octets =
+      base::SplitStringPiece(literal.substr(colon + 1), ".",
+                             base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
+  return octets.size() == 4 && std::ranges::all_of(octets, [](auto octet) {
+           return !octet.empty() &&
+                  !(octet.size() > 1 && octet.starts_with('0')) &&
+                  std::ranges::all_of(octet, base::IsAsciiDigit<char>);
+         });
+}
+
+bool ValidGoAuthority(std::string_view authority, bool strict_colons) {
+  const size_t at = authority.rfind('@');
+  if (at != authority.npos) {
+    constexpr std::string_view kUserinfo = "-._:~!$&'()*+,;=%@";
+    if (!std::ranges::all_of(authority.substr(0, at), [&](char c) {
+          return base::IsAsciiAlphaNumeric(c) ||
+                 kUserinfo.find(c) != kUserinfo.npos;
+        })) {
+      return false;
+    }
+    authority.remove_prefix(at + 1);
+  }
+
+  if (authority.starts_with('[')) {
+    const size_t bracket = authority.rfind(']');
+    if (authority.find('[', 1) != authority.npos || bracket == authority.npos ||
+        !ValidOptionalPort(authority.substr(bracket + 1))) {
+      return false;
+    }
+    const auto host = authority.substr(1, bracket - 1);
+    const auto zone = host.find("%25");
+    const auto literal = host.substr(0, zone);
+    net::IPAddress ip;
+    if (!HasStrictEmbeddedIpv4(literal) || !ip.AssignFromIPLiteral(literal) ||
+        !ip.IsIPv6()) {
+      return false;
+    }
+    if (zone == host.npos)
+      return true;
+    const auto zone_value = host.substr(zone + 3);
+    return !zone_value.empty() && ValidGoHostBytes(zone_value, true);
+  }
+
+  const size_t colon =
+      strict_colons ? authority.find(':') : authority.rfind(':');
+  return authority.find('[') == authority.npos &&
+         (colon == authority.npos ||
+          ValidOptionalPort(authority.substr(colon))) &&
+         ValidGoHostBytes(authority, false);
+}
+
+bool CanParseWebsocketUrl(std::string_view path, std::string_view fragment) {
+  if (!HasValidPercentEscapes(fragment))
+    return false;
+  std::string_view scheme;
+  const auto first_segment = path.substr(0, path.find('/'));
+  if (const size_t colon = first_segment.find(':'); colon != path.npos) {
+    scheme = first_segment.substr(0, colon);
+    if (scheme.empty() || !base::IsAsciiAlpha(scheme.front()) ||
+        !std::ranges::all_of(scheme, [](char c) {
+          return base::IsAsciiAlphaNumeric(c) || c == '+' || c == '-' ||
+                 c == '.';
+        })) {
+      return false;
+    }
+    path.remove_prefix(colon + 1);
+    if (!path.starts_with('/'))
+      return true;  // Go leaves a scheme's opaque path escaped.
+  }
+  if (!HasValidPercentEscapes(path))
+    return false;
+  if (path.starts_with("//") && (!scheme.empty() || !path.starts_with("///"))) {
+    const auto after_slashes = path.substr(2);
+    const bool strict_colons =
+        base::EqualsCaseInsensitiveASCII(scheme, "http") ||
+        base::EqualsCaseInsensitiveASCII(scheme, "https");
+    return ValidGoAuthority(after_slashes.substr(0, after_slashes.find('/')),
+                            strict_colons);
+  }
+  return true;
+}
+
+std::string NormalizeXraySelector(std::string_view value) {
+  auto normalized = base::ToLowerASCII(value);
+  // Go's simple mapping also lowers dotted capital I and the Kelvin sign
+  // into ASCII. Other non-ASCII letters cannot form a supported selector.
+  base::ReplaceSubstringsAfterOffset(&normalized, 0, "\xC4\xB0", "i");
+  base::ReplaceSubstringsAfterOffset(&normalized, 0, kKelvinSign, "k");
+  return normalized;
+}
+
+std::string TrimEndpointWhitespace(std::string_view value) {
+  value = base::TrimWhitespaceASCII(value, base::TRIM_ALL);
+  std::u16string unicode;
+  if (!base::IsStringASCII(value) &&
+      base::UTF8ToUTF16(value.data(), value.size(), &unicode)) {
+    const auto trimmed =
+        base::TrimWhitespace(std::u16string_view(unicode), base::TRIM_ALL);
+    if (trimmed.size() != unicode.size())
+      return base::UTF16ToUTF8(trimmed);
+  }
+  return std::string(value);
+}
+
+std::string DecodeQueryKey(std::string_view key) {
+  return base::UnescapeBinaryURLComponent(
+      key, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
+}
+
+bool ConsumesEarlyData(std::string_view fields) {
+  base::StringViewTokenizer tokenizer(fields, "&");
+  while (tokenizer.GetNext()) {
+    const auto field = tokenizer.token_piece();
+    const size_t equals = field.find('=');
+    if (IsGoQueryField(field) &&
+        DecodeQueryKey(field.substr(0, equals)) == "ed")
+      return equals != field.npos && equals + 1 < field.size();
+  }
+  return false;
+}
+
+class ProtectedValues {
+ public:
+  explicit ProtectedValues(std::vector<std::string>& values)
+      : values_(values) {
+    if (values.size() > kMaxProtectedValues ||
+        std::ranges::find(values, "") != values.end()) {
+      Suppress();
+    }
+  }
+
+  void Add(std::string_view value) {
+    if (!value.empty())
+      AddNormalized(base::ToLowerASCII(value));
+  }
+
+  void AddDestination(std::string_view value) {
+    if (!value.empty())
+      AddNormalized(kDestinationOnly + base::ToLowerASCII(value));
+  }
+
+  void AddNormalized(std::string normalized) {
+    if (exhausted_)
+      return;
+    if (std::ranges::find(*values_, normalized) != values_->end())
+      return;
+    if (values_->size() == kMaxProtectedValues) {
+      Suppress();
+      return;
+    }
+    values_->push_back(std::move(normalized));
+  }
+
+  bool Collect(const base::DictValue& outbound) {
+    if (!AddFields(outbound))
+      return false;
+    if (const auto* stream = FindTransportDict(outbound, "streamsettings"))
+      AddStreamPaths(*stream);
+    return true;
+  }
+
+ private:
+  const base::Value* FindTransportValue(const base::DictValue& dict,
+                                        std::string_view key) {
+    if (exhausted_)
+      return nullptr;
+    const base::Value* result = nullptr;
+    bool ambiguous = false;
+    for (auto entry : dict) {
+      if (!MatchesTransportKey(entry.first, key))
+        continue;
+      if (result) {
+        // Go can merge differently cased keys into one struct. Avoid
+        // deriving a partial view of this field. Keep checking other fields.
+        HideDestinations();
+        if ((!ambiguous && ValueHasEscapedControl(*result)) ||
+            ValueHasEscapedControl(entry.second)) {
+          Suppress();
+          return nullptr;
+        }
+        ambiguous = true;
+      } else {
+        result = &entry.second;
+      }
+    }
+    return ambiguous ? nullptr : result;
+  }
+
+  const base::DictValue* FindTransportDict(const base::DictValue& dict,
+                                           std::string_view key) {
+    const auto* value = FindTransportValue(dict, key);
+    return value ? value->GetIfDict() : nullptr;
+  }
+
+  std::optional<std::string_view> FindTransportString(
+      const base::DictValue& dict,
+      std::string_view key,
+      bool nullable_pointer = false) {
+    std::optional<std::string_view> result;
+    // Chromium serializes dictionary entries in their iteration order. Go
+    // applies repeated case-equivalent scalar keys in that same order.
+    for (auto entry : dict) {
+      if (!MatchesTransportKey(entry.first, key))
+        continue;
+      if (const auto* text = entry.second.GetIfString())
+        result = *text;
+      else if (nullable_pointer && entry.second.is_none())
+        result.reset();
+    }
+    return result;
+  }
+
+  void AddStreamPaths(const base::DictValue& stream,
+                      bool follow_download = true) {
+    // Xray's method field takes precedence over network. Templates, masks,
+    // and nested transport credentials can resolve at runtime. Their
+    // destination is withheld while non-destination diagnostics still run.
+    const auto configured_transport =
+        FindTransportString(stream, "method", true)
+            .value_or(
+                FindTransportString(stream, "network", true).value_or(""));
+    const auto transport = NormalizeXraySelector(configured_transport);
+    const auto security = NormalizeXraySelector(
+        FindTransportString(stream, "security").value_or(""));
+    if (const auto* mask = FindTransportDict(stream, "finalmask")) {
+      HideDestinations();
+      if (DictHasEscapedControl(*mask))
+        Suppress();
+    }
+    if (security == "tls") {
+      if (const auto* tls = FindTransportDict(stream, "tlssettings")) {
+        const auto ech =
+            FindTransportString(*tls, "echconfiglist").value_or("");
+        if (ech.find("://") != ech.npos) {
+          HideDestinations();
+          if (HasEscapedControl(ech))
+            Suppress();
+        }
+      }
+    }
+    if (transport.empty() || transport == "tcp" || transport == "raw") {
+      AddTcpRequestPaths(stream);
+    } else if (transport == "ws" || transport == "websocket") {
+      if (const auto* settings = FindTransportDict(stream, "wssettings")) {
+        AddQueryValues(FindTransportString(*settings, "path").value_or(""),
+                       PathFormat::kUrl);
+      }
+    } else if (transport != "grpc" && transport != "httpupgrade") {
+      HideDestinations();
+      if (transport == "xhttp" || transport == "splithttp") {
+        CheckXhttpPaths(stream, follow_download);
+      } else {
+        constexpr std::pair<std::string_view, std::string_view> kOpaque[] = {
+            {"kcp", "kcpsettings"},
+            {"mkcp", "kcpsettings"},
+            {"masque", "masquesettings"},
+            {"xdrive", "xdrivesettings"},
+            {"hysteria", "hysteriasettings"}};
+        for (const auto& [selector, key] : kOpaque) {
+          if (transport == selector) {
+            if (const auto* settings = FindTransportDict(stream, key)) {
+              if (DictHasEscapedControl(*settings))
+                Suppress();
+            }
+            break;
+          }
+        }
+      }
+    }
+    if (security == "reality") {
+      if (const auto* settings = FindTransportDict(stream, "realitysettings")) {
+        AddQueryValues(FindTransportString(*settings, "spiderx").value_or(""),
+                       PathFormat::kRealityUrl);
+      }
+    }
+  }
+
+  bool HasEffectiveTransportObject(const base::DictValue& dict,
+                                   std::string_view key) {
+    bool present = false;
+    for (auto entry : dict) {
+      if (MatchesTransportKey(entry.first, key))
+        present = entry.second.is_dict();
+    }
+    return present;
+  }
+
+  void CheckXhttpPaths(const base::DictValue& stream, bool follow_download) {
+    const auto* settings = FindTransportDict(
+        stream, HasEffectiveTransportObject(stream, "xhttpsettings")
+                    ? "xhttpsettings"
+                    : "splithttpsettings");
+    if (!settings)
+      return;
+    // The XHTTP builder overwrites extra.Path with the outer path, then
+    // uses download settings from the effective object.
+    AddQueryValues(FindTransportString(*settings, "path").value_or(""),
+                   PathFormat::kXhttpPath);
+    if (!follow_download)
+      return;
+    // extra is json.RawMessage, so a present null selects an empty
+    // object and does not inherit outer download settings.
+    const base::Value* extra = nullptr;
+    for (auto entry : *settings) {
+      if (MatchesTransportKey(entry.first, "extra"))
+        extra = &entry.second;
+    }
+    const auto* effective = extra ? extra->GetIfDict() : settings;
+    if (effective) {
+      if (const auto* download =
+              FindTransportDict(*effective, "downloadsettings")) {
+        AddStreamPaths(*download, false);
+      }
+    }
+  }
+
+  void AddTcpRequestPaths(const base::DictValue& stream) {
+    const auto* settings = FindTransportDict(
+        stream, HasEffectiveTransportObject(stream, "rawsettings")
+                    ? "rawsettings"
+                    : "tcpsettings");
+    const auto* header =
+        settings ? FindTransportDict(*settings, "header") : nullptr;
+    // The upstream authenticator loader requires this exact discriminator.
+    const auto* type = header ? header->FindString("type") : nullptr;
+    if (!type || !base::EqualsCaseInsensitiveASCII(*type, "http"))
+      return;
+    const auto* request = FindTransportDict(*header, "request");
+    const auto* path = request ? FindTransportValue(*request, "path") : nullptr;
+    if (!path)
+      return;
+    if (const auto* paths = path->GetIfList()) {
+      for (const auto& item : *paths) {
+        if (const auto* text = item.GetIfString())
+          AddQueryValues(*text, PathFormat::kTcpRequestTarget);
+      }
+    } else if (const auto* text = path->GetIfString()) {
+      // The upstream StringList accepts a comma-separated scalar.
+      const std::string_view paths_text = *text;
+      base::StringViewTokenizer tokens(paths_text, ",");
+      while (!exhausted_ && tokens.GetNext())
+        AddQueryValues(tokens.token_piece(), PathFormat::kTcpRequestTarget);
+    }
+  }
+
+  void AddQueryValues(std::string_view path, PathFormat format) {
+    if (exhausted_)
+      return;
+    std::string_view fragment;
+    const size_t fragment_start = path.find('#');
+    if (fragment_start != path.npos)
+      fragment = path.substr(fragment_start + 1);
+    if (format == PathFormat::kUrl || format == PathFormat::kRealityUrl)
+      path = path.substr(0, fragment_start);
+    const size_t query = path.find('?');
+    if (query == path.npos)
+      return;
+    auto fields = path.substr(query + 1);
+    if (format == PathFormat::kXhttpPath)
+      fields = fields.substr(0, fields.find('#'));
+    if (fields.size() > kMaxQueryBytes - query_bytes_) {
+      Suppress();
+      return;
+    }
+    query_bytes_ += fields.size();
+    const bool remove_early_data =
+        format == PathFormat::kUrl &&
+        CanParseWebsocketUrl(path.substr(0, query), fragment) &&
+        ConsumesEarlyData(fields);
+    const bool reality = format == PathFormat::kRealityUrl;
+    constexpr std::string_view kRealityControls = "pctir";
+    base::StringViewTokenizer tokenizer(fields, "&");
+    while (!exhausted_ && tokenizer.GetNext()) {
+      if (query_fields_++ == kMaxQueryFields) {
+        Suppress();
+        return;
+      }
+      const auto field = tokenizer.token_piece();
+      const size_t equals = field.find('=');
+      if (reality || remove_early_data) {
+        if (!IsGoQueryField(field))
+          continue;
+        const auto key = DecodeQueryKey(field.substr(0, equals));
+        if ((reality && key.size() == 1 &&
+             kRealityControls.find(key[0]) != kRealityControls.npos) ||
+            (remove_early_data && key == "ed")) {
+          continue;
+        }
+      }
+      if (equals == field.npos)
+        continue;
+      const auto encoded = field.substr(equals + 1);
+      if (encoded.empty())
+        continue;
+      const auto decoded = base::UnescapeBinaryURLComponent(encoded);
+      // A decoded control byte could split the value across log records.
+      if (HasControlBytes(decoded)) {
+        Suppress();
+        return;
+      }
+      if (destinations_hidden_)
+        continue;
+      AddQueryValue(encoded);
+      AddQueryValue(decoded);
+      AddQueryValue(base::UnescapeBinaryURLComponent(
+          encoded, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE));
+    }
+  }
+
+  // Preserve protection for all other legacy outbound strings.
+  bool AddFields(const base::Value& value, std::string_view field = {}) {
+    if (value.is_dict())
+      return AddFields(value.GetDict());
+    if (value.is_list())
+      return std::ranges::all_of(value.GetList(), [this](const auto& item) {
+        return AddFields(item);
+      });
+    if (!value.is_string())
+      return true;
+    const auto& text = value.GetString();
+    if (HasControlBytes(text))
+      return false;
+    const bool structural = (field == "protocol" && text == "vless") ||
+                            (field == "network" && text == "tcp") ||
+                            (field == "security" && text == "reality") ||
+                            (field == "flow" && text == "xtls-rprx-vision") ||
+                            (field == "encryption" && text == "none");
+    if (!structural)
+      Add(text);
+    return true;
+  }
+
+  bool AddFields(const base::DictValue& dict) {
+    for (auto entry : dict) {
+      if (!AddFields(entry.second, entry.first))
+        return false;
+    }
+    return true;
+  }
+
+   void AddHost(std::string_view host) {
+     AddDestination(host);
+     AddDestination(CanonicalLogHost(host));
+   }
+
+  void AddQueryValue(std::string_view value) {
+    AddDestination(value);
+    const std::string trimmed = TrimEndpointWhitespace(value);
+    value = trimmed;
+    AddDestination(value);
+    AddQueryTarget(value);
+    // The access-log grammar ends its target at the first space.
+    const size_t space = value.find(' ');
+    if (space != value.npos)
+      AddQueryTarget(value.substr(0, space));
+  }
+
+  void AddQueryTarget(std::string_view value) {
+    const auto unprefixed = WithoutTargetTransport(value);
+    // A numeric suffix can be the port of a bare host named tcp or udp.
+    if (!std::ranges::all_of(unprefixed, base::IsAsciiDigit<char>))
+      value = unprefixed;
+    if (value.empty() || exhausted_)
+      return;
+    if (AddIpHost(value))
+      return;
+    if (value.find_first_of("/?#\\") == value.npos) {
+      const GURL bare("https://" + std::string(value));
+      if (bare.has_host())
+        AddHost(bare.host());
+      AddAuthorityHost(value);
+    }
+    const bool relative_authority = value.starts_with("//");
+    const GURL normalized(relative_authority ? "https:" + std::string(value)
+                                             : std::string(value));
+    // A query value can name any URL authority, regardless of the scheme.
+    if (normalized.has_host())
+      AddHost(normalized.host());
+    if (relative_authority) {
+      value.remove_prefix(2);
+    } else {
+      if (!normalized.has_scheme())
+        return;
+      const size_t scheme_length = normalized.scheme().size();
+      if (value.size() < scheme_length ||
+          !value.substr(scheme_length).starts_with("://")) {
+        return;
+      }
+      value.remove_prefix(scheme_length + 3);
+    }
+    // A malformed port or a non-special URL scheme can prevent standard
+    // host canonicalization. Extract the authority using the log's grammar.
+    AddAuthorityHost(value.substr(0, value.find_first_of("/?#\\")));
+  }
+
+  bool AddIpHost(std::string_view value) {
+    const size_t zone = value.find('%');
+    net::IPAddress address;
+    if (!address.AssignFromIPLiteral(value.substr(0, zone)))
+      return false;
+    // The Go HTTP wire authority has no IPv6 zone even when the dial uses one.
+    if (zone != value.npos && (!address.IsIPv6() || zone + 1 == value.size()))
+      return false;
+    AddDestination(CanonicalIpHost(address));
+    return true;
+  }
+
+  void AddAuthorityHost(std::string_view authority) {
+    const auto userinfo = authority.rfind('@');
+    if (userinfo != authority.npos)
+      authority.remove_prefix(userinfo + 1);
+    const GURL as_endpoint("https://" + std::string(authority));
+    if (as_endpoint.has_host())
+      AddHost(as_endpoint.host());
+    if (authority.starts_with('[')) {
+      const auto bracket = authority.find(']');
+      AddHost(authority.substr(0, bracket == authority.npos ? bracket
+                                                            : bracket + 1));
+      if (bracket != authority.npos) {
+        // Go's SplitHostPort accepts bracketed DNS names as well as IPv6.
+        const auto unbracketed =
+            TrimEndpointWhitespace(authority.substr(1, bracket - 1));
+        if (!AddIpHost(unbracketed) &&
+            unbracketed.find(':') == unbracketed.npos) {
+          const GURL canonical("https://" + unbracketed);
+          if (canonical.has_host())
+            AddHost(canonical.host());
+          AddHost(unbracketed);
+        }
+      }
+    } else {
+      AddHost(TrimEndpointWhitespace(authority.substr(0, authority.find(':'))));
+    }
+  }
+
+  void HideDestinations() {
+    AddNormalized(std::string(1, kDestinationOnly));
+    destinations_hidden_ = true;
+  }
+
+  void Suppress() {
+    *values_ = {""};
+    exhausted_ = true;
+  }
+
+  const raw_ref<std::vector<std::string>> values_;
+  size_t query_bytes_ = 0;
+  size_t query_fields_ = 0;
+  bool exhausted_ = false;
+  bool destinations_hidden_ = false;
+};
+
+}  // namespace
+
+bool CollectAccessCoreLogProtectedValues(const base::DictValue& outbound,
+                                         std::vector<std::string>& values) {
+  return ProtectedValues(values).Collect(outbound);
+}
+
 AccessCoreLog::AccessCoreLog() = default;
 AccessCoreLog::~AccessCoreLog() = default;
+
+bool AccessCoreLog::ContainsProtectedValue(
+    std::string_view text,
+    const std::vector<std::string>& secrets) {
+  return ContainsProtectedText(text, secrets, MatchScope::kRecord);
+}
+
+bool AccessCoreLog::ContainsProtectedTarget(
+    std::string_view target,
+    const std::vector<std::string>& active,
+    const std::vector<std::string>& history) {
+  if (ContainsProtectedText(target, active, MatchScope::kDestination) ||
+      ContainsProtectedText(target, history, MatchScope::kDestination)) {
+    return true;
+  }
+  if (active.empty() && history.empty())
+    return false;
+  target = WithoutTargetTransport(target);
+  // SafeTarget has already restricted this token to an authority.
+  const GURL canonical("https://" + std::string(target));
+  if (!canonical.is_valid())
+    return false;
+  const auto host = CanonicalLogHost(canonical.host());
+  return ContainsProtectedText(host, active, MatchScope::kDestination) ||
+         ContainsProtectedText(host, history, MatchScope::kDestination);
+}
 }  // namespace aegis::access

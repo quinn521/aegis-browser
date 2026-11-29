@@ -194,37 +194,6 @@ constexpr auto kInternalCanaryAnnotation = net::DefineNetworkTrafficAnnotation(
         policy_exception_justification: "Explicit internal test Profile validation."
       })");
 std::string Token() { return base::Uuid::GenerateRandomV4().AsLowercaseString(); }
-// Refuse control characters before Xray can print a multiline node field as
-// an independent diagnostic. Bound redaction work even for large configs.
-bool CollectProtectedValues(const base::Value& value,
-                            std::vector<std::string>& values,
-                            std::string_view field = {}) {
-  if (value.is_dict()) {
-    for (auto entry : value.GetDict()) {
-      if (!CollectProtectedValues(entry.second, values, entry.first))
-        return false;
-    }
-  } else if (value.is_list()) {
-    for (const auto& item : value.GetList()) {
-      if (!CollectProtectedValues(item, values))
-        return false;
-    }
-  } else if (value.is_string()) {
-    const auto& text = value.GetString();
-    if (std::any_of(text.begin(), text.end(), [](unsigned char c) {
-          return c < 0x20 || c == 0x7f;
-        }))
-      return false;
-    const bool structural = (field == "protocol" && text == "vless") ||
-                            (field == "network" && text == "tcp") ||
-                            (field == "security" && text == "reality") ||
-                            (field == "flow" && text == "xtls-rprx-vision") ||
-                            (field == "encryption" && text == "none");
-    if (!structural && !text.empty() && values.size() < 256)
-      values.push_back(base::ToLowerASCII(text));
-  }
-  return true;
-}
 }  // namespace
 
 class AccessLocalCoreManager::ShutdownHandle
@@ -568,10 +537,8 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
     std::string level = "none";
     protected_values_ = {user, password, registration_,
                          base::ToLowerASCII(base::Base64Encode(user + ":" + password))};
-    if (!CollectProtectedValues(base::Value(outbound->Clone()), protected_values_))
+    if (!CollectAccessCoreLogProtectedValues(*outbound, protected_values_))
       return false;
-    if (protected_values_.size() >= 256)
-      protected_values_ = {""};  // A saturated budget suppresses every record.
     if (input_.log_store) {
       input_.log_store->SetProtectedValues(protected_values_);
       std::tie(level, log_generation_) = input_.log_store->LaunchConfig();

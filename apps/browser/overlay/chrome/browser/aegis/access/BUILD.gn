@@ -123,12 +123,16 @@ source_set("access_core_log") {
     ]
   }
   public_deps = [ "//base" ]
+  deps = [
+    "//net",
+    "//url",
+  ]
   if (is_win) {
     sources += [
       "access_core_log_disk.h",
       "access_core_log_disk_win.cc",
     ]
-    deps = [ ":access_private_files_win" ]
+    deps += [ ":access_private_files_win" ]
   }
 }
 

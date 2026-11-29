@@ -596,3 +596,4 @@
 0596-access-check-all-shared-vless-profile-vectors.patch
 0597-access-verify-dev-share-cap.patch
 0598-access-extract-typed-core-configuration.patch
+0599-access-redact-effective-xray-query-fields.patch
