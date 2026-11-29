@@ -172,6 +172,15 @@ check_arm64_build_and_package() (
     git -C "$1" config user.email 'aegis@example.invalid'
     git -C "$1" config commit.gpgsign false
   }
+  add_gitlink() {
+    local parent="$1" name="$2" checkout="$1/$2"
+    mkdir -p "$checkout"
+    init_repo "$checkout"
+    printf 'pinned\n' > "$checkout/header.h"
+    git -C "$checkout" add header.h
+    git -C "$checkout" commit -qm 'Pinned dependency'
+    git -C "$parent" update-index --add --cacheinfo "160000,$(git -C "$checkout" rev-parse HEAD),$name"
+  }
   record_patch() {
     local checkout="$1" directory="$2"
     printf 'patched\n' > "$checkout/fixture.txt"
@@ -180,6 +189,7 @@ check_arm64_build_and_package() (
     printf 'fixture.patch\n' > "$directory/series"
   }
   init_repo "$src/v8"
+  add_gitlink "$src/v8" fixture-dependency
   printf 'base\n' > "$src/v8/fixture.txt"
   git -C "$src/v8" add fixture.txt
   git -C "$src/v8" commit -qm 'V8 base'
@@ -188,6 +198,7 @@ check_arm64_build_and_package() (
   record_patch "$src/v8" "$browser/patches-android/v8"
 
   init_repo "$src"
+  add_gitlink "$src" third_party/fixture-dependency
   printf '/out/\n/buildtools/\n/third_party/\n' > "$src/.gitignore"
   printf 'base\n' > "$src/fixture.txt"
   git -C "$src" add .gitignore fixture.txt
@@ -251,14 +262,21 @@ test "$3" = chrome_public_apk
 mkdir -p "$2/apks"
 if [ "$#" -eq 4 ]; then
   printf 'internal Alpha APK\n' > "$2/apks/ChromePublic.apk"
+  printf 'internal signature\n' > "$2/apks/ChromePublic.apk.idsig"
   if [ "${TEST_MISSING_INSTRUMENTATION:-0}" -eq 0 ]; then
     printf 'instrumentation APK\n' > "$2/apks/AegisAccessOptionsTest.apk"
+    printf 'instrumentation signature\n' > "$2/apks/AegisAccessOptionsTest.apk.idsig"
   fi
 else
   test ! -e "$2/apks/ChromePublic.apk"
+  test ! -e "$2/apks/ChromePublic.apk.idsig"
   printf '%s\n' "${TEST_DEFAULT_APK:-default APK}" > "$2/apks/ChromePublic.apk"
+  printf '%s signature\n' "${TEST_DEFAULT_APK:-default APK}" > "$2/apks/ChromePublic.apk.idsig"
   if [ "${TEST_CHANGED_INPUTS:-0}" -eq 1 ]; then
     printf '\n# changed during build\n' >> "$2/args.gn"
+  fi
+  if [ "${TEST_CHANGED_DEPENDENCY:-0}" -eq 1 ]; then
+    git -C v8/fixture-dependency commit --allow-empty -qm 'Changed V8 dependency revision'
   fi
 fi
 EOF
@@ -319,6 +337,18 @@ NODE
   cmp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
   cmp "$default_out/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
 
+  local chromium_dep="$src/third_party/fixture-dependency"
+  git -C "$chromium_dep" commit --allow-empty -qm 'Wrong Chromium dependency revision'
+  expect_failure "Chromium Git 依赖版本不符仍开始构建" "Git dependencies differ from the pinned checkout" \
+    bash "$browser/scripts/build-android.sh"
+  git -C "$chromium_dep" checkout -q --detach HEAD^
+  expect_failure "构建中切换 V8 Git 依赖仍签发回执" "Git dependencies differ from the pinned checkout" \
+    env TEST_DEFAULT_APK=unexpected TEST_CHANGED_DEPENDENCY=1 bash "$browser/scripts/build-android.sh"
+  git -C "$src/v8/fixture-dependency" checkout -q --detach HEAD^
+  cmp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
+  cmp "$default_out/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
+  grep -Fxq 'default APK signature' "$default_out/apks/ChromePublic.apk.idsig"
+
   expect_failure "输入在构建中变化仍发布 APK" "build inputs changed during compilation" \
     env TEST_DEFAULT_APK=unexpected TEST_CHANGED_INPUTS=1 bash "$browser/scripts/build-android.sh"
   cmp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
@@ -328,6 +358,7 @@ NODE
     env TEST_DEFAULT_APK=unexpected TEST_FAIL_RECEIPT=1 bash "$browser/scripts/build-android.sh"
   cmp "$default_out/.aegis-default-apk.json" "$fixture/default-receipt.json"
   cmp "$default_out/apks/ChromePublic.apk" "$fixture/dist/GCSA-aegis.apk"
+  grep -Fxq 'default APK signature' "$default_out/apks/ChromePublic.apk.idsig"
   [[ ! -e "$default_out/.aegis-apk-build.lock" ]] || fail "重建失败残留了 APK 构建锁"
 
   bash "$browser/scripts/build-android.sh" --internal-access-options alpha >/dev/null
@@ -337,6 +368,7 @@ NODE
     env TEST_MISSING_INSTRUMENTATION=1 bash "$browser/scripts/build-android.sh" --internal-access-options alpha
   [[ "$(cat "$internal_out/apks/AegisAccessOptionsTest.apk")" == "instrumentation APK" ]] || \
     fail "内部 APK 构建失败没有还原专用测试 APK"
+  grep -Fxq 'instrumentation signature' "$internal_out/apks/AegisAccessOptionsTest.apk.idsig"
   cp "$src/out/AegisAndroidInternalAlpha/apks/ChromePublic.apk" "$src/out/AegisAndroid/apks/ChromePublic.apk"
   expect_failure "标准目录中缓存的内部 APK 被接受" "receipt does not match the staged APK" \
     env DIST_DIR="$fixture/swapped-apk-dist" bash "$browser/scripts/package-android.sh"

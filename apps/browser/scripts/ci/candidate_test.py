@@ -314,14 +314,25 @@ class CandidateTests(unittest.TestCase):
             apk = output / 'apks/ChromePublic.apk'
             apk.parent.mkdir(parents=True)
             apk.write_bytes(b'cached internal apk')
+            signature = apk.with_suffix('.apk.idsig')
+            signature.write_bytes(b'cached signature')
             with self.assertRaisesRegex(ValueError, 'did not produce a new APK'):
                 with ci.fresh_android_candidate_apk(output):
                     self.assertFalse(apk.exists())
+                    self.assertFalse(signature.exists())
+            with self.assertRaisesRegex(RuntimeError, 'failure after signing'):
+                with ci.fresh_android_candidate_apk(output):
+                    apk.write_bytes(b'new apk')
+                    signature.write_bytes(b'new signature')
+                    raise RuntimeError('failure after signing')
             self.assertEqual(apk.read_bytes(), b'cached internal apk')
+            self.assertEqual(signature.read_bytes(), b'cached signature')
             with ci.fresh_android_candidate_apk(output):
                 self.assertFalse(apk.exists())
                 apk.write_bytes(b'fresh default apk')
+                signature.write_bytes(b'fresh signature')
             self.assertEqual(apk.read_bytes(), b'fresh default apk')
+            self.assertEqual(signature.read_bytes(), b'fresh signature')
             self.assertEqual(list(output.iterdir()), [apk.parent])
             self.assertEqual(default_apk.read_bytes(), b'packageable default apk')
             self.assertEqual(default_receipt.read_text(), 'default receipt')
@@ -386,7 +397,8 @@ class CandidateTests(unittest.TestCase):
                       patch.object(ci.platform, 'machine', return_value=host_arch),
                       patch.object(ci, 'candidate_pin', return_value=(pin, browser / 'patches')),
                       patch.object(ci.shutil, 'disk_usage') as usage,
-                      patch.object(ci, 'apply_if_base'), patch.object(ci, 'verify_tree', return_value='tree')):
+                      patch.object(ci, 'apply_if_base'), patch.object(ci, 'verify_tree', return_value='tree'),
+                      patch.object(ci, 'require_clean_android_dependencies')):
                     usage.return_value.free = 200 * 1024**3
                     with self.assertRaisesRegex(RuntimeError, re.escape(log)):
                         ci.build('android', evidence)

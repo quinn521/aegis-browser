@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 
-from ci.candidate import BROWSER, git, verify_tree
+from ci.candidate import BROWSER, git, require_clean_android_dependencies, verify_tree
 
 
 def verify_source(source, browser=BROWSER, platform='desktop'):
@@ -27,6 +27,8 @@ def verify_source(source, browser=BROWSER, platform='desktop'):
     chromium_tree = verify_tree(source, base, patches)
     v8_base = git(source, 'rev-parse', base + ':v8')
     v8_tree = verify_tree(source / 'v8', v8_base, patches / 'v8')
+    if platform == 'android':
+        require_clean_android_dependencies(source, browser)
     checked = 0
     # Android 的独立补丁序列已经参与完整树比对；桌面 overlay 并非其构建输入。
     overlay = sorted((browser / 'overlay').rglob('*')) if platform == 'desktop' else []

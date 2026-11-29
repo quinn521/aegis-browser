@@ -163,6 +163,11 @@ build_profile_apks() (
     names+=(AegisAccessOptionsTest.apk)
     targets+=(aegis_access_options_test_apk)
   fi
+  local -a artifacts=()
+  local name apk
+  for name in "${names[@]}"; do
+    artifacts+=("$name" "$name.idsig")
+  done
 
   ensure_depot_tools_on_path
   cd "$SRC"
@@ -178,7 +183,7 @@ build_profile_apks() (
     trap - EXIT
     set +e
     for ((index = 0; index < prepared; index++)); do
-      name="${names[$index]}"
+      name="${artifacts[$index]}"
       apk="$OUT/apks/$name"
       if [[ "$committed" == 1 ]]; then
         [[ ! -f "$backup/$name" ]] || unlink "$backup/$name"
@@ -208,10 +213,10 @@ build_profile_apks() (
   gn gen "$OUT" --args="$args"
   aegis_android_verify_gn_args "$OUT" "$profile"
 
-  local inputs name apk
+  local inputs
   inputs="$(android_apk_inputs)"
   # A restored APK may be newer than its graph. Build every required APK again.
-  for name in "${names[@]}"; do
+  for name in "${artifacts[@]}"; do
     apk="$OUT/apks/$name"
     if [[ -L "$OUT/apks" || -L "$apk" || ( -e "$apk" && ! -f "$apk" ) ]]; then
       echo "Android APK output must use real paths inside $OUT." >&2
@@ -225,9 +230,16 @@ build_profile_apks() (
 
   echo "Building Android $profile APKs at $OUT…"
   autoninja -C "$OUT" "${targets[@]}"
+  for name in "${artifacts[@]}"; do
+    apk="$OUT/apks/$name"
+    if [[ -L "$OUT/apks" || -L "$apk" || ( -e "$apk" && ! -f "$apk" ) ]]; then
+      echo "Android APK output must use real paths inside $OUT." >&2
+      exit 1
+    fi
+  done
   for name in "${names[@]}"; do
     apk="$OUT/apks/$name"
-    if [[ -L "$OUT/apks" || ! -f "$apk" || -L "$apk" ]]; then
+    if [[ ! -f "$apk" ]]; then
       echo "Missing real APK from the Android $profile build: $apk" >&2
       exit 1
     fi

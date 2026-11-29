@@ -61,27 +61,38 @@ def require_android_candidate_paths(out):
 @contextmanager
 def fresh_android_candidate_apk(out):
     apk = out / 'apks/ChromePublic.apk'
-    if apk.parent.is_symlink() or apk.is_symlink() or (apk.exists() and not apk.is_file()):
+    signature = apk.with_suffix('.apk.idsig')
+    artifacts = (apk, signature)
+    if (apk.parent.is_symlink() or (apk.parent.exists() and not apk.parent.is_dir())
+            or any(path.is_symlink() or (path.exists() and not path.is_file()) for path in artifacts)):
         raise ValueError(f'Android APK output must use real paths inside {out}')
-    backup = None
-    if apk.is_file():
-        backup = Path(tempfile.mkdtemp(prefix='.aegis-candidate-apk-', dir=out)) / apk.name
-        apk.rename(backup)
+    backup = Path(tempfile.mkdtemp(prefix='.aegis-candidate-apk-', dir=out))
+    prepared = []
     try:
+        for path in artifacts:
+            if path.is_file():
+                path.rename(backup / path.name)
+            prepared.append(path)
         yield
-        if apk.parent.is_symlink() or apk.is_symlink() or not apk.is_file():
+        if apk.parent.is_symlink() or not apk.is_file() or any(path.is_symlink() for path in artifacts):
             raise ValueError(f'Android candidate build did not produce a new APK: {apk}')
+        if signature.exists() and not signature.is_file():
+            raise ValueError(f'Android candidate produced an invalid APK signature path: {signature}')
     except BaseException:
-        if not apk.parent.is_symlink() and (not apk.is_dir() or apk.is_symlink()):
-            apk.unlink(missing_ok=True)
-            if backup:
-                backup.rename(apk)
-                backup.parent.rmdir()
+        if not apk.parent.is_symlink() and (not apk.parent.exists() or apk.parent.is_dir()):
+            for path in prepared:
+                if not path.is_dir() or path.is_symlink():
+                    path.unlink(missing_ok=True)
+                    old = backup / path.name
+                    if old.is_file():
+                        old.rename(path)
         raise
     else:
-        if backup:
-            backup.unlink()
-            backup.parent.rmdir()
+        for path in prepared:
+            (backup / path.name).unlink(missing_ok=True)
+    finally:
+        if not any(backup.iterdir()):
+            backup.rmdir()
 
 
 def system_tool(name):
@@ -172,6 +183,17 @@ def verify_tree(src, base, patches):
         if expected != actual:
             raise ValueError('构建机源码与本次候选补丁不一致，禁止编译旧源码')
         return actual
+
+
+def require_clean_android_dependencies(src, browser):
+    # V8 has its own patched tree. Verify its dependencies separately from Chromium's gitlinks.
+    excludes = browser / 'config/source-identity-excludes'
+    offline = dict(os.environ, GIT_NO_LAZY_FETCH='1')
+    for checkout, paths in ((src, ('.', ':(exclude)v8')), (src / 'v8', ('.',))):
+        status = git(checkout, '-c', f'core.excludesFile={excludes}', 'status', '--porcelain',
+                     '--untracked-files=all', '--ignore-submodules=none', '--', *paths, env=offline)
+        if status:
+            raise ValueError(f'Android source or Git dependencies differ from the pinned checkout: {checkout}\n{status}')
 
 
 def read_candidate_pin(name, browser=BROWSER, *, require_override=False):
@@ -312,6 +334,8 @@ def build(name, evidence):
             v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')
             apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log')
             v8_tree = verify_tree(src / 'v8', v8_base, patches / 'v8')
+            if name == 'android':
+                require_clean_android_dependencies(src, BROWSER)
             out.mkdir(parents=True, exist_ok=True)
             tracking = out / '.aegis-ci'
             tracking.mkdir(exist_ok=True)
@@ -362,6 +386,8 @@ def build(name, evidence):
                 with fresh_android_candidate_apk(out) if name == 'android' else nullcontext():
                     run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets],
                         src, evidence / 'build.log', src, minimum)
+                    if name == 'android':
+                        require_clean_android_dependencies(src, BROWSER)
                 result['build'] = 'passed'
                 if name != 'android':
                     for target in targets[1:3]:
@@ -406,6 +432,8 @@ def build(name, evidence):
                     if (git(checkout, 'rev-parse', 'HEAD^{tree}') != expected
                             or git(checkout, 'status', '--porcelain', '--ignore-submodules=all')):
                         raise ValueError('验收期间Chromium或V8源码发生变化')
+                if name == 'android':
+                    require_clean_android_dependencies(src, BROWSER)
                 result.update(status='candidate_validated', nativeTests='passed', runtimeAcceptance='passed')
             finally:
                 if old_args is None:
