@@ -22,7 +22,7 @@ BROWSER = ROOT / 'apps/browser'
 PLATFORMS = {
     'mac': ('Mac', 'Darwin', {'arm64'}, 'aegis-release.gn', 'AegisRelease'),
     'windows': ('Windows', 'Windows', {'amd64', 'x86_64'}, 'aegis-windows.gn', 'AegisRelease'),
-    'android': ('Android', 'Linux', {'aarch64', 'arm64', 'amd64', 'x86_64'}, 'aegis-android.gn', 'AegisAndroid'),
+    'android': ('Android', 'Linux', {'aarch64', 'arm64', 'amd64', 'x86_64'}, 'aegis-android.gn', 'AegisAndroidCandidate'),
 }
 REQUIRED_CHECKS = {'native_tests', 'browser_smoke', 'actor_permissions', 'v8_security_regressions'}
 
@@ -48,6 +48,12 @@ def sha256(path):
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def require_android_candidate_paths(out):
+    for path in (out.parent, out, out / 'args.gn', out / '.aegis-ci', out / 'apks'):
+        if path.is_symlink():
+            raise ValueError(f'Android candidate output must not use symlinks: {path}')
 
 
 @contextmanager
@@ -291,17 +297,19 @@ def build(name, evidence):
         minimum = max(30, int(config.get('minFreeGiB', 100)))
         if shutil.disk_usage(src).free < minimum * 1024**3:
             raise ValueError('可用空间不足；不会自动清理源码、缓存或旧产物')
-        if (src / 'out' / out_name / '.aegis/build.lock').exists():
+        out = src / 'out' / out_name
+        if (out / '.aegis/build.lock').exists():
             raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
         lock = src.parent / '.aegis-ci-lock'
         lock.mkdir()  # 已存在时停止，不删除其他运行留下的锁。
         try:
+            if name == 'android':
+                require_android_candidate_paths(out)
             apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log')
             source_tree = verify_tree(src, pin['commit'], patches)
             v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')
             apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log')
             v8_tree = verify_tree(src / 'v8', v8_base, patches / 'v8')
-            out = src / 'out' / out_name
             out.mkdir(parents=True, exist_ok=True)
             tracking = out / '.aegis-ci'
             tracking.mkdir(exist_ok=True)

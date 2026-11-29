@@ -44,7 +44,7 @@ Mac 大规格机器公布存储仍为 14 GB，完整 Mac 构建暂沿用现有�
 | --- | --- | --- | --- |
 | Mac ARM64 | `self-hosted`, `macOS`, `ARM64`, `aegis-upstream` | `src/out/AegisRelease` | ad-hoc 签名 App 的 ZIP |
 | Windows x64 | `self-hosted`, `Windows`, `X64`, `aegis-upstream` | `src/out/AegisRelease` | `mini_installer.exe`，非正式签名发行包 |
-| Android ARM64 | `self-hosted`, `Linux`, `ARM64`, `aegis-upstream`, `aegis-android-linux-arm64` | `src/out/AegisAndroid` | `ChromePublic.apk`，非 Play 发布 |
+| Android ARM64 | `self-hosted`, `Linux`, `ARM64`, `aegis-upstream`, `aegis-android-linux-arm64` | `src/out/AegisAndroidCandidate` | `ChromePublic.apk`，非 Play 发布 |
 
 三台专用机器需预装 Python 3.12+、Git、对应 Chromium 工具链和系统依赖。Android runner 通过 QEMU 执行候选固定的 Linux x86-64 工具链。开发前期用这条 QEMU 路径构建和验收，后期切到原生 x86-64 Linux。三平台候选作业构建默认产品 APK，S1 的内部 Alpha 和专用测试 APK 使用显式构建配置。设备验收在专用 arm64 设备上进行。[Android 构建说明](../apps/browser/docs/android.zh-CN.md)
 

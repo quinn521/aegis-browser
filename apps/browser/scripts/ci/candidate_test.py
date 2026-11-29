@@ -287,11 +287,32 @@ class CandidateTests(unittest.TestCase):
             self.assertFalse(result['releaseReady'])
             self.assertEqual(result['runtimeAcceptance'], 'pending')
 
+    @unittest.skipIf(ci.os.name == 'nt', 'Android 候选使用 Linux 工具')
+    def test_android_candidate_rejects_symlinked_output_roots(self):
+        for link_output_root in (True, False):
+            with self.subTest(link_output_root=link_output_root), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                output = root / 'src/out/AegisAndroidCandidate'
+                link = output.parent if link_output_root else output
+                link.parent.mkdir(parents=True)
+                target = root / 'existing'
+                target.mkdir()
+                link.symlink_to(target, target_is_directory=True)
+                with self.assertRaisesRegex(ValueError, re.escape(str(link))):
+                    ci.require_android_candidate_paths(output)
+                self.assertEqual(list(target.iterdir()), [])
+
     def test_android_candidate_requires_ninja_to_replace_cached_apk(self):
         with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory)
+            root = Path(directory)
+            default_apk = root / 'AegisAndroid/apks/ChromePublic.apk'
+            default_apk.parent.mkdir(parents=True)
+            default_apk.write_bytes(b'packageable default apk')
+            default_receipt = default_apk.parent.parent / '.aegis-default-apk.json'
+            default_receipt.write_text('default receipt')
+            output = root / ci.PLATFORMS['android'][-1]
             apk = output / 'apks/ChromePublic.apk'
-            apk.parent.mkdir()
+            apk.parent.mkdir(parents=True)
             apk.write_bytes(b'cached internal apk')
             with self.assertRaisesRegex(ValueError, 'did not produce a new APK'):
                 with ci.fresh_android_candidate_apk(output):
@@ -302,6 +323,8 @@ class CandidateTests(unittest.TestCase):
                 apk.write_bytes(b'fresh default apk')
             self.assertEqual(apk.read_bytes(), b'fresh default apk')
             self.assertEqual(list(output.iterdir()), [apk.parent])
+            self.assertEqual(default_apk.read_bytes(), b'packageable default apk')
+            self.assertEqual(default_receipt.read_text(), 'default receipt')
 
     @unittest.skipIf(ci.os.name == 'nt', 'Android 候选使用 Linux 工具')
     def test_android_candidate_rejects_unsupported_profiles_before_ninja(self):
