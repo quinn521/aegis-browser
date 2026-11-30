@@ -424,17 +424,13 @@ if [[ -n "$sync_architecture" ]]; then
     exit 1
   fi
   sync_architecture_file="$(mktemp "$sync_architecture_marker.XXXXXX")"
-  printf '%s\n' "$sync_architecture" > "$sync_architecture_file"
-  # Publish the checkout binding before its marker, while the sync lock is held.
-  binding_file="$(mktemp "$sync_architecture_marker.checkout.XXXXXX")"
-  python3 -B - "$ROOT_DIR/scripts" "$src" "$sync_architecture_file" > "$binding_file" <<'PYTHON'
+  python3 -B - "$ROOT_DIR/scripts" "$src" "$sync_architecture" > "$sync_architecture_file" <<'PYTHON'
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
-from ci.candidate import android_mount_binding
-print(android_mount_binding(Path(sys.argv[2]), Path(sys.argv[3])))
+from ci.candidate import android_sync_record
+print(android_sync_record(Path(sys.argv[2]), sys.argv[3]))
 PYTHON
-  mv -f "$binding_file" "$sync_architecture_marker.checkout"
   mv -f "$sync_architecture_file" "$sync_architecture_marker"
   echo "Recorded Android gclient host architecture: $sync_architecture"
 fi

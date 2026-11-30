@@ -878,6 +878,20 @@ class CandidateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'ninja_package'):
                 ci.verify_android_tool_versions(cold, {'ninja_package': 'other'}, sync_source)
 
+    def test_read_only_named_custom_variables(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / '.gclient'
+            literal = 'settings = {"checkout_android": False}\nsolutions = [{"name": "src", "custom_vars": settings}]\n'
+            config.write_text(literal)
+            for selection_only in (False, True):
+                profile, _ = ci.android_gclient_profile(root / 'src', 'x64', require_android=False, selection_only=selection_only)
+                self.assertFalse(profile['checkout_android'])
+            for change in ('settings.update({"checkout_android": True})', 'settings["checkout_android"] = True'):
+                config.write_text(literal + change)
+                with self.assertRaises(ValueError):
+                    ci.read_gclient_configuration(config, selection_only=True)
+
     def test_named_platform_literals_and_unresolved_mutations(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

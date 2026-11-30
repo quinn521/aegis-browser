@@ -680,14 +680,17 @@ for (const profile of report.profiles) {
 }
 NODE
   local marker="$CHROMIUM_ROOT/.aegis-android-sync-architecture" mounted="$fixture/mounted-checkout"
-  PYTHONPATH="$browser/scripts" python3 -B -c 'from ci.candidate import android_mount_binding
+  PYTHONPATH="$browser/scripts" python3 -B -c 'from ci.candidate import android_sync_record
 from pathlib import Path
 import sys
-print(android_mount_binding(*map(Path, sys.argv[1:])))' "$src" "$marker" > "$marker.checkout"
+print(android_sync_record(Path(sys.argv[1]), "x64"))' "$src" > "$marker"
   mv "$src" "$mounted"
   CHROMIUM_SRC="$mounted" DIST_DIR="$fixture/real-mounted-dist" bash "$browser/scripts/package-android.sh" >/dev/null
   cmp "$mounted/out/AegisAndroid/apks/ChromePublic.apk" "$fixture/real-mounted-dist/GCSA-aegis.apk"
-  mv "$mounted" "$src"
+  mkdir "$fixture/container"
+  mv "$mounted" "$fixture/container/src"
+  CHROMIUM_SRC="$fixture/container/src" TEST_VERIFY_SET_LOCK=1 node "$writer" --verify-android-set alpha >/dev/null
+  mv "$fixture/container/src" "$src"
   local test_apk="$internal_tree/apks/AegisAccessOptionsTest.apk"
   cp -p "$test_apk" "$fixture/saved-test.apk"
   printf 'changed test payload\n' >> "$test_apk"
@@ -1003,11 +1006,13 @@ EOF
   [[ -e "$cold_probe/repaired" ]] || fail "首次 vpython 失败未重新应用修复"
   [[ ! -e "$lock" ]] || fail "成功的同步没有释放锁"
   [[ "$(cat "$script_root/checkout-path")" == /fixtures/desktop-checkout ]] || fail "成功的同步改写了桌面标记"
-  [[ "$(cat "$marker")" == x64 ]] || fail "成功的同步未登记 gclient 架构"
+  local bound_record
+  bound_record="$(cat "$marker")"
+  [[ "$bound_record" =~ ^v2[[:space:]]x64[[:space:]][0-9]+:[0-9]+$ ]] || fail "成功的同步未登记 gclient 架构"
   expect_failure "ARM64 用户空间继续同步没有 DEPS 的冷 checkout" "Android sync requires x64 Linux gclient" \
     env CHROMIUM_ROOT="$sync_checkout" TEST_GCLIENT_ARCH=arm64 \
       bash "$script_root/scripts/fetch-chromium.sh" --android-sync
-  [[ "$(cat "$marker")" == x64 && ! -e "$lock" ]] || fail "宿主探测失败更改了上次成功记录或保留了锁"
+  [[ "$(cat "$marker")" == "$bound_record" && ! -e "$lock" ]] || fail "宿主探测失败更改了上次成功记录或保留了锁"
   printf 'x64\n' > "$marker"
 
   local src="$sync_checkout/src"
@@ -1054,7 +1059,7 @@ EOF
   grep -Fxq "$sync_pin" "$src/.git/shallow" || fail "换 pin 时未保持浅获取"
   grep -Fxq '# pinned DEPS revision' "$src/DEPS" || fail "x64 同步沿用了旧版本 DEPS"
   git -C "$src" show HEAD:DEPS | cmp - "$src/DEPS"
-  [[ "$(git -C "$src" ls-files -v DEPS)" == "H DEPS" && "$(cat "$marker")" == x64 ]] || \
+  [[ "$(git -C "$src" ls-files -v DEPS)" == "H DEPS" && "$(cat "$marker")" == "$bound_record" ]] || \
     fail "x64 同步没有恢复原始 DEPS 和索引状态"
 
   printf '# local edit\n' >> "$src/DEPS"

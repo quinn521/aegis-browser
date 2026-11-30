@@ -2,6 +2,9 @@
 # 把 ChromePublic.apk 拷成可侧载的 GCSA-aegis.apk（包名 com.gcsa.aegis）。
 set -euo pipefail
 export GIT_NO_REPLACE_OBJECTS=1
+if [[ -n "${CHROMIUM_SRC:-}" && -z "${CHROMIUM_ROOT:-}" ]]; then
+  CHROMIUM_ROOT="$(dirname "$CHROMIUM_SRC")"
+fi
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 SRC="${CHROMIUM_SRC:-$CHROMIUM_ROOT/src}"
@@ -92,9 +95,8 @@ for protected_path in "$SRC" "$OUT" "$APK_DIR" "$APK_SRC"; do
   fi
 done
 PACKAGE_LOCK="$dist_parent/.aegis-android-package.lock"
-sync_root="${SRC%/*}"
-if [[ "${SRC##*/}" != src ]]; then sync_root="$(cd "$CHROMIUM_ROOT" && pwd -P)"; fi
-source_lock="$sync_root/.aegis-ci-lock"
+CHROMIUM_ROOT="$(cd "$CHROMIUM_ROOT" && pwd -P)"
+source_lock="$CHROMIUM_ROOT/.aegis-ci-lock"
 for lock_path in "$PACKAGE_LOCK" "$source_lock"; do
   if paths_overlap "$DIST_ROOT" "$lock_path"; then
     echo "DIST_DIR must not overlap an Android build or package lock: $DIST_ROOT" >&2

@@ -210,16 +210,14 @@ def local_gclient_value(node, constants=None):
 
 
 def android_sync_root(src):
-    if src.name != 'src' and os.environ.get('CHROMIUM_ROOT'):
+    if os.environ.get('CHROMIUM_ROOT'):
         return Path(os.environ['CHROMIUM_ROOT']).resolve(strict=True)
     return src.parent
 
 
-def android_mount_binding(src, marker):
-    # A Linux bind mount preserves the source directory's filesystem identity.
-    # Include the marker identity so a replacement record cannot reuse an old binding.
-    checkout, record = src.stat(), marker.stat()
-    return f'v1 {checkout.st_dev}:{checkout.st_ino} {record.st_dev}:{record.st_ino}:{record.st_mtime_ns}'
+def android_sync_record(src, architecture):
+    checkout = src.stat()
+    return f'v2 {architecture} {checkout.st_dev}:{checkout.st_ino}'
 
 
 def android_sync_architecture(src):
@@ -234,17 +232,24 @@ def android_sync_architecture(src):
                          'Otherwise repeat the documented Android sync.')
     if not marker.is_file():
         raise ValueError(f'Android sync architecture marker must be a regular file: {marker}')
-    binding = marker.with_suffix('.checkout')
-    if binding.is_symlink() or binding.exists():
-        if (binding.is_symlink() or not binding.is_file()
-                or binding.read_text(encoding='ascii').strip() != android_mount_binding(src, marker)):
-            raise ValueError(f'Android sync record belongs to a different checkout than {src}')
-    elif src.name != 'src':
-        # Old sync markers did not bind a directory identity.
-        original = root / 'src'
-        if not (original.is_dir() and not original.is_symlink() and original.samefile(src)):
-            raise ValueError(f'Android sync record belongs to the configured src solution, not {src}')
-    value = marker.read_text(encoding='utf-8').strip().lower()
+    value = marker.read_text(encoding='ascii').strip()
+    if value.startswith('v2'):
+        if value != android_sync_record(src, 'x64'):
+            raise ValueError(f'Android sync record is incomplete or belongs to a different checkout than {src}')
+        value = 'x64'
+    else:
+        # Earlier records either carried a separately bound marker or only the architecture.
+        binding = marker.with_suffix('.checkout')
+        if binding.is_symlink() or binding.exists():
+            checkout, record = src.stat(), marker.stat()
+            expected = f'v1 {checkout.st_dev}:{checkout.st_ino} {record.st_dev}:{record.st_ino}:{record.st_mtime_ns}'
+            if binding.is_symlink() or not binding.is_file() or binding.read_text(encoding='ascii').strip() != expected:
+                raise ValueError(f'Android sync record belongs to a different checkout than {src}')
+        else:
+            original = root / 'src'
+            if not (original.is_dir() and not original.is_symlink() and original.samefile(src)):
+                raise ValueError(f'Android sync record belongs to the configured src solution, not {src}')
+        value = value.lower()
     architecture = {'aarch64': 'arm64', 'amd64': 'x64', 'x86_64': 'x64'}.get(value, value)
     if architecture != 'x64':
         raise ValueError(f'Android builds require an x64 gclient sync record: {marker}. '
@@ -536,6 +541,11 @@ def read_gclient_configuration(gclient, selection_only=False):
                     for target in statement.targets:
                         if isinstance(value, ast.Constant):
                             constants[target.id] = value.value
+                        elif isinstance(value, ast.Dict):
+                            try:
+                                constants[target.id] = ast.literal_eval(value)
+                            except (ValueError, TypeError):
+                                constants.pop(target.id, None)
                         elif statement in platform_literals:
                             constants[target.id] = ast.literal_eval(value)
                         elif isinstance(value, ast.Name) and value.id in constants:
@@ -1148,7 +1158,8 @@ def build(name, evidence):
         if platform.system() != host or host_arch not in arch:
             raise ValueError(f'{name} 构建机系统或架构不匹配')
         src = Path(config['sourceRoot']).resolve(strict=True)
-        if not (src / 'BUILD.gn').is_file() or not (src.parent / '.gclient').is_file():
+        sync_root = android_sync_root(src) if name == 'android' else src.parent
+        if not (src / 'BUILD.gn').is_file() or not (sync_root / '.gclient').is_file():
             raise ValueError('需要独立、已同步依赖的 Chromium 候选源码')
         report = json.loads((evidence / 'upstream/latest.json').read_text())
         minimum = max(30, int(config.get('minFreeGiB', 100)))
@@ -1159,7 +1170,7 @@ def build(name, evidence):
             require_android_candidate_paths(out)
         if (out / '.aegis/build.lock').exists():
             raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
-        lock = src.parent / '.aegis-ci-lock'
+        lock = sync_root / '.aegis-ci-lock'
         lock.mkdir()  # 已存在时停止，不删除其他运行留下的锁。
         try:
             if name == 'android':

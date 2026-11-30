@@ -1211,7 +1211,7 @@ function verifyAndroidAcceptanceSet(channel) {
   assert(internalAndroidOutputs.has(channel), 'Android acceptance set requires alpha or debug');
   process.env.AEGIS_IDENTITY_TARGET = 'android';
   const src = configuredChromiumSource();
-  const root = basename(src) === 'src' || !process.env.CHROMIUM_ROOT ? dirname(src) : realpathSync(process.env.CHROMIUM_ROOT);
+  const root = process.env.CHROMIUM_ROOT ? realpathSync(process.env.CHROMIUM_ROOT) : dirname(src);
   const lock = join(root, '.aegis-ci-lock');
   const signals = {SIGHUP: 129, SIGINT: 130, SIGTERM: 143};
   for (const [signal, code] of Object.entries(signals)) {
@@ -1583,6 +1583,7 @@ function runSelfTest() {
 }
 
 function main() {
+  if (process.env.CHROMIUM_ROOT) process.env.CHROMIUM_ROOT = resolve(process.env.CHROMIUM_ROOT);
   if (process.argv[2] === '--verify-android-set') {
     assert(process.argv.length === 4, 'verify-android-set requires exactly one channel');
     process.stdout.write(`${JSON.stringify(verifyAndroidAcceptanceSet(process.argv[3]), null, 2)}\n`);

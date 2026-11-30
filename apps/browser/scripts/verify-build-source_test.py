@@ -193,9 +193,12 @@ class SourceTests(unittest.TestCase):
 
     def test_replaced_canonical_checkout_cannot_inherit_bound_record(self):
         self.prepare_android()
-        from ci.candidate import android_mount_binding
+        from ci.candidate import android_sync_record
         marker = self.src.parent / '.aegis-android-sync-architecture'
-        marker.with_suffix('.checkout').write_text(android_mount_binding(self.src, marker))
+        marker.write_text('v2 x64')
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            check.android_sync_architecture(self.src)
+        marker.write_text(android_sync_record(self.src, 'x64'))
         old = self.src.with_name('old')
         self.src.rename(old)
         self.src.mkdir()
