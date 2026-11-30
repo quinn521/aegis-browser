@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 在 Linux 上编 chrome_public_apk。macOS 会立刻退出并说明原因。
 set -euo pipefail
+export GIT_NO_REPLACE_OBJECTS=1
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 SRC="$CHROMIUM_ROOT/src"

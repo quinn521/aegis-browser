@@ -63,7 +63,7 @@ function run(command, args, cwd, {binary = false} = {}) {
   const result = spawnSync(command, args, {
     cwd,
     encoding: binary ? undefined : 'utf8',
-    env: {...process.env, DEPOT_TOOLS_UPDATE: '0'},
+    env: {...process.env, DEPOT_TOOLS_UPDATE: '0', GIT_NO_REPLACE_OBJECTS: '1'},
     maxBuffer: 64 * 1024 * 1024,
   });
   if (result.status !== 0) {
@@ -80,7 +80,7 @@ function runWithInput(command, args, cwd, input) {
   const result = spawnSync(command, args, {
     cwd,
     encoding: 'utf8',
-    env: {...process.env, DEPOT_TOOLS_UPDATE: '0'},
+    env: {...process.env, DEPOT_TOOLS_UPDATE: '0', GIT_NO_REPLACE_OBJECTS: '1'},
     input,
     maxBuffer: 64 * 1024 * 1024,
   });

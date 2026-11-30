@@ -5,6 +5,7 @@
 # Bootstraps src from GitHub (not googlesource) to avoid 100MB+ refs/changes ads.
 # Uses a shallow tag fetch + retries — full partial clones often drop mid-transfer via proxy.
 set -euo pipefail
+export GIT_NO_REPLACE_OBJECTS=1
 explicit_chromium_root="${CHROMIUM_ROOT:-}"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 

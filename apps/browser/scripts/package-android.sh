@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 把 ChromePublic.apk 拷成可侧载的 GCSA-aegis.apk（包名 com.gcsa.aegis）。
 set -euo pipefail
+export GIT_NO_REPLACE_OBJECTS=1
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 SRC="${CHROMIUM_SRC:-$CHROMIUM_ROOT/src}"

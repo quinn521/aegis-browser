@@ -43,7 +43,7 @@ def plan_from_env():
 
 
 def git_output(*args):
-    return subprocess.check_output(['git', *args], cwd=ROOT, text=True).strip()
+    return subprocess.check_output(['git', '--no-replace-objects', *args], cwd=ROOT, text=True).strip()
 
 
 def source_identity(root=ROOT):
@@ -63,7 +63,7 @@ def verify_bundle_shell_drivers(root, product_commit):
     for name in ('build-android.sh', 'common.sh'):
         relative = 'apps/browser/scripts/' + name
         path = root / relative
-        committed = subprocess.check_output(['git', 'show', f'{product_commit}:{relative}'], cwd=root)
+        committed = subprocess.check_output(['git', '--no-replace-objects', 'show', f'{product_commit}:{relative}'], cwd=root)
         require(not path.is_symlink() and path.is_file() and path.read_bytes() == committed,
                 f'Android App Bundle source driver differs from the producer commit: {relative}')
 

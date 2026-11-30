@@ -282,6 +282,22 @@ def read_only_gclient_setting_call(node):
             and all(isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in node.args))
 
 
+def desktop_dependency_update(statement):
+    if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
+        return False
+    call = statement.value
+    if (not isinstance(call.func, ast.Attribute) or call.func.attr != 'update'
+            or len(call.args) != 1 or call.keywords):
+        return False
+    path = gclient_solution_override_path(call.func.value)
+    if not path or path[1:] != ('custom_deps', None):
+        return False
+    try:
+        return isinstance(ast.literal_eval(call.args[0]), dict)
+    except (TypeError, ValueError):
+        return False
+
+
 def unrelated_gclient_conditional(statement, fields, selection_only):
     """Admit conditionals limited to settings outside checkout selection."""
     allowed = (ast.If, ast.Assign, ast.Name, ast.Load, ast.Store, ast.Constant,
@@ -290,8 +306,10 @@ def unrelated_gclient_conditional(statement, fields, selection_only):
     pending = [statement]
     while pending:
         node = pending.pop()
+        if selection_only and desktop_dependency_update(node):
+            continue
         if selection_only and isinstance(node, ast.Assign):
-            override = gclient_solution_override_path(node)
+            override = gclient_solution_override_path(node.targets[0]) if len(node.targets) == 1 else None
             if override:
                 _, field, name = override
                 if field == 'name' or (field == 'custom_vars' and name in (None, 'checkout_android')):
@@ -308,10 +326,7 @@ def unrelated_gclient_conditional(statement, fields, selection_only):
     return True
 
 
-def gclient_solution_override_path(statement):
-    if len(statement.targets) != 1:
-        return None
-    target = statement.targets[0]
+def gclient_solution_override_path(target):
     keys = []
     while isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant):
         keys.append(target.slice.value)
@@ -330,7 +345,7 @@ def gclient_solution_override_path(statement):
 
 
 def apply_gclient_solution_override(configuration, statement, constants, selection_only):
-    override = gclient_solution_override_path(statement)
+    override = gclient_solution_override_path(statement.targets[0]) if len(statement.targets) == 1 else None
     if override is None:
         return False
     index, field, name = override
@@ -400,6 +415,8 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
                     raise ValueError(f'Unsupported gclient selection import: {gclient}:{statement.lineno}')
                 for name in aliases:
                     constants.pop(name, None)
+            elif selection_only and desktop_dependency_update(statement):
+                continue
             elif isinstance(statement, ast.If) and unrelated_gclient_conditional(statement, selected_fields, selection_only):
                 for node in ast.walk(statement):
                     if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):

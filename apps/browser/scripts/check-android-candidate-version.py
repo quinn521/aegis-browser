@@ -3,7 +3,6 @@ import datetime as dt
 from importlib import import_module
 from pathlib import Path
 import sys
-from subprocess import TimeoutExpired
 
 upstream = import_module("check-chromium-upstream")
 
@@ -22,10 +21,14 @@ def check(output):
             tag = upstream.verified_tag(android["version"], android["commit"], {})
             report["sources"]["AndroidTag"] = tag
             report["candidates"]["Android"] = {**android, "tagUrl": tag["url"]}
-        except (KeyError, ValueError, RuntimeError, OSError, TimeoutExpired) as error:
+        except Exception as error:
             report["errors"].append({"source": "Android", "message": str(error)})
     report["status"] = "incomplete" if report["errors"] else "checked"
     output.mkdir(parents=True, exist_ok=True)
+    sources = output / "sources"
+    sources.mkdir(exist_ok=True)
+    for payload in payloads.values():
+        upstream.atomic_json(sources / (upstream.digest(payload) + ".json"), payload)
     upstream.atomic_json(output / "latest.json", report)
     return report
 

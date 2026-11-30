@@ -725,6 +725,15 @@ class CandidateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ci.android_gclient_profile(root / 'src', 'x64', verify_sync=True)
 
+    def test_desktop_dependency_dictionary_update_preserves_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / '.gclient'
+            config.write_text('target_os = ["mac"]\nsolutions = [{"name":"src","custom_deps":{}}]\n'
+                              'solutions[0]["custom_deps"].update({"src/optional": None})\n')
+            profile, _ = ci.android_gclient_profile(root / 'src', 'x64', require_android=False, selection_only=True)
+            self.assertFalse(profile['checkout_android'])
+
     def test_gclient_literal_solution_replacements_match_inline_fields(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

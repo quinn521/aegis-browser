@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export GIT_NO_REPLACE_OBJECTS=1
 android_patch=0
 case "$#:${1:-}" in
   0:) ;;

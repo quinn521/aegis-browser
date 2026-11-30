@@ -162,6 +162,7 @@ try {
     'apps/browser/scripts/audit-reading-research.py',
     'apps/browser/scripts/build_capacity.py',
     'apps/browser/scripts/build_processes.py',
+    'apps/browser/scripts/check-android-candidate-version.py',
     'apps/browser/scripts/check-chromium-upstream.py',
     'apps/browser/scripts/check-keychain-upgrade.py',
     'apps/browser/scripts/ci/candidate.py',
