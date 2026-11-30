@@ -366,6 +366,25 @@ def apply_gclient_solution_override(configuration, statement, constants, selecti
     return True
 
 
+def gclient_platform_literals(statements, selected_fields):
+    """Find literal platform sequences used only as inputs to platform selection."""
+    literals = {}
+    other_uses = set()
+    for statement in statements:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
+            name = statement.targets[0].id
+            value = statement.value
+            if isinstance(value, (ast.List, ast.Tuple)) and all(
+                    isinstance(item, ast.Constant) and isinstance(item.value, str) for item in value.elts):
+                literals[statement] = name
+                continue
+            if name in selected_fields and name in ('target_os', 'target_cpu') and isinstance(value, ast.Name):
+                continue
+        # Includes augmented assignments, indexed writes, calls and escaped aliases.
+        other_uses.update(node.id for node in ast.walk(statement) if isinstance(node, ast.Name))
+    return {statement for statement, name in literals.items() if name not in other_uses}
+
+
 def android_gclient_profile(src, sync_architecture, *, require_android=True, verify_sync=False, selection_only=False):
     """Resolve the gclient checkout selection independently of the GN compiler host."""
     configuration = {}
@@ -374,7 +393,9 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
     fields = {'target_os', 'target_os_only', 'target_cpu', 'target_cpu_only', 'solutions'}
     selected_fields = {'target_os', 'solutions'} if selection_only else fields
     if gclient.is_file():
-        for statement in ast.parse(gclient.read_bytes(), filename=str(gclient)).body:
+        statements = ast.parse(gclient.read_bytes(), filename=str(gclient)).body
+        platform_literals = gclient_platform_literals(statements, selected_fields)
+        for statement in statements:
             # The literal reader does not track shared mutable Python objects.
             if isinstance(statement, (ast.Assign, ast.AugAssign)) and any(
                     isinstance(node, ast.Name) and node.id in selected_fields for node in ast.walk(statement.value)):
@@ -392,6 +413,8 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
                     for target in statement.targets:
                         if isinstance(value, ast.Constant):
                             constants[target.id] = value.value
+                        elif statement in platform_literals:
+                            constants[target.id] = ast.literal_eval(value)
                         elif isinstance(value, ast.Name) and value.id in constants:
                             constants[target.id] = constants[value.id]
                         else:

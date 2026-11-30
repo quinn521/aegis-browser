@@ -779,6 +779,24 @@ class CandidateTests(unittest.TestCase):
                     self.assertEqual(profile['checkout_android'], target == 'android')
                     self.assertEqual(excluded, set())
 
+    def test_named_platform_literals_and_unresolved_mutations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / '.gclient'
+            for literal, is_android in (("['mac']", False), ("('android',)", True)):
+                config.write_text(f'platforms = {literal}\ntarget_os = platforms\n')
+                for selection_only in (False, True):
+                    profile, _ = ci.android_gclient_profile(
+                        root / 'src', 'x64', require_android=False, selection_only=selection_only)
+                    self.assertEqual(profile['checkout_android'], is_android)
+                    self.assertEqual(profile['checkout_mac'], not is_android)
+            for mutation in ('platforms += ["android"]', 'platforms.append("android")',
+                             'alias = platforms\nalias += ["android"]', 'target_cpu = platforms\ntarget_cpu += ["android"]'):
+                with self.subTest(mutation=mutation):
+                    config.write_text('platforms = ["mac"]\ntarget_os = platforms\n' + mutation)
+                    with self.assertRaises(ValueError):
+                        ci.android_gclient_profile(root / 'src', 'x64', require_android=False, selection_only=True)
+
     def test_gclient_selection_rejects_mutable_aliases(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
