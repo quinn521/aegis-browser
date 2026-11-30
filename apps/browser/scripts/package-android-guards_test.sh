@@ -939,7 +939,7 @@ EOF
   expect_failure "ARM64 用户空间继续同步没有 DEPS 的冷 checkout" "Android sync requires x64 Linux gclient" \
     env CHROMIUM_ROOT="$sync_checkout" TEST_GCLIENT_ARCH=arm64 \
       bash "$script_root/scripts/fetch-chromium.sh" --android-sync
-  [[ ! -e "$marker" && ! -e "$lock" ]] || fail "冷 ARM64 同步残留成功状态或锁"
+  [[ "$(cat "$marker")" == x64 && ! -e "$lock" ]] || fail "宿主探测失败更改了上次成功记录或保留了锁"
   printf 'x64\n' > "$marker"
 
   local src="$sync_checkout/src"
@@ -969,7 +969,7 @@ EOF
   expect_failure "原生 ARM64 同步以缺少 x64 工具的 warm checkout 通过" "Android sync requires x64 Linux gclient" \
     env CHROMIUM_ROOT="$sync_checkout" TEST_GCLIENT_ARCH=arm64 \
       bash "$script_root/scripts/fetch-chromium.sh" --sync-only
-  [[ "$(git -C "$src" rev-parse HEAD)" == "$checkout_head" && ! -e "$marker" ]] || fail "不支持的 ARM64 同步改动了 HEAD 或记录"
+  [[ "$(git -C "$src" rev-parse HEAD)" == "$checkout_head" && "$(cat "$marker")" == x64 ]] || fail "不支持的 ARM64 同步改动了 HEAD 或记录"
   expect_failure "无 marker 的 Android .gclient 在 Darwin 上回退到桌面同步" "Android checkout sync requires Linux" \
     env CHROMIUM_ROOT="$sync_checkout" TEST_RUNNER_OS=Darwin \
       bash "$script_root/scripts/fetch-chromium.sh" --sync-only

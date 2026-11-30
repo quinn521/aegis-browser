@@ -184,10 +184,6 @@ fi
 echo "Pinned Chromium $VERSION @ $COMMIT"
 echo "Checkout root: $CHROMIUM_ROOT"
 echo "src remote: $CHROMIUM_SRC_URL"
-if [[ "$host_os" == Linux ]]; then
-  # The lock covers all mutations through the final publication.
-  rm -f -- "$sync_architecture_marker"
-fi
 if [[ "$android_checkout" == 0 ]]; then
   echo "$CHROMIUM_ROOT" > "$MARKER"
 fi
@@ -338,6 +334,8 @@ if [[ "$android_checkout" == 1 ]]; then
     echo "Android sync requires x64 Linux gclient for the pinned NDK, AAPT2 and JDK. Detected: $sync_architecture" >&2
     exit 1
   fi
+  # The probe has succeeded. Invalidate the prior record before changing the checkout.
+  rm -f -- "$sync_architecture_marker"
 fi
 gperf_architecture="$sync_architecture"
 if [[ -z "$gperf_architecture" && "$(uname -m)" == aarch64 ]]; then
