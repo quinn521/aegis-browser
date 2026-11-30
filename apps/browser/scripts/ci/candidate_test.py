@@ -901,16 +901,26 @@ class CandidateTests(unittest.TestCase):
             root = Path(directory)
             source = root / 'src'
             solution = {'name': 'src', 'url': 'https://mirror.example.invalid/chromium.git@refs/heads/main',
-                        'custom_vars': {'luci_go': 'pin'}, 'custom_hooks': []}
+                        'protocol_override': 'ssh', 'custom_vars': {'luci_go': 'pin'}, 'custom_hooks': []}
             config = root / '.gclient'
             config.write_text(f"target_os = ['android']\nsolutions = [{solution!r}]")
             with patch.object(ci, 'verify_android_tool_versions') as verify:
                 ci.android_gclient_profile(source, 'x64', verify_sync=True, sync_source=('a' * 40, 'unused'))
-                verify.assert_called_once_with(source, solution['custom_vars'], ('a' * 40, 'https://mirror.example.invalid/chromium.git'))
+                verify.assert_called_once_with(source, solution['custom_vars'], ('a' * 40, 'ssh://mirror.example.invalid/chromium.git'))
             solution['custom_hooks'] = [{'name': 'lastchange'}]
             config.write_text(f"target_os = ['android']\nsolutions = [{solution!r}]")
             with self.assertRaisesRegex(ValueError, 'unchanged Chromium DEPS hooks'):
                 ci.android_gclient_profile(source, 'x64', verify_sync=True, validate_tools=False)
+
+    def test_verified_sync_requires_both_host_dependency_selectors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = "solutions = [{'name':'src'}]\ntarget_os=['android']\n"
+            for extra in ("target_os_only=True", "target_cpu_only=True\ntarget_cpu=['arm64']",
+                          "solutions[0]['custom_vars'] = {'checkout_x64': 'False'}"):
+                (root / '.gclient').write_text(base + extra)
+                with self.assertRaisesRegex(ValueError, 'checkout_linux and checkout_x64'):
+                    ci.android_gclient_profile(root / 'src', 'x64', verify_sync=True, validate_tools=False)
 
     def test_android_sync_rejects_root_hooks_and_preserves_ssh_user(self):
         with tempfile.TemporaryDirectory() as directory:

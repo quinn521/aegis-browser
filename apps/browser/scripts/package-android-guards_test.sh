@@ -201,7 +201,7 @@ check_arm64_build_and_package() (
   printf '158.0.8127.89\n' > "$browser/CHROMIUM_VERSION"
   printf 'x86_64\n' > "$fixture/chromium/.aegis-android-sync-architecture"
   cat > "$fixture/chromium/.gclient" <<'EOF'
-target_os = [] + ["android"]
+target_os = ["linux"] + ["android"]
 target_os_only = True
 solutions = [{
   "name": "src",
@@ -263,6 +263,8 @@ EOF
   git -C "$src" update-index --add --cacheinfo "160000,$v8_base,platform-only"
   git -C "$src" config -f .gitmodules submodule.platform-only.path platform-only
   git -C "$src" config -f .gitmodules submodule.platform-only.gclient-condition checkout_mac
+  git clone -q "$src/v8" "$src/desktop-linux-only"
+  git -C "$src/desktop-linux-only" checkout -q --detach "$v8_base"
   git -C "$src" update-index --add --cacheinfo "160000,$v8_base,desktop-linux-only"
   git -C "$src" config -f .gitmodules submodule.desktop-linux-only.path desktop-linux-only
   git -C "$src" config -f .gitmodules submodule.desktop-linux-only.gclient-condition checkout_linux
@@ -658,6 +660,32 @@ NODE
   "$tools/build-fixture" >/dev/null
   NINJA_CORE_LIMIT=1 TEST_NINJA_JOBS=1 "$tools/build-fixture" --internal-access-options alpha >/dev/null
   local internal_tree="$src/out/AegisAndroidInternalAlpha"
+  local writer="$browser/scripts/write-build-identity.mjs"
+  node "$writer" --verify-android-set alpha > "$fixture/acceptance-set.json"
+  node - "$fixture/acceptance-set.json" "$product_head" <<'NODE'
+const assert = require('node:assert/strict');
+const report = require(process.argv[2]);
+assert.equal(report.productCommit, process.argv[3]);
+assert.deepEqual(report.profiles.map(p => [p.profile, p.artifacts.length]), [['default', 1], ['internal-alpha', 2]]);
+for (const profile of report.profiles) {
+  assert.match(profile.sourceSha256, /^[a-f0-9]{64}$/u);
+  assert.equal(profile.sourceSha256, report.profiles[0].sourceSha256);
+  assert.match(profile.manifestSha256, /^[a-f0-9]{64}$/u);
+  for (const artifact of profile.artifacts) assert.match(artifact.sha256, /^[a-f0-9]{64}$/u);
+}
+NODE
+  local test_apk="$internal_tree/apks/AegisAccessOptionsTest.apk"
+  cp -p "$test_apk" "$fixture/saved-test.apk"
+  printf 'changed test payload\n' >> "$test_apk"
+  expect_failure "专用测试 APK 变更后仍接受三包" "artifact evidence mismatch" \
+    node "$writer" --verify-android-set alpha
+  cp -p "$fixture/saved-test.apk" "$test_apk"
+  git -C "$fixture/product" checkout -q --detach "$alternate_head"
+  "$tools/build-fixture" >/dev/null
+  expect_failure "内部包仍来自上一产品提交时接受了三包" "current build inputs do not match" \
+    node "$writer" --verify-android-set alpha
+  git -C "$fixture/product" checkout -q --detach "$product_head"
+  "$tools/build-fixture" >/dev/null
   mkdir -p "$internal_tree/obj"
   printf 'stale internal intermediate\n' > "$internal_tree/obj/stale-intermediate"
   "$tools/build-fixture" --internal-access-options alpha >/dev/null

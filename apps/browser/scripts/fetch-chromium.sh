@@ -360,7 +360,8 @@ src = Path(sys.argv[2])
 config = read_gclient_configuration(src.parent / '.gclient')
 android_gclient_profile(src, 'x64', verify_sync=True, sync_source=(sys.argv[3], sys.argv[4]), configuration=config)
 # An unresolved dynamic URL is handled by gclient itself. Older configurations may use origin.
-print(gclient_repository_url(config['solutions'][0].get('url', 'origin')) or '')
+solution = config['solutions'][0]
+print(gclient_repository_url(solution.get('url', 'origin'), solution.get('protocol_override')) or '')
 PYTHON
 )"
   # The probe has succeeded. Invalidate the prior record before changing the checkout.

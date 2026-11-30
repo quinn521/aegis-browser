@@ -243,7 +243,7 @@ ANDROID_OPTIONAL_DEPS = (
 
 
 GCLIENT_SELECTION_FIELDS = frozenset({'name', 'custom_vars'})
-GCLIENT_PROFILE_FIELDS = GCLIENT_SELECTION_FIELDS | {'custom_deps', 'deps_file', 'custom_hooks', 'url'}
+GCLIENT_PROFILE_FIELDS = GCLIENT_SELECTION_FIELDS | {'custom_deps', 'deps_file', 'custom_hooks', 'url', 'protocol_override'}
 GCLIENT_IGNORED_FIELDS = frozenset({'managed', 'safesync_url'})
 
 
@@ -468,12 +468,16 @@ def verify_android_tool_versions(src, overrides, sync_source=None):
             raise ValueError(f'Android tool override differs from pinned DEPS: {name}')
 
 
-def gclient_repository_url(url):
+def gclient_repository_url(url, protocol=None):
     """Remove the gclient revision while preserving SSH and HTTP user information."""
     if not url:
         return url
     if not isinstance(url, str) or any(char in url for char in ('\n', '\r', '\0')):
         raise ValueError('Invalid gclient solution URL')
+    if protocol and re.match(r'^[a-z]+://', url) and not url.startswith('file://'):
+        if not isinstance(protocol, str) or not re.fullmatch('[a-z][a-z0-9+.-]*', protocol):
+            raise ValueError('Invalid gclient protocol_override')
+        url = protocol + ':' + url.split(':', 1)[1]
     if '://' in url:
         start = url.find('/', url.index('://') + 3)
         if start < 0:
@@ -610,13 +614,15 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
             raise ValueError(f'Android sync requires unchanged Chromium DEPS hooks in {gclient}')
         if validate_tools:
             if sync_source:
-                sync_source = (sync_source[0], gclient_repository_url(solution.get('url', sync_source[1])))
+                sync_source = (sync_source[0], gclient_repository_url(solution.get('url', sync_source[1]), solution.get('protocol_override')))
             verify_android_tool_versions(src, solution.get('custom_vars') or {}, sync_source)
         if solution.get('deps_file', 'DEPS') != 'DEPS':
             raise ValueError(f'Android sync requires the default Chromium DEPS file in {gclient}')
         if (variables['host_cpu'] != 'x64' or variables['host_os'] != 'linux'
                 or not (variables['non_git_source'] is True or variables['non_git_source'] == 'True')):
             raise ValueError(f'Android sync requires host_cpu=x64, host_os=linux and non_git_source=true in {gclient}')
+        if not all(variables[key] is True or variables[key] == 'True' for key in ('checkout_linux', 'checkout_x64')):
+            raise ValueError(f'Android sync requires checkout_linux and checkout_x64 host dependencies in {gclient}')
     return variables, disabled_desktop_deps
 
 

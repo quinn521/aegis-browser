@@ -328,10 +328,17 @@ if [[ -n "$internal_profile" ]]; then
   verified_source="$(python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
     --product-commit "$product_commit")"
   printf '%s\n' "$verified_source"
+  export CHROMIUM_SRC="$SRC" AEGIS_IDENTITY_TARGET=android
+  build_input="$identity_dir/build-input.json"
+  build_manifest="$identity_dir/build-manifest.json"
   archive_apk_build_tree
+  archive_apk_outputs "$build_manifest" "$build_manifest.sha256" "$build_input" "$build_input.sha256"
   echo "Generating $OUT with internal $internal_profile Access Options…"
   "$gn_bin" gen "$OUT" --args="$internal_args"
   aegis_android_verify_gn_args "$OUT" "internal-$internal_profile" "$gn_bin"
+  artifact_flags=(--artifact "${internal_apks[0]}" --artifact "${internal_apks[1]}")
+  node "$identity_script" --phase begin --out-dir "$OUT" --lock "$build_lock" "${artifact_flags[@]}" \
+    --output "$build_input" --product-commit "$product_commit" --android-source-baseline "$verified_source"
   build_android_targets chrome_public_apk aegis_access_options_test_apk
   if ! python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
     --product-commit "$product_commit" --source-baseline "$verified_source" >/dev/null; then
@@ -355,6 +362,8 @@ if [[ -n "$internal_profile" ]]; then
       exit 1
     fi
   done
+  node "$identity_script" --phase finalize --out-dir "$OUT" --lock "$build_lock" "${artifact_flags[@]}" \
+    --input "$build_input" --output "$build_manifest" --product-commit "$product_commit"
   echo "Internal APK: $OUT/apks/ChromePublic.apk"
   echo "Instrumentation APK: $OUT/apks/AegisAccessOptionsTest.apk"
   exit 0

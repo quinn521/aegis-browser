@@ -414,6 +414,19 @@ function normalizedGnArgs(gnPath, value) {
   return runWithInput(gnPath, ['format', '--stdin'], repoRoot, value);
 }
 
+const internalAndroidOutputs = new Map([
+  ['alpha', 'AegisAndroidInternalAlpha'],
+  ['debug', 'AegisAndroidInternalDebug'],
+]);
+
+function androidProfileForOutput(outDir) {
+  const root = join(configuredChromiumSource(), 'out');
+  for (const [channel, name] of internalAndroidOutputs) {
+    if (outDir === join(root, name)) return `internal-${channel}`;
+  }
+  return 'default';
+}
+
 function expectedGnArgs(gnPath, template, identityTarget, outDir) {
   if (identityTarget !== 'android') {
     return normalizedGnArgs(gnPath, template);
@@ -425,7 +438,7 @@ function expectedGnArgs(gnPath, template, identityTarget, outDir) {
   // Compare against both controlled templates and require effective x64 below.
   for (const hostArch of ['x86_64', 'arm64']) {
     const args = runWithInput('bash', [
-      join(scriptDir, 'android-build-profile.sh'), '--default-args', '-', hostArch,
+      join(scriptDir, 'android-build-profile.sh'), '--profile-args', '-', androidProfileForOutput(outDir), hostArch,
     ], repoRoot, template);
     const expected = normalizedGnArgs(gnPath, args);
     if (expected === generated) {
@@ -571,6 +584,13 @@ function collectSourceSnapshot(outDir, androidProducerHost, expectedProductCommi
       ),
     },
   };
+  if (android) {
+    const profile = androidProfileForOutput(resolvedOutDir);
+    if (profile !== 'default') {
+      build.androidProfile = profile;
+      build.targets = ['chrome_public_apk', 'aegis_access_options_test_apk'];
+    }
+  }
   return {
     source,
     build,
@@ -626,7 +646,7 @@ function collectBuildGraphSnapshot(outDir, androidProducerHost, expectedProductC
   const normalized = verifyGnArgs(gnPath, gnArgs, input.build.expectedGnArgsSha256);
   if (android) {
     run('bash', [join(scriptDir, 'android-build-profile.sh'), '--verify', resolvedOutDir,
-      'default', gnPath], chromiumSrc);
+      input.build.androidProfile ?? 'default', gnPath], chromiumSrc);
   }
   const graph = {
     gnArgsSha256: sha256Buffer(gnArgs),
@@ -1148,6 +1168,7 @@ function verifyBuild(args) {
       chromium: manifest.source.chromium,
       v8: manifest.source.v8,
       inputSha256: current.inputSha256,
+      ...(manifest.build.target === 'chrome_public_apk' ? {sourceSha256: sha256Buffer(canonical(current.source))} : {}),
     },
     build: {
       target: manifest.build.target,
@@ -1183,6 +1204,30 @@ function verifyBuild(args) {
       v8CheckoutClean: manifest.source.v8.checkout.dirty === false,
     },
   };
+}
+
+function verifyAndroidAcceptanceSet(channel) {
+  assert(internalAndroidOutputs.has(channel), 'Android acceptance set requires alpha or debug');
+  process.env.AEGIS_IDENTITY_TARGET = 'android';
+  const src = configuredChromiumSource();
+  const productCommit = run('git', ['rev-parse', 'HEAD'], repoRoot);
+  const reports = [];
+  for (const [profile, output, names] of [
+    ['default', 'AegisAndroid', ['ChromePublic.apk']],
+    [`internal-${channel}`, internalAndroidOutputs.get(channel), ['ChromePublic.apk', 'AegisAccessOptionsTest.apk']],
+  ]) {
+    const outDir = join(src, 'out', output);
+    const manifest = join(outDir, '.aegis', 'build-manifest.json');
+    const artifacts = names.map((name) => join(outDir, 'apks', name));
+    for (const path of [manifest, ...artifacts]) {
+      assert(realpathSync(path) === path, `Android acceptance path is redirected: ${path}`);
+    }
+    const report = verifyBuild({outDir, manifest, artifacts, productCommit});
+    reports.push({profile, sourceSha256: report.source.sourceSha256, manifestSha256: report.manifest.sha256, artifacts: report.artifacts});
+  }
+  assert(reports[0].sourceSha256 === reports[1].sourceSha256, 'Android builds used different source inputs');
+  assert(run('git', ['rev-parse', 'HEAD'], repoRoot) === productCommit, 'Android producer changed during verification');
+  return {productCommit, profiles: reports};
 }
 
 function snapshotArtifacts(args) {
@@ -1517,6 +1562,11 @@ function runSelfTest() {
 }
 
 function main() {
+  if (process.argv[2] === '--verify-android-set') {
+    assert(process.argv.length === 4, 'verify-android-set requires exactly one channel');
+    process.stdout.write(`${JSON.stringify(verifyAndroidAcceptanceSet(process.argv[3]), null, 2)}\n`);
+    return;
+  }
   if (process.argv[2] === '--verify-android-drivers') {
     const commit = process.argv[3] ?? '';
     assert(process.argv.length === 4 && /^[0-9a-f]{40}$/u.test(commit),

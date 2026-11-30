@@ -63,11 +63,10 @@ bash apps/browser/scripts/build-android.sh
 bash apps/browser/scripts/build-android.sh --internal-access-options alpha
 bash apps/browser/scripts/status.sh --android
 
-out="$CHROMIUM_ROOT/src/out"
-sha256sum "$out/AegisAndroid/apks/ChromePublic.apk" \
-  "$out/AegisAndroidInternalAlpha/apks/ChromePublic.apk" \
-  "$out/AegisAndroidInternalAlpha/apks/AegisAccessOptionsTest.apk"
+node apps/browser/scripts/write-build-identity.mjs --verify-android-set alpha
 ```
+
+The verifier checks that both manifests describe the same source and prints the product commit and SHA-256 of each of the three APKs.
 
 Ordinary APK and App Bundle builds keep Access Options disabled. The internal Alpha profile builds both its product APK and its instrumentation APK. For internal DEV use `bash apps/browser/scripts/build-android.sh --internal-access-options debug`.
 

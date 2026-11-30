@@ -171,10 +171,12 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     aegis_android_gn_args "$2" default >/dev/null
   elif [[ "$#" == 3 && "$1" == --default-args ]]; then
     aegis_android_gn_args "$2" default "$3"
+  elif [[ "$#" == 4 && "$1" == --profile-args ]]; then
+    aegis_android_gn_args "$2" "$3" "$4"
   elif [[ "$#" == 4 && "$1" == --verify ]]; then
     aegis_android_verify_gn_args "$2" "$3" "$4"
   else
-    echo "用法：android-build-profile.sh --validate-template <args-file> | --default-args <args-file> <host-arch> | --verify <out-dir> <profile> <gn>" >&2
+    echo "用法：android-build-profile.sh --validate-template <args-file> | --default-args <args-file> <host-arch> | --profile-args <args-file> <profile> <host-arch> | --verify <out-dir> <profile> <gn>" >&2
     exit 2
   fi
 fi

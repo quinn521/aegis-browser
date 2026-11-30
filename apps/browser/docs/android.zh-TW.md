@@ -57,11 +57,10 @@ bash apps/browser/scripts/build-android.sh
 bash apps/browser/scripts/build-android.sh --internal-access-options alpha
 bash apps/browser/scripts/status.sh --android
 
-out="$CHROMIUM_ROOT/src/out"
-sha256sum "$out/AegisAndroid/apks/ChromePublic.apk" \
-  "$out/AegisAndroidInternalAlpha/apks/ChromePublic.apk" \
-  "$out/AegisAndroidInternalAlpha/apks/AegisAccessOptionsTest.apk"
+node apps/browser/scripts/write-build-identity.mjs --verify-android-set alpha
 ```
+
+驗證指令會確認兩份建置清單使用同一份原始碼，並輸出產品提交和三個 APK 各自的 SHA-256。
 
 一般 APK 與 App Bundle 關閉 Access Options。內部 Alpha 設定同時建置產品 APK 與專用測試 APK。內部 DEV 使用 `bash apps/browser/scripts/build-android.sh --internal-access-options debug`。
 
