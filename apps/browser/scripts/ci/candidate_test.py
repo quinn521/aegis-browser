@@ -267,6 +267,17 @@ class CandidateTests(unittest.TestCase):
         self.assertTrue(resolved.is_absolute())
         self.assertTrue(resolved.is_file())
 
+    def test_provenance_reads_original_git_objects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ci.git(root, 'init', '-q')
+            for name in ('original', 'alternate'):
+                (root / name).write_text(name)
+            original = ci.git(root, 'hash-object', '-w', 'original')
+            alternate = ci.git(root, 'hash-object', '-w', 'alternate')
+            ci.git(root, 'replace', original, alternate)
+            self.assertEqual(ci.git(root, 'cat-file', 'blob', original), 'original')
+
     def test_git_keeps_literal_arguments_and_isolated_environment_without_shell(self):
         # argv 和隔离环境原样传入；命令中的元字符不能被包装成 shell 文本。
         executable = ci.git_executable()
@@ -274,7 +285,7 @@ class CandidateTests(unittest.TestCase):
         with patch.object(ci.subprocess, 'check_output', return_value='value\n') as output:
             self.assertEqual(ci.git('repo & data', 'rev-parse', 'HEAD^{tree}', env=environment), 'value')
         output.assert_called_once_with(
-            [executable, '-C', 'repo & data', 'rev-parse', 'HEAD^{tree}'],
+            [executable, '--no-replace-objects', '-C', 'repo & data', 'rev-parse', 'HEAD^{tree}'],
             env=environment, text=True, shell=False)
 
     @unittest.skipUnless(ci.os.name == 'nt', 'Windows 原生 Git 入口契约')

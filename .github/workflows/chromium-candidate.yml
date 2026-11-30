@@ -65,9 +65,15 @@ jobs:
           echo "android-native-x64=$ANDROID_NATIVE_X64" >> "$GITHUB_OUTPUT"
       - name: 获取本次官方版本证据
         id: upstream
+        env:
+          ANDROID_TRIAL: ${{ inputs.android_native_x64 }}
         run: |
           echo "artifact=candidate-upstream-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
-          python apps/browser/scripts/check-chromium-upstream.py --output ci-evidence/upstream
+          if [[ "$ANDROID_TRIAL" == true ]]; then
+            python apps/browser/scripts/check-android-candidate-version.py ci-evidence/upstream
+          else
+            python apps/browser/scripts/check-chromium-upstream.py --output ci-evidence/upstream
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:

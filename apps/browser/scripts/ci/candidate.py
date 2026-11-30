@@ -84,13 +84,13 @@ def git(src, *args, env=None, binary=False):
     # 可执行文件来自构建机可信 PATH 并解析为绝对路径；调用方固定 Git 操作，环境仅承载隔离设置。
     # 路径和对象表达式必须保持原值，不能 shell 引号转义；真实进程回归覆盖空格、& 和 ^。
     # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
-    output = subprocess.check_output([git_executable(), '-C', str(src), *args],  # nosec B603
+    output = subprocess.check_output([git_executable(), '--no-replace-objects', '-C', str(src), *args],  # nosec B603
                                      env=env, text=not binary, shell=False)
     return output if binary else output.strip()
 
 
 def git_records(src, *args, env, allowed_status=(0,), stdin=None):
-    argv = [git_executable(), '-C', str(src), *args]
+    argv = [git_executable(), '--no-replace-objects', '-C', str(src), *args]
     if stdin is not None:
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         result = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE, env=env, shell=False)  # nosec B603
@@ -148,7 +148,7 @@ def apply_if_base(src, base, patches, log):
             # 固定 am 子命令；series 已拒绝目录穿越，补丁来自本次已审查的产品输入。
             # 构建机 PATH 与源码配置属于本机信任边界，不能借此执行远端提供的工具或 shell 文本。
             # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
-            result = subprocess.run([git_executable(), '-C', str(src), '-c', 'user.name=Aegis CI',  # nosec B603
+            result = subprocess.run([git_executable(), '--no-replace-objects', '-C', str(src), '-c', 'user.name=Aegis CI',  # nosec B603
                 '-c', 'user.email=aegis-ci@users.noreply.github.com', 'am', '--3way', str(patches / name)],
                 stdout=output, stderr=subprocess.STDOUT, shell=False)
             if result.returncode:
