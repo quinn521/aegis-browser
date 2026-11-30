@@ -735,7 +735,9 @@ class CandidateTests(unittest.TestCase):
             self.assertTrue(desktop['checkout_pgo_profiles'])
             self.assertTrue(desktop['some_pgo_setting'])
             gclient.write_text(original + 'solutions[0]["custom_vars"]["checkout_android"] = True\n')
-            android, _ = ci.android_gclient_profile(root / 'src', 'x64', verify_sync=True)
+            with (patch.object(ci, 'read_committed_android_pin', return_value={'commit': '1' * 40}),
+                  patch.object(ci, 'git', return_value='vars = {}')):
+                android, _ = ci.android_gclient_profile(root / 'src', 'x64', verify_sync=True)
             self.assertTrue(android['checkout_android'])
 
     def test_desktop_selection_skips_non_android_expressions(self):
@@ -856,7 +858,9 @@ class CandidateTests(unittest.TestCase):
             src.mkdir()
             ci.git(src, 'init', '-q')
             deps = src / 'DEPS'
-            deps.write_text('vars = {"aapt2_version": "pinned", "jdk_version": Str("pinned-jdk"), "ninja_package": "infra/ninja/"}')
+            deps.write_text('vars = {"aapt2_version": "pinned", "jdk_version": Str("pinned-jdk"), '
+                            '"ninja_package": "infra/ninja/", "luci_go": "pinned-luci"}\n'
+                            'deps = {"src/tool": {"packages": [{"package": "infra/cas", "version": Var("luci_go")}]}}')
             ci.git(src, 'add', 'DEPS')
             ci.git(src, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
                    'commit', '--no-gpg-sign', '-qm', 'pin')
@@ -864,7 +868,7 @@ class CandidateTests(unittest.TestCase):
             deps.write_text('vars = {"aapt2_version": "other", "jdk_version": Str("other")}')
             with patch.object(ci, 'read_committed_android_pin', return_value={'commit': pin}):
                 ci.verify_android_tool_versions(src, {'aapt2_version': 'pinned', 'jdk_version': 'pinned-jdk'})
-                for name in ('aapt2_version', 'jdk_version', 'ninja_package'):
+                for name in ('aapt2_version', 'jdk_version', 'ninja_package', 'luci_go'):
                     with self.assertRaisesRegex(ValueError, name):
                         ci.verify_android_tool_versions(src, {name: 'other'})
             cold = Path(directory) / 'cold' / 'src'
@@ -891,6 +895,22 @@ class CandidateTests(unittest.TestCase):
                     config.write_text('platforms = ["mac"]\ntarget_os = platforms\n' + mutation)
                     with self.assertRaises(ValueError):
                         ci.android_gclient_profile(root / 'src', 'x64', require_android=False, selection_only=True)
+
+    def test_android_uses_solution_mirror_and_requires_original_hooks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'src'
+            solution = {'name': 'src', 'url': 'https://mirror.example.invalid/chromium.git',
+                        'custom_vars': {'luci_go': 'pin'}, 'custom_hooks': []}
+            config = root / '.gclient'
+            config.write_text(f"target_os = ['android']\nsolutions = [{solution!r}]")
+            with patch.object(ci, 'verify_android_tool_versions') as verify:
+                ci.android_gclient_profile(source, 'x64', verify_sync=True, sync_source=('a' * 40, 'unused'))
+                verify.assert_called_once_with(source, solution['custom_vars'], ('a' * 40, solution['url']))
+            solution['custom_hooks'] = [{'name': 'lastchange'}]
+            config.write_text(f"target_os = ['android']\nsolutions = [{solution!r}]")
+            with self.assertRaisesRegex(ValueError, 'unchanged Chromium DEPS hooks'):
+                ci.android_gclient_profile(source, 'x64', verify_sync=True, validate_tools=False)
 
     def test_gclient_selection_rejects_mutable_aliases(self):
         with tempfile.TemporaryDirectory() as directory:

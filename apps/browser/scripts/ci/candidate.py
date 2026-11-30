@@ -243,11 +243,17 @@ ANDROID_OPTIONAL_DEPS = (
 
 
 GCLIENT_SELECTION_FIELDS = frozenset({'name', 'custom_vars'})
-GCLIENT_PROFILE_FIELDS = GCLIENT_SELECTION_FIELDS | {'custom_deps', 'deps_file'}
-GCLIENT_IGNORED_FIELDS = frozenset({'url', 'managed', 'safesync_url'})
+GCLIENT_PROFILE_FIELDS = GCLIENT_SELECTION_FIELDS | {'custom_deps', 'deps_file', 'custom_hooks', 'url'}
+GCLIENT_IGNORED_FIELDS = frozenset({'managed', 'safesync_url'})
 
 
 def gclient_solution_value(field, value, constants, selection_only):
+    if field == 'url':
+        try:
+            return local_gclient_value(value, constants)
+        except (TypeError, ValueError):
+            # Only a cold tool-pin verification needs to contact this remote.
+            return None
     if not (selection_only and field == 'custom_vars' and isinstance(value, ast.Dict)):
         return local_gclient_value(value, constants)
     values = {}
@@ -268,7 +274,7 @@ def gclient_solutions(node, constants, selection_only):
     for item in node.elts:
         if not isinstance(item, ast.Dict):
             raise ValueError('Unsupported gclient solution')
-        # URL, cache and hook expressions do not participate in the checkout selection.
+        # URL and hook settings do not participate in the desktop classification.
         fields = {ast.literal_eval(key): value for key, value in zip(item.keys, item.values)}
         if len(fields) != len(item.keys):
             raise ValueError('Duplicate gclient solution key')
@@ -413,9 +419,10 @@ def gclient_checkout_android(value, gclient):
 
 
 def verify_android_tool_versions(src, overrides, sync_source=None):
-    versions = {name: value for name, value in overrides.items()
-                if isinstance(name, str) and name.endswith(('_version', '_revision', '_package'))}
-    if not versions:
+    # These controls describe the host or checkout, independently of package identities.
+    controls = {'checkout_android', 'checkout_pgo_profiles', 'non_git_source', 'host_cpu', 'host_os'}
+    candidates = overrides.keys() - controls
+    if not candidates:
         return
     pin = sync_source[0] if sync_source else read_committed_android_pin(BROWSER, 'HEAD')['commit']
     if not re.fullmatch('[0-9a-f]{40}', pin):
@@ -425,15 +432,19 @@ def verify_android_tool_versions(src, overrides, sync_source=None):
         deps = git(src, 'show', revision, env=dict(os.environ, GIT_NO_LAZY_FETCH='1'))
     except (OSError, subprocess.CalledProcessError) as error:
         if not sync_source:
-            raise ValueError(f'Cannot verify Android tool overrides against pinned DEPS: {sorted(versions)}') from error
+            raise ValueError(f'Cannot verify Android tool overrides against pinned DEPS: {sorted(candidates)}') from error
         # A cold/shallow sync may lack the pin. Fetch its DEPS into an isolated
         # promisor repository without changing the checkout or its previous sync record.
+        if not isinstance(sync_source[1], str) or not sync_source[1]:
+            raise ValueError('Cold Android tool verification requires a literal src solution URL')
         with tempfile.TemporaryDirectory(prefix='aegis-android-deps-') as directory:
             git(directory, 'init', '--bare', '-q')
-            git(directory, 'remote', 'add', 'origin', sync_source[1])
+            git(directory, 'remote', 'add', '--', 'origin', sync_source[1])
             git(directory, 'config', 'remote.origin.promisor', 'true')
             git(directory, 'config', 'remote.origin.partialclonefilter', 'tree:0')
-            git(directory, 'fetch', '--depth=1', '--no-tags', '--filter=tree:0', 'origin', pin)
+            git(directory, '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
+                '-c', 'protocol.http.allow=always', '-c', 'protocol.ssh.allow=always', '-c', 'protocol.file.allow=always',
+                'fetch', '--depth=1', '--no-tags', '--filter=tree:0', 'origin', pin)
             deps = git(directory, 'show', revision)
     declarations = ast.parse(deps)
     defaults = {}
@@ -441,8 +452,19 @@ def verify_android_tool_versions(src, overrides, sync_source=None):
         if (isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Dict)
                 and any(isinstance(target, ast.Name) and target.id == 'vars' for target in statement.targets)):
             defaults = {ast.literal_eval(key): value for key, value in zip(statement.value.keys, statement.value.values)}
-    for name, value in versions.items():
-        if name not in defaults or local_gclient_value(defaults[name]) != value:
+    selectors = {name for name in candidates if name.endswith(('_version', '_revision', '_package'))}
+    for mapping in (node for node in ast.walk(declarations) if isinstance(node, ast.Dict)):
+        for key, expression in zip(mapping.keys, mapping.values):
+            if not isinstance(key, ast.Constant) or key.value not in ('package', 'version'):
+                continue
+            for term in ast.walk(expression):
+                if (isinstance(term, ast.Call) and isinstance(term.func, ast.Name) and term.func.id == 'Var'
+                        and len(term.args) == 1 and isinstance(term.args[0], ast.Constant)):
+                    selectors.add(term.args[0].value)
+                elif isinstance(term, ast.Constant) and isinstance(term.value, str):
+                    selectors.update(re.findall(r'(?<!\{)\{([\w-]+)\}(?!\})', term.value))
+    for name in candidates.intersection(selectors):
+        if name not in defaults or local_gclient_value(defaults[name]) != overrides[name]:
             raise ValueError(f'Android tool override differs from pinned DEPS: {name}')
 
 
@@ -561,9 +583,14 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
     if verify_sync and variables['checkout_android']:
         if len(src_solutions) != 1 or len(configuration['solutions']) != 1:
             raise ValueError(f'Android sync requires exactly one src solution as the only checkout in {gclient}')
+        solution = src_solutions[0]
+        if solution.get('custom_hooks', []) != []:
+            raise ValueError(f'Android sync requires unchanged Chromium DEPS hooks in {gclient}')
         if validate_tools:
-            verify_android_tool_versions(src, src_solutions[0].get('custom_vars') or {}, sync_source)
-        if src_solutions[0].get('deps_file', 'DEPS') != 'DEPS':
+            if sync_source:
+                sync_source = (sync_source[0], solution.get('url', sync_source[1]))
+            verify_android_tool_versions(src, solution.get('custom_vars') or {}, sync_source)
+        if solution.get('deps_file', 'DEPS') != 'DEPS':
             raise ValueError(f'Android sync requires the default Chromium DEPS file in {gclient}')
         if (variables['host_cpu'] != 'x64' or variables['host_os'] != 'linux'
                 or not (variables['non_git_source'] is True or variables['non_git_source'] == 'True')):
