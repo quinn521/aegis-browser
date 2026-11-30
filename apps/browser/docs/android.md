@@ -27,6 +27,10 @@ Android remains **No-Go** until a current-source build and device acceptance are
 
 During S1 development, build Android APKs on the upstream `aegis-android-linux-arm64` runner. QEMU executes the Linux x86-64 tools pinned for the candidate, which target Android `arm64-v8a`. This is the interim build path and its APKs qualify for device acceptance. Move the default to native x86-64 Linux after a native build of the same candidate passes the package and device checks. [Runner migration](https://github.com/quinn521/aegis-browser/issues/383)
 
+Before switching runners, verify the installed Android tool packages against Chromium DEPS on both routes. The candidate report tracks this verification separately from the Git dependency digest and the device result.
+
+Default and internal APK builds start with fresh intermediates. Each local profile retains one previous build tree in `.aegis/previous-build.*`. Candidate CI retains one in `.aegis-ci/previous-build-*`. After preserving the needed artifacts and logs, move the reported archived tree off the build volume before rebuilding with existing outputs.
+
 Prepare a dedicated Linux checkout with the following resources.
 
 - at least 200 GB of available disk space;
@@ -36,27 +40,28 @@ Prepare a dedicated Linux checkout with the following resources.
 
 ## Build the S1 APKs
 
-Set `CHROMIUM_ROOT` to the dedicated checkout containing `src/` and `.gclient`, and set `target_os = ['android']` in `.gclient`. On an ARM64 runner, run the initial sync and hooks inside an x86-64 Linux userspace under QEMU, using that userspace's x86-64 depot_tools, Python and CIPD. Chromium's DEPS uses the detected host to select the NDK, AAPT2 and JDK.
+Set `CHROMIUM_ROOT` to the dedicated checkout containing `src/` and `.gclient`, and set `target_os = ['android']` in `.gclient`. Run the sync launcher from the native Linux shell. On an ARM64 runner, set `AEGIS_ANDROID_GCLIENT_RUNNER` to the absolute path of its executable QEMU wrapper. The wrapper runs `python3`, `vpython3` and `gclient` with their arguments and the same checkout path in the x86-64 Linux userspace. Keep both commands in the launcher's process tree so it can wait for their descendants before releasing the checkout lock. Native x86-64 Linux can run the commands directly. Chromium's DEPS uses the x86-64 userspace to select the NDK, AAPT2 and JDK. Share the vpython cache and checkout paths with the native shell. The x64 wheel proxy uses port 4174, configurable with `AEGIS_ANDROID_X64_PYPI_PROXY_PORT`.
 
 ```bash
 set -e
-python3 -c 'import platform; assert platform.machine() == "x86_64"'
-pin="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["commit"])' apps/browser/ci-pins/android.json)"
-(cd "$CHROMIUM_ROOT" && gclient sync -D --revision "src@$pin")
+export CHROMIUM_ROOT="${CHROMIUM_ROOT:?Set the dedicated Android checkout path}"
+bash apps/browser/scripts/fetch-chromium.sh --android-sync
 src="$CHROMIUM_ROOT/src"
 "$src/third_party/android_toolchain/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
 "$src/third_party/android_build_tools/aapt2/cipd/aapt2" version
 "$src/third_party/jdk/current/bin/java" -version
 ```
 
-After the sync, apply the pinned Android and V8 patch series. Run the build steps below in the runner's normal shell.
+For an existing checkout without the architecture record, recover it from the log only if the most recent sync attempt succeeded and recorded its architecture. Otherwise, repeat the sync above. After syncing, apply the pinned Android and V8 patch series. Run the build steps below in the runner's normal shell.
 
 ```bash
 set -e
 export CHROMIUM_ROOT="${CHROMIUM_ROOT:?Set the dedicated Android checkout path}"
+bash apps/browser/scripts/apply-patches.sh --android
 export AEGIS_ANDROID_ALLOW_ARM64_HOST=1
 bash apps/browser/scripts/build-android.sh
 bash apps/browser/scripts/build-android.sh --internal-access-options alpha
+bash apps/browser/scripts/status.sh --android
 
 out="$CHROMIUM_ROOT/src/out"
 sha256sum "$out/AegisAndroid/apks/ChromePublic.apk" \
@@ -66,9 +71,8 @@ sha256sum "$out/AegisAndroid/apks/ChromePublic.apk" \
 
 Ordinary APK and App Bundle builds keep Access Options disabled. The internal Alpha profile builds both its product APK and its instrumentation APK. For internal DEV use `bash apps/browser/scripts/build-android.sh --internal-access-options debug`.
 
-For sideloading the default product, `pnpm --filter @gcsa-aegis/browser package:android` writes `apps/browser/dist/GCSA-aegis.apk` (launcher `GCSA-aegis`). Packaging verifies the APK digest and Git dependency snapshot recorded by the successful default build in `out/AegisAndroid`. The manifest records tools observed during packaging under `packagingToolchain`. Rerun the default build if the receipt is missing or the APK was replaced. The internal profiles use `out/AegisAndroidInternalAlpha` or `out/AegisAndroidInternalDebug`.
-
-APK builds start from an empty output directory and invoke Chromium's pinned GN and Ninja. Previous outputs are archived alongside the active directory and restored if the build fails.
+For sideloading the default product, `pnpm --filter @gcsa-aegis/browser package:android` writes `apps/browser/dist/GCSA-aegis.apk` (launcher `GCSA-aegis`). The internal profiles use `out/AegisAndroidInternalAlpha` or `out/AegisAndroidInternalDebug`.
+The package step checks the local successful-build manifest and APK digest. Run the default build again if that manifest is missing.
 
 Run the generated Chromium launcher on a dedicated device. It installs `AegisAccessOptionsTest.apk` and `ChromiumNetTestSupport.apk` and stages the test data. The test APK replaces the installed `com.gcsa.aegis` package.
 

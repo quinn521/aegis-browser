@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 给现有 checkout 打开 Android 依赖。只应在 Linux 上跑，避免撑爆这台 Mac 的磁盘。
 set -euo pipefail
+explicit_chromium_root="${CHROMIUM_ROOT:-}"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 if [[ "$(uname -s)" != "Linux" ]]; then
@@ -9,26 +10,44 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   exit 2
 fi
 
-if [[ ! -f "$CHROMIUM_ROOT/.gclient" ]]; then
-  echo "没有 $CHROMIUM_ROOT/.gclient — 先 fetch。"
+if [[ -z "$explicit_chromium_root" || ! -f "$CHROMIUM_ROOT/.gclient" ||
+      -L "$CHROMIUM_ROOT/.gclient" || -L "$CHROMIUM_ROOT/src" ]]; then
+  echo "需要明确设置独立 Android CHROMIUM_ROOT，并使用实际的 .gclient 和 src 路径。" >&2
   exit 1
 fi
 
+CHROMIUM_ROOT="$(cd "$CHROMIUM_ROOT" && pwd -P)"
+source_lock="$CHROMIUM_ROOT/.aegis-ci-lock"
+sync_marker="$CHROMIUM_ROOT/.aegis-android-sync-architecture"
+cancel_status=0
+trap 'cancel_status=129' HUP
+trap 'cancel_status=130' INT
+trap 'cancel_status=143' TERM
+if (trap '' HUP INT TERM; mkdir "$source_lock"); then
+  trap 'rmdir "$source_lock"' EXIT
+else
+  if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+  echo "Another Chromium build or sync holds $source_lock." >&2
+  exit 1
+fi
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+
 # Linux 主机上 checkout_linux 仍为 true，会去拉 GTK 等桌面仓；Android APK 不需要。
-# ARM64 没有 gperf 的 linux-arm64 CIPD，改用系统 gperf。
-python3 - "$CHROMIUM_ROOT/.gclient" <<'PY'
+# Android 同步由 x64 gclient 安装固定的工具包。
+python3 - "$CHROMIUM_ROOT/.gclient" "$sync_marker" <<'PY'
 from pathlib import Path
 import sys
 p = Path(sys.argv[1])
-text = p.read_text()
-changed = False
+original = p.read_text()
+text = original
 # 旧键名无效：CIPD 实际名字带 :package
 if '"src/third_party/gperf/cipd": None' in text and "gperf/linux-arm64" not in text:
     text = text.replace('      "src/third_party/gperf/cipd": None,\n', "")
-    changed = True
 if "target_os" not in text:
     text = text.rstrip() + '\n\ntarget_os = ["android"]\n'
-    changed = True
 wanted = {
     '"src/third_party/wayland-protocols/gtk": None',
     '"src/third_party/wayland-protocols/kde": None',
@@ -53,7 +72,6 @@ if '"custom_deps": {}' in text:
     }''',
         1,
     )
-    changed = True
 else:
     for item in wanted:
         if item not in text:
@@ -62,24 +80,16 @@ else:
                 '"custom_deps": {\n      ' + item + ",",
                 1,
             )
-            changed = True
-if changed:
+if text != original:
+    Path(sys.argv[2]).unlink(missing_ok=True)
     p.write_text(text)
-    print("已更新 .gclient（android + 跳过 GTK/KDE/gperf CIPD）")
+    print("已更新 .gclient")
 else:
-    print(".gclient 已是 Android 配置")
-print(p.read_text())
+    print(".gclient 内容未变更")
+if not all(item in text for item in wanted):
+    print("当前 custom_deps 写法无法自动补齐，请按 Android 构建说明手工核对配置。", file=sys.stderr)
+print(text)
 PY
 
-if [[ "$(uname -m)" == "aarch64" ]]; then
-  if ! command -v gperf >/dev/null; then
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gperf
-  fi
-  gperf_bin="$(command -v gperf)"
-  dest="$CHROMIUM_ROOT/src/third_party/gperf/cipd/bin"
-  mkdir -p "$dest"
-  ln -sfn "$gperf_bin" "$dest/gperf"
-  echo "gperf -> $dest/gperf"
-fi
-echo "下一步：pnpm --filter @gcsa-aegis/browser sync"
-echo "然后：pnpm --filter @gcsa-aegis/browser build:android"
+echo "下一步：保留独立 Android CHROMIUM_ROOT，执行 bash apps/browser/scripts/fetch-chromium.sh --android-sync"
+echo "然后：执行 bash apps/browser/scripts/apply-patches.sh --android，再按 Android 构建说明继续。"

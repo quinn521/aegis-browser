@@ -22,7 +22,8 @@ def validate_evolution(current, previous):
 
 def load(browser, enforce_history=False):
     path = Path(browser) / 'release-feature-contract.json'
-    contract = json.loads(path.read_text())
+    content = path.read_bytes()
+    contract = json.loads(content)
     if contract.get('schemaVersion') != 1 or not contract.get('features'):
         raise ValueError('缺少有效的发行功能清单')
     ids = set()
@@ -65,7 +66,7 @@ def load(browser, enforce_history=False):
                 [executable, '-C', str(root), 'show', revisions[1] + ':' + relative],
                 text=True, timeout=30, shell=False)
             validate_evolution(contract, json.loads(previous))
-    return contract, digest(path)
+    return contract, hashlib.sha256(content).hexdigest()
 
 
 def validate_features(receipt, contract, contract_hash, platform, evidence_root):
@@ -90,7 +91,7 @@ def validate_features(receipt, contract, contract_hash, platform, evidence_root)
             raise ValueError('功能验收日志缺失或摘要不一致')
 
 
-def validate_version(src, browser, previous=0, enforce_history=False):
+def validate_version(src, browser, previous=0, enforce_history=False, *, android_args=None):
     """构建前必须准备并提交完整版本；禁止只临时改一个头文件。"""
     header = Path('chrome/browser/ui/webui/help/aegis_github_update.h')
     text = (Path(src) / header).read_text()
@@ -103,7 +104,7 @@ def validate_version(src, browser, previous=0, enforce_history=False):
     version = '.'.join(match.groups())
     label = f'Ver {major}.{minor} ({number:03d})'
     package = (Path(browser) / 'scripts/package.sh').read_text()
-    android = (Path(browser) / 'args/aegis-android.gn').read_text()
+    android = (Path(browser) / 'args/aegis-android.gn').read_text() if android_args is None else android_args
     # Android 已使用独立、连续的 200xxxxxxx 编号，不能由产品主版本乘十亿重算。
     code_match = re.search(r'^android_override_version_code = "(\d+)"$', android, re.M)
     code = int(code_match[1]) if code_match else 0

@@ -5,33 +5,193 @@
 # Bootstraps src from GitHub (not googlesource) to avoid 100MB+ refs/changes ads.
 # Uses a shallow tag fetch + retries — full partial clones often drop mid-transfer via proxy.
 set -euo pipefail
+explicit_chromium_root="${CHROMIUM_ROOT:-}"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 SYNC_ONLY=0
-if [[ "${1:-}" == "--sync-only" ]]; then
-  SYNC_ONLY=1
-fi
+ANDROID_SYNC=0
+case "$#:${1:-}" in
+  0:) ;;
+  1:--sync-only) SYNC_ONLY=1 ;;
+  1:--android-sync) ANDROID_SYNC=1 ;;
+  *) echo "Usage: fetch-chromium.sh [--sync-only|--android-sync]" >&2; exit 2 ;;
+esac
 
 ensure_depot_tools_on_path
 configure_git_for_chromium_fetch
 export DEPOT_TOOLS_UPDATE="${DEPOT_TOOLS_UPDATE:-0}"
-# shellcheck disable=SC1091
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fix-vpython-network.sh"
-
 if ! command -v gclient >/dev/null; then
   echo "depot_tools missing — run: pnpm --filter @gcsa-aegis/browser bootstrap"
   exit 1
 fi
 
-COMMIT="$(read_pinned_value "$COMMIT_FILE")"
-VERSION="$(read_pinned_value "$VERSION_FILE")"
+host_os="$(uname -s)"
+if [[ "$ANDROID_SYNC" == 1 ]] &&
+   [[ "$host_os" != Linux || -z "$explicit_chromium_root" || ! -f "$CHROMIUM_ROOT/.gclient" ]]; then
+  echo "Android sync requires Linux and an explicit CHROMIUM_ROOT with an Android .gclient." >&2
+  exit 1
+fi
+if [[ "$host_os" == Linux && -L "$CHROMIUM_ROOT/src" ]]; then
+  echo "Chromium sync requires a real src directory: $CHROMIUM_ROOT/src" >&2
+  exit 1
+fi
+mkdir -p "$CHROMIUM_ROOT"
+CHROMIUM_ROOT="$(cd "$CHROMIUM_ROOT" && pwd -P)"
+cd "$CHROMIUM_ROOT"
+
+sync_architecture_marker="$CHROMIUM_ROOT/.aegis-android-sync-architecture"
+android_checkout=0
+sync_worker=""
+probe_output=""
+starting=1
+cancel_status=0
+
+finish_sync() {
+  local rc=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  if [[ -n "$sync_worker" ]]; then
+    kill -TERM "$sync_worker" 2>/dev/null || true
+    wait "$sync_worker" || true
+  fi
+  if [[ -n "$probe_output" ]]; then rm -f -- "$probe_output"; fi
+  rmdir -- "$source_lock"
+  exit "$rc"
+}
+
+cancel_sync() {
+  if [[ "$cancel_status" == 0 ]]; then cancel_status="$1"; fi
+  if [[ "$starting" == 0 ]]; then exit "$cancel_status"; fi
+}
+
+read_checkout_profile() {
+  python3 -B - "$ROOT_DIR/scripts" "$CHROMIUM_ROOT/src" <<'PYTHON'
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from ci.candidate import android_gclient_profile
+
+try:
+    source = Path(sys.argv[2])
+    profile, _ = android_gclient_profile(source, "x64", require_android=False, selection_only=True)
+    if profile["checkout_android"]:
+        android_gclient_profile(source, "x64", verify_sync=True)
+except (OSError, SyntaxError, TypeError, ValueError) as error:
+    sys.exit(f"Cannot classify Chromium .gclient: {error}")
+print("android" if profile["checkout_android"] else "desktop")
+PYTHON
+}
+
+classify_checkout() {
+  local config="$CHROMIUM_ROOT/.gclient"
+  if [[ -e "$config" || -L "$config" ]]; then
+    if [[ ! -f "$config" ]]; then
+      echo "Cannot classify Chromium .gclient: expected a regular file." >&2
+      return 1
+    fi
+    read_checkout_profile
+  else
+    echo desktop
+  fi
+}
+
+if [[ "$host_os" != Linux ]]; then
+  if [[ -e "$sync_architecture_marker" || -L "$sync_architecture_marker" ]]; then
+    echo "Android checkout sync requires Linux." >&2
+    exit 1
+  fi
+  checkout_profile="$(classify_checkout)"
+  if [[ "$checkout_profile" == android ]]; then
+    echo "Android checkout sync requires Linux." >&2
+    exit 1
+  fi
+fi
+
+if [[ "$host_os" == Linux ]]; then
+  source_lock="$CHROMIUM_ROOT/.aegis-ci-lock"
+  trap 'cancel_sync 129' HUP
+  trap 'cancel_sync 130' INT
+  trap 'cancel_sync 143' TERM
+  if (trap '' HUP INT TERM; mkdir "$source_lock"); then
+    trap finish_sync EXIT
+  else
+    if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+    echo "Another Chromium build or sync holds $source_lock." >&2
+    exit 1
+  fi
+  starting=0
+  if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+  checkout_profile="$(classify_checkout)"
+  if [[ "$checkout_profile" == android ]]; then
+    if [[ -z "$explicit_chromium_root" ]]; then
+      echo "Android sync requires an explicit CHROMIUM_ROOT." >&2
+      exit 1
+    fi
+    src="$CHROMIUM_ROOT/src"
+    if [[ -e "$src" ]]; then
+      if [[ ! -d "$src" || -L "$src" ]]; then
+        echo "Android sync requires a real src directory: $src" >&2
+        exit 1
+      fi
+      existing="$(find "$src" -mindepth 1 -maxdepth 1 -print -quit)"
+      if [[ -n "$existing" && "$(git -C "$src" rev-parse --show-toplevel 2>/dev/null)" != "$src" ]]; then
+        echo "Android sync requires an independent Git checkout or an empty src directory: $src" >&2
+        exit 1
+      fi
+    fi
+    android_checkout=1
+  elif [[ "$ANDROID_SYNC" == 1 || -e "$sync_architecture_marker" || -L "$sync_architecture_marker" ]]; then
+    echo "Android dependencies require checkout_android in $CHROMIUM_ROOT/.gclient." >&2
+    exit 1
+  fi
+fi
+
+if [[ "$SYNC_ONLY" == 1 && ! -d "$CHROMIUM_ROOT/src/.git" ]]; then
+  echo "No checkout found; refusing --sync-only. Run without the flag first."
+  exit 1
+fi
+if [[ "$android_checkout" == 1 ]]; then
+  android_pin="$(python3 -c 'import json, sys
+with open(sys.argv[1], encoding="utf-8") as file:
+    pin = json.load(file)
+print(pin["version"], pin["commit"])
+' "$ROOT_DIR/ci-pins/android.json")"
+  read -r VERSION COMMIT <<< "$android_pin"
+else
+  COMMIT="$(read_pinned_value "$COMMIT_FILE")"
+  VERSION="$(read_pinned_value "$VERSION_FILE")"
+fi
+sync_runner=()
+if [[ "$android_checkout" == 1 ]]; then
+  if ! python3 "$ROOT_DIR/scripts/build_processes.py" --check-supervisor; then
+    echo "Android sync needs a native Linux Python supervisor. Run from the native shell and set AEGIS_ANDROID_GCLIENT_RUNNER to the x64 QEMU command wrapper." >&2
+    exit 1
+  fi
+  if [[ -n "${AEGIS_ANDROID_GCLIENT_RUNNER:-}" ]]; then
+    if [[ "$AEGIS_ANDROID_GCLIENT_RUNNER" != /* || ! -f "$AEGIS_ANDROID_GCLIENT_RUNNER" || ! -x "$AEGIS_ANDROID_GCLIENT_RUNNER" ]]; then
+      echo "AEGIS_ANDROID_GCLIENT_RUNNER must be an absolute path to an executable wrapper." >&2
+      exit 1
+    fi
+    sync_runner=("$AEGIS_ANDROID_GCLIENT_RUNNER")
+    export AEGIS_VPYTHON_WHEEL_RUNNER="$AEGIS_ANDROID_GCLIENT_RUNNER"
+  fi
+  export AEGIS_VPYTHON_WHEEL_ARCH=x86_64
+  export AEGIS_WHEELHOUSE="${AEGIS_ANDROID_X64_WHEELHOUSE:-$CHROMIUM_ROOT/.aegis-wheels-android-x64}"
+  export AEGIS_PYPI_PROXY_PORT="${AEGIS_ANDROID_X64_PYPI_PROXY_PORT:-4174}"
+fi
 echo "Pinned Chromium $VERSION @ $COMMIT"
 echo "Checkout root: $CHROMIUM_ROOT"
 echo "src remote: $CHROMIUM_SRC_URL"
-mkdir -p "$CHROMIUM_ROOT"
-echo "$CHROMIUM_ROOT" > "$MARKER"
-
-cd "$CHROMIUM_ROOT"
+if [[ "$host_os" == Linux ]]; then
+  # The lock covers all mutations through the final publication.
+  rm -f -- "$sync_architecture_marker"
+fi
+if [[ "$android_checkout" == 0 ]]; then
+  echo "$CHROMIUM_ROOT" > "$MARKER"
+fi
+# shellcheck disable=SC1091
+source "$ROOT_DIR/scripts/fix-vpython-network.sh"
 
 write_gclient_config() {
   cat > "$CHROMIUM_ROOT/.gclient" <<EOF
@@ -109,62 +269,138 @@ update_src_to_pin() {
   fi
 }
 
-if [[ ! -d "$CHROMIUM_ROOT/src/.git" ]]; then
-  if [[ "$SYNC_ONLY" -eq 1 ]]; then
-    echo "No checkout found; refusing --sync-only. Run without the flag first."
-    exit 1
+if [[ "$android_checkout" == 0 ]]; then
+  if [[ ! -d "$CHROMIUM_ROOT/src/.git" ]]; then
+    echo "Bootstrapping chromium src (shallow tag ${VERSION})..."
+    bootstrap_src_shallow
+  else
+    update_src_to_pin
   fi
-  echo "Bootstrapping chromium src (shallow tag ${VERSION})..."
-  bootstrap_src_shallow
-else
-  update_src_to_pin
 fi
 
 cd "$CHROMIUM_ROOT"
 echo "gclient sync to src@$COMMIT (deps still come from googlesource; proxy helps)..."
 
-# Chromium 151 的 gperf CIPD 没有 linux-arm64；ARM 主机改拉 linux-amd64，靠 qemu-user 跑。
-if [[ "$(uname -m)" == "aarch64" && -f "$CHROMIUM_ROOT/src/DEPS" ]]; then
-  python3 - "$CHROMIUM_ROOT/src/DEPS" <<'PY'
-from pathlib import Path
-import sys
-p = Path(sys.argv[1])
-t = p.read_text()
-old, new = "infra/3pp/tools/gperf/${{platform}}", "infra/3pp/tools/gperf/linux-amd64"
-if old in t:
-    p.write_text(t.replace(old, new, 1))
-    print("DEPS: gperf CIPD -> linux-amd64")
-PY
-  git -C "$CHROMIUM_ROOT/src" update-index --skip-worktree DEPS || true
-fi
+run_owned_sync_worker() {
+  starting=1
+  if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+  python3 "$ROOT_DIR/scripts/build_processes.py" "${sync_runner[@]}" "$@" <&0 &
+  sync_worker=$!
+  starting=0
+  if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+  local rc=0
+  wait "$sync_worker" || rc=$?
+  sync_worker=""
+  return "$rc"
+}
 
-gclient_sync_with_retries() {
+retry_gclient_operation() {
+  local operation="$1"
+  shift
   local attempt=1
   local max="${GCLIENT_MAX_ATTEMPTS:-6}"
   local delay=15
   while true; do
-    echo "→ gclient sync (attempt ${attempt}/${max})"
-    # Re-apply vpython pin fixes each attempt — new wheel bundles may appear mid-sync.
+    echo "→ $operation (attempt ${attempt}/${max})"
+    # Reapply the pin fixes after a cold vpython cache is populated.
     # shellcheck disable=SC1091
-    # ROOT_DIR 在 common.sh 里已是绝对路径；cwd 此时已在 Chromium 根目录。
     source "$ROOT_DIR/scripts/fix-vpython-network.sh"
-    if gclient sync --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"; then
-      return 0
-    fi
+    if "$@"; then return 0; fi
     if [[ "$attempt" -ge "$max" ]]; then
-      echo "gclient sync failed after ${max} attempts"
+      echo "$operation failed after ${max} attempts"
       return 1
     fi
-    echo "gclient failed; retry in ${delay}s..."
+    echo "$operation failed; retry in ${delay}s..."
     sleep "$delay"
     attempt=$((attempt + 1))
     delay=$((delay < 180 ? delay * 2 : 180))
   done
 }
 
-gclient_sync_with_retries
+probe_gclient_architecture() {
+  PATH="$PATH:$gclient_dir" PYTHONDONTWRITEBYTECODE=1 \
+    run_owned_sync_worker vpython3 "$gclient_dir/detect_host_arch.py" > "$probe_output"
+}
+
+# Chromium 151 的 gperf CIPD 没有 linux-arm64；ARM 主机改拉 linux-amd64，靠 qemu-user 跑。
+sync_architecture=""
+if [[ "$android_checkout" == 1 ]]; then
+  gclient_dir="$(dirname "$(command -v gclient)")"
+  probe_output="$source_lock/gclient-architecture"
+  retry_gclient_operation 'gclient host probe' probe_gclient_architecture
+  sync_architecture="$(cat "$probe_output")"
+  rm -f -- "$probe_output"
+  probe_output=""
+  if [[ "$sync_architecture" != x64 ]]; then
+    echo "Android sync requires x64 Linux gclient for the pinned NDK, AAPT2 and JDK. Detected: $sync_architecture" >&2
+    exit 1
+  fi
+fi
+gperf_architecture="$sync_architecture"
+if [[ -z "$gperf_architecture" && "$(uname -m)" == aarch64 ]]; then
+  gperf_architecture=arm64
+fi
+set_gperf_variant() {
+  local architecture="$1"
+  local deps="$CHROMIUM_ROOT/src/DEPS"
+  local index_flag
+  index_flag="$(python3 - "$deps" "$architecture" <<'PYTHON'
+from pathlib import Path
+import subprocess
+import sys
+
+deps = Path(sys.argv[1])
+git = ["git", "-C", str(deps.parent)]
+if subprocess.run(git + ["diff", "--cached", "--quiet", "--", "DEPS"]).returncode:
+    sys.exit(f"Refusing to change staged Chromium DEPS: {deps}")
+committed = subprocess.check_output(git + ["show", "HEAD:DEPS"])
+patched = committed.replace(b"infra/3pp/tools/gperf/${{platform}}",
+                            b"infra/3pp/tools/gperf/linux-amd64", 1)
+current = deps.read_bytes()
+if current not in (committed, patched):
+    sys.exit(f"Refusing to change local Chromium DEPS edits: {deps}")
+desired = patched if sys.argv[2] == "arm64" else committed
+if current != desired:
+    deps.write_bytes(desired)
+print("--skip-worktree" if desired != committed else "--no-skip-worktree")
+PYTHON
+)"
+  git -C "$CHROMIUM_ROOT/src" update-index "$index_flag" -- DEPS
+}
+
+if [[ -n "$gperf_architecture" && -f "$CHROMIUM_ROOT/src/DEPS" ]]; then
+  set_gperf_variant "$gperf_architecture"
+fi
+
+sync_options=(sync --gclientfile=.gclient --jobs=8 --with_branch_heads --with_tags -D)
+if [[ "$android_checkout" == 1 ]]; then
+  src="$CHROMIUM_ROOT/src"
+  if [[ -e "$src/.git" ]] && ! git -C "$src" cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
+    git_retry -C "$src" fetch --depth 1 --no-tags origin "$COMMIT"
+  fi
+  retry_gclient_operation 'gclient sync' run_owned_sync_worker gclient sync --gclientfile=.gclient --jobs=8 -D --no-history --revision "src@$COMMIT"
+else
+  retry_gclient_operation 'gclient sync' gclient "${sync_options[@]}" --revision "src@$COMMIT"
+fi
+if [[ -n "$sync_architecture" ]]; then
+  src="$CHROMIUM_ROOT/src"
+  if [[ ! -d "$src" || -L "$src" ]] ||
+     [[ "$(git -C "$src" rev-parse --show-toplevel HEAD 2>/dev/null)" != "$src"$'\n'"$COMMIT" ]]; then
+    echo "Android gclient sync did not produce the independent Chromium checkout at $COMMIT." >&2
+    exit 1
+  fi
+  sync_architecture_file="$(mktemp "$sync_architecture_marker.XXXXXX")"
+  printf '%s\n' "$sync_architecture" > "$sync_architecture_file"
+  mv -f "$sync_architecture_file" "$sync_architecture_marker"
+  echo "Recorded Android gclient host architecture: $sync_architecture"
+fi
 
 echo "Chromium tree ready at $CHROMIUM_ROOT/src"
 echo "Next:"
-echo "  pnpm --filter @gcsa-aegis/browser apply-patches"
-echo "  pnpm --filter @gcsa-aegis/browser build"
+if [[ "$android_checkout" == 1 ]]; then
+  printf '  CHROMIUM_ROOT=%q bash apps/browser/scripts/apply-patches.sh --android\n' "$CHROMIUM_ROOT"
+  echo "  See apps/browser/docs/android.md for Android build profiles."
+else
+  echo "  pnpm --filter @gcsa-aegis/browser apply-patches"
+  echo "  pnpm --filter @gcsa-aegis/browser build"
+fi

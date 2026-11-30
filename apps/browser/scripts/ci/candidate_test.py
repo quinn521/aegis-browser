@@ -1,10 +1,12 @@
 """验证版本、补丁、平台隔离和产物验收约束。"""
+import hashlib
 import importlib.util
 import inspect
 import json
 import re
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 import runpy
@@ -16,6 +18,65 @@ spec.loader.exec_module(ci)
 
 
 class CandidateTests(unittest.TestCase):
+    def test_profile_stdout_is_separate_from_runner_diagnostics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            arguments = root / 'args.gn'
+            log = root / 'stderr.log'
+            ci.run([sys.executable, '-c', 'import sys; print("args"); print("warning", file=sys.stderr)'],
+                   root, log, root, 0, stdout_path=arguments)
+            self.assertEqual(arguments.read_text(), 'args\n')
+            self.assertEqual(log.read_text(), 'warning\n')
+
+    @unittest.skipIf(ci.os.name == 'nt', '测试需要创建符号链接')
+    def test_profile_stdout_and_log_replace_existing_links_without_writing_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sentinel = root / 'sentinel'
+            sentinel.write_text('preserve')
+            arguments, log = root / 'args.gn', root / 'stderr.log'
+            for path in (arguments, log):
+                path.symlink_to(sentinel)
+            ci.run([sys.executable, '-c', 'import sys; print("args"); print("warning", file=sys.stderr)'],
+                   root, log, root, 0, stdout_path=arguments)
+            self.assertEqual(sentinel.read_text(), 'preserve')
+            self.assertFalse(arguments.is_symlink())
+            self.assertFalse(log.is_symlink())
+            self.assertEqual(arguments.read_text(), 'args\n')
+            self.assertEqual(log.read_text(), 'warning\n')
+
+    @unittest.skipIf(ci.os.name == 'nt', '测试需要创建符号链接')
+    def test_candidate_counter_ignores_old_fixed_temporary_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            counter = root / 'build-number.json'
+            sentinel = root / 'sentinel'
+            sentinel.write_text('preserve')
+            old_temp = counter.with_suffix('.json.tmp')
+            old_temp.symlink_to(sentinel)
+            ci.write_json(counter, {'number': 2})
+            self.assertEqual(json.loads(counter.read_text()), {'number': 2})
+            self.assertFalse(counter.is_symlink())
+            self.assertTrue(old_temp.is_symlink())
+            self.assertEqual(sentinel.read_text(), 'preserve')
+
+    def test_android_candidate_preserves_one_previous_build_for_operator_retirement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            tracking = output / '.aegis-ci'
+            tracking.mkdir()
+            intermediate = output / 'obj' / 'browser.dex'
+            intermediate.parent.mkdir()
+            intermediate.write_bytes(b'previous')
+            archive = ci.archive_android_candidate_outputs(output, tracking)
+            self.assertEqual((archive / 'obj/browser.dex').read_bytes(), b'previous')
+            intermediate.parent.mkdir()
+            intermediate.write_bytes(b'current')
+            with self.assertRaisesRegex(ValueError, re.escape(str(archive))):
+                ci.archive_android_candidate_outputs(output, tracking)
+            self.assertEqual(intermediate.read_bytes(), b'current')
+            self.assertEqual((archive / 'obj/browser.dex').read_bytes(), b'previous')
+
     def test_candidate_workflow_routes_to_supported_host_architectures(self):
         workflow = (ci.ROOT / '.github/workflows/chromium-candidate.yml').read_text()
         route_table = re.search(r"fromJSON\('(\{\s*\"mac\".*?\})'\)\[", workflow, re.S)
@@ -45,6 +106,17 @@ class CandidateTests(unittest.TestCase):
         self.assertIn('if [ "$ANDROID_ONLY" != true ] && [ "$RUNNERS_READY" != true ]; then', readiness_step)
         self.assertIn("AEGIS_ANDROID_CANDIDATE_HOST_ARCH: ${{ matrix.platform == 'android' && "
                       "(needs.preflight.outputs.android-native-x64 == 'true' && 'x86_64' || 'aarch64') || '' }}", workflow)
+        build = workflow.split('  build:\n', 1)[1].split('  summary:\n', 1)[0]
+        self.assertIn('ci-evidence/candidate-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}', build)
+        self.assertIn('path.mkdir(parents=True)', build)
+        self.assertIn('name: ${{ needs.preflight.outputs.upstream-artifact }}', build)
+        self.assertIn('path: ${{ env.CANDIDATE_EVIDENCE_DIR }}/upstream', build)
+        self.assertEqual(build.count('--evidence "${{ env.CANDIDATE_EVIDENCE_DIR }}"'), 2)
+        self.assertEqual(build.count("if: ${{ always() && steps.evidence.outcome == 'success' }}"), 2)
+        self.assertNotIn('path: ci-evidence\n', build)
+        self.assertIn("success() && steps.candidate.outcome == 'success' && steps.summary.outcome == 'success' &&", build)
+        self.assertIn("steps.upload.outcome == 'success' && steps.upload.outputs.artifact-id != ''", build)
+        self.assertIn("entry.name.startswith('.') or entry.is_symlink()", build)
         label_architectures = {'X64': {'amd64', 'x86_64'},
                                'ARM64': {'arm64', 'aarch64'}}
         for platform, labels in routes.items():
@@ -87,6 +159,62 @@ class CandidateTests(unittest.TestCase):
             value['checks'][key] = 'skipped'
             with self.assertRaises(ValueError):
                 ci.validate_receipt(value, 'aaa', '1')
+
+    def test_candidate_retirement_requires_uploadable_runtime_and_feature_logs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)
+            for log in ['runtime.log', 'features/device.log', '.device/logcat.txt', 'features/.logcat.txt',
+                        'summary.md', 'result.json', 'features/summary.md']:
+                path = evidence / log
+                path.parent.mkdir(exist_ok=True)
+                path.write_text('evidence')
+            receipt = {'evidenceFiles': ['runtime.log'], 'featureChecks': {'test': {'file': 'features/device.log'}}}
+            ci.verify_uploadable_evidence(receipt, evidence)
+            ci.verify_uploadable_evidence({**receipt, 'evidenceFiles': ['features/summary.md']}, evidence)
+            for hidden in ('.device/logcat.txt', 'features/.logcat.txt'):
+                with self.subTest(hidden=hidden):
+                    with self.assertRaisesRegex(ValueError, '可见的相对验收日志路径'):
+                        ci.verify_uploadable_evidence({**receipt, 'evidenceFiles': [hidden]}, evidence)
+                    with self.assertRaisesRegex(ValueError, '可见的相对验收日志路径'):
+                        ci.verify_uploadable_evidence({**receipt, 'featureChecks': {'test': {'file': hidden}}}, evidence)
+            for reserved in ('summary.md', 'result.json', 'Summary.MD', 'Result.JSON'):
+                with self.assertRaisesRegex(ValueError, '工作流保留路径'):
+                    ci.verify_uploadable_evidence({**receipt, 'evidenceFiles': [reserved]}, evidence)
+                with self.assertRaisesRegex(ValueError, '工作流保留路径'):
+                    ci.verify_uploadable_evidence({**receipt, 'featureChecks': {'test': {'file': reserved}}}, evidence)
+            for anchored in (r'\logs\runtime.log', r'C:runtime.log'):
+                with self.assertRaisesRegex(ValueError, '可见的相对验收日志路径'):
+                    ci.verify_uploadable_evidence({**receipt, 'evidenceFiles': [anchored]}, evidence)
+
+    def test_candidate_summary_replaces_the_path_without_changing_a_linked_log(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(ci.os.environ, {}, clear=True):
+            evidence = Path(directory)
+            log = evidence / 'runtime.log'
+            log.write_text('validated evidence')
+            ci.os.link(log, evidence / 'summary.md')
+            ci.summary(evidence)
+            self.assertEqual(log.read_text(), 'validated evidence')
+            self.assertIn('Chromium 候选证据', (evidence / 'summary.md').read_text())
+
+    def test_candidate_requires_the_same_regular_artifact_after_acceptance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifact = root / 'candidate.apk'
+            artifact.write_bytes(b'accepted')
+            digest = ci.sha256(artifact)
+            ci.verify_accepted_artifact(artifact, digest)
+            artifact.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, '候选产物在验收期间发生变化'):
+                ci.verify_accepted_artifact(artifact, digest)
+            artifact.unlink()
+            with self.assertRaisesRegex(ValueError, '候选产物在验收期间发生变化'):
+                ci.verify_accepted_artifact(artifact, digest)
+            if ci.os.name != 'nt':
+                original = root / 'accepted.apk'
+                original.write_bytes(b'accepted')
+                artifact.symlink_to(original)
+                with self.assertRaisesRegex(ValueError, '候选产物在验收期间发生变化'):
+                    ci.verify_accepted_artifact(artifact, digest)
 
     def test_android_gn_contract_handles_comments_without_ignoring_duplicates(self):
         checker = Path(__file__).resolve().parents[4] / 'scripts/ci/check-android-platform-inputs.py'
@@ -303,12 +431,34 @@ class CandidateTests(unittest.TestCase):
             self.assertEqual(result['runtimeAcceptance'], 'pending')
 
     @unittest.skipIf(ci.os.name == 'nt', 'Android 候选使用 Linux 工具')
+    def test_android_candidate_rejects_linked_or_inherited_v8_roots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / 'src'
+            source.mkdir()
+            ci.git(source, 'init', '-q')
+            other = root / 'other'
+            other.mkdir()
+            ci.git(other, 'init', '-q')
+            v8 = source / 'v8'
+            v8.symlink_to(other, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, 'real, independent V8 checkout'):
+                ci.require_android_v8_checkout(source)
+            v8.unlink()
+            v8.mkdir()
+            with self.assertRaisesRegex(ValueError, 'real, independent V8 checkout'):
+                ci.require_android_v8_checkout(source)
+            ci.git(v8, 'init', '-q')
+            ci.require_android_v8_checkout(source)
+
+    @unittest.skipIf(ci.os.name == 'nt', 'Android 候选使用 Linux 工具')
     def test_android_candidate_rejects_symlinked_output_roots(self):
-        for link_output_root in (True, False):
-            with self.subTest(link_output_root=link_output_root), tempfile.TemporaryDirectory() as directory:
+        for relative in ('out', 'out/AegisAndroidCandidate', 'out/AegisAndroidCandidate/apks/ChromePublic.apk',
+                         'out/AegisAndroidCandidate/apks/ChromePublic.apk.idsig'):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 output = root / 'src/out/AegisAndroidCandidate'
-                link = output.parent if link_output_root else output
+                link = root / 'src' / relative
                 link.parent.mkdir(parents=True)
                 target = root / 'existing'
                 target.mkdir()
@@ -317,205 +467,456 @@ class CandidateTests(unittest.TestCase):
                     ci.require_android_candidate_paths(output)
                 self.assertEqual(list(target.iterdir()), [])
 
-    def test_android_tool_digest_tracks_installed_compiler_bytes(self):
-        with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory)
-            for relative in ('third_party/r8/cipd/lib/r8.jar', 'third_party/typescript/linux-amd64/src/bin/tsc'):
-                with self.subTest(relative=relative):
-                    compiler = source / relative
-                    compiler.parent.mkdir(parents=True)
-                    compiler.write_bytes(b'original compiler')
-                    original = ci.android_tools_digest(source)
-                    compiler.write_bytes(b'modified compiler')
-                    self.assertNotEqual(ci.android_tools_digest(source), original)
-
-    @unittest.skipIf(ci.os.name == 'nt', 'Android 构建机使用 Linux 工具')
-    def test_android_tool_digest_follows_linked_packages_and_rejects_cycles(self):
-        with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory)
-            modules = source / 'third_party/node/node_modules'
-            modules.mkdir(parents=True)
-            package = source / 'installed-package'
-            package.mkdir()
-            (modules / 'fixture').symlink_to(package, target_is_directory=True)
-            script = package / 'compile.js'
-            script.write_text('first')
-            original = ci.android_tools_digest(source)
-            script.write_text('second')
-            self.assertNotEqual(ci.android_tools_digest(source), original)
-            (package / 'cyclic').symlink_to(package, target_is_directory=True)
-            with self.assertRaisesRegex(ValueError, 'directory link loops'):
-                ci.android_tools_digest(source)
-
-    @unittest.skipIf(ci.os.name == 'nt', 'Android 构建机使用 Linux 工具')
-    def test_android_tool_digest_rejects_external_tool_links(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            source = root / 'source'
-            external = root / 'outside'
-            external.write_bytes(b'host tool')
-            gperf = source / 'third_party/gperf/cipd/bin/gperf'
-            gperf.parent.mkdir(parents=True)
-            gperf.symlink_to(external)
-            with patch.object(ci, 'system_tool', return_value=str(external.resolve())):
-                self.assertEqual(len(ci.android_tools_digest(source)), 64)
-                gn = source / 'buildtools/linux64/gn'
-                gn.parent.mkdir(parents=True)
-                gn.symlink_to(external)
-                with self.assertRaisesRegex(ValueError, 'tool file link escapes the checkout'):
-                    ci.android_tools_digest(source)
-
     def test_android_native_trial_rejects_mismatched_host_before_source_access(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config = root / 'config.json'
             config.write_text(json.dumps({'sourceRoot': str(root / 'missing')}))
             commit = '1' * 40
-            with (patch.dict(ci.os.environ, {'AEGIS_CI_CONFIG': str(config), 'GITHUB_SHA': commit,
-                                             'AEGIS_ANDROID_CANDIDATE_HOST_ARCH': 'x86_64'}),
-                  patch.object(ci, 'product_status', return_value=''), patch.object(ci, 'git', return_value=commit),
-                  patch.object(ci.contract, 'load', return_value=({'features': []}, 'contract')),
-                  patch.object(ci.platform, 'machine', return_value='aarch64')):
-                with self.assertRaisesRegex(ValueError, 'host architecture is aarch64, expected x86_64'):
-                    ci.build('android', root / 'evidence')
-            result = json.loads((root / 'evidence/result.json').read_text())
-            self.assertEqual((result['status'], result['hostArchitecture'], result['expectedHostArchitecture']),
-                             ('failed', 'aarch64', 'x86_64'))
+            for host, runner, error in (('aarch64', 'X64', 'host architecture is aarch64'),
+                                        ('x86_64', 'ARM64', 'runner architecture is ARM64')):
+                with (self.subTest(host=host, runner=runner),
+                      patch.dict(ci.os.environ, {'AEGIS_CI_CONFIG': str(config), 'GITHUB_SHA': commit,
+                                                 'AEGIS_ANDROID_CANDIDATE_HOST_ARCH': 'x86_64', 'RUNNER_ARCH': runner}),
+                      patch.object(ci, 'product_status', return_value=''),
+                      patch.object(ci, 'git', side_effect=lambda *args, binary=False: b'contract' if binary else commit),
+                      patch.object(ci.contract, 'load', return_value=({'features': []}, hashlib.sha256(b'contract').hexdigest())),
+                      patch.object(ci.platform, 'machine', return_value=host)):
+                    with self.assertRaisesRegex(ValueError, f'{error}, expected x86_64'):
+                        ci.build('android', root / 'evidence')
+                result = json.loads((root / 'evidence/result.json').read_text())
+                self.assertEqual((result['status'], result['hostArchitecture'], result['expectedHostArchitecture']),
+                                 ('failed', host, 'x86_64'))
 
-    def test_android_candidate_requires_a_real_apk_in_its_run_directory(self):
+    def test_android_candidate_rejects_stale_feature_contract_before_source_access(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            default_apk = root / 'AegisAndroid/apks/ChromePublic.apk'
-            default_apk.parent.mkdir(parents=True)
-            default_apk.write_bytes(b'packageable default apk')
-            default_receipt = default_apk.parent.parent / '.aegis-default-apk.json'
-            default_receipt.write_text('default receipt')
-            output = root / ci.PLATFORMS['android'][-1] / 'run'
-            apk = output / 'apks/ChromePublic.apk'
-            apk.parent.mkdir(parents=True)
-            with self.assertRaisesRegex(ValueError, 'did not produce a real APK'):
-                ci.require_android_candidate_apk(output)
-            apk.write_bytes(b'fresh default apk')
-            signature = apk.with_suffix('.apk.idsig')
-            signature.write_bytes(b'fresh signature')
-            ci.require_android_candidate_apk(output)
-            self.assertEqual(default_apk.read_bytes(), b'packageable default apk')
-            self.assertEqual(default_receipt.read_text(), 'default receipt')
+            config = root / 'config.json'
+            config.write_text('{}')
+            commit = '1' * 40
+            with (patch.dict(ci.os.environ, {'AEGIS_CI_CONFIG': str(config), 'GITHUB_SHA': commit}),
+                  patch.object(ci, 'product_status', return_value=''),
+                  patch.object(ci, 'git', side_effect=lambda *args, binary=False: b'current' if binary else commit),
+                  patch.object(ci.contract, 'load', return_value=({'features': []}, hashlib.sha256(b'stale').hexdigest()))):
+                with self.assertRaisesRegex(ValueError, 'Android release feature contract differs'):
+                    ci.build('android', root / 'evidence')
+            self.assertEqual(json.loads((root / 'evidence/result.json').read_text())['status'], 'failed')
+
+    def test_android_gitlink_exclusions_follow_active_gclient_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / 'src'
+            v8 = source / 'v8'
+            v8.mkdir(parents=True)
+            for checkout in (source, v8):
+                ci.git(checkout, 'init', '-q')
+                ci.git(checkout, '-c', 'user.name=CI test', '-c', 'user.email=ci@example.invalid',
+                       'commit', '--allow-empty', '--no-gpg-sign', '-qm', 'Base')
+            pin = ci.git(v8, 'rev-parse', 'HEAD')
+            paths = ['third_party/wayland-protocols/gtk', 'third_party/wayland-protocols/kde']
+            gperf = 'third_party/gperf'
+            modules = source / '.gitmodules'
+            for path in [*paths, gperf]:
+                ci.git(source, 'update-index', '--add', '--cacheinfo', f'160000,{pin},{path}')
+                ci.git(source, 'config', '-f', str(modules), f'submodule.{path}.path', path)
+                condition = 'checkout_win' if path == gperf else 'checkout_linux'
+                ci.git(source, 'config', '-f', str(modules), f'submodule.{path}.gclient-condition', condition)
+            ci.git(source, 'update-index', '--add', '--cacheinfo', f'160000,{pin},v8')
+            ci.git(source, 'add', '.gitmodules')
+            deps = source / 'DEPS'
+            gperf_package = 'infra/3pp/tools/gperf/'
+            original_deps = (f'# {gperf_package}${{{{platform}}}}\n'
+                             "gclient_gn_args_file = 'src/build/config/gclient_args.gni'\n"
+                             "gclient_gn_args = ['android_ndk_version', 'checkout_android', 'checkout_openxr']\n"
+                             "vars = {'android_ndk_version': Str('NDK'), 'checkout_android': False,\n"
+                             "        'checkout_openxr': 'checkout_win or checkout_linux or checkout_android'}\n").encode()
+            deps.write_bytes(original_deps)
+            gn_file = source / 'build/config/gclient_args.gni'
+            gn_file.parent.mkdir(parents=True)
+            expected_gn = (b"# Generated from 'DEPS'\n"
+                           b'android_ndk_version = "NDK"\ncheckout_android = true\ncheckout_openxr = true')
+            gn_file.write_bytes(expected_gn)
+            (source / '.gitignore').write_bytes(b'/build/config/gclient_args.gni\n')
+            ci.git(source, 'add', 'DEPS', '.gitignore')
+            tool = source / 'tool.sh'
+            if ci.os.name != 'nt':
+                tool.write_text('#!/bin/sh\n')
+                tool.chmod(0o755)
+                ci.git(source, 'add', '--chmod=+x', 'tool.sh')
+                link = source / 'tool-link'
+                link.symlink_to(tool.name)
+                ci.git(source, 'add', '--', link.name)
+            ci.git(source, '-c', 'user.name=CI test', '-c', 'user.email=ci@example.invalid',
+                   'commit', '--no-gpg-sign', '-qm', 'Pin dependencies')
+            gclient = root / '.gclient'
+            sync_marker = root / '.aegis-android-sync-architecture'
+            sync_marker.write_text('x86_64\n')
+            exclusions = {f'src/{path}': None for path in paths}
+            for entries, missing in (({}, paths[0]), ({f'src/{paths[0]}': None}, paths[1]), (exclusions, None)):
+                solutions = [{'name': 'src', 'custom_deps': entries}]
+                gclient.write_text(f"target_os = ['android']\nsolutions = {solutions!r}\n")
+                if missing:
+                    with self.assertRaisesRegex(ValueError, 'Missing required Android Git dependency: '
+                                                + re.escape(str(source / missing))):
+                        ci.android_dependency_digest(source, ci.BROWSER)
+                else:
+                    self.assertRegex(ci.android_dependency_digest(source, ci.BROWSER), r'^[0-9a-f]{64}$')
+            (source / gperf / 'cipd').mkdir(parents=True)
+            self.assertRegex(ci.android_dependency_digest(source, ci.BROWSER), r'^[0-9a-f]{64}$')
+            gn_file.write_bytes(expected_gn.replace(b'"NDK"', b'"stale-NDK"'))
+            with self.assertRaisesRegex(ValueError, 'Generated Android gclient GN configuration differs'):
+                ci.android_dependency_digest(source, ci.BROWSER)
+            gn_file.unlink()
+            with self.assertRaisesRegex(ValueError, 'Missing or unsafe generated Android gclient GN configuration'):
+                ci.android_dependency_digest(source, ci.BROWSER)
+            original_gclient = gclient.read_bytes()
+            overridden = [{'name': 'src', 'custom_vars': {'android_ndk_version': 'wrong-NDK'},
+                           'custom_deps': exclusions}]
+            gclient.write_text(f"target_os = ['android']\nsolutions = {overridden!r}\n")
+            gn_file.write_bytes(expected_gn.replace(b'"NDK"', b'"wrong-NDK"'))
+            with self.assertRaisesRegex(ValueError, 'Local override of committed Android gclient GN argument: android_ndk_version'):
+                ci.android_dependency_digest(source, ci.BROWSER)
+            gclient.write_bytes(original_gclient)
+            gn_file.write_bytes(expected_gn)
+            ci.git(source, 'update-index', '--skip-worktree', 'DEPS')
+            deps.write_bytes(original_deps.replace(b'${{platform}}', b'linux-amd64', 1))
+            with patch.object(ci.platform, 'machine', return_value='aarch64'):
+                with self.assertRaisesRegex(ValueError, 'Android tracked build input hidden by an index flag differs'):
+                    ci.android_dependency_digest(source, ci.BROWSER)
+            sync_marker.write_text('aarch64\n')
+            with self.assertRaisesRegex(ValueError, 'Android builds require an x64 gclient sync record'):
+                ci.android_dependency_digest(source, ci.BROWSER)
+            sync_marker.write_text('x64\n')
+            ci.git(source, 'update-index', '--no-skip-worktree', 'DEPS')
+            ci.git(source, 'restore', '--', 'DEPS')
+            if ci.os.name != 'nt':
+                ci.git(source, 'config', 'core.fileMode', 'false')
+                tool.chmod(0o644)
+                self.assertEqual(ci.git(source, 'status', '--porcelain', '--', 'tool.sh'), '')
+                with self.assertRaisesRegex(ValueError, 'Android source or Git dependencies differ'):
+                    ci.android_dependency_digest(source, ci.BROWSER)
+                tool.chmod(0o755)
+                ci.git(source, 'config', 'core.symlinks', 'false')
+                link.unlink()
+                link.write_text(tool.name)
+                self.assertEqual(ci.git(source, 'status', '--porcelain', '--', link.name), '')
+                with self.assertRaisesRegex(ValueError, 'Android tracked symlink is not a symlink on disk'):
+                    ci.android_dependency_digest(source, ci.BROWSER)
+                link.unlink()
+                link.symlink_to(tool.name)
+            with gclient.open('a') as config:
+                config.write('target_os += ["win"]\n')
+            with self.assertRaisesRegex(ValueError, 'Android Git dependency is populated without a Git checkout: '
+                                        + re.escape(str(source / gperf))):
+                ci.android_dependency_digest(source, ci.BROWSER)
+
+    def test_android_gclient_selection_handles_addition_and_rejects_unsupported_updates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gclient = root / '.gclient'
+            gclient.write_text('import os\ncache_dir = os.path.expanduser("~/chromium")\n'
+                               'mirror = "https://example.invalid/chromium"\n'
+                               'solutions = [{"name": "src", "url": mirror}]\n'
+                               'target_os = ["linux"]\n'
+                               'cache_mode = "local"\n'
+                               'if cache_mode == "local" and os.path.isdir("/cache"):\n'
+                               '    cache_dir = "/cache"\n'
+                               'elif os.environ.get("GIT_CACHE_PATH"):\n'
+                               '    cache_dir = os.environ.get("GIT_CACHE_PATH")\n'
+                               'else:\n    cache_dir = None\n')
+            desktop, _ = ci.android_gclient_profile(root / 'src', 'x64', require_android=False)
+            self.assertFalse(desktop['checkout_android'])
+            gclient.write_text('import os as target_os\n')
+            with self.assertRaisesRegex(ValueError, 'Unsupported gclient selection import'):
+                ci.android_gclient_profile(root / 'src', 'x64', require_android=False)
+            initial = 'target_os = []\ntarget_cpu = ["x64"]\ncache_root = "/cache"\ncache_dir = cache_root\n'
+            gclient.write_text(initial + 'cache_dir = "/cache"\ncache_dir += "/chromium"\n'
+                               'target_os += ["android"]\ntarget_cpu += ["arm64"]\n')
+            profile, _ = ci.android_gclient_profile(root / 'src', 'x86_64')
+            for key in ('checkout_linux', 'checkout_android', 'checkout_x64', 'checkout_arm64'):
+                self.assertTrue(profile[key])
+            for unsupported in ('target_os.append("android")\n',
+                                'if cache_enabled:\n    target_os = ["android"]\n',
+                                'if cache_enabled:\n    alias = target_os\n',
+                                'if os.path.isdir(target_os):\n    cache_dir = "/cache"\n',
+                                'if os.system("true"):\n    cache_dir = "/cache"\n'):
+                with self.subTest(unsupported=unsupported):
+                    gclient.write_text(initial + unsupported)
+                    with self.assertRaisesRegex(ValueError, 'Unsupported gclient selection statement'):
+                        ci.android_gclient_profile(root / 'src', 'x86_64')
+            for disabled in ('', 'target_os = ["linux"]\n',
+                             'target_os = ["android"]\nsolutions = [{"name": "src", '
+                             '"custom_vars": {"checkout_android": "False"}}]\n'):
+                gclient.write_text(disabled)
+                with self.assertRaisesRegex(ValueError, 'Android dependencies require checkout_android'):
+                    ci.android_gclient_profile(root / 'src', 'x86_64')
+            gclient.write_text('target_os = ["android"]\n')
+            arm, _ = ci.android_gclient_profile(root / 'src', 'aarch64')
+            x64, _ = ci.android_gclient_profile(root / 'src', 'x86_64')
+            self.assertEqual(arm['host_cpu'], 'arm64')
+            self.assertEqual(x64['host_cpu'], 'x64')
+            self.assertTrue(arm['checkout_arm64'])
+            self.assertFalse(arm['checkout_x64'])
+            self.assertFalse(x64['checkout_arm64'])
+            self.assertTrue(x64['checkout_x64'])
+            with gclient.open('a') as config:
+                config.write('target_cpu = ["x64"]\n')
+            mixed, _ = ci.android_gclient_profile(root / 'src', 'aarch64')
+            self.assertTrue(mixed['checkout_arm64'])
+            self.assertTrue(mixed['checkout_x64'])
+
+    def test_gclient_rejects_invalid_selector_value_types(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for field, invalid in (
+                    ('target_os', "('android')"), ('target_os', "['android', None]"),
+                    ('target_cpu', "'arm64'"), ('target_cpu', "['arm64', 64]"),
+                    ('target_os_only', "'False'"), ('target_cpu_only', "1")):
+                with self.subTest(field=field, invalid=invalid):
+                    (root / '.gclient').write_text(f'{field} = {invalid}\n')
+                    with self.assertRaisesRegex(ValueError, 'for gclient ' + field):
+                        ci.android_gclient_profile(root / 'src', 'x64', require_android=False)
+
+    def test_gclient_applies_literal_solution_overrides(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gclient = root / '.gclient'
+            original = ('enable_pgo = True\n'
+                        'solutions = [{"name": "src", "custom_vars": {"checkout_pgo_profiles": enable_pgo}, '
+                        '"custom_deps": {}}]\n'
+                        'target_os = ["mac"]\n'
+                        'solutions[0]["custom_vars"]["some_pgo_setting"] = enable_pgo\n')
+            gclient.write_text(original)
+            desktop, _ = ci.android_gclient_profile(root / 'src', 'x64', require_android=False)
+            self.assertFalse(desktop['checkout_android'])
+            self.assertTrue(desktop['checkout_pgo_profiles'])
+            self.assertTrue(desktop['some_pgo_setting'])
+            gclient.write_text(original + 'solutions[0]["custom_vars"]["checkout_android"] = True\n')
+            android, _ = ci.android_gclient_profile(root / 'src', 'x64', verify_sync=True)
+            self.assertTrue(android['checkout_android'])
+
+    def test_desktop_selection_skips_non_android_expressions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gclient = root / '.gclient'
+            config = ('import os\ntarget_os = ["mac"]\n'
+                      'if os.getenv("UNIVERSAL"):\n    target_cpu = ["arm64", "x64"]\n'
+                      'else:\n    target_cpu = [os.getenv("DESKTOP_ARCH", "arm64")]\n'
+                      'solutions = [{"name": "src", "custom_vars": '
+                      '{"checkout_pgo_profiles": os.getenv("PGO") == "1"}}]\n'
+                      'solutions[0]["custom_deps"] = {"src/optional": None}\n')
+            gclient.write_text(config)
+            desktop, _ = ci.android_gclient_profile(root / 'src', 'x64', require_android=False, selection_only=True)
+            self.assertFalse(desktop['checkout_android'])
+            gclient.write_text(config + 'solutions[0]["custom_vars"]["checkout_android"] = True\n')
+            android, _ = ci.android_gclient_profile(root / 'src', 'x64', require_android=False, selection_only=True)
+            self.assertTrue(android['checkout_android'])
+            with self.assertRaises(ValueError):
+                ci.android_gclient_profile(root / 'src', 'x64', verify_sync=True)
+
+    def test_gclient_literal_solution_replacements_match_inline_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gclient = root / '.gclient'
+            config = ('target_os = ["mac"]\nsolutions = [{"name": "src"}]\n'
+                      'solutions[0]["url"] = "https://example.invalid/mirror"\n')
+            gclient.write_text(config + 'solutions[0]["custom_vars"] = {"checkout_pgo_profiles": False}\n')
+            desktop, _ = ci.android_gclient_profile(root / 'src', 'x64', require_android=False, selection_only=True)
+            self.assertFalse(desktop['checkout_android'])
+            gclient.write_text(config + 'solutions[0]["custom_vars"] = {"checkout_android": True}\n')
+            classified, _ = ci.android_gclient_profile(root / 'src', 'x64', require_android=False, selection_only=True)
+            android, _ = ci.android_gclient_profile(root / 'src', 'x64', verify_sync=True)
+            self.assertTrue(classified['checkout_android'])
+            self.assertTrue(android['checkout_android'])
+
+    def test_desktop_selection_allows_conditional_unrelated_solution_overrides(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gclient = root / '.gclient'
+            config = ('import os\ntarget_os = ["mac"]\nsolutions = [{"name": "src", "custom_vars": {}}]\n'
+                      'if os.getenv("PGO"):\n    solutions[0]["custom_vars"]["checkout_pgo_profiles"] = True\n'
+                      'else:\n    solutions[0]["custom_vars"]["checkout_pgo_profiles"] = False\n')
+            gclient.write_text(config)
+            desktop, _ = ci.android_gclient_profile(root / 'src', 'x64', require_android=False, selection_only=True)
+            self.assertFalse(desktop['checkout_android'])
+            for target in ('solutions[0]["custom_vars"]["checkout_android"]',
+                           'solutions[0]["custom_vars"]', 'solutions[0]["name"]', 'target_os'):
+                with self.subTest(target=target):
+                    gclient.write_text(config + f'if os.getenv("ANDROID"):\n    {target} = True\n')
+                    with self.assertRaisesRegex(ValueError, 'Unsupported gclient selection statement'):
+                        ci.android_gclient_profile(root / 'src', 'x64', require_android=False, selection_only=True)
+
+    def test_gclient_supports_null_src_override_maps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gclient = root / '.gclient'
+            for target in ('linux', 'android'):
+                with self.subTest(target=target):
+                    gclient.write_text("solutions = [{'name': 'src', 'custom_vars': None, 'custom_deps': None}]\n"
+                                       f"target_os = [{target!r}]\n")
+                    profile, excluded = ci.android_gclient_profile(
+                        root / 'src', 'x64', require_android=False, verify_sync=True)
+                    self.assertEqual(profile['checkout_android'], target == 'android')
+                    self.assertEqual(excluded, set())
+
+    def test_gclient_selection_rejects_mutable_aliases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for configuration in (
+                'mobile = target_os = []\nmobile += ["android"]\n',
+                'target_os = []\nmobile = target_os\nmobile += ["android"]\n',
+                'solutions = [{"name": "src"}]\nalias = [solutions]\n',
+            ):
+                with self.subTest(configuration=configuration):
+                    (root / '.gclient').write_text(configuration)
+                    with self.assertRaisesRegex(ValueError, 'Unsupported gclient selection alias'):
+                        ci.android_gclient_profile(root / 'src', 'x64', require_android=False)
 
     @unittest.skipIf(ci.os.name == 'nt', 'Android 候选使用 Linux 工具')
-    def test_android_candidate_rejects_unsupported_profiles_and_build_time_drift(self):
+    def test_android_candidate_rejects_profile_and_dependency_drift(self):
         cases = (
-            ('aarch64', 'import("//internal.gni")\n', 'gn-profile.log', 'aegis_android_internal_access_options = false'),
+            ('aarch64', 'import("//internal.gni")\n', 'gn-profile.log', 'aegis_android_internal_access_options = false', None),
             ('x86_64', 'aegis_android_internal_access_options = false\n', 'gn-profile-template.log',
-             'Android 基础参数不得开启内部 Access Options'),
-            ('x86_64', 'android_channel = "default"\n', 'build.log', 'GN arguments changed during compilation'),
+             'Android 基础参数不得开启内部 Access Options', None),
+            ('x86_64', '', None, 'Android Git dependencies changed during compilation', 'dependencies'),
+            ('x86_64', '', None, 'Android candidate GN arguments changed during compilation', 'args'),
+            ('x86_64', '', 'gn-profile-after.log', 'aegis_android_internal_access_options = false', 'effective'),
+            ('x86_64', '', None, 'Android candidate build did not produce an APK', 'stale'),
+            ('x86_64', '', None, 'Android Chromium or V8 source changed during compilation', 'chromium-tree'),
+            ('x86_64', '', None, 'Android Chromium or V8 source changed during compilation', 'v8-tree'),
+            ('x86_64', '', None, 'Android Chromium or V8 source changed during compilation', 'chromium-head'),
+            ('x86_64', '', None, 'Android Chromium or V8 source changed during compilation', 'v8-head'),
         )
-        for host_arch, template, log, diagnostic in cases:
-            with self.subTest(host=host_arch, log=log), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                ninja_changes_args = log == 'build.log'
+        for host_arch, template, log, diagnostic, drift in cases:
+            compile_apk = drift is not None
+            with self.subTest(host=host_arch, log=log, drift=drift), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
                 source, browser, evidence = root / 'source', root / 'browser', root / 'evidence'
                 gn = source / 'buildtools/linux64/gn'
                 ninja = source / 'third_party/ninja/ninja'
+                output = source / 'out/AegisAndroidCandidate'
                 gn.parent.mkdir(parents=True)
                 ninja.parent.mkdir(parents=True)
                 (source / 'BUILD.gn').touch()
+                (source / 'v8').mkdir()
                 (root / '.gclient').touch()
+                (root / '.aegis-android-sync-architecture').write_text('x86_64\n')
+                if drift == 'stale':
+                    (output / 'apks').mkdir(parents=True)
+                    (output / 'apks/ChromePublic.apk').write_bytes(b'previous APK')
+                    (output / 'apks/ChromePublic.apk.idsig').write_bytes(b'previous signature')
+                    (output / 'obj').mkdir()
+                    (output / 'obj/browser.dex').write_bytes(b'previous intermediate')
                 (browser / 'args').mkdir(parents=True)
                 (browser / 'scripts').mkdir()
                 verifier = ci.BROWSER / 'scripts/android-build-profile.sh'
-                (browser / 'scripts' / verifier.name).write_bytes(verifier.read_bytes())
-                (browser / 'args/aegis-android.gn').write_text(template)
+                verifier_contents = verifier.read_bytes()
+                (browser / 'scripts' / verifier.name).write_text('echo changed-helper >&2; exit 99\n')
+                (browser / 'args/aegis-android.gn').write_text('android_static_analysis = false\n')
                 (source / 'internal.gni').write_text(
                     'aegis_android_internal_access_options = true\n'
                     'aegis_android_access_product_channel = "alpha"\n')
-                effective = {'aegis_android_internal_access_options': 'false',
-                             'aegis_android_access_product_channel': '"unknown"',
-                             'android_channel': '"default"',
-                             'chrome_public_manifest_package': '"com.gcsa.aegis"', 'host_cpu': '"x64"'}
-                if log == 'gn-profile.log':
-                    effective.update(aegis_android_internal_access_options='true',
-                                     aegis_android_access_product_channel='"alpha"')
-                ci.write_json(source / 'effective-args.json', [
-                    {'name': name, 'default': {'value': value}} for name, value in effective.items()])
+                effective = {
+                    'aegis_android_internal_access_options': 'false' if compile_apk else 'true',
+                    'aegis_android_access_product_channel': '"unknown"' if compile_apk else '"alpha"',
+                    'android_channel': '"default"',
+                    'chrome_public_manifest_package': '"com.gcsa.aegis"',
+                    'host_cpu': '"x64"',
+                    'target_os': '"android"',
+                    'target_cpu': '"arm64"',
+                }
+                (source / 'effective-args.json').write_text(json.dumps([
+                    {'name': key, 'default': {'value': value}} for key, value in effective.items()
+                ]))
                 gn.write_text('#!/bin/sh\n'
-                              '[ "$PYTHONDONTWRITEBYTECODE" = 1 ] || exit 22\n'
                               'if [ "$1" = gen ]; then cp "$2/args.gn" generated-args.gn; exit $?; fi\n'
                               '[ "$1" = args ] && [ "$3" = --list ] && [ "$4" = --short ] &&\n'
                               '[ "$5" = --json ] && [ "$6" = -q ] &&\n'
                               'cat effective-args.json\n')
-                ninja.write_text('#!/bin/sh\nset -eu\ntest "$PYTHONDONTWRITEBYTECODE" = 1\ntouch ninja-invoked\n'
-                                 'mkdir -p "$2/apks"\nprintf APK > "$2/apks/ChromePublic.apk"\n'
-                                 'printf idsig > "$2/apks/ChromePublic.apk.idsig"\n'
-                                 'if [ "${TEST_CHANGE_SOURCE_COMMIT:-0}" = 1 ]; then touch source-head-changed;\n'
-                                 'else printf "\\n# changed during compilation\\n" >> "$2/args.gn"; fi\n')
+                ninja_script = '#!/bin/sh\ntouch ninja-invoked\n'
+                if drift == 'stale':
+                    ninja_script += 'test ! -e "$2/obj/browser.dex" || exit 91\n'
+                if drift == 'args':
+                    ninja_script += 'printf \'android_override_version_code = "999"\\n\' >> "$2/args.gn"\n'
+                elif drift == 'effective':
+                    ninja_script += ('sed \'s/"false"/"true"/\' effective-args.json > changed-args.json\n'
+                                     'mv changed-args.json effective-args.json\n')
+                elif drift in ('chromium-tree', 'v8-tree', 'chromium-head', 'v8-head'):
+                    ninja_script += 'mkdir -p "$2/apks"\nprintf "new APK" > "$2/apks/ChromePublic.apk"\n'
+                ninja.write_text(ninja_script)
                 for tool in (gn, ninja):
                     tool.chmod(0o755)
                 (evidence / 'upstream').mkdir(parents=True)
                 (evidence / 'upstream/latest.json').write_text('{}')
                 config = root / 'config.json'
                 config.write_text(json.dumps({'sourceRoot': str(source)}))
-                legacy_counter = source / 'out/AegisAndroid/.aegis-ci/build-number.json'
-                ci.write_json(legacy_counter, {'number': 9})
-                current_counter = source / 'out/AegisAndroidCandidate/.aegis-ci/build-number.json'
-                ci.write_json(current_counter, {'number': 5 if host_arch == 'aarch64' else 12})
                 commit = '1' * 40
                 pin = {'commit': commit, 'version': '158.0.8127.92'}
                 runner_arch = 'ARM64' if host_arch == 'aarch64' else 'X64'
-
-                def fixture_git(checkout, *args):
+                def git(source_path, *args, binary=False):
+                    if args == ('show', f'{commit}:./release-feature-contract.json'):
+                        self.assertEqual(source_path, browser)
+                        self.assertTrue(binary)
+                        return b'contract'
+                    if args == ('show', f'{commit}:apps/browser/args/aegis-android.gn'):
+                        self.assertEqual(source_path, ci.ROOT)
+                        self.assertTrue(binary)
+                        return template.encode()
+                    if args == ('show', f'{commit}:apps/browser/scripts/android-build-profile.sh'):
+                        self.assertEqual(source_path, ci.ROOT)
+                        self.assertTrue(binary)
+                        return verifier_contents
+                    if args == ('rev-parse', '--show-toplevel'):
+                        return str(source_path)
                     if args == ('rev-parse', 'HEAD', 'HEAD^{tree}'):
-                        current = '2' * 40 if (checkout / 'source-head-changed').exists() else commit
-                        return current + '\ntree'
+                        checkout = 'chromium' if source_path == source else 'v8'
+                        actual_commit = '2' * 40 if drift == f'{checkout}-head' else commit
+                        actual_tree = 'changed-tree' if drift == f'{checkout}-tree' else 'tree'
+                        return f'{actual_commit}\n{actual_tree}'
                     return commit
 
                 with (patch.dict(ci.os.environ, {'AEGIS_CI_CONFIG': str(config), 'GITHUB_SHA': commit,
-                                                 'RUNNER_NAME': 'test-android', 'RUNNER_ARCH': runner_arch,
-                                                 'AEGIS_ANDROID_CANDIDATE_HOST_ARCH': host_arch}),
+                                                 'RUNNER_NAME': 'test-android', 'RUNNER_ARCH': runner_arch}),
                       patch.object(ci, 'BROWSER', browser), patch.object(ci, 'product_status', return_value=''),
-                      patch.object(ci, 'git', side_effect=fixture_git),
-                      patch.object(ci.contract, 'load', return_value=({'features': []}, 'contract')),
-                      patch.object(ci.contract, 'validate_version', return_value=('2.0.0.13', 13)) as validate_version,
+                      patch.object(ci, 'git', side_effect=git),
+                      patch.object(ci.contract, 'load', return_value=({'features': []}, hashlib.sha256(b'contract').hexdigest())),
+                      patch.object(ci.contract, 'validate_version', return_value=('2.0.0.1', 1)) as validate_version,
                       patch.object(ci.platform, 'system', return_value='Linux'),
                       patch.object(ci.platform, 'machine', return_value=host_arch),
+                      patch.object(ci, 'committed_android_inputs', return_value=ci.nullcontext((pin, browser / 'patches'))),
                       patch.object(ci, 'candidate_pin', return_value=(pin, browser / 'patches')),
+                      patch.object(ci, 'android_dependency_digest',
+                                   side_effect=['before', 'after' if drift == 'dependencies' else 'before']),
                       patch.object(ci.shutil, 'disk_usage') as usage,
-                      patch.object(ci, 'apply_if_base'), patch.object(ci, 'verify_tree', return_value='tree'),
-                      patch.object(ci, 'android_dependency_digest', return_value='dependencies')):
+                      patch.object(ci, 'apply_if_base'), patch.object(ci, 'verify_tree', return_value='tree')):
                     usage.return_value.free = 200 * 1024**3
-                    with self.assertRaisesRegex(ValueError if ninja_changes_args else RuntimeError,
-                                                re.escape(diagnostic if ninja_changes_args else log)):
+                    with self.assertRaisesRegex(RuntimeError if log else ValueError, re.escape(log or diagnostic)):
                         ci.build('android', evidence)
-                    validate_version.assert_called_once_with(source.resolve(), browser,
-                                                            9 if host_arch == 'aarch64' else 12,
-                                                            enforce_history=True)
-                    if ninja_changes_args:
-                        first = json.loads((evidence / 'result.json').read_text())['outputDirectory']
-                        validate_version.return_value = ('2.0.0.14', 14)
-                        with (patch.dict(ci.os.environ, {'TEST_CHANGE_SOURCE_COMMIT': '1'}),
-                              self.assertRaisesRegex(ValueError, 'source commit or tree changed during compilation')):
-                            ci.build('android', evidence)
-                        second = json.loads((evidence / 'result.json').read_text())['outputDirectory']
-                        self.assertNotEqual(first, second)
-                        validate_version.assert_called_with(source.resolve(), browser, 13, enforce_history=True)
 
-                self.assertEqual(json.loads(legacy_counter.read_text())['number'], 9)
-                counter = 14 if ninja_changes_args else 5 if host_arch == 'aarch64' else 12
-                self.assertEqual(json.loads(current_counter.read_text())['number'], counter)
-                self.assertEqual((source / 'ninja-invoked').exists(), ninja_changes_args)
-                self.assertFalse((evidence / 'candidate.apk').exists())
-                for name in ('ChromePublic.apk', 'ChromePublic.apk.idsig'):
-                    self.assertEqual(len(list(current_counter.parents[1].glob(f'*/apks/{name}'))),
-                                     2 if ninja_changes_args else 0)
-                self.assertEqual(len(list(current_counter.parents[1].glob('*/args.gn'))),
-                                 2 if ninja_changes_args else int(log == 'gn-profile.log'))
-                if not ninja_changes_args:
+                validate_version.assert_called_once_with(source, browser, 0, enforce_history=True, android_args=template)
+                self.assertEqual((evidence / 'gn-profile-input.gn').read_bytes(), template.encode())
+                self.assertEqual((evidence / verifier.name).read_bytes(), verifier_contents)
+                if (source / 'generated-args.gn').exists():
+                    self.assertNotIn('android_static_analysis', (source / 'generated-args.gn').read_text())
+                self.assertEqual((source / 'ninja-invoked').exists(), compile_apk)
+                if log:
                     self.assertIn(diagnostic, (evidence / log).read_text())
-                self.assertEqual((evidence / 'gn.log').exists(), log != 'gn-profile-template.log')
+                self.assertEqual((evidence / 'gn.log').exists(), compile_apk or log == 'gn-profile.log')
+                if compile_apk:
+                    self.assertTrue((output / 'args.gn').is_file())
+                self.assertFalse((evidence / 'candidate.apk').exists())
+                if drift == 'stale':
+                    archive, = (output / '.aegis-ci').glob('previous-build-*')
+                    self.assertEqual((archive / 'apks/ChromePublic.apk').read_bytes(), b'previous APK')
+                    self.assertEqual((archive / 'apks/ChromePublic.apk.idsig').read_bytes(), b'previous signature')
+                    self.assertEqual((archive / 'obj/browser.dex').read_bytes(), b'previous intermediate')
+                    self.assertFalse((output / 'apks/ChromePublic.apk').exists())
                 if host_arch == 'aarch64':
                     self.assertIn('host_cpu = "x64"', (source / 'generated-args.gn').read_text().splitlines())
                 result = json.loads((evidence / 'result.json').read_text())
                 self.assertEqual(result['status'], 'failed')
+                self.assertEqual(result['androidToolchainAttestation'], 'pending')
+                self.assertFalse(result['nativeRunnerCutoverReady'])
                 self.assertEqual(result['hostArchitecture'], host_arch)
                 self.assertEqual(result['runnerArchitecture'], runner_arch)
                 self.assertEqual(result['runnerName'], 'test-android')

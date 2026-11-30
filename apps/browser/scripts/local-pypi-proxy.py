@@ -8,6 +8,7 @@ vpython uses pip --isolated with a single --index-url, so we must:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import sys
@@ -292,6 +293,9 @@ class Handler(BaseHTTPRequestHandler):
     ) -> None:
         self.send_response(200)
         self.send_header("Content-Type", ctype)
+        if self.path.split("?", 1)[0] in {"/simple", "/simple/"}:
+            identity = hashlib.sha256(os.fsencode(self.wheelhouse.resolve())).hexdigest()
+            self.send_header("X-Aegis-Wheelhouse", identity)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if include_body:

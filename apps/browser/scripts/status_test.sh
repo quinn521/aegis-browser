@@ -208,22 +208,49 @@ fi
 (
   SRC="$fixture_root/android-src"
   android_out="$SRC/out/AegisAndroid"
-  browser_fixture="$fixture_root/android-product"
+  REPO_ROOT="$fixture_root/android-product"
+  browser_fixture="$REPO_ROOT/apps/browser"
   mkdir -p "$android_out/apks" "$browser_fixture/scripts" "$browser_fixture/args" "$SRC/buildtools/linux64"
   cp "$ROOT_DIR/scripts/android-build-profile.sh" "$browser_fixture/scripts/"
   cat "$ROOT_DIR/args/aegis-android.gn" > "$browser_fixture/args/aegis-android.gn"
   printf '%s\n' 'import("//z.gni")' 'import("//a.gni")' >> "$browser_fixture/args/aegis-android.gn"
+  git -C "$REPO_ROOT" init -q
+  git -C "$REPO_ROOT" add apps/browser
+  git -C "$REPO_ROOT" -c user.name=AegisFixture -c user.email=aegis-fixture@example.invalid \
+    commit --no-gpg-sign -qm 'Commit Android GN template'
   ROOT_DIR="$browser_fixture"
   host=Linux
   cat > "$SRC/buildtools/linux64/gn" <<'GN'
 #!/bin/sh
-test "$1" = format && test "$2" = --stdin || exit 1
-awk '/^import\("\/\/z\.gni"\)$/ { last = $0; next } { print } END { if (last != "") print last }'
+case "$1" in
+  format)
+    test "$2" = --stdin || exit 1
+    awk '/^import\("\/\/z\.gni"\)$/ { last = $0; next } { print } END { if (last != "") print last }'
+    ;;
+  args)
+    test -f .gn || exit 1
+    printf '[{"name":"aegis_android_internal_access_options","default":{"value":"%s"}},' "${TEST_STATUS_INTERNAL:-false}"
+    printf '%s\n' '{"name":"aegis_android_access_product_channel","default":{"value":"\"unknown\""}},{"name":"android_channel","default":{"value":"\"default\""}},{"name":"chrome_public_manifest_package","default":{"value":"\"com.gcsa.aegis\""}},{"name":"host_cpu","default":{"value":"\"x64\""}},{"name":"target_os","default":{"value":"\"android\""}},{"name":"target_cpu","default":{"value":"\"arm64\""}}]'
+    ;;
+  *) exit 1 ;;
+esac
 GN
   chmod +x "$SRC/buildtools/linux64/gn"
+  touch "$SRC/.gn"
   touch "$android_out/apks/ChromePublic.apk"
+  mkdir "$android_out/.aegis"
+  touch "$android_out/.aegis/"{build-manifest.json,build-manifest.json.sha256}
   file() { printf 'Android package (APK)\n'; }
-  check_freshness() { :; }
+  node() {
+    [[ "$AEGIS_IDENTITY_TARGET" == android && "$CHROMIUM_SRC" == "$SRC" &&
+       "$2" == --phase && "$3" == verify && "$4" == --manifest &&
+       "$5" == "$android_out/.aegis/build-manifest.json" && "$8" == --artifact &&
+       "$9" == "$android_out/apks/ChromePublic.apk" ]] || return 1
+    if [[ "${TEST_STATUS_BAD_IDENTITY:-0}" == 1 ]]; then
+      printf 'APK digest mismatched\n' >&2
+      return 1
+    fi
+  }
   for build_host in x86_64 arm64; do
     bash "$ROOT_DIR/scripts/android-build-profile.sh" --default-args \
       "$ROOT_DIR/args/aegis-android.gn" "$build_host" |
@@ -232,6 +259,39 @@ GN
     check_android_output >/dev/null
     assert_eq 0 "$errors" "Android $build_host 默认参数应通过状态检查"
   done
+  touch -t 203001010000 "$android_out/args.gn"
+  errors=0
+  check_android_output >/dev/null
+  assert_eq 0 "$errors" "身份核验通过后不按 args.gn 的修改时间拒绝产物"
+  git -C "$REPO_ROOT" update-index --skip-worktree apps/browser/args/aegis-android.gn
+  printf '\naegis_android_internal_access_options = true\n' >> "$ROOT_DIR/args/aegis-android.gn"
+  errors=0
+  warnings=0
+  check_android_output >/dev/null
+  assert_eq 0 "$errors" "Android 状态应按提交模板校验产物"
+  assert_eq 1 "$warnings" "Android 状态应报告工作区模板漂移"
+  git -C "$REPO_ROOT" update-index --no-skip-worktree apps/browser/args/aegis-android.gn
+  git -C "$REPO_ROOT" restore -- apps/browser/args/aegis-android.gn
+  errors=0
+  TEST_STATUS_BAD_IDENTITY=1 check_android_output >/dev/null
+  assert_eq 1 "$errors" "Android 状态应拒绝 APK 摘要不匹配"
+  mv "$android_out/.aegis/build-manifest.json" "$fixture_root/saved-android-manifest"
+  errors=0
+  check_android_output >/dev/null
+  assert_eq 1 "$errors" "Android 状态应拒绝缺少构建清单的 APK"
+  mv "$fixture_root/saved-android-manifest" "$android_out/.aegis/build-manifest.json"
+  errors=0
+  TEST_STATUS_INTERNAL=true check_android_output >/dev/null 2>&1
+  assert_eq 1 "$errors" "Android 状态检查应识别导入启用的内部配置"
+  mkdir -p "$SRC/buildtools/mac"
+  cp "$SRC/buildtools/linux64/gn" "$SRC/buildtools/mac/gn"
+  host=Darwin
+  errors=0
+  warnings=0
+  TEST_STATUS_INTERNAL=true check_android_output >/dev/null 2>&1
+  assert_eq 0 "$errors" "macOS 不应推断 Linux 的生效参数"
+  assert_eq 1 "$warnings" "macOS 应报告生效参数未验证"
+  host=Linux
   printf '\naegis_android_internal_access_options = true\n' >> "$android_out/args.gn"
   errors=0
   check_android_output >/dev/null

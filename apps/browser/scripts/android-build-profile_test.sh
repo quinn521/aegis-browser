@@ -158,9 +158,21 @@ fixture_product="$TEST_ROOT/product"
 fixture="$fixture_product/apps/browser"
 fixture_chromium="$TEST_ROOT/chromium"
 fixture_out="$fixture_chromium/src/out/AegisAndroid"
-mkdir -p "$fixture/scripts" "$fixture/args" "$fixture_out"
-cp "$SCRIPT_DIR/"{build-android.sh,android-build-profile.sh,build_processes.py,common.sh} "$fixture/scripts/"
+mkdir -p "$fixture/scripts/ci" "$fixture/args" "$fixture_out"
+cp "$SCRIPT_DIR/"{build-android.sh,android-build-profile.sh,build_processes.py,common.sh,release-contract.py,verify-build-source.py} "$fixture/scripts/"
+cp "$SCRIPT_DIR/ci/candidate.py" "$fixture/scripts/ci/"
+git -C "$fixture_product" init -q
+git -C "$fixture_product" config user.name 'Aegis fixture'
+git -C "$fixture_product" config user.email 'fixture@example.invalid'
+git -C "$fixture_product" config commit.gpgsign false
+commit_profile_fixture() {
+  git -C "$fixture_product" add apps/browser
+  if ! git -C "$fixture_product" diff --cached --quiet; then
+    git -C "$fixture_product" commit -qm 'Profile input fixture'
+  fi
+}
 cp "$enabled_base" "$fixture/args/aegis-android.gn"
+commit_profile_fixture
 check_default_build_rejects_enabled_args
 check_default_build_rejects_enabled_args --app-bundle alpha
 check_default_build_rejects_enabled_args --app-bundle release
@@ -177,16 +189,6 @@ check_default_build_rejects_enabled_args
   printf 'target_os = ["android"]\n' > "$CHROMIUM_ROOT/.gclient"
   { cat "$commented_base"; echo 'import("//internal.gni")'; } > "$fixture/args/aegis-android.gn"
   cp "$fixture/args/aegis-android.gn" "$fixture_out/args.gn"
-  git -C "$fixture_product" init -q
-  git -C "$fixture_product" config user.name 'Aegis fixture'
-  git -C "$fixture_product" config user.email 'fixture@example.invalid'
-  git -C "$fixture_product" config commit.gpgsign false
-  commit_profile_fixture() {
-    git -C "$fixture_product" add apps/browser
-    if ! git -C "$fixture_product" diff --cached --quiet; then
-      git -C "$fixture_product" commit -qm 'Profile input fixture'
-    fi
-  }
 
   uname() {
     case "$1" in
@@ -196,10 +198,9 @@ check_default_build_rejects_enabled_args
     esac
   }
   python3() {
-    if [[ "$1" == */verify-build-source.py ]]; then return 0; fi
-    if [[ "$1" == -B && "$2" == - && "${5:-}" == */args.gn ]]; then
-      printf '{"testFixture":true}\n'
-      return 0
+    if [[ "$1" == */verify-build-source.py ]]; then
+      [[ -d "$CHROMIUM_ROOT/.aegis-ci-lock" ]]
+      return
     fi
     command python3 "$@"
   }
@@ -264,31 +265,45 @@ check_default_build_rejects_enabled_args
         gn_fixture_arg chrome_public_manifest_package "$package"
         printf ','
         gn_fixture_arg host_cpu '\"x64\"'
+        printf ','
+        gn_fixture_arg target_os '\"android\"'
+        printf ','
+        gn_fixture_arg target_cpu "\\\"${GN_PROFILE_TARGET_CPU:-arm64}\\\""
         printf ']\n'
         ;;
       *) return 1 ;;
     esac
   }
   autoninja() {
-    [[ "$1" == -j ]] || return 1
-    shift 2
+    [[ "$1" == -C && "$3" == -j ]] || return 1
     touch "$CHROMIUM_ROOT/ninja-invoked"
     cp "$2/build.ninja" "$CHROMIUM_ROOT/ninja-graph"
     cp "$2/args.gn" "$CHROMIUM_ROOT/ninja-args"
-    printf '%s\n' "${@:3}" > "$CHROMIUM_ROOT/ninja-targets"
+    printf '%s\n' "${@:5}" > "$CHROMIUM_ROOT/ninja-targets"
     return 1
   }
-  export -f uname python3 format_fixture_gn gn_fixture_arg gn autoninja
+  # This fixture exercises profile admission. The package guard runs the full identity.
+  node() { [[ "$2" == --verify-android-drivers || ( "$2" == --phase && "$3" == begin ) ]]; }
+  export -f uname python3 format_fixture_gn gn_fixture_arg gn autoninja node
   mkdir -p "$CHROMIUM_ROOT/src/buildtools/linux64" "$CHROMIUM_ROOT/src/third_party/ninja"
   printf '%s\n' '#!/usr/bin/env bash' 'gn "$@"' > "$CHROMIUM_ROOT/src/buildtools/linux64/gn"
   printf '%s\n' '#!/usr/bin/env bash' 'autoninja "$@"' > "$CHROMIUM_ROOT/src/third_party/ninja/ninja"
   chmod +x "$CHROMIUM_ROOT/src/buildtools/linux64/gn" "$CHROMIUM_ROOT/src/third_party/ninja/ninja"
 
+  run_profile_build() {
+    local archive
+    for archive in "$fixture_out"/.aegis/previous-build.* \
+      "$CHROMIUM_ROOT/src/out/AegisAndroidInternalAlpha"/.aegis/previous-build.*; do
+      if [[ -d "$archive" ]]; then mv "$archive" "$(mktemp -d "$TEST_ROOT/retired.XXXXXX")/"; fi
+    done
+    bash "$fixture/scripts/build-android.sh" "$@"
+  }
+
   check_build_rejects_args() {
     local expected="$1" output
     shift
     commit_profile_fixture
-    if output="$(bash "$fixture/scripts/build-android.sh" "$@" 2>&1)"; then
+    if output="$(run_profile_build "$@" 2>&1)"; then
       fail "build-android.sh 接受了不合规的 GN 参数"
     fi
     [[ "$output" == *"$expected"* ]] ||
@@ -312,7 +327,7 @@ check_default_build_rejects_enabled_args
   check_build_rejects_args "$default_error"
   AEGIS_TEST_UNAME_MACHINE=aarch64 AEGIS_ANDROID_EXPERIMENTAL_ARM64=true \
     AEGIS_ANDROID_VERSION_NAME=0.8.0 AEGIS_ANDROID_VERSION_CODE=1 \
-    GITHUB_RUN_ID=42 GITHUB_RUN_ATTEMPT=1 GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 \
+    GITHUB_RUN_ID=42 GITHUB_RUN_ATTEMPT=1 GITHUB_SHA="$(git -C "$fixture_product" rev-parse HEAD)" \
     OUT_DIR="$CHROMIUM_ROOT/src/out/AegisAndroidDelivery-42-1" \
     check_build_rejects_args "$default_error" --app-bundle alpha
   bundle_args="$CHROMIUM_ROOT/src/out/AegisAndroidDelivery-42-1/args.gn"
@@ -332,6 +347,7 @@ check_default_build_rejects_enabled_args
   cp "$ARGS_FILE" "$fixture/args/aegis-android.gn"
   rm -f "$fixture_out/build.ninja"
   GN_PROFILE_WRONG_CHANNEL=1 check_build_rejects_args '生效 GN 参数必须包含：android_channel = "default"'
+  GN_PROFILE_TARGET_CPU=x64 check_build_rejects_args '生效 GN 参数必须包含：target_cpu = "arm64"'
 
   { cat "$ARGS_FILE"; printf '%s\n' 'android_override_version_name += " test version"'; } \
     > "$fixture/args/aegis-android.gn"
@@ -359,7 +375,7 @@ check_default_build_rejects_enabled_args
   printf '%s\n' stale-internal-profile > "$fixture_out/build.ninja"
   commit_profile_fixture
   if AEGIS_TEST_UNAME_MACHINE=aarch64 AEGIS_ANDROID_ALLOW_ARM64_HOST=1 \
-      bash "$fixture/scripts/build-android.sh" > /dev/null 2>&1; then
+      run_profile_build > /dev/null 2>&1; then
     fail "模拟 autoninja 应以失败状态结束"
   fi
   [[ -e "$CHROMIUM_ROOT/ninja-invoked" ]] || fail "只改注释和排版时没有进入构建"
@@ -371,7 +387,7 @@ check_default_build_rejects_enabled_args
   aegis_android_gn_args "$fixture/args/aegis-android.gn" internal-alpha arm64 > "$internal_out/args.gn"
   printf '%s\n' stale-default-profile > "$internal_out/build.ninja"
   if AEGIS_TEST_UNAME_MACHINE=arm64 AEGIS_ANDROID_ALLOW_ARM64_HOST=1 \
-      bash "$fixture/scripts/build-android.sh" --internal-access-options alpha > /dev/null 2>&1; then
+      run_profile_build --internal-access-options alpha > /dev/null 2>&1; then
     fail "模拟 autoninja 应以失败状态结束"
   fi
   grep -Fxq generated-profile "$CHROMIUM_ROOT/ninja-graph" || fail "内部 APK 使用了旧构建图"
@@ -385,7 +401,7 @@ check_default_build_rejects_enabled_args
   commit_profile_fixture
   for attempt in 1 2; do
     rm "$CHROMIUM_ROOT/ninja-invoked"
-    if bash "$fixture/scripts/build-android.sh" > /dev/null 2>&1; then
+    if run_profile_build > /dev/null 2>&1; then
       fail "模拟 autoninja 应以失败状态结束"
     fi
     [[ -e "$CHROMIUM_ROOT/ninja-invoked" ]] || fail "第 $attempt 次未生成规范化 GN 构建图"

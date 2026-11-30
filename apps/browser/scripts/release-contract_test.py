@@ -56,6 +56,15 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '递增'):
             contract.validate_version(self.src, self.browser, 126)
 
+    def test_version_can_validate_the_pinned_android_args_used_by_the_builder(self):
+        path = self.browser / 'args/aegis-android.gn'
+        committed_args = path.read_text()
+        path.write_text(committed_args.replace('2001000126', '0'))
+        self.assertEqual(contract.validate_version(self.src, self.browser, 125, android_args=committed_args),
+                         ('2.1.0.126', 126))
+        with self.assertRaisesRegex(ValueError, '超出发行范围'):
+            contract.validate_version(self.src, self.browser, 125)
+
     def test_repository_package_default_matches_product_version(self):
         # Read the actual product files, not a self-consistent synthetic version.
         browser = Path(__file__).resolve().parents[1]

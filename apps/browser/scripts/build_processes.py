@@ -86,16 +86,128 @@ def stop_process_tree(pid, timeout=15):
                 pass
 
 
+def live_session_groups(session):
+    groups = set()
+    for pid, _, group, state in processes():
+        if state.startswith('Z'):
+            continue
+        try:
+            if os.getsid(pid) == session:
+                groups.add(group)
+        except ProcessLookupError:
+            pass
+    return groups
+
+
+def enable_linux_subreaper():
+    import ctypes
+
+    # Adopt detached and double-forked descendants after their launcher exits.
+    libc = ctypes.CDLL(None, use_errno=True)
+    zero = ctypes.c_ulong(0)
+
+    def set_or_get(option, value):
+        if libc.prctl(option, value, zero, zero, zero) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+
+    previous = ctypes.c_int()
+    set_or_get(37, ctypes.byref(previous))  # PR_GET_CHILD_SUBREAPER
+    set_or_get(36, ctypes.c_ulong(1))  # PR_SET_CHILD_SUBREAPER
+    return lambda: set_or_get(36, ctypes.c_ulong(previous.value))
+
+
+def adopted_worker_state(launcher=None):
+    failure = 0
+    while True:
+        workers = set()
+        rows = processes()
+        for pid, parent, _, _ in rows:
+            if parent != os.getpid():
+                continue
+            if launcher is not None and pid == launcher.pid:
+                if launcher.poll() is None:
+                    workers.add(pid)
+                continue
+            try:
+                waited, status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                continue
+            if waited == 0:
+                workers.add(pid)
+            elif status and not failure:
+                failure = os.waitstatus_to_exitcode(status)
+        if workers:
+            while True:
+                children = {pid for pid, parent, _, state in rows
+                            if parent in workers and not state.startswith('Z')} - workers
+                if not children:
+                    return workers, failure
+                workers.update(children)
+        # A parent can exit during the census and leave newly adopted children.
+        try:
+            waited, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return set(), failure
+        if waited and status and not failure:
+            failure = os.waitstatus_to_exitcode(status)
+
+
+def signal_worker(pid, sig):
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def drain_owned_workers(session, adopts_orphans, timeout=15, *, launcher=None):
+    if session == os.getsid(0):
+        raise ValueError('不能停止本进程所在的会话')
+    send = signal_worker if adopts_orphans else signal_group
+    deadline = time.monotonic() + timeout
+    stopped = set()
+    failure = 0
+    while True:
+        live, status = adopted_worker_state(launcher) if adopts_orphans else (live_session_groups(session), 0)
+        failure = failure or status
+        if not live:
+            return (128 - failure if failure < 0 else failure) or int(bool(stopped))
+        if time.monotonic() >= deadline:
+            for worker in live:
+                send(worker, signal.SIGKILL)
+        else:
+            for worker in live - stopped:
+                send(worker, signal.SIGTERM)
+                send(worker, signal.SIGCONT)
+        stopped.update(live)
+        time.sleep(0.05)
+
+
 def run_owned_process(argv):
     """Forward cancellation to the owned session and return after its workers stop."""
     interrupted = 0
+    restore_subreaper = None
 
     def cancel(signum, _frame):
         nonlocal interrupted
         interrupted = interrupted or signum
 
-    previous = {sig: signal.signal(sig, cancel) for sig in (signal.SIGINT, signal.SIGTERM)}
+    previous = {sig: signal.signal(sig, cancel)
+                for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
     try:
+        adopts_orphans = sys.platform == 'linux'
+        if adopts_orphans:
+            restore_subreaper = enable_linux_subreaper()
+        if os.environ.get('NINJA_BUILD_IN_BACKGROUND') == '1':
+            os.nice(10)
+        # Match depot_tools/autoninja before spawning the pinned Ninja binary.
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft != hard:
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+            except (OSError, ValueError):
+                pass
         # The caller supplies Chromium's pinned build tool and literal argv.
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         with subprocess.Popen(argv, start_new_session=True, shell=False) as process:  # nosec B603
@@ -104,19 +216,37 @@ def run_owned_process(argv):
                     code = process.wait(timeout=0.1)
                 except subprocess.TimeoutExpired:
                     continue
-                return code if code >= 0 else 128 - code
-            try:
-                groups = stop_process_tree(process.pid)['groups']
-            except ProcessLookupError:
-                groups = []
-            process.wait()
-            while groups and any(g in groups and not state.startswith('Z') for _, _, g, state in processes()):
-                time.sleep(0.05)
-            return 128 + interrupted
+                worker_status = drain_owned_workers(process.pid, adopts_orphans)
+                result = (code if code >= 0 else 128 - code) or worker_status
+                break
+            else:
+                if adopts_orphans:
+                    # Drain direct children, including the live launcher, then any workers it orphans.
+                    # The launcher must be reaped by its Popen object to retain its exit status.
+                    drain_owned_workers(process.pid, True, launcher=process)
+                    process.wait()
+                else:
+                    try:
+                        groups = stop_process_tree(process.pid)['groups']
+                    except ProcessLookupError:
+                        groups = []
+                    process.wait()
+                    drain_owned_workers(process.pid, False)
+                    while groups and any(g in groups and not state.startswith('Z') for _, _, g, state in processes()):
+                        time.sleep(0.05)
+                result = process.returncode
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+        if restore_subreaper:
+            restore_subreaper()
+    return 128 + interrupted if interrupted else result
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--check-supervisor']:
+        if sys.platform == 'linux':
+            restore = enable_linux_subreaper()
+            restore()
+        sys.exit(0)
     sys.exit(run_owned_process(sys.argv[1:]))

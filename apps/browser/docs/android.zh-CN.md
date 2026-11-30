@@ -21,6 +21,10 @@
 
 S1 开发前期，Android APK 在上游 `aegis-android-linux-arm64` runner 构建。QEMU 执行候选固定的 Linux x86-64 工具链，目标 ABI 为 `arm64-v8a`。这是过渡构建路径，产出的 APK 可直接进入设备验收。后期用原生 x86-64 Linux 试编同一候选，核对产物和设备结果后切换默认构建机。[runner 迁移](https://github.com/quinn521/aegis-browser/issues/383)
 
+切换前，两种 runner 都须按 Chromium DEPS 核对已安装的 Android 工具包。候选报告单独记录该核对状态、Git 依赖摘要和设备结果。
+
+默认和内部 APK 均从空的中间产物目录开始。各本地配置在 `.aegis/previous-build.*` 保留一份旧构建树，候选 CI 保存在 `.aegis-ci/previous-build-*`。保留所需产物和日志后，把提示中的旧构建树移出构建磁盘，再从已有输出的目录重新构建。
+
 独立 Linux 源码目录需要满足以下条件。
 
 - 至少 200 GB 可用磁盘空间；
@@ -30,27 +34,28 @@ S1 开发前期，Android APK 在上游 `aegis-android-linux-arm64` runner 构�
 
 ## 构建 S1 的三个 APK
 
-将 `CHROMIUM_ROOT` 指向包含 `src/` 和 `.gclient` 的专用目录，在 `.gclient` 中设置 `target_os = ['android']`。在 ARM64 runner 上，首次同步及 hooks 在 QEMU 下的 x86-64 Linux 用户空间运行，使用该环境的 x86-64 depot_tools、Python 和 CIPD。Chromium DEPS 按检测到的宿主架构选择 NDK、AAPT2 和 JDK。
+将 `CHROMIUM_ROOT` 指向包含 `src/` 和 `.gclient` 的专用目录，在 `.gclient` 中设置 `target_os = ['android']`。从原生 Linux shell 启动同步。ARM64 runner 要将 `AEGIS_ANDROID_GCLIENT_RUNNER` 设置为可执行 QEMU 包装器的绝对路径。它在 x86-64 Linux 用户空间执行传入的 `python3`、`vpython3` 和 `gclient` 及其参数，且 checkout 路径与原生侧一致。命令必须保留在同步启动器的进程树内，以便等后代退出后才释放锁。原生 x86-64 Linux 可直接调用工具。Chromium DEPS 按 x86-64 用户空间选择 NDK、AAPT2 和 JDK。 vpython 缓存和 checkout 路径与原生 shell 共享。x64 wheel 代理使用端口 4174，可用 `AEGIS_ANDROID_X64_PYPI_PROXY_PORT` 调整。
 
 ```bash
 set -e
-python3 -c 'import platform; assert platform.machine() == "x86_64"'
-pin="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["commit"])' apps/browser/ci-pins/android.json)"
-(cd "$CHROMIUM_ROOT" && gclient sync -D --revision "src@$pin")
+export CHROMIUM_ROOT="${CHROMIUM_ROOT:?Set the dedicated Android checkout path}"
+bash apps/browser/scripts/fetch-chromium.sh --android-sync
 src="$CHROMIUM_ROOT/src"
 "$src/third_party/android_toolchain/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
 "$src/third_party/android_build_tools/aapt2/cipd/aapt2" version
 "$src/third_party/jdk/current/bin/java" -version
 ```
 
-同步后应用固定的 Android 和 V8 补丁序列，再回到 runner 的常规 shell 执行下列构建命令。
+已有 checkout 缺少同步架构记录时，只有最近一次同步成功且日志包含架构时才补录。其他情况重跑上面的同步命令。同步后应用固定的 Android 和 V8 补丁序列，再回到 runner 的常规 shell 执行下列构建命令。
 
 ```bash
 set -e
 export CHROMIUM_ROOT="${CHROMIUM_ROOT:?Set the dedicated Android checkout path}"
+bash apps/browser/scripts/apply-patches.sh --android
 export AEGIS_ANDROID_ALLOW_ARM64_HOST=1
 bash apps/browser/scripts/build-android.sh
 bash apps/browser/scripts/build-android.sh --internal-access-options alpha
+bash apps/browser/scripts/status.sh --android
 
 out="$CHROMIUM_ROOT/src/out"
 sha256sum "$out/AegisAndroid/apks/ChromePublic.apk" \
@@ -60,9 +65,8 @@ sha256sum "$out/AegisAndroid/apks/ChromePublic.apk" \
 
 普通 APK 和 App Bundle 关闭 Access Options。内部 Alpha 配置同时构建产品 APK 和专用测试 APK。内部 DEV 使用 `bash apps/browser/scripts/build-android.sh --internal-access-options debug`。
 
-默认产品用 `pnpm --filter @gcsa-aegis/browser package:android` 生成侧载包 `apps/browser/dist/GCSA-aegis.apk`，启动器名称为 `GCSA-aegis`。打包会核对 `out/AegisAndroid` 中默认构建写入的 APK 摘要与 Git 依赖快照。清单的 `packagingToolchain` 字段记录打包时观察到的工具链。回执缺失或 APK 被替换时，重跑默认构建。内部配置使用 `out/AegisAndroidInternalAlpha` 或 `out/AegisAndroidInternalDebug`。
-
-APK 构建从空输出目录开始，直接调用 Chromium 固定版本的 GN 和 Ninja。旧输出归档到同级目录，构建失败时会恢复旧输出。
+默认产品用 `pnpm --filter @gcsa-aegis/browser package:android` 生成侧载包 `apps/browser/dist/GCSA-aegis.apk`，启动器名称为 `GCSA-aegis`。内部配置使用 `out/AegisAndroidInternalAlpha` 或 `out/AegisAndroidInternalDebug`。
+打包会核对本地成功构建清单和 APK 摘要。清单缺失时，重新运行默认构建。
 
 在专用设备上运行生成的 Chromium launcher。它会安装 `AegisAccessOptionsTest.apk` 和 `ChromiumNetTestSupport.apk`，并推送测试数据。专用测试 APK 会替换已安装的 `com.gcsa.aegis`。
 

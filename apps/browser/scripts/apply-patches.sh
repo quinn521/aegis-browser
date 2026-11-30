@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
+android_patch=0
+case "$#:${1:-}" in
+  0:) ;;
+  1:--android) android_patch=1 ;;
+  *) echo "Usage: apply-patches.sh [--android]" >&2; exit 2 ;;
+esac
+
+explicit_chromium_root="${CHROMIUM_ROOT:-}"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 ensure_depot_tools_on_path
@@ -11,12 +19,75 @@ V8_PATCH_DIR="${AEGIS_V8_PATCH_DIR:-$PATCH_DIR/v8}"
 V8_SERIES="${AEGIS_V8_SERIES_FILE:-$V8_PATCH_DIR/series}"
 BASE_FILE="${AEGIS_COMMIT_FILE:-$COMMIT_FILE}"
 
+if [[ "$android_patch" == 1 ]]; then
+  if [[ -z "$explicit_chromium_root" || ! -d "$SRC" || -L "$SRC" ]]; then
+    echo "Android patching requires an explicit CHROMIUM_ROOT with a real src directory." >&2
+    exit 1
+  fi
+  SRC="$(cd "$SRC" && pwd -P)"
+  android_pin="$(python3 -B - "$ROOT_DIR/ci-pins/android.json" <<'PYTHON'
+import json
+from pathlib import PurePosixPath
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as file:
+    pin = json.load(file)
+patch_directory = PurePosixPath(pin["patchDirectory"])
+if patch_directory.parts != ("patches-android",):
+    sys.exit("Android pin must select patches-android.")
+print(pin["commit"])
+PYTHON
+)"
+  BASE_FILE="$ROOT_DIR/ci-pins/android.json"
+  PATCH_DIR="$ROOT_DIR/patches-android"
+  SERIES="$PATCH_DIR/series"
+  V8_PATCH_DIR="$PATCH_DIR/v8"
+  V8_SERIES="$V8_PATCH_DIR/series"
+  for manifest in "$SERIES" "$V8_SERIES"; do
+    if [[ ! -s "$manifest" ]] || ! grep -vqE '^[[:space:]]*(#|$)' "$manifest"; then
+      echo "Android patching requires populated Chromium and V8 series: $manifest" >&2
+      exit 1
+    fi
+  done
+  # Use the same checkout lock as sync, APK compilation and publication.
+  source_lock="${SRC%/*}/.aegis-ci-lock"
+  cancel_status=0
+  trap 'cancel_status=129' HUP
+  trap 'cancel_status=130' INT
+  trap 'cancel_status=143' TERM
+  if (trap '' HUP INT TERM; mkdir "$source_lock"); then
+    trap 'rmdir "$source_lock"' EXIT
+  else
+    if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+    echo "Another Chromium build or sync holds $source_lock." >&2
+    exit 1
+  fi
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+  if [[ "$(git -C "$SRC" rev-parse --show-toplevel 2>/dev/null)" != "$SRC" ]]; then
+    echo "Android patching requires a real, independent Chromium checkout at $SRC." >&2
+    exit 1
+  fi
+  v8_path="$SRC/v8"
+  if [[ ! -d "$v8_path" || -L "$v8_path" ]] ||
+     [[ "$(git -C "$v8_path" rev-parse --show-toplevel 2>/dev/null)" != "$v8_path" ]]; then
+    echo "Android patching requires a real, independent V8 checkout at $v8_path." >&2
+    exit 1
+  fi
+fi
+
 if ! git -C "$SRC" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo "Chromium src missing at $SRC — run fetch first."
   exit 1
 fi
 
-base_sha="$(read_pinned_value "$BASE_FILE" 2>/dev/null || true)"
+if [[ "$android_patch" == 1 ]]; then
+  base_sha="$android_pin"
+else
+  base_sha="$(read_pinned_value "$BASE_FILE" 2>/dev/null || true)"
+fi
 if [[ ! "$base_sha" =~ ^[0-9a-f]{40}$ ]]; then
   echo "Chromium base SHA invalid in $BASE_FILE: ${base_sha:-missing}" >&2
   exit 1

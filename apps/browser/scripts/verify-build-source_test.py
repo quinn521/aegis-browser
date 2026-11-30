@@ -6,6 +6,7 @@ import shutil
 import subprocess  # nosec B404 - 使用参数数组且不启用 shell。
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('verify_source', Path(__file__).with_name('verify-build-source.py'))
 check = importlib.util.module_from_spec(spec)
@@ -63,12 +64,20 @@ class SourceTests(unittest.TestCase):
         self.assertFalse(result['runtimeTested'])
 
     def prepare_android(self):
+        (self.src.parent / '.gclient').write_text('solutions = [{"name": "src"}]\ntarget_os = ["android"]\n')
+        (self.src.parent / '.aegis-android-sync-architecture').write_text('x86_64\n')
+        self.init(self.browser)
         (self.browser / 'ci-pins').mkdir()
+        (self.browser / 'config').mkdir()
+        (self.browser / 'config/source-identity-excludes').touch()
         shutil.copytree(self.browser / 'patches', self.browser / 'patches-android')
         (self.browser / 'ci-pins/android.json').write_text(json.dumps({
             'commit': (self.browser / 'CHROMIUM_COMMIT').read_text(),
+            'version': '158.0.8127.92',
             'patchDirectory': 'patches-android',
         }))
+        self.git(self.browser, 'add', 'ci-pins', 'config', 'patches-android')
+        self.git(self.browser, 'commit', '-qm', 'Commit Android inputs')
 
     def test_android_uses_its_pin_and_complete_patch_tree(self):
         self.prepare_android()
@@ -102,8 +111,105 @@ class SourceTests(unittest.TestCase):
             'commit': (self.browser / 'CHROMIUM_COMMIT').read_text(),
             'patchDirectory': '../src',
         }))
+        self.git(self.browser, 'commit', '-qam', 'Invalid Android patch path')
         with self.assertRaisesRegex(ValueError, '补丁目录必须位于'):
             check.verify_source(self.src, self.browser, platform='android')
+
+    def test_android_uses_committed_pin_and_patches_despite_hidden_worktree_edits(self):
+        self.prepare_android()
+        paths = ['ci-pins/android.json', 'patches-android/one.patch', 'patches-android/v8/series']
+        self.git(self.browser, 'update-index', '--skip-worktree', *paths)
+        for path in paths:
+            (self.browser / path).write_text('hidden local input\n')
+        result = check.verify_source(self.src, self.browser, platform='android')
+        self.assertEqual(result['chromiumVersion'], '158.0.8127.92')
+        self.assertEqual(result['productCommit'], self.git(self.browser, 'rev-parse', 'HEAD'))
+        for path in paths:
+            self.assertEqual((self.browser / path).read_text(), 'hidden local input\n')
+
+    def test_android_reuses_replay_baseline_and_still_rejects_checkout_drift(self):
+        self.prepare_android()
+        baseline = check.verify_source(self.src, self.browser, platform='android')
+        with patch.object(check, 'verify_tree', side_effect=AssertionError('unexpected second replay')):
+            self.assertEqual(check.verify_source(self.src, self.browser, platform='android', source_baseline=baseline),
+                             {**baseline, 'sourceVerified': False, 'sourceMatchesBaseline': True})
+            self.git(self.src / 'v8', 'commit', '--allow-empty', '-qm', 'Different checkout head')
+            with self.assertRaisesRegex(ValueError, '源码与本次重放基线不一致'):
+                check.verify_source(self.src, self.browser, platform='android', source_baseline=baseline)
+
+    def test_android_relabelled_baseline_cannot_certify_changed_patch_series(self):
+        self.prepare_android()
+        baseline = check.verify_source(self.src, self.browser, platform='android')
+        patch_file = self.browser / 'patches-android/one.patch'
+        patch_file.write_text(patch_file.read_text().replace('\n+current\n', '\n+alternate\n'))
+        self.git(self.browser, 'add', 'patches-android/one.patch')
+        self.git(self.browser, 'commit', '-qm', 'Different Android patch series')
+        baseline['productCommit'] = self.git(self.browser, 'rev-parse', 'HEAD')
+        compared = check.verify_source(self.src, self.browser, platform='android', source_baseline=baseline)
+        self.assertTrue(compared['sourceMatchesBaseline'])
+        self.assertFalse(compared['sourceVerified'])
+        with self.assertRaisesRegex(ValueError, '源码与本次候选补丁不一致'):
+            check.verify_source(self.src, self.browser, platform='android')
+
+    def test_android_uses_committed_ignore_rules_when_rechecking_dependencies(self):
+        self.prepare_android()
+        baseline = check.verify_source(self.src, self.browser, platform='android')
+        excludes = 'config/source-identity-excludes'
+        self.git(self.browser, 'update-index', '--skip-worktree', excludes)
+        (self.browser / excludes).write_text('hidden-build-input\n')
+        (self.src / 'v8/hidden-build-input').write_text('untracked\n')
+        with self.assertRaisesRegex(ValueError, 'Android source or Git dependencies differ'):
+            check.verify_source(self.src, self.browser, platform='android', source_baseline=baseline)
+
+    def test_android_source_uses_recorded_sync_architecture_independent_of_producer_host(self):
+        self.prepare_android()
+        producer = ('linux', 'arm64')
+        native_path = self.src.parent / '.aegis-android-sync-architecture'
+        qemu = check.verify_source(self.src, self.browser, platform='android', producer_host=producer)
+        self.assertEqual(qemu['syncHostCpu'], 'x64')
+        native_path.write_text('aarch64\n')
+        self.assertEqual(qemu['producerHost'], {'platform': 'linux', 'architecture': 'arm64'})
+        with self.assertRaisesRegex(ValueError, 'Android builds require an x64 gclient sync record'):
+            check.verify_source(self.src, self.browser, platform='android', producer_host=producer, source_baseline=qemu)
+
+    def test_android_source_rejects_edited_sync_selectors_and_alternate_deps(self):
+        self.prepare_android()
+        config = self.src.parent / '.gclient'
+        for overrides, diagnostic in (
+                ('"custom_vars": {"non_git_source": False}', 'requires host_cpu=x64'),
+                ('"deps_file": "CUSTOM_DEPS"', 'requires the default Chromium DEPS')):
+            with self.subTest(overrides=overrides):
+                config.write_text(f'solutions = [{{"name": "src", {overrides}}}]\n'
+                                  'target_os = ["android"]\n')
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    check.verify_source(self.src, self.browser, platform='android')
+
+    def test_android_requires_a_sync_architecture_record(self):
+        self.prepare_android()
+        (self.src.parent / '.aegis-android-sync-architecture').unlink()
+        with self.assertRaisesRegex(ValueError, 'Android sync architecture is unrecorded'):
+            check.verify_source(self.src, self.browser, platform='android')
+
+    def test_android_untracked_ignore_file_cannot_hide_itself_and_source(self):
+        self.prepare_android()
+        v8 = self.src / 'v8'
+        hidden = v8 / 'local'
+        hidden.mkdir()
+        (hidden / '.gitignore').write_text('.gitignore\n*.h\n')
+        (hidden / 'header.h').write_text('// hidden build input\n')
+        self.assertEqual(self.git(v8, 'status', '--porcelain'), '')
+        with self.assertRaisesRegex(ValueError, 'Untracked Android ignore rule can hide build inputs'):
+            check.verify_source(self.src, self.browser, platform='android')
+
+    def test_android_rejects_source_excluded_only_by_local_git_repository(self):
+        self.prepare_android()
+        baseline = check.verify_source(self.src, self.browser, platform='android')
+        v8 = self.src / 'v8'
+        (v8 / '.git/info/exclude').write_text('hidden-build-input\n')
+        (v8 / 'hidden-build-input').write_text('untracked\n')
+        self.assertEqual(self.git(v8, 'status', '--porcelain'), '')
+        with self.assertRaisesRegex(ValueError, 'Android source or Git dependencies differ'):
+            check.verify_source(self.src, self.browser, platform='android', source_baseline=baseline)
 
     def test_unsaved_work_is_preserved(self):
         (self.src / 'value').write_text('do not overwrite\n')

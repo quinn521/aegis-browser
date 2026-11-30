@@ -36,6 +36,7 @@ jobs:
     timeout-minutes: 15
     outputs:
       android-native-x64: ${{ steps.readiness.outputs.android-native-x64 }}
+      upstream-artifact: ${{ steps.upstream.outputs.artifact }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -63,17 +64,22 @@ jobs:
           fi
           echo "android-native-x64=$ANDROID_NATIVE_X64" >> "$GITHUB_OUTPUT"
       - name: 获取本次官方版本证据
-        run: python apps/browser/scripts/check-chromium-upstream.py --output ci-evidence/upstream
+        id: upstream
+        run: |
+          echo "artifact=candidate-upstream-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          python apps/browser/scripts/check-chromium-upstream.py --output ci-evidence/upstream
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: candidate-upstream
+          name: ${{ steps.upstream.outputs.artifact }}
           path: ci-evidence/upstream
           if-no-files-found: error
   build:
     if: ${{ !inputs.windows_hosted_trial && !inputs.windows_preflight_only }}
     needs: preflight
     timeout-minutes: 1440
+    env:
+      CANDIDATE_EVIDENCE_DIR: ci-evidence/candidate-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
     strategy:
       fail-fast: false
       matrix:
@@ -92,26 +98,57 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           clean: false
+      - name: 准备本次候选证据目录
+        id: evidence
+        run: |
+          python -c "
+          import os
+          from pathlib import Path
+          path = Path(os.environ['CANDIDATE_EVIDENCE_DIR'])
+          if path.parent.is_symlink():
+              raise SystemExit('candidate evidence parent must be a real directory')
+          path.mkdir(parents=True)
+          "
       - uses: actions/download-artifact@v4
         with:
-          name: candidate-upstream
-          path: ci-evidence/upstream
+          name: ${{ needs.preflight.outputs.upstream-artifact }}
+          path: ${{ env.CANDIDATE_EVIDENCE_DIR }}/upstream
       - name: 核对源码、构建、测试及验收
+        id: candidate
         # 专用机器预装 Python 3.12+；配置由机器环境 AEGIS_CI_CONFIG 指定。
         env:
           AEGIS_ANDROID_CANDIDATE_HOST_ARCH: ${{ matrix.platform == 'android' && (needs.preflight.outputs.android-native-x64 == 'true' && 'x86_64' || 'aarch64') || '' }}
-        run: python apps/browser/scripts/ci/candidate.py build --platform ${{ matrix.platform }} --evidence ci-evidence
+        run: python apps/browser/scripts/ci/candidate.py build --platform ${{ matrix.platform }} --evidence "${{ env.CANDIDATE_EVIDENCE_DIR }}"
       - name: 记录平台结果
-        if: always()
-        run: python apps/browser/scripts/ci/candidate.py summary --evidence ci-evidence
+        id: summary
+        if: ${{ always() && steps.evidence.outcome == 'success' }}
+        run: python apps/browser/scripts/ci/candidate.py summary --evidence "${{ env.CANDIDATE_EVIDENCE_DIR }}"
       - name: 保存产物和失败现场
-        if: always()
+        id: upload
+        if: ${{ always() && steps.evidence.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: candidate-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ci-evidence
+          path: ${{ env.CANDIDATE_EVIDENCE_DIR }}
           if-no-files-found: error
           retention-days: 14
+      - name: 释放已上传候选的本地副本
+        if: >-
+          ${{ success() && steps.candidate.outcome == 'success' && steps.summary.outcome == 'success' &&
+          steps.upload.outcome == 'success' && steps.upload.outputs.artifact-id != '' }}
+        run: |
+          python -c "
+          import os
+          import shutil
+          from pathlib import Path
+          path = Path(os.environ['CANDIDATE_EVIDENCE_DIR'])
+          if path.parent != Path('ci-evidence') or path.parent.is_symlink() or path.is_symlink():
+              raise SystemExit('candidate evidence path changed before retirement')
+          if any(entry.name.startswith('.') or entry.is_symlink() for entry in path.rglob('*')):
+              print('Excluded diagnostics remain in the local candidate evidence directory.')
+          else:
+              shutil.rmtree(path)
+          "
   summary:
     needs: [preflight, build]
     if: ${{ always() && !inputs.windows_hosted_trial && !inputs.windows_preflight_only }}

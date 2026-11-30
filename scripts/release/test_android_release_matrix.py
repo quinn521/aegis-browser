@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -529,57 +530,124 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'three components'):
                     delivery.source_identity(root)
 
+    def test_bundle_shell_drivers_must_match_the_committed_checkout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scripts = root / 'apps/browser/scripts'
+            scripts.mkdir(parents=True)
+            drivers = [scripts / name for name in ('build-android.sh', 'common.sh')]
+            for driver in drivers:
+                driver.write_text('# committed shell driver\n')
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(root), *args], text=True).strip()
+            git('init', '-q')
+            git('add', 'apps/browser/scripts')
+            git('-c', 'user.name=CI test', '-c', 'user.email=ci@example.invalid',
+                'commit', '--no-gpg-sign', '-qm', 'Commit bundle drivers')
+            sha = git('rev-parse', 'HEAD')
+            delivery.verify_bundle_shell_drivers(root, sha)
+            for driver in drivers:
+                with self.subTest(driver=driver.name):
+                    git('update-index', '--skip-worktree', str(driver.relative_to(root)))
+                    driver.write_text('# uncommitted shell driver\n')
+                    self.assertEqual(git('status', '--porcelain'), '')
+                    with self.assertRaisesRegex(ValueError, f'producer commit: apps/browser/scripts/{driver.name}'):
+                        delivery.verify_bundle_shell_drivers(root, sha)
+                    driver.write_text('# committed shell driver\n')
+
     def test_emulated_arm64_bundle_uses_x64_host_tools(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
+            checkout = root / 'product'
+            browser = checkout / 'apps/browser'
+            (browser / 'scripts/ci').mkdir(parents=True)
+            (browser / 'args').mkdir()
+            repo_browser = delivery.ROOT / 'apps/browser'
+            for path in ('scripts/build-android.sh', 'scripts/android-build-profile.sh', 'scripts/common.sh',
+                         'scripts/build_processes.py', 'scripts/verify-build-source.py', 'scripts/ci/candidate.py',
+                         'scripts/release-contract.py', 'args/aegis-android.gn', 'CHROMIUM_VERSION'):
+                shutil.copyfile(repo_browser / path, browser / path)
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(checkout), *args], text=True).strip()
+            git('init', '--quiet')
+            git('add', 'apps/browser')
+            git('-c', 'user.name=CI test', '-c', 'user.email=ci@example.invalid',
+                'commit', '--no-gpg-sign', '-qm', 'Commit Android template')
+            source_sha = git('rev-parse', 'HEAD')
+            template = 'apps/browser/args/aegis-android.gn'
+            git('update-index', '--skip-worktree', template)
+            with (checkout / template).open('a') as args_file:
+                args_file.write('\nandroid_static_analysis = false # hidden-local-edit\n')
+            profile = 'apps/browser/scripts/android-build-profile.sh'
+            git('update-index', '--skip-worktree', profile)
+            (checkout / profile).write_text('echo fixture-working-profile >&2\nexit 99\n')
+            worker = 'apps/browser/scripts/build_processes.py'
+            git('update-index', '--skip-worktree', worker)
+            (checkout / worker).write_text('raise SystemExit("fixture-working-worker")\n')
             chromium = root / 'chromium'
             (chromium / 'src').mkdir(parents=True)
+            ninja = chromium / 'src/third_party/ninja/ninja'
+            ninja.parent.mkdir(parents=True)
             (chromium / '.gclient').write_text("target_os = ['android']\n")
             depot = root / 'depot'
             depot.mkdir()
             commands = {
                 'uname': '#!/bin/bash\nif [[ "$1" == "-s" ]]; then echo Linux; else echo "$TEST_HOST_ARCH"; fi\n',
                 'python3': '#!/bin/bash\n'
-                           'if [[ "$1" == */verify-build-source.py ]]; then exit 0; fi\n'
+                           'if [[ "$1" == */verify-build-source.py ]]; then\n'
+                           '  if [[ -f "$TEST_GN_ARGS" ]]; then\n'
+                           '    [[ "$8" == --source-baseline && "$9" == initial-source ]] || exit 93\n'
+                           '    [[ "${TEST_SOURCE_DRIFT:-}" != 1 ]] || exit 1\n'
+                           '    echo compared-source\n'
+                           '  else\n'
+                           '    echo initial-source\n'
+                           '  fi\n'
+                           '  exit 0\n'
+                           'fi\n'
                            'exec "$TEST_REAL_PYTHON" "$@"\n',
                 'gn': '#!/bin/bash\n'
                       'case "$1" in\n'
                       '  format) test "$2" = --stdin && cat ;;\n'
-                      '  gen) printf "%s\n" "${3#--args=}" > "$2/args.gn"; cp "$2/args.gn" "$TEST_GN_ARGS" ;;\n'
+                      '  gen) printf "%s\n" "${3#--args=}" > "$TEST_GN_ARGS" && cp "$TEST_GN_ARGS" "$2/args.gn" ;;\n'
                       '  args)\n'
                       '    cpu=arm64\n'
                       '    if [[ "$TEST_HOST_ARCH" == x86_64 ]] || grep -Fxq \'host_cpu = "x64"\' "$TEST_GN_ARGS"; then\n'
                       '      cpu=x64\n'
                       '    fi\n'
-                      '    printf "%s\n" "$TEST_GN_EFFECTIVE_ARGS" | sed "s/FIXTURE_HOST_CPU/$cpu/g" ;;\n'
+                      '    effective="$TEST_GN_EFFECTIVE_ARGS"\n'
+                      '    if [[ "${TEST_EFFECTIVE_DRIFT:-}" == 1 && -f "$2/ninja-completed" ]]; then\n'
+                      '      effective="$(sed \'s/"false"/"true"/\' <<< "$effective")"\n'
+                      '    fi\n'
+                      '    printf "%s\n" "$effective" | sed "s/FIXTURE_HOST_CPU/$cpu/g" ;;\n'
                       '  *) exit 2 ;;\n'
                       'esac\n',
-                'autoninja': '#!/bin/bash\n'
-                             '[[ "$1" == -j ]] || exit 2\nshift 2\n'
-                             'if [[ "${TEST_MUTATE_GN:-0}" == 1 ]]; then echo "# drift" >> "$2/args.gn"; fi\n',
             }
+            ninja.write_text('#!/bin/bash\n'
+                             'test -d "$CHROMIUM_ROOT/.aegis-ci-lock" || exit 94\n'
+                             'test "$3" = -j && test "$5" = chrome_public_bundle || exit 95\n'
+                             'if [[ "${TEST_ARGS_DRIFT:-}" == 1 ]]; then\n'
+                             '  printf \'android_override_version_code = "999"\\n\' >> "$2/args.gn"\n'
+                             'fi\n'
+                             'touch "$2/ninja-completed"\n')
+            ninja.chmod(0o755)
             for name, contents in commands.items():
                 path = depot / name
                 path.write_text(contents)
                 path.chmod(0o755)
-            for name, relative in (('gn', 'buildtools/linux64/gn'), ('autoninja', 'third_party/ninja/ninja')):
-                tool = chromium / 'src' / relative
-                tool.parent.mkdir(parents=True)
-                tool.write_text(commands[name])
-                tool.chmod(0o755)
             effective_args = json.dumps([
                 {'name': 'aegis_android_internal_access_options', 'default': {'value': 'false'}},
                 {'name': 'aegis_android_access_product_channel', 'default': {'value': '"unknown"'}},
                 {'name': 'android_channel', 'default': {'value': '"default"'}},
                 {'name': 'chrome_public_manifest_package', 'default': {'value': '"com.gcsa.aegis"'}},
                 {'name': 'host_cpu', 'default': {'value': '"FIXTURE_HOST_CPU"'}},
+                {'name': 'target_os', 'default': {'value': '"android"'}},
+                {'name': 'target_cpu', 'default': {'value': '"arm64"'}},
             ])
             for run_id, arch, experimental, allowed, expected in (
                     ('41', 'aarch64', 'true', '', True),
                     ('42', 'arm64', 'true', '', True),
                     ('43', 'x86_64', 'true', '', False),
-                    ('44', 'aarch64', '', '1', True),
-                    ('45', 'x86_64', '', '', False)):
+                    ('44', 'aarch64', '', '1', True)):
                 with self.subTest(arch=arch, experimental=experimental):
                     captured = root / f'gn-{run_id}.txt'
                     env = {**os.environ, 'CHROMIUM_ROOT': str(chromium), 'DEPOT_TOOLS_DIR': str(depot),
@@ -588,20 +656,52 @@ class DeliveryCommandMatrix(unittest.TestCase):
                            'TEST_REAL_PYTHON': sys.executable, 'AEGIS_ANDROID_EXPERIMENTAL_ARM64': experimental,
                            'AEGIS_ANDROID_ALLOW_ARM64_HOST': allowed, 'AEGIS_ANDROID_MIN_FREE_GB': '0',
                            'AEGIS_ANDROID_VERSION_NAME': '0.8.0', 'AEGIS_ANDROID_VERSION_CODE': '1',
-                           'GITHUB_RUN_ID': run_id, 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': SHA,
+                           'GITHUB_RUN_ID': run_id, 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': source_sha,
                            'OUT_DIR': str(chromium / 'src/out' / f'AegisAndroidDelivery-{run_id}-1')}
-                    env['TEST_MUTATE_GN'] = '1' if run_id == '45' else '0'
-                    result = subprocess.run(['bash', str(delivery.ROOT / 'apps/browser/scripts/build-android.sh'),
-                                             '--app-bundle', 'alpha'], env=env, capture_output=True, text=True)
-                    if run_id == '45':
-                        self.assertNotEqual(result.returncode, 0)
-                        self.assertIn('App Bundle GN arguments changed during compilation', result.stderr)
-                    else:
-                        result.check_returncode()
+                    subprocess.run(['bash', str(browser / 'scripts/build-android.sh'),
+                                    '--app-bundle', 'alpha'], env=env, check=True, capture_output=True, text=True)
                     args = captured.read_text()
                     self.assertEqual('host_cpu = "x64"' in args, expected)
                     self.assertIn('android_override_version_name = "0.8.0"', args)
                     self.assertIn('android_override_version_code = "1"', args)
+                    self.assertNotIn('hidden-local-edit', args)
+                    self.assertNotIn('android_static_analysis = false', args)
+                    self.assertFalse((chromium / '.aegis-ci-lock').exists())
+
+            for run_id, switch, diagnostic in (
+                    ('45', 'TEST_SOURCE_DRIFT', 'Android App Bundle source changed during compilation.'),
+                    ('46', 'TEST_ARGS_DRIFT', 'Android App Bundle GN arguments changed during compilation.'),
+                    ('47', 'TEST_EFFECTIVE_DRIFT', 'aegis_android_internal_access_options = false')):
+                drift_env = {**env, switch: '1', 'TEST_GN_ARGS': str(root / f'gn-{run_id}.txt'),
+                             'GITHUB_RUN_ID': run_id,
+                             'OUT_DIR': str(chromium / 'src/out' / f'AegisAndroidDelivery-{run_id}-1')}
+                drift = subprocess.run(['bash', str(browser / 'scripts/build-android.sh'), '--app-bundle', 'alpha'],
+                                       env=drift_env, capture_output=True, text=True)
+                self.assertEqual(drift.returncode, 1, drift.stderr)
+                self.assertIn(diagnostic, drift.stderr)
+                self.assertFalse((chromium / '.aegis-ci-lock').exists())
+
+            lock = chromium / '.aegis-ci-lock'
+            lock.mkdir()
+            busy_out = chromium / 'src/out/AegisAndroidDelivery-48-1'
+            busy_env = {**env, 'TEST_GN_ARGS': str(root / 'gn-48.txt'), 'OUT_DIR': str(busy_out), 'GITHUB_RUN_ID': '48'}
+            busy = subprocess.run(['bash', str(browser / 'scripts/build-android.sh'), '--app-bundle', 'alpha'],
+                                  env=busy_env, capture_output=True, text=True)
+            self.assertEqual(busy.returncode, 1, busy.stderr)
+            self.assertIn('Another Chromium build holds', busy.stderr)
+            self.assertTrue(lock.is_dir())
+            self.assertFalse(busy_out.exists())
+            lock.rmdir()
+            verifier_path = 'apps/browser/scripts/verify-build-source.py'
+            git('update-index', '--skip-worktree', verifier_path)
+            with (checkout / verifier_path).open('a') as verifier_script:
+                verifier_script.write('\n# hidden verifier change\n')
+            modified = subprocess.run(['bash', str(browser / 'scripts/build-android.sh'), '--app-bundle', 'alpha'],
+                                      env=busy_env, capture_output=True, text=True)
+            self.assertEqual(modified.returncode, 1, modified.stderr)
+            self.assertIn('Android App Bundle source driver differs from the producer commit', modified.stderr)
+            self.assertFalse(busy_out.exists())
+            self.assertFalse(lock.exists())
 
     def test_packaging_requires_current_source_and_builds_original_run_output(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -644,6 +744,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
 
             with (mock.patch.dict('os.environ', env), mock.patch.object(delivery, 'ROOT', root),
                   mock.patch.object(delivery, 'source_identity', return_value=identity) as read_source,
+                  mock.patch.object(delivery, 'verify_bundle_shell_drivers') as check_drivers,
                   mock.patch.object(delivery.release, '_store', return_value=store),
                   mock.patch.object(delivery.release, '_assert_current_release_source') as check_main,
                   mock.patch.object(delivery, 'verify_bundle_manifest') as verify_manifest,
@@ -655,6 +756,12 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     delivery.build_and_seal(plan)
                 self.assertEqual(commands, [])
                 read_source.return_value = identity
+                check_drivers.side_effect = ValueError('driver differs from the producer commit')
+                with self.assertRaisesRegex(ValueError, 'driver differs'):
+                    delivery.build_and_seal(plan)
+                check_drivers.assert_called_once_with(root, SHA)
+                self.assertEqual(commands, [])
+                check_drivers.side_effect = None
                 store.read.return_value = {'occupied': True}
                 with self.assertRaisesRegex(ValueError, 'versionCode is already recorded'):
                     delivery.build_and_seal(plan)

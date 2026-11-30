@@ -62,6 +62,7 @@ Source: supported by source or the product contract. Partial: defined difference
 | DevTools and MCP connection isolation | Source | Source | Source | Partial |
 | Windows account, local core and diagnostic sharing | Not ported | Source | Not ported | Not ported |
 | Mac internal Access Options | Source | Not ported | Not ported | Not ported |
+| Desktop omnibox permission and focus restoration | Source | Source | Not ported | Not ported |
 | Android Access Options channel admission | Not ported | Not ported | Source | Not ported |
 
 ## iOS scope and evidence
@@ -498,11 +499,19 @@ Source：[apps/browser/overlay/chrome/browser/aegis/access/access_options_servic
 
 Runtime acceptance not completed for this item in this work。
 
+### Desktop omnibox permission and focus restoration
+
+`desktop-omnibox-permission-focus` — This item covers desktop Views/WebUI omnibox windows and does not apply to this port; mobile permission and focus behavior requires separate acceptance.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json) · [apps/browser/patches/0555-complete-aim-permission-dismissal-focus.patch](../apps/browser/patches/0555-complete-aim-permission-dismissal-focus.patch) · [apps/browser/patches/0556-complete-permission-focus-across-voice-and-window-handoff.patch](../apps/browser/patches/0556-complete-permission-focus-across-voice-and-window-handoff.patch)
+
+Runtime acceptance not completed for this item in this work。
+
 ### Android Access Options channel admission
 
 `android-access-options-admission` — This entry tracks channel admission for the standard Android APK.
 
-Source：[apps/browser/patches-android/0361-open-android-access-options-from-trusted-tab.patch](../apps/browser/patches-android/0361-open-android-access-options-from-trusted-tab.patch)
+Source：[apps/browser/patches-android/0362-open-android-access-options-from-trusted-tab.patch](../apps/browser/patches-android/0362-open-android-access-options-from-trusted-tab.patch)
 
 Runtime acceptance not completed for this item in this work。
 

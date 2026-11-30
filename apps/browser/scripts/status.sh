@@ -315,7 +315,8 @@ check_android_output() {
   local args_template="$ROOT_DIR/args/aegis-android.gn"
   local args_file="$out_dir/args.gn"
   local apk="$out_dir/apks/ChromePublic.apk"
-  local apk_type args_host expected formatted
+  local manifest="$out_dir/.aegis/build-manifest.json"
+  local apk_type args_host committed_args expected formatted verification
   local gn_bin="$SRC/buildtools/linux64/gn"
   local matched=false
   if [[ "$host" == Darwin ]]; then
@@ -326,9 +327,16 @@ check_android_output() {
     warn "Android 产物尚未构建（需要 Linux 主机）"
     return
   fi
+  if ! committed_args="$(git -C "$REPO_ROOT" show HEAD:apps/browser/args/aegis-android.gn)"; then
+    fail "无法读取已提交的 Android GN 模板"
+    return
+  fi
+  if ! cmp -s <(printf '%s\n' "$committed_args") "$args_template"; then
+    warn "Android GN 工作区模板与已提交版本不同，按提交模板校验产物"
+  fi
   if [[ -f "$args_file" ]]; then
     for args_host in x86_64 arm64; do
-      expected="$(aegis_android_gn_args "$args_template" default "$args_host")" || break
+      expected="$(aegis_android_gn_args <(printf '%s\n' "$committed_args") default "$args_host")" || break
       if aegis_android_gn_args_match <(printf '%s\n' "$expected") "$args_file" ||
           { [[ -x "$gn_bin" ]] && formatted="$("$gn_bin" format --stdin <<< "$expected")" &&
             aegis_android_gn_args_match <(printf '%s\n' "$formatted") "$args_file"; }; then
@@ -339,6 +347,15 @@ check_android_output() {
   fi
   if [[ "$matched" != true ]]; then
     fail "Android args.gn 缺失或与默认构建配置不一致"
+    return
+  elif [[ "$host" != Linux ]]; then
+    warn "Android 生效配置与 APK 构建身份未验证，需要 Linux 上的 GN：$gn_bin"
+  elif [[ ! -x "$gn_bin" ]]; then
+    fail "Android APK 身份验证需要可执行的 GN：$gn_bin"
+    return
+  elif ! (cd "$SRC" && aegis_android_verify_gn_args "$out_dir" default "$gn_bin"); then
+    fail "Android 生效配置未通过默认构建校验"
+    return
   fi
   if [[ ! -f "$apk" ]]; then
     fail "Android 产物不完整；缺少 $apk"
@@ -347,14 +364,65 @@ check_android_output() {
   apk_type="$(file -b "$apk" 2>/dev/null || true)"
   if [[ "$apk_type" != *Zip* && "$apk_type" != *Android* ]]; then
     fail "Android 产物类型异常：$apk_type"
-  else
-    ok "Android 产物：$apk_type"
+    return
   fi
-  check_freshness "Android APK" "$apk" "$args_template"
+  if [[ "$host" != Linux ]]; then
+    return
+  fi
+  if [[ ! -f "$manifest" || -L "$manifest" || ! -f "$manifest.sha256" || -L "$manifest.sha256" ]]; then
+    fail "Android APK 缺少完整的构建身份清单或 SHA-256 sidecar"
+    return
+  fi
+  if ! verification="$(AEGIS_IDENTITY_TARGET=android CHROMIUM_SRC="$SRC" \
+    node "$ROOT_DIR/scripts/write-build-identity.mjs" --phase verify \
+    --manifest "$manifest" --out-dir "$out_dir" --artifact "$apk" 2>&1)"; then
+    fail "Android APK 构建身份校验失败：$verification"
+    return
+  fi
+  ok "Android APK 构建身份与当前源码、构建图及产物摘要一致"
 }
 
 if [[ "${AEGIS_STATUS_SOURCE_ONLY:-0}" == "1" ]]; then
   return 0 2>/dev/null || exit 0
+fi
+
+finish_status() {
+  printf '  主机：%s\n' "$host"
+  if [[ -d "$DEPOT_TOOLS_DIR/.git" ]]; then
+    ok "depot_tools 已存在：$DEPOT_TOOLS_DIR"
+  else
+    warn "depot_tools 缺失：$DEPOT_TOOLS_DIR"
+  fi
+
+  printf '汇总：%d 个失败，%d 个警告\n' "$errors" "$warnings"
+  if [[ "$errors" -gt 0 ]]; then
+    return 1
+  fi
+}
+
+mode="${1:-}"
+case "$mode" in
+  ""|--android|--desktop) ;;
+  *) echo "Usage: status.sh [--android|--desktop]" >&2; exit 2 ;;
+esac
+sync_marker="$CHROMIUM_ROOT/.aegis-android-sync-architecture"
+if [[ "$mode" == --android || ( -z "$mode" && ( -e "$sync_marker" || -L "$sync_marker" ) ) ]]; then
+  printf 'GCSA-aegis Android Chromium 完整性状态\n'
+  if [[ ! -d "$SRC" || -L "$SRC" ]]; then
+    fail "Android 状态检查需要真实的 Chromium src 目录：$SRC"
+    finish_status
+    exit 0
+  fi
+  SRC="$(cd "$SRC" && pwd -P)"
+  if verification="$(python3 -B "$ROOT_DIR/scripts/verify-build-source.py" --platform android --source "$SRC" 2>&1)"; then
+    ok "Android Chromium/V8 补丁树与依赖匹配已提交的钉扎"
+    printf '%s\n' "$verification"
+    check_android_output
+  else
+    fail "Android 源码身份校验失败：$verification"
+  fi
+  finish_status
+  exit 0
 fi
 
 printf 'GCSA-aegis Chromium fork 完整性状态\n'
@@ -528,21 +596,13 @@ else
     "$ROOT_DIR/args/aegis.gn" "$host"
   check_desktop_output "Release 桌面产物" "$RELEASE_OUT" false \
     "$ROOT_DIR/args/aegis-release.gn" "$host"
-  if [[ "$host" == Linux || -d "$SRC/out/AegisAndroid" ]]; then
-    check_android_output
-  else
-    warn "Android 产物尚未构建（需要 Linux 主机）"
+  if [[ "$mode" != --desktop ]]; then
+    if [[ "$host" == Linux || -d "$SRC/out/AegisAndroid" ]]; then
+      check_android_output
+    else
+      warn "Android 产物尚未构建（需要 Linux 主机）"
+    fi
   fi
 fi
 
-printf '  主机：%s\n' "$host"
-if [[ -d "$DEPOT_TOOLS_DIR/.git" ]]; then
-  ok "depot_tools 已存在：$DEPOT_TOOLS_DIR"
-else
-  warn "depot_tools 缺失：$DEPOT_TOOLS_DIR"
-fi
-
-printf '汇总：%d 个失败，%d 个警告\n' "$errors" "$warnings"
-if [[ "$errors" -gt 0 ]]; then
-  exit 1
-fi
+finish_status

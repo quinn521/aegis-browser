@@ -5,7 +5,9 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 SRC="${CHROMIUM_SRC:-$CHROMIUM_ROOT/src}"
 OUT="${OUT_DIR:-$SRC/out/AegisAndroid}"
-VERSION="$(python3 -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT_DIR/ci-pins/android.json")"
+product_commit="$(git -C "$REPO_ROOT" rev-parse --verify HEAD)"
+VERSION="$(git -C "$REPO_ROOT" show "${product_commit}:apps/browser/ci-pins/android.json" |
+  python3 -B -c 'import json, sys; print(json.load(sys.stdin)["version"])')"
 APP_VERSION="${AEGIS_PACKAGE_VERSION:-0.1.0}"
 DIST_ROOT="${DIST_DIR:-$ROOT_DIR/dist}"
 
@@ -88,6 +90,14 @@ for protected_path in "$SRC" "$OUT" "$APK_DIR" "$APK_SRC"; do
     exit 1
   fi
 done
+PACKAGE_LOCK="$dist_parent/.aegis-android-package.lock"
+source_lock="${SRC%/*}/.aegis-ci-lock"
+for lock_path in "$PACKAGE_LOCK" "$source_lock"; do
+  if paths_overlap "$DIST_ROOT" "$lock_path"; then
+    echo "DIST_DIR must not overlap an Android build or package lock: $DIST_ROOT" >&2
+    exit 1
+  fi
+done
 
 APK_NAME="GCSA-aegis-${APP_VERSION}-chromium-${VERSION}-android-arm64.apk"
 ALIAS_NAME="GCSA-aegis.apk"
@@ -105,13 +115,12 @@ done
 
 # 先在同一文件系统的私有暂存目录生成产物快照。身份校验失败时，
 # dist 和现有文件保持不变；校验通过后再用不覆盖的硬链接发布。
-PACKAGE_LOCK="$dist_parent/.aegis-android-package.lock"
-if [[ -e "$PACKAGE_LOCK" || -L "$PACKAGE_LOCK" ]] || \
-   ! mkdir "$PACKAGE_LOCK" 2>/dev/null; then
-  echo "Another Android package operation holds: $PACKAGE_LOCK" >&2
-  exit 1
-fi
 PACKAGE_TMP=""
+BUILD_LOCK=""
+SOURCE_LOCK=""
+owns_package_lock=0
+acquiring_locks=1
+cancel_status=0
 CREATED_DIST=0
 PUBLISHED_SOURCES=()
 PUBLISHED_TARGETS=()
@@ -119,6 +128,7 @@ cleanup() {
   local rc=$?
   local index
   trap - EXIT
+  trap '' HUP INT TERM
   if [[ "$rc" -ne 0 ]]; then
     for ((index = 0; index < ${#PUBLISHED_TARGETS[@]}; index += 1)); do
       if [[ -e "${PUBLISHED_TARGETS[$index]}" ]] && \
@@ -133,19 +143,89 @@ cleanup() {
   if [[ -n "$PACKAGE_TMP" && -d "$PACKAGE_TMP" && ! -L "$PACKAGE_TMP" ]]; then
     rm -rf "$PACKAGE_TMP"
   fi
-  rmdir "$PACKAGE_LOCK" 2>/dev/null || true
+  if [[ -n "$SOURCE_LOCK" ]]; then
+    rmdir "$SOURCE_LOCK" 2>/dev/null || true
+  fi
+  if [[ "$owns_package_lock" == 1 ]]; then
+    rmdir "$PACKAGE_LOCK" 2>/dev/null || true
+  fi
+  if [[ -n "$BUILD_LOCK" ]]; then
+    rmdir "$BUILD_LOCK" 2>/dev/null || true
+  fi
   exit "$rc"
 }
+cancel_package() {
+  if [[ "$cancel_status" == 0 ]]; then cancel_status="$1"; fi
+  if [[ "$acquiring_locks" == 0 ]]; then exit "$cancel_status"; fi
+}
 trap cleanup EXIT
+trap 'cancel_package 129' HUP
+trap 'cancel_package 130' INT
+trap 'cancel_package 143' TERM
+if (trap '' HUP INT TERM; mkdir "$PACKAGE_LOCK" 2>/dev/null); then
+  owns_package_lock=1
+else
+  if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+  echo "Another Android package operation holds: $PACKAGE_LOCK" >&2
+  exit 1
+fi
+if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
 
-PACKAGE_TMP="$(mktemp -d "$dist_parent/.aegis-android-package.XXXXXX")"
+identity_dir="$OUT/.aegis"
+build_manifest="$identity_dir/build-manifest.json"
+if [[ -L "$identity_dir" || -L "$build_manifest" || -L "$build_manifest.sha256" ||
+      ! -f "$build_manifest" || ! -f "$build_manifest.sha256" ]]; then
+  echo "Missing successful default Android APK build identity. Rebuild the default APK." >&2
+  exit 1
+fi
+if (trap '' HUP INT TERM; mkdir "$identity_dir/build.lock"); then
+  BUILD_LOCK="$identity_dir/build.lock"
+else
+  if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+  echo "Another Android build or package operation holds $identity_dir/build.lock." >&2
+  exit 1
+fi
+if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+if (trap '' HUP INT TERM; mkdir "$source_lock"); then
+  SOURCE_LOCK="$source_lock"
+else
+  if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+  echo "Another Chromium build or sync holds $source_lock." >&2
+  exit 1
+fi
+acquiring_locks=0
+if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+export AEGIS_IDENTITY_TARGET=android
+identity_script="$ROOT_DIR/scripts/write-build-identity.mjs"
+build_manifest_sha="$(awk 'NR == 1 { print $1 }' "$build_manifest.sha256")"
+
+stage_parent="$dist_parent"
+product_root="$(cd "$REPO_ROOT" && pwd -P)"
+if [[ "$dist_parent" == "$product_root" || "$dist_parent" == "$product_root/"* ]]; then
+  stage_parent="$dist_parent/.artifacts"
+  if paths_overlap "$DIST_ROOT" "$stage_parent"; then
+    echo "DIST_DIR must not overlap the Android package staging parent: $stage_parent" >&2
+    exit 1
+  fi
+  if [[ -L "$stage_parent" ]] ||
+      ! git -C "$product_root" check-ignore -q "$stage_parent/.aegis-android-package-probe"; then
+    echo "Android package staging requires an ignored .artifacts directory: $stage_parent" >&2
+    exit 1
+  fi
+  mkdir -p "$stage_parent"
+fi
+PACKAGE_TMP="$(mktemp -d "$stage_parent/.aegis-android-package.XXXXXX")"
 STAGED_ROOT="$PACKAGE_TMP/$dist_leaf"
 mkdir "$STAGED_ROOT"
 STAGED_APK="$STAGED_ROOT/$APK_NAME"
 STAGED_ALIAS="$STAGED_ROOT/$ALIAS_NAME"
 STAGED_IDENTITY="$STAGED_ROOT/$IDENTITY_NAME"
 cp -p "$APK_SRC" "$STAGED_APK"
-cp -p "$APK_SRC" "$STAGED_ALIAS"
+cp -p "$STAGED_APK" "$STAGED_ALIAS"
+if ! cmp -s "$APK_SRC" "$STAGED_APK"; then
+  echo "Android APK changed while staging." >&2
+  exit 1
+fi
 
 identity_args=(
   --phase snapshot
@@ -154,11 +234,17 @@ identity_args=(
   --artifact-root "$STAGED_ROOT"
   --artifact "$STAGED_APK"
   --artifact "$STAGED_ALIAS"
+  --parent-manifest "$build_manifest"
+  --parent-manifest-sha256 "$build_manifest_sha"
 )
 if [[ "${AEGIS_ALLOW_DIRTY_IDENTITY:-0}" == "1" ]]; then
   identity_args+=(--allow-dirty)
 fi
-AEGIS_IDENTITY_TARGET=android node "$ROOT_DIR/scripts/write-build-identity.mjs" "${identity_args[@]}"
+node "$identity_script" "${identity_args[@]}"
+if [[ "$(git -C "$REPO_ROOT" rev-parse --verify HEAD)" != "$product_commit" ]]; then
+  echo "Product commit changed while staging the Android package." >&2
+  exit 1
+fi
 
 STAGED_OUTPUTS=(
   "$STAGED_APK"
@@ -191,12 +277,12 @@ done
 publish_file() {
   local source="$1"
   local target="$2"
+  PUBLISHED_SOURCES+=("$source")
+  PUBLISHED_TARGETS+=("$target")
   if ! ln "$source" "$target"; then
     echo "Failed to publish Android package output without overwrite: $target" >&2
     return 1
   fi
-  PUBLISHED_SOURCES+=("$source")
-  PUBLISHED_TARGETS+=("$target")
 }
 for ((index = 0; index < ${#FINAL_OUTPUTS[@]}; index += 1)); do
   publish_file "${STAGED_OUTPUTS[$index]}" "${FINAL_OUTPUTS[$index]}"

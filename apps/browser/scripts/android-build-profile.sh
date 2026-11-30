@@ -125,6 +125,8 @@ aegis_android_verify_gn_args() {
     "android_channel = \"$channel\""
     'chrome_public_manifest_package = "com.gcsa.aegis"'
     'host_cpu = "x64"'
+    'target_os = "android"'
+    'target_cpu = "arm64"'
   )
   # GN print() diagnostics share stdout with the listing unless GN is quiet.
   if ! effective_args="$("$gn_bin" args "$out_dir" --list --short --json -q)"; then

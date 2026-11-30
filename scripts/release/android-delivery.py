@@ -59,6 +59,15 @@ def source_identity(root=ROOT):
     return {'sha': sha, 'tree': tree, 'version': version, 'build': code}
 
 
+def verify_bundle_shell_drivers(root, product_commit):
+    for name in ('build-android.sh', 'common.sh'):
+        relative = 'apps/browser/scripts/' + name
+        path = root / relative
+        committed = subprocess.check_output(['git', 'show', f'{product_commit}:{relative}'], cwd=root)
+        require(not path.is_symlink() and path.is_file() and path.read_bytes() == committed,
+                f'Android App Bundle source driver differs from the producer commit: {relative}')
+
+
 def zip_symbols(out_dir, destination):
     libraries = [path for path in Path(out_dir, 'lib.unstripped').rglob('*.so') if path.is_file() and not path.is_symlink()]
     require(libraries, 'The Android producer did not generate unstripped native libraries for Release')
@@ -115,6 +124,7 @@ def retire_producer_output():
 def build_and_seal(plan):
     identity = source_identity()
     require(identity['sha'] == os.environ['GITHUB_SHA'], 'Android producer checkout differs from workflow source')
+    verify_bundle_shell_drivers(ROOT, identity['sha'])
     require((plan['version'], plan['build']) == (identity['version'], identity['build']),
             'Requested versionCode differs from the committed Android source')
     require(os.environ.get('GITHUB_RUN_ATTEMPT') == '1', 'Package attempt must stay on the first run')
@@ -129,6 +139,7 @@ def build_and_seal(plan):
            'AEGIS_ANDROID_VERSION_NAME': identity['version'], 'AEGIS_ANDROID_VERSION_CODE': identity['build']}
     subprocess.run(['bash', str(ROOT / 'apps/browser/scripts/build-android.sh'), '--app-bundle', plan['profile']],
                    cwd=ROOT, env=env, check=True)
+    verify_bundle_shell_drivers(ROOT, identity['sha'])
     require(source_identity() == identity, 'Android producer source changed during the build')
     unsigned = out / 'apks/ChromePublic.aab'
     archive.assert_aab(unsigned)

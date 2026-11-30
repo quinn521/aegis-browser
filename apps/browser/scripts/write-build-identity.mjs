@@ -59,21 +59,21 @@ function assert(condition, message) {
   }
 }
 
-function run(command, args, cwd) {
+function run(command, args, cwd, {binary = false} = {}) {
   const result = spawnSync(command, args, {
     cwd,
-    encoding: 'utf8',
+    encoding: binary ? undefined : 'utf8',
     env: {...process.env, DEPOT_TOOLS_UPDATE: '0'},
     maxBuffer: 64 * 1024 * 1024,
   });
   if (result.status !== 0) {
     fail(
       `${command} ${args.join(' ')} failed: ${
-        result.stderr?.trim() || result.error?.message || result.status
+        result.stderr?.toString().trim() || result.error?.message || result.status
       }`,
     );
   }
-  return result.stdout.trim();
+  return binary ? result.stdout : result.stdout.trim();
 }
 
 function runWithInput(command, args, cwd, input) {
@@ -111,7 +111,7 @@ function sha256Buffer(value) {
   return createHash('sha256').update(value).digest('hex');
 }
 
-function sha256File(path) {
+function readStableFile(path) {
   const before = statSync(path);
   const value = readFileSync(path);
   const after = statSync(path);
@@ -121,7 +121,11 @@ function sha256File(path) {
       before.mtimeMs === after.mtimeMs,
     `file changed while hashing: ${path}`,
   );
-  return sha256Buffer(value);
+  return value;
+}
+
+function sha256File(path) {
+  return sha256Buffer(readStableFile(path));
 }
 
 function fileEvidence(path) {
@@ -253,10 +257,10 @@ function filteredGitStatus(path, excludedPaths) {
   return run('git', statusArgs, path);
 }
 
-function gitIdentity(path, detailed = false, excludedPaths = [], verifiedClean = false) {
+function gitIdentity(path, detailed = false, excludedPaths = [], verifiedStatus) {
   const sha = run('git', ['rev-parse', 'HEAD'], path);
   const tree = run('git', ['rev-parse', 'HEAD^{tree}'], path);
-  const status = verifiedClean ? '' : filteredGitStatus(path, excludedPaths);
+  const status = verifiedStatus ?? filteredGitStatus(path, excludedPaths);
   const identity = {sha, tree, dirty: status.length > 0};
   if (detailed) {
     identity.statusEntryCount = status.split(/\r?\n/u).filter(Boolean).length;
@@ -367,7 +371,7 @@ function mappedTreeEvidence(sourceRoot, targetRoot) {
   };
 }
 
-function buildDriverEvidence(identityTarget) {
+function buildDriverEvidence(identityTarget, productCommit) {
   const drivers = [
     'config/source-identity-excludes',
     'scripts/apply-patches.sh',
@@ -378,10 +382,22 @@ function buildDriverEvidence(identityTarget) {
     'scripts/write-build-identity.mjs',
   ];
   if (identityTarget === 'android') {
-    drivers.push('scripts/android-build-profile.sh', 'scripts/build-android.sh',
-      'scripts/build_processes.py', 'scripts/package-android.sh', 'scripts/verify-build-source.py', 'scripts/ci/candidate.py');
+    drivers.push('scripts/aegis-mac-app.mjs', 'scripts/android-build-profile.sh', 'scripts/build-android.sh',
+      'scripts/build_processes.py', 'scripts/package-android.sh', 'scripts/verify-build-source.py',
+      'scripts/release-contract.py', 'scripts/ci/candidate.py');
   }
-  return drivers.map((name) => ({name, ...fileEvidence(join(browserRoot, name))}));
+  return drivers.map((name) => {
+    const evidence = fileEvidence(join(browserRoot, name));
+    if (identityTarget === 'android') {
+      const [mode, type, oid] = run('git', ['ls-tree', productCommit, '--', `apps/browser/${name}`], repoRoot).split(/\s+/u);
+      const expectedMode = (evidence.mode & 0o100) !== 0 ? '100755' : '100644';
+      assert(type === 'blob' && mode === expectedMode, `Android build driver mode differs from the product commit: ${name}`);
+      const bytes = run('git', ['cat-file', 'blob', oid], repoRoot, {binary: true});
+      assert(sha256Buffer(bytes) === evidence.sha256,
+        `Android build driver bytes differ from the product commit: ${name}`);
+    }
+    return {name, ...evidence};
+  });
 }
 
 function gnToolPath(chromiumSrc, identityTarget) {
@@ -398,9 +414,9 @@ function normalizedGnArgs(gnPath, value) {
   return runWithInput(gnPath, ['format', '--stdin'], repoRoot, value);
 }
 
-function expectedGnArgs(gnPath, argsPath, identityTarget, outDir) {
+function expectedGnArgs(gnPath, template, identityTarget, outDir) {
   if (identityTarget !== 'android') {
-    return normalizedGnArgs(gnPath, readFileSync(argsPath, 'utf8'));
+    return normalizedGnArgs(gnPath, template);
   }
   const argsPathInGraph = join(outDir, 'args.gn');
   assert(existsSync(argsPathInGraph), `missing GN args: ${argsPathInGraph}`);
@@ -408,10 +424,10 @@ function expectedGnArgs(gnPath, argsPath, identityTarget, outDir) {
   // The producing shell can be native x64 or ARM64 with the x64 override.
   // Compare against both controlled templates and require effective x64 below.
   for (const hostArch of ['x86_64', 'arm64']) {
-    const args = run('bash', [
-      join(scriptDir, 'android-build-profile.sh'), '--default-args', argsPath, hostArch,
-    ], repoRoot);
-    const expected = normalizedGnArgs(gnPath, args + '\n');
+    const args = runWithInput('bash', [
+      join(scriptDir, 'android-build-profile.sh'), '--default-args', '-', hostArch,
+    ], repoRoot, template);
+    const expected = normalizedGnArgs(gnPath, args);
     if (expected === generated) {
       return expected;
     }
@@ -428,7 +444,7 @@ function verifyGnArgs(gnPath, args, expectedSha256) {
   return normalized;
 }
 
-function collectSourceSnapshot(outDir) {
+function collectSourceSnapshot(outDir, androidProducerHost, expectedProductCommit, androidSourceBaseline) {
   const resolvedOutDir = realpathSync(outDir);
   const chromiumSrc = configuredChromiumSource();
   assert(
@@ -438,8 +454,22 @@ function collectSourceSnapshot(outDir) {
   const identityTarget = process.env.AEGIS_IDENTITY_TARGET || 'desktop';
   assert(['desktop', 'android'].includes(identityTarget), 'unsupported identity target');
   const android = identityTarget === 'android';
+  const product = gitIdentity(repoRoot);
+  assert(!expectedProductCommit || product.sha === expectedProductCommit,
+    'product checkout differs from the Android producer commit');
+  const verificationArgs = ['-B', join(scriptDir, 'verify-build-source.py'), '--platform', 'android',
+    '--source', chromiumSrc, '--product-commit', product.sha];
+  if (androidSourceBaseline) {
+    verificationArgs.push('--source-baseline', androidSourceBaseline);
+  }
+  if (androidProducerHost) {
+    verificationArgs.push('--producer-host', androidProducerHost.platform, androidProducerHost.architecture);
+  }
+  const androidVerification = android
+    ? JSON.parse(run('python3', verificationArgs, repoRoot))
+    : null;
   const pin = android
-    ? JSON.parse(readFileSync(join(browserRoot, 'ci-pins/android.json'), 'utf8'))
+    ? {commit: androidVerification.chromiumBase, version: androidVerification.chromiumVersion}
     : {
       commit: readFileSync(join(browserRoot, 'CHROMIUM_COMMIT'), 'utf8').trim(),
       version: readFileSync(join(browserRoot, 'CHROMIUM_VERSION'), 'utf8').trim(),
@@ -447,18 +477,18 @@ function collectSourceSnapshot(outDir) {
     };
   const chromiumBase = pin.commit;
   assert(/^[0-9a-f]{40}$/u.test(chromiumBase), 'Chromium pin is invalid');
-  const patches = realpathSync(resolve(browserRoot, pin.patchDirectory));
-  assert(pathIsInside(browserRoot, patches), 'patch directory must be inside apps/browser');
+  const patches = android ? null : realpathSync(resolve(browserRoot, pin.patchDirectory));
+  assert(android || pathIsInside(browserRoot, patches), 'patch directory must be inside apps/browser');
   const v8Source = realpathSync(join(chromiumSrc, 'v8'));
   const v8Base = run('git', ['rev-parse', `${chromiumBase}:v8`], chromiumSrc);
   assert(/^[0-9a-f]{40}$/u.test(v8Base), 'pinned Chromium commit has no V8 gitlink');
   const gnPath = gnToolPath(chromiumSrc, identityTarget);
   const releaseArgsPath = join(browserRoot, 'args', android ? 'aegis-android.gn' : 'aegis-release.gn');
-  const canonicalArgs = expectedGnArgs(gnPath, releaseArgsPath, identityTarget, resolvedOutDir);
-  const androidVerification = android
-    ? JSON.parse(run('python3', ['-B', join(scriptDir, 'verify-build-source.py'), '--platform', 'android',
-      '--source', chromiumSrc], repoRoot))
-    : null;
+  const androidTemplatePath = 'apps/browser/args/aegis-android.gn';
+  const releaseArgs = android
+    ? runWithInput('git', ['show', `${product.sha}:${androidTemplatePath}`], repoRoot)
+    : readFileSync(releaseArgsPath, 'utf8');
+  const canonicalArgs = expectedGnArgs(gnPath, releaseArgs, identityTarget, resolvedOutDir);
   let overlay = null;
   if (!android) {
     const repository = treeEvidence(join(browserRoot, 'overlay'));
@@ -469,19 +499,22 @@ function collectSourceSnapshot(outDir) {
     );
     overlay = {repository, applied, exactCheckoutMatch: true};
   }
-  // Use the Android verifier's classification for populated and platform-omitted gitlinks.
-  const verifiedClean = androidVerification?.sourceVerified === true;
-  const chromium = gitIdentity(chromiumSrc, true, ['v8'], verifiedClean);
-  const v8 = gitIdentity(v8Source, true, [], verifiedClean);
+  // Android's verifier distinguishes omitted platform dependencies from dirty checkouts.
+  const verifiedStatus = androidVerification ? '' : undefined;
+  const chromium = gitIdentity(chromiumSrc, true, ['v8'], verifiedStatus);
+  const v8 = gitIdentity(v8Source, true, [], verifiedStatus);
   if (androidVerification) {
-    assert(verifiedClean && androidVerification.sourceHead === chromium.sha &&
-      androidVerification.v8Head === v8.sha && androidVerification.chromiumTree === chromium.tree &&
-      androidVerification.v8Tree === v8.tree && /^[0-9a-f]{64}$/u.test(androidVerification.dependenciesSha256) &&
-      /^[0-9a-f]{64}$/u.test(androidVerification.buildToolsSha256),
+    const sourceChecked = androidSourceBaseline
+      ? androidVerification.sourceVerified === false && androidVerification.sourceMatchesBaseline === true
+      : androidVerification.sourceVerified === true;
+    assert(sourceChecked && androidVerification.productCommit === product.sha &&
+      androidVerification.sourceHead === chromium.sha &&
+      androidVerification.chromiumTree === chromium.tree && androidVerification.v8Tree === v8.tree &&
+      androidVerification.v8Head === v8.sha && /^[0-9a-f]{64}$/u.test(androidVerification.dependenciesSha256),
     'Android source changed during the exact-tree verification');
   }
   const source = {
-    root: gitIdentity(repoRoot),
+    root: product,
     chromium,
     v8: {
       base: v8Base,
@@ -494,32 +527,49 @@ function collectSourceSnapshot(outDir) {
     patches: android ? {method: 'exact-tree-replay', tree: chromium.tree}
       : collectPatchEvidence(chromiumSrc, chromiumBase, patches),
     overlay,
-    releaseArgsTemplate: fileEvidence(releaseArgsPath),
-    buildDrivers: buildDriverEvidence(identityTarget),
-    ...(android ? {androidDependenciesSha256: androidVerification.dependenciesSha256,
-      androidBuildToolsSha256: androidVerification.buildToolsSha256} : {}),
+    releaseArgsTemplate: android ? {
+      mode: parseInt(run('git', ['ls-tree', product.sha, '--', androidTemplatePath], repoRoot).split(' ')[0], 8) & 0o7777,
+      sizeBytes: Buffer.byteLength(releaseArgs),
+      sha256: sha256Buffer(releaseArgs),
+    } : fileEvidence(releaseArgsPath),
+    buildDrivers: buildDriverEvidence(identityTarget, product.sha),
   };
-  const toolchain = {
-    git: run('git', ['--version'], repoRoot),
-    clang: toolIdentity(
-      'Chromium clang',
-      join(chromiumSrc, 'third_party/llvm-build/Release+Asserts/bin/clang'),
-    ),
-    lld: linkerIdentity(join(chromiumSrc, 'third_party/llvm-build/Release+Asserts')),
-    gn: toolIdentity('Chromium GN', gnPath),
-    ninja: toolIdentity('Chromium Ninja', join(chromiumSrc, 'third_party/ninja/ninja')),
+  if (androidVerification) {
+    source.dependenciesSha256 = androidVerification.dependenciesSha256;
+    source.syncHostCpu = androidVerification.syncHostCpu;
+  }
+  const host = {
+    platform: process.platform,
+    architecture: process.arch,
+    osRelease: osRelease(),
+    node: process.version,
   };
+  if (androidVerification) {
+    host.nodeArchitecture = process.arch;
+    host.platform = androidVerification.producerHost.platform;
+    host.architecture = androidVerification.producerHost.architecture;
+  }
   const build = {
     target: identityTarget === 'android' ? 'chrome_public_apk' : 'chrome',
     outDir: relative(chromiumSrc, resolvedOutDir).split(sep).join('/'),
     expectedGnArgsSha256: sha256Buffer(canonicalArgs),
-    host: {
-      platform: process.platform,
-      architecture: process.arch,
-      osRelease: osRelease(),
-      node: process.version,
+    host: (android && androidProducerHost) || host,
+    toolchain: {
+      git: run('git', ['--version'], repoRoot),
+      clang: toolIdentity(
+        'Chromium clang',
+        join(chromiumSrc, 'third_party/llvm-build/Release+Asserts/bin/clang'),
+      ),
+      lld: linkerIdentity(join(chromiumSrc, 'third_party/llvm-build/Release+Asserts')),
+      gn: toolIdentity(
+        'Chromium GN',
+        gnPath,
+      ),
+      ninja: toolIdentity(
+        'Chromium Ninja',
+        join(chromiumSrc, 'third_party/ninja/ninja'),
+      ),
     },
-    ...(android ? {packagingToolchain: toolchain} : {toolchain}),
   };
   return {
     source,
@@ -533,8 +583,37 @@ function buildLogEvidence(outDir) {
   return existsSync(path) ? fileEvidence(path) : null;
 }
 
-function collectBuildGraphSnapshot(outDir) {
-  const input = collectSourceSnapshot(outDir);
+function androidNinjaManifestEvidence(outDir) {
+  const pending = ['build.ninja'];
+  const manifests = new Map();
+  while (pending.length > 0) {
+    const name = pending.pop();
+    const path = resolve(outDir, name);
+    assert(!isAbsolute(name) && pathIsInside(outDir, path) && realpathSync(path) === path,
+      `Android Ninja manifest must be a real file inside the output directory: ${name}`);
+    const key = relative(outDir, path);
+    if (manifests.has(key)) {
+      continue;
+    }
+    const entry = lstatSync(path);
+    assert(entry.isFile(), `expected regular Ninja manifest: ${path}`);
+    const bytes = readStableFile(path);
+    manifests.set(key, {mode: entry.mode & 0o7777, sha256: sha256Buffer(bytes)});
+    const contents = bytes.toString('utf8')
+      .replace(/^[ \t]*#[^\r\n]*/gmu, '')
+      .replace(/(\$\$)|\$\r?\n[ \t]*/gu, (_, dollars) => dollars ?? '');
+    for (const [, directive] of contents.matchAll(/^(?:include|subninja)[ \t]+([^\r\n]*)/gmu)) {
+      // GN emits paths relative to Ninja's output directory. Its filenames may use Ninja escapes.
+      const literal = /^(?<name>(?:\$\$|\$ |\$:|[^ \t$:#])+)(?:[ \t]*(?:#.*)?)$/u.exec(directive);
+      assert(literal, `unsupported Android Ninja include in ${key}: ${directive}`);
+      pending.push(literal.groups.name.replace(/\$([ $:])/gu, '$1'));
+    }
+  }
+  return {fileCount: manifests.size, sha256: sha256Buffer(canonical(Object.fromEntries(manifests)))};
+}
+
+function collectBuildGraphSnapshot(outDir, androidProducerHost, expectedProductCommit, androidSourceBaseline) {
+  const input = collectSourceSnapshot(outDir, androidProducerHost, expectedProductCommit, androidSourceBaseline);
   const resolvedOutDir = realpathSync(outDir);
   const chromiumSrc = configuredChromiumSource();
   const gnArgsPath = join(resolvedOutDir, 'args.gn');
@@ -558,6 +637,9 @@ function collectBuildGraphSnapshot(outDir) {
     ),
     buildNinja: fileEvidence(buildNinjaPath),
   };
+  if (android) {
+    graph.ninjaManifests = androidNinjaManifestEvidence(resolvedOutDir);
+  }
   return {
     ...input,
     graph,
@@ -731,6 +813,13 @@ function parseArgs(argv) {
     } else if (arg === '--expected-sha256') {
       parsed.expectedSha256 = nextValue(argv, index, arg);
       index += 1;
+    } else if (arg === '--product-commit') {
+      parsed.productCommit = nextValue(argv, index, arg);
+      assert(/^[0-9a-f]{40}$/u.test(parsed.productCommit), '--product-commit must be a full SHA');
+      index += 1;
+    } else if (arg === '--android-source-baseline') {
+      parsed.androidSourceBaseline = nextValue(argv, index, arg);
+      index += 1;
     } else if (arg === '--out-dir') {
       parsed.outDir = resolve(nextValue(argv, index, arg));
       index += 1;
@@ -756,6 +845,9 @@ function parseArgs(argv) {
       '--expected-sha256 must be 64 lowercase hexadecimal characters',
     );
   }
+  assert(!parsed.androidSourceBaseline ||
+    (parsed.phase === 'begin' && parsed.productCommit && process.env.AEGIS_IDENTITY_TARGET === 'android'),
+  '--android-source-baseline is only available for an Android build input');
   assert(
     Boolean(parsed.parentManifest) === Boolean(parsed.parentManifestSha256),
     '--parent-manifest and --parent-manifest-sha256 must be provided together',
@@ -814,7 +906,7 @@ function beginBuild(args) {
     new Set(expectedArtifacts).size === expectedArtifacts.length,
     'duplicate expected artifact path',
   );
-  const snapshot = collectBuildGraphSnapshot(args.outDir);
+  const snapshot = collectBuildGraphSnapshot(args.outDir, undefined, args.productCommit, args.androidSourceBaseline);
   const qualification = qualificationFor(snapshot, args.allowDirty);
   const startedAtEpochMs = Date.now();
   const buildLogBefore = buildLogEvidence(args.outDir);
@@ -835,6 +927,7 @@ function beginBuild(args) {
       binding: {
         inputSha256: snapshot.inputSha256,
         graphSha256: snapshot.graphSha256,
+        ...(args.androidSourceBaseline ? {sourceVerification: 'baseline-comparison'} : {}),
         artifactAbsentAtBegin: true,
         buildLogBefore,
         lockPath,
@@ -877,7 +970,8 @@ function finalizeBuild(args) {
     safeRelativePath(args.outDir, args.lock) === begin.document.binding.lockPath,
     'build lock does not match begin phase',
   );
-  const current = collectBuildGraphSnapshot(args.outDir);
+  // Finalized Android identities always independently replay the committed patches.
+  const current = collectBuildGraphSnapshot(args.outDir, undefined, args.productCommit);
   assert(
     current.inputSha256 === begin.document.binding.inputSha256,
     'build inputs changed after begin; refusing to bind the artifact',
@@ -956,13 +1050,7 @@ function finalizeBuild(args) {
   };
 }
 
-function verifyBuild(args) {
-  assert(
-    args.manifest && args.outDir && args.artifacts.length > 0,
-    'verify requires --manifest, --out-dir and --artifact',
-  );
-  const loaded = readDocument(args.manifest, args.expectedSha256);
-  const manifest = loaded.document;
+function verifyFinalizedManifest(manifest) {
   assert(manifest.schemaVersion === 3, 'unsupported build manifest schema');
   assert(manifest.kind === 'aegis-build-identity', 'not a build identity');
   assert(manifest.phase === 'finalize', 'build identity is not finalized');
@@ -973,7 +1061,7 @@ function verifyBuild(args) {
       manifest.binding.artifactAbsentAtBegin === true &&
       manifest.binding.artifactAppearedAfterBegin === true &&
       manifest.binding.buildActivityObserved === true &&
-      manifest.binding.buildLogBefore !== null &&
+      Object.hasOwn(manifest.binding, 'buildLogBefore') &&
       manifest.binding.buildLogAfter !== null &&
       canonical(manifest.binding.buildLogBefore) !==
         canonical(manifest.binding.buildLogAfter) &&
@@ -984,7 +1072,9 @@ function verifyBuild(args) {
       manifest.binding.graphBeforeSha256 === manifest.binding.graphAfterSha256,
     'manifest does not contain a complete local two-phase construction record',
   );
-  const current = collectBuildGraphSnapshot(args.outDir);
+}
+
+function verifyManifestInputs(manifest, current) {
   assert(
     current.inputSha256 === manifest.binding.enumeratedInputAfterSha256,
     'current build inputs do not match the finalized manifest',
@@ -998,6 +1088,19 @@ function verifyBuild(args) {
     canonical({...current.build, ...current.graph}) === canonical(manifest.build),
     'build evidence mismatch',
   );
+}
+
+function verifyBuild(args) {
+  assert(
+    args.manifest && args.outDir && args.artifacts.length > 0,
+    'verify requires --manifest, --out-dir and --artifact',
+  );
+  const loaded = readDocument(args.manifest, args.expectedSha256);
+  const manifest = loaded.document;
+  verifyFinalizedManifest(manifest);
+  const current = collectBuildGraphSnapshot(args.outDir,
+    manifest.build.target === 'chrome_public_apk' ? manifest.build.host : undefined, args.productCommit);
+  verifyManifestInputs(manifest, current);
   const artifacts = args.artifacts.map((path) => artifactEvidence(args.outDir, path));
   ensureUniqueArtifacts(artifacts);
   assert(
@@ -1087,43 +1190,44 @@ function snapshotArtifacts(args) {
     args.output && args.outDir && args.artifacts.length > 0,
     'snapshot requires --output, --out-dir and --artifact',
   );
-  const snapshot = collectBuildGraphSnapshot(args.outDir);
-  qualificationFor(snapshot, args.allowDirty);
-  const artifactRoot = args.artifactRoot ?? args.outDir;
-  const artifacts = args.artifacts.map((path) => artifactEvidence(artifactRoot, path));
-  ensureUniqueArtifacts(artifacts);
-  let androidProducer = null;
-  if (snapshot.build.target === 'chrome_public_apk') {
-    const path = join(realpathSync(args.outDir), '.aegis-default-apk.json');
-    assert(existsSync(path) && lstatSync(path).isFile(),
-      'missing default Android build receipt; run build:android before packaging');
-    const receipt = JSON.parse(readFileSync(path, 'utf8'));
-    assert(receipt.schemaVersion === 2 && receipt.profile === 'default' &&
-      receipt.productSha === snapshot.source.root.sha &&
-      receipt.chromiumSha === snapshot.source.chromium.sha &&
-      receipt.v8Sha === snapshot.source.v8.checkout.sha &&
-      receipt.androidDependenciesSha256 === snapshot.source.androidDependenciesSha256 &&
-      receipt.androidBuildToolsSha256 === snapshot.source.androidBuildToolsSha256 &&
-      receipt.gnArgsSha256 === snapshot.graph.gnArgsSha256 &&
-      artifacts.every((artifact) => artifact.kind === 'file' && artifact.sha256 === receipt.apkSha256),
-    'default Android build receipt does not match the staged APK or its source');
-    androidProducer = receipt;
-  }
-  let parentBuild = null;
-  if (args.parentManifest) {
-    const parent = readDocument(args.parentManifest, args.parentManifestSha256);
+  const parent = args.parentManifest ? readDocument(args.parentManifest, args.parentManifestSha256) : null;
+  if (parent) {
     assert(
       parent.document.schemaVersion === 3 &&
         parent.document.kind === 'aegis-build-identity' &&
         parent.document.phase === 'finalize',
       'parent manifest is not a finalized schema v3 build identity',
     );
+  }
+  const snapshot = collectBuildGraphSnapshot(args.outDir,
+    parent?.document.build.target === 'chrome_public_apk' ? parent.document.build.host : undefined);
+  qualificationFor(snapshot, args.allowDirty);
+  const artifactRoot = args.artifactRoot ?? args.outDir;
+  const artifacts = args.artifacts.map((path) => artifactEvidence(artifactRoot, path));
+  ensureUniqueArtifacts(artifacts);
+  let parentBuild = null;
+  if (parent) {
+    if (snapshot.build.target === 'chrome_public_apk' || parent.document.build.target === 'chrome_public_apk') {
+      verifyFinalizedManifest(parent.document);
+      assert(snapshot.inputSha256 === parent.document.binding.enumeratedInputAfterSha256 &&
+        snapshot.graphSha256 === parent.document.binding.graphAfterSha256,
+      'source or generated inputs changed while staging the default APK');
+      verifyManifestInputs(parent.document, snapshot);
+      const original = parent.document.artifacts?.[0];
+      const liveApk = artifactEvidence(args.outDir, join(args.outDir, 'apks', 'ChromePublic.apk'));
+      assert(parent.document.artifacts?.length === 1 && original?.kind === 'file' &&
+        canonical(original) === canonical(liveApk) &&
+        artifacts.every((artifact) => artifact.kind === 'file' && artifact.sha256 === original.sha256),
+      'staged APK bytes do not match the successful default build');
+    }
     parentBuild = {
       path: parent.path,
       sha256: parent.fileSha256,
       manifestId: parent.document.manifestId,
       sourceArtifactSha256: parent.document.artifacts?.[0]?.sha256 ?? null,
-      transform: 'local-copy-plist-and-sign-post-processing',
+      transform: parent.document.build.target === 'chrome_public_apk'
+        ? 'local-apk-copy'
+        : 'local-copy-plist-and-sign-post-processing',
     };
   }
   const result = writeDocument(
@@ -1137,7 +1241,7 @@ function snapshotArtifacts(args) {
       releaseBoundary,
       qualification: 'diagnostic-only',
       source: snapshot.source,
-      build: {...snapshot.build, ...snapshot.graph, ...(androidProducer ? {androidProducer} : {})},
+      build: {...snapshot.build, ...snapshot.graph},
       artifactRoot: basename(realpathSync(artifactRoot)),
       parentBuild,
       artifacts,
@@ -1413,6 +1517,13 @@ function runSelfTest() {
 }
 
 function main() {
+  if (process.argv[2] === '--verify-android-drivers') {
+    const commit = process.argv[3] ?? '';
+    assert(process.argv.length === 4 && /^[0-9a-f]{40}$/u.test(commit),
+      'verify-android-drivers requires a full product commit SHA');
+    buildDriverEvidence('android', commit);
+    return;
+  }
   const args = parseArgs(process.argv.slice(2));
   if (args.selfTest) {
     const report = runSelfTest();
