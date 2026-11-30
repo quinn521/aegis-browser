@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from build_processes import processes, run_owned_process, signal_group, stop_process_tree
+from build_processes import drain_owned_workers, processes, run_owned_process, signal_group, stop_process_tree
 
 
 class BuildProcessesTest(unittest.TestCase):
@@ -26,6 +26,13 @@ class BuildProcessesTest(unittest.TestCase):
                         'subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]])')
             self.assertEqual(run_owned_process([sys.executable, '-c', launcher, worker, str(marker)]), 0)
             self.assertTrue(marker.is_file())
+
+    def test_termination_timeout_only_starts_when_workers_must_stop(self):
+        with (patch('build_processes.adopted_worker_state', side_effect=[({22}, 0), ({22}, 0), (set(), 0)]),
+              patch('build_processes.signal_worker') as send, patch('build_processes.time.sleep'),
+              patch('build_processes.time.monotonic', side_effect=[0, 120, 240])):
+            self.assertEqual(drain_owned_workers(-1, True, timeout=15, wait_for_exit=lambda: True), 0)
+            send.assert_not_called()
 
     @unittest.skipUnless(sys.platform == 'linux', 'detached worker adoption uses the Linux subreaper')
     def test_failed_launcher_drains_workers_in_a_nested_session(self):

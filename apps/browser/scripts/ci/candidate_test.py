@@ -829,7 +829,7 @@ class CandidateTests(unittest.TestCase):
             compile_apk = drift is not None
             with self.subTest(host=host_arch, log=log, drift=drift), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
-                source, browser, evidence = root / 'source', root / 'browser', root / 'evidence'
+                source, browser, evidence = root / 'src', root / 'browser', root / 'evidence'
                 gn = source / 'buildtools/linux64/gn'
                 ninja = source / 'third_party/ninja/ninja'
                 output = source / 'out/AegisAndroidCandidate'
@@ -837,7 +837,7 @@ class CandidateTests(unittest.TestCase):
                 ninja.parent.mkdir(parents=True)
                 (source / 'BUILD.gn').touch()
                 (source / 'v8').mkdir()
-                (root / '.gclient').touch()
+                (root / '.gclient').write_text('solutions = [{"name": "src"}]\ntarget_os = ["android"]\n')
                 (root / '.aegis-android-sync-architecture').write_text('x86_64\n')
                 if drift == 'stale':
                     (output / 'apks').mkdir(parents=True)

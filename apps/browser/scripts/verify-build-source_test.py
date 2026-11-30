@@ -184,6 +184,13 @@ class SourceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, diagnostic):
                     check.verify_source(self.src, self.browser, platform='android')
 
+    def test_sibling_checkout_cannot_inherit_android_sync_record(self):
+        self.prepare_android()
+        sibling = self.src.with_name('src-old')
+        self.src.rename(sibling)
+        with self.assertRaisesRegex(ValueError, 'configured src solution'):
+            check.verify_source(sibling, self.browser, platform='android')
+
     def test_android_requires_a_sync_architecture_record(self):
         self.prepare_android()
         (self.src.parent / '.aegis-android-sync-architecture').unlink()

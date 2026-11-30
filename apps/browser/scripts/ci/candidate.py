@@ -210,6 +210,9 @@ def local_gclient_value(node, constants=None):
 
 
 def android_sync_architecture(src):
+    src = src.resolve(strict=True)
+    if src.name != 'src':
+        raise ValueError(f'Android sync record belongs to the configured src solution, not {src}')
     marker = src.parent / '.aegis-android-sync-architecture'
     if marker.is_symlink():
         raise ValueError(f'Android sync architecture marker must be a regular file: {marker}')
@@ -224,6 +227,7 @@ def android_sync_architecture(src):
     if architecture != 'x64':
         raise ValueError(f'Android builds require an x64 gclient sync record: {marker}. '
                          'Repeat the documented x64 sync, including under QEMU on an ARM64 runner.')
+    android_gclient_profile(src, architecture, verify_sync=True)
     return architecture
 
 

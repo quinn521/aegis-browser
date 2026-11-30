@@ -164,7 +164,6 @@ def drain_owned_workers(session, adopts_orphans, timeout=15, *, launcher=None, w
     if session == os.getsid(0):
         raise ValueError('不能停止本进程所在的会话')
     send = signal_worker if adopts_orphans else signal_group
-    grace_deadline = time.monotonic() + timeout
     kill_deadline = None
     stopped = set()
     failure = 0
@@ -175,7 +174,7 @@ def drain_owned_workers(session, adopts_orphans, timeout=15, *, launcher=None, w
             return (128 - failure if failure < 0 else failure) or int(bool(stopped))
         now = time.monotonic()
         if kill_deadline is None:
-            if not failure and wait_for_exit and wait_for_exit() and now < grace_deadline:
+            if not failure and wait_for_exit and wait_for_exit():
                 time.sleep(0.05)
                 continue
             kill_deadline = now + timeout
