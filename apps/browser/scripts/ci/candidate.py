@@ -437,6 +437,33 @@ def gclient_platform_literals(statements, selected_fields):
     return {statement for statement, name in literals.items() if name not in other_uses}
 
 
+def readonly_gclient_maps(statements):
+    """Allow a literal dictionary referenced directly by one solution and nowhere else."""
+    declarations = {}
+    references = {}
+    uses = {}
+    for statement in statements:
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Name):
+                uses[node.id] = uses.get(node.id, 0) + 1
+        if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
+            continue
+        target = statement.targets[0]
+        if not isinstance(target, ast.Name):
+            continue
+        if isinstance(statement.value, ast.Dict):
+            declarations[statement] = target.id
+        elif target.id == 'solutions' and isinstance(statement.value, (ast.List, ast.Tuple)):
+            for solution in statement.value.elts:
+                if isinstance(solution, ast.Dict):
+                    for key, value in zip(solution.keys, solution.values):
+                        if (isinstance(key, ast.Constant) and key.value in ('custom_vars', 'custom_deps')
+                                and isinstance(value, ast.Name)):
+                            references[value.id] = references.get(value.id, 0) + 1
+    return {statement for statement, name in declarations.items()
+            if references.get(name) == 1 and uses[name] == 2}
+
+
 def gclient_checkout_android(value, gclient):
     if value is True or value == 'True':
         return True
@@ -523,6 +550,7 @@ def read_gclient_configuration(gclient, selection_only=False):
     if gclient.is_file():
         statements = ast.parse(gclient.read_bytes(), filename=str(gclient)).body
         platform_literals = gclient_platform_literals(statements, selected_fields)
+        readonly_maps = readonly_gclient_maps(statements)
         for statement in statements:
             # The literal reader does not track shared mutable Python objects.
             if isinstance(statement, (ast.Assign, ast.AugAssign)) and any(
@@ -541,7 +569,7 @@ def read_gclient_configuration(gclient, selection_only=False):
                     for target in statement.targets:
                         if isinstance(value, ast.Constant):
                             constants[target.id] = value.value
-                        elif isinstance(value, ast.Dict):
+                        elif statement in readonly_maps:
                             try:
                                 constants[target.id] = ast.literal_eval(value)
                             except (ValueError, TypeError):
@@ -610,7 +638,7 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
     variables.update({f'checkout_{name}': name in architectures
                       for name in ('arm', 'arm64', 'x86', 'x64', 'mips', 'mips64', 'ppc', 'riscv64', 's390', 'loong64')})
     variables.update(host_os='linux', host_cpu=host_cpu, non_git_source=True)
-    disabled_desktop_deps = set()
+    excluded_deps = set()
     solutions = configuration.get('solutions', [])
     src_solutions = [solution for solution in solutions if solution.get('name') == 'src']
     for solution in solutions:
@@ -631,9 +659,9 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
         if verify_sync and set(custom_deps or {}).difference(ANDROID_OPTIONAL_DEPS):
             raise ValueError(f'Android sync does not support unapproved custom_deps exclusions in {gclient}')
         variables.update(custom_vars or {})
-        disabled_desktop_deps = {
+        excluded_deps = {
             path.removeprefix('src/') for path, value in (custom_deps or {}).items()
-            if value is None and path in {'src/third_party/wayland-protocols/gtk', 'src/third_party/wayland-protocols/kde'}
+            if value is None and path in ANDROID_OPTIONAL_DEPS
         }
     variables['checkout_android'] = gclient_checkout_android(variables['checkout_android'], gclient)
     if require_android and not variables['checkout_android']:
@@ -655,7 +683,7 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
             raise ValueError(f'Android sync requires host_cpu=x64, host_os=linux and non_git_source=true in {gclient}')
         if not all(variables[key] is True or variables[key] == 'True' for key in ('checkout_linux', 'checkout_x64')):
             raise ValueError(f'Android sync requires checkout_linux and checkout_x64 host dependencies in {gclient}')
-    return variables, disabled_desktop_deps
+    return variables, excluded_deps
 
 
 def verify_generated_android_gn_args(checkout, declarations, variables, evaluate):
@@ -830,7 +858,7 @@ def digest_android_git_checkouts(src, excludes, sync_architecture):
     offline = dict(os.environ, GIT_NO_LAZY_FETCH='1')
     populated = {}
     generated_gn_digest = None
-    profile, disabled_desktop_deps = android_gclient_profile(src, sync_architecture, verify_sync=True)
+    profile, excluded_deps = android_gclient_profile(src, sync_architecture, verify_sync=True)
 
     def verify_checkout(checkout, inherited, *, synced, excluded=None):
         nonlocal generated_gn_digest
@@ -846,7 +874,7 @@ def digest_android_git_checkouts(src, excludes, sync_architecture):
             optional, recursedeps, variables = set(), set(), inherited
         if checkout == src:
             # enable-android-gclient.sh intentionally omits these desktop-only checkouts.
-            optional.update(disabled_desktop_deps)
+            optional.update(excluded_deps & {'third_party/wayland-protocols/gtk', 'third_party/wayland-protocols/kde'})
         gitlinks = []
         for row in git_records(checkout, 'ls-tree', '-rz', 'HEAD', env=offline):
             if row.startswith(b'160000 '):
@@ -920,7 +948,7 @@ def digest_android_git_checkouts(src, excludes, sync_architecture):
     verify_checkout(src, {}, synced=True, excluded='v8')
     verify_checkout(src / 'v8', {}, synced=False)
     state = {'checkouts': populated, 'profile': profile, 'syncHostCpu': sync_architecture,
-             'gclientGnArgsSha256': generated_gn_digest, 'disabledDesktopDeps': sorted(disabled_desktop_deps)}
+             'gclientGnArgsSha256': generated_gn_digest, 'excludedDeps': sorted(excluded_deps)}
     return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
 
 

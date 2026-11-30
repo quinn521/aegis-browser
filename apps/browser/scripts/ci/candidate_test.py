@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import os
 import re
 from pathlib import Path
 import subprocess
@@ -18,6 +19,12 @@ spec.loader.exec_module(ci)
 
 
 class CandidateTests(unittest.TestCase):
+    def setUp(self):
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("CHROMIUM_ROOT", None)
+
     def test_profile_stdout_is_separate_from_runner_diagnostics(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -604,6 +611,12 @@ class CandidateTests(unittest.TestCase):
                 else:
                     self.assertRegex(ci.android_dependency_digest(source, ci.BROWSER), r'^[0-9a-f]{64}$')
             (source / gperf / 'cipd').mkdir(parents=True)
+            original_config = gclient.read_text()
+            digest = ci.android_dependency_digest(source, ci.BROWSER)
+            orderfile = 'src/chrome/android/orderfiles/arm64:chromium/chrome/android/orderfiles/arm64'
+            gclient.write_text(original_config + f"\nsolutions[0]['custom_deps'][{orderfile!r}] = None\n")
+            self.assertNotEqual(ci.android_dependency_digest(source, ci.BROWSER), digest)
+            gclient.write_text(original_config)
             self.assertRegex(ci.android_dependency_digest(source, ci.BROWSER), r'^[0-9a-f]{64}$')
             gn_file.write_bytes(expected_gn.replace(b'"NDK"', b'"stale-NDK"'))
             with self.assertRaisesRegex(ValueError, 'Generated Android gclient GN configuration differs'):
@@ -887,7 +900,8 @@ class CandidateTests(unittest.TestCase):
             for selection_only in (False, True):
                 profile, _ = ci.android_gclient_profile(root / 'src', 'x64', require_android=False, selection_only=selection_only)
                 self.assertFalse(profile['checkout_android'])
-            for change in ('settings.update({"checkout_android": True})', 'settings["checkout_android"] = True'):
+            for change in ('settings.update({"checkout_android": True})', 'settings["checkout_android"] = True',
+                           'previous = settings.pop("checkout_android")', 'alias = settings\nalias.clear()'):
                 config.write_text(literal + change)
                 with self.assertRaises(ValueError):
                     ci.read_gclient_configuration(config, selection_only=True)

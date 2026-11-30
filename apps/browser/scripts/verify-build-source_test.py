@@ -1,6 +1,7 @@
 """真实小型 Git 仓库验证源码门禁，不启动 Chromium 编译。"""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess  # nosec B404 - 使用参数数组且不启用 shell。
@@ -15,6 +16,10 @@ spec.loader.exec_module(check)
 
 class SourceTests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("CHROMIUM_ROOT", None)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
