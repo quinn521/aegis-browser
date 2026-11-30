@@ -18,7 +18,9 @@ def check(output):
         try:
             android = upstream.select_candidate("Android", payloads["AndroidDash"],
                                                 payloads["AndroidHistory"], posts)
-            tag = upstream.verified_tag(android["version"], android["commit"], {})
+            cache = {}
+            tag = upstream.verified_tag(android["version"], android["commit"], cache)
+            payloads["AndroidTag"] = cache[android["version"]][0]
             report["sources"]["AndroidTag"] = tag
             report["candidates"]["Android"] = {**android, "tagUrl": tag["url"]}
         except Exception as error:

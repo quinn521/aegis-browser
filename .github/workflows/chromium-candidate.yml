@@ -111,7 +111,9 @@ jobs:
           import os
           from pathlib import Path
           path = Path(os.environ['CANDIDATE_EVIDENCE_DIR'])
-          if path.parent.is_symlink():
+          root = Path(os.environ['GITHUB_WORKSPACE']).resolve() / 'ci-evidence'
+          if (path.parent != Path('ci-evidence') or path.resolve() != root / path.name
+                  or path.parent.is_symlink() or path.parent.is_junction() or path.is_symlink() or path.is_junction()):
               raise SystemExit('candidate evidence parent must be a real directory')
           path.mkdir(parents=True)
           "
@@ -148,9 +150,11 @@ jobs:
           import shutil
           from pathlib import Path
           path = Path(os.environ['CANDIDATE_EVIDENCE_DIR'])
-          if path.parent != Path('ci-evidence') or path.parent.is_symlink() or path.is_symlink():
+          root = Path(os.environ['GITHUB_WORKSPACE']).resolve() / 'ci-evidence'
+          if (path.parent != Path('ci-evidence') or path.resolve() != root / path.name
+                  or path.parent.is_symlink() or path.parent.is_junction() or path.is_symlink() or path.is_junction()):
               raise SystemExit('candidate evidence path changed before retirement')
-          if any(entry.name.startswith('.') or entry.is_symlink() for entry in path.rglob('*')):
+          if any(entry.name.startswith('.') or entry.is_symlink() or entry.is_junction() for entry in path.rglob('*')):
               print('Excluded diagnostics remain in the local candidate evidence directory.')
           else:
               shutil.rmtree(path)

@@ -191,8 +191,10 @@ fi
 if [[ "$android_checkout" == 0 ]]; then
   echo "$CHROMIUM_ROOT" > "$MARKER"
 fi
-# shellcheck disable=SC1091
-source "$ROOT_DIR/scripts/fix-vpython-network.sh"
+if [[ "$android_checkout" == 0 ]]; then
+  # shellcheck disable=SC1091
+  source "$ROOT_DIR/scripts/fix-vpython-network.sh"
+fi
 
 write_gclient_config() {
   cat > "$CHROMIUM_ROOT/.gclient" <<EOF
