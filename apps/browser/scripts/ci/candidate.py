@@ -394,8 +394,11 @@ def gclient_platform_literals(statements, selected_fields):
                     isinstance(item, ast.Constant) and isinstance(item.value, str) for item in value.elts):
                 literals[statement] = name
                 continue
-            if name in selected_fields and name in ('target_os', 'target_cpu') and isinstance(value, ast.Name):
-                continue
+            if name in selected_fields and name in ('target_os', 'target_cpu'):
+                # Names in literal list/tuple concatenations cannot escape or mutate here.
+                allowed = (ast.Name, ast.Load, ast.BinOp, ast.Add, ast.List, ast.Tuple, ast.Constant)
+                if all(isinstance(node, allowed) for node in ast.walk(value)):
+                    continue
         # Includes augmented assignments, indexed writes, calls and escaped aliases.
         other_uses.update(node.id for node in ast.walk(statement) if isinstance(node, ast.Name))
     return {statement for statement, name in literals.items() if name not in other_uses}
@@ -407,6 +410,26 @@ def gclient_checkout_android(value, gclient):
     if value is False or value == 'False':
         return False
     raise ValueError(f'Unsupported checkout_android value in {gclient}')
+
+
+def verify_android_tool_versions(src, overrides):
+    versions = {name: value for name, value in overrides.items()
+                if isinstance(name, str) and name.endswith(('_version', '_revision'))}
+    if not versions:
+        return
+    pin = read_committed_android_pin(BROWSER, 'HEAD')['commit']
+    try:
+        declarations = ast.parse(git(src, 'show', f'{pin}:DEPS', env=dict(os.environ, GIT_NO_LAZY_FETCH='1')))
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise ValueError(f'Cannot verify Android tool overrides against pinned DEPS; omit {sorted(versions)}') from error
+    defaults = {}
+    for statement in declarations.body:
+        if (isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Dict)
+                and any(isinstance(target, ast.Name) and target.id == 'vars' for target in statement.targets)):
+            defaults = {ast.literal_eval(key): value for key, value in zip(statement.value.keys, statement.value.values)}
+    for name, value in versions.items():
+        if name not in defaults or local_gclient_value(defaults[name]) != value:
+            raise ValueError(f'Android tool override differs from pinned DEPS: {name}')
 
 
 def android_gclient_profile(src, sync_architecture, *, require_android=True, verify_sync=False, selection_only=False,
@@ -524,6 +547,7 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
     if verify_sync and variables['checkout_android']:
         if len(src_solutions) != 1 or len(configuration['solutions']) != 1:
             raise ValueError(f'Android sync requires exactly one src solution as the only checkout in {gclient}')
+        verify_android_tool_versions(src, src_solutions[0].get('custom_vars') or {})
         if src_solutions[0].get('deps_file', 'DEPS') != 'DEPS':
             raise ValueError(f'Android sync requires the default Chromium DEPS file in {gclient}')
         if (variables['host_cpu'] != 'x64' or variables['host_os'] != 'linux'

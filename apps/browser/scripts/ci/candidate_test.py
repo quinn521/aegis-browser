@@ -616,7 +616,8 @@ class CandidateTests(unittest.TestCase):
                            'custom_deps': exclusions}]
             gclient.write_text(f"target_os = ['android']\nsolutions = {overridden!r}\n")
             gn_file.write_bytes(expected_gn.replace(b'"NDK"', b'"wrong-NDK"'))
-            with self.assertRaisesRegex(ValueError, 'Local override of committed Android gclient GN argument: android_ndk_version'):
+            with (patch.object(ci, 'read_committed_android_pin', return_value={'commit': ci.git(source, 'rev-parse', 'HEAD')}),
+                  self.assertRaisesRegex(ValueError, 'Android tool override differs from pinned DEPS: android_ndk_version')):
                 ci.android_dependency_digest(source, ci.BROWSER)
             gclient.write_bytes(original_gclient)
             gn_file.write_bytes(expected_gn)
@@ -838,6 +839,34 @@ class CandidateTests(unittest.TestCase):
                         root / 'src', 'x64', require_android=False, verify_sync=True)
                     self.assertEqual(profile['checkout_android'], target == 'android')
                     self.assertEqual(excluded, set())
+
+    def test_named_platform_concatenations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / '.gclient'
+            for expression in ('platforms + ["ios"]', '["ios"] + platforms', '["ios"] + (platforms + [])'):
+                config.write_text(f'platforms = ["mac"]\ntarget_os = {expression}\n')
+                profile, _ = ci.android_gclient_profile(root / 'src', 'x64', require_android=False, selection_only=True)
+                self.assertTrue(profile['checkout_mac'] and profile['checkout_ios'])
+                self.assertFalse(profile['checkout_android'])
+
+    def test_tool_version_overrides_use_committed_deps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            src = Path(directory) / 'src'
+            src.mkdir()
+            ci.git(src, 'init', '-q')
+            deps = src / 'DEPS'
+            deps.write_text('vars = {"aapt2_version": "pinned", "jdk_version": Str("pinned-jdk")}')
+            ci.git(src, 'add', 'DEPS')
+            ci.git(src, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
+                   'commit', '--no-gpg-sign', '-qm', 'pin')
+            pin = ci.git(src, 'rev-parse', 'HEAD')
+            deps.write_text('vars = {"aapt2_version": "other", "jdk_version": Str("other")}')
+            with patch.object(ci, 'read_committed_android_pin', return_value={'commit': pin}):
+                ci.verify_android_tool_versions(src, {'aapt2_version': 'pinned', 'jdk_version': 'pinned-jdk'})
+                for name in ('aapt2_version', 'jdk_version'):
+                    with self.assertRaisesRegex(ValueError, name):
+                        ci.verify_android_tool_versions(src, {name: 'other'})
 
     def test_named_platform_literals_and_unresolved_mutations(self):
         with tempfile.TemporaryDirectory() as directory:
