@@ -231,7 +231,9 @@ git_retry() {
 }
 
 bootstrap_src_shallow() {
-  write_gclient_config
+  if [[ ! -f "$CHROMIUM_ROOT/.gclient" ]]; then
+    write_gclient_config
+  fi
   rm -rf "$CHROMIUM_ROOT/src"
   mkdir -p "$CHROMIUM_ROOT/src"
   cd "$CHROMIUM_ROOT/src"

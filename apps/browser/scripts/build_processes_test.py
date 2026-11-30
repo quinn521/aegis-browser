@@ -17,6 +17,16 @@ class BuildProcessesTest(unittest.TestCase):
     def test_failed_launcher_drains_workers_in_its_session(self):
         self.check_failed_launcher_drains_workers('setpgrp')
 
+    def test_successful_launcher_allows_session_worker_to_finish(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / 'complete'
+            worker = ('import time, sys; from pathlib import Path; time.sleep(0.3); '
+                      'Path(sys.argv[1]).touch()')
+            launcher = ('import subprocess, sys; '
+                        'subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]])')
+            self.assertEqual(run_owned_process([sys.executable, '-c', launcher, worker, str(marker)]), 0)
+            self.assertTrue(marker.is_file())
+
     @unittest.skipUnless(sys.platform == 'linux', 'detached worker adoption uses the Linux subreaper')
     def test_failed_launcher_drains_workers_in_a_nested_session(self):
         self.check_failed_launcher_drains_workers('setsid')
@@ -113,7 +123,7 @@ time.sleep(30)
                 self.assertTrue((root / 'nested-worker-stopped').exists())
 
     def test_signal_during_final_worker_drain_overrides_success(self):
-        def cancel_during_drain(*_):
+        def cancel_during_drain(*_, **_kwargs):
             signal.raise_signal(signal.SIGTERM)
             return 0
 

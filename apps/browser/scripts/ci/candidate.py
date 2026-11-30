@@ -385,6 +385,14 @@ def gclient_platform_literals(statements, selected_fields):
     return {statement for statement, name in literals.items() if name not in other_uses}
 
 
+def gclient_checkout_android(value, gclient):
+    if value is True or value == 'True':
+        return True
+    if value is False or value == 'False':
+        return False
+    raise ValueError(f'Unsupported checkout_android value in {gclient}')
+
+
 def android_gclient_profile(src, sync_architecture, *, require_android=True, verify_sync=False, selection_only=False):
     """Resolve the gclient checkout selection independently of the GN compiler host."""
     configuration = {}
@@ -469,26 +477,27 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
                       for name in ('arm', 'arm64', 'x86', 'x64', 'mips', 'mips64', 'ppc', 'riscv64', 's390', 'loong64')})
     variables.update(host_os='linux', host_cpu=host_cpu, non_git_source=True)
     disabled_desktop_deps = set()
-    src_solutions = [solution for solution in configuration.get('solutions', []) if solution.get('name') == 'src']
+    solutions = configuration.get('solutions', [])
+    src_solutions = [solution for solution in solutions if solution.get('name') == 'src']
+    for solution in solutions:
+        overrides = solution.get('custom_vars')
+        if overrides is not None and not isinstance(overrides, dict):
+            raise ValueError(f'Expected a map or null for gclient custom_vars: {gclient}')
+        selection = (overrides or {}).get('checkout_android', variables['checkout_android'])
+        if gclient_checkout_android(selection, gclient) and (len(solutions) != 1 or not src_solutions):
+            raise ValueError(f'Android sync requires exactly one src solution as the only checkout in {gclient}')
     if src_solutions:
         solution = src_solutions[0]
         custom_vars = solution.get('custom_vars')
         custom_deps = solution.get('custom_deps')
-        for field, overrides in (('custom_vars', custom_vars), ('custom_deps', custom_deps)):
-            if overrides is not None and not isinstance(overrides, dict):
-                raise ValueError(f'Expected a map or null for gclient {field}: {gclient}')
+        if custom_deps is not None and not isinstance(custom_deps, dict):
+            raise ValueError(f'Expected a map or null for gclient custom_deps: {gclient}')
         variables.update(custom_vars or {})
         disabled_desktop_deps = {
             path.removeprefix('src/') for path, value in (custom_deps or {}).items()
             if value is None and path in {'src/third_party/wayland-protocols/gtk', 'src/third_party/wayland-protocols/kde'}
         }
-    android_selection = variables['checkout_android']
-    if android_selection is True or android_selection == 'True':
-        variables['checkout_android'] = True
-    elif android_selection is False or android_selection == 'False':
-        variables['checkout_android'] = False
-    else:
-        raise ValueError(f'Unsupported checkout_android value in {gclient}')
+    variables['checkout_android'] = gclient_checkout_android(variables['checkout_android'], gclient)
     if require_android and not variables['checkout_android']:
         raise ValueError(f'Android dependencies require checkout_android in {gclient}')
     if verify_sync and variables['checkout_android']:

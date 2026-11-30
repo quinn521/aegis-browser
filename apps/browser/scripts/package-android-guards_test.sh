@@ -761,7 +761,8 @@ ensure_depot_tools_on_path() { export PATH="$ROOT_DIR/bin:$PATH"; }
 configure_git_for_chromium_fetch() { :; }
 EOF
   cat > "$script_root/scripts/fix-vpython-network.sh" <<'EOF'
-test ! -e "$CHROMIUM_ROOT/.aegis-android-sync-architecture"
+# Both the read-only host probe and the mutating sync use this setup.
+# The gclient fixture below checks marker invalidation at the actual sync.
 test -d "$CHROMIUM_ROOT/.aegis-ci-lock"
 if [[ -n "${TEST_COLD_PROBE:-}" && -e "$TEST_COLD_PROBE/cached" ]]; then
   touch "$TEST_COLD_PROBE/repaired"
@@ -881,6 +882,13 @@ EOF
     env CHROMIUM_ROOT="$sync_checkout" bash "$script_root/scripts/fetch-chromium.sh" --android-sync
   [[ "$(cat "$marker")" == x86_64 && ! -e "$sync_checkout/src" && ! -e "$lock" ]] || \
     fail "拒绝额外 checkout 后更改了同步状态"
+  printf "solutions = [{'name': 'src'}, {'name': 'other', 'custom_vars': {'checkout_android': True}}]\n" > "$sync_checkout/.gclient"
+  cp "$sync_checkout/.gclient" "$script_root/mixed-gclient"
+  expect_failure "额外 solution 的 Android 选择进入桌面引导" "exactly one src solution as the only checkout" \
+    env CHROMIUM_ROOT="$sync_checkout" bash "$script_root/scripts/fetch-chromium.sh"
+  cmp "$sync_checkout/.gclient" "$script_root/mixed-gclient"
+  [[ "$(cat "$marker")" == x86_64 && ! -e "$sync_checkout/src" && ! -e "$lock" ]] || \
+    fail "拒绝混合 checkout 后更改了同步状态"
   printf "solutions = [{'name': 'src', 'custom_vars': {'host_cpu': 'arm64'}}]\ntarget_os = ['android']\n" > "$sync_checkout/.gclient"
   expect_failure "允许本地覆盖使 Android 工具包被跳过" "Android sync requires host_cpu=x64" \
     env CHROMIUM_ROOT="$sync_checkout" bash "$script_root/scripts/fetch-chromium.sh" --android-sync

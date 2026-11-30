@@ -160,11 +160,12 @@ def signal_worker(pid, sig):
         pass
 
 
-def drain_owned_workers(session, adopts_orphans, timeout=15, *, launcher=None):
+def drain_owned_workers(session, adopts_orphans, timeout=15, *, launcher=None, wait_for_exit=None):
     if session == os.getsid(0):
         raise ValueError('不能停止本进程所在的会话')
     send = signal_worker if adopts_orphans else signal_group
-    deadline = time.monotonic() + timeout
+    grace_deadline = time.monotonic() + timeout
+    kill_deadline = None
     stopped = set()
     failure = 0
     while True:
@@ -172,7 +173,13 @@ def drain_owned_workers(session, adopts_orphans, timeout=15, *, launcher=None):
         failure = failure or status
         if not live:
             return (128 - failure if failure < 0 else failure) or int(bool(stopped))
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        if kill_deadline is None:
+            if not failure and wait_for_exit and wait_for_exit() and now < grace_deadline:
+                time.sleep(0.05)
+                continue
+            kill_deadline = now + timeout
+        if now >= kill_deadline:
             for worker in live:
                 send(worker, signal.SIGKILL)
         else:
@@ -216,7 +223,8 @@ def run_owned_process(argv):
                     code = process.wait(timeout=0.1)
                 except subprocess.TimeoutExpired:
                     continue
-                worker_status = drain_owned_workers(process.pid, adopts_orphans)
+                worker_status = drain_owned_workers(process.pid, adopts_orphans,
+                                                    wait_for_exit=lambda: code == 0 and not interrupted)
                 result = (code if code >= 0 else 128 - code) or worker_status
                 break
             else:
