@@ -191,6 +191,17 @@ class SourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'configured src solution'):
             check.verify_source(sibling, self.browser, platform='android')
 
+    def test_replaced_canonical_checkout_cannot_inherit_bound_record(self):
+        self.prepare_android()
+        from ci.candidate import android_mount_binding
+        marker = self.src.parent / '.aegis-android-sync-architecture'
+        marker.with_suffix('.checkout').write_text(android_mount_binding(self.src, marker))
+        old = self.src.with_name('old')
+        self.src.rename(old)
+        self.src.mkdir()
+        with self.assertRaisesRegex(ValueError, 'different checkout'):
+            check.android_sync_architecture(self.src)
+
     def test_android_requires_a_sync_architecture_record(self):
         self.prepare_android()
         (self.src.parent / '.aegis-android-sync-architecture').unlink()

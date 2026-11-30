@@ -26,30 +26,15 @@ if [[ "$android_patch" == 1 ]]; then
     exit 1
   fi
   SRC="$(cd "$SRC" && pwd -P)"
-  android_pin="$(python3 -B - "$ROOT_DIR/ci-pins/android.json" <<'PYTHON'
-import json
-from pathlib import PurePosixPath
-import sys
-
-with open(sys.argv[1], encoding="utf-8") as file:
-    pin = json.load(file)
-patch_directory = PurePosixPath(pin["patchDirectory"])
-if patch_directory.parts != ("patches-android",):
+  product_commit="$(git -C "$ROOT_DIR" rev-parse --verify HEAD)"
+  android_pin="$(git -C "$ROOT_DIR" show "${product_commit}:./ci-pins/android.json" |
+    python3 -c 'import json, sys
+pin = json.load(sys.stdin)
+if pin["patchDirectory"] != "patches-android":
     sys.exit("Android pin must select patches-android.")
-print(pin["commit"])
-PYTHON
-)"
+print(pin["commit"])')"
   BASE_FILE="$ROOT_DIR/ci-pins/android.json"
-  PATCH_DIR="$ROOT_DIR/patches-android"
-  SERIES="$PATCH_DIR/series"
-  V8_PATCH_DIR="$PATCH_DIR/v8"
-  V8_SERIES="$V8_PATCH_DIR/series"
-  for manifest in "$SERIES" "$V8_SERIES"; do
-    if [[ ! -s "$manifest" ]] || ! grep -vqE '^[[:space:]]*(#|$)' "$manifest"; then
-      echo "Android patching requires populated Chromium and V8 series: $manifest" >&2
-      exit 1
-    fi
-  done
+  android_snapshot=""
   # Use the same checkout lock as sync, APK compilation and publication.
   source_lock="${SRC%/*}/.aegis-ci-lock"
   cancel_status=0
@@ -57,7 +42,7 @@ PYTHON
   trap 'cancel_status=130' INT
   trap 'cancel_status=143' TERM
   if (trap '' HUP INT TERM; mkdir "$source_lock"); then
-    trap 'rmdir "$source_lock"' EXIT
+    trap 'if [[ -n "$android_snapshot" ]]; then rm -rf -- "$android_snapshot"; fi; rmdir "$source_lock"' EXIT
   else
     if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
     echo "Another Chromium build or sync holds $source_lock." >&2
@@ -67,6 +52,19 @@ PYTHON
   trap 'exit 130' INT
   trap 'exit 143' TERM
   if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+  android_snapshot="$(mktemp -d "${TMPDIR:-/tmp}/aegis-android-patch-inputs.XXXXXX")"
+  android_snapshot="$(cd "$android_snapshot" && pwd -P)"
+  git -C "$REPO_ROOT" archive --format=tar "${product_commit}:apps/browser/patches-android" | tar -xf - -C "$android_snapshot"
+  PATCH_DIR="$android_snapshot"
+  SERIES="$PATCH_DIR/series"
+  V8_PATCH_DIR="$PATCH_DIR/v8"
+  V8_SERIES="$V8_PATCH_DIR/series"
+  for manifest in "$SERIES" "$V8_SERIES"; do
+    if [[ -L "$V8_PATCH_DIR" || -L "$manifest" || ! -s "$manifest" ]] || ! grep -vqE '^[[:space:]]*(#|$)' "$manifest"; then
+      echo "Android patching requires populated Chromium and V8 series: $manifest" >&2
+      exit 1
+    fi
+  done
   if [[ "$(git -C "$SRC" rev-parse --show-toplevel 2>/dev/null)" != "$SRC" ]]; then
     echo "Android patching requires a real, independent Chromium checkout at $SRC." >&2
     exit 1
@@ -128,7 +126,7 @@ while IFS= read -r line; do
     exit 1
   fi
   patch_file="$PATCH_DIR/$line"
-  if [[ ! -f "$patch_file" ]]; then
+  if [[ ! -f "$patch_file" || ( "$android_patch" == 1 && -L "$patch_file" ) ]]; then
     echo "Missing patch: $patch_file"
     exit 1
   fi
@@ -145,7 +143,7 @@ if [[ -s "$V8_SERIES" ]] &&
       exit 1
     fi
     patch_file="$V8_PATCH_DIR/$line"
-    if [[ ! -f "$patch_file" ]]; then
+    if [[ ! -f "$patch_file" || ( "$android_patch" == 1 && -L "$patch_file" ) ]]; then
       echo "Missing V8 patch: $patch_file" >&2
       exit 1
     fi

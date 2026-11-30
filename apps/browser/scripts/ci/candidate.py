@@ -234,13 +234,16 @@ def android_sync_architecture(src):
                          'Otherwise repeat the documented Android sync.')
     if not marker.is_file():
         raise ValueError(f'Android sync architecture marker must be a regular file: {marker}')
-    if src.name != 'src':
+    binding = marker.with_suffix('.checkout')
+    if binding.is_symlink() or binding.exists():
+        if (binding.is_symlink() or not binding.is_file()
+                or binding.read_text(encoding='ascii').strip() != android_mount_binding(src, marker)):
+            raise ValueError(f'Android sync record belongs to a different checkout than {src}')
+    elif src.name != 'src':
+        # Old sync markers did not bind a directory identity.
         original = root / 'src'
         if not (original.is_dir() and not original.is_symlink() and original.samefile(src)):
-            binding = marker.with_suffix('.checkout')
-            if (binding.is_symlink() or not binding.is_file()
-                    or binding.read_text(encoding='ascii').strip() != android_mount_binding(src, marker)):
-                raise ValueError(f'Android sync record belongs to the configured src solution, not {src}')
+            raise ValueError(f'Android sync record belongs to the configured src solution, not {src}')
     value = marker.read_text(encoding='utf-8').strip().lower()
     architecture = {'aarch64': 'arm64', 'amd64': 'x64', 'x86_64': 'x64'}.get(value, value)
     if architecture != 'x64':

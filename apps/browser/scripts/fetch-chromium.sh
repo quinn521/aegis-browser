@@ -167,11 +167,13 @@ if [[ "$SYNC_ONLY" == 1 && ! -d "$CHROMIUM_ROOT/src/.git" ]]; then
   exit 1
 fi
 if [[ "$android_checkout" == 1 ]]; then
-  android_pin="$(python3 -c 'import json, sys
-with open(sys.argv[1], encoding="utf-8") as file:
-    pin = json.load(file)
-print(pin["version"], pin["commit"])
-' "$ROOT_DIR/ci-pins/android.json")"
+  product_commit="$(git -C "$ROOT_DIR" rev-parse --verify HEAD)"
+  android_pin="$(git -C "$ROOT_DIR" show "${product_commit}:./ci-pins/android.json" |
+    python3 -c 'import json, re, sys
+pin = json.load(sys.stdin)
+if not re.fullmatch(r"[0-9a-f]{40}", pin["commit"]):
+    sys.exit("Invalid committed Android pin")
+print(pin["version"], pin["commit"])')"
   read -r VERSION COMMIT <<< "$android_pin"
 else
   COMMIT="$(read_pinned_value "$COMMIT_FILE")"

@@ -792,6 +792,12 @@ check_sync_architecture_marker() (
   export TEST_SYNC_ORIGIN="$seed"
   export TEST_SYNC_PIN="$(git -C "$seed" rev-parse HEAD)"
   printf '{"version":"158.0.8127.92","commit":"%s"}\n' "$TEST_SYNC_PIN" > "$script_root/ci-pins/android.json"
+  git init -q "$script_root"
+  git -C "$script_root" config user.name Fixture
+  git -C "$script_root" config user.email fixture@example.invalid
+  git -C "$script_root" add ci-pins/android.json
+  git -C "$script_root" commit -qm 'Initial Android sync pin'
+  printf '{}\n' > "$script_root/ci-pins/android.json"
   printf '%s\n' '/fixtures/desktop-checkout' > "$script_root/checkout-path"
   cat > "$script_root/scripts/common.sh" <<'EOF'
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -1027,6 +1033,7 @@ EOF
   printf 'gperf = "infra/3pp/tools/gperf/linux-amd64"\n' > "$src/DEPS"
   git -C "$src" update-index --skip-worktree -- DEPS
   printf '{"version":"158.0.8127.92","commit":"%s"}\n' "$sync_pin" > "$script_root/ci-pins/android.json"
+  git -C "$script_root" commit -qam 'Next Android sync pin'
   export TEST_SYNC_PIN="$sync_pin"
   expect_failure "原生 ARM64 同步以缺少 x64 工具的 warm checkout 通过" "Android sync requires x64 Linux gclient" \
     env CHROMIUM_ROOT="$sync_checkout" TEST_GCLIENT_ARCH=arm64 \

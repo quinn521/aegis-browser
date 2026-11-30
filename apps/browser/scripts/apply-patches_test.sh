@@ -233,6 +233,10 @@ mkdir -p "$android_browser/scripts" "$android_browser/ci-pins"
 cp "$SCRIPT_DIR"/{apply-patches.sh,common.sh} "$android_browser/scripts/"
 cp -R "$nested_patch_dir" "$android_browser/patches-android"
 printf '{"commit":"%s","patchDirectory":"patches-android"}\n' "$nested_base_sha" > "$android_browser/ci-pins/android.json"
+git init -q "$fixture_root/product"
+configure_repo "$fixture_root/product"
+git -C "$fixture_root/product" add apps
+git -C "$fixture_root/product" commit -qm 'Android producer inputs'
 git -C "$nested_src" reset -q --hard "$nested_base_sha"
 git -C "$nested_v8" reset -q --hard "$nested_v8_base"
 mkdir "$nested_chromium_root/.aegis-ci-lock"
@@ -243,12 +247,17 @@ assert_contains "$android_output" 'Another Chromium build or sync holds' "Androi
 rmdir "$nested_chromium_root/.aegis-ci-lock"
 android_v8_series="$android_browser/patches-android/v8/series"
 mv "$android_v8_series" "$fixture_root/missing-v8-series"
+git -C "$fixture_root/product" commit -qam 'Missing committed series fixture'
 if android_output="$(CHROMIUM_ROOT="$nested_chromium_root" bash "$android_browser/scripts/apply-patches.sh" --android 2>&1)"; then
   fail "Android 补丁命令接受了缺失的 V8 序列"
 fi
 assert_contains "$android_output" 'requires populated Chromium and V8 series' "Android 补丁检查两套序列"
 assert_eq "$nested_base_sha" "$(git -C "$nested_src" rev-parse HEAD)" "发现序列缺失前不能修改 Chromium"
 mv "$fixture_root/missing-v8-series" "$android_v8_series"
+git -C "$fixture_root/product" add apps
+git -C "$fixture_root/product" commit -qm 'Restore committed V8 series'
+printf 'local patch bytes must not be applied\n' > "$android_browser/patches-android/v8/0001-v8-fixture.patch"
+printf '{}\n' > "$android_browser/ci-pins/android.json"
 missing_chromium="$nested_src/missing-checkout"
 mkdir -p "$missing_chromium/src"
 git clone -q -- "$nested_v8" "$missing_chromium/src/v8"
