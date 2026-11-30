@@ -900,17 +900,27 @@ class CandidateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / 'src'
-            solution = {'name': 'src', 'url': 'https://mirror.example.invalid/chromium.git',
+            solution = {'name': 'src', 'url': 'https://mirror.example.invalid/chromium.git@refs/heads/main',
                         'custom_vars': {'luci_go': 'pin'}, 'custom_hooks': []}
             config = root / '.gclient'
             config.write_text(f"target_os = ['android']\nsolutions = [{solution!r}]")
             with patch.object(ci, 'verify_android_tool_versions') as verify:
                 ci.android_gclient_profile(source, 'x64', verify_sync=True, sync_source=('a' * 40, 'unused'))
-                verify.assert_called_once_with(source, solution['custom_vars'], ('a' * 40, solution['url']))
+                verify.assert_called_once_with(source, solution['custom_vars'], ('a' * 40, 'https://mirror.example.invalid/chromium.git'))
             solution['custom_hooks'] = [{'name': 'lastchange'}]
             config.write_text(f"target_os = ['android']\nsolutions = [{solution!r}]")
             with self.assertRaisesRegex(ValueError, 'unchanged Chromium DEPS hooks'):
                 ci.android_gclient_profile(source, 'x64', verify_sync=True, validate_tools=False)
+
+    def test_android_sync_rejects_root_hooks_and_preserves_ssh_user(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / '.gclient').write_text("solutions = [{'name':'src'}]\ntarget_os=['android']\nhooks=[{'name':'local'}]\n")
+            with self.assertRaisesRegex(ValueError, 'unchanged Chromium DEPS hooks'):
+                ci.android_gclient_profile(root / 'src', 'x64', verify_sync=True)
+        for url in ('ssh://user@mirror.test/src.git', 'user@mirror.test:src.git', 'https://mirror.test/src.git'):
+            self.assertEqual(ci.gclient_repository_url(url + '@refs/heads/main'), url)
+            self.assertEqual(ci.gclient_repository_url(url), url)
 
     def test_gclient_selection_rejects_mutable_aliases(self):
         with tempfile.TemporaryDirectory() as directory:

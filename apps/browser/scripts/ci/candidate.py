@@ -468,13 +468,26 @@ def verify_android_tool_versions(src, overrides, sync_source=None):
             raise ValueError(f'Android tool override differs from pinned DEPS: {name}')
 
 
-def android_gclient_profile(src, sync_architecture, *, require_android=True, verify_sync=False, selection_only=False,
-                           gclient_file=None, validate_tools=True, sync_source=None):
-    """Resolve the gclient checkout selection independently of the GN compiler host."""
+def gclient_repository_url(url):
+    """Remove the gclient revision while preserving SSH and HTTP user information."""
+    if not url:
+        return url
+    if not isinstance(url, str) or any(char in url for char in ('\n', '\r', '\0')):
+        raise ValueError('Invalid gclient solution URL')
+    if '://' in url:
+        start = url.find('/', url.index('://') + 3)
+        if start < 0:
+            return url
+    else:
+        scp = re.match(r'^[^/@:]+@[^/:]+:', url)
+        start = scp.end() if scp else 0
+    return url[:start] + url[start:].rsplit('@', 1)[0]
+
+
+def read_gclient_configuration(gclient, selection_only=False):
     configuration = {}
     constants = {}
-    gclient = src.parent / '.gclient' if gclient_file is None else gclient_file
-    fields = {'target_os', 'target_os_only', 'target_cpu', 'target_cpu_only', 'solutions'}
+    fields = {'target_os', 'target_os_only', 'target_cpu', 'target_cpu_only', 'solutions', 'hooks'}
     selected_fields = {'target_os', 'solutions'} if selection_only else fields
     if gclient.is_file():
         statements = ast.parse(gclient.read_bytes(), filename=str(gclient)).body
@@ -531,6 +544,15 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
             elif not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant)
                       and isinstance(statement.value.value, str)):
                 raise ValueError(f'Unsupported gclient selection statement: {gclient}:{statement.lineno}')
+    return configuration
+
+
+def android_gclient_profile(src, sync_architecture, *, require_android=True, verify_sync=False, selection_only=False,
+                           gclient_file=None, validate_tools=True, sync_source=None, configuration=None):
+    """Resolve the gclient checkout selection independently of the GN compiler host."""
+    gclient = src.parent / '.gclient' if gclient_file is None else gclient_file
+    if configuration is None:
+        configuration = read_gclient_configuration(gclient, selection_only)
     aliases = {'unix': 'linux', 'osx': 'mac', 'windows': 'win'}
     arch_aliases = {'aarch64': 'arm64', 'amd64': 'x64', 'x86_64': 'x64'}
     host_cpu = arch_aliases.get(sync_architecture.lower(), sync_architecture.lower())
@@ -584,11 +606,11 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
         if len(src_solutions) != 1 or len(configuration['solutions']) != 1:
             raise ValueError(f'Android sync requires exactly one src solution as the only checkout in {gclient}')
         solution = src_solutions[0]
-        if solution.get('custom_hooks', []) != []:
+        if solution.get('custom_hooks', []) != [] or configuration.get('hooks', []) != []:
             raise ValueError(f'Android sync requires unchanged Chromium DEPS hooks in {gclient}')
         if validate_tools:
             if sync_source:
-                sync_source = (sync_source[0], solution.get('url', sync_source[1]))
+                sync_source = (sync_source[0], gclient_repository_url(solution.get('url', sync_source[1])))
             verify_android_tool_versions(src, solution.get('custom_vars') or {}, sync_source)
         if solution.get('deps_file', 'DEPS') != 'DEPS':
             raise ValueError(f'Android sync requires the default Chromium DEPS file in {gclient}')

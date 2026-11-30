@@ -995,6 +995,9 @@ EOF
       bash "$script_root/scripts/fetch-chromium.sh" --sync-only
   local legacy_output
   printf "solutions = [{'name': 'src'}]\ntarget_os = ['mac']\n" > "$sync_checkout/.gclient-desktop"
+  # The old remote cannot serve the new pin. Both preflight and gclient must use the selected mirror.
+  git -C "$src" remote set-url origin "$script_root/offline-old-mirror"
+  printf 'solutions = [{"name":"src","url":"%s@refs/heads/main"}]\ntarget_os=["android"]\n' "$seed" > "$sync_checkout/.gclient"
   legacy_output="$(CHROMIUM_ROOT="$sync_checkout" GCLIENT_FILE=.gclient-desktop \
     bash "$script_root/scripts/fetch-chromium.sh" --sync-only)"
   [[ "$legacy_output" == *'apply-patches.sh --android'* ]] || fail "Android 同步输出了桌面补丁命令"

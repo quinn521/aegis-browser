@@ -225,7 +225,7 @@ git_retry() {
   local max="${FETCH_MAX_ATTEMPTS:-8}"
   local delay=5
   while true; do
-    echo "→ git $*  (attempt ${attempt}/${max})"
+    echo "→ git fetch (attempt ${attempt}/${max})"
     if git -c http.version=HTTP/1.1 \
       -c http.postBuffer=524288000 \
       -c http.lowSpeedLimit=1000 \
@@ -234,7 +234,7 @@ git_retry() {
       return 0
     fi
     if [[ "$attempt" -ge "$max" ]]; then
-      echo "git failed after ${max} attempts: $*"
+      echo "git fetch failed after ${max} attempts"
       return 1
     fi
     echo "retry in ${delay}s..."
@@ -350,14 +350,19 @@ if [[ "$android_checkout" == 1 ]]; then
     echo "Android sync requires x64 Linux gclient for the pinned NDK, AAPT2 and JDK. Detected: $sync_architecture" >&2
     exit 1
   fi
-  python3 -B - "$ROOT_DIR/scripts" "$CHROMIUM_ROOT/src" "$COMMIT" "$CHROMIUM_SRC_URL" <<'PYTHON'
+  sync_repository="$(python3 -B - "$ROOT_DIR/scripts" "$CHROMIUM_ROOT/src" "$COMMIT" "$CHROMIUM_SRC_URL" <<'PYTHON'
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
-from ci.candidate import android_gclient_profile
+from ci.candidate import android_gclient_profile, gclient_repository_url, read_gclient_configuration
 
-android_gclient_profile(Path(sys.argv[2]), 'x64', verify_sync=True, sync_source=(sys.argv[3], sys.argv[4]))
+src = Path(sys.argv[2])
+config = read_gclient_configuration(src.parent / '.gclient')
+android_gclient_profile(src, 'x64', verify_sync=True, sync_source=(sys.argv[3], sys.argv[4]), configuration=config)
+# An unresolved dynamic URL is handled by gclient itself. Older configurations may use origin.
+print(gclient_repository_url(config['solutions'][0].get('url', 'origin')) or '')
 PYTHON
+)"
   # The probe has succeeded. Invalidate the prior record before changing the checkout.
   rm -f -- "$sync_architecture_marker"
 fi
@@ -400,8 +405,9 @@ fi
 sync_options=(sync --jobs=8 --with_branch_heads --with_tags -D)
 if [[ "$android_checkout" == 1 ]]; then
   src="$CHROMIUM_ROOT/src"
-  if [[ -e "$src/.git" ]] && ! git -C "$src" cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
-    git_retry -C "$src" fetch --depth 1 --no-tags origin "$COMMIT"
+  if [[ -n "$sync_repository" && -e "$src/.git" ]] && ! git -C "$src" cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
+    git_retry -C "$src" -c protocol.allow=never -c protocol.https.allow=always -c protocol.http.allow=always \
+      -c protocol.ssh.allow=always -c protocol.file.allow=always fetch --depth 1 --no-tags -- "$sync_repository" "$COMMIT"
   fi
   retry_gclient_operation 'gclient sync' run_owned_sync_worker gclient sync --gclientfile=.gclient --jobs=8 -D --no-history --revision "src@$COMMIT"
 else
