@@ -41,6 +41,25 @@ class BuildProcessesTest(unittest.TestCase):
             self.assertNotEqual(drain_owned_workers(-1, True, wait_for_exit=lambda: True, completion_timeout=10), 0)
             self.assertEqual([args.args for args in send.call_args_list], [(22, signal.SIGTERM), (22, signal.SIGCONT)])
 
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux subreaper and procfs')
+    def test_live_launcher_observes_adopted_worker_reaped_and_status_retained(self):
+        launcher = """
+import subprocess, sys, time
+from pathlib import Path
+pid_file = Path(sys.argv[1])
+worker = 'import os, sys; from pathlib import Path; Path(sys.argv[1]).write_text(str(os.getpid())); sys.exit(23)'
+parent = 'import os, subprocess, sys; subprocess.Popen([sys.executable, "-c", *sys.argv[1:]]); os._exit(0)'
+subprocess.run([sys.executable, '-c', parent, worker, str(pid_file)], check=True)
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline:
+    if pid_file.exists() and pid_file.read_text() and not (Path('/proc') / pid_file.read_text()).exists():
+        sys.exit(0)
+    time.sleep(0.02)
+sys.exit(91)
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(run_owned_process([sys.executable, '-c', launcher, str(Path(directory) / 'pid')]), 23)
+
     @unittest.skipUnless(sys.platform == 'linux', 'detached worker adoption uses the Linux subreaper')
     def test_failed_launcher_drains_workers_in_a_nested_session(self):
         self.check_failed_launcher_drains_workers('setsid')

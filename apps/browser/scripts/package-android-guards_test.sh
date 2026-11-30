@@ -815,7 +815,10 @@ shallow=0
 config="${GCLIENT_FILE:-.gclient}"
 for arg do
   if [ "$arg" = --no-history ]; then shallow=1; fi
-  case "$arg" in --gclientfile=*) config="${arg#*=}" ;; esac
+  case "$arg" in
+    --gclientfile=*/*) exit 2 ;;
+    --gclientfile=*) config="${arg#*=}" ;;
+  esac
   revision="$arg"
 done
 if [ -n "${TEST_DESKTOP_CONFIG:-}" ]; then
@@ -1067,9 +1070,9 @@ EOF
   git clone -q "$seed" "$desktop/src"
   git -C "$desktop/src" rev-parse HEAD > "$script_root/CHROMIUM_COMMIT"
   printf '158.0.8127.92\n' > "$script_root/CHROMIUM_VERSION"
-  CHROMIUM_ROOT="$desktop" GCLIENT_FILE=.gclient-mac TEST_DESKTOP_CONFIG=.gclient-mac \
+  CHROMIUM_ROOT="$desktop" GCLIENT_FILE=./.gclient-mac TEST_DESKTOP_CONFIG=./.gclient-mac \
     bash "$script_root/scripts/fetch-chromium.sh" --sync-only >/dev/null
-  grep -Fxq '.gclient-mac' "$desktop/synced-config" || fail "桌面同步未使用已分类的配置"
+  grep -Fxq './.gclient-mac' "$desktop/synced-config" || fail "桌面同步未使用已分类的配置"
 
 )
 

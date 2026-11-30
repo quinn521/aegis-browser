@@ -389,7 +389,7 @@ if [[ -n "$gperf_architecture" && -f "$CHROMIUM_ROOT/src/DEPS" ]]; then
   set_gperf_variant "$gperf_architecture"
 fi
 
-sync_options=(sync "--gclientfile=$sync_config" --jobs=8 --with_branch_heads --with_tags -D)
+sync_options=(sync --jobs=8 --with_branch_heads --with_tags -D)
 if [[ "$android_checkout" == 1 ]]; then
   src="$CHROMIUM_ROOT/src"
   if [[ -e "$src/.git" ]] && ! git -C "$src" cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then

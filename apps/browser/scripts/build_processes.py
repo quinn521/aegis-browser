@@ -153,6 +153,22 @@ def adopted_worker_state(launcher=None):
             failure = os.waitstatus_to_exitcode(status)
 
 
+def reap_exited_workers(launcher_pid):
+    """Collect adopted children without consuming the Popen launcher's wait status."""
+    failure = 0
+    while True:
+        try:
+            exited = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return failure
+        if exited is None or exited.si_pid == launcher_pid:
+            return failure
+        _, status = os.waitpid(exited.si_pid, 0)
+        if status and not failure:
+            code = os.waitstatus_to_exitcode(status)
+            failure = code if code >= 0 else 128 - code
+
+
 def signal_worker(pid, sig):
     try:
         os.kill(pid, sig)
@@ -221,15 +237,19 @@ def run_owned_process(argv):
         # The caller supplies Chromium's pinned build tool and literal argv.
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         with subprocess.Popen(argv, start_new_session=True, shell=False) as process:  # nosec B603
+            worker_failure = 0
             while not interrupted:
                 try:
                     code = process.wait(timeout=0.1)
                 except subprocess.TimeoutExpired:
+                    if adopts_orphans:
+                        status = reap_exited_workers(process.pid)
+                        worker_failure = worker_failure or status
                     continue
                 worker_status = drain_owned_workers(process.pid, adopts_orphans,
-                                                    wait_for_exit=lambda: code == 0 and not interrupted,
+                                                    wait_for_exit=lambda: code == 0 and not (interrupted or worker_failure),
                                                     completion_timeout=completion_timeout)
-                result = (code if code >= 0 else 128 - code) or worker_status
+                result = (code if code >= 0 else 128 - code) or worker_failure or worker_status
                 break
             else:
                 if adopts_orphans:
