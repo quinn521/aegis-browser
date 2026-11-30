@@ -37,9 +37,12 @@ if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
 
 # Linux 主机上 checkout_linux 仍为 true，会去拉 GTK 等桌面仓；Android APK 不需要。
 # Android 同步由 x64 gclient 安装固定的工具包。
-python3 - "$CHROMIUM_ROOT/.gclient" "$sync_marker" <<'PY'
+python3 -B - "$CHROMIUM_ROOT/.gclient" "$sync_marker" "$ROOT_DIR/scripts" <<'PY'
 from pathlib import Path
 import sys
+sys.path.insert(0, sys.argv[3])
+from ci.candidate import ANDROID_OPTIONAL_DEPS
+
 p = Path(sys.argv[1])
 original = p.read_text()
 text = original
@@ -48,30 +51,10 @@ if '"src/third_party/gperf/cipd": None' in text and "gperf/linux-arm64" not in t
     text = text.replace('      "src/third_party/gperf/cipd": None,\n', "")
 if "target_os" not in text:
     text = text.rstrip() + '\n\ntarget_os = ["android"]\n'
-wanted = {
-    '"src/third_party/wayland-protocols/gtk": None',
-    '"src/third_party/wayland-protocols/kde": None',
-    '"src/third_party/gperf/cipd:infra/3pp/tools/gperf/linux-arm64": None',
-    # 侧载 APK 不需要 CTS 包 / orderfile / mold；CIPD 经代理常 400。
-    '"src/android_webview/tools/cts_archive/cipd:chromium/android_webview/tools/cts_archive": None',
-    '"src/android_webview/tools/orderfiles/arm64:chromium/android_webview/tools/orderfiles/arm64": None',
-    '"src/chrome/android/orderfiles/arm64:chromium/chrome/android/orderfiles/arm64": None',
-    '"src/buildtools/third_party/mold/cipd:chromium/buildtools/third_party/mold/mold": None',
-}
+wanted = [f'"{path}": None' for path in ANDROID_OPTIONAL_DEPS]
 if '"custom_deps": {}' in text:
-    text = text.replace(
-        '"custom_deps": {}',
-        '''"custom_deps": {
-      "src/third_party/wayland-protocols/gtk": None,
-      "src/third_party/wayland-protocols/kde": None,
-      "src/third_party/gperf/cipd:infra/3pp/tools/gperf/linux-arm64": None,
-      "src/android_webview/tools/cts_archive/cipd:chromium/android_webview/tools/cts_archive": None,
-      "src/android_webview/tools/orderfiles/arm64:chromium/android_webview/tools/orderfiles/arm64": None,
-      "src/chrome/android/orderfiles/arm64:chromium/chrome/android/orderfiles/arm64": None,
-      "src/buildtools/third_party/mold/cipd:chromium/buildtools/third_party/mold/mold": None,
-    }''',
-        1,
-    )
+    entries = ''.join(f'      {item},\n' for item in wanted)
+    text = text.replace('"custom_deps": {}', '"custom_deps": {\n' + entries + '    }', 1)
 else:
     for item in wanted:
         if item not in text:

@@ -231,6 +231,17 @@ def android_sync_architecture(src):
     return architecture
 
 
+ANDROID_OPTIONAL_DEPS = (
+    'src/third_party/wayland-protocols/gtk',
+    'src/third_party/wayland-protocols/kde',
+    'src/third_party/gperf/cipd:infra/3pp/tools/gperf/linux-arm64',
+    'src/android_webview/tools/cts_archive/cipd:chromium/android_webview/tools/cts_archive',
+    'src/android_webview/tools/orderfiles/arm64:chromium/android_webview/tools/orderfiles/arm64',
+    'src/chrome/android/orderfiles/arm64:chromium/chrome/android/orderfiles/arm64',
+    'src/buildtools/third_party/mold/cipd:chromium/buildtools/third_party/mold/mold',
+)
+
+
 GCLIENT_SELECTION_FIELDS = frozenset({'name', 'custom_vars'})
 GCLIENT_PROFILE_FIELDS = GCLIENT_SELECTION_FIELDS | {'custom_deps', 'deps_file'}
 GCLIENT_IGNORED_FIELDS = frozenset({'url', 'managed', 'safesync_url'})
@@ -286,7 +297,7 @@ def read_only_gclient_setting_call(node):
             and all(isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in node.args))
 
 
-def desktop_dependency_update(statement):
+def desktop_nonselection_update(statement):
     if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
         return False
     call = statement.value
@@ -294,10 +305,11 @@ def desktop_dependency_update(statement):
             or len(call.args) != 1 or call.keywords):
         return False
     path = gclient_solution_override_path(call.func.value)
-    if not path or path[1:] != ('custom_deps', None):
+    if not path or path[1] not in ('custom_deps', 'custom_vars') or path[2] is not None:
         return False
     try:
-        return isinstance(ast.literal_eval(call.args[0]), dict)
+        values = ast.literal_eval(call.args[0])
+        return isinstance(values, dict) and (path[1] == 'custom_deps' or 'checkout_android' not in values)
     except (TypeError, ValueError):
         return False
 
@@ -310,7 +322,7 @@ def unrelated_gclient_conditional(statement, fields, selection_only):
     pending = [statement]
     while pending:
         node = pending.pop()
-        if selection_only and desktop_dependency_update(node):
+        if selection_only and desktop_nonselection_update(node):
             continue
         if selection_only and isinstance(node, ast.Assign):
             override = gclient_solution_override_path(node.targets[0]) if len(node.targets) == 1 else None
@@ -451,7 +463,7 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
                     raise ValueError(f'Unsupported gclient selection import: {gclient}:{statement.lineno}')
                 for name in aliases:
                     constants.pop(name, None)
-            elif selection_only and desktop_dependency_update(statement):
+            elif selection_only and desktop_nonselection_update(statement):
                 continue
             elif isinstance(statement, ast.If) and unrelated_gclient_conditional(statement, selected_fields, selection_only):
                 for node in ast.walk(statement):
@@ -499,6 +511,8 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
             raise ValueError(f'Expected a map or null for gclient custom_deps: {gclient}')
         if verify_sync and any(value is not None for value in (custom_deps or {}).values()):
             raise ValueError(f'Android sync does not support additional or substituted custom_deps in {gclient}')
+        if verify_sync and set(custom_deps or {}).difference(ANDROID_OPTIONAL_DEPS):
+            raise ValueError(f'Android sync does not support unapproved custom_deps exclusions in {gclient}')
         variables.update(custom_vars or {})
         disabled_desktop_deps = {
             path.removeprefix('src/') for path, value in (custom_deps or {}).items()

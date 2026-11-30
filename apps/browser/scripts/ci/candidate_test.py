@@ -765,6 +765,35 @@ class CandidateTests(unittest.TestCase):
             profile, _ = ci.android_gclient_profile(root / 'src', 'x64', require_android=False, selection_only=True)
             self.assertFalse(profile['checkout_android'])
 
+    def test_desktop_literal_variable_update_requires_known_nonselection_keys(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / '.gclient'
+            initial = 'target_os = ["mac"]\nsolutions = [{"name": "src", "custom_vars": {}}]\n'
+            for target in ('{"checkout_pgo_profiles": True}', '{"checkout_android": True}', 'unknown_vars'):
+                config.write_text(initial + f'solutions[0]["custom_vars"].update({target})\n')
+                if target == '{"checkout_pgo_profiles": True}':
+                    profile, _ = ci.android_gclient_profile(root / 'src', 'x64', require_android=False, selection_only=True)
+                    self.assertFalse(profile['checkout_android'])
+                else:
+                    with self.assertRaisesRegex(ValueError, 'Unsupported gclient selection statement'):
+                        ci.android_gclient_profile(root / 'src', 'x64', require_android=False, selection_only=True)
+
+    def test_android_sync_accepts_only_known_optional_dependency_exclusions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            deps = dict.fromkeys(ci.ANDROID_OPTIONAL_DEPS)
+            config = root / '.gclient'
+            def write():
+                solution = {'name': 'src', 'custom_deps': deps}
+                config.write_text(f"solutions = [{solution!r}]\ntarget_os = ['android']\n")
+            write()
+            ci.android_gclient_profile(root / 'src', 'x64', verify_sync=True)
+            deps['src/third_party/android_build_tools/aapt2:chromium/tools/aapt2'] = None
+            write()
+            with self.assertRaisesRegex(ValueError, 'unapproved custom_deps'):
+                ci.android_gclient_profile(root / 'src', 'x64', verify_sync=True)
+
     def test_gclient_literal_solution_replacements_match_inline_fields(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
