@@ -111,8 +111,11 @@ class CandidateTests(unittest.TestCase):
         self.assertIn('path.mkdir(parents=True)', build)
         self.assertIn('name: ${{ needs.preflight.outputs.upstream-artifact }}', build)
         self.assertIn('path: ${{ env.CANDIDATE_EVIDENCE_DIR }}/upstream', build)
-        self.assertEqual(build.count('--evidence "${{ env.CANDIDATE_EVIDENCE_DIR }}"'), 2)
-        self.assertEqual(build.count("if: ${{ always() && steps.evidence.outcome == 'success' }}"), 2)
+        self.assertEqual(build.count('--evidence "${{ env.CANDIDATE_EVIDENCE_DIR }}"'), 3)
+        self.assertEqual(build.count("if: ${{ always() && steps.evidence.outcome == 'success' }}"), 1)
+        self.assertEqual(build.count("if: ${{ always() && steps.upload_tree.outcome == 'success' }}"), 2)
+        self.assertLess(build.index('candidate.py verify-upload'), build.index('candidate.py summary'))
+        self.assertLess(build.index('candidate.py verify-upload'), build.index('uses: actions/upload-artifact'))
         self.assertNotIn('path: ci-evidence\n', build)
         self.assertIn("success() && steps.candidate.outcome == 'success' && steps.summary.outcome == 'success' &&", build)
         self.assertIn("steps.upload.outcome == 'success' && steps.upload.outputs.artifact-id != ''", build)
@@ -125,6 +128,34 @@ class CandidateTests(unittest.TestCase):
                 self.assertTrue(any(architectures & ci.PLATFORMS[platform][2]
                                     for label, architectures in label_architectures.items()
                                     if label in labels), labels)
+
+    def test_candidate_upload_tree_checks_unlisted_diagnostics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            evidence = Path('ci-evidence') / 'candidate-test'
+            logs = workspace / evidence / 'logs'
+            logs.mkdir(parents=True)
+            record = logs / 'result'
+            record.write_text('ok')
+            ci.verify_candidate_upload_tree(workspace, evidence)
+            if ci.os.name != 'nt':
+                link = logs / 'diagnostic'
+                link.symlink_to(record)
+                with self.assertRaisesRegex(ValueError, 'linked'):
+                    ci.verify_candidate_upload_tree(workspace, evidence)
+                link.unlink()
+                link.hardlink_to(record)
+                with self.assertRaisesRegex(ValueError, 'linked'):
+                    ci.verify_candidate_upload_tree(workspace, evidence)
+
+    def test_verified_android_sync_rejects_untracked_custom_dependencies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for location in ('src/extra', 'sibling'):
+                solution = {'name': 'src', 'custom_deps': {location: 'https://example.invalid/extra.git'}}
+                (root / '.gclient').write_text(f"solutions = [{solution!r}]\ntarget_os = ['android']\n")
+                with self.assertRaisesRegex(ValueError, 'additional or substituted custom_deps'):
+                    ci.android_gclient_profile(root / 'src', 'x64', verify_sync=True)
 
     def test_workflow_output_is_not_mistaken_for_dirty_source(self):
         with tempfile.TemporaryDirectory() as directory:

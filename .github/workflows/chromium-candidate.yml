@@ -127,13 +127,17 @@ jobs:
         env:
           AEGIS_ANDROID_CANDIDATE_HOST_ARCH: ${{ matrix.platform == 'android' && (needs.preflight.outputs.android-native-x64 == 'true' && 'x86_64' || 'aarch64') || '' }}
         run: python apps/browser/scripts/ci/candidate.py build --platform ${{ matrix.platform }} --evidence "${{ env.CANDIDATE_EVIDENCE_DIR }}"
+      - name: 核对待上传目录及失败日志
+        id: upload_tree
+        if: ${{ always() && steps.evidence.outcome == 'success' }}
+        run: python apps/browser/scripts/ci/candidate.py verify-upload --evidence "${{ env.CANDIDATE_EVIDENCE_DIR }}"
       - name: 记录平台结果
         id: summary
-        if: ${{ always() && steps.evidence.outcome == 'success' }}
+        if: ${{ always() && steps.upload_tree.outcome == 'success' }}
         run: python apps/browser/scripts/ci/candidate.py summary --evidence "${{ env.CANDIDATE_EVIDENCE_DIR }}"
       - name: 保存产物和失败现场
         id: upload
-        if: ${{ always() && steps.evidence.outcome == 'success' }}
+        if: ${{ always() && steps.upload_tree.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: candidate-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}

@@ -497,6 +497,8 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
         custom_deps = solution.get('custom_deps')
         if custom_deps is not None and not isinstance(custom_deps, dict):
             raise ValueError(f'Expected a map or null for gclient custom_deps: {gclient}')
+        if verify_sync and any(value is not None for value in (custom_deps or {}).values()):
+            raise ValueError(f'Android sync does not support additional or substituted custom_deps in {gclient}')
         variables.update(custom_vars or {})
         disabled_desktop_deps = {
             path.removeprefix('src/') for path, value in (custom_deps or {}).items()
@@ -840,6 +842,26 @@ def validate_receipt(receipt, artifact_hash, run_id):
         raise ValueError('原生、浏览器运行、Actor 或漏洞回归尚未全部通过')
     if not receipt.get('evidenceFiles'):
         raise ValueError('验收记录缺少实际日志文件')
+
+
+def verify_candidate_upload_tree(workspace, evidence):
+    """Check every entry before Actions can follow a link while collecting diagnostics."""
+    if evidence.parent != Path('ci-evidence'):
+        raise ValueError('Expected a candidate directory immediately below ci-evidence')
+    root = workspace.resolve(strict=True) / evidence
+    if root.resolve(strict=True) != root or not root.is_dir():
+        raise ValueError('Candidate evidence directory was redirected')
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        for entry in directory.iterdir():
+            info = entry.lstat()
+            if getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValueError(f'Cannot upload a linked candidate entry: {entry}')
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(entry)
+            elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError(f'Cannot upload a linked or special candidate entry: {entry}')
 
 
 def verify_uploadable_evidence(receipt, evidence):
@@ -1206,7 +1228,7 @@ def summary(evidence):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['build', 'summary'])
+    parser.add_argument('command', choices=['build', 'summary', 'verify-upload'])
     parser.add_argument('--platform', choices=PLATFORMS)
     parser.add_argument('--evidence', type=Path, required=True)
     options = parser.parse_args()
@@ -1214,6 +1236,8 @@ def main():
         if not options.platform:
             parser.error('build 需要 --platform')
         build(options.platform, options.evidence.resolve())
+    elif options.command == 'verify-upload':
+        verify_candidate_upload_tree(Path(os.environ['GITHUB_WORKSPACE']), options.evidence)
     else:
         summary(options.evidence.resolve())
 
