@@ -160,10 +160,11 @@ def signal_worker(pid, sig):
         pass
 
 
-def drain_owned_workers(session, adopts_orphans, timeout=15, *, launcher=None, wait_for_exit=None):
+def drain_owned_workers(session, adopts_orphans, timeout=15, *, launcher=None, wait_for_exit=None, completion_timeout=21600):
     if session == os.getsid(0):
         raise ValueError('不能停止本进程所在的会话')
     send = signal_worker if adopts_orphans else signal_group
+    wait_started = time.monotonic()
     kill_deadline = None
     stopped = set()
     failure = 0
@@ -174,7 +175,7 @@ def drain_owned_workers(session, adopts_orphans, timeout=15, *, launcher=None, w
             return (128 - failure if failure < 0 else failure) or int(bool(stopped))
         now = time.monotonic()
         if kill_deadline is None:
-            if not failure and wait_for_exit and wait_for_exit():
+            if not failure and wait_for_exit and wait_for_exit() and now - wait_started < completion_timeout:
                 time.sleep(0.05)
                 continue
             kill_deadline = now + timeout
@@ -191,6 +192,9 @@ def drain_owned_workers(session, adopts_orphans, timeout=15, *, launcher=None, w
 
 def run_owned_process(argv):
     """Forward cancellation to the owned session and return after its workers stop."""
+    completion_timeout = int(os.environ.get('AEGIS_WORKER_COMPLETION_TIMEOUT_SECONDS', '21600'))
+    if completion_timeout <= 0:
+        raise ValueError('AEGIS_WORKER_COMPLETION_TIMEOUT_SECONDS must be positive')
     interrupted = 0
     restore_subreaper = None
 
@@ -223,7 +227,8 @@ def run_owned_process(argv):
                 except subprocess.TimeoutExpired:
                     continue
                 worker_status = drain_owned_workers(process.pid, adopts_orphans,
-                                                    wait_for_exit=lambda: code == 0 and not interrupted)
+                                                    wait_for_exit=lambda: code == 0 and not interrupted,
+                                                    completion_timeout=completion_timeout)
                 result = (code if code >= 0 else 128 - code) or worker_status
                 break
             else:

@@ -397,11 +397,12 @@ def gclient_checkout_android(value, gclient):
     raise ValueError(f'Unsupported checkout_android value in {gclient}')
 
 
-def android_gclient_profile(src, sync_architecture, *, require_android=True, verify_sync=False, selection_only=False):
+def android_gclient_profile(src, sync_architecture, *, require_android=True, verify_sync=False, selection_only=False,
+                           gclient_file=None):
     """Resolve the gclient checkout selection independently of the GN compiler host."""
     configuration = {}
     constants = {}
-    gclient = src.parent / '.gclient'
+    gclient = src.parent / '.gclient' if gclient_file is None else gclient_file
     fields = {'target_os', 'target_os_only', 'target_cpu', 'target_cpu_only', 'solutions'}
     selected_fields = {'target_os', 'solutions'} if selection_only else fields
     if gclient.is_file():

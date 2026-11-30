@@ -754,6 +754,9 @@ check_sync_architecture_marker() (
   cat > "$script_root/scripts/common.sh" <<'EOF'
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MARKER="$ROOT_DIR/checkout-path"
+COMMIT_FILE="$ROOT_DIR/CHROMIUM_COMMIT"
+VERSION_FILE="$ROOT_DIR/CHROMIUM_VERSION"
+read_pinned_value() { cat "$1"; }
 CHROMIUM_ROOT="${CHROMIUM_ROOT:-${TEST_IMPLICIT_CHROMIUM_ROOT:-}}"
 export CHROMIUM_ROOT
 CHROMIUM_SRC_URL=https://example.invalid/chromium
@@ -815,6 +818,12 @@ for arg do
   case "$arg" in --gclientfile=*) config="${arg#*=}" ;; esac
   revision="$arg"
 done
+if [ -n "${TEST_DESKTOP_CONFIG:-}" ]; then
+  test "$shallow" = 0
+  test "$config" = "$TEST_DESKTOP_CONFIG"
+  printf '%s\n' "$config" > "$CHROMIUM_ROOT/synced-config"
+  exit 0
+fi
 test "$shallow" = 1
 test "$config" = .gclient
 test "$revision" = "src@${TEST_SYNC_PIN:-0000000000000000000000000000000000000000}"
@@ -1046,6 +1055,22 @@ EOF
   cmp "$script_root/original-gclient" "$sync_checkout/.gclient"
   [[ "$(cat "$marker")" == x64 && ! -e "$lock" && "$helper_output" == *'无法自动补齐'* ]] || \
     fail "辅助配置未修改内容时删除了同步证据或漏报手工配置"
+
+  local desktop="$TEST_ROOT/desktop-sync"
+  mkdir "$desktop"
+  printf "target_os = ['linux']\n" > "$desktop/.gclient"
+  printf "target_os = ['mac']\n" > "$desktop/.gclient-mac"
+  cp "$script_root/original-gclient" "$desktop/.gclient-android"
+  expect_failure "桌面同步接受了替代 Android 配置" "requires a desktop GCLIENT_FILE" \
+    env CHROMIUM_ROOT="$desktop" GCLIENT_FILE=.gclient-android bash "$script_root/scripts/fetch-chromium.sh"
+  [[ ! -e "$desktop/src" && ! -e "$desktop/.aegis-ci-lock" ]] || fail "拒绝替代配置时修改了 checkout"
+  git clone -q "$seed" "$desktop/src"
+  git -C "$desktop/src" rev-parse HEAD > "$script_root/CHROMIUM_COMMIT"
+  printf '158.0.8127.92\n' > "$script_root/CHROMIUM_VERSION"
+  CHROMIUM_ROOT="$desktop" GCLIENT_FILE=.gclient-mac TEST_DESKTOP_CONFIG=.gclient-mac \
+    bash "$script_root/scripts/fetch-chromium.sh" --sync-only >/dev/null
+  grep -Fxq '.gclient-mac' "$desktop/synced-config" || fail "桌面同步未使用已分类的配置"
+
 )
 
 check_sync_architecture_marker

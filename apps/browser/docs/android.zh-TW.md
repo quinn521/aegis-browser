@@ -34,7 +34,7 @@ S1 開發前期，Android APK 使用上游 `aegis-android-linux-arm64` runner �
 
 ## 建置 S1 的三個 APK
 
-將 `CHROMIUM_ROOT` 指向含有 `src/` 與 `.gclient` 的專用目錄，並在 `.gclient` 設定 `target_os = ['android']`。從原生 Linux shell 啟動同步。ARM64 runner 要將 `AEGIS_ANDROID_GCLIENT_RUNNER` 設為可執行 QEMU 包裝器的絕對路徑。它在 x86-64 Linux 使用者空間執行傳入的 `python3`、`vpython3` 和 `gclient` 及其參數，且 checkout 路徑與原生側一致。命令必須保留在同步啟動器的程序樹內，以便等子程序退出後才釋放鎖。原生 x86-64 Linux 可直接呼叫工具。Chromium DEPS 依 x86-64 使用者空間選擇 NDK、AAPT2 與 JDK。 vpython 快取和 checkout 路徑與原生 shell 共用。x64 wheel 代理使用連接埠 4174，可用 `AEGIS_ANDROID_X64_PYPI_PROXY_PORT` 調整。
+將 `CHROMIUM_ROOT` 指向含有 `src/` 與 `.gclient` 的專用目錄，並在 `.gclient` 設定 `target_os = ['android']`。從原生 Linux shell 啟動同步。ARM64 runner 要將 `AEGIS_ANDROID_GCLIENT_RUNNER` 設為可執行 QEMU 包裝器的絕對路徑。它在 x86-64 Linux 使用者空間執行傳入的 `python3`、`vpython3` 和 `gclient` 及其參數，且 checkout 路徑與原生側一致。命令必須保留在同步啟動器的程序樹內，以便等子程序退出後才釋放鎖。原生 x86-64 Linux 可直接呼叫工具。Chromium DEPS 依 x86-64 使用者空間選擇 NDK、AAPT2 與 JDK。 vpython 快取和 checkout 路徑與原生 shell 共用。x64 wheel 代理使用連接埠 4174，可用 `AEGIS_ANDROID_X64_PYPI_PROXY_PORT` 調整。 啟動器先結束時，其餘工作程序預設有六小時完成。可用 `AEGIS_WORKER_COMPLETION_TIMEOUT_SECONDS` 設定正整數秒數。
 
 ```bash
 set -e

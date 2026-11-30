@@ -34,7 +34,7 @@ S1 开发前期，Android APK 在上游 `aegis-android-linux-arm64` runner 构�
 
 ## 构建 S1 的三个 APK
 
-将 `CHROMIUM_ROOT` 指向包含 `src/` 和 `.gclient` 的专用目录，在 `.gclient` 中设置 `target_os = ['android']`。从原生 Linux shell 启动同步。ARM64 runner 要将 `AEGIS_ANDROID_GCLIENT_RUNNER` 设置为可执行 QEMU 包装器的绝对路径。它在 x86-64 Linux 用户空间执行传入的 `python3`、`vpython3` 和 `gclient` 及其参数，且 checkout 路径与原生侧一致。命令必须保留在同步启动器的进程树内，以便等后代退出后才释放锁。原生 x86-64 Linux 可直接调用工具。Chromium DEPS 按 x86-64 用户空间选择 NDK、AAPT2 和 JDK。 vpython 缓存和 checkout 路径与原生 shell 共享。x64 wheel 代理使用端口 4174，可用 `AEGIS_ANDROID_X64_PYPI_PROXY_PORT` 调整。
+将 `CHROMIUM_ROOT` 指向包含 `src/` 和 `.gclient` 的专用目录，在 `.gclient` 中设置 `target_os = ['android']`。从原生 Linux shell 启动同步。ARM64 runner 要将 `AEGIS_ANDROID_GCLIENT_RUNNER` 设置为可执行 QEMU 包装器的绝对路径。它在 x86-64 Linux 用户空间执行传入的 `python3`、`vpython3` 和 `gclient` 及其参数，且 checkout 路径与原生侧一致。命令必须保留在同步启动器的进程树内，以便等后代退出后才释放锁。原生 x86-64 Linux 可直接调用工具。Chromium DEPS 按 x86-64 用户空间选择 NDK、AAPT2 和 JDK。 vpython 缓存和 checkout 路径与原生 shell 共享。x64 wheel 代理使用端口 4174，可用 `AEGIS_ANDROID_X64_PYPI_PROXY_PORT` 调整。 启动器先退出时，剩余工作进程默认有六小时完成。可用 `AEGIS_WORKER_COMPLETION_TIMEOUT_SECONDS` 设置正整数秒数。
 
 ```bash
 set -e

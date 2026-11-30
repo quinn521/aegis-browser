@@ -66,7 +66,7 @@ cancel_sync() {
 }
 
 read_checkout_profile() {
-  python3 -B - "$ROOT_DIR/scripts" "$CHROMIUM_ROOT/src" <<'PYTHON'
+  python3 -B - "$ROOT_DIR/scripts" "$CHROMIUM_ROOT/src" "$1" <<'PYTHON'
 from pathlib import Path
 import sys
 
@@ -75,9 +75,10 @@ from ci.candidate import android_gclient_profile
 
 try:
     source = Path(sys.argv[2])
-    profile, _ = android_gclient_profile(source, "x64", require_android=False, selection_only=True)
+    config = Path(sys.argv[3])
+    profile, _ = android_gclient_profile(source, "x64", require_android=False, selection_only=True, gclient_file=config)
     if profile["checkout_android"]:
-        android_gclient_profile(source, "x64", verify_sync=True)
+        android_gclient_profile(source, "x64", verify_sync=True, gclient_file=config)
 except (OSError, SyntaxError, TypeError, ValueError) as error:
     sys.exit(f"Cannot classify Chromium .gclient: {error}")
 print("android" if profile["checkout_android"] else "desktop")
@@ -91,7 +92,7 @@ classify_checkout() {
       echo "Cannot classify Chromium .gclient: expected a regular file." >&2
       return 1
     fi
-    read_checkout_profile
+    read_checkout_profile "$config"
   else
     echo desktop
   fi
@@ -144,6 +145,19 @@ if [[ "$host_os" == Linux ]]; then
     android_checkout=1
   elif [[ "$ANDROID_SYNC" == 1 || -e "$sync_architecture_marker" || -L "$sync_architecture_marker" ]]; then
     echo "Android dependencies require checkout_android in $CHROMIUM_ROOT/.gclient." >&2
+    exit 1
+  fi
+fi
+
+sync_config=.gclient
+if [[ "$android_checkout" == 0 && "${GCLIENT_FILE:-.gclient}" != .gclient ]]; then
+  sync_config="$GCLIENT_FILE"
+  if [[ ! -f "$sync_config" ]]; then
+    echo "Selected GCLIENT_FILE does not exist: $sync_config" >&2
+    exit 1
+  fi
+  if [[ "$(read_checkout_profile "$sync_config")" != desktop ]]; then
+    echo "Desktop sync requires a desktop GCLIENT_FILE. Configure Android in the dedicated .gclient." >&2
     exit 1
   fi
 fi
@@ -231,7 +245,7 @@ git_retry() {
 }
 
 bootstrap_src_shallow() {
-  if [[ ! -f "$CHROMIUM_ROOT/.gclient" ]]; then
+  if [[ "$sync_config" == .gclient && ! -f "$CHROMIUM_ROOT/.gclient" ]]; then
     write_gclient_config
   fi
   rm -rf "$CHROMIUM_ROOT/src"
@@ -254,7 +268,7 @@ bootstrap_src_shallow() {
 
 update_src_to_pin() {
   cd "$CHROMIUM_ROOT/src"
-  if [[ ! -f "$CHROMIUM_ROOT/.gclient" ]]; then
+  if [[ "$sync_config" == .gclient && ! -f "$CHROMIUM_ROOT/.gclient" ]]; then
     write_gclient_config
   fi
   echo "Updating existing checkout to $COMMIT..."
@@ -375,7 +389,7 @@ if [[ -n "$gperf_architecture" && -f "$CHROMIUM_ROOT/src/DEPS" ]]; then
   set_gperf_variant "$gperf_architecture"
 fi
 
-sync_options=(sync --gclientfile=.gclient --jobs=8 --with_branch_heads --with_tags -D)
+sync_options=(sync "--gclientfile=$sync_config" --jobs=8 --with_branch_heads --with_tags -D)
 if [[ "$android_checkout" == 1 ]]; then
   src="$CHROMIUM_ROOT/src"
   if [[ -e "$src/.git" ]] && ! git -C "$src" cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then

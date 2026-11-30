@@ -34,6 +34,13 @@ class BuildProcessesTest(unittest.TestCase):
             self.assertEqual(drain_owned_workers(-1, True, timeout=15, wait_for_exit=lambda: True), 0)
             send.assert_not_called()
 
+    def test_successful_launcher_reports_timeout_after_signalling_its_worker(self):
+        with (patch('build_processes.adopted_worker_state', side_effect=[({22}, 0), ({22}, 0), (set(), 0)]),
+              patch('build_processes.signal_worker') as send, patch('build_processes.time.sleep'),
+              patch('build_processes.time.monotonic', side_effect=[0, 1, 11])):
+            self.assertNotEqual(drain_owned_workers(-1, True, wait_for_exit=lambda: True, completion_timeout=10), 0)
+            self.assertEqual([args.args for args in send.call_args_list], [(22, signal.SIGTERM), (22, signal.SIGCONT)])
+
     @unittest.skipUnless(sys.platform == 'linux', 'detached worker adoption uses the Linux subreaper')
     def test_failed_launcher_drains_workers_in_a_nested_session(self):
         self.check_failed_launcher_drains_workers('setsid')
