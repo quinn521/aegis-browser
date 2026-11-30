@@ -177,7 +177,7 @@ MOUNT_SRC="$TEST_ROOT/mounted-checkout"
 mkdir -p "$MOUNT_SRC/out/AegisAndroid/apks" "$TEST_ROOT/mounted-case"
 printf 'mounted-apk\n' > "$MOUNT_SRC/out/AegisAndroid/apks/ChromePublic.apk"
 fake_build_manifest "$MOUNT_SRC/out/AegisAndroid"
-env PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$TEST_ROOT/absent" \
+env PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$TEST_ROOT" \
   CHROMIUM_SRC="$MOUNT_SRC" DIST_DIR="$TEST_ROOT/mounted-case/dist" \
   FAKE_NODE_REACHED="$TEST_ROOT/mounted-case/node-reached" FAKE_NODE_MODE=success \
   bash "$SCRIPT_DIR/package-android.sh" >/dev/null
@@ -310,6 +310,7 @@ case "$1" in
     printf '# original included manifest\n' > "$2/obj/graph part.ninja"
     ;;
   args)
+    if [ "${TEST_VERIFY_SET_LOCK:-0}" = 1 ]; then test -d "$CHROMIUM_ROOT/.aegis-ci-lock"; fi
     if grep -Fxq 'aegis_android_internal_access_options = true' "$2/args.gn"; then
       cat <<'JSON'
 [{"name":"aegis_android_internal_access_options","default":{"value":"true"}},
@@ -661,7 +662,11 @@ NODE
   NINJA_CORE_LIMIT=1 TEST_NINJA_JOBS=1 "$tools/build-fixture" --internal-access-options alpha >/dev/null
   local internal_tree="$src/out/AegisAndroidInternalAlpha"
   local writer="$browser/scripts/write-build-identity.mjs"
-  node "$writer" --verify-android-set alpha > "$fixture/acceptance-set.json"
+  mkdir "$CHROMIUM_ROOT/.aegis-ci-lock"
+  expect_failure "三包校验与在建产物并发" "Another Chromium operation holds" \
+    node "$writer" --verify-android-set alpha
+  rmdir "$CHROMIUM_ROOT/.aegis-ci-lock"
+  TEST_VERIFY_SET_LOCK=1 node "$writer" --verify-android-set alpha > "$fixture/acceptance-set.json"
   node - "$fixture/acceptance-set.json" "$product_head" <<'NODE'
 const assert = require('node:assert/strict');
 const report = require(process.argv[2]);
@@ -674,6 +679,15 @@ for (const profile of report.profiles) {
   for (const artifact of profile.artifacts) assert.match(artifact.sha256, /^[a-f0-9]{64}$/u);
 }
 NODE
+  local marker="$CHROMIUM_ROOT/.aegis-android-sync-architecture" mounted="$fixture/mounted-checkout"
+  PYTHONPATH="$browser/scripts" python3 -B -c 'from ci.candidate import android_mount_binding
+from pathlib import Path
+import sys
+print(android_mount_binding(*map(Path, sys.argv[1:])))' "$src" "$marker" > "$marker.checkout"
+  mv "$src" "$mounted"
+  CHROMIUM_SRC="$mounted" DIST_DIR="$fixture/real-mounted-dist" bash "$browser/scripts/package-android.sh" >/dev/null
+  cmp "$mounted/out/AegisAndroid/apks/ChromePublic.apk" "$fixture/real-mounted-dist/GCSA-aegis.apk"
+  mv "$mounted" "$src"
   local test_apk="$internal_tree/apks/AegisAccessOptionsTest.apk"
   cp -p "$test_apk" "$fixture/saved-test.apk"
   printf 'changed test payload\n' >> "$test_apk"

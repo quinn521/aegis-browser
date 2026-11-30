@@ -209,11 +209,23 @@ def local_gclient_value(node, constants=None):
     return ast.literal_eval(node)
 
 
+def android_sync_root(src):
+    if src.name != 'src' and os.environ.get('CHROMIUM_ROOT'):
+        return Path(os.environ['CHROMIUM_ROOT']).resolve(strict=True)
+    return src.parent
+
+
+def android_mount_binding(src, marker):
+    # A Linux bind mount preserves the source directory's filesystem identity.
+    # Include the marker identity so a replacement record cannot reuse an old binding.
+    checkout, record = src.stat(), marker.stat()
+    return f'v1 {checkout.st_dev}:{checkout.st_ino} {record.st_dev}:{record.st_ino}:{record.st_mtime_ns}'
+
+
 def android_sync_architecture(src):
     src = src.resolve(strict=True)
-    if src.name != 'src':
-        raise ValueError(f'Android sync record belongs to the configured src solution, not {src}')
-    marker = src.parent / '.aegis-android-sync-architecture'
+    root = android_sync_root(src)
+    marker = root / '.aegis-android-sync-architecture'
     if marker.is_symlink():
         raise ValueError(f'Android sync architecture marker must be a regular file: {marker}')
     if not marker.exists():
@@ -222,6 +234,13 @@ def android_sync_architecture(src):
                          'Otherwise repeat the documented Android sync.')
     if not marker.is_file():
         raise ValueError(f'Android sync architecture marker must be a regular file: {marker}')
+    if src.name != 'src':
+        original = root / 'src'
+        if not (original.is_dir() and not original.is_symlink() and original.samefile(src)):
+            binding = marker.with_suffix('.checkout')
+            if (binding.is_symlink() or not binding.is_file()
+                    or binding.read_text(encoding='ascii').strip() != android_mount_binding(src, marker)):
+                raise ValueError(f'Android sync record belongs to the configured src solution, not {src}')
     value = marker.read_text(encoding='utf-8').strip().lower()
     architecture = {'aarch64': 'arm64', 'amd64': 'x64', 'x86_64': 'x64'}.get(value, value)
     if architecture != 'x64':
@@ -554,7 +573,7 @@ def read_gclient_configuration(gclient, selection_only=False):
 def android_gclient_profile(src, sync_architecture, *, require_android=True, verify_sync=False, selection_only=False,
                            gclient_file=None, validate_tools=True, sync_source=None, configuration=None):
     """Resolve the gclient checkout selection independently of the GN compiler host."""
-    gclient = src.parent / '.gclient' if gclient_file is None else gclient_file
+    gclient = android_sync_root(src) / '.gclient' if gclient_file is None else gclient_file
     if configuration is None:
         configuration = read_gclient_configuration(gclient, selection_only)
     aliases = {'unix': 'linux', 'osx': 'mac', 'windows': 'win'}

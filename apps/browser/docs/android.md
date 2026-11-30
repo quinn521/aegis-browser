@@ -67,6 +67,7 @@ node apps/browser/scripts/write-build-identity.mjs --verify-android-set alpha
 ```
 
 The verifier checks that both manifests describe the same source and prints the product commit and SHA-256 of each of the three APKs.
+For a renamed Linux bind mount, set `CHROMIUM_SRC` to the mount and `CHROMIUM_ROOT` to the producer’s shared gclient root. Sync records the checkout identity there and packaging uses its checkout lock.
 
 Ordinary APK and App Bundle builds keep Access Options disabled. The internal Alpha profile builds both its product APK and its instrumentation APK. For internal DEV use `bash apps/browser/scripts/build-android.sh --internal-access-options debug`.
 

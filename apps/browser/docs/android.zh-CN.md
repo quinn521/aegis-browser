@@ -61,6 +61,7 @@ node apps/browser/scripts/write-build-identity.mjs --verify-android-set alpha
 ```
 
 校验命令确认两份构建清单使用同一份源码，并输出产品提交和三个 APK 各自的 SHA-256。
+Linux 容器的绑定挂载改名时，将 `CHROMIUM_SRC` 指向挂载目录，`CHROMIUM_ROOT` 指向与构建进程共享的 gclient 根目录。同步会在该根目录记录检出身份，打包时使用同一把锁。
 
 普通 APK 和 App Bundle 关闭 Access Options。内部 Alpha 配置同时构建产品 APK 和专用测试 APK。内部 DEV 使用 `bash apps/browser/scripts/build-android.sh --internal-access-options debug`。
 

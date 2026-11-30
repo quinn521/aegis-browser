@@ -14,6 +14,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  rmdirSync,
   statSync,
   symlinkSync,
   unlinkSync,
@@ -1210,6 +1211,26 @@ function verifyAndroidAcceptanceSet(channel) {
   assert(internalAndroidOutputs.has(channel), 'Android acceptance set requires alpha or debug');
   process.env.AEGIS_IDENTITY_TARGET = 'android';
   const src = configuredChromiumSource();
+  const root = basename(src) === 'src' || !process.env.CHROMIUM_ROOT ? dirname(src) : realpathSync(process.env.CHROMIUM_ROOT);
+  const lock = join(root, '.aegis-ci-lock');
+  const signals = {SIGHUP: 129, SIGINT: 130, SIGTERM: 143};
+  for (const [signal, code] of Object.entries(signals)) {
+    process.once(signal, () => { process.exitCode = code; });
+  }
+  try {
+    mkdirSync(lock);
+  } catch (error) {
+    if (error.code === 'EEXIST') fail(`Another Chromium operation holds ${lock}`);
+    throw error;
+  }
+  try {
+    return verifyLockedAndroidSet(src, channel);
+  } finally {
+    rmdirSync(lock);
+  }
+}
+
+function verifyLockedAndroidSet(src, channel) {
   const productCommit = run('git', ['rev-parse', 'HEAD'], repoRoot);
   const reports = [];
   for (const [profile, output, names] of [

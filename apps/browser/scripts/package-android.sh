@@ -92,7 +92,9 @@ for protected_path in "$SRC" "$OUT" "$APK_DIR" "$APK_SRC"; do
   fi
 done
 PACKAGE_LOCK="$dist_parent/.aegis-android-package.lock"
-source_lock="${SRC%/*}/.aegis-ci-lock"
+sync_root="${SRC%/*}"
+if [[ "${SRC##*/}" != src ]]; then sync_root="$(cd "$CHROMIUM_ROOT" && pwd -P)"; fi
+source_lock="$sync_root/.aegis-ci-lock"
 for lock_path in "$PACKAGE_LOCK" "$source_lock"; do
   if paths_overlap "$DIST_ROOT" "$lock_path"; then
     echo "DIST_DIR must not overlap an Android build or package lock: $DIST_ROOT" >&2
