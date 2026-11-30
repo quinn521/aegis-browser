@@ -856,7 +856,7 @@ class CandidateTests(unittest.TestCase):
             src.mkdir()
             ci.git(src, 'init', '-q')
             deps = src / 'DEPS'
-            deps.write_text('vars = {"aapt2_version": "pinned", "jdk_version": Str("pinned-jdk")}')
+            deps.write_text('vars = {"aapt2_version": "pinned", "jdk_version": Str("pinned-jdk"), "ninja_package": "infra/ninja/"}')
             ci.git(src, 'add', 'DEPS')
             ci.git(src, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
                    'commit', '--no-gpg-sign', '-qm', 'pin')
@@ -864,9 +864,15 @@ class CandidateTests(unittest.TestCase):
             deps.write_text('vars = {"aapt2_version": "other", "jdk_version": Str("other")}')
             with patch.object(ci, 'read_committed_android_pin', return_value={'commit': pin}):
                 ci.verify_android_tool_versions(src, {'aapt2_version': 'pinned', 'jdk_version': 'pinned-jdk'})
-                for name in ('aapt2_version', 'jdk_version'):
+                for name in ('aapt2_version', 'jdk_version', 'ninja_package'):
                     with self.assertRaisesRegex(ValueError, name):
                         ci.verify_android_tool_versions(src, {name: 'other'})
+            cold = Path(directory) / 'cold' / 'src'
+            sync_source = (pin, str(src))
+            ci.verify_android_tool_versions(cold, {'ninja_package': 'infra/ninja/'}, sync_source)
+            self.assertFalse(cold.exists())
+            with self.assertRaisesRegex(ValueError, 'ninja_package'):
+                ci.verify_android_tool_versions(cold, {'ninja_package': 'other'}, sync_source)
 
     def test_named_platform_literals_and_unresolved_mutations(self):
         with tempfile.TemporaryDirectory() as directory:

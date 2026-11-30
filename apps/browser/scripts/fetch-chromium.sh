@@ -78,7 +78,7 @@ try:
     config = Path(sys.argv[3])
     profile, _ = android_gclient_profile(source, "x64", require_android=False, selection_only=True, gclient_file=config)
     if profile["checkout_android"]:
-        android_gclient_profile(source, "x64", verify_sync=True, gclient_file=config)
+        android_gclient_profile(source, "x64", verify_sync=True, gclient_file=config, validate_tools=False)
 except (OSError, SyntaxError, TypeError, ValueError) as error:
     sys.exit(f"Cannot classify Chromium .gclient: {error}")
 print("android" if profile["checkout_android"] else "desktop")
@@ -350,6 +350,14 @@ if [[ "$android_checkout" == 1 ]]; then
     echo "Android sync requires x64 Linux gclient for the pinned NDK, AAPT2 and JDK. Detected: $sync_architecture" >&2
     exit 1
   fi
+  python3 -B - "$ROOT_DIR/scripts" "$CHROMIUM_ROOT/src" "$COMMIT" "$CHROMIUM_SRC_URL" <<'PYTHON'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from ci.candidate import android_gclient_profile
+
+android_gclient_profile(Path(sys.argv[2]), 'x64', verify_sync=True, sync_source=(sys.argv[3], sys.argv[4]))
+PYTHON
   # The probe has succeeded. Invalidate the prior record before changing the checkout.
   rm -f -- "$sync_architecture_marker"
 fi

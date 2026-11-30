@@ -412,16 +412,30 @@ def gclient_checkout_android(value, gclient):
     raise ValueError(f'Unsupported checkout_android value in {gclient}')
 
 
-def verify_android_tool_versions(src, overrides):
+def verify_android_tool_versions(src, overrides, sync_source=None):
     versions = {name: value for name, value in overrides.items()
-                if isinstance(name, str) and name.endswith(('_version', '_revision'))}
+                if isinstance(name, str) and name.endswith(('_version', '_revision', '_package'))}
     if not versions:
         return
-    pin = read_committed_android_pin(BROWSER, 'HEAD')['commit']
+    pin = sync_source[0] if sync_source else read_committed_android_pin(BROWSER, 'HEAD')['commit']
+    if not re.fullmatch('[0-9a-f]{40}', pin):
+        raise ValueError('Invalid Android Chromium pin')
+    revision = f'{pin}:DEPS'
     try:
-        declarations = ast.parse(git(src, 'show', f'{pin}:DEPS', env=dict(os.environ, GIT_NO_LAZY_FETCH='1')))
+        deps = git(src, 'show', revision, env=dict(os.environ, GIT_NO_LAZY_FETCH='1'))
     except (OSError, subprocess.CalledProcessError) as error:
-        raise ValueError(f'Cannot verify Android tool overrides against pinned DEPS; omit {sorted(versions)}') from error
+        if not sync_source:
+            raise ValueError(f'Cannot verify Android tool overrides against pinned DEPS: {sorted(versions)}') from error
+        # A cold/shallow sync may lack the pin. Fetch its DEPS into an isolated
+        # promisor repository without changing the checkout or its previous sync record.
+        with tempfile.TemporaryDirectory(prefix='aegis-android-deps-') as directory:
+            git(directory, 'init', '--bare', '-q')
+            git(directory, 'remote', 'add', 'origin', sync_source[1])
+            git(directory, 'config', 'remote.origin.promisor', 'true')
+            git(directory, 'config', 'remote.origin.partialclonefilter', 'tree:0')
+            git(directory, 'fetch', '--depth=1', '--no-tags', '--filter=tree:0', 'origin', pin)
+            deps = git(directory, 'show', revision)
+    declarations = ast.parse(deps)
     defaults = {}
     for statement in declarations.body:
         if (isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Dict)
@@ -433,7 +447,7 @@ def verify_android_tool_versions(src, overrides):
 
 
 def android_gclient_profile(src, sync_architecture, *, require_android=True, verify_sync=False, selection_only=False,
-                           gclient_file=None):
+                           gclient_file=None, validate_tools=True, sync_source=None):
     """Resolve the gclient checkout selection independently of the GN compiler host."""
     configuration = {}
     constants = {}
@@ -547,7 +561,8 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
     if verify_sync and variables['checkout_android']:
         if len(src_solutions) != 1 or len(configuration['solutions']) != 1:
             raise ValueError(f'Android sync requires exactly one src solution as the only checkout in {gclient}')
-        verify_android_tool_versions(src, src_solutions[0].get('custom_vars') or {})
+        if validate_tools:
+            verify_android_tool_versions(src, src_solutions[0].get('custom_vars') or {}, sync_source)
         if src_solutions[0].get('deps_file', 'DEPS') != 'DEPS':
             raise ValueError(f'Android sync requires the default Chromium DEPS file in {gclient}')
         if (variables['host_cpu'] != 'x64' or variables['host_os'] != 'linux'
