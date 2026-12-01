@@ -164,6 +164,7 @@ try {
     'apps/browser/scripts/build_processes.py',
     'apps/browser/scripts/check-chromium-upstream.py',
     'apps/browser/scripts/check-keychain-upgrade.py',
+    'apps/browser/scripts/ci/android_cipd.py',
     'apps/browser/scripts/ci/candidate.py',
     'apps/browser/scripts/export-local-research-models.py',
     'apps/browser/scripts/local-pypi-proxy.py',

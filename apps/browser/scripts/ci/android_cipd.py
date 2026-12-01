@@ -157,12 +157,17 @@ def verify_archive(archive, directory, pin, output=None):
                     raise ValueError(f'Installed package version file differs: {path}')
                 with path.open('rb') as version:
                     data = version.read(4097)
-                if len(data) > 4096 or json.loads(data) != {'package_name': package, 'instance_id': identity}:
+                expected_version = {'package_name': package, 'instance_id': identity}
+                try:
+                    installed_version = json.loads(data.decode('utf-8'))
+                except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                    raise ValueError(f'Installed package version file differs: {path}') from error
+                if len(data) > 4096 or installed_version != expected_version:
                     raise ValueError(f'Installed package version file differs: {path}')
                 if output is not None:
                     dest = private_member(output, relative)
                     with dest.open('xb') as private:
-                        private.write(data)
+                        private.write((json.dumps(expected_version, sort_keys=True) + '\n').encode('utf-8'))
                     dest.chmod(0o444)
                 checked.add(relative.as_posix())
             return checked
@@ -229,6 +234,8 @@ def checked_source_head(source, git, chromium_commit, deps_blob):
     deps = source / 'DEPS'
     git_command = [git, '--no-replace-objects', '-C', str(source)]
     git_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+
+    git_env['GIT_NO_LAZY_FETCH'] = '1'
 
     def query(*args):
         return run_tool([*git_command, *args], env=git_env).strip()

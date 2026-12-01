@@ -97,6 +97,8 @@ class AndroidCipdTests(unittest.TestCase):
 
         def tool(argv, **kwargs):
             if argv[0] == 'git':
+                if argv[1] == '--no-replace-objects':
+                    self.assertEqual(kwargs['env']['GIT_NO_LAZY_FETCH'], '1')
                 return run(argv, **kwargs)
             self.assertEqual(argv[1:4], ['installed', '-root', str(self.site)])
             Path(argv[-1]).write_text(json.dumps({'result': self.registrations}))
@@ -164,7 +166,8 @@ class AndroidCipdTests(unittest.TestCase):
         cipd.run_tool(['git', '-C', str(foreign), '-c', 'user.name=Other',
                        '-c', 'user.email=other@example.invalid', '-c', 'commit.gpgSign=false',
                        'commit', '--quiet', '--allow-empty', '-m', 'different HEAD, same DEPS'])
-        with patch.dict(os.environ, {'GIT_DIR': str(foreign / '.git'), 'GIT_WORK_TREE': str(self.source)}):
+        with patch.dict(os.environ, {'GIT_DIR': str(foreign / '.git'), 'GIT_WORK_TREE': str(self.source),
+                                     'GIT_NO_LAZY_FETCH': '0'}):
             self.assertEqual(self.verify()['sourceHead'], self.commit_id)
 
     @unittest.skipUnless(os.name == 'posix', 'POSIX deployment modes')
@@ -310,7 +313,17 @@ class AndroidCipdTests(unittest.TestCase):
         self.packages.append(another)
         self.registrations[self.subdir].append({'pin': another})
         self.write_pins()
-        self.assertEqual(len(self.verify()['packages']), 2)
+        expected = {'package_name': another['package'], 'instance_id': another['instance_id']}
+        installed = json.dumps(expected, indent=2)
+        self.replace_bytes(self.directory / version, installed.encode('utf-16'))
+        with self.assertRaisesRegex(ValueError, 'version file differs'):
+            self.verify()
+        self.replace_bytes(self.directory / version, installed.encode('utf-8'))
+        receipt = self.verify()
+        self.assertEqual(len(receipt['packages']), 2)
+        generated = (Path(receipt['toolRoot']) / self.subdir / version).read_bytes()
+        self.assertNotEqual(generated, installed.encode('utf-8'))
+        self.assertEqual(json.loads(generated.decode('utf-8')), expected)
         extra = self.directory / '.versions/extra.py'
         extra.touch()
         with self.assertRaisesRegex(ValueError, 'Unexpected'):
