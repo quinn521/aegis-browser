@@ -34,6 +34,7 @@ final class AccessAlphaNodeCatalogue: ObservableObject {
     let isConfigured: Bool
     let isPrivateBeta: Bool
     let isExternalBeta: Bool
+    let privateBetaQuotaUnknown: Bool
     var isBetaCatalogue: Bool { isPrivateBeta || isExternalBeta }
     @Published private(set) var entries: [Entry] = []
     @Published private(set) var selectedIndex: Int?
@@ -55,16 +56,42 @@ final class AccessAlphaNodeCatalogue: ObservableObject {
         let internalTesting = bundle.object(forInfoDictionaryKey: "TFInternalTestingOnly") as? Bool == true
         let beta = allowsBetaNodes(channel: channel, profile: profile, bundleID: bundleID, internalTesting: internalTesting)
         let external = !internalTesting && channel == "beta" && profile == "beta" && bundleID == "com.gcsa.aegis"
-        let externalData = external ? bundle.url(forResource: "AegisExternalBetaNodes", withExtension: "json").map {
-            (try? Data(contentsOf: $0, options: .mappedIfSafe)) ?? Data()
-        } : nil
-        let resourceName = beta ? "AegisPrivateBetaTestNodes" : "AegisAlphaTestNodes"
-        let isEligible = beta || allowsPackagedNodes(channel: channel, profile: profile, bundleID: bundleID)
-        let resource = isEligible ? bundle.url(forResource: resourceName, withExtension: "json") : nil
-        // A present but unreadable resource remains configured and fails closed.
-        let data = resource.map { (try? Data(contentsOf: $0, options: .mappedIfSafe)) ?? Data() }
-        return .init(channel: channel, profile: profile, bundleID: bundleID, data: beta ? nil : data,
-                     privateBetaData: beta ? data : nil, externalBetaData: externalData, internalTesting: internalTesting, defaults: defaults)
+        let url = (external || beta) ? bundle.url(forResource: beta ? "AegisInternalBetaNodes" : "AegisExternalBetaNodes",
+                                                   withExtension: "sealed") : nil
+        let sealed = url.map { (try? AccessExternalBetaEnvelope.resource($0)) ?? Data() }
+        let managed = defaults.dictionary(forKey: "com.apple.configuration.managed")
+        let clear = sealed.flatMap {
+            try? AccessExternalBetaEnvelope.read($0, internalBeta: beta, grant: managed?["AegisBetaDeviceGrant"] as? String)
+        }
+        var routes = clear
+        if beta, let clear {
+            let record = (try? JSONSerialization.jsonObject(with: clear)) as? [String: Any]
+            routes = (record?["routes"] as? [[String: Any]]).flatMap { try? JSONSerialization.data(withJSONObject: $0) }
+        }
+        let alpha = allowsPackagedNodes(channel: channel, profile: profile, bundleID: bundleID)
+            ? bundle.url(forResource: "AegisAlphaTestNodes", withExtension: "json") : nil
+        let alphaData = alpha.map { (try? Data(contentsOf: $0, options: .mappedIfSafe)) ?? Data() }
+        // A present but locked, damaged or unprovisioned catalogue keeps routing closed.
+        let available = sealed.map { _ in routes ?? Data() }
+        let result = AccessAlphaNodeCatalogue(channel: channel, profile: profile, bundleID: bundleID, data: alphaData,
+                                              privateBetaData: beta ? available : nil, externalBetaData: external ? available : nil,
+                                              internalTesting: internalTesting, defaults: defaults,
+                                              privateBetaQuotaUnknown: beta && sealed?.starts(with: AccessExternalBetaEnvelope.unknownQuotaHeader) == true)
+        result.enrollmentResource = sealed
+        return result
+    }
+
+    private(set) var enrollmentResource: Data?
+
+    func enrollmentRequest() throws -> String {
+        guard let resource = enrollmentResource, !resource.isEmpty else { throw AccessExternalBetaEnvelope.Failure.invalid }
+        return try AccessBetaDeviceGrant.request(for: resource, key: AccessExternalBetaEnvelope.pairingKey().publicKey)
+    }
+
+    func acceptDeviceGrant(_ grant: String) throws {
+        guard let bytes = enrollmentResource else { throw AccessExternalBetaEnvelope.Failure.invalid }
+        let key = try AccessBetaDeviceGrant.receive(grant, resource: bytes, key: AccessExternalBetaEnvelope.pairingKey())
+        _ = try AccessExternalBetaEnvelope.open(bytes, internalBeta: isPrivateBeta, provisionedKey: { key }, read: { nil })
     }
 
     private static func allowsPackagedNodes(channel: String?, profile: String?, bundleID: String?) -> Bool {
@@ -77,18 +104,19 @@ final class AccessAlphaNodeCatalogue: ObservableObject {
     }
 
     init(channel: String?, profile: String?, bundleID: String?, data: Data?, privateBetaData: Data? = nil, externalBetaData: Data? = nil,
-         internalTesting: Bool = false, defaults: UserDefaults) {
+         internalTesting: Bool = false, defaults: UserDefaults, privateBetaQuotaUnknown: Bool = false) {
         self.defaults = defaults
         isPrivateBeta = Self.allowsBetaNodes(channel: channel, profile: profile, bundleID: bundleID,
                                            internalTesting: internalTesting) && privateBetaData != nil
         isExternalBeta = !internalTesting && channel == "beta" && profile == "beta" && bundleID == "com.gcsa.aegis" && externalBetaData != nil
+        self.privateBetaQuotaUnknown = isPrivateBeta && privateBetaQuotaUnknown
         let alphaData = Self.allowsPackagedNodes(channel: channel, profile: profile, bundleID: bundleID) ? data : nil
         let resource = isExternalBeta ? externalBetaData : (isPrivateBeta ? privateBetaData : alphaData)
         isConfigured = resource != nil
         guard let resource, resource.count <= 131_500 else { return }
         let decoder = JSONDecoder()
         let inputs: [PackagedRoute]
-        if isExternalBeta {
+        if isExternalBeta || self.privateBetaQuotaUnknown {
             guard let routes = try? decoder.decode([PackagedRoute].self, from: resource),
                   routes.allSatisfy({ $0.source == nil && ($0.quotaBytes ?? 1) > 0 }) else { return }
             inputs = routes
@@ -117,7 +145,7 @@ final class AccessAlphaNodeCatalogue: ObservableObject {
                 subscriptionIdentity = user
             }
             // Only a distinct signed test identity can run independently of the default subscription.
-            let usesSubscription = !isExternalBeta && user == subscriptionIdentity
+            let usesSubscription = !isExternalBeta && !self.privateBetaQuotaUnknown && user == subscriptionIdentity
             guard isBetaCatalogue || usesSubscription else { return }
             loaded.append(node)
             displayed.append(Entry(id: index, protocolName: node.protocolDisplayName, source: input.source,
@@ -186,7 +214,8 @@ enum AccessThreeXUIWebEntry {
         verifiedCore: (any AccessEmbeddedCoreControlling)? = nil,
         retireDocuments: @escaping @MainActor (String, @escaping @MainActor () -> Void) -> Void
     ) -> any AccessProxyEntryPublishing {
-        guard alphaNodes?.isExternalBeta == true || (usage.isSelected && usage.managesConnections) else { return AccessFailClosedProxyEntryPublisher() }
+        guard alphaNodes?.isExternalBeta == true || alphaNodes?.privateBetaQuotaUnknown == true
+                || (usage.isSelected && usage.managesConnections) else { return AccessFailClosedProxyEntryPublisher() }
         if let alphaNodes, alphaNodes.isConfigured {
             guard alphaNodes.enablesWebsiteAcceleration,
                   let core = verifiedCore ?? (try? AccessGoEmbeddedCore()) else {

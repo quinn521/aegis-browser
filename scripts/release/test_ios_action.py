@@ -246,7 +246,7 @@ with ExitStack() as stack:
                     run.reset_mock()
                     output.reset_mock()
                     action.private_beta_preflight()
-                    self.assertIn('verify-live', run.call_args.args)
+                    self.assertIn('verify-internal', run.call_args.args)
                     self.assertEqual('--require-catalogue' in run.call_args.args, has_catalogue)
                     self.assertEqual(run.call_args.kwargs, {'environment': {}})
                     output.assert_called_once_with('manifest_sha256', digest)

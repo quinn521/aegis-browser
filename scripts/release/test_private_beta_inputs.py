@@ -25,6 +25,51 @@ QUOTA = json.dumps({'subscriptionInfoURL': 'https://example.invalid/sub/test?for
 
 
 class PrivateBetaTests(unittest.TestCase):
+    def test_internal_beta_without_quota_keeps_the_test_route_and_skips_live_quota(self):
+        target = ('vless://550e8400-e29b-41d4-a716-446655440001@test.example:443?type=tcp'
+                  '&security=reality&flow=xtls-rprx-vision&sni=test.example&sid=abcd&pbk=' + 'A' * 43)
+        rows = [{'uri': target, 'source': 'downloads', 'quotaBytes': 999}]
+        prepared = json.loads(beta.prepare_internal(json.dumps({'routes': rows}).encode()))
+        self.assertEqual(prepared, {'routes': [{'uri': target}], 'quota': 'unknown'})
+        with self.assertRaises(ValueError):
+            beta.prepare_internal(json.dumps({'routes': rows, 'subscription': {}}).encode())
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            out = root / 'stage'
+            out.mkdir(mode=0o700)
+            asset = root / 'internal-beta.sealed'
+            asset.write_bytes(beta.external_beta_nodes.UNKNOWN_QUOTA_HEADER + bytes(range(78)))
+            asset.chmod(0o600)
+            with patch.object(beta, 'private_input_root', return_value=root), patch.object(beta, 'require_live_authority') as live:
+                beta.stage_sealed(out, True)
+                live.assert_not_called()
+                self.assertEqual((out / 'quota-state').read_text(), 'unavailable')
+                self.assertEqual((out / 'nodes.sealed').read_bytes(), asset.read_bytes())
+                (out / 'nodes.sealed').unlink()
+                asset.write_bytes(beta.external_beta_nodes.INTERNAL_HEADER + bytes(range(78)))
+                live.side_effect = ValueError('account exhausted')
+                with self.assertRaises(ValueError):
+                    beta.stage_sealed(out, True)
+                self.assertFalse((out / 'nodes.sealed').exists())
+
+    def test_default_rotation_preserves_the_new_allowance_and_other_routes(self):
+        def vision(host, identity):
+            return ('vless://' + identity + '@' + host + ':443?type=tcp&security=reality'
+                    '&flow=xtls-rprx-vision&sni=' + host + '&sid=abcd&pbk=' + 'A' * 43)
+
+        old = {'uri': vision('old.example', '550e8400-e29b-41d4-a716-446655440000'), 'quotaBytes': 9000}
+        target = {'uri': vision('test.example', '550e8400-e29b-41d4-a716-446655440001'), 'quotaBytes': 7000}
+        other = {'uri': 'trojan://550e8400-e29b-41d4-a716-446655440002@test.example:443?sni=test.example'}
+        external = beta.external_beta_nodes
+        for replacement in (target, {'uri': target['uri']}):
+            rotated = external.rotate_test_default(json.dumps([old, other, replacement]).encode())
+            self.assertEqual(json.loads(rotated), [replacement, other])
+            self.assertEqual(external.rotate_test_default(rotated), rotated)
+        ambiguous = {'uri': target['uri'].replace('test.example', 'test.alternate.example')}
+        for rows in ([old, other], [old, target, ambiguous], [other, target]):
+            with self.assertRaises(ValueError):
+                external.rotate_test_default(json.dumps(rows).encode())
+
     def test_vmess_label_is_removed_for_every_scheme_case(self):
         settings = dict(add='node.example', port='443', net='ws', tls='tls',
                         id='550e8400-e29b-41d4-a716-446655440001', ps='private label')
@@ -46,13 +91,21 @@ class PrivateBetaTests(unittest.TestCase):
                 external.canonicalize(json.dumps([dict(rows[0], **{key: 'private'})]).encode())
         with io.BytesIO() as file, zipfile.ZipFile(file, 'w') as archive:
             root = 'Payload/Aegis.app/'
-            archive.writestr(root + external.RESOURCE, raw)
-            self.assertEqual(external.verify_archive(archive, root, True), raw)
+            sealed = external.HEADER + bytes(range(80))
+            archive.writestr(root + external.RESOURCE, sealed)
+            self.assertEqual(external.verify_archive(archive, root, True), sealed)
             with self.assertRaises(ValueError):
                 external.verify_archive(archive, root, False)
             archive.writestr(root + 'PlugIns/Share.appex/AegisPrivateTestSubscription.json', QUOTA)
             with self.assertRaises(ValueError):
                 external.verify_archive(archive, root, True)
+        with io.BytesIO() as file, zipfile.ZipFile(file, 'w') as archive:
+            archive.writestr(root + external.LEGACY_RESOURCE, raw)
+            for active in (False, True):
+                with self.assertRaises(ValueError):
+                    external.verify_archive(archive, root, active)
+        with self.assertRaises(ValueError):
+            external.envelope(raw)
 
     def test_catalogue_requires_exact_first_node_and_one_copy_in_internal_beta(self):
         anchor = ('vless://550e8400-e29b-41d4-a716-446655440000@first.example:443?'

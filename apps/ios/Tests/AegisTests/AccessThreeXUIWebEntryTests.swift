@@ -1,4 +1,5 @@
 import AccessKit
+import CryptoKit
 import Foundation
 import Synchronization
 import SwiftUI
@@ -9,6 +10,50 @@ import XCTest
 @MainActor
 final class AccessThreeXUIWebEntryTests: XCTestCase {
     private let userID = "550e8400-e29b-41d4-a716-446655440000"
+
+    func testBetaDeviceGrantBindsTheInstallationAudienceAndAuthenticatedCatalogue() throws {
+        let recipient = P256.KeyAgreement.PrivateKey()
+        let other = P256.KeyAgreement.PrivateKey()
+        let key = SymmetricKey(size: .bits256)
+        let keyData = key.withUnsafeBytes { Data($0) }
+        let clear = Data("[{\"uri\":\"fixture\"}]".utf8)
+        for internalBeta in [false, true] {
+            let header = internalBeta ? AccessExternalBetaEnvelope.internalHeader : AccessExternalBetaEnvelope.header
+            let prefix = header + Data(repeating: 3, count: 32)
+            let bytes = prefix + (try XCTUnwrap(AES.GCM.seal(clear, using: key, authenticating: prefix).combined))
+            let request = AccessBetaDeviceGrant.request(for: bytes, key: recipient.publicKey)
+            let grant = try AccessBetaDeviceGrant.issue(request: request, resource: bytes, packageKey: keyData)
+            XCTAssertThrowsError(try AccessBetaDeviceGrant.receive(grant, resource: bytes, key: other))
+            let provided = try AccessBetaDeviceGrant.receive(grant, resource: bytes, key: recipient)
+            var stored: Data?
+            XCTAssertEqual(try AccessExternalBetaEnvelope.open(bytes, internalBeta: internalBeta, provisionedKey: { provided },
+                                                                read: { nil }, store: { stored = $0 }), clear)
+            XCTAssertEqual(try AccessExternalBetaEnvelope.open(bytes, internalBeta: internalBeta, provisionedKey: { nil },
+                                                                read: { stored }, store: { _ in XCTFail() }), clear)
+            var damaged = bytes
+            damaged[damaged.count - 1] ^= 1
+            XCTAssertThrowsError(try AccessBetaDeviceGrant.receive(grant, resource: damaged, key: recipient))
+            XCTAssertThrowsError(try AccessExternalBetaEnvelope.open(damaged, internalBeta: internalBeta,
+                                provisionedKey: { provided }, read: { stored }, store: { _ in XCTFail() }))
+            XCTAssertThrowsError(try AccessExternalBetaEnvelope.open(bytes, internalBeta: !internalBeta,
+                                provisionedKey: { provided }, read: { stored }, store: { _ in XCTFail() }))
+        }
+    }
+
+    func testInternalBetaUnknownQuotaLeavesApprovedConnectionsSelectable() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let route = "vless://\(userID)@test.example:443?type=tcp&security=reality&flow=xtls-rprx-vision"
+            + "&sni=test.example&sid=abcd&pbk=" + String(repeating: "A", count: 43)
+        let data = try JSONEncoder().encode([["uri": route]])
+        let catalogue = AccessAlphaNodeCatalogue(channel: "beta", profile: "beta", bundleID: "com.gcsa.aegis",
+                data: nil, privateBetaData: data, internalTesting: true, defaults: defaults, privateBetaQuotaUnknown: true)
+        let entry = try XCTUnwrap(catalogue.selectedEntry)
+        XCTAssertTrue(catalogue.enablesWebsiteAcceleration)
+        XCTAssertFalse(entry.usesSubscription)
+        XCTAssertNil(entry.quotaBytes)
+        XCTAssertTrue(catalogue.canSelect(entry, subscription: .init(isSelected: false, configuration: nil)))
+    }
 
     func testAlphaListIsChannelBoundAndSelectionDoesNotExposeCredentials() throws {
         let (defaults, suite) = try isolatedDefaults()

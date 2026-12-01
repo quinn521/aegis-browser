@@ -57,12 +57,27 @@ if __name__ == '__main__':
         external_output = os.environ.get('SCRIPT_OUTPUT_FILE_1')
         if external_output:
             Path(external_output).unlink(missing_ok=True)
+        legacy_output = os.environ.get('SCRIPT_OUTPUT_FILE_2')
+        if legacy_output:
+            Path(legacy_output).unlink(missing_ok=True)
+        internal = os.environ.get('SCRIPT_INPUT_FILE_7', '/dev/null')
+        internal_output = os.environ.get('SCRIPT_OUTPUT_FILE_3')
+        if internal_output:
+            Path(internal_output).unlink(missing_ok=True)
+        if internal != '/dev/null':
+            import external_beta_nodes
+            if (not internal_output or external != '/dev/null' or os.environ.get('AEGIS_ACCESS_RELEASE_CHANNEL') != 'beta'
+                    or any(os.environ[f'SCRIPT_INPUT_FILE_{index}'] != '/dev/null' for index in (2, 3, 4))):
+                raise ValueError('Invalid internal Beta configuration')
+            Path(internal_output).write_bytes(external_beta_nodes.envelope(
+                read_private(internal, external_beta_nodes.MAX_INTERNAL_BYTES), internal=True))
         if external != '/dev/null':
             import external_beta_nodes
             if (not external_output or os.environ.get('AEGIS_ACCESS_RELEASE_CHANNEL') != 'beta'
                     or any(os.environ[f'SCRIPT_INPUT_FILE_{index}'] != '/dev/null' for index in (2, 3, 4))):
                 raise ValueError('Invalid external Beta configuration')
-            Path(external_output).write_bytes(external_beta_nodes.canonicalize(read_private(external, MAX_RESOURCE_BYTES)))
+            Path(external_output).write_bytes(external_beta_nodes.envelope(
+                read_private(external, external_beta_nodes.MAX_SEALED_BYTES)))
         install(os.environ.get('AEGIS_ACCESS_RELEASE_CHANNEL'), os.environ['SCRIPT_INPUT_FILE_2'],
                 os.environ['SCRIPT_INPUT_FILE_3'], os.environ['SCRIPT_INPUT_FILE_4'],
                 Path(os.environ['SCRIPT_OUTPUT_FILE_0']))

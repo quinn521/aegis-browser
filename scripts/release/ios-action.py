@@ -114,8 +114,11 @@ def require_private_beta_upload():
 def protected_beta_audience_matches(details):
     if os.environ.get('AEGIS_IOS_EXTERNAL_BETA') == 'true':
         return details.get('externalBetaNodes') is True and details.get('testFlightInternalTestingOnly') is False
-    return (not details.get('externalBetaNodes') and details.get('privateBetaQuota') is True
-            and details.get('testFlightInternalTestingOnly') is True)
+    state = details.get('privateBetaQuotaState')
+    quota_matches = ((details.get('privateBetaQuota') is True and state in (None, 'verified'))
+                    or (details.get('privateBetaQuota') is False and state == 'unavailable'
+                        and details.get('privateBetaTestCatalogue') is True))
+    return not details.get('externalBetaNodes') and quota_matches and details.get('testFlightInternalTestingOnly') is True
 
 
 def private_beta_manifest(digest, root=None):
@@ -282,7 +285,9 @@ def private_beta_preflight():
         raise ValueError('Private Beta can only run the Apple upload stage')
     ipa = next(asset['name'] for asset in manifest['assets'] if asset['name'].endswith('.ipa'))
     catalogue = ['--require-catalogue'] if manifest['details'].get('privateBetaTestCatalogue') is True else []
-    operation = 'verify-external' if manifest['details'].get('externalBetaNodes') else 'verify-live'
+    operation = 'verify-external' if manifest['details'].get('externalBetaNodes') else 'verify-internal'
+    if operation == 'verify-internal':
+        catalogue += ['--expected-quota', manifest['details'].get('privateBetaQuotaState', 'verified')]
     run(sys.executable, Path(__file__).with_name('private-beta-inputs.py'), operation,
         '--ipa', directory() / ipa, *catalogue, environment={})
     output('manifest_sha256', digest)

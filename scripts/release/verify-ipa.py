@@ -29,7 +29,15 @@ def verify(path, version, build, release_profile=None, *, private_alpha_director
                               or main_info.get('AegisAccessReleaseChannel') != 'beta'
                               or main_info.get('TFInternalTestingOnly', False) is not False):
             raise ValueError('External Beta nodes require an externally signed Beta main app')
-        external_beta_nodes.verify_archive(archive, root, external_beta)
+        if private_beta and (external_beta or private_alpha_directory is not None or release_profile != 'beta'
+                            or main_info.get('AegisAccessReleaseChannel') != 'beta'
+                            or main_info.get('TFInternalTestingOnly') is not True):
+            raise ValueError('Private Beta nodes require the internal Beta main app')
+        external_beta_nodes.verify_archive(archive, root, external_beta, internal=private_beta)
+        if release_profile == 'beta' and any(
+                member.replace('\\', '/').rstrip('/').rsplit('/', 1)[-1].casefold() in
+                {name.casefold() for name in external_beta_nodes.PRIVATE_RESOURCES} for member in names):
+            raise ValueError('Beta must not contain a plaintext node or subscription')
         if private_alpha_directory is not None:
             from private_alpha_inputs import verify_resources
 
