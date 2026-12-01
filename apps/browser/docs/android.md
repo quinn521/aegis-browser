@@ -83,7 +83,7 @@ and package pins stay together even if the original worktree changes. The select
 
 ```bash
 set -euo pipefail
-export DEPOT_TOOLS_UPDATE=0 PYTHONDONTWRITEBYTECODE=1
+export DEPOT_TOOLS_UPDATE=0 PYTHONDONTWRITEBYTECODE=1 GIT_NO_REPLACE_OBJECTS=1
 export CHROMIUM_ROOT="${CHROMIUM_ROOT:?set the absolute path for the new Android gclient site}"
 [[ "$CHROMIUM_ROOT" = /* ]]
 [[ "$(uname -s)" = Linux ]]
@@ -91,10 +91,10 @@ export CHROMIUM_ROOT="${CHROMIUM_ROOT:?set the absolute path for the new Android
 cipd version | grep -Fx 'CIPD package name: infra/tools/cipd/linux-amd64'
 # Choose an executable filesystem with space for the archives and decompressed tools.
 job=$(mktemp -d "${ANDROID_JOB_TMPDIR:-${TMPDIR:-/tmp}}/aegis-android.XXXXXXXX")
-product_head=$(git rev-parse --verify 'HEAD^{commit}')
+product_head=$(git --no-replace-objects rev-parse --verify 'HEAD^{commit}')
 printf '%s\n' "$product_head" >"$job/product-head"
 mkdir "$job/product"
-git archive "$product_head" apps/browser | tar -x -C "$job/product"
+git --no-replace-objects archive "$product_head" apps/browser | tar -x -C "$job/product"
 cd "$job/product"
 android_pin=$(python3 -B -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')
 mkdir -- "$CHROMIUM_ROOT"
@@ -136,7 +136,7 @@ the pinned file or the single known gperf substitution and preserves other local
 
 ```bash
 set -euo pipefail
-export DEPOT_TOOLS_UPDATE=0
+export DEPOT_TOOLS_UPDATE=0 GIT_NO_REPLACE_OBJECTS=1
 export CHROMIUM_ROOT="${CHROMIUM_ROOT:?Set the existing Android site}"
 [[ "$CHROMIUM_ROOT" = /* ]]
 android_pin=$(python3 -B -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')

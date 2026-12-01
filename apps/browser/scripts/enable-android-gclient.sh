@@ -31,12 +31,24 @@ assignments = {target.id: stmt.value for stmt in tree.body if isinstance(stmt, a
 solutions = assignments.get("solutions")
 if not isinstance(solutions, (ast.List, ast.Tuple)):
     sys.exit("Expected a literal .gclient solutions list")
+def string_literal(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return string_literal(node.left) + string_literal(node.right)
+    sys.exit("Expected a string literal or concatenation in .gclient")
+
 def fields(node):
-    return {key.value: value for key, value in zip(node.keys, node.values)
-            if isinstance(key, ast.Constant) and isinstance(key.value, str)}
+    entries = {}
+    for key, value in zip(node.keys, node.values):
+        name = string_literal(key)
+        if name in entries:
+            sys.exit(f"Duplicate .gclient dictionary key: {name}")
+        entries[name] = value
+    return entries
 
 sources = [item for item in solutions.elts if isinstance(item, ast.Dict)
-           and getattr(fields(item).get("name"), "value", None) == "src"]
+           and string_literal(fields(item).get("name")) == "src"]
 if len(sources) != 1:
     sys.exit("Expected exactly one src solution")
 source = sources[0]
@@ -71,7 +83,7 @@ if deps is not None:
               if t.type in (tokenize.OP, tokenize.STRING, tokenize.NAME, tokenize.NUMBER)]
     token_at = {begin: index for index, (_, begin, _) in enumerate(tokens)}
     for key, value in zip(deps.keys, deps.values):
-        if (isinstance(key, ast.Constant) and key.value in legacy
+        if (string_literal(key) in legacy
                 and isinstance(value, ast.Constant) and value.value is None):
             left, right = token_at[start(key)], token_at[start(value)]
             while tokens[left - 1][0] == "(":
@@ -104,11 +116,18 @@ if entries:
 targets = assignments.get("target_os")
 if targets is None:
     edits.append((len(original), len(original), b'\ntarget_os = ["android"]\n'))
-elif not isinstance(targets, ast.List):
-    sys.exit("Expected a literal target_os list")
-elif not any(getattr(item, "value", None) == "android" for item in targets.elts):
-    pos = start(targets) + 1
-    edits.append((pos, pos, b'"android", '))
+elif not isinstance(targets, (ast.List, ast.Tuple)):
+    sys.exit("Expected a literal target_os list or tuple")
+else:
+    names = [string_literal(item) for item in targets.elts]
+    if "android" not in names:
+        if isinstance(targets, ast.Tuple):
+            # A tuple may be bare or parenthesized. Retain its type in both forms.
+            end = offsets[targets.end_lineno - 1] + targets.end_col_offset
+            edits.append((start(targets), end, repr(("android", *names)).encode()))
+        else:
+            pos = start(targets) + 1
+            edits.append((pos, pos, b'"android", '))
 
 updated = original
 for begin, end, replacement in sorted(edits, reverse=True):

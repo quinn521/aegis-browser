@@ -511,15 +511,23 @@ PYTHON"""),
             if proxy.exists():
                 os.kill(int(proxy.read_text()), signal.SIGTERM)
 
-    @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
-    def test_enable_android_restores_pinned_tools_in_src_solution(self):
+    def migration_fixture(self):
         scripts = Path(cipd.__file__).resolve().parents[1]
         uname = self.job / 'uname'
         uname.write_text('#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo aarch64;; esac\n')
         uname.chmod(0o755)
         env = {**os.environ, 'CHROMIUM_ROOT': str(self.site),
                'PATH': str(self.job) + os.pathsep + os.environ['PATH']}
-        config = self.site / '.gclient'
+
+        def enable(*, check=True):
+            return subprocess.run(['bash', str(scripts / 'enable-android-gclient.sh')], env=env,
+                                  check=check, capture_output=True, timeout=30)
+
+        return self.site / '.gclient', enable
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
+    def test_enable_android_restores_pinned_tools_in_src_solution(self):
+        config, enable = self.migration_fixture()
         mold = 'src/buildtools/third_party/mold/cipd'
         package = mold + ':chromium/buildtools/third_party/mold/mold'
         gperf = 'src/third_party/gperf/cipd'
@@ -532,10 +540,6 @@ PYTHON"""),
                                                  f'({gperf!r}): (  # comma, and ) in a comment\n None)')
                 config.write_text(f'solutions = {fixture}\ntarget_os = ["linux"]\n'
                                   'raise RuntimeError("must not evaluate site configuration")\n')
-                def enable():
-                    subprocess.run(['bash', str(scripts / 'enable-android-gclient.sh')], env=env,
-                                   check=True, capture_output=True, timeout=30)
-
                 before = config.read_bytes()
                 with cipd.read_site(self.site), self.assertRaises(subprocess.CalledProcessError) as failure:
                     enable()
@@ -554,6 +558,28 @@ PYTHON"""),
                 self.assertFalse((self.site / gperf / 'bin/gperf').is_symlink())
                 enable()
                 self.assertEqual(config.read_bytes(), first)
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
+    def test_migration_preserves_evaluated_dependency_keys_and_target_tuples(self):
+        config, enable = self.migration_fixture()
+        prefix = "'src/third_party/' + 'wayland-protocols/gtk'"
+        template = "solutions = [{'name': 'src', 'custom_deps': {%s: 'my-override'}}]\n"
+        for original, expected in [("('android',)", ('android',)), ("'linux',", ('android', 'linux')),
+                                   ("('linux', 'unix')", ('android', 'linux', 'unix'))]:
+            with self.subTest(original=original):
+                config.write_text(template % prefix + 'target_os = ' + original + '\n')
+                enable()
+                first = config.read_text()
+                self.assertEqual(first.count(prefix), 1)
+                self.assertNotIn('"src/third_party/wayland-protocols/gtk": None', first)
+                self.assertIn(prefix + ": 'my-override'", first)
+                self.assertEqual(ast.literal_eval(ast.parse(first).body[1].value), expected)
+                enable()
+                self.assertEqual(config.read_text(), first)
+        unknown = template % "some_key"
+        config.write_text(unknown)
+        self.assertNotEqual(enable(check=False).returncode, 0)
+        self.assertEqual(config.read_text(), unknown)
 
     def test_stale_product_pin_fails_offline_before_profile_selection(self):
         with patch.object(cipd, 'PINS', self.pins):
