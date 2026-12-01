@@ -27,6 +27,22 @@ class CandidateTests(unittest.TestCase):
         self.addCleanup(environment.stop)
         os.environ.pop("CHROMIUM_ROOT", None)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux checkout cancellation')
+    def test_candidate_sigterm_during_verification_releases_only_its_own_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock = Path(directory) / '.aegis-ci-lock'
+            previous = signal.getsignal(signal.SIGTERM)
+            with self.assertRaises(InterruptedError):
+                with ci.candidate_checkout_lock(lock, True):
+                    os.kill(os.getpid(), signal.SIGTERM)
+            self.assertFalse(lock.exists())
+            self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+            lock.mkdir()
+            with self.assertRaises(FileExistsError):
+                with ci.candidate_checkout_lock(lock, True):
+                    self.fail('entered another operation’s lock')
+            self.assertTrue(lock.is_dir())
+
     @unittest.skipUnless(sys.platform == 'linux', 'Linux candidate subprocess supervisor')
     def test_candidate_interrupt_waits_for_the_command_before_unlock(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -740,6 +756,7 @@ finally:
             root = Path(directory)
             gclient = root / '.gclient'
             gclient.write_text('import os\ncache_dir = os.path.expanduser("~/chromium")\n'
+                               'cache_dir = os.path.join(os.environ["HOME"], "cache")\n'
                                'cache_suffix = "git-cache"\n'
                                'cache_dir = os.path.join(os.path.expanduser("~"), cache_suffix)\n'
                                'mirror = "https://example.invalid/chromium"\n'
@@ -1124,6 +1141,8 @@ finally:
                     (output / 'obj/browser.dex').write_bytes(b'previous intermediate')
                 (browser / 'args').mkdir(parents=True)
                 (browser / 'scripts').mkdir()
+                supervisor_contents = (ci.BROWSER / 'scripts/build_processes.py').read_text()
+                (browser / 'scripts/build_processes.py').write_text('raise SystemExit(99)')
                 verifier = ci.BROWSER / 'scripts/android-build-profile.sh'
                 verifier_contents = verifier.read_bytes()
                 (browser / 'scripts' / verifier.name).write_text('echo changed-helper >&2; exit 99\n')
@@ -1177,6 +1196,8 @@ finally:
                         self.assertEqual(source_path, ci.ROOT)
                         self.assertTrue(binary)
                         return template.encode()
+                    if args == ('show', f'{commit}:apps/browser/scripts/build_processes.py'):
+                        return supervisor_contents
                     if args == ('show', f'{commit}:apps/browser/scripts/android-build-profile.sh'):
                         self.assertEqual(source_path, ci.ROOT)
                         self.assertTrue(binary)

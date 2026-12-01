@@ -1234,7 +1234,8 @@ async function verifyAndroidAcceptanceSet(channel) {
     writeFileSync(ownerFile, owner, {flag: 'wx', mode: 0o600});
     // The native supervisor waits for the verifier and any Git or GN descendants.
     // Buffer its report until both verification and cancellation handling finish.
-    child = spawn('python3', ['-B', join(scriptDir, 'build_processes.py'), process.execPath,
+    const supervisor = run('git', ['show', 'HEAD:apps/browser/scripts/build_processes.py'], repoRoot);
+    child = spawn('python3', ['-B', '-c', supervisor, process.execPath,
       scriptPath, '--android-set-profiles', channel], {
       env: {...process.env, AEGIS_IDENTITY_TARGET: 'android', AEGIS_ANDROID_SET_OWNER: owner},
       stdio: ['ignore', 'pipe', 'inherit'],
@@ -1275,6 +1276,9 @@ function verifyLockedAndroidSet(src, channel) {
       assert(realpathSync(path) === path, `Android acceptance path is redirected: ${path}`);
     }
     const report = verifyBuild({outDir, manifest, artifacts, productCommit}, verifiedAndroidSource);
+    assert(report.qualification === 'candidate' && report.checks.rootCheckoutClean &&
+      report.checks.chromiumCheckoutClean && report.checks.v8CheckoutClean,
+    `Android acceptance requires a clean candidate manifest for ${profile}`);
     reports.push({profile, sourceSha256: report.source.sourceSha256, manifestSha256: report.manifest.sha256, artifacts: report.artifacts});
   }
   assert(reports[0].sourceSha256 === reports[1].sourceSha256, 'Android builds used different source inputs');

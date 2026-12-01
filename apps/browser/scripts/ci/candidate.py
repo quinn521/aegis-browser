@@ -4,6 +4,7 @@ import argparse
 import ast
 from configparser import ConfigParser
 from contextlib import ExitStack, contextmanager, nullcontext
+from functools import partial
 import datetime as dt
 import hashlib
 import importlib.util
@@ -303,6 +304,13 @@ def gclient_solutions(node, constants, selection_only):
     return selected
 
 
+def literal_environment_lookup(node):
+    return (isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load)
+            and isinstance(node.value, ast.Attribute) and node.value.attr == 'environ'
+            and isinstance(node.value.value, ast.Name) and node.value.value.id == 'os'
+            and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str))
+
+
 def read_only_gclient_setting_call(node, constants=None):
     """Recognize common OS lookups without evaluating the local configuration."""
     parts = []
@@ -324,7 +332,7 @@ def read_only_gclient_setting_call(node, constants=None):
     elif len(node.args) not in sizes.get(tuple(parts), ()):
         return False
     for arg in node.args:
-        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        if literal_environment_lookup(arg) or (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
             continue
         if isinstance(arg, ast.Name) and constants is not None and isinstance(constants.get(arg.id), str):
             continue
@@ -369,6 +377,8 @@ def unrelated_gclient_conditional(statement, fields, selection_only):
                     return False
                 pending.append(node.value)
                 continue
+        if literal_environment_lookup(node):
+            continue
         if isinstance(node, ast.Call):
             if not read_only_gclient_setting_call(node):
                 return False
@@ -1146,9 +1156,8 @@ def windows_system_executable(name):
 
 
 @contextmanager
-def supervised_linux_command(argv, cwd, stdout, stderr):
+def supervised_linux_command(argv, cwd, stdout, stderr, supervisor):
     """Drain the native supervisor before the caller can release the checkout lock."""
-    supervisor = BROWSER / 'scripts/build_processes.py'
     process = None
     interrupted = None
 
@@ -1161,7 +1170,7 @@ def supervised_linux_command(argv, cwd, stdout, stderr):
 
     previous = {sig: signal.signal(sig, cancel) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     try:
-        process = subprocess.Popen([sys.executable, '-B', str(supervisor), *argv], cwd=cwd,
+        process = subprocess.Popen([sys.executable, '-B', '-c', supervisor, *argv], cwd=cwd,
                                    stdout=stdout, stderr=stderr, start_new_session=True, shell=False)
         if interrupted is not None:
             process.terminate()
@@ -1178,7 +1187,7 @@ def supervised_linux_command(argv, cwd, stdout, stderr):
                 signal.signal(sig, handler)
 
 
-def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, stdout_path=None):
+def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, stdout_path=None, supervisor=None):
     argv = command_argv(command, allow_path_lookup=allow_path_lookup)
     with ExitStack() as files:
         log.unlink(missing_ok=True)
@@ -1187,7 +1196,9 @@ def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, stdout_pa
         stderr = subprocess.STDOUT if stdout_path is None else stream
         options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
         if sys.platform == 'linux':
-            process = files.enter_context(supervised_linux_command(argv, cwd, stdout, stderr))
+            if supervisor is None:
+                supervisor = git(BROWSER, 'show', 'HEAD:apps/browser/scripts/build_processes.py')
+            process = files.enter_context(supervised_linux_command(argv, cwd, stdout, stderr, supervisor))
         else:
             process = subprocess.Popen(argv, cwd=cwd, stdout=stdout, stderr=stderr, shell=False, **options)
         started = time.monotonic()
@@ -1247,6 +1258,37 @@ def archive_android_candidate_outputs(out, tracking):
     return archive
 
 
+@contextmanager
+def candidate_checkout_lock(lock, android):
+    signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM) if android and sys.platform == 'linux' else ()
+    pending = None
+    active = False
+    owned = False
+
+    def cancel(signum, _frame):
+        nonlocal pending
+        pending = signum
+        if active:
+            raise InterruptedError(f'Candidate checkout verification interrupted by signal {signum}')
+
+    previous = {sig: signal.signal(sig, cancel) for sig in signals}
+    try:
+        lock.mkdir()
+        owned = True
+        active = True
+        if pending is not None:
+            raise InterruptedError(f'Candidate checkout acquisition interrupted by signal {pending}')
+        yield
+    finally:
+        active = False
+        try:
+            if owned:
+                lock.rmdir()
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+
+
 def build(name, evidence):
     evidence.mkdir(parents=True, exist_ok=True)
     run_id = f"{os.environ.get('GITHUB_RUN_ID', 'local')}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
@@ -1301,8 +1343,11 @@ def build(name, evidence):
         if (out / '.aegis/build.lock').exists():
             raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
         lock = sync_root / '.aegis-ci-lock'
-        lock.mkdir()  # 已存在时停止，不删除其他运行留下的锁。
-        try:
+        run_command = run
+        if name == 'android':
+            supervisor = git(BROWSER, 'show', f'{product_commit}:apps/browser/scripts/build_processes.py')
+            run_command = partial(run, supervisor=supervisor)
+        with candidate_checkout_lock(lock, name == 'android'):
             if name == 'android':
                 require_android_v8_checkout(src)
             inputs = committed_android_inputs(BROWSER, product_commit) if name == 'android' else nullcontext()
@@ -1366,7 +1411,7 @@ def build(name, evidence):
                     replace_file(profile_script, git(ROOT, 'show',
                                  f'{product_commit}:apps/browser/scripts/android-build-profile.sh', binary=True))
                     template_result = evidence / 'gn-profile-args.gn'
-                    run(['bash', profile_script, '--default-args', template, host_arch], src,
+                    run_command(['bash', profile_script, '--default-args', template, host_arch], src,
                         evidence / 'gn-profile-template.log', src, minimum, stdout_path=template_result)
                     gn_args = template_result.read_text()
                 else:
@@ -1384,18 +1429,18 @@ def build(name, evidence):
                     targets.append('mini_installer')
                 if name == 'android':
                     targets = ['chrome_public_apk', 'aegis_agent_core_unittests']
-                run([gn, 'gen', out, '--check'], src, evidence / 'gn.log', src, minimum)
+                run_command([gn, 'gen', out, '--check'], src, evidence / 'gn.log', src, minimum)
                 if name == 'android':
-                    run(['bash', profile_script, '--verify', out, 'default', gn],
+                    run_command(['bash', profile_script, '--verify', out, 'default', gn],
                         src, evidence / 'gn-profile.log', src, minimum)
                     require_android_candidate_paths(out)
                     apk = out / 'apks/ChromePublic.apk'
-                run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src, evidence / 'build.log', src, minimum)
+                run_command([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src, evidence / 'build.log', src, minimum)
                 if name == 'android':
                     require_android_candidate_paths(out)
                     if args_file.read_text(encoding='utf-8') != expected_args:
                         raise ValueError('Android candidate GN arguments changed during compilation')
-                    run(['bash', profile_script, '--verify', out, 'default', gn],
+                    run_command(['bash', profile_script, '--verify', out, 'default', gn],
                         src, evidence / 'gn-profile-after.log', src, minimum)
                     if android_dependency_digest(src, BROWSER, product_commit) != dependencies_digest:
                         raise ValueError('Android Git dependencies changed during compilation')
@@ -1409,15 +1454,15 @@ def build(name, evidence):
                 if name != 'android':
                     for target in targets[1:3]:
                         binary = out / (target + ('.exe' if name == 'windows' else ''))
-                        run([binary, '--test-launcher-jobs=2', '--test-launcher-print-test-stdio=always'], src, evidence / (target + '.log'), src, minimum)
+                        run_command([binary, '--test-launcher-jobs=2', '--test-launcher-print-test-stdio=always'], src, evidence / (target + '.log'), src, minimum)
                     result['nativeTests'] = 'passed'
                 else:
                     result['nativeTests'] = 'pending_device_execution'
                 artifact = evidence / ('candidate.zip' if name == 'mac' else 'candidate.exe' if name == 'windows' else 'candidate.apk')
                 if name == 'mac':
                     app = out / 'Aegis Browser.app'
-                    run(['bash', BROWSER / 'scripts/sign-chromium-app.sh', app, out], src, evidence / 'gcsa-sign.log', src, minimum)
-                    run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, artifact], src, evidence / 'package.log', src, minimum)
+                    run_command(['bash', BROWSER / 'scripts/sign-chromium-app.sh', app, out], src, evidence / 'gcsa-sign.log', src, minimum)
+                    run_command(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, artifact], src, evidence / 'package.log', src, minimum)
                 else:
                     built = out / ('mini_installer.exe' if name == 'windows' else 'apks/ChromePublic.apk')
                     if name == 'android':
@@ -1430,7 +1475,7 @@ def build(name, evidence):
                     raise ValueError('候选包已生成，但未配置真实运行验收命令，不能标记通过')
                 acceptance = command_argv(acceptance, allow_path_lookup=False)
                 receipt = evidence / 'acceptance.json'
-                run([*acceptance, '--artifact', artifact, '--source', src, '--out', out, '--evidence', evidence,
+                run_command([*acceptance, '--artifact', artifact, '--source', src, '--out', out, '--evidence', evidence,
                      '--receipt', receipt, '--run-id', run_id,
                      '--baseline', evidence / 'feature-baseline.json'], src, evidence / 'acceptance.log', src, minimum,
                     allow_path_lookup=False)
@@ -1460,8 +1505,6 @@ def build(name, evidence):
                         args_file.unlink(missing_ok=True)
                     else:
                         args_file.write_bytes(old_args)
-        finally:
-            lock.rmdir()
     except Exception as error:
         result.update(status='failed', error=str(error))
         raise

@@ -733,6 +733,34 @@ for (const profile of report.profiles) {
   for (const artifact of profile.artifacts) assert.match(artifact.sha256, /^[a-f0-9]{64}$/u);
 }
 NODE
+  # A genuine two-phase diagnostic manifest is inspectable, but cannot certify a device set.
+  (
+    export AEGIS_IDENTITY_TARGET=android
+    out="$src/out/AegisAndroid"
+    manifest="$out/.aegis/build-manifest.json"
+    apk="$out/apks/ChromePublic.apk"
+    lock="$out/.aegis/build.lock"
+    mkdir "$lock"
+    mv "$manifest" "$fixture/clean-manifest"
+    mv "$manifest.sha256" "$fixture/clean-sidecar"
+    mv "$apk" "$fixture/clean-default.apk"
+    cp -p "$out/.ninja_log" "$fixture/clean-ninja-log"
+    touch "$fixture/product/diagnostic-only-input"
+    node "$writer" --phase begin --allow-dirty --lock "$lock" --out-dir "$out" --artifact "$apk" \
+      --output "$fixture/diagnostic-input.json" >/dev/null
+    cp "$fixture/clean-default.apk" "$apk"
+    printf 'fixture diagnostic build\n' >> "$out/.ninja_log"
+    node "$writer" --phase finalize --lock "$lock" --out-dir "$out" --artifact "$apk" \
+      --input "$fixture/diagnostic-input.json" --output "$manifest" >/dev/null
+    rmdir "$lock"
+    expect_failure "诊断构建被当作设备验收候选" "requires a clean candidate manifest for default" \
+      node "$writer" --verify-android-set alpha
+    unlink "$fixture/product/diagnostic-only-input"
+    mv "$fixture/clean-default.apk" "$apk"
+    mv "$fixture/clean-ninja-log" "$out/.ninja_log"
+    mv "$fixture/clean-manifest" "$manifest"
+    mv "$fixture/clean-sidecar" "$manifest.sha256"
+  )
   local pause_dir="$fixture/verify-pause"
   mkdir "$pause_dir"
   cat > "$pause_dir/python3" <<'EOF'
