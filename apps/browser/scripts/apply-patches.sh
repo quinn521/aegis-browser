@@ -20,6 +20,39 @@ V8_PATCH_DIR="${AEGIS_V8_PATCH_DIR:-$PATCH_DIR/v8}"
 V8_SERIES="${AEGIS_V8_SERIES_FILE:-$V8_PATCH_DIR/series}"
 BASE_FILE="${AEGIS_COMMIT_FILE:-$COMMIT_FILE}"
 
+finish_android_patching() {
+  local rc=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  if [[ -n "$patch_worker" ]]; then
+    kill -TERM "$patch_worker" 2>/dev/null || true
+    wait "$patch_worker" || true
+  fi
+  if [[ -n "$android_snapshot" ]]; then rm -rf -- "$android_snapshot"; fi
+  rmdir -- "$source_lock"
+  exit "$rc"
+}
+
+cancel_android_patching() {
+  if [[ "$cancel_status" == 0 ]]; then cancel_status="$1"; fi
+  if [[ "$starting" == 0 ]]; then exit "$cancel_status"; fi
+}
+
+apply_patch_file() {
+  if [[ "$android_patch" == 0 ]]; then git am --3way "$1"; return; fi
+  starting=1
+  if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+  python3 "$android_snapshot/build_processes.py" git -c 'user.name=Aegis CI' \
+    -c user.email=aegis-ci@users.noreply.github.com am --3way "$1" <&0 &
+  patch_worker=$!
+  starting=0
+  if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+  local status=0
+  wait "$patch_worker" || status=$?
+  patch_worker=""
+  return "$status"
+}
+
 if [[ "$android_patch" == 1 ]]; then
   if [[ -z "$explicit_chromium_root" || ! -d "$SRC" || -L "$SRC" ]]; then
     echo "Android patching requires an explicit CHROMIUM_ROOT with a real src directory." >&2
@@ -38,24 +71,26 @@ print(pin["commit"])')"
   # Use the same checkout lock as sync, APK compilation and publication.
   source_lock="${SRC%/*}/.aegis-ci-lock"
   cancel_status=0
-  trap 'cancel_status=129' HUP
-  trap 'cancel_status=130' INT
-  trap 'cancel_status=143' TERM
+  starting=1
+  patch_worker=""
+  trap 'cancel_android_patching 129' HUP
+  trap 'cancel_android_patching 130' INT
+  trap 'cancel_android_patching 143' TERM
   if (trap '' HUP INT TERM; mkdir "$source_lock"); then
-    trap 'if [[ -n "$android_snapshot" ]]; then rm -rf -- "$android_snapshot"; fi; rmdir "$source_lock"' EXIT
+    trap finish_android_patching EXIT
   else
     if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
     echo "Another Chromium build or sync holds $source_lock." >&2
     exit 1
   fi
-  trap 'exit 129' HUP
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
+  starting=0
   if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
   android_snapshot="$(mktemp -d "${TMPDIR:-/tmp}/aegis-android-patch-inputs.XXXXXX")"
   android_snapshot="$(cd "$android_snapshot" && pwd -P)"
-  git -C "$REPO_ROOT" archive --format=tar "${product_commit}:apps/browser/patches-android" | tar -xf - -C "$android_snapshot"
-  PATCH_DIR="$android_snapshot"
+  PATCH_DIR="$android_snapshot/patches"
+  mkdir "$PATCH_DIR"
+  git -C "$REPO_ROOT" archive --format=tar "${product_commit}:apps/browser/patches-android" | tar -xf - -C "$PATCH_DIR"
+  git -C "$ROOT_DIR" show "${product_commit}:./scripts/build_processes.py" > "$android_snapshot/build_processes.py"
   SERIES="$PATCH_DIR/series"
   V8_PATCH_DIR="$PATCH_DIR/v8"
   V8_SERIES="$V8_PATCH_DIR/series"
@@ -181,7 +216,7 @@ cd "$SRC"
 for line in "${patch_names[@]}"; do
   patch_file="$PATCH_DIR/$line"
   echo "Applying $line"
-  if ! git am --3way "$patch_file"; then
+  if ! apply_patch_file "$patch_file"; then
     echo "Patch failed: $line" >&2
     echo "git am state preserved for inspection or an explicit continue/abort." >&2
     exit 1
@@ -193,7 +228,7 @@ if [[ "${#v8_patch_names[@]}" -gt 0 ]]; then
   for line in "${v8_patch_names[@]}"; do
     patch_file="$V8_PATCH_DIR/$line"
     echo "Applying V8/$line"
-    if ! git am --3way "$patch_file"; then
+    if ! apply_patch_file "$patch_file"; then
       echo "V8 patch failed: $line" >&2
       echo "git am state preserved in the V8 checkout for inspection or an explicit continue/abort." >&2
       exit 1

@@ -34,7 +34,8 @@ class SourceTests(unittest.TestCase):
         self.init(v8)
         (v8 / 'value').write_text('original\n')
         self.commit(v8, 'base')
-        self.git(self.src, 'add', 'v8')
+        (self.src / 'DEPS').write_text("vars = {'ninja_version': 'fixture'}\n")
+        self.git(self.src, 'add', 'v8', 'DEPS')
         (self.src / 'value').write_text('original\n')
         self.commit(self.src, 'base')
         (self.browser / 'CHROMIUM_COMMIT').write_text(self.git(self.src, 'rev-parse', 'HEAD'))
@@ -96,6 +97,22 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(result['patchDirectory'], 'patches-android')
         self.assertEqual(result['overlayFilesChecked'], 0)
         self.assertFalse(result['built'])
+
+    def test_historical_product_pin_controls_gclient_tool_overrides(self):
+        from ci.candidate import android_sync_record
+        self.prepare_android()
+        historical = self.git(self.browser, 'rev-parse', 'HEAD')
+        config = self.src.parent / '.gclient'
+        config.write_text('solutions = [{"name": "src", "custom_vars": {"ninja_version": "fixture"}}]\n'
+                          'target_os = ["android"]\n')
+        marker = self.src.parent / '.aegis-android-sync-architecture'
+        marker.write_text(android_sync_record(self.src, 'x64', self.chromium_pin))
+        pin_file = self.browser / 'ci-pins/android.json'
+        pin_file.write_text(json.dumps(dict(json.loads(pin_file.read_text()), commit='1' * 40)))
+        self.git(self.browser, 'commit', '-qam', 'Roll the product pin')
+        result = check.verify_source(self.src, self.browser, platform='android', product_commit=historical)
+        self.assertEqual(result['chromiumBase'], self.chromium_pin)
+        self.assertTrue(result['dependenciesSha256'])
 
     def test_android_rejects_unrelated_source_and_preserves_it(self):
         self.prepare_android()

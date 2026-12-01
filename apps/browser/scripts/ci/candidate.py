@@ -249,7 +249,7 @@ def android_sync_architecture(src, chromium_pin):
     value = marker.read_text(encoding='ascii').strip()
     if not value.startswith('v3 '):
         raise ValueError(f'Android builds require an x64 gclient sync record with checkout and profile binding. {recovery}')
-    android_gclient_profile(src, 'x64', verify_sync=True)
+    android_gclient_profile(src, 'x64', verify_sync=True, sync_source=(chromium_pin, None))
     if value != android_sync_record(src, 'x64', chromium_pin):
         raise ValueError(f'Android sync record is incomplete or belongs to a different checkout, Chromium pin or dependency selection. {recovery}')
     return 'x64'
@@ -575,7 +575,7 @@ def verify_android_tool_versions(src, overrides, sync_source=None):
                         continue
                     child_pin = row.split()[2]
                     url = None
-                    if sync_source:
+                    if sync_source and sync_source[1]:
                         url = git(root, 'config', '--blob', f'{pin}:.gitmodules', '--get', f'submodule.{path}.url')
                     with pinned_deps_file(src / path, child_pin, filename, url) as (_, child):
                         child_defaults, _ = android_deps_selectors(child)
@@ -891,7 +891,8 @@ def android_dependency_digest(src, browser, product_commit=None):
         excludes = Path(directory) / 'source-identity-excludes'
         excludes.write_bytes(rules)
         pin = read_committed_android_pin(browser, product_commit)
-        return digest_android_git_checkouts(src, excludes, android_sync_architecture(src, pin['commit']))
+        architecture = android_sync_architecture(src, pin['commit'])
+        return digest_android_git_checkouts(src, excludes, architecture, pin['commit'])
 
 
 def trusted_ignored_android_directories(checkout, directories, tracked, env):
@@ -928,11 +929,12 @@ def verify_android_ignore_sources(checkout, paths, env):
         raise ValueError(f'Untracked Android ignore rule can hide build inputs: {checkout / os.fsdecode(path)}')
 
 
-def digest_android_git_checkouts(src, excludes, sync_architecture):
+def digest_android_git_checkouts(src, excludes, sync_architecture, chromium_pin):
     offline = dict(os.environ, GIT_NO_LAZY_FETCH='1')
     populated = {}
     generated_gn_digest = None
-    profile, excluded_deps = android_gclient_profile(src, sync_architecture, verify_sync=True)
+    profile, excluded_deps = android_gclient_profile(src, sync_architecture, verify_sync=True,
+                                                       sync_source=(chromium_pin, None))
 
     def verify_checkout(checkout, inherited, *, synced, excluded=None):
         nonlocal generated_gn_digest

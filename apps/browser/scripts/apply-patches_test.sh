@@ -230,7 +230,7 @@ assert_eq '' "$(git -C "$nested_v8" status --porcelain)" \
 
 android_browser="$fixture_root/product/apps/browser"
 mkdir -p "$android_browser/scripts" "$android_browser/ci-pins"
-cp "$SCRIPT_DIR"/{apply-patches.sh,common.sh} "$android_browser/scripts/"
+cp "$SCRIPT_DIR"/{apply-patches.sh,common.sh,build_processes.py} "$android_browser/scripts/"
 cp -R "$nested_patch_dir" "$android_browser/patches-android"
 printf '{"commit":"%s","patchDirectory":"patches-android"}\n' "$nested_base_sha" > "$android_browser/ci-pins/android.json"
 git init -q "$fixture_root/product"
@@ -279,11 +279,34 @@ assert_eq "$nested_base_sha" "$(git -C "$nested_src" rev-parse HEAD)" "拒绝链
 assert_eq "$nested_v8_base" "$(git -C "$linked_v8" rev-parse HEAD)" "拒绝链接 V8 前不能修改目标 V8"
 unlink "$nested_v8"
 mv "$linked_v8" "$nested_v8"
+if [[ "$(uname -s)" == Linux ]]; then
+  hook="$nested_src/.git/hooks/post-applypatch"
+  cat > "$hook" <<'HOOK'
+#!/bin/sh
+(sleep 0.2 && test -d "$CHROMIUM_ROOT/.aegis-ci-lock" && touch "$CHROMIUM_ROOT/hook-finished"; exit 23) </dev/null >/dev/null 2>&1 &
+HOOK
+  chmod +x "$hook"
+  if CHROMIUM_ROOT="$nested_chromium_root" bash "$android_browser/scripts/apply-patches.sh" --android \
+      >"$fixture_root/hook-replay.log" 2>&1; then
+    fail "Android patching ignored a failed hook descendant"
+  fi
+  [[ -f "$nested_chromium_root/hook-finished" ]] || fail "Android patching released the lock before its hook finished"
+  [[ ! -e "$nested_chromium_root/.aegis-ci-lock" ]] || fail "Android patching retained the lock after its hook finished"
+  rm "$hook"
+  git -C "$nested_src" reset -q --hard "$nested_base_sha"
+fi
+for checkout in "$nested_src" "$nested_v8"; do
+  git -C "$checkout" config --unset user.email
+  git -C "$checkout" config --unset user.name
+done
 (
   cd "$fixture_root/nested"
-  CHROMIUM_ROOT=chromium AEGIS_PATCH_DIR=/should-not-use \
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 EMAIL= CHROMIUM_ROOT=chromium AEGIS_PATCH_DIR=/should-not-use \
     bash "$android_browser/scripts/apply-patches.sh" --android >/dev/null
 )
+for checkout in "$nested_src" "$nested_v8"; do
+  assert_eq 'aegis-ci@users.noreply.github.com' "$(git -C "$checkout" show -s --format=%ce)" "Android patch committer"
+done
 assert_eq 'root patched' "$(tr -d '\n' < "$nested_src/root-state.txt")" "Android Chromium 补丁序列"
 assert_eq 'v8 patched' "$(tr -d '\n' < "$nested_v8/v8-state.txt")" "Android V8 补丁序列"
 [[ ! -e "$nested_chromium_root/.aegis-ci-lock" ]] || fail "Android 补丁命令未释放锁"
