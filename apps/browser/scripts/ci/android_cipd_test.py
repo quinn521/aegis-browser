@@ -32,11 +32,7 @@ class AndroidCipdTests(unittest.TestCase):
         self.payload.write_bytes(b'fixed jar')
         self.source = self.site / 'src'
         self.deps = self.source / 'DEPS'
-        self.deps.write_text('deps = {}')
         self.git('init', '-q')
-        self.git('add', 'DEPS')
-        self.commit()
-        self.commit_id = self.git('rev-parse', 'HEAD')
         self.pins = self.site / 'pins.json'
         self.inputs = self.site / 'build-inputs.json'
         self.pin = self.make_archive('chromium/third_party/android_build_tools/bundletool',
@@ -54,6 +50,12 @@ class AndroidCipdTests(unittest.TestCase):
                  '-c', 'commit.gpgSign=false', 'commit', '-qm', 'fixture')
 
     def write_pins(self):
+        selectors = [{'package': row['package'], 'version': row['instance_id']} for row in self.packages]
+        declarations = {self.subdir: {'dep_type': 'cipd', 'packages': selectors}}
+        self.deps.write_text('deps = ' + repr(declarations))
+        self.git('add', 'DEPS')
+        self.commit()
+        self.commit_id = self.git('rev-parse', 'HEAD')
         self.inputs.write_text(json.dumps({self.subdir: [pin['package'] for pin in self.packages]}))
         self.pins.write_text(json.dumps({'chromiumCommit': self.commit_id, 'depsBlob': self.git('rev-parse', 'HEAD:DEPS'),
                                         'packages': {self.subdir: [dict(pin, version=pin['instance_id']) for pin in self.packages]}}))
@@ -604,6 +606,31 @@ PYTHON"""),
                 self.pins.write_text(json.dumps(pins))
                 with self.assertRaisesRegex(ValueError, 'DEPS blob|instance ID'):
                     cipd.read_package_pins(self.commit_id)
+
+    def test_linux_x64_selectors_use_vars_and_match_each_package_in_its_directory(self):
+        contents = """vars = {'revision': Str('2@1'), 'prefix': 'infra/tools/'}
+deps = {'src/tool': {'dep_type': 'cipd', 'packages': [
+    {'package': Var('prefix') + 'bin/${{platform}}', 'version': 'version:' + Var('revision')}]}}"""
+        row = {'package': 'infra/tools/bin/linux-amd64', 'version': 'version:2@1'}
+        cipd.check_deps_selectors(contents, {'src/tool': [row]})
+        for path, overrides in [('src/moved', {}), ('src/tool', {'package': 'infra/tools/other'}),
+                                ('src/tool', {'version': 'version:1@9'})]:
+            with self.subTest(path=path, overrides=overrides), self.assertRaisesRegex(ValueError, 'Chromium DEPS'):
+                cipd.check_deps_selectors(contents, {path: [{**row, **overrides}]})
+
+    def test_source_roll_cannot_accept_a_previous_installed_package(self):
+        # The runner and pin file still agree on an old immutable instance.
+        new_instance = base64.urlsafe_b64encode(b'Z' * 32 + bytes([2])).decode()
+        self.deps.write_text(self.deps.read_text().replace(self.pin['instance_id'], new_instance))
+        self.git('add', 'DEPS')
+        self.commit()
+        self.commit_id = self.git('rev-parse', 'HEAD')
+        pins = json.loads(self.pins.read_text())
+        pins.update(chromiumCommit=self.commit_id, depsBlob=self.git('rev-parse', 'HEAD:DEPS'))
+        self.pins.write_text(json.dumps(pins))
+        with self.assertRaisesRegex(ValueError, 'selectors differ from Chromium DEPS'):
+            self.verify()
+        self.assertEqual(list(self.job.iterdir()), [])
 
     def test_immutable_version_must_match_the_resolved_pin(self):
         pins = json.loads(self.pins.read_text())

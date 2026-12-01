@@ -1,5 +1,6 @@
 """Verify installed Android host tools against the CIPD archives pinned for Chromium."""
 import argparse
+import ast
 from contextlib import contextmanager, nullcontext
 import base64
 import hashlib
@@ -321,7 +322,50 @@ def scoped_git_trust(source, git, git_env):
     return args
 
 
-def checked_source_head(source, git, chromium_commit, deps_blob):
+def check_deps_selectors(contents, required):
+    """Read only the package declarations for the pinned Linux x64 tool sets."""
+    def fields(node):
+        if not isinstance(node, ast.Dict):
+            raise ValueError('Expected a dictionary in Chromium DEPS')
+        return {ast.literal_eval(key): value for key, value in zip(node.keys, node.values, strict=True)}
+
+    assignments = {stmt.targets[0].id: stmt.value for stmt in ast.parse(contents).body
+                   if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)}
+    variables = fields(assignments['vars']) if 'vars' in assignments else {}
+    deps = fields(assignments['deps'])
+
+    def string(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return string(node.left) + string(node.right)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and len(node.args) == 1 and not node.keywords:
+            value = ast.literal_eval(node.args[0])
+            if node.func.id == 'Var' and isinstance(value, str) and value in variables:
+                return string(variables[value])
+            if node.func.id == 'Str' and isinstance(value, str):
+                return value
+        raise ValueError('Unsupported package selector expression in Chromium DEPS')
+
+    for path, pins in required.items():
+        if path not in deps:
+            raise ValueError(f'Missing CIPD path in Chromium DEPS: {path}')
+        entry = fields(deps[path])
+        packages = entry.get('packages')
+        if string(entry.get('dep_type')) != 'cipd' or not isinstance(packages, ast.List):
+            raise ValueError(f'Expected CIPD packages in Chromium DEPS: {path}')
+        selectors = []
+        for package in packages.elts:
+            row = fields(package)
+            name = string(row.get('package'))
+            for key, value in (('platform', 'linux-amd64'), ('arch', 'amd64'), ('os', 'linux')):
+                name = name.replace('${{' + key + '}}', value)
+            selectors.append((name, string(row.get('version'))))
+        if sorted(selectors) != sorted((pin['package'], pin['version']) for pin in pins):
+            raise ValueError(f'Android package selectors differ from Chromium DEPS: {path}')
+
+
+def checked_source_head(source, git, chromium_commit, deps_blob, required=None):
     deps = source / 'DEPS'
     git_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
 
@@ -348,14 +392,16 @@ def checked_source_head(source, git, chromium_commit, deps_blob):
                     ['hash-object', '--no-filters', str(deps)]):
         if query(*command) != deps_blob:
             raise ValueError('Chromium DEPS differs from the Android tool package pins')
+    if required is not None:
+        check_deps_selectors(query('cat-file', 'blob', deps_blob), required)
     return head
 
 
 def verify_installation(source, site, profile, chromium_commit, expected_head, pins, archives, git, cipd, staging):
-    source_head = checked_source_head(source, git, chromium_commit, pins['depsBlob'])
+    required = required_packages(pins, profile)
+    source_head = checked_source_head(source, git, chromium_commit, pins['depsBlob'], required)
     if source_head != expected_head:
         raise ValueError('Chromium HEAD differs from the source verification result')
-    required = required_packages(pins, profile)
     snapshots = {subdir: directory_snapshot(package_directory(source, subdir)) for subdir in required}
     with tempfile.TemporaryDirectory(prefix='aegis-cipd-', dir=staging.parent) as temp:
         temp = Path(temp)

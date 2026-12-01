@@ -107,8 +107,13 @@ git --no-replace-objects ls-tree -rz "$product_head" -- apps/browser |
 job=$(python3 -IB -c 'from pathlib import Path
 from runpy import run_path
 import sys, tempfile
-parent = run_path("apps/browser/scripts/ci/android_cipd.py")["trusted_build_directory"](Path(sys.argv[1]))
+verify_parent = run_path("apps/browser/scripts/ci/android_cipd.py")["trusted_build_directory"]
+parent = verify_parent(Path(sys.argv[1]))
 print(tempfile.mkdtemp(prefix="aegis-android.", dir=parent))' "${ANDROID_JOB_TMPDIR:-${TMPDIR:-/tmp}}")
+export TMPDIR="$job" PYTHONPYCACHEPREFIX="$job/pycache"
+mkdir -m 700 -- "$PYTHONPYCACHEPREFIX"
+unset PYTHONPATH PYTHONHOME
+export PYTHONNOUSERSITE=1
 printf '%s\n' "$product_head" >"$job/product-head"
 android_pin=$(python3 -B -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')
 mkdir -- "$CHROMIUM_ROOT"
