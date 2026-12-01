@@ -114,7 +114,8 @@ GCLIENT
     [[ "$(git -C src rev-parse HEAD)" = "$android_pin" ]]
     [[ "$(git -C src hash-object --no-filters DEPS)" = "$(git -C src rev-parse "$android_pin:DEPS")" ]]
   )
-  AEGIS_COMMIT_FILE="$job/android-pin" AEGIS_PATCH_DIR="$patch_dir" \
+  GIT_COMMITTER_NAME='Aegis Android Build' GIT_COMMITTER_EMAIL='android-build@example.invalid' \
+    AEGIS_COMMIT_FILE="$job/android-pin" AEGIS_PATCH_DIR="$patch_dir" \
     AEGIS_SERIES_FILE="$patch_dir/series" AEGIS_V8_PATCH_DIR="$patch_dir/v8" \
     AEGIS_V8_SERIES_FILE="$patch_dir/v8/series" bash apps/browser/scripts/apply-patches.sh
   flock --shared 8
@@ -166,7 +167,10 @@ The helper acquires the lock after the restoration subshell exits. It removes th
 gperf exclusions from the src solution. Reacquire the exclusive site lock for the x64 sync and
 patch replay shown above, using the existing `.gclient` in place of the fresh-site configuration.
 Keep the lock file in place between runs. If sync and verification use separate accounts, provision
-write access for the sync account and read access for the verifier.
+write access for the sync account and read access for the verifier. When the two accounts differ,
+authorize the exact Chromium and V8 checkout paths with Git's `safe.directory` settings for the
+verification job. Use absolute paths in a job-local `GIT_CONFIG_GLOBAL` file or `GIT_CONFIG_COUNT`
+entries. The CIPD verifier carries the matching Chromium path into its isolated Git queries.
 Use gclient's copy-mode installation and keep the depot_tools CIPD client on PATH.
 For a mounted solution, pass its actual directory as `--source` and the original gclient installation root
 as `--site-root`. The verifier reads package registration at the installation root and payload files at the mount.

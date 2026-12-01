@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 from pathlib import Path, PurePosixPath
 import shutil
 import stat
@@ -86,6 +87,24 @@ def private_member(root, relative):
     return dest
 
 
+@contextmanager
+def installed_regular_file(path, expected, error):
+    if not stat.S_ISREG(expected.st_mode):
+        raise ValueError(f'{error}: {path}')
+    flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(path, flags)
+    try:
+        actual = os.fstat(fd)
+        if (not stat.S_ISREG(actual.st_mode) or not os.path.samestat(actual, expected) or
+                (actual.st_mode, actual.st_size, actual.st_ctime_ns) !=
+                (expected.st_mode, expected.st_size, expected.st_ctime_ns)):
+            raise ValueError(f'{error}: {path}')
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(fd)
+
+
 def verify_archive(archive, directory, pin, output=None):
     """Authenticate the reference before opening any installed file it names."""
     package = pin['package']
@@ -132,13 +151,14 @@ def verify_archive(archive, directory, pin, output=None):
                         (os.name == 'posix' and stat.S_IMODE(actual.st_mode) != (0o444 | execute)) or actual.st_size != item.file_size or
                         actual.st_mode & 0o111 != execute or (execute and not os.access(path, os.X_OK))):
                     raise ValueError(f'Installed package file type, size or mode differs: {path}')
-                if execute and sys.platform.startswith('linux') and 'security.capability' in os.listxattr(path):
-                    raise ValueError(f'Installed executable has unexpected Linux file capabilities: {path}')
                 dest = private_member(output, relative) if output is not None else None
                 # The authenticated input stream supplies both the digest and the
                 # job's independent copy. Mismatches discard the staging tree.
-                with (contents.open(item) as expected, path.open('rb') as installed,
+                with (contents.open(item) as expected,
+                      installed_regular_file(path, actual, 'Installed package file changed') as installed,
                       dest.open('xb') if dest is not None else nullcontext() as private):
+                    if execute and sys.platform.startswith('linux') and 'security.capability' in os.listxattr(installed.fileno()):
+                        raise ValueError(f'Installed executable has unexpected Linux file capabilities: {path}')
                     if stream_digest(expected, private) != stream_digest(installed):
                         raise ValueError(f'Installed package bytes differ: {path}')
                 if dest is not None:
@@ -155,7 +175,7 @@ def verify_archive(archive, directory, pin, output=None):
                         relative.as_posix() in checked or (os.name == 'posix' and stat.S_IMODE(metadata.st_mode) != 0o444) or
                         metadata.st_size > 4096):
                     raise ValueError(f'Installed package version file differs: {path}')
-                with path.open('rb') as version:
+                with installed_regular_file(path, metadata, 'Installed package version file differs') as version:
                     data = version.read(4097)
                 expected_version = {'package_name': package, 'instance_id': identity}
                 try:
@@ -180,8 +200,23 @@ def run_tool(argv, *, env=None):
 
 def read_package_pins(chromium_commit):
     pins = json.loads(PINS.read_text(encoding='utf-8'))
-    if chromium_commit != pins['chromiumCommit']:
+    if chromium_commit != pins.get('chromiumCommit'):
         raise ValueError('No Android CIPD pins for this Chromium commit')
+    blob = pins.get('depsBlob')
+    if not isinstance(blob, str) or not re.fullmatch(r'[0-9a-f]{40}', blob):
+        raise ValueError('Invalid Chromium DEPS blob in Android CIPD pins')
+    if not isinstance(pins.get('packages'), dict) or not pins['packages']:
+        raise ValueError('No Android CIPD packages')
+    for directory, packages in pins['packages'].items():
+        if not relative_path(directory).relative_to('src').parts or not isinstance(packages, list) or not packages:
+            raise ValueError(f'Invalid CIPD package directory: {directory}')
+        for pin in packages:
+            identity = pin.get('instance_id') if isinstance(pin, dict) else None
+            # 32 digest bytes and the SHA-256 algorithm byte encode to 44
+            # base64url characters, without padding.
+            if (not isinstance(identity, str) or not re.fullmatch(r'[A-Za-z0-9_-]{44}', identity)
+                    or base64.urlsafe_b64decode(identity)[-1] != 2):
+                raise ValueError(f'Invalid CIPD SHA-256 instance ID: {directory}')
     return pins
 
 
@@ -235,12 +270,43 @@ def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, 
             return {**receipt, 'toolRoot': str(root)}
 
 
+def scoped_git_trust(source, git, git_env):
+    # Query only the operator's exact safe.directory decisions outside any
+    # checkout. Do not carry repository selectors or other job config into Git.
+    if not any(name in os.environ for name in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_COUNT')):
+        return []
+    config = Path(os.environ.get('GIT_CONFIG_GLOBAL') or os.devnull).absolute()
+    env = {**git_env, 'GIT_CONFIG_GLOBAL': str(config),
+           'GIT_CONFIG_NOSYSTEM': '1'}
+    for name, value in os.environ.items():
+        if name == 'GIT_CONFIG_COUNT' or re.fullmatch(r'GIT_CONFIG_(?:KEY|VALUE)_\d+', name):
+            env[name] = value
+    command = [git, '--no-pager', '-C', source.anchor, 'config', '--no-includes',
+               '--null', '--get-all', 'safe.directory']
+    try:
+        values = run_tool(command, env=env).removesuffix('\0').split('\0')
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 1:
+            raise
+        return []
+    # An empty entry clears earlier grants in Git's configuration order.
+    trusted = False
+    for value in values:
+        if not value:
+            trusted = False
+        elif value == str(source):
+            trusted = True
+    return ['-c', f'safe.directory={source}'] if trusted else []
+
+
 def checked_source_head(source, git, chromium_commit, deps_blob):
     deps = source / 'DEPS'
-    git_command = [git, '--no-replace-objects', '-C', str(source)]
     git_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
 
     git_env['GIT_NO_LAZY_FETCH'] = '1'
+    git_command = [git, '--no-replace-objects', *scoped_git_trust(source, git, git_env), '-C', str(source)]
+    if 'GIT_CONFIG_GLOBAL' in os.environ:
+        git_env['GIT_CONFIG_GLOBAL'] = os.devnull
 
     def query(*args):
         return run_tool([*git_command, *args], env=git_env).strip()

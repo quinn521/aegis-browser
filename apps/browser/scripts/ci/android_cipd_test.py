@@ -561,6 +561,50 @@ PYTHON"""),
             with self.assertRaisesRegex(ValueError, 'No Android CIPD pins'):
                 cipd.read_package_pins('0' * 40)
 
+    def test_offline_pin_loader_checks_blob_and_immutable_instance(self):
+        original = self.pins.read_bytes()
+        wrong_algorithm = base64.urlsafe_b64encode(bytes(33)).decode()
+        fields = [('depsBlob', None), ('depsBlob', 'not-a-git-blob'), ('instance_id', None),
+                  ('instance_id', 'latest'), ('instance_id', wrong_algorithm)]
+        for field, invalid in fields:
+            with self.subTest(field=field, invalid=invalid), patch.object(cipd, 'PINS', self.pins):
+                pins = json.loads(original)
+                entry = pins if field == 'depsBlob' else pins['packages'][self.subdir][0]
+                if invalid is None:
+                    del entry[field]
+                else:
+                    entry[field] = invalid
+                self.pins.write_text(json.dumps(pins))
+                with self.assertRaisesRegex(ValueError, 'DEPS blob|instance ID'):
+                    cipd.read_package_pins(self.commit_id)
+
+    def test_installed_stream_checks_descriptor_identity_before_reading(self):
+        expected = self.payload.lstat()
+        other = self.job / 'other.jar'
+        other.write_bytes(self.payload.read_bytes())
+        with patch.object(cipd.os, 'fstat', return_value=other.stat()):
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                with cipd.installed_regular_file(self.payload, expected, 'changed'):
+                    self.fail('mismatched descriptor must not be read')
+
+    def test_job_scoped_git_trust_only_forwards_the_exact_checkout(self):
+        config = self.job / 'job.gitconfig'
+        config.write_text(f'[safe]\n\tdirectory = {self.source}\n')
+        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        exact = ['-c', f'safe.directory={self.source}']
+        with patch.dict(os.environ, {**env, 'GIT_CONFIG_GLOBAL': str(config)}, clear=True):
+            self.assertEqual(cipd.scoped_git_trust(self.source, 'git', env), exact)
+            with patch.dict(os.environ, {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'safe.directory',
+                                         'GIT_CONFIG_VALUE_0': ''}):
+                self.assertEqual(cipd.scoped_git_trust(self.source, 'git', env), [])
+            config.write_text('[safe]\n\tdirectory = *\n')
+            self.assertEqual(cipd.scoped_git_trust(self.source, 'git', env), [])
+            with patch.dict(os.environ, {'GIT_CONFIG_COUNT': '2', 'GIT_CONFIG_KEY_0': 'core.worktree',
+                                         'GIT_CONFIG_VALUE_0': str(self.job), 'GIT_CONFIG_KEY_1': 'safe.directory',
+                                         'GIT_CONFIG_VALUE_1': str(self.source)}):
+                self.assertEqual(cipd.scoped_git_trust(self.source, 'git', env), exact)
+                self.assertEqual(self.verify()['sourceHead'], self.commit_id)
+
     def test_profiles_select_runtime_and_packaging_tools(self):
         pins = json.loads(cipd.PINS.read_text())
         for profile in ('apk', 'internal', 'aab'):
