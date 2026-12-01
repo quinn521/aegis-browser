@@ -658,6 +658,15 @@ deps = {'src/tool': {'dep_type': 'cipd', 'packages': [
         with self.assertRaisesRegex(ValueError, 'pinned digest'):
             cipd.check_offline_resolutions(lock, pins, required)
 
+    def test_complete_resolutions_reject_a_tag_replaced_by_its_instance(self):
+        lock = self.site / 'resolved-versions.txt'
+        lock.write_text(f"{self.pin['package']}\n\tversion:1\n\t{self.pin['instance_id']}\n")
+        pins = {'resolvedVersionsSha256': hashlib.sha256(lock.read_bytes()).hexdigest()}
+        required = {self.subdir: [dict(self.pin, version=self.pin['instance_id'])]}
+        cipd.check_offline_resolutions(lock, pins, required)
+        with self.assertRaisesRegex(ValueError, 'selectors differ'):
+            cipd.check_offline_resolutions(lock, pins, required, complete=True)
+
     def test_offline_resolution_requires_a_bounded_regular_file(self):
         record = self.site / 'resolved-versions.txt'
         tagged = {self.subdir: [dict(self.pin, version='version:1')]}

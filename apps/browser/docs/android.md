@@ -77,7 +77,7 @@ Related public documents: [Browser README](../README.md) and [fork architecture]
 
 Start in the product Git checkout on Linux, using x64 depot_tools and Python in either native
 x64 userspace or the ARM64 runner's QEMU x64 environment. Set `CHROMIUM_ROOT` to an absolute,
-new directory on the build volume. This preparation uses the Android pin directly.
+site path on the build volume. Run the preparation and the applicable site steps in the same Bash session.
 Use a dedicated product checkout owned by the build account and keep it exclusive for this job.
 The recipe reads the selected commit directly and runs its scripts from a new private tree.
 The available profiles are `apk`, `internal` (including instrumentation) and `aab` (including bundletool).
@@ -93,7 +93,7 @@ for name in $local_git_vars; do
 done
 unset GIT_NAMESPACE
 export GIT_NO_REPLACE_OBJECTS=1
-export CHROMIUM_ROOT="${CHROMIUM_ROOT:?set the absolute path for the new Android gclient site}"
+export CHROMIUM_ROOT="${CHROMIUM_ROOT:?set the absolute path for the Android gclient site}"
 [[ "$CHROMIUM_ROOT" = /* ]]
 [[ "$(uname -s)" = Linux ]]
 [[ "$(vpython3 "$(dirname "$(command -v gclient)")/detect_host_arch.py")" = x64 ]]
@@ -131,7 +131,13 @@ git ls-tree -rz "$product_head" -- apps/browser |
 cd -- "$product"
 printf '%s\n' "$product_head" >"$job/product-head"
 android_pin=$(python3 -B -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')
-# Reserve the fresh site underneath a trusted canonical parent. Existing sites use the migration below.
+printf '%s\n' "$android_pin" >"$job/android-pin"
+patch_dir="$PWD/apps/browser/patches-android"
+```
+
+For a **new site**, reserve a private directory and write its initial configuration.
+
+```bash
 CHROMIUM_ROOT=$(python3 -ISB -c 'from pathlib import Path
 from runpy import run_path
 import sys
@@ -140,13 +146,54 @@ verify_parent = run_path("apps/browser/scripts/ci/android_cipd.py")["trusted_bui
 site = verify_parent(requested.parent) / requested.name
 site.mkdir(mode=0o700)
 print(site)' "$CHROMIUM_ROOT")
-printf '%s\n' "$android_pin" >"$job/android-pin"
-patch_dir="$PWD/apps/browser/patches-android"
 cat >"$CHROMIUM_ROOT/.gclient" <<'GCLIENT'
 solutions = [{"name": "src", "url": "https://chromium.googlesource.com/chromium/src.git",
               "managed": True, "custom_deps": {}, "custom_vars": {}}]
 target_os = ["android"]
 GCLIENT
+```
+
+For an **existing site**, keep the runner's configuration and restore the pinned DEPS under its
+exclusive lock. This accepts the pinned bytes or the single known gperf substitution.
+
+```bash
+CHROMIUM_ROOT=$(python3 -ISB -c 'from pathlib import Path
+from runpy import run_path
+import os, sys
+verify_site = run_path("apps/browser/scripts/ci/android_cipd.py")["trusted_build_directory"]
+site = verify_site(Path(sys.argv[1]))
+entry = site.stat()
+if entry.st_uid != os.geteuid() or entry.st_mode & 0o022:
+    sys.exit("Use a site owned by the sync account with exclusive write access")
+print(site)' "$CHROMIUM_ROOT")
+(
+  source apps/browser/scripts/common.sh
+  lock_chromium_cipd_site
+  src="$CHROMIUM_ROOT/src"
+  [[ -d "$src" && ! -L "$src" && "$(git -C "$src" rev-parse --show-toplevel)" = "$src" ]]
+  expected=$(git -C "$src" rev-parse "$android_pin:DEPS")
+  [[ "$(git -C "$src" rev-parse HEAD:DEPS)" = "$expected" ]]
+  [[ "$(git -C "$src" rev-parse :DEPS)" = "$expected" ]]
+  [[ -f "$src/DEPS" && ! -L "$src/DEPS" ]]
+  actual=$(git -C "$src" hash-object --no-filters DEPS)
+  if [[ "$actual" != "$expected" ]]; then
+    legacy=$(git -C "$src" cat-file blob "$expected" |
+      sed 's@infra/3pp/tools/gperf/${{platform}}@infra/3pp/tools/gperf/linux-amd64@g' |
+      git -C "$src" hash-object --stdin)
+    [[ "$actual" = "$legacy" ]]
+  fi
+  git -C "$src" update-index --no-skip-worktree -- DEPS
+  if [[ "$actual" != "$expected" ]]; then
+    git -C "$src" restore --source="$android_pin" --worktree -- DEPS
+    [[ "$(git -C "$src" hash-object --no-filters DEPS)" = "$expected" ]]
+  fi
+)
+```
+
+For **either site**, enable the required dependencies, sync and apply the Chromium and V8 patches.
+The setup helper releases its lock before the sync takes the exclusive lock.
+
+```bash
 bash apps/browser/scripts/enable-android-gclient.sh
 (
   exec 8<> "$CHROMIUM_ROOT/.aegis-cipd.lock"
@@ -171,66 +218,9 @@ bash apps/browser/scripts/enable-android-gclient.sh
 ```
 
 This source and CIPD verification sync suppresses pre-DEPS and post-sync hooks. A build that
-needs hooks runs its reviewed Chromium hooks only after source and tool verification, with the
+needs hooks runs its reviewed Chromium hooks after source and tool verification, with the
 verified tools mounted at the corresponding Chromium paths. The build consumer owns that step.
 
-Use the Chromium commit from the product's Android pin even if patches have been applied.
-On native x64 and ARM64/QEMU builders, use a checkout synced by Linux x64 gclient with the pinned DEPS bytes.
-The older native ARM64 sync rewrites the gperf selector in DEPS and sets Git's skip-worktree flag.
-On an existing runner, keep the site's `.gclient` and work from the private product tree prepared above.
-Take the exclusive site lock before comparing or restoring DEPS. The following migration accepts
-the pinned file or the single known gperf substitution and preserves other local edits by stopping.
-
-```bash
-set -euo pipefail
-export DEPOT_TOOLS_UPDATE=0
-# Use the checkout's own index, object database and worktree. Preserve protected Git configuration.
-local_git_vars=$(git rev-parse --local-env-vars)
-for name in $local_git_vars; do
-  case "$name" in GIT_CONFIG_COUNT|GIT_CONFIG_PARAMETERS) continue ;; esac
-  unset "$name"
-done
-unset GIT_NAMESPACE
-export GIT_NO_REPLACE_OBJECTS=1
-export CHROMIUM_ROOT="${CHROMIUM_ROOT:?Set the existing Android site}"
-[[ "$CHROMIUM_ROOT" = /* ]]
-CHROMIUM_ROOT=$(python3 -ISB -c 'from pathlib import Path
-from runpy import run_path
-import os, sys
-verify_site = run_path("apps/browser/scripts/ci/android_cipd.py")["trusted_build_directory"]
-site = verify_site(Path(sys.argv[1]))
-entry = site.stat()
-if entry.st_uid != os.geteuid() or entry.st_mode & 0o022:
-    sys.exit("Use a site owned by the sync account with exclusive write access")
-print(site)' "$CHROMIUM_ROOT")
-android_pin=$(python3 -B -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')
-(
-  source apps/browser/scripts/common.sh
-  lock_chromium_cipd_site
-  src="$CHROMIUM_ROOT/src"
-  [[ -d "$src" && ! -L "$src" && "$(git -C "$src" rev-parse --show-toplevel)" = "$src" ]]
-  expected=$(git -C "$src" rev-parse "$android_pin:DEPS")
-  [[ "$(git -C "$src" rev-parse HEAD:DEPS)" = "$expected" ]]
-  [[ "$(git -C "$src" rev-parse :DEPS)" = "$expected" ]]
-  [[ -f "$src/DEPS" && ! -L "$src/DEPS" ]]
-  actual=$(git -C "$src" hash-object --no-filters DEPS)
-  if [[ "$actual" != "$expected" ]]; then
-    legacy=$(git -C "$src" cat-file blob "$expected" |
-      sed 's@infra/3pp/tools/gperf/${{platform}}@infra/3pp/tools/gperf/linux-amd64@g' |
-      git -C "$src" hash-object --stdin)
-    [[ "$actual" = "$legacy" ]]
-  fi
-  git -C "$src" update-index --no-skip-worktree -- DEPS
-  if [[ "$actual" != "$expected" ]]; then
-    git -C "$src" restore --source="$android_pin" --worktree -- DEPS
-  fi
-)
-bash apps/browser/scripts/enable-android-gclient.sh
-```
-
-The helper acquires the lock after the restoration subshell exits. It removes the legacy mold and
-gperf exclusions from the src solution. Reacquire the exclusive site lock for the x64 sync and
-patch replay shown above, using the existing `.gclient` in place of the fresh-site configuration.
 Keep the lock file in place between runs. If sync and verification use separate accounts, provision
 write access for the sync account and read access for the verifier. When the two accounts differ,
 authorize the exact Chromium and V8 checkout paths with Git's `safe.directory` settings for the

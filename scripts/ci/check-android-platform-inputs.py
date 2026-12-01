@@ -28,7 +28,7 @@ def main():
         raise ValueError("Invalid Android Chromium commit")
     cipd = runpy.run_path("apps/browser/scripts/ci/android_cipd.py")
     package_pins = cipd["read_package_pins"](pin["commit"])
-    cipd["check_offline_resolutions"](cipd["PINS"].with_suffix(".versions"), package_pins, package_pins["packages"])
+    cipd["check_offline_resolutions"](cipd["PINS"].with_suffix(".versions"), package_pins, package_pins["packages"], complete=True)
     profiles = {profile: sum(map(len, cipd["required_packages"](package_pins, profile).values()))
                 for profile in ("apk", "internal", "aab")}
     patch_names = candidate["series"](patches)
