@@ -17,6 +17,7 @@ import plistlib
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -542,7 +543,7 @@ def android_deps_selectors(declarations):
     return defaults, selectors
 
 
-def verify_android_tool_versions(src, overrides, sync_source=None, protocol=None):
+def verify_android_tool_versions(src, overrides, sync_source=None, protocol=None, *, selection=None):
     controls = {'checkout_android', 'checkout_x64', 'checkout_linux', 'checkout_pgo_profiles', 'non_git_source', 'host_cpu', 'host_os'}
     candidates = overrides.keys() - controls
     if not candidates:
@@ -555,6 +556,10 @@ def verify_android_tool_versions(src, overrides, sync_source=None, protocol=None
         selected = candidates & (selectors | {name for name in candidates if name.endswith(('_version', '_revision', '_package'))})
         unresolved = selected - defaults.keys()
         if unresolved:
+            profile, exclusions = selection or (overrides, set())
+            env = os.environ if sync_source and sync_source[1] else dict(os.environ, GIT_NO_LAZY_FETCH='1')
+            inactive, _, _, _ = android_gitlink_plan(root, 'src', {}, profile, env, pinned_revision=pin)
+            inactive.update(exclusions)
             # Search the DEPS files named by the pinned Chromium commit. Variable
             # names do not always carry the declaring project's name.
             for statement in declarations.body:
@@ -568,7 +573,9 @@ def verify_android_tool_versions(src, overrides, sync_source=None, protocol=None
                         raise ValueError('Unsafe recursive Android DEPS path')
                     if not unresolved:
                         break
-                    row = git(root, 'ls-tree', pin, '--', str(path))
+                    if str(path) in inactive:
+                        continue
+                    row = git(root, 'ls-tree', pin, '--', str(path), env=env)
                     if not row.startswith('160000 commit '):
                         continue
                     child_pin = row.split()[2]
@@ -749,7 +756,8 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
             protocol = solution.get('protocol_override')
             if sync_source and sync_source[1]:
                 sync_source = (sync_source[0], gclient_repository_url(solution.get('url', sync_source[1]), protocol))
-            verify_android_tool_versions(src, solution.get('custom_vars') or {}, sync_source, protocol)
+            verify_android_tool_versions(src, solution.get('custom_vars') or {}, sync_source, protocol,
+                                         selection=(variables, excluded_deps))
         if solution.get('deps_file', 'DEPS') != 'DEPS':
             raise ValueError(f'Android sync requires the default Chromium DEPS file in {gclient}')
         if (variables['host_cpu'] != 'x64' or variables['host_os'] != 'linux'
@@ -803,17 +811,18 @@ def verify_generated_android_gn_args(checkout, declarations, variables, evaluate
     return hashlib.sha256(generated).hexdigest()
 
 
-def android_gitlink_plan(checkout, gclient_path, inherited, profile, env):
+def android_gitlink_plan(checkout, gclient_path, inherited, profile, env, *, pinned_revision=None):
     """Read the checked-in Git dependency metadata for the Linux Android configuration."""
+    revision = pinned_revision or 'HEAD'
     modules = ConfigParser(interpolation=None, strict=False)
-    if git(checkout, 'ls-tree', 'HEAD', '--', '.gitmodules', env=env):
+    if git(checkout, 'ls-tree', revision, '--', '.gitmodules', env=env):
         # git config strips the quotes used by gclient's expression parser.
-        modules.read_string(git(checkout, 'show', 'HEAD:.gitmodules', env=env))
+        modules.read_string(git(checkout, 'show', f'{revision}:.gitmodules', env=env))
     variables = {}
     recursedeps = set()
     declarations = {}
-    if git(checkout, 'ls-tree', 'HEAD', '--', 'DEPS', env=env):
-        deps = ast.parse(git(checkout, 'show', 'HEAD:DEPS', env=env))
+    if git(checkout, 'ls-tree', revision, '--', 'DEPS', env=env):
+        deps = ast.parse(git(checkout, 'show', f'{revision}:DEPS', env=env))
         for statement in deps.body:
             if not isinstance(statement, ast.Assign):
                 continue
@@ -881,7 +890,9 @@ def android_gitlink_plan(checkout, gclient_path, inherited, profile, env):
             optional.add(module['path'])
         if module.getboolean('gclient-recursedeps', fallback=False):
             recursedeps.add(module['path'])
-    generated = verify_generated_android_gn_args(checkout, declarations, variables, evaluate) if gclient_path == 'src' else None
+    generated = None
+    if pinned_revision is None and gclient_path == 'src':
+        generated = verify_generated_android_gn_args(checkout, declarations, variables, evaluate)
     return optional, recursedeps, variables, generated
 
 
@@ -1232,21 +1243,46 @@ def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, stdout_pa
             raise RuntimeError(f'命令退出 {process.returncode}，见 {log.name}')
 
 
-def start_android_adb(config, evidence):
-    # The device lab owns its persistent server. Start it before entering the
-    # acceptance worker's subreaper so it survives successful device checks.
-    executable = config.get('androidAdb')
-    if 'androidAdb' in config and executable is None:
-        return  # The runner explicitly delegates device access to a remote service.
-    if executable is None:
-        sdk = os.environ.get('ANDROID_SDK_ROOT') or os.environ.get('ANDROID_HOME')
-        sdk_adb = Path(sdk) / 'platform-tools/adb' if sdk else None
-        executable = str(sdk_adb) if sdk_adb and sdk_adb.is_file() else shutil.which('adb')
-    if executable is None:
-        return  # Remote device services can run acceptance without a local SDK.
-    argv = command_argv([executable, 'start-server'], allow_path_lookup=False)
-    with (evidence / 'adb-start.log').open('x', encoding='utf-8') as output:
-        subprocess.run(argv, stdout=output, stderr=subprocess.STDOUT, check=True, timeout=60)
+def check_lab_adb(config, evidence):
+    if 'androidAdb' in config and config['androidAdb'] is None:
+        return  # Device service adapters manage their own remote connection.
+    # Use the ADB smart socket directly: an adb CLI probe can start a daemon
+    # on connection failure or kill a lab server on protocol-version mismatch.
+    spec = os.environ.get('ADB_SERVER_SOCKET')
+    if not spec:
+        host = os.environ.get('ANDROID_ADB_SERVER_ADDRESS') or 'localhost'
+        port = os.environ.get('ANDROID_ADB_SERVER_PORT') or '5037'
+        spec = f'tcp:{host}:{port}'
+    kind, _, address = spec.partition(':')
+    try:
+        if kind == 'tcp':
+            host, _, port = address.rpartition(':')
+            if not port.isascii() or not port.isdecimal() or not 0 < int(port) <= 65535:
+                raise ValueError('Invalid lab ADB TCP port')
+            connection = socket.create_connection((host.strip('[]') or 'localhost', int(port)), timeout=5)
+        elif kind in ('localfilesystem', 'localabstract') and address:
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        else:
+            raise ValueError('Unsupported lab ADB server socket')
+        with connection:
+            connection.settimeout(5)
+            if kind != 'tcp':
+                connection.connect(address if kind == 'localfilesystem' else '\0' + address)
+            connection.sendall(b'000chost:version')
+            with connection.makefile('rb') as stream:
+                reply = stream.read(12)
+            if not re.fullmatch(rb'OKAY0004[0-9a-fA-F]{4}', reply):
+                raise ValueError('Invalid host:version reply from the lab ADB service')
+    except OSError as error:
+        raise RuntimeError(f'Cannot connect to the lab-managed ADB service: {error}') from error
+    if config.get('androidAdb'):
+        # 'adb version' reads the local client version without contacting any server.
+        argv = command_argv([config['androidAdb'], 'version'], allow_path_lookup=False)
+        version = subprocess.check_output(argv, text=True, timeout=5)
+        match = re.search(r'^Android Debug Bridge version 1\.0\.(\d+)$', version, re.MULTILINE)
+        if not match or int(match[1]) != int(reply[8:], 16):
+            raise ValueError('Lab ADB client/server protocol mismatch; ask the lab to align versions')
+    (evidence / 'adb-preflight.log').write_text(f'host:version {reply[8:].decode("ascii")}\n', encoding='utf-8')
 
 
 def require_android_candidate_paths(out):
@@ -1500,7 +1536,7 @@ def build(name, evidence):
                     raise ValueError('候选包已生成，但未配置真实运行验收命令，不能标记通过')
                 acceptance = command_argv(acceptance, allow_path_lookup=False)
                 if name == 'android':
-                    start_android_adb(config, evidence)
+                    check_lab_adb(config, evidence)
                 receipt = evidence / 'acceptance.json'
                 run_command([*acceptance, '--artifact', artifact, '--source', src, '--out', out, '--evidence', evidence,
                      '--receipt', receipt, '--run-id', run_id,

@@ -222,6 +222,14 @@ solutions = [
 EOF
 }
 
+wait_before_retry() {
+  if [[ "$android_checkout" == 1 ]]; then
+    run_native_sync_worker sleep "$1"
+  else
+    sleep "$1"
+  fi
+}
+
 git_retry() {
   local attempt=1
   local fetch=(git)
@@ -242,7 +250,7 @@ git_retry() {
       return 1
     fi
     echo "retry in ${delay}s..."
-    sleep "$delay"
+    wait_before_retry "$delay"
     attempt=$((attempt + 1))
     delay=$((delay < 120 ? delay * 2 : 120))
   done
@@ -341,7 +349,7 @@ retry_gclient_operation() {
       return 1
     fi
     echo "$operation failed; retry in ${delay}s..."
-    sleep "$delay"
+    wait_before_retry "$delay"
     attempt=$((attempt + 1))
     delay=$((delay < 180 ? delay * 2 : 180))
   done

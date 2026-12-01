@@ -12,8 +12,10 @@ import tempfile
 import unittest
 import runpy
 import signal
+import socket
+import threading
 import time
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 spec = importlib.util.spec_from_file_location('candidate', Path(__file__).with_name('candidate.py'))
 ci = importlib.util.module_from_spec(spec)
@@ -359,24 +361,45 @@ finally:
             with self.assertRaises(ValueError):
                 ci.candidate_pin('mac', report, browser)
 
-    def test_android_adb_starts_before_supervised_device_acceptance(self):
-        with tempfile.TemporaryDirectory() as directory:
+    def test_shared_lab_adb_only_queries_existing_server(self):
+        with tempfile.TemporaryDirectory() as directory, socket.socket() as server:
+            server.bind(('127.0.0.1', 0))
+            server.listen()
+            server.settimeout(5)
             root = Path(directory)
-            # Run a portable stand-in for the ADB client using the real interpreter.
-            (root / 'start-server').write_text('print("ready")', encoding='utf-8')
-            previous = Path.cwd()
-            try:
-                os.chdir(root)
-                ci.start_android_adb({'androidAdb': sys.executable}, root)
-            finally:
-                os.chdir(previous)
-            self.assertEqual((root / 'adb-start.log').read_text().strip(), 'ready')
+            requests = []
 
-    def test_remote_device_service_does_not_start_a_local_adb(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(ci.shutil, 'which', side_effect=AssertionError):
-            root = Path(directory)
-            ci.start_android_adb({'androidAdb': None}, root)
-            self.assertFalse((root / 'adb-start.log').exists())
+            def serve():
+                with server.accept()[0] as connection, connection.makefile('rb') as stream:
+                    connection.settimeout(5)
+                    requests.append(stream.read(16))
+                    connection.sendall(b'OKAY00040029')
+
+            worker = threading.Thread(target=serve)
+            worker.start()
+            try:
+                with (patch.dict(os.environ, {'ADB_SERVER_SOCKET': f'tcp:127.0.0.1:{server.getsockname()[1]}'}),
+                      patch.object(subprocess, 'Popen', side_effect=AssertionError('ADB launcher invoked'))):
+                    ci.check_lab_adb({}, root)
+            finally:
+                worker.join(6)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(requests, [b'000chost:version'])
+            self.assertEqual((root / 'adb-preflight.log').read_text().strip(), 'host:version 0029')
+
+    def test_offline_lab_adb_fails_without_starting_a_server(self):
+        with tempfile.TemporaryDirectory() as directory, socket.socket() as offline:
+            offline.bind(('127.0.0.1', 0))
+            with (patch.dict(os.environ, {'ADB_SERVER_SOCKET': f'tcp:127.0.0.1:{offline.getsockname()[1]}'}),
+                  patch.object(subprocess, 'Popen', side_effect=AssertionError('ADB launcher invoked')),
+                  self.assertRaisesRegex(RuntimeError, 'lab-managed ADB')):
+                ci.check_lab_adb({}, Path(directory))
+            self.assertFalse((Path(directory) / 'adb-preflight.log').exists())
+
+    def test_remote_device_service_skips_adb_probe(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(socket, 'create_connection', side_effect=AssertionError):
+            ci.check_lab_adb({'androidAdb': None}, Path(directory))
+            self.assertFalse((Path(directory) / 'adb-preflight.log').exists())
 
     def test_acceptance_command_requires_absolute_executable(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1022,12 +1045,15 @@ finally:
             angle.mkdir(parents=True)
             for repo, declarations in ((angle, 'vars = {"vk_gl_cts_revision": "fixture-cts"}'),
                                        (dawn, 'vars = {"dawn_gn_version": "fixed"}'),
-                                       (src, 'recursedeps = ["src/third_party/angle", "src/third_party/dawn"]')):
+                                       (src, 'recursedeps = ["src/inactive", "src/third_party/angle", "src/third_party/dawn"]')):
                 ci.git(repo, 'init', '-q')
                 (repo / 'DEPS').write_text(declarations)
                 if repo == src:
                     ci.git(src, 'config', '-f', '.gitmodules', 'submodule.third_party/dawn.url', str(dawn))
                     ci.git(src, 'config', '-f', '.gitmodules', 'submodule.third_party/angle.url', str(angle))
+                    ci.git(src, 'config', '-f', '.gitmodules', 'submodule.inactive.path', 'inactive')
+                    ci.git(src, 'config', '-f', '.gitmodules', 'submodule.inactive.gclient-condition', 'False')
+                    ci.git(src, 'update-index', '--add', '--cacheinfo', '160000,' + '7' * 40 + ',inactive')
                     ci.git(src, 'add', '.gitmodules', 'third_party/angle', 'third_party/dawn')
                 ci.git(repo, 'add', 'DEPS')
                 ci.git(repo, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
@@ -1055,7 +1081,8 @@ finally:
                     else 'vars = {"dawn_gn_version": "fixed"}')
             yield repo, ast.parse(deps)
 
-        with patch.object(ci, 'pinned_deps_file', pinned), patch.object(ci, 'git', side_effect=[
+        with patch.object(ci, 'android_gitlink_plan', return_value=(set(), set(), {}, None)), \
+                patch.object(ci, 'pinned_deps_file', pinned), patch.object(ci, 'git', side_effect=[
                 '160000 commit ' + 'b' * 40 + '\tthird_party/dawn', 'https://mirror.invalid/dawn']):
             ci.verify_android_tool_versions(source, {'dawn_gn_version': 'fixed'},
                                             ('a' * 40, 'ssh://mirror.invalid/src'), 'ssh')
@@ -1110,10 +1137,10 @@ finally:
             config.write_text(f"target_os = ['android']\nsolutions = [{solution!r}]")
             with patch.object(ci, 'verify_android_tool_versions') as verify:
                 ci.android_gclient_profile(source, 'x64', verify_sync=True, sync_source=('a' * 40, 'unused'))
-                verify.assert_called_once_with(source, solution['custom_vars'], ('a' * 40, 'ssh://mirror.example.invalid/chromium.git'), 'ssh')
+                verify.assert_called_once_with(source, solution['custom_vars'], ('a' * 40, 'ssh://mirror.example.invalid/chromium.git'), 'ssh', selection=ANY)
                 verify.reset_mock()
                 ci.android_gclient_profile(source, 'x64', verify_sync=True, sync_source=('a' * 40, None))
-                verify.assert_called_once_with(source, solution['custom_vars'], ('a' * 40, None), 'ssh')
+                verify.assert_called_once_with(source, solution['custom_vars'], ('a' * 40, None), 'ssh', selection=ANY)
             solution['custom_hooks'] = [{'name': 'lastchange'}]
             config.write_text(f"target_os = ['android']\nsolutions = [{solution!r}]")
             with self.assertRaisesRegex(ValueError, 'unchanged Chromium DEPS hooks'):
