@@ -692,6 +692,7 @@ class CandidateTests(unittest.TestCase):
             root = Path(directory)
             gclient = root / '.gclient'
             gclient.write_text('import os\ncache_dir = os.path.expanduser("~/chromium")\n'
+                               'cache_dir = os.path.join("/Volumes/ssd", "git-cache")\n'
                                'mirror = "https://example.invalid/chromium"\n'
                                'solutions = [{"name": "src", "url": mirror}]\n'
                                'target_os = ["linux"]\n'

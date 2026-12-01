@@ -31,7 +31,8 @@ import {
   sep,
 } from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {spawnSync} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
+import {once} from 'node:events';
 import {
   macAppExecutableNameSync,
   macAppExecutablePath,
@@ -458,7 +459,19 @@ function verifyGnArgs(gnPath, args, expectedSha256) {
   return normalized;
 }
 
-function collectSourceSnapshot(outDir, androidProducerHost, expectedProductCommit, androidSourceBaseline) {
+function verifyAndroidSource(chromiumSrc, productCommit, androidProducerHost, androidSourceBaseline) {
+  const verificationArgs = ['-B', join(scriptDir, 'verify-build-source.py'), '--platform', 'android',
+    '--source', chromiumSrc, '--product-commit', productCommit];
+  if (androidSourceBaseline) {
+    verificationArgs.push('--source-baseline', androidSourceBaseline);
+  }
+  if (androidProducerHost) {
+    verificationArgs.push('--producer-host', androidProducerHost.platform, androidProducerHost.architecture);
+  }
+  return JSON.parse(run('python3', verificationArgs, repoRoot));
+}
+
+function collectSourceSnapshot(outDir, androidProducerHost, expectedProductCommit, androidSourceBaseline, verifiedAndroidSource) {
   const resolvedOutDir = realpathSync(outDir);
   const chromiumSrc = configuredChromiumSource();
   assert(
@@ -471,17 +484,8 @@ function collectSourceSnapshot(outDir, androidProducerHost, expectedProductCommi
   const product = gitIdentity(repoRoot);
   assert(!expectedProductCommit || product.sha === expectedProductCommit,
     'product checkout differs from the Android producer commit');
-  const verificationArgs = ['-B', join(scriptDir, 'verify-build-source.py'), '--platform', 'android',
-    '--source', chromiumSrc, '--product-commit', product.sha];
-  if (androidSourceBaseline) {
-    verificationArgs.push('--source-baseline', androidSourceBaseline);
-  }
-  if (androidProducerHost) {
-    verificationArgs.push('--producer-host', androidProducerHost.platform, androidProducerHost.architecture);
-  }
-  const androidVerification = android
-    ? JSON.parse(run('python3', verificationArgs, repoRoot))
-    : null;
+  const androidVerification = android ? (verifiedAndroidSource ??
+    verifyAndroidSource(chromiumSrc, product.sha, androidProducerHost, androidSourceBaseline)) : null;
   const pin = android
     ? {commit: androidVerification.chromiumBase, version: androidVerification.chromiumVersion}
     : {
@@ -633,8 +637,8 @@ function androidNinjaManifestEvidence(outDir) {
   return {fileCount: manifests.size, sha256: sha256Buffer(canonical(Object.fromEntries(manifests)))};
 }
 
-function collectBuildGraphSnapshot(outDir, androidProducerHost, expectedProductCommit, androidSourceBaseline) {
-  const input = collectSourceSnapshot(outDir, androidProducerHost, expectedProductCommit, androidSourceBaseline);
+function collectBuildGraphSnapshot(outDir, androidProducerHost, expectedProductCommit, androidSourceBaseline, verifiedAndroidSource) {
+  const input = collectSourceSnapshot(outDir, androidProducerHost, expectedProductCommit, androidSourceBaseline, verifiedAndroidSource);
   const resolvedOutDir = realpathSync(outDir);
   const chromiumSrc = configuredChromiumSource();
   const gnArgsPath = join(resolvedOutDir, 'args.gn');
@@ -1111,7 +1115,7 @@ function verifyManifestInputs(manifest, current) {
   );
 }
 
-function verifyBuild(args) {
+function verifyBuild(args, verifiedAndroidSource) {
   assert(
     args.manifest && args.outDir && args.artifacts.length > 0,
     'verify requires --manifest, --out-dir and --artifact',
@@ -1120,7 +1124,7 @@ function verifyBuild(args) {
   const manifest = loaded.document;
   verifyFinalizedManifest(manifest);
   const current = collectBuildGraphSnapshot(args.outDir,
-    manifest.build.target === 'chrome_public_apk' ? manifest.build.host : undefined, args.productCommit);
+    manifest.build.target === 'chrome_public_apk' ? manifest.build.host : undefined, args.productCommit, undefined, verifiedAndroidSource);
   verifyManifestInputs(manifest, current);
   const artifacts = args.artifacts.map((path) => artifactEvidence(args.outDir, path));
   ensureUniqueArtifacts(artifacts);
@@ -1207,31 +1211,60 @@ function verifyBuild(args) {
   };
 }
 
-function verifyAndroidAcceptanceSet(channel) {
+async function verifyAndroidAcceptanceSet(channel) {
   assert(internalAndroidOutputs.has(channel), 'Android acceptance set requires alpha or debug');
-  process.env.AEGIS_IDENTITY_TARGET = 'android';
   const src = configuredChromiumSource();
   const root = process.env.CHROMIUM_ROOT ? realpathSync(process.env.CHROMIUM_ROOT) : dirname(src);
   const lock = join(root, '.aegis-ci-lock');
   const signals = {SIGHUP: 129, SIGINT: 130, SIGTERM: 143};
-  for (const [signal, code] of Object.entries(signals)) {
-    process.once(signal, () => { process.exitCode = code; });
+  let child;
+  let cancelled;
+  let locked = false;
+  const owner = randomUUID();
+  const ownerFile = join(lock, 'verify-set.owner');
+  function cancel(signal) {
+    if (cancelled) return;
+    cancelled = signal;
+    child?.kill(signal);
   }
+  for (const signal of Object.keys(signals)) process.on(signal, cancel);
   try {
-    mkdirSync(lock);
-  } catch (error) {
-    if (error.code === 'EEXIST') fail(`Another Chromium operation holds ${lock}`);
-    throw error;
-  }
-  try {
-    return verifyLockedAndroidSet(src, channel);
+    try {
+      mkdirSync(lock);
+      locked = true;
+    } catch (error) {
+      if (error.code === 'EEXIST') fail(`Another Chromium operation holds ${lock}`);
+      throw error;
+    }
+    writeFileSync(ownerFile, owner, {flag: 'wx', mode: 0o600});
+    // The native supervisor waits for the verifier and any Git or GN descendants.
+    // Buffer its report until both verification and cancellation handling finish.
+    child = spawn('python3', ['-B', join(scriptDir, 'build_processes.py'), process.execPath,
+      scriptPath, '--android-set-profiles', channel], {
+      env: {...process.env, AEGIS_IDENTITY_TARGET: 'android', AEGIS_ANDROID_SET_OWNER: owner},
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const chunks = [];
+    child.stdout.on('data', (chunk) => chunks.push(chunk));
+    const [code, signal] = await once(child, 'close');
+    if (cancelled) {
+      process.exitCode = signals[cancelled];
+      return;
+    }
+    assert(code === 0, `Android profile verification failed (${signal || code})`);
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } finally {
-    rmdirSync(lock);
+    if (locked) {
+      rmSync(ownerFile, {force: true});
+      rmdirSync(lock);
+    }
+    for (const signal of Object.keys(signals)) process.off(signal, cancel);
   }
 }
 
 function verifyLockedAndroidSet(src, channel) {
   const productCommit = run('git', ['rev-parse', 'HEAD'], repoRoot);
+  const verifiedAndroidSource = verifyAndroidSource(src, productCommit);
   const reports = [];
   for (const [profile, output, names] of [
     ['default', 'AegisAndroid', ['ChromePublic.apk']],
@@ -1243,7 +1276,7 @@ function verifyLockedAndroidSet(src, channel) {
     for (const path of [manifest, ...artifacts]) {
       assert(realpathSync(path) === path, `Android acceptance path is redirected: ${path}`);
     }
-    const report = verifyBuild({outDir, manifest, artifacts, productCommit});
+    const report = verifyBuild({outDir, manifest, artifacts, productCommit}, verifiedAndroidSource);
     reports.push({profile, sourceSha256: report.source.sourceSha256, manifestSha256: report.manifest.sha256, artifacts: report.artifacts});
   }
   assert(reports[0].sourceSha256 === reports[1].sourceSha256, 'Android builds used different source inputs');
@@ -1582,11 +1615,22 @@ function runSelfTest() {
   };
 }
 
-function main() {
+async function main() {
   if (process.env.CHROMIUM_ROOT) process.env.CHROMIUM_ROOT = resolve(process.env.CHROMIUM_ROOT);
   if (process.argv[2] === '--verify-android-set') {
     assert(process.argv.length === 4, 'verify-android-set requires exactly one channel');
-    process.stdout.write(`${JSON.stringify(verifyAndroidAcceptanceSet(process.argv[3]), null, 2)}\n`);
+    const report = await verifyAndroidAcceptanceSet(process.argv[3]);
+    if (report) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return;
+  }
+  if (process.argv[2] === '--android-set-profiles') {
+    const src = configuredChromiumSource();
+    const root = process.env.CHROMIUM_ROOT || dirname(src);
+    assert(process.env.AEGIS_IDENTITY_TARGET === 'android' && internalAndroidOutputs.has(process.argv[3]) &&
+      process.env.AEGIS_ANDROID_SET_OWNER &&
+      readFileSync(join(root, '.aegis-ci-lock', 'verify-set.owner'), 'utf8') === process.env.AEGIS_ANDROID_SET_OWNER,
+    'Android profile verification requires its own checkout lock');
+    process.stdout.write(JSON.stringify(verifyLockedAndroidSet(src, process.argv[3])));
     return;
   }
   if (process.argv[2] === '--verify-android-drivers') {
@@ -1617,7 +1661,7 @@ function main() {
 }
 
 try {
-  main();
+  await main();
 } catch (error) {
   process.stderr.write(`build identity: ${error.message}\n`);
   process.exitCode = 1;

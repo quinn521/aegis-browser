@@ -317,6 +317,9 @@ def read_only_gclient_setting_call(node):
         ('get', 'environ'): {1, 2}, ('getenv',): {1, 2},
         ('expanduser', 'path'): {1}, ('expandvars', 'path'): {1},
     }
+    if tuple(parts) == ('join', 'path'):
+        return bool(node.args) and all(isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                                       for arg in node.args)
     return (len(node.args) in sizes.get(tuple(parts), ())
             and all(isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in node.args))
 

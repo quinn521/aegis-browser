@@ -706,7 +706,9 @@ NODE
   expect_failure "构建产物校验与在建产物并发" "Another Chromium operation holds" \
     node "$writer" --verify-android-set alpha
   rmdir "$CHROMIUM_ROOT/.aegis-ci-lock"
-  TEST_VERIFY_SET_LOCK=1 node "$writer" --verify-android-set alpha > "$fixture/acceptance-set.json"
+  TEST_VERIFY_SET_LOCK=1 PATH="$status_tools:$PATH" TEST_STATUS_PYTHON="$status_python" \
+    TEST_REPLAY_LOG="$fixture/set-replays" node "$writer" --verify-android-set alpha > "$fixture/acceptance-set.json"
+  [[ "$(cat "$fixture/set-replays")" == replay ]] || fail "验收两份清单应共用一次完整源码校验"
   node - "$fixture/acceptance-set.json" "$product_head" <<'NODE'
 const assert = require('node:assert/strict');
 const report = require(process.argv[2]);
@@ -719,6 +721,54 @@ for (const profile of report.profiles) {
   for (const artifact of profile.artifacts) assert.match(artifact.sha256, /^[a-f0-9]{64}$/u);
 }
 NODE
+  local pause_dir="$fixture/verify-pause"
+  mkdir "$pause_dir"
+  cat > "$pause_dir/python3" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$2" == */verify-build-source.py ]]; then
+  exec "$TEST_STATUS_PYTHON" - "$TEST_VERIFY_PAUSE" <<'PYTHON'
+from pathlib import Path
+import signal
+import sys
+import time
+
+root = Path(sys.argv[1])
+def stop(signum, _frame):
+    (root / "signalled").touch()
+    while not (root / "release").is_file():
+        time.sleep(0.01)
+    sys.exit(128 + signum)
+
+signal.signal(signal.SIGTERM, stop)
+(root / "started").touch()
+while not (root / "release").is_file():
+    time.sleep(0.01)
+PYTHON
+fi
+exec "$TEST_STATUS_PYTHON" "$@"
+EOF
+  chmod +x "$pause_dir/python3"
+  (
+    PATH="$pause_dir:$PATH" TEST_STATUS_PYTHON="$status_python" TEST_VERIFY_PAUSE="$pause_dir" \
+      node "$writer" --verify-android-set alpha > "$pause_dir/report" 2> "$pause_dir/diagnostics" &
+    pid=$!
+    trap 'touch "$pause_dir/release"; wait "$pid" 2>/dev/null || true' EXIT
+    for stage in started signalled; do
+      for ((attempt = 0; attempt < 200; attempt++)); do
+        [[ ! -e "$pause_dir/$stage" ]] || break
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.05
+      done
+      [[ -f "$pause_dir/$stage" && -d "$CHROMIUM_ROOT/.aegis-ci-lock" ]] ||
+        fail "验收中断未保持校验进程和锁 ($stage)"
+      if [[ "$stage" == started ]]; then kill -TERM "$pid"; fi
+    done
+    touch "$pause_dir/release"
+    rc=0
+    wait "$pid" || rc=$?
+    [[ "$rc" == 143 && ! -s "$pause_dir/report" && ! -e "$CHROMIUM_ROOT/.aegis-ci-lock" ]] ||
+      fail "取消验收后仍报告成功或遗留构建锁 (exit=$rc)"
+  )
   local marker="$CHROMIUM_ROOT/.aegis-android-sync-architecture" mounted="$fixture/mounted-checkout"
   PYTHONPATH="$browser/scripts" python3 -B -c 'from ci.candidate import android_sync_record
 from pathlib import Path
