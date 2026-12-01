@@ -335,7 +335,7 @@ def read_only_gclient_setting_call(node, constants=None):
         ('exists', 'path'): {1}, ('isdir', 'path'): {1},
         ('isfile', 'path'): {1}, ('islink', 'path'): {1},
         ('get', 'environ'): {1, 2}, ('getenv',): {1, 2},
-        ('expanduser', 'path'): {1}, ('expandvars', 'path'): {1},
+        ('abspath', 'path'): {1}, ('expanduser', 'path'): {1}, ('expandvars', 'path'): {1},
     }
     if tuple(parts) == ('join', 'path'):
         if not node.args:
@@ -766,7 +766,10 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
         if validate_tools:
             protocol = solution.get('protocol_override')
             if sync_source and sync_source[1]:
-                sync_source = (sync_source[0], gclient_repository_url(solution.get('url', sync_source[1]), protocol))
+                # A dynamic solution URL is deliberately left unevaluated. The
+                # sync launcher supplies a remote for this exact-commit DEPS lookup.
+                url = solution.get('url')
+                sync_source = (sync_source[0], gclient_repository_url(sync_source[1] if url is None else url, protocol))
             verify_android_tool_versions(src, solution.get('custom_vars') or {}, sync_source, protocol,
                                          selection=(variables, excluded_deps))
         if solution.get('deps_file', 'DEPS') != 'DEPS':

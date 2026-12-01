@@ -874,7 +874,7 @@ finally:
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / '.gclient'
             cache_setting = ('import os\n'
-                             'cache_base = os.path.expanduser("~/.cache")\n'
+                             'cache_base = os.path.abspath(os.path.expanduser("~/.cache"))\n'
                              'cache_dir = os.path.join(cache_base, "chromium")\n')
             for selection_only in (True, False):
                 with self.subTest(selection_only=selection_only):
@@ -1067,6 +1067,14 @@ finally:
             self.assertFalse(cold.exists())
             with self.assertRaisesRegex(ValueError, 'ninja_package'):
                 ci.verify_android_tool_versions(cold, {'ninja_package': 'other'}, sync_source)
+
+            cold.parent.mkdir()
+            config = cold.parent / '.gclient'
+            config.write_text('import os\ntarget_os = ["android"]\n'
+                              'solutions = [{"name": "src", "url": os.environ["CHROMIUM_SRC_URL"], '
+                              '"custom_vars": {"ninja_package": "infra/ninja/"}}]\n')
+            ci.android_gclient_profile(cold, 'x64', verify_sync=True, sync_source=sync_source)
+            self.assertFalse(cold.exists())
 
     def test_recursive_tool_pins_use_child_declarations_on_warm_and_cold_sync(self):
         with tempfile.TemporaryDirectory() as directory:
