@@ -632,6 +632,35 @@ deps = {'src/tool': {'dep_type': 'cipd', 'packages': [
             self.verify()
         self.assertEqual(list(self.job.iterdir()), [])
 
+    def test_offline_tag_requires_the_resolver_record_for_that_selector(self):
+        tag = 'version:1.0'
+        row = dict(self.pin, version=tag)
+        required = {self.subdir: [row]}
+        lock = self.site / 'resolved-versions.txt'
+        lock.write_text(f"{row['package']}\n\t{tag}\n\t{row['instance_id']}\n")
+        pins = {'resolvedVersionsSha256': hashlib.sha256(lock.read_bytes()).hexdigest()}
+        cipd.check_offline_resolutions(self.site, pins, required)
+        row['version'] = 'version:2.0'
+        with self.assertRaisesRegex(ValueError, 'tag resolution'):
+            cipd.check_offline_resolutions(self.site, pins, required)
+        lock.write_text(lock.read_text().replace(tag, row['version']))
+        with self.assertRaisesRegex(ValueError, 'pinned digest'):
+            cipd.check_offline_resolutions(self.site, pins, required)
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
+    def test_migrate_concatenated_solution_and_target_declarations(self):
+        config, enable = self.migration_fixture()
+        extra = "[{'name': 'other', 'url': 'unused'}]"
+        config.write_text('solutions = ' + extra + " + [{'name': 'src'}]\n"
+                          "target_os = ('linux',) + ('unix',)\n")
+        enable()
+        first = config.read_text()
+        self.assertIn(extra, first)
+        self.assertIn("('android', 'linux') + ('unix',)", first)
+        self.assertIn('src/third_party/wayland-protocols/gtk', first)
+        enable()
+        self.assertEqual(first, config.read_text())
+
     def test_immutable_version_must_match_the_resolved_pin(self):
         pins = json.loads(self.pins.read_text())
         row = pins['packages'][self.subdir][0]

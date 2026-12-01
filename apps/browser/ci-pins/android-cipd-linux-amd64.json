@@ -218,5 +218,6 @@
         "version": "version:2@7.0.2"
       }
     ]
-  }
+  },
+  "resolvedVersionsSha256": "b73ad0d70e4cfbbe893ab0678842f5de1841845f961dc18e541d5606bd07597c"
 }

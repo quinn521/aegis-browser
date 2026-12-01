@@ -365,6 +365,27 @@ def check_deps_selectors(contents, required):
             raise ValueError(f'Android package selectors differ from Chromium DEPS: {path}')
 
 
+def check_offline_resolutions(archives, pins, required):
+    tagged = {(row['package'], row['version']): row['instance_id']
+              for rows in required.values() for row in rows if row['version'] != row['instance_id']}
+    if not tagged:
+        return
+    # This is the output of CIPD's online ensure-file-resolve for the pinned tool set.
+    data = (archives / 'resolved-versions.txt').read_bytes()
+    if hashlib.sha256(data).hexdigest() != pins.get('resolvedVersionsSha256'):
+        raise ValueError('Offline CIPD resolution file differs from the pinned digest')
+    lines = [line.strip() for line in data.decode('utf-8').splitlines()
+             if line.strip() and not line.startswith('#')]
+    if len(lines) % 3:
+        raise ValueError('Incomplete offline CIPD resolution record')
+    resolved = {}
+    for index in range(0, len(lines), 3):
+        name, selector, identity = lines[index:index + 3]
+        resolved[name, selector] = identity
+    if any(resolved.get(key) != identity for key, identity in tagged.items()):
+        raise ValueError('Offline CIPD tag resolution differs from the pinned instance')
+
+
 def checked_source_head(source, git, chromium_commit, deps_blob, required=None):
     deps = source / 'DEPS'
     git_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
@@ -402,6 +423,8 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
     source_head = checked_source_head(source, git, chromium_commit, pins['depsBlob'], required)
     if source_head != expected_head:
         raise ValueError('Chromium HEAD differs from the source verification result')
+    if archives is not None:
+        check_offline_resolutions(archives, pins, required)
     snapshots = {subdir: directory_snapshot(package_directory(source, subdir)) for subdir in required}
     with tempfile.TemporaryDirectory(prefix='aegis-cipd-', dir=staging.parent) as temp:
         temp = Path(temp)
@@ -420,7 +443,7 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
                 identity = pin['instance_id']
                 archive = temp / 'reference.cipd'
                 if archives is None:
-                    run_tool([cipd, 'pkg-fetch', pin['package'], '-version', identity, '-out', str(archive)])
+                    run_tool([cipd, 'pkg-fetch', pin['package'], '-version', pin['version'], '-out', str(archive)])
                 else:
                     shutil.copyfile(archives / (identity + '.cipd'), archive)
                 files = verify_archive(archive, directory, pin, staging / subdir)

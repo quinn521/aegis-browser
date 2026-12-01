@@ -79,7 +79,7 @@ Start in the product Git checkout on Linux, using x64 depot_tools and Python in 
 x64 userspace or the ARM64 runner's QEMU x64 environment. Set `CHROMIUM_ROOT` to an absolute,
 new directory on the build volume. This preparation uses the Android pin directly.
 Use a dedicated product checkout owned by the build account and keep it exclusive for this job.
-The recipe checks the on-disk input bytes against the selected commit before running its scripts.
+The recipe reads the selected commit directly and runs its scripts from a new private tree.
 The available profiles are `apk`, `internal` (including instrumentation) and `aab` (including bundletool).
 
 ```bash
@@ -92,19 +92,13 @@ export CHROMIUM_ROOT="${CHROMIUM_ROOT:?set the absolute path for the new Android
 cipd version | grep -Fx 'CIPD package name: infra/tools/cipd/linux-amd64'
 cd "$(git rev-parse --show-toplevel)"
 product_head=$(git --no-replace-objects rev-parse --verify 'HEAD^{commit}')
-product_status=$(git status --porcelain --untracked-files=all)
-[[ -z "$product_status" ]]
-# Compare raw bytes, including patch and script line endings, without Git filters.
-git --no-replace-objects ls-tree -rz "$product_head" -- apps/browser |
-  while IFS= read -r -d '' record; do
-    read -r mode type oid <<<"${record%%$'\t'*}"
-    file=${record#*$'\t'}
-    [[ "$type" = blob && -f "$file" && ! -L "$file" ]]
-    [[ "$(git hash-object --no-filters -- "$file")" = "$oid" ]]
-  done
+# Check the bootstrap helper before loading it in an isolated Python interpreter.
+helper=apps/browser/scripts/ci/android_cipd.py
+[[ -f "$helper" && ! -L "$helper" ]]
+[[ "$(git hash-object --no-filters -- "$helper")" = "$(git rev-parse "$product_head:$helper")" ]]
 
 # Create the private job directory under a verified, executable build volume.
-job=$(python3 -IB -c 'from pathlib import Path
+job=$(python3 -ISB -c 'from pathlib import Path
 from runpy import run_path
 import sys, tempfile
 verify_parent = run_path("apps/browser/scripts/ci/android_cipd.py")["trusted_build_directory"]
@@ -114,6 +108,19 @@ export TMPDIR="$job" PYTHONPYCACHEPREFIX="$job/pycache"
 mkdir -m 700 -- "$PYTHONPYCACHEPREFIX"
 unset PYTHONPATH PYTHONHOME
 export PYTHONNOUSERSITE=1
+# Use raw blobs so checkout filters, ignored Python modules and local patches cannot enter the snapshot.
+product="$job/product"
+mkdir -- "$product"
+git ls-tree -rz "$product_head" -- apps/browser |
+  while IFS= read -r -d '' record; do
+    read -r mode type oid <<<"${record%%$'\t'*}"
+    file=${record#*$'\t'}
+    [[ "$type" = blob && ( "$mode" = 100644 || "$mode" = 100755 ) ]]
+    mkdir -p -- "$product/${file%/*}"
+    git cat-file blob "$oid" >"$product/$file"
+    chmod "${mode#100}" "$product/$file"
+  done
+cd -- "$product"
 printf '%s\n' "$product_head" >"$job/product-head"
 android_pin=$(python3 -B -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')
 mkdir -- "$CHROMIUM_ROOT"
@@ -149,7 +156,7 @@ GCLIENT
 Use the Chromium commit from the product's Android pin even if patches have been applied.
 On native x64 and ARM64/QEMU builders, use a checkout synced by Linux x64 gclient with the pinned DEPS bytes.
 The older native ARM64 sync rewrites the gperf selector in DEPS and sets Git's skip-worktree flag.
-On an existing runner, keep the site's `.gclient` and work from the verified product checkout.
+On an existing runner, keep the site's `.gclient` and work from the private product tree prepared above.
 Take the exclusive site lock before comparing or restoring DEPS. The following migration accepts
 the pinned file or the single known gperf substitution and preserves other local edits by stopping.
 
@@ -196,7 +203,9 @@ as `--site-root`. The verifier reads package registration at the installation ro
 Keep bytecode writes disabled during the build and the post-build check so Python leaves the verified installation intact.
 For online verification, put `CIPD_CACHE_DIR` on a volume with space for the packages. The verifier stages each archive in the protected job directory.
 The verifier opens one reference archive at a time. For offline verification, pass `--archives DIR`
-with the same archives named `<instance-id>.cipd`.
+with the same archives named `<instance-id>.cipd` and the original `resolved-versions.txt`
+produced by CIPD for the tool set. The verifier checks the resolution file against the product pin
+and matches the selected tags to their instances. Online verification fetches each package by its DEPS selector.
 The receipt names a private directory in `toolRoot`. Its paths start with `src/` and match the
 gclient package layout. From the Linux x64 userspace used for setup, run the two private
 executables by absolute path to check that the job volume supports execution:
@@ -213,7 +222,11 @@ their subprocesses, and retain that view for post-build checks. The Android prod
 fork PR #444 owns this integration, the Android source identity and the APK digest.
 
 When bumping Chromium, read the Linux x64 package names and versions from that commit's DEPS.
-Resolve the version tags with `cipd ensure-file-resolve`, record the immutable instance IDs in
+Prepare an ensure file with `$VerifiedPlatform linux-amd64`, `$ResolvedVersions resolved-versions.txt`,
+and one `@Subdir` group per tool directory containing its package names and DEPS selectors.
+Run `cipd ensure-file-resolve -ensure-file tools.ensure` in that directory, retain the resulting
+`resolved-versions.txt` with the offline archives, and record its SHA-256 in `resolvedVersionsSha256`.
+Record the resolved instance IDs in
 `apps/browser/ci-pins/android-cipd-linux-amd64.json`, and update its Chromium commit and DEPS blob
 together. The build inputs in `apps/browser/config/android-cipd-build-inputs.json` define the required
 package names independently. Update that file when a build input is added, removed or renamed.

@@ -29,8 +29,15 @@ tree = ast.parse(original)
 assignments = {target.id: stmt.value for stmt in tree.body if isinstance(stmt, ast.Assign)
                for target in stmt.targets if isinstance(target, ast.Name)}
 solutions = assignments.get("solutions")
-if not isinstance(solutions, (ast.List, ast.Tuple)):
-    sys.exit("Expected a literal .gclient solutions list")
+def sequence_parts(node):
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return [node]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        parts = sequence_parts(node.left) + sequence_parts(node.right)
+        if all(type(part) is type(parts[0]) for part in parts):
+            return parts
+    sys.exit("Expected a literal list or tuple, optionally concatenated, in .gclient")
+
 def string_literal(node):
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
@@ -56,7 +63,7 @@ def fields(node):
         entries[name] = value
     return entries
 
-sources = [item for item in solutions.elts if isinstance(item, ast.Dict)
+sources = [item for part in sequence_parts(solutions) for item in part.elts if isinstance(item, ast.Dict)
            and string_literal(fields(item).get("name")) == "src"]
 if len(sources) != 1:
     sys.exit("Expected exactly one src solution")
@@ -125,15 +132,15 @@ if entries:
 targets = assignments.get("target_os")
 if targets is None:
     edits.append((len(original), len(original), b'\ntarget_os = ["android"]\n'))
-elif not isinstance(targets, (ast.List, ast.Tuple)):
-    sys.exit("Expected a literal target_os list or tuple")
 else:
-    names = [string_literal(item) for item in targets.elts]
+    parts = sequence_parts(targets)
+    names = [string_literal(item) for part in parts for item in part.elts]
     if "android" not in names:
+        targets = parts[0]
         if isinstance(targets, ast.Tuple):
             # A tuple may be bare or parenthesized. Retain its type in both forms.
             end = offsets[targets.end_lineno - 1] + targets.end_col_offset
-            edits.append((start(targets), end, repr(("android", *names)).encode()))
+            edits.append((start(targets), end, repr(("android", *(string_literal(item) for item in targets.elts))).encode()))
         else:
             pos = start(targets) + 1
             edits.append((pos, pos, b'"android", '))
