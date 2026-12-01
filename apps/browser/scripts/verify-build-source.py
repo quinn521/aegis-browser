@@ -22,7 +22,6 @@ def verify_source(source, browser=BROWSER, platform='desktop', product_commit=No
     if source_baseline is not None and platform != 'android':
         raise ValueError('只有 Android 构建可复用本次重放基线')
     if platform == 'android':
-        sync_host_cpu = android_sync_architecture(source)
         product_commit = product_commit or git(browser, 'rev-parse', 'HEAD')
         inputs = (committed_android_inputs(browser, product_commit) if source_baseline is None else
                   nullcontext((read_committed_android_pin(browser, product_commit), None)))
@@ -33,6 +32,8 @@ def verify_source(source, browser=BROWSER, platform='desktop', product_commit=No
         raise ValueError('不支持的源码平台：' + platform)
     with inputs as (pin, patches):
         base = pin['commit']
+        if platform == 'android':
+            sync_host_cpu = android_sync_architecture(source, base)
         if source_baseline is None:
             chromium_tree = verify_tree(source, base, patches)
             v8_base = git(source, 'rev-parse', base + ':v8')

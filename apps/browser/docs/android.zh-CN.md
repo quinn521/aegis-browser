@@ -46,7 +46,7 @@ src="$CHROMIUM_ROOT/src"
 "$src/third_party/jdk/current/bin/java" -version
 ```
 
-旧 runner 只有 `x64` 记录、缺少记录或记录未同时绑定检出目录与依赖选择时，升级后重新同步一次。替换检出目录或更改依赖选择后也要重新同步。同步后应用固定的 Android 和 V8 补丁序列，再回到 runner 的常规 shell 执行下列构建命令。
+旧 runner 只有 `x64` 记录、缺少记录或记录未同时绑定检出目录与依赖选择时，升级后重新同步一次。替换检出目录、升级 Chromium pin 或更改依赖选择后也要重新同步。同步后应用固定的 Android 和 V8 补丁序列，再回到 runner 的常规 shell 执行下列构建命令。
 
 ```bash
 set -e

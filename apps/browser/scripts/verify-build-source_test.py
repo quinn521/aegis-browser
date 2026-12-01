@@ -71,7 +71,8 @@ class SourceTests(unittest.TestCase):
     def prepare_android(self):
         (self.src.parent / '.gclient').write_text('solutions = [{"name": "src"}]\ntarget_os = ["android"]\n')
         from ci.candidate import android_sync_record
-        (self.src.parent / '.aegis-android-sync-architecture').write_text(android_sync_record(self.src, 'x64'))
+        self.chromium_pin = (self.browser / 'CHROMIUM_COMMIT').read_text().strip()
+        (self.src.parent / '.aegis-android-sync-architecture').write_text(android_sync_record(self.src, 'x64', self.chromium_pin))
         self.init(self.browser)
         (self.browser / 'ci-pins').mkdir()
         (self.browser / 'config').mkdir()
@@ -204,16 +205,26 @@ class SourceTests(unittest.TestCase):
         for legacy in ('x64', 'x86_64', 'v2 x64 123:456'):
             marker.write_text(legacy)
             with self.assertRaisesRegex(ValueError, '--android-sync once'):
-                check.android_sync_architecture(self.src)
+                check.android_sync_architecture(self.src, self.chromium_pin)
         marker.write_text('v3 x64')
         with self.assertRaisesRegex(ValueError, 'incomplete'):
-            check.android_sync_architecture(self.src)
-        marker.write_text(android_sync_record(self.src, 'x64'))
+            check.android_sync_architecture(self.src, self.chromium_pin)
+        marker.write_text(android_sync_record(self.src, 'x64', self.chromium_pin))
         old = self.src.with_name('old')
         self.src.rename(old)
         self.src.mkdir()
         with self.assertRaisesRegex(ValueError, 'different checkout'):
-            check.android_sync_architecture(self.src)
+            check.android_sync_architecture(self.src, self.chromium_pin)
+
+    def test_pin_roll_requires_a_new_sync_even_for_the_same_checkout_and_selection(self):
+        self.prepare_android()
+        pin_file = self.browser / 'ci-pins/android.json'
+        rolled = dict(json.loads(pin_file.read_text()), commit='1' * 40)
+        self.assertNotEqual(rolled['commit'], self.chromium_pin)
+        pin_file.write_text(json.dumps(rolled))
+        self.git(self.browser, 'commit', '-qam', 'Roll Android pin')
+        with self.assertRaisesRegex(ValueError, 'Chromium pin'):
+            check.verify_source(self.src, self.browser, platform='android')
 
     def test_android_requires_a_sync_architecture_record(self):
         self.prepare_android()

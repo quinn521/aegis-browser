@@ -428,12 +428,12 @@ if [[ -n "$sync_architecture" ]]; then
     exit 1
   fi
   sync_architecture_file="$(mktemp "$sync_architecture_marker.XXXXXX")"
-  python3 -B - "$ROOT_DIR/scripts" "$src" "$sync_architecture" "$sync_config_digest" > "$sync_architecture_file" <<'PYTHON'
+  python3 -B - "$ROOT_DIR/scripts" "$src" "$sync_architecture" "$sync_config_digest" "$COMMIT" > "$sync_architecture_file" <<'PYTHON'
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
 from ci.candidate import android_sync_record
-record = android_sync_record(Path(sys.argv[2]), sys.argv[3])
+record = android_sync_record(Path(sys.argv[2]), sys.argv[3], sys.argv[5])
 if record.split()[-1] != sys.argv[4]:
     sys.exit("Android dependency selection changed during sync; repeat the documented sync")
 print(record)

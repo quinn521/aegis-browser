@@ -599,11 +599,12 @@ class CandidateTests(unittest.TestCase):
                    'commit', '--no-gpg-sign', '-qm', 'Pin dependencies')
             gclient = root / '.gclient'
             sync_marker = root / '.aegis-android-sync-architecture'
+            pinned = ci.read_committed_android_pin(ci.BROWSER, ci.git(ci.BROWSER, 'rev-parse', 'HEAD'))['commit']
             exclusions = {f'src/{path}': None for path in paths}
             for entries, missing in (({}, paths[0]), ({f'src/{paths[0]}': None}, paths[1]), (exclusions, None)):
                 solutions = [{'name': 'src', 'custom_deps': entries}]
                 gclient.write_text(f"target_os = ['android']\nsolutions = {solutions!r}\n")
-                sync_marker.write_text(ci.android_sync_record(source, 'x64'))
+                sync_marker.write_text(ci.android_sync_record(source, 'x64', pinned))
                 if missing:
                     with self.assertRaisesRegex(ValueError, 'Missing required Android Git dependency: '
                                                 + re.escape(str(source / missing))):
@@ -617,10 +618,10 @@ class CandidateTests(unittest.TestCase):
             gclient.write_text(original_config + f"\nsolutions[0]['custom_deps'][{orderfile!r}] = None\n")
             with self.assertRaisesRegex(ValueError, 'dependency selection'):
                 ci.android_dependency_digest(source, ci.BROWSER)
-            sync_marker.write_text(ci.android_sync_record(source, 'x64'))
+            sync_marker.write_text(ci.android_sync_record(source, 'x64', pinned))
             self.assertNotEqual(ci.android_dependency_digest(source, ci.BROWSER), digest)
             gclient.write_text(original_config)
-            sync_marker.write_text(ci.android_sync_record(source, 'x64'))
+            sync_marker.write_text(ci.android_sync_record(source, 'x64', pinned))
             self.assertRegex(ci.android_dependency_digest(source, ci.BROWSER), r'^[0-9a-f]{64}$')
             gn_file.write_bytes(expected_gn.replace(b'"NDK"', b'"stale-NDK"'))
             with self.assertRaisesRegex(ValueError, 'Generated Android gclient GN configuration differs'):
@@ -646,7 +647,7 @@ class CandidateTests(unittest.TestCase):
             sync_marker.write_text('aarch64\n')
             with self.assertRaisesRegex(ValueError, 'Android builds require an x64 gclient sync record'):
                 ci.android_dependency_digest(source, ci.BROWSER)
-            sync_marker.write_text(ci.android_sync_record(source, 'x64'))
+            sync_marker.write_text(ci.android_sync_record(source, 'x64', pinned))
             ci.git(source, 'update-index', '--no-skip-worktree', 'DEPS')
             ci.git(source, 'restore', '--', 'DEPS')
             if ci.os.name != 'nt':
@@ -666,7 +667,7 @@ class CandidateTests(unittest.TestCase):
                 link.symlink_to(tool.name)
             with gclient.open('a') as config:
                 config.write('target_os += ["win"]\n')
-            sync_marker.write_text(ci.android_sync_record(source, 'x64'))
+            sync_marker.write_text(ci.android_sync_record(source, 'x64', pinned))
             with self.assertRaisesRegex(ValueError, 'Android Git dependency is populated without a Git checkout: '
                                         + re.escape(str(source / gperf))):
                 ci.android_dependency_digest(source, ci.BROWSER)
@@ -922,6 +923,12 @@ class CandidateTests(unittest.TestCase):
                         root / 'src', 'x64', require_android=False, selection_only=selection_only)
                     self.assertEqual(profile['checkout_android'], is_android)
                     self.assertEqual(profile['checkout_mac'], not is_android)
+            for name, item in [('target_os', 'mac'), ('target_cpu', 'arm64')]:
+                config.write_text(f'platforms = ["{item}"]\n{name} = []\n{name} += platforms\n')
+                for selection_only in ((True, False) if name == 'target_os' else (False,)):
+                    profile, _ = ci.android_gclient_profile(root / 'src', 'x64', require_android=False,
+                                                            selection_only=selection_only)
+                    self.assertTrue(profile[f'checkout_{item}'])
             for mutation in ('platforms += ["android"]', 'platforms.append("android")',
                              'alias = platforms\nalias += ["android"]', 'target_cpu = platforms\ntarget_cpu += ["android"]'):
                 with self.subTest(mutation=mutation):
@@ -1006,7 +1013,7 @@ class CandidateTests(unittest.TestCase):
                 (source / 'BUILD.gn').touch()
                 (source / 'v8').mkdir()
                 (root / '.gclient').write_text('solutions = [{"name": "src"}]\ntarget_os = ["android"]\n')
-                (root / '.aegis-android-sync-architecture').write_text(ci.android_sync_record(source, 'x64'))
+                (root / '.aegis-android-sync-architecture').write_text(ci.android_sync_record(source, 'x64', '1' * 40))
                 if drift == 'stale':
                     (output / 'apks').mkdir(parents=True)
                     (output / 'apks/ChromePublic.apk').write_bytes(b'previous APK')

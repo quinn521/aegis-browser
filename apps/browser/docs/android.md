@@ -52,7 +52,7 @@ src="$CHROMIUM_ROOT/src"
 "$src/third_party/jdk/current/bin/java" -version
 ```
 
-A missing record, an architecture-only record such as `x64`, or a record from before checkout and dependency selection were bound together requires one new Android sync. Repeat the sync if the checkout or dependency selection changes. After syncing, apply the pinned Android and V8 patch series. Run the build steps below in the runner's normal shell.
+A missing record, an architecture-only record such as `x64`, or a record from before checkout and dependency selection were bound together requires one new Android sync. Repeat the sync if the checkout, Chromium pin or dependency selection changes. After syncing, apply the pinned Android and V8 patch series. Run the build steps below in the runner's normal shell.
 
 ```bash
 set -e

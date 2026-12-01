@@ -222,13 +222,15 @@ def android_sync_configuration_sha256(src, architecture, configuration=None):
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
-def android_sync_record(src, architecture):
+def android_sync_record(src, architecture, chromium_pin):
+    if not re.fullmatch(r"[0-9a-f]{40}", chromium_pin):
+        raise ValueError("Invalid Android sync Chromium pin")
     checkout = src.stat()
     config_sha = android_sync_configuration_sha256(src, architecture)
-    return f'v3 {architecture} {checkout.st_dev}:{checkout.st_ino} {config_sha}'
+    return f'v3 {architecture} {chromium_pin} {checkout.st_dev}:{checkout.st_ino} {config_sha}'
 
 
-def android_sync_architecture(src):
+def android_sync_architecture(src, chromium_pin):
     src = src.resolve(strict=True)
     marker = android_sync_root(src) / '.aegis-android-sync-architecture'
     recovery = 'Run fetch-chromium.sh --android-sync once to record this checkout and its dependency selection.'
@@ -242,8 +244,8 @@ def android_sync_architecture(src):
     if not value.startswith('v3 '):
         raise ValueError(f'Android builds require an x64 gclient sync record with checkout and profile binding. {recovery}')
     android_gclient_profile(src, 'x64', verify_sync=True)
-    if value != android_sync_record(src, 'x64'):
-        raise ValueError(f'Android sync record is incomplete or belongs to a different checkout or dependency selection. {recovery}')
+    if value != android_sync_record(src, 'x64', chromium_pin):
+        raise ValueError(f'Android sync record is incomplete or belongs to a different checkout, Chromium pin or dependency selection. {recovery}')
     return 'x64'
 
 
@@ -421,6 +423,13 @@ def gclient_platform_literals(statements, selected_fields):
                 allowed = (ast.Name, ast.Load, ast.BinOp, ast.Add, ast.List, ast.Tuple, ast.Constant)
                 if all(isinstance(node, allowed) for node in ast.walk(value)):
                     continue
+        if (isinstance(statement, ast.AugAssign) and isinstance(statement.op, ast.Add)
+                and isinstance(statement.target, ast.Name) and statement.target.id in selected_fields
+                and statement.target.id in ('target_os', 'target_cpu')
+                and all(isinstance(node, (ast.Name, ast.Load, ast.BinOp, ast.Add, ast.List, ast.Tuple, ast.Constant))
+                        for node in ast.walk(statement.value))):
+            other_uses.add(statement.target.id)
+            continue
         # Includes augmented assignments, indexed writes, calls and escaped aliases.
         other_uses.update(node.id for node in ast.walk(statement) if isinstance(node, ast.Name))
     return {statement for statement, name in literals.items() if name not in other_uses}
@@ -806,7 +815,8 @@ def android_dependency_digest(src, browser, product_commit=None):
     with tempfile.TemporaryDirectory(prefix='aegis-android-ignores-') as directory:
         excludes = Path(directory) / 'source-identity-excludes'
         excludes.write_bytes(rules)
-        return digest_android_git_checkouts(src, excludes, android_sync_architecture(src))
+        pin = read_committed_android_pin(browser, product_commit)
+        return digest_android_git_checkouts(src, excludes, android_sync_architecture(src, pin['commit']))
 
 
 def trusted_ignored_android_directories(checkout, directories, tracked, env):
@@ -1191,11 +1201,12 @@ def build(name, evidence):
         lock.mkdir()  # 已存在时停止，不删除其他运行留下的锁。
         try:
             if name == 'android':
-                result['androidSyncHostCpu'] = android_sync_architecture(src)
                 require_android_v8_checkout(src)
             inputs = committed_android_inputs(BROWSER, product_commit) if name == 'android' else nullcontext()
             with inputs as platform_inputs:
                 pin, patches = candidate_pin(name, report, inputs=platform_inputs)
+                if name == 'android':
+                    result['androidSyncHostCpu'] = android_sync_architecture(src, pin['commit'])
                 apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log')
                 source_tree = verify_tree(src, pin['commit'], patches)
                 v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')

@@ -209,10 +209,6 @@ solutions = [{
 }]
 EOF
 
-  PYTHONPATH="$browser/scripts" CHROMIUM_ROOT="$fixture/chromium" python3 -B -c 'from ci.candidate import android_sync_record
-from pathlib import Path
-import sys
-print(android_sync_record(Path(sys.argv[1]), "x64"))' "$src" > "$fixture/chromium/.aegis-android-sync-architecture"
 
   init_repo() {
     git -C "$1" init -q
@@ -283,6 +279,10 @@ EOF
   git -C "$src" commit -qm 'Chromium base'
   local chromium_base
   chromium_base="$(git -C "$src" rev-parse HEAD)"
+  PYTHONPATH="$browser/scripts" CHROMIUM_ROOT="$fixture/chromium" python3 -B -c 'from ci.candidate import android_sync_record
+from pathlib import Path
+import sys
+print(android_sync_record(Path(sys.argv[1]), "x64", sys.argv[2]))' "$src" "$chromium_base" > "$fixture/chromium/.aegis-android-sync-architecture"
   printf '{"version":"158.0.8127.92","commit":"%s","patchDirectory":"patches-android"}\n' \
     "$chromium_base" > "$browser/ci-pins/android.json"
   record_patch "$src" "$browser/patches-android"
@@ -687,7 +687,7 @@ NODE
   PYTHONPATH="$browser/scripts" python3 -B -c 'from ci.candidate import android_sync_record
 from pathlib import Path
 import sys
-print(android_sync_record(Path(sys.argv[1]), "x64"))' "$src" > "$marker"
+print(android_sync_record(Path(sys.argv[1]), "x64", sys.argv[2]))' "$src" "$chromium_base" > "$marker"
   mv "$src" "$mounted"
   CHROMIUM_SRC="$mounted" DIST_DIR="$fixture/real-mounted-dist" bash "$browser/scripts/package-android.sh" >/dev/null
   cmp "$mounted/out/AegisAndroid/apks/ChromePublic.apk" "$fixture/real-mounted-dist/GCSA-aegis.apk"
@@ -1012,7 +1012,7 @@ EOF
   [[ "$(cat "$script_root/checkout-path")" == /fixtures/desktop-checkout ]] || fail "成功的同步改写了桌面标记"
   local bound_record
   bound_record="$(cat "$marker")"
-  [[ "$bound_record" =~ ^v3[[:space:]]x64[[:space:]][0-9]+:[0-9]+[[:space:]][0-9a-f]{64}$ ]] || fail "成功的同步未登记 gclient 架构"
+  [[ "$bound_record" =~ ^v3[[:space:]]x64[[:space:]][0-9a-f]{40}[[:space:]][0-9]+:[0-9]+[[:space:]][0-9a-f]{64}$ ]] || fail "成功的同步未登记 gclient 架构"
   expect_failure "ARM64 用户空间继续同步没有 DEPS 的冷 checkout" "Android sync requires x64 Linux gclient" \
     env CHROMIUM_ROOT="$sync_checkout" TEST_GCLIENT_ARCH=arm64 \
       bash "$script_root/scripts/fetch-chromium.sh" --android-sync
@@ -1043,6 +1043,7 @@ EOF
   git -C "$src" update-index --skip-worktree -- DEPS
   printf '{"version":"158.0.8127.92","commit":"%s"}\n' "$sync_pin" > "$script_root/ci-pins/android.json"
   git -C "$script_root" commit -qam 'Next Android sync pin'
+  local expected_record="${bound_record/$TEST_SYNC_PIN/$sync_pin}"
   export TEST_SYNC_PIN="$sync_pin"
   expect_failure "原生 ARM64 同步以缺少 x64 工具的 warm checkout 通过" "Android sync requires x64 Linux gclient" \
     env CHROMIUM_ROOT="$sync_checkout" TEST_GCLIENT_ARCH=arm64 \
@@ -1063,7 +1064,7 @@ EOF
   grep -Fxq "$sync_pin" "$src/.git/shallow" || fail "换 pin 时未保持浅获取"
   grep -Fxq '# pinned DEPS revision' "$src/DEPS" || fail "x64 同步沿用了旧版本 DEPS"
   git -C "$src" show HEAD:DEPS | cmp - "$src/DEPS"
-  [[ "$(git -C "$src" ls-files -v DEPS)" == "H DEPS" && "$(cat "$marker")" == "$bound_record" ]] || \
+  [[ "$(git -C "$src" ls-files -v DEPS)" == "H DEPS" && "$(cat "$marker")" == "$expected_record" ]] || \
     fail "x64 同步没有恢复原始 DEPS 和索引状态"
 
   printf '# local edit\n' >> "$src/DEPS"
