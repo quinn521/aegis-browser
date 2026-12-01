@@ -706,12 +706,16 @@ NODE
       "$tools/build-fixture" > "$cancel_fixture/build.log" 2>&1 &
     build_pid=$!
     trap 'touch "$cancel_fixture/release"; wait "$build_pid" 2>/dev/null || true' EXIT
-    for ((attempt = 0; attempt < 200; attempt++)); do
-      [[ ! -e "$cancel_fixture/started" ]] || break
-      kill -0 "$build_pid" 2>/dev/null || fail "挂断测试中 Ninja 未启动"
+    # Source verification and GN generation precede Ninja readiness. Measure
+    # cancellation separately, after the worker has installed its handler.
+    startup_deadline=$((SECONDS + 60))
+    until [[ -e "$cancel_fixture/started" ]]; do
+      if ! kill -0 "$build_pid" 2>/dev/null || (( SECONDS >= startup_deadline )); then
+        cat "$cancel_fixture/build.log" >&2
+        fail "挂断测试中 Ninja 未就绪"
+      fi
       sleep 0.05
     done
-    [[ -e "$cancel_fixture/started" ]] || fail "挂断测试等待 Ninja 超时"
     kill -HUP "$build_pid"
     for ((attempt = 0; attempt < 160; attempt++)); do
       [[ ! -e "$cancel_fixture/signal" ]] || break

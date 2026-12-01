@@ -9,7 +9,8 @@ upstream = import_module("check-chromium-upstream")
 
 def check(output):
     now = dt.datetime.now(dt.timezone.utc)
-    report = {"checkedAt": now.isoformat(), "sources": {}, "candidates": {}, "errors": []}
+    report = {"checkedAt": now.isoformat(), "securityAssessment": "not-performed",
+              "sources": {}, "candidates": {}, "errors": []}
     urls = upstream.source_urls(now)
     payloads = upstream.fetch_sources({key: urls[key] for key in
                                        ("announcements", "AndroidDash", "AndroidHistory")}, report)

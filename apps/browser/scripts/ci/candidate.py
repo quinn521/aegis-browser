@@ -1204,8 +1204,6 @@ def supervised_linux_command(argv, cwd, stdout, stderr, supervisor, env=None):
         if interrupted is not None:
             process.terminate()
         yield process
-        if interrupted is not None:
-            raise InterruptedError(f'Candidate command interrupted by signal {interrupted}')
     finally:
         try:
             if process is not None and process.poll() is None:
@@ -1214,6 +1212,8 @@ def supervised_linux_command(argv, cwd, stdout, stderr, supervisor, env=None):
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
+    if interrupted is not None:
+        raise InterruptedError(f'Candidate command interrupted by signal {interrupted}')
 
 
 def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, stdout_path=None, supervisor=None, env=None):
@@ -1617,6 +1617,8 @@ def summary(evidence):
         lines += [f"官方采集：{report.get('status')}；错误：{len(report.get('errors', []))}", '']
         for name, pin in report.get('candidates', {}).items():
             lines.append(f"- {name}：{pin['version']}（{pin['commit']}）")
+        if report.get('securityAssessment') == 'not-performed' or 'unresolvedExploited' not in report:
+            lines.append('- 尚未核验已遭利用漏洞的公告与候选版本的对应关系。')
         for entry in report.get('unresolvedExploited', []):
             lines.append('- 尚未验证安装修复：' + ', '.join(entry['cves']))
     state = evidence / 'result.json'

@@ -91,6 +91,20 @@ finally:
                 self.assertNotEqual(launcher.returncode, 0)
                 self.assertFalse((root / '.aegis-ci-lock').exists())
 
+    @unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'POSIX supervisor signals')
+    def test_candidate_interrupt_during_supervisor_cleanup(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        with patch.object(ci.subprocess, 'Popen') as spawn:
+            process = spawn.return_value
+            def finish():
+                signal.raise_signal(signal.SIGTERM)
+                return 0
+            process.poll.side_effect = finish
+            with self.assertRaises(InterruptedError):
+                with ci.supervised_linux_command(['fixture'], None, None, None, ''):
+                    pass
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+
     def test_profile_stdout_is_separate_from_runner_diagnostics(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1362,6 +1376,22 @@ finally:
                 self.assertEqual(result['hostArchitecture'], host_arch)
                 self.assertEqual(result['runnerArchitecture'], runner_arch)
                 self.assertEqual(result['runnerName'], 'test-android')
+
+    def test_summary_distinguishes_unassessed_announcements_from_checked_results(self):
+        warning = '尚未核验已遭利用漏洞'
+        with tempfile.TemporaryDirectory() as directory, patch.dict(ci.os.environ, {}, clear=True):
+            path = Path(directory)
+            for security_fields, unassessed in [
+                    ({'securityAssessment': 'not-performed'}, True),
+                    ({}, True),
+                    ({'unresolvedExploited': []}, False),
+                    ({'unresolvedExploited': [{'cves': ['fixture-CVE']}]}, False)]:
+                with self.subTest(security_fields=security_fields):
+                    ci.write_json(path / 'upstream/latest.json', {'status': 'checked', **security_fields})
+                    ci.summary(path)
+                    summary = (path / 'summary.md').read_text()
+                    self.assertEqual(warning in summary, unassessed)
+                    self.assertEqual('fixture-CVE' in summary, bool(security_fields.get('unresolvedExploited')))
 
     def test_summary_keeps_missing_installation_explicit(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(ci.os.environ, {}, clear=True):
