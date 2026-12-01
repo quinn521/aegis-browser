@@ -117,7 +117,7 @@ gclient_sync_with_retries() {
     # shellcheck disable=SC1091
     # ROOT_DIR 在 common.sh 里已是绝对路径；cwd 此时已在 Chromium 根目录。
     source "$ROOT_DIR/scripts/fix-vpython-network.sh"
-    if gclient sync --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"; then
+    if gclient sync --gclientfile=.gclient --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"; then
       return 0
     fi
     if [[ "$attempt" -ge "$max" ]]; then

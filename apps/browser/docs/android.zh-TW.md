@@ -19,29 +19,18 @@
 
 ## 受支援的建置環境
 
-Chromium Android client 不能直接在 macOS 或 Windows 上建置。本專案需要獨立、受支援的 **x86-64 Linux** checkout，並符合：
+Chromium Android client 不能直接在 macOS 或 Windows 上建置。本專案需要獨立的 Linux checkout 與固定版本的 **x86-64 工具鏈**，並符合：
 
 - 至少 200 GB 可用磁碟空間；
 - 足夠完成 Chromium 建置的記憶體；
 - 精確固定的 Chromium 基線與補丁輸入；以及
 - 不把現有 macOS checkout 重複用作 Android 建置樹。
 
-歷史 ARM64 Linux 和 QEMU 實驗不屬於目前可重現建置門禁。
+開發期間，`aegis-android-linux-arm64` runner 透過 QEMU 執行 Linux x64 工具。後續切換到原生 x64 主機時沿用相同的版本與驗證。
 
 ## 未來建置入口
 
-以下命令會擷取或同步網路內容。只能在獲准的 Linux 環境中執行，並先固定精確原始碼身分。
-
-```bash
-export PATH="$HOME/depot_tools:$PATH"
-
-pnpm --filter @gcsa-aegis/browser fetch
-bash apps/browser/scripts/enable-android-gclient.sh
-pnpm --filter @gcsa-aegis/browser apply-patches
-pnpm --filter @gcsa-aegis/browser sync
-pnpm --filter @gcsa-aegis/browser build:android
-pnpm --filter @gcsa-aegis/browser package:android
-```
+依照[固定 Android 原始碼及 CIPD 工具的操作步驟](./android.md#verify-cipd-tool-payloads)，從同一產品提交匯出補丁和工具清單，再以 x64 gclient 同步。舊 runner 的 DEPS 遷移也在該步驟中。產品 APK 的編譯及身分驗證整合見 fork PR #444。
 
 預期候選路徑如下，但它們**目前不是已驗收輸出**：
 
@@ -54,7 +43,7 @@ pnpm --filter @gcsa-aegis/browser package:android
 
 ## 驗收條件
 
-1. 在乾淨的x86-64 Linux原始碼目錄，從Android獨立固定基線精確重放276個Chromium補丁與3個V8補丁，核對完整原始碼樹和產品版本。
+1. 在使用 x64 工具鏈的乾淨 Linux 原始碼目錄，從 Android 獨立固定基線精確重放 Chromium 與 V8 補丁序列，核對完整原始碼樹和產品版本。
 2. 建置成功，並由清單綁定根儲存庫 commit、Chromium commit、兩套補丁序列身分、GN 參數和 APK/AAB SHA-256。
 3. 驗證最終套件名稱、版本、啟動器名稱、圖示、權限、原生程式庫和簽署結構。
 4. 在專用實機保留舊版資料，以原套件名稱和簽章安裝升級套件，核對資料相容、正常網頁、`chrome://aegis`與核心保護。首次安裝另用隔離裝置驗證，不透過解除安裝舊版規避升級相容問題。

@@ -470,6 +470,8 @@ class AndroidCipdTests(unittest.TestCase):
         for program, body in (
             ('uname', 'if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi'),
             ('gclient', """test "$1" = sync || exit 1
+case " $* " in *" --gclientfile=.gclient "*) ;; *) exit 2 ;; esac
+test "$PWD" = "$CHROMIUM_ROOT" || exit 3
 exec python3 - "$CHROMIUM_ROOT/.aegis-cipd.lock" <<'PYTHON'
 import fcntl, sys
 with open(sys.argv[1]) as fd:
@@ -490,7 +492,8 @@ PYTHON"""),
             '  echo "$!" > "$CHROMIUM_ROOT/proxy.pid"\nfi\n')
         proxy = self.site / 'proxy.pid'
         env = {**os.environ, 'CHROMIUM_ROOT': str(self.site), 'DEPOT_TOOLS_DIR': str(tools),
-               'HOME': str(self.job), 'PATH': str(tools) + os.pathsep + os.environ['PATH']}
+               'HOME': str(self.job), 'GCLIENT_FILE': '.gclient-other',
+               'PATH': str(tools) + os.pathsep + os.environ['PATH']}
         lock = self.site / '.aegis-cipd.lock'
         try:
             with lock.open('a+') as handle:
@@ -551,6 +554,12 @@ PYTHON"""),
                 self.assertFalse((self.site / gperf / 'bin/gperf').is_symlink())
                 enable()
                 self.assertEqual(config.read_bytes(), first)
+
+    def test_stale_product_pin_fails_offline_before_profile_selection(self):
+        with patch.object(cipd, 'PINS', self.pins):
+            self.assertEqual(cipd.read_package_pins(self.commit_id)['chromiumCommit'], self.commit_id)
+            with self.assertRaisesRegex(ValueError, 'No Android CIPD pins'):
+                cipd.read_package_pins('0' * 40)
 
     def test_profiles_select_runtime_and_packaging_tools(self):
         pins = json.loads(cipd.PINS.read_text())

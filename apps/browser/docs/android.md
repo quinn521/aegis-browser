@@ -25,14 +25,14 @@ Android remains **No-Go** until a current-source build and device acceptance are
 
 ## Supported build environment
 
-Chromium Android clients cannot be built directly on macOS or Windows. This project requires a separate, supported **x86-64 Linux** checkout with:
+Chromium Android clients cannot be built directly on macOS or Windows. This project requires a dedicated Linux checkout using the pinned **x86-64 toolchain** with:
 
 - at least 200 GB of available disk space;
 - enough memory for a Chromium build;
 - the pinned Chromium base and exact patch inputs; and
 - no reuse of the macOS checkout as an Android build tree.
 
-Historical ARM64 Linux and QEMU experiments are not the current reproducible build gate.
+During development, the `aegis-android-linux-arm64` runner executes the Linux x64 tools through QEMU. The same pins and checks apply on a native x64 host after cutover.
 
 ## Future build entry point
 
@@ -52,7 +52,7 @@ An AAB path and Play signing identity must be defined and verified before store 
 
 ## Acceptance criteria
 
-1. In a clean x86-64 Linux checkout, replay all 276 Chromium patches and 3 V8 patches from the independent Android pin, then verify the complete source tree and product version.
+1. In a clean Linux checkout using x64 tools, replay the Chromium and V8 series from the independent Android pin, then verify the complete source tree and product version.
 2. Build successfully and create a manifest that binds the repository commit, Chromium commit, both patch-series identities, GN arguments, and APK/AAB SHA-256.
 3. Verify final package ID, version, launcher name, icons, permissions, native libraries, and signing structure.
 4. 在专用实机保留旧版资料，以原包名和签名安装升级包，核对资料兼容、正常网页、`chrome://aegis`与核心保护。首次安装另用隔离设备验证，不通过卸载旧版规避升级兼容问题。

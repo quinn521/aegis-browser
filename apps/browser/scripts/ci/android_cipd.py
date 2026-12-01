@@ -178,6 +178,13 @@ def run_tool(argv, *, env=None):
     return subprocess.run(argv, env=env, check=True, stdout=subprocess.PIPE, text=True).stdout  # nosec B603
 
 
+def read_package_pins(chromium_commit):
+    pins = json.loads(PINS.read_text(encoding='utf-8'))
+    if chromium_commit != pins['chromiumCommit']:
+        raise ValueError('No Android CIPD pins for this Chromium commit')
+    return pins
+
+
 def required_packages(pins, profile):
     if profile not in ('apk', 'internal', 'aab'):
         raise ValueError(f'Unknown Android build profile: {profile}')
@@ -197,9 +204,7 @@ def required_packages(pins, profile):
 
 def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, archives=None, site_root=None):
     source = source.resolve(strict=True)
-    pins = json.loads(PINS.read_text(encoding='utf-8'))
-    if chromium_commit != pins['chromiumCommit']:
-        raise ValueError('No Android CIPD pins for this Chromium commit')
+    pins = read_package_pins(chromium_commit)
     git = shutil.which('git')
     cipd = shutil.which('cipd')
     if not git or not cipd:
