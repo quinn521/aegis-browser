@@ -112,4 +112,7 @@ A successful JSON receipt binds the profile and Chromium commit to the packages 
 When bumping Chromium, read the Linux x64 package names and versions from that commit's DEPS.
 Resolve the version tags with `cipd ensure-file-resolve`, record the immutable instance IDs in
 `apps/browser/ci-pins/android-cipd-linux-amd64.json`, and update its Chromium commit and DEPS blob
-together. Run the verifier on the new package set before using its receipt.
+together. The build inputs in `apps/browser/config/android-cipd-build-inputs.json` define the required
+package names independently. Update that file when a build input is added, removed or renamed.
+On Linux the verifier takes a shared lock on the gclient site while the repository sync script takes
+an exclusive lock. Run them in sequence on the same site. Run the verifier on the new package set before using its receipt.

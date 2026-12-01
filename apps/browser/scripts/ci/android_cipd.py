@@ -1,5 +1,6 @@
 """Verify installed Android host tools against the CIPD archives pinned for Chromium."""
 import argparse
+from contextlib import contextmanager
 import base64
 import hashlib
 import json
@@ -7,12 +8,14 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import stat
+import sys
 import subprocess  # nosec B404 - literal argument arrays, no shell
 import tempfile
 import zipfile
 
 
 PINS = Path(__file__).resolve().parents[2] / 'ci-pins' / 'android-cipd-linux-amd64.json'
+BUILD_INPUTS = Path(__file__).resolve().parents[2] / 'config' / 'android-cipd-build-inputs.json'
 BUNDLETOOLS = 'src/third_party/android_build_tools/bundletool/cipd'
 TEST_TOOLS = 'src/third_party/hamcrest/cipd'
 
@@ -31,15 +34,42 @@ def relative_path(name):
     return path
 
 
-def verify_directory(directory, expected):
-    """Check the union of all packages deployed into this directory."""
+def package_directory(source, subdir):
+    # gclient keeps the solution name even if the source is mounted at a different path.
+    relative = relative_path(subdir).relative_to('src')
+    directory = source / relative
+    if not relative.parts or directory.resolve(strict=True) != directory:
+        raise ValueError(f'Invalid CIPD installation directory: {directory}')
+    return directory
+
+
+def directory_snapshot(directory):
+    """Retain metadata for both files and directories, including the installation root."""
+    entries = {}
     pending = [directory]
     while pending:
-        for path in pending.pop().iterdir():
-            if stat.S_ISDIR(path.lstat().st_mode):
-                pending.append(path)
-            elif path.relative_to(directory).as_posix() not in expected:
-                raise ValueError(f'Unexpected installed package file: {path}')
+        path = pending.pop()
+        entry = path.lstat()
+        entries[path.relative_to(directory).as_posix()] = (
+            entry.st_dev, entry.st_ino, entry.st_mode, entry.st_size, entry.st_ctime_ns, entry.st_mtime_ns)
+        if stat.S_ISDIR(entry.st_mode):
+            pending.extend(path.iterdir())
+    return entries
+
+
+@contextmanager
+def read_site(site):
+    # The Linux sync wrapper holds an exclusive flock on this same directory.
+    if os.name != 'posix':
+        yield
+        return
+    import fcntl
+    descriptor = os.open(site, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def verify_archive(archive, directory, pin):
@@ -78,6 +108,8 @@ def verify_archive(archive, directory, pin):
                         actual.st_size != item.file_size or
                         actual.st_mode & 0o111 != execute or (execute and not os.access(path, os.X_OK))):
                     raise ValueError(f'Installed package file type, size or mode differs: {path}')
+                if execute and sys.platform.startswith('linux') and 'security.capability' in os.listxattr(path):
+                    raise ValueError(f'Installed executable has unexpected Linux file capabilities: {path}')
                 with contents.open(item) as expected, path.open('rb') as installed:
                     if stream_digest(expected) != stream_digest(installed):
                         raise ValueError(f'Installed package bytes differ: {path}')
@@ -106,8 +138,18 @@ def run_tool(argv):
 def required_packages(pins, profile):
     if profile not in ('apk', 'internal', 'aab'):
         raise ValueError(f'Unknown Android build profile: {profile}')
-    return {path: packages for path, packages in pins['packages'].items()
-            if (path != BUNDLETOOLS or profile == 'aab') and (path != TEST_TOOLS or profile == 'internal')}
+    inputs = json.loads(BUILD_INPUTS.read_text(encoding='utf-8'))
+    selected = {}
+    for path, names in inputs.items():
+        if (path == BUNDLETOOLS and profile != 'aab') or (path == TEST_TOOLS and profile != 'internal'):
+            continue
+        pins_for_dir = pins['packages'].get(path, [])
+        if not names or sorted(row['package'] for row in pins_for_dir) != sorted(names):
+            raise ValueError(f'Incomplete Android CIPD package pins: {path}')
+        selected[path] = pins_for_dir
+    if set(pins['packages']) - set(inputs):
+        raise ValueError('Android CIPD pins contain an undeclared package directory')
+    return selected
 
 
 def verify(source, profile, chromium_commit, *, archives=None, site_root=None):
@@ -119,6 +161,12 @@ def verify(source, profile, chromium_commit, *, archives=None, site_root=None):
     cipd = shutil.which('cipd')
     if not git or not cipd:
         raise ValueError('Android package verification requires Git and the depot_tools CIPD client')
+    site = site_root.resolve(strict=True) if site_root is not None else source.parent
+    with read_site(site):
+        return verify_installation(source, site, profile, chromium_commit, pins, archives, git, cipd)
+
+
+def verify_installation(source, site, profile, chromium_commit, pins, archives, git, cipd):
     deps = source / 'DEPS'
     git_command = [git, '--no-replace-objects', '-C', str(source)]
     if Path(run_tool(git_command + ['rev-parse', '--show-toplevel']).strip()).resolve() != source:
@@ -135,8 +183,8 @@ def verify(source, profile, chromium_commit, *, archives=None, site_root=None):
                     ['hash-object', '--no-filters', str(deps)]):
         if run_tool(git_command + command).strip() != pins['depsBlob']:
             raise ValueError('Chromium DEPS differs from the Android tool package pins')
-    site = site_root.resolve(strict=True) if site_root is not None else source.parent
     required = required_packages(pins, profile)
+    snapshots = {subdir: directory_snapshot(package_directory(source, subdir)) for subdir in required}
     with tempfile.TemporaryDirectory(prefix='aegis-cipd-') as temp:
         temp = Path(temp)
         inventory = temp / 'installed.json'
@@ -144,11 +192,7 @@ def verify(source, profile, chromium_commit, *, archives=None, site_root=None):
         registered = json.loads(inventory.read_text(encoding='utf-8'))['result']
         receipt = []
         for subdir, pins_for_dir in sorted(required.items()):
-            # gclient registers paths under the solution name even when src is mounted elsewhere.
-            relative = relative_path(subdir).relative_to('src')
-            directory = source / relative
-            if not relative.parts or directory.resolve(strict=True) != directory:
-                raise ValueError(f'Invalid CIPD installation directory: {directory}')
+            directory = package_directory(source, subdir)
             actual = sorted((row['pin']['package'], row['pin']['instance_id']) for row in registered.get(subdir, []))
             expected = sorted((pin['package'], pin['instance_id']) for pin in pins_for_dir)
             if actual != expected:
@@ -166,7 +210,17 @@ def verify(source, profile, chromium_commit, *, archives=None, site_root=None):
                 receipt.append({'directory': subdir, 'package': pin['package'], 'instance': identity, 'files': len(files)})
                 if archives is None:
                     archive.unlink()
-            verify_directory(directory, expected_files)
+            installed_files = {name for name, entry in snapshots[subdir].items() if not stat.S_ISDIR(entry[2])}
+            if installed_files != expected_files:
+                raise ValueError(f'Unexpected installed package inventory: {directory}')
+        # Raw CIPD clients can run outside the sync wrapper. Detect changes across the whole scan.
+        for subdir, before in snapshots.items():
+            if before != directory_snapshot(package_directory(source, subdir)):
+                raise ValueError(f'Android CIPD installation changed during verification: {subdir}')
+        run_tool([cipd, 'installed', '-root', str(site), '-json-output', str(inventory)])
+        final = json.loads(inventory.read_text(encoding='utf-8'))['result']
+        if any(registered.get(subdir) != final.get(subdir) for subdir in required):
+            raise ValueError('Android CIPD registration changed during verification')
     encoded = json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()
     return {'chromiumCommit': chromium_commit, 'profile': profile, 'packages': receipt,
             'verifiedCipdSha256': hashlib.sha256(encoded).hexdigest()}

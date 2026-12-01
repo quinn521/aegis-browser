@@ -29,6 +29,14 @@ echo "Pinned Chromium $VERSION @ $COMMIT"
 echo "Checkout root: $CHROMIUM_ROOT"
 echo "src remote: $CHROMIUM_SRC_URL"
 mkdir -p "$CHROMIUM_ROOT"
+if [[ "$(uname -s)" == Linux ]]; then
+  # Hold the gclient site for the entire sync, including bootstrap and retries.
+  exec 8< "$CHROMIUM_ROOT"
+  python3 -B -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' || {
+    echo "Another Chromium sync or CIPD verification holds $CHROMIUM_ROOT." >&2
+    exit 1
+  }
+fi
 echo "$CHROMIUM_ROOT" > "$MARKER"
 
 cd "$CHROMIUM_ROOT"

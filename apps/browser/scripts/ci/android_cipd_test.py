@@ -31,6 +31,7 @@ class AndroidCipdTests(unittest.TestCase):
         self.commit()
         self.commit_id = self.git('rev-parse', 'HEAD')
         self.pins = self.site / 'pins.json'
+        self.inputs = self.site / 'build-inputs.json'
         self.pin = self.make_archive('chromium/third_party/android_build_tools/bundletool',
                                      self.payload, 0o444)
         self.archive = self.site / (self.pin['instance_id'] + '.cipd')
@@ -46,6 +47,7 @@ class AndroidCipdTests(unittest.TestCase):
                  '-c', 'commit.gpgSign=false', 'commit', '-qm', 'fixture')
 
     def write_pins(self):
+        self.inputs.write_text(json.dumps({self.subdir: [pin['package'] for pin in self.packages]}))
         self.pins.write_text(json.dumps({'chromiumCommit': self.commit_id, 'depsBlob': self.git('rev-parse', 'HEAD:DEPS'),
                                         'packages': {self.subdir: self.packages}}))
 
@@ -80,7 +82,8 @@ class AndroidCipdTests(unittest.TestCase):
             self.assertEqual(argv[1:4], ['installed', '-root', str(self.site)])
             Path(argv[-1]).write_text(json.dumps({'result': self.registrations}))
 
-        with (patch.object(cipd, 'PINS', self.pins), patch.object(cipd, 'run_tool', side_effect=tool),
+        with (patch.object(cipd, 'PINS', self.pins), patch.object(cipd, 'BUILD_INPUTS', self.inputs),
+              patch.object(cipd, 'run_tool', side_effect=tool),
               patch.object(cipd.shutil, 'which', side_effect=lambda name: name)):
             return cipd.verify(self.source, 'aab', self.commit_id, archives=self.site, site_root=site_root)
 
@@ -197,6 +200,46 @@ class AndroidCipdTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'outside'):
                         cipd.verify_archive(archive, self.directory, pin)
                 link.unlink()
+
+    def test_missing_ninja_pin_cannot_issue_any_profile_receipt(self):
+        pins = json.loads(cipd.PINS.read_text())
+        del pins['packages']['src/third_party/ninja']
+        for profile in ('apk', 'internal', 'aab'):
+            with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, 'Incomplete.*ninja'):
+                cipd.required_packages(pins, profile)
+
+    def test_file_changed_after_hashing_prevents_receipt(self):
+        verify_archive = cipd.verify_archive
+
+        def change_after_check(*args):
+            files = verify_archive(*args)
+            replacement = self.site / 'replacement'
+            replacement.write_bytes(b'other jar')
+            replacement.replace(self.payload)
+            return files
+
+        with patch.object(cipd, 'verify_archive', side_effect=change_after_check):
+            with self.assertRaisesRegex(ValueError, 'changed during verification'):
+                self.verify()
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux sync and verification use a directory flock')
+    def test_sync_and_verification_cannot_overlap(self):
+        import fcntl
+        fd = os.open(self.site, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with self.assertRaises(BlockingIOError):
+            self.verify()
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX executable modes')
+    def test_linux_executable_with_file_capabilities_is_rejected(self):
+        pin = self.make_archive('example/exec', self.payload, 0o500)
+        archive = self.site / (pin['instance_id'] + '.cipd')
+        self.payload.chmod(0o555)
+        with (patch.object(cipd.sys, 'platform', 'linux'),
+              patch.object(cipd.os, 'listxattr', return_value=['security.capability'], create=True),
+              self.assertRaisesRegex(ValueError, 'capabilities')):
+            cipd.verify_archive(archive, self.directory, pin)
 
     def test_profiles_select_runtime_and_packaging_tools(self):
         pins = json.loads(cipd.PINS.read_text())
