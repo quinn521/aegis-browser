@@ -78,7 +78,8 @@ Related public documents: [Browser README](../README.md) and [fork architecture]
 Start in the product Git checkout on Linux, using x64 depot_tools and Python in either native
 x64 userspace or the ARM64 runner's QEMU x64 environment. Set `CHROMIUM_ROOT` to an absolute,
 new directory on the build volume. This preparation uses the Android pin directly.
-The selected profile is `apk`, `internal` (including the instrumentation tools), or `aab` (including bundletool).
+The commands export the selected product commit into a private directory. Its scripts, patch series
+and package pins stay together even if the original worktree changes. The selected profile is `apk`, `internal` (including the instrumentation tools), or `aab` (including bundletool).
 
 ```bash
 set -euo pipefail
@@ -88,11 +89,15 @@ export CHROMIUM_ROOT="${CHROMIUM_ROOT:?set the absolute path for the new Android
 [[ "$(uname -s)" = Linux ]]
 [[ "$(vpython3 "$(dirname "$(command -v gclient)")/detect_host_arch.py")" = x64 ]]
 cipd version | grep -Fx 'CIPD package name: infra/tools/cipd/linux-amd64'
-android_pin=$(git show HEAD:apps/browser/ci-pins/android.json |
-  python3 -B -c 'import json, sys; print(json.load(sys.stdin)["commit"])')
-mkdir -- "$CHROMIUM_ROOT"
 # Choose an executable filesystem with space for the archives and decompressed tools.
 job=$(mktemp -d "${ANDROID_JOB_TMPDIR:-${TMPDIR:-/tmp}}/aegis-android.XXXXXXXX")
+product_head=$(git rev-parse --verify 'HEAD^{commit}')
+printf '%s\n' "$product_head" >"$job/product-head"
+mkdir "$job/product"
+git archive "$product_head" apps/browser | tar -x -C "$job/product"
+cd "$job/product"
+android_pin=$(python3 -B -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')
+mkdir -- "$CHROMIUM_ROOT"
 printf '%s\n' "$android_pin" >"$job/android-pin"
 patch_dir="$PWD/apps/browser/patches-android"
 (

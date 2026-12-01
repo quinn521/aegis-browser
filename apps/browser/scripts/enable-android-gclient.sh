@@ -9,7 +9,8 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   exit 2
 fi
 
-if [[ ! -f "$CHROMIUM_ROOT/.gclient" ]]; then
+lock_chromium_cipd_site
+if [[ ! -f "$CHROMIUM_ROOT/.gclient" || -L "$CHROMIUM_ROOT/.gclient" ]]; then
   echo "没有 $CHROMIUM_ROOT/.gclient — 先 fetch。"
   exit 1
 fi

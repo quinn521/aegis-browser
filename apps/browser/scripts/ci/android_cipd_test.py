@@ -272,6 +272,9 @@ class AndroidCipdTests(unittest.TestCase):
         directory = Path(self.verify()['toolRoot']) / self.subdir
         self.assertEqual(os.readlink(directory / 'alias'), 'lib/optional')
         self.assertEqual((directory / 'alias').resolve(), directory / 'lib/optional')
+        (self.directory / 'lib/optional').mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, 'Unexpected installed package inventory'):
+            self.verify()
 
     @unittest.skipUnless(os.name == 'posix', 'POSIX executable fixture')
     def test_unusable_private_executable_cannot_publish_receipt(self):
@@ -528,6 +531,11 @@ PYTHON"""),
                     subprocess.run(['bash', str(scripts / 'enable-android-gclient.sh')], env=env,
                                    check=True, capture_output=True, timeout=30)
 
+                before = config.read_bytes()
+                with cipd.read_site(self.site), self.assertRaises(subprocess.CalledProcessError) as failure:
+                    enable()
+                self.assertIn(b'Another Chromium sync or CIPD verification', failure.exception.stderr)
+                self.assertEqual(config.read_bytes(), before)
                 enable()
                 first = config.read_bytes()
                 parsed = ast.parse(first)

@@ -26,6 +26,30 @@ export ROOT_DIR REPO_ROOT CHROMIUM_ROOT DEPOT_TOOLS_DIR VERSION_FILE COMMIT_FILE
 export AEGIS_MAC_PRODUCT_NAME AEGIS_MAC_APP_BUNDLE_NAME
 export DEPOT_TOOLS_UPDATE="${DEPOT_TOOLS_UPDATE:-0}"
 
+# FD 8 keeps the exclusive lock until the calling shell exits.
+lock_chromium_cipd_site() {
+  local site_lock="$CHROMIUM_ROOT/.aegis-cipd.lock"
+  if [[ -L "$site_lock" || ( -e "$site_lock" && ! -f "$site_lock" ) ]]; then
+    echo "Invalid Chromium site lock: $site_lock" >&2
+    exit 1
+  fi
+  exec 8<> "$site_lock"
+  python3 -B - "$site_lock" <<'PYTHON'
+import fcntl
+import os
+import stat
+import sys
+
+entry = os.fstat(8)
+if not stat.S_ISREG(entry.st_mode) or not os.path.samestat(entry, os.lstat(sys.argv[1])):
+    sys.exit(f'Invalid Chromium site lock: {sys.argv[1]}')
+try:
+    fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(f'Another Chromium sync or CIPD verification holds {sys.argv[1]}')
+PYTHON
+}
+
 normalized_gn_args() {
   awk '
     {

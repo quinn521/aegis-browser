@@ -293,8 +293,14 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
                 private = private_dir / name
                 if private.is_symlink() and not private.resolve().is_relative_to(private_dir):
                     raise ValueError(f'Package symlink leaves its private copy: {private}')
-            installed_files = {name for name, entry in snapshots[subdir].items() if not stat.S_ISDIR(entry[2])}
-            if installed_files != expected_files:
+            # The private tree contains archive directories and all implicit
+            # parents, including those introduced by generated version files.
+            # An extra installed directory can resolve an otherwise dangling link.
+            installed = snapshots[subdir]
+            private_entries = directory_snapshot(private_dir)
+            if (private_entries.keys() != installed.keys() or
+                    any(stat.S_IFMT(entry[2]) != stat.S_IFMT(installed[name][2])
+                        for name, entry in private_entries.items())):
                 raise ValueError(f'Unexpected installed package inventory: {directory}')
         # Raw CIPD clients can run outside the sync wrapper. Detect changes across the whole scan.
         for subdir, before in snapshots.items():
