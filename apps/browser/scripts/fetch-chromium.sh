@@ -15,8 +15,6 @@ fi
 ensure_depot_tools_on_path
 configure_git_for_chromium_fetch
 export DEPOT_TOOLS_UPDATE="${DEPOT_TOOLS_UPDATE:-0}"
-# shellcheck disable=SC1091
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fix-vpython-network.sh"
 
 if ! command -v gclient >/dev/null; then
   echo "depot_tools missing — run: pnpm --filter @gcsa-aegis/browser bootstrap"
@@ -52,10 +50,6 @@ except BlockingIOError:
     sys.exit(f'Another Chromium sync or CIPD verification holds {sys.argv[1]}')
 PYTHON
 fi
-echo "$CHROMIUM_ROOT" > "$MARKER"
-
-cd "$CHROMIUM_ROOT"
-
 write_gclient_config() {
   cat > "$CHROMIUM_ROOT/.gclient" <<EOF
 solutions = [
@@ -132,35 +126,6 @@ update_src_to_pin() {
   fi
 }
 
-if [[ ! -d "$CHROMIUM_ROOT/src/.git" ]]; then
-  if [[ "$SYNC_ONLY" -eq 1 ]]; then
-    echo "No checkout found; refusing --sync-only. Run without the flag first."
-    exit 1
-  fi
-  echo "Bootstrapping chromium src (shallow tag ${VERSION})..."
-  bootstrap_src_shallow
-else
-  update_src_to_pin
-fi
-
-cd "$CHROMIUM_ROOT"
-echo "gclient sync to src@$COMMIT (deps still come from googlesource; proxy helps)..."
-
-# Chromium 151 的 gperf CIPD 没有 linux-arm64；ARM 主机改拉 linux-amd64，靠 qemu-user 跑。
-if [[ "$(uname -m)" == "aarch64" && -f "$CHROMIUM_ROOT/src/DEPS" ]]; then
-  python3 - "$CHROMIUM_ROOT/src/DEPS" <<'PY'
-from pathlib import Path
-import sys
-p = Path(sys.argv[1])
-t = p.read_text()
-old, new = "infra/3pp/tools/gperf/${{platform}}", "infra/3pp/tools/gperf/linux-amd64"
-if old in t:
-    p.write_text(t.replace(old, new, 1))
-    print("DEPS: gperf CIPD -> linux-amd64")
-PY
-  git -C "$CHROMIUM_ROOT/src" update-index --skip-worktree DEPS || true
-fi
-
 gclient_sync_with_retries() {
   local attempt=1
   local max="${GCLIENT_MAX_ATTEMPTS:-6}"
@@ -185,9 +150,54 @@ gclient_sync_with_retries() {
   done
 }
 
-gclient_sync_with_retries
+run_fetch() {
+  # shellcheck disable=SC1091
+  source "$ROOT_DIR/scripts/fix-vpython-network.sh"
+  echo "$CHROMIUM_ROOT" > "$MARKER"
 
-echo "Chromium tree ready at $CHROMIUM_ROOT/src"
-echo "Next:"
-echo "  pnpm --filter @gcsa-aegis/browser apply-patches"
-echo "  pnpm --filter @gcsa-aegis/browser build"
+  cd "$CHROMIUM_ROOT"
+
+  if [[ ! -d "$CHROMIUM_ROOT/src/.git" ]]; then
+    if [[ "$SYNC_ONLY" -eq 1 ]]; then
+      echo "No checkout found; refusing --sync-only. Run without the flag first."
+      exit 1
+    fi
+    echo "Bootstrapping chromium src (shallow tag ${VERSION})..."
+    bootstrap_src_shallow
+  else
+    update_src_to_pin
+  fi
+
+  cd "$CHROMIUM_ROOT"
+  echo "gclient sync to src@$COMMIT (deps still come from googlesource; proxy helps)..."
+
+  # Chromium 151 的 gperf CIPD 没有 linux-arm64；ARM 主机改拉 linux-amd64，靠 qemu-user 跑。
+  if [[ "$(uname -m)" == "aarch64" && -f "$CHROMIUM_ROOT/src/DEPS" ]]; then
+    python3 - "$CHROMIUM_ROOT/src/DEPS" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+t = p.read_text()
+old, new = "infra/3pp/tools/gperf/${{platform}}", "infra/3pp/tools/gperf/linux-amd64"
+if old in t:
+    p.write_text(t.replace(old, new, 1))
+    print("DEPS: gperf CIPD -> linux-amd64")
+PY
+    git -C "$CHROMIUM_ROOT/src" update-index --skip-worktree DEPS || true
+  fi
+
+  gclient_sync_with_retries
+
+  echo "Chromium tree ready at $CHROMIUM_ROOT/src"
+  echo "Next:"
+  echo "  pnpm --filter @gcsa-aegis/browser apply-patches"
+  echo "  pnpm --filter @gcsa-aegis/browser build"
+}
+
+# Bash retains the lock while the function runs and closes its saved descriptor
+# on exec. Persistent helpers such as the wheel proxy can outlive the fetch.
+if [[ "$(uname -s)" == Linux ]]; then
+  (run_fetch 8>&-)
+else
+  run_fetch
+fi

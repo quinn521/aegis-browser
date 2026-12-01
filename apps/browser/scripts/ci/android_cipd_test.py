@@ -4,7 +4,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import signal
 import stat
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -402,6 +405,60 @@ class AndroidCipdTests(unittest.TestCase):
               patch.object(cipd.os, 'listxattr', return_value=['security.capability'], create=True),
               self.assertRaisesRegex(ValueError, 'capabilities')):
             cipd.verify_archive(archive, self.directory, pin)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX site lock and background process')
+    def test_fetch_prepares_proxy_under_lock_without_leasing_it_to_proxy(self):
+        import fcntl
+
+        scripts = self.job / 'browser/scripts'
+        scripts.mkdir(parents=True)
+        source_scripts = Path(cipd.__file__).resolve().parents[1]
+        for script in ('fetch-chromium.sh', 'fetch-chromium-detached.sh', 'common.sh'):
+            shutil.copy(source_scripts / script, scripts / script)
+        (scripts.parent / 'CHROMIUM_COMMIT').write_text(self.commit_id)
+        (scripts.parent / 'CHROMIUM_VERSION').write_text('158')
+        tools = self.job / 'depot_tools'
+        tools.mkdir()
+        for program, body in (
+            ('uname', 'if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi'),
+            ('gclient', """test "$1" = sync || exit 1
+exec python3 - "$CHROMIUM_ROOT/.aegis-cipd.lock" <<'PYTHON'
+import fcntl, sys
+with open(sys.argv[1]) as fd:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+sys.exit("fetch lost its lock during gclient sync")
+PYTHON"""),
+        ):
+            executable = tools / program
+            executable.write_text('#!/bin/sh\n' + body + '\n')
+            executable.chmod(0o755)
+        self.git('remote', 'add', 'origin', 'https://example.invalid/src')
+        (scripts / 'fix-vpython-network.sh').write_text(
+            'if [[ ! -f "$CHROMIUM_ROOT/proxy.pid" ]]; then\n'
+            '  sleep 90 </dev/null >/dev/null 2>&1 &\n'
+            '  echo "$!" > "$CHROMIUM_ROOT/proxy.pid"\nfi\n')
+        proxy = self.site / 'proxy.pid'
+        env = {**os.environ, 'CHROMIUM_ROOT': str(self.site), 'DEPOT_TOOLS_DIR': str(tools),
+               'HOME': str(self.job), 'PATH': str(tools) + os.pathsep + os.environ['PATH']}
+        lock = self.site / '.aegis-cipd.lock'
+        try:
+            with lock.open('a+') as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for script in ('fetch-chromium.sh', 'fetch-chromium-detached.sh'):
+                    result = subprocess.run(['bash', str(scripts / script)], env=env, capture_output=True, timeout=30)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(proxy.exists())
+                fcntl.flock(handle, fcntl.LOCK_UN)
+                subprocess.run(['bash', str(scripts / 'fetch-chromium.sh')], env=env, check=True,
+                               capture_output=True, timeout=30)
+                os.kill(int(proxy.read_text()), 0)
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            if proxy.exists():
+                os.kill(int(proxy.read_text()), signal.SIGTERM)
 
     def test_profiles_select_runtime_and_packaging_tools(self):
         pins = json.loads(cipd.PINS.read_text())

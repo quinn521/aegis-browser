@@ -6,9 +6,6 @@ source "$SCRIPT_DIR/common.sh"
 LOG="${AEGIS_CHROMIUM_FETCH_LOG:-${CHROMIUM_ROOT}-fetch.log}"
 exec >>"$LOG" 2>&1
 echo "==== fetch start $(date -Iseconds) pid=$$ ===="
-# shellcheck disable=SC1091
-source "$SCRIPT_DIR/fix-vpython-network.sh"
-configure_git_for_chromium_fetch
 export PATH="${HOME}/depot_tools:$PATH"
 export DEPOT_TOOLS_UPDATE=0
 export PYTHONUNBUFFERED=1
