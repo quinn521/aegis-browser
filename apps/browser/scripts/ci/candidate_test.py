@@ -362,11 +362,21 @@ finally:
     def test_android_adb_starts_before_supervised_device_acceptance(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            adb = root / 'lab-adb'
-            adb.write_text('#!/bin/sh\nprintf "%s" "$1"\n')
-            adb.chmod(0o755)
-            ci.start_android_adb({'androidAdb': str(adb)}, root)
-            self.assertEqual((root / 'adb-start.log').read_text(), 'start-server')
+            # Run a portable stand-in for the ADB client using the real interpreter.
+            (root / 'start-server').write_text('print("ready")', encoding='utf-8')
+            previous = Path.cwd()
+            try:
+                os.chdir(root)
+                ci.start_android_adb({'androidAdb': sys.executable}, root)
+            finally:
+                os.chdir(previous)
+            self.assertEqual((root / 'adb-start.log').read_text().strip(), 'ready')
+
+    def test_remote_device_service_does_not_start_a_local_adb(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(ci.shutil, 'which', side_effect=AssertionError):
+            root = Path(directory)
+            ci.start_android_adb({'androidAdb': None}, root)
+            self.assertFalse((root / 'adb-start.log').exists())
 
     def test_acceptance_command_requires_absolute_executable(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1002,26 +1012,33 @@ finally:
             with self.assertRaisesRegex(ValueError, 'ninja_package'):
                 ci.verify_android_tool_versions(cold, {'ninja_package': 'other'}, sync_source)
 
-    def test_recursive_dawn_tool_pin_uses_committed_child_on_warm_and_cold_sync(self):
+    def test_recursive_tool_pins_use_child_declarations_on_warm_and_cold_sync(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             src = root / 'src'
             dawn = src / 'third_party/dawn'
+            angle = src / 'third_party/angle'
             dawn.mkdir(parents=True)
-            for repo, declarations in ((dawn, 'vars = {"dawn_gn_version": "fixed"}'),
-                                       (src, 'recursedeps = ["src/third_party/dawn"]')):
+            angle.mkdir(parents=True)
+            for repo, declarations in ((angle, 'vars = {"vk_gl_cts_revision": "fixture-cts"}'),
+                                       (dawn, 'vars = {"dawn_gn_version": "fixed"}'),
+                                       (src, 'recursedeps = ["src/third_party/angle", "src/third_party/dawn"]')):
                 ci.git(repo, 'init', '-q')
                 (repo / 'DEPS').write_text(declarations)
                 if repo == src:
                     ci.git(src, 'config', '-f', '.gitmodules', 'submodule.third_party/dawn.url', str(dawn))
-                    ci.git(src, 'add', '.gitmodules', 'third_party/dawn')
+                    ci.git(src, 'config', '-f', '.gitmodules', 'submodule.third_party/angle.url', str(angle))
+                    ci.git(src, 'add', '.gitmodules', 'third_party/angle', 'third_party/dawn')
                 ci.git(repo, 'add', 'DEPS')
                 ci.git(repo, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
                        'commit', '--no-gpg-sign', '-qm', 'pinned DEPS')
             pin = ci.git(src, 'rev-parse', 'HEAD')
             (dawn / 'DEPS').write_text('vars = {"dawn_gn_version": "local"}')
             for checkout in (src, root / 'cold'):
-                ci.verify_android_tool_versions(checkout, {'dawn_gn_version': 'fixed'}, (pin, str(src)))
+                ci.verify_android_tool_versions(checkout, {'dawn_gn_version': 'fixed', 'vk_gl_cts_revision': 'fixture-cts'},
+                                                (pin, str(src)))
+                with self.assertRaisesRegex(ValueError, 'vk_gl_cts_revision'):
+                    ci.verify_android_tool_versions(checkout, {'vk_gl_cts_revision': 'other'}, (pin, str(src)))
                 with self.assertRaisesRegex(ValueError, 'differs from pinned DEPS'):
                     ci.verify_android_tool_versions(checkout, {'dawn_gn_version': 'local'}, (pin, str(src)))
 

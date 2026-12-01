@@ -555,8 +555,8 @@ def verify_android_tool_versions(src, overrides, sync_source=None, protocol=None
         selected = candidates & (selectors | {name for name in candidates if name.endswith(('_version', '_revision', '_package'))})
         unresolved = selected - defaults.keys()
         if unresolved:
-            # Recursive projects can own their own namespaced tool versions (e.g. Dawn).
-            # Resolve only a declared project, at Chromium's gitlink, including on cold sync.
+            # Search the DEPS files named by the pinned Chromium commit. Variable
+            # names do not always carry the declaring project's name.
             for statement in declarations.body:
                 if not (isinstance(statement, ast.Assign)
                         and any(isinstance(t, ast.Name) and t.id == 'recursedeps' for t in statement.targets)):
@@ -566,10 +566,8 @@ def verify_android_tool_versions(src, overrides, sync_source=None, protocol=None
                     path = PurePosixPath(raw.removeprefix('src/'))
                     if path.is_absolute() or '..' in path.parts or '/' in filename or filename in ('.', '..'):
                         raise ValueError('Unsafe recursive Android DEPS path')
-                    owner = path.name.replace('-', '_') + '_'
-                    names = {name for name in unresolved if name.startswith(owner)}
-                    if not names:
-                        continue
+                    if not unresolved:
+                        break
                     row = git(root, 'ls-tree', pin, '--', str(path))
                     if not row.startswith('160000 commit '):
                         continue
@@ -580,8 +578,9 @@ def verify_android_tool_versions(src, overrides, sync_source=None, protocol=None
                         url = gclient_repository_url(url, protocol)
                     with pinned_deps_file(src / path, child_pin, filename, url) as (_, child):
                         child_defaults, _ = android_deps_selectors(child)
-                        for name in names & child_defaults.keys():
+                        for name in unresolved.intersection(child_defaults):
                             defaults[name] = child_defaults[name]
+                            unresolved.remove(name)
         for name in selected:
             if name not in defaults or local_gclient_value(defaults[name]) != overrides[name]:
                 raise ValueError(f'Android tool override differs from pinned DEPS: {name}')
@@ -1237,6 +1236,8 @@ def start_android_adb(config, evidence):
     # The device lab owns its persistent server. Start it before entering the
     # acceptance worker's subreaper so it survives successful device checks.
     executable = config.get('androidAdb')
+    if 'androidAdb' in config and executable is None:
+        return  # The runner explicitly delegates device access to a remote service.
     if executable is None:
         sdk = os.environ.get('ANDROID_SDK_ROOT') or os.environ.get('ANDROID_HOME')
         sdk_adb = Path(sdk) / 'platform-tools/adb' if sdk else None
