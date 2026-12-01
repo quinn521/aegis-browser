@@ -87,9 +87,10 @@ From the product checkout, run the verifier against a synced Chromium checkout.
 The selected profile is `apk`, `internal` (including the instrumentation tools), or `aab` (including bundletool).
 
 ```bash
-python3 apps/browser/scripts/ci/android_cipd.py \
+export PYTHONDONTWRITEBYTECODE=1
+python3 -B apps/browser/scripts/ci/android_cipd.py \
   --source "$CHROMIUM_ROOT/src" \
-  --chromium-commit "$(python3 -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')" \
+  --chromium-commit "$(python3 -B -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')" \
   --profile aab
 ```
 
@@ -100,6 +101,9 @@ For an existing runner, preserve local changes and compare DEPS directly to the 
 change is that legacy substitution, clear the skip-worktree flag and restore the pinned DEPS before
 running the upgraded x64 sync once. A fresh x64-synced checkout also satisfies this prerequisite.
 Use gclient's copy-mode installation and keep the depot_tools CIPD client on PATH.
+For a mounted solution, pass its actual directory as `--source` and the original gclient installation root
+as `--site-root`. The verifier reads package registration at the installation root and payload files at the mount.
+Keep bytecode writes disabled during the build and the post-build check so Python leaves the verified installation intact.
 For online verification, put `CIPD_CACHE_DIR` and `TMPDIR` on a volume with space for the packages.
 The verifier opens one reference archive at a time. For offline verification, pass `--archives DIR`
 with the same archives named `<instance-id>.cipd`.

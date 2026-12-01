@@ -86,9 +86,13 @@ def verify_archive(archive, directory, pin):
             if 'version_file' in manifest:
                 relative = relative_path(manifest['version_file'])
                 path = directory / relative
-                if (path.parent.resolve(strict=True) != path.parent or not stat.S_ISREG(path.lstat().st_mode) or
-                        relative.as_posix() in checked or
-                        json.loads(path.read_bytes()) != {'package_name': package, 'instance_id': identity}):
+                metadata = path.lstat()
+                if (path.parent.resolve(strict=True) != path.parent or not stat.S_ISREG(metadata.st_mode) or
+                        relative.as_posix() in checked or metadata.st_size > 4096):
+                    raise ValueError(f'Installed package version file differs: {path}')
+                with path.open('rb') as version:
+                    data = version.read(4097)
+                if len(data) > 4096 or json.loads(data) != {'package_name': package, 'instance_id': identity}:
                     raise ValueError(f'Installed package version file differs: {path}')
                 checked.add(relative.as_posix())
             return checked
@@ -106,7 +110,7 @@ def required_packages(pins, profile):
             if (path != BUNDLETOOLS or profile == 'aab') and (path != TEST_TOOLS or profile == 'internal')}
 
 
-def verify(source, profile, chromium_commit, *, archives=None):
+def verify(source, profile, chromium_commit, *, archives=None, site_root=None):
     source = source.resolve(strict=True)
     pins = json.loads(PINS.read_text(encoding='utf-8'))
     if chromium_commit != pins['chromiumCommit']:
@@ -117,6 +121,8 @@ def verify(source, profile, chromium_commit, *, archives=None):
         raise ValueError('Android package verification requires Git and the depot_tools CIPD client')
     deps = source / 'DEPS'
     git_command = [git, '--no-replace-objects', '-C', str(source)]
+    if Path(run_tool(git_command + ['rev-parse', '--show-toplevel']).strip()).resolve() != source:
+        raise ValueError('Chromium source must be the Git worktree root')
     try:
         run_tool(git_command + ['merge-base', '--is-ancestor', chromium_commit, 'HEAD'])
     except subprocess.CalledProcessError as error:
@@ -129,7 +135,7 @@ def verify(source, profile, chromium_commit, *, archives=None):
                     ['hash-object', '--no-filters', str(deps)]):
         if run_tool(git_command + command).strip() != pins['depsBlob']:
             raise ValueError('Chromium DEPS differs from the Android tool package pins')
-    site = source.parent
+    site = site_root.resolve(strict=True) if site_root is not None else source.parent
     required = required_packages(pins, profile)
     with tempfile.TemporaryDirectory(prefix='aegis-cipd-') as temp:
         temp = Path(temp)
@@ -138,8 +144,10 @@ def verify(source, profile, chromium_commit, *, archives=None):
         registered = json.loads(inventory.read_text(encoding='utf-8'))['result']
         receipt = []
         for subdir, pins_for_dir in sorted(required.items()):
-            directory = site / relative_path(subdir)
-            if not directory.is_relative_to(source) or directory.resolve(strict=True) != directory:
+            # gclient registers paths under the solution name even when src is mounted elsewhere.
+            relative = relative_path(subdir).relative_to('src')
+            directory = source / relative
+            if not relative.parts or directory.resolve(strict=True) != directory:
                 raise ValueError(f'Invalid CIPD installation directory: {directory}')
             actual = sorted((row['pin']['package'], row['pin']['instance_id']) for row in registered.get(subdir, []))
             expected = sorted((pin['package'], pin['instance_id']) for pin in pins_for_dir)
@@ -169,6 +177,7 @@ if __name__ == '__main__':
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--chromium-commit', required=True)
     parser.add_argument('--profile', choices=['apk', 'internal', 'aab'], required=True)
+    parser.add_argument('--site-root', type=Path, help='gclient CIPD installation root for a mounted src')
     parser.add_argument('--archives', type=Path, help='Read <instance-id>.cipd files from an offline reference store')
     args = parser.parse_args()
-    print(json.dumps(verify(args.source, args.profile, args.chromium_commit, archives=args.archives), indent=2))
+    print(json.dumps(verify(args.source, args.profile, args.chromium_commit, archives=args.archives, site_root=args.site_root), indent=2))

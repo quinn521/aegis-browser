@@ -71,18 +71,18 @@ class AndroidCipdTests(unittest.TestCase):
             version.write_text(json.dumps({'package_name': package, 'instance_id': instance}))
         return {'package': package, 'instance_id': instance}
 
-    def verify(self):
+    def verify(self, *, site_root=None):
         run = cipd.run_tool
 
         def tool(argv):
             if argv[0] == 'git':
                 return run(argv)
-            self.assertEqual(argv[1], 'installed')
+            self.assertEqual(argv[1:4], ['installed', '-root', str(self.site)])
             Path(argv[-1]).write_text(json.dumps({'result': self.registrations}))
 
         with (patch.object(cipd, 'PINS', self.pins), patch.object(cipd, 'run_tool', side_effect=tool),
               patch.object(cipd.shutil, 'which', side_effect=lambda name: name)):
-            return cipd.verify(self.source, 'aab', self.commit_id, archives=self.site)
+            return cipd.verify(self.source, 'aab', self.commit_id, archives=self.site, site_root=site_root)
 
     def test_registered_tool_must_match_the_reference_bytes(self):
         receipt = self.verify()
@@ -95,6 +95,23 @@ class AndroidCipdTests(unittest.TestCase):
         self.registrations.clear()
         with self.assertRaisesRegex(ValueError, 'instances differ'):
             self.verify()
+
+    def test_nested_source_cannot_borrow_the_parent_repository(self):
+        nested = self.source / 'copy/src'
+        nested.mkdir(parents=True)
+        (nested / 'DEPS').write_bytes(self.deps.read_bytes())
+        self.source = nested
+        with self.assertRaisesRegex(ValueError, 'Git worktree root'):
+            self.verify()
+
+    def test_mounted_checkout_verifies_bytes_at_the_mount(self):
+        with tempfile.TemporaryDirectory() as mount:
+            self.source = self.source.rename(Path(mount).resolve() / 'checkout')
+            self.verify(site_root=self.site)
+            payload = self.source / 'third_party/android_build_tools/bundletool/cipd/bundletool.jar'
+            payload.write_bytes(b'other jar')
+            with self.assertRaisesRegex(ValueError, 'bytes differ'):
+                self.verify(site_root=self.site)
 
     def test_uncommitted_and_committed_deps_drift(self):
         self.deps.write_text('changed')
@@ -131,9 +148,10 @@ class AndroidCipdTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Unexpected'):
             self.verify()
         extra.unlink()
-        (self.directory / version).write_text('{}')
-        with self.assertRaisesRegex(ValueError, 'version file differs'):
-            self.verify()
+        for invalid in ('{}', ' ' * 65536):
+            (self.directory / version).write_text(invalid)
+            with self.assertRaisesRegex(ValueError, 'version file differs'):
+                self.verify()
 
     @unittest.skipIf(os.name == 'nt', 'POSIX CIPD deployment modes')
     def test_executable_available_to_runner_group_and_other_users(self):
@@ -141,9 +159,12 @@ class AndroidCipdTests(unittest.TestCase):
         archive = self.site / (self.pin['instance_id'] + '.cipd')
         self.payload.chmod(0o555)
         cipd.verify_archive(archive, self.directory, self.pin)
+        # Some temporary directories assign a group the test user does not belong to.
+        os.chown(self.payload, -1, os.getegid())
         for mode in (0o500, 0o4555, 0o2555):
             with self.subTest(mode=oct(mode)):
                 self.payload.chmod(mode)
+                self.assertEqual(stat.S_IMODE(self.payload.stat().st_mode), mode)
                 with self.assertRaisesRegex(ValueError, 'mode differs'):
                     cipd.verify_archive(archive, self.directory, self.pin)
 
