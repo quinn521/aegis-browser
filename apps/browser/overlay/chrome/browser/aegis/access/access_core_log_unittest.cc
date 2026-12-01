@@ -352,11 +352,15 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
       "&endpoint=protected.example:8443&userinfo=123:pass@private.example"
       "&dial=tcp:fixture:fixture-pass@dial.example:8443"
       "&url=https://account%2Fteam@url.example/path"
+      "&encoded-path=https://account@encoded-path.example%2Fpath"
       "&bare=account%2Fteam@bare.example:8443"
       "&escaped-dial=tcp%3Aaccount%2Fteam@escaped-dial.example:8443"
       "&encoded-username=account%253Ateam%40account.example%3A8443"
       "&network-path=%2F%2Fservice.example%2Fcontact@path-only.example:443"
       "&padded-path=relative/path@[%20padded-path.example%20]:443"
+      "&encoded-relative=relative%2Fpath%40%5Bencoded-relative.example%5D%3A443"
+      "&bracketed-path=[docs/file]"
+      "&plus-padded=[+plus-padded.example+]:443"
       "&first-token=first.example:8443%20contact@trailing.example"
       "&portless=portless.example%20contact@after-portless.example"
       "&mixed=first.example:8443%20contact@mixed-space.example extra"
@@ -370,11 +374,15 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
   EXPECT_FALSE(HasDestinationRedactor(values, "visible.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "path-only.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "padded-path.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "encoded-relative.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "docs"));
   EXPECT_FALSE(HasDestinationRedactor(values, "account"));
   EXPECT_TRUE(HasDestinationRedactor(values, "protected.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "private.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "dial.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "url.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "encoded-path.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "plus-padded.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "bare.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "escaped-dial.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "account.example"));

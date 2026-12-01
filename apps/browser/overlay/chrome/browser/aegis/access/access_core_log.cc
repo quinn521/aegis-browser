@@ -772,9 +772,11 @@ class ProtectedValues {
     authority = authority.substr(0, whitespace);
     AddAuthorityHost(authority);
     if (encoded && !decode_structure) {
-      const auto endpoint = base::UnescapeBinaryURLComponent(authority);
-      if (endpoint != authority &&
-          endpoint.find_first_of("/?#\\@") == endpoint.npos) {
+      const auto decoded_endpoint = base::UnescapeBinaryURLComponent(authority);
+      auto endpoint = std::string_view(decoded_endpoint);
+      endpoint = endpoint.substr(0, endpoint.find_first_of("/?#\\"));
+      if (endpoint != authority && !endpoint.empty() &&
+          endpoint.find('@') == endpoint.npos) {
         AddAuthorityHost(endpoint);
       }
     }
@@ -815,6 +817,11 @@ class ProtectedValues {
                             : spelling.substr(0, prefix_length);
     if (prefix.find_first_of("/?#\\") != prefix.npos)
       return false;
+    const auto decoded_prefix = spelling.substr(0, prefix_length);
+    if (prefix.find('@') == prefix.npos &&
+        decoded_prefix.find_first_of("/?#\\") != decoded_prefix.npos) {
+      return false;
+    }
     const auto close = endpoint.find(']');
     if (close == endpoint.npos)
       return false;
@@ -823,12 +830,24 @@ class ProtectedValues {
     if (!ValidOptionalPort(suffix.substr(0, space)))
       return false;
     const auto host = endpoint.substr(0, close + 1);
-    AddAuthorityHost(host);
-    if (!encoded) {
-      const auto decoded_host = base::UnescapeBinaryURLComponent(host);
-      if (decoded_host != host)
-        AddAuthorityHost(decoded_host);
+    if (host.find_first_of("/?#\\") != host.npos)
+      return false;
+    if (encoded) {
+      AddAuthorityHost(host);
+      return true;
     }
+    const auto decoded_host = base::UnescapeBinaryURLComponent(host);
+    const auto form_host = base::UnescapeBinaryURLComponent(
+        host, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
+    if (decoded_host.find_first_of("/?#\\") != decoded_host.npos ||
+        form_host.find_first_of("/?#\\") != form_host.npos) {
+      return false;
+    }
+    AddAuthorityHost(host);
+    if (decoded_host != host)
+      AddAuthorityHost(decoded_host);
+    if (form_host != decoded_host)
+      AddAuthorityHost(form_host);
     return true;
   }
 

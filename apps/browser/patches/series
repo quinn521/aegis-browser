@@ -618,3 +618,4 @@
 0618-access-preserve-redaction-and-bound-websocket-binds.patch
 0619-access-classify-query-authorities.patch
 0620-access-preserve-escaped-query-authorities.patch
+0621-access-bound-decoded-query-authorities.patch
