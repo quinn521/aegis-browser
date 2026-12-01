@@ -96,7 +96,8 @@ export GIT_NO_REPLACE_OBJECTS=1
 export CHROMIUM_ROOT="${CHROMIUM_ROOT:?set the absolute path for the Android gclient site}"
 [[ "$CHROMIUM_ROOT" = /* ]]
 [[ "$(uname -s)" = Linux ]]
-[[ "$(vpython3 "$(dirname "$(command -v gclient)")/detect_host_arch.py")" = x64 ]]
+export DEPOT_TOOLS_DIR="${DEPOT_TOOLS_DIR:-$(dirname "$(command -v gclient)")}"
+[[ "$(vpython3 "$DEPOT_TOOLS_DIR/detect_host_arch.py")" = x64 ]]
 cipd version | grep -Fx 'CIPD package name: infra/tools/cipd/linux-amd64'
 cd "$(git rev-parse --show-toplevel)"
 product_head=$(git --no-replace-objects rev-parse --verify 'HEAD^{commit}')
@@ -167,50 +168,82 @@ entry = site.stat()
 if entry.st_uid != os.geteuid() or entry.st_mode & 0o022:
     sys.exit("Use a site owned by the sync account with exclusive write access")
 print(site)' "$CHROMIUM_ROOT")
-(
-  source apps/browser/scripts/common.sh
-  lock_chromium_cipd_site
-  src="$CHROMIUM_ROOT/src"
-  [[ -d "$src" && ! -L "$src" && "$(git -C "$src" rev-parse --show-toplevel)" = "$src" ]]
-  current_head=$(git -C "$src" rev-parse --verify HEAD)
-  expected=$(git -C "$src" rev-parse "$current_head:DEPS")
-  [[ "$(git -C "$src" rev-parse :DEPS)" = "$expected" ]]
-  [[ -f "$src/DEPS" && ! -L "$src/DEPS" ]]
-  actual=$(git -C "$src" hash-object --no-filters DEPS)
-  if [[ "$actual" != "$expected" ]]; then
-    legacy=$(git -C "$src" cat-file blob "$expected" |
-      python3 -ISB -c 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read().replace(
-        b"infra/3pp/tools/gperf/${{platform}}", b"infra/3pp/tools/gperf/linux-amd64", 1))' |
-      git -C "$src" hash-object --stdin)
-    [[ "$actual" = "$legacy" ]]
-  fi
-  git -C "$src" update-index --no-skip-worktree -- DEPS
-  # Refuse hidden tracked files before sync can modify either existing checkout.
-  for repository in "$src" "$src/v8"; do
-    [[ -e "$repository" || -L "$repository" ]] || continue
-    [[ -d "$repository" && ! -L "$repository" && "$(git -C "$repository" rev-parse --show-toplevel)" = "$repository" ]]
-    git -C "$repository" -c core.quotePath=true ls-files -v |
-      LC_ALL=C awk '$1 != "H" { print "Unexpected Git index entry: " $0 > "/dev/stderr"; bad=1 } END { exit bad }'
-  done
-  if [[ "$actual" != "$expected" ]]; then
-    git -C "$src" restore --source="$current_head" --worktree -- DEPS
-    [[ "$(git -C "$src" hash-object --no-filters DEPS)" = "$expected" ]]
-  fi
-)
 ```
 
-For **either site**, enable the required dependencies, sync and apply the Chromium and V8 patches.
-The setup helper releases its lock before the sync takes the exclusive lock.
+For **either site**, run configuration, migration, sync and replay in one Bash subshell.
+Sourcing the configuration helper keeps its exclusive site lock on descriptor 8.
+For each existing Chromium or V8 checkout, fetch a missing revision by its exact hash at depth one.
+Use detached checkouts to preserve local branch refs.
 
 ```bash
-bash apps/browser/scripts/enable-android-gclient.sh
 (
-  exec 8<> "$CHROMIUM_ROOT/.aegis-cipd.lock"
-  flock --exclusive 8
+  source apps/browser/scripts/enable-android-gclient.sh
+  fetch_missing_pin() {
+    if ! GIT_NO_LAZY_FETCH=1 git -C "$1" cat-file -e "$2^{commit}" 2>/dev/null; then
+      git -C "$1" fetch --depth=1 --no-tags --no-recurse-submodules "$3" "$2"
+      git -C "$1" cat-file -e "$2^{commit}"
+    fi
+  }
+  src="$CHROMIUM_ROOT/src"
+  if [[ -e "$src" || -L "$src" ]]; then
+    [[ -d "$src" && ! -L "$src" && "$(git -C "$src" rev-parse --show-toplevel)" = "$src" ]]
+    current_head=$(git -C "$src" rev-parse --verify HEAD)
+    expected=$(git -C "$src" rev-parse "$current_head:DEPS")
+    [[ "$(git -C "$src" rev-parse :DEPS)" = "$expected" ]]
+    [[ -f "$src/DEPS" && ! -L "$src/DEPS" ]]
+    actual=$(git -C "$src" hash-object --no-filters DEPS)
+    if [[ "$actual" != "$expected" ]]; then
+      legacy=$(git -C "$src" cat-file blob "$expected" |
+        python3 -ISB -c 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read().replace(
+          b"infra/3pp/tools/gperf/${{platform}}", b"infra/3pp/tools/gperf/linux-amd64", 1))' |
+        git -C "$src" hash-object --stdin)
+      [[ "$actual" = "$legacy" ]]
+    fi
+    for repository in "$src" "$src/v8"; do
+      [[ -e "$repository" || -L "$repository" ]] || continue
+      [[ -d "$repository" && ! -L "$repository" && "$(git -C "$repository" rev-parse --show-toplevel)" = "$repository" ]]
+      if git -C "$repository" symbolic-ref -q HEAD; then
+        echo "Use a detached checkout for Android sync: $repository" >&2
+        exit 1
+      else
+        [[ "$?" = 1 ]]
+      fi
+    done
+    git -C "$src" update-index --no-skip-worktree -- DEPS
+    # Refuse any remaining flags that hide tracked changes before sync.
+    for repository in "$src" "$src/v8"; do
+      [[ -e "$repository" || -L "$repository" ]] || continue
+      git -C "$repository" -c core.quotePath=true ls-files -v |
+        LC_ALL=C awk '$1 != "H" { print "Unexpected Git index entry: " $0 > "/dev/stderr"; bad=1 } END { exit bad }'
+    done
+    if [[ "$actual" != "$expected" ]]; then
+      git -C "$src" restore --source="$current_head" --worktree -- DEPS
+      [[ "$(git -C "$src" hash-object --no-filters DEPS)" = "$expected" ]]
+    fi
+    for repository in "$src" "$src/v8"; do
+      [[ -d "$repository" ]] || continue
+      dirty=$(git -C "$repository" status --porcelain --ignore-submodules=all)
+      [[ -z "$dirty" ]]
+    done
+    fetch_missing_pin "$src" "$android_pin" https://chromium.googlesource.com/chromium/src.git
+    if [[ -d "$src/v8" ]]; then
+      v8_pin=$(git -C "$src" rev-parse "$android_pin:v8")
+      fetch_missing_pin "$src/v8" "$v8_pin" https://chromium.googlesource.com/v8/v8.git
+    fi
+  fi
   (
     cd "$CHROMIUM_ROOT"
     gclient sync --gclientfile=.gclient --nohooks --noprehooks --no-history --revision "src@$android_pin"
     [[ "$(git -C src rev-parse HEAD)" = "$android_pin" ]]
+    [[ "$(git -C src/v8 rev-parse HEAD)" = "$(git -C src rev-parse "$android_pin:v8")" ]]
+    for repository in src src/v8; do
+      if git -C "$repository" symbolic-ref -q HEAD; then
+        echo "Patch replay requires detached HEAD: $repository" >&2
+        exit 1
+      else
+        [[ "$?" = 1 ]]
+      fi
+    done
     [[ "$(git -C src hash-object --no-filters DEPS)" = "$(git -C src rev-parse "$android_pin:DEPS")" ]]
   )
   GIT_COMMITTER_NAME='Aegis Android Build' GIT_COMMITTER_EMAIL='android-build@example.invalid' \
