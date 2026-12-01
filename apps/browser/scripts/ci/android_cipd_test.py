@@ -1,4 +1,5 @@
 """Offline tests for CIPD registration, archive identity and installed payload bytes."""
+import ast
 import base64
 import hashlib
 import json
@@ -504,6 +505,43 @@ PYTHON"""),
             if proxy.exists():
                 os.kill(int(proxy.read_text()), signal.SIGTERM)
 
+    @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
+    def test_enable_android_restores_pinned_tools_in_src_solution(self):
+        scripts = Path(cipd.__file__).resolve().parents[1]
+        uname = self.job / 'uname'
+        uname.write_text('#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo aarch64;; esac\n')
+        uname.chmod(0o755)
+        env = {**os.environ, 'CHROMIUM_ROOT': str(self.site),
+               'PATH': str(self.job) + os.pathsep + os.environ['PATH']}
+        config = self.site / '.gclient'
+        mold = 'src/buildtools/third_party/mold/cipd'
+        package = mold + ':chromium/buildtools/third_party/mold/mold'
+        gperf = 'src/third_party/gperf/cipd'
+        other = {'name': 'other', 'custom_deps': {package: None}}
+        for previous in ({}, {package: None, gperf: None}, {mold: None, package: None}):
+            with self.subTest(previous=previous):
+                original = {'src/my-dep': 'https://example.invalid/override', **previous}
+                solutions = [other, {'name': 'src', 'custom_deps': original}]
+                config.write_text(f'solutions = {solutions!r}\ntarget_os = ["linux"]\n'
+                                  'raise RuntimeError("must not evaluate site configuration")\n')
+                def enable():
+                    subprocess.run(['bash', str(scripts / 'enable-android-gclient.sh')], env=env,
+                                   check=True, capture_output=True, timeout=30)
+
+                enable()
+                first = config.read_bytes()
+                parsed = ast.parse(first)
+                others, src = ast.literal_eval(parsed.body[0].value)
+                self.assertEqual(other, others)
+                deps = src['custom_deps']
+                self.assertFalse(set(deps) & {mold, package, gperf})
+                self.assertEqual(deps['src/my-dep'], original['src/my-dep'])
+                self.assertIn('src/third_party/wayland-protocols/gtk', deps)
+                self.assertEqual(ast.literal_eval(parsed.body[1].value), ['android', 'linux'])
+                self.assertFalse((self.site / gperf / 'bin/gperf').is_symlink())
+                enable()
+                self.assertEqual(config.read_bytes(), first)
+
     def test_profiles_select_runtime_and_packaging_tools(self):
         pins = json.loads(cipd.PINS.read_text())
         for profile in ('apk', 'internal', 'aab'):
@@ -518,3 +556,7 @@ PYTHON"""),
             for directory in ('src/third_party/hamcrest/cipd', 'src/third_party/aosp_dalvik/cipd'):
                 self.assertEqual(directory in packages, profile == 'internal')
             self.assertEqual(cipd.BUNDLETOOLS in packages, profile == 'aab')
+
+
+if __name__ == '__main__':
+    unittest.main()

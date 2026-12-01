@@ -126,8 +126,9 @@ On native x64 and ARM64/QEMU builders, use a checkout synced by Linux x64 gclien
 The older native ARM64 sync rewrites the gperf selector in DEPS and sets Git's skip-worktree flag.
 For an existing runner, preserve local changes and compare DEPS directly to the pinned file. If the sole
 change is that legacy substitution, clear the skip-worktree flag and restore the pinned DEPS before
-running the locked `gclient sync` command above once with the Android target enabled in the site's
-.gclient configuration. Use the same source and DEPS checks after the sync. Keep the site lock file
+syncing. With `CHROMIUM_ROOT` set to that site, run `bash apps/browser/scripts/enable-android-gclient.sh`
+to remove legacy mold and gperf exclusions from the src solution. Run the locked x64 `gclient sync`
+command above once to install the pinned tools. Use the same source and DEPS checks after the sync. Keep the site lock file
 in place between runs. If sync and verification run under separate accounts, provision the file
 with write access for the sync account and read access for the verifier.
 Use gclient's copy-mode installation and keep the depot_tools CIPD client on PATH.

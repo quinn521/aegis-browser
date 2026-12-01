@@ -14,72 +14,93 @@ if [[ ! -f "$CHROMIUM_ROOT/.gclient" ]]; then
   exit 1
 fi
 
-# Linux 主机上 checkout_linux 仍为 true，会去拉 GTK 等桌面仓；Android APK 不需要。
-# ARM64 没有 gperf 的 linux-arm64 CIPD，改用系统 gperf。
-python3 - "$CHROMIUM_ROOT/.gclient" <<'PY'
+# Configure the src solution without evaluating Python from a runner checkout.
+python3 -B - "$CHROMIUM_ROOT/.gclient" <<'PY'
+import ast
 from pathlib import Path
+import re
 import sys
-p = Path(sys.argv[1])
-text = p.read_text()
-changed = False
-# 旧键名无效：CIPD 实际名字带 :package
-if '"src/third_party/gperf/cipd": None' in text and "gperf/linux-arm64" not in text:
-    text = text.replace('      "src/third_party/gperf/cipd": None,\n', "")
-    changed = True
-if "target_os" not in text:
-    text = text.rstrip() + '\n\ntarget_os = ["android"]\n'
-    changed = True
-wanted = {
-    '"src/third_party/wayland-protocols/gtk": None',
-    '"src/third_party/wayland-protocols/kde": None',
-    '"src/third_party/gperf/cipd:infra/3pp/tools/gperf/linux-arm64": None',
-    # 侧载 APK 不需要 CTS 包 / orderfile / mold；CIPD 经代理常 400。
-    '"src/android_webview/tools/cts_archive/cipd:chromium/android_webview/tools/cts_archive": None',
-    '"src/android_webview/tools/orderfiles/arm64:chromium/android_webview/tools/orderfiles/arm64": None',
-    '"src/chrome/android/orderfiles/arm64:chromium/chrome/android/orderfiles/arm64": None',
-    '"src/buildtools/third_party/mold/cipd:chromium/buildtools/third_party/mold/mold": None',
+
+config = Path(sys.argv[1])
+original = config.read_bytes()
+tree = ast.parse(original)
+assignments = {target.id: stmt.value for stmt in tree.body if isinstance(stmt, ast.Assign)
+               for target in stmt.targets if isinstance(target, ast.Name)}
+solutions = assignments.get("solutions")
+if not isinstance(solutions, (ast.List, ast.Tuple)):
+    sys.exit("Expected a literal .gclient solutions list")
+def fields(node):
+    return {key.value: value for key, value in zip(node.keys, node.values)
+            if isinstance(key, ast.Constant) and isinstance(key.value, str)}
+
+sources = [item for item in solutions.elts if isinstance(item, ast.Dict)
+           and getattr(fields(item).get("name"), "value", None) == "src"]
+if len(sources) != 1:
+    sys.exit("Expected exactly one src solution")
+source = sources[0]
+deps = fields(source).get("custom_deps")
+if deps is not None and not isinstance(deps, ast.Dict):
+    sys.exit("Expected a literal src custom_deps dictionary")
+
+# AST columns are UTF-8 byte offsets. Keep unrelated configuration text intact.
+offsets = [0]
+for line in original.splitlines(keepends=True):
+    offsets.append(offsets[-1] + len(line))
+
+def start(node):
+    return offsets[node.lineno - 1] + node.col_offset
+
+edits = []
+legacy = {
+    "src/buildtools/third_party/mold/cipd",
+    "src/buildtools/third_party/mold/cipd:chromium/buildtools/third_party/mold/mold",
+    "src/third_party/gperf/cipd",
 }
-if '"custom_deps": {}' in text:
-    text = text.replace(
-        '"custom_deps": {}',
-        '''"custom_deps": {
-      "src/third_party/wayland-protocols/gtk": None,
-      "src/third_party/wayland-protocols/kde": None,
-      "src/third_party/gperf/cipd:infra/3pp/tools/gperf/linux-arm64": None,
-      "src/android_webview/tools/cts_archive/cipd:chromium/android_webview/tools/cts_archive": None,
-      "src/android_webview/tools/orderfiles/arm64:chromium/android_webview/tools/orderfiles/arm64": None,
-      "src/chrome/android/orderfiles/arm64:chromium/chrome/android/orderfiles/arm64": None,
-      "src/buildtools/third_party/mold/cipd:chromium/buildtools/third_party/mold/mold": None,
-    }''',
-        1,
-    )
-    changed = True
-else:
-    for item in wanted:
-        if item not in text:
-            text = text.replace(
-                '"custom_deps": {',
-                '"custom_deps": {\n      ' + item + ",",
-                1,
-            )
-            changed = True
-if changed:
-    p.write_text(text)
-    print("已更新 .gclient（android + 跳过 GTK/KDE/gperf CIPD）")
+if deps is not None:
+    for key, value in zip(deps.keys, deps.values):
+        if (isinstance(key, ast.Constant) and key.value in legacy
+                and isinstance(value, ast.Constant) and value.value is None):
+            end = offsets[value.end_lineno - 1] + value.end_col_offset
+            comma = re.match(rb"(?:\s|#[^\n]*\n)*,", original[end:])
+            edits.append((start(key), end + (comma.end() if comma else 0), b""))
+
+optional = (
+    "src/third_party/wayland-protocols/gtk",
+    "src/third_party/wayland-protocols/kde",
+    "src/third_party/gperf/cipd:infra/3pp/tools/gperf/linux-arm64",
+    "src/android_webview/tools/cts_archive/cipd:chromium/android_webview/tools/cts_archive",
+    "src/android_webview/tools/orderfiles/arm64:chromium/android_webview/tools/orderfiles/arm64",
+    "src/chrome/android/orderfiles/arm64:chromium/chrome/android/orderfiles/arm64",
+)
+existing = fields(deps) if deps is not None else {}
+entries = "".join(f'\n      "{path}": None,' for path in optional if path not in existing)
+if entries:
+    if deps is None:
+        pos = start(source) + 1
+        addition = '"custom_deps": {' + entries + '\n    }, '
+    else:
+        pos = start(deps) + 1
+        addition = entries + '\n    '
+    edits.append((pos, pos, addition.encode()))
+
+targets = assignments.get("target_os")
+if targets is None:
+    edits.append((len(original), len(original), b'\ntarget_os = ["android"]\n'))
+elif not isinstance(targets, ast.List):
+    sys.exit("Expected a literal target_os list")
+elif not any(getattr(item, "value", None) == "android" for item in targets.elts):
+    pos = start(targets) + 1
+    edits.append((pos, pos, b'"android", '))
+
+updated = original
+for begin, end, replacement in sorted(edits, reverse=True):
+    updated = updated[:begin] + replacement + updated[end:]
+if updated != original:
+    ast.parse(updated)
+    config.write_bytes(updated)
+    print("已更新 .gclient")
 else:
     print(".gclient 已是 Android 配置")
-print(p.read_text())
 PY
 
-if [[ "$(uname -m)" == "aarch64" ]]; then
-  if ! command -v gperf >/dev/null; then
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gperf
-  fi
-  gperf_bin="$(command -v gperf)"
-  dest="$CHROMIUM_ROOT/src/third_party/gperf/cipd/bin"
-  mkdir -p "$dest"
-  ln -sfn "$gperf_bin" "$dest/gperf"
-  echo "gperf -> $dest/gperf"
-fi
-echo "下一步：pnpm --filter @gcsa-aegis/browser sync"
-echo "然后：pnpm --filter @gcsa-aegis/browser build:android"
+echo "下一步：按 apps/browser/docs/android.md 的 Verify CIPD tool payloads 步骤，用 x64 gclient 同步 Android 固定版本。"
