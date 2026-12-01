@@ -36,9 +36,10 @@ Historical ARM64 Linux and QEMU experiments are not the current reproducible bui
 
 ## Future build entry point
 
-Prepare a dedicated checkout at the Android pin, apply both Android patch series, and launch the
-build with its verified tools mounted as described in [Verify CIPD tool payloads](#verify-cipd-tool-payloads).
-Package the resulting APK with `pnpm --filter @gcsa-aegis/browser package:android`.
+Prepare the dedicated checkout at the Android pin and verify the installed tools using the
+procedure below. Product APK packaging is pending the Android-specific identity and compiler
+integration in fork PR #444. The existing standalone packaging command reads the desktop
+Chromium version and patch series.
 
 Expected candidate paths, which **do not currently exist as accepted outputs**, are:
 
@@ -134,34 +135,19 @@ For online verification, put `CIPD_CACHE_DIR` and `TMPDIR` on a volume with spac
 The verifier opens one reference archive at a time. For offline verification, pass `--archives DIR`
 with the same archives named `<instance-id>.cipd`.
 The receipt names a private directory in `toolRoot`. Its paths start with `src/` and match the
-gclient package layout. The current build script and candidate driver look up tools under the Chromium
-source tree. A receipt alone leaves those lookups pointing at the shared installation. Keep all writers,
-including direct CIPD repair commands, idle through compilation and post-build checks when using an
-unmounted checkout.
-
-In a Linux job with bubblewrap available, run the build and its post-build checks in one mount namespace.
-Use the receipt for the intended build profile. This example takes the command arguments after the
-receipt and source paths, and maps every verified package to its original checkout location, read-only.
+gclient package layout. From the Linux x64 userspace used for setup, run the two private
+executables by absolute path to check that the job volume supports execution:
 
 ```bash
-python3 - "$job/receipt.json" "$CHROMIUM_ROOT/src" bash apps/browser/scripts/build-android.sh <<'PYTHON'
-import json, os, sys
-from pathlib import Path
-
-receipt = json.loads(Path(sys.argv[1]).read_text())
-src = Path(sys.argv[2]).resolve(strict=True)
-args = ["bwrap", "--die-with-parent", "--bind", "/", "/", "--dev", "/dev"]
-for directory in sorted({row["directory"] for row in receipt["packages"]}):
-    private = Path(receipt["toolRoot"]) / directory
-    target = src / Path(directory).relative_to("src")
-    args += ["--ro-bind", str(private), str(target)]
-os.execvp("bwrap", args + ["--", *sys.argv[3:]])
-PYTHON
+tool_root=$(python3 -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["toolRoot"])' "$job/receipt.json")
+"$tool_root/src/buildtools/linux64/gn" --version
+"$tool_root/src/third_party/ninja/ninja" --version
 ```
 
-An OCI job can supply the same read-only bind mounts before its build process starts. Repairs to the
-shared tools can then proceed after verification. Keep the private job directory through the last
-consumer of the tools and remove it when the job finishes.
+Keep the receipt with its job directory until the last consumer exits. A compiler consumer
+must mount every package in the receipt read-only at its Chromium path for GN, Ninja and
+their subprocesses, and retain that view for post-build checks. The Android producer in
+fork PR #444 owns this integration, the Android source identity and the APK digest.
 
 When bumping Chromium, read the Linux x64 package names and versions from that commit's DEPS.
 Resolve the version tags with `cipd ensure-file-resolve`, record the immutable instance IDs in
