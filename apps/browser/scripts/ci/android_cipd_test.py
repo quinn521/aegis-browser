@@ -23,41 +23,112 @@ class AndroidCipdTests(unittest.TestCase):
         self.directory.mkdir(parents=True)
         self.payload = self.directory / 'bundletool.jar'
         self.payload.write_bytes(b'fixed jar')
-        self.archive = self.site / 'reference.cipd'
-        self.package = 'chromium/third_party/android_build_tools/bundletool'
-        with zipfile.ZipFile(self.archive, 'w') as z:
-            jar = zipfile.ZipInfo('bundletool.jar')
-            jar.external_attr = (stat.S_IFREG | 0o444) << 16
-            z.writestr(jar, self.payload.read_bytes())
-            z.writestr('.cipdpkg/manifest.json', json.dumps({'package_name': self.package}))
-        instance = base64.urlsafe_b64encode(hashlib.sha256(self.archive.read_bytes()).digest() + b'\x02').decode()
-        self.pin = {'package': self.package, 'instance_id': instance}
-        self.archive = self.archive.rename(self.site / (instance + '.cipd'))
+        self.source = self.site / 'src'
+        self.deps = self.source / 'DEPS'
+        self.deps.write_text('deps = {}')
+        self.git('init', '-q')
+        self.git('add', 'DEPS')
+        self.commit()
+        self.commit_id = self.git('rev-parse', 'HEAD')
         self.pins = self.site / 'pins.json'
-        self.pins.write_text(json.dumps({'chromiumCommit': 'a' * 40, 'depsBlob': 'b' * 40,
-                                        'packages': {self.subdir: [self.pin]}}))
+        self.pin = self.make_archive('chromium/third_party/android_build_tools/bundletool',
+                                     self.payload, 0o444)
+        self.archive = self.site / (self.pin['instance_id'] + '.cipd')
+        self.packages = [self.pin]
+        self.registrations = {self.subdir: [{'pin': self.pin}]}
+        self.write_pins()
 
-    def test_registered_tool_must_match_the_reference_bytes(self):
-        registrations = {self.subdir: [{'pin': self.pin}]}
+    def git(self, *args):
+        return cipd.run_tool(['git', '-C', str(self.source), *args]).strip()
+
+    def commit(self):
+        self.git('-c', 'user.email=test@example.invalid', '-c', 'user.name=Test',
+                 '-c', 'commit.gpgSign=false', 'commit', '-qm', 'fixture')
+
+    def write_pins(self):
+        self.pins.write_text(json.dumps({'chromiumCommit': self.commit_id, 'depsBlob': self.git('rev-parse', 'HEAD:DEPS'),
+                                        'packages': {self.subdir: self.packages}}))
+
+    def make_archive(self, package, payload, mode, *, version_file=None):
+        archive = self.site / 'reference.cipd'
+        manifest = {'package_name': package}
+        if version_file:
+            manifest['version_file'] = version_file
+        with zipfile.ZipFile(archive, 'w') as z:
+            item = zipfile.ZipInfo(payload.name)
+            item.external_attr = (stat.S_IFREG | mode) << 16
+            z.writestr(item, payload.read_bytes())
+            z.writestr('.cipdpkg/manifest.json', json.dumps(manifest))
+        instance = base64.urlsafe_b64encode(hashlib.sha256(archive.read_bytes()).digest() + b'\x02').decode()
+        archive.rename(self.site / (instance + '.cipd'))
+        if version_file:
+            version = self.directory / version_file
+            version.parent.mkdir(exist_ok=True)
+            version.write_text(json.dumps({'package_name': package, 'instance_id': instance}))
+        return {'package': package, 'instance_id': instance}
+
+    def verify(self):
+        run = cipd.run_tool
+
         def tool(argv):
             if argv[0] == 'git':
-                return 'b' * 40
+                return run(argv)
             self.assertEqual(argv[1], 'installed')
-            Path(argv[-1]).write_text(json.dumps({'result': registrations}))
+            Path(argv[-1]).write_text(json.dumps({'result': self.registrations}))
+
         with (patch.object(cipd, 'PINS', self.pins), patch.object(cipd, 'run_tool', side_effect=tool),
               patch.object(cipd.shutil, 'which', side_effect=lambda name: name)):
-            def verify():
-                return cipd.verify(self.site / 'src', 'aab', 'a' * 40, archives=self.site)
-            receipt = verify()
-            self.assertEqual(receipt['packages'][0]['files'], 1)
-            self.assertEqual(receipt['packages'][0]['instance'], self.pin['instance_id'])
-            self.payload.write_bytes(b'other jar')
-            with self.assertRaisesRegex(ValueError, 'bytes differ'):
-                verify()
-            self.payload.write_bytes(b'fixed jar')
-            registrations.clear()
-            with self.assertRaisesRegex(ValueError, 'instances differ'):
-                verify()
+            return cipd.verify(self.source, 'aab', self.commit_id, archives=self.site)
+
+    def test_registered_tool_must_match_the_reference_bytes(self):
+        receipt = self.verify()
+        self.assertEqual(receipt['packages'][0]['files'], 1)
+        self.assertEqual(receipt['packages'][0]['instance'], self.pin['instance_id'])
+        self.payload.write_bytes(b'other jar')
+        with self.assertRaisesRegex(ValueError, 'bytes differ'):
+            self.verify()
+        self.payload.write_bytes(b'fixed jar')
+        self.registrations.clear()
+        with self.assertRaisesRegex(ValueError, 'instances differ'):
+            self.verify()
+
+    def test_uncommitted_and_committed_deps_drift(self):
+        self.deps.write_text('changed')
+        with self.assertRaisesRegex(ValueError, 'DEPS differs'):
+            self.verify()
+        self.git('add', 'DEPS')
+        self.commit()
+        self.deps.write_text('deps = {}')
+        with self.assertRaisesRegex(ValueError, 'DEPS differs'):
+            self.verify()
+
+    def test_shared_package_directory_and_generated_version(self):
+        tool = self.directory / 'another.jar'
+        tool.write_bytes(b'another')
+        version = '.versions/another.cipd_version'
+        another = self.make_archive('example/another', tool, 0o444, version_file=version)
+        self.packages.append(another)
+        self.registrations[self.subdir].append({'pin': another})
+        self.write_pins()
+        self.assertEqual(len(self.verify()['packages']), 2)
+        extra = self.directory / '.versions/extra.py'
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, 'Unexpected'):
+            self.verify()
+        extra.unlink()
+        (self.directory / version).write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'version file differs'):
+            self.verify()
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX CIPD deployment modes')
+    def test_executable_available_to_runner_group_and_other_users(self):
+        self.pin = self.make_archive('example/exec', self.payload, 0o500)
+        archive = self.site / (self.pin['instance_id'] + '.cipd')
+        self.payload.chmod(0o555)
+        cipd.verify_archive(archive, self.directory, self.site, self.pin)
+        self.payload.chmod(0o500)
+        with self.assertRaisesRegex(ValueError, 'mode differs'):
+            cipd.verify_archive(archive, self.directory, self.site, self.pin)
 
     def test_reference_archive_must_have_the_pinned_content_address(self):
         with self.archive.open('ab') as archive:
@@ -71,7 +142,7 @@ class AndroidCipdTests(unittest.TestCase):
         stored.parent.mkdir(parents=True)
         self.payload.rename(stored)
         self.payload.symlink_to(stored)
-        self.assertEqual(cipd.verify_archive(self.archive, self.directory, self.site, self.pin), 1)
+        self.assertEqual(cipd.verify_archive(self.archive, self.directory, self.site, self.pin), {Path('bundletool.jar')})
         self.payload.unlink()
         self.payload.symlink_to(stored.rename(self.site / 'different.jar'))
         with self.assertRaisesRegex(ValueError, 'redirected'):
@@ -83,5 +154,6 @@ class AndroidCipdTests(unittest.TestCase):
             packages = cipd.required_packages(pins, profile)
             self.assertIn('src/third_party/android_build_tools/aapt2/cipd', packages)
             self.assertIn('src/third_party/android_toolchain/ndk', packages)
+            self.assertIn('src/third_party/kotlinc/current', packages)
             self.assertEqual(cipd.TEST_TOOLS in packages, profile == 'internal')
             self.assertEqual(cipd.BUNDLETOOLS in packages, profile == 'aab')

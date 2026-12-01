@@ -31,6 +31,28 @@ def relative_path(name):
     return path
 
 
+def installed_file(path, site):
+    if path.parent.resolve(strict=True) != path.parent:
+        raise ValueError(f'Installed package parent is redirected: {path}')
+    if path.is_symlink():
+        resolved = path.resolve(strict=True)
+        if not resolved.is_relative_to(site / '.cipd' / 'pkgs'):
+            raise ValueError(f'Installed package file is redirected: {path}')
+        return resolved
+    return path
+
+
+def verify_directory(directory, expected):
+    """Check the union of all packages deployed into this directory."""
+    pending = [directory]
+    while pending:
+        for path in pending.pop().iterdir():
+            if stat.S_ISDIR(path.lstat().st_mode):
+                pending.append(path)
+            elif path.relative_to(directory) not in expected:
+                raise ValueError(f'Unexpected installed package file: {path}')
+
+
 def verify_archive(archive, directory, site, pin):
     """Authenticate the reference before opening any installed file it names."""
     package = pin['package']
@@ -60,21 +82,25 @@ def verify_archive(archive, directory, site, pin):
                     continue
                 if not stat.S_ISREG(mode):
                     raise ValueError(f'Unsupported archive member: {relative}')
-                if stat.S_ISLNK(actual.st_mode):
-                    # CIPD may expose regular files through its private package store.
-                    path = path.resolve(strict=True)
-                    if not path.is_relative_to(site / '.cipd' / 'pkgs'):
-                        raise ValueError(f'Installed package file is redirected: {relative}')
-                    actual = path.stat()
+                path = installed_file(path, site)
+                actual = path.stat()
+                execute = 0o111 if mode & stat.S_IXUSR else 0
                 if (not stat.S_ISREG(actual.st_mode) or actual.st_size != item.file_size or
-                        bool(actual.st_mode & stat.S_IXUSR) != bool(mode & stat.S_IXUSR)):
+                        actual.st_mode & 0o111 != execute or (execute and not os.access(path, os.X_OK))):
                     raise ValueError(f'Installed package file type, size or mode differs: {path}')
                 with contents.open(item) as expected, path.open('rb') as installed:
                     if stream_digest(expected) != stream_digest(installed):
                         raise ValueError(f'Installed package bytes differ: {path}')
             if not checked:
                 raise ValueError(f'No payload in pinned package: {package}')
-            return len(checked)
+            if 'version_file' in manifest:
+                relative = relative_path(manifest['version_file'])
+                path = installed_file(directory / relative, site)
+                if (not stat.S_ISREG(path.stat().st_mode) or relative in checked or
+                        json.loads(path.read_bytes()) != {'package_name': package, 'instance_id': identity}):
+                    raise ValueError(f'Installed package version file differs: {path}')
+                checked.add(relative)
+            return checked
 
 
 def run_tool(argv):
@@ -98,8 +124,14 @@ def verify(source, profile, chromium_commit, *, archives=None):
     cipd = shutil.which('cipd')
     if not git or not cipd:
         raise ValueError('Android package verification requires Git and the depot_tools CIPD client')
-    if run_tool([git, '--no-replace-objects', '-C', str(source), 'rev-parse', f'{chromium_commit}:DEPS']).strip() != pins['depsBlob']:
-        raise ValueError('Chromium DEPS differs from the Android tool package pins')
+    deps = source / 'DEPS'
+    git_command = [git, '--no-replace-objects', '-C', str(source)]
+    if not stat.S_ISREG(deps.lstat().st_mode):
+        raise ValueError('Chromium DEPS must be a regular file')
+    for command in (['rev-parse', f'{chromium_commit}:DEPS'], ['rev-parse', 'HEAD:DEPS'],
+                    ['hash-object', '--no-filters', str(deps)]):
+        if run_tool(git_command + command).strip() != pins['depsBlob']:
+            raise ValueError('Chromium DEPS differs from the Android tool package pins')
     site = source.parent
     required = required_packages(pins, profile)
     with tempfile.TemporaryDirectory(prefix='aegis-cipd-') as temp:
@@ -116,6 +148,7 @@ def verify(source, profile, chromium_commit, *, archives=None):
             expected = sorted((pin['package'], pin['instance_id']) for pin in pins_for_dir)
             if actual != expected:
                 raise ValueError(f'Installed CIPD instances differ from Chromium DEPS: {directory}')
+            expected_files = set()
             for pin in pins_for_dir:
                 identity = pin['instance_id']
                 if archives is None:
@@ -123,10 +156,12 @@ def verify(source, profile, chromium_commit, *, archives=None):
                     run_tool([cipd, 'pkg-fetch', pin['package'], '-version', identity, '-out', str(archive)])
                 else:
                     archive = archives / (identity + '.cipd')
-                count = verify_archive(archive, directory, site, pin)
-                receipt.append({'directory': subdir, 'package': pin['package'], 'instance': identity, 'files': count})
+                files = verify_archive(archive, directory, site, pin)
+                expected_files.update(files)
+                receipt.append({'directory': subdir, 'package': pin['package'], 'instance': identity, 'files': len(files)})
                 if archives is None:
                     archive.unlink()
+            verify_directory(directory, expected_files)
     encoded = json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()
     return {'chromiumCommit': chromium_commit, 'profile': profile, 'packages': receipt,
             'verifiedCipdSha256': hashlib.sha256(encoded).hexdigest()}
