@@ -89,7 +89,7 @@ class AndroidCipdTests(unittest.TestCase):
         new_file.chmod(mode)
         new_file.replace(path)
 
-    def verify(self, *, site_root=None):
+    def verify(self, *, site_root=None, expected_head=None):
         run = cipd.run_tool
 
         def tool(argv, **kwargs):
@@ -102,7 +102,7 @@ class AndroidCipdTests(unittest.TestCase):
               patch.object(cipd, 'run_tool', side_effect=tool),
               patch.object(cipd.shutil, 'which', side_effect=lambda name: name)):
             return cipd.verify(self.source, 'aab', self.commit_id, archives=self.site, site_root=site_root,
-                               snapshot_parent=self.job)
+                               expected_head=expected_head or self.commit_id, snapshot_parent=self.job)
 
     def test_registered_tool_must_match_the_reference_bytes(self):
         receipt = self.verify()
@@ -116,6 +116,27 @@ class AndroidCipdTests(unittest.TestCase):
         self.registrations.clear()
         with self.assertRaisesRegex(ValueError, 'instances differ'):
             self.verify()
+
+    def test_source_verification_head_is_required_after_sync(self):
+        (self.source / 'patch').touch()
+        self.git('add', 'patch')
+        self.commit()
+        patched = self.git('rev-parse', 'HEAD')
+        self.git('checkout', '--quiet', self.commit_id)
+        with self.assertRaisesRegex(ValueError, 'HEAD differs from the source verification'):
+            self.verify(expected_head=patched)
+        self.assertEqual(list(self.job.iterdir()), [])
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX directory ownership')
+    def test_private_job_requires_protected_ancestor_directories(self):
+        shared = self.job / 'shared'
+        self.job = shared / 'private'
+        self.job.mkdir(parents=True, mode=0o700)
+        shared.chmod(0o770)
+        with self.assertRaisesRegex(ValueError, 'Untrusted tool snapshot directory'):
+            self.verify()
+        shared.chmod(0o1777)
+        self.assertTrue(Path(self.verify()['toolRoot']).is_dir())
 
     def test_nested_source_cannot_borrow_the_parent_repository(self):
         nested = self.source / 'copy/src'
@@ -168,7 +189,7 @@ class AndroidCipdTests(unittest.TestCase):
         (self.source / 'patched.txt').touch()
         self.git('add', 'patched.txt')
         self.commit()
-        self.verify()
+        self.verify(expected_head=self.git('rev-parse', 'HEAD'))
         self.git('checkout', '-q', '--orphan', 'unrelated')
         self.commit()
         self.assertEqual(self.git('rev-parse', 'HEAD:DEPS'), self.git('rev-parse', self.commit_id + ':DEPS'))
@@ -191,7 +212,7 @@ class AndroidCipdTests(unittest.TestCase):
         for change in ('HEAD', 'DEPS'):
             with self.subTest(change=change), patch.object(cipd, 'verify_archive', side_effect=change_source):
                 with self.assertRaisesRegex(ValueError, change):
-                    self.verify()
+                    self.verify(expected_head=self.git('rev-parse', 'HEAD'))
 
     def test_offline_reference_is_private_before_hash_and_zip_read(self):
         verify_archive = cipd.verify_archive

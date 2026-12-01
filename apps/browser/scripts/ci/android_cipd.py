@@ -190,7 +190,7 @@ def required_packages(pins, profile):
     return selected
 
 
-def verify(source, profile, chromium_commit, *, snapshot_parent, archives=None, site_root=None):
+def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, archives=None, site_root=None):
     source = source.resolve(strict=True)
     pins = json.loads(PINS.read_text(encoding='utf-8'))
     if chromium_commit != pins['chromiumCommit']:
@@ -205,13 +205,21 @@ def verify(source, profile, chromium_commit, *, snapshot_parent, archives=None, 
     if (not stat.S_ISDIR(info.st_mode) or parent.is_relative_to(site) or parent.is_relative_to(source) or
             (os.name == 'posix' and (info.st_uid != os.geteuid() or info.st_mode & 0o077))):
         raise ValueError('Use a private job directory outside the Chromium installation for tool snapshots')
+    if os.name == 'posix':
+        # Walk from the filesystem root so an untrusted parent cannot replace
+        # a directory whose ownership or sticky bit we have already checked.
+        for directory in (*reversed(parent.parents), parent):
+            entry = directory.lstat()
+            if (not stat.S_ISDIR(entry.st_mode) or entry.st_uid not in (0, os.geteuid()) or
+                    (entry.st_mode & 0o022 and not entry.st_mode & stat.S_ISVTX)):
+                raise ValueError(f'Untrusted tool snapshot directory: {directory}')
     with read_site(site):
         # Rename only the verified tree into place. TemporaryDirectory removes
         # partial output on errors, including interruption during a package copy.
         with tempfile.TemporaryDirectory(prefix='aegis-tools-', dir=parent) as job:
             staging = Path(job) / 'staging'
             staging.mkdir(mode=0o700)
-            receipt = verify_installation(source, site, profile, chromium_commit, pins, archives, git, cipd, staging)
+            receipt = verify_installation(source, site, profile, chromium_commit, expected_head, pins, archives, git, cipd, staging)
             root = Path(job).with_suffix('.verified')
             staging.rename(root)
             return {**receipt, 'toolRoot': str(root)}
@@ -243,8 +251,10 @@ def checked_source_head(source, git, chromium_commit, deps_blob):
     return head
 
 
-def verify_installation(source, site, profile, chromium_commit, pins, archives, git, cipd, staging):
+def verify_installation(source, site, profile, chromium_commit, expected_head, pins, archives, git, cipd, staging):
     source_head = checked_source_head(source, git, chromium_commit, pins['depsBlob'])
+    if source_head != expected_head:
+        raise ValueError('Chromium HEAD differs from the source verification result')
     required = required_packages(pins, profile)
     snapshots = {subdir: directory_snapshot(package_directory(source, subdir)) for subdir in required}
     with tempfile.TemporaryDirectory(prefix='aegis-cipd-') as temp:
@@ -298,10 +308,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--chromium-commit', required=True)
+    parser.add_argument('--source-head', required=True, help='Exact Chromium sourceHead from source verification')
     parser.add_argument('--profile', choices=['apk', 'internal', 'aab'], required=True)
     parser.add_argument('--site-root', type=Path, help='gclient CIPD installation root for a mounted src')
     parser.add_argument('--snapshot-parent', type=Path, required=True, help='Private job directory for the verified tool tree')
     parser.add_argument('--archives', type=Path, help='Read <instance-id>.cipd files from an offline reference store')
     args = parser.parse_args()
     print(json.dumps(verify(args.source, args.profile, args.chromium_commit, archives=args.archives, site_root=args.site_root,
-                            snapshot_parent=args.snapshot_parent), indent=2))
+                            snapshot_parent=args.snapshot_parent, expected_head=args.source_head), indent=2))

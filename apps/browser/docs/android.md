@@ -112,10 +112,15 @@ patch_dir="$PWD/apps/browser/patches-android"
 AEGIS_COMMIT_FILE="$job/android-pin" AEGIS_PATCH_DIR="$patch_dir" \
   AEGIS_SERIES_FILE="$patch_dir/series" AEGIS_V8_PATCH_DIR="$patch_dir/v8" \
   AEGIS_V8_SERIES_FILE="$patch_dir/v8/series" bash apps/browser/scripts/apply-patches.sh
-python3 -B apps/browser/scripts/verify-build-source.py --source "$CHROMIUM_ROOT/src" --platform android
-python3 -B apps/browser/scripts/ci/android_cipd.py \
-  --source "$CHROMIUM_ROOT/src" --chromium-commit "$android_pin" \
-  --snapshot-parent "$job" --profile apk >"$job/receipt.json"
+(
+  exec 8< "$CHROMIUM_ROOT/.aegis-cipd.lock"
+  flock --shared 8
+  python3 -B apps/browser/scripts/verify-build-source.py --source "$CHROMIUM_ROOT/src" --platform android >"$job/source.json"
+  source_head=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["sourceHead"])' "$job/source.json")
+  python3 -B apps/browser/scripts/ci/android_cipd.py --source "$CHROMIUM_ROOT/src" \
+    --chromium-commit "$android_pin" --source-head "$source_head" \
+    --snapshot-parent "$job" --profile apk >"$job/receipt.json"
+)
 ```
 
 Use the Chromium commit from the product's Android pin even if patches have been applied.
