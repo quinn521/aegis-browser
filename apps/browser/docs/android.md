@@ -113,9 +113,11 @@ GCLIENT
   [[ "$(git -C src hash-object --no-filters DEPS)" = "$(git -C src rev-parse "$android_pin:DEPS")" ]]
 )
 
+# Choose an executable filesystem with space for the decompressed tools.
+job=$(mktemp -d "${ANDROID_JOB_TMPDIR:-${TMPDIR:-/tmp}}/aegis-android.XXXXXXXX")
 python3 -B apps/browser/scripts/ci/android_cipd.py \
   --source "$CHROMIUM_ROOT/src" --chromium-commit "$android_pin" \
-  --snapshot-parent "$(mktemp -d)" --profile aab
+  --snapshot-parent "$job" --profile apk >"$job/receipt.json"
 ```
 
 Use the Chromium commit from the product's Android pin even if patches have been applied.
@@ -135,9 +137,34 @@ For online verification, put `CIPD_CACHE_DIR` and `TMPDIR` on a volume with spac
 The verifier opens one reference archive at a time. For offline verification, pass `--archives DIR`
 with the same archives named `<instance-id>.cipd`.
 The receipt names a private directory in `toolRoot`. Its paths start with `src/` and match the
-gclient package layout. Use these files for the build. Repairs in the shared installation can continue
-after verification. Keep the job directory on a volume with space for the uncompressed tools and
-remove it after the build and its post-build checks finish.
+gclient package layout. The current build script and candidate driver look up tools under the Chromium
+source tree. A receipt alone leaves those lookups pointing at the shared installation. Keep all writers,
+including direct CIPD repair commands, idle through compilation and post-build checks when using an
+unmounted checkout.
+
+In a Linux job with bubblewrap available, run the build and its post-build checks in one mount namespace.
+Use the receipt for the intended build profile. This example takes the command arguments after the
+receipt and source paths, and maps every verified package to its original checkout location, read-only.
+
+```bash
+python3 - "$job/receipt.json" "$CHROMIUM_ROOT/src" bash apps/browser/scripts/build-android.sh <<'PYTHON'
+import json, os, sys
+from pathlib import Path
+
+receipt = json.loads(Path(sys.argv[1]).read_text())
+src = Path(sys.argv[2]).resolve(strict=True)
+args = ["bwrap", "--die-with-parent", "--bind", "/", "/"]
+for directory in sorted({row["directory"] for row in receipt["packages"]}):
+    private = Path(receipt["toolRoot"]) / directory
+    target = src / Path(directory).relative_to("src")
+    args += ["--ro-bind", str(private), str(target)]
+os.execvp("bwrap", args + ["--", *sys.argv[3:]])
+PYTHON
+```
+
+An OCI job can supply the same read-only bind mounts before its build process starts. Repairs to the
+shared tools can then proceed after verification. Keep the private job directory through the last
+consumer of the tools and remove it when the job finishes.
 
 When bumping Chromium, read the Linux x64 package names and versions from that commit's DEPS.
 Resolve the version tags with `cipd ensure-file-resolve`, record the immutable instance IDs in

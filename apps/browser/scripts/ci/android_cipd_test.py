@@ -243,6 +243,33 @@ class AndroidCipdTests(unittest.TestCase):
         self.assertEqual(os.readlink(directory / 'alias'), 'lib/optional')
         self.assertEqual((directory / 'alias').resolve(), directory / 'lib/optional')
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX executable fixture')
+    def test_unusable_private_executable_cannot_publish_receipt(self):
+        self.pin = self.make_archive('example/gn', self.payload, 0o555)
+        self.packages = [self.pin]
+        self.registrations = {self.subdir: [{'pin': self.pin}]}
+        self.write_pins()
+        access = os.access
+
+        def executable(path, mode):
+            return False if Path(path).is_relative_to(self.job) and mode == os.X_OK else access(path, mode)
+
+        with patch.object(os, 'access', side_effect=executable), self.assertRaisesRegex(ValueError, 'snapshot filesystem'):
+            self.verify()
+        self.assertEqual(list(self.job.iterdir()), [])
+
+    def test_snapshot_opens_each_compressed_payload_only_once(self):
+        opened = []
+        original = zipfile.ZipFile.open
+
+        def record(archive, name, *args, **kwargs):
+            opened.append(name.filename if isinstance(name, zipfile.ZipInfo) else name)
+            return original(archive, name, *args, **kwargs)
+
+        with patch.object(zipfile.ZipFile, 'open', record):
+            self.verify()
+        self.assertEqual(opened.count(self.payload.name), 1)
+
     def test_failed_snapshot_leaves_no_partial_job_tools(self):
         self.replace_bytes(self.payload, b'other jar')
         with self.assertRaisesRegex(ValueError, 'bytes differ'):

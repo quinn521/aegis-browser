@@ -1,6 +1,6 @@
 """Verify installed Android host tools against the CIPD archives pinned for Chromium."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import base64
 import hashlib
 import json
@@ -20,10 +20,12 @@ BUNDLETOOLS = 'src/third_party/android_build_tools/bundletool/cipd'
 TEST_TOOLS = 'src/third_party/hamcrest/cipd'
 
 
-def stream_digest(stream):
+def stream_digest(stream, destination=None):
     digest = hashlib.sha256()
     for chunk in iter(lambda: stream.read(1024 * 1024), b''):
         digest.update(chunk)
+        if destination is not None:
+            destination.write(chunk)
     return digest.digest()
 
 
@@ -132,16 +134,17 @@ def verify_archive(archive, directory, pin, output=None):
                     raise ValueError(f'Installed package file type, size or mode differs: {path}')
                 if execute and sys.platform.startswith('linux') and 'security.capability' in os.listxattr(path):
                     raise ValueError(f'Installed executable has unexpected Linux file capabilities: {path}')
-                with contents.open(item) as expected, path.open('rb') as installed:
-                    if stream_digest(expected) != stream_digest(installed):
+                dest = private_member(output, relative) if output is not None else None
+                # The authenticated input stream supplies both the digest and the
+                # job's independent copy. Mismatches discard the staging tree.
+                with (contents.open(item) as expected, path.open('rb') as installed,
+                      dest.open('xb') if dest is not None else nullcontext() as private):
+                    if stream_digest(expected, private) != stream_digest(installed):
                         raise ValueError(f'Installed package bytes differ: {path}')
-                if output is not None:
-                    dest = private_member(output, relative)
-                    # Publish bytes from the authenticated private archive. A repair
-                    # of the shared installation cannot change this file.
-                    with contents.open(item) as original, dest.open('xb') as private:
-                        shutil.copyfileobj(original, private, length=1024 * 1024)
+                if dest is not None:
                     dest.chmod(0o444 | execute)
+                    if execute and not os.access(dest, os.X_OK):
+                        raise ValueError(f'Private tool cannot execute on the snapshot filesystem: {dest}')
             if not checked:
                 raise ValueError(f'No payload in pinned package: {package}')
             if 'version_file' in manifest:
