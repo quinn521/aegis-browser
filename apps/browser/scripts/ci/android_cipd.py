@@ -76,7 +76,15 @@ def read_site(site):
         os.close(descriptor)
 
 
-def verify_archive(archive, directory, pin):
+def private_member(root, relative):
+    dest = root / relative
+    if dest.parent.resolve() != dest.parent:
+        raise ValueError(f'Redirected private tool path: {dest}')
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return dest
+
+
+def verify_archive(archive, directory, pin, output=None):
     """Authenticate the reference before opening any installed file it names."""
     package = pin['package']
     with archive.open('rb') as reference:
@@ -90,7 +98,14 @@ def verify_archive(archive, directory, pin):
                 raise ValueError(f'Archive package name differs from {package}')
             checked = set()
             for item in contents.infolist():
-                if item.is_dir() or item.filename.startswith('.cipdpkg/'):
+                if item.filename.startswith('.cipdpkg/'):
+                    continue
+                if item.is_dir():
+                    if output is not None:
+                        dest = private_member(output, relative_path(item.filename[:-1]))
+                        if dest.is_symlink():
+                            raise ValueError(f'Redirected private tool directory: {dest}')
+                        dest.mkdir(exist_ok=True)
                     continue
                 relative = relative_path(item.filename)
                 path = directory / relative
@@ -100,10 +115,13 @@ def verify_archive(archive, directory, pin):
                 mode = item.external_attr >> 16
                 actual = path.lstat()
                 if stat.S_ISLNK(mode):
-                    if not stat.S_ISLNK(actual.st_mode) or os.fsencode(os.readlink(path)) != contents.read(item):
+                    target = os.fsdecode(contents.read(item))
+                    if not stat.S_ISLNK(actual.st_mode) or os.readlink(path) != target:
                         raise ValueError(f'Installed package symlink differs: {path}')
-                    if not path.resolve().is_relative_to(directory):
+                    if os.path.isabs(target) or not path.resolve().is_relative_to(directory):
                         raise ValueError(f'Package symlink points outside its verified directory: {path}')
+                    if output is not None:
+                        private_member(output, relative).symlink_to(target)
                     continue
                 if not stat.S_ISREG(mode):
                     raise ValueError(f'Unsupported archive member: {relative}')
@@ -117,6 +135,13 @@ def verify_archive(archive, directory, pin):
                 with contents.open(item) as expected, path.open('rb') as installed:
                     if stream_digest(expected) != stream_digest(installed):
                         raise ValueError(f'Installed package bytes differ: {path}')
+                if output is not None:
+                    dest = private_member(output, relative)
+                    # Publish bytes from the authenticated private archive. A repair
+                    # of the shared installation cannot change this file.
+                    with contents.open(item) as original, dest.open('xb') as private:
+                        shutil.copyfileobj(original, private, length=1024 * 1024)
+                    dest.chmod(0o444 | execute)
             if not checked:
                 raise ValueError(f'No payload in pinned package: {package}')
             if 'version_file' in manifest:
@@ -131,6 +156,11 @@ def verify_archive(archive, directory, pin):
                     data = version.read(4097)
                 if len(data) > 4096 or json.loads(data) != {'package_name': package, 'instance_id': identity}:
                     raise ValueError(f'Installed package version file differs: {path}')
+                if output is not None:
+                    dest = private_member(output, relative)
+                    with dest.open('xb') as private:
+                        private.write(data)
+                    dest.chmod(0o444)
                 checked.add(relative.as_posix())
             return checked
 
@@ -157,7 +187,7 @@ def required_packages(pins, profile):
     return selected
 
 
-def verify(source, profile, chromium_commit, *, archives=None, site_root=None):
+def verify(source, profile, chromium_commit, *, snapshot_parent, archives=None, site_root=None):
     source = source.resolve(strict=True)
     pins = json.loads(PINS.read_text(encoding='utf-8'))
     if chromium_commit != pins['chromiumCommit']:
@@ -167,8 +197,21 @@ def verify(source, profile, chromium_commit, *, archives=None, site_root=None):
     if not git or not cipd:
         raise ValueError('Android package verification requires Git and the depot_tools CIPD client')
     site = site_root.resolve(strict=True) if site_root is not None else source.parent
+    parent = snapshot_parent.resolve(strict=True)
+    info = parent.stat()
+    if (not stat.S_ISDIR(info.st_mode) or parent.is_relative_to(site) or parent.is_relative_to(source) or
+            (os.name == 'posix' and (info.st_uid != os.geteuid() or info.st_mode & 0o077))):
+        raise ValueError('Use a private job directory outside the Chromium installation for tool snapshots')
     with read_site(site):
-        return verify_installation(source, site, profile, chromium_commit, pins, archives, git, cipd)
+        # Rename only the verified tree into place. TemporaryDirectory removes
+        # partial output on errors, including interruption during a package copy.
+        with tempfile.TemporaryDirectory(prefix='aegis-tools-', dir=parent) as job:
+            staging = Path(job) / 'staging'
+            staging.mkdir(mode=0o700)
+            receipt = verify_installation(source, site, profile, chromium_commit, pins, archives, git, cipd, staging)
+            root = Path(job).with_suffix('.verified')
+            staging.rename(root)
+            return {**receipt, 'toolRoot': str(root)}
 
 
 def checked_source_head(source, git, chromium_commit, deps_blob):
@@ -197,7 +240,7 @@ def checked_source_head(source, git, chromium_commit, deps_blob):
     return head
 
 
-def verify_installation(source, site, profile, chromium_commit, pins, archives, git, cipd):
+def verify_installation(source, site, profile, chromium_commit, pins, archives, git, cipd, staging):
     source_head = checked_source_head(source, git, chromium_commit, pins['depsBlob'])
     required = required_packages(pins, profile)
     snapshots = {subdir: directory_snapshot(package_directory(source, subdir)) for subdir in required}
@@ -221,10 +264,15 @@ def verify_installation(source, site, profile, chromium_commit, pins, archives, 
                     run_tool([cipd, 'pkg-fetch', pin['package'], '-version', identity, '-out', str(archive)])
                 else:
                     shutil.copyfile(archives / (identity + '.cipd'), archive)
-                files = verify_archive(archive, directory, pin)
+                files = verify_archive(archive, directory, pin, staging / subdir)
                 expected_files.update(files)
                 receipt.append({'directory': subdir, 'package': pin['package'], 'instance': identity, 'files': len(files)})
                 archive.unlink()
+            private_dir = staging / subdir
+            for name in expected_files:
+                private = private_dir / name
+                if private.is_symlink() and not private.resolve(strict=True).is_relative_to(private_dir):
+                    raise ValueError(f'Package symlink leaves its private copy: {private}')
             installed_files = {name for name, entry in snapshots[subdir].items() if not stat.S_ISDIR(entry[2])}
             if installed_files != expected_files:
                 raise ValueError(f'Unexpected installed package inventory: {directory}')
@@ -249,6 +297,8 @@ if __name__ == '__main__':
     parser.add_argument('--chromium-commit', required=True)
     parser.add_argument('--profile', choices=['apk', 'internal', 'aab'], required=True)
     parser.add_argument('--site-root', type=Path, help='gclient CIPD installation root for a mounted src')
+    parser.add_argument('--snapshot-parent', type=Path, required=True, help='Private job directory for the verified tool tree')
     parser.add_argument('--archives', type=Path, help='Read <instance-id>.cipd files from an offline reference store')
     args = parser.parse_args()
-    print(json.dumps(verify(args.source, args.profile, args.chromium_commit, archives=args.archives, site_root=args.site_root), indent=2))
+    print(json.dumps(verify(args.source, args.profile, args.chromium_commit, archives=args.archives, site_root=args.site_root,
+                            snapshot_parent=args.snapshot_parent), indent=2))

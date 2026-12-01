@@ -115,7 +115,7 @@ GCLIENT
 
 python3 -B apps/browser/scripts/ci/android_cipd.py \
   --source "$CHROMIUM_ROOT/src" --chromium-commit "$android_pin" \
-  --profile aab
+  --snapshot-parent "$(mktemp -d)" --profile aab
 ```
 
 Use the Chromium commit from the product's Android pin even if patches have been applied.
@@ -134,7 +134,10 @@ Keep bytecode writes disabled during the build and the post-build check so Pytho
 For online verification, put `CIPD_CACHE_DIR` and `TMPDIR` on a volume with space for the packages.
 The verifier opens one reference archive at a time. For offline verification, pass `--archives DIR`
 with the same archives named `<instance-id>.cipd`.
-A successful JSON receipt binds the profile and Chromium commit to the packages whose deployed bytes were checked.
+The receipt names a private directory in `toolRoot`. Its paths start with `src/` and match the
+gclient package layout. Use these files for the build. Repairs in the shared installation can continue
+after verification. Keep the job directory on a volume with space for the uncompressed tools and
+remove it after the build and its post-build checks finish.
 
 When bumping Chromium, read the Linux x64 package names and versions from that commit's DEPS.
 Resolve the version tags with `cipd ensure-file-resolve`, record the immutable instance IDs in

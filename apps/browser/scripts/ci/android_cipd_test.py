@@ -18,6 +18,9 @@ class AndroidCipdTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.site = Path(temp.name).resolve()
+        job = tempfile.TemporaryDirectory()
+        self.addCleanup(job.cleanup)
+        self.job = Path(job.name).resolve()
         self.subdir = cipd.BUNDLETOOLS
         self.directory = self.site / self.subdir
         self.directory.mkdir(parents=True)
@@ -98,7 +101,8 @@ class AndroidCipdTests(unittest.TestCase):
         with (patch.object(cipd, 'PINS', self.pins), patch.object(cipd, 'BUILD_INPUTS', self.inputs),
               patch.object(cipd, 'run_tool', side_effect=tool),
               patch.object(cipd.shutil, 'which', side_effect=lambda name: name)):
-            return cipd.verify(self.source, 'aab', self.commit_id, archives=self.site, site_root=site_root)
+            return cipd.verify(self.source, 'aab', self.commit_id, archives=self.site, site_root=site_root,
+                               snapshot_parent=self.job)
 
     def test_registered_tool_must_match_the_reference_bytes(self):
         receipt = self.verify()
@@ -192,13 +196,47 @@ class AndroidCipdTests(unittest.TestCase):
     def test_offline_reference_is_private_before_hash_and_zip_read(self):
         verify_archive = cipd.verify_archive
 
-        def change_reference(archive, directory, pin):
+        def change_reference(archive, directory, pin, output):
             self.assertFalse(archive.samefile(self.archive))
             self.archive.write_bytes(b'replaced in place')
-            return verify_archive(archive, directory, pin)
+            return verify_archive(archive, directory, pin, output)
 
         with patch.object(cipd, 'verify_archive', side_effect=change_reference):
             self.assertEqual(self.verify()['packages'][0]['instance'], self.pin['instance_id'])
+
+    def test_job_uses_verified_bytes_after_shared_installation_is_repaired(self):
+        original = cipd.checked_source_head
+
+        def finish(*args):
+            if check.call_count == 2:
+                self.replace_bytes(self.payload, b'other jar')
+            return original(*args)
+
+        with patch.object(cipd, 'checked_source_head', side_effect=finish) as check:
+            receipt = self.verify()
+        private = Path(receipt['toolRoot']) / self.subdir / self.payload.name
+        self.assertFalse(private.samefile(self.payload))
+        self.assertEqual(private.read_bytes(), b'fixed jar')
+        self.assertEqual(self.payload.read_bytes(), b'other jar')
+
+    def test_private_tool_executes_after_shared_executable_is_replaced(self):
+        if os.name != 'posix':
+            self.skipTest('POSIX executable fixture')
+        self.replace_bytes(self.payload, b'#!/bin/sh\necho verified\n')
+        self.pin = self.make_archive('example/tool', self.payload, 0o555)
+        self.packages = [self.pin]
+        self.registrations = {self.subdir: [{'pin': self.pin}]}
+        self.write_pins()
+        private = Path(self.verify()['toolRoot']) / self.subdir / self.payload.name
+        self.replace_bytes(self.payload, b'#!/bin/sh\necho replaced\n')
+        self.assertEqual(cipd.run_tool([str(private)]).strip(), 'verified')
+        self.assertEqual(cipd.run_tool([str(self.payload)]).strip(), 'replaced')
+
+    def test_failed_snapshot_leaves_no_partial_job_tools(self):
+        self.replace_bytes(self.payload, b'other jar')
+        with self.assertRaisesRegex(ValueError, 'bytes differ'):
+            self.verify()
+        self.assertEqual(list(self.job.iterdir()), [])
 
     def test_shared_package_directory_and_generated_version(self):
         tool = self.directory / 'another.jar'
