@@ -391,13 +391,12 @@ def check_deps_selectors(contents, required):
             raise ValueError(f'Android package selectors differ from Chromium DEPS: {path}')
 
 
-def check_offline_resolutions(archives, pins, required):
+def check_offline_resolutions(record, pins, required):
     tagged = {(row['package'], row['version']): row['instance_id']
               for rows in required.values() for row in rows if row['version'] != row['instance_id']}
     if not tagged:
         return
     # This is the output of CIPD's online ensure-file-resolve for the pinned tool set.
-    record = archives / 'resolved-versions.txt'
     limit = 1024 * 1024
     metadata = record.lstat()
     if metadata.st_size > limit:
@@ -458,7 +457,7 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
     if source_head != expected_head:
         raise ValueError('Chromium HEAD differs from the source verification result')
     if archives is not None:
-        check_offline_resolutions(archives, pins, required)
+        check_offline_resolutions(archives / 'resolved-versions.txt', pins, required)
     snapshots = {subdir: directory_snapshot(package_directory(source, subdir)) for subdir in required}
     with tempfile.TemporaryDirectory(prefix='aegis-cipd-', dir=staging.parent) as temp:
         temp = Path(temp)

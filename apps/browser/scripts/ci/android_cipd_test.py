@@ -649,13 +649,13 @@ deps = {'src/tool': {'dep_type': 'cipd', 'packages': [
         lock = self.site / 'resolved-versions.txt'
         lock.write_text(f"{row['package']}\n\t{tag}\n\t{row['instance_id']}\n")
         pins = {'resolvedVersionsSha256': hashlib.sha256(lock.read_bytes()).hexdigest()}
-        cipd.check_offline_resolutions(self.site, pins, required)
+        cipd.check_offline_resolutions(lock, pins, required)
         row['version'] = 'version:2.0'
         with self.assertRaisesRegex(ValueError, 'tag resolution'):
-            cipd.check_offline_resolutions(self.site, pins, required)
+            cipd.check_offline_resolutions(lock, pins, required)
         lock.write_text(lock.read_text().replace(tag, row['version']))
         with self.assertRaisesRegex(ValueError, 'pinned digest'):
-            cipd.check_offline_resolutions(self.site, pins, required)
+            cipd.check_offline_resolutions(lock, pins, required)
 
     def test_offline_resolution_requires_a_bounded_regular_file(self):
         record = self.site / 'resolved-versions.txt'
@@ -663,11 +663,11 @@ deps = {'src/tool': {'dep_type': 'cipd', 'packages': [
         with record.open('wb') as stream:
             stream.truncate(1024 * 1024 + 1)
         with self.assertRaisesRegex(ValueError, 'too large'):
-            cipd.check_offline_resolutions(self.site, {}, tagged)
+            cipd.check_offline_resolutions(record, {}, tagged)
         record.unlink()
         record.mkdir()
         with self.assertRaisesRegex(ValueError, 'Invalid offline CIPD resolution file'):
-            cipd.check_offline_resolutions(self.site, {}, tagged)
+            cipd.check_offline_resolutions(record, {}, tagged)
 
     @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
     def test_migrate_concatenated_solution_and_target_declarations(self):

@@ -244,6 +244,7 @@ const needsIosCompile = path => sharedIosProductInput(path)
 const selectsAndroid = path => path.startsWith('apps/browser/patches-android/')
   || path === 'apps/browser/ci-pins/android.json'
   || path === 'apps/browser/ci-pins/android-cipd-linux-amd64.json'
+  || path === 'apps/browser/ci-pins/android-cipd-linux-amd64.versions'
   || path === 'apps/browser/config/android-cipd-build-inputs.json'
   || path === 'apps/browser/args/aegis-android.gn'
   || path === 'apps/browser/args/android-delivery-version.json'

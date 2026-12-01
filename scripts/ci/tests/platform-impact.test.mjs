@@ -446,7 +446,7 @@ test('paths select platforms and commit types select stage depth', () => {
     for (const file of ['apps/browser/ci-pins/android.json', 'apps/browser/args/aegis-android.gn', 'apps/browser/args/android-delivery-version.json']) {
       assert.equal(pr(() => save(file, 'updated'), 'chore: change Android build input').android, true, file);
     }
-    for (const file of ['apps/browser/ci-pins/android-cipd-linux-amd64.json', 'apps/browser/config/android-cipd-build-inputs.json']) {
+    for (const file of ['apps/browser/ci-pins/android-cipd-linux-amd64.json', 'apps/browser/ci-pins/android-cipd-linux-amd64.versions', 'apps/browser/config/android-cipd-build-inputs.json']) {
       const impact = pr(() => save(file, 'updated'), 'chore: roll Android CIPD inputs');
       assert.equal(impact.android, true, file);
       assert.equal(impact.macos, false, file);

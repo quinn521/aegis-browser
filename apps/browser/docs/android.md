@@ -84,7 +84,15 @@ The available profiles are `apk`, `internal` (including instrumentation) and `aa
 
 ```bash
 set -euo pipefail
-export DEPOT_TOOLS_UPDATE=0 PYTHONDONTWRITEBYTECODE=1 GIT_NO_REPLACE_OBJECTS=1
+export DEPOT_TOOLS_UPDATE=0 PYTHONDONTWRITEBYTECODE=1
+# Use the checkout's own index, object database and worktree. Preserve protected Git configuration.
+local_git_vars=$(git rev-parse --local-env-vars)
+for name in $local_git_vars; do
+  case "$name" in GIT_CONFIG_COUNT|GIT_CONFIG_PARAMETERS) continue ;; esac
+  unset "$name"
+done
+unset GIT_NAMESPACE
+export GIT_NO_REPLACE_OBJECTS=1
 export CHROMIUM_ROOT="${CHROMIUM_ROOT:?set the absolute path for the new Android gclient site}"
 [[ "$CHROMIUM_ROOT" = /* ]]
 [[ "$(uname -s)" = Linux ]]
@@ -145,7 +153,7 @@ bash apps/browser/scripts/enable-android-gclient.sh
   flock --exclusive 8
   (
     cd "$CHROMIUM_ROOT"
-    gclient sync --gclientfile=.gclient --no-history --revision "src@$android_pin"
+    gclient sync --gclientfile=.gclient --nohooks --noprehooks --no-history --revision "src@$android_pin"
     [[ "$(git -C src rev-parse HEAD)" = "$android_pin" ]]
     [[ "$(git -C src hash-object --no-filters DEPS)" = "$(git -C src rev-parse "$android_pin:DEPS")" ]]
   )
@@ -162,6 +170,10 @@ bash apps/browser/scripts/enable-android-gclient.sh
 )
 ```
 
+This source and CIPD verification sync suppresses pre-DEPS and post-sync hooks. A build that
+needs hooks runs its reviewed Chromium hooks only after source and tool verification, with the
+verified tools mounted at the corresponding Chromium paths. The build consumer owns that step.
+
 Use the Chromium commit from the product's Android pin even if patches have been applied.
 On native x64 and ARM64/QEMU builders, use a checkout synced by Linux x64 gclient with the pinned DEPS bytes.
 The older native ARM64 sync rewrites the gperf selector in DEPS and sets Git's skip-worktree flag.
@@ -171,7 +183,15 @@ the pinned file or the single known gperf substitution and preserves other local
 
 ```bash
 set -euo pipefail
-export DEPOT_TOOLS_UPDATE=0 GIT_NO_REPLACE_OBJECTS=1
+export DEPOT_TOOLS_UPDATE=0
+# Use the checkout's own index, object database and worktree. Preserve protected Git configuration.
+local_git_vars=$(git rev-parse --local-env-vars)
+for name in $local_git_vars; do
+  case "$name" in GIT_CONFIG_COUNT|GIT_CONFIG_PARAMETERS) continue ;; esac
+  unset "$name"
+done
+unset GIT_NAMESPACE
+export GIT_NO_REPLACE_OBJECTS=1
 export CHROMIUM_ROOT="${CHROMIUM_ROOT:?Set the existing Android site}"
 [[ "$CHROMIUM_ROOT" = /* ]]
 CHROMIUM_ROOT=$(python3 -ISB -c 'from pathlib import Path
@@ -188,6 +208,7 @@ android_pin=$(python3 -B -c 'import json; print(json.load(open("apps/browser/ci-
   source apps/browser/scripts/common.sh
   lock_chromium_cipd_site
   src="$CHROMIUM_ROOT/src"
+  [[ -d "$src" && ! -L "$src" && "$(git -C "$src" rev-parse --show-toplevel)" = "$src" ]]
   expected=$(git -C "$src" rev-parse "$android_pin:DEPS")
   [[ "$(git -C "$src" rev-parse HEAD:DEPS)" = "$expected" ]]
   [[ "$(git -C "$src" rev-parse :DEPS)" = "$expected" ]]
@@ -243,7 +264,8 @@ When bumping Chromium, read the Linux x64 package names and versions from that c
 Prepare an ensure file with `$VerifiedPlatform linux-amd64`, `$ResolvedVersions resolved-versions.txt`,
 and one `@Subdir` group per tool directory containing its package names and DEPS selectors.
 Run `cipd ensure-file-resolve -ensure-file tools.ensure` in that directory, retain the resulting
-`resolved-versions.txt` with the offline archives, and record its SHA-256 in `resolvedVersionsSha256`.
+`resolved-versions.txt` with the offline archives, copy it to `apps/browser/ci-pins/android-cipd-linux-amd64.versions`, and record its SHA-256 in
+`resolvedVersionsSha256`. The Android platform gate compares this committed CIPD record with the selected pins.
 Record the resolved instance IDs in
 `apps/browser/ci-pins/android-cipd-linux-amd64.json`, and update its Chromium commit and DEPS blob
 together. The build inputs in `apps/browser/config/android-cipd-build-inputs.json` define the required
