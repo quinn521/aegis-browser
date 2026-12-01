@@ -24,7 +24,7 @@ VPYTHON_STORE_ROOTS=(
 
 run_wheel_python() {
   if [[ -n "${AEGIS_VPYTHON_WHEEL_RUNNER:-}" ]]; then
-    "$AEGIS_VPYTHON_WHEEL_RUNNER" "$@"
+    python3 "$SCRIPT_DIR/build_processes.py" "$AEGIS_VPYTHON_WHEEL_RUNNER" "$@"
   else
     "$@"
   fi

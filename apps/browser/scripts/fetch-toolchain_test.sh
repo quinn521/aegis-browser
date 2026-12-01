@@ -37,6 +37,32 @@ source "$SCRIPT_DIR/fix-vpython-network.sh"
   actual="$(AEGIS_VPYTHON_WHEEL_RUNNER="$runner" run_wheel_python python3 -m pip --version)"
   [[ "$actual" == 'emulated python3 -m pip --version' ]] || fail 'Wheel commands did not run in gclient userspace'
 
+  if python3 -c 'import sys; sys.exit(sys.platform != "linux")'; then
+    cat > "$runner" <<'PYTHON'
+#!/usr/bin/env python3
+import os
+import sys
+import time
+from pathlib import Path
+
+if os.fork() != 0:
+    os._exit(0)
+os.setsid()
+for fd in (0, 1, 2):
+    os.close(fd)
+time.sleep(0.2)
+Path(sys.argv[1]).touch()
+os._exit(int(sys.argv[2]))
+PYTHON
+    for expected in 0 23; do
+      done_file="$fixture_root/wheel-finished-$expected"
+      result=0
+      AEGIS_VPYTHON_WHEEL_RUNNER="$runner" run_wheel_python "$done_file" "$expected" || result=$?
+      [[ "$result" == "$expected" && -f "$done_file" ]] ||
+        fail "Wheel wrapper lost a detached worker's completion or exit status ($result)"
+    done
+  fi
+
   cache="$fixture_root/x64-vpython-cache"
   cached="$cache/cpython+311/contents/bin/python3"
   mkdir -p "$(dirname "$cached")"

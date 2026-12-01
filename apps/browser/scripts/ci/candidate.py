@@ -302,7 +302,7 @@ def gclient_solutions(node, constants, selection_only):
     return selected
 
 
-def read_only_gclient_setting_call(node):
+def read_only_gclient_setting_call(node, constants=None):
     """Recognize common OS lookups without evaluating the local configuration."""
     parts = []
     function = node.func
@@ -318,10 +318,19 @@ def read_only_gclient_setting_call(node):
         ('expanduser', 'path'): {1}, ('expandvars', 'path'): {1},
     }
     if tuple(parts) == ('join', 'path'):
-        return bool(node.args) and all(isinstance(arg, ast.Constant) and isinstance(arg.value, str)
-                                       for arg in node.args)
-    return (len(node.args) in sizes.get(tuple(parts), ())
-            and all(isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in node.args))
+        if not node.args:
+            return False
+    elif len(node.args) not in sizes.get(tuple(parts), ()):
+        return False
+    for arg in node.args:
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            continue
+        if isinstance(arg, ast.Name) and constants is not None and isinstance(constants.get(arg.id), str):
+            continue
+        if isinstance(arg, ast.Call) and read_only_gclient_setting_call(arg, constants):
+            continue
+        return False
+    return True
 
 
 def desktop_nonselection_update(statement):
@@ -597,7 +606,7 @@ def read_gclient_configuration(gclient, selection_only=False):
                 # calls inside ignored solution fields and augmented values too.
                 for node in ast.walk(statement.value):
                     if isinstance(node, ast.NamedExpr) or (isinstance(node, ast.Call)
-                            and not read_only_gclient_setting_call(node)
+                            and not read_only_gclient_setting_call(node, constants)
                             and not (isinstance(node.func, ast.Name) and node.func.id in {'Var', 'Str'}
                                      and len(node.args) == 1 and not node.keywords)):
                         raise ValueError(f'Unsupported gclient selection statement: {gclient}:{statement.lineno}')

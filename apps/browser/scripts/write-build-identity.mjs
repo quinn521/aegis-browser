@@ -1229,13 +1229,8 @@ async function verifyAndroidAcceptanceSet(channel) {
   }
   for (const signal of Object.keys(signals)) process.on(signal, cancel);
   try {
-    try {
-      mkdirSync(lock);
-      locked = true;
-    } catch (error) {
-      if (error.code === 'EEXIST') fail(`Another Chromium operation holds ${lock}`);
-      throw error;
-    }
+    mkdirSync(lock);
+    locked = true;
     writeFileSync(ownerFile, owner, {flag: 'wx', mode: 0o600});
     // The native supervisor waits for the verifier and any Git or GN descendants.
     // Buffer its report until both verification and cancellation handling finish.
@@ -1253,6 +1248,9 @@ async function verifyAndroidAcceptanceSet(channel) {
     }
     assert(code === 0, `Android profile verification failed (${signal || code})`);
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch (error) {
+    if (!locked && error.code === 'EEXIST') fail(`Another Chromium operation holds ${lock}`);
+    throw error;
   } finally {
     if (locked) {
       rmSync(ownerFile, {force: true});

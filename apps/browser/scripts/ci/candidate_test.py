@@ -692,7 +692,8 @@ class CandidateTests(unittest.TestCase):
             root = Path(directory)
             gclient = root / '.gclient'
             gclient.write_text('import os\ncache_dir = os.path.expanduser("~/chromium")\n'
-                               'cache_dir = os.path.join("/Volumes/ssd", "git-cache")\n'
+                               'cache_suffix = "git-cache"\n'
+                               'cache_dir = os.path.join(os.path.expanduser("~"), cache_suffix)\n'
                                'mirror = "https://example.invalid/chromium"\n'
                                'solutions = [{"name": "src", "url": mirror}]\n'
                                'target_os = ["linux"]\n'
@@ -748,6 +749,7 @@ class CandidateTests(unittest.TestCase):
             config = Path(directory) / '.gclient'
             for assignment in ('loaded = globals().update(shared_settings)',
                                'cache_dir += set_options()',
+                               'cache_dir = os.path.join(os.system("true"), "cache")',
                                'cache_dir = (target_os := ["android"])',
                                'solutions = [{"name": "src", "url": set_options()}]'):
                 config.write_text('cache_dir = "cache"\n' + assignment + '\n')
