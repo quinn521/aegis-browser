@@ -267,7 +267,7 @@ ANDROID_OPTIONAL_DEPS = (
     'src/third_party/wayland-protocols/kde',
     'src/third_party/gperf/cipd:infra/3pp/tools/gperf/linux-arm64',
     'src/android_webview/tools/cts_archive/cipd:chromium/android_webview/tools/cts_archive',
-    'src/android_webview/tools/orderfiles/arm64:chromium/android_webview/tools/orderfiles/arm64',
+    'src/android_webview/tools/orderfiles/arm64:chromium/android_webview/tools/orderfiles/arm64_webview_pgo',
     'src/chrome/android/orderfiles/arm64:chromium/chrome/android/orderfiles/arm64',
     'src/buildtools/third_party/mold/cipd:chromium/buildtools/third_party/mold/mold',
 )

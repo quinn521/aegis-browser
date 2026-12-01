@@ -982,6 +982,11 @@ finally:
                 config.write_text(f"solutions = [{solution!r}]\ntarget_os = ['android']\n")
             write()
             ci.android_gclient_profile(root / 'src', 'x64', verify_sync=True)
+            # Chromium 158 DEPS uses a package suffix distinct from its install directory.
+            orderfiles = {'src/android_webview/tools/orderfiles/arm64': {
+                'packages': [{'package': 'chromium/android_webview/tools/orderfiles/arm64_webview_pgo'}]}}
+            for directory, entry in orderfiles.items():
+                self.assertIn(directory + ':' + entry['packages'][0]['package'], deps)
             deps['src/third_party/android_build_tools/aapt2:chromium/tools/aapt2'] = None
             write()
             with self.assertRaisesRegex(ValueError, 'unapproved custom_deps'):
