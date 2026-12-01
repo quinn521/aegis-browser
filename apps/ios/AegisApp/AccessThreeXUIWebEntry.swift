@@ -17,6 +17,10 @@ final class AccessAlphaNodeCatalogue: ObservableObject {
         var quotaBytes: Int64? = nil
     }
 
+    private struct InternalBetaRecord: Decodable {
+        let routes: [PackagedRoute]
+    }
+
     struct Entry: Identifiable, Equatable {
         let id: Int
         let protocolName: String
@@ -63,16 +67,11 @@ final class AccessAlphaNodeCatalogue: ObservableObject {
         let clear = sealed.flatMap {
             try? AccessExternalBetaEnvelope.read($0, internalBeta: beta, grant: managed?["AegisBetaDeviceGrant"] as? String)
         }
-        var routes = clear
-        if beta, let clear {
-            let record = (try? JSONSerialization.jsonObject(with: clear)) as? [String: Any]
-            routes = (record?["routes"] as? [[String: Any]]).flatMap { try? JSONSerialization.data(withJSONObject: $0) }
-        }
         let alpha = allowsPackagedNodes(channel: channel, profile: profile, bundleID: bundleID)
             ? bundle.url(forResource: "AegisAlphaTestNodes", withExtension: "json") : nil
         let alphaData = alpha.map { (try? Data(contentsOf: $0, options: .mappedIfSafe)) ?? Data() }
         // A present but locked, damaged or unprovisioned catalogue keeps routing closed.
-        let available = sealed.map { _ in routes ?? Data() }
+        let available = sealed.map { _ in clear ?? Data() }
         let result = AccessAlphaNodeCatalogue(channel: channel, profile: profile, bundleID: bundleID, data: alphaData,
                                               privateBetaData: beta ? available : nil, externalBetaData: external ? available : nil,
                                               internalTesting: internalTesting, defaults: defaults,
@@ -113,16 +112,20 @@ final class AccessAlphaNodeCatalogue: ObservableObject {
         let alphaData = Self.allowsPackagedNodes(channel: channel, profile: profile, bundleID: bundleID) ? data : nil
         let resource = isExternalBeta ? externalBetaData : (isPrivateBeta ? privateBetaData : alphaData)
         isConfigured = resource != nil
-        guard let resource, resource.count <= 131_500 else { return }
+        let limit = isPrivateBeta ? AccessExternalBetaEnvelope.internalPlaintextLimit : AccessExternalBetaEnvelope.cataloguePlaintextLimit
+        guard let resource, resource.count <= limit else { return }
         let decoder = JSONDecoder()
         let inputs: [PackagedRoute]
-        if isExternalBeta || self.privateBetaQuotaUnknown {
-            guard let routes = try? decoder.decode([PackagedRoute].self, from: resource),
-                  routes.allSatisfy({ $0.source == nil && ($0.quotaBytes ?? 1) > 0 }) else { return }
-            inputs = routes
-        } else if isPrivateBeta {
-            guard let routes = try? decoder.decode([PackagedRoute].self, from: resource),
-                  routes.first?.source == .panel, routes.allSatisfy({ $0.source != nil }) else { return }
+        if isBetaCatalogue {
+            let decoded = isPrivateBeta
+                ? try? decoder.decode(InternalBetaRecord.self, from: resource).routes
+                : try? decoder.decode([PackagedRoute].self, from: resource)
+            guard let routes = decoded else { return }
+            if isPrivateBeta && !self.privateBetaQuotaUnknown {
+                guard routes.first?.source == .panel, routes.allSatisfy({ $0.source != nil }) else { return }
+            } else {
+                guard routes.allSatisfy({ $0.source == nil && ($0.quotaBytes ?? 1) > 0 }) else { return }
+            }
             inputs = routes
         } else {
             guard let links = try? decoder.decode([String].self, from: resource) else { return }

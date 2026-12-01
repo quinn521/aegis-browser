@@ -6,7 +6,9 @@ enum AccessExternalBetaEnvelope {
     static let header = Data("Aegis iOS Beta distribution\u{0}v1\u{0}".utf8)
     static let internalHeader = Data("Aegis iOS internal Beta distribution\u{0}v1\u{0}".utf8)
     static let unknownQuotaHeader = Data("Aegis iOS internal Beta unknown quota\u{0}v1\u{0}".utf8)
-    static let maximumSize = max(internalHeader.count, unknownQuotaHeader.count) + 32 + 28 + 150_000
+    static let internalPlaintextLimit = 150_000
+    static let cataloguePlaintextLimit = 131_500
+    static let maximumSize = max(internalHeader.count, unknownQuotaHeader.count) + 32 + 28 + internalPlaintextLimit
 
     enum Failure: Error { case invalid, unavailable }
 
@@ -65,7 +67,7 @@ enum AccessExternalBetaEnvelope {
         // The release identifier and format version are covered by the authentication tag.
         let audience = internalBeta ? (data.starts(with: unknownQuotaHeader) ? unknownQuotaHeader : internalHeader) : header
         let prefixSize = audience.count + 32
-        let limit = internalBeta ? 150_000 : 131_500
+        let limit = internalBeta ? internalPlaintextLimit : cataloguePlaintextLimit
         guard data.count > prefixSize + 28, data.count <= prefixSize + 28 + limit, data.starts(with: audience) else {
             throw Failure.invalid
         }

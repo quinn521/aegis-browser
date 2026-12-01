@@ -45,7 +45,7 @@ final class AccessThreeXUIWebEntryTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let route = "vless://\(userID)@test.example:443?type=tcp&security=reality&flow=xtls-rprx-vision"
             + "&sni=test.example&sid=abcd&pbk=" + String(repeating: "A", count: 43)
-        let data = try JSONEncoder().encode([["uri": route]])
+        let data = try JSONEncoder().encode(["routes": [["uri": route]]])
         let catalogue = AccessAlphaNodeCatalogue(channel: "beta", profile: "beta", bundleID: "com.gcsa.aegis",
                 data: nil, privateBetaData: data, internalTesting: true, defaults: defaults, privateBetaQuotaUnknown: true)
         let entry = try XCTUnwrap(catalogue.selectedEntry)
@@ -53,6 +53,36 @@ final class AccessThreeXUIWebEntryTests: XCTestCase {
         XCTAssertFalse(entry.usesSubscription)
         XCTAssertNil(entry.quotaBytes)
         XCTAssertTrue(catalogue.canSelect(entry, subscription: .init(isSelected: false, configuration: nil)))
+    }
+
+    func testInternalBetaReadsLargeAuthenticatedRecordsAndRestoresTheChosenRoute() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let spiderPath = String(repeating: "/a", count: 3_950)
+        let links = (0..<16).map { index in
+            let host = index == 0 ? "test.example" : "route-\(index).example"
+            return "vless://\(userID)@\(host):443?type=tcp&security=reality&flow=xtls-rprx-vision"
+                + "&sni=test.example&sid=abcd&pbk=" + String(repeating: "A", count: 43) + "&spx=" + spiderPath
+        }
+        for unknown in [true, false] {
+            let routes = links.map { unknown ? ["uri": $0] : ["uri": $0, "source": "3x-ui"] }
+            let record: [String: Any] = unknown ? ["routes": routes, "quota": "unknown"]
+                : ["routes": routes, "anchor": links[0], "subscription": ["enabled": true]]
+            let clear = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys, .withoutEscapingSlashes])
+            XCTAssertLessThanOrEqual(clear.count, AccessExternalBetaEnvelope.internalPlaintextLimit)
+            XCTAssertGreaterThan(try JSONSerialization.data(withJSONObject: routes).count, AccessExternalBetaEnvelope.cataloguePlaintextLimit)
+            func catalogue(_ bytes: Data) -> AccessAlphaNodeCatalogue {
+                .init(channel: "beta", profile: "beta", bundleID: "com.gcsa.aegis", data: nil,
+                      privateBetaData: bytes, internalTesting: true, defaults: defaults, privateBetaQuotaUnknown: unknown)
+            }
+            let nodes = catalogue(clear)
+            XCTAssertEqual(nodes.entries.count, 16)
+            nodes.select(12)
+            let expected = SHA256.hash(data: clear).map { String(format: "%02x", $0) }.joined()
+            XCTAssertEqual(defaults.string(forKey: "access.alpha.nodes.fingerprint.v1"), expected)
+            XCTAssertEqual(catalogue(clear).selectedIndex, 12)
+            XCTAssertTrue(catalogue(Data(repeating: 32, count: AccessExternalBetaEnvelope.internalPlaintextLimit + 1)).entries.isEmpty)
+        }
     }
 
     func testAlphaListIsChannelBoundAndSelectionDoesNotExposeCredentials() throws {
@@ -173,11 +203,11 @@ final class AccessThreeXUIWebEntryTests: XCTestCase {
             + "&sni=first.example&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd"
         let alternateURI = alphaWSNode(address: "alternate.example").replacingOccurrences(of: userID,
             with: "550e8400-e29b-41d4-a716-446655440001")
-        let data = try JSONEncoder().encode([
+        let data = try JSONEncoder().encode(["routes": [
             ["source": "3x-ui", "uri": defaultURI],
             ["source": "downloads", "uri": alternateURI],
             ["source": "downloads", "uri": alphaWSNode(address: "not-published.example")],
-        ])
+        ]])
         func catalogue(channel: String = "beta", internalTesting: Bool = true) -> AccessAlphaNodeCatalogue {
             .init(channel: channel, profile: channel, bundleID: "com.gcsa.aegis", data: nil,
                   privateBetaData: data, internalTesting: internalTesting, defaults: defaults)
@@ -224,10 +254,10 @@ final class AccessThreeXUIWebEntryTests: XCTestCase {
         let signedURI = "vless://\(userID)@first.example:443?type=tcp&security=reality&flow=xtls-rprx-vision"
             + "&sni=first.example&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&fp=chrome&spx=%2Fsigned"
         let alternateURI = signedURI.replacingOccurrences(of: "first.example", with: "alternate.example")
-        let data = try JSONEncoder().encode([
+        let data = try JSONEncoder().encode(["routes": [
             ["source": "3x-ui", "uri": signedURI],
             ["source": "3x-ui", "uri": alternateURI],
-        ])
+        ]])
         let catalogue = AccessAlphaNodeCatalogue(channel: "beta", profile: "beta", bundleID: "com.gcsa.aegis",
             data: nil, privateBetaData: data, internalTesting: true, defaults: defaults)
         guard case .realityVision(let anchor) = try XCTUnwrap(catalogue.routes.first) else { return XCTFail("Missing anchor") }
