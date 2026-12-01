@@ -129,7 +129,7 @@ def verify_archive(archive, directory, pin, output=None):
                     raise ValueError(f'Unsupported archive member: {relative}')
                 execute = 0o111 if mode & stat.S_IXUSR else 0
                 if (not stat.S_ISREG(actual.st_mode) or actual.st_mode & (stat.S_ISUID | stat.S_ISGID) or
-                        (os.name == 'posix' and actual.st_mode & 0o666 != 0o444) or actual.st_size != item.file_size or
+                        (os.name == 'posix' and stat.S_IMODE(actual.st_mode) != (0o444 | execute)) or actual.st_size != item.file_size or
                         actual.st_mode & 0o111 != execute or (execute and not os.access(path, os.X_OK))):
                     raise ValueError(f'Installed package file type, size or mode differs: {path}')
                 if execute and sys.platform.startswith('linux') and 'security.capability' in os.listxattr(path):
@@ -152,7 +152,7 @@ def verify_archive(archive, directory, pin, output=None):
                 path = directory / relative
                 metadata = path.lstat()
                 if (path.parent.resolve(strict=True) != path.parent or not stat.S_ISREG(metadata.st_mode) or
-                        relative.as_posix() in checked or (os.name == 'posix' and metadata.st_mode & 0o666 != 0o444) or
+                        relative.as_posix() in checked or (os.name == 'posix' and stat.S_IMODE(metadata.st_mode) != 0o444) or
                         metadata.st_size > 4096):
                     raise ValueError(f'Installed package version file differs: {path}')
                 with path.open('rb') as version:

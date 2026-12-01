@@ -305,6 +305,22 @@ class AndroidCipdTests(unittest.TestCase):
             self.verify()
         self.assertEqual(list(self.job.iterdir()), [])
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX copy-mode permissions')
+    def test_generated_version_file_requires_exact_read_only_mode(self):
+        version = '.versions/bundletool.cipd_version'
+        self.pin = self.make_archive('example/bundletool', self.payload, 0o444, version_file=version)
+        self.packages = [self.pin]
+        self.registrations[self.subdir] = [{'pin': self.pin}]
+        self.write_pins()
+        metadata = self.directory / version
+        for mode in (0o555, 0o1444, 0o4444):
+            with self.subTest(mode=oct(mode)):
+                metadata.chmod(mode)
+                with self.assertRaisesRegex(ValueError, 'version file differs'):
+                    self.verify()
+        metadata.chmod(0o444)
+        self.verify()
+
     def test_shared_package_directory_and_generated_version(self):
         tool = self.directory / 'another.jar'
         tool.write_bytes(b'another')
@@ -342,7 +358,7 @@ class AndroidCipdTests(unittest.TestCase):
         cipd.verify_archive(archive, self.directory, self.pin)
         # Some temporary directories assign a group the test user does not belong to.
         os.chown(self.payload, -1, os.getegid())
-        for mode in (0o500, 0o4555, 0o2555):
+        for mode in (0o500, 0o1555, 0o4555, 0o2555):
             with self.subTest(mode=oct(mode)):
                 self.payload.chmod(mode)
                 self.assertEqual(stat.S_IMODE(self.payload.stat().st_mode), mode)
