@@ -327,7 +327,11 @@ if [[ -n "$internal_profile" ]]; then
   ensure_depot_tools_on_path
   cd "$SRC"
   internal_args="$("$gn_bin" format --stdin <<< "$internal_args")"
-  internal_apks=("$OUT/apks/ChromePublic.apk" "$OUT/apks/AegisAccessOptionsTest.apk")
+  internal_apks=(
+    "$OUT/apks/ChromePublic.apk"
+    "$OUT/apks/AegisAccessOptionsTest.apk"
+    "$OUT/apks/ChromiumNetTestSupport.apk"
+  )
   open_apk_output "${internal_apks[@]}"
   verify_apk_producer "Internal Android APKs"
   verified_source="$(python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
@@ -341,7 +345,8 @@ if [[ -n "$internal_profile" ]]; then
   echo "Generating $OUT with internal $internal_profile Access Options…"
   "$gn_bin" gen "$OUT" --args="$internal_args"
   aegis_android_verify_gn_args "$OUT" "internal-$internal_profile" "$gn_bin"
-  artifact_flags=(--artifact "${internal_apks[0]}" --artifact "${internal_apks[1]}")
+  artifact_flags=()
+  for apk in "${internal_apks[@]}"; do artifact_flags+=(--artifact "$apk"); done
   node "$identity_script" --phase begin --out-dir "$OUT" --lock "$build_lock" "${artifact_flags[@]}" \
     --output "$build_input" --product-commit "$product_commit" --android-source-baseline "$verified_source"
   build_android_targets chrome_public_apk aegis_access_options_test_apk

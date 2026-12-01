@@ -395,6 +395,7 @@ if [ "$#" -eq 4 ]; then
   test "$4" = aegis_access_options_test_apk
   printf 'internal product APK\n' > "$2/apks/ChromePublic.apk"
   printf 'instrumentation APK\n' > "$2/apks/AegisAccessOptionsTest.apk"
+  printf 'embedded server support APK\n' > "$2/apks/ChromiumNetTestSupport.apk"
 fi
 printf 'fixture built ChromePublic.apk\n' >> "$2/.ninja_log"
 EOF
@@ -509,12 +510,31 @@ NODE
   expect_failure "打包将发布目录用于预检查暂存" "DIST_DIR must not overlap the Android package staging parent" \
     env DIST_DIR="$fixture/product/.artifacts" bash "$browser/scripts/package-android.sh"
   [[ ! -e "$fixture/product/.artifacts" ]] || fail "打包预检查创建了发布目录"
-  local android_status
-  android_status="$(cd "$fixture" && CHROMIUM_ROOT=chromium TEST_STATUS_AS_APK=1 \
+  local android_status status_tools="$fixture/status-tools"
+  mkdir "$status_tools"
+  cat > "$status_tools/python3" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$2" == */verify-build-source.py ]]; then
+  printf 'replay\n' >> "$TEST_REPLAY_LOG"
+fi
+exec "$TEST_STATUS_PYTHON" "$@"
+EOF
+  chmod +x "$status_tools/python3"
+  local status_python
+  status_python="$(command -v python3)"
+  android_status="$(cd "$fixture" && PATH="$status_tools:$PATH" TEST_STATUS_PYTHON="$status_python" \
+    TEST_REPLAY_LOG="$fixture/status-replays" CHROMIUM_ROOT=chromium TEST_STATUS_AS_APK=1 \
     bash "$browser/scripts/status.sh" --android)"
   [[ "$android_status" == *'Android Chromium/V8 补丁树与依赖匹配已提交的钉扎'* &&
      "$android_status" == *'Android APK 构建身份与当前源码、构建图及产物摘要一致'* ]] || \
     fail "完整 Android status 未验证 Android pin 和 APK 身份"
+  [[ "$(cat "$fixture/status-replays")" == replay ]] || fail "完整 Android status 应只回放一次源码"
+  mv "$src/out/AegisAndroid" "$fixture/status-saved-out"
+  android_status="$(PATH="$status_tools:$PATH" TEST_STATUS_PYTHON="$status_python" \
+    TEST_REPLAY_LOG="$fixture/source-only-replays" bash "$browser/scripts/status.sh" --android)"
+  [[ "$(cat "$fixture/source-only-replays")" == replay && "$android_status" == *'Android 产物尚未构建'* ]] ||
+    fail "缺少 APK 时 Android status 应独立校验源码"
+  mv "$fixture/status-saved-out" "$src/out/AegisAndroid"
   chmod -x "$src/buildtools/linux64/gn"
   expect_failure "Linux status 缺少 GN 仍通过 APK 身份校验" "Android APK 身份验证需要可执行的 GN" \
     env TEST_STATUS_AS_APK=1 bash "$browser/scripts/status.sh" --android
@@ -683,7 +703,7 @@ NODE
   local internal_tree="$src/out/AegisAndroidInternalAlpha"
   local writer="$browser/scripts/write-build-identity.mjs"
   mkdir "$CHROMIUM_ROOT/.aegis-ci-lock"
-  expect_failure "三包校验与在建产物并发" "Another Chromium operation holds" \
+  expect_failure "构建产物校验与在建产物并发" "Another Chromium operation holds" \
     node "$writer" --verify-android-set alpha
   rmdir "$CHROMIUM_ROOT/.aegis-ci-lock"
   TEST_VERIFY_SET_LOCK=1 node "$writer" --verify-android-set alpha > "$fixture/acceptance-set.json"
@@ -691,7 +711,7 @@ NODE
 const assert = require('node:assert/strict');
 const report = require(process.argv[2]);
 assert.equal(report.productCommit, process.argv[3]);
-assert.deepEqual(report.profiles.map(p => [p.profile, p.artifacts.length]), [['default', 1], ['internal-alpha', 2]]);
+assert.deepEqual(report.profiles.map(p => [p.profile, p.artifacts.length]), [['default', 1], ['internal-alpha', 3]]);
 for (const profile of report.profiles) {
   assert.match(profile.sourceSha256, /^[a-f0-9]{64}$/u);
   assert.equal(profile.sourceSha256, report.profiles[0].sourceSha256);
@@ -714,12 +734,20 @@ print(android_sync_record(Path(sys.argv[1]), "x64", sys.argv[2]))' "$src" "$chro
   local test_apk="$internal_tree/apks/AegisAccessOptionsTest.apk"
   cp -p "$test_apk" "$fixture/saved-test.apk"
   printf 'changed test payload\n' >> "$test_apk"
-  expect_failure "专用测试 APK 变更后仍接受三包" "artifact evidence mismatch" \
+  expect_failure "专用测试 APK 变更后仍接受构建产物" "artifact evidence mismatch" \
     node "$writer" --verify-android-set alpha
   cp -p "$fixture/saved-test.apk" "$test_apk"
+  local support_apk="$internal_tree/apks/ChromiumNetTestSupport.apk"
+  mv "$support_apk" "$fixture/saved-support.apk"
+  expect_failure "缺少测试服务器 APK 时仍通过设备测试校验" "ChromiumNetTestSupport.apk" \
+    node "$writer" --verify-android-set alpha
+  printf 'different support build\n' > "$support_apk"
+  expect_failure "测试服务器 APK 被替换后仍通过设备测试校验" "artifact evidence mismatch" \
+    node "$writer" --verify-android-set alpha
+  mv "$fixture/saved-support.apk" "$support_apk"
   git -C "$fixture/product" checkout -q --detach "$alternate_head"
   "$tools/build-fixture" >/dev/null
-  expect_failure "内部包仍来自上一产品提交时接受了三包" "current build inputs do not match" \
+  expect_failure "内部包仍来自上一产品提交时接受了构建产物" "current build inputs do not match" \
     node "$writer" --verify-android-set alpha
   git -C "$fixture/product" checkout -q --detach "$product_head"
   "$tools/build-fixture" >/dev/null

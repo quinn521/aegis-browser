@@ -1235,7 +1235,7 @@ function verifyLockedAndroidSet(src, channel) {
   const reports = [];
   for (const [profile, output, names] of [
     ['default', 'AegisAndroid', ['ChromePublic.apk']],
-    [`internal-${channel}`, internalAndroidOutputs.get(channel), ['ChromePublic.apk', 'AegisAccessOptionsTest.apk']],
+    [`internal-${channel}`, internalAndroidOutputs.get(channel), ['ChromePublic.apk', 'AegisAccessOptionsTest.apk', 'ChromiumNetTestSupport.apk']],
   ]) {
     const outDir = join(src, 'out', output);
     const manifest = join(outDir, '.aegis', 'build-manifest.json');

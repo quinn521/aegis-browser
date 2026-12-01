@@ -66,10 +66,10 @@ bash apps/browser/scripts/status.sh --android
 node apps/browser/scripts/write-build-identity.mjs --verify-android-set alpha
 ```
 
-The verifier checks that both manifests describe the same source and prints the product commit and SHA-256 of each of the three APKs.
+The verifier checks that both manifests describe the same source and prints the product commit and SHA-256 of each product, instrumentation and test-support APK.
 For a renamed Linux bind mount, set `CHROMIUM_SRC` to the mount and `CHROMIUM_ROOT` to the producer’s shared gclient root. Sync records the checkout identity there and packaging uses its checkout lock.
 
-Ordinary APK and App Bundle builds keep Access Options disabled. The internal Alpha profile builds both its product APK and its instrumentation APK. For internal DEV use `bash apps/browser/scripts/build-android.sh --internal-access-options debug`.
+Ordinary APK and App Bundle builds keep Access Options disabled. The internal Alpha profile builds its product APK, instrumentation APK and embedded-server support APK. For internal DEV use `bash apps/browser/scripts/build-android.sh --internal-access-options debug`.
 
 For sideloading the default product, `pnpm --filter @gcsa-aegis/browser package:android` writes `apps/browser/dist/GCSA-aegis.apk` (launcher `GCSA-aegis`). The internal profiles use `out/AegisAndroidInternalAlpha` or `out/AegisAndroidInternalDebug`.
 The package step checks the local successful-build manifest and APK digest. Run the default build again if that manifest is missing.
@@ -88,7 +88,7 @@ For the `android-access-options-admission` receipt, install the exact default AP
 ## Acceptance criteria
 
 1. Verify the complete source trees against the Android pin and both series listed in its patch directory, then check the product version.
-2. Record the repository commit, Android pin, patch trees, runner architecture, QEMU and compiler versions, GN profile, package ID, version, ABI and SHA-256 for each of the three APKs.
+2. Record the repository commit, Android pin, patch trees, runner architecture, QEMU and compiler versions, GN profile, package ID, version, ABI and SHA-256 for each product, instrumentation and test-support APK.
 3. Verify final package ID, version, launcher name, icons, permissions, native libraries, and signing structure.
 4. 在专用实机保留旧版资料，以原包名和签名安装升级包，核对资料兼容、正常网页、`chrome://aegis`与核心保护。首次安装另用隔离设备验证，不通过卸载旧版规避升级兼容问题。
 5. Verify page capture, document binding, redaction, confirmation, navigation invalidation, and result handling on device.

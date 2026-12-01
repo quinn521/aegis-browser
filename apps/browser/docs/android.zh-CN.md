@@ -32,7 +32,7 @@ S1 开发前期，Android APK 在上游 `aegis-android-linux-arm64` runner 构�
 - 精确固定的 Chromium 基线与补丁输入；以及
 - 不把现有 macOS checkout 复用为 Android 构建树。
 
-## 构建 S1 的三个 APK
+## 构建 S1 的四个 APK
 
 将 `CHROMIUM_ROOT` 指向包含 `src/` 和 `.gclient` 的专用目录，在 `.gclient` 中设置 `target_os = ['android']`。从原生 Linux shell 启动同步。ARM64 runner 要将 `AEGIS_ANDROID_GCLIENT_RUNNER` 设置为可执行 QEMU 包装器的绝对路径。它在 x86-64 Linux 用户空间执行传入的 `python3`、`vpython3` 和 `gclient` 及其参数，且 checkout 路径与原生侧一致。命令必须保留在同步启动器的进程树内，以便等后代退出后才释放锁。原生 x86-64 Linux 可直接调用工具。Chromium DEPS 按 x86-64 用户空间选择 NDK、AAPT2 和 JDK。 vpython 缓存和 checkout 路径与原生 shell 共享。x64 wheel 代理使用端口 4174，可用 `AEGIS_ANDROID_X64_PYPI_PROXY_PORT` 调整。 启动器先退出时，剩余工作进程默认有六小时完成。可用 `AEGIS_WORKER_COMPLETION_TIMEOUT_SECONDS` 设置正整数秒数。
 
@@ -60,10 +60,10 @@ bash apps/browser/scripts/status.sh --android
 node apps/browser/scripts/write-build-identity.mjs --verify-android-set alpha
 ```
 
-校验命令确认两份构建清单使用同一份源码，并输出产品提交和三个 APK 各自的 SHA-256。
+校验命令确认两份构建清单使用同一份源码，并输出产品提交和四个 APK 各自的 SHA-256。
 Linux 容器的绑定挂载改名时，将 `CHROMIUM_SRC` 指向挂载目录，`CHROMIUM_ROOT` 指向与构建进程共享的 gclient 根目录。同步会在该根目录记录检出身份，打包时使用同一把锁。
 
-普通 APK 和 App Bundle 关闭 Access Options。内部 Alpha 配置同时构建产品 APK 和专用测试 APK。内部 DEV 使用 `bash apps/browser/scripts/build-android.sh --internal-access-options debug`。
+普通 APK 和 App Bundle 关闭 Access Options。内部 Alpha 配置构建产品 APK、专用测试 APK 和测试服务器支持 APK。内部 DEV 使用 `bash apps/browser/scripts/build-android.sh --internal-access-options debug`。
 
 默认产品用 `pnpm --filter @gcsa-aegis/browser package:android` 生成侧载包 `apps/browser/dist/GCSA-aegis.apk`，启动器名称为 `GCSA-aegis`。内部配置使用 `out/AegisAndroidInternalAlpha` 或 `out/AegisAndroidInternalDebug`。
 打包会核对本地成功构建清单和 APK 摘要。清单缺失时，重新运行默认构建。
@@ -82,7 +82,7 @@ Linux 容器的绑定挂载改名时，将 `CHROMIUM_SRC` 指向挂载目录，`
 ## 验收条件
 
 1. 按 Android pin 和对应补丁目录中的两套序列核对完整源码树及产品版本。
-2. 三份 APK 逐包记录仓库提交、内核 pin、补丁树、runner 架构、QEMU 与编译器版本、GN profile、应用 ID、版本、ABI 和 SHA-256。
+2. 四份 APK 逐包记录仓库提交、内核 pin、补丁树、runner 架构、QEMU 与编译器版本、GN profile、应用 ID、版本、ABI 和 SHA-256。
 3. 验证最终包名、版本、启动器名称、图标、权限、原生库和签名结构。
 4. 在专用实机保留旧版资料，以原包名和签名安装升级包，核对资料兼容、正常网页、`chrome://aegis`与核心保护。首次安装另用隔离设备验证，不通过卸载旧版规避升级兼容问题。
 5. 在真机验证页面采集、文档绑定、脱敏、确认、导航失效和结果处理。

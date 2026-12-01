@@ -379,6 +379,7 @@ check_android_output() {
     fail "Android APK 构建身份校验失败：$verification"
     return
   fi
+  ok "Android Chromium/V8 补丁树与依赖匹配已提交的钉扎"
   ok "Android APK 构建身份与当前源码、构建图及产物摘要一致"
 }
 
@@ -414,7 +415,10 @@ if [[ "$mode" == --android || ( -z "$mode" && ( -e "$sync_marker" || -L "$sync_m
     exit 0
   fi
   SRC="$(cd "$SRC" && pwd -P)"
-  if verification="$(python3 -B "$ROOT_DIR/scripts/verify-build-source.py" --platform android --source "$SRC" 2>&1)"; then
+  if [[ "$host" == Linux && -f "$SRC/out/AegisAndroid/apks/ChromePublic.apk" ]]; then
+    # Manifest verification also replays Chromium and V8 and checks dependency contents.
+    check_android_output
+  elif verification="$(python3 -B "$ROOT_DIR/scripts/verify-build-source.py" --platform android --source "$SRC" 2>&1)"; then
     ok "Android Chromium/V8 补丁树与依赖匹配已提交的钉扎"
     printf '%s\n' "$verification"
     check_android_output
