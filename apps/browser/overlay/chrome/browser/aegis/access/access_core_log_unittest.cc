@@ -177,7 +177,8 @@ TEST(AccessCoreLogTest, ProtectsOutboundCredentialsAndDecodedQueryValues) {
       "&spaced=%C2%A0trimmed-secret.example%C2%A0"
       "&bracket=[bracketed-secret.example]:8443"
       "&padded=[%20padded-secret.example%20]:8443"
-      "&padded-authority=account@[%20bracketed-userinfo.example%20]:8443"
+      "&padded-authority=account%40group@[%20bracketed-userinfo.example%20]:8443"
+      "&padded-slash=account%2Fgroup@[%20escaped-slash.example%20]:8443"
       "&zone=[fe80::1%25en0]:8443"
       "&next6=https://[2001:0db8:0:0:0:0:0:1]:65536/path"
       "&peer=[2001:0db8:0:0:0:0:0:2]"
@@ -186,6 +187,7 @@ TEST(AccessCoreLogTest, ProtectsOutboundCredentialsAndDecodedQueryValues) {
       "&mapped=https://[::ffff:c000:201]/&ipv4=192.0.2.2"
       "&target=tcp:target-secret.example:8443&authority=https:8443");
   ASSERT_TRUE(CollectAccessCoreLogProtectedValues(reality, values));
+  EXPECT_FALSE(HasDestinationRedactor(values, "account"));
   for (std::string_view secret :
        {"synthetic-user-id", "abcd1234", "local-password"}) {
     EXPECT_NE(std::ranges::find(values, secret), values.end());
@@ -204,7 +206,7 @@ TEST(AccessCoreLogTest, ProtectsOutboundCredentialsAndDecodedQueryValues) {
         "userinfo-secret.example:8443", "encoded-userinfo.example:443",
         "encoded-url.example:443", "trimmed-secret.example:443",
         "bracketed-secret.example:8443", "padded-secret.example:8443",
-        "bracketed-userinfo.example:8443",
+        "bracketed-userinfo.example:8443", "escaped-slash.example:8443",
         "[fe80::1]:443", "tcp:[2001:0db8::1]:443", "tcp:[2001:db8::2]:443",
         "tcp:[2001:db8::7]:443", "private.example:443", "tcp:192.0.2.1:443",
         "tcp:[::ffff:c000:202]:443", "target-secret.example:443",
@@ -217,8 +219,9 @@ TEST(AccessCoreLogTest, ProtectsOutboundCredentialsAndDecodedQueryValues) {
     EXPECT_EQ(log.Snapshot().find(target), std::string::npos);
   }
   EXPECT_TRUE(log.Add(
-      std::string(kTime) + "from source accepted safe.example:443", values));
-  EXPECT_NE(log.Snapshot().find("safe.example:443"), std::string::npos);
+      std::string(kTime) + "from source accepted safe-account.example:443",
+      values));
+  EXPECT_NE(log.Snapshot().find("safe-account.example:443"), std::string::npos);
 }
 
 TEST(AccessCoreLogTest, DecodesActiveTcpRequestTargets) {
@@ -348,6 +351,7 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
       "&escaped-dial=tcp%3Aaccount%2Fteam@escaped-dial.example:8443"
       "&encoded-username=account%253Ateam%40account.example%3A8443"
       "&network-path=%2F%2Fservice.example%2Fcontact@path-only.example:443"
+      "&padded-path=relative/path@[%20padded-path.example%20]:443"
       "&first-token=first.example:8443%20contact@trailing.example"
       "&portless=portless.example%20contact@after-portless.example"
       "&mixed=first.example:8443%20contact@mixed-space.example extra"
@@ -360,6 +364,7 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
   EXPECT_FALSE(HasDestinationRedactor(values, "public.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "visible.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "path-only.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "padded-path.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "protected.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "private.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "dial.example"));

@@ -597,13 +597,9 @@ class ProtectedValues {
       }
       if (destinations_hidden_)
         continue;
-      // Interpret the query's structure once. Keep both spellings so the
-      // escaped authority of a URL can still supply its host.
-      AddQueryValue(encoded, /*encoded=*/true);
-      AddQueryValue(decoded, /*encoded=*/false);
       const auto form_decoded = base::UnescapeBinaryURLComponent(
           encoded, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
-      AddQueryValue(form_decoded, /*encoded=*/false);
+      AddQueryValue(encoded, decoded, form_decoded);
     }
   }
 
@@ -643,34 +639,64 @@ class ProtectedValues {
      AddDestination(CanonicalLogHost(host));
    }
 
-  void AddQueryValue(std::string_view value, bool encoded) {
+  std::string AddQueryLiteral(std::string_view value) {
     AddDestination(value);
-    const std::string trimmed = TrimEndpointWhitespace(value);
-    value = trimmed;
-    AddDestination(value);
+    auto trimmed = TrimEndpointWhitespace(value);
+    AddDestination(trimmed);
+    return trimmed;
+  }
+
+  static bool HasExplicitQueryAuthority(std::string_view target) {
+    target = WithoutTargetTransport(target);
+    return target.starts_with("//") ||
+           (HasUriScheme(target) &&
+            target.substr(target.find(':')).starts_with("://"));
+  }
+
+  void AddQueryValue(std::string_view encoded,
+                     std::string_view decoded,
+                     std::string_view form_decoded) {
+    const auto raw_literal = AddQueryLiteral(encoded);
+    const auto decoded_literal = AddQueryLiteral(decoded);
+    const auto form_literal = AddQueryLiteral(form_decoded);
+    std::string_view raw = raw_literal;
+    while (raw.starts_with("%20"))
+      raw.remove_prefix(3);
     // The access-log grammar ends its target at the first space.
-    if (encoded) {
-      while (value.starts_with("%20"))
-        value.remove_prefix(3);
-    }
-    const size_t space = value.find(' ');
-    auto target = value.substr(0, space);
-    if (encoded) {
-      const size_t escaped_space = target.find("%20");
-      if (escaped_space != target.npos) {
+    const auto raw_token = raw.substr(0, raw.find(' '));
+    const auto decoded_token =
+        TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(raw_token));
+    const auto form_token =
+        TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(
+            raw_token, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE));
+    const std::string_view explicit_candidates[] = {raw_token, decoded_token,
+                                                    form_token};
+    bool structured = false;
+    for (auto target : explicit_candidates) {
+      if (HasExplicitQueryAuthority(target)) {
         AddQueryTarget(target, /*allow_bare_endpoint=*/false);
-        const auto decoded_target =
-            TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(target));
-        AddQueryTarget(decoded_target, /*allow_bare_endpoint=*/false);
-        target = target.substr(0, escaped_space);
+        structured = true;
       }
-    } else if (space != value.npos) {
-      AddBracketedQueryHost(value);
     }
-    const std::string interpreted = encoded
-        ? TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(target))
-        : std::string(target);
-    AddQueryTarget(target, CanDeriveBareEndpoint(interpreted));
+    if (structured)
+      return;
+
+    if (raw.find_first_of("/?#\\") == raw.npos) {
+      const bool literal_userinfo = raw.find('@') != raw.npos;
+      AddBracketedQueryHost(decoded_literal, literal_userinfo);
+      if (form_literal != decoded_literal)
+        AddBracketedQueryHost(form_literal, literal_userinfo);
+    }
+    const auto bare_token = raw_token.substr(0, raw_token.find("%20"));
+    const auto interpreted =
+        TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(bare_token));
+    AddQueryTarget(bare_token, CanDeriveBareEndpoint(interpreted));
+    const std::string_view decoded_candidates[] = {decoded_literal,
+                                                   form_literal};
+    for (auto value : decoded_candidates) {
+      const auto target = value.substr(0, value.find(' '));
+      AddQueryTarget(target, CanDeriveBareEndpoint(target));
+    }
   }
 
   void AddQueryTarget(std::string_view value, bool allow_bare_endpoint) {
@@ -721,15 +747,20 @@ class ProtectedValues {
            !HasUriScheme(value.substr(0, at));
   }
 
-  void AddBracketedQueryHost(std::string_view value) {
+  void AddBracketedQueryHost(std::string_view value, bool literal_userinfo) {
     auto endpoint = WithoutTargetTransport(value);
-    const auto userinfo = endpoint.find('@');
-    if (userinfo < endpoint.find(' ') && userinfo < endpoint.find('[') &&
-        CanDeriveBareEndpoint(value)) {
-      endpoint.remove_prefix(userinfo + 1);
-    }
-    if (!endpoint.starts_with('['))
+    const auto opening = endpoint.find('[');
+    if (opening == endpoint.npos)
       return;
+    const auto prefix = endpoint.substr(0, opening);
+    if (!prefix.empty()) {
+      if (!prefix.ends_with('@') || prefix.find(' ') != prefix.npos ||
+          (endpoint.size() == value.size() && HasUriScheme(prefix)) ||
+          (!literal_userinfo && prefix.find_first_of("/?#\\") != prefix.npos)) {
+        return;
+      }
+      endpoint.remove_prefix(opening);
+    }
     const auto close = endpoint.find(']');
     if (close == endpoint.npos)
       return;
