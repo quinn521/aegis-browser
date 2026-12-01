@@ -188,10 +188,16 @@ def verify_tree(src, base, patches):
         return actual
 
 
+READ_ONLY_GCLIENT_VALUE = object()
+
+
 def local_gclient_value(node, constants=None):
     """Read literal configuration values and concatenations without executing .gclient."""
     if isinstance(node, ast.Name) and constants is not None and node.id in constants:
-        return constants[node.id]
+        value = constants[node.id]
+        if value is READ_ONLY_GCLIENT_VALUE:
+            raise ValueError(f'Gclient selection requires a literal value: {node.id}')
+        return value
     if isinstance(node, ast.Dict):
         values = {}
         for key, value in zip(node.keys, node.values):
@@ -339,8 +345,10 @@ def read_only_gclient_setting_call(node, constants=None):
     for arg in node.args:
         if literal_environment_lookup(arg) or (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
             continue
-        if isinstance(arg, ast.Name) and constants is not None and isinstance(constants.get(arg.id), str):
-            continue
+        if isinstance(arg, ast.Name) and constants is not None:
+            value = constants.get(arg.id)
+            if isinstance(value, str) or value is READ_ONLY_GCLIENT_VALUE:
+                continue
         if isinstance(arg, ast.Call) and read_only_gclient_setting_call(arg, constants):
             continue
         return False
@@ -658,6 +666,9 @@ def read_gclient_configuration(gclient, selection_only=False):
                             constants[target.id] = ast.literal_eval(value)
                         elif isinstance(value, ast.Name) and value.id in constants:
                             constants[target.id] = constants[value.id]
+                        elif literal_environment_lookup(value) or (
+                                isinstance(value, ast.Call) and read_only_gclient_setting_call(value, constants)):
+                            constants[target.id] = READ_ONLY_GCLIENT_VALUE
                         else:
                             constants.pop(target.id, None)
             elif isinstance(statement, ast.Assign) and apply_gclient_solution_override(configuration, statement, constants, selection_only):

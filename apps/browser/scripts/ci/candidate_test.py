@@ -856,6 +856,20 @@ finally:
             self.assertTrue(mixed['checkout_arm64'])
             self.assertTrue(mixed['checkout_x64'])
 
+    def test_gclient_allows_named_read_only_inputs_to_cache_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / '.gclient'
+            cache_setting = ('import os\n'
+                             'cache_base = os.path.expanduser("~/.cache")\n'
+                             'cache_dir = os.path.join(cache_base, "chromium")\n')
+            for selection_only in (True, False):
+                with self.subTest(selection_only=selection_only):
+                    config.write_text(cache_setting + 'target_os = ["linux"]\n')
+                    self.assertEqual(ci.read_gclient_configuration(config, selection_only)['target_os'], ['linux'])
+                    config.write_text(cache_setting + 'target_os = [cache_base]\n')
+                    with self.assertRaisesRegex(ValueError, 'requires a literal value'):
+                        ci.read_gclient_configuration(config, selection_only)
+
     def test_gclient_rejects_side_effects_in_ignored_assignment_values(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / '.gclient'

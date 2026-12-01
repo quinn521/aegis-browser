@@ -467,23 +467,29 @@ else
 fi
 if [[ -n "$sync_architecture" ]]; then
   src="$CHROMIUM_ROOT/src"
-  if [[ ! -d "$src" || -L "$src" || ! "$src" -ef /dev/fd/9 ]] ||
+  if [[ ! -d "$src" || -L "$src" ]] ||
      [[ "$(git -C "$src" rev-parse --show-toplevel HEAD 2>/dev/null)" != "$src"$'\n'"$COMMIT" ]]; then
     echo "Android gclient sync did not produce the independent Chromium checkout at $COMMIT." >&2
     exit 1
   fi
-  sync_architecture_file="$(mktemp "$sync_architecture_marker.XXXXXX")"
-  python3 -B - "$ROOT_DIR/scripts" "$src" "$sync_architecture" "$sync_config_digest" "$COMMIT" > "$sync_architecture_file" <<'PYTHON'
+  probe_output="$(mktemp "$source_lock/sync-architecture.XXXXXX")"
+  python3 -B - "$ROOT_DIR/scripts" "$src" "$sync_architecture" "$sync_config_digest" "$COMMIT" > "$probe_output" <<'PYTHON'
 from pathlib import Path
+import os
 import sys
 sys.path.insert(0, sys.argv[1])
 from ci.candidate import android_sync_record
-record = android_sync_record(Path(sys.argv[2]), sys.argv[3], sys.argv[5])
+
+src = Path(sys.argv[2])
+if not os.path.samestat(src.lstat(), os.fstat(9)):
+    sys.exit("Android sync replaced the locked source directory; repeat the documented sync")
+record = android_sync_record(src, sys.argv[3], sys.argv[5])
 if record.split()[-1] != sys.argv[4]:
     sys.exit("Android dependency selection changed during sync; repeat the documented sync")
 print(record)
 PYTHON
-  mv -f "$sync_architecture_file" "$sync_architecture_marker"
+  mv -f "$probe_output" "$sync_architecture_marker"
+  probe_output=""
   echo "Recorded Android gclient host architecture: $sync_architecture"
 fi
 

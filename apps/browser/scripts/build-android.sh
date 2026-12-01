@@ -203,8 +203,9 @@ acquire_source_lock() {
     echo "Another Chromium build holds $source_lock." >&2
     exit 1
   fi
+  committed_worker="$(git -C "$REPO_ROOT" show "${product_commit}:apps/browser/scripts/build_processes.py")"
   exec 9< "$SRC"
-  python3 "$ROOT_DIR/scripts/build_processes.py" --lock-source-fd 9 "$SRC"
+  python3 -B -c "$committed_worker" --lock-source-fd 9 "$SRC"
   starting=0
   if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
 }
@@ -265,8 +266,7 @@ archive_apk_build_tree() (
 
 build_android_targets() {
   local build_status=0
-  local committed_worker jobs
-  committed_worker="$(git -C "$REPO_ROOT" show "${product_commit}:apps/browser/scripts/build_processes.py")"
+  local jobs
   jobs="$(python3 -B -c 'import os
 available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
 jobs = max(1, available + int(os.environ.get("NINJA_CORE_ADDITION", "2")))
