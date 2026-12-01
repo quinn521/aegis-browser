@@ -137,7 +137,7 @@ def series(directory):
     return names
 
 
-def apply_if_base(src, base, patches, log):
+def apply_if_base(src, base, patches, log, supervisor=None):
     """只在干净官方基线上首次应用补丁；冲突保留 git am 现场。"""
     if git(src, 'status', '--porcelain', '--ignore-submodules=all'):
         raise ValueError('源码不干净，禁止覆盖补丁冲突现场')
@@ -150,10 +150,14 @@ def apply_if_base(src, base, patches, log):
             # 固定 am 子命令；series 已拒绝目录穿越，补丁来自本次已审查的产品输入。
             # 构建机 PATH 与源码配置属于本机信任边界，不能借此执行远端提供的工具或 shell 文本。
             # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
-            result = subprocess.run([git_executable(), '--no-replace-objects', '-C', str(src), '-c', 'user.name=Aegis CI',  # nosec B603
-                '-c', 'user.email=aegis-ci@users.noreply.github.com', 'am', '--3way', str(patches / name)],
-                stdout=output, stderr=subprocess.STDOUT, shell=False)
-            if result.returncode:
+            argv = [git_executable(), '--no-replace-objects', '-C', str(src), '-c', 'user.name=Aegis CI',
+                    '-c', 'user.email=aegis-ci@users.noreply.github.com', 'am', '--3way', str(patches / name)]
+            if supervisor is not None:
+                with supervised_linux_command(argv, src, output, subprocess.STDOUT, supervisor) as process:
+                    code = process.wait()
+            else:
+                code = subprocess.run(argv, stdout=output, stderr=subprocess.STDOUT, shell=False).returncode  # nosec B603
+            if code:
                 raise RuntimeError('补丁冲突已保留：' + name)
 
 
@@ -359,7 +363,7 @@ def desktop_nonselection_update(statement):
         return False
 
 
-def unrelated_gclient_conditional(statement, fields, selection_only):
+def unrelated_gclient_conditional(statement, fields, selection_only, constants):
     """Admit conditionals limited to settings outside checkout selection."""
     allowed = (ast.If, ast.Assign, ast.Name, ast.Load, ast.Store, ast.Constant,
                ast.Dict, ast.List, ast.Tuple, ast.Set, ast.BoolOp, ast.And, ast.Or, ast.UnaryOp, ast.Not,
@@ -380,7 +384,7 @@ def unrelated_gclient_conditional(statement, fields, selection_only):
         if literal_environment_lookup(node):
             continue
         if isinstance(node, ast.Call):
-            if not read_only_gclient_setting_call(node):
+            if not read_only_gclient_setting_call(node, constants):
                 return False
             continue
         if not isinstance(node, allowed) or (isinstance(node, ast.Name) and node.id in fields):
@@ -539,7 +543,7 @@ def android_deps_selectors(declarations):
 
 
 def verify_android_tool_versions(src, overrides, sync_source=None):
-    controls = {'checkout_android', 'checkout_pgo_profiles', 'non_git_source', 'host_cpu', 'host_os'}
+    controls = {'checkout_android', 'checkout_x64', 'checkout_linux', 'checkout_pgo_profiles', 'non_git_source', 'host_cpu', 'host_os'}
     candidates = overrides.keys() - controls
     if not candidates:
         return
@@ -670,7 +674,7 @@ def read_gclient_configuration(gclient, selection_only=False):
                     constants.pop(name, None)
             elif selection_only and desktop_nonselection_update(statement):
                 continue
-            elif isinstance(statement, ast.If) and unrelated_gclient_conditional(statement, selected_fields, selection_only):
+            elif isinstance(statement, ast.If) and unrelated_gclient_conditional(statement, selected_fields, selection_only, constants):
                 for node in ast.walk(statement):
                     if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
                         constants.pop(node.id, None)
@@ -1344,6 +1348,7 @@ def build(name, evidence):
             raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
         lock = sync_root / '.aegis-ci-lock'
         run_command = run
+        supervisor = None
         if name == 'android':
             supervisor = git(BROWSER, 'show', f'{product_commit}:apps/browser/scripts/build_processes.py')
             run_command = partial(run, supervisor=supervisor)
@@ -1355,10 +1360,10 @@ def build(name, evidence):
                 pin, patches = candidate_pin(name, report, inputs=platform_inputs)
                 if name == 'android':
                     result['androidSyncHostCpu'] = android_sync_architecture(src, pin['commit'])
-                apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log')
+                apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log', supervisor)
                 source_tree = verify_tree(src, pin['commit'], patches)
                 v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')
-                apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log')
+                apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log', supervisor)
                 v8_tree = verify_tree(src / 'v8', v8_base, patches / 'v8')
             source_head = git(src, 'rev-parse', 'HEAD')
             v8_head = git(src / 'v8', 'rev-parse', 'HEAD')

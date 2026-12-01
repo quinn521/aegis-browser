@@ -763,7 +763,7 @@ finally:
                                'solutions = [{"name": "src", "url": mirror}]\n'
                                'target_os = ["linux"]\n'
                                'cache_mode = "local"\n'
-                               'if cache_mode == "local" and os.path.isdir("/cache"):\n'
+                               'if cache_mode == "local" and os.path.isdir(cache_suffix):\n'
                                '    cache_dir = "/cache"\n'
                                'elif os.environ.get("GIT_CACHE_PATH"):\n'
                                '    cache_dir = os.environ.get("GIT_CACHE_PATH")\n'
@@ -1070,6 +1070,18 @@ finally:
             config.write_text(f"target_os = ['android']\nsolutions = [{solution!r}]")
             with self.assertRaisesRegex(ValueError, 'unchanged Chromium DEPS hooks'):
                 ci.android_gclient_profile(source, 'x64', verify_sync=True, validate_tools=False)
+
+    def test_cold_sync_with_only_host_selectors_needs_no_local_deps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / '.gclient').write_text(
+                'import os\ntarget_os = ["android"]\n'
+                'solutions = [{"name":"src", "url":os.environ["CHROMIUM_SRC_URL"], '
+                '"custom_vars":{"checkout_linux":True, "checkout_x64":True}}]\n')
+            with patch.object(ci, 'pinned_deps_file', side_effect=AssertionError('unnecessary DEPS lookup')):
+                profile, _ = ci.android_gclient_profile(root / 'src', 'x64', verify_sync=True,
+                                                        sync_source=('a' * 40, ''))
+                self.assertTrue(profile['checkout_android'])
 
     def test_verified_sync_requires_both_host_dependency_selectors(self):
         with tempfile.TemporaryDirectory() as directory:
