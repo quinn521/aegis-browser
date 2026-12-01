@@ -144,13 +144,13 @@ class AndroidCipdTests(unittest.TestCase):
             self.assertEqual(self.verify()['sourceHead'], self.commit_id)
 
     @unittest.skipUnless(os.name == 'posix', 'POSIX deployment modes')
-    def test_copy_mode_rejects_writable_jars_and_executables(self):
+    def test_copy_mode_requires_read_only_payloads_for_all_users(self):
         for base in (0o444, 0o555):
             pin = self.make_archive('example/tool', self.payload, base)
             archive = self.site / (pin['instance_id'] + '.cipd')
-            for writable in (0o002, 0o020, 0o200):
-                with self.subTest(mode=oct(base | writable)):
-                    self.payload.chmod(base | writable)
+            for mode in (base | 0o002, base | 0o020, base | 0o200, base & ~0o044):
+                with self.subTest(mode=oct(mode)):
+                    self.payload.chmod(mode)
                     with self.assertRaisesRegex(ValueError, 'mode differs'):
                         cipd.verify_archive(archive, self.directory, pin)
 

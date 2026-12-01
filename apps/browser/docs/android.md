@@ -36,18 +36,9 @@ Historical ARM64 Linux and QEMU experiments are not the current reproducible bui
 
 ## Future build entry point
 
-The following commands fetch or synchronize network content. Run them only in an approved Linux environment and only after the exact source identity is fixed.
-
-```bash
-export PATH="$HOME/depot_tools:$PATH"
-
-pnpm --filter @gcsa-aegis/browser fetch
-bash apps/browser/scripts/enable-android-gclient.sh
-pnpm --filter @gcsa-aegis/browser apply-patches
-pnpm --filter @gcsa-aegis/browser sync
-pnpm --filter @gcsa-aegis/browser build:android
-pnpm --filter @gcsa-aegis/browser package:android
-```
+Prepare a dedicated checkout at the Android pin, apply both Android patch series, and launch the
+build with its verified tools mounted as described in [Verify CIPD tool payloads](#verify-cipd-tool-payloads).
+Package the resulting APK with `pnpm --filter @gcsa-aegis/browser package:android`.
 
 Expected candidate paths, which **do not currently exist as accepted outputs**, are:
 
@@ -91,7 +82,7 @@ The selected profile is `apk`, `internal` (including the instrumentation tools),
 ```bash
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
-: "${CHROMIUM_ROOT:?set the path for the new Android gclient site}"
+export CHROMIUM_ROOT="${CHROMIUM_ROOT:?set the absolute path for the new Android gclient site}"
 [[ "$CHROMIUM_ROOT" = /* ]]
 [[ "$(uname -s)" = Linux ]]
 [[ "$(vpython3 "$(dirname "$(command -v gclient)")/detect_host_arch.py")" = x64 ]]
@@ -115,6 +106,12 @@ GCLIENT
 
 # Choose an executable filesystem with space for the decompressed tools.
 job=$(mktemp -d "${ANDROID_JOB_TMPDIR:-${TMPDIR:-/tmp}}/aegis-android.XXXXXXXX")
+printf '%s\n' "$android_pin" >"$job/android-pin"
+patch_dir="$PWD/apps/browser/patches-android"
+AEGIS_COMMIT_FILE="$job/android-pin" AEGIS_PATCH_DIR="$patch_dir" \
+  AEGIS_SERIES_FILE="$patch_dir/series" AEGIS_V8_PATCH_DIR="$patch_dir/v8" \
+  AEGIS_V8_SERIES_FILE="$patch_dir/v8/series" bash apps/browser/scripts/apply-patches.sh
+python3 -B apps/browser/scripts/verify-build-source.py --source "$CHROMIUM_ROOT/src" --platform android
 python3 -B apps/browser/scripts/ci/android_cipd.py \
   --source "$CHROMIUM_ROOT/src" --chromium-commit "$android_pin" \
   --snapshot-parent "$job" --profile apk >"$job/receipt.json"
@@ -153,7 +150,7 @@ from pathlib import Path
 
 receipt = json.loads(Path(sys.argv[1]).read_text())
 src = Path(sys.argv[2]).resolve(strict=True)
-args = ["bwrap", "--die-with-parent", "--bind", "/", "/"]
+args = ["bwrap", "--die-with-parent", "--bind", "/", "/", "--dev", "/dev"]
 for directory in sorted({row["directory"] for row in receipt["packages"]}):
     private = Path(receipt["toolRoot"]) / directory
     target = src / Path(directory).relative_to("src")
