@@ -664,28 +664,28 @@ class ProtectedValues {
       raw.remove_prefix(3);
     // The access-log grammar ends its target at the first space.
     const auto raw_token = raw.substr(0, raw.find(' '));
+    if (HasExplicitQueryAuthority(raw_token)) {
+      AddExplicitQueryHost(raw_token, /*encoded=*/true);
+      return;
+    }
     const auto decoded_token =
         TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(raw_token));
     const auto form_token =
         TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(
             raw_token, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE));
-    const std::string_view explicit_candidates[] = {raw_token, decoded_token,
-                                                    form_token};
-    bool structured = false;
+    const std::string_view explicit_candidates[] = {decoded_token, form_token};
     for (auto target : explicit_candidates) {
       if (HasExplicitQueryAuthority(target)) {
-        AddQueryTarget(target, /*allow_bare_endpoint=*/false);
-        structured = true;
+        AddExplicitQueryHost(target, /*encoded=*/false);
+        return;
       }
     }
-    if (structured)
-      return;
 
-    if (raw.find_first_of("/?#\\") == raw.npos) {
-      const bool literal_userinfo = raw.find('@') != raw.npos;
-      AddBracketedQueryHost(decoded_literal, literal_userinfo);
-      if (form_literal != decoded_literal)
-        AddBracketedQueryHost(form_literal, literal_userinfo);
+    if (AddBracketedQueryHost(raw, std::nullopt) ||
+        AddBracketedQueryHost(decoded, encoded) ||
+        (form_decoded != decoded &&
+         AddBracketedQueryHost(form_decoded, encoded))) {
+      return;
     }
     const auto bare_token = raw_token.substr(0, raw_token.find("%20"));
     const auto interpreted =
@@ -747,26 +747,89 @@ class ProtectedValues {
            !HasUriScheme(value.substr(0, at));
   }
 
-  void AddBracketedQueryHost(std::string_view value, bool literal_userinfo) {
-    auto endpoint = WithoutTargetTransport(value);
-    const auto opening = endpoint.find('[');
-    if (opening == endpoint.npos)
-      return;
-    const auto prefix = endpoint.substr(0, opening);
-    if (!prefix.empty()) {
-      if (!prefix.ends_with('@') || prefix.find(' ') != prefix.npos ||
-          (endpoint.size() == value.size() && HasUriScheme(prefix)) ||
-          (!literal_userinfo && prefix.find_first_of("/?#\\") != prefix.npos)) {
-        return;
-      }
-      endpoint.remove_prefix(opening);
+  void AddExplicitQueryHost(std::string_view value, bool encoded) {
+    value = WithoutTargetTransport(value);
+    value.remove_prefix(value.starts_with("//") ? 2 : value.find(':') + 3);
+    auto authority = value.substr(0, value.find_first_of("/?#\\"));
+    std::string decoded_authority;
+    const bool decode_structure = encoded && authority.find('@') == authority.npos;
+    if (decode_structure) {
+      decoded_authority = base::UnescapeBinaryURLComponent(authority);
+      authority = std::string_view(decoded_authority);
+      authority = authority.substr(0, authority.find_first_of("/?#\\"));
     }
+    const auto userinfo = authority.rfind('@');
+    if (userinfo != authority.npos)
+      authority.remove_prefix(userinfo + 1);
+    size_t host_end = 0;
+    if (authority.starts_with('[')) {
+      const auto close = authority.find(']');
+      if (close != authority.npos)
+        host_end = close + 1;
+    }
+    const auto whitespace =
+        std::min(authority.find(' ', host_end), authority.find("%20", host_end));
+    authority = authority.substr(0, whitespace);
+    AddAuthorityHost(authority);
+    if (encoded && !decode_structure) {
+      const auto endpoint = base::UnescapeBinaryURLComponent(authority);
+      if (endpoint != authority &&
+          endpoint.find_first_of("/?#\\@") == endpoint.npos) {
+        AddAuthorityHost(endpoint);
+      }
+    }
+  }
+
+  static std::string_view PrefixBeforeDecodedOffset(std::string_view raw,
+                                                   size_t offset) {
+    size_t raw_offset = 0;
+    while (offset > 0 && raw_offset < raw.size()) {
+      const bool escaped = raw[raw_offset] == '%' &&
+          raw.size() - raw_offset >= 3 &&
+          base::IsHexDigit(raw[raw_offset + 1]) &&
+          base::IsHexDigit(raw[raw_offset + 2]);
+      raw_offset += escaped ? 3 : 1;
+      --offset;
+    }
+    return raw.substr(0, raw_offset);
+  }
+
+  bool AddBracketedQueryHost(std::string_view spelling,
+                             std::optional<std::string_view> encoded) {
+    const auto value = base::TrimWhitespaceASCII(spelling, base::TRIM_ALL);
+    auto endpoint = WithoutTargetTransport(value);
+    if (!endpoint.starts_with('[')) {
+      const auto space =
+          std::min(endpoint.find(' '), endpoint.find("%20"));
+      const auto userinfo = endpoint.rfind("@[", space);
+      if (userinfo == endpoint.npos ||
+          (endpoint.size() == value.size() &&
+           HasUriScheme(endpoint.substr(0, userinfo)))) {
+        return false;
+      }
+      endpoint.remove_prefix(userinfo + 1);
+    }
+    const size_t prefix_length = endpoint.data() - spelling.data();
+    const auto prefix = encoded
+                            ? PrefixBeforeDecodedOffset(*encoded, prefix_length)
+                            : spelling.substr(0, prefix_length);
+    if (prefix.find_first_of("/?#\\") != prefix.npos)
+      return false;
     const auto close = endpoint.find(']');
     if (close == endpoint.npos)
-      return;
+      return false;
     const auto suffix = endpoint.substr(close + 1);
-    if (ValidOptionalPort(suffix.substr(0, suffix.find(' '))))
-      AddBareEndpointHost(endpoint.substr(0, close + 1));
+    const auto space = std::min(suffix.find(' '), suffix.find("%20"));
+    if (!ValidOptionalPort(suffix.substr(0, space)))
+      return false;
+    const auto host = endpoint.substr(0, close + 1);
+    AddAuthorityHost(host);
+    if (!encoded) {
+      const auto decoded_host = base::UnescapeBinaryURLComponent(host);
+      if (decoded_host != host)
+        AddAuthorityHost(decoded_host);
+    }
+    return true;
   }
 
   void AddBareEndpointHost(std::string_view authority) {

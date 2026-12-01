@@ -174,11 +174,14 @@ TEST(AccessCoreLogTest, ProtectsOutboundCredentialsAndDecodedQueryValues) {
       "&userinfo=user@userinfo-secret.example:8443"
       "&escaped-userinfo=https://account%20team@encoded-userinfo.example/path"
       "&encoded-url=https%3A%2F%2Faccount%20team%40encoded-url.example%2Fpath"
+      "&url-note=https%3A%2F%2Furl-note.example%20note"
       "&spaced=%C2%A0trimmed-secret.example%C2%A0"
       "&bracket=[bracketed-secret.example]:8443"
       "&padded=[%20padded-secret.example%20]:8443"
       "&padded-authority=account%40group@[%20bracketed-userinfo.example%20]:8443"
       "&padded-slash=account%2Fgroup@[%20escaped-slash.example%20]:8443"
+      "&padded-note=[%20bracket-note.example%20]:443%20notes/path"
+      "&padded-name=account%5Bgroup@[%20escaped-bracket.example%20]:8443"
       "&zone=[fe80::1%25en0]:8443"
       "&next6=https://[2001:0db8:0:0:0:0:0:1]:65536/path"
       "&peer=[2001:0db8:0:0:0:0:0:2]"
@@ -204,9 +207,11 @@ TEST(AccessCoreLogTest, ProtectsOutboundCredentialsAndDecodedQueryValues) {
         "callback.example:443", "socket-secret.example:443",
         "plain-secret.example:80", "custom-secret.example:443",
         "userinfo-secret.example:8443", "encoded-userinfo.example:443",
-        "encoded-url.example:443", "trimmed-secret.example:443",
+        "encoded-url.example:443", "url-note.example:443",
+        "trimmed-secret.example:443",
         "bracketed-secret.example:8443", "padded-secret.example:8443",
         "bracketed-userinfo.example:8443", "escaped-slash.example:8443",
+        "bracket-note.example:443", "escaped-bracket.example:8443",
         "[fe80::1]:443", "tcp:[2001:0db8::1]:443", "tcp:[2001:db8::2]:443",
         "tcp:[2001:db8::7]:443", "private.example:443", "tcp:192.0.2.1:443",
         "tcp:[::ffff:c000:202]:443", "target-secret.example:443",
@@ -365,6 +370,7 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
   EXPECT_FALSE(HasDestinationRedactor(values, "visible.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "path-only.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "padded-path.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "account"));
   EXPECT_TRUE(HasDestinationRedactor(values, "protected.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "private.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "dial.example"));
