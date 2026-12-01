@@ -532,8 +532,8 @@ PYTHON"""),
         env = {**os.environ, 'CHROMIUM_ROOT': str(self.site),
                'PATH': str(self.job) + os.pathsep + os.environ['PATH']}
 
-        def enable(*, check=True):
-            return subprocess.run(['bash', str(scripts / 'enable-android-gclient.sh')], env=env,
+        def enable(*args, check=True):
+            return subprocess.run(['bash', str(scripts / 'enable-android-gclient.sh'), *args], env=env,
                                   check=check, capture_output=True, timeout=30)
 
         return self.site / '.gclient', enable
@@ -594,6 +594,29 @@ PYTHON"""),
         config.write_text(unknown)
         self.assertNotEqual(enable(check=False).returncode, 0)
         self.assertEqual(config.read_text(), unknown)
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
+    def test_verified_sync_validates_the_whole_configuration_before_editing(self):
+        config, enable = self.migration_fixture()
+        solution = {'name': 'src', 'url': 'https://chromium.googlesource.com/chromium/src.git',
+                    'managed': True, 'custom_deps': {}, 'custom_vars': {}}
+        for overrides, extra in [({}, 'raise RuntimeError("unsupported statement")'),
+                                 ({}, 'target_os = list(("android",))'),
+                                 ({}, 'solutions = []'),
+                                 ({'url': 'https://example.invalid/src'}, ''),
+                                 ({'custom_hooks': ['entry']}, ''),
+                                 ({'custom_vars': {'checkout_android': False}}, ''),
+                                 ({'custom_deps': {'src/v8': 'another-source'}}, '')]:
+            with self.subTest(overrides=overrides, extra=extra):
+                data = f'solutions = {[{**solution, **overrides}]!r}\n{extra}\n'
+                config.write_text(data)
+                self.assertNotEqual(enable('--verified-sync', check=False).returncode, 0)
+                self.assertEqual(config.read_text(), data)
+        config.write_text(f'solutions = {[solution]!r}\n')
+        enable('--verified-sync')
+        first = config.read_bytes()
+        enable('--verified-sync')
+        self.assertEqual(config.read_bytes(), first)
 
     def test_stale_product_pin_fails_offline_before_profile_selection(self):
         with patch.object(cipd, 'PINS', self.pins):

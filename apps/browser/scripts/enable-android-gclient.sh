@@ -9,6 +9,10 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   exit 2
 fi
 
+case "$#:${1:-}" in
+  0:|1:--verified-sync) ;;
+  *) echo "Usage: enable-android-gclient.sh [--verified-sync]" >&2; exit 2 ;;
+esac
 lock_chromium_cipd_site
 if [[ ! -f "$CHROMIUM_ROOT/.gclient" || -L "$CHROMIUM_ROOT/.gclient" ]]; then
   echo "没有 $CHROMIUM_ROOT/.gclient — 先 fetch。"
@@ -16,7 +20,7 @@ if [[ ! -f "$CHROMIUM_ROOT/.gclient" || -L "$CHROMIUM_ROOT/.gclient" ]]; then
 fi
 
 # Configure the src solution without evaluating Python from a runner checkout.
-python3 -ISB - "$CHROMIUM_ROOT/.gclient" <<'PY'
+python3 -ISB - "$CHROMIUM_ROOT/.gclient" "${1:-}" <<'PY'
 import ast
 import io
 from pathlib import Path
@@ -52,6 +56,31 @@ def config_literal(node):
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
         return config_literal(node.left) % config_literal(node.right)
     sys.exit("Expected a literal .gclient expression")
+
+# gclient executes the entire file. For a sync, admit only data assignments for
+# the dedicated Android solution. Plain migration still preserves other sites.
+if sys.argv[2] == "--verified-sync":
+    values = {}
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)):
+            sys.exit("Verified sync requires data assignments in .gclient")
+        name = stmt.targets[0].id
+        if name in values or name not in {"solutions", "target_os", "target_os_only", "target_cpu", "target_cpu_only"}:
+            sys.exit(f"Unexpected .gclient assignment for verified sync: {name}")
+        values[name] = config_literal(stmt.value)
+    configured = values.get("solutions")
+    if not isinstance(configured, (list, tuple)) or len(configured) != 1 or not isinstance(configured[0], dict):
+        sys.exit("Verified sync requires a single Chromium solution")
+    sol = configured[0]
+    if (sol.get("name") != "src" or sol.get("url") not in ("https://chromium.googlesource.com/chromium/src",
+                                                           "https://chromium.googlesource.com/chromium/src.git")
+            or sol.get("managed", True) is not True or sol.get("deps_file", "DEPS") != "DEPS"
+            or set(sol) - {"name", "url", "managed", "custom_deps", "custom_vars", "custom_hooks", "deps_file"}
+            or sol.get("custom_hooks") or sol.get("custom_vars")):
+        sys.exit("Verified sync requires the pinned Chromium solution without hooks or variable overrides")
+    overrides = sol.get("custom_deps", {})
+    if not isinstance(overrides, dict) or any(value is not None for value in overrides.values()):
+        sys.exit("Verified sync cannot substitute dependency sources")
 
 def string_literal(node):
     value = config_literal(node)

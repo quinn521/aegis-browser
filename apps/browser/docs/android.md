@@ -83,6 +83,9 @@ site path on the build volume. Run the preparation and the applicable site steps
 Use a dedicated product checkout owned by the build account and keep it exclusive for this job.
 The recipe reads the selected commit directly and runs its scripts from a new private tree.
 The available profiles are `apk`, `internal` (including instrumentation) and `aab` (including bundletool).
+On an ARM64 host, the depot_tools CIPD wrapper may select the native client. For the QEMU job,
+set `CUSTOM_CIPD_CLIENT` to the provisioned Linux x64 client whose SHA-256 matches the
+`linux-amd64` entry in the selected depot_tools `cipd_client_version.digests`.
 
 ```bash
 set -euo pipefail
@@ -98,9 +101,11 @@ export GIT_NO_REPLACE_OBJECTS=1
 export CHROMIUM_ROOT="${CHROMIUM_ROOT:?set the absolute path for the Android gclient site}"
 [[ "$CHROMIUM_ROOT" = /* ]]
 [[ "$(uname -s)" = Linux ]]
-export DEPOT_TOOLS_DIR="${DEPOT_TOOLS_DIR:-$(dirname "$(command -v gclient)")}"
-[[ "$(vpython3 "$DEPOT_TOOLS_DIR/detect_host_arch.py")" = x64 ]]
-cipd version | grep -Fx 'CIPD package name: infra/tools/cipd/linux-amd64'
+DEPOT_TOOLS_DIR=$(cd -- "${DEPOT_TOOLS_DIR:-$(dirname "$(command -v gclient)")}" && pwd -P)
+export DEPOT_TOOLS_DIR PATH="$DEPOT_TOOLS_DIR:$PATH"
+[[ -x "$DEPOT_TOOLS_DIR/gclient" && -x "$DEPOT_TOOLS_DIR/cipd" ]]
+[[ "$("$DEPOT_TOOLS_DIR/vpython3" "$DEPOT_TOOLS_DIR/detect_host_arch.py")" = x64 ]]
+"$DEPOT_TOOLS_DIR/cipd" version | grep -Fx 'CIPD package name: infra/tools/cipd/linux-amd64'
 cd "$(git rev-parse --show-toplevel)"
 product_head=$(git --no-replace-objects rev-parse --verify 'HEAD^{commit}')
 # Check the bootstrap helper before loading it in an isolated Python interpreter.
@@ -175,11 +180,13 @@ print(site)' "$CHROMIUM_ROOT")
 For **either site**, run configuration, migration, sync and replay in one Bash subshell.
 Sourcing the configuration helper keeps its exclusive site lock on descriptor 8.
 For each existing Chromium or V8 checkout, fetch a missing revision by its exact hash at depth one.
-Use detached checkouts to preserve local branch refs.
+Use detached checkouts to preserve local branch refs. Verified sync accepts data-only
+configuration for one official Chromium solution. Supply a dedicated site if an existing
+site needs custom code, dependency sources, hooks or variable overrides.
 
 ```bash
 (
-  source apps/browser/scripts/enable-android-gclient.sh
+  source apps/browser/scripts/enable-android-gclient.sh --verified-sync
   fetch_missing_pin() {
     if ! GIT_NO_LAZY_FETCH=1 git -C "$1" cat-file -e "$2^{commit}" 2>/dev/null; then
       git -C "$1" fetch --depth=1 --no-tags --no-recurse-submodules "$3" "$2"
@@ -201,8 +208,13 @@ Use detached checkouts to preserve local branch refs.
         git -C "$src" hash-object --stdin)
       [[ "$actual" = "$legacy" ]]
     fi
-    for repository in "$src" "$src/v8"; do
-      [[ -e "$repository" || -L "$repository" ]] || continue
+    repositories=("$src")
+    if [[ -e "$src/v8" || -L "$src/v8" ]]; then
+      [[ -d "$src/v8" && ! -L "$src/v8" ]]
+      entries=$(find "$src/v8" -mindepth 1 -maxdepth 1 -printf x -quit)
+      if [[ -n "$entries" ]]; then repositories+=("$src/v8"); fi
+    fi
+    for repository in "${repositories[@]}"; do
       [[ -d "$repository" && ! -L "$repository" && "$(git -C "$repository" rev-parse --show-toplevel)" = "$repository" ]]
       if git -C "$repository" symbolic-ref -q HEAD; then
         echo "Use a detached checkout for Android sync: $repository" >&2
@@ -213,8 +225,7 @@ Use detached checkouts to preserve local branch refs.
     done
     git -C "$src" update-index --no-skip-worktree -- DEPS
     # Refuse any remaining flags that hide tracked changes before sync.
-    for repository in "$src" "$src/v8"; do
-      [[ -e "$repository" || -L "$repository" ]] || continue
+    for repository in "${repositories[@]}"; do
       git -C "$repository" -c core.quotePath=true ls-files -v |
         LC_ALL=C awk '$1 != "H" { print "Unexpected Git index entry: " $0 > "/dev/stderr"; bad=1 } END { exit bad }'
     done
@@ -222,21 +233,21 @@ Use detached checkouts to preserve local branch refs.
       git -C "$src" restore --source="$current_head" --worktree -- DEPS
       [[ "$(git -C "$src" hash-object --no-filters DEPS)" = "$expected" ]]
     fi
-    for repository in "$src" "$src/v8"; do
-      [[ -d "$repository" ]] || continue
+    for repository in "${repositories[@]}"; do
       dirty=$(git -C "$repository" status --porcelain --ignore-submodules=all)
       [[ -z "$dirty" ]]
     done
     fetch_missing_pin "$src" "$android_pin" https://chromium.googlesource.com/chromium/src.git
-    if [[ -d "$src/v8" ]]; then
+    if (( ${#repositories[@]} == 2 )); then
       v8_pin=$(git -C "$src" rev-parse "$android_pin:v8")
       fetch_missing_pin "$src/v8" "$v8_pin" https://chromium.googlesource.com/v8/v8.git
     fi
   fi
   (
     cd "$CHROMIUM_ROOT"
-    gclient sync --gclientfile=.gclient --nohooks --noprehooks --no-history --revision "src@$android_pin"
+    "$DEPOT_TOOLS_DIR/gclient" sync --gclientfile=.gclient --nohooks --noprehooks --no-history --revision "src@$android_pin"
     [[ "$(git -C src rev-parse HEAD)" = "$android_pin" ]]
+    [[ -d src/v8 && ! -L src/v8 && "$(git -C src/v8 rev-parse --show-toplevel)" = "$CHROMIUM_ROOT/src/v8" ]]
     [[ "$(git -C src/v8 rev-parse HEAD)" = "$(git -C src rev-parse "$android_pin:v8")" ]]
     for repository in src src/v8; do
       if git -C "$repository" symbolic-ref -q HEAD; then
