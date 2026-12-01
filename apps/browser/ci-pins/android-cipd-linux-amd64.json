@@ -134,6 +134,13 @@
         "version": "rRFJv-wIHBcmJDI0MSLZWuPeFNdlHF1i5nIwEn_cUXoC"
       }
     ],
+    "src/third_party/arcore-android-sdk-client/cipd": [
+      {
+        "package": "chromium/third_party/arcore-android-sdk-client",
+        "instance_id": "gHDxvBRNpM868XTWU9SdfMqtVYTFSvK2tLRAKq4V37wC",
+        "version": "gHDxvBRNpM868XTWU9SdfMqtVYTFSvK2tLRAKq4V37wC"
+      }
+    ],
     "src/third_party/cpython3/host": [
       {
         "package": "infra/3pp/tools/cpython3/linux-amd64",

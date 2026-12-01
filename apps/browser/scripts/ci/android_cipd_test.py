@@ -49,7 +49,7 @@ class AndroidCipdTests(unittest.TestCase):
         self.pins.write_text(json.dumps({'chromiumCommit': self.commit_id, 'depsBlob': self.git('rev-parse', 'HEAD:DEPS'),
                                         'packages': {self.subdir: self.packages}}))
 
-    def make_archive(self, package, payload, mode, *, version_file=None):
+    def make_archive(self, package, payload, mode, *, version_file=None, link=None):
         archive = self.site / 'reference.cipd'
         manifest = {'package_name': package}
         if version_file:
@@ -58,6 +58,10 @@ class AndroidCipdTests(unittest.TestCase):
             item = zipfile.ZipInfo(payload.name)
             item.external_attr = (stat.S_IFREG | mode) << 16
             z.writestr(item, payload.read_bytes())
+            if link is not None:
+                item = zipfile.ZipInfo('alias')
+                item.external_attr = (stat.S_IFLNK | 0o777) << 16
+                z.writestr(item, link)
             z.writestr('.cipdpkg/manifest.json', json.dumps(manifest))
         instance = base64.urlsafe_b64encode(hashlib.sha256(archive.read_bytes()).digest() + b'\x02').decode()
         archive.rename(self.site / (instance + '.cipd'))
@@ -136,28 +140,42 @@ class AndroidCipdTests(unittest.TestCase):
         self.pin = self.make_archive('example/exec', self.payload, 0o500)
         archive = self.site / (self.pin['instance_id'] + '.cipd')
         self.payload.chmod(0o555)
-        cipd.verify_archive(archive, self.directory, self.site, self.pin)
-        self.payload.chmod(0o500)
-        with self.assertRaisesRegex(ValueError, 'mode differs'):
-            cipd.verify_archive(archive, self.directory, self.site, self.pin)
+        cipd.verify_archive(archive, self.directory, self.pin)
+        for mode in (0o500, 0o4555, 0o2555):
+            with self.subTest(mode=oct(mode)):
+                self.payload.chmod(mode)
+                with self.assertRaisesRegex(ValueError, 'mode differs'):
+                    cipd.verify_archive(archive, self.directory, self.pin)
 
     def test_reference_archive_must_have_the_pinned_content_address(self):
         with self.archive.open('ab') as archive:
             archive.write(b'changed')
         with self.assertRaisesRegex(ValueError, 'Archive differs'):
-            cipd.verify_archive(self.archive, self.directory, self.site, self.pin)
+            cipd.verify_archive(self.archive, self.directory, self.pin)
 
     @unittest.skipIf(os.name == 'nt', 'POSIX CIPD deployment modes')
-    def test_reference_file_can_link_into_the_cipd_store_only(self):
+    def test_copy_mode_rejects_regular_files_redirected_into_store(self):
         stored = self.site / '.cipd/pkgs/0/tool.jar'
         stored.parent.mkdir(parents=True)
         self.payload.rename(stored)
         self.payload.symlink_to(stored)
-        self.assertEqual(cipd.verify_archive(self.archive, self.directory, self.site, self.pin), {'bundletool.jar'})
-        self.payload.unlink()
-        self.payload.symlink_to(stored.rename(self.site / 'different.jar'))
-        with self.assertRaisesRegex(ValueError, 'redirected'):
-            cipd.verify_archive(self.archive, self.directory, self.site, self.pin)
+        with self.assertRaisesRegex(ValueError, 'file type'):
+            cipd.verify_archive(self.archive, self.directory, self.pin)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX CIPD deployment modes')
+    def test_archived_symlink_is_bound_to_its_verified_target(self):
+        link = self.directory / 'alias'
+        for target in (self.payload.name, '../external'):
+            with self.subTest(target=target):
+                pin = self.make_archive('example/link', self.payload, 0o444, link=target)
+                archive = self.site / (pin['instance_id'] + '.cipd')
+                link.symlink_to(target)
+                if target == self.payload.name:
+                    self.assertIn('alias', cipd.verify_archive(archive, self.directory, pin))
+                else:
+                    with self.assertRaisesRegex(ValueError, 'outside'):
+                        cipd.verify_archive(archive, self.directory, pin)
+                link.unlink()
 
     def test_profiles_select_runtime_and_packaging_tools(self):
         pins = json.loads(cipd.PINS.read_text())
@@ -166,6 +184,7 @@ class AndroidCipdTests(unittest.TestCase):
             self.assertIn('src/third_party/android_build_tools/aapt2/cipd', packages)
             self.assertIn('src/third_party/android_toolchain/ndk', packages)
             self.assertIn('src/third_party/kotlinc/current', packages)
+            self.assertIn('src/third_party/arcore-android-sdk-client/cipd', packages)
             self.assertIn('src/third_party/gperf/cipd', packages)
             self.assertIn('src/third_party/typescript/linux-amd64/src', packages)
             self.assertEqual(cipd.TEST_TOOLS in packages, profile == 'internal')

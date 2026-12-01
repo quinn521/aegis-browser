@@ -31,17 +31,6 @@ def relative_path(name):
     return path
 
 
-def installed_file(path, site):
-    if path.parent.resolve(strict=True) != path.parent:
-        raise ValueError(f'Installed package parent is redirected: {path}')
-    if path.is_symlink():
-        resolved = path.resolve(strict=True)
-        if not resolved.is_relative_to(site / '.cipd' / 'pkgs'):
-            raise ValueError(f'Installed package file is redirected: {path}')
-        return resolved
-    return path
-
-
 def verify_directory(directory, expected):
     """Check the union of all packages deployed into this directory."""
     pending = [directory]
@@ -53,7 +42,7 @@ def verify_directory(directory, expected):
                 raise ValueError(f'Unexpected installed package file: {path}')
 
 
-def verify_archive(archive, directory, site, pin):
+def verify_archive(archive, directory, pin):
     """Authenticate the reference before opening any installed file it names."""
     package = pin['package']
     with archive.open('rb') as reference:
@@ -79,13 +68,14 @@ def verify_archive(archive, directory, site, pin):
                 if stat.S_ISLNK(mode):
                     if not stat.S_ISLNK(actual.st_mode) or os.fsencode(os.readlink(path)) != contents.read(item):
                         raise ValueError(f'Installed package symlink differs: {path}')
+                    if not path.resolve().is_relative_to(directory):
+                        raise ValueError(f'Package symlink points outside its verified directory: {path}')
                     continue
                 if not stat.S_ISREG(mode):
                     raise ValueError(f'Unsupported archive member: {relative}')
-                path = installed_file(path, site)
-                actual = path.stat()
                 execute = 0o111 if mode & stat.S_IXUSR else 0
-                if (not stat.S_ISREG(actual.st_mode) or actual.st_size != item.file_size or
+                if (not stat.S_ISREG(actual.st_mode) or actual.st_mode & (stat.S_ISUID | stat.S_ISGID) or
+                        actual.st_size != item.file_size or
                         actual.st_mode & 0o111 != execute or (execute and not os.access(path, os.X_OK))):
                     raise ValueError(f'Installed package file type, size or mode differs: {path}')
                 with contents.open(item) as expected, path.open('rb') as installed:
@@ -95,8 +85,9 @@ def verify_archive(archive, directory, site, pin):
                 raise ValueError(f'No payload in pinned package: {package}')
             if 'version_file' in manifest:
                 relative = relative_path(manifest['version_file'])
-                path = installed_file(directory / relative, site)
-                if (not stat.S_ISREG(path.stat().st_mode) or relative.as_posix() in checked or
+                path = directory / relative
+                if (path.parent.resolve(strict=True) != path.parent or not stat.S_ISREG(path.lstat().st_mode) or
+                        relative.as_posix() in checked or
                         json.loads(path.read_bytes()) != {'package_name': package, 'instance_id': identity}):
                     raise ValueError(f'Installed package version file differs: {path}')
                 checked.add(relative.as_posix())
@@ -162,7 +153,7 @@ def verify(source, profile, chromium_commit, *, archives=None):
                     run_tool([cipd, 'pkg-fetch', pin['package'], '-version', identity, '-out', str(archive)])
                 else:
                     archive = archives / (identity + '.cipd')
-                files = verify_archive(archive, directory, site, pin)
+                files = verify_archive(archive, directory, pin)
                 expected_files.update(files)
                 receipt.append({'directory': subdir, 'package': pin['package'], 'instance': identity, 'files': len(files)})
                 if archives is None:

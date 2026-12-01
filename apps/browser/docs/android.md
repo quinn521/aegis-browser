@@ -95,9 +95,11 @@ python3 apps/browser/scripts/ci/android_cipd.py \
 
 Use the Chromium commit from the product's Android pin even if patches have been applied.
 On native x64 and ARM64/QEMU builders, use a checkout synced by Linux x64 gclient with the pinned DEPS bytes.
-The older native ARM64 sync rewrites the gperf selector in DEPS. After upgrading the runner, resync once
-with x64 gclient before verifying its installation. The verifier checks both the active DEPS file
-and the checked-out history. Keep the depot_tools CIPD client on PATH.
+The older native ARM64 sync rewrites the gperf selector in DEPS and sets Git's skip-worktree flag.
+For an existing runner, preserve local changes and compare DEPS directly to the pinned file. If the sole
+change is that legacy substitution, clear the skip-worktree flag and restore the pinned DEPS before
+running the upgraded x64 sync once. A fresh x64-synced checkout also satisfies this prerequisite.
+Use gclient's copy-mode installation and keep the depot_tools CIPD client on PATH.
 For online verification, put `CIPD_CACHE_DIR` and `TMPDIR` on a volume with space for the packages.
 The verifier opens one reference archive at a time. For offline verification, pass `--archives DIR`
 with the same archives named `<instance-id>.cipd`.
