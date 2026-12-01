@@ -34,7 +34,7 @@ lock_chromium_cipd_site() {
     exit 1
   fi
   exec 8<> "$site_lock"
-  python3 -B - "$site_lock" <<'PYTHON'
+  python3 -ISB - "$site_lock" <<'PYTHON'
 import fcntl
 import os
 import stat

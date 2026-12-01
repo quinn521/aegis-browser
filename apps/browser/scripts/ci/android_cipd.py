@@ -22,12 +22,18 @@ BUNDLETOOLS = 'src/third_party/android_build_tools/bundletool/cipd'
 INSTRUMENTATION_TOOLS = {'src/third_party/hamcrest/cipd', 'src/third_party/aosp_dalvik/cipd'}
 
 
-def stream_digest(stream, destination=None):
+def stream_digest(stream, destination=None, *, size=None):
     digest = hashlib.sha256()
+    total = 0
     for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+        total += len(chunk)
+        if size is not None and total > size:
+            raise ValueError('Package input grew beyond its verified size')
         digest.update(chunk)
         if destination is not None:
             destination.write(chunk)
+    if size is not None and total != size:
+        raise ValueError('Package input ended before its verified size')
     return digest.digest()
 
 
@@ -104,6 +110,21 @@ def installed_regular_file(path, expected, error):
             yield stream
     finally:
         os.close(fd)
+
+
+def stage_offline_archive(reference, destination, identity):
+    metadata = reference.lstat()
+    with installed_regular_file(reference, metadata, 'Invalid offline CIPD archive') as stream:
+        # Authenticate before consuming job storage. Keep the same descriptor and
+        # bound the copy to the observed length even if the store changes.
+        expected = base64.urlsafe_b64decode(identity)[:-1]
+        if stream_digest(stream, size=metadata.st_size) != expected:
+            raise ValueError(f'Archive differs from pinned instance: {reference}')
+        stream.seek(0)
+        with destination.open('xb') as output:
+            if stream_digest(stream, output, size=metadata.st_size) != expected:
+                raise ValueError(f'Offline archive changed during copy: {reference}')
+        # verify_archive authenticates this completed private copy before extraction.
 
 
 def verify_archive(archive, directory, pin, output=None):
@@ -458,7 +479,7 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
                 if archives is None:
                     run_tool([cipd, 'pkg-fetch', pin['package'], '-version', pin['version'], '-out', str(archive)])
                 else:
-                    shutil.copyfile(archives / (identity + '.cipd'), archive)
+                    stage_offline_archive(archives / (identity + '.cipd'), archive, identity)
                 files = verify_archive(archive, directory, pin, staging / subdir)
                 expected_files.update(files)
                 receipt.append({'directory': subdir, 'package': pin['package'], 'instance': identity, 'files': len(files)})

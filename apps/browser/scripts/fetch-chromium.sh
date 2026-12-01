@@ -154,7 +154,7 @@ run_fetch() {
 
   # Chromium 151 的 gperf CIPD 没有 linux-arm64；ARM 主机改拉 linux-amd64，靠 qemu-user 跑。
   if [[ "$(uname -m)" == "aarch64" && -f "$CHROMIUM_ROOT/src/DEPS" ]]; then
-    python3 - "$CHROMIUM_ROOT/src/DEPS" <<'PY'
+    python3 -ISB - "$CHROMIUM_ROOT/src/DEPS" <<'PY'
 from pathlib import Path
 import sys
 p = Path(sys.argv[1])

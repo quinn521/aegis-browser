@@ -134,16 +134,17 @@ site.mkdir(mode=0o700)
 print(site)' "$CHROMIUM_ROOT")
 printf '%s\n' "$android_pin" >"$job/android-pin"
 patch_dir="$PWD/apps/browser/patches-android"
+cat >"$CHROMIUM_ROOT/.gclient" <<'GCLIENT'
+solutions = [{"name": "src", "url": "https://chromium.googlesource.com/chromium/src.git",
+              "managed": True, "custom_deps": {}, "custom_vars": {}}]
+target_os = ["android"]
+GCLIENT
+bash apps/browser/scripts/enable-android-gclient.sh
 (
   exec 8<> "$CHROMIUM_ROOT/.aegis-cipd.lock"
   flock --exclusive 8
   (
     cd "$CHROMIUM_ROOT"
-    cat >.gclient <<'GCLIENT'
-solutions = [{"name": "src", "url": "https://chromium.googlesource.com/chromium/src.git",
-              "managed": True, "custom_deps": {}, "custom_vars": {}}]
-target_os = ["android"]
-GCLIENT
     gclient sync --gclientfile=.gclient --no-history --revision "src@$android_pin"
     [[ "$(git -C src rev-parse HEAD)" = "$android_pin" ]]
     [[ "$(git -C src hash-object --no-filters DEPS)" = "$(git -C src rev-parse "$android_pin:DEPS")" ]]

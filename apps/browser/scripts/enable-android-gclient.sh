@@ -16,7 +16,7 @@ if [[ ! -f "$CHROMIUM_ROOT/.gclient" || -L "$CHROMIUM_ROOT/.gclient" ]]; then
 fi
 
 # Configure the src solution without evaluating Python from a runner checkout.
-python3 -B - "$CHROMIUM_ROOT/.gclient" <<'PY'
+python3 -ISB - "$CHROMIUM_ROOT/.gclient" <<'PY'
 import ast
 import io
 from pathlib import Path

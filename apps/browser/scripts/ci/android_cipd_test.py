@@ -223,6 +223,16 @@ class AndroidCipdTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, change):
                     self.verify(expected_head=self.git('rev-parse', 'HEAD'))
 
+    def test_offline_staging_rejects_invalid_reference_before_creating_the_copy(self):
+        destination = self.job / 'reference.cipd'
+        with self.assertRaisesRegex(ValueError, 'Invalid offline CIPD archive'):
+            cipd.stage_offline_archive(self.site, destination, self.pin['instance_id'])
+        self.assertFalse(destination.exists())
+        self.archive.write_bytes(b'incorrect archive')
+        with self.assertRaisesRegex(ValueError, 'Archive differs'):
+            cipd.stage_offline_archive(self.archive, destination, self.pin['instance_id'])
+        self.assertFalse(destination.exists())
+
     def test_offline_reference_is_private_before_hash_and_zip_read(self):
         verify_archive = cipd.verify_archive
 
