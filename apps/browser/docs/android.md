@@ -153,8 +153,9 @@ target_os = ["android"]
 GCLIENT
 ```
 
-For an **existing site**, keep the runner's configuration and restore the pinned DEPS under its
-exclusive lock. This accepts the pinned bytes or the single known gperf substitution.
+For an **existing site**, keep the runner's configuration and check DEPS against the site's current commit under its
+exclusive lock. Restore the single known gperf substitution before moving to the requested pin.
+The sync fetches the requested commit and verifies its DEPS even when the old checkout is shallow.
 
 ```bash
 CHROMIUM_ROOT=$(python3 -ISB -c 'from pathlib import Path
@@ -171,14 +172,15 @@ print(site)' "$CHROMIUM_ROOT")
   lock_chromium_cipd_site
   src="$CHROMIUM_ROOT/src"
   [[ -d "$src" && ! -L "$src" && "$(git -C "$src" rev-parse --show-toplevel)" = "$src" ]]
-  expected=$(git -C "$src" rev-parse "$android_pin:DEPS")
-  [[ "$(git -C "$src" rev-parse HEAD:DEPS)" = "$expected" ]]
+  current_head=$(git -C "$src" rev-parse --verify HEAD)
+  expected=$(git -C "$src" rev-parse "$current_head:DEPS")
   [[ "$(git -C "$src" rev-parse :DEPS)" = "$expected" ]]
   [[ -f "$src/DEPS" && ! -L "$src/DEPS" ]]
   actual=$(git -C "$src" hash-object --no-filters DEPS)
   if [[ "$actual" != "$expected" ]]; then
     legacy=$(git -C "$src" cat-file blob "$expected" |
-      sed 's@infra/3pp/tools/gperf/${{platform}}@infra/3pp/tools/gperf/linux-amd64@g' |
+      python3 -ISB -c 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read().replace(
+        b"infra/3pp/tools/gperf/${{platform}}", b"infra/3pp/tools/gperf/linux-amd64", 1))' |
       git -C "$src" hash-object --stdin)
     [[ "$actual" = "$legacy" ]]
   fi
@@ -191,7 +193,7 @@ print(site)' "$CHROMIUM_ROOT")
       LC_ALL=C awk '$1 != "H" { print "Unexpected Git index entry: " $0 > "/dev/stderr"; bad=1 } END { exit bad }'
   done
   if [[ "$actual" != "$expected" ]]; then
-    git -C "$src" restore --source="$android_pin" --worktree -- DEPS
+    git -C "$src" restore --source="$current_head" --worktree -- DEPS
     [[ "$(git -C "$src" hash-object --no-filters DEPS)" = "$expected" ]]
   fi
 )
