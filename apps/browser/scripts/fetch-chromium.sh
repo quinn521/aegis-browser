@@ -298,10 +298,10 @@ fi
 cd "$CHROMIUM_ROOT"
 echo "gclient sync to src@$COMMIT (deps still come from googlesource; proxy helps)..."
 
-run_owned_sync_worker() {
+run_native_sync_worker() {
   starting=1
   if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
-  python3 "$ROOT_DIR/scripts/build_processes.py" "${sync_runner[@]}" "$@" <&0 &
+  python3 "$ROOT_DIR/scripts/build_processes.py" "$@" <&0 &
   sync_worker=$!
   starting=0
   if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
@@ -309,6 +309,17 @@ run_owned_sync_worker() {
   wait "$sync_worker" || rc=$?
   sync_worker=""
   return "$rc"
+}
+
+run_owned_sync_worker() {
+  run_native_sync_worker "${sync_runner[@]}" "$@"
+}
+
+run_sync_wheel_preparation() {
+  # Keep pip and its wrapper owned by the sync operation. The persistent
+  # wheel proxy starts separately in the caller after preparation completes.
+  AEGIS_FIX_VPYTHON_SOURCE_ONLY=1 run_native_sync_worker "$BASH" -c \
+    'source "$1"; prepare_wheels' _ "$ROOT_DIR/scripts/fix-vpython-network.sh"
 }
 
 retry_gclient_operation() {

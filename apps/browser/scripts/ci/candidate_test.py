@@ -11,6 +11,8 @@ import sys
 import tempfile
 import unittest
 import runpy
+import signal
+import time
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('candidate', Path(__file__).with_name('candidate.py'))
@@ -24,6 +26,52 @@ class CandidateTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop("CHROMIUM_ROOT", None)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux candidate subprocess supervisor')
+    def test_candidate_interrupt_waits_for_the_command_before_unlock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'worker.py').write_text("""
+import signal, time
+from pathlib import Path
+def stop(*args):
+    Path('stopping').touch()
+    while not Path('release').exists():
+        time.sleep(0.01)
+    raise SystemExit(143)
+signal.signal(signal.SIGTERM, stop)
+Path('started').touch()
+while not Path('release').exists():
+    time.sleep(0.01)
+""")
+            driver = """
+import candidate, sys
+from pathlib import Path
+root = Path.cwd()
+lock = root / '.aegis-ci-lock'
+lock.mkdir()
+try:
+    candidate.run([sys.executable, 'worker.py'], root, root / 'log', root, 0)
+finally:
+    lock.rmdir()
+"""
+            env = dict(os.environ, PYTHONPATH=str(Path(__file__).parent.resolve()))
+            with subprocess.Popen([sys.executable, '-c', driver], cwd=root, env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as launcher:
+                try:
+                    for name in ('started', 'stopping'):
+                        deadline = time.monotonic() + 10
+                        while not (root / name).exists() and time.monotonic() < deadline and launcher.poll() is None:
+                            time.sleep(0.02)
+                        self.assertTrue((root / name).is_file(), name)
+                        self.assertTrue((root / '.aegis-ci-lock').is_dir())
+                        if name == 'started':
+                            launcher.send_signal(signal.SIGINT)
+                finally:
+                    (root / 'release').touch()
+                    launcher.communicate(timeout=20)
+                self.assertNotEqual(launcher.returncode, 0)
+                self.assertFalse((root / '.aegis-ci-lock').exists())
 
     def test_profile_stdout_is_separate_from_runner_diagnostics(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -87,6 +87,18 @@ expect_failure "打包将共享源码锁当成发布目录" "DIST_DIR must not o
     bash "$SCRIPT_DIR/package-android.sh"
 [[ ! -e "$PACKAGE_ROOT/.aegis-ci-lock" ]] || fail "非法 dist 创建了源码锁"
 
+# Exercise the same directory through two mounts when the test namespace permits it.
+if command -v unshare >/dev/null && unshare --mount --propagation private true 2>/dev/null; then
+  alias_root="$TEST_ROOT/bound-producer"
+  mkdir "$alias_root"
+  expect_failure "发布目录通过绑定挂载占用了源码锁" "DIST_DIR must not overlap an Android build or package lock" \
+    unshare --mount --propagation private bash -c '
+      mount --bind "$1" "$2" || exit 1
+      CHROMIUM_ROOT="$1" DIST_DIR="$2/.aegis-ci-lock" bash "$3/package-android.sh"
+    ' _ "$PACKAGE_ROOT" "$alias_root" "$SCRIPT_DIR"
+  [[ ! -e "$PACKAGE_ROOT/.aegis-ci-lock" ]] || fail "绑定挂载负例遗留了锁"
+fi
+
 # 预置目标符号链接必须在 node 校验和复制之前被拒绝。
 LINK_CASE="$TEST_ROOT/link-case"
 LINK_DIST="$LINK_CASE/dist"
@@ -915,6 +927,10 @@ EOF
   cat > "$script_root/scripts/fix-vpython-network.sh" <<'EOF'
 # Both the read-only host probe and the mutating sync use this setup.
 # The gclient fixture below checks marker invalidation at the actual sync.
+if [[ -n "${TEST_WHEEL_CANCEL:-}" ]]; then
+  prepare_wheels() { exec "$TEST_SYNC_REAL_PYTHON" "$TEST_WHEEL_CANCEL/worker.py"; }
+  if [[ "${AEGIS_FIX_VPYTHON_SOURCE_ONLY:-0}" != 1 ]]; then run_sync_wheel_preparation; fi
+fi
 test -d "$CHROMIUM_ROOT/.aegis-ci-lock"
 if [[ -n "${TEST_COLD_PROBE:-}" && -e "$TEST_COLD_PROBE/cached" ]]; then
   touch "$TEST_COLD_PROBE/repaired"
@@ -1168,27 +1184,51 @@ EOF
   [[ ! -e "$marker" ]] || fail "被拒绝的同步重新发布了架构"
   git -C "$src" restore -- DEPS
 
-  local cancel="$script_root/cancel"
-  mkdir "$cancel"
-  CHROMIUM_ROOT="$sync_checkout" TEST_SYNC_CANCEL="$cancel" \
-    bash "$script_root/scripts/fetch-chromium.sh" --android-sync > "$cancel/log" 2>&1 &
-  local sync_pid=$! attempt rc=0
-  trap 'touch "$cancel/release"; wait "$sync_pid" 2>/dev/null || true' EXIT
-  for ((attempt = 0; attempt < 200; attempt++)); do
-    [[ -e "$cancel/started" ]] && break
-    sleep 0.05
+  local stage cancel sync_pid attempt rc
+  for stage in gclient wheel; do
+    cancel="$script_root/cancel-$stage"
+    mkdir "$cancel"
+    if [[ "$stage" == wheel ]]; then
+      cat > "$cancel/worker.py" <<'PYTHON'
+import os, signal, time
+from pathlib import Path
+
+root = Path(os.environ['TEST_WHEEL_CANCEL'])
+def stop(*args):
+    (root / 'signaled').touch()
+    while not (root / 'release').exists():
+        time.sleep(0.02)
+    raise SystemExit(143)
+signal.signal(signal.SIGTERM, stop)
+(root / 'started').touch()
+while not (root / 'release').exists():
+    time.sleep(0.02)
+PYTHON
+      CHROMIUM_ROOT="$sync_checkout" TEST_WHEEL_CANCEL="$cancel" \
+        bash "$script_root/scripts/fetch-chromium.sh" --android-sync > "$cancel/log" 2>&1 &
+    else
+      CHROMIUM_ROOT="$sync_checkout" TEST_SYNC_CANCEL="$cancel" \
+        bash "$script_root/scripts/fetch-chromium.sh" --android-sync > "$cancel/log" 2>&1 &
+    fi
+    sync_pid=$!
+    rc=0
+    trap 'touch "$cancel/release"; wait "$sync_pid" 2>/dev/null || true' EXIT
+    for ((attempt = 0; attempt < 200; attempt++)); do
+      [[ -e "$cancel/started" ]] && break
+      sleep 0.05
+    done
+    [[ -e "$cancel/started" ]] || fail "取消同步测试等待 gclient 超时"
+    kill -TERM "$sync_pid"
+    for ((attempt = 0; attempt < 200; attempt++)); do
+      [[ -e "$cancel/signaled" ]] && break
+      sleep 0.05
+    done
+    [[ -e "$cancel/signaled" && -d "$lock" && ! -e "$marker" ]] || fail "取消时没有在持锁状态下停止 gclient"
+    touch "$cancel/release"
+    wait "$sync_pid" || rc=$?
+    trap - EXIT
+    [[ "$rc" == 143 && ! -e "$lock" && ! -e "$marker" ]] || fail "取消同步留下了锁或成功架构记录"
   done
-  [[ -e "$cancel/started" ]] || fail "取消同步测试等待 gclient 超时"
-  kill -TERM "$sync_pid"
-  for ((attempt = 0; attempt < 200; attempt++)); do
-    [[ -e "$cancel/signaled" ]] && break
-    sleep 0.05
-  done
-  [[ -e "$cancel/signaled" && -d "$lock" && ! -e "$marker" ]] || fail "取消时没有在持锁状态下停止 gclient"
-  touch "$cancel/release"
-  wait "$sync_pid" || rc=$?
-  trap - EXIT
-  [[ "$rc" == 143 && ! -e "$lock" && ! -e "$marker" ]] || fail "取消同步留下了锁或成功架构记录"
 
   local gperf="$src/third_party/gperf/cipd/bin/gperf"
   mkdir -p "$(dirname "$gperf")" "$lock"

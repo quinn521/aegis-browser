@@ -468,13 +468,20 @@ scan_cached_requirements() {
   fi
 }
 
+prepare_wheels() {
+  scan_cached_requirements
+  ensure_local_wheel 'crcmod==1.7'
+}
+
 main() {
   # Keep loopback off Clash / system proxy.
   export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1}"
 
-  scan_cached_requirements
-
-  ensure_local_wheel 'crcmod==1.7'
+  if declare -F run_sync_wheel_preparation >/dev/null && [[ "${android_checkout:-0}" == 1 ]]; then
+    run_sync_wheel_preparation
+  else
+    prepare_wheels
+  fi
   if [[ "${AEGIS_VPYTHON_WHEEL_ARCH:-}" == x86_64 && "${AEGIS_USE_PUBLIC_PYPI:-0}" != 1 ]]; then
     ensure_proxy || return 1
   elif [[ "${AEGIS_USE_PUBLIC_PYPI:-0}" != 1 ]]; then

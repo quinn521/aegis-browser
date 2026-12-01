@@ -15,6 +15,7 @@ import platform
 import plistlib
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -1144,6 +1145,39 @@ def windows_system_executable(name):
     return str(executable)
 
 
+@contextmanager
+def supervised_linux_command(argv, cwd, stdout, stderr):
+    """Drain the native supervisor before the caller can release the checkout lock."""
+    supervisor = BROWSER / 'scripts/build_processes.py'
+    process = None
+    interrupted = None
+
+    def cancel(signum, _frame):
+        nonlocal interrupted
+        if interrupted is None:
+            interrupted = signum
+            if process is not None:
+                process.terminate()
+
+    previous = {sig: signal.signal(sig, cancel) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    try:
+        process = subprocess.Popen([sys.executable, '-B', str(supervisor), *argv], cwd=cwd,
+                                   stdout=stdout, stderr=stderr, start_new_session=True, shell=False)
+        if interrupted is not None:
+            process.terminate()
+        yield process
+        if interrupted is not None:
+            raise InterruptedError(f'Candidate command interrupted by signal {interrupted}')
+    finally:
+        try:
+            if process is not None and process.poll() is None:
+                process.terminate()
+                process.wait()
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+
+
 def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, stdout_path=None):
     argv = command_argv(command, allow_path_lookup=allow_path_lookup)
     with ExitStack() as files:
@@ -1152,15 +1186,19 @@ def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, stdout_pa
         stdout = stream if stdout_path is None else files.enter_context(tempfile.TemporaryFile())
         stderr = subprocess.STDOUT if stdout_path is None else stream
         options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
-        process = subprocess.Popen(argv, cwd=cwd, stdout=stdout, stderr=stderr, shell=False, **options)
+        if sys.platform == 'linux':
+            process = files.enter_context(supervised_linux_command(argv, cwd, stdout, stderr))
+        else:
+            process = subprocess.Popen(argv, cwd=cwd, stdout=stdout, stderr=stderr, shell=False, **options)
         started = time.monotonic()
         while process.poll() is None:
             if shutil.disk_usage(source).free < minimum * 1024**3 or time.monotonic() - started > 23 * 3600:
                 if os.name == 'nt':
                     subprocess.run([windows_system_executable('taskkill.exe'), '/PID',
                                     str(process.pid), '/T', '/F'], check=False)
+                elif sys.platform == 'linux':
+                    process.terminate()
                 else:
-                    import signal
                     os.killpg(process.pid, signal.SIGTERM)
                     try:
                         process.wait(timeout=15)
