@@ -271,7 +271,7 @@ def verify_installation(source, site, profile, chromium_commit, pins, archives, 
             private_dir = staging / subdir
             for name in expected_files:
                 private = private_dir / name
-                if private.is_symlink() and not private.resolve(strict=True).is_relative_to(private_dir):
+                if private.is_symlink() and not private.resolve().is_relative_to(private_dir):
                     raise ValueError(f'Package symlink leaves its private copy: {private}')
             installed_files = {name for name, entry in snapshots[subdir].items() if not stat.S_ISDIR(entry[2])}
             if installed_files != expected_files:

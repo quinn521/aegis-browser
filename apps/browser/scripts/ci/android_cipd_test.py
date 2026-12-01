@@ -232,6 +232,17 @@ class AndroidCipdTests(unittest.TestCase):
         self.assertEqual(cipd.run_tool([str(private)]).strip(), 'verified')
         self.assertEqual(cipd.run_tool([str(self.payload)]).strip(), 'replaced')
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX symlinks')
+    def test_private_snapshot_keeps_pinned_dangling_ndk_links_local(self):
+        self.pin = self.make_archive('example/ndk', self.payload, 0o444, link='lib/optional')
+        (self.directory / 'alias').symlink_to('lib/optional')
+        self.packages = [self.pin]
+        self.registrations = {self.subdir: [{'pin': self.pin}]}
+        self.write_pins()
+        directory = Path(self.verify()['toolRoot']) / self.subdir
+        self.assertEqual(os.readlink(directory / 'alias'), 'lib/optional')
+        self.assertEqual((directory / 'alias').resolve(), directory / 'lib/optional')
+
     def test_failed_snapshot_leaves_no_partial_job_tools(self):
         self.replace_bytes(self.payload, b'other jar')
         with self.assertRaisesRegex(ValueError, 'bytes differ'):
