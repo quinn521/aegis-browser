@@ -102,6 +102,17 @@ class AndroidCipdTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'DEPS differs'):
             self.verify()
 
+    def test_chromium_base_must_be_in_the_patched_history(self):
+        (self.source / 'patched.txt').touch()
+        self.git('add', 'patched.txt')
+        self.commit()
+        self.verify()
+        self.git('checkout', '-q', '--orphan', 'unrelated')
+        self.commit()
+        self.assertEqual(self.git('rev-parse', 'HEAD:DEPS'), self.git('rev-parse', self.commit_id + ':DEPS'))
+        with self.assertRaisesRegex(ValueError, 'does not descend'):
+            self.verify()
+
     def test_shared_package_directory_and_generated_version(self):
         tool = self.directory / 'another.jar'
         tool.write_bytes(b'another')
@@ -142,7 +153,7 @@ class AndroidCipdTests(unittest.TestCase):
         stored.parent.mkdir(parents=True)
         self.payload.rename(stored)
         self.payload.symlink_to(stored)
-        self.assertEqual(cipd.verify_archive(self.archive, self.directory, self.site, self.pin), {Path('bundletool.jar')})
+        self.assertEqual(cipd.verify_archive(self.archive, self.directory, self.site, self.pin), {'bundletool.jar'})
         self.payload.unlink()
         self.payload.symlink_to(stored.rename(self.site / 'different.jar'))
         with self.assertRaisesRegex(ValueError, 'redirected'):
@@ -155,5 +166,7 @@ class AndroidCipdTests(unittest.TestCase):
             self.assertIn('src/third_party/android_build_tools/aapt2/cipd', packages)
             self.assertIn('src/third_party/android_toolchain/ndk', packages)
             self.assertIn('src/third_party/kotlinc/current', packages)
+            self.assertIn('src/third_party/gperf/cipd', packages)
+            self.assertIn('src/third_party/typescript/linux-amd64/src', packages)
             self.assertEqual(cipd.TEST_TOOLS in packages, profile == 'internal')
             self.assertEqual(cipd.BUNDLETOOLS in packages, profile == 'aab')

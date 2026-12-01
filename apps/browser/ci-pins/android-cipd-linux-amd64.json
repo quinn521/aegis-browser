@@ -141,6 +141,13 @@
         "version": "version:3@3.11.9.chromium.38"
       }
     ],
+    "src/third_party/gperf/cipd": [
+      {
+        "package": "infra/3pp/tools/gperf/linux-amd64",
+        "instance_id": "SdFRZXXOL0iqj1llLHRtlQIuMc9f2AeWE-Fv1B4BXOEC",
+        "version": "version:3@3.2.chromium.1"
+      }
+    ],
     "src/third_party/hamcrest/cipd": [
       {
         "package": "chromium/third_party/hamcrest",
@@ -181,6 +188,13 @@
         "package": "chromium/third_party/turbine",
         "instance_id": "cbhWS80l6vxMsButpJwV9RdtCh3F5ds7bcRvcwUUuiEC",
         "version": "cbhWS80l6vxMsButpJwV9RdtCh3F5ds7bcRvcwUUuiEC"
+      }
+    ],
+    "src/third_party/typescript/linux-amd64/src": [
+      {
+        "package": "chromium/third_party/typescript/linux-amd64",
+        "instance_id": "hIyBmNWGJz0M1vIcZtUlEMJ73s0DlU2azFoMlYlKCnEC",
+        "version": "version:2@7.0.2"
       }
     ]
   }

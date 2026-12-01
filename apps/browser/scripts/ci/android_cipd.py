@@ -49,7 +49,7 @@ def verify_directory(directory, expected):
         for path in pending.pop().iterdir():
             if stat.S_ISDIR(path.lstat().st_mode):
                 pending.append(path)
-            elif path.relative_to(directory) not in expected:
+            elif path.relative_to(directory).as_posix() not in expected:
                 raise ValueError(f'Unexpected installed package file: {path}')
 
 
@@ -71,9 +71,9 @@ def verify_archive(archive, directory, site, pin):
                     continue
                 relative = relative_path(item.filename)
                 path = directory / relative
-                if relative in checked or path.parent.resolve(strict=True) != path.parent:
+                if relative.as_posix() in checked or path.parent.resolve(strict=True) != path.parent:
                     raise ValueError(f'Duplicate or redirected package path: {path}')
-                checked.add(relative)
+                checked.add(relative.as_posix())
                 mode = item.external_attr >> 16
                 actual = path.lstat()
                 if stat.S_ISLNK(mode):
@@ -96,10 +96,10 @@ def verify_archive(archive, directory, site, pin):
             if 'version_file' in manifest:
                 relative = relative_path(manifest['version_file'])
                 path = installed_file(directory / relative, site)
-                if (not stat.S_ISREG(path.stat().st_mode) or relative in checked or
+                if (not stat.S_ISREG(path.stat().st_mode) or relative.as_posix() in checked or
                         json.loads(path.read_bytes()) != {'package_name': package, 'instance_id': identity}):
                     raise ValueError(f'Installed package version file differs: {path}')
-                checked.add(relative)
+                checked.add(relative.as_posix())
             return checked
 
 
@@ -126,6 +126,12 @@ def verify(source, profile, chromium_commit, *, archives=None):
         raise ValueError('Android package verification requires Git and the depot_tools CIPD client')
     deps = source / 'DEPS'
     git_command = [git, '--no-replace-objects', '-C', str(source)]
+    try:
+        run_tool(git_command + ['merge-base', '--is-ancestor', chromium_commit, 'HEAD'])
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 1:
+            raise
+        raise ValueError('Chromium checkout does not descend from the pinned commit') from error
     if not stat.S_ISREG(deps.lstat().st_mode):
         raise ValueError('Chromium DEPS must be a regular file')
     for command in (['rev-parse', f'{chromium_commit}:DEPS'], ['rev-parse', 'HEAD:DEPS'],
