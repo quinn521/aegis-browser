@@ -31,11 +31,26 @@ echo "src remote: $CHROMIUM_SRC_URL"
 mkdir -p "$CHROMIUM_ROOT"
 if [[ "$(uname -s)" == Linux ]]; then
   # Hold the gclient site for the entire sync, including bootstrap and retries.
-  exec 8< "$CHROMIUM_ROOT"
-  python3 -B -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' || {
-    echo "Another Chromium sync or CIPD verification holds $CHROMIUM_ROOT." >&2
+  site_lock="$CHROMIUM_ROOT/.aegis-cipd.lock"
+  if [[ -L "$site_lock" || ( -e "$site_lock" && ! -f "$site_lock" ) ]]; then
+    echo "Invalid Chromium site lock: $site_lock" >&2
     exit 1
-  }
+  fi
+  exec 8<> "$site_lock"
+  python3 -B - "$site_lock" <<'PYTHON'
+import fcntl
+import os
+import stat
+import sys
+
+entry = os.fstat(8)
+if not stat.S_ISREG(entry.st_mode) or not os.path.samestat(entry, os.lstat(sys.argv[1])):
+    sys.exit(f'Invalid Chromium site lock: {sys.argv[1]}')
+try:
+    fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(f'Another Chromium sync or CIPD verification holds {sys.argv[1]}')
+PYTHON
 fi
 echo "$CHROMIUM_ROOT" > "$MARKER"
 

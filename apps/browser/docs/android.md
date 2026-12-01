@@ -83,14 +83,38 @@ Related public documents: [Browser README](../README.md) and [fork architecture]
 
 ### Verify CIPD tool payloads
 
-From the product checkout, run the verifier against a synced Chromium checkout.
+Start in the product Git checkout on Linux, using x64 depot_tools and Python in either native
+x64 userspace or the ARM64 runner's QEMU x64 environment. Set `CHROMIUM_ROOT` to an absolute,
+new directory on the build volume. This preparation uses the Android pin directly.
 The selected profile is `apk`, `internal` (including the instrumentation tools), or `aab` (including bundletool).
 
 ```bash
+set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
+: "${CHROMIUM_ROOT:?set the path for the new Android gclient site}"
+[[ "$CHROMIUM_ROOT" = /* ]]
+[[ "$(uname -s)" = Linux ]]
+[[ "$(vpython3 "$(dirname "$(command -v gclient)")/detect_host_arch.py")" = x64 ]]
+cipd version | grep -Fx 'CIPD package name: infra/tools/cipd/linux-amd64'
+android_pin=$(git show HEAD:apps/browser/ci-pins/android.json |
+  python3 -B -c 'import json, sys; print(json.load(sys.stdin)["commit"])')
+mkdir -- "$CHROMIUM_ROOT"
+(
+  cd "$CHROMIUM_ROOT"
+  exec 8<> .aegis-cipd.lock
+  flock --exclusive 8
+  cat >.gclient <<'GCLIENT'
+solutions = [{"name": "src", "url": "https://chromium.googlesource.com/chromium/src.git",
+              "managed": True, "custom_deps": {}, "custom_vars": {}}]
+target_os = ["android"]
+GCLIENT
+  gclient sync --gclientfile=.gclient --no-history --revision "src@$android_pin"
+  [[ "$(git -C src rev-parse HEAD)" = "$android_pin" ]]
+  [[ "$(git -C src hash-object --no-filters DEPS)" = "$(git -C src rev-parse "$android_pin:DEPS")" ]]
+)
+
 python3 -B apps/browser/scripts/ci/android_cipd.py \
-  --source "$CHROMIUM_ROOT/src" \
-  --chromium-commit "$(python3 -B -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')" \
+  --source "$CHROMIUM_ROOT/src" --chromium-commit "$android_pin" \
   --profile aab
 ```
 
@@ -99,7 +123,10 @@ On native x64 and ARM64/QEMU builders, use a checkout synced by Linux x64 gclien
 The older native ARM64 sync rewrites the gperf selector in DEPS and sets Git's skip-worktree flag.
 For an existing runner, preserve local changes and compare DEPS directly to the pinned file. If the sole
 change is that legacy substitution, clear the skip-worktree flag and restore the pinned DEPS before
-running the upgraded x64 sync once. A fresh x64-synced checkout also satisfies this prerequisite.
+running the locked `gclient sync` command above once with the Android target enabled in the site's
+.gclient configuration. Use the same source and DEPS checks after the sync. Keep the site lock file
+in place between runs. If sync and verification run under separate accounts, provision the file
+with write access for the sync account and read access for the verifier.
 Use gclient's copy-mode installation and keep the depot_tools CIPD client on PATH.
 For a mounted solution, pass its actual directory as `--source` and the original gclient installation root
 as `--site-root`. The verifier reads package registration at the installation root and payload files at the mount.

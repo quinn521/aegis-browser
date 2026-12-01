@@ -59,13 +59,17 @@ def directory_snapshot(directory):
 
 @contextmanager
 def read_site(site):
-    # The Linux sync wrapper holds an exclusive flock on this same directory.
+    # Keep the same lock inode across syncs, including on Linux NFS mounts.
     if os.name != 'posix':
         yield
         return
     import fcntl
-    descriptor = os.open(site, os.O_RDONLY | os.O_DIRECTORY)
+    lock = site / '.aegis-cipd.lock'
+    descriptor = os.open(lock, os.O_RDONLY | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW, 0o666)
     try:
+        entry = os.fstat(descriptor)
+        if not stat.S_ISREG(entry.st_mode) or not os.path.samestat(entry, lock.lstat()):
+            raise ValueError(f'Invalid Chromium site lock: {lock}')
         fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
         yield
     finally:
@@ -166,23 +170,29 @@ def verify(source, profile, chromium_commit, *, archives=None, site_root=None):
         return verify_installation(source, site, profile, chromium_commit, pins, archives, git, cipd)
 
 
-def verify_installation(source, site, profile, chromium_commit, pins, archives, git, cipd):
+def checked_source_head(source, git, chromium_commit, deps_blob):
     deps = source / 'DEPS'
     git_command = [git, '--no-replace-objects', '-C', str(source)]
     if Path(run_tool(git_command + ['rev-parse', '--show-toplevel']).strip()).resolve() != source:
         raise ValueError('Chromium source must be the Git worktree root')
+    head = run_tool(git_command + ['rev-parse', '--verify', 'HEAD^{commit}']).strip()
     try:
-        run_tool(git_command + ['merge-base', '--is-ancestor', chromium_commit, 'HEAD'])
+        run_tool(git_command + ['merge-base', '--is-ancestor', chromium_commit, head])
     except subprocess.CalledProcessError as error:
         if error.returncode != 1:
             raise
         raise ValueError('Chromium checkout does not descend from the pinned commit') from error
     if not stat.S_ISREG(deps.lstat().st_mode):
         raise ValueError('Chromium DEPS must be a regular file')
-    for command in (['rev-parse', f'{chromium_commit}:DEPS'], ['rev-parse', 'HEAD:DEPS'],
+    for command in (['rev-parse', f'{chromium_commit}:DEPS'], ['rev-parse', f'{head}:DEPS'],
                     ['hash-object', '--no-filters', str(deps)]):
-        if run_tool(git_command + command).strip() != pins['depsBlob']:
+        if run_tool(git_command + command).strip() != deps_blob:
             raise ValueError('Chromium DEPS differs from the Android tool package pins')
+    return head
+
+
+def verify_installation(source, site, profile, chromium_commit, pins, archives, git, cipd):
+    source_head = checked_source_head(source, git, chromium_commit, pins['depsBlob'])
     required = required_packages(pins, profile)
     snapshots = {subdir: directory_snapshot(package_directory(source, subdir)) for subdir in required}
     with tempfile.TemporaryDirectory(prefix='aegis-cipd-') as temp:
@@ -200,16 +210,15 @@ def verify_installation(source, site, profile, chromium_commit, pins, archives, 
             expected_files = set()
             for pin in pins_for_dir:
                 identity = pin['instance_id']
+                archive = temp / 'reference.cipd'
                 if archives is None:
-                    archive = temp / 'reference.cipd'
                     run_tool([cipd, 'pkg-fetch', pin['package'], '-version', identity, '-out', str(archive)])
                 else:
-                    archive = archives / (identity + '.cipd')
+                    shutil.copyfile(archives / (identity + '.cipd'), archive)
                 files = verify_archive(archive, directory, pin)
                 expected_files.update(files)
                 receipt.append({'directory': subdir, 'package': pin['package'], 'instance': identity, 'files': len(files)})
-                if archives is None:
-                    archive.unlink()
+                archive.unlink()
             installed_files = {name for name, entry in snapshots[subdir].items() if not stat.S_ISDIR(entry[2])}
             if installed_files != expected_files:
                 raise ValueError(f'Unexpected installed package inventory: {directory}')
@@ -222,7 +231,9 @@ def verify_installation(source, site, profile, chromium_commit, pins, archives, 
         if any(registered.get(subdir) != final.get(subdir) for subdir in required):
             raise ValueError('Android CIPD registration changed during verification')
     encoded = json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()
-    return {'chromiumCommit': chromium_commit, 'profile': profile, 'packages': receipt,
+    if checked_source_head(source, git, chromium_commit, pins['depsBlob']) != source_head:
+        raise ValueError('Chromium HEAD changed during verification')
+    return {'chromiumCommit': chromium_commit, 'sourceHead': source_head, 'profile': profile, 'packages': receipt,
             'verifiedCipdSha256': hashlib.sha256(encoded).hexdigest()}
 
 

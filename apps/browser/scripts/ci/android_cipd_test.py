@@ -89,6 +89,7 @@ class AndroidCipdTests(unittest.TestCase):
 
     def test_registered_tool_must_match_the_reference_bytes(self):
         receipt = self.verify()
+        self.assertEqual(receipt['sourceHead'], self.commit_id)
         self.assertEqual(receipt['packages'][0]['files'], 1)
         self.assertEqual(receipt['packages'][0]['instance'], self.pin['instance_id'])
         self.payload.write_bytes(b'other jar')
@@ -136,6 +137,35 @@ class AndroidCipdTests(unittest.TestCase):
         self.assertEqual(self.git('rev-parse', 'HEAD:DEPS'), self.git('rev-parse', self.commit_id + ':DEPS'))
         with self.assertRaisesRegex(ValueError, 'does not descend'):
             self.verify()
+
+    def test_head_or_deps_change_during_scan_invalidates_receipt(self):
+        verify_archive = cipd.verify_archive
+
+        def change_source(*args):
+            files = verify_archive(*args)
+            if change == 'HEAD':
+                (self.source / 'patch').touch()
+                self.git('add', 'patch')
+                self.commit()
+            else:
+                self.deps.write_text('changed during scan')
+            return files
+
+        for change in ('HEAD', 'DEPS'):
+            with self.subTest(change=change), patch.object(cipd, 'verify_archive', side_effect=change_source):
+                with self.assertRaisesRegex(ValueError, change):
+                    self.verify()
+
+    def test_offline_reference_is_private_before_hash_and_zip_read(self):
+        verify_archive = cipd.verify_archive
+
+        def change_reference(archive, directory, pin):
+            self.assertFalse(archive.samefile(self.archive))
+            self.archive.write_bytes(b'replaced in place')
+            return verify_archive(archive, directory, pin)
+
+        with patch.object(cipd, 'verify_archive', side_effect=change_reference):
+            self.assertEqual(self.verify()['packages'][0]['instance'], self.pin['instance_id'])
 
     def test_shared_package_directory_and_generated_version(self):
         tool = self.directory / 'another.jar'
@@ -222,10 +252,10 @@ class AndroidCipdTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'changed during verification'):
                 self.verify()
 
-    @unittest.skipUnless(os.name == 'posix', 'Linux sync and verification use a directory flock')
+    @unittest.skipUnless(os.name == 'posix', 'POSIX site locking')
     def test_sync_and_verification_cannot_overlap(self):
         import fcntl
-        fd = os.open(self.site, os.O_RDONLY | os.O_DIRECTORY)
+        fd = os.open(self.site / '.aegis-cipd.lock', os.O_CREAT | os.O_RDWR, 0o666)
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with self.assertRaises(BlockingIOError):
