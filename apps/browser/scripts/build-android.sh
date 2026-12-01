@@ -81,13 +81,6 @@ SRC="$(cd "$SRC" && pwd -P)"
 CHROMIUM_ROOT="${SRC%/*}"
 OUT="${OUT_DIR:-$SRC/out/AegisAndroid}"
 
-if ! grep -q "android" "$CHROMIUM_ROOT/.gclient" 2>/dev/null; then
-  echo ".gclient 没有 target_os android。先："
-  echo "  bash $ROOT_DIR/scripts/enable-android-gclient.sh"
-  echo "  pnpm --filter @gcsa-aegis/browser sync"
-  exit 1
-fi
-
 verify_bundle_source_drivers() {
   local driver
   for driver in scripts/verify-build-source.py scripts/ci/candidate.py scripts/release-contract.py; do
@@ -111,8 +104,6 @@ build_app_bundle() {
     echo "Android App Bundle requires a new output directory for this producer run." >&2
     exit 1
   fi
-  trap_build_cancellation
-  acquire_source_lock
   verify_bundle_source_drivers
   verified_source="$(python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
     --product-commit "$product_commit")"
@@ -221,7 +212,7 @@ open_apk_output() {
     fi
   done
   mkdir -p "$identity_dir"
-  trap_build_cancellation
+  starting=1
   if (trap '' HUP INT TERM; mkdir "$build_lock"); then
     owns_build_lock=1
   else
@@ -229,7 +220,8 @@ open_apk_output() {
     echo "Another Android build or package operation holds $build_lock." >&2
     exit 1
   fi
-  acquire_source_lock
+  starting=0
+  if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
 }
 
 archive_apk_outputs() {
@@ -300,6 +292,15 @@ verify_apk_producer() {
   fi
   node "$ROOT_DIR/scripts/write-build-identity.mjs" --verify-android-drivers "$product_commit"
 }
+
+trap_build_cancellation
+acquire_source_lock
+if ! grep -q "android" "$CHROMIUM_ROOT/.gclient" 2>/dev/null; then
+  echo ".gclient 没有 target_os android。先："
+  echo "  bash $ROOT_DIR/scripts/enable-android-gclient.sh"
+  echo "  pnpm --filter @gcsa-aegis/browser sync"
+  exit 1
+fi
 
 ninja_bin="$SRC/third_party/ninja/ninja"
 if [[ ! -x "$ninja_bin" ]]; then

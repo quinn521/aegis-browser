@@ -29,16 +29,17 @@ class BuildProcessesTest(unittest.TestCase):
             self.assertTrue(marker.is_file())
 
     def test_termination_timeout_only_starts_when_workers_must_stop(self):
-        with (patch('build_processes.adopted_worker_state', side_effect=[({22}, 0), ({22}, 0), (set(), 0)]),
-              patch('build_processes.signal_worker') as send, patch('build_processes.time.sleep'),
-              patch('build_processes.time.monotonic', side_effect=[0, 120, 240])):
+        with (patch('build_processes.os.waitpid', side_effect=[(0, 0), (22, 0), ChildProcessError]),
+              patch('build_processes.processes') as census, patch('build_processes.time.sleep'),
+              patch('build_processes.time.monotonic', side_effect=[0, 120, 240, 360])):
             self.assertEqual(drain_owned_workers(-1, True, timeout=15, wait_for_exit=lambda: True), 0)
-            send.assert_not_called()
+            census.assert_not_called()
 
     def test_successful_launcher_reports_timeout_after_signalling_its_worker(self):
-        with (patch('build_processes.adopted_worker_state', side_effect=[({22}, 0), ({22}, 0), (set(), 0)]),
+        with (patch('build_processes.os.waitpid', return_value=(0, 0)),
+              patch('build_processes.adopted_worker_state', side_effect=[({22}, 0), (set(), 0)]),
               patch('build_processes.signal_worker') as send, patch('build_processes.time.sleep'),
-              patch('build_processes.time.monotonic', side_effect=[0, 1, 11])):
+              patch('build_processes.time.monotonic', side_effect=[0, 1, 11, 11])):
             self.assertNotEqual(drain_owned_workers(-1, True, wait_for_exit=lambda: True, completion_timeout=10), 0)
             self.assertEqual([args.args for args in send.call_args_list], [(22, signal.SIGTERM), (22, signal.SIGCONT)])
 

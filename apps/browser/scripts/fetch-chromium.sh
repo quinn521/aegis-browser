@@ -463,7 +463,9 @@ if [[ "$android_checkout" == 1 ]]; then
   fi
   retry_gclient_operation 'gclient sync' run_owned_sync_worker gclient sync --gclientfile=.gclient --jobs=8 -D --no-history --revision "src@$COMMIT"
 else
-  retry_gclient_operation 'gclient sync' gclient "${sync_options[@]}" --revision "src@$COMMIT"
+  desktop_gclient=(gclient)
+  if [[ "$host_os" == Linux ]]; then desktop_gclient=(run_native_sync_worker gclient); fi
+  retry_gclient_operation 'gclient sync' "${desktop_gclient[@]}" "${sync_options[@]}" --revision "src@$COMMIT"
 fi
 if [[ -n "$sync_architecture" ]]; then
   src="$CHROMIUM_ROOT/src"

@@ -326,7 +326,9 @@ EOF
 set -eu
 case "$1" in
   --version) echo fixture-gn ;;
-  format) cat ;;
+  format)
+    if [ -n "${TEST_GN_FORMAT_MARKER:-}" ]; then touch "$TEST_GN_FORMAT_MARKER"; fi
+    cat ;;
   gen)
     mkdir -p "$2"
     printf '%s\n' "$3" | sed '1s/^--args=//' > "$2/args.gn"
@@ -499,6 +501,14 @@ EOF
     env CHROMIUM_ROOT="$linked_root" bash "$browser/scripts/build-android.sh"
   [[ -f "$src/out/AegisAndroid/obj/stale-intermediate" && ! -d "$src/out/AegisAndroid/.aegis" ]] || \
     fail "拒绝链接 checkout 前已经更改目标输出"
+  mkdir "$CHROMIUM_ROOT/.aegis-ci-lock"
+  expect_failure "默认 APK 在源码同步时运行了 GN" "Another Chromium build holds" \
+    env TEST_GN_FORMAT_MARKER="$fixture/format-called" bash "$browser/scripts/build-android.sh"
+  expect_failure "内部 APK 在源码同步时运行了 GN" "Another Chromium build holds" \
+    env TEST_GN_FORMAT_MARKER="$fixture/format-called" bash "$browser/scripts/build-android.sh" --internal-access-options alpha
+  [[ ! -e "$fixture/format-called" && ! -e "$src/out/AegisAndroid/.aegis" &&
+     ! -e "$src/out/AegisAndroidInternalAlpha" ]] || fail "锁冲突时执行了 GN 或创建了 APK 输出"
+  rmdir "$CHROMIUM_ROOT/.aegis-ci-lock"
   git -C "$fixture/product" update-index --skip-worktree apps/browser/scripts/build_processes.py
   printf '\n# changed worker\n' >> "$browser/scripts/build_processes.py"
   worker_diagnostic='Android build driver bytes differ from the product commit: scripts/build_processes.py'
@@ -1028,6 +1038,10 @@ if [ -n "${TEST_DESKTOP_CONFIG:-}" ]; then
   test "$shallow" = 0
   test "$config" = "$TEST_DESKTOP_CONFIG"
   printf '%s\n' "$config" > "$CHROMIUM_ROOT/synced-config"
+  (
+    /bin/sleep 0.3
+    test -d "$CHROMIUM_ROOT/.aegis-ci-lock" && touch "$CHROMIUM_ROOT/hook-complete"
+  ) &
   exit 0
 fi
 test "$shallow" = 1
@@ -1306,6 +1320,7 @@ PYTHON
   printf '158.0.8127.92\n' > "$script_root/CHROMIUM_VERSION"
   CHROMIUM_ROOT="$desktop" GCLIENT_FILE=./.gclient-mac TEST_DESKTOP_CONFIG=./.gclient-mac \
     bash "$script_root/scripts/fetch-chromium.sh" --sync-only >/dev/null
+  [[ -f "$desktop/hook-complete" && ! -d "$desktop/.aegis-ci-lock" ]] || fail "Linux 桌面同步未持锁等候后台钩子退出"
   grep -Fxq './.gclient-mac' "$desktop/synced-config" || fail "桌面同步未使用已分类的配置"
 
 )

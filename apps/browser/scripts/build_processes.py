@@ -185,13 +185,26 @@ def drain_owned_workers(session, adopts_orphans, timeout=15, *, launcher=None, w
     stopped = set()
     failure = 0
     while True:
+        # Once the Linux launcher has been reaped, waitpid sees every surviving
+        # subtree through its adopted root, including subsequent adoptions.
+        if (adopts_orphans and launcher is None and kill_deadline is None and not failure and
+                wait_for_exit and wait_for_exit() and time.monotonic() - wait_started < completion_timeout):
+            try:
+                pid, status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return 0
+            if pid:
+                failure = os.waitstatus_to_exitcode(status)
+            else:
+                time.sleep(0.05)
+            continue
         live, status = adopted_worker_state(launcher) if adopts_orphans else (live_session_groups(session), 0)
         failure = failure or status
         if not live:
             return (128 - failure if failure < 0 else failure) or int(bool(stopped))
         now = time.monotonic()
         if kill_deadline is None:
-            if not failure and wait_for_exit and wait_for_exit() and now - wait_started < completion_timeout:
+            if not adopts_orphans and not failure and wait_for_exit and wait_for_exit() and now - wait_started < completion_timeout:
                 time.sleep(0.05)
                 continue
             kill_deadline = now + timeout
