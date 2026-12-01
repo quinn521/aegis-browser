@@ -2,6 +2,9 @@
   "src/buildtools/linux64": [
     "gn/gn/linux-amd64"
   ],
+  "src/buildtools/third_party/mold/cipd": [
+    "chromium/buildtools/third_party/mold/mold"
+  ],
   "src/third_party/android_build_tools/aapt2/cipd": [
     "chromium/third_party/android_build_tools/aapt2/linux-amd64"
   ],
@@ -50,6 +53,9 @@
   ],
   "src/third_party/androidx/cipd": [
     "chromium/third_party/androidx"
+  ],
+  "src/third_party/aosp_dalvik/cipd": [
+    "chromium/third_party/aosp_dalvik/linux-amd64"
   ],
   "src/third_party/arcore-android-sdk-client/cipd": [
     "chromium/third_party/arcore-android-sdk-client"

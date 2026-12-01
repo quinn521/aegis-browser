@@ -402,6 +402,21 @@ class AndroidCipdTests(unittest.TestCase):
             with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, 'Incomplete.*ninja'):
                 cipd.required_packages(pins, profile)
 
+    def test_missing_linker_or_dx_pin_prevents_affected_profile_receipts(self):
+        for directory, blocked in (
+            ('src/buildtools/third_party/mold/cipd', {'apk', 'internal', 'aab'}),
+            ('src/third_party/aosp_dalvik/cipd', {'internal'}),
+        ):
+            pins = json.loads(cipd.PINS.read_text())
+            del pins['packages'][directory]
+            for profile in ('apk', 'internal', 'aab'):
+                with self.subTest(directory=directory, profile=profile):
+                    if profile in blocked:
+                        with self.assertRaisesRegex(ValueError, 'Incomplete Android CIPD package pins'):
+                            cipd.required_packages(pins, profile)
+                    else:
+                        self.assertNotIn(directory, cipd.required_packages(pins, profile))
+
     def test_file_changed_after_hashing_prevents_receipt(self):
         verify_archive = cipd.verify_archive
 
@@ -499,5 +514,7 @@ PYTHON"""),
             self.assertIn('src/third_party/arcore-android-sdk-client/cipd', packages)
             self.assertIn('src/third_party/gperf/cipd', packages)
             self.assertIn('src/third_party/typescript/linux-amd64/src', packages)
-            self.assertEqual(cipd.TEST_TOOLS in packages, profile == 'internal')
+            self.assertIn('src/buildtools/third_party/mold/cipd', packages)
+            for directory in ('src/third_party/hamcrest/cipd', 'src/third_party/aosp_dalvik/cipd'):
+                self.assertEqual(directory in packages, profile == 'internal')
             self.assertEqual(cipd.BUNDLETOOLS in packages, profile == 'aab')

@@ -17,7 +17,7 @@ import zipfile
 PINS = Path(__file__).resolve().parents[2] / 'ci-pins' / 'android-cipd-linux-amd64.json'
 BUILD_INPUTS = Path(__file__).resolve().parents[2] / 'config' / 'android-cipd-build-inputs.json'
 BUNDLETOOLS = 'src/third_party/android_build_tools/bundletool/cipd'
-TEST_TOOLS = 'src/third_party/hamcrest/cipd'
+INSTRUMENTATION_TOOLS = {'src/third_party/hamcrest/cipd', 'src/third_party/aosp_dalvik/cipd'}
 
 
 def stream_digest(stream, destination=None):
@@ -184,7 +184,7 @@ def required_packages(pins, profile):
     inputs = json.loads(BUILD_INPUTS.read_text(encoding='utf-8'))
     selected = {}
     for path, names in inputs.items():
-        if (path == BUNDLETOOLS and profile != 'aab') or (path == TEST_TOOLS and profile != 'internal'):
+        if (path == BUNDLETOOLS and profile != 'aab') or (path in INSTRUMENTATION_TOOLS and profile != 'internal'):
             continue
         pins_for_dir = pins['packages'].get(path, [])
         if not names or sorted(row['package'] for row in pins_for_dir) != sorted(names):

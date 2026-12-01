@@ -9,6 +9,13 @@
         "version": "git_revision:938087829fcbcc8fd87835ee301dd522c7637685"
       }
     ],
+    "src/buildtools/third_party/mold/cipd": [
+      {
+        "package": "chromium/buildtools/third_party/mold/mold",
+        "instance_id": "w9QqZ-oP3GovA-zjOawYzb5yca-t47GbT-ejPa0BQmYC",
+        "version": "w9QqZ-oP3GovA-zjOawYzb5yca-t47GbT-ejPa0BQmYC"
+      }
+    ],
     "src/third_party/android_build_tools/aapt2/cipd": [
       {
         "package": "chromium/third_party/android_build_tools/aapt2/linux-amd64",
@@ -132,6 +139,13 @@
         "package": "chromium/third_party/androidx",
         "instance_id": "rRFJv-wIHBcmJDI0MSLZWuPeFNdlHF1i5nIwEn_cUXoC",
         "version": "rRFJv-wIHBcmJDI0MSLZWuPeFNdlHF1i5nIwEn_cUXoC"
+      }
+    ],
+    "src/third_party/aosp_dalvik/cipd": [
+      {
+        "package": "chromium/third_party/aosp_dalvik/linux-amd64",
+        "instance_id": "rM6HteTn5CdJzMk6TPnhsvxjv83zPBJi8P1qgc7TRUkC",
+        "version": "version:2@13.0.0_r24.cr1"
       }
     ],
     "src/third_party/arcore-android-sdk-client/cipd": [
