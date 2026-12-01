@@ -344,6 +344,7 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
       "&encoded-username=account%253Ateam%40account.example%3A8443"
       "&network-path=%2F%2Fservice.example%2Fcontact@path-only.example:443"
       "&first-token=first.example:8443%20contact@trailing.example"
+      "&portless=portless.example%20contact@after-portless.example"
       "&mixed=first.example:8443%20contact@mixed-space.example extra"
       "&mapped=[::ffff:192.0.2.1]:");
   std::vector<std::string> values;
@@ -363,7 +364,9 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
   EXPECT_TRUE(HasDestinationRedactor(values, "account.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "service.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "first.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "portless.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "trailing.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "after-portless.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "mixed-space.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "192.0.2.1"));
 

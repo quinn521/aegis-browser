@@ -338,28 +338,24 @@ class PendingDocumentFactory : public content::WebContentsObserver {
   CompletionCallback on_complete_;
 };
 
+#if BUILDFLAG(IS_MAC)
+class AccessWebSocketPreparation;
+#endif
+
 class BrowserContextData : public base::SupportsUserData::Data {
  public:
   BrowserContextData(const BrowserContextData&) = delete;
   BrowserContextData& operator=(const BrowserContextData&) = delete;
-  ~BrowserContextData() override = default;
+  ~BrowserContextData() override;
 
 #if BUILDFLAG(IS_MAC)
-  static base::ScopedClosureRunner ReserveWebSocketPreparation(Profile* profile) {
-    auto* self = GetOrCreate(profile);
-    constexpr size_t kMaxPendingWebSocketPreparations = 128;
-    if (self->pending_websocket_preparations_ >=
-        kMaxPendingWebSocketPreparations) {
-      return {};
-    }
-    ++self->pending_websocket_preparations_;
-    return base::ScopedClosureRunner(base::BindOnce(
-        [](base::WeakPtr<BrowserContextData> context) {
-          if (context)
-            --context->pending_websocket_preparations_;
-        },
-        self->weak_factory_.GetWeakPtr()));
-  }
+  static bool ReserveWebSocketPreparation(
+      Profile* profile,
+      scoped_refptr<AccessWebSocketPreparation> preparation);
+  static void ReleaseWebSocketPreparation(
+      Profile* profile,
+      const AccessWebSocketPreparation* preparation);
+  static size_t PendingWebSocketPreparationsForTesting(Profile* profile);
   static void RequestWebSocketClose(
       Profile* profile,
       const std::string& id,
@@ -444,7 +440,7 @@ class BrowserContextData : public base::SupportsUserData::Data {
   }
 
  private:
-  explicit BrowserContextData(Profile* profile) : profile_(profile) {}
+  explicit BrowserContextData(Profile* profile);
   static BrowserContextData* GetOrCreate(Profile* profile) {
     auto* self = static_cast<BrowserContextData*>(profile->GetUserData(kBrowserContextDataKey));
     if (!self) {
@@ -605,7 +601,9 @@ class BrowserContextData : public base::SupportsUserData::Data {
   std::map<uint64_t, std::unique_ptr<PendingDocumentFactory>> pending_documents_;
   uint64_t next_pending_id_ = 0;
 #if BUILDFLAG(IS_MAC)
-  size_t pending_websocket_preparations_ = 0;
+  std::map<const AccessWebSocketPreparation*,
+           scoped_refptr<AccessWebSocketPreparation>>
+      pending_websocket_preparations_;
   std::map<std::string, mojo::Remote<network::mojom::AegisAccessWebSocketControl>>
       pending_websocket_closures_;
 #endif
@@ -846,18 +844,34 @@ class AccessWebSocketPreparation
       content::ChildProcessId process_id,
       std::optional<content::WeakDocumentPtr> document,
       aegis_access::BrowserOwnedRequestMetadata metadata,
-      base::ScopedClosureRunner pending_slot,
       const GURL& url,
+      mojo::MessagePipeHandle handshake_pipe,
       SocketRouteCallback callback)
       : profile_(profile.GetWeakPtr()),
         process_id_(process_id),
         document_(std::move(document)),
         metadata_(std::move(metadata)),
-        pending_slot_(std::move(pending_slot)),
         url_(url),
+        handshake_pipe_(handshake_pipe),
         callback_(std::move(callback)) {}
 
   void Start() {
+    if (!HasOpenHandshake())
+      return;
+    if (!BrowserContextData::ReserveWebSocketPreparation(
+            profile_.get(), base::WrapRefCounted(this))) {
+      Finish(net::ERR_INSUFFICIENT_RESOURCES);
+      return;
+    }
+    if (handshake_watch_.Watch(
+            handshake_pipe_, MOJO_HANDLE_SIGNAL_PEER_CLOSED,
+            MOJO_WATCH_CONDITION_SATISFIED,
+            base::BindRepeating(
+                &AccessWebSocketPreparation::OnHandshakeDisconnected,
+                weak_factory_.GetWeakPtr())) != MOJO_RESULT_OK) {
+      Finish(net::ERR_ABORTED);
+      return;
+    }
     auto* coordinator = AccessServiceCoordinator::GetOrCreate(profile_.get());
     if (!coordinator) {
       Finish(net::ERR_NETWORK_CHANGED);
@@ -866,12 +880,22 @@ class AccessWebSocketPreparation
     coordinator->InitializeForProfile(
         metadata_.owner,
         base::BindOnce(&AccessWebSocketPreparation::OnPolicyRestored,
-                       base::WrapRefCounted(this)));
+                       weak_factory_.GetWeakPtr()));
   }
 
  private:
   friend class base::RefCounted<AccessWebSocketPreparation>;
   ~AccessWebSocketPreparation() = default;
+
+  bool HasOpenHandshake() const {
+    return callback_ && handshake_pipe_.is_valid() &&
+           !handshake_pipe_.QuerySignalsState().peer_closed();
+  }
+
+  void OnHandshakeDisconnected(MojoResult,
+                               const mojo::HandleSignalsState&) {
+    Finish(net::ERR_ABORTED);
+  }
 
   content::RenderProcessHost* CurrentProcess() const {
     auto* process = content::RenderProcessHost::FromID(process_id_);
@@ -901,8 +925,8 @@ class AccessWebSocketPreparation
   bool CanDispatch() const {
     auto* coordinator =
         profile_ ? AccessServiceCoordinator::Get(profile_.get()) : nullptr;
-    return coordinator && coordinator->CanDispatch(metadata_.owner) &&
-           CurrentProcess();
+    return HasOpenHandshake() && coordinator &&
+           coordinator->CanDispatch(metadata_.owner) && CurrentProcess();
   }
 
   void OnPolicyRestored(bool restored) {
@@ -916,7 +940,7 @@ class AccessWebSocketPreparation
     transport->BindPrivateContext(
         metadata_.owner, process->GetStoragePartition()->GetNetworkContext(),
         base::BindOnce(&AccessWebSocketPreparation::OnContextBound,
-                       base::WrapRefCounted(this)));
+                       weak_factory_.GetWeakPtr()));
   }
 
   void OnContextBound(std::shared_ptr<AccessPrivateContextClient> context) {
@@ -934,21 +958,18 @@ class AccessWebSocketPreparation
     hsts_deadline_.Start(
         FROM_HERE, base::Seconds(5),
         base::BindOnce(&AccessWebSocketPreparation::OnHstsLookupTimeout,
-                       base::WrapRefCounted(this)));
+                       weak_factory_.GetWeakPtr()));
     process->GetStoragePartition()->GetNetworkContext()->IsHSTSActiveForHost(
         url_.GetHost(), /*is_top_level_nav=*/false,
         base::BindOnce(&AccessWebSocketPreparation::OnEffectiveTargetSelected,
-                       hsts_weak_factory_.GetWeakPtr()));
+                       weak_factory_.GetWeakPtr()));
   }
 
   void OnHstsLookupTimeout() {
-    hsts_weak_factory_.InvalidateWeakPtrs();
     Finish(net::ERR_TIMED_OUT);
   }
 
   void OnEffectiveTargetSelected(bool hsts) {
-    // The HSTS timer owns this operation until a result or the deadline.
-    scoped_refptr<AccessWebSocketPreparation> keep_alive(this);
     hsts_deadline_.Stop();
     if (!CanDispatch()) {
       Finish(net::ERR_NETWORK_CHANGED);
@@ -991,7 +1012,8 @@ class AccessWebSocketPreparation
       controller->EnsureLocalCoreForRequest(
           metadata_.owner, group,
           base::BindOnce(&AccessWebSocketPreparation::OnCoreReady,
-                         base::WrapRefCounted(this), policy->policy_generation));
+                         weak_factory_.GetWeakPtr(),
+                         policy->policy_generation));
       return;
     }
     PublishPolicy(policy->policy_generation);
@@ -1027,7 +1049,7 @@ class AccessWebSocketPreparation
     transport->PublishPrivatePolicy(
         *policy, *common,
         base::BindOnce(&AccessWebSocketPreparation::OnPolicyAcknowledged,
-                       base::WrapRefCounted(this), *common));
+                       weak_factory_.GetWeakPtr(), *common));
   }
 
   void OnPolicyAcknowledged(const aegis_access::GenerationTuple& expected,
@@ -1170,21 +1192,58 @@ class AccessWebSocketPreparation
 
   void Finish(int error,
               network::mojom::AegisAccessWebSocketRoutePtr route = nullptr) {
-    pending_slot_.RunAndReset();
-    std::move(callback_).Run(error, std::move(route));
+    scoped_refptr<AccessWebSocketPreparation> keep_alive(this);
+    handshake_watch_.Cancel();
+    weak_factory_.InvalidateWeakPtrs();
+    hsts_deadline_.Stop();
+    if (profile_)
+      BrowserContextData::ReleaseWebSocketPreparation(profile_.get(), this);
+    if (HasOpenHandshake())
+      std::move(callback_).Run(error, std::move(route));
+    else
+      callback_.Reset();
   }
 
   const base::WeakPtr<Profile> profile_;
   const content::ChildProcessId process_id_;
   const std::optional<content::WeakDocumentPtr> document_;
   const aegis_access::BrowserOwnedRequestMetadata metadata_;
-  base::ScopedClosureRunner pending_slot_;
   GURL url_;
+  const mojo::MessagePipeHandle handshake_pipe_;
   SocketRouteCallback callback_;
+  mojo::SimpleWatcher handshake_watch_{
+      FROM_HERE, mojo::SimpleWatcher::ArmingPolicy::AUTOMATIC};
   std::shared_ptr<AccessPrivateContextClient> context_;
   base::OneShotTimer hsts_deadline_;
-  base::WeakPtrFactory<AccessWebSocketPreparation> hsts_weak_factory_{this};
+  base::WeakPtrFactory<AccessWebSocketPreparation> weak_factory_{this};
 };
+
+bool BrowserContextData::ReserveWebSocketPreparation(
+    Profile* profile,
+    scoped_refptr<AccessWebSocketPreparation> preparation) {
+  auto& pending = GetOrCreate(profile)->pending_websocket_preparations_;
+  constexpr size_t kMaxPendingWebSocketPreparations = 128;
+  if (pending.size() >= kMaxPendingWebSocketPreparations)
+    return false;
+  const auto* key = preparation.get();
+  return pending.emplace(key, std::move(preparation)).second;
+}
+
+void BrowserContextData::ReleaseWebSocketPreparation(
+    Profile* profile,
+    const AccessWebSocketPreparation* preparation) {
+  auto* self = static_cast<BrowserContextData*>(
+      profile->GetUserData(kBrowserContextDataKey));
+  if (self)
+    self->pending_websocket_preparations_.erase(preparation);
+}
+
+size_t BrowserContextData::PendingWebSocketPreparationsForTesting(
+    Profile* profile) {
+  const auto* self = static_cast<BrowserContextData*>(
+      profile->GetUserData(kBrowserContextDataKey));
+  return self ? self->pending_websocket_preparations_.size() : 0;
+}
 
 }  // namespace
 
@@ -1193,6 +1252,7 @@ void AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
     content::RenderProcessHost& process,
     content::RenderFrameHost* creator_frame,
     const GURL& url,
+    mojo::MessagePipeHandle handshake_pipe,
     SocketRouteCallback callback) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   auto* profile = Profile::FromBrowserContext(process.GetBrowserContext());
@@ -1226,18 +1286,26 @@ void AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
       partition_metadata.metadata = std::move(metadata);
     document = creator_frame->GetWeakDocumentPtr();
   }
-  auto slot = BrowserContextData::ReserveWebSocketPreparation(profile);
-  if (!slot) {
-    std::move(callback).Run(net::ERR_INSUFFICIENT_RESOURCES, nullptr);
-    return;
-  }
   base::MakeRefCounted<AccessWebSocketPreparation>(
       *profile, process.GetID(), std::move(document),
-      std::move(*partition_metadata.metadata), std::move(slot), url,
+      std::move(*partition_metadata.metadata), url, handshake_pipe,
       std::move(callback))
       ->Start();
 }
+
+size_t AccessProxyingURLLoaderFactory::PendingWebSocketPreparationsForTesting(
+    Profile* profile) {
+  return BrowserContextData::PendingWebSocketPreparationsForTesting(profile);
+}
 #endif
+
+namespace {
+
+BrowserContextData::BrowserContextData(Profile* profile) : profile_(profile) {}
+
+BrowserContextData::~BrowserContextData() = default;
+
+}  // namespace
 
 // static
 void AccessProxyingURLLoaderFactory::MaybeProxyDocumentSubresource(

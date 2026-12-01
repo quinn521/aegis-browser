@@ -648,17 +648,18 @@ class ProtectedValues {
     const std::string trimmed = TrimEndpointWhitespace(value);
     value = trimmed;
     AddDestination(value);
-    const auto add_target = [&](std::string_view target) {
-      const std::string interpreted = encoded
-          ? TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(target))
-          : std::string(target);
-      AddQueryTarget(target, CanDeriveBareEndpoint(interpreted));
-    };
-    add_target(value);
     // The access-log grammar ends its target at the first space.
+    if (encoded) {
+      while (value.starts_with("%20"))
+        value.remove_prefix(3);
+    }
     const size_t space = value.find(' ');
-    if (space != value.npos)
-      add_target(value.substr(0, space));
+    const size_t boundary = encoded ? std::min(space, value.find("%20")) : space;
+    const auto target = value.substr(0, boundary);
+    const std::string interpreted =
+        encoded ? TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(target))
+                : std::string(target);
+    AddQueryTarget(target, CanDeriveBareEndpoint(interpreted));
   }
 
   void AddQueryTarget(std::string_view value, bool allow_bare_endpoint) {

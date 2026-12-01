@@ -3,6 +3,7 @@
 #ifndef CHROME_BROWSER_AEGIS_ACCESS_ACCESS_PROXYING_URL_LOADER_FACTORY_H_
 #define CHROME_BROWSER_AEGIS_ACCESS_ACCESS_PROXYING_URL_LOADER_FACTORY_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -20,6 +21,7 @@
 #include "content/public/browser/weak_document_ptr.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
 #include "mojo/public/cpp/bindings/remote.h"
+#include "mojo/public/cpp/system/message_pipe.h"
 #include "services/network/public/cpp/url_loader_factory_builder.h"
 #include "services/network/public/mojom/url_loader_factory.mojom.h"
 #include "services/network/public/mojom/aegis_access_route.mojom.h"
@@ -91,8 +93,10 @@ class AccessProxyingURLLoaderFactory : public network::mojom::URLLoaderFactory {
       content::RenderProcessHost& process,
       content::RenderFrameHost* creator_frame,
       const GURL& url,
+      mojo::MessagePipeHandle handshake_pipe,
       base::OnceCallback<void(
           int, network::mojom::AegisAccessWebSocketRoutePtr)> callback);
+  static size_t PendingWebSocketPreparationsForTesting(Profile* profile);
 #endif
 
   static void MaybeProxyDocumentSubresource(

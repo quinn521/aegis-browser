@@ -2808,6 +2808,31 @@ IN_PROC_BROWSER_TEST_F(AccessProxyingURLLoaderFactoryBrowserTest,
 
 #if BUILDFLAG(IS_MAC)
 IN_PROC_BROWSER_TEST_F(AccessProxyingURLLoaderFactoryBrowserTest,
+                       AbandonedWebSocketReleasesPreparation) {
+  auto* profile = browser()->GetProfile();
+  auto* frame = web_contents()->GetPrimaryMainFrame();
+  ASSERT_TRUE(frame);
+  mojo::MessagePipe pipe;
+  const auto handshake_pipe = pipe.handle0.get();
+  AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
+      *frame->GetProcess(), frame, WebSocketTarget(), handshake_pipe,
+      base::BindOnce(
+          [](mojo::ScopedMessagePipeHandle, int,
+             network::mojom::AegisAccessWebSocketRoutePtr) {
+            ADD_FAILURE() << "Abandoned handshake reached dispatch";
+          },
+          std::move(pipe.handle0)));
+  ASSERT_EQ(AccessProxyingURLLoaderFactory::PendingWebSocketPreparationsForTesting(
+                profile),
+            1u);
+  pipe.handle1.reset();
+  EXPECT_TRUE(base::test::RunUntil([profile] {
+    return AccessProxyingURLLoaderFactory::PendingWebSocketPreparationsForTesting(
+               profile) == 0;
+  }));
+}
+
+IN_PROC_BROWSER_TEST_F(AccessProxyingURLLoaderFactoryBrowserTest,
                        UnavailableWebSocketProxyCannotFallBackToNative) {
   const GURL url = WebSocketTarget();
   ASSERT_EQ(ConnectWebSocket(url), "native echo");
