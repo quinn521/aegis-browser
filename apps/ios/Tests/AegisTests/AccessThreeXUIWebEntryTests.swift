@@ -67,7 +67,7 @@ final class AccessThreeXUIWebEntryTests: XCTestCase {
         for unknown in [true, false] {
             let routes = links.map { unknown ? ["uri": $0] : ["uri": $0, "source": "3x-ui"] }
             let record: [String: Any] = unknown ? ["routes": routes, "quota": "unknown"]
-                : ["routes": routes, "anchor": links[0], "subscription": ["enabled": true]]
+                : ["routes": routes, "anchor": links[0], "subscription": ["trafficReset": "daily"]]
             let clear = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys, .withoutEscapingSlashes])
             XCTAssertLessThanOrEqual(clear.count, AccessExternalBetaEnvelope.internalPlaintextLimit)
             XCTAssertGreaterThan(try JSONSerialization.data(withJSONObject: routes).count, AccessExternalBetaEnvelope.cataloguePlaintextLimit)
@@ -78,9 +78,20 @@ final class AccessThreeXUIWebEntryTests: XCTestCase {
             let nodes = catalogue(clear)
             XCTAssertEqual(nodes.entries.count, 16)
             nodes.select(12)
-            let expected = SHA256.hash(data: clear).map { String(format: "%02x", $0) }.joined()
-            XCTAssertEqual(defaults.string(forKey: "access.alpha.nodes.fingerprint.v1"), expected)
             XCTAssertEqual(catalogue(clear).selectedIndex, 12)
+            if !unknown {
+                var refreshed = record
+                refreshed["subscription"] = ["trafficReset": "never"]
+                let updated = try JSONSerialization.data(withJSONObject: refreshed, options: [.sortedKeys, .withoutEscapingSlashes])
+                XCTAssertNotEqual(updated, clear)
+                XCTAssertEqual(catalogue(updated).selectedIndex, 12)
+            }
+            var reordered = record
+            var moved = routes
+            moved.swapAt(11, 12)
+            reordered["routes"] = moved
+            let changed = try JSONSerialization.data(withJSONObject: reordered, options: [.sortedKeys, .withoutEscapingSlashes])
+            XCTAssertEqual(catalogue(changed).selectedIndex, 0)
             XCTAssertTrue(catalogue(Data(repeating: 32, count: AccessExternalBetaEnvelope.internalPlaintextLimit + 1)).entries.isEmpty)
         }
     }

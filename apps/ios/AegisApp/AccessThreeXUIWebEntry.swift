@@ -155,7 +155,17 @@ final class AccessAlphaNodeCatalogue: ObservableObject {
                                    usesSubscription: usesSubscription,
                                    quotaBytes: isExternalBeta || self.privateBetaQuotaUnknown ? input.quotaBytes : nil))
         }
-        fingerprint = SHA256.hash(data: resource).map { String(format: "%02x", $0) }.joined()
+        let selectionData: Data
+        if isPrivateBeta {
+            // The saved ordinal identifies a route. Refreshed allowance metadata can accompany the same route list.
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .withoutEscapingSlashes
+            guard let routes = try? encoder.encode(["internalBetaRoutes": inputs.map(\.uri)]) else { return }
+            selectionData = routes
+        } else {
+            selectionData = resource
+        }
+        fingerprint = SHA256.hash(data: selectionData).map { String(format: "%02x", $0) }.joined()
         candidates = loaded
         entries = displayed
         if defaults.string(forKey: Self.fingerprintKey) == fingerprint,
