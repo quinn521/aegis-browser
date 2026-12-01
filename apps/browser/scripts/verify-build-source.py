@@ -13,6 +13,13 @@ def verify_source(source, browser=BROWSER, platform='desktop'):
     for repository in (source, source / 'v8'):
         if Path(git(repository, 'rev-parse', '--show-toplevel')).resolve() != repository:
             raise ValueError('构建依赖缺少独立 Git 来源，不能借用父仓库身份：' + str(repository))
+        if platform == 'android':
+            # ls-files -v marks skip-worktree with S and assume-unchanged with lowercase.
+            # Without -z, Git quotes paths containing newlines and other special bytes.
+            entries = git(repository, '-c', 'core.quotePath=true', 'ls-files', '-v')
+            for entry in entries.splitlines():
+                if not entry.startswith('H '):
+                    raise ValueError(f'Android source index must expose all tracked files: {repository}: {entry}')
     if platform == 'android':
         pin = json.loads((browser / 'ci-pins/android.json').read_text())
         base = pin['commit']

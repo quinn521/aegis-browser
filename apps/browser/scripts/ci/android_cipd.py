@@ -392,8 +392,8 @@ def check_deps_selectors(contents, required):
 
 
 def check_offline_resolutions(record, pins, required, *, complete=False):
-    tagged = {(row['package'], row['version']): row['instance_id']
-              for rows in required.values() for row in rows if row['version'] != row['instance_id']}
+    tagged = [(row['package'], row['version'], row['instance_id'])
+              for rows in required.values() for row in rows if row['version'] != row['instance_id']]
     if not tagged and not complete:
         return
     # This is the output of CIPD's online ensure-file-resolve for the pinned tool set.
@@ -417,9 +417,9 @@ def check_offline_resolutions(record, pins, required, *, complete=False):
         if (name, selector) in resolved:
             raise ValueError('Duplicate entry in offline CIPD resolution file')
         resolved[name, selector] = identity
-    if complete and resolved.keys() != tagged.keys():
+    if complete and resolved.keys() != {(name, version) for name, version, _ in tagged}:
         raise ValueError('Committed CIPD resolution selectors differ from Android tool pins')
-    if any(resolved.get(key) != identity for key, identity in tagged.items()):
+    if any(resolved.get((name, version)) != identity for name, version, identity in tagged):
         raise ValueError('Offline CIPD tag resolution differs from the pinned instance')
 
 

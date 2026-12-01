@@ -183,6 +183,13 @@ print(site)' "$CHROMIUM_ROOT")
     [[ "$actual" = "$legacy" ]]
   fi
   git -C "$src" update-index --no-skip-worktree -- DEPS
+  # Refuse hidden tracked files before sync can modify either existing checkout.
+  for repository in "$src" "$src/v8"; do
+    [[ -e "$repository" || -L "$repository" ]] || continue
+    [[ -d "$repository" && ! -L "$repository" && "$(git -C "$repository" rev-parse --show-toplevel)" = "$repository" ]]
+    git -C "$repository" -c core.quotePath=true ls-files -v |
+      LC_ALL=C awk '$1 != "H" { print "Unexpected Git index entry: " $0 > "/dev/stderr"; bad=1 } END { exit bad }'
+  done
   if [[ "$actual" != "$expected" ]]; then
     git -C "$src" restore --source="$android_pin" --worktree -- DEPS
     [[ "$(git -C "$src" hash-object --no-filters DEPS)" = "$expected" ]]

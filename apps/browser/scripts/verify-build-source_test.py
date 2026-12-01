@@ -89,6 +89,20 @@ class SourceTests(unittest.TestCase):
             check.verify_source(self.src, self.browser, platform='android')
         self.assertEqual((self.src / 'value').read_text(), 'unrelated Android source\n')
 
+    def test_android_rejects_hidden_worktree_changes_in_chromium_and_v8(self):
+        self.prepare_android()
+        for repo in (self.src, self.src / 'v8'):
+            for flag in ('skip-worktree', 'assume-unchanged'):
+                with self.subTest(repo=repo, flag=flag):
+                    self.git(repo, 'update-index', '--' + flag, '--', 'value')
+                    (repo / 'value').write_text('local edit\n')
+                    self.assertEqual(self.git(repo, 'status', '--porcelain', '--ignore-submodules=all'), '')
+                    with self.assertRaisesRegex(ValueError, 'source index'):
+                        check.verify_source(self.src, self.browser, platform='android')
+                    self.assertEqual((repo / 'value').read_text(), 'local edit\n')
+                    self.git(repo, 'update-index', '--no-' + flag, '--', 'value')
+                    self.git(repo, 'restore', '--', 'value')
+
     def test_android_rejects_wrong_v8(self):
         self.prepare_android()
         (self.src / 'v8/value').write_text('unrelated V8 source\n')

@@ -658,6 +658,22 @@ deps = {'src/tool': {'dep_type': 'cipd', 'packages': [
         with self.assertRaisesRegex(ValueError, 'pinned digest'):
             cipd.check_offline_resolutions(lock, pins, required)
 
+    def test_shared_tag_must_match_in_every_installation_directory(self):
+        row = dict(self.pin, version='version:1')
+        lock = self.site / 'resolved-versions.txt'
+        lock.write_text(f"{row['package']}\n{row['version']}\n{row['instance_id']}\n")
+        pins = {'resolvedVersionsSha256': hashlib.sha256(lock.read_bytes()).hexdigest()}
+        required = {'src/first': [row.copy()], 'src/second': [row.copy()]}
+        for complete in (False, True):
+            cipd.check_offline_resolutions(lock, pins, required, complete=complete)
+        for directory in required:
+            with self.subTest(directory=directory):
+                required[directory][0]['instance_id'] = base64.urlsafe_b64encode(b'Z' * 32 + bytes([2])).decode()
+                for complete in (False, True):
+                    with self.assertRaisesRegex(ValueError, 'tag resolution'):
+                        cipd.check_offline_resolutions(lock, pins, required, complete=complete)
+                required[directory][0]['instance_id'] = row['instance_id']
+
     def test_complete_resolutions_reject_a_tag_replaced_by_its_instance(self):
         lock = self.site / 'resolved-versions.txt'
         lock.write_text(f"{self.pin['package']}\n\tversion:1\n\t{self.pin['instance_id']}\n")
