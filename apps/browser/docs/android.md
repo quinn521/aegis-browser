@@ -80,3 +80,27 @@ See [Play Store readiness](./play-store.md). The project currently has no produc
 - building Android in the existing macOS checkout
 
 Related public documents: [Browser README](../README.md) and [fork architecture](./fork-architecture.md).
+
+### Verify CIPD tool payloads
+
+From the product checkout, run the verifier against a synced Chromium checkout.
+The selected profile is `apk`, `internal` (including the instrumentation tools), or `aab` (including bundletool).
+
+```bash
+python3 apps/browser/scripts/ci/android_cipd.py \
+  --source "$CHROMIUM_ROOT/src" \
+  --chromium-commit "$(python3 -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')" \
+  --profile aab
+```
+
+Use the Chromium commit from the product's Android pin even if patches have been applied.
+Keep the depot_tools CIPD client on PATH. Both native x64 and ARM64/QEMU builders use the Linux x64 package set.
+For online verification, put `CIPD_CACHE_DIR` and `TMPDIR` on a volume with space for the packages.
+The verifier opens one reference archive at a time. For offline verification, pass `--archives DIR`
+with the same archives named `<instance-id>.cipd`.
+A successful JSON receipt binds the profile and Chromium commit to the packages whose deployed bytes were checked.
+
+When bumping Chromium, read the Linux x64 package names and versions from that commit's DEPS.
+Resolve the version tags with `cipd ensure-file-resolve`, record the immutable instance IDs in
+`apps/browser/ci-pins/android-cipd-linux-amd64.json`, and update its Chromium commit and DEPS blob
+together. Run the verifier on the new package set before using its receipt.
