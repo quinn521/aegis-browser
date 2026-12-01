@@ -78,8 +78,9 @@ Related public documents: [Browser README](../README.md) and [fork architecture]
 Start in the product Git checkout on Linux, using x64 depot_tools and Python in either native
 x64 userspace or the ARM64 runner's QEMU x64 environment. Set `CHROMIUM_ROOT` to an absolute,
 new directory on the build volume. This preparation uses the Android pin directly.
-The commands export the selected product commit into a private directory. Its scripts, patch series
-and package pins stay together even if the original worktree changes. The selected profile is `apk`, `internal` (including the instrumentation tools), or `aab` (including bundletool).
+Use a dedicated product checkout owned by the build account and keep it exclusive for this job.
+The recipe checks the on-disk input bytes against the selected commit before running its scripts.
+The available profiles are `apk`, `internal` (including instrumentation) and `aab` (including bundletool).
 
 ```bash
 set -euo pipefail
@@ -89,13 +90,26 @@ export CHROMIUM_ROOT="${CHROMIUM_ROOT:?set the absolute path for the new Android
 [[ "$(uname -s)" = Linux ]]
 [[ "$(vpython3 "$(dirname "$(command -v gclient)")/detect_host_arch.py")" = x64 ]]
 cipd version | grep -Fx 'CIPD package name: infra/tools/cipd/linux-amd64'
-# Choose an executable filesystem with space for the archives and decompressed tools.
-job=$(mktemp -d "${ANDROID_JOB_TMPDIR:-${TMPDIR:-/tmp}}/aegis-android.XXXXXXXX")
+cd "$(git rev-parse --show-toplevel)"
 product_head=$(git --no-replace-objects rev-parse --verify 'HEAD^{commit}')
+product_status=$(git status --porcelain --untracked-files=all)
+[[ -z "$product_status" ]]
+# Compare raw bytes, including patch and script line endings, without Git filters.
+git --no-replace-objects ls-tree -rz "$product_head" -- apps/browser |
+  while IFS= read -r -d '' record; do
+    read -r mode type oid <<<"${record%%$'\t'*}"
+    file=${record#*$'\t'}
+    [[ "$type" = blob && -f "$file" && ! -L "$file" ]]
+    [[ "$(git hash-object --no-filters -- "$file")" = "$oid" ]]
+  done
+
+# Create the private job directory under a verified, executable build volume.
+job=$(python3 -IB -c 'from pathlib import Path
+from runpy import run_path
+import sys, tempfile
+parent = run_path("apps/browser/scripts/ci/android_cipd.py")["trusted_build_directory"](Path(sys.argv[1]))
+print(tempfile.mkdtemp(prefix="aegis-android.", dir=parent))' "${ANDROID_JOB_TMPDIR:-${TMPDIR:-/tmp}}")
 printf '%s\n' "$product_head" >"$job/product-head"
-mkdir "$job/product"
-git --no-replace-objects archive "$product_head" apps/browser | tar -x -C "$job/product"
-cd "$job/product"
 android_pin=$(python3 -B -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')
 mkdir -- "$CHROMIUM_ROOT"
 printf '%s\n' "$android_pin" >"$job/android-pin"
@@ -130,7 +144,7 @@ GCLIENT
 Use the Chromium commit from the product's Android pin even if patches have been applied.
 On native x64 and ARM64/QEMU builders, use a checkout synced by Linux x64 gclient with the pinned DEPS bytes.
 The older native ARM64 sync rewrites the gperf selector in DEPS and sets Git's skip-worktree flag.
-On an existing runner, keep the site's `.gclient` and work from the exported product directory.
+On an existing runner, keep the site's `.gclient` and work from the verified product checkout.
 Take the exclusive site lock before comparing or restoring DEPS. The following migration accepts
 the pinned file or the single known gperf substitution and preserves other local edits by stopping.
 

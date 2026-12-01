@@ -36,7 +36,16 @@ def string_literal(node):
         return node.value
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         return string_literal(node.left) + string_literal(node.right)
-    sys.exit("Expected a string literal or concatenation in .gclient")
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        template = string_literal(node.left)
+        # ParseLocalConfig supports Python's literal percent-format operation.
+        # ast.literal_eval accepts data only; calls and variable lookups are rejected.
+        if isinstance(node.right, (ast.Tuple, ast.Dict, ast.Constant)):
+            operand = ast.literal_eval(node.right)
+        else:
+            operand = string_literal(node.right)
+        return template % operand
+    sys.exit("Expected a literal .gclient string expression")
 
 def fields(node):
     entries = {}

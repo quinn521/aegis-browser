@@ -56,7 +56,7 @@ class AndroidCipdTests(unittest.TestCase):
     def write_pins(self):
         self.inputs.write_text(json.dumps({self.subdir: [pin['package'] for pin in self.packages]}))
         self.pins.write_text(json.dumps({'chromiumCommit': self.commit_id, 'depsBlob': self.git('rev-parse', 'HEAD:DEPS'),
-                                        'packages': {self.subdir: self.packages}}))
+                                        'packages': {self.subdir: [dict(pin, version=pin['instance_id']) for pin in self.packages]}}))
 
     def make_archive(self, package, payload, mode, *, version_file=None, link=None):
         archive = self.site / 'reference.cipd'
@@ -563,7 +563,7 @@ PYTHON"""),
     def test_migration_preserves_evaluated_dependency_keys_and_target_tuples(self):
         config, enable = self.migration_fixture()
         prefix = "'src/third_party/' + 'wayland-protocols/gtk'"
-        template = "solutions = [{'name': 'src', 'custom_deps': {%s: 'my-override'}}]\n"
+        template = "solutions = [{'name': 'src', 'custom_deps': {%s: 'my-override', 'src/%%s' %% 'local-dep': 'keep'}}]\n"
         for original, expected in [("('android',)", ('android',)), ("'linux',", ('android', 'linux')),
                                    ("('linux', 'unix')", ('android', 'linux', 'unix'))]:
             with self.subTest(original=original):
@@ -571,6 +571,7 @@ PYTHON"""),
                 enable()
                 first = config.read_text()
                 self.assertEqual(first.count(prefix), 1)
+                self.assertIn("'src/%s' % 'local-dep': 'keep'", first)
                 self.assertNotIn('"src/third_party/wayland-protocols/gtk": None', first)
                 self.assertIn(prefix + ": 'my-override'", first)
                 self.assertEqual(ast.literal_eval(ast.parse(first).body[1].value), expected)
@@ -603,6 +604,18 @@ PYTHON"""),
                 self.pins.write_text(json.dumps(pins))
                 with self.assertRaisesRegex(ValueError, 'DEPS blob|instance ID'):
                     cipd.read_package_pins(self.commit_id)
+
+    def test_immutable_version_must_match_the_resolved_pin(self):
+        pins = json.loads(self.pins.read_text())
+        row = pins['packages'][self.subdir][0]
+        row['version'] = base64.urlsafe_b64encode(b'X' * 32 + bytes([2])).decode()
+        self.pins.write_text(json.dumps(pins))
+        with patch.object(cipd, 'PINS', self.pins):
+            with self.assertRaisesRegex(ValueError, 'Immutable CIPD version'):
+                cipd.read_package_pins(self.commit_id)
+            row['version'] = 'version:1.0'
+            self.pins.write_text(json.dumps(pins))
+            self.assertEqual(cipd.read_package_pins(self.commit_id), pins)
 
     def test_installed_stream_checks_descriptor_identity_before_reading(self):
         expected = self.payload.lstat()

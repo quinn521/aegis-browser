@@ -217,6 +217,11 @@ def read_package_pins(chromium_commit):
             if (not isinstance(identity, str) or not re.fullmatch(r'[A-Za-z0-9_-]{44}', identity)
                     or base64.urlsafe_b64decode(identity)[-1] != 2):
                 raise ValueError(f'Invalid CIPD SHA-256 instance ID: {directory}')
+            version = pin.get('version')
+            if not isinstance(version, str) or not version:
+                raise ValueError(f'Missing CIPD version selector: {directory}')
+            if re.fullmatch(r'(?:[A-Za-z0-9_-]{44}|[a-fA-F0-9]{40})', version) and version != identity:
+                raise ValueError(f'Immutable CIPD version differs from its instance ID: {directory}')
     return pins
 
 
@@ -237,19 +242,8 @@ def required_packages(pins, profile):
     return selected
 
 
-def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, archives=None, site_root=None):
-    source = source.resolve(strict=True)
-    pins = read_package_pins(chromium_commit)
-    git = shutil.which('git')
-    cipd = shutil.which('cipd')
-    if not git or not cipd:
-        raise ValueError('Android package verification requires Git and the depot_tools CIPD client')
-    site = site_root.resolve(strict=True) if site_root is not None else source.parent
-    parent = snapshot_parent.resolve(strict=True)
-    info = parent.stat()
-    if (not stat.S_ISDIR(info.st_mode) or parent.is_relative_to(site) or parent.is_relative_to(source) or
-            (os.name == 'posix' and (info.st_uid != os.geteuid() or info.st_mode & 0o077))):
-        raise ValueError('Use a private job directory outside the Chromium installation for tool snapshots')
+def trusted_build_directory(path):
+    parent = path.resolve(strict=True)
     if os.name == 'posix':
         # Walk from the filesystem root so an untrusted parent cannot replace
         # a directory whose ownership or sticky bit we have already checked.
@@ -258,6 +252,29 @@ def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, 
             if (not stat.S_ISDIR(entry.st_mode) or entry.st_uid not in (0, os.geteuid()) or
                     (entry.st_mode & 0o022 and not entry.st_mode & stat.S_ISVTX)):
                 raise ValueError(f'Untrusted tool snapshot directory: {directory}')
+    return parent
+
+
+def private_job_directory(snapshot_parent):
+    parent = snapshot_parent.resolve(strict=True)
+    info = parent.stat()
+    if (not stat.S_ISDIR(info.st_mode) or
+            (os.name == 'posix' and (info.st_uid != os.geteuid() or info.st_mode & 0o077))):
+        raise ValueError('Use a private job directory for tool snapshots')
+    return trusted_build_directory(parent)
+
+
+def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, archives=None, site_root=None):
+    source = source.resolve(strict=True)
+    pins = read_package_pins(chromium_commit)
+    git = shutil.which('git')
+    cipd = shutil.which('cipd')
+    if not git or not cipd:
+        raise ValueError('Android package verification requires Git and the depot_tools CIPD client')
+    site = site_root.resolve(strict=True) if site_root is not None else source.parent
+    parent = private_job_directory(snapshot_parent)
+    if parent.is_relative_to(site) or parent.is_relative_to(source):
+        raise ValueError('Use a private job directory outside the Chromium installation for tool snapshots')
     with read_site(site):
         # Rename only the verified tree into place. TemporaryDirectory removes
         # partial output on errors, including interruption during a package copy.
