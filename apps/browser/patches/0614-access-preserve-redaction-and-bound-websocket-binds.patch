@@ -1,0 +1,164 @@
+From 66194a08eb77fd070b20cd236889c78b99a0162b Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 06:29:24 +0800
+Subject: [PATCH] Preserve structured log authorities and charge outstanding
+ WebSocket context binds
+
+---
+ .../browser/aegis/access/access_core_log.cc   | 38 ++++++++++++++++---
+ .../aegis/access/access_core_log_unittest.cc  |  7 +++-
+ .../access_proxying_url_loader_factory.cc     | 30 +++++++++++++--
+ 3 files changed, 66 insertions(+), 9 deletions(-)
+
+diff --git a/chrome/browser/aegis/access/access_core_log.cc b/chrome/browser/aegis/access/access_core_log.cc
+index 3efd911ae34d22c9940f6c29533ee61e5cbb060a..23ebc9ae5ef1c225be82e9ecf3ed1ca4a32fe458 100644
+--- a/chrome/browser/aegis/access/access_core_log.cc
++++ b/chrome/browser/aegis/access/access_core_log.cc
+@@ -654,11 +654,22 @@ class ProtectedValues {
+         value.remove_prefix(3);
+     }
+     const size_t space = value.find(' ');
+-    const size_t boundary = encoded ? std::min(space, value.find("%20")) : space;
+-    const auto target = value.substr(0, boundary);
+-    const std::string interpreted =
+-        encoded ? TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(target))
+-                : std::string(target);
++    auto target = value.substr(0, space);
++    if (encoded) {
++      const size_t escaped_space = target.find("%20");
++      if (escaped_space != target.npos) {
++        AddQueryTarget(target, /*allow_bare_endpoint=*/false);
++        const auto decoded_target =
++            TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(target));
++        AddQueryTarget(decoded_target, /*allow_bare_endpoint=*/false);
++        target = target.substr(0, escaped_space);
++      }
++    } else if (space != value.npos) {
++      AddBracketedQueryHost(value);
++    }
++    const std::string interpreted = encoded
++        ? TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(target))
++        : std::string(target);
+     AddQueryTarget(target, CanDeriveBareEndpoint(interpreted));
+   }
+ 
+@@ -710,6 +721,23 @@ class ProtectedValues {
+            !HasUriScheme(value.substr(0, at));
+   }
+ 
++  void AddBracketedQueryHost(std::string_view value) {
++    auto endpoint = WithoutTargetTransport(value);
++    const auto userinfo = endpoint.find('@');
++    if (userinfo < endpoint.find(' ') && userinfo < endpoint.find('[') &&
++        CanDeriveBareEndpoint(value)) {
++      endpoint.remove_prefix(userinfo + 1);
++    }
++    if (!endpoint.starts_with('['))
++      return;
++    const auto close = endpoint.find(']');
++    if (close == endpoint.npos)
++      return;
++    const auto suffix = endpoint.substr(close + 1);
++    if (ValidOptionalPort(suffix.substr(0, suffix.find(' '))))
++      AddBareEndpointHost(endpoint.substr(0, close + 1));
++  }
++
+   void AddBareEndpointHost(std::string_view authority) {
+     const auto userinfo = authority.rfind('@');
+     const auto endpoint = userinfo == authority.npos
+diff --git a/chrome/browser/aegis/access/access_core_log_unittest.cc b/chrome/browser/aegis/access/access_core_log_unittest.cc
+index 2e172c2d5dbb7794d2c15936258e9dbf9eff7a06..6fcff9df537c22cc4e0e860c17915c9a5bd6e8bd 100644
+--- a/chrome/browser/aegis/access/access_core_log_unittest.cc
++++ b/chrome/browser/aegis/access/access_core_log_unittest.cc
+@@ -172,9 +172,12 @@ TEST(AccessCoreLogTest, ProtectsOutboundCredentialsAndDecodedQueryValues) {
+       "&plain=Ws://plain-secret.example:80/path"
+       "&custom=custom://custom-secret.example./path"
+       "&userinfo=user@userinfo-secret.example:8443"
++      "&escaped-userinfo=https://account%20team@encoded-userinfo.example/path"
++      "&encoded-url=https%3A%2F%2Faccount%20team%40encoded-url.example%2Fpath"
+       "&spaced=%C2%A0trimmed-secret.example%C2%A0"
+       "&bracket=[bracketed-secret.example]:8443"
+       "&padded=[%20padded-secret.example%20]:8443"
++      "&padded-authority=account@[%20bracketed-userinfo.example%20]:8443"
+       "&zone=[fe80::1%25en0]:8443"
+       "&next6=https://[2001:0db8:0:0:0:0:0:1]:65536/path"
+       "&peer=[2001:0db8:0:0:0:0:0:2]"
+@@ -198,8 +201,10 @@ TEST(AccessCoreLogTest, ProtectsOutboundCredentialsAndDecodedQueryValues) {
+        {"SYNTHETIC-USER-ID.example:443", "hidden-host:443",
+         "callback.example:443", "socket-secret.example:443",
+         "plain-secret.example:80", "custom-secret.example:443",
+-        "userinfo-secret.example:8443", "trimmed-secret.example:443",
++        "userinfo-secret.example:8443", "encoded-userinfo.example:443",
++        "encoded-url.example:443", "trimmed-secret.example:443",
+         "bracketed-secret.example:8443", "padded-secret.example:8443",
++        "bracketed-userinfo.example:8443",
+         "[fe80::1]:443", "tcp:[2001:0db8::1]:443", "tcp:[2001:db8::2]:443",
+         "tcp:[2001:db8::7]:443", "private.example:443", "tcp:192.0.2.1:443",
+         "tcp:[::ffff:c000:202]:443", "target-secret.example:443",
+diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
+index 24595f20d87618332e82baa795d42f5dd3f341b2..5d359f9d6e6a188eaee8db280e1ff2738b617a05 100644
+--- a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
++++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
+@@ -356,6 +356,21 @@ class BrowserContextData : public base::SupportsUserData::Data {
+       Profile* profile,
+       const AccessWebSocketPreparation* preparation);
+   static size_t PendingWebSocketPreparationsForTesting(Profile* profile);
++  static base::ScopedClosureRunner ReserveWebSocketContextBind(
++      Profile* profile) {
++    auto* self = GetOrCreate(profile);
++    if (self->pending_websocket_context_binds_ >=
++        kMaxPendingWebSocketPreparations) {
++      return {};
++    }
++    ++self->pending_websocket_context_binds_;
++    return base::ScopedClosureRunner(base::BindOnce(
++        [](base::WeakPtr<BrowserContextData> context) {
++          if (context)
++            --context->pending_websocket_context_binds_;
++        },
++        self->weak_factory_.GetWeakPtr()));
++  }
+   static void RequestWebSocketClose(
+       Profile* profile,
+       const std::string& id,
+@@ -601,6 +616,8 @@ class BrowserContextData : public base::SupportsUserData::Data {
+   std::map<uint64_t, std::unique_ptr<PendingDocumentFactory>> pending_documents_;
+   uint64_t next_pending_id_ = 0;
+ #if BUILDFLAG(IS_MAC)
++  static constexpr size_t kMaxPendingWebSocketPreparations = 128;
++  size_t pending_websocket_context_binds_ = 0;
+   std::map<const AccessWebSocketPreparation*,
+            scoped_refptr<AccessWebSocketPreparation>>
+       pending_websocket_preparations_;
+@@ -937,13 +954,21 @@ class AccessWebSocketPreparation
+       Finish(net::ERR_NETWORK_CHANGED);
+       return;
+     }
++    auto bind_slot =
++        BrowserContextData::ReserveWebSocketContextBind(profile_.get());
++    if (!bind_slot) {
++      Finish(net::ERR_INSUFFICIENT_RESOURCES);
++      return;
++    }
+     transport->BindPrivateContext(
+         metadata_.owner, process->GetStoragePartition()->GetNetworkContext(),
+         base::BindOnce(&AccessWebSocketPreparation::OnContextBound,
+-                       weak_factory_.GetWeakPtr()));
++                       weak_factory_.GetWeakPtr(), std::move(bind_slot)));
+   }
+ 
+-  void OnContextBound(std::shared_ptr<AccessPrivateContextClient> context) {
++  void OnContextBound(base::ScopedClosureRunner bind_slot,
++                      std::shared_ptr<AccessPrivateContextClient> context) {
++    bind_slot.RunAndReset();
+     auto* process = CurrentProcess();
+     if (!context || !process || !CanDispatch()) {
+       Finish(net::ERR_NETWORK_CHANGED);
+@@ -1222,7 +1247,6 @@ bool BrowserContextData::ReserveWebSocketPreparation(
+     Profile* profile,
+     scoped_refptr<AccessWebSocketPreparation> preparation) {
+   auto& pending = GetOrCreate(profile)->pending_websocket_preparations_;
+-  constexpr size_t kMaxPendingWebSocketPreparations = 128;
+   if (pending.size() >= kMaxPendingWebSocketPreparations)
+     return false;
+   const auto* key = preparation.get();

@@ -356,6 +356,21 @@ class BrowserContextData : public base::SupportsUserData::Data {
       Profile* profile,
       const AccessWebSocketPreparation* preparation);
   static size_t PendingWebSocketPreparationsForTesting(Profile* profile);
+  static base::ScopedClosureRunner ReserveWebSocketContextBind(
+      Profile* profile) {
+    auto* self = GetOrCreate(profile);
+    if (self->pending_websocket_context_binds_ >=
+        kMaxPendingWebSocketPreparations) {
+      return {};
+    }
+    ++self->pending_websocket_context_binds_;
+    return base::ScopedClosureRunner(base::BindOnce(
+        [](base::WeakPtr<BrowserContextData> context) {
+          if (context)
+            --context->pending_websocket_context_binds_;
+        },
+        self->weak_factory_.GetWeakPtr()));
+  }
   static void RequestWebSocketClose(
       Profile* profile,
       const std::string& id,
@@ -601,6 +616,8 @@ class BrowserContextData : public base::SupportsUserData::Data {
   std::map<uint64_t, std::unique_ptr<PendingDocumentFactory>> pending_documents_;
   uint64_t next_pending_id_ = 0;
 #if BUILDFLAG(IS_MAC)
+  static constexpr size_t kMaxPendingWebSocketPreparations = 128;
+  size_t pending_websocket_context_binds_ = 0;
   std::map<const AccessWebSocketPreparation*,
            scoped_refptr<AccessWebSocketPreparation>>
       pending_websocket_preparations_;
@@ -937,13 +954,21 @@ class AccessWebSocketPreparation
       Finish(net::ERR_NETWORK_CHANGED);
       return;
     }
+    auto bind_slot =
+        BrowserContextData::ReserveWebSocketContextBind(profile_.get());
+    if (!bind_slot) {
+      Finish(net::ERR_INSUFFICIENT_RESOURCES);
+      return;
+    }
     transport->BindPrivateContext(
         metadata_.owner, process->GetStoragePartition()->GetNetworkContext(),
         base::BindOnce(&AccessWebSocketPreparation::OnContextBound,
-                       weak_factory_.GetWeakPtr()));
+                       weak_factory_.GetWeakPtr(), std::move(bind_slot)));
   }
 
-  void OnContextBound(std::shared_ptr<AccessPrivateContextClient> context) {
+  void OnContextBound(base::ScopedClosureRunner bind_slot,
+                      std::shared_ptr<AccessPrivateContextClient> context) {
+    bind_slot.RunAndReset();
     auto* process = CurrentProcess();
     if (!context || !process || !CanDispatch()) {
       Finish(net::ERR_NETWORK_CHANGED);
@@ -1222,7 +1247,6 @@ bool BrowserContextData::ReserveWebSocketPreparation(
     Profile* profile,
     scoped_refptr<AccessWebSocketPreparation> preparation) {
   auto& pending = GetOrCreate(profile)->pending_websocket_preparations_;
-  constexpr size_t kMaxPendingWebSocketPreparations = 128;
   if (pending.size() >= kMaxPendingWebSocketPreparations)
     return false;
   const auto* key = preparation.get();

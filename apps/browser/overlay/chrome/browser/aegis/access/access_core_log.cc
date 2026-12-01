@@ -654,11 +654,22 @@ class ProtectedValues {
         value.remove_prefix(3);
     }
     const size_t space = value.find(' ');
-    const size_t boundary = encoded ? std::min(space, value.find("%20")) : space;
-    const auto target = value.substr(0, boundary);
-    const std::string interpreted =
-        encoded ? TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(target))
-                : std::string(target);
+    auto target = value.substr(0, space);
+    if (encoded) {
+      const size_t escaped_space = target.find("%20");
+      if (escaped_space != target.npos) {
+        AddQueryTarget(target, /*allow_bare_endpoint=*/false);
+        const auto decoded_target =
+            TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(target));
+        AddQueryTarget(decoded_target, /*allow_bare_endpoint=*/false);
+        target = target.substr(0, escaped_space);
+      }
+    } else if (space != value.npos) {
+      AddBracketedQueryHost(value);
+    }
+    const std::string interpreted = encoded
+        ? TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(target))
+        : std::string(target);
     AddQueryTarget(target, CanDeriveBareEndpoint(interpreted));
   }
 
@@ -708,6 +719,23 @@ class ProtectedValues {
     const auto at = value.rfind('@');
     return at == value.npos || WithoutTargetTransport(value).size() != value.size() ||
            !HasUriScheme(value.substr(0, at));
+  }
+
+  void AddBracketedQueryHost(std::string_view value) {
+    auto endpoint = WithoutTargetTransport(value);
+    const auto userinfo = endpoint.find('@');
+    if (userinfo < endpoint.find(' ') && userinfo < endpoint.find('[') &&
+        CanDeriveBareEndpoint(value)) {
+      endpoint.remove_prefix(userinfo + 1);
+    }
+    if (!endpoint.starts_with('['))
+      return;
+    const auto close = endpoint.find(']');
+    if (close == endpoint.npos)
+      return;
+    const auto suffix = endpoint.substr(close + 1);
+    if (ValidOptionalPort(suffix.substr(0, suffix.find(' '))))
+      AddBareEndpointHost(endpoint.substr(0, close + 1));
   }
 
   void AddBareEndpointHost(std::string_view authority) {

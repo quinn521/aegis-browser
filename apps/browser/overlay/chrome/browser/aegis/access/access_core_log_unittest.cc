@@ -172,9 +172,12 @@ TEST(AccessCoreLogTest, ProtectsOutboundCredentialsAndDecodedQueryValues) {
       "&plain=Ws://plain-secret.example:80/path"
       "&custom=custom://custom-secret.example./path"
       "&userinfo=user@userinfo-secret.example:8443"
+      "&escaped-userinfo=https://account%20team@encoded-userinfo.example/path"
+      "&encoded-url=https%3A%2F%2Faccount%20team%40encoded-url.example%2Fpath"
       "&spaced=%C2%A0trimmed-secret.example%C2%A0"
       "&bracket=[bracketed-secret.example]:8443"
       "&padded=[%20padded-secret.example%20]:8443"
+      "&padded-authority=account@[%20bracketed-userinfo.example%20]:8443"
       "&zone=[fe80::1%25en0]:8443"
       "&next6=https://[2001:0db8:0:0:0:0:0:1]:65536/path"
       "&peer=[2001:0db8:0:0:0:0:0:2]"
@@ -198,8 +201,10 @@ TEST(AccessCoreLogTest, ProtectsOutboundCredentialsAndDecodedQueryValues) {
        {"SYNTHETIC-USER-ID.example:443", "hidden-host:443",
         "callback.example:443", "socket-secret.example:443",
         "plain-secret.example:80", "custom-secret.example:443",
-        "userinfo-secret.example:8443", "trimmed-secret.example:443",
+        "userinfo-secret.example:8443", "encoded-userinfo.example:443",
+        "encoded-url.example:443", "trimmed-secret.example:443",
         "bracketed-secret.example:8443", "padded-secret.example:8443",
+        "bracketed-userinfo.example:8443",
         "[fe80::1]:443", "tcp:[2001:0db8::1]:443", "tcp:[2001:db8::2]:443",
         "tcp:[2001:db8::7]:443", "private.example:443", "tcp:192.0.2.1:443",
         "tcp:[::ffff:c000:202]:443", "target-secret.example:443",
