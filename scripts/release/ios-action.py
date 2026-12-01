@@ -288,8 +288,10 @@ def private_beta_preflight():
     operation = 'verify-external' if manifest['details'].get('externalBetaNodes') else 'verify-internal'
     if operation == 'verify-internal':
         verify_args = ['--expected-quota', manifest['details'].get('privateBetaQuotaState', 'verified')]
+    verifier_env = {key: os.environ[key] for key in ('SSH_AUTH_SOCK', 'AEGIS_IOS_BETA_APPROVED_CATALOGUES')
+                    if key in os.environ}
     run(sys.executable, Path(__file__).with_name('private-beta-inputs.py'), operation,
-        '--ipa', directory() / ipa, *verify_args, environment={})
+        '--ipa', directory() / ipa, *verify_args, environment=verifier_env)
     output('manifest_sha256', digest)
 
 

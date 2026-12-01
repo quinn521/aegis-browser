@@ -751,6 +751,30 @@ class ReleaseTest < ReleaseFixture
     assert_equal false, authenticated
   end
 
+  def test_direct_private_beta_upload_rechecks_the_allowance_before_authenticating
+    req, original = package('ios', destination: 'testflight', profile: 'beta', signing_mode: 'manual')
+    receipt = AegisRelease::Receipt.verify(req, original)
+    receipt.fetch('details').merge!('privateBetaTestNode' => true, 'privateBetaQuotaState' => 'verified')
+    flow = fixture_pipeline(req, FakeApple.new)
+    checked = false
+    test = self
+    flow.define_singleton_method(:run) do |*args, **options|
+      if args.include?('verify-internal')
+        checked = true
+        test.assert_equal 'verified', args[args.index('--expected-quota') + 1]
+        test.assert options.fetch(:clean_env)
+        test.assert_empty(options.fetch(:env).keys - %w[AEGIS_IOS_BETA_APPROVED_CATALOGUES SSH_AUTH_SOCK])
+        raise AegisRelease::Error, 'account revoked'
+      end
+      true
+    end
+    flow.define_singleton_method(:store) { test.flunk 'store credentials reached before successful verification' }
+    AegisRelease::Receipt.stub(:verify, receipt) do
+      assert_raises(AegisRelease::Error) { flow.upload(original) }
+    end
+    assert checked
+  end
+
   def test_uncertain_testflight_outcome_preserves_attempt_and_blocks_blind_retry
     req, sha = package('ios', destination: 'testflight')
     apple = FakeApple.new

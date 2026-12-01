@@ -55,7 +55,7 @@ private func run() throws {
     let args = Array(CommandLine.arguments.dropFirst())
     guard let mode = args.first,
           (mode == "grant" ? args.count == 2 : args.count == 1),
-          ["seal", "open", "verify", "package", "package-internal", "verify-package", "open-internal", "grant"].contains(mode),
+          ["seal", "open", "verify", "package", "package-internal", "verify-package", "open-internal", "open-external", "grant"].contains(mode),
           ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == nil,
           isatty(STDIN_FILENO) == 0,
           ["verify", "verify-package"].contains(args[0]) || isatty(STDOUT_FILENO) == 0 else { throw VaultFailure.refused }
@@ -94,6 +94,7 @@ private func run() throws {
         let context = delivery ? deviceHeader : header
         let prefixSize = context.count + (delivery ? 32 : 0)
         guard mode != "open-internal" || internalBeta,
+              mode != "open-external" || !internalBeta,
               data.starts(with: context), data.count > prefixSize + 28 else { throw VaultFailure.malformed }
         let prefix = data.prefix(prefixSize)
         let id = Data(prefix.dropFirst(context.count))
@@ -101,7 +102,7 @@ private func run() throws {
         let box = try AES.GCM.SealedBox(combined: data.dropFirst(prefixSize))
         let raw = try AES.GCM.open(box, using: key, authenticating: prefix)
         guard !raw.isEmpty, raw.count <= (internalBeta ? 150_000 : maximum) else { throw VaultFailure.malformed }
-        if mode == "open" || mode == "open-internal" { try FileHandle.standardOutput.write(contentsOf: raw) }
+        if ["open", "open-internal", "open-external"].contains(mode) { try FileHandle.standardOutput.write(contentsOf: raw) }
         if mode == "grant" {
             let request = try FileHandle(forReadingFrom: URL(fileURLWithPath: args[1]))
             defer { try? request.close() }

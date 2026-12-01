@@ -33,11 +33,12 @@ module AegisRelease
   end
 
   # Capture failures without echoing credential-bearing command output or arguments.
-  def self.command(executable, *arguments, cwd: ROOT, env: {}, binary: false)
+  def self.command(executable, *arguments, cwd: ROOT, env: {}, binary: false, clean_env: false)
     # Ruby's [executable, argv0] form always uses exec, including zero arguments.
     # Metacharacters therefore remain literal bytes and never select a shell.
     stdout, stderr, status = Open3.capture3({ 'PYTHONDONTWRITEBYTECODE' => '1' }.merge(env),
-                                           [executable, executable], *arguments, chdir: cwd, binmode: binary)
+                                           [executable, executable], *arguments, chdir: cwd, binmode: binary,
+                                           unsetenv_others: clean_env)
     unless status.success?
       detail = [stdout, stderr].compact.map { |chunk| chunk.to_s.strip }.reject(&:empty?).last
       detail = detail.lines.map(&:strip).reject(&:empty?).last if detail
@@ -269,8 +270,8 @@ module AegisRelease
       value
     end
 
-    def run(*argv, env: {})
-      AegisRelease.command(*argv, cwd: request.root, env: env)
+    def run(*argv, env: {}, clean_env: false)
+      AegisRelease.command(*argv, cwd: request.root, env: env, clean_env: clean_env)
       true
     end
 
@@ -543,6 +544,16 @@ module AegisRelease
           verification_args.concat(audience)
         end
         run('python3', File.join(request.root, 'scripts/release/verify-signed-ios.py'), path, request.version, request.build, request.profile, *verification_args)
+        unless audience.empty?
+          verifier = File.join(request.root, 'scripts/release/private-beta-inputs.py')
+          opts = if details['externalBetaNodes']
+                   ['verify-external']
+                 else
+                   ['verify-internal', '--expected-quota', details.fetch('privateBetaQuotaState', 'verified')]
+                 end
+          run('/usr/bin/python3', '-B', verifier, *opts, '--ipa', path,
+              env: ENV.to_h.slice('SSH_AUTH_SOCK', 'AEGIS_IOS_BETA_APPROVED_CATALOGUES'), clean_env: true)
+        end
         client = store
         client.authenticate
         result = Journal.new(request, expected_digest).perform('apple-upload') do

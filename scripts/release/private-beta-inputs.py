@@ -125,9 +125,14 @@ def prepare_internal(raw):
         for row in record['routes']:
             if not isinstance(row, dict) or 'uri' not in row or row.keys() - {'uri', 'source', 'quotaBytes'}:
                 raise ValueError('Unexpected internal Beta route')
-            connections.append({'uri': row['uri']})
-        routes = external_beta_nodes.rotate_test_default(json.dumps(connections).encode())
-        return json.dumps(dict(routes=json.loads(routes), quota='unknown'), separators=(',', ':')).encode()
+            connections.append({key: row[key] for key in ('uri', 'quotaBytes') if key in row})
+        routes = json.loads(external_beta_nodes.rotate_test_default(json.dumps(connections).encode()))
+        replacement, _ = catalogue.validated_route(routes[0]['uri'])
+        for row in routes:
+            identity, _ = catalogue.validated_route(row['uri'])
+            if identity == replacement:
+                row.pop('quotaBytes', None)
+        return json.dumps(dict(routes=routes, quota='unknown'), separators=(',', ':')).encode()
     if record.keys() != {'anchor', 'routes', 'subscription'}:
         raise ValueError('Unexpected private quota metadata')
     anchor = record['anchor']
@@ -177,7 +182,8 @@ def require_live_authority(sealed):
     result = subprocess.run(  # nosec B603 — fixed forced-command alias, digest only on stdin
         ['/usr/bin/ssh', '-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oForwardAgent=no',
          '-oClearAllForwardings=yes', '-oConnectTimeout=5', 'aegis-ios-beta-quota'],
-        input=digest + b'\n', capture_output=True, timeout=35, check=False)
+        input=digest + b'\n', capture_output=True, timeout=35, check=False,
+        env={key: os.environ[key] for key in ('SSH_AUTH_SOCK',) if key in os.environ})
     if result.returncode or result.stdout != b'quota-valid ' + digest + b'\n':
         raise ValueError('Fresh verification of the new quota account is required')
 
@@ -202,12 +208,34 @@ def serve_quota():
     sys.stdout.buffer.write(b'quota-valid ' + digest)
 
 
+def require_approved_catalogue(raw, internal):
+    pins = json.loads(os.environ.get('AEGIS_IOS_BETA_APPROVED_CATALOGUES', '{}'), object_pairs_hook=unique_object)
+    audience = 'internal' if internal else 'external'
+    if not isinstance(pins, dict) or pins.get(audience) != hashlib.sha256(raw).hexdigest():
+        raise ValueError('This Beta catalogue has not been authenticated and approved by the operator')
+
+
+def approved_digest(raw, internal):
+    if os.environ.get('GITHUB_ACTIONS') or sys.stdin.isatty():
+        raise ValueError('Catalogue approval requires a private operator pipe')
+    sealed = external_beta_nodes.envelope(raw, internal)
+    vault = Path.home() / 'Library/Application Support/Aegis/PrivateAccess/bin/catalogue-delivery'
+    operation = 'open-internal' if internal else 'open-external'
+    clear = subprocess.run(  # nosec B603 — operator Keychain access, private pipes only
+        [str(vault), operation], input=sealed, capture_output=True, timeout=10, check=True).stdout
+    canonical = prepare_internal(clear) if internal else external_beta_nodes.rotate_test_default(clear)
+    if clear != canonical:
+        raise ValueError('Decrypted catalogue is not the approved canonical format')
+    return hashlib.sha256(sealed).hexdigest()
+
+
 def stage_sealed(directory, internal):
     if not directory or directory.is_symlink() or not directory.is_dir() or directory.stat().st_mode & 0o077:
         raise ValueError('Private directory required')
     filename = 'internal-beta.sealed' if internal else 'external-beta.sealed'
     limit = external_beta_nodes.MAX_INTERNAL_BYTES if internal else external_beta_nodes.MAX_SEALED_BYTES
     raw = external_beta_nodes.envelope(catalogue.read_private(private_input_root() / filename, limit), internal)
+    require_approved_catalogue(raw, internal)
     if internal:
         mode = 'unavailable' if raw.startswith(external_beta_nodes.UNKNOWN_QUOTA_HEADER) else 'verified'
         if mode == 'verified':
@@ -236,6 +264,7 @@ def verify_sealed(ipa, directory, internal, expected_quota=None):
                 or info.get('TFInternalTestingOnly', False) is not internal):
             raise ValueError('Incorrect Beta audience')
         data = external_beta_nodes.verify_archive(archive, root, not internal, internal=internal)
+    require_approved_catalogue(data, internal)
     if directory and data != (directory / 'nodes.sealed').read_bytes():
         raise ValueError('Beta catalogue differs from signing input')
     if internal:
@@ -250,7 +279,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', choices=('quota', 'stage-external', 'verify-external',
                                               'rotate-external', 'prepare-internal', 'stage-internal',
-                                              'verify-internal', 'serve-quota'))
+                                              'verify-internal', 'serve-quota', 'approve-internal', 'approve-external'))
     parser.add_argument('--directory', type=Path)
     parser.add_argument('--ipa', type=Path)
     parser.add_argument('--expected-quota', choices=('verified', 'unavailable'))
@@ -263,6 +292,9 @@ if __name__ == '__main__':
                 sys.stdout.buffer.write(prepare_internal(sys.stdin.buffer.read(150_001)))
             else:
                 sys.stdout.buffer.write(external_beta_nodes.rotate_test_default(sys.stdin.buffer.read(catalogue.MAX_RESOURCE_BYTES + 1)))
+        elif args.operation in ('approve-internal', 'approve-external'):
+            print(approved_digest(sys.stdin.buffer.read(external_beta_nodes.MAX_INTERNAL_BYTES + 1),
+                                  args.operation == 'approve-internal'))
         elif args.operation in ('stage-external', 'stage-internal'):
             stage_sealed(args.directory, args.operation == 'stage-internal')
         elif args.operation in ('verify-external', 'verify-internal'):

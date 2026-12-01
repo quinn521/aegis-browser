@@ -5,6 +5,7 @@ import io
 import http.client
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import runpy
@@ -26,12 +27,23 @@ QUOTA = json.dumps({'subscriptionInfoURL': 'https://example.invalid/sub/test?for
 
 
 class PrivateBetaTests(unittest.TestCase):
+    def approval(self, box, audience='internal'):
+        pins = {audience: hashlib.sha256(box).hexdigest()}
+        return patch.dict(os.environ, {'AEGIS_IOS_BETA_APPROVED_CATALOGUES': json.dumps(pins)})
+
     def test_internal_beta_without_quota_keeps_the_test_route_and_skips_live_quota(self):
         target = ('vless://550e8400-e29b-41d4-a716-446655440001@test.example:443?type=tcp'
                   '&security=reality&flow=xtls-rprx-vision&sni=test.example&sid=abcd&pbk=' + 'A' * 43)
         rows = [{'uri': target, 'source': 'downloads', 'quotaBytes': 999}]
         prepared = json.loads(beta.prepare_internal(json.dumps({'routes': rows}).encode()))
         self.assertEqual(prepared, {'routes': [{'uri': target}], 'quota': 'unknown'})
+        for invalid in (0, -1, '999', True):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                beta.prepare_internal(json.dumps({'routes': [dict(rows[0], quotaBytes=invalid)]}).encode())
+        other = {'uri': 'trojan://550e8400-e29b-41d4-a716-446655440002@test.example:443?sni=test.example',
+                 'quotaBytes': 7000}
+        prepared = json.loads(beta.prepare_internal(json.dumps({'routes': [*rows, other]}).encode()))
+        self.assertEqual(prepared['routes'], [{'uri': target}, other])
         with self.assertRaises(ValueError):
             beta.prepare_internal(json.dumps({'routes': rows, 'subscription': {}}).encode())
         with tempfile.TemporaryDirectory() as temporary:
@@ -42,16 +54,28 @@ class PrivateBetaTests(unittest.TestCase):
             asset.write_bytes(beta.external_beta_nodes.UNKNOWN_QUOTA_HEADER + bytes(range(78)))
             asset.chmod(0o600)
             with patch.object(beta, 'private_input_root', return_value=root), patch.object(beta, 'require_live_authority') as live:
-                beta.stage_sealed(out, True)
+                with self.approval(asset.read_bytes()):
+                    beta.stage_sealed(out, True)
                 live.assert_not_called()
                 self.assertEqual((out / 'quota-state').read_text(), 'unavailable')
                 self.assertEqual((out / 'nodes.sealed').read_bytes(), asset.read_bytes())
                 (out / 'nodes.sealed').unlink()
                 asset.write_bytes(beta.external_beta_nodes.INTERNAL_HEADER + bytes(range(78)))
                 live.side_effect = ValueError('account exhausted')
-                with self.assertRaises(ValueError):
+                with self.approval(asset.read_bytes()), self.assertRaisesRegex(ValueError, 'account exhausted'):
                     beta.stage_sealed(out, True)
                 self.assertFalse((out / 'nodes.sealed').exists())
+
+    def test_wrong_operator_digest_rejects_a_well_formed_envelope_in_both_audiences(self):
+        for internal, header in ((False, beta.external_beta_nodes.HEADER), (True, beta.external_beta_nodes.UNKNOWN_QUOTA_HEADER)):
+            raw = header + bytes(range(80))
+            audience = 'internal' if internal else 'external'
+            with self.approval(raw, audience):
+                beta.require_approved_catalogue(raw, internal)
+                with self.assertRaises(ValueError):
+                    beta.require_approved_catalogue(raw[:-1] + b'X', internal)
+                with self.assertRaises(ValueError):
+                    beta.require_approved_catalogue(raw, not internal)
 
     def test_default_rotation_preserves_the_new_allowance_and_other_routes(self):
         def vision(host, identity):
@@ -200,7 +224,7 @@ class PrivateBetaTests(unittest.TestCase):
                                              box + b'X' if change == 'different' else box)
                         if change == 'extra':
                             archive.writestr(root + 'PlugIns/Test.appex/' + beta.external_beta_nodes.INTERNAL_RESOURCE, box)
-                    with patch.object(beta, 'require_live_authority') as check:
+                    with self.approval(box), patch.object(beta, 'require_live_authority') as check:
                         if change == 'valid':
                             beta.verify_sealed(ipa, directory, True, 'verified')
                             check.assert_called_once_with(box)
@@ -313,7 +337,7 @@ class PrivateBetaTests(unittest.TestCase):
             asset.chmod(0o600)
             (directory / 'nodes.sealed').write_bytes(b'preserve')
             (directory / 'quota-state').write_text('verified')
-            with patch.object(beta, 'private_input_root', return_value=directory), self.assertRaises(FileExistsError):
+            with self.approval(asset.read_bytes()), patch.object(beta, 'private_input_root', return_value=directory), self.assertRaises(FileExistsError):
                 beta.stage_sealed(directory, True)
             self.assertEqual((directory / 'nodes.sealed').read_bytes(), b'preserve')
             self.assertEqual((directory / 'quota-state').read_text(), 'verified')

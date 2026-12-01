@@ -336,6 +336,7 @@ jobs:
       RELEASE_STAGE: package
       RELEASE_OPERATION: ${{ needs.admission.outputs.operation }}
       AEGIS_IOS_BETA_TEST_NODE_ENABLED: ${{ needs.admission.outputs.private_beta }}
+      AEGIS_IOS_BETA_APPROVED_CATALOGUES: ${{ vars.AEGIS_IOS_BETA_APPROVED_CATALOGUES }}
       AEGIS_IOS_EXTERNAL_BETA: ${{ needs.admission.outputs.external_beta }}
       RELEASE_SIGNING_MODE: ${{ needs.admission.outputs.signing_mode }}
       RELEASE_PACKAGE_ENTRYPOINT: ${{ needs.admission.outputs.package_entrypoint }}
@@ -605,6 +606,7 @@ jobs:
       RELEASE_DESTINATION: testflight
       RELEASE_MANIFEST_SHA256: ${{ needs.ios-package.outputs.manifest_sha256 }}
       PACKAGE_RUN_ID: ${{ github.run_id }}
+      AEGIS_IOS_BETA_APPROVED_CATALOGUES: ${{ vars.AEGIS_IOS_BETA_APPROVED_CATALOGUES }}
       UPLOAD_RUN_ID: ${{ github.run_id }}
       SOURCE_ATTEMPT: ${{ github.run_attempt }}
       GH_TOKEN: ${{ github.token }}

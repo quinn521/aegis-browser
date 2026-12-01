@@ -149,7 +149,8 @@ final class AccessAlphaNodeCatalogue: ObservableObject {
             guard isBetaCatalogue || usesSubscription else { return }
             loaded.append(node)
             displayed.append(Entry(id: index, protocolName: node.protocolDisplayName, source: input.source,
-                                   usesSubscription: usesSubscription, quotaBytes: isExternalBeta ? input.quotaBytes : nil))
+                                   usesSubscription: usesSubscription,
+                                   quotaBytes: isExternalBeta || self.privateBetaQuotaUnknown ? input.quotaBytes : nil))
         }
         fingerprint = SHA256.hash(data: resource).map { String(format: "%02x", $0) }.joined()
         candidates = loaded

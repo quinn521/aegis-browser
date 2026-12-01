@@ -181,6 +181,8 @@ For internal Beta, pipe a JSON object containing `routes` into `prepare-internal
 
 Each installation generates a P-256 private key in its device-only iOS Keychain. In the ordinary profile, open Settings → Usage, then share the device authorization request privately. Verify the intended tester and run the following command on the operator Mac for that exact signed catalogue. Return the encrypted response separately to the same tester. They paste it into the authorization field and restart Aegis. A managed deployment can also supply that response under `AegisBetaDeviceGrant` in the Apple managed app configuration.
 
+Before signing, run `approve-internal` or `approve-external` from `scripts/release/private-beta-inputs.py` on the operator Mac with the corresponding sealed file on stdin. The command authenticates and decrypts the catalogue, validates its routes, and emits the SHA-256 digest of the ciphertext. Set the upstream repository variable `AEGIS_IOS_BETA_APPROVED_CATALOGUES` to a JSON object containing the `internal` and `external` digest strings. Supply the same variable for local Fastlane delivery. On rotation, update the digest for that audience after approving the new file. Packaging and upload verify the approved digest offline. A live quota query is required only for a configured internal account.
+
 ```sh
 "$HOME/Library/Application Support/Aegis/PrivateAccess/bin/catalogue-delivery" grant device-request.txt < external-beta.sealed > device-grant.txt
 ```
