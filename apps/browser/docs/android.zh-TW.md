@@ -46,7 +46,7 @@ src="$CHROMIUM_ROOT/src"
 "$src/third_party/jdk/current/bin/java" -version
 ```
 
-既有 checkout 缺少同步架構記錄時，只有最近一次同步成功且日誌包含架構時才補錄。其他情況重跑上面的同步命令。同步後套用固定的 Android 與 V8 補丁序列，再回到 runner 的一般 shell 執行下列建置命令。
+舊 runner 只有 `x64` 記錄、缺少記錄或記錄未同時繫結簽出目錄與相依套件選擇時，升級後重新同步一次。更換簽出目錄或變更相依套件選擇後也要重新同步。同步後套用固定的 Android 與 V8 補丁序列，再回到 runner 的一般 shell 執行下列建置命令。
 
 ```bash
 set -e

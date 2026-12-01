@@ -215,47 +215,36 @@ def android_sync_root(src):
     return src.parent
 
 
+def android_sync_configuration_sha256(src, architecture, configuration=None):
+    profile, exclusions = android_gclient_profile(src, architecture, verify_sync=True, validate_tools=False,
+                                                 configuration=configuration)
+    inputs = {'profile': profile, 'excludedDeps': sorted(exclusions)}
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+
 def android_sync_record(src, architecture):
     checkout = src.stat()
-    return f'v2 {architecture} {checkout.st_dev}:{checkout.st_ino}'
+    config_sha = android_sync_configuration_sha256(src, architecture)
+    return f'v3 {architecture} {checkout.st_dev}:{checkout.st_ino} {config_sha}'
 
 
 def android_sync_architecture(src):
     src = src.resolve(strict=True)
-    root = android_sync_root(src)
-    marker = root / '.aegis-android-sync-architecture'
+    marker = android_sync_root(src) / '.aegis-android-sync-architecture'
+    recovery = 'Run fetch-chromium.sh --android-sync once to record this checkout and its dependency selection.'
     if marker.is_symlink():
         raise ValueError(f'Android sync architecture marker must be a regular file: {marker}')
     if not marker.exists():
-        raise ValueError(f'Android sync architecture is unrecorded: {marker}. '
-                         'Use the log only if the latest sync succeeded and recorded its architecture. '
-                         'Otherwise repeat the documented Android sync.')
+        raise ValueError(f'Android sync architecture is unrecorded: {marker}. {recovery}')
     if not marker.is_file():
         raise ValueError(f'Android sync architecture marker must be a regular file: {marker}')
     value = marker.read_text(encoding='ascii').strip()
-    if value.startswith('v2'):
-        if value != android_sync_record(src, 'x64'):
-            raise ValueError(f'Android sync record is incomplete or belongs to a different checkout than {src}')
-        value = 'x64'
-    else:
-        # Earlier records either carried a separately bound marker or only the architecture.
-        binding = marker.with_suffix('.checkout')
-        if binding.is_symlink() or binding.exists():
-            checkout, record = src.stat(), marker.stat()
-            expected = f'v1 {checkout.st_dev}:{checkout.st_ino} {record.st_dev}:{record.st_ino}:{record.st_mtime_ns}'
-            if binding.is_symlink() or not binding.is_file() or binding.read_text(encoding='ascii').strip() != expected:
-                raise ValueError(f'Android sync record belongs to a different checkout than {src}')
-        else:
-            original = root / 'src'
-            if not (original.is_dir() and not original.is_symlink() and original.samefile(src)):
-                raise ValueError(f'Android sync record belongs to the configured src solution, not {src}')
-        value = value.lower()
-    architecture = {'aarch64': 'arm64', 'amd64': 'x64', 'x86_64': 'x64'}.get(value, value)
-    if architecture != 'x64':
-        raise ValueError(f'Android builds require an x64 gclient sync record: {marker}. '
-                         'Repeat the documented x64 sync, including under QEMU on an ARM64 runner.')
-    android_gclient_profile(src, architecture, verify_sync=True)
-    return architecture
+    if not value.startswith('v3 '):
+        raise ValueError(f'Android builds require an x64 gclient sync record with checkout and profile binding. {recovery}')
+    android_gclient_profile(src, 'x64', verify_sync=True)
+    if value != android_sync_record(src, 'x64'):
+        raise ValueError(f'Android sync record is incomplete or belongs to a different checkout or dependency selection. {recovery}')
+    return 'x64'
 
 
 ANDROID_OPTIONAL_DEPS = (

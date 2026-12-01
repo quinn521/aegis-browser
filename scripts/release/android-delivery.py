@@ -84,8 +84,7 @@ def producer_output(run_id):
     return chromium, output
 
 
-def verify_bundle_manifest(chromium, aab, build, *, version_name=None):
-    jar = chromium / 'src/third_party/android_build_tools/bundletool/cipd/bundletool.jar'
+def verify_bundle_manifest(jar, aab, build, *, version_name=None):
     require(jar.is_file(), 'The pinned Chromium bundletool is missing')
     output = subprocess.run(['java', '-jar', str(jar), 'dump', 'manifest',
                              '--bundle=' + str(aab), '--module=base'],
@@ -141,9 +140,9 @@ def build_and_seal(plan):
                    cwd=ROOT, env=env, check=True)
     verify_bundle_shell_drivers(ROOT, identity['sha'])
     require(source_identity() == identity, 'Android producer source changed during the build')
-    unsigned = out / 'apks/ChromePublic.aab'
+    unsigned = out / 'validation/ChromePublic.aab'
     archive.assert_aab(unsigned)
-    verify_bundle_manifest(chromium, unsigned, identity['build'], version_name=identity['version'])
+    verify_bundle_manifest(out / 'validation/bundletool.jar', unsigned, identity['build'], version_name=identity['version'])
     with tempfile.TemporaryDirectory(prefix='producer-', dir=release_dir) as temp:
         signed = Path(temp) / 'signed.aab'
         release._assert_current_release_source({'source': {'sha': identity['sha'], 'tree': identity['tree']}})

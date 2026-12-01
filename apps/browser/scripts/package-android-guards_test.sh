@@ -199,7 +199,6 @@ check_arm64_build_and_package() (
   cp "$SCRIPT_DIR/../args/aegis-android.gn" "$browser/args/"
   cp "$SCRIPT_DIR/../config/source-identity-excludes" "$browser/config/"
   printf '158.0.8127.89\n' > "$browser/CHROMIUM_VERSION"
-  printf 'x86_64\n' > "$fixture/chromium/.aegis-android-sync-architecture"
   cat > "$fixture/chromium/.gclient" <<'EOF'
 target_os = ["linux"] + ["android"]
 target_os_only = True
@@ -209,6 +208,11 @@ solutions = [{
   "custom_vars": {},
 }]
 EOF
+
+  PYTHONPATH="$browser/scripts" CHROMIUM_ROOT="$fixture/chromium" python3 -B -c 'from ci.candidate import android_sync_record
+from pathlib import Path
+import sys
+print(android_sync_record(Path(sys.argv[1]), "x64"))' "$src" > "$fixture/chromium/.aegis-android-sync-architecture"
 
   init_repo() {
     git -C "$1" init -q
@@ -1008,7 +1012,7 @@ EOF
   [[ "$(cat "$script_root/checkout-path")" == /fixtures/desktop-checkout ]] || fail "成功的同步改写了桌面标记"
   local bound_record
   bound_record="$(cat "$marker")"
-  [[ "$bound_record" =~ ^v2[[:space:]]x64[[:space:]][0-9]+:[0-9]+$ ]] || fail "成功的同步未登记 gclient 架构"
+  [[ "$bound_record" =~ ^v3[[:space:]]x64[[:space:]][0-9]+:[0-9]+[[:space:]][0-9a-f]{64}$ ]] || fail "成功的同步未登记 gclient 架构"
   expect_failure "ARM64 用户空间继续同步没有 DEPS 的冷 checkout" "Android sync requires x64 Linux gclient" \
     env CHROMIUM_ROOT="$sync_checkout" TEST_GCLIENT_ARCH=arm64 \
       bash "$script_root/scripts/fetch-chromium.sh" --android-sync

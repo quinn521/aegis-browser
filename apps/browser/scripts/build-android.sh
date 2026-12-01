@@ -154,6 +154,11 @@ build_app_bundle() {
     exit 1
   fi
   aegis_android_verify_gn_args "$OUT" default
+  # Consume the checkout's bundletool under the same lock as the build. The
+  # producer signs and inspects only these run-specific files afterwards.
+  mkdir "$OUT/validation"
+  cp "$SRC/third_party/android_build_tools/bundletool/cipd/bundletool.jar" "$OUT/validation/bundletool.jar"
+  cp "$OUT/apks/ChromePublic.aab" "$OUT/validation/ChromePublic.aab"
 }
 
 worker=""

@@ -628,6 +628,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                              'if [[ "${TEST_ARGS_DRIFT:-}" == 1 ]]; then\n'
                              '  printf \'android_override_version_code = "999"\\n\' >> "$2/args.gn"\n'
                              'fi\n'
+                             'mkdir -p "$2/apks" && echo fixture-aab > "$2/apks/ChromePublic.aab"\n'
                              'touch "$2/ninja-completed"\n')
             ninja.chmod(0o755)
             for name, contents in commands.items():
@@ -658,8 +659,17 @@ class DeliveryCommandMatrix(unittest.TestCase):
                            'AEGIS_ANDROID_VERSION_NAME': '0.8.0', 'AEGIS_ANDROID_VERSION_CODE': '1',
                            'GITHUB_RUN_ID': run_id, 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': source_sha,
                            'OUT_DIR': str(chromium / 'src/out' / f'AegisAndroidDelivery-{run_id}-1')}
+                    jar = chromium / 'src/third_party/android_build_tools/bundletool/cipd/bundletool.jar'
+                    jar.parent.mkdir(parents=True, exist_ok=True)
+                    jar.write_text('build-time bundletool')
                     subprocess.run(['bash', str(browser / 'scripts/build-android.sh'),
                                     '--app-bundle', 'alpha'], env=env, check=True, capture_output=True, text=True)
+                    unsigned = Path(env['OUT_DIR']) / 'apks/ChromePublic.aab'
+                    snapshot = Path(env['OUT_DIR']) / 'validation'
+                    jar.write_text('new sync installed a different bundletool')
+                    unsigned.unlink()
+                    self.assertEqual((snapshot / 'bundletool.jar').read_text(), 'build-time bundletool')
+                    self.assertEqual((snapshot / 'ChromePublic.aab').read_text(), 'fixture-aab\n')
                     args = captured.read_text()
                     self.assertEqual('host_cpu = "x64"' in args, expected)
                     self.assertIn('android_override_version_name = "0.8.0"', args)
@@ -730,13 +740,13 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     out = chromium.resolve() / 'src/out' / f"AegisAndroidDelivery-{kwargs['env']['GITHUB_RUN_ID']}-1"
                     self.assertEqual(kwargs['env']['OUT_DIR'], str(out))
                     self.assertFalse(out.exists())
-                    apks = out / 'apks'
+                    apks = out / 'validation'
                     apks.mkdir(parents=True)
                     with zipfile.ZipFile(apks / 'ChromePublic.aab', 'w') as output:
                         output.writestr('BundleConfig.pb', b'fixture')
                 elif command[0] == 'jarsigner':
                     signed, unsigned = (Path(item) for item in command[-3:-1])
-                    self.assertEqual(unsigned, expected_out / 'apks/ChromePublic.aab')
+                    self.assertEqual(unsigned, expected_out / 'validation/ChromePublic.aab')
                     signed.write_bytes(unsigned.read_bytes())
                 else:
                     self.fail(command[0])
@@ -780,7 +790,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 self.assertEqual(sealed['origin']['sourceTree'], TREE)
                 self.assertEqual(sealed['origin']['runId'], 41)
                 self.assertEqual([command[0] for command in commands], ['bash', 'jarsigner'])
-                verify_manifest.assert_called_once_with(chromium.resolve(), expected_out / 'apks/ChromePublic.aab', BUILD, version_name=VERSION)
+                verify_manifest.assert_called_once_with(expected_out / 'validation/bundletool.jar', expected_out / 'validation/ChromePublic.aab', BUILD, version_name=VERSION)
                 check_main.assert_called_once_with({'source': {'sha': SHA, 'tree': TREE}})
                 check_main.side_effect = ValueError('Producer source is no longer current')
                 with mock.patch.dict('os.environ', {'GITHUB_RUN_ID': '42'}):
@@ -799,7 +809,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     sealed = delivery.build_and_seal(plan)
                 self.assertEqual((sealed['version'], sealed['build'], sealed['profile']), ('0.8.0', '1', 'alpha'))
                 self.assertEqual(sealed['origin']['sourceSha'], SHA)
-                verify_manifest.assert_called_once_with(chromium.resolve(), expected_out / 'apks/ChromePublic.aab',
+                verify_manifest.assert_called_once_with(expected_out / 'validation/bundletool.jar', expected_out / 'validation/ChromePublic.aab',
                                                         '1', version_name='0.8.0')
                 self.assertEqual([command[0] for command in commands[-2:]], ['bash', 'jarsigner'])
 
@@ -891,18 +901,18 @@ class DeliveryCommandMatrix(unittest.TestCase):
                         f'<application android:debuggable="{debug}"/></manifest>').encode()
 
             with mock.patch.object(delivery.subprocess, 'run', return_value=mock.Mock(stdout=manifest())) as run:
-                delivery.verify_bundle_manifest(chromium, aab, BUILD)
+                delivery.verify_bundle_manifest(jar, aab, BUILD)
                 self.assertEqual(run.call_args.args[0][-2:], ['--bundle=' + str(aab), '--module=base'])
                 for candidate, error in ((manifest(debug='true'), 'debuggable'),
                                          (manifest(code='2007000340'), 'versionCode'),
                                          (manifest(package='app.gcsa.fixture'), 'versionCode')):
                     run.return_value.stdout = candidate
                     with self.assertRaisesRegex(ValueError, error):
-                        delivery.verify_bundle_manifest(chromium, aab, BUILD)
+                        delivery.verify_bundle_manifest(jar, aab, BUILD)
                 run.return_value.stdout = manifest(code='1', name='0.8.0')
-                delivery.verify_bundle_manifest(chromium, aab, '1', version_name='0.8.0')
+                delivery.verify_bundle_manifest(jar, aab, '1', version_name='0.8.0')
                 with self.assertRaisesRegex(ValueError, 'versionName'):
-                    delivery.verify_bundle_manifest(chromium, aab, '1', version_name='0.8.1')
+                    delivery.verify_bundle_manifest(jar, aab, '1', version_name='0.8.1')
 
     def _store(self):
         parent = ArchiveAndRecordMatrix()

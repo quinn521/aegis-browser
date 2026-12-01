@@ -352,20 +352,24 @@ if [[ "$android_checkout" == 1 ]]; then
     echo "Android sync requires x64 Linux gclient for the pinned NDK, AAPT2 and JDK. Detected: $sync_architecture" >&2
     exit 1
   fi
-  sync_repository="$(python3 -B - "$ROOT_DIR/scripts" "$CHROMIUM_ROOT/src" "$COMMIT" "$CHROMIUM_SRC_URL" <<'PYTHON'
+  sync_inputs="$(python3 -B - "$ROOT_DIR/scripts" "$CHROMIUM_ROOT/src" "$COMMIT" "$CHROMIUM_SRC_URL" <<'PYTHON'
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
-from ci.candidate import android_gclient_profile, gclient_repository_url, read_gclient_configuration
+from ci.candidate import android_gclient_profile, android_sync_configuration_sha256, gclient_repository_url, read_gclient_configuration
 
 src = Path(sys.argv[2])
 config = read_gclient_configuration(src.parent / '.gclient')
 android_gclient_profile(src, 'x64', verify_sync=True, sync_source=(sys.argv[3], sys.argv[4]), configuration=config)
 # An unresolved dynamic URL is handled by gclient itself. Older configurations may use origin.
 solution = config['solutions'][0]
+print(android_sync_configuration_sha256(src, 'x64', config))
 print(gclient_repository_url(solution.get('url', 'origin'), solution.get('protocol_override')) or '')
 PYTHON
 )"
+  sync_config_digest="${sync_inputs%%$'\n'*}"
+  sync_repository=""
+  if [[ "$sync_inputs" == *$'\n'* ]]; then sync_repository="${sync_inputs#*$'\n'}"; fi
   # The probe has succeeded. Invalidate the prior record before changing the checkout.
   rm -f -- "$sync_architecture_marker"
 fi
@@ -424,12 +428,15 @@ if [[ -n "$sync_architecture" ]]; then
     exit 1
   fi
   sync_architecture_file="$(mktemp "$sync_architecture_marker.XXXXXX")"
-  python3 -B - "$ROOT_DIR/scripts" "$src" "$sync_architecture" > "$sync_architecture_file" <<'PYTHON'
+  python3 -B - "$ROOT_DIR/scripts" "$src" "$sync_architecture" "$sync_config_digest" > "$sync_architecture_file" <<'PYTHON'
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
 from ci.candidate import android_sync_record
-print(android_sync_record(Path(sys.argv[2]), sys.argv[3]))
+record = android_sync_record(Path(sys.argv[2]), sys.argv[3])
+if record.split()[-1] != sys.argv[4]:
+    sys.exit("Android dependency selection changed during sync; repeat the documented sync")
+print(record)
 PYTHON
   mv -f "$sync_architecture_file" "$sync_architecture_marker"
   echo "Recorded Android gclient host architecture: $sync_architecture"

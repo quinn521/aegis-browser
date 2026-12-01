@@ -599,11 +599,11 @@ class CandidateTests(unittest.TestCase):
                    'commit', '--no-gpg-sign', '-qm', 'Pin dependencies')
             gclient = root / '.gclient'
             sync_marker = root / '.aegis-android-sync-architecture'
-            sync_marker.write_text('x86_64\n')
             exclusions = {f'src/{path}': None for path in paths}
             for entries, missing in (({}, paths[0]), ({f'src/{paths[0]}': None}, paths[1]), (exclusions, None)):
                 solutions = [{'name': 'src', 'custom_deps': entries}]
                 gclient.write_text(f"target_os = ['android']\nsolutions = {solutions!r}\n")
+                sync_marker.write_text(ci.android_sync_record(source, 'x64'))
                 if missing:
                     with self.assertRaisesRegex(ValueError, 'Missing required Android Git dependency: '
                                                 + re.escape(str(source / missing))):
@@ -615,8 +615,12 @@ class CandidateTests(unittest.TestCase):
             digest = ci.android_dependency_digest(source, ci.BROWSER)
             orderfile = 'src/chrome/android/orderfiles/arm64:chromium/chrome/android/orderfiles/arm64'
             gclient.write_text(original_config + f"\nsolutions[0]['custom_deps'][{orderfile!r}] = None\n")
+            with self.assertRaisesRegex(ValueError, 'dependency selection'):
+                ci.android_dependency_digest(source, ci.BROWSER)
+            sync_marker.write_text(ci.android_sync_record(source, 'x64'))
             self.assertNotEqual(ci.android_dependency_digest(source, ci.BROWSER), digest)
             gclient.write_text(original_config)
+            sync_marker.write_text(ci.android_sync_record(source, 'x64'))
             self.assertRegex(ci.android_dependency_digest(source, ci.BROWSER), r'^[0-9a-f]{64}$')
             gn_file.write_bytes(expected_gn.replace(b'"NDK"', b'"stale-NDK"'))
             with self.assertRaisesRegex(ValueError, 'Generated Android gclient GN configuration differs'):
@@ -642,7 +646,7 @@ class CandidateTests(unittest.TestCase):
             sync_marker.write_text('aarch64\n')
             with self.assertRaisesRegex(ValueError, 'Android builds require an x64 gclient sync record'):
                 ci.android_dependency_digest(source, ci.BROWSER)
-            sync_marker.write_text('x64\n')
+            sync_marker.write_text(ci.android_sync_record(source, 'x64'))
             ci.git(source, 'update-index', '--no-skip-worktree', 'DEPS')
             ci.git(source, 'restore', '--', 'DEPS')
             if ci.os.name != 'nt':
@@ -662,6 +666,7 @@ class CandidateTests(unittest.TestCase):
                 link.symlink_to(tool.name)
             with gclient.open('a') as config:
                 config.write('target_os += ["win"]\n')
+            sync_marker.write_text(ci.android_sync_record(source, 'x64'))
             with self.assertRaisesRegex(ValueError, 'Android Git dependency is populated without a Git checkout: '
                                         + re.escape(str(source / gperf))):
                 ci.android_dependency_digest(source, ci.BROWSER)
@@ -1001,7 +1006,7 @@ class CandidateTests(unittest.TestCase):
                 (source / 'BUILD.gn').touch()
                 (source / 'v8').mkdir()
                 (root / '.gclient').write_text('solutions = [{"name": "src"}]\ntarget_os = ["android"]\n')
-                (root / '.aegis-android-sync-architecture').write_text('x86_64\n')
+                (root / '.aegis-android-sync-architecture').write_text(ci.android_sync_record(source, 'x64'))
                 if drift == 'stale':
                     (output / 'apks').mkdir(parents=True)
                     (output / 'apks/ChromePublic.apk').write_bytes(b'previous APK')

@@ -70,7 +70,8 @@ class SourceTests(unittest.TestCase):
 
     def prepare_android(self):
         (self.src.parent / '.gclient').write_text('solutions = [{"name": "src"}]\ntarget_os = ["android"]\n')
-        (self.src.parent / '.aegis-android-sync-architecture').write_text('x86_64\n')
+        from ci.candidate import android_sync_record
+        (self.src.parent / '.aegis-android-sync-architecture').write_text(android_sync_record(self.src, 'x64'))
         self.init(self.browser)
         (self.browser / 'ci-pins').mkdir()
         (self.browser / 'config').mkdir()
@@ -192,15 +193,19 @@ class SourceTests(unittest.TestCase):
     def test_sibling_checkout_cannot_inherit_android_sync_record(self):
         self.prepare_android()
         sibling = self.src.with_name('src-old')
-        self.src.rename(sibling)
-        with self.assertRaisesRegex(ValueError, 'configured src solution'):
+        shutil.copytree(self.src, sibling)
+        with self.assertRaisesRegex(ValueError, 'different checkout'):
             check.verify_source(sibling, self.browser, platform='android')
 
     def test_replaced_canonical_checkout_cannot_inherit_bound_record(self):
         self.prepare_android()
         from ci.candidate import android_sync_record
         marker = self.src.parent / '.aegis-android-sync-architecture'
-        marker.write_text('v2 x64')
+        for legacy in ('x64', 'x86_64', 'v2 x64 123:456'):
+            marker.write_text(legacy)
+            with self.assertRaisesRegex(ValueError, '--android-sync once'):
+                check.android_sync_architecture(self.src)
+        marker.write_text('v3 x64')
         with self.assertRaisesRegex(ValueError, 'incomplete'):
             check.android_sync_architecture(self.src)
         marker.write_text(android_sync_record(self.src, 'x64'))
