@@ -1,5 +1,6 @@
 """真实运行嵌套会话，验证停止、强制停止以及不误伤其他进程。"""
 from pathlib import Path
+import fcntl
 import json
 import os
 import signal
@@ -179,7 +180,7 @@ time.sleep(30)
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)
             child = """
-import os, signal, sys, time
+import fcntl, os, signal, sys, time
 from pathlib import Path
 root = Path(sys.argv[1])
 getattr(os, sys.argv[2])()
@@ -188,8 +189,9 @@ def stop(*_):
     (root / 'stopped').touch()
     sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
-(root / 'ready').write_text(str(os.getpid()))
-time.sleep(5)
+with (root / 'lifetime').open('rb') as lifetime:
+    (root / 'ready').write_text(str(os.getpid()))
+    fcntl.flock(lifetime, fcntl.LOCK_SH)
 """
             launcher = """
 import subprocess, sys, time
@@ -201,7 +203,11 @@ while not ready.exists() and time.monotonic() < deadline:
     time.sleep(0.02)
 sys.exit(17 if ready.exists() else 91)
 """
-            self.assertEqual(run_owned_process([sys.executable, '-c', launcher, str(root), child, detach]), 17)
+            # A slow process census must still find a live worker. Closing the
+            # lock also releases the fixture if its test process exits early.
+            with (root / 'lifetime').open('wb') as lifetime:
+                fcntl.flock(lifetime, fcntl.LOCK_EX)
+                self.assertEqual(run_owned_process([sys.executable, '-c', launcher, str(root), child, detach]), 17)
             self.assertTrue((root / 'stopped').is_file())
             child_pid = int((root / 'ready').read_text())
             self.assertFalse(any(pid == child_pid and not state.startswith('Z') for pid, _, _, state in processes()))
