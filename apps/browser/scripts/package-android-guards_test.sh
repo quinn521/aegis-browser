@@ -97,6 +97,16 @@ if command -v unshare >/dev/null && unshare --mount --propagation private true 2
       CHROMIUM_ROOT="$1" DIST_DIR="$2/.aegis-ci-lock" bash "$3/package-android.sh"
     ' _ "$PACKAGE_ROOT" "$alias_root" "$SCRIPT_DIR"
   [[ ! -e "$PACKAGE_ROOT/.aegis-ci-lock" ]] || fail "绑定挂载负例遗留了锁"
+  mkdir "$alias_root/src"
+  expect_failure "源码绑定挂载绕过共享锁" "Another Chromium operation holds the source directory" \
+    unshare --mount --propagation private bash -c '
+      mount --bind "$1/src" "$2/src" || exit 1
+      exec 9<"$1/src"
+      python3 "$3/build_processes.py" --lock-source-fd 9 "$1/src" || exit 1
+      CHROMIUM_ROOT="$2" DIST_DIR="$4" bash "$3/package-android.sh" 9<&-
+    ' _ "$PACKAGE_ROOT" "$alias_root" "$SCRIPT_DIR" "$TEST_ROOT/inode-locked-dist"
+  [[ ! -e "$TEST_ROOT/inode-locked-dist" && ! -e "$alias_root/.aegis-ci-lock" ]] ||
+    fail "争用绑定挂载的源码锁后留下了发布目录或根锁"
 fi
 
 # 预置目标符号链接必须在 node 校验和复制之前被拒绝。
@@ -1027,7 +1037,7 @@ test ! -e "$CHROMIUM_ROOT/.aegis-android-sync-architecture"
 test -d "$CHROMIUM_ROOT/.aegis-ci-lock"
 if [ "${TEST_MISSING_SYNC_SOURCE:-0}" = 1 ]; then exit 0; fi
 if [ "${TEST_SYNC_RESULT:-0}" != 0 ]; then exit "$TEST_SYNC_RESULT"; fi
-if [ ! -d "$CHROMIUM_ROOT/src" ]; then
+if [ ! -e "$CHROMIUM_ROOT/src/.git" ]; then
   git clone -q "$TEST_SYNC_ORIGIN" "$CHROMIUM_ROOT/src"
 fi
 if [ "$(git -C "$CHROMIUM_ROOT/src" rev-parse HEAD)" != "$TEST_SYNC_PIN" ]; then

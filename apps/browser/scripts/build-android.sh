@@ -203,6 +203,8 @@ acquire_source_lock() {
     echo "Another Chromium build holds $source_lock." >&2
     exit 1
   fi
+  exec 9< "$SRC"
+  python3 "$ROOT_DIR/scripts/build_processes.py" --lock-source-fd 9 "$SRC"
   starting=0
   if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
 }

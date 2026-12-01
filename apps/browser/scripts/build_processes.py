@@ -206,6 +206,12 @@ def drain_owned_workers(session, adopts_orphans, timeout=15, *, launcher=None, w
         time.sleep(0.05)
 
 
+def lock_source_fd(descriptor):
+    """Lock the source directory inode, including across Linux bind mounts."""
+    import fcntl
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def run_owned_process(argv):
     """Forward cancellation to the owned session and return after its workers stop."""
     completion_timeout = int(os.environ.get('AEGIS_WORKER_COMPLETION_TIMEOUT_SECONDS', '21600'))
@@ -281,4 +287,17 @@ if __name__ == '__main__':
             restore = enable_linux_subreaper()
             restore()
         sys.exit(0)
+    try:
+        if sys.argv[1] == '--lock-source-fd':
+            lock_source_fd(int(sys.argv[2]))
+            sys.exit(0)
+        if sys.argv[1] == '--lock-source':
+            descriptor = os.open(sys.argv[2], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                lock_source_fd(descriptor)
+                sys.exit(run_owned_process(sys.argv[3:]))
+            finally:
+                os.close(descriptor)
+    except BlockingIOError:
+        sys.exit(f'Another Chromium operation holds the source directory: {sys.argv[3] if sys.argv[1] == "--lock-source-fd" else sys.argv[2]}')
     sys.exit(run_owned_process(sys.argv[1:]))

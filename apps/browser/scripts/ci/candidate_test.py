@@ -378,9 +378,14 @@ finally:
             worker = threading.Thread(target=serve)
             worker.start()
             try:
-                with (patch.dict(os.environ, {'ADB_SERVER_SOCKET': f'tcp:127.0.0.1:{server.getsockname()[1]}'}),
-                      patch.object(subprocess, 'Popen', side_effect=AssertionError('ADB launcher invoked'))):
-                    ci.check_lab_adb({}, root)
+                with (patch.dict(os.environ, {'ADB_SERVER_SOCKET': f'tcp:{server.getsockname()[1]}'}),
+                      patch.object(subprocess, 'check_output', return_value='Android Debug Bridge version 1.0.41\n') as adb):
+                    device_env = ci.check_lab_adb({'androidAdb': sys.executable}, root)
+                    verified = str(Path(sys.executable).resolve())
+                    adb.assert_called_once_with([verified, 'version'], text=True, timeout=5)
+                    self.assertEqual(device_env['AEGIS_ANDROID_ADB'], verified)
+                    self.assertEqual(device_env['ADB_SERVER_SOCKET'], f'tcp:{server.getsockname()[1]}')
+                    self.assertEqual(device_env['PATH'].split(os.pathsep)[0], str(Path(verified).parent))
             finally:
                 worker.join(6)
             self.assertFalse(worker.is_alive())

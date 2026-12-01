@@ -402,7 +402,7 @@ ensure_proxy() {
       return 1
     fi
     command="$(ps -p "$pid" -o command= 2>/dev/null || true)"
-    if [[ "$command" != *" $SCRIPT_DIR/local-pypi-proxy.py --wheelhouse $WHEELHOUSE --port $PROXY_PORT" ]]; then
+    if [[ "$command" != *"/local-pypi-proxy.py --wheelhouse $WHEELHOUSE --port $PROXY_PORT" ]]; then
       echo "Proxy PID $pid does not match $PROXY_URL and $WHEELHOUSE." >&2
       return 1
     fi
@@ -425,8 +425,7 @@ ensure_proxy() {
     python3 "$SCRIPT_DIR/local-pypi-proxy.py" \
     --wheelhouse "$WHEELHOUSE" \
     --port "$PROXY_PORT" \
-    >>"$PYPI_PROXY_LOG" 2>&1 &
-  printf '%s\n' "$!" > "$pid_file"
+    9<&- >>"$PYPI_PROXY_LOG" 2>&1 &
   local i=0
   while (( i < 30 )); do
     if headers="$(curl -fsS --max-time 1 -D - -o /dev/null "$PROXY_URL" 2>/dev/null)"; then

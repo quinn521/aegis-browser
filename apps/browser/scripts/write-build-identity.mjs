@@ -1235,7 +1235,7 @@ async function verifyAndroidAcceptanceSet(channel) {
     // The native supervisor waits for the verifier and any Git or GN descendants.
     // Buffer its report until both verification and cancellation handling finish.
     const supervisor = run('git', ['show', 'HEAD:apps/browser/scripts/build_processes.py'], repoRoot);
-    child = spawn('python3', ['-B', '-c', supervisor, process.execPath,
+    child = spawn('python3', ['-B', '-c', supervisor, '--lock-source', src, process.execPath,
       scriptPath, '--android-set-profiles', channel], {
       env: {...process.env, AEGIS_IDENTITY_TARGET: 'android', AEGIS_ANDROID_SET_OWNER: owner},
       stdio: ['ignore', 'pipe', 'inherit'],

@@ -1174,7 +1174,7 @@ def windows_system_executable(name):
 
 
 @contextmanager
-def supervised_linux_command(argv, cwd, stdout, stderr, supervisor):
+def supervised_linux_command(argv, cwd, stdout, stderr, supervisor, env=None):
     """Drain the native supervisor before the caller can release the checkout lock."""
     process = None
     interrupted = None
@@ -1189,7 +1189,7 @@ def supervised_linux_command(argv, cwd, stdout, stderr, supervisor):
     previous = {sig: signal.signal(sig, cancel) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     try:
         process = subprocess.Popen([sys.executable, '-B', '-c', supervisor, *argv], cwd=cwd,
-                                   stdout=stdout, stderr=stderr, start_new_session=True, shell=False)
+                                   stdout=stdout, stderr=stderr, start_new_session=True, shell=False, env=env)
         if interrupted is not None:
             process.terminate()
         yield process
@@ -1205,7 +1205,7 @@ def supervised_linux_command(argv, cwd, stdout, stderr, supervisor):
                 signal.signal(sig, handler)
 
 
-def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, stdout_path=None, supervisor=None):
+def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, stdout_path=None, supervisor=None, env=None):
     argv = command_argv(command, allow_path_lookup=allow_path_lookup)
     with ExitStack() as files:
         log.unlink(missing_ok=True)
@@ -1216,9 +1216,9 @@ def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, stdout_pa
         if sys.platform == 'linux':
             if supervisor is None:
                 supervisor = git(BROWSER, 'show', 'HEAD:apps/browser/scripts/build_processes.py')
-            process = files.enter_context(supervised_linux_command(argv, cwd, stdout, stderr, supervisor))
+            process = files.enter_context(supervised_linux_command(argv, cwd, stdout, stderr, supervisor, env=env))
         else:
-            process = subprocess.Popen(argv, cwd=cwd, stdout=stdout, stderr=stderr, shell=False, **options)
+            process = subprocess.Popen(argv, cwd=cwd, stdout=stdout, stderr=stderr, shell=False, env=env, **options)
         started = time.monotonic()
         while process.poll() is None:
             if shutil.disk_usage(source).free < minimum * 1024**3 or time.monotonic() - started > 23 * 3600:
@@ -1245,7 +1245,7 @@ def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, stdout_pa
 
 def check_lab_adb(config, evidence):
     if 'androidAdb' in config and config['androidAdb'] is None:
-        return  # Device service adapters manage their own remote connection.
+        return None  # Device service adapters manage their own remote connection.
     # Use the ADB smart socket directly: an adb CLI probe can start a daemon
     # on connection failure or kill a lab server on protocol-version mismatch.
     spec = os.environ.get('ADB_SERVER_SOCKET')
@@ -1256,7 +1256,9 @@ def check_lab_adb(config, evidence):
     kind, _, address = spec.partition(':')
     try:
         if kind == 'tcp':
-            host, _, port = address.rpartition(':')
+            host, separator, port = address.rpartition(':')
+            if not separator:
+                host = ''
             if not port.isascii() or not port.isdecimal() or not 0 < int(port) <= 65535:
                 raise ValueError('Invalid lab ADB TCP port')
             connection = socket.create_connection((host.strip('[]') or 'localhost', int(port)), timeout=5)
@@ -1275,14 +1277,25 @@ def check_lab_adb(config, evidence):
                 raise ValueError('Invalid host:version reply from the lab ADB service')
     except OSError as error:
         raise RuntimeError(f'Cannot connect to the lab-managed ADB service: {error}') from error
-    if config.get('androidAdb'):
-        # 'adb version' reads the local client version without contacting any server.
-        argv = command_argv([config['androidAdb'], 'version'], allow_path_lookup=False)
-        version = subprocess.check_output(argv, text=True, timeout=5)
-        match = re.search(r'^Android Debug Bridge version 1\.0\.(\d+)$', version, re.MULTILINE)
-        if not match or int(match[1]) != int(reply[8:], 16):
-            raise ValueError('Lab ADB client/server protocol mismatch; ask the lab to align versions')
+    executable = config.get('androidAdb')
+    if executable is None:
+        sdk = os.environ.get('ANDROID_SDK_ROOT') or os.environ.get('ANDROID_HOME')
+        sdk_adb = Path(sdk) / 'platform-tools/adb' if sdk else None
+        executable = str(sdk_adb) if sdk_adb and sdk_adb.is_file() else shutil.which('adb')
+    if not executable:
+        raise ValueError('Lab ADB client missing; configure androidAdb with its absolute path')
+    # 'adb version' reads the local client version without contacting any server.
+    if config.get('androidAdb') and not Path(executable).is_absolute():
+        raise ValueError('androidAdb must be an absolute executable path')
+    argv = command_argv([Path(executable).absolute(), 'version'], allow_path_lookup=False)
+    version = subprocess.check_output(argv, text=True, timeout=5)
+    match = re.search(r'^Android Debug Bridge version 1\.0\.(\d+)$', version, re.MULTILINE)
+    if not match or int(match[1]) != int(reply[8:], 16):
+        raise ValueError('Lab ADB client/server protocol mismatch; ask the lab to align versions')
+    verified = argv[0]
     (evidence / 'adb-preflight.log').write_text(f'host:version {reply[8:].decode("ascii")}\n', encoding='utf-8')
+    return {**os.environ, 'ADB_SERVER_SOCKET': spec, 'AEGIS_ANDROID_ADB': verified,
+            'PATH': str(Path(verified).parent) + os.pathsep + os.environ.get('PATH', '')}
 
 
 def require_android_candidate_paths(out):
@@ -1319,11 +1332,12 @@ def archive_android_candidate_outputs(out, tracking):
 
 
 @contextmanager
-def candidate_checkout_lock(lock, android):
+def candidate_checkout_lock(lock, android, source=None):
     signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM) if android and sys.platform == 'linux' else ()
     pending = None
     active = False
     owned = False
+    descriptor = None
 
     def cancel(signum, _frame):
         nonlocal pending
@@ -1338,10 +1352,19 @@ def candidate_checkout_lock(lock, android):
         active = True
         if pending is not None:
             raise InterruptedError(f'Candidate checkout acquisition interrupted by signal {pending}')
+        if source is not None:
+            import fcntl
+            descriptor = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ValueError(f'Another Chromium operation holds the source directory: {source}') from error
         yield
     finally:
         active = False
         try:
+            if descriptor is not None:
+                os.close(descriptor)
             if owned:
                 lock.rmdir()
         finally:
@@ -1408,7 +1431,7 @@ def build(name, evidence):
         if name == 'android':
             supervisor = git(BROWSER, 'show', f'{product_commit}:apps/browser/scripts/build_processes.py')
             run_command = partial(run, supervisor=supervisor)
-        with candidate_checkout_lock(lock, name == 'android'):
+        with candidate_checkout_lock(lock, name == 'android', src if name == 'android' else None):
             if name == 'android':
                 require_android_v8_checkout(src)
             inputs = committed_android_inputs(BROWSER, product_commit) if name == 'android' else nullcontext()
@@ -1535,13 +1558,12 @@ def build(name, evidence):
                 if not isinstance(acceptance, list) or not acceptance or not all(isinstance(x, str) for x in acceptance):
                     raise ValueError('候选包已生成，但未配置真实运行验收命令，不能标记通过')
                 acceptance = command_argv(acceptance, allow_path_lookup=False)
-                if name == 'android':
-                    check_lab_adb(config, evidence)
+                acceptance_env = check_lab_adb(config, evidence) if name == 'android' else None
                 receipt = evidence / 'acceptance.json'
                 run_command([*acceptance, '--artifact', artifact, '--source', src, '--out', out, '--evidence', evidence,
                      '--receipt', receipt, '--run-id', run_id,
                      '--baseline', evidence / 'feature-baseline.json'], src, evidence / 'acceptance.log', src, minimum,
-                    allow_path_lookup=False)
+                    allow_path_lookup=False, env=acceptance_env)
                 if receipt.is_symlink():
                     raise ValueError('验收回执必须是本次证据目录内的普通文件')
                 accepted = json.loads(receipt.read_text())

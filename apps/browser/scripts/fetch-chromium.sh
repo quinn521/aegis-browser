@@ -124,6 +124,10 @@ if [[ "$host_os" == Linux ]]; then
   fi
   starting=0
   if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+  if [[ -d "$CHROMIUM_ROOT/src" ]]; then
+    exec 9< "$CHROMIUM_ROOT/src"
+    python3 "$ROOT_DIR/scripts/build_processes.py" --lock-source-fd 9 "$CHROMIUM_ROOT/src"
+  fi
   checkout_profile="$(classify_checkout)"
   if [[ "$checkout_profile" == android ]]; then
     if [[ -z "$explicit_chromium_root" ]]; then
@@ -260,9 +264,21 @@ bootstrap_src_shallow() {
   if [[ "$sync_config" == .gclient && ! -f "$CHROMIUM_ROOT/.gclient" ]]; then
     write_gclient_config
   fi
-  rm -rf "$CHROMIUM_ROOT/src"
-  mkdir -p "$CHROMIUM_ROOT/src"
-  cd "$CHROMIUM_ROOT/src"
+  local src="$CHROMIUM_ROOT/src"
+  if [[ "$host_os" == Linux ]]; then
+    if [[ ! -e "$src" ]]; then
+      mkdir "$src"
+      exec 9< "$src"
+      python3 "$ROOT_DIR/scripts/build_processes.py" --lock-source-fd 9 "$src"
+    elif [[ ! -d "$src" || -n "$(find "$src" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+      echo "Cannot bootstrap over a nonempty Linux src directory without Git metadata." >&2
+      exit 1
+    fi
+  else
+    rm -rf "$src"
+    mkdir -p "$src"
+  fi
+  cd "$src"
   git init
   git remote add origin "$CHROMIUM_SRC_URL"
   # Shallow tag only — avoids multi-GB full history transfer that dies mid-proxy.
@@ -440,13 +456,18 @@ if [[ "$android_checkout" == 1 ]]; then
     git_retry -C "$src" -c protocol.allow=never -c protocol.https.allow=always -c protocol.http.allow=always \
       -c protocol.ssh.allow=always -c protocol.file.allow=always fetch --depth 1 --no-tags -- "$sync_repository" "$COMMIT"
   fi
+  if [[ ! -d "$src" ]]; then
+    mkdir "$src"
+    exec 9< "$src"
+    python3 "$ROOT_DIR/scripts/build_processes.py" --lock-source-fd 9 "$src"
+  fi
   retry_gclient_operation 'gclient sync' run_owned_sync_worker gclient sync --gclientfile=.gclient --jobs=8 -D --no-history --revision "src@$COMMIT"
 else
   retry_gclient_operation 'gclient sync' gclient "${sync_options[@]}" --revision "src@$COMMIT"
 fi
 if [[ -n "$sync_architecture" ]]; then
   src="$CHROMIUM_ROOT/src"
-  if [[ ! -d "$src" || -L "$src" ]] ||
+  if [[ ! -d "$src" || -L "$src" || ! "$src" -ef /dev/fd/9 ]] ||
      [[ "$(git -C "$src" rev-parse --show-toplevel HEAD 2>/dev/null)" != "$src"$'\n'"$COMMIT" ]]; then
     echo "Android gclient sync did not produce the independent Chromium checkout at $COMMIT." >&2
     exit 1

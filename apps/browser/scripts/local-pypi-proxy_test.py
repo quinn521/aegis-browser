@@ -4,8 +4,11 @@ from __future__ import annotations
 import importlib.util
 import io
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 from http.server import ThreadingHTTPServer
@@ -136,6 +139,26 @@ class LocalHeadTest(unittest.TestCase):
         )
         self.assertEqual(b"", head_body)
         return get_body
+
+    def test_only_bound_proxy_publishes_its_pid(self) -> None:
+        # The first available loopback port is private to this test.
+        with socket.socket() as free_port:
+            free_port.bind(("127.0.0.1", 0))
+            port = free_port.getsockname()[1]
+        pid_file = self.wheelhouse / f".pypi-proxy-{port}.pid"
+        argv = [sys.executable, str(SCRIPT), "--wheelhouse", str(self.wheelhouse), "--port", str(port)]
+        with subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as winner:
+            try:
+                deadline = time.monotonic() + 5
+                while not pid_file.is_file() and time.monotonic() < deadline and winner.poll() is None:
+                    time.sleep(0.02)
+                self.assertEqual(int(pid_file.read_text()), winner.pid)
+                loser = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                self.assertNotEqual(loser.returncode, 0)
+                self.assertEqual(int(pid_file.read_text()), winner.pid)
+            finally:
+                winner.terminate()
+                winner.wait(timeout=5)
 
     def test_head_matches_local_get_responses(self) -> None:
         root_body = self.assert_head_matches_get("/simple/")

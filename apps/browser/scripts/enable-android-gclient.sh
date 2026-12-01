@@ -35,6 +35,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
 
+if [[ -d "$CHROMIUM_ROOT/src" ]]; then
+  exec 9< "$CHROMIUM_ROOT/src"
+  python3 "$ROOT_DIR/scripts/build_processes.py" --lock-source-fd 9 "$CHROMIUM_ROOT/src"
+fi
+
 # Linux 主机上 checkout_linux 仍为 true，会去拉 GTK 等桌面仓；Android APK 不需要。
 # Android 同步由 x64 gclient 安装固定的工具包。
 python3 -B - "$CHROMIUM_ROOT/.gclient" "$sync_marker" "$ROOT_DIR/scripts" <<'PY'

@@ -89,7 +89,7 @@ Android 候选使用 `AegisAndroidCandidate`，本地默认 APK 使用 `AegisAnd
 
 ## 真实验收接口
 
-共享真机实验室独立维护 ADB 服务。Actions 在设备验收前向已有服务发送只读的 `host:version` 查询。服务离线时验收停止，由实验室恢复服务。runner 与验收脚本应使用相同的 `ADB_SERVER_SOCKET` 和匹配的 ADB 客户端版本。若配置 `androidAdb` 为该客户端的绝对路径，预检还会比较本机客户端与服务端的协议版本。默认地址为 `localhost:5037`，也可通过 `ANDROID_ADB_SERVER_ADDRESS` 和 `ANDROID_ADB_SERVER_PORT` 指定。验收脚本只连接该服务，服务的启动、停止和版本升级由实验室管理。使用独立远程设备服务的适配器可设置 `"androidAdb": null` 跳过 ADB 探测。
+共享真机实验室独立维护 ADB 服务。Actions 在设备验收前向已有服务发送只读的 `host:version` 查询。服务离线时验收停止，由实验室恢复服务。runner 与验收脚本应使用相同的 `ADB_SERVER_SOCKET` 和匹配的 ADB 客户端版本。预检比较本机客户端与服务端的协议版本。可在 `androidAdb` 指定客户端绝对路径，也可通过 Android SDK 或 PATH 提供。验收适配器使用 `AEGIS_ANDROID_ADB` 指向的已核对客户端，并沿用预检传入的 `ADB_SERVER_SOCKET`。默认地址为 `localhost:5037`，也可通过 `ANDROID_ADB_SERVER_ADDRESS` 和 `ANDROID_ADB_SERVER_PORT` 指定。验收脚本只连接该服务，服务的启动、停止和版本升级由实验室管理。使用独立远程设备服务的适配器可设置 `"androidAdb": null` 跳过 ADB 探测。
 
 `acceptanceCommand` 是由维护者在专用机器配置的参数数组，不经过 shell，也不接受 PR 文本作为命令。首项必须是专用机器上已存在、可执行的**绝对路径**；执行器禁止对该首项做 PATH 查找，以免本机 PATH 污染把验收替换成其他程序。执行器会追加：
 

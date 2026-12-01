@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import tempfile
 import re
 import sys
 import urllib.error
@@ -310,6 +311,15 @@ def main() -> int:
     args = ap.parse_args()
     Handler.wheelhouse = Path(args.wheelhouse).resolve()
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    # Only the process that successfully bound this socket publishes a PID.
+    pid_file = Handler.wheelhouse / f".pypi-proxy-{args.port}.pid"
+    with tempfile.NamedTemporaryFile(mode="w", dir=pid_file.parent, delete=False) as temporary:
+        staging = Path(temporary.name)
+        temporary.write(f"{os.getpid()}\n")
+    try:
+        staging.replace(pid_file)
+    finally:
+        staging.unlink(missing_ok=True)
     print(
         f"aegis-pypi-proxy on http://{args.host}:{args.port}/simple/  "
         f"wheelhouse={Handler.wheelhouse}",
