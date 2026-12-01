@@ -273,30 +273,35 @@ def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, 
 def scoped_git_trust(source, git, git_env):
     # Query only the operator's exact safe.directory decisions outside any
     # checkout. Do not carry repository selectors or other job config into Git.
-    if not any(name in os.environ for name in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_COUNT')):
-        return []
-    config = Path(os.environ.get('GIT_CONFIG_GLOBAL') or os.devnull).absolute()
-    env = {**git_env, 'GIT_CONFIG_GLOBAL': str(config),
-           'GIT_CONFIG_NOSYSTEM': '1'}
+    env = dict(git_env)
     for name, value in os.environ.items():
-        if name == 'GIT_CONFIG_COUNT' or re.fullmatch(r'GIT_CONFIG_(?:KEY|VALUE)_\d+', name):
+        if name in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM'):
+            env[name] = str(Path(value).absolute()) if value else value
+        elif (name in ('GIT_CONFIG_COUNT', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_PARAMETERS') or
+              re.fullmatch(r'GIT_CONFIG_(?:KEY|VALUE)_\d+', name)):
             env[name] = value
-    command = [git, '--no-pager', '-C', source.anchor, 'config', '--no-includes',
-               '--null', '--get-all', 'safe.directory']
+    command = [git, '--no-pager', '-C', source.anchor, 'config', '--includes',
+               '--show-scope', '--null', '--get-all', 'safe.directory']
+    args = ['-c', 'safe.directory=']
     try:
-        values = run_tool(command, env=env).removesuffix('\0').split('\0')
+        fields = run_tool(command, env=env).removesuffix('\0').split('\0')
     except subprocess.CalledProcessError as error:
         if error.returncode != 1:
             raise
-        return []
-    # An empty entry clears earlier grants in Git's configuration order.
+        return args
+    # Honor resets in protected-config order. Rebuild a grant for this path
+    # only, so an inherited wildcard cannot undo a job's explicit reset.
     trusted = False
-    for value in values:
+    for scope, value in zip(fields[::2], fields[1::2], strict=True):
+        if scope not in ('system', 'global', 'command'):
+            continue
         if not value:
             trusted = False
-        elif value == str(source):
+        elif Path(value).is_absolute() and Path(value) == source:
             trusted = True
-    return ['-c', f'safe.directory={source}'] if trusted else []
+    if trusted:
+        args.extend(['-c', f'safe.directory={source.as_posix()}'])
+    return args
 
 
 def checked_source_head(source, git, chromium_commit, deps_blob):

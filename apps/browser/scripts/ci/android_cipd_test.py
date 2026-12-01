@@ -589,16 +589,22 @@ PYTHON"""),
 
     def test_job_scoped_git_trust_only_forwards_the_exact_checkout(self):
         config = self.job / 'job.gitconfig'
-        config.write_text(f'[safe]\n\tdirectory = {self.source}\n')
+        self.git('config', '--file', str(config), 'safe.directory', self.source.as_posix())
         env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
-        exact = ['-c', f'safe.directory={self.source}']
+        reset = ['-c', 'safe.directory=']
+        exact = [*reset, '-c', f'safe.directory={self.source.as_posix()}']
         with patch.dict(os.environ, {**env, 'GIT_CONFIG_GLOBAL': str(config)}, clear=True):
             self.assertEqual(cipd.scoped_git_trust(self.source, 'git', env), exact)
             with patch.dict(os.environ, {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'safe.directory',
                                          'GIT_CONFIG_VALUE_0': ''}):
-                self.assertEqual(cipd.scoped_git_trust(self.source, 'git', env), [])
+                self.assertEqual(cipd.scoped_git_trust(self.source, 'git', env), reset)
             config.write_text('[safe]\n\tdirectory = *\n')
-            self.assertEqual(cipd.scoped_git_trust(self.source, 'git', env), [])
+            # An empty job entry clears the inherited wildcard for the Git
+            # process that performs the actual repository identity checks.
+            with patch.dict(os.environ, {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'safe.directory',
+                                         'GIT_CONFIG_VALUE_0': ''}):
+                self.assertEqual(cipd.scoped_git_trust(self.source, 'git', env), reset)
+            self.assertEqual(cipd.scoped_git_trust(self.source, 'git', env), reset)
             with patch.dict(os.environ, {'GIT_CONFIG_COUNT': '2', 'GIT_CONFIG_KEY_0': 'core.worktree',
                                          'GIT_CONFIG_VALUE_0': str(self.job), 'GIT_CONFIG_KEY_1': 'safe.directory',
                                          'GIT_CONFIG_VALUE_1': str(self.source)}):
