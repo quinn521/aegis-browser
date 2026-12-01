@@ -542,7 +542,7 @@ def android_deps_selectors(declarations):
     return defaults, selectors
 
 
-def verify_android_tool_versions(src, overrides, sync_source=None):
+def verify_android_tool_versions(src, overrides, sync_source=None, protocol=None):
     controls = {'checkout_android', 'checkout_x64', 'checkout_linux', 'checkout_pgo_profiles', 'non_git_source', 'host_cpu', 'host_os'}
     candidates = overrides.keys() - controls
     if not candidates:
@@ -577,6 +577,7 @@ def verify_android_tool_versions(src, overrides, sync_source=None):
                     url = None
                     if sync_source and sync_source[1]:
                         url = git(root, 'config', '--blob', f'{pin}:.gitmodules', '--get', f'submodule.{path}.url')
+                        url = gclient_repository_url(url, protocol)
                     with pinned_deps_file(src / path, child_pin, filename, url) as (_, child):
                         child_defaults, _ = android_deps_selectors(child)
                         for name in names & child_defaults.keys():
@@ -746,9 +747,10 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
         if solution.get('custom_hooks', []) != [] or configuration.get('hooks', []) != []:
             raise ValueError(f'Android sync requires unchanged Chromium DEPS hooks in {gclient}')
         if validate_tools:
-            if sync_source:
-                sync_source = (sync_source[0], gclient_repository_url(solution.get('url', sync_source[1]), solution.get('protocol_override')))
-            verify_android_tool_versions(src, solution.get('custom_vars') or {}, sync_source)
+            protocol = solution.get('protocol_override')
+            if sync_source and sync_source[1]:
+                sync_source = (sync_source[0], gclient_repository_url(solution.get('url', sync_source[1]), protocol))
+            verify_android_tool_versions(src, solution.get('custom_vars') or {}, sync_source, protocol)
         if solution.get('deps_file', 'DEPS') != 'DEPS':
             raise ValueError(f'Android sync requires the default Chromium DEPS file in {gclient}')
         if (variables['host_cpu'] != 'x64' or variables['host_os'] != 'linux'
@@ -1231,6 +1233,21 @@ def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, stdout_pa
             raise RuntimeError(f'命令退出 {process.returncode}，见 {log.name}')
 
 
+def start_android_adb(config, evidence):
+    # The device lab owns its persistent server. Start it before entering the
+    # acceptance worker's subreaper so it survives successful device checks.
+    executable = config.get('androidAdb')
+    if executable is None:
+        sdk = os.environ.get('ANDROID_SDK_ROOT') or os.environ.get('ANDROID_HOME')
+        sdk_adb = Path(sdk) / 'platform-tools/adb' if sdk else None
+        executable = str(sdk_adb) if sdk_adb and sdk_adb.is_file() else shutil.which('adb')
+    if executable is None:
+        return  # Remote device services can run acceptance without a local SDK.
+    argv = command_argv([executable, 'start-server'], allow_path_lookup=False)
+    with (evidence / 'adb-start.log').open('x', encoding='utf-8') as output:
+        subprocess.run(argv, stdout=output, stderr=subprocess.STDOUT, check=True, timeout=60)
+
+
 def require_android_candidate_paths(out):
     for path in (out.parent, out, out / 'args.gn', out / 'build.ninja',
                  out / '.aegis-ci', out / '.aegis-ci/build-number.json', out / 'apks',
@@ -1481,6 +1498,8 @@ def build(name, evidence):
                 if not isinstance(acceptance, list) or not acceptance or not all(isinstance(x, str) for x in acceptance):
                     raise ValueError('候选包已生成，但未配置真实运行验收命令，不能标记通过')
                 acceptance = command_argv(acceptance, allow_path_lookup=False)
+                if name == 'android':
+                    start_android_adb(config, evidence)
                 receipt = evidence / 'acceptance.json'
                 run_command([*acceptance, '--artifact', artifact, '--source', src, '--out', out, '--evidence', evidence,
                      '--receipt', receipt, '--run-id', run_id,

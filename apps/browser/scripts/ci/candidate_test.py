@@ -359,6 +359,15 @@ finally:
             with self.assertRaises(ValueError):
                 ci.candidate_pin('mac', report, browser)
 
+    def test_android_adb_starts_before_supervised_device_acceptance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adb = root / 'lab-adb'
+            adb.write_text('#!/bin/sh\nprintf "%s" "$1"\n')
+            adb.chmod(0o755)
+            ci.start_android_adb({'androidAdb': str(adb)}, root)
+            self.assertEqual((root / 'adb-start.log').read_text(), 'start-server')
+
     def test_acceptance_command_requires_absolute_executable(self):
         with tempfile.TemporaryDirectory() as directory:
             executable = Path(directory) / 'acceptance'
@@ -1016,6 +1025,25 @@ finally:
                 with self.assertRaisesRegex(ValueError, 'differs from pinned DEPS'):
                     ci.verify_android_tool_versions(checkout, {'dawn_gn_version': 'local'}, (pin, str(src)))
 
+    def test_recursive_android_tool_transport_uses_solution_override(self):
+        from contextlib import contextmanager
+        import ast
+        source = Path('/fixture/src')
+        urls = []
+
+        @contextmanager
+        def pinned(repo, pin, filename, url):
+            urls.append(url)
+            deps = ('recursedeps = ["src/third_party/dawn"]' if repo == source
+                    else 'vars = {"dawn_gn_version": "fixed"}')
+            yield repo, ast.parse(deps)
+
+        with patch.object(ci, 'pinned_deps_file', pinned), patch.object(ci, 'git', side_effect=[
+                '160000 commit ' + 'b' * 40 + '\tthird_party/dawn', 'https://mirror.invalid/dawn']):
+            ci.verify_android_tool_versions(source, {'dawn_gn_version': 'fixed'},
+                                            ('a' * 40, 'ssh://mirror.invalid/src'), 'ssh')
+        self.assertEqual(urls, ['ssh://mirror.invalid/src', 'ssh://mirror.invalid/dawn'])
+
     def test_read_only_named_custom_variables(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1065,7 +1093,10 @@ finally:
             config.write_text(f"target_os = ['android']\nsolutions = [{solution!r}]")
             with patch.object(ci, 'verify_android_tool_versions') as verify:
                 ci.android_gclient_profile(source, 'x64', verify_sync=True, sync_source=('a' * 40, 'unused'))
-                verify.assert_called_once_with(source, solution['custom_vars'], ('a' * 40, 'ssh://mirror.example.invalid/chromium.git'))
+                verify.assert_called_once_with(source, solution['custom_vars'], ('a' * 40, 'ssh://mirror.example.invalid/chromium.git'), 'ssh')
+                verify.reset_mock()
+                ci.android_gclient_profile(source, 'x64', verify_sync=True, sync_source=('a' * 40, None))
+                verify.assert_called_once_with(source, solution['custom_vars'], ('a' * 40, None), 'ssh')
             solution['custom_hooks'] = [{'name': 'lastchange'}]
             config.write_text(f"target_os = ['android']\nsolutions = [{solution!r}]")
             with self.assertRaisesRegex(ValueError, 'unchanged Chromium DEPS hooks'):

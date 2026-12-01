@@ -224,11 +224,13 @@ EOF
 
 git_retry() {
   local attempt=1
+  local fetch=(git)
+  if [[ "$android_checkout" == 1 ]]; then fetch=(run_native_sync_worker git); fi
   local max="${FETCH_MAX_ATTEMPTS:-8}"
   local delay=5
   while true; do
     echo "→ git fetch (attempt ${attempt}/${max})"
-    if git -c http.version=HTTP/1.1 \
+    if "${fetch[@]}" -c http.version=HTTP/1.1 \
       -c http.postBuffer=524288000 \
       -c http.lowSpeedLimit=1000 \
       -c http.lowSpeedTime=120 \
@@ -363,7 +365,8 @@ if [[ "$android_checkout" == 1 ]]; then
     echo "Android sync requires x64 Linux gclient for the pinned NDK, AAPT2 and JDK. Detected: $sync_architecture" >&2
     exit 1
   fi
-  sync_inputs="$(python3 -B - "$ROOT_DIR/scripts" "$CHROMIUM_ROOT/src" "$COMMIT" "$CHROMIUM_SRC_URL" <<'PYTHON'
+  probe_output="$source_lock/sync-inputs"
+  run_native_sync_worker python3 -B - "$ROOT_DIR/scripts" "$CHROMIUM_ROOT/src" "$COMMIT" "$CHROMIUM_SRC_URL" > "$probe_output" <<'PYTHON'
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -377,7 +380,9 @@ solution = config['solutions'][0]
 print(android_sync_configuration_sha256(src, 'x64', config))
 print(gclient_repository_url(solution.get('url', 'origin'), solution.get('protocol_override')) or '')
 PYTHON
-)"
+  sync_inputs="$(cat "$probe_output")"
+  rm -f -- "$probe_output"
+  probe_output=""
   sync_config_digest="${sync_inputs%%$'\n'*}"
   sync_repository=""
   if [[ "$sync_inputs" == *$'\n'* ]]; then sync_repository="${sync_inputs#*$'\n'}"; fi

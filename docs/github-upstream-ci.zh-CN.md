@@ -89,6 +89,8 @@ Android 候选使用 `AegisAndroidCandidate`，本地默认 APK 使用 `AegisAnd
 
 ## 真实验收接口
 
+Android 设备验收使用本机 ADB 时，候选流程会先启动设备实验室的 ADB 服务，再运行验收命令。可在构建机配置的 `androidAdb` 字段填写验收脚本使用的 ADB 可执行文件绝对路径。默认从 `ANDROID_SDK_ROOT`、`ANDROID_HOME` 或 `PATH` 查找；使用远程设备服务的机器可以不安装本机 ADB。
+
 `acceptanceCommand` 是由维护者在专用机器配置的参数数组，不经过 shell，也不接受 PR 文本作为命令。首项必须是专用机器上已存在、可执行的**绝对路径**；执行器禁止对该首项做 PATH 查找，以免本机 PATH 污染把验收替换成其他程序。执行器会追加：
 
 ```text
