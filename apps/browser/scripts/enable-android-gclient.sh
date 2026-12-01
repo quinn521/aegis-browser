@@ -3,24 +3,25 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-if [[ "$(uname -s)" != "Linux" ]]; then
-  echo "不要在 macOS 上给这份 checkout 加 target_os=android。"
-  echo "会再拉数十 GB 依赖，且仍然编不出 APK。见 apps/browser/docs/android.md"
-  exit 2
-fi
+enable_android_gclient() {
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    echo "不要在 macOS 上给这份 checkout 加 target_os=android。"
+    echo "会再拉数十 GB 依赖，且仍然编不出 APK。见 apps/browser/docs/android.md"
+    return 2
+  fi
 
-case "$#:${1:-}" in
-  0:|1:--verified-sync) ;;
-  *) echo "Usage: enable-android-gclient.sh [--verified-sync]" >&2; exit 2 ;;
-esac
-lock_chromium_cipd_site
-if [[ ! -f "$CHROMIUM_ROOT/.gclient" || -L "$CHROMIUM_ROOT/.gclient" ]]; then
-  echo "没有 $CHROMIUM_ROOT/.gclient — 先 fetch。"
-  exit 1
-fi
+  case "$#:${1:-}" in
+    0:|1:--verified-sync) ;;
+    *) echo "Usage: enable-android-gclient.sh [--verified-sync]" >&2; return 2 ;;
+  esac
+  lock_chromium_cipd_site || return 1
+  if [[ ! -f "$CHROMIUM_ROOT/.gclient" || -L "$CHROMIUM_ROOT/.gclient" ]]; then
+    echo "没有 $CHROMIUM_ROOT/.gclient — 先 fetch。"
+    return 1
+  fi
 
 # Configure the src solution without evaluating Python from a runner checkout.
-python3 -ISB - "$CHROMIUM_ROOT/.gclient" "${1:-}" <<'PY'
+  python3 -ISB - "$CHROMIUM_ROOT/.gclient" "${1:-}" <<'PY' || return 1
 import ast
 import io
 import os
@@ -203,4 +204,7 @@ else:
     print(".gclient 已是 Android 配置")
 PY
 
-echo "下一步：按 apps/browser/docs/android.md 的 Verify CIPD tool payloads 步骤，用 x64 gclient 同步 Android 固定版本。"
+  echo "下一步：按 apps/browser/docs/android.md 的 Verify CIPD tool payloads 步骤，用 x64 gclient 同步 Android 固定版本。"
+}
+
+enable_android_gclient "$@"

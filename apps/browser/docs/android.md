@@ -122,6 +122,12 @@ parent = verify_parent(Path(sys.argv[1]))
 print(tempfile.mkdtemp(prefix="aegis-android.", dir=parent))' "${ANDROID_JOB_TMPDIR:-${TMPDIR:-/tmp}}")
 export TMPDIR="$job" PYTHONPYCACHEPREFIX="$job/pycache"
 mkdir -m 700 -- "$PYTHONPYCACHEPREFIX"
+# Apply the hook policy to Git children of gclient and git am as well.
+mkdir -m 500 -- "$job/empty-hooks"
+config_index=${GIT_CONFIG_COUNT:-0}
+export "GIT_CONFIG_KEY_$config_index=core.hooksPath" "GIT_CONFIG_VALUE_$config_index=$job/empty-hooks"
+export GIT_CONFIG_COUNT=$((config_index + 1))
+[[ "$(git config --get core.hooksPath)" = "$job/empty-hooks" ]]
 unset PYTHONPATH PYTHONHOME
 export PYTHONNOUSERSITE=1
 # Use raw blobs so checkout filters, ignored Python modules and local patches cannot enter the snapshot.
@@ -181,7 +187,7 @@ print(site)' "$CHROMIUM_ROOT")
 ```
 
 For **either site**, run configuration, migration, sync and replay in one Bash subshell.
-Sourcing the configuration helper keeps its exclusive site lock on descriptor 8.
+The configuration helper inherits the exclusive site lock on descriptor 8 after the checkout passes preflight.
 For each existing Chromium or V8 checkout, fetch a missing revision by its exact hash at depth one.
 Use detached checkouts to preserve local branch refs. Verified sync accepts data-only
 configuration for one official Chromium solution. Supply a dedicated site if an existing
@@ -191,7 +197,8 @@ remain active. A clean, detached unmanaged Chromium checkout is advanced explici
 
 ```bash
 (
-  source apps/browser/scripts/enable-android-gclient.sh --verified-sync
+  source apps/browser/scripts/common.sh
+  lock_chromium_cipd_site || exit 1
   fetch_missing_pin() {
     if ! GIT_NO_LAZY_FETCH=1 git -C "$1" cat-file -e "$2^{commit}" 2>/dev/null; then
       git -C "$1" fetch --depth=1 --no-tags --no-recurse-submodules "$3" "$2"
@@ -228,20 +235,25 @@ remain active. A clean, detached unmanaged Chromium checkout is advanced explici
         [[ "$?" = 1 ]]
       fi
     done
-    git -C "$src" update-index --no-skip-worktree -- DEPS
-    # Refuse any remaining flags that hide tracked changes before sync.
     for repository in "${repositories[@]}"; do
+      # A previous ARM runner may have hidden only Chromium's known gperf DEPS edit.
       git -C "$repository" -c core.quotePath=true ls-files -v |
-        LC_ALL=C awk '$1 != "H" { print "Unexpected Git index entry: " $0 > "/dev/stderr"; bad=1 } END { exit bad }'
+        LC_ALL=C awk -v src="$src" -v repo="$repository" '$1 != "H" && !(repo == src && $0 == "S DEPS") {
+            print "Unexpected Git index entry: " $0 > "/dev/stderr"; bad=1
+        } END { exit bad }'
+      paths=(.)
+      if [[ "$repository" = "$src" ]]; then paths+=(':(exclude,top)DEPS'); fi
+      dirty=$(git -C "$repository" status --porcelain --ignore-submodules=all -- "${paths[@]}")
+      [[ -z "$dirty" ]]
     done
+  fi
+  bash apps/browser/scripts/enable-android-gclient.sh --verified-sync
+  if [[ -d "$src" ]]; then
+    git -C "$src" update-index --no-skip-worktree -- DEPS
     if [[ "$actual" != "$expected" ]]; then
       git -C "$src" restore --source="$current_head" --worktree -- DEPS
       [[ "$(git -C "$src" hash-object --no-filters DEPS)" = "$expected" ]]
     fi
-    for repository in "${repositories[@]}"; do
-      dirty=$(git -C "$repository" status --porcelain --ignore-submodules=all)
-      [[ -z "$dirty" ]]
-    done
     fetch_missing_pin "$src" "$android_pin" https://chromium.googlesource.com/chromium/src.git
     if (( ${#repositories[@]} == 2 )); then
       v8_pin=$(git -C "$src" rev-parse "$android_pin:v8")
@@ -274,7 +286,8 @@ remain active. A clean, detached unmanaged Chromium checkout is advanced explici
   flock --shared 8
   python3 -B apps/browser/scripts/verify-build-source.py --source "$CHROMIUM_ROOT/src" --platform android >"$job/source.json"
   source_head=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["sourceHead"])' "$job/source.json")
-  python3 -B apps/browser/scripts/ci/android_cipd.py --source "$CHROMIUM_ROOT/src" \
+  v8_tree=$(python3 -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["v8Tree"])' "$job/source.json")
+  python3 -B apps/browser/scripts/ci/android_cipd.py --v8-tree "$v8_tree" --source "$CHROMIUM_ROOT/src" \
     --chromium-commit "$android_pin" --source-head "$source_head" \
     --snapshot-parent "$job" --profile apk >"$job/receipt.json"
 )
@@ -298,7 +311,10 @@ The verifier opens one reference archive at a time. For offline verification, pa
 with the same archives named `<instance-id>.cipd` and the original `resolved-versions.txt`
 produced by CIPD for the tool set. The verifier checks the resolution file against the product pin
 and matches the selected tags to their instances. Online verification fetches each package by its DEPS selector.
-The receipt names a private directory in `toolRoot`. Its paths start with `src/` and match the
+Independent tool checks omit `--v8-tree` and receive a `tool-inventory` receipt.
+APK and AAB producers require a `build-inputs` receipt for the same Chromium commit,
+patched source HEAD, verified V8 tree, profile and tool digest. The receipt binds those
+fields in `buildInputsSha256`. The receipt names a private directory in `toolRoot`. Its paths start with `src/` and match the
 gclient package layout. From the Linux x64 userspace used for setup, run the two private
 executables by absolute path to check that the job volume supports execution:
 

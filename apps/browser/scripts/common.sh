@@ -78,7 +78,10 @@ lock_chromium_cipd_site() {
     echo "Invalid Chromium site lock: $site_lock" >&2
     exit 1
   fi
-  exec 8<> "$site_lock"
+  # A nested configuration helper must keep the caller's existing open-file lock.
+  if [[ ! "$site_lock" -ef /dev/fd/8 ]]; then
+    exec 8<> "$site_lock" || return 1
+  fi
   python3 -ISB - "$site_lock" <<'PYTHON'
 import fcntl
 import os

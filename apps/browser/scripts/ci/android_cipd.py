@@ -291,7 +291,7 @@ def private_job_directory(snapshot_parent):
     return trusted_build_directory(parent)
 
 
-def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, archives=None, site_root=None):
+def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, archives=None, site_root=None, v8_tree=None):
     source = source.resolve(strict=True)
     pins = read_package_pins(chromium_commit)
     git = shutil.which('git')
@@ -308,7 +308,8 @@ def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, 
         with tempfile.TemporaryDirectory(prefix='aegis-tools-', dir=parent) as job:
             staging = Path(job) / 'staging'
             staging.mkdir(mode=0o700)
-            receipt = verify_installation(source, site, profile, chromium_commit, expected_head, pins, archives, git, cipd, staging)
+            receipt = verify_installation(source, site, profile, chromium_commit, expected_head, pins,
+                                          archives, git, cipd, staging, v8_tree=v8_tree)
             root = Path(job).with_suffix('.verified')
             staging.rename(root)
             return {**receipt, 'toolRoot': str(root)}
@@ -423,8 +424,7 @@ def check_offline_resolutions(record, pins, required, *, complete=False):
         raise ValueError('Offline CIPD tag resolution differs from the pinned instance')
 
 
-def checked_source_head(source, git, chromium_commit, deps_blob, required=None):
-    deps = source / 'DEPS'
+def source_query(source, git):
     git_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
 
     git_env['GIT_NO_LAZY_FETCH'] = '1'
@@ -436,7 +436,34 @@ def checked_source_head(source, git, chromium_commit, deps_blob, required=None):
         return run_tool([*git_command, *args], env=git_env).strip()
 
     if Path(query('rev-parse', '--show-toplevel')).resolve() != source:
-        raise ValueError('Chromium source must be the Git worktree root')
+        raise ValueError(f'Source must be the Git worktree root: {source}')
+    return query
+
+
+def checked_build_worktree(source, query):
+    entries = query('-c', 'core.quotePath=true', 'ls-files', '-v')
+    if any(not row.startswith('H ') for row in entries.splitlines()):
+        raise ValueError(f'Hidden entries in build source index: {source}')
+    if query('-c', 'core.fsmonitor=false', 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=all'):
+        raise ValueError(f'Build source has local changes: {source}')
+
+
+def check_build_sources(source, git, expected_v8):
+    if not re.fullmatch(r'[0-9a-f]{40}', expected_v8):
+        raise ValueError('Build verification requires an exact V8 tree')
+    v8 = source / 'v8'
+    if v8.is_symlink() or not v8.is_dir():
+        raise ValueError('Build verification requires an independent V8 checkout')
+    query = source_query(v8, git)
+    if query('rev-parse', '--verify', 'HEAD^{tree}') != expected_v8:
+        raise ValueError('V8 tree differs from the source verification result')
+    checked_build_worktree(v8, query)
+    checked_build_worktree(source, source_query(source, git))
+
+
+def checked_source_head(source, git, chromium_commit, deps_blob, required=None):
+    deps = source / 'DEPS'
+    query = source_query(source, git)
     head = query('rev-parse', '--verify', 'HEAD^{commit}')
     try:
         query('merge-base', '--is-ancestor', chromium_commit, head)
@@ -455,11 +482,13 @@ def checked_source_head(source, git, chromium_commit, deps_blob, required=None):
     return head
 
 
-def verify_installation(source, site, profile, chromium_commit, expected_head, pins, archives, git, cipd, staging):
+def verify_installation(source, site, profile, chromium_commit, expected_head, pins, archives, git, cipd, staging, *, v8_tree=None):
     required = required_packages(pins, profile)
     source_head = checked_source_head(source, git, chromium_commit, pins['depsBlob'], required)
     if source_head != expected_head:
         raise ValueError('Chromium HEAD differs from the source verification result')
+    if v8_tree is not None:
+        check_build_sources(source, git, v8_tree)
     if archives is not None:
         check_offline_resolutions(archives / 'resolved-versions.txt', pins, required)
     snapshots = {subdir: directory_snapshot(package_directory(source, subdir)) for subdir in required}
@@ -512,8 +541,15 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
     encoded = json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()
     if checked_source_head(source, git, chromium_commit, pins['depsBlob']) != source_head:
         raise ValueError('Chromium HEAD changed during verification')
-    return {'chromiumCommit': chromium_commit, 'sourceHead': source_head, 'profile': profile, 'packages': receipt,
-            'verifiedCipdSha256': hashlib.sha256(encoded).hexdigest()}
+    identity = {'chromiumCommit': chromium_commit, 'sourceHead': source_head, 'profile': profile,
+                'verifiedCipdSha256': hashlib.sha256(encoded).hexdigest()}
+    if v8_tree is None:
+        return {**identity, 'receiptKind': 'tool-inventory', 'packages': receipt}
+    check_build_sources(source, git, v8_tree)
+    identity['v8Tree'] = v8_tree
+    binding = json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()
+    return {**identity, 'receiptKind': 'build-inputs', 'buildInputsSha256': hashlib.sha256(binding).hexdigest(),
+            'packages': receipt}
 
 
 if __name__ == '__main__':
@@ -521,10 +557,11 @@ if __name__ == '__main__':
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--chromium-commit', required=True)
     parser.add_argument('--source-head', required=True, help='Exact Chromium sourceHead from source verification')
+    parser.add_argument('--v8-tree', help='Verified V8 tree required for a build-inputs receipt')
     parser.add_argument('--profile', choices=['apk', 'internal', 'aab'], required=True)
     parser.add_argument('--site-root', type=Path, help='gclient CIPD installation root for a mounted src')
     parser.add_argument('--snapshot-parent', type=Path, required=True, help='Private job directory for the verified tool tree')
     parser.add_argument('--archives', type=Path, help='Read <instance-id>.cipd files from an offline reference store')
     args = parser.parse_args()
     print(json.dumps(verify(args.source, args.profile, args.chromium_commit, archives=args.archives, site_root=args.site_root,
-                            snapshot_parent=args.snapshot_parent, expected_head=args.source_head), indent=2))
+                            snapshot_parent=args.snapshot_parent, expected_head=args.source_head, v8_tree=args.v8_tree), indent=2))

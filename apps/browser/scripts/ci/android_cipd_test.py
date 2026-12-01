@@ -96,7 +96,7 @@ class AndroidCipdTests(unittest.TestCase):
         new_file.chmod(mode)
         new_file.replace(path)
 
-    def verify(self, *, site_root=None, expected_head=None):
+    def verify(self, *, site_root=None, expected_head=None, v8_tree=None):
         run = cipd.run_tool
 
         def tool(argv, **kwargs):
@@ -111,10 +111,13 @@ class AndroidCipdTests(unittest.TestCase):
               patch.object(cipd, 'run_tool', side_effect=tool),
               patch.object(cipd.shutil, 'which', side_effect=lambda name: name)):
             return cipd.verify(self.source, 'aab', self.commit_id, archives=self.site, site_root=site_root,
-                               expected_head=expected_head or self.commit_id, snapshot_parent=self.job)
+                               expected_head=expected_head or self.commit_id, snapshot_parent=self.job, v8_tree=v8_tree)
 
     def test_registered_tool_must_match_the_reference_bytes(self):
         receipt = self.verify()
+        self.assertEqual(receipt['receiptKind'], 'tool-inventory')
+        self.assertNotIn('v8Tree', receipt)
+        self.assertNotIn('buildInputsSha256', receipt)
         self.assertEqual(receipt['sourceHead'], self.commit_id)
         self.assertEqual(receipt['packages'][0]['files'], 1)
         self.assertEqual(receipt['packages'][0]['instance'], self.pin['instance_id'])
@@ -125,6 +128,60 @@ class AndroidCipdTests(unittest.TestCase):
         self.registrations.clear()
         with self.assertRaisesRegex(ValueError, 'instances differ'):
             self.verify()
+
+    def test_build_receipt_binds_both_checkouts_and_the_verified_tools(self):
+        v8 = self.source / 'v8'
+        with self.assertRaisesRegex(ValueError, 'independent V8'):
+            self.verify(v8_tree='a' * 40)
+        v8.mkdir()
+        with self.assertRaisesRegex(ValueError, 'Git worktree root'):
+            self.verify(v8_tree='a' * 40)
+        def git(*args):
+            return cipd.run_tool(['git', '-C', str(v8), *args]).strip()
+        git('init', '-q')
+        (v8 / 'file').write_text('patched')
+        git('add', 'file')
+        git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgSign=false',
+            'commit', '-qm', 'patched V8')
+        tree = git('rev-parse', 'HEAD^{tree}')
+        # Chromium tracks V8 as a gitlink and ignores deployed CIPD payloads.
+        self.git('-c', 'advice.addEmbeddedRepo=false', 'add', 'v8')
+        self.commit()
+        (self.source / '.git/info/exclude').write_text('/third_party/\n')
+        head = self.git('rev-parse', 'HEAD')
+        receipt = self.verify(expected_head=head, v8_tree=tree)
+        self.assertEqual(receipt['receiptKind'], 'build-inputs')
+        self.assertEqual(receipt['v8Tree'], tree)
+        identity = {field: receipt[field] for field in
+                    ('chromiumCommit', 'sourceHead', 'v8Tree', 'profile', 'verifiedCipdSha256')}
+        digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        self.assertEqual(receipt['buildInputsSha256'], digest)
+        with self.assertRaisesRegex(ValueError, 'V8 tree differs'):
+            self.verify(expected_head=head, v8_tree='a' * 40)
+        (v8 / 'file').write_text('local edit')
+        with self.assertRaisesRegex(ValueError, 'local changes'):
+            self.verify(expected_head=head, v8_tree=tree)
+        git('update-index', '--skip-worktree', 'file')
+        with self.assertRaisesRegex(ValueError, 'Hidden entries'):
+            self.verify(expected_head=head, v8_tree=tree)
+
+        git('update-index', '--no-skip-worktree', 'file')
+        git('restore', '--', 'file')
+        published = set(self.job.iterdir())
+        verify_archive = cipd.verify_archive
+
+        def change_v8_after_scan(*args):
+            files = verify_archive(*args)
+            (v8 / 'file').write_text('another revision')
+            git('add', 'file')
+            git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgSign=false',
+                'commit', '-qm', 'switch V8 during package scan')
+            return files
+
+        with patch.object(cipd, 'verify_archive', side_effect=change_v8_after_scan):
+            with self.assertRaisesRegex(ValueError, 'V8 tree differs'):
+                self.verify(expected_head=head, v8_tree=tree)
+        self.assertEqual(set(self.job.iterdir()), published)
 
     def test_source_verification_head_is_required_after_sync(self):
         (self.source / 'patch').touch()
@@ -532,8 +589,11 @@ PYTHON"""),
         env = {**os.environ, 'CHROMIUM_ROOT': str(self.site),
                'PATH': str(self.job) + os.pathsep + os.environ['PATH']}
 
-        def enable(*args, check=True):
-            return subprocess.run(['bash', str(scripts / 'enable-android-gclient.sh'), *args], env=env,
+        def enable(*args, check=True, conditional=False):
+            argv = ['bash']
+            if conditional:
+                argv.extend(['-c', 'if source "$@"; then exit 0; else exit 1; fi', 'fixture'])
+            return subprocess.run([*argv, str(scripts / 'enable-android-gclient.sh'), *args], env=env,
                                   check=check, capture_output=True, timeout=30)
 
         return self.site / '.gclient', enable
@@ -613,6 +673,15 @@ PYTHON"""),
                 config.write_text(data)
                 self.assertNotEqual(enable('--verified-sync', check=False).returncode, 0)
                 self.assertEqual(config.read_text(), data)
+        config.write_text(f'solutions = {[solution]!r}\nraise RuntimeError("invalid configuration")\n')
+        before = config.read_bytes()
+        self.assertNotEqual(enable('--verified-sync', conditional=True, check=False).returncode, 0)
+        self.assertEqual(config.read_bytes(), before)
+        config.write_text(f'solutions = {[solution]!r}\n')
+        before = config.read_bytes()
+        with cipd.read_site(self.site):
+            self.assertNotEqual(enable('--verified-sync', conditional=True, check=False).returncode, 0)
+        self.assertEqual(config.read_bytes(), before)
         solution['managed'] = False
         solution['custom_deps'] = {'src/third_party/gperf/cipd': None}
         config.write_text(f'solutions = {[solution]!r}\n')
