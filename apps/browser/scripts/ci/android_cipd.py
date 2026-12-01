@@ -109,7 +109,7 @@ def verify_archive(archive, directory, pin):
                     raise ValueError(f'Unsupported archive member: {relative}')
                 execute = 0o111 if mode & stat.S_IXUSR else 0
                 if (not stat.S_ISREG(actual.st_mode) or actual.st_mode & (stat.S_ISUID | stat.S_ISGID) or
-                        actual.st_size != item.file_size or
+                        (os.name == 'posix' and actual.st_mode & 0o222) or actual.st_size != item.file_size or
                         actual.st_mode & 0o111 != execute or (execute and not os.access(path, os.X_OK))):
                     raise ValueError(f'Installed package file type, size or mode differs: {path}')
                 if execute and sys.platform.startswith('linux') and 'security.capability' in os.listxattr(path):
@@ -124,7 +124,8 @@ def verify_archive(archive, directory, pin):
                 path = directory / relative
                 metadata = path.lstat()
                 if (path.parent.resolve(strict=True) != path.parent or not stat.S_ISREG(metadata.st_mode) or
-                        relative.as_posix() in checked or metadata.st_size > 4096):
+                        relative.as_posix() in checked or (os.name == 'posix' and metadata.st_mode & 0o222) or
+                        metadata.st_size > 4096):
                     raise ValueError(f'Installed package version file differs: {path}')
                 with path.open('rb') as version:
                     data = version.read(4097)
@@ -134,9 +135,9 @@ def verify_archive(archive, directory, pin):
             return checked
 
 
-def run_tool(argv):
+def run_tool(argv, *, env=None):
     # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
-    return subprocess.run(argv, check=True, stdout=subprocess.PIPE, text=True).stdout  # nosec B603
+    return subprocess.run(argv, env=env, check=True, stdout=subprocess.PIPE, text=True).stdout  # nosec B603
 
 
 def required_packages(pins, profile):
@@ -173,11 +174,16 @@ def verify(source, profile, chromium_commit, *, archives=None, site_root=None):
 def checked_source_head(source, git, chromium_commit, deps_blob):
     deps = source / 'DEPS'
     git_command = [git, '--no-replace-objects', '-C', str(source)]
-    if Path(run_tool(git_command + ['rev-parse', '--show-toplevel']).strip()).resolve() != source:
+    git_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+
+    def query(*args):
+        return run_tool([*git_command, *args], env=git_env).strip()
+
+    if Path(query('rev-parse', '--show-toplevel')).resolve() != source:
         raise ValueError('Chromium source must be the Git worktree root')
-    head = run_tool(git_command + ['rev-parse', '--verify', 'HEAD^{commit}']).strip()
+    head = query('rev-parse', '--verify', 'HEAD^{commit}')
     try:
-        run_tool(git_command + ['merge-base', '--is-ancestor', chromium_commit, head])
+        query('merge-base', '--is-ancestor', chromium_commit, head)
     except subprocess.CalledProcessError as error:
         if error.returncode != 1:
             raise
@@ -186,7 +192,7 @@ def checked_source_head(source, git, chromium_commit, deps_blob):
         raise ValueError('Chromium DEPS must be a regular file')
     for command in (['rev-parse', f'{chromium_commit}:DEPS'], ['rev-parse', f'{head}:DEPS'],
                     ['hash-object', '--no-filters', str(deps)]):
-        if run_tool(git_command + command).strip() != deps_blob:
+        if query(*command) != deps_blob:
             raise ValueError('Chromium DEPS differs from the Android tool package pins')
     return head
 

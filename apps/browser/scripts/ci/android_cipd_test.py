@@ -71,14 +71,27 @@ class AndroidCipdTests(unittest.TestCase):
             version = self.directory / version_file
             version.parent.mkdir(exist_ok=True)
             version.write_text(json.dumps({'package_name': package, 'instance_id': instance}))
+        if os.name == 'posix':
+            payload.chmod(0o555 if mode & stat.S_IXUSR else 0o444)
+            if version_file:
+                version.chmod(0o444)
         return {'package': package, 'instance_id': instance}
+
+    @staticmethod
+    def replace_bytes(path, data):
+        # Replace the deployed read-only inode, as a package repair would.
+        mode = stat.S_IMODE(path.stat().st_mode)
+        new_file = path.with_suffix('.new')
+        new_file.write_bytes(data)
+        new_file.chmod(mode)
+        new_file.replace(path)
 
     def verify(self, *, site_root=None):
         run = cipd.run_tool
 
-        def tool(argv):
+        def tool(argv, **kwargs):
             if argv[0] == 'git':
-                return run(argv)
+                return run(argv, **kwargs)
             self.assertEqual(argv[1:4], ['installed', '-root', str(self.site)])
             Path(argv[-1]).write_text(json.dumps({'result': self.registrations}))
 
@@ -92,10 +105,10 @@ class AndroidCipdTests(unittest.TestCase):
         self.assertEqual(receipt['sourceHead'], self.commit_id)
         self.assertEqual(receipt['packages'][0]['files'], 1)
         self.assertEqual(receipt['packages'][0]['instance'], self.pin['instance_id'])
-        self.payload.write_bytes(b'other jar')
+        self.replace_bytes(self.payload, b'other jar')
         with self.assertRaisesRegex(ValueError, 'bytes differ'):
             self.verify()
-        self.payload.write_bytes(b'fixed jar')
+        self.replace_bytes(self.payload, b'fixed jar')
         self.registrations.clear()
         with self.assertRaisesRegex(ValueError, 'instances differ'):
             self.verify()
@@ -113,9 +126,29 @@ class AndroidCipdTests(unittest.TestCase):
             self.source = self.source.rename(Path(mount).resolve() / 'checkout')
             self.verify(site_root=self.site)
             payload = self.source / 'third_party/android_build_tools/bundletool/cipd/bundletool.jar'
-            payload.write_bytes(b'other jar')
+            self.replace_bytes(payload, b'other jar')
             with self.assertRaisesRegex(ValueError, 'bytes differ'):
                 self.verify(site_root=self.site)
+
+    def test_source_binding_ignores_inherited_git_repository_selection(self):
+        foreign = self.site / 'other-checkout'
+        cipd.run_tool(['git', 'clone', '--quiet', '--local', str(self.source), str(foreign)])
+        cipd.run_tool(['git', '-C', str(foreign), '-c', 'user.name=Other',
+                       '-c', 'user.email=other@example.invalid', '-c', 'commit.gpgSign=false',
+                       'commit', '--quiet', '--allow-empty', '-m', 'different HEAD, same DEPS'])
+        with patch.dict(os.environ, {'GIT_DIR': str(foreign / '.git'), 'GIT_WORK_TREE': str(self.source)}):
+            self.assertEqual(self.verify()['sourceHead'], self.commit_id)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX deployment modes')
+    def test_copy_mode_rejects_writable_jars_and_executables(self):
+        for base in (0o444, 0o555):
+            pin = self.make_archive('example/tool', self.payload, base)
+            archive = self.site / (pin['instance_id'] + '.cipd')
+            for writable in (0o002, 0o020, 0o200):
+                with self.subTest(mode=oct(base | writable)):
+                    self.payload.chmod(base | writable)
+                    with self.assertRaisesRegex(ValueError, 'mode differs'):
+                        cipd.verify_archive(archive, self.directory, pin)
 
     def test_uncommitted_and_committed_deps_drift(self):
         self.deps.write_text('changed')
@@ -182,7 +215,7 @@ class AndroidCipdTests(unittest.TestCase):
             self.verify()
         extra.unlink()
         for invalid in ('{}', ' ' * 65536):
-            (self.directory / version).write_text(invalid)
+            self.replace_bytes(self.directory / version, invalid.encode())
             with self.assertRaisesRegex(ValueError, 'version file differs'):
                 self.verify()
 
