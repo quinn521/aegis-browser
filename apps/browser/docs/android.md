@@ -154,11 +154,14 @@ verify_parent = run_path("apps/browser/scripts/ci/android_cipd.py")["trusted_bui
 site = verify_parent(requested.parent) / requested.name
 site.mkdir(mode=0o700)
 print(site)' "$CHROMIUM_ROOT")
-cat >"$CHROMIUM_ROOT/.gclient" <<'GCLIENT'
+(
+  umask 077
+  cat >"$CHROMIUM_ROOT/.gclient" <<'GCLIENT'
 solutions = [{"name": "src", "url": "https://chromium.googlesource.com/chromium/src.git",
               "managed": True, "custom_deps": {}, "custom_vars": {}}]
 target_os = ["android"]
 GCLIENT
+)
 ```
 
 For an **existing site**, keep the runner's configuration and check DEPS against the site's current commit under its
@@ -182,7 +185,9 @@ Sourcing the configuration helper keeps its exclusive site lock on descriptor 8.
 For each existing Chromium or V8 checkout, fetch a missing revision by its exact hash at depth one.
 Use detached checkouts to preserve local branch refs. Verified sync accepts data-only
 configuration for one official Chromium solution. Supply a dedicated site if an existing
-site needs custom code, dependency sources, hooks or variable overrides.
+site needs custom code, dependency sources, hooks or variable overrides. The sync account must own
+the site and its configuration with exclusive write access. Only the reviewed optional exclusions
+remain active. A clean, detached unmanaged Chromium checkout is advanced explicitly to the pin.
 
 ```bash
 (
@@ -242,6 +247,9 @@ site needs custom code, dependency sources, hooks or variable overrides.
       v8_pin=$(git -C "$src" rev-parse "$android_pin:v8")
       fetch_missing_pin "$src/v8" "$v8_pin" https://chromium.googlesource.com/v8/v8.git
     fi
+    # An unmanaged solution leaves the top-level checkout in place during sync.
+    git -C "$src" checkout --detach --no-recurse-submodules "$android_pin"
+    [[ "$(git -C "$src" rev-parse HEAD)" = "$android_pin" ]]
   fi
   (
     cd "$CHROMIUM_ROOT"

@@ -23,11 +23,20 @@ fi
 python3 -ISB - "$CHROMIUM_ROOT/.gclient" "${1:-}" <<'PY'
 import ast
 import io
+import os
+import stat
 from pathlib import Path
 import sys
 import tokenize
 
 config = Path(sys.argv[1])
+verified = sys.argv[2] == "--verified-sync"
+if verified:
+    for path in (config.parent, config):
+        info = path.lstat()
+        kind = stat.S_ISDIR if path == config.parent else stat.S_ISREG
+        if not kind(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            sys.exit(f"Verified sync requires exclusive write access for the sync account: {path}")
 original = config.read_bytes()
 tree = ast.parse(original)
 assignments = {target.id: stmt.value for stmt in tree.body if isinstance(stmt, ast.Assign)
@@ -57,9 +66,24 @@ def config_literal(node):
         return config_literal(node.left) % config_literal(node.right)
     sys.exit("Expected a literal .gclient expression")
 
+legacy = {
+    "src/buildtools/third_party/mold/cipd",
+    "src/buildtools/third_party/mold/cipd:chromium/buildtools/third_party/mold/mold",
+    "src/third_party/gperf/cipd",
+}
+
+optional = (
+    "src/third_party/wayland-protocols/gtk",
+    "src/third_party/wayland-protocols/kde",
+    "src/third_party/gperf/cipd:infra/3pp/tools/gperf/linux-arm64",
+    "src/android_webview/tools/cts_archive/cipd:chromium/android_webview/tools/cts_archive",
+    "src/android_webview/tools/orderfiles/arm64:chromium/android_webview/tools/orderfiles/arm64",
+    "src/chrome/android/orderfiles/arm64:chromium/chrome/android/orderfiles/arm64",
+)
+
 # gclient executes the entire file. For a sync, admit only data assignments for
 # the dedicated Android solution. Plain migration still preserves other sites.
-if sys.argv[2] == "--verified-sync":
+if verified:
     values = {}
     for stmt in tree.body:
         if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)):
@@ -74,13 +98,15 @@ if sys.argv[2] == "--verified-sync":
     sol = configured[0]
     if (sol.get("name") != "src" or sol.get("url") not in ("https://chromium.googlesource.com/chromium/src",
                                                            "https://chromium.googlesource.com/chromium/src.git")
-            or sol.get("managed", True) is not True or sol.get("deps_file", "DEPS") != "DEPS"
+            or not isinstance(sol.get("managed", True), bool) or sol.get("deps_file", "DEPS") != "DEPS"
             or set(sol) - {"name", "url", "managed", "custom_deps", "custom_vars", "custom_hooks", "deps_file"}
             or sol.get("custom_hooks") or sol.get("custom_vars")):
         sys.exit("Verified sync requires the pinned Chromium solution without hooks or variable overrides")
     overrides = sol.get("custom_deps", {})
     if not isinstance(overrides, dict) or any(value is not None for value in overrides.values()):
         sys.exit("Verified sync cannot substitute dependency sources")
+    if set(overrides) - set(optional) - legacy:
+        sys.exit("Verified sync cannot exclude required Chromium dependencies")
 
 def string_literal(node):
     value = config_literal(node)
@@ -115,11 +141,6 @@ def start(node):
     return offsets[node.lineno - 1] + node.col_offset
 
 edits = []
-legacy = {
-    "src/buildtools/third_party/mold/cipd",
-    "src/buildtools/third_party/mold/cipd:chromium/buildtools/third_party/mold/mold",
-    "src/third_party/gperf/cipd",
-}
 if deps is not None:
     # AST locations omit parentheses. Token positions delimit each full entry
     # without treating a comma or a parenthesis in a comment as syntax.
@@ -144,14 +165,6 @@ if deps is not None:
                 right += 1
             edits.append((tokens[left][1], tokens[right][2], b""))
 
-optional = (
-    "src/third_party/wayland-protocols/gtk",
-    "src/third_party/wayland-protocols/kde",
-    "src/third_party/gperf/cipd:infra/3pp/tools/gperf/linux-arm64",
-    "src/android_webview/tools/cts_archive/cipd:chromium/android_webview/tools/cts_archive",
-    "src/android_webview/tools/orderfiles/arm64:chromium/android_webview/tools/orderfiles/arm64",
-    "src/chrome/android/orderfiles/arm64:chromium/chrome/android/orderfiles/arm64",
-)
 existing = fields(deps) if deps is not None else {}
 entries = "".join(f'\n      "{path}": None,' for path in optional if path not in existing)
 if entries:

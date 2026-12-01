@@ -606,13 +606,21 @@ PYTHON"""),
                                  ({'url': 'https://example.invalid/src'}, ''),
                                  ({'custom_hooks': ['entry']}, ''),
                                  ({'custom_vars': {'checkout_android': False}}, ''),
-                                 ({'custom_deps': {'src/v8': 'another-source'}}, '')]:
+                                 ({'custom_deps': {'src/v8': 'another-source'}}, ''),
+                                 ({'custom_deps': {'src/third_party/skia': None}}, '')]:
             with self.subTest(overrides=overrides, extra=extra):
                 data = f'solutions = {[{**solution, **overrides}]!r}\n{extra}\n'
                 config.write_text(data)
                 self.assertNotEqual(enable('--verified-sync', check=False).returncode, 0)
                 self.assertEqual(config.read_text(), data)
+        solution['managed'] = False
+        solution['custom_deps'] = {'src/third_party/gperf/cipd': None}
         config.write_text(f'solutions = {[solution]!r}\n')
+        config.chmod(0o660)
+        before = config.read_bytes()
+        self.assertIn(b'exclusive write access', enable('--verified-sync', check=False).stderr)
+        self.assertEqual(config.read_bytes(), before)
+        config.chmod(0o644)
         enable('--verified-sync')
         first = config.read_bytes()
         enable('--verified-sync')
