@@ -221,19 +221,31 @@ fi
   ROOT_DIR="$browser_fixture"
   host=Linux
   cat > "$SRC/buildtools/linux64/gn" <<'GN'
-#!/bin/sh
-case "$1" in
-  format)
-    test "$2" = --stdin || exit 1
-    awk '/^import\("\/\/z\.gni"\)$/ { last = $0; next } { print } END { if (last != "") print last }'
-    ;;
-  args)
-    test -f .gn || exit 1
-    printf '[{"name":"aegis_android_internal_access_options","default":{"value":"%s"}},' "${TEST_STATUS_INTERNAL:-false}"
-    printf '%s\n' '{"name":"aegis_android_access_product_channel","default":{"value":"\"unknown\""}},{"name":"android_channel","default":{"value":"\"default\""}},{"name":"chrome_public_manifest_package","default":{"value":"\"com.gcsa.aegis\""}},{"name":"host_cpu","default":{"value":"\"x64\""}},{"name":"target_os","default":{"value":"\"android\""}},{"name":"target_cpu","default":{"value":"\"arm64\""}}]'
-    ;;
-  *) exit 1 ;;
-esac
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import sys
+
+if sys.argv[1:] == ["format", "--stdin"]:
+    lines = sys.stdin.readlines()
+    last = 'import("//z.gni")'
+    sys.stdout.writelines(line for line in lines if line.rstrip("\n") != last)
+    if any(line.rstrip("\n") == last for line in lines):
+        print(last)
+elif sys.argv[1:2] == ["args"] and Path(".gn").is_file():
+    values = {
+        "aegis_android_internal_access_options": os.environ.get("TEST_STATUS_INTERNAL", "false"),
+        "aegis_android_access_product_channel": '"unknown"',
+        "android_channel": '"default"',
+        "chrome_public_manifest_package": '"com.gcsa.aegis"',
+        "host_cpu": '"x64"',
+        "target_os": '"android"',
+        "target_cpu": '"arm64"',
+    }
+    print(json.dumps([{"name": name, "default": {"value": value}} for name, value in values.items()]))
+else:
+    sys.exit(1)
 GN
   chmod +x "$SRC/buildtools/linux64/gn"
   touch "$SRC/.gn"

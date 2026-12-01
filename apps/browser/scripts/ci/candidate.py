@@ -589,6 +589,15 @@ def read_gclient_configuration(gclient, selection_only=False):
         platform_literals = gclient_platform_literals(statements, selected_fields)
         readonly_maps = readonly_gclient_maps(statements)
         for statement in statements:
+            if isinstance(statement, (ast.Assign, ast.AugAssign)):
+                # Even an unused assignment is evaluated by gclient. Validate
+                # calls inside ignored solution fields and augmented values too.
+                for node in ast.walk(statement.value):
+                    if isinstance(node, ast.NamedExpr) or (isinstance(node, ast.Call)
+                            and not read_only_gclient_setting_call(node)
+                            and not (isinstance(node.func, ast.Name) and node.func.id in {'Var', 'Str'}
+                                     and len(node.args) == 1 and not node.keywords)):
+                        raise ValueError(f'Unsupported gclient selection statement: {gclient}:{statement.lineno}')
             # The literal reader does not track shared mutable Python objects.
             if isinstance(statement, (ast.Assign, ast.AugAssign)) and any(
                     isinstance(node, ast.Name) and node.id in selected_fields for node in ast.walk(statement.value)):

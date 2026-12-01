@@ -356,16 +356,28 @@ if [ "${TEST_DEFAULT_APK_FAIL:-0}" = 1 ]; then
   exit 17
 fi
 if [ -n "${TEST_CANCEL_FIXTURE:-}" ]; then
-  cancelled() {
-    touch "$TEST_CANCEL_FIXTURE/signal"
-    while [ ! -e "$TEST_CANCEL_FIXTURE/release" ]; do sleep 0.05; done
-    touch "$TEST_CANCEL_FIXTURE/stopped"
-    exit 143
-  }
-  trap cancelled TERM
-  touch "$TEST_CANCEL_FIXTURE/started"
-  while [ ! -e "$TEST_CANCEL_FIXTURE/release" ]; do sleep 0.05; done
-  exit 24
+  # Keep the simulated Ninja alive while its caller holds the lock. Use
+  # in-process file operations so cancellation cannot kill a helper mid-trap.
+  exec python3 - "$TEST_CANCEL_FIXTURE" <<'PY'
+from pathlib import Path
+import signal
+import sys
+import time
+
+root = Path(sys.argv[1])
+def cancelled(_signum, _frame):
+    (root / "signal").touch()
+    while not (root / "release").exists():
+        time.sleep(0.05)
+    (root / "stopped").touch()
+    sys.exit(143)
+
+signal.signal(signal.SIGTERM, cancelled)
+(root / "started").touch()
+while not (root / "release").exists():
+    time.sleep(0.05)
+sys.exit(24)
+PY
 fi
 if [ "$#" -eq 4 ] && [ "${TEST_CHANGE_INTERNAL_V8:-0}" = 1 ]; then
   git -C v8 commit --allow-empty -qm 'Concurrent V8 commit'
@@ -659,7 +671,11 @@ NODE
     touch "$cancel_fixture/release"
     result=0
     wait "$build_pid" || result=$?
-    [[ "$result" == 129 && -e "$cancel_fixture/stopped" ]] || fail "挂断未等到 Ninja 停止"
+    [[ "$result" == 129 && -e "$cancel_fixture/stopped" ]] || {
+      cat "$cancel_fixture/build.log" >&2
+      ls -1 "$cancel_fixture" >&2
+      fail "挂断未等到 Ninja 停止 (build exit=$result)"
+    }
     [[ ! -e "$src/out/AegisAndroid/.aegis/build.lock" ]] || fail "挂断后构建锁未释放"
   )
   "$tools/build-fixture" >/dev/null
@@ -719,7 +735,7 @@ print(android_sync_record(Path(sys.argv[1]), "x64", sys.argv[2]))' "$src" "$chro
   cp "$fixture/gn-args-before" "$internal_args"
   local v8_head
   v8_head="$(git -C "$src/v8" rev-parse HEAD)"
-  expect_failure "内部 APK 构建期间更换 V8 提交后仍报告成功" "Internal Android APK source changed during compilation" \
+  expect_failure "内部 APK 构建期间更换 V8 提交后仍报告成功" "build inputs changed after begin" \
     env TEST_CHANGE_INTERNAL_V8=1 "$tools/build-fixture" --internal-access-options alpha
   git -C "$src/v8" checkout -q --detach "$v8_head"
   expect_failure "内部 APK 使用了构建期间修改的 Chromium 依赖" "Android source or Git dependencies differ from the pinned checkout" \

@@ -742,6 +742,19 @@ class CandidateTests(unittest.TestCase):
             self.assertTrue(mixed['checkout_arm64'])
             self.assertTrue(mixed['checkout_x64'])
 
+    def test_gclient_rejects_side_effects_in_ignored_assignment_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / '.gclient'
+            for assignment in ('loaded = globals().update(shared_settings)',
+                               'cache_dir += set_options()',
+                               'cache_dir = (target_os := ["android"])',
+                               'solutions = [{"name": "src", "url": set_options()}]'):
+                config.write_text('cache_dir = "cache"\n' + assignment + '\n')
+                for selection_only in (True, False):
+                    with self.subTest(assignment=assignment, selection_only=selection_only):
+                        with self.assertRaisesRegex(ValueError, 'Unsupported gclient selection statement'):
+                            ci.read_gclient_configuration(config, selection_only)
+
     def test_gclient_rejects_invalid_selector_value_types(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

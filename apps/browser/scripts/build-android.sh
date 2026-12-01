@@ -345,11 +345,6 @@ if [[ -n "$internal_profile" ]]; then
   node "$identity_script" --phase begin --out-dir "$OUT" --lock "$build_lock" "${artifact_flags[@]}" \
     --output "$build_input" --product-commit "$product_commit" --android-source-baseline "$verified_source"
   build_android_targets chrome_public_apk aegis_access_options_test_apk
-  if ! python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
-    --product-commit "$product_commit" --source-baseline "$verified_source" >/dev/null; then
-    echo "Internal Android APK source changed during compilation." >&2
-    exit 1
-  fi
   product_status="$(git -C "$REPO_ROOT" status --porcelain)"
   if [[ "$(git -C "$REPO_ROOT" rev-parse HEAD)" != "$product_commit" || -n "$product_status" ]]; then
     echo "Internal Android APK source changed during compilation." >&2
