@@ -647,15 +647,29 @@ deps = {'src/tool': {'dep_type': 'cipd', 'packages': [
         with self.assertRaisesRegex(ValueError, 'pinned digest'):
             cipd.check_offline_resolutions(self.site, pins, required)
 
+    def test_offline_resolution_requires_a_bounded_regular_file(self):
+        record = self.site / 'resolved-versions.txt'
+        tagged = {self.subdir: [dict(self.pin, version='version:1')]}
+        with record.open('wb') as stream:
+            stream.truncate(1024 * 1024 + 1)
+        with self.assertRaisesRegex(ValueError, 'too large'):
+            cipd.check_offline_resolutions(self.site, {}, tagged)
+        record.unlink()
+        record.mkdir()
+        with self.assertRaisesRegex(ValueError, 'Invalid offline CIPD resolution file'):
+            cipd.check_offline_resolutions(self.site, {}, tagged)
+
     @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
     def test_migrate_concatenated_solution_and_target_declarations(self):
         config, enable = self.migration_fixture()
         extra = "[{'name': 'other', 'url': 'unused'}]"
-        config.write_text('solutions = ' + extra + " + [{'name': 'src'}]\n"
+        formatted = "'%s/%s' % ('src', 'third_party/' + 'gperf/cipd')"
+        config.write_text('solutions = ' + extra + " + [{'name': 'src', 'custom_deps': {" + formatted + ": None}}]\n"
                           "target_os = ('linux',) + ('unix',)\n")
         enable()
         first = config.read_text()
         self.assertIn(extra, first)
+        self.assertNotIn(formatted, first)
         self.assertIn("('android', 'linux') + ('unix',)", first)
         self.assertIn('src/third_party/wayland-protocols/gtk', first)
         enable()
@@ -670,6 +684,13 @@ deps = {'src/tool': {'dep_type': 'cipd', 'packages': [
             with self.assertRaisesRegex(ValueError, 'Immutable CIPD version'):
                 cipd.read_package_pins(self.commit_id)
             row['version'] = 'version:1.0'
+            for digest in (None, 'bad', 42):
+                with self.subTest(digest=digest):
+                    pins['resolvedVersionsSha256'] = digest
+                    self.pins.write_text(json.dumps(pins))
+                    with self.assertRaisesRegex(ValueError, 'resolution digest'):
+                        cipd.read_package_pins(self.commit_id)
+            pins['resolvedVersionsSha256'] = 'a' * 64
             self.pins.write_text(json.dumps(pins))
             self.assertEqual(cipd.read_package_pins(self.commit_id), pins)
 

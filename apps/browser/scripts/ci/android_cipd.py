@@ -208,6 +208,7 @@ def read_package_pins(chromium_commit):
         raise ValueError('Invalid Chromium DEPS blob in Android CIPD pins')
     if not isinstance(pins.get('packages'), dict) or not pins['packages']:
         raise ValueError('No Android CIPD packages')
+    has_tags = False
     for directory, packages in pins['packages'].items():
         if not relative_path(directory).relative_to('src').parts or not isinstance(packages, list) or not packages:
             raise ValueError(f'Invalid CIPD package directory: {directory}')
@@ -223,6 +224,10 @@ def read_package_pins(chromium_commit):
                 raise ValueError(f'Missing CIPD version selector: {directory}')
             if re.fullmatch(r'(?:[A-Za-z0-9_-]{44}|[a-fA-F0-9]{40})', version) and version != identity:
                 raise ValueError(f'Immutable CIPD version differs from its instance ID: {directory}')
+            has_tags |= version != identity
+    resolution_digest = pins.get('resolvedVersionsSha256')
+    if has_tags and (not isinstance(resolution_digest, str) or not re.fullmatch(r'[0-9a-f]{64}', resolution_digest)):
+        raise ValueError('Invalid offline CIPD resolution digest in Android tool pins')
     return pins
 
 
@@ -371,7 +376,15 @@ def check_offline_resolutions(archives, pins, required):
     if not tagged:
         return
     # This is the output of CIPD's online ensure-file-resolve for the pinned tool set.
-    data = (archives / 'resolved-versions.txt').read_bytes()
+    record = archives / 'resolved-versions.txt'
+    limit = 1024 * 1024
+    metadata = record.lstat()
+    if metadata.st_size > limit:
+        raise ValueError('Offline CIPD resolution file is too large')
+    with installed_regular_file(record, metadata, 'Invalid offline CIPD resolution file') as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError('Offline CIPD resolution file is too large')
     if hashlib.sha256(data).hexdigest() != pins.get('resolvedVersionsSha256'):
         raise ValueError('Offline CIPD resolution file differs from the pinned digest')
     lines = [line.strip() for line in data.decode('utf-8').splitlines()

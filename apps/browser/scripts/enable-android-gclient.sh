@@ -38,21 +38,26 @@ def sequence_parts(node):
             return parts
     sys.exit("Expected a literal list or tuple, optionally concatenated, in .gclient")
 
-def string_literal(node):
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+def config_literal(node):
+    if isinstance(node, ast.Constant):
         return node.value
+    if isinstance(node, ast.Tuple):
+        return tuple(map(config_literal, node.elts))
+    if isinstance(node, ast.List):
+        return list(map(config_literal, node.elts))
+    if isinstance(node, ast.Dict):
+        return {config_literal(k): config_literal(v) for k, v in zip(node.keys, node.values)}
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        return string_literal(node.left) + string_literal(node.right)
+        return config_literal(node.left) + config_literal(node.right)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
-        template = string_literal(node.left)
-        # ParseLocalConfig supports Python's literal percent-format operation.
-        # ast.literal_eval accepts data only; calls and variable lookups are rejected.
-        if isinstance(node.right, (ast.Tuple, ast.Dict, ast.Constant)):
-            operand = ast.literal_eval(node.right)
-        else:
-            operand = string_literal(node.right)
-        return template % operand
-    sys.exit("Expected a literal .gclient string expression")
+        return config_literal(node.left) % config_literal(node.right)
+    sys.exit("Expected a literal .gclient expression")
+
+def string_literal(node):
+    value = config_literal(node)
+    if not isinstance(value, str):
+        sys.exit("Expected a .gclient string")
+    return value
 
 def fields(node):
     entries = {}

@@ -123,7 +123,15 @@ git ls-tree -rz "$product_head" -- apps/browser |
 cd -- "$product"
 printf '%s\n' "$product_head" >"$job/product-head"
 android_pin=$(python3 -B -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')
-mkdir -- "$CHROMIUM_ROOT"
+# Reserve the fresh site underneath a trusted canonical parent. Existing sites use the migration below.
+CHROMIUM_ROOT=$(python3 -ISB -c 'from pathlib import Path
+from runpy import run_path
+import sys
+requested = Path(sys.argv[1])
+verify_parent = run_path("apps/browser/scripts/ci/android_cipd.py")["trusted_build_directory"]
+site = verify_parent(requested.parent) / requested.name
+site.mkdir(mode=0o700)
+print(site)' "$CHROMIUM_ROOT")
 printf '%s\n' "$android_pin" >"$job/android-pin"
 patch_dir="$PWD/apps/browser/patches-android"
 (
@@ -165,6 +173,15 @@ set -euo pipefail
 export DEPOT_TOOLS_UPDATE=0 GIT_NO_REPLACE_OBJECTS=1
 export CHROMIUM_ROOT="${CHROMIUM_ROOT:?Set the existing Android site}"
 [[ "$CHROMIUM_ROOT" = /* ]]
+CHROMIUM_ROOT=$(python3 -ISB -c 'from pathlib import Path
+from runpy import run_path
+import os, sys
+verify_site = run_path("apps/browser/scripts/ci/android_cipd.py")["trusted_build_directory"]
+site = verify_site(Path(sys.argv[1]))
+entry = site.stat()
+if entry.st_uid != os.geteuid() or entry.st_mode & 0o022:
+    sys.exit("Use a site owned by the sync account with exclusive write access")
+print(site)' "$CHROMIUM_ROOT")
 android_pin=$(python3 -B -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')
 (
   source apps/browser/scripts/common.sh
