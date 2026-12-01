@@ -19,7 +19,6 @@ import urllib.request
 import zipfile
 
 QUOTA_TIMEOUT_SECONDS = 20
-MAX_SECRET_LENGTH = 48 * 1024
 IOS_SCRIPTS = Path(__file__).resolve().parents[2] / 'apps/ios/scripts'
 sys.path.insert(0, str(IOS_SCRIPTS))
 import private_beta_nodes as catalogue
@@ -58,43 +57,6 @@ def module(name):
     value = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(value)
     return value
-
-
-def stage(directory, environment):
-    if directory.is_symlink() or not directory.is_dir() or directory.stat().st_mode & 0o077:
-        raise ValueError('Private directory required')
-    def decode(key, maximum):
-        value = environment.get(key, '')
-        if not 0 < len(value) <= maximum:
-            raise ValueError('Missing or oversized private input')
-        return base64.b64decode(value, validate=True)
-
-    if environment.get('AEGIS_IOS_BETA_CATALOGUE_BASE64'):
-        bundle = json.loads(decode('AEGIS_IOS_BETA_CATALOGUE_BASE64', MAX_SECRET_LENGTH),
-                            object_pairs_hook=unique_object, parse_constant=invalid_constant)
-        if (not isinstance(bundle, dict) or bundle.keys() != {'anchor', 'subscription', 'routes'}
-                or not isinstance(bundle['anchor'], str) or not isinstance(bundle['subscription'], dict)):
-            raise ValueError('Invalid private Beta catalogue input')
-        node = bundle['anchor'].encode('utf-8')
-        subscription = json.dumps(bundle['subscription'], ensure_ascii=False).encode('utf-8')
-        routes = catalogue.canonicalize(json.dumps(bundle['routes'], ensure_ascii=False).encode('utf-8'), bundle['anchor'])
-        catalogue_input = directory / 'catalogue.json'
-        with os.fdopen(os.open(catalogue_input, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
-            stream.write(routes)
-    else:
-        node = decode('AEGIS_IOS_TEST_NODE_BASE64', 11000)
-        subscription = decode('AEGIS_IOS_TEST_SUBSCRIPTION_BASE64', 11000)
-    for filename, raw in (('node.vless', node), ('subscription.json', subscription)):
-        if not raw or len(raw) > 8192:
-            raise ValueError('Invalid private input size')
-        with os.fdopen(os.open(directory / filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
-            stream.write(raw)
-    # Use the exact product resource validators before invoking Xcode.
-    module('private_test_node').install('beta', str(directory / 'node.vless'), directory / 'expected-node')
-    module('private_test_subscription').install('beta', str(directory / 'subscription.json'),
-                                              str(directory / 'node.vless'), directory / 'expected-subscription')
-    for filename in ('expected-node', 'expected-subscription'):
-        (directory / filename).chmod(0o600)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -144,44 +106,6 @@ def check_live_quota(configuration):
             or usage['expire'] > 253_402_300_799
             or (usage['expire'] != 0 and usage['expire'] <= time.time())):
         raise ValueError('Quota identity, availability or allowance mismatch')
-
-
-def verify(directory, ipa, live_quota=False):
-    root = 'Payload/Aegis.app/'
-    with zipfile.ZipFile(ipa) as archive:
-        names = archive.namelist()
-        if len(names) != len(set(names)):
-            raise ValueError('Duplicate IPA members')
-        info = plistlib.loads(archive.read(root + 'Info.plist'))
-        if info.get('AegisAccessReleaseChannel') != 'beta' or info.get('AegisReleaseProfile') != 'beta':
-            raise ValueError('Expected Beta IPA')
-        if info.get('TFInternalTestingOnly') is not True:
-            raise ValueError('Private Beta requires an internal-only TestFlight IPA')
-        for member, expected in (('AegisPrivateTestNode.vless', 'expected-node'),
-                                 ('AegisPrivateTestSubscription.json', 'expected-subscription')):
-            if archive.getinfo(root + member).file_size > 8192:
-                raise ValueError('Oversized private resource')
-            if archive.read(root + member) != (directory / expected).read_bytes():
-                raise ValueError('Private Beta resource mismatch')
-        expected_catalogue = directory / 'catalogue.json'
-        routes = read_catalogue(archive, root, required=expected_catalogue.exists())
-        if routes is not None and routes != expected_catalogue.read_bytes():
-            raise ValueError('Private Beta catalogue resource mismatch')
-        if live_quota:
-            run_live_quota(json.loads(archive.read(root + 'AegisPrivateTestSubscription.json')))
-
-
-def read_catalogue(archive, root, required):
-    member = root + catalogue.RESOURCE
-    matches = [name for name in archive.namelist()
-               if name.replace('\\', '/').rstrip('/').rsplit('/', 1)[-1].casefold() == catalogue.RESOURCE.casefold()]
-    if matches != ([member] if required else []):
-        raise ValueError('Unexpected private Beta catalogue placement')
-    if not required:
-        return None
-    if archive.getinfo(member).file_size > catalogue.MAX_RESOURCE_BYTES:
-        raise ValueError('Oversized private Beta catalogue')
-    return archive.read(member)
 
 
 def private_input_root():
@@ -288,49 +212,50 @@ def stage_sealed(directory, internal):
         mode = 'unavailable' if raw.startswith(external_beta_nodes.UNKNOWN_QUOTA_HEADER) else 'verified'
         if mode == 'verified':
             require_live_authority(raw)
-        (directory / 'quota-state').write_text(mode)
-    with os.fdopen(os.open(directory / 'nodes.sealed', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as out:
-        out.write(raw)
+    nodes = directory / 'nodes.sealed'
+    with os.fdopen(os.open(nodes, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as out:
+        try:
+            out.write(raw)
+            out.flush()
+            if internal:
+                with (directory / 'quota-state').open('x') as state:
+                    state.write(mode)
+        except OSError:
+            nodes.unlink()
+            raise
 
 
-def verify_live_ipa(ipa, requires_catalogue=False):
+def verify_sealed(ipa, directory, internal, expected_quota=None):
     root = 'Payload/Aegis.app/'
     with zipfile.ZipFile(ipa) as archive:
         names = archive.namelist()
-        if len(names) != len(set(names)):
-            raise ValueError('Duplicate IPA members')
+        if len(names) != len(set(names)) or archive.getinfo(root + 'Info.plist').file_size > 1024 * 1024:
+            raise ValueError('Ambiguous or oversized Beta archive')
         info = plistlib.loads(archive.read(root + 'Info.plist'))
         if (info.get('AegisAccessReleaseChannel') != 'beta' or info.get('AegisReleaseProfile') != 'beta'
-                or info.get('TFInternalTestingOnly') is not True):
-            raise ValueError('Expected internal Beta IPA')
-        resources = []
-        for name in ('AegisPrivateTestNode.vless', 'AegisPrivateTestSubscription.json'):
-            if archive.getinfo(root + name).file_size > 8192:
-                raise ValueError('Oversized private resource')
-            resources.append(archive.read(root + name))
-        configuration = json.loads(resources[1])
-        if configuration['nodeSHA256'] != hashlib.sha256(resources[0]).hexdigest():
-            raise ValueError('Quota binding differs from the packaged node')
-        routes = read_catalogue(archive, root, required=requires_catalogue)
-        if routes is not None and catalogue.canonicalize(routes, resources[0].decode('utf-8')) != routes:
-            raise ValueError('Invalid packaged private Beta catalogue')
-    run_live_quota(configuration)
+                or info.get('TFInternalTestingOnly', False) is not internal):
+            raise ValueError('Incorrect Beta audience')
+        data = external_beta_nodes.verify_archive(archive, root, not internal, internal=internal)
+    if directory and data != (directory / 'nodes.sealed').read_bytes():
+        raise ValueError('Beta catalogue differs from signing input')
+    if internal:
+        mode = 'unavailable' if data.startswith(external_beta_nodes.UNKNOWN_QUOTA_HEADER) else 'verified'
+        if expected_quota and mode != expected_quota:
+            raise ValueError('Internal Beta quota state differs from signed handoff')
+        if mode == 'verified':
+            require_live_authority(data)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=('stage', 'verify', 'quota', 'verify-live', 'stage-external', 'verify-external',
+    parser.add_argument('operation', choices=('quota', 'stage-external', 'verify-external',
                                               'rotate-external', 'prepare-internal', 'stage-internal',
                                               'verify-internal', 'serve-quota'))
     parser.add_argument('--directory', type=Path)
     parser.add_argument('--ipa', type=Path)
-    parser.add_argument('--live-quota', action='store_true')
-    parser.add_argument('--require-catalogue', action='store_true')
     parser.add_argument('--expected-quota', choices=('verified', 'unavailable'))
     args = parser.parse_args()
     try:
-        if args.operation in ('stage', 'verify') and args.directory is None:
-            raise ValueError('Directory required')
         if args.operation in ('rotate-external', 'prepare-internal'):
             if sys.stdin.isatty() or sys.stdout.isatty() or 'GITHUB_ACTIONS' in os.environ:
                 raise ValueError('Private operator pipes required')
@@ -341,17 +266,9 @@ if __name__ == '__main__':
         elif args.operation in ('stage-external', 'stage-internal'):
             stage_sealed(args.directory, args.operation == 'stage-internal')
         elif args.operation in ('verify-external', 'verify-internal'):
-            internal = args.operation == 'verify-internal'
-            with zipfile.ZipFile(args.ipa) as archive:
-                data = external_beta_nodes.verify_archive(archive, 'Payload/Aegis.app/', not internal, internal=internal)
-            if args.directory and data != (args.directory / 'nodes.sealed').read_bytes():
-                raise ValueError('Beta catalogue differs from signing input')
-            if internal:
-                mode = 'unavailable' if data.startswith(external_beta_nodes.UNKNOWN_QUOTA_HEADER) else 'verified'
-                if args.expected_quota and mode != args.expected_quota:
-                    raise ValueError('Internal Beta quota state differs from signed handoff')
-                if mode == 'verified':
-                    require_live_authority(data)
+            if args.ipa is None:
+                raise ValueError('IPA required')
+            verify_sealed(args.ipa, args.directory, args.operation == 'verify-internal', args.expected_quota)
         elif args.operation == 'serve-quota':
             serve_quota()
         elif args.operation == 'quota':
@@ -362,17 +279,6 @@ if __name__ == '__main__':
             check_live_quota(configuration)
             if 'requiredPublishedAnchor' in configuration:
                 verify_published_anchor(configuration, configuration['requiredPublishedAnchor'])
-        elif args.operation == 'stage':
-            stage(args.directory, os.environ)
-        else:
-            if args.ipa is None:
-                raise ValueError('IPA required')
-            if args.operation == 'verify-live':
-                verify_live_ipa(args.ipa, requires_catalogue=args.require_catalogue)
-            else:
-                verify(args.directory, args.ipa, live_quota=args.live_quota)
-            if args.live_quota or args.operation == 'verify-live':
-                print('Private Beta IPA resources and live quota verified.')
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, subprocess.SubprocessError, zipfile.BadZipFile,
             urllib.error.URLError, http.client.HTTPException):
         sys.exit('Private Beta input validation failed; no private values are logged.')

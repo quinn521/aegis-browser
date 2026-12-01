@@ -2,9 +2,9 @@
 
 ## 范围
 
-Dev/Alpha/Beta 内置测试节点现在直接查询 3X-UI 3.11.0 的 HTTPS 订阅信息入口 `GET ?format=info`。响应中的 `uploadByte`、`downloadByte`、`totalByte` 为精确字节整数，`expire` 为 Unix 秒（0 表示未设到期），`enabled` 为面板状态。App 不访问面板管理 API，也不下载或应用订阅中的代理配置。既有 Aegis 账户查询与轻量中转仍是独立的账户服务路径，不作为本测试节点额度的依赖。
+Dev/Alpha 的订阅节点和已配置新账户额度描述的内测 Beta 首节点直接查询 3X-UI 3.11.0 的 HTTPS 订阅信息入口 `GET ?format=info`。响应中的 `uploadByte`、`downloadByte`、`totalByte` 为精确字节整数，`expire` 为 Unix 秒（0 表示未设到期），`enabled` 为面板状态。App 不访问面板管理 API，也不下载或应用订阅中的代理配置。既有 Aegis 账户查询与轻量中转仍是独立的账户服务路径，不作为本测试节点额度的依赖。
 
-直读使用私有构建输入 `AEGIS_PRIVATE_TEST_SUBSCRIPTION_FILE`，默认 `/dev/null`；描述文件与实际内置节点的 SHA-256 绑定，仅在 Dev/Alpha/Beta 注入，其他渠道清除生成资源，运行时也检查渠道和绑定。描述文件包含 `subscriptionInfoURL`、`allowedTestClient`、`expectedQuotaBytes`（本测试合同为 10,000,000,000）、`trafficReset`（daily）。订阅 URL 具有凭据作用，不进入源码或日志；响应虽无 `links` 字段，仍包含订阅 URL，因此只解码所需字段，不记录或持久化响应体。面板管理凭据始终留在服务端。
+Dev/Alpha 从私有构建输入 `AEGIS_PRIVATE_TEST_SUBSCRIPTION_FILE` 读取描述，默认值为 `/dev/null`。内测 Beta 从设备授权后解密的目录读取描述。两者都核对渠道及节点的 SHA-256。描述文件包含 `subscriptionInfoURL`、`allowedTestClient`、`expectedQuotaBytes`（本测试合同为 10,000,000,000）、`trafficReset`（daily）。订阅 URL 具有凭据作用，不进入源码或日志；响应虽无 `links` 字段，仍包含订阅 URL，因此只解码所需字段，不记录或持久化响应体。面板管理凭据始终留在服务端。
 
 读取拒绝重定向和非 HTTPS，使用系统 TLS 校验、独立无缓存无 Cookie 会话、有限请求时长和 64 KiB 响应上限。只有订阅身份、唯一批准客户端和预期总额度一致时才显示数值；缺失字段、整数溢出、身份不符或网络错误不能变成零余额。上次查询时间不是服务端测量时间；没有水位时标记未知。后台取消传输，迟到响应失效；普通窗口展示节点额度，私密窗口不继承此展示。额度只是观察，不授权代理、不触发直连回退。
 
@@ -18,9 +18,9 @@ Dev/Alpha/Beta 内置测试节点现在直接查询 3X-UI 3.11.0 的 HTTPS 订�
 
 ## TestFlight Beta 内置测试节点
 
-本轮测试包允许 Beta 使用同一个私有节点与只读额度描述；Release/正式版仍清除资源并在运行时拒绝读取。节点与订阅 URL 不进入 Git，构建默认输入仍为空。Beta 打包必须同时显式传入 `AEGIS_PRIVATE_TEST_NODE_FILE` 与 `AEGIS_PRIVATE_TEST_SUBSCRIPTION_FILE`，并使用 `AEGIS_ACCESS_RELEASE_CHANNEL=beta`、匹配的 `AegisReleaseProfile=beta`。私有签名归档入口 `scripts/release/ios-private-test-node-archive.sh beta` 支持该渠道；节点通过受保护环境变量读入临时文件，额度描述通过文件路径构建参数传入。打包后核对两份资源、节点 SHA-256 绑定及各 bundle 的 Beta profile，再导出用于 TestFlight 的签名包。
+内外测 Beta 通过 SSH 在签名机配置加密目录，首节点使用 test 域名的 VLESS TCP/REALITY Vision 线路。测试者在普通窗口的“设置 → 流量管理”分享设备请求，收到单独下发的授权后启用线路。授权绑定到设备钥匙串及具体目录版本。
 
-默认云端无凭据归档不会自动取得本机私有配置，不能将默认空节点归档当作该测试 Beta。发布负责人必须使用上述私有输入归档；本 PR 不上传 TestFlight，也不修改现有云端无凭据归档的信任边界。
+内测缺少新账户额度描述时，打包和上传可继续，授权线路可用，流量显示 `--`。有描述时，打包、上传和选路均校验对应的新账户。外测中有独立额度的线路显示各自的额度。[操作步骤](ios-delivery-actions.md#private-testflight-beta--私有测试包)
 
 ## 本机原生联调
 
@@ -60,7 +60,3 @@ runner 先通过实际适配器只读预检，再启动临时 loopback 中转和
 - 模拟器原生查询、真实节点拨号和真机产品验收分别记录。
 - 面板已有累计值不是本项目幂等账本证明；禁用用户也不能推定旧连接已断开。
 - 后续专用服务端保持 iOS 查询模型边界，替换权威用量来源；严格计量、预留与账户级停流另行实证。
-
-### CI Beta 私有输入
-
-签名 Mac 使用 SSH 配置的加密目录。内测 Beta 没有新账户额度描述时，已获该设备授权的测试线路可用，流量显示 `--`。提供描述后，额度会绑定到同一首节点，并在打包、上传和设备选路时分别核验。外测包仅接受连接目录。两个渠道的设备授权均绑定到本机钥匙串和具体目录版本。[操作步骤](ios-delivery-actions.md#private-testflight-beta--私有测试包)

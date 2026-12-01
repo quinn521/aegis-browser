@@ -284,12 +284,12 @@ def private_beta_preflight():
     if os.environ.get('RELEASE_STAGE') != 'upload':
         raise ValueError('Private Beta can only run the Apple upload stage')
     ipa = next(asset['name'] for asset in manifest['assets'] if asset['name'].endswith('.ipa'))
-    catalogue = ['--require-catalogue'] if manifest['details'].get('privateBetaTestCatalogue') is True else []
+    verify_args = []
     operation = 'verify-external' if manifest['details'].get('externalBetaNodes') else 'verify-internal'
     if operation == 'verify-internal':
-        catalogue += ['--expected-quota', manifest['details'].get('privateBetaQuotaState', 'verified')]
+        verify_args = ['--expected-quota', manifest['details'].get('privateBetaQuotaState', 'verified')]
     run(sys.executable, Path(__file__).with_name('private-beta-inputs.py'), operation,
-        '--ipa', directory() / ipa, *catalogue, environment={})
+        '--ipa', directory() / ipa, *verify_args, environment={})
     output('manifest_sha256', digest)
 
 

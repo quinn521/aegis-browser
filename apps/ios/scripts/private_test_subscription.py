@@ -34,7 +34,9 @@ def bound_descriptor(raw, node):
 
 def install(channel, source, node_source, output):
     output.unlink(missing_ok=True)
-    if channel not in ('dev', 'alpha', 'beta') or source == '/dev/null':
+    if channel == 'beta' and source != '/dev/null':
+        raise ValueError('Beta subscriptions belong in the encrypted catalogue')
+    if channel not in ('dev', 'alpha') or source == '/dev/null':
         return
     with open(source, 'rb') as stream, open(node_source, 'rb') as anchor:
         result = bound_descriptor(stream.read(8193), anchor.read(8193))

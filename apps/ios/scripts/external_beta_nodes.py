@@ -107,7 +107,7 @@ def verify_archive(archive, root, external, *, internal=False):
     if external or internal:
         forbidden = {name.casefold() for name in PRIVATE_RESOURCES}
         if any(basename(n) in forbidden for n in names):
-            raise ValueError('External Beta contains a private subscription or internal node resource')
+            raise ValueError('Beta archive contains a plaintext private resource')
         if archive.getinfo(found[0]).file_size > (MAX_INTERNAL_BYTES if internal else MAX_SEALED_BYTES):
-            raise ValueError('External Beta node catalogue too large')
+            raise ValueError('Sealed Beta catalogue too large')
         return envelope(archive.read(found[0]), internal)

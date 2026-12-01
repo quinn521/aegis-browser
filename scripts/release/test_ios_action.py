@@ -247,7 +247,7 @@ with ExitStack() as stack:
                     output.reset_mock()
                     action.private_beta_preflight()
                     self.assertIn('verify-internal', run.call_args.args)
-                    self.assertEqual('--require-catalogue' in run.call_args.args, has_catalogue)
+                    self.assertEqual(run.call_args.args[-2:], ('--expected-quota', 'verified'))
                     self.assertEqual(run.call_args.kwargs, {'environment': {}})
                     output.assert_called_once_with('manifest_sha256', digest)
             with patch.dict(os.environ, {'AEGIS_PRIVATE_BETA_VERIFIED_MANIFEST_SHA256': 'd'*64}), self.assertRaises(ValueError):
