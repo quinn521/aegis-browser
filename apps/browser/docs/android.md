@@ -91,29 +91,27 @@ cipd version | grep -Fx 'CIPD package name: infra/tools/cipd/linux-amd64'
 android_pin=$(git show HEAD:apps/browser/ci-pins/android.json |
   python3 -B -c 'import json, sys; print(json.load(sys.stdin)["commit"])')
 mkdir -- "$CHROMIUM_ROOT"
+# Choose an executable filesystem with space for the archives and decompressed tools.
+job=$(mktemp -d "${ANDROID_JOB_TMPDIR:-${TMPDIR:-/tmp}}/aegis-android.XXXXXXXX")
+printf '%s\n' "$android_pin" >"$job/android-pin"
+patch_dir="$PWD/apps/browser/patches-android"
 (
-  cd "$CHROMIUM_ROOT"
-  exec 8<> .aegis-cipd.lock
+  exec 8<> "$CHROMIUM_ROOT/.aegis-cipd.lock"
   flock --exclusive 8
-  cat >.gclient <<'GCLIENT'
+  (
+    cd "$CHROMIUM_ROOT"
+    cat >.gclient <<'GCLIENT'
 solutions = [{"name": "src", "url": "https://chromium.googlesource.com/chromium/src.git",
               "managed": True, "custom_deps": {}, "custom_vars": {}}]
 target_os = ["android"]
 GCLIENT
-  gclient sync --gclientfile=.gclient --no-history --revision "src@$android_pin"
-  [[ "$(git -C src rev-parse HEAD)" = "$android_pin" ]]
-  [[ "$(git -C src hash-object --no-filters DEPS)" = "$(git -C src rev-parse "$android_pin:DEPS")" ]]
-)
-
-# Choose an executable filesystem with space for the decompressed tools.
-job=$(mktemp -d "${ANDROID_JOB_TMPDIR:-${TMPDIR:-/tmp}}/aegis-android.XXXXXXXX")
-printf '%s\n' "$android_pin" >"$job/android-pin"
-patch_dir="$PWD/apps/browser/patches-android"
-AEGIS_COMMIT_FILE="$job/android-pin" AEGIS_PATCH_DIR="$patch_dir" \
-  AEGIS_SERIES_FILE="$patch_dir/series" AEGIS_V8_PATCH_DIR="$patch_dir/v8" \
-  AEGIS_V8_SERIES_FILE="$patch_dir/v8/series" bash apps/browser/scripts/apply-patches.sh
-(
-  exec 8< "$CHROMIUM_ROOT/.aegis-cipd.lock"
+    gclient sync --gclientfile=.gclient --no-history --revision "src@$android_pin"
+    [[ "$(git -C src rev-parse HEAD)" = "$android_pin" ]]
+    [[ "$(git -C src hash-object --no-filters DEPS)" = "$(git -C src rev-parse "$android_pin:DEPS")" ]]
+  )
+  AEGIS_COMMIT_FILE="$job/android-pin" AEGIS_PATCH_DIR="$patch_dir" \
+    AEGIS_SERIES_FILE="$patch_dir/series" AEGIS_V8_PATCH_DIR="$patch_dir/v8" \
+    AEGIS_V8_SERIES_FILE="$patch_dir/v8/series" bash apps/browser/scripts/apply-patches.sh
   flock --shared 8
   python3 -B apps/browser/scripts/verify-build-source.py --source "$CHROMIUM_ROOT/src" --platform android >"$job/source.json"
   source_head=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["sourceHead"])' "$job/source.json")
@@ -136,7 +134,7 @@ Use gclient's copy-mode installation and keep the depot_tools CIPD client on PAT
 For a mounted solution, pass its actual directory as `--source` and the original gclient installation root
 as `--site-root`. The verifier reads package registration at the installation root and payload files at the mount.
 Keep bytecode writes disabled during the build and the post-build check so Python leaves the verified installation intact.
-For online verification, put `CIPD_CACHE_DIR` and `TMPDIR` on a volume with space for the packages.
+For online verification, put `CIPD_CACHE_DIR` on a volume with space for the packages. The verifier stages each archive in the protected job directory.
 The verifier opens one reference archive at a time. For offline verification, pass `--archives DIR`
 with the same archives named `<instance-id>.cipd`.
 The receipt names a private directory in `toolRoot`. Its paths start with `src/` and match the

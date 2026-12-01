@@ -218,6 +218,8 @@ class AndroidCipdTests(unittest.TestCase):
         verify_archive = cipd.verify_archive
 
         def change_reference(archive, directory, pin, output):
+            self.assertTrue(archive.is_relative_to(self.job))
+            self.assertFalse(archive.is_relative_to(output))
             self.assertFalse(archive.samefile(self.archive))
             self.archive.write_bytes(b'replaced in place')
             return verify_archive(archive, directory, pin, output)

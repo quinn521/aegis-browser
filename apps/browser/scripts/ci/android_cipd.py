@@ -257,7 +257,7 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
         raise ValueError('Chromium HEAD differs from the source verification result')
     required = required_packages(pins, profile)
     snapshots = {subdir: directory_snapshot(package_directory(source, subdir)) for subdir in required}
-    with tempfile.TemporaryDirectory(prefix='aegis-cipd-') as temp:
+    with tempfile.TemporaryDirectory(prefix='aegis-cipd-', dir=staging.parent) as temp:
         temp = Path(temp)
         inventory = temp / 'installed.json'
         run_tool([cipd, 'installed', '-root', str(site), '-json-output', str(inventory)])
