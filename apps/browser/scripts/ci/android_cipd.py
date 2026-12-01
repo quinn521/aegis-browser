@@ -181,7 +181,7 @@ def verify_archive(archive, directory, pin, output=None):
                       dest.open('xb') if dest is not None else nullcontext() as private):
                     if execute and sys.platform.startswith('linux') and 'security.capability' in os.listxattr(installed.fileno()):
                         raise ValueError(f'Installed executable has unexpected Linux file capabilities: {path}')
-                    if stream_digest(expected, private) != stream_digest(installed):
+                    if stream_digest(expected, private, size=item.file_size) != stream_digest(installed, size=item.file_size):
                         raise ValueError(f'Installed package bytes differ: {path}')
                 if dest is not None:
                     dest.chmod(0o444 | execute)

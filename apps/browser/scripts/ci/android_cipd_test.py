@@ -2,6 +2,7 @@
 import ast
 import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -703,6 +704,14 @@ deps = {'src/tool': {'dep_type': 'cipd', 'packages': [
             pins['resolvedVersionsSha256'] = 'a' * 64
             self.pins.write_text(json.dumps(pins))
             self.assertEqual(cipd.read_package_pins(self.commit_id), pins)
+
+    def test_installed_payload_read_uses_the_authenticated_length(self):
+        original = self.payload.read_bytes()
+        for changed in (original + b'new data', original[:-1]):
+            with self.subTest(length=len(changed)), patch.object(
+                    cipd, 'installed_regular_file', return_value=io.BytesIO(changed)):
+                with self.assertRaisesRegex(ValueError, 'verified size'):
+                    cipd.verify_archive(self.archive, self.directory, self.pin)
 
     def test_installed_stream_checks_descriptor_identity_before_reading(self):
         expected = self.payload.lstat()
