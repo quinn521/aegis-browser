@@ -470,41 +470,38 @@ def gclient_checkout_android(value, gclient):
     raise ValueError(f'Unsupported checkout_android value in {gclient}')
 
 
-def verify_android_tool_versions(src, overrides, sync_source=None):
-    # These controls describe the host or checkout, independently of package identities.
-    controls = {'checkout_android', 'checkout_pgo_profiles', 'non_git_source', 'host_cpu', 'host_os'}
-    candidates = overrides.keys() - controls
-    if not candidates:
-        return
-    pin = sync_source[0] if sync_source else read_committed_android_pin(BROWSER, 'HEAD')['commit']
-    if not re.fullmatch('[0-9a-f]{40}', pin):
-        raise ValueError('Invalid Android Chromium pin')
-    revision = f'{pin}:DEPS'
+@contextmanager
+def pinned_deps_file(checkout, pin, filename, fetch_url):
+    """Open an exact DEPS blob locally, or fetch its commit in a private repository for sync preflight."""
+    revision = f'{pin}:{filename}'
+    offline = dict(os.environ, GIT_NO_LAZY_FETCH='1')
     try:
-        deps = git(src, 'show', revision, env=dict(os.environ, GIT_NO_LAZY_FETCH='1'))
+        text = git(checkout, 'show', revision, env=offline)
     except (OSError, subprocess.CalledProcessError) as error:
-        if not sync_source:
-            raise ValueError(f'Cannot verify Android tool overrides against pinned DEPS: {sorted(candidates)}') from error
-        # A cold/shallow sync may lack the pin. Fetch its DEPS into an isolated
-        # promisor repository without changing the checkout or its previous sync record.
-        if not isinstance(sync_source[1], str) or not sync_source[1]:
-            raise ValueError('Cold Android tool verification requires a literal src solution URL')
-        with tempfile.TemporaryDirectory(prefix='aegis-android-deps-') as directory:
-            git(directory, 'init', '--bare', '-q')
-            git(directory, 'remote', 'add', '--', 'origin', sync_source[1])
-            git(directory, 'config', 'remote.origin.promisor', 'true')
-            git(directory, 'config', 'remote.origin.partialclonefilter', 'tree:0')
-            git(directory, '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
-                '-c', 'protocol.http.allow=always', '-c', 'protocol.ssh.allow=always', '-c', 'protocol.file.allow=always',
-                'fetch', '--depth=1', '--no-tags', '--filter=tree:0', 'origin', pin)
-            deps = git(directory, 'show', revision)
-    declarations = ast.parse(deps)
+        if not fetch_url:
+            raise ValueError(f'Cannot verify Android tool overrides against pinned DEPS: {checkout} {revision}') from error
+    else:
+        yield checkout, ast.parse(text)
+        return
+    with tempfile.TemporaryDirectory(prefix='aegis-android-deps-') as directory:
+        repo = Path(directory)
+        git(repo, 'init', '--bare', '-q')
+        git(repo, 'remote', 'add', '--', 'origin', fetch_url)
+        git(repo, 'config', 'remote.origin.promisor', 'true')
+        git(repo, 'config', 'remote.origin.partialclonefilter', 'tree:0')
+        git(repo, '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
+            '-c', 'protocol.http.allow=always', '-c', 'protocol.ssh.allow=always', '-c', 'protocol.file.allow=always',
+            'fetch', '--depth=1', '--no-tags', '--filter=tree:0', 'origin', pin)
+        yield repo, ast.parse(git(repo, 'show', revision))
+
+
+def android_deps_selectors(declarations):
     defaults = {}
     for statement in declarations.body:
         if (isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Dict)
                 and any(isinstance(target, ast.Name) and target.id == 'vars' for target in statement.targets)):
             defaults = {ast.literal_eval(key): value for key, value in zip(statement.value.keys, statement.value.values)}
-    selectors = {name for name in candidates if name.endswith(('_version', '_revision', '_package'))}
+    selectors = set()
     for mapping in (node for node in ast.walk(declarations) if isinstance(node, ast.Dict)):
         for key, expression in zip(mapping.keys, mapping.values):
             if not isinstance(key, ast.Constant) or key.value not in ('package', 'version'):
@@ -515,9 +512,51 @@ def verify_android_tool_versions(src, overrides, sync_source=None):
                     selectors.add(term.args[0].value)
                 elif isinstance(term, ast.Constant) and isinstance(term.value, str):
                     selectors.update(re.findall(r'(?<!\{)\{([\w-]+)\}(?!\})', term.value))
-    for name in candidates.intersection(selectors):
-        if name not in defaults or local_gclient_value(defaults[name]) != overrides[name]:
-            raise ValueError(f'Android tool override differs from pinned DEPS: {name}')
+    return defaults, selectors
+
+
+def verify_android_tool_versions(src, overrides, sync_source=None):
+    controls = {'checkout_android', 'checkout_pgo_profiles', 'non_git_source', 'host_cpu', 'host_os'}
+    candidates = overrides.keys() - controls
+    if not candidates:
+        return
+    pin = sync_source[0] if sync_source else read_committed_android_pin(BROWSER, 'HEAD')['commit']
+    if not re.fullmatch('[0-9a-f]{40}', pin):
+        raise ValueError('Invalid Android Chromium pin')
+    with pinned_deps_file(src, pin, 'DEPS', sync_source and sync_source[1]) as (root, declarations):
+        defaults, selectors = android_deps_selectors(declarations)
+        selected = candidates & (selectors | {name for name in candidates if name.endswith(('_version', '_revision', '_package'))})
+        unresolved = selected - defaults.keys()
+        if unresolved:
+            # Recursive projects can own their own namespaced tool versions (e.g. Dawn).
+            # Resolve only a declared project, at Chromium's gitlink, including on cold sync.
+            for statement in declarations.body:
+                if not (isinstance(statement, ast.Assign)
+                        and any(isinstance(t, ast.Name) and t.id == 'recursedeps' for t in statement.targets)):
+                    continue
+                for entry in ast.literal_eval(statement.value):
+                    raw, filename = (entry, 'DEPS') if isinstance(entry, str) else entry
+                    path = PurePosixPath(raw.removeprefix('src/'))
+                    if path.is_absolute() or '..' in path.parts or '/' in filename or filename in ('.', '..'):
+                        raise ValueError('Unsafe recursive Android DEPS path')
+                    owner = path.name.replace('-', '_') + '_'
+                    names = {name for name in unresolved if name.startswith(owner)}
+                    if not names:
+                        continue
+                    row = git(root, 'ls-tree', pin, '--', str(path))
+                    if not row.startswith('160000 commit '):
+                        continue
+                    child_pin = row.split()[2]
+                    url = None
+                    if sync_source:
+                        url = git(root, 'config', '--blob', f'{pin}:.gitmodules', '--get', f'submodule.{path}.url')
+                    with pinned_deps_file(src / path, child_pin, filename, url) as (_, child):
+                        child_defaults, _ = android_deps_selectors(child)
+                        for name in names & child_defaults.keys():
+                            defaults[name] = child_defaults[name]
+        for name in selected:
+            if name not in defaults or local_gclient_value(defaults[name]) != overrides[name]:
+                raise ValueError(f'Android tool override differs from pinned DEPS: {name}')
 
 
 def gclient_repository_url(url, protocol=None):
@@ -921,27 +960,30 @@ def digest_android_git_checkouts(src, excludes, sync_architecture):
         if drift:
             raise ValueError(f'Android source or Git dependencies differ from the pinned checkout: {checkout}\n'
                              + '\n'.join(drift))
-        # Parent index flags are safe for gitlinks only after verifying the checkout above.
-        hidden = [os.fsdecode(row) for row in git_records(checkout, 'ls-files', '-vsz', env=offline)
-                  if row[:1] == b'S' or row[:1].islower()]
-        for entry in hidden:
-            metadata, relative = entry.split('\t', 1)
-            _, mode, oid, _ = metadata.split()
-            if mode == '160000':
+        # Git's clean filters and index stat cache can hide different bytes.
+        # Compare raw content to HEAD, streaming large blobs without fetching them.
+        for row in git_records(checkout, 'ls-tree', '-rz', 'HEAD', env=offline):
+            metadata, relative = row.split(b'\t', 1)
+            mode, kind, oid = metadata.split()
+            if kind != b'blob':
                 continue
-            path = checkout / relative
-            expected = git(checkout, 'cat-file', 'blob', oid, env=offline, binary=True)
-            if mode == '120000' and path.is_symlink():
-                actual = os.fsencode(os.readlink(path))
-            elif mode in ('100644', '100755') and path.is_file() and path.resolve() == path:
-                if bool(path.stat().st_mode & stat.S_IXUSR) != (mode == '100755'):
+            path = checkout / os.fsdecode(relative)
+            info = path.lstat()
+            digest = hashlib.new('sha1' if len(oid) == 40 else 'sha256', usedforsecurity=False)
+            if mode == b'120000' and stat.S_ISLNK(info.st_mode):
+                payload = os.fsencode(os.readlink(path))
+                digest.update(f'blob {len(payload)}\0'.encode() + payload)
+            elif mode in (b'100644', b'100755') and stat.S_ISREG(info.st_mode):
+                if bool(info.st_mode & stat.S_IXUSR) != (mode == b'100755'):
                     raise ValueError(f'Android tracked build input has a different executable mode: {path}')
-                actual = path.read_bytes()
+                digest.update(f'blob {info.st_size}\0'.encode())
+                with path.open('rb') as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                        digest.update(chunk)
             else:
-                raise ValueError(f'Android tracked build input has an unexpected file type or is missing: {path}')
-            if actual == expected:
-                continue
-            raise ValueError(f'Android tracked build input hidden by an index flag differs: {path}')
+                raise ValueError(f'Android tracked build input has an unexpected file type: {path}')
+            if digest.hexdigest().encode() != oid:
+                raise ValueError(f'Android tracked build input bytes differ from HEAD: {path}')
 
     # V8 has its own patched tree; use that tree's gitlinks instead of Chromium's V8 revision.
     verify_checkout(src, {}, synced=True, excluded='v8')
@@ -1001,7 +1043,9 @@ def candidate_pin(name, report, browser=BROWSER, *, inputs=None):
     return pin, patch_dir
 
 
-def validate_receipt(receipt, artifact_hash, run_id):
+def validate_receipt(receipt, artifact_hash, run_id, android_dependencies=None):
+    if android_dependencies is not None and receipt.get('androidDependenciesSha256') != android_dependencies:
+        raise ValueError('Android acceptance receipt differs from the producer androidDependenciesSha256')
     if receipt.get('runId') != run_id or receipt.get('artifactSha256') != artifact_hash:
         raise ValueError('验收记录不是本次产物')
     checks = receipt.get('checks', {})
@@ -1334,7 +1378,7 @@ def build(name, evidence):
                 if receipt.is_symlink():
                     raise ValueError('验收回执必须是本次证据目录内的普通文件')
                 accepted = json.loads(receipt.read_text())
-                validate_receipt(accepted, result['artifactSha256'], run_id)
+                validate_receipt(accepted, result['artifactSha256'], run_id, baseline.get('androidDependenciesSha256'))
                 for key in ('productCommit', 'productVersion', 'sourceTree', 'v8Tree'):
                     if accepted.get(key) != baseline[key]:
                         raise ValueError('验收记录的源码或产品基线不一致：' + key)

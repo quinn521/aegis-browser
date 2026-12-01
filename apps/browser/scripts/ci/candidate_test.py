@@ -186,6 +186,11 @@ class CandidateTests(unittest.TestCase):
         value = {'artifactSha256': 'aaa', 'runId': '1',
                  'checks': dict.fromkeys(ci.REQUIRED_CHECKS, 'passed'), 'evidenceFiles': ['ui.log']}
         ci.validate_receipt(value, 'aaa', '1')
+        digest = '1' * 64
+        ci.validate_receipt({**value, 'androidDependenciesSha256': digest}, 'aaa', '1', digest)
+        for receipt in (value, {**value, 'androidDependenciesSha256': '2' * 64}):
+            with self.assertRaisesRegex(ValueError, 'androidDependenciesSha256'):
+                ci.validate_receipt(receipt, 'aaa', '1', digest)
         for artifact, run in [('bbb', '1'), ('aaa', '2')]:
             with self.assertRaises(ValueError):
                 ci.validate_receipt(value, artifact, run)
@@ -642,7 +647,7 @@ class CandidateTests(unittest.TestCase):
             ci.git(source, 'update-index', '--skip-worktree', 'DEPS')
             deps.write_bytes(original_deps.replace(b'${{platform}}', b'linux-amd64', 1))
             with patch.object(ci.platform, 'machine', return_value='aarch64'):
-                with self.assertRaisesRegex(ValueError, 'Android tracked build input hidden by an index flag differs'):
+                with self.assertRaisesRegex(ValueError, 'Android tracked build input bytes differ from HEAD'):
                     ci.android_dependency_digest(source, ci.BROWSER)
             sync_marker.write_text('aarch64\n')
             with self.assertRaisesRegex(ValueError, 'Android builds require an x64 gclient sync record'):
@@ -651,6 +656,16 @@ class CandidateTests(unittest.TestCase):
             ci.git(source, 'update-index', '--no-skip-worktree', 'DEPS')
             ci.git(source, 'restore', '--', 'DEPS')
             if ci.os.name != 'nt':
+                ci.git(source, 'config', 'core.autocrlf', 'true')
+                original_script = tool.read_bytes()
+                tool.write_bytes(original_script.replace(b'\n', b'\r\n'))
+                ci.git(source, 'add', '--renormalize', '--', 'tool.sh')
+                self.assertEqual(ci.git(source, 'status', '--porcelain', '--', 'tool.sh'), '')
+                with self.assertRaisesRegex(ValueError, 'bytes differ from HEAD'):
+                    ci.android_dependency_digest(source, ci.BROWSER)
+                tool.write_bytes(original_script)
+                ci.git(source, 'config', 'core.autocrlf', 'false')
+                ci.git(source, 'add', '--', 'tool.sh')
                 ci.git(source, 'config', 'core.fileMode', 'false')
                 tool.chmod(0o644)
                 self.assertEqual(ci.git(source, 'status', '--porcelain', '--', 'tool.sh'), '')
@@ -896,6 +911,29 @@ class CandidateTests(unittest.TestCase):
             self.assertFalse(cold.exists())
             with self.assertRaisesRegex(ValueError, 'ninja_package'):
                 ci.verify_android_tool_versions(cold, {'ninja_package': 'other'}, sync_source)
+
+    def test_recursive_dawn_tool_pin_uses_committed_child_on_warm_and_cold_sync(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src = root / 'src'
+            dawn = src / 'third_party/dawn'
+            dawn.mkdir(parents=True)
+            for repo, declarations in ((dawn, 'vars = {"dawn_gn_version": "fixed"}'),
+                                       (src, 'recursedeps = ["src/third_party/dawn"]')):
+                ci.git(repo, 'init', '-q')
+                (repo / 'DEPS').write_text(declarations)
+                if repo == src:
+                    ci.git(src, 'config', '-f', '.gitmodules', 'submodule.third_party/dawn.url', str(dawn))
+                    ci.git(src, 'add', '.gitmodules', 'third_party/dawn')
+                ci.git(repo, 'add', 'DEPS')
+                ci.git(repo, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
+                       'commit', '--no-gpg-sign', '-qm', 'pinned DEPS')
+            pin = ci.git(src, 'rev-parse', 'HEAD')
+            (dawn / 'DEPS').write_text('vars = {"dawn_gn_version": "local"}')
+            for checkout in (src, root / 'cold'):
+                ci.verify_android_tool_versions(checkout, {'dawn_gn_version': 'fixed'}, (pin, str(src)))
+                with self.assertRaisesRegex(ValueError, 'differs from pinned DEPS'):
+                    ci.verify_android_tool_versions(checkout, {'dawn_gn_version': 'local'}, (pin, str(src)))
 
     def test_read_only_named_custom_variables(self):
         with tempfile.TemporaryDirectory() as directory:

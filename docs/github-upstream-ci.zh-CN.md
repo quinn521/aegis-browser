@@ -97,6 +97,8 @@ Android 候选使用 `AegisAndroidCandidate`，本地默认 APK 使用 `AegisAnd
 --baseline <feature-baseline.json>
 ```
 
+Android 验收程序还须从本次 `--baseline` 读取 `androidDependenciesSha256` 并在 `acceptance.json` 顶层回传。执行器会核对该值，并在设备验收结束后重新核对构建机上的依赖。
+
 该程序必须实际执行平台验收，输出本次产物的记录：
 
 ```json
