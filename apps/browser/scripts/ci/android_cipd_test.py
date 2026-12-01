@@ -525,7 +525,9 @@ PYTHON"""),
             with self.subTest(previous=previous):
                 original = {'src/my-dep': 'https://example.invalid/override', **previous}
                 solutions = [other, {'name': 'src', 'custom_deps': original}]
-                config.write_text(f'solutions = {solutions!r}\ntarget_os = ["linux"]\n'
+                fixture = repr(solutions).replace(f'{gperf!r}: None',
+                                                 f'({gperf!r}): (  # comma, and ) in a comment\n None)')
+                config.write_text(f'solutions = {fixture}\ntarget_os = ["linux"]\n'
                                   'raise RuntimeError("must not evaluate site configuration")\n')
                 def enable():
                     subprocess.run(['bash', str(scripts / 'enable-android-gclient.sh')], env=env,

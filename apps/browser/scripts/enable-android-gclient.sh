@@ -18,9 +18,10 @@ fi
 # Configure the src solution without evaluating Python from a runner checkout.
 python3 -B - "$CHROMIUM_ROOT/.gclient" <<'PY'
 import ast
+import io
 from pathlib import Path
-import re
 import sys
+import tokenize
 
 config = Path(sys.argv[1])
 original = config.read_bytes()
@@ -58,12 +59,28 @@ legacy = {
     "src/third_party/gperf/cipd",
 }
 if deps is not None:
+    # AST locations omit parentheses. Token positions delimit each full entry
+    # without treating a comma or a parenthesis in a comment as syntax.
+    lines = original.decode("utf-8").splitlines(keepends=True)
+    def byte_offset(position):
+        row, column = position
+        return offsets[row - 1] + len(lines[row - 1][:column].encode("utf-8"))
+
+    tokens = [(t.string, byte_offset(t.start), byte_offset(t.end))
+              for t in tokenize.tokenize(io.BytesIO(original).readline)
+              if t.type in (tokenize.OP, tokenize.STRING, tokenize.NAME, tokenize.NUMBER)]
+    token_at = {begin: index for index, (_, begin, _) in enumerate(tokens)}
     for key, value in zip(deps.keys, deps.values):
         if (isinstance(key, ast.Constant) and key.value in legacy
                 and isinstance(value, ast.Constant) and value.value is None):
-            end = offsets[value.end_lineno - 1] + value.end_col_offset
-            comma = re.match(rb"(?:\s|#[^\n]*\n)*,", original[end:])
-            edits.append((start(key), end + (comma.end() if comma else 0), b""))
+            left, right = token_at[start(key)], token_at[start(value)]
+            while tokens[left - 1][0] == "(":
+                left -= 1
+            while tokens[right + 1][0] == ")":
+                right += 1
+            if tokens[right + 1][0] == ",":
+                right += 1
+            edits.append((tokens[left][1], tokens[right][2], b""))
 
 optional = (
     "src/third_party/wayland-protocols/gtk",

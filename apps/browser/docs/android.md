@@ -83,7 +83,7 @@ and package pins stay together even if the original worktree changes. The select
 
 ```bash
 set -euo pipefail
-export PYTHONDONTWRITEBYTECODE=1
+export DEPOT_TOOLS_UPDATE=0 PYTHONDONTWRITEBYTECODE=1
 export CHROMIUM_ROOT="${CHROMIUM_ROOT:?set the absolute path for the new Android gclient site}"
 [[ "$CHROMIUM_ROOT" = /* ]]
 [[ "$(uname -s)" = Linux ]]
@@ -129,13 +129,44 @@ GCLIENT
 Use the Chromium commit from the product's Android pin even if patches have been applied.
 On native x64 and ARM64/QEMU builders, use a checkout synced by Linux x64 gclient with the pinned DEPS bytes.
 The older native ARM64 sync rewrites the gperf selector in DEPS and sets Git's skip-worktree flag.
-For an existing runner, preserve local changes and compare DEPS directly to the pinned file. If the sole
-change is that legacy substitution, clear the skip-worktree flag and restore the pinned DEPS before
-syncing. With `CHROMIUM_ROOT` set to that site, run `bash apps/browser/scripts/enable-android-gclient.sh`
-to remove legacy mold and gperf exclusions from the src solution. Run the locked x64 `gclient sync`
-command above once to install the pinned tools. Use the same source and DEPS checks after the sync. Keep the site lock file
-in place between runs. If sync and verification run under separate accounts, provision the file
-with write access for the sync account and read access for the verifier.
+On an existing runner, keep the site's `.gclient` and work from the exported product directory.
+Take the exclusive site lock before comparing or restoring DEPS. The following migration accepts
+the pinned file or the single known gperf substitution and preserves other local edits by stopping.
+
+```bash
+set -euo pipefail
+export DEPOT_TOOLS_UPDATE=0
+export CHROMIUM_ROOT="${CHROMIUM_ROOT:?Set the existing Android site}"
+[[ "$CHROMIUM_ROOT" = /* ]]
+android_pin=$(python3 -B -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')
+(
+  source apps/browser/scripts/common.sh
+  lock_chromium_cipd_site
+  src="$CHROMIUM_ROOT/src"
+  expected=$(git -C "$src" rev-parse "$android_pin:DEPS")
+  [[ "$(git -C "$src" rev-parse HEAD:DEPS)" = "$expected" ]]
+  [[ "$(git -C "$src" rev-parse :DEPS)" = "$expected" ]]
+  [[ -f "$src/DEPS" && ! -L "$src/DEPS" ]]
+  actual=$(git -C "$src" hash-object --no-filters DEPS)
+  if [[ "$actual" != "$expected" ]]; then
+    legacy=$(git -C "$src" cat-file blob "$expected" |
+      sed 's@infra/3pp/tools/gperf/${{platform}}@infra/3pp/tools/gperf/linux-amd64@g' |
+      git -C "$src" hash-object --stdin)
+    [[ "$actual" = "$legacy" ]]
+  fi
+  git -C "$src" update-index --no-skip-worktree -- DEPS
+  if [[ "$actual" != "$expected" ]]; then
+    git -C "$src" restore --source="$android_pin" --worktree -- DEPS
+  fi
+)
+bash apps/browser/scripts/enable-android-gclient.sh
+```
+
+The helper acquires the lock after the restoration subshell exits. It removes the legacy mold and
+gperf exclusions from the src solution. Reacquire the exclusive site lock for the x64 sync and
+patch replay shown above, using the existing `.gclient` in place of the fresh-site configuration.
+Keep the lock file in place between runs. If sync and verification use separate accounts, provision
+write access for the sync account and read access for the verifier.
 Use gclient's copy-mode installation and keep the depot_tools CIPD client on PATH.
 For a mounted solution, pass its actual directory as `--source` and the original gclient installation root
 as `--site-root`. The verifier reads package registration at the installation root and payload files at the mount.
