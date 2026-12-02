@@ -198,12 +198,27 @@ def retire_producer_output(plan):
     with site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300):
         spool, spool_identity = producer_spool(run_id)
         reservation = current_reservation(chromium, output, run_id, source['sha'], spool_identity)
+        if reservation is None:
+            # Legacy retirement removes the spool first. A retry after the output
+            # rename can finish that rename's cleanup without revisiting any spool.
+            if not os.path.lexists(output):
+                remove_recorded_output(output, run_id, source['sha'])
+                return
+            require_producer_output(output, run_id, source['sha'])
         if spool is not None:
             remove_recorded_output(spool, run_id, source['sha'])
         marker = '.aegis-build-owner' if reservation is not None else '.aegis-producer'
         remove_recorded_output(output, run_id, source['sha'], marker)
         if reservation is not None:
             reservation.rmdir()
+
+
+def signing_job_never_started(job):
+    if job.get('conclusion') == 'skipped':
+        return True
+    # Cancelling a workflow can cancel downstream jobs before runner assignment.
+    return (job.get('conclusion') == 'cancelled' and job.get('steps') == []
+            and all(key in job and job[key] is None for key in ('runner_id', 'runner_name')))
 
 
 def recover_failed_compile(run_id):
@@ -224,7 +239,7 @@ def recover_failed_compile(run_id):
             and compile_jobs[0].get('conclusion') in failed
             and all(job.get('run_id') == run_id and job.get('head_sha') == sha
                     and job.get('run_attempt') == 1 and job.get('status') == 'completed' for job in jobs)
-            and all(job.get('conclusion') == 'skipped' for job in jobs
+            and all(signing_job_never_started(job) for job in jobs
                     if job.get('name') in {prefix + 'package', prefix + 'vm-handoff', prefix + 'record'}),
             'Recovery requires a failed compile with no signing handoff admitted')
     chromium, output = producer_output(run_id)

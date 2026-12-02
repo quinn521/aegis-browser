@@ -988,13 +988,19 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), -signal.SIGKILL)
                     self.assertEqual(json.loads(outputs.read_text().removeprefix('handoff='))['sha256']['unsigned.aab'], digest)
                     self.assertEqual(reservation.is_dir(), committed)
+                    signer = {**job, 'id': 12, 'name': 'delivery / package', 'conclusion': 'cancelled',
+                              'runner_id': None, 'runner_name': None, 'steps': []}
                     with (mock.patch.object(delivery.release, '_get_run', return_value=run),
-                          mock.patch.object(delivery.release, '_get_jobs', return_value=[job])):
+                          mock.patch.object(delivery.release, '_get_jobs', return_value=[job, signer])):
                         if committed:
                             with self.assertRaisesRegex(ValueError, 'delivery run 41'):
                                 delivery.site_locks.require_unreserved_checkout(site)
                             with mock.patch.dict(job, {'conclusion': 'success'}):
                                 with self.assertRaisesRegex(ValueError, 'failed compile'):
+                                    delivery.recover_failed_compile(41)
+                                self.assertTrue(reservation.is_dir())
+                            with mock.patch.dict(signer, {'runner_id': 37, 'runner_name': 'assigned-signer'}):
+                                with self.assertRaisesRegex(ValueError, 'no signing handoff admitted'):
                                     delivery.recover_failed_compile(41)
                                 self.assertTrue(reservation.is_dir())
                         delivery.recover_failed_compile(41)
@@ -1098,7 +1104,13 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'delivery run 41'):
                         delivery.site_locks.require_unreserved_checkout(root)
                     delivery.retire_producer_output(plan)
+                    # The reservation is gone. A retry must leave a different
+                    # writable share alone, even if it has a slot with this ID.
+                    mount.return_value = ['another-share', '/']
+                    slot.mkdir()
+                    (slot / '.aegis-producer').write_text(f'41\n{SHA}\n')
                     delivery.retire_producer_output(plan)
+                    self.assertTrue((slot / '.aegis-producer').is_file())
                 delivery.site_locks.require_unreserved_checkout(root)
                 self.assertFalse(output.exists())
                 self.assertTrue(other.exists())
