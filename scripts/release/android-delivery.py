@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Seal an Android package and run one explicit Play or GitHub Draft stage."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -128,27 +129,48 @@ def verify_manifest_with_jar(jar, aab, build, version_name):
             'Generated App Bundle is debuggable')
 
 
-def site_reservation(site, output, run_id, sha):
+def producer_spool(run_id):
+    if not os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'):
+        return None, 'local'
+    slot = signer_inputs.spool_directory(run_id)
+    source = signer_inputs.require_handoff_mount(slot.parent, readonly=False)
+    info = slot.parent.stat()
+    identity = json.dumps([source, info.st_dev, info.st_ino]).encode()
+    return slot, hashlib.sha256(identity).hexdigest()
+
+
+def site_reservation(site, output, run_id, sha, spool_identity='local'):
     # Bind cleanup to the producer's output filesystem view. A site alias may
     # see the reservation while showing a different directory at src/out.
     parent = output.parent.stat()
-    return site / f'{site_locks.RESERVATION_PREFIX}{run_id}-{sha}-{parent.st_dev}-{parent.st_ino}'
+    return site / f'{site_locks.RESERVATION_PREFIX}{run_id}-{sha}-{parent.st_dev}-{parent.st_ino}-{spool_identity}'
 
 
-def remove_recorded_output(path, run_id, sha):
+def current_reservation(site, output, run_id, sha, spool_identity):
+    prefix = f'{site_locks.RESERVATION_PREFIX}{run_id}-'
+    markers = [path for path in site.iterdir() if path.name.startswith(prefix)]
+    if not markers:
+        return None
+    expected = site_reservation(site, output, run_id, sha, spool_identity)
+    require(markers == [expected] and expected.is_dir() and not expected.is_symlink(),
+            'Use the registered producer output mount and signing handoff mount')
+    return expected
+
+
+def remove_recorded_output(path, run_id, sha, marker_name='.aegis-producer'):
     # The saved name keeps rotation blocked even after cleanup removes the
     # ownership marker. An interrupted cleanup can resume from the same name.
     retiring = path.with_name(f'.{path.name}.retiring-{sha}')
     if path.exists() or path.is_symlink():
-        require_producer_output(path, run_id, sha)
+        require_producer_output(path, run_id, sha, marker_name)
         require(not os.path.lexists(retiring), 'Android producer retirement destination already exists')
         path.rename(retiring)
     if not os.path.lexists(retiring):
         return
     require(retiring.is_dir() and retiring.resolve() == retiring, 'Invalid Android producer retirement directory')
-    marker = retiring / '.aegis-producer'
+    marker = retiring / marker_name
     if os.path.lexists(marker):
-        require_producer_output(retiring, run_id, sha)
+        require_producer_output(retiring, run_id, sha, marker_name)
         for child in retiring.iterdir():
             if child == marker:
                 continue
@@ -174,19 +196,44 @@ def retire_producer_output(plan):
             'Retain Android producer output until the sealed artifact is recorded')
     chromium, output = producer_output(run_id)
     with site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300):
-        prefix = f'{site_locks.RESERVATION_PREFIX}{run_id}-'
-        markers = [path for path in chromium.iterdir() if path.name.startswith(prefix)]
-        if markers:
-            expected = site_reservation(chromium, output, run_id, source['sha'])
-            require(markers == [expected] and expected.is_dir() and not expected.is_symlink(),
-                    'Retire Android output using the registered producer output mount')
-        if os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'):
-            spool = signer_inputs.spool_directory(run_id)
-            signer_inputs.require_handoff_mount(spool.parent, readonly=False)
+        spool, spool_identity = producer_spool(run_id)
+        reservation = current_reservation(chromium, output, run_id, source['sha'], spool_identity)
+        if spool is not None:
             remove_recorded_output(spool, run_id, source['sha'])
-        remove_recorded_output(output, run_id, source['sha'])
-        if markers:
-            expected.rmdir()
+        marker = '.aegis-build-owner' if reservation is not None else '.aegis-producer'
+        remove_recorded_output(output, run_id, source['sha'], marker)
+        if reservation is not None:
+            reservation.rmdir()
+
+
+def recover_failed_compile(run_id):
+    """Release a published reservation only if Actions never admitted signing."""
+    require(re.fullmatch(r'[1-9][0-9]{0,15}', str(run_id)), 'Invalid compile run ID')
+    run_id = int(run_id)
+    run = release._get_run(run_id)
+    sha, workflow = run.get('head_sha'), run.get('path')
+    failed = {'failure', 'cancelled', 'timed_out'}
+    require(release.is_sha(sha) and workflow in release.PREFIXES
+            and release._run_identity(run, run_id, sha, workflow, completed=False)
+            and run.get('status') == 'completed' and run.get('conclusion') in failed,
+            'Recovery requires a terminal unsuccessful first delivery attempt')
+    jobs = release._get_jobs(run_id)
+    prefix = release.PREFIXES[workflow]
+    compile_jobs = [job for job in jobs if job.get('name') == prefix + 'compile']
+    require(len(compile_jobs) == 1 and release.is_id(compile_jobs[0].get('id'))
+            and compile_jobs[0].get('conclusion') in failed
+            and all(job.get('run_id') == run_id and job.get('head_sha') == sha
+                    and job.get('run_attempt') == 1 and job.get('status') == 'completed' for job in jobs)
+            and all(job.get('conclusion') == 'skipped' for job in jobs
+                    if job.get('name') in {prefix + 'package', prefix + 'vm-handoff', prefix + 'record'}),
+            'Recovery requires a failed compile with no signing handoff admitted')
+    chromium, output = producer_output(run_id)
+    with site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300):
+        _, spool_identity = producer_spool(run_id)
+        reservation = current_reservation(chromium, output, run_id, sha, spool_identity)
+        if reservation is not None:
+            require_producer_output(output, run_id, sha, '.aegis-build-owner')
+            reservation.rmdir()
 
 
 def producer_identity(plan, *, signer=False):
@@ -251,24 +298,22 @@ def require_producer_file(path):
             'Android compile output is missing, aliased or outside the size limit')
 
 
-def compile_bundle(plan):
+def compile_bundle(plan, *, outputs=None):
     producer = producer_identity(plan)
     identity = producer['source']
     package_admission(plan, identity)
     chromium, out = producer_output(producer['runId'])
     with site_locks.chromium_site_lock(chromium, exclusive=True) as lock_fd:
-        return compile_locked_bundle(plan, producer, chromium, out, lock_fd)
+        return compile_locked_bundle(plan, producer, chromium, out, lock_fd, outputs=outputs)
 
 
-def compile_locked_bundle(plan, producer, chromium, out, lock_fd):
+def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=None):
     identity = producer['source']
     operator_vm = plan.get('signing_route') == 'operator-vm'
     require(not operator_vm or os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'), 'The operator VM requires a handoff spool')
-    spool = None
-    if os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'):
-        root = signer_inputs.spool_directory(producer['runId']).parent
-        signer_inputs.require_handoff_mount(root, readonly=False)
-        spool = signer_inputs.create_spool(producer['runId'])
+    spool, spool_identity = producer_spool(producer['runId'])
+    if spool is not None:
+        signer_inputs.create_spool(producer['runId'])
     # The unsigned AAB and symbols must come from this run's empty GN output.
     env = {**os.environ, 'CHROMIUM_ROOT': str(chromium), 'OUT_DIR': str(out),
            'AEGIS_ANDROID_VERSION_NAME': identity['version'], 'AEGIS_ANDROID_VERSION_CODE': identity['build']}
@@ -287,21 +332,23 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd):
         require_producer_file(files['symbols.zip'])
     digests = {name: archive.sha256(path) for name, path in files.items()}
     if spool is not None:
+        require(producer_spool(producer['runId']) == (spool, spool_identity),
+                'Android signing handoff mount changed during compilation')
         for name, path in files.items():
             with path.open('rb') as source, (spool / name).open('xb') as output:
                 shutil.copyfileobj(source, output)
             (spool / name).chmod(0o640)
         (spool / '.aegis-producer').write_text(f"{producer['runId']}\n{identity['sha']}\n")
+        require(producer_spool(producer['runId']) == (spool, spool_identity),
+                'Android signing handoff mount changed while staging files')
     handoff = {**producer, 'trees': chromium_trees(chromium), 'sha256': digests}
-    # The operator VM consumes its own spool and has no producer retirement job.
+    if outputs is not None:
+        with outputs.open('a') as stream:
+            stream.write('handoff=' + json.dumps(handoff, separators=(',', ':')) + '\n')
+    # Actions admits signing only after this job succeeds. Commit last, in one
+    # directory operation. Earlier interruptions leave inspectable build output.
     if not operator_vm:
-        reservation = site_reservation(chromium, out, producer['runId'], identity['sha'])
-        reservation.mkdir(mode=0o700)
-        try:
-            (out / '.aegis-build-owner').rename(out / '.aegis-producer')
-        except OSError:
-            reservation.rmdir()
-            raise
+        site_reservation(chromium, out, producer['runId'], identity['sha'], spool_identity).mkdir(mode=0o700)
     return handoff
 
 
@@ -360,7 +407,9 @@ def sign_and_seal(plan, handoff):
         chromium, out = producer_output(run_id)
         trees = chromium_trees(chromium)
         files = producer_files(out, plan['profile'])
-        require_producer_output(out, run_id, identity['sha'])
+        require(current_reservation(chromium, out, run_id, identity['sha'], 'local') is not None,
+                'Android signing requires the published local handoff')
+        require_producer_output(out, run_id, identity['sha'], '.aegis-build-owner')
     expected = {**producer, 'trees': trees}
     require(isinstance(handoff, dict) and {key: value for key, value in handoff.items() if key != 'sha256'} == expected,
             'Android compile handoff does not match this run, runner or source')
@@ -655,6 +704,9 @@ def play_stage(plan, package_dir, client, store):
 
 def main():
     command = sys_argv()
+    if command == 'recover-failed-compile':
+        recover_failed_compile(os.environ['GITHUB_RUN_ID'])
+        return
     value = plan_from_env()
     if command == 'check-new-package':
         require(value['operation'] in PACKAGE_OPERATIONS, 'Unused-version admission requires a new package')
@@ -672,9 +724,7 @@ def main():
         validate_query(value)
         return
     if command == 'compile':
-        handoff = compile_bundle(value)
-        with Path(os.environ['GITHUB_OUTPUT']).open('a') as outputs:
-            outputs.write('handoff=' + json.dumps(handoff, separators=(',', ':')) + '\n')
+        compile_bundle(value, outputs=Path(os.environ['GITHUB_OUTPUT']))
         return
     if command == 'verify-signer':
         home, _ = signer_assets()
@@ -758,7 +808,7 @@ def is_draft(release_row, tag):
 
 def sys_argv():
     import sys
-    require(len(sys.argv) == 2, 'Usage: android-delivery.py check-new-package|compile|verify-signer|package|record-package|retire-producer-output|import|play-stage|stage|validate-query')
+    require(len(sys.argv) == 2, 'Usage: android-delivery.py check-new-package|compile|verify-signer|package|record-package|retire-producer-output|recover-failed-compile|import|play-stage|stage|validate-query')
     return sys.argv[1]
 
 

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 from threading import Thread
@@ -784,9 +785,9 @@ class DeliveryCommandMatrix(unittest.TestCase):
                       mock.patch.object(delivery, 'ROOT', isolated_root),
                       mock.patch.object(delivery, 'signer_assets', return_value=(root, root / 'bundletool.jar')),
                       mock.patch.object(delivery.signer_inputs, 'private_file', return_value=key),
-                      mock.patch.object(delivery.signer_inputs, 'require_handoff_mount') as require_mount):
+                      mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['build-share', '/']) as require_mount):
                     handoff = delivery.compile_bundle(alpha)
-                    require_mount.assert_called_once_with(spool, readonly=False)
+                    self.assertEqual(require_mount.call_args_list, [mock.call(spool, readonly=False)] * 3)
                     transfer = spool / '44-1/unsigned.aab'
                     compiled = transfer.read_bytes()
                     with mock.patch.dict('os.environ', {**signing_env, 'CHROMIUM_ROOT': '/unmounted/linux',
@@ -926,18 +927,81 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 with zipfile.ZipFile(aab, 'x') as bundle:
                     bundle.writestr('BundleConfig.pb', b'fixture')
                 with mock.patch.object(delivery, 'chromium_trees', return_value={'chromium': SHA, 'v8': TREE}):
-                    for operation in ('mkdir', 'rename'):
-                        with self.subTest(operation=operation), mock.patch.object(Path, operation, side_effect=OSError('disk full')):
-                            with self.assertRaisesRegex(OSError, 'disk full'):
-                                delivery.compile_locked_bundle(alpha, producer, root, out, None)
-                            self.assertEqual(owner.read_text(), f'41\n{SHA}\n')
-                            self.assertTrue(aab.is_file())
-                            delivery.site_locks.require_unreserved_checkout(root)
+                    with mock.patch.object(Path, 'mkdir', side_effect=OSError('disk full')):
+                        with self.assertRaisesRegex(OSError, 'disk full'):
+                            delivery.compile_locked_bundle(alpha, producer, root, out, None)
+                    with self.assertRaises(OSError):
+                        delivery.compile_locked_bundle(alpha, producer, root, out, None, outputs=root)
+                    self.assertEqual(owner.read_text(), f'41\n{SHA}\n')
+                    self.assertTrue(aab.is_file())
+                    delivery.site_locks.require_unreserved_checkout(root)
                     with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': str(spool)}),
-                          mock.patch.object(delivery.signer_inputs, 'require_handoff_mount')):
+                          mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['vm-share', '/'])):
                         handoff = delivery.compile_locked_bundle(vm, producer, root, out, None)
                 self.assertEqual(archive.sha256(spool / '41-1/unsigned.aab'), handoff['sha256']['unsigned.aab'])
                 delivery.site_locks.require_unreserved_checkout(root)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX process termination and site lock')
+    def test_interrupted_compile_can_release_only_an_unadmitted_handoff(self):
+        with tempfile.TemporaryDirectory() as temp:
+            site = Path(temp).resolve()
+            out = site / 'src/out/AegisAndroidDelivery-41-1'
+            (out / 'apks').mkdir(parents=True)
+            owner = out / '.aegis-build-owner'
+            owner.write_text(f'41\n{SHA}\n')
+            aab = out / 'apks/ChromePublic.aab'
+            with zipfile.ZipFile(aab, 'x') as bundle:
+                bundle.writestr('BundleConfig.pb', b'fixture')
+            digest = archive.sha256(aab)
+            plan = simple('Package', 'Alpha')
+            identity = {'sha': SHA, 'version': VERSION, 'build': BUILD}
+            producer = {'source': identity, 'runId': '41'}
+            reservation = delivery.site_reservation(site, out, 41, SHA)
+            workflow = '.github/workflows/android-delivery.yml'
+            repository = {'full_name': release.REPOSITORY, 'id': release.REPOSITORY_ID}
+            run = {'id': 41, 'run_attempt': 1, 'head_sha': SHA, 'head_branch': 'main', 'status': 'completed',
+                   'conclusion': 'failure', 'event': 'workflow_dispatch', 'path': workflow,
+                   'repository': repository, 'head_repository': repository}
+            job = {'id': 11, 'name': 'delivery / compile', 'run_id': 41, 'run_attempt': 1, 'head_sha': SHA,
+                   'status': 'completed', 'conclusion': 'failure'}
+            original_mkdir = Path.mkdir
+            for committed in (False, True):
+                outputs = site / f'job-output-{committed}'
+                def interrupt(path, *args, **kwargs):
+                    if path != reservation:
+                        return original_mkdir(path, *args, **kwargs)
+                    if committed:
+                        original_mkdir(path, *args, **kwargs)
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+                with self.subTest(committed=committed), mock.patch.dict(os.environ, {'CHROMIUM_ROOT': str(site)}, clear=True):
+                    pid = os.fork()
+                    if pid == 0:
+                        try:
+                            with (delivery.site_locks.chromium_site_lock(site, exclusive=True) as fd,
+                                  mock.patch.object(delivery.subprocess, 'run'), mock.patch.object(Path, 'mkdir', interrupt),
+                                  mock.patch.object(delivery, 'source_identity', return_value=identity),
+                                  mock.patch.object(delivery, 'chromium_trees', return_value={'chromium': SHA, 'v8': TREE})):
+                                delivery.compile_locked_bundle(plan, producer, site, out, fd, outputs=outputs)
+                        finally:
+                            os._exit(1)
+                    self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), -signal.SIGKILL)
+                    self.assertEqual(json.loads(outputs.read_text().removeprefix('handoff='))['sha256']['unsigned.aab'], digest)
+                    self.assertEqual(reservation.is_dir(), committed)
+                    with (mock.patch.object(delivery.release, '_get_run', return_value=run),
+                          mock.patch.object(delivery.release, '_get_jobs', return_value=[job])):
+                        if committed:
+                            with self.assertRaisesRegex(ValueError, 'delivery run 41'):
+                                delivery.site_locks.require_unreserved_checkout(site)
+                            with mock.patch.dict(job, {'conclusion': 'success'}):
+                                with self.assertRaisesRegex(ValueError, 'failed compile'):
+                                    delivery.recover_failed_compile(41)
+                                self.assertTrue(reservation.is_dir())
+                        delivery.recover_failed_compile(41)
+                    with delivery.site_locks.chromium_site_lock(site, exclusive=True):
+                        delivery.site_locks.require_unreserved_checkout(site)
+                    self.assertEqual(owner.read_text(), f'41\n{SHA}\n')
+                    self.assertEqual(archive.sha256(aab), digest)
 
     @unittest.skipUnless(os.name == 'posix', 'POSIX Chromium site lock')
     def test_retirement_can_outwait_a_concurrent_tool_inventory(self):
@@ -982,6 +1046,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     delivery.retire_producer_output(plan)
                 self.assertTrue(output.exists())
                 marker.write_text(f'41\n{SHA}\n')
+                marker = marker.rename(output / '.aegis-build-owner')
                 reservation = delivery.site_reservation(root, output, 41, SHA)
                 reservation.mkdir()
                 # Model a non-recursive site bind: same site and lock, different
@@ -1009,15 +1074,31 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     mount.assert_called_once_with(spool, readonly=False)
                     self.assertTrue(marker.is_file())
                     self.assertTrue(reservation.is_dir())
-                # Keep the lease if cleanup is interrupted after its atomic rename.
-                (output / 'apks').mkdir()
-                with mock.patch.object(shutil, 'rmtree', side_effect=OSError('interrupted cleanup')):
-                    with self.assertRaisesRegex(OSError, 'interrupted cleanup'):
-                        delivery.retire_producer_output(plan)
-                with self.assertRaisesRegex(ValueError, 'delivery run 41'):
-                    delivery.site_locks.require_unreserved_checkout(root)
-                delivery.retire_producer_output(plan)
-                delivery.retire_producer_output(plan)
+                with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': str(spool)}),
+                      mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['sign-share', '/']) as mount):
+                    slot, mount_identity = delivery.producer_spool(41)
+                    reservation = reservation.rename(delivery.site_reservation(root, output, 41, SHA, mount_identity))
+                    slot.mkdir()
+                    (slot / '.aegis-producer').write_text(marker.read_text())
+                    (slot / 'unsigned.aab').write_bytes(b'unmodified')
+                    for configured, share in (('', 'sign-share'), (str(spool), 'another-share')):
+                        mount.return_value = [share, '/']
+                        with mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': configured}):
+                            with self.assertRaisesRegex(ValueError, 'signing handoff mount'):
+                                delivery.retire_producer_output(plan)
+                            self.assertEqual((slot / 'unsigned.aab').read_bytes(), b'unmodified')
+                            self.assertTrue(marker.exists() and reservation.exists())
+                    mount.return_value = ['sign-share', '/']
+                    # Resume on the original share after cleanup of its slot has completed.
+                    delivery.remove_recorded_output(slot, 41, SHA)
+                    with mock.patch.object(shutil, 'rmtree', side_effect=OSError('interrupted cleanup')):
+                        (output / 'apks').mkdir()
+                        with self.assertRaisesRegex(OSError, 'interrupted cleanup'):
+                            delivery.retire_producer_output(plan)
+                    with self.assertRaisesRegex(ValueError, 'delivery run 41'):
+                        delivery.site_locks.require_unreserved_checkout(root)
+                    delivery.retire_producer_output(plan)
+                    delivery.retire_producer_output(plan)
                 delivery.site_locks.require_unreserved_checkout(root)
                 self.assertFalse(output.exists())
                 self.assertTrue(other.exists())

@@ -55,17 +55,26 @@ fi
 # Translate output paths relative to the supplied source into the locked view.
 OUT="${OUT_DIR:-$SRC/out/AegisAndroid}"
 if [[ -n "$registered" ]]; then
-  case "$OUT" in
-    "$requested_src"/out/*) OUT="$registered/out/${OUT#"$requested_src/out/"}" ;;
-    "$SRC"/out/*) OUT="$registered/out/${OUT#"$SRC/out/"}" ;;
-  esac
+  OUT="$(python3 -ISB - "$OUT" "$requested_src" "$SRC" "$registered" <<'PYTHON'
+from pathlib import Path
+import sys
+
+# Path removes redundant dots but retains .. for the physical containment check.
+out, requested, source, registered = (Path.cwd() / value for value in sys.argv[1:])
+for root in (requested, source):
+    if out.is_relative_to(root / 'out'):
+        out = registered / out.relative_to(root)
+        break
+print(out)
+PYTHON
+)"
   SRC="$registered"
 fi
 if [[ ! -d "$OUT" || -L "$OUT" ]]; then
   echo "Android package OUT_DIR must be an existing real directory: $OUT" >&2
   exit 1
 fi
-OUT="$(cd "$OUT" && pwd -P)"
+OUT="$(cd -P -- "$OUT" && pwd -P)"
 case "$OUT" in
   "$SRC"/out/*) ;;
   *)

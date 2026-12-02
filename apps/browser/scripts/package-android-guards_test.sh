@@ -190,6 +190,15 @@ grep -F 'DIST_DIR must not overlap' "$root/overlap.log"
 [[ ! -e "$FAKE_NODE_REACHED" && ! -e "$CHROMIUM_ROOT/src/dist" ]]
 DIST_DIR="$root/bind-dist" bash "$scripts/package-android.sh"
 cmp "$root/bind-dist/GCSA-aegis.apk" "$CHROMIUM_ROOT/src/out/AegisAndroid/apks/ChromePublic.apk"
+# Hide the output in the alias view. Relative paths must select the build
+# from the registered source just as an absolute path would.
+mkdir "$root/empty-output"
+mount --bind "$root/empty-output" "$CHROMIUM_SRC/out"
+(
+  cd "$CHROMIUM_SRC"
+  OUT_DIR=./out/./AegisAndroid DIST_DIR="$root/relative-bind-dist" bash "$scripts/package-android.sh"
+)
+cmp "$root/relative-bind-dist/GCSA-aegis.apk" "$CHROMIUM_ROOT/src/out/AegisAndroid/apks/ChromePublic.apk"
 if CHROMIUM_ROOT="$root/alias" DIST_DIR="$root/wrong-lock-dist" bash "$scripts/package-android.sh" > "$root/wrong-lock.log" 2>&1; then
   exit 1
 fi

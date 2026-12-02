@@ -37,13 +37,14 @@ def create_spool(run_id):
 
 def require_handoff_mount(root, *, readonly):
     result = subprocess.run(['/usr/bin/findmnt', '--mountpoint', str(root), '--noheadings', '--raw',
-                             '--output', 'FSTYPE,VFS-OPTIONS'], text=True, capture_output=True, timeout=10)
+                             '--output', 'FSTYPE,VFS-OPTIONS,SOURCE,FSROOT'], text=True, capture_output=True, timeout=10)
     fields = result.stdout.split()
     required = {'ro', 'nodev', 'nosuid', 'noexec'} if readonly else {'rw'}
     access = 'read-only' if readonly else 'writable'
-    require(result.returncode == 0 and len(fields) == 2 and fields[0] == 'virtiofs'
+    require(result.returncode == 0 and len(fields) == 4 and fields[0] == 'virtiofs'
             and required.issubset(fields[1].split(',')),
             f'Android handoff requires a dedicated {access} virtiofs mount')
+    return fields[2:]
 
 
 def copy_spooled_file(directory, name, destination, limit):
