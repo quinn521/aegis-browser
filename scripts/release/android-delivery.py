@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Seal an Android package and run one explicit Play or GitHub Draft stage."""
+from contextlib import ExitStack
 import hashlib
 import importlib.util
 import json
@@ -153,14 +154,30 @@ def published_reservation(site, run_id):
     return entries[0] if entries else None
 
 
-def prepare_reservation(site, output, run_id, sha, spool, spool_identity):
+def publish_reservation(site, output, run_id, sha, spool, spool_identity, *, handoff_fd=None):
     require(published_reservation(site, run_id) is None, f'Android delivery run {run_id} already has a reservation')
     nonce = secrets.token_hex(16)
     reservation = site / f'{site_locks.RESERVATION_PREFIX}{run_id}-{sha}-{spool_identity}-{nonce}'
     # These per-run markers live outside the directories deleted by retirement.
     # They survive new mount-local device/inode numbers and interrupted cleanup.
-    for marker in volume_bindings(reservation, output, spool):
-        marker.mkdir(mode=0o700)
+    markers = volume_bindings(reservation, output, spool)
+    with signer_inputs.open_directory(output.parent) as output_fd:
+        bindings = [(markers[0], output_fd)]
+        if spool is not None:
+            require(handoff_fd is not None and os.path.samestat(os.fstat(handoff_fd), spool.parent.stat()),
+                    'Android signing handoff mount changed before reservation')
+            bindings.append((markers[1], handoff_fd))
+        created = []
+        try:
+            for marker, directory_fd in bindings:
+                os.mkdir(marker.name, 0o700, dir_fd=directory_fd)
+                created.append((marker.name, directory_fd))
+            require_volume_bindings(reservation, output, spool)
+            reservation.mkdir(mode=0o700)
+        finally:
+            if not os.path.lexists(reservation):
+                for name, directory_fd in reversed(created):
+                    os.rmdir(name, dir_fd=directory_fd)
     return reservation
 
 
@@ -358,51 +375,67 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
     operator_vm = plan.get('signing_route') == 'operator-vm'
     require(not operator_vm or os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'), 'The operator VM requires a handoff spool')
     spool, spool_identity = producer_spool(producer['runId'])
-    if spool is not None:
-        signer_inputs.create_spool(producer['runId'])
-        original_slot = spool.stat()
-    # The unsigned AAB and symbols must come from this run's empty GN output.
-    env = {**os.environ, 'CHROMIUM_ROOT': str(chromium), 'OUT_DIR': str(out),
-           'AEGIS_ANDROID_VERSION_NAME': identity['version'], 'AEGIS_ANDROID_VERSION_CODE': identity['build']}
-    if lock_fd is not None:
-        env['AEGIS_CHROMIUM_SITE_LOCK_FD'] = str(lock_fd)
-        env['AEGIS_CHROMIUM_SITE_LOCK_MODE'] = 'exclusive'
-    subprocess.run(['bash', str(ROOT / 'apps/browser/scripts/build-android.sh'), '--app-bundle', plan['profile']],
-                   cwd=ROOT, env=env, check=True, pass_fds=() if lock_fd is None else (lock_fd,))
-    require(source_identity() == identity, 'Android producer source changed during the build')
-    require_producer_output(out, producer['runId'], identity['sha'], '.aegis-build-owner')
-    files = producer_files(out, plan['profile'])
-    require_producer_file(files['unsigned.aab'])
-    archive.assert_aab(files['unsigned.aab'])
-    if 'symbols.zip' in files:
-        zip_symbols(out, files['symbols.zip'])
-        require_producer_file(files['symbols.zip'])
-    digests = {name: archive.sha256(path) for name, path in files.items()}
-    reservation = None
-    if not operator_vm:
-        reservation = prepare_reservation(chromium, out, producer['runId'], identity['sha'], spool, spool_identity)
-    if spool is not None:
-        require(producer_spool(producer['runId']) == (spool, spool_identity)
-                and os.path.samestat(original_slot, spool.stat()),
-                'Android signing handoff mount changed during compilation')
-        for name, path in files.items():
-            with path.open('rb') as source, (spool / name).open('xb') as output:
-                shutil.copyfileobj(source, output)
-            (spool / name).chmod(0o640)
-        (spool / '.aegis-producer').write_text(f"{producer['runId']}\n{identity['sha']}\n")
-        require(producer_spool(producer['runId']) == (spool, spool_identity)
-                and os.path.samestat(original_slot, spool.stat()),
-                'Android signing handoff mount changed while staging files')
-    handoff = {**producer, 'trees': chromium_trees(chromium), 'sha256': digests}
-    if outputs is not None:
-        with outputs.open('a') as stream:
-            stream.write('handoff=' + json.dumps(handoff, separators=(',', ':')) + '\n')
-    # Actions admits signing only after this job succeeds. Commit last, in one
-    # directory operation. Earlier interruptions leave inspectable build output.
-    if reservation is not None:
-        require_volume_bindings(reservation, out, spool)
-        reservation.mkdir(mode=0o700)
-    return handoff
+    with ExitStack() as directories:
+        root_fd = None
+        if spool is not None:
+            root_fd = directories.enter_context(signer_inputs.open_directory(spool.parent))
+
+            def require_current_share():
+                require(producer_spool(producer['runId']) == (spool, spool_identity)
+                        and os.path.samestat(os.fstat(root_fd), spool.parent.stat()),
+                        'Android signing handoff mount changed during compilation')
+
+            require_current_share()
+            slot_fd = directories.enter_context(signer_inputs.open_new_spool(spool, root_fd))
+
+            def require_current_spool():
+                require_current_share()
+                require(os.path.samestat(os.fstat(slot_fd), spool.lstat()),
+                        'Android signing handoff slot changed during compilation')
+
+        # The unsigned AAB and symbols must come from this run's empty GN output.
+        env = {**os.environ, 'CHROMIUM_ROOT': str(chromium), 'OUT_DIR': str(out),
+               'AEGIS_ANDROID_VERSION_NAME': identity['version'], 'AEGIS_ANDROID_VERSION_CODE': identity['build']}
+        if lock_fd is not None:
+            env['AEGIS_CHROMIUM_SITE_LOCK_FD'] = str(lock_fd)
+            env['AEGIS_CHROMIUM_SITE_LOCK_MODE'] = 'exclusive'
+        subprocess.run(['bash', str(ROOT / 'apps/browser/scripts/build-android.sh'), '--app-bundle', plan['profile']],
+                       cwd=ROOT, env=env, check=True, pass_fds=() if lock_fd is None else (lock_fd,))
+        require(source_identity() == identity, 'Android producer source changed during the build')
+        require_producer_output(out, producer['runId'], identity['sha'], '.aegis-build-owner')
+        files = producer_files(out, plan['profile'])
+        require_producer_file(files['unsigned.aab'])
+        archive.assert_aab(files['unsigned.aab'])
+        if 'symbols.zip' in files:
+            zip_symbols(out, files['symbols.zip'])
+            require_producer_file(files['symbols.zip'])
+        digests = {name: archive.sha256(path) for name, path in files.items()}
+        if spool is not None:
+            require_current_spool()
+
+            def open_in_slot(name, flags):
+                return os.open(name, flags | os.O_NOFOLLOW, 0o640, dir_fd=slot_fd)
+
+            for name, path in files.items():
+                with path.open('rb') as source, open(name, 'xb', opener=open_in_slot) as output:
+                    shutil.copyfileobj(source, output)
+                    os.fchmod(output.fileno(), 0o640)
+            with open('.aegis-producer', 'x', encoding='ascii', opener=open_in_slot) as marker:
+                marker.write(f"{producer['runId']}\n{identity['sha']}\n")
+                os.fchmod(marker.fileno(), 0o640)
+            require_current_spool()
+        handoff = {**producer, 'trees': chromium_trees(chromium), 'sha256': digests}
+        if outputs is not None:
+            with outputs.open('a') as stream:
+                stream.write('handoff=' + json.dumps(handoff, separators=(',', ':')) + '\n')
+        # Actions admits signing only after this job succeeds. Commit last, in one
+        # directory operation. Earlier interruptions leave inspectable build output.
+        if spool is not None:
+            require_current_spool()
+        if not operator_vm:
+            publish_reservation(chromium, out, producer['runId'], identity['sha'], spool, spool_identity,
+                                handoff_fd=root_fd)
+        return handoff
 
 
 def require_signer_job(job):

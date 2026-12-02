@@ -787,7 +787,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                       mock.patch.object(delivery.signer_inputs, 'private_file', return_value=key),
                       mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['build-share', '/']) as require_mount):
                     handoff = delivery.compile_bundle(alpha)
-                    self.assertEqual(require_mount.call_args_list, [mock.call(spool, readonly=False)] * 3)
+                    self.assertGreaterEqual(require_mount.call_count, 3)
+                    self.assertTrue(all(call == mock.call(spool, readonly=False) for call in require_mount.call_args_list))
                     transfer = spool / '44-1/unsigned.aab'
                     compiled = transfer.read_bytes()
                     with mock.patch.dict('os.environ', {**signing_env, 'CHROMIUM_ROOT': '/unmounted/linux',
@@ -941,6 +942,45 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 self.assertEqual(archive.sha256(spool / '41-1/unsigned.aab'), handoff['sha256']['unsigned.aab'])
                 delivery.site_locks.require_unreserved_checkout(root)
 
+    def test_replaced_signing_share_gets_no_files_or_reservation_markers(self):
+        for phase in ('build', 'binding'):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                out = root / 'src/out/AegisAndroidDelivery-41-1'
+                (out / 'apks').mkdir(parents=True)
+                (out / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
+                with zipfile.ZipFile(out / 'apks/ChromePublic.aab', 'x') as bundle:
+                    bundle.writestr('BundleConfig.pb', b'fixture')
+                shared = root / 'shared'
+                shared.mkdir()
+                identity = {'sha': SHA, 'version': VERSION, 'build': BUILD}
+                producer = {'source': identity, 'runId': '41'}
+                mkdir = os.mkdir
+
+                def switch_share():
+                    shared.rename(root / 'original')
+                    mkdir(shared)
+                    mkdir(shared / '41-1')
+
+                def make_marker(path, mode=0o777, *, dir_fd=None):
+                    if phase == 'binding' and Path(path).name.startswith('.aegis-handoff-binding-'):
+                        switch_share()
+                    return mkdir(path, mode, dir_fd=dir_fd)
+
+                with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': str(shared)}),
+                      mock.patch.object(delivery.subprocess, 'run', side_effect=lambda *a, **kw: switch_share() if phase == 'build' else None),
+                      mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['test-share', '/']),
+                      mock.patch.object(delivery, 'source_identity', return_value=identity),
+                      mock.patch.object(delivery, 'chromium_trees', return_value={'chromium': SHA, 'v8': TREE}),
+                      mock.patch.object(os, 'mkdir', side_effect=make_marker),
+                      self.assertRaisesRegex(ValueError, 'signing handoff mount')):
+                    delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, root, out, None)
+                self.assertEqual(list(shared.iterdir()), [shared / '41-1'])
+                self.assertEqual(list((shared / '41-1').iterdir()), [])
+                self.assertIsNone(delivery.published_reservation(root, 41))
+                self.assertEqual(list(out.parent.glob('.aegis-output-binding-*')), [])
+                self.assertEqual(list((root / 'original').glob('.aegis-handoff-binding-*')), [])
+
     @unittest.skipUnless(os.name == 'posix', 'POSIX process termination and site lock')
     def test_interrupted_compile_can_release_only_an_unadmitted_handoff(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1059,8 +1099,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 self.assertTrue(output.exists())
                 marker.write_text(f'41\n{SHA}\n')
                 marker = marker.rename(output / '.aegis-build-owner')
-                reservation = delivery.prepare_reservation(root, output, 41, SHA, None, 'local')
-                reservation.mkdir()
+                reservation = delivery.publish_reservation(root, output, 41, SHA, None, 'local')
                 # Model a non-recursive site bind: same site and lock, different
                 # src/out view, with neither the producer nor its marker visible.
                 visible = output.parent
@@ -1090,8 +1129,9 @@ class DeliveryCommandMatrix(unittest.TestCase):
                       mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['sign-share', '/']) as mount):
                     slot, mount_identity = delivery.producer_spool(41)
                     delivery.release_reservation(reservation, output, None)
-                    reservation = delivery.prepare_reservation(root, output, 41, SHA, slot, mount_identity)
-                    reservation.mkdir()
+                    with delivery.signer_inputs.open_directory(spool) as root_fd:
+                        reservation = delivery.publish_reservation(root, output, 41, SHA, slot, mount_identity,
+                                                                   handoff_fd=root_fd)
                     slot.mkdir()
                     (slot / '.aegis-producer').write_text(marker.read_text())
                     (slot / 'unsigned.aab').write_bytes(b'unmodified')

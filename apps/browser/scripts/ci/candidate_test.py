@@ -199,6 +199,37 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                             ci.build('android', evidence)
                         apply.assert_not_called()
 
+    def test_running_command_monitors_output_and_log_devices_once_each(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            log = base / 'build.log'
+            device = base.stat().st_dev
+            for separate in (False, True):
+                with self.subTest(separate=separate):
+                    disk = SimpleNamespace(stat=lambda: SimpleNamespace(st_dev=device + int(separate)))
+                    visited = []
+
+                    def free(path):
+                        visited.append(path)
+                        return SimpleNamespace(free=0 if path == log else 2 * 1024**3)
+
+                    with (patch.object(ci.shutil, 'disk_usage', side_effect=free),
+                          patch.object(ci.subprocess, 'Popen') as spawn,
+                          patch.object(ci.time, 'sleep'),
+                          patch.object(ci.os, 'killpg', create=True),
+                          patch.object(ci.subprocess, 'run'),
+                          patch.object(ci, 'windows_system_executable', return_value='taskkill.exe')):
+                        child = spawn.return_value
+                        child.poll.side_effect = [None, 0]
+                        child.returncode = 0
+                        if separate:
+                            with self.assertRaisesRegex(RuntimeError, '空间不足'):
+                                ci.run([sys.executable], base, log, disk, 1)
+                            child.wait.assert_called()
+                        else:
+                            ci.run([sys.executable], base, log, disk, 1)
+                        self.assertEqual(visited, [disk, log] if separate else [disk])
+
     def test_desktop_stages_monitor_the_volume_they_write(self):
         for name, upstream in (('mac', False), ('mac', True), ('windows', False)):
             with self.subTest(platform=name, upstream=upstream), tempfile.TemporaryDirectory() as directory:

@@ -1,4 +1,5 @@
 """Inputs shared between the Linux Android builder and the private CI signer."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import platform
@@ -26,12 +27,28 @@ def spool_directory(run_id):
     return root / f'{run_id}-1'
 
 
+@contextmanager
+def open_directory(path, *, dir_fd=None):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def open_new_spool(directory, root_fd):
+    os.mkdir(directory.name, 0o750, dir_fd=root_fd)
+    with open_directory(directory.name, dir_fd=root_fd) as slot_fd:
+        # Restore group traversal masked by umask without losing group inheritance.
+        os.fchmod(slot_fd, 0o750 | (os.fstat(slot_fd).st_mode & stat.S_ISGID))
+        yield slot_fd
+
+
 def create_spool(run_id):
     directory = spool_directory(run_id)
-    directory.mkdir(mode=0o750)
-    # Restore read/traverse access masked by umask while keeping group inheritance.
-    inherited = directory.stat().st_mode & stat.S_ISGID
-    directory.chmod(0o750 | inherited)
+    with open_directory(directory.parent) as root_fd, open_new_spool(directory, root_fd):
+        pass
     return directory
 
 

@@ -252,13 +252,12 @@ run_gclient_with_retries() {
 }
 
 capture_probe_output() {
-  local result status=0
-  result="$("$@")" || status=$?
+  local status=0
+  probe_result="$("$@")" || status=$?
   if (( status != 0 )); then
-    if [[ -n "$result" ]]; then printf '%s\n' "$result" >&2; fi
+    if [[ -n "$probe_result" ]]; then printf '%s\n' "$probe_result" >&2; fi
     return "$status"
   fi
-  printf '%s\n' "$result"
 }
 
 prepare_vpython_network() {
@@ -275,11 +274,11 @@ probe_gclient_architecture() (
   write_gclient_host_probe "$probe" || return
   cd "$probe" || return
   # Evaluate Chromium's host_cpu with the same gclient launcher used for sync.
-  GCLIENT_FILE=.gclient capture_probe_output gclient getdep --var=aegis_sync_host
+  GCLIENT_FILE=.gclient gclient getdep --var=aegis_sync_host
 )
 
 probe_site_config() {
-  GCLIENT_FILE="$1" capture_probe_output gclient getconfig
+  GCLIENT_FILE="$1" gclient getconfig
 }
 
 read_sync_profile() {
@@ -308,7 +307,8 @@ for stmt in tree.body:
             continue
         sys.exit("Automatic Chromium pin selection requires a data-only gclient configuration")
 PYTHON
-  run_gclient_with_retries 'gclient config probe' probe_site_config "$1" | python3 -ISB -c '
+  run_gclient_with_retries 'gclient config probe' capture_probe_output probe_site_config "$1" || return 1
+  sync_profile="$(python3 -ISB -c '
 import json, re, sys
 config = json.load(sys.stdin)
 target_os = config.get("target_os", [])
@@ -364,7 +364,7 @@ for solution in solutions:
             break
         profile = "android-sibling"
 print(profile)
-' "${2:-}"
+' "${2:-}" <<< "$probe_result")"
 }
 
 sync_checkout() {
@@ -394,10 +394,13 @@ run_fetch() {
   config_state="$(site_state)"
 
   # CIPD is independent of vpython and can select the wheel architecture first.
-  local tool_arch="" expected_arch gperf_package profile=desktop
+  # Keep the retry loop in this shell. Wheel setup may replace the proxy and
+  # export a new endpoint for every later probe and the mutating sync.
+  local tool_arch="" expected_arch gperf_package profile=desktop probe_result sync_profile
   if [[ "$host_os" == Linux ]]; then
-    gperf_package="$(run_gclient_with_retries 'CIPD platform probe' capture_probe_output \
-      cipd expand-package-name 'infra/3pp/tools/gperf/${platform}')"
+    run_gclient_with_retries 'CIPD platform probe' capture_probe_output \
+      cipd expand-package-name 'infra/3pp/tools/gperf/${platform}'
+    gperf_package="$probe_result"
     case "$host_arch:$gperf_package" in
       *:infra/3pp/tools/gperf/linux-amd64)
         expected_arch=x64
@@ -419,7 +422,8 @@ run_fetch() {
   run_gclient_with_retries 'vpython wheel setup' prepare_vpython_network >&2
   vpython_ready=1
   if [[ "$host_os" == Linux ]]; then
-    tool_arch="$(run_gclient_with_retries 'gclient host probe' probe_gclient_architecture)"
+    run_gclient_with_retries 'gclient host probe' capture_probe_output probe_gclient_architecture
+    tool_arch="$probe_result"
     if [[ "$tool_arch" != x64 && "$tool_arch" != arm64 ]]; then
       echo "Chromium sync requires a 64-bit x64 or ARM64 gclient runtime: $tool_arch" >&2
       return 1
@@ -444,13 +448,15 @@ run_fetch() {
     write_gclient_config
     config_state="$(site_state)"
   fi
-  profile="$(read_sync_profile "$config_name" "$CHROMIUM_SRC_URL")"
+  read_sync_profile "$config_name" "$CHROMIUM_SRC_URL"
+  profile="$sync_profile"
   require_current_site
   if [[ "$host_os" == Linux ]]; then
     if [[ "$tool_arch" == arm64 ]]; then
       local site_profile="$profile"
       if [[ "$config_name" != .gclient && -f .gclient ]]; then
-        site_profile="$(read_sync_profile .gclient)"
+        read_sync_profile .gclient
+        site_profile="$sync_profile"
       fi
       if [[ "$profile" != desktop || "$site_profile" != desktop ]]; then
         echo "Android sync requires Linux x64 gclient and CIPD; select the x64 launchers before syncing." >&2

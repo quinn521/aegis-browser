@@ -223,6 +223,9 @@ def windows_system_executable(name):
 def run(command, cwd, log, disk_path, minimum, *, allow_path_lookup=True, site_fd=None):
     argv = command_argv(command, allow_path_lookup=allow_path_lookup)
     with log.open('w', encoding='utf-8') as stream:
+        volumes = [disk_path]
+        if disk_path.stat().st_dev != os.fstat(stream.fileno()).st_dev:
+            volumes.append(log)
         options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
         if site_fd is not None:
             options.update(pass_fds=(site_fd,), env={**os.environ, 'AEGIS_CHROMIUM_SITE_LOCK_FD': str(site_fd),
@@ -230,7 +233,7 @@ def run(command, cwd, log, disk_path, minimum, *, allow_path_lookup=True, site_f
         process = subprocess.Popen(argv, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, shell=False, **options)
         started = time.monotonic()
         while process.poll() is None:
-            if shutil.disk_usage(disk_path).free < minimum * 1024**3 or time.monotonic() - started > 23 * 3600:
+            if any(shutil.disk_usage(path).free < minimum * 1024**3 for path in volumes) or time.monotonic() - started > 23 * 3600:
                 if os.name == 'nt':
                     subprocess.run([windows_system_executable('taskkill.exe'), '/PID',
                                     str(process.pid), '/T', '/F'], check=False)

@@ -46,6 +46,7 @@ print(site)' "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT")" || return
 # Configure the src solution without evaluating Python from a runner checkout.
   python3 -ISB - "$CHROMIUM_ROOT" "${1:-}" <<'PY' || return 1
 import ast
+import errno
 import io
 import os
 import secrets
@@ -57,6 +58,16 @@ import tokenize
 site = Path(sys.argv[1])
 config = Path(".gclient")
 verified = sys.argv[2] == "--verified-sync"
+acl_name = "system.posix_acl_access"
+
+def read_access_acl(fd):
+    try:
+        return os.getxattr(fd, acl_name)
+    except OSError as error:
+        if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+            raise
+        return None
+
 with os.fdopen(os.open(config, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
     initial = os.fstat(stream.fileno())
     if not stat.S_ISREG(initial.st_mode):
@@ -66,6 +77,8 @@ with os.fdopen(os.open(config, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb
             if info.st_uid != os.geteuid() or info.st_mode & 0o022:
                 sys.exit(f"Verified sync requires exclusive write access for the sync account: {path}")
     original = stream.read()
+    if sys.platform.startswith("linux"):
+        original_acl = read_access_acl(stream.fileno())
 
 def require_current_config():
     current = config.lstat()
@@ -271,6 +284,14 @@ if updated != original:
             if (owner.st_uid, owner.st_gid) != (initial.st_uid, initial.st_gid):
                 os.fchown(stream.fileno(), initial.st_uid, initial.st_gid)
             os.fchmod(stream.fileno(), stat.S_IMODE(initial.st_mode))
+            # A new file may inherit the parent directory's default ACL.
+            if sys.platform.startswith("linux") and read_access_acl(fd) != original_acl:
+                if original_acl is None:
+                    os.removexattr(fd, acl_name)
+                else:
+                    os.setxattr(fd, acl_name, original_acl)
+                if read_access_acl(fd) != original_acl or stat.S_IMODE(os.fstat(fd).st_mode) != stat.S_IMODE(initial.st_mode):
+                    sys.exit("Cannot preserve the existing .gclient access ACL")
             require_current_config()
             staging.replace(config)
         finally:

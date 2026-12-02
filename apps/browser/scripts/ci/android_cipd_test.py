@@ -238,6 +238,42 @@ class AndroidCipdTests(unittest.TestCase):
             self.verify(site_root=self.site)
         self.assertEqual(list(self.job.iterdir()), [])
 
+    def test_tool_receipt_checks_head_and_deps_in_both_source_views(self):
+        registered = self.source
+        deps = self.deps.read_bytes()
+        package_directory = cipd.package_directory
+        verify_archive = cipd.verify_archive
+        with tempfile.TemporaryDirectory() as temp:
+            self.source = shutil.copytree(registered, Path(temp).resolve() / 'source-view')
+            for change in ('head', 'deps'):
+                for when in ('before', 'during'):
+                    with self.subTest(change=change, when=when):
+                        def change_registered():
+                            if change == 'head':
+                                subprocess.run(['git', '-C', registered, '-c', 'user.name=Fixture',
+                                                '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty',
+                                                '--no-gpg-sign', '-qm', 'registered revision'], check=True)
+                            else:
+                                self.deps.write_bytes(deps + b'\n# registered view\n')
+
+                        def copy_archive(*args):
+                            if when == 'during':
+                                change_registered()
+                            return verify_archive(*args)
+
+                        if when == 'before':
+                            change_registered()
+                        # Only the checkout root and package views are shared.
+                        with (patch.object(cipd, 'registered_source_identity', return_value=registered.stat()),
+                              patch.object(cipd, 'package_directory',
+                                           side_effect=lambda src, subdir: package_directory(registered, subdir)),
+                              patch.object(cipd, 'verify_archive', side_effect=copy_archive),
+                              self.assertRaisesRegex(ValueError, 'Registered Chromium HEAD|Chromium DEPS differs')):
+                            self.verify(site_root=self.site)
+                        self.assertEqual(list(self.job.iterdir()), [])
+                        self.deps.write_bytes(deps)
+                        subprocess.run(['git', '-C', registered, 'checkout', '-q', '--detach', self.commit_id], check=True)
+
     @unittest.skipUnless(os.name == 'posix', 'POSIX site lock')
     def test_replaced_lock_refuses_publication_and_discards_staging(self):
         verify_installation = cipd.verify_installation
@@ -738,6 +774,9 @@ printf 'infra/3pp/tools/gperf/%s\\n' "${TEST_SYNC_CIPD_PLATFORM:-linux-amd64}"
 """),
             ('sleep', 'if [ "$1" != 15 ]; then exec /bin/sleep "$@"; fi'),
             ('gclient', """test "${TEST_GCLIENT_SELECTED:-0}" = 1 || exit 4
+if [ -n "${TEST_PROXY_ENDPOINT:-}" ]; then
+  test "$VPYTHON_AR_URL" = "$(cat "$TEST_PROXY_ENDPOINT")" || exit 17
+fi
 if [ "$1" = getdep ]; then
   test "$2" = --var=aegis_sync_host && test "$GCLIENT_FILE" = .gclient || exit 5
   test "$PWD" != "$CHROMIUM_ROOT" || exit 6
@@ -774,6 +813,10 @@ os.rename(site + ".next", site)' "$TEST_REPLACE_SITE"
 fi
 test "$PWD" = "$CHROMIUM_ROOT" || exit 3
 if [ "$1" = getconfig ]; then
+  if [ -n "${TEST_CONFIG_ATTEMPTS:-}" ]; then
+    echo config >> "$TEST_CONFIG_ATTEMPTS"
+    test "$(wc -l < "$TEST_CONFIG_ATTEMPTS")" -gt 1 || exit 18
+  fi
   # Stand in for depot_tools' data parser for these literal assignments.
   exec python3 -ISB - "$GCLIENT_FILE" <<'CONFIG'
 import ast, json, os, sys
@@ -830,6 +873,9 @@ PYTHON"""),
         self.git('remote', 'add', 'origin', 'https://example.invalid/src')
         (scripts / 'fix-vpython-network.sh').write_text(
             'if [[ -n "${TEST_WHEEL_PREPARATIONS:-}" ]]; then echo prepared >> "$TEST_WHEEL_PREPARATIONS"; fi\n'
+            'if [[ -n "${TEST_PROXY_ENDPOINT:-}" ]]; then\n'
+            '  export VPYTHON_AR_URL="http://127.0.0.1:$((18000 + $(wc -l < "$TEST_WHEEL_PREPARATIONS")))/simple/"\n'
+            '  echo "$VPYTHON_AR_URL" > "$TEST_PROXY_ENDPOINT"\nfi\n'
             'if [[ ! -f "$CHROMIUM_ROOT/proxy.pid" ]]; then\n'
             '  cat < "$TEST_PROXY_LIFETIME" >/dev/null 2>&1 &\n'
             '  echo "$!" > "$CHROMIUM_ROOT/proxy.pid"\nfi\n')
@@ -1068,6 +1114,16 @@ PYTHON"""),
                         self.assertEqual(self.deps.read_bytes(), expected_deps)
                         self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'H DEPS')
 
+                endpoint = self.job / 'auto-port'
+                wheel_preparations = self.job / 'proxy-replacements'
+                refresh = {**env, 'TEST_PROBE_ATTEMPTS': str(self.job / 'retry-host-probe'),
+                           'TEST_CONFIG_ATTEMPTS': str(self.job / 'retry-config-probe'),
+                           'TEST_PROXY_ENDPOINT': str(endpoint), 'TEST_WHEEL_PREPARATIONS': str(wheel_preparations),
+                           'AEGIS_RESTART_PYPI_PROXY': '1', 'GCLIENT_MAX_ATTEMPTS': '2'}
+                completed = subprocess.run(command, env=refresh, capture_output=True, timeout=30)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(endpoint.read_text().strip(), 'http://127.0.0.1:18003/simple/')
+
                 # An abruptly stopped fetch parent must leave the lock owned
                 # by the active gclient, but the persistent proxy never owns it.
                 marker = self.job / 'sync-started'
@@ -1293,6 +1349,39 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
                                   check=check, capture_output=True, timeout=30)
 
         return self.site / '.gclient', enable
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux POSIX access ACLs')
+    def test_gclient_replacement_preserves_named_and_absent_access_acl(self):
+        import errno
+        import struct
+
+        config, enable = self.migration_fixture()
+        # Linux posix_acl_xattr_header and entries for owner, named user,
+        # owning group, mask and other. No external ACL command is required.
+        acl = struct.pack('<I', 2) + b''.join(
+            struct.pack('<HHI', tag, perm, uid) for tag, perm, uid in
+            [(1, 6, 0xffffffff), (2, 4, 65534), (4, 0, 0xffffffff), (16, 4, 0xffffffff), (32, 0, 0xffffffff)])
+        access = 'system.posix_acl_access'
+        for named in (True, False):
+            with self.subTest(named=named):
+                config.write_text("solutions = [{'name': 'src'}]\n")
+                if named:
+                    try:
+                        os.setxattr(config, access, acl)
+                    except OSError as error:
+                        if error.errno == errno.ENOTSUP:
+                            self.skipTest('temporary filesystem does not support POSIX ACLs')
+                        raise
+                else:
+                    os.removexattr(config, access)
+                    os.setxattr(self.site, 'system.posix_acl_default', acl)
+                mode = stat.S_IMODE(config.stat().st_mode)
+                enable()
+                self.assertEqual(stat.S_IMODE(config.stat().st_mode), mode)
+                if named:
+                    self.assertEqual(os.getxattr(config, access), acl)
+                else:
+                    self.assertNotIn(access, os.listxattr(config))
 
     @unittest.skipUnless(os.name == 'posix', 'producer subprocess lock inheritance')
     def test_producer_passes_exclusive_site_lock_to_shell(self):

@@ -587,6 +587,15 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
     source_head = checked_source_head(source, git, chromium_commit, pins['depsBlob'], required)
     if source_head != expected_head:
         raise ValueError('Chromium HEAD differs from the source verification result')
+    registered_source = site / 'src'
+
+    def check_registered_head():
+        # A non-recursive bind may hide mounts below the identical src inode.
+        if source != registered_source and checked_source_head(
+                registered_source, git, chromium_commit, pins['depsBlob']) != source_head:
+            raise ValueError('Registered Chromium HEAD differs from the selected source')
+
+    check_registered_head()
     if archives is not None:
         check_offline_resolutions(archives / 'resolved-versions.txt', pins, required)
     snapshots = {subdir: directory_snapshot(package_directory(source, subdir)) for subdir in required}
@@ -641,6 +650,7 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
     encoded = json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()
     if checked_source_head(source, git, chromium_commit, pins['depsBlob']) != source_head:
         raise ValueError('Chromium HEAD changed during verification')
+    check_registered_head()
     return {'receiptKind': 'tool-inventory', 'chromiumCommit': chromium_commit, 'sourceHead': source_head,
             'profile': profile, 'packages': receipt, 'verifiedCipdSha256': hashlib.sha256(encoded).hexdigest()}
 
