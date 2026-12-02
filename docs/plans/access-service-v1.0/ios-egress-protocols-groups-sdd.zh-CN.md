@@ -2,6 +2,18 @@
 
 基线为 fork `develop@079000d4`。Xray 依据锁定的 v26.11.9（commit `676eaf66`），源码在本机模块缓存中核对。本页描述 iOS 出口协议扩展与多节点策略组的设计和切片。冻结规范（修订 5）、[应用级回环入站合同](app-inbound-contract.zh-CN.md)、[iOS 入站 SDD](ios-app-inbound-sdd.zh-CN.md) 与 [3X-UI 网页与用量合同](../access-3xui-web-entry-sdd.zh-CN.md) 继续有效。主浏览器的出口准入以冻结规范为准，第 8 节列出需要修订的条目。
 
+## 全 REALITY 网页线路
+
+1. **模式 2 · 全 REALITY**。普通模式下启用 Access 的网页经当前账号的 VLESS + REALITY 节点访问。网页可协商 HTTP/3。节点外层链路使用 TCP，通过 Xray 转发发往 MASQUE 网关的 UDP 数据报。
+2. **后续 PR · 模式 3**。全 AWG。
+3. **TODO · 模式 1**。网页 TCP 走 REALITY，原生 UDP（包括 HTTP/3）走 AWG。待两条线路分别验收后，再验证同一站点双出口、节点换代和计量归属。
+
+登录后，自有服务按账号、登录会话和订阅周期下发当前节点，包括节点 ID、修订号、VLESS 客户端配置、中继域名、网关地址和访问令牌。客户端配置只在内存使用。换节点、撤回、过期、退出账号或进入后台时，App 撤销旧线路，待相关网页退役后释放本机端口。
+
+本机回环端口转发加密的 QUIC 数据报。节点上的 MASQUE 网关经系统信任验证后终止 TLS。REALITY 和中继 TLS 服务端私钥均由节点保管。运营方需要下发能经该节点到达的网关 IP 和端口，以及只解析到 IPv4 127.0.0.1 的中继域名。网关支持 HTTP CONNECT、CONNECT-UDP 和 QUIC DATAGRAM，并验证线路令牌。设备用系统信任验证中继域名。
+
+在已有签名设置 `AEGIS_ACCOUNT_SERVICE_ORIGIN` 的构建上，通过 `AEGIS_ACCESS_REALITY_WEB_ROUTES=YES` 启用该线路。受控测试需校验账号刷新和旧连接退役。正式登录、真实节点证书及干净真机联调是上线验收项。
+
 ## 1. 现状
 
 | 位置 | 行为 |

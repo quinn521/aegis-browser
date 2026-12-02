@@ -130,6 +130,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         channel: AccessReleaseChannel = .release,
         alphaWebsiteAcceleration: Bool = false,
         privateBetaWebsiteAcceleration: Bool = false,
+        accountWebsiteRoutes: Bool = false,
         probeRunner: AccessSiteProbeRunner = AccessSiteProbeRunner(),
         defaultLocationPrivacy: Bool = false,
         locationPreferences: UserDefaults? = nil,
@@ -145,7 +146,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         self.publisher = publisher ?? AccessFailClosedProxyEntryPublisher()
         self.clock = clock ?? AccessContinuousPreparationClock()
         self.releaseChannel = channel == .unknown ? .release : channel
-        self.supportsWebsiteAcceleration = channel == .dev || (channel == .alpha && alphaWebsiteAcceleration)
+        self.supportsWebsiteAcceleration = accountWebsiteRoutes || channel == .dev || (channel == .alpha && alphaWebsiteAcceleration)
             || (channel == .beta && privateBetaWebsiteAcceleration)
         self.probeRunner = probeRunner
         self.defaultLocationPrivacy = defaultLocationPrivacy
@@ -1607,7 +1608,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
 
     private func readyWebsiteEndpoint(for key: AccessHostStoreKey) -> AccessManagedProxyEndpoint? {
         guard let endpoint = endpoint(for: key), endpoint.state == .ready,
-              publisher.currentEndpoint == endpoint else { return nil }
+              publisher.currentEndpoint(for: key) == endpoint else { return nil }
         return endpoint
     }
 
@@ -2623,7 +2624,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 defer { publisher.cancel(operationID: operationID) }
                 do {
                     let result = try await publisher.prepare(
-                        AccessProxyEntryPrepareRequest(operationID: operationID, deadline: deadline)
+                        AccessProxyEntryPrepareRequest(operationID: operationID, deadline: deadline, isPrivate: key.isPrivate)
                     )
                     self?.finishPrepare(operationID, result: result)
                 } catch {

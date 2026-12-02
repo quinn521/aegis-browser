@@ -67,6 +67,8 @@ final class AccessAccountSession: ObservableObject {
         return true
     }
     var supportsAccountAuthorization: Bool { client != nil }
+    let webRoutes = AccessWholeRouteSelection()
+    private(set) var supportsWebRoutes = false
     private let client: AccessAccountClient?
     private let keychain: AccessAccountKeychain
     private let uptime: () -> TimeInterval
@@ -102,6 +104,7 @@ final class AccessAccountSession: ObservableObject {
             let candidate = try? AccessAccountClient(origin: controlledOrigin, allowSimulatorLoopback: true)
             let client = candidate?.endpoint.host == "127.0.0.1" ? candidate : nil
             let session = AccessAccountSession(client: client, keychain: keychain)
+            session.supportsWebRoutes = client != nil
             // Only a trusted local simulator launcher can supply these inputs.
             if environment["AEGIS_ACCOUNT_SIM_ACTION"] == "clear" { session.signOut() }
             if environment["AEGIS_ACCOUNT_SIM_ACTION"] == "bind" {
@@ -113,10 +116,14 @@ final class AccessAccountSession: ObservableObject {
             return session
         }
 #endif
-        return AccessAccountSession(client: try? AccessAccountClient(origin: origin), keychain: keychain)
+        let session = AccessAccountSession(client: try? AccessAccountClient(origin: origin), keychain: keychain)
+        session.supportsWebRoutes = session.client != nil
+            && bundle.object(forInfoDictionaryKey: "AegisAccessRealityWebRoutes") as? String == "YES"
+        return session
     }
 
     func suspend() {
+        webRoutes.bind(nil)
         usageRefresh.identityDidChange()
         for grant in grants.values { grant.invalidate(client: client) }
         grants = grants.filter { $0.value.mode != .private }
@@ -171,6 +178,7 @@ final class AccessAccountSession: ObservableObject {
             if currentCredential != credential {
                 suspend()
                 currentCredential = credential
+                webRoutes.bind(credential.accountID)
             }
             // A slow request survives repeated foreground/UI refresh triggers.
             if let task { return task }
@@ -192,6 +200,17 @@ final class AccessAccountSession: ObservableObject {
                     guard self.generation == generation else { return }
                     guard revalidateIdentity(credential) else { return }
                     try result.validate(for: credential.accountID)
+                    if supportsWebRoutes {
+                        var catalogue: AccessWholeRouteCatalogue?
+                        if result.status == .active && result.freshness != .unavailable {
+                            do {
+                                catalogue = try await client.webRoutes(credential, period: result.periodId)
+                            } catch AccountQueryError.unauthorized { throw AccountQueryError.unauthorized }
+                            catch { catalogue = nil }
+                        }
+                        guard self.generation == generation, revalidateIdentity(credential) else { return }
+                        webRoutes.receive(catalogue)
+                    }
                     lastSnapshot = result
                     let receivedUptime = uptime()
                     snapshotReceivedUptime = receivedUptime
@@ -205,6 +224,7 @@ final class AccessAccountSession: ObservableObject {
                     guard revalidateIdentity(credential) else { return }
                     if case AccountQueryError.unauthorized = error { signOut() }
                     else {
+                        webRoutes.receive(nil)
                         state = .unavailable
                         usageRefresh.didComplete(succeeded: false)
                     }

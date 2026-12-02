@@ -536,3 +536,12 @@ python3 -m services.access_account.tests.wire.cutoff \
   --client /path/to/xray-stock --server /path/to/xray-quota \
   --receipt /path/to/new-cutoff-receipt.jsonl
 ```
+
+
+## Logged-in browser routes
+
+An authenticated iOS session reads `GET /v1/me/web-routes` on the same HTTPS service origin as its entitlement. The bearer identifies the account. Apply `web_routes.sql` to the private account database. The provisioning service writes one current REALITY row for each login session and active plan period. Bind the row to the session token hash. Update the entire row and increment its revision in one transaction when replacing a node or rotating a credential. Delete the row to withdraw access to that route.
+
+The response includes `accountId`, `periodId`, `issuedAt` and `expiresAt` (Unix milliseconds) and `nodes`. Each node carries `version` (1), `id`, `revision`, `mode` (`reality`), `node` (a VLESS/REALITY/Vision client URI), `relayHost`, `gateway` (IP and port) and `bearerToken`. The service bounds the response lifetime by one minute, the account session and the plan. Provision a distinct relay credential for each account and node. Rotate or revoke it on the gateway as well as in the catalogue. TLS and peer server private keys stay with the node.
+
+The WebKit-facing DNS alias resolves exclusively to IPv4 127.0.0.1. The MASQUE gateway reached inside the selected node presents a publicly trusted TLS certificate for that alias and validates its proxy bearer. Restrict gateway access to the selected node. Provide both HTTP CONNECT and RFC 9298 CONNECT-UDP with QUIC datagrams. Verify alias resolution on the target network and HTTP/3 negotiation at the website. The test CA for controlled simulator fixtures is not a deployment credential.

@@ -162,6 +162,14 @@ struct AccessAccountClient: Sendable {
         return result
     }
 
+    func webRoutes(_ credential: AccessAccountCredential, period: String?) async throws -> AccessWholeRouteCatalogue {
+        let start = ContinuousClock.now
+        let url = endpoint.deletingLastPathComponent().appendingPathComponent("web-routes")
+        let data = try await request(credential, url: url, method: "GET", accepted: [200])
+        return try JSONDecoder().decode(AccessWholeRouteCatalogue.self, from: data)
+            .validated(account: credential.accountID, period: period, requestStart: start)
+    }
+
     private func request(_ credential: AccessAccountCredential, url: URL, method: String,
                          body: Data? = nil, accepted: Set<Int>) async throws -> Data {
         guard credential.endpoint == endpoint.absoluteString, credential.valid else { throw AccountQueryError.invalid }

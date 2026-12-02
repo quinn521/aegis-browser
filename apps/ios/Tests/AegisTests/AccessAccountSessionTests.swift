@@ -1,9 +1,46 @@
+import AccessKit
 import XCTest
 @testable import BrowserKit
 @testable import Aegis
 
 @MainActor
 final class AccessAccountSessionTests: XCTestCase {
+    func testWebRouteRotationAndAccountIsolation() throws {
+        let routes = AccessWholeRouteSelection()
+        routes.bind("first")
+        func catalogue(account: String, gateway: String, peerKey: String) throws -> AccessWholeRouteCatalogue {
+            let key = peerKey.replacingOccurrences(of: "=", with: "")
+            let node = "vless://ca254b1c-ccc6-4a40-a931-16a08d7402a9@node.example:443"
+                + "?security=reality&type=tcp&flow=xtls-rprx-vision&sni=example.com&pbk=\(key)&sid=0123456789abcdef&fp=chrome"
+            let data = try JSONSerialization.data(withJSONObject: [
+                "accountId": account, "periodId": "period", "issuedAt": 10_000, "expiresAt": 70_000,
+                "nodes": [["id": "node", "revision": 1, "version": 1, "mode": "reality", "node": node,
+                           "relayHost": "browser-relay.example", "gateway": gateway, "bearerToken": String(repeating: "t", count: 32)]]
+            ])
+            return try JSONDecoder().decode(AccessWholeRouteCatalogue.self, from: data)
+                .validated(account: account, period: "period")
+        }
+        let original = try catalogue(account: "first", gateway: "10.79.0.1:443",
+                                     peerKey: Data(repeating: 1, count: 32).base64EncodedString())
+        routes.receive(original)
+        let originalRevision = routes.revision
+        routes.receive(original)
+        XCTAssertEqual(originalRevision, routes.revision)
+        let rotated = try catalogue(account: "first", gateway: "10.79.0.2:443",
+                                    peerKey: Data(repeating: 2, count: 32).base64EncodedString())
+        routes.receive(rotated)
+        XCTAssertNotEqual(originalRevision, routes.revision)
+        XCTAssertEqual(routes.current?.gateway, "10.79.0.2:443")
+        routes.bind("second")
+        routes.receive(original)
+        XCTAssertNil(routes.current)
+        routes.bind("first")
+        XCTAssertNil(routes.current)
+        routes.receive(rotated)
+        routes.receive(nil)
+        XCTAssertNil(routes.current)
+    }
+
     private func isolatedStore() -> AccessAccountKeychain {
         let keychain = AccessAccountKeychain(service: "test.access.account." + UUID().uuidString)
         addTeardownBlock { try keychain.save(nil) }
@@ -158,7 +195,11 @@ final class AccessAccountSessionTests: XCTestCase {
         guard case let .ready(b) = session.state else { return XCTFail("B did not resolve") }
         XCTAssertEqual(b.status, .exhausted)
         XCTAssertEqual(b.remainingBytes, "0")
+        await session.bind(accountID: "C", token: try XCTUnwrap(env["AEGIS_S1_FIXTURE_C"]))?.value
+        XCTAssertEqual(session.webRoutes.current?.id, "session-C")
+        XCTAssertEqual(session.webRoutes.current?.mode, .reality)
         await session.bind(accountID: "B", token: "unknown")?.value
+        XCTAssertNil(session.webRoutes.current)
         XCTAssertEqual(session.state, .signedOut)
 
         let redirection = try XCTUnwrap(env["AEGIS_S1_FIXTURE_REDIRECT"])

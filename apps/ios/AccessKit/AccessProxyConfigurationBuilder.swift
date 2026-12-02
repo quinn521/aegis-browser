@@ -34,7 +34,7 @@ public enum AccessProxyConfigurationBuilder {
         for fixture: AccessProxyRegistrationFixture
     ) throws -> AccessProxyEndpointPlan? {
         guard fixture.isActive else { return nil }
-        guard fixture.transport != .socks5 else {
+        guard fixture.transport == .http || fixture.transport == .https else {
             throw AccessProxyConfigurationError.socks5ProxyConfigurationNotAdmitted
         }
         return AccessProxyEndpointPlan(
