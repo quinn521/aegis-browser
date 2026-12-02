@@ -389,7 +389,7 @@ test('paths select platforms and commit types select stage depth', () => {
       assert.deepEqual(route(sharedSetup), {...androidRoute, macos: true, linux: true}, path);
     }
     const pypiProxy = pr(() => save('apps/browser/scripts/local-pypi-proxy.py', 'updated'), 'fix: repair wheel selection');
-    assert.deepEqual(route(pypiProxy), androidRoute);
+    assert.deepEqual(route(pypiProxy), {...androidRoute, macos: true});
     const sharedSetupWithIos = pr(() => {
       save(commonScript, 'updated');
       save(iosPrepareWorker, 'updated');

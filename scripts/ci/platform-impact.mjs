@@ -278,6 +278,7 @@ const selectsMacos = path => path.startsWith('.github/workflows/macos-')
   || desktopPins.has(path)
   || candidateInputs.has(path)
   || path === browserCommonScript
+  || path === 'apps/browser/scripts/local-pypi-proxy.py'
   || (browserShellInput(path) && !path.toLowerCase().includes('android'))
   || nodeWorkspaceInputs.has(path)
   || /^scripts\/ci\/(?:run-|tests\/)?macos-/u.test(path)

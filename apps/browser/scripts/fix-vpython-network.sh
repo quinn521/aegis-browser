@@ -392,7 +392,11 @@ ensure_proxy() {
   esac
 
   local pid_file="$WHEELHOUSE/.pypi-proxy-$PROXY_PORT.pid"
-  local pid command headers
+  local pid command headers expected_arguments
+  local -a proxy_arguments=(--wheelhouse "$WHEELHOUSE" --port "$PROXY_PORT")
+  if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" ]]; then
+    proxy_arguments+=(--wheel-arch "$AEGIS_VPYTHON_WHEEL_ARCH")
+  fi
   if headers="$(curl -fsS --max-time 1 -D - -o /dev/null "$PROXY_URL" 2>/dev/null)"; then
     verify_wheelhouse_proxy "$headers" || return 1
     if [[ "${AEGIS_RESTART_PYPI_PROXY:-0}" != 1 ]]; then
@@ -405,7 +409,8 @@ ensure_proxy() {
       return 1
     fi
     command="$(ps -p "$pid" -o command= 2>/dev/null || true)"
-    if [[ "$command" != *"/local-pypi-proxy.py --wheelhouse $WHEELHOUSE --port $PROXY_PORT" ]]; then
+    printf -v expected_arguments ' %s' "${proxy_arguments[@]}"
+    if [[ "$command" != *"/local-pypi-proxy.py$expected_arguments" ]]; then
       echo "Proxy PID $pid does not match $PROXY_URL and $WHEELHOUSE." >&2
       return 1
     fi
@@ -421,15 +426,11 @@ ensure_proxy() {
     fi
   fi
 
-  local -a proxy_command=(python3 "$SCRIPT_DIR/local-pypi-proxy.py" --wheelhouse "$WHEELHOUSE" --port "$PROXY_PORT")
-  if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" ]]; then
-    proxy_command+=(--wheel-arch "$AEGIS_VPYTHON_WHEEL_ARCH")
-  fi
   echo "Starting aegis-pypi-proxy on $PROXY_URL"
   nohup env http_proxy="${http_proxy:-}" https_proxy="${https_proxy:-}" \
     HTTP_PROXY="${HTTP_PROXY:-}" HTTPS_PROXY="${HTTPS_PROXY:-}" \
     NO_PROXY="$NO_PROXY" \
-    "${proxy_command[@]}" \
+    python3 "$SCRIPT_DIR/local-pypi-proxy.py" "${proxy_arguments[@]}" \
     9<&- >>"$PYPI_PROXY_LOG" 2>&1 &
   local i=0
   while (( i < 30 )); do

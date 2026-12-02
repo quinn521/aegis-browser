@@ -94,6 +94,38 @@ fi
 )
 
 (
+  export AEGIS_RESTART_PYPI_PROXY=1 AEGIS_VPYTHON_WHEEL_ARCH=x86_64
+  printf '12345\n' > "$WHEELHOUSE/.pypi-proxy-$PROXY_PORT.pid"
+  identity="$(python3 -B -c 'import hashlib, os, sys; print(hashlib.sha256(os.fsencode(os.path.realpath(sys.argv[1]))).hexdigest())' "$WHEELHOUSE")"
+  stopped="$fixture_root/x64-proxy-stopped"
+  started="$fixture_root/x64-proxy-started"
+  PYPI_PROXY_LOG="$fixture_root/x64-proxy.log"
+  curl() {
+    [[ ! -e "$stopped" || -e "$started" ]] || return 1
+    printf 'X-Aegis-Wheelhouse: %s\nX-Aegis-Wheel-Arch: x86_64\n' "$identity"
+  }
+  ps() {
+    printf 'python3 %s/local-pypi-proxy.py --wheelhouse %s --port %s --wheel-arch x86_64\n' \
+      "$SCRIPT_DIR" "$WHEELHOUSE" "$PROXY_PORT"
+  }
+  kill() {
+    [[ "$*" == '-TERM 12345' ]] || fail 'Restart signaled an unexpected process'
+    touch "$stopped"
+  }
+  nohup() {
+    printf '%s\n' "$@" > "$fixture_root/x64-proxy-args"
+    touch "$started"
+  }
+  if ! ensure_proxy > "$fixture_root/x64-restart.log" 2>&1; then
+    cat "$fixture_root/x64-restart.log" >&2
+    fail 'Could not restart the matching x64 wheel proxy'
+  fi
+  [[ -e "$stopped" && -e "$started" ]] || fail 'The matching x64 wheel proxy did not restart'
+  grep -qx -- '--wheel-arch' "$fixture_root/x64-proxy-args" || fail 'Restart lost the wheel architecture argument'
+  grep -qx -- 'x86_64' "$fixture_root/x64-proxy-args" || fail 'Restart changed the wheel architecture'
+)
+
+(
   unset AEGIS_VPYTHON_WHEEL_ARCH
   proxy_started="$fixture_root/proxy-started"
   PYPI_PROXY_LOG="$fixture_root/native-proxy.log"
