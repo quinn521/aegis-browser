@@ -13,7 +13,7 @@ import zipfile
 
 
 def module(name, filename):
-    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename))
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).parent / filename)
     value = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(value)
     return value
@@ -28,6 +28,7 @@ verifier = module('verify_aab', 'verify-aab.py')
 release = module('android_github_release', 'android-github-release.py')
 
 ROOT = Path(__file__).resolve().parents[2]
+site_locks = module('android_cipd', ROOT / 'apps/browser/scripts/ci/android_cipd.py')
 REPOSITORY = archive.REPOSITORY
 PACKAGE_OPERATIONS = frozenset({'package', 'package-upload', 'draft'})
 
@@ -138,14 +139,15 @@ def retire_producer_output(plan):
             and origin.get('sourceSha') == source['sha'] == os.environ['GITHUB_SHA']
             and origin.get('sourceTree') == source['tree'],
             'Retain Android producer output until the sealed artifact is recorded')
-    _, output = producer_output(run_id)
+    chromium, output = producer_output(run_id)
     paths = [output]
     if os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'):
         paths.append(signer_inputs.spool_directory(run_id))
-    for path in paths:
-        if path.exists() or path.is_symlink():
-            require_producer_output(path, run_id, source['sha'])
-            shutil.rmtree(path)
+    with site_locks.chromium_site_lock(chromium, exclusive=True):
+        for path in paths:
+            if path.exists() or path.is_symlink():
+                require_producer_output(path, run_id, source['sha'])
+                shutil.rmtree(path)
 
 
 def producer_identity(plan, *, signer=False):
@@ -215,6 +217,12 @@ def compile_bundle(plan):
     identity = producer['source']
     package_admission(plan, identity)
     chromium, out = producer_output(producer['runId'])
+    with site_locks.chromium_site_lock(chromium, exclusive=True) as lock_fd:
+        return compile_locked_bundle(plan, producer, chromium, out, lock_fd)
+
+
+def compile_locked_bundle(plan, producer, chromium, out, lock_fd):
+    identity = producer['source']
     spool = None
     if os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'):
         root = signer_inputs.spool_directory(producer['runId']).parent
@@ -223,8 +231,10 @@ def compile_bundle(plan):
     # The unsigned AAB and symbols must come from this run's empty GN output.
     env = {**os.environ, 'CHROMIUM_ROOT': str(chromium), 'OUT_DIR': str(out),
            'AEGIS_ANDROID_VERSION_NAME': identity['version'], 'AEGIS_ANDROID_VERSION_CODE': identity['build']}
+    if lock_fd is not None:
+        env['AEGIS_CHROMIUM_SITE_LOCK_FD'] = str(lock_fd)
     subprocess.run(['bash', str(ROOT / 'apps/browser/scripts/build-android.sh'), '--app-bundle', plan['profile']],
-                   cwd=ROOT, env=env, check=True)
+                   cwd=ROOT, env=env, check=True, pass_fds=() if lock_fd is None else (lock_fd,))
     require(source_identity() == identity, 'Android producer source changed during the build')
     require_producer_output(out, producer['runId'], identity['sha'])
     files = producer_files(out, plan['profile'])

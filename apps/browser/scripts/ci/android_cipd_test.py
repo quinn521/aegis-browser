@@ -555,7 +555,8 @@ class AndroidCipdTests(unittest.TestCase):
         scripts = self.job / 'browser/scripts'
         scripts.mkdir(parents=True)
         source_scripts = Path(cipd.__file__).resolve().parents[1]
-        for script in ('fetch-chromium.sh', 'fetch-chromium-detached.sh', 'common.sh'):
+        for script in ('fetch-chromium.sh', 'fetch-chromium-detached.sh', 'common.sh',
+                       'rotate-android-checkout.sh', 'build-android.sh', 'package-android.sh'):
             shutil.copy(source_scripts / script, scripts / script)
         with self.deps.open('a') as stream:
             stream.write('\n# infra/3pp/tools/gperf/${{platform}}\n')
@@ -885,6 +886,10 @@ PYTHON"""),
                 # by the active gclient, but the persistent proxy never owns it.
                 marker = self.job / 'sync-started'
                 release = marker.with_suffix('.release')
+                successor = self.site / 'src.next'
+                subprocess.run(['git', 'init', '-q', str(successor)], check=True)
+                (successor / 'fixture-marker').write_text('prepared checkout')
+                before = self.source.stat(), successor.stat()
                 fetch = subprocess.Popen(['bash', str(scripts / 'fetch-chromium.sh')],
                                          env={**env, 'TEST_SYNC_WAIT': str(marker)},
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -893,6 +898,14 @@ PYTHON"""),
                     while not marker.exists() and fetch.poll() is None and time.monotonic() < deadline:
                         time.sleep(0.02)
                     self.assertTrue(marker.exists(), 'gclient did not start')
+                    for entry in ('rotate-android-checkout.sh', 'build-android.sh', 'package-android.sh'):
+                        denied = subprocess.run(['bash', str(scripts / entry)], capture_output=True, timeout=15,
+                                                env={**env, 'AEGIS_ANDROID_ALLOW_ARM64_HOST': '1'})
+                        self.assertNotEqual(denied.returncode, 0)
+                        self.assertIn(b'Another Chromium sync or CIPD verification', denied.stderr)
+                    self.assertTrue(os.path.samestat(before[0], self.source.stat()))
+                    self.assertTrue(os.path.samestat(before[1], successor.stat()))
+                    self.assertEqual((successor / 'fixture-marker').read_text(), 'prepared checkout')
                     fetch.kill()
                     fetch.wait(timeout=10)
                     with self.assertRaises(BlockingIOError):
@@ -911,6 +924,13 @@ PYTHON"""),
                         if time.monotonic() >= deadline:
                             self.fail('finished sync or its persistent proxy retained the site lock')
                         time.sleep(0.02)
+                fcntl.flock(handle, fcntl.LOCK_UN)
+                if sys.platform == 'linux':
+                    subprocess.run(['bash', str(scripts / 'rotate-android-checkout.sh')], check=True,
+                                   env=env, capture_output=True, timeout=15)
+                    self.assertTrue(os.path.samestat(before[0], successor.stat()))
+                    self.assertTrue(os.path.samestat(before[1], self.source.stat()))
+                    self.assertEqual((self.source / 'fixture-marker').read_text(), 'prepared checkout')
         finally:
             if proxy.exists():
                 os.kill(int(proxy.read_text()), signal.SIGTERM)
@@ -954,6 +974,22 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
             return subprocess.run(command, env={**env, **settings}, capture_output=True, timeout=30)
 
         git('fetch', '-q', env['CHROMIUM_SRC_URL'], desktop_commit)
+        desktop_config = site / '.gclient-other'
+        android_config = desktop_config.read_bytes()
+        desktop_config.write_text(f"solutions = {[{'name': 'src', 'url': env['CHROMIUM_SRC_URL']}]!r}\n")
+        for staged in (False, True):
+            with self.subTest(mac_staged=staged):
+                deps.write_bytes(clean + b'\n# desktop edit\n')
+                if staged:
+                    git('add', '--', 'DEPS')
+                    deps.write_bytes(clean)
+                result = fetch(TEST_SYNC_OS='Darwin', TEST_GCLIENT_SELECTED='1')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b'local changes in src', result.stderr)
+                self.assertEqual(git('rev-parse', 'HEAD'), android_commit)
+                self.assertEqual(git('show', ':DEPS'), (clean + (b'\n# desktop edit' if staged else b'')).decode().strip())
+                git('restore', '--staged', '--worktree', '--', 'DEPS')
+        desktop_config.write_bytes(android_config)
         git('checkout', '-q', '--detach', desktop_commit)
         for state in ('unstaged', 'staged', 'deleted'):
             with self.subTest(deps_state=state):
@@ -1049,6 +1085,18 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
                                   check=check, capture_output=True, timeout=30)
 
         return self.site / '.gclient', enable
+
+    @unittest.skipUnless(os.name == 'posix', 'producer subprocess lock inheritance')
+    def test_producer_passes_exclusive_site_lock_to_shell(self):
+        script = Path(cipd.__file__).resolve().parents[1] / 'common.sh'
+        with cipd.chromium_site_lock(self.site, exclusive=True) as fd:
+            args = ['bash', '-c', 'source "$1" && lock_chromium_cipd_site', 'fixture', str(script)]
+            env = {**os.environ, 'CHROMIUM_ROOT': str(self.site), 'AEGIS_CHROMIUM_SITE_LOCK_FD': str(fd)}
+            denied = subprocess.run(args, env=env, capture_output=True, timeout=10)
+            self.assertNotEqual(denied.returncode, 0)
+            subprocess.run(args, env=env, pass_fds=(fd,), check=True, capture_output=True, timeout=10)
+            with self.assertRaises(BlockingIOError), cipd.read_site(self.site):
+                self.fail('nested shell released the producer lock')
 
     @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
     def test_migration_stays_in_locked_site_if_checkout_rotates_after_read(self):

@@ -203,14 +203,17 @@ update_src_to_pin() {
   echo "Updating existing checkout to $COMMIT..."
   local current
   current="$(git -C "$src_path" rev-parse --verify HEAD 2>/dev/null || true)"
-  if [[ -n "$tool_arch" && -n "$current" && "$current" != "$COMMIT" ]]; then
-    if ! git -C "$src_path" diff --quiet HEAD -- . ':(exclude)DEPS'; then
+  if [[ -n "$current" && "$current" != "$COMMIT" ]]; then
+    local paths=(.)
+    if [[ -n "$tool_arch" ]]; then paths+=(':(exclude)DEPS'); fi
+    if ! git -C "$src_path" diff --quiet --cached -- "${paths[@]}" ||
+       ! git -C "$src_path" diff --quiet -- "${paths[@]}"; then
       echo "Refusing to switch Chromium revisions with local changes in src." >&2
       return 1
     fi
     # Check against the old HEAD while local changes are still observable.
     # Restore only the known gperf substitution before switching revisions.
-    prepare_linux_deps x64
+    if [[ -n "$tool_arch" ]]; then prepare_linux_deps x64; fi
   fi
   git -C "$src_path" remote set-url origin "$CHROMIUM_SRC_URL" || true
   if [[ "$current" == "$COMMIT" ]]; then

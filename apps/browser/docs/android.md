@@ -136,6 +136,16 @@ solution, pass its mount as `--source` and the original installation root as `--
 The verifier checks that the mount and that site's `src` resolve to the same filesystem
 directory and expose the same package trees while it holds the site's lock.
 
+**Rotate the shared runner checkout.** Keep the registered site directory and its
+lock inode in place. Prepare the replacement standalone Git checkout at
+`$CHROMIUM_ROOT/src.next`. Both runner maintenance and packaging use
+`bash apps/browser/scripts/rotate-android-checkout.sh` with `CHROMIUM_ROOT`
+exported. The command takes the same exclusive lock as sync and packaging and
+atomically exchanges `src` and `src.next`. The previous checkout remains at
+`src.next`. A busy lock or a filesystem without Linux atomic exchange support
+leaves both checkouts in place. All operators that replace the shared checkout
+must use this entry point.
+
 On Linux, sync checks the selected CIPD client and asks the same gclient launcher
 to evaluate its Chromium DEPS `host_cpu` before changing the checkout. A configuration
 that selects Android uses the committed `apps/browser/ci-pins/android.json` revision

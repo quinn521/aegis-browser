@@ -49,6 +49,8 @@ if [[ "$host_arch" != x86_64 ]]; then
   fi
 fi
 
+# Keep the registered src stable through GN, Ninja and output verification.
+lock_chromium_cipd_site
 free_gb="$(df -Pk "$CHROMIUM_ROOT" 2>/dev/null | awk 'NR==2 {print int($4/1024/1024)}')"
 if [[ -n "$free_gb" && "$free_gb" -lt "$need_gb" ]]; then
   echo "磁盘只剩 ${free_gb}GB，Android 构建需要约 ${need_gb}GB。先腾空间。"

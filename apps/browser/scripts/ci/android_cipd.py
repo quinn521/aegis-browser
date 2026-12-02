@@ -67,8 +67,12 @@ def directory_snapshot(directory):
     return entries
 
 
-@contextmanager
 def read_site(site):
+    return chromium_site_lock(site, exclusive=False)
+
+
+@contextmanager
+def chromium_site_lock(site, *, exclusive):
     # Keep the same lock inode across syncs, including on Linux NFS mounts.
     if os.name != 'posix':
         yield None
@@ -76,7 +80,8 @@ def read_site(site):
     import fcntl
     lock = site / '.aegis-cipd.lock'
     try:
-        descriptor = os.open(lock, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        access = os.O_RDWR | os.O_CREAT if exclusive else os.O_RDONLY
+        descriptor = os.open(lock, access | os.O_NONBLOCK | os.O_NOFOLLOW, 0o666)
     except FileNotFoundError as error:
         raise ValueError(f'Have the sync account provision the Chromium site lock before verification: {lock}') from error
     except PermissionError as error:
@@ -84,7 +89,8 @@ def read_site(site):
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise ValueError(f'Invalid Chromium site lock: {lock}')
-        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
         check_site_lock(site, descriptor)
         yield descriptor
     finally:

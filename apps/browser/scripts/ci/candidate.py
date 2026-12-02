@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """专用构建机的三平台候选流程；失败保留源码、产物及日志。"""
 import argparse
+from contextlib import contextmanager, nullcontext
 import datetime as dt
 import hashlib
 import importlib.util
@@ -10,6 +11,7 @@ from pathlib import Path
 import platform
 import plistlib
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -260,6 +262,20 @@ def read_build_config(mac_upstream=False):
     return config
 
 
+@contextmanager
+def candidate_checkout(lock, android):
+    lease = nullcontext()
+    if android:
+        site_lock = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))['chromium_site_lock']
+        lease = site_lock(lock.parent, exclusive=True)
+    with lease:
+        lock.mkdir()
+        try:
+            yield
+        finally:
+            lock.rmdir()
+
+
 def build(name, evidence, *, mac_upstream=False):
     evidence.mkdir(parents=True, exist_ok=True)
     run_id = f"{os.environ.get('GITHUB_RUN_ID', 'local')}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
@@ -292,8 +308,7 @@ def build(name, evidence, *, mac_upstream=False):
         if (src / 'out' / out_name / '.aegis/build.lock').exists():
             raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
         lock = src.parent / '.aegis-ci-lock'
-        lock.mkdir()  # 已存在时停止，不删除其他运行留下的锁。
-        try:
+        with candidate_checkout(lock, name == 'android'):
             apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log')
             source_tree = verify_tree(src, pin['commit'], patches)
             v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')
@@ -395,8 +410,6 @@ def build(name, evidence, *, mac_upstream=False):
                     args_file.unlink(missing_ok=True)
                 else:
                     args_file.write_bytes(old_args)
-        finally:
-            lock.rmdir()
     except Exception as error:
         result.update(status='failed', error=str(error))
         raise

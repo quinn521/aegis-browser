@@ -32,6 +32,8 @@ Chromium Android client 不能直接在 macOS 或 Windows 上构建。本项目�
 
 在已经同步的 Android Linux 工作区，按[独立工具校验步骤](./android.md#verify-cipd-tool-payloads)核对固定的 CIPD 工具。fork PR #444 负责旧 runner 的同步升级、Chromium 与 V8 补丁重放、Git 依赖验证和产品构建回执。
 
+共享 runner 轮换源码时，站点维护和打包都使用同一个入口。导出 `CHROMIUM_ROOT`，在站点内准备独立 Git 检出 `src.next`，再运行 `bash apps/browser/scripts/rotate-android-checkout.sh`。它与同步任务共用 `.aegis-cipd.lock` 独占锁。同步期间轮换会被拒绝。成功后两个目录原子交换，旧检出保存在 `src.next`。站点目录和锁文件应一直保留。
+
 预期候选路径如下，但它们**当前不是已验收输出**：
 
 - `$CHROMIUM_ROOT/src/out/AegisAndroid/apks/ChromePublic.apk`
