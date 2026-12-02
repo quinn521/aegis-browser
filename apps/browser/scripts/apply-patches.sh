@@ -4,6 +4,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 ensure_depot_tools_on_path
 
+lock_registered_checkout_for_change
 SRC="$CHROMIUM_ROOT/src"
 PATCH_DIR="${AEGIS_PATCH_DIR:-$ROOT_DIR/patches}"
 SERIES="${AEGIS_SERIES_FILE:-$PATCH_DIR/series}"
@@ -15,8 +16,6 @@ if ! git -C "$SRC" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo "Chromium src missing at $SRC — run fetch first."
   exit 1
 fi
-
-lock_registered_checkout_for_change
 
 base_sha="$(read_pinned_value "$BASE_FILE" 2>/dev/null || true)"
 if [[ ! "$base_sha" =~ ^[0-9a-f]{40}$ ]]; then

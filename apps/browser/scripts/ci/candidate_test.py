@@ -1,6 +1,7 @@
 """验证版本、补丁、平台隔离和产物验收约束。"""
 import importlib.util
 import inspect
+import io
 import json
 import re
 import shlex
@@ -119,6 +120,36 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             with self.assertRaisesRegex(ValueError, 'delivery run 41'), ci.candidate_checkout(lock, True):
                 self.fail('candidate acquired a reserved checkout')
             self.assertFalse(lock.exists())
+
+    @unittest.skipUnless(ci.os.name == 'posix', 'POSIX site locking')
+    def test_candidate_uses_the_configured_site_for_a_source_override(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, mounted = root / 'registered', root / 'mounts/src'
+            (site / 'src').mkdir(parents=True)
+            mounted.mkdir(parents=True)
+            (mounted.parent / '.gclient').touch()
+            with patch.dict(ci.os.environ, {'CHROMIUM_ROOT': str(site)}):
+                registered = ci.android_candidate_site(mounted)
+            self.assertEqual(registered, site)
+            lock = registered / '.aegis-ci-lock'
+            with (site / '.aegis-cipd.lock').open('w+') as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                with self.assertRaises(BlockingIOError), ci.candidate_checkout(lock, True, source=mounted):
+                    self.fail('candidate ignored the registered lock')
+            with self.assertRaisesRegex(ValueError, 'registered CIPD source'), ci.candidate_checkout(lock, True, source=mounted):
+                self.fail('candidate accepted an unrelated checkout')
+            self.assertFalse((mounted.parent / '.aegis-cipd.lock').exists())
+
+    def test_mounted_solution_requires_its_registered_root(self):
+        source = Path('/mnt/candidate source')
+        mountinfo = b'38 29 8:1 /src /mnt/candidate\\040source rw - ext4 /dev/root rw\n'
+        with (patch.dict(ci.os.environ, {}, clear=True), patch.object(sys, 'platform', 'linux'),
+              patch.object(Path, 'open', return_value=io.BytesIO(mountinfo)),
+              self.assertRaisesRegex(ValueError, 'CHROMIUM_ROOT')):
+            ci.android_candidate_site(source)
 
     def test_candidate_workflow_routes_to_supported_host_architectures(self):
         workflow = (ci.ROOT / '.github/workflows/chromium-candidate.yml').read_text()

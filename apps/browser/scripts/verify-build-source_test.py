@@ -7,6 +7,8 @@ import subprocess  # nosec B404 - 使用参数数组且不启用 shell。
 import tempfile
 import unittest
 
+from ci.candidate import candidate_checkout
+
 spec = importlib.util.spec_from_file_location('verify_source', Path(__file__).with_name('verify-build-source.py'))
 check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check)
@@ -16,7 +18,7 @@ class SourceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        root = Path(self.temp.name)
+        root = Path(self.temp.name).resolve()
         self.src = root / 'src'
         self.browser = root / 'browser'
         self.src.mkdir()
@@ -99,6 +101,9 @@ class SourceTests(unittest.TestCase):
                     self.assertEqual(self.git(repo, 'status', '--porcelain', '--ignore-submodules=all'), '')
                     with self.assertRaisesRegex(ValueError, 'source index'):
                         check.verify_source(self.src, self.browser, platform='android')
+                    with (self.assertRaisesRegex(ValueError, 'source index'),
+                          candidate_checkout(self.src.parent / '.aegis-ci-lock', True, source=self.src)):
+                        self.fail('candidate admitted a hidden index entry before patch application')
                     self.assertEqual((repo / 'value').read_text(), 'local edit\n')
                     self.git(repo, 'update-index', '--no-' + flag, '--', 'value')
                     self.git(repo, 'restore', '--', 'value')

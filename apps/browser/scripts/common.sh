@@ -117,7 +117,10 @@ run_path(sys.argv[1])["require_unreserved_checkout"](Path(sys.argv[2]))' \
 
 # Development scripts also operate on independent, unregistered checkouts.
 lock_registered_checkout_for_change() {
-  if [[ "$(uname -s)" == Linux && ( -e "$CHROMIUM_ROOT/.aegis-cipd.lock" || -L "$CHROMIUM_ROOT/.aegis-cipd.lock" ) ]]; then
+  [[ "$(uname -s)" == Linux && -d "$CHROMIUM_ROOT" ]] || return 0
+  CHROMIUM_ROOT="$(cd -P -- "$CHROMIUM_ROOT" && pwd -P)" || return 1
+  if [[ -e "$CHROMIUM_ROOT/.gclient" || -L "$CHROMIUM_ROOT/.gclient" ||
+        -e "$CHROMIUM_ROOT/.aegis-cipd.lock" || -L "$CHROMIUM_ROOT/.aegis-cipd.lock" ]]; then
     lock_chromium_checkout_for_change
   fi
 }

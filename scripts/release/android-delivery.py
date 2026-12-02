@@ -166,7 +166,7 @@ def retire_producer_output(plan):
             and origin.get('sourceTree') == source['tree'],
             'Retain Android producer output until the sealed artifact is recorded')
     chromium, output = producer_output(run_id)
-    with site_locks.chromium_site_lock(chromium, exclusive=True):
+    with site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300):
         if os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'):
             remove_recorded_output(signer_inputs.spool_directory(run_id), run_id, source['sha'])
         remove_recorded_output(output, run_id, source['sha'])

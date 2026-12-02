@@ -146,6 +146,8 @@ atomically exchanges `src` and `src.next`. The previous checkout remains at
 leaves both checkouts in place. All operators that replace the shared checkout
 must use this entry point.
 
+For an Android candidate whose source directory is bind-mounted, set `CHROMIUM_ROOT` to the registered site containing `.gclient`. The candidate locks that site and checks both the Chromium and V8 indexes before applying patches. After the package is recorded, cleanup waits up to five minutes for a concurrent tool inventory to release its lock.
+
 Before publishing an Actions signing handoff, the producer reserves the active checkout for its run ID under the site lock. Rotation, sync and patch application wait until the signed package is recorded and its producer output is retired. A cancelled signing job retains the checkout for operator reconciliation. The diagnostic identifies its run. When upgrading, reconcile outstanding producer outputs from the previous runner version under the site lock. The operator-VM route reads its separate spool and uses its existing handoff lifecycle.
 
 On Linux, sync checks the selected CIPD client and asks the same gclient launcher

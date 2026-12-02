@@ -3,8 +3,6 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-SRC="$CHROMIUM_ROOT/src"
-OUT="${OUT_DIR:-$SRC/out/AegisAndroid}"
 ARGS_FILE="$ROOT_DIR/args/aegis-android.gn"
 
 bundle_profile=""
@@ -49,6 +47,14 @@ if [[ "$host_arch" != x86_64 ]]; then
   fi
 fi
 
+# Bind all later tool arguments to the same physical site as the lock.
+requested_root="$CHROMIUM_ROOT"
+CHROMIUM_ROOT="$(cd -P -- "$requested_root" && pwd -P)"
+SRC="$CHROMIUM_ROOT/src"
+OUT="${OUT_DIR:-$SRC/out/AegisAndroid}"
+if [[ "$OUT" == "$requested_root/src/out/"* ]]; then
+  OUT="$SRC/out/${OUT#"$requested_root/src/out/"}"
+fi
 # Keep the registered src stable through GN, Ninja and output verification.
 lock_chromium_cipd_site
 free_gb="$(df -Pk "$CHROMIUM_ROOT" 2>/dev/null | awk 'NR==2 {print int($4/1024/1024)}')"
@@ -57,7 +63,7 @@ if [[ -n "$free_gb" && "$free_gb" -lt "$need_gb" ]]; then
   exit 2
 fi
 
-if [[ ! -d "$SRC" ]]; then
+if [[ ! -d "$SRC" || -L "$SRC" ]]; then
   echo "Chromium src missing — 在 Linux 上先跑 fetch，并给 .gclient 加上 target_os = ['android']"
   exit 1
 fi

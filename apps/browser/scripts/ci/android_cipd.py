@@ -13,6 +13,7 @@ import stat
 import sys
 import subprocess  # nosec B404 - literal argument arrays, no shell
 import tempfile
+import time
 import zipfile
 
 
@@ -93,7 +94,7 @@ def read_site(site):
 
 
 @contextmanager
-def chromium_site_lock(site, *, exclusive):
+def chromium_site_lock(site, *, exclusive, wait_seconds=0):
     # Keep the same lock inode across syncs, including on Linux NFS mounts.
     if os.name != 'posix':
         yield None
@@ -111,7 +112,16 @@ def chromium_site_lock(site, *, exclusive):
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise ValueError(f'Invalid Chromium site lock: {lock}')
         mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-        fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(1, remaining))
         check_site_lock(site, descriptor)
         yield descriptor
     finally:

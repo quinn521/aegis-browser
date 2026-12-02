@@ -95,6 +95,19 @@ def series(directory):
     return names
 
 
+def verify_repository_indexes(source, *, android):
+    for repository in (source, source / 'v8'):
+        if Path(git(repository, 'rev-parse', '--show-toplevel')).resolve() != repository:
+            raise ValueError('构建依赖缺少独立 Git 来源，不能借用父仓库身份：' + str(repository))
+        if android:
+            # ls-files -v marks skip-worktree with S and assume-unchanged with lowercase.
+            # Without -z, Git quotes paths containing newlines and other special bytes.
+            entries = git(repository, '-c', 'core.quotePath=true', 'ls-files', '-v')
+            for entry in entries.splitlines():
+                if not entry.startswith('H '):
+                    raise ValueError(f'Android source index must expose all tracked files: {repository}: {entry}')
+
+
 def apply_if_base(src, base, patches, log, *, site_fd=None):
     """只在干净官方基线上首次应用补丁；冲突保留 git am 现场。"""
     if git(src, 'status', '--porcelain', '--ignore-submodules=all'):
@@ -264,8 +277,23 @@ def read_build_config(mac_upstream=False):
     return config
 
 
+def android_candidate_site(source):
+    configured = os.environ.get('CHROMIUM_ROOT')
+    if configured:
+        return Path(configured).resolve(strict=True)
+    # A mounted solution alone does not identify the site managing its inode.
+    # mountinfo escapes spaces, tabs, newlines and backslashes as octal bytes.
+    if sys.platform.startswith('linux'):
+        with Path('/proc/self/mountinfo').open('rb') as mounts:
+            for line in mounts:
+                mounted = re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), line.split()[4])
+                if mounted == os.fsencode(source):
+                    raise ValueError('Set CHROMIUM_ROOT to the registered site for a mounted Android candidate source')
+    return source.parent
+
+
 @contextmanager
-def candidate_checkout(lock, android):
+def candidate_checkout(lock, android, *, source=None):
     lease = nullcontext()
     if android:
         site = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
@@ -273,6 +301,9 @@ def candidate_checkout(lock, android):
     with lease as site_fd:
         if android:
             site['require_unreserved_checkout'](lock.parent)
+            if source is not None:
+                site['registered_source_identity'](source, lock.parent)
+                verify_repository_indexes(lock.parent / 'src', android=True)
         lock.mkdir()
         try:
             yield site_fd
@@ -302,7 +333,8 @@ def build(name, evidence, *, mac_upstream=False):
         if platform.system() != host or platform.machine().lower() not in arch:
             raise ValueError(f'{name} 构建机系统或架构不匹配')
         src = Path(config['sourceRoot']).resolve(strict=True)
-        if not (src / 'BUILD.gn').is_file() or not (src.parent / '.gclient').is_file():
+        site = android_candidate_site(src) if name == 'android' else src.parent
+        if not (src / 'BUILD.gn').is_file() or not (site / '.gclient').is_file():
             raise ValueError('需要独立、已同步依赖的 Chromium 候选源码')
         report = json.loads((evidence / ('mac/latest.json' if mac_upstream else 'upstream/latest.json')).read_text())
         pin, patches = candidate_pin(name, report)
@@ -311,8 +343,10 @@ def build(name, evidence, *, mac_upstream=False):
             raise ValueError('可用空间不足；不会自动清理源码、缓存或旧产物')
         if (src / 'out' / out_name / '.aegis/build.lock').exists():
             raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
-        lock = src.parent / '.aegis-ci-lock'
-        with candidate_checkout(lock, name == 'android') as site_fd:
+        lock = site / '.aegis-ci-lock'
+        with candidate_checkout(lock, name == 'android', source=src) as site_fd:
+            if name == 'android':
+                src = site / 'src'
             apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log', site_fd=site_fd)
             source_tree = verify_tree(src, pin['commit'], patches)
             v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')

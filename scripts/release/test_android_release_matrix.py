@@ -930,6 +930,22 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 self.assertEqual(archive.sha256(spool / '41-1/unsigned.aab'), handoff['sha256']['unsigned.aab'])
                 delivery.site_locks.require_unreserved_checkout(root)
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX Chromium site lock')
+    def test_retirement_can_outwait_a_concurrent_tool_inventory(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as temp:
+            site = Path(temp)
+            lock = site / '.aegis-cipd.lock'
+            with lock.open('w+') as reader:
+                fcntl.flock(reader, fcntl.LOCK_SH)
+                with self.assertRaises(BlockingIOError), delivery.site_locks.chromium_site_lock(site, exclusive=True):
+                    self.fail('normal exclusive access should be nonblocking')
+                with mock.patch.object(delivery.site_locks.time, 'sleep', side_effect=lambda _: fcntl.flock(reader, fcntl.LOCK_UN)) as pause:
+                    with delivery.site_locks.chromium_site_lock(site, exclusive=True, wait_seconds=300) as lease:
+                        self.assertTrue(os.path.samestat(os.fstat(lease), lock.stat()))
+                    pause.assert_called_once()
+
     def test_only_recorded_producer_output_is_retired(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

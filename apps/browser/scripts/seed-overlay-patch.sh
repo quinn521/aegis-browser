@@ -4,6 +4,7 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 ensure_depot_tools_on_path
+lock_registered_checkout_for_change
 SRC="$CHROMIUM_ROOT/src"
 OVERLAY="$ROOT_DIR/overlay"
 PATCHES="$ROOT_DIR/patches"
@@ -13,7 +14,6 @@ if [[ ! -d "$SRC/.git" ]]; then
   exit 1
 fi
 
-lock_registered_checkout_for_change
 cd "$SRC"
 
 # Clean any previous aegis WIP on this branch tip

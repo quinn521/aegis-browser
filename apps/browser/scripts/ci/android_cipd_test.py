@@ -599,6 +599,50 @@ class AndroidCipdTests(unittest.TestCase):
         with cipd.read_site(self.site):
             self.assertEqual(self.deps.read_bytes(), self.git('show', 'HEAD:DEPS').encode())
 
+    @unittest.skipUnless(os.name == 'posix', 'Linux build fixture')
+    def test_build_keeps_physical_paths_when_the_root_alias_changes(self):
+        scripts = Path(cipd.__file__).resolve().parents[1]
+        alias, replacement = self.job / 'active', self.job / 'replacement'
+        replacement.mkdir()
+        alias.symlink_to(self.site, target_is_directory=True)
+        (self.site / '.gclient').write_text("target_os = ['android']\n")
+        tools = self.job / 'bin'
+        tools.mkdir()
+        programs = {
+            'uname': 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac',
+            'python3': 'case "$1" in */verify-build-source.py) echo "$3" > "$PROBE"; exit 71;; esac\n'
+                       'exec "$REAL_PYTHON" "$@"',
+        }
+        # Replace the directory symlink atomically when the first post-lock tool runs.
+        programs['df'] = ''' "$REAL_PYTHON" -c 'import os; os.symlink(os.environ["NEXT_SITE"], os.environ["ROOT_ALIAS"]+".next"); os.replace(os.environ["ROOT_ALIAS"]+".next", os.environ["ROOT_ALIAS"])'
+printf 'Filesystem blocks Used Available Capacity Mounted\nfixture 200000000 0 200000000 0 /\n' '''
+        for name, body in programs.items():
+            path = tools / name
+            path.write_text('#!/bin/sh\n' + body + '\n')
+            path.chmod(0o755)
+        probe = self.job / 'source-used'
+        env = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'],
+               'CHROMIUM_ROOT': str(alias), 'ROOT_ALIAS': str(alias), 'NEXT_SITE': str(replacement),
+               'REAL_PYTHON': sys.executable, 'PROBE': str(probe)}
+        run = subprocess.run(['bash', str(scripts / 'build-android.sh')], env=env, capture_output=True, timeout=15)
+        self.assertEqual(run.returncode, 71, run.stderr)
+        self.assertEqual(alias.resolve(), replacement)
+        self.assertEqual(Path(probe.read_text().strip()), self.source)
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux legacy site fixture')
+    def test_first_patch_lease_on_a_legacy_gclient_site(self):
+        scripts = Path(cipd.__file__).resolve().parents[1]
+        self.migration_fixture()
+        (self.site / '.gclient').touch()
+        lock = self.site / '.aegis-cipd.lock'
+        lock.unlink()
+        env = {**os.environ, 'CHROMIUM_ROOT': str(self.site),
+               'PATH': str(self.job) + os.pathsep + os.environ['PATH']}
+        result = subprocess.run(['bash', '-c', 'source "$1" && lock_registered_checkout_for_change && test -f "$2"',
+                                 'fixture', str(scripts / 'common.sh'), str(lock)], env=env, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(lock.is_file())
+
     @unittest.skipUnless(os.name == 'posix', 'POSIX site lock and background process')
     def test_fetch_prepares_proxy_under_lock_without_leasing_it_to_proxy(self):
         import fcntl
