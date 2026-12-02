@@ -1219,6 +1219,15 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
             self.assertIn(b'exactly one src solution', rejected.stderr)
             self.assertEqual(git('rev-parse', 'HEAD'), android_commit)
         android = {'name': 'src', 'url': env['CHROMIUM_SRC_URL'], 'custom_vars': {'checkout_android': True}}
+        desktop = {'name': 'src', 'url': env['CHROMIUM_SRC_URL']}
+        for solutions in ([{**desktop, 'deps_file': 'ANDROID_DEPS'}],
+                          [desktop, {'name': 'sibling', 'deps_file': 'ANDROID_DEPS'}]):
+            with self.subTest(solutions=solutions):
+                config.write_text(f"solutions = {solutions!r}\n")
+                rejected = fetch(TEST_GCLIENT_ARCH='arm64', TEST_SYNC_CIPD_PLATFORM='linux-arm64')
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn(b'canonical DEPS', rejected.stderr)
+                self.assertEqual(git('rev-parse', 'HEAD'), android_commit)
         for name, value in [('host_cpu', 'arm64'), ('host_os', 'mac'), ('checkout_x64', False),
                             ('checkout_linux', 'False'), ('non_git_source', False)]:
             with self.subTest(host_override=name):

@@ -187,6 +187,11 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     ci.build('android', evidence)
                 usage.assert_called_once_with(site / 'src/out')
                 apply.assert_not_called()
+                usage.side_effect = lambda path: SimpleNamespace(free=0 if path == evidence else 200 * 1024**3)
+                with self.assertRaisesRegex(ValueError, '验收证据盘可用空间不足'):
+                    ci.build('android', evidence)
+                apply.assert_not_called()
+                self.assertFalse((site / 'src/out/AegisAndroid/.aegis-ci/build-number.json').exists())
                 for repository in (site / 'src', site / 'src/v8'):
                     with self.subTest(low_space=repository):
                         usage.side_effect = lambda path: SimpleNamespace(free=0 if path == repository else 200 * 1024**3)

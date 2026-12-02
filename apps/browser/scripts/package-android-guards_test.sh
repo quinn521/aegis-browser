@@ -67,6 +67,11 @@ expect_failure "package:android 接受了路径穿越版本" \
     bash "$SCRIPT_DIR/package-android.sh"
 [[ ! -e "$TEST_ROOT/version-dist" ]] || fail "版本路径负例创建了 dist"
 
+expect_failure "只读打包不应创建站点锁" "sync account provision" \
+  env CHROMIUM_ROOT="$PACKAGE_ROOT" DIST_DIR="$TEST_ROOT/unprovisioned" bash "$SCRIPT_DIR/package-android.sh"
+[[ ! -e "$PACKAGE_ROOT/.aegis-cipd.lock" && ! -e "$TEST_ROOT/unprovisioned" ]] || fail "只读打包写入了未配置的站点"
+touch "$PACKAGE_ROOT/.aegis-cipd.lock"
+
 OUTSIDE_OUT="$TEST_ROOT/outside-out"
 mkdir -p "$OUTSIDE_OUT/apks"
 printf 'outside-apk\n' > "$OUTSIDE_OUT/apks/ChromePublic.apk"

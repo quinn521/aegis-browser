@@ -322,6 +322,8 @@ x64 = not config.get("target_cpu_only") or "x64" in target_cpu
 solutions = config.get("solutions", [])
 if sum(solution["name"] == "src" for solution in solutions) != 1:
     sys.exit("Selected gclient configuration must contain exactly one src solution")
+if any(solution.get("deps_file", "DEPS") != "DEPS" for solution in solutions):
+    sys.exit("Automatic Chromium pin selection requires the canonical DEPS file for each solution")
 src = next(solution for solution in solutions if solution["name"] == "src")
 if sys.argv[1]:
     url = src.get("url")

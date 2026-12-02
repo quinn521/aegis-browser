@@ -88,7 +88,11 @@ lock_chromium_cipd_site() {
     exec 8<&"$inherited"- || return 1
     export AEGIS_CHROMIUM_SITE_LOCK_FD=8
   elif [[ "$inherited" != 8 && ! "$site_lock" -ef /dev/fd/8 ]]; then
-    if [[ "$mode" == shared && -f "$site_lock" ]]; then
+    if [[ "$mode" == shared ]]; then
+      if [[ ! -f "$site_lock" ]]; then
+        echo "Have the sync account provision the Chromium site lock before packaging: $site_lock" >&2
+        return 1
+      fi
       exec 8< "$site_lock" || return 1
     else
       exec 8<> "$site_lock" || return 1

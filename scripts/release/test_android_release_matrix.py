@@ -925,10 +925,17 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 aab = out / 'apks/ChromePublic.aab'
                 with zipfile.ZipFile(aab, 'x') as bundle:
                     bundle.writestr('BundleConfig.pb', b'fixture')
-                with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': str(spool)}),
-                      mock.patch.object(delivery.signer_inputs, 'require_handoff_mount'),
-                      mock.patch.object(delivery, 'chromium_trees', return_value={'chromium': SHA, 'v8': TREE})):
-                    handoff = delivery.compile_locked_bundle(vm, producer, root, out, None)
+                with mock.patch.object(delivery, 'chromium_trees', return_value={'chromium': SHA, 'v8': TREE}):
+                    for operation in ('mkdir', 'rename'):
+                        with self.subTest(operation=operation), mock.patch.object(Path, operation, side_effect=OSError('disk full')):
+                            with self.assertRaisesRegex(OSError, 'disk full'):
+                                delivery.compile_locked_bundle(alpha, producer, root, out, None)
+                            self.assertEqual(owner.read_text(), f'41\n{SHA}\n')
+                            self.assertTrue(aab.is_file())
+                            delivery.site_locks.require_unreserved_checkout(root)
+                    with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': str(spool)}),
+                          mock.patch.object(delivery.signer_inputs, 'require_handoff_mount')):
+                        handoff = delivery.compile_locked_bundle(vm, producer, root, out, None)
                 self.assertEqual(archive.sha256(spool / '41-1/unsigned.aab'), handoff['sha256']['unsigned.aab'])
                 delivery.site_locks.require_unreserved_checkout(root)
 
@@ -950,7 +957,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
 
     def test_only_recorded_producer_output_is_retired(self):
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
+            root = Path(temp).resolve()
             _, digest, origin = sealed_package(root)
             pending = {'origin': origin, 'version': VERSION, 'build': BUILD,
                        'profile': 'release', 'manifestSha256': digest}
@@ -991,6 +998,17 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 finally:
                     visible.rmdir()
                     original_view.rename(visible)
+                # An empty mountpoint cannot prove that the signing VM's spool is empty.
+                spool = root / 'shared'
+                spool.mkdir()
+                with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': str(spool)}),
+                      mock.patch.object(delivery.signer_inputs, 'require_handoff_mount',
+                                        side_effect=ValueError('missing writable mount')) as mount):
+                    with self.assertRaisesRegex(ValueError, 'missing writable mount'):
+                        delivery.retire_producer_output(plan)
+                    mount.assert_called_once_with(spool, readonly=False)
+                    self.assertTrue(marker.is_file())
+                    self.assertTrue(reservation.is_dir())
                 # Keep the lease if cleanup is interrupted after its atomic rename.
                 (output / 'apks').mkdir()
                 with mock.patch.object(shutil, 'rmtree', side_effect=OSError('interrupted cleanup')):

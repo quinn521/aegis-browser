@@ -181,7 +181,9 @@ def retire_producer_output(plan):
             require(markers == [expected] and expected.is_dir() and not expected.is_symlink(),
                     'Retire Android output using the registered producer output mount')
         if os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'):
-            remove_recorded_output(signer_inputs.spool_directory(run_id), run_id, source['sha'])
+            spool = signer_inputs.spool_directory(run_id)
+            signer_inputs.require_handoff_mount(spool.parent, readonly=False)
+            remove_recorded_output(spool, run_id, source['sha'])
         remove_recorded_output(output, run_id, source['sha'])
         if markers:
             expected.rmdir()
@@ -293,8 +295,13 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd):
     handoff = {**producer, 'trees': chromium_trees(chromium), 'sha256': digests}
     # The operator VM consumes its own spool and has no producer retirement job.
     if not operator_vm:
-        (out / '.aegis-build-owner').rename(out / '.aegis-producer')
-        site_reservation(chromium, out, producer['runId'], identity['sha']).mkdir(mode=0o700)
+        reservation = site_reservation(chromium, out, producer['runId'], identity['sha'])
+        reservation.mkdir(mode=0o700)
+        try:
+            (out / '.aegis-build-owner').rename(out / '.aegis-producer')
+        except OSError:
+            reservation.rmdir()
+            raise
     return handoff
 
 

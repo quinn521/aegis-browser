@@ -345,6 +345,8 @@ def build(name, evidence, *, mac_upstream=False):
             output_lock = out / '.aegis/build.lock'
             if output_lock.exists() or output_lock.is_symlink():
                 raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
+            if shutil.disk_usage(evidence).free < minimum * 1024**3:
+                raise ValueError(f'验收证据盘可用空间不足：{evidence}')
             v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')
             # Check both repositories before the first write. A fully patched
             # source needs no build-sized reserve on its read-only verification path.
