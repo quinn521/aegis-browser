@@ -38,10 +38,8 @@ During development, the `aegis-android-linux-arm64` runner executes the Linux x6
 
 ## Future build entry point
 
-Prepare the dedicated checkout at the Android pin and verify the installed tools using the
-procedure below. Product APK packaging is pending the Android-specific identity and compiler
-integration in fork PR #444. The existing standalone packaging command reads the desktop
-Chromium version and patch series.
+Use the inventory check below to verify the installed tools for the dedicated Android checkout.
+The Android-specific source, build identity and packaging entry points are tracked in fork PR #444.
 
 Expected candidate paths, which **do not currently exist as accepted outputs**, are:
 
@@ -77,258 +75,53 @@ Related public documents: [Browser README](../README.md) and [fork architecture]
 
 ### Verify CIPD tool payloads
 
-Start in the product Git checkout on Linux, using x64 depot_tools and Python in either native
-x64 userspace or the ARM64 runner's QEMU x64 environment. Set `CHROMIUM_ROOT` to an absolute,
-site path on the build volume. Run the preparation and the applicable site steps in the same Bash session.
-Use a dedicated product checkout owned by the build account and keep it exclusive for this job.
-The recipe reads the selected commit directly and runs its scripts from a new private tree.
-The available profiles are `apk`, `internal` (including instrumentation) and `aab` (including bundletool).
-On an ARM64 host, the depot_tools CIPD wrapper may select the native client. For the QEMU job,
-set `CUSTOM_CIPD_CLIENT` to the provisioned Linux x64 client whose SHA-256 matches the
-`linux-amd64` entry in the selected depot_tools `cipd_client_version.digests`.
+Use an already synchronized Android site and the corresponding product checkout. The site
+uses Linux x64 depot_tools, either on Linux x64 or through QEMU on the ARM64 runner.
+The build preparation in fork PR #444 handles site migration, Chromium and V8 replay,
+and the Git dependencies. An independent inventory job checks the CIPD registrations
+and installed tool bytes and publishes a `tool-inventory` receipt.
+
+Set `CHROMIUM_ROOT` to the gclient site and `ANDROID_SOURCE_HEAD` to the expected
+Chromium commit of that checkout. Run from the root of the reviewed product checkout.
+Select the provisioned x64 CIPD client on the ARM64 runner by setting
+`CUSTOM_CIPD_CLIENT` to the binary matching the `linux-amd64` SHA-256 in the selected
+depot_tools `cipd_client_version.digests`.
 
 ```bash
 set -euo pipefail
 export DEPOT_TOOLS_UPDATE=0 PYTHONDONTWRITEBYTECODE=1
-# Use the checkout's own index, object database and worktree. Preserve protected Git configuration.
-local_git_vars=$(git rev-parse --local-env-vars)
-for name in $local_git_vars; do
-  case "$name" in GIT_CONFIG_COUNT|GIT_CONFIG_PARAMETERS) continue ;; esac
-  unset "$name"
-done
-unset GIT_NAMESPACE
-export GIT_NO_REPLACE_OBJECTS=1
-export CHROMIUM_ROOT="${CHROMIUM_ROOT:?set the absolute path for the Android gclient site}"
-[[ "$CHROMIUM_ROOT" = /* ]]
-[[ "$(uname -s)" = Linux ]]
-DEPOT_TOOLS_DIR=$(cd -- "${DEPOT_TOOLS_DIR:-$(dirname "$(command -v gclient)")}" && pwd -P)
-export DEPOT_TOOLS_DIR PATH="$DEPOT_TOOLS_DIR:$PATH"
-[[ -x "$DEPOT_TOOLS_DIR/gclient" && -x "$DEPOT_TOOLS_DIR/cipd" ]]
-[[ "$("$DEPOT_TOOLS_DIR/vpython3" "$DEPOT_TOOLS_DIR/detect_host_arch.py")" = x64 ]]
-"$DEPOT_TOOLS_DIR/cipd" version | grep -Fx 'CIPD package name: infra/tools/cipd/linux-amd64'
-cd "$(git rev-parse --show-toplevel)"
-product_head=$(git --no-replace-objects rev-parse --verify 'HEAD^{commit}')
-# Check the bootstrap helper before loading it in an isolated Python interpreter.
-helper=apps/browser/scripts/ci/android_cipd.py
-[[ -f "$helper" && ! -L "$helper" ]]
-[[ "$(git hash-object --no-filters -- "$helper")" = "$(git rev-parse "$product_head:$helper")" ]]
-
-# Create the private job directory under a verified, executable build volume.
+: "${CHROMIUM_ROOT:?Set the dedicated Android gclient site}"
+: "${ANDROID_SOURCE_HEAD:?Set the verified Chromium HEAD}"
+cipd version | grep -Fx 'CIPD package name: infra/tools/cipd/linux-amd64'
 job=$(python3 -ISB -c 'from pathlib import Path
 from runpy import run_path
 import sys, tempfile
-verify_parent = run_path("apps/browser/scripts/ci/android_cipd.py")["trusted_build_directory"]
-parent = verify_parent(Path(sys.argv[1]))
-print(tempfile.mkdtemp(prefix="aegis-android.", dir=parent))' "${ANDROID_JOB_TMPDIR:-${TMPDIR:-/tmp}}")
-export TMPDIR="$job" PYTHONPYCACHEPREFIX="$job/pycache"
-mkdir -m 700 -- "$PYTHONPYCACHEPREFIX"
-# Apply the hook policy to Git children of gclient and git am as well.
-mkdir -m 500 -- "$job/empty-hooks"
-config_index=${GIT_CONFIG_COUNT:-0}
-export "GIT_CONFIG_KEY_$config_index=core.hooksPath" "GIT_CONFIG_VALUE_$config_index=$job/empty-hooks"
-export GIT_CONFIG_COUNT=$((config_index + 1))
-[[ "$(git config --get core.hooksPath)" = "$job/empty-hooks" ]]
-unset PYTHONPATH PYTHONHOME
-export PYTHONNOUSERSITE=1
-# Use raw blobs so checkout filters, ignored Python modules and local patches cannot enter the snapshot.
-product="$job/product"
-mkdir -- "$product"
-git ls-tree -rz "$product_head" -- apps/browser |
-  while IFS= read -r -d '' record; do
-    read -r mode type oid <<<"${record%%$'\t'*}"
-    file=${record#*$'\t'}
-    [[ "$type" = blob && ( "$mode" = 100644 || "$mode" = 100755 ) ]]
-    mkdir -p -- "$product/${file%/*}"
-    git cat-file blob "$oid" >"$product/$file"
-    chmod "${mode#100}" "$product/$file"
-  done
-cd -- "$product"
-printf '%s\n' "$product_head" >"$job/product-head"
-android_pin=$(python3 -B -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')
-printf '%s\n' "$android_pin" >"$job/android-pin"
-patch_dir="$PWD/apps/browser/patches-android"
+trusted = run_path("apps/browser/scripts/ci/android_cipd.py")["trusted_build_directory"]
+parent = trusted(Path(sys.argv[1]))
+print(tempfile.mkdtemp(prefix="aegis-android-tools.", dir=parent))' "${ANDROID_JOB_TMPDIR:-${TMPDIR:-/tmp}}")
+android_pin=$(python3 -ISB -c 'import json; print(json.load(open("apps/browser/ci-pins/android.json"))["commit"])')
+python3 -ISB apps/browser/scripts/ci/android_cipd.py --source "$CHROMIUM_ROOT/src" \
+  --chromium-commit "$android_pin" --source-head "$ANDROID_SOURCE_HEAD" \
+  --snapshot-parent "$job" --profile apk >"$job/receipt.json"
 ```
 
-For a **new site**, reserve a private directory and write its initial configuration.
+Choose `apk`, `internal` (including instrumentation) or `aab` (including bundletool).
+The receipt records the authenticated packages and the SHA-256 of their inventory.
+Keep its private `toolRoot` directory through inspection. The lock file coordinates
+verification with updates and stays in place between runs. If sync and verification use
+different accounts, authorize only the exact Chromium checkout path with Git's protected
+`safe.directory` configuration. For a mounted solution, pass the actual directory as
+`--source` and the original installation root as `--site-root`.
 
-```bash
-CHROMIUM_ROOT=$(python3 -ISB -c 'from pathlib import Path
-from runpy import run_path
-import sys
-requested = Path(sys.argv[1])
-verify_parent = run_path("apps/browser/scripts/ci/android_cipd.py")["trusted_build_directory"]
-site = verify_parent(requested.parent) / requested.name
-site.mkdir(mode=0o700)
-print(site)' "$CHROMIUM_ROOT")
-(
-  umask 077
-  cat >"$CHROMIUM_ROOT/.gclient" <<'GCLIENT'
-solutions = [{"name": "src", "url": "https://chromium.googlesource.com/chromium/src.git",
-              "managed": True, "custom_deps": {}, "custom_vars": {}}]
-target_os = ["android"]
-GCLIENT
-)
-```
+For offline verification, pass `--archives DIR` with the reference archives named
+`<instance-id>.cipd` and the original `resolved-versions.txt` produced by CIPD.
+The verifier checks the resolution file and fetches each package by its DEPS selector
+when running online. If needed, put `CIPD_CACHE_DIR` on a volume with space for the packages.
 
-For an **existing site**, keep the runner's configuration and check DEPS against the site's current commit under its
-exclusive lock. Restore the single known gperf substitution before moving to the requested pin.
-The sync fetches the requested commit and verifies its DEPS even when the old checkout is shallow.
-
-```bash
-CHROMIUM_ROOT=$(python3 -ISB -c 'from pathlib import Path
-from runpy import run_path
-import os, sys
-verify_site = run_path("apps/browser/scripts/ci/android_cipd.py")["trusted_build_directory"]
-site = verify_site(Path(sys.argv[1]))
-entry = site.stat()
-if entry.st_uid != os.geteuid() or entry.st_mode & 0o022:
-    sys.exit("Use a site owned by the sync account with exclusive write access")
-print(site)' "$CHROMIUM_ROOT")
-```
-
-For **either site**, run configuration, migration, sync and replay in one Bash subshell.
-The configuration helper inherits the exclusive site lock on descriptor 8 after the checkout passes preflight.
-For each existing Chromium or V8 checkout, fetch a missing revision by its exact hash at depth one.
-Use detached checkouts to preserve local branch refs. Verified sync accepts data-only
-configuration for one official Chromium solution. Supply a dedicated site if an existing
-site needs custom code, dependency sources, hooks or variable overrides. Use Android targets
-with Linux x64 host dependencies. The sync account must own the site and its configuration
-with exclusive write access. The configuration retains the reviewed optional exclusions.
-The procedure advances a clean, detached unmanaged Chromium checkout to the pin.
-
-```bash
-(
-  source apps/browser/scripts/common.sh
-  lock_chromium_cipd_site || exit 1
-  fetch_missing_pin() {
-    if ! GIT_NO_LAZY_FETCH=1 git -C "$1" cat-file -e "$2^{commit}" 2>/dev/null; then
-      git -C "$1" fetch --depth=1 --no-tags --no-recurse-submodules "$3" "$2"
-      git -C "$1" cat-file -e "$2^{commit}"
-    fi
-  }
-  src="$CHROMIUM_ROOT/src"
-  if [[ -e "$src" || -L "$src" ]]; then
-    [[ -d "$src" && ! -L "$src" && "$(git -C "$src" rev-parse --show-toplevel)" = "$src" ]]
-    current_head=$(git -C "$src" rev-parse --verify HEAD)
-    expected=$(git -C "$src" rev-parse "$current_head:DEPS")
-    [[ "$(git -C "$src" rev-parse :DEPS)" = "$expected" ]]
-    [[ -f "$src/DEPS" && ! -L "$src/DEPS" ]]
-    actual=$(git -C "$src" hash-object --no-filters DEPS)
-    if [[ "$actual" != "$expected" ]]; then
-      legacy=$(git -C "$src" cat-file blob "$expected" |
-        python3 -ISB -c 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read().replace(
-          b"infra/3pp/tools/gperf/${{platform}}", b"infra/3pp/tools/gperf/linux-amd64", 1))' |
-        git -C "$src" hash-object --stdin)
-      [[ "$actual" = "$legacy" ]]
-    fi
-    repositories=("$src")
-    if [[ -e "$src/v8" || -L "$src/v8" ]]; then
-      [[ -d "$src/v8" && ! -L "$src/v8" ]]
-      entries=$(find "$src/v8" -mindepth 1 -maxdepth 1 -printf x -quit)
-      if [[ -n "$entries" ]]; then repositories+=("$src/v8"); fi
-    fi
-    for repository in "${repositories[@]}"; do
-      [[ -d "$repository" && ! -L "$repository" && "$(git -C "$repository" rev-parse --show-toplevel)" = "$repository" ]]
-      if git -C "$repository" symbolic-ref -q HEAD; then
-        echo "Use a detached checkout for Android sync: $repository" >&2
-        exit 1
-      else
-        [[ "$?" = 1 ]]
-      fi
-    done
-    for repository in "${repositories[@]}"; do
-      # A previous ARM runner may have hidden only Chromium's known gperf DEPS edit.
-      git -C "$repository" -c core.quotePath=true ls-files -v |
-        LC_ALL=C awk -v src="$src" -v repo="$repository" '$1 != "H" && !(repo == src && $0 == "S DEPS") {
-            print "Unexpected Git index entry: " $0 > "/dev/stderr"; bad=1
-        } END { exit bad }'
-      paths=(.)
-      if [[ "$repository" = "$src" ]]; then paths+=(':(exclude,top)DEPS'); fi
-      dirty=$(git -C "$repository" status --porcelain --ignore-submodules=all -- "${paths[@]}")
-      [[ -z "$dirty" ]]
-    done
-  fi
-  bash apps/browser/scripts/enable-android-gclient.sh --verified-sync
-  if [[ -d "$src" ]]; then
-    git -C "$src" update-index --no-skip-worktree -- DEPS
-    if [[ "$actual" != "$expected" ]]; then
-      git -C "$src" restore --source="$current_head" --worktree -- DEPS
-      [[ "$(git -C "$src" hash-object --no-filters DEPS)" = "$expected" ]]
-    fi
-    fetch_missing_pin "$src" "$android_pin" https://chromium.googlesource.com/chromium/src.git
-    if (( ${#repositories[@]} == 2 )); then
-      v8_pin=$(git -C "$src" rev-parse "$android_pin:v8")
-      fetch_missing_pin "$src/v8" "$v8_pin" https://chromium.googlesource.com/v8/v8.git
-    fi
-    # An unmanaged solution leaves the top-level checkout in place during sync.
-    git -C "$src" checkout --detach --no-recurse-submodules "$android_pin"
-    [[ "$(git -C "$src" rev-parse HEAD)" = "$android_pin" ]]
-  fi
-  (
-    cd "$CHROMIUM_ROOT"
-    "$DEPOT_TOOLS_DIR/gclient" sync --gclientfile=.gclient --nohooks --noprehooks --no-history --revision "src@$android_pin"
-    [[ "$(git -C src rev-parse HEAD)" = "$android_pin" ]]
-    [[ -d src/v8 && ! -L src/v8 && "$(git -C src/v8 rev-parse --show-toplevel)" = "$CHROMIUM_ROOT/src/v8" ]]
-    [[ "$(git -C src/v8 rev-parse HEAD)" = "$(git -C src rev-parse "$android_pin:v8")" ]]
-    for repository in src src/v8; do
-      if git -C "$repository" symbolic-ref -q HEAD; then
-        echo "Patch replay requires detached HEAD: $repository" >&2
-        exit 1
-      else
-        [[ "$?" = 1 ]]
-      fi
-    done
-    [[ "$(git -C src hash-object --no-filters DEPS)" = "$(git -C src rev-parse "$android_pin:DEPS")" ]]
-  )
-  GIT_COMMITTER_NAME='Aegis Android Build' GIT_COMMITTER_EMAIL='android-build@example.invalid' \
-    AEGIS_COMMIT_FILE="$job/android-pin" AEGIS_PATCH_DIR="$patch_dir" \
-    AEGIS_SERIES_FILE="$patch_dir/series" AEGIS_V8_PATCH_DIR="$patch_dir/v8" \
-    AEGIS_V8_SERIES_FILE="$patch_dir/v8/series" bash apps/browser/scripts/apply-patches.sh
-  flock --shared 8
-  python3 -B apps/browser/scripts/verify-build-source.py --source "$CHROMIUM_ROOT/src" --platform android >"$job/source.json"
-  source_head=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["sourceHead"])' "$job/source.json")
-  v8_tree=$(python3 -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["v8Tree"])' "$job/source.json")
-  python3 -B apps/browser/scripts/ci/android_cipd.py --v8-tree "$v8_tree" --source "$CHROMIUM_ROOT/src" \
-    --chromium-commit "$android_pin" --source-head "$source_head" \
-    --snapshot-parent "$job" --profile apk >"$job/receipt.json"
-)
-```
-
-This source and CIPD verification sync suppresses pre-DEPS and post-sync hooks. A build that
-needs hooks runs its reviewed Chromium hooks after source and tool verification, with the
-verified tools mounted at the corresponding Chromium paths. The build consumer owns that step.
-
-Keep the lock file in place between runs. If sync and verification use separate accounts, provision
-write access for the sync account and read access for the verifier. When the two accounts differ,
-authorize the exact Chromium and V8 checkout paths with Git's `safe.directory` settings for the
-verification job. Use absolute paths in a job-local `GIT_CONFIG_GLOBAL` file or `GIT_CONFIG_COUNT`
-entries. The CIPD verifier carries the matching Chromium path into its isolated Git queries.
-Use gclient's copy-mode installation and keep the depot_tools CIPD client on PATH.
-For a mounted solution, pass its actual directory as `--source` and the original gclient installation root
-as `--site-root`. The verifier reads package registration at the installation root and payload files at the mount.
-Keep bytecode writes disabled during the build and the post-build check so Python leaves the verified installation intact.
-For online verification, put `CIPD_CACHE_DIR` on a volume with space for the packages. The verifier stages each archive in the protected job directory.
-The verifier opens one reference archive at a time. For offline verification, pass `--archives DIR`
-with the same archives named `<instance-id>.cipd` and the original `resolved-versions.txt`
-produced by CIPD for the tool set. The verifier checks the resolution file against the product pin
-and matches the selected tags to their instances. Online verification fetches each package by its DEPS selector.
-Independent tool checks omit `--v8-tree` and receive a `tool-inventory` receipt.
-APK and AAB producers require a `build-inputs` receipt for the same Chromium commit,
-patched source HEAD, verified V8 tree, profile and tool digest. The receipt binds those
-fields in `buildInputsSha256`. The receipt names a private directory in `toolRoot`. Its paths start with `src/` and match the
-gclient package layout. From the Linux x64 userspace used for setup, run the two private
-executables by absolute path to check that the job volume supports execution:
-
-```bash
-tool_root=$(python3 -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["toolRoot"])' "$job/receipt.json")
-"$tool_root/src/buildtools/linux64/gn" --version
-"$tool_root/src/third_party/ninja/ninja" --version
-```
-
-Keep the receipt with its job directory until the last consumer exits. A compiler consumer
-must mount every package in the receipt read-only at its Chromium path for GN, Ninja and
-their subprocesses, and retain that view for post-build checks. The Android producer in
-fork PR #444 owns this integration, the Android source identity and the APK digest.
+The APK and AAB build producer creates the build receipt after validating the exact
+Chromium and V8 trees and the pinned Git dependencies. It binds their identities
+to the authenticated CIPD inventory and mounts the verified private tools read-only
+at the corresponding Chromium paths for compilation.
 
 When bumping Chromium, read the Linux x64 package names and versions from that commit's DEPS.
 Prepare an ensure file with `$VerifiedPlatform linux-amd64`, `$ResolvedVersions resolved-versions.txt`,

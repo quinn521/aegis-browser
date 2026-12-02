@@ -96,7 +96,7 @@ class AndroidCipdTests(unittest.TestCase):
         new_file.chmod(mode)
         new_file.replace(path)
 
-    def verify(self, *, site_root=None, expected_head=None, v8_tree=None):
+    def verify(self, *, site_root=None, expected_head=None):
         run = cipd.run_tool
 
         def tool(argv, **kwargs):
@@ -112,7 +112,7 @@ class AndroidCipdTests(unittest.TestCase):
               patch.object(cipd, 'run_tool', side_effect=tool),
               patch.object(cipd.shutil, 'which', side_effect=lambda name: name)):
             return cipd.verify(self.source, 'aab', self.commit_id, archives=self.site, site_root=site_root,
-                               expected_head=expected_head or self.commit_id, snapshot_parent=self.job, v8_tree=v8_tree)
+                               expected_head=expected_head or self.commit_id, snapshot_parent=self.job)
 
     def test_registered_tool_must_match_the_reference_bytes(self):
         receipt = self.verify()
@@ -129,70 +129,6 @@ class AndroidCipdTests(unittest.TestCase):
         self.registrations.clear()
         with self.assertRaisesRegex(ValueError, 'instances differ'):
             self.verify()
-
-    def test_build_receipt_binds_both_checkouts_and_the_verified_tools(self):
-        v8 = self.source / 'v8'
-        with self.assertRaisesRegex(ValueError, 'independent V8'):
-            self.verify(v8_tree='a' * 40)
-        v8.mkdir()
-        with self.assertRaisesRegex(ValueError, 'Git worktree root'):
-            self.verify(v8_tree='a' * 40)
-        def git(*args):
-            return cipd.run_tool(['git', '-C', str(v8), *args]).strip()
-        git('init', '-q')
-        (v8 / 'file').write_text('patched')
-        git('add', 'file')
-        if os.name == 'posix':
-            git('update-index', '--chmod=+x', '--', 'file')
-            (v8 / 'file').chmod(0o755)
-        git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgSign=false',
-            'commit', '-qm', 'patched V8')
-        tree = git('rev-parse', 'HEAD^{tree}')
-        # Chromium tracks V8 as a gitlink and ignores deployed CIPD payloads.
-        self.git('-c', 'advice.addEmbeddedRepo=false', 'add', 'v8')
-        self.commit()
-        (self.source / '.git/info/exclude').write_text('/third_party/\n')
-        head = self.git('rev-parse', 'HEAD')
-        receipt = self.verify(expected_head=head, v8_tree=tree)
-        self.assertEqual(receipt['receiptKind'], 'build-inputs')
-        self.assertEqual(receipt['v8Tree'], tree)
-        identity = {field: receipt[field] for field in
-                    ('chromiumCommit', 'sourceHead', 'v8Tree', 'profile', 'verifiedCipdSha256')}
-        digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        self.assertEqual(receipt['buildInputsSha256'], digest)
-        if os.name == 'posix':
-            git('config', 'core.fileMode', 'false')
-            (v8 / 'file').chmod(0o644)
-            self.assertEqual(git('status', '--porcelain'), '')
-            with self.assertRaisesRegex(ValueError, 'local changes'):
-                self.verify(expected_head=head, v8_tree=tree)
-            (v8 / 'file').chmod(0o755)
-        with self.assertRaisesRegex(ValueError, 'V8 tree differs'):
-            self.verify(expected_head=head, v8_tree='a' * 40)
-        (v8 / 'file').write_text('local edit')
-        with self.assertRaisesRegex(ValueError, 'local changes'):
-            self.verify(expected_head=head, v8_tree=tree)
-        git('update-index', '--skip-worktree', 'file')
-        with self.assertRaisesRegex(ValueError, 'Hidden entries'):
-            self.verify(expected_head=head, v8_tree=tree)
-
-        git('update-index', '--no-skip-worktree', 'file')
-        git('restore', '--', 'file')
-        published = set(self.job.iterdir())
-        verify_archive = cipd.verify_archive
-
-        def change_v8_after_scan(*args):
-            files = verify_archive(*args)
-            (v8 / 'file').write_text('another revision')
-            git('add', 'file')
-            git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgSign=false',
-                'commit', '-qm', 'switch V8 during package scan')
-            return files
-
-        with patch.object(cipd, 'verify_archive', side_effect=change_v8_after_scan):
-            with self.assertRaisesRegex(ValueError, 'V8 tree differs'):
-                self.verify(expected_head=head, v8_tree=tree)
-        self.assertEqual(set(self.job.iterdir()), published)
 
     def test_source_queries_override_checkout_hook_configuration(self):
         self.git('config', 'core.hooksPath', str(self.site / 'hooks'))

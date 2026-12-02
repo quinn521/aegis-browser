@@ -30,7 +30,7 @@ Chromium Android client 不能直接在 macOS 或 Windows 上构建。本项目�
 
 ## 未来构建入口
 
-按照[固定 Android 源码及 CIPD 工具的操作步骤](./android.md#verify-cipd-tool-payloads)，从同一产品提交读取原始 Git 对象，在新建的私有目录中使用对应的脚本、补丁和工具清单，再用 x64 gclient 同步。旧 runner 的 DEPS 迁移也在该步骤中。产品 APK 的编译及身份校验接入见 fork PR #444。
+在已经同步的 Android Linux 工作区，按[独立工具校验步骤](./android.md#verify-cipd-tool-payloads)核对固定的 CIPD 工具。fork PR #444 负责旧 runner 的同步升级、Chromium 与 V8 补丁重放、Git 依赖验证和产品构建回执。
 
 预期候选路径如下，但它们**当前不是已验收输出**：
 
