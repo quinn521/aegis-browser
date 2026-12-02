@@ -421,17 +421,15 @@ ensure_proxy() {
     fi
   fi
 
-  local -a wheel_arch_args=()
+  local -a proxy_command=(python3 "$SCRIPT_DIR/local-pypi-proxy.py" --wheelhouse "$WHEELHOUSE" --port "$PROXY_PORT")
   if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" ]]; then
-    wheel_arch_args=(--wheel-arch "$AEGIS_VPYTHON_WHEEL_ARCH")
+    proxy_command+=(--wheel-arch "$AEGIS_VPYTHON_WHEEL_ARCH")
   fi
   echo "Starting aegis-pypi-proxy on $PROXY_URL"
   nohup env http_proxy="${http_proxy:-}" https_proxy="${https_proxy:-}" \
     HTTP_PROXY="${HTTP_PROXY:-}" HTTPS_PROXY="${HTTPS_PROXY:-}" \
     NO_PROXY="$NO_PROXY" \
-    python3 "$SCRIPT_DIR/local-pypi-proxy.py" \
-    --wheelhouse "$WHEELHOUSE" \
-    --port "$PROXY_PORT" "${wheel_arch_args[@]}" \
+    "${proxy_command[@]}" \
     9<&- >>"$PYPI_PROXY_LOG" 2>&1 &
   local i=0
   while (( i < 30 )); do

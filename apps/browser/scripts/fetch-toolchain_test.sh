@@ -82,6 +82,22 @@ fi
 )
 
 (
+  unset AEGIS_VPYTHON_WHEEL_ARCH
+  proxy_started="$fixture_root/proxy-started"
+  PYPI_PROXY_LOG="$fixture_root/native-proxy.log"
+  curl() { [[ -f "$proxy_started" ]]; }
+  nohup() {
+    printf '%s\n' "$@" > "$fixture_root/native-proxy-args"
+    touch "$proxy_started"
+  }
+  ensure_proxy >/dev/null
+  [[ -f "$proxy_started" ]] || fail 'The native wheel proxy did not start'
+  if grep -qx -- '--wheel-arch' "$fixture_root/native-proxy-args"; then
+    fail 'The default proxy was given a forced wheel architecture'
+  fi
+)
+
+(
   export AEGIS_VPYTHON_WHEEL_ARCH=x86_64
   uname() { printf 'Linux\n'; }
   find_vpython_cpython() { printf '%s\n' python3.11; }
