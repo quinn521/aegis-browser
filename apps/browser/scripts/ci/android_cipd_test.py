@@ -549,6 +549,7 @@ class AndroidCipdTests(unittest.TestCase):
         (scripts.parent / 'CHROMIUM_VERSION').write_text('158')
         tools = self.job / 'depot_tools'
         tools.mkdir()
+        (tools / 'cipd_client_version').write_text('fixture-cipd-pin\n')
         wrappers = self.job / 'wrappers'
         wrappers.mkdir()
         for program, body in (
@@ -556,6 +557,7 @@ class AndroidCipdTests(unittest.TestCase):
             ('vpython3', 'printf "%s\\n" arm64'),
             ('cipd', """test "$1" = expand-package-name || exit 5
 test "$2" = 'infra/3pp/tools/gperf/${platform}' || exit 6
+test "$(cat "$DEPOT_TOOLS_DIR/cipd_client_version")" = fixture-cipd-pin || exit 10
 printf 'infra/3pp/tools/gperf/%s\\n' "${TEST_SYNC_CIPD_PLATFORM:-linux-amd64}"
 """),
             ('sleep', 'if [ "$1" != 15 ]; then exec /bin/sleep "$@"; fi'),

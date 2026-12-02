@@ -340,11 +340,15 @@ verify_release_manifest_inputs() {
 
 ensure_depot_tools_on_path() {
   if [[ "${1:-}" == --append ]]; then
-    if [[ -d "$DEPOT_TOOLS_DIR" ]]; then PATH="$PATH:$DEPOT_TOOLS_DIR"; fi
-    # Keep relative and empty PATH entries tied to the invoking directory.
     # The Linux sync changes directories for its gclient probe and checkout.
-    local caller entry rest="${PATH:-}:" anchored=""
+    # Both PATH and the tool's own depot_tools lookup must stay bound to the caller.
+    local caller entry rest anchored=""
     caller="$(pwd -P)" || return
+    if [[ "$DEPOT_TOOLS_DIR" != /* ]]; then
+      export DEPOT_TOOLS_DIR="$caller/$DEPOT_TOOLS_DIR"
+    fi
+    if [[ -d "$DEPOT_TOOLS_DIR" ]]; then PATH="$PATH:$DEPOT_TOOLS_DIR"; fi
+    rest="${PATH:-}:"
     while [[ -n "$rest" ]]; do
       entry="${rest%%:*}"
       rest="${rest#*:}"

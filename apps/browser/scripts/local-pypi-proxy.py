@@ -16,24 +16,74 @@ import tempfile
 import urllib.error
 import urllib.request
 from contextlib import ExitStack
+from html import escape
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 PYPI = "https://pypi.org"
 
 
 class UpstreamWheelLinks(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(self, markup: str, wheelhouse: Path, local: list[Path]) -> None:
         super().__init__()
+        self.wheelhouse = wheelhouse
+        self.local = {wheel.name: wheel for wheel in local}
         self.filenames: set[str] = set()
+        self.replacements: list[tuple[int, int, str]] = []
+        self.line_offsets = [0, *(match.end() for match in re.finditer("\n", markup))]
+        self.feed(markup)
+        self.close()
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "a" and (href := dict(attrs).get("href")):
-            path = href.split("#", 1)[0].split("?", 1)[0]
-            self.filenames.add(unquote(path.rsplit("/", 1)[-1]))
+        if tag != "a" or not (href := dict(attrs).get("href")):
+            return
+        try:
+            url = urlsplit(href)
+        except ValueError:
+            return
+        filename = unquote(url.path.rsplit("/", 1)[-1])
+        self.filenames.add(filename)
+        wheel = self.local.get(filename)
+        expected = re.fullmatch(r"sha256=([0-9a-fA-F]{64})", url.fragment)
+        if wheel is None or expected is None:
+            return
 
+        digest = hashlib.sha256()
+        try:
+            with wheel.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+        except OSError:
+            return
+        if digest.hexdigest() != expected[1].lower():
+            return
+
+        local_href = f"/{wheel.relative_to(self.wheelhouse).as_posix()}#{url.fragment}"
+        # The cached wheel has the authoritative bytes, but separate metadata
+        # and signature files remain at the upstream distribution URL.
+        sidecars = {"data-core-metadata", "data-dist-info-metadata", "data-gpg-sig", "data-provenance"}
+        kept = [(name, local_href if name == "href" else value)
+                for name, value in attrs if name not in sidecars]
+        attributes = "".join(
+            f' {name}="{escape(value, quote=True)}"' if value is not None else f" {name}"
+            for name, value in kept
+        )
+        line, column = self.getpos()
+        start = self.line_offsets[line - 1] + column
+        original = self.get_starttag_text()
+        assert original is not None
+        self.replacements.append((start, start + len(original), f"<a{attributes}>"))
+
+    def with_cached_links(self, markup: str) -> str:
+        parts = []
+        previous = 0
+        for start, end, anchor in self.replacements:
+            parts.extend((markup[previous:start], anchor))
+            previous = end
+        parts.append(markup[previous:])
+        return "".join(parts)
 
 class Handler(BaseHTTPRequestHandler):
     wheelhouse: Path
@@ -163,10 +213,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if local:
-            # Keep upstream links and their installer metadata, including when
-            # the cache contains another copy of the same yanked wheel.
-            links = UpstreamWheelLinks()
-            links.feed(upstream)
+            links = UpstreamWheelLinks(upstream, self.wheelhouse, local)
+            upstream = links.with_cached_links(upstream)
             inject = "".join(
                 f'<a href="/simple/{pkg}/{wheel.name}">{wheel.name}</a><br/>\n'
                 for wheel in local

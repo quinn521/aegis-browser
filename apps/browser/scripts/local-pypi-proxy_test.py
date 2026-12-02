@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import socket
@@ -18,6 +19,14 @@ SPEC = importlib.util.spec_from_file_location("local_pypi_proxy", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 PROXY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PROXY)
+
+
+STABLE_WHEEL = "demo_package-2.0-cp311-cp311-manylinux2014_x86_64.whl"
+STABLE_BYTES = b"cached stable wheel fixture"
+STABLE_HASH = hashlib.sha256(STABLE_BYTES).hexdigest()
+YANKED_WHEEL = "demo_package-3.0-py3-none-any.whl"
+YANKED_BYTES = b"cached copy of the withdrawn file"
+YANKED_HASH = hashlib.sha256(YANKED_BYTES).hexdigest()
 
 
 class FakeResponse:
@@ -54,16 +63,15 @@ class FakeOpener:
     def open(self, request: Any, timeout: int) -> FakeResponse:
         if request.full_url.endswith("/simple/demo-package/"):
             assert request.get_header("Accept") == "application/vnd.pypi.simple.v1+html, text/html;q=0.9"
-            return FakeResponse(
-                b'<!doctype html><html><body class="simple">'
-                b'<a href="https://files.example/demo_package-2.0-cp311-cp311-manylinux2014_x86_64.whl#sha256=abc" '
-                b'data-requires-python="&gt;=3.11">demo_package-2.0-cp311-cp311-manylinux2014_x86_64.whl</a>'
-                b'<a href="https://files.example/demo_package-3.0-py3-none-any.whl#sha256=def" '
-                b'data-yanked="Broken &amp; withdrawn" data-core-metadata="sha256=123">demo_package-3.0-py3-none-any.whl</a>'
-                b'</body></html>',
-                "application/vnd.pypi.simple.v1+html",
-                "256",
-            )
+            body = (
+                '<!doctype html><html><body class="simple">'
+                f'<a href="https://files.example/{STABLE_WHEEL}#sha256={STABLE_HASH}" '
+                f'data-requires-python="&gt;=3.11">{STABLE_WHEEL}</a>'
+                f'<a href="https://files.example/{YANKED_WHEEL}#sha256={YANKED_HASH}" '
+                f'data-yanked="Broken &amp; withdrawn" data-core-metadata="sha256=123">{YANKED_WHEEL}</a>'
+                '</body></html>'
+            ).encode()
+            return FakeResponse(body, "application/vnd.pypi.simple.v1+html", "256")
         if request.full_url.endswith("/simple/offline/"):
             raise urllib.error.URLError("offline fixture")
         if request.full_url.endswith("/simple/upstream/"):
@@ -176,16 +184,29 @@ class LocalHeadTest(unittest.TestCase):
                 self.assertIn(local.name.encode(), body)
                 self.assertIn(b"demo_package-2.0-cp311-cp311-manylinux2014_x86_64.whl", body)
 
-    def test_scoped_cache_preserves_upstream_metadata_and_yanks(self) -> None:
+    def test_scoped_cache_serves_identical_wheels_with_upstream_constraints(self) -> None:
         QuietHandler.wheel_arch = "x86_64"
-        yanked = self.wheel.with_name("demo_package-3.0-py3-none-any.whl")
-        yanked.write_bytes(b"cached copy of the withdrawn file")
+        self.wheel.with_name(STABLE_WHEEL).write_bytes(STABLE_BYTES)
+        self.wheel.with_name(YANKED_WHEEL).write_bytes(YANKED_BYTES)
         body = self.assert_head_matches_get("/simple/demo-package/")
+        local = "/simple/demo-package/"
         self.assertIn(b'<body class="simple">\n<a href="/simple/demo-package/', body)
-        self.assertIn(b'whl#sha256=abc" data-requires-python="&gt;=3.11"', body)
-        self.assertIn(b'whl#sha256=def" data-yanked="Broken &amp; withdrawn"', body)
+        stable = f'href="{local}{STABLE_WHEEL}#sha256={STABLE_HASH}" data-requires-python="&gt;=3.11"'
+        withdrawn = f'href="{local}{YANKED_WHEEL}#sha256={YANKED_HASH}" data-yanked="Broken &amp; withdrawn"'
+        self.assertIn(stable.encode(), body)
+        self.assertIn(withdrawn.encode(), body)
+        self.assertNotIn(b'data-core-metadata="sha256=123"', body)
+        self.assertNotIn(b"https://files.example/", body)
+        self.assertEqual(STABLE_BYTES, self.assert_head_matches_get(local + STABLE_WHEEL))
+        self.assertEqual(YANKED_BYTES, self.assert_head_matches_get(local + YANKED_WHEEL))
+
+    def test_scoped_cache_does_not_replace_wheel_with_wrong_digest(self) -> None:
+        QuietHandler.wheel_arch = "x86_64"
+        self.wheel.with_name(YANKED_WHEEL).write_bytes(b"corrupted download")
+        body = self.assert_head_matches_get("/simple/demo-package/")
+        self.assertIn(f'https://files.example/{YANKED_WHEEL}#sha256={YANKED_HASH}'.encode(), body)
         self.assertIn(b'data-core-metadata="sha256=123"', body)
-        self.assertNotIn(f'href="/simple/demo-package/{yanked.name}"'.encode(), body)
+        self.assertNotIn(f'href="/simple/demo-package/{YANKED_WHEEL}'.encode(), body)
 
     def test_scoped_cache_serves_local_wheels_while_offline(self) -> None:
         QuietHandler.wheel_arch = "x86_64"
