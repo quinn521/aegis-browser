@@ -261,6 +261,9 @@ const selectsAndroid = path => path.startsWith('apps/browser/patches-android/')
   || path === browserCommonScript
   || path === 'apps/browser/scripts/fetch-chromium.sh'
   || path === 'apps/browser/scripts/fetch-chromium-detached.sh'
+  || path === 'apps/browser/scripts/fix-vpython-network.sh'
+  || path === 'apps/browser/scripts/local-pypi-proxy.py'
+  || path === 'apps/browser/scripts/fetch-toolchain_test.sh'
   || path.startsWith('.github/workflows/android-')
   || path.startsWith('scripts/ci/android-')
   || path.startsWith('scripts/ci/run-android-')

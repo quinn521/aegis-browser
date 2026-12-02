@@ -115,9 +115,6 @@ run_gclient_with_retries() {
   local delay=15
   while true; do
     printf '→ %s (attempt %s/%s)\n' "$operation" "$attempt" "$max" >&2
-    # Re-apply vpython pin fixes each attempt; provisioning may leave a new wheel bundle.
-    # shellcheck disable=SC1091
-    source "$ROOT_DIR/scripts/fix-vpython-network.sh" >&2 8>&- || return 1
     if "$@"; then
       return 0
     fi
@@ -133,12 +130,24 @@ run_gclient_with_retries() {
 }
 
 capture_probe_output() {
-  local result
-  result="$("$@")" || return
+  local result status=0
+  result="$("$@")" || status=$?
+  if (( status != 0 )); then
+    if [[ -n "$result" ]]; then printf '%s\n' "$result" >&2; fi
+    return "$status"
+  fi
   printf '%s\n' "$result"
 }
 
+prepare_vpython_network() {
+  # Retry provisioning after a failed bootstrap creates the requirements cache.
+  # The independent wheel proxy must not keep the Chromium site open.
+  # shellcheck disable=SC1091
+  source "$ROOT_DIR/scripts/fix-vpython-network.sh" 8>&-
+}
+
 probe_gclient_architecture() {
+  prepare_vpython_network >&2 || return
   # The gclient launcher selects vpython3 through PATH, including QEMU wrappers.
   capture_probe_output vpython3 -c '
 import platform
@@ -154,11 +163,12 @@ print({"amd64": "x64", "x86_64": "x64"}.get(machine, machine))
 '
 }
 
-run_fetch() {
-  # shellcheck disable=SC1091
-  source "$ROOT_DIR/scripts/fix-vpython-network.sh" 8>&-
-  echo "$CHROMIUM_ROOT" > "$MARKER"
+sync_checkout() {
+  prepare_vpython_network || return
+  gclient sync --gclientfile=.gclient --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"
+}
 
+run_fetch() {
   cd "$CHROMIUM_ROOT"
 
   if [[ "$SYNC_ONLY" -eq 1 && ! -d "$CHROMIUM_ROOT/src/.git" ]]; then
@@ -166,25 +176,38 @@ run_fetch() {
     exit 1
   fi
 
-  # Use the interpreter and the actual CIPD selector resolved by gclient's PATH.
-  # Do not change the checkout if the ARM64 environment mixes two toolchains.
-  local tool_arch="" gperf_package
-  if [[ "$(uname -s)" == Linux ]]; then
-    case "$(uname -m)" in
-      x86_64) tool_arch=x64 ;;
-      aarch64)
-        tool_arch="$(run_gclient_with_retries 'gclient host probe' probe_gclient_architecture)"
-        gperf_package="$(run_gclient_with_retries 'CIPD platform probe' capture_probe_output \
-          cipd expand-package-name 'infra/3pp/tools/gperf/${platform}')"
-        case "$tool_arch:$gperf_package" in
-          x64:infra/3pp/tools/gperf/linux-amd64|arm64:infra/3pp/tools/gperf/linux-arm64) ;;
-          *)
-            echo "gclient vpython and CIPD must use the same Linux architecture: $tool_arch / $gperf_package" >&2
-            return 1 ;;
-        esac ;;
+  # CIPD is independent of vpython and can select the wheel architecture first.
+  local host_arch tool_arch="" expected_arch gperf_package
+  host_arch="$(uname -m)"
+  if [[ "$(uname -s)" == Linux && ( "$host_arch" == aarch64 || "$host_arch" == x86_64 ) ]]; then
+    gperf_package="$(run_gclient_with_retries 'CIPD platform probe' capture_probe_output \
+      cipd expand-package-name 'infra/3pp/tools/gperf/${platform}')"
+    case "$host_arch:$gperf_package" in
+      *:infra/3pp/tools/gperf/linux-amd64)
+        expected_arch=x64
+        export AEGIS_VPYTHON_WHEEL_ARCH=x86_64
+        export AEGIS_WHEELHOUSE="${AEGIS_ANDROID_X64_WHEELHOUSE:-${AEGIS_WHEELHOUSE:-$CHROMIUM_ROOT/.aegis-wheels-android-x64}}"
+        export AEGIS_PYPI_PROXY_PORT="${AEGIS_ANDROID_X64_PYPI_PROXY_PORT:-${AEGIS_PYPI_PROXY_PORT:-4174}}"
+        ;;
+      aarch64:infra/3pp/tools/gperf/linux-arm64)
+        expected_arch=arm64
+        export AEGIS_VPYTHON_WHEEL_ARCH=aarch64
+        export AEGIS_WHEELHOUSE="${AEGIS_WHEELHOUSE:-$CHROMIUM_ROOT/.aegis-wheels-linux-arm64}"
+        export AEGIS_PYPI_PROXY_PORT="${AEGIS_PYPI_PROXY_PORT:-4175}"
+        ;;
+      *)
+        echo "Unsupported CIPD platform for this Linux host: $host_arch / $gperf_package" >&2
+        return 1
+        ;;
     esac
+    tool_arch="$(run_gclient_with_retries 'gclient host probe' probe_gclient_architecture)"
+    if [[ "$tool_arch" != "$expected_arch" ]]; then
+      echo "gclient vpython and CIPD must use the same Linux architecture: $tool_arch / $gperf_package" >&2
+      return 1
+    fi
   fi
 
+  echo "$CHROMIUM_ROOT" > "$MARKER"
   if [[ ! -d "$CHROMIUM_ROOT/src/.git" ]]; then
     echo "Bootstrapping chromium src (shallow tag ${VERSION})..."
     bootstrap_src_shallow
@@ -222,8 +245,7 @@ PYTHON
     git -C "$CHROMIUM_ROOT/src" update-index "$index_flag" -- DEPS
   fi
 
-  run_gclient_with_retries 'gclient sync' \
-    gclient sync --gclientfile=.gclient --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"
+  run_gclient_with_retries 'gclient sync' sync_checkout
 
   echo "Chromium tree ready at $CHROMIUM_ROOT/src"
   echo "Next:"

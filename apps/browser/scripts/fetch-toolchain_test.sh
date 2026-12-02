@@ -25,6 +25,31 @@ export AEGIS_FIX_VPYTHON_SOURCE_ONLY=1
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/fix-vpython-network.sh"
 
+(
+  uname() { printf '%s\n' "${TEST_PLATFORM:-Linux}"; }
+  flags="$(AEGIS_VPYTHON_WHEEL_ARCH=x86_64 pip_platform_args)"
+  [[ -z "$flags" ]] || fail 'Android pip download must use the verified x64 interpreter tags'
+  flags="$(AEGIS_VPYTHON_WHEEL_ARCH=aarch64 pip_platform_args)"
+  [[ -z "$flags" ]] || fail 'Explicit ARM pip selection must use the verified interpreter tags'
+  runner="$fixture_root/emulated-python"
+  printf '#!/bin/sh\nprintf "emulated %%s\\n" "$*"\n' > "$runner"
+  chmod +x "$runner"
+  actual="$(AEGIS_VPYTHON_WHEEL_RUNNER="$runner" run_wheel_python python3 -m pip --version)"
+  [[ "$actual" == 'emulated python3 -m pip --version' ]] || fail 'Wheel commands did not run in gclient userspace'
+
+  cache="$fixture_root/x64-vpython-cache"
+  cached="$cache/cpython+311/contents/bin/python3"
+  mkdir -p "$(dirname "$cached")"
+  touch "$cached"
+  cat > "$runner" <<'EOF'
+#!/bin/sh
+case "$1" in */cpython+311/*) exit 0 ;; *) exit 1 ;; esac
+EOF
+  VPYTHON_STORE_ROOTS=("$cache")
+  chosen="$(AEGIS_VPYTHON_WHEEL_ARCH=x86_64 AEGIS_VPYTHON_WHEEL_RUNNER="$runner" find_vpython_cpython)"
+  [[ "$chosen" == "$cached" ]] || fail 'x64 wheel helper did not select the cached vpython runtime'
+)
+
 project_root="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 browser_fetch_command="$(python3 - "$project_root/package.json" <<'PY'
 import json
@@ -38,6 +63,67 @@ if [[ "$browser_fetch_command" != \
       'pnpm --filter @gcsa-aegis/browser run fetch' ]]; then
   fail 'root browser:fetch must invoke the package script with explicit run'
 fi
+
+(
+  export AEGIS_RESTART_PYPI_PROXY=1
+  printf '12345\n' > "$WHEELHOUSE/.pypi-proxy-$PROXY_PORT.pid"
+  curl() { return 0; }
+  ps() { printf 'python3 %s/local-pypi-proxy.py --wheelhouse /another-wheelhouse --port %s\n' "$SCRIPT_DIR" "$PROXY_PORT"; }
+  kill() { fail 'Proxy restart signaled a different wheelhouse'; }
+  if ensure_proxy >/dev/null 2>&1; then
+    fail 'Proxy restart accepted a process from a different wheelhouse'
+  fi
+  if AEGIS_VPYTHON_WHEEL_ARCH=x86_64 AEGIS_RESTART_PYPI_PROXY=0 ensure_proxy >/dev/null 2>&1; then
+    fail 'Android proxy reused a listener without its wheelhouse identity'
+  fi
+  identity="$(python3 -B -c 'import hashlib, os, sys; print(hashlib.sha256(os.fsencode(os.path.realpath(sys.argv[1]))).hexdigest())' "$WHEELHOUSE")"
+  AEGIS_VPYTHON_WHEEL_ARCH=x86_64 verify_wheelhouse_proxy "X-Aegis-Wheelhouse: $identity"$'\nX-Aegis-Wheel-Arch: x86_64' ||
+    fail 'Android proxy rejected the selected wheelhouse identity'
+)
+
+(
+  export AEGIS_VPYTHON_WHEEL_ARCH=x86_64
+  uname() { printf 'Linux\n'; }
+  find_vpython_cpython() { printf '%s\n' python3.11; }
+  compatible_wheel_index() {
+    printf '.' >> "$fixture_root/index-count"
+    printf 'packaging==24.1\t%s\n' "$WHEELHOUSE/packaging-24.1-py3-none-any.whl"
+  }
+  run_wheel_python() {
+    printf '%s\n' "$*" >> "$fixture_root/prefetch-arguments"
+  }
+  touch "$WHEELHOUSE/numpy-1.23.5-cp311-cp311-manylinux2014_aarch64.whl"
+  printf '%s\n' 'numpy==1.23.5' 'packaging==24.1' > "$fixture_root/prefetch-requirements"
+  prefetch_requirements_wheels "$fixture_root/prefetch-requirements" >/dev/null
+  assert_file_contains "$fixture_root/prefetch-arguments" \
+    "python3.11 -m pip download --only-binary=:all: --no-deps numpy==1.23.5 -d $WHEELHOUSE" \
+    'Missing x64 wheel did not use the target interpreter native tags'
+  if grep -q 'packaging==24.1' "$fixture_root/prefetch-arguments"; then
+    fail 'A compatible cached wheel was downloaded again'
+  fi
+  [[ "$(cat "$fixture_root/index-count")" == . ]] || fail 'Wheel prefetch rescanned existing wheels after a download'
+)
+
+python3 -B - "$SCRIPT_DIR/local-pypi-proxy.py" "$fixture_root/cross-architecture" <<'PYTHON'
+from pathlib import Path
+from runpy import run_path
+import sys
+
+handler = object.__new__(run_path(sys.argv[1])["Handler"])
+handler.wheelhouse = Path(sys.argv[2])
+handler.wheelhouse.mkdir()
+native = "tool-1.0-cp311-cp311-manylinux2014_aarch64.whl"
+qemu = "tool-1.0-cp311-cp311-manylinux2014_x86_64.whl"
+shared = "tool-2.0-py3-none-any.whl"
+(handler.wheelhouse / native).touch()
+handler.wheel_arch = "x86_64"
+assert not handler._local_wheels("tool"), "ARM-only cache would hide upstream x64 wheels"
+for wheel in (qemu, shared):
+    (handler.wheelhouse / wheel).touch()
+assert {wheel.name for wheel in handler._local_wheels("tool")} == {qemu, shared}
+handler.wheel_arch = "aarch64"
+assert {wheel.name for wheel in handler._local_wheels("tool")} == {native, shared}
+PYTHON
 
 store_root="$fixture_root/vpython-store"
 wheels_req="$store_root/wheels+fixture/contents/requirements.txt"

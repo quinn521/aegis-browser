@@ -8,7 +8,9 @@ vpython uses pip --isolated with a single --index-url, so we must:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
+import tempfile
 import re
 import sys
 import urllib.error
@@ -21,6 +23,7 @@ PYPI = "https://pypi.org"
 
 class Handler(BaseHTTPRequestHandler):
     wheelhouse: Path
+    wheel_arch: str | None = None
 
     def log_message(self, fmt: str, *args) -> None:
         sys.stderr.write("[aegis-pypi] " + (fmt % args) + "\n")
@@ -102,6 +105,13 @@ class Handler(BaseHTTPRequestHandler):
         seen = set()
         uniq = []
         for w in out:
+            if self.wheel_arch is not None:
+                platforms = w.stem.rsplit("-", 1)[-1].split(".")
+                if not any(tag == "any" or
+                           (tag.startswith(("linux_", "manylinux", "musllinux"))
+                            and tag.endswith(f"_{self.wheel_arch}"))
+                           for tag in platforms):
+                    continue
             if w.name not in seen:
                 seen.add(w.name)
                 uniq.append(w)
@@ -292,6 +302,11 @@ class Handler(BaseHTTPRequestHandler):
     ) -> None:
         self.send_response(200)
         self.send_header("Content-Type", ctype)
+        if self.path.split("?", 1)[0] in {"/simple", "/simple/"}:
+            identity = hashlib.sha256(os.fsencode(self.wheelhouse.resolve())).hexdigest()
+            self.send_header("X-Aegis-Wheelhouse", identity)
+            if self.wheel_arch is not None:
+                self.send_header("X-Aegis-Wheel-Arch", self.wheel_arch)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if include_body:
@@ -303,9 +318,20 @@ def main() -> int:
     ap.add_argument("--wheelhouse", required=True)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=4173)
+    ap.add_argument("--wheel-arch", choices=("x86_64", "aarch64"))
     args = ap.parse_args()
     Handler.wheelhouse = Path(args.wheelhouse).resolve()
+    Handler.wheel_arch = args.wheel_arch
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    # Only the process that successfully bound this socket publishes a PID.
+    pid_file = Handler.wheelhouse / f".pypi-proxy-{args.port}.pid"
+    with tempfile.NamedTemporaryFile(mode="w", dir=pid_file.parent, delete=False) as temporary:
+        staging = Path(temporary.name)
+        temporary.write(f"{os.getpid()}\n")
+    try:
+        staging.replace(pid_file)
+    finally:
+        staging.unlink(missing_ok=True)
     print(
         f"aegis-pypi-proxy on http://{args.host}:{args.port}/simple/  "
         f"wheelhouse={Handler.wheelhouse}",

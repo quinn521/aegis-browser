@@ -136,6 +136,11 @@ solution, pass its mount as `--source` and the original installation root as `--
 The verifier checks that the mount and that site's `src` resolve to the same filesystem
 directory and expose the same package trees while it holds the site's lock.
 
+On Linux, sync verifies the selected CIPD client and vpython interpreter before
+changing Chromium. QEMU x64 and native ARM64 use separate wheel caches by default.
+An x64 sync uses the APK track's x64 wheelhouse and loopback proxy, which can be set
+with `AEGIS_ANDROID_X64_WHEELHOUSE` and `AEGIS_ANDROID_X64_PYPI_PROXY_PORT`.
+
 For offline verification, pass `--archives DIR` with the reference archives named
 `<instance-id>.cipd` and the original `resolved-versions.txt` produced by CIPD.
 The verifier checks the resolution file and reads installed registrations with the
