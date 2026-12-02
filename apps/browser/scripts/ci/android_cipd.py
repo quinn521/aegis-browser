@@ -461,7 +461,8 @@ def source_query(source, git):
     # These read-only queries must not run hooks from a reused checkout, even
     # when the caller's other Git configuration is deliberately isolated.
     git_command = [git, '--no-replace-objects', '-c', f'core.hooksPath={os.devnull}',
-                   '-c', 'core.fsmonitor=false', *scoped_git_trust(source, git, git_env), '-C', str(source)]
+                   '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false',
+                   *scoped_git_trust(source, git, git_env), '-C', str(source)]
     if 'GIT_CONFIG_GLOBAL' in os.environ:
         git_env['GIT_CONFIG_GLOBAL'] = os.devnull
 
