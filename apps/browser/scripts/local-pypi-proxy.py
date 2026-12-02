@@ -139,7 +139,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _local_file(self, path: str) -> Path | None:
         rel = path.lstrip("/")
-        if not rel or rel.endswith("/"):
+        # Logs, endpoint files and locks share the cache with public wheels.
+        if not rel or rel.endswith("/") or any(part.startswith(".") for part in Path(rel).parts):
             return None
         # /simple/<pkg>/<file.whl>
         candidate = self.wheelhouse / rel

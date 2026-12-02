@@ -625,6 +625,9 @@ print(json.dumps({s.targets[0].id: ast.literal_eval(s.value) for s in tree.body}
 CONFIG
 fi
 test "$1" = sync || exit 1
+if [ -n "${TEST_EXPECTED_PIN:-}" ]; then
+  case " $* " in *" --revision src@$TEST_EXPECTED_PIN "*) ;; *) exit 13 ;; esac
+fi
 test "$GCLIENT_FILE" = .gclient-other || exit 11
 case " $* " in *" --gclientfile"*) exit 2 ;; esac
 test -f "$GCLIENT_FILE" || exit 12
@@ -669,12 +672,14 @@ PYTHON"""),
             '  sleep 90 </dev/null >/dev/null 2>&1 &\n'
             '  echo "$!" > "$CHROMIUM_ROOT/proxy.pid"\nfi\n')
         proxy = self.site / 'proxy.pid'
+        fixture_url = 'https://example.invalid/src'
         env = {**os.environ, 'CHROMIUM_ROOT': str(self.site), 'DEPOT_TOOLS_DIR': str(tools),
+               'CHROMIUM_SRC_URL': fixture_url,
                'HOME': str(self.job), 'GCLIENT_FILE': '.gclient-other',
                'TEST_REAL_GCLIENT': str(tools / 'gclient'),
                'PATH': os.pathsep.join((str(wrappers), str(tools), os.environ['PATH']))}
         selected = self.site / '.gclient-other'
-        desktop = "solutions = [{'name': 'src'}]\n"
+        desktop = f"solutions = {[{'name': 'src', 'url': fixture_url}]!r}\n"
         selected.write_text(desktop)
         (self.site / '.gclient').write_text(desktop + "target_os = ['android']\n")
         unsupported = self.job / 'unsupported-site'
@@ -784,17 +789,22 @@ PYTHON"""),
                 pins.write_text('{}')
                 cold = self.job / 'cold-android'
                 cold.mkdir()
-                managed = {'name': 'src', 'url': mirror.as_uri(), 'managed': True, 'protocol_override': 'https'}
-                (cold / '.gclient-other').write_text(f"solutions = {[managed]!r}\ntarget_os = ['android']\n")
+                mirror_solution = {'name': 'src', 'url': mirror.as_uri() + '@refs/heads/fixture',
+                                   'protocol_override': 'https'}
+                config = cold / '.gclient-other'
                 (cold / 'proxy.pid').touch()  # The wheel setup is stubbed for this fixture.
                 cold_env = {**env, 'CHROMIUM_ROOT': str(cold), 'CHROMIUM_SRC_URL': mirror.as_uri(),
-                            'GCLIENT_MAX_ATTEMPTS': '1', 'FETCH_MAX_ATTEMPTS': '1'}
-                mismatch = subprocess.run(command[:-1], env={**cold_env, 'CHROMIUM_SRC_URL': self.source.as_uri()},
-                                          capture_output=True, timeout=30)
-                self.assertNotEqual(mismatch.returncode, 0)
-                self.assertIn(b'CHROMIUM_SRC_URL', mismatch.stderr)
-                self.assertFalse((cold / 'src').exists())
-                bootstrap = subprocess.run(command[:-1], env=cold_env, capture_output=True, timeout=30)
+                            'GCLIENT_MAX_ATTEMPTS': '1', 'FETCH_MAX_ATTEMPTS': '1', 'GIT_ALLOW_PROTOCOL': 'file'}
+                for managed in (True, False):
+                    solution = {**mirror_solution, 'managed': managed}
+                    config.write_text(f"solutions = {[solution]!r}\ntarget_os = ['android']\n")
+                    mismatch = subprocess.run(command[:-1], env={**cold_env, 'CHROMIUM_SRC_URL': self.source.as_uri()},
+                                              capture_output=True, timeout=30)
+                    self.assertNotEqual(mismatch.returncode, 0)
+                    self.assertIn(b'CHROMIUM_SRC_URL', mismatch.stderr)
+                    self.assertFalse((cold / 'src').exists())
+                bootstrap = subprocess.run(command[:-1], env={**cold_env, 'TEST_EXPECTED_PIN': android_commit},
+                                           capture_output=True, timeout=30)
                 self.assertEqual(bootstrap.returncode, 0, bootstrap.stderr + bootstrap.stdout)
                 self.assertEqual(cipd.run_tool(['git', '-C', str(cold / 'src'), 'remote', 'get-url', 'origin']).strip(),
                                  mirror.as_uri())
@@ -807,8 +817,8 @@ PYTHON"""),
                                                    android_commit, expected_deps)
                 native = {**env, 'TEST_GCLIENT_ARCH': 'arm64', 'TEST_SYNC_CIPD_PLATFORM': 'linux-arm64',
                           'GCLIENT_MAX_ATTEMPTS': '1'}
-                for config in (desktop + "target_os = ['android']\n",
-                               "solutions = [{'name': 'src', 'custom_vars': {'checkout_android': True}}]\n"):
+                override = {'name': 'src', 'url': fixture_url, 'custom_vars': {'checkout_android': True}}
+                for config in (desktop + "target_os = ['android']\n", f"solutions = {[override]!r}\n"):
                     selected.write_text(config)
                     marker = scripts.parent / '.chromium-root'
                     marker.unlink(missing_ok=True)
@@ -980,7 +990,7 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn(b'exactly one src solution', rejected.stderr)
             self.assertEqual(git('rev-parse', 'HEAD'), android_commit)
-        android = {'name': 'src', 'custom_vars': {'checkout_android': True}}
+        android = {'name': 'src', 'url': env['CHROMIUM_SRC_URL'], 'custom_vars': {'checkout_android': True}}
         for name, value in [('host_cpu', 'arm64'), ('host_os', 'mac'), ('checkout_x64', False),
                             ('checkout_linux', 'False'), ('non_git_source', False)]:
             with self.subTest(host_override=name):
@@ -998,8 +1008,8 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
                           'host_cpu': 'x64', 'host_os': 'linux', 'checkout_linux': 'True', 'checkout_x64': True}}]))
         allowed = fetch()
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
-        config.write_text("target_os = ['android']\nsolutions = [{'name': 'src', "
-                          "'custom_vars': {'checkout_android': False}}, {'name': 'sibling'}]\n")
+        desktop_src = {**android, 'custom_vars': {'checkout_android': False}}
+        config.write_text(f"target_os = ['android']\nsolutions = {[desktop_src, {'name': 'sibling'}]!r}\n")
         denied = fetch(TEST_GCLIENT_ARCH='arm64', TEST_SYNC_CIPD_PLATFORM='linux-arm64')
         self.assertNotEqual(denied.returncode, 0)
         self.assertIn(b'Android sync requires Linux x64 gclient and CIPD', denied.stderr)
@@ -1007,6 +1017,21 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
         selected = fetch()
         self.assertEqual(selected.returncode, 0, selected.stderr)
         self.assertEqual(git('rev-parse', 'HEAD'), desktop_commit)
+
+        # A warm, pinned checkout needs no network. Exercise gclient's URL and
+        # revision forms without contacting these fixture hosts.
+        for url, protocol, remote in (
+            ('http://example.invalid/src.git@refs/heads/main', 'https', 'https://example.invalid/src.git'),
+            ('ssh://build-user@example.invalid/~/src.git@stable', None, 'ssh://build-user@example.invalid/~/src.git'),
+            ('git@example.invalid:src.git', None, 'git@example.invalid:src.git'),
+            ('git@example.invalid:src.git@stable', None, 'git@example.invalid:src.git'),
+        ):
+            with self.subTest(solution=url):
+                src = {'name': 'src', 'url': url, 'managed': False, 'protocol_override': protocol}
+                config.write_text(f'solutions = {[src]!r}\n')
+                result = fetch(CHROMIUM_SRC_URL=remote, TEST_EXPECTED_PIN=desktop_commit)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(git('remote', 'get-url', 'origin'), remote)
 
     def migration_fixture(self):
         scripts = Path(cipd.__file__).resolve().parents[1]

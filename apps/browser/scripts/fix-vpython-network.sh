@@ -11,7 +11,7 @@ if [[ -z "${CHROMIUM_ROOT:-}" ]]; then
   source "$SCRIPT_DIR/common.sh"
 fi
 WHEELHOUSE="${AEGIS_WHEELHOUSE:-$CHROMIUM_ROOT/.aegis-wheels}"
-PYPI_PROXY_LOG="${AEGIS_PYPI_PROXY_LOG:-${CHROMIUM_ROOT}-pypi-proxy.log}"
+PYPI_PROXY_LOG="${AEGIS_PYPI_PROXY_LOG:-$WHEELHOUSE/.pypi-proxy.log}"
 PROXY_PORT="${AEGIS_PYPI_PROXY_PORT:-4173}"
 PROXY_ENDPOINT=""
 if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" && "${AEGIS_PYPI_PROXY_PORT:-0}" == 0 ]]; then

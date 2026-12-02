@@ -128,7 +128,7 @@ fi
 (
   # Exercise real loopback listeners while keeping the fixture offline.
   export AEGIS_USE_PUBLIC_PYPI=0 AEGIS_VPYTHON_WHEEL_ARCH=x86_64
-  unset AEGIS_PYPI_PROXY_PORT AEGIS_RESTART_PYPI_PROXY
+  unset AEGIS_PYPI_PROXY_PORT AEGIS_RESTART_PYPI_PROXY AEGIS_PYPI_PROXY_LOG
   export http_proxy=http://127.0.0.1:1
   export no_proxy=lower.example NO_PROXY=upper.example
   first="$fixture_root/first-wheel-cache"
@@ -149,7 +149,7 @@ fi
   trap stop_fixture_proxies EXIT
 
   run_proxy_fixture() (
-    export AEGIS_WHEELHOUSE="$1" AEGIS_PYPI_PROXY_LOG="$1.proxy.log"
+    export AEGIS_WHEELHOUSE="$1"
     # shellcheck disable=SC1091
     source "$SCRIPT_DIR/fix-vpython-network.sh"
     prepare_wheels() { return 0; }
@@ -167,7 +167,9 @@ fi
   wait "$first_setup" && wait "$parallel_setup" || fail 'Concurrent automatic proxy setup failed'
   cmp -s "$fixture_root/first-url" "$fixture_root/parallel-url" || fail 'Same wheel cache started two listeners'
   first_url="$(cat "$fixture_root/first-url")"
-  second_url="$(run_proxy_fixture "$second")"
+  [[ -f "$first/.pypi-proxy.log" ]] || fail 'Default proxy log was not created inside the wheel cache'
+  second_url="$(AEGIS_PYPI_PROXY_LOG="$second.proxy.log" run_proxy_fixture "$second")"
+  [[ -f "$second.proxy.log" && ! -e "$second/.pypi-proxy.log" ]] || fail 'Explicit proxy log was not used'
   [[ "$first_url" != "$second_url" ]] || fail 'Separate wheel caches share a default port'
   [[ "$(AEGIS_PYPI_PROXY_PORT=0 run_proxy_fixture "$first")" == "$first_url" ]] ||
     fail 'Explicit port zero did not reuse the automatic listener'

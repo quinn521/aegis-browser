@@ -238,6 +238,13 @@ class LocalHeadTest(unittest.TestCase):
         )
         self.assertEqual(b"fixture-wheel", wheel_body)
 
+    def test_runtime_log_is_excluded_from_local_downloads(self) -> None:
+        filename = ".pypi-proxy.log"
+        (self.wheelhouse / filename).write_text("fixture log")
+        handler = object.__new__(QuietHandler)
+        self.assertIsNone(handler._local_file("/" + filename))
+        self.assertEqual(self.wheel, handler._local_file("/simple/demo-package/" + self.wheel.name))
+
     def test_scoped_cache_includes_upstream_versions_and_abis(self) -> None:
         QuietHandler.wheel_arch = "x86_64"
         self.wheel.unlink()

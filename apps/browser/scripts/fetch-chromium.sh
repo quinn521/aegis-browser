@@ -293,14 +293,27 @@ solutions = config.get("solutions", [])
 if sum(solution["name"] == "src" for solution in solutions) != 1:
     sys.exit("Selected gclient configuration must contain exactly one src solution")
 src = next(solution for solution in solutions if solution["name"] == "src")
-if sys.argv[1] and src.get("managed", False):
-    url = src.get("url", "")
+if sys.argv[1]:
+    url = src.get("url")
+    if not isinstance(url, str) or not url:
+        sys.exit("Selected src solution must specify a repository URL")
     protocol = src.get("protocol_override")
     # gclient changes schemes on remote URLs only. Local mirrors keep their URL.
-    if url and protocol and not url.startswith("file://"):
+    if protocol and not url.startswith("file://"):
         url = re.sub(r"^[a-z]+(?=://)", lambda _: protocol, url)
-    if url != sys.argv[1]:
-        sys.exit("Set CHROMIUM_SRC_URL to the effective managed src solution URL before syncing")
+    # gclient_utils.SplitUrlRevision keeps SSH user names and strips the
+    # solution revision. The explicit src@ product pin applies in both modes.
+    if url.startswith("ssh:"):
+        match = re.fullmatch(r"(ssh://(?:[-.\w]+@)?[-\w:.]+/[-~\w./]+)(?:@.+)?", url)
+        if not match:
+            sys.exit("Unsupported SSH src solution URL")
+        url = match[1]
+    else:
+        repository, separator, _ = url.rpartition("@")
+        if separator and not (re.match(r"^\w+@", url) and "@" not in repository):
+            url = repository
+    if url.rstrip("/") != sys.argv[1].rstrip("/"):
+        sys.exit("Set CHROMIUM_SRC_URL to the effective src repository URL before syncing")
 profile = "desktop"
 for solution in solutions:
     variables = solution.get("custom_vars") or {}
