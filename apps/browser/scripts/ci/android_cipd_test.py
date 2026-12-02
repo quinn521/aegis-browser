@@ -11,6 +11,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -523,19 +524,30 @@ class AndroidCipdTests(unittest.TestCase):
         tools = self.job / 'depot_tools'
         tools.mkdir()
         for program, body in (
-            ('uname', 'if [ "$1" = -s ]; then echo Linux; else echo aarch64; fi'),
+            ('uname', 'if [ "$1" = -s ]; then echo Linux; else echo "${TEST_SYNC_HOST:-aarch64}"; fi'),
             ('vpython3', 'printf "%s\\n" x64'),
             ('gclient', """test "$1" = sync || exit 1
 case " $* " in *" --gclientfile=.gclient "*) ;; *) exit 2 ;; esac
 test "$PWD" = "$CHROMIUM_ROOT" || exit 3
 exec python3 - "$CHROMIUM_ROOT/.aegis-cipd.lock" <<'PYTHON'
-import fcntl, sys
+import fcntl, os, sys, time
+from pathlib import Path
+
 with open(sys.argv[1]) as fd:
     try:
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except BlockingIOError:
-        sys.exit(0)
-sys.exit("fetch lost its lock during gclient sync")
+        pass
+    else:
+        sys.exit("fetch lost its lock during gclient sync")
+if wait := os.environ.get("TEST_SYNC_WAIT"):
+    marker = Path(wait)
+    marker.touch()
+    deadline = time.monotonic() + 30
+    while not marker.with_suffix(".release").exists():
+        if time.monotonic() >= deadline:
+            sys.exit("timed out waiting for fixture sync release")
+        time.sleep(0.02)
 PYTHON"""),
         ):
             executable = tools / program
@@ -564,13 +576,46 @@ PYTHON"""),
                 os.kill(int(proxy.read_text()), 0)
                 self.assertEqual(self.deps.read_bytes(), expected_deps)
                 self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'H DEPS')
-                self.deps.write_bytes(expected_deps.replace(b'gperf/${{platform}}', b'gperf/linux-amd64'))
-                self.git('update-index', '--skip-worktree', '--', 'DEPS')
-                subprocess.run(['bash', str(scripts / 'fetch-chromium.sh')], env=env, check=True,
-                               capture_output=True, timeout=30)
-                self.assertEqual(self.deps.read_bytes(), expected_deps)
-                self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'H DEPS')
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for host in ('aarch64', 'x86_64'):
+                    with self.subTest(host=host):
+                        self.deps.write_bytes(expected_deps.replace(b'gperf/${{platform}}', b'gperf/linux-amd64'))
+                        self.git('update-index', '--skip-worktree', '--', 'DEPS')
+                        subprocess.run(['bash', str(scripts / 'fetch-chromium.sh')],
+                                       env={**env, 'TEST_SYNC_HOST': host}, check=True,
+                                       capture_output=True, timeout=30)
+                        self.assertEqual(self.deps.read_bytes(), expected_deps)
+                        self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'H DEPS')
+
+                # An abruptly stopped fetch parent must leave the lock owned
+                # by the active gclient, but the persistent proxy never owns it.
+                marker = self.job / 'sync-started'
+                release = marker.with_suffix('.release')
+                fetch = subprocess.Popen(['bash', str(scripts / 'fetch-chromium.sh')],
+                                         env={**env, 'TEST_SYNC_WAIT': str(marker)},
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    deadline = time.monotonic() + 20
+                    while not marker.exists() and fetch.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(marker.exists(), 'gclient did not start')
+                    fetch.kill()
+                    fetch.wait(timeout=10)
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    release.touch()
+                    if fetch.poll() is None:
+                        fetch.kill()
+                        fetch.wait(timeout=10)
+                deadline = time.monotonic() + 10
+                while True:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            self.fail('finished sync or its persistent proxy retained the site lock')
+                        time.sleep(0.02)
         finally:
             if proxy.exists():
                 os.kill(int(proxy.read_text()), signal.SIGTERM)
@@ -728,6 +773,18 @@ PYTHON"""),
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b'without symlinks', result.stderr)
 
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX site access')
+    def test_verified_sync_preserves_the_chromium_github_mirror(self):
+        config, enable = self.migration_fixture()
+        config.write_text("solutions = [{'name': 'src', 'url': 'https://github.com/chromium/chromium.git', "
+                          "'managed': False, 'custom_deps': {}, 'custom_vars': {}}]\n"
+                          "target_os = ['android']\n")
+        config.chmod(0o600)
+        enable('--verified-sync')
+        solution = ast.literal_eval(ast.parse(config.read_bytes()).body[0].value)[0]
+        self.assertEqual(solution['url'], 'https://github.com/chromium/chromium.git')
+        self.assertIs(solution['managed'], False)
 
     def test_stale_product_pin_fails_offline_before_profile_selection(self):
         with patch.object(cipd, 'PINS', self.pins):

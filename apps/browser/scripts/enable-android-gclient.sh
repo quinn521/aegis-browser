@@ -122,8 +122,12 @@ if verified:
     if not isinstance(configured, (list, tuple)) or len(configured) != 1 or not isinstance(configured[0], dict):
         sys.exit("Verified sync requires a single Chromium solution")
     sol = configured[0]
-    if (sol.get("name") != "src" or sol.get("url") not in ("https://chromium.googlesource.com/chromium/src",
-                                                           "https://chromium.googlesource.com/chromium/src.git")
+    chromium_remotes = {
+        "https://chromium.googlesource.com/chromium/src",
+        "https://chromium.googlesource.com/chromium/src.git",
+        "https://github.com/chromium/chromium.git",
+    }
+    if (sol.get("name") != "src" or sol.get("url") not in chromium_remotes
             or not isinstance(sol.get("managed", True), bool) or sol.get("deps_file", "DEPS") != "DEPS"
             or set(sol) - {"name", "url", "managed", "custom_deps", "custom_vars", "custom_hooks", "deps_file"}
             or sol.get("custom_hooks") or sol.get("custom_vars")):

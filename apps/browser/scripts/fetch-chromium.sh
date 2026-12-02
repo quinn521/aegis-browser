@@ -116,7 +116,7 @@ gclient_sync_with_retries() {
     # Re-apply vpython pin fixes each attempt — new wheel bundles may appear mid-sync.
     # shellcheck disable=SC1091
     # ROOT_DIR 在 common.sh 里已是绝对路径；cwd 此时已在 Chromium 根目录。
-    source "$ROOT_DIR/scripts/fix-vpython-network.sh"
+    source "$ROOT_DIR/scripts/fix-vpython-network.sh" 8>&-
     if gclient sync --gclientfile=.gclient --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"; then
       return 0
     fi
@@ -133,7 +133,7 @@ gclient_sync_with_retries() {
 
 run_fetch() {
   # shellcheck disable=SC1091
-  source "$ROOT_DIR/scripts/fix-vpython-network.sh"
+  source "$ROOT_DIR/scripts/fix-vpython-network.sh" 8>&-
   echo "$CHROMIUM_ROOT" > "$MARKER"
 
   cd "$CHROMIUM_ROOT"
@@ -152,12 +152,18 @@ run_fetch() {
   cd "$CHROMIUM_ROOT"
   echo "gclient sync to src@$COMMIT (deps still come from googlesource; proxy helps)..."
 
-  # Match the running depot_tools architecture. QEMU x64 must use the
-  # committed selector so the product pin and installed gperf agree.
-  if [[ "$(uname -m)" == aarch64 && -f "$CHROMIUM_ROOT/src/DEPS" ]]; then
-    local gclient_dir tool_arch index_flag
-    gclient_dir="$(dirname "$(command -v gclient)")"
-    tool_arch="$("$gclient_dir/vpython3" "$gclient_dir/detect_host_arch.py")"
+  # Restore a reused x64 checkout to the committed selector. On ARM64 the
+  # depot_tools probe distinguishes native tools from QEMU x64 tools.
+  local host_arch tool_arch
+  host_arch="$(uname -m)"
+  if [[ "$(uname -s)" == Linux && -f "$CHROMIUM_ROOT/src/DEPS" &&
+        ( "$host_arch" == aarch64 || "$host_arch" == x86_64 ) ]]; then
+    local gclient_dir index_flag
+    tool_arch=x64
+    if [[ "$host_arch" == aarch64 ]]; then
+      gclient_dir="$(dirname "$(command -v gclient)")"
+      tool_arch="$("$gclient_dir/vpython3" "$gclient_dir/detect_host_arch.py")"
+    fi
     case "$tool_arch" in
       arm64|x64) ;;
       *) echo "Unsupported depot_tools architecture: $tool_arch" >&2; return 1 ;;
@@ -195,10 +201,6 @@ PYTHON
   echo "  pnpm --filter @gcsa-aegis/browser build"
 }
 
-# Bash retains the lock while the function runs and closes its saved descriptor
-# on exec. Persistent helpers such as the wheel proxy can outlive the fetch.
-if [[ "$(uname -s)" == Linux ]]; then
-  (run_fetch 8>&-)
-else
-  run_fetch
-fi
+# The foreground sync inherits the site lock. The wheel setup runs with FD 8
+# closed so its independently managed proxy does not inherit the lock.
+run_fetch
