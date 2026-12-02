@@ -283,6 +283,31 @@ probe_site_config() {
 }
 
 read_sync_profile() {
+  # Pin selection and sync read this file separately. Both evaluations must
+  # depend only on the bytes that site_state checks under the lease.
+  python3 -ISB - "$1" <<'PYTHON' || return 1
+import ast
+import sys
+from pathlib import Path
+
+tree = ast.parse(Path(sys.argv[1]).read_bytes())
+data = (ast.Constant, ast.Tuple, ast.List, ast.Dict, ast.Load, ast.BinOp, ast.Add, ast.Mod)
+for stmt in tree.body:
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+        continue
+    if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+            and stmt.targets[0].id not in ("Str", "Var")):
+        sys.exit("Automatic Chromium pin selection requires a data-only gclient configuration")
+    for node in ast.walk(stmt.value):
+        if isinstance(node, data):
+            continue
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("Str", "Var"):
+            if len(node.args) == 1 and isinstance(node.args[0], ast.Constant) and not node.keywords:
+                continue
+        if isinstance(node, ast.Name) and node.id in ("Str", "Var"):
+            continue
+        sys.exit("Automatic Chromium pin selection requires a data-only gclient configuration")
+PYTHON
   run_gclient_with_retries 'gclient config probe' probe_site_config "$1" | python3 -ISB -c '
 import json, re, sys
 config = json.load(sys.stdin)

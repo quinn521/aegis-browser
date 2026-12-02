@@ -79,12 +79,8 @@ lock_chromium_cipd_site() {
     exit 1
   fi
   # A nested configuration helper must keep the caller's existing open-file lock.
-  local inherited="${AEGIS_CHROMIUM_SITE_LOCK_FD:-}"
-  if [[ -n "$inherited" || "$site_lock" -ef /dev/fd/8 ]]; then
-    # Build and sync pass their exclusive open-file description to children.
-    # A read-only child must never convert that lease to a shared lock.
-    mode=exclusive
-  fi
+  local inherited="${AEGIS_CHROMIUM_SITE_LOCK_FD:-}" reused=0 held_mode
+  if [[ -n "$inherited" || "$site_lock" -ef /dev/fd/8 ]]; then reused=1; fi
   if [[ -n "$inherited" && "$inherited" != 8 ]]; then
     [[ "$inherited" =~ ^([3-9]|[1-9][0-9]+)$ ]] || return 1
     # Move, rather than duplicate, the lease so closing FD 8 in a long-lived
@@ -98,7 +94,7 @@ lock_chromium_cipd_site() {
       exec 8<> "$site_lock" || return 1
     fi
   fi
-  python3 -ISB - "$site_lock" "$mode" <<'PYTHON' || return 1
+  held_mode="$(python3 -ISB - "$site_lock" "$mode" "$reused" "${AEGIS_CHROMIUM_SITE_LOCK_MODE:-}" <<'PYTHON'
 import fcntl
 import os
 import stat
@@ -107,12 +103,29 @@ import sys
 entry = os.fstat(8)
 if not stat.S_ISREG(entry.st_mode) or not os.path.samestat(entry, os.lstat(sys.argv[1])):
     sys.exit(f'Invalid Chromium site lock: {sys.argv[1]}')
+requested, reused, hint = sys.argv[2:]
+mode = requested
+if reused == "1":
+    if sys.platform.startswith("linux"):
+        # fdinfo identifies the lease on this open-file description across exec.
+        with open("/proc/self/fdinfo/8") as info:
+            locks = [line.split()[4] for line in info if line.startswith("lock:") and " FLOCK " in line]
+        if locks not in (["READ"], ["WRITE"]):
+            sys.exit("Inherited Chromium site descriptor has no verifiable flock")
+        mode = "shared" if locks == ["READ"] else "exclusive"
+    else:
+        # Older producer wrappers pass an exclusive lease without a mode.
+        mode = hint or "exclusive"
+    if mode not in ("shared", "exclusive") or (mode == "shared" and requested != "shared"):
+        sys.exit("Source changes require an exclusive inherited Chromium site lock")
 try:
-    mode = fcntl.LOCK_SH if sys.argv[2] == "shared" else fcntl.LOCK_EX
-    fcntl.flock(8, mode | fcntl.LOCK_NB)
+    fcntl.flock(8, (fcntl.LOCK_SH if mode == "shared" else fcntl.LOCK_EX) | fcntl.LOCK_NB)
 except BlockingIOError:
     sys.exit(f'Another Chromium sync or CIPD verification holds {sys.argv[1]}')
+print(mode)
 PYTHON
+)" || return 1
+  export AEGIS_CHROMIUM_SITE_LOCK_MODE="$held_mode"
   if [[ -d "$CHROMIUM_ROOT/src" && -r /proc/self/mountinfo ]]; then
     local physical_site
     physical_site="$(cd -P -- "$CHROMIUM_ROOT" && pwd -P)" || return 1

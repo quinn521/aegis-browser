@@ -572,6 +572,21 @@ class AndroidCipdTests(unittest.TestCase):
             with lock.open('r') as inventory:
                 fcntl.flock(inventory, fcntl.LOCK_SH)
                 subprocess.run(args, env=env, check=True, capture_output=True, timeout=10)
+                with lock.open('r') as reader:
+                    fcntl.flock(reader, fcntl.LOCK_SH)
+                    inherited = {**env, 'AEGIS_CHROMIUM_SITE_LOCK_FD': str(reader.fileno()),
+                                 'AEGIS_CHROMIUM_SITE_LOCK_MODE': 'shared'}
+                    subprocess.run(args, env=inherited, pass_fds=(reader.fileno(),),
+                                   check=True, capture_output=True, timeout=10)
+                    denied = subprocess.run(['bash', '-c', 'source "$1" && lock_chromium_cipd_site',
+                                             'fixture', str(common)], env=inherited, pass_fds=(reader.fileno(),),
+                                            capture_output=True, timeout=10)
+                    self.assertNotEqual(denied.returncode, 0)
+                    self.assertIn(b'exclusive inherited', denied.stderr)
+                    fcntl.flock(inventory, fcntl.LOCK_UN)
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(inventory, fcntl.LOCK_SH)
                 package = subprocess.run(['bash', str(common.with_name('package-android.sh'))],
                                          env=env, capture_output=True, timeout=10)
                 self.assertNotEqual(package.returncode, 0)
@@ -921,6 +936,16 @@ PYTHON"""),
                     self.assertIn(b'gclient configuration changed during sync', changed.stderr)
                     self.assertFalse(synced.exists())
                     selected.write_text(desktop)
+
+                # A second evaluation must not depend on mutable files outside the selected config.
+                settings = self.site / 'local-targets'
+                settings.write_text('android')
+                selected.write_text(desktop + "target_os = [open('local-targets').read()]\n")
+                dynamic = subprocess.run(command, env={**env, 'GCLIENT_MAX_ATTEMPTS': '1'},
+                                         capture_output=True, timeout=30)
+                self.assertNotEqual(dynamic.returncode, 0)
+                self.assertIn(b'data-only gclient configuration', dynamic.stderr)
+                selected.write_text(desktop)
 
                 # Seed a distinct Android commit and tag in an offline mirror.
                 mirror = self.job / 'chromium-mirror'

@@ -272,6 +272,7 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd):
            'AEGIS_ANDROID_VERSION_NAME': identity['version'], 'AEGIS_ANDROID_VERSION_CODE': identity['build']}
     if lock_fd is not None:
         env['AEGIS_CHROMIUM_SITE_LOCK_FD'] = str(lock_fd)
+        env['AEGIS_CHROMIUM_SITE_LOCK_MODE'] = 'exclusive'
     subprocess.run(['bash', str(ROOT / 'apps/browser/scripts/build-android.sh'), '--app-bundle', plan['profile']],
                    cwd=ROOT, env=env, check=True, pass_fds=() if lock_fd is None else (lock_fd,))
     require(source_identity() == identity, 'Android producer source changed during the build')

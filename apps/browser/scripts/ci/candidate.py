@@ -220,16 +220,17 @@ def windows_system_executable(name):
     return str(executable)
 
 
-def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, site_fd=None):
+def run(command, cwd, log, disk_path, minimum, *, allow_path_lookup=True, site_fd=None):
     argv = command_argv(command, allow_path_lookup=allow_path_lookup)
     with log.open('w', encoding='utf-8') as stream:
         options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
         if site_fd is not None:
-            options.update(pass_fds=(site_fd,), env={**os.environ, 'AEGIS_CHROMIUM_SITE_LOCK_FD': str(site_fd)})
+            options.update(pass_fds=(site_fd,), env={**os.environ, 'AEGIS_CHROMIUM_SITE_LOCK_FD': str(site_fd),
+                                                    'AEGIS_CHROMIUM_SITE_LOCK_MODE': 'exclusive'})
         process = subprocess.Popen(argv, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, shell=False, **options)
         started = time.monotonic()
         while process.poll() is None:
-            if shutil.disk_usage(source).free < minimum * 1024**3 or time.monotonic() - started > 23 * 3600:
+            if shutil.disk_usage(disk_path).free < minimum * 1024**3 or time.monotonic() - started > 23 * 3600:
                 if os.name == 'nt':
                     subprocess.run([windows_system_executable('taskkill.exe'), '/PID',
                                     str(process.pid), '/T', '/F'], check=False)
@@ -337,9 +338,11 @@ def build(name, evidence, *, mac_upstream=False):
         with candidate_checkout(lock, name == 'android', source=src) as site_fd:
             if name == 'android':
                 src = site / 'src'
-            if shutil.disk_usage(src).free < minimum * 1024**3:
+            out = src / 'out' / out_name
+            output_volume = next(path for path in (out, *out.parents) if path.exists())
+            if shutil.disk_usage(output_volume).free < minimum * 1024**3:
                 raise ValueError('可用空间不足；不会自动清理源码、缓存或旧产物')
-            output_lock = src / 'out' / out_name / '.aegis/build.lock'
+            output_lock = out / '.aegis/build.lock'
             if output_lock.exists() or output_lock.is_symlink():
                 raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
             apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log', site_fd=site_fd)
@@ -347,7 +350,6 @@ def build(name, evidence, *, mac_upstream=False):
             v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')
             apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log', site_fd=site_fd)
             v8_tree = verify_tree(src / 'v8', v8_base, patches / 'v8')
-            out = src / 'out' / out_name
             out.mkdir(parents=True, exist_ok=True)
             tracking = out / '.aegis-ci'
             tracking.mkdir(exist_ok=True)
@@ -383,9 +385,9 @@ def build(name, evidence, *, mac_upstream=False):
                     targets.append('mini_installer')
                 if name == 'android':
                     targets = ['chrome_public_apk', 'aegis_agent_core_unittests']
-                run([gn, 'gen', out, '--check'], src, evidence / 'gn.log', src, minimum, site_fd=site_fd)
+                run([gn, 'gen', out, '--check'], src, evidence / 'gn.log', out, minimum, site_fd=site_fd)
                 run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src,
-                    evidence / 'build.log', src, minimum, site_fd=site_fd)
+                    evidence / 'build.log', out, minimum, site_fd=site_fd)
                 result['build'] = 'passed'
                 if name != 'android':
                     for target in targets[1:3]:
@@ -419,7 +421,7 @@ def build(name, evidence, *, mac_upstream=False):
                 receipt = evidence / 'acceptance.json'
                 run([*acceptance, '--artifact', artifact, '--source', src, '--out', out, '--evidence', evidence,
                      '--receipt', receipt, '--run-id', run_id,
-                     '--baseline', evidence / 'feature-baseline.json'], src, evidence / 'acceptance.log', src, minimum,
+                     '--baseline', evidence / 'feature-baseline.json'], src, evidence / 'acceptance.log', evidence, minimum,
                     allow_path_lookup=False, site_fd=site_fd)
                 accepted = json.loads(receipt.read_text())
                 validate_receipt(accepted, result['artifactSha256'], run_id)

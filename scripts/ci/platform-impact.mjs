@@ -260,6 +260,9 @@ const selectsAndroid = path => path.startsWith('apps/browser/patches-android/')
   || (path.startsWith('apps/browser/scripts/') && path.toLowerCase().includes('android'))
   || path === browserCommonScript
   || path === 'apps/browser/scripts/fetch-chromium.sh'
+  || path === 'apps/browser/scripts/seed-webui-patch.sh'
+  || path === 'apps/browser/scripts/seed-overlay-patch.sh'
+  || path === 'apps/browser/scripts/apply-patches.sh'
   || path === 'apps/browser/scripts/fetch-chromium-detached.sh'
   || path === 'apps/browser/scripts/fix-vpython-network.sh'
   || path === 'apps/browser/scripts/local-pypi-proxy.py'

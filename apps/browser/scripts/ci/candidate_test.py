@@ -171,11 +171,21 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                   patch.object(ci.platform, 'machine', return_value='x86_64'),
                   patch.object(ci, 'candidate_pin', return_value=({}, root)),
                   patch.object(ci, 'candidate_checkout') as lease,
-                  patch.object(ci.shutil, 'disk_usage', return_value=SimpleNamespace(free=200 * 1024**3)),
+                  patch.object(ci.shutil, 'disk_usage', return_value=SimpleNamespace(free=200 * 1024**3)) as usage,
                   patch.object(ci, 'apply_if_base') as apply):
                 with self.assertRaisesRegex(ValueError, '禁止并行编译'):
                     ci.build('android', evidence)
                 lease.return_value.__enter__.assert_called_once()
+                usage.assert_called_once_with(site / 'src/out/AegisAndroid')
+                apply.assert_not_called()
+                lock.rmdir()
+                lock.parent.rmdir()
+                lock.parent.parent.rmdir()
+                usage.reset_mock()
+                usage.return_value = SimpleNamespace(free=0)
+                with self.assertRaisesRegex(ValueError, '可用空间不足'):
+                    ci.build('android', evidence)
+                usage.assert_called_once_with(site / 'src/out')
                 apply.assert_not_called()
 
     def test_candidate_workflow_routes_to_supported_host_architectures(self):

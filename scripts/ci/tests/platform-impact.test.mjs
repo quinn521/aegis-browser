@@ -384,6 +384,7 @@ test('paths select platforms and commit types select stage depth', () => {
     const unknownGuide = pr(() => save('docs/development/android-github-public-releases-notes.md', 'notes'), 'docs: add release notes');
     assert.deepEqual(route(unknownGuide), {...androidRoute, android: false, macos: true, deep: false});
     for (const path of [commonScript, 'apps/browser/scripts/fetch-chromium.sh', 'apps/browser/scripts/fetch-chromium-detached.sh',
+      'apps/browser/scripts/seed-webui-patch.sh', 'apps/browser/scripts/seed-overlay-patch.sh', 'apps/browser/scripts/apply-patches.sh',
       'apps/browser/scripts/fix-vpython-network.sh', 'apps/browser/scripts/fetch-toolchain_test.sh']) {
       const sharedSetup = pr(() => save(path, 'updated'), 'fix: repair browser setup');
       assert.deepEqual(route(sharedSetup), {...androidRoute, macos: true, linux: true}, path);
