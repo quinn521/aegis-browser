@@ -187,12 +187,22 @@ class AndroidCipdTests(unittest.TestCase):
 
     def test_registered_site_cannot_lend_registrations_to_a_separate_checkout(self):
         original = self.source
-        self.source = shutil.copytree(original, self.job.parent / f'{self.job.name}-foreign')
-        self.addCleanup(shutil.rmtree, self.source)
-        self.assertEqual(self.git('rev-parse', 'HEAD'), self.commit_id)
-        self.assertEqual((self.source / self.payload.relative_to(original)).read_bytes(), self.payload.read_bytes())
-        with self.assertRaisesRegex(ValueError, 'does not name the registered CIPD source'):
-            self.verify(site_root=self.site)
+        with tempfile.TemporaryDirectory() as temp:
+            self.source = shutil.copytree(original, Path(temp).resolve() / 'foreign')
+            self.assertEqual(self.git('rev-parse', 'HEAD'), self.commit_id)
+            self.assertEqual((self.source / self.payload.relative_to(original)).read_bytes(), self.payload.read_bytes())
+            with self.assertRaisesRegex(ValueError, 'does not name the registered CIPD source'):
+                self.verify(site_root=self.site)
+            self.assertEqual(list(self.job.iterdir()), [])
+
+    def test_package_mounts_must_match_the_registered_view(self):
+        original = self.source
+        with tempfile.TemporaryDirectory() as temp:
+            self.source = shutil.copytree(original, Path(temp).resolve() / 'mounted')
+            # Model different package trees mounted under the same source root.
+            with (patch.object(cipd, 'registered_source_identity', return_value=original.stat()),
+                  self.assertRaisesRegex(ValueError, 'CIPD package view differs from the registered site')):
+                self.verify(site_root=self.site)
         self.assertEqual(list(self.job.iterdir()), [])
 
     def test_registered_source_cannot_be_replaced_before_publication(self):
@@ -541,7 +551,9 @@ class AndroidCipdTests(unittest.TestCase):
     exit 3
   fi
 fi
-printf '%s\\n' x64"""),
+test "$1" = -c || exit 4
+exec python3 -c 'import platform, sys; platform.machine = lambda: "x86_64"; exec(sys.argv[1])' "$2"
+"""),
             ('sleep', 'if [ "$1" != 15 ]; then exec /bin/sleep "$@"; fi'),
             ('gclient', """test "$1" = sync || exit 1
 case " $* " in *" --gclientfile=.gclient "*) ;; *) exit 2 ;; esac
@@ -573,6 +585,9 @@ PYTHON"""),
         native = tools / 'vpython3'
         native.write_text('#!/bin/sh\nprintf "%s\\n" arm64\n')
         native.chmod(0o755)
+        launcher = wrappers / 'gclient'
+        launcher.write_text('#!/bin/sh\nexec "$TEST_REAL_GCLIENT" "$@"\n')
+        launcher.chmod(0o755)
         self.git('remote', 'add', 'origin', 'https://example.invalid/src')
         (scripts / 'fix-vpython-network.sh').write_text(
             'if [[ ! -f "$CHROMIUM_ROOT/proxy.pid" ]]; then\n'
@@ -581,6 +596,7 @@ PYTHON"""),
         proxy = self.site / 'proxy.pid'
         env = {**os.environ, 'CHROMIUM_ROOT': str(self.site), 'DEPOT_TOOLS_DIR': str(self.job / 'not-provisioned'),
                'HOME': str(self.job), 'GCLIENT_FILE': '.gclient-other',
+               'TEST_REAL_GCLIENT': str(tools / 'gclient'),
                'PATH': os.pathsep.join((str(wrappers), str(tools), os.environ['PATH']))}
         lock = self.site / '.aegis-cipd.lock'
         try:

@@ -133,9 +133,20 @@ run_gclient_with_retries() {
 }
 
 probe_gclient_architecture() {
-  local tools="$1" result
-  # gclient launches vpython3 from PATH, which may select a QEMU wrapper.
-  result="$(vpython3 "$tools/detect_host_arch.py")" || return
+  local result
+  # The gclient launcher selects vpython3 through PATH, including QEMU wrappers.
+  result="$(vpython3 -c '
+import platform
+import struct
+import sys
+
+machine = platform.machine().lower()
+if struct.calcsize("P") != 8:
+    sys.exit("Chromium sync requires a 64-bit vpython interpreter")
+if machine.startswith("aarch64"):
+    machine = "arm64"
+print({"amd64": "x64", "x86_64": "x64"}.get(machine, machine))
+')" || return
   printf '%s\n' "$result"
 }
 
@@ -166,11 +177,10 @@ run_fetch() {
   host_arch="$(uname -m)"
   if [[ "$(uname -s)" == Linux && -f "$CHROMIUM_ROOT/src/DEPS" &&
         ( "$host_arch" == aarch64 || "$host_arch" == x86_64 ) ]]; then
-    local gclient_dir index_flag
+    local index_flag
     tool_arch=x64
     if [[ "$host_arch" == aarch64 ]]; then
-      gclient_dir="$(dirname "$(command -v gclient)")"
-      tool_arch="$(run_gclient_with_retries 'gclient host probe' probe_gclient_architecture "$gclient_dir")"
+      tool_arch="$(run_gclient_with_retries 'gclient host probe' probe_gclient_architecture)"
     fi
     case "$tool_arch" in
       arm64|x64) ;;

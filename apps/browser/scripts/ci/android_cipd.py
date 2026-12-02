@@ -493,6 +493,18 @@ def checked_source_head(source, git, chromium_commit, deps_blob, required=None):
     return head
 
 
+def check_registered_package_view(source, site, snapshots):
+    registered = site / 'src'
+    if source != registered:
+        for subdir, before in snapshots.items():
+            try:
+                view = directory_snapshot(package_directory(registered, subdir))
+            except (FileNotFoundError, NotADirectoryError) as error:
+                raise ValueError(f'CIPD package view differs from the registered site: {subdir}') from error
+            if view != before:
+                raise ValueError(f'CIPD package view differs from the registered site: {subdir}')
+
+
 def verify_installation(source, site, profile, chromium_commit, expected_head, pins, archives, git, cipd, staging):
     required = required_packages(pins, profile)
     source_head = checked_source_head(source, git, chromium_commit, pins['depsBlob'], required)
@@ -501,6 +513,7 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
     if archives is not None:
         check_offline_resolutions(archives / 'resolved-versions.txt', pins, required)
     snapshots = {subdir: directory_snapshot(package_directory(source, subdir)) for subdir in required}
+    check_registered_package_view(source, site, snapshots)
     with tempfile.TemporaryDirectory(prefix='aegis-cipd-', dir=staging.parent) as temp:
         temp = Path(temp)
         inventory = temp / 'installed.json'
@@ -547,6 +560,7 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
         final = json.loads(inventory.read_text(encoding='utf-8'))['result']
         if any(registered.get(subdir) != final.get(subdir) for subdir in required):
             raise ValueError('Android CIPD registration changed during verification')
+    check_registered_package_view(source, site, snapshots)
     encoded = json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()
     if checked_source_head(source, git, chromium_commit, pins['depsBlob']) != source_head:
         raise ValueError('Chromium HEAD changed during verification')
