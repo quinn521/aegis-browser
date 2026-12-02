@@ -456,6 +456,7 @@ def source_query(source, git):
     git_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
 
     git_env['GIT_NO_LAZY_FETCH'] = '1'
+    git_env['GIT_GRAFT_FILE'] = os.devnull
     git_env['GIT_OPTIONAL_LOCKS'] = '0'
     # These read-only queries must not run hooks from a reused checkout, even
     # when the caller's other Git configuration is deliberately isolated.

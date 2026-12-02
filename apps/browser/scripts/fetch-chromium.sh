@@ -132,10 +132,15 @@ run_gclient_with_retries() {
   done
 }
 
-probe_gclient_architecture() {
+capture_probe_output() {
   local result
+  result="$("$@")" || return
+  printf '%s\n' "$result"
+}
+
+probe_gclient_architecture() {
   # The gclient launcher selects vpython3 through PATH, including QEMU wrappers.
-  result="$(vpython3 -c '
+  capture_probe_output vpython3 -c '
 import platform
 import struct
 import sys
@@ -146,8 +151,7 @@ if struct.calcsize("P") != 8:
 if machine.startswith("aarch64"):
     machine = "arm64"
 print({"amd64": "x64", "x86_64": "x64"}.get(machine, machine))
-')" || return
-  printf '%s\n' "$result"
+'
 }
 
 run_fetch() {
@@ -157,11 +161,31 @@ run_fetch() {
 
   cd "$CHROMIUM_ROOT"
 
+  if [[ "$SYNC_ONLY" -eq 1 && ! -d "$CHROMIUM_ROOT/src/.git" ]]; then
+    echo "No checkout found; refusing --sync-only. Run without the flag first."
+    exit 1
+  fi
+
+  # Use the interpreter and the actual CIPD selector resolved by gclient's PATH.
+  # Do not change the checkout if the ARM64 environment mixes two toolchains.
+  local tool_arch="" gperf_package
+  if [[ "$(uname -s)" == Linux ]]; then
+    case "$(uname -m)" in
+      x86_64) tool_arch=x64 ;;
+      aarch64)
+        tool_arch="$(run_gclient_with_retries 'gclient host probe' probe_gclient_architecture)"
+        gperf_package="$(run_gclient_with_retries 'CIPD platform probe' capture_probe_output \
+          cipd expand-package-name 'infra/3pp/tools/gperf/${platform}')"
+        case "$tool_arch:$gperf_package" in
+          x64:infra/3pp/tools/gperf/linux-amd64|arm64:infra/3pp/tools/gperf/linux-arm64) ;;
+          *)
+            echo "gclient vpython and CIPD must use the same Linux architecture: $tool_arch / $gperf_package" >&2
+            return 1 ;;
+        esac ;;
+    esac
+  fi
+
   if [[ ! -d "$CHROMIUM_ROOT/src/.git" ]]; then
-    if [[ "$SYNC_ONLY" -eq 1 ]]; then
-      echo "No checkout found; refusing --sync-only. Run without the flag first."
-      exit 1
-    fi
     echo "Bootstrapping chromium src (shallow tag ${VERSION})..."
     bootstrap_src_shallow
   else
@@ -171,21 +195,8 @@ run_fetch() {
   cd "$CHROMIUM_ROOT"
   echo "gclient sync to src@$COMMIT (deps still come from googlesource; proxy helps)..."
 
-  # Restore a reused x64 checkout to the committed selector. On ARM64 the
-  # depot_tools probe distinguishes native tools from QEMU x64 tools.
-  local host_arch tool_arch
-  host_arch="$(uname -m)"
-  if [[ "$(uname -s)" == Linux && -f "$CHROMIUM_ROOT/src/DEPS" &&
-        ( "$host_arch" == aarch64 || "$host_arch" == x86_64 ) ]]; then
+  if [[ -n "$tool_arch" && -f "$CHROMIUM_ROOT/src/DEPS" ]]; then
     local index_flag
-    tool_arch=x64
-    if [[ "$host_arch" == aarch64 ]]; then
-      tool_arch="$(run_gclient_with_retries 'gclient host probe' probe_gclient_architecture)"
-    fi
-    case "$tool_arch" in
-      arm64|x64) ;;
-      *) echo "Unsupported depot_tools architecture: $tool_arch" >&2; return 1 ;;
-    esac
     index_flag="$(python3 -ISB - "$CHROMIUM_ROOT/src" "$tool_arch" <<'PYTHON'
 from pathlib import Path
 import subprocess

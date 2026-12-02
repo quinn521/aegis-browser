@@ -164,6 +164,15 @@ class AndroidCipdTests(unittest.TestCase):
         self.assertEqual(query('config', '--get', 'core.hooksPath'), os.devnull)
         self.assertEqual(query('config', '--get', 'core.fsmonitor'), 'false')
 
+    def test_source_verification_uses_original_commit_parents(self):
+        (self.source / 'patch').touch()
+        self.git('add', '--', 'patch')
+        self.commit()
+        head = self.git('rev-parse', 'HEAD')
+        grafts = self.source / '.git/info/grafts'
+        grafts.write_text(head + '\n')
+        self.assertEqual(self.verify(expected_head=head)['sourceHead'], head)
+
     def test_source_verification_head_is_required_after_sync(self):
         (self.source / 'patch').touch()
         self.git('add', 'patch')
@@ -554,6 +563,10 @@ fi
 test "$1" = -c || exit 4
 exec python3 -c 'import platform, sys; platform.machine = lambda: "x86_64"; exec(sys.argv[1])' "$2"
 """),
+            ('cipd', """test "$1" = expand-package-name || exit 5
+test "$2" = 'infra/3pp/tools/gperf/${platform}' || exit 6
+printf 'infra/3pp/tools/gperf/%s\\n' "${TEST_SYNC_CIPD_PLATFORM:-linux-amd64}"
+"""),
             ('sleep', 'if [ "$1" != 15 ]; then exec /bin/sleep "$@"; fi'),
             ('gclient', """test "$1" = sync || exit 1
 case " $* " in *" --gclientfile=.gclient "*) ;; *) exit 2 ;; esac
@@ -629,6 +642,14 @@ PYTHON"""),
                             self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'S DEPS')
                             self.assertEqual(attempts.read_text().splitlines(), ['probe'])
                             attempts.unlink()
+                            mixed = subprocess.run(['bash', str(scripts / 'fetch-chromium.sh')],
+                                                   env={**env, 'TEST_SYNC_HOST': host,
+                                                        'TEST_SYNC_CIPD_PLATFORM': 'linux-arm64'},
+                                                   capture_output=True, timeout=30)
+                            self.assertNotEqual(mixed.returncode, 0)
+                            self.assertIn(b'gclient vpython and CIPD must use the same Linux architecture', mixed.stderr)
+                            self.assertIn(b'gperf/linux-amd64', self.deps.read_bytes())
+                            self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'S DEPS')
                         result = subprocess.run(['bash', str(scripts / 'fetch-chromium.sh')],
                                                 env=probe_env, capture_output=True, timeout=30)
                         self.assertEqual(result.returncode, 0, result.stderr)
