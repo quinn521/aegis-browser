@@ -694,9 +694,24 @@ class ProtectedValues {
       return;
     }
 
-    if (HandleBracketedQueryTarget(encoded, form_decoded, form_literal))
+    auto target = form_decoded.substr(form_decoded.find(form_literal),
+                                      form_literal.size());
+    const auto unprefixed = WithoutTargetTransport(target);
+    if (unprefixed.starts_with('[')) {
+      const auto close = unprefixed.find(']');
+      if (close != unprefixed.npos &&
+          unprefixed.substr(close + 1).starts_with('@')) {
+        // Resolve grouped userinfo before splitting the endpoint from notes.
+        target = unprefixed.substr(close + 2);
+        const auto prefix = PrefixBeforeDecodedOffset(
+            encoded, target.data() - form_decoded.data());
+        if (prefix.find_first_of("/?#\\") != prefix.npos)
+          return;
+      }
+    }
+    if (HandleBracketedQueryTarget(encoded, form_decoded, target))
       return;
-    AddBareQueryTarget(encoded, form_decoded, form_literal);
+    AddBareQueryTarget(encoded, form_decoded, target);
   }
 
   void AddBareQueryTarget(std::string_view encoded,
@@ -711,30 +726,18 @@ class ProtectedValues {
         unprefixed.size() != target.size() &&
         !std::ranges::all_of(unprefixed, base::IsAsciiDigit<char>);
     const auto decoded_target = has_transport_prefix ? unprefixed : target;
-    const auto offset =
-        form_decoded.find(trimmed) + (decoded_target.data() - target.data());
+    const auto offset = decoded_target.data() - form_decoded.data();
     const auto raw_end =
         PrefixBeforeDecodedOffset(encoded, offset + decoded_target.size());
     const auto raw_target =
         raw_end.substr(PrefixBeforeDecodedOffset(encoded, offset).size());
-    const auto literal_userinfo = raw_target.rfind('@');
-    if (decoded_target.starts_with('[')) {
-      // A literal separator after a closed bracket can end escaped userinfo.
-      // A separator inside brackets belongs to the bracketed token.
-      const auto close = decoded_target.find(']');
-      if (close == decoded_target.npos || literal_userinfo == raw_target.npos ||
-          literal_userinfo <
-              PrefixBeforeDecodedOffset(raw_target, close + 1).size()) {
-        return;
-      }
-    } else {
-      AddQueryTarget(decoded_target);
-      AddQueryTarget(raw_target);
-    }
-    if (raw_target.find_first_of("/?#\\") != raw_target.npos ||
-        literal_userinfo == raw_target.npos) {
+    AddQueryTarget(decoded_target);
+    AddQueryTarget(raw_target);
+    if (raw_target.find_first_of("/?#\\") != raw_target.npos)
       return;
-    }
+    const auto literal_userinfo = raw_target.rfind('@');
+    if (literal_userinfo == raw_target.npos)
+      return;
     const auto endpoint = base::UnescapeBinaryURLComponent(
         raw_target.substr(literal_userinfo + 1),
         base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
@@ -814,11 +817,11 @@ class ProtectedValues {
       return value;
     const auto port = value.find(':');
     const auto host = value.substr(0, port);
-    if (!IsQueryHost(host))
+    if (!IsQueryHost(host) ||
+        (port != value.npos && !ValidOptionalPort(value.substr(port)))) {
       return {};
-    return port == value.npos || ValidOptionalPort(value.substr(port))
-               ? value
-               : host;
+    }
+    return value;
   }
 
   static std::string_view SelectQueryEndpoint(std::string_view raw,
@@ -839,25 +842,23 @@ class ProtectedValues {
         return endpoint;
       }
     }
-    if (userinfo < decoded.find_first_of("/?#\\")) {
-      const auto endpoint = BoundQueryEndpoint(decoded.substr(userinfo + 1));
-      if (!endpoint.empty())
+    // A decoded @ may be part of escaped userinfo. Advance past it only
+    // when the following span cannot supply a complete endpoint.
+    const auto path = decoded.find_first_of("/?#\\");
+    for (auto separator = userinfo; separator != decoded.npos;
+         separator = decoded.find('@', separator + 1)) {
+      if (separator > path &&
+          !raw.substr(PrefixBeforeDecodedOffset(raw, separator).size())
+               .starts_with('@')) {
+        continue;
+      }
+      if (const auto endpoint =
+              BoundQueryEndpoint(decoded.substr(separator + 1));
+          !endpoint.empty()) {
         return endpoint;
+      }
     }
-
-    // Escaped separators in genuine userinfo can look like a path after
-    // decoding. Consult the literal separator if the decoded span is absent.
-    while (true) {
-      const auto literal = raw.find('@');
-      if (literal == raw.npos)
-        return BoundQueryEndpoint(decoded);
-      const size_t offset =
-          base::UnescapeBinaryURLComponent(raw.substr(0, literal)).size() + 1;
-      raw.remove_prefix(literal + 1);
-      decoded.remove_prefix(offset);
-      if (const auto endpoint = BoundQueryEndpoint(decoded); !endpoint.empty())
-        return endpoint;
-    }
+    return BoundQueryEndpoint(decoded);
   }
 
   void AddExplicitQueryHost(std::string_view raw) {
@@ -922,12 +923,11 @@ class ProtectedValues {
       }
     }
     if (!end)
-      return false;
+      return target.starts_with('[');
     const auto suffix = endpoint.substr(*end);
     if (!suffix.empty() && QueryTokenEnd(suffix) != 0)
       return true;
-    const size_t prefix_length =
-        form_decoded.find(trimmed) + (endpoint.data() - trimmed.data());
+    const size_t prefix_length = endpoint.data() - form_decoded.data();
     const auto prefix = PrefixBeforeDecodedOffset(encoded, prefix_length);
     if (prefix.find_first_of("/?#\\") != prefix.npos)
       return true;

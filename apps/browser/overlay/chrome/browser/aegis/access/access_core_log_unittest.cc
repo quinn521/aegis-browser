@@ -525,12 +525,20 @@ TEST(AccessCoreLogTest, DerivesHostsFromBoundedQueryAuthorities) {
       {"https://url-with-note.example:443+contact%40note.example",
        "url-with-note.example", "note.example"},
       {"https://intranet+contact%40note.example", "intranet", "note.example"},
+      {"https://singlelabel%2Fcontact%40note.example", "singlelabel",
+       "note.example"},
       {"https://user:"
        "synthetic+pass@url-plus-userinfo.example/path",
        "url-plus-userinfo.example", "user"},
       {"https://user.name:"
        "synthetic+pass@url-dotted-userinfo.example/path",
        "url-dotted-userinfo.example", "user.name"},
+      {"https://user%40team:"
+       "synthetic+pass@literal-separator.example/path",
+       "literal-separator.example", "team"},
+      {"https://user%40team:"
+       "synthetic+pass%40escaped-separator.example/path",
+       "escaped-separator.example", "team"},
       {"user@bare-with-note.example:443+contact@note.example",
        "bare-with-note.example", "note.example"},
       {"bare-bracket-note.example+contact@[note.example]",
@@ -550,6 +558,15 @@ TEST(AccessCoreLogTest, DerivesHostsFromBoundedQueryAuthorities) {
        "bracketed-username.example", "group"},
       {"%5Bgroup%5D@dns-after-bracketed-userinfo.example:443",
        "dns-after-bracketed-userinfo.example", "group"},
+      {"%5Bgroup%20team%5D@dns-after-spaced-userinfo.example:443",
+       "dns-after-spaced-userinfo.example", "group"},
+      {"%5Bgroup%5D%40dns-after-escaped-separator.example:443",
+       "dns-after-escaped-separator.example", "group"},
+      {"%5Bgroup+team%5D%40dns-after-spaced-separator.example:443",
+       "dns-after-spaced-separator.example", "group"},
+      {"%5Bgroup%20team%5D%40[%20grouped-bracket.example%20]:443"
+       "+contact@note.example",
+       "grouped-bracket.example", "note.example"},
       {"account%2Fteam@[%20padded-bare.example%20]:443+contact@[note.example]",
        "padded-bare.example", "note.example"},
       {"https:8443", "https", "0.0.32.251"},

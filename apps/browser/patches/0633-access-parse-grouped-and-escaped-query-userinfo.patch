@@ -1,0 +1,191 @@
+From 0973b282b8f19bd514cf39ed077ec1c3d853229c Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 15:10:51 +0800
+Subject: [PATCH] fix(access): parse grouped and escaped query userinfo
+
+---
+ .../browser/aegis/access/access_core_log.cc   | 88 +++++++++----------
+ .../aegis/access/access_core_log_unittest.cc  | 17 ++++
+ 2 files changed, 61 insertions(+), 44 deletions(-)
+
+diff --git a/chrome/browser/aegis/access/access_core_log.cc b/chrome/browser/aegis/access/access_core_log.cc
+index b93b6128d6f387113fb71ddc2a6d3bbc9df6d339..cfafa61054b78a1b3a92f666d994c007fe57bb31 100644
+--- a/chrome/browser/aegis/access/access_core_log.cc
++++ b/chrome/browser/aegis/access/access_core_log.cc
+@@ -694,9 +694,24 @@ class ProtectedValues {
+       return;
+     }
+ 
+-    if (HandleBracketedQueryTarget(encoded, form_decoded, form_literal))
++    auto target = form_decoded.substr(form_decoded.find(form_literal),
++                                      form_literal.size());
++    const auto unprefixed = WithoutTargetTransport(target);
++    if (unprefixed.starts_with('[')) {
++      const auto close = unprefixed.find(']');
++      if (close != unprefixed.npos &&
++          unprefixed.substr(close + 1).starts_with('@')) {
++        // Resolve grouped userinfo before splitting the endpoint from notes.
++        target = unprefixed.substr(close + 2);
++        const auto prefix = PrefixBeforeDecodedOffset(
++            encoded, target.data() - form_decoded.data());
++        if (prefix.find_first_of("/?#\\") != prefix.npos)
++          return;
++      }
++    }
++    if (HandleBracketedQueryTarget(encoded, form_decoded, target))
+       return;
+-    AddBareQueryTarget(encoded, form_decoded, form_literal);
++    AddBareQueryTarget(encoded, form_decoded, target);
+   }
+ 
+   void AddBareQueryTarget(std::string_view encoded,
+@@ -711,30 +726,18 @@ class ProtectedValues {
+         unprefixed.size() != target.size() &&
+         !std::ranges::all_of(unprefixed, base::IsAsciiDigit<char>);
+     const auto decoded_target = has_transport_prefix ? unprefixed : target;
+-    const auto offset =
+-        form_decoded.find(trimmed) + (decoded_target.data() - target.data());
++    const auto offset = decoded_target.data() - form_decoded.data();
+     const auto raw_end =
+         PrefixBeforeDecodedOffset(encoded, offset + decoded_target.size());
+     const auto raw_target =
+         raw_end.substr(PrefixBeforeDecodedOffset(encoded, offset).size());
++    AddQueryTarget(decoded_target);
++    AddQueryTarget(raw_target);
++    if (raw_target.find_first_of("/?#\\") != raw_target.npos)
++      return;
+     const auto literal_userinfo = raw_target.rfind('@');
+-    if (decoded_target.starts_with('[')) {
+-      // A literal separator after a closed bracket can end escaped userinfo.
+-      // A separator inside brackets belongs to the bracketed token.
+-      const auto close = decoded_target.find(']');
+-      if (close == decoded_target.npos || literal_userinfo == raw_target.npos ||
+-          literal_userinfo <
+-              PrefixBeforeDecodedOffset(raw_target, close + 1).size()) {
+-        return;
+-      }
+-    } else {
+-      AddQueryTarget(decoded_target);
+-      AddQueryTarget(raw_target);
+-    }
+-    if (raw_target.find_first_of("/?#\\") != raw_target.npos ||
+-        literal_userinfo == raw_target.npos) {
++    if (literal_userinfo == raw_target.npos)
+       return;
+-    }
+     const auto endpoint = base::UnescapeBinaryURLComponent(
+         raw_target.substr(literal_userinfo + 1),
+         base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
+@@ -814,11 +817,11 @@ class ProtectedValues {
+       return value;
+     const auto port = value.find(':');
+     const auto host = value.substr(0, port);
+-    if (!IsQueryHost(host))
++    if (!IsQueryHost(host) ||
++        (port != value.npos && !ValidOptionalPort(value.substr(port)))) {
+       return {};
+-    return port == value.npos || ValidOptionalPort(value.substr(port))
+-               ? value
+-               : host;
++    }
++    return value;
+   }
+ 
+   static std::string_view SelectQueryEndpoint(std::string_view raw,
+@@ -839,25 +842,23 @@ class ProtectedValues {
+         return endpoint;
+       }
+     }
+-    if (userinfo < decoded.find_first_of("/?#\\")) {
+-      const auto endpoint = BoundQueryEndpoint(decoded.substr(userinfo + 1));
+-      if (!endpoint.empty())
+-        return endpoint;
+-    }
+-
+-    // Escaped separators in genuine userinfo can look like a path after
+-    // decoding. Consult the literal separator if the decoded span is absent.
+-    while (true) {
+-      const auto literal = raw.find('@');
+-      if (literal == raw.npos)
+-        return BoundQueryEndpoint(decoded);
+-      const size_t offset =
+-          base::UnescapeBinaryURLComponent(raw.substr(0, literal)).size() + 1;
+-      raw.remove_prefix(literal + 1);
+-      decoded.remove_prefix(offset);
+-      if (const auto endpoint = BoundQueryEndpoint(decoded); !endpoint.empty())
++    // A decoded @ may be part of escaped userinfo. Advance past it only
++    // when the following span cannot supply a complete endpoint.
++    const auto path = decoded.find_first_of("/?#\\");
++    for (auto separator = userinfo; separator != decoded.npos;
++         separator = decoded.find('@', separator + 1)) {
++      if (separator > path &&
++          !raw.substr(PrefixBeforeDecodedOffset(raw, separator).size())
++               .starts_with('@')) {
++        continue;
++      }
++      if (const auto endpoint =
++              BoundQueryEndpoint(decoded.substr(separator + 1));
++          !endpoint.empty()) {
+         return endpoint;
++      }
+     }
++    return BoundQueryEndpoint(decoded);
+   }
+ 
+   void AddExplicitQueryHost(std::string_view raw) {
+@@ -922,12 +923,11 @@ class ProtectedValues {
+       }
+     }
+     if (!end)
+-      return false;
++      return target.starts_with('[');
+     const auto suffix = endpoint.substr(*end);
+     if (!suffix.empty() && QueryTokenEnd(suffix) != 0)
+       return true;
+-    const size_t prefix_length =
+-        form_decoded.find(trimmed) + (endpoint.data() - trimmed.data());
++    const size_t prefix_length = endpoint.data() - form_decoded.data();
+     const auto prefix = PrefixBeforeDecodedOffset(encoded, prefix_length);
+     if (prefix.find_first_of("/?#\\") != prefix.npos)
+       return true;
+diff --git a/chrome/browser/aegis/access/access_core_log_unittest.cc b/chrome/browser/aegis/access/access_core_log_unittest.cc
+index c5add1a448770943ae75d95f26283bc73410d4e0..94255222614a52924fade99b272655849c3d4340 100644
+--- a/chrome/browser/aegis/access/access_core_log_unittest.cc
++++ b/chrome/browser/aegis/access/access_core_log_unittest.cc
+@@ -525,12 +525,20 @@ TEST(AccessCoreLogTest, DerivesHostsFromBoundedQueryAuthorities) {
+       {"https://url-with-note.example:443+contact%40note.example",
+        "url-with-note.example", "note.example"},
+       {"https://intranet+contact%40note.example", "intranet", "note.example"},
++      {"https://singlelabel%2Fcontact%40note.example", "singlelabel",
++       "note.example"},
+       {"https://user:"
+        "synthetic+pass@url-plus-userinfo.example/path",
+        "url-plus-userinfo.example", "user"},
+       {"https://user.name:"
+        "synthetic+pass@url-dotted-userinfo.example/path",
+        "url-dotted-userinfo.example", "user.name"},
++      {"https://user%40team:"
++       "synthetic+pass@literal-separator.example/path",
++       "literal-separator.example", "team"},
++      {"https://user%40team:"
++       "synthetic+pass%40escaped-separator.example/path",
++       "escaped-separator.example", "team"},
+       {"user@bare-with-note.example:443+contact@note.example",
+        "bare-with-note.example", "note.example"},
+       {"bare-bracket-note.example+contact@[note.example]",
+@@ -550,6 +558,15 @@ TEST(AccessCoreLogTest, DerivesHostsFromBoundedQueryAuthorities) {
+        "bracketed-username.example", "group"},
+       {"%5Bgroup%5D@dns-after-bracketed-userinfo.example:443",
+        "dns-after-bracketed-userinfo.example", "group"},
++      {"%5Bgroup%20team%5D@dns-after-spaced-userinfo.example:443",
++       "dns-after-spaced-userinfo.example", "group"},
++      {"%5Bgroup%5D%40dns-after-escaped-separator.example:443",
++       "dns-after-escaped-separator.example", "group"},
++      {"%5Bgroup+team%5D%40dns-after-spaced-separator.example:443",
++       "dns-after-spaced-separator.example", "group"},
++      {"%5Bgroup%20team%5D%40[%20grouped-bracket.example%20]:443"
++       "+contact@note.example",
++       "grouped-bracket.example", "note.example"},
+       {"account%2Fteam@[%20padded-bare.example%20]:443+contact@[note.example]",
+        "padded-bare.example", "note.example"},
+       {"https:8443", "https", "0.0.32.251"},
