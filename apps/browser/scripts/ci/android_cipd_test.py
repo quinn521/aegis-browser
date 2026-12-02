@@ -10,6 +10,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -783,12 +784,20 @@ PYTHON"""),
                 pins.write_text('{}')
                 cold = self.job / 'cold-android'
                 cold.mkdir()
-                (cold / '.gclient-other').write_text(desktop + "target_os = ['android']\n")
+                managed = {'name': 'src', 'url': mirror.as_uri(), 'managed': True, 'protocol_override': 'https'}
+                (cold / '.gclient-other').write_text(f"solutions = {[managed]!r}\ntarget_os = ['android']\n")
                 (cold / 'proxy.pid').touch()  # The wheel setup is stubbed for this fixture.
                 cold_env = {**env, 'CHROMIUM_ROOT': str(cold), 'CHROMIUM_SRC_URL': mirror.as_uri(),
                             'GCLIENT_MAX_ATTEMPTS': '1', 'FETCH_MAX_ATTEMPTS': '1'}
+                mismatch = subprocess.run(command[:-1], env={**cold_env, 'CHROMIUM_SRC_URL': self.source.as_uri()},
+                                          capture_output=True, timeout=30)
+                self.assertNotEqual(mismatch.returncode, 0)
+                self.assertIn(b'CHROMIUM_SRC_URL', mismatch.stderr)
+                self.assertFalse((cold / 'src').exists())
                 bootstrap = subprocess.run(command[:-1], env=cold_env, capture_output=True, timeout=30)
                 self.assertEqual(bootstrap.returncode, 0, bootstrap.stderr + bootstrap.stdout)
+                self.assertEqual(cipd.run_tool(['git', '-C', str(cold / 'src'), 'remote', 'get-url', 'origin']).strip(),
+                                 mirror.as_uri())
                 self.assertEqual(cipd.run_tool(['git', '-C', str(cold / 'src'), 'rev-parse', 'HEAD']).strip(),
                                  android_commit)
                 self.assertIn(b'android.md#verify-cipd-tool-payloads', bootstrap.stdout)
@@ -815,6 +824,7 @@ PYTHON"""),
                 self.assertIn(b'Android sync requires Linux x64 gclient and CIPD', canonical.stderr)
                 self.assertFalse(marker.exists())
                 (self.site / '.gclient').write_text(desktop)
+                self.check_selected_config_baseline(command, native, selected, desktop)
                 allowed = subprocess.run(command, env=native, capture_output=True, timeout=30)
                 self.assertEqual(allowed.returncode, 0, allowed.stderr)
                 self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'S DEPS')
@@ -894,6 +904,34 @@ PYTHON"""),
         finally:
             if proxy.exists():
                 os.kill(int(proxy.read_text()), signal.SIGTERM)
+
+    def check_selected_config_baseline(self, command, env, selected, original):
+        # Change the alternate just as the native ARM probe adds the canonical
+        # config to its tracked inputs. Even a valid replacement must be rejected.
+        wrapper_dir = self.job / 'config-baseline-fixture'
+        wrapper_dir.mkdir()
+        wrapper = wrapper_dir / 'python3'
+        wrapper.write_text(f'#!{sys.executable}\n' + """import os, sys
+from pathlib import Path
+if sys.argv[1:] == ['-ISB', '-', os.environ['CHROMIUM_ROOT'], 'Linux', '1', '.gclient-other', '1']:
+    config = Path('.gclient-other')
+    if os.environ['CONFIG_CHANGE'] == 'remove':
+        config.unlink()
+    else:
+        config.write_text(config.read_text() + '# replacement during profile selection\\n')
+os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+""")
+        wrapper.chmod(0o755)
+        before = self.deps.read_bytes()
+        for change in ('remove', 'edit'):
+            with self.subTest(change=change):
+                result = subprocess.run(command, capture_output=True, timeout=30,
+                                        env={**env, 'PATH': str(wrapper_dir) + os.pathsep + env['PATH'],
+                                             'CONFIG_CHANGE': change})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b'gclient configuration changed during sync', result.stderr)
+                self.assertEqual(self.deps.read_bytes(), before)
+                selected.write_text(original)
 
     def check_android_pin_transitions(self, site, env, command, desktop_commit, android_commit, clean):
         repo = site / 'src'
@@ -986,6 +1024,45 @@ PYTHON"""),
                                   check=check, capture_output=True, timeout=30)
 
         return self.site / '.gclient', enable
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
+    def test_migration_stays_in_locked_site_if_checkout_rotates_after_read(self):
+        # All three directories belong to this test. Rotate after parsing the old
+        # bytes and before publishing, without relying on process timing.
+        self.site = self.job / 'current-site'
+        self.site.mkdir()
+        config, enable = self.migration_fixture()
+        original = "solutions = [{'name': 'src'}]\n"
+        config.write_text(original)
+        replacement = self.job / 'next-site'
+        replacement.mkdir()
+        replacement_config = original + '# separate site\n'
+        (replacement / '.gclient').write_text(replacement_config)
+        hook = self.job / 'python3'
+        hook.write_text(f'#!{sys.executable}\n' + """import ast, os, sys
+from pathlib import Path
+site = Path(os.environ['CHROMIUM_ROOT'])
+if sys.argv[1:3] != ['-ISB', '-'] or len(sys.argv) != 5:
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+parse = ast.parse
+def rotate_after_parse(*args, **kwargs):
+    tree = parse(*args, **kwargs)
+    ast.parse = parse
+    site.rename(site.with_name('old-site'))
+    site.with_name('next-site').rename(site)
+    return tree
+ast.parse = rotate_after_parse
+sys.argv = sys.argv[2:]
+exec(compile(sys.stdin.read(), '<migration>', 'exec'))
+""")
+        hook.chmod(0o755)
+        result = enable(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'changed during migration', result.stderr)
+        self.assertEqual(config.read_text(), replacement_config)
+        self.assertEqual((self.job / 'old-site/.gclient').read_text(), original)
+        self.assertEqual(list(self.site.glob('.gclient.aegis-*')), [])
+        self.assertEqual(list((self.job / 'old-site').glob('.gclient.aegis-*')), [])
 
     @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
     def test_enable_android_restores_pinned_tools_in_src_solution(self):

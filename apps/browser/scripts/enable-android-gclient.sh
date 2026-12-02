@@ -3,7 +3,7 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-enable_android_gclient() {
+enable_android_gclient() (
   if [[ "$(uname -s)" != "Linux" ]]; then
     echo "不要在 macOS 上给这份 checkout 加 target_os=android。"
     echo "会再拉数十 GB 依赖，且仍然编不出 APK。见 apps/browser/docs/android.md"
@@ -31,31 +31,49 @@ if info.st_uid != os.geteuid() or info.st_mode & 0o022:
     sys.exit(f"Verified sync requires exclusive write access for the sync account: {site}")
 print(site)' "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT")" || return 1
   fi
-  lock_chromium_cipd_site || return 1
-  if [[ ! -f "$CHROMIUM_ROOT/.gclient" || -L "$CHROMIUM_ROOT/.gclient" ]]; then
+  cd -P -- "$CHROMIUM_ROOT" || return 1
+  if [[ "${1:-}" == --verified-sync && "$CHROMIUM_ROOT" != "$PWD" ]]; then
+    echo "Verified Chromium site path changed during migration" >&2
+    return 1
+  fi
+  CHROMIUM_ROOT="$PWD"
+  CHROMIUM_ROOT=. lock_chromium_cipd_site || return 1
+  if [[ ! -f .gclient || -L .gclient ]]; then
     echo "没有 $CHROMIUM_ROOT/.gclient — 先 fetch。"
     return 1
   fi
 
 # Configure the src solution without evaluating Python from a runner checkout.
-  python3 -ISB - "$CHROMIUM_ROOT/.gclient" "${1:-}" <<'PY' || return 1
+  python3 -ISB - "$CHROMIUM_ROOT" "${1:-}" <<'PY' || return 1
 import ast
 import io
 import os
+import secrets
 import stat
 from pathlib import Path
 import sys
 import tokenize
 
-config = Path(sys.argv[1])
+site = Path(sys.argv[1])
+config = Path(".gclient")
 verified = sys.argv[2] == "--verified-sync"
-if verified:
-    for path in (config.parent, config):
-        info = path.lstat()
-        kind = stat.S_ISDIR if path == config.parent else stat.S_ISREG
-        if not kind(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
-            sys.exit(f"Verified sync requires exclusive write access for the sync account: {path}")
-original = config.read_bytes()
+with os.fdopen(os.open(config, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
+    initial = os.fstat(stream.fileno())
+    if not stat.S_ISREG(initial.st_mode):
+        sys.exit("Expected a regular .gclient configuration")
+    if verified:
+        for path, info in ((config.parent, config.parent.stat()), (config, initial)):
+            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                sys.exit(f"Verified sync requires exclusive write access for the sync account: {path}")
+    original = stream.read()
+
+def require_current_config():
+    current = config.lstat()
+    if (not os.path.samefile(".", site) or not os.path.samestat(os.fstat(8), os.lstat(".aegis-cipd.lock"))
+            or not os.path.samestat(initial, current) or initial.st_ctime_ns != current.st_ctime_ns):
+        sys.exit("Chromium site, lock or gclient configuration changed during migration")
+
+require_current_config()
 tree = ast.parse(original)
 assignments = {target.id: stmt.value for stmt in tree.body if isinstance(stmt, ast.Assign)
                for target in stmt.targets if isinstance(target, ast.Name)}
@@ -241,13 +259,29 @@ for begin, end, replacement in sorted(edits, reverse=True):
     updated = updated[:begin] + replacement + updated[end:]
 if updated != original:
     ast.parse(updated)
-    config.write_bytes(updated)
+    # Use relative names in the locked cwd so rotating the site cannot
+    # redirect either the temporary file or the final rename to its replacement.
+    staging = Path(".gclient.aegis-" + secrets.token_hex(12))
+    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        try:
+            stream.write(updated)
+            stream.flush()
+            owner = os.fstat(stream.fileno())
+            if (owner.st_uid, owner.st_gid) != (initial.st_uid, initial.st_gid):
+                os.fchown(stream.fileno(), initial.st_uid, initial.st_gid)
+            os.fchmod(stream.fileno(), stat.S_IMODE(initial.st_mode))
+            require_current_config()
+            staging.replace(config)
+        finally:
+            staging.unlink(missing_ok=True)
     print("已更新 .gclient")
 else:
+    require_current_config()
     print(".gclient 已是 Android 配置")
 PY
 
   echo "下一步：按 apps/browser/docs/android.md 的 Verify CIPD tool payloads 步骤，用 x64 gclient 同步 Android 固定版本。"
-}
+)
 
 enable_android_gclient "$@"

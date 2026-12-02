@@ -75,6 +75,8 @@ for name in ([selected, ".gclient"] if track_default == "1" else [selected]):
     except FileNotFoundError:
         if os.path.lexists(name):
             sys.exit("Dangling gclient configuration")
+        if name == selected and name != ".gclient":
+            sys.exit("Selected gclient configuration changed during sync: file is missing")
         print("absent")
     else:
         with os.fdopen(fd, "rb") as config:
@@ -280,7 +282,7 @@ probe_site_config() {
 
 read_sync_profile() {
   run_gclient_with_retries 'gclient config probe' probe_site_config "$1" | python3 -ISB -c '
-import json, sys
+import json, re, sys
 config = json.load(sys.stdin)
 target_os = config.get("target_os", [])
 target_cpu = config.get("target_cpu", [])
@@ -290,6 +292,15 @@ x64 = not config.get("target_cpu_only") or "x64" in target_cpu
 solutions = config.get("solutions", [])
 if sum(solution["name"] == "src" for solution in solutions) != 1:
     sys.exit("Selected gclient configuration must contain exactly one src solution")
+src = next(solution for solution in solutions if solution["name"] == "src")
+if sys.argv[1] and src.get("managed", False):
+    url = src.get("url", "")
+    protocol = src.get("protocol_override")
+    # gclient changes schemes on remote URLs only. Local mirrors keep their URL.
+    if url and protocol and not url.startswith("file://"):
+        url = re.sub(r"^[a-z]+(?=://)", lambda _: protocol, url)
+    if url != sys.argv[1]:
+        sys.exit("Set CHROMIUM_SRC_URL to the effective managed src solution URL before syncing")
 profile = "desktop"
 for solution in solutions:
     variables = solution.get("custom_vars") or {}
@@ -308,7 +319,7 @@ for solution in solutions:
             break
         profile = "android-sibling"
 print(profile)
-'
+' "${2:-}"
 }
 
 sync_checkout() {
@@ -373,13 +384,19 @@ run_fetch() {
   require_current_site
   if [[ "$tool_arch" == arm64 && "$config_name" != .gclient ]]; then
     track_default=1
-    config_state="$(site_state)"
+    local combined_state
+    combined_state="$(site_state)"
+    if [[ "${combined_state%%$'\n'*}" != "$config_state" ]]; then
+      echo "Selected gclient configuration changed during sync." >&2
+      return 1
+    fi
+    config_state="$combined_state"
   fi
   if [[ "$config_state" == absent ]]; then
     write_gclient_config
     config_state="$(site_state)"
   fi
-  profile="$(read_sync_profile "$config_name")"
+  profile="$(read_sync_profile "$config_name" "$CHROMIUM_SRC_URL")"
   require_current_site
   if [[ "$host_os" == Linux ]]; then
     if [[ "$tool_arch" == arm64 ]]; then
