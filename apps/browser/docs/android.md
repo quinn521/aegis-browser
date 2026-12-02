@@ -83,16 +83,22 @@ and installed tool bytes and publishes a `tool-inventory` receipt.
 
 Set `CHROMIUM_ROOT` to the gclient site and `ANDROID_SOURCE_HEAD` to the expected
 Chromium commit of that checkout. Run from the root of the reviewed product checkout.
-Select the provisioned x64 CIPD client on the ARM64 runner by setting
-`CUSTOM_CIPD_CLIENT` to the binary matching the `linux-amd64` SHA-256 in the selected
-depot_tools `cipd_client_version.digests`.
+Set `DEPOT_TOOLS_DIR` to the selected depot_tools installation on Linux. Use the
+provisioned Linux x64 CIPD binary from that installation. On an ARM64 runner,
+set `CUSTOM_CIPD_CLIENT` to the absolute path of its provisioned x64 binary.
 
 ```bash
 set -euo pipefail
 export DEPOT_TOOLS_UPDATE=0 PYTHONDONTWRITEBYTECODE=1
 : "${CHROMIUM_ROOT:?Set the dedicated Android gclient site}"
 : "${ANDROID_SOURCE_HEAD:?Set the verified Chromium HEAD}"
-cipd version | grep -Fx 'CIPD package name: infra/tools/cipd/linux-amd64'
+DEPOT_TOOLS_DIR=$(cd -- "${DEPOT_TOOLS_DIR:?Set the selected depot_tools directory}" && pwd -P)
+export CUSTOM_CIPD_CLIENT="${CUSTOM_CIPD_CLIENT:-$DEPOT_TOOLS_DIR/.cipd_client}"
+[[ "$CUSTOM_CIPD_CLIENT" = /* && -f "$CUSTOM_CIPD_CLIENT" && -x "$CUSTOM_CIPD_CLIENT" ]]
+expected=$(awk '$1 == "linux-amd64" && $2 == "sha256" {print $3}' "$DEPOT_TOOLS_DIR/cipd_client_version.digests")
+[[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+actual=$(sha256sum < "$CUSTOM_CIPD_CLIENT")
+[[ "${actual%% *}" = "$expected" ]]
 job=$(python3 -ISB -c 'from pathlib import Path
 from runpy import run_path
 import sys, tempfile
@@ -110,10 +116,17 @@ The receipt records the authenticated packages and the SHA-256 of their inventor
 Keep its private `toolRoot` directory through inspection. Before first use on an existing
 site, have the sync account initialize the persistent `.aegis-cipd.lock` using the same
 checkout lock as the sync script. From the reviewed product checkout, run this as the
-sync account with `CHROMIUM_ROOT` exported.
+sync account with `CHROMIUM_ROOT` exported. The example grants read access to the
+lock's existing group, which should include the verification account when it differs
+from the sync account.
 
 ```bash
-(umask 022; source apps/browser/scripts/common.sh; lock_chromium_cipd_site)
+(
+  umask 027
+  source apps/browser/scripts/common.sh
+  lock_chromium_cipd_site
+  chmod g+r -- "$CHROMIUM_ROOT/.aegis-cipd.lock"
+)
 ```
 
 Keep the lock inode in place between runs. The sync account needs write access to the
@@ -123,8 +136,8 @@ Chromium checkout path with Git's protected `safe.directory` configuration. For 
 
 For offline verification, pass `--archives DIR` with the reference archives named
 `<instance-id>.cipd` and the original `resolved-versions.txt` produced by CIPD.
-The verifier checks the resolution file and fetches each package by its DEPS selector
-when running online. If needed, put `CIPD_CACHE_DIR` on a volume with space for the packages.
+The verifier checks the resolution file and reads installed registrations with the
+provisioned client directly. Online verification fetches each package by its DEPS selector. If needed, put `CIPD_CACHE_DIR` on a volume with space for the packages.
 
 Fork PR #444 integrates the verification with the APK and AAB producers. It is
 responsible for binding the Chromium and V8 trees and pinned Git dependencies to the

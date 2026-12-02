@@ -79,6 +79,8 @@ def read_site(site):
         descriptor = os.open(lock, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     except FileNotFoundError as error:
         raise ValueError(f'Have the sync account provision the Chromium site lock before verification: {lock}') from error
+    except PermissionError as error:
+        raise ValueError(f'Chromium site lock requires read access for the verification account: {lock}') from error
     try:
         entry = os.fstat(descriptor)
         if not stat.S_ISREG(entry.st_mode) or not os.path.samestat(entry, lock.lstat()):
@@ -298,9 +300,16 @@ def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, 
     source = source.resolve(strict=True)
     pins = read_package_pins(chromium_commit)
     git = shutil.which('git')
-    cipd = shutil.which('cipd')
+    configured_client = os.environ.get('CUSTOM_CIPD_CLIENT')
+    if configured_client or archives is not None:
+        client = Path(configured_client or '')
+        if not (client.is_absolute() and client.is_file() and os.access(client, os.X_OK)):
+            raise ValueError('Set CUSTOM_CIPD_CLIENT to the absolute path of the provisioned CIPD executable')
+        cipd = str(client.resolve(strict=True))
+    else:
+        cipd = shutil.which('cipd')
     if not git or not cipd:
-        raise ValueError('Android package verification requires Git and the depot_tools CIPD client')
+        raise ValueError('Android package verification requires Git and a CIPD client')
     site = site_root.resolve(strict=True) if site_root is not None else source.parent
     parent = private_job_directory(snapshot_parent)
     if parent.is_relative_to(site) or parent.is_relative_to(source):

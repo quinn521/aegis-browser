@@ -99,6 +99,9 @@ class AndroidCipdTests(unittest.TestCase):
 
     def verify(self, *, site_root=None, expected_head=None):
         run = cipd.run_tool
+        client = self.site / 'provisioned-cipd'
+        client.touch()
+        client.chmod(0o700)
 
         def tool(argv, **kwargs):
             if argv[0] == 'git':
@@ -106,12 +109,13 @@ class AndroidCipdTests(unittest.TestCase):
                     self.assertEqual(kwargs['env']['GIT_NO_LAZY_FETCH'], '1')
                     self.assertEqual(kwargs['env']['GIT_OPTIONAL_LOCKS'], '0')
                 return run(argv, **kwargs)
-            self.assertEqual(argv[1:4], ['installed', '-root', str(self.site)])
+            self.assertEqual(argv[:4], [str(client), 'installed', '-root', str(self.site)])
             Path(argv[-1]).write_text(json.dumps({'result': self.registrations}))
 
         with (patch.object(cipd, 'PINS', self.pins), patch.object(cipd, 'BUILD_INPUTS', self.inputs),
               patch.object(cipd, 'run_tool', side_effect=tool),
-              patch.object(cipd.shutil, 'which', side_effect=lambda name: name)):
+              patch.object(cipd.shutil, 'which', side_effect=lambda name: 'git' if name == 'git' else None),
+              patch.dict(os.environ, {'CUSTOM_CIPD_CLIENT': str(client)})):
             return cipd.verify(self.source, 'aab', self.commit_id, archives=self.site, site_root=site_root,
                                expected_head=expected_head or self.commit_id, snapshot_parent=self.job)
 
@@ -142,6 +146,15 @@ class AndroidCipdTests(unittest.TestCase):
         lock.touch()
         lock.chmod(0o444)
         self.assertEqual(self.verify()['receiptKind'], 'tool-inventory')
+
+    def test_offline_verification_requires_provisioned_client_before_network_or_tool_io(self):
+        with (patch.dict(os.environ, {'CUSTOM_CIPD_CLIENT': 'cipd-on-PATH'}),
+              patch.object(cipd, 'PINS', self.pins), patch.object(cipd, 'run_tool') as tool):
+            with self.assertRaisesRegex(ValueError, 'CUSTOM_CIPD_CLIENT'):
+                cipd.verify(self.source, 'aab', self.commit_id, expected_head=self.commit_id,
+                            archives=self.site, snapshot_parent=self.job)
+            tool.assert_not_called()
+        self.assertEqual(list(self.job.iterdir()), [])
 
     def test_source_queries_override_checkout_hook_configuration(self):
         self.git('config', 'core.hooksPath', str(self.site / 'hooks'))
@@ -681,6 +694,7 @@ PYTHON"""),
         config, enable = self.migration_fixture()
         original = "solutions = [{'name': 'src', 'url': 'https://chromium.googlesource.com/chromium/src.git'}]\n"
         config.write_text(original)
+        config.chmod(0o600)
         self.assertIn(b'Untrusted tool snapshot directory', enable('--verified-sync', check=False).stderr)
         self.assertFalse((self.site / '.aegis-cipd.lock').exists())
         self.assertEqual(config.read_text(), original)
