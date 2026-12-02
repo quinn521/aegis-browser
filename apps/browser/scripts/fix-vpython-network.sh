@@ -420,12 +420,20 @@ print(hashlib.sha256(os.fsencode(Path(sys.argv[1]).resolve())).hexdigest())
   fi
 }
 
+read_proxy_record() {
+  python3 -ISB -c 'from runpy import run_path
+import sys
+read_endpoint = run_path(sys.argv[1])["read_endpoint"]
+try:
+    print(read_endpoint(sys.argv[2], sys.argv[3] == "port"))
+except (OSError, ValueError):
+    sys.exit(1)' "$SCRIPT_DIR/local-pypi-proxy.py" "$1" "$2"
+}
+
 load_proxy_endpoint() {
-  local port extra
-  [[ -r "$PROXY_ENDPOINT" ]] || return 1
-  read -r pid port extra < "$PROXY_ENDPOINT" || return 1
-  [[ "$pid" =~ ^[1-9][0-9]*$ && "$port" =~ ^[1-9][0-9]{0,4}$ &&
-     "$port" -le 65535 && -z "$extra" ]] || return 1
+  local record port
+  record="$(read_proxy_record "$PROXY_ENDPOINT" port)" || return 1
+  read -r pid port <<< "$record"
   PROXY_PORT="$port"
   PROXY_URL="http://127.0.0.1:$port/simple/"
 }
@@ -471,7 +479,7 @@ ensure_proxy() {
         return 0
       fi
       if [[ -z "$PROXY_ENDPOINT" ]]; then
-        pid="$(cat "$WHEELHOUSE/.pypi-proxy-$PROXY_PORT.pid" 2>/dev/null || true)"
+        pid="$(read_proxy_record "$WHEELHOUSE/.pypi-proxy-$PROXY_PORT.pid" pid)" || return 1
       fi
       if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]]; then
         echo "Cannot restart $PROXY_URL without this wheelhouse's proxy PID." >&2

@@ -138,14 +138,11 @@ run_path(sys.argv[1])["require_unmounted_source"](Path(sys.argv[2]))' \
     "$ROOT_DIR/scripts/ci/android_cipd.py" "$1"
 }
 
-# Development scripts also operate on independent, unregistered checkouts.
+# The first writer may arrive before sync creates its lock or selects GCLIENT_FILE.
 lock_registered_checkout_for_change() {
   [[ "$(uname -s)" == Linux && -d "$CHROMIUM_ROOT" ]] || return 0
   CHROMIUM_ROOT="$(cd -P -- "$CHROMIUM_ROOT" && pwd -P)" || return 1
-  if [[ -e "$CHROMIUM_ROOT/.gclient" || -L "$CHROMIUM_ROOT/.gclient" ||
-        -e "$CHROMIUM_ROOT/.aegis-cipd.lock" || -L "$CHROMIUM_ROOT/.aegis-cipd.lock" ]]; then
-    lock_chromium_checkout_for_change || return 1
-  fi
+  lock_chromium_checkout_for_change || return 1
   if [[ -L "$CHROMIUM_ROOT/src" ]]; then
     echo "Set CHROMIUM_ROOT to the physical patch site for a redirected src" >&2
     return 1

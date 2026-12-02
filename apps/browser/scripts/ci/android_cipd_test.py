@@ -668,15 +668,27 @@ printf 'Filesystem blocks Used Available Capacity Mounted\nfixture 200000000 0 2
     def test_first_patch_lease_on_a_legacy_gclient_site(self):
         scripts = Path(cipd.__file__).resolve().parents[1]
         self.migration_fixture()
-        (self.site / '.gclient').touch()
         lock = self.site / '.aegis-cipd.lock'
-        lock.unlink()
         env = {**os.environ, 'CHROMIUM_ROOT': str(self.site),
                'PATH': str(self.job) + os.pathsep + os.environ['PATH']}
-        result = subprocess.run(['bash', '-c', 'source "$1" && lock_registered_checkout_for_change && test -f "$2"',
-                                 'fixture', str(scripts / 'common.sh'), str(lock)], env=env, capture_output=True, timeout=15)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(lock.is_file())
+        for config in ('.gclient', '.gclient.android'):
+            with self.subTest(config=config):
+                lock.unlink()
+                selected = self.site / config
+                selected.touch()
+                result = subprocess.run(['bash', '-c', 'source "$1" && lock_registered_checkout_for_change',
+                                         'fixture', str(scripts / 'common.sh')], env={**env, 'GCLIENT_FILE': config},
+                                        capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(lock.is_file())
+                selected.unlink()
+
+        with cipd.read_site(self.site):
+            denied = subprocess.run(['bash', str(scripts / 'seed-webui-patch.sh')], env=env,
+                                    capture_output=True, timeout=15)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertIn(b'holds', denied.stderr)
+            self.assertFalse((self.source / 'chrome').exists())
 
     @unittest.skipUnless(os.name == 'posix', 'POSIX site lock and background process')
     def test_fetch_prepares_proxy_under_lock_without_leasing_it_to_proxy(self):

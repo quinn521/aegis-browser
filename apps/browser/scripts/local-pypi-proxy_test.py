@@ -7,9 +7,11 @@ import io
 import multiprocessing
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import zipfile
@@ -110,6 +112,17 @@ class QuietHandler(PROXY.Handler):
 
 
 def run_cache_proxy(wheelhouse, ready, accepted, retiring):
+    class SlowWheelHandler(PROXY.Handler):
+        def _write_body(self, data):
+            # Pace this fixture's real response beyond the old five-second drain.
+            if self.path == "/cached.whl":
+                for offset in range(0, len(data), 2):
+                    if offset:
+                        time.sleep(1)
+                    super()._write_body(data[offset:offset + 2])
+            else:
+                super()._write_body(data)
+
     class ObservedServer(PROXY.WheelProxyServer):
         def server_close(self):
             retiring.set()
@@ -127,12 +140,41 @@ def run_cache_proxy(wheelhouse, ready, accepted, retiring):
             return valid
 
     PROXY.WheelProxyServer = ObservedServer
+    PROXY.Handler = SlowWheelHandler
     sys.argv = [str(SCRIPT), "--wheelhouse", str(wheelhouse), "--port", "0", "--wheel-arch", "x86_64"]
     PROXY.main()
 
 
 @unittest.skipUnless(os.name == "posix", "renames a directory in use")
 class CacheLifetimeTest(unittest.TestCase):
+    def test_endpoint_reader_bounds_input_and_rejects_special_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            record = Path(root) / "endpoint"
+            record.write_bytes(b"123 65535\n")
+            self.assertEqual("123 65535", PROXY.read_endpoint(str(record), True))
+            for malformed in (b"123 65536\n", b"1 8\nignored", b"1 8\n" + b"x" * 1024):
+                record.write_bytes(malformed)
+                with self.assertRaises(ValueError):
+                    PROXY.read_endpoint(str(record), True)
+            record.write_bytes(b"123\n")
+            self.assertEqual("123", PROXY.read_endpoint(str(record), False))
+            alias = Path(root) / "alias"
+            alias.symlink_to(record)
+            with self.assertRaises(OSError):
+                PROXY.read_endpoint(str(alias), False)
+            alias.unlink()
+            os.link(record, alias)
+            with self.assertRaises(ValueError):
+                PROXY.read_endpoint(str(alias), False)
+            alias.unlink()
+            os.mkfifo(alias)
+            # A blocking open on a FIFO with no producer must fail this test promptly.
+            result = subprocess.run([sys.executable, "-B", "-c",
+                                     'import runpy,sys; runpy.run_path(sys.argv[1])["read_endpoint"](sys.argv[2], True)',
+                                     str(SCRIPT), str(alias)], capture_output=True, timeout=4)
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn(b"singly linked", result.stderr)
+
     def test_endpoint_accepts_only_a_regular_file_with_one_link(self):
         with tempfile.TemporaryDirectory() as root:
             record = Path(root) / "record"
@@ -171,11 +213,13 @@ class CacheLifetimeTest(unittest.TestCase):
                         cache.mkdir()
                         (cache / "cached.whl").write_bytes(b"replacement wheel")
                         self.assertTrue(retiring.wait(10), "proxy did not retire its listener")
+                        started = time.monotonic()
                         connection.sendall(b"GET /cached.whl HTTP/1.0\r\nHost: localhost\r\n\r\n")
                         with connection.makefile("rb") as stream:
                             headers, _, body = stream.read().partition(b"\r\n\r\n")
                         self.assertIn(b" 200 ", headers.splitlines()[0])
                         self.assertEqual(b"original wheel", body)
+                        self.assertGreater(time.monotonic() - started, 5)
                         process.join(12)
                 self.assertEqual(0, process.exitcode)
             finally:

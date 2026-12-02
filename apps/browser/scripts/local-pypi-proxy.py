@@ -14,7 +14,6 @@ import re
 import stat
 import sys
 import tempfile
-import threading
 import urllib.error
 import urllib.request
 import zipfile
@@ -111,6 +110,8 @@ class UpstreamWheelLinks(HTMLParser):
         return "".join(parts)
 
 class Handler(BaseHTTPRequestHandler):
+    # Limit time without socket progress, including clients that never send a request.
+    timeout = 5
     wheelhouse: Path
     wheelhouse_id: str | None = None
     wheel_arch: str | None = None
@@ -399,7 +400,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(size))
         self.end_headers()
         if include_body:
-            self.wfile.write(path.read_bytes())
+            with path.open("rb") as wheel:
+                while chunk := wheel.read(64 * 1024):
+                    self._write_body(chunk)
+
+    def _write_body(self, data: bytes) -> None:
+        # send() starts a new inactivity timeout after every partial write.
+        remaining = memoryview(data)
+        while remaining:
+            sent = self.connection.send(remaining)
+            if not sent:
+                raise ConnectionError("wheel client closed its socket")
+            remaining = remaining[sent:]
 
     def _send_bytes(
         self, data: bytes, ctype: str, include_body: bool = True
@@ -414,33 +426,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if include_body:
-            self.wfile.write(data)
+            self._write_body(data)
 
 
 class WheelProxyServer(ThreadingHTTPServer):
+    # ThreadingMixIn closes the listener before joining non-daemon workers.
+    daemon_threads = False
     endpoint: Path
     identity: os.stat_result
-
-    def __init__(self, address, handler):
-        self.active = set()
-        self.idle = threading.Condition()
-        super().__init__(address, handler)
-
-    def shutdown_request(self, request):
-        try:
-            super().shutdown_request(request)
-        finally:
-            with self.idle:
-                self.active.discard(request)
-                if not self.active:
-                    self.idle.notify_all()
-
-    def server_close(self):
-        # Release the port first. Existing pip downloads may finish against
-        # the original cache, but an idle client cannot hold it indefinitely.
-        super().server_close()
-        with self.idle:
-            self.idle.wait_for(lambda: not self.active, timeout=5)
 
     def owns_endpoint(self) -> bool:
         try:
@@ -451,11 +444,7 @@ class WheelProxyServer(ThreadingHTTPServer):
 
     def verify_request(self, request, client_address) -> bool:
         # The cache may have moved while accept() was waiting on this port.
-        if not self.owns_endpoint():
-            return False
-        with self.idle:
-            self.active.add(request)
-        return True
+        return self.owns_endpoint()
 
 
 def open_endpoint(path, flags):
@@ -468,6 +457,18 @@ def open_endpoint(path, flags):
     except BaseException:
         os.close(fd)
         raise
+
+
+def read_endpoint(path: str, with_port: bool) -> str:
+    with open(path, "rb", opener=open_endpoint) as record:
+        data = record.read(65)
+    fields = rb"([1-9][0-9]{0,19})"
+    if with_port:
+        fields += rb" ([1-9][0-9]{0,4})"
+    match = re.fullmatch(fields + rb"\n", data)
+    if not match or (with_port and int(match[2]) > 65535):
+        raise ValueError("Invalid wheel proxy endpoint record")
+    return data[:-1].decode("ascii")
 
 
 def main() -> int:
