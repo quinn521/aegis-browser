@@ -339,12 +339,21 @@ verify_release_manifest_inputs() {
 }
 
 ensure_depot_tools_on_path() {
-  if [[ -d "$DEPOT_TOOLS_DIR" ]]; then
-    if [[ "${1:-}" == --append ]]; then
-      export PATH="$PATH:$DEPOT_TOOLS_DIR"
-    else
-      export PATH="$DEPOT_TOOLS_DIR:$PATH"
-    fi
+  if [[ "${1:-}" == --append ]]; then
+    if [[ -d "$DEPOT_TOOLS_DIR" ]]; then PATH="$PATH:$DEPOT_TOOLS_DIR"; fi
+    # Keep relative and empty PATH entries tied to the invoking directory.
+    # The Linux sync changes directories for its gclient probe and checkout.
+    local caller entry rest="${PATH:-}:" anchored=""
+    caller="$(pwd -P)" || return
+    while [[ -n "$rest" ]]; do
+      entry="${rest%%:*}"
+      rest="${rest#*:}"
+      if [[ "$entry" != /* ]]; then entry="$caller/${entry:-.}"; fi
+      anchored="${anchored:+$anchored:}$entry"
+    done
+    export PATH="$anchored"
+  elif [[ -d "$DEPOT_TOOLS_DIR" ]]; then
+    export PATH="$DEPOT_TOOLS_DIR:$PATH"
   fi
 }
 

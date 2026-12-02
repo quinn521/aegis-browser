@@ -52,6 +52,15 @@ class FakeOpener:
     wheel = b"upstream-wheel"
 
     def open(self, request: Any, timeout: int) -> FakeResponse:
+        if request.full_url.endswith("/simple/demo-package/"):
+            return FakeResponse(
+                b'{"files":[{"filename":"demo_package-2.0-cp311-cp311-manylinux2014_x86_64.whl",'
+                b'"url":"https://files.example/demo_package-2.0-cp311-cp311-manylinux2014_x86_64.whl"}]}',
+                "application/vnd.pypi.simple.v1+json",
+                "256",
+            )
+        if request.full_url.endswith("/simple/offline/"):
+            raise urllib.error.URLError("offline fixture")
         if request.full_url.endswith("/simple/upstream/"):
             return FakeResponse(
                 self.simple_json,
@@ -93,6 +102,7 @@ class LocalHeadTest(unittest.TestCase):
         self.wheel.write_bytes(b"fixture-wheel")
 
         QuietHandler.wheelhouse = self.wheelhouse
+        QuietHandler.wheel_arch = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -148,6 +158,25 @@ class LocalHeadTest(unittest.TestCase):
             f"/simple/demo-package/{self.wheel.name}"
         )
         self.assertEqual(b"fixture-wheel", wheel_body)
+
+    def test_scoped_cache_includes_upstream_versions_and_abis(self) -> None:
+        QuietHandler.wheel_arch = "x86_64"
+        self.wheel.unlink()
+        for local_tag in ("cp310-cp310-manylinux2014_x86_64", "cp311-cp311-manylinux2014_x86_64"):
+            with self.subTest(local_tag=local_tag):
+                local = self.wheel.with_name(f"demo_package-1.0-{local_tag}.whl")
+                local.write_bytes(b"cached wheel")
+                body = self.assert_head_matches_get("/simple/demo-package/")
+                local.unlink()
+                self.assertIn(local.name.encode(), body)
+                self.assertIn(b"demo_package-2.0-cp311-cp311-manylinux2014_x86_64.whl", body)
+
+    def test_scoped_cache_serves_local_wheels_while_offline(self) -> None:
+        QuietHandler.wheel_arch = "x86_64"
+        wheel = self.wheelhouse / "offline-1.0-py3-none-any.whl"
+        wheel.write_bytes(b"cached universal wheel")
+        body = self.assert_head_matches_get("/simple/offline/")
+        self.assertIn(wheel.name.encode(), body)
 
     def test_head_matches_rewritten_upstream_index(self) -> None:
         body = self.assert_head_matches_get("/simple/upstream/")

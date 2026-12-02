@@ -645,6 +645,12 @@ PYTHON"""),
                 os.kill(int(proxy.read_text()), 0)
                 self.assertEqual(self.deps.read_bytes(), expected_deps)
                 self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'H DEPS')
+                shutil.copy(tools / 'uname', wrappers / 'uname')
+                relative = {**env, 'DEPOT_TOOLS_DIR': './depot_tools', 'GCLIENT_MAX_ATTEMPTS': '1',
+                            'PATH': os.pathsep.join(('./wrappers', os.environ['PATH']))}
+                result = subprocess.run(['bash', str(scripts / 'fetch-chromium.sh')],
+                                        cwd=self.job, env=relative, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
                 for host in ('aarch64', 'amd64'):
                     with self.subTest(host=host):
                         self.deps.write_bytes(expected_deps.replace(b'gperf/${{platform}}', b'gperf/linux-amd64'))

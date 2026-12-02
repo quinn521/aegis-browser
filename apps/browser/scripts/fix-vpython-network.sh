@@ -14,7 +14,7 @@ WHEELHOUSE="${AEGIS_WHEELHOUSE:-$CHROMIUM_ROOT/.aegis-wheels}"
 PYPI_PROXY_LOG="${AEGIS_PYPI_PROXY_LOG:-${CHROMIUM_ROOT}-pypi-proxy.log}"
 PROXY_PORT="${AEGIS_PYPI_PROXY_PORT:-4173}"
 PROXY_ENDPOINT=""
-if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" && -z "${AEGIS_PYPI_PROXY_PORT:-}" ]]; then
+if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" && "${AEGIS_PYPI_PROXY_PORT:-0}" == 0 ]]; then
   PROXY_PORT=0
   PROXY_ENDPOINT="$WHEELHOUSE/.pypi-proxy-$AEGIS_VPYTHON_WHEEL_ARCH.endpoint"
 fi
@@ -399,6 +399,11 @@ load_proxy_endpoint() {
 }
 
 ensure_proxy() {
+  if [[ -z "$PROXY_ENDPOINT" ]] &&
+     [[ ! "$PROXY_PORT" =~ ^[1-9][0-9]{0,4}$ || "$PROXY_PORT" -gt 65535 ]]; then
+    echo "Invalid PyPI proxy port: $PROXY_PORT" >&2
+    return 1
+  fi
   refresh_simple_root_index
   export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1}"
   case ",$NO_PROXY," in

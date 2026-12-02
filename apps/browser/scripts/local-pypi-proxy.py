@@ -120,9 +120,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send_merged_simple(self, pkg: str, include_body: bool = True) -> None:
         local = self._local_wheels(pkg)
-        # requirements 都是精确 pin；本地已有 wheel 时直接返回本地列表，
-        # 避免每个包都等上游 simple 超时，把 vpython 安装拖到不可用。
-        if local:
+        # Preserve the fast local response for the unscoped proxy.
+        # For Linux sync, pip needs the upstream choices as well: a cached
+        # wheel may match the CPU but have a different ABI or pinned version.
+        if local and self.wheel_arch is None:
             self._send_bytes(
                 self._local_simple_html(pkg, local),
                 "text/html; charset=utf-8",
@@ -130,7 +131,6 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
 
-        # 本地没有 wheel 才回源；仍优先用更小的 PyPI simple JSON。
         upstream = ""
         try:
             upstream = self._fetch_simple_html(pkg)

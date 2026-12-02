@@ -160,7 +160,8 @@ fi
   first_url="$(cat "$fixture_root/first-url")"
   second_url="$(run_proxy_fixture "$second")"
   [[ "$first_url" != "$second_url" ]] || fail 'Separate wheel caches share a default port'
-  [[ "$(run_proxy_fixture "$first")" == "$first_url" ]] || fail 'Live automatic proxy was not reused'
+  [[ "$(AEGIS_PYPI_PROXY_PORT=0 run_proxy_fixture "$first")" == "$first_url" ]] ||
+    fail 'Explicit port zero did not reuse the automatic listener'
 
   wrong_port="${second_url#http://127.0.0.1:}"
   if AEGIS_PYPI_PROXY_PORT="${wrong_port%%/*}" AEGIS_RESTART_PYPI_PROXY=1 \
