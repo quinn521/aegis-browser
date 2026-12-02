@@ -313,6 +313,9 @@ import json, re, sys
 config = json.load(sys.stdin)
 target_os = config.get("target_os", [])
 target_cpu = config.get("target_cpu", [])
+for field, values in (("target_os", target_os), ("target_cpu", target_cpu)):
+    if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+        sys.exit(f"Expected an array of strings for gclient {field}")
 default = "android" in target_os
 linux = not config.get("target_os_only") or bool({"linux", "unix"}.intersection(target_os))
 x64 = not config.get("target_cpu_only") or "x64" in target_cpu

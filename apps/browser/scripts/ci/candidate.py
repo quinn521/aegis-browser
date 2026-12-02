@@ -345,9 +345,14 @@ def build(name, evidence, *, mac_upstream=False):
             output_lock = out / '.aegis/build.lock'
             if output_lock.exists() or output_lock.is_symlink():
                 raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
+            v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')
+            # Check both repositories before the first write. A fully patched
+            # source needs no build-sized reserve on its read-only verification path.
+            for repo, revision in ((src, pin['commit']), (src / 'v8', v8_base)):
+                if git(repo, 'rev-parse', 'HEAD') == revision and shutil.disk_usage(repo).free < minimum * 1024**3:
+                    raise ValueError(f'补丁源码盘可用空间不足：{repo}')
             apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log', site_fd=site_fd)
             source_tree = verify_tree(src, pin['commit'], patches)
-            v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')
             apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log', site_fd=site_fd)
             v8_tree = verify_tree(src / 'v8', v8_base, patches / 'v8')
             out.mkdir(parents=True, exist_ok=True)

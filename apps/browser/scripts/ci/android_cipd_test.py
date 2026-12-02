@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import stat
 import subprocess
 import sys
@@ -832,7 +831,7 @@ PYTHON"""),
         (scripts / 'fix-vpython-network.sh').write_text(
             'if [[ -n "${TEST_WHEEL_PREPARATIONS:-}" ]]; then echo prepared >> "$TEST_WHEEL_PREPARATIONS"; fi\n'
             'if [[ ! -f "$CHROMIUM_ROOT/proxy.pid" ]]; then\n'
-            '  sleep 90 </dev/null >/dev/null 2>&1 &\n'
+            '  cat < "$TEST_PROXY_LIFETIME" >/dev/null 2>&1 &\n'
             '  echo "$!" > "$CHROMIUM_ROOT/proxy.pid"\nfi\n')
         proxy = self.site / 'proxy.pid'
         fixture_url = 'https://example.invalid/src'
@@ -855,6 +854,11 @@ PYTHON"""),
         self.assertFalse((scripts.parent / '.chromium-root').exists())
 
         lock = self.site / '.aegis-cipd.lock'
+        # Keep the fake proxy alive until the test exits, independent of host load.
+        lifetime = self.job / 'proxy-lifetime'
+        os.mkfifo(lifetime)
+        env['TEST_PROXY_LIFETIME'] = str(lifetime)
+        control = os.open(lifetime, os.O_RDWR | os.O_NONBLOCK)
         try:
             with lock.open('a+') as handle:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1103,6 +1107,7 @@ PYTHON"""),
                     if fetch.poll() is None:
                         fetch.kill()
                         fetch.wait(timeout=10)
+                os.kill(int(proxy.read_text()), 0)
                 deadline = time.monotonic() + 10
                 while True:
                     try:
@@ -1120,8 +1125,7 @@ PYTHON"""),
                     self.assertTrue(os.path.samestat(before[1], self.source.stat()))
                     self.assertEqual((self.source / 'fixture-marker').read_text(), 'prepared checkout')
         finally:
-            if proxy.exists():
-                os.kill(int(proxy.read_text()), signal.SIGTERM)
+            os.close(control)
 
     def check_selected_config_baseline(self, command, env, selected, original):
         # Change the alternate just as the native ARM probe adds the canonical
@@ -1228,6 +1232,13 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
         rejected = fetch()
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn(b'checkout_x64', rejected.stderr)
+        for field, value in (('target_os', 'android'), ('target_cpu', 'x64'), ('target_cpu', ['x64', 1])):
+            with self.subTest(field=field, value=value):
+                config.write_text(f"{field} = {value!r}\nsolutions = {[android]!r}\n")
+                rejected = fetch()
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn(f'array of strings for gclient {field}'.encode(), rejected.stderr)
+                self.assertEqual(git('rev-parse', 'HEAD'), android_commit)
         config.write_text("solutions = " + repr([{**android, 'custom_vars': {'checkout_android': True,
                           'host_cpu': 'x64', 'host_os': 'linux', 'checkout_linux': 'True', 'checkout_x64': True}}]))
         allowed = fetch()
