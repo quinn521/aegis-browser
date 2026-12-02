@@ -137,7 +137,10 @@ The verifier checks that the mount and that site's `src` resolve to the same fil
 directory and expose the same package trees while it holds the site's lock.
 
 On Linux, sync checks the selected CIPD client and asks the same gclient launcher
-to evaluate its Chromium DEPS `host_cpu` before changing the checkout. Put the QEMU
+to evaluate its Chromium DEPS `host_cpu` before changing the checkout. A configuration
+that selects Android uses the committed `apps/browser/ci-pins/android.json` revision
+and requires Linux x64 gclient and CIPD. Desktop sync honors the selected
+`GCLIENT_FILE` in the checkout root. Put the QEMU
 launchers on `PATH` ahead of the `DEPOT_TOOLS_DIR` fallback. Only 64-bit x64 and ARM64
 Linux hosts are supported. Each checkout and architecture uses a separate wheel
 cache by default. Its loopback proxy asks the OS for a free port, then publishes

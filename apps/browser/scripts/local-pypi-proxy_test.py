@@ -4,7 +4,10 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import io
+import multiprocessing
+import os
 import socket
+import sys
 import tempfile
 import threading
 import unittest
@@ -103,6 +106,62 @@ class QuietHandler(PROXY.Handler):
 
     def _opener(self) -> Any:
         return FakeOpener()
+
+
+def run_cache_proxy(wheelhouse, ready, accepted):
+    class ObservedServer(PROXY.WheelProxyServer):
+        # Keep this fixture alive until the accepted request finishes.
+        daemon_threads = False
+
+        def server_activate(self):
+            super().server_activate()
+            ready.send(self.server_port)
+            ready.close()
+
+        def verify_request(self, request, client_address):
+            valid = super().verify_request(request, client_address)
+            if valid:
+                accepted.set()
+            return valid
+
+    PROXY.WheelProxyServer = ObservedServer
+    sys.argv = [str(SCRIPT), "--wheelhouse", str(wheelhouse), "--port", "0", "--wheel-arch", "x86_64"]
+    PROXY.main()
+
+
+@unittest.skipUnless(os.name == "posix", "renames a directory in use")
+class CacheLifetimeTest(unittest.TestCase):
+    def test_accepted_request_reads_original_directory_after_cache_replacement(self):
+        with tempfile.TemporaryDirectory() as root:
+            cache = Path(root) / "wheels"
+            cache.mkdir()
+            (cache / "cached.whl").write_bytes(b"original wheel")
+            ctx = multiprocessing.get_context("spawn")
+            ready, sender = ctx.Pipe(duplex=False)
+            accepted = ctx.Event()
+            process = ctx.Process(target=run_cache_proxy, args=(cache, sender, accepted))
+            process.start()
+            sender.close()
+            try:
+                self.assertTrue(ready.poll(10), "proxy did not start")
+                with socket.create_connection(("127.0.0.1", ready.recv()), timeout=10) as connection:
+                    self.assertTrue(accepted.wait(10), "proxy did not accept the socket")
+                    cache.rename(Path(root) / "retired")
+                    cache.mkdir()
+                    (cache / "cached.whl").write_bytes(b"replacement wheel")
+                    connection.sendall(b"GET /cached.whl HTTP/1.0\r\nHost: localhost\r\n\r\n")
+                    with connection.makefile("rb") as stream:
+                        headers, _, body = stream.read().partition(b"\r\n\r\n")
+                    self.assertIn(b" 200 ", headers.splitlines()[0])
+                    self.assertEqual(b"original wheel", body)
+                process.join(10)
+                self.assertEqual(0, process.exitcode)
+            finally:
+                ready.close()
+                if process.is_alive():
+                    process.terminate()
+                process.join(10)
+                process.close()
 
 
 class LocalHeadTest(unittest.TestCase):

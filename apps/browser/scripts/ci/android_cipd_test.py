@@ -566,6 +566,9 @@ if [ "$1" = getdep ]; then
   test "$2" = --var=aegis_sync_host && test "$GCLIENT_FILE" = .gclient || exit 5
   test "$PWD" != "$CHROMIUM_ROOT" || exit 6
   grep -Fq "Var('host_cpu')" DEPS || exit 7
+  if [ -n "${TEST_MOVE_ALIAS:-}" ]; then
+    python3 -ISB -c 'import os, sys; os.replace(sys.argv[1] + ".next", sys.argv[1])' "$TEST_MOVE_ALIAS"
+  fi
   if [ -n "${TEST_PROBE_ATTEMPTS:-}" ]; then
     printf '%s\\n' probe >> "$TEST_PROBE_ATTEMPTS"
     if [ "$(wc -l < "$TEST_PROBE_ATTEMPTS")" -eq 1 ]; then
@@ -673,6 +676,47 @@ PYTHON"""),
                 mac = subprocess.run(command, env={**env, 'TEST_SYNC_OS': 'Darwin', 'TEST_GCLIENT_SELECTED': '1'},
                                      capture_output=True, timeout=30)
                 self.assertEqual(mac.returncode, 0, mac.stderr)
+                alias = self.job / 'current-site'
+                alias.symlink_to(self.site, target_is_directory=True)
+                other_site = self.job / 'other-site'
+                other_site.mkdir()
+                alias.with_suffix('.next').symlink_to(other_site, target_is_directory=True)
+                moved = subprocess.run(command, env={**env, 'CHROMIUM_ROOT': str(alias),
+                                                      'TEST_MOVE_ALIAS': str(alias), 'GCLIENT_MAX_ATTEMPTS': '1'},
+                                       capture_output=True, timeout=30)
+                self.assertEqual(moved.returncode, 0, moved.stderr)
+                self.assertEqual(alias.resolve(), other_site)
+                self.assertEqual(list(other_site.iterdir()), [])
+                self.assertEqual((scripts.parent / '.chromium-root').read_text().strip(), str(self.site))
+
+                # Seed a distinct Android commit and tag in an offline mirror.
+                mirror = self.job / 'chromium-mirror'
+                subprocess.run(['git', 'clone', '-q', str(self.source), str(mirror)], check=True)
+                product = scripts.parent
+                git_identity = ['git', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                                '-c', 'commit.gpgSign=false']
+                subprocess.run([*git_identity, '-C', str(mirror), 'commit', '-q', '--allow-empty',
+                                '-m', 'Android Chromium pin'], check=True)
+                android_commit = cipd.run_tool(['git', '-C', str(mirror), 'rev-parse', 'HEAD']).strip()
+                android_version = '158.0.8127.92'
+                subprocess.run(['git', '-C', str(mirror), 'tag', android_version], check=True)
+                pins = product / 'ci-pins/android.json'
+                pins.parent.mkdir()
+                pins.write_text(json.dumps({'commit': android_commit, 'version': android_version}))
+                subprocess.run(['git', 'init', '-q', str(product)], check=True)
+                subprocess.run(['git', '-C', str(product), 'add', 'ci-pins/android.json'], check=True)
+                subprocess.run([*git_identity, '-C', str(product), 'commit', '-qm', 'Pin Android'], check=True)
+                pins.write_text('{}')
+                cold = self.job / 'cold-android'
+                cold.mkdir()
+                (cold / '.gclient-other').write_text(desktop + "target_os = ['android']\n")
+                (cold / 'proxy.pid').touch()  # The wheel setup is stubbed for this fixture.
+                cold_env = {**env, 'CHROMIUM_ROOT': str(cold), 'CHROMIUM_SRC_URL': mirror.as_uri(),
+                            'GCLIENT_MAX_ATTEMPTS': '1', 'FETCH_MAX_ATTEMPTS': '1'}
+                bootstrap = subprocess.run(command[:-1], env=cold_env, capture_output=True, timeout=30)
+                self.assertEqual(bootstrap.returncode, 0, bootstrap.stderr + bootstrap.stdout)
+                self.assertEqual(cipd.run_tool(['git', '-C', str(cold / 'src'), 'rev-parse', 'HEAD']).strip(),
+                                 android_commit)
                 native = {**env, 'TEST_GCLIENT_ARCH': 'arm64', 'TEST_SYNC_CIPD_PLATFORM': 'linux-arm64',
                           'GCLIENT_MAX_ATTEMPTS': '1'}
                 for config in (desktop + "target_os = ['android']\n",

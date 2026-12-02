@@ -87,6 +87,7 @@ class UpstreamWheelLinks(HTMLParser):
 
 class Handler(BaseHTTPRequestHandler):
     wheelhouse: Path
+    wheelhouse_id: str | None = None
     wheel_arch: str | None = None
 
     def log_message(self, fmt: str, *args) -> None:
@@ -374,7 +375,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         if self.path.split("?", 1)[0] in {"/simple", "/simple/"}:
-            identity = hashlib.sha256(os.fsencode(self.wheelhouse.resolve())).hexdigest()
+            identity = self.wheelhouse_id or hashlib.sha256(os.fsencode(self.wheelhouse.resolve())).hexdigest()
             self.send_header("X-Aegis-Wheelhouse", identity)
             if self.wheel_arch is not None:
                 self.send_header("X-Aegis-Wheel-Arch", self.wheel_arch)
@@ -408,7 +409,12 @@ def main() -> int:
     args = ap.parse_args()
     if args.port == 0 and args.wheel_arch is None:
         ap.error("automatic ports require --wheel-arch")
-    Handler.wheelhouse = Path(args.wheelhouse).resolve()
+    published_dir = Path(args.wheelhouse).resolve(strict=True)
+    # The process cwd keeps accepted requests on this directory even if the
+    # wheel cache is renamed and another directory takes its published name.
+    os.chdir(published_dir)
+    Handler.wheelhouse = Path(".")
+    Handler.wheelhouse_id = hashlib.sha256(os.fsencode(published_dir)).hexdigest()
     Handler.wheel_arch = args.wheel_arch
     with ExitStack() as resources:
         if args.port == 0:
@@ -434,19 +440,19 @@ def main() -> int:
             endpoint = Handler.wheelhouse / f".pypi-proxy-{port}.pid"
             # Keep the published inode open for the lifetime of this listener.
             lease = resources.enter_context(tempfile.NamedTemporaryFile(mode="w", dir=endpoint.parent, delete=False))
-            staging = Path(lease.name)
+            staging = Path(lease.name).name
             try:
                 lease.write(f"{os.getpid()}\n")
                 lease.flush()
                 identity = os.fstat(lease.fileno())
-                staging.replace(endpoint)
+                os.replace(staging, endpoint)
             finally:
-                staging.unlink(missing_ok=True)
-        httpd.endpoint = endpoint
+                Path(staging).unlink(missing_ok=True)
+        httpd.endpoint = published_dir / endpoint.name
         httpd.identity = identity
         print(
             f"aegis-pypi-proxy on http://{args.host}:{port}/simple/  "
-            f"wheelhouse={Handler.wheelhouse}",
+            f"wheelhouse={published_dir}",
             flush=True,
         )
         httpd.timeout = 0.5

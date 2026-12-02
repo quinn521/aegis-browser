@@ -28,14 +28,10 @@ if ! command -v gclient >/dev/null; then
   exit 1
 fi
 
-COMMIT="$(read_pinned_value "$COMMIT_FILE")"
-VERSION="$(read_pinned_value "$VERSION_FILE")"
-echo "Pinned Chromium $VERSION @ $COMMIT"
-echo "Checkout root: $CHROMIUM_ROOT"
-echo "src remote: $CHROMIUM_SRC_URL"
 mkdir -p "$CHROMIUM_ROOT"
 if [[ "$host_os" == Linux ]]; then
   # Hold the gclient site for the entire sync, including bootstrap and retries.
+  CHROMIUM_ROOT="$(cd -- "$CHROMIUM_ROOT" && pwd -P)"
   lock_chromium_cipd_site
 fi
 write_gclient_config() {
@@ -164,15 +160,21 @@ probe_gclient_architecture() (
   GCLIENT_FILE=.gclient capture_probe_output gclient getdep --var=aegis_sync_host
 )
 
-require_desktop_config() {
+read_sync_profile() {
+  prepare_vpython_network >&2 || return
   GCLIENT_FILE="$1" gclient getconfig | python3 -ISB -c '
 import json, sys
 config = json.load(sys.stdin)
-android_os = "android" in config.get("target_os", [])
-for solution in config["solutions"]:
-    selected = (solution.get("custom_vars") or {}).get("checkout_android", android_os)
-    if selected is not False and selected != "False":
-        sys.exit("Android sync requires Linux x64 gclient and CIPD; select the x64 launchers before syncing.")
+default = "android" in config.get("target_os", [])
+for solution in config.get("solutions", []):
+    selected = (solution.get("custom_vars") or {}).get("checkout_android", default)
+    if not isinstance(selected, bool) and selected not in ("True", "False"):
+        sys.exit("Unsupported gclient checkout_android value")
+    if selected is True or selected == "True":
+        print("android")
+        break
+else:
+    print("desktop")
 '
 }
 
@@ -202,7 +204,7 @@ run_fetch() {
   fi
 
   # CIPD is independent of vpython and can select the wheel architecture first.
-  local tool_arch="" expected_arch gperf_package
+  local tool_arch="" expected_arch gperf_package profile=desktop
   if [[ "$host_os" == Linux ]]; then
     gperf_package="$(run_gclient_with_retries 'CIPD platform probe' capture_probe_output \
       cipd expand-package-name 'infra/3pp/tools/gperf/${platform}')"
@@ -232,18 +234,38 @@ run_fetch() {
       echo "gclient vpython and CIPD must use the same Linux architecture: $tool_arch / $gperf_package" >&2
       return 1
     fi
-    if [[ "$tool_arch" == arm64 && -f "$site_config" ]]; then
-      # Use the selected launcher's config parser so overrides and expressions
-      # have the same meaning in preflight and in the ensuing sync.
-      prepare_vpython_network
-      require_desktop_config "$config_name"
+    if [[ -f "$site_config" ]]; then
+      profile="$(run_gclient_with_retries 'gclient config probe' read_sync_profile "$config_name")"
+    fi
+    if [[ "$tool_arch" == arm64 ]]; then
+      local site_profile="$profile"
       if [[ "$config_name" != .gclient && -f "$CHROMIUM_ROOT/.gclient" ]]; then
-        # Both configurations share the same src, DEPS, index and CIPD install.
-        require_desktop_config .gclient
+        site_profile="$(run_gclient_with_retries 'gclient config probe' read_sync_profile .gclient)"
+      fi
+      if [[ "$profile" == android || "$site_profile" == android ]]; then
+        echo "Android sync requires Linux x64 gclient and CIPD; select the x64 launchers before syncing." >&2
+        return 1
       fi
     fi
   fi
 
+  if [[ "$profile" == android ]]; then
+    local pin
+    pin="$(git -C "$ROOT_DIR" show HEAD:./ci-pins/android.json | python3 -ISB -c '
+import json, re, sys
+pin = json.load(sys.stdin)
+if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", pin["version"]) or not re.fullmatch("[0-9a-f]{40}", pin["commit"]):
+    sys.exit("Invalid committed Android Chromium pin")
+print(pin["version"], pin["commit"])
+')"
+    read -r VERSION COMMIT <<< "$pin"
+  else
+    VERSION="$(read_pinned_value "$VERSION_FILE")"
+    COMMIT="$(read_pinned_value "$COMMIT_FILE")"
+  fi
+  echo "Pinned Chromium $VERSION @ $COMMIT"
+  echo "Checkout root: $CHROMIUM_ROOT"
+  echo "src remote: $CHROMIUM_SRC_URL"
   echo "$CHROMIUM_ROOT" > "$MARKER"
   if [[ ! -d "$CHROMIUM_ROOT/src/.git" ]]; then
     echo "Bootstrapping chromium src (shallow tag ${VERSION})..."
