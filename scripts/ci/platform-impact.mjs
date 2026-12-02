@@ -259,6 +259,8 @@ const selectsAndroid = path => path.startsWith('apps/browser/patches-android/')
   || path === productVersionHeader
   || (path.startsWith('apps/browser/scripts/') && path.toLowerCase().includes('android'))
   || path === browserCommonScript
+  || path === 'apps/browser/scripts/fetch-chromium.sh'
+  || path === 'apps/browser/scripts/fetch-chromium-detached.sh'
   || path.startsWith('.github/workflows/android-')
   || path.startsWith('scripts/ci/android-')
   || path.startsWith('scripts/ci/run-android-')

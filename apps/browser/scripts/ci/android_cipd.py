@@ -296,6 +296,19 @@ def private_job_directory(snapshot_parent):
     return trusted_build_directory(parent)
 
 
+def registered_source_identity(source, site):
+    registered = site / 'src'
+    message = f'Chromium source {source} does not name the registered CIPD source {registered}'
+    try:
+        identity = registered.lstat()
+        supplied = source.lstat()
+    except FileNotFoundError as error:
+        raise ValueError(message) from error
+    if not stat.S_ISDIR(identity.st_mode) or not os.path.samestat(identity, supplied):
+        raise ValueError(message)
+    return identity
+
+
 def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, archives=None, site_root=None):
     source = source.resolve(strict=True)
     pins = read_package_pins(chromium_commit)
@@ -315,6 +328,7 @@ def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, 
     if parent.is_relative_to(site) or parent.is_relative_to(source):
         raise ValueError('Use a private job directory outside the Chromium installation for tool snapshots')
     with read_site(site):
+        identity = registered_source_identity(source, site)
         # Rename only the verified tree into place. TemporaryDirectory removes
         # partial output on errors, including interruption during a package copy.
         with tempfile.TemporaryDirectory(prefix='aegis-tools-', dir=parent) as job:
@@ -322,6 +336,8 @@ def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, 
             staging.mkdir(mode=0o700)
             receipt = verify_installation(source, site, profile, chromium_commit, expected_head, pins,
                                           archives, git, cipd, staging)
+            if not os.path.samestat(identity, registered_source_identity(source, site)):
+                raise ValueError('Registered CIPD source changed during verification')
             root = Path(job).with_suffix('.verified')
             staging.rename(root)
             return {**receipt, 'toolRoot': str(root)}
@@ -544,7 +560,7 @@ if __name__ == '__main__':
     parser.add_argument('--chromium-commit', required=True)
     parser.add_argument('--source-head', required=True, help='Exact Chromium sourceHead from source verification')
     parser.add_argument('--profile', choices=['apk', 'internal', 'aab'], required=True)
-    parser.add_argument('--site-root', type=Path, help='gclient CIPD installation root for a mounted src')
+    parser.add_argument('--site-root', type=Path, help='gclient site whose src names the source directory')
     parser.add_argument('--snapshot-parent', type=Path, required=True, help='Private job directory for the verified tool tree')
     parser.add_argument('--archives', type=Path, help='Read <instance-id>.cipd files from an offline reference store')
     args = parser.parse_args()

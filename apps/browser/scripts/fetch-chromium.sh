@@ -134,7 +134,8 @@ run_gclient_with_retries() {
 
 probe_gclient_architecture() {
   local tools="$1" result
-  result="$("$tools/vpython3" "$tools/detect_host_arch.py")" || return
+  # gclient launches vpython3 from PATH, which may select a QEMU wrapper.
+  result="$(vpython3 "$tools/detect_host_arch.py")" || return
   printf '%s\n' "$result"
 }
 

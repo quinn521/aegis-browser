@@ -185,22 +185,29 @@ class AndroidCipdTests(unittest.TestCase):
         shared.chmod(0o1777)
         self.assertTrue(Path(self.verify()['toolRoot']).is_dir())
 
-    def test_nested_source_cannot_borrow_the_parent_repository(self):
-        nested = self.source / 'copy/src'
-        nested.mkdir(parents=True)
-        (nested / 'DEPS').write_bytes(self.deps.read_bytes())
-        self.source = nested
-        with self.assertRaisesRegex(ValueError, 'Git worktree root'):
+    def test_registered_site_cannot_lend_registrations_to_a_separate_checkout(self):
+        original = self.source
+        self.source = shutil.copytree(original, self.job.parent / f'{self.job.name}-foreign')
+        self.addCleanup(shutil.rmtree, self.source)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), self.commit_id)
+        self.assertEqual((self.source / self.payload.relative_to(original)).read_bytes(), self.payload.read_bytes())
+        with self.assertRaisesRegex(ValueError, 'does not name the registered CIPD source'):
             self.verify(site_root=self.site)
+        self.assertEqual(list(self.job.iterdir()), [])
 
-    def test_mounted_checkout_verifies_bytes_at_the_mount(self):
-        with tempfile.TemporaryDirectory() as mount:
-            self.source = self.source.rename(Path(mount).resolve() / 'checkout')
+    def test_registered_source_cannot_be_replaced_before_publication(self):
+        verify_installation = cipd.verify_installation
+
+        def replace_source(*args):
+            receipt = verify_installation(*args)
+            previous = self.source.rename(self.site / 'original-src')
+            shutil.copytree(previous, self.source)
+            return receipt
+
+        with (patch.object(cipd, 'verify_installation', side_effect=replace_source),
+              self.assertRaisesRegex(ValueError, 'Registered CIPD source changed during verification')):
             self.verify(site_root=self.site)
-            payload = self.source / 'third_party/android_build_tools/bundletool/cipd/bundletool.jar'
-            self.replace_bytes(payload, b'other jar')
-            with self.assertRaisesRegex(ValueError, 'bytes differ'):
-                self.verify(site_root=self.site)
+        self.assertEqual(list(self.job.iterdir()), [])
 
     def test_source_binding_ignores_inherited_git_repository_selection(self):
         foreign = self.site / 'other-checkout'
@@ -523,6 +530,8 @@ class AndroidCipdTests(unittest.TestCase):
         (scripts.parent / 'CHROMIUM_VERSION').write_text('158')
         tools = self.job / 'depot_tools'
         tools.mkdir()
+        wrappers = self.job / 'wrappers'
+        wrappers.mkdir()
         for program, body in (
             ('uname', 'if [ "$1" = -s ]; then echo Linux; else echo "${TEST_SYNC_HOST:-aarch64}"; fi'),
             ('vpython3', """if [ -n "${TEST_PROBE_ATTEMPTS:-}" ]; then
@@ -558,18 +567,21 @@ if wait := os.environ.get("TEST_SYNC_WAIT"):
         time.sleep(0.02)
 PYTHON"""),
         ):
-            executable = tools / program
+            executable = (wrappers if program == 'vpython3' else tools) / program
             executable.write_text('#!/bin/sh\n' + body + '\n')
             executable.chmod(0o755)
+        native = tools / 'vpython3'
+        native.write_text('#!/bin/sh\nprintf "%s\\n" arm64\n')
+        native.chmod(0o755)
         self.git('remote', 'add', 'origin', 'https://example.invalid/src')
         (scripts / 'fix-vpython-network.sh').write_text(
             'if [[ ! -f "$CHROMIUM_ROOT/proxy.pid" ]]; then\n'
             '  sleep 90 </dev/null >/dev/null 2>&1 &\n'
             '  echo "$!" > "$CHROMIUM_ROOT/proxy.pid"\nfi\n')
         proxy = self.site / 'proxy.pid'
-        env = {**os.environ, 'CHROMIUM_ROOT': str(self.site), 'DEPOT_TOOLS_DIR': str(tools),
+        env = {**os.environ, 'CHROMIUM_ROOT': str(self.site), 'DEPOT_TOOLS_DIR': str(self.job / 'not-provisioned'),
                'HOME': str(self.job), 'GCLIENT_FILE': '.gclient-other',
-               'PATH': str(tools) + os.pathsep + os.environ['PATH']}
+               'PATH': os.pathsep.join((str(wrappers), str(tools), os.environ['PATH']))}
         lock = self.site / '.aegis-cipd.lock'
         try:
             with lock.open('a+') as handle:

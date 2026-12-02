@@ -131,8 +131,10 @@ from the sync account.
 
 Keep the lock inode in place between runs. The sync account needs write access to the
 lock and the verifier needs read access. For separate accounts, also authorize the exact
-Chromium checkout path with Git's protected `safe.directory` configuration. For a mounted solution, pass the actual directory as
-`--source` and the original installation root as `--site-root`.
+Chromium checkout path with Git's protected `safe.directory` configuration. For a bind-mounted
+solution, pass its mount as `--source` and the original installation root as `--site-root`.
+The verifier checks that the mount and that site's `src` resolve to the same filesystem
+directory while it holds the site's lock.
 
 For offline verification, pass `--archives DIR` with the reference archives named
 `<instance-id>.cipd` and the original `resolved-versions.txt` produced by CIPD.
