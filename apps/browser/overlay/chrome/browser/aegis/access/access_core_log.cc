@@ -1,6 +1,7 @@
 // Copyright 2026 GCSA
 #include "chrome/browser/aegis/access/access_core_log.h"
 
+#include <algorithm>
 #include <optional>
 #include <utility>
 
@@ -767,16 +768,34 @@ class ProtectedValues {
   }
 
   static size_t QueryEndpointEnd(std::string_view value) {
-    const auto path = value.find_first_of("/?#\\");
-    size_t host_end = 0;
-    if (value.starts_with('[')) {
-      const auto close = value.find(']');
-      if (close < path)
-        host_end = close + 1;
-    }
-    const auto whitespace = std::min(value.find(' ', host_end),
-                                     value.find("%20", host_end));
-    return std::min(path, whitespace);
+    return std::min({value.find_first_of("/?#\\"), value.find(' '),
+                     value.find("%20")});
+  }
+
+  static std::optional<size_t> BracketedQueryEndpointEnd(
+      std::string_view value) {
+    if (!value.starts_with('['))
+      return std::nullopt;
+    const auto close = value.find(']');
+    if (close >= value.find_first_of("/?#\\") ||
+        value.substr(1, close - 1).find_first_of("@[]") != value.npos)
+      return std::nullopt;
+    const auto suffix = value.substr(close + 1);
+    const auto port = suffix.substr(0, QueryEndpointEnd(suffix));
+    if (!ValidOptionalPort(port))
+      return std::nullopt;
+    return close + 1 + port.size();
+  }
+
+  static std::string_view BoundQueryEndpoint(std::string_view value) {
+    const auto boundary = QueryEndpointEnd(value);
+    const auto userinfo = value.rfind("@[", boundary);
+    const auto endpoint = userinfo == value.npos
+                              ? value
+                              : value.substr(userinfo + 1);
+    if (const auto end = BracketedQueryEndpointEnd(endpoint))
+      return endpoint.substr(0, *end);
+    return value.substr(0, boundary);
   }
 
   void AddExplicitQueryHost(std::string_view raw) {
@@ -784,25 +803,30 @@ class ProtectedValues {
     const auto decoded = base::UnescapeBinaryURLComponent(
         raw, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
     auto authority = std::string_view(decoded);
-    const auto path = authority.find_first_of("/?#\\");
-    auto userinfo = authority.find('@');
-    if (userinfo >= path) {
-      // An escaped separator can belong to userinfo before a literal '@'.
-      // Without such a delimiter, the decoded path ends the authority.
-      const auto literal = raw.find('@');
-      userinfo = literal == raw.npos
-          ? authority.npos
-          : base::UnescapeBinaryURLComponent(raw.substr(0, literal)).size();
-    }
+    if (const auto end = BracketedQueryEndpointEnd(authority)) {
+      authority = authority.substr(0, *end);
+    } else {
+      const auto path = authority.find_first_of("/?#\\");
+      auto userinfo = authority.find('@');
+      if (userinfo >= path) {
+        // An escaped separator can belong to userinfo before a literal '@'.
+        // Without such a delimiter, the decoded path ends the authority.
+        const auto literal = raw.find('@');
+        userinfo = literal == raw.npos
+            ? authority.npos
+            : base::UnescapeBinaryURLComponent(raw.substr(0, literal)).size();
+      }
 
-    if (userinfo != authority.npos)
-      authority.remove_prefix(userinfo + 1);
-    authority = authority.substr(0, QueryEndpointEnd(authority));
-    if (const auto final_userinfo = authority.rfind('@');
-        final_userinfo != authority.npos) {
-      authority.remove_prefix(final_userinfo + 1);
+      if (userinfo != authority.npos)
+        authority.remove_prefix(userinfo + 1);
+      authority = BoundQueryEndpoint(authority);
+      if (const auto final_userinfo = authority.rfind('@');
+          final_userinfo != authority.npos) {
+        authority.remove_prefix(final_userinfo + 1);
+      }
     }
-    if (authority.empty())
+    if (authority.empty() ||
+        (authority.starts_with('[') && authority.find(']') == authority.npos))
       return;
     AddAuthorityHost(authority);
     const size_t offset = authority.data() - decoded.data();

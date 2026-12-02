@@ -366,6 +366,10 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
       "&form-url-note=https://account@form-url-note.example"
       "+contact@form-note.example"
       "&form-url-bracket=https://%5B+form-url-bracket.example+%5D:443"
+      "&ipv6-note=https://[2001:db8::23]:443%20contact@ipv6-note.example"
+      "&ipv6-path=https://[2001:db8::24]:443%2Fcontact@ipv6-path.example"
+      "&padded-url-authority=https://account%40group@"
+      "[%20padded-url-authority.example%20]:443"
       "&bare=account%2Fteam@bare.example:8443"
       "&escaped-dial=tcp%3Aaccount%2Fteam@escaped-dial.example:8443"
       "&encoded-username=account%253Ateam%40account.example%3A8443"
@@ -396,6 +400,9 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
   EXPECT_FALSE(HasDestinationRedactor(values, "encoded-note-suffix.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "encoded-path-suffix.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "form-note.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "ipv6-note.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "ipv6-path.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "["));
   EXPECT_FALSE(HasDestinationRedactor(values, "docs"));
   EXPECT_FALSE(HasDestinationRedactor(values, "account"));
   EXPECT_TRUE(HasDestinationRedactor(values, "protected.example"));
@@ -411,6 +418,9 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
   EXPECT_TRUE(HasDestinationRedactor(values, "form-url.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "form-url-note.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "form-url-bracket.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "[2001:db8::23]"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "[2001:db8::24]"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "padded-url-authority.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "plus-padded.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "escaped-plus.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "bare.example"));

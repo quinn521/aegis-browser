@@ -622,3 +622,4 @@
 0622-access-retain-query-delimiter-provenance.patch
 0623-access-resolve-raw-query-authority.patch
 0624-access-bound-query-endpoints-once.patch
+0625-access-protect-bracketed-query-endpoints.patch
