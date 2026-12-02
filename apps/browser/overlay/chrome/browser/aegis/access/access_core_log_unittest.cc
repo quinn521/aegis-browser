@@ -355,6 +355,13 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
       "&encoded-path=https://account@encoded-path.example%2Fpath"
       "&userinfo-path=https://account@userinfo-path.example"
       "%2Fcontact@path-note.example"
+      "&userinfo-note=https://account@userinfo-note.example"
+      "%20contact@space-note.example"
+      "&encoded-prefix=https%3A%2F%2Faccount%2Fteam@encoded-prefix.example"
+      "&form-url=https://form-url.example+trailing"
+      "&form-url-note=https://account@form-url-note.example"
+      "+contact@form-note.example"
+      "&form-url-bracket=https://%5B+form-url-bracket.example+%5D:443"
       "&bare=account%2Fteam@bare.example:8443"
       "&escaped-dial=tcp%3Aaccount%2Fteam@escaped-dial.example:8443"
       "&encoded-username=account%253Ateam%40account.example%3A8443"
@@ -381,6 +388,8 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
   EXPECT_FALSE(HasDestinationRedactor(values, "encoded-relative.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "mixed-relative.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "path-note.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "space-note.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "form-note.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "docs"));
   EXPECT_FALSE(HasDestinationRedactor(values, "account"));
   EXPECT_TRUE(HasDestinationRedactor(values, "protected.example"));
@@ -389,6 +398,11 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
   EXPECT_TRUE(HasDestinationRedactor(values, "url.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "encoded-path.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "userinfo-path.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "userinfo-note.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "encoded-prefix.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "form-url.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "form-url-note.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "form-url-bracket.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "plus-padded.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "escaped-plus.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "bare.example"));
