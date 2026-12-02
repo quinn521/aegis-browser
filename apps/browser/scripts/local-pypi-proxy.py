@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 from contextlib import ExitStack
@@ -389,6 +390,27 @@ class WheelProxyServer(ThreadingHTTPServer):
     endpoint: Path
     identity: os.stat_result
 
+    def __init__(self, address, handler):
+        self.active = set()
+        self.idle = threading.Condition()
+        super().__init__(address, handler)
+
+    def shutdown_request(self, request):
+        try:
+            super().shutdown_request(request)
+        finally:
+            with self.idle:
+                self.active.discard(request)
+                if not self.active:
+                    self.idle.notify_all()
+
+    def server_close(self):
+        # Release the port first. Existing pip downloads may finish against
+        # the original cache, but an idle client cannot hold it indefinitely.
+        super().server_close()
+        with self.idle:
+            self.idle.wait_for(lambda: not self.active, timeout=5)
+
     def owns_endpoint(self) -> bool:
         try:
             return os.path.samestat(self.identity, self.endpoint.stat())
@@ -397,7 +419,11 @@ class WheelProxyServer(ThreadingHTTPServer):
 
     def verify_request(self, request, client_address) -> bool:
         # The cache may have moved while accept() was waiting on this port.
-        return self.owns_endpoint()
+        if not self.owns_endpoint():
+            return False
+        with self.idle:
+            self.active.add(request)
+        return True
 
 
 def main() -> int:

@@ -108,10 +108,11 @@ class QuietHandler(PROXY.Handler):
         return FakeOpener()
 
 
-def run_cache_proxy(wheelhouse, ready, accepted):
+def run_cache_proxy(wheelhouse, ready, accepted, retiring):
     class ObservedServer(PROXY.WheelProxyServer):
-        # Keep this fixture alive until the accepted request finishes.
-        daemon_threads = False
+        def server_close(self):
+            retiring.set()
+            super().server_close()
 
         def server_activate(self):
             super().server_activate()
@@ -139,22 +140,28 @@ class CacheLifetimeTest(unittest.TestCase):
             ctx = multiprocessing.get_context("spawn")
             ready, sender = ctx.Pipe(duplex=False)
             accepted = ctx.Event()
-            process = ctx.Process(target=run_cache_proxy, args=(cache, sender, accepted))
+            retiring = ctx.Event()
+            process = ctx.Process(target=run_cache_proxy, args=(cache, sender, accepted, retiring))
             process.start()
             sender.close()
             try:
                 self.assertTrue(ready.poll(10), "proxy did not start")
-                with socket.create_connection(("127.0.0.1", ready.recv()), timeout=10) as connection:
-                    self.assertTrue(accepted.wait(10), "proxy did not accept the socket")
-                    cache.rename(Path(root) / "retired")
-                    cache.mkdir()
-                    (cache / "cached.whl").write_bytes(b"replacement wheel")
-                    connection.sendall(b"GET /cached.whl HTTP/1.0\r\nHost: localhost\r\n\r\n")
-                    with connection.makefile("rb") as stream:
-                        headers, _, body = stream.read().partition(b"\r\n\r\n")
-                    self.assertIn(b" 200 ", headers.splitlines()[0])
-                    self.assertEqual(b"original wheel", body)
-                process.join(10)
+                address = ("127.0.0.1", ready.recv())
+                with socket.create_connection(address, timeout=10) as connection:
+                    self.assertTrue(accepted.wait(10), "proxy did not accept the download socket")
+                    accepted.clear()
+                    with socket.create_connection(address, timeout=10):
+                        self.assertTrue(accepted.wait(10), "proxy did not accept the idle socket")
+                        cache.rename(Path(root) / "retired")
+                        cache.mkdir()
+                        (cache / "cached.whl").write_bytes(b"replacement wheel")
+                        self.assertTrue(retiring.wait(10), "proxy did not retire its listener")
+                        connection.sendall(b"GET /cached.whl HTTP/1.0\r\nHost: localhost\r\n\r\n")
+                        with connection.makefile("rb") as stream:
+                            headers, _, body = stream.read().partition(b"\r\n\r\n")
+                        self.assertIn(b" 200 ", headers.splitlines()[0])
+                        self.assertEqual(b"original wheel", body)
+                        process.join(12)
                 self.assertEqual(0, process.exitcode)
             finally:
                 ready.close()

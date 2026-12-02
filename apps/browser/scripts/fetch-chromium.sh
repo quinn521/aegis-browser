@@ -33,6 +33,10 @@ if [[ "$host_os" == Linux ]]; then
   # Hold the gclient site for the entire sync, including bootstrap and retries.
   CHROMIUM_ROOT="$(cd -- "$CHROMIUM_ROOT" && pwd -P)"
   lock_chromium_cipd_site
+  if [[ -L "$CHROMIUM_ROOT/src" ]]; then
+    echo "Linux Chromium sync requires a real src directory." >&2
+    exit 1
+  fi
 fi
 write_gclient_config() {
   cat > "$CHROMIUM_ROOT/.gclient" <<EOF
@@ -74,7 +78,11 @@ git_retry() {
 
 bootstrap_src_shallow() {
   if [[ ! -f "$site_config" ]]; then write_gclient_config; fi
-  rm -rf "$CHROMIUM_ROOT/src"
+  if [[ -L "$CHROMIUM_ROOT/src" || ( -d "$CHROMIUM_ROOT/src" &&
+        -n "$(find "$CHROMIUM_ROOT/src" -mindepth 1 -maxdepth 1 -print -quit)" ) ]]; then
+    echo "Refusing to bootstrap over an existing Chromium src directory." >&2
+    return 1
+  fi
   mkdir -p "$CHROMIUM_ROOT/src"
   cd "$CHROMIUM_ROOT/src"
   git init
@@ -92,22 +100,66 @@ bootstrap_src_shallow() {
   echo "src @ $(git rev-parse --short HEAD) (shallow tag ${VERSION})"
 }
 
+prepare_linux_deps() {
+  local index_flag
+  index_flag="$(python3 -ISB - "$CHROMIUM_ROOT/src" "$1" <<'PYTHON'
+from pathlib import Path
+import subprocess
+import sys
+
+source = Path(sys.argv[1])
+deps = source / "DEPS"
+git = ["git", "-C", str(source)]
+if deps.is_symlink() or subprocess.run(git + ["diff", "--cached", "--quiet", "--", "DEPS"]).returncode:
+    sys.exit(f"Refusing to update a symlink or staged DEPS file: {deps}")
+committed = subprocess.check_output(git + ["show", "HEAD:DEPS"])
+legacy = committed.replace(b"infra/3pp/tools/gperf/${{platform}}",
+                           b"infra/3pp/tools/gperf/linux-amd64", 1)
+if not deps.is_file():
+    sys.exit(f"Refusing to sync with a missing Chromium DEPS file: {deps}")
+mode = subprocess.check_output(git + ["ls-tree", "HEAD", "--", "DEPS"]).split()[0]
+if bool(deps.stat().st_mode & 0o100) != (mode == b"100755"):
+    sys.exit(f"Refusing to change local Chromium DEPS mode: {deps}")
+current = deps.read_bytes()
+if current not in (committed, legacy):
+    sys.exit(f"Refusing to change local Chromium DEPS edits: {deps}")
+wanted = legacy if sys.argv[2] == "arm64" else committed
+if current != wanted:
+    deps.write_bytes(wanted)
+print("--skip-worktree" if wanted != committed else "--no-skip-worktree")
+PYTHON
+)"
+  git -C "$CHROMIUM_ROOT/src" update-index --no-assume-unchanged -- DEPS
+  git -C "$CHROMIUM_ROOT/src" update-index "$index_flag" -- DEPS
+}
+
 update_src_to_pin() {
   cd "$CHROMIUM_ROOT/src"
   if [[ ! -f "$site_config" ]]; then
     write_gclient_config
   fi
   echo "Updating existing checkout to $COMMIT..."
+  local current
+  current="$(git rev-parse --verify HEAD 2>/dev/null || true)"
+  if [[ -n "$tool_arch" && -n "$current" && "$current" != "$COMMIT" ]]; then
+    if ! git diff --quiet HEAD -- . ':(exclude)DEPS'; then
+      echo "Refusing to switch Chromium revisions with local changes in src." >&2
+      return 1
+    fi
+    # Check against the old HEAD while local changes are still observable.
+    # Restore only the known gperf substitution before switching revisions.
+    prepare_linux_deps x64
+  fi
   git remote set-url origin "$CHROMIUM_SRC_URL" || true
-  if [[ "$(git rev-parse HEAD 2>/dev/null || true)" == "$COMMIT" ]]; then
-    echo "src 已在 ${COMMIT}，跳过 checkout --force（避免冲掉已 rsync 的 v8 等嵌套仓）"
-  elif git cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
-    git checkout --force "$COMMIT"
-  else
+  if [[ "$current" == "$COMMIT" ]]; then
+    echo "src already at $COMMIT"
+    return 0
+  fi
+  if ! git cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
     git_retry fetch --depth 1 --no-tags origin "refs/tags/${VERSION}:refs/tags/${VERSION}" \
       || git_retry fetch --depth 1 origin "$COMMIT"
-    git checkout --force "$COMMIT"
   fi
+  git checkout --detach "$COMMIT"
 }
 
 run_gclient_with_retries() {
@@ -166,15 +218,17 @@ read_sync_profile() {
 import json, sys
 config = json.load(sys.stdin)
 default = "android" in config.get("target_os", [])
+profile = "desktop"
 for solution in config.get("solutions", []):
     selected = (solution.get("custom_vars") or {}).get("checkout_android", default)
     if not isinstance(selected, bool) and selected not in ("True", "False"):
         sys.exit("Unsupported gclient checkout_android value")
     if selected is True or selected == "True":
-        print("android")
-        break
-else:
-    print("desktop")
+        if solution.get("name") == "src":
+            profile = "android"
+            break
+        profile = "android-sibling"
+print(profile)
 '
 }
 
@@ -242,7 +296,7 @@ run_fetch() {
       if [[ "$config_name" != .gclient && -f "$CHROMIUM_ROOT/.gclient" ]]; then
         site_profile="$(run_gclient_with_retries 'gclient config probe' read_sync_profile .gclient)"
       fi
-      if [[ "$profile" == android || "$site_profile" == android ]]; then
+      if [[ "$profile" != desktop || "$site_profile" != desktop ]]; then
         echo "Android sync requires Linux x64 gclient and CIPD; select the x64 launchers before syncing." >&2
         return 1
       fi
@@ -277,31 +331,8 @@ print(pin["version"], pin["commit"])
   cd "$CHROMIUM_ROOT"
   echo "gclient sync to src@$COMMIT (deps still come from googlesource; proxy helps)..."
 
-  if [[ -n "$tool_arch" && -f "$CHROMIUM_ROOT/src/DEPS" ]]; then
-    local index_flag
-    index_flag="$(python3 -ISB - "$CHROMIUM_ROOT/src" "$tool_arch" <<'PYTHON'
-from pathlib import Path
-import subprocess
-import sys
-
-source = Path(sys.argv[1])
-deps = source / "DEPS"
-git = ["git", "-C", str(source)]
-if deps.is_symlink() or subprocess.run(git + ["diff", "--cached", "--quiet", "--", "DEPS"]).returncode:
-    sys.exit(f"Refusing to update a symlink or staged DEPS file: {deps}")
-committed = subprocess.check_output(git + ["show", "HEAD:DEPS"])
-legacy = committed.replace(b"infra/3pp/tools/gperf/${{platform}}",
-                           b"infra/3pp/tools/gperf/linux-amd64", 1)
-current = deps.read_bytes()
-if current not in (committed, legacy):
-    sys.exit(f"Refusing to change local Chromium DEPS edits: {deps}")
-wanted = legacy if sys.argv[2] == "arm64" else committed
-if current != wanted:
-    deps.write_bytes(wanted)
-print("--skip-worktree" if wanted != committed else "--no-skip-worktree")
-PYTHON
-)"
-    git -C "$CHROMIUM_ROOT/src" update-index "$index_flag" -- DEPS
+  if [[ -n "$tool_arch" ]]; then
+    prepare_linux_deps "$tool_arch"
   fi
 
   run_gclient_with_retries 'gclient sync' sync_checkout

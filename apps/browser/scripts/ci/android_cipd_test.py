@@ -717,6 +717,9 @@ PYTHON"""),
                 self.assertEqual(bootstrap.returncode, 0, bootstrap.stderr + bootstrap.stdout)
                 self.assertEqual(cipd.run_tool(['git', '-C', str(cold / 'src'), 'rev-parse', 'HEAD']).strip(),
                                  android_commit)
+                self.check_android_pin_transitions(cold, cold_env, command,
+                                                   (product / 'CHROMIUM_COMMIT').read_text(),
+                                                   android_commit, expected_deps)
                 native = {**env, 'TEST_GCLIENT_ARCH': 'arm64', 'TEST_SYNC_CIPD_PLATFORM': 'linux-arm64',
                           'GCLIENT_MAX_ATTEMPTS': '1'}
                 for config in (desktop + "target_os = ['android']\n",
@@ -816,6 +819,57 @@ PYTHON"""),
             if proxy.exists():
                 os.kill(int(proxy.read_text()), signal.SIGTERM)
 
+    def check_android_pin_transitions(self, site, env, command, desktop_commit, android_commit, clean):
+        repo = site / 'src'
+        deps = repo / 'DEPS'
+
+        def git(*args):
+            return cipd.run_tool(['git', '-C', str(repo), *args]).strip()
+
+        def fetch(**settings):
+            return subprocess.run(command, env={**env, **settings}, capture_output=True, timeout=30)
+
+        git('fetch', '-q', env['CHROMIUM_SRC_URL'], desktop_commit)
+        git('checkout', '-q', '--detach', desktop_commit)
+        for state in ('unstaged', 'staged', 'deleted'):
+            with self.subTest(deps_state=state):
+                if state == 'deleted':
+                    deps.unlink()
+                else:
+                    deps.write_bytes(clean + b'\n# local change\n')
+                if state == 'staged':
+                    git('add', 'DEPS')
+                before_index = git('ls-files', '--stage', '--', 'DEPS')
+                result = fetch()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b'DEPS', result.stderr)
+                self.assertEqual(git('rev-parse', 'HEAD'), desktop_commit)
+                self.assertEqual(git('ls-files', '--stage', '--', 'DEPS'), before_index)
+                if state == 'deleted':
+                    self.assertFalse(deps.exists())
+                else:
+                    self.assertEqual(deps.read_bytes(), clean + b'\n# local change\n')
+                git('restore', '--staged', '--worktree', '--', 'DEPS')
+
+        deps.write_bytes(clean.replace(b'gperf/${{platform}}', b'gperf/linux-amd64'))
+        git('update-index', '--skip-worktree', '--', 'DEPS')
+        migrated = fetch()
+        self.assertEqual(migrated.returncode, 0, migrated.stderr)
+        self.assertEqual(git('rev-parse', 'HEAD'), android_commit)
+        self.assertEqual(git('ls-files', '-v', '--', 'DEPS'), 'H DEPS')
+        self.assertEqual(deps.read_bytes(), clean)
+
+        config = site / '.gclient-other'
+        config.write_text("target_os = ['android']\nsolutions = [{'name': 'src', "
+                          "'custom_vars': {'checkout_android': False}}, {'name': 'sibling'}]\n")
+        denied = fetch(TEST_GCLIENT_ARCH='arm64', TEST_SYNC_CIPD_PLATFORM='linux-arm64')
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn(b'Android sync requires Linux x64 gclient and CIPD', denied.stderr)
+        self.assertEqual(git('rev-parse', 'HEAD'), android_commit)
+        selected = fetch()
+        self.assertEqual(selected.returncode, 0, selected.stderr)
+        self.assertEqual(git('rev-parse', 'HEAD'), desktop_commit)
+
     def migration_fixture(self):
         scripts = Path(cipd.__file__).resolve().parents[1]
         uname = self.job / 'uname'
@@ -889,6 +943,22 @@ PYTHON"""),
         config.write_text(unknown)
         self.assertNotEqual(enable(check=False).returncode, 0)
         self.assertEqual(config.read_text(), unknown)
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
+    def test_verified_sync_refuses_alternate_gclient_before_editing_or_locking(self):
+        with patch.dict(os.environ, {'GCLIENT_FILE': '.gclient-other'}):
+            config, enable = self.migration_fixture()
+            config.write_text("solutions = [{'name': 'src'}]\n")
+            alternate = self.site / '.gclient-other'
+            alternate.write_text("target_os = ['linux']\n")
+            before = (config.read_bytes(), alternate.read_bytes())
+            lock = self.site / '.aegis-cipd.lock'
+            lock.unlink()
+            result = enable('--verified-sync', check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b'GCLIENT_FILE=.gclient', result.stderr)
+            self.assertEqual((config.read_bytes(), alternate.read_bytes()), before)
+            self.assertFalse(lock.exists())
 
     @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
     def test_verified_sync_validates_the_whole_configuration_before_editing(self):
