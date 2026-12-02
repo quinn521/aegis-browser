@@ -194,10 +194,13 @@ fi
   [[ "$check" -lt 50 ]] || fail 'The previous cache listener stayed up after replacement'
   curl --noproxy 127.0.0.1 -fsS --max-time 1 -o /dev/null "$replacement_url" ||
     fail 'The replacement listener did not stay up'
-  fixed_port="$(python3 -ISB -c 'import socket
+  free_port() {
+    python3 -ISB -c 'import socket
 with socket.socket() as sock:
     sock.bind(("127.0.0.1", 0))
-    print(sock.getsockname()[1])')"
+    print(sock.getsockname()[1])'
+  }
+  fixed_port="$(free_port)"
   fixed="$fixture_root/fixed-wheel-cache"
   fixed_url="$(AEGIS_PYPI_PROXY_PORT="$fixed_port" run_proxy_fixture "$fixed")"
   pid_file="$fixed/.pypi-proxy-$fixed_port.pid"
@@ -211,6 +214,19 @@ with socket.socket() as sock:
   [[ "$new_pid" != "$initial_pid" ]] || fail 'The replaced cache reused the retired listener'
   AEGIS_PYPI_PROXY_PORT="$fixed_port" AEGIS_RESTART_PYPI_PROXY=1 run_proxy_fixture "$fixed" >/dev/null
   [[ "$(cat "$pid_file")" != "$new_pid" ]] || fail 'The replacement cache could not restart its listener'
+  alias_cache="$fixture_root/current-wheel-cache"
+  mkdir "$fixture_root/cache-a" "$fixture_root/cache-b"
+  ln -s "$fixture_root/cache-a" "$alias_cache"
+  alias_port="$(free_port)"
+  alias_url="$(AEGIS_PYPI_PROXY_PORT="$alias_port" run_proxy_fixture "$alias_cache")"
+  alias_pid_file=".pypi-proxy-$alias_port.pid"
+  alias_pid="$(cat "$fixture_root/cache-a/$alias_pid_file")"
+  ln -s "$fixture_root/cache-b" "$fixture_root/next-cache"
+  python3 -ISB -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$fixture_root/next-cache" "$alias_cache"
+  [[ "$(AEGIS_PYPI_PROXY_PORT="$alias_port" run_proxy_fixture "$alias_cache")" == "$alias_url" ]] ||
+    fail 'Retargeting a cache alias did not release its explicit port'
+  [[ "$(cat "$fixture_root/cache-b/$alias_pid_file")" != "$alias_pid" ]] ||
+    fail 'The new cache target reused the old listener'
 
 )
 

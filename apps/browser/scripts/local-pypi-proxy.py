@@ -435,12 +435,15 @@ def main() -> int:
     args = ap.parse_args()
     if args.port == 0 and args.wheel_arch is None:
         ap.error("automatic ports require --wheel-arch")
-    published_dir = Path(args.wheelhouse).resolve(strict=True)
+    # Monitor the configured path so retargeting a cache alias retires the
+    # listener even when the old directory and its PID file still exist.
+    published_dir = Path(args.wheelhouse).absolute()
+    served_dir = published_dir.resolve(strict=True)
     # The process cwd keeps accepted requests on this directory even if the
     # wheel cache is renamed and another directory takes its published name.
-    os.chdir(published_dir)
+    os.chdir(served_dir)
     Handler.wheelhouse = Path(".")
-    Handler.wheelhouse_id = hashlib.sha256(os.fsencode(published_dir)).hexdigest()
+    Handler.wheelhouse_id = hashlib.sha256(os.fsencode(served_dir)).hexdigest()
     Handler.wheel_arch = args.wheel_arch
     with ExitStack() as resources:
         if args.port == 0:

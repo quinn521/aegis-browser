@@ -162,7 +162,17 @@ sources = [item for part in sequence_parts(solutions) for item in part.elts if i
 if len(sources) != 1:
     sys.exit("Expected exactly one src solution")
 source = sources[0]
-deps = fields(source).get("custom_deps")
+source_fields = fields(source)
+variables = source_fields.get("custom_vars")
+if variables is not None and not (isinstance(variables, ast.Constant) and variables.value is None):
+    if not isinstance(variables, ast.Dict):
+        sys.exit("Use a literal src custom_vars dictionary before enabling Android")
+    selection = fields(variables).get("checkout_android")
+    if selection is not None:
+        value = config_literal(selection)
+        if value is not True and value != "True":
+            sys.exit("Remove or enable src custom_vars.checkout_android before enabling Android")
+deps = source_fields.get("custom_deps")
 if deps is not None and not isinstance(deps, ast.Dict):
     sys.exit("Expected a literal src custom_deps dictionary")
 

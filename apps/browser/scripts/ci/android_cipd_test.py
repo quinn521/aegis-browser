@@ -860,6 +860,24 @@ PYTHON"""),
         self.assertEqual(deps.read_bytes(), clean)
 
         config = site / '.gclient-other'
+        android = {'name': 'src', 'custom_vars': {'checkout_android': True}}
+        for name, value in [('host_cpu', 'arm64'), ('host_os', 'mac'), ('checkout_x64', False),
+                            ('checkout_linux', 'False'), ('non_git_source', False)]:
+            with self.subTest(host_override=name):
+                overrides = {**android['custom_vars'], name: value}
+                config.write_text('solutions = ' + repr([{**android, 'custom_vars': overrides}]))
+                rejected = fetch()
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn(name.encode(), rejected.stderr)
+                self.assertEqual(git('rev-parse', 'HEAD'), android_commit)
+        config.write_text("target_cpu = ['arm64']\ntarget_cpu_only = True\nsolutions = " + repr([android]))
+        rejected = fetch()
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b'checkout_x64', rejected.stderr)
+        config.write_text("solutions = " + repr([{**android, 'custom_vars': {'checkout_android': True,
+                          'host_cpu': 'x64', 'host_os': 'linux', 'checkout_linux': 'True', 'checkout_x64': True}}]))
+        allowed = fetch()
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
         config.write_text("target_os = ['android']\nsolutions = [{'name': 'src', "
                           "'custom_vars': {'checkout_android': False}}, {'name': 'sibling'}]\n")
         denied = fetch(TEST_GCLIENT_ARCH='arm64', TEST_SYNC_CIPD_PLATFORM='linux-arm64')
@@ -920,6 +938,24 @@ PYTHON"""),
                 self.assertFalse((self.site / gperf / 'bin/gperf').is_symlink())
                 enable()
                 self.assertEqual(config.read_bytes(), first)
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
+    def test_migration_checks_src_android_override_before_writing(self):
+        config, enable = self.migration_fixture()
+        other = {'name': 'other', 'custom_vars': {'checkout_android': False}}
+        for selection in (False, 'False', True, 'True'):
+            with self.subTest(selection=selection):
+                src = {'name': 'src', 'custom_vars': {'checkout_android': selection}}
+                original = 'solutions = ' + repr([other, src]) + "\ntarget_os = ['linux']\n"
+                config.write_text(original)
+                result = enable(check=False)
+                if selection is False or selection == 'False':
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b'src custom_vars.checkout_android', result.stderr)
+                    self.assertEqual(config.read_text(), original)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('"android"', config.read_text())
 
     @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
     def test_migration_preserves_evaluated_dependency_keys_and_target_tuples(self):

@@ -212,19 +212,34 @@ probe_gclient_architecture() (
   GCLIENT_FILE=.gclient capture_probe_output gclient getdep --var=aegis_sync_host
 )
 
-read_sync_profile() {
+probe_site_config() {
   prepare_vpython_network >&2 || return
-  GCLIENT_FILE="$1" gclient getconfig | python3 -ISB -c '
+  GCLIENT_FILE="$1" capture_probe_output gclient getconfig
+}
+
+read_sync_profile() {
+  run_gclient_with_retries 'gclient config probe' probe_site_config "$1" | python3 -ISB -c '
 import json, sys
 config = json.load(sys.stdin)
-default = "android" in config.get("target_os", [])
+target_os = config.get("target_os", [])
+target_cpu = config.get("target_cpu", [])
+default = "android" in target_os
+linux = not config.get("target_os_only") or bool({"linux", "unix"}.intersection(target_os))
+x64 = not config.get("target_cpu_only") or "x64" in target_cpu
 profile = "desktop"
 for solution in config.get("solutions", []):
-    selected = (solution.get("custom_vars") or {}).get("checkout_android", default)
+    variables = solution.get("custom_vars") or {}
+    selected = variables.get("checkout_android", default)
     if not isinstance(selected, bool) and selected not in ("True", "False"):
         sys.exit("Unsupported gclient checkout_android value")
     if selected is True or selected == "True":
         if solution.get("name") == "src":
+            if variables.get("host_cpu", "x64") != "x64" or variables.get("host_os", "linux") != "linux":
+                sys.exit("Android src requires effective host_cpu=x64 and host_os=linux")
+            for name, enabled in (("checkout_linux", linux), ("checkout_x64", x64), ("non_git_source", True)):
+                value = variables.get(name, enabled)
+                if value is not True and value != "True":
+                    sys.exit(f"Android src requires {name}=true")
             profile = "android"
             break
         profile = "android-sibling"
@@ -289,12 +304,12 @@ run_fetch() {
       return 1
     fi
     if [[ -f "$site_config" ]]; then
-      profile="$(run_gclient_with_retries 'gclient config probe' read_sync_profile "$config_name")"
+      profile="$(read_sync_profile "$config_name")"
     fi
     if [[ "$tool_arch" == arm64 ]]; then
       local site_profile="$profile"
       if [[ "$config_name" != .gclient && -f "$CHROMIUM_ROOT/.gclient" ]]; then
-        site_profile="$(run_gclient_with_retries 'gclient config probe' read_sync_profile .gclient)"
+        site_profile="$(read_sync_profile .gclient)"
       fi
       if [[ "$profile" != desktop || "$site_profile" != desktop ]]; then
         echo "Android sync requires Linux x64 gclient and CIPD; select the x64 launchers before syncing." >&2
