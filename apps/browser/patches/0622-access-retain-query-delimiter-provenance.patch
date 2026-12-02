@@ -1,0 +1,124 @@
+From 1d5f12b6256a9a2f4372c39c43831c964e168a20 Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 13:10:05 +0800
+Subject: [PATCH] Keep delimiter provenance across query decoding
+
+---
+ .../browser/aegis/access/access_core_log.cc   | 39 +++++++++++++------
+ .../aegis/access/access_core_log_unittest.cc  |  8 ++++
+ 2 files changed, 35 insertions(+), 12 deletions(-)
+
+diff --git a/chrome/browser/aegis/access/access_core_log.cc b/chrome/browser/aegis/access/access_core_log.cc
+index 064fc1cc8c2451e0c38f8af429213d189c799a5d..4463ec1aff18c4b29b1d6445b4ebbcc9a6eca45a 100644
+--- a/chrome/browser/aegis/access/access_core_log.cc
++++ b/chrome/browser/aegis/access/access_core_log.cc
+@@ -681,12 +681,13 @@ class ProtectedValues {
+       }
+     }
+ 
+-    if (AddBracketedQueryHost(raw, std::nullopt) ||
+-        AddBracketedQueryHost(decoded, encoded) ||
+-        (form_decoded != decoded &&
+-         AddBracketedQueryHost(form_decoded, encoded))) {
++    if (AddBracketedQueryHost(raw, std::nullopt))
++      return;
++    const bool decoded_bracketed = AddBracketedQueryHost(decoded, encoded);
++    const bool form_bracketed =
++        form_decoded != decoded && AddBracketedQueryHost(form_decoded, encoded);
++    if (decoded_bracketed || form_bracketed)
+       return;
+-    }
+     const auto bare_token = raw_token.substr(0, raw_token.find("%20"));
+     const auto interpreted =
+         TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(bare_token));
+@@ -752,11 +753,25 @@ class ProtectedValues {
+     value.remove_prefix(value.starts_with("//") ? 2 : value.find(':') + 3);
+     auto authority = value.substr(0, value.find_first_of("/?#\\"));
+     std::string decoded_authority;
+-    const bool decode_structure = encoded && authority.find('@') == authority.npos;
+-    if (decode_structure) {
+-      decoded_authority = base::UnescapeBinaryURLComponent(authority);
+-      authority = std::string_view(decoded_authority);
+-      authority = authority.substr(0, authority.find_first_of("/?#\\"));
++    const auto first_userinfo = authority.find('@');
++    if (encoded) {
++      if (first_userinfo == authority.npos) {
++        decoded_authority = base::UnescapeBinaryURLComponent(authority);
++        authority = std::string_view(decoded_authority);
++        authority = authority.substr(0, authority.find_first_of("/?#\\"));
++      } else {
++        // Escapes before the userinfo delimiter are part of the credentials.
++        // Bound the endpoint before looking for any subsequent '@'.
++        const auto endpoint = authority.substr(first_userinfo + 1);
++        const auto decoded_endpoint = base::UnescapeBinaryURLComponent(endpoint);
++        const auto boundary = decoded_endpoint.find_first_of("/?#\\");
++        if (boundary != decoded_endpoint.npos) {
++          const auto raw_endpoint =
++              PrefixBeforeDecodedOffset(endpoint, boundary);
++          authority =
++              authority.substr(0, first_userinfo + 1 + raw_endpoint.size());
++        }
++      }
+     }
+     const auto userinfo = authority.rfind('@');
+     if (userinfo != authority.npos)
+@@ -771,7 +786,7 @@ class ProtectedValues {
+         std::min(authority.find(' ', host_end), authority.find("%20", host_end));
+     authority = authority.substr(0, whitespace);
+     AddAuthorityHost(authority);
+-    if (encoded && !decode_structure) {
++    if (encoded && first_userinfo != authority.npos) {
+       const auto decoded_endpoint = base::UnescapeBinaryURLComponent(authority);
+       auto endpoint = std::string_view(decoded_endpoint);
+       endpoint = endpoint.substr(0, endpoint.find_first_of("/?#\\"));
+@@ -818,7 +833,7 @@ class ProtectedValues {
+     if (prefix.find_first_of("/?#\\") != prefix.npos)
+       return false;
+     const auto decoded_prefix = spelling.substr(0, prefix_length);
+-    if (prefix.find('@') == prefix.npos &&
++    if (!prefix.ends_with('@') &&
+         decoded_prefix.find_first_of("/?#\\") != decoded_prefix.npos) {
+       return false;
+     }
+diff --git a/chrome/browser/aegis/access/access_core_log_unittest.cc b/chrome/browser/aegis/access/access_core_log_unittest.cc
+index f2a9cd87389fe4e9a1bdcf5073bbd67cc7e3a1d0..31838e90b79f6cb4fefa7de4062d26b2dac52836 100644
+--- a/chrome/browser/aegis/access/access_core_log_unittest.cc
++++ b/chrome/browser/aegis/access/access_core_log_unittest.cc
+@@ -353,14 +353,18 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
+       "&dial=tcp:fixture:fixture-pass@dial.example:8443"
+       "&url=https://account%2Fteam@url.example/path"
+       "&encoded-path=https://account@encoded-path.example%2Fpath"
++      "&userinfo-path=https://account@userinfo-path.example"
++      "%2Fcontact@path-note.example"
+       "&bare=account%2Fteam@bare.example:8443"
+       "&escaped-dial=tcp%3Aaccount%2Fteam@escaped-dial.example:8443"
+       "&encoded-username=account%253Ateam%40account.example%3A8443"
+       "&network-path=%2F%2Fservice.example%2Fcontact@path-only.example:443"
+       "&padded-path=relative/path@[%20padded-path.example%20]:443"
+       "&encoded-relative=relative%2Fpath%40%5Bencoded-relative.example%5D%3A443"
++      "&mixed-relative=team@work%2Fcontact%40%5Bmixed-relative.example%5D"
+       "&bracketed-path=[docs/file]"
+       "&plus-padded=[+plus-padded.example+]:443"
++      "&escaped-plus=%5B+escaped-plus.example+%5D%3A443"
+       "&first-token=first.example:8443%20contact@trailing.example"
+       "&portless=portless.example%20contact@after-portless.example"
+       "&mixed=first.example:8443%20contact@mixed-space.example extra"
+@@ -375,6 +379,8 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
+   EXPECT_FALSE(HasDestinationRedactor(values, "path-only.example"));
+   EXPECT_FALSE(HasDestinationRedactor(values, "padded-path.example"));
+   EXPECT_FALSE(HasDestinationRedactor(values, "encoded-relative.example"));
++  EXPECT_FALSE(HasDestinationRedactor(values, "mixed-relative.example"));
++  EXPECT_FALSE(HasDestinationRedactor(values, "path-note.example"));
+   EXPECT_FALSE(HasDestinationRedactor(values, "docs"));
+   EXPECT_FALSE(HasDestinationRedactor(values, "account"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "protected.example"));
+@@ -382,7 +388,9 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
+   EXPECT_TRUE(HasDestinationRedactor(values, "dial.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "url.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "encoded-path.example"));
++  EXPECT_TRUE(HasDestinationRedactor(values, "userinfo-path.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "plus-padded.example"));
++  EXPECT_TRUE(HasDestinationRedactor(values, "escaped-plus.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "bare.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "escaped-dial.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "account.example"));

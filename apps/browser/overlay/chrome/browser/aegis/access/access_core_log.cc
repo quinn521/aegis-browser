@@ -681,12 +681,13 @@ class ProtectedValues {
       }
     }
 
-    if (AddBracketedQueryHost(raw, std::nullopt) ||
-        AddBracketedQueryHost(decoded, encoded) ||
-        (form_decoded != decoded &&
-         AddBracketedQueryHost(form_decoded, encoded))) {
+    if (AddBracketedQueryHost(raw, std::nullopt))
       return;
-    }
+    const bool decoded_bracketed = AddBracketedQueryHost(decoded, encoded);
+    const bool form_bracketed =
+        form_decoded != decoded && AddBracketedQueryHost(form_decoded, encoded);
+    if (decoded_bracketed || form_bracketed)
+      return;
     const auto bare_token = raw_token.substr(0, raw_token.find("%20"));
     const auto interpreted =
         TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(bare_token));
@@ -752,11 +753,25 @@ class ProtectedValues {
     value.remove_prefix(value.starts_with("//") ? 2 : value.find(':') + 3);
     auto authority = value.substr(0, value.find_first_of("/?#\\"));
     std::string decoded_authority;
-    const bool decode_structure = encoded && authority.find('@') == authority.npos;
-    if (decode_structure) {
-      decoded_authority = base::UnescapeBinaryURLComponent(authority);
-      authority = std::string_view(decoded_authority);
-      authority = authority.substr(0, authority.find_first_of("/?#\\"));
+    const auto first_userinfo = authority.find('@');
+    if (encoded) {
+      if (first_userinfo == authority.npos) {
+        decoded_authority = base::UnescapeBinaryURLComponent(authority);
+        authority = std::string_view(decoded_authority);
+        authority = authority.substr(0, authority.find_first_of("/?#\\"));
+      } else {
+        // Escapes before the userinfo delimiter are part of the credentials.
+        // Bound the endpoint before looking for any subsequent '@'.
+        const auto endpoint = authority.substr(first_userinfo + 1);
+        const auto decoded_endpoint = base::UnescapeBinaryURLComponent(endpoint);
+        const auto boundary = decoded_endpoint.find_first_of("/?#\\");
+        if (boundary != decoded_endpoint.npos) {
+          const auto raw_endpoint =
+              PrefixBeforeDecodedOffset(endpoint, boundary);
+          authority =
+              authority.substr(0, first_userinfo + 1 + raw_endpoint.size());
+        }
+      }
     }
     const auto userinfo = authority.rfind('@');
     if (userinfo != authority.npos)
@@ -771,7 +786,7 @@ class ProtectedValues {
         std::min(authority.find(' ', host_end), authority.find("%20", host_end));
     authority = authority.substr(0, whitespace);
     AddAuthorityHost(authority);
-    if (encoded && !decode_structure) {
+    if (encoded && first_userinfo != authority.npos) {
       const auto decoded_endpoint = base::UnescapeBinaryURLComponent(authority);
       auto endpoint = std::string_view(decoded_endpoint);
       endpoint = endpoint.substr(0, endpoint.find_first_of("/?#\\"));
@@ -818,7 +833,7 @@ class ProtectedValues {
     if (prefix.find_first_of("/?#\\") != prefix.npos)
       return false;
     const auto decoded_prefix = spelling.substr(0, prefix_length);
-    if (prefix.find('@') == prefix.npos &&
+    if (!prefix.ends_with('@') &&
         decoded_prefix.find_first_of("/?#\\") != decoded_prefix.npos) {
       return false;
     }
