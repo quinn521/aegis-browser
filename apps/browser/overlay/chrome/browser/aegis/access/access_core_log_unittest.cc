@@ -362,6 +362,10 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
       "&encoded-path-note=https%3A%2F%2Faccount%40encoded-path-note.example"
       "%2Fcontact@encoded-path-suffix.example"
       "&encoded-prefix=https%3A%2F%2Faccount%2Fteam@encoded-prefix.example"
+      "&empty-bracket-userinfo=https://%5B%5D%2Faccount@"
+      "empty-bracket-userinfo.example/path"
+      "&blank-bracket-userinfo=https://%5B%20%5D%2Faccount@"
+      "blank-bracket-userinfo.example/path"
       "&form-url=https://form-url.example+trailing"
       "&form-url-note=https://account@form-url-note.example"
       "+contact@form-note.example"
@@ -415,6 +419,8 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
   EXPECT_TRUE(HasDestinationRedactor(values, "encoded-note.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "encoded-path-note.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "encoded-prefix.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "empty-bracket-userinfo.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "blank-bracket-userinfo.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "form-url.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "form-url-note.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "form-url-bracket.example"));

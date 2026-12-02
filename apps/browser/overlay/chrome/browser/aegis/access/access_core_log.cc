@@ -777,8 +777,10 @@ class ProtectedValues {
     if (!value.starts_with('['))
       return std::nullopt;
     const auto close = value.find(']');
-    if (close >= value.find_first_of("/?#\\") ||
-        value.substr(1, close - 1).find_first_of("@[]") != value.npos)
+    if (close >= value.find_first_of("/?#\\"))
+      return std::nullopt;
+    const auto host = TrimEndpointWhitespace(value.substr(1, close - 1));
+    if (host.empty() || host.find_first_of("@[]") != host.npos)
       return std::nullopt;
     const auto suffix = value.substr(close + 1);
     const auto port = suffix.substr(0, QueryEndpointEnd(suffix));
