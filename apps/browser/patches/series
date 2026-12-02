@@ -625,3 +625,4 @@
 0625-access-protect-bracketed-query-endpoints.patch
 0626-access-reject-empty-bracketed-query-hosts.patch
 0627-access-recover-query-host-after-userinfo.patch
+0628-access-validate-bounded-query-hosts.patch

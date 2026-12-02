@@ -501,6 +501,47 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
   EXPECT_EQ(log.Snapshot().find("192.0.2.1"), std::string::npos);
 }
 
+TEST(AccessCoreLogTest, DerivesHostsFromBoundedQueryAuthorities) {
+  struct Case {
+    std::string_view value;
+    std::string_view protected_host;
+    std::string_view unrelated_host;
+  };
+  constexpr Case cases[] = {
+      {"https://team%40%3A443%2Faccount@hostless-prefix.example/path",
+       "hostless-prefix.example", "team"},
+      {"https://%5Bteam%20role%5D%2Faccount@bracket-label.example",
+       "bracket-label.example", "team"},
+      {"https://team@%2Faccount@multiple-delimiter.example/path",
+       "multiple-delimiter.example", "account"},
+      {"%2F%2Fteam%40%2Faccount@network-recovery.example",
+       "network-recovery.example", "account"},
+      {"%2F%2Fnetwork-origin.example%2Fcontact@network-suffix.example",
+       "network-origin.example", "network-suffix.example"},
+      {"account%2Fteam@encoded-port.example:8%34", "encoded-port.example",
+       "account"},
+      {"https://url-with-note.example:443+contact%40note.example",
+       "url-with-note.example", "note.example"},
+      {"user@bare-with-note.example:443+contact@note.example",
+       "bare-with-note.example", "note.example"},
+      {"https://[unicode-trim.example]:443%C2%A0", "unicode-trim.example", "["},
+      {"[memo@opaque-bracket.example:443]", "", "opaque-bracket.example"},
+      {"https:8443", "https", "0.0.32.251"},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.value);
+    base::DictValue outbound;
+    outbound.SetByDottedPath("streamSettings.network", "ws");
+    outbound.SetByDottedPath("streamSettings.wsSettings.path",
+                             "/ws?peer=" + std::string(test.value));
+    std::vector<std::string> values;
+    ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
+    if (!test.protected_host.empty())
+      EXPECT_TRUE(HasDestinationRedactor(values, test.protected_host));
+    EXPECT_FALSE(HasDestinationRedactor(values, test.unrelated_host));
+  }
+}
+
 TEST(AccessCoreLogTest, SkipsRealityControlsConsumedByXray) {
   base::DictValue outbound;
   outbound.SetByDottedPath("streamSettings.security", "reality");
