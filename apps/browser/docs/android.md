@@ -107,10 +107,18 @@ python3 -ISB apps/browser/scripts/ci/android_cipd.py --source "$CHROMIUM_ROOT/sr
 
 Choose `apk`, `internal` (including instrumentation) or `aab` (including bundletool).
 The receipt records the authenticated packages and the SHA-256 of their inventory.
-Keep its private `toolRoot` directory through inspection. The lock file coordinates
-verification with updates and stays in place between runs. If sync and verification use
-different accounts, authorize only the exact Chromium checkout path with Git's protected
-`safe.directory` configuration. For a mounted solution, pass the actual directory as
+Keep its private `toolRoot` directory through inspection. Before first use on an existing
+site, have the sync account initialize the persistent `.aegis-cipd.lock` using the same
+checkout lock as the sync script. From the reviewed product checkout, run this as the
+sync account with `CHROMIUM_ROOT` exported.
+
+```bash
+(umask 022; source apps/browser/scripts/common.sh; lock_chromium_cipd_site)
+```
+
+Keep the lock inode in place between runs. The sync account needs write access to the
+lock and the verifier needs read access. For separate accounts, also authorize the exact
+Chromium checkout path with Git's protected `safe.directory` configuration. For a mounted solution, pass the actual directory as
 `--source` and the original installation root as `--site-root`.
 
 For offline verification, pass `--archives DIR` with the reference archives named
@@ -118,10 +126,9 @@ For offline verification, pass `--archives DIR` with the reference archives name
 The verifier checks the resolution file and fetches each package by its DEPS selector
 when running online. If needed, put `CIPD_CACHE_DIR` on a volume with space for the packages.
 
-The APK and AAB build producer creates the build receipt after validating the exact
-Chromium and V8 trees and the pinned Git dependencies. It binds their identities
-to the authenticated CIPD inventory and mounts the verified private tools read-only
-at the corresponding Chromium paths for compilation.
+Fork PR #444 integrates the verification with the APK and AAB producers. It is
+responsible for binding the Chromium and V8 trees and pinned Git dependencies to the
+verified CIPD inventory and mounting those private tools read-only during compilation.
 
 When bumping Chromium, read the Linux x64 package names and versions from that commit's DEPS.
 Prepare an ensure file with `$VerifiedPlatform linux-amd64`, `$ResolvedVersions resolved-versions.txt`,

@@ -75,7 +75,10 @@ def read_site(site):
         return
     import fcntl
     lock = site / '.aegis-cipd.lock'
-    descriptor = os.open(lock, os.O_RDONLY | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW, 0o666)
+    try:
+        descriptor = os.open(lock, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError as error:
+        raise ValueError(f'Have the sync account provision the Chromium site lock before verification: {lock}') from error
     try:
         entry = os.fstat(descriptor)
         if not stat.S_ISREG(entry.st_mode) or not os.path.samestat(entry, lock.lstat()):

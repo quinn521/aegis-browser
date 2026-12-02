@@ -14,6 +14,16 @@ enable_android_gclient() {
     0:|1:--verified-sync) ;;
     *) echo "Usage: enable-android-gclient.sh [--verified-sync]" >&2; return 2 ;;
   esac
+  if [[ "${1:-}" == --verified-sync ]]; then
+    CHROMIUM_ROOT="$(python3 -ISB -c 'from pathlib import Path
+from runpy import run_path
+import os, sys
+site = run_path(sys.argv[1])["trusted_build_directory"](Path(sys.argv[2]))
+info = site.stat()
+if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+    sys.exit(f"Verified sync requires exclusive write access for the sync account: {site}")
+print(site)' "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT")" || return 1
+  fi
   lock_chromium_cipd_site || return 1
   if [[ ! -f "$CHROMIUM_ROOT/.gclient" || -L "$CHROMIUM_ROOT/.gclient" ]]; then
     echo "没有 $CHROMIUM_ROOT/.gclient — 先 fetch。"
@@ -71,6 +81,7 @@ legacy = {
     "src/buildtools/third_party/mold/cipd",
     "src/buildtools/third_party/mold/cipd:chromium/buildtools/third_party/mold/mold",
     "src/third_party/gperf/cipd",
+    "src/android_webview/tools/orderfiles/arm64:chromium/android_webview/tools/orderfiles/arm64",
 }
 
 optional = (
@@ -78,7 +89,7 @@ optional = (
     "src/third_party/wayland-protocols/kde",
     "src/third_party/gperf/cipd:infra/3pp/tools/gperf/linux-arm64",
     "src/android_webview/tools/cts_archive/cipd:chromium/android_webview/tools/cts_archive",
-    "src/android_webview/tools/orderfiles/arm64:chromium/android_webview/tools/orderfiles/arm64",
+    "src/android_webview/tools/orderfiles/arm64:chromium/android_webview/tools/orderfiles/arm64_webview_pgo",
     "src/chrome/android/orderfiles/arm64:chromium/chrome/android/orderfiles/arm64",
 )
 

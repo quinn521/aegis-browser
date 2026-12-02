@@ -23,6 +23,7 @@ class AndroidCipdTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.site = Path(temp.name).resolve()
+        (self.site / '.aegis-cipd.lock').touch()
         job = tempfile.TemporaryDirectory()
         self.addCleanup(job.cleanup)
         self.job = Path(job.name).resolve()
@@ -130,6 +131,18 @@ class AndroidCipdTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'instances differ'):
             self.verify()
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX site locking')
+    def test_tool_verification_uses_a_lock_provisioned_by_the_sync_account(self):
+        lock = self.site / '.aegis-cipd.lock'
+        lock.unlink()
+        with self.assertRaisesRegex(ValueError, 'sync account provision'):
+            self.verify()
+        self.assertFalse(lock.exists())
+        self.assertEqual(list(self.job.iterdir()), [])
+        lock.touch()
+        lock.chmod(0o444)
+        self.assertEqual(self.verify()['receiptKind'], 'tool-inventory')
+
     def test_source_queries_override_checkout_hook_configuration(self):
         self.git('config', 'core.hooksPath', str(self.site / 'hooks'))
         self.git('config', 'core.fsmonitor', str(self.site / 'fsmonitor'))
@@ -164,7 +177,7 @@ class AndroidCipdTests(unittest.TestCase):
         (nested / 'DEPS').write_bytes(self.deps.read_bytes())
         self.source = nested
         with self.assertRaisesRegex(ValueError, 'Git worktree root'):
-            self.verify()
+            self.verify(site_root=self.site)
 
     def test_mounted_checkout_verifies_bytes_at_the_mount(self):
         with tempfile.TemporaryDirectory() as mount:
@@ -641,7 +654,8 @@ PYTHON"""),
             self.assertNotEqual(enable('--verified-sync', conditional=True, check=False).returncode, 0)
         self.assertEqual(config.read_bytes(), before)
         solution['managed'] = False
-        solution['custom_deps'] = {'src/third_party/gperf/cipd': None}
+        orderfile = 'src/android_webview/tools/orderfiles/arm64:chromium/android_webview/tools/orderfiles/'
+        solution['custom_deps'] = {'src/third_party/gperf/cipd': None, orderfile + 'arm64': None}
         config.write_text(f'solutions = {[solution]!r}\ntarget_os = ["linux", "android"]\n'
                           'target_os_only = True\ntarget_cpu = ["x64", "arm64"]\ntarget_cpu_only = True\n')
         config.chmod(0o660)
@@ -651,8 +665,28 @@ PYTHON"""),
         config.chmod(0o644)
         enable('--verified-sync')
         first = config.read_bytes()
+        migrated = ast.literal_eval(ast.parse(first).body[0].value)[0]['custom_deps']
+        self.assertNotIn(orderfile + 'arm64', migrated)
+        self.assertIn(orderfile + 'arm64_webview_pgo', migrated)
         enable('--verified-sync')
         self.assertEqual(config.read_bytes(), first)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX site access')
+    def test_verified_sync_rejects_a_writable_site_ancestor_before_locking(self):
+        ancestor = self.site / 'unsafe-parent'
+        ancestor.mkdir(mode=0o700)
+        ancestor.chmod(0o770)
+        self.site = ancestor / 'site'
+        self.site.mkdir(mode=0o700)
+        config, enable = self.migration_fixture()
+        original = "solutions = [{'name': 'src', 'url': 'https://chromium.googlesource.com/chromium/src.git'}]\n"
+        config.write_text(original)
+        self.assertIn(b'Untrusted tool snapshot directory', enable('--verified-sync', check=False).stderr)
+        self.assertFalse((self.site / '.aegis-cipd.lock').exists())
+        self.assertEqual(config.read_text(), original)
+        ancestor.chmod(0o750)
+        enable('--verified-sync')
+        self.assertTrue((self.site / '.aegis-cipd.lock').is_file())
 
     def test_stale_product_pin_fails_offline_before_profile_selection(self):
         with patch.object(cipd, 'PINS', self.pins):
