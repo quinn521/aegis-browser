@@ -132,6 +132,20 @@ def run_cache_proxy(wheelhouse, ready, accepted, retiring):
 
 @unittest.skipUnless(os.name == "posix", "renames a directory in use")
 class CacheLifetimeTest(unittest.TestCase):
+    def test_endpoint_accepts_only_a_regular_file_with_one_link(self):
+        with tempfile.TemporaryDirectory() as root:
+            record = Path(root) / "record"
+            with open(record, "a+", opener=PROXY.open_endpoint):
+                pass
+            alias = Path(root) / "alias"
+            alias.symlink_to(record)
+            with self.assertRaises(OSError):
+                open(alias, "a+", opener=PROXY.open_endpoint).close()
+            alias.unlink()
+            os.link(record, alias)
+            with self.assertRaisesRegex(ValueError, "singly linked"):
+                open(record, "a+", opener=PROXY.open_endpoint).close()
+
     def test_accepted_request_reads_original_directory_after_cache_replacement(self):
         with tempfile.TemporaryDirectory() as root:
             cache = Path(root) / "wheels"

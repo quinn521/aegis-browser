@@ -71,15 +71,20 @@ configure_delivery_ccache() {
   fi
 }
 
-# FD 8 keeps the exclusive lock until the calling shell exits.
+# FD 8 keeps the lease through all child processes using this checkout.
 lock_chromium_cipd_site() {
-  local site_lock="$CHROMIUM_ROOT/.aegis-cipd.lock"
+  local site_lock="$CHROMIUM_ROOT/.aegis-cipd.lock" mode="${1:-exclusive}"
   if [[ -L "$site_lock" || ( -e "$site_lock" && ! -f "$site_lock" ) ]]; then
     echo "Invalid Chromium site lock: $site_lock" >&2
     exit 1
   fi
   # A nested configuration helper must keep the caller's existing open-file lock.
   local inherited="${AEGIS_CHROMIUM_SITE_LOCK_FD:-}"
+  if [[ -n "$inherited" || "$site_lock" -ef /dev/fd/8 ]]; then
+    # Build and sync pass their exclusive open-file description to children.
+    # A read-only child must never convert that lease to a shared lock.
+    mode=exclusive
+  fi
   if [[ -n "$inherited" && "$inherited" != 8 ]]; then
     [[ "$inherited" =~ ^([3-9]|[1-9][0-9]+)$ ]] || return 1
     # Move, rather than duplicate, the lease so closing FD 8 in a long-lived
@@ -87,9 +92,13 @@ lock_chromium_cipd_site() {
     exec 8<&"$inherited"- || return 1
     export AEGIS_CHROMIUM_SITE_LOCK_FD=8
   elif [[ "$inherited" != 8 && ! "$site_lock" -ef /dev/fd/8 ]]; then
-    exec 8<> "$site_lock" || return 1
+    if [[ "$mode" == shared && -f "$site_lock" ]]; then
+      exec 8< "$site_lock" || return 1
+    else
+      exec 8<> "$site_lock" || return 1
+    fi
   fi
-  python3 -ISB - "$site_lock" <<'PYTHON'
+  python3 -ISB - "$site_lock" "$mode" <<'PYTHON' || return 1
 import fcntl
 import os
 import stat
@@ -99,10 +108,16 @@ entry = os.fstat(8)
 if not stat.S_ISREG(entry.st_mode) or not os.path.samestat(entry, os.lstat(sys.argv[1])):
     sys.exit(f'Invalid Chromium site lock: {sys.argv[1]}')
 try:
-    fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    mode = fcntl.LOCK_SH if sys.argv[2] == "shared" else fcntl.LOCK_EX
+    fcntl.flock(8, mode | fcntl.LOCK_NB)
 except BlockingIOError:
     sys.exit(f'Another Chromium sync or CIPD verification holds {sys.argv[1]}')
 PYTHON
+  if [[ -d "$CHROMIUM_ROOT/src" && -r /proc/self/mountinfo ]]; then
+    local physical_site
+    physical_site="$(cd -P -- "$CHROMIUM_ROOT" && pwd -P)" || return 1
+    require_unmounted_chromium_source "$physical_site/src"
+  fi
 }
 
 # Acquire the lease before inspecting reservations, and keep it through the write.
@@ -113,6 +128,14 @@ from runpy import run_path
 import sys
 run_path(sys.argv[1])["require_unreserved_checkout"](Path(sys.argv[2]))' \
     "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT"
+}
+
+require_unmounted_chromium_source() {
+  python3 -ISB -c 'from pathlib import Path
+from runpy import run_path
+import sys
+run_path(sys.argv[1])["require_unmounted_source"](Path(sys.argv[2]))' \
+    "$ROOT_DIR/scripts/ci/android_cipd.py" "$1"
 }
 
 # Development scripts also operate on independent, unregistered checkouts.
@@ -127,11 +150,7 @@ lock_registered_checkout_for_change() {
     echo "Set CHROMIUM_ROOT to the physical patch site for a redirected src" >&2
     return 1
   fi
-  python3 -ISB -c 'from pathlib import Path
-from runpy import run_path
-import sys
-run_path(sys.argv[1])["require_unmounted_source"](Path(sys.argv[2]))' \
-    "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT/src"
+  require_unmounted_chromium_source "$CHROMIUM_ROOT/src"
 }
 
 normalized_gn_args() {

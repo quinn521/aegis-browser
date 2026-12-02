@@ -37,20 +37,19 @@ if [[ -d "$CHROMIUM_ROOT" ]]; then
   done
 fi
 if [[ -n "$registered" ]]; then
-  lock_chromium_cipd_site
+  require_unmounted_chromium_source "$registered"
+  lock_chromium_cipd_site shared
+  require_unmounted_chromium_source "$registered"
   if [[ -L "$registered" || ! "$SRC" -ef "$registered" ]]; then
     echo "Registered Android packaging checkout changed: $registered" >&2
     exit 1
   fi
 else
-  python3 -ISB -c 'from pathlib import Path
-from runpy import run_path
-import sys
-run_path(sys.argv[1])["require_unmounted_source"](Path(sys.argv[2]))' \
-    "$ROOT_DIR/scripts/ci/android_cipd.py" "$SRC"
+  require_unmounted_chromium_source "$SRC"
   if [[ "${SRC##*/}" == src || "${SRC##*/}" == src.next ]] &&
      [[ -e "$source_site/.gclient" || -e "$source_site/.aegis-cipd.lock" ]]; then
-    CHROMIUM_ROOT="$source_site" lock_chromium_cipd_site
+    CHROMIUM_ROOT="$source_site" lock_chromium_cipd_site shared
+    require_unmounted_chromium_source "$SRC"
   fi
 fi
 # Translate output paths relative to the supplied source into the locked view.

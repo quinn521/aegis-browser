@@ -185,6 +185,11 @@ grep -F 'DIST_DIR must not overlap' "$root/overlap.log"
 [[ ! -e "$FAKE_NODE_REACHED" && ! -e "$CHROMIUM_ROOT/src/dist" ]]
 DIST_DIR="$root/bind-dist" bash "$scripts/package-android.sh"
 cmp "$root/bind-dist/GCSA-aegis.apk" "$CHROMIUM_ROOT/src/out/AegisAndroid/apks/ChromePublic.apk"
+if CHROMIUM_ROOT="$root/alias" DIST_DIR="$root/wrong-lock-dist" bash "$scripts/package-android.sh" > "$root/wrong-lock.log" 2>&1; then
+  exit 1
+fi
+grep -F 'registered site for a mounted Android source' "$root/wrong-lock.log"
+[[ ! -e "$root/wrong-lock-dist" && ! -e "$root/alias/.aegis-cipd.lock" ]]
 for marker in absent present; do
   if [[ "$marker" == present ]]; then touch "$root/alias/.gclient"; fi
   if CHROMIUM_ROOT="$root/alias" bash -c 'source "$1/common.sh"; lock_registered_checkout_for_change' fixture "$scripts" > "$root/patch-alias.log" 2>&1; then

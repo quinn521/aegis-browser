@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import os
 import re
+import stat
 import sys
 import tempfile
 import threading
@@ -414,7 +415,8 @@ class WheelProxyServer(ThreadingHTTPServer):
 
     def owns_endpoint(self) -> bool:
         try:
-            return os.path.samestat(self.identity, self.endpoint.stat())
+            entry = self.endpoint.lstat()
+            return entry.st_nlink == 1 and os.path.samestat(self.identity, entry)
         except OSError:
             return False
 
@@ -425,6 +427,18 @@ class WheelProxyServer(ThreadingHTTPServer):
         with self.idle:
             self.active.add(request)
         return True
+
+
+def open_endpoint(path, flags):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY, 0o666)
+    try:
+        entry = os.fstat(fd)
+        if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+            raise ValueError(f"Expected a regular, singly linked proxy endpoint: {path}")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def main() -> int:
@@ -451,12 +465,14 @@ def main() -> int:
             import fcntl
 
             endpoint = Handler.wheelhouse / f".pypi-proxy-{args.wheel_arch}.endpoint"
-            lease = resources.enter_context(endpoint.open("a+"))
+            lease = resources.enter_context(open(endpoint, "a+", opener=open_endpoint))
             try:
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return 0
             identity = os.fstat(lease.fileno())
+            if identity.st_nlink != 1 or not os.path.samestat(identity, endpoint.lstat()):
+                raise ValueError(f"Proxy endpoint changed before publication: {endpoint}")
             lease.truncate(0)
 
         httpd = resources.enter_context(WheelProxyServer((args.host, args.port), Handler))

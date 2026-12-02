@@ -358,6 +358,7 @@ def private_job_directory(snapshot_parent):
 
 def registered_source_identity(source, site):
     registered = site / 'src'
+    require_unmounted_source(registered)
     message = f'Chromium source {source} does not name the registered CIPD source {registered}'
     try:
         identity = registered.lstat()

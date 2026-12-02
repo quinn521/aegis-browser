@@ -210,9 +210,10 @@ class AndroidCipdTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'mounted source'):
                 self.verify()
             guard.assert_called_once_with(self.source)
-            result = self.verify(site_root=self.site)
-            self.assertEqual(result['receiptKind'], 'tool-inventory')
-            guard.assert_called_once()
+            with self.assertRaisesRegex(ValueError, 'mounted source'):
+                self.verify(site_root=self.site)
+        # A real installation site with an ordinary src remains valid.
+        self.assertEqual(self.verify(site_root=self.site)['receiptKind'], 'tool-inventory')
 
     def test_package_mounts_must_match_the_registered_view(self):
         original = self.source
@@ -556,6 +557,31 @@ class AndroidCipdTests(unittest.TestCase):
               patch.object(cipd.os, 'listxattr', return_value=['security.capability'], create=True),
               self.assertRaisesRegex(ValueError, 'capabilities')):
             cipd.verify_archive(archive, self.directory, pin)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX site locking')
+    def test_packaging_shares_a_readable_lock_and_preserves_inherited_exclusion(self):
+        import fcntl
+
+        common = Path(cipd.__file__).resolve().parents[1] / 'common.sh'
+        lock = self.site / '.aegis-cipd.lock'
+        env = {**os.environ, 'CHROMIUM_ROOT': str(self.site)}
+        env.pop('AEGIS_CHROMIUM_SITE_LOCK_FD', None)
+        args = ['bash', '-c', 'source "$1" && lock_chromium_cipd_site shared', 'fixture', str(common)]
+        with lock.open('r+') as writer:
+            lock.chmod(0o444)
+            with lock.open('r') as inventory:
+                fcntl.flock(inventory, fcntl.LOCK_SH)
+                subprocess.run(args, env=env, check=True, capture_output=True, timeout=10)
+                package = subprocess.run(['bash', str(common.with_name('package-android.sh'))],
+                                         env=env, capture_output=True, timeout=10)
+                self.assertNotEqual(package.returncode, 0)
+                self.assertIn(b'OUT_DIR must be an existing real directory', package.stderr)
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            self.assertNotEqual(subprocess.run(args, env=env, capture_output=True, timeout=10).returncode, 0)
+            subprocess.run(args, env={**env, 'AEGIS_CHROMIUM_SITE_LOCK_FD': str(writer.fileno())},
+                           pass_fds=(writer.fileno(),), check=True, capture_output=True, timeout=10)
+            with lock.open('r') as probe, self.assertRaises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
 
     @unittest.skipUnless(os.name == 'posix', 'POSIX site locking')
     def test_package_prioritizes_the_configured_checkout_inode(self):
