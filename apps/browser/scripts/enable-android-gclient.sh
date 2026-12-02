@@ -18,7 +18,10 @@ enable_android_gclient() {
     CHROMIUM_ROOT="$(python3 -ISB -c 'from pathlib import Path
 from runpy import run_path
 import os, sys
-site = run_path(sys.argv[1])["trusted_build_directory"](Path(sys.argv[2]))
+requested = Path(sys.argv[2])
+site = run_path(sys.argv[1])["trusted_build_directory"](requested)
+if requested != site:
+    sys.exit("Verified sync requires an absolute Chromium site path without symlinks")
 info = site.stat()
 if info.st_uid != os.geteuid() or info.st_mode & 0o022:
     sys.exit(f"Verified sync requires exclusive write access for the sync account: {site}")

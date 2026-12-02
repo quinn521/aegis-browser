@@ -513,12 +513,18 @@ class AndroidCipdTests(unittest.TestCase):
         source_scripts = Path(cipd.__file__).resolve().parents[1]
         for script in ('fetch-chromium.sh', 'fetch-chromium-detached.sh', 'common.sh'):
             shutil.copy(source_scripts / script, scripts / script)
-        (scripts.parent / 'CHROMIUM_COMMIT').write_text(self.commit_id)
+        with self.deps.open('a') as stream:
+            stream.write('\n# infra/3pp/tools/gperf/${{platform}}\n')
+        self.git('add', '--', 'DEPS')
+        self.commit()
+        expected_deps = self.deps.read_bytes()
+        (scripts.parent / 'CHROMIUM_COMMIT').write_text(self.git('rev-parse', 'HEAD'))
         (scripts.parent / 'CHROMIUM_VERSION').write_text('158')
         tools = self.job / 'depot_tools'
         tools.mkdir()
         for program, body in (
-            ('uname', 'if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi'),
+            ('uname', 'if [ "$1" = -s ]; then echo Linux; else echo aarch64; fi'),
+            ('vpython3', 'printf "%s\\n" x64'),
             ('gclient', """test "$1" = sync || exit 1
 case " $* " in *" --gclientfile=.gclient "*) ;; *) exit 2 ;; esac
 test "$PWD" = "$CHROMIUM_ROOT" || exit 3
@@ -556,6 +562,14 @@ PYTHON"""),
                 subprocess.run(['bash', str(scripts / 'fetch-chromium.sh')], env=env, check=True,
                                capture_output=True, timeout=30)
                 os.kill(int(proxy.read_text()), 0)
+                self.assertEqual(self.deps.read_bytes(), expected_deps)
+                self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'H DEPS')
+                self.deps.write_bytes(expected_deps.replace(b'gperf/${{platform}}', b'gperf/linux-amd64'))
+                self.git('update-index', '--skip-worktree', '--', 'DEPS')
+                subprocess.run(['bash', str(scripts / 'fetch-chromium.sh')], env=env, check=True,
+                               capture_output=True, timeout=30)
+                self.assertEqual(self.deps.read_bytes(), expected_deps)
+                self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'H DEPS')
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             if proxy.exists():
@@ -701,6 +715,19 @@ PYTHON"""),
         ancestor.chmod(0o750)
         enable('--verified-sync')
         self.assertTrue((self.site / '.aegis-cipd.lock').is_file())
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX site access')
+    def test_verified_sync_rejects_a_site_reached_through_an_alias(self):
+        physical = self.site
+        (physical / '.gclient').write_text("solutions = [{'name': 'src'}]\n")
+        alias = self.job / 'site-alias'
+        alias.symlink_to(physical, target_is_directory=True)
+        self.site = alias
+        _, enable = self.migration_fixture()
+        result = enable('--verified-sync', check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'without symlinks', result.stderr)
+
 
     def test_stale_product_pin_fails_offline_before_profile_selection(self):
         with patch.object(cipd, 'PINS', self.pins):

@@ -152,19 +152,39 @@ run_fetch() {
   cd "$CHROMIUM_ROOT"
   echo "gclient sync to src@$COMMIT (deps still come from googlesource; proxy helps)..."
 
-  # Chromium 151 的 gperf CIPD 没有 linux-arm64；ARM 主机改拉 linux-amd64，靠 qemu-user 跑。
-  if [[ "$(uname -m)" == "aarch64" && -f "$CHROMIUM_ROOT/src/DEPS" ]]; then
-    python3 -ISB - "$CHROMIUM_ROOT/src/DEPS" <<'PY'
+  # Match the running depot_tools architecture. QEMU x64 must use the
+  # committed selector so the product pin and installed gperf agree.
+  if [[ "$(uname -m)" == aarch64 && -f "$CHROMIUM_ROOT/src/DEPS" ]]; then
+    local gclient_dir tool_arch index_flag
+    gclient_dir="$(dirname "$(command -v gclient)")"
+    tool_arch="$("$gclient_dir/vpython3" "$gclient_dir/detect_host_arch.py")"
+    case "$tool_arch" in
+      arm64|x64) ;;
+      *) echo "Unsupported depot_tools architecture: $tool_arch" >&2; return 1 ;;
+    esac
+    index_flag="$(python3 -ISB - "$CHROMIUM_ROOT/src" "$tool_arch" <<'PYTHON'
 from pathlib import Path
+import subprocess
 import sys
-p = Path(sys.argv[1])
-t = p.read_text()
-old, new = "infra/3pp/tools/gperf/${{platform}}", "infra/3pp/tools/gperf/linux-amd64"
-if old in t:
-    p.write_text(t.replace(old, new, 1))
-    print("DEPS: gperf CIPD -> linux-amd64")
-PY
-    git -C "$CHROMIUM_ROOT/src" update-index --skip-worktree DEPS || true
+
+source = Path(sys.argv[1])
+deps = source / "DEPS"
+git = ["git", "-C", str(source)]
+if deps.is_symlink() or subprocess.run(git + ["diff", "--cached", "--quiet", "--", "DEPS"]).returncode:
+    sys.exit(f"Refusing to update a symlink or staged DEPS file: {deps}")
+committed = subprocess.check_output(git + ["show", "HEAD:DEPS"])
+legacy = committed.replace(b"infra/3pp/tools/gperf/${{platform}}",
+                           b"infra/3pp/tools/gperf/linux-amd64", 1)
+current = deps.read_bytes()
+if current not in (committed, legacy):
+    sys.exit(f"Refusing to change local Chromium DEPS edits: {deps}")
+wanted = legacy if sys.argv[2] == "arm64" else committed
+if current != wanted:
+    deps.write_bytes(wanted)
+print("--skip-worktree" if wanted != committed else "--no-skip-worktree")
+PYTHON
+)"
+    git -C "$CHROMIUM_ROOT/src" update-index "$index_flag" -- DEPS
   fi
 
   gclient_sync_with_retries
