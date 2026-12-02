@@ -694,7 +694,7 @@ class ProtectedValues {
       return;
     }
 
-    if (AddBracketedQueryHost(encoded, form_decoded, form_literal))
+    if (HandleBracketedQueryTarget(encoded, form_decoded, form_literal))
       return;
     AddBareQueryTarget(encoded, form_decoded, form_literal);
   }
@@ -819,10 +819,15 @@ class ProtectedValues {
     const auto userinfo = decoded.find('@');
     if (userinfo == decoded.npos)
       return BoundQueryEndpoint(decoded);
-    if (QueryEndpointEnd(decoded) < userinfo) {
+    if (const auto boundary = QueryEndpointEnd(decoded); boundary < userinfo) {
       const auto endpoint = BoundQueryEndpoint(decoded);
-      if (endpoint.find_first_of(".:") != endpoint.npos)
+      const auto raw_tail =
+          raw.substr(PrefixBeforeDecodedOffset(raw, boundary).size());
+      if (!endpoint.empty() &&
+          (raw_tail.starts_with('+') ||
+           endpoint.find_first_of(".:") != endpoint.npos)) {
         return endpoint;
+      }
     }
     if (userinfo < decoded.find_first_of("/?#\\")) {
       const auto endpoint = BoundQueryEndpoint(decoded.substr(userinfo + 1));
@@ -885,34 +890,35 @@ class ProtectedValues {
     return raw.substr(0, raw_offset);
   }
 
-  bool AddBracketedQueryHost(std::string_view encoded,
-                             std::string_view form_decoded,
-                             std::string_view trimmed) {
+  bool HandleBracketedQueryTarget(std::string_view encoded,
+                                  std::string_view form_decoded,
+                                  std::string_view trimmed) {
     auto endpoint = WithoutTargetTransport(trimmed);
-    if (!endpoint.starts_with('[')) {
+    auto end = BracketedQueryEndpointEnd(endpoint);
+    if (!end) {
       const auto userinfo = endpoint.rfind("@[", QueryTokenEnd(endpoint));
       if (userinfo == endpoint.npos ||
           (endpoint.size() == trimmed.size() &&
            HasUriScheme(endpoint.substr(0, userinfo)))) {
-        return false;
+        return endpoint.starts_with('[');
       }
       endpoint.remove_prefix(userinfo + 1);
+      end = BracketedQueryEndpointEnd(endpoint);
     }
-    const auto end = BracketedQueryEndpointEnd(endpoint);
     if (!end)
-      return false;
+      return true;
     const auto suffix = endpoint.substr(*end);
     if (!suffix.empty() && QueryTokenEnd(suffix) != 0)
-      return false;
+      return true;
     const size_t prefix_length =
         form_decoded.find(trimmed) + (endpoint.data() - trimmed.data());
     const auto prefix = PrefixBeforeDecodedOffset(encoded, prefix_length);
     if (prefix.find_first_of("/?#\\") != prefix.npos)
-      return false;
+      return true;
     const auto decoded_prefix = form_decoded.substr(0, prefix_length);
     if (!prefix.ends_with('@') &&
         decoded_prefix.find_first_of("/?#\\") != decoded_prefix.npos) {
-      return false;
+      return true;
     }
     const auto authority = endpoint.substr(0, *end);
     AddAuthorityHost(authority);
