@@ -228,6 +228,22 @@ class AndroidCipdTests(unittest.TestCase):
             self.verify(site_root=self.site)
         self.assertEqual(list(self.job.iterdir()), [])
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX site lock')
+    def test_replaced_lock_refuses_publication_and_discards_staging(self):
+        verify_installation = cipd.verify_installation
+
+        def replace_lock(*args):
+            receipt = verify_installation(*args)
+            lock = self.site / '.aegis-cipd.lock'
+            lock.rename(self.site / '.old-lock')
+            lock.touch()
+            return receipt
+
+        with (patch.object(cipd, 'verify_installation', side_effect=replace_lock),
+              self.assertRaisesRegex(ValueError, 'site lock changed')):
+            self.verify()
+        self.assertEqual(list(self.job.iterdir()), [])
+
     def test_source_binding_ignores_inherited_git_repository_selection(self):
         foreign = self.site / 'other-checkout'
         cipd.run_tool(['git', 'clone', '--quiet', '--local', str(self.source), str(foreign)])
@@ -566,6 +582,12 @@ if [ "$1" = getdep ]; then
   test "$2" = --var=aegis_sync_host && test "$GCLIENT_FILE" = .gclient || exit 5
   test "$PWD" != "$CHROMIUM_ROOT" || exit 6
   grep -Fq "Var('host_cpu')" DEPS || exit 7
+  if [ -n "${TEST_REPLACE_SRC:-}" ]; then
+    python3 -ISB -c 'import os, sys
+src = sys.argv[1]
+os.rename(src, src + ".original")
+os.symlink(sys.argv[2], src)' "$CHROMIUM_ROOT/src" "$TEST_REPLACE_SRC"
+  fi
   if [ -n "${TEST_REPLACE_SITE:-}" ]; then
     python3 -ISB -c 'import os, sys
 site = sys.argv[1]
@@ -593,6 +615,7 @@ fi
 test "$PWD" = "$CHROMIUM_ROOT" || exit 3
 if [ "$1" = getconfig ]; then
   # Stand in for depot_tools' data parser for these literal assignments.
+  if [ -n "${TEST_AFTER_CLASSIFICATION:-}" ]; then touch "$TEST_AFTER_CLASSIFICATION"; fi
   exec python3 -ISB - "$GCLIENT_FILE" <<'CONFIG'
 import ast, json, sys
 from pathlib import Path
@@ -637,6 +660,10 @@ PYTHON"""),
         launcher.chmod(0o755)
         self.git('remote', 'add', 'origin', 'https://example.invalid/src')
         (scripts / 'fix-vpython-network.sh').write_text(
+            'if [[ -n "${TEST_AFTER_CLASSIFICATION:-}" && -f "$TEST_AFTER_CLASSIFICATION" ]]; then\n'
+            '  if [[ "$TEST_CONFIG_CHANGE" == remove ]]; then mv "$CHROMIUM_ROOT/$GCLIENT_FILE" "$CHROMIUM_ROOT/saved-config";\n'
+            '  else echo "# changed after classification" >> "$CHROMIUM_ROOT/$GCLIENT_FILE"; fi\n'
+            'fi\n'
             'if [[ ! -f "$CHROMIUM_ROOT/proxy.pid" ]]; then\n'
             '  sleep 90 </dev/null >/dev/null 2>&1 &\n'
             '  echo "$!" > "$CHROMIUM_ROOT/proxy.pid"\nfi\n')
@@ -711,6 +738,30 @@ PYTHON"""),
                     self.assertNotEqual(swapped.returncode, 0)
                     self.assertIn(b'site or sync lock was replaced', swapped.stderr)
                     self.assertEqual([child.name for child in moving_site.iterdir()], ['.aegis-cipd.lock'])
+
+                changed_src = self.job / 'changing-src'
+                changed_src.mkdir()
+                (changed_src / 'src/.git').mkdir(parents=True)
+                (changed_src / '.gclient-other').write_text(desktop)
+                (changed_src / 'proxy.pid').touch()
+                other_src = self.job / 'separate-src'
+                other_src.mkdir()
+                redirected = subprocess.run(command, env={**env, 'CHROMIUM_ROOT': str(changed_src),
+                                            'TEST_REPLACE_SRC': str(other_src), 'GCLIENT_MAX_ATTEMPTS': '1'},
+                                            capture_output=True, timeout=30)
+                self.assertNotEqual(redirected.returncode, 0)
+                self.assertIn(b'src directory was replaced', redirected.stderr)
+                self.assertEqual(list(other_src.iterdir()), [])
+                for change in ('remove', 'edit'):
+                    after = self.job / ('classified-' + change)
+                    synced = self.job / ('synced-' + change)
+                    changed = subprocess.run(command, env={**env, 'TEST_AFTER_CLASSIFICATION': str(after),
+                                             'TEST_CONFIG_CHANGE': change, 'TEST_SYNC_WAIT': str(synced),
+                                             'GCLIENT_MAX_ATTEMPTS': '1'}, capture_output=True, timeout=30)
+                    self.assertNotEqual(changed.returncode, 0)
+                    self.assertIn(b'gclient configuration changed during sync', changed.stderr)
+                    self.assertFalse(synced.exists())
+                    selected.write_text(desktop)
 
                 # Seed a distinct Android commit and tag in an offline mirror.
                 mirror = self.job / 'chromium-mirror'

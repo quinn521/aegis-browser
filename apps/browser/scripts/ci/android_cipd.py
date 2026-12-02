@@ -71,7 +71,7 @@ def directory_snapshot(directory):
 def read_site(site):
     # Keep the same lock inode across syncs, including on Linux NFS mounts.
     if os.name != 'posix':
-        yield
+        yield None
         return
     import fcntl
     lock = site / '.aegis-cipd.lock'
@@ -82,13 +82,25 @@ def read_site(site):
     except PermissionError as error:
         raise ValueError(f'Chromium site lock requires read access for the verification account: {lock}') from error
     try:
-        entry = os.fstat(descriptor)
-        if not stat.S_ISREG(entry.st_mode) or not os.path.samestat(entry, lock.lstat()):
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise ValueError(f'Invalid Chromium site lock: {lock}')
         fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        yield
+        check_site_lock(site, descriptor)
+        yield descriptor
     finally:
         os.close(descriptor)
+
+
+def check_site_lock(site, descriptor):
+    if descriptor is None:
+        return
+    lock = site / '.aegis-cipd.lock'
+    try:
+        current = os.path.samestat(os.fstat(descriptor), lock.lstat())
+    except FileNotFoundError:
+        current = False
+    if not current:
+        raise ValueError(f'Chromium site lock changed during verification: {lock}')
 
 
 def private_member(root, relative):
@@ -327,7 +339,7 @@ def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, 
     parent = private_job_directory(snapshot_parent)
     if parent.is_relative_to(site) or parent.is_relative_to(source):
         raise ValueError('Use a private job directory outside the Chromium installation for tool snapshots')
-    with read_site(site):
+    with read_site(site) as site_lock:
         identity = registered_source_identity(source, site)
         # Rename only the verified tree into place. TemporaryDirectory removes
         # partial output on errors, including interruption during a package copy.
@@ -339,6 +351,7 @@ def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, 
             if not os.path.samestat(identity, registered_source_identity(source, site)):
                 raise ValueError('Registered CIPD source changed during verification')
             root = Path(job).with_suffix('.verified')
+            check_site_lock(site, site_lock)
             staging.rename(root)
             return {**receipt, 'toolRoot': str(root)}
 

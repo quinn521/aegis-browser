@@ -32,30 +32,73 @@ mkdir -p "$CHROMIUM_ROOT"
 cd -P -- "$CHROMIUM_ROOT"
 CHROMIUM_ROOT="$PWD"
 if [[ "$host_os" == Linux ]]; then
-  # Hold the gclient site for the entire sync, including bootstrap and retries.
   CHROMIUM_ROOT=. lock_chromium_cipd_site
-  if [[ -L src ]]; then
-    echo "Linux Chromium sync requires a real src directory." >&2
-    exit 1
-  fi
 fi
-# All checkout operations run relative to this process's original site cwd.
-# Refuse a stale published path or a replaced lock before handing it to tools.
-require_current_site() {
-  [[ "$host_os" == Linux ]] || return 0
-  python3 -ISB - "$CHROMIUM_ROOT" <<'PYTHON'
-import os, sys
+
+src_open=0
+src_path=src
+open_src() {
+  if [[ -L src || ! -d src ]]; then
+    echo "Chromium sync requires a real src directory." >&2
+    return 1
+  fi
+  exec 9<src
+  src_open=1
+  # A Linux child can enter the held directory even after a concurrent rename.
+  if [[ -d /proc/self/fd/9 ]]; then src_path=/proc/self/fd/9; fi
+}
+if [[ -e src || -L src ]]; then open_src; fi
+
+# Check both the published names and the objects used by the active operation.
+# An absent default config is recorded until this process creates it exclusively.
+config_state=""
+track_default=0
+site_state() {
+  python3 -ISB - "$CHROMIUM_ROOT" "$host_os" "$src_open" "$config_name" "$track_default" <<'PYTHON'
+import hashlib, os, stat, sys
+
+root, host, src_open, selected, track_default = sys.argv[1:]
 try:
-    current = (os.path.samefile(".", sys.argv[1]) and
-               os.path.samestat(os.fstat(8), os.lstat(".aegis-cipd.lock")))
-except OSError:
-    current = False
-if not current:
-    sys.exit("Chromium site or sync lock was replaced; stopping sync")
+    if not os.path.samefile(".", root) or (host == "Linux" and
+            not os.path.samestat(os.fstat(8), os.lstat(".aegis-cipd.lock"))):
+        sys.exit("Chromium site or sync lock was replaced; stopping sync")
+    if src_open == "1":
+        if not os.path.samestat(os.fstat(9), os.lstat("src")):
+            sys.exit("Chromium src directory was replaced; stopping sync")
+    elif os.path.lexists("src"):
+        sys.exit("Chromium src directory appeared during sync")
+except FileNotFoundError:
+    sys.exit("Chromium site, lock or src disappeared during sync")
+for name in ([selected, ".gclient"] if track_default == "1" else [selected]):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        if os.path.lexists(name):
+            sys.exit("Dangling gclient configuration")
+        print("absent")
+    else:
+        with os.fdopen(fd, "rb") as config:
+            entry = os.fstat(fd)
+            if not stat.S_ISREG(entry.st_mode):
+                sys.exit("Expected a regular gclient configuration")
+            digest = hashlib.sha256(config.read()).hexdigest()
+            if not os.path.samestat(entry, os.stat(name)) or entry.st_ctime_ns != os.fstat(fd).st_ctime_ns:
+                sys.exit("Gclient configuration changed while reading")
+            print(entry.st_dev, entry.st_ino, entry.st_ctime_ns, digest)
 PYTHON
 }
 
-write_gclient_config() {
+require_current_site() {
+  local current
+  current="$(site_state)" || return 1
+  if [[ "$current" != "$config_state" ]]; then
+    echo "Selected gclient configuration changed during sync." >&2
+    return 1
+  fi
+}
+
+write_gclient_config() (
+  set -o noclobber
   cat > .gclient <<EOF
 solutions = [
   {
@@ -67,7 +110,7 @@ solutions = [
   },
 ]
 EOF
-}
+)
 
 git_retry() {
   local attempt=1
@@ -95,38 +138,42 @@ git_retry() {
 }
 
 bootstrap_src_shallow() {
-  if [[ ! -f "$site_config" ]]; then write_gclient_config; fi
   if [[ -L src || ( -d src &&
         -n "$(find src -mindepth 1 -maxdepth 1 -print -quit)" ) ]]; then
     echo "Refusing to bootstrap over an existing Chromium src directory." >&2
     return 1
   fi
-  mkdir -p src
-  git -C src init
-  git -C src remote add origin "$CHROMIUM_SRC_URL"
+  if [[ "$src_open" == 0 ]]; then
+    mkdir -- src
+    open_src
+  fi
+  require_current_site
+  git -C "$src_path" init
+  git -C "$src_path" remote add origin "$CHROMIUM_SRC_URL"
   # Shallow tag only — avoids multi-GB full history transfer that dies mid-proxy.
-  git_retry -C src fetch --depth 1 --no-tags origin "refs/tags/${VERSION}:refs/tags/${VERSION}"
-  git -C src checkout --force "$COMMIT"
+  git_retry -C "$src_path" fetch --depth 1 --no-tags origin "refs/tags/${VERSION}:refs/tags/${VERSION}"
+  git -C "$src_path" checkout --force "$COMMIT"
   # Confirm pin
   local head
-  head="$(git -C src rev-parse HEAD)"
+  head="$(git -C "$src_path" rev-parse HEAD)"
   if [[ "$head" != "$COMMIT" ]]; then
     echo "ERROR: checked out $head, expected $COMMIT"
     exit 1
   fi
-  echo "src @ $(git -C src rev-parse --short HEAD) (shallow tag ${VERSION})"
+  echo "src @ $(git -C "$src_path" rev-parse --short HEAD) (shallow tag ${VERSION})"
 }
 
 prepare_linux_deps() {
   local index_flag
-  index_flag="$(python3 -ISB - src "$1" <<'PYTHON'
+  index_flag="$(python3 -ISB - "$src_path" "$1" <<'PYTHON'
 from pathlib import Path
+import os
 import subprocess
 import sys
 
-source = Path(sys.argv[1])
-deps = source / "DEPS"
-git = ["git", "-C", str(source)]
+os.chdir(sys.argv[1])
+deps = Path("DEPS")
+git = ["git"]
 if deps.is_symlink() or subprocess.run(git + ["diff", "--cached", "--quiet", "--", "DEPS"]).returncode:
     sys.exit(f"Refusing to update a symlink or staged DEPS file: {deps}")
 committed = subprocess.check_output(git + ["show", "HEAD:DEPS"])
@@ -146,19 +193,16 @@ if current != wanted:
 print("--skip-worktree" if wanted != committed else "--no-skip-worktree")
 PYTHON
 )"
-  git -C src update-index --no-assume-unchanged -- DEPS
-  git -C src update-index "$index_flag" -- DEPS
+  git -C "$src_path" update-index --no-assume-unchanged -- DEPS
+  git -C "$src_path" update-index "$index_flag" -- DEPS
 }
 
 update_src_to_pin() {
-  if [[ ! -f "$site_config" ]]; then
-    write_gclient_config
-  fi
   echo "Updating existing checkout to $COMMIT..."
   local current
-  current="$(git -C src rev-parse --verify HEAD 2>/dev/null || true)"
+  current="$(git -C "$src_path" rev-parse --verify HEAD 2>/dev/null || true)"
   if [[ -n "$tool_arch" && -n "$current" && "$current" != "$COMMIT" ]]; then
-    if ! git -C src diff --quiet HEAD -- . ':(exclude)DEPS'; then
+    if ! git -C "$src_path" diff --quiet HEAD -- . ':(exclude)DEPS'; then
       echo "Refusing to switch Chromium revisions with local changes in src." >&2
       return 1
     fi
@@ -166,16 +210,16 @@ update_src_to_pin() {
     # Restore only the known gperf substitution before switching revisions.
     prepare_linux_deps x64
   fi
-  git -C src remote set-url origin "$CHROMIUM_SRC_URL" || true
+  git -C "$src_path" remote set-url origin "$CHROMIUM_SRC_URL" || true
   if [[ "$current" == "$COMMIT" ]]; then
     echo "src already at $COMMIT"
     return 0
   fi
-  if ! git -C src cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
-    git_retry -C src fetch --depth 1 --no-tags origin "refs/tags/${VERSION}:refs/tags/${VERSION}" \
-      || git_retry -C src fetch --depth 1 origin "$COMMIT"
+  if ! git -C "$src_path" cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
+    git_retry -C "$src_path" fetch --depth 1 --no-tags origin "refs/tags/${VERSION}:refs/tags/${VERSION}" \
+      || git_retry -C "$src_path" fetch --depth 1 origin "$COMMIT"
   fi
-  git -C src checkout --detach "$COMMIT"
+  git -C "$src_path" checkout --detach "$COMMIT"
 }
 
 run_gclient_with_retries() {
@@ -215,7 +259,7 @@ prepare_vpython_network() {
   # Retry provisioning after a failed bootstrap creates the requirements cache.
   # The independent wheel proxy must not keep the Chromium site open.
   # shellcheck disable=SC1091
-  source "$ROOT_DIR/scripts/fix-vpython-network.sh" 8>&-
+  source "$ROOT_DIR/scripts/fix-vpython-network.sh" 8>&- 9>&-
 }
 
 probe_gclient_architecture() (
@@ -292,6 +336,8 @@ run_fetch() {
     return 1
   fi
 
+  config_state="$(site_state)"
+
   # CIPD is independent of vpython and can select the wheel architecture first.
   local tool_arch="" expected_arch gperf_package profile=desktop
   if [[ "$host_os" == Linux ]]; then
@@ -323,9 +369,19 @@ run_fetch() {
       echo "gclient vpython and CIPD must use the same Linux architecture: $tool_arch / $gperf_package" >&2
       return 1
     fi
-    if [[ -f "$site_config" ]]; then
-      profile="$(read_sync_profile "$config_name")"
-    fi
+  fi
+  require_current_site
+  if [[ "$tool_arch" == arm64 && "$config_name" != .gclient ]]; then
+    track_default=1
+    config_state="$(site_state)"
+  fi
+  if [[ "$config_state" == absent ]]; then
+    write_gclient_config
+    config_state="$(site_state)"
+  fi
+  profile="$(read_sync_profile "$config_name")"
+  require_current_site
+  if [[ "$host_os" == Linux ]]; then
     if [[ "$tool_arch" == arm64 ]]; then
       local site_profile="$profile"
       if [[ "$config_name" != .gclient && -f .gclient ]]; then
@@ -336,12 +392,9 @@ run_fetch() {
         return 1
       fi
     fi
-  elif [[ -f "$site_config" ]]; then
-    profile="$(read_sync_profile "$config_name")"
-    if [[ "$profile" != desktop ]]; then
-      echo "Android sync requires Linux." >&2
-      return 1
-    fi
+  elif [[ "$profile" != desktop ]]; then
+    echo "Android sync requires Linux." >&2
+    return 1
   fi
 
   if [[ "$profile" == android ]]; then
