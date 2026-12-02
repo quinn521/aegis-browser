@@ -750,9 +750,12 @@ class ProtectedValues {
            !HasUriScheme(value.substr(0, at));
   }
 
+  static size_t QueryTokenEnd(std::string_view value) {
+    return std::min(value.find(' '), value.find("%20"));
+  }
+
   static size_t QueryEndpointEnd(std::string_view value) {
-    return std::min({value.find_first_of("/?#\\"), value.find(' '),
-                     value.find("%20")});
+    return std::min(value.find_first_of("/?#\\"), QueryTokenEnd(value));
   }
 
   static bool IsQueryHost(std::string_view host) {
@@ -887,7 +890,7 @@ class ProtectedValues {
                              std::string_view trimmed) {
     auto endpoint = WithoutTargetTransport(trimmed);
     if (!endpoint.starts_with('[')) {
-      const auto userinfo = endpoint.rfind("@[", QueryEndpointEnd(endpoint));
+      const auto userinfo = endpoint.rfind("@[", QueryTokenEnd(endpoint));
       if (userinfo == endpoint.npos ||
           (endpoint.size() == trimmed.size() &&
            HasUriScheme(endpoint.substr(0, userinfo)))) {
@@ -897,6 +900,9 @@ class ProtectedValues {
     }
     const auto end = BracketedQueryEndpointEnd(endpoint);
     if (!end)
+      return false;
+    const auto suffix = endpoint.substr(*end);
+    if (!suffix.empty() && QueryTokenEnd(suffix) != 0)
       return false;
     const size_t prefix_length =
         form_decoded.find(trimmed) + (endpoint.data() - trimmed.data());

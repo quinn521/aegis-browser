@@ -627,3 +627,4 @@
 0627-access-recover-query-host-after-userinfo.patch
 0628-access-validate-bounded-query-hosts.patch
 0629-access-share-query-endpoint-boundaries.patch
+0630-access-keep-bracketed-hosts-distinct-from-paths.patch
