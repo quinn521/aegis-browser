@@ -130,10 +130,18 @@ print(mode)
 PYTHON
 )" || return 1
   export AEGIS_CHROMIUM_SITE_LOCK_MODE="$held_mode"
-  if [[ -d "$CHROMIUM_ROOT/src" && -r /proc/self/mountinfo ]]; then
+  if [[ -r /proc/self/mountinfo ]]; then
     local physical_site
     physical_site="$(cd -P -- "$CHROMIUM_ROOT" && pwd -P)" || return 1
-    require_unmounted_chromium_source "$physical_site/src"
+    if [[ "$mode" == exclusive ]]; then
+      python3 -ISB -c 'from pathlib import Path
+from runpy import run_path
+import sys
+run_path(sys.argv[1])["require_writable_site"](Path(sys.argv[2]))' \
+        "$ROOT_DIR/scripts/ci/android_cipd.py" "$physical_site"
+    elif [[ -d "$physical_site/src" ]]; then
+      require_unmounted_chromium_source "$physical_site/src"
+    fi
   fi
 }
 

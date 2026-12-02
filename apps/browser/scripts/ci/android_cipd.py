@@ -80,9 +80,12 @@ def linux_mounts():
             yield fields[2], mount_path(fields[3]), mount_path(fields[4])
 
 
-def require_unmounted_source(source):
+def require_unmounted_source(source, *, mounts=None):
     # A mounted solution alone does not identify the site managing its inode.
-    if sys.platform.startswith('linux') and any(target == source for _, _, target in linux_mounts()):
+    if not sys.platform.startswith('linux'):
+        return
+    mounts = linux_mounts() if mounts is None else mounts
+    if any(target == source for _, _, target in mounts):
         raise ValueError('Set CHROMIUM_ROOT to the registered site for a mounted Android source')
 
 
@@ -109,21 +112,33 @@ def same_visible_entry(path, entry):
         return False
 
 
-def require_registered_mount_view(site, path, *, mounts=None):
-    """A site bind must expose the producer's nested mounts used by this path."""
+def require_registered_mount_view(site, *paths, subtrees=False, mounts=None):
+    """Check mounts along selected paths, including their contents for a tree."""
     if not sys.platform.startswith('linux'):
         return
     mounts = list(linux_mounts()) if mounts is None else mounts
-    relative = path.relative_to(site)
+    selected = [path.relative_to(site) for path in paths]
     site_entry = site.stat()
     for alias in mount_alias_paths(site, site_entry, mounts):
-        alternate = alias / relative
-        nested = [target for _, _, target in mounts
-                  if target != alias and target.is_relative_to(alias) and alternate.is_relative_to(target)]
-        if nested and same_visible_entry(alias, site_entry):
-            for target in nested:
-                if not same_visible_entry(site / target.relative_to(alias), target.stat()):
-                    raise ValueError(f'Use the registered Android mount view for {path}')
+        for _, _, target in mounts:
+            if target == alias or not target.is_relative_to(alias):
+                continue
+            nested = target.relative_to(alias)
+            if any(path.is_relative_to(nested) or (subtrees and nested.is_relative_to(path)) for path in selected):
+                # Only an alternate view of this actual site can identify a
+                # mount hidden from the operation.
+                if same_visible_entry(alias, site_entry) and not same_visible_entry(site / nested, target.stat()):
+                    raise ValueError(f'Use the registered Android mount view for {site / nested}')
+
+
+def require_writable_site(site):
+    if sys.platform.startswith('linux'):
+        site = site.resolve(strict=True)
+        mounts = list(linux_mounts())
+        require_unmounted_source(site / 'src', mounts=mounts)
+        # A writer may sync multiple gclient solutions, use an alternate config
+        # or rotate the checkout. Its lease covers the whole registered site.
+        require_registered_mount_view(site, site, subtrees=True, mounts=mounts)
 
 
 def require_patch_v8(site, v8):
@@ -224,6 +239,8 @@ def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True):
                     raise
                 time.sleep(min(1, remaining))
         check_site_lock(site, descriptor)
+        if exclusive:
+            require_writable_site(site)
         yield descriptor
     finally:
         os.close(descriptor)
@@ -481,18 +498,22 @@ def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, 
     with read_site(site) as site_lock:
         require_external_snapshot(parent, site, source)
         identity = registered_source_identity(source, site)
+        required = required_packages(pins, profile)
+        inputs = [site / 'src/.git', site / 'src/DEPS', site / '.cipd', *(site / subdir for subdir in required)]
+        require_registered_mount_view(site, *inputs, subtrees=True)
         # Rename only the verified tree into place. TemporaryDirectory removes
         # partial output on errors, including interruption during a package copy.
         with tempfile.TemporaryDirectory(prefix='aegis-tools-', dir=parent) as job:
             staging = Path(job) / 'staging'
             staging.mkdir(mode=0o700)
             receipt = verify_installation(source, site, profile, chromium_commit, expected_head, pins,
-                                          archives, git, cipd, staging)
+                                          required, archives, git, cipd, staging)
             if not os.path.samestat(identity, registered_source_identity(source, site)):
                 raise ValueError('Registered CIPD source changed during verification')
             root = Path(job).with_suffix('.verified')
             check_site_lock(site, site_lock)
             require_external_snapshot(parent, site, source)
+            require_registered_mount_view(site, *inputs, subtrees=True)
             staging.rename(root)
             return {**receipt, 'toolRoot': str(root)}
 
@@ -661,8 +682,7 @@ def check_registered_package_view(source, site, snapshots):
                 raise ValueError(f'CIPD package view differs from the registered site: {subdir}')
 
 
-def verify_installation(source, site, profile, chromium_commit, expected_head, pins, archives, git, cipd, staging):
-    required = required_packages(pins, profile)
+def verify_installation(source, site, profile, chromium_commit, expected_head, pins, required, archives, git, cipd, staging):
     source_head = checked_source_head(source, git, chromium_commit, pins['depsBlob'], required)
     if source_head != expected_head:
         raise ValueError('Chromium HEAD differs from the source verification result')

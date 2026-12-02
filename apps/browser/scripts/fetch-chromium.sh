@@ -42,6 +42,9 @@ open_src() {
     echo "Chromium sync requires a real src directory." >&2
     return 1
   fi
+  if [[ "$host_os" == Linux ]]; then
+    require_unmounted_chromium_source "$CHROMIUM_ROOT/src" || return 1
+  fi
   exec 9<src
   src_open=1
   # A Linux child can enter the held directory even after a concurrent rename.
@@ -55,15 +58,20 @@ config_state=""
 track_default=0
 vpython_ready=0
 site_state() {
-  python3 -ISB - "$CHROMIUM_ROOT" "$host_os" "$src_open" "$config_name" "$track_default" <<'PYTHON'
+  python3 -ISB - "$CHROMIUM_ROOT" "$host_os" "$src_open" "$config_name" "$track_default" \
+    "$ROOT_DIR/scripts/ci/android_cipd.py" <<'PYTHON'
 import hashlib, os, stat, sys
+from pathlib import Path
+from runpy import run_path
 
-root, host, src_open, selected, track_default = sys.argv[1:]
+root, host, src_open, selected, track_default, guard = sys.argv[1:]
 try:
     if not os.path.samefile(".", root) or (host == "Linux" and
             not os.path.samestat(os.fstat(8), os.lstat(".aegis-cipd.lock"))):
         sys.exit("Chromium site or sync lock was replaced; stopping sync")
     if src_open == "1":
+        if host == "Linux" and sys.platform.startswith("linux"):
+            run_path(guard)["require_writable_site"](Path(root))
         if not os.path.samestat(os.fstat(9), os.lstat("src")):
             sys.exit("Chromium src directory was replaced; stopping sync")
     elif os.path.lexists("src"):

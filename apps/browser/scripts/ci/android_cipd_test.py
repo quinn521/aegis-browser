@@ -239,6 +239,45 @@ class AndroidCipdTests(unittest.TestCase):
                 self.verify(site_root=self.site)
         self.assertEqual(list(self.job.iterdir()), [])
 
+    @unittest.skipUnless(os.name == 'posix', 'Linux mount view fixture')
+    def test_hidden_tool_file_on_a_whole_site_bind_is_checked_before_copy_and_publication(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            alternate = root / 'producer'
+            alternate.symlink_to(self.site, target_is_directory=True)
+            tool = alternate / self.payload.relative_to(self.site)
+            mounted = root / 'mounted-file'
+            mounted.write_bytes(b'different producer tool')
+            different = mounted.stat()
+            original_stat = Path.stat
+            original_verify = cipd.verify_installation
+            device = self.site.stat().st_dev
+            dev = f'{os.major(device)}:{os.minor(device)}'.encode()
+            base_mounts = [(dev, Path('/'), Path('/')), (dev, self.site, alternate)]
+
+            def stat_entry(path, *args, **kwargs):
+                return different if path == tool else original_stat(path, *args, **kwargs)
+
+            for stage in ('before copy', 'before publication'):
+                hidden = stage == 'before copy'
+                def mounts():
+                    return [*base_mounts, (b'99:1', Path('/'), tool)] if hidden else base_mounts
+                def finish(*args):
+                    nonlocal hidden
+                    result = original_verify(*args)
+                    hidden = True
+                    return result
+
+                with (self.subTest(stage=stage), tempfile.TemporaryDirectory() as job,
+                      patch.object(self, 'job', Path(job).resolve()), patch.object(sys, 'platform', 'linux'),
+                      patch.object(Path, 'stat', stat_entry), patch.object(cipd, 'linux_mounts', side_effect=mounts),
+                      patch.object(cipd, 'verify_archive', wraps=cipd.verify_archive) as copy,
+                      patch.object(cipd, 'verify_installation', side_effect=finish)):
+                    with self.assertRaisesRegex(ValueError, 'registered Android mount view'):
+                        self.verify(site_root=self.site)
+                    self.assertEqual(copy.called, stage == 'before publication')
+                    self.assertEqual(list(self.job.iterdir()), [])
+
     def test_registered_source_cannot_be_replaced_before_publication(self):
         verify_installation = cipd.verify_installation
 

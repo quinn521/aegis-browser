@@ -304,6 +304,7 @@ def candidate_checkout(lock, android, *, source=None):
     lease = nullcontext()
     if android:
         site = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+        # The writer lease verifies the producer's nested mounts before disk and build-lock checks.
         lease = site['chromium_site_lock'](lock.parent, exclusive=True)
     with lease as site_fd:
         if android:

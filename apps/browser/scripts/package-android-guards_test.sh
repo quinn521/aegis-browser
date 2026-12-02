@@ -231,6 +231,31 @@ for name in chromium recursive-view; do
     DIST_DIR="$root/$name-dist" bash "$scripts/package-android.sh"
   cmp "$root/$name-dist/GCSA-aegis.apk" "$root/live-out/AegisAndroid/apks/ChromePublic.apk"
 done
+# Writers must see the build lock on the producer's output volume. A
+# source-only mount must also be rejected at the normal sync entry point.
+python3 -IB - "$scripts/ci" "$root/site-view" <<'CANDIDATE_VIEW'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from candidate import candidate_checkout
+lock = Path(sys.argv[2]) / '.aegis-ci-lock'
+try:
+    with candidate_checkout(lock, True):
+        raise SystemExit('Candidate accepted a hidden producer output mount')
+except ValueError as error:
+    assert 'registered Android mount view' in str(error), error
+assert not lock.exists()
+CANDIDATE_VIEW
+mkdir -p "$root/sync-tools"
+printf '#!/bin/sh\\ntouch "$SYNC_WORKER_CALLED"\\nexit 1\\n' > "$root/sync-tools/gclient"
+chmod +x "$root/sync-tools/gclient"
+if CHROMIUM_ROOT="$root/alias" DEPOT_TOOLS_DIR="$root/sync-tools" SYNC_WORKER_CALLED="$root/alias-worker" \
+    PATH="$root/sync-tools:$PATH" bash "$scripts/fetch-chromium.sh" --sync-only > "$root/site-sync.log" 2>&1; then
+  echo 'Sync accepted a source-only mount' >&2
+  exit 1
+fi
+grep -F 'registered site for a mounted Android source' "$root/site-sync.log"
+[[ ! -e "$root/alias-worker" ]]
 printf 'PASS: mounted APK identity, whole-site output views and patch-site selection\n'
 MOUNT_CASE
   else
