@@ -95,7 +95,7 @@ def series(directory):
     return names
 
 
-def apply_if_base(src, base, patches, log):
+def apply_if_base(src, base, patches, log, *, site_fd=None):
     """只在干净官方基线上首次应用补丁；冲突保留 git am 现场。"""
     if git(src, 'status', '--porcelain', '--ignore-submodules=all'):
         raise ValueError('源码不干净，禁止覆盖补丁冲突现场')
@@ -110,7 +110,7 @@ def apply_if_base(src, base, patches, log):
             # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
             result = subprocess.run([git_executable(), '-C', str(src), '-c', 'user.name=Aegis CI',  # nosec B603
                 '-c', 'user.email=aegis-ci@users.noreply.github.com', 'am', '--3way', str(patches / name)],
-                stdout=output, stderr=subprocess.STDOUT, shell=False)
+                stdout=output, stderr=subprocess.STDOUT, shell=False, pass_fds=() if site_fd is None else (site_fd,))
             if result.returncode:
                 raise RuntimeError('补丁冲突已保留：' + name)
 
@@ -311,10 +311,10 @@ def build(name, evidence, *, mac_upstream=False):
             raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
         lock = src.parent / '.aegis-ci-lock'
         with candidate_checkout(lock, name == 'android') as site_fd:
-            apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log')
+            apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log', site_fd=site_fd)
             source_tree = verify_tree(src, pin['commit'], patches)
             v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')
-            apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log')
+            apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log', site_fd=site_fd)
             v8_tree = verify_tree(src / 'v8', v8_base, patches / 'v8')
             out = src / 'out' / out_name
             out.mkdir(parents=True, exist_ok=True)

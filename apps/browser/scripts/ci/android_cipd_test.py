@@ -704,9 +704,14 @@ PYTHON"""),
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(proxy.exists())
                 fcntl.flock(handle, fcntl.LOCK_UN)
-                subprocess.run(['bash', str(scripts / 'fetch-chromium-detached.sh')], env=env, check=True,
-                               capture_output=True, timeout=30)
+                with lock.open('r+') as inherited, os.fdopen(fcntl.fcntl(inherited, fcntl.F_DUPFD, 16), 'r+') as high:
+                    fcntl.flock(high, fcntl.LOCK_EX)
+                    subprocess.run(['bash', str(scripts / 'fetch-chromium-detached.sh')], check=True,
+                                   env={**env, 'AEGIS_CHROMIUM_SITE_LOCK_FD': str(high.fileno())},
+                                   pass_fds=(high.fileno(),), capture_output=True, timeout=30)
                 os.kill(int(proxy.read_text()), 0)
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(handle, fcntl.LOCK_UN)
                 self.assertEqual(self.deps.read_bytes(), expected_deps)
                 self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'H DEPS')
                 shutil.copy(tools / 'uname', wrappers / 'uname')
@@ -911,11 +916,12 @@ PYTHON"""),
                                                 env={**env, 'AEGIS_ANDROID_ALLOW_ARM64_HOST': '1'})
                         self.assertNotEqual(denied.returncode, 0)
                         self.assertIn(b'Another Chromium sync or CIPD verification', denied.stderr)
-                    retained = subprocess.run(['bash', str(scripts / 'package-android.sh')],
-                                              env={**env, 'CHROMIUM_SRC': str(successor)},
-                                              capture_output=True, timeout=15)
-                    self.assertNotEqual(retained.returncode, 0)
-                    self.assertIn(b'Another Chromium sync or CIPD verification', retained.stderr)
+                    for source in (self.source, successor):
+                        retained = subprocess.run(['bash', str(scripts / 'package-android.sh')],
+                                                  env={**env, 'CHROMIUM_ROOT': str(other_site),
+                                                       'CHROMIUM_SRC': str(source)}, capture_output=True, timeout=15)
+                        self.assertNotEqual(retained.returncode, 0)
+                        self.assertIn(b'Another Chromium sync or CIPD verification', retained.stderr)
                     self.assertTrue(os.path.samestat(before[0], self.source.stat()))
                     self.assertTrue(os.path.samestat(before[1], successor.stat()))
                     self.assertEqual((successor / 'fixture-marker').read_text(), 'prepared checkout')

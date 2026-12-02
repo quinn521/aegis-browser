@@ -20,26 +20,62 @@ spec.loader.exec_module(ci)
 class CandidateTests(unittest.TestCase):
     @unittest.skipUnless(ci.os.name == 'posix', 'Android candidate subprocess lock')
     def test_build_child_retains_site_lock_after_driver_exit(self):
+        self.check_child_lease('build')
+
+    @unittest.skipUnless(ci.os.name == 'posix', 'Android git am subprocess lock')
+    def test_git_am_retains_site_lock_after_driver_exit(self):
+        self.check_child_lease('patch')
+
+    def check_child_lease(self, operation):
         import fcntl
 
         with tempfile.TemporaryDirectory() as directory:
             site = Path(directory).resolve()
             active, release = site / 'active', site / 'release'
             worker = site / 'worker.py'
-            worker.write_text("""from pathlib import Path
+            worker.write_text(f'#!{sys.executable}\n' + """from pathlib import Path
 import time
-Path('active').touch()
+site = Path(__file__).resolve().parent
+(site / 'active').touch()
 deadline = time.monotonic() + 20
-while not Path('release').is_file() and time.monotonic() < deadline:
+while not (site / 'release').is_file() and time.monotonic() < deadline:
     time.sleep(.02)
 """)
+            if operation == 'patch':
+                repo, patches = site / 'src', site / 'patches'
+                repo.mkdir()
+                patches.mkdir()
+                def git(*args):
+                    return ci.git(repo, *args)
+                git('init', '-q')
+                git('config', 'user.name', 'Fixture')
+                git('config', 'user.email', 'test@example.invalid')
+                git('config', 'commit.gpgSign', 'false')
+                git('commit', '--allow-empty', '-qm', 'base')
+                base = git('rev-parse', 'HEAD')
+                (repo / 'file').write_text('fixture\n')
+                git('add', 'file')
+                git('commit', '-qm', 'patch')
+                (patches / 'fixture.patch').write_text(git('format-patch', '-1', '--stdout') + '\n')
+                (patches / 'series').write_text('fixture.patch\n')
+                git('checkout', '-q', '--detach', base)
+                worker.chmod(0o755)
+                hooks = site / 'hooks'
+                hooks.mkdir()
+                (hooks / 'pre-applypatch').symlink_to(worker)
+                git('config', 'core.hooksPath', str(hooks))
             driver = subprocess.Popen([sys.executable, '-IB', '-c', """import runpy, sys
 from pathlib import Path
 candidate = runpy.run_path(sys.argv[1])
 site = Path.cwd()
 with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
-    candidate['run']([sys.executable, site / 'worker.py'], site, site / 'worker.log', site, 0, site_fd=fd)
-""", ci.__file__], cwd=site)
+    if sys.argv[2] == 'patch':
+        src = site / 'src'
+        base = candidate['git'](src, 'rev-parse', 'HEAD')
+        candidate['apply_if_base'](src, base, site / 'patches', site / 'patch.log', site_fd=fd)
+    else:
+        candidate['run']([sys.executable, site / 'worker.py'], site, site / 'worker.log', site, 0, site_fd=fd)
+""", ci.__file__, operation], cwd=site)
             try:
                 deadline = time.monotonic() + 10
                 while not active.exists() and driver.poll() is None and time.monotonic() < deadline:

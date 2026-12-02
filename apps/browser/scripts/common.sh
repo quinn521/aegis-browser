@@ -79,15 +79,15 @@ lock_chromium_cipd_site() {
     exit 1
   fi
   # A nested configuration helper must keep the caller's existing open-file lock.
-  if [[ ! "$site_lock" -ef /dev/fd/8 ]]; then
-    local inherited="${AEGIS_CHROMIUM_SITE_LOCK_FD:-}"
-    if [[ -n "$inherited" ]]; then
-      [[ "$inherited" =~ ^[0-9]+$ ]] || return 1
-      # The fstat and flock below also validate this inherited descriptor.
-      exec 8<&"$inherited" || return 1
-    else
-      exec 8<> "$site_lock" || return 1
-    fi
+  local inherited="${AEGIS_CHROMIUM_SITE_LOCK_FD:-}"
+  if [[ -n "$inherited" && "$inherited" != 8 ]]; then
+    [[ "$inherited" =~ ^([3-9]|[1-9][0-9]+)$ ]] || return 1
+    # Move, rather than duplicate, the lease so closing FD 8 in a long-lived
+    # wheel proxy also closes the proxy's last reference to the site.
+    exec 8<&"$inherited"- || return 1
+    export AEGIS_CHROMIUM_SITE_LOCK_FD=8
+  elif [[ "$inherited" != 8 && ! "$site_lock" -ef /dev/fd/8 ]]; then
+    exec 8<> "$site_lock" || return 1
   fi
   python3 -ISB - "$site_lock" <<'PYTHON'
 import fcntl
