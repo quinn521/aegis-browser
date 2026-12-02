@@ -207,10 +207,12 @@ def windows_system_executable(name):
     return str(executable)
 
 
-def run(command, cwd, log, source, minimum, *, allow_path_lookup=True):
+def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, site_fd=None):
     argv = command_argv(command, allow_path_lookup=allow_path_lookup)
     with log.open('w', encoding='utf-8') as stream:
         options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
+        if site_fd is not None:
+            options.update(pass_fds=(site_fd,), env={**os.environ, 'AEGIS_CHROMIUM_SITE_LOCK_FD': str(site_fd)})
         process = subprocess.Popen(argv, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, shell=False, **options)
         started = time.monotonic()
         while process.poll() is None:
@@ -268,10 +270,10 @@ def candidate_checkout(lock, android):
     if android:
         site_lock = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))['chromium_site_lock']
         lease = site_lock(lock.parent, exclusive=True)
-    with lease:
+    with lease as site_fd:
         lock.mkdir()
         try:
-            yield
+            yield site_fd
         finally:
             lock.rmdir()
 
@@ -308,7 +310,7 @@ def build(name, evidence, *, mac_upstream=False):
         if (src / 'out' / out_name / '.aegis/build.lock').exists():
             raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
         lock = src.parent / '.aegis-ci-lock'
-        with candidate_checkout(lock, name == 'android'):
+        with candidate_checkout(lock, name == 'android') as site_fd:
             apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log')
             source_tree = verify_tree(src, pin['commit'], patches)
             v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')
@@ -350,8 +352,9 @@ def build(name, evidence, *, mac_upstream=False):
                     targets.append('mini_installer')
                 if name == 'android':
                     targets = ['chrome_public_apk', 'aegis_agent_core_unittests']
-                run([gn, 'gen', out, '--check'], src, evidence / 'gn.log', src, minimum)
-                run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src, evidence / 'build.log', src, minimum)
+                run([gn, 'gen', out, '--check'], src, evidence / 'gn.log', src, minimum, site_fd=site_fd)
+                run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src,
+                    evidence / 'build.log', src, minimum, site_fd=site_fd)
                 result['build'] = 'passed'
                 if name != 'android':
                     for target in targets[1:3]:
@@ -386,7 +389,7 @@ def build(name, evidence, *, mac_upstream=False):
                 run([*acceptance, '--artifact', artifact, '--source', src, '--out', out, '--evidence', evidence,
                      '--receipt', receipt, '--run-id', run_id,
                      '--baseline', evidence / 'feature-baseline.json'], src, evidence / 'acceptance.log', src, minimum,
-                    allow_path_lookup=False)
+                    allow_path_lookup=False, site_fd=site_fd)
                 accepted = json.loads(receipt.read_text())
                 validate_receipt(accepted, result['artifactSha256'], run_id)
                 for key in ('productCommit', 'productVersion', 'sourceTree', 'v8Tree'):

@@ -5,7 +5,9 @@ import json
 import re
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 import runpy
 from unittest.mock import patch
@@ -16,6 +18,54 @@ spec.loader.exec_module(ci)
 
 
 class CandidateTests(unittest.TestCase):
+    @unittest.skipUnless(ci.os.name == 'posix', 'Android candidate subprocess lock')
+    def test_build_child_retains_site_lock_after_driver_exit(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as directory:
+            site = Path(directory).resolve()
+            active, release = site / 'active', site / 'release'
+            worker = site / 'worker.py'
+            worker.write_text("""from pathlib import Path
+import time
+Path('active').touch()
+deadline = time.monotonic() + 20
+while not Path('release').is_file() and time.monotonic() < deadline:
+    time.sleep(.02)
+""")
+            driver = subprocess.Popen([sys.executable, '-IB', '-c', """import runpy, sys
+from pathlib import Path
+candidate = runpy.run_path(sys.argv[1])
+site = Path.cwd()
+with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
+    candidate['run']([sys.executable, site / 'worker.py'], site, site / 'worker.log', site, 0, site_fd=fd)
+""", ci.__file__], cwd=site)
+            try:
+                deadline = time.monotonic() + 10
+                while not active.exists() and driver.poll() is None and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertTrue(active.exists())
+                driver.kill()
+                driver.wait(timeout=10)
+                with (site / '.aegis-cipd.lock').open('r+') as lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    release.touch()
+                    deadline = time.monotonic() + 10
+                    while True:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() >= deadline:
+                                self.fail('finished child retained the site lock')
+                            time.sleep(.02)
+            finally:
+                release.touch()
+                if driver.poll() is None:
+                    driver.kill()
+                    driver.wait(timeout=10)
+
     def test_candidate_workflow_routes_to_supported_host_architectures(self):
         workflow = (ci.ROOT / '.github/workflows/chromium-candidate.yml').read_text()
         routes = dict(re.findall(r"- platform: (\w+)\s+labels: '([^']+)'", workflow))

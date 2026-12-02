@@ -53,6 +53,7 @@ if [[ -e src || -L src ]]; then open_src; fi
 # An absent default config is recorded until this process creates it exclusively.
 config_state=""
 track_default=0
+vpython_ready=0
 site_state() {
   python3 -ISB - "$CHROMIUM_ROOT" "$host_os" "$src_open" "$config_name" "$track_default" <<'PYTHON'
 import hashlib, os, stat, sys
@@ -236,8 +237,8 @@ run_gclient_with_retries() {
   while true; do
     require_current_site || return 1
     printf '→ %s (attempt %s/%s)\n' "$operation" "$attempt" "$max" >&2
-    if "$@"; then
-      return 0
+    if (( attempt == 1 || ! vpython_ready )) || prepare_vpython_network >&2; then
+      if "$@"; then return 0; fi
     fi
     if [[ "$attempt" -ge "$max" ]]; then
       echo "$operation failed after ${max} attempts" >&2
@@ -268,7 +269,6 @@ prepare_vpython_network() {
 }
 
 probe_gclient_architecture() (
-  prepare_vpython_network >&2 || return
   local probe
   probe="$(mktemp -d "${TMPDIR:-/tmp}/aegis-gclient-host.XXXXXX")" || return
   trap 'rm -f -- "$probe/.gclient" "$probe/DEPS"; rmdir -- "$probe"' EXIT
@@ -279,7 +279,6 @@ probe_gclient_architecture() (
 )
 
 probe_site_config() {
-  prepare_vpython_network >&2 || return
   GCLIENT_FILE="$1" capture_probe_output gclient getconfig
 }
 
@@ -339,7 +338,6 @@ print(profile)
 }
 
 sync_checkout() {
-  prepare_vpython_network || return
   require_current_site || return
   gclient sync --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"
 }
@@ -387,6 +385,10 @@ run_fetch() {
         return 1
         ;;
     esac
+  fi
+  run_gclient_with_retries 'vpython wheel setup' prepare_vpython_network >&2
+  vpython_ready=1
+  if [[ "$host_os" == Linux ]]; then
     tool_arch="$(run_gclient_with_retries 'gclient host probe' probe_gclient_architecture)"
     if [[ "$tool_arch" != x64 && "$tool_arch" != arm64 ]]; then
       echo "Chromium sync requires a 64-bit x64 or ARM64 gclient runtime: $tool_arch" >&2

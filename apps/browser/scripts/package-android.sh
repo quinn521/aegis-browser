@@ -22,7 +22,7 @@ if [[ ! -d "$SRC" || -L "$SRC" ]]; then
   echo "Chromium source must be a real directory: $SRC" >&2
   exit 1
 fi
-if [[ "$SRC" -ef "$CHROMIUM_ROOT/src" ]]; then
+if [[ "$SRC" -ef "$CHROMIUM_ROOT/src" || "$SRC" -ef "$CHROMIUM_ROOT/src.next" ]]; then
   lock_chromium_cipd_site
 fi
 SRC="$(cd "$SRC" && pwd -P)"

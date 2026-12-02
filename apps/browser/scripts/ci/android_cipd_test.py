@@ -617,12 +617,18 @@ fi
 test "$PWD" = "$CHROMIUM_ROOT" || exit 3
 if [ "$1" = getconfig ]; then
   # Stand in for depot_tools' data parser for these literal assignments.
-  if [ -n "${TEST_AFTER_CLASSIFICATION:-}" ]; then touch "$TEST_AFTER_CLASSIFICATION"; fi
   exec python3 -ISB - "$GCLIENT_FILE" <<'CONFIG'
-import ast, json, sys
+import ast, json, os, sys
 from pathlib import Path
-tree = ast.parse(Path(sys.argv[1]).read_bytes())
+config = Path(sys.argv[1])
+tree = ast.parse(config.read_bytes())
 print(json.dumps({s.targets[0].id: ast.literal_eval(s.value) for s in tree.body}))
+if marker := os.environ.get('TEST_AFTER_CLASSIFICATION'):
+    Path(marker).touch()
+    if os.environ['TEST_CONFIG_CHANGE'] == 'remove':
+        config.rename('saved-config')
+    else:
+        config.write_text(config.read_text() + '# changed after classification')
 CONFIG
 fi
 test "$1" = sync || exit 1
@@ -665,10 +671,7 @@ PYTHON"""),
         launcher.chmod(0o755)
         self.git('remote', 'add', 'origin', 'https://example.invalid/src')
         (scripts / 'fix-vpython-network.sh').write_text(
-            'if [[ -n "${TEST_AFTER_CLASSIFICATION:-}" && -f "$TEST_AFTER_CLASSIFICATION" ]]; then\n'
-            '  if [[ "$TEST_CONFIG_CHANGE" == remove ]]; then mv "$CHROMIUM_ROOT/$GCLIENT_FILE" "$CHROMIUM_ROOT/saved-config";\n'
-            '  else echo "# changed after classification" >> "$CHROMIUM_ROOT/$GCLIENT_FILE"; fi\n'
-            'fi\n'
+            'if [[ -n "${TEST_WHEEL_PREPARATIONS:-}" ]]; then echo prepared >> "$TEST_WHEEL_PREPARATIONS"; fi\n'
             'if [[ ! -f "$CHROMIUM_ROOT/proxy.pid" ]]; then\n'
             '  sleep 90 </dev/null >/dev/null 2>&1 &\n'
             '  echo "$!" > "$CHROMIUM_ROOT/proxy.pid"\nfi\n')
@@ -844,7 +847,9 @@ PYTHON"""),
                         self.deps.write_bytes(expected_deps.replace(b'gperf/${{platform}}', b'gperf/linux-amd64'))
                         self.git('update-index', '--skip-worktree', '--', 'DEPS')
                         attempts = self.job / f'probe-{host}'
+                        preparations = self.job / f'wheel-preparations-{host}'
                         probe_env = {**env, 'TEST_SYNC_HOST': host, 'TEST_PROBE_ATTEMPTS': str(attempts),
+                                     'TEST_WHEEL_PREPARATIONS': str(preparations),
                                      'GCLIENT_MAX_ATTEMPTS': '2'}
                         command = ['bash', str(scripts / 'fetch-chromium.sh')]
                         result = subprocess.run(command, env={**probe_env, 'GCLIENT_MAX_ATTEMPTS': '1'},
@@ -855,7 +860,9 @@ PYTHON"""),
                         self.assertIn(b'gperf/linux-amd64', self.deps.read_bytes())
                         self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'S DEPS')
                         self.assertEqual(attempts.read_text().splitlines(), ['probe'])
+                        self.assertEqual(preparations.read_text().splitlines(), ['prepared'])
                         attempts.unlink()
+                        preparations.unlink()
                         mixed = subprocess.run(command,
                                                env={**env, 'TEST_SYNC_HOST': host,
                                                     'TEST_SYNC_CIPD_PLATFORM': 'linux-arm64'},
@@ -879,6 +886,7 @@ PYTHON"""),
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertIn(b'cold gclient bootstrap failed', result.stderr)
                         self.assertEqual(attempts.read_text().splitlines(), ['probe', 'probe'])
+                        self.assertEqual(preparations.read_text().splitlines(), ['prepared', 'prepared'])
                         self.assertEqual(self.deps.read_bytes(), expected_deps)
                         self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'H DEPS')
 
@@ -903,6 +911,11 @@ PYTHON"""),
                                                 env={**env, 'AEGIS_ANDROID_ALLOW_ARM64_HOST': '1'})
                         self.assertNotEqual(denied.returncode, 0)
                         self.assertIn(b'Another Chromium sync or CIPD verification', denied.stderr)
+                    retained = subprocess.run(['bash', str(scripts / 'package-android.sh')],
+                                              env={**env, 'CHROMIUM_SRC': str(successor)},
+                                              capture_output=True, timeout=15)
+                    self.assertNotEqual(retained.returncode, 0)
+                    self.assertIn(b'Another Chromium sync or CIPD verification', retained.stderr)
                     self.assertTrue(os.path.samestat(before[0], self.source.stat()))
                     self.assertTrue(os.path.samestat(before[1], successor.stat()))
                     self.assertEqual((successor / 'fixture-marker').read_text(), 'prepared checkout')
