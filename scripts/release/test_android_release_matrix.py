@@ -667,7 +667,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 handoff = json.loads(output_file.read_text().removeprefix('handoff='))
                 with self.assertRaisesRegex(ValueError, 'delivery run 41'):
                     delivery.site_locks.require_unreserved_checkout(chromium)
-                reservation = delivery.site_reservation(chromium, original.parent.parent, '41', SHA)
+                reservation = delivery.current_reservation(chromium, original.parent.parent, '41', SHA, None, 'local')
                 self.assertTrue(reservation.is_dir())
                 self.assertEqual(handoff['source'], identity)
                 self.assertEqual(handoff['trees'], trees)
@@ -956,7 +956,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
             plan = simple('Package', 'Alpha')
             identity = {'sha': SHA, 'version': VERSION, 'build': BUILD}
             producer = {'source': identity, 'runId': '41'}
-            reservation = delivery.site_reservation(site, out, 41, SHA)
+            prefix = delivery.site_locks.RESERVATION_PREFIX + '41-'
             workflow = '.github/workflows/android-delivery.yml'
             repository = {'full_name': release.REPOSITORY, 'id': release.REPOSITORY_ID}
             run = {'id': 41, 'run_attempt': 1, 'head_sha': SHA, 'head_branch': 'main', 'status': 'completed',
@@ -968,7 +968,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
             for committed in (False, True):
                 outputs = site / f'job-output-{committed}'
                 def interrupt(path, *args, **kwargs):
-                    if path != reservation:
+                    if path.parent != site or not path.name.startswith(prefix):
                         return original_mkdir(path, *args, **kwargs)
                     if committed:
                         original_mkdir(path, *args, **kwargs)
@@ -987,12 +987,14 @@ class DeliveryCommandMatrix(unittest.TestCase):
                             os._exit(1)
                     self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), -signal.SIGKILL)
                     self.assertEqual(json.loads(outputs.read_text().removeprefix('handoff='))['sha256']['unsigned.aab'], digest)
-                    self.assertEqual(reservation.is_dir(), committed)
+                    reservations = list(site.glob(prefix + '*'))
+                    self.assertEqual(len(reservations), int(committed))
                     signer = {**job, 'id': 12, 'name': 'delivery / package', 'conclusion': 'cancelled',
                               'runner_id': None, 'runner_name': None, 'steps': []}
                     with (mock.patch.object(delivery.release, '_get_run', return_value=run),
                           mock.patch.object(delivery.release, '_get_jobs', return_value=[job, signer])):
                         if committed:
+                            reservation, = reservations
                             with self.assertRaisesRegex(ValueError, 'delivery run 41'):
                                 delivery.site_locks.require_unreserved_checkout(site)
                             with mock.patch.dict(job, {'conclusion': 'success'}):
@@ -1003,6 +1005,10 @@ class DeliveryCommandMatrix(unittest.TestCase):
                                 with self.assertRaisesRegex(ValueError, 'no signing handoff admitted'):
                                     delivery.recover_failed_compile(41)
                                 self.assertTrue(reservation.is_dir())
+                            # A remount can preserve the files and change inode numbers.
+                            before = out.parent.rename(site / 'old-output-view')
+                            shutil.copytree(before, out.parent)
+                            self.assertFalse(os.path.samefile(before, out.parent))
                         delivery.recover_failed_compile(41)
                     with delivery.site_locks.chromium_site_lock(site, exclusive=True):
                         delivery.site_locks.require_unreserved_checkout(site)
@@ -1053,7 +1059,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 self.assertTrue(output.exists())
                 marker.write_text(f'41\n{SHA}\n')
                 marker = marker.rename(output / '.aegis-build-owner')
-                reservation = delivery.site_reservation(root, output, 41, SHA)
+                reservation = delivery.prepare_reservation(root, output, 41, SHA, None, 'local')
                 reservation.mkdir()
                 # Model a non-recursive site bind: same site and lock, different
                 # src/out view, with neither the producer nor its marker visible.
@@ -1083,7 +1089,9 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': str(spool)}),
                       mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['sign-share', '/']) as mount):
                     slot, mount_identity = delivery.producer_spool(41)
-                    reservation = reservation.rename(delivery.site_reservation(root, output, 41, SHA, mount_identity))
+                    delivery.release_reservation(reservation, output, None)
+                    reservation = delivery.prepare_reservation(root, output, 41, SHA, slot, mount_identity)
+                    reservation.mkdir()
                     slot.mkdir()
                     (slot / '.aegis-producer').write_text(marker.read_text())
                     (slot / 'unsigned.aab').write_bytes(b'unmodified')
@@ -1095,6 +1103,19 @@ class DeliveryCommandMatrix(unittest.TestCase):
                             self.assertEqual((slot / 'unsigned.aab').read_bytes(), b'unmodified')
                             self.assertTrue(marker.exists() and reservation.exists())
                     mount.return_value = ['sign-share', '/']
+                    # A different share with the same configured tag has no volume marker.
+                    original_share = spool.rename(root / 'original-signing-share')
+                    spool.mkdir()
+                    with self.assertRaisesRegex(ValueError, 'signing handoff mount'):
+                        delivery.retire_producer_output(plan)
+                    self.assertTrue(marker.exists() and reservation.exists())
+                    # Restore both durable volumes with fresh directory identities.
+                    spool.rmdir()
+                    shutil.copytree(original_share, spool)
+                    previous_out = output.parent.rename(root / 'original-output-volume')
+                    shutil.copytree(previous_out, output.parent)
+                    self.assertFalse(os.path.samefile(spool, original_share))
+                    self.assertFalse(os.path.samefile(output.parent, previous_out))
                     # Resume on the original share after cleanup of its slot has completed.
                     delivery.remove_recorded_output(slot, 41, SHA)
                     with mock.patch.object(shutil, 'rmtree', side_effect=OSError('interrupted cleanup')):
@@ -1111,6 +1132,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     (slot / '.aegis-producer').write_text(f'41\n{SHA}\n')
                     delivery.retire_producer_output(plan)
                     self.assertTrue((slot / '.aegis-producer').is_file())
+                    self.assertEqual(list(spool.glob('.aegis-handoff-binding-*')), [])
+                    self.assertEqual(list(output.parent.glob('.aegis-output-binding-*')), [])
                 delivery.site_locks.require_unreserved_checkout(root)
                 self.assertFalse(output.exists())
                 self.assertTrue(other.exists())

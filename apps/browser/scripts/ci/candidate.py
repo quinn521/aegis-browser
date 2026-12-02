@@ -399,7 +399,7 @@ def build(name, evidence, *, mac_upstream=False):
                 if name != 'android':
                     for target in targets[1:3]:
                         binary = out / (target + ('.exe' if name == 'windows' else ''))
-                        run([binary, '--test-launcher-jobs=2', '--test-launcher-print-test-stdio=always'], src, evidence / (target + '.log'), src, minimum)
+                        run([binary, '--test-launcher-jobs=2', '--test-launcher-print-test-stdio=always'], src, evidence / (target + '.log'), out, minimum)
                     result['nativeTests'] = 'passed'
                 else:
                     result['nativeTests'] = 'pending_device_execution'
@@ -412,10 +412,10 @@ def build(name, evidence, *, mac_upstream=False):
                         dmg = importlib.util.module_from_spec(spec)
                         spec.loader.exec_module(dmg)
                         for index, command in enumerate(dmg.sign_plan(app, '-')):
-                            run(command, src, evidence / f'candidate-sign-{index}.log', src, minimum)
+                            run(command, src, evidence / f'candidate-sign-{index}.log', out, minimum)
                     else:
-                        run(['bash', BROWSER / 'scripts/sign-chromium-app.sh', app, out], src, evidence / 'gcsa-sign.log', src, minimum)
-                    run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, artifact], src, evidence / 'package.log', src, minimum)
+                        run(['bash', BROWSER / 'scripts/sign-chromium-app.sh', app, out], src, evidence / 'gcsa-sign.log', out, minimum)
+                    run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, artifact], src, evidence / 'package.log', evidence, minimum)
                 else:
                     built = out / ('mini_installer.exe' if name == 'windows' else 'apks/ChromePublic.apk')
                     shutil.copy2(built, artifact)

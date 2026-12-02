@@ -22,7 +22,7 @@ from html import escape
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 PYPI = "https://pypi.org"
 
@@ -47,6 +47,10 @@ def compatible_crcmod_payload(path: Path, arch: str) -> bool:
     except (OSError, RuntimeError, zipfile.BadZipFile):
         return False
     return True
+
+
+def wheel_url(wheelhouse: Path, wheel: Path) -> str:
+    return "/" + quote(wheel.relative_to(wheelhouse).as_posix())
 
 
 class UpstreamWheelLinks(HTMLParser):
@@ -84,7 +88,7 @@ class UpstreamWheelLinks(HTMLParser):
         if digest.hexdigest() != expected[1].lower():
             return
 
-        local_href = f"/{wheel.relative_to(self.wheelhouse).as_posix()}#{url.fragment}"
+        local_href = f"{wheel_url(self.wheelhouse, wheel)}#{url.fragment}"
         # The cached wheel has the authoritative bytes, but separate metadata
         # and signature files remain at the upstream distribution URL.
         sidecars = {"data-core-metadata", "data-dist-info-metadata", "data-gpg-sig", "data-provenance"}
@@ -163,9 +167,9 @@ class Handler(BaseHTTPRequestHandler):
         self._proxy(path, method="HEAD")
 
     def _local_file(self, path: str) -> Path | None:
-        rel = path.lstrip("/")
+        rel = (unquote(path) if path.endswith(".whl") else path).lstrip("/")
         # Logs, endpoint files and locks share the cache with public wheels.
-        if not rel or rel.endswith("/") or any(part.startswith(".") for part in Path(rel).parts):
+        if not rel or "\0" in rel or rel.endswith("/") or Path(rel).anchor or any(part.startswith(".") for part in Path(rel).parts):
             return None
         # /simple/<pkg>/<file.whl>
         candidate = self.wheelhouse / rel
@@ -222,7 +226,7 @@ class Handler(BaseHTTPRequestHandler):
         # wheel may match the CPU but have a different ABI or pinned version.
         if local and self.wheel_arch is None:
             self._send_bytes(
-                self._local_simple_html(pkg, local),
+                self._local_simple_html(local),
                 "text/html; charset=utf-8",
                 include_body=include_body,
             )
@@ -240,7 +244,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if not upstream:
             self._send_bytes(
-                self._local_simple_html(pkg, local),
+                self._local_simple_html(local),
                 "text/html; charset=utf-8",
                 include_body=include_body,
             )
@@ -250,7 +254,7 @@ class Handler(BaseHTTPRequestHandler):
             links = UpstreamWheelLinks(upstream, self.wheelhouse, local)
             upstream = links.with_cached_links(upstream)
             inject = "".join(
-                f'<a href="/simple/{pkg}/{wheel.name}">{wheel.name}</a><br/>\n'
+                f'<a href="{wheel_url(self.wheelhouse, wheel)}">{escape(wheel.name)}</a><br/>\n'
                 for wheel in local
                 if wheel.name not in links.filenames
             )
@@ -269,9 +273,9 @@ class Handler(BaseHTTPRequestHandler):
             include_body=include_body,
         )
 
-    def _local_simple_html(self, pkg: str, local: list[Path]) -> bytes:
+    def _local_simple_html(self, local: list[Path]) -> bytes:
         links = "\n".join(
-            f'<a href="/simple/{pkg}/{wheel.name}">{wheel.name}</a><br/>'
+            f'<a href="{wheel_url(self.wheelhouse, wheel)}">{escape(wheel.name)}</a><br/>'
             for wheel in local
         )
         return f"<!DOCTYPE html><html><body>\n{links}\n</body></html>\n".encode()

@@ -199,6 +199,51 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                             ci.build('android', evidence)
                         apply.assert_not_called()
 
+    def test_desktop_stages_monitor_the_volume_they_write(self):
+        for name, upstream in (('mac', False), ('mac', True), ('windows', False)):
+            with self.subTest(platform=name, upstream=upstream), tempfile.TemporaryDirectory() as directory:
+                site = Path(directory).resolve()
+                src, evidence = site / 'src', site / 'evidence'
+                out = src / 'out' / ci.PLATFORMS[name][4]
+                out.mkdir(parents=True)
+                (src / 'BUILD.gn').touch()
+                (site / '.gclient').touch()
+                report = evidence / ('mac/latest.json' if upstream else 'upstream/latest.json')
+                ci.write_json(report, {})
+                (out / 'mini_installer.exe').write_bytes(b'fixture')
+                monitored = {}
+
+                def invoke(command, cwd, log, disk_path, minimum, **_):
+                    monitored[log.name] = disk_path
+                    if log.name == 'package.log':
+                        Path(command[-1]).write_bytes(b'fixture')
+
+                def disk_usage(path):
+                    return SimpleNamespace(free=(120 if path in (out, evidence) else 0) * 1024**3)
+
+                def git(_repo, *args):
+                    return 'b' * 40 if args[-1].endswith(':v8') else 'c' * 40
+
+                with (patch.dict(ci.os.environ, {}, clear=True), patch.object(ci, 'product_status', return_value=''),
+                      patch.object(ci, 'read_build_config', return_value={'sourceRoot': str(src)}),
+                      patch.object(ci, 'git', side_effect=git), patch.object(ci, 'apply_if_base'),
+                      patch.object(ci, 'verify_tree', return_value='d' * 40),
+                      patch.object(ci.contract, 'load', return_value=({'features': []}, 'digest')),
+                      patch.object(ci, 'candidate_pin', return_value=({'commit': 'a' * 40}, site)),
+                      patch.object(ci.platform, 'system', return_value=ci.PLATFORMS[name][1]),
+                      patch.object(ci.platform, 'machine', return_value=sorted(ci.PLATFORMS[name][2])[0]),
+                      patch.object(ci.contract, 'validate_version', return_value=('1.0.0.1', 1)),
+                      patch.object(ci, 'mac_product_version', return_value=('1.0.0.1', 1)),
+                      patch.object(ci.shutil, 'disk_usage', side_effect=disk_usage),
+                      patch.object(ci, 'run', side_effect=invoke),
+                      self.assertRaisesRegex(ValueError, '未配置真实运行验收命令')):
+                    ci.build(name, evidence, mac_upstream=upstream)
+                for target in ('aegis_agent_core_unittests', 'aegis_github_update_unittests'):
+                    self.assertEqual(monitored[target + '.log'], out)
+                if name == 'mac':
+                    self.assertEqual(monitored['candidate-sign-0.log' if upstream else 'gcsa-sign.log'], out)
+                    self.assertEqual(monitored['package.log'], evidence)
+
     def test_candidate_workflow_routes_to_supported_host_architectures(self):
         workflow = (ci.ROOT / '.github/workflows/chromium-candidate.yml').read_text()
         routes = dict(re.findall(r"- platform: (\w+)\s+labels: '([^']+)'", workflow))

@@ -18,6 +18,8 @@ import zipfile
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
+from urllib.parse import quote
 
 
 SCRIPT = Path(__file__).with_name("local-pypi-proxy.py")
@@ -357,6 +359,22 @@ class LocalHeadTest(unittest.TestCase):
         self.assertIn(f'https://files.example/{YANKED_WHEEL}#sha256={YANKED_HASH}'.encode(), body)
         self.assertIn(b'data-core-metadata="sha256=123"', body)
         self.assertNotIn(f'href="/simple/demo-package/{YANKED_WHEEL}'.encode(), body)
+
+    def test_index_links_to_the_compatible_copy_with_a_duplicate_filename(self) -> None:
+        QuietHandler.wheel_arch = "x86_64"
+        selected = self.wheelhouse / "crcmod-1.7+local-cp311-cp311-linux_x86_64.whl"
+        stale = self.wheelhouse / "simple/crcmod" / selected.name
+        stale.parent.mkdir()
+        for wheel, machine in ((selected, 62), (stale, 183)):
+            with zipfile.ZipFile(wheel, "w") as archive:
+                header = bytes.fromhex("7f454c46020101").ljust(16, bytes(1))
+                archive.writestr("crcmod/_crcfunext.so", header + bytes((3, 0, machine, 0)))
+        url = "/" + quote(selected.name)
+        for upstream in ("<html><body></body></html>", ""):
+            with self.subTest(upstream=bool(upstream)), patch.object(QuietHandler, "_fetch_simple_html", return_value=upstream):
+                body = self.assert_head_matches_get("/simple/crcmod/")
+                self.assertIn(f'href="{url}"'.encode(), body)
+                self.assertEqual(selected.read_bytes(), self.assert_head_matches_get(url))
 
     def test_scoped_cache_serves_local_wheels_while_offline(self) -> None:
         QuietHandler.wheel_arch = "x86_64"
