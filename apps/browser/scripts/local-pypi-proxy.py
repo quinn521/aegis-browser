@@ -17,6 +17,7 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
+import zipfile
 from contextlib import ExitStack
 from html import escape
 from html.parser import HTMLParser
@@ -25,6 +26,28 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 PYPI = "https://pypi.org"
+
+
+def compatible_crcmod_payload(path: Path, arch: str) -> bool:
+    # crcmod is built from source when a public binary is unavailable. Under
+    # QEMU the interpreter's wheel tag and the native compiler can disagree.
+    if path.name.split("-", 1)[0].lower() != "crcmod":
+        return True
+    machine = {"x86_64": 62, "aarch64": 183}[arch]
+    try:
+        with zipfile.ZipFile(path) as wheel:
+            for entry in wheel.infolist():
+                if not re.search(r"\.so(?:\.|$)", Path(entry.filename).name) or entry.is_dir():
+                    continue
+                with wheel.open(entry) as extension:
+                    header = extension.read(20)
+                if (len(header) != 20 or header[:7] != bytes.fromhex("7f454c46020101")
+                        or int.from_bytes(header[16:18], "little") != 3
+                        or int.from_bytes(header[18:20], "little") != machine):
+                    return False
+    except (OSError, RuntimeError, zipfile.BadZipFile):
+        return False
+    return True
 
 
 class UpstreamWheelLinks(HTMLParser):
@@ -146,10 +169,14 @@ class Handler(BaseHTTPRequestHandler):
         # /simple/<pkg>/<file.whl>
         candidate = self.wheelhouse / rel
         if candidate.is_file():
+            if candidate.suffix == ".whl" and self.wheel_arch and not compatible_crcmod_payload(candidate, self.wheel_arch):
+                return None
             return candidate
         # also allow /<file.whl> at wheelhouse root
         candidate = self.wheelhouse / Path(rel).name
         if candidate.is_file() and candidate.suffix == ".whl":
+            if self.wheel_arch and not compatible_crcmod_payload(candidate, self.wheel_arch):
+                return None
             return candidate
         return None
 
@@ -174,6 +201,8 @@ class Handler(BaseHTTPRequestHandler):
         uniq = []
         for w in out:
             if self.wheel_arch is not None:
+                if not compatible_crcmod_payload(w, self.wheel_arch):
+                    continue
                 platforms = w.stem.rsplit("-", 1)[-1].split(".")
                 if not any(tag == "any" or
                            (tag.startswith(("linux_", "manylinux", "musllinux"))

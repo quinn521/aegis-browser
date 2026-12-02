@@ -79,8 +79,19 @@ def require_unmounted_source(source):
                     raise ValueError('Set CHROMIUM_ROOT to the registered site for a mounted Android source')
 
 
+RESERVATION_PREFIX = '.aegis-delivery-reservation-'
+
+
 def require_unreserved_checkout(site):
     """Call under the site lock before changing the active checkout or its sources."""
+    # A non-recursive bind of the entire site still sees these entries even
+    # when src/out is on a separate mount. Ignore unrelated run directories.
+    with os.scandir(site) as markers:
+        for marker in markers:
+            if marker.name.startswith(RESERVATION_PREFIX):
+                run_id = marker.name[len(RESERVATION_PREFIX):].split('-', 1)[0]
+                raise ValueError(f'Chromium checkout is reserved for Android delivery run {run_id} until retirement')
+    # Retain the owned outputs and interrupted cleanup names of older runners.
     out = site / 'src/out'
     try:
         entries = os.scandir(out)

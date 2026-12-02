@@ -62,6 +62,21 @@ PYTHON
   [[ "$chosen" == "$cached" ]] || fail 'x64 wheel helper did not select the cached vpython runtime'
 )
 
+(
+  export AEGIS_VPYTHON_WHEEL_ARCH=x86_64
+  VPYTHON_STORE_ROOTS=("$fixture_root/empty-vpython-store")
+  is_selected_vpython() { return 0; }
+  run_wheel_python() {
+    printf '%s\n' "$*" >> "$fixture_root/system-python-calls"
+    return 1
+  }
+  if find_vpython_cpython; then fail 'Selected a system wheel Python without pip'; fi
+  ensure_local_wheel 'crcmod==1.7'
+  if grep -Fq ensurepip "$fixture_root/system-python-calls"; then
+    fail 'Wheel bootstrap attempted to install pip into a system Python'
+  fi
+)
+
 project_root="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 browser_fetch_command="$(python3 - "$project_root/package.json" <<'PY'
 import json

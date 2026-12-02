@@ -128,6 +128,13 @@ def verify_manifest_with_jar(jar, aab, build, version_name):
             'Generated App Bundle is debuggable')
 
 
+def site_reservation(site, output, run_id, sha):
+    # Bind cleanup to the producer's output filesystem view. A site alias may
+    # see the reservation while showing a different directory at src/out.
+    parent = output.parent.stat()
+    return site / f'{site_locks.RESERVATION_PREFIX}{run_id}-{sha}-{parent.st_dev}-{parent.st_ino}'
+
+
 def remove_recorded_output(path, run_id, sha):
     # The saved name keeps rotation blocked even after cleanup removes the
     # ownership marker. An interrupted cleanup can resume from the same name.
@@ -167,9 +174,17 @@ def retire_producer_output(plan):
             'Retain Android producer output until the sealed artifact is recorded')
     chromium, output = producer_output(run_id)
     with site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300):
+        prefix = f'{site_locks.RESERVATION_PREFIX}{run_id}-'
+        markers = [path for path in chromium.iterdir() if path.name.startswith(prefix)]
+        if markers:
+            expected = site_reservation(chromium, output, run_id, source['sha'])
+            require(markers == [expected] and expected.is_dir() and not expected.is_symlink(),
+                    'Retire Android output using the registered producer output mount')
         if os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'):
             remove_recorded_output(signer_inputs.spool_directory(run_id), run_id, source['sha'])
         remove_recorded_output(output, run_id, source['sha'])
+        if markers:
+            expected.rmdir()
 
 
 def producer_identity(plan, *, signer=False):
@@ -278,6 +293,7 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd):
     # The operator VM consumes its own spool and has no producer retirement job.
     if not operator_vm:
         (out / '.aegis-build-owner').rename(out / '.aegis-producer')
+        site_reservation(chromium, out, producer['runId'], identity['sha']).mkdir(mode=0o700)
     return handoff
 
 

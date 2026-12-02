@@ -666,6 +666,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 handoff = json.loads(output_file.read_text().removeprefix('handoff='))
                 with self.assertRaisesRegex(ValueError, 'delivery run 41'):
                     delivery.site_locks.require_unreserved_checkout(chromium)
+                reservation = delivery.site_reservation(chromium, original.parent.parent, '41', SHA)
+                self.assertTrue(reservation.is_dir())
                 self.assertEqual(handoff['source'], identity)
                 self.assertEqual(handoff['trees'], trees)
                 self.assertEqual(handoff['sha256'], {'unsigned.aab': archive.sha256(original)})
@@ -973,6 +975,22 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     delivery.retire_producer_output(plan)
                 self.assertTrue(output.exists())
                 marker.write_text(f'41\n{SHA}\n')
+                reservation = delivery.site_reservation(root, output, 41, SHA)
+                reservation.mkdir()
+                # Model a non-recursive site bind: same site and lock, different
+                # src/out view, with neither the producer nor its marker visible.
+                visible = output.parent
+                original_view = visible.rename(root / 'original-out')
+                visible.mkdir()
+                try:
+                    with self.assertRaisesRegex(ValueError, 'delivery run 41'):
+                        delivery.site_locks.require_unreserved_checkout(root)
+                    with self.assertRaisesRegex(ValueError, 'producer output mount'):
+                        delivery.retire_producer_output(plan)
+                    self.assertTrue(reservation.is_dir())
+                finally:
+                    visible.rmdir()
+                    original_view.rename(visible)
                 # Keep the lease if cleanup is interrupted after its atomic rename.
                 (output / 'apks').mkdir()
                 with mock.patch.object(shutil, 'rmtree', side_effect=OSError('interrupted cleanup')):

@@ -57,7 +57,7 @@ find_vpython_cpython() {
       done < <(find "$root" \( -path '*/cpython+*/contents/bin/python3' -o -path '*/cpython-*/contents/bin/python3' \) -print0 2>/dev/null)
     done
     for py in python3.11 python3; do
-      if is_selected_vpython "$py"; then
+      if is_selected_vpython "$py" && run_wheel_python "$py" -m pip --version >/dev/null 2>&1; then
         printf '%s\n' "$py"
         return
       fi
@@ -191,18 +191,20 @@ compatible_wheel_index() {
   run_wheel_python "$1" -B -c '
 from pathlib import Path
 import sys
+from runpy import run_path
 from pip._vendor.packaging.tags import sys_tags
 from pip._vendor.packaging.utils import parse_wheel_filename
 
 tags = set(sys_tags())
+compatible = run_path(sys.argv[2])["compatible_crcmod_payload"]
 for candidate in sorted(Path(sys.argv[1]).glob("*.whl")):
     try:
         name, version, _, wheel_tags = parse_wheel_filename(candidate.name)
     except ValueError:
         continue
-    if tags.intersection(wheel_tags):
+    if tags.intersection(wheel_tags) and compatible(candidate, sys.argv[3]):
         print(f"{name}=={version}\t{candidate}")
-' "$WHEELHOUSE"
+' "${2:-$WHEELHOUSE}" "$SCRIPT_DIR/local-pypi-proxy.py" "$AEGIS_VPYTHON_WHEEL_ARCH"
 }
 
 find_compatible_local_wheel() {
@@ -211,6 +213,28 @@ find_compatible_local_wheel() {
   version="${spec#*==}"
   awk -F '\t' -v pin="$name==$version" '$1 == pin { print $2; exit }' <<< "$index"
 }
+
+build_local_wheel() (
+  local py="$1" spec="$2" staging index wheel
+  staging="$(mktemp -d "$WHEELHOUSE/.build-wheel.XXXXXXXX")" || return 1
+  trap 'rm -rf -- "$staging"' EXIT
+  if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" && -z "${CC:-}" ]] &&
+     command -v "${AEGIS_VPYTHON_WHEEL_ARCH}-linux-gnu-gcc" >/dev/null; then
+    export CC="${AEGIS_VPYTHON_WHEEL_ARCH}-linux-gnu-gcc"
+  fi
+  run_wheel_python "$py" -m pip wheel --no-cache-dir --no-deps "$spec" -w "$staging" || return 1
+  if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" ]]; then
+    index="$(compatible_wheel_index "$py" "$staging")" || return 1
+    wheel="$(find_compatible_local_wheel "$spec" "$index")"
+    if [[ ! -f "$wheel" ]]; then
+      echo "Built wheel for $spec does not match $AEGIS_VPYTHON_WHEEL_ARCH; check the target compiler." >&2
+      return 1
+    fi
+    mv -f -- "$wheel" "$WHEELHOUSE/"
+  else
+    mv -f -- "$staging"/*.whl "$WHEELHOUSE/"
+  fi
+)
 
 ensure_local_wheel() {
   local spec="$1"
@@ -244,13 +268,21 @@ ensure_local_wheel() {
     fi
     echo "Downloading/building wheel $spec -> $WHEELHOUSE"
     if ! run_wheel_python "$py311" -m pip --version >/dev/null 2>&1; then
-      run_wheel_python "$py311" -m ensurepip --upgrade >/dev/null 2>&1 || true
+      local store managed=false
+      for store in "${VPYTHON_STORE_ROOTS[@]}"; do
+        [[ "$py311" == "$store"/* ]] && managed=true
+      done
+      if [[ "$managed" != true ]]; then
+        echo "Skipping wheel bootstrap: $py311 has no pip." >&2
+        return 0
+      fi
+      run_wheel_python "$py311" -m ensurepip --upgrade >/dev/null 2>&1 || return 1
     fi
     # shellcheck disable=SC2046
     run_wheel_python "$py311" -m pip download --only-binary=:all: $(pip_platform_args) \
       "$spec" -d "$WHEELHOUSE" 2>/dev/null \
       || run_wheel_python "$py311" -m pip download --only-binary=:all: "$spec" -d "$WHEELHOUSE" 2>/dev/null \
-      || run_wheel_python "$py311" -m pip wheel --no-deps "$spec" -w "$WHEELHOUSE" \
+      || build_local_wheel "$py311" "$spec" \
       || echo "WARNING: wheel build failed for $spec"
     if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" ]]; then
       index="$(compatible_wheel_index "$py311" 2>/dev/null || true)"

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import zipfile
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -183,6 +184,24 @@ class CacheLifetimeTest(unittest.TestCase):
                     process.terminate()
                 process.join(10)
                 process.close()
+
+
+class WheelPayloadTest(unittest.TestCase):
+    def test_crcmod_checks_extension_bytes_for_the_selected_architecture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            wheel = Path(directory) / "crcmod-1.7-cp311-cp311-linux_x86_64.whl"
+            handler = object.__new__(PROXY.Handler)
+            handler.wheelhouse, handler.wheel_arch = wheel.parent, "x86_64"
+            for machine, accepted in ((183, False), (62, True)):
+                with self.subTest(machine=machine), zipfile.ZipFile(wheel, "w") as archive:
+                    header = bytes.fromhex("7f454c46020101").ljust(16, bytes(1))
+                    archive.writestr("crcmod/_crcfunext.so", header + bytes((3, 0, machine, 0)))
+                self.assertEqual(PROXY.compatible_crcmod_payload(wheel, "x86_64"), accepted)
+                self.assertEqual(handler._local_wheels("crcmod"), [wheel] if accepted else [])
+                self.assertEqual(handler._local_file("/" + wheel.name), wheel if accepted else None)
+            with zipfile.ZipFile(wheel, "w") as archive:
+                archive.writestr("crcmod/_crcfunpy.py", "# pure Python fallback")
+            self.assertTrue(PROXY.compatible_crcmod_payload(wheel, "x86_64"))
 
 
 class LocalHeadTest(unittest.TestCase):
