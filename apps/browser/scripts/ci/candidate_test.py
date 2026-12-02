@@ -5,7 +5,8 @@ import io
 import json
 import re
 import shlex
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 import subprocess
 import sys
 import tempfile
@@ -144,12 +145,38 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             self.assertFalse((mounted.parent / '.aegis-cipd.lock').exists())
 
     def test_mounted_solution_requires_its_registered_root(self):
-        source = Path('/mnt/candidate source')
+        source = PurePosixPath('/mnt/candidate source')
         mountinfo = b'38 29 8:1 /src /mnt/candidate\\040source rw - ext4 /dev/root rw\n'
         with (patch.dict(ci.os.environ, {}, clear=True), patch.object(sys, 'platform', 'linux'),
               patch.object(Path, 'open', return_value=io.BytesIO(mountinfo)),
               self.assertRaisesRegex(ValueError, 'CHROMIUM_ROOT')):
             ci.android_candidate_site(source)
+
+    def test_android_checks_registered_output_before_patching(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, alias, evidence = root / 'site', root / 'alias', root / 'evidence'
+            alias.mkdir()
+            (alias / 'BUILD.gn').touch()
+            lock = site / 'src/out/AegisAndroid/.aegis/build.lock'
+            lock.mkdir(parents=True)
+            (site / '.gclient').touch()
+            ci.write_json(evidence / 'upstream/latest.json', {})
+            # A bind mount can omit the nested mount containing the registered output.
+            with (patch.dict(ci.os.environ, {'CHROMIUM_ROOT': str(site)}, clear=True),
+                  patch.object(ci, 'read_build_config', return_value={'sourceRoot': str(alias)}),
+                  patch.object(ci, 'product_status', return_value=''), patch.object(ci, 'git', return_value='a' * 40),
+                  patch.object(ci.contract, 'load', return_value=({}, 'digest')),
+                  patch.object(ci.platform, 'system', return_value='Linux'),
+                  patch.object(ci.platform, 'machine', return_value='x86_64'),
+                  patch.object(ci, 'candidate_pin', return_value=({}, root)),
+                  patch.object(ci, 'candidate_checkout') as lease,
+                  patch.object(ci.shutil, 'disk_usage', return_value=SimpleNamespace(free=200 * 1024**3)),
+                  patch.object(ci, 'apply_if_base') as apply):
+                with self.assertRaisesRegex(ValueError, '禁止并行编译'):
+                    ci.build('android', evidence)
+                lease.return_value.__enter__.assert_called_once()
+                apply.assert_not_called()
 
     def test_candidate_workflow_routes_to_supported_host_architectures(self):
         workflow = (ci.ROOT / '.github/workflows/chromium-candidate.yml').read_text()

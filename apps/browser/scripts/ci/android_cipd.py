@@ -68,6 +68,17 @@ def directory_snapshot(directory):
     return entries
 
 
+def require_unmounted_source(source):
+    # A mounted solution alone does not identify the site managing its inode.
+    # mountinfo escapes spaces, tabs, newlines and backslashes as octal bytes.
+    if sys.platform.startswith('linux'):
+        with Path('/proc/self/mountinfo').open('rb') as mounts:
+            for line in mounts:
+                mounted = re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), line.split()[4])
+                if mounted == os.fsencode(source):
+                    raise ValueError('Set CHROMIUM_ROOT to the registered site for a mounted Android source')
+
+
 def require_unreserved_checkout(site):
     """Call under the site lock before changing the active checkout or its sources."""
     out = site / 'src/out'

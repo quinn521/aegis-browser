@@ -138,7 +138,14 @@ env PATH="$FAKE_BIN:$PATH" \
   fail "合法路径未发布完整 APK 与 identity"
 [[ ! -e "$SUCCESS_CASE/.aegis-android-package.lock" ]] || fail "合法路径残留了 lock"
 
-# 容器挂载不必叫 src，但仍执行相同的目录与产物安全检查。
+# A real Linux mount needs a matching registered site. /proc is available
+# without creating a mount or requesting privileges on the CI worker.
+if [[ "$(uname -s)" == Linux && -r /proc/self/mountinfo ]]; then
+  expect_failure "未登记的挂载接受了 APK 打包" "Set CHROMIUM_ROOT to the registered site" \
+    env CHROMIUM_ROOT="$TEST_ROOT/absent" CHROMIUM_SRC=/proc bash "$SCRIPT_DIR/package-android.sh"
+fi
+
+# 独立目录不必叫 src，但仍执行相同的目录与产物安全检查。
 MOUNT_SRC="$TEST_ROOT/mounted-checkout"
 mkdir -p "$MOUNT_SRC/out/AegisAndroid/apks" "$TEST_ROOT/mounted-case"
 printf 'mounted-apk\n' > "$MOUNT_SRC/out/AegisAndroid/apks/ChromePublic.apk"

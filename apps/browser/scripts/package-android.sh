@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 SRC="${CHROMIUM_SRC:-$CHROMIUM_ROOT/src}"
-OUT="${OUT_DIR:-$SRC/out/AegisAndroid}"
+requested_src="$SRC"
 VERSION="$(read_pinned_value "$VERSION_FILE" 2>/dev/null || echo "0.0.0")"
 APP_VERSION="${AEGIS_PACKAGE_VERSION:-0.1.0}"
 DIST_ROOT="${DIST_DIR:-$ROOT_DIR/dist}"
@@ -24,12 +24,42 @@ if [[ ! -d "$SRC" || -L "$SRC" ]]; then
 fi
 SRC="$(cd "$SRC" && pwd -P)"
 source_site="${SRC%/*}"
-# A bind mount of a registered checkout can have an unrelated parent.
-if [[ "$SRC" -ef "$CHROMIUM_ROOT/src" || "$SRC" -ef "$CHROMIUM_ROOT/src.next" ]]; then
+# Prefer the registered checkout view, including any nested output mounts.
+registered=""
+if [[ -d "$CHROMIUM_ROOT" ]]; then
+  CHROMIUM_ROOT="$(cd -P -- "$CHROMIUM_ROOT" && pwd -P)"
+  for checkout in "$CHROMIUM_ROOT/src" "$CHROMIUM_ROOT/src.next"; do
+    if [[ "$SRC" -ef "$checkout" ]]; then
+      registered="$checkout"
+      break
+    fi
+  done
+fi
+if [[ -n "$registered" ]]; then
   lock_chromium_cipd_site
-elif [[ "${SRC##*/}" == src || "${SRC##*/}" == src.next ]] &&
+  if [[ -L "$registered" || ! "$SRC" -ef "$registered" ]]; then
+    echo "Registered Android packaging checkout changed: $registered" >&2
+    exit 1
+  fi
+else
+  python3 -ISB -c 'from pathlib import Path
+from runpy import run_path
+import sys
+run_path(sys.argv[1])["require_unmounted_source"](Path(sys.argv[2]))' \
+    "$ROOT_DIR/scripts/ci/android_cipd.py" "$SRC"
+  if [[ "${SRC##*/}" == src || "${SRC##*/}" == src.next ]] &&
      [[ -e "$source_site/.gclient" || -e "$source_site/.aegis-cipd.lock" ]]; then
-  CHROMIUM_ROOT="$source_site" lock_chromium_cipd_site
+    CHROMIUM_ROOT="$source_site" lock_chromium_cipd_site
+  fi
+fi
+# Translate output paths relative to the supplied source into the locked view.
+OUT="${OUT_DIR:-$SRC/out/AegisAndroid}"
+if [[ -n "$registered" ]]; then
+  case "$OUT" in
+    "$requested_src"/out/*) OUT="$registered/out/${OUT#"$requested_src/out/"}" ;;
+    "$SRC"/out/*) OUT="$registered/out/${OUT#"$SRC/out/"}" ;;
+  esac
+  SRC="$registered"
 fi
 if [[ ! -d "$OUT" || -L "$OUT" ]]; then
   echo "Android package OUT_DIR must be an existing real directory: $OUT" >&2

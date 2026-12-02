@@ -281,14 +281,8 @@ def android_candidate_site(source):
     configured = os.environ.get('CHROMIUM_ROOT')
     if configured:
         return Path(configured).resolve(strict=True)
-    # A mounted solution alone does not identify the site managing its inode.
-    # mountinfo escapes spaces, tabs, newlines and backslashes as octal bytes.
-    if sys.platform.startswith('linux'):
-        with Path('/proc/self/mountinfo').open('rb') as mounts:
-            for line in mounts:
-                mounted = re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), line.split()[4])
-                if mounted == os.fsencode(source):
-                    raise ValueError('Set CHROMIUM_ROOT to the registered site for a mounted Android candidate source')
+    site = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+    site['require_unmounted_source'](source)
     return source.parent
 
 
@@ -339,14 +333,15 @@ def build(name, evidence, *, mac_upstream=False):
         report = json.loads((evidence / ('mac/latest.json' if mac_upstream else 'upstream/latest.json')).read_text())
         pin, patches = candidate_pin(name, report)
         minimum = max(30, int(config.get('minFreeGiB', 100)))
-        if shutil.disk_usage(src).free < minimum * 1024**3:
-            raise ValueError('可用空间不足；不会自动清理源码、缓存或旧产物')
-        if (src / 'out' / out_name / '.aegis/build.lock').exists():
-            raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
         lock = site / '.aegis-ci-lock'
         with candidate_checkout(lock, name == 'android', source=src) as site_fd:
             if name == 'android':
                 src = site / 'src'
+            if shutil.disk_usage(src).free < minimum * 1024**3:
+                raise ValueError('可用空间不足；不会自动清理源码、缓存或旧产物')
+            output_lock = src / 'out' / out_name / '.aegis/build.lock'
+            if output_lock.exists() or output_lock.is_symlink():
+                raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
             apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log', site_fd=site_fd)
             source_tree = verify_tree(src, pin['commit'], patches)
             v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')
