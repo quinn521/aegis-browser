@@ -694,12 +694,7 @@ class ProtectedValues {
       return;
     }
 
-    if (AddBracketedQueryHost(raw, std::nullopt))
-      return;
-    const bool decoded_bracketed = AddBracketedQueryHost(decoded, encoded);
-    const bool form_bracketed =
-        form_decoded != decoded && AddBracketedQueryHost(form_decoded, encoded);
-    if (decoded_bracketed || form_bracketed)
+    if (AddBracketedQueryHost(encoded, form_decoded, form_literal))
       return;
     AddBareQueryTarget(encoded, form_decoded, form_literal);
   }
@@ -710,13 +705,21 @@ class ProtectedValues {
     const auto target = trimmed.substr(0, trimmed.find(' '));
     if (target.empty() || !CanDeriveBareEndpoint(target))
       return;
-    const auto offset = form_decoded.find(trimmed);
-    const auto raw_end = PrefixBeforeDecodedOffset(encoded, offset + target.size());
+    const auto unprefixed = WithoutTargetTransport(target);
+    // A numeric suffix is the port of a bare host named tcp or udp.
+    const bool has_transport_prefix =
+        unprefixed.size() != target.size() &&
+        !std::ranges::all_of(unprefixed, base::IsAsciiDigit<char>);
+    const auto decoded_target = has_transport_prefix ? unprefixed : target;
+    const auto offset =
+        form_decoded.find(trimmed) + (decoded_target.data() - target.data());
+    const auto raw_end =
+        PrefixBeforeDecodedOffset(encoded, offset + decoded_target.size());
     const auto raw_target =
         raw_end.substr(PrefixBeforeDecodedOffset(encoded, offset).size());
-    AddQueryTarget(target);
+    AddQueryTarget(decoded_target);
     AddQueryTarget(raw_target);
-    if (WithoutTargetTransport(target).starts_with('[') ||
+    if (decoded_target.starts_with('[') ||
         raw_target.find_first_of("/?#\\") != raw_target.npos)
       return;
     const auto literal_userinfo = raw_target.rfind('@');
@@ -729,13 +732,6 @@ class ProtectedValues {
   }
 
   void AddQueryTarget(std::string_view value) {
-    const auto unprefixed = WithoutTargetTransport(value);
-    // A numeric suffix can be the port of a bare host named tcp or udp.
-    const bool has_transport_prefix =
-        unprefixed.size() != value.size() &&
-        !std::ranges::all_of(unprefixed, base::IsAsciiDigit<char>);
-    if (has_transport_prefix)
-      value = unprefixed;
     if (value.empty() || exhausted_ ||
         value.find_first_of(" /?#\\") != value.npos)
       return;
@@ -833,13 +829,17 @@ class ProtectedValues {
 
     // Escaped separators in genuine userinfo can look like a path after
     // decoding. Consult the literal separator if the decoded span is absent.
-    const auto literal = raw.rfind('@');
-    if (literal != raw.npos) {
-      const auto offset =
-          base::UnescapeBinaryURLComponent(raw.substr(0, literal)).size();
-      return BoundQueryEndpoint(decoded.substr(offset + 1));
+    while (true) {
+      const auto literal = raw.find('@');
+      if (literal == raw.npos)
+        return BoundQueryEndpoint(decoded);
+      const size_t offset =
+          base::UnescapeBinaryURLComponent(raw.substr(0, literal)).size() + 1;
+      raw.remove_prefix(literal + 1);
+      decoded.remove_prefix(offset);
+      if (const auto endpoint = BoundQueryEndpoint(decoded); !endpoint.empty())
+        return endpoint;
     }
-    return BoundQueryEndpoint(decoded);
   }
 
   void AddExplicitQueryHost(std::string_view raw) {
@@ -882,61 +882,44 @@ class ProtectedValues {
     return raw.substr(0, raw_offset);
   }
 
-  bool AddBracketedQueryHost(std::string_view spelling,
-                             std::optional<std::string_view> encoded) {
-    const auto value = base::TrimWhitespaceASCII(spelling, base::TRIM_ALL);
-    auto endpoint = WithoutTargetTransport(value);
+  bool AddBracketedQueryHost(std::string_view encoded,
+                             std::string_view form_decoded,
+                             std::string_view trimmed) {
+    auto endpoint = WithoutTargetTransport(trimmed);
     if (!endpoint.starts_with('[')) {
-      const auto space =
-          std::min(endpoint.find(' '), endpoint.find("%20"));
-      const auto userinfo = endpoint.rfind("@[", space);
+      const auto userinfo = endpoint.rfind("@[", QueryEndpointEnd(endpoint));
       if (userinfo == endpoint.npos ||
-          (endpoint.size() == value.size() &&
+          (endpoint.size() == trimmed.size() &&
            HasUriScheme(endpoint.substr(0, userinfo)))) {
         return false;
       }
       endpoint.remove_prefix(userinfo + 1);
     }
-    const size_t prefix_length = endpoint.data() - spelling.data();
-    const auto prefix = encoded
-                            ? PrefixBeforeDecodedOffset(*encoded, prefix_length)
-                            : spelling.substr(0, prefix_length);
+    const auto end = BracketedQueryEndpointEnd(endpoint);
+    if (!end)
+      return false;
+    const size_t prefix_length =
+        form_decoded.find(trimmed) + (endpoint.data() - trimmed.data());
+    const auto prefix = PrefixBeforeDecodedOffset(encoded, prefix_length);
     if (prefix.find_first_of("/?#\\") != prefix.npos)
       return false;
-    const auto decoded_prefix = spelling.substr(0, prefix_length);
+    const auto decoded_prefix = form_decoded.substr(0, prefix_length);
     if (!prefix.ends_with('@') &&
         decoded_prefix.find_first_of("/?#\\") != decoded_prefix.npos) {
       return false;
     }
-    const auto close = endpoint.find(']');
-    if (close == endpoint.npos)
-      return false;
-    const auto suffix = endpoint.substr(close + 1);
-    const auto space = std::min(suffix.find(' '), suffix.find("%20"));
-    if (!ValidOptionalPort(suffix.substr(0, space)))
-      return false;
-    const auto host = endpoint.substr(0, close + 1);
-    if (encoded) {
-      if (!BracketedQueryEndpointEnd(host))
-        return false;
-      AddAuthorityHost(host);
-      return true;
+    const auto authority = endpoint.substr(0, *end);
+    AddAuthorityHost(authority);
+    const auto raw_end =
+        PrefixBeforeDecodedOffset(encoded, prefix_length + authority.size());
+    const auto raw_host = raw_end.substr(prefix.size());
+    if (raw_host != authority && BracketedQueryEndpointEnd(raw_host))
+      AddAuthorityHost(raw_host);
+    const auto percent_host = base::UnescapeBinaryURLComponent(raw_host);
+    if (percent_host != raw_host && percent_host != authority &&
+        BracketedQueryEndpointEnd(percent_host)) {
+      AddAuthorityHost(percent_host);
     }
-    const auto decoded_host = base::UnescapeBinaryURLComponent(host);
-    const auto form_host = base::UnescapeBinaryURLComponent(
-        host, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
-    const bool valid_host = BracketedQueryEndpointEnd(host).has_value();
-    const bool valid_decoded =
-        BracketedQueryEndpointEnd(decoded_host).has_value();
-    const bool valid_form = BracketedQueryEndpointEnd(form_host).has_value();
-    if (!valid_host && !valid_decoded && !valid_form)
-      return false;
-    if (valid_host)
-      AddAuthorityHost(host);
-    if (valid_decoded && decoded_host != host)
-      AddAuthorityHost(decoded_host);
-    if (valid_form && form_host != decoded_host)
-      AddAuthorityHost(form_host);
     return true;
   }
 

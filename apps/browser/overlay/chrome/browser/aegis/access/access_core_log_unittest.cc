@@ -514,6 +514,8 @@ TEST(AccessCoreLogTest, DerivesHostsFromBoundedQueryAuthorities) {
        "bracket-label.example", "team"},
       {"https://team@%2Faccount@multiple-delimiter.example/path",
        "multiple-delimiter.example", "account"},
+      {"https://team@%2Faccount@literal-with-note.example+contact@note.example",
+       "literal-with-note.example", "note.example"},
       {"%2F%2Fteam%40%2Faccount@network-recovery.example",
        "network-recovery.example", "account"},
       {"%2F%2Fnetwork-origin.example%2Fcontact@network-suffix.example",
@@ -524,9 +526,15 @@ TEST(AccessCoreLogTest, DerivesHostsFromBoundedQueryAuthorities) {
        "url-with-note.example", "note.example"},
       {"user@bare-with-note.example:443+contact@note.example",
        "bare-with-note.example", "note.example"},
+      {"bare-bracket-note.example+contact@[note.example]",
+       "bare-bracket-note.example", "note.example"},
       {"https://[unicode-trim.example]:443%C2%A0", "unicode-trim.example", "["},
+      {"%C2%A0[%20bare-unicode-trim.example%20]:443%C2%A0",
+       "bare-unicode-trim.example", "["},
       {"[memo@opaque-bracket.example:443]", "", "opaque-bracket.example"},
       {"https:8443", "https", "0.0.32.251"},
+      {"tcp:8%34", "tcp", "0.0.0.84"},
+      {"udp:8%34", "udp", "0.0.0.84"},
   };
   for (const auto& test : cases) {
     SCOPED_TRACE(test.value);
