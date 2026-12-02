@@ -68,15 +68,51 @@ def directory_snapshot(directory):
     return entries
 
 
+def mount_path(value):
+    # mountinfo escapes spaces, tabs, newlines and backslashes as octal bytes.
+    return Path(os.fsdecode(re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), value)))
+
+
+def linux_mounts():
+    with Path('/proc/self/mountinfo').open('rb') as stream:
+        for line in stream:
+            fields = line.split()
+            yield fields[2], mount_path(fields[3]), mount_path(fields[4])
+
+
 def require_unmounted_source(source):
     # A mounted solution alone does not identify the site managing its inode.
-    # mountinfo escapes spaces, tabs, newlines and backslashes as octal bytes.
-    if sys.platform.startswith('linux'):
-        with Path('/proc/self/mountinfo').open('rb') as mounts:
-            for line in mounts:
-                mounted = re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), line.split()[4])
-                if mounted == os.fsencode(source):
-                    raise ValueError('Set CHROMIUM_ROOT to the registered site for a mounted Android source')
+    if sys.platform.startswith('linux') and any(target == source for _, _, target in linux_mounts()):
+        raise ValueError('Set CHROMIUM_ROOT to the registered site for a mounted Android source')
+
+
+def require_external_snapshot(parent, site, source):
+    message = 'Use a private job directory outside the Chromium installation for tool snapshots'
+    if parent.is_relative_to(site) or parent.is_relative_to(source):
+        raise ValueError(message)
+    if not sys.platform.startswith('linux'):
+        return
+    info = parent.stat()
+    device = f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}'.encode()
+    mounts = [(root, target) for dev, root, target in linux_mounts() if dev == device]
+    # Map the job directory through other mounts of the same filesystem. Its
+    # inode must actually be visible inside the installation: an overmount
+    # can hide a path suggested by the mount table.
+    for root, target in mounts:
+        if not parent.is_relative_to(target):
+            continue
+        physical = root / parent.relative_to(target)
+        for other_root, other_target in mounts:
+            if not physical.is_relative_to(other_root):
+                continue
+            alias = other_target / physical.relative_to(other_root)
+            if alias.is_relative_to(site) or alias.is_relative_to(source):
+                try:
+                    visible = alias.stat()
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                if os.path.samestat(info, visible):
+                    raise ValueError(message)
 
 
 RESERVATION_PREFIX = '.aegis-delivery-reservation-'
@@ -399,9 +435,8 @@ def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, 
         raise ValueError('Android package verification requires Git and a CIPD client')
     site = site_root.resolve(strict=True) if site_root is not None else source.parent
     parent = private_job_directory(snapshot_parent)
-    if parent.is_relative_to(site) or parent.is_relative_to(source):
-        raise ValueError('Use a private job directory outside the Chromium installation for tool snapshots')
     with read_site(site) as site_lock:
+        require_external_snapshot(parent, site, source)
         identity = registered_source_identity(source, site)
         # Rename only the verified tree into place. TemporaryDirectory removes
         # partial output on errors, including interruption during a package copy.
@@ -414,6 +449,7 @@ def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, 
                 raise ValueError('Registered CIPD source changed during verification')
             root = Path(job).with_suffix('.verified')
             check_site_lock(site, site_lock)
+            require_external_snapshot(parent, site, source)
             staging.rename(root)
             return {**receipt, 'toolRoot': str(root)}
 

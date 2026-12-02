@@ -1,4 +1,5 @@
 """Android delivery matrix: plan, Play, archive, records, evidence, and publication."""
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
@@ -1017,6 +1018,116 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 self.assertEqual(list(share.glob('.aegis-handoff-binding-*')), [])
                 self.assertTrue((original / out.name / 'apks/ChromePublic.aab').is_file())
 
+    def test_compile_refuses_a_replaced_site_lock_on_both_handoff_routes(self):
+        for route in ('local', 'operator-vm'):
+            for phase in ('compile', 'trees', 'job-output'):
+                with self.subTest(route=route, phase=phase), tempfile.TemporaryDirectory() as temp:
+                    site = Path(temp).resolve()
+                    out = site / 'src/out/AegisAndroidDelivery-41-1'
+                    (out / 'apks').mkdir(parents=True)
+                    (out / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
+                    with zipfile.ZipFile(out / 'apks/ChromePublic.aab', 'x') as bundle:
+                        bundle.writestr('BundleConfig.pb', b'fixture')
+                    share = site / 'shared'
+                    share.mkdir()
+                    env = {'AEGIS_ANDROID_HANDOFF_ROOT': str(share)} if route == 'operator-vm' else {}
+                    identity = {'sha': SHA, 'version': VERSION, 'build': BUILD}
+                    producer = {'source': identity, 'runId': '41'}
+                    plan = {**simple('Package', 'Alpha'), 'signing_route': route}
+
+                    def change(when):
+                        if phase == when:
+                            (site / '.aegis-cipd.lock').rename(site / 'previous-lock')
+                            (site / '.aegis-cipd.lock').touch()
+
+                    def trees(_):
+                        change('trees')
+                        return {'chromium': SHA, 'v8': TREE}
+
+                    @contextmanager
+                    def output_stream(_):
+                        yield io.StringIO()
+                        change('job-output')
+
+                    output = mock.Mock(open=output_stream)
+                    with (mock.patch.dict(os.environ, env, clear=True),
+                          delivery.site_locks.chromium_site_lock(site, exclusive=True) as lock_fd,
+                          mock.patch.object(delivery.subprocess, 'run', side_effect=lambda *a, **kw: change('compile')),
+                          mock.patch.object(delivery, 'source_identity', return_value=identity),
+                          mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['test-share', '/']),
+                          mock.patch.object(delivery, 'chromium_trees', side_effect=trees) as read_trees,
+                          self.assertRaisesRegex(ValueError, 'site lock changed')):
+                        delivery.compile_locked_bundle(plan, producer, site, out, lock_fd, outputs=output)
+                    if phase == 'compile':
+                        read_trees.assert_not_called()
+                    self.assertIsNone(delivery.published_reservation(site, 41))
+
+    def test_retirement_keeps_the_reservation_when_a_volume_changes_during_cleanup(self):
+        for replaced in ('output', 'share'):
+            with self.subTest(replaced=replaced), tempfile.TemporaryDirectory() as temp:
+                site = Path(temp).resolve()
+                out = site / 'src/out/AegisAndroidDelivery-41-1'
+                out.mkdir(parents=True)
+                (out / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
+                share = site / 'shared'
+                slot = share / '41-1'
+                slot.mkdir(parents=True)
+                (slot / '.aegis-producer').write_text(f'41\n{SHA}\n')
+                (slot / 'unsigned.aab').write_bytes(b'fixture')
+                plan = simple('Package', 'Alpha')
+                record = {**plan, 'origin': {'runId': 41, 'attempt': 1, 'sourceSha': SHA, 'sourceTree': TREE}}
+                env = {'CHROMIUM_ROOT': str(site), 'GITHUB_RUN_ID': '41', 'GITHUB_SHA': SHA,
+                       'AEGIS_ANDROID_HANDOFF_ROOT': str(share)}
+                original = delivery.remove_recorded_output
+                volume = out.parent if replaced == 'output' else share
+                retained = site / 'original-volume'
+
+                def switch(path, *args, **kwargs):
+                    if path.parent == volume:
+                        volume.rename(retained)
+                        volume.mkdir()
+                    return original(path, *args, **kwargs)
+
+                with (mock.patch.dict(os.environ, env, clear=True),
+                      mock.patch.object(delivery, 'source_identity', return_value={'sha': SHA, 'tree': TREE}),
+                      mock.patch.object(delivery.release, '_store', return_value=mock.Mock(read=lambda *args: record)),
+                      mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['test-share', '/'])):
+                    _, spool_identity = delivery.producer_spool(41)
+                    with (delivery.signer_inputs.open_directory(out.parent) as output_fd,
+                          delivery.signer_inputs.open_directory(share) as handoff_fd):
+                        reservation = delivery.publish_reservation(site, out, 41, SHA, slot, spool_identity,
+                                                                   output_fd=output_fd, handoff_fd=handoff_fd)
+                    with (mock.patch.object(delivery, 'remove_recorded_output', side_effect=switch),
+                          self.assertRaises((OSError, ValueError))):
+                        delivery.retire_producer_output(plan)
+                    self.assertTrue(reservation.is_dir())
+                    self.assertEqual(list(volume.iterdir()), [])
+                    volume.rmdir()
+                    retained.rename(volume)
+                    delivery.retire_producer_output(plan)
+                    self.assertFalse(reservation.exists() or slot.exists() or out.exists())
+
+    def test_legacy_retirement_preserves_a_spool_after_the_output_was_removed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            site = Path(temp).resolve()
+            (site / 'src/out').mkdir(parents=True)
+            share = site / 'share'
+            slot = share / '41-1'
+            slot.mkdir(parents=True)
+            (slot / '.aegis-producer').write_text(f'41\n{SHA}\n')
+            (slot / 'unsigned.aab').write_bytes(b'legacy fixture')
+            plan = simple('Package', 'Alpha')
+            record = {**plan, 'origin': {'runId': 41, 'attempt': 1, 'sourceSha': SHA, 'sourceTree': TREE}}
+            env = {'CHROMIUM_ROOT': str(site), 'GITHUB_RUN_ID': '41', 'GITHUB_SHA': SHA,
+                   'AEGIS_ANDROID_HANDOFF_ROOT': str(share)}
+            with (mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.object(delivery, 'source_identity', return_value={'sha': SHA, 'tree': TREE}),
+                  mock.patch.object(delivery.release, '_store', return_value=mock.Mock(read=lambda *args: record)),
+                  mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['test-share', '/']),
+                  self.assertRaisesRegex(ValueError, 'Reconcile the original signing handoff')):
+                delivery.retire_producer_output(plan)
+            self.assertEqual((slot / 'unsigned.aab').read_bytes(), b'legacy fixture')
+
     @unittest.skipUnless(os.name == 'posix', 'POSIX process termination and site lock')
     def test_interrupted_compile_can_release_only_an_unadmitted_handoff(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1165,7 +1276,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': str(spool)}),
                       mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['sign-share', '/']) as mount):
                     slot, mount_identity = delivery.producer_spool(41)
-                    delivery.release_reservation(reservation, output, None)
+                    with delivery.signer_inputs.open_directory(output.parent) as output_fd:
+                        delivery.release_reservation(reservation, output, None, output_fd=output_fd)
                     with (delivery.signer_inputs.open_directory(spool) as root_fd,
                           delivery.signer_inputs.open_directory(output.parent) as output_fd):
                         reservation = delivery.publish_reservation(root, output, 41, SHA, slot, mount_identity,
@@ -1195,7 +1307,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     self.assertFalse(os.path.samefile(spool, original_share))
                     self.assertFalse(os.path.samefile(output.parent, previous_out))
                     # Resume on the original share after cleanup of its slot has completed.
-                    delivery.remove_recorded_output(slot, 41, SHA)
+                    with delivery.signer_inputs.open_directory(slot.parent) as handoff_fd:
+                        delivery.remove_recorded_output(slot, 41, SHA, parent_fd=handoff_fd)
                     with mock.patch.object(shutil, 'rmtree', side_effect=OSError('interrupted cleanup')):
                         (output / 'apks').mkdir()
                         with self.assertRaisesRegex(OSError, 'interrupted cleanup'):
@@ -1208,7 +1321,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     mount.return_value = ['another-share', '/']
                     slot.mkdir()
                     (slot / '.aegis-producer').write_text(f'41\n{SHA}\n')
-                    delivery.retire_producer_output(plan)
+                    with self.assertRaisesRegex(ValueError, 'Reconcile the original signing handoff'):
+                        delivery.retire_producer_output(plan)
                     self.assertTrue((slot / '.aegis-producer').is_file())
                     self.assertEqual(list(spool.glob('.aegis-handoff-binding-*')), [])
                     self.assertEqual(list(output.parent.glob('.aegis-output-binding-*')), [])

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Seal an Android package and run one explicit Play or GitHub Draft stage."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import importlib.util
 import json
@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
@@ -159,7 +160,7 @@ def require_output_mount(output, output_fd):
             'Use the registered producer output mount')
 
 
-def publish_reservation(site, output, run_id, sha, spool, spool_identity, *, output_fd, handoff_fd=None):
+def publish_reservation(site, output, run_id, sha, spool, spool_identity, *, output_fd, handoff_fd=None, lock_fd=None):
     require(published_reservation(site, run_id) is None, f'Android delivery run {run_id} already has a reservation')
     require_output_mount(output, output_fd)
     nonce = secrets.token_hex(16)
@@ -178,6 +179,7 @@ def publish_reservation(site, output, run_id, sha, spool, spool_identity, *, out
             os.mkdir(marker.name, 0o700, dir_fd=directory_fd)
             created.append((marker.name, directory_fd))
         require_volume_bindings(reservation, output, spool)
+        site_locks.check_site_lock(site, lock_fd)
         reservation.mkdir(mode=0o700)
     finally:
         if not os.path.lexists(reservation):
@@ -202,38 +204,93 @@ def current_reservation(site, output, run_id, sha, spool, spool_identity):
     return reservation
 
 
-def release_reservation(reservation, output, spool):
-    # The handoff no longer needs its volumes once the canonical reservation is
-    # released. A stop here can leave only empty per-run volume markers.
+def release_reservation(reservation, output, spool, *, output_fd, handoff_fd=None):
+    bindings = list(zip(volume_bindings(reservation, output, spool), (output_fd, handoff_fd)))
+    for marker, fd in bindings:
+        require(fd is not None and os.path.samestat(os.fstat(fd), marker.parent.lstat())
+                and stat.S_ISDIR(os.stat(marker.name, dir_fd=fd, follow_symlinks=False).st_mode),
+                'Use the registered producer output mount and signing handoff mount')
+    # All owned output has been retired, or a failed compile was proven to have
+    # no signer. Removing the reservation first leaves only empty binding markers
+    # if the process is interrupted. Remove those through the original volumes.
     reservation.rmdir()
-    for marker in volume_bindings(reservation, output, spool):
-        marker.rmdir()
+    for marker, fd in bindings:
+        os.rmdir(marker.name, dir_fd=fd)
 
 
-def remove_recorded_output(path, run_id, sha, marker_name='.aegis-producer'):
-    # The saved name keeps rotation blocked even after cleanup removes the
-    # ownership marker. An interrupted cleanup can resume from the same name.
-    retiring = path.with_name(f'.{path.name}.retiring-{sha}')
-    if path.exists() or path.is_symlink():
-        require_producer_output(path, run_id, sha, marker_name)
-        require(not os.path.lexists(retiring), 'Android producer retirement destination already exists')
-        path.rename(retiring)
-    if not os.path.lexists(retiring):
+def entry_at(directory_fd, name):
+    try:
+        return os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def check_owner_at(fd, marker, run_id, sha):
+    expected = f'{run_id}\n{sha}\n'.encode('ascii')
+    ownership = entry_at(fd, marker)
+    require(ownership and stat.S_ISREG(ownership.st_mode), 'Cannot prove ownership of Android producer output')
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(marker, flags, dir_fd=fd), 'rb') as stream:
+        require(os.path.samestat(ownership, os.fstat(stream.fileno())) and stream.read(len(expected) + 1) == expected,
+                'Cannot prove ownership of Android producer output')
+
+
+def remove_recorded_output(path, run_id, sha, marker_name='.aegis-producer', *, parent_fd):
+    if parent_fd is None:
+        return  # This legacy output parent was already absent.
+    name = path.name
+    retiring = f'.{name}.retiring-{sha}'
+    if entry_at(parent_fd, name) is not None:
+        with signer_inputs.open_directory(name, dir_fd=parent_fd) as original:
+            check_owner_at(original, marker_name, run_id, sha)
+            require(entry_at(parent_fd, retiring) is None, 'Android producer retirement destination already exists')
+            os.rename(name, retiring, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            require(os.path.samestat(os.fstat(original), os.stat(retiring, dir_fd=parent_fd, follow_symlinks=False)),
+                    'Android producer output changed during retirement')
+    if entry_at(parent_fd, retiring) is None:
         return
-    require(retiring.is_dir() and retiring.resolve() == retiring, 'Invalid Android producer retirement directory')
-    marker = retiring / marker_name
-    if os.path.lexists(marker):
-        require_producer_output(retiring, run_id, sha, marker_name)
-        for child in retiring.iterdir():
-            if child == marker:
-                continue
-            if child.is_dir() and not child.is_symlink():
-                shutil.rmtree(child)
+    with signer_inputs.open_directory(retiring, dir_fd=parent_fd) as fd:
+        if entry_at(fd, marker_name) is not None:
+            check_owner_at(fd, marker_name, run_id, sha)
+            with os.scandir(fd) as children:
+                for child in list(children):
+                    if child.name == marker_name:
+                        continue
+                    if child.is_dir(follow_symlinks=False):
+                        shutil.rmtree(child.name, dir_fd=fd)
+                    else:
+                        os.unlink(child.name, dir_fd=fd)
+            require(os.listdir(fd) == [marker_name], 'Android producer retirement directory still contains files')
+            os.unlink(marker_name, dir_fd=fd)
+        # Without a marker only the already-empty retirement directory may be removed.
+        require(os.path.samestat(os.fstat(fd), os.stat(retiring, dir_fd=parent_fd, follow_symlinks=False)),
+                'Android producer retirement directory changed')
+        os.rmdir(retiring, dir_fd=parent_fd)
+
+
+@contextmanager
+def retirement_mounts(site, output, run_id, lock_fd):
+    with ExitStack() as directories:
+        spool, identity = producer_spool(run_id)
+        handoff_fd = directories.enter_context(signer_inputs.open_directory(spool.parent)) if spool is not None else None
+        try:
+            output_fd = directories.enter_context(signer_inputs.open_directory(output.parent))
+        except FileNotFoundError:
+            output_fd = None
+
+        def check_mounts():
+            site_locks.check_site_lock(site, lock_fd)
+            if output_fd is None:
+                require(not os.path.lexists(output.parent), 'Android producer output mount changed during retirement')
             else:
-                child.unlink()
-        marker.unlink()
-    # Without the marker only an already empty retirement directory may be removed.
-    retiring.rmdir()
+                require_output_mount(output, output_fd)
+            if spool is not None:
+                require(producer_spool(run_id) == (spool, identity)
+                        and os.path.samestat(os.fstat(handoff_fd), spool.parent.lstat()),
+                        'Android signing handoff mount changed during retirement')
+
+        check_mounts()
+        yield spool, identity, output_fd, handoff_fd, check_mounts
 
 
 def retire_producer_output(plan):
@@ -248,22 +305,28 @@ def retire_producer_output(plan):
             and origin.get('sourceTree') == source['tree'],
             'Retain Android producer output until the sealed artifact is recorded')
     chromium, output = producer_output(run_id)
-    with site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300):
-        spool, spool_identity = producer_spool(run_id)
-        reservation = current_reservation(chromium, output, run_id, source['sha'], spool, spool_identity)
+    with (site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300) as lock_fd,
+          retirement_mounts(chromium, output, run_id, lock_fd) as (spool, identity, output_fd, handoff_fd, check_mounts)):
+        reservation = current_reservation(chromium, output, run_id, source['sha'], spool, identity)
         if reservation is None:
-            # Legacy retirement removes the spool first. A retry after the output
-            # rename can finish that rename's cleanup without revisiting any spool.
-            if not os.path.lexists(output):
-                remove_recorded_output(output, run_id, source['sha'])
-                return
-            require_producer_output(output, run_id, source['sha'])
+            if output_fd is not None and entry_at(output_fd, output.name) is not None:
+                with signer_inputs.open_directory(output.name, dir_fd=output_fd) as fd:
+                    check_owner_at(fd, '.aegis-producer', run_id, source['sha'])
+            elif spool is not None:
+                # Old producers did not record the share identity. A surviving slot
+                # after output-first cleanup cannot be distinguished from a slot on
+                # a different share. Preserve it and report the incomplete retirement.
+                retiring = f".{spool.name}.retiring-{source['sha']}"
+                require(entry_at(handoff_fd, spool.name) is None and entry_at(handoff_fd, retiring) is None,
+                        'Reconcile the original signing handoff before finishing legacy Android retirement')
+        check_mounts()
         if spool is not None:
-            remove_recorded_output(spool, run_id, source['sha'])
+            remove_recorded_output(spool, run_id, source['sha'], parent_fd=handoff_fd)
         marker = '.aegis-build-owner' if reservation is not None else '.aegis-producer'
-        remove_recorded_output(output, run_id, source['sha'], marker)
+        remove_recorded_output(output, run_id, source['sha'], marker, parent_fd=output_fd)
+        check_mounts()
         if reservation is not None:
-            release_reservation(reservation, output, spool)
+            release_reservation(reservation, output, spool, output_fd=output_fd, handoff_fd=handoff_fd)
 
 
 def signing_job_never_started(job):
@@ -296,12 +359,15 @@ def recover_failed_compile(run_id):
                     if job.get('name') in {prefix + 'package', prefix + 'vm-handoff', prefix + 'record'}),
             'Recovery requires a failed compile with no signing handoff admitted')
     chromium, output = producer_output(run_id)
-    with site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300):
-        spool, spool_identity = producer_spool(run_id)
-        reservation = current_reservation(chromium, output, run_id, sha, spool, spool_identity)
+    with (site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300) as lock_fd,
+          retirement_mounts(chromium, output, run_id, lock_fd) as (spool, identity, output_fd, handoff_fd, check_mounts)):
+        reservation = current_reservation(chromium, output, run_id, sha, spool, identity)
         if reservation is not None:
-            require_producer_output(output, run_id, sha, '.aegis-build-owner')
-            release_reservation(reservation, output, spool)
+            require(output_fd is not None, 'Use the registered producer output mount')
+            with signer_inputs.open_directory(output.name, dir_fd=output_fd) as fd:
+                check_owner_at(fd, '.aegis-build-owner', run_id, sha)
+            check_mounts()
+            release_reservation(reservation, output, spool, output_fd=output_fd, handoff_fd=handoff_fd)
 
 
 def producer_identity(plan, *, signer=False):
@@ -432,7 +498,9 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
                 marker.write(f"{producer['runId']}\n{identity['sha']}\n")
                 os.fchmod(marker.fileno(), 0o640)
             require_current_spool()
+        site_locks.check_site_lock(chromium, lock_fd)
         handoff = {**producer, 'trees': chromium_trees(chromium), 'sha256': digests}
+        site_locks.check_site_lock(chromium, lock_fd)
         require_output_mount(out, output_fd)
         if outputs is not None:
             with outputs.open('a') as stream:
@@ -441,9 +509,10 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
         # directory operation. Earlier interruptions leave inspectable build output.
         if spool is not None:
             require_current_spool()
+        site_locks.check_site_lock(chromium, lock_fd)
         if not operator_vm:
             publish_reservation(chromium, out, producer['runId'], identity['sha'], spool, spool_identity,
-                                output_fd=output_fd, handoff_fd=root_fd)
+                                output_fd=output_fd, handoff_fd=root_fd, lock_fd=lock_fd)
         return handoff
 
 

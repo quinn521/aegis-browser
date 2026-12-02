@@ -194,6 +194,21 @@ class AndroidCipdTests(unittest.TestCase):
         shared.chmod(0o1777)
         self.assertTrue(Path(self.verify()['toolRoot']).is_dir())
 
+    @unittest.skipUnless(os.name == 'posix', 'Linux mount views')
+    def test_snapshot_through_an_alias_of_a_nested_checkout_directory_is_refused(self):
+        # Model a bind of a checkout subdirectory. The registered path exposes
+        # the same directory inode and the job path has no lexical site ancestor.
+        nested = self.source / 'private job'
+        nested.symlink_to(self.job, target_is_directory=True)
+        device = self.job.stat().st_dev
+        dev = f'{os.major(device)}:{os.minor(device)}'.encode()
+        mounts = [(dev, Path('/'), Path('/')), (dev, nested, self.job)]
+        with (patch.object(sys, 'platform', 'linux'), patch.object(cipd, 'require_unmounted_source'),
+              patch.object(cipd, 'linux_mounts', return_value=mounts),
+              self.assertRaisesRegex(ValueError, 'outside the Chromium installation')):
+            self.verify(site_root=self.site)
+        self.assertEqual(list(self.job.iterdir()), [])
+
     def test_registered_site_cannot_lend_registrations_to_a_separate_checkout(self):
         original = self.source
         with tempfile.TemporaryDirectory() as temp:
