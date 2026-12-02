@@ -12,7 +12,13 @@ if [[ "${1:-}" == "--sync-only" ]]; then
   SYNC_ONLY=1
 fi
 
-ensure_depot_tools_on_path
+host_os="$(uname -s)"
+if [[ "$host_os" == Linux ]]; then
+  # Keep launchers already selected through PATH ahead of the fallback tools.
+  ensure_depot_tools_on_path --append
+else
+  ensure_depot_tools_on_path
+fi
 configure_git_for_chromium_fetch
 export DEPOT_TOOLS_UPDATE="${DEPOT_TOOLS_UPDATE:-0}"
 
@@ -27,7 +33,7 @@ echo "Pinned Chromium $VERSION @ $COMMIT"
 echo "Checkout root: $CHROMIUM_ROOT"
 echo "src remote: $CHROMIUM_SRC_URL"
 mkdir -p "$CHROMIUM_ROOT"
-if [[ "$(uname -s)" == Linux ]]; then
+if [[ "$host_os" == Linux ]]; then
   # Hold the gclient site for the entire sync, including bootstrap and retries.
   lock_chromium_cipd_site
 fi
@@ -179,7 +185,7 @@ run_fetch() {
   # CIPD is independent of vpython and can select the wheel architecture first.
   local host_arch tool_arch="" expected_arch gperf_package
   host_arch="$(uname -m)"
-  if [[ "$(uname -s)" == Linux && ( "$host_arch" == aarch64 || "$host_arch" == x86_64 ) ]]; then
+  if [[ "$host_os" == Linux && ( "$host_arch" == aarch64 || "$host_arch" == x86_64 ) ]]; then
     gperf_package="$(run_gclient_with_retries 'CIPD platform probe' capture_probe_output \
       cipd expand-package-name 'infra/3pp/tools/gperf/${platform}')"
     case "$host_arch:$gperf_package" in

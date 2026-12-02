@@ -483,10 +483,10 @@ main() {
   export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1}"
 
   prepare_wheels
-  if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" && "${AEGIS_USE_PUBLIC_PYPI:-0}" != 1 ]]; then
-    ensure_proxy || return 1
-  elif [[ "${AEGIS_USE_PUBLIC_PYPI:-0}" != 1 ]]; then
-    ensure_proxy || true
+  if [[ "${AEGIS_USE_PUBLIC_PYPI:-0}" != 1 ]] && ! ensure_proxy; then
+    if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" || "${AEGIS_RESTART_PYPI_PROXY:-0}" == 1 ]]; then
+      return 1
+    fi
   fi
 
   echo "VPYTHON_AR_URL=$VPYTHON_AR_URL"

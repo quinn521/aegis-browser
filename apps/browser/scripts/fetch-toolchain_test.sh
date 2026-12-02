@@ -127,6 +127,18 @@ fi
 
 (
   unset AEGIS_VPYTHON_WHEEL_ARCH
+  export AEGIS_USE_PUBLIC_PYPI=0 AEGIS_RESTART_PYPI_PROXY=1
+  prepare_wheels() { return 0; }
+  ensure_proxy() { return 42; }
+  if main >/dev/null 2>&1; then
+    fail 'An explicit proxy restart returned success after the proxy refused it'
+  fi
+  AEGIS_RESTART_PYPI_PROXY=0 main >/dev/null 2>&1 ||
+    fail 'The optional native proxy startup no longer permits fallback'
+)
+
+(
+  unset AEGIS_VPYTHON_WHEEL_ARCH
   proxy_started="$fixture_root/proxy-started"
   PYPI_PROXY_LOG="$fixture_root/native-proxy.log"
   curl() { [[ -f "$proxy_started" ]]; }

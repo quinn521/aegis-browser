@@ -340,7 +340,11 @@ verify_release_manifest_inputs() {
 
 ensure_depot_tools_on_path() {
   if [[ -d "$DEPOT_TOOLS_DIR" ]]; then
-    export PATH="$DEPOT_TOOLS_DIR:$PATH"
+    if [[ "${1:-}" == --append ]]; then
+      export PATH="$PATH:$DEPOT_TOOLS_DIR"
+    else
+      export PATH="$DEPOT_TOOLS_DIR:$PATH"
+    fi
   fi
 }
 

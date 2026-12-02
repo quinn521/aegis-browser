@@ -286,6 +286,8 @@ const selectsMacos = path => path.startsWith('.github/workflows/macos-')
   || (path.startsWith('scripts/release/') && path.toLowerCase().includes('macos'));
 const desktopTestSource = path => path.startsWith('apps/browser/overlay/') && path.endsWith('test.cc');
 const selectsWindows = path => path.endsWith('.ps1')
+  || path === 'apps/browser/scripts/ci/android_cipd.py'
+  || path === 'apps/browser/scripts/ci/android_cipd_test.py'
   || desktopTestSource(path)
   || desktopPins.has(path)
   || candidateInputs.has(path)

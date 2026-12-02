@@ -577,6 +577,7 @@ printf 'infra/3pp/tools/gperf/%s\\n' "${TEST_SYNC_CIPD_PLATFORM:-linux-amd64}"
 """),
             ('sleep', 'if [ "$1" != 15 ]; then exec /bin/sleep "$@"; fi'),
             ('gclient', """test "$1" = sync || exit 1
+test "${TEST_GCLIENT_SELECTED:-0}" = 1 || exit 4
 case " $* " in *" --gclientfile=.gclient "*) ;; *) exit 2 ;; esac
 test "$PWD" = "$CHROMIUM_ROOT" || exit 3
 exec python3 - "$CHROMIUM_ROOT/.aegis-cipd.lock" <<'PYTHON'
@@ -607,7 +608,7 @@ PYTHON"""),
         native.write_text('#!/bin/sh\nprintf "%s\\n" arm64\n')
         native.chmod(0o755)
         launcher = wrappers / 'gclient'
-        launcher.write_text('#!/bin/sh\nexec "$TEST_REAL_GCLIENT" "$@"\n')
+        launcher.write_text('#!/bin/sh\nexport TEST_GCLIENT_SELECTED=1\nexec "$TEST_REAL_GCLIENT" "$@"\n')
         launcher.chmod(0o755)
         self.git('remote', 'add', 'origin', 'https://example.invalid/src')
         (scripts / 'fix-vpython-network.sh').write_text(
@@ -615,7 +616,7 @@ PYTHON"""),
             '  sleep 90 </dev/null >/dev/null 2>&1 &\n'
             '  echo "$!" > "$CHROMIUM_ROOT/proxy.pid"\nfi\n')
         proxy = self.site / 'proxy.pid'
-        env = {**os.environ, 'CHROMIUM_ROOT': str(self.site), 'DEPOT_TOOLS_DIR': str(self.job / 'not-provisioned'),
+        env = {**os.environ, 'CHROMIUM_ROOT': str(self.site), 'DEPOT_TOOLS_DIR': str(tools),
                'HOME': str(self.job), 'GCLIENT_FILE': '.gclient-other',
                'TEST_REAL_GCLIENT': str(tools / 'gclient'),
                'PATH': os.pathsep.join((str(wrappers), str(tools), os.environ['PATH']))}
@@ -628,7 +629,7 @@ PYTHON"""),
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(proxy.exists())
                 fcntl.flock(handle, fcntl.LOCK_UN)
-                subprocess.run(['bash', str(scripts / 'fetch-chromium.sh')], env=env, check=True,
+                subprocess.run(['bash', str(scripts / 'fetch-chromium-detached.sh')], env=env, check=True,
                                capture_output=True, timeout=30)
                 os.kill(int(proxy.read_text()), 0)
                 self.assertEqual(self.deps.read_bytes(), expected_deps)
