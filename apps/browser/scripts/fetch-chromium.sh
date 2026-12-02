@@ -14,6 +14,7 @@ fi
 
 host_os="$(uname -s)"
 if [[ "$host_os" == Linux ]]; then
+  host_arch="$(linux_host_architecture)"
   # Keep launchers already selected through PATH ahead of the fallback tools.
   ensure_depot_tools_on_path --append
 else
@@ -152,22 +153,16 @@ prepare_vpython_network() {
   source "$ROOT_DIR/scripts/fix-vpython-network.sh" 8>&-
 }
 
-probe_gclient_architecture() {
+probe_gclient_architecture() (
   prepare_vpython_network >&2 || return
-  # The gclient launcher selects vpython3 through PATH, including QEMU wrappers.
-  capture_probe_output vpython3 -c '
-import platform
-import struct
-import sys
-
-machine = platform.machine().lower()
-if struct.calcsize("P") != 8:
-    sys.exit("Chromium sync requires a 64-bit vpython interpreter")
-if machine.startswith("aarch64"):
-    machine = "arm64"
-print({"amd64": "x64", "x86_64": "x64"}.get(machine, machine))
-'
-}
+  local probe
+  probe="$(mktemp -d "${TMPDIR:-/tmp}/aegis-gclient-host.XXXXXX")" || return
+  trap 'rm -f -- "$probe/.gclient" "$probe/DEPS"; rmdir -- "$probe"' EXIT
+  write_gclient_host_probe "$probe" || return
+  cd "$probe" || return
+  # Evaluate Chromium's host_cpu with the same gclient launcher used for sync.
+  GCLIENT_FILE=.gclient capture_probe_output gclient getdep --var=aegis_sync_host
+)
 
 sync_checkout() {
   prepare_vpython_network || return
@@ -183,9 +178,8 @@ run_fetch() {
   fi
 
   # CIPD is independent of vpython and can select the wheel architecture first.
-  local host_arch tool_arch="" expected_arch gperf_package
-  host_arch="$(uname -m)"
-  if [[ "$host_os" == Linux && ( "$host_arch" == aarch64 || "$host_arch" == x86_64 ) ]]; then
+  local tool_arch="" expected_arch gperf_package
+  if [[ "$host_os" == Linux ]]; then
     gperf_package="$(run_gclient_with_retries 'CIPD platform probe' capture_probe_output \
       cipd expand-package-name 'infra/3pp/tools/gperf/${platform}')"
     case "$host_arch:$gperf_package" in
@@ -193,13 +187,12 @@ run_fetch() {
         expected_arch=x64
         export AEGIS_VPYTHON_WHEEL_ARCH=x86_64
         export AEGIS_WHEELHOUSE="${AEGIS_ANDROID_X64_WHEELHOUSE:-${AEGIS_WHEELHOUSE:-$CHROMIUM_ROOT/.aegis-wheels-android-x64}}"
-        export AEGIS_PYPI_PROXY_PORT="${AEGIS_ANDROID_X64_PYPI_PROXY_PORT:-${AEGIS_PYPI_PROXY_PORT:-4174}}"
+        export AEGIS_PYPI_PROXY_PORT="${AEGIS_ANDROID_X64_PYPI_PROXY_PORT:-${AEGIS_PYPI_PROXY_PORT:-}}"
         ;;
       aarch64:infra/3pp/tools/gperf/linux-arm64)
         expected_arch=arm64
         export AEGIS_VPYTHON_WHEEL_ARCH=aarch64
         export AEGIS_WHEELHOUSE="${AEGIS_WHEELHOUSE:-$CHROMIUM_ROOT/.aegis-wheels-linux-arm64}"
-        export AEGIS_PYPI_PROXY_PORT="${AEGIS_PYPI_PROXY_PORT:-4175}"
         ;;
       *)
         echo "Unsupported CIPD platform for this Linux host: $host_arch / $gperf_package" >&2
@@ -207,6 +200,10 @@ run_fetch() {
         ;;
     esac
     tool_arch="$(run_gclient_with_retries 'gclient host probe' probe_gclient_architecture)"
+    if [[ "$tool_arch" != x64 && "$tool_arch" != arm64 ]]; then
+      echo "Chromium sync requires a 64-bit x64 or ARM64 gclient runtime: $tool_arch" >&2
+      return 1
+    fi
     if [[ "$tool_arch" != "$expected_arch" ]]; then
       echo "gclient vpython and CIPD must use the same Linux architecture: $tool_arch / $gperf_package" >&2
       return 1

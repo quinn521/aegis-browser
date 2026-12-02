@@ -553,31 +553,33 @@ class AndroidCipdTests(unittest.TestCase):
         wrappers.mkdir()
         for program, body in (
             ('uname', 'if [ "$1" = -s ]; then echo Linux; else echo "${TEST_SYNC_HOST:-aarch64}"; fi'),
-            ('vpython3', """if [ -n "${TEST_PROBE_ATTEMPTS:-}" ]; then
-  printf '%s\\n' probe >> "$TEST_PROBE_ATTEMPTS"
-  if [ "$(wc -l < "$TEST_PROBE_ATTEMPTS")" -eq 1 ]; then
-    printf '%s\\n' 'cold vpython bootstrap failed'
-    exit 3
-  fi
-fi
-test "$1" = -c || exit 4
-case "${TEST_SYNC_CIPD_PLATFORM:-linux-amd64}" in
-  linux-amd64) test "$AEGIS_VPYTHON_WHEEL_ARCH" = x86_64 || exit 7 ;;
-  linux-arm64) test "$AEGIS_VPYTHON_WHEEL_ARCH" = aarch64 || exit 8 ;;
-  *) exit 9 ;;
-esac
-exec python3 -c 'import os, platform, struct, sys
-platform.machine = lambda: "x86_64"
-struct.calcsize = lambda _: int(os.environ.get("TEST_PROBE_POINTER_SIZE", "8"))
-exec(sys.argv[1])' "$2"
-"""),
+            ('vpython3', 'printf "%s\\n" arm64'),
             ('cipd', """test "$1" = expand-package-name || exit 5
 test "$2" = 'infra/3pp/tools/gperf/${platform}' || exit 6
 printf 'infra/3pp/tools/gperf/%s\\n' "${TEST_SYNC_CIPD_PLATFORM:-linux-amd64}"
 """),
             ('sleep', 'if [ "$1" != 15 ]; then exec /bin/sleep "$@"; fi'),
-            ('gclient', """test "$1" = sync || exit 1
-test "${TEST_GCLIENT_SELECTED:-0}" = 1 || exit 4
+            ('gclient', """test "${TEST_GCLIENT_SELECTED:-0}" = 1 || exit 4
+if [ "$1" = getdep ]; then
+  test "$2" = --var=aegis_sync_host && test "$GCLIENT_FILE" = .gclient || exit 5
+  test "$PWD" != "$CHROMIUM_ROOT" || exit 6
+  grep -Fq "Var('host_cpu')" DEPS || exit 7
+  if [ -n "${TEST_PROBE_ATTEMPTS:-}" ]; then
+    printf '%s\\n' probe >> "$TEST_PROBE_ATTEMPTS"
+    if [ "$(wc -l < "$TEST_PROBE_ATTEMPTS")" -eq 1 ]; then
+      printf '%s\\n' 'cold gclient bootstrap failed'
+      exit 3
+    fi
+  fi
+  case "${TEST_SYNC_CIPD_PLATFORM:-linux-amd64}" in
+    linux-amd64) test "$AEGIS_VPYTHON_WHEEL_ARCH" = x86_64 || exit 7 ;;
+    linux-arm64) test "$AEGIS_VPYTHON_WHEEL_ARCH" = aarch64 || exit 8 ;;
+    *) exit 9 ;;
+  esac
+  printf '%s\\n' "${TEST_GCLIENT_ARCH:-x64}"
+  exit
+fi
+test "$1" = sync || exit 1
 case " $* " in *" --gclientfile=.gclient "*) ;; *) exit 2 ;; esac
 test "$PWD" = "$CHROMIUM_ROOT" || exit 3
 exec python3 - "$CHROMIUM_ROOT/.aegis-cipd.lock" <<'PYTHON'
@@ -605,7 +607,7 @@ PYTHON"""),
             executable.write_text('#!/bin/sh\n' + body + '\n')
             executable.chmod(0o755)
         native = tools / 'vpython3'
-        native.write_text('#!/bin/sh\nprintf "%s\\n" arm64\n')
+        native.write_text('#!/bin/sh\nexit 6\n')
         native.chmod(0o755)
         launcher = wrappers / 'gclient'
         launcher.write_text('#!/bin/sh\nexport TEST_GCLIENT_SELECTED=1\nexec "$TEST_REAL_GCLIENT" "$@"\n')
@@ -620,6 +622,15 @@ PYTHON"""),
                'HOME': str(self.job), 'GCLIENT_FILE': '.gclient-other',
                'TEST_REAL_GCLIENT': str(tools / 'gclient'),
                'PATH': os.pathsep.join((str(wrappers), str(tools), os.environ['PATH']))}
+        unsupported = self.job / 'unsupported-site'
+        result = subprocess.run(['bash', str(scripts / 'fetch-chromium.sh')],
+                                env={**env, 'CHROMIUM_ROOT': str(unsupported), 'TEST_SYNC_HOST': 'i686'},
+                                capture_output=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'Unsupported Linux Chromium sync host: i686', result.stderr)
+        self.assertFalse(unsupported.exists())
+        self.assertFalse((scripts.parent / '.chromium-root').exists())
+
         lock = self.site / '.aegis-cipd.lock'
         try:
             with lock.open('a+') as handle:
@@ -634,7 +645,7 @@ PYTHON"""),
                 os.kill(int(proxy.read_text()), 0)
                 self.assertEqual(self.deps.read_bytes(), expected_deps)
                 self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'H DEPS')
-                for host in ('aarch64', 'x86_64'):
+                for host in ('aarch64', 'amd64'):
                     with self.subTest(host=host):
                         self.deps.write_bytes(expected_deps.replace(b'gperf/${{platform}}', b'gperf/linux-amd64'))
                         self.git('update-index', '--skip-worktree', '--', 'DEPS')
@@ -646,7 +657,7 @@ PYTHON"""),
                                                 capture_output=True, timeout=30)
                         self.assertNotEqual(result.returncode, 0)
                         self.assertIn(b'gclient host probe failed after 1 attempts', result.stderr)
-                        self.assertIn(b'cold vpython bootstrap failed', result.stderr)
+                        self.assertIn(b'cold gclient bootstrap failed', result.stderr)
                         self.assertIn(b'gperf/linux-amd64', self.deps.read_bytes())
                         self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'S DEPS')
                         self.assertEqual(attempts.read_text().splitlines(), ['probe'])
@@ -661,18 +672,18 @@ PYTHON"""),
                         self.assertIn(expected, mixed.stderr)
                         self.assertIn(b'gperf/linux-amd64', self.deps.read_bytes())
                         self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'S DEPS')
-                        if host == 'x86_64':
+                        if host == 'amd64':
                             thin = subprocess.run(command,
                                                   env={**env, 'TEST_SYNC_HOST': host, 'GCLIENT_MAX_ATTEMPTS': '1',
-                                                       'TEST_PROBE_POINTER_SIZE': '4'},
+                                                       'TEST_GCLIENT_ARCH': 'x86'},
                                                   capture_output=True, timeout=30)
                             self.assertNotEqual(thin.returncode, 0)
-                            self.assertIn(b'requires a 64-bit vpython interpreter', thin.stderr)
+                            self.assertIn(b'requires a 64-bit x64 or ARM64 gclient runtime: x86', thin.stderr)
                             self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'S DEPS')
                         result = subprocess.run(['bash', str(scripts / 'fetch-chromium.sh')],
                                                 env=probe_env, capture_output=True, timeout=30)
                         self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertIn(b'cold vpython bootstrap failed', result.stderr)
+                        self.assertIn(b'cold gclient bootstrap failed', result.stderr)
                         self.assertEqual(attempts.read_text().splitlines(), ['probe', 'probe'])
                         self.assertEqual(self.deps.read_bytes(), expected_deps)
                         self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'H DEPS')

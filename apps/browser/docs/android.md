@@ -136,12 +136,14 @@ solution, pass its mount as `--source` and the original installation root as `--
 The verifier checks that the mount and that site's `src` resolve to the same filesystem
 directory and expose the same package trees while it holds the site's lock.
 
-On Linux, sync verifies the selected CIPD client and vpython interpreter before
-changing Chromium. Put the selected QEMU launchers on `PATH` before running fetch.
-The launcher path takes precedence over the `DEPOT_TOOLS_DIR` fallback on Linux.
-QEMU x64 and native ARM64 use separate wheel caches by default.
-An x64 sync uses the APK track's x64 wheelhouse and loopback proxy, which can be set
-with `AEGIS_ANDROID_X64_WHEELHOUSE` and `AEGIS_ANDROID_X64_PYPI_PROXY_PORT`.
+On Linux, sync checks the selected CIPD client and asks the same gclient launcher
+to evaluate its Chromium DEPS `host_cpu` before changing the checkout. Put the QEMU
+launchers on `PATH` ahead of the `DEPOT_TOOLS_DIR` fallback. Only 64-bit x64 and ARM64
+Linux hosts are supported. Each checkout and architecture uses a separate wheel
+cache by default. Its loopback proxy asks the OS for a free port, then publishes
+the endpoint for reuse by that cache. For x64 sync, set
+`AEGIS_ANDROID_X64_WHEELHOUSE` to select a cache or
+`AEGIS_ANDROID_X64_PYPI_PROXY_PORT` to select an explicit port.
 
 For offline verification, pass `--archives DIR` with the reference archives named
 `<instance-id>.cipd` and the original `resolved-versions.txt` produced by CIPD.

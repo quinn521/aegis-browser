@@ -10,11 +10,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
-import tempfile
 import re
 import sys
+import tempfile
 import urllib.error
 import urllib.request
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -320,24 +321,44 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=4173)
     ap.add_argument("--wheel-arch", choices=("x86_64", "aarch64"))
     args = ap.parse_args()
+    if args.port == 0 and args.wheel_arch is None:
+        ap.error("automatic ports require --wheel-arch")
     Handler.wheelhouse = Path(args.wheelhouse).resolve()
     Handler.wheel_arch = args.wheel_arch
-    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
-    # Only the process that successfully bound this socket publishes a PID.
-    pid_file = Handler.wheelhouse / f".pypi-proxy-{args.port}.pid"
-    with tempfile.NamedTemporaryFile(mode="w", dir=pid_file.parent, delete=False) as temporary:
-        staging = Path(temporary.name)
-        temporary.write(f"{os.getpid()}\n")
-    try:
-        staging.replace(pid_file)
-    finally:
-        staging.unlink(missing_ok=True)
-    print(
-        f"aegis-pypi-proxy on http://{args.host}:{args.port}/simple/  "
-        f"wheelhouse={Handler.wheelhouse}",
-        flush=True,
-    )
-    httpd.serve_forever()
+    with ExitStack() as resources:
+        if args.port == 0:
+            import fcntl
+
+            lock_path = Handler.wheelhouse / f".pypi-proxy-{args.wheel_arch}.lock"
+            lock = resources.enter_context(lock_path.open("a"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # A concurrent launcher for this cache already owns the listener.
+                return 0
+
+        httpd = resources.enter_context(ThreadingHTTPServer((args.host, args.port), Handler))
+        port = httpd.server_port
+        if args.port == 0:
+            endpoint = Handler.wheelhouse / f".pypi-proxy-{args.wheel_arch}.endpoint"
+            contents = f"{os.getpid()} {port}\n"
+        else:
+            endpoint = Handler.wheelhouse / f".pypi-proxy-{port}.pid"
+            contents = f"{os.getpid()}\n"
+        # Publish only after bind succeeds, so the shell never uses an unbound port.
+        with tempfile.NamedTemporaryFile(mode="w", dir=endpoint.parent, delete=False) as temporary:
+            staging = Path(temporary.name)
+            temporary.write(contents)
+        try:
+            staging.replace(endpoint)
+        finally:
+            staging.unlink(missing_ok=True)
+        print(
+            f"aegis-pypi-proxy on http://{args.host}:{port}/simple/  "
+            f"wheelhouse={Handler.wheelhouse}",
+            flush=True,
+        )
+        httpd.serve_forever()
     return 0
 
 

@@ -13,6 +13,11 @@ fi
 WHEELHOUSE="${AEGIS_WHEELHOUSE:-$CHROMIUM_ROOT/.aegis-wheels}"
 PYPI_PROXY_LOG="${AEGIS_PYPI_PROXY_LOG:-${CHROMIUM_ROOT}-pypi-proxy.log}"
 PROXY_PORT="${AEGIS_PYPI_PROXY_PORT:-4173}"
+PROXY_ENDPOINT=""
+if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" && -z "${AEGIS_PYPI_PROXY_PORT:-}" ]]; then
+  PROXY_PORT=0
+  PROXY_ENDPOINT="$WHEELHOUSE/.pypi-proxy-$AEGIS_VPYTHON_WHEEL_ARCH.endpoint"
+fi
 PROXY_URL="http://127.0.0.1:${PROXY_PORT}/simple/"
 mkdir -p "$WHEELHOUSE/simple"
 
@@ -383,6 +388,16 @@ print(hashlib.sha256(os.fsencode(Path(sys.argv[1]).resolve())).hexdigest())
   fi
 }
 
+load_proxy_endpoint() {
+  local port extra
+  [[ -r "$PROXY_ENDPOINT" ]] || return 1
+  read -r pid port extra < "$PROXY_ENDPOINT" || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ && "$port" =~ ^[1-9][0-9]{0,4}$ &&
+     "$port" -le 65535 && -z "$extra" ]] || return 1
+  PROXY_PORT="$port"
+  PROXY_URL="http://127.0.0.1:$port/simple/"
+}
+
 ensure_proxy() {
   refresh_simple_root_index
   export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1}"
@@ -391,42 +406,52 @@ ensure_proxy() {
     *) export NO_PROXY="$NO_PROXY,127.0.0.1,localhost" ;;
   esac
 
-  local pid_file="$WHEELHOUSE/.pypi-proxy-$PROXY_PORT.pid"
-  local pid command headers expected_arguments
-  local -a proxy_arguments=(--wheelhouse "$WHEELHOUSE" --port "$PROXY_PORT")
+  local pid="" command headers expected_arguments
+  local bind_port="$PROXY_PORT"
+  if [[ -n "$PROXY_ENDPOINT" ]]; then
+    bind_port=0
+    load_proxy_endpoint || true
+  fi
+  local -a proxy_arguments=(--wheelhouse "$WHEELHOUSE" --port "$bind_port")
   if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" ]]; then
     proxy_arguments+=(--wheel-arch "$AEGIS_VPYTHON_WHEEL_ARCH")
   fi
-  if headers="$(curl -fsS --max-time 1 -D - -o /dev/null "$PROXY_URL" 2>/dev/null)"; then
-    verify_wheelhouse_proxy "$headers" || return 1
-    if [[ "${AEGIS_RESTART_PYPI_PROXY:-0}" != 1 ]]; then
-      echo "aegis-pypi-proxy already up at $PROXY_URL"
-      return 0
-    fi
-    pid="$(cat "$pid_file" 2>/dev/null || true)"
-    if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]]; then
-      echo "Cannot restart $PROXY_URL without this wheelhouse's proxy PID." >&2
-      return 1
-    fi
-    command="$(ps -p "$pid" -o command= 2>/dev/null || true)"
-    printf -v expected_arguments ' %s' "${proxy_arguments[@]}"
-    if [[ "$command" != *"/local-pypi-proxy.py$expected_arguments" ]]; then
-      echo "Proxy PID $pid does not match $PROXY_URL and $WHEELHOUSE." >&2
-      return 1
-    fi
-    kill -TERM "$pid" || return 1
-    local attempt
-    for ((attempt = 0; attempt < 30; attempt++)); do
-      if ! curl -fsS --max-time 1 "$PROXY_URL" >/dev/null 2>&1; then break; fi
-      sleep 0.2
-    done
-    if [[ "$attempt" == 30 ]]; then
-      echo "Proxy $PROXY_URL did not stop." >&2
+  if [[ "$PROXY_PORT" != 0 ]] &&
+     headers="$(curl -fsS --max-time 1 -D - -o /dev/null "$PROXY_URL" 2>/dev/null)"; then
+    if verify_wheelhouse_proxy "$headers"; then
+      if [[ "${AEGIS_RESTART_PYPI_PROXY:-0}" != 1 ]]; then
+        echo "aegis-pypi-proxy already up at $PROXY_URL"
+        return 0
+      fi
+      if [[ -z "$PROXY_ENDPOINT" ]]; then
+        pid="$(cat "$WHEELHOUSE/.pypi-proxy-$PROXY_PORT.pid" 2>/dev/null || true)"
+      fi
+      if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Cannot restart $PROXY_URL without this wheelhouse's proxy PID." >&2
+        return 1
+      fi
+      command="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+      printf -v expected_arguments ' %s' "${proxy_arguments[@]}"
+      if [[ "$command" != *"/local-pypi-proxy.py$expected_arguments" ]]; then
+        echo "Proxy PID $pid does not match $PROXY_URL and $WHEELHOUSE." >&2
+        return 1
+      fi
+      kill -TERM "$pid" || return 1
+      local attempt
+      for ((attempt = 0; attempt < 30; attempt++)); do
+        if ! curl -fsS --max-time 1 "$PROXY_URL" >/dev/null 2>&1; then break; fi
+        sleep 0.2
+      done
+      if [[ "$attempt" == 30 ]]; then
+        echo "Proxy $PROXY_URL did not stop." >&2
+        return 1
+      fi
+    elif [[ -z "$PROXY_ENDPOINT" ]]; then
       return 1
     fi
   fi
 
-  echo "Starting aegis-pypi-proxy on $PROXY_URL"
+  echo "Starting aegis-pypi-proxy for $WHEELHOUSE (port $bind_port)"
   nohup env http_proxy="${http_proxy:-}" https_proxy="${https_proxy:-}" \
     HTTP_PROXY="${HTTP_PROXY:-}" HTTPS_PROXY="${HTTPS_PROXY:-}" \
     NO_PROXY="$NO_PROXY" \
@@ -434,9 +459,10 @@ ensure_proxy() {
     9<&- >>"$PYPI_PROXY_LOG" 2>&1 &
   local i=0
   while (( i < 30 )); do
-    if headers="$(curl -fsS --max-time 1 -D - -o /dev/null "$PROXY_URL" 2>/dev/null)"; then
-      verify_wheelhouse_proxy "$headers" || return 1
-      echo "aegis-pypi-proxy ready"
+    if { [[ -z "$PROXY_ENDPOINT" ]] || load_proxy_endpoint; } &&
+       headers="$(curl -fsS --max-time 1 -D - -o /dev/null "$PROXY_URL" 2>/dev/null)" &&
+       verify_wheelhouse_proxy "$headers"; then
+      echo "aegis-pypi-proxy ready at $PROXY_URL"
       return 0
     fi
     sleep 0.2
@@ -483,8 +509,10 @@ main() {
   export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1}"
 
   prepare_wheels
-  if [[ "${AEGIS_USE_PUBLIC_PYPI:-0}" != 1 ]] && ! ensure_proxy; then
-    if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" || "${AEGIS_RESTART_PYPI_PROXY:-0}" == 1 ]]; then
+  if [[ "${AEGIS_USE_PUBLIC_PYPI:-0}" != 1 ]]; then
+    if ensure_proxy; then
+      export VPYTHON_AR_URL="$PROXY_URL"
+    elif [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" || "${AEGIS_RESTART_PYPI_PROXY:-0}" == 1 ]]; then
       return 1
     fi
   fi

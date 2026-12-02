@@ -348,6 +348,21 @@ ensure_depot_tools_on_path() {
   fi
 }
 
+linux_host_architecture() {
+  local machine
+  machine="$(uname -m)"
+  case "$machine" in
+    x86_64|amd64|x64) printf '%s\n' x86_64 ;;
+    aarch64|arm64) printf '%s\n' aarch64 ;;
+    *) printf 'Unsupported Linux Chromium sync host: %s\n' "$machine" >&2; return 1 ;;
+  esac
+}
+
+write_gclient_host_probe() {
+  printf '%s\n' 'solutions = []' > "$1/.gclient" || return
+  printf '%s\n' "vars = {'aegis_sync_host': Var('host_cpu')}" > "$1/DEPS"
+}
+
 # 默认使用 Chromium 官方上游。镜像只能通过 CHROMIUM_SRC_URL 显式指定；
 # 本地状态与完整性检查不会发起网络请求。
 CHROMIUM_SRC_GOOGLESOURCE_URL="${CHROMIUM_SRC_GOOGLESOURCE_URL:-https://chromium.googlesource.com/chromium/src.git}"

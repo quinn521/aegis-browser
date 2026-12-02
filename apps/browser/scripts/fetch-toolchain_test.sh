@@ -126,6 +126,56 @@ fi
 )
 
 (
+  # Exercise real loopback listeners while keeping the fixture offline.
+  export AEGIS_USE_PUBLIC_PYPI=0 AEGIS_VPYTHON_WHEEL_ARCH=x86_64
+  unset AEGIS_PYPI_PROXY_PORT AEGIS_RESTART_PYPI_PROXY
+  first="$fixture_root/first-wheel-cache"
+  second="$fixture_root/second-wheel-cache"
+  stop_fixture_proxies() {
+    local cache pid
+    for cache in "$first" "$second"; do
+      if [[ -r "$cache/.pypi-proxy-x86_64.endpoint" ]] &&
+         read -r pid _ < "$cache/.pypi-proxy-x86_64.endpoint"; then
+        kill -TERM "$pid" 2>/dev/null || true
+      fi
+    done
+  }
+  trap stop_fixture_proxies EXIT
+
+  run_proxy_fixture() (
+    export AEGIS_WHEELHOUSE="$1" AEGIS_PYPI_PROXY_LOG="$1.proxy.log"
+    # shellcheck disable=SC1091
+    source "$SCRIPT_DIR/fix-vpython-network.sh"
+    prepare_wheels() { return 0; }
+    main >&2 || return
+    printf '%s\\n' "$VPYTHON_AR_URL"
+  )
+
+  run_proxy_fixture "$first" > "$fixture_root/first-url" &
+  first_setup=$!
+  run_proxy_fixture "$first" > "$fixture_root/parallel-url" &
+  parallel_setup=$!
+  wait "$first_setup" && wait "$parallel_setup" || fail 'Concurrent automatic proxy setup failed'
+  cmp -s "$fixture_root/first-url" "$fixture_root/parallel-url" || fail 'Same wheel cache started two listeners'
+  first_url="$(cat "$fixture_root/first-url")"
+  second_url="$(run_proxy_fixture "$second")"
+  [[ "$first_url" != "$second_url" ]] || fail 'Separate wheel caches share a default port'
+  [[ "$(run_proxy_fixture "$first")" == "$first_url" ]] || fail 'Live automatic proxy was not reused'
+
+  wrong_port="${second_url#http://127.0.0.1:}"
+  if AEGIS_PYPI_PROXY_PORT="${wrong_port%%/*}" AEGIS_RESTART_PYPI_PROXY=1 \
+    run_proxy_fixture "$first" >/dev/null 2>&1; then
+    fail 'Explicit port reused a different cache'
+  fi
+  [[ "$(run_proxy_fixture "$second")" == "$second_url" ]] || fail 'Mismatch interrupted the other cache'
+
+  read -r previous_pid _ < "$first/.pypi-proxy-x86_64.endpoint"
+  AEGIS_RESTART_PYPI_PROXY=1 run_proxy_fixture "$first" >/dev/null
+  read -r next_pid _ < "$first/.pypi-proxy-x86_64.endpoint"
+  [[ "$next_pid" != "$previous_pid" ]] || fail 'Explicit restart did not replace the selected proxy'
+)
+
+(
   unset AEGIS_VPYTHON_WHEEL_ARCH
   export AEGIS_USE_PUBLIC_PYPI=0 AEGIS_RESTART_PYPI_PROXY=1
   prepare_wheels() { return 0; }
@@ -140,7 +190,7 @@ fi
 (
   unset AEGIS_VPYTHON_WHEEL_ARCH
   proxy_started="$fixture_root/proxy-started"
-  PYPI_PROXY_LOG="$fixture_root/native-proxy.log"
+  export PYPI_PROXY_LOG="$fixture_root/native-proxy.log"
   curl() { [[ -f "$proxy_started" ]]; }
   nohup() {
     printf '%s\n' "$@" > "$fixture_root/native-proxy-args"
