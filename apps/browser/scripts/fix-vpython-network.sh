@@ -405,11 +405,21 @@ ensure_proxy() {
     return 1
   fi
   refresh_simple_root_index
-  export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1}"
-  case ",$NO_PROXY," in
-    *,127.0.0.1,*) ;;
-    *) export NO_PROXY="$NO_PROXY,127.0.0.1,localhost" ;;
-  esac
+  local bypass="${no_proxy:-}" address
+  if [[ "$bypass" == '*' || "${NO_PROXY:-}" == '*' ]]; then
+    bypass='*'
+  else
+    if [[ -n "${NO_PROXY:-}" && "$NO_PROXY" != "$bypass" ]]; then
+      bypass="${bypass:+$bypass,}$NO_PROXY"
+    fi
+    for address in localhost 127.0.0.1 ::1; do
+      case ",$bypass," in
+        *",$address,"*) ;;
+        *) bypass="${bypass:+$bypass,}$address" ;;
+      esac
+    done
+  fi
+  export NO_PROXY="$bypass" no_proxy="$bypass"
 
   local pid="" command headers expected_arguments
   local bind_port="$PROXY_PORT"
@@ -422,7 +432,7 @@ ensure_proxy() {
     proxy_arguments+=(--wheel-arch "$AEGIS_VPYTHON_WHEEL_ARCH")
   fi
   if [[ "$PROXY_PORT" != 0 ]] &&
-     headers="$(curl -fsS --max-time 1 -D - -o /dev/null "$PROXY_URL" 2>/dev/null)"; then
+     headers="$(curl -fsS --noproxy 127.0.0.1 --max-time 1 -D - -o /dev/null "$PROXY_URL" 2>/dev/null)"; then
     if verify_wheelhouse_proxy "$headers"; then
       if [[ "${AEGIS_RESTART_PYPI_PROXY:-0}" != 1 ]]; then
         echo "aegis-pypi-proxy already up at $PROXY_URL"
@@ -444,7 +454,7 @@ ensure_proxy() {
       kill -TERM "$pid" || return 1
       local attempt
       for ((attempt = 0; attempt < 30; attempt++)); do
-        if ! curl -fsS --max-time 1 "$PROXY_URL" >/dev/null 2>&1; then break; fi
+        if ! curl -fsS --noproxy 127.0.0.1 --max-time 1 "$PROXY_URL" >/dev/null 2>&1; then break; fi
         sleep 0.2
       done
       if [[ "$attempt" == 30 ]]; then
@@ -459,13 +469,13 @@ ensure_proxy() {
   echo "Starting aegis-pypi-proxy for $WHEELHOUSE (port $bind_port)"
   nohup env http_proxy="${http_proxy:-}" https_proxy="${https_proxy:-}" \
     HTTP_PROXY="${HTTP_PROXY:-}" HTTPS_PROXY="${HTTPS_PROXY:-}" \
-    NO_PROXY="$NO_PROXY" \
+    NO_PROXY="$NO_PROXY" no_proxy="$no_proxy" \
     python3 "$SCRIPT_DIR/local-pypi-proxy.py" "${proxy_arguments[@]}" \
     9<&- >>"$PYPI_PROXY_LOG" 2>&1 &
   local i=0
   while (( i < 30 )); do
     if { [[ -z "$PROXY_ENDPOINT" ]] || load_proxy_endpoint; } &&
-       headers="$(curl -fsS --max-time 1 -D - -o /dev/null "$PROXY_URL" 2>/dev/null)" &&
+       headers="$(curl -fsS --noproxy 127.0.0.1 --max-time 1 -D - -o /dev/null "$PROXY_URL" 2>/dev/null)" &&
        verify_wheelhouse_proxy "$headers"; then
       echo "aegis-pypi-proxy ready at $PROXY_URL"
       return 0

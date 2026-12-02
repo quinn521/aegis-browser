@@ -129,14 +129,20 @@ fi
   # Exercise real loopback listeners while keeping the fixture offline.
   export AEGIS_USE_PUBLIC_PYPI=0 AEGIS_VPYTHON_WHEEL_ARCH=x86_64
   unset AEGIS_PYPI_PROXY_PORT AEGIS_RESTART_PYPI_PROXY
+  export http_proxy=http://127.0.0.1:1
+  export no_proxy=lower.example NO_PROXY=upper.example
   first="$fixture_root/first-wheel-cache"
   second="$fixture_root/second-wheel-cache"
+  retired="$fixture_root/retired-wheel-cache"
   stop_fixture_proxies() {
-    local cache pid
-    for cache in "$first" "$second"; do
+    local cache pid command
+    for cache in "$first" "$second" "$retired"; do
       if [[ -r "$cache/.pypi-proxy-x86_64.endpoint" ]] &&
          read -r pid _ < "$cache/.pypi-proxy-x86_64.endpoint"; then
-        kill -TERM "$pid" 2>/dev/null || true
+        command="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+        if [[ "$command" == *"local-pypi-proxy.py --wheelhouse $fixture_root/"* ]]; then
+          kill -TERM "$pid" 2>/dev/null || true
+        fi
       fi
     done
   }
@@ -148,7 +154,10 @@ fi
     source "$SCRIPT_DIR/fix-vpython-network.sh"
     prepare_wheels() { return 0; }
     main >&2 || return
-    printf '%s\\n' "$VPYTHON_AR_URL"
+    [[ "$no_proxy" == "$NO_PROXY" && ",$no_proxy," == *,127.0.0.1,* &&
+       ",$no_proxy," == *,lower.example,* && ",$no_proxy," == *,upper.example,* ]] ||
+      fail 'The wheel client did not inherit matching loopback exclusions'
+    printf '%s\n' "$VPYTHON_AR_URL"
   )
 
   run_proxy_fixture "$first" > "$fixture_root/first-url" &
@@ -174,6 +183,17 @@ fi
   AEGIS_RESTART_PYPI_PROXY=1 run_proxy_fixture "$first" >/dev/null
   read -r next_pid _ < "$first/.pypi-proxy-x86_64.endpoint"
   [[ "$next_pid" != "$previous_pid" ]] || fail 'Explicit restart did not replace the selected proxy'
+
+  mv -- "$first" "$retired"
+  replacement_url="$(run_proxy_fixture "$first")"
+  for ((check = 0; check < 50; check++)); do
+    state="$(ps -p "$next_pid" -o stat= 2>/dev/null || true)"
+    if [[ -z "$state" || "$state" == Z* ]]; then break; fi
+    sleep 0.1
+  done
+  [[ "$check" -lt 50 ]] || fail 'The previous cache listener stayed up after replacement'
+  curl --noproxy 127.0.0.1 -fsS --max-time 1 -o /dev/null "$replacement_url" ||
+    fail 'The replacement listener did not stay up'
 )
 
 (

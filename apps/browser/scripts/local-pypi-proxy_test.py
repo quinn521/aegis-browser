@@ -53,10 +53,15 @@ class FakeOpener:
 
     def open(self, request: Any, timeout: int) -> FakeResponse:
         if request.full_url.endswith("/simple/demo-package/"):
+            assert request.get_header("Accept") == "application/vnd.pypi.simple.v1+html, text/html;q=0.9"
             return FakeResponse(
-                b'{"files":[{"filename":"demo_package-2.0-cp311-cp311-manylinux2014_x86_64.whl",'
-                b'"url":"https://files.example/demo_package-2.0-cp311-cp311-manylinux2014_x86_64.whl"}]}',
-                "application/vnd.pypi.simple.v1+json",
+                b'<!doctype html><html><body class="simple">'
+                b'<a href="https://files.example/demo_package-2.0-cp311-cp311-manylinux2014_x86_64.whl#sha256=abc" '
+                b'data-requires-python="&gt;=3.11">demo_package-2.0-cp311-cp311-manylinux2014_x86_64.whl</a>'
+                b'<a href="https://files.example/demo_package-3.0-py3-none-any.whl#sha256=def" '
+                b'data-yanked="Broken &amp; withdrawn" data-core-metadata="sha256=123">demo_package-3.0-py3-none-any.whl</a>'
+                b'</body></html>',
+                "application/vnd.pypi.simple.v1+html",
                 "256",
             )
         if request.full_url.endswith("/simple/offline/"):
@@ -170,6 +175,17 @@ class LocalHeadTest(unittest.TestCase):
                 local.unlink()
                 self.assertIn(local.name.encode(), body)
                 self.assertIn(b"demo_package-2.0-cp311-cp311-manylinux2014_x86_64.whl", body)
+
+    def test_scoped_cache_preserves_upstream_metadata_and_yanks(self) -> None:
+        QuietHandler.wheel_arch = "x86_64"
+        yanked = self.wheel.with_name("demo_package-3.0-py3-none-any.whl")
+        yanked.write_bytes(b"cached copy of the withdrawn file")
+        body = self.assert_head_matches_get("/simple/demo-package/")
+        self.assertIn(b'<body class="simple">\n<a href="/simple/demo-package/', body)
+        self.assertIn(b'whl#sha256=abc" data-requires-python="&gt;=3.11"', body)
+        self.assertIn(b'whl#sha256=def" data-yanked="Broken &amp; withdrawn"', body)
+        self.assertIn(b'data-core-metadata="sha256=123"', body)
+        self.assertNotIn(f'href="/simple/demo-package/{yanked.name}"'.encode(), body)
 
     def test_scoped_cache_serves_local_wheels_while_offline(self) -> None:
         QuietHandler.wheel_arch = "x86_64"

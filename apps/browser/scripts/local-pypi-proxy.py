@@ -16,10 +16,23 @@ import tempfile
 import urllib.error
 import urllib.request
 from contextlib import ExitStack
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import unquote
 
 PYPI = "https://pypi.org"
+
+
+class UpstreamWheelLinks(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.filenames: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "a" and (href := dict(attrs).get("href")):
+            path = href.split("#", 1)[0].split("?", 1)[0]
+            self.filenames.add(unquote(path.rsplit("/", 1)[-1]))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -149,25 +162,27 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
 
-        # Inject absolute local links near the top of <body>
-        inject = "".join(
-            f'<a href="/simple/{pkg}/{w.name}">{w.name}</a><br/>\n' for w in local
-        )
-        if inject:
-            if "<body>" in upstream.lower():
-                # case-insensitive body open
-                html = re.sub(
-                    r"(?i)<body[^>]*>",
-                    lambda m: m.group(0) + "\n" + inject,
+        if local:
+            # Keep upstream links and their installer metadata, including when
+            # the cache contains another copy of the same yanked wheel.
+            links = UpstreamWheelLinks()
+            links.feed(upstream)
+            inject = "".join(
+                f'<a href="/simple/{pkg}/{wheel.name}">{wheel.name}</a><br/>\n'
+                for wheel in local
+                if wheel.name not in links.filenames
+            )
+            if inject:
+                upstream, added = re.subn(
+                    r"(?i)<body\b[^>]*>",
+                    lambda match: match.group(0) + "\n" + inject,
                     upstream,
                     count=1,
                 )
-            else:
-                html = inject + upstream
-        else:
-            html = upstream
+                if not added:
+                    upstream = inject + upstream
         self._send_bytes(
-            html.encode() if isinstance(html, str) else html,
+            upstream.encode(),
             "text/html; charset=utf-8",
             include_body=include_body,
         )
@@ -195,18 +210,25 @@ class Handler(BaseHTTPRequestHandler):
         ).encode()
 
     def _fetch_simple_html(self, pkg: str) -> str:
-        """Prefer compact JSON index; fall back to HTML. Timeout keeps pip <15s."""
+        """Use the upstream HTML when combining it with a Linux wheel cache."""
         opener = self._opener()
         url = f"{PYPI}/simple/{pkg}/"
+        accept = "application/vnd.pypi.simple.v1+html, text/html;q=0.9"
+        if self.wheel_arch is None:
+            accept = "application/vnd.pypi.simple.v1+json, text/html;q=0.8"
         headers = {
             "User-Agent": "gcsa-aegis-pypi-proxy",
-            "Accept": "application/vnd.pypi.simple.v1+json, text/html;q=0.8",
+            "Accept": accept,
         }
         req = urllib.request.Request(url, headers=headers)
         with opener.open(req, timeout=8) as resp:
             raw = resp.read()
-            ctype = (resp.headers.get("Content-Type") or "").lower()
+            ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         text = raw.decode("utf-8", errors="replace")
+        if self.wheel_arch is not None:
+            if ctype not in ("application/vnd.pypi.simple.v1+html", "text/html"):
+                raise ValueError(f"Expected an upstream HTML index, got {ctype!r}")
+            return text
         if "json" in ctype or text.lstrip().startswith("{"):
             import json
 
@@ -329,36 +351,48 @@ def main() -> int:
         if args.port == 0:
             import fcntl
 
-            lock_path = Handler.wheelhouse / f".pypi-proxy-{args.wheel_arch}.lock"
-            lock = resources.enter_context(lock_path.open("a"))
+            endpoint = Handler.wheelhouse / f".pypi-proxy-{args.wheel_arch}.endpoint"
+            lease = resources.enter_context(endpoint.open("a+"))
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                # A concurrent launcher for this cache already owns the listener.
                 return 0
+            identity = os.fstat(lease.fileno())
+            lease.truncate(0)
 
         httpd = resources.enter_context(ThreadingHTTPServer((args.host, args.port), Handler))
         port = httpd.server_port
         if args.port == 0:
-            endpoint = Handler.wheelhouse / f".pypi-proxy-{args.wheel_arch}.endpoint"
-            contents = f"{os.getpid()} {port}\n"
+            # Keep the endpoint record on the locked inode. Replacing the cache
+            # concurrently must not publish this port into the new directory.
+            lease.write(f"{os.getpid()} {port}\n")
+            lease.flush()
         else:
             endpoint = Handler.wheelhouse / f".pypi-proxy-{port}.pid"
-            contents = f"{os.getpid()}\n"
-        # Publish only after bind succeeds, so the shell never uses an unbound port.
-        with tempfile.NamedTemporaryFile(mode="w", dir=endpoint.parent, delete=False) as temporary:
-            staging = Path(temporary.name)
-            temporary.write(contents)
-        try:
-            staging.replace(endpoint)
-        finally:
-            staging.unlink(missing_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", dir=endpoint.parent, delete=False) as temporary:
+                staging = Path(temporary.name)
+                temporary.write(f"{os.getpid()}\n")
+            try:
+                staging.replace(endpoint)
+            finally:
+                staging.unlink(missing_ok=True)
         print(
             f"aegis-pypi-proxy on http://{args.host}:{port}/simple/  "
             f"wheelhouse={Handler.wheelhouse}",
             flush=True,
         )
-        httpd.serve_forever()
+        if args.port != 0:
+            httpd.serve_forever()
+        else:
+            httpd.timeout = 0.5
+            while True:
+                try:
+                    current = endpoint.stat()
+                except OSError:
+                    break
+                if not os.path.samestat(identity, current):
+                    break
+                httpd.handle_request()
     return 0
 
 
