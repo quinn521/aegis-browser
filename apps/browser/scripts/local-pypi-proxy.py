@@ -384,6 +384,21 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
 
+class WheelProxyServer(ThreadingHTTPServer):
+    endpoint: Path
+    identity: os.stat_result
+
+    def owns_endpoint(self) -> bool:
+        try:
+            return os.path.samestat(self.identity, self.endpoint.stat())
+        except OSError:
+            return False
+
+    def verify_request(self, request, client_address) -> bool:
+        # The cache may have moved while accept() was waiting on this port.
+        return self.owns_endpoint()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--wheelhouse", required=True)
@@ -408,7 +423,7 @@ def main() -> int:
             identity = os.fstat(lease.fileno())
             lease.truncate(0)
 
-        httpd = resources.enter_context(ThreadingHTTPServer((args.host, args.port), Handler))
+        httpd = resources.enter_context(WheelProxyServer((args.host, args.port), Handler))
         port = httpd.server_port
         if args.port == 0:
             # Keep the endpoint record on the locked inode. Replacing the cache
@@ -417,30 +432,26 @@ def main() -> int:
             lease.flush()
         else:
             endpoint = Handler.wheelhouse / f".pypi-proxy-{port}.pid"
-            with tempfile.NamedTemporaryFile(mode="w", dir=endpoint.parent, delete=False) as temporary:
-                staging = Path(temporary.name)
-                temporary.write(f"{os.getpid()}\n")
+            # Keep the published inode open for the lifetime of this listener.
+            lease = resources.enter_context(tempfile.NamedTemporaryFile(mode="w", dir=endpoint.parent, delete=False))
+            staging = Path(lease.name)
             try:
+                lease.write(f"{os.getpid()}\n")
+                lease.flush()
+                identity = os.fstat(lease.fileno())
                 staging.replace(endpoint)
             finally:
                 staging.unlink(missing_ok=True)
+        httpd.endpoint = endpoint
+        httpd.identity = identity
         print(
             f"aegis-pypi-proxy on http://{args.host}:{port}/simple/  "
             f"wheelhouse={Handler.wheelhouse}",
             flush=True,
         )
-        if args.port != 0:
-            httpd.serve_forever()
-        else:
-            httpd.timeout = 0.5
-            while True:
-                try:
-                    current = endpoint.stat()
-                except OSError:
-                    break
-                if not os.path.samestat(identity, current):
-                    break
-                httpd.handle_request()
+        httpd.timeout = 0.5
+        while httpd.owns_endpoint():
+            httpd.handle_request()
     return 0
 
 

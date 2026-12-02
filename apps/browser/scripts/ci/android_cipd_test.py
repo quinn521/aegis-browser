@@ -553,7 +553,7 @@ class AndroidCipdTests(unittest.TestCase):
         wrappers = self.job / 'wrappers'
         wrappers.mkdir()
         for program, body in (
-            ('uname', 'if [ "$1" = -s ]; then echo Linux; else echo "${TEST_SYNC_HOST:-aarch64}"; fi'),
+            ('uname', 'if [ "$1" = -s ]; then echo "${TEST_SYNC_OS:-Linux}"; else echo "${TEST_SYNC_HOST:-aarch64}"; fi'),
             ('vpython3', 'printf "%s\\n" arm64'),
             ('cipd', """test "$1" = expand-package-name || exit 5
 test "$2" = 'infra/3pp/tools/gperf/${platform}' || exit 6
@@ -581,9 +581,21 @@ if [ "$1" = getdep ]; then
   printf '%s\\n' "${TEST_GCLIENT_ARCH:-x64}"
   exit
 fi
-test "$1" = sync || exit 1
-case " $* " in *" --gclientfile=.gclient "*) ;; *) exit 2 ;; esac
 test "$PWD" = "$CHROMIUM_ROOT" || exit 3
+if [ "$1" = getconfig ]; then
+  # Stand in for depot_tools' data parser for these literal assignments.
+  exec python3 -ISB - "$GCLIENT_FILE" <<'CONFIG'
+import ast, json, sys
+from pathlib import Path
+tree = ast.parse(Path(sys.argv[1]).read_bytes())
+print(json.dumps({s.targets[0].id: ast.literal_eval(s.value) for s in tree.body}))
+CONFIG
+fi
+test "$1" = sync || exit 1
+test "$GCLIENT_FILE" = .gclient-other || exit 11
+case " $* " in *" --gclientfile"*) exit 2 ;; esac
+test -f "$GCLIENT_FILE" || exit 12
+if [ "${TEST_SYNC_OS:-Linux}" = Darwin ]; then exit 0; fi
 exec python3 - "$CHROMIUM_ROOT/.aegis-cipd.lock" <<'PYTHON'
 import fcntl, os, sys, time
 from pathlib import Path
@@ -624,6 +636,10 @@ PYTHON"""),
                'HOME': str(self.job), 'GCLIENT_FILE': '.gclient-other',
                'TEST_REAL_GCLIENT': str(tools / 'gclient'),
                'PATH': os.pathsep.join((str(wrappers), str(tools), os.environ['PATH']))}
+        selected = self.site / '.gclient-other'
+        desktop = "solutions = [{'name': 'src'}]\n"
+        selected.write_text(desktop)
+        (self.site / '.gclient').write_text(desktop + "target_os = ['android']\n")
         unsupported = self.job / 'unsupported-site'
         result = subprocess.run(['bash', str(scripts / 'fetch-chromium.sh')],
                                 env={**env, 'CHROMIUM_ROOT': str(unsupported), 'TEST_SYNC_HOST': 'i686'},
@@ -653,6 +669,32 @@ PYTHON"""),
                 result = subprocess.run(['bash', str(scripts / 'fetch-chromium.sh')],
                                         cwd=self.job, env=relative, capture_output=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                command = ['bash', str(scripts / 'fetch-chromium.sh'), '--sync-only']
+                mac = subprocess.run(command, env={**env, 'TEST_SYNC_OS': 'Darwin', 'TEST_GCLIENT_SELECTED': '1'},
+                                     capture_output=True, timeout=30)
+                self.assertEqual(mac.returncode, 0, mac.stderr)
+                native = {**env, 'TEST_GCLIENT_ARCH': 'arm64', 'TEST_SYNC_CIPD_PLATFORM': 'linux-arm64',
+                          'GCLIENT_MAX_ATTEMPTS': '1'}
+                for config in (desktop + "target_os = ['android']\n",
+                               "solutions = [{'name': 'src', 'custom_vars': {'checkout_android': True}}]\n"):
+                    selected.write_text(config)
+                    marker = scripts.parent / '.chromium-root'
+                    marker.unlink(missing_ok=True)
+                    denied = subprocess.run(command, env=native, capture_output=True, timeout=30)
+                    self.assertNotEqual(denied.returncode, 0)
+                    self.assertIn(b'Android sync requires Linux x64 gclient and CIPD', denied.stderr)
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(self.deps.read_bytes(), expected_deps)
+                    self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'H DEPS')
+                selected.write_text(desktop)
+                canonical = subprocess.run(command, env=native, capture_output=True, timeout=30)
+                self.assertNotEqual(canonical.returncode, 0)
+                self.assertIn(b'Android sync requires Linux x64 gclient and CIPD', canonical.stderr)
+                self.assertFalse(marker.exists())
+                (self.site / '.gclient').write_text(desktop)
+                allowed = subprocess.run(command, env=native, capture_output=True, timeout=30)
+                self.assertEqual(allowed.returncode, 0, allowed.stderr)
+                self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'S DEPS')
                 for host in ('aarch64', 'amd64'):
                     with self.subTest(host=host):
                         self.deps.write_bytes(expected_deps.replace(b'gperf/${{platform}}', b'gperf/linux-amd64'))

@@ -77,7 +77,7 @@ git_retry() {
 }
 
 bootstrap_src_shallow() {
-  write_gclient_config
+  if [[ ! -f "$site_config" ]]; then write_gclient_config; fi
   rm -rf "$CHROMIUM_ROOT/src"
   mkdir -p "$CHROMIUM_ROOT/src"
   cd "$CHROMIUM_ROOT/src"
@@ -98,7 +98,7 @@ bootstrap_src_shallow() {
 
 update_src_to_pin() {
   cd "$CHROMIUM_ROOT/src"
-  if [[ ! -f "$CHROMIUM_ROOT/.gclient" ]]; then
+  if [[ ! -f "$site_config" ]]; then
     write_gclient_config
   fi
   echo "Updating existing checkout to $COMMIT..."
@@ -164,9 +164,21 @@ probe_gclient_architecture() (
   GCLIENT_FILE=.gclient capture_probe_output gclient getdep --var=aegis_sync_host
 )
 
+require_desktop_config() {
+  GCLIENT_FILE="$1" gclient getconfig | python3 -ISB -c '
+import json, sys
+config = json.load(sys.stdin)
+android_os = "android" in config.get("target_os", [])
+for solution in config["solutions"]:
+    selected = (solution.get("custom_vars") or {}).get("checkout_android", android_os)
+    if selected is not False and selected != "False":
+        sys.exit("Android sync requires Linux x64 gclient and CIPD; select the x64 launchers before syncing.")
+'
+}
+
 sync_checkout() {
   prepare_vpython_network || return
-  gclient sync --gclientfile=.gclient --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"
+  gclient sync --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"
 }
 
 run_fetch() {
@@ -175,6 +187,18 @@ run_fetch() {
   if [[ "$SYNC_ONLY" -eq 1 && ! -d "$CHROMIUM_ROOT/src/.git" ]]; then
     echo "No checkout found; refusing --sync-only. Run without the flag first."
     exit 1
+  fi
+
+  # gclient searches parent directories when its selected file is absent.
+  # Bootstrap only the default configuration, inside the locked site.
+  local config_name="${GCLIENT_FILE-.gclient}"
+  case "$config_name" in
+    ''|.|..|*/*) echo "GCLIENT_FILE must name a configuration file in $CHROMIUM_ROOT" >&2; return 1 ;;
+  esac
+  local site_config="$CHROMIUM_ROOT/$config_name"
+  if [[ ! -f "$site_config" && ( "$config_name" != .gclient || -e "$site_config" || -L "$site_config" ) ]]; then
+    echo "Missing or invalid gclient configuration: $site_config" >&2
+    return 1
   fi
 
   # CIPD is independent of vpython and can select the wheel architecture first.
@@ -207,6 +231,16 @@ run_fetch() {
     if [[ "$tool_arch" != "$expected_arch" ]]; then
       echo "gclient vpython and CIPD must use the same Linux architecture: $tool_arch / $gperf_package" >&2
       return 1
+    fi
+    if [[ "$tool_arch" == arm64 && -f "$site_config" ]]; then
+      # Use the selected launcher's config parser so overrides and expressions
+      # have the same meaning in preflight and in the ensuing sync.
+      prepare_vpython_network
+      require_desktop_config "$config_name"
+      if [[ "$config_name" != .gclient && -f "$CHROMIUM_ROOT/.gclient" ]]; then
+        # Both configurations share the same src, DEPS, index and CIPD install.
+        require_desktop_config .gclient
+      fi
     fi
   fi
 
