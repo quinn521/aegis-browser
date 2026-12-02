@@ -357,6 +357,10 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
       "%2Fcontact@path-note.example"
       "&userinfo-note=https://account@userinfo-note.example"
       "%20contact@space-note.example"
+      "&encoded-note=https://account%40encoded-note.example"
+      "%20contact%40encoded-note-suffix.example"
+      "&encoded-path-note=https%3A%2F%2Faccount%40encoded-path-note.example"
+      "%2Fcontact@encoded-path-suffix.example"
       "&encoded-prefix=https%3A%2F%2Faccount%2Fteam@encoded-prefix.example"
       "&form-url=https://form-url.example+trailing"
       "&form-url-note=https://account@form-url-note.example"
@@ -389,6 +393,8 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
   EXPECT_FALSE(HasDestinationRedactor(values, "mixed-relative.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "path-note.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "space-note.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "encoded-note-suffix.example"));
+  EXPECT_FALSE(HasDestinationRedactor(values, "encoded-path-suffix.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "form-note.example"));
   EXPECT_FALSE(HasDestinationRedactor(values, "docs"));
   EXPECT_FALSE(HasDestinationRedactor(values, "account"));
@@ -399,6 +405,8 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
   EXPECT_TRUE(HasDestinationRedactor(values, "encoded-path.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "userinfo-path.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "userinfo-note.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "encoded-note.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "encoded-path-note.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "encoded-prefix.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "form-url.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "form-url-note.example"));

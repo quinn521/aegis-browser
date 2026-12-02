@@ -695,11 +695,7 @@ class ProtectedValues {
     // The access-log grammar ends its target at the first space.
     const auto raw_token = raw.substr(0, raw.find(' '));
     if (const auto authority = FindRawQueryAuthority(raw_token)) {
-      AddExplicitQueryHost(*authority, base::UnescapeRule::NORMAL);
-      if (authority->find('+') != authority->npos) {
-        AddExplicitQueryHost(*authority,
-                             base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
-      }
+      AddExplicitQueryHost(*authority);
       return;
     }
 
@@ -783,32 +779,40 @@ class ProtectedValues {
     return std::min(path, whitespace);
   }
 
-  void AddExplicitQueryHost(std::string_view raw,
-                            base::UnescapeRule::Type rule) {
+  void AddExplicitQueryHost(std::string_view raw) {
     raw = raw.substr(0, raw.find_first_of("/?#\\"));
-    const auto literal_userinfo = raw.find('@');
-    if (literal_userinfo == raw.npos) {
-      const auto decoded = base::UnescapeBinaryURLComponent(raw, rule);
-      auto authority = std::string_view(decoded);
-      authority = authority.substr(0, authority.find_first_of("/?#\\"));
-      if (const auto userinfo = authority.rfind('@'); userinfo != authority.npos)
-        authority.remove_prefix(userinfo + 1);
-      AddAuthorityHost(authority.substr(0, QueryEndpointEnd(authority)));
-      return;
-    }
-
-    // Preserve escaped characters in userinfo. Bound the endpoint before
-    // considering another literal delimiter inside a path or trailing note.
-    raw.remove_prefix(literal_userinfo + 1);
     const auto decoded = base::UnescapeBinaryURLComponent(
         raw, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
-    raw = PrefixBeforeDecodedOffset(raw, QueryEndpointEnd(decoded));
-    if (const auto userinfo = raw.rfind('@'); userinfo != raw.npos)
-      raw.remove_prefix(userinfo + 1);
-    AddAuthorityHost(raw);
-    const auto endpoint = base::UnescapeBinaryURLComponent(raw, rule);
-    if (endpoint != raw && endpoint.find('@') == endpoint.npos)
-      AddAuthorityHost(endpoint);
+    auto authority = std::string_view(decoded);
+    const auto path = authority.find_first_of("/?#\\");
+    auto userinfo = authority.find('@');
+    if (userinfo >= path) {
+      // An escaped separator can belong to userinfo before a literal '@'.
+      // Without such a delimiter, the decoded path ends the authority.
+      const auto literal = raw.find('@');
+      userinfo = literal == raw.npos
+          ? authority.npos
+          : base::UnescapeBinaryURLComponent(raw.substr(0, literal)).size();
+    }
+
+    if (userinfo != authority.npos)
+      authority.remove_prefix(userinfo + 1);
+    authority = authority.substr(0, QueryEndpointEnd(authority));
+    if (const auto final_userinfo = authority.rfind('@');
+        final_userinfo != authority.npos) {
+      authority.remove_prefix(final_userinfo + 1);
+    }
+    if (authority.empty())
+      return;
+    AddAuthorityHost(authority);
+    const size_t offset = authority.data() - decoded.data();
+    const auto raw_end = PrefixBeforeDecodedOffset(raw, offset + authority.size());
+    const auto raw_host =
+        raw_end.substr(PrefixBeforeDecodedOffset(raw, offset).size());
+    AddAuthorityHost(raw_host);
+    const auto percent_host = base::UnescapeBinaryURLComponent(raw_host);
+    if (percent_host != authority && percent_host != raw_host)
+      AddAuthorityHost(percent_host);
   }
 
   static std::string_view PrefixBeforeDecodedOffset(std::string_view raw,

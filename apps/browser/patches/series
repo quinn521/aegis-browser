@@ -621,3 +621,4 @@
 0621-access-bound-decoded-query-authorities.patch
 0622-access-retain-query-delimiter-provenance.patch
 0623-access-resolve-raw-query-authority.patch
+0624-access-bound-query-endpoints-once.patch
