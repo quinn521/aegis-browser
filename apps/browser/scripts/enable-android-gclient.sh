@@ -93,6 +93,17 @@ if verified:
         if name in values or name not in {"solutions", "target_os", "target_os_only", "target_cpu", "target_cpu_only"}:
             sys.exit(f"Unexpected .gclient assignment for verified sync: {name}")
         values[name] = config_literal(stmt.value)
+    # x64 Linux is the gclient host. Do not add other platform dependencies
+    # or omit the host supplies when this configuration is used for verification.
+    for kind, allowed, host in (("os", {"android", "linux", "unix"}, {"linux", "unix"}),
+                                ("cpu", {"arm64", "x64"}, {"x64"})):
+        field = f"target_{kind}"
+        selected = values.get(field, [])
+        only = values.get(f"{field}_only", False)
+        if (not isinstance(selected, (list, tuple)) or
+                any(not isinstance(value, str) or value not in allowed for value in selected) or
+                not isinstance(only, bool) or (only and not host.intersection(selected))):
+            sys.exit(f"Verified sync requires Android targets and Linux x64 host dependencies: {field}")
     configured = values.get("solutions")
     if not isinstance(configured, (list, tuple)) or len(configured) != 1 or not isinstance(configured[0], dict):
         sys.exit("Verified sync requires a single Chromium solution")

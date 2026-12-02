@@ -103,6 +103,7 @@ class AndroidCipdTests(unittest.TestCase):
             if argv[0] == 'git':
                 if argv[1] == '--no-replace-objects':
                     self.assertEqual(kwargs['env']['GIT_NO_LAZY_FETCH'], '1')
+                    self.assertEqual(kwargs['env']['GIT_OPTIONAL_LOCKS'], '0')
                 return run(argv, **kwargs)
             self.assertEqual(argv[1:4], ['installed', '-root', str(self.site)])
             Path(argv[-1]).write_text(json.dumps({'result': self.registrations}))
@@ -141,6 +142,9 @@ class AndroidCipdTests(unittest.TestCase):
         git('init', '-q')
         (v8 / 'file').write_text('patched')
         git('add', 'file')
+        if os.name == 'posix':
+            git('update-index', '--chmod=+x', '--', 'file')
+            (v8 / 'file').chmod(0o755)
         git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgSign=false',
             'commit', '-qm', 'patched V8')
         tree = git('rev-parse', 'HEAD^{tree}')
@@ -156,6 +160,13 @@ class AndroidCipdTests(unittest.TestCase):
                     ('chromiumCommit', 'sourceHead', 'v8Tree', 'profile', 'verifiedCipdSha256')}
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         self.assertEqual(receipt['buildInputsSha256'], digest)
+        if os.name == 'posix':
+            git('config', 'core.fileMode', 'false')
+            (v8 / 'file').chmod(0o644)
+            self.assertEqual(git('status', '--porcelain'), '')
+            with self.assertRaisesRegex(ValueError, 'local changes'):
+                self.verify(expected_head=head, v8_tree=tree)
+            (v8 / 'file').chmod(0o755)
         with self.assertRaisesRegex(ValueError, 'V8 tree differs'):
             self.verify(expected_head=head, v8_tree='a' * 40)
         (v8 / 'file').write_text('local edit')
@@ -182,6 +193,13 @@ class AndroidCipdTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'V8 tree differs'):
                 self.verify(expected_head=head, v8_tree=tree)
         self.assertEqual(set(self.job.iterdir()), published)
+
+    def test_source_queries_override_checkout_hook_configuration(self):
+        self.git('config', 'core.hooksPath', str(self.site / 'hooks'))
+        self.git('config', 'core.fsmonitor', str(self.site / 'fsmonitor'))
+        query = cipd.source_query(self.source, 'git')
+        self.assertEqual(query('config', '--get', 'core.hooksPath'), os.devnull)
+        self.assertEqual(query('config', '--get', 'core.fsmonitor'), 'false')
 
     def test_source_verification_head_is_required_after_sync(self):
         (self.source / 'patch').touch()
@@ -663,6 +681,10 @@ PYTHON"""),
         for overrides, extra in [({}, 'raise RuntimeError("unsupported statement")'),
                                  ({}, 'target_os = list(("android",))'),
                                  ({}, 'solutions = []'),
+                                 ({}, 'target_os = ["android", "win"]'),
+                                 ({}, 'target_os = ["android"]\ntarget_os_only = True'),
+                                 ({}, 'target_cpu = ["arm64", "riscv64"]'),
+                                 ({}, 'target_cpu = ["arm64"]\ntarget_cpu_only = True'),
                                  ({'url': 'https://example.invalid/src'}, ''),
                                  ({'custom_hooks': ['entry']}, ''),
                                  ({'custom_vars': {'checkout_android': False}}, ''),
@@ -684,7 +706,8 @@ PYTHON"""),
         self.assertEqual(config.read_bytes(), before)
         solution['managed'] = False
         solution['custom_deps'] = {'src/third_party/gperf/cipd': None}
-        config.write_text(f'solutions = {[solution]!r}\n')
+        config.write_text(f'solutions = {[solution]!r}\ntarget_os = ["linux", "android"]\n'
+                          'target_os_only = True\ntarget_cpu = ["x64", "arm64"]\ntarget_cpu_only = True\n')
         config.chmod(0o660)
         before = config.read_bytes()
         self.assertIn(b'exclusive write access', enable('--verified-sync', check=False).stderr)

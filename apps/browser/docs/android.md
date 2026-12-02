@@ -191,9 +191,10 @@ The configuration helper inherits the exclusive site lock on descriptor 8 after 
 For each existing Chromium or V8 checkout, fetch a missing revision by its exact hash at depth one.
 Use detached checkouts to preserve local branch refs. Verified sync accepts data-only
 configuration for one official Chromium solution. Supply a dedicated site if an existing
-site needs custom code, dependency sources, hooks or variable overrides. The sync account must own
-the site and its configuration with exclusive write access. Only the reviewed optional exclusions
-remain active. A clean, detached unmanaged Chromium checkout is advanced explicitly to the pin.
+site needs custom code, dependency sources, hooks or variable overrides. Use Android targets
+with Linux x64 host dependencies. The sync account must own the site and its configuration
+with exclusive write access. The configuration retains the reviewed optional exclusions.
+The procedure advances a clean, detached unmanaged Chromium checkout to the pin.
 
 ```bash
 (

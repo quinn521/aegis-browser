@@ -428,7 +428,11 @@ def source_query(source, git):
     git_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
 
     git_env['GIT_NO_LAZY_FETCH'] = '1'
-    git_command = [git, '--no-replace-objects', *scoped_git_trust(source, git, git_env), '-C', str(source)]
+    git_env['GIT_OPTIONAL_LOCKS'] = '0'
+    # These read-only queries must not run hooks from a reused checkout, even
+    # when the caller's other Git configuration is deliberately isolated.
+    git_command = [git, '--no-replace-objects', '-c', f'core.hooksPath={os.devnull}',
+                   '-c', 'core.fsmonitor=false', *scoped_git_trust(source, git, git_env), '-C', str(source)]
     if 'GIT_CONFIG_GLOBAL' in os.environ:
         git_env['GIT_CONFIG_GLOBAL'] = os.devnull
 
@@ -444,7 +448,8 @@ def checked_build_worktree(source, query):
     entries = query('-c', 'core.quotePath=true', 'ls-files', '-v')
     if any(not row.startswith('H ') for row in entries.splitlines()):
         raise ValueError(f'Hidden entries in build source index: {source}')
-    if query('-c', 'core.fsmonitor=false', 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=all'):
+    if query('-c', 'core.fileMode=true', '-c', 'core.symlinks=true',
+             'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=all'):
         raise ValueError(f'Build source has local changes: {source}')
 
 
