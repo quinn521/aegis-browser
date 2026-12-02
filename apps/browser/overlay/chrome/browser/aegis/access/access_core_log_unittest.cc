@@ -366,6 +366,10 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
       "empty-bracket-userinfo.example/path"
       "&blank-bracket-userinfo=https://%5B%20%5D%2Faccount@"
       "blank-bracket-userinfo.example/path"
+      "&label-bracket-userinfo=https://%5Bteam%3Arole%5D%2Faccount@"
+      "label-bracket-userinfo.example/path"
+      "&escaped-delimiter-userinfo=https://team%40%2Faccount@"
+      "escaped-delimiter-userinfo.example/path"
       "&form-url=https://form-url.example+trailing"
       "&form-url-note=https://account@form-url-note.example"
       "+contact@form-note.example"
@@ -421,6 +425,9 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
   EXPECT_TRUE(HasDestinationRedactor(values, "encoded-prefix.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "empty-bracket-userinfo.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "blank-bracket-userinfo.example"));
+  EXPECT_TRUE(HasDestinationRedactor(values, "label-bracket-userinfo.example"));
+  EXPECT_TRUE(
+      HasDestinationRedactor(values, "escaped-delimiter-userinfo.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "form-url.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "form-url-note.example"));
   EXPECT_TRUE(HasDestinationRedactor(values, "form-url-bracket.example"));

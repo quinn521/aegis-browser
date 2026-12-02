@@ -782,6 +782,8 @@ class ProtectedValues {
     const auto host = TrimEndpointWhitespace(value.substr(1, close - 1));
     if (host.empty() || host.find_first_of("@[]") != host.npos)
       return std::nullopt;
+    if (host.find(':') != host.npos && !ParseQueryIpHost(host))
+      return std::nullopt;
     const auto suffix = value.substr(close + 1);
     const auto port = suffix.substr(0, QueryEndpointEnd(suffix));
     if (!ValidOptionalPort(port))
@@ -790,45 +792,54 @@ class ProtectedValues {
   }
 
   static std::string_view BoundQueryEndpoint(std::string_view value) {
+    if (const auto end = BracketedQueryEndpointEnd(value))
+      return value.substr(0, *end);
     const auto boundary = QueryEndpointEnd(value);
     const auto userinfo = value.rfind("@[", boundary);
-    const auto endpoint = userinfo == value.npos
-                              ? value
-                              : value.substr(userinfo + 1);
-    if (const auto end = BracketedQueryEndpointEnd(endpoint))
-      return endpoint.substr(0, *end);
-    return value.substr(0, boundary);
+    if (userinfo != value.npos) {
+      const auto endpoint = value.substr(userinfo + 1);
+      if (const auto end = BracketedQueryEndpointEnd(endpoint))
+        return endpoint.substr(0, *end);
+    }
+    value = value.substr(0, boundary);
+    if (const auto final_userinfo = value.rfind('@');
+        final_userinfo != value.npos) {
+      value.remove_prefix(final_userinfo + 1);
+    }
+    if (value.starts_with('[') && !BracketedQueryEndpointEnd(value))
+      return {};
+    return value;
+  }
+
+  static std::string_view SelectQueryEndpoint(std::string_view raw,
+                                             std::string_view decoded) {
+    if (const auto end = BracketedQueryEndpointEnd(decoded))
+      return decoded.substr(0, *end);
+
+    const auto userinfo = decoded.find('@');
+    if (userinfo < decoded.find_first_of("/?#\\")) {
+      const auto endpoint = BoundQueryEndpoint(decoded.substr(userinfo + 1));
+      if (!endpoint.empty())
+        return endpoint;
+    }
+
+    // Escaped separators in genuine userinfo can look like a path after
+    // decoding. Consult the literal separator if the decoded span is absent.
+    const auto literal = raw.find('@');
+    if (literal != raw.npos) {
+      const auto offset =
+          base::UnescapeBinaryURLComponent(raw.substr(0, literal)).size();
+      return BoundQueryEndpoint(decoded.substr(offset + 1));
+    }
+    return BoundQueryEndpoint(decoded);
   }
 
   void AddExplicitQueryHost(std::string_view raw) {
     raw = raw.substr(0, raw.find_first_of("/?#\\"));
     const auto decoded = base::UnescapeBinaryURLComponent(
         raw, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
-    auto authority = std::string_view(decoded);
-    if (const auto end = BracketedQueryEndpointEnd(authority)) {
-      authority = authority.substr(0, *end);
-    } else {
-      const auto path = authority.find_first_of("/?#\\");
-      auto userinfo = authority.find('@');
-      if (userinfo >= path) {
-        // An escaped separator can belong to userinfo before a literal '@'.
-        // Without such a delimiter, the decoded path ends the authority.
-        const auto literal = raw.find('@');
-        userinfo = literal == raw.npos
-            ? authority.npos
-            : base::UnescapeBinaryURLComponent(raw.substr(0, literal)).size();
-      }
-
-      if (userinfo != authority.npos)
-        authority.remove_prefix(userinfo + 1);
-      authority = BoundQueryEndpoint(authority);
-      if (const auto final_userinfo = authority.rfind('@');
-          final_userinfo != authority.npos) {
-        authority.remove_prefix(final_userinfo + 1);
-      }
-    }
-    if (authority.empty() ||
-        (authority.starts_with('[') && authority.find(']') == authority.npos))
+    const auto authority = SelectQueryEndpoint(raw, decoded);
+    if (authority.empty())
       return;
     AddAuthorityHost(authority);
     const size_t offset = authority.data() - decoded.data();
@@ -933,15 +944,22 @@ class ProtectedValues {
     AddAuthorityHost(authority);
   }
 
-  bool AddIpHost(std::string_view value) {
+  static std::optional<net::IPAddress> ParseQueryIpHost(std::string_view value) {
     const size_t zone = value.find('%');
     net::IPAddress address;
     if (!address.AssignFromIPLiteral(value.substr(0, zone)))
-      return false;
+      return std::nullopt;
     // The Go HTTP wire authority has no IPv6 zone even when the dial uses one.
     if (zone != value.npos && (!address.IsIPv6() || zone + 1 == value.size()))
+      return std::nullopt;
+    return address;
+  }
+
+  bool AddIpHost(std::string_view value) {
+    const auto address = ParseQueryIpHost(value);
+    if (!address)
       return false;
-    AddDestination(CanonicalIpHost(address));
+    AddDestination(CanonicalIpHost(*address));
     return true;
   }
 
