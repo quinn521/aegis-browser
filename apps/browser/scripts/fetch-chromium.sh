@@ -107,28 +107,35 @@ update_src_to_pin() {
   fi
 }
 
-gclient_sync_with_retries() {
+run_gclient_with_retries() {
+  local operation="$1"
+  shift
   local attempt=1
   local max="${GCLIENT_MAX_ATTEMPTS:-6}"
   local delay=15
   while true; do
-    echo "→ gclient sync (attempt ${attempt}/${max})"
-    # Re-apply vpython pin fixes each attempt — new wheel bundles may appear mid-sync.
+    printf '→ %s (attempt %s/%s)\n' "$operation" "$attempt" "$max" >&2
+    # Re-apply vpython pin fixes each attempt; provisioning may leave a new wheel bundle.
     # shellcheck disable=SC1091
-    # ROOT_DIR 在 common.sh 里已是绝对路径；cwd 此时已在 Chromium 根目录。
-    source "$ROOT_DIR/scripts/fix-vpython-network.sh" 8>&-
-    if gclient sync --gclientfile=.gclient --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"; then
+    source "$ROOT_DIR/scripts/fix-vpython-network.sh" >&2 8>&- || return 1
+    if "$@"; then
       return 0
     fi
     if [[ "$attempt" -ge "$max" ]]; then
-      echo "gclient sync failed after ${max} attempts"
+      echo "$operation failed after ${max} attempts" >&2
       return 1
     fi
-    echo "gclient failed; retry in ${delay}s..."
+    echo "$operation failed; retry in ${delay}s..." >&2
     sleep "$delay"
     attempt=$((attempt + 1))
     delay=$((delay < 180 ? delay * 2 : 180))
   done
+}
+
+probe_gclient_architecture() {
+  local tools="$1" result
+  result="$("$tools/vpython3" "$tools/detect_host_arch.py")" || return
+  printf '%s\n' "$result"
 }
 
 run_fetch() {
@@ -162,7 +169,7 @@ run_fetch() {
     tool_arch=x64
     if [[ "$host_arch" == aarch64 ]]; then
       gclient_dir="$(dirname "$(command -v gclient)")"
-      tool_arch="$("$gclient_dir/vpython3" "$gclient_dir/detect_host_arch.py")"
+      tool_arch="$(run_gclient_with_retries 'gclient host probe' probe_gclient_architecture "$gclient_dir")"
     fi
     case "$tool_arch" in
       arm64|x64) ;;
@@ -193,7 +200,8 @@ PYTHON
     git -C "$CHROMIUM_ROOT/src" update-index "$index_flag" -- DEPS
   fi
 
-  gclient_sync_with_retries
+  run_gclient_with_retries 'gclient sync' \
+    gclient sync --gclientfile=.gclient --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"
 
   echo "Chromium tree ready at $CHROMIUM_ROOT/src"
   echo "Next:"

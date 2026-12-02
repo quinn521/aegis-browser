@@ -525,7 +525,15 @@ class AndroidCipdTests(unittest.TestCase):
         tools.mkdir()
         for program, body in (
             ('uname', 'if [ "$1" = -s ]; then echo Linux; else echo "${TEST_SYNC_HOST:-aarch64}"; fi'),
-            ('vpython3', 'printf "%s\\n" x64'),
+            ('vpython3', """if [ -n "${TEST_PROBE_ATTEMPTS:-}" ]; then
+  printf '%s\\n' probe >> "$TEST_PROBE_ATTEMPTS"
+  if [ "$(wc -l < "$TEST_PROBE_ATTEMPTS")" -eq 1 ]; then
+    printf '%s\\n' 'cold vpython bootstrap failed'
+    exit 3
+  fi
+fi
+printf '%s\\n' x64"""),
+            ('sleep', 'if [ "$1" != 15 ]; then exec /bin/sleep "$@"; fi'),
             ('gclient', """test "$1" = sync || exit 1
 case " $* " in *" --gclientfile=.gclient "*) ;; *) exit 2 ;; esac
 test "$PWD" = "$CHROMIUM_ROOT" || exit 3
@@ -580,9 +588,26 @@ PYTHON"""),
                     with self.subTest(host=host):
                         self.deps.write_bytes(expected_deps.replace(b'gperf/${{platform}}', b'gperf/linux-amd64'))
                         self.git('update-index', '--skip-worktree', '--', 'DEPS')
-                        subprocess.run(['bash', str(scripts / 'fetch-chromium.sh')],
-                                       env={**env, 'TEST_SYNC_HOST': host}, check=True,
-                                       capture_output=True, timeout=30)
+                        attempts = self.job / f'probe-{host}'
+                        probe_env = {**env, 'TEST_SYNC_HOST': host, 'TEST_PROBE_ATTEMPTS': str(attempts),
+                                     'GCLIENT_MAX_ATTEMPTS': '2'}
+                        if host == 'aarch64':
+                            result = subprocess.run(['bash', str(scripts / 'fetch-chromium.sh')],
+                                                    env={**probe_env, 'GCLIENT_MAX_ATTEMPTS': '1'},
+                                                    capture_output=True, timeout=30)
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn(b'gclient host probe failed after 1 attempts', result.stderr)
+                            self.assertIn(b'gperf/linux-amd64', self.deps.read_bytes())
+                            self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'S DEPS')
+                            self.assertEqual(attempts.read_text().splitlines(), ['probe'])
+                            attempts.unlink()
+                        result = subprocess.run(['bash', str(scripts / 'fetch-chromium.sh')],
+                                                env=probe_env, capture_output=True, timeout=30)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        if host == 'aarch64':
+                            self.assertEqual(attempts.read_text().splitlines(), ['probe', 'probe'])
+                        else:
+                            self.assertFalse(attempts.exists())
                         self.assertEqual(self.deps.read_bytes(), expected_deps)
                         self.assertEqual(self.git('ls-files', '-v', 'DEPS'), 'H DEPS')
 
