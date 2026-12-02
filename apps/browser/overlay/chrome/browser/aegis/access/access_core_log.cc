@@ -660,10 +660,8 @@ class ProtectedValues {
     return std::nullopt;
   }
 
-  static std::optional<std::string_view> FindRawQueryAuthority(
+  static std::optional<std::string_view> FindEncodedQueryAuthority(
       std::string_view raw) {
-    if (const auto authority = ExplicitQueryAuthority(raw))
-      return authority;
     for (auto rule :
          {base::UnescapeRule::NORMAL,
           base::UnescapeRule::REPLACE_PLUS_WITH_SPACE}) {
@@ -699,8 +697,12 @@ class ProtectedValues {
       raw.remove_prefix(3);
     // The access-log grammar ends its target at the first space.
     const auto raw_token = raw.substr(0, raw.find(' '));
-    if (const auto authority = FindRawQueryAuthority(raw_token)) {
-      AddExplicitQueryHost(*authority);
+    if (const auto authority = ExplicitQueryAuthority(raw_token)) {
+      AddExplicitQueryHost(*authority, QueryTargetFormat::kLiteralUrl);
+      return;
+    }
+    if (const auto authority = FindEncodedQueryAuthority(raw_token)) {
+      AddExplicitQueryHost(*authority, QueryTargetFormat::kEncodedUrl);
       return;
     }
 
@@ -847,22 +849,27 @@ class ProtectedValues {
     return value;
   }
 
-  enum class QueryTargetFormat { kBare, kUrl, kUrlWithLiteralPath };
+  enum class QueryTargetFormat { kBare, kLiteralUrl, kEncodedUrl };
 
   static std::string_view SelectQueryEndpoint(std::string_view raw,
                                              std::string_view decoded,
                                              QueryTargetFormat format) {
     const bool bare = format == QueryTargetFormat::kBare;
-    const auto literal_userinfo = raw.find('@');
+    // A raw separator can belong to a note when the URL itself was encoded.
+    const auto literal_userinfo = format == QueryTargetFormat::kLiteralUrl
+                                      ? raw.find('@')
+                                      : raw.npos;
     const auto ungrouped = WithoutBracketedQueryUserinfo(decoded);
     if (ungrouped.size() != decoded.size()) {
       const auto raw_group = PrefixBeforeDecodedOffset(
           raw, ungrouped.data() - decoded.data());
-      if (bare || literal_userinfo == raw.npos || raw_group.ends_with('@'))
+      if (literal_userinfo == raw.npos || raw_group.ends_with('@'))
         return BoundQueryEndpoint(ungrouped);
     }
-    if (const auto end = BracketedQueryEndpointEnd(decoded))
+    if (const auto end = BracketedQueryEndpointEnd(decoded);
+        end && (literal_userinfo == raw.npos || raw.starts_with('['))) {
       return decoded.substr(0, *end);
+    }
     if (bare && decoded.starts_with('['))
       return {};
 
@@ -876,10 +883,8 @@ class ProtectedValues {
         return endpoint;
       const auto raw_tail =
           raw.substr(PrefixBeforeDecodedOffset(raw, boundary).size());
-      const bool escaped_userinfo =
-          literal_userinfo != raw.npos &&
-          (boundary == space || format == QueryTargetFormat::kUrlWithLiteralPath);
-      if (!escaped_userinfo && !endpoint.empty() && endpoint.size() == boundary &&
+      if (literal_userinfo == raw.npos && !endpoint.empty() &&
+          endpoint.size() == boundary &&
           (raw_tail.starts_with('+') ||
            endpoint.find_first_of(".:") != endpoint.npos)) {
         return endpoint;
@@ -907,10 +912,8 @@ class ProtectedValues {
             endpoint.starts_with('[') &&
             raw.substr(PrefixBeforeDecodedOffset(raw, start).size())
                 .starts_with('[');
-        if (!bare && !literal_bracketed_host && !suffix.empty() &&
-            (suffix.starts_with(' ') ||
-             format == QueryTargetFormat::kUrlWithLiteralPath) &&
-            literal_userinfo != raw.npos &&
+        if (literal_userinfo != raw.npos && !literal_bracketed_host &&
+            !suffix.empty() &&
             literal_userinfo >= PrefixBeforeDecodedOffset(raw, end).size()) {
           continue;
         }
@@ -920,12 +923,8 @@ class ProtectedValues {
     return BoundQueryEndpoint(decoded);
   }
 
-  void AddExplicitQueryHost(std::string_view raw) {
-    const auto raw_path = raw.find_first_of("/?#\\");
-    const auto format = raw_path == raw.npos
-                            ? QueryTargetFormat::kUrl
-                            : QueryTargetFormat::kUrlWithLiteralPath;
-    raw = raw.substr(0, raw_path);
+  void AddExplicitQueryHost(std::string_view raw, QueryTargetFormat format) {
+    raw = raw.substr(0, raw.find_first_of("/?#\\"));
     const auto decoded = base::UnescapeBinaryURLComponent(
         raw, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
     const auto trimmed = TrimEndpointWhitespace(decoded);

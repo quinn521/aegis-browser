@@ -634,3 +634,4 @@
 0634-access-resolve-query-authority-once.patch
 0635-access-select-one-query-authority.patch
 0636-access-preserve-literal-url-authority-boundaries.patch
+0637-access-retain-query-url-encoding.patch
