@@ -629,3 +629,4 @@
 0629-access-share-query-endpoint-boundaries.patch
 0630-access-keep-bracketed-hosts-distinct-from-paths.patch
 0631-access-bound-bracketed-and-single-label-targets.patch
+0632-access-anchor-query-authority-before-notes.patch

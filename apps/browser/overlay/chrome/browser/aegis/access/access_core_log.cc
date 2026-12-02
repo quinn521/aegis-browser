@@ -717,14 +717,24 @@ class ProtectedValues {
         PrefixBeforeDecodedOffset(encoded, offset + decoded_target.size());
     const auto raw_target =
         raw_end.substr(PrefixBeforeDecodedOffset(encoded, offset).size());
-    AddQueryTarget(decoded_target);
-    AddQueryTarget(raw_target);
-    if (decoded_target.starts_with('[') ||
-        raw_target.find_first_of("/?#\\") != raw_target.npos)
-      return;
     const auto literal_userinfo = raw_target.rfind('@');
-    if (literal_userinfo == raw_target.npos)
+    if (decoded_target.starts_with('[')) {
+      // A literal separator after a closed bracket can end escaped userinfo.
+      // A separator inside brackets belongs to the bracketed token.
+      const auto close = decoded_target.find(']');
+      if (close == decoded_target.npos || literal_userinfo == raw_target.npos ||
+          literal_userinfo <
+              PrefixBeforeDecodedOffset(raw_target, close + 1).size()) {
+        return;
+      }
+    } else {
+      AddQueryTarget(decoded_target);
+      AddQueryTarget(raw_target);
+    }
+    if (raw_target.find_first_of("/?#\\") != raw_target.npos ||
+        literal_userinfo == raw_target.npos) {
       return;
+    }
     const auto endpoint = base::UnescapeBinaryURLComponent(
         raw_target.substr(literal_userinfo + 1),
         base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
@@ -823,7 +833,7 @@ class ProtectedValues {
       const auto endpoint = BoundQueryEndpoint(decoded);
       const auto raw_tail =
           raw.substr(PrefixBeforeDecodedOffset(raw, boundary).size());
-      if (!endpoint.empty() &&
+      if (!endpoint.empty() && endpoint.size() == boundary &&
           (raw_tail.starts_with('+') ||
            endpoint.find_first_of(".:") != endpoint.npos)) {
         return endpoint;
@@ -893,20 +903,26 @@ class ProtectedValues {
   bool HandleBracketedQueryTarget(std::string_view encoded,
                                   std::string_view form_decoded,
                                   std::string_view trimmed) {
-    auto endpoint = WithoutTargetTransport(trimmed);
+    const auto target = WithoutTargetTransport(trimmed);
+    auto endpoint = target;
     auto end = BracketedQueryEndpointEnd(endpoint);
     if (!end) {
-      const auto userinfo = endpoint.rfind("@[", QueryTokenEnd(endpoint));
-      if (userinfo == endpoint.npos ||
-          (endpoint.size() == trimmed.size() &&
-           HasUriScheme(endpoint.substr(0, userinfo)))) {
-        return endpoint.starts_with('[');
+      // An established authority ends the search even if a path follows it.
+      const auto boundary = QueryTokenEnd(target);
+      for (auto userinfo = target.find("@["); userinfo < boundary;
+           userinfo = target.find("@[", userinfo + 2)) {
+        if (target.size() == trimmed.size() &&
+            HasUriScheme(target.substr(0, userinfo))) {
+          break;
+        }
+        endpoint = target.substr(userinfo + 1);
+        end = BracketedQueryEndpointEnd(endpoint);
+        if (end)
+          break;
       }
-      endpoint.remove_prefix(userinfo + 1);
-      end = BracketedQueryEndpointEnd(endpoint);
     }
     if (!end)
-      return true;
+      return false;
     const auto suffix = endpoint.substr(*end);
     if (!suffix.empty() && QueryTokenEnd(suffix) != 0)
       return true;
