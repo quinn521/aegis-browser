@@ -660,17 +660,37 @@ class ProtectedValues {
     return std::nullopt;
   }
 
-  static std::optional<std::string_view> FindEncodedQueryAuthority(
+  enum class QueryTargetFormat { kBare, kLiteralUrl, kEncodedUrl };
+
+  struct QueryAuthority {
+    std::string_view raw;
+    QueryTargetFormat format;
+  };
+
+  static std::optional<QueryAuthority> FindRawQueryAuthority(
       std::string_view raw) {
+    if (const auto authority = ExplicitQueryAuthority(raw))
+      return QueryAuthority{*authority, QueryTargetFormat::kLiteralUrl};
     for (auto rule :
          {base::UnescapeRule::NORMAL,
           base::UnescapeRule::REPLACE_PLUS_WITH_SPACE}) {
       const auto decoded = base::UnescapeBinaryURLComponent(raw, rule);
       const auto trimmed = TrimEndpointWhitespace(decoded);
       if (const auto authority = ExplicitQueryAuthority(trimmed)) {
-        const size_t offset =
-            decoded.find(trimmed) + (authority->data() - trimmed.data());
-        return raw.substr(PrefixBeforeDecodedOffset(raw, offset).size());
+        const auto target = WithoutTargetTransport(trimmed);
+        const size_t start =
+            decoded.find(trimmed) + (target.data() - trimmed.data());
+        const auto url_prefix =
+            target.substr(0, authority->data() - target.data());
+        const auto raw_start = PrefixBeforeDecodedOffset(raw, start).size();
+        const auto raw_end =
+            PrefixBeforeDecodedOffset(raw, start + url_prefix.size()).size();
+        // Padding and transport prefixes do not determine URL spelling.
+        const bool literal =
+            raw.substr(raw_start, raw_end - raw_start) == url_prefix;
+        return QueryAuthority{raw.substr(raw_end),
+                              literal ? QueryTargetFormat::kLiteralUrl
+                                      : QueryTargetFormat::kEncodedUrl};
       }
     }
     return std::nullopt;
@@ -697,12 +717,8 @@ class ProtectedValues {
       raw.remove_prefix(3);
     // The access-log grammar ends its target at the first space.
     const auto raw_token = raw.substr(0, raw.find(' '));
-    if (const auto authority = ExplicitQueryAuthority(raw_token)) {
-      AddExplicitQueryHost(*authority, QueryTargetFormat::kLiteralUrl);
-      return;
-    }
-    if (const auto authority = FindEncodedQueryAuthority(raw_token)) {
-      AddExplicitQueryHost(*authority, QueryTargetFormat::kEncodedUrl);
+    if (const auto authority = FindRawQueryAuthority(raw_token)) {
+      AddExplicitQueryHost(authority->raw, authority->format);
       return;
     }
 
@@ -848,8 +864,6 @@ class ProtectedValues {
     }
     return value;
   }
-
-  enum class QueryTargetFormat { kBare, kLiteralUrl, kEncodedUrl };
 
   static std::string_view SelectQueryEndpoint(std::string_view raw,
                                              std::string_view decoded,
