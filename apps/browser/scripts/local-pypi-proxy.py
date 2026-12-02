@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from contextlib import ExitStack
+from functools import lru_cache
 from html import escape
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -53,6 +54,23 @@ def wheel_url(wheelhouse: Path, wheel: Path) -> str:
     return "/" + quote(wheel.relative_to(wheelhouse).as_posix())
 
 
+def wheel_identity(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=512)
+def wheel_digest(wheel: Path, identity: tuple[int, ...]) -> str:
+    digest = hashlib.sha256()
+    with wheel.open("rb") as stream:
+        if wheel_identity(os.fstat(stream.fileno())) != identity:
+            raise OSError("wheel changed before verification")
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+        if wheel_identity(os.fstat(stream.fileno())) != identity:
+            raise OSError("wheel changed during verification")
+    return digest.hexdigest()
+
+
 class UpstreamWheelLinks(HTMLParser):
     def __init__(self, markup: str, wheelhouse: Path, local: list[Path]) -> None:
         super().__init__()
@@ -78,14 +96,14 @@ class UpstreamWheelLinks(HTMLParser):
         if wheel is None or expected is None:
             return
 
-        digest = hashlib.sha256()
         try:
-            with wheel.open("rb") as stream:
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(block)
+            info = wheel.stat()
+            if not stat.S_ISREG(info.st_mode):
+                return
+            identity = wheel_identity(info)
+            if wheel_digest(wheel, identity) != expected[1].lower() or wheel_identity(wheel.stat()) != identity:
+                return
         except OSError:
-            return
-        if digest.hexdigest() != expected[1].lower():
             return
 
         local_href = f"{wheel_url(self.wheelhouse, wheel)}#{url.fragment}"

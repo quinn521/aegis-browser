@@ -154,30 +154,35 @@ def published_reservation(site, run_id):
     return entries[0] if entries else None
 
 
-def publish_reservation(site, output, run_id, sha, spool, spool_identity, *, handoff_fd=None):
+def require_output_mount(output, output_fd):
+    require(os.path.samestat(os.fstat(output_fd), output.parent.lstat()),
+            'Use the registered producer output mount')
+
+
+def publish_reservation(site, output, run_id, sha, spool, spool_identity, *, output_fd, handoff_fd=None):
     require(published_reservation(site, run_id) is None, f'Android delivery run {run_id} already has a reservation')
+    require_output_mount(output, output_fd)
     nonce = secrets.token_hex(16)
     reservation = site / f'{site_locks.RESERVATION_PREFIX}{run_id}-{sha}-{spool_identity}-{nonce}'
-    # These per-run markers live outside the directories deleted by retirement.
-    # They survive new mount-local device/inode numbers and interrupted cleanup.
+    # Bind both markers to the directories held during compilation. They survive
+    # subsequent mounts of the original volumes and interrupted retirement.
     markers = volume_bindings(reservation, output, spool)
-    with signer_inputs.open_directory(output.parent) as output_fd:
-        bindings = [(markers[0], output_fd)]
-        if spool is not None:
-            require(handoff_fd is not None and os.path.samestat(os.fstat(handoff_fd), spool.parent.stat()),
-                    'Android signing handoff mount changed before reservation')
-            bindings.append((markers[1], handoff_fd))
-        created = []
-        try:
-            for marker, directory_fd in bindings:
-                os.mkdir(marker.name, 0o700, dir_fd=directory_fd)
-                created.append((marker.name, directory_fd))
-            require_volume_bindings(reservation, output, spool)
-            reservation.mkdir(mode=0o700)
-        finally:
-            if not os.path.lexists(reservation):
-                for name, directory_fd in reversed(created):
-                    os.rmdir(name, dir_fd=directory_fd)
+    bindings = [(markers[0], output_fd)]
+    if spool is not None:
+        require(handoff_fd is not None and os.path.samestat(os.fstat(handoff_fd), spool.parent.lstat()),
+                'Android signing handoff mount changed before reservation')
+        bindings.append((markers[1], handoff_fd))
+    created = []
+    try:
+        for marker, directory_fd in bindings:
+            os.mkdir(marker.name, 0o700, dir_fd=directory_fd)
+            created.append((marker.name, directory_fd))
+        require_volume_bindings(reservation, output, spool)
+        reservation.mkdir(mode=0o700)
+    finally:
+        if not os.path.lexists(reservation):
+            for name, directory_fd in reversed(created):
+                os.rmdir(name, dir_fd=directory_fd)
     return reservation
 
 
@@ -376,6 +381,8 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
     require(not operator_vm or os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'), 'The operator VM requires a handoff spool')
     spool, spool_identity = producer_spool(producer['runId'])
     with ExitStack() as directories:
+        out.parent.mkdir(exist_ok=True)
+        output_fd = directories.enter_context(signer_inputs.open_directory(out.parent))
         root_fd = None
         if spool is not None:
             root_fd = directories.enter_context(signer_inputs.open_directory(spool.parent))
@@ -401,6 +408,7 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
             env['AEGIS_CHROMIUM_SITE_LOCK_MODE'] = 'exclusive'
         subprocess.run(['bash', str(ROOT / 'apps/browser/scripts/build-android.sh'), '--app-bundle', plan['profile']],
                        cwd=ROOT, env=env, check=True, pass_fds=() if lock_fd is None else (lock_fd,))
+        require_output_mount(out, output_fd)
         require(source_identity() == identity, 'Android producer source changed during the build')
         require_producer_output(out, producer['runId'], identity['sha'], '.aegis-build-owner')
         files = producer_files(out, plan['profile'])
@@ -425,6 +433,7 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
                 os.fchmod(marker.fileno(), 0o640)
             require_current_spool()
         handoff = {**producer, 'trees': chromium_trees(chromium), 'sha256': digests}
+        require_output_mount(out, output_fd)
         if outputs is not None:
             with outputs.open('a') as stream:
                 stream.write('handoff=' + json.dumps(handoff, separators=(',', ':')) + '\n')
@@ -434,7 +443,7 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
             require_current_spool()
         if not operator_vm:
             publish_reservation(chromium, out, producer['runId'], identity['sha'], spool, spool_identity,
-                                handoff_fd=root_fd)
+                                output_fd=output_fd, handoff_fd=root_fd)
         return handoff
 
 

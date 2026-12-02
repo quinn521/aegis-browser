@@ -352,6 +352,26 @@ class LocalHeadTest(unittest.TestCase):
         self.assertEqual(STABLE_BYTES, self.assert_head_matches_get(local + STABLE_WHEEL))
         self.assertEqual(YANKED_BYTES, self.assert_head_matches_get(local + YANKED_WHEEL))
 
+    def test_unchanged_wheel_is_hashed_once_and_changed_bytes_are_rechecked(self) -> None:
+        QuietHandler.wheel_arch = "x86_64"
+        wheel = self.wheel.with_name(STABLE_WHEEL)
+        wheel.write_bytes(STABLE_BYTES)
+        locally_served = f'href="/simple/demo-package/{STABLE_WHEEL}#sha256={STABLE_HASH}"'.encode()
+        with patch.object(PROXY.hashlib, "sha256", wraps=hashlib.sha256) as hashed:
+            self.assertIn(locally_served, self.assert_head_matches_get("/simple/demo-package/"))
+            self.assertEqual(hashed.call_count, 1)
+            times = wheel.stat()
+            wheel.write_bytes(b"x" * len(STABLE_BYTES))
+            os.utime(wheel, ns=(times.st_atime_ns, times.st_mtime_ns))
+            self.assertNotIn(locally_served, self.assert_head_matches_get("/simple/demo-package/"))
+            self.assertEqual(hashed.call_count, 2)
+            replacement = wheel.with_suffix(".tmp")
+            replacement.write_bytes(STABLE_BYTES)
+            os.utime(replacement, ns=(times.st_atime_ns, times.st_mtime_ns))
+            replacement.replace(wheel)
+            self.assertIn(locally_served, self.assert_head_matches_get("/simple/demo-package/"))
+            self.assertEqual(hashed.call_count, 3)
+
     def test_scoped_cache_does_not_replace_wheel_with_wrong_digest(self) -> None:
         QuietHandler.wheel_arch = "x86_64"
         self.wheel.with_name(YANKED_WHEEL).write_bytes(b"corrupted download")

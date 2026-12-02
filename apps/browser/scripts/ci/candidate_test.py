@@ -211,14 +211,12 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
 
                     def free(path):
                         visited.append(path)
-                        return SimpleNamespace(free=0 if path == log else 2 * 1024**3)
+                        return SimpleNamespace(free=2 * 1024**3 if path is disk else 0)
 
                     with (patch.object(ci.shutil, 'disk_usage', side_effect=free),
                           patch.object(ci.subprocess, 'Popen') as spawn,
                           patch.object(ci.time, 'sleep'),
-                          patch.object(ci.os, 'killpg', create=True),
-                          patch.object(ci.subprocess, 'run'),
-                          patch.object(ci, 'windows_system_executable', return_value='taskkill.exe')):
+                          patch.object(ci, 'stop_candidate_process') as stop):
                         child = spawn.return_value
                         child.poll.side_effect = [None, 0]
                         child.returncode = 0
@@ -228,7 +226,75 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                             child.wait.assert_called()
                         else:
                             ci.run([sys.executable], base, log, disk, 1)
-                        self.assertEqual(visited, [disk, log] if separate else [disk])
+                        self.assertIs(visited[0], disk)
+                        self.assertEqual(len(visited), 2 if separate else 1)
+                        if separate:
+                            stop.assert_called_once_with(child)
+                            if ci.os.name == 'nt':
+                                self.assertEqual(visited[1], log.parent)
+                            else:
+                                self.assertIsInstance(visited[1], int)
+
+    def test_log_rotation_preserves_monitoring_and_monitor_failure_reaps_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            log = base / 'build.log'
+            disk = SimpleNamespace(stat=lambda: SimpleNamespace(st_dev=base.stat().st_dev + 1))
+            for fail in (False, True):
+                with self.subTest(fail=fail):
+                    visited = []
+
+                    def available(volume):
+                        if volume is disk:
+                            if ci.os.name != 'nt':
+                                log.rename(base / 'old.log')
+                            return SimpleNamespace(free=2 * 1024**3)
+                        visited.append(volume)
+                        if fail:
+                            raise OSError('evidence filesystem unavailable')
+                        # The open log or its containing directory survives rotation.
+                        ci.os.stat(volume)
+                        return SimpleNamespace(free=2 * 1024**3)
+
+                    with (patch.object(ci.shutil, 'disk_usage', side_effect=available),
+                          patch.object(ci.subprocess, 'Popen') as spawn,
+                          patch.object(ci, 'stop_candidate_process') as stop,
+                          patch.object(ci.time, 'sleep')):
+                        child = spawn.return_value
+                        child.poll.side_effect = [None, 0]
+                        child.returncode = 0
+                        if fail:
+                            with self.assertRaisesRegex(OSError, 'filesystem unavailable'):
+                                ci.run([sys.executable], base, log, disk, 1)
+                            stop.assert_called_once_with(child)
+                            child.wait.assert_called_once()
+                        else:
+                            ci.run([sys.executable], base, log, disk, 1)
+                            stop.assert_not_called()
+                        self.assertEqual(len(visited), 1)
+                    if ci.os.name != 'nt':
+                        (base / 'old.log').unlink()
+
+    @unittest.skipUnless(ci.os.name == 'posix', 'POSIX process group cleanup')
+    def test_monitor_error_reaps_the_running_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            child_pid = root / 'child.pid'
+            worker = ('import os,sys,time; from pathlib import Path; '
+                      'Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(5)')
+
+            def unavailable(_path):
+                deadline = time.monotonic() + 3
+                while not child_pid.is_file() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(child_pid.is_file())
+                raise OSError('disk monitor unavailable')
+
+            with (patch.object(ci.shutil, 'disk_usage', side_effect=unavailable),
+                  self.assertRaisesRegex(OSError, 'disk monitor unavailable')):
+                ci.run([sys.executable, '-c', worker, child_pid], root, root / 'build.log', root, 1)
+            with self.assertRaises(ChildProcessError):
+                ci.os.waitpid(int(child_pid.read_text()), ci.os.WNOHANG)
 
     def test_desktop_stages_monitor_the_volume_they_write(self):
         for name, upstream in (('mac', False), ('mac', True), ('windows', False)):

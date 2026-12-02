@@ -220,33 +220,39 @@ def windows_system_executable(name):
     return str(executable)
 
 
+def stop_candidate_process(process):
+    if os.name == 'nt':
+        subprocess.run([windows_system_executable('taskkill.exe'), '/PID', str(process.pid), '/T', '/F'], check=False)
+    else:
+        stop_tree = runpy.run_path(str(BROWSER / 'scripts/build_processes.py'))['stop_process_tree']
+        try:
+            stop_tree(process.pid)
+        except ProcessLookupError:
+            pass  # The child may finish while the owned process tree is being inspected.
+
+
 def run(command, cwd, log, disk_path, minimum, *, allow_path_lookup=True, site_fd=None):
     argv = command_argv(command, allow_path_lookup=allow_path_lookup)
     with log.open('w', encoding='utf-8') as stream:
         volumes = [disk_path]
         if disk_path.stat().st_dev != os.fstat(stream.fileno()).st_dev:
-            volumes.append(log)
+            volumes.append(log.parent if os.name == 'nt' else stream.fileno())
         options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
         if site_fd is not None:
             options.update(pass_fds=(site_fd,), env={**os.environ, 'AEGIS_CHROMIUM_SITE_LOCK_FD': str(site_fd),
                                                     'AEGIS_CHROMIUM_SITE_LOCK_MODE': 'exclusive'})
         process = subprocess.Popen(argv, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, shell=False, **options)
-        started = time.monotonic()
-        while process.poll() is None:
-            if any(shutil.disk_usage(path).free < minimum * 1024**3 for path in volumes) or time.monotonic() - started > 23 * 3600:
-                if os.name == 'nt':
-                    subprocess.run([windows_system_executable('taskkill.exe'), '/PID',
-                                    str(process.pid), '/T', '/F'], check=False)
-                else:
-                    import signal
-                    os.killpg(process.pid, signal.SIGTERM)
-                    try:
-                        process.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
-                raise RuntimeError('空间不足或执行超时，已停止并保留全部文件')
-            time.sleep(2)
+        try:
+            started = time.monotonic()
+            while process.poll() is None:
+                if (any(shutil.disk_usage(volume).free < minimum * 1024**3 for volume in volumes)
+                        or time.monotonic() - started > 23 * 3600):
+                    raise RuntimeError('空间不足或执行超时，已停止并保留全部文件')
+                time.sleep(2)
+        except BaseException:
+            stop_candidate_process(process)
+            process.wait()
+            raise
         if process.returncode:
             raise RuntimeError(f'命令退出 {process.returncode}，见 {log.name}')
 

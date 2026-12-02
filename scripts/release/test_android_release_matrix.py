@@ -657,6 +657,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     delivery.compile_bundle(alpha)
                 self.assertEqual(commands, [])
                 link.unlink()
+                link.mkdir()
                 with mock.patch.dict('os.environ', {'RUNNER_NAME': 'other-runner'}):
                     with self.assertRaisesRegex(ValueError, 'admitted runner'):
                         delivery.compile_bundle(alpha)
@@ -981,6 +982,41 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 self.assertEqual(list(out.parent.glob('.aegis-output-binding-*')), [])
                 self.assertEqual(list((root / 'original').glob('.aegis-handoff-binding-*')), [])
 
+    def test_compile_keeps_the_output_volume_that_produced_the_bundle(self):
+        for shared in (False, True):
+            with self.subTest(shared=shared), tempfile.TemporaryDirectory() as temp:
+                site = Path(temp).resolve()
+                out = site / 'src/out/AegisAndroidDelivery-41-1'
+                (out / 'apks').mkdir(parents=True)
+                (out / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
+                with zipfile.ZipFile(out / 'apks/ChromePublic.aab', 'x') as bundle:
+                    bundle.writestr('BundleConfig.pb', b'fixture')
+                share = site / 'shared'
+                share.mkdir()
+                env = {'AEGIS_ANDROID_HANDOFF_ROOT': str(share)} if shared else {}
+                identity = {'sha': SHA, 'version': VERSION, 'build': BUILD}
+                producer = {'source': identity, 'runId': '41'}
+                original = site / 'original-out'
+
+                def switch_output(_site):
+                    # The producer and handoff hashes have already been computed.
+                    out.parent.rename(original)
+                    out.parent.mkdir()
+                    return {'chromium': SHA, 'v8': TREE}
+
+                with (mock.patch.dict(os.environ, env, clear=True),
+                      mock.patch.object(delivery.subprocess, 'run'),
+                      mock.patch.object(delivery, 'source_identity', return_value=identity),
+                      mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['test-share', '/']),
+                      mock.patch.object(delivery, 'chromium_trees', side_effect=switch_output),
+                      self.assertRaisesRegex(ValueError, 'producer output mount')):
+                    delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, site, out, None)
+                self.assertIsNone(delivery.published_reservation(site, 41))
+                self.assertEqual(list(out.parent.iterdir()), [])
+                self.assertEqual(list(original.glob('.aegis-output-binding-*')), [])
+                self.assertEqual(list(share.glob('.aegis-handoff-binding-*')), [])
+                self.assertTrue((original / out.name / 'apks/ChromePublic.aab').is_file())
+
     @unittest.skipUnless(os.name == 'posix', 'POSIX process termination and site lock')
     def test_interrupted_compile_can_release_only_an_unadmitted_handoff(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1099,7 +1135,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 self.assertTrue(output.exists())
                 marker.write_text(f'41\n{SHA}\n')
                 marker = marker.rename(output / '.aegis-build-owner')
-                reservation = delivery.publish_reservation(root, output, 41, SHA, None, 'local')
+                with delivery.signer_inputs.open_directory(output.parent) as output_fd:
+                    reservation = delivery.publish_reservation(root, output, 41, SHA, None, 'local', output_fd=output_fd)
                 # Model a non-recursive site bind: same site and lock, different
                 # src/out view, with neither the producer nor its marker visible.
                 visible = output.parent
@@ -1129,9 +1166,10 @@ class DeliveryCommandMatrix(unittest.TestCase):
                       mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['sign-share', '/']) as mount):
                     slot, mount_identity = delivery.producer_spool(41)
                     delivery.release_reservation(reservation, output, None)
-                    with delivery.signer_inputs.open_directory(spool) as root_fd:
+                    with (delivery.signer_inputs.open_directory(spool) as root_fd,
+                          delivery.signer_inputs.open_directory(output.parent) as output_fd):
                         reservation = delivery.publish_reservation(root, output, 41, SHA, slot, mount_identity,
-                                                                   handoff_fd=root_fd)
+                                                                   output_fd=output_fd, handoff_fd=root_fd)
                     slot.mkdir()
                     (slot / '.aegis-producer').write_text(marker.read_text())
                     (slot / 'unsigned.aab').write_bytes(b'unmodified')
