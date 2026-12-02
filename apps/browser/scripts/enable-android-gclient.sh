@@ -14,11 +14,11 @@ enable_android_gclient() {
     0:|1:--verified-sync) ;;
     *) echo "Usage: enable-android-gclient.sh [--verified-sync]" >&2; return 2 ;;
   esac
+  if [[ "${GCLIENT_FILE-.gclient}" != .gclient ]]; then
+    echo "Android setup requires GCLIENT_FILE=.gclient." >&2
+    return 1
+  fi
   if [[ "${1:-}" == --verified-sync ]]; then
-    if [[ "${GCLIENT_FILE-.gclient}" != .gclient ]]; then
-      echo "Verified Android sync requires GCLIENT_FILE=.gclient." >&2
-      return 1
-    fi
     CHROMIUM_ROOT="$(python3 -ISB -c 'from pathlib import Path
 from runpy import run_path
 import os, sys

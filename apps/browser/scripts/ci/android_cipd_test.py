@@ -566,6 +566,12 @@ if [ "$1" = getdep ]; then
   test "$2" = --var=aegis_sync_host && test "$GCLIENT_FILE" = .gclient || exit 5
   test "$PWD" != "$CHROMIUM_ROOT" || exit 6
   grep -Fq "Var('host_cpu')" DEPS || exit 7
+  if [ -n "${TEST_REPLACE_SITE:-}" ]; then
+    python3 -ISB -c 'import os, sys
+site = sys.argv[1]
+os.rename(site, site + ".retired")
+os.rename(site + ".next", site)' "$TEST_REPLACE_SITE"
+  fi
   if [ -n "${TEST_MOVE_ALIAS:-}" ]; then
     python3 -ISB -c 'import os, sys; os.replace(sys.argv[1] + ".next", sys.argv[1])' "$TEST_MOVE_ALIAS"
   fi
@@ -689,6 +695,23 @@ PYTHON"""),
                 self.assertEqual(list(other_site.iterdir()), [])
                 self.assertEqual((scripts.parent / '.chromium-root').read_text().strip(), str(self.site))
 
+                moving_site = self.job / 'moving-site'
+                moving_site.mkdir()
+                (moving_site / 'src/.git').mkdir(parents=True)
+                (moving_site / '.gclient-other').write_text(desktop)
+                (moving_site / 'proxy.pid').touch()
+                replacement = moving_site.with_suffix('.next')
+                replacement.mkdir()
+                replacement_lock = replacement / '.aegis-cipd.lock'
+                with replacement_lock.open('a+') as replacement_handle:
+                    fcntl.flock(replacement_handle, fcntl.LOCK_EX)
+                    swapped = subprocess.run(command, env={**env, 'CHROMIUM_ROOT': str(moving_site),
+                                             'TEST_REPLACE_SITE': str(moving_site), 'GCLIENT_MAX_ATTEMPTS': '1'},
+                                             capture_output=True, timeout=30)
+                    self.assertNotEqual(swapped.returncode, 0)
+                    self.assertIn(b'site or sync lock was replaced', swapped.stderr)
+                    self.assertEqual([child.name for child in moving_site.iterdir()], ['.aegis-cipd.lock'])
+
                 # Seed a distinct Android commit and tag in an offline mirror.
                 mirror = self.job / 'chromium-mirror'
                 subprocess.run(['git', 'clone', '-q', str(self.source), str(mirror)], check=True)
@@ -717,6 +740,8 @@ PYTHON"""),
                 self.assertEqual(bootstrap.returncode, 0, bootstrap.stderr + bootstrap.stdout)
                 self.assertEqual(cipd.run_tool(['git', '-C', str(cold / 'src'), 'rev-parse', 'HEAD']).strip(),
                                  android_commit)
+                self.assertIn(b'android.md#verify-cipd-tool-payloads', bootstrap.stdout)
+                self.assertNotIn(b'pnpm --filter @gcsa-aegis/browser apply-patches', bootstrap.stdout)
                 self.check_android_pin_transitions(cold, cold_env, command,
                                                    (product / 'CHROMIUM_COMMIT').read_text(),
                                                    android_commit, expected_deps)
@@ -860,6 +885,12 @@ PYTHON"""),
         self.assertEqual(deps.read_bytes(), clean)
 
         config = site / '.gclient-other'
+        for names in (['sibling'], ['src', 'src']):
+            config.write_text('solutions = ' + repr([{'name': name} for name in names]))
+            rejected = fetch()
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b'exactly one src solution', rejected.stderr)
+            self.assertEqual(git('rev-parse', 'HEAD'), android_commit)
         android = {'name': 'src', 'custom_vars': {'checkout_android': True}}
         for name, value in [('host_cpu', 'arm64'), ('host_os', 'mac'), ('checkout_x64', False),
                             ('checkout_linux', 'False'), ('non_git_source', False)]:
@@ -981,7 +1012,7 @@ PYTHON"""),
         self.assertEqual(config.read_text(), unknown)
 
     @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
-    def test_verified_sync_refuses_alternate_gclient_before_editing_or_locking(self):
+    def test_android_setup_refuses_alternate_gclient_before_editing_or_locking(self):
         with patch.dict(os.environ, {'GCLIENT_FILE': '.gclient-other'}):
             config, enable = self.migration_fixture()
             config.write_text("solutions = [{'name': 'src'}]\n")
@@ -990,11 +1021,12 @@ PYTHON"""),
             before = (config.read_bytes(), alternate.read_bytes())
             lock = self.site / '.aegis-cipd.lock'
             lock.unlink()
-            result = enable('--verified-sync', check=False)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(b'GCLIENT_FILE=.gclient', result.stderr)
-            self.assertEqual((config.read_bytes(), alternate.read_bytes()), before)
-            self.assertFalse(lock.exists())
+            for args in ((), ('--verified-sync',)):
+                result = enable(*args, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b'GCLIENT_FILE=.gclient', result.stderr)
+                self.assertEqual((config.read_bytes(), alternate.read_bytes()), before)
+                self.assertFalse(lock.exists())
 
     @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
     def test_verified_sync_validates_the_whole_configuration_before_editing(self):

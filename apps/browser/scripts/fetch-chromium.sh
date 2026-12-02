@@ -29,17 +29,34 @@ if ! command -v gclient >/dev/null; then
 fi
 
 mkdir -p "$CHROMIUM_ROOT"
+cd -P -- "$CHROMIUM_ROOT"
+CHROMIUM_ROOT="$PWD"
 if [[ "$host_os" == Linux ]]; then
   # Hold the gclient site for the entire sync, including bootstrap and retries.
-  CHROMIUM_ROOT="$(cd -- "$CHROMIUM_ROOT" && pwd -P)"
-  lock_chromium_cipd_site
-  if [[ -L "$CHROMIUM_ROOT/src" ]]; then
+  CHROMIUM_ROOT=. lock_chromium_cipd_site
+  if [[ -L src ]]; then
     echo "Linux Chromium sync requires a real src directory." >&2
     exit 1
   fi
 fi
+# All checkout operations run relative to this process's original site cwd.
+# Refuse a stale published path or a replaced lock before handing it to tools.
+require_current_site() {
+  [[ "$host_os" == Linux ]] || return 0
+  python3 -ISB - "$CHROMIUM_ROOT" <<'PYTHON'
+import os, sys
+try:
+    current = (os.path.samefile(".", sys.argv[1]) and
+               os.path.samestat(os.fstat(8), os.lstat(".aegis-cipd.lock")))
+except OSError:
+    current = False
+if not current:
+    sys.exit("Chromium site or sync lock was replaced; stopping sync")
+PYTHON
+}
+
 write_gclient_config() {
-  cat > "$CHROMIUM_ROOT/.gclient" <<EOF
+  cat > .gclient <<EOF
 solutions = [
   {
     "name": "src",
@@ -57,6 +74,7 @@ git_retry() {
   local max="${FETCH_MAX_ATTEMPTS:-8}"
   local delay=5
   while true; do
+    require_current_site || return 1
     echo "→ git $*  (attempt ${attempt}/${max})"
     if git -c http.version=HTTP/1.1 \
       -c http.postBuffer=524288000 \
@@ -78,31 +96,30 @@ git_retry() {
 
 bootstrap_src_shallow() {
   if [[ ! -f "$site_config" ]]; then write_gclient_config; fi
-  if [[ -L "$CHROMIUM_ROOT/src" || ( -d "$CHROMIUM_ROOT/src" &&
-        -n "$(find "$CHROMIUM_ROOT/src" -mindepth 1 -maxdepth 1 -print -quit)" ) ]]; then
+  if [[ -L src || ( -d src &&
+        -n "$(find src -mindepth 1 -maxdepth 1 -print -quit)" ) ]]; then
     echo "Refusing to bootstrap over an existing Chromium src directory." >&2
     return 1
   fi
-  mkdir -p "$CHROMIUM_ROOT/src"
-  cd "$CHROMIUM_ROOT/src"
-  git init
-  git remote add origin "$CHROMIUM_SRC_URL"
+  mkdir -p src
+  git -C src init
+  git -C src remote add origin "$CHROMIUM_SRC_URL"
   # Shallow tag only — avoids multi-GB full history transfer that dies mid-proxy.
-  git_retry fetch --depth 1 --no-tags origin "refs/tags/${VERSION}:refs/tags/${VERSION}"
-  git checkout --force "$COMMIT"
+  git_retry -C src fetch --depth 1 --no-tags origin "refs/tags/${VERSION}:refs/tags/${VERSION}"
+  git -C src checkout --force "$COMMIT"
   # Confirm pin
   local head
-  head="$(git rev-parse HEAD)"
+  head="$(git -C src rev-parse HEAD)"
   if [[ "$head" != "$COMMIT" ]]; then
     echo "ERROR: checked out $head, expected $COMMIT"
     exit 1
   fi
-  echo "src @ $(git rev-parse --short HEAD) (shallow tag ${VERSION})"
+  echo "src @ $(git -C src rev-parse --short HEAD) (shallow tag ${VERSION})"
 }
 
 prepare_linux_deps() {
   local index_flag
-  index_flag="$(python3 -ISB - "$CHROMIUM_ROOT/src" "$1" <<'PYTHON'
+  index_flag="$(python3 -ISB - src "$1" <<'PYTHON'
 from pathlib import Path
 import subprocess
 import sys
@@ -129,20 +146,19 @@ if current != wanted:
 print("--skip-worktree" if wanted != committed else "--no-skip-worktree")
 PYTHON
 )"
-  git -C "$CHROMIUM_ROOT/src" update-index --no-assume-unchanged -- DEPS
-  git -C "$CHROMIUM_ROOT/src" update-index "$index_flag" -- DEPS
+  git -C src update-index --no-assume-unchanged -- DEPS
+  git -C src update-index "$index_flag" -- DEPS
 }
 
 update_src_to_pin() {
-  cd "$CHROMIUM_ROOT/src"
   if [[ ! -f "$site_config" ]]; then
     write_gclient_config
   fi
   echo "Updating existing checkout to $COMMIT..."
   local current
-  current="$(git rev-parse --verify HEAD 2>/dev/null || true)"
+  current="$(git -C src rev-parse --verify HEAD 2>/dev/null || true)"
   if [[ -n "$tool_arch" && -n "$current" && "$current" != "$COMMIT" ]]; then
-    if ! git diff --quiet HEAD -- . ':(exclude)DEPS'; then
+    if ! git -C src diff --quiet HEAD -- . ':(exclude)DEPS'; then
       echo "Refusing to switch Chromium revisions with local changes in src." >&2
       return 1
     fi
@@ -150,16 +166,16 @@ update_src_to_pin() {
     # Restore only the known gperf substitution before switching revisions.
     prepare_linux_deps x64
   fi
-  git remote set-url origin "$CHROMIUM_SRC_URL" || true
+  git -C src remote set-url origin "$CHROMIUM_SRC_URL" || true
   if [[ "$current" == "$COMMIT" ]]; then
     echo "src already at $COMMIT"
     return 0
   fi
-  if ! git cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
-    git_retry fetch --depth 1 --no-tags origin "refs/tags/${VERSION}:refs/tags/${VERSION}" \
-      || git_retry fetch --depth 1 origin "$COMMIT"
+  if ! git -C src cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
+    git_retry -C src fetch --depth 1 --no-tags origin "refs/tags/${VERSION}:refs/tags/${VERSION}" \
+      || git_retry -C src fetch --depth 1 origin "$COMMIT"
   fi
-  git checkout --detach "$COMMIT"
+  git -C src checkout --detach "$COMMIT"
 }
 
 run_gclient_with_retries() {
@@ -169,6 +185,7 @@ run_gclient_with_retries() {
   local max="${GCLIENT_MAX_ATTEMPTS:-6}"
   local delay=15
   while true; do
+    require_current_site || return 1
     printf '→ %s (attempt %s/%s)\n' "$operation" "$attempt" "$max" >&2
     if "$@"; then
       return 0
@@ -226,8 +243,11 @@ target_cpu = config.get("target_cpu", [])
 default = "android" in target_os
 linux = not config.get("target_os_only") or bool({"linux", "unix"}.intersection(target_os))
 x64 = not config.get("target_cpu_only") or "x64" in target_cpu
+solutions = config.get("solutions", [])
+if sum(solution["name"] == "src" for solution in solutions) != 1:
+    sys.exit("Selected gclient configuration must contain exactly one src solution")
 profile = "desktop"
-for solution in config.get("solutions", []):
+for solution in solutions:
     variables = solution.get("custom_vars") or {}
     selected = variables.get("checkout_android", default)
     if not isinstance(selected, bool) and selected not in ("True", "False"):
@@ -249,13 +269,13 @@ print(profile)
 
 sync_checkout() {
   prepare_vpython_network || return
+  require_current_site || return
   gclient sync --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"
 }
 
 run_fetch() {
-  cd "$CHROMIUM_ROOT"
 
-  if [[ "$SYNC_ONLY" -eq 1 && ! -d "$CHROMIUM_ROOT/src/.git" ]]; then
+  if [[ "$SYNC_ONLY" -eq 1 && ! -d src/.git ]]; then
     echo "No checkout found; refusing --sync-only. Run without the flag first."
     exit 1
   fi
@@ -266,7 +286,7 @@ run_fetch() {
   case "$config_name" in
     ''|.|..|*/*) echo "GCLIENT_FILE must name a configuration file in $CHROMIUM_ROOT" >&2; return 1 ;;
   esac
-  local site_config="$CHROMIUM_ROOT/$config_name"
+  local site_config="./$config_name"
   if [[ ! -f "$site_config" && ( "$config_name" != .gclient || -e "$site_config" || -L "$site_config" ) ]]; then
     echo "Missing or invalid gclient configuration: $site_config" >&2
     return 1
@@ -308,13 +328,19 @@ run_fetch() {
     fi
     if [[ "$tool_arch" == arm64 ]]; then
       local site_profile="$profile"
-      if [[ "$config_name" != .gclient && -f "$CHROMIUM_ROOT/.gclient" ]]; then
+      if [[ "$config_name" != .gclient && -f .gclient ]]; then
         site_profile="$(read_sync_profile .gclient)"
       fi
       if [[ "$profile" != desktop || "$site_profile" != desktop ]]; then
         echo "Android sync requires Linux x64 gclient and CIPD; select the x64 launchers before syncing." >&2
         return 1
       fi
+    fi
+  elif [[ -f "$site_config" ]]; then
+    profile="$(read_sync_profile "$config_name")"
+    if [[ "$profile" != desktop ]]; then
+      echo "Android sync requires Linux." >&2
+      return 1
     fi
   fi
 
@@ -335,24 +361,30 @@ print(pin["version"], pin["commit"])
   echo "Pinned Chromium $VERSION @ $COMMIT"
   echo "Checkout root: $CHROMIUM_ROOT"
   echo "src remote: $CHROMIUM_SRC_URL"
-  echo "$CHROMIUM_ROOT" > "$MARKER"
-  if [[ ! -d "$CHROMIUM_ROOT/src/.git" ]]; then
+  require_current_site
+  if [[ ! -d src/.git ]]; then
     echo "Bootstrapping chromium src (shallow tag ${VERSION})..."
     bootstrap_src_shallow
   else
     update_src_to_pin
   fi
 
-  cd "$CHROMIUM_ROOT"
   echo "gclient sync to src@$COMMIT (deps still come from googlesource; proxy helps)..."
 
+  require_current_site
   if [[ -n "$tool_arch" ]]; then
     prepare_linux_deps "$tool_arch"
   fi
 
   run_gclient_with_retries 'gclient sync' sync_checkout
 
+  require_current_site
+  echo "$CHROMIUM_ROOT" > "$MARKER"
   echo "Chromium tree ready at $CHROMIUM_ROOT/src"
+  if [[ "$profile" == android ]]; then
+    echo "Verify installed Android tools using apps/browser/docs/android.md#verify-cipd-tool-payloads"
+    return 0
+  fi
   echo "Next:"
   echo "  pnpm --filter @gcsa-aegis/browser apply-patches"
   echo "  pnpm --filter @gcsa-aegis/browser build"
