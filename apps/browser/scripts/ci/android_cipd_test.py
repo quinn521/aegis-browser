@@ -1809,6 +1809,17 @@ deps = {'src/tool': {'dep_type': 'cipd', 'packages': [
                 self.assertEqual(cipd.scoped_git_trust(self.source, 'git', env), exact)
                 self.assertEqual(self.verify()['sourceHead'], self.commit_id)
 
+    def test_exact_checkout_trust_uses_gits_path_expansion(self):
+        config = self.job / 'path trust.gitconfig'
+        self.git('config', '--file', str(config), 'safe.directory', '~/CI Checkout/src')
+        expanded = Path(self.git('config', '--file', str(config), '--type=path', '--get', 'safe.directory'))
+        self.assertTrue(expanded.is_absolute())
+        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        with patch.dict(os.environ, {**env, 'GIT_CONFIG_GLOBAL': str(config)}, clear=True):
+            self.assertEqual(cipd.scoped_git_trust(expanded, 'git', env),
+                             ['-c', 'safe.directory=', '-c', f'safe.directory={expanded.as_posix()}'])
+            self.assertEqual(cipd.scoped_git_trust(expanded.parent, 'git', env), ['-c', 'safe.directory='])
+
     def test_profiles_select_runtime_and_packaging_tools(self):
         pins = json.loads(cipd.PINS.read_text())
         for profile in ('apk', 'internal', 'aab'):

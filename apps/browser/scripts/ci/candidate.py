@@ -96,6 +96,9 @@ def series(directory):
 
 
 def verify_repository_indexes(source, *, android):
+    if android:
+        guard = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+        guard['require_patch_v8'](source.parent, source / 'v8')
     for repository in (source, source / 'v8'):
         if Path(git(repository, 'rev-parse', '--show-toplevel')).resolve() != repository:
             raise ValueError('构建依赖缺少独立 Git 来源，不能借用父仓库身份：' + str(repository))

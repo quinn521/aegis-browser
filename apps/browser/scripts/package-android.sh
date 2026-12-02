@@ -27,6 +27,7 @@ caller_source="$SRC"
 source_site="${SRC%/*}"
 # Prefer the registered checkout view, including any nested output mounts.
 registered=""
+packaging_site=""
 if [[ -d "$CHROMIUM_ROOT" ]]; then
   CHROMIUM_ROOT="$(cd -P -- "$CHROMIUM_ROOT" && pwd -P)"
   for checkout in "$CHROMIUM_ROOT/src" "$CHROMIUM_ROOT/src.next"; do
@@ -39,6 +40,7 @@ fi
 if [[ -n "$registered" ]]; then
   require_unmounted_chromium_source "$registered"
   lock_chromium_cipd_site shared
+  packaging_site="$CHROMIUM_ROOT"
   require_unmounted_chromium_source "$registered"
   if [[ -L "$registered" || ! "$SRC" -ef "$registered" ]]; then
     echo "Registered Android packaging checkout changed: $registered" >&2
@@ -49,6 +51,7 @@ else
   if [[ "${SRC##*/}" == src || "${SRC##*/}" == src.next ]] &&
      [[ -e "$source_site/.gclient" || -e "$source_site/.aegis-cipd.lock" ]]; then
     CHROMIUM_ROOT="$source_site" lock_chromium_cipd_site shared
+    packaging_site="$source_site"
     require_unmounted_chromium_source "$SRC"
   fi
 fi
@@ -85,6 +88,17 @@ esac
 
 APK_DIR="$OUT/apks"
 APK_SRC="$APK_DIR/ChromePublic.apk"
+require_apk_mount_view() {
+  if [[ -n "$packaging_site" && -r /proc/self/mountinfo ]]; then
+    python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$packaging_site" "$APK_SRC" <<'PY'
+from pathlib import Path
+from runpy import run_path
+import sys
+run_path(sys.argv[1])['require_registered_mount_view'](Path(sys.argv[2]), Path(sys.argv[3]))
+PY
+  fi
+}
+require_apk_mount_view
 if [[ ! -d "$APK_DIR" || -L "$APK_DIR" ]] || \
    [[ "$(cd "$APK_DIR" 2>/dev/null && pwd -P)" != "$APK_DIR" ]]; then
   echo "Android APK directory must be a real child of OUT: $APK_DIR" >&2
@@ -202,6 +216,8 @@ if [[ "${AEGIS_ALLOW_DIRTY_IDENTITY:-0}" == "1" ]]; then
   identity_args+=(--allow-dirty)
 fi
 CHROMIUM_SRC="$SRC" AEGIS_IDENTITY_TARGET=android node "$ROOT_DIR/scripts/write-build-identity.mjs" "${identity_args[@]}"
+
+require_apk_mount_view
 
 STAGED_OUTPUTS=(
   "$STAGED_APK"

@@ -5,7 +5,7 @@ import io
 import json
 import re
 import shlex
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from types import SimpleNamespace
 import subprocess
 import sys
@@ -145,7 +145,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             self.assertFalse((mounted.parent / '.aegis-cipd.lock').exists())
 
     def test_mounted_solution_requires_its_registered_root(self):
-        source = PurePosixPath('/mnt/candidate source')
+        source = Path('/mnt/candidate source')
         mountinfo = b'38 29 8:1 /src /mnt/candidate\\040source rw - ext4 /dev/root rw\n'
         with (patch.dict(ci.os.environ, {}, clear=True), patch.object(sys, 'platform', 'linux'),
               patch.object(Path, 'open', return_value=io.BytesIO(mountinfo)),

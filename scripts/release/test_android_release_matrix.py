@@ -1180,6 +1180,19 @@ class DeliveryCommandMatrix(unittest.TestCase):
                               'runner_id': None, 'runner_name': None, 'steps': []}
                     with (mock.patch.object(delivery.release, '_get_run', return_value=run),
                           mock.patch.object(delivery.release, '_get_jobs', return_value=[job, signer])):
+                        other = site / 'other-checkout'
+                        other.mkdir(exist_ok=True)
+                        wrong_lock = other / '.aegis-cipd.lock'
+                        with mock.patch.dict(os.environ, {'CHROMIUM_ROOT': str(other)}):
+                            with self.assertRaisesRegex(ValueError, 'registered producer site'):
+                                delivery.recover_failed_compile(41)
+                            self.assertFalse(wrong_lock.exists())
+                            wrong_lock.touch()
+                            try:
+                                with self.assertRaisesRegex(ValueError, 'prove ownership'):
+                                    delivery.recover_failed_compile(41)
+                            finally:
+                                wrong_lock.unlink()
                         if committed:
                             reservation, = reservations
                             with self.assertRaisesRegex(ValueError, 'delivery run 41'):

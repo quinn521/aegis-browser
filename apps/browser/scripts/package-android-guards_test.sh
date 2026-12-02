@@ -211,7 +211,27 @@ for marker in absent present; do
   fi
   grep -F 'registered site for a mounted Android source' "$root/patch-alias.log"
 done
-printf 'PASS: mounted APK identity, destination isolation and patch-site selection\n'
+# A non-recursive site bind has the same lock and src inode, but hides
+# the producer's separate output mount. Only complete views can copy this APK.
+mkdir -p "$root/site-view" "$root/live-out/AegisAndroid/apks" "$root/recursive-view"
+printf 'current mounted APK\n' > "$root/live-out/AegisAndroid/apks/ChromePublic.apk"
+mount --bind "$root/live-out" "$CHROMIUM_ROOT/src/out"
+mount --bind "$CHROMIUM_ROOT" "$root/site-view"
+mount --rbind "$CHROMIUM_ROOT" "$root/recursive-view"
+if CHROMIUM_ROOT="$root/site-view" CHROMIUM_SRC="$root/site-view/src" \
+    EXPECTED_CHROMIUM_SRC="$root/site-view/src" FAKE_NODE_REACHED="$root/stale-view-node" \
+    DIST_DIR="$root/stale-dist" bash "$scripts/package-android.sh" > "$root/stale-view.log" 2>&1; then
+  echo 'Site alias packaged the APK underneath the output mount' >&2
+  exit 1
+fi
+grep -F 'registered Android mount view' "$root/stale-view.log"
+[[ ! -e "$root/stale-view-node" && ! -e "$root/stale-dist" ]]
+for name in chromium recursive-view; do
+  CHROMIUM_ROOT="$root/$name" CHROMIUM_SRC="$root/$name/src" EXPECTED_CHROMIUM_SRC="$root/$name/src" \
+    DIST_DIR="$root/$name-dist" bash "$scripts/package-android.sh"
+  cmp "$root/$name-dist/GCSA-aegis.apk" "$root/live-out/AegisAndroid/apks/ChromePublic.apk"
+done
+printf 'PASS: mounted APK identity, whole-site output views and patch-site selection\n'
 MOUNT_CASE
   else
     echo 'SKIP: private mount namespace unavailable'

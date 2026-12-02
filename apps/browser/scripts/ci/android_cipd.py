@@ -86,33 +86,72 @@ def require_unmounted_source(source):
         raise ValueError('Set CHROMIUM_ROOT to the registered site for a mounted Android source')
 
 
+def mount_alias_paths(directory, entry, mounts):
+    """Map a directory into the other mount views of its filesystem."""
+    device = f'{os.major(entry.st_dev)}:{os.minor(entry.st_dev)}'.encode()
+    same_device = [(root, target) for dev, root, target in mounts if dev == device]
+    seen = {directory}
+    for root, target in same_device:
+        if directory.is_relative_to(target):
+            physical = root / directory.relative_to(target)
+            for other_root, other_target in same_device:
+                if physical.is_relative_to(other_root):
+                    alias = other_target / physical.relative_to(other_root)
+                    if alias not in seen:
+                        seen.add(alias)
+                        yield alias
+
+
+def same_visible_entry(path, entry):
+    try:
+        return os.path.samestat(path.stat(), entry)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def require_registered_mount_view(site, path, *, mounts=None):
+    """A site bind must expose the producer's nested mounts used by this path."""
+    if not sys.platform.startswith('linux'):
+        return
+    mounts = list(linux_mounts()) if mounts is None else mounts
+    relative = path.relative_to(site)
+    site_entry = site.stat()
+    for alias in mount_alias_paths(site, site_entry, mounts):
+        alternate = alias / relative
+        nested = [target for _, _, target in mounts
+                  if target != alias and target.is_relative_to(alias) and alternate.is_relative_to(target)]
+        if nested and same_visible_entry(alias, site_entry):
+            for target in nested:
+                if not same_visible_entry(site / target.relative_to(alias), target.stat()):
+                    raise ValueError(f'Use the registered Android mount view for {path}')
+
+
+def require_patch_v8(site, v8):
+    if v8.is_symlink() or not v8.is_dir():
+        raise ValueError('V8 checkout must be a physical directory owned by the patch site')
+    if not sys.platform.startswith('linux'):
+        return
+    mounts = list(linux_mounts())
+    require_registered_mount_view(site, v8, mounts=mounts)
+    if any(target == v8 for _, _, target in mounts):
+        # A dedicated V8 volume can be mounted at its registered location.
+        # Refuse a shared checkout with another physical parent.
+        entry, parent_entry = v8.stat(), v8.parent.stat()
+        for alias in mount_alias_paths(v8, entry, mounts):
+            if (same_visible_entry(alias, entry) and
+                    (alias.name != v8.name or not same_visible_entry(alias.parent, parent_entry))):
+                raise ValueError('V8 checkout is mounted from outside its registered patch site')
+
+
 def require_external_snapshot(parent, site, source):
     message = 'Use a private job directory outside the Chromium installation for tool snapshots'
     if parent.is_relative_to(site) or parent.is_relative_to(source):
         raise ValueError(message)
-    if not sys.platform.startswith('linux'):
-        return
-    info = parent.stat()
-    device = f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}'.encode()
-    mounts = [(root, target) for dev, root, target in linux_mounts() if dev == device]
-    # Map the job directory through other mounts of the same filesystem. Its
-    # inode must actually be visible inside the installation: an overmount
-    # can hide a path suggested by the mount table.
-    for root, target in mounts:
-        if not parent.is_relative_to(target):
-            continue
-        physical = root / parent.relative_to(target)
-        for other_root, other_target in mounts:
-            if not physical.is_relative_to(other_root):
-                continue
-            alias = other_target / physical.relative_to(other_root)
-            if alias.is_relative_to(site) or alias.is_relative_to(source):
-                try:
-                    visible = alias.stat()
-                except (FileNotFoundError, NotADirectoryError):
-                    continue
-                if os.path.samestat(info, visible):
-                    raise ValueError(message)
+    if sys.platform.startswith('linux'):
+        entry = parent.stat()
+        for alias in mount_alias_paths(parent, entry, list(linux_mounts())):
+            if (alias.is_relative_to(site) or alias.is_relative_to(source)) and same_visible_entry(alias, entry):
+                raise ValueError(message)
 
 
 RESERVATION_PREFIX = '.aegis-delivery-reservation-'
@@ -152,7 +191,7 @@ def read_site(site):
 
 
 @contextmanager
-def chromium_site_lock(site, *, exclusive, wait_seconds=0):
+def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True):
     # Keep the same lock inode across syncs, including on Linux NFS mounts.
     if os.name != 'posix':
         yield None
@@ -160,9 +199,13 @@ def chromium_site_lock(site, *, exclusive, wait_seconds=0):
     import fcntl
     lock = site / '.aegis-cipd.lock'
     try:
-        access = os.O_RDWR | os.O_CREAT if exclusive else os.O_RDONLY
+        access = os.O_RDWR if exclusive else os.O_RDONLY
+        if exclusive and create:
+            access |= os.O_CREAT
         descriptor = os.open(lock, access | os.O_NONBLOCK | os.O_NOFOLLOW, 0o666)
     except FileNotFoundError as error:
+        if exclusive and not create:
+            raise ValueError(f'Use the registered producer site with its existing Chromium lock: {site}') from error
         raise ValueError(f'Have the sync account provision the Chromium site lock before verification: {lock}') from error
     except PermissionError as error:
         raise ValueError(f'Chromium site lock requires read access for the verification account: {lock}') from error
@@ -465,7 +508,7 @@ def scoped_git_trust(source, git, git_env):
               re.fullmatch(r'GIT_CONFIG_(?:KEY|VALUE)_\d+', name)):
             env[name] = value
     command = [git, '--no-pager', '-C', source.anchor, 'config', '--includes',
-               '--show-scope', '--null', '--get-all', 'safe.directory']
+               '--show-scope', '--null', '--type=path', '--get-all', 'safe.directory']
     args = ['-c', 'safe.directory=']
     try:
         fields = run_tool(command, env=env).removesuffix('\0').split('\0')

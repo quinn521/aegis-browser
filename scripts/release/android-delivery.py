@@ -359,14 +359,15 @@ def recover_failed_compile(run_id):
                     if job.get('name') in {prefix + 'package', prefix + 'vm-handoff', prefix + 'record'}),
             'Recovery requires a failed compile with no signing handoff admitted')
     chromium, output = producer_output(run_id)
-    with (site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300) as lock_fd,
+    with (site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300, create=False) as lock_fd,
           retirement_mounts(chromium, output, run_id, lock_fd) as (spool, identity, output_fd, handoff_fd, check_mounts)):
         reservation = current_reservation(chromium, output, run_id, sha, spool, identity)
+        require(output_fd is not None and entry_at(output_fd, output.name) is not None,
+                'Cannot prove ownership of Android producer output for this recovery')
+        with signer_inputs.open_directory(output.name, dir_fd=output_fd) as fd:
+            check_owner_at(fd, '.aegis-build-owner', run_id, sha)
+        check_mounts()
         if reservation is not None:
-            require(output_fd is not None, 'Use the registered producer output mount')
-            with signer_inputs.open_directory(output.name, dir_fd=output_fd) as fd:
-                check_owner_at(fd, '.aegis-build-owner', run_id, sha)
-            check_mounts()
             release_reservation(reservation, output, spool, output_fd=output_fd, handoff_fd=handoff_fd)
 
 
