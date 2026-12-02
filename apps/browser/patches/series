@@ -633,3 +633,4 @@
 0633-access-parse-grouped-and-escaped-query-userinfo.patch
 0634-access-resolve-query-authority-once.patch
 0635-access-select-one-query-authority.patch
+0636-access-preserve-literal-url-authority-boundaries.patch
