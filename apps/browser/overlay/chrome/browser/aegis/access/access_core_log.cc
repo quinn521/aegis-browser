@@ -678,6 +678,16 @@ class ProtectedValues {
     return std::nullopt;
   }
 
+  static std::string_view WithoutBracketedQueryUserinfo(
+      std::string_view target) {
+    if (!target.starts_with('['))
+      return target;
+    const auto close = target.find(']');
+    if (close != target.npos && target.substr(close + 1).starts_with('@'))
+      return target.substr(close + 2);
+    return target;
+  }
+
   void AddQueryValue(std::string_view encoded,
                      std::string_view decoded,
                      std::string_view form_decoded) {
@@ -697,17 +707,17 @@ class ProtectedValues {
     auto target = form_decoded.substr(form_decoded.find(form_literal),
                                       form_literal.size());
     const auto unprefixed = WithoutTargetTransport(target);
-    if (unprefixed.starts_with('[')) {
-      const auto close = unprefixed.find(']');
-      if (close != unprefixed.npos &&
-          unprefixed.substr(close + 1).starts_with('@')) {
-        // Resolve grouped userinfo before splitting the endpoint from notes.
-        target = unprefixed.substr(close + 2);
-        const auto prefix = PrefixBeforeDecodedOffset(
-            encoded, target.data() - form_decoded.data());
-        if (prefix.find_first_of("/?#\\") != prefix.npos)
-          return;
-      }
+    const auto endpoint = WithoutBracketedQueryUserinfo(unprefixed);
+    if (endpoint.size() != unprefixed.size()) {
+      // Consume the group in both encodings so no subsequent host check
+      // interprets an escaped delimiter inside userinfo as a path.
+      const size_t offset = endpoint.data() - form_decoded.data();
+      const auto prefix = PrefixBeforeDecodedOffset(encoded, offset);
+      if (prefix.find_first_of("/?#\\") != prefix.npos)
+        return;
+      encoded.remove_prefix(prefix.size());
+      form_decoded.remove_prefix(offset);
+      target = endpoint;
     }
     if (HandleBracketedQueryTarget(encoded, form_decoded, target))
       return;
@@ -726,22 +736,26 @@ class ProtectedValues {
         unprefixed.size() != target.size() &&
         !std::ranges::all_of(unprefixed, base::IsAsciiDigit<char>);
     const auto decoded_target = has_transport_prefix ? unprefixed : target;
-    const auto offset = decoded_target.data() - form_decoded.data();
+    const size_t offset = decoded_target.data() - form_decoded.data();
     const auto raw_end =
         PrefixBeforeDecodedOffset(encoded, offset + decoded_target.size());
     const auto raw_target =
         raw_end.substr(PrefixBeforeDecodedOffset(encoded, offset).size());
-    AddQueryTarget(decoded_target);
-    AddQueryTarget(raw_target);
     if (raw_target.find_first_of("/?#\\") != raw_target.npos)
       return;
-    const auto literal_userinfo = raw_target.rfind('@');
-    if (literal_userinfo == raw_target.npos)
+    const auto endpoint = SelectQueryEndpoint(raw_target, decoded_target);
+    if (endpoint.empty())
       return;
-    const auto endpoint = base::UnescapeBinaryURLComponent(
-        raw_target.substr(literal_userinfo + 1),
-        base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
+    const size_t host_start = endpoint.data() - decoded_target.data();
+    const size_t host_end = host_start + endpoint.size();
+    // A bare endpoint has no path. The raw spelling must respect the same
+    // boundary as the decoded spelling.
+    if (host_end != decoded_target.size())
+      return;
     AddQueryTarget(endpoint);
+    const auto raw_host_start =
+        PrefixBeforeDecodedOffset(raw_target, host_start).size();
+    AddQueryTarget(raw_target.substr(raw_host_start));
   }
 
   void AddQueryTarget(std::string_view value) {
@@ -756,19 +770,18 @@ class ProtectedValues {
   static bool CanDeriveBareEndpoint(std::string_view value) {
     if (value.starts_with('/') || value.starts_with('\\'))
       return false;
-    // A separate URL authority is extracted by AddQueryTarget. An @ in
+    // Explicit URL authorities are extracted separately. An @ in
     // an opaque URI or network path does not identify bare endpoint userinfo.
     const auto at = value.rfind('@');
-    return at == value.npos || WithoutTargetTransport(value).size() != value.size() ||
+    return at == value.npos ||
+           WithoutTargetTransport(value).size() != value.size() ||
            !HasUriScheme(value.substr(0, at));
   }
 
-  static size_t QueryTokenEnd(std::string_view value) {
-    return std::min(value.find(' '), value.find("%20"));
-  }
-
   static size_t QueryEndpointEnd(std::string_view value) {
-    return std::min(value.find_first_of("/?#\\"), QueryTokenEnd(value));
+    // One query decode has already occurred. A remaining %20 belongs to
+    // the value itself and can be an inner URL escape.
+    return value.find_first_of(" /?#\\");
   }
 
   static bool IsQueryHost(std::string_view host) {
@@ -826,6 +839,10 @@ class ProtectedValues {
 
   static std::string_view SelectQueryEndpoint(std::string_view raw,
                                              std::string_view decoded) {
+    const auto ungrouped = WithoutBracketedQueryUserinfo(decoded);
+    const size_t group_size = ungrouped.data() - decoded.data();
+    raw.remove_prefix(PrefixBeforeDecodedOffset(raw, group_size).size());
+    decoded = ungrouped;
     if (const auto end = BracketedQueryEndpointEnd(decoded))
       return decoded.substr(0, *end);
 
@@ -909,7 +926,7 @@ class ProtectedValues {
     auto end = BracketedQueryEndpointEnd(endpoint);
     if (!end) {
       // An established authority ends the search even if a path follows it.
-      const auto boundary = QueryTokenEnd(target);
+      const auto boundary = target.find(' ');
       for (auto userinfo = target.find("@["); userinfo < boundary;
            userinfo = target.find("@[", userinfo + 2)) {
         if (target.size() == trimmed.size() &&
@@ -925,7 +942,7 @@ class ProtectedValues {
     if (!end)
       return target.starts_with('[');
     const auto suffix = endpoint.substr(*end);
-    if (!suffix.empty() && QueryTokenEnd(suffix) != 0)
+    if (!suffix.empty() && !suffix.starts_with(' '))
       return true;
     const size_t prefix_length = endpoint.data() - form_decoded.data();
     const auto prefix = PrefixBeforeDecodedOffset(encoded, prefix_length);

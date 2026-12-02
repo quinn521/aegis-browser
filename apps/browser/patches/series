@@ -631,3 +631,4 @@
 0631-access-bound-bracketed-and-single-label-targets.patch
 0632-access-anchor-query-authority-before-notes.patch
 0633-access-parse-grouped-and-escaped-query-userinfo.patch
+0634-access-resolve-query-authority-once.patch
