@@ -609,7 +609,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     self.assertFalse(out.exists())
                     apks = out / 'apks'
                     apks.mkdir(parents=True)
-                    (out / '.aegis-producer').write_text(f"{args['GITHUB_RUN_ID']}\n{SHA}\n")
+                    (out / '.aegis-build-owner').write_text(f"{args['GITHUB_RUN_ID']}\n{SHA}\n")
                     with zipfile.ZipFile(apks / 'ChromePublic.aab', 'w') as output:
                         output.writestr('BundleConfig.pb', b'fixture')
                     if command[-1] == 'release':
@@ -664,6 +664,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                       mock.patch.object(delivery, 'sys_argv', return_value='compile')):
                     delivery.main()
                 handoff = json.loads(output_file.read_text().removeprefix('handoff='))
+                with self.assertRaisesRegex(ValueError, 'delivery run 41'):
+                    delivery.site_locks.require_unreserved_checkout(chromium)
                 self.assertEqual(handoff['source'], identity)
                 self.assertEqual(handoff['trees'], trees)
                 self.assertEqual(handoff['sha256'], {'unsigned.aab': archive.sha256(original)})
@@ -897,6 +899,37 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 sign.assert_not_called()
                 build_bundle.assert_not_called()
 
+    def test_failed_compile_and_operator_vm_handoff_do_not_reserve_the_checkout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            out = root / 'src/out/AegisAndroidDelivery-41-1'
+            (out / 'apks').mkdir(parents=True)
+            identity = {'sha': SHA, 'version': VERSION, 'build': BUILD}
+            producer = {'source': identity, 'runId': '41'}
+            alpha = simple('Package', 'Alpha')
+            owner = out / '.aegis-build-owner'
+            owner.write_text(f'41\n{SHA}\n')
+            with (mock.patch.object(delivery.subprocess, 'run'),
+                  mock.patch.object(delivery, 'source_identity', return_value=identity),
+                  mock.patch.dict(os.environ, {}, clear=True)):
+                with self.assertRaisesRegex(ValueError, 'compile output is missing'):
+                    delivery.compile_locked_bundle(alpha, producer, root, out, None)
+                delivery.site_locks.require_unreserved_checkout(root)
+                vm = {**alpha, 'signing_route': 'operator-vm'}
+                with self.assertRaisesRegex(ValueError, 'requires a handoff spool'):
+                    delivery.compile_locked_bundle(vm, producer, root, out, None)
+                spool = root / 'shared'
+                spool.mkdir()
+                aab = out / 'apks/ChromePublic.aab'
+                with zipfile.ZipFile(aab, 'x') as bundle:
+                    bundle.writestr('BundleConfig.pb', b'fixture')
+                with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': str(spool)}),
+                      mock.patch.object(delivery.signer_inputs, 'require_handoff_mount'),
+                      mock.patch.object(delivery, 'chromium_trees', return_value={'chromium': SHA, 'v8': TREE})):
+                    handoff = delivery.compile_locked_bundle(vm, producer, root, out, None)
+                self.assertEqual(archive.sha256(spool / '41-1/unsigned.aab'), handoff['sha256']['unsigned.aab'])
+                delivery.site_locks.require_unreserved_checkout(root)
+
     def test_only_recorded_producer_output_is_retired(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -924,8 +957,16 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     delivery.retire_producer_output(plan)
                 self.assertTrue(output.exists())
                 marker.write_text(f'41\n{SHA}\n')
+                # Keep the lease if cleanup is interrupted after its atomic rename.
+                (output / 'apks').mkdir()
+                with mock.patch.object(shutil, 'rmtree', side_effect=OSError('interrupted cleanup')):
+                    with self.assertRaisesRegex(OSError, 'interrupted cleanup'):
+                        delivery.retire_producer_output(plan)
+                with self.assertRaisesRegex(ValueError, 'delivery run 41'):
+                    delivery.site_locks.require_unreserved_checkout(root)
                 delivery.retire_producer_output(plan)
                 delivery.retire_producer_output(plan)
+                delivery.site_locks.require_unreserved_checkout(root)
                 self.assertFalse(output.exists())
                 self.assertTrue(other.exists())
 

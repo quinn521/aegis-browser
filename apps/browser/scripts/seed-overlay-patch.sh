@@ -13,6 +13,7 @@ if [[ ! -d "$SRC/.git" ]]; then
   exit 1
 fi
 
+lock_registered_checkout_for_change
 cd "$SRC"
 
 # Clean any previous aegis WIP on this branch tip

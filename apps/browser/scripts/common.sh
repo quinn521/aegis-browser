@@ -105,6 +105,23 @@ except BlockingIOError:
 PYTHON
 }
 
+# Acquire the lease before inspecting reservations, and keep it through the write.
+lock_chromium_checkout_for_change() {
+  lock_chromium_cipd_site || return 1
+  python3 -ISB -c 'from pathlib import Path
+from runpy import run_path
+import sys
+run_path(sys.argv[1])["require_unreserved_checkout"](Path(sys.argv[2]))' \
+    "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT"
+}
+
+# Development scripts also operate on independent, unregistered checkouts.
+lock_registered_checkout_for_change() {
+  if [[ "$(uname -s)" == Linux && ( -e "$CHROMIUM_ROOT/.aegis-cipd.lock" || -L "$CHROMIUM_ROOT/.aegis-cipd.lock" ) ]]; then
+    lock_chromium_checkout_for_change
+  fi
+}
+
 normalized_gn_args() {
   awk '
     {

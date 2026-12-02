@@ -67,6 +67,27 @@ def directory_snapshot(directory):
     return entries
 
 
+def require_unreserved_checkout(site):
+    """Call under the site lock before changing the active checkout or its sources."""
+    out = site / 'src/out'
+    try:
+        entries = os.scandir(out)
+    except FileNotFoundError:
+        return
+    with entries:
+        for entry in entries:
+            pending = re.fullmatch(r'AegisAndroidDelivery-([1-9][0-9]{0,15})-1', entry.name)
+            retiring = re.fullmatch(r'\.AegisAndroidDelivery-([1-9][0-9]{0,15})-1\.retiring-[0-9a-f]{40}', entry.name)
+            if pending:
+                try:
+                    (Path(entry.path) / '.aegis-producer').lstat()
+                except FileNotFoundError:
+                    continue
+            if pending or retiring:
+                run_id = (pending or retiring).group(1)
+                raise ValueError(f'Chromium checkout is reserved for Android delivery run {run_id} until retirement')
+
+
 def read_site(site):
     return chromium_site_lock(site, exclusive=False)
 

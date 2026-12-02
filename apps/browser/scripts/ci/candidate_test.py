@@ -104,6 +104,22 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     driver.kill()
                     driver.wait(timeout=10)
 
+    @unittest.skipUnless(ci.os.name == 'posix', 'Android site lock')
+    def test_retained_delivery_prevents_candidate_patching(self):
+        with tempfile.TemporaryDirectory() as directory:
+            site = Path(directory)
+            output = site / 'src/out/AegisAndroidDelivery-41-1'
+            output.mkdir(parents=True)
+            owner = output / '.aegis-build-owner'
+            owner.write_text('41\n' + 'a' * 40 + '\n')
+            lock = site / '.aegis-ci-lock'
+            with ci.candidate_checkout(lock, True):
+                self.assertTrue(lock.is_dir())
+            owner.rename(output / '.aegis-producer')
+            with self.assertRaisesRegex(ValueError, 'delivery run 41'), ci.candidate_checkout(lock, True):
+                self.fail('candidate acquired a reserved checkout')
+            self.assertFalse(lock.exists())
+
     def test_candidate_workflow_routes_to_supported_host_architectures(self):
         workflow = (ci.ROOT / '.github/workflows/chromium-candidate.yml').read_text()
         routes = dict(re.findall(r"- platform: (\w+)\s+labels: '([^']+)'", workflow))

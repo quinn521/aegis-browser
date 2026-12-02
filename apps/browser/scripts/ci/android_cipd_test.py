@@ -578,6 +578,27 @@ class AndroidCipdTests(unittest.TestCase):
                         self.assertIn(b'Another Chromium sync or CIPD verification', result.stderr)
                         self.assertFalse((mount_parent / '.aegis-cipd.lock').exists())
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX site lock')
+    def test_sync_and_rotation_observe_delivery_reservations_between_jobs(self):
+        config, enable = self.migration_fixture()
+        config.write_text("solutions = [{'name': 'src'}]\n")
+        scripts = Path(cipd.__file__).resolve().parents[1]
+        out = self.source / 'out/AegisAndroidDelivery-41-1'
+        out.mkdir(parents=True)
+        (out / '.aegis-producer').write_text('41\n' + 'a' * 40 + '\n')
+        before = config.read_bytes()
+        result = enable(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'delivery run 41', result.stderr)
+        self.assertEqual(config.read_bytes(), before)
+        env = {**os.environ, 'CHROMIUM_ROOT': str(self.site), 'PATH': str(self.job) + os.pathsep + os.environ['PATH']}
+        rotation = subprocess.run(['bash', str(scripts / 'rotate-android-checkout.sh')], env=env,
+                                  capture_output=True, timeout=15)
+        self.assertNotEqual(rotation.returncode, 0)
+        self.assertIn(b'delivery run 41', rotation.stderr)
+        with cipd.read_site(self.site):
+            self.assertEqual(self.deps.read_bytes(), self.git('show', 'HEAD:DEPS').encode())
+
     @unittest.skipUnless(os.name == 'posix', 'POSIX site lock and background process')
     def test_fetch_prepares_proxy_under_lock_without_leasing_it_to_proxy(self):
         import fcntl
@@ -588,6 +609,8 @@ class AndroidCipdTests(unittest.TestCase):
         for script in ('fetch-chromium.sh', 'fetch-chromium-detached.sh', 'common.sh',
                        'rotate-android-checkout.sh', 'build-android.sh', 'package-android.sh'):
             shutil.copy(source_scripts / script, scripts / script)
+        (scripts / 'ci').mkdir()
+        shutil.copy(source_scripts / 'ci/android_cipd.py', scripts / 'ci')
         with self.deps.open('a') as stream:
             stream.write('\n# infra/3pp/tools/gperf/${{platform}}\n')
         self.git('add', '--', 'DEPS')

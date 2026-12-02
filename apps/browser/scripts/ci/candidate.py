@@ -268,9 +268,11 @@ def read_build_config(mac_upstream=False):
 def candidate_checkout(lock, android):
     lease = nullcontext()
     if android:
-        site_lock = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))['chromium_site_lock']
-        lease = site_lock(lock.parent, exclusive=True)
+        site = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+        lease = site['chromium_site_lock'](lock.parent, exclusive=True)
     with lease as site_fd:
+        if android:
+            site['require_unreserved_checkout'](lock.parent)
         lock.mkdir()
         try:
             yield site_fd

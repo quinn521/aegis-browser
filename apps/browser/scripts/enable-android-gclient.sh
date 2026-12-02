@@ -37,7 +37,7 @@ print(site)' "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT")" || return
     return 1
   fi
   CHROMIUM_ROOT="$PWD"
-  CHROMIUM_ROOT=. lock_chromium_cipd_site || return 1
+  CHROMIUM_ROOT=. lock_chromium_checkout_for_change || return 1
   if [[ ! -f .gclient || -L .gclient ]]; then
     echo "没有 $CHROMIUM_ROOT/.gclient — 先 fetch。"
     return 1

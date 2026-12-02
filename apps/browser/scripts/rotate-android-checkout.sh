@@ -8,7 +8,7 @@ if [[ $# != 0 || "$(uname -s)" != Linux ]]; then
   exit 2
 fi
 cd -P -- "$CHROMIUM_ROOT"
-CHROMIUM_ROOT=. lock_chromium_cipd_site
+CHROMIUM_ROOT=. lock_chromium_checkout_for_change
 python3 -ISB - <<'PY'
 import ctypes
 import os

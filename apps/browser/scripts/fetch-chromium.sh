@@ -32,7 +32,7 @@ mkdir -p "$CHROMIUM_ROOT"
 cd -P -- "$CHROMIUM_ROOT"
 CHROMIUM_ROOT="$PWD"
 if [[ "$host_os" == Linux ]]; then
-  CHROMIUM_ROOT=. lock_chromium_cipd_site
+  CHROMIUM_ROOT=. lock_chromium_checkout_for_change
 fi
 
 src_open=0

@@ -16,6 +16,8 @@ if ! git -C "$SRC" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   exit 1
 fi
 
+lock_registered_checkout_for_change
+
 base_sha="$(read_pinned_value "$BASE_FILE" 2>/dev/null || true)"
 if [[ ! "$base_sha" =~ ^[0-9a-f]{40}$ ]]; then
   echo "Chromium base SHA invalid in $BASE_FILE: ${base_sha:-missing}" >&2

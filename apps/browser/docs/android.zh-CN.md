@@ -34,6 +34,8 @@ Chromium Android client 不能直接在 macOS 或 Windows 上构建。本项目�
 
 共享 runner 轮换源码时，站点维护和打包都使用同一个入口。导出 `CHROMIUM_ROOT`，在站点内准备独立 Git 检出 `src.next`，再运行 `bash apps/browser/scripts/rotate-android-checkout.sh`。它与同步任务共用 `.aegis-cipd.lock` 独占锁。同步期间轮换会被拒绝。成功后两个目录原子交换，旧检出保存在 `src.next`。站点目录和锁文件应一直保留。
 
+Actions 签名交接发布前，编译作业在持锁期间按运行编号保留当前检出。签名包登记并清理该次编译输出后，才放行轮换、同步和补丁应用。若签名取消，保留检出，并在报错中显示运行编号供维护者核对。升级旧 runner 时，在站点锁内核对上个版本遗留的编译输出。操作员虚拟机签名继续使用独立暂存区和原有交接流程。
+
 预期候选路径如下，但它们**当前不是已验收输出**：
 
 - `$CHROMIUM_ROOT/src/out/AegisAndroid/apks/ChromePublic.apk`

@@ -77,8 +77,8 @@ def producer_output(run_id):
     return chromium, output
 
 
-def require_producer_output(output, run_id, sha):
-    marker = output / '.aegis-producer'
+def require_producer_output(output, run_id, sha, marker_name='.aegis-producer'):
+    marker = output / marker_name
     require(output.is_dir() and output.resolve() == output and marker.is_file() and not marker.is_symlink()
             and marker.read_text() == f'{run_id}\n{sha}\n', 'Cannot prove ownership of Android producer output')
 
@@ -128,6 +128,32 @@ def verify_manifest_with_jar(jar, aab, build, version_name):
             'Generated App Bundle is debuggable')
 
 
+def remove_recorded_output(path, run_id, sha):
+    # The saved name keeps rotation blocked even after cleanup removes the
+    # ownership marker. An interrupted cleanup can resume from the same name.
+    retiring = path.with_name(f'.{path.name}.retiring-{sha}')
+    if path.exists() or path.is_symlink():
+        require_producer_output(path, run_id, sha)
+        require(not os.path.lexists(retiring), 'Android producer retirement destination already exists')
+        path.rename(retiring)
+    if not os.path.lexists(retiring):
+        return
+    require(retiring.is_dir() and retiring.resolve() == retiring, 'Invalid Android producer retirement directory')
+    marker = retiring / '.aegis-producer'
+    if os.path.lexists(marker):
+        require_producer_output(retiring, run_id, sha)
+        for child in retiring.iterdir():
+            if child == marker:
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+        marker.unlink()
+    # Without the marker only an already empty retirement directory may be removed.
+    retiring.rmdir()
+
+
 def retire_producer_output(plan):
     run_id = int(os.environ['GITHUB_RUN_ID'])
     source = source_identity()
@@ -140,14 +166,10 @@ def retire_producer_output(plan):
             and origin.get('sourceTree') == source['tree'],
             'Retain Android producer output until the sealed artifact is recorded')
     chromium, output = producer_output(run_id)
-    paths = [output]
-    if os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'):
-        paths.append(signer_inputs.spool_directory(run_id))
     with site_locks.chromium_site_lock(chromium, exclusive=True):
-        for path in paths:
-            if path.exists() or path.is_symlink():
-                require_producer_output(path, run_id, source['sha'])
-                shutil.rmtree(path)
+        if os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'):
+            remove_recorded_output(signer_inputs.spool_directory(run_id), run_id, source['sha'])
+        remove_recorded_output(output, run_id, source['sha'])
 
 
 def producer_identity(plan, *, signer=False):
@@ -223,6 +245,8 @@ def compile_bundle(plan):
 
 def compile_locked_bundle(plan, producer, chromium, out, lock_fd):
     identity = producer['source']
+    operator_vm = plan.get('signing_route') == 'operator-vm'
+    require(not operator_vm or os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'), 'The operator VM requires a handoff spool')
     spool = None
     if os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'):
         root = signer_inputs.spool_directory(producer['runId']).parent
@@ -236,7 +260,7 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd):
     subprocess.run(['bash', str(ROOT / 'apps/browser/scripts/build-android.sh'), '--app-bundle', plan['profile']],
                    cwd=ROOT, env=env, check=True, pass_fds=() if lock_fd is None else (lock_fd,))
     require(source_identity() == identity, 'Android producer source changed during the build')
-    require_producer_output(out, producer['runId'], identity['sha'])
+    require_producer_output(out, producer['runId'], identity['sha'], '.aegis-build-owner')
     files = producer_files(out, plan['profile'])
     require_producer_file(files['unsigned.aab'])
     archive.assert_aab(files['unsigned.aab'])
@@ -250,7 +274,11 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd):
                 shutil.copyfileobj(source, output)
             (spool / name).chmod(0o640)
         (spool / '.aegis-producer').write_text(f"{producer['runId']}\n{identity['sha']}\n")
-    return {**producer, 'trees': chromium_trees(chromium), 'sha256': digests}
+    handoff = {**producer, 'trees': chromium_trees(chromium), 'sha256': digests}
+    # The operator VM consumes its own spool and has no producer retirement job.
+    if not operator_vm:
+        (out / '.aegis-build-owner').rename(out / '.aegis-producer')
+    return handoff
 
 
 def require_signer_job(job):

@@ -146,6 +146,8 @@ atomically exchanges `src` and `src.next`. The previous checkout remains at
 leaves both checkouts in place. All operators that replace the shared checkout
 must use this entry point.
 
+Before publishing an Actions signing handoff, the producer reserves the active checkout for its run ID under the site lock. Rotation, sync and patch application wait until the signed package is recorded and its producer output is retired. A cancelled signing job retains the checkout for operator reconciliation. The diagnostic identifies its run. When upgrading, reconcile outstanding producer outputs from the previous runner version under the site lock. The operator-VM route reads its separate spool and uses its existing handoff lifecycle.
+
 On Linux, sync checks the selected CIPD client and asks the same gclient launcher
 to evaluate its Chromium DEPS `host_cpu` before changing the checkout. A configuration
 that selects Android uses the committed `apps/browser/ci-pins/android.json` revision
