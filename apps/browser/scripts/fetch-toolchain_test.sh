@@ -32,19 +32,31 @@ source "$SCRIPT_DIR/fix-vpython-network.sh"
   flags="$(AEGIS_VPYTHON_WHEEL_ARCH=aarch64 pip_platform_args)"
   [[ -z "$flags" ]] || fail 'Explicit ARM pip selection must use the verified interpreter tags'
   runner="$fixture_root/emulated-python"
-  printf '#!/bin/sh\nprintf "emulated %%s\\n" "$*"\n' > "$runner"
+  cat > "$runner" <<'PYTHON'
+#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+
+Path(os.environ["TEST_WHEEL_ARGS"]).write_text("\n".join(sys.argv[1:]) + "\n", encoding="utf-8")
+PYTHON
   chmod +x "$runner"
-  actual="$(AEGIS_VPYTHON_WHEEL_RUNNER="$runner" run_wheel_python python3 -m pip --version)"
-  [[ "$actual" == 'emulated python3 -m pip --version' ]] || fail 'Wheel commands did not run in gclient userspace'
+  export TEST_WHEEL_ARGS="$fixture_root/wheel-args" AEGIS_VPYTHON_WHEEL_RUNNER="$runner"
+  run_wheel_python python3 -m pip --version
+  printf '%s\n' python3 -m pip --version > "$fixture_root/expected-wheel-args"
+  cmp -s "$fixture_root/wheel-args" "$fixture_root/expected-wheel-args" ||
+    fail 'Wheel commands did not run in gclient userspace'
 
   cache="$fixture_root/x64-vpython-cache"
   cached="$cache/cpython+311/contents/bin/python3"
   mkdir -p "$(dirname "$cached")"
   touch "$cached"
-  cat > "$runner" <<'EOF'
-#!/bin/sh
-case "$1" in */cpython+311/*) exit 0 ;; *) exit 1 ;; esac
-EOF
+  cat > "$runner" <<'PYTHON'
+#!/usr/bin/env python3
+import sys
+
+sys.exit(0 if "/cpython+311/" in sys.argv[1] else 1)
+PYTHON
   VPYTHON_STORE_ROOTS=("$cache")
   chosen="$(AEGIS_VPYTHON_WHEEL_ARCH=x86_64 AEGIS_VPYTHON_WHEEL_RUNNER="$runner" find_vpython_cpython)"
   [[ "$chosen" == "$cached" ]] || fail 'x64 wheel helper did not select the cached vpython runtime'
