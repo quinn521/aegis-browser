@@ -24,12 +24,12 @@ if [[ ! -d "$SRC" || -L "$SRC" ]]; then
 fi
 SRC="$(cd "$SRC" && pwd -P)"
 source_site="${SRC%/*}"
-if [[ "${SRC##*/}" == src || "${SRC##*/}" == src.next ]]; then
-  if [[ "$source_site" -ef "$CHROMIUM_ROOT" || -e "$source_site/.gclient" || -e "$source_site/.aegis-cipd.lock" ]]; then
-    CHROMIUM_ROOT="$source_site" lock_chromium_cipd_site
-  fi
-elif [[ "$SRC" -ef "$CHROMIUM_ROOT/src" || "$SRC" -ef "$CHROMIUM_ROOT/src.next" ]]; then
+# A bind mount of a registered checkout can have an unrelated parent.
+if [[ "$SRC" -ef "$CHROMIUM_ROOT/src" || "$SRC" -ef "$CHROMIUM_ROOT/src.next" ]]; then
   lock_chromium_cipd_site
+elif [[ "${SRC##*/}" == src || "${SRC##*/}" == src.next ]] &&
+     [[ -e "$source_site/.gclient" || -e "$source_site/.aegis-cipd.lock" ]]; then
+  CHROMIUM_ROOT="$source_site" lock_chromium_cipd_site
 fi
 if [[ ! -d "$OUT" || -L "$OUT" ]]; then
   echo "Android package OUT_DIR must be an existing real directory: $OUT" >&2

@@ -548,6 +548,36 @@ class AndroidCipdTests(unittest.TestCase):
               self.assertRaisesRegex(ValueError, 'capabilities')):
             cipd.verify_archive(archive, self.directory, pin)
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX site locking')
+    def test_package_prioritizes_the_configured_checkout_inode(self):
+        import fcntl
+
+        package = Path(__file__).resolve().parents[1] / 'package-android.sh'
+        configured = self.job / 'registered'
+        configured.mkdir()
+        mount_parent = self.job / 'mounts'
+        mount_parent.mkdir()
+        # A second path to the same directory models a bind mount without
+        # requiring mount privileges. The packaging source is a real directory.
+        with (configured / '.aegis-cipd.lock').open('w+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for name in ('src', 'src.next'):
+                mounted = mount_parent / name
+                mounted.mkdir()
+                (configured / name).symlink_to(mounted, target_is_directory=True)
+                for marker in (False, True):
+                    with self.subTest(name=name, marker=marker):
+                        if marker:
+                            (mount_parent / '.gclient').touch()
+                        else:
+                            (mount_parent / '.gclient').unlink(missing_ok=True)
+                        result = subprocess.run(['bash', str(package)], capture_output=True, timeout=15,
+                                                env={**os.environ, 'CHROMIUM_ROOT': str(configured),
+                                                     'CHROMIUM_SRC': str(mounted)})
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(b'Another Chromium sync or CIPD verification', result.stderr)
+                        self.assertFalse((mount_parent / '.aegis-cipd.lock').exists())
+
     @unittest.skipUnless(os.name == 'posix', 'POSIX site lock and background process')
     def test_fetch_prepares_proxy_under_lock_without_leasing_it_to_proxy(self):
         import fcntl

@@ -3,6 +3,7 @@ import importlib.util
 import inspect
 import json
 import re
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -29,11 +30,11 @@ class CandidateTests(unittest.TestCase):
     def check_child_lease(self, operation):
         import fcntl
 
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(prefix='candidate lock ') as directory:
             site = Path(directory).resolve()
             active, release = site / 'active', site / 'release'
             worker = site / 'worker.py'
-            worker.write_text(f'#!{sys.executable}\n' + """from pathlib import Path
+            worker.write_text("""from pathlib import Path
 import time
 site = Path(__file__).resolve().parent
 (site / 'active').touch()
@@ -59,10 +60,11 @@ while not (site / 'release').is_file() and time.monotonic() < deadline:
                 (patches / 'fixture.patch').write_text(git('format-patch', '-1', '--stdout') + '\n')
                 (patches / 'series').write_text('fixture.patch\n')
                 git('checkout', '-q', '--detach', base)
-                worker.chmod(0o755)
                 hooks = site / 'hooks'
                 hooks.mkdir()
-                (hooks / 'pre-applypatch').symlink_to(worker)
+                hook = hooks / 'pre-applypatch'
+                hook.write_text('#!/bin/sh\nexec ' + shlex.join([sys.executable, str(worker)]) + '\n')
+                hook.chmod(0o755)
                 git('config', 'core.hooksPath', str(hooks))
             driver = subprocess.Popen([sys.executable, '-IB', '-c', """import runpy, sys
 from pathlib import Path
