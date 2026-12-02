@@ -23,6 +23,7 @@ if [[ ! -d "$SRC" || -L "$SRC" ]]; then
   exit 1
 fi
 SRC="$(cd "$SRC" && pwd -P)"
+caller_source="$SRC"
 source_site="${SRC%/*}"
 # Prefer the registered checkout view, including any nested output mounts.
 registered=""
@@ -116,7 +117,7 @@ paths_overlap() {
   [[ "$first" == "$second" || "$first" == "$second/"* || \
      "$second" == "$first/"* ]]
 }
-for protected_path in "$SRC" "$OUT" "$APK_DIR" "$APK_SRC"; do
+for protected_path in "$caller_source" "$SRC" "$OUT" "$APK_DIR" "$APK_SRC"; do
   if paths_overlap "$DIST_ROOT" "$protected_path"; then
     echo "DIST_DIR must not overlap Chromium source or Android build output: $DIST_ROOT" >&2
     exit 1
@@ -192,7 +193,7 @@ identity_args=(
 if [[ "${AEGIS_ALLOW_DIRTY_IDENTITY:-0}" == "1" ]]; then
   identity_args+=(--allow-dirty)
 fi
-AEGIS_IDENTITY_TARGET=android node "$ROOT_DIR/scripts/write-build-identity.mjs" "${identity_args[@]}"
+CHROMIUM_SRC="$SRC" AEGIS_IDENTITY_TARGET=android node "$ROOT_DIR/scripts/write-build-identity.mjs" "${identity_args[@]}"
 
 STAGED_OUTPUTS=(
   "$STAGED_APK"

@@ -31,6 +31,9 @@ cat > "$FAKE_BIN/node" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 touch "$FAKE_NODE_REACHED"
+if [[ -n "${EXPECTED_CHROMIUM_SRC:-}" ]]; then
+  [[ "${CHROMIUM_SRC:-}" == "$EXPECTED_CHROMIUM_SRC" ]]
+fi
 if [[ "${FAKE_NODE_MODE:-fail}" == "fail" ]]; then
   echo "FAKE_NODE_STOP" >&2
   exit 23
@@ -158,5 +161,42 @@ env PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$TEST_ROOT/absent" \
 ln -s "$MOUNT_SRC" "$TEST_ROOT/mounted-link"
 expect_failure "CHROMIUM_SRC 绕过了符号链接保护" "Chromium source must be a real directory" \
   env CHROMIUM_SRC="$TEST_ROOT/mounted-link" bash "$SCRIPT_DIR/package-android.sh"
+
+# Exercise real bind aliases in a private mount namespace when the host permits
+# it. All mounts and test data are confined to this fixture.
+if [[ "$(uname -s)" == Linux ]] && command -v unshare >/dev/null; then
+  namespace=(unshare --mount --propagation private)
+  if ! "${namespace[@]}" true 2>/dev/null; then
+    namespace=(unshare --user --map-root-user --mount --propagation private)
+  fi
+  if "${namespace[@]}" true 2>/dev/null; then
+    "${namespace[@]}" bash -s -- "$SCRIPT_DIR" "$TEST_ROOT" "$FAKE_BIN" <<'MOUNT_CASE'
+set -euo pipefail
+scripts=$1
+root=$(cd "$2" && pwd -P)
+export PATH="$3:$PATH" CHROMIUM_ROOT="$root/chromium" CHROMIUM_SRC="$root/alias/src"
+export EXPECTED_CHROMIUM_SRC="$CHROMIUM_ROOT/src" FAKE_NODE_MODE=success FAKE_NODE_REACHED="$root/bind-node"
+mkdir -p "$CHROMIUM_SRC"
+mount --bind "$CHROMIUM_ROOT/src" "$CHROMIUM_SRC"
+if DIST_DIR="$CHROMIUM_SRC/dist" bash "$scripts/package-android.sh" > "$root/overlap.log" 2>&1; then
+  exit 1
+fi
+grep -F 'DIST_DIR must not overlap' "$root/overlap.log"
+[[ ! -e "$FAKE_NODE_REACHED" && ! -e "$CHROMIUM_ROOT/src/dist" ]]
+DIST_DIR="$root/bind-dist" bash "$scripts/package-android.sh"
+cmp "$root/bind-dist/GCSA-aegis.apk" "$CHROMIUM_ROOT/src/out/AegisAndroid/apks/ChromePublic.apk"
+for marker in absent present; do
+  if [[ "$marker" == present ]]; then touch "$root/alias/.gclient"; fi
+  if CHROMIUM_ROOT="$root/alias" bash -c 'source "$1/common.sh"; lock_registered_checkout_for_change' fixture "$scripts" > "$root/patch-alias.log" 2>&1; then
+    exit 1
+  fi
+  grep -F 'registered site for a mounted Android source' "$root/patch-alias.log"
+done
+printf 'PASS: mounted APK identity, destination isolation and patch-site selection\n'
+MOUNT_CASE
+  else
+    echo 'SKIP: private mount namespace unavailable'
+  fi
+fi
 
 printf 'PASS: Android package path and publish guards\n'

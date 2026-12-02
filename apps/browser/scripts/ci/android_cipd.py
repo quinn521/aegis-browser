@@ -371,6 +371,8 @@ def registered_source_identity(source, site):
 
 def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, archives=None, site_root=None):
     source = source.resolve(strict=True)
+    if site_root is None:
+        require_unmounted_source(source)
     pins = read_package_pins(chromium_commit)
     git = shutil.which('git')
     configured_client = os.environ.get('CUSTOM_CIPD_CLIENT')

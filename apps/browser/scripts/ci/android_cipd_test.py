@@ -205,6 +205,15 @@ class AndroidCipdTests(unittest.TestCase):
                 self.verify(site_root=self.site)
             self.assertEqual(list(self.job.iterdir()), [])
 
+    def test_mounted_tool_source_requires_explicit_site(self):
+        with patch.object(cipd, 'require_unmounted_source', side_effect=ValueError('mounted source')) as guard:
+            with self.assertRaisesRegex(ValueError, 'mounted source'):
+                self.verify()
+            guard.assert_called_once_with(self.source)
+            result = self.verify(site_root=self.site)
+            self.assertEqual(result['receiptKind'], 'tool-inventory')
+            guard.assert_called_once()
+
     def test_package_mounts_must_match_the_registered_view(self):
         original = self.source
         with tempfile.TemporaryDirectory() as temp:
