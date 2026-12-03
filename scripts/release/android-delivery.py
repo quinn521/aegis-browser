@@ -314,7 +314,24 @@ def retirement_mounts(site, output, run_id, lock_fd):
         yield spool, identity, output_fd, handoff_fd, check_mounts
 
 
-def retain_legacy_retirement_proof(site, lock_fd, output_fd, run_id, sha, spool_identity, *, owned):
+def require_legacy_signing_route(record, spool, handoff_fd):
+    run_id, sha = record['origin']['runId'], record['origin']['sourceSha']
+    run = {**release._get_run(run_id), 'jobs': release._get_jobs(run_id)}
+    signer = release._package_job(run, run_id, sha, same_run=True)
+    builder = release._successful_job(run, release.PREFIXES[run['path']] + 'compile')
+    require(signer['id'] == record.get('package_job_id') and release.is_id(signer.get('runner_id'))
+            and release.is_id(builder.get('runner_id')), 'Cannot identify the original Android builder and signer')
+    require((builder['runner_id'] != signer['runner_id']) == (spool is not None),
+            'Use the original Android signing route for legacy retirement')
+    if spool is not None:
+        slots = [name for name in (spool.name, f'.{spool.name}.retiring-{sha}') if entry_at(handoff_fd, name) is not None]
+        require(len(slots) == 1, 'Cannot prove the original legacy Android signing handoff')
+        with signer_inputs.open_directory(slots[0], dir_fd=handoff_fd) as slot_fd:
+            check_owner_at(slot_fd, '.aegis-producer', run_id, sha)
+
+
+def retain_legacy_retirement_proof(site, lock_fd, output_fd, record, spool, spool_identity, handoff_fd, *, owned, reserved):
+    run_id, sha = record['origin']['runId'], record['origin']['sourceSha']
     # Older compile jobs did not publish a site ID. Bind verified ownership to
     # the original site, output volume and signing route before removing anything.
     error = 'Cannot prove the original Android producer site for legacy retirement'
@@ -324,6 +341,10 @@ def retain_legacy_retirement_proof(site, lock_fd, output_fd, run_id, sha, spool_
     proof = prefix + spool_identity
     existing = [name for name in os.listdir(output_fd) if name.startswith(prefix)]
     if not existing and owned:
+        # A verified reservation already binds both volumes. Earlier runs only
+        # recorded the package job, so recover the route from its first attempt.
+        if not reserved:
+            require_legacy_signing_route(record, spool, handoff_fd)
         os.mkdir(proof, 0o700, dir_fd=output_fd)
     else:
         require(existing == [proof] and stat.S_ISDIR(os.stat(proof, dir_fd=output_fd, follow_symlinks=False).st_mode),
@@ -379,7 +400,8 @@ def retire_producer_output(plan):
                             owned = True
         check_mounts()
         if expected_site is None:
-            retain_legacy_retirement_proof(chromium, lock_fd, output_fd, run_id, source['sha'], identity, owned=owned)
+            retain_legacy_retirement_proof(chromium, lock_fd, output_fd, record, spool, identity, handoff_fd,
+                                           owned=owned, reserved=reservation is not None)
         if spool is not None:
             remove_recorded_output(spool, run_id, source['sha'], parent_fd=handoff_fd)
         marker = '.aegis-build-owner' if reservation is not None else '.aegis-producer'

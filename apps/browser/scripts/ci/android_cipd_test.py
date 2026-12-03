@@ -282,6 +282,54 @@ class AndroidCipdTests(unittest.TestCase):
               self.assertRaisesRegex(ValueError, 'V8 checkout is mounted from outside')):
             cipd.require_writable_site(self.site, checkout=incoming.name)
 
+    @unittest.skipUnless(os.name == 'posix', 'Linux mount ownership')
+    def test_writer_checks_the_active_build_output_and_nested_mounts(self):
+        out = self.source / 'out'
+        build = out / 'AegisAndroid'
+        build.mkdir(parents=True)
+        args = build / 'args.gn'
+        args.touch()
+        device = out.stat().st_dev
+        dev = f'{os.major(device)}:{os.minor(device)}'.encode()
+        for target in (out, build, args):
+            foreign = self.job / target.name
+            foreign.symlink_to(target, target_is_directory=target.is_dir())
+            mounts = [(dev, Path('/'), Path('/')), (dev, foreign, target)]
+            with (self.subTest(target=target.name), patch.object(sys, 'platform', 'linux'),
+                  patch.object(cipd, 'linux_mounts', return_value=mounts),
+                  self.assertRaisesRegex(ValueError, 'mounted from outside')):
+                cipd.require_writable_site(self.site)
+        with (patch.object(sys, 'platform', 'linux'),
+              patch.object(cipd, 'linux_mounts', return_value=[(dev, Path('/'), out)])):
+            cipd.require_writable_site(self.site)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX shared directory lease')
+    def test_reader_cannot_use_a_hidden_producer_lock(self):
+        alias = self.job / 'producer'
+        alias.symlink_to(self.site, target_is_directory=True)
+        producer_lock = alias / '.aegis-cipd.lock'
+        different = self.job / 'mounted-lock'
+        different.touch()
+        different_entry = different.stat()
+        original_stat = Path.stat
+        device = self.site.stat().st_dev
+        dev = f'{os.major(device)}:{os.minor(device)}'.encode()
+        mounts = [(dev, Path('/'), Path('/')), (dev, self.site, alias)]
+
+        def stat_entry(path, *args, **kwargs):
+            if path == producer_lock:
+                return different_entry
+            return original_stat(path, *args, **kwargs)
+
+        with (patch.object(sys, 'platform', 'linux'), patch.object(cipd, 'linux_mounts', return_value=mounts),
+              patch.object(Path, 'stat', stat_entry)):
+            with cipd.read_site(self.site) as fd:
+                mounts.append((b'99:1', Path('/'), producer_lock))
+                with self.assertRaisesRegex(ValueError, 'registered Android mount view'):
+                    cipd.check_site_lock(self.site, fd)
+            with self.assertRaisesRegex(ValueError, 'registered Android mount view'), cipd.read_site(self.site):
+                self.fail('accepted the underlying lock')
+
     def test_previous_gclient_dependencies_stay_in_the_selected_site(self):
         entries = self.site / '.gclient-other_entries'
         safe = {'src': 'chromium', 'second/dependency': 'revision', 'src/tool:infra/tool': 'version'}
@@ -960,7 +1008,13 @@ if marker := os.environ.get('TEST_AFTER_CLASSIFICATION'):
         config.write_text(config.read_text() + '# changed after classification')
 CONFIG
 fi
+if [ "$1" = revinfo ]; then
+  test "$2" = --output-json=- || exit 20
+  if [ -n "$TEST_DEP_GRAPH" ]; then cat "$TEST_DEP_GRAPH"; else echo '{"src":{"url":"fixture"}}'; fi
+  exit
+fi
 test "$1" = sync || exit 1
+if [ -n "$TEST_SYNC_ENTERED" ]; then touch "$TEST_SYNC_ENTERED"; fi
 if [ -n "${TEST_EXPECTED_PIN:-}" ]; then
   case " $* " in *" --revision src@$TEST_EXPECTED_PIN "*) ;; *) exit 13 ;; esac
 fi
@@ -1415,6 +1469,34 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
             self.assertEqual(git('rev-parse', 'HEAD'), android_commit)
         android = {'name': 'src', 'url': env['CHROMIUM_SRC_URL'], 'custom_vars': {'checkout_android': True}}
         desktop = {'name': 'src', 'url': env['CHROMIUM_SRC_URL']}
+        for alias in ('./src', 'src/', 'src//.'):
+            config.write_text('solutions = ' + repr([android, {**desktop, 'name': alias}]))
+            rejected = fetch()
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b'Duplicate gclient solution destination', rejected.stderr)
+            self.assertEqual(git('rev-parse', 'HEAD'), android_commit)
+
+        config.write_text('solutions = ' + repr([android]))
+        component = repo / 'third_party/arcore-android-sdk'
+        component.parent.mkdir(exist_ok=True)
+        component.symlink_to(self.job, target_is_directory=True)
+        graph = self.job / 'incoming-graph.json'
+        graph.write_text(json.dumps({'src': {}, 'src/third_party/arcore-android-sdk/src': {}}))
+        entered = self.job / 'mutating-sync'
+        rejected = fetch(TEST_DEP_GRAPH=str(graph), TEST_SYNC_ENTERED=str(entered), GCLIENT_MAX_ATTEMPTS='1')
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b'physical directory', rejected.stderr)
+        self.assertFalse(entered.exists())
+        component.unlink()
+
+        sibling = site / 'desktop-sibling'
+        sibling.mkdir()
+        (sibling / 'DEPS').write_text("target_os = ['android']")
+        config.write_text('solutions = ' + repr([desktop, {'name': sibling.name}]))
+        rejected = fetch(TEST_GCLIENT_ARCH='arm64', TEST_SYNC_CIPD_PLATFORM='linux-arm64', TEST_SYNC_ENTERED=str(entered))
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b'x64 gclient', rejected.stderr)
+        self.assertFalse(entered.exists())
         (site / 'linked-solution').symlink_to(self.job, target_is_directory=True)
         for name in ('../another-site/solution', str(self.job), 'linked-solution/child'):
             with self.subTest(solution=name):

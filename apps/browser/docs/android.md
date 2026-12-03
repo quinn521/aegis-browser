@@ -148,6 +148,10 @@ must use this entry point.
 
 Copying an existing APK to a distribution directory uses a shared lock on the registered site. The packaging account needs read access to the provisioned lock. When a build passes its exclusive lease to packaging, the lease remains exclusive. Sync, compilation and checkout rotation continue to require exclusive access.
 
+Before syncing, gclient lists the incoming dependency destinations. Each destination and its existing path components must belong to the registered site. Use the Linux x64 gclient and CIPD launchers when multiple solutions can select Android through their own DEPS.
+
+For a producer that predates both site receipts and reservations, the first cleanup checks the original compile and package jobs against the recorded package. A separate signer also requires its owned slot on the original handoff share. Keep both volumes available until cleanup finishes.
+
 For an Android candidate whose source directory is bind-mounted, set `CHROMIUM_ROOT` to the registered site containing `.gclient`. The candidate locks that site and checks both the Chromium and V8 indexes before applying patches. After the package is recorded, cleanup waits up to five minutes for a concurrent tool inventory to release its lock.
 
 As the last step before Actions can admit signing, the producer reserves the active checkout for its run ID under the site lock. Rotation, sync and patch application wait until the signed package is recorded and its producer output is retired. A cancelled signing job retains the checkout for operator reconciliation. The diagnostic identifies its run. For an upgrade, stop admitting old-format jobs and let active builds, signing and package registration finish. From the original producer mount, take the exclusive site lock and reconcile legacy output and spool markers with the run and package records. Preserve the evidence for failed runs. Enable the new site-level reservations after reconciliation. The operator-VM route reads its separate spool and uses its existing handoff lifecycle.

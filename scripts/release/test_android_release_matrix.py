@@ -1154,7 +1154,10 @@ class DeliveryCommandMatrix(unittest.TestCase):
             (output / '.aegis-producer').write_text(f'41\n{SHA}\n')
             retiring = output.with_name(f'.{output.name}.retiring-{SHA}')
             plan = simple('Package', 'Alpha')
-            record = {**plan, 'origin': {'runId': 41, 'attempt': 1, 'sourceSha': SHA, 'sourceTree': TREE}}
+            run = evidence()['package_run']
+            package = {**run['jobs'][0], 'runner_id': 37}
+            jobs = [package, {**package, 'id': 10, 'name': 'delivery / compile'}]
+            record = {**plan, 'package_job_id': package['id'], 'origin': {'runId': 41, 'attempt': 1, 'sourceSha': SHA, 'sourceTree': TREE}}
             env = {'CHROMIUM_ROOT': str(site), 'GITHUB_RUN_ID': '41', 'GITHUB_SHA': SHA}
             rmdir = os.rmdir
 
@@ -1166,7 +1169,24 @@ class DeliveryCommandMatrix(unittest.TestCase):
 
             with (mock.patch.dict(os.environ, env, clear=True),
                   mock.patch.object(delivery, 'source_identity', return_value={'sha': SHA, 'tree': TREE}),
+                  mock.patch.object(delivery.release, '_get_run', return_value=run),
+                  mock.patch.object(delivery.release, '_get_jobs', return_value=jobs),
                   mock.patch.object(delivery.release, '_store', return_value=mock.Mock(read=lambda *args: record))):
+                # A shared route needs positive evidence from the original
+                # signing slot. A missing or empty share preserves the output.
+                package['runner_id'] = 38
+                shared = site / 'empty-share'
+                shared.mkdir()
+                with self.assertRaisesRegex(ValueError, 'original Android signing route'):
+                    delivery.retire_producer_output(plan)
+                with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': str(shared)}),
+                      mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture-share', '/']),
+                      self.assertRaisesRegex(ValueError, 'original legacy Android signing handoff')):
+                    delivery.retire_producer_output(plan)
+                self.assertTrue((output / '.aegis-producer').is_file())
+                self.assertFalse(list(output.parent.glob('.aegis-legacy-retirement-*')))
+                # The successful local-route fixture has one original runner.
+                package['runner_id'] = jobs[1]['runner_id']
                 with mock.patch.object(os, 'rmdir', side_effect=interrupt_empty_directory), self.assertRaises(InterruptedError):
                     delivery.retire_producer_output(plan)
                 with self.assertRaisesRegex(ValueError, 'delivery run 41'):
@@ -1183,6 +1203,37 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 delivery.retire_producer_output(plan)
                 self.assertFalse(output.exists() or retiring.exists())
                 delivery.site_locks.require_unreserved_checkout(site)
+
+    def test_legacy_split_signer_retires_only_the_recorded_slot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            site = Path(temp).resolve()
+            output = site / 'src/out/AegisAndroidDelivery-41-1'
+            slot = site / 'share/41-1'
+            output.mkdir(parents=True)
+            slot.mkdir(parents=True)
+            (output / '.aegis-producer').write_text(f'41\n{SHA}\n')
+            (slot / '.aegis-producer').write_text(f'49\n{SHA}\n')
+            plan = simple('Package', 'Alpha')
+            run = evidence()['package_run']
+            signer = {**run['jobs'][0], 'runner_id': 38}
+            jobs = [signer, {**signer, 'id': 10, 'name': 'delivery / compile', 'runner_id': 37}]
+            record = {**plan, 'package_job_id': signer['id'],
+                      'origin': {'runId': 41, 'attempt': 1, 'sourceSha': SHA, 'sourceTree': TREE}}
+            env = {'GITHUB_RUN_ID': '41', 'GITHUB_SHA': SHA, 'CHROMIUM_ROOT': str(site),
+                   'AEGIS_ANDROID_HANDOFF_ROOT': str(slot.parent)}
+            with (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(delivery.release, '_get_run', return_value=run),
+                  mock.patch.object(delivery.release, '_get_jobs', return_value=jobs),
+                  mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture-share', '/']),
+                  mock.patch.object(delivery, 'source_identity', return_value={'sha': SHA, 'tree': TREE}),
+                  mock.patch.object(delivery.release, '_store', return_value=mock.Mock(read=lambda *args: record))):
+                with self.assertRaisesRegex(ValueError, 'prove ownership'):
+                    delivery.retire_producer_output(plan)
+                self.assertTrue(output.is_dir() and slot.is_dir())
+                self.assertFalse(list(output.parent.glob('.aegis-legacy-retirement-*')))
+                (slot / '.aegis-producer').write_text((output / '.aegis-producer').read_text())
+                delivery.retire_producer_output(plan)
+                delivery.retire_producer_output(plan)
+                self.assertFalse(output.exists() or slot.exists())
 
     def test_legacy_retirement_preserves_a_spool_after_the_output_was_removed(self):
         with tempfile.TemporaryDirectory() as temp:

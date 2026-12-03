@@ -322,6 +322,7 @@ PYTHON
   local result
   result="$(python3 -ISB -c '
 import json, re, sys
+from pathlib import Path
 config = json.load(sys.stdin)
 target_os = config.get("target_os", [])
 target_cpu = config.get("target_cpu", [])
@@ -334,6 +335,22 @@ x64 = not config.get("target_cpu_only") or "x64" in target_cpu
 solutions = config.get("solutions", [])
 if sum(solution["name"] == "src" for solution in solutions) != 1:
     sys.exit("Selected gclient configuration must contain exactly one src solution")
+names = [solution["name"] for solution in solutions]
+normalized = set()
+existing = set()
+for name in names:
+    path = Path(name)
+    if not path.parts or path.is_absolute() or ".." in path.parts:
+        sys.exit("Every gclient solution must be inside the registered Chromium site")
+    if path in normalized:
+        sys.exit("Duplicate gclient solution destination")
+    normalized.add(path)
+    if path.is_dir():
+        entry = path.stat()
+        identity = (entry.st_dev, entry.st_ino)
+        if identity in existing:
+            sys.exit("Duplicate gclient solution destination")
+        existing.add(identity)
 if any(solution.get("deps_file", "DEPS") != "DEPS" for solution in solutions):
     sys.exit("Automatic Chromium pin selection requires the canonical DEPS file for each solution")
 src = next(solution for solution in solutions if solution["name"] == "src")
@@ -379,23 +396,36 @@ for solution in solutions:
             profile = "android"
             break
         profile = "android-sibling"
-paths = [solution["name"] for solution in solutions]
+# A sibling can enable Android in its own DEPS, including on its first
+# checkout. Classify multi-solution graphs with the x64 Android toolchain.
+if profile == "desktop" and len(solutions) > 1 and sys.argv[2] == "arm64":
+    profile = "unclassified-sibling"
+paths = list(names)
 for solution in solutions:
     paths.extend(name for name, url in (solution.get("custom_deps") or {}).items() if url)
 print(json.dumps(paths))
 print(profile)
-' "${2:-}" <<< "$probe_result")" || return 1
+' "${2:-}" "$tool_arch" <<< "$probe_result")" || return 1
   sync_profile="${result##*$'\n'}"
   if [[ "$1" == "$config_name" ]]; then solution_names="${result%%$'\n'*}"; fi
 }
 
 sync_checkout() {
   require_current_site || return
-  python3 -ISB -c 'from pathlib import Path
+  # Ask the selected gclient for its effective dependency graph. Plain revinfo
+  # reads DEPS with the same host, target and custom variables as sync.
+  GCLIENT_FILE="$config_name" gclient revinfo --output-json=- | python3 -ISB -c 'from pathlib import Path
 from runpy import run_path
-import sys
-run_path(sys.argv[1])["require_previous_sync_paths"](Path.cwd(), sys.argv[2])' \
+import json, sys
+checks = run_path(sys.argv[1])
+site = Path.cwd()
+graph = json.load(sys.stdin)
+if not isinstance(graph, dict) or "src" not in graph:
+    sys.exit("Incomplete gclient dependency graph before sync")
+checks["require_sync_solutions"](site, (name.partition(":")[0] for name in graph))
+checks["require_previous_sync_paths"](site, sys.argv[2])' \
     "$ROOT_DIR/scripts/ci/android_cipd.py" "$config_name" || return
+  require_current_site || return
   gclient sync --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"
 }
 

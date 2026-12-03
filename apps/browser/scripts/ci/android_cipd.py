@@ -140,6 +140,9 @@ def require_writable_site(site, *, checkout='src'):
         # A writer may sync multiple gclient solutions, use an alternate config
         # or rotate the checkout. Its lease covers the whole registered site.
         require_registered_mount_view(site, site, subtrees=True, mounts=mounts)
+        # Independent site locks must never admit two GN/Ninja writers to the
+        # same output, including a nested build graph or a mounted output file.
+        require_sync_solutions(site, [checkout + '/out'], mounts=mounts)
         v8 = source / 'v8'
         if os.path.lexists(v8):
             require_patch_v8(site, v8, mounts=mounts)
@@ -156,8 +159,9 @@ def require_owned_mount(directory, mounts, message):
                 raise ValueError(message)
 
 
-def require_sync_solutions(site, names):
-    mounts = list(linux_mounts()) if sys.platform.startswith('linux') else []
+def require_sync_solutions(site, names, *, mounts=None):
+    if mounts is None:
+        mounts = list(linux_mounts()) if sys.platform.startswith('linux') else []
     checked = set()
     roots = set()
     message = 'gclient solution is mounted from outside its registered site'
@@ -335,7 +339,9 @@ def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True):
 def check_site_lock(site, descriptor):
     if descriptor is None:
         return
+    site = site.resolve(strict=True)
     lock = site / '.aegis-cipd.lock'
+    require_registered_mount_view(site, lock)
     try:
         current = os.path.samestat(os.fstat(descriptor), lock.lstat())
     except FileNotFoundError:

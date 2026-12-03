@@ -139,8 +139,16 @@ from runpy import run_path
 import sys
 run_path(sys.argv[1])["require_writable_site"](Path(sys.argv[2]))' \
         "$ROOT_DIR/scripts/ci/android_cipd.py" "$physical_site"
-    elif [[ -d "$physical_site/src" ]]; then
-      require_unmounted_chromium_source "$physical_site/src"
+    else
+      python3 -ISB -c 'from pathlib import Path
+from runpy import run_path
+import sys
+guards = run_path(sys.argv[1])
+site = Path(sys.argv[2])
+guards["check_site_lock"](site, 8)
+if (site / "src").is_dir():
+    guards["require_unmounted_source"](site / "src")' \
+        "$ROOT_DIR/scripts/ci/android_cipd.py" "$physical_site"
     fi
   fi
 }
