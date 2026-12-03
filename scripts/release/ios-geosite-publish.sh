@@ -48,6 +48,13 @@ verify_pr() {
     ' >/dev/null
 }
 
+verify_pr_base() {
+  local pr_base
+  pr_base=$(jq -r '.base.sha // "missing"' <<< "$1")
+  [[ "$pr_base" == "$GITHUB_SHA" ]] ||
+    fail "GeoSite PR at $2 has base $pr_base, expected $GITHUB_SHA. Dispatch a fresh GeoSite check on upstream main to reverify."
+}
+
 prepare() {
   [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || fail 'Checkout does not match the scheduled upstream SHA.'
   check_base
@@ -96,6 +103,7 @@ prepare() {
   if [[ "$existing" != null ]]; then
     [[ -n "$remote" && "$(jq -er .head.sha <<< "$existing")" == "$head" ]] ||
       fail 'Existing GeoSite PR no longer matches the verified fork branch.'
+    verify_pr_base "$existing" "$url"
     printf 'GeoSite %s already has a verified PR at %s\n' "$TAG" "$url"
     return
   fi
@@ -142,7 +150,11 @@ case "${1:-}" in
     created=$(github_api --method POST "repos/$upstream/pulls" -f "base=$base" -f "head=quinn521:$branch" \
       -f "title=$title" -f "body=$body" -F draft=false -F maintainer_can_modify=false)
     verify_pr <<< "$created" || fail 'GitHub returned an unexpected GeoSite PR.'
-    jq -er --arg sha "$CANDIDATE" 'select(.state == "open" and .draft == false and .head.sha == $sha) | .html_url' <<< "$created"
+    url=$(jq -er .html_url <<< "$created")
+    verify_pr_base "$created" "$url"
+    jq -e --arg sha "$CANDIDATE" '.state == "open" and .draft == false and .head.sha == $sha' <<< "$created" >/dev/null ||
+      fail "GeoSite PR at $url is not open and ready with the verified fork head."
+    printf '%s\n' "$url"
     ;;
   *) fail 'Usage: ios-geosite-publish.sh prepare|push|open' ;;
 esac

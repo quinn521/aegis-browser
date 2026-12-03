@@ -28,6 +28,8 @@ test('only upstream main refreshes on continuous three-day UTC cadence or by dis
   assert.equal(cadence.if, expression("github.repository == 'gcsagroup/aegis-browser' && github.ref == 'refs/heads/main'"));
   assert.deepEqual(workflow.on, {schedule: [{cron: '23 4 * * *'}], workflow_dispatch: null});
   assert.deepEqual(workflow.permissions, {});
+  assert.deepEqual(cadence.permissions, {actions: 'read'});
+  assert.equal(cadence.steps[0].env.GH_TOKEN, expression('github.token'));
   assert.equal(refresh.needs, 'cadence');
   assert.equal(refresh.if, expression("needs.cadence.outputs.due == 'true'"));
   assert.deepEqual(refresh.permissions, {contents: 'read'});
@@ -36,24 +38,79 @@ test('only upstream main refreshes on continuous three-day UTC cadence or by dis
     /ios-refresh-geosite\.py[\s\S]*git diff --quiet[\s\S]*test_ios_geosite_release\.py[\s\S]*third_party_notices\.py check/u);
 
   const root = workspace(t);
-  writeFileSync(join(root, 'date'), '#!/bin/sh\n[ "$*" = "-u +%s" ] || exit 1\nprintf "%s\\n" "$UTC_SECONDS"\n', {mode: 0o755});
+  writeFileSync(join(root, 'date'), '#!/bin/sh\nprintf "%s\\n" "$RUNNER_SECONDS"\n', {mode: 0o755});
+  writeFileSync(join(root, 'gh'), [
+    '#!/bin/sh',
+    'printf "%s\\n" "$*" >> "$API_CALLS"',
+    '[ "$GH_TOKEN" = read-fixture ] || exit 1',
+    '[ "$*" = "api --hostname github.com --method GET repos/gcsagroup/aegis-browser/actions/runs/123" ] || exit 1',
+    'cat "$RUN_RESPONSE"',
+    'exit "$API_STATUS"',
+    '',
+  ].join('\n'), {mode: 0o755});
   const output = join(root, 'output');
-  const due = (date, event = 'schedule') => {
+  const response = join(root, 'run.json');
+  const apiCalls = join(root, 'api-calls');
+  const sha = 'a'.repeat(40);
+  const metadata = date => ({
+    id: 123, repository: {id: 1, full_name: upstream}, event: 'schedule', path: workflowPath,
+    head_branch: 'main', head_sha: sha, created_at: date + 'T04:23:00Z',
+  });
+  const evaluate = (run, {event = 'schedule', attempt = 1, runnerDate = run.created_at, apiStatus = 0} = {}) => {
     writeFileSync(output, '');
-    const result = spawnSync('bash', ['-e', '-c', cadence.steps[0].run], {
+    writeFileSync(response, JSON.stringify(run));
+    writeFileSync(apiCalls, '');
+    const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', cadence.steps[0].run], {
       encoding: 'utf8',
       env: {PATH: root + ':' + process.env.PATH, GITHUB_EVENT_NAME: event, GITHUB_OUTPUT: output,
-        UTC_SECONDS: String(Date.parse(date + 'T04:23:00Z') / 1000)},
+        GITHUB_REPOSITORY: upstream, GITHUB_REPOSITORY_ID: '1', GITHUB_RUN_ID: '123', GITHUB_SHA: sha,
+        GITHUB_RUN_ATTEMPT: String(attempt), GH_TOKEN: 'read-fixture', RUN_RESPONSE: response, API_CALLS: apiCalls,
+        API_STATUS: String(apiStatus), RUNNER_SECONDS: String(Date.parse(runnerDate) / 1000)},
     });
-    assert.equal(result.status, 0, result.stderr);
-    return readFileSync(output, 'utf8') === 'due=true\n';
+    return {...result, output: readFileSync(output, 'utf8'), calls: readFileSync(apiCalls, 'utf8')};
   };
   const dates = ['2028-02-26', '2028-02-27', '2028-02-28', '2028-02-29', '2028-03-01', '2028-03-02', '2028-03-03'];
-  const days = dates.map(date => due(date));
-  const dueDays = days.flatMap((value, index) => value ? [index] : []);
-  assert(dueDays.some(index => index < 4) && dueDays.some(index => index >= 4));
-  assert(dueDays.slice(1).every((index, i) => index - dueDays[i] === 3));
-  assert.equal(due(dates[days.indexOf(false)], 'workflow_dispatch'), true);
+  const days = dates.map(date => {
+    const result = evaluate(metadata(date));
+    assert.equal(result.status, 0, result.stderr);
+    return result.output;
+  });
+  assert.deepEqual(days, ['due=true\n', '', '', 'due=true\n', '', '', 'due=true\n']);
+
+  for (const [date, rerunDate, expected] of [
+    ['2028-02-26', '2028-02-27', 'due=true\n'],
+    ['2028-02-28', '2028-02-29', ''],
+  ]) {
+    const runnerDate = rerunDate + 'T04:23:00Z';
+    const rerun = evaluate({...metadata(date), run_attempt: 2, run_started_at: runnerDate, updated_at: runnerDate},
+      {attempt: 2, runnerDate});
+    assert.equal(rerun.status, 0, rerun.stderr);
+    assert.equal(rerun.output, expected);
+    assert.notEqual(rerun.calls, '');
+  }
+  const dispatch = evaluate({}, {event: 'workflow_dispatch', attempt: 2, apiStatus: 1});
+  assert.equal(dispatch.status, 0, dispatch.stderr);
+  assert.equal(dispatch.output, 'due=true\n');
+  assert.equal(dispatch.calls, '');
+
+  const valid = metadata('2028-02-26');
+  for (const invalid of [
+    {...valid, id: 124},
+    {...valid, repository: {id: 2, full_name: upstream}},
+    {...valid, event: 'workflow_dispatch'},
+    {...valid, path: '.github/workflows/other.yml'},
+    {...valid, head_sha: 'b'.repeat(40)},
+    {...valid, created_at: null},
+    {...valid, created_at: '2028-02-30T04:23:00Z'},
+  ]) {
+    const rejected = evaluate(invalid);
+    assert.equal(rejected.status, 1, rejected.stdout);
+    assert.equal(rejected.output, '');
+    assert.match(rejected.stdout, /Could not verify the original scheduled run creation time/u);
+  }
+  const failedApi = evaluate(valid, {apiStatus: 1});
+  assert.equal(failedApi.status, 1);
+  assert.equal(failedApi.output, '');
 });
 
 test('publication splits credentials and can resume a verified fork branch without duplicating a PR', t => {
@@ -184,7 +241,7 @@ test('publication splits credentials and can resume a verified fork branch witho
   const url = 'https://github.com/' + upstream + '/pull/123';
   const pr = {html_url: url, state: 'open', draft: false, merged_at: null,
     head: {sha: head, ref: branch, label: 'quinn521:' + branch, repo: {id: 2, full_name: fork, owner: {login: 'quinn521'}}},
-    base: {ref: 'main', repo: {id: 1, full_name: upstream}}};
+    base: {ref: 'main', sha: newBase, repo: {id: 1, full_name: upstream}}};
   writeFileSync(created, JSON.stringify(pr));
   const openEnv = {GITHUB_SHA: newBase, CANDIDATE: head, FORK_ID: '2', GH_TOKEN: 'pr-fixture'};
   assert.match(run(retry, 'open', {...openEnv, GH_TOKEN: ''}).stderr, /AEGIS_GEOSITE_PR_TOKEN/u);
@@ -192,16 +249,30 @@ test('publication splits credentials and can resume a verified fork branch witho
   assert.equal(opened.status, 0, opened.stderr);
   assert.equal(opened.stdout.trim(), url);
 
+  // The upstream ref passed the preflight, then GitHub opened the PR against a newer base.
+  const drifted = {...pr, base: {...pr.base, sha: 'c'.repeat(40)}};
+  writeFileSync(created, JSON.stringify(drifted));
+  const createdWithDrift = run(retry, 'open', openEnv);
+  assert.equal(createdWithDrift.status, 1, createdWithDrift.stdout);
+  assert.equal(createdWithDrift.stdout, '');
+  assert(createdWithDrift.stderr.includes(url));
+  assert.match(createdWithDrift.stderr, /Dispatch a fresh GeoSite check on upstream main to reverify/u);
+
   for (const [name, changed, expected] of [
     ['open', pr, /already has a verified PR/u],
-    ['merged', {...pr, state: 'closed', merged_at: '2026-12-04'}, /already merged/u],
+    ['merged', {...drifted, state: 'closed', merged_at: '2026-12-04'}, /already merged/u],
     ['closed', {...pr, state: 'closed'}, /Reopen/u],
     ['wrong-repo', {...pr, head: {...pr.head, repo: {...pr.head.repo, id: 3}}}, /expected repositories/u],
+    ['wrong-base-sha', drifted, /Dispatch a fresh GeoSite check on upstream main to reverify/u],
     ['wrong-sha', {...pr, head: {...pr.head, sha: newBase}}, /no longer matches/u],
   ]) {
     writeFileSync(response, JSON.stringify([[changed]]));
     const result = run(fresh(name), 'prepare', {GITHUB_SHA: newBase});
     assert.match(result.stdout + result.stderr, expected);
+    if (name === 'wrong-base-sha') {
+      assert.doesNotMatch(result.stdout, /already has a verified PR/u);
+      assert(result.stderr.includes(url));
+    }
     assert.equal(result.status, ['open', 'merged'].includes(name) ? 0 : 1);
     assert.equal(readFileSync(output, 'utf8'), '');
   }

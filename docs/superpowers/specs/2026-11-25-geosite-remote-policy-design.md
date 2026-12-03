@@ -18,9 +18,9 @@
 
 ## 内置快照自动刷新
 
-`gcsagroup/aegis-browser` 的默认分支 `main` 每天 04:23 UTC（新加坡时间 12:23）唤醒工作流。自 1970-01-01 UTC 起的连续日序能被 3 整除时才检查 XTLS，跨月和跨年沿用同一节奏。可在上游 `main` 手动运行 `iOS GeoSite Refresh` 跳过日期门槛。GitHub 可能延迟或漏发定时事件，漏检可手动补跑。相同内置版本校验通过后直接结束。有新版本时再检查差异格式、第三方声明，以及在 macOS 上用 Swift 对按 App 目录结构暂存的资源执行入包准入。实际 Xcode 归档仍由常规 PR 和发包门槛验证。
+`gcsagroup/aegis-browser` 的默认分支 `main` 每天 04:23 UTC（新加坡时间 12:23）唤醒工作流。自 1970-01-01 UTC 起的连续日序能被 3 整除时才检查 XTLS，跨月和跨年沿用同一节奏。定时执行按 GitHub 记录的原工作流运行 `created_at` 计算，跨日重跑全部作业仍用同一天。定时门槛只读取同一 run ID 的 Actions 元数据，读取失败或身份不匹配时停止。可在上游 `main` 手动运行 `iOS GeoSite Refresh` 跳过日期门槛。GitHub 可能延迟或漏发定时事件，漏检可手动补跑。相同内置版本校验通过后直接结束。有新版本时再检查差异格式、第三方声明，以及在 macOS 上用 Swift 对按 App 目录结构暂存的资源执行入包准入。实际 Xcode 归档仍由常规 PR 和发包门槛验证。
 
-工作流验证 fork 的父仓库和源仓库身份，随后从上游 `main` 的已验证提交生成数据更新，只创建 `quinn521/aegis-browser:feat/upstream-geosite-refresh-<tag>` 分支。PR 开往 `gcsagroup/aegis-browser:main`，以 Ready 状态进入现有 PR CI 和评审。相同 tag 已合并或已有经核对的 open PR 时跳过。关闭未合并的 PR 需由维护者重开。若之前已推分支但开 PR 失败，重跑会验证分支提交的父提交属于上游 `main` 历史、合并树与刚验证的候选一致，然后复用分支。若验证期间 `main` 已前进，请从上游 `main` 重新手动运行。
+工作流验证 fork 的父仓库和源仓库身份，随后从上游 `main` 的已验证提交生成数据更新，只创建 `quinn521/aegis-browser:feat/upstream-geosite-refresh-<tag>` 分支。PR 开往 `gcsagroup/aegis-browser:main`，以 Ready 状态进入现有 PR CI 和评审。相同 tag 已合并或已有经核对的 open PR 时跳过。关闭未合并的 PR 需由维护者重开。若之前已推分支但开 PR 失败，重跑会验证分支提交的父提交属于上游 `main` 历史、合并树与刚验证的候选一致，然后复用分支。创建或复用 open PR 时还会核对 API 回传的 base SHA。若 `main` 已前进且 PR 已存在，工作流报告 PR 链接，请从上游 `main` 重新手动运行以验证新基线。
 
 ### 启用条件
 
