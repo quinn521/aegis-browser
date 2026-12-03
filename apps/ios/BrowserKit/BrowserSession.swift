@@ -271,8 +271,13 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         let source: WKBackForwardListItem?
         let target: WKBackForwardListItem
         let navigationID: String
+        var rollbackGeneration: UUID?
     }
     private var historyNavigation: HistoryNavigation?
+#if DEBUG && targetEnvironment(simulator)
+    // Tests may shorten this wait, never extend the production cancellation bound.
+    var historyRollbackTimeoutForTesting: Duration = .seconds(2)
+#endif
 
     public func canTryDefaultRoute(for url: URL) -> Bool {
         unavailableDefaultRoute != BrowserPendingAddressNavigation(navigationID: attempt.navigationID, url: url)
@@ -296,15 +301,33 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     }
 
     private func resumeHeldHistory(_ history: HistoryNavigation, pending: BrowserPendingAddressNavigation) {
-        loadTask?.cancel()
         let generation = loadGeneration
+        guard historyNavigation?.rollbackGeneration != generation else { return }
+        loadTask?.cancel()
+        historyNavigation?.rollbackGeneration = generation
+        var timeout: Duration = .seconds(2)
+#if DEBUG && targetEnvironment(simulator)
+        timeout = min(timeout, max(.zero, historyRollbackTimeoutForTesting))
+#endif
+        let rollbackDeadline = ContinuousClock.now + timeout
         // Leave the cancelled policy callback before asking WebKit to traverse.
         // The owned task is revoked by Stop, a newer navigation or view teardown.
         loadTask = Task { @MainActor [weak self] in
             await Task.yield()
-            let rollbackDeadline = ContinuousClock.now + .seconds(2)
-            while let self, !Task.isCancelled, generation == self.loadGeneration,
+            guard let self else { return }
+            defer {
+                if self.historyNavigation?.navigationID == pending.navigationID,
+                   self.historyNavigation?.rollbackGeneration == generation {
+                    self.historyNavigation?.rollbackGeneration = nil
+                }
+            }
+            while !Task.isCancelled, generation == self.loadGeneration,
+                  self.historyNavigation?.rollbackGeneration == generation,
                   self.matchesPendingAddressNavigation(pending), self.pendingProxyRequest != nil {
+                guard ContinuousClock.now < rollbackDeadline else {
+                    self.failPendingProxyNavigation(pending)
+                    return
+                }
                 guard let view = history.view, view === self.loadedWebView else {
                     self.failPendingProxyNavigation(pending)
                     return
@@ -313,6 +336,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
                 let current = list.currentItem
                 let otherItems = list.backList + list.forwardList
                 if current === history.source, otherItems.contains(where: { $0 === history.target }) {
+                    self.historyNavigation?.rollbackGeneration = nil
                     self.pendingAddressNavigation = nil
                     self.pendingProxyRequest = nil
                     self.navigationState.continueLoad(url: history.target.url, method: self.attempt.method,
@@ -322,8 +346,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
                 }
                 // WebKit can move the cursor to the target before policy, then
                 // restore the source asynchronously after receiving our cancel.
-                guard current === history.target, otherItems.contains(where: { $0 === history.source }),
-                      ContinuousClock.now < rollbackDeadline else {
+                guard current === history.target, otherItems.contains(where: { $0 === history.source }) else {
                     self.failPendingProxyNavigation(pending)
                     return
                 }
@@ -1048,6 +1071,9 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         guard !isDisposed, request.url == attempt.url, Self.safeProxyURL(attempt.url),
               ["GET", "HEAD"].contains(attempt.method), !attempt.hasReplayableBody,
               !BrowserMainFrameFailure.requestHasUnsafeReplaySurface(request) else { return nil }
+        // A new preparation may reuse this pending identity. Revoke the old
+        // fallback before cancellation so it cannot finish the new hold.
+        historyNavigation?.rollbackGeneration = nil
         loadTask?.cancel()
         invalidateDeferredDocumentLoad()
         retireAllNavigationIdentities()
@@ -1328,25 +1354,44 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         boundHostName = host
     }
 
-    /// The hold already retired the old view. Reset its store without clearing
-    /// the pending request, its preparation deadline, or its loading state.
+    /// Normal preparation retains its pending request when resetting the store.
+    /// A history fallback ends if that reset removes its original history context.
     public func detachStoreDuringProxyHold(_ pending: BrowserPendingAddressNavigation) -> Bool {
         guard matchesPendingAddressNavigation(pending), pendingProxyRequest != nil else { return false }
+        let rollback = heldHistoryRollback(for: pending)
         rebindWebsiteDataStore(originalWebsiteDataStore, host: nil)
         isLoading = true
         isSuspended = false
+        failRetiredHistoryRollback(rollback, pending: pending)
         return true
     }
 
     /// A newly protected displayed page must stop even when another request is held.
     public func retireOriginalDocumentDuringProxyHold(_ pending: BrowserPendingAddressNavigation) -> Bool {
         guard matchesPendingAddressNavigation(pending), pendingProxyRequest != nil else { return false }
+        let rollback = heldHistoryRollback(for: pending)
         terminateCurrentDocument()
-        // WebView teardown marks the tab suspended. The validated, unsent
-        // address request still owns its preparation and remains loading.
+        // WebView teardown marks the tab suspended. Restore a normal unsent
+        // preparation's loading state, then finish any revoked history fallback.
         isLoading = true
         isSuspended = false
+        failRetiredHistoryRollback(rollback, pending: pending)
         return true
+    }
+
+    private func heldHistoryRollback(for pending: BrowserPendingAddressNavigation) -> (generation: UUID, view: WKWebView)? {
+        guard let history = historyNavigation, history.navigationID == pending.navigationID,
+              history.rollbackGeneration == loadGeneration,
+              let view = history.view, view === loadedWebView else { return nil }
+        return (loadGeneration, view)
+    }
+
+    private func failRetiredHistoryRollback(_ rollback: (generation: UUID, view: WKWebView)?,
+                                           pending: BrowserPendingAddressNavigation) {
+        guard let rollback, rollback.view !== loadedWebView,
+              historyNavigation?.navigationID == pending.navigationID,
+              historyNavigation?.rollbackGeneration == rollback.generation else { return }
+        failPendingProxyNavigation(pending)
     }
 
     func prepareForRestore(url: URL?, title: String? = nil, scrollOffset: Double? = nil) {

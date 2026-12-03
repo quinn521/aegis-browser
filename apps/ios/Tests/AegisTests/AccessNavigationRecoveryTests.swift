@@ -1500,6 +1500,216 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         }
     }
 
+    func testOptionalHistoryFallbackEndsWhenOriginalDocumentRetires() async throws {
+        try await verifyOptionalHistoryFallbackRetirement(detachStore: false)
+    }
+
+    func testOptionalHistoryFallbackEndsWhenStoreDetaches() async throws {
+        try await verifyOptionalHistoryFallbackRetirement(detachStore: true)
+    }
+
+    private func verifyOptionalHistoryFallbackRetirement(detachStore: Bool) async throws {
+        let origin = try PreservingRedirectOrigin(status: 307)
+        defer { origin.stop() }
+        let root = try await origin.redirectURL().deletingLastPathComponent()
+        let first = root.appendingPathComponent("page"), second = root.appendingPathComponent("next")
+        let tab = makeTab()
+        let coordinator = OptionalHistoryPreparation()
+        coordinator.enabled = false
+        if detachStore {
+            let store = WKWebsiteDataStore.nonPersistent()
+            coordinator.store = store
+            tab.rebindWebsiteDataStore(store, host: "127.0.0.1")
+        }
+        tab.hostCoordinator = coordinator
+        let window = try await attachPage(tab, at: first)
+        defer { window.isHidden = true; tab.stop() }
+        let view = tab.webView, store = tab.websiteDataStore
+        tab.load(second)
+        await waitUntil { tab.committedMainFrameURL == second && !tab.isLoading }
+        XCTAssertEqual(tab.committedMainFrameURL, second)
+        let before = origin.receivedRequests.count
+        coordinator.onHold = { pending in
+            tab.continueWithoutDefaultRoute(pending)
+            if detachStore { XCTAssertTrue(tab.detachStoreDuringProxyHold(pending)) }
+            else { XCTAssertTrue(tab.retireOriginalDocumentDuringProxyHold(pending)) }
+        }
+        coordinator.enabled = true
+        tab.goBack()
+        await waitUntil { coordinator.held.count == 1 }
+        let pending = try XCTUnwrap(coordinator.held.last)
+        // Let the cancelled rollback task resume; it must not leave a loading hold.
+        await Task.yield()
+        XCTAssertNil(tab.pendingAddressNavigation)
+        XCTAssertNil(tab.heldProxyRequestForTests)
+        XCTAssertFalse(tab.matchesPendingAddressNavigation(pending))
+        XCTAssertFalse(tab.isLoading)
+        XCTAssertNotNil(tab.loadingError)
+        XCTAssertTrue(tab.loadingErrorAllowsProxyRetry)
+        XCTAssertFalse(tab.isResident)
+        XCTAssertEqual(tab.committedMainFrameURL, second)
+        XCTAssertEqual(origin.receivedRequests.count, before, "Retirement must not resend the history URL")
+        XCTAssertNil(view.load(URLRequest(url: first)), "The retired document must remain terminal")
+        if detachStore {
+            XCTAssertFalse(tab.websiteDataStore === store)
+            XCTAssertTrue(tab.websiteDataStore === tab.originalWebsiteDataStore)
+        } else { XCTAssertTrue(tab.websiteDataStore === store) }
+    }
+
+    func testOptionalHistoryFallbackSurvivesSameStoreDetach() async throws {
+        let origin = try PreservingRedirectOrigin(status: 307)
+        defer { origin.stop() }
+        let root = try await origin.redirectURL().deletingLastPathComponent()
+        let first = root.appendingPathComponent("page"), second = root.appendingPathComponent("next")
+        let tab = makeTab()
+        let window = try await attachPage(tab, at: first)
+        defer { window.isHidden = true; tab.stop() }
+        let view = tab.webView, history = view.backForwardList, store = tab.websiteDataStore
+        let firstItem = try XCTUnwrap(history.currentItem), initialBack = history.backList
+        tab.load(second)
+        await waitUntil { tab.committedMainFrameURL == second && !tab.isLoading }
+        let secondItem = try XCTUnwrap(history.currentItem)
+        let trace = PageNavigationTrace(tab)
+        view.navigationDelegate = trace
+        defer { view.navigationDelegate = tab }
+        let coordinator = OptionalHistoryPreparation()
+        coordinator.onHold = { pending in
+            tab.continueWithoutDefaultRoute(pending)
+            XCTAssertTrue(tab.detachStoreDuringProxyHold(pending))
+        }
+        tab.hostCoordinator = coordinator
+        tab.goBack()
+        await waitUntil({ trace.finished != nil && history.currentItem === firstItem && !view.isLoading && !tab.isLoading }, timeout: 10)
+        XCTAssertNotNil(trace.finished)
+        XCTAssertNil(tab.loadingError)
+        XCTAssertNil(tab.pendingAddressNavigation)
+        XCTAssertTrue(history.currentItem === firstItem)
+        XCTAssertEqual(history.backList, initialBack)
+        XCTAssertEqual(history.forwardList, [secondItem])
+        XCTAssertTrue(tab.webView === view)
+        XCTAssertTrue(tab.websiteDataStore === store)
+        XCTAssertEqual(coordinator.held.count, 1)
+    }
+
+    func testNewExplicitProxyHoldOwnsPendingAfterOptionalHistoryFallback() async throws {
+        let origin = try PreservingRedirectOrigin(status: 307)
+        defer { origin.stop() }
+        let root = try await origin.redirectURL().deletingLastPathComponent()
+        let first = root.appendingPathComponent("page"), second = root.appendingPathComponent("next")
+        let tab = makeTab()
+        let window = try await attachPage(tab, at: first)
+        defer { window.isHidden = true; tab.stop() }
+        tab.load(second)
+        await waitUntil { tab.committedMainFrameURL == second && !tab.isLoading }
+        let view = tab.webView, store = tab.websiteDataStore, before = origin.receivedRequests.count
+        let coordinator = OptionalHistoryPreparation()
+        coordinator.onHold = { pending in
+            tab.continueWithoutDefaultRoute(pending)
+            XCTAssertTrue(tab.ensureProxyHold(pending))
+        }
+        tab.hostCoordinator = coordinator
+        tab.goBack()
+        await waitUntil { coordinator.held.count == 1 }
+        let pending = try XCTUnwrap(coordinator.held.last)
+        await Task.yield()
+        XCTAssertTrue(tab.matchesPendingAddressNavigation(pending))
+        XCTAssertNotNil(tab.heldProxyRequestForTests)
+        XCTAssertTrue(tab.isLoading)
+        XCTAssertNil(tab.loadingError)
+        XCTAssertEqual(origin.receivedRequests.count, before)
+        XCTAssertTrue(tab.websiteDataStore === store)
+        coordinator.enabled = false
+        XCTAssertTrue(tab.openPendingAddressViaProxy(pending, recoveryOperationID: UUID()))
+        await waitUntil({
+            let replacement = tab.webView
+            if replacement.window == nil { replacement.frame = window.bounds; window.rootViewController?.view.addSubview(replacement) }
+            return tab.committedMainFrameURL == first && !tab.isLoading
+        }, timeout: 10)
+        XCTAssertEqual(tab.committedMainFrameURL, first)
+        XCTAssertFalse(tab.isLoading)
+        XCTAssertNil(tab.loadingError)
+        XCTAssertEqual(tab.currentAttemptIDForTests, pending.navigationID)
+        XCTAssertEqual(origin.receivedRequests.dropFirst(before).map(\.method), ["GET"])
+        XCTAssertEqual(origin.receivedRequests.dropFirst(before).map(\.target), [first.path])
+        XCTAssertFalse(tab.webView === view)
+        XCTAssertTrue(tab.websiteDataStore === store)
+    }
+
+    func testOptionalHistoryFallbackCannotResumeAfterStop() async throws {
+        let origin = try PreservingRedirectOrigin(status: 307)
+        defer { origin.stop() }
+        let root = try await origin.redirectURL().deletingLastPathComponent()
+        let first = root.appendingPathComponent("page"), second = root.appendingPathComponent("next")
+        let tab = makeTab()
+        let window = try await attachPage(tab, at: first)
+        defer { window.isHidden = true; tab.stop() }
+        let view = tab.webView, history = view.backForwardList, store = tab.websiteDataStore
+        tab.load(second)
+        await waitUntil { tab.committedMainFrameURL == second && !tab.isLoading }
+        let source = try XCTUnwrap(history.currentItem), back = history.backList, forward = history.forwardList
+        let before = origin.receivedRequests.count
+        let coordinator = OptionalHistoryPreparation()
+        coordinator.onHold = { pending in tab.continueWithoutDefaultRoute(pending); tab.stop() }
+        tab.hostCoordinator = coordinator
+        tab.goBack()
+        await waitUntil { coordinator.held.count == 1 && history.currentItem === source && !view.isLoading }
+        let identity = tab.currentAttemptIDForTests
+        await Task.yield()
+        XCTAssertNotEqual(identity, coordinator.held.last?.navigationID)
+        XCTAssertEqual(tab.currentAttemptIDForTests, identity)
+        XCTAssertNil(tab.pendingAddressNavigation)
+        XCTAssertFalse(tab.isLoading)
+        XCTAssertNil(tab.loadingError)
+        XCTAssertEqual(tab.committedMainFrameURL, second)
+        XCTAssertTrue(history.currentItem === source)
+        XCTAssertEqual(history.backList, back); XCTAssertEqual(history.forwardList, forward)
+        XCTAssertTrue(tab.webView === view); XCTAssertTrue(tab.websiteDataStore === store)
+        XCTAssertEqual(origin.receivedRequests.count, before)
+    }
+
+#if DEBUG && targetEnvironment(simulator)
+    func testExpiredOptionalHistoryFallbackCannotTraverseRestoredSourceOrRestartDeadline() async throws {
+        let origin = try PreservingRedirectOrigin(status: 307)
+        defer { origin.stop() }
+        let root = try await origin.redirectURL().deletingLastPathComponent()
+        let first = root.appendingPathComponent("page"), second = root.appendingPathComponent("next")
+        let tab = makeTab()
+        let window = try await attachPage(tab, at: first)
+        defer { window.isHidden = true; tab.stop() }
+        let view = tab.webView, history = view.backForwardList, store = tab.websiteDataStore
+        tab.load(second)
+        await waitUntil { tab.committedMainFrameURL == second && !tab.isLoading }
+        let source = try XCTUnwrap(history.currentItem), back = history.backList, forward = history.forwardList
+        let trace = PageNavigationTrace(tab)
+        view.navigationDelegate = trace
+        defer { view.navigationDelegate = tab }
+        let coordinator = OptionalHistoryPreparation()
+        tab.hostCoordinator = coordinator
+        tab.goBack()
+        await waitUntil { coordinator.held.count == 1 && history.currentItem === source && !view.isLoading }
+        XCTAssertTrue(history.currentItem === source, "WebKit must restore the source before the expired resume")
+        let pending = try XCTUnwrap(coordinator.held.last)
+        let before = origin.receivedRequests.count, policies = trace.requests.count
+        tab.historyRollbackTimeoutForTesting = .zero
+        tab.continueWithoutDefaultRoute(pending)
+        // A duplicate callback must not replace the already-expired owner or deadline.
+        tab.historyRollbackTimeoutForTesting = .seconds(2)
+        tab.continueWithoutDefaultRoute(pending)
+        await waitUntil { !tab.isLoading }
+        XCTAssertFalse(tab.isLoading)
+        XCTAssertNil(tab.pendingAddressNavigation)
+        XCTAssertNotNil(tab.loadingError)
+        XCTAssertEqual(tab.currentAttemptIDForTests, pending.navigationID)
+        XCTAssertEqual(tab.committedMainFrameURL, second)
+        XCTAssertTrue(history.currentItem === source)
+        XCTAssertEqual(history.backList, back); XCTAssertEqual(history.forwardList, forward)
+        XCTAssertTrue(tab.webView === view); XCTAssertTrue(tab.websiteDataStore === store)
+        XCTAssertEqual(trace.requests.count, policies, "Expired resume must not issue go(to:)")
+        XCTAssertNil(trace.finished)
+        XCTAssertEqual(origin.receivedRequests.count, before)
+    }
+#endif
+
     func testOldOptionalHistoryFallbackCannotOverwriteNewNavigation() async throws {
         let origin = try PreservingRedirectOrigin(status: 307)
         defer { origin.stop() }
@@ -2240,6 +2450,7 @@ private final class OpaqueFrameProbe: NSObject, WKScriptMessageHandler {
 private final class OptionalHistoryPreparation: BrowserHostStoreCoordinating {
     var enabled = true
     var required = false
+    var store: WKWebsiteDataStore?
     var held: [BrowserPendingAddressNavigation] = []
     var onHold: (@MainActor (BrowserPendingAddressNavigation) -> Void)?
     // Local HTTP is exempt in production; this adapter controls only the optional
@@ -2254,7 +2465,7 @@ private final class OptionalHistoryPreparation: BrowserHostStoreCoordinating {
         return true
     }
     func wouldSwitchStore(tab: BrowserTab, url: URL) -> Bool { false }
-    func dataStoreForMainFrame(tab: BrowserTab, url: URL) -> WKWebsiteDataStore? { nil }
+    func dataStoreForMainFrame(tab: BrowserTab, url: URL) -> WKWebsiteDataStore? { store }
     func mainFrameFailed(tab: BrowserTab, failure: BrowserMainFrameFailure, error: NSError) {}
     func pendingRecoveryInvalidated(tab: BrowserTab) {}
     func tabClosed(_ tab: BrowserTab) {}
