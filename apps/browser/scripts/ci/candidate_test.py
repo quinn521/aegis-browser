@@ -514,7 +514,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 ci.git(repo, 'config', 'user.name', 'Fixture')
                 ci.git(repo, 'config', 'user.email', 'test@example.invalid')
                 ci.git(repo, 'config', 'core.autocrlf', 'false')
-            for value in (b'base\n', b'replayed\n'):
+            for value in (b'earlier\n', b'base\n', b'replayed\n'):
                 (v8 / 'input').write_bytes(value)
                 for repo, name in ((v8, 'input'), (source, 'v8')):
                     ci.git(repo, 'add', name)
@@ -524,7 +524,10 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 (folder / 'series').write_text(next(folder.glob('*.patch')).name + '\n')
             ci.git(v8, 'commit', '--amend', '-qm', 'alternate replay identity')
             pin = ci.git(source, 'rev-parse', 'HEAD~1')
+            earlier = ci.git(source, 'rev-parse', 'HEAD~2')
+            ci.git(source, 'tag', '158.0.8127.89', earlier)
             ci.git(source, 'tag', '158.0.8127.92', pin)
+            ci.verify_sync_v8(source, patches, earlier)
             (source / '.git/shallow').write_bytes((pin + '\n').encode())
             (patches / 'series').write_text((patches / 'series').read_text() + 'new.patch\n')
             ci.verify_sync_v8(source, patches, pin)

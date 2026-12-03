@@ -487,13 +487,11 @@ def require_rotation_registrations(site):
                 if (nested / '.git').is_symlink():
                     raise ValueError(f'Redirected nested Git directory: {nested}')
                 relative = PurePosixPath(nested.relative_to(site))
-                if root == moving[0]:
-                    git_dirs.add(relative)
-                    registered.update((relative, counterpart(relative)))
-                    require_sync_solutions(site, [str(relative), str(counterpart(relative))])
-                else:
-                    require_relocatable_git(nested, source_query(nested, 'git'), moving)
-                    require_sync_repository(site, nested)
+                # Rotation preserves dependencies. Introducing a repository
+                # with no active revision to compare requires a locked sync.
+                git_dirs.add(relative if root == moving[0] else counterpart(relative))
+                registered.update((relative, counterpart(relative)))
+                require_sync_solutions(site, [str(relative), str(counterpart(relative))])
     # Both top-level object databases must survive the exchange, including
     # fresh checkouts which have no gclient entries yet.
     for relative in sorted(git_dirs | {PurePosixPath('src')}):
@@ -512,7 +510,7 @@ def require_rotation_registrations(site):
         if relative not in git_dirs:
             require_rotation_base(current, queries, v8=False)
             revision = queries[1]('rev-parse', '--verify', 'HEAD^{commit}')
-            require_tracked_checkout(incoming, incoming, queries[1], revision)
+            require_tracked_checkout(current, incoming, queries[1], revision, allow_new=True)
             continue
         commits = [query('rev-parse', '--verify', 'HEAD^{commit}') for query in queries]
         if commits[0] != commits[1]:
@@ -656,7 +654,19 @@ def require_relocatable_git(directory, query, moving):
                            if entry.is_symlink() or entry.is_dir(follow_symlinks=False))
 
 
-def require_tracked_checkout(active, directory, query, revision):
+def require_tracked_checkout(active, directory, query, revision, *, allow_new=False):
+    def check_access(path, entry):
+        previous = active / path.relative_to(directory)
+        if allow_new and not os.path.lexists(previous):
+            if stat.S_ISLNK(entry.st_mode):
+                return
+            folder = stat.S_ISDIR(entry.st_mode)
+            reference = active if folder else active / '.git/HEAD'
+            require_matching_access(reference, path, reference.stat(), entry,
+                                    mode_mask=0o555 if folder else 0o444)
+        else:
+            require_matching_access(previous, path, previous.lstat(), entry)
+
     if query('diff-index', '--cached', '--name-only', '-z', '--no-ext-diff',
              '--ignore-submodules=none', revision, '--', raw=True):
         raise ValueError(f'Prepared Git index differs from the registered commit: {directory}')
@@ -683,13 +693,11 @@ def require_tracked_checkout(active, directory, query, revision):
         while ancestor not in parents:
             if not stat.S_ISDIR(ancestor.lstat().st_mode):
                 raise ValueError(f'Prepared Git directory differs: {ancestor}')
-            original = active / ancestor.relative_to(directory)
-            require_matching_access(original, ancestor, original.lstat(), ancestor.lstat())
+            check_access(ancestor, ancestor.lstat())
             parents.add(ancestor)
             ancestor = ancestor.parent
         metadata = path.lstat()
-        original = active / path.relative_to(directory)
-        require_matching_access(original, path, original.lstat(), metadata)
+        check_access(path, metadata)
         error = f'Prepared Git file differs from the registered commit: {path}'
         digest = hashlib.new(algorithm, usedforsecurity=False)
         if mode == b'120000' and stat.S_ISLNK(metadata.st_mode):

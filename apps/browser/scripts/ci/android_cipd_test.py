@@ -562,7 +562,7 @@ class AndroidCipdTests(unittest.TestCase):
     @unittest.skipUnless(os.name == 'posix', 'POSIX permissions')
     def test_rotation_checks_git_reader_access(self):
         prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
-        for name in ('.git', '.git/HEAD', '.git/objects'):
+        for name in ('.git', '.git/HEAD', '.git/objects', 'DEPS'):
             target = prepared / name
             original = stat.S_IMODE(target.stat().st_mode)
             target.chmod(original ^ stat.S_IRGRP)
@@ -597,6 +597,12 @@ class AndroidCipdTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'dependency file differs'):
             cipd.require_rotation_registrations(self.site)
         (self.site / '.gcs_entries').unlink()
+        extra = prepared / 'third_party/extra'
+        subprocess.run(['git', 'clone', '-q', '--no-local', str(self.source), str(extra)], check=True)
+        (extra / 'DEPS').write_bytes(b'dirty')
+        with self.assertRaisesRegex(ValueError, 'lacks the registered Git dependency'):
+            cipd.require_rotation_registrations(self.site)
+        extra.rename(self.job / 'extra')
         nested = self.source / 'v8'
         subprocess.run(['git', 'clone', '-q', str(self.source), str(nested)], check=True)
         with self.assertRaisesRegex(ValueError, 'lacks the registered Git dependency'):
@@ -1844,7 +1850,7 @@ PYTHON"""),
 
                 moving_site = self.job / 'moving-site'
                 moving_site.mkdir()
-                (moving_site / 'src/.git').mkdir(parents=True)
+                subprocess.run(['git', 'init', '-q', str(moving_site / 'src')], check=True)
                 (moving_site / '.gclient-other').write_text(desktop)
                 (moving_site / 'proxy.pid').touch()
                 replacement = moving_site.with_suffix('.next')
@@ -1861,7 +1867,7 @@ PYTHON"""),
 
                 changed_src = self.job / 'changing-src'
                 changed_src.mkdir()
-                (changed_src / 'src/.git').mkdir(parents=True)
+                subprocess.run(['git', 'init', '-q', str(changed_src / 'src')], check=True)
                 (changed_src / '.gclient-other').write_text(desktop)
                 (changed_src / 'proxy.pid').touch()
                 other_src = self.job / 'separate-src'

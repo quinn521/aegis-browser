@@ -171,12 +171,9 @@ def verify_sync_v8(source, patches, chromium_pin):
     chromium = guard['source_query'](source, 'git')
     # On a version roll the shallow checkout retains its original release
     # tag. A product-only update may change the number of Chromium patches.
-    if not chromium('rev-parse', '--disambiguate=' + chromium_pin) or not chromium(
-            'rev-list', '-1', '--ancestry-path', chromium_pin + '..HEAD'):
-        tag = chromium('describe', '--tags', '--first-parent', '--abbrev=0',
-                       '--match', '[0-9]*.[0-9]*.[0-9]*.[0-9]*', 'HEAD')
-        if not re.fullmatch(r'[0-9]+(?:\.[0-9]+){3}', tag):
-            raise ValueError('Missing Chromium release tag for existing checkout')
+    tag = chromium('describe', '--tags', '--first-parent', '--abbrev=0', '--always',
+                   '--match', '[0-9]*.[0-9]*.[0-9]*.[0-9]*', 'HEAD')
+    if re.fullmatch(r'[0-9]+(?:\.[0-9]+){3}', tag):
         chromium_pin = chromium('rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}')
     chromium('merge-base', '--is-ancestor', chromium_pin, 'HEAD')
     original = chromium('rev-parse', '--verify', chromium_pin + ':v8')
