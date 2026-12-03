@@ -1004,14 +1004,22 @@ def read_site(site):
     return chromium_site_lock(site, exclusive=False)
 
 
-def open_site_lock(site, *, create=False):
+def open_site_lock(site, *, exclusive=False, create=False):
     """Open existing locks without O_CREAT (including protected sticky roots)."""
     registration = site_registration(site)
     lock = site / '.aegis-cipd.lock'
-    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    flags = os.O_NONBLOCK | os.O_NOFOLLOW
+    access = os.O_RDWR if exclusive else os.O_RDONLY
     while True:
         try:
-            descriptor = os.open(lock, flags)
+            try:
+                descriptor = os.open(lock, flags | access)
+            except OSError as error:
+                if not exclusive or error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                    raise
+                # Local flock can succeed on a read-only descriptor. An NFS
+                # failure from flock itself must propagate to the caller.
+                descriptor = os.open(lock, flags | os.O_RDONLY)
             break
         except FileNotFoundError as error:
             if not create or registration is not None:
@@ -1020,7 +1028,7 @@ def open_site_lock(site, *, create=False):
             if site_registration(site) is not None:
                 raise ValueError('Registered Chromium site requires its existing lock')
             try:
-                descriptor = os.open(lock, flags | os.O_CREAT | os.O_EXCL, 0o666)
+                descriptor = os.open(lock, flags | access | os.O_CREAT | os.O_EXCL, 0o666)
                 break
             except FileExistsError:
                 continue
@@ -1057,7 +1065,7 @@ def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True, inspect_
     import fcntl
     lock = site / '.aegis-cipd.lock'
     try:
-        descriptor = open_site_lock(site, create=exclusive and create)
+        descriptor = open_site_lock(site, exclusive=exclusive, create=exclusive and create)
     except ValueError as error:
         if exclusive and not create and isinstance(error.__cause__, FileNotFoundError):
             raise ValueError(f'Use the registered producer site with its existing Chromium lock: {site}') from error

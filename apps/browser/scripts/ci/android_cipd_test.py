@@ -293,18 +293,14 @@ exec(compile(sys.stdin.read(), '<verified-sync>', 'exec'))
             inode = lock.stat().st_ino
             result = run_as(24001)
             self.assertEqual(result.returncode, 0, result.stderr)
-            for mode in ('shared', 'exclusive'):
-                result = run_as(24001, argv=['bash', '-c',
-                    'source "$1" && lock_chromium_cipd_site "$2" false',
-                    'fixture', str(scripts / 'common.sh'), mode])
-                self.assertEqual(result.returncode, 0, result.stderr)
-            lock_probe = '''import os, sys
+            lock_probe = '''import fcntl, os, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from android_cipd import chromium_site_lock, site_lock_mode
 site = Path(sys.argv[2])
+write_access = sys.argv[3] == 'write'
 policy = int(Path('/proc/sys/fs/protected_regular').read_text())
-if policy:
+if policy and write_access:
     try: fd = os.open(site / '.aegis-cipd.lock', os.O_CREAT | os.O_RDWR, 0o666)
     except PermissionError: pass
     else:
@@ -313,11 +309,24 @@ if policy:
 for exclusive in (False, True):
     with chromium_site_lock(site, exclusive=exclusive, inspect_git=False) as fd:
         assert site_lock_mode(site, fd) == ('exclusive' if exclusive else 'shared')
+        assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == (
+            os.O_RDWR if exclusive and write_access else os.O_RDONLY)
 '''
-            result = run_as(24001, argv=[sys.executable, '-B', '-c', lock_probe,
-                                        str(scripts / 'ci'), str(site)])
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual((lock.stat().st_ino, lock.stat().st_uid), (inode, 24002))
+            for lock_mode, permission in ((0o660, 'write'), (0o640, 'read')):
+                lock.chmod(lock_mode)
+                for mode in ('shared', 'exclusive'):
+                    expected = os.O_RDWR if mode == 'exclusive' and permission == 'write' else os.O_RDONLY
+                    result = run_as(24001, argv=['bash', '-c',
+                        'source "$1" && lock_chromium_cipd_site "$2" false && '
+                        'python3 -ISB -c \'import fcntl, os, sys; '
+                        'assert fcntl.fcntl(8, fcntl.F_GETFL) & os.O_ACCMODE == int(sys.argv[1])\' "$3"',
+                        'fixture', str(scripts / 'common.sh'), mode, str(expected)])
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                result = run_as(24001, argv=[sys.executable, '-B', '-c', lock_probe,
+                                            str(scripts / 'ci'), str(site), permission])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((lock.stat().st_ino, lock.stat().st_uid), (inode, 24002))
+            lock.chmod(0o660)
             reset_config()
             before, info = config.read_bytes(), config.stat()
             denied = run_as(24002)
@@ -3315,26 +3324,55 @@ deps = {'src/tool': {'dep_type': 'cipd', 'packages': [
 
 @unittest.skipUnless(os.name == 'posix', 'POSIX locks')
 class SiteLockOpenTests(unittest.TestCase):
-    def test_existing_lock_never_requests_creation_or_write_access(self):
+    def test_existing_lock_uses_writable_fd_for_nfs_exclusive_flock(self):
+        import errno
+        import fcntl
+
         with tempfile.TemporaryDirectory() as directory:
             site = Path(directory).resolve()
             lock = site / '.aegis-cipd.lock'
-            lock.touch(mode=0o444)
+            lock.write_bytes(b'persistent lock inode')
+            inode = lock.stat().st_ino
             real_open = os.open
+            real_flock = fcntl.flock
             flags = []
+            access = []
+            read_only = False
 
             def opened(path, mode, *args, **kwargs):
                 if Path(path) == lock:
                     flags.append(mode)
+                    if read_only and mode & os.O_ACCMODE == os.O_RDWR:
+                        raise PermissionError(errno.EACCES, 'read-only account')
                 return real_open(path, mode, *args, **kwargs)
 
+            def nfs_flock(descriptor, operation):
+                mode = fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_ACCMODE
+                access.append(mode)
+                if operation & fcntl.LOCK_EX and mode != os.O_RDWR:
+                    raise OSError(errno.EBADF, 'NFS exclusive lock requires write access')
+                return real_flock(descriptor, operation)
+
+            with (patch.object(cipd.os, 'open', side_effect=opened),
+                  patch.object(fcntl, 'flock', side_effect=nfs_flock)):
+                with cipd.chromium_site_lock(site, exclusive=False, inspect_git=False):
+                    pass
+                with cipd.chromium_site_lock(site, exclusive=True, inspect_git=False):
+                    pass
+                read_only = True
+                with self.assertRaises(OSError) as rejected:
+                    with cipd.chromium_site_lock(site, exclusive=True, inspect_git=False):
+                        self.fail('A failed NFS flock cannot supply a lease')
+                self.assertEqual(rejected.exception.errno, errno.EBADF)
             with patch.object(cipd.os, 'open', side_effect=opened):
-                for exclusive in (False, True):
-                    with cipd.chromium_site_lock(site, exclusive=exclusive, inspect_git=False):
-                        pass
+                with cipd.chromium_site_lock(site, exclusive=True, inspect_git=False) as descriptor:
+                    self.assertEqual(fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_ACCMODE, os.O_RDONLY)
+            self.assertEqual(access, [os.O_RDONLY, os.O_RDWR, os.O_RDONLY])
             self.assertTrue(flags)
-            self.assertTrue(all(not value & (os.O_CREAT | os.O_WRONLY | os.O_RDWR) for value in flags))
+            self.assertTrue(all(not value & (os.O_CREAT | os.O_TRUNC) for value in flags))
             self.assertTrue(all(value & os.O_NOFOLLOW for value in flags))
+            self.assertEqual(lock.stat().st_ino, inode)
+            self.assertEqual(lock.read_bytes(), b'persistent lock inode')
 
     def test_legacy_creator_retries_an_exclusive_creation_race(self):
         with tempfile.TemporaryDirectory() as directory:

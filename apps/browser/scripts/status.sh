@@ -9,8 +9,6 @@ V8_PATCH_DIR="${AEGIS_V8_PATCH_DIR:-$PATCH_DIR/v8}"
 V8_SERIES_FILE="${AEGIS_V8_SERIES_FILE:-$V8_PATCH_DIR/series}"
 EXPECTED_PATCH_COUNT="${AEGIS_EXPECTED_PATCH_COUNT:-}"
 SRC="$CHROMIUM_ROOT/src"
-DEV_OUT="${AEGIS_DEV_OUT:-${OUT_DIR:-$SRC/out/AegisLocalDev}}"
-RELEASE_OUT="${AEGIS_RELEASE_OUT:-$SRC/out/AegisRelease}"
 OVERLAY_DIR="${AEGIS_OVERLAY_DIR:-$ROOT_DIR/overlay}"
 SOURCE_IDENTITY_EXCLUDES="$ROOT_DIR/config/source-identity-excludes"
 SKIP_OVERLAY_CHECK="${AEGIS_SKIP_OVERLAY_CHECK:-0}"
@@ -213,6 +211,8 @@ check_freshness() {
   local artifact="$2"
   local args_template="$3"
   local artifact_epoch head_epoch newer_input
+  local -a inputs=("$PATCH_DIR" "$args_template" "$VERSION_FILE" "$COMMIT_FILE")
+  if [[ -n "$OVERLAY_DIR" ]]; then inputs+=("$OVERLAY_DIR"); fi
 
   artifact_epoch="$(portable_file_mtime "$artifact" || true)"
   head_epoch="$(git -C "$SRC" show -s --format=%ct HEAD 2>/dev/null || true)"
@@ -225,8 +225,7 @@ check_freshness() {
     return
   fi
 
-  newer_input="$(find "$PATCH_DIR" "$OVERLAY_DIR" "$args_template" \
-    "$VERSION_FILE" "$COMMIT_FILE" -type f -newer "$artifact" -print -quit \
+  newer_input="$(find "${inputs[@]}" -type f -newer "$artifact" -print -quit \
     2>/dev/null || true)"
   if [[ -n "$newer_input" ]]; then
     fail "$label 已过期；存在更新输入：$newer_input"
@@ -309,83 +308,75 @@ check_desktop_output() {
   fi
 }
 
-check_android_output() {
-  local SRC="$SRC" PATCH_DIR="$PATCH_DIR" OVERLAY_DIR="$OVERLAY_DIR"
-  local CHROMIUM_ROOT="$CHROMIUM_ROOT" original_src="$SRC"
-  local VERSION_FILE="$VERSION_FILE" COMMIT_FILE="$COMMIT_FILE"
-  local out_dir="${OUT_DIR:-$SRC/out/AegisAndroid}" private_record private_source
-  local args_template="$ROOT_DIR/args/aegis-android.gn"
-  if [[ -d "$CHROMIUM_ROOT" ]]; then
-    CHROMIUM_ROOT="$(cd -P -- "$CHROMIUM_ROOT" && pwd -P)"
-    SRC="$CHROMIUM_ROOT/src"
-    if [[ "$out_dir" == "$original_src/out/"* ]]; then
-      out_dir="$SRC/out/${out_dir#"$original_src/out/"}"
-    fi
-  fi
-  # Resolve private provenance before inspecting even a stale public APK. Keep
-  # the shared (or inherited exclusive) site lease through all output checks.
-  if [[ -e "$CHROMIUM_ROOT/.gclient" || -e "$CHROMIUM_ROOT/.aegis-cipd.lock" || -e "$CHROMIUM_ROOT/.aegis-android-site.json" ]]; then
-    if ! lock_chromium_cipd_site shared; then
-      fail "Android site read lease unavailable"
-      return
-    fi
-    if ! private_record="$(python3 - "$ROOT_DIR/scripts/ci" "$CHROMIUM_ROOT" "$out_dir" "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" <<'PY'
+select_android_source() {
+  local requested_root="$CHROMIUM_ROOT" selection
+  CHROMIUM_ROOT="$(cd -P -- "$requested_root" && pwd -P)" || return 1
+  lock_chromium_cipd_site shared || return 1
+  VERSION_FILE="$ROOT_DIR/ci-pins/android.json"
+  COMMIT_FILE="$VERSION_FILE"
+  if ! selection="$(python3 -ISB - "$ROOT_DIR" "$CHROMIUM_ROOT" "$requested_root" \
+    "${OUT_DIR:-$CHROMIUM_ROOT/src/out/AegisAndroid}" "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" <<'PYTHON'
+import json
+import os
 from pathlib import Path
 import sys
-sys.path.insert(0, sys.argv[1])
-from android_build_snapshot import private_retirement_preflight
-record = private_retirement_preflight(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
-print('private' if record is not None else 'legacy')
-PY
+
+browser, site = map(Path, sys.argv[1:3])
+requested, output = (Path(os.path.abspath(value)) for value in sys.argv[3:5])
+parent = sys.argv[5]
+sys.path.insert(0, str(browser / 'scripts/ci'))
+from android_build_snapshot import private_retirement_preflight, retained_snapshot
+from android_cipd import check_site_lock
+
+# Match the build/package output key when CHROMIUM_ROOT is a logical alias.
+if output.is_relative_to(requested / 'src/out'):
+    output = site / output.relative_to(requested)
+if output.parent != site / 'src/out' or output.resolve() != output:
+    raise ValueError('Android status OUT_DIR must select a physical direct child of src/out')
+check_site_lock(site, 8)
+if private_retirement_preflight(site, output, parent) is None:
+    raise ValueError('Android status requires live retained private provenance')
+record = retained_snapshot(site, output, parent)
+pin = json.loads((browser / 'ci-pins/android.json').read_bytes())
+patches = (browser / pin['patchDirectory']).resolve(strict=True)
+if not patches.is_relative_to(browser):
+    raise ValueError('Android patches must be inside the browser directory')
+print(Path(record['job']) / 'src', record['privateOutput'], pin['version'], pin['commit'], patches, sep='\n')
+PYTHON
 )"; then
-      fail "Android private provenance/root unavailable"
-      return
-    fi
-    if [[ "$private_record" == private || -n "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" ]]; then
-      local helper="$ROOT_DIR/scripts/ci/android_build_snapshot.py"
-      if ! private_source="$(python3 "$helper" --site "$CHROMIUM_ROOT" --output "$out_dir" \
-        --parent "$AEGIS_ANDROID_PRIVATE_BUILD_ROOT" --resolve source)" ||
-         ! out_dir="$(python3 "$helper" --site "$CHROMIUM_ROOT" --output "$out_dir" \
-        --parent "$AEGIS_ANDROID_PRIVATE_BUILD_ROOT" --resolve output)"; then
-        fail "Android retained private source/output unavailable"
-        return
-      fi
-      SRC="$private_source"
-      if ! git -C "$SRC" rev-parse --verify HEAD >/dev/null 2>&1; then
-        fail "Android private source HEAD unavailable"
-        return
-      fi
-      PATCH_DIR="$ROOT_DIR/$(python3 -ISB -c 'import json,sys; print(json.load(open(sys.argv[1]))["patchDirectory"])' "$ROOT_DIR/ci-pins/android.json")"
-      OVERLAY_DIR="$PATCH_DIR/v8"
-      VERSION_FILE="$ROOT_DIR/ci-pins/android.json"
-      COMMIT_FILE="$VERSION_FILE"
-      if [[ ! -d "$out_dir" || -L "$out_dir" || ! -f "$out_dir/apks/ChromePublic.apk" || -L "$out_dir/apks" || -L "$out_dir/apks/ChromePublic.apk" ]]; then
-        fail "Android private artifact unavailable: $out_dir"
-        return
-      fi
-      if [[ -L "$out_dir/args.gn" ]]; then
-        fail "Android private args.gn must be a real file"
-        return
-      fi
-    fi
+    return 1
   fi
+  {
+    IFS= read -r SRC
+    IFS= read -r ANDROID_OUT
+    IFS= read -r version
+    IFS= read -r base_sha
+    IFS= read -r PATCH_DIR
+  } <<< "$selection"
+  SERIES_FILE="$PATCH_DIR/series"
+  V8_PATCH_DIR="$PATCH_DIR/v8"
+  V8_SERIES_FILE="$V8_PATCH_DIR/series"
+  EXPECTED_PATCH_COUNT=""
+  OVERLAY_DIR=""
+}
+
+check_android_output() {
+  local out_dir="$1"
+  local args_template="$ROOT_DIR/args/aegis-android.gn"
   local args_file="$out_dir/args.gn"
   local apk="$out_dir/apks/ChromePublic.apk"
   local apk_type
 
-  if [[ ! -d "$out_dir" ]]; then
-    warn "Android 产物尚未构建（需要 Linux 主机）"
+  if [[ ! -d "$out_dir" || -L "$out_dir" || -L "$out_dir/apks" || ! -f "$apk" || -L "$apk" ]]; then
+    fail "Android private artifact unavailable: $apk"
     return
   fi
-  if [[ ! -f "$args_file" ]] || ! gn_args_match "$args_template" "$args_file"; then
-    fail "Android args.gn 缺失或与 aegis-android.gn 不一致"
+  if [[ ! -f "$args_file" || -L "$args_file" ]] || ! gn_args_match "$args_template" "$args_file"; then
+    fail "Android args.gn 缺失、不是实体文件或与 aegis-android.gn 不一致"
   fi
-  if [[ ! -f "$apk" ]]; then
-    fail "Android 产物不完整；缺少 $apk"
-    return
-  fi
-  apk_type="$(file -b "$apk" 2>/dev/null || true)"
-  if [[ "$apk_type" != *Zip* && "$apk_type" != *Android* ]]; then
+  if ! apk_type="$(file -b "$apk")"; then
+    fail "Android 无法检查产物类型：$apk"
+  elif [[ "$apk_type" != *Zip* && "$apk_type" != *Android* ]]; then
     fail "Android 产物类型异常：$apk_type"
   else
     ok "Android 产物：$apk_type"
@@ -393,14 +384,30 @@ PY
   check_freshness "Android APK" "$apk" "$args_template"
 }
 
-if [[ "${AEGIS_STATUS_SOURCE_ONLY:-0}" == "1" ]]; then
-  return 0 2>/dev/null || exit 0
+if [[ "${AEGIS_STATUS_SOURCE_ONLY:-0}" == "1" && "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
 fi
 
-printf 'GCSA-aegis Chromium fork 完整性状态\n'
+platform=desktop
+case "$#:${1:-}" in
+  0:) ;;
+  1:--android) platform=android ;;
+  *) printf 'Usage: status.sh [--android]\n' >&2; exit 2 ;;
+esac
 
-version="$(read_pinned_value "$VERSION_FILE" 2>/dev/null || true)"
-base_sha="$(read_pinned_value "$COMMIT_FILE" 2>/dev/null || true)"
+printf 'GCSA-aegis Chromium fork 完整性状态 (%s)\n' "$platform"
+
+if [[ "$platform" == android ]]; then
+  if ! select_android_source; then
+    fail "Android private source/output or site read lease unavailable"
+    exit 1
+  fi
+else
+  version="$(read_pinned_value "$VERSION_FILE" 2>/dev/null || true)"
+  base_sha="$(read_pinned_value "$COMMIT_FILE" 2>/dev/null || true)"
+  DEV_OUT="${AEGIS_DEV_OUT:-${OUT_DIR:-$SRC/out/AegisLocalDev}}"
+  RELEASE_OUT="${AEGIS_RELEASE_OUT:-$SRC/out/AegisRelease}"
+fi
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   fail "Chromium 版本钉扎无效：${version:-缺失}"
 else
@@ -516,7 +523,11 @@ else
       [[ -n "$commit" ]] && commits+=("$commit")
     done < <(git -C "$SRC" rev-list --reverse "${base_sha}..${head_sha}")
     if [[ "${#commits[@]}" -eq 0 ]]; then
-      warn "checkout 位于 base SHA，尚未应用补丁"
+      if [[ "$platform" == android ]]; then
+        fail "Android checkout 位于 base SHA，尚未应用补丁"
+      else
+        warn "checkout 位于 base SHA，尚未应用补丁"
+      fi
     elif [[ "${#commits[@]}" -ne "${#patch_files[@]}" ]]; then
       fail "checkout 在 base 后有 ${#commits[@]} 个提交，补丁序列为 ${#patch_files[@]} 个"
     else
@@ -547,7 +558,7 @@ else
     ok "checkout HEAD $(short_sha "$head_sha") 为等价本地重放结果"
   fi
 
-  check_overlay_matches_checkout
+  if [[ "$platform" == desktop ]]; then check_overlay_matches_checkout; fi
   check_v8_patch_lineage "$base_sha"
 
   # V8 的 gitlink 由独立补丁序列校验；其余 Chromium gitlink 仍必须参与脏状态检查。
@@ -564,14 +575,13 @@ else
     ok "checkout 干净"
   fi
 
-  check_desktop_output "开发桌面产物" "$DEV_OUT" true \
-    "$ROOT_DIR/args/aegis.gn" "$host"
-  check_desktop_output "Release 桌面产物" "$RELEASE_OUT" false \
-    "$ROOT_DIR/args/aegis-release.gn" "$host"
-  if [[ "$host" == Linux || -d "$SRC/out/AegisAndroid" ]]; then
-    check_android_output
+  if [[ "$platform" == android ]]; then
+    check_android_output "$ANDROID_OUT"
   else
-    warn "Android 产物尚未构建（需要 Linux 主机）"
+    check_desktop_output "开发桌面产物" "$DEV_OUT" true \
+      "$ROOT_DIR/args/aegis.gn" "$host"
+    check_desktop_output "Release 桌面产物" "$RELEASE_OUT" false \
+      "$ROOT_DIR/args/aegis-release.gn" "$host"
   fi
 fi
 

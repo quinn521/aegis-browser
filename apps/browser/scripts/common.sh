@@ -99,11 +99,17 @@ from runpy import run_path
 import os
 import sys
 checks = run_path(sys.argv[1])
-descriptor = checks['open_site_lock'](Path(sys.argv[2]), create=True)
+descriptor = checks['open_site_lock'](Path(sys.argv[2]), exclusive=True, create=True)
 os.close(descriptor)
 PYTHON
     fi
     exec 8< "$site_lock" || return 1
+    if [[ "$mode" == exclusive && -d /proc/self/fd ]]; then
+      # Bash adds O_CREAT for <>. Reopen the pinned inode through procfs so
+      # the sticky site pathname itself is only ever opened without O_CREAT.
+      # Read-only local locks still go through the real flock below.
+      { exec 8<> /proc/self/fd/8; } 2>/dev/null || :
+    fi
   fi
   held_mode="$(python3 -ISB - "$site_lock" "$mode" "$reused" "${AEGIS_CHROMIUM_SITE_LOCK_MODE:-}" <<'PYTHON'
 import fcntl
@@ -136,10 +142,11 @@ if reused == "1":
         mode = hint or "exclusive"
     if mode not in ("shared", "exclusive") or (mode == "shared" and requested != "shared"):
         sys.exit("Source changes require an exclusive inherited Chromium site lock")
-try:
-    fcntl.flock(8, (fcntl.LOCK_SH if mode == "shared" else fcntl.LOCK_EX) | fcntl.LOCK_NB)
-except BlockingIOError:
-    sys.exit(f'Another Chromium sync or CIPD verification holds {sys.argv[1]}')
+if reused != "1" or not sys.platform.startswith("linux"):
+    try:
+        fcntl.flock(8, (fcntl.LOCK_SH if mode == "shared" else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(f'Another Chromium sync or CIPD verification holds {sys.argv[1]}')
 print(mode)
 PYTHON
 )" || return 1

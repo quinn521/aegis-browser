@@ -917,16 +917,26 @@ def run_build(site, output, parent, command):
     relative = output.relative_to(site / 'src/out')
     if len(relative.parts) != 1 or output.resolve() != output:
         raise ValueError('Private builds require a physical output directly below src/out')
-    if output.name.startswith('AegisAndroidDelivery-') and os.path.lexists(output):
+    profile = 'aab' if '--app-bundle' in command else 'internal' if '--internal-access-options' in command else 'apk'
+    if profile == 'aab':
+        run_id = os.environ.get('GITHUB_RUN_ID', '')
+        product_sha = os.environ.get('GITHUB_SHA', '')
         marker = output / '.aegis-build-owner'
-        expected = f"{os.environ.get('GITHUB_RUN_ID', '')}\n{os.environ.get('GITHUB_SHA', '')}\n"
-        if (os.environ.get('AEGIS_ANDROID_DELIVERY_MARKER') != '1' or output.is_symlink()
+        if (len(command) < 2 or command[-2] != '--app-bundle' or command[-1] not in ('alpha', 'beta', 'release')
+                or not re.fullmatch('[1-9][0-9]{0,15}', run_id) or os.environ.get('GITHUB_RUN_ATTEMPT') != '1'
+                or not re.fullmatch('[0-9a-f]{40}', product_sha) or output.name != f'AegisAndroidDelivery-{run_id}-1'
+                or os.environ.get('AEGIS_ANDROID_DELIVERY_MARKER') != '1'
                 or not output.is_dir() or set(output.iterdir()) != {marker}
-                or marker.is_symlink() or not marker.is_file() or marker.read_text() != expected):
+                or marker.is_symlink() or not marker.is_file() or marker.read_text() != f'{run_id}\n{product_sha}\n'):
             raise ValueError('Delivery requires an empty registered output with only its admitted lifecycle marker')
+    elif (not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', output.name)
+          or '..' in output.name or output.name.startswith('AegisAndroidDelivery-')):
+        raise ValueError('APK OUT_DIR must be a safe physical direct child of src/out; choose e.g. AegisAndroid-2')
     driver = preflight_private_build()
     require_unused_output(site, output, parent)
     admission = admit_registered_sync(site, 8, driver)
+    if profile == 'aab' and admission['productCommit'] != product_sha:
+        raise ValueError('Delivery lifecycle marker differs from the admitted product commit')
     job = create_snapshot(site, parent, minimum_free_gib=int(os.environ.get('AEGIS_ANDROID_MIN_FREE_GB', '80')),
                           admission=admission)
     private_out = job / 'src/out' / relative
@@ -934,7 +944,6 @@ def run_build(site, output, parent, command):
     verifier = runpy.run_path(str(browser / 'scripts/verify-build-source.py'))
     context = read_private_context(job)
     source_verification = verifier['verify_source'](job / 'src', browser=browser, platform='android', private_context=context)
-    profile = 'aab' if '--app-bundle' in command else 'internal' if '--internal-access-options' in command else 'apk'
     verified = verify_private_inputs(job, site, source_verification, profile)
     context = seal_private_inputs(job, verified)
     environment = dict(os.environ, CHROMIUM_ROOT=str(job), OUT_DIR=str(private_out),

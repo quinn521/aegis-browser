@@ -120,79 +120,210 @@ class SnapshotTests(unittest.TestCase):
             self.assertIn('private Android identity failed', result.stderr)
             self.assertFalse((storage / 'identity.json').exists())
 
-    def test_status_uses_private_outputs_and_never_falls_back_to_stale_public_apk(self):
+    def test_status_cli_selects_private_android_or_custom_desktop_before_lineage(self):
+        import fcntl
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            fixture = self.private_fixture(root)
-            browser = Path(__file__).resolve().parents[2]
-            output = fixture.site / 'src/out/AegisAndroid-2'
-            private_out = fixture.job / 'src/out/AegisAndroid-2'
+            browser = root / 'browser'
+            drivers = Path(__file__).resolve().parents[2]
+            for name in ('scripts/status.sh', 'scripts/common.sh', 'scripts/patch-lineage.mjs',
+                         'scripts/ci/android_build_snapshot.py', 'scripts/ci/android_cipd.py',
+                         'config/source-identity-excludes', 'args/aegis-android.gn'):
+                (browser / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(drivers / name, browser / name)
+
+            def commit(repository, subject):
+                snapshot_git(repository, 'add', '--all')
+                snapshot_git(repository, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                             '-c', 'commit.gpgSign=false', 'commit', '-qm', subject)
+                return snapshot_git(repository, 'rev-parse', 'HEAD').decode().strip()
+
+            def export_patch(repository, patches):
+                patches.mkdir(parents=True, exist_ok=True)
+                name = '0001-fixture.patch'
+                (patches / name).write_bytes(snapshot_git(repository, 'format-patch', '-1', '--stdout', '--full-index'))
+                (patches / 'series').write_text(name + '\n')
+
+            def prepare_source(source, patches, version):
+                v8 = source / 'v8'
+                v8.mkdir(parents=True)
+                for repository in (source, v8):
+                    snapshot_git(repository, 'init', '-q')
+                    (repository / 'BUILD.gn').write_text(version + '\n')
+                v8_base = commit(v8, 'base')
+                snapshot_git(source, 'update-index', '--add', '--cacheinfo', f'160000,{v8_base},v8')
+                (source / '.gitignore').write_text('/out/\n')
+                base = commit(source, 'base')
+                snapshot_git(source, 'tag', version)
+                (source / 'BUILD.gn').write_text(version + ' Chromium patch\n')
+                commit(source, 'Chromium patch')
+                export_patch(source, patches)
+                (v8 / 'BUILD.gn').write_text(version + ' V8 patch\n')
+                commit(v8, 'V8 patch')
+                export_patch(v8, patches / 'v8')
+                return base
+
+            desktop_site, android_site = root / 'desktop', root / 'registered'
+            desktop, private = desktop_site / 'src', root / 'android-build-status' / 'src'
+            private.parent.mkdir(mode=0o700)
+            desktop_pin, android_pin = '158.0.8127.89', '158.0.8127.92'
+            desktop_base = prepare_source(desktop, browser / 'patches', desktop_pin)
+            android_base = prepare_source(private, browser / 'patches-android', android_pin)
+            self.assertNotEqual(desktop_base, android_base)
+            (browser / 'CHROMIUM_VERSION').write_text(desktop_pin + '\n')
+            (browser / 'CHROMIUM_COMMIT').write_text(desktop_base + '\n')
+            (browser / 'ci-pins').mkdir()
+            (browser / 'ci-pins/android.json').write_text(json.dumps({
+                'version': android_pin, 'commit': android_base, 'patchDirectory': 'patches-android',
+            }))
+            (browser / 'overlay').mkdir()
+            shutil.copyfile(desktop / 'BUILD.gn', browser / 'overlay/BUILD.gn')
+
+            output = android_site / 'src/out/AegisAndroid-2'
+            public_apk = output / 'apks/ChromePublic.apk'
+            public_apk.parent.mkdir(parents=True)
+            (android_site / 'src/BUILD.gn').write_text('unrelated donor')
+            (android_site / '.aegis-cipd.lock').touch()
+            (android_site / ('.aegis-producer-site-' + 'a' * 32)).mkdir()
+            alias = root / 'registered alias'
+            alias.symlink_to(android_site, target_is_directory=True)
+            private_out = private / 'out' / output.name
             private_apk = private_out / 'apks/ChromePublic.apk'
             private_apk.parent.mkdir(parents=True)
-            shutil.copyfile(browser / 'args/aegis-android.gn', private_out / 'args.gn')
+            args = private_out / 'args.gn'
+            shutil.copyfile(browser / 'args/aegis-android.gn', args)
             with zipfile.ZipFile(private_apk, 'w') as archive:
                 archive.writestr('synthetic', 'private artifact')
             future = time.time() + 86400
             os.utime(private_apk, (future, future))
-            record_snapshot(fixture.site, output, fixture.job, fixture.identities)
-            base = {**os.environ, 'CHROMIUM_ROOT': str(fixture.site), 'OUT_DIR': str(output),
-                    'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(root), 'AEGIS_STATUS_SOURCE_ONLY': '1'}
-            command = ['bash', '-c', 'source "$1"; check_android_output; test "$errors" = 0',
-                       'fixture', str(browser / 'scripts/status.sh')]
-
-            def status(environment):
-                return subprocess.run(command, env=environment, capture_output=True, text=True)
-
-            result = status(base)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertNotIn('尚未构建', result.stdout)
-            public_apk = output / 'apks/ChromePublic.apk'
-            public_apk.parent.mkdir(parents=True)
-            shutil.copyfile(private_apk, public_apk)
-            stale = public_apk.read_bytes()
-            result = status(base)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            wrong = root / 'wrong-root'
-            wrong.mkdir(mode=0o700)
-            for value in (None, str(wrong)):
-                environment = dict(base)
-                if value is None:
-                    environment.pop('AEGIS_ANDROID_PRIVATE_BUILD_ROOT')
-                else:
-                    environment['AEGIS_ANDROID_PRIVATE_BUILD_ROOT'] = value
-                result = status(environment)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn('[OK]', result.stdout)
-            fixture.job.rename(root / 'saved-job')
-            result = status(base)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertNotIn('[OK]', result.stdout)
-            fixture.job.symlink_to(root / 'saved-job', target_is_directory=True)
-            result = status(base)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertNotIn('[OK]', result.stdout)
-            fixture.job.unlink()
-            (root / 'saved-job').rename(fixture.job)
-            private_apk.rename(private_apk.with_suffix('.saved'))
-            result = status(base)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn('private artifact unavailable', result.stdout)
-            self.assertNotIn('[OK]', result.stdout)
-            private_apk.with_suffix('.saved').rename(private_apk)
-            (private_out / 'args.gn').unlink()
-            result = status(base)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn('args.gn', result.stdout)
-            self.assertEqual(public_apk.read_bytes(), stale)
-            # Legacy public-only diagnostics retain their original path.
-            snapshots.private_provenance_path(fixture.site, output).unlink()
-            registry_path(fixture.site, output, root).unlink()
-            shutil.copyfile(browser / 'args/aegis-android.gn', output / 'args.gn')
+            with zipfile.ZipFile(public_apk, 'w') as archive:
+                archive.writestr('synthetic', 'stale public APK')
+            shutil.copyfile(args, output / 'args.gn')
             os.utime(public_apk, (future, future))
-            environment = dict(base)
-            environment.pop('AEGIS_ANDROID_PRIVATE_BUILD_ROOT')
-            result = status(environment)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            public_bytes = public_apk.read_bytes()
+            record_snapshot(android_site, output, private.parent, {'profile': 'apk'})
+
+            # Exercise the Linux desktop output layout on macOS too.
+            tools = root / 'bin'
+            tools.mkdir()
+            uname = tools / 'uname'
+            uname.write_text('#!/bin/sh\necho Linux\n')
+            uname.chmod(0o755)
+            if sys.platform == 'darwin':
+                stat = tools / 'stat'
+                stat.write_text('#!/bin/sh\n[ "$1" = -c ] && [ "$2" = %Y ] || exit 2\n'
+                                'shift 2\nexec /usr/bin/stat -f %m "$@"\n')
+                stat.chmod(0o755)
+            custom = desktop / 'out/CustomDesktop'
+            custom.mkdir(parents=True)
+            desktop_args = 'is_component_build = true\n'
+            (browser / 'args/aegis.gn').write_text(desktop_args)
+            (custom / 'args.gn').write_text(desktop_args)
+            binary = custom / 'chrome'
+            shutil.copyfile(sys.executable, binary)
+            binary.chmod(0o755)
+            os.utime(binary, (future, future))
+
+            base = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'],
+                    'CHROMIUM_ROOT': str(alias), 'OUT_DIR': str(alias) + '/./src/out/' + output.name,
+                    'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(root)}
+            for key in ('AEGIS_STATUS_SOURCE_ONLY', 'AEGIS_CHROMIUM_SITE_LOCK_FD', 'AEGIS_CHROMIUM_SITE_LOCK_MODE',
+                        'AEGIS_DEV_OUT', 'AEGIS_RELEASE_OUT', 'AEGIS_SKIP_OVERLAY_CHECK', 'AEGIS_EXPECTED_PATCH_COUNT',
+                        'AEGIS_OVERLAY_DIR', 'AEGIS_PATCH_DIR', 'AEGIS_SERIES_FILE', 'AEGIS_V8_PATCH_DIR',
+                        'AEGIS_V8_SERIES_FILE'):
+                base.pop(key, None)
+
+            def status(environment, *options, pass_fds=()):
+                result = subprocess.run(['bash', str(browser / 'scripts/status.sh'), *options],
+                                        env=environment, pass_fds=pass_fds, capture_output=True, text=True)
+                return result.returncode, result.stdout + result.stderr
+
+            with (android_site / '.aegis-cipd.lock').open('r+') as writer:
+                fcntl.flock(writer, fcntl.LOCK_EX)
+                code, log = status(base, '--android')
+                self.assertNotEqual(code, 0, log)
+                self.assertIn('site read lease unavailable', log)
+                inherited = {**base, 'AEGIS_CHROMIUM_SITE_LOCK_FD': str(writer.fileno()),
+                             'AEGIS_CHROMIUM_SITE_LOCK_MODE': 'exclusive'}
+                code, log = status(inherited, '--android', pass_fds=(writer.fileno(),))
+                self.assertEqual(code, 0, log)
+                self.assertIn(android_base, log)
+                self.assertIn(str(private), log)
+                self.assertIn('Android APK', log)
+                self.assertNotIn(desktop_base, log)
+                self.assertNotIn('overlay', log)
+                with ((android_site / '.aegis-cipd.lock').open('r') as reader,
+                      self.assertRaises(BlockingIOError)):
+                    fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+            desktop_env = {**base, 'CHROMIUM_ROOT': str(desktop_site), 'OUT_DIR': str(custom)}
+            code, log = status(desktop_env)
+            self.assertEqual(code, 0, log)
+            self.assertIn(desktop_base, log)
+            self.assertIn('开发桌面产物 GN 参数匹配', log)
+            self.assertIn('overlay 与 checkout 内容一致', log)
+            self.assertNotIn('ChromePublic.apk', log)
+            self.assertFalse((custom / 'apks').exists())
+            code, log = status(base, '--android')
+            self.assertEqual(code, 0, log)
+
+            for parent in (None, str(root / 'wrong-root')):
+                environment = {**base, 'AEGIS_STATUS_SOURCE_ONLY': '1'}
+                environment.pop('AEGIS_ANDROID_PRIVATE_BUILD_ROOT')
+                if parent is not None:
+                    environment['AEGIS_ANDROID_PRIVATE_BUILD_ROOT'] = parent
+                code, log = status(environment, '--android')
+                self.assertNotEqual(code, 0, log)
+                self.assertIn('private source/output', log)
+
+            registry = registry_path(android_site, output, root)
+            provenance = snapshots.private_provenance_path(android_site, output)
+            for missing, diagnostic in ((registry, 'private source/output'),
+                                        (provenance, 'live retained private provenance'),
+                                        (private.parent, 'private source/output'),
+                                        (private_apk, 'private artifact unavailable'),
+                                        (args, 'args.gn')):
+                with self.subTest(missing=missing):
+                    saved = missing.rename(missing.with_name(missing.name + '.saved'))
+                    try:
+                        code, log = status(base, '--android')
+                        self.assertNotEqual(code, 0, log)
+                        self.assertIn(diagnostic, log)
+                    finally:
+                        saved.rename(missing)
+
+            saved = private.parent.rename(root / 'saved-job')
+            private.parent.symlink_to(saved, target_is_directory=True)
+            try:
+                code, log = status(base, '--android')
+                self.assertNotEqual(code, 0, log)
+                self.assertIn('physical child', log)
+            finally:
+                private.parent.unlink()
+                saved.rename(private.parent)
+
+            args.write_text(desktop_args)
+            code, log = status(base, '--android')
+            self.assertNotEqual(code, 0, log)
+            self.assertIn('args.gn', log)
+            shutil.copyfile(browser / 'args/aegis-android.gn', args)
+            os.utime(private_apk, (1, 1))
+            code, log = status(base, '--android')
+            self.assertNotEqual(code, 0, log)
+            self.assertIn('Android APK 早于 checkout HEAD', log)
+            os.utime(private_apk, (future, future))
+
+            (private / 'untracked').touch()
+            code, log = status(base, '--android')
+            self.assertNotEqual(code, 0, log)
+            self.assertIn('checkout 存在脏改动', log)
+            (private / 'untracked').unlink()
+            (private / 'v8/untracked').touch()
+            code, log = status(base, '--android')
+            self.assertNotEqual(code, 0, log)
+            self.assertIn('V8 checkout 存在未封存改动', log)
+            self.assertEqual(public_apk.read_bytes(), public_bytes)
 
     def test_initial_context_is_exclusive_0600_and_readable_before_sealing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -257,6 +388,59 @@ class SnapshotTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'fresh OUT_DIR'):
                         record_snapshot(fixture.site, output, fixture.job, fixture.identities)
 
+    def test_unsafe_output_names_and_unadmitted_delivery_stop_before_private_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            fixture = self.private_fixture(root)
+            out_root = fixture.site / 'src/out'
+            old_output = out_root / 'AegisAndroid'
+            old_apk = fixture.job / 'src/out/AegisAndroid/apks/ChromePublic.apk'
+            old_apk.parent.mkdir(parents=True)
+            old_apk.write_bytes(b'previous retained APK')
+            record_snapshot(fixture.site, old_output, fixture.job, fixture.identities)
+            delivery = out_root / 'AegisAndroidDelivery-41-1'
+            delivery.mkdir(parents=True)
+            marker = delivery / '.aegis-build-owner'
+            product = fixture.admission['productCommit']
+            marker.write_text(f'41\n{product}\n')
+            before = {path: path.read_bytes() for path in (
+                old_apk, registry_path(fixture.site, old_output, root),
+                snapshots.private_provenance_path(fixture.site, old_output), marker)}
+            jobs = set(root.glob('android-build-*'))
+            aab = ['compiler', '--app-bundle', 'beta']
+            invalid = [(name, ['compiler'], {}, 'safe physical direct child') for name in (
+                'AegisAndroid..2', '-AegisAndroid', 'Aegis Android', 'AegisAndroid+2', 'A' * 65,
+                'AegisAndroidDelivery-42-1', delivery.name)]
+            invalid.extend([
+                ('AegisAndroidDelivery-42-1', aab, {'GITHUB_RUN_ID': '42'}, 'admitted lifecycle marker'),
+                ('AegisAndroid-2', aab, {}, 'admitted lifecycle marker'),
+                (delivery.name, aab, {'GITHUB_SHA': 'd' * 40}, 'admitted lifecycle marker'),
+                (delivery.name, aab, {'GITHUB_RUN_ATTEMPT': '2'}, 'admitted lifecycle marker'),
+                (delivery.name, aab, {'AEGIS_ANDROID_DELIVERY_MARKER': '0'}, 'admitted lifecycle marker'),
+                (delivery.name, ['--app-bundle'], {}, 'admitted lifecycle marker'),
+                ('nested/AegisAndroid', ['compiler'], {}, 'physical output directly below'),
+            ])
+            environment = {'AEGIS_ANDROID_DELIVERY_MARKER': '1', 'GITHUB_RUN_ID': '41',
+                           'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': product}
+            with (patch('android_build_snapshot.trusted_build_directory'),
+                  patch('android_build_snapshot.trusted_program', side_effect=str),
+                  patch('android_build_snapshot.check_site_lock'),
+                  patch('android_build_snapshot.create_snapshot') as copying):
+                for name, command, overrides, diagnostic in invalid:
+                    with self.subTest(name=name, command=command, overrides=overrides):
+                        with patch.dict(os.environ, {**environment, **overrides}), self.assertRaisesRegex(ValueError, diagnostic):
+                            run_build(fixture.site, out_root / name, root, command)
+                        copying.assert_not_called()
+                        self.assertEqual(set(root.glob('android-build-*')), jobs)
+                        self.assertEqual({path: path.read_bytes() for path in before}, before)
+                with (patch.dict(os.environ, environment), patch('android_build_snapshot.preflight_private_build'),
+                      patch('android_build_snapshot.admit_registered_sync', return_value={'productCommit': 'd' * 40}),
+                      self.assertRaisesRegex(ValueError, 'admitted product commit')):
+                    run_build(fixture.site, delivery, root, aab)
+                copying.assert_not_called()
+                self.assertEqual(set(root.glob('android-build-*')), jobs)
+                self.assertEqual({path: path.read_bytes() for path in before}, before)
+
     def test_publication_race_never_replaces_either_record_and_outputs_remain_selectable(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -297,15 +481,27 @@ class SnapshotTests(unittest.TestCase):
                 coordination = snapshots.site_coordination
                 def protected_coordination(site, **options):
                     return coordination(site, required=options.get('required', False))
+
+                product_tree = 'b' * 40
+                product_repository = Path(snapshots.__file__).resolve().parents[2]
+
+                def product_tree_query(repository, *arguments, **options):
+                    if repository == product_repository and arguments == ('rev-parse', 'HEAD^{tree}'):
+                        return (product_tree + '\n').encode()
+                    return snapshot_git(repository, *arguments, **options)
+
                 with (patch('android_build_snapshot.site_lock_mode', return_value='exclusive') as lease,
                       patch('android_build_snapshot.site_coordination', side_effect=protected_coordination) as protected,
                       patch('android_build_snapshot.verify_snapshot_source', return_value=fixture.identities) as source):
-                    identity = snapshots.resolve_private_identity(fixture.site, output, root)
+                    # The root driver runs this unit test from a Git archive.
+                    with patch('android_build_snapshot.snapshot_git', side_effect=product_tree_query):
+                        identity = snapshots.resolve_private_identity(fixture.site, output, root)
                     protected.assert_any_call(fixture.site, required=True, protected=True)
                     source.assert_called_once_with(fixture.job, descriptor=8)
                     self.assertEqual(lease.call_count, 2)
                     self.assertEqual(identity['source'], str(fixture.job / 'src'))
                     self.assertEqual(identity['output'], str(fixture.job / 'src/out/AegisAndroid'))
+                    self.assertEqual(identity['productTree'], product_tree)
                     self.assertEqual(identity['profile'], 'apk')
                     with self.assertRaisesRegex(ValueError, 'physical direct child'):
                         snapshots.resolve_private_identity(fixture.site, output.parent / 'nested' / output.name, root)
@@ -803,10 +999,32 @@ class SnapshotTests(unittest.TestCase):
 
     def test_run_build_refreshes_sealed_context_and_revalidates_before_recording(self):
         original_run = subprocess.run
-        for tampering in (None, 'src/compiler-clang/binary', 'src/buildtools/linux64/gn'):
-            with self.subTest(tampering=tampering), tempfile.TemporaryDirectory() as directory:
+        cases = [('apk', None), ('internal', None), ('aab', None),
+                 ('apk', 'src/compiler-clang/binary'), ('apk', 'src/buildtools/linux64/gn')]
+        for profile, tampering in cases:
+            with self.subTest(profile=profile, tampering=tampering), tempfile.TemporaryDirectory() as directory:
                 fixture = self.private_fixture(Path(directory).resolve())
+                fixture.inventory['profile'] = profile
+                fixture.gcs['profile'] = profile
+                fixture.gcs['verifiedGcsSha256'] = snapshots.receipt_digest(
+                    {key: value for key, value in fixture.gcs.items() if key != 'verifiedGcsSha256'})
                 contexts = []
+                command = ['fixture-compiler']
+                environment = {'CHROMIUM_BUILDTOOLS_PATH': '/hostile/outside/buildtools'}
+                name = 'AegisAndroid-2' if profile == 'apk' else 'AegisAndroidInternal'
+                if profile == 'internal':
+                    command.append('--internal-access-options')
+                elif profile == 'aab':
+                    command.extend(['--app-bundle', 'beta'])
+                    name = 'AegisAndroidDelivery-41-1'
+                    product = fixture.admission['productCommit']
+                    environment.update(AEGIS_ANDROID_DELIVERY_MARKER='1', GITHUB_RUN_ID='41',
+                                       GITHUB_RUN_ATTEMPT='1', GITHUB_SHA=product)
+                    public_out = fixture.site / 'src/out' / name
+                    public_out.mkdir(parents=True)
+                    (public_out / '.aegis-build-owner').write_text(f'41\n{product}\n')
+                output = fixture.site / 'src/out' / name
+                private_out = fixture.job / 'src/out' / name
 
                 def verify_source(source, **options):
                     self.assertEqual(source, fixture.job / 'src')
@@ -814,18 +1032,20 @@ class SnapshotTests(unittest.TestCase):
                     contexts.append(copy.deepcopy(options['private_context']))
                     return fixture.identities
 
-                def compile_command(command, **options):
-                    if command != ['fixture-compiler']:
-                        return original_run(command, **options)
+                def compile_command(argv, **options):
+                    if argv != command:
+                        return original_run(argv, **options)
                     sealed = json.loads((fixture.job / 'origin.json').read_bytes())
                     self.assertEqual(sealed['buildInputsSha256'], snapshots.receipt_digest(sealed['buildInputs']))
+                    self.assertEqual(sealed['buildInputs']['profile'], profile)
                     self.assertEqual(options['env']['AEGIS_ANDROID_PRIVATE_JOB'], str(fixture.job))
                     self.assertEqual(options['env']['CHROMIUM_BUILDTOOLS_PATH'], str(fixture.job / 'src/buildtools'))
+                    self.assertEqual(options['env']['OUT_DIR'], str(private_out))
                     if tampering:
                         (fixture.job / tampering).write_bytes(b'compiler changed during compilation')
-                    return subprocess.CompletedProcess(command, 0)
+                    return subprocess.CompletedProcess(argv, 0)
 
-                with (patch.dict(os.environ, {'CHROMIUM_BUILDTOOLS_PATH': '/hostile/outside/buildtools'}),
+                with (patch.dict(os.environ, environment),
                       self.verification_environment(fixture),
                       patch('android_build_snapshot.trusted_build_directory'),
                       patch('android_build_snapshot.trusted_program', side_effect=str),
@@ -833,15 +1053,18 @@ class SnapshotTests(unittest.TestCase):
                       patch('android_build_snapshot.create_snapshot', return_value=fixture.job),
                       patch('android_build_snapshot.runpy.run_path', return_value={'verify_source': verify_source}),
                       patch('android_build_snapshot.subprocess.run', side_effect=compile_command),
-                      patch('android_build_snapshot.record_snapshot') as recorded):
-                    arguments = (fixture.site, fixture.site / 'src/out/AegisAndroid', fixture.job.parent, ['fixture-compiler'])
+                      patch('android_build_snapshot.record_snapshot', wraps=record_snapshot) as recorded):
+                    arguments = (fixture.site, output, fixture.job.parent, command)
                     if tampering:
                         with self.assertRaisesRegex(ValueError, 'payload'):
                             run_build(*arguments)
                         recorded.assert_not_called()
                     else:
-                        self.assertEqual(run_build(*arguments), fixture.job / 'src/out/AegisAndroid')
+                        self.assertEqual(run_build(*arguments), private_out)
                         recorded.assert_called_once()
+                        retained = retained_snapshot(fixture.site, output, fixture.job.parent)
+                        self.assertEqual(retained['verified']['profile'], profile)
+                        self.assertEqual(retained['privateOutput'], str(private_out))
                     self.assertEqual(len(contexts), 2)
                     self.assertNotIn('buildInputs', contexts[0])
                     self.assertIn('buildInputs', contexts[1])

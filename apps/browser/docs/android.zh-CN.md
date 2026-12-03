@@ -35,7 +35,17 @@ Android 构建需要独立的非特权构建账号，并设置 `AEGIS_ANDROID_PR
 
 打包通过 builder 所有的 registry 定位保留的 `android-build-*` job，读取私有 APK/AAB 与符号并计算摘要；注册站点的 `src/out` 用于生命周期管理。保留私有源码、输出及 builder 所有的协调 provenance，直到包已登记。只有封存包成功登记后才可退役产物。私有作业缺少 `AEGIS_ANDROID_PRIVATE_BUILD_ROOT` 时，必须在公共输出/spool 清理或释放 reservation 前拒绝，私有清理中断后也一样。恢复原私有根目录与挂载后重试；持久清理证明保留到公共输出、spool 和 reservation 全部清理成功。失败、取消或中断的作业继续保留证据供核对。
 
-若某个 APK 输出键已有私有 registry 或 provenance 记录，就不能在该键下重新构建或替换产物，也不能覆盖保留的 registry 或 provenance。请选择一个符合安全命名规则、且为 `src/out` 的全新物理直接子目录，并在构建、打包和状态查询中使用同一个 `OUT_DIR`，例如先执行 `OUT_DIR="$CHROMIUM_ROOT/src/out/AegisAndroid-2" pnpm --filter @gcsa-aegis/browser build:android`，再执行 `OUT_DIR="$CHROMIUM_ROOT/src/out/AegisAndroid-2" pnpm --filter @gcsa-aegis/browser package:android`。安全的 APK 名称只能包含英文字母、数字、点、下划线和连字符，必须以英文字母或数字开头，最多 64 个字符，且不能包含 `..`。`AegisAndroidDelivery-*` 名称保留给已获准入的 AAB 路由。既有记录、APK 和失败的私有作业均须保留；选择新输出不会删除它们。私有 APK 身份快照使用 Android 固定基线（pin）/版本与已封存输入；这些快照仅供诊断，不构成编译、设备或发行验收证明。
+若某个 APK 输出键已有私有 registry 或 provenance 记录，就不能在该键下重新构建或替换产物，也不能覆盖保留的 registry 或 provenance。请选择一个符合安全命名规则、且为 `src/out` 的全新物理直接子目录，并在构建、打包和状态查询中使用同一个 `OUT_DIR`，例如先执行 `OUT_DIR="$CHROMIUM_ROOT/src/out/AegisAndroid-2" pnpm --filter @gcsa-aegis/browser build:android`，然后将 `CHROMIUM_ROOT` 和 `AEGIS_ANDROID_PRIVATE_BUILD_ROOT` 保持为构建时的路径，运行以下命令。
+
+```bash
+OUT_DIR="$CHROMIUM_ROOT/src/out/AegisAndroid-2" pnpm --filter @gcsa-aegis/browser package:android
+OUT_DIR="$CHROMIUM_ROOT/src/out/AegisAndroid-2" pnpm --filter @gcsa-aegis/browser status --android
+```
+
+默认的 `status` 检查桌面端。`status --android` 检查保留的私有 APK 及其 Android 源码谱系。`OUT_DIR` 仅用于所选平台。
+若外层脚本已持有站点租约，请在仓库根目录直接执行 `bash apps/browser/scripts/status.sh --android`，并将打开的租约描述符传给 Bash。
+
+安全的 APK 名称只能包含英文字母、数字、点、下划线和连字符，必须以英文字母或数字开头，最多 64 个字符，且不能包含 `..`。`AegisAndroidDelivery-*` 名称保留给已获准入的 AAB 路由。既有记录、APK 和失败的私有作业均须保留；选择新输出不会删除它们。私有 APK 身份快照使用 Android 固定基线（pin）/版本与已封存输入；这些快照仅供诊断，不构成编译、设备或发行验收证明。
 
 ## 受支持的构建环境
 

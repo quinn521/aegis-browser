@@ -389,6 +389,11 @@ function gnToolPath(chromiumSrc) {
   return join(chromiumSrc, 'buildtools', gnPlatform, 'gn');
 }
 
+function privateAndroidGnPath(chromiumSrc) {
+  // Android's admitted tool profile pins the Linux x64 GN, including on QEMU.
+  return join(chromiumSrc, 'buildtools/linux64/gn');
+}
+
 function normalizedGnArgs(gnPath, value) {
   return runWithInput(gnPath, ['format', '--stdin'], repoRoot, value);
 }
@@ -425,7 +430,6 @@ function collectAndroidSourceSnapshot(chromiumSrc, outDir, selectors, resolveIde
   assert(pathIsInside(browserRoot, patchRoot), 'Android patches escape browser root');
   const v8Source = realpathSync(join(chromiumSrc, 'v8'));
   const v8Base = run('git', ['rev-parse', `${pin.commit}:v8`], chromiumSrc);
-  const gnPath = gnToolPath(chromiumSrc);
   const argsPath = join(browserRoot, 'args/aegis-android.gn');
   const source = projectAndroidSource(evidence, pin, {
     v8Base, v8Head: run('git', ['rev-parse', 'HEAD'], v8Source),
@@ -433,7 +437,13 @@ function collectAndroidSourceSnapshot(chromiumSrc, outDir, selectors, resolveIde
     patches: collectPatchEvidence(chromiumSrc, pin.commit, patchRoot),
     releaseArgsTemplate: fileEvidence(argsPath), buildDrivers: buildDriverEvidence(),
   });
-  const build = {
+  const build = collectAndroidBuildEvidence(chromiumSrc, outDir, argsPath);
+  return {source, build, inputSha256: sha256Buffer(canonical({source, build}))};
+}
+
+function collectAndroidBuildEvidence(chromiumSrc, outDir, argsPath) {
+  const gnPath = privateAndroidGnPath(chromiumSrc);
+  return {
     target: 'chrome_public_apk', outDir: relative(chromiumSrc, outDir).split(sep).join('/'),
     expectedGnArgsSha256: sha256Buffer(normalizedGnArgs(gnPath, readFileSync(argsPath, 'utf8'))),
     host: {platform: process.platform, architecture: process.arch, osRelease: osRelease(), node: process.version},
@@ -445,7 +455,6 @@ function collectAndroidSourceSnapshot(chromiumSrc, outDir, selectors, resolveIde
       ninja: toolIdentity('Chromium Ninja', join(chromiumSrc, 'third_party/ninja/ninja')),
     },
   };
-  return {source, build, inputSha256: sha256Buffer(canonical({source, build}))};
 }
 
 // Internal projection boundary: evidence is supplied only by the trusted
@@ -574,7 +583,8 @@ function collectBuildGraphSnapshot(outDir, selectors, collectSource = collectSou
   assert(existsSync(gnArgsPath), `missing GN args: ${gnArgsPath}`);
   assert(existsSync(buildNinjaPath), `missing build graph: ${buildNinjaPath}`);
   const gnArgs = readFileSync(gnArgsPath, 'utf8');
-  const normalized = normalizedGnArgs(gnToolPath(chromiumSrc), gnArgs);
+  const gnPath = selectors?.androidSite ? privateAndroidGnPath(chromiumSrc) : gnToolPath(chromiumSrc);
+  const normalized = normalizedGnArgs(gnPath, gnArgs);
   const normalizedSha256 = sha256Buffer(normalized);
   assert(
     normalizedSha256 === input.build.expectedGnArgsSha256,
@@ -1197,18 +1207,36 @@ function runSelfTest() {
     }
   };
   try {
-    record('private Android snapshot projects sealed evidence and staged APK hashes', () => {
+    record('private Android snapshot uses pinned x64 GN for evidence and graph args on ARM64', () => {
       const source = join(root, 'private-src');
       const out = join(source, 'out/AegisAndroid-2');
       const staging = join(root, 'staged');
       mkdirSync(out, {recursive: true});
       mkdirSync(staging);
       chmodSync(source, 0o700);
-      const gn = gnToolPath(source);
+      const gn = join(source, 'buildtools/linux64/gn');
+      const armGn = join(source, 'buildtools/linux_arm64/gn');
+      const externalTools = join(root, 'other-buildtools');
       mkdirSync(dirname(gn), {recursive: true});
-      writeFileSync(gn, '#!/bin/sh\ncat\n', {mode: 0o700});
-      writeFileSync(join(out, 'args.gn'), 'is_component_build = false\n');
+      mkdirSync(join(externalTools, 'linux64'), {recursive: true});
+      writeFileSync(join(externalTools, 'linux64/gn'), '#!/bin/sh\nexit 91\n', {mode: 0o700});
+      const gnFormatLog = join(root, 'gn-format.log');
+      writeFileSync(gn, `#!/bin/sh
+case "$1" in
+  --version) echo 'pinned x64 GN' ;;
+  format) echo format >> "$AEGIS_TEST_GN_FORMAT_LOG"; cat ;;
+  *) exit 90 ;;
+esac
+`, {mode: 0o700});
+      const argsPath = join(browserRoot, 'args/aegis-android.gn');
+      writeFileSync(join(out, 'args.gn'), readFileSync(argsPath));
       writeFileSync(join(out, 'build.ninja'), '# synthetic graph\n');
+      for (const tool of ['third_party/llvm-build/Release+Asserts/bin/clang',
+        'third_party/llvm-build/Release+Asserts/bin/ld.lld', 'third_party/ninja/ninja']) {
+        const path = join(source, tool);
+        mkdirSync(dirname(path), {recursive: true});
+        writeFileSync(path, '#!/bin/sh\necho "fixture tool"\n', {mode: 0o700});
+      }
       const pin = JSON.parse(readFileSync(join(browserRoot, 'ci-pins/android.json'), 'utf8'));
       assert(pin.commit !== readFileSync(join(browserRoot, 'CHROMIUM_COMMIT'), 'utf8').trim(),
         'fixture must exercise divergent desktop/Android pins');
@@ -1221,19 +1249,25 @@ function runSelfTest() {
         releaseArgsTemplate: {sha256: '3'.repeat(64)}, buildDrivers: []};
       const collectSource = () => {
         const projected = projectAndroidSource(evidence, pin, details);
-        const build = {target: 'chrome_public_apk', outDir: 'out/AegisAndroid-2',
-          expectedGnArgsSha256: sha256Buffer('is_component_build = false\n')};
+        const build = collectAndroidBuildEvidence(source, out, argsPath);
         return {source: projected, build, inputSha256: sha256Buffer(canonical({source: projected, build}))};
       };
       const artifacts = ['private.apk', 'GCSA-aegis.apk'].map((name) => join(staging, name));
       for (const path of artifacts) writeFileSync(path, 'synthetic retained APK bytes');
       const output = join(staging, 'identity.json');
-      const savedSource = process.env.CHROMIUM_SRC;
-      process.env.CHROMIUM_SRC = source;
+      const overrides = {CHROMIUM_SRC: source, CHROMIUM_BUILDTOOLS_PATH: externalTools,
+        AEGIS_TEST_GN_FORMAT_LOG: gnFormatLog};
+      const savedEnv = Object.fromEntries(Object.keys(overrides).map((key) => [key, process.env[key]]));
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+      const arch = Object.getOwnPropertyDescriptor(process, 'arch');
       try {
-        const result = snapshotArtifacts({outDir: out, artifactRoot: staging, artifacts, output}, collectSource);
-        const loaded = readDocument(output);
-        const doc = loaded.document;
+        Object.assign(process.env, overrides);
+        Object.defineProperty(process, 'platform', {...platform, value: 'linux'});
+        Object.defineProperty(process, 'arch', {...arch, value: 'arm64'});
+        assert(gnToolPath(source) === armGn, 'desktop Linux ARM64 GN selection changed');
+        const snapshot = {outDir: out, artifactRoot: staging, artifacts, output, androidSite: root};
+        const result = snapshotArtifacts(snapshot, collectSource);
+        const doc = readDocument(output).document;
         assert(result.sourceArtifactBinding === false && doc.binding.sourceArtifactBinding === false &&
           doc.binding.trustedBuildAttestation === false && doc.qualification === 'diagnostic-only',
         'snapshot overstated artifact/attestation proof');
@@ -1244,6 +1278,19 @@ function runSelfTest() {
           'input seal was lost during projection');
         assert(doc.build.expectedGnArgsMatch === true && doc.artifacts.length === 2,
           'graph/staged artifact evidence missing');
+        assert(doc.build.host.platform === 'linux' && doc.build.host.architecture === 'arm64' &&
+          doc.build.toolchain.gn.version === 'pinned x64 GN' &&
+          doc.build.toolchain.gn.sha256 === sha256File(gn) &&
+          doc.build.normalizedGnArgsSha256 === sha256File(argsPath), 'GN source/graph evidence missed the x64 tool');
+        mkdirSync(dirname(armGn), {recursive: true});
+        for (const body of ['echo different-arm64-gn', 'exit 92']) {
+          writeFileSync(armGn, `#!/bin/sh\n${body}\n`, {mode: 0o700});
+          snapshotArtifacts({...snapshot, replace: true}, collectSource);
+          const repeated = readDocument(output).document;
+          assert(canonical(repeated.build) === canonical(doc.build), 'ARM64 GN changed private build evidence');
+        }
+        assert(readFileSync(gnFormatLog, 'utf8') === 'format\n'.repeat(6),
+          'pinned GN did not normalize both inputs for every snapshot');
         for (const entry of doc.artifacts) {
           assert(entry.sha256 === sha256File(join(staging, entry.relativePath)), 'staged APK digest mismatch');
         }
@@ -1256,8 +1303,12 @@ function runSelfTest() {
           assert(rejected, 'mismatched verified evidence was projected');
         }
       } finally {
-        if (savedSource === undefined) delete process.env.CHROMIUM_SRC;
-        else process.env.CHROMIUM_SRC = savedSource;
+        Object.defineProperty(process, 'platform', platform);
+        Object.defineProperty(process, 'arch', arch);
+        for (const [key, value] of Object.entries(savedEnv)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
       }
     });
     record('private Android selectors cannot authorize other phases or dirty overrides', () => {

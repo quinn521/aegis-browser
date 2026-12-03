@@ -43,7 +43,17 @@ The versioned receipts bind the admission, private source device/inode, product/
 
 Packaging resolves the build-owned registry and retained `android-build-*` job, and hashes/copies its private APK/AAB and symbols. The registered `src/out` is a lifecycle location, not the source of package bytes. Keep private source/output and builder-owned coordination provenance through package recording. Only a successfully recorded sealed package may retire producer artifacts. Missing `AEGIS_ANDROID_PRIVATE_BUILD_ROOT` for a private job refuses before public/spool cleanup or reservation release, including after interrupted private cleanup. Restore the original private root and mounts and retry; durable cleanup proof survives until public output, spool and reservation have been retired successfully. Failed, cancelled or interrupted work retains evidence for reconciliation.
 
-An APK output key with an existing private registry or provenance record cannot be rebuilt or replaced. Choose a fresh physical direct child of `src/out` and use the same `OUT_DIR` for build, package and status, for example `OUT_DIR="$CHROMIUM_ROOT/src/out/AegisAndroid-2" pnpm --filter @gcsa-aegis/browser build:android`, then `OUT_DIR="$CHROMIUM_ROOT/src/out/AegisAndroid-2" pnpm --filter @gcsa-aegis/browser package:android`. Safe APK names contain only letters, digits, dots, underscores and hyphens, start with a letter or digit, have at most 64 characters and contain no `..`. The `AegisAndroidDelivery-*` names are reserved for the admitted AAB route. Previous records, APKs and failed private jobs remain preserved; selecting a fresh output does not delete them. Private APK identity snapshots use the Android pin/version and sealed inputs; they remain diagnostic snapshots without compile, device or release attestation.
+An APK output key with an existing private registry or provenance record cannot be rebuilt or replaced. Choose a fresh physical direct child of `src/out` and use the same `OUT_DIR` for build, package and status, for example `OUT_DIR="$CHROMIUM_ROOT/src/out/AegisAndroid-2" pnpm --filter @gcsa-aegis/browser build:android`, then run the following commands with `CHROMIUM_ROOT` and `AEGIS_ANDROID_PRIVATE_BUILD_ROOT` set to the same locations used for the build.
+
+```bash
+OUT_DIR="$CHROMIUM_ROOT/src/out/AegisAndroid-2" pnpm --filter @gcsa-aegis/browser package:android
+OUT_DIR="$CHROMIUM_ROOT/src/out/AegisAndroid-2" pnpm --filter @gcsa-aegis/browser status --android
+```
+
+Plain `status` selects desktop. `status --android` checks the retained private APK and its Android source lineage. `OUT_DIR` applies to the selected platform.
+From a wrapper that already holds the site lease, call `bash apps/browser/scripts/status.sh --android` from the repository root and pass the open lease descriptor to Bash.
+
+Safe APK names contain only letters, digits, dots, underscores and hyphens, start with a letter or digit, have at most 64 characters and contain no `..`. The `AegisAndroidDelivery-*` names are reserved for the admitted AAB route. Previous records, APKs and failed private jobs remain preserved; selecting a fresh output does not delete them. Private APK identity snapshots use the Android pin/version and sealed inputs; they remain diagnostic snapshots without compile, device or release attestation.
 
 ## Supported build environment
 
