@@ -100,7 +100,8 @@ from runpy import run_path
 import os
 import sys
 checks = run_path(sys.argv[1])
-descriptor = checks['open_site_lock'](Path(sys.argv[2]), exclusive=True, create=True, android=sys.argv[3] != 'generic')
+descriptor = checks['open_site_lock'](Path(sys.argv[2]), exclusive=True, create=True,
+                                      android=sys.argv[3] not in ('generic', 'desktop-output'))
 os.close(descriptor)
 PYTHON
     fi
@@ -152,7 +153,7 @@ print(mode)
 PYTHON
 )" || return 1
   export AEGIS_CHROMIUM_SITE_LOCK_MODE="$held_mode"
-  if [[ -r /proc/self/mountinfo ]]; then
+  if [[ "$(uname -s)" == Linux ]]; then
     local physical_site
     physical_site="$(cd -P -- "$CHROMIUM_ROOT" && pwd -P)" || return 1
     python3 -ISB -c 'from pathlib import Path
@@ -160,9 +161,11 @@ from runpy import run_path
 import sys
 guards = run_path(sys.argv[1])
 site = Path(sys.argv[2])
-guards["check_site_lock"](site, 8, android=sys.argv[5] != "generic")
+scope = sys.argv[5]
+guards["check_site_lock"](site, 8, android=scope not in ("generic", "desktop-output"))
 if sys.argv[3] == "exclusive":
-    guards["require_writable_site"](site, inspect_git=sys.argv[4] == "true")
+    guards["require_writable_site"](site, inspect_git=sys.argv[4] == "true",
+                                    desktop_output=scope == "desktop-output")
 elif (site / "src").is_dir():
     guards["require_unmounted_source"](site / "src")' \
       "$ROOT_DIR/scripts/ci/android_cipd.py" "$physical_site" "$mode" "$inspect_git" "$scope"
@@ -176,7 +179,8 @@ lock_chromium_checkout_for_change() {
   python3 -ISB -c 'from pathlib import Path
 from runpy import run_path
 import sys
-run_path(sys.argv[1])["require_unreserved_checkout"](Path(sys.argv[2]), android=sys.argv[3] != "generic")' \
+run_path(sys.argv[1])["require_unreserved_checkout"](Path(sys.argv[2]),
+    android=sys.argv[3] not in ("generic", "desktop-output"))' \
     "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" "$scope"
 }
 
@@ -192,7 +196,7 @@ run_path(sys.argv[1])["require_unmounted_source"](Path(sys.argv[2]))' \
 lock_registered_checkout_for_change() {
   [[ "$(uname -s)" == Linux && -d "$CHROMIUM_ROOT" ]] || return 0
   CHROMIUM_ROOT="$(cd -P -- "$CHROMIUM_ROOT" && pwd -P)" || return 1
-  lock_chromium_checkout_for_change generic || return 1
+  lock_chromium_checkout_for_change "${1:-generic}" || return 1
   if [[ -L "$CHROMIUM_ROOT/src" ]]; then
     echo "Set CHROMIUM_ROOT to the physical patch site for a redirected src" >&2
     return 1

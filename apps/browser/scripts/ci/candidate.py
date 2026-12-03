@@ -497,7 +497,7 @@ def build(name, evidence, *, mac_upstream=False):
                 require_free_space(snapshot_parent, minimum * 1024**3)
                 admission = admit_registered_sync(site, site_fd, driver)
                 runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))['android_counter_path'](site)
-                snapshot_job = create_snapshot(site, snapshot_parent, minimum_free_gib=minimum,
+                snapshot_job = create_snapshot(site, snapshot_parent, profile='apk', minimum_free_gib=minimum,
                                                admission=admission, descriptor=site_fd)
                 src = snapshot_job / 'src'
                 out = src / 'out' / out_name

@@ -140,7 +140,7 @@ def require_registered_mount_view(site, *paths, subtrees=False, mounts=None):
                     raise ValueError(f'Use the registered Android mount view for {site / nested}')
 
 
-def require_writable_site(site, *, checkout='src', inspect_git=True):
+def require_writable_site(site, *, checkout='src', inspect_git=True, desktop_output=False):
     if sys.platform.startswith('linux'):
         site = site.resolve(strict=True)
         mounts = list(linux_mounts())
@@ -156,8 +156,11 @@ def require_writable_site(site, *, checkout='src', inspect_git=True):
         # directory mounts, and check that the output parent is a physical path.
         require_sync_solutions(site, [checkout, checkout + '/out'], mounts=mounts)
         if inspect_git:
+            # GN and Ninja can coexist with installed hooks on a desktop-only site.
+            inert_git = (not desktop_output or site_registration(site, android=False) is not None
+                         or android_site_evidence(site))
             for repository in (source, v8):
-                require_sync_repository(site, repository)
+                require_sync_repository(site, repository, inert_git=inert_git)
 
 
 def require_owned_mount(directory, mounts, message):
@@ -270,7 +273,7 @@ def gcs_directories(site):
     return {str(relative_path(name)) for group in contents.values() for name in group}
 
 
-def require_sync_repository(site, directory):
+def require_sync_repository(site, directory, *, inert_git=True):
     pointer = directory / '.git'
     if not os.path.lexists(pointer):
         return
@@ -282,7 +285,8 @@ def require_sync_repository(site, directory):
         raise ValueError(f'Git metadata does not belong to the registered checkout: {directory}')
     require_sync_solutions(site, [str(git_dir.relative_to(site))])
     require_private_git_metadata(git_dir)
-    require_inert_git_metadata(directory, query)
+    if inert_git:
+        require_inert_git_metadata(directory, query)
 
 
 def require_private_git_metadata(git_dir):

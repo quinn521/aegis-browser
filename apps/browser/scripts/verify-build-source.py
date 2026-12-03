@@ -8,16 +8,20 @@ from ci.candidate import BROWSER, git, verify_repository_indexes, verify_tree
 
 
 def verify_source(source, browser=BROWSER, platform='desktop', *, private_context=None):
-    source = Path(source).resolve(strict=True)
+    source = Path(source)
     browser = Path(browser).resolve(strict=True)
     if private_context is not None:
-        from ci.android_build_snapshot import check_snapshot_lease
+        from ci.android_build_snapshot import check_snapshot_lease, read_private_context
         if platform != 'android':
             raise ValueError('Private Android context requires the Android verifier')
-        context = json.loads((source.parent / 'origin.json').read_bytes())
+        if source != source.resolve(strict=True):
+            raise ValueError('Private verification requires the physical Android source path')
+        context = read_private_context(source.parent)
         if context != private_context:
             raise ValueError('Private verification context differs from its build-owned record')
         check_snapshot_lease(source.parent, source, 8)
+    else:
+        source = source.resolve(strict=True)
     verify_repository_indexes(source, android=platform == 'android')
     if platform == 'android':
         pin = json.loads((browser / 'ci-pins/android.json').read_text())

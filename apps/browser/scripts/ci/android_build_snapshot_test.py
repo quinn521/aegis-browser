@@ -23,6 +23,15 @@ from android_build_snapshot import snapshot_git, record_snapshot, retained_snaps
 from android_build_snapshot import payload_digest, validate_gcs_receipt
 from android_build_snapshot import retire_snapshot, registry_path
 
+GCLIENT_ARGS = 'src/build/config/gclient_args.gni'
+GCLIENT_ARGS_BYTES = b'fixture_android_enabled = true\n'
+
+
+def write_gclient_args(job):
+    path = job / GCLIENT_ARGS
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(GCLIENT_ARGS_BYTES)
+
 
 @unittest.skipUnless(os.name == 'posix', 'Android snapshots use POSIX account isolation')
 class SnapshotTests(unittest.TestCase):
@@ -228,6 +237,7 @@ class SnapshotTests(unittest.TestCase):
             source = job / 'src'
             version = '158.0.8127.92'
             base = self.cli_patch_source(source, browser / 'patches-android', version)
+            write_gclient_args(job)
             output = site / 'src/out/AegisAndroid-2'
             private_out = source / 'out' / output.name
             apk = private_out / 'apks/ChromePublic.apk'
@@ -328,6 +338,7 @@ class SnapshotTests(unittest.TestCase):
                          'sourceDevice': donor.stat().st_dev, 'sourceInode': donor.stat().st_ino,
                          'syncHostCpu': 'x64', 'syncConfigSha256': 'b' * 64,
                          'gclientSha256': hashlib.sha256(file.read_bytes()).hexdigest(),
+                         'gclientArgsSha256': hashlib.sha256(GCLIENT_ARGS_BYTES).hexdigest(),
                          'syncReceiptSha256': hashlib.sha256(sync_receipt.read_bytes()).hexdigest()}
             gcs = self.compiler_fixture(job, admission, {
                 'clang': 'src/third_party/llvm-build/Release+Asserts/bin',
@@ -348,7 +359,8 @@ class SnapshotTests(unittest.TestCase):
                       'gcsReceipt': gcs, 'verifiedGcsSha256': gcs['verifiedGcsSha256'],
                       'privateCipdPayloadSha256': payload_digest(job, pins)}
             origin = job / 'origin.json'
-            origin.write_text(json.dumps({**binding, 'site': str(site), 'syncAdmission': admission}))
+            origin.write_text(json.dumps({**binding, 'site': str(site), 'syncAdmission': admission,
+                                          'buildProfile': 'apk'}))
             snapshots.seal_private_inputs(job, inputs)
             record = record_snapshot(site, output, job, inputs)
             registry = registry_path(site, output, storage)
@@ -368,6 +380,8 @@ class SnapshotTests(unittest.TestCase):
             distribution.mkdir()
             for path in (storage, *storage.rglob('*'), coordination, provenance, home, distribution, lease):
                 os.chown(path, 24002, 24003)
+            for path in (product, *product.rglob('*')):
+                os.chown(path, 24002, 24003, follow_symlinks=False)
             for checkout in (donor, previous):
                 for path in (checkout, *checkout.rglob('*')):
                     os.chown(path, 24001, 24003)
@@ -386,6 +400,12 @@ class SnapshotTests(unittest.TestCase):
                 os.setgroups([24003])
                 os.setgid(24002)
                 os.setuid(24002)
+
+            def product_git(*args):
+                return subprocess.check_output(['git', *args], cwd=product, env=environment,
+                                               preexec_fn=builder).strip()
+
+            self.assertEqual(product_git('status', '--porcelain'), b'')
 
             def invoke(script, *args, config=None, descriptor=None, expected=None):
                 command_env = environment if config is None else {**environment, **config}
@@ -486,10 +506,11 @@ class SnapshotTests(unittest.TestCase):
             binary.write_bytes(b'tampered')
             status('Private GCS compiler payload differs')
             binary.write_bytes(actual_clang)
-            (product / 'new-product').touch()
-            self.cli_commit(product, 'changed product')
+            product_git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                        'commit', '--no-gpg-sign', '--allow-empty', '-qm', 'changed product')
             status('sync admission differs from this product or site')
-            snapshot_git(product, 'reset', '--hard', product_head)
+            product_git('reset', '--hard', product_head)
+            self.assertEqual(product_git('status', '--porcelain'), b'')
 
             args.write_text('target_os = "linux"\n')
             status('args.gn')
@@ -503,6 +524,11 @@ class SnapshotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             fixture = self.private_fixture(root)
+            package = fixture.site / 'src/buildtools/linux64'
+            package.mkdir(parents=True)
+            (package / 'gn').write_bytes(b'unverified fixture tool')
+            (package.parent / 'unselected').mkdir()
+            (package.parent / 'unselected/keep').touch()
             parent = root / 'new-private'
             parent.mkdir(mode=0o700)
             previous = os.umask(0o002)
@@ -510,13 +536,17 @@ class SnapshotTests(unittest.TestCase):
                 with (self.verification_environment(fixture),
                       patch('android_build_snapshot.private_job_directory', side_effect=Path),
                       patch('android_build_snapshot.os.geteuid', return_value=12345),
+                      patch('android_build_snapshot.scoped_git_trust', return_value=['-c', 'safe.directory=', '-c', 'fixture']),
                       patch('android_build_snapshot.check_site_lock')):
                     job = create_snapshot(fixture.site, parent, minimum_free_gib=0,
                                           admission=fixture.admission)
                 context = snapshots.read_private_context(job)
                 self.assertEqual((job / 'origin.json').stat().st_mode & 0o777, 0o600)
                 self.assertEqual(context['syncAdmission'], fixture.admission)
+                self.assertEqual(context['buildProfile'], 'apk')
                 self.assertNotIn('buildInputs', context)
+                self.assertFalse((job / 'src/buildtools/linux64').exists())
+                self.assertTrue((job / 'src/buildtools/unselected/keep').is_file())
                 self.assertEqual((job.stat().st_mode & 0o777, (job / 'src').stat().st_mode & 0o777),
                                  (0o700, 0o700))
             finally:
@@ -806,7 +836,8 @@ class SnapshotTests(unittest.TestCase):
         private = (job / 'src').stat()
         defaults = {'productCommit': 'c' * 40, 'siteId': 'a' * 32, 'donorHead': 'e' * 40,
                     'donorV8Head': 'f' * 40, 'sourceDevice': private.st_dev, 'sourceInode': private.st_ino + 1,
-                    'syncReceiptSha256': 'e' * 64, 'gclientSha256': 'd' * 64}
+                    'syncReceiptSha256': 'e' * 64, 'gclientSha256': 'd' * 64,
+                    'gclientArgsSha256': hashlib.sha256(GCLIENT_ARGS_BYTES).hexdigest()}
         for name, value in defaults.items():
             admission.setdefault(name, value)
         receipt = {**{name: admission[name] for name in snapshots.ADMISSION_BINDINGS},
@@ -836,6 +867,7 @@ class SnapshotTests(unittest.TestCase):
                      'commit', '--no-gpg-sign', '-qm', 'V8 gitlink')
         (site / '.gclient').write_text("target_os = ['android']\n")
         (site / '.aegis-android-sync-architecture').write_text('{"fixture":true}\n')
+        write_gclient_args(site)
         source = (site / 'src').stat()
         admission = {'schemaVersion': 1, 'productCommit': 'c' * 40, 'siteId': 'a' * 32,
                      'chromiumBase': snapshot_git(site / 'src', 'rev-parse', 'HEAD').decode().strip(),
@@ -848,7 +880,7 @@ class SnapshotTests(unittest.TestCase):
         self.compiler_fixture(site, admission)
         return site, admission
 
-    def private_fixture(self, root):
+    def private_fixture(self, root, *, profile='apk'):
         site, admission = self.registered_fixture(root)
         job = root / 'android-build-fixture'
         job.mkdir(mode=0o700)
@@ -858,7 +890,7 @@ class SnapshotTests(unittest.TestCase):
         origin = {'site': str(site), 'sourceDevice': admission['sourceDevice'],
                   'sourceInode': admission['sourceInode'], 'donorHead': admission['donorHead'],
                   'privateSourceDevice': private.st_dev, 'privateSourceInode': private.st_ino,
-                  'syncAdmission': admission}
+                  'syncAdmission': admission, 'buildProfile': profile}
         (job / 'origin.json').write_text(json.dumps(origin))
         identities = {'chromiumBase': admission['chromiumBase'], **snapshots.source_identity(job)}
         binding = {**{name: admission[name] for name in snapshots.ADMISSION_BINDINGS}, **identities,
@@ -917,7 +949,8 @@ class SnapshotTests(unittest.TestCase):
             cases += [('schemaVersion', True), ('schemaVersion', 1.0), ('sourceDevice', True),
                       ('sourceInode', True), ('sourceInode', valid['sourceInode'] + 1),
                       ('productCommit', 'f' * 40), ('donorHead', 'f' * 40), ('donorV8Head', 'f' * 40),
-                      ('syncHostCpu', 'arm64'), ('siteId', 'f' * 32), ('gclientSha256', ['a' * 64])]
+                      ('syncHostCpu', 'arm64'), ('siteId', 'f' * 32), ('gclientSha256', ['a' * 64]),
+                      ('gclientArgsSha256', 'bad digest')]
             for field, value in (('destination', 'src/../outside'), ('destination', 'src//compiler'),
                                  ('generation', True), ('size', 0), ('sha256', []), ('role', []),
                                  ('objectName', '../compiler.tar'), ('bucket', 'invalid bucket')):
@@ -1147,7 +1180,8 @@ class SnapshotTests(unittest.TestCase):
                     snapshots.check_snapshot_lease(fixture.job, fixture.job / 'src', lease.fileno(),
                                                    require_inputs=True, profile='aab')
                 for name, message in (('src/compiler-rust/binary', 'GCS compiler payload'),
-                                      ('src/buildtools/linux64/gn', 'CIPD payload')):
+                                      ('src/buildtools/linux64/gn', 'CIPD payload'),
+                                      (GCLIENT_ARGS, 'gclient_args.gni')):
                     compiler = fixture.job / name
                     original = compiler.read_bytes()
                     compiler.write_bytes(b'tampered compiler')
@@ -1173,6 +1207,61 @@ class SnapshotTests(unittest.TestCase):
                              '-c', 'commit.gpgSign=false', 'commit', '-qm', 'changed after seal')
                 with self.assertRaisesRegex(ValueError, 'source identity changed'):
                     snapshots.revalidate_private_inputs(fixture.job, inputs, descriptor=lease.fileno())
+
+    def test_generated_gn_settings_require_admitted_bytes_at_the_physical_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            fixture = self.private_fixture(root, profile='aab')
+            fixture.inventory['profile'] = 'aab'
+            fixture.gcs['profile'] = 'aab'
+            fixture.gcs['verifiedGcsSha256'] = snapshots.receipt_digest(
+                {key: value for key, value in fixture.gcs.items() if key != 'verifiedGcsSha256'})
+            args = fixture.job / GCLIENT_ARGS
+            with self.verification_environment(fixture):
+                args.write_bytes(b'fixture_android_enabled = false\n')
+                with self.assertRaisesRegex(ValueError, 'gclient_args.gni'):
+                    verify_private_inputs(fixture.job, fixture.site, fixture.identities, 'aab')
+                fixture.installed.assert_not_called()
+                args.write_bytes(GCLIENT_ARGS_BYTES)
+                inputs = verify_private_inputs(fixture.job, fixture.site, fixture.identities, 'aab')
+                self.assertEqual(inputs['gclientArgsSha256'], fixture.admission['gclientArgsSha256'])
+                snapshots.seal_private_inputs(fixture.job, inputs)
+                output = fixture.site / 'src/out/AegisAndroidDelivery-41-1'
+                record_snapshot(fixture.site, output, fixture.job, inputs)
+                self.assertEqual(retained_snapshot(fixture.site, output, root)['verified'], inputs)
+                args.rename(args.with_name('identical.gni'))
+                with self.assertRaisesRegex(ValueError, 'gclient_args.gni'):
+                    retained_snapshot(fixture.site, output, root)
+                args.symlink_to('identical.gni')
+                with self.assertRaisesRegex(ValueError, 'gclient_args.gni'):
+                    retained_snapshot(fixture.site, output, root)
+
+    def test_nested_cipd_destinations_are_installed_from_authenticated_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = self.private_fixture(Path(directory).resolve())
+            parent = 'src/buildtools/linux64'
+            child = parent + '/support'
+            fixture.required[child] = [{'package': 'fixture/support', 'instance_id': 'support-instance'}]
+            fixture.inventory['packages'].append({'directory': child, 'package': 'fixture/support',
+                                                  'instance': 'support-instance', 'files': 1})
+            fixture.inventory['verifiedCipdSha256'] = snapshots.receipt_digest(fixture.inventory['packages'])
+            original_staging = fixture.installed.side_effect
+
+            def stage(*args, reserve):
+                self.assertFalse((fixture.job / parent).exists())
+                receipt = original_staging(*args, reserve=reserve)
+                support = args[-1] / child
+                support.mkdir()
+                (support / 'runtime').write_bytes(b'authenticated support')
+                return receipt
+
+            fixture.installed.side_effect = stage
+            with self.verification_environment(fixture):
+                inputs = verify_private_inputs(fixture.job, fixture.site, fixture.identities, 'apk')
+            self.assertEqual((fixture.job / parent / 'gn').read_bytes(), b'authenticated tool')
+            self.assertEqual((fixture.job / child / 'runtime').read_bytes(), b'authenticated support')
+            self.assertEqual(inputs['privateCipdPayloadSha256'], payload_digest(fixture.job, fixture.required))
+            self.assertEqual(fixture.installed.call_args.kwargs['reserve'], 0)
 
     def test_payload_links_cannot_hide_compilers_outside_the_authenticated_directory(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1213,10 +1302,11 @@ class SnapshotTests(unittest.TestCase):
     def test_run_build_refreshes_sealed_context_and_revalidates_before_recording(self):
         original_run = subprocess.run
         cases = [('apk', None), ('internal', None), ('aab', None),
-                 ('apk', 'src/compiler-clang/binary'), ('apk', 'src/buildtools/linux64/gn')]
+                 ('apk', 'src/compiler-clang/binary'), ('apk', 'src/buildtools/linux64/gn'),
+                 ('aab', GCLIENT_ARGS)]
         for profile, tampering in cases:
             with self.subTest(profile=profile, tampering=tampering), tempfile.TemporaryDirectory() as directory:
-                fixture = self.private_fixture(Path(directory).resolve())
+                fixture = self.private_fixture(Path(directory).resolve(), profile=profile)
                 fixture.inventory['profile'] = profile
                 fixture.gcs['profile'] = profile
                 fixture.gcs['verifiedGcsSha256'] = snapshots.receipt_digest(
@@ -1264,13 +1354,13 @@ class SnapshotTests(unittest.TestCase):
                       patch('android_build_snapshot.trusted_program', side_effect=str),
                       patch('android_build_snapshot.check_site_lock'),
                       patch('android_build_snapshot.require_exclusive_build_lease'),
-                      patch('android_build_snapshot.create_snapshot', return_value=fixture.job),
+                      patch('android_build_snapshot.create_snapshot', return_value=fixture.job) as copying,
                       patch('android_build_snapshot.runpy.run_path', return_value={'verify_source': verify_source}),
                       patch('android_build_snapshot.subprocess.run', side_effect=compile_command),
                       patch('android_build_snapshot.record_snapshot', wraps=record_snapshot) as recorded):
                     arguments = (fixture.site, output, fixture.job.parent, command)
                     if tampering:
-                        with self.assertRaisesRegex(ValueError, 'payload'):
+                        with self.assertRaisesRegex(ValueError, 'gclient_args' if tampering == GCLIENT_ARGS else 'payload'):
                             run_build(*arguments)
                         recorded.assert_not_called()
                     else:
@@ -1280,6 +1370,7 @@ class SnapshotTests(unittest.TestCase):
                         self.assertEqual(retained['verified']['profile'], profile)
                         self.assertEqual(retained['privateOutput'], str(private_out))
                     self.assertEqual(len(contexts), 2)
+                    self.assertEqual(copying.call_args.kwargs['profile'], profile)
                     self.assertNotIn('buildInputs', contexts[0])
                     self.assertIn('buildInputs', contexts[1])
 
@@ -1320,14 +1411,22 @@ configure_delivery_ccache() { :; }
 ''')
                 gn = job / 'src/buildtools/linux64/gn'
                 gn.parent.mkdir(parents=True)
-                gn.write_text('#!/bin/sh\nprintf "%s\\n" "$CHROMIUM_BUILDTOOLS_PATH" > "$GN_USED"\n')
+                gn.write_text('#!/bin/sh\nprintf "%s\\n" "$CHROMIUM_BUILDTOOLS_PATH" > "$GN_USED"\n'
+                              'echo gn >> "$FIXTURE_TRACE"\n')
                 gn.chmod(0o755)
                 (job / '.gclient').write_text("target_os = ['android']\n")
                 tools.mkdir()
                 for name, body in {
                         'uname': 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac',
-                        'python3': 'exit 0',
-                        'autoninja': 'echo fixture-stopped-before-compile >&2; exit 23',
+                        'python3': '''case "$1" in
+  -) echo inputs >> "$FIXTURE_TRACE";;
+  */verify-build-source.py) echo source >> "$FIXTURE_TRACE";;
+esac''',
+                        'autoninja': '''echo ninja >> "$FIXTURE_TRACE"
+if [ "$3" = chrome_public_apk ]; then
+  mkdir -p "$2/apks"
+  touch "$2/apks/ChromePublic.apk"
+fi''',
                         'gn': 'touch "$HOSTILE_GN_USED"; exit 99'}.items():
                     tool = tools / name
                     tool.write_text('#!/bin/sh\n' + body + '\n')
@@ -1340,13 +1439,14 @@ configure_delivery_ccache() { :; }
                            CHROMIUM_ROOT=str(job), AEGIS_ANDROID_PRIVATE_JOB=str(job),
                            AEGIS_ANDROID_MIN_FREE_GB='0', CHROMIUM_BUILDTOOLS_PATH=str(outside.parent),
                            GN_USED=str(root / 'private-gn-used'), HOSTILE_GN_USED=str(root / 'hostile-gn-used'),
+                           FIXTURE_TRACE=str(root / 'trace'),
                            GITHUB_RUN_ID='41', GITHUB_RUN_ATTEMPT='1', GITHUB_SHA='a' * 40,
                            AEGIS_ANDROID_VERSION_NAME='0.8.0', AEGIS_ANDROID_VERSION_CODE='41')
                 env['OUT_DIR'] = str(job / 'src/out' / ('AegisAndroidDelivery-41-1' if bundle else 'AegisAndroid'))
                 command = ['bash', str(scripts / original.name)] + (['--app-bundle', 'beta'] if bundle else [])
                 result = subprocess.run(command, env=env, capture_output=True, text=True)
-                self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
-                self.assertIn('fixture-stopped-before-compile', result.stderr)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((root / 'trace').read_text().splitlines(), ['inputs', 'source', 'gn', 'ninja'])
                 self.assertEqual((root / 'private-gn-used').read_text().strip(), str(job / 'src/buildtools'))
                 self.assertFalse((root / 'hostile-gn-used').exists())
 
@@ -1502,6 +1602,7 @@ ensure_depot_tools_on_path() { :; }
                     with self.assertRaisesRegex((ValueError, RuntimeError), message):
                         ci.build('android', evidence)
                     self.assertEqual(copying.call_args.kwargs['descriptor'], lease.fileno())
+                    self.assertEqual(copying.call_args.kwargs['profile'], 'apk')
                     self.assertEqual(len(contexts), 1)
                     if tampering:
                         compiling.assert_not_called()
@@ -1719,6 +1820,7 @@ ensure_depot_tools_on_path() { :; }
             admission = {'chromiumBase': 'a' * 40, 'syncConfigSha256': 'f' * 64,
                          'siteId': 'a' * 32, 'donorHead': 'e' * 40, 'productCommit': 'c' * 40}
             gcs = self.compiler_fixture(job, admission)
+            write_gclient_args(job)
             (job / '.gclient').write_text("target_os = ['android']\n")
             admission['gclientSha256'] = hashlib.sha256((job / '.gclient').read_bytes()).hexdigest()
             gcs['gclientSha256'] = admission['gclientSha256']
@@ -1732,7 +1834,7 @@ ensure_depot_tools_on_path() { :; }
                       'admit_android_sync': Mock(), 'verify_android_private_deps': validator,
                       'verify_android_private_gcs': Mock(return_value=gcs)}
             (job / 'origin.json').write_text(json.dumps({**binding, 'site': '/registered', 'donorHead': 'e' * 40,
-                                                        'syncAdmission': admission}))
+                                                        'syncAdmission': admission, 'buildProfile': 'apk'}))
             required = {'src/buildtools/linux64': [{'package': 'fixture/gn', 'instance_id': 'fixture-instance'}]}
             packages = [{'directory': 'src/buildtools/linux64', 'package': 'fixture/gn',
                          'instance': 'fixture-instance', 'files': 1}]
@@ -1805,6 +1907,7 @@ ensure_depot_tools_on_path() { :; }
             snapshot_git(source, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
                          'commit', '--no-gpg-sign', '-qm', 'V8 gitlink')
             (site / '.gclient').write_text("target_os = ['android']\n")
+            write_gclient_args(site)
             for path in (site, *site.rglob('*')):
                 os.chown(path, 24001, 24001)
             parent.mkdir(mode=0o700)
@@ -1825,14 +1928,19 @@ ensure_depot_tools_on_path() { :; }
                 from android_build_snapshot import create_snapshot
                 from android_cipd import source_query
                 site = Path(sys.argv[2])
+                source = (site / 'src').stat()
                 admission = {'productCommit': 'c' * 40,
+                    'sourceDevice': source.st_dev, 'sourceInode': source.st_ino,
                     'donorHead': source_query(site / 'src', 'git')('rev-parse', 'HEAD'),
                     'donorV8Head': source_query(site / 'src/v8', 'git')('rev-parse', 'HEAD'),
+                    'gclientArgsSha256': hashlib.sha256(b'fixture_android_enabled = true\\n').hexdigest(),
                     'gclientSha256': hashlib.sha256((site / '.gclient').read_bytes()).hexdigest()}
                 admission['chromiumBase'] = admission['donorHead']
                 with (patch('android_build_snapshot.preflight_private_build'),
                       patch('android_build_snapshot.current_product_commit', return_value='c' * 40),
                       patch('android_build_snapshot.validate_sync_admission'),
+                      patch('android_build_snapshot.read_package_pins', return_value={}),
+                      patch('android_build_snapshot.required_packages', return_value={}),
                       patch('android_build_snapshot.admit_registered_sync', return_value=admission),
                       patch('android_build_snapshot.check_site_lock')):
                     print(create_snapshot(site, Path(sys.argv[3]), minimum_free_gib=0, admission=admission))
@@ -1900,6 +2008,43 @@ ensure_depot_tools_on_path() { :; }
             (donor / 'live-input').symlink_to('../maintenance')
             with self.assertRaisesRegex(ValueError, 'escapes the source'):
                 copy_source(donor, root / 'private')
+
+    def test_copy_uses_physical_directory_descriptors_for_worktree_and_gitfile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            donor, private = root / 'donor', root / 'private'
+            donor.mkdir()
+            snapshot_git(donor, 'init', '-q')
+            (donor / 'BUILD.gn').write_text('fixture root')
+            self.cli_commit(donor, 'root')
+            nested = donor / 'third_party/dependency'
+            nested.mkdir(parents=True)
+            metadata = donor / '.git/modules/dependency'
+            metadata.parent.mkdir()
+            subprocess.run(['git', 'init', '-q', '--separate-git-dir', str(metadata), str(nested)], check=True)
+            (nested / 'README').write_text('fixture nested worktree')
+            head = self.cli_commit(nested, 'dependency')
+            pointer = nested / '.git'
+            original = 'gitdir: ' + os.path.relpath(metadata, nested) + '\n'
+            pointer.write_text(original)
+            index = (metadata / 'index').read_bytes()
+
+            git_config = root / 'gitconfig'
+            git_config.write_text(f'[safe]\n\tdirectory = {donor}\n\tdirectory = {nested}\n')
+            with (patch('android_build_snapshot.copy_regular', wraps=copy_regular) as copying,
+                  patch('android_build_snapshot.os.geteuid', return_value=donor.stat().st_uid + 1),
+                  patch.dict(os.environ, {'GIT_CONFIG_GLOBAL': str(git_config), 'GIT_CONFIG_COUNT': '0',
+                                          'GIT_CONFIG_NOSYSTEM': '1'})):
+                copy_source(donor, private)
+            self.assertEqual({call.args[0] for call in copying.call_args_list}, {'BUILD.gn', 'README'})
+            self.assertTrue(all(call.kwargs['parent'] is not None for call in copying.call_args_list))
+            self.assertEqual(snapshot_git(private / 'third_party/dependency', 'rev-parse', 'HEAD').decode().strip(), head)
+            self.assertEqual((private / 'third_party/dependency/README').read_text(), 'fixture nested worktree')
+            self.assertEqual(pointer.read_text(), original)
+            self.assertEqual((metadata / 'index').read_bytes(), index)
+            with snapshots.open_directory(donor) as descriptor, self.assertRaisesRegex(ValueError, 'directory changed'):
+                with snapshots.open_directory('third_party', parent=descriptor, expected=nested.stat()):
+                    self.fail('A different directory inode was accepted')
 
     def test_import_replays_the_pinned_lineage_offline_without_older_packed_objects(self):
         from candidate import verify_tree

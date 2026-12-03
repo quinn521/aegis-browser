@@ -139,9 +139,6 @@ if [[ -n "$bundle_profile" ]]; then
   configure_delivery_ccache
   "$GN" gen "$OUT" --args="$args"
   autoninja -C "$OUT" chrome_public_bundle
-  python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
-    --private-context "$AEGIS_ANDROID_PRIVATE_JOB/origin.json"
-  check_private_android_inputs
   exit 0
 fi
 python3 -ISB - "$SRC" "$OUT" <<'PY'
@@ -168,8 +165,5 @@ fi
 
 echo "Building chrome_public_apk at $OUT…"
 autoninja -C "$OUT" chrome_public_apk
-python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
-  --private-context "$AEGIS_ANDROID_PRIVATE_JOB/origin.json"
-check_private_android_inputs
 echo "APK: $OUT/apks/ChromePublic.apk"
 ls -lh "$OUT/apks/ChromePublic.apk"

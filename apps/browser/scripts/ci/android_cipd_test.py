@@ -250,6 +250,249 @@ class ProtectedCoordinationTests(unittest.TestCase):
                             self.overrides[path] = previous
 
 
+@unittest.skipUnless(os.name == 'posix', 'Desktop shell entry points use a POSIX site lease')
+class DesktopEntryPointTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        self.site = root / 'site'
+        self.source = self.site / 'src'
+        self.hook = self.source / '.git/hooks/pre-commit'
+        self.hook.parent.mkdir(parents=True)
+        self.deps = self.source / 'DEPS'
+        self.deps.write_text('deps = {}\n')
+        self.lock = self.site / '.aegis-cipd.lock'
+        self.lock.touch()
+        self.config = self.site / '.gclient'
+        self.url = 'file:///fixture/chromium'
+        self.desktop = {'name': 'src', 'url': self.url}
+        self.config.write_text(f'solutions = {[self.desktop]!r}\n')
+        self.calls = root / 'calls'
+        self.scripts = root / 'browser/scripts'
+        (self.scripts / 'ci').mkdir(parents=True)
+        scripts = Path(cipd.__file__).resolve().parents[1]
+        for name in ('common.sh', 'fetch-chromium.sh', 'build.sh', 'build-release.sh', 'ci/android_cipd.py'):
+            shutil.copyfile(scripts / name, self.scripts / name)
+        # Supply only fixture identities and mount records to the Linux guards.
+        with (self.scripts / 'ci/android_cipd.py').open('a') as stream:
+            stream.write("""
+sys.platform = 'linux'
+fixture_src = Path(os.environ['CHROMIUM_ROOT']).resolve() / 'src'
+physical_lstat = Path.lstat
+
+def fixture_lstat(path):
+    entry = physical_lstat(path)
+    if path == fixture_src and os.environ['TEST_SPLIT_SITE'] == '1':
+        fields = list(entry)
+        fields[stat.ST_UID] += 1
+        return os.stat_result(fields)
+    return entry
+
+Path.lstat = fixture_lstat
+
+def linux_mounts():
+    if os.environ.get('TEST_MOUNTED_SRC') == '1':
+        yield b'0:0', Path('/'), fixture_src
+""")
+        (self.scripts / 'fix-vpython-network.sh').write_text(':\n')
+        self.pin = 'a' * 40
+        (self.scripts.parent / 'CHROMIUM_COMMIT').write_text(self.pin + '\n')
+        (self.scripts.parent / 'CHROMIUM_VERSION').write_text('158.0.0.0\n')
+        args = self.scripts.parent / 'args'
+        args.mkdir()
+        for name in ('aegis.gn', 'aegis-release.gn'):
+            (args / name).touch()
+        self.marker = self.scripts.parent / '.chromium-root'
+
+        tools = root / 'bin'
+        tools.mkdir()
+        for name in ('gclient.py', 'detect_host_arch.py', 'vpython.toml'):
+            (tools / name).touch()
+        tool = tools / 'fixture-tool'
+        tool.write_text(f'#!{sys.executable}\n' + """import ast, fcntl, json, os, sys
+from pathlib import Path
+
+src = Path(os.environ['CHROMIUM_ROOT']) / 'src'
+pin = os.environ['TEST_PIN']
+arch = os.environ['TEST_ARCH']
+name = Path(sys.argv[0]).name
+args = sys.argv[1:]
+
+def record(operation):
+    with (src.parent / '.aegis-cipd.lock').open('rb') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            sys.exit('Expected the exclusive site lease')
+    with Path(os.environ['TEST_CALLS']).open('a') as trace:
+        print(operation, file=trace)
+
+if name == 'uname':
+    print('Linux' if args == ['-s'] else 'aarch64')
+elif name == 'cipd' and args == ['expand-package-name', 'infra/3pp/tools/gperf/${platform}']:
+    print('infra/3pp/tools/gperf/linux-' + {'x64': 'amd64', 'arm64': 'arm64'}[arch])
+elif name == 'vpython3':
+    operation = args[7]
+    record(operation)
+    if operation == 'getdep':
+        print(arch)
+    elif operation == 'getconfig':
+        config = Path(os.environ['GCLIENT_FILE'])
+        if os.environ.get('TEST_DEFAULT_CONFIG') == '1':
+            assert Path.cwd() != src.parent and not (src.parent / config).exists()
+        tree = ast.parse(config.read_bytes())
+        print(json.dumps({item.targets[0].id: ast.literal_eval(item.value) for item in tree.body}))
+    elif operation == 'sync':
+        assert Path.cwd() == src.parent and args[-2:] == ['--revision', 'src@' + pin]
+    else:
+        sys.exit(f'Unexpected gclient operation: {operation}')
+elif name == 'git':
+    if args[-1] == 'safe.directory':
+        sys.exit(1)
+    if args[-1] == '--show-toplevel':
+        print(src)
+    elif args[-1] in ('--absolute-git-dir', '--git-common-dir'):
+        print(src / '.git')
+    elif args[-3:] == ['rev-parse', '--verify', 'HEAD']:
+        print(pin)
+    elif args[-2:] == ['show', 'HEAD:DEPS']:
+        sys.stdout.buffer.write((src / 'DEPS').read_bytes())
+    elif args[-4:] == ['ls-tree', 'HEAD', '--', 'DEPS']:
+        print('100644 blob fixture DEPS')
+    elif args == ['diff', '--cached', '--quiet', '--', 'DEPS']:
+        pass
+    elif args[2:4] == ['remote', 'set-url'] or args[2:3] == ['update-index']:
+        record(args[2])
+    elif args[-4:] != ['config', '--local', '--null', '--list']:
+        sys.exit(f'Unexpected Git command: {args}')
+elif name in ('gn', 'autoninja'):
+    record(name)
+    if name == 'autoninja' and Path(args[1]).name == 'AegisRelease':
+        (Path(args[1]) / 'Aegis Browser.app').mkdir()
+elif name == 'node':
+    assert os.environ['GIT_OPTIONAL_LOCKS'] == '0'
+else:
+    sys.exit(f'Unexpected fixture tool: {name} {args}')
+""")
+        tool.chmod(0o755)
+        for name in ('uname', 'gclient', 'cipd', 'vpython3', 'git', 'gn', 'autoninja', 'node'):
+            (tools / name).symlink_to(tool.name)
+        self.env = {'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'HOME': os.environ['HOME'],
+                    'DEPOT_TOOLS_DIR': str(tools),
+                    'CHROMIUM_ROOT': str(self.site), 'CHROMIUM_SRC_URL': self.url, 'GIT_ALLOW_PROTOCOL': '',
+                    'GCLIENT_MAX_ATTEMPTS': '1', 'FETCH_MAX_ATTEMPTS': '1', 'TEST_PIN': self.pin,
+                    'TEST_ARCH': 'x64', 'TEST_SPLIT_SITE': '1', 'TEST_CALLS': str(self.calls),
+                    'http_proxy': 'http://127.0.0.1:1'}
+
+    def run_script(self, script, *args, **env):
+        self.calls.unlink(missing_ok=True)
+        return subprocess.run(['bash', str(self.scripts / script), *args], env={**self.env, **env},
+                              capture_output=True, timeout=20)
+
+    def install_hook(self):
+        self.hook.write_text('#!/bin/sh\nexit 0\n')
+        self.hook.chmod(0o755)
+
+    def test_split_owner_desktop_fetch_keeps_existing_lock(self):
+        inode = self.lock.stat().st_ino
+        for generated in (False, True):
+            with self.subTest(generated=generated):
+                if generated:
+                    self.config.unlink()
+                result = self.run_script('fetch-chromium.sh', '--sync-only', TEST_DEFAULT_CONFIG=str(int(generated)))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls.read_text().splitlines(),
+                                 ['getdep', 'getconfig', 'remote', 'update-index', 'update-index', 'sync'])
+                self.assertEqual(self.lock.stat().st_ino, inode)
+                self.assertTrue(self.config.is_file())
+                self.assertEqual(self.marker.read_text().strip(), str(self.site))
+
+    def test_split_owner_fetch_checks_registration_after_profile_selection(self):
+        android_var = {'checkout_android': True}
+        for contents in (
+                f"target_os = ['android']\nsolutions = {[self.desktop]!r}\n",
+                f"target_os = ['android']\nsolutions = {[dict(self.desktop, custom_vars={'checkout_android': False})]!r}\n",
+                f"solutions = {[self.desktop, {'name': 'sibling', 'custom_vars': android_var}]!r}\n"):
+            with self.subTest(config=contents):
+                self.config.write_text(contents)
+                result = self.run_script('fetch-chromium.sh', '--sync-only')
+                self.assertIn(b'restore the protected Android site registration', result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.calls.read_text().splitlines(), ['getdep', 'getconfig'])
+                self.assertEqual(self.config.read_text(), contents)
+                self.assertEqual(self.deps.read_text(), 'deps = {}\n')
+                self.assertFalse(self.marker.exists())
+
+    def test_fetch_respects_existing_android_evidence_before_probing(self):
+        (self.site / '.aegis-android-sync-architecture').write_text('x64\n')
+        result = self.run_script('fetch-chromium.sh', '--sync-only')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'restore the protected Android site registration', result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_arm64_fetch_checks_the_canonical_profile_when_using_alternate_config(self):
+        (self.site / '.gclient-desktop').write_bytes(self.config.read_bytes())
+        contents = self.config.read_text() + "target_os = ['android']\n"
+        self.config.write_text(contents)
+        result = self.run_script('fetch-chromium.sh', '--sync-only', TEST_ARCH='arm64',
+                                 GCLIENT_FILE='.gclient-desktop')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'Android sync requires Linux x64 gclient and CIPD', result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), ['getdep', 'getconfig', 'getconfig'])
+        self.assertEqual(self.config.read_text(), contents)
+        self.assertEqual(self.deps.read_text(), 'deps = {}\n')
+        self.assertFalse(self.marker.exists())
+
+    def test_desktop_builds_keep_the_lease_with_an_installed_hook(self):
+        import fcntl
+
+        self.install_hook()
+        for script in ('build.sh', 'build-release.sh'):
+            with self.subTest(script=script):
+                with self.lock.open('rb') as holder:
+                    fcntl.flock(holder, fcntl.LOCK_SH)
+                    result = self.run_script(script)
+                    self.assertIn(b'Another Chromium sync or CIPD verification holds', result.stderr)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(self.calls.exists())
+                result = self.run_script(script)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls.read_text().splitlines(), ['gn', 'autoninja'])
+
+    def test_installed_hook_keeps_source_writers_and_android_sites_strict(self):
+        self.install_hook()
+        fetch = self.run_script('fetch-chromium.sh', '--sync-only')
+        self.assertNotEqual(fetch.returncode, 0)
+        self.assertIn(b'Executable Git hooks are not allowed', fetch.stderr)
+        self.assertFalse(self.calls.exists())
+        (self.site / '.aegis-android-sync-architecture').write_text('x64\n')
+        for script in ('build.sh', 'build-release.sh'):
+            with self.subTest(script=script):
+                result = self.run_script(script, TEST_SPLIT_SITE='0')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b'Executable Git hooks are not allowed', result.stderr)
+                self.assertFalse(self.calls.exists())
+
+    def test_desktop_builds_check_reservations_and_mounts_with_an_installed_hook(self):
+        self.install_hook()
+        reservation = self.site / '.aegis-ci-lock'
+        for script in ('build.sh', 'build-release.sh'):
+            with self.subTest(script=script):
+                reservation.mkdir()
+                result = self.run_script(script)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b'candidate operation requires its existing checkout lock', result.stderr)
+                self.assertFalse(self.calls.exists())
+                reservation.rmdir()
+                result = self.run_script(script, TEST_MOUNTED_SRC='1')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b'mounted Android source', result.stderr)
+                self.assertFalse(self.calls.exists())
+
+
 @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() == 0,
                      'isolated Linux root fixture uses real administrator and developer UIDs')
 class DesktopSiteRealUidTests(unittest.TestCase):

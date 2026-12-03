@@ -1,5 +1,7 @@
 """Copy Android build inputs into storage owned exclusively by the build account."""
 from pathlib import Path
+from contextlib import ExitStack, contextmanager
+from functools import partial
 import errno
 import os
 import json
@@ -14,17 +16,19 @@ import runpy
 import sys
 
 if __package__:
-    from .android_cipd import private_job_directory, require_external_snapshot, source_git_command, source_query
+    from .android_cipd import private_job_directory, require_external_snapshot
     from .android_cipd import check_site_lock, site_lock_mode, trusted_build_directory
     from .android_cipd import read_package_pins, require_free_space, required_packages, verify_installation
     from .android_cipd import private_member, site_coordination, site_coordination_id, staging_space
     from .android_cipd import require_registered_mount_view, require_sync_solutions
+    from .android_cipd import scoped_git_trust, stream_digest
 else:
-    from android_cipd import private_job_directory, require_external_snapshot, source_git_command, source_query
+    from android_cipd import private_job_directory, require_external_snapshot
     from android_cipd import check_site_lock, site_lock_mode, trusted_build_directory
     from android_cipd import read_package_pins, require_free_space, required_packages, verify_installation
     from android_cipd import private_member, site_coordination, site_coordination_id, staging_space
     from android_cipd import require_registered_mount_view, require_sync_solutions
+    from android_cipd import scoped_git_trust, stream_digest
 
 
 def git_environment():
@@ -51,13 +55,38 @@ def trusted_program(path):
     return str(target)
 
 
-def copy_regular(source, destination, *, reserve=0):
+@contextmanager
+def open_directory(path, *, parent=None, expected=None):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        if expected is not None and not os.path.samestat(expected, os.fstat(fd)):
+            raise ValueError(f'Snapshot directory changed during copying: {path}')
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def open_directories(stack, root, parts):
+    for part in parts:
+        root = stack.enter_context(open_directory(part, parent=root))
+    return root
+
+
+def open_regular(path, *, parent=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+    stream = os.fdopen(fd, 'rb')
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        stream.close()
+        raise ValueError(f'Expected a regular snapshot input: {path}')
+    return stream
+
+
+def copy_regular(source, destination, *, reserve=0, parent=None, expected=None):
     """Read through a descriptor, without following an installed file link."""
-    descriptor = os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    with os.fdopen(descriptor, 'rb') as incoming:
+    with open_regular(source, parent=parent) as incoming:
         metadata = os.fstat(incoming.fileno())
-        if not stat.S_ISREG(metadata.st_mode):
-            raise ValueError(f'Expected a regular snapshot input: {source}')
+        if expected is not None and not os.path.samestat(expected, metadata):
+            raise ValueError(f'Snapshot file changed during copying: {source}')
         require_free_space(destination.parent, reserve, incoming=metadata.st_size)
         with destination.open('xb') as output:
             while block := incoming.read(8 * 1024 * 1024):
@@ -66,10 +95,63 @@ def copy_regular(source, destination, *, reserve=0):
             os.fchmod(output.fileno(), 0o700 if metadata.st_mode & 0o111 else 0o600)
 
 
-def import_git(source, destination, *, reserve=0, lineage=None):
-    # Query object identity with the read-only Git driver. Never import donor
-    # configuration, hooks, index flags, replace refs or executable filters.
-    query = source_query(source, 'git')
+@contextmanager
+def donor_git(root, directory, source, relative, entry):
+    """Anchor read-only Git commands to the selected repository's metadata."""
+    with ExitStack() as stack:
+        if stat.S_ISDIR(entry.st_mode):
+            git_dir = stack.enter_context(open_directory('.git', parent=directory, expected=entry))
+        elif stat.S_ISREG(entry.st_mode):
+            with open_regular('.git', parent=directory) as pointer:
+                data = pointer.read(4097)
+                if not os.path.samestat(entry, os.fstat(pointer.fileno())):
+                    raise ValueError(f'Git pointer changed during copying: {source / relative}')
+            value = os.fsdecode(data.removeprefix(b'gitdir: ').rstrip(b'\r\n'))
+            path = Path(value)
+            normalized = Path(os.path.normpath(source / relative / path))
+            if (not data.startswith(b'gitdir: ') or len(data) > 4096 or not value
+                    or any(char in value for char in ('\x00', '\r', '\n'))
+                    or not normalized.is_relative_to(source) or normalized == source
+                    or value != (str(normalized) if path.is_absolute()
+                                 else os.path.relpath(normalized, source / relative))):
+                raise ValueError(f'Git pointer must select physical same-source metadata: {source / relative}')
+            git_dir = open_directories(stack, root, normalized.relative_to(source).parts)
+        else:
+            raise ValueError(f'Expected physical Git metadata: {source / relative}')
+        try:
+            os.stat('commondir', dir_fd=git_dir, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError(f'Git metadata must be self-contained: {source / relative}')
+        command = ['git', '--no-replace-objects', '-c', f'core.hooksPath={os.devnull}',
+                   '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false',
+                   '--git-dir=.', '--work-tree=.']
+        env = dict(git_environment(), GIT_COMMON_DIR='.', GIT_OPTIONAL_LOCKS='0', GIT_GRAFT_FILE=os.devnull)
+        # Explicit --git-dir bypasses Git's worktree ownership check. Preserve
+        # the site's exact safe.directory grant before using the held metadata.
+        if any(os.fstat(fd).st_uid != os.geteuid() for fd in (directory, git_dir)):
+            operator_env = {key: value for key, value in env.items() if not key.startswith('GIT_')}
+            trust = scoped_git_trust(source / relative, 'git', operator_env)
+            if len(trust) == 2:
+                raise ValueError(f'Git requires an exact safe.directory grant: {source / relative}')
+        options = {'env': env, 'pass_fds': (git_dir,)}
+        if sys.platform.startswith('linux'):
+            options['cwd'] = f'/proc/self/fd/{git_dir}'
+        else:
+            # The local POSIX fixtures can also run without procfs.
+            options['preexec_fn'] = partial(os.fchdir, git_dir)
+
+        def query(*arguments, raw=False):
+            result = subprocess.check_output([*command, *arguments], **options)
+            return result if raw else result.decode().strip()
+
+        yield query, command, options
+
+
+def import_git(source, destination, git, *, reserve=0, lineage=None):
+    # Import selected objects and rebuild the index in private storage.
+    query, command, options = git
     index_rows = query('-c', 'core.quotePath=true', 'ls-files', '-v').splitlines()
     if any(not row.startswith('H ') for row in index_rows):
         raise ValueError(f'Android source index hides tracked files: {source}')
@@ -96,10 +178,9 @@ def import_git(source, destination, *, reserve=0, lineage=None):
     (destination / '.git/shallow').write_text(commits[-1] + '\n', encoding='ascii')
     packs = destination / '.git/objects/pack'
     pack = packs / 'incoming.pack'
-    command, env = source_git_command(source, 'git')
     with (pack.open('xb') as stream,
           subprocess.Popen([*command, 'pack-objects', '--stdout', '--no-reuse-delta'],
-                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as process):
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, **options) as process):
         try:
             process.stdin.write(object_ids)
             process.stdin.close()
@@ -125,39 +206,69 @@ def import_git(source, destination, *, reserve=0, lineage=None):
     return head
 
 
-def copy_source(source, destination, *, reserve=0, lineages=None):
+def copy_source(source, destination, *, reserve=0, lineages=None, exclude=(), source_fd=None):
+    if source_fd is None:
+        with open_directory(source) as root:
+            return copy_source(source, destination, reserve=reserve, lineages=lineages,
+                               exclude=exclude, source_fd=root)
+    staging_space(destination.parent, reserve, entries=1)
     destination.mkdir(mode=0o700)
-    repositories = []
-    pending = [(source, destination)]
-    while pending:
-        current, target = pending.pop()
-        if (current / '.git').exists():
-            repositories.append((current, target))
-        for member in current.iterdir():
-            if member.name == '.git' or (current == source and member.name == 'out'):
+    links = {}
+
+    def walk(directory, relative, target):
+        for name in os.listdir(directory):
+            member = relative / name
+            if member in exclude or member == Path('out'):
                 continue
-            output = target / member.name
-            metadata = member.lstat()
-            if stat.S_ISDIR(metadata.st_mode):
-                output.mkdir(mode=0o700)
-                pending.append((member, output))
+            output = target / name
+            metadata = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if name == '.git':
+                with donor_git(source_fd, directory, source, relative, metadata) as git:
+                    import_git(source / relative, target, git, reserve=reserve,
+                               lineage=(lineages or {}).get(source / relative))
+            elif stat.S_ISDIR(metadata.st_mode):
+                with open_directory(name, parent=directory, expected=metadata) as child:
+                    staging_space(target, reserve, entries=1)
+                    output.mkdir(mode=0o700)
+                    walk(child, member, output)
             elif stat.S_ISREG(metadata.st_mode):
-                copy_regular(member, output, reserve=reserve)
+                copy_regular(name, output, reserve=reserve, parent=directory, expected=metadata)
             elif stat.S_ISLNK(metadata.st_mode):
-                value = os.readlink(member)
-                resolved = (member.parent / value).resolve(strict=False)
-                if Path(value).is_absolute() or not resolved.is_relative_to(source):
-                    raise ValueError(f'Snapshot input link escapes the source: {member}')
-                output.symlink_to(value)
+                links[member] = os.readlink(name, dir_fd=directory)
             else:
-                raise ValueError(f'Unsupported snapshot input: {member}')
-    for donor, private in repositories:
-        import_git(donor, private, reserve=reserve, lineage=(lineages or {}).get(donor))
+                raise ValueError(f'Unsupported snapshot input: {source / member}')
+
+    walk(source_fd, Path(), destination)
+    # Resolve link chains against the captured link text, without walking
+    # donor paths or opening link targets. Internal dangling links are valid.
+    for member, value in links.items():
+        resolved = Path()
+        pending = list(reversed((*member.parent.parts, member.name)))
+        followed = 0
+        while pending:
+            part = pending.pop()
+            if part == '..':
+                if not resolved.parts:
+                    raise ValueError(f'Snapshot input link escapes the source: {source / member}')
+                resolved = resolved.parent
+            elif resolved / part in links:
+                target = Path(links[resolved / part])
+                if target.is_absolute():
+                    raise ValueError(f'Snapshot input link escapes the source: {source / member}')
+                followed += 1
+                if followed > 40:
+                    raise ValueError(f'Too many snapshot input links: {source / member}')
+                pending.extend(reversed(target.parts))
+            else:
+                resolved /= part
+        output = destination / member
+        staging_space(output.parent, reserve, entries=1)
+        output.symlink_to(value)
 
 
-def private_git_lineages(source, admission):
+def private_git_lineages(source, admission, query):
     base = admission['chromiumBase']
-    v8_base = source_query(source, 'git')('rev-parse', '--verify', base + ':v8')
+    v8_base = query('rev-parse', '--verify', base + ':v8')
     if admission['donorHead'] == base and admission['donorV8Head'] == v8_base:
         return {}
     browser = Path(__file__).resolve().parents[2]
@@ -168,7 +279,7 @@ def private_git_lineages(source, admission):
     return {source: (base, patches), source / 'v8': (v8_base, patches / 'v8')}
 
 
-def create_snapshot(site, parent, *, minimum_free_gib=80, admission=None, descriptor=8):
+def create_snapshot(site, parent, *, profile='apk', minimum_free_gib=80, admission=None, descriptor=8):
     """Return a retained private copy. Callers must verify it before compiling."""
     site = Path(site).resolve(strict=True)
     driver = preflight_private_build()
@@ -180,36 +291,41 @@ def create_snapshot(site, parent, *, minimum_free_gib=80, admission=None, descri
         raise ValueError('Private Android free-space reserve must be a nonnegative GiB count')
     reserve = minimum_free_gib * 1024**3
     require_free_space(parent, reserve)
+    required = required_packages(read_package_pins(admission['chromiumBase']), profile)
+    exclude = {Path(name).relative_to('src') for name in required}
     source = site / 'src'
-    if source.is_symlink() or not source.is_dir():
-        raise ValueError('Private builds require the physical registered source directory')
     require_external_snapshot(parent, site, source)
-    if os.name != 'posix' or os.geteuid() == 0 or source.stat().st_uid == os.geteuid():
-        raise ValueError('Private builds require distinct maintenance and unprivileged build accounts')
-    source_identity = source.stat()
-    donor_head = source_query(source, 'git')('rev-parse', '--verify', 'HEAD^{commit}')
-    lineages = private_git_lineages(source, admission)
-    job = Path(tempfile.mkdtemp(prefix='android-build-', dir=parent))
-    # Keep failed copies for diagnosis. A job becomes usable only after the
-    # caller verifies its complete source and tool receipts.
-    copy_source(source, job / 'src', reserve=reserve, lineages=lineages)
-    copy_regular(site / '.gclient', job / '.gclient', reserve=reserve)
-    if not os.path.samestat(source_identity, source.stat()):
+    with open_directory(site) as site_fd, open_directory('src', parent=site_fd) as root:
+        source_identity = os.fstat(root)
+        if os.geteuid() == 0 or source_identity.st_uid == os.geteuid():
+            raise ValueError('Private builds require distinct maintenance and unprivileged build accounts')
+        if (source_identity.st_dev, source_identity.st_ino) != (admission['sourceDevice'], admission['sourceInode']):
+            raise ValueError('Registered source changed before private copying')
+        entry = os.stat('.git', dir_fd=root, follow_symlinks=False)
+        with donor_git(root, root, source, Path(), entry) as (query, _, _):
+            donor_head = query('rev-parse', '--verify', 'HEAD^{commit}')
+            lineages = private_git_lineages(source, admission, query)
+        if donor_head != admission['donorHead']:
+            raise ValueError('The registered donor HEAD changed before copying')
+        staging_space(parent, reserve, entries=1)
+        job = Path(tempfile.mkdtemp(prefix='android-build-', dir=parent))
+        # Keep unsuccessful private jobs for diagnosis until explicit cleanup.
+        copy_source(source, job / 'src', reserve=reserve, lineages=lineages, exclude=exclude, source_fd=root)
+        copy_regular('.gclient', job / '.gclient', reserve=reserve, parent=site_fd)
+    if not os.path.samestat(source_identity, source.lstat()):
         raise ValueError('Registered source changed during private copying')
     state = {'site': str(site), 'sourceDevice': source_identity.st_dev,
              'sourceInode': source_identity.st_ino, 'donorHead': donor_head,
-             'minimumFreeGiB': minimum_free_gib}
+             'minimumFreeGiB': minimum_free_gib, 'buildProfile': profile}
     validate_sync_admission(site, admission, current_product_commit(driver))
     check_site_lock(site, descriptor)
-    if donor_head != admission['donorHead']:
-        raise ValueError('The registered donor HEAD changed before copying')
     if (snapshot_git(job / 'src', 'rev-parse', 'HEAD').decode().strip() != admission['donorHead']
-            or snapshot_git(job / 'src/v8', 'rev-parse', 'HEAD').decode().strip() != admission['donorV8Head']
-            or hashlib.sha256((job / '.gclient').read_bytes()).hexdigest() != admission['gclientSha256']):
-        raise ValueError('Private copying did not preserve the admitted donor and configuration')
+            or snapshot_git(job / 'src/v8', 'rev-parse', 'HEAD').decode().strip() != admission['donorV8Head']):
+        raise ValueError('Private copying did not preserve the admitted donor')
     state['syncAdmission'] = admission
     private = (job / 'src').stat()
     state.update(privateSourceDevice=private.st_dev, privateSourceInode=private.st_ino)
+    validate_snapshot_origin(job, site, state, admission)
     descriptor = os.open(job / 'origin.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
         os.fchmod(stream.fileno(), 0o600)
@@ -441,6 +557,12 @@ def retained_snapshot(site, output, parent, *, retiring_legacy=False):
     private_out = job / 'src/out' / relative
     if private_out.resolve() != private_out:
         raise ValueError('Snapshot record has an invalid private output')
+    if not retiring_legacy and record['verified'].get('receiptKind') == 'build-inputs':
+        origin = read_private_context(job)
+        validate_input_seal(job, origin, record['verified'])
+        # The AAB handoff also resolves this record. Check the generated GN
+        # input without replaying source or rereading all compiler payloads.
+        validate_snapshot_origin(job, Path(origin['site']), origin, origin['syncAdmission'])
     return {**record, 'job': str(job), 'privateOutput': str(private_out)}
 
 
@@ -543,10 +665,10 @@ def check_snapshot_lease(job, source, descriptor, *, require_inputs=False, profi
         require_exclusive_build_lease(site, descriptor)
     else:
         check_site_lock(site, descriptor)
-    details = (site / 'src').stat()
+    details = (site / 'src').lstat()
     if (details.st_dev, details.st_ino) != (origin['sourceDevice'], origin['sourceInode']):
         raise ValueError('Registered source was replaced during private compilation')
-    private = Path(source).stat()
+    private = Path(source).lstat()
     if (private.st_dev, private.st_ino) != (origin['privateSourceDevice'], origin['privateSourceInode']):
         raise ValueError('Private source was replaced after admission')
     admission = origin.get('syncAdmission')
@@ -579,12 +701,26 @@ def validate_snapshot_origin(job, site, origin, admission):
     if (config.is_symlink() or not config.is_file()
             or hashlib.sha256(config.read_bytes()).hexdigest() != admission['gclientSha256']):
         raise ValueError('Private snapshot configuration differs from the admitted sync')
+    # This ignored, generated file is imported by GN independently of .gclient.
+    # The expected digest comes from the provider's admitted sync configuration.
+    try:
+        with ExitStack() as stack:
+            source = stack.enter_context(open_directory(job / 'src', expected=private))
+            directory = open_directories(stack, source, ('build', 'config'))
+            with open_regular('gclient_args.gni', parent=directory) as stream:
+                entry = os.fstat(stream.fileno())
+                if (entry.st_nlink != 1 or entry.st_mode & 0o022
+                        or stream_digest(stream).hex() != admission['gclientArgsSha256']):
+                    raise ValueError('Private build/config/gclient_args.gni differs from the admitted sync')
+    except OSError as error:
+        raise ValueError('Expected physical private build/config/gclient_args.gni from the admitted sync') from error
 
 
 def validate_input_seal(job, origin, inputs, *, profile=None):
     if not isinstance(inputs, dict) or origin.get('buildInputsSha256') != receipt_digest(inputs):
         raise ValueError('Private input verification seal is inconsistent')
     if (inputs.get('receiptKind') != 'build-inputs' or inputs.get('profile') not in ('apk', 'internal', 'aab')
+            or inputs['profile'] != origin.get('buildProfile')
             or (profile is not None and inputs['profile'] != profile)):
         raise ValueError('Private input verification belongs to another profile or receipt kind')
     for field in ('gitDependenciesSha256', 'verifiedCipdSha256', 'verifiedGcsSha256', 'privateCipdPayloadSha256'):
@@ -669,14 +805,17 @@ def source_identity(job):
 
 
 ADMISSION_BINDINGS = ('productCommit', 'siteId', 'chromiumBase', 'donorHead', 'donorV8Head',
-                      'sourceDevice', 'sourceInode', 'syncReceiptSha256', 'gclientSha256', 'syncConfigSha256')
+                      'sourceDevice', 'sourceInode', 'syncReceiptSha256', 'gclientSha256', 'syncConfigSha256',
+                      'gclientArgsSha256')
 
 
 def validate_receipt_binding(receipt, admission, verified, job):
     if (not isinstance(receipt, dict) or type(receipt.get('schemaVersion')) is not int
             or receipt['schemaVersion'] != 1):
         raise ValueError('Invalid private Android input receipt')
-    private = (job / 'src').stat()
+    private = (job / 'src').lstat()
+    if not stat.S_ISDIR(private.st_mode):
+        raise ValueError('Private Android input receipt requires a physical source directory')
     expected = {**{name: admission[name] for name in ADMISSION_BINDINGS},
                 **{name: verified[name] for name in ('sourceHead', 'chromiumTree', 'v8Tree')},
                 'privateSourceDevice': private.st_dev, 'privateSourceInode': private.st_ino}
@@ -692,7 +831,7 @@ def validate_sync_admission(site, admission, product_commit, *, retained=False):
     for name in ('productCommit', 'chromiumBase', 'donorHead', 'donorV8Head'):
         if not is_digest(admission.get(name), 40):
             raise ValueError(f'Missing admitted {name}')
-    for name in ('syncReceiptSha256', 'gclientSha256', 'syncConfigSha256'):
+    for name in ('syncReceiptSha256', 'gclientSha256', 'syncConfigSha256', 'gclientArgsSha256'):
         if not is_digest(admission.get(name)):
             raise ValueError(f'Missing admitted {name}')
     if (not is_digest(product_commit, 40) or admission['productCommit'] != product_commit
@@ -710,14 +849,21 @@ def validate_sync_admission(site, admission, product_commit, *, retained=False):
         raise ValueError('Android sync admission requires the physical registered source')
     if (source.st_dev, source.st_ino) != (admission.get('sourceDevice'), admission.get('sourceInode')):
         raise ValueError('Android sync admission names another registered checkout')
-    for name, field in (('.gclient', 'gclientSha256'),
-                        ('.aegis-android-sync-architecture', 'syncReceiptSha256')):
-        path = site / name
-        if path.is_symlink() or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != admission[field]:
-            raise ValueError(f'Admitted Android sync input changed: {path}')
-    for repository, field in ((site / 'src', 'donorHead'), (site / 'src/v8', 'donorV8Head')):
-        if source_query(repository, 'git')('rev-parse', '--verify', 'HEAD^{commit}') != admission[field]:
-            raise ValueError(f'Admitted Android donor changed: {field}')
+    with open_directory(site) as site_fd, open_directory('src', parent=site_fd, expected=source) as root:
+        for name, field in (('.gclient', 'gclientSha256'),
+                            ('.aegis-android-sync-architecture', 'syncReceiptSha256')):
+            try:
+                with open_regular(name, parent=site_fd) as stream:
+                    if stream_digest(stream).hex() != admission[field]:
+                        raise ValueError(f'Admitted Android sync input changed: {site / name}')
+            except OSError as error:
+                raise ValueError(f'Expected a physical admitted Android sync input: {site / name}') from error
+        with open_directory('v8', parent=root) as v8:
+            for directory, relative, field in ((root, Path(), 'donorHead'), (v8, Path('v8'), 'donorV8Head')):
+                entry = os.stat('.git', dir_fd=directory, follow_symlinks=False)
+                with donor_git(root, directory, site / 'src', relative, entry) as (query, _, _):
+                    if query('rev-parse', '--verify', 'HEAD^{commit}') != admission[field]:
+                        raise ValueError(f'Admitted Android donor changed: {field}')
 
 
 def admit_registered_sync(site, descriptor, driver):
@@ -884,6 +1030,8 @@ def verify_private_inputs(job, site, verified, profile):
     validate_sync_admission(site, admission, product_commit)
     if verified['chromiumBase'] != admission['chromiumBase']:
         raise ValueError('Private source verification names another admitted Chromium base')
+    if origin.get('buildProfile') != profile:
+        raise ValueError('Private snapshot was copied for another Android build profile')
     validate_snapshot_origin(job, site, origin, admission)
     dependency_receipt = driver['verify_android_private_deps'](
         job, admission=admission, browser=browser, product_commit=product_commit)
@@ -893,6 +1041,11 @@ def verify_private_inputs(job, site, verified, profile):
         raise ValueError('Private Android builds require a complete dependency digest')
     pins = read_package_pins(verified['chromiumBase'])
     required = required_packages(pins, profile)
+    roots = {Path(name) for name in required}
+    for relative in roots:
+        target = job / relative
+        if target.parent.resolve() != target.parent or os.path.lexists(target):
+            raise ValueError(f'Expected an empty private CIPD destination: {target}')
     reference = os.environ.get('AEGIS_ANDROID_CIPD_ARCHIVES')
     client = private_cipd_client()
     donor_head = origin.get('donorHead')
@@ -910,16 +1063,16 @@ def verify_private_inputs(job, site, verified, profile):
                                         Path(reference) if reference else None, shutil.which('git'), client,
                                         tools, reserve=reserve)
         validate_cipd_receipt(inventory, required, admission, profile)
-        for name in required:
-            target = private_member(job, Path(name), reserve=reserve)
-            if target.resolve() != target:
-                raise ValueError(f'Private tool destination must be a physical directory: {target}')
-            if target.is_dir():
-                shutil.rmtree(target)
-            elif os.path.lexists(target):
-                target.unlink()
+        for relative in roots:
+            staged = tools / relative
+            if staged.resolve(strict=True) != staged or not staged.is_dir():
+                raise ValueError(f'Expected a physical authenticated CIPD directory: {relative}')
+        for relative in sorted(roots):
+            if any(parent in roots for parent in relative.parents):
+                continue
+            target = private_member(job, relative, reserve=reserve)
             staging_space(target.parent, reserve, entries=1)
-            (tools / name).rename(target)
+            (tools / relative).rename(target)
     require_free_space(job, reserve)
     gcs_reference = os.environ.get('AEGIS_ANDROID_GCS_ARCHIVES')
     gcs = driver['verify_android_private_gcs'](job, admission=admission, browser=browser,
@@ -1038,7 +1191,8 @@ def run_build(site, output, parent, command):
     admission = admit_registered_sync(site, 8, driver)
     if profile == 'aab' and admission['productCommit'] != product_sha:
         raise ValueError('Delivery lifecycle marker differs from the admitted product commit')
-    job = create_snapshot(site, parent, minimum_free_gib=int(os.environ.get('AEGIS_ANDROID_MIN_FREE_GB', '80')),
+    job = create_snapshot(site, parent, profile=profile,
+                          minimum_free_gib=int(os.environ.get('AEGIS_ANDROID_MIN_FREE_GB', '80')),
                           admission=admission)
     private_out = job / 'src/out' / relative
     sys.path.insert(0, str(browser / 'scripts'))

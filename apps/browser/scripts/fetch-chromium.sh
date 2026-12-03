@@ -36,7 +36,7 @@ mkdir -p "$CHROMIUM_ROOT"
 cd -P -- "$CHROMIUM_ROOT"
 CHROMIUM_ROOT="$PWD"
 if [[ "$host_os" == Linux ]]; then
-  CHROMIUM_ROOT=. lock_chromium_checkout_for_change
+  CHROMIUM_ROOT=. lock_chromium_checkout_for_change generic
 fi
 
 src_open=0
@@ -64,12 +64,12 @@ track_default=0
 vpython_ready=0
 site_state() {
   python3 -ISB - "$CHROMIUM_ROOT" "$host_os" "$src_open" "$config_name" "$track_default" \
-    "$ROOT_DIR/scripts/ci/android_cipd.py" "$solution_names" <<'PYTHON'
+    "$ROOT_DIR/scripts/ci/android_cipd.py" "$solution_names" "$site_scope" <<'PYTHON'
 import hashlib, json, os, stat, sys
 from pathlib import Path
 from runpy import run_path
 
-root, host, src_open, selected, track_default, guard, solutions = sys.argv[1:]
+root, host, src_open, selected, track_default, guard, solutions, scope = sys.argv[1:]
 try:
     if not os.path.samefile(".", root) or (host == "Linux" and
             not os.path.samestat(os.fstat(8), os.lstat(".aegis-cipd.lock"))):
@@ -80,9 +80,13 @@ try:
     elif os.path.lexists("src"):
         sys.exit("Chromium src directory appeared during sync")
     checks = run_path(guard)
-    checks["require_sync_solutions"](Path(root), json.loads(solutions))
-    if host == "Linux" and sys.platform.startswith("linux"):
-        checks["require_writable_site"](Path(root))
+    site = Path(root)
+    checks["require_sync_solutions"](site, json.loads(solutions))
+    if host == "Linux":
+        android = scope == "android"
+        checks["check_site_lock"](site, 8, android=android)
+        checks["require_writable_site"](site)
+        checks["require_unreserved_checkout"](site, android=android)
 except FileNotFoundError:
     sys.exit("Chromium site, lock or src disappeared during sync")
 for name in ([selected, ".gclient"] if track_default == "1" else [selected]):
@@ -115,20 +119,37 @@ require_current_site() {
   fi
 }
 
-write_gclient_config() (
-  set -o noclobber
-  cat > .gclient <<EOF
+default_gclient_config() {
+  local url
+  url="$(python3 -ISB -c 'import sys; print(repr(sys.argv[1]))' "$CHROMIUM_SRC_URL")" || return 1
+  cat <<EOF
 solutions = [
   {
     "name": "src",
-    "url": "${CHROMIUM_SRC_URL}",
+    "url": $url,
     "managed": False,
     "custom_deps": {},
     "custom_vars": {},
   },
 ]
 EOF
-)
+}
+
+publish_default_gclient_config() {
+  python3 -ISB -c '
+from hashlib import sha256
+import os, sys
+
+data = os.fsencode(sys.argv[1] + "\n")
+with open(".gclient", "xb") as stream:
+    entry = os.fstat(stream.fileno())
+    stream.write(data)
+current = os.lstat(".gclient")
+if not os.path.samestat(entry, current):
+    sys.exit("Generated gclient configuration changed during sync")
+print(current.st_dev, current.st_ino, current.st_ctime_ns, sha256(data).hexdigest())
+' "$default_config"
+}
 
 git_retry() {
   local attempt=1
@@ -346,19 +367,27 @@ probe_gclient_architecture() (
   GCLIENT_FILE=.gclient run_site_gclient getdep --var=aegis_sync_host
 )
 
-probe_site_config() {
+probe_site_config() (
+  if [[ -n "$default_config" ]]; then
+    # Classify the generated default without writing inside the checkout.
+    local probe
+    probe="$(mktemp -d "${TMPDIR:-/tmp}/aegis-gclient-config.XXXXXX")" || return
+    trap 'rm -f -- "$probe/.gclient"; rmdir -- "$probe"' EXIT
+    cd "$probe" || return
+    printf '%s\n' "$default_config" > .gclient || return
+  fi
   GCLIENT_FILE="$1" run_site_gclient getconfig
-}
+)
 
 read_sync_profile() {
   # Pin selection and sync read this file separately. Both evaluations must
   # depend only on the bytes that site_state checks under the lease.
-  python3 -ISB - "$1" <<'PYTHON' || return 1
+  python3 -ISB - "$1" "$default_config" <<'PYTHON' || return 1
 import ast
 import sys
 from pathlib import Path
 
-tree = ast.parse(Path(sys.argv[1]).read_bytes())
+tree = ast.parse(sys.argv[2] or Path(sys.argv[1]).read_bytes())
 data = (ast.Constant, ast.Tuple, ast.List, ast.Dict, ast.Load, ast.BinOp, ast.Add, ast.Mod)
 for stmt in tree.body:
     if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
@@ -489,6 +518,7 @@ run_fetch() {
   # gclient searches parent directories when its selected file is absent.
   # Bootstrap only the default configuration, inside the locked site.
   local config_name="${GCLIENT_FILE-.gclient}"
+  local default_config="" site_scope=generic
   case "$config_name" in
     ''|.|..|*/*) echo "GCLIENT_FILE must name a configuration file in $CHROMIUM_ROOT" >&2; return 1 ;;
   esac
@@ -553,14 +583,13 @@ run_fetch() {
     config_state="$combined_state"
   fi
   if [[ "$config_state" == absent ]]; then
-    write_gclient_config
-    config_state="$(site_state)"
+    default_config="$(default_gclient_config)"
   fi
   read_sync_profile "$config_name" "$CHROMIUM_SRC_URL"
   profile="$sync_profile"
-  require_current_site
   if [[ "$host_os" == Linux ]]; then
     if [[ "$tool_arch" == arm64 ]]; then
+      require_current_site
       local site_profile="$profile"
       if [[ "$config_name" != .gclient && -f .gclient ]]; then
         read_sync_profile .gclient
@@ -571,10 +600,15 @@ run_fetch() {
         return 1
       fi
     fi
+    if [[ "$profile" != desktop ]]; then
+      # Revalidate the original lease with Android policy before any writes.
+      site_scope=android
+    fi
   elif [[ "$profile" != desktop ]]; then
     echo "Android sync requires Linux." >&2
     return 1
   fi
+  require_current_site
 
   if [[ "$profile" == android ]]; then
     local pin
@@ -604,6 +638,11 @@ checks['require_previous_sync_paths'](site, sys.argv[3])
 for name in json.loads(sys.argv[2]):
     checks['require_sync_repository'](site, site / name)
 PYTHON
+  if [[ -n "$default_config" ]]; then
+    require_current_site
+    config_state="$(publish_default_gclient_config)"
+    require_current_site
+  fi
   if [[ ! -d src/.git ]]; then
     echo "Bootstrapping chromium src (shallow tag ${VERSION})..."
     bootstrap_src_shallow
