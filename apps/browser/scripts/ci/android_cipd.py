@@ -147,6 +147,8 @@ def require_writable_site(site, *, checkout='src'):
         # Patch writers can write throughout src. Inspect all nested file and
         # directory mounts, and check that the output parent is a physical path.
         require_sync_solutions(site, [checkout, checkout + '/out'], mounts=mounts)
+        for repository in (source, v8):
+            require_sync_repository(site, repository)
 
 
 def require_owned_mount(directory, mounts, message):
@@ -319,11 +321,11 @@ def posix_acl(path, name):
         raise
 
 
-def require_matching_access(active, prepared, left, right):
+def require_matching_access(active, prepared, left, right, *, mode_mask=0o7777):
     if os.name != 'posix' or os.path.samestat(left, right):
         return
     def access(entry):
-        return entry.st_uid, entry.st_gid, stat.S_IMODE(entry.st_mode)
+        return entry.st_uid, entry.st_gid, entry.st_mode & mode_mask
     if access(left) != access(right):
         raise ValueError(f'Prepared dependency permissions differ: {prepared}')
     if sys.platform.startswith('linux') and not stat.S_ISLNK(left.st_mode):
@@ -366,11 +368,52 @@ def require_matching_payload(active, prepared, *, permissions=False):
             raise ValueError(f'Unsupported registered dependency entry: {current}')
 
 
+def require_git_read_access(current, incoming, queries):
+    if os.name != 'posix':
+        return
+    left, right = (Path(query('rev-parse', '--absolute-git-dir')) for query in queries)
+    if (incoming / '.git').is_file():
+        previous = current / '.git' if (current / '.git').is_file() else left / 'HEAD'
+        require_matching_access(previous, incoming / '.git', previous.stat(),
+                                (incoming / '.git').stat(), mode_mask=0o444)
+    # Repacking changes object names and write bits. New objects must be
+    # readable by the same accounts as HEAD; new directories must be traversable.
+    pending = [right]
+    while pending:
+        path = pending.pop()
+        metadata = path.stat()
+        directory = stat.S_ISDIR(metadata.st_mode)
+        previous = left / path.relative_to(right)
+        if not previous.exists() or previous.is_dir() != directory:
+            previous = left if directory else left / 'HEAD'
+        require_matching_access(previous, path, previous.stat(), metadata,
+                                mode_mask=0o555 if directory else 0o444)
+        if directory and not path.is_symlink():
+            pending.extend(child for child in path.iterdir()
+                           if path != right or child.name not in ('hooks', 'modules', 'logs'))
+
+
+def require_rotation_counter(site):
+    counter = Path('out/AegisAndroid/.aegis-ci/build-number.json')
+    def consumed(checkout):
+        require_sync_solutions(site, [], files=[(checkout, counter.as_posix())])
+        path = site / checkout / counter
+        if not path.exists():
+            return 0
+        number = json.loads(path.read_bytes())['number']
+        if type(number) is not int or number < 0:
+            raise ValueError(f'Invalid Android build number: {path}')
+        return number
+    if consumed('src.next') < consumed('src'):
+        raise ValueError('Prepared checkout would lower the consumed Android build number')
+
+
 def require_rotation_registrations(site):
     # Registration belongs to the site, while the exchange moves only the two
     # checkouts. Verify the incoming copy against every retained entries file
     # and include packages independently installed at this site's CIPD root.
     exchanged_names = {'src': 'src.next', 'src.next': 'src'}
+    require_rotation_counter(site)
 
     def counterpart(relative):
         return PurePosixPath(exchanged_names[relative.parts[0]], *relative.parts[1:])
@@ -465,6 +508,7 @@ def require_rotation_registrations(site):
             require_relocatable_git(directory, query, moving)
             queries.append(query)
         require_sync_repository(site, incoming)
+        require_git_read_access(current, incoming, queries)
         if relative not in git_dirs:
             require_rotation_base(current, queries, v8=False)
             revision = queries[1]('rev-parse', '--verify', 'HEAD^{commit}')
@@ -500,8 +544,17 @@ def require_rotation_registrations(site):
 def require_rotation_base(source, queries, *, v8):
     pin = Path(__file__).resolve().parents[2] / 'ci-pins/android.json'
     active, prepared = queries
-    if pin.is_file():
-        base = json.loads(pin.read_bytes())['commit']
+    # Use the same committed pin as fetch-chromium, including when the
+    # worktree copy has been edited or removed. Exported scripts may ship
+    # the pin without a product Git repository.
+    product = next((root for root in (pin.parents[1], pin.parents[3])
+                    if (root / '.git').exists()), None)
+    if product is not None or pin.is_file():
+        contents = (source_query(product, 'git')('show', 'HEAD:' + pin.relative_to(product).as_posix())
+                    if product is not None else pin.read_bytes())
+        base = json.loads(contents)['commit']
+        if not re.fullmatch('[0-9a-f]{40}', base):
+            raise ValueError('Invalid Android Chromium pin for rotation')
         chromium = source_query(source, 'git') if v8 else active
         if chromium('rev-parse', '--disambiguate=' + base):
             if v8:

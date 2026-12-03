@@ -544,6 +544,40 @@ class AndroidCipdTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'worktree root'):
                 Dependency()._deps_to_objects({'src': {}}, False)
 
+    def test_rotation_preserves_consumed_android_build_number(self):
+        counter = Path('out/AegisAndroid/.aegis-ci/build-number.json')
+        for name in ('src', 'src.next'):
+            (self.site / name / counter).parent.mkdir(parents=True)
+        (self.source / counter).write_text('{"number": 9}')
+        incoming = self.site / 'src.next' / counter
+        for value in (None, 8, 9, 10):
+            if value is not None:
+                incoming.write_text(json.dumps({'number': value}))
+            if value is None or value < 9:
+                with self.assertRaisesRegex(ValueError, 'lower the consumed'):
+                    cipd.require_rotation_counter(self.site)
+            else:
+                cipd.require_rotation_counter(self.site)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX permissions')
+    def test_rotation_checks_git_reader_access(self):
+        prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
+        for name in ('.git', '.git/HEAD', '.git/objects'):
+            target = prepared / name
+            original = stat.S_IMODE(target.stat().st_mode)
+            target.chmod(original ^ stat.S_IRGRP)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'permissions differ'):
+                cipd.require_rotation_registrations(self.site)
+            target.chmod(original)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux writer lease')
+    def test_writer_rejects_external_git_metadata(self):
+        external = self.job / 'external'
+        shutil.move(self.source / '.git', external)
+        (self.source / '.git').write_text(f'gitdir: {external}\n')
+        with self.assertRaisesRegex(ValueError, 'Git metadata'):
+            cipd.require_writable_site(self.site)
+
     def test_rotation_checks_incomplete_registrations(self):
         prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
         disabled = 'src/buildtools/win-format'
@@ -2047,8 +2081,9 @@ PYTHON"""),
                     self.assertTrue(os.path.samestat(before[0], self.source.stat()))
                     self.assertTrue(os.path.samestat(before[1], successor.stat()))
                     (successor / 'v8').unlink()
-                    subprocess.run(['bash', str(scripts / 'rotate-android-checkout.sh')], check=True,
-                                   env=env, capture_output=True, timeout=15)
+                    rotated = subprocess.run(['bash', str(scripts / 'rotate-android-checkout.sh')],
+                                             env=env, capture_output=True, timeout=15)
+                    self.assertEqual(rotated.returncode, 0, rotated.stderr)
                     self.assertTrue(os.path.samestat(before[0], successor.stat()))
                     self.assertTrue(os.path.samestat(before[1], self.source.stat()))
                     self.assertEqual((self.source / 'fixture-marker').read_text(), 'prepared checkout')
