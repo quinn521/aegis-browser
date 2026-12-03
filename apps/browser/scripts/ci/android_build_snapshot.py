@@ -215,6 +215,19 @@ def verify_private_inputs(job, site, verified, profile):
               'v8Tree': snapshot_git(job / 'src/v8', 'rev-parse', 'HEAD^{tree}').decode().strip()}
     if any(verified[name] != value for name, value in actual.items()):
         raise ValueError('Private Android source differs from its verified input identity')
+    # #444 supplies recursive DEPS/GCS validation. A private copy alone cannot
+    # authenticate ignored dependency inputs, so prerequisite-only builds stop.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    driver_path = trusted_program(Path(__file__).with_name('candidate.py'))
+    driver = runpy.run_path(driver_path)
+    dependency_validator = driver.get('android_dependency_digest')
+    if dependency_validator is None:
+        raise ValueError('Formal Android builds require the recursive dependency verifier delivered with #444')
+    browser = Path(__file__).resolve().parents[2]
+    product_commit = driver['git'](browser, 'rev-parse', 'HEAD')
+    dependency_digest = dependency_validator(job / 'src', browser, product_commit)
+    if not re.fullmatch('[0-9a-f]{64}', dependency_digest or ''):
+        raise ValueError('Private Android builds require a complete dependency digest')
     pins = read_package_pins(verified['chromiumBase'])
     required = required_packages(pins, profile)
     client = os.environ.get('CUSTOM_CIPD_CLIENT') or shutil.which('cipd')
@@ -227,6 +240,8 @@ def verify_private_inputs(job, site, verified, profile):
     inventory = verify_installation(site / 'src', site, profile, verified['chromiumBase'],
                                     verified['sourceHead'], pins, required,
                                     Path(reference) if reference else None, shutil.which('git'), client, tools)
+    if not re.fullmatch('[0-9a-f]{64}', inventory.get('verifiedCipdSha256') or ''):
+        raise ValueError('Private Android builds require a complete verified tool digest')
     for name in required:
         target = job / name
         if target.resolve() != target:
@@ -237,7 +252,8 @@ def verify_private_inputs(job, site, verified, profile):
             target.unlink()
         shutil.copytree(tools / name, target, symlinks=True)
     return {**verified, 'receiptKind': 'build-inputs', 'profile': profile,
-            'verifiedCipdSha256': inventory['verifiedCipdSha256']}
+            'verifiedCipdSha256': inventory['verifiedCipdSha256'],
+            'gitDependenciesSha256': dependency_digest}
 
 
 def run_build(site, output, parent, command):
@@ -271,7 +287,7 @@ def run_build(site, output, parent, command):
     subprocess.run(command, env=environment, check=True, pass_fds=(8,))
     final = verifier['verify_source'](job / 'src', browser=browser, platform='android')
     if any(final.get(key) != value for key, value in verified.items()
-           if key not in ('receiptKind', 'profile', 'verifiedCipdSha256')):
+           if key not in ('receiptKind', 'profile', 'verifiedCipdSha256', 'gitDependenciesSha256')):
         raise ValueError('Private source identity changed during compilation')
     record_snapshot(site, output, job, verified)
     return private_out

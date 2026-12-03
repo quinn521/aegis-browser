@@ -8,7 +8,7 @@
 
 ## 当前证据边界
 
-Android 构建需要独立的非特权构建账号，并设置 `AEGIS_ANDROID_PRIVATE_BUILD_ROOT`，指向注册 Chromium 站点之外、构建账号所有且权限为 `0700` 的既存目录。产品脚本、depot_tools 和 CIPD 核验程序应位于构建账号或受信管理员保护的目录。复制与核验期间持有站点锁，编译和产物摘要使用保留的私有源码及输出，打包通过构建账号保存的记录定位产物。旧 runner 启用这些入口前需要完成账号隔离。
+Android 构建需要独立的非特权构建账号，并设置 `AEGIS_ANDROID_PRIVATE_BUILD_ROOT`，指向注册 Chromium 站点之外、构建账号所有且权限为 `0700` 的既存目录。产品脚本、depot_tools 和 CIPD 核验程序应位于构建账号或受信管理员保护的目录。复制与核验期间持有站点锁，编译和产物摘要使用保留的私有源码及输出，打包通过构建账号保存的记录定位产物。产品构建需与 #444 的递归依赖核验器一起启用，工具盘点可独立运行。旧 runner 启用产品构建前需要完成账号隔离。
 
 - Android 使用正式 Stable `155.0.8059.39`，桌面使用 `155.0.8059.40`。Android 保留独立的 `ci-pins/android.json` 与 `patches-android/` 输入。
 - 预留 application ID 为 `com.gcsa.aegis`；预留不证明已经形成有效包或 Play 身份。

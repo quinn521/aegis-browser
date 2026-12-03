@@ -6,12 +6,42 @@ import tempfile
 import shutil
 import sys
 import unittest
+from unittest.mock import patch, Mock
 
 from android_build_snapshot import copy_source, snapshot_git, record_snapshot, retained_snapshot, verify_private_inputs
 
 
 @unittest.skipUnless(os.name == 'posix', 'Android snapshots use POSIX account isolation')
 class SnapshotTests(unittest.TestCase):
+    def test_formal_build_requires_the_recursive_dependency_verifier(self):
+        identities = dict.fromkeys(('chromiumBase', 'sourceHead', 'chromiumTree', 'v8Tree'), 'a' * 40)
+        with (patch('android_build_snapshot.snapshot_git', return_value=b'a' * 40),
+              patch('android_build_snapshot.trusted_program', side_effect=str),
+              patch('android_build_snapshot.runpy.run_path', return_value={})):
+            with self.assertRaisesRegex(ValueError, 'recursive dependency verifier'):
+                verify_private_inputs(Path('/unused'), Path('/unused'), identities, 'apk')
+
+    def test_formal_receipt_binds_private_dependencies_and_tools(self):
+        identities = dict.fromkeys(('chromiumBase', 'sourceHead', 'chromiumTree', 'v8Tree'), 'a' * 40)
+        validator = Mock(return_value='b' * 64)
+        driver = {'git': Mock(return_value='c' * 40), 'android_dependency_digest': validator}
+        with tempfile.TemporaryDirectory() as directory:
+            job, site = Path(directory), Path('/registered')
+            with (patch('android_build_snapshot.snapshot_git', return_value=b'a' * 40),
+                  patch('android_build_snapshot.trusted_program', side_effect=str),
+                  patch('android_build_snapshot.runpy.run_path', return_value=driver),
+                  patch('android_build_snapshot.read_package_pins', return_value={}),
+                  patch('android_build_snapshot.required_packages', return_value={}),
+                  patch('android_build_snapshot.verify_installation',
+                        return_value={'verifiedCipdSha256': 'd' * 64}) as installed,
+                  patch.dict(os.environ, {'CUSTOM_CIPD_CLIENT': sys.executable})):
+                receipt = verify_private_inputs(job, site, identities, 'apk')
+            self.assertEqual(receipt['gitDependenciesSha256'], 'b' * 64)
+            self.assertEqual(receipt['verifiedCipdSha256'], 'd' * 64)
+            self.assertEqual(receipt['v8Tree'], identities['v8Tree'])
+            self.assertEqual(validator.call_args.args[0], job / 'src')
+            self.assertEqual(installed.call_args.args[:2], (site / 'src', site))
+
     def test_formal_build_requires_every_source_identity_field(self):
         for name in ('chromiumBase', 'sourceHead', 'chromiumTree', 'v8Tree'):
             values = dict.fromkeys(('chromiumBase', 'sourceHead', 'chromiumTree', 'v8Tree'), 'a' * 40)

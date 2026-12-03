@@ -14,7 +14,7 @@ This document covers the Android browser target only. iOS and a WebView wrapper 
 
 ## Current evidence boundary
 
-Android builds require a separate unprivileged build account and `AEGIS_ANDROID_PRIVATE_BUILD_ROOT`, an existing build-owned directory with mode `0700` outside the registered Chromium site. Keep the product drivers, depot_tools and CIPD verifier in protected build-owned or administrator-owned storage. The site lease covers copying and verification. Compilation and artifact hashing use the retained private source and output. Packaging uses its build-owned record. Provision the account boundary before enabling these entry points on an existing runner.
+Android builds require a separate unprivileged build account and `AEGIS_ANDROID_PRIVATE_BUILD_ROOT`, an existing build-owned directory with mode `0700` outside the registered Chromium site. Keep the product drivers, depot_tools and CIPD verifier in protected build-owned or administrator-owned storage. The site lease covers copying and verification. Compilation and artifact hashing use the retained private source and output. Packaging uses its build-owned record. Product builds also require #444's recursive dependency verifier. Tool inventory runs independently. Provision the account boundary before enabling product builds on an existing runner.
 
 - 2026-11-11 Android 源码候选为正式 Stable `157.0.8103.50`，桌面为 `157.0.8103.51`。334 个 Android 补丁已独立回放通过；APK 构建、原签名和真实设备验收仍未完成。
 - 2026-11-07 Android 正式 Stable 为 `157.0.8103.46`，桌面为 `157.0.8103.39`。Android 独立回放通过 328 个 Chromium 补丁和 3 个 V8 补丁。APK 构建、发行签名和实机验收待完成。
