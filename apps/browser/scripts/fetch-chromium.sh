@@ -70,15 +70,15 @@ try:
     if not os.path.samefile(".", root) or (host == "Linux" and
             not os.path.samestat(os.fstat(8), os.lstat(".aegis-cipd.lock"))):
         sys.exit("Chromium site or sync lock was replaced; stopping sync")
-    checks = run_path(guard)
-    checks["require_sync_solutions"](Path(root), json.loads(solutions))
-    if host == "Linux" and sys.platform.startswith("linux"):
-        checks["require_writable_site"](Path(root))
     if src_open == "1":
         if not os.path.samestat(os.fstat(9), os.lstat("src")):
             sys.exit("Chromium src directory was replaced; stopping sync")
     elif os.path.lexists("src"):
         sys.exit("Chromium src directory appeared during sync")
+    checks = run_path(guard)
+    checks["require_sync_solutions"](Path(root), json.loads(solutions))
+    if host == "Linux" and sys.platform.startswith("linux"):
+        checks["require_writable_site"](Path(root))
 except FileNotFoundError:
     sys.exit("Chromium site, lock or src disappeared during sync")
 for name in ([selected, ".gclient"] if track_default == "1" else [selected]):
