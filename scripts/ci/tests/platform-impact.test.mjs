@@ -393,7 +393,7 @@ test('paths select platforms and commit types select stage depth', () => {
     assert.deepEqual(route(pypiProxy), {...androidRoute, macos: true});
     for (const path of ['apps/browser/scripts/ci/android_cipd.py', 'apps/browser/scripts/ci/android_cipd_test.py']) {
       const cipd = pr(() => save(path, 'updated'), 'fix: verify installed Android tools');
-      assert.deepEqual(route(cipd), {...androidRoute, windows: true}, path);
+      assert.deepEqual(route(cipd), {...androidRoute, windows: true, linux: path === 'apps/browser/scripts/ci/android_cipd.py'}, path);
     }
     const sharedSetupWithIos = pr(() => {
       save(commonScript, 'updated');

@@ -174,13 +174,16 @@ def require_owned_mount(directory, mounts, message):
             raise ValueError(message)
 
 
-def require_sync_solutions(site, names, *, mounts=None):
+def require_sync_solutions(site, names, *, files=(), mounts=None):
     if mounts is None:
         mounts = list(linux_mounts()) if sys.platform.startswith('linux') else []
     checked = set()
     roots = set()
     message = 'gclient solution is mounted from outside its registered site'
-    for name in names:
+    # GCS writes named files and sidecars. Check each name relative to its own
+    # object directory and validate the parent chain before conversion.
+    outputs = {Path(directory) / relative_path(filename) for directory, filename in files}
+    for name in [*names, *(str(output.parent) for output in outputs)]:
         relative = Path(name) if isinstance(name, str) else None
         if relative is None or relative.is_absolute() or not relative.parts or '..' in relative.parts:
             raise ValueError('Every gclient solution must be inside the registered Chromium site')
@@ -195,6 +198,15 @@ def require_sync_solutions(site, names, *, mounts=None):
                 raise ValueError('Every gclient solution must be a physical directory inside the registered Chromium site')
             if directory.is_dir():
                 require_owned_mount(directory, mounts, message)
+    for output in outputs:
+        target = site / output
+        try:
+            entry = target.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+            raise ValueError(f'Expected a physical, unshared GCS output file: {target}')
+        require_owned_mount(target, mounts, message)
     # New DEPS entries need not exist in the previous _entries file. Check all
     # mountpoints in each writable solution, including file mounts, before sync.
     for _, _, target in mounts:
@@ -366,18 +378,28 @@ def require_rotation_registrations(site):
 
 
 def require_relocatable_git(directory, query, moving):
-    def under_moving(path):
-        resolved = path.resolve(strict=True)
-        return any(resolved.is_relative_to(root) for root in moving)
+    def exchanged(path):
+        for root, other in (moving, moving[::-1]):
+            if path.is_relative_to(root):
+                return other / path.relative_to(root)
+        return path
+
+    def portable_reference(base, value):
+        target = (base / value).resolve(strict=True)
+        if value.is_absolute():
+            return value == target and exchanged(target) == target
+        # Require a direct relative pointer from both locations. A textual
+        # detour through the old checkout name may resolve correctly only now.
+        return (value == Path(os.path.relpath(target, base)) and
+                value == Path(os.path.relpath(exchanged(target), exchanged(base))))
 
     git_dir = Path(query('rev-parse', '--absolute-git-dir'))
     configured = query('config', '--null', '--path', '--default', '', '--get', 'core.worktree', raw=True)
     if configured != b'\0':
         worktree = Path(os.fsdecode(configured.removesuffix(b'\0')))
-        root = next(root for root in moving if directory.is_relative_to(root))
         # Git resolves core.worktree from its Git directory. An ordinary
         # relative submodule path moves together with its parent checkout.
-        if not git_dir.is_relative_to(root) or worktree != Path(os.path.relpath(directory, git_dir)):
+        if not portable_reference(git_dir, worktree):
             raise ValueError(f'Configured Git worktree would not follow the checkout during rotation: {directory}')
     # An external linked worktree can point back into the moving main clone,
     # even when the main clone's own .git directory is self-contained.
@@ -388,7 +410,7 @@ def require_relocatable_git(directory, query, moving):
     for pointer in (directory / '.git', git_dir / 'commondir'):
         if pointer.is_file():
             value = Path(os.fsdecode(pointer.read_bytes().removeprefix(b'gitdir: ').rstrip(b'\r\n')))
-            if value.is_absolute() and under_moving(value):
+            if pointer.is_symlink() or not portable_reference(pointer.parent, value):
                 raise ValueError(f'Git directory reference would move during rotation: {pointer}')
     # Git enumerates the entire alternate chain, including transitive and
     # relative entries. External reference caches can stay mounted in place.
@@ -397,7 +419,8 @@ def require_relocatable_git(directory, query, moving):
             value = line.removeprefix('alternate: ')
             if value.startswith('"'):
                 value = os.fsdecode(ast.literal_eval('b' + value))
-            if under_moving(Path(value)):
+            target = Path(value).resolve(strict=True)
+            if exchanged(target) != target:
                 raise ValueError(f'Git alternate would move during rotation: {value}')
 
 

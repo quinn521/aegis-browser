@@ -4,7 +4,7 @@ import os
 import sys
 
 
-def guard_dependencies(gclient, check_paths):
+def guard_dependencies(gclient, check_paths, *, android_host=True):
     # depot_tools normalizes relative/overridden dependency names before this
     # call. Conversion can prepare GCS output immediately. The same boundary
     # is reached again after each recursive checkout moves to its new revision.
@@ -14,7 +14,29 @@ def guard_dependencies(gclient, check_paths):
         site = Path(dependency.root.root_dir)
         if not site.samefile(Path.cwd()):
             raise ValueError(f'Unexpected gclient site: {site}')
-        check_paths(site, [name for name, value in deps.items() if value is not None])
+        # target_os and get_vars() already include this DEPS and its parent
+        # overrides here, including a sibling or a newly fetched recursive DEPS.
+        if not android_host and ('android' in dependency.target_os or
+                                 dependency.get_vars().get('checkout_android') in (True, 'True')):
+            raise ValueError('Android sync requires Linux x64 gclient and CIPD')
+        names, files = [], []
+        for name, value in deps.items():
+            if value is None:
+                continue
+            names.append(name)
+            if value.get('dep_type') == 'gcs':
+                if ':' in name:
+                    raise ValueError('GCS dependency directory cannot contain the gclient object separator')
+                for obj in value.get('objects', []):
+                    object_name = obj['object_name']
+                    flattened = object_name.replace('/', '_')
+                    # Match the artifact, digest and migration marker written by
+                    # the selected depot_tools GcsDependency implementation.
+                    files.extend((name, output) for output in (
+                        obj.get('output_file') or '.' + flattened,
+                        '.' + flattened.replace('.', '_') + '_hash',
+                        gclient.download_from_google_storage.construct_migration_file_name(object_name)))
+        check_paths(site, names, files=files)
         return convert(dependency, deps, use_relative_paths)
 
     gclient.Dependency._deps_to_objects = checked
@@ -35,7 +57,7 @@ def main(tools, expected_arch, arguments):
         raise SystemExit('Expected a gclient getdep, getconfig or sync command')
     if arguments[0] == 'sync':
         require_previous_sync_paths(Path.cwd(), os.environ.get('GCLIENT_FILE', '.gclient'))
-        guard_dependencies(gclient, require_sync_solutions)
+        guard_dependencies(gclient, require_sync_solutions, android_host=expected_arch == 'x64')
     sys.argv = [str(Path(tools) / 'gclient.py'), *arguments]
     with gclient.metrics.collector.print_notice_and_exit():
         sys.exit(gclient.main(sys.argv[1:]))

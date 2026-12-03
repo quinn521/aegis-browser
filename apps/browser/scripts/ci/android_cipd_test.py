@@ -333,7 +333,8 @@ class AndroidCipdTests(unittest.TestCase):
                 events.append(('convert', list(deps)))
                 return ['converted']
 
-        def inspect(site, names):
+        def inspect(site, names, *, files):
+            self.assertEqual(files, [])
             self.assertEqual(site, self.site)
             events.append(('check', names))
             if 'src/nested/pending' in names:
@@ -347,6 +348,76 @@ class AndroidCipdTests(unittest.TestCase):
                 dep._deps_to_objects({'src/nested/pending': {'dep_type': 'gcs'}}, True)
         self.assertEqual(events, [('check', ['src/nested']), ('convert', ['src/nested', 'src/disabled']),
                                   ('check', ['src/nested/pending'])])
+
+    def test_gcs_output_admission_precedes_dependency_conversion(self):
+        from types import SimpleNamespace
+        from gclient_sync import guard_dependencies
+
+        converted = []
+        class Dependency:
+            root = SimpleNamespace(root_dir=str(self.site))
+            def _deps_to_objects(self, deps, relative):
+                converted.append(deps)
+
+        def marker(name):
+            return '.' + name.replace('/', '_').replace('.', '_') + '_is_first_class_gcs'
+
+        client = SimpleNamespace(Dependency=Dependency,
+                                 download_from_google_storage=SimpleNamespace(construct_migration_file_name=marker))
+        guard_dependencies(client, cipd.require_sync_solutions)
+        directory = self.source / 'assets'
+        directory.mkdir()
+        (directory / 'data').mkdir()
+        (directory / 'data' / 'asset.bin').touch()
+        obj = {'object_name': 'fixtures/asset.bin', 'output_file': 'data/asset.bin'}
+        graph = {'src/assets': {'dep_type': 'gcs', 'objects': [obj]}}
+        with patch.object(Path, 'cwd', return_value=self.site):
+            Dependency()._deps_to_objects(graph, False)
+            self.assertEqual(converted, [graph])
+            for filename in ('data', str(self.job / 'asset.bin'), '../asset.bin'):
+                with self.subTest(filename=filename), self.assertRaises(ValueError):
+                    Dependency()._deps_to_objects({'src/assets': {'dep_type': 'gcs', 'objects': [
+                        {**obj, 'output_file': filename}]}}, False)
+            self.assertEqual(len(converted), 1)
+            if os.name == 'posix':
+                alias = directory / 'other'
+                alias.symlink_to(self.job, target_is_directory=True)
+                with self.assertRaisesRegex(ValueError, 'physical directory'):
+                    Dependency()._deps_to_objects({'src/assets': {'dep_type': 'gcs', 'objects': [
+                        {**obj, 'output_file': 'other/object'}]}}, False)
+                alias.unlink()
+                for leaf in ('.fixtures_asset.bin', '.fixtures_asset_bin_hash', marker(obj['object_name'])):
+                    entry = directory / leaf
+                    entry.symlink_to(self.job / 'unused')
+                    with self.subTest(leaf=leaf), self.assertRaisesRegex(ValueError, 'unshared GCS output'):
+                        Dependency()._deps_to_objects({'src/assets': {'dep_type': 'gcs', 'objects': [
+                            {'object_name': obj['object_name']}]}}, False)
+                    entry.unlink()
+                self.assertEqual(len(converted), 1)
+        self.assertFalse((self.job / 'asset.bin').exists())
+        self.assertFalse((self.job / 'unused').exists())
+
+    def test_sibling_deps_target_is_checked_on_the_selected_host(self):
+        from types import SimpleNamespace
+        from gclient_sync import guard_dependencies
+
+        events = []
+        class Dependency:
+            root = SimpleNamespace(root_dir=str(self.site))
+            def __init__(self, targets, variables):
+                self.target_os, self.variables = targets, variables
+            def get_vars(self):
+                return self.variables
+            def _deps_to_objects(self, deps, relative):
+                events.append('converted')
+
+        guard_dependencies(SimpleNamespace(Dependency=Dependency), cipd.require_sync_solutions, android_host=False)
+        with patch.object(Path, 'cwd', return_value=self.site):
+            Dependency(['mac'], {'checkout_android': False})._deps_to_objects({}, False)
+            for targets, variables in ((['mac', 'android'], {}), (['mac'], {'checkout_android': 'True'})):
+                with self.subTest(targets=targets), self.assertRaisesRegex(ValueError, 'requires Linux x64'):
+                    Dependency(targets, variables)._deps_to_objects({}, False)
+        self.assertEqual(events, ['converted'])
 
     def test_rotation_preserves_registered_git_and_package_state(self):
         next_src = self.site / 'src.next'
@@ -562,6 +633,32 @@ class AndroidCipdTests(unittest.TestCase):
         cache = self.job / 'reference cache'
         subprocess.run(['git', 'clone', '-q', '--bare', str(self.source), str(cache)], check=True)
         subprocess.run(['git', 'clone', '-q', '--shared', str(cache), str(prepared)], check=True)
+        cipd.require_rotation_registrations(self.site)
+
+    def test_rotation_checks_relative_gitfile_and_commondir_after_exchange(self):
+        nested = self.source / 'component'
+        subprocess.run(['git', 'clone', '-q', '--no-local', str(self.source), str(nested)], check=True)
+        # Store the nested Git directory at a portable sibling path.
+        (nested / '.git').rename(self.source / 'component.git')
+        (nested / '.git').write_text('gitdir: ../component.git\n')
+        common = self.source / 'component.common'
+        common.mkdir()
+        for name in ('objects', 'refs', 'config', 'packed-refs', 'hooks', 'info'):
+            current = self.source / 'component.git' / name
+            if current.exists():
+                current.rename(common / name)
+        (self.source / 'component.git' / 'commondir').write_text('../component.common\n')
+        incoming = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
+        (self.site / '.gclient_entries').write_text("entries = {'src/component': 'component'}")
+        cipd.require_rotation_registrations(self.site)
+        for checkout in (self.source, incoming):
+            for pointer, prefix, target in ((checkout / 'component/.git', 'gitdir: ', 'component.git'),
+                                            (checkout / 'component.git/commondir', '', 'component.common')):
+                previous = pointer.read_text()
+                pointer.write_text(f'{prefix}../../{checkout.name}/{target}\n')
+                with self.subTest(pointer=pointer), self.assertRaisesRegex(ValueError, 'Git directory reference'):
+                    cipd.require_rotation_registrations(self.site)
+                pointer.write_text(previous)
         cipd.require_rotation_registrations(self.site)
 
     def test_rotation_preserves_external_linked_worktrees(self):
@@ -1231,6 +1328,9 @@ def print_notice_and_exit():
 metrics = SimpleNamespace(collector=SimpleNamespace(print_notice_and_exit=print_notice_and_exit))
 class Dependency:
     root = SimpleNamespace(root_dir=os.getcwd())
+    target_os = json.loads(os.environ.get('TEST_PARSED_TARGET_OS', '[]'))
+    def get_vars(self):
+        return {'checkout_android': 'android' in self.target_os}
     def _deps_to_objects(self, deps, use_relative_paths):
         return []
 
@@ -1884,6 +1984,20 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
         selected = fetch()
         self.assertEqual(selected.returncode, 0, selected.stderr)
         self.assertEqual(git('rev-parse', 'HEAD'), desktop_commit)
+
+        # The Mac launcher can sync a desktop sibling. Its own parsed DEPS
+        # may select Android even when the top-level configuration did not.
+        config.write_text('solutions = ' + repr([desktop, {'name': sibling.name}]))
+        mac = {'TEST_SYNC_OS': 'Darwin', 'TEST_GCLIENT_SELECTED': '1',
+               'TEST_SYNC_ENTERED': str(entered), 'GCLIENT_MAX_ATTEMPTS': '1'}
+        rejected = fetch(**mac, TEST_PARSED_TARGET_OS='["mac", "android"]')
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b'Android sync requires Linux x64', rejected.stderr)
+        self.assertFalse(entered.exists())
+        accepted = fetch(**mac, TEST_PARSED_TARGET_OS='["mac"]')
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertTrue(entered.exists())
+        entered.unlink()
 
         # A warm, pinned checkout needs no network. Exercise gclient's URL and
         # revision forms without contacting these fixture hosts.

@@ -98,6 +98,7 @@ const integrateTypes = new Set(['feat', 'fix', 'perf', 'refactor', 'build', 'tes
 const deepTypes = new Set(['feat', 'fix', 'perf', 'refactor', 'build', 'revert']);
 const blankPlatforms = () => ({ios: false, android: false, macos: false, windows: false, linux: false});
 const browserCommonScript = 'apps/browser/scripts/common.sh';
+const androidCipdGuard = 'apps/browser/scripts/ci/android_cipd.py';
 // These iOS release inputs have names outside the ios- / ios_ families.
 // Keep ownership explicit so a new, unidentified release tool retains the unknown-path fallback.
 const iosReleaseInputs = new Set([
@@ -289,7 +290,7 @@ const selectsMacos = path => path.startsWith('.github/workflows/macos-')
   || (path.startsWith('scripts/release/') && path.toLowerCase().includes('macos'));
 const desktopTestSource = path => path.startsWith('apps/browser/overlay/') && path.endsWith('test.cc');
 const selectsWindows = path => path.endsWith('.ps1')
-  || path === 'apps/browser/scripts/ci/android_cipd.py'
+  || path === androidCipdGuard
   || path === 'apps/browser/scripts/ci/android_cipd_test.py'
   || desktopTestSource(path)
   || desktopPins.has(path)
@@ -304,6 +305,7 @@ const selectsWindows = path => path.endsWith('.ps1')
   || path.startsWith('apps/browser/scripts/ci/windows')
   || (path.startsWith('apps/browser/scripts/') && path.toLowerCase().includes('winrm'));
 const selectsLinux = path => path === 'scripts/ci/run-shell-coverage.sh'
+  || path === androidCipdGuard
   || path === 'scripts/ci/tests/shell-coverage.test.mjs'
   || path === 'scripts/ci/install-ripgrep.sh'
   || nodeWorkspaceInputs.has(path)
