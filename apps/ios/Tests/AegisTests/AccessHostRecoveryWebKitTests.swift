@@ -1430,7 +1430,21 @@ final class AccessHostRecoveryWebKitTests: XCTestCase {
     private enum TerminalEntry { case lastPrivate, discardPrivate, ordinary }
 
     private func assertTerminalTabCleanup(_ entry: TerminalEntry) async throws {
-        let html = "<script>setInterval(()=>fetch('/pulse'+location.search,{cache:'no-store'}),40)</script>"
+        let html = """
+        <script>
+        let sending = false;
+        function pulse() {
+            if (sending) return;
+            sending = true;
+            fetch('/pulse' + location.search, {cache: 'no-store'})
+                .then(response => response.text())
+                .catch(() => {})
+                .finally(() => { sending = false; });
+        }
+        pulse();
+        setInterval(pulse, 40);
+        </script>
+        """
         let origin = OriginReceipt(port: 18_261, body: html)
         try await origin.start()
         defer { origin.stop() }
@@ -1468,11 +1482,30 @@ final class AccessHostRecoveryWebKitTests: XCTestCase {
             earlier.stop()
             try await earlier.prepareContentRulesForTests()
             let attached = show(earlier.webView)
-            earlier.load(URL(string: "http://localhost:18261/page?earlier")!)
             earlierWindow = attached
-            try await waitUntil {
+            let earlierURL = URL(string: "http://localhost:18261/page?earlier")!
+            earlier.load(earlierURL)
+            let pulseRequest = "GET /pulse?earlier "
+            func isEarlierReady() -> Bool {
                 attach(earlier.webView, to: attached)
-                return opener.transcript.components(separatedBy: "/pulse?earlier").count > 3
+                return earlier.committedMainFrameURL == earlierURL && earlier.webView.url == earlierURL
+                    && !earlier.isLoading && !earlier.webView.isLoading
+                    && earlier.browsingScopeID == oldScope && earlier.websiteDataStore === store
+                    && opener.transcript.components(separatedBy: pulseRequest).count - 1 >= 3
+            }
+            let deadline = ContinuousClock.now + .seconds(8)
+            while !isEarlierReady(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            guard isEarlierReady() else {
+                let managed = opener.transcript.components(separatedBy: pulseRequest).count - 1
+                let direct = origin.transcript.components(separatedBy: pulseRequest).count - 1
+                XCTFail("The earlier private page must commit and send three managed pulses before closing. "
+                    + "Visible URL: \(String(describing: earlier.webView.url)); "
+                    + "committed URL: \(String(describing: earlier.committedMainFrameURL)); "
+                    + "error: \(earlier.loadingError ?? "none"); managed pulses: \(managed); direct pulses: \(direct); "
+                    + "same scope: \(earlier.browsingScopeID == oldScope); same store: \(earlier.websiteDataStore === store)")
+                return
             }
             earlierView = earlier.webView
             if entry == .lastPrivate {
