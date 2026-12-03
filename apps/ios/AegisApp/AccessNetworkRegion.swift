@@ -6,6 +6,17 @@ import Network
 enum AccessNetworkRegionLookup {
     enum Failure: Error { case unavailable, rateLimited(TimeInterval?) }
 
+    struct Detection: Equatable, Sendable {
+        let region: AccessGeoSiteCache.Region
+        let countryCode: String?
+
+        // A binary-only injected result cannot imply a country.
+        init(region: AccessGeoSiteCache.Region, countryCode: String? = nil) {
+            self.region = region
+            self.countryCode = countryCode
+        }
+    }
+
     private struct Reply: Decodable {
         struct Payload: Decodable {
             struct Location: Decodable {
@@ -32,7 +43,7 @@ enum AccessNetworkRegionLookup {
         UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW
         """.split(whereSeparator: \.isWhitespace).map(String.init))
 
-    static func region(in body: Data) throws -> AccessGeoSiteCache.Region {
+    static func detection(in body: Data) throws -> Detection {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let reply = try decoder.decode(Reply.self, from: body)
@@ -41,12 +52,14 @@ enum AccessNetworkRegionLookup {
         let normalized = try validated(location?.normalizedCountryCode)
         let consistency = try validated(reply.data.geoConsistency?.locationCountry)
         if let normalized, let consistency, normalized != consistency { throw Failure.unavailable }
-        if let code = normalized ?? consistency { return code == "CN" ? .mainland : .outsideMainland }
+        if let code = normalized ?? consistency {
+            return Detection(region: code == "CN" ? .mainland : .outsideMainland, countryCode: code)
+        }
         guard let raw = try validated(location?.countryCode), raw != "CN" else { throw Failure.unavailable }
-        return .outsideMainland
+        return Detection(region: .outsideMainland, countryCode: raw)
     }
 
-    private static func validated(_ code: String?) throws -> String? {
+    fileprivate static func validated(_ code: String?) throws -> String? {
         guard let code else { return nil }
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.utf8.count == 2, trimmed.allSatisfy({ $0.isASCII && $0.isLetter })
@@ -74,7 +87,7 @@ enum AccessNetworkRegionLookup {
         }
     }
 
-    static func resolve(channel: AccessReleaseChannel) async throws -> AccessGeoSiteCache.Region {
+    static func resolve(channel: AccessReleaseChannel) async throws -> Detection {
         let host = channel == .dev || channel == .alpha ? "ip.erjinyi.com" : "ip.gcsa.com"
         let url = URL(string: "https://\(host)/api/ipasn?include_location=1")!
         let configuration = URLSessionConfiguration.ephemeral
@@ -98,7 +111,7 @@ enum AccessNetworkRegionLookup {
             guard body.count < 64 * 1024 else { throw Failure.unavailable }
             body.append(byte)
         }
-        return try region(in: body)
+        return try detection(in: body)
     }
 
     private static func retryDelay(_ header: String?) -> TimeInterval? {
@@ -114,7 +127,7 @@ enum AccessNetworkRegionLookup {
 
 @MainActor
 final class AccessNetworkRegionResolver {
-    typealias Lookup = @Sendable () async throws -> AccessGeoSiteCache.Region
+    typealias Lookup = @Sendable () async throws -> AccessNetworkRegionLookup.Detection
     enum State: Equatable { case idle, checking, resolved(AccessGeoSiteCache.Region), unavailable }
     enum Change: Equatable { case state, invalidated, resolved, lookupFailed }
 
@@ -141,9 +154,17 @@ final class AccessNetworkRegionResolver {
         pendingPreviewIDs.contains { previews[$0]?.eligible() == true }
     }
     private var expiryTask: Task<Void, Never>?
+    private var countryCode: String?
     private(set) var appliedRegion: AccessGeoSiteCache.Region?
     private(set) var state: State = .idle
     var onChange: ((Change) -> Void)?
+
+    var currentCountryCode: String? {
+        guard uptime() < expires, case .resolved = state else {
+            return nil
+        }
+        return countryCode
+    }
 
     var currentRegion: AccessGeoSiteCache.Region? { uptime() < expires ? appliedRegion : nil }
     var currentState: State {
@@ -229,7 +250,7 @@ final class AccessNetworkRegionResolver {
         task = Task { [weak self] in
             guard !Task.isCancelled else { return }
             guard self?.hasEligiblePreview == true else { self?.validatePreview(); return }
-            let result: Result<AccessGeoSiteCache.Region, Error>
+            let result: Result<AccessNetworkRegionLookup.Detection, Error>
             do { result = .success(try await lookup()) }
             catch { result = .failure(error) }
             guard !Task.isCancelled else { return }
@@ -265,7 +286,7 @@ final class AccessNetworkRegionResolver {
         for (id, preview) in previews where !preview.eligible() { cancelPreview(id: id) }
     }
 
-    private func completePreview(_ result: Result<AccessGeoSiteCache.Region, Error>, request id: UUID) {
+    private func completePreview(_ result: Result<AccessNetworkRegionLookup.Detection, Error>, request id: UUID) {
         guard previewRequest == id, request == id else { return }
         task = nil
         request = nil
@@ -273,7 +294,7 @@ final class AccessNetworkRegionResolver {
         start()
     }
 
-    private func publishPreview(_ result: Result<AccessGeoSiteCache.Region, Error>) {
+    private func publishPreview(_ result: Result<AccessNetworkRegionLookup.Detection, Error>) {
         if case .failure(let error) = result,
            case AccessNetworkRegionLookup.Failure.rateLimited(let delay) = error {
             rateLimit = uptime() + max(30, delay ?? 30)
@@ -282,7 +303,7 @@ final class AccessNetworkRegionResolver {
         for id in pendingPreviewIDs {
             guard let preview = previews[id] else { continue }
             switch result {
-            case .success(let region): preview.changed(.resolved(region))
+            case .success(let detection): preview.changed(.resolved(detection.region))
             case .failure:
                 nextAttempt = uptime() + 30
                 preview.changed(.unavailable)
@@ -306,7 +327,7 @@ final class AccessNetworkRegionResolver {
                 self?.complete(.failure(AccessNetworkRegionLookup.Failure.unavailable), request: id)
                 return
             }
-            let result: Result<AccessGeoSiteCache.Region, Error>
+            let result: Result<AccessNetworkRegionLookup.Detection, Error>
             do { result = .success(try await lookup()) }
             catch { result = .failure(error) }
             guard !Task.isCancelled else { return }
@@ -315,7 +336,7 @@ final class AccessNetworkRegionResolver {
         publish(appliedRegion, state: .checking)
     }
 
-    private func complete(_ result: Result<AccessGeoSiteCache.Region, Error>, request id: UUID) {
+    private func complete(_ result: Result<AccessNetworkRegionLookup.Detection, Error>, request id: UUID) {
         guard request == id else { return }
         task = nil
         request = nil
@@ -333,7 +354,7 @@ final class AccessNetworkRegionResolver {
                 guard let self, self.currentRegion == nil, case .resolved = self.state else { return }
                 self.publish(self.appliedRegion, state: .idle)
             }
-            publish(value, state: .resolved(value), change: .resolved)
+            publish(value.region, state: .resolved(value.region), change: .resolved, countryCode: value.countryCode)
         case .failure(let error):
             nextAttempt = now + 30
             if case AccessNetworkRegionLookup.Failure.rateLimited(let delay) = error {
@@ -355,12 +376,31 @@ final class AccessNetworkRegionResolver {
         expiryTask?.cancel()
         expiryTask = nil
         expires = 0
+        countryCode = nil
     }
 
-    private func publish(_ region: AccessGeoSiteCache.Region?, state: State, change: Change = .state) {
-        guard self.state != state || appliedRegion != region else { return }
+    private func publish(_ region: AccessGeoSiteCache.Region?, state: State, change: Change = .state,
+                         countryCode: String? = nil) {
+        guard self.state != state || appliedRegion != region || self.countryCode != countryCode else { return }
+        self.countryCode = countryCode
         appliedRegion = region
         self.state = state
         onChange?(change)
+    }
+}
+
+// Uses the app's language locale, independent of the device's physical location.
+struct AccessNetworkCountryPresentation {
+    let name: String
+    let text: String
+
+    init?(countryCode: String?, locale: Locale) {
+        guard let code = try? AccessNetworkRegionLookup.validated(countryCode),
+              let name = locale.localizedString(forRegionCode: code), !name.isEmpty else { return nil }
+        self.name = name
+        let flag = String(String.UnicodeScalarView(code.unicodeScalars.compactMap {
+            UnicodeScalar(127397 + $0.value)
+        }))
+        text = flag + " " + name
     }
 }

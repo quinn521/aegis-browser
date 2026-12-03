@@ -110,5 +110,21 @@
     "vi": "Trang này dùng để xác nhận hành động riêng. Rời trang hoặc hủy sẽ loại bỏ phê duyệt dùng một lần và không thay đổi dấu trang.",
     "zh-Hans": "此页是独立动作确认。离开或取消会销毁一次性批准，不会修改收藏。",
     "zh-Hant": "此頁是獨立動作確認。離開或取消會銷毀一次性批准，不會修改收藏。"
+  },
+  "未知": {
+    "de": "Unbekannt",
+    "en": "Unknown",
+    "es": "Desconocido",
+    "fr": "Inconnu",
+    "id": "Tidak diketahui",
+    "it": "Sconosciuto",
+    "ja": "不明",
+    "ko": "알 수 없음",
+    "ms": "Tidak diketahui",
+    "pt": "Desconhecido",
+    "th": "ไม่ทราบ",
+    "vi": "Không xác định",
+    "zh-Hans": "未知",
+    "zh-Hant": "未知"
   }
 }
