@@ -362,7 +362,8 @@ def require_rotation_registrations(site):
     git_dirs, payloads = set(), set()
     for name in gcs_directories(site):
         relative = relative_path(name)
-        if relative.parts[0] in exchanged_names:
+        if relative.parts[0] in exchanged_names and (
+                os.path.lexists(site / relative) or os.path.lexists(site / counterpart(relative))):
             payloads.add(relative)
     for path in site.glob('*_entries'):
         if path.name == '.gcs_entries':

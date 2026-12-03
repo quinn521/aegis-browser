@@ -541,8 +541,13 @@ class AndroidCipdTests(unittest.TestCase):
 
     def test_rotation_checks_incomplete_registrations(self):
         prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
-        (self.site / '.gcs_entries').write_text(json.dumps({'src': {self.subdir: ['fixture']}}))
+        disabled = 'src/buildtools/win-format'
+        (self.site / '.gcs_entries').write_text(json.dumps({'src': {self.subdir: ['fixture'], disabled: ['win']}}))
         cipd.require_rotation_registrations(self.site)
+        (self.site / disabled).mkdir(parents=True)
+        with self.assertRaises(FileNotFoundError):
+            cipd.require_rotation_registrations(self.site)
+        (self.site / disabled).rmdir()
         self.replace_bytes(prepared / self.payload.relative_to(self.source), b'changed')
         with self.assertRaisesRegex(ValueError, 'dependency file differs'):
             cipd.require_rotation_registrations(self.site)
