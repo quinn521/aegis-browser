@@ -151,14 +151,15 @@ final class AccessNavigationRecoveryTests: XCTestCase {
                     let view = tab.webView
                     let lateTarget = root.appendingPathComponent("reload-spa-after-finish")
                     _ = try await view.evaluateJavaScript("history.\(route)({}, '', '\(lateTarget.path)'); true")
-                    await waitUntil({ view.url == lateTarget }, timeout: 10)
+                    await waitUntil({ view.url == lateTarget && tab.addressBarURL == lateTarget }, timeout: 10)
                     XCTAssertEqual(view.url, lateTarget)
+                    XCTAssertEqual(tab.addressBarURL, lateTarget)
                     XCTAssertEqual(tab.websiteRouteControlURL, lateTarget)
                     XCTAssertEqual(origin.receivedRequests.count, 2)
 
                     if route == "replaceState" {
                         tab.pauseAfterWebsiteRouteChange(detachStore: false)
-                        XCTAssertEqual(tab.websiteRouteControlURL, target, "The verified paused address stays editable")
+                        XCTAssertEqual(tab.websiteRouteControlURL, lateTarget, "The verified paused address stays editable")
                     }
                     for pending in [lateTarget, target] {
                         tab.adoptPolicyMainFrameNavigationForTests(url: pending)
@@ -481,10 +482,17 @@ final class AccessNavigationRecoveryTests: XCTestCase {
 
     func testAddressPresentationKeepsFailedTargetUntilANewNavigationSupersedesIt() async throws {
         let tab = makeTab()
+        tab.stop()
         try await tab.prepareContentRulesForTests()
-        tab.load(URL(string: "aegis://start")!)
-        await waitUntil({ tab.url?.absoluteString == "aegis://start" && !tab.isLoading }, timeout: 10)
-        XCTAssertEqual(tab.url?.absoluteString, "aegis://start")
+        let window = try requestWindow(for: tab)
+        defer { window.isHidden = true }
+        let start = URL(string: "aegis://start")!
+        tab.load(start)
+        await waitUntil({
+            tab.liveCommittedDocumentURL == start && tab.webView.url == start && !tab.webView.isLoading && !tab.isLoading
+        }, timeout: 20)
+        XCTAssertEqual(tab.liveCommittedDocumentURL, start, "The mounted start page must commit before navigating away")
+        XCTAssertEqual(tab.url, start)
         let previousNavigation = tab.currentNavigationForTests
         let target = URL(string: "https://192.0.2.1/failed-page")!
         tab.loadFromAddressBar(target)
