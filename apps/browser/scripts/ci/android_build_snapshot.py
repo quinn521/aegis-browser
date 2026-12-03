@@ -81,7 +81,7 @@ def open_regular(path, *, parent=None):
     return stream
 
 
-def copy_regular(source, destination, *, reserve=0, parent=None, expected=None):
+def copy_regular(source, destination, *, reserve=0, parent=None, expected=None, tracked=False):
     """Read through a descriptor, without following an installed file link."""
     with open_regular(source, parent=parent) as incoming:
         metadata = os.fstat(incoming.fileno())
@@ -92,7 +92,10 @@ def copy_regular(source, destination, *, reserve=0, parent=None, expected=None):
             while block := incoming.read(8 * 1024 * 1024):
                 require_free_space(destination.parent, reserve, incoming=len(block))
                 output.write(block)
-            os.fchmod(output.fileno(), 0o700 if metadata.st_mode & 0o111 else 0o600)
+            # Git compares the owner execute bit. Other inputs, including
+            # installed tools, keep the existing owner-only permission mapping.
+            execute_bits = stat.S_IXUSR if tracked else 0o111
+            os.fchmod(output.fileno(), 0o700 if metadata.st_mode & execute_bits else 0o600)
 
 
 @contextmanager
@@ -152,10 +155,13 @@ def donor_git(root, directory, source, relative, entry):
 def import_git(source, destination, git, *, reserve=0, lineage=None):
     # Import selected objects and rebuild the index in private storage.
     query, command, options = git
-    index_rows = query('-c', 'core.quotePath=true', 'ls-files', '-v').splitlines()
-    if any(not row.startswith('H ') for row in index_rows):
-        raise ValueError(f'Android source index hides tracked files: {source}')
     head = query('rev-parse', '--verify', 'HEAD^{commit}')
+    if query('diff-index', '--cached', '--name-only', '-z', '--no-ext-diff', '--no-renames',
+             '--ignore-submodules=none', head, '--', raw=True):
+        raise ValueError(f'Android source index differs from HEAD: {source}')
+    index_rows = query('ls-files', '-v', '-z', raw=True).split(b'\0')[:-1]
+    if any(not row.startswith(b'H ') for row in index_rows):
+        raise ValueError(f'Android source index hides tracked files: {source}')
     commits = [head]
     if lineage is not None and head != lineage[0]:
         base, patches = lineage
@@ -203,7 +209,7 @@ def import_git(source, destination, git, *, reserve=0, lineage=None):
     require_free_space(destination, reserve, incoming=4096 + sum(len(row) + 128 for row in index_rows))
     snapshot_git(destination, 'read-tree', head)
     snapshot_git(destination, 'fsck', '--strict', '--no-reflogs', '--no-dangling', head)
-    return head
+    return [row[2:] for row in index_rows]
 
 
 def copy_source(source, destination, *, reserve=0, lineages=None, exclude=(), source_fd=None):
@@ -214,25 +220,32 @@ def copy_source(source, destination, *, reserve=0, lineages=None, exclude=(), so
     staging_space(destination.parent, reserve, entries=1)
     destination.mkdir(mode=0o700)
     links = {}
+    tracked_paths = set()
 
     def walk(directory, relative, target):
-        for name in os.listdir(directory):
+        names = os.listdir(directory)
+        if '.git' in names and relative / '.git' not in exclude:
+            names.remove('.git')
+            entry = os.stat('.git', dir_fd=directory, follow_symlinks=False)
+            with donor_git(source_fd, directory, source, relative, entry) as git:
+                paths = import_git(source / relative, target, git, reserve=reserve,
+                                   lineage=(lineages or {}).get(source / relative))
+            prefix = os.fsencode(relative) + b'/' if relative.parts else b''
+            tracked_paths.update(prefix + path for path in paths)
+        for name in names:
             member = relative / name
             if member in exclude or member == Path('out'):
                 continue
             output = target / name
             metadata = os.stat(name, dir_fd=directory, follow_symlinks=False)
-            if name == '.git':
-                with donor_git(source_fd, directory, source, relative, metadata) as git:
-                    import_git(source / relative, target, git, reserve=reserve,
-                               lineage=(lineages or {}).get(source / relative))
-            elif stat.S_ISDIR(metadata.st_mode):
+            if stat.S_ISDIR(metadata.st_mode):
                 with open_directory(name, parent=directory, expected=metadata) as child:
                     staging_space(target, reserve, entries=1)
                     output.mkdir(mode=0o700)
                     walk(child, member, output)
             elif stat.S_ISREG(metadata.st_mode):
-                copy_regular(name, output, reserve=reserve, parent=directory, expected=metadata)
+                copy_regular(name, output, reserve=reserve, parent=directory, expected=metadata,
+                             tracked=os.fsencode(member) in tracked_paths)
             elif stat.S_ISLNK(metadata.st_mode):
                 links[member] = os.readlink(name, dir_fd=directory)
             else:

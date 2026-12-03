@@ -33,6 +33,15 @@ def write_gclient_args(job):
     path.write_bytes(GCLIENT_ARGS_BYTES)
 
 
+def run_build_shell_fixture(script, tools, env, *args):
+    # Use fixture stubs and system utilities with a stable locale, without
+    # inheriting runner tool wrappers or startup hooks such as BASH_ENV.
+    return subprocess.run(['bash', str(script), *args],
+                          env={**env, 'PATH': os.pathsep.join((str(tools), os.defpath)),
+                               'LC_ALL': 'C', 'TMPDIR': str(tools.parent)},
+                          capture_output=True, encoding='utf-8', errors='backslashreplace')
+
+
 @unittest.skipUnless(os.name == 'posix', 'Android snapshots use POSIX account isolation')
 class SnapshotTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() == 0,
@@ -1435,16 +1444,15 @@ fi''',
                 outside.mkdir(parents=True)
                 shutil.copyfile(tools / 'gn', outside / 'gn')
                 (outside / 'gn').chmod(0o755)
-                env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
-                           CHROMIUM_ROOT=str(job), AEGIS_ANDROID_PRIVATE_JOB=str(job),
+                env = dict(CHROMIUM_ROOT=str(job), AEGIS_ANDROID_PRIVATE_JOB=str(job),
                            AEGIS_ANDROID_MIN_FREE_GB='0', CHROMIUM_BUILDTOOLS_PATH=str(outside.parent),
                            GN_USED=str(root / 'private-gn-used'), HOSTILE_GN_USED=str(root / 'hostile-gn-used'),
                            FIXTURE_TRACE=str(root / 'trace'),
                            GITHUB_RUN_ID='41', GITHUB_RUN_ATTEMPT='1', GITHUB_SHA='a' * 40,
                            AEGIS_ANDROID_VERSION_NAME='0.8.0', AEGIS_ANDROID_VERSION_CODE='41')
                 env['OUT_DIR'] = str(job / 'src/out' / ('AegisAndroidDelivery-41-1' if bundle else 'AegisAndroid'))
-                command = ['bash', str(scripts / original.name)] + (['--app-bundle', 'beta'] if bundle else [])
-                result = subprocess.run(command, env=env, capture_output=True, text=True)
+                args = ('--app-bundle', 'beta') if bundle else ()
+                result = run_build_shell_fixture(scripts / original.name, tools, env, *args)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual((root / 'trace').read_text().splitlines(), ['inputs', 'source', 'gn', 'ninja'])
                 self.assertEqual((root / 'private-gn-used').read_text().strip(), str(job / 'src/buildtools'))
@@ -1480,6 +1488,7 @@ ensure_depot_tools_on_path() { :; }
             gn.chmod(0o700)
             (job / '.gclient').write_text("target_os = ['android']\n")
             tools.mkdir()
+            (tools / 'python3').symlink_to(sys.executable)
             for name, body in {'uname': 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac',
                                'autoninja': 'exit 23'}.items():
                 tool = tools / name
@@ -1487,20 +1496,18 @@ ensure_depot_tools_on_path() { :; }
                 tool.chmod(0o700)
             (job / 'src/out').mkdir()
             (job / 'src/out/link').symlink_to(root)
-            base = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'],
-                    'CHROMIUM_ROOT': str(job), 'AEGIS_ANDROID_PRIVATE_JOB': str(job),
+            script = scripts / 'build-android.sh'
+            base = {'CHROMIUM_ROOT': str(job), 'AEGIS_ANDROID_PRIVATE_JOB': str(job),
                     'AEGIS_ANDROID_MIN_FREE_GB': '0'}
             for name, accepted in (('AegisAndroid', True), ('AegisAndroid-2', True),
                                    ('nested/output', False), ('AegisAndroidDelivery-41-1', False),
                                    ('bad name', False), ('..escape', False), ('link', False)):
-                result = subprocess.run(['bash', str(scripts / 'build-android.sh')],
-                    env={**base, 'OUT_DIR': str(job / 'src/out' / name)}, capture_output=True, text=True)
+                result = run_build_shell_fixture(script, tools, {**base, 'OUT_DIR': str(job / 'src/out' / name)})
                 self.assertEqual(result.returncode, 23 if accepted else 1, result.stdout + result.stderr)
                 self.assertEqual('reached-private-gn' in result.stdout, accepted)
-            denied = subprocess.run(['bash', str(scripts / 'build-android.sh')],
-                env={**base, 'OUT_DIR': str(job / 'src/out/AegisAndroid'), 'FIXTURE_SHARED_LEASE': '1'},
-                capture_output=True, text=True)
-            self.assertNotEqual(denied.returncode, 0)
+            denied = run_build_shell_fixture(script, tools, {
+                **base, 'OUT_DIR': str(job / 'src/out/AegisAndroid'), 'FIXTURE_SHARED_LEASE': '1'})
+            self.assertNotEqual(denied.returncode, 0, denied.stdout + denied.stderr)
             self.assertIn('requires an exclusive inherited site lease', denied.stderr)
             self.assertNotIn('reached-private-gn', denied.stdout)
 
@@ -1816,7 +1823,7 @@ ensure_depot_tools_on_path() { :; }
     def test_formal_receipt_binds_private_dependencies_and_tools(self):
         identities = dict.fromkeys(('chromiumBase', 'sourceHead', 'chromiumTree', 'v8Tree'), 'a' * 40)
         with tempfile.TemporaryDirectory() as directory:
-            job, site = Path(directory), Path('/registered')
+            job, site = Path(directory).resolve(), Path('/registered')
             admission = {'chromiumBase': 'a' * 40, 'syncConfigSha256': 'f' * 64,
                          'siteId': 'a' * 32, 'donorHead': 'e' * 40, 'productCommit': 'c' * 40}
             gcs = self.compiler_fixture(job, admission)
@@ -1964,6 +1971,68 @@ ensure_depot_tools_on_path() { :; }
             self.assertEqual((job / 'src/BUILD.gn').read_text(), 'verified input')
             self.assertEqual(snapshot_git(job / 'src', '-c', f'safe.directory={job / "src"}',
                                           'show', 'HEAD:BUILD.gn'), b'verified input')
+
+    def test_copy_rejects_staged_changes_with_head_worktree_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            donor = root / 'donor'
+            v8 = donor / 'v8'
+            v8.mkdir(parents=True)
+            for repository in (donor, v8):
+                snapshot_git(repository, 'init', '-q')
+                (repository / 'BUILD.gn').write_text('committed input\n')
+            v8_head = self.cli_commit(v8, 'V8 fixture')
+            snapshot_git(donor, 'update-index', '--add', '--cacheinfo', f'160000,{v8_head},v8')
+            self.cli_commit(donor, 'Chromium fixture')
+
+            for label, repository in (('chromium', donor), ('v8', v8)):
+                with self.subTest(repository=label):
+                    source = repository / 'BUILD.gn'
+                    source.write_text('staged input\n')
+                    snapshot_git(repository, 'add', 'BUILD.gn')
+                    source.write_text('committed input\n')
+                    index = repository / '.git/index'
+                    original = index.read_bytes()
+                    self.assertEqual(snapshot_git(repository, 'ls-files', '-v', '--', 'BUILD.gn'),
+                                     b'H BUILD.gn\n')
+                    try:
+                        with self.assertRaisesRegex(ValueError, 'index differs from HEAD') as error:
+                            copy_source(donor, root / label)
+                        self.assertTrue(str(error.exception).endswith(f': {repository}'))
+                        self.assertEqual(index.read_bytes(), original)
+                    finally:
+                        snapshot_git(repository, 'reset', '-q', 'HEAD', '--', 'BUILD.gn')
+
+    def test_copy_uses_git_executable_modes_for_tracked_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            donor, private = root / 'donor', root / 'private'
+            donor.mkdir()
+            snapshot_git(donor, 'init', '-q')
+            text_file = donor / 'tracked input\tfile'
+            script = donor / 'tracked-script'
+            for path in (text_file, script):
+                path.write_text('fixture\n')
+            text_file.chmod(0o644)
+            script.chmod(0o744)
+            (donor / '.gitignore').write_text('/installed-tool\n')
+            self.cli_commit(donor, 'modes fixture')
+            text_file.chmod(0o654)
+            tool = donor / 'installed-tool'
+            tool.write_text('fixture\n')
+            tool.chmod(0o610)
+            self.assertEqual(snapshot_git(donor, 'status', '--porcelain'), b'')
+            copy_source(donor, private)
+            self.assertEqual((private / text_file.name).stat().st_mode & 0o777, 0o600)
+            self.assertEqual((private / script.name).stat().st_mode & 0o777, 0o700)
+            self.assertEqual((private / tool.name).stat().st_mode & 0o777, 0o700)
+            self.assertEqual(snapshot_git(private, 'status', '--porcelain'), b'')
+
+            script.chmod(0o654)
+            dirty = root / 'dirty'
+            copy_source(donor, dirty)
+            self.assertEqual(snapshot_git(dirty, 'diff', '--summary'),
+                             b' mode change 100755 => 100644 tracked-script\n')
 
     def test_copy_has_independent_objects_metadata_source_and_outputs(self):
         with tempfile.TemporaryDirectory() as directory:

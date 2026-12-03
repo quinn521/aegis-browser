@@ -4,6 +4,7 @@ import json
 import runpy
 import subprocess
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import unittest
@@ -397,6 +398,17 @@ SuiteTwo/Variant.
             source.mkdir()
             owner = site.stat().st_uid
             (site / ".aegis-cipd.lock").touch()
+            sut.git(source, "init", "-q", "--template=")
+            hook = source / ".git/hooks/commit-msg"
+            hook.parent.mkdir()
+            hook.write_text("#!/bin/sh\nexit 0\n")
+            hook.chmod(0o755)
+
+            # Run the Linux guards with fixture mount records on any POSIX host.
+            guards = runpy.run_path(str(sut.BROWSER / "scripts/ci/android_cipd.py"))
+            guard_globals = guards["require_writable_site"].__globals__
+            linux = mock.Mock(platform="linux")
+            mounts = []
 
             lstat = Path.lstat
 
@@ -405,7 +417,7 @@ SuiteTwo/Variant.
                 if path != source:
                     return entry
                 fields = list(entry)
-                fields[4] = owner + 1
+                fields[stat.ST_UID] = owner + 1
                 return os.stat_result(fields)
 
             def build(_options, src):
@@ -426,7 +438,9 @@ SuiteTwo/Variant.
                     lock.rmdir()
                 return site
             with (mock.patch.object(sut, "resolve_chromium_root", return_value=site),
-                  mock.patch.object(sut, "sys", mock.Mock(platform="linux")),
+                  mock.patch.object(sut, "sys", linux),
+                  mock.patch.object(sut.runpy, "run_path", return_value=guards),
+                  mock.patch.dict(guard_globals, sys=linux, linux_mounts=lambda: iter(mounts)),
                   mock.patch.object(Path, "lstat", split_ownership),
                   mock.patch.object(sut, "execute_checkout", side_effect=build) as checkout):
                 with (site / ".aegis-cipd.lock").open("rb") as reader:
@@ -435,11 +449,29 @@ SuiteTwo/Variant.
                         sut.execute(None)
                 checkout.assert_not_called()
                 self.assertEqual(sut.execute(None), site)
-                self.assertEqual(sut.SITE_LEASE_FDS.get(), ())
+
+                hook.unlink()
+                sut.git(source, "config", "core.hooksPath", "custom-hooks")
+                self.assertEqual(sut.execute(None), site)
+
+                competing = site / ".aegis-ci-lock"
+                competing.mkdir()
+                with self.assertRaisesRegex(ValueError, "candidate operation"):
+                    sut.execute(None)
+                competing.rmdir()
+                mounts.append((b"0:0", Path("/"), source))
+                with self.assertRaisesRegex(ValueError, "mounted Android source"):
+                    sut.execute(None)
+                mounts.clear()
+
                 (site / ".aegis-android-sync-architecture").touch()
                 with self.assertRaisesRegex(ValueError, "restore the protected"):
                     sut.execute(None)
-                checkout.assert_called_once_with(None, source)
+                with mock.patch.object(Path, "lstat", lstat):
+                    with self.assertRaisesRegex(ValueError, "Executable Git configuration"):
+                        sut.execute(None)
+                self.assertEqual(checkout.call_args_list, [mock.call(None, source)] * 2)
+                self.assertEqual(sut.SITE_LEASE_FDS.get(), ())
 
     def test_acquire_lock_rejects_candidate_or_parallel_run(self):
         with tempfile.TemporaryDirectory() as root:

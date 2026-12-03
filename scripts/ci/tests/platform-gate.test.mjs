@@ -116,7 +116,12 @@ test('Android requires all named root fixtures on disposable Ubuntu and rejects 
   assert.equal(privileged.if, undefined);
   assert.equal(privileged['continue-on-error'], undefined);
   assert.doesNotMatch(ordinary.run, /\bsudo\b/u);
-  assert.match(privileged.run, /git archive "\$GITHUB_SHA"[^\n]+\|\n\s+sudo \/usr\/bin\/tar -x --no-same-owner/u);
+  const archive = privileged.run.match(/git archive "\$GITHUB_SHA" -- ([^\n]+) \|\n\s+sudo \/usr\/bin\/tar -x --no-same-owner/u);
+  assert.ok(archive, 'privileged fixtures must come from the tested commit archive');
+  assert.deepEqual(archive[1].split(' '), [
+    'apps/browser/scripts', 'apps/browser/config/source-identity-excludes',
+    'scripts/release', 'scripts/dev/chromium_access_gtests.py',
+  ]);
   assert.match(privileged.run, /sudo \/usr\/bin\/install -d -m 0755 -- "\$fixture_root\/home"/u);
   assert.match(privileged.run, /trap 'sudo \/usr\/bin\/rm -rf -- "\$fixture_root"' EXIT/u);
   execFileSync('bash', ['-n'], {input: privileged.run});
@@ -130,7 +135,8 @@ test('Android requires all named root fixtures on disposable Ubuntu and rejects 
     mkdirSync(ci, {recursive: true});
     mkdirSync(release, {recursive: true});
     mkdirSync(join(root, 'home'));
-    writeFileSync(join(ci, 'android_cipd_test.py'), `import os
+    const cipdModule = join(ci, 'android_cipd_test.py');
+    const cipdClasses = `import os
 from pathlib import Path
 import unittest
 class VerifiedSyncRealUidTests(unittest.TestCase):
@@ -138,23 +144,27 @@ class VerifiedSyncRealUidTests(unittest.TestCase):
         self.assertEqual(Path(os.environ['HOME']).resolve(), Path.cwd() / 'home')
         self.assertTrue(os.access(os.environ['HOME'], os.R_OK | os.X_OK))
         self.assertNotIn('AEGIS_PLATFORM_GATE_AMBIENT', os.environ)
-`);
+
+class DesktopSiteRealUidTests(unittest.TestCase):
+`;
     writeFileSync(join(ci, 'android_build_snapshot_test.py'), `import unittest
 class SnapshotTests(unittest.TestCase):
     def test_coordination_and_counter_work_through_bind_aliases_for_a_separate_builder(self): pass
     def test_distinct_accounts_cannot_change_verified_private_inputs(self): pass
     def test_real_node_cli_rejects_missing_provider_forged_seal_and_unheld_fd8(self): pass
 `);
-    const releaseModule = join(release, 'test_android_release_matrix.py');
-    const releaseCase = 'test_real_uid_legacy_reservation_refuses_cleanup_then_retries_after_admin_migration';
-    const releaseClass = `import unittest\nclass DeliveryCommandMatrix(unittest.TestCase):\n`;
+    writeFileSync(join(release, 'test_android_release_matrix.py'), `import unittest
+class DeliveryCommandMatrix(unittest.TestCase):
+    def test_real_uid_legacy_reservation_refuses_cleanup_then_retries_after_admin_migration(self): pass
+`);
+    const desktopCase = 'test_split_owner_build_apply_and_gtests_keep_the_site_lease';
     for (const [fixture, expected] of [
-      [`    def ${releaseCase}(self): pass\n`, 0],
-      [`    def ${releaseCase}(self): self.skipTest('required fixture skipped')\n`, 1],
-      [`    @unittest.expectedFailure\n    def ${releaseCase}(self): self.fail()\n`, 1],
+      [`    def ${desktopCase}(self): pass\n`, 0],
+      [`    def ${desktopCase}(self): self.skipTest('required fixture skipped')\n`, 1],
+      [`    @unittest.expectedFailure\n    def ${desktopCase}(self): self.fail()\n`, 1],
       [`    def test_wrong_name(self): pass\n`, 1],
     ]) {
-      writeFileSync(releaseModule, releaseClass + fixture);
+      writeFileSync(cipdModule, cipdClasses + fixture);
       const result = spawnSync('bash', ['-e', '-c', `
 fixture_root=$1
 python_bin="$(command -v python3)"
@@ -164,7 +174,7 @@ ${runner}`, 'fixture', root], {
         env: {...process.env, AEGIS_PLATFORM_GATE_AMBIENT: 'discard'},
       });
       assert.equal(result.status, expected, result.stderr || result.error?.message);
-      assert.match(result.stderr, /Ran 5 tests/u);
+      assert.match(result.stderr, /Ran 6 tests/u);
       if (expected) assert.match(result.stderr, /must run and pass without skips/u);
     }
   } finally {

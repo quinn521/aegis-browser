@@ -566,7 +566,7 @@ def execute(options: argparse.Namespace) -> Path:
     if not sys.platform.startswith("linux"):
         return execute_checkout(options, site / "src")
     guards = runpy.run_path(str(BROWSER / "scripts/ci/android_cipd.py"))
-    with guards["chromium_site_lock"](site, exclusive=True, android=False) as fd:
+    with guards["chromium_site_lock"](site, exclusive=True, android=False, desktop_output=True) as fd:
         guards["require_unreserved_checkout"](site, android=False)
         # GN, Ninja and the test processes retain the lease if the driver exits.
         token = SITE_LEASE_FDS.set((fd,))

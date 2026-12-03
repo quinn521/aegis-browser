@@ -398,17 +398,37 @@ else:
 
     def test_split_owner_desktop_fetch_keeps_existing_lock(self):
         inode = self.lock.stat().st_ino
+        product = self.scripts.parent
+        self.addCleanup(product.chmod, stat.S_IMODE(product.stat().st_mode))
+        product.chmod(0o555)
         for generated in (False, True):
             with self.subTest(generated=generated):
                 if generated:
                     self.config.unlink()
                 result = self.run_script('fetch-chromium.sh', '--sync-only', TEST_DEFAULT_CONFIG=str(int(generated)))
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f'Chromium tree ready at {self.source}\n'.encode(), result.stdout)
                 self.assertEqual(self.calls.read_text().splitlines(),
                                  ['getdep', 'getconfig', 'remote', 'update-index', 'update-index', 'sync'])
                 self.assertEqual(self.lock.stat().st_ino, inode)
                 self.assertTrue(self.config.is_file())
-                self.assertEqual(self.marker.read_text().strip(), str(self.site))
+                self.assertFalse(self.marker.exists())
+
+    def test_fetch_records_implicitly_discovered_checkout(self):
+        home = self.site.parent / 'home'
+        default = home / 'Projects/GCSA-aegis-build/macos'
+        default.parent.mkdir(parents=True)
+        default.symlink_to(self.site, target_is_directory=True)
+        self.env.pop('CHROMIUM_ROOT')
+        result = self.run_script('fetch-chromium.sh', '--sync-only', HOME=str(home))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.marker.read_text(), f'{self.site}\n')
+
+        default.unlink()
+        self.marker.write_text(f'{self.site}/.\n')
+        result = self.run_script('fetch-chromium.sh', '--sync-only', HOME=str(home), CHROMIUM_ROOT='')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.marker.read_text(), f'{self.site}\n')
 
     def test_split_owner_fetch_checks_registration_after_profile_selection(self):
         android_var = {'checkout_android': True}
@@ -2786,13 +2806,19 @@ PYTHON"""),
                 other_site = self.job / 'other-site'
                 other_site.mkdir()
                 alias.with_suffix('.next').symlink_to(other_site, target_is_directory=True)
+                marker = scripts.parent / '.chromium-root'
+                marker.write_text(f'{other_site}\n')
+                desktop_pin = (scripts.parent / 'CHROMIUM_COMMIT').read_text().strip()
                 moved = subprocess.run(command, env={**env, 'CHROMIUM_ROOT': str(alias),
-                                                      'TEST_MOVE_ALIAS': str(alias), 'GCLIENT_MAX_ATTEMPTS': '1'},
+                                                      'TEST_MOVE_ALIAS': str(alias), 'TEST_EXPECTED_PIN': desktop_pin,
+                                                      'GCLIENT_MAX_ATTEMPTS': '1'},
                                        capture_output=True, timeout=30)
                 self.assertEqual(moved.returncode, 0, moved.stderr)
+                self.assertIn(f'Chromium tree ready at {self.source}\n'.encode(), moved.stdout)
+                self.assertEqual(self.git('rev-parse', 'HEAD'), desktop_pin)
                 self.assertEqual(alias.resolve(), other_site)
                 self.assertEqual(list(other_site.iterdir()), [])
-                self.assertEqual((scripts.parent / '.chromium-root').read_text().strip(), str(self.site))
+                self.assertEqual(marker.read_text(), f'{other_site}\n')
 
                 moving_site = self.job / 'moving-site'
                 moving_site.mkdir()

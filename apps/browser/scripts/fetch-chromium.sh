@@ -5,6 +5,8 @@
 # Bootstraps src from GitHub (not googlesource) to avoid 100MB+ refs/changes ads.
 # Uses a shallow tag fetch + retries — full partial clones often drop mid-transfer via proxy.
 set -euo pipefail
+# common.sh exports the resolved root even when the caller relies on discovery.
+requested_chromium_root="${CHROMIUM_ROOT:-}"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 SYNC_ONLY=0
@@ -660,7 +662,9 @@ PYTHON
   run_gclient_with_retries 'gclient sync' sync_checkout
 
   require_current_site
-  echo "$CHROMIUM_ROOT" > "$MARKER"
+  if [[ -z "$requested_chromium_root" ]]; then
+    printf '%s\n' "$CHROMIUM_ROOT" > "$MARKER"
+  fi
   echo "Chromium tree ready at $CHROMIUM_ROOT/src"
   if [[ "$profile" == android ]]; then
     echo "Verify installed Android tools using apps/browser/docs/android.md#verify-cipd-tool-payloads"

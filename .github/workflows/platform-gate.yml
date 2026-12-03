@@ -111,7 +111,7 @@ jobs:
           fixture_root="$(sudo /usr/bin/mktemp -d /tmp/aegis-android-root.XXXXXX)"
           trap 'sudo /usr/bin/rm -rf -- "$fixture_root"' EXIT
           sudo /usr/bin/chmod 0755 "$fixture_root"
-          git archive "$GITHUB_SHA" -- apps/browser/scripts apps/browser/config/source-identity-excludes scripts/release |
+          git archive "$GITHUB_SHA" -- apps/browser/scripts apps/browser/config/source-identity-excludes scripts/release scripts/dev/chromium_access_gtests.py |
             sudo /usr/bin/tar -x --no-same-owner --no-same-permissions -C "$fixture_root"
           # common.sh needs HOME even with CHROMIUM_ROOT set. Both fixture UIDs can traverse it.
           sudo /usr/bin/install -d -m 0755 -- "$fixture_root/home"
@@ -131,6 +131,7 @@ jobs:
           sys.path[:0] = [str(root / "apps/browser/scripts/ci"), str(root / "scripts/release")]
           required = (
               "android_cipd_test.VerifiedSyncRealUidTests.test_verified_sync_registered_site_with_real_uids",
+              "android_cipd_test.DesktopSiteRealUidTests.test_split_owner_build_apply_and_gtests_keep_the_site_lease",
               "android_build_snapshot_test.SnapshotTests.test_coordination_and_counter_work_through_bind_aliases_for_a_separate_builder",
               "android_build_snapshot_test.SnapshotTests.test_distinct_accounts_cannot_change_verified_private_inputs",
               "android_build_snapshot_test.SnapshotTests.test_real_node_cli_rejects_missing_provider_forged_seal_and_unheld_fd8",

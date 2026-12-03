@@ -1085,7 +1085,8 @@ def site_lock_mode(site, descriptor):
 
 
 @contextmanager
-def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True, inspect_git=True, android=True):
+def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True, inspect_git=True,
+                       android=True, desktop_output=False):
     # Keep the same lock inode across syncs, including on Linux NFS mounts.
     if os.name != 'posix':
         yield None
@@ -1116,7 +1117,7 @@ def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True, inspect_
                 time.sleep(min(1, remaining))
         check_site_lock(site, descriptor, android=android)
         if exclusive:
-            require_writable_site(site, inspect_git=inspect_git)
+            require_writable_site(site, inspect_git=inspect_git, desktop_output=desktop_output)
         yield descriptor
     finally:
         os.close(descriptor)

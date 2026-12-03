@@ -579,6 +579,11 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             (patches / 'v8').mkdir(parents=True)
             (browser / 'ci-pins').mkdir()
             pin_path = browser / 'ci-pins/android.json'
+
+            def format_patch(repo):
+                return subprocess.check_output(
+                    [ci.git_executable(), '-C', str(repo), 'format-patch', '-1', '--stdout'])
+
             for repo in (product, source, v8):
                 ci.git(repo, 'init', '-q')
                 ci.git(repo, 'config', 'user.name', 'Fixture')
@@ -598,7 +603,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             for repo, folder in ((v8, patches / 'v8'), (source, patches)):
                 (repo / 'input').write_bytes(b'replayed\n')
                 ci.git(repo, 'commit', '-qm', 'outgoing patch', '--', 'input')
-                (folder / 'fixture.patch').write_text(ci.git(repo, 'format-patch', '-1', '--stdout') + '\n')
+                (folder / 'fixture.patch').write_bytes(format_patch(repo))
                 (folder / 'series').write_text('fixture.patch\n')
             ci.git(product, 'add', '.')
             ci.git(product, 'commit', '-qm', 'accepted product inputs')
@@ -608,20 +613,20 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             ci.git(v8, 'checkout', '-q', '--detach', link)
             (v8 / 'input').write_bytes(b'updated\n')
             ci.git(v8, 'commit', '-qam', 'replacement incoming patch')
-            replacement = ci.git(v8, 'format-patch', '-1', '--stdout') + '\n'
+            replacement = format_patch(v8)
             (v8 / 'input').write_bytes(b'extra\n')
             ci.git(v8, 'commit', '-qam', 'additional incoming patch')
-            extra = ci.git(v8, 'format-patch', '-1', '--stdout') + '\n'
+            extra = format_patch(v8)
             ci.git(v8, 'checkout', '-q', '--detach', outgoing_v8)
             (source / '.git/shallow').write_bytes((base + '\n').encode())
             guard = runpy.run_path(str(ci.BROWSER / 'scripts/ci/android_cipd.py'))
             with (patch.object(ci, 'ROOT', product), patch.object(ci, 'BROWSER', browser),
                   patch.object(ci.runpy, 'run_path', return_value=guard)):
                 incoming = 'f' * 40
-                (patches / 'v8/fixture.patch').write_text(replacement)
+                (patches / 'v8/fixture.patch').write_bytes(replacement)
                 ci.git(product, 'commit', '-qam', 'replace V8 patch with the same Chromium pin')
                 ci.verify_sync_v8(source, patches, base)
-                (patches / 'v8/extra.patch').write_text(extra)
+                (patches / 'v8/extra.patch').write_bytes(extra)
                 (patches / 'v8/series').write_text('fixture.patch\nextra.patch\n')
                 ci.write_json(pin_path, {'version': '158.0.8127.99', 'commit': incoming, 'patchDirectory': patches.name})
                 ci.git(product, 'add', '.')
