@@ -310,8 +310,65 @@ check_desktop_output() {
 }
 
 check_android_output() {
-  local out_dir="$SRC/out/AegisAndroid"
+  local SRC="$SRC" PATCH_DIR="$PATCH_DIR" OVERLAY_DIR="$OVERLAY_DIR"
+  local CHROMIUM_ROOT="$CHROMIUM_ROOT" original_src="$SRC"
+  local VERSION_FILE="$VERSION_FILE" COMMIT_FILE="$COMMIT_FILE"
+  local out_dir="${OUT_DIR:-$SRC/out/AegisAndroid}" private_record private_source
   local args_template="$ROOT_DIR/args/aegis-android.gn"
+  if [[ -d "$CHROMIUM_ROOT" ]]; then
+    CHROMIUM_ROOT="$(cd -P -- "$CHROMIUM_ROOT" && pwd -P)"
+    SRC="$CHROMIUM_ROOT/src"
+    if [[ "$out_dir" == "$original_src/out/"* ]]; then
+      out_dir="$SRC/out/${out_dir#"$original_src/out/"}"
+    fi
+  fi
+  # Resolve private provenance before inspecting even a stale public APK. Keep
+  # the shared (or inherited exclusive) site lease through all output checks.
+  if [[ -e "$CHROMIUM_ROOT/.gclient" || -e "$CHROMIUM_ROOT/.aegis-cipd.lock" || -e "$CHROMIUM_ROOT/.aegis-android-site.json" ]]; then
+    if ! lock_chromium_cipd_site shared; then
+      fail "Android site read lease unavailable"
+      return
+    fi
+    if ! private_record="$(python3 - "$ROOT_DIR/scripts/ci" "$CHROMIUM_ROOT" "$out_dir" "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from android_build_snapshot import private_retirement_preflight
+record = private_retirement_preflight(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+print('private' if record is not None else 'legacy')
+PY
+)"; then
+      fail "Android private provenance/root unavailable"
+      return
+    fi
+    if [[ "$private_record" == private || -n "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" ]]; then
+      local helper="$ROOT_DIR/scripts/ci/android_build_snapshot.py"
+      if ! private_source="$(python3 "$helper" --site "$CHROMIUM_ROOT" --output "$out_dir" \
+        --parent "$AEGIS_ANDROID_PRIVATE_BUILD_ROOT" --resolve source)" ||
+         ! out_dir="$(python3 "$helper" --site "$CHROMIUM_ROOT" --output "$out_dir" \
+        --parent "$AEGIS_ANDROID_PRIVATE_BUILD_ROOT" --resolve output)"; then
+        fail "Android retained private source/output unavailable"
+        return
+      fi
+      SRC="$private_source"
+      if ! git -C "$SRC" rev-parse --verify HEAD >/dev/null 2>&1; then
+        fail "Android private source HEAD unavailable"
+        return
+      fi
+      PATCH_DIR="$ROOT_DIR/$(python3 -ISB -c 'import json,sys; print(json.load(open(sys.argv[1]))["patchDirectory"])' "$ROOT_DIR/ci-pins/android.json")"
+      OVERLAY_DIR="$PATCH_DIR/v8"
+      VERSION_FILE="$ROOT_DIR/ci-pins/android.json"
+      COMMIT_FILE="$VERSION_FILE"
+      if [[ ! -d "$out_dir" || -L "$out_dir" || ! -f "$out_dir/apks/ChromePublic.apk" || -L "$out_dir/apks" || -L "$out_dir/apks/ChromePublic.apk" ]]; then
+        fail "Android private artifact unavailable: $out_dir"
+        return
+      fi
+      if [[ -L "$out_dir/args.gn" ]]; then
+        fail "Android private args.gn must be a real file"
+        return
+      fi
+    fi
+  fi
   local args_file="$out_dir/args.gn"
   local apk="$out_dir/apks/ChromePublic.apk"
   local apk_type

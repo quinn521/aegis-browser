@@ -170,6 +170,7 @@ sys.path.insert(0, sys.argv[1])
 from android_build_snapshot import registry_path
 site, storage = map(Path, sys.argv[2:])
 path = registry_path(site, site / 'src/out/AegisAndroid', storage)
+path.with_suffix('.fixture-original').write_bytes(path.read_bytes())
 record = json.loads(path.read_bytes())
 record['jobName'] = 'android-build-other'
 path.write_text(json.dumps(record))
@@ -182,9 +183,10 @@ python3 - "$SCRIPT_DIR/ci" "$PRIVATE_SITE" "$PRIVATE_JOB" <<'PY'
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
-from android_build_snapshot import record_snapshot
+from android_build_snapshot import registry_path
 site, job = map(Path, sys.argv[2:])
-record_snapshot(site, site / 'src/out/AegisAndroid', job, {'sourceVerified': True})
+path = registry_path(site, site / 'src/out/AegisAndroid', job.parent)
+path.write_bytes(path.with_suffix('.fixture-original').read_bytes())
 PY
 env PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$PRIVATE_SITE" \
   AEGIS_ANDROID_PRIVATE_BUILD_ROOT="$PRIVATE_STORAGE" \

@@ -187,9 +187,16 @@ class VerifiedSyncRealUidTests(unittest.TestCase):
             original = "solutions = [{'name': 'src', 'url': 'https://chromium.googlesource.com/chromium/src.git'}]\n"
 
             def reset_config():
-                config.write_text(original)
-                os.chown(config, 24001, 24001)
-                config.chmod(0o640)
+                # Avoid O_CREAT on an existing sync-owned file in the sticky site.
+                flags = os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW
+                try:
+                    fd = os.open(config, flags)
+                except FileNotFoundError:
+                    fd = os.open(config, flags | os.O_CREAT | os.O_EXCL, 0o640)
+                with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                    stream.write(original)
+                    os.fchown(stream.fileno(), 24001, 24001)
+                    os.fchmod(stream.fileno(), 0o640)
 
             reset_config()
             scripts = root / 'drivers/scripts'
@@ -279,6 +286,38 @@ exec(compile(sys.stdin.read(), '<verified-sync>', 'exec'))
             self.assertIn('src/third_party/wayland-protocols/gtk', values['solutions'][0]['custom_deps'])
             self.assertEqual((config.stat().st_uid, config.stat().st_gid, stat.S_IMODE(config.stat().st_mode)),
                              (24001, 24001, 0o640))
+            reset_config()
+            # The supported sticky-root layout also permits a builder-owned
+            # lock. Linux protected_regular must not require policy changes.
+            os.chown(lock, 24002, 24003)
+            inode = lock.stat().st_ino
+            result = run_as(24001)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for mode in ('shared', 'exclusive'):
+                result = run_as(24001, argv=['bash', '-c',
+                    'source "$1" && lock_chromium_cipd_site "$2" false',
+                    'fixture', str(scripts / 'common.sh'), mode])
+                self.assertEqual(result.returncode, 0, result.stderr)
+            lock_probe = '''import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from android_cipd import chromium_site_lock, site_lock_mode
+site = Path(sys.argv[2])
+policy = int(Path('/proc/sys/fs/protected_regular').read_text())
+if policy:
+    try: fd = os.open(site / '.aegis-cipd.lock', os.O_CREAT | os.O_RDWR, 0o666)
+    except PermissionError: pass
+    else:
+        os.close(fd)
+        raise AssertionError('sticky-root fixture did not exercise protected_regular')
+for exclusive in (False, True):
+    with chromium_site_lock(site, exclusive=exclusive, inspect_git=False) as fd:
+        assert site_lock_mode(site, fd) == ('exclusive' if exclusive else 'shared')
+'''
+            result = run_as(24001, argv=[sys.executable, '-B', '-c', lock_probe,
+                                        str(scripts / 'ci'), str(site)])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((lock.stat().st_ino, lock.stat().st_uid), (inode, 24002))
             reset_config()
             before, info = config.read_bytes(), config.stat()
             denied = run_as(24002)
@@ -3272,6 +3311,99 @@ deps = {'src/tool': {'dep_type': 'cipd', 'packages': [
             for directory in ('src/third_party/hamcrest/cipd', 'src/third_party/aosp_dalvik/cipd'):
                 self.assertEqual(directory in packages, profile == 'internal')
             self.assertEqual(cipd.BUNDLETOOLS in packages, profile == 'aab')
+
+
+@unittest.skipUnless(os.name == 'posix', 'POSIX locks')
+class SiteLockOpenTests(unittest.TestCase):
+    def test_existing_lock_never_requests_creation_or_write_access(self):
+        with tempfile.TemporaryDirectory() as directory:
+            site = Path(directory).resolve()
+            lock = site / '.aegis-cipd.lock'
+            lock.touch(mode=0o444)
+            real_open = os.open
+            flags = []
+
+            def opened(path, mode, *args, **kwargs):
+                if Path(path) == lock:
+                    flags.append(mode)
+                return real_open(path, mode, *args, **kwargs)
+
+            with patch.object(cipd.os, 'open', side_effect=opened):
+                for exclusive in (False, True):
+                    with cipd.chromium_site_lock(site, exclusive=exclusive, inspect_git=False):
+                        pass
+            self.assertTrue(flags)
+            self.assertTrue(all(not value & (os.O_CREAT | os.O_WRONLY | os.O_RDWR) for value in flags))
+            self.assertTrue(all(value & os.O_NOFOLLOW for value in flags))
+
+    def test_legacy_creator_retries_an_exclusive_creation_race(self):
+        with tempfile.TemporaryDirectory() as directory:
+            site = Path(directory).resolve()
+            lock = site / '.aegis-cipd.lock'
+            real_open = os.open
+            attempts = []
+
+            def opened(path, flags, *args, **kwargs):
+                if Path(path) == lock:
+                    attempts.append(flags)
+                    if flags & os.O_CREAT:
+                        os.close(real_open(lock, os.O_CREAT | os.O_EXCL | os.O_RDONLY, 0o600))
+                        raise FileExistsError('competing legacy creator won')
+                return real_open(path, flags, *args, **kwargs)
+
+            with patch.object(cipd.os, 'open', side_effect=opened):
+                descriptor = cipd.open_site_lock(site, create=True)
+            os.close(descriptor)
+            self.assertEqual(len(attempts), 3)
+            self.assertEqual(bool(attempts[1] & os.O_EXCL), True)
+            self.assertFalse(attempts[-1] & os.O_CREAT)
+
+    def test_registered_missing_or_redirected_lock_is_never_created(self):
+        with tempfile.TemporaryDirectory() as directory:
+            site = Path(directory).resolve()
+            lock = site / '.aegis-cipd.lock'
+            with patch.object(cipd, 'site_registration', return_value={'schemaVersion': 1}):
+                with self.assertRaisesRegex(ValueError, 'provision'):
+                    cipd.open_site_lock(site, create=True)
+            self.assertFalse(os.path.lexists(lock))
+            target = site / 'target'
+            target.touch()
+            lock.symlink_to(target)
+            with self.assertRaises(OSError):
+                cipd.open_site_lock(site, create=True)
+
+    def test_replacement_after_open_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            site = Path(directory).resolve()
+            lock = site / '.aegis-cipd.lock'
+            lock.touch()
+            original = cipd.check_site_lock
+
+            def replaced(path, descriptor):
+                lock.rename(site / 'old-lock')
+                lock.touch()
+                original(path, descriptor)
+
+            with patch.object(cipd, 'check_site_lock', side_effect=replaced):
+                with self.assertRaisesRegex(ValueError, 'lock changed'):
+                    cipd.open_site_lock(site)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux inherited flock observation')
+    def test_inherited_mode_rejects_open_unlocked_fd_and_preserves_exclusion(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as directory:
+            site = Path(directory).resolve()
+            lock = site / '.aegis-cipd.lock'
+            lock.touch()
+            with lock.open('rb') as stream:
+                with self.assertRaisesRegex(ValueError, 'no verifiable flock'):
+                    cipd.site_lock_mode(site, stream.fileno())
+                for mode, expected in ((fcntl.LOCK_SH, 'shared'), (fcntl.LOCK_EX, 'exclusive')):
+                    fcntl.flock(stream, mode)
+                    self.assertEqual(cipd.site_lock_mode(site, stream.fileno()), expected)
+                    with lock.open('rb') as probe, self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertEqual(cipd.site_lock_mode(site, stream.fileno()), expected)
 
 
 if __name__ == '__main__':

@@ -603,7 +603,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 'autoninja': '#!/bin/bash\nexit 0\n',
             }
             for name, contents in commands.items():
-                path = depot / name
+                path = chromium / 'src/buildtools/linux64/gn' if name == 'gn' else depot / name
+                path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(contents)
                 path.chmod(0o755)
             for run_id, arch, experimental, allowed, expected in (

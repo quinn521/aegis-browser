@@ -1004,6 +1004,50 @@ def read_site(site):
     return chromium_site_lock(site, exclusive=False)
 
 
+def open_site_lock(site, *, create=False):
+    """Open existing locks without O_CREAT (including protected sticky roots)."""
+    registration = site_registration(site)
+    lock = site / '.aegis-cipd.lock'
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    while True:
+        try:
+            descriptor = os.open(lock, flags)
+            break
+        except FileNotFoundError as error:
+            if not create or registration is not None:
+                raise ValueError(f'Have the sync account provision the Chromium site lock: {lock}') from error
+            # Only the exclusive creator of a confirmed legacy site may create.
+            if site_registration(site) is not None:
+                raise ValueError('Registered Chromium site requires its existing lock')
+            try:
+                descriptor = os.open(lock, flags | os.O_CREAT | os.O_EXCL, 0o666)
+                break
+            except FileExistsError:
+                continue
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError(f'Invalid Chromium site lock: {lock}')
+        check_site_lock(site, descriptor)
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def site_lock_mode(site, descriptor):
+    """Observe an inherited Linux flock without acquiring or converting it."""
+    if descriptor is None or not sys.platform.startswith('linux'):
+        raise ValueError('Private Android identity requires a verifiable Linux site flock')
+    check_site_lock(site, descriptor)
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        raise ValueError('Invalid inherited Chromium site descriptor')
+    with open(f'/proc/self/fdinfo/{descriptor}') as stream:
+        modes = [line.split()[4] for line in stream if line.startswith('lock:') and ' FLOCK ' in line]
+    if modes not in (['READ'], ['WRITE']):
+        raise ValueError('Inherited Chromium site descriptor has no verifiable flock')
+    return 'shared' if modes == ['READ'] else 'exclusive'
+
+
 @contextmanager
 def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True, inspect_git=True):
     # Keep the same lock inode across syncs, including on Linux NFS mounts.
@@ -1011,17 +1055,13 @@ def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True, inspect_
         yield None
         return
     import fcntl
-    site_registration(site)
     lock = site / '.aegis-cipd.lock'
     try:
-        access = os.O_RDWR if exclusive else os.O_RDONLY
-        if exclusive and create:
-            access |= os.O_CREAT
-        descriptor = os.open(lock, access | os.O_NONBLOCK | os.O_NOFOLLOW, 0o666)
-    except FileNotFoundError as error:
-        if exclusive and not create:
+        descriptor = open_site_lock(site, create=exclusive and create)
+    except ValueError as error:
+        if exclusive and not create and isinstance(error.__cause__, FileNotFoundError):
             raise ValueError(f'Use the registered producer site with its existing Chromium lock: {site}') from error
-        raise ValueError(f'Have the sync account provision the Chromium site lock before verification: {lock}') from error
+        raise
     except PermissionError as error:
         raise ValueError(f'Chromium site lock requires read access for the verification account: {lock}') from error
     try:

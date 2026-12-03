@@ -106,6 +106,11 @@ if [[ -n "$packaging_site" && ( "$private_record" == private || -n "${AEGIS_ANDR
   }
   SRC="$(resolve_snapshot source)"
   OUT="$(resolve_snapshot output)"
+  VERSION="$(python3 -ISB -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT_DIR/ci-pins/android.json")"
+  if ! safe_path_component "$VERSION"; then
+    echo "Unsafe Android pin version." >&2
+    exit 1
+  fi
 fi
 if [[ ! -d "$OUT" || -L "$OUT" ]]; then
   echo "Android package OUT_DIR must be an existing real directory: $OUT" >&2
@@ -252,7 +257,10 @@ identity_args=(
   --artifact "$STAGED_APK"
   --artifact "$STAGED_ALIAS"
 )
-if [[ "${AEGIS_ALLOW_DIRTY_IDENTITY:-0}" == "1" ]]; then
+if [[ -n "$snapshot_output" ]]; then
+  identity_args+=(--android-site "$packaging_site" --android-output "$snapshot_output"
+    --android-private-root "$AEGIS_ANDROID_PRIVATE_BUILD_ROOT")
+elif [[ "${AEGIS_ALLOW_DIRTY_IDENTITY:-0}" == "1" ]]; then
   identity_args+=(--allow-dirty)
 fi
 CHROMIUM_SRC="$SRC" AEGIS_IDENTITY_TARGET=android node "$ROOT_DIR/scripts/write-build-identity.mjs" "${identity_args[@]}"

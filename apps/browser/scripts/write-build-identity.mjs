@@ -393,13 +393,95 @@ function normalizedGnArgs(gnPath, value) {
   return runWithInput(gnPath, ['format', '--stdin'], repoRoot, value);
 }
 
-function collectSourceSnapshot(outDir) {
+function resolveAndroidIdentity(selectors) {
+  // The trusted Python helper authenticates live records. FD 8 must remain the
+  // same open-file description; the helper inspects rather than converts it.
+  const result = spawnSync('python3', [
+    '-B', join(scriptDir, 'ci/android_build_snapshot.py'),
+    '--site', selectors.androidSite, '--output', selectors.androidOutput,
+    '--parent', selectors.androidPrivateRoot, '--resolve', 'identity',
+  ], {
+    encoding: 'utf8', env: {...process.env, DEPOT_TOOLS_UPDATE: '0'},
+    stdio: ['ignore', 'pipe', 'pipe', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', 8],
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  assert(result.status === 0,
+    `private Android identity failed: ${result.stderr?.trim() || result.error?.message || result.status}`);
+  return JSON.parse(result.stdout);
+}
+
+function collectAndroidSourceSnapshot(chromiumSrc, outDir, selectors, resolveIdentity) {
+  const evidence = resolveIdentity(selectors);
+  assert(evidence.source === chromiumSrc && evidence.output === outDir && evidence.profile === 'apk',
+    'private Android source/output/profile differs from the retained identity');
+  const product = gitIdentity(repoRoot);
+  assert(!product.dirty && product.sha === evidence.productCommit && product.tree === evidence.productTree,
+    'private Android identity requires the same clean product commit/tree');
+  const pin = JSON.parse(readFileSync(join(browserRoot, 'ci-pins/android.json'), 'utf8'));
+  const verified = evidence.verified;
+  assert(verified.platform === 'android' && verified.chromiumBase === pin.commit &&
+    verified.patchDirectory === pin.patchDirectory, 'sealed Android pin/patch identity mismatch');
+  const patchRoot = realpathSync(join(browserRoot, pin.patchDirectory));
+  assert(pathIsInside(browserRoot, patchRoot), 'Android patches escape browser root');
+  const v8Source = realpathSync(join(chromiumSrc, 'v8'));
+  const v8Base = run('git', ['rev-parse', `${pin.commit}:v8`], chromiumSrc);
+  const gnPath = gnToolPath(chromiumSrc);
+  const argsPath = join(browserRoot, 'args/aegis-android.gn');
+  const source = projectAndroidSource(evidence, pin, {
+    v8Base, v8Head: run('git', ['rev-parse', 'HEAD'], v8Source),
+    v8Patches: collectPatchEvidence(v8Source, v8Base, join(patchRoot, 'v8'), 'V8'),
+    patches: collectPatchEvidence(chromiumSrc, pin.commit, patchRoot),
+    releaseArgsTemplate: fileEvidence(argsPath), buildDrivers: buildDriverEvidence(),
+  });
+  const build = {
+    target: 'chrome_public_apk', outDir: relative(chromiumSrc, outDir).split(sep).join('/'),
+    expectedGnArgsSha256: sha256Buffer(normalizedGnArgs(gnPath, readFileSync(argsPath, 'utf8'))),
+    host: {platform: process.platform, architecture: process.arch, osRelease: osRelease(), node: process.version},
+    toolchain: {
+      git: run('git', ['--version'], repoRoot),
+      clang: toolIdentity('Chromium clang', join(chromiumSrc, 'third_party/llvm-build/Release+Asserts/bin/clang')),
+      lld: linkerIdentity(join(chromiumSrc, 'third_party/llvm-build/Release+Asserts')),
+      gn: toolIdentity('Chromium GN', gnPath),
+      ninja: toolIdentity('Chromium Ninja', join(chromiumSrc, 'third_party/ninja/ninja')),
+    },
+  };
+  return {source, build, inputSha256: sha256Buffer(canonical({source, build}))};
+}
+
+// Internal projection boundary: evidence is supplied only by the trusted
+// resolver in production. Self-tests can exercise the real snapshot writer
+// with synthetic verified evidence without adding a runtime trust flag.
+function projectAndroidSource(evidence, pin, details) {
+  const verified = evidence.verified;
+  assert(evidence.profile === 'apk' && verified.platform === 'android' &&
+    verified.chromiumBase === pin.commit && verified.patchDirectory === pin.patchDirectory,
+  'sealed Android pin/patch/profile identity mismatch');
+  for (const value of [evidence.productCommit, evidence.productTree,
+    verified.sourceHead, verified.chromiumTree, verified.v8Tree, details.v8Base, details.v8Head]) {
+    assert(/^[0-9a-f]{40}$/u.test(value), 'invalid verified Android Git identity');
+  }
+  assert(/^[0-9a-f]{64}$/u.test(evidence.inputSealSha256), 'invalid Android input seal');
+  return {
+    root: {sha: evidence.productCommit, tree: evidence.productTree, dirty: false},
+    chromium: {sha: verified.sourceHead, tree: verified.chromiumTree, dirty: false},
+    v8: {base: details.v8Base,
+      checkout: {sha: details.v8Head, tree: verified.v8Tree, dirty: false}, patches: details.v8Patches},
+    chromiumBase: pin.commit, chromiumVersion: pin.version, patches: details.patches,
+    privateAndroid: {profile: 'apk', inputSealSha256: evidence.inputSealSha256},
+    releaseArgsTemplate: details.releaseArgsTemplate, buildDrivers: details.buildDrivers,
+  };
+}
+
+function collectSourceSnapshot(outDir, selectors = {}, resolveIdentity = resolveAndroidIdentity) {
   const resolvedOutDir = realpathSync(outDir);
   const chromiumSrc = configuredChromiumSource();
   assert(
     pathIsInside(chromiumSrc, resolvedOutDir),
     `out-dir must be inside Chromium source: ${resolvedOutDir}`,
   );
+  if (selectors.androidSite) {
+    return collectAndroidSourceSnapshot(chromiumSrc, resolvedOutDir, selectors, resolveIdentity);
+  }
   const chromiumBase = readFileSync(join(browserRoot, 'CHROMIUM_COMMIT'), 'utf8').trim();
   assert(/^[0-9a-f]{40}$/u.test(chromiumBase), 'CHROMIUM_COMMIT is invalid');
   const v8Source = realpathSync(join(chromiumSrc, 'v8'));
@@ -483,8 +565,8 @@ function buildLogEvidence(outDir) {
   return existsSync(path) ? fileEvidence(path) : null;
 }
 
-function collectBuildGraphSnapshot(outDir) {
-  const input = collectSourceSnapshot(outDir);
+function collectBuildGraphSnapshot(outDir, selectors, collectSource = collectSourceSnapshot) {
+  const input = collectSource(outDir, selectors);
   const resolvedOutDir = realpathSync(outDir);
   const chromiumSrc = configuredChromiumSource();
   const gnArgsPath = join(resolvedOutDir, 'args.gn');
@@ -683,6 +765,11 @@ function parseArgs(argv) {
     } else if (arg === '--out-dir') {
       parsed.outDir = resolve(nextValue(argv, index, arg));
       index += 1;
+    } else if (['--android-site', '--android-output', '--android-private-root'].includes(arg)) {
+      const key = {'--android-site': 'androidSite', '--android-output': 'androidOutput',
+        '--android-private-root': 'androidPrivateRoot'}[arg];
+      parsed[key] = resolve(nextValue(argv, index, arg));
+      index += 1;
     } else if (arg === '--artifact-root') {
       parsed.artifactRoot = resolve(nextValue(argv, index, arg));
       index += 1;
@@ -714,6 +801,12 @@ function parseArgs(argv) {
       /^[0-9a-f]{64}$/u.test(parsed.parentManifestSha256),
       '--parent-manifest-sha256 must be 64 lowercase hexadecimal characters',
     );
+  }
+  if (parsed.androidSite || parsed.androidOutput || parsed.androidPrivateRoot) {
+    assert(parsed.androidSite && parsed.androidOutput && parsed.androidPrivateRoot &&
+      parsed.phase === 'snapshot' && process.env.AEGIS_IDENTITY_TARGET === 'android' &&
+      !parsed.allowDirty && !parsed.selfTest && !parsed.parentManifest,
+    'private Android selectors require Android snapshot only, all selectors, and no dirty override');
   }
   return parsed;
 }
@@ -1031,12 +1124,12 @@ function verifyBuild(args) {
   };
 }
 
-function snapshotArtifacts(args) {
+function snapshotArtifacts(args, collectSource = collectSourceSnapshot) {
   assert(
     args.output && args.outDir && args.artifacts.length > 0,
     'snapshot requires --output, --out-dir and --artifact',
   );
-  const snapshot = collectBuildGraphSnapshot(args.outDir);
+  const snapshot = collectBuildGraphSnapshot(args.outDir, args, collectSource);
   qualificationFor(snapshot, args.allowDirty);
   const artifactRoot = args.artifactRoot ?? args.outDir;
   const artifacts = args.artifacts.map((path) => artifactEvidence(artifactRoot, path));
@@ -1104,6 +1197,98 @@ function runSelfTest() {
     }
   };
   try {
+    record('private Android snapshot projects sealed evidence and staged APK hashes', () => {
+      const source = join(root, 'private-src');
+      const out = join(source, 'out/AegisAndroid-2');
+      const staging = join(root, 'staged');
+      mkdirSync(out, {recursive: true});
+      mkdirSync(staging);
+      chmodSync(source, 0o700);
+      const gn = gnToolPath(source);
+      mkdirSync(dirname(gn), {recursive: true});
+      writeFileSync(gn, '#!/bin/sh\ncat\n', {mode: 0o700});
+      writeFileSync(join(out, 'args.gn'), 'is_component_build = false\n');
+      writeFileSync(join(out, 'build.ninja'), '# synthetic graph\n');
+      const pin = JSON.parse(readFileSync(join(browserRoot, 'ci-pins/android.json'), 'utf8'));
+      assert(pin.commit !== readFileSync(join(browserRoot, 'CHROMIUM_COMMIT'), 'utf8').trim(),
+        'fixture must exercise divergent desktop/Android pins');
+      const evidence = {profile: 'apk', productCommit: 'a'.repeat(40), productTree: 'b'.repeat(40),
+        inputSealSha256: 'c'.repeat(64), verified: {platform: 'android', chromiumBase: pin.commit,
+          patchDirectory: pin.patchDirectory, sourceHead: 'd'.repeat(40),
+          chromiumTree: 'e'.repeat(40), v8Tree: 'f'.repeat(40)}};
+      const details = {v8Base: '1'.repeat(40), v8Head: '2'.repeat(40),
+        patches: {directory: pin.patchDirectory}, v8Patches: {directory: `${pin.patchDirectory}/v8`},
+        releaseArgsTemplate: {sha256: '3'.repeat(64)}, buildDrivers: []};
+      const collectSource = () => {
+        const projected = projectAndroidSource(evidence, pin, details);
+        const build = {target: 'chrome_public_apk', outDir: 'out/AegisAndroid-2',
+          expectedGnArgsSha256: sha256Buffer('is_component_build = false\n')};
+        return {source: projected, build, inputSha256: sha256Buffer(canonical({source: projected, build}))};
+      };
+      const artifacts = ['private.apk', 'GCSA-aegis.apk'].map((name) => join(staging, name));
+      for (const path of artifacts) writeFileSync(path, 'synthetic retained APK bytes');
+      const output = join(staging, 'identity.json');
+      const savedSource = process.env.CHROMIUM_SRC;
+      process.env.CHROMIUM_SRC = source;
+      try {
+        const result = snapshotArtifacts({outDir: out, artifactRoot: staging, artifacts, output}, collectSource);
+        const loaded = readDocument(output);
+        const doc = loaded.document;
+        assert(result.sourceArtifactBinding === false && doc.binding.sourceArtifactBinding === false &&
+          doc.binding.trustedBuildAttestation === false && doc.qualification === 'diagnostic-only',
+        'snapshot overstated artifact/attestation proof');
+        assert(doc.source.chromiumBase === pin.commit && doc.source.chromiumVersion === pin.version &&
+          doc.source.patches.directory === pin.patchDirectory && !doc.source.overlay,
+        'Android identity used desktop inputs');
+        assert(doc.source.privateAndroid.inputSealSha256 === evidence.inputSealSha256,
+          'input seal was lost during projection');
+        assert(doc.build.expectedGnArgsMatch === true && doc.artifacts.length === 2,
+          'graph/staged artifact evidence missing');
+        for (const entry of doc.artifacts) {
+          assert(entry.sha256 === sha256File(join(staging, entry.relativePath)), 'staged APK digest mismatch');
+        }
+        assert((statSync(source).mode & 0o777) === 0o700, 'private source permissions changed');
+        for (const change of [{profile: 'aab'}, {productCommit: 'invalid'},
+          {verified: {...evidence.verified, chromiumBase: '0'.repeat(40)}}]) {
+          let rejected = false;
+          try { projectAndroidSource({...evidence, ...change}, pin, details); }
+          catch (error) { rejected = error instanceof IdentityError; }
+          assert(rejected, 'mismatched verified evidence was projected');
+        }
+      } finally {
+        if (savedSource === undefined) delete process.env.CHROMIUM_SRC;
+        else process.env.CHROMIUM_SRC = savedSource;
+      }
+    });
+    record('private Android selectors cannot authorize other phases or dirty overrides', () => {
+      const target = process.env.AEGIS_IDENTITY_TARGET;
+      process.env.AEGIS_IDENTITY_TARGET = 'android';
+      try {
+        const selectors = ['--android-site', root, '--android-output', root, '--android-private-root', root];
+        parseArgs(['--phase', 'snapshot', ...selectors]);
+        for (const suffix of [['--phase', 'begin'], ['--allow-dirty'], ['--sourceVerified'], ['--self-test']]) {
+          let rejected = false;
+          try { parseArgs([...selectors, ...suffix]); }
+          catch (error) { rejected = error instanceof IdentityError; }
+          assert(rejected, 'runtime identity bypass accepted');
+        }
+      } finally {
+        if (target === undefined) delete process.env.AEGIS_IDENTITY_TARGET;
+        else process.env.AEGIS_IDENTITY_TARGET = target;
+      }
+    });
+    record('private Android resolver must return the exact source/output/profile', () => {
+      for (const evidence of [
+        {source: `${root}/wrong`, output: root, profile: 'apk'},
+        {source: root, output: `${root}/wrong`, profile: 'apk'},
+        {source: root, output: root, profile: 'aab'},
+      ]) {
+        let rejected = false;
+        try { collectAndroidSourceSnapshot(root, root, {}, () => evidence); }
+        catch (error) { rejected = error instanceof IdentityError; }
+        assert(rejected, 'mismatched retained path/profile accepted');
+      }
+    });
     record('链接器入口名保留，真实二进制变化可被检测', () => {
       const directory = join(root, 'linker');
       mkdirSync(join(directory, 'bin'), {recursive: true});

@@ -35,6 +35,8 @@ Android 建置需要獨立的非特權建置帳號，並設定 `AEGIS_ANDROID_PR
 
 打包透過 builder 所有的 registry 定位保留的 `android-build-*` job，讀取私有 APK/AAB 與符號並計算摘要；註冊站點的 `src/out` 用於生命週期管理。保留私有原始碼、輸出及 builder 所有的協調 provenance，直到套件已登記。只有封存套件成功登記後才可退役產物。私有作業缺少 `AEGIS_ANDROID_PRIVATE_BUILD_ROOT` 時，必須在公共輸出/spool 清理或釋放 reservation 前拒絕，私有清理中斷後也一樣。還原原私有根目錄與掛載後重試；持久清理證明保留到公共輸出、spool 和 reservation 全部清理成功。失敗、取消或中斷的作業繼續保留證據供核對。
 
+若某個 APK 輸出鍵已有私有 registry 或 provenance 記錄，就不能在該鍵下重新建置或替換產物，也不能覆寫保留的 registry 或 provenance。請選擇一個符合安全命名規則、且為 `src/out` 的全新實體直接子目錄，並在建置、打包和狀態查詢中使用同一個 `OUT_DIR`，例如先執行 `OUT_DIR="$CHROMIUM_ROOT/src/out/AegisAndroid-2" pnpm --filter @gcsa-aegis/browser build:android`，再執行 `OUT_DIR="$CHROMIUM_ROOT/src/out/AegisAndroid-2" pnpm --filter @gcsa-aegis/browser package:android`。安全的 APK 名稱只能包含英文字母、數字、點、底線和連字號，必須以英文字母或數字開頭，最多 64 個字元，且不能包含 `..`。`AegisAndroidDelivery-*` 名稱保留給已獲准入的 AAB 路由。既有記錄、APK 和失敗的私有作業均須保留；選擇新輸出不會刪除它們。私有 APK 身分快照使用 Android 固定基線（pin）/版本與已封存輸入；這些快照僅供診斷，不構成編譯、裝置或發行驗收證明。
+
 ## 受支援的建置環境
 
 Chromium Android client 不能直接在 macOS 或 Windows 上建置。本專案需要獨立的 Linux checkout 與固定版本的 **x86-64 工具鏈**，並符合：

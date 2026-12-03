@@ -88,15 +88,22 @@ lock_chromium_cipd_site() {
     exec 8<&"$inherited"- || return 1
     export AEGIS_CHROMIUM_SITE_LOCK_FD=8
   elif [[ "$inherited" != 8 && ! "$site_lock" -ef /dev/fd/8 ]]; then
-    if [[ "$mode" == shared ]]; then
-      if [[ ! -f "$site_lock" ]]; then
+    if [[ ! -f "$site_lock" ]]; then
+      if [[ "$mode" == shared ]]; then
         echo "Have the sync account provision the Chromium site lock before packaging: $site_lock" >&2
         return 1
       fi
-      exec 8< "$site_lock" || return 1
-    else
-      exec 8<> "$site_lock" || return 1
+      python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" <<'PYTHON' || return 1
+from pathlib import Path
+from runpy import run_path
+import os
+import sys
+checks = run_path(sys.argv[1])
+descriptor = checks['open_site_lock'](Path(sys.argv[2]), create=True)
+os.close(descriptor)
+PYTHON
     fi
+    exec 8< "$site_lock" || return 1
   fi
   held_mode="$(python3 -ISB - "$site_lock" "$mode" "$reused" "${AEGIS_CHROMIUM_SITE_LOCK_MODE:-}" <<'PYTHON'
 import fcntl
@@ -107,6 +114,13 @@ import sys
 entry = os.fstat(8)
 if not stat.S_ISREG(entry.st_mode) or not os.path.samestat(entry, os.lstat(sys.argv[1])):
     sys.exit(f'Invalid Chromium site lock: {sys.argv[1]}')
+# Reopen without following links and compare the actual descriptor/inode.
+probe = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+try:
+    if not os.path.samestat(entry, os.fstat(probe)):
+        sys.exit('Chromium site lock changed while opening')
+finally:
+    os.close(probe)
 requested, reused, hint = sys.argv[2:]
 mode = requested
 if reused == "1":

@@ -16,12 +16,12 @@ import sys
 
 if __package__:
     from .android_cipd import private_job_directory, require_external_snapshot, source_query
-    from .android_cipd import check_site_lock, trusted_build_directory
+    from .android_cipd import check_site_lock, site_lock_mode, trusted_build_directory
     from .android_cipd import read_package_pins, required_packages, verify_installation
     from .android_cipd import site_coordination, site_coordination_id
 else:
     from android_cipd import private_job_directory, require_external_snapshot, source_query
-    from android_cipd import check_site_lock, trusted_build_directory
+    from android_cipd import check_site_lock, site_lock_mode, trusted_build_directory
     from android_cipd import read_package_pins, required_packages, verify_installation
     from android_cipd import site_coordination, site_coordination_id
 
@@ -184,7 +184,13 @@ def create_snapshot(site, parent, *, minimum_free_gib=80, admission=None, descri
     state['syncAdmission'] = admission
     private = (job / 'src').stat()
     state.update(privateSourceDevice=private.st_dev, privateSourceInode=private.st_ino)
-    (job / 'origin.json').write_text(json.dumps(state), encoding='utf-8')
+    descriptor = os.open(job / 'origin.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        json.dump(state, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    flush_directory(job)
     return job
 
 
@@ -216,7 +222,7 @@ def private_provenance_path(site, output):
     return site_coordination(Path(site)) / ('.aegis-private-build-' + name + '.json')
 
 
-def write_private_provenance(site, output, record):
+def write_private_provenance(site, output, record, *, replace=True):
     path = private_provenance_path(site, output)
     fd, temporary = tempfile.mkstemp(prefix='.private-provenance-', dir=path.parent)
     try:
@@ -224,7 +230,10 @@ def write_private_provenance(site, output, record):
             json.dump(record, stream)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        if replace:
+            os.replace(temporary, path)
+        else:
+            os.link(temporary, path)
         flush_directory(path.parent)
     finally:
         if os.path.lexists(temporary):
@@ -278,20 +287,59 @@ def record_snapshot(site, output, job, verified):
              'siteId': (site_coordination_id(Path(site)) if site_coordination(Path(site)) != Path(site) else None),
              'outputName': relative.as_posix()}
     path = registry_path(site, output, job.parent)
-    temporary = path.with_suffix('.next-' + job.name)
-    with temporary.open('x', encoding='utf-8') as stream:
-        os.fchmod(stream.fileno(), 0o600)
-        json.dump(value, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    require_unused_output(site, output, job.parent)
+    descriptor, temporary = tempfile.mkstemp(prefix='.private-registry-', dir=path.parent)
+    try:
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+            json.dump(value, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # No replacement, even if another writer raced the preflight check.
+        require_unused_output(site, output, job.parent)
+        os.link(temporary, path)
+    finally:
+        os.unlink(temporary)
     flush_directory(path.parent)
     # The public lifecycle marker is not a trustworthy private/legacy selector.
     # Keep this builder-owned proof until the reservation is released.
     write_private_provenance(site, output, {'schemaVersion': 1, 'outputName': relative.as_posix(),
                                           'privateRoot': str(job.parent), 'jobName': job.name,
-                                          'retired': False})
+                                          'retired': False}, replace=False)
     return value
+
+
+def require_unused_output(site, output, parent):
+    for path in (private_provenance_path(site, output), registry_path(site, output, parent)):
+        if os.path.lexists(path):
+            raise ValueError('Android output already has a retained record; choose a fresh OUT_DIR '
+                             'directly below src/out, for example AegisAndroid-2')
+
+
+def resolve_private_identity(site, output, parent, *, descriptor=8):
+    """Resolve selectors through live protected provenance, never supplied JSON."""
+    held_mode = site_lock_mode(site, descriptor)  # Inspect only; never convert the lease.
+    relative = output.relative_to(site / 'src/out')
+    if len(relative.parts) != 1 or output.resolve() != output:
+        raise ValueError('Private identity output must be a physical direct child of src/out')
+    site_coordination(site, required=True, protected=True)
+    if private_retirement_preflight(site, output, parent) is None:
+        raise ValueError('Private Android identity requires live retained provenance')
+    record = retained_snapshot(site, output, parent)
+    job = Path(record['job'])
+    origin = read_private_context(job)
+    inputs = record['verified']
+    validate_input_seal(job, origin, inputs, profile='apk')
+    current = verify_snapshot_source(job, descriptor=descriptor)
+    for field in ('platform', 'chromiumBase', 'patchDirectory', 'sourceHead', 'chromiumTree', 'v8Tree'):
+        if current.get(field) != inputs.get(field):
+            raise ValueError(f'Private identity differs from the sealed source: {field}')
+    revalidate_private_inputs(job, inputs, descriptor=descriptor)
+    if site_lock_mode(site, descriptor) == 'shared' and held_mode == 'exclusive':
+        raise ValueError('Private identity lost its exclusive inherited site lease')
+    return {'source': str(job / 'src'), 'output': record['privateOutput'],
+            'verified': current, 'productCommit': inputs['productCommit'],
+            'productTree': snapshot_git(Path(__file__).resolve().parents[2], 'rev-parse', 'HEAD^{tree}').decode().strip(),
+            'profile': inputs['profile'], 'inputSealSha256': origin['buildInputsSha256']}
 
 
 def retained_snapshot(site, output, parent):
@@ -313,7 +361,10 @@ def retained_snapshot(site, output, parent):
         raise ValueError('Private registry differs from the retained job provenance')
     if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]*', name):
         raise ValueError('Snapshot job escaped private build storage')
-    job = private_job_directory(Path(parent).resolve(strict=True) / name)
+    requested_job = Path(parent).resolve(strict=True) / name
+    if requested_job.resolve(strict=True) != requested_job:
+        raise ValueError('Snapshot job must be a physical child of private build storage')
+    job = private_job_directory(requested_job)
     relative = Path(output).relative_to(Path(site) / 'src/out')
     private_out = job / 'src/out' / relative
     if private_out.resolve() != private_out:
@@ -874,6 +925,7 @@ def run_build(site, output, parent, command):
                 or marker.is_symlink() or not marker.is_file() or marker.read_text() != expected):
             raise ValueError('Delivery requires an empty registered output with only its admitted lifecycle marker')
     driver = preflight_private_build()
+    require_unused_output(site, output, parent)
     admission = admit_registered_sync(site, 8, driver)
     job = create_snapshot(site, parent, minimum_free_gib=int(os.environ.get('AEGIS_ANDROID_MIN_FREE_GB', '80')),
                           admission=admission)
@@ -902,14 +954,19 @@ if __name__ == '__main__':
     parser.add_argument('--site', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--parent', type=Path, required=True)
-    parser.add_argument('--resolve', choices=('source', 'output'))
+    parser.add_argument('--resolve', choices=('source', 'output', 'identity'))
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
         command = args.command[1:] if args.command[:1] == ['--'] else args.command
         if args.resolve:
-            record = retained_snapshot(args.site.resolve(strict=True), args.output, args.parent)
-            print(Path(record['job']) / 'src' if args.resolve == 'source' else record['privateOutput'])
+            site = args.site.resolve(strict=True)
+            if args.resolve == 'identity':
+                print(json.dumps(resolve_private_identity(site, args.output, args.parent)))
+            else:
+                check_site_lock(site, 8)
+                record = retained_snapshot(site, args.output, args.parent)
+                print(Path(record['job']) / 'src' if args.resolve == 'source' else record['privateOutput'])
         else:
             print(run_build(args.site.resolve(strict=True), args.output, args.parent, command))
     except Exception as error:

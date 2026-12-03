@@ -144,10 +144,16 @@ if [[ -n "$bundle_profile" ]]; then
   check_private_android_inputs
   exit 0
 fi
-if [[ "$OUT" != "$SRC/out/AegisAndroid" || -L "$SRC/out" || -L "$OUT" ]]; then
-  echo "Android 只使用固定的实际输出目录：$SRC/out/AegisAndroid" >&2
-  exit 1
-fi
+python3 -ISB - "$SRC" "$OUT" <<'PY'
+from pathlib import Path
+import re
+import sys
+source, output = map(Path, sys.argv[1:])
+if (output.parent != source / 'out' or output.resolve() != output
+        or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', output.name)
+        or '..' in output.name or output.name.startswith('AegisAndroidDelivery-')):
+    raise SystemExit('APK OUT_DIR must be a safe physical direct child of src/out; choose e.g. AegisAndroid-2')
+PY
 if [[ -f "$OUT/build.ninja" ]] && ! gn_args_match "$ARGS_FILE" "$OUT/args.gn"; then
   echo "已有 Android 构建参数与当前配置不同；请先核对并重新生成，禁止沿用旧构建图。" >&2
   exit 1
