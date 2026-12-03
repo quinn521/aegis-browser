@@ -530,9 +530,29 @@ class AndroidCipdTests(unittest.TestCase):
         guard_dependencies(SimpleNamespace(Dependency=Dependency), cipd.require_sync_solutions)
         with patch.object(Path, 'cwd', return_value=self.site):
             self.assertEqual(Dependency()._deps_to_objects({'src': {}}, False), ['src'])
+            alias = self.site / 'alias'
+            alias.mkdir()
+            (alias / '.git').write_text('gitdir: ../src/.git\n')
+            with self.assertRaisesRegex(ValueError, 'Git metadata'):
+                Dependency()._deps_to_objects({'alias': {}}, False)
             self.git('config', 'core.worktree', str(self.job))
             with self.assertRaisesRegex(ValueError, 'worktree root'):
                 Dependency()._deps_to_objects({'src': {}}, False)
+
+    def test_rotation_checks_incomplete_registrations(self):
+        prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
+        (self.site / '.gcs_entries').write_text(json.dumps({'src': {self.subdir: ['fixture']}}))
+        cipd.require_rotation_registrations(self.site)
+        self.replace_bytes(prepared / self.payload.relative_to(self.source), b'changed')
+        with self.assertRaisesRegex(ValueError, 'dependency file differs'):
+            cipd.require_rotation_registrations(self.site)
+        (self.site / '.gcs_entries').unlink()
+        nested = self.source / 'v8'
+        subprocess.run(['git', 'clone', '-q', str(self.source), str(nested)], check=True)
+        linked = self.job / 'linked'
+        subprocess.run(['git', '-C', str(nested), 'worktree', 'add', '-q', '--detach', str(linked)], check=True)
+        with self.assertRaisesRegex(ValueError, 'Registered linked Git worktrees'):
+            cipd.require_rotation_registrations(self.site)
 
     def test_rotation_preserves_generated_settings_and_patch_history(self):
         self.deps.write_text('deps = {}')

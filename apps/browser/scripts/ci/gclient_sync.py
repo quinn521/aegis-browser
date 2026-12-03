@@ -101,11 +101,11 @@ def guard_dependencies(gclient, check_paths, *, android_host=True):
                 relative = PurePosixPath(dependency.name) / relative
             files.append((str(relative.parent), relative.name))
         check_paths(site, names, files=files)
-        from android_cipd import require_gcs_manifests, source_query
+        from android_cipd import require_gcs_manifests, require_sync_repository
         require_gcs_manifests(site, archives)
         for name, value in deps.items():
-            if value is not None and value.get('dep_type', 'git') == 'git' and os.path.lexists(site / name / '.git'):
-                source_query(site / name, 'git')
+            if value is not None and value.get('dep_type', 'git') == 'git':
+                require_sync_repository(site, site / name)
         return convert(dependency, deps, use_relative_paths)
 
     gclient.Dependency._deps_to_objects = checked

@@ -245,11 +245,31 @@ def require_previous_sync_paths(site, config):
                             '.gclient_previous_custom_vars')])
     entries = previous_sync_entries(site / (config + '_entries'))
     require_sync_solutions(site, (name.partition(':')[0] for name, url in entries.items() if url))
+    require_gcs_manifests(site, gcs_directories(site))
+
+
+def gcs_directories(site):
+    require_sync_solutions(site, [], files=[('.', '.gcs_entries')])
     ledger = site / '.gcs_entries'
-    if ledger.exists():
-        contents = ledger.read_bytes().strip()
-        for directories in json.loads(contents or b'{}').values():
-            require_gcs_manifests(site, directories)
+    if not ledger.exists():
+        return set()
+    contents = json.loads(ledger.read_bytes().strip() or b'{}')
+    if not isinstance(contents, dict) or any(not isinstance(value, dict) for value in contents.values()):
+        raise ValueError('Invalid GCS installation ledger')
+    return {str(relative_path(name)) for group in contents.values() for name in group}
+
+
+def require_sync_repository(site, directory):
+    pointer = directory / '.git'
+    if not os.path.lexists(pointer):
+        return
+    query = source_query(directory, 'git')
+    git_dir = Path(query('rev-parse', '--absolute-git-dir')).resolve(strict=True)
+    common = Path(query('rev-parse', '--path-format=absolute', '--git-common-dir')).resolve(strict=True)
+    if (pointer.is_symlink() or common != git_dir or not git_dir.is_relative_to(site)
+            or (pointer.is_file() and not query('config', '--default', '', '--get', 'core.worktree'))):
+        raise ValueError(f'Git metadata does not belong to the registered checkout: {directory}')
+    require_sync_solutions(site, [str(git_dir.relative_to(site))])
 
 
 def require_gcs_manifests(site, directories):
@@ -340,7 +360,13 @@ def require_rotation_registrations(site):
         return PurePosixPath(exchanged_names[relative.parts[0]], *relative.parts[1:])
 
     git_dirs, payloads = set(), set()
+    for name in gcs_directories(site):
+        relative = relative_path(name)
+        if relative.parts[0] in exchanged_names:
+            payloads.add(relative)
     for path in site.glob('*_entries'):
+        if path.name == '.gcs_entries':
+            continue
         if not path.is_file() and not path.is_symlink():
             continue
         # Recognize depot_tools' entries name for canonical and alternate configs.
@@ -379,6 +405,21 @@ def require_rotation_registrations(site):
     require_sync_solutions(site, [str(path) for path in paths] +
                            [str(counterpart(path)) for path in paths])
     moving = (site / 'src', site / 'src.next')
+    def fail_walk(error):
+        raise error
+
+    registered = git_dirs | {counterpart(entry) for entry in git_dirs}
+    for root in moving:
+        for folder, directories, filenames in os.walk(root, onerror=fail_walk):
+            if '.git' in directories:
+                directories.remove('.git')
+            elif '.git' not in filenames:
+                continue
+            nested = Path(folder)
+            if nested != root and PurePosixPath(nested.relative_to(site)) not in registered:
+                if (nested / '.git').is_symlink():
+                    raise ValueError(f'Redirected nested Git directory: {nested}')
+                require_relocatable_git(nested, source_query(nested, 'git'), moving)
     # Both top-level object databases must survive the exchange, including
     # fresh checkouts which have no gclient entries yet.
     for relative in sorted(git_dirs | {PurePosixPath('src')}):
@@ -730,9 +771,10 @@ def installed_regular_file(path, expected, error):
     fd = os.open(path, flags)
     try:
         actual = os.fstat(fd)
+        mode_mask = ~0o111 if os.name == 'nt' else -1
         if (not stat.S_ISREG(actual.st_mode) or not os.path.samestat(actual, expected) or
-                (actual.st_mode, actual.st_size, actual.st_ctime_ns) !=
-                (expected.st_mode, expected.st_size, expected.st_ctime_ns)):
+                (actual.st_mode & mode_mask, actual.st_size, actual.st_ctime_ns) !=
+                (expected.st_mode & mode_mask, expected.st_size, expected.st_ctime_ns)):
             raise ValueError(f'{error}: {path}')
         with os.fdopen(fd, 'rb', closefd=False) as stream:
             yield stream

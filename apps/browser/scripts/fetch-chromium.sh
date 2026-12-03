@@ -582,13 +582,12 @@ print(pin["version"], pin["commit"])
   python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$solution_names" "$config_name" <<'PYTHON'
 from pathlib import Path
 from runpy import run_path
-import json, os, sys
+import json, sys
 checks = run_path(sys.argv[1])
 site = Path.cwd()
 checks['require_previous_sync_paths'](site, sys.argv[3])
 for name in json.loads(sys.argv[2]):
-    if os.path.lexists(site / name / '.git'):
-        checks['source_query'](site / name, 'git')
+    checks['require_sync_repository'](site, site / name)
 PYTHON
   if [[ ! -d src/.git ]]; then
     echo "Bootstrapping chromium src (shallow tag ${VERSION})..."
