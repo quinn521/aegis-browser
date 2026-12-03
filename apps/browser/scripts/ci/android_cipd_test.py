@@ -924,16 +924,18 @@ class NestedCipdInstallationTests(unittest.TestCase):
         return {'package': package, 'instance_id': identity, 'version': identity}
 
     def verify(self):
-        def inventory(argv, output, reserve):
+        reserve = 0 if hasattr(os, 'statvfs') else None
+
+        def inventory(argv, output, actual_reserve):
             self.assertEqual(argv, ['fixture-cipd', 'installed', '-root', str(self.site), '-json-output', str(output)])
-            self.assertEqual(reserve, 0)
+            self.assertEqual(actual_reserve, reserve)
             output.write_text(json.dumps({'result': self.registrations}))
 
         with (patch.object(cipd, 'checked_source_head', return_value='fixture-head'),
               patch.object(cipd, 'run_staging_tool', side_effect=inventory)):
             return cipd.verify_installation(self.site / 'src', self.site, 'apk', 'fixture-base', 'fixture-head',
                                             {'depsBlob': 'fixture-deps'}, self.required, self.archives,
-                                            'fixture-git', 'fixture-cipd', self.staging, reserve=0)
+                                            'fixture-git', 'fixture-cipd', self.staging, reserve=reserve)
 
     def test_nested_and_disjoint_archives_stage_and_verify_together(self):
         receipt = self.verify()
