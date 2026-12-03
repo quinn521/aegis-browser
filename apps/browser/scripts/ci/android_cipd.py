@@ -22,6 +22,14 @@ PINS = Path(__file__).resolve().parents[2] / 'ci-pins' / 'android-cipd-linux-amd
 BUILD_INPUTS = Path(__file__).resolve().parents[2] / 'config' / 'android-cipd-build-inputs.json'
 BUNDLETOOLS = 'src/third_party/android_build_tools/bundletool/cipd'
 INSTRUMENTATION_TOOLS = {'src/third_party/hamcrest/cipd', 'src/third_party/aosp_dalvik/cipd'}
+GIT_HOOK_NAMES = (
+    'applypatch-msg', 'commit-msg', 'fsmonitor-watchman', 'p4-changelist', 'p4-post-changelist',
+    'p4-pre-submit', 'p4-prepare-changelist', 'post-applypatch', 'post-checkout', 'post-commit',
+    'post-index-change', 'post-merge', 'post-receive', 'post-rewrite', 'post-update', 'pre-applypatch',
+    'pre-auto-gc', 'pre-commit', 'pre-merge-commit', 'pre-push', 'pre-rebase', 'pre-receive',
+    'prepare-commit-msg', 'proc-receive', 'push-to-checkout', 'reference-transaction',
+    'sendemail-validate', 'update',
+)
 
 
 def require_free_space(path, reserve, *, incoming=0):
@@ -616,13 +624,18 @@ def require_rotation_base(source, queries, *, v8):
 
 
 def require_inert_git_metadata(directory, query):
-    config = query('config', '--local', '--null', '--list', raw=True)
-    for item in config.split(b'\0'):
-        if not item:
+    # The read-only query injects its own hooksPath. Only checkout config can
+    # establish that the default hooks will be disabled for a later writer.
+    config = query('config', '--no-includes', '--show-scope', '--null', '--list', raw=True)
+    fields = config.removesuffix(b'\0').split(b'\0') if config else []
+    config_error = f'Executable Git configuration is not allowed at the registered site: {directory}'
+    hooks_disabled = False
+    for scope, item in zip(fields[::2], fields[1::2], strict=True):
+        if scope not in (b'local', b'worktree'):
             continue
         name, _, value = item.partition(b'\n')
         name = name.decode('utf-8').lower()
-        executable = (name.startswith(('filter.', 'include.', 'includeif.')) or
+        executable = (name.startswith(('filter.', 'hook.', 'include.', 'includeif.')) or
                       name in ('core.sshcommand', 'core.editor', 'core.pager', 'sequence.editor',
                                'credential.helper', 'gpg.program', 'gpg.ssh.program') or
                       (name.startswith(('diff.', 'merge.', 'remote.')) and
@@ -631,12 +644,34 @@ def require_inert_git_metadata(directory, query):
                       (name == 'core.hookspath' and value != os.fsencode(os.devnull)) or
                       (name == 'commit.gpgsign' and value.lower() not in (b'false', b'no', b'0')))
         if executable:
-            raise ValueError(f'Executable Git configuration is not allowed at the registered site: {directory}: {name}')
+            raise ValueError(f'{config_error}: {name}')
+        if name == 'core.hookspath':
+            hooks_disabled = True
+
     common_dir = Path(query('rev-parse', '--path-format=absolute', '--git-common-dir'))
     hooks = common_dir / 'hooks'
-    if hooks.is_symlink() or (hooks.is_dir() and any(
-            item.is_file() and not item.name.endswith('.sample') for item in hooks.iterdir())):
-        raise ValueError(f'Executable Git hooks are not allowed at the registered site: {directory}')
+    hook_error = f'Executable Git hooks are not allowed at the registered site: {directory}'
+    if hooks.is_symlink():
+        raise ValueError(hook_error)
+    if hooks_disabled:
+        if 'GIT_CONFIG_COUNT' in os.environ or 'GIT_CONFIG_PARAMETERS' in os.environ:
+            # The writer can inherit command config that takes precedence over
+            # a checkout's explicit devnull. Parse it outside the checkout.
+            env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+            overrides = [value for scope, value in protected_git_config(directory, 'git', env, 'core.hooksPath')
+                         if scope == 'command']
+            if overrides and overrides[-1] != os.devnull:
+                raise ValueError(f'{config_error}: core.hookspath')
+        return
+    if hooks.is_dir():
+        # Look up Git's filenames directly, including on case-insensitive filesystems.
+        for name in GIT_HOOK_NAMES:
+            try:
+                mode = (hooks / name).lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(mode) or (stat.S_ISREG(mode) and mode & 0o111):
+                raise ValueError(hook_error)
 
 
 def require_relocatable_git(directory, query, moving):
@@ -1449,29 +1484,32 @@ def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, 
             return {**receipt, 'toolRoot': str(root)}
 
 
-def scoped_git_trust(source, git, git_env):
-    # Query only the operator's exact safe.directory decisions outside any
-    # checkout. Do not carry repository selectors or other job config into Git.
+def protected_git_config(source, git, git_env, name, *options):
+    # Read operator config outside any checkout without Git repository selectors.
     env = dict(git_env)
-    for name, value in os.environ.items():
-        if name in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM'):
-            env[name] = str(Path(value).absolute()) if value else value
-        elif (name in ('GIT_CONFIG_COUNT', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_PARAMETERS') or
-              re.fullmatch(r'GIT_CONFIG_(?:KEY|VALUE)_\d+', name)):
-            env[name] = value
+    for key, value in os.environ.items():
+        if key in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM'):
+            env[key] = str(Path(value).absolute()) if value else value
+        elif (key in ('GIT_CONFIG_COUNT', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_PARAMETERS') or
+              re.fullmatch(r'GIT_CONFIG_(?:KEY|VALUE)_\d+', key)):
+            env[key] = value
     command = [git, '--no-pager', '-C', source.anchor, 'config', '--includes',
-               '--show-scope', '--null', '--type=path', '--get-all', 'safe.directory']
-    args = ['-c', 'safe.directory=']
+               '--show-scope', '--null', *options, '--get-all', name]
     try:
         fields = run_tool(command, env=env).removesuffix('\0').split('\0')
     except subprocess.CalledProcessError as error:
         if error.returncode != 1:
             raise
-        return args
+        return ()
+    return zip(fields[::2], fields[1::2], strict=True)
+
+
+def scoped_git_trust(source, git, git_env):
+    args = ['-c', 'safe.directory=']
     # Honor resets in protected-config order. Rebuild a grant for this path
     # only, so an inherited wildcard cannot undo a job's explicit reset.
     trusted = False
-    for scope, value in zip(fields[::2], fields[1::2], strict=True):
+    for scope, value in protected_git_config(source, git, git_env, 'safe.directory', '--type=path'):
         if scope not in ('system', 'global', 'command'):
             continue
         if not value:

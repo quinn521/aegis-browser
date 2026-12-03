@@ -517,6 +517,43 @@ class DeliveryCommandMatrix(unittest.TestCase):
         self.resolve_private_output.return_value = (job, private_out)
         return aab
 
+    @contextmanager
+    def retained_bundletool_fixture(self, site):
+        site_lock = delivery.site_locks.chromium_site_lock
+        active = False
+        retained_record = None
+
+        @contextmanager
+        def lock(registered, **options):
+            nonlocal active
+            with site_lock(registered, **options) as fd:
+                active = not options['exclusive']
+                try:
+                    yield fd
+                finally:
+                    active = False
+
+        def resolve(registered, output, parent):
+            nonlocal retained_record
+            self.assertTrue(active)
+            self.assertEqual((registered, parent), (site, site))
+            retained_record = {'job': str(site), 'privateOutput': str(output), 'verified': {'fixtureSeal': True}}
+            return retained_record
+
+        def stage(record, destination):
+            self.assertTrue(active)
+            self.assertIs(record, retained_record)
+            self.assertFalse(destination.is_relative_to(site))
+            destination.write_bytes(b'verified fixture bundletool')
+            return destination
+
+        with (mock.patch.dict('os.environ', {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(site)}),
+              mock.patch.object(delivery.site_locks, 'chromium_site_lock', side_effect=lock) as lease,
+              mock.patch.object(delivery.build_snapshots, 'retained_snapshot', side_effect=resolve) as retained,
+              mock.patch.object(delivery.build_snapshots, 'stage_retained_bundletool',
+                                side_effect=stage, create=True) as bundletool):
+            yield lease, retained, bundletool, lambda: active
+
     def test_existing_output_cannot_be_claimed_or_allocate_a_signing_slot(self):
         for contents in ('foreign file', 'empty', 'extra with marker', 'wrong marker', 'symlink marker',
                          'hardlinked marker', 'writable marker', 'writable directory', 'symlink directory'):
@@ -847,6 +884,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                         libraries.mkdir()
                         (libraries / 'libfixture.so').write_bytes(b'native symbols')
                 elif command[0] == 'jarsigner':
+                    self.assertFalse(lease_active())
                     signed, unsigned = (Path(item) for item in command[-3:-1])
                     self.assertEqual(unsigned.name, 'unsigned.aab')
                     self.assertEqual(unsigned.parent, signed.parent)
@@ -870,9 +908,10 @@ class DeliveryCommandMatrix(unittest.TestCase):
                   mock.patch.object(delivery.release, '_store', return_value=store),
                   mock.patch.object(delivery.release, '_get_jobs', return_value=jobs) as get_jobs,
                   mock.patch.object(delivery.release, '_assert_current_release_source') as check_main,
-                  mock.patch.object(delivery, 'verify_bundle_manifest') as verify_manifest,
+                  mock.patch.object(delivery, 'verify_manifest_with_jar') as verify_manifest,
                   mock.patch.object(delivery.subprocess, 'run', side_effect=run),
-                  mock.patch.object(delivery.verifier, 'certificate_sha256', return_value='cd' * 32)):
+                  mock.patch.object(delivery.verifier, 'certificate_sha256', return_value='cd' * 32),
+                  self.retained_bundletool_fixture(chromium) as (lease, retained, bundletool, lease_active)):
                 read_source.return_value = {**identity, 'sha': 'f' * 40}
                 with self.assertRaisesRegex(ValueError, 'checkout differs'):
                     delivery.compile_bundle(alpha)
@@ -931,6 +970,16 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'asset digest mismatch'):
                         delivery.sign_and_seal(alpha, handoff)
                     original.write_bytes(original_bytes)
+                    bundletool.assert_not_called()
+                    stage_copy = bundletool.side_effect
+                    for rejection in ('missing AAB tool seal', 'incomplete AAB tool seal'):
+                        bundletool.side_effect = ValueError(rejection)
+                        with self.subTest(rejection=rejection), self.assertRaisesRegex(ValueError, rejection):
+                            delivery.sign_and_seal(alpha, handoff)
+                    bundletool.side_effect = stage_copy
+                    self.assertEqual(bundletool.call_count, 2)
+                    verify_manifest.assert_not_called()
+                    self.assertEqual([command[0] for command in commands], ['bash'])
                     check_main.side_effect = ValueError('Producer source is no longer current')
                     with self.assertRaisesRegex(ValueError, 'no longer current'):
                         delivery.sign_and_seal(alpha, handoff)
@@ -938,9 +987,16 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     self.assertFalse((root / '.artifacts/android-delivery/package.zip').exists())
                     check_main.side_effect = None
                     check_main.reset_mock()
-                    verify_manifest.reset_mock()
+                    for call in (lease, retained, bundletool, verify_manifest):
+                        call.reset_mock()
                     # A change to the shared output after staging must never become the signed input.
-                    verify_manifest.side_effect = lambda *args, **kwargs: original.write_bytes(b'new output')
+                    def verify_staged(jar, aab, build, version):
+                        self.assertEqual(jar, bundletool.call_args.args[1])
+                        self.assertEqual(jar.read_bytes(), b'verified fixture bundletool')
+                        self.assertEqual(jar.parent, aab.parent)
+                        original.write_bytes(b'new output')
+
+                    verify_manifest.side_effect = verify_staged
                     sealed = delivery.sign_and_seal(alpha, handoff)
                 self.assertEqual((sealed['version'], sealed['build'], sealed['profile']), ('0.8.0', '1', 'alpha'))
                 self.assertEqual(sealed['origin']['sourceSha'], SHA)
@@ -948,7 +1004,11 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 self.assertEqual(sealed['origin']['runId'], 41)
                 signed = root / '.artifacts/android-delivery/unpacked/Aegis-0.8.0-1-android.aab'
                 self.assertEqual(signed.read_bytes(), original_bytes)
-                verify_manifest.assert_called_once_with(chromium, mock.ANY, '1', version_name='0.8.0')
+                lease.assert_called_once_with(chromium, exclusive=False, inspect_git=False)
+                retained.assert_called_once_with(chromium, expected_out, chromium)
+                jar = bundletool.call_args.args[1]
+                bundletool.assert_called_once()
+                verify_manifest.assert_called_once_with(jar, mock.ANY, '1', '0.8.0')
                 check_main.assert_called_once_with({'source': {'sha': SHA, 'tree': TREE}})
 
                 release_root = root / 'release'
@@ -1050,7 +1110,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
 
     def test_registration_recovers_original_bytes_after_the_record_response_is_lost(self):
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
+            root = Path(temp).resolve()
             sealed, digest, origin = sealed_package(root)
             plan = simple('Package', 'Release')
             package = root / 'package.zip'
@@ -1069,10 +1129,19 @@ class DeliveryCommandMatrix(unittest.TestCase):
                    'GITHUB_SHA': SHA, 'AEGIS_ANDROID_CERT_SHA256': 'cd' * 32,
                    'AEGIS_ANDROID_PACKAGE_ARTIFACT_ID': '70',
                    'AEGIS_ANDROID_PACKAGE_ARTIFACT_DIGEST': archive.sha256(outer)}
+            # The compile job created the registered site's lock before handing off.
+            with delivery.site_locks.chromium_site_lock(root, exclusive=True, inspect_git=False):
+                pass
 
             def download(artifact_id, path):
+                self.assertFalse(lease_active())
                 self.assertEqual(artifact_id, 70)
                 shutil.copyfile(outer, path)
+
+            def verify_staged(jar, aab, build, version):
+                self.assertEqual(jar, bundletool.call_args.args[1])
+                self.assertEqual(jar.read_bytes(), b'verified fixture bundletool')
+                self.assertEqual(jar.parent, aab.parent.parent)
 
             create = store.create
 
@@ -1088,10 +1157,12 @@ class DeliveryCommandMatrix(unittest.TestCase):
                   mock.patch.object(delivery.release, '_api', return_value={'sha': SHA, 'tree': {'sha': TREE}}),
                   mock.patch.object(delivery.release, '_download_actions_artifact_zip', side_effect=download) as fetch,
                   mock.patch.object(delivery.release, '_assert_current_release_source'),
-                  mock.patch.object(delivery, 'verify_bundle_manifest') as manifest,
+                  mock.patch.object(delivery, 'verify_manifest_with_jar', side_effect=verify_staged) as manifest,
+                  mock.patch.object(delivery.subprocess, 'run', side_effect=AssertionError('Unexpected subprocess')) as process,
                   mock.patch.object(delivery.verifier, 'certificate_sha256', return_value='cd' * 32) as certificate,
                   mock.patch.object(delivery, 'sign_and_seal') as sign,
-                  mock.patch.object(delivery, 'compile_bundle') as build_bundle):
+                  mock.patch.object(delivery, 'compile_bundle') as build_bundle,
+                  self.retained_bundletool_fixture(root) as (lease, retained, bundletool, lease_active)):
                 jobs[0]['conclusion'] = 'failure'
                 with self.assertRaisesRegex(ValueError, 'Required job did not succeed'):
                     delivery.register_uploaded_package(plan, store)
@@ -1106,14 +1177,33 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'artifact digest differs'):
                     delivery.register_uploaded_package(plan, store)
                 artifact['digest'] = expected_digest
+                bundletool.assert_not_called()
+                stage_copy = bundletool.side_effect
+                for rejection in ('missing AAB tool seal', 'incomplete AAB tool seal'):
+                    bundletool.side_effect = ValueError(rejection)
+                    with self.subTest(rejection=rejection), self.assertRaisesRegex(ValueError, rejection):
+                        delivery.register_uploaded_package(plan, store)
+                bundletool.side_effect = stage_copy
+                self.assertEqual(bundletool.call_count, 2)
+                manifest.assert_not_called()
+                certificate.assert_not_called()
+                process.assert_not_called()
+                self.assertIsNone(store.read('package', key))
                 certificate.return_value = 'ef' * 32
                 with self.assertRaisesRegex(ValueError, 'pinned upload key'):
                     delivery.register_uploaded_package(plan, store)
+                manifest.assert_not_called()
                 self.assertIsNone(store.read('package', key))
                 certificate.return_value = 'cd' * 32
+                for call in (lease, retained, bundletool):
+                    call.reset_mock()
                 with mock.patch.object(store, 'create', side_effect=lose_response):
                     with self.assertRaisesRegex(ValueError, 'Record response lost'):
                         delivery.register_uploaded_package(plan, store)
+                lease.assert_called_once_with(root, exclusive=False, inspect_git=False)
+                retained.assert_called_once_with(root, root / 'src/out/AegisAndroidDelivery-41-1', root)
+                bundletool.assert_called_once()
+                manifest.assert_called_once_with(bundletool.call_args.args[1], mock.ANY, BUILD, VERSION)
                 recorded = store.read('package', key)
                 self.assertEqual(recorded['origin'], origin)
                 self.assertEqual(recorded['artifact_id'], 70)
@@ -1126,7 +1216,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     run['conclusion'] = 'failure'
                     self.assertEqual(delivery.register_uploaded_package(plan, store), recorded)
                     repeated_create.assert_not_called()
-                manifest.assert_called_with(root.resolve(), mock.ANY, BUILD, version_name=VERSION)
+                manifest.assert_called_with(bundletool.call_args.args[1], mock.ANY, BUILD, VERSION)
                 with mock.patch.dict('os.environ', {'GITHUB_RUN_ID': '50'}):
                     upload = {**plan, 'operation': 'upload', 'package_run_id': '41', 'source_attempt': '1',
                               'manifest_sha256': digest}
@@ -1159,8 +1249,15 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 spool.mkdir()
                 with zipfile.ZipFile(aab, 'x') as bundle:
                     bundle.writestr('BundleConfig.pb', b'fixture')
+                mkdir = os.mkdir
+
+                def fail_reservation(name, mode=0o777, *, dir_fd=None):
+                    if Path(name).name.startswith(delivery.site_locks.RESERVATION_PREFIX):
+                        raise OSError('disk full')
+                    return mkdir(name, mode, dir_fd=dir_fd)
+
                 with mock.patch.object(delivery, 'chromium_trees', return_value={'chromium': SHA, 'v8': TREE}):
-                    with mock.patch.object(Path, 'mkdir', side_effect=OSError('disk full')):
+                    with mock.patch.object(os, 'mkdir', side_effect=fail_reservation):
                         with self.assertRaisesRegex(OSError, 'disk full'):
                             delivery.compile_locked_bundle(alpha, producer, root, out, None)
                     with self.assertRaises(OSError):
@@ -1206,8 +1303,10 @@ class DeliveryCommandMatrix(unittest.TestCase):
                       mock.patch.object(delivery, 'source_identity', return_value=identity),
                       mock.patch.object(delivery, 'chromium_trees', return_value={'chromium': SHA, 'v8': TREE}),
                       mock.patch.object(os, 'mkdir', side_effect=make_marker),
+                      mock.patch.object(os, 'fsync') as sync,
                       self.assertRaisesRegex(ValueError, 'signing handoff mount')):
                     delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, root, out, None)
+                sync.assert_not_called()
                 self.assertEqual(list(shared.iterdir()), [shared / '41-1'])
                 self.assertEqual(list((shared / '41-1').iterdir()), [])
                 self.assertIsNone(delivery.published_reservation(root, 41))
@@ -1289,6 +1388,65 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     if phase == 'compile':
                         read_trees.assert_not_called()
                     self.assertIsNone(delivery.published_reservation(site, 41))
+
+    def test_reservation_syncs_bound_parents_before_publication(self):
+        for shared, failure in ((False, None), (True, None), (True, 'output'),
+                                (True, 'handoff'), (True, 'coordination')):
+            with self.subTest(shared=shared, failure=failure), tempfile.TemporaryDirectory() as temp:
+                site = Path(temp).resolve()
+                output = site / 'src/out/AegisAndroidDelivery-41-1'
+                owner = self.public_owner_fixture(output)
+                spool = site / 'shared/41-1'
+                spool.mkdir(parents=True)
+                handoff = spool / 'unsigned.aab'
+                handoff.write_bytes(b'fixture')
+                with (delivery.site_locks.chromium_site_lock(site, exclusive=True) as lock_fd,
+                      delivery.signer_inputs.open_directory(output.parent) as output_fd,
+                      delivery.signer_inputs.open_directory(spool.parent) as handoff_fd):
+                    delivery.producer_site_id(site, lock_fd, create=True)
+                    coordination = delivery.site_locks.site_coordination(site)
+                    bound_spool = spool if shared else None
+                    identity = 'b' * 64 if shared else 'local'
+                    name = f'{delivery.site_locks.RESERVATION_PREFIX}41-{SHA}-{identity}-' + 'c' * 32
+                    reservation = coordination / name
+                    markers = delivery.volume_bindings(reservation, output, bound_spool)
+                    binding_fds = {output_fd: 'output', handoff_fd: 'handoff'}
+                    calls = []
+                    fsync = os.fsync
+
+                    def sync(fd):
+                        if fd in binding_fds:
+                            phase = binding_fds[fd]
+                        else:
+                            self.assertTrue(os.path.samestat(os.fstat(fd), coordination.stat()))
+                            phase = 'coordination'
+                        calls.append(phase)
+                        self.assertEqual(reservation.is_dir(), phase == 'coordination')
+                        self.assertTrue(all(marker.is_dir() for marker in markers))
+                        if phase == failure:
+                            raise OSError(f'fixture {phase} fsync failure')
+                        fsync(fd)
+
+                    def publish():
+                        return delivery.publish_reservation(site, output, 41, SHA, bound_spool, identity,
+                                                            output_fd=output_fd, handoff_fd=handoff_fd, lock_fd=lock_fd)
+
+                    expected = ['output', 'handoff', 'coordination'] if shared else ['output', 'coordination']
+                    with (mock.patch.object(os, 'fsync', side_effect=sync),
+                          mock.patch.object(delivery.secrets, 'token_hex', return_value='c' * 32)):
+                        if failure is None:
+                            self.assertEqual(publish(), reservation)
+                        else:
+                            with self.assertRaisesRegex(OSError, f'fixture {failure} fsync failure'):
+                                publish()
+                            expected = expected[:expected.index(failure) + 1]
+                    self.assertEqual(calls, expected)
+                    published = 'coordination' in expected
+                    self.assertEqual(delivery.current_reservation(site, output, 41, SHA, bound_spool, identity),
+                                     reservation if published else None)
+                    self.assertEqual([marker.is_dir() for marker in markers], [published] * len(markers))
+                    self.assertEqual(owner.read_text(), f'41\n{SHA}\n')
+                    self.assertEqual(handoff.read_bytes(), b'fixture')
 
     def test_retirement_keeps_the_reservation_when_a_volume_changes_during_cleanup(self):
         for replaced in ('output', 'share'):
@@ -1642,9 +1800,12 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 self.assertFalse(list(output.parent.glob('.aegis-legacy-retirement-*')))
                 (slot / '.aegis-producer').write_text((output / '.aegis-producer').read_text())
                 with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_RETIRE_SOURCE': str(site)}),
-                      mock.patch.object(delivery, 'git_output', return_value=str(site))):
+                      mock.patch.object(delivery, 'git_output', return_value=str(site)),
+                      mock.patch.object(delivery.site_locks, 'chromium_site_lock',
+                                        wraps=delivery.site_locks.chromium_site_lock) as lock):
                     delivery.retire_producer_output(plan)
                     delivery.source_identity.assert_called_with(site)
+                    lock.assert_called_once_with(site, exclusive=True, wait_seconds=300, create=False, inspect_git=False)
                 delivery.retire_producer_output(plan)
                 self.assertFalse(output.exists() or slot.exists())
 
@@ -1689,14 +1850,14 @@ class DeliveryCommandMatrix(unittest.TestCase):
                    'repository': repository, 'head_repository': repository}
             job = {'id': 11, 'name': 'delivery / compile', 'run_id': 41, 'run_attempt': 1, 'head_sha': SHA,
                    'status': 'completed', 'conclusion': 'failure'}
-            original_mkdir = Path.mkdir
+            original_mkdir = os.mkdir
             for committed in (False, True):
                 outputs = site / f'job-output-{committed}'
-                def interrupt(path, *args, **kwargs):
-                    if path.parent != delivery.site_locks.site_coordination(site) or not path.name.startswith(prefix):
-                        return original_mkdir(path, *args, **kwargs)
+                def interrupt(name, mode=0o777, *, dir_fd=None):
+                    if not Path(name).name.startswith(prefix):
+                        return original_mkdir(name, mode, dir_fd=dir_fd)
                     if committed:
-                        original_mkdir(path, *args, **kwargs)
+                        original_mkdir(name, mode, dir_fd=dir_fd)
                     os.kill(os.getpid(), signal.SIGKILL)
 
                 with self.subTest(committed=committed), mock.patch.dict(os.environ, {'CHROMIUM_ROOT': str(site)}, clear=True):
@@ -1704,7 +1865,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     if pid == 0:
                         try:
                             with (delivery.site_locks.chromium_site_lock(site, exclusive=True) as fd,
-                                  mock.patch.object(delivery.subprocess, 'run'), mock.patch.object(Path, 'mkdir', interrupt),
+                                  mock.patch.object(delivery.subprocess, 'run'), mock.patch.object(os, 'mkdir', interrupt),
                                   mock.patch.object(delivery, 'source_identity', return_value=identity),
                                   mock.patch.object(delivery, 'chromium_trees', return_value={'chromium': SHA, 'v8': TREE})):
                                 delivery.compile_locked_bundle(plan, producer, site, out, fd, outputs=outputs)
@@ -1749,7 +1910,11 @@ class DeliveryCommandMatrix(unittest.TestCase):
                             before = out.parent.rename(site / 'old-output-view')
                             shutil.copytree(before, out.parent)
                             self.assertFalse(os.path.samefile(before, out.parent))
-                        delivery.recover_failed_compile(41)
+                        with mock.patch.object(delivery.site_locks, 'chromium_site_lock',
+                                               wraps=delivery.site_locks.chromium_site_lock) as lock:
+                            delivery.recover_failed_compile(41)
+                        lock.assert_called_once_with(site, exclusive=True, wait_seconds=300,
+                                                     create=False, inspect_git=False)
                     with delivery.site_locks.chromium_site_lock(site, exclusive=True):
                         delivery.site_locks.require_unreserved_checkout(site)
                     self.assertEqual(owner.read_text(), f'41\n{SHA}\n')
@@ -1941,18 +2106,18 @@ class DeliveryCommandMatrix(unittest.TestCase):
                         f'<application android:debuggable="{debug}"/></manifest>').encode()
 
             with mock.patch.object(delivery.subprocess, 'run', return_value=mock.Mock(stdout=manifest())) as run:
-                delivery.verify_bundle_manifest(chromium, aab, BUILD)
+                delivery.verify_manifest_with_jar(jar, aab, BUILD, None)
                 self.assertEqual(run.call_args.args[0][-2:], ['--bundle=' + str(aab), '--module=base'])
                 for candidate, error in ((manifest(debug='true'), 'debuggable'),
                                          (manifest(code='2007000340'), 'versionCode'),
                                          (manifest(package='app.gcsa.fixture'), 'versionCode')):
                     run.return_value.stdout = candidate
                     with self.assertRaisesRegex(ValueError, error):
-                        delivery.verify_bundle_manifest(chromium, aab, BUILD)
+                        delivery.verify_manifest_with_jar(jar, aab, BUILD, None)
                 run.return_value.stdout = manifest(code='1', name='0.8.0')
-                delivery.verify_bundle_manifest(chromium, aab, '1', version_name='0.8.0')
+                delivery.verify_manifest_with_jar(jar, aab, '1', '0.8.0')
                 with self.assertRaisesRegex(ValueError, 'versionName'):
-                    delivery.verify_bundle_manifest(chromium, aab, '1', version_name='0.8.1')
+                    delivery.verify_manifest_with_jar(jar, aab, '1', '0.8.1')
 
     def _store(self):
         parent = ArchiveAndRecordMatrix()

@@ -7,6 +7,7 @@ import os
 import json
 import hashlib
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -21,17 +22,18 @@ if __package__:
     from .android_cipd import read_package_pins, require_free_space, required_packages, verify_installation
     from .android_cipd import private_member, site_coordination, site_coordination_id, staging_space
     from .android_cipd import require_registered_mount_view, require_sync_solutions
-    from .android_cipd import scoped_git_trust, stream_digest
+    from .android_cipd import BUNDLETOOLS, linux_mounts, scoped_git_trust, stream_digest
 else:
     from android_cipd import private_job_directory, require_external_snapshot
     from android_cipd import check_site_lock, site_lock_mode, trusted_build_directory
     from android_cipd import read_package_pins, require_free_space, required_packages, verify_installation
     from android_cipd import private_member, site_coordination, site_coordination_id, staging_space
     from android_cipd import require_registered_mount_view, require_sync_solutions
-    from android_cipd import scoped_git_trust, stream_digest
+    from android_cipd import BUNDLETOOLS, linux_mounts, scoped_git_trust, stream_digest
 
 
 GCLIENT_ARGS = 'src/build/config/gclient_args.gni'
+BUNDLETOOL_JAR = Path(BUNDLETOOLS) / 'bundletool.jar'
 REQUIRED_GENERATED_FILES = frozenset((
     GCLIENT_ARGS,
     'src/build/util/LASTCHANGE',
@@ -57,8 +59,9 @@ def git_environment():
 def snapshot_git(repository, *arguments, input=None):
     return subprocess.check_output(
         ['git', '--no-replace-objects', '-c', f'core.hooksPath={os.devnull}',
-         '-c', 'core.fsmonitor=false', '-C', str(repository), *arguments],
-        input=input, env=git_environment())
+         '-c', 'core.fsmonitor=false', '-c', f'core.attributesFile={os.devnull}',
+         '-C', str(repository), *arguments],
+        input=input, env=dict(git_environment(), GIT_ATTR_NOSYSTEM='1'))
 
 
 def trusted_program(path):
@@ -103,7 +106,31 @@ def git_blob_digest(blob, size):
     return digest
 
 
-def copy_regular(source, destination, *, reserve=0, parent=None, blob=None, executable=None):
+def matches_committed_crlf(repository, path, blob, copied_digest):
+    # The private index was rebuilt from HEAD, and its Git metadata has no donor attributes.
+    attributes = snapshot_git(repository, 'check-attr', '--cached', '-z', 'eol', 'text', 'crlf', '--', str(path))
+    eol, text, legacy = attributes.split(b'\0')[2::3]
+    if eol != b'crlf':
+        return False
+    if text not in (b'set', b'unset', b'auto', b'input'):
+        text = legacy
+    if text == b'unset':
+        return False
+    if text == b'auto':
+        # Git's automatic checkout conversion only expands LF-only text blobs.
+        info = snapshot_git(repository, '--literal-pathspecs', 'ls-files', '--eol', '-z', '--', str(path))
+        if not info.startswith(b'i/lf '):
+            return False
+    committed = snapshot_git(repository, 'cat-file', 'blob', blob.decode('ascii'))
+    # Git expands bare LF and leaves CRLF already present in older blobs intact.
+    expanded = re.sub(rb'(?<!\r)\n', b'\r\n', committed)
+    expected = git_blob_digest(blob, len(expanded))
+    expected.update(expanded)
+    return copied_digest.digest() == expected.digest()
+
+
+def copy_regular(source, destination, *, reserve=0, parent=None, blob=None, executable=None,
+                 repository=None):
     """Read through a descriptor, without following an installed file link."""
     with open_regular(source, parent=parent) as incoming:
         metadata = os.fstat(incoming.fileno())
@@ -119,7 +146,9 @@ def copy_regular(source, destination, *, reserve=0, parent=None, blob=None, exec
                 output.write(block)
                 if digest is not None:
                     digest.update(block)
-            if digest is not None and digest.hexdigest().encode('ascii') != blob:
+            if (digest is not None and digest.hexdigest().encode('ascii') != blob
+                    and (repository is None or not matches_committed_crlf(
+                        repository, destination.relative_to(repository), blob, digest))):
                 raise ValueError(f'Tracked snapshot file differs from its Git blob: {destination}')
             os.fchmod(output.fileno(), 0o700 if executable else 0o600)
 
@@ -277,11 +306,12 @@ def copy_source(source, destination, *, reserve=0, lineages=None, dependencies=N
             for row in rows.split(b'\0')[:-1]:
                 header, _, path = row.partition(b'\t')
                 mode, blob, _ = header.split()
-                if mode == b'160000':
-                    continue
                 member = Path(os.fsdecode(path))
                 if not relative.parts and member.parts[0] == 'out':
                     raise ValueError(f'Tracked snapshot file overlaps the build output: {member}')
+                if mode == b'160000':
+                    private_source_directory(target, member, reserve)
+                    continue
                 files_by_directory.setdefault(member.parent, []).append((member.name, mode, blob))
             for folder, files in files_by_directory.items():
                 with ExitStack() as parents:
@@ -298,7 +328,7 @@ def copy_source(source, destination, *, reserve=0, lineages=None, dependencies=N
                             links[relative / folder / name] = value
                         else:
                             copy_regular(name, output / name, reserve=reserve, parent=incoming,
-                                         blob=blob, executable=mode == b'100755')
+                                         blob=blob, executable=mode == b'100755', repository=target)
 
     # Resolve link chains against the captured link text, without walking
     # donor paths or opening link targets. Internal dangling links are valid.
@@ -413,6 +443,7 @@ def create_snapshot(site, parent, *, profile='apk', minimum_free_gib=80, admissi
     private = (job / 'src').stat()
     state.update(privateSourceDevice=private.st_dev, privateSourceInode=private.st_ino)
     validate_snapshot_origin(job, site, state, admission)
+    state['privateStorage'] = create_storage_binding(job, private)
     descriptor = os.open(job / 'origin.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
         os.fchmod(stream.fileno(), 0o600)
@@ -442,6 +473,75 @@ def flush_directory(path):
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def storage_marker(binding):
+    if (not isinstance(binding, dict) or not is_digest(binding.get('nonce'), 32)
+            or any(type(binding.get(name)) is not int or binding[name] <= 0
+                   for name in ('rootInode', 'markerInode', 'jobInode'))):
+        raise ValueError('Invalid private storage binding')
+    return '.aegis-private-binding-' + binding['nonce']
+
+
+def require_storage_mount(root, *paths):
+    if sys.platform.startswith('linux'):
+        mounts = list(linux_mounts())
+        if any(target.is_relative_to(path) for _, _, target in mounts for path in paths):
+            raise ValueError('Private storage contains an unexpected child mount')
+        require_registered_mount_view(root, *paths, subtrees=True, mounts=mounts)
+
+
+def create_storage_binding(job, source_entry):
+    root = job.parent
+    nonce = secrets.token_hex(16)
+    marker = '.aegis-private-binding-' + nonce
+    require_storage_mount(root, job)
+    with (open_directory(root, expected=root.lstat()) as root_fd,
+          open_directory(job.name, parent=root_fd) as job_fd,
+          open_directory('src', parent=job_fd, expected=source_entry) as source_fd):
+        root_entry, job_entry, source = map(os.fstat, (root_fd, job_fd, source_fd))
+        if root_entry.st_dev != job_entry.st_dev or root_entry.st_dev != source.st_dev:
+            raise ValueError('Private source and job must be on their private root mount')
+        os.mkdir(marker, 0o700, dir_fd=root_fd)
+        with open_directory(marker, parent=root_fd) as marker_fd:
+            os.fchmod(marker_fd, 0o700)
+            marker_entry = os.fstat(marker_fd)
+            os.fsync(marker_fd)
+        # Persist the job entry and nonce marker before publishing any proof.
+        os.fsync(root_fd)
+    return {'nonce': nonce, 'rootInode': root_entry.st_ino,
+            'markerInode': marker_entry.st_ino, 'jobInode': job_entry.st_ino}
+
+
+def validate_storage_binding(job, binding, source_inode, *, removing=False):
+    root = job.parent
+    marker = storage_marker(binding)
+    if private_job_directory(root) != root:
+        raise ValueError('Private storage binding requires its physical root')
+    require_storage_mount(root, job, root / marker)
+    try:
+        with open_directory(root, expected=root.lstat()) as root_fd:
+            root_entry = os.fstat(root_fd)
+
+            def check_directory(fd, inode):
+                entry = os.fstat(fd)
+                if (entry.st_dev != root_entry.st_dev or entry.st_ino != inode
+                        or entry.st_uid != os.geteuid() or entry.st_mode & 0o077):
+                    raise ValueError('Private storage binding differs from its original directory')
+
+            check_directory(root_fd, binding['rootInode'])
+            with open_directory(marker, parent=root_fd) as marker_fd:
+                check_directory(marker_fd, binding['markerInode'])
+            # A previous retirement may have removed part or all of the renamed tree.
+            if removing and not os.path.lexists(job):
+                return
+            with open_directory(job.name, parent=root_fd) as job_fd:
+                check_directory(job_fd, binding['jobInode'])
+                if not removing or os.path.lexists(job / 'src'):
+                    with open_directory('src', parent=job_fd) as source_fd:
+                        check_directory(source_fd, source_inode)
+    except OSError as error:
+        raise ValueError('Private storage binding requires its original marker and physical directories') from error
 
 
 def private_provenance_path(site, output):
@@ -492,7 +592,7 @@ def private_retirement_preflight(site, output, parent):
     if not os.path.lexists(path):
         return None
     record = read_private_record(path)
-    if (type(record.get('schemaVersion')) is not int or record['schemaVersion'] != 1
+    if (type(record.get('schemaVersion')) is not int or record['schemaVersion'] not in (1, 2)
             or record.get('outputName') != Path(output).name
             or not isinstance(record.get('privateRoot'), str)
             or not isinstance(record.get('jobName'), str)
@@ -500,6 +600,16 @@ def private_retirement_preflight(site, output, parent):
             or type(record.get('retired')) is not bool
             or ('publication' in record and not isinstance(record['publication'], dict))):
         raise ValueError('Invalid retained private build provenance')
+    publication = record.get('publication', {})
+    inputs = publication.get('verified')
+    bound = isinstance(inputs, dict) and 'privateStorage' in inputs
+    if (record['schemaVersion'] == 2) != bound:
+        raise ValueError('Invalid retained private storage binding in provenance')
+    if bound:
+        storage_marker(inputs['privateStorage'])
+        if inputs.get('receiptKind') != 'build-inputs':
+            raise ValueError('Private storage binding requires a complete build input seal')
+        site_coordination(Path(site), required=True, protected=True)
     if not parent:
         raise ValueError('Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT for this private Android delivery, then retry retirement')
     root = private_job_directory(Path(parent))
@@ -551,12 +661,19 @@ def record_snapshot(site, output, job, verified):
     private_out = job / 'src/out' / relative
     if private_out.resolve() != private_out:
         raise ValueError('Snapshot output must be a physical private directory')
+    bound = 'privateStorage' in verified
+    if bound or verified.get('receiptKind') == 'build-inputs':
+        origin = read_private_context(job)
+        validate_input_seal(job, origin, verified)
+    if bound:
+        site_coordination(Path(site), required=True, protected=True)
+        validate_storage_binding(job, verified['privateStorage'], verified['privateSourceInode'])
     value = {'site': str(site), 'output': str(output), 'job': str(job),
              'privateOutput': str(private_out), 'verified': verified, 'jobName': job.name,
              'siteId': (site_coordination_id(Path(site)) if site_coordination(Path(site)) != Path(site) else None),
              'outputName': relative.as_posix()}
     path = registry_path(site, output, job.parent)
-    proof = {'schemaVersion': 1, 'outputName': relative.as_posix(), 'privateRoot': str(job.parent),
+    proof = {'schemaVersion': 2 if bound else 1, 'outputName': relative.as_posix(), 'privateRoot': str(job.parent),
              'jobName': job.name, 'retired': False, 'publication': value}
     existing = private_retirement_preflight(site, output, job.parent)
     if existing is None:
@@ -595,7 +712,8 @@ def resolve_private_identity(site, output, parent, *, descriptor=8):
     job = Path(record['job'])
     origin = read_private_context(job)
     inputs = record['verified']
-    validate_input_seal(job, origin, inputs, profile='apk')
+    if inputs.get('profile') != 'apk':
+        raise ValueError('Private input verification belongs to another profile')
     if not site.samefile(origin['site']):
         raise ValueError('Private identity belongs to another registered site')
     revalidate_private_inputs(job, inputs, descriptor=descriptor, retained=True)
@@ -609,6 +727,15 @@ def resolve_private_identity(site, output, parent, *, descriptor=8):
             'verified': current, 'productCommit': inputs['productCommit'],
             'productTree': snapshot_git(Path(__file__).resolve().parents[2], 'rev-parse', 'HEAD^{tree}').decode().strip(),
             'profile': inputs['profile'], 'inputSealSha256': origin['buildInputsSha256']}
+
+
+def validate_retained_seal(job, inputs, *, profile=None):
+    origin = read_private_context(job)
+    admission = origin['syncAdmission']
+    source_tuple = validate_snapshot_origin(job, Path(origin['site']), origin, admission,
+                                            storage_binding=inputs.get('privateStorage'))
+    validate_input_seal(job, origin, inputs, profile=profile, source_tuple=source_tuple)
+    return admission, source_tuple
 
 
 def retained_snapshot(site, output, parent, *, retiring_legacy=False):
@@ -644,36 +771,50 @@ def retained_snapshot(site, output, parent, *, retiring_legacy=False):
     private_out = job / 'src/out' / relative
     if private_out.resolve() != private_out:
         raise ValueError('Snapshot record has an invalid private output')
-    if not retiring_legacy and record['verified'].get('receiptKind') == 'build-inputs':
-        origin = read_private_context(job)
-        inputs = record['verified']
-        validate_input_seal(job, origin, inputs)
+    inputs = record['verified']
+    if 'privateStorage' in inputs:
+        if provenance is None or provenance['schemaVersion'] != 2:
+            raise ValueError('Private storage binding requires its protected publication')
+        if record['job'] != str(job) or record['privateOutput'] != str(private_out):
+            raise ValueError('Private publication differs from the physical job or output path')
+    if inputs.get('receiptKind') == 'build-inputs':
         # The AAB handoff reads these receipts without re-admitting the live donor.
-        admission = origin['syncAdmission']
-        validate_snapshot_origin(job, Path(origin['site']), origin, admission)
-        validate_sealed_gcs(job, inputs, admission)
+        admission, source_tuple = validate_retained_seal(job, inputs)
+        if not retiring_legacy:
+            validate_sealed_gcs(job, inputs, admission, source_tuple=source_tuple)
     return {**record, 'job': str(job), 'privateOutput': str(private_out)}
+
+
+def remove_storage_marker(job, inputs):
+    marker = job.parent / storage_marker(inputs['privateStorage'])
+    if os.path.lexists(marker):
+        validate_storage_binding(job, inputs['privateStorage'], inputs['privateSourceInode'], removing=True)
+        marker.rmdir()
+        flush_directory(job.parent)
 
 
 def retire_snapshot(site, output, parent, run_id, product_commit, descriptor):
     """Remove only a recorded delivery's authenticated private job, retryably."""
     check_site_lock(site, descriptor)
+    provenance = private_retirement_preflight(site, output, parent)
     parent = private_job_directory(Path(parent))
     path = registry_path(site, output, parent)
     retiring_record = path.with_suffix('.retiring.json')
     proof = {'runId': str(run_id), 'productCommit': product_commit}
-    provenance = private_retirement_preflight(site, output, parent)
+    publication = provenance.get('publication') if provenance else None
+    bound = provenance is not None and provenance['schemaVersion'] == 2
     if not os.path.lexists(path) and not os.path.lexists(retiring_record):
-        if provenance is None or provenance['retired']:
+        if provenance is None:
             return
-        if 'publication' not in provenance:
+        if provenance['retired']:
+            if bound:
+                job = parent / ('.' + provenance['jobName'] + '.retiring')
+                remove_storage_marker(job, publication['verified'])
+            return
+        if publication is None:
             raise ValueError('Private delivery lacks its retained registry; restore private storage before retrying')
-    if retiring_record.exists():
-        metadata = retiring_record.lstat()
-        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
-                or metadata.st_mode & 0o077 or metadata.st_nlink != 1):
-            raise ValueError('Invalid private retirement record')
-        record = json.loads(retiring_record.read_bytes())
+    if os.path.lexists(retiring_record):
+        record = read_private_record(retiring_record)
         if record.get('retirement') != proof:
             raise ValueError('Private retirement belongs to another producer')
     else:
@@ -699,16 +840,26 @@ def retire_snapshot(site, output, parent, run_id, product_commit, descriptor):
     if not isinstance(name, str) or not re.fullmatch('android-build-[A-Za-z0-9_-]+', name):
         raise ValueError('Private retirement requires a generated build-job name')
     original, retiring = parent / name, parent / ('.' + name + '.retiring')
+    if 'privateStorage' in record['verified'] or bound:
+        if not bound or {key: value for key, value in record.items() if key != 'retirement'} != publication:
+            raise ValueError('Private retirement differs from the protected publication')
+        inputs = publication['verified']
+        require_storage_mount(parent, path, retiring_record, original, retiring)
+        if os.path.lexists(original):
+            validate_storage_binding(original, inputs['privateStorage'], inputs['privateSourceInode'])
+        else:
+            validate_storage_binding(retiring, inputs['privateStorage'], inputs['privateSourceInode'], removing=True)
+    if os.path.lexists(original) and os.path.lexists(retiring):
+        raise ValueError('Ambiguous private retirement job')
     if os.path.lexists(path):
-        current = json.loads(path.read_bytes())
-        if current.get('jobName') != name:
+        current = read_private_record(path)
+        if current.get('jobName') != name or (bound and current != publication):
             raise ValueError('Private build registry changed during retirement')
         path.unlink()
     if os.path.lexists(original):
         private_job_directory(original)
-        if os.path.lexists(retiring):
-            raise ValueError('Ambiguous private retirement job')
         original.rename(retiring)
+        flush_directory(parent)
     if os.path.lexists(retiring):
         private_job_directory(retiring)
         for folder, directories, _ in os.walk(retiring, followlinks=False):
@@ -723,6 +874,8 @@ def retire_snapshot(site, output, parent, run_id, product_commit, descriptor):
         write_private_provenance(site, output, {**provenance, 'retired': True})
     retiring_record.unlink()
     flush_directory(parent)
+    if bound:
+        remove_storage_marker(retiring, publication['verified'])
 
 
 def read_private_context(job):
@@ -775,15 +928,19 @@ def check_snapshot_lease(job, source, descriptor, *, require_inputs=False, profi
     return site
 
 
-def validate_snapshot_origin(job, site, origin, admission):
+def validate_snapshot_origin(job, site, origin, admission, *, storage_binding=None):
     if (origin.get('site') != str(site) or origin.get('donorHead') != admission['donorHead']
             or any(type(origin.get(name)) is not int or origin[name] != admission[name]
                    for name in ('sourceDevice', 'sourceInode'))):
         raise ValueError('Private snapshot origin differs from the admitted donor')
     private = (job / 'src').lstat()
+    original = (origin.get('privateSourceDevice'), origin.get('privateSourceInode'))
+    if storage_binding is not None:
+        validate_storage_binding(job, storage_binding, original[1])
     if (not stat.S_ISDIR(private.st_mode)
-            or any(type(origin.get(name)) is not int or origin[name] != value for name, value in
-                   (('privateSourceDevice', private.st_dev), ('privateSourceInode', private.st_ino)))
+            or any(type(value) is not int for value in original)
+            or original[1] != private.st_ino
+            or (storage_binding is None and original[0] != private.st_dev)
             or (private.st_dev, private.st_ino) == (admission['sourceDevice'], admission['sourceInode'])):
         raise ValueError('Private snapshot requires its admitted independent source inode')
     config = job / '.gclient'
@@ -794,9 +951,10 @@ def validate_snapshot_origin(job, site, origin, admission):
     # deterministic hook for the admitted revision/configuration.
     with open_directory(job / 'src', expected=private) as source:
         validate_generated_files(source, admission, private=True)
+    return original
 
 
-def validate_input_seal(job, origin, inputs, *, profile=None):
+def validate_input_seal(job, origin, inputs, *, profile=None, source_tuple=None):
     if not isinstance(inputs, dict) or origin.get('buildInputsSha256') != receipt_digest(inputs):
         raise ValueError('Private input verification seal is inconsistent')
     if (inputs.get('receiptKind') != 'build-inputs' or inputs.get('profile') not in ('apk', 'internal', 'aab')
@@ -809,8 +967,14 @@ def validate_input_seal(job, origin, inputs, *, profile=None):
     for field in ('sourceHead', 'chromiumTree', 'v8Tree'):
         if not is_digest(inputs.get(field), 40):
             raise ValueError(f'Private input verification is missing {field}')
+    if 'privateStorage' in origin or 'privateStorage' in inputs:
+        storage_marker(inputs.get('privateStorage'))
+        if receipt_digest(origin.get('privateStorage')) != receipt_digest(inputs['privateStorage']):
+            raise ValueError('Private storage binding differs from its sealed origin')
+        if inputs['profile'] == 'aab' and not is_digest(inputs.get('bundletoolSha256')):
+            raise ValueError('Private AAB input seal is missing its bundletool digest')
     admission = origin['syncAdmission']
-    validate_receipt_binding(inputs, admission, inputs, job)
+    validate_receipt_binding(inputs, admission, inputs, job, source_tuple=source_tuple)
     validate_dependency_digest(inputs, admission)
     if receipt_digest(origin.get('buildInputs')) != receipt_digest(inputs):
         raise ValueError('Private input verification differs from its sealed record')
@@ -897,16 +1061,19 @@ def receipt_admission_binding(admission):
             'syncAdmissionSha256': receipt_digest(admission)}
 
 
-def validate_receipt_binding(receipt, admission, verified, job):
+def validate_receipt_binding(receipt, admission, verified, job, *, source_tuple=None):
     if (not isinstance(receipt, dict) or type(receipt.get('schemaVersion')) is not int
             or receipt['schemaVersion'] != 1):
         raise ValueError('Invalid private Android input receipt')
     private = (job / 'src').lstat()
     if not stat.S_ISDIR(private.st_mode):
         raise ValueError('Private Android input receipt requires a physical source directory')
+    device, inode = source_tuple if source_tuple is not None else (private.st_dev, private.st_ino)
+    if inode != private.st_ino:
+        raise ValueError('Private Android input receipt names a different source inode')
     expected = {**receipt_admission_binding(admission),
                 **{name: verified[name] for name in ('sourceHead', 'chromiumTree', 'v8Tree')},
-                'privateSourceDevice': private.st_dev, 'privateSourceInode': private.st_ino}
+                'privateSourceDevice': device, 'privateSourceInode': inode}
     for name, value in expected.items():
         if type(receipt.get(name)) is not type(value) or receipt[name] != value:
             raise ValueError(f'Private input receipt differs from the admitted {name}')
@@ -1115,10 +1282,10 @@ def selected_gcs_destinations(admission):
     return destinations
 
 
-def validate_gcs_receipt(receipt, admission, profile, job, *, verified=None):
+def validate_gcs_receipt(receipt, admission, profile, job, *, verified=None, source_tuple=None):
     if verified is None:
         verified = source_identity(job)
-    validate_receipt_binding(receipt, admission, verified, job)
+    validate_receipt_binding(receipt, admission, verified, job, source_tuple=source_tuple)
     if profile not in ('apk', 'internal', 'aab') or receipt.get('profile') != profile:
         raise ValueError('GCS receipt differs from the admitted build')
     destinations = selected_gcs_destinations(admission)
@@ -1137,9 +1304,9 @@ def validate_gcs_receipt(receipt, admission, profile, job, *, verified=None):
         raise ValueError('GCS receipt digest is incomplete or inconsistent')
 
 
-def validate_sealed_gcs(job, inputs, admission):
+def validate_sealed_gcs(job, inputs, admission, *, source_tuple=None):
     receipt = inputs.get('gcsReceipt')
-    validate_gcs_receipt(receipt, admission, inputs['profile'], job, verified=inputs)
+    validate_gcs_receipt(receipt, admission, inputs['profile'], job, verified=inputs, source_tuple=source_tuple)
     if receipt['verifiedGcsSha256'] != inputs['verifiedGcsSha256']:
         raise ValueError('Private GCS receipt differs from the input seal')
 
@@ -1163,6 +1330,56 @@ def validate_cipd_receipt(inventory, required, admission, profile):
     if (sorted((row['directory'], row['package'], row['instance']) for row in packages) != expected
             or inventory.get('verifiedCipdSha256') != receipt_digest(packages)):
         raise ValueError('Private CIPD receipt lacks the complete verified package set')
+
+
+@contextmanager
+def open_bundletool(root):
+    with ExitStack() as stack:
+        try:
+            root_fd = stack.enter_context(open_directory(root))
+            directory = open_directories(stack, root_fd, BUNDLETOOL_JAR.parent.parts)
+            jar = stack.enter_context(open_regular(BUNDLETOOL_JAR.name, parent=directory))
+        except OSError as error:
+            raise ValueError('Expected a physical bundletool.jar') from error
+        entry = os.fstat(jar.fileno())
+        if entry.st_nlink != 1 or entry.st_uid != os.geteuid() or entry.st_mode & 0o022:
+            raise ValueError('Expected a private, unshared bundletool.jar')
+        yield jar
+
+
+def stage_retained_bundletool(record, destination):
+    """Stage the sealed AAB tool while the caller holds a registered site lease."""
+    inputs = record.get('verified')
+    if (not isinstance(inputs, dict) or inputs.get('receiptKind') != 'build-inputs'
+            or inputs.get('profile') != 'aab' or not is_digest(inputs.get('bundletoolSha256'))):
+        raise ValueError('Retained AAB requires an authenticated bundletool digest')
+    job = Path(record['job'])
+    site, output = Path(record['site']), Path(record['output'])
+    provenance = private_retirement_preflight(site, output, job.parent)
+    if provenance is None or provenance['retired'] or provenance.get('publication') != record:
+        raise ValueError('Retained AAB requires its protected publication')
+    if os.path.lexists(registry_path(site, output, job.parent).with_suffix('.retiring.json')):
+        raise ValueError('Private Android output is being retired')
+    validate_retained_seal(job, inputs, profile='aab')
+
+    destination = Path(destination)
+    staging = private_job_directory(destination.parent)
+    expected = inputs['bundletoolSha256']
+    with open_bundletool(job) as jar, open_directory(staging, expected=staging.lstat()) as directory:
+        size = os.fstat(jar.fileno()).st_size
+        fd = os.open(destination.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                     dir_fd=directory)
+        try:
+            with os.fdopen(fd, 'w+b') as staged:
+                copied = stream_digest(jar, staged, size=size).hex()
+                staged.flush()
+                staged.seek(0)
+                if copied != expected or stream_digest(staged, size=size).hex() != expected:
+                    raise ValueError('Staged bundletool.jar differs from its authenticated digest')
+        except BaseException:
+            os.unlink(destination.name, dir_fd=directory)
+            raise
+    return destination
 
 
 def verify_private_inputs(job, site, verified, profile):
@@ -1193,6 +1410,7 @@ def verify_private_inputs(job, site, verified, profile):
     pins = read_package_pins(verified['chromiumBase'])
     required = required_packages(pins, profile)
     roots = {Path(name) for name in required}
+    sealed_tools = {}
     for relative in roots:
         target = job / relative
         if target.parent.resolve() != target.parent or os.path.lexists(target):
@@ -1218,6 +1436,11 @@ def verify_private_inputs(job, site, verified, profile):
             staged = tools / relative
             if staged.resolve(strict=True) != staged or not staged.is_dir():
                 raise ValueError(f'Expected a physical authenticated CIPD directory: {relative}')
+        if profile == 'aab':
+            if BUNDLETOOLS not in required:
+                raise ValueError('Private AAB requires the pinned bundletool CIPD package')
+            with open_bundletool(tools) as jar:
+                sealed_tools['bundletoolSha256'] = stream_digest(jar).hex()
         for relative in sorted(roots):
             if any(parent in roots for parent in relative.parents):
                 continue
@@ -1230,7 +1453,8 @@ def verify_private_inputs(job, site, verified, profile):
                                               product_commit=product_commit, profile=profile,
                                               archives=Path(gcs_reference) if gcs_reference else None)
     validate_gcs_receipt(gcs, admission, profile, job, verified=verified)
-    return {**verified, **receipt_admission_binding(admission),
+    storage = {'privateStorage': origin['privateStorage']} if 'privateStorage' in origin else {}
+    return {**verified, **receipt_admission_binding(admission), **storage, **sealed_tools,
             'schemaVersion': 1, 'receiptKind': 'build-inputs', 'profile': profile,
             'privateSourceDevice': (job / 'src').stat().st_dev,
             'privateSourceInode': (job / 'src').stat().st_ino,
@@ -1254,8 +1478,10 @@ def revalidate_private_inputs(job, inputs, *, descriptor=8, retained=False):
     driver = preflight_private_build()
     product_commit = current_product_commit(driver)
     validate_sync_admission(site, admission, product_commit, retained=retained)
-    validate_snapshot_origin(job, site, origin, admission)
-    validate_input_seal(job, origin, inputs)
+    # The retained caller resolved these inputs through protected provenance.
+    source_tuple = validate_snapshot_origin(job, site, origin, admission,
+                                            storage_binding=inputs.get('privateStorage') if retained else None)
+    validate_input_seal(job, origin, inputs, source_tuple=source_tuple)
     if not retained and receipt_digest(admit_registered_sync(site, descriptor, driver)) != receipt_digest(admission):
         raise ValueError('Registered sync admission changed during private compilation')
     browser = Path(__file__).resolve().parents[2]
@@ -1273,7 +1499,11 @@ def revalidate_private_inputs(job, inputs, *, descriptor=8, retained=False):
         raise ValueError('Private CIPD receipt differs from the input seal')
     if payload_digest(job, required) != inputs['privateCipdPayloadSha256']:
         raise ValueError('Private CIPD payload changed during compilation')
-    validate_sealed_gcs(job, inputs, admission)
+    if inputs['profile'] == 'aab' and 'bundletoolSha256' in inputs:
+        with open_bundletool(job) as jar:
+            if stream_digest(jar).hex() != inputs['bundletoolSha256']:
+                raise ValueError('Private bundletool.jar differs from its authenticated digest')
+    validate_sealed_gcs(job, inputs, admission, source_tuple=source_tuple)
     check_site_lock(site, descriptor)
 
 
@@ -1364,12 +1594,23 @@ def run_build(site, output, parent, command):
     return private_out
 
 
+def resolve_snapshot_paths(site, output, parent, selection):
+    check_site_lock(site, 8)
+    record = retained_snapshot(site, output, parent)
+    source, private_output = str(Path(record['job']) / 'src'), record['privateOutput']
+    if selection == 'paths':
+        if any(character in path for path in (source, private_output) for character in '\r\n'):
+            raise ValueError('Private snapshot paths cannot contain CR or LF')
+        return f'{source}\n{private_output}'
+    return source if selection == 'source' else private_output
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--site', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--parent', type=Path, required=True)
-    parser.add_argument('--resolve', choices=('source', 'output', 'identity'))
+    parser.add_argument('--resolve', choices=('source', 'output', 'identity', 'paths'))
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
@@ -1379,9 +1620,7 @@ if __name__ == '__main__':
             if args.resolve == 'identity':
                 print(json.dumps(resolve_private_identity(site, args.output, args.parent)))
             else:
-                check_site_lock(site, 8)
-                record = retained_snapshot(site, args.output, args.parent)
-                print(Path(record['job']) / 'src' if args.resolve == 'source' else record['privateOutput'])
+                print(resolve_snapshot_paths(site, args.output, args.parent, args.resolve))
         else:
             print(run_build(args.site.resolve(strict=True), args.output, args.parent, command))
     except Exception as error:

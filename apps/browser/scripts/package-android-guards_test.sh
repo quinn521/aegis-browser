@@ -129,7 +129,7 @@ expect_failure "package:android identity 失败后仍发布了产物" \
   fail "identity 失败残留了暂存目录"
 
 PRIVATE_SITE="$TEST_ROOT/private-site"
-PRIVATE_STORAGE="$TEST_ROOT/private-storage"
+PRIVATE_STORAGE="$TEST_ROOT/private storage [*]"
 PRIVATE_JOB="$PRIVATE_STORAGE/android-build-fixture"
 mkdir -p "$PRIVATE_SITE/src" "$PRIVATE_SITE/.aegis-producer-site-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "$PRIVATE_JOB/src/out/AegisAndroid/apks"
 chmod 700 "$PRIVATE_STORAGE" "$PRIVATE_JOB"
@@ -208,6 +208,74 @@ for selector in nested/AegisAndroid nested/../AegisAndroid Redirected bad..name;
 done
 [[ "$(cat "$PRIVATE_SITE/src.next/out/AegisAndroid/apks/ChromePublic.apk")" == stale-public-apk ]] || fail 'Private packaging changed stale public output'
 [[ ! -e "$TEST_ROOT/private-dist" ]] || fail 'Failed private packaging published a distribution'
+
+# Stub only the snapshot CLI to exercise the package checkpoints and wire format.
+SNAPSHOT_BIN="$TEST_ROOT/snapshot-bin"
+SNAPSHOT_CASE="$TEST_ROOT/snapshot-case"
+SNAPSHOT_CALLS="$SNAPSHOT_CASE/calls"
+SNAPSHOT_DIST="$SNAPSHOT_CASE/dist"
+SNAPSHOT_NODE="$SNAPSHOT_CASE/node-reached"
+SNAPSHOT_SOURCE="$(cd "$PRIVATE_JOB/src" && pwd -P)"
+REAL_PYTHON="$(command -v python3)"
+mkdir -p "$SNAPSHOT_BIN" "$SNAPSHOT_CASE"
+cat > "$SNAPSHOT_BIN/python3" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" != -B || "${2:-}" != */android_build_snapshot.py ]]; then
+  exec "$REAL_PYTHON" "$@"
+fi
+if [[ "$#" -ne 10 || "$9" != --resolve || "${10}" != paths ]]; then
+  echo 'Unexpected private snapshot resolver invocation' >&2
+  exit 1
+fi
+printf 'paths\n' >> "$SNAPSHOT_CALLS"
+output="$SNAPSHOT_SOURCE/out/AegisAndroid"
+case "$SNAPSHOT_RESPONSE" in
+  missing) printf '%s\n' "$SNAPSHOT_SOURCE" ;;
+  extra) printf '%s\n%s\n\n' "$SNAPSHOT_SOURCE" "$output" ;;
+  cr) printf '%s\n%s\r\n' "$SNAPSHOT_SOURCE" "$output" ;;
+  nul) printf '%s\n%s\000\n' "$SNAPSHOT_SOURCE" "$output" ;;
+  *)
+    if [[ "$SNAPSHOT_RESPONSE" == changed && -e "$FAKE_NODE_REACHED" ]]; then
+      output+=.changed
+    fi
+    printf '%s\n%s\n' "$SNAPSHOT_SOURCE" "$output"
+    if [[ "$SNAPSHOT_RESPONSE" == failed ]]; then
+      echo 'Synthetic snapshot lookup failed' >&2
+      exit 1
+    fi
+    ;;
+esac
+EOF
+chmod +x "$SNAPSHOT_BIN/python3"
+package_snapshot_fixture() {
+  env PATH="$SNAPSHOT_BIN:$FAKE_BIN:$PATH" REAL_PYTHON="$REAL_PYTHON" \
+    SNAPSHOT_SOURCE="$SNAPSHOT_SOURCE" SNAPSHOT_CALLS="$SNAPSHOT_CALLS" SNAPSHOT_RESPONSE="$1" \
+    CHROMIUM_ROOT="$PRIVATE_SITE" CHROMIUM_SRC="$PRIVATE_SITE/src" \
+    OUT_DIR="$PRIVATE_SITE/src/out/AegisAndroid" AEGIS_ANDROID_PRIVATE_BUILD_ROOT="$PRIVATE_STORAGE" \
+    DIST_DIR="$SNAPSHOT_DIST" EXPECTED_CHROMIUM_SRC="$SNAPSHOT_SOURCE" \
+    FAKE_NODE_REACHED="$SNAPSHOT_NODE" FAKE_NODE_MODE=success bash "$SCRIPT_DIR/package-android.sh"
+}
+for response in missing extra cr nul failed; do
+  : > "$SNAPSHOT_CALLS"
+  expected='Invalid Android snapshot path response'
+  if [[ "$response" == failed ]]; then expected='Synthetic snapshot lookup failed'; fi
+  expect_failure "Private packaging accepted snapshot response: $response" "$expected" \
+    package_snapshot_fixture "$response"
+  [[ "$(cat "$SNAPSHOT_CALLS")" == paths && ! -e "$SNAPSHOT_NODE" && ! -e "$SNAPSHOT_DIST" ]] || \
+    fail "Invalid snapshot response advanced past the first checkpoint: $response"
+done
+: > "$SNAPSHOT_CALLS"
+expect_failure 'Private packaging published after the snapshot output path changed' \
+  'Android snapshot paths changed during packaging' package_snapshot_fixture changed
+[[ "$(cat "$SNAPSHOT_CALLS")" == $'paths\npaths\npaths' && -f "$SNAPSHOT_NODE" && ! -e "$SNAPSHOT_DIST" ]] || \
+  fail 'Changed snapshot output was not rejected after identity and before publication'
+rm "$SNAPSHOT_NODE"
+: > "$SNAPSHOT_CALLS"
+package_snapshot_fixture valid >/dev/null
+[[ "$(cat "$SNAPSHOT_CALLS")" == $'paths\npaths\npaths' && -f "$SNAPSHOT_NODE" ]] || \
+  fail 'Private packaging did not resolve exactly once at each checkpoint'
+cmp "$SNAPSHOT_DIST/GCSA-aegis.apk" "$SNAPSHOT_SOURCE/out/AegisAndroid/apks/ChromePublic.apk"
 
 mv "$PRIVATE_SITE"/.aegis-producer-site-*/.aegis-private-build-AegisAndroid.json "$TEST_ROOT/saved-intent"
 expect_failure 'Coordinated site fell back to a public APK without its proof or private root' \

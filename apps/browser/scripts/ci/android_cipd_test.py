@@ -366,7 +366,7 @@ elif name == 'git':
         pass
     elif args[2:4] == ['remote', 'set-url'] or args[2:3] == ['update-index']:
         record(args[2])
-    elif args[-4:] != ['config', '--local', '--null', '--list']:
+    elif args[-5:] != ['config', '--no-includes', '--show-scope', '--null', '--list']:
         sys.exit(f'Unexpected Git command: {args}')
 elif name in ('gn', 'autoninja'):
     record(name)
@@ -393,7 +393,7 @@ else:
                               capture_output=True, timeout=20)
 
     def install_hook(self):
-        self.hook.write_text('#!/bin/sh\nexit 0\n')
+        self.hook.write_text('placeholder\n')
         self.hook.chmod(0o755)
 
     def test_split_owner_desktop_fetch_keeps_existing_lock(self):
@@ -977,6 +977,101 @@ class NestedCipdInstallationTests(unittest.TestCase):
         with self.assertRaises(FileExistsError) as error:
             self.verify()
         self.assertEqual(Path(error.exception.filename), self.staging / self.child / 'runtime.txt')
+
+
+@unittest.skipUnless(os.name == 'posix', 'POSIX hook mode and symlink metadata')
+class GitHooksMetadataTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.site = Path(temp.name).resolve()
+        self.source = self.site / 'src'
+        self.source.mkdir()
+        git_env = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
+        git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_ALLOW_PROTOCOL='')
+        environment = patch.dict(os.environ, git_env, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.git('init', '--quiet', '--template=')
+        self.hooks = self.source / '.git/hooks'
+        self.hooks.mkdir()
+
+    def git(self, *args):
+        return cipd.run_tool(['git', '-C', str(self.source), *args])
+
+    def fixture(self, name, mode):
+        path = self.hooks / name
+        path.write_text('placeholder\n')
+        path.chmod(mode)
+
+    def check_repository(self):
+        cipd.require_sync_repository(self.site, self.source)
+
+    def test_inactive_hook_and_executable_non_hook_files_are_allowed(self):
+        self.fixture('pre-commit', 0o644)
+        self.fixture('README', 0o755)
+        self.fixture('pre-commit.sample', 0o755)
+        self.check_repository()
+
+    def test_executable_builtin_hooks_are_rejected(self):
+        for name in ('pre-commit', 'reference-transaction'):
+            with self.subTest(name=name):
+                self.fixture(name, 0o654)
+                with self.assertRaisesRegex(ValueError, 'Executable Git hooks'):
+                    self.check_repository()
+                (self.hooks / name).unlink()
+
+    def test_explicit_devnull_disables_default_hooks_but_keeps_config_checks(self):
+        self.fixture('pre-commit', 0o755)
+        self.git('config', '--local', 'core.hooksPath', os.devnull)
+        self.check_repository()
+        for key, value in (('core.editor', 'placeholder'),
+                           ('hook.fixture.command', 'placeholder'),
+                           ('core.hooksPath', 'custom-hooks')):
+            with self.subTest(key=key):
+                self.git('config', '--local', '--add', key, value)
+                try:
+                    with self.assertRaisesRegex(ValueError, 'Executable Git configuration'):
+                        self.check_repository()
+                finally:
+                    self.git('config', '--local', '--unset', key, '^' + value + '$')
+
+    def test_worktree_config_cannot_hide_a_custom_hooks_path(self):
+        self.fixture('pre-commit', 0o755)
+        self.git('config', '--local', 'extensions.worktreeConfig', 'true')
+        self.git('config', '--worktree', 'core.hooksPath', os.devnull)
+        self.check_repository()
+        self.git('config', '--worktree', 'core.hooksPath', 'custom-hooks')
+        with self.assertRaisesRegex(ValueError, 'Executable Git configuration'):
+            self.check_repository()
+
+    def test_inherited_command_config_cannot_hide_hooks_or_override_repo_devnull(self):
+        self.fixture('pre-commit', 0o755)
+        with patch.dict(os.environ, {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'core.hooksPath',
+                                     'GIT_CONFIG_VALUE_0': os.devnull}):
+            with self.assertRaisesRegex(ValueError, 'Executable Git hooks'):
+                self.check_repository()
+        self.git('config', '--local', 'core.hooksPath', os.devnull)
+        with patch.dict(os.environ, {'GIT_CONFIG_PARAMETERS': "'core.hooksPath=custom-hooks'"}):
+            with self.assertRaisesRegex(ValueError, 'Executable Git configuration'):
+                self.check_repository()
+
+    def test_hooks_directory_symlink_is_rejected_with_hooks_disabled(self):
+        outside = self.site / 'other-hooks'
+        outside.mkdir()
+        self.hooks.rmdir()
+        self.hooks.symlink_to(outside, target_is_directory=True)
+        self.git('config', '--local', 'core.hooksPath', os.devnull)
+        with self.assertRaisesRegex(ValueError, 'Executable Git hooks'):
+            self.check_repository()
+
+    def test_symlinked_builtin_hook_is_rejected(self):
+        outside = self.site / 'placeholder'
+        outside.write_text('placeholder\n')
+        outside.chmod(0o755)
+        (self.hooks / 'pre-commit').symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, 'Executable Git hooks'):
+            self.check_repository()
 
 
 class AndroidCipdTests(unittest.TestCase):

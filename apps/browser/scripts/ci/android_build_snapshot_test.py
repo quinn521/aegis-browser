@@ -26,6 +26,7 @@ from android_build_snapshot import retire_snapshot, registry_path
 GCLIENT_ARGS = 'src/build/config/gclient_args.gni'
 GCLIENT_ARGS_BYTES = b'fixture_android_enabled = true\n'
 LASTCHANGE = 'src/build/util/LASTCHANGE'
+BUNDLETOOL_BYTES = b'inert bundletool fixture'
 
 
 def write_generated_files(job):
@@ -580,6 +581,10 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual((job / 'origin.json').stat().st_mode & 0o777, 0o600)
                 self.assertEqual(context['syncAdmission'], fixture.admission)
                 self.assertEqual(context['buildProfile'], 'apk')
+                binding = context['privateStorage']
+                marker = job.parent / snapshots.storage_marker(binding)
+                self.assertEqual(marker.stat().st_ino, binding['markerInode'])
+                self.assertEqual(marker.stat().st_mode & 0o777, 0o700)
                 self.assertNotIn('buildInputs', context)
                 self.assertFalse((job / 'src/buildtools/linux64').exists())
                 self.assertFalse((job / 'src/buildtools/unselected').exists())
@@ -869,6 +874,235 @@ class SnapshotTests(unittest.TestCase):
             retire_snapshot(site, output, storage, '41', 'a' * 40, None)
             self.assertEqual(list(storage.iterdir()), [])
 
+    def publish_snapshot_fixture(self, root, *, profile='apk', bound=True):
+        storage = root / 'private'
+        storage.mkdir(mode=0o700)
+        fixture = self.private_fixture(root, profile=profile, storage=storage)
+        fixture.storage = storage
+        fixture.output = fixture.site / 'src/out/AegisAndroid'
+        fixture.identities.update(platform='android', patchDirectory='patches-android')
+        if bound:
+            fixture.origin['privateStorage'] = snapshots.create_storage_binding(fixture.job, (fixture.job / 'src').stat())
+            (fixture.job / 'origin.json').write_text(json.dumps(fixture.origin))
+        (fixture.job / 'src/out' / fixture.output.name).mkdir(parents=True)
+        with self.verification_environment(fixture):
+            fixture.inputs = verify_private_inputs(fixture.job, fixture.site, fixture.identities, profile)
+            snapshots.seal_private_inputs(fixture.job, fixture.inputs)
+            record_snapshot(fixture.site, fixture.output, fixture.job, fixture.inputs)
+        return fixture
+
+    def synthetic_protected_coordination(self):
+        original = snapshots.site_coordination
+        return patch('android_build_snapshot.site_coordination',
+                     side_effect=lambda site, **options: original(site, required=options.get('required', False)))
+
+    def simulate_compilation_device(self, fixture, device, *, gcs_device=None):
+        # Reproduce historical sealed receipts on the current volume. The
+        # dependency verifier still returns the current physical source tuple.
+        inputs = fixture.inputs
+        inputs['privateSourceDevice'] = device
+        gcs = inputs['gcsReceipt']
+        gcs['privateSourceDevice'] = device if gcs_device is None else gcs_device
+        gcs['verifiedGcsSha256'] = snapshots.receipt_digest(
+            {name: value for name, value in gcs.items() if name != 'verifiedGcsSha256'})
+        inputs['verifiedGcsSha256'] = gcs['verifiedGcsSha256']
+        origin = snapshots.read_private_context(fixture.job)
+        origin.update(privateSourceDevice=device, buildInputs=inputs,
+                      buildInputsSha256=snapshots.receipt_digest(inputs))
+        (fixture.job / 'origin.json').write_text(json.dumps(origin))
+        proof = snapshots.private_retirement_preflight(fixture.site, fixture.output, fixture.storage)
+        proof['publication']['verified'] = inputs
+        snapshots.write_private_provenance(fixture.site, fixture.output, proof)
+        snapshots.write_private_record(registry_path(fixture.site, fixture.output, fixture.storage),
+                                       proof['publication'], replace=True)
+
+    def test_retained_remount_uses_historical_seals_and_live_dependency_tuple(self):
+        with tempfile.TemporaryDirectory() as directory, self.synthetic_protected_coordination():
+            fixture = self.publish_snapshot_fixture(Path(directory).resolve())
+            arguments = fixture.site, fixture.output, fixture.storage
+            current = fixture.dependency['privateSourceDevice']
+            historical = current + 1
+            self.simulate_compilation_device(fixture, historical)
+            registry_path(*arguments).unlink()
+            self.assertEqual(retained_snapshot(*arguments)['verified'], fixture.inputs)
+
+            with (self.verification_environment(fixture),
+                  patch('android_build_snapshot.check_site_lock'),
+                  patch('android_build_snapshot.site_lock_mode', return_value='shared'),
+                  patch('android_build_snapshot.verify_snapshot_source', return_value=fixture.identities)):
+                identity = snapshots.resolve_private_identity(*arguments)
+                self.assertEqual(identity['source'], str(fixture.job / 'src'))
+                self.assertEqual(identity['output'], str(fixture.job / 'src/out' / fixture.output.name))
+                with self.assertRaisesRegex(ValueError, 'Private source was replaced'):
+                    snapshots.check_snapshot_lease(fixture.job, fixture.job / 'src', 8)
+                fixture.dependency['privateSourceDevice'] = historical
+                with self.assertRaisesRegex(ValueError, 'admitted privateSourceDevice'):
+                    snapshots.resolve_private_identity(*arguments)
+
+            self.simulate_compilation_device(fixture, historical, gcs_device=current)
+            with self.assertRaisesRegex(ValueError, 'admitted privateSourceDevice'):
+                retained_snapshot(*arguments)
+
+    def test_retained_storage_rejects_wrong_marker_source_and_root_on_original_device(self):
+        with tempfile.TemporaryDirectory() as directory, self.synthetic_protected_coordination():
+            root = Path(directory).resolve()
+            fixture = self.publish_snapshot_fixture(root)
+            arguments = fixture.site, fixture.output, fixture.storage
+            binding = fixture.inputs['privateStorage']
+            marker = fixture.storage / snapshots.storage_marker(binding)
+            held = marker.rename(fixture.storage / 'held-marker')
+            with self.assertRaisesRegex(ValueError, 'binding'):
+                retained_snapshot(*arguments)
+            marker.mkdir(mode=0o700)
+            with self.assertRaisesRegex(ValueError, 'binding'):
+                retained_snapshot(*arguments)
+            marker.rmdir()
+            held.rename(marker)
+
+            source = fixture.job / 'src'
+            held = source.rename(fixture.job / 'held-src')
+            source.mkdir(mode=0o700)
+            with self.assertRaisesRegex(ValueError, 'binding'):
+                retained_snapshot(*arguments)
+            source.rmdir()
+            held.rename(source)
+
+            with (patch('android_build_snapshot.sys.platform', 'linux'),
+                  patch('android_build_snapshot.linux_mounts', return_value=[(b'0:1', Path('/'), source)]),
+                  self.assertRaisesRegex(ValueError, 'unexpected child mount')):
+                snapshots.validate_storage_binding(fixture.job, binding, source.stat().st_ino)
+
+            # Preserve the real job, source and marker inodes on the same
+            # device while replacing the root directory at the original path.
+            original_root = fixture.storage.rename(root / 'original-private')
+            fixture.storage.mkdir(mode=0o700)
+            for entry in (fixture.job, marker):
+                (original_root / entry.name).rename(entry)
+            with self.assertRaisesRegex(ValueError, 'binding'):
+                retained_snapshot(*arguments)
+
+    def test_legacy_complete_receipt_requires_original_tuple_and_new_proof_requires_binding(self):
+        with tempfile.TemporaryDirectory() as directory, self.synthetic_protected_coordination():
+            fixture = self.publish_snapshot_fixture(Path(directory).resolve(), bound=False)
+            arguments = fixture.site, fixture.output, fixture.storage
+            self.assertEqual(retained_snapshot(*arguments)['verified'], fixture.inputs)
+            self.simulate_compilation_device(fixture, fixture.inputs['privateSourceDevice'] + 1)
+            with self.assertRaisesRegex(ValueError, 'independent source inode'):
+                retained_snapshot(*arguments)
+            proof = snapshots.private_retirement_preflight(*arguments)
+            snapshots.write_private_provenance(fixture.site, fixture.output, {**proof, 'schemaVersion': 2})
+            with self.assertRaisesRegex(ValueError, 'storage binding'):
+                retained_snapshot(*arguments)
+
+    def test_bound_retirement_rechecks_marker_after_an_interruption(self):
+        with tempfile.TemporaryDirectory() as directory, self.synthetic_protected_coordination():
+            fixture = self.publish_snapshot_fixture(Path(directory).resolve())
+            arguments = fixture.site, fixture.output, fixture.storage
+            product = fixture.admission['productCommit']
+            output = fixture.job / 'src/out' / fixture.output.name
+            (output / '.aegis-build-owner').write_text(f'41\n{product}\n')
+            self.simulate_compilation_device(fixture, fixture.inputs['privateSourceDevice'] + 1)
+            with patch('android_build_snapshot.shutil.rmtree', side_effect=OSError('interrupted cleanup')):
+                with self.assertRaisesRegex(OSError, 'interrupted cleanup'):
+                    retire_snapshot(*arguments, '41', product, None)
+            retiring = fixture.storage / ('.' + fixture.job.name + '.retiring')
+            marker = fixture.storage / snapshots.storage_marker(fixture.inputs['privateStorage'])
+            held = marker.rename(fixture.storage / 'held-marker')
+            with self.assertRaisesRegex(ValueError, 'binding'):
+                retire_snapshot(*arguments, '41', product, None)
+            self.assertTrue(retiring.is_dir())
+            held.rename(marker)
+            shutil.rmtree(retiring / 'src')  # Simulate an interrupted removal of the renamed tree.
+            retire_snapshot(*arguments, '41', product, None)
+            retire_snapshot(*arguments, '41', product, None)
+            self.assertEqual(list(fixture.storage.iterdir()), [])
+
+    def test_retained_bundletool_stages_only_the_sealed_physical_jar(self):
+        with tempfile.TemporaryDirectory() as directory, self.synthetic_protected_coordination():
+            root = Path(directory).resolve()
+            fixture = self.publish_snapshot_fixture(root, profile='aab')
+            arguments = fixture.site, fixture.output, fixture.storage
+            self.assertEqual(fixture.inputs['bundletoolSha256'], hashlib.sha256(BUNDLETOOL_BYTES).hexdigest())
+            self.assertNotIn('bundletoolSha256', fixture.inputs['cipdReceipt'])
+            self.simulate_compilation_device(fixture, fixture.inputs['privateSourceDevice'] + 1)
+            record = retained_snapshot(*arguments)
+            jar = fixture.job / snapshots.BUNDLETOOL_JAR
+            destination = root / 'bundletool.jar'
+            self.assertEqual(snapshots.stage_retained_bundletool(record, str(destination)), destination)
+            jar.write_bytes(b'altered inert bundletool')
+            self.assertEqual(destination.read_bytes(), BUNDLETOOL_BYTES)
+            destination.unlink()
+            with self.assertRaisesRegex(ValueError, 'authenticated digest'):
+                snapshots.stage_retained_bundletool(record, destination)
+            self.assertFalse(destination.exists())
+
+            jar.write_bytes(BUNDLETOOL_BYTES)
+            digest_stream = snapshots.stream_digest
+
+            def corrupt_staged_bytes(stream, staged=None, **options):
+                digest = digest_stream(stream, staged, **options)
+                if staged is not None:
+                    staged.seek(0)
+                    staged.write(b'!')
+                return digest
+
+            with patch('android_build_snapshot.stream_digest', side_effect=corrupt_staged_bytes):
+                with self.assertRaisesRegex(ValueError, 'authenticated digest'):
+                    snapshots.stage_retained_bundletool(record, destination)
+            self.assertFalse(destination.exists())
+
+            jar.unlink()
+            outside = root / 'outside.jar'
+            outside.write_bytes(BUNDLETOOL_BYTES)
+            jar.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, 'physical bundletool'):
+                snapshots.stage_retained_bundletool(record, destination)
+            jar.unlink()
+            os.link(outside, jar)
+            with self.assertRaisesRegex(ValueError, 'unshared bundletool'):
+                snapshots.stage_retained_bundletool(record, destination)
+            for verified in ({}, {**fixture.inputs, 'profile': 'apk'}, {**fixture.inputs, 'bundletoolSha256': None}):
+                with self.subTest(profile=verified.get('profile')), self.assertRaisesRegex(ValueError, 'authenticated'):
+                    snapshots.stage_retained_bundletool({**record, 'verified': verified}, destination)
+            with self.assertRaisesRegex(ValueError, 'protected publication'):
+                snapshots.stage_retained_bundletool(
+                    {**record, 'verified': {**fixture.inputs, 'bundletoolSha256': '0' * 64}}, destination)
+            self.assertFalse(destination.exists())
+
+    def test_aab_input_seal_rejects_a_link_in_authenticated_cipd_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            fixture = self.private_fixture(root, profile='aab')
+            outside = root / 'outside.jar'
+            outside.write_bytes(BUNDLETOOL_BYTES)
+            install = fixture.installed.side_effect
+
+            def install_link(*args, **options):
+                receipt = install(*args, **options)
+                jar = args[-1] / snapshots.BUNDLETOOL_JAR
+                jar.unlink()
+                jar.symlink_to(outside)
+                return receipt
+
+            fixture.installed.side_effect = install_link
+            with self.verification_environment(fixture), self.assertRaisesRegex(ValueError, 'physical bundletool'):
+                verify_private_inputs(fixture.job, fixture.site, fixture.identities, 'aab')
+            self.assertFalse((fixture.job / snapshots.BUNDLETOOL_JAR).exists())
+
+    def test_resolve_paths_uses_one_lookup_and_rejects_line_breaks(self):
+        arguments = Path('/site'), Path('/site/src/out/APK'), Path('/private')
+        record = {'job': '/private/build', 'privateOutput': '/private/build/src/out/APK'}
+        with (patch('android_build_snapshot.check_site_lock') as lease,
+              patch('android_build_snapshot.retained_snapshot', return_value=record) as lookup):
+            self.assertEqual(snapshots.resolve_snapshot_paths(*arguments, 'paths'),
+                             '/private/build/src\n/private/build/src/out/APK')
+            lease.assert_called_once_with(arguments[0], 8)
+            lookup.assert_called_once_with(*arguments)
+            for field, character in (('job', '\n'), ('privateOutput', '\r')):
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'CR or LF'):
+                    lookup.return_value = {**record, field: record[field] + character}
+                    snapshots.resolve_snapshot_paths(*arguments, 'paths')
+
     def compiler_fixture(self, job, admission, destinations=None):
         objects = []
         if destinations is None:
@@ -933,9 +1167,9 @@ class SnapshotTests(unittest.TestCase):
         self.compiler_fixture(site, admission)
         return site, admission
 
-    def private_fixture(self, root, *, profile='apk'):
+    def private_fixture(self, root, *, profile='apk', storage=None):
         site, admission = self.registered_fixture(root)
-        job = root / 'android-build-fixture'
+        job = (storage or root) / 'android-build-fixture'
         job.mkdir(mode=0o700)
         copy_source(site / 'src', job / 'src', dependencies={Path('v8'): admission['donorV8Head']})
         write_generated_files(job)
@@ -951,23 +1185,29 @@ class SnapshotTests(unittest.TestCase):
                    'privateSourceDevice': private.st_dev, 'privateSourceInode': private.st_ino, 'schemaVersion': 1}
         dependency = {**binding, 'gitDependenciesSha256': snapshots.receipt_digest(admission['gitDependencies'])}
         gcs = self.compiler_fixture(job, admission)
-        gcs.update(identities)
+        gcs.update(identities, profile=profile)
         gcs['verifiedGcsSha256'] = snapshots.receipt_digest({k: v for k, v in gcs.items() if k != 'verifiedGcsSha256'})
         driver = {'git': Mock(return_value=admission['productCommit']), 'ANDROID_PRIVATE_INPUTS_API': 2,
                   'product_status': Mock(return_value=''), 'admit_android_sync': Mock(return_value=admission),
                   'verify_android_private_deps': Mock(return_value=dependency),
                   'verify_android_private_gcs': Mock(return_value=gcs)}
         required = {'src/buildtools/linux64': [{'package': 'fixture/gn', 'instance_id': 'fixture-instance'}]}
-        packages = [{'directory': 'src/buildtools/linux64', 'package': 'fixture/gn',
-                     'instance': 'fixture-instance', 'files': 1}]
+        if profile == 'aab':
+            required[snapshots.BUNDLETOOLS] = [{'package': 'fixture/bundletool', 'instance_id': 'fixture-bundletool'}]
+        packages = [{'directory': directory, 'package': pin['package'], 'instance': pin['instance_id'], 'files': 1}
+                    for directory, pins in required.items() for pin in pins]
         inventory = {'receiptKind': 'tool-inventory', 'chromiumCommit': admission['chromiumBase'],
-                     'sourceHead': admission['donorHead'], 'profile': 'apk', 'packages': packages,
+                     'sourceHead': admission['donorHead'], 'profile': profile, 'packages': packages,
                      'verifiedCipdSha256': snapshots.receipt_digest(packages)}
 
         def installed_tools(*args, reserve):
             tool = args[-1] / 'src/buildtools/linux64'
             tool.mkdir(parents=True)
             (tool / 'gn').write_bytes(b'authenticated tool')
+            if profile == 'aab':
+                jar = args[-1] / snapshots.BUNDLETOOL_JAR
+                jar.parent.mkdir(parents=True)
+                jar.write_bytes(BUNDLETOOL_BYTES)
             return inventory
 
         return SimpleNamespace(site=site, admission=admission, job=job, origin=origin, identities=identities,
@@ -1286,10 +1526,6 @@ class SnapshotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             fixture = self.private_fixture(root, profile='aab')
-            fixture.inventory['profile'] = 'aab'
-            fixture.gcs['profile'] = 'aab'
-            fixture.gcs['verifiedGcsSha256'] = snapshots.receipt_digest(
-                {key: value for key, value in fixture.gcs.items() if key != 'verifiedGcsSha256'})
             args = fixture.job / GCLIENT_ARGS
             with self.verification_environment(fixture):
                 args.write_bytes(b'fixture_android_enabled = false\n')
@@ -1414,10 +1650,6 @@ class SnapshotTests(unittest.TestCase):
         for profile, tampering in cases:
             with self.subTest(profile=profile, tampering=tampering), tempfile.TemporaryDirectory() as directory:
                 fixture = self.private_fixture(Path(directory).resolve(), profile=profile)
-                fixture.inventory['profile'] = profile
-                fixture.gcs['profile'] = profile
-                fixture.gcs['verifiedGcsSha256'] = snapshots.receipt_digest(
-                    {key: value for key, value in fixture.gcs.items() if key != 'verifiedGcsSha256'})
                 contexts = []
                 command = ['fixture-compiler']
                 environment = {'CHROMIUM_BUILDTOOLS_PATH': '/hostile/outside/buildtools'}
@@ -2126,6 +2358,116 @@ ensure_depot_tools_on_path() { :; }
             text_file.write_bytes(b'fixture\r\n')
             with self.assertRaisesRegex(ValueError, 'differs from its Git blob'):
                 copy_source(donor, root / 'dirty-bytes')
+
+    def test_copy_preserves_committed_crlf_bytes_in_selected_repositories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            donor, private = root / 'donor', root / 'private'
+            donor.mkdir()
+            snapshot_git(donor, 'init', '-q', '--template=')
+            source = donor / 'scripts'
+            source.mkdir()
+            (source / '.gitattributes').write_text('*.sh text eol=crlf\n')
+            script = source / 'fixture\tinput.sh'
+            script.write_bytes(b'line one\nline two\nno final newline')
+            script.chmod(0o755)
+            root_head = self.cli_commit(donor, 'explicit CRLF fixture')
+
+            dependency = Path('third_party/fixture')
+            nested = donor / dependency
+            nested.mkdir(parents=True)
+            snapshot_git(nested, 'init', '-q', '--template=')
+            (nested / '.gitattributes').write_text('README text=auto eol=crlf\n')
+            (nested / 'README').write_bytes(b'fixture\n')
+            nested_head = self.cli_commit(nested, 'automatic CRLF fixture')
+            for repository, path in ((donor, script), (nested, nested / 'README')):
+                path.unlink()
+                snapshot_git(repository, 'checkout-index', '--', str(path.relative_to(repository)))
+
+            self.assertEqual(script.read_bytes(), b'line one\r\nline two\r\nno final newline')
+            self.assertEqual((nested / 'README').read_bytes(), b'fixture\r\n')
+            copy_source(donor, private, expected_head=root_head, dependencies={dependency: nested_head})
+            relative = script.relative_to(donor)
+            self.assertEqual((private / relative).read_bytes(), script.read_bytes())
+            self.assertEqual((private / relative).stat().st_mode & 0o777, 0o700)
+            self.assertEqual(snapshot_git(private, 'cat-file', 'blob', f'HEAD:{relative}'),
+                             b'line one\nline two\nno final newline')
+            self.assertEqual((private / dependency / 'README').read_bytes(), b'fixture\r\n')
+            self.assertEqual(snapshot_git(private, 'status', '--porcelain', '--untracked-files=no'), b'')
+            self.assertEqual(snapshot_git(private / dependency, 'status', '--porcelain'), b'')
+
+    def test_copy_rejects_eol_drift_and_uncommitted_attribute_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            donor = root / 'donor'
+            donor.mkdir()
+            snapshot_git(donor, 'init', '-q', '--template=')
+            (donor / '.gitattributes').write_text('explicit text eol=crlf\n'
+                                                  'disabled -text eol=crlf\n'
+                                                  'binary text=auto eol=crlf\n')
+            (donor / '.gitignore').write_text('/config-only/.gitattributes\n')
+            (donor / 'config-only').mkdir()
+            fixtures = {'explicit': (b'first\nsecond\n', b'first\r\nsecond\n'),
+                        'disabled': (b'first\n', b'first\r\n'),
+                        'binary': (b'\0first\n', b'\0first\r\n'),
+                        'config-only/input': (b'first\n', b'first\r\n')}
+            for name, (original, _) in fixtures.items():
+                (donor / name).write_bytes(original)
+            self.cli_commit(donor, 'EOL rejection fixtures')
+            (donor / 'config-only/.gitattributes').write_text('input text eol=crlf\n')
+            (donor / '.git/info').mkdir()
+            (donor / '.git/info/attributes').write_text('config-only/input text eol=crlf\n')
+            config = root / 'config'
+            (config / 'git').mkdir(parents=True)
+            (config / 'git/attributes').write_text('config-only/input text eol=crlf\n')
+            snapshot_git(donor, 'config', 'core.autocrlf', 'true')
+
+            with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(config)}):
+                for number, (name, (original, drifted)) in enumerate(fixtures.items()):
+                    with self.subTest(name=name):
+                        path = donor / name
+                        path.write_bytes(drifted)
+                        try:
+                            with self.assertRaisesRegex(ValueError, 'differs from its Git blob') as error:
+                                copy_source(donor, root / f'drift-{number}')
+                            self.assertTrue(str(error.exception).endswith(f'/drift-{number}/{name}'))
+                        finally:
+                            path.write_bytes(original)
+
+    def test_copy_materializes_unselected_gitlinks_as_empty_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            donor, private = root / 'donor', root / 'private'
+            donor.mkdir()
+            snapshot_git(donor, 'init', '-q', '--template=')
+            selected = Path('third_party/selected')
+            unselected = Path('other/unselected')
+            absent = Path('platform/absent')
+            revisions = {}
+            for path in (selected, unselected):
+                repository = donor / path
+                repository.mkdir(parents=True)
+                snapshot_git(repository, 'init', '-q', '--template=')
+                (repository / 'README').write_text(f'fixture for {path}\n')
+                revisions[path] = self.cli_commit(repository, 'dependency fixture')
+                snapshot_git(donor, 'update-index', '--add', '--cacheinfo', f'160000,{revisions[path]},{path}')
+            (donor / absent).mkdir(parents=True)
+            snapshot_git(donor, 'update-index', '--add', '--cacheinfo', f'160000,{revisions[unselected]},{absent}')
+            head = self.cli_commit(donor, 'Gitlink fixtures')
+            (donor / absent).rmdir()
+            (donor / unselected / 'ignored-by-selection').write_text('donor-only fixture\n')
+
+            with patch('android_build_snapshot.donor_git', wraps=snapshots.donor_git) as opened:
+                copy_source(donor, private, expected_head=head, dependencies={selected: revisions[selected]})
+            self.assertEqual([call.args[3] for call in opened.call_args_list], [Path(), selected])
+            self.assertEqual(snapshot_git(private, 'ls-files', '--stage', '-z'),
+                             snapshot_git(donor, 'ls-files', '--stage', '-z'))
+            for path in (unselected, absent):
+                placeholder = private / path
+                self.assertTrue(placeholder.is_dir())
+                self.assertEqual(list(placeholder.iterdir()), [])
+            self.assertTrue((private / selected / 'README').is_file())
+            self.assertEqual(snapshot_git(private, 'status', '--porcelain', '--ignore-submodules=none'), b'')
 
     def test_copy_has_independent_objects_metadata_source_and_outputs(self):
         with tempfile.TemporaryDirectory() as directory:

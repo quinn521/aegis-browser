@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Seal an Android package and run one explicit Play or GitHub Draft stage."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import importlib.util
 import json
@@ -85,9 +85,13 @@ def producer_output(run_id):
     return chromium, output
 
 
-def private_producer_output(chromium, output):
+def retained_producer_snapshot(chromium, output):
     parent = Path(os.environ['AEGIS_ANDROID_PRIVATE_BUILD_ROOT'])
-    record = build_snapshots.retained_snapshot(chromium, output, parent)
+    return build_snapshots.retained_snapshot(chromium, output, parent)
+
+
+def private_producer_output(chromium, output):
+    record = retained_producer_snapshot(chromium, output)
     return Path(record['job']), Path(record['privateOutput'])
 
 
@@ -142,15 +146,6 @@ def signer_assets():
     require(release.is_sha(digest, 64) and archive.sha256(jar) == digest,
             'Private Android bundletool differs from its pinned SHA-256')
     return home, jar
-
-
-def verify_bundle_manifest(chromium, aab, build, *, version_name=None):
-    if os.environ.get('AEGIS_ANDROID_SIGNER_RUNNER_NAME'):
-        _, jar = signer_assets()
-    else:
-        jar = chromium / 'src/third_party/android_build_tools/bundletool/cipd/bundletool.jar'
-        require(jar.is_file(), 'The pinned Chromium bundletool is missing')
-    verify_manifest_with_jar(jar, aab, build, version_name)
 
 
 def verify_manifest_with_jar(jar, aab, build, version_name):
@@ -215,17 +210,30 @@ def publish_reservation(site, output, run_id, sha, spool, spool_identity, *, out
                 'Android signing handoff mount changed before reservation')
         bindings.append((markers[1], handoff_fd))
     created = []
-    try:
-        for marker, directory_fd in bindings:
-            os.mkdir(marker.name, 0o700, dir_fd=directory_fd)
-            created.append((marker.name, directory_fd))
-        require_volume_bindings(reservation, output, spool)
-        site_locks.check_site_lock(site, lock_fd)
-        reservation.mkdir(mode=0o700)
-    finally:
-        if not os.path.lexists(reservation):
-            for name, directory_fd in reversed(created):
-                os.rmdir(name, dir_fd=directory_fd)
+    with signer_inputs.open_directory(coordination) as coordination_fd:
+        try:
+            for marker, directory_fd in bindings:
+                os.mkdir(marker.name, 0o700, dir_fd=directory_fd)
+                created.append((marker.name, directory_fd))
+            require_volume_bindings(reservation, output, spool)
+            site_locks.check_site_lock(site, lock_fd)
+            for _, directory_fd in bindings:
+                os.fsync(directory_fd)
+            # Sync can block. Recheck the bindings and lease at publication.
+            require_volume_bindings(reservation, output, spool)
+            site_locks.check_site_lock(site, lock_fd)
+            require(os.path.samestat(os.fstat(coordination_fd), coordination.lstat()),
+                    'Use the registered site coordination mount')
+            os.mkdir(reservation.name, 0o700, dir_fd=coordination_fd)
+            os.fsync(coordination_fd)
+            require(os.path.samestat(os.fstat(coordination_fd), coordination.lstat()),
+                    'Use the registered site coordination mount')
+        finally:
+            # Once the reservation exists, a failed sync must leave its bindings
+            # available for failed-compile recovery.
+            if entry_at(coordination_fd, reservation.name) is None:
+                for name, directory_fd in reversed(created):
+                    os.rmdir(name, dir_fd=directory_fd)
     return reservation
 
 
@@ -415,7 +423,8 @@ def retire_producer_output(plan):
                 require_producer_output(directory, run_id, source['sha'])
                 provision_lock = True
                 break
-    with (site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300, create=provision_lock) as lock_fd,
+    with (site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300,
+                                       create=provision_lock, inspect_git=False) as lock_fd,
           retirement_mounts(chromium, output, run_id, lock_fd) as (spool, identity, output_fd, handoff_fd, check_mounts)):
         if expected_site is not None:
             require(producer_site_id(chromium, lock_fd) == expected_site, 'Use the original Android producer site')
@@ -487,7 +496,8 @@ def recover_failed_compile(run_id):
                     if job.get('name') in {prefix + 'package', prefix + 'vm-handoff', prefix + 'record'}),
             'Recovery requires a failed compile with no signing handoff admitted')
     chromium, output = producer_output(run_id)
-    with (site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300, create=False) as lock_fd,
+    with (site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300,
+                                       create=False, inspect_git=False) as lock_fd,
           retirement_mounts(chromium, output, run_id, lock_fd) as (spool, identity, output_fd, handoff_fd, check_mounts)):
         reservation = current_reservation(chromium, output, run_id, sha, spool, identity)
         require(output_fd is not None and entry_at(output_fd, output.name) is not None,
@@ -696,8 +706,8 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
             with outputs.open('a') as stream:
                 stream.write('handoff=' + json.dumps(handoff, separators=(',', ':')) + '\n')
                 stream.write(f'producer_site={site_id}\n')
-        # Actions admits signing only after this job succeeds. Commit last, in one
-        # directory operation. Earlier interruptions leave inspectable build output.
+        # Actions admits signing only after this job succeeds. Publish the durable
+        # reservation last. Earlier interruptions leave inspectable build output.
         if spool is not None:
             require_current_spool()
         site_locks.check_site_lock(chromium, lock_fd)
@@ -748,29 +758,21 @@ def sign_and_seal(plan, handoff):
     trees = handoff.get('trees')
     if isolated:
         home, _ = signer_assets()
-        chromium, spool = None, signer_inputs.spool_directory(run_id)
+        spool = signer_inputs.spool_directory(run_id)
         signer_inputs.require_handoff_mount(spool.parent, readonly=True)
         keystore = signer_inputs.private_file(home, os.environ['AEGIS_ANDROID_KEYSTORE'], secret=True)
         require(isinstance(trees, dict) and trees.keys() == {'chromium', 'v8'}
                 and all(release.is_sha(tree) for tree in trees.values()),
                 'Invalid Android compile source trees')
-        files = {'unsigned.aab': spool / 'unsigned.aab'}
-        if plan['profile'] == 'release':
-            files['symbols.zip'] = spool / 'symbols.zip'
     else:
         keystore = Path(os.environ['AEGIS_ANDROID_KEYSTORE'])
         chromium, out = producer_output(run_id)
-        require(current_reservation(chromium, out, run_id, identity['sha'], None, 'local') is not None,
-                'Android signing requires the published local handoff')
-        chromium, out = private_producer_output(chromium, out)
-        trees = chromium_trees(chromium)
-        files = producer_files(out, plan['profile'])
-        require_producer_output(out, run_id, identity['sha'], '.aegis-build-owner')
     expected = {**producer, 'trees': trees}
-    require(isinstance(handoff, dict) and {key: value for key, value in handoff.items() if key != 'sha256'} == expected,
+    require({key: value for key, value in handoff.items() if key != 'sha256'} == expected,
             'Android compile handoff does not match this run, runner or source')
     digests = handoff.get('sha256')
-    require(isinstance(digests, dict) and digests.keys() == files.keys()
+    asset_names = {'unsigned.aab', 'symbols.zip'} if plan['profile'] == 'release' else {'unsigned.aab'}
+    require(isinstance(digests, dict) and digests.keys() == asset_names
             and all(release.is_sha(digest, 64) for digest in digests.values()), 'Invalid Android compile asset digests')
     builder_id, signer_id = require_package_runner(int(run_id), identity['sha'])
     store = release._store()
@@ -781,18 +783,37 @@ def sign_and_seal(plan, handoff):
     release_dir = ROOT / '.artifacts/android-delivery'
     release_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='producer-', dir=release_dir) as temp:
-        for name, path in files.items():
-            staged = Path(temp) / name
+        staged_inputs = Path(temp)
+        unsigned = staged_inputs / 'unsigned.aab'
+        lease = nullcontext() if isolated else site_locks.chromium_site_lock(chromium, exclusive=False, inspect_git=False)
+        with lease as lock_fd:
             if isolated:
-                signer_inputs.copy_spooled_file(spool, name, staged, archive.MAX_MEMBER)
+                files = {name: spool / name for name in digests}
             else:
-                require_producer_file(path)
-                shutil.copyfile(path, staged)
-            require(archive.sha256(staged) == digests[name], 'Android compile asset digest mismatch')
-        unsigned = Path(temp) / 'unsigned.aab'
-        archive.assert_aab(unsigned)
-        verify_bundle_manifest(chromium, unsigned, identity['build'], version_name=identity['version'])
-        symbols = Path(temp) / 'symbols.zip' if 'symbols.zip' in files else None
+                require(current_reservation(chromium, out, run_id, identity['sha'], None, 'local') is not None,
+                        'Android signing requires the published local handoff')
+                record = retained_producer_snapshot(chromium, out)
+                require(chromium_trees(Path(record['job'])) == trees,
+                        'Android compile handoff does not match this run, runner or source')
+                private_out = Path(record['privateOutput'])
+                require_producer_output(private_out, run_id, identity['sha'], '.aegis-build-owner')
+                files = producer_files(private_out, plan['profile'])
+            for name, path in files.items():
+                staged = staged_inputs / name
+                if isolated:
+                    signer_inputs.copy_spooled_file(spool, name, staged, archive.MAX_MEMBER)
+                else:
+                    require_producer_file(path)
+                    shutil.copyfile(path, staged)
+                require(archive.sha256(staged) == digests[name], 'Android compile asset digest mismatch')
+            archive.assert_aab(unsigned)
+            if isolated:
+                _, jar = signer_assets()
+            else:
+                jar = build_snapshots.stage_retained_bundletool(record, staged_inputs / 'bundletool.jar')
+                site_locks.check_site_lock(chromium, lock_fd)
+        verify_manifest_with_jar(jar, unsigned, identity['build'], identity['version'])
+        symbols = staged_inputs / 'symbols.zip' if 'symbols.zip' in files else None
         if symbols is not None:
             archive.assert_symbols(symbols)
         signed = Path(temp) / 'signed.aab'
@@ -898,10 +919,8 @@ def register_uploaded_package(plan, store):
     name = f'android-package-{run_id}-1'
     artifact = {'id': artifact_id, 'name': name, 'digest': 'sha256:' + digest}
     certificate = verifier.normalize_certificate(os.environ['AEGIS_ANDROID_CERT_SHA256'])
-    chromium = None
     if not isolated:
         registered, output = producer_output(run_id)
-        chromium, _ = private_producer_output(registered, output)
     with tempfile.TemporaryDirectory(prefix='aegis-android-record-', dir=ROOT if isolated else None) as temp:
         bundle = Path(temp) / 'package.zip'
         directory = Path(temp) / 'package'
@@ -917,9 +936,17 @@ def register_uploaded_package(plan, store):
         require(all(manifest.get(field) == plan[field] for field in ('version', 'build', 'profile')),
                 'Downloaded Android package differs from the admitted product')
         aab = directory / archive.asset_names(plan['version'], plan['build'])[0]
+        if not isolated:
+            with site_locks.chromium_site_lock(registered, exclusive=False, inspect_git=False) as lock_fd:
+                record = retained_producer_snapshot(registered, output)
+                jar = build_snapshots.stage_retained_bundletool(record, Path(temp) / 'bundletool.jar')
+                site_locks.check_site_lock(registered, lock_fd)
+        # Certificate verification also starts Java. Admit the local tool first.
         require(verifier.certificate_sha256(aab) == manifest['details']['certificateSha256'] == certificate,
                 'Downloaded App Bundle certificate differs from the pinned upload key')
-        verify_bundle_manifest(chromium, aab, plan['build'], version_name=plan['version'])
+        if isolated:
+            _, jar = signer_assets()
+        verify_manifest_with_jar(jar, aab, plan['build'], plan['version'])
     pending = {'origin': origin, 'profile': manifest['profile'], 'version': manifest['version'], 'build': manifest['build']}
     return record_package(pending, artifact, job['id'], store, plan=plan)
 

@@ -102,13 +102,27 @@ if private_packaging_required(site, output, sys.argv[6]):
 PY
 )"
 fi
-if [[ -n "$snapshot_output" ]]; then
-  resolve_snapshot() {
+resolve_snapshot_paths() {
+  local paths
+  # Keep trailing newlines for validation and turn NUL bytes into rejected CRs.
+  paths="$(
     python3 -B "$ROOT_DIR/scripts/ci/android_build_snapshot.py" --site "$packaging_site" \
-      --output "$snapshot_output" --parent "$AEGIS_ANDROID_PRIVATE_BUILD_ROOT" --resolve "$1"
-  }
-  SRC="$(resolve_snapshot source)"
-  OUT="$(resolve_snapshot output)"
+      --output "$snapshot_output" --parent "$AEGIS_ANDROID_PRIVATE_BUILD_ROOT" --resolve paths |
+      LC_ALL=C tr '\000' '\r' && printf '.'
+  )" || return 1
+  paths="${paths%.}"
+  paths="${paths%$'\n'}"
+  if [[ "$paths" != /*$'\n/'* || "$paths" == *$'\n'*$'\n'* || "$paths" == *$'\r'* ]]; then
+    echo 'Invalid Android snapshot path response.' >&2
+    return 1
+  fi
+  resolved_source="${paths%%$'\n'*}"
+  resolved_output="${paths#*$'\n'}"
+}
+if [[ -n "$snapshot_output" ]]; then
+  resolve_snapshot_paths
+  SRC="$resolved_source"
+  OUT="$resolved_output"
   VERSION="$(python3 -ISB -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT_DIR/ci-pins/android.json")"
   if ! safe_path_component "$VERSION"; then
     echo "Unsafe Android pin version." >&2
@@ -131,7 +145,11 @@ APK_DIR="$OUT/apks"
 APK_SRC="$APK_DIR/ChromePublic.apk"
 require_package_source_view() {
   if [[ -n "$snapshot_output" ]]; then
-    [[ "$(resolve_snapshot source)" == "$SRC" && "$(resolve_snapshot output)" == "$OUT" ]] || return 1
+    resolve_snapshot_paths || return 1
+    if [[ "$resolved_source" != "$SRC" || "$resolved_output" != "$OUT" ]]; then
+      echo 'Android snapshot paths changed during packaging.' >&2
+      return 1
+    fi
     return 0
   fi
   if [[ -n "$packaging_site" && -r /proc/self/mountinfo ]]; then
