@@ -926,7 +926,15 @@ class SnapshotTests(unittest.TestCase):
             registry_path(*arguments).unlink()
             self.assertEqual(retained_snapshot(*arguments)['verified'], fixture.inputs)
 
+            product_repository = Path(snapshots.__file__).resolve().parents[2]
+
+            def product_tree_query(repository, *arguments, **options):
+                if repository == product_repository and arguments == ('rev-parse', 'HEAD^{tree}'):
+                    return b'b' * 40 + b'\n'
+                return snapshot_git(repository, *arguments, **options)
+
             with (self.verification_environment(fixture),
+                  patch('android_build_snapshot.snapshot_git', side_effect=product_tree_query),
                   patch('android_build_snapshot.check_site_lock'),
                   patch('android_build_snapshot.site_lock_mode', return_value='shared'),
                   patch('android_build_snapshot.verify_snapshot_source', return_value=fixture.identities)):
