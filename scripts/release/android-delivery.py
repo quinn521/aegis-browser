@@ -314,6 +314,22 @@ def retirement_mounts(site, output, run_id, lock_fd):
         yield spool, identity, output_fd, handoff_fd, check_mounts
 
 
+def retain_legacy_retirement_proof(site, lock_fd, output_fd, run_id, sha, spool_identity, *, owned):
+    # Older compile jobs did not publish a site ID. Bind verified ownership to
+    # the original site, output volume and signing route before removing anything.
+    error = 'Cannot prove the original Android producer site for legacy retirement'
+    require(output_fd is not None, error)
+    site_id = producer_site_id(site, lock_fd, create=owned)
+    prefix = f'.aegis-legacy-retirement-{run_id}-{sha}-{site_id}-'
+    proof = prefix + spool_identity
+    existing = [name for name in os.listdir(output_fd) if name.startswith(prefix)]
+    if not existing and owned:
+        os.mkdir(proof, 0o700, dir_fd=output_fd)
+    else:
+        require(existing == [proof] and stat.S_ISDIR(os.stat(proof, dir_fd=output_fd, follow_symlinks=False).st_mode),
+                error)
+
+
 def retire_producer_output(plan):
     run_id = int(os.environ['GITHUB_RUN_ID'])
     source = source_identity()
@@ -344,22 +360,26 @@ def retire_producer_output(plan):
         if expected_site is not None:
             require(producer_site_id(chromium, lock_fd) == expected_site, 'Use the original Android producer site')
         reservation = current_reservation(chromium, output, run_id, source['sha'], spool, identity)
+        owned = reservation is not None
         if reservation is None:
             if output_fd is not None and entry_at(output_fd, output.name) is not None:
                 with signer_inputs.open_directory(output.name, dir_fd=output_fd) as fd:
                     check_owner_at(fd, '.aegis-producer', run_id, source['sha'])
+                owned = True
             else:
                 if spool is not None:
                     # A surviving legacy slot could belong to a different share.
                     retiring = f".{spool.name}.retiring-{source['sha']}"
                     require(entry_at(handoff_fd, spool.name) is None and entry_at(handoff_fd, retiring) is None,
                             'Reconcile the original signing handoff before finishing legacy Android retirement')
-                if expected_site is None:
-                    require(output_fd is not None and entry_at(output_fd, retiring_output) is not None,
-                            'Cannot prove the original Android producer site for legacy retirement')
+                if expected_site is None and output_fd is not None and entry_at(output_fd, retiring_output) is not None:
                     with signer_inputs.open_directory(retiring_output, dir_fd=output_fd) as fd:
-                        check_owner_at(fd, '.aegis-producer', run_id, source['sha'])
+                        if entry_at(fd, '.aegis-producer') is not None:
+                            check_owner_at(fd, '.aegis-producer', run_id, source['sha'])
+                            owned = True
         check_mounts()
+        if expected_site is None:
+            retain_legacy_retirement_proof(chromium, lock_fd, output_fd, run_id, source['sha'], identity, owned=owned)
         if spool is not None:
             remove_recorded_output(spool, run_id, source['sha'], parent_fd=handoff_fd)
         marker = '.aegis-build-owner' if reservation is not None else '.aegis-producer'

@@ -131,15 +131,16 @@ def require_registered_mount_view(site, *paths, subtrees=False, mounts=None):
                     raise ValueError(f'Use the registered Android mount view for {site / nested}')
 
 
-def require_writable_site(site):
+def require_writable_site(site, *, checkout='src'):
     if sys.platform.startswith('linux'):
         site = site.resolve(strict=True)
         mounts = list(linux_mounts())
-        require_unmounted_source(site / 'src', mounts=mounts)
+        source = site / checkout
+        require_unmounted_source(source, mounts=mounts)
         # A writer may sync multiple gclient solutions, use an alternate config
         # or rotate the checkout. Its lease covers the whole registered site.
         require_registered_mount_view(site, site, subtrees=True, mounts=mounts)
-        v8 = site / 'src/v8'
+        v8 = source / 'v8'
         if os.path.lexists(v8):
             require_patch_v8(site, v8, mounts=mounts)
 
@@ -158,10 +159,13 @@ def require_owned_mount(directory, mounts, message):
 def require_sync_solutions(site, names):
     mounts = list(linux_mounts()) if sys.platform.startswith('linux') else []
     checked = set()
+    roots = set()
+    message = 'gclient solution is mounted from outside its registered site'
     for name in names:
         relative = Path(name) if isinstance(name, str) else None
         if relative is None or relative.is_absolute() or not relative.parts or '..' in relative.parts:
             raise ValueError('Every gclient solution must be inside the registered Chromium site')
+        roots.add(site / relative)
         directory = site
         for part in relative.parts:
             directory /= part
@@ -171,7 +175,13 @@ def require_sync_solutions(site, names):
             if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
                 raise ValueError('Every gclient solution must be a physical directory inside the registered Chromium site')
             if directory.is_dir():
-                require_owned_mount(directory, mounts, 'gclient solution is mounted from outside its registered site')
+                require_owned_mount(directory, mounts, message)
+    # New DEPS entries need not exist in the previous _entries file. Check all
+    # mountpoints in each writable solution, including file mounts, before sync.
+    for _, _, target in mounts:
+        if target not in checked and any(root in roots for root in target.parents):
+            require_owned_mount(target, mounts, message)
+            checked.add(target)
 
 
 def require_previous_sync_paths(site, config):
@@ -248,7 +258,7 @@ def require_external_distribution(destination, *protected):
 RESERVATION_PREFIX = '.aegis-delivery-reservation-'
 
 
-def require_unreserved_checkout(site):
+def require_unreserved_checkout(site, *, checkout='src'):
     """Call under the site lock before changing the active checkout or its sources."""
     # A non-recursive bind of the entire site still sees these entries even
     # when src/out is on a separate mount. Ignore unrelated run directories.
@@ -258,7 +268,7 @@ def require_unreserved_checkout(site):
                 run_id = marker.name[len(RESERVATION_PREFIX):].split('-', 1)[0]
                 raise ValueError(f'Chromium checkout is reserved for Android delivery run {run_id} until retirement')
     # Retain the owned outputs and interrupted cleanup names of older runners.
-    out = site / 'src/out'
+    out = site / checkout / 'out'
     try:
         entries = os.scandir(out)
     except FileNotFoundError:

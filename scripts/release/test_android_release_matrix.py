@@ -1146,6 +1146,44 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'original Android producer site'):
                     delivery.retire_producer_output(plan)
 
+    def test_legacy_retirement_survives_removing_its_last_output_marker(self):
+        with tempfile.TemporaryDirectory() as temp:
+            site = Path(temp).resolve()
+            output = site / 'src/out/AegisAndroidDelivery-41-1'
+            output.mkdir(parents=True)
+            (output / '.aegis-producer').write_text(f'41\n{SHA}\n')
+            retiring = output.with_name(f'.{output.name}.retiring-{SHA}')
+            plan = simple('Package', 'Alpha')
+            record = {**plan, 'origin': {'runId': 41, 'attempt': 1, 'sourceSha': SHA, 'sourceTree': TREE}}
+            env = {'CHROMIUM_ROOT': str(site), 'GITHUB_RUN_ID': '41', 'GITHUB_SHA': SHA}
+            rmdir = os.rmdir
+
+            def interrupt_empty_directory(name, **kwargs):
+                if name == retiring.name:
+                    self.assertEqual(list(retiring.iterdir()), [])
+                    raise InterruptedError('after removing the last ownership marker')
+                return rmdir(name, **kwargs)
+
+            with (mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.object(delivery, 'source_identity', return_value={'sha': SHA, 'tree': TREE}),
+                  mock.patch.object(delivery.release, '_store', return_value=mock.Mock(read=lambda *args: record))):
+                with mock.patch.object(os, 'rmdir', side_effect=interrupt_empty_directory), self.assertRaises(InterruptedError):
+                    delivery.retire_producer_output(plan)
+                with self.assertRaisesRegex(ValueError, 'delivery run 41'):
+                    delivery.site_locks.require_unreserved_checkout(site)
+                retained = output.parent.rename(site / 'retained-output-volume')
+                retiring.mkdir(parents=True)
+                with self.assertRaisesRegex(ValueError, 'legacy retirement'):
+                    delivery.retire_producer_output(plan)
+                self.assertTrue(retiring.is_dir())
+                retiring.rmdir()
+                output.parent.rmdir()
+                retained.rename(output.parent)
+                delivery.retire_producer_output(plan)
+                delivery.retire_producer_output(plan)
+                self.assertFalse(output.exists() or retiring.exists())
+                delivery.site_locks.require_unreserved_checkout(site)
+
     def test_legacy_retirement_preserves_a_spool_after_the_output_was_removed(self):
         with tempfile.TemporaryDirectory() as temp:
             site = Path(temp).resolve()

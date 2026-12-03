@@ -237,6 +237,51 @@ class AndroidCipdTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'physical directory'):
                 cipd.require_writable_site(self.site)
 
+    @unittest.skipUnless(os.name == 'posix', 'Linux mount ownership')
+    def test_first_sync_checks_nested_mounts_before_deps_or_entries_exist(self):
+        solution = self.site / 'new-solution'
+        package = solution / 'third_party/new-package'
+        package.mkdir(parents=True)
+        payload = package / 'new-tool'
+        payload.touch()
+        device = package.stat().st_dev
+        dev = f'{os.major(device)}:{os.minor(device)}'.encode()
+        self.assertFalse((self.site / '.gclient_entries').exists())
+        for target in (package, payload):
+            other = self.job / target.name
+            other.symlink_to(target, target_is_directory=target.is_dir())
+            mounts = [(dev, Path('/'), Path('/')), (dev, other, target)]
+            with (self.subTest(target=target.name), patch.object(sys, 'platform', 'linux'),
+                  patch.object(cipd, 'linux_mounts', return_value=mounts)):
+                cipd.require_sync_solutions(self.site, ['src'])
+                with self.assertRaisesRegex(ValueError, 'mounted from outside'):
+                    cipd.require_sync_solutions(self.site, ['src', solution.name])
+            # A dedicated filesystem without a second owning directory is valid.
+            with (patch.object(sys, 'platform', 'linux'),
+                  patch.object(cipd, 'linux_mounts', return_value=[(dev, Path('/'), target)])):
+                cipd.require_sync_solutions(self.site, [solution.name])
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux checkout ownership')
+    def test_rotation_validates_the_prepared_v8_view(self):
+        incoming = self.site / 'src.next'
+        incoming.mkdir()
+        v8 = incoming / 'v8'
+        v8.symlink_to(self.job, target_is_directory=True)
+        with patch.object(sys, 'platform', 'linux'), patch.object(cipd, 'linux_mounts', return_value=[]):
+            with self.assertRaisesRegex(ValueError, 'physical directory'):
+                cipd.require_writable_site(self.site, checkout=incoming.name)
+            v8.unlink()
+            v8.mkdir()
+            cipd.require_writable_site(self.site, checkout=incoming.name)
+        foreign = self.job / 'foreign-v8'
+        foreign.symlink_to(v8, target_is_directory=True)
+        device = v8.stat().st_dev
+        dev = f'{os.major(device)}:{os.minor(device)}'.encode()
+        with (patch.object(sys, 'platform', 'linux'),
+              patch.object(cipd, 'linux_mounts', return_value=[(dev, Path('/'), Path('/')), (dev, foreign, v8)]),
+              self.assertRaisesRegex(ValueError, 'V8 checkout is mounted from outside')):
+            cipd.require_writable_site(self.site, checkout=incoming.name)
+
     def test_previous_gclient_dependencies_stay_in_the_selected_site(self):
         entries = self.site / '.gclient-other_entries'
         safe = {'src': 'chromium', 'second/dependency': 'revision', 'src/tool:infra/tool': 'version'}
@@ -1258,6 +1303,14 @@ PYTHON"""),
                         time.sleep(0.02)
                 fcntl.flock(handle, fcntl.LOCK_UN)
                 if sys.platform == 'linux':
+                    (successor / 'v8').symlink_to(self.job, target_is_directory=True)
+                    denied = subprocess.run(['bash', str(scripts / 'rotate-android-checkout.sh')],
+                                            env=env, capture_output=True, timeout=15)
+                    self.assertNotEqual(denied.returncode, 0)
+                    self.assertIn(b'physical directory', denied.stderr)
+                    self.assertTrue(os.path.samestat(before[0], self.source.stat()))
+                    self.assertTrue(os.path.samestat(before[1], successor.stat()))
+                    (successor / 'v8').unlink()
                     subprocess.run(['bash', str(scripts / 'rotate-android-checkout.sh')], check=True,
                                    env=env, capture_output=True, timeout=15)
                     self.assertTrue(os.path.samestat(before[0], successor.stat()))
@@ -1430,6 +1483,22 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
                 result = fetch(CHROMIUM_SRC_URL=remote, TEST_EXPECTED_PIN=desktop_commit)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(git('remote', 'get-url', 'origin'), remote)
+
+        declared = 'http://declared.invalid/src'
+        effective = 'http://effective.invalid/src'
+        src = {'name': 'src', 'url': declared, 'protocol_override': 'https'}
+        previous = git('remote', 'get-url', 'origin')
+        for override in (None, effective):
+            with self.subTest(override=override):
+                src['custom_deps'] = {'src': override}
+                config.write_text(f'solutions = {[src]!r}\n')
+                result = fetch(CHROMIUM_SRC_URL='https://declared.invalid/src')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b'src', result.stderr)
+                self.assertEqual(git('remote', 'get-url', 'origin'), previous)
+        result = fetch(CHROMIUM_SRC_URL=effective, TEST_EXPECTED_PIN=desktop_commit)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(git('remote', 'get-url', 'origin'), effective)
 
     def migration_fixture(self):
         scripts = Path(cipd.__file__).resolve().parents[1]

@@ -9,16 +9,25 @@ if [[ $# != 0 || "$(uname -s)" != Linux ]]; then
 fi
 cd -P -- "$CHROMIUM_ROOT"
 CHROMIUM_ROOT=. lock_chromium_checkout_for_change
-python3 -ISB - <<'PY'
+python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" <<'PY'
 import ctypes
 import os
 from pathlib import Path
+from runpy import run_path
 import stat
+import sys
 
 for name in ("src", "src.next"):
     checkout = Path(name)
     if not stat.S_ISDIR(checkout.lstat().st_mode) or not stat.S_ISDIR((checkout / ".git").lstat().st_mode):
         raise SystemExit(f"Expected a standalone Git checkout at {checkout}")
+# The incoming checkout must also be writable and free of legacy deliveries
+# once it takes the active name. Preserve both names if admission fails.
+root = Path.cwd()
+guards = run_path(sys.argv[1])
+guards["require_writable_site"](root, checkout="src.next")
+guards["require_sync_solutions"](root, ["src.next"])
+guards["require_unreserved_checkout"](root, checkout="src.next")
 if not os.path.samestat(os.fstat(8), os.lstat(".aegis-cipd.lock")):
     raise SystemExit("Chromium site lock changed before rotation")
 

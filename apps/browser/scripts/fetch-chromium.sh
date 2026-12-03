@@ -345,6 +345,10 @@ if sys.argv[1]:
     # gclient changes schemes on remote URLs only. Local mirrors keep their URL.
     if protocol and not url.startswith("file://"):
         url = re.sub(r"^[a-z]+(?=://)", lambda _: protocol, url)
+    # Dependency._OverrideUrl applies custom_deps after protocol_override.
+    url = (src.get("custom_deps") or {}).get("src", url)
+    if not isinstance(url, str) or not url:
+        sys.exit("The effective gclient src solution must specify a repository URL")
     # gclient_utils.SplitUrlRevision keeps SSH user names and strips the
     # solution revision. The explicit src@ product pin applies in both modes.
     if url.startswith("ssh:"):
