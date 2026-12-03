@@ -478,7 +478,8 @@ class AndroidCipdTests(unittest.TestCase):
         self.assertTrue(os.path.samestat(before[1], next_src.stat()))
 
     def test_sync_admits_only_private_metadata_and_contained_gcs_members(self):
-        for name in ('.gclient_entries', '.gcs_entries', '.gclient_previous_sync_commits'):
+        for name in ('.gclient_entries', '.gcs_entries', '.gclient_previous_sync_commits',
+                     '.gclient_previous_custom_vars'):
             shared = self.site / name
             os.link(self.deps, shared)
             with self.assertRaisesRegex(ValueError, 'unshared gclient output'):
@@ -510,8 +511,24 @@ class AndroidCipdTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'worktree root'):
                 Dependency()._deps_to_objects({'src': {}}, False)
 
+    def test_rotation_preserves_generated_settings_and_patch_history(self):
+        self.deps.write_text('deps = {}')
+        self.git('add', 'DEPS')
+        self.commit()
+        prepared = self.site / 'src.next'
+        subprocess.run(['git', 'clone', '-q', '--no-local', '--depth=1', str(self.source), str(prepared)], check=True)
+        (self.site / '.gclient_entries').write_text("entries = {'src':'fixture'}")
+        with self.assertRaisesRegex(ValueError, 'offline replay'):
+            cipd.require_rotation_registrations(self.site)
+        for directory in (self.source, prepared):
+            generated = directory / 'build/config/gclient_args.gni'
+            generated.parent.mkdir(parents=True)
+            generated.write_text('checkout_android = ' + str(directory == self.source).lower())
+        with self.assertRaisesRegex(ValueError, 'dependency file differs'):
+            cipd.require_rotation_registrations(self.site)
+
     def test_rotation_accepts_committed_crlf_and_checks_tracked_access(self):
-        (self.source / '.gitattributes').write_bytes(b'*.bat text eol=crlf\n')
+        (self.source / '.gitattributes').write_bytes(b'* text eol=lf\n*.bat text eol=crlf\n')
         script = self.source / 'fixture.bat'
         script.write_bytes(b'echo fixture\r\n')
         self.git('add', '.gitattributes', 'fixture.bat')

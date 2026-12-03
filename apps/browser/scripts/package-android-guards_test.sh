@@ -216,6 +216,15 @@ done
 mkdir -p "$root/site-view" "$root/live-out/AegisAndroid/apks" "$root/recursive-view"
 printf 'current mounted APK\n' > "$root/live-out/AegisAndroid/apks/ChromePublic.apk"
 mount --bind "$root/live-out" "$CHROMIUM_ROOT/src/out"
+if DIST_DIR="$root/foreign-dist" bash "$scripts/package-android.sh" > "$root/foreign-mount.log" 2>&1; then
+  echo 'Packaging accepted output from a different site' >&2
+  exit 1
+fi
+grep -F 'mounted from outside its registered site' "$root/foreign-mount.log"
+[[ ! -e "$root/foreign-dist" ]]
+umount "$CHROMIUM_ROOT/src/out"
+mount -t tmpfs -o size=8m tmpfs "$CHROMIUM_ROOT/src/out"
+cp -R "$root/live-out/AegisAndroid" "$CHROMIUM_ROOT/src/out/"
 mount --bind "$CHROMIUM_ROOT" "$root/site-view"
 mount --rbind "$CHROMIUM_ROOT" "$root/recursive-view"
 if CHROMIUM_ROOT="$root/site-view" CHROMIUM_SRC="$root/site-view/src" \
@@ -233,14 +242,14 @@ for name in chromium recursive-view; do
 done
 # The distribution parent can have a different pathname for the output volume.
 # Both a new child and an existing mounted destination must remain untouched.
-for dest in "$root/live-out/distribution" "$root/live-out"; do
+for dest in "$root/recursive-view/src/out/distribution" "$root/recursive-view/src/out"; do
   if DIST_DIR="$dest" FAKE_NODE_REACHED="$root/dist-mount-node" bash "$scripts/package-android.sh" > "$root/dist-mount.log" 2>&1; then
     echo 'Packaging accepted a distribution on its producer output' >&2
     exit 1
   fi
   grep -F 'DIST_DIR must not overlap Chromium source or Android build output' "$root/dist-mount.log"
 done
-[[ ! -e "$root/live-out/distribution" && ! -e "$root/live-out/.aegis-android-package.lock" && ! -e "$root/dist-mount-node" ]]
+[[ ! -e "$CHROMIUM_ROOT/src/out/distribution" && ! -e "$CHROMIUM_ROOT/src/out/.aegis-android-package.lock" && ! -e "$root/dist-mount-node" ]]
 # A complete APK view still needs the same GN inputs as its producer.
 args="$CHROMIUM_ROOT/src/out/AegisAndroid/args.gn"
 printf 'is_debug = false\n' > "$args"

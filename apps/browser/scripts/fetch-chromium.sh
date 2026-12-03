@@ -218,12 +218,6 @@ PYTHON
 }
 
 update_src_to_pin() {
-  python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$src_path" <<'PYTHON'
-from pathlib import Path
-from runpy import run_path
-import sys
-run_path(sys.argv[1])['source_query'](Path(sys.argv[2]).resolve(strict=True), 'git')
-PYTHON
   echo "Updating existing checkout to $COMMIT..."
   local current
   current="$(git -C "$src_path" rev-parse --verify HEAD 2>/dev/null || true)"
@@ -585,6 +579,17 @@ print(pin["version"], pin["commit"])
   echo "Checkout root: $CHROMIUM_ROOT"
   echo "src remote: $CHROMIUM_SRC_URL"
   require_current_site
+  python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$solution_names" "$config_name" <<'PYTHON'
+from pathlib import Path
+from runpy import run_path
+import json, os, sys
+checks = run_path(sys.argv[1])
+site = Path.cwd()
+checks['require_previous_sync_paths'](site, sys.argv[3])
+for name in json.loads(sys.argv[2]):
+    if os.path.lexists(site / name / '.git'):
+        checks['source_query'](site / name, 'git')
+PYTHON
   if [[ ! -d src/.git ]]; then
     echo "Bootstrapping chromium src (shallow tag ${VERSION})..."
     bootstrap_src_shallow

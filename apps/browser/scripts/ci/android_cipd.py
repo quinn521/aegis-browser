@@ -241,7 +241,8 @@ def previous_sync_entries(path):
 
 def require_previous_sync_paths(site, config):
     require_sync_solutions(site, [], files=[('.', name) for name in
-                           (config + '_entries', '.gcs_entries', '.gclient_previous_sync_commits')])
+                           (config + '_entries', '.gcs_entries', '.gclient_previous_sync_commits',
+                            '.gclient_previous_custom_vars')])
     entries = previous_sync_entries(site / (config + '_entries'))
     require_sync_solutions(site, (name.partition(':')[0] for name, url in entries.items() if url))
     ledger = site / '.gcs_entries'
@@ -369,6 +370,11 @@ def require_rotation_registrations(site):
             relative = relative_path(subdir)
             if relative.parts[0] in exchanged_names:
                 payloads.add(relative)
+    for name in exchanged_names:
+        generated = PurePosixPath(name, 'build/config/gclient_args.gni')
+        if os.path.lexists(site / generated):
+            require_sync_solutions(site, [], files=[('.', str(generated)), ('.', str(counterpart(generated)))])
+            require_matching_payload(site / generated, site / counterpart(generated), permissions=True)
     paths = git_dirs | payloads
     require_sync_solutions(site, [str(path) for path in paths] +
                            [str(counterpart(path)) for path in paths])
@@ -391,6 +397,8 @@ def require_rotation_registrations(site):
         commits = [query('rev-parse', '--verify', 'HEAD^{commit}') for query in queries]
         if commits[0] != commits[1]:
             raise ValueError(f'Prepared Git dependency differs from the active registration: {incoming}')
+        if relative.parts[1:] in ((), ('v8',)):
+            require_rotation_base(site / relative.parts[0], queries, v8=len(relative.parts) > 1)
         require_tracked_checkout(current, incoming, queries[1], commits[0])
         for filename in ('DEPS', '.gitmodules'):
             if os.path.lexists(current / filename) or os.path.lexists(incoming / filename):
@@ -404,6 +412,26 @@ def require_rotation_registrations(site):
     for relative in sorted(payloads):
         if not any(ancestor in payloads for ancestor in relative.parents):
             require_matching_payload(site / relative, site / counterpart(relative), permissions=True)
+
+
+def require_rotation_base(source, queries, *, v8):
+    pin = Path(__file__).resolve().parents[2] / 'ci-pins/android.json'
+    active, prepared = queries
+    if pin.is_file():
+        base = json.loads(pin.read_bytes())['commit']
+        chromium = source_query(source, 'git') if v8 else active
+        if chromium('rev-parse', '--disambiguate=' + base):
+            if v8:
+                base = chromium('rev-parse', '--verify', base + ':v8')
+            prepared('merge-base', '--is-ancestor', base, 'HEAD')
+            prepared('rev-list', '--objects', '--no-walk', '--missing=error', '--quiet', base)
+            return
+    if prepared('rev-parse', '--is-shallow-repository') == 'true':
+        shallow = Path(prepared('rev-parse', '--path-format=absolute', '--git-path', 'shallow'))
+        previous = Path(active('rev-parse', '--path-format=absolute', '--git-path', 'shallow'))
+        retained = set(previous.read_bytes().splitlines()) if previous.is_file() else set()
+        if set(shallow.read_bytes().splitlines()) - retained:
+            raise ValueError('Prepared checkout loses Git history required for offline replay')
 
 
 def require_relocatable_git(directory, query, moving):
