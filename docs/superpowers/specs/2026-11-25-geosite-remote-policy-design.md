@@ -10,11 +10,28 @@
 
 在仓库根目录运行 `python3 -B scripts/release/ios-refresh-geosite.py` 刷新内置快照。命令默认从 XTLS 的 `releases/latest` 选定 tag，也可用 `--tag` 指定正式发布，或用 `--dry-run` 验证候选。命令按 tag 下载并验证 DAT 和配对校验文件，从发布说明与 Git tag 取回两个来源提交，再生成三项资源、Swift 内置版本、编译器来源、当前测试期望和第三方声明。对应的历史测试输入保留各自版本号。
 
-写入前用固定的公共后缀表编译 DEBIAN、DOUBAN 和 MEITUAN。任何一组的类型化规则摘要与当前批准值不同时，刷新停止，变化的范围需要评审。每周一 12:23（新加坡时间），`quinn521/aegis-browser` 的 `develop` 运行同一命令，并验证 Swift 归档资源准入和声明。出现已验证的新版本时，工作流用该 tag 创建待评审的 PR。建 PR 的步骤使用个人仓库现有的 `AEGIS_FORK_AUTOMATION_TOKEN`，凭据需具备该仓库的 Contents 和 Pull requests 写权限。同一 tag 复用已有 PR。若 PR 已关闭且未合并，工作流报错并给出重开入口。刷新进入正常的评审和发布流程，新鲜度按发包准入检查执行。
+写入前用固定的公共后缀表编译 DEBIAN、DOUBAN 和 MEITUAN。任何一组的类型化规则摘要与当前批准值不同时，刷新停止，变化的范围需要评审。
 
 账本恢复验证历史发布回执、owner、批准范围和撤回记录。当前内置 tag 限制未来网络候选，升级不因历史记录早于内置 tag 而丢弃账本。已撤回范围保持有效。规则到期或被远程封禁时，使用内置规则与仍获授权范围的交集。国内按规则类型与主机取交集。海外复用精确入口、后缀和排除规则交集。回退候选本身也须通过版本封禁检查。已知有收窄但无法证明交集时，保留现有的保守连接处理。内置授权保留原始批准范围和来源版本，升级后用同样的交集裁剪。
 
 海外账本记录批准来自内置版本还是下载版本。升级到新内置版本时，旧内置授权立即裁剪并保存交集。下载批准按下载规则的原始到期时间检查，即使发布回执与内置版本相同。无需恢复旧预览时，可离线确认符合海外规则水位的新版内置规则。
+
+## 内置快照自动刷新
+
+`gcsagroup/aegis-browser` 的默认分支 `main` 每天 04:23 UTC（新加坡时间 12:23）唤醒工作流。自 1970-01-01 UTC 起的连续日序能被 3 整除时才检查 XTLS，跨月和跨年沿用同一节奏。可在上游 `main` 手动运行 `iOS GeoSite Refresh` 跳过日期门槛。GitHub 可能延迟或漏发定时事件，漏检可手动补跑。相同内置版本校验通过后直接结束。有新版本时再检查差异格式、第三方声明，以及在 macOS 上用 Swift 对按 App 目录结构暂存的资源执行入包准入。实际 Xcode 归档仍由常规 PR 和发包门槛验证。
+
+工作流验证 fork 的父仓库和源仓库身份，随后从上游 `main` 的已验证提交生成数据更新，只创建 `quinn521/aegis-browser:feat/upstream-geosite-refresh-<tag>` 分支。PR 开往 `gcsagroup/aegis-browser:main`，以 Ready 状态进入现有 PR CI 和评审。相同 tag 已合并或已有经核对的 open PR 时跳过。关闭未合并的 PR 需由维护者重开。若之前已推分支但开 PR 失败，重跑会验证分支提交的父提交属于上游 `main` 历史、合并树与刚验证的候选一致，然后复用分支。若验证期间 `main` 已前进，请从上游 `main` 重新手动运行。
+
+### 启用条件
+
+先在 fork 停用旧版 `iOS GeoSite Refresh`，或通过常规同步把同一份上游专用工作流带到 fork 的默认分支。若 fork 仍启用了不同版本的旧工作流，上游的检查可以运行，但会在发布前停止。两个 secret 均在 **上游仓库** 的 Actions secrets 中配置，分别限定资源所有者和仓库。
+
+| Secret | 资源所有者和仓库 | 权限 |
+| --- | --- | --- |
+| `AEGIS_GEOSITE_FORK_TOKEN` | `quinn521` 的 `quinn521/aegis-browser` | Contents 读写 |
+| `AEGIS_GEOSITE_PR_TOKEN` | `gcsagroup` 的 `gcsagroup/aegis-browser` | Pull requests 读写 |
+
+使用专用的细粒度 token，保留 GitHub 隐含的 Metadata 只读，按组织策略审批并轮换。fork token 的身份需能创建该 fork 的版本分支。上游 token 的身份需符合组织的细粒度 token 策略，并具备 GitHub 对跨仓库 PR 要求的源分支写权限，即使该 token 自身只授权上游 Pull requests。选择满足两端身份条件的专用凭据后，先在上游 `main` 手动运行，确认 PR 的 head/base 和必需 CI。外部贡献者或首次贡献者仍受上游的 fork PR workflow 审批规则约束，若需要审批，由维护者在 PR 上完成。工作流的 `GITHUB_TOKEN` 只用于读取，专用 token 缺失或被拒绝时发布失败。无需开启全仓的“允许 GitHub Actions 创建和批准 PR”设置。详见 [GitHub 的 PR API](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)、[`GITHUB_TOKEN` 的触发规则](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs)和 [fork PR 的 Actions 审批规则](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#controlling-changes-from-forks-to-workflows-in-public-repositories)。
 
 ## 检查周期
 
