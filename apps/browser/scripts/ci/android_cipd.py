@@ -240,7 +240,7 @@ def previous_sync_entries(path):
 
 
 def require_previous_sync_paths(site, config):
-    require_sync_solutions(site, [], files=[('.', name) for name in
+    require_sync_solutions(site, ['.cipd'], files=[('.', name) for name in
                            (config + '_entries', '.gcs_entries', '.gclient_previous_sync_commits',
                             '.gclient_previous_custom_vars')])
     entries = previous_sync_entries(site / (config + '_entries'))
@@ -270,6 +270,22 @@ def require_sync_repository(site, directory):
             or (pointer.is_file() and not query('config', '--default', '', '--get', 'core.worktree'))):
         raise ValueError(f'Git metadata does not belong to the registered checkout: {directory}')
     require_sync_solutions(site, [str(git_dir.relative_to(site))])
+    require_private_git_metadata(git_dir)
+
+
+def require_private_git_metadata(git_dir):
+    pending = [git_dir]
+    while pending:
+        folder = pending.pop()
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if folder == git_dir and entry.name in ('objects', 'modules', 'hooks'):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(Path(entry.path))
+                elif (not entry.is_file(follow_symlinks=False)
+                      or entry.stat(follow_symlinks=False).st_nlink > 1):
+                    raise ValueError(f'Shared Git metadata would move or change another checkout: {entry.path}')
 
 
 def require_gcs_manifests(site, directories):
@@ -520,6 +536,8 @@ def require_relocatable_git(directory, query, moving):
     # Git enumerates the entire alternate chain, including transitive and
     # relative entries. External reference caches can stay mounted in place.
     common = Path(query('rev-parse', '--path-format=absolute', '--git-common-dir'))
+    for storage in {git_dir, common}:
+        require_private_git_metadata(storage)
     stores = {common / 'objects'}
     for line in query('-c', 'core.quotePath=true', 'count-objects', '-v').splitlines():
         if line.startswith('alternate: '):

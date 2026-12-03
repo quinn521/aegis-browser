@@ -535,6 +535,10 @@ class AndroidCipdTests(unittest.TestCase):
             (alias / '.git').write_text('gitdir: ../src/.git\n')
             with self.assertRaisesRegex(ValueError, 'Git metadata'):
                 Dependency()._deps_to_objects({'alias': {}}, False)
+            os.link(self.source / '.git/config', alias / 'config')
+            with self.assertRaisesRegex(ValueError, 'Shared Git metadata'):
+                Dependency()._deps_to_objects({'src': {}}, False)
+            (alias / 'config').unlink()
             self.git('config', 'core.worktree', str(self.job))
             with self.assertRaisesRegex(ValueError, 'worktree root'):
                 Dependency()._deps_to_objects({'src': {}}, False)
@@ -809,6 +813,13 @@ class AndroidCipdTests(unittest.TestCase):
 
     def test_rotation_checks_the_primary_object_directory_after_exchange(self):
         prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
+        index = prepared / '.git/index'
+        index.rename(self.job / 'original-index')
+        index.symlink_to(self.source / '.git/index')
+        with self.assertRaisesRegex(ValueError, 'Shared Git metadata'):
+            cipd.require_rotation_registrations(self.site)
+        index.unlink()
+        (self.job / 'original-index').rename(index)
         refs = prepared / '.git' / 'refs'
         refs.rename(self.job / 'original-refs')
         refs.symlink_to(self.source / '.git/refs', target_is_directory=True)
