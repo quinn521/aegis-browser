@@ -69,6 +69,8 @@ Actions 發布簽署交接資料前，編譯作業在持鎖期間按執行編號
 
 ## Play Store 邊界
 
+舊打包作業完成且套件已登記後，用新版工具執行 `retire-producer-output` 時，可將 `AEGIS_ANDROID_RETIRE_SOURCE` 指向原提交的乾淨檢出目錄。作業編號、原始碼提交和樹必須與封存記錄一致。
+
 請參閱 [Play Store 準備情況](./play-store.zh-TW.md)。專案目前沒有生產 upload key、Play Console 應用程式、已上傳產物或獲准的 Data Safety 聲明。
 
 ## 刻意不做

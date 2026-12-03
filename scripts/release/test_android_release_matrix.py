@@ -1231,7 +1231,10 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 self.assertTrue(output.is_dir() and slot.is_dir())
                 self.assertFalse(list(output.parent.glob('.aegis-legacy-retirement-*')))
                 (slot / '.aegis-producer').write_text((output / '.aegis-producer').read_text())
-                delivery.retire_producer_output(plan)
+                with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_RETIRE_SOURCE': str(site)}),
+                      mock.patch.object(delivery, 'git_output', return_value=str(site))):
+                    delivery.retire_producer_output(plan)
+                    delivery.source_identity.assert_called_with(site)
                 delivery.retire_producer_output(plan)
                 self.assertFalse(output.exists() or slot.exists())
 

@@ -284,7 +284,7 @@ def require_private_git_metadata(git_dir):
                 if entry.is_dir(follow_symlinks=False):
                     pending.append(Path(entry.path))
                 elif (not entry.is_file(follow_symlinks=False)
-                      or entry.stat(follow_symlinks=False).st_nlink > 1):
+                      or os.lstat(entry.path).st_nlink != 1):
                     raise ValueError(f'Shared Git metadata would move or change another checkout: {entry.path}')
 
 
@@ -450,7 +450,10 @@ def require_rotation_registrations(site):
             query = source_query(directory, 'git')
             require_relocatable_git(directory, query, moving)
             queries.append(query)
+        require_sync_repository(site, incoming)
         if relative not in git_dirs:
+            revision = queries[1]('rev-parse', '--verify', 'HEAD^{commit}')
+            require_tracked_checkout(incoming, incoming, queries[1], revision)
             continue
         commits = [query('rev-parse', '--verify', 'HEAD^{commit}') for query in queries]
         if commits[0] != commits[1]:

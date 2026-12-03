@@ -69,6 +69,8 @@ Actions 放行签名前的最后一步，编译作业在持锁期间按运行编
 
 ## Play Store 边界
 
+旧打包作业完成且包已登记后，用新版工具执行 `retire-producer-output` 时，可将 `AEGIS_ANDROID_RETIRE_SOURCE` 指向原提交的干净检出目录。作业编号、源码提交和树必须与封存记录一致。
+
 参见 [Play Store 准备情况](./play-store.zh-CN.md)。项目当前没有生产 upload key、Play Console 应用、已上传产物或获批的 Data Safety 声明。
 
 ## 刻意不做

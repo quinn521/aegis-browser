@@ -53,9 +53,10 @@ def git_output(*args):
 
 
 def source_identity(root=ROOT):
-    require(git_output('status', '--porcelain', '--untracked-files=all') == '',
+    require(git_output('-C', str(root), 'status', '--porcelain', '--untracked-files=all') == '',
             'Android packaging requires a clean committed source')
-    sha, tree = git_output('rev-parse', 'HEAD'), git_output('rev-parse', 'HEAD^{tree}')
+    sha = git_output('-C', str(root), 'rev-parse', 'HEAD')
+    tree = git_output('-C', str(root), 'rev-parse', 'HEAD^{tree}')
     metadata = json.loads((root / 'apps/browser/args/android-delivery-version.json').read_text())
     require(isinstance(metadata, dict) and set(metadata) == {'versionName', 'versionCode'},
             'Committed Android version metadata is incomplete')
@@ -353,7 +354,14 @@ def retain_legacy_retirement_proof(site, lock_fd, output_fd, record, spool, spoo
 
 def retire_producer_output(plan):
     run_id = int(os.environ['GITHUB_RUN_ID'])
-    source = source_identity()
+    producer = os.environ.get('AEGIS_ANDROID_RETIRE_SOURCE')
+    if producer:
+        checkout = Path(producer).resolve(strict=True)
+        require(Path(git_output('-C', str(checkout), 'rev-parse', '--show-toplevel')).resolve() == checkout,
+                'Select the root of the original producer checkout')
+        source = source_identity(checkout)
+    else:
+        source = source_identity()
     key = records.allocation(archive.APPLICATION_ID, plan['version'], plan['build'])
     record = release._store().read('package', key)
     origin = record.get('origin', {}) if record is not None else {}

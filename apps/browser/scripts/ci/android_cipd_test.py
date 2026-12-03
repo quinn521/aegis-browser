@@ -36,6 +36,7 @@ class AndroidCipdTests(unittest.TestCase):
         self.source = self.site / 'src'
         self.deps = self.source / 'DEPS'
         self.git('init', '-q')
+        (self.source / '.git/info/exclude').write_text('/third_party/\n')
         self.pins = self.site / 'pins.json'
         self.inputs = self.site / 'build-inputs.json'
         self.pin = self.make_archive('chromium/third_party/android_build_tools/bundletool',
@@ -854,6 +855,7 @@ class AndroidCipdTests(unittest.TestCase):
             cipd.require_rotation_registrations(self.site)
 
     def test_rotation_checks_relative_gitfile_and_commondir_after_exchange(self):
+        (self.source / '.git/info/exclude').write_text('/third_party/\n/component*\n')
         nested = self.source / 'component'
         subprocess.run(['git', 'clone', '-q', '--no-local', str(self.source), str(nested)], check=True)
         # Store the nested Git directory at a portable sibling path.
@@ -868,7 +870,8 @@ class AndroidCipdTests(unittest.TestCase):
         (self.source / 'component.git' / 'commondir').write_text('../component.common\n')
         incoming = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
         (self.site / '.gclient_entries').write_text("entries = {'src/component': 'component'}")
-        cipd.require_rotation_registrations(self.site)
+        with self.assertRaisesRegex(ValueError, 'Git metadata'):
+            cipd.require_rotation_registrations(self.site)
         for checkout in (self.source, incoming):
             for pointer, prefix, target in ((checkout / 'component/.git', 'gitdir: ', 'component.git'),
                                             (checkout / 'component.git/commondir', '', 'component.common')):
@@ -877,6 +880,13 @@ class AndroidCipdTests(unittest.TestCase):
                 with self.subTest(pointer=pointer), self.assertRaisesRegex(ValueError, 'Git directory reference'):
                     cipd.require_rotation_registrations(self.site)
                 pointer.write_text(previous)
+        for checkout in (self.source, incoming):
+            storage = checkout / 'component.git'
+            (storage / 'commondir').unlink()
+            for entry in (checkout / 'component.common').iterdir():
+                entry.rename(storage / entry.name)
+            subprocess.run(['git', '-C', str(checkout / 'component'), 'config', 'core.worktree', '../component'],
+                           check=True)
         cipd.require_rotation_registrations(self.site)
 
     def test_rotation_preserves_external_linked_worktrees(self):

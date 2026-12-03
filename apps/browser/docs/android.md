@@ -62,6 +62,8 @@ An AAB path and Play signing identity must be defined and verified before store 
 
 ## Play Store boundary
 
+After an older producer finishes and its package is recorded, set `AEGIS_ANDROID_RETIRE_SOURCE` to a clean checkout of its original commit when running `retire-producer-output` with the upgraded tool. The run ID, source commit and tree must match the sealed package record.
+
 See [Play Store readiness](./play-store.md). The project currently has no production upload key, Play Console application, uploaded artifact, or approved Data Safety declaration.
 
 ## Deliberately out of scope
