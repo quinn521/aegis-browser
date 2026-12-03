@@ -31,10 +31,12 @@ def main(tools, expected_arch, arguments):
 
     if expected_arch and detect_host_arch.HostArch() != expected_arch:
         raise SystemExit('Select matching gclient, CIPD and vpython3 launchers before syncing')
-    site = Path.cwd()
-    require_previous_sync_paths(site, os.environ.get('GCLIENT_FILE', '.gclient'))
-    guard_dependencies(gclient, require_sync_solutions)
-    sys.argv = [str(Path(tools) / 'gclient.py'), 'sync', *arguments]
+    if not arguments or arguments[0] not in ('getdep', 'getconfig', 'sync'):
+        raise SystemExit('Expected a gclient getdep, getconfig or sync command')
+    if arguments[0] == 'sync':
+        require_previous_sync_paths(Path.cwd(), os.environ.get('GCLIENT_FILE', '.gclient'))
+        guard_dependencies(gclient, require_sync_solutions)
+    sys.argv = [str(Path(tools) / 'gclient.py'), *arguments]
     with gclient.metrics.collector.print_notice_and_exit():
         return gclient.main(sys.argv[1:])
 

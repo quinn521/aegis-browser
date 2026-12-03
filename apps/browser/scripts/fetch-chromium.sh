@@ -286,6 +286,35 @@ run_sync_tool() {
   fi
 }
 
+select_sync_depot_tools() {
+  # An architecture shim may precede the backing installation on PATH.
+  # Resolve the first complete installation once for all gclient operations.
+  local selected
+  selected="$(python3 -ISB - <<'PYTHON'
+import os
+from pathlib import Path
+import sys
+
+for entry in os.get_exec_path():
+    launcher = Path(entry) / 'gclient'
+    if not launcher.is_file() or not os.access(launcher, os.X_OK):
+        continue
+    root = launcher.resolve(strict=True).parent
+    if all((root / name).is_file() for name in ('gclient.py', 'detect_host_arch.py', 'vpython.toml')):
+        print(root)
+        break
+else:
+    sys.exit('No complete depot_tools installation for gclient on PATH or in DEPOT_TOOLS_DIR')
+PYTHON
+)" || return
+  export DEPOT_TOOLS_DIR="$selected"
+}
+
+run_site_gclient() {
+  run_sync_tool vpython3 -vpython-spec "$DEPOT_TOOLS_DIR/vpython.toml" -I -B \
+    "$ROOT_DIR/scripts/ci/gclient_sync.py" "$DEPOT_TOOLS_DIR" "$tool_arch" "$@"
+}
+
 probe_gclient_architecture() (
   local probe
   probe="$(mktemp -d "${TMPDIR:-/tmp}/aegis-gclient-host.XXXXXX")" || return
@@ -293,11 +322,11 @@ probe_gclient_architecture() (
   write_gclient_host_probe "$probe" || return
   cd "$probe" || return
   # Evaluate Chromium's host_cpu with the same gclient launcher used for sync.
-  GCLIENT_FILE=.gclient run_sync_tool gclient getdep --var=aegis_sync_host
+  GCLIENT_FILE=.gclient run_site_gclient getdep --var=aegis_sync_host
 )
 
 probe_site_config() {
-  GCLIENT_FILE="$1" run_sync_tool gclient getconfig
+  GCLIENT_FILE="$1" run_site_gclient getconfig
 }
 
 read_sync_profile() {
@@ -420,9 +449,8 @@ print(profile)
 
 sync_checkout() {
   require_current_site || return
-  GCLIENT_FILE="$config_name" PYTHONDONTWRITEBYTECODE=1 run_sync_tool vpython3 \
-    -vpython-spec "$DEPOT_TOOLS_DIR/vpython.toml" -I -B "$ROOT_DIR/scripts/ci/gclient_sync.py" \
-    "$DEPOT_TOOLS_DIR" "$tool_arch" --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"
+  GCLIENT_FILE="$config_name" PYTHONDONTWRITEBYTECODE=1 run_site_gclient sync \
+    --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"
 }
 
 run_fetch() {
@@ -445,6 +473,7 @@ run_fetch() {
   fi
 
   config_state="$(site_state)"
+  select_sync_depot_tools
 
   # CIPD is independent of vpython and can select the wheel architecture first.
   # Keep the retry loop in this shell. Wheel setup may replace the proxy and

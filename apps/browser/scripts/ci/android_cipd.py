@@ -298,24 +298,97 @@ def require_rotation_registrations(site):
     paths = git_dirs | payloads
     require_sync_solutions(site, [str(path) for path in paths] +
                            [str(Path('src.next', *path.parts[1:])) for path in paths])
-    for relative in sorted(git_dirs):
+    moving = (site / 'src', site / 'src.next')
+    # Both top-level object databases must survive the exchange, including
+    # fresh checkouts which have no gclient entries yet.
+    for relative in sorted(git_dirs | {PurePosixPath('src')}):
         current = site / relative
         incoming = site / 'src.next' / relative.relative_to('src')
+        queries = []
         for directory in (current, incoming):
             git_dir = directory / '.git'
-            if (git_dir.is_symlink() or not git_dir.exists()
-                    or Path(run_tool(['git', '-C', str(directory), 'rev-parse', '--show-toplevel']).strip()) != directory):
+            if git_dir.is_symlink() or not git_dir.exists():
                 raise ValueError(f'Prepared checkout lacks the registered Git dependency: {directory}')
-        commits = [run_tool(['git', '--no-replace-objects', '-C', str(path), 'rev-parse', '--verify', 'HEAD'])
-                   for path in (current, incoming)]
+            query = source_query(directory, 'git')
+            require_relocatable_git(directory, query, moving)
+            queries.append(query)
+        if relative not in git_dirs:
+            continue
+        commits = [query('rev-parse', '--verify', 'HEAD^{commit}') for query in queries]
         if commits[0] != commits[1]:
             raise ValueError(f'Prepared Git dependency differs from the active registration: {incoming}')
+        require_tracked_checkout(incoming, queries[1], commits[0])
         for filename in ('DEPS', '.gitmodules'):
             if os.path.lexists(current / filename) or os.path.lexists(incoming / filename):
                 require_matching_payload(current / filename, incoming / filename)
     for relative in sorted(payloads):
         if not any(ancestor in payloads for ancestor in relative.parents):
             require_matching_payload(site / relative, site / 'src.next' / relative.relative_to('src'))
+
+
+def require_relocatable_git(directory, query, moving):
+    def under_moving(path):
+        resolved = path.resolve(strict=True)
+        return any(resolved.is_relative_to(root) for root in moving)
+
+    git_dir = Path(query('rev-parse', '--absolute-git-dir'))
+    # Submodule gitfiles may point relatively into their own enclosing clone.
+    for pointer in (directory / '.git', git_dir / 'commondir'):
+        if pointer.is_file():
+            value = Path(os.fsdecode(pointer.read_bytes().removeprefix(b'gitdir: ').rstrip(b'\r\n')))
+            if value.is_absolute() and under_moving(value):
+                raise ValueError(f'Git directory reference would move during rotation: {pointer}')
+    # Git enumerates the entire alternate chain, including transitive and
+    # relative entries. External reference caches can stay mounted in place.
+    for line in query('-c', 'core.quotePath=true', 'count-objects', '-v').splitlines():
+        if line.startswith('alternate: '):
+            value = line.removeprefix('alternate: ')
+            if value.startswith('"'):
+                value = os.fsdecode(ast.literal_eval('b' + value))
+            if under_moving(Path(value)):
+                raise ValueError(f'Git alternate would move during rotation: {value}')
+
+
+def require_tracked_checkout(directory, query, revision):
+    if query('diff-index', '--cached', '--name-only', '-z', '--no-ext-diff',
+             '--ignore-submodules=none', revision, '--', raw=True):
+        raise ValueError(f'Prepared Git index differs from the registered commit: {directory}')
+    # Read the committed tree and hash the actual bytes. Index stat caches,
+    # clean filters and assume-unchanged flags cannot vouch for a build input.
+    entries = query('ls-tree', '-rz', '--full-tree', revision, raw=True)
+    parents = {directory}
+    algorithm = 'sha1' if len(revision) == 40 else 'sha256'
+    for entry in entries.split(b'\0'):
+        if not entry:
+            continue
+        header, name = entry.split(b'\t', 1)
+        mode, kind, expected = header.split()
+        if kind == b'commit':
+            continue  # Each registered Git checkout is checked at its own revision.
+        path = directory / os.fsdecode(name)
+        ancestor = path.parent
+        while ancestor not in parents:
+            if not stat.S_ISDIR(ancestor.lstat().st_mode):
+                raise ValueError(f'Prepared Git directory differs: {ancestor}')
+            parents.add(ancestor)
+            ancestor = ancestor.parent
+        metadata = path.lstat()
+        error = f'Prepared Git file differs from the registered commit: {path}'
+        digest = hashlib.new(algorithm, usedforsecurity=False)
+        if mode == b'120000' and stat.S_ISLNK(metadata.st_mode):
+            target = os.fsencode(os.readlink(path))
+            digest.update(b'blob %d\0' % len(target))
+            digest.update(target)
+        elif (mode in (b'100644', b'100755') and stat.S_ISREG(metadata.st_mode)
+              and (mode == b'100755') == bool(metadata.st_mode & stat.S_IXUSR)):
+            digest.update(b'blob %d\0' % metadata.st_size)
+            with installed_regular_file(path, metadata, error) as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b''):
+                    digest.update(block)
+        else:
+            raise ValueError(error)
+        if digest.hexdigest().encode() != expected:
+            raise ValueError(error)
 
 
 def require_patch_v8(site, v8, *, mounts=None):
@@ -582,9 +655,9 @@ def verify_archive(archive, directory, pin, output=None):
             return checked
 
 
-def run_tool(argv, *, env=None):
+def run_tool(argv, *, env=None, raw=False):
     # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
-    return subprocess.run(argv, env=env, check=True, stdout=subprocess.PIPE, text=True).stdout  # nosec B603
+    return subprocess.run(argv, env=env, check=True, stdout=subprocess.PIPE, text=not raw).stdout  # nosec B603
 
 
 def read_package_pins(chromium_commit):
@@ -836,7 +909,9 @@ def source_query(source, git):
     if 'GIT_CONFIG_GLOBAL' in os.environ:
         git_env['GIT_CONFIG_GLOBAL'] = os.devnull
 
-    def query(*args):
+    def query(*args, raw=False):
+        if raw:
+            return run_tool([*git_command, *args], env=git_env, raw=True)
         return run_tool([*git_command, *args], env=git_env).strip()
 
     if Path(query('rev-parse', '--show-toplevel')).resolve() != source:

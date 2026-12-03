@@ -167,6 +167,7 @@ try {
     'apps/browser/scripts/check-keychain-upgrade.py',
     'apps/browser/scripts/ci/android_cipd.py',
     'apps/browser/scripts/ci/candidate.py',
+    'apps/browser/scripts/ci/gclient_sync.py',
     'apps/browser/scripts/ci/mac_upstream_pr.py',
     'apps/browser/scripts/ci/mac_upstream_source.py',
     'apps/browser/scripts/export-local-research-models.py',

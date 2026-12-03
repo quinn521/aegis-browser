@@ -363,7 +363,11 @@ class AndroidCipdTests(unittest.TestCase):
         shutil.copytree(self.source, next_src, symlinks=True)
         (self.site / '.cipd').mkdir()
 
-        def inventory(args):
+        original_run = cipd.run_tool
+
+        def inventory(args, **options):
+            if args[0] != 'fixture-cipd':
+                return original_run(args, **options)
             self.assertEqual(args[1:5], ['installed', '-root', str(self.site), '-json-output'])
             Path(args[5]).write_text(json.dumps({'result': self.registrations}))
 
@@ -373,6 +377,47 @@ class AndroidCipdTests(unittest.TestCase):
             self.replace_bytes(next_src / self.payload.relative_to(self.source), b'other jar')
             with self.assertRaisesRegex(ValueError, 'dependency file differs'):
                 cipd.require_rotation_registrations(self.site)
+
+    def test_rotation_checks_tracked_files_and_index_in_nested_dependency(self):
+        dep = self.source / 'third_party' / 'engine'
+        dep.mkdir(parents=True)
+
+        def git(directory, *args):
+            return cipd.run_tool(['git', '-C', str(directory), *args])
+
+        git(dep, 'init', '-q')
+        (dep / 'build.gn').write_bytes(b'original\n')
+        git(dep, 'add', 'build.gn')
+        git(dep, '-c', 'user.email=test@example.invalid', '-c', 'user.name=Test',
+            '-c', 'commit.gpgSign=false', 'commit', '-qm', 'dependency')
+        next_src = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
+        incoming = next_src / dep.relative_to(self.source)
+        (self.site / '.gclient_entries').write_text("entries = {'src': 'browser', 'src/third_party/engine': 'engine'}")
+        cipd.require_rotation_registrations(self.site)
+        build_input = incoming / 'build.gn'
+        build_input.write_bytes(b'modified\n')
+        with self.assertRaisesRegex(ValueError, 'Prepared Git file differs'):
+            cipd.require_rotation_registrations(self.site)
+        git(incoming, 'add', 'build.gn')
+        build_input.write_bytes(b'original\n')
+        with self.assertRaisesRegex(ValueError, 'Git index differs'):
+            cipd.require_rotation_registrations(self.site)
+        git(incoming, 'reset', '-q', 'HEAD', '--', 'build.gn')
+        build_input.unlink()
+        with self.assertRaises(FileNotFoundError):
+            cipd.require_rotation_registrations(self.site)
+        self.assertEqual((dep / 'build.gn').read_bytes(), b'original\n')
+
+    def test_rotation_accepts_external_git_cache_and_rejects_moving_alternate(self):
+        prepared = self.site / 'src.next'
+        subprocess.run(['git', 'clone', '-q', '--shared', str(self.source), str(prepared)], check=True)
+        with self.assertRaisesRegex(ValueError, 'Git alternate would move'):
+            cipd.require_rotation_registrations(self.site)
+        prepared.rename(self.site / 'rejected')
+        cache = self.job / 'reference cache'
+        subprocess.run(['git', 'clone', '-q', '--bare', str(self.source), str(cache)], check=True)
+        subprocess.run(['git', 'clone', '-q', '--shared', str(cache), str(prepared)], check=True)
+        cipd.require_rotation_registrations(self.site)
 
     @unittest.skipUnless(os.name == 'posix', 'POSIX shared directory lease')
     def test_reader_cannot_use_a_hidden_producer_lock(self):
@@ -1026,6 +1071,9 @@ class Dependency:
         return []
 
 def main(args):
+    if trace := os.environ.get('TEST_GCLIENT_INSTALLATION_TRACE'):
+        with Path(trace).open('a') as stream:
+            print(Path(__file__).resolve().parent, args[0], sep='\\t', file=stream)
     graph = json.loads(Path(os.environ['TEST_DEP_GRAPH']).read_text()) if os.environ.get('TEST_DEP_GRAPH') else {}
     Dependency()._deps_to_objects(graph, False)
     os.execvp('gclient', ['gclient', *args])
@@ -1200,6 +1248,22 @@ PYTHON"""),
                                         cwd=self.job, env=relative, capture_output=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 command = ['bash', str(scripts / 'fetch-chromium.sh'), '--sync-only']
+                other_tools = shutil.copytree(tools, self.job / 'second-tools')
+                (other_tools / 'gclient.py').write_text("raise RuntimeError('unused fallback installation')\n")
+                for path_only in (True, False):
+                    trace = self.job / f'installations-{path_only}'
+                    selected_env = {**env, 'GCLIENT_MAX_ATTEMPTS': '1',
+                                    'TEST_GCLIENT_INSTALLATION_TRACE': str(trace)}
+                    if path_only:
+                        selected_env.pop('DEPOT_TOOLS_DIR')
+                        selected_env['HOME'] = str(self.job / 'empty-home')
+                    else:
+                        selected_env['DEPOT_TOOLS_DIR'] = str(other_tools)
+                    result = subprocess.run(command, env=selected_env, capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    calls = [line.split('\t') for line in trace.read_text().splitlines()]
+                    self.assertEqual({program for _, program in calls}, {'getdep', 'getconfig', 'sync'})
+                    self.assertEqual({root for root, _ in calls}, {str(tools)})
                 mac = subprocess.run(command, env={**env, 'TEST_SYNC_OS': 'Darwin', 'TEST_GCLIENT_SELECTED': '1'},
                                      capture_output=True, timeout=30)
                 self.assertEqual(mac.returncode, 0, mac.stderr)
