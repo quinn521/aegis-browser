@@ -3292,9 +3292,9 @@ extension AccessHostRecoveryWebKitTests {
         } catch {
             throw XCTSkip("Independent public-network country observation is unavailable")
         }
-        let detected: AccessGeoSiteCache.Region
+        let detected: AccessNetworkRegionLookup.Detection
         do {
-            detected = try await AccessNetworkRegionLookup.resolve(channel: .beta).region
+            detected = try await AccessNetworkRegionLookup.resolve(channel: .beta)
         } catch {
             let receipt = XCTAttachment(string: "Independent country=\(independent.country), region=\(independent.region.rawValue); GCSA result=unavailable")
             receipt.name = "Original network region comparison"
@@ -3303,11 +3303,12 @@ extension AccessHostRecoveryWebKitTests {
             XCTFail("GCSA original-network region lookup did not return a usable result")
             return
         }
-        let receipt = XCTAttachment(string: "Independent country=\(independent.country), region=\(independent.region.rawValue); GCSA region=\(detected.rawValue)")
+        let receipt = XCTAttachment(string: "Independent country=\(independent.country), region=\(independent.region.rawValue); GCSA region=\(detected.region.rawValue)")
         receipt.name = "Original network region comparison"
         receipt.lifetime = .keepAlways
         add(receipt)
-        XCTAssertEqual(detected, independent.region)
+        XCTAssertEqual(detected.region, independent.region)
+        XCTAssertTrue(detected.countryCode == independent.country, "Detected egress country must match the independent observation")
     }
 #endif
 
