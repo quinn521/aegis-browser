@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 import zipfile
 
 import android_cipd as cipd
@@ -122,6 +123,30 @@ class ProtectedCoordinationTests(unittest.TestCase):
             cipd.consume_android_number(self.site, 8, '0.8.0', '41', None)
         self.assertEqual(json.loads(self.counter.read_bytes())['number'], 7)
 
+    def test_candidate_lock_distinguishes_desktop_only_site_from_missing_android_registration(self):
+        self.assertEqual(cipd.candidate_lock_path(self.site), self.coordination / '.aegis-ci-lock')
+        self.registration.unlink()
+        with self.assertRaisesRegex(ValueError, 'restore the protected'):
+            cipd.candidate_lock_path(self.site)
+        self.counter.unlink()
+        self.coordination.rmdir()
+        architecture = self.site / '.aegis-android-sync-architecture'
+        architecture.symlink_to('missing')
+        with self.assertRaisesRegex(ValueError, 'restore the protected'):
+            cipd.candidate_lock_path(self.site)
+        architecture.unlink()
+        self.overrides[self.site] = {'uid': 0, 'mode': stat.S_IFDIR | 0o2775}
+        self.assertEqual(cipd.candidate_lock_path(self.site), self.site / '.aegis-ci-lock')
+        with self.assertRaisesRegex(ValueError, 'restore the protected'):
+            cipd.candidate_lock_path(self.site, android=True)
+
+    def test_registered_packaging_with_missing_proof_requires_explicit_private_root(self):
+        from android_build_snapshot import private_packaging_required
+
+        output = self.site / 'src/out/AegisAndroid'
+        with self.assertRaisesRegex(ValueError, 'Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT'):
+            private_packaging_required(self.site, output, None)
+        self.assertTrue(private_packaging_required(self.site, output, self.site))
 
     def test_verified_sync_accepts_the_registered_sync_uid_and_administrator_sticky_root(self):
         self.overrides[self.site] = {'uid': 0, 'mode': stat.S_IFDIR | 0o1777}
@@ -1635,6 +1660,39 @@ class AndroidCipdTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Archive differs'):
             cipd.stage_offline_archive(self.archive, destination, self.pin['instance_id'])
         self.assertFalse(destination.exists())
+
+    @unittest.skipUnless(os.name == 'posix', 'Unix staging allocation')
+    def test_cipd_reserve_covers_archive_and_actual_extraction_writes(self):
+        floor = 8192
+        archive_copy = self.job / 'reference.cipd'
+        with patch.object(cipd.shutil, 'disk_usage', return_value=SimpleNamespace(free=floor)):
+            with self.assertRaisesRegex(ValueError, 'free-space reserve'):
+                cipd.stage_offline_archive(self.archive, archive_copy, self.pin['instance_id'], reserve=floor)
+        self.assertFalse(archive_copy.exists())
+
+        cipd.stage_offline_archive(self.archive, archive_copy, self.pin['instance_id'])
+        staged = self.job / 'verified'
+        staged.mkdir()
+        # The archive metadata and file preflight fit. A write probe catches
+        # space consumed between the preflight and the actual extraction.
+        usage = [SimpleNamespace(free=2**30), SimpleNamespace(free=floor)]
+        with patch.object(cipd.shutil, 'disk_usage', side_effect=usage):
+            with self.assertRaisesRegex(ValueError, 'free-space reserve'):
+                cipd.verify_archive(archive_copy, self.directory, self.pin, staged, reserve=floor)
+        self.assertEqual((staged / self.payload.name).stat().st_size, 0)
+
+    @unittest.skipUnless(os.name == 'posix', 'Unix child file limit')
+    def test_cipd_child_cannot_write_an_inventory_or_archive_past_the_allocated_budget(self):
+        floor = 8192
+        block = os.statvfs(self.job).f_frsize
+        command = ('from pathlib import Path; import sys; '
+                   'Path(sys.argv[1]).write_bytes(b"x" * int(sys.argv[2]))')
+        with patch.object(cipd.shutil, 'disk_usage', return_value=SimpleNamespace(free=floor + block * 2)):
+            for name in ('installed.json', 'reference.cipd'):
+                path = self.job / name
+                with self.subTest(name=name), self.assertRaises(subprocess.CalledProcessError):
+                    cipd.run_staging_tool([sys.executable, '-c', command, str(path), str(block * 4)], path, floor)
+                self.assertLessEqual(path.stat().st_size, block)
 
     def test_offline_reference_is_private_before_hash_and_zip_read(self):
         verify_archive = cipd.verify_archive

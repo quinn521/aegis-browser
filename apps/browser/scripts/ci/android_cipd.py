@@ -24,7 +24,12 @@ BUNDLETOOLS = 'src/third_party/android_build_tools/bundletool/cipd'
 INSTRUMENTATION_TOOLS = {'src/third_party/hamcrest/cipd', 'src/third_party/aosp_dalvik/cipd'}
 
 
-def stream_digest(stream, destination=None, *, size=None):
+def require_free_space(path, reserve, *, incoming=0):
+    if reserve is not None and shutil.disk_usage(path).free < reserve + incoming:
+        raise ValueError(f'Private Android storage lacks its free-space reserve: {path}')
+
+
+def stream_digest(stream, destination=None, *, size=None, before_write=None):
     digest = hashlib.sha256()
     total = 0
     for chunk in iter(lambda: stream.read(1024 * 1024), b''):
@@ -33,7 +38,10 @@ def stream_digest(stream, destination=None, *, size=None):
             raise ValueError('Package input grew beyond its verified size')
         digest.update(chunk)
         if destination is not None:
-            destination.write(chunk)
+            if before_write is not None:
+                before_write(len(chunk))
+            if destination.write(chunk) != len(chunk):
+                raise OSError('Incomplete write into private CIPD staging')
     if size is not None and total != size:
         raise ValueError('Package input ended before its verified size')
     return digest.digest()
@@ -960,8 +968,17 @@ def site_reservation_roots(site):
     return (site,) if coordination == site else (site, coordination)
 
 
-def candidate_lock_path(site):
+def candidate_lock_path(site, *, android=False):
+    """Resolve the common build lock for desktop callers and Android candidates."""
     site = Path(site).resolve(strict=True)
+    # A desktop-only site can have an administrator-owned parent and a
+    # developer-owned src. A generic Chromium flock is not Android evidence.
+    # Registration and Android lifecycle state always take the strict path.
+    if (not android and not os.path.lexists(site / SITE_REGISTRATION)
+            and not os.path.lexists(site / '.aegis-android-sync-architecture')
+            and not any(entry.name.startswith((COORDINATION_PREFIX, RESERVATION_PREFIX,
+                                               '.aegis-private-build-')) for entry in site.iterdir())):
+        return site / '.aegis-ci-lock'
     coordination = site_coordination(site)
     if coordination != site and os.path.lexists(site / '.aegis-ci-lock'):
         raise ValueError('A legacy Chromium candidate lock is still present')
@@ -1109,11 +1126,25 @@ def check_site_lock(site, descriptor):
         raise ValueError(f'Chromium site lock changed during verification: {lock}')
 
 
-def private_member(root, relative):
+def staging_space(path, reserve, size=0, *, entries=0):
+    if reserve is None:
+        return
+    block = os.statvfs(path).f_frsize
+    require_free_space(path, reserve, incoming=((size + block - 1) // block + entries) * block)
+
+
+def private_member(root, relative, *, reserve=None):
     dest = root / relative
     if dest.parent.resolve() != dest.parent:
         raise ValueError(f'Redirected private tool path: {dest}')
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    missing = []
+    parent = dest.parent
+    while not parent.is_dir():
+        missing.append(parent)
+        parent = parent.parent
+    for directory in reversed(missing):
+        staging_space(directory.parent, reserve, entries=1)
+        directory.mkdir()
     return dest
 
 
@@ -1136,7 +1167,7 @@ def installed_regular_file(path, expected, error):
         os.close(fd)
 
 
-def stage_offline_archive(reference, destination, identity):
+def stage_offline_archive(reference, destination, identity, *, reserve=None):
     metadata = reference.lstat()
     with installed_regular_file(reference, metadata, 'Invalid offline CIPD archive') as stream:
         # Authenticate before consuming job storage. Keep the same descriptor and
@@ -1145,13 +1176,15 @@ def stage_offline_archive(reference, destination, identity):
         if stream_digest(stream, size=metadata.st_size) != expected:
             raise ValueError(f'Archive differs from pinned instance: {reference}')
         stream.seek(0)
-        with destination.open('xb') as output:
-            if stream_digest(stream, output, size=metadata.st_size) != expected:
+        staging_space(destination.parent, reserve, metadata.st_size, entries=1)
+        with destination.open('xb', buffering=0) as output:
+            if stream_digest(stream, output, size=metadata.st_size,
+                             before_write=lambda size: staging_space(destination.parent, reserve, size)) != expected:
                 raise ValueError(f'Offline archive changed during copy: {reference}')
         # verify_archive authenticates this completed private copy before extraction.
 
 
-def verify_archive(archive, directory, pin, output=None):
+def verify_archive(archive, directory, pin, output=None, *, reserve=None):
     """Authenticate the reference before opening any installed file it names."""
     package = pin['package']
     with archive.open('rb') as reference:
@@ -1169,9 +1202,11 @@ def verify_archive(archive, directory, pin, output=None):
                     continue
                 if item.is_dir():
                     if output is not None:
-                        dest = private_member(output, relative_path(item.filename[:-1]))
+                        dest = private_member(output, relative_path(item.filename[:-1]), reserve=reserve)
                         if dest.is_symlink():
                             raise ValueError(f'Redirected private tool directory: {dest}')
+                        if not dest.is_dir():
+                            staging_space(dest.parent, reserve, entries=1)
                         dest.mkdir(exist_ok=True)
                     continue
                 relative = relative_path(item.filename)
@@ -1188,7 +1223,9 @@ def verify_archive(archive, directory, pin, output=None):
                     if os.path.isabs(target) or not path.resolve().is_relative_to(directory):
                         raise ValueError(f'Package symlink points outside its verified directory: {path}')
                     if output is not None:
-                        private_member(output, relative).symlink_to(target)
+                        dest = private_member(output, relative, reserve=reserve)
+                        staging_space(dest.parent, reserve, len(os.fsencode(target)), entries=1)
+                        dest.symlink_to(target)
                     continue
                 if not stat.S_ISREG(mode):
                     raise ValueError(f'Unsupported archive member: {relative}')
@@ -1197,15 +1234,20 @@ def verify_archive(archive, directory, pin, output=None):
                         (os.name == 'posix' and stat.S_IMODE(actual.st_mode) != (0o444 | execute)) or actual.st_size != item.file_size or
                         actual.st_mode & 0o111 != execute or (execute and not os.access(path, os.X_OK))):
                     raise ValueError(f'Installed package file type, size or mode differs: {path}')
-                dest = private_member(output, relative) if output is not None else None
+                dest = private_member(output, relative, reserve=reserve) if output is not None else None
+                before_write = None
+                if dest is not None:
+                    staging_space(dest.parent, reserve, item.file_size, entries=1)
+                    before_write = lambda size: staging_space(dest.parent, reserve, size)
                 # The authenticated input stream supplies both the digest and the
                 # job's independent copy. Mismatches discard the staging tree.
                 with (contents.open(item) as expected,
                       installed_regular_file(path, actual, 'Installed package file changed') as installed,
-                      dest.open('xb') if dest is not None else nullcontext() as private):
+                      dest.open('xb', buffering=0) if dest is not None else nullcontext() as private):
                     if execute and sys.platform.startswith('linux') and 'security.capability' in os.listxattr(installed.fileno()):
                         raise ValueError(f'Installed executable has unexpected Linux file capabilities: {path}')
-                    if stream_digest(expected, private, size=item.file_size) != stream_digest(installed, size=item.file_size):
+                    if (stream_digest(expected, private, size=item.file_size, before_write=before_write)
+                            != stream_digest(installed, size=item.file_size)):
                         raise ValueError(f'Installed package bytes differ: {path}')
                 if dest is not None:
                     dest.chmod(0o444 | execute)
@@ -1231,9 +1273,11 @@ def verify_archive(archive, directory, pin, output=None):
                 if len(data) > 4096 or installed_version != expected_version:
                     raise ValueError(f'Installed package version file differs: {path}')
                 if output is not None:
-                    dest = private_member(output, relative)
+                    dest = private_member(output, relative, reserve=reserve)
+                    version_bytes = (json.dumps(expected_version, sort_keys=True) + '\n').encode('utf-8')
+                    staging_space(dest.parent, reserve, len(version_bytes), entries=1)
                     with dest.open('xb') as private:
-                        private.write((json.dumps(expected_version, sort_keys=True) + '\n').encode('utf-8'))
+                        private.write(version_bytes)
                     dest.chmod(0o444)
                 checked.add(relative.as_posix())
             return checked
@@ -1502,10 +1546,11 @@ def check_offline_resolutions(record, pins, required, *, complete=False):
         raise ValueError('Offline CIPD tag resolution differs from the pinned instance')
 
 
-def source_query(source, git):
+def source_git_command(source, git):
     git_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
 
     git_env['GIT_NO_LAZY_FETCH'] = '1'
+    git_env['GIT_ALLOW_PROTOCOL'] = ''
     git_env['GIT_GRAFT_FILE'] = os.devnull
     git_env['GIT_OPTIONAL_LOCKS'] = '0'
     # These read-only queries must not run hooks from a reused checkout, even
@@ -1515,6 +1560,11 @@ def source_query(source, git):
                    *scoped_git_trust(source, git, git_env), '-C', str(source)]
     if 'GIT_CONFIG_GLOBAL' in os.environ:
         git_env['GIT_CONFIG_GLOBAL'] = os.devnull
+    return git_command, git_env
+
+
+def source_query(source, git):
+    git_command, git_env = source_git_command(source, git)
 
     def query(*args, raw=False):
         if raw:
@@ -1559,7 +1609,31 @@ def check_registered_package_view(source, site, snapshots):
                 raise ValueError(f'CIPD package view differs from the registered site: {subdir}')
 
 
-def verify_installation(source, site, profile, chromium_commit, expected_head, pins, required, archives, git, cipd, staging):
+def run_staging_tool(argv, output, reserve):
+    if reserve is None:
+        run_tool(argv)
+        return
+    # CIPD writes its inventory or fetched archive directly. Bound that
+    # child-side write before execution, and check the remaining floor after it.
+    import resource
+    parent = output.parent
+    block = os.statvfs(parent).f_frsize
+    limit = (shutil.disk_usage(parent).free - reserve) // block * block - block
+    if limit <= 0:
+        raise ValueError(f'Private Android storage lacks its free-space reserve: {parent}')
+
+    def limit_output():
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        limit_for_child = limit if soft == resource.RLIM_INFINITY else min(limit, soft)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit_for_child, hard))
+
+    subprocess.run(argv, env=dict(os.environ, TMPDIR=str(parent)), check=True,
+                   stdout=subprocess.PIPE, preexec_fn=limit_output)
+    require_free_space(parent, reserve)
+
+
+def verify_installation(source, site, profile, chromium_commit, expected_head, pins, required,
+                        archives, git, cipd, staging, *, reserve=None):
     source_head = checked_source_head(source, git, chromium_commit, pins['depsBlob'], required)
     if source_head != expected_head:
         raise ValueError('Chromium HEAD differs from the source verification result')
@@ -1576,10 +1650,12 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
         check_offline_resolutions(archives / 'resolved-versions.txt', pins, required)
     snapshots = {subdir: directory_snapshot(package_directory(source, subdir)) for subdir in required}
     check_registered_package_view(source, site, snapshots)
+    staging_space(staging.parent, reserve, entries=1)
     with tempfile.TemporaryDirectory(prefix='aegis-cipd-', dir=staging.parent) as temp:
         temp = Path(temp)
         inventory = temp / 'installed.json'
-        run_tool([cipd, 'installed', '-root', str(site), '-json-output', str(inventory)])
+        inventory_command = [cipd, 'installed', '-root', str(site), '-json-output', str(inventory)]
+        run_staging_tool(inventory_command, inventory, reserve)
         registered = json.loads(inventory.read_text(encoding='utf-8'))['result']
         receipt = []
         for subdir, pins_for_dir in sorted(required.items()):
@@ -1593,10 +1669,12 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
                 identity = pin['instance_id']
                 archive = temp / 'reference.cipd'
                 if archives is None:
-                    run_tool([cipd, 'pkg-fetch', pin['package'], '-version', pin['version'], '-out', str(archive)])
+                    run_staging_tool([cipd, 'pkg-fetch', pin['package'], '-version', pin['version'],
+                                      '-out', str(archive)], archive, reserve)
                 else:
-                    stage_offline_archive(archives / (identity + '.cipd'), archive, identity)
-                files = verify_archive(archive, directory, pin, staging / subdir)
+                    stage_offline_archive(archives / (identity + '.cipd'), archive, identity, reserve=reserve)
+                budget = {'reserve': reserve} if reserve is not None else {}
+                files = verify_archive(archive, directory, pin, staging / subdir, **budget)
                 expected_files.update(files)
                 receipt.append({'directory': subdir, 'package': pin['package'], 'instance': identity, 'files': len(files)})
                 archive.unlink()
@@ -1618,7 +1696,9 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
         for subdir, before in snapshots.items():
             if before != directory_snapshot(package_directory(source, subdir)):
                 raise ValueError(f'Android CIPD installation changed during verification: {subdir}')
-        run_tool([cipd, 'installed', '-root', str(site), '-json-output', str(inventory)])
+        if reserve is not None:
+            inventory.unlink()
+        run_staging_tool(inventory_command, inventory, reserve)
         final = json.loads(inventory.read_text(encoding='utf-8'))['result']
         if any(registered.get(subdir) != final.get(subdir) for subdir in required):
             raise ValueError('Android CIPD registration changed during verification')

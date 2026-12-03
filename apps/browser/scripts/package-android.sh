@@ -92,13 +92,13 @@ PY
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
-from android_build_snapshot import private_retirement_preflight
-record = private_retirement_preflight(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
-print('private' if record is not None else 'legacy')
+from android_build_snapshot import private_packaging_required
+private = private_packaging_required(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+print('private' if private else 'legacy')
 PY
 )"
 fi
-if [[ -n "$packaging_site" && ( "$private_record" == private || -n "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" ) ]]; then
+if [[ -n "$packaging_site" && "$private_record" == private ]]; then
   snapshot_output="$OUT"
   resolve_snapshot() {
     python3 "$ROOT_DIR/scripts/ci/android_build_snapshot.py" --site "$packaging_site" \

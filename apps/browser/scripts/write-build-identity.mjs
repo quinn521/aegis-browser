@@ -367,11 +367,15 @@ function mappedTreeEvidence(sourceRoot, targetRoot) {
   };
 }
 
-function buildDriverEvidence() {
+function buildDriverEvidence(platform = 'desktop') {
   return [
     'config/source-identity-excludes',
     'scripts/apply-patches.sh',
-    'scripts/build-release.sh',
+    ...(platform === 'android' ? [
+      'scripts/build-android.sh',
+      'scripts/ci/android_build_snapshot.py',
+      'scripts/ci/android_cipd.py',
+    ] : ['scripts/build-release.sh']),
     'scripts/common.sh',
     'scripts/patch-lineage.mjs',
     'scripts/status.sh',
@@ -435,7 +439,7 @@ function collectAndroidSourceSnapshot(chromiumSrc, outDir, selectors, resolveIde
     v8Base, v8Head: run('git', ['rev-parse', 'HEAD'], v8Source),
     v8Patches: collectPatchEvidence(v8Source, v8Base, join(patchRoot, 'v8'), 'V8'),
     patches: collectPatchEvidence(chromiumSrc, pin.commit, patchRoot),
-    releaseArgsTemplate: fileEvidence(argsPath), buildDrivers: buildDriverEvidence(),
+    releaseArgsTemplate: fileEvidence(argsPath),
   });
   const build = collectAndroidBuildEvidence(chromiumSrc, outDir, argsPath);
   return {source, build, inputSha256: sha256Buffer(canonical({source, build}))};
@@ -477,7 +481,7 @@ function projectAndroidSource(evidence, pin, details) {
       checkout: {sha: details.v8Head, tree: verified.v8Tree, dirty: false}, patches: details.v8Patches},
     chromiumBase: pin.commit, chromiumVersion: pin.version, patches: details.patches,
     privateAndroid: {profile: 'apk', inputSealSha256: evidence.inputSealSha256},
-    releaseArgsTemplate: details.releaseArgsTemplate, buildDrivers: details.buildDrivers,
+    releaseArgsTemplate: details.releaseArgsTemplate, buildDrivers: buildDriverEvidence('android'),
   };
 }
 
@@ -1237,16 +1241,15 @@ esac
         mkdirSync(dirname(path), {recursive: true});
         writeFileSync(path, '#!/bin/sh\necho "fixture tool"\n', {mode: 0o700});
       }
-      const pin = JSON.parse(readFileSync(join(browserRoot, 'ci-pins/android.json'), 'utf8'));
-      assert(pin.commit !== readFileSync(join(browserRoot, 'CHROMIUM_COMMIT'), 'utf8').trim(),
-        'fixture must exercise divergent desktop/Android pins');
+      const desktopCommit = '0'.repeat(40);
+      const pin = {commit: '9'.repeat(40), version: '158.0.0.1', patchDirectory: 'fixture-android-patches'};
       const evidence = {profile: 'apk', productCommit: 'a'.repeat(40), productTree: 'b'.repeat(40),
         inputSealSha256: 'c'.repeat(64), verified: {platform: 'android', chromiumBase: pin.commit,
           patchDirectory: pin.patchDirectory, sourceHead: 'd'.repeat(40),
           chromiumTree: 'e'.repeat(40), v8Tree: 'f'.repeat(40)}};
       const details = {v8Base: '1'.repeat(40), v8Head: '2'.repeat(40),
         patches: {directory: pin.patchDirectory}, v8Patches: {directory: `${pin.patchDirectory}/v8`},
-        releaseArgsTemplate: {sha256: '3'.repeat(64)}, buildDrivers: []};
+        releaseArgsTemplate: {sha256: '3'.repeat(64)}};
       const collectSource = () => {
         const projected = projectAndroidSource(evidence, pin, details);
         const build = collectAndroidBuildEvidence(source, out, argsPath);
@@ -1274,6 +1277,17 @@ esac
         assert(doc.source.chromiumBase === pin.commit && doc.source.chromiumVersion === pin.version &&
           doc.source.patches.directory === pin.patchDirectory && !doc.source.overlay,
         'Android identity used desktop inputs');
+        const androidDrivers = ['scripts/build-android.sh', 'scripts/ci/android_build_snapshot.py',
+          'scripts/ci/android_cipd.py'];
+        const desktopDrivers = buildDriverEvidence();
+        const expectedDrivers = desktopDrivers.flatMap(({name}) =>
+          name === 'scripts/build-release.sh' ? androidDrivers : [name]);
+        assert(expectedDrivers.length === desktopDrivers.length + androidDrivers.length - 1 &&
+          canonical(doc.source.buildDrivers.map(({name}) => name)) === canonical(expectedDrivers),
+        'Android snapshot recorded the wrong build drivers');
+        for (const {name, sha256} of doc.source.buildDrivers) {
+          assert(sha256 === sha256File(join(browserRoot, name)), `build driver digest mismatch: ${name}`);
+        }
         assert(doc.source.privateAndroid.inputSealSha256 === evidence.inputSealSha256,
           'input seal was lost during projection');
         assert(doc.build.expectedGnArgsMatch === true && doc.artifacts.length === 2,
@@ -1296,7 +1310,7 @@ esac
         }
         assert((statSync(source).mode & 0o777) === 0o700, 'private source permissions changed');
         for (const change of [{profile: 'aab'}, {productCommit: 'invalid'},
-          {verified: {...evidence.verified, chromiumBase: '0'.repeat(40)}}]) {
+          {verified: {...evidence.verified, chromiumBase: desktopCommit}}]) {
           let rejected = false;
           try { projectAndroidSource({...evidence, ...change}, pin, details); }
           catch (error) { rejected = error instanceof IdentityError; }

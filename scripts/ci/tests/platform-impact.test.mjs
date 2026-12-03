@@ -337,7 +337,8 @@ test('paths select platforms and commit types select stage depth', () => {
     const realWindowsPatch = 'apps/browser/patches/0500-align-product-display-name-and-policy-identity.patch';
     const runScript = 'apps/browser/scripts/run.sh';
     const runTests = 'apps/browser/scripts/run_test.sh';
-    const trackedInputs = [realWindowsPatch, runScript, runTests,
+    const statusScript = 'apps/browser/scripts/status.sh';
+    const trackedInputs = [realWindowsPatch, runScript, runTests, statusScript,
       'apps/browser/CHROMIUM_VERSION', 'apps/browser/scripts/ci/candidate.py',
       'apps/browser/overlay/chrome/browser/ui/webui/help/aegis_github_update.h',
       'apps/ios/scripts/run-simulator-tests.sh', 'scripts/release/cli.rb', 'scripts/release/verify-ios-dsyms.py'];
@@ -534,6 +535,8 @@ test('paths select platforms and commit types select stage depth', () => {
       assert.deepEqual(route(pr(() => save(file, '# update'), 'fix: update covered script')),
         {...iosRoute, ios: false, linux: true, macos: true}, file);
     }
+    assert.deepEqual(route(pr(() => save(statusScript, '# update'), 'fix: select retained Android output')),
+      {...androidRoute, linux: true, macos: true}, statusScript);
     const workspaceLock = pr(() => save('pnpm-lock.yaml', 'changed lockfile'), 'fix: refresh lock');
     assert.deepEqual(route(workspaceLock), {...iosRoute, android: true, macos: true, linux: true, deep: false});
     const sharedBot = pr(() => save('scripts/ci/ios-delivery-bot.mjs', 'updated'), 'fix: update bot transport');

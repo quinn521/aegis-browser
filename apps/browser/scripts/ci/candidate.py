@@ -82,14 +82,20 @@ def product_status(root):
     return git(root, 'status', '--porcelain', '--', '.', ':(exclude)ci-evidence')
 
 
-def series(directory):
-    names = [s.strip() for s in (directory / 'series').read_text().splitlines()
+def series_names(contents):
+    names = [s.strip() for s in contents.splitlines()
              if s.strip() and not s.lstrip().startswith('#')]
     if not names or len(names) != len(set(names)):
         raise ValueError('补丁列表为空或重复')
     for name in names:
         if Path(name).name != name or '..' in name or '\\' in name:
             raise ValueError('不安全的补丁路径：' + name)
+    return names
+
+
+def series(directory):
+    names = series_names((directory / 'series').read_text())
+    for name in names:
         if not (directory / name).is_file():
             raise ValueError('补丁不存在：' + name)
     return names
@@ -137,6 +143,14 @@ def verify_tree(src, base, patches):
     offline_env = dict(os.environ, GIT_NO_LAZY_FETCH='1')
     if git(src, 'status', '--porcelain', '--ignore-submodules=all', env=offline_env):
         raise ValueError('源码有未保存的改动或冲突，保留现场后停止：' + str(src))
+    expected = replay_tree(src, base, [patches / name for name in series(patches)], offline_env)
+    actual = git(src, 'rev-parse', 'HEAD^{tree}', env=offline_env)
+    if expected != actual:
+        raise ValueError('构建机源码与本次候选补丁不一致，禁止编译旧源码')
+    return actual
+
+
+def replay_tree(src, base, patch_files, offline_env):
     original_objects = git(src, 'rev-parse', '--path-format=absolute', '--git-path', 'objects', env=offline_env)
     with tempfile.TemporaryDirectory(prefix='aegis-ci-verify-') as directory:
         temporary = Path(directory)
@@ -149,38 +163,103 @@ def verify_tree(src, base, patches):
         env = dict(offline_env, GIT_INDEX_FILE=str(temporary / 'index'),
                    GIT_OBJECT_DIRECTORY=str(objects))
         git(src, 'read-tree', base, env=env)
-        for name in series(patches):
-            git(src, 'apply', '--cached', '--whitespace=nowarn', str(patches / name), env=env)
-        expected = git(src, 'write-tree', env=env)
-        actual = git(src, 'rev-parse', 'HEAD^{tree}', env=offline_env)
-        if expected != actual:
-            raise ValueError('构建机源码与本次候选补丁不一致，禁止编译旧源码')
-        return actual
+        for patch_file in patch_files:
+            git(src, 'apply', '--cached', '--whitespace=nowarn', str(patch_file), env=env)
+        return git(src, 'write-tree', env=env)
 
 
-def verify_sync_v8(source, patches, chromium_pin):
+def verify_sync_v8(source, patches, incoming_pin):
+    """Authenticate both outgoing trees from committed product inputs before sync."""
+    directory = patches.relative_to(ROOT).as_posix()
+    if patches not in (BROWSER / 'patches', BROWSER / 'patches-android') or not re.fullmatch('[0-9a-f]{40}', incoming_pin):
+        raise ValueError('Invalid Chromium sync inputs')
     v8 = source / 'v8'
     guard = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
     guard['require_patch_v8'](source.parent, v8)
-    guard['require_sync_repository'](source.parent, v8)
-    query = guard['source_query'](v8, 'git')
-    if (not git(source, 'ls-tree', 'HEAD', '--', 'v8').startswith('160000 commit ')
-            or any(not entry.startswith('H ') for entry in query('-c', 'core.quotePath=true', 'ls-files', '-v').splitlines())
-            or query('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none')):
-        raise ValueError('Refusing to sync local V8 changes')
-    base = query('rev-parse', '--verify', 'HEAD~' + str(len(series(patches / 'v8'))))
-    chromium = guard['source_query'](source, 'git')
-    # On a version roll the shallow checkout retains its original release
-    # tag. A product-only update may change the number of Chromium patches.
-    tag = chromium('describe', '--tags', '--first-parent', '--abbrev=0', '--always',
-                   '--match', '[0-9]*.[0-9]*.[0-9]*.[0-9]*', 'HEAD')
-    if re.fullmatch(r'[0-9]+(?:\.[0-9]+){3}', tag):
-        chromium_pin = chromium('rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}')
-    chromium('merge-base', '--is-ancestor', chromium_pin, 'HEAD')
-    original = chromium('rev-parse', '--verify', chromium_pin + ':v8')
-    if original != base:
-        raise ValueError('V8 replay does not start at the Chromium gitlink')
-    verify_tree(v8, base, patches / 'v8')
+    queries = {}
+    for repo, label, submodules in ((source, 'Chromium', 'all'), (v8, 'V8', 'none')):
+        guard['require_sync_repository'](source.parent, repo)
+        query = guard['source_query'](repo, git_executable())
+        queries[repo] = query
+        entries = query('-c', 'core.quotePath=true', 'ls-files', '-v').splitlines()
+        if repo == source and sys.platform.startswith('linux') and 'S DEPS' in entries:
+            # The Linux fetch entry point historically hid just this gperf
+            # substitution. Check the bytes before permitting that index flag.
+            committed = query('show', 'HEAD:DEPS', raw=True)
+            legacy = committed.replace(b'infra/3pp/tools/gperf/${{platform}}', b'infra/3pp/tools/gperf/linux-amd64', 1)
+            deps = repo / 'DEPS'
+            executable = query('ls-tree', 'HEAD', '--', 'DEPS').startswith('100755 blob ')
+            if (not deps.is_symlink() and deps.is_file() and bool(deps.stat().st_mode & 0o100) == executable
+                    and deps.read_bytes() in (committed, legacy)):
+                entries.remove('S DEPS')
+        if (any(not entry.startswith('H ') for entry in entries)
+                or query('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=' + submodules)
+                or query('diff-index', '--cached', '--name-only', '--ignore-submodules=none', 'HEAD', '--')
+                or any(Path(query('rev-parse', '--path-format=absolute', '--git-path', name)).exists()
+                       for name in ('rebase-apply', 'rebase-merge', 'MERGE_HEAD', 'CHERRY_PICK_HEAD'))):
+            raise ValueError(f'Refusing to sync local {label} changes')
+
+    chromium, v8_query = queries[source], queries[v8]
+    if not chromium('ls-tree', 'HEAD', '--', 'v8').startswith('160000 commit '):
+        raise ValueError('Refusing to sync Chromium without its V8 gitlink')
+    product = guard['source_query'](ROOT, git_executable())
+    browser_path = BROWSER.relative_to(ROOT).as_posix()
+    global_pin = browser_path + '/CHROMIUM_COMMIT'
+    android_pin = browser_path + '/ci-pins/android.json'
+    paths = (directory, global_pin, android_pin) if patches.name == 'patches-android' else (directory, global_pin)
+    revisions = product('log', '--first-parent', '--format=%H', 'HEAD', '--', *paths).splitlines()
+    offline_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    offline_env.update(GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='', GIT_NO_REPLACE_OBJECTS='1',
+                       GIT_GRAFT_FILE=os.devnull, GIT_OPTIONAL_LOCKS='0', GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_COUNT='2',
+                       GIT_CONFIG_KEY_0='advice.graftFileDeprecated', GIT_CONFIG_VALUE_0='false',
+                       GIT_CONFIG_KEY_1='core.fsmonitor', GIT_CONFIG_VALUE_1='false')
+    seen = set()
+
+    # A local Chromium tag, detached HEAD, or receipt cannot authorize a
+    # checkout. Pin and both series must come from the same product revision.
+    for revision in revisions:
+        if patches.name == 'patches-android' and product('ls-tree', revision, '--', android_pin):
+            pin = json.loads(product('cat-file', 'blob', f'{revision}:{android_pin}'))
+            if pin.get('patchDirectory') != patches.name:
+                continue
+            base = pin['commit']
+        elif product('ls-tree', revision, '--', global_pin):
+            base = product('cat-file', 'blob', f'{revision}:{global_pin}')
+        else:
+            continue
+        tree = product('ls-tree', revision, '--', directory).partition('\t')[0].split()
+        if not re.fullmatch('[0-9a-f]{40}', base) or tree[:2] != ['040000', 'tree'] or (base, tree[2]) in seen:
+            continue
+        seen.add((base, tree[2]))
+        if not chromium('rev-parse', '--disambiguate=' + base):
+            continue
+        try:
+            v8_link = chromium('ls-tree', base, '--', 'v8').partition('\t')[0].split()
+            if v8_link[:2] != ['160000', 'commit']:
+                continue
+            with tempfile.TemporaryDirectory(prefix='aegis-sync-patches-') as temporary:
+                # Verify V8 first to avoid replaying the larger Chromium series for a mismatch.
+                for repo, query, start, folder in ((v8, v8_query, v8_link[2], 'v8/'), (source, chromium, base, '')):
+                    names = series_names(product('cat-file', 'blob', f'{tree[2]}:{folder}series'))
+                    lineage = query('rev-list', '--first-parent', '--parents', '-n', str(len(names)), 'HEAD').splitlines()
+                    if (len(lineage) != len(names) or any(len(commit.split()) != 2 for commit in lineage)
+                            or lineage[-1].split()[1] != start):
+                        break
+                    scratch = Path(temporary) / repo.name
+                    scratch.mkdir()
+                    for name in names:
+                        (scratch / name).write_bytes(product('cat-file', 'blob', f'{tree[2]}:{folder}{name}', raw=True))
+                    expected = replay_tree(repo, start, [scratch / name for name in names], offline_env)
+                    if query('rev-parse', 'HEAD^{tree}') != expected:
+                        break
+                else:
+                    return
+        except subprocess.CalledProcessError:
+            # A shallow or incomplete checkout may lack a historical base.
+            # Only a complete, matching replay authorizes switching HEAD.
+            continue
+    raise ValueError('Refusing to sync Chromium/V8 without an authenticated outgoing patch series')
 
 
 def read_candidate_pin(name, browser=BROWSER, *, require_override=False):
@@ -342,7 +421,7 @@ def candidate_checkout(lock, android, *, source=None):
             coordination = site['site_coordination'](lock.parent)
             if coordination == lock.parent and lock.parent.stat().st_uid != os.geteuid():
                 raise ValueError('Have the CI administrator provision the shared site coordination directory')
-        lock = site['candidate_lock_path'](lock.parent)
+        lock = site['candidate_lock_path'](lock.parent, android=android)
         lock.mkdir()
         try:
             yield site_fd
@@ -396,24 +475,26 @@ def build(name, evidence, *, mac_upstream=False):
                 for control in (out / 'args.gn', out / '.aegis-ci/build-number.json'):
                     if control.is_symlink() or (control.exists() and not control.is_file()):
                         raise ValueError(f'Android candidate output requires a regular file: {control}')
-            output_volume = next(path for path in (out, *out.parents) if path.exists())
-            if shutil.disk_usage(output_volume).free < minimum * 1024**3:
-                raise ValueError('可用空间不足；不会自动清理源码、缓存或旧产物')
+            if name != 'android':
+                output_volume = next(path for path in (out, *out.parents) if path.exists())
+                if shutil.disk_usage(output_volume).free < minimum * 1024**3:
+                    raise ValueError('可用空间不足；不会自动清理源码、缓存或旧产物')
             output_lock = out / '.aegis/build.lock'
             if output_lock.exists() or output_lock.is_symlink():
                 raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
             if shutil.disk_usage(evidence).free < minimum * 1024**3:
                 raise ValueError(f'验收证据盘可用空间不足：{evidence}')
             v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')
-            # Check both repositories before the first write. A fully patched
-            # source needs no build-sized reserve on its read-only verification path.
-            for repo, revision in ((src, pin['commit']), (src / 'v8', v8_base)):
-                if git(repo, 'rev-parse', 'HEAD') == revision and shutil.disk_usage(repo).free < minimum * 1024**3:
-                    raise ValueError(f'补丁源码盘可用空间不足：{repo}')
             if name == 'android':
                 from android_build_snapshot import create_snapshot, preflight_private_build, admit_registered_sync
-                snapshot_parent = Path(os.environ['AEGIS_ANDROID_PRIVATE_BUILD_ROOT'])
+                from android_build_snapshot import private_job_directory, require_external_snapshot, require_free_space
                 driver = preflight_private_build()
+                configured_root = os.environ.get('AEGIS_ANDROID_PRIVATE_BUILD_ROOT')
+                if not configured_root:
+                    raise ValueError('Set AEGIS_ANDROID_PRIVATE_BUILD_ROOT for private Android candidates')
+                snapshot_parent = private_job_directory(Path(configured_root))
+                require_external_snapshot(snapshot_parent, site, src)
+                require_free_space(snapshot_parent, minimum * 1024**3)
                 admission = admit_registered_sync(site, site_fd, driver)
                 runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))['android_counter_path'](site)
                 snapshot_job = create_snapshot(site, snapshot_parent, minimum_free_gib=minimum,
@@ -421,6 +502,11 @@ def build(name, evidence, *, mac_upstream=False):
                 src = snapshot_job / 'src'
                 out = src / 'out' / out_name
                 verify_repository_indexes(src, android=True)
+            else:
+                # Only repositories that will be patched need the reserve on desktop.
+                for repo, revision in ((src, pin['commit']), (src / 'v8', v8_base)):
+                    if git(repo, 'rev-parse', 'HEAD') == revision and shutil.disk_usage(repo).free < minimum * 1024**3:
+                        raise ValueError(f'补丁源码盘可用空间不足：{repo}')
             apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log', site_fd=site_fd)
             source_tree = verify_tree(src, pin['commit'], patches)
             apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log', site_fd=site_fd)

@@ -1,6 +1,5 @@
 """Copy Android build inputs into storage owned exclusively by the build account."""
 from pathlib import Path
-import ast
 import errno
 import os
 import json
@@ -15,21 +14,21 @@ import runpy
 import sys
 
 if __package__:
-    from .android_cipd import private_job_directory, require_external_snapshot, source_query
+    from .android_cipd import private_job_directory, require_external_snapshot, source_git_command, source_query
     from .android_cipd import check_site_lock, site_lock_mode, trusted_build_directory
-    from .android_cipd import read_package_pins, required_packages, verify_installation
-    from .android_cipd import site_coordination, site_coordination_id
+    from .android_cipd import read_package_pins, require_free_space, required_packages, verify_installation
+    from .android_cipd import private_member, site_coordination, site_coordination_id, staging_space
 else:
-    from android_cipd import private_job_directory, require_external_snapshot, source_query
+    from android_cipd import private_job_directory, require_external_snapshot, source_git_command, source_query
     from android_cipd import check_site_lock, site_lock_mode, trusted_build_directory
-    from android_cipd import read_package_pins, required_packages, verify_installation
-    from android_cipd import site_coordination, site_coordination_id
+    from android_cipd import read_package_pins, require_free_space, required_packages, verify_installation
+    from android_cipd import private_member, site_coordination, site_coordination_id, staging_space
 
 
 def git_environment():
     environment = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
     environment.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
-                       GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0')
+                       GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='', GIT_TERMINAL_PROMPT='0')
     return environment
 
 
@@ -50,11 +49,6 @@ def trusted_program(path):
     return str(target)
 
 
-def require_free_space(path, reserve, *, incoming=0):
-    if shutil.disk_usage(path).free < reserve + incoming:
-        raise ValueError(f'Private Android storage lacks its free-space reserve: {path}')
-
-
 def copy_regular(source, destination, *, reserve=0):
     """Read through a descriptor, without following an installed file link."""
     descriptor = os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -70,51 +64,66 @@ def copy_regular(source, destination, *, reserve=0):
             os.fchmod(output.fileno(), 0o700 if metadata.st_mode & 0o111 else 0o600)
 
 
-def import_git(source, destination, *, reserve=0):
+def import_git(source, destination, *, reserve=0, lineage=None):
     # Query object identity with the read-only Git driver. Never import donor
     # configuration, hooks, index flags, replace refs or executable filters.
     query = source_query(source, 'git')
-    if any(not row.startswith('H ') for row in query('-c', 'core.quotePath=true', 'ls-files', '-v').splitlines()):
+    index_rows = query('-c', 'core.quotePath=true', 'ls-files', '-v').splitlines()
+    if any(not row.startswith('H ') for row in index_rows):
         raise ValueError(f'Android source index hides tracked files: {source}')
     head = query('rev-parse', '--verify', 'HEAD^{commit}')
-    shallow = Path(query('rev-parse', '--path-format=absolute', '--git-path', 'shallow'))
-    storage = Path(query('rev-parse', '--path-format=absolute', '--git-path', 'objects'))
+    commits = [head]
+    if lineage is not None and head != lineage[0]:
+        base, patches = lineage
+        limit = sum(1 for line in (patches / 'series').read_text().splitlines()
+                    if line.strip() and not line.lstrip().startswith('#'))
+        walk = query('rev-list', '--first-parent', f'--max-count={limit + 1}', head).splitlines()
+        if base not in walk:
+            raise ValueError(f'Android source lacks its pinned patch lineage: {source}')
+        commits = walk[:walk.index(base) + 1]
+        edges = query('rev-list', '--parents', '--no-walk=unsorted', *commits[:-1]).splitlines()
+        if edges != [f'{child} {parent}' for child, parent in zip(commits, commits[1:])]:
+            raise ValueError(f'Android patch lineage must be linear: {source}')
+    # Walk the selected commit trees without walking beyond their parents.
+    # Passing the resulting object IDs explicitly avoids importing unrelated
+    # history and alternate descendants, including unrelated delta bases.
+    object_ids = query('rev-list', '--objects', '--no-object-names', '--no-walk=unsorted',
+                       *commits, raw=True)
     snapshot_git(destination, 'init', '-q', '--template=',
                  '--object-format=' + ('sha1' if len(head) == 40 else 'sha256'))
-    objects = destination / '.git/objects'
-    pending = [storage]
-    for row in query('-c', 'core.quotePath=true', 'count-objects', '-v').splitlines():
-        if row.startswith('alternate: '):
-            value = row.removeprefix('alternate: ')
-            pending.append(Path(os.fsdecode(ast.literal_eval('b' + value))
-                                if value.startswith('"') else value))
-    copied = set()
-    while pending:
-        store = pending.pop().resolve(strict=True)
-        if store in copied:
-            continue
-        copied.add(store)
-        for folder in store.iterdir():
-            if folder.name == 'pack' or (len(folder.name) == 2 and all(c in '0123456789abcdef' for c in folder.name)):
-                target = objects / folder.name
-                target.mkdir(exist_ok=True, mode=0o700)
-                for member in folder.iterdir():
-                    # Object databases are data. No file in the new database
-                    # may retain an alternate or link to the maintenance tree.
-                    if folder.name == 'pack' and member.suffix not in ('.pack', '.idx', '.rev'):
-                        continue
-                    output = target / member.name
-                    if not output.exists():
-                        copy_regular(member.resolve(strict=True), output, reserve=reserve)
-    if shallow.is_file():
-        copy_regular(shallow, destination / '.git/shallow', reserve=reserve)
+    (destination / '.git/shallow').write_text(commits[-1] + '\n', encoding='ascii')
+    packs = destination / '.git/objects/pack'
+    pack = packs / 'incoming.pack'
+    command, env = source_git_command(source, 'git')
+    with (pack.open('xb') as stream,
+          subprocess.Popen([*command, 'pack-objects', '--stdout', '--no-reuse-delta'],
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as process):
+        try:
+            process.stdin.write(object_ids)
+            process.stdin.close()
+            while block := process.stdout.read(1024 * 1024):
+                require_free_space(packs, reserve, incoming=len(block))
+                stream.write(block)
+            if process.wait() != 0:
+                raise ValueError(f'Unable to export the admitted Git objects: {source}')
+        finally:
+            if process.poll() is None:
+                process.kill()
+    # A v2 index needs at most forty bytes per selected object plus fanout
+    # and headers (including SHA-256 and large offsets).
+    require_free_space(packs, reserve, incoming=4096 + 48 * object_ids.count(b'\n'))
+    digest = snapshot_git(destination, '-c', 'pack.writeReverseIndex=false',
+                          'index-pack', str(pack)).decode().strip()
+    for suffix in ('.pack', '.idx'):
+        pack.with_suffix(suffix).rename(packs / f'pack-{digest}{suffix}')
     (destination / '.git/HEAD').write_text(head + '\n', encoding='ascii')
+    require_free_space(destination, reserve, incoming=4096 + sum(len(row) + 128 for row in index_rows))
     snapshot_git(destination, 'read-tree', head)
     snapshot_git(destination, 'fsck', '--strict', '--no-reflogs', '--no-dangling', head)
     return head
 
 
-def copy_source(source, destination, *, reserve=0):
+def copy_source(source, destination, *, reserve=0, lineages=None):
     destination.mkdir(mode=0o700)
     repositories = []
     pending = [(source, destination)]
@@ -141,7 +150,20 @@ def copy_source(source, destination, *, reserve=0):
             else:
                 raise ValueError(f'Unsupported snapshot input: {member}')
     for donor, private in repositories:
-        import_git(donor, private, reserve=reserve)
+        import_git(donor, private, reserve=reserve, lineage=(lineages or {}).get(donor))
+
+
+def private_git_lineages(source, admission):
+    base = admission['chromiumBase']
+    v8_base = source_query(source, 'git')('rev-parse', '--verify', base + ':v8')
+    if admission['donorHead'] == base and admission['donorV8Head'] == v8_base:
+        return {}
+    browser = Path(__file__).resolve().parents[2]
+    pin = json.loads((browser / 'ci-pins/android.json').read_bytes())
+    patches = (browser / pin['patchDirectory']).resolve(strict=True)
+    if not patches.is_relative_to(browser):
+        raise ValueError('Android patches must be inside the browser directory')
+    return {source: (base, patches), source / 'v8': (v8_base, patches / 'v8')}
 
 
 def create_snapshot(site, parent, *, minimum_free_gib=80, admission=None, descriptor=8):
@@ -164,15 +186,17 @@ def create_snapshot(site, parent, *, minimum_free_gib=80, admission=None, descri
         raise ValueError('Private builds require distinct maintenance and unprivileged build accounts')
     source_identity = source.stat()
     donor_head = source_query(source, 'git')('rev-parse', '--verify', 'HEAD^{commit}')
+    lineages = private_git_lineages(source, admission)
     job = Path(tempfile.mkdtemp(prefix='android-build-', dir=parent))
     # Keep failed copies for diagnosis. A job becomes usable only after the
     # caller verifies its complete source and tool receipts.
-    copy_source(source, job / 'src', reserve=reserve)
+    copy_source(source, job / 'src', reserve=reserve, lineages=lineages)
     copy_regular(site / '.gclient', job / '.gclient', reserve=reserve)
     if not os.path.samestat(source_identity, source.stat()):
         raise ValueError('Registered source changed during private copying')
     state = {'site': str(site), 'sourceDevice': source_identity.st_dev,
-             'sourceInode': source_identity.st_ino, 'donorHead': donor_head}
+             'sourceInode': source_identity.st_ino, 'donorHead': donor_head,
+             'minimumFreeGiB': minimum_free_gib}
     validate_sync_admission(site, admission, current_product_commit(driver))
     check_site_lock(site, descriptor)
     if donor_head != admission['donorHead']:
@@ -222,22 +246,39 @@ def private_provenance_path(site, output):
     return site_coordination(Path(site)) / ('.aegis-private-build-' + name + '.json')
 
 
-def write_private_provenance(site, output, record, *, replace=True):
-    path = private_provenance_path(site, output)
-    fd, temporary = tempfile.mkstemp(prefix='.private-provenance-', dir=path.parent)
+def write_private_record(path, record, *, replace=False):
+    # Publication and retirement writers hold the exclusive site lease.
+    # A rename installs a single-link file even if the writer dies immediately.
+    fd, temporary = tempfile.mkstemp(prefix='.private-record-', dir=path.parent)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             json.dump(record, stream)
             stream.flush()
             os.fsync(stream.fileno())
-        if replace:
-            os.replace(temporary, path)
-        else:
-            os.link(temporary, path)
+        if not replace and os.path.lexists(path):
+            raise FileExistsError(path)
+        os.replace(temporary, path)
         flush_directory(path.parent)
     finally:
         if os.path.lexists(temporary):
             os.unlink(temporary)
+
+
+def write_private_provenance(site, output, record, *, replace=True):
+    write_private_record(private_provenance_path(site, output), record, replace=replace)
+
+
+def read_private_record(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, 'r', encoding='utf-8') as stream:
+        entry = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.geteuid()
+                or entry.st_mode & 0o077 or entry.st_nlink != 1):
+            raise ValueError('Private provenance and registry must belong exclusively to the builder')
+        record = json.load(stream)
+    if not isinstance(record, dict):
+        raise ValueError(f'Invalid private Android record: {path}')
+    return record
 
 
 def private_retirement_preflight(site, output, parent):
@@ -245,18 +286,14 @@ def private_retirement_preflight(site, output, parent):
     path = private_provenance_path(site, output)
     if not os.path.lexists(path):
         return None
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, 'r', encoding='utf-8') as stream:
-        entry = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.geteuid()
-                or entry.st_mode & 0o077 or entry.st_nlink != 1):
-            raise ValueError('Private provenance must belong exclusively to the builder')
-        record = json.load(stream)
-    if (not isinstance(record, dict) or type(record.get('schemaVersion')) is not int or record['schemaVersion'] != 1
+    record = read_private_record(path)
+    if (type(record.get('schemaVersion')) is not int or record['schemaVersion'] != 1
             or record.get('outputName') != Path(output).name
             or not isinstance(record.get('privateRoot'), str)
             or not isinstance(record.get('jobName'), str)
-            or not re.fullmatch('android-build-[A-Za-z0-9_-]+', record['jobName'])):
+            or not re.fullmatch('android-build-[A-Za-z0-9_-]+', record['jobName'])
+            or type(record.get('retired')) is not bool
+            or ('publication' in record and not isinstance(record['publication'], dict))):
         raise ValueError('Invalid retained private build provenance')
     if not parent:
         raise ValueError('Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT for this private Android delivery, then retry retirement')
@@ -264,6 +301,16 @@ def private_retirement_preflight(site, output, parent):
     if str(root) != record['privateRoot']:
         raise ValueError('Restore the original AEGIS_ANDROID_PRIVATE_BUILD_ROOT before retirement')
     return record
+
+
+def private_packaging_required(site, output, parent):
+    if private_retirement_preflight(site, output, parent) is not None:
+        return True
+    # Older interrupted writes may have only an inaccessible private registry
+    # entry. A protected producer site must never take the public APK path.
+    if not parent and site_coordination(Path(site)) != Path(site).resolve(strict=True):
+        raise ValueError('Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT for protected Android packaging')
+    return bool(parent)
 
 
 def finish_private_retirement(site, output):
@@ -274,11 +321,13 @@ def finish_private_retirement(site, output):
 
 
 def record_snapshot(site, output, job, verified):
-    """Seal private location and verified identities for later packaging."""
+    """Publish sealed location and identities while holding the exclusive site lease."""
     site_coordination(Path(site), required=True)  # Registry keys must not change after publication.
     job = private_job_directory(Path(job))
     output = Path(output)
     relative = output.relative_to(Path(site) / 'src/out')
+    if len(relative.parts) != 1 or not re.fullmatch('android-build-[A-Za-z0-9_-]+', job.name):
+        raise ValueError('Private publication requires a generated job and a direct output name')
     private_out = job / 'src/out' / relative
     if private_out.resolve() != private_out:
         raise ValueError('Snapshot output must be a physical private directory')
@@ -287,29 +336,30 @@ def record_snapshot(site, output, job, verified):
              'siteId': (site_coordination_id(Path(site)) if site_coordination(Path(site)) != Path(site) else None),
              'outputName': relative.as_posix()}
     path = registry_path(site, output, job.parent)
-    require_unused_output(site, output, job.parent)
-    descriptor, temporary = tempfile.mkstemp(prefix='.private-registry-', dir=path.parent)
-    try:
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
-            json.dump(value, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        # No replacement, even if another writer raced the preflight check.
+    proof = {'schemaVersion': 1, 'outputName': relative.as_posix(), 'privateRoot': str(job.parent),
+             'jobName': job.name, 'retired': False, 'publication': value}
+    existing = private_retirement_preflight(site, output, job.parent)
+    if existing is None:
         require_unused_output(site, output, job.parent)
-        os.link(temporary, path)
-    finally:
-        os.unlink(temporary)
-    flush_directory(path.parent)
-    # The public lifecycle marker is not a trustworthy private/legacy selector.
-    # Keep this builder-owned proof until the reservation is released.
-    write_private_provenance(site, output, {'schemaVersion': 1, 'outputName': relative.as_posix(),
-                                          'privateRoot': str(job.parent), 'jobName': job.name,
-                                          'retired': False}, replace=False)
+        # Commit the complete publication before writing the registry. Readers
+        # can recover from this record alone under a shared lease.
+        write_private_provenance(site, output, proof, replace=False)
+    elif existing != proof or os.path.lexists(path.with_suffix('.retiring.json')):
+        raise ValueError('Android output already has a retained record; choose a fresh OUT_DIR')
+    else:
+        flush_directory(private_provenance_path(site, output).parent)
+    if os.path.lexists(path):
+        if read_private_record(path) != value:
+            raise ValueError('Private registry differs from the retained job provenance')
+        flush_directory(path.parent)
+    else:
+        write_private_record(path, value)
     return value
 
 
 def require_unused_output(site, output, parent):
-    for path in (private_provenance_path(site, output), registry_path(site, output, parent)):
+    registry = registry_path(site, output, parent)
+    for path in (private_provenance_path(site, output), registry, registry.with_suffix('.retiring.json')):
         if os.path.lexists(path):
             raise ValueError('Android output already has a retained record; choose a fresh OUT_DIR '
                              'directly below src/out, for example AegisAndroid-2')
@@ -322,42 +372,48 @@ def resolve_private_identity(site, output, parent, *, descriptor=8):
     if len(relative.parts) != 1 or output.resolve() != output:
         raise ValueError('Private identity output must be a physical direct child of src/out')
     site_coordination(site, required=True, protected=True)
-    if private_retirement_preflight(site, output, parent) is None:
-        raise ValueError('Private Android identity requires live retained provenance')
     record = retained_snapshot(site, output, parent)
     job = Path(record['job'])
     origin = read_private_context(job)
     inputs = record['verified']
     validate_input_seal(job, origin, inputs, profile='apk')
-    current = verify_snapshot_source(job, descriptor=descriptor)
+    if not site.samefile(origin['site']):
+        raise ValueError('Private identity belongs to another registered site')
+    revalidate_private_inputs(job, inputs, descriptor=descriptor, retained=True)
+    current = verify_snapshot_source(job, descriptor=descriptor, retained=True)
     for field in ('platform', 'chromiumBase', 'patchDirectory', 'sourceHead', 'chromiumTree', 'v8Tree'):
         if current.get(field) != inputs.get(field):
             raise ValueError(f'Private identity differs from the sealed source: {field}')
-    revalidate_private_inputs(job, inputs, descriptor=descriptor)
-    if site_lock_mode(site, descriptor) == 'shared' and held_mode == 'exclusive':
-        raise ValueError('Private identity lost its exclusive inherited site lease')
+    if site_lock_mode(site, descriptor) != held_mode:
+        raise ValueError('Private identity lost its inherited site lease mode')
     return {'source': str(job / 'src'), 'output': record['privateOutput'],
             'verified': current, 'productCommit': inputs['productCommit'],
             'productTree': snapshot_git(Path(__file__).resolve().parents[2], 'rev-parse', 'HEAD^{tree}').decode().strip(),
             'profile': inputs['profile'], 'inputSealSha256': origin['buildInputsSha256']}
 
 
-def retained_snapshot(site, output, parent):
+def retained_snapshot(site, output, parent, *, retiring_legacy=False):
     """Resolve a build-owned record without trusting public sidecar files."""
     provenance = private_retirement_preflight(site, output, parent)
+    if provenance is None and not retiring_legacy:
+        raise ValueError('Private Android output requires live retained provenance')
     path = registry_path(site, output, parent)
-    with path.open('r', encoding='utf-8') as stream:
-        metadata = os.fstat(stream.fileno())
-        if path.is_symlink() or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
-            raise ValueError('Snapshot record must belong exclusively to the build account')
-        record = json.load(stream)
+    if os.path.lexists(path.with_suffix('.retiring.json')) or (provenance and provenance['retired']):
+        raise ValueError('Private Android output is being retired')
+    publication = provenance.get('publication') if provenance is not None else None
+    if publication is not None and not os.path.lexists(path):
+        record = publication
+    else:
+        record = read_private_record(path)
+        if publication is not None and record != publication:
+            raise ValueError('Private registry differs from the retained job provenance')
     if record.get('siteId') is not None:
         if record['siteId'] != site_coordination_id(Path(site)) or record['outputName'] != Path(output).name:
             raise ValueError('Snapshot record belongs to another site or output')
     elif record['site'] != str(site) or record['output'] != str(output):
         raise ValueError('Snapshot record belongs to another output')
     name = record.get('jobName', Path(record['job']).name)
-    if provenance is not None and (provenance.get('retired') is True or name != provenance['jobName']):
+    if provenance is not None and name != provenance['jobName']:
         raise ValueError('Private registry differs from the retained job provenance')
     if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]*', name):
         raise ValueError('Snapshot job escaped private build storage')
@@ -381,9 +437,10 @@ def retire_snapshot(site, output, parent, run_id, product_commit, descriptor):
     proof = {'runId': str(run_id), 'productCommit': product_commit}
     provenance = private_retirement_preflight(site, output, parent)
     if not os.path.lexists(path) and not os.path.lexists(retiring_record):
-        if provenance is not None and provenance.get('retired') is not True:
+        if provenance is None or provenance['retired']:
+            return
+        if 'publication' not in provenance:
             raise ValueError('Private delivery lacks its retained registry; restore private storage before retrying')
-        return
     if retiring_record.exists():
         metadata = retiring_record.lstat()
         if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
@@ -393,7 +450,7 @@ def retire_snapshot(site, output, parent, run_id, product_commit, descriptor):
         if record.get('retirement') != proof:
             raise ValueError('Private retirement belongs to another producer')
     else:
-        record = retained_snapshot(site, output, parent)
+        record = retained_snapshot(site, output, parent, retiring_legacy=True)
         marker = Path(record['privateOutput']) / '.aegis-build-owner'
         if marker.is_symlink() or not marker.is_file() or marker.read_text() != f'{run_id}\n{product_commit}\n':
             raise ValueError('Private retirement lacks the matching producer marker')
@@ -455,13 +512,21 @@ def read_private_context(job):
     return context
 
 
-def check_snapshot_lease(job, source, descriptor, *, require_inputs=False, profile=None):
+def require_exclusive_build_lease(site, descriptor):
+    if site_lock_mode(site, descriptor) != 'exclusive':
+        raise ValueError('Private Android compilation requires an exclusive inherited site lease')
+
+
+def check_snapshot_lease(job, source, descriptor, *, require_inputs=False, profile=None, exclusive=False):
     job = private_job_directory(Path(job))
     if job / 'src' != Path(source):
         raise ValueError('Private build source differs from the admitted snapshot')
     origin = read_private_context(job)
     site = Path(origin['site'])
-    check_site_lock(site, descriptor)
+    if exclusive:
+        require_exclusive_build_lease(site, descriptor)
+    else:
+        check_site_lock(site, descriptor)
     details = (site / 'src').stat()
     if (details.st_dev, details.st_ino) != (origin['sourceDevice'], origin['sourceInode']):
         raise ValueError('Registered source was replaced during private compilation')
@@ -604,7 +669,7 @@ def validate_receipt_binding(receipt, admission, verified, job):
             raise ValueError(f'Private input receipt differs from the admitted {name}')
 
 
-def validate_sync_admission(site, admission, product_commit):
+def validate_sync_admission(site, admission, product_commit, *, retained=False):
     if (not isinstance(admission, dict) or type(admission.get('schemaVersion')) is not int
             or admission['schemaVersion'] != 1):
         raise ValueError('Invalid registered Android sync admission')
@@ -619,12 +684,14 @@ def validate_sync_admission(site, admission, product_commit):
             or admission.get('siteId') != site_coordination_id(site)):
         raise ValueError('Android sync admission differs from this product or site')
     selected_gcs_destinations(admission)
-    source = (site / 'src').lstat()
-    if not stat.S_ISDIR(source.st_mode):
-        raise ValueError('Android sync admission requires the physical registered source')
     for name in ('sourceDevice', 'sourceInode'):
         if type(admission.get(name)) is not int or admission[name] < (1 if name == 'sourceInode' else 0):
             raise ValueError(f'Invalid admitted {name}')
+    if retained:
+        return
+    source = (site / 'src').lstat()
+    if not stat.S_ISDIR(source.st_mode):
+        raise ValueError('Android sync admission requires the physical registered source')
     if (source.st_dev, source.st_ino) != (admission.get('sourceDevice'), admission.get('sourceInode')):
         raise ValueError('Android sync admission names another registered checkout')
     for name, field in (('.gclient', 'gclientSha256'),
@@ -812,24 +879,32 @@ def verify_private_inputs(job, site, verified, profile):
     required = required_packages(pins, profile)
     reference = os.environ.get('AEGIS_ANDROID_CIPD_ARCHIVES')
     client = private_cipd_client()
-    tools = job / 'tools'
-    tools.mkdir(mode=0o700)
     donor_head = origin.get('donorHead')
     if origin.get('site') != str(site) or donor_head != admission['donorHead']:
         raise ValueError('Private build lacks its registered donor identity')
-    inventory = verify_installation(site / 'src', site, profile, verified['chromiumBase'],
-                                    donor_head, pins, required,
-                                    Path(reference) if reference else None, shutil.which('git'), client, tools)
-    validate_cipd_receipt(inventory, required, admission, profile)
-    for name in required:
-        target = job / name
-        if target.resolve() != target:
-            raise ValueError(f'Private tool destination must be a physical directory: {target}')
-        if target.is_dir() and not target.is_symlink():
-            shutil.rmtree(target)
-        elif os.path.lexists(target):
-            target.unlink()
-        shutil.copytree(tools / name, target, symlinks=True)
+    minimum_free_gib = origin.get('minimumFreeGiB', 0)
+    if type(minimum_free_gib) is not int or minimum_free_gib < 0:
+        raise ValueError('Private Android free-space reserve must be a nonnegative GiB count')
+    reserve = minimum_free_gib * 1024**3
+    staging_space(job, reserve, entries=1)
+    with tempfile.TemporaryDirectory(prefix='.cipd-staging-', dir=job) as directory:
+        tools = Path(directory)
+        inventory = verify_installation(site / 'src', site, profile, verified['chromiumBase'],
+                                        donor_head, pins, required,
+                                        Path(reference) if reference else None, shutil.which('git'), client,
+                                        tools, reserve=reserve)
+        validate_cipd_receipt(inventory, required, admission, profile)
+        for name in required:
+            target = private_member(job, Path(name), reserve=reserve)
+            if target.resolve() != target:
+                raise ValueError(f'Private tool destination must be a physical directory: {target}')
+            if target.is_dir():
+                shutil.rmtree(target)
+            elif os.path.lexists(target):
+                target.unlink()
+            staging_space(target.parent, reserve, entries=1)
+            (tools / name).rename(target)
+    require_free_space(job, reserve)
     gcs_reference = os.environ.get('AEGIS_ANDROID_GCS_ARCHIVES')
     gcs = driver['verify_android_private_gcs'](job, admission=admission, browser=browser,
                                               product_commit=product_commit, profile=profile,
@@ -846,15 +921,21 @@ def verify_private_inputs(job, site, verified, profile):
             'privateCipdPayloadSha256': payload_digest(job, required)}
 
 
-def revalidate_private_inputs(job, inputs, *, descriptor=8):
-    site = check_snapshot_lease(job, job / 'src', descriptor)
+def revalidate_private_inputs(job, inputs, *, descriptor=8, retained=False):
     origin = read_private_context(job)
+    site = Path(origin['site'])
+    if retained:
+        site_lock_mode(site, descriptor)
+        site_coordination(site, required=True, protected=True)
+    else:
+        check_snapshot_lease(job, job / 'src', descriptor)
     admission = origin['syncAdmission']
-    validate_input_seal(job, origin, inputs)
     driver = preflight_private_build()
     product_commit = current_product_commit(driver)
-    validate_sync_admission(site, admission, product_commit)
-    if receipt_digest(admit_registered_sync(site, descriptor, driver)) != receipt_digest(admission):
+    validate_sync_admission(site, admission, product_commit, retained=retained)
+    validate_snapshot_origin(job, site, origin, admission)
+    validate_input_seal(job, origin, inputs)
+    if not retained and receipt_digest(admit_registered_sync(site, descriptor, driver)) != receipt_digest(admission):
         raise ValueError('Registered sync admission changed during private compilation')
     browser = Path(__file__).resolve().parents[2]
     if source_identity(job) != {name: inputs[name] for name in ('sourceHead', 'chromiumTree', 'v8Tree')}:
@@ -877,13 +958,17 @@ def revalidate_private_inputs(job, inputs, *, descriptor=8):
     check_site_lock(site, descriptor)
 
 
-def verify_snapshot_source(job, *, descriptor=8):
+def verify_snapshot_source(job, *, descriptor=8, retained=False):
     """Supply a fresh context to #444, whose shell protocol holds its lease on 8."""
     browser = Path(__file__).resolve().parents[2]
     context = read_private_context(job)
     check_site_lock(Path(context['site']), descriptor)
     sys.path.insert(0, str(browser / 'scripts'))
     verifier = runpy.run_path(str(browser / 'scripts/verify-build-source.py'))
+    if retained:
+        # The retained caller has verified the sealed context separately.
+        # Passing it to the compilation verifier would re-admit the live donor.
+        return verifier['verify_source'](job / 'src', browser=browser, platform='android')
     saved = None
     inheritable = False
     if descriptor != 8:
@@ -908,12 +993,12 @@ def verify_snapshot_source(job, *, descriptor=8):
 def run_build(site, output, parent, command):
     if not command:
         raise ValueError('Missing private build command')
+    require_exclusive_build_lease(site, 8)
     browser = Path(__file__).resolve().parents[2]
     trusted_build_directory(browser)
     for executable in ('git', 'bash'):
         trusted_program(shutil.which(executable))
     trusted_build_directory(Path(os.environ.get('DEPOT_TOOLS_DIR', Path.home() / 'depot_tools')))
-    check_site_lock(site, 8)
     relative = output.relative_to(site / 'src/out')
     if len(relative.parts) != 1 or output.resolve() != output:
         raise ValueError('Private builds require a physical output directly below src/out')
@@ -950,6 +1035,7 @@ def run_build(site, output, parent, command):
                        AEGIS_ANDROID_PRIVATE_JOB=str(job),
                        CHROMIUM_BUILDTOOLS_PATH=str(job / 'src/buildtools'))
     subprocess.run(command, env=environment, check=True, pass_fds=(8,))
+    require_exclusive_build_lease(site, 8)
     final = verifier['verify_source'](job / 'src', browser=browser, platform='android', private_context=context)
     if final != source_verification:
         raise ValueError('Private source identity changed during compilation')

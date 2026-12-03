@@ -197,7 +197,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 with self.assertRaisesRegex(ValueError, '禁止并行编译'):
                     ci.build('android', evidence)
                 lease.return_value.__enter__.assert_called_once()
-                usage.assert_called_once_with(site / 'src/out/AegisAndroid')
+                usage.assert_not_called()
                 apply.assert_not_called()
                 lock.rmdir()
                 lock.parent.rmdir()
@@ -212,22 +212,67 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     apply.assert_not_called()
                     self.assertFalse((alias / 'args.gn').exists())
                     build_out.unlink()
-                usage.return_value = SimpleNamespace(free=0)
-                with self.assertRaisesRegex(ValueError, '可用空间不足'):
-                    ci.build('android', evidence)
-                usage.assert_called_once_with(site / 'src/out')
-                apply.assert_not_called()
-                usage.side_effect = lambda path: SimpleNamespace(free=0 if path == evidence else 200 * 1024**3)
-                with self.assertRaisesRegex(ValueError, '验收证据盘可用空间不足'):
-                    ci.build('android', evidence)
-                apply.assert_not_called()
                 self.assertFalse((site / 'src/out/AegisAndroid/.aegis-ci/build-number.json').exists())
-                for repository in (site / 'src', site / 'src/v8'):
-                    with self.subTest(low_space=repository):
-                        usage.side_effect = lambda path: SimpleNamespace(free=0 if path == repository else 200 * 1024**3)
-                        with self.assertRaisesRegex(ValueError, '补丁源码盘可用空间不足'):
+
+    def test_android_checks_evidence_and_private_capacity_before_copying_or_patching(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, private, evidence = root / 'site', root / 'private', root / 'evidence'
+            src, snapshot = site / 'src', private / 'snapshot'
+            (src / 'out/AegisAndroid').mkdir(parents=True)
+            private.mkdir(mode=0o700)
+            (src / 'BUILD.gn').touch()
+            (site / '.gclient').touch()
+            ci.write_json(evidence / 'upstream/latest.json', {})
+            env = {'CHROMIUM_ROOT': str(site), 'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(private)}
+            guards = {'android_counter_path': lambda _: site / 'counter'}
+            with (patch.dict(ci.os.environ, env, clear=True),
+                  patch.object(ci, 'read_build_config', return_value={'sourceRoot': str(src), 'minFreeGiB': 60}),
+                  patch.object(ci, 'product_status', return_value=''), patch.object(ci, 'git', return_value='a' * 40),
+                  patch.object(ci.contract, 'load', return_value=({}, 'digest')),
+                  patch.object(ci.platform, 'system', return_value='Linux'),
+                  patch.object(ci.platform, 'machine', return_value='x86_64'),
+                  patch.object(ci, 'candidate_pin', return_value=({'commit': 'a' * 40}, root)),
+                  patch.object(ci, 'candidate_checkout'), patch.object(ci, 'verify_repository_indexes'),
+                  patch.object(ci.runpy, 'run_path', return_value=guards),
+                  patch('android_build_snapshot.preflight_private_build') as provider,
+                  patch('android_build_snapshot.admit_registered_sync') as admit,
+                  patch('android_build_snapshot.create_snapshot', return_value=snapshot) as copy,
+                  patch.object(ci.shutil, 'disk_usage') as usage,
+                  patch.object(ci, 'apply_if_base', side_effect=RuntimeError('fixture reached private patching')) as apply):
+                for low, message in ((evidence, '验收证据盘可用空间不足'), (private, 'Private Android storage lacks')):
+                    with self.subTest(low=low.name):
+                        usage.side_effect = lambda path: SimpleNamespace(free=(0 if path == low else 60) * 1024**3)
+                        with self.assertRaisesRegex(ValueError, message):
                             ci.build('android', evidence)
+                        self.assertEqual([call.args[0] for call in usage.call_args_list],
+                                         [evidence] if low == evidence else [evidence, private])
+                        admit.assert_not_called()
+                        copy.assert_not_called()
                         apply.assert_not_called()
+                        usage.reset_mock()
+                usage.side_effect = lambda path: SimpleNamespace(free=(60 if path in (private, evidence) else 0) * 1024**3)
+                provider.side_effect = ValueError('versioned recursive dependency verifier from #444')
+                with self.assertRaisesRegex(ValueError, 'versioned recursive'):
+                    ci.build('android', evidence)
+                admit.assert_not_called()
+                copy.assert_not_called()
+                apply.assert_not_called()
+                provider.side_effect = None
+                with patch.dict(ci.os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': ''}):
+                    with self.assertRaisesRegex(ValueError, 'AEGIS_ANDROID_PRIVATE_BUILD_ROOT'):
+                        ci.build('android', evidence)
+                admit.assert_not_called()
+                copy.assert_not_called()
+                apply.assert_not_called()
+                usage.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, 'fixture reached private patching'):
+                    ci.build('android', evidence)
+                self.assertEqual([call.args[0] for call in usage.call_args_list], [evidence, private])
+                self.assertEqual(copy.call_args.args, (site, private))
+                self.assertEqual(copy.call_args.kwargs['minimum_free_gib'], 60)
+                self.assertEqual(apply.call_args.args[0], snapshot / 'src')
+                self.assertFalse((src / 'out/AegisAndroid/.aegis-ci').exists())
 
     def test_running_command_monitors_output_and_log_devices_once_each(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -523,39 +568,92 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             self.assertEqual(ci.windows_system_executable('taskkill.exe'),
                              str(taskkill.resolve()))
 
-    def test_sync_accepts_only_a_clean_replayed_v8_gitlink(self):
+    def test_sync_replays_the_outgoing_product_revision_before_accepting_an_incoming_series(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            source, patches = root / 'src', root / 'patches'
+            product, source = root / 'product', root / 'site/src'
+            browser = product / 'apps/browser'
+            patches = browser / 'patches-android'
             v8 = source / 'v8'
             v8.mkdir(parents=True)
             (patches / 'v8').mkdir(parents=True)
-            for repo in (source, v8):
+            (browser / 'ci-pins').mkdir()
+            pin_path = browser / 'ci-pins/android.json'
+            for repo in (product, source, v8):
                 ci.git(repo, 'init', '-q')
                 ci.git(repo, 'config', 'user.name', 'Fixture')
                 ci.git(repo, 'config', 'user.email', 'test@example.invalid')
                 ci.git(repo, 'config', 'core.autocrlf', 'false')
-            for value in (b'earlier\n', b'base\n', b'replayed\n'):
-                (v8 / 'input').write_bytes(value)
-                for repo, name in ((v8, 'input'), (source, 'v8')):
-                    ci.git(repo, 'add', name)
-                    ci.git(repo, 'commit', '-qm', 'fixture')
+                ci.git(repo, 'config', 'commit.gpgsign', 'false')
+            (v8 / 'input').write_bytes(b'base\n')
+            ci.git(v8, 'add', 'input')
+            ci.git(v8, 'commit', '-qm', 'V8 base')
+            link = ci.git(v8, 'rev-parse', 'HEAD')
+            ci.git(source, 'update-index', '--add', '--cacheinfo', f'160000,{link},v8')
+            (source / 'input').write_bytes(b'base\n')
+            ci.git(source, 'add', 'input')
+            ci.git(source, 'commit', '-qm', 'Chromium base')
+            base = ci.git(source, 'rev-parse', 'HEAD')
+            ci.write_json(pin_path, {'version': '158.0.8127.92', 'commit': base, 'patchDirectory': patches.name})
             for repo, folder in ((v8, patches / 'v8'), (source, patches)):
-                ci.git(repo, 'format-patch', '-1', '-o', str(folder))
-                (folder / 'series').write_text(next(folder.glob('*.patch')).name + '\n')
+                (repo / 'input').write_bytes(b'replayed\n')
+                ci.git(repo, 'commit', '-qm', 'outgoing patch', '--', 'input')
+                (folder / 'fixture.patch').write_text(ci.git(repo, 'format-patch', '-1', '--stdout') + '\n')
+                (folder / 'series').write_text('fixture.patch\n')
+            ci.git(product, 'add', '.')
+            ci.git(product, 'commit', '-qm', 'accepted product inputs')
             ci.git(v8, 'commit', '--amend', '-qm', 'alternate replay identity')
-            pin = ci.git(source, 'rev-parse', 'HEAD~1')
-            earlier = ci.git(source, 'rev-parse', 'HEAD~2')
-            ci.git(source, 'tag', '158.0.8127.89', earlier)
-            ci.git(source, 'tag', '158.0.8127.92', pin)
-            ci.verify_sync_v8(source, patches, earlier)
-            (source / '.git/shallow').write_bytes((pin + '\n').encode())
-            (patches / 'series').write_text((patches / 'series').read_text() + 'new.patch\n')
-            ci.verify_sync_v8(source, patches, pin)
-            ci.verify_sync_v8(source, patches, 'f' * 40)
-            (v8 / 'input').write_bytes(b'changed\n')
-            with self.assertRaisesRegex(ValueError, 'local V8 changes'):
-                ci.verify_sync_v8(source, patches, pin)
+            outgoing_v8 = ci.git(v8, 'rev-parse', 'HEAD')
+            outgoing_chromium = ci.git(source, 'rev-parse', 'HEAD')
+            ci.git(v8, 'checkout', '-q', '--detach', link)
+            (v8 / 'input').write_bytes(b'updated\n')
+            ci.git(v8, 'commit', '-qam', 'replacement incoming patch')
+            replacement = ci.git(v8, 'format-patch', '-1', '--stdout') + '\n'
+            (v8 / 'input').write_bytes(b'extra\n')
+            ci.git(v8, 'commit', '-qam', 'additional incoming patch')
+            extra = ci.git(v8, 'format-patch', '-1', '--stdout') + '\n'
+            ci.git(v8, 'checkout', '-q', '--detach', outgoing_v8)
+            (source / '.git/shallow').write_bytes((base + '\n').encode())
+            guard = runpy.run_path(str(ci.BROWSER / 'scripts/ci/android_cipd.py'))
+            with (patch.object(ci, 'ROOT', product), patch.object(ci, 'BROWSER', browser),
+                  patch.object(ci.runpy, 'run_path', return_value=guard)):
+                incoming = 'f' * 40
+                (patches / 'v8/fixture.patch').write_text(replacement)
+                ci.git(product, 'commit', '-qam', 'replace V8 patch with the same Chromium pin')
+                ci.verify_sync_v8(source, patches, base)
+                (patches / 'v8/extra.patch').write_text(extra)
+                (patches / 'v8/series').write_text('fixture.patch\nextra.patch\n')
+                ci.write_json(pin_path, {'version': '158.0.8127.99', 'commit': incoming, 'patchDirectory': patches.name})
+                ci.git(product, 'add', '.')
+                ci.git(product, 'commit', '-qm', 'add an incoming V8 patch')
+                ci.verify_sync_v8(source, patches, incoming)
+                self.assertEqual(ci.git(source, 'rev-parse', 'HEAD'), outgoing_chromium)
+                self.assertEqual(ci.git(v8, 'rev-parse', 'HEAD'), outgoing_v8)
+                product_boundary = product / '.git/shallow'
+                product_boundary.write_bytes((ci.git(product, 'rev-parse', 'HEAD') + '\n').encode())
+                with self.assertRaisesRegex(ValueError, 'authenticated outgoing patch series'):
+                    ci.verify_sync_v8(source, patches, incoming)
+                product_boundary.unlink()
+
+                (v8 / 'input').write_bytes(b'changed\n')
+                with self.assertRaisesRegex(ValueError, 'local V8 changes'):
+                    ci.verify_sync_v8(source, patches, incoming)
+                ci.git(v8, 'commit', '--amend', '-qam', 'unrelated local V8 contents at the same depth')
+                with self.assertRaisesRegex(ValueError, 'authenticated outgoing patch series'):
+                    ci.verify_sync_v8(source, patches, incoming)
+                ci.git(v8, 'reset', '--hard', outgoing_v8)
+                ci.git(v8, 'update-index', '--assume-unchanged', 'input')
+                with self.assertRaisesRegex(ValueError, 'local V8 changes'):
+                    ci.verify_sync_v8(source, patches, incoming)
+                ci.git(v8, 'update-index', '--no-assume-unchanged', 'input')
+
+                (source / 'input').write_bytes(b'unrelated chromium change\n')
+                with self.assertRaisesRegex(ValueError, 'local Chromium changes'):
+                    ci.verify_sync_v8(source, patches, incoming)
+                ci.git(source, 'commit', '--amend', '-qm', 'different Chromium tree', '--', 'input')
+                ci.git(source, 'tag', '158.0.8127.92', base)
+                with self.assertRaisesRegex(ValueError, 'authenticated outgoing patch series'):
+                    ci.verify_sync_v8(source, patches, incoming)
 
     def test_real_git_replay_detects_wrong_tree_and_preserves_worktree(self):
         with tempfile.TemporaryDirectory() as directory:

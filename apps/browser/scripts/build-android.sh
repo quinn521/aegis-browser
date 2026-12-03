@@ -62,7 +62,7 @@ from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
 from android_build_snapshot import check_snapshot_lease
-check_snapshot_lease(Path(sys.argv[2]), Path(sys.argv[3]), 8, require_inputs=True, profile=sys.argv[4])
+check_snapshot_lease(Path(sys.argv[2]), Path(sys.argv[3]), 8, require_inputs=True, profile=sys.argv[4], exclusive=True)
 PY
 }
 if [[ -n "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then

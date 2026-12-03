@@ -73,6 +73,7 @@ test('the observational check is separate from quality and always summarizes its
   }
   const android = workflow.jobs.android.steps.find(step => step.name === 'Run Android host, pin and release regressions');
   assert.match(android.run, /python3 -B scripts\/ci\/check-android-platform-inputs\.py/u);
+  assert.match(android.run, /node apps\/browser\/scripts\/write-build-identity\.mjs --self-test/u);
   assert.match(android.run, /node --test scripts\/ci\/tests\/android-\*\.test\.mjs/u);
   assert.ok(workflow.jobs.android.steps.some(step => step.run === 'pnpm install --frozen-lockfile --ignore-scripts'));
   const ios = workflow.jobs.ios.steps.find(step => step.name === 'Run iOS release and WebExtension contracts');
@@ -104,6 +105,56 @@ test('the observational check is separate from quality and always summarizes its
   assert.deepEqual(report.needs, ['shell-coverage', 'powershell-coverage']);
   assert.match(report.steps[0].run, /test "\$LINUX_RESULT" = success && test "\$WINDOWS_RESULT" = skipped/u);
   assert.match(report.steps[0].run, /test "\$WINDOWS_RESULT" = success && test "\$LINUX_RESULT" = skipped/u);
+});
+
+test('Android requires all named root fixtures on disposable Ubuntu and rejects skips', () => {
+  const {jobs: {android}} = YAML.parse(readFileSync('.github/workflows/platform-gate.yml', 'utf8'));
+  const ordinary = android.steps.find(step => step.name === 'Run Android host, pin and release regressions');
+  const privileged = android.steps.find(step => step.name === 'Require Android split-account and locked-output regressions');
+  assert.equal(android['runs-on'], 'ubuntu-24.04');
+  assert.equal(privileged.shell, 'bash');
+  assert.equal(privileged.if, undefined);
+  assert.equal(privileged['continue-on-error'], undefined);
+  assert.doesNotMatch(ordinary.run, /\bsudo\b/u);
+  assert.match(privileged.run, /git archive "\$GITHUB_SHA"[^\n]+\|\n\s+sudo \/usr\/bin\/tar -x --no-same-owner/u);
+  assert.match(privileged.run, /sudo \/usr\/bin\/unshare --mount --propagation private \/usr\/bin\/env -i/u);
+  const runner = privileged.run.match(/<<'PY'\n([\s\S]+)\nPY\n?$/u)?.[1];
+  assert.ok(runner, 'strict test runner must be executed within the privileged step');
+
+  const root = mkdtempSync(join(tmpdir(), 'platform-gate-root-fixtures-'));
+  try {
+    const ci = join(root, 'apps/browser/scripts/ci');
+    const release = join(root, 'scripts/release');
+    mkdirSync(ci, {recursive: true});
+    mkdirSync(release, {recursive: true});
+    writeFileSync(join(ci, 'android_cipd_test.py'), `import unittest
+class VerifiedSyncRealUidTests(unittest.TestCase):
+    def test_verified_sync_registered_site_with_real_uids(self): pass
+`);
+    writeFileSync(join(ci, 'android_build_snapshot_test.py'), `import unittest
+class SnapshotTests(unittest.TestCase):
+    def test_coordination_and_counter_work_through_bind_aliases_for_a_separate_builder(self): pass
+    def test_distinct_accounts_cannot_change_verified_private_inputs(self): pass
+    def test_real_node_cli_rejects_missing_provider_forged_seal_and_unheld_fd8(self): pass
+`);
+    const releaseModule = join(release, 'test_android_release_matrix.py');
+    const releaseCase = 'test_real_uid_legacy_reservation_refuses_cleanup_then_retries_after_admin_migration';
+    const releaseClass = `import unittest\nclass DeliveryCommandMatrix(unittest.TestCase):\n`;
+    for (const [fixture, expected] of [
+      [`    def ${releaseCase}(self): pass\n`, 0],
+      [`    def ${releaseCase}(self): self.skipTest('required fixture skipped')\n`, 1],
+      [`    @unittest.expectedFailure\n    def ${releaseCase}(self): self.fail()\n`, 1],
+      [`    def test_wrong_name(self): pass\n`, 1],
+    ]) {
+      writeFileSync(releaseModule, releaseClass + fixture);
+      const result = spawnSync('python3', ['-IB', '-', root], {input: runner, encoding: 'utf8'});
+      assert.equal(result.status, expected, result.stderr || result.error?.message);
+      assert.match(result.stderr, /Ran 5 tests/u);
+      if (expected) assert.match(result.stderr, /must run and pass without skips/u);
+    }
+  } finally {
+    rmSync(root, {recursive: true, force: true});
+  }
 });
 
 test('the workflow uses the actual merge parent and fails when the trusted base lacks a gate', () => {

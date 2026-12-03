@@ -170,7 +170,6 @@ sys.path.insert(0, sys.argv[1])
 from android_build_snapshot import registry_path
 site, storage = map(Path, sys.argv[2:])
 path = registry_path(site, site / 'src/out/AegisAndroid', storage)
-path.with_suffix('.fixture-original').write_bytes(path.read_bytes())
 record = json.loads(path.read_bytes())
 record['jobName'] = 'android-build-other'
 path.write_text(json.dumps(record))
@@ -186,7 +185,8 @@ sys.path.insert(0, sys.argv[1])
 from android_build_snapshot import registry_path
 site, job = map(Path, sys.argv[2:])
 path = registry_path(site, site / 'src/out/AegisAndroid', job.parent)
-path.write_bytes(path.with_suffix('.fixture-original').read_bytes())
+# Recover after intent publication and before a matching private registry.
+path.unlink()
 PY
 env PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$PRIVATE_SITE" \
   AEGIS_ANDROID_PRIVATE_BUILD_ROOT="$PRIVATE_STORAGE" \
@@ -195,6 +195,14 @@ env PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$PRIVATE_SITE" \
   bash "$SCRIPT_DIR/package-android.sh" >/dev/null
 [[ "$(cat "$PRIVATE_SITE/src/out/AegisAndroid/apks/ChromePublic.apk")" == stale-public-apk ]] || fail 'Private packaging changed stale public output'
 [[ "$(cat "$TEST_ROOT/private-dist/GCSA-aegis.apk")" == private-apk ]] || fail "Private APK was not packaged"
+
+mv "$PRIVATE_SITE"/.aegis-producer-site-*/.aegis-private-build-AegisAndroid.json "$TEST_ROOT/saved-intent"
+expect_failure 'Coordinated site fell back to a public APK without its proof or private root' \
+  'Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT' \
+  env -u AEGIS_ANDROID_PRIVATE_BUILD_ROOT PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$PRIVATE_SITE" \
+    DIST_DIR="$TEST_ROOT/no-proof-dist" FAKE_NODE_REACHED="$TEST_ROOT/no-proof-node" \
+    FAKE_NODE_MODE=success bash "$SCRIPT_DIR/package-android.sh"
+[[ ! -e "$TEST_ROOT/no-proof-dist" && ! -e "$TEST_ROOT/no-proof-node" ]] || fail 'Missing proof mutated dist'
 
 SUCCESS_CASE="$TEST_ROOT/success-case"
 SUCCESS_DIST="$SUCCESS_CASE/dist"

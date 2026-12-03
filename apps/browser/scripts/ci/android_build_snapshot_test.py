@@ -55,6 +55,7 @@ class SnapshotTests(unittest.TestCase):
             provenance = snapshots.private_provenance_path(fixture.site, output)
             proof = json.loads(provenance.read_bytes())
             proof['privateRoot'] = str(storage)
+            proof['publication'] = record
             provenance.write_text(json.dumps(proof))
             coordination = provenance.parent
             os.chown(coordination, 24002, 24003)
@@ -105,12 +106,15 @@ class SnapshotTests(unittest.TestCase):
                                     | fcntl.LOCK_NB)
                 fcntl.flock(stream, fcntl.LOCK_SH)
                 saved = registry.read_bytes()
+                saved_provenance = provenance.read_bytes()
                 record['verified']['sourceHead'] = '0' * 40
                 registry.write_text(json.dumps(record))
+                provenance.write_text(json.dumps(proof))
                 result = run(stream.fileno())
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('seal is inconsistent', result.stderr)
                 registry.write_bytes(saved)
+                provenance.write_bytes(saved_provenance)
                 fcntl.flock(stream, fcntl.LOCK_UN)
                 result = run(stream.fileno())
                 self.assertNotEqual(result.returncode, 0)
@@ -279,8 +283,14 @@ class SnapshotTests(unittest.TestCase):
 
             registry = registry_path(android_site, output, root)
             provenance = snapshots.private_provenance_path(android_site, output)
-            for missing, diagnostic in ((registry, 'private source/output'),
-                                        (provenance, 'live retained private provenance'),
+            saved_registry = registry.rename(registry.with_suffix('.saved'))
+            try:
+                code, log = status(base, '--android')
+                self.assertEqual(code, 0, log)
+                self.assertIn('Android APK', log)
+            finally:
+                saved_registry.rename(registry)
+            for missing, diagnostic in ((provenance, 'live retained private provenance'),
                                         (private.parent, 'private source/output'),
                                         (private_apk, 'private artifact unavailable'),
                                         (args, 'args.gn')):
@@ -377,7 +387,7 @@ class SnapshotTests(unittest.TestCase):
                     with (self.verification_environment(fixture),
                           patch('android_build_snapshot.trusted_build_directory'),
                           patch('android_build_snapshot.trusted_program', side_effect=str),
-                          patch('android_build_snapshot.check_site_lock'),
+                          patch('android_build_snapshot.require_exclusive_build_lease'),
                           patch('android_build_snapshot.create_snapshot') as copying):
                         with self.assertRaisesRegex(ValueError, 'fresh OUT_DIR'):
                             run_build(fixture.site, output, root, ['compiler'])
@@ -385,8 +395,12 @@ class SnapshotTests(unittest.TestCase):
                     for path, value in present.items():
                         self.assertEqual(path.read_bytes(), value)
                     self.assertTrue(fixture.job.is_dir())
-                    with self.assertRaisesRegex(ValueError, 'fresh OUT_DIR'):
-                        record_snapshot(fixture.site, output, fixture.job, fixture.identities)
+                    if occupied in ('both', 'provenance'):
+                        self.assertEqual(record_snapshot(fixture.site, output, fixture.job, fixture.identities),
+                                         json.loads(before[registry]))
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'fresh OUT_DIR'):
+                            record_snapshot(fixture.site, output, fixture.job, fixture.identities)
 
     def test_unsafe_output_names_and_unadmitted_delivery_stop_before_private_copy(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -424,7 +438,7 @@ class SnapshotTests(unittest.TestCase):
                            'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': product}
             with (patch('android_build_snapshot.trusted_build_directory'),
                   patch('android_build_snapshot.trusted_program', side_effect=str),
-                  patch('android_build_snapshot.check_site_lock'),
+                  patch('android_build_snapshot.require_exclusive_build_lease'),
                   patch('android_build_snapshot.create_snapshot') as copying):
                 for name, command, overrides, diagnostic in invalid:
                     with self.subTest(name=name, command=command, overrides=overrides):
@@ -441,20 +455,35 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual(set(root.glob('android-build-*')), jobs)
                 self.assertEqual({path: path.read_bytes() for path in before}, before)
 
-    def test_publication_race_never_replaces_either_record_and_outputs_remain_selectable(self):
+    def test_interrupted_publication_is_readable_and_exact_replay_never_replaces_records(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             fixture = self.private_fixture(root)
             output = fixture.site / 'src/out/AegisAndroid'
             registry = registry_path(fixture.site, output, root)
-            registry.write_bytes(b'competing record')
-            registry.chmod(0o600)
-            with patch('android_build_snapshot.require_unused_output'):
-                with self.assertRaises(FileExistsError):
+            write_record = snapshots.write_private_record
+
+            def interrupt_registry(path, *args, **kwargs):
+                if path == registry:
+                    raise OSError('interrupted')
+                return write_record(path, *args, **kwargs)
+
+            with patch('android_build_snapshot.write_private_record', side_effect=interrupt_registry):
+                with self.assertRaisesRegex(OSError, 'interrupted'):
                     record_snapshot(fixture.site, output, fixture.job, fixture.identities)
-            self.assertEqual(registry.read_bytes(), b'competing record')
-            registry.unlink()
-            record_snapshot(fixture.site, output, fixture.job, fixture.identities)
+            self.assertFalse(registry.exists())
+            self.assertEqual(retained_snapshot(fixture.site, output, root)['job'], str(fixture.job))
+            with self.assertRaisesRegex(ValueError, 'Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT'):
+                snapshots.private_packaging_required(fixture.site, output, None)
+            recovered = record_snapshot(fixture.site, output, fixture.job, fixture.identities)
+            self.assertEqual(record_snapshot(fixture.site, output, fixture.job, fixture.identities), recovered)
+            with self.assertRaisesRegex(ValueError, 'fresh OUT_DIR'):
+                record_snapshot(fixture.site, output, fixture.job, {'sourceHead': 'different'})
+            registry.write_bytes(b'{"jobName":"other"}')
+            with self.assertRaisesRegex(ValueError, 'differs from the retained job provenance'):
+                record_snapshot(fixture.site, output, fixture.job, fixture.identities)
+            self.assertEqual(registry.read_bytes(), b'{"jobName":"other"}')
+            registry.write_text(json.dumps(recovered))
             second = root / 'android-build-second'
             second.mkdir(mode=0o700)
             second_out = fixture.site / 'src/out/AegisAndroid-2'
@@ -490,15 +519,23 @@ class SnapshotTests(unittest.TestCase):
                         return (product_tree + '\n').encode()
                     return snapshot_git(repository, *arguments, **options)
 
-                with (patch('android_build_snapshot.site_lock_mode', return_value='exclusive') as lease,
+                with (patch('android_build_snapshot.site_lock_mode', return_value='shared') as lease,
                       patch('android_build_snapshot.site_coordination', side_effect=protected_coordination) as protected,
                       patch('android_build_snapshot.verify_snapshot_source', return_value=fixture.identities) as source):
-                    # The root driver runs this unit test from a Git archive.
-                    with patch('android_build_snapshot.snapshot_git', side_effect=product_tree_query):
+                    # Replace the donor through the same stable site/lock view.
+                    donor = fixture.site / 'src'
+                    donor.rename(fixture.site / 'src.next')
+                    shutil.copytree(fixture.site / 'src.next', donor)
+                    (fixture.site / '.aegis-android-sync-architecture').write_text('new sync receipt')
+                    with (patch('android_build_snapshot.snapshot_git', side_effect=product_tree_query),
+                          patch('android_build_snapshot.admit_registered_sync') as admit):
                         identity = snapshots.resolve_private_identity(fixture.site, output, root)
+                    admit.assert_not_called()
                     protected.assert_any_call(fixture.site, required=True, protected=True)
-                    source.assert_called_once_with(fixture.job, descriptor=8)
-                    self.assertEqual(lease.call_count, 2)
+                    source.assert_called_once_with(fixture.job, descriptor=8, retained=True)
+                    self.assertEqual(lease.call_count, 3)
+                    with self.assertRaisesRegex(ValueError, 'Registered source was replaced'):
+                        snapshots.check_snapshot_lease(fixture.job, fixture.job / 'src', 8)
                     self.assertEqual(identity['source'], str(fixture.job / 'src'))
                     self.assertEqual(identity['output'], str(fixture.job / 'src/out/AegisAndroid'))
                     self.assertEqual(identity['productTree'], product_tree)
@@ -522,12 +559,15 @@ class SnapshotTests(unittest.TestCase):
                 path.write_text(json.dumps(record))
                 with (patch('android_build_snapshot.site_lock_mode'),
                       patch('android_build_snapshot.site_coordination', side_effect=protected_coordination),
-                      self.assertRaisesRegex(ValueError, 'seal is inconsistent')):
+                      self.assertRaisesRegex(ValueError, 'retained job provenance')):
                     snapshots.resolve_private_identity(fixture.site, output, root)
                 context = snapshots.read_private_context(fixture.job)
                 context.update(buildInputs=record['verified'],
                                buildInputsSha256=snapshots.receipt_digest(record['verified']))
                 (fixture.job / 'origin.json').write_text(json.dumps(context))
+                provenance = snapshots.private_provenance_path(fixture.site, output)
+                proof = json.loads(provenance.read_bytes())
+                snapshots.write_private_provenance(fixture.site, output, {**proof, 'publication': record})
                 with (patch('android_build_snapshot.site_lock_mode'),
                       patch('android_build_snapshot.site_coordination', side_effect=protected_coordination),
                       self.assertRaisesRegex(ValueError, 'another profile')):
@@ -575,11 +615,16 @@ class SnapshotTests(unittest.TestCase):
                 retire_snapshot(site, output, storage, '42', 'b' * 40, None)
             self.assertTrue(job.exists())
             self.assertTrue(record.exists())
+            # The authoritative publication can be retired even if the
+            # process stopped before publishing its auxiliary registry.
+            record.unlink()
             with patch('android_build_snapshot.shutil.rmtree', side_effect=OSError('interrupted cleanup')):
                 with self.assertRaisesRegex(OSError, 'interrupted cleanup'):
                     retire_snapshot(site, output, storage, '41', 'a' * 40, None)
             self.assertFalse(record.exists())
             self.assertTrue(record.with_suffix('.retiring.json').exists())
+            with self.assertRaisesRegex(ValueError, 'being retired'):
+                retained_snapshot(site, output, storage)
             retire_snapshot(site, output, storage, '41', 'a' * 40, None)
             retire_snapshot(site, output, storage, '41', 'a' * 40, None)
             self.assertEqual(list(storage.iterdir()), [])
@@ -621,6 +666,10 @@ class SnapshotTests(unittest.TestCase):
             snapshot_git(repository, 'add', 'BUILD.gn')
             snapshot_git(repository, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
                          '-c', 'commit.gpgSign=false', 'commit', '-qm', 'fixture')
+        v8_head = snapshot_git(site / 'src/v8', 'rev-parse', 'HEAD').decode().strip()
+        snapshot_git(site / 'src', 'update-index', '--add', '--cacheinfo', f'160000,{v8_head},v8')
+        snapshot_git(site / 'src', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                     'commit', '--no-gpg-sign', '-qm', 'V8 gitlink')
         (site / '.gclient').write_text("target_os = ['android']\n")
         (site / '.aegis-android-sync-architecture').write_text('{"fixture":true}\n')
         source = (site / 'src').stat()
@@ -665,7 +714,7 @@ class SnapshotTests(unittest.TestCase):
                      'sourceHead': admission['donorHead'], 'profile': 'apk', 'packages': packages,
                      'verifiedCipdSha256': snapshots.receipt_digest(packages)}
 
-        def installed_tools(*args):
+        def installed_tools(*args, reserve):
             tool = args[-1] / 'src/buildtools/linux64'
             tool.mkdir(parents=True)
             (tool / 'gn').write_bytes(b'authenticated tool')
@@ -1050,6 +1099,7 @@ class SnapshotTests(unittest.TestCase):
                       patch('android_build_snapshot.trusted_build_directory'),
                       patch('android_build_snapshot.trusted_program', side_effect=str),
                       patch('android_build_snapshot.check_site_lock'),
+                      patch('android_build_snapshot.require_exclusive_build_lease'),
                       patch('android_build_snapshot.create_snapshot', return_value=fixture.job),
                       patch('android_build_snapshot.runpy.run_path', return_value={'verify_source': verify_source}),
                       patch('android_build_snapshot.subprocess.run', side_effect=compile_command),
@@ -1068,6 +1118,22 @@ class SnapshotTests(unittest.TestCase):
                     self.assertEqual(len(contexts), 2)
                     self.assertNotIn('buildInputs', contexts[0])
                     self.assertIn('buildInputs', contexts[1])
+
+    def test_shared_site_read_cannot_enter_outer_or_nested_compilation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = self.private_fixture(Path(directory).resolve())
+            output = fixture.site / 'src/out/AegisAndroid'
+            with (patch('android_build_snapshot.site_lock_mode', return_value='shared') as mode,
+                  patch('android_build_snapshot.trusted_build_directory'),
+                  patch('android_build_snapshot.trusted_program'),
+                  patch('android_build_snapshot.preflight_private_build') as preflight):
+                with self.assertRaisesRegex(ValueError, 'requires an exclusive inherited site lease'):
+                    run_build(fixture.site, output, fixture.job.parent, ['fixture-compiler'])
+                with self.assertRaisesRegex(ValueError, 'requires an exclusive inherited site lease'):
+                    snapshots.check_snapshot_lease(fixture.job, fixture.job / 'src', 8,
+                                                   require_inputs=True, profile='apk', exclusive=True)
+                preflight.assert_not_called()
+                self.assertEqual(mode.call_count, 2)
 
     def test_build_script_uses_snapshot_gn_despite_hostile_overrides(self):
         """Exercise shell command selection; validation/Ninja are fixture stubs."""
@@ -1131,7 +1197,14 @@ configure_delivery_ccache() { :; }
             shutil.copyfile(Path(__file__).resolve().parents[1] / 'build-android.sh', scripts / 'build-android.sh')
             # Admission/compiler are stubs; the physical output gate uses real Python.
             (scripts / 'verify-build-source.py').write_text('')
-            (scripts / 'ci/android_build_snapshot.py').write_text('def check_snapshot_lease(*args, **kwargs): pass\n')
+            (scripts / 'ci/android_build_snapshot.py').write_text(textwrap.dedent('''
+                import os
+
+                def check_snapshot_lease(*args, require_inputs, profile, exclusive):
+                    assert require_inputs and profile == 'apk' and exclusive
+                    if os.environ.get('FIXTURE_SHARED_LEASE') == '1':
+                        raise ValueError('requires an exclusive inherited site lease')
+            '''))
             (scripts / 'common.sh').write_text('''ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION_FILE="$ROOT_DIR/version"
 read_pinned_value() { echo 158.0.8127.92; }
@@ -1160,6 +1233,12 @@ ensure_depot_tools_on_path() { :; }
                     env={**base, 'OUT_DIR': str(job / 'src/out' / name)}, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 23 if accepted else 1, result.stdout + result.stderr)
                 self.assertEqual('reached-private-gn' in result.stdout, accepted)
+            denied = subprocess.run(['bash', str(scripts / 'build-android.sh')],
+                env={**base, 'OUT_DIR': str(job / 'src/out/AegisAndroid'), 'FIXTURE_SHARED_LEASE': '1'},
+                capture_output=True, text=True)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertIn('requires an exclusive inherited site lease', denied.stderr)
+            self.assertNotIn('reached-private-gn', denied.stdout)
 
     def test_private_source_verifier_reads_fresh_context_and_restores_lease_descriptor(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1182,6 +1261,10 @@ ensure_depot_tools_on_path() { :; }
                     inputs = verify_private_inputs(fixture.job, fixture.site, fixture.identities, 'apk')
                     snapshots.seal_private_inputs(fixture.job, inputs)
                     snapshots.verify_snapshot_source(fixture.job, descriptor=lease.fileno())
+                retained_verify = Mock(return_value=fixture.identities)
+                with patch('android_build_snapshot.runpy.run_path', return_value={'verify_source': retained_verify}):
+                    snapshots.verify_snapshot_source(fixture.job, descriptor=lease.fileno(), retained=True)
+                self.assertNotIn('private_context', retained_verify.call_args.kwargs)
                 self.assertNotIn('buildInputs', contexts[0])
                 self.assertEqual(contexts[1]['buildInputs'], inputs)
                 if before is None:
@@ -1422,7 +1505,7 @@ ensure_depot_tools_on_path() { :; }
     def test_missing_verifier_stops_before_copying(self):
         with (patch('android_build_snapshot.trusted_build_directory'),
               patch('android_build_snapshot.trusted_program', side_effect=str),
-              patch('android_build_snapshot.check_site_lock'),
+              patch('android_build_snapshot.require_exclusive_build_lease'),
               patch('android_build_snapshot.runpy.run_path', return_value={}),
               patch('android_build_snapshot.create_snapshot') as copying):
             with self.assertRaisesRegex(ValueError, 'recursive dependency verifier'):
@@ -1493,7 +1576,7 @@ ensure_depot_tools_on_path() { :; }
                          'sourceHead': admission['donorHead'], 'profile': 'apk', 'packages': packages,
                          'verifiedCipdSha256': snapshots.receipt_digest(packages)}
 
-            def installed_tools(*args):
+            def installed_tools(*args, reserve):
                 tool = args[-1] / 'src/buildtools/linux64'
                 tool.mkdir(parents=True)
                 (tool / 'gn').write_bytes(b'authenticated tool')
@@ -1510,6 +1593,8 @@ ensure_depot_tools_on_path() { :; }
                 receipt = verify_private_inputs(job, site, identities, 'apk')
                 self.assertEqual(installed.call_args.args[:2], (site / 'src', site))
                 self.assertEqual(installed.call_args.args[4], 'e' * 40)
+                self.assertFalse(installed.call_args.args[-1].exists())
+                self.assertEqual((job / 'src/buildtools/linux64/gn').read_bytes(), b'authenticated tool')
                 installed.reset_mock()
                 with patch.dict(os.environ, {'AEGIS_ANDROID_CIPD_ARCHIVES': '/offline'}, clear=True):
                     with self.assertRaisesRegex(ValueError, 'CUSTOM_CIPD_CLIENT'):
@@ -1551,6 +1636,10 @@ ensure_depot_tools_on_path() { :; }
             snapshot_git(v8, 'add', 'BUILD.gn')
             snapshot_git(v8, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
                          '-c', 'commit.gpgSign=false', 'commit', '-qm', 'fixture')
+            v8_head = snapshot_git(v8, 'rev-parse', 'HEAD').decode().strip()
+            snapshot_git(source, 'update-index', '--add', '--cacheinfo', f'160000,{v8_head},v8')
+            snapshot_git(source, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                         'commit', '--no-gpg-sign', '-qm', 'V8 gitlink')
             (site / '.gclient').write_text("target_os = ['android']\n")
             for path in (site, *site.rglob('*')):
                 os.chown(path, 24001, 24001)
@@ -1576,6 +1665,7 @@ ensure_depot_tools_on_path() { :; }
                     'donorHead': source_query(site / 'src', 'git')('rev-parse', 'HEAD'),
                     'donorV8Head': source_query(site / 'src/v8', 'git')('rev-parse', 'HEAD'),
                     'gclientSha256': hashlib.sha256((site / '.gclient').read_bytes()).hexdigest()}
+                admission['chromiumBase'] = admission['donorHead']
                 with (patch('android_build_snapshot.preflight_private_build'),
                       patch('android_build_snapshot.current_product_commit', return_value='c' * 40),
                       patch('android_build_snapshot.validate_sync_admission'),
@@ -1646,6 +1736,47 @@ ensure_depot_tools_on_path() { :; }
             (donor / 'live-input').symlink_to('../maintenance')
             with self.assertRaisesRegex(ValueError, 'escapes the source'):
                 copy_source(donor, root / 'private')
+
+    def test_import_replays_the_pinned_lineage_offline_without_older_packed_objects(self):
+        from candidate import verify_tree
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            donor, cache, shared, private = (root / name for name in ('donor', 'cache', 'shared', 'private'))
+            donor.mkdir()
+            snapshot_git(donor, 'init', '-q')
+
+            def commit(subject):
+                snapshot_git(donor, 'add', '-A')
+                snapshot_git(donor, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                             'commit', '--no-gpg-sign', '-qm', subject)
+                return snapshot_git(donor, 'rev-parse', 'HEAD').decode().strip()
+
+            removed = donor / 'removed'
+            removed.write_text('older unique blob')
+            old = commit('outside the admitted lineage')
+            old_blob = snapshot_git(donor, 'rev-parse', f'{old}:removed').decode().strip()
+            removed.unlink()
+            (donor / 'BUILD.gn').write_text('pinned base\n')
+            base = commit('pin')
+            (donor / 'BUILD.gn').write_text('patched content\n')
+            head = commit('patch')
+            patches = root / 'patches'
+            patches.mkdir()
+            (patches / 'series').write_text('fixture.patch\n')
+            (patches / 'fixture.patch').write_bytes(snapshot_git(donor, 'format-patch', '-1', '--stdout'))
+            subprocess.run(['git', 'clone', '-q', '--bare', str(donor), str(cache)], check=True)
+            snapshot_git(cache, 'repack', '-ad')
+            subprocess.run(['git', 'clone', '-q', '--shared', str(cache), str(shared)], check=True)
+            copy_source(shared, private, lineages={shared: (base, patches)})
+            cache.rename(root / 'unavailable-cache')
+            self.assertEqual(snapshot_git(private, 'rev-parse', 'HEAD^').decode().strip(), base)
+            self.assertEqual(verify_tree(private, base, patches),
+                             snapshot_git(private, 'rev-parse', f'{head}^{{tree}}').decode().strip())
+            listing = snapshot_git(private, 'cat-file', '--batch-check',
+                                   input=f'{old}\n{old_blob}\n'.encode()).decode()
+            self.assertEqual(listing.splitlines(), [f'{old} missing', f'{old_blob} missing'])
+            self.assertFalse((private / '.git/objects/info/alternates').exists())
 
     def test_packaging_uses_the_build_owned_output_record(self):
         with tempfile.TemporaryDirectory() as directory:

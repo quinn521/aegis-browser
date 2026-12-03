@@ -363,7 +363,63 @@ def sealed_package(root):
 
 
 class PrivateSnapshotDelivery(unittest.TestCase):
-    @unittest.skipUnless(os.name == 'posix', 'Private Android outputs use POSIX account isolation')
+    def test_invalid_private_storage_leaves_no_delivery_output_or_signing_slot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, storage, shared = root / 'site', root / 'private', root / 'shared'
+            (site / 'src').mkdir(parents=True)
+            storage.mkdir(mode=0o700)
+            shared.mkdir()
+            alias = root / 'alias'
+            alias.symlink_to(storage, target_is_directory=True)
+            inside = site / 'private'
+            inside.mkdir(mode=0o700)
+            readonly = root / 'readonly'
+            readonly.mkdir(mode=0o700)
+            readonly.chmod(0o500)
+            exposed = root / 'exposed'
+            exposed.mkdir(mode=0o700)
+            exposed.chmod(0o750)
+            untrusted = root / 'untrusted'
+            untrusted.mkdir()
+            untrusted.chmod(0o777)
+            nested = untrusted / 'private'
+            nested.mkdir(mode=0o700)
+            out = site / 'src/out/AegisAndroidDelivery-41-1'
+            producer = {'source': {'sha': SHA, 'version': VERSION, 'build': BUILD}, 'runId': '41'}
+            rows = (
+                (None, '0', 'Set AEGIS_ANDROID_PRIVATE_BUILD_ROOT'),
+                ('', '0', 'Set AEGIS_ANDROID_PRIVATE_BUILD_ROOT'),
+                (root / 'absent', '0', 'existing.*AEGIS_ANDROID_PRIVATE_BUILD_ROOT'),
+                (alias, '0', 'physical.*AEGIS_ANDROID_PRIVATE_BUILD_ROOT'),
+                (readonly, '0', 'permit creating build jobs' if os.geteuid() != 0 else 'distinct maintenance'),
+                (exposed, '0', 'private job directory'),
+                (nested, '0', 'Untrusted tool snapshot directory'),
+                (inside, '0', 'outside the Chromium installation'),
+                (storage, '-1', 'nonnegative GiB count'),
+                (storage, 'bad', 'nonnegative GiB count'),
+                (storage, '1', 'free-space reserve'),
+                (storage, '0', 'distinct maintenance and unprivileged build accounts'),
+            )
+            for path, reserve, error in rows:
+                env = {'AEGIS_ANDROID_HANDOFF_ROOT': str(shared), 'AEGIS_ANDROID_MIN_FREE_GB': reserve}
+                if path is not None:
+                    env['AEGIS_ANDROID_PRIVATE_BUILD_ROOT'] = str(path)
+                with (self.subTest(path=path, reserve=reserve), mock.patch.dict(os.environ, env, clear=True),
+                      mock.patch.object(delivery.build_snapshots, 'preflight_private_build'),
+                      mock.patch.object(delivery.build_snapshots, 'admit_registered_sync'),
+                      mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/']),
+                      mock.patch.object(delivery.signer_inputs, 'open_new_spool') as allocate,
+                      mock.patch.object(delivery.shutil, 'disk_usage', return_value=mock.Mock(free=0)),
+                      mock.patch.object(delivery.subprocess, 'run') as compile_command):
+                    with self.assertRaisesRegex(ValueError, error):
+                        delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, site, out, None)
+                    allocate.assert_not_called()
+                    compile_command.assert_not_called()
+                    self.assertFalse(out.parent.exists())
+                    self.assertEqual(list(shared.iterdir()), [])
+
+    @unittest.skipUnless(os.name == 'posix' and os.geteuid() != 0, 'Private Android builds require an unprivileged POSIX owner')
     def test_handoff_hashes_the_retained_private_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -379,6 +435,21 @@ class PrivateSnapshotDelivery(unittest.TestCase):
             job.mkdir(mode=0o700)
             private_out = job / 'src/out/AegisAndroidDelivery-41-1'
             identity = {'sha': SHA, 'version': VERSION, 'build': BUILD}
+            lstat = Path.lstat
+            check_storage = delivery.require_private_build_storage
+
+            def donor_lstat(path):
+                metadata = lstat(path)
+                if path == site / 'src':
+                    fields = list(metadata)
+                    fields[4] = os.geteuid() + 1
+                    return os.stat_result(fields)
+                return metadata
+
+            def split_account_storage(site):
+                with mock.patch.object(Path, 'lstat', donor_lstat):
+                    check_storage(site)
+
             def compile_fixture(*args, **kwargs):
                 (private_out / 'apks').mkdir(parents=True)
                 (private_out / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
@@ -389,9 +460,12 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                 (out / 'apks').mkdir(parents=True)
                 (out / 'apks/ChromePublic.aab').write_bytes(b'injected public output')
             with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage),
+                                              'AEGIS_ANDROID_MIN_FREE_GB': '1',
                                               'AEGIS_ANDROID_HANDOFF_ROOT': str(shared)}),
                   mock.patch.object(delivery.build_snapshots, 'preflight_private_build'),
                   mock.patch.object(delivery.build_snapshots, 'admit_registered_sync'),
+                  mock.patch.object(delivery, 'require_private_build_storage', side_effect=split_account_storage),
+                  mock.patch.object(shutil, 'disk_usage', return_value=mock.Mock(free=1024**3)) as capacity,
                   mock.patch.object(delivery.subprocess, 'run', side_effect=compile_fixture),
                   mock.patch.object(delivery, 'source_identity', return_value=identity),
                   mock.patch.object(delivery, 'chromium_trees', side_effect=lambda path:
@@ -400,6 +474,7 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                 handoff = delivery.compile_locked_bundle(
                     {**simple('Package', 'Alpha'), 'signing_route': 'operator-vm'},
                     {'source': identity, 'runId': '41'}, site, out, None)
+            capacity.assert_called_once_with(storage)
             expected = archive.sha256(private_out / 'apks/ChromePublic.aab')
             self.assertEqual(handoff['sha256'], {'unsigned.aab': expected})
             self.assertEqual(archive.sha256(shared / '41-1/unsigned.aab'), expected)
@@ -412,12 +487,106 @@ class DeliveryCommandMatrix(unittest.TestCase):
         # Snapshot ownership and hostile source mutation have separate fixtures.
         resolver = mock.patch.object(delivery, 'private_producer_output',
                                      side_effect=lambda site, output: (site, output))
-        resolver.start()
+        self.resolve_private_output = resolver.start()
         self.addCleanup(resolver.stop)
+        storage = mock.patch.object(delivery, 'require_private_build_storage')
+        storage.start()
+        self.addCleanup(storage.stop)
         for boundary in ('preflight_private_build', 'admit_registered_sync'):
             admission = mock.patch.object(delivery.build_snapshots, boundary)
             admission.start()
             self.addCleanup(admission.stop)
+
+    def public_owner_fixture(self, out):
+        out.mkdir(mode=0o755, parents=True)
+        marker = out / '.aegis-build-owner'
+        marker.touch(mode=0o644)
+        marker.write_text(f'41\n{SHA}\n')
+        return marker
+
+    def private_bundle_fixture(self, site, out, *, with_bundle=True):
+        job = site / 'fixture-private-job'
+        private_out = job / 'src/out' / out.name
+        (private_out / 'apks').mkdir(parents=True)
+        (private_out / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
+        aab = private_out / 'apks/ChromePublic.aab'
+        if with_bundle:
+            with zipfile.ZipFile(aab, 'x') as bundle:
+                bundle.writestr('BundleConfig.pb', b'fixture')
+        self.resolve_private_output.side_effect = None
+        self.resolve_private_output.return_value = (job, private_out)
+        return aab
+
+    def test_existing_output_cannot_be_claimed_or_allocate_a_signing_slot(self):
+        for contents in ('foreign file', 'empty', 'extra with marker', 'wrong marker', 'symlink marker',
+                         'hardlinked marker', 'writable marker', 'writable directory', 'symlink directory'):
+            with self.subTest(contents=contents), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                site, shared = root / 'site', root / 'shared'
+                shared.mkdir()
+                out = site / 'src/out/AegisAndroidDelivery-41-1'
+                actual = root / 'other' if contents == 'symlink directory' else out
+                actual.mkdir(mode=0o755, parents=True)
+                marker = actual / '.aegis-build-owner'
+                expected = f'41\n{SHA}\n'
+                if contents in ('foreign file', 'extra with marker'):
+                    (actual / 'evidence').write_bytes(b'untouched evidence')
+                if contents in ('symlink marker', 'hardlinked marker'):
+                    target = root / 'other-marker'
+                    target.touch(mode=0o644)
+                    target.write_text(expected)
+                    if contents == 'symlink marker':
+                        marker.symlink_to(target)
+                    else:
+                        os.link(target, marker)
+                elif contents not in ('foreign file', 'empty'):
+                    marker.touch(mode=0o644)
+                    marker.write_text('wrong\n' if contents == 'wrong marker' else expected)
+                if contents == 'writable directory':
+                    actual.chmod(0o770)
+                if contents == 'writable marker':
+                    marker.chmod(0o660)
+                if contents == 'symlink directory':
+                    out.parent.mkdir(parents=True)
+                    out.symlink_to(actual, target_is_directory=True)
+                before = {path.name: (path.lstat(), path.read_bytes()) for path in actual.iterdir()}
+                producer = {'source': {'sha': SHA, 'version': VERSION, 'build': BUILD}, 'runId': '41'}
+                with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': str(shared)}),
+                      mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/']),
+                      mock.patch.object(delivery.signer_inputs, 'open_new_spool') as allocate,
+                      mock.patch.object(delivery.subprocess, 'run') as compile_command):
+                    with self.assertRaisesRegex(ValueError, 'ownership|lifecycle marker'):
+                        delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, site, out, None)
+                    allocate.assert_not_called()
+                    compile_command.assert_not_called()
+                after = {path.name: (path.lstat(), path.read_bytes()) for path in actual.iterdir()}
+                self.assertEqual({name: (row.st_ino, row.st_mode, data) for name, (row, data) in before.items()},
+                                 {name: (row.st_ino, row.st_mode, data) for name, (row, data) in after.items()})
+
+    def test_failed_split_build_retains_its_marker_and_slot_without_reserving(self):
+        with tempfile.TemporaryDirectory() as directory:
+            site = Path(directory).resolve()
+            out = site / 'src/out/AegisAndroidDelivery-41-1'
+            out.parent.mkdir(parents=True)
+            share = site / 'share'
+            share.mkdir()
+            producer = {'source': {'sha': SHA, 'version': VERSION, 'build': BUILD}, 'runId': '41'}
+            with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': str(share)}),
+                  mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/']),
+                  mock.patch.object(delivery.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'build')) as build):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, site, out, None)
+                marker = out / '.aegis-build-owner'
+                original = marker.stat()
+                self.assertEqual(marker.read_text(), f'41\n{SHA}\n')
+                self.assertEqual(list(out.iterdir()), [marker])
+                self.assertEqual(list((share / '41-1').iterdir()), [])
+                self.assertIsNone(delivery.published_reservation(site, 41))
+                with self.assertRaises(FileExistsError):
+                    delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, site, out, None)
+                build.assert_called_once()
+                self.assertTrue(os.path.samestat(original, marker.stat()))
+                self.assertEqual(original.st_mtime_ns, marker.stat().st_mtime_ns)
 
     def test_query_record_and_play_stage_matrix(self):
         admitted = simple('发布核对 / Release Wait', 'Release')
@@ -971,12 +1140,12 @@ class DeliveryCommandMatrix(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
             out = root / 'src/out/AegisAndroidDelivery-41-1'
-            (out / 'apks').mkdir(parents=True)
+            owner = self.public_owner_fixture(out)
+            aab = self.private_bundle_fixture(root, out, with_bundle=False)
             identity = {'sha': SHA, 'version': VERSION, 'build': BUILD}
             producer = {'source': identity, 'runId': '41'}
             alpha = simple('Package', 'Alpha')
-            owner = out / '.aegis-build-owner'
-            owner.write_text(f'41\n{SHA}\n')
+            initial_owner = owner.stat()
             with (mock.patch.object(delivery.subprocess, 'run'),
                   mock.patch.object(delivery, 'source_identity', return_value=identity),
                   mock.patch.dict(os.environ, {}, clear=True)):
@@ -988,7 +1157,6 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     delivery.compile_locked_bundle(vm, producer, root, out, None)
                 spool = root / 'shared'
                 spool.mkdir()
-                aab = out / 'apks/ChromePublic.aab'
                 with zipfile.ZipFile(aab, 'x') as bundle:
                     bundle.writestr('BundleConfig.pb', b'fixture')
                 with mock.patch.object(delivery, 'chromium_trees', return_value={'chromium': SHA, 'v8': TREE}):
@@ -1004,6 +1172,9 @@ class DeliveryCommandMatrix(unittest.TestCase):
                           mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['vm-share', '/'])):
                         handoff = delivery.compile_locked_bundle(vm, producer, root, out, None)
                 self.assertEqual(archive.sha256(spool / '41-1/unsigned.aab'), handoff['sha256']['unsigned.aab'])
+                self.assertEqual(list(out.iterdir()), [owner])
+                self.assertTrue(os.path.samestat(initial_owner, owner.stat()))
+                self.assertEqual(initial_owner.st_mtime_ns, owner.stat().st_mtime_ns)
                 delivery.site_locks.require_unreserved_checkout(root)
 
     def test_replaced_signing_share_gets_no_files_or_reservation_markers(self):
@@ -1011,10 +1182,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp).resolve()
                 out = root / 'src/out/AegisAndroidDelivery-41-1'
-                (out / 'apks').mkdir(parents=True)
-                (out / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
-                with zipfile.ZipFile(out / 'apks/ChromePublic.aab', 'x') as bundle:
-                    bundle.writestr('BundleConfig.pb', b'fixture')
+                self.public_owner_fixture(out)
+                self.private_bundle_fixture(root, out)
                 shared = root / 'shared'
                 shared.mkdir()
                 identity = {'sha': SHA, 'version': VERSION, 'build': BUILD}
@@ -1050,10 +1219,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
             with self.subTest(shared=shared), tempfile.TemporaryDirectory() as temp:
                 site = Path(temp).resolve()
                 out = site / 'src/out/AegisAndroidDelivery-41-1'
-                (out / 'apks').mkdir(parents=True)
-                (out / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
-                with zipfile.ZipFile(out / 'apks/ChromePublic.aab', 'x') as bundle:
-                    bundle.writestr('BundleConfig.pb', b'fixture')
+                self.public_owner_fixture(out)
+                aab = self.private_bundle_fixture(site, out)
                 share = site / 'shared'
                 share.mkdir()
                 env = {'AEGIS_ANDROID_HANDOFF_ROOT': str(share)} if shared else {}
@@ -1078,7 +1245,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 self.assertEqual(list(out.parent.iterdir()), [])
                 self.assertEqual(list(original.glob('.aegis-output-binding-*')), [])
                 self.assertEqual(list(share.glob('.aegis-handoff-binding-*')), [])
-                self.assertTrue((original / out.name / 'apks/ChromePublic.aab').is_file())
+                self.assertEqual(list((original / out.name).iterdir()), [original / out.name / '.aegis-build-owner'])
+                self.assertTrue(aab.is_file())
 
     def test_compile_refuses_a_replaced_site_lock_on_both_handoff_routes(self):
         for route in ('local', 'operator-vm'):
@@ -1086,10 +1254,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 with self.subTest(route=route, phase=phase), tempfile.TemporaryDirectory() as temp:
                     site = Path(temp).resolve()
                     out = site / 'src/out/AegisAndroidDelivery-41-1'
-                    (out / 'apks').mkdir(parents=True)
-                    (out / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
-                    with zipfile.ZipFile(out / 'apks/ChromePublic.aab', 'x') as bundle:
-                        bundle.writestr('BundleConfig.pb', b'fixture')
+                    self.public_owner_fixture(out)
+                    self.private_bundle_fixture(site, out)
                     share = site / 'shared'
                     share.mkdir()
                     env = {'AEGIS_ANDROID_HANDOFF_ROOT': str(share)} if route == 'operator-vm' else {}
@@ -1509,12 +1675,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             site = Path(temp).resolve()
             out = site / 'src/out/AegisAndroidDelivery-41-1'
-            (out / 'apks').mkdir(parents=True)
-            owner = out / '.aegis-build-owner'
-            owner.write_text(f'41\n{SHA}\n')
-            aab = out / 'apks/ChromePublic.aab'
-            with zipfile.ZipFile(aab, 'x') as bundle:
-                bundle.writestr('BundleConfig.pb', b'fixture')
+            owner = self.public_owner_fixture(out)
+            aab = self.private_bundle_fixture(site, out)
             digest = archive.sha256(aab)
             plan = simple('Package', 'Alpha')
             identity = {'sha': SHA, 'version': VERSION, 'build': BUILD}

@@ -266,6 +266,8 @@ const selectsAndroid = path => path.startsWith('apps/browser/patches-android/')
   || path === 'apps/browser/scripts/seed-webui-patch.sh'
   || path === 'apps/browser/scripts/seed-overlay-patch.sh'
   || path === 'apps/browser/scripts/apply-patches.sh'
+  // Status also resolves retained Android outputs before checking source lineage.
+  || path === 'apps/browser/scripts/status.sh'
   || path === 'apps/browser/scripts/fetch-chromium-detached.sh'
   || path === 'apps/browser/scripts/fix-vpython-network.sh'
   || path === 'apps/browser/scripts/local-pypi-proxy.py'

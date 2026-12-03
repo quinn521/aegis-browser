@@ -561,6 +561,55 @@ def require_producer_file(path):
             'Android compile output is missing, aliased or outside the size limit')
 
 
+def require_private_build_storage(site):
+    configured = os.environ.get('AEGIS_ANDROID_PRIVATE_BUILD_ROOT')
+    require(configured, 'Set AEGIS_ANDROID_PRIVATE_BUILD_ROOT to a build-owned private Android snapshot directory')
+    requested = Path(configured)
+    try:
+        parent = site_locks.private_job_directory(requested)
+    except FileNotFoundError as error:
+        raise ValueError('Use an existing directory for AEGIS_ANDROID_PRIVATE_BUILD_ROOT') from error
+    require(requested == parent, 'Use a physical absolute directory for AEGIS_ANDROID_PRIVATE_BUILD_ROOT')
+    require(os.access(parent, os.W_OK | os.X_OK), 'Private Android storage must permit creating build jobs')
+    try:
+        minimum_free_gib = int(os.environ.get('AEGIS_ANDROID_MIN_FREE_GB', '80'))
+    except ValueError as error:
+        raise ValueError('Private Android free-space reserve must be a nonnegative GiB count') from error
+    require(minimum_free_gib >= 0, 'Private Android free-space reserve must be a nonnegative GiB count')
+    build_snapshots.require_free_space(parent, minimum_free_gib * 1024**3)
+    source = site / 'src'
+    metadata = source.lstat()
+    require(stat.S_ISDIR(metadata.st_mode), 'Private builds require the physical registered source directory')
+    site_locks.require_external_snapshot(parent, site, source)
+    require(os.name == 'posix' and os.geteuid() not in (0, metadata.st_uid),
+            'Private builds require distinct maintenance and unprivileged build accounts')
+
+
+def prepare_delivery_output(output_fd, output, run_id, sha):
+    marker = '.aegis-build-owner'
+    try:
+        os.mkdir(output.name, 0o755, dir_fd=output_fd)
+        created = True
+    except FileExistsError:
+        created = False
+    error = 'Delivery requires an empty registered output with only its admitted lifecycle marker'
+    entry = entry_at(output_fd, output.name)
+    require(entry and stat.S_ISDIR(entry.st_mode) and entry.st_uid == os.geteuid() and not entry.st_mode & 0o022, error)
+    with signer_inputs.open_directory(output.name, dir_fd=output_fd) as fd:
+        require(os.path.samestat(entry, os.fstat(fd)), error)
+        if created:
+            require(not os.listdir(fd), error)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            with os.fdopen(os.open(marker, flags, 0o644, dir_fd=fd), 'w', encoding='ascii') as stream:
+                stream.write(f'{run_id}\n{sha}\n')
+        require(os.listdir(fd) == [marker], error)
+        ownership = entry_at(fd, marker)
+        require(ownership and ownership.st_uid == entry.st_uid and ownership.st_nlink == 1
+                and not ownership.st_mode & 0o022, error)
+        check_owner_at(fd, marker, run_id, sha)
+        require(os.path.samestat(entry, output.lstat()), error)
+
+
 def compile_bundle(plan, *, outputs=None):
     producer = producer_identity(plan)
     identity = producer['source']
@@ -574,9 +623,9 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
     identity = producer['source']
     operator_vm = plan.get('signing_route') == 'operator-vm'
     require(not operator_vm or os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'), 'The operator VM requires a handoff spool')
-    # Do not reserve signing storage for a build this prerequisite cannot admit.
     driver = build_snapshots.preflight_private_build()
     build_snapshots.admit_registered_sync(chromium, lock_fd, driver)
+    require_private_build_storage(chromium)
     spool, spool_identity = producer_spool(producer['runId'])
     with ExitStack() as directories:
         out.parent.mkdir(exist_ok=True)
@@ -591,6 +640,12 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
                         'Android signing handoff mount changed during compilation')
 
             require_current_share()
+
+        # Keep lifecycle evidence in the registered output. Build bytes stay private.
+        require_output_mount(out, output_fd)
+        prepare_delivery_output(output_fd, out, producer['runId'], identity['sha'])
+        if spool is not None:
+            require_current_share()
             slot_fd = directories.enter_context(signer_inputs.open_new_spool(spool, root_fd))
 
             def require_current_spool():
@@ -602,15 +657,6 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
         env = {**os.environ, 'CHROMIUM_ROOT': str(chromium), 'OUT_DIR': str(out),
                'AEGIS_ANDROID_VERSION_NAME': identity['version'], 'AEGIS_ANDROID_VERSION_CODE': identity['build'],
                'AEGIS_ANDROID_DELIVERY_MARKER': '1'}
-        # Keep a lifecycle marker at the registered output for interrupted-job
-        # recovery. Compiler inputs and artifacts remain in the private job.
-        out.mkdir(exist_ok=True)
-        marker = out / '.aegis-build-owner'
-        if os.path.lexists(marker):
-            require_producer_output(out, producer['runId'], identity['sha'], '.aegis-build-owner')
-        else:
-            with marker.open('x') as stream:
-                stream.write(f"{producer['runId']}\n{identity['sha']}\n")
         if lock_fd is not None:
             env['AEGIS_CHROMIUM_SITE_LOCK_FD'] = str(lock_fd)
             env['AEGIS_CHROMIUM_SITE_LOCK_MODE'] = 'exclusive'
