@@ -439,6 +439,32 @@ class SnapshotTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'authenticated directory'):
                 payload_digest(job, ['src/compiler'])
 
+    def test_payload_digest_accepts_internal_dangling_links_and_binds_link_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory).resolve()
+            root = job / 'src/ndk'
+            root.mkdir(parents=True)
+            link = root / 'libc++.so'
+            link.symlink_to('libc++_shared.so')
+            first = payload_digest(job, ['src/ndk'])
+            link.unlink()
+            link.symlink_to('other-missing.so')
+            self.assertNotEqual(first, payload_digest(job, ['src/ndk']))
+            link.unlink()
+            link.symlink_to('../outside-missing.so')
+            with self.assertRaisesRegex(ValueError, 'authenticated directory'):
+                payload_digest(job, ['src/ndk'])
+            link.unlink()
+            # Resolving existing ancestors still catches an indirect escape.
+            outside = job / 'outside'
+            outside.mkdir()
+            (root / 'redirect').symlink_to(outside, target_is_directory=True)
+            link.symlink_to('redirect/missing')
+            with self.assertRaisesRegex(ValueError, 'authenticated directory'):
+                payload_digest(job, ['src/ndk'])
+            with self.assertRaisesRegex(ValueError, 'physical private payload'):
+                payload_digest(job, ['src/ndk/redirect'])
+
     def test_run_build_refreshes_sealed_context_and_revalidates_before_recording(self):
         original_run = subprocess.run
         for tampering in (None, 'src/compiler-clang/binary', 'src/buildtools/linux64/gn'):
@@ -458,11 +484,13 @@ class SnapshotTests(unittest.TestCase):
                     sealed = json.loads((fixture.job / 'origin.json').read_bytes())
                     self.assertEqual(sealed['buildInputsSha256'], snapshots.receipt_digest(sealed['buildInputs']))
                     self.assertEqual(options['env']['AEGIS_ANDROID_PRIVATE_JOB'], str(fixture.job))
+                    self.assertEqual(options['env']['CHROMIUM_BUILDTOOLS_PATH'], str(fixture.job / 'src/buildtools'))
                     if tampering:
                         (fixture.job / tampering).write_bytes(b'compiler changed during compilation')
                     return subprocess.CompletedProcess(command, 0)
 
-                with (self.verification_environment(fixture),
+                with (patch.dict(os.environ, {'CHROMIUM_BUILDTOOLS_PATH': '/hostile/outside/buildtools'}),
+                      self.verification_environment(fixture),
                       patch('android_build_snapshot.trusted_build_directory'),
                       patch('android_build_snapshot.trusted_program', side_effect=str),
                       patch('android_build_snapshot.check_site_lock'),
@@ -481,6 +509,57 @@ class SnapshotTests(unittest.TestCase):
                     self.assertEqual(len(contexts), 2)
                     self.assertNotIn('buildInputs', contexts[0])
                     self.assertIn('buildInputs', contexts[1])
+
+    def test_build_script_uses_snapshot_gn_despite_hostile_overrides(self):
+        """Exercise shell command selection; validation/Ninja are fixture stubs."""
+        for bundle in (False, True):
+            with self.subTest(bundle=bundle), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                browser, job, tools = root / 'browser', root / 'job', root / 'bin'
+                scripts = browser / 'scripts'
+                scripts.mkdir(parents=True)
+                (browser / 'args').mkdir()
+                (browser / 'args/aegis-android.gn').write_text('is_debug = false\n')
+                original = Path(__file__).resolve().parents[1] / 'build-android.sh'
+                shutil.copyfile(original, scripts / original.name)
+                (scripts / 'common.sh').write_text('''ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SRC="$CHROMIUM_ROOT/src"
+VERSION_FILE="$ROOT_DIR/version"
+read_pinned_value() { echo 153.0.0.0; }
+ensure_depot_tools_on_path() { :; }
+configure_delivery_ccache() { :; }
+''')
+                gn = job / 'src/buildtools/linux64/gn'
+                gn.parent.mkdir(parents=True)
+                gn.write_text('#!/bin/sh\nprintf "%s\\n" "$CHROMIUM_BUILDTOOLS_PATH" > "$GN_USED"\n')
+                gn.chmod(0o755)
+                (job / '.gclient').write_text("target_os = ['android']\n")
+                tools.mkdir()
+                for name, body in {
+                        'uname': 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac',
+                        'python3': 'exit 0',
+                        'autoninja': 'echo fixture-stopped-before-compile >&2; exit 23',
+                        'gn': 'touch "$HOSTILE_GN_USED"; exit 99'}.items():
+                    tool = tools / name
+                    tool.write_text('#!/bin/sh\n' + body + '\n')
+                    tool.chmod(0o755)
+                outside = root / 'outside/linux64'
+                outside.mkdir(parents=True)
+                shutil.copyfile(tools / 'gn', outside / 'gn')
+                (outside / 'gn').chmod(0o755)
+                env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
+                           CHROMIUM_ROOT=str(job), AEGIS_ANDROID_PRIVATE_JOB=str(job),
+                           AEGIS_ANDROID_MIN_FREE_GB='0', CHROMIUM_BUILDTOOLS_PATH=str(outside.parent),
+                           GN_USED=str(root / 'private-gn-used'), HOSTILE_GN_USED=str(root / 'hostile-gn-used'),
+                           GITHUB_RUN_ID='41', GITHUB_RUN_ATTEMPT='1', GITHUB_SHA='a' * 40,
+                           AEGIS_ANDROID_VERSION_NAME='0.8.0', AEGIS_ANDROID_VERSION_CODE='41')
+                env['OUT_DIR'] = str(job / 'src/out' / ('AegisAndroidDelivery-41-1' if bundle else 'AegisAndroid'))
+                command = ['bash', str(scripts / original.name)] + (['--app-bundle', 'beta'] if bundle else [])
+                result = subprocess.run(command, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
+                self.assertIn('fixture-stopped-before-compile', result.stderr)
+                self.assertEqual((root / 'private-gn-used').read_text().strip(), str(job / 'src/buildtools'))
+                self.assertFalse((root / 'hostile-gn-used').exists())
 
     def test_private_source_verifier_reads_fresh_context_and_restores_lease_descriptor(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1,9 +1,11 @@
 """真实小型 Git 仓库验证源码门禁，不启动 Chromium 编译。"""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess  # nosec B404 - 使用参数数组且不启用 shell。
+import sys
 import tempfile
 import unittest
 
@@ -15,6 +17,40 @@ spec.loader.exec_module(check)
 
 
 class SourceTests(unittest.TestCase):
+    def test_private_verifier_cli_imports_in_a_clean_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / 'src'
+            source.mkdir()
+            context = root / 'context.json'
+            context.write_text('{}')
+            (root / 'origin.json').write_text('{"different": true}')
+            environment = {name: os.environ[name] for name in ('PATH', 'TMPDIR', 'SYSTEMROOT') if name in os.environ}
+            environment['PYTHONDONTWRITEBYTECODE'] = '1'
+            for platform, expected in (
+                    ('android', 'Private verification context differs from its build-owned record'),
+                    ('desktop', 'Private Android context requires the Android verifier')):
+                with self.subTest(platform=platform):
+                    result = subprocess.run(
+                        [sys.executable, '-B', str(Path(__file__).with_name('verify-build-source.py').resolve()),
+                         '--source', str(source), '--platform', platform, '--private-context', str(context)],
+                        cwd=root, env=environment, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(expected, result.stderr)
+                    self.assertNotIn('ModuleNotFoundError', result.stderr)
+                    self.assertNotIn('No module named', result.stderr)
+            if os.name == 'posix':
+                # Matching context enters the real lease checker: a public job
+                # directory must fail its ownership/mode gate in this process.
+                (root / 'origin.json').write_text(context.read_text())
+                root.chmod(0o755)
+                result = subprocess.run(
+                    [sys.executable, '-B', str(Path(__file__).with_name('verify-build-source.py').resolve()),
+                     '--source', str(source), '--platform', 'android', '--private-context', str(context)],
+                    cwd=root, env=environment, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('Use a private job directory for tool snapshots', result.stderr)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

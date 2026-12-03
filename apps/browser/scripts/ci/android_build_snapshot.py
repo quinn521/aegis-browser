@@ -14,10 +14,16 @@ import argparse
 import runpy
 import sys
 
-from android_cipd import private_job_directory, require_external_snapshot, source_query
-from android_cipd import check_site_lock, trusted_build_directory
-from android_cipd import read_package_pins, required_packages, verify_installation
-from android_cipd import site_coordination, site_coordination_id
+if __package__:
+    from .android_cipd import private_job_directory, require_external_snapshot, source_query
+    from .android_cipd import check_site_lock, trusted_build_directory
+    from .android_cipd import read_package_pins, required_packages, verify_installation
+    from .android_cipd import site_coordination, site_coordination_id
+else:
+    from android_cipd import private_job_directory, require_external_snapshot, source_query
+    from android_cipd import check_site_lock, trusted_build_directory
+    from android_cipd import read_package_pins, required_packages, verify_installation
+    from android_cipd import site_coordination, site_coordination_id
 
 
 def git_environment():
@@ -290,6 +296,7 @@ def record_snapshot(site, output, job, verified):
 
 def retained_snapshot(site, output, parent):
     """Resolve a build-owned record without trusting public sidecar files."""
+    provenance = private_retirement_preflight(site, output, parent)
     path = registry_path(site, output, parent)
     with path.open('r', encoding='utf-8') as stream:
         metadata = os.fstat(stream.fileno())
@@ -302,6 +309,8 @@ def retained_snapshot(site, output, parent):
     elif record['site'] != str(site) or record['output'] != str(output):
         raise ValueError('Snapshot record belongs to another output')
     name = record.get('jobName', Path(record['job']).name)
+    if provenance is not None and (provenance.get('retired') is True or name != provenance['jobName']):
+        raise ValueError('Private registry differs from the retained job provenance')
     if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]*', name):
         raise ValueError('Snapshot job escaped private build storage')
     job = private_job_directory(Path(parent).resolve(strict=True) / name)
@@ -612,7 +621,9 @@ def payload_digest(job, directories):
                 entries.append((name, 'directory', mode))
                 pending.extend(path.iterdir())
             elif stat.S_ISLNK(metadata.st_mode):
-                if not path.resolve(strict=True).is_relative_to(root):
+                # CIPD authenticates the link text, including internal dangling
+                # NDK links. Resolve existing ancestors to retain escape checks.
+                if not path.resolve(strict=False).is_relative_to(root):
                     raise ValueError(f'Private payload link escapes its authenticated directory: {path}')
                 entries.append((name, 'symlink', mode, os.readlink(path)))
             elif stat.S_ISREG(metadata.st_mode):
@@ -875,7 +886,8 @@ def run_build(site, output, parent, command):
     verified = verify_private_inputs(job, site, source_verification, profile)
     context = seal_private_inputs(job, verified)
     environment = dict(os.environ, CHROMIUM_ROOT=str(job), OUT_DIR=str(private_out),
-                       AEGIS_ANDROID_PRIVATE_JOB=str(job))
+                       AEGIS_ANDROID_PRIVATE_JOB=str(job),
+                       CHROMIUM_BUILDTOOLS_PATH=str(job / 'src/buildtools'))
     subprocess.run(command, env=environment, check=True, pass_fds=(8,))
     final = verifier['verify_source'](job / 'src', browser=browser, platform='android', private_context=context)
     if final != source_verification:

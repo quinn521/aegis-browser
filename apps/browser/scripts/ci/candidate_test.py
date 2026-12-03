@@ -21,6 +21,27 @@ spec.loader.exec_module(ci)
 
 
 class CandidateTests(unittest.TestCase):
+    @unittest.skipUnless(ci.os.name == 'posix', 'Android candidate subprocess environment')
+    def test_android_child_uses_private_buildtools_despite_foreign_override(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / 'private/src'
+            gn = source / 'buildtools/linux64/gn'
+            gn.parent.mkdir(parents=True)
+            marker, hostile = root / 'private-gn', root / 'hostile-gn'
+            gn.write_text('#!/bin/sh\nprintf "%s\\n" "$CHROMIUM_BUILDTOOLS_PATH" > "$GN_USED"\n')
+            gn.chmod(0o755)
+            foreign = root / 'foreign/linux64/gn'
+            foreign.parent.mkdir(parents=True)
+            foreign.write_text('#!/bin/sh\ntouch "$HOSTILE_GN_USED"\nexit 99\n')
+            foreign.chmod(0o755)
+            with ((root / 'lease').open('w') as lease,
+                  patch.dict(ci.os.environ, {'CHROMIUM_BUILDTOOLS_PATH': str(foreign.parent.parent),
+                                            'GN_USED': str(marker), 'HOSTILE_GN_USED': str(hostile)})):
+                ci.run([gn, 'gen', root / 'out'], source, root / 'gn.log', root, 0, site_fd=lease.fileno())
+            self.assertEqual(marker.read_text().strip(), str(source / 'buildtools'))
+            self.assertFalse(hostile.exists())
+
     @unittest.skipUnless(ci.os.name == 'posix', 'Android candidate subprocess lock')
     def test_build_child_retains_site_lock_after_driver_exit(self):
         self.check_child_lease('build')

@@ -74,7 +74,7 @@ PYTHON
   SRC="$registered"
 fi
 snapshot_output=""
-if [[ -n "$packaging_site" && -n "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" ]]; then
+if [[ -n "$packaging_site" ]]; then
   OUT="$(python3 -ISB - "$OUT" "$SRC" <<'PY'
 import os
 from pathlib import Path
@@ -82,10 +82,23 @@ import sys
 output = Path(os.path.abspath(sys.argv[1]))
 parent = Path(sys.argv[2]) / 'out'
 if output == parent or not output.is_relative_to(parent):
-    raise SystemExit('Android snapshot output must be a strict child of src/out')
+    raise SystemExit('Android package OUT_DIR must be a strict child of src/out')
 print(output)
 PY
 )"
+  # The builder-owned record selects private packaging even if the caller lost
+  # its root variable and a stale public APK still exists.
+  private_record="$(python3 - "$ROOT_DIR/scripts/ci" "$packaging_site" "$OUT" "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from android_build_snapshot import private_retirement_preflight
+record = private_retirement_preflight(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+print('private' if record is not None else 'legacy')
+PY
+)"
+fi
+if [[ -n "$packaging_site" && ( "$private_record" == private || -n "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" ) ]]; then
   snapshot_output="$OUT"
   resolve_snapshot() {
     python3 "$ROOT_DIR/scripts/ci/android_build_snapshot.py" --site "$packaging_site" \

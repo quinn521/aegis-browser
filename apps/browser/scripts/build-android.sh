@@ -76,6 +76,10 @@ else
     --site "$CHROMIUM_ROOT" --output "$OUT" --parent "$AEGIS_ANDROID_PRIVATE_BUILD_ROOT" \
     -- bash "$ROOT_DIR/scripts/build-android.sh" "$@"
 fi
+# Select the authenticated snapshot tools even when the caller inherited a
+# depot_tools override from another checkout.
+export CHROMIUM_BUILDTOOLS_PATH="$SRC/buildtools"
+GN="$SRC/buildtools/linux64/gn"
 free_gb="$(df -Pk "$CHROMIUM_ROOT" 2>/dev/null | awk 'NR==2 {print int($4/1024/1024)}')"
 if [[ -n "$free_gb" && "$free_gb" -lt "$need_gb" ]]; then
   echo "磁盘只剩 ${free_gb}GB，Android 构建需要约 ${need_gb}GB。先腾空间。"
@@ -133,7 +137,7 @@ if [[ -n "$bundle_profile" ]]; then
     args="$(printf '%s\n%s' "$args" 'host_cpu = "x64"')"
   fi
   configure_delivery_ccache
-  gn gen "$OUT" --args="$args"
+  "$GN" gen "$OUT" --args="$args"
   autoninja -C "$OUT" chrome_public_bundle
   python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
     --private-context "$AEGIS_ANDROID_PRIVATE_JOB/origin.json"
@@ -153,7 +157,7 @@ ensure_depot_tools_on_path
 cd "$SRC"
 if [[ ! -f "$OUT/build.ninja" ]]; then
   echo "Generating $OUT with aegis-android.gn…"
-  gn gen "$OUT" --args="$(cat "$ARGS_FILE")"
+  "$GN" gen "$OUT" --args="$(cat "$ARGS_FILE")"
 fi
 
 echo "Building chrome_public_apk at $OUT…"

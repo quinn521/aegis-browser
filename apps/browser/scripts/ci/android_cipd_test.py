@@ -19,8 +19,9 @@ import zipfile
 import android_cipd as cipd
 
 
+@unittest.skipUnless(os.name == 'posix', 'Coordination requires POSIX UIDs and permission modes')
 class ProtectedCoordinationTests(unittest.TestCase):
-    """Portable contract checks; real DAC/bind attacks live in snapshot tests."""
+    """POSIX contract checks; real DAC/bind attacks live in snapshot tests."""
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -1753,13 +1754,17 @@ class AndroidCipdTests(unittest.TestCase):
     @unittest.skipIf(os.name == 'nt', 'POSIX CIPD deployment modes')
     def test_archived_symlink_is_bound_to_its_verified_target(self):
         link = self.directory / 'alias'
-        for target in (self.payload.name, '../external'):
+        for target in (self.payload.name, 'missing-internal-library.so', '../external'):
             with self.subTest(target=target):
                 pin = self.make_archive('example/link', self.payload, 0o444, link=target)
                 archive = self.site / (pin['instance_id'] + '.cipd')
                 link.symlink_to(target)
-                if target == self.payload.name:
+                if target != '../external':
                     self.assertIn('alias', cipd.verify_archive(archive, self.directory, pin))
+                    link.unlink()
+                    link.symlink_to('changed-missing-library.so')
+                    with self.assertRaisesRegex(ValueError, 'link differs'):
+                        cipd.verify_archive(archive, self.directory, pin)
                 else:
                     with self.assertRaisesRegex(ValueError, 'outside'):
                         cipd.verify_archive(archive, self.directory, pin)

@@ -144,12 +144,54 @@ from android_build_snapshot import record_snapshot
 site, job = map(Path, sys.argv[2:])
 record_snapshot(site, site / 'src/out/AegisAndroid', job, {'sourceVerified': True})
 PY
+mkdir -p "$PRIVATE_SITE/src/out/AegisAndroid/apks"
+printf 'stale-public-apk\n' > "$PRIVATE_SITE/src/out/AegisAndroid/apks/ChromePublic.apk"
+expect_failure 'Private provenance accepted stale public APK without its private root' \
+  'Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT' \
+  env -u AEGIS_ANDROID_PRIVATE_BUILD_ROOT PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$PRIVATE_SITE" \
+    DIST_DIR="$TEST_ROOT/private-dist" FAKE_NODE_REACHED="$TEST_ROOT/private-node" \
+    FAKE_NODE_MODE=success bash "$SCRIPT_DIR/package-android.sh"
+[[ ! -e "$TEST_ROOT/private-dist" && ! -e "$TEST_ROOT/private-node" ]] || fail 'Private fallback mutated dist or reached identity'
+mkdir -m 700 "$TEST_ROOT/wrong-private-storage"
+expect_failure 'Private provenance accepted a different root' \
+  'Restore the original AEGIS_ANDROID_PRIVATE_BUILD_ROOT' \
+  env CHROMIUM_ROOT="$PRIVATE_SITE" AEGIS_ANDROID_PRIVATE_BUILD_ROOT="$TEST_ROOT/wrong-private-storage" \
+    DIST_DIR="$TEST_ROOT/private-dist" bash "$SCRIPT_DIR/package-android.sh"
+mv "$PRIVATE_JOB" "$PRIVATE_STORAGE/saved-job"
+expect_failure 'Private provenance accepted a missing retained job' 'android-build-fixture' \
+  env CHROMIUM_ROOT="$PRIVATE_SITE" AEGIS_ANDROID_PRIVATE_BUILD_ROOT="$PRIVATE_STORAGE" \
+    DIST_DIR="$TEST_ROOT/private-dist" bash "$SCRIPT_DIR/package-android.sh"
+mv "$PRIVATE_STORAGE/saved-job" "$PRIVATE_JOB"
+python3 - "$SCRIPT_DIR/ci" "$PRIVATE_SITE" "$PRIVATE_STORAGE" <<'PY'
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from android_build_snapshot import registry_path
+site, storage = map(Path, sys.argv[2:])
+path = registry_path(site, site / 'src/out/AegisAndroid', storage)
+record = json.loads(path.read_bytes())
+record['jobName'] = 'android-build-other'
+path.write_text(json.dumps(record))
+PY
+expect_failure 'Private provenance accepted a mismatched retained job' 'retained job provenance' \
+  env CHROMIUM_ROOT="$PRIVATE_SITE" AEGIS_ANDROID_PRIVATE_BUILD_ROOT="$PRIVATE_STORAGE" \
+    DIST_DIR="$TEST_ROOT/private-dist" bash "$SCRIPT_DIR/package-android.sh"
+[[ ! -e "$TEST_ROOT/private-dist" && ! -e "$TEST_ROOT/private-node" ]] || fail 'Invalid private job mutated dist'
+python3 - "$SCRIPT_DIR/ci" "$PRIVATE_SITE" "$PRIVATE_JOB" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from android_build_snapshot import record_snapshot
+site, job = map(Path, sys.argv[2:])
+record_snapshot(site, site / 'src/out/AegisAndroid', job, {'sourceVerified': True})
+PY
 env PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$PRIVATE_SITE" \
   AEGIS_ANDROID_PRIVATE_BUILD_ROOT="$PRIVATE_STORAGE" \
   DIST_DIR="$TEST_ROOT/private-dist" FAKE_NODE_REACHED="$TEST_ROOT/private-node" \
   EXPECTED_CHROMIUM_SRC="$PRIVATE_JOB/src" FAKE_NODE_MODE=success \
   bash "$SCRIPT_DIR/package-android.sh" >/dev/null
-[[ ! -e "$PRIVATE_SITE/src/out" ]] || fail "Private packaging created public build output"
+[[ "$(cat "$PRIVATE_SITE/src/out/AegisAndroid/apks/ChromePublic.apk")" == stale-public-apk ]] || fail 'Private packaging changed stale public output'
 [[ "$(cat "$TEST_ROOT/private-dist/GCSA-aegis.apk")" == private-apk ]] || fail "Private APK was not packaged"
 
 SUCCESS_CASE="$TEST_ROOT/success-case"
