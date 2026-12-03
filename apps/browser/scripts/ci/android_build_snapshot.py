@@ -58,6 +58,8 @@ def import_git(source, destination):
     # Query object identity with the read-only Git driver. Never import donor
     # configuration, hooks, index flags, replace refs or executable filters.
     query = source_query(source, 'git')
+    if any(not row.startswith('H ') for row in query('-c', 'core.quotePath=true', 'ls-files', '-v').splitlines()):
+        raise ValueError(f'Android source index hides tracked files: {source}')
     head = query('rev-parse', '--verify', 'HEAD^{commit}')
     shallow = Path(query('rev-parse', '--path-format=absolute', '--git-path', 'shallow'))
     storage = Path(query('rev-parse', '--path-format=absolute', '--git-path', 'objects'))
@@ -227,6 +229,8 @@ def verify_private_inputs(job, site, verified, profile):
                                     Path(reference) if reference else None, shutil.which('git'), client, tools)
     for name in required:
         target = job / name
+        if target.resolve() != target:
+            raise ValueError(f'Private tool destination must be a physical directory: {target}')
         if target.is_dir() and not target.is_symlink():
             shutil.rmtree(target)
         elif os.path.lexists(target):

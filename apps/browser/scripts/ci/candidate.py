@@ -100,12 +100,13 @@ def verify_repository_indexes(source, *, android):
         guard = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
         guard['require_patch_v8'](source.parent, source / 'v8')
     for repository in (source, source / 'v8'):
-        if Path(git(repository, 'rev-parse', '--show-toplevel')).resolve() != repository:
+        query = guard['source_query'](repository, 'git') if android else lambda *args: git(repository, *args)
+        if Path(query('rev-parse', '--show-toplevel')).resolve() != repository:
             raise ValueError('构建依赖缺少独立 Git 来源，不能借用父仓库身份：' + str(repository))
         if android:
             # ls-files -v marks skip-worktree with S and assume-unchanged with lowercase.
             # Without -z, Git quotes paths containing newlines and other special bytes.
-            entries = git(repository, '-c', 'core.quotePath=true', 'ls-files', '-v')
+            entries = query('-c', 'core.quotePath=true', 'ls-files', '-v')
             for entry in entries.splitlines():
                 if not entry.startswith('H '):
                     raise ValueError(f'Android source index must expose all tracked files: {repository}: {entry}')
@@ -336,6 +337,7 @@ def candidate_checkout(lock, android, *, source=None):
             site['require_unreserved_checkout'](lock.parent)
             if source is not None:
                 site['registered_source_identity'](source, lock.parent)
+                verify_repository_indexes(lock.parent / 'src', android=True)
         lock.mkdir()
         try:
             yield site_fd
