@@ -1463,16 +1463,43 @@ final class AccessHostRecoveryWebKitTests: XCTestCase {
         let tab = try XCTUnwrap(browser.activeTab), sibling = try XCTUnwrap(other.activeTab)
         for tab in [tab, sibling] { arm(tab, host: host, port: 18_260, coordinator: coordinator) }
         let url = URL(string: "http://localhost:18261/page?terminal")!
+        let siblingURL = URL(string: "http://localhost:18261/page?sibling")!
         try await tab.prepareContentRulesForTests()
         try await sibling.prepareContentRulesForTests()
         let window = show(tab.webView), otherWindow = show(sibling.webView)
-        tab.load(url); sibling.load(URL(string: "http://localhost:18261/page?sibling")!)
         defer { window.isHidden = true; otherWindow.isHidden = true }
-        try await waitUntil(seconds: 10, {
-            attach(tab.webView, to: window); attach(sibling.webView, to: otherWindow)
-            return opener.transcript.components(separatedBy: "/pulse?terminal").count > 3
-                && opener.transcript.components(separatedBy: "/pulse?sibling").count > 3
-        }, message: opener.transcript)
+        tab.load(url); sibling.load(siblingURL)
+
+        func pulseCount(_ marker: String, in transcript: String) -> Int {
+            transcript.components(separatedBy: "GET /pulse?\(marker) ").count - 1
+        }
+        func isPageReady(_ page: BrowserTab, at expectedURL: URL, in window: UIWindow, marker: String) -> Bool {
+            let view = page.webView
+            attach(view, to: window)
+            return page.committedMainFrameURL == expectedURL && view.url == expectedURL && !page.isLoading && !view.isLoading
+                && pulseCount(marker, in: opener.transcript) >= 3
+        }
+        func readinessDetails(_ page: BrowserTab, marker: String) -> String {
+            "\(marker) visible URL: \(String(describing: page.webView.url)); "
+                + "committed URL: \(String(describing: page.committedMainFrameURL)); error: \(page.loadingError ?? "none"); "
+                + "managed pulses: \(pulseCount(marker, in: opener.transcript)); direct pulses: \(pulseCount(marker, in: origin.transcript))"
+        }
+        func waitForPageReadiness(seconds: Int, _ isReady: () -> Bool) async throws -> Bool {
+            let deadline = ContinuousClock.now + .seconds(seconds)
+            while !isReady(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            return isReady()
+        }
+        guard try await waitForPageReadiness(seconds: 10, {
+            let terminalReady = isPageReady(tab, at: url, in: window, marker: "terminal")
+            let siblingReady = isPageReady(sibling, at: siblingURL, in: otherWindow, marker: "sibling")
+            return terminalReady && siblingReady
+        }) else {
+            XCTFail("Both initial pages must commit and send three managed pulses before closing. "
+                + readinessDetails(tab, marker: "terminal") + ". " + readinessDetails(sibling, marker: "sibling"))
+            return
+        }
         let retainedView = tab.webView, store = tab.websiteDataStore, oldScope = tab.browsingScopeID
         var earlierView: WKWebView?
         var earlierWindow: UIWindow?
@@ -1485,26 +1512,13 @@ final class AccessHostRecoveryWebKitTests: XCTestCase {
             earlierWindow = attached
             let earlierURL = URL(string: "http://localhost:18261/page?earlier")!
             earlier.load(earlierURL)
-            let pulseRequest = "GET /pulse?earlier "
-            func isEarlierReady() -> Bool {
-                attach(earlier.webView, to: attached)
-                return earlier.committedMainFrameURL == earlierURL && earlier.webView.url == earlierURL
-                    && !earlier.isLoading && !earlier.webView.isLoading
+            guard try await waitForPageReadiness(seconds: 8, {
+                isPageReady(earlier, at: earlierURL, in: attached, marker: "earlier")
                     && earlier.browsingScopeID == oldScope && earlier.websiteDataStore === store
-                    && opener.transcript.components(separatedBy: pulseRequest).count - 1 >= 3
-            }
-            let deadline = ContinuousClock.now + .seconds(8)
-            while !isEarlierReady(), ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(30))
-            }
-            guard isEarlierReady() else {
-                let managed = opener.transcript.components(separatedBy: pulseRequest).count - 1
-                let direct = origin.transcript.components(separatedBy: pulseRequest).count - 1
+            }) else {
                 XCTFail("The earlier private page must commit and send three managed pulses before closing. "
-                    + "Visible URL: \(String(describing: earlier.webView.url)); "
-                    + "committed URL: \(String(describing: earlier.committedMainFrameURL)); "
-                    + "error: \(earlier.loadingError ?? "none"); managed pulses: \(managed); direct pulses: \(direct); "
-                    + "same scope: \(earlier.browsingScopeID == oldScope); same store: \(earlier.websiteDataStore === store)")
+                    + readinessDetails(earlier, marker: "earlier") + "; same scope: \(earlier.browsingScopeID == oldScope); "
+                    + "same store: \(earlier.websiteDataStore === store)")
                 return
             }
             earlierView = earlier.webView
@@ -1520,13 +1534,17 @@ final class AccessHostRecoveryWebKitTests: XCTestCase {
         } else { browser.close(tab.id) }
         XCTAssertTrue(tab.isDisposed)
         XCTAssertFalse(store.proxyConfigurations.isEmpty, "the retained document has not committed its terminal page yet")
+        let replacement: BrowserTab?
         if entry != .ordinary {
             browser.switchProfile(to: .privateMode)
-            let replacement = try XCTUnwrap(browser.activeTab)
-            XCTAssertNotEqual(replacement.browsingScopeID, oldScope)
-            arm(replacement, host: host, port: 18_260, coordinator: coordinator)
-            replacement.load(URL(string: "http://localhost:18261/page?replacement")!)
-            attach(replacement.webView, to: window)
+            let page = try XCTUnwrap(browser.activeTab)
+            XCTAssertNotEqual(page.browsingScopeID, oldScope)
+            arm(page, host: host, port: 18_260, coordinator: coordinator)
+            page.load(URL(string: "http://localhost:18261/page?replacement")!)
+            attach(page.webView, to: window)
+            replacement = page
+        } else {
+            replacement = nil
         }
         try await waitUntil(seconds: 10, {
             if let active = browser.activeTab { attach(active.webView, to: window) }
@@ -1565,13 +1583,23 @@ final class AccessHostRecoveryWebKitTests: XCTestCase {
             opener.transcript.components(separatedBy: "/pulse?sibling").count > siblingCount
         }, message: "存活的兄弟页面必须继续发送请求")
         XCTAssertFalse(sibling.websiteDataStore.proxyConfigurations.isEmpty)
-        if entry != .ordinary {
-            let replacement = try XCTUnwrap(browser.activeTab)
+        if let replacement {
             try await waitUntil { opener.transcript.contains("/pulse?replacement") }
             XCTAssertFalse(replacement.websiteDataStore === store)
             XCTAssertFalse(replacement.websiteDataStore.proxyConfigurations.isEmpty)
         }
-        withExtendedLifetime((browser, retainedView, earlierView)) {}
+        let survivingPages = [sibling, replacement].compactMap { $0 }
+        // Retain these views so cleanup must receive their inert document commits.
+        let survivingViews = survivingPages.map(\.webView)
+        var inertPages: Set<UUID> = []
+        for page in survivingPages {
+            let id = page.instanceID
+            page.afterCurrentDocumentBecomesInert { inertPages.insert(id) }
+        }
+        browser.closeWindow(); other.closeWindow()
+        try await waitUntil(seconds: 10, { inertPages.count == survivingPages.count },
+                            message: "The surviving fixture pages must report inert documents before the listener stops")
+        withExtendedLifetime((browser, retainedView, earlierView, survivingViews)) {}
     }
 
     func testOldInstanceCleanupCannotUnbindRestoredTabOrCancelItsRecoveryAndProbe() async throws {
