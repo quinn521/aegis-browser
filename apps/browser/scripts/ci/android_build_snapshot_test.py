@@ -495,7 +495,8 @@ class SnapshotTests(unittest.TestCase):
 
             sealed_origin = origin.read_bytes()
             for changes, diagnostic in (({'profile': 'internal'}, 'another profile'),
-                                        ({'sourceHead': '0' * 40}, 'Private source identity changed'),
+                                        ({'sourceHead': '0' * 40},
+                                         'Private input receipt differs from the admitted sourceHead'),
                                         ({'patchDirectory': 'other'}, 'sealed source: patchDirectory'),
                                         ({'verifiedCipdSha256': 'e' * 64}, 'CIPD receipt differs')):
                 with self.subTest(changes=changes):
