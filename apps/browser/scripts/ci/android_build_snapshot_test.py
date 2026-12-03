@@ -164,7 +164,7 @@ class SnapshotTests(unittest.TestCase):
             (repository / 'BUILD.gn').write_text(version + '\n')
         v8_base = self.cli_commit(v8, 'base')
         snapshot_git(source, 'update-index', '--add', '--cacheinfo', f'160000,{v8_base},v8')
-        (source / '.gitignore').write_text('/out/\n/buildtools/\n/third_party/\n')
+        (source / '.gitignore').write_text('/out/\n/buildtools/\n/third_party/\n/build/config/gclient_args.gni\n')
         base = self.cli_commit(source, 'base')
         snapshot_git(source, 'tag', version)
         for repository, directory, label in ((source, patches, 'Chromium'), (v8, patches / 'v8', 'V8')):
