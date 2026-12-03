@@ -1,6 +1,7 @@
 """Run the selected depot_tools sync with destination checks on each parsed DEPS."""
 from pathlib import Path, PurePosixPath
 import os
+import stat
 import sys
 import tarfile
 import zipfile
@@ -13,6 +14,7 @@ def guard_extraction(gclient, check_paths):
         site = Path(dependency.root.root_dir)
         directory = Path(dependency.output_dir).relative_to(site)
         folders, files = set(), []
+        archive_links = {}
 
         def admit(name, is_directory):
             relative = Path(name)
@@ -38,6 +40,7 @@ def guard_extraction(gclient, check_paths):
                                 or path in destinations):
                             raise ValueError(f'Unsafe GCS archive link: {member.name}')
                         links.add(path)
+                        archive_links[path] = (target, member.issym(), member.linkname)
                     elif path in links or not (member.isdir() or member.isreg()):
                         raise ValueError(f'Unsupported GCS archive member: {member.name}')
                     if member.isreg():
@@ -50,7 +53,41 @@ def guard_extraction(gclient, check_paths):
             with zipfile.ZipFile(artifact) as archive:
                 for member in archive.infolist():
                     admit(member.filename, member.is_dir())
-        check_paths(site, folders, files=files)
+        # A supported archive may already have installed its own links. Check
+        # those against this archive instead of treating them as fresh regular
+        # outputs. Hardlink targets must have no aliases outside this archive.
+        linked_regular = {target for target, symbolic, _ in archive_links.values() if not symbolic}
+        link_members = set(archive_links) | linked_regular
+        check_paths(site, folders | {str(directory / path.parent) for path in link_members},
+                    files=[item for item in files if Path(item[1]) not in link_members])
+        root = site / directory
+        if sys.platform.startswith('linux'):
+            from android_cipd import linux_mounts, require_owned_mount
+            mounts = list(linux_mounts())
+            for name in link_members:
+                installed = root / name
+                if installed.exists():
+                    require_owned_mount(installed, mounts, 'GCS archive output is mounted outside its site')
+        for name, (target, symbolic, spelling) in archive_links.items():
+            installed = root / name
+            if not os.path.lexists(installed):
+                continue
+            metadata = installed.lstat()
+            if symbolic:
+                if not stat.S_ISLNK(metadata.st_mode) or os.readlink(installed) != spelling:
+                    raise ValueError(f'Installed GCS link differs from the archive: {installed}')
+            elif (not stat.S_ISREG(metadata.st_mode) or not (root / target).is_file()
+                  or (root / target).is_symlink() or not installed.samefile(root / target)):
+                raise ValueError(f'Installed GCS hardlink differs from the archive: {installed}')
+        for name in linked_regular:
+            installed = root / name
+            if not os.path.lexists(installed):
+                continue
+            metadata = installed.lstat()
+            count = 1 + sum(not symbolic and target == name and os.path.lexists(root / link)
+                            for link, (target, symbolic, _) in archive_links.items())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != count:
+                raise ValueError(f'Installed GCS hardlink has an external alias: {installed}')
         return extract(dependency)
 
     gclient.GcsDependency._MaybeExtractArtifact = checked

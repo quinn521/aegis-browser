@@ -8,6 +8,8 @@
 
 ## 当前证据边界
 
+Android 构建需要独立的非特权构建账号，并设置 `AEGIS_ANDROID_PRIVATE_BUILD_ROOT`，指向注册 Chromium 站点之外、构建账号所有且权限为 `0700` 的既存目录。产品脚本、depot_tools 和 CIPD 核验程序应位于构建账号或受信管理员保护的目录。复制与核验期间持有站点锁，编译和产物摘要使用保留的私有源码及输出，打包通过构建账号保存的记录定位产物。旧 runner 启用这些入口前需要完成账号隔离。
+
 - Android 使用正式 Stable `155.0.8059.39`，桌面使用 `155.0.8059.40`。Android 保留独立的 `ci-pins/android.json` 与 `patches-android/` 输入。
 - 预留 application ID 为 `com.gcsa.aegis`；预留不证明已经形成有效包或 Play 身份。
 - 2026-10-09 源码候选为 Ver 2.2 (144)，versionCode `2002000144`，含276个Chromium补丁与3个V8补丁。完整Chromium重放通过，与已验证桌面源码仅有官方 `chrome/VERSION` 差异；共享Agent修复和桌面手势的平台限制均保留，不会在Android开启桌面手势。APK构建、签名、包身份及真机验收仍待完成。

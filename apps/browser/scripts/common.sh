@@ -73,7 +73,7 @@ configure_delivery_ccache() {
 
 # FD 8 keeps the lease through all child processes using this checkout.
 lock_chromium_cipd_site() {
-  local site_lock="$CHROMIUM_ROOT/.aegis-cipd.lock" mode="${1:-exclusive}"
+  local site_lock="$CHROMIUM_ROOT/.aegis-cipd.lock" mode="${1:-exclusive}" inspect_git="${2:-true}"
   if [[ -L "$site_lock" || ( -e "$site_lock" && ! -f "$site_lock" ) ]]; then
     echo "Invalid Chromium site lock: $site_lock" >&2
     exit 1
@@ -137,8 +137,8 @@ PYTHON
       python3 -ISB -c 'from pathlib import Path
 from runpy import run_path
 import sys
-run_path(sys.argv[1])["require_writable_site"](Path(sys.argv[2]))' \
-        "$ROOT_DIR/scripts/ci/android_cipd.py" "$physical_site"
+run_path(sys.argv[1])["require_writable_site"](Path(sys.argv[2]), inspect_git=sys.argv[3] == "true")' \
+        "$ROOT_DIR/scripts/ci/android_cipd.py" "$physical_site" "$inspect_git"
     else
       python3 -ISB -c 'from pathlib import Path
 from runpy import run_path

@@ -152,6 +152,8 @@ const candidateInputs = new Set([
   '.github/workflows/chromium-candidate.yml',
   'apps/browser/scripts/ci/candidate.py',
   'apps/browser/scripts/ci/candidate_test.py',
+  'apps/browser/scripts/ci/android_build_snapshot.py',
+  'apps/browser/scripts/ci/android_build_snapshot_test.py',
   'apps/browser/scripts/release-contract.py',
   'apps/browser/scripts/release-contract_test.py',
   'apps/browser/release-feature-contract.json',

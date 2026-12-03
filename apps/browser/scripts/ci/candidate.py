@@ -330,13 +330,12 @@ def candidate_checkout(lock, android, *, source=None):
     if android:
         site = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
         # The writer lease verifies the producer's nested mounts before disk and build-lock checks.
-        lease = site['chromium_site_lock'](lock.parent, exclusive=True)
+        lease = site['chromium_site_lock'](lock.parent, exclusive=True, inspect_git=False)
     with lease as site_fd:
         if android:
             site['require_unreserved_checkout'](lock.parent)
             if source is not None:
                 site['registered_source_identity'](source, lock.parent)
-                verify_repository_indexes(lock.parent / 'src', android=True)
         lock.mkdir()
         try:
             yield site_fd
@@ -374,7 +373,11 @@ def build(name, evidence, *, mac_upstream=False):
         minimum = max(30, int(config.get('minFreeGiB', 100)))
         lock = site / '.aegis-ci-lock'
         with candidate_checkout(lock, name == 'android', source=src) as site_fd:
+            registered_out = site / 'src/out' / out_name
             if name == 'android':
+                for directory in (registered_out, registered_out / '.aegis', registered_out / '.aegis-ci'):
+                    if directory.resolve() != directory or (directory.exists() and not directory.is_dir()):
+                        raise ValueError(f'Android candidate output requires a physical directory: {directory}')
                 src = site / 'src'
             out = src / 'out' / out_name
             if name == 'android':
@@ -400,15 +403,36 @@ def build(name, evidence, *, mac_upstream=False):
             for repo, revision in ((src, pin['commit']), (src / 'v8', v8_base)):
                 if git(repo, 'rev-parse', 'HEAD') == revision and shutil.disk_usage(repo).free < minimum * 1024**3:
                     raise ValueError(f'补丁源码盘可用空间不足：{repo}')
+            if name == 'android':
+                from android_build_snapshot import create_snapshot, registry_path
+                snapshot_parent = Path(os.environ['AEGIS_ANDROID_PRIVATE_BUILD_ROOT'])
+                snapshot_job = create_snapshot(site, snapshot_parent)
+                src = snapshot_job / 'src'
+                out = src / 'out' / out_name
+                verify_repository_indexes(src, android=True)
             apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log', site_fd=site_fd)
             source_tree = verify_tree(src, pin['commit'], patches)
             apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log', site_fd=site_fd)
             v8_tree = verify_tree(src / 'v8', v8_base, patches / 'v8')
+            if name == 'android':
+                from android_build_snapshot import verify_private_inputs
+                result['androidInputs'] = verify_private_inputs(snapshot_job, site,
+                    {'chromiumBase': pin['commit'], 'sourceHead': git(src, 'rev-parse', 'HEAD'),
+                     'chromiumTree': source_tree, 'v8Tree': v8_tree}, 'apk')
             out.mkdir(parents=True, exist_ok=True)
             tracking = out / '.aegis-ci'
             tracking.mkdir(exist_ok=True)
             counter = tracking / 'build-number.json'
             previous = json.loads(counter.read_text())['number'] if counter.exists() else 0
+            if name == 'android':
+                durable_counter = registry_path(site, site / 'android-build-counter', snapshot_parent)
+                if durable_counter.exists():
+                    previous = max(previous, json.loads(durable_counter.read_bytes())['number'])
+                legacy = registered_out / '.aegis-ci/build-number.json'
+                guards = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+                guards['require_sync_solutions'](site, [], files=[('src', str(legacy.relative_to(site / 'src')))])
+                if legacy.exists():
+                    previous = max(previous, json.loads(legacy.read_bytes())['number'])
             app_info = out / 'Aegis Browser.app/Contents/Info.plist'
             if name == 'mac' and app_info.exists():
                 built = plistlib.loads(app_info.read_bytes()).get('AegisProductVersion', '')
@@ -419,6 +443,8 @@ def build(name, evidence, *, mac_upstream=False):
             else:
                 version, number = contract.validate_version(src, BROWSER, previous, enforce_history=True, platform=name)
             write_json(counter, {'number': number, 'version': version, 'runId': run_id})
+            if name == 'android':
+                write_json(durable_counter, {'number': number, 'version': version, 'runId': run_id})
             result.update(chromium=pin, sourceHead=git(src, 'rev-parse', 'HEAD'), sourceTree=source_tree,
                           v8Tree=v8_tree, productVersion=version, status='building')
             write_json(state, result)

@@ -56,7 +56,21 @@ if [[ "$OUT" == "$requested_root/src/out/"* ]]; then
   OUT="$SRC/out/${OUT#"$requested_root/src/out/"}"
 fi
 # Keep the registered src stable through GN, Ninja and output verification.
-lock_chromium_cipd_site
+if [[ -n "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
+  python3 - "$ROOT_DIR/scripts/ci" "$AEGIS_ANDROID_PRIVATE_JOB" "$SRC" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from android_build_snapshot import check_snapshot_lease
+check_snapshot_lease(Path(sys.argv[2]), Path(sys.argv[3]), 8)
+PY
+else
+  lock_chromium_cipd_site exclusive false
+  : "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:?Set a build-owned private Android snapshot directory}"
+  exec python3 "$ROOT_DIR/scripts/ci/android_build_snapshot.py" \
+    --site "$CHROMIUM_ROOT" --output "$OUT" --parent "$AEGIS_ANDROID_PRIVATE_BUILD_ROOT" \
+    -- bash "$ROOT_DIR/scripts/build-android.sh" "$@"
+fi
 free_gb="$(df -Pk "$CHROMIUM_ROOT" 2>/dev/null | awk 'NR==2 {print int($4/1024/1024)}')"
 if [[ -n "$free_gb" && "$free_gb" -lt "$need_gb" ]]; then
   echo "磁盘只剩 ${free_gb}GB，Android 构建需要约 ${need_gb}GB。先腾空间。"

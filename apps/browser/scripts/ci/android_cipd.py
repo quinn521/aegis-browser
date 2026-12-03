@@ -132,7 +132,7 @@ def require_registered_mount_view(site, *paths, subtrees=False, mounts=None):
                     raise ValueError(f'Use the registered Android mount view for {site / nested}')
 
 
-def require_writable_site(site, *, checkout='src'):
+def require_writable_site(site, *, checkout='src', inspect_git=True):
     if sys.platform.startswith('linux'):
         site = site.resolve(strict=True)
         mounts = list(linux_mounts())
@@ -147,8 +147,9 @@ def require_writable_site(site, *, checkout='src'):
         # Patch writers can write throughout src. Inspect all nested file and
         # directory mounts, and check that the output parent is a physical path.
         require_sync_solutions(site, [checkout, checkout + '/out'], mounts=mounts)
-        for repository in (source, v8):
-            require_sync_repository(site, repository)
+        if inspect_git:
+            for repository in (source, v8):
+                require_sync_repository(site, repository)
 
 
 def require_owned_mount(directory, mounts, message):
@@ -602,6 +603,25 @@ def require_rotation_base(source, queries, *, v8):
 
 
 def require_relocatable_git(directory, query, moving):
+    config = query('config', '--local', '--null', '--list', raw=True)
+    for item in config.split(b'\0'):
+        if not item:
+            continue
+        name, _, value = item.partition(b'\n')
+        name = name.decode('utf-8').lower()
+        executable = (name.startswith(('filter.', 'include.', 'includeif.')) or
+                      name in ('core.sshcommand', 'core.editor', 'core.pager', 'sequence.editor',
+                               'credential.helper', 'gpg.program', 'gpg.ssh.program') or
+                      (name.startswith(('diff.', 'merge.', 'remote.')) and
+                       name.rsplit('.', 1)[-1] in ('command', 'textconv', 'driver', 'uploadpack', 'receivepack')) or
+                      (name == 'core.fsmonitor' and value.lower() not in (b'false', b'no', b'0')) or
+                      (name == 'core.hookspath' and value != os.fsencode(os.devnull)) or
+                      (name == 'commit.gpgsign' and value.lower() not in (b'false', b'no', b'0')))
+        if executable:
+            raise ValueError(f'Executable Git configuration cannot be rotated: {directory}: {name}')
+    hooks = Path(query('rev-parse', '--path-format=absolute', '--git-path', 'hooks'))
+    if hooks.is_dir() and any(item.is_file() and not item.name.endswith('.sample') for item in hooks.iterdir()):
+        raise ValueError(f'Executable Git hooks cannot be rotated: {directory}')
     def exchanged(path):
         for root, other in (moving, moving[::-1]):
             if path.is_relative_to(root):
@@ -840,7 +860,7 @@ def read_site(site):
 
 
 @contextmanager
-def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True):
+def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True, inspect_git=True):
     # Keep the same lock inode across syncs, including on Linux NFS mounts.
     if os.name != 'posix':
         yield None
@@ -874,7 +894,7 @@ def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True):
                 time.sleep(min(1, remaining))
         check_site_lock(site, descriptor)
         if exclusive:
-            require_writable_site(site)
+            require_writable_site(site, inspect_git=inspect_git)
         yield descriptor
     finally:
         os.close(descriptor)

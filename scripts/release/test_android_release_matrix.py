@@ -361,7 +361,55 @@ def sealed_package(root):
     return root / 'sealed', digest, origin
 
 
+class PrivateSnapshotDelivery(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix', 'Private Android outputs use POSIX account isolation')
+    def test_handoff_hashes_the_retained_private_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, storage, shared = root / 'site', root / 'private', root / 'shared'
+            site.mkdir()
+            storage.mkdir(mode=0o700)
+            shared.mkdir()
+            out = site / 'src/out/AegisAndroidDelivery-41-1'
+            out.parent.mkdir(parents=True)
+            job = storage / 'job'
+            job.mkdir(mode=0o700)
+            private_out = job / 'src/out/AegisAndroidDelivery-41-1'
+            identity = {'sha': SHA, 'version': VERSION, 'build': BUILD}
+            def compile_fixture(*args, **kwargs):
+                (private_out / 'apks').mkdir(parents=True)
+                (private_out / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
+                with zipfile.ZipFile(private_out / 'apks/ChromePublic.aab', 'w') as bundle:
+                    bundle.writestr('BundleConfig.pb', b'private verified output')
+                delivery.build_snapshots.record_snapshot(site, out, job, {'sourceVerified': True})
+                # The maintenance tree changes after the compiler returns.
+                (out / 'apks').mkdir(parents=True)
+                (out / 'apks/ChromePublic.aab').write_bytes(b'injected public output')
+            with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage),
+                                              'AEGIS_ANDROID_HANDOFF_ROOT': str(shared)}),
+                  mock.patch.object(delivery.subprocess, 'run', side_effect=compile_fixture),
+                  mock.patch.object(delivery, 'source_identity', return_value=identity),
+                  mock.patch.object(delivery, 'chromium_trees', side_effect=lambda path:
+                                    {'chromium': SHA, 'v8': TREE} if path == job else self.fail('live source used')),
+                  mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/'])):
+                handoff = delivery.compile_locked_bundle(
+                    {**simple('Package', 'Alpha'), 'signing_route': 'operator-vm'},
+                    {'source': identity, 'runId': '41'}, site, out, None)
+            expected = archive.sha256(private_out / 'apks/ChromePublic.aab')
+            self.assertEqual(handoff['sha256'], {'unsigned.aab': expected})
+            self.assertEqual(archive.sha256(shared / '41-1/unsigned.aab'), expected)
+            self.assertNotEqual(archive.sha256(out / 'apks/ChromePublic.aab'), expected)
+
+
 class DeliveryCommandMatrix(unittest.TestCase):
+    def setUp(self):
+        # These cases isolate delivery lifecycle contracts with fake compilers.
+        # Snapshot ownership and hostile source mutation have separate fixtures.
+        resolver = mock.patch.object(delivery, 'private_producer_output',
+                                     side_effect=lambda site, output: (site, output))
+        resolver.start()
+        self.addCleanup(resolver.stop)
+
     def test_query_record_and_play_stage_matrix(self):
         admitted = simple('发布核对 / Release Wait', 'Release')
         delivery.validate_query(admitted)
@@ -560,6 +608,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                            'PATH': str(depot) + os.pathsep + os.environ['PATH'], 'TEST_HOST_ARCH': arch,
                            'TEST_GN_ARGS': str(captured), 'AEGIS_ANDROID_EXPERIMENTAL_ARM64': experimental,
                            'AEGIS_ANDROID_ALLOW_ARM64_HOST': allowed, 'AEGIS_ANDROID_MIN_FREE_GB': '0',
+                           'AEGIS_ANDROID_PRIVATE_JOB': str(chromium),
                            'AEGIS_ANDROID_VERSION_NAME': '0.8.0', 'AEGIS_ANDROID_VERSION_CODE': '1',
                            'GITHUB_RUN_ID': run_id, 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': SHA,
                            'OUT_DIR': str(chromium / 'src/out' / f'AegisAndroidDelivery-{run_id}-1')}
@@ -608,7 +657,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     self.assertEqual(args['AEGIS_ANDROID_VERSION_NAME'], '0.8.0')
                     self.assertEqual(args['AEGIS_ANDROID_VERSION_CODE'], '1')
                     self.assertNotIn('AEGIS_ANDROID_KEYSTORE', args)
-                    self.assertFalse(out.exists())
+                    self.assertEqual(list(out.iterdir()), [out / '.aegis-build-owner'])
                     apks = out / 'apks'
                     apks.mkdir(parents=True)
                     (out / '.aegis-build-owner').write_text(f"{args['GITHUB_RUN_ID']}\n{SHA}\n")

@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import sys
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -33,6 +34,8 @@ release = module('android_github_release', 'android-github-release.py')
 
 ROOT = Path(__file__).resolve().parents[2]
 site_locks = module('android_cipd', ROOT / 'apps/browser/scripts/ci/android_cipd.py')
+sys.path.insert(0, str(ROOT / 'apps/browser/scripts/ci'))
+build_snapshots = module('android_build_snapshot', ROOT / 'apps/browser/scripts/ci/android_build_snapshot.py')
 REPOSITORY = archive.REPOSITORY
 PACKAGE_OPERATIONS = frozenset({'package', 'package-upload', 'draft'})
 
@@ -80,6 +83,12 @@ def producer_output(run_id):
     output = chromium / 'src' / 'out' / f'AegisAndroidDelivery-{run_id}-1'
     require(output.resolve() == output, 'Android producer requires a physical Chromium source and output path')
     return chromium, output
+
+
+def private_producer_output(chromium, output):
+    parent = Path(os.environ['AEGIS_ANDROID_PRIVATE_BUILD_ROOT'])
+    record = build_snapshots.retained_snapshot(chromium, output, parent)
+    return Path(record['job']), Path(record['privateOutput'])
 
 
 def producer_site_id(site, lock_fd, *, create=False):
@@ -528,7 +537,7 @@ def compile_bundle(plan, *, outputs=None):
     identity = producer['source']
     package_admission(plan, identity)
     chromium, out = producer_output(producer['runId'])
-    with site_locks.chromium_site_lock(chromium, exclusive=True) as lock_fd:
+    with site_locks.chromium_site_lock(chromium, exclusive=True, inspect_git=False) as lock_fd:
         return compile_locked_bundle(plan, producer, chromium, out, lock_fd, outputs=outputs)
 
 
@@ -559,20 +568,31 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
 
         # The unsigned AAB and symbols must come from this run's empty GN output.
         env = {**os.environ, 'CHROMIUM_ROOT': str(chromium), 'OUT_DIR': str(out),
-               'AEGIS_ANDROID_VERSION_NAME': identity['version'], 'AEGIS_ANDROID_VERSION_CODE': identity['build']}
+               'AEGIS_ANDROID_VERSION_NAME': identity['version'], 'AEGIS_ANDROID_VERSION_CODE': identity['build'],
+               'AEGIS_ANDROID_DELIVERY_MARKER': '1'}
+        # Keep a lifecycle marker at the registered output for interrupted-job
+        # recovery. Compiler inputs and artifacts remain in the private job.
+        out.mkdir(exist_ok=True)
+        marker = out / '.aegis-build-owner'
+        if os.path.lexists(marker):
+            require_producer_output(out, producer['runId'], identity['sha'], '.aegis-build-owner')
+        else:
+            with marker.open('x') as stream:
+                stream.write(f"{producer['runId']}\n{identity['sha']}\n")
         if lock_fd is not None:
             env['AEGIS_CHROMIUM_SITE_LOCK_FD'] = str(lock_fd)
             env['AEGIS_CHROMIUM_SITE_LOCK_MODE'] = 'exclusive'
         subprocess.run(['bash', str(ROOT / 'apps/browser/scripts/build-android.sh'), '--app-bundle', plan['profile']],
                        cwd=ROOT, env=env, check=True, pass_fds=() if lock_fd is None else (lock_fd,))
+        private_site, private_out = private_producer_output(chromium, out)
         require_output_mount(out, output_fd)
         require(source_identity() == identity, 'Android producer source changed during the build')
-        require_producer_output(out, producer['runId'], identity['sha'], '.aegis-build-owner')
-        files = producer_files(out, plan['profile'])
+        require_producer_output(private_out, producer['runId'], identity['sha'], '.aegis-build-owner')
+        files = producer_files(private_out, plan['profile'])
         require_producer_file(files['unsigned.aab'])
         archive.assert_aab(files['unsigned.aab'])
         if 'symbols.zip' in files:
-            zip_symbols(out, files['symbols.zip'])
+            zip_symbols(private_out, files['symbols.zip'])
             require_producer_file(files['symbols.zip'])
         digests = {name: archive.sha256(path) for name, path in files.items()}
         if spool is not None:
@@ -591,7 +611,7 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
             require_current_spool()
         site_locks.check_site_lock(chromium, lock_fd)
         site_id = producer_site_id(chromium, lock_fd, create=True)
-        handoff = {**producer, 'trees': chromium_trees(chromium), 'sha256': digests}
+        handoff = {**producer, 'trees': chromium_trees(private_site), 'sha256': digests}
         site_locks.check_site_lock(chromium, lock_fd)
         require_output_mount(out, output_fd)
         if outputs is not None:
@@ -662,10 +682,11 @@ def sign_and_seal(plan, handoff):
     else:
         keystore = Path(os.environ['AEGIS_ANDROID_KEYSTORE'])
         chromium, out = producer_output(run_id)
-        trees = chromium_trees(chromium)
-        files = producer_files(out, plan['profile'])
         require(current_reservation(chromium, out, run_id, identity['sha'], None, 'local') is not None,
                 'Android signing requires the published local handoff')
+        chromium, out = private_producer_output(chromium, out)
+        trees = chromium_trees(chromium)
+        files = producer_files(out, plan['profile'])
         require_producer_output(out, run_id, identity['sha'], '.aegis-build-owner')
     expected = {**producer, 'trees': trees}
     require(isinstance(handoff, dict) and {key: value for key, value in handoff.items() if key != 'sha256'} == expected,
@@ -799,7 +820,10 @@ def register_uploaded_package(plan, store):
     name = f'android-package-{run_id}-1'
     artifact = {'id': artifact_id, 'name': name, 'digest': 'sha256:' + digest}
     certificate = verifier.normalize_certificate(os.environ['AEGIS_ANDROID_CERT_SHA256'])
-    chromium = None if isolated else Path(os.environ['CHROMIUM_ROOT']).resolve(strict=True)
+    chromium = None
+    if not isolated:
+        registered, output = producer_output(run_id)
+        chromium, _ = private_producer_output(registered, output)
     with tempfile.TemporaryDirectory(prefix='aegis-android-record-', dir=ROOT if isolated else None) as temp:
         bundle = Path(temp) / 'package.zip'
         directory = Path(temp) / 'package'

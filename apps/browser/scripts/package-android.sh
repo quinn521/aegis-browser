@@ -86,9 +86,23 @@ case "$OUT" in
     ;;
 esac
 
+snapshot_output=""
+if [[ -n "$packaging_site" && -n "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" ]]; then
+  snapshot_output="$OUT"
+  resolve_snapshot() {
+    python3 "$ROOT_DIR/scripts/ci/android_build_snapshot.py" --site "$packaging_site" \
+      --output "$snapshot_output" --parent "$AEGIS_ANDROID_PRIVATE_BUILD_ROOT" --resolve "$1"
+  }
+  SRC="$(resolve_snapshot source)"
+  OUT="$(resolve_snapshot output)"
+fi
 APK_DIR="$OUT/apks"
 APK_SRC="$APK_DIR/ChromePublic.apk"
 require_package_source_view() {
+  if [[ -n "$snapshot_output" ]]; then
+    [[ "$(resolve_snapshot source)" == "$SRC" && "$(resolve_snapshot output)" == "$OUT" ]] || return 1
+    return 0
+  fi
   if [[ -n "$packaging_site" && -r /proc/self/mountinfo ]]; then
     python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$packaging_site" "$SRC" "$APK_SRC" <<'PY'
 from pathlib import Path

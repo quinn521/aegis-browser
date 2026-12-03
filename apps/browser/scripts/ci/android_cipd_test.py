@@ -519,6 +519,36 @@ class AndroidCipdTests(unittest.TestCase):
         Archive()._MaybeExtractArtifact()
         self.assertEqual(dest.read_bytes(), b'updated')
 
+    def test_archive_links_can_be_extracted_again_without_external_aliases(self):
+        import io
+        import tarfile
+        from types import SimpleNamespace
+        from gclient_sync import guard_extraction
+
+        class Archive:
+            root = SimpleNamespace(root_dir=str(self.site))
+            output_dir = self.source
+            artifact_output_file = self.job / 'links.tar'
+            def _MaybeExtractArtifact(self):
+                with tarfile.open(self.artifact_output_file) as archive:
+                    archive.extractall(self.output_dir)
+
+        guard_extraction(SimpleNamespace(GcsDependency=Archive), cipd.require_sync_solutions)
+        with tarfile.open(Archive.artifact_output_file, 'w') as archive:
+            data = tarfile.TarInfo('archive-data')
+            data.size = 4
+            archive.addfile(data, io.BytesIO(b'data'))
+            for name, kind in (('archive-alias', tarfile.SYMTYPE), ('archive-hard', tarfile.LNKTYPE)):
+                link = tarfile.TarInfo(name)
+                link.type, link.linkname = kind, 'archive-data'
+                archive.addfile(link)
+        Archive()._MaybeExtractArtifact()
+        Archive()._MaybeExtractArtifact()
+        self.assertEqual((self.source / 'archive-alias').read_bytes(), b'data')
+        os.link(self.source / 'archive-data', self.job / 'outside-alias')
+        with self.assertRaisesRegex(ValueError, 'external alias'):
+            Archive()._MaybeExtractArtifact()
+
     def test_existing_dependency_requires_its_own_worktree(self):
         from types import SimpleNamespace
         from gclient_sync import guard_dependencies
@@ -558,6 +588,17 @@ class AndroidCipdTests(unittest.TestCase):
                     cipd.require_rotation_counter(self.site)
             else:
                 cipd.require_rotation_counter(self.site)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX permissions')
+    def test_rotation_rejects_executable_git_configuration(self):
+        prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
+        for name, value in (('core.fsmonitor', '/tmp/execute'), ('core.hooksPath', '/tmp/hooks'),
+                            ('filter.custom.clean', 'execute'), ('diff.custom.textconv', 'execute')):
+            with self.subTest(name=name):
+                subprocess.run(['git', '-C', str(prepared), 'config', name, value], check=True)
+                with self.assertRaisesRegex(ValueError, 'Executable Git configuration'):
+                    cipd.require_rotation_registrations(self.site)
+                subprocess.run(['git', '-C', str(prepared), 'config', '--unset', name], check=True)
 
     @unittest.skipUnless(os.name == 'posix', 'POSIX permissions')
     def test_rotation_checks_git_reader_access(self):
@@ -1550,12 +1591,13 @@ class AndroidCipdTests(unittest.TestCase):
         tools.mkdir()
         programs = {
             'uname': 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac',
-            'python3': 'case "$1" in */verify-build-source.py) echo "$3" > "$PROBE"; exit 71;; esac\n'
-                       'exec "$REAL_PYTHON" "$@"',
+            'python3': '''case "$1" in */android_build_snapshot.py)
+"$REAL_PYTHON" -c 'import os; os.symlink(os.environ["NEXT_SITE"], os.environ["ROOT_ALIAS"]+".next"); os.replace(os.environ["ROOT_ALIAS"]+".next", os.environ["ROOT_ALIAS"])'
+printf '%s/src\\n' "$3" > "$PROBE"
+exit 71;; esac
+exec "$REAL_PYTHON" "$@"''',
         }
-        # Replace the directory symlink atomically when the first post-lock tool runs.
-        programs['df'] = ''' "$REAL_PYTHON" -c 'import os; os.symlink(os.environ["NEXT_SITE"], os.environ["ROOT_ALIAS"]+".next"); os.replace(os.environ["ROOT_ALIAS"]+".next", os.environ["ROOT_ALIAS"])'
-printf 'Filesystem blocks Used Available Capacity Mounted\nfixture 200000000 0 200000000 0 /\n' '''
+        # Swap the alias at the snapshot boundary and inspect its physical input.
         for name, body in programs.items():
             path = tools / name
             path.write_text('#!/bin/sh\n' + body + '\n')
@@ -1563,7 +1605,8 @@ printf 'Filesystem blocks Used Available Capacity Mounted\nfixture 200000000 0 2
         probe = self.job / 'source-used'
         env = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'],
                'CHROMIUM_ROOT': str(alias), 'ROOT_ALIAS': str(alias), 'NEXT_SITE': str(replacement),
-               'REAL_PYTHON': sys.executable, 'PROBE': str(probe)}
+               'REAL_PYTHON': sys.executable, 'PROBE': str(probe),
+               'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(self.job)}
         run = subprocess.run(['bash', str(scripts / 'build-android.sh')], env=env, capture_output=True, timeout=15)
         self.assertEqual(run.returncode, 71, run.stderr)
         self.assertEqual(alias.resolve(), replacement)
