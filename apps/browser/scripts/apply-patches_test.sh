@@ -220,6 +220,15 @@ if CHROMIUM_ROOT="$2" AEGIS_PATCH_DIR="$3" AEGIS_SERIES_FILE="$3/series" AEGIS_C
   exit 1
 fi
 grep -F 'V8 checkout' "$6"
+umount "$2/src/v8"
+mkdir -p "$2/src/chrome"
+mount --bind "$5" "$2/src/chrome"
+if CHROMIUM_ROOT="$2" bash "$(dirname "$1")/seed-webui-patch.sh" > "$6.chrome" 2>&1; then
+  echo 'Foreign chrome bind accepted by the WebUI patch writer' >&2
+  exit 1
+fi
+grep -F 'mounted from outside' "$6.chrome"
+[[ ! -e "$5/browser" ]]
 V8_MOUNT
   assert_eq "$nested_base_sha" "$(git -C "$nested_src" rev-parse HEAD)" "Chromium changed under a V8 bind"
   assert_eq "$nested_v8_base" "$(git -C "$foreign_v8" rev-parse HEAD)" "Bound V8 changed"

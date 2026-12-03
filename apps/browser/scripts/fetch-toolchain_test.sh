@@ -42,6 +42,7 @@ Path(os.environ["TEST_WHEEL_ARGS"]).write_text("\n".join(sys.argv[1:]) + "\n", e
 PYTHON
   chmod +x "$runner"
   export TEST_WHEEL_ARGS="$fixture_root/wheel-args" AEGIS_VPYTHON_WHEEL_RUNNER="$runner"
+  export AEGIS_ANDROID_GCLIENT_RUNNER="$fixture_root/unused-fallback"
   run_wheel_python python3 -m pip --version
   printf '%s\n' python3 -m pip --version > "$fixture_root/expected-wheel-args"
   cmp -s "$fixture_root/wheel-args" "$fixture_root/expected-wheel-args" ||
@@ -58,7 +59,9 @@ import sys
 sys.exit(0 if "/cpython+311/" in sys.argv[1] else 1)
 PYTHON
   VPYTHON_STORE_ROOTS=("$cache")
-  chosen="$(AEGIS_VPYTHON_WHEEL_ARCH=x86_64 AEGIS_VPYTHON_WHEEL_RUNNER="$runner" find_vpython_cpython)"
+  unset AEGIS_VPYTHON_WHEEL_RUNNER
+  export AEGIS_ANDROID_GCLIENT_RUNNER="$runner"
+  chosen="$(AEGIS_VPYTHON_WHEEL_ARCH=x86_64 find_vpython_cpython)"
   [[ "$chosen" == "$cached" ]] || fail 'x64 wheel helper did not select the cached vpython runtime'
 )
 

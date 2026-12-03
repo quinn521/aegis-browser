@@ -140,12 +140,12 @@ def require_writable_site(site, *, checkout='src'):
         # A writer may sync multiple gclient solutions, use an alternate config
         # or rotate the checkout. Its lease covers the whole registered site.
         require_registered_mount_view(site, site, subtrees=True, mounts=mounts)
-        # Independent site locks must never admit two GN/Ninja writers to the
-        # same output, including a nested build graph or a mounted output file.
-        require_sync_solutions(site, [checkout + '/out'], mounts=mounts)
         v8 = source / 'v8'
         if os.path.lexists(v8):
             require_patch_v8(site, v8, mounts=mounts)
+        # Patch writers can write throughout src. Inspect all nested file and
+        # directory mounts, and check that the output parent is a physical path.
+        require_sync_solutions(site, [checkout, checkout + '/out'], mounts=mounts)
 
 
 def require_owned_mount(directory, mounts, message):
@@ -231,7 +231,7 @@ def require_previous_sync_paths(site, config):
     require_sync_solutions(site, (name.partition(':')[0] for name, url in entries.items() if url))
 
 
-def require_matching_payload(active, prepared):
+def require_matching_payload(active, prepared, *, permissions=False):
     """Compare the two registered deployments without following directory links."""
     todo = [(active, prepared)]
     while todo:
@@ -239,6 +239,9 @@ def require_matching_payload(active, prepared):
         left, right = current.lstat(), incoming.lstat()
         if stat.S_IFMT(left.st_mode) != stat.S_IFMT(right.st_mode):
             raise ValueError(f'Prepared dependency type differs: {incoming}')
+        if (permissions and os.name == 'posix' and not stat.S_ISLNK(left.st_mode)
+                and stat.S_IMODE(left.st_mode) != stat.S_IMODE(right.st_mode)):
+            raise ValueError(f'Prepared dependency permissions differ: {incoming}')
         if stat.S_ISDIR(left.st_mode):
             names = set(os.listdir(current))
             if names != set(os.listdir(incoming)):
@@ -323,7 +326,8 @@ def require_rotation_registrations(site):
                 require_matching_payload(current / filename, incoming / filename)
     for relative in sorted(payloads):
         if not any(ancestor in payloads for ancestor in relative.parents):
-            require_matching_payload(site / relative, site / 'src.next' / relative.relative_to('src'))
+            require_matching_payload(site / relative, site / 'src.next' / relative.relative_to('src'),
+                                     permissions=True)
 
 
 def require_relocatable_git(directory, query, moving):
@@ -332,6 +336,11 @@ def require_relocatable_git(directory, query, moving):
         return any(resolved.is_relative_to(root) for root in moving)
 
     git_dir = Path(query('rev-parse', '--absolute-git-dir'))
+    # An external linked worktree can point back into the moving main clone,
+    # even when the main clone's own .git directory is self-contained.
+    worktrees = query('worktree', 'list', '--porcelain', '-z', raw=True).split(b'\0')
+    if sum(field.startswith(b'worktree ') for field in worktrees) > 1:
+        raise ValueError(f'Registered linked Git worktrees depend on the moving checkout: {directory}')
     # Submodule gitfiles may point relatively into their own enclosing clone.
     for pointer in (directory / '.git', git_dir / 'commondir'):
         if pointer.is_file():

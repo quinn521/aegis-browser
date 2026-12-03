@@ -182,6 +182,15 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 lock.parent.rmdir()
                 lock.parent.parent.rmdir()
                 usage.reset_mock()
+                if ci.os.name == 'posix':
+                    build_out = lock.parent.parent
+                    build_out.symlink_to(alias, target_is_directory=True)
+                    with self.assertRaisesRegex(ValueError, 'physical directory'):
+                        ci.build('android', evidence)
+                    usage.assert_not_called()
+                    apply.assert_not_called()
+                    self.assertFalse((alias / 'args.gn').exists())
+                    build_out.unlink()
                 usage.return_value = SimpleNamespace(free=0)
                 with self.assertRaisesRegex(ValueError, '可用空间不足'):
                     ci.build('android', evidence)

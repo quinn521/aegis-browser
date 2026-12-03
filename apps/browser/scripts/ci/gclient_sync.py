@@ -38,7 +38,7 @@ def main(tools, expected_arch, arguments):
         guard_dependencies(gclient, require_sync_solutions)
     sys.argv = [str(Path(tools) / 'gclient.py'), *arguments]
     with gclient.metrics.collector.print_notice_and_exit():
-        return gclient.main(sys.argv[1:])
+        sys.exit(gclient.main(sys.argv[1:]))
 
 
 if __name__ == '__main__':

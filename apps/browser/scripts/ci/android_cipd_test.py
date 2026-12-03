@@ -229,7 +229,7 @@ class AndroidCipdTests(unittest.TestCase):
             v8.mkdir(exist_ok=True)
             with patch.object(cipd, 'require_owned_mount', wraps=cipd.require_owned_mount) as ownership:
                 cipd.require_writable_site(self.site)
-                self.assertEqual(ownership.call_args.args[0], v8)
+                self.assertIn(v8, [call.args[0] for call in ownership.call_args_list])
                 cipd.require_sync_solutions(self.site, ['src', 'second/nested'])
                 self.assertIn(self.site / 'second/nested', [call.args[0] for call in ownership.call_args_list])
             v8.rename(self.site / 'owned-v8')
@@ -291,7 +291,11 @@ class AndroidCipdTests(unittest.TestCase):
         args.touch()
         device = out.stat().st_dev
         dev = f'{os.major(device)}:{os.minor(device)}'.encode()
-        for target in (out, build, args):
+        chrome = self.source / 'chrome'
+        chrome.mkdir()
+        source_file = chrome / 'build.gn'
+        source_file.touch()
+        for target in (out, build, args, chrome, source_file):
             foreign = self.job / target.name
             foreign.symlink_to(target, target_is_directory=target.is_dir())
             mounts = [(dev, Path('/'), Path('/')), (dev, foreign, target)]
@@ -378,6 +382,24 @@ class AndroidCipdTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'dependency file differs'):
                 cipd.require_rotation_registrations(self.site)
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX installed package permissions')
+    def test_rotation_preserves_package_access_modes(self):
+        prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
+        (self.site / '.gclient_entries').write_text('entries = ' + repr({self.subdir + ':fixture': 'install'}))
+        incoming = prepared / self.payload.relative_to(self.source)
+        for entry, mode in ((incoming, 0o644), (incoming, 0o400), (incoming.parent, 0o700)):
+            original = stat.S_IMODE(entry.stat().st_mode)
+            if original == mode:
+                mode ^= 0o010
+            with self.subTest(entry=entry.name, mode=oct(mode)):
+                entry.chmod(mode)
+                try:
+                    with self.assertRaisesRegex(ValueError, 'dependency permissions differ'):
+                        cipd.require_rotation_registrations(self.site)
+                finally:
+                    entry.chmod(original)
+        cipd.require_rotation_registrations(self.site)
+
     def test_rotation_checks_tracked_files_and_index_in_nested_dependency(self):
         dep = self.source / 'third_party' / 'engine'
         dep.mkdir(parents=True)
@@ -417,6 +439,20 @@ class AndroidCipdTests(unittest.TestCase):
         cache = self.job / 'reference cache'
         subprocess.run(['git', 'clone', '-q', '--bare', str(self.source), str(cache)], check=True)
         subprocess.run(['git', 'clone', '-q', '--shared', str(cache), str(prepared)], check=True)
+        cipd.require_rotation_registrations(self.site)
+
+    def test_rotation_preserves_external_linked_worktrees(self):
+        prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
+        linked = self.job / 'registered worktree'
+        for repo in (self.source, prepared):
+            with self.subTest(repo=repo.name):
+                subprocess.run(['git', '-C', str(repo), 'worktree', 'add', '-q', '--detach', str(linked)],
+                               check=True)
+                with self.assertRaisesRegex(ValueError, 'Registered linked Git worktrees'):
+                    cipd.require_rotation_registrations(self.site)
+                self.assertEqual(cipd.run_tool(['git', '-C', str(linked), 'rev-parse', 'HEAD']).strip(),
+                                 self.commit_id)
+                subprocess.run(['git', '-C', str(repo), 'worktree', 'remove', str(linked)], check=True)
         cipd.require_rotation_registrations(self.site)
 
     @unittest.skipUnless(os.name == 'posix', 'POSIX shared directory lease')
@@ -1058,19 +1094,28 @@ printf 'Filesystem blocks Used Available Capacity Mounted\nfixture 200000000 0 2
         (tools / 'vpython.toml').touch()
         (tools / 'detect_host_arch.py').write_text(
             "import os\ndef HostArch():\n    return os.environ.get('TEST_VPYTHON_ARCH', os.environ.get('TEST_GCLIENT_ARCH', 'x64'))\n")
-        (tools / 'gclient.py').write_text("""from contextlib import nullcontext
+        (tools / 'gclient.py').write_text("""from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
 
-metrics = SimpleNamespace(collector=SimpleNamespace(print_notice_and_exit=nullcontext))
+@contextmanager
+def print_notice_and_exit():
+    yield
+    raise SystemExit(0)
+
+metrics = SimpleNamespace(collector=SimpleNamespace(print_notice_and_exit=print_notice_and_exit))
 class Dependency:
     root = SimpleNamespace(root_dir=os.getcwd())
     def _deps_to_objects(self, deps, use_relative_paths):
         return []
 
 def main(args):
+    if args[0] == 'sync' and (failures := os.environ.get('TEST_GCLIENT_RETURN_ERROR')):
+        with Path(failures).open('a') as stream:
+            print('sync', file=stream)
+        return 1
     if trace := os.environ.get('TEST_GCLIENT_INSTALLATION_TRACE'):
         with Path(trace).open('a') as stream:
             print(Path(__file__).resolve().parent, args[0], sep='\\t', file=stream)
@@ -1248,6 +1293,15 @@ PYTHON"""),
                                         cwd=self.job, env=relative, capture_output=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 command = ['bash', str(scripts / 'fetch-chromium.sh'), '--sync-only']
+                failures = self.job / 'sync-attempts'
+                marker = scripts.parent / 'checkout-path'
+                previous = marker.stat().st_mtime_ns if marker.exists() else None
+                denied = subprocess.run(command, capture_output=True, timeout=30,
+                                        env={**env, 'TEST_GCLIENT_RETURN_ERROR': str(failures),
+                                             'GCLIENT_MAX_ATTEMPTS': '2'})
+                self.assertNotEqual(denied.returncode, 0, denied.stderr)
+                self.assertEqual(failures.read_text().splitlines(), ['sync', 'sync'])
+                self.assertEqual(marker.stat().st_mtime_ns if marker.exists() else None, previous)
                 other_tools = shutil.copytree(tools, self.job / 'second-tools')
                 (other_tools / 'gclient.py').write_text("raise RuntimeError('unused fallback installation')\n")
                 for path_only in (True, False):

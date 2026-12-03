@@ -28,8 +28,12 @@ VPYTHON_STORE_ROOTS=(
 )
 
 run_wheel_python() {
-  if [[ -n "${AEGIS_VPYTHON_WHEEL_RUNNER:-}" ]]; then
-    "$AEGIS_VPYTHON_WHEEL_RUNNER" "$@"
+  local runner="${AEGIS_VPYTHON_WHEEL_RUNNER:-}"
+  if [[ -z "$runner" && -n "${AEGIS_ANDROID_GCLIENT_RUNNER:-}" && "$(uname -s)" == Linux ]]; then
+    runner="$AEGIS_ANDROID_GCLIENT_RUNNER"
+  fi
+  if [[ -n "$runner" ]]; then
+    "$runner" "$@"
   else
     "$@"
   fi

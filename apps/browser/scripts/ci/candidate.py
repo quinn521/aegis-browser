@@ -352,6 +352,15 @@ def build(name, evidence, *, mac_upstream=False):
             if name == 'android':
                 src = site / 'src'
             out = src / 'out' / out_name
+            if name == 'android':
+                # The candidate writes its graph and tracking data under the
+                # registered site lease. Check before inspecting capacity or patching.
+                for directory in (out, out / '.aegis', out / '.aegis-ci'):
+                    if directory.resolve() != directory or (directory.exists() and not directory.is_dir()):
+                        raise ValueError(f'Android candidate output requires a physical directory: {directory}')
+                for control in (out / 'args.gn', out / '.aegis-ci/build-number.json'):
+                    if control.is_symlink() or (control.exists() and not control.is_file()):
+                        raise ValueError(f'Android candidate output requires a regular file: {control}')
             output_volume = next(path for path in (out, *out.parents) if path.exists())
             if shutil.disk_usage(output_volume).free < minimum * 1024**3:
                 raise ValueError('可用空间不足；不会自动清理源码、缓存或旧产物')
