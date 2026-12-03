@@ -19,12 +19,13 @@ def guard_dependencies(gclient, check_paths, *, android_host=True):
         if not android_host and ('android' in dependency.target_os or
                                  dependency.get_vars().get('checkout_android') in (True, 'True')):
             raise ValueError('Android sync requires Linux x64 gclient and CIPD')
-        names, files = [], []
+        names, files, archives = [], [], []
         for name, value in deps.items():
             if value is None:
                 continue
             names.append(name)
             if value.get('dep_type') == 'gcs':
+                archives.append(name)
                 if ':' in name:
                     raise ValueError('GCS dependency directory cannot contain the gclient object separator')
                 for obj in value.get('objects', []):
@@ -35,6 +36,7 @@ def guard_dependencies(gclient, check_paths, *, android_host=True):
                     files.extend((name, output) for output in (
                         obj.get('output_file') or '.' + flattened,
                         '.' + flattened.replace('.', '_') + '_hash',
+                        '.' + flattened.replace('.', '_') + '_content_names',
                         gclient.download_from_google_storage.construct_migration_file_name(object_name)))
         # WriteGNArgsFile() rewrites this file in place at the end of sync.
         # ParseDepsFile() sets it before conversion. With use_relative_paths it
@@ -47,6 +49,11 @@ def guard_dependencies(gclient, check_paths, *, android_host=True):
                 relative = PurePosixPath(dependency.name) / relative
             files.append((str(relative.parent), relative.name))
         check_paths(site, names, files=files)
+        from android_cipd import require_gcs_manifests, source_query
+        require_gcs_manifests(site, archives)
+        for name, value in deps.items():
+            if value is not None and value.get('dep_type', 'git') == 'git' and os.path.lexists(site / name / '.git'):
+                source_query(site / name, 'git')
         return convert(dependency, deps, use_relative_paths)
 
     gclient.Dependency._deps_to_objects = checked

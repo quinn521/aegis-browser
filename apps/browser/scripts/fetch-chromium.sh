@@ -218,6 +218,12 @@ PYTHON
 }
 
 update_src_to_pin() {
+  python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$src_path" <<'PYTHON'
+from pathlib import Path
+from runpy import run_path
+import sys
+run_path(sys.argv[1])['source_query'](Path(sys.argv[2]).resolve(strict=True), 'git')
+PYTHON
   echo "Updating existing checkout to $COMMIT..."
   local current
   current="$(git -C "$src_path" rev-parse --verify HEAD 2>/dev/null || true)"

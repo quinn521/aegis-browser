@@ -90,14 +90,16 @@ APK_DIR="$OUT/apks"
 APK_SRC="$APK_DIR/ChromePublic.apk"
 require_package_source_view() {
   if [[ -n "$packaging_site" && -r /proc/self/mountinfo ]]; then
-    python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$packaging_site" "$SRC" <<'PY'
+    python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$packaging_site" "$SRC" "$APK_SRC" <<'PY'
 from pathlib import Path
 from runpy import run_path
 import sys
-site, source = map(Path, sys.argv[2:])
+site, source, apk = map(Path, sys.argv[2:])
 checks = run_path(sys.argv[1])
 checks['check_site_lock'](site, 8)
 checks['require_registered_mount_view'](site, source, subtrees=True)
+checks['require_sync_solutions'](site, [str(apk.parent.relative_to(site))])
+checks['require_owned_mount'](apk, list(checks['linux_mounts']()), 'APK is mounted from outside its registered site')
 PY
   fi
 }

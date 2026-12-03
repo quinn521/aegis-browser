@@ -440,6 +440,7 @@ class AndroidCipdTests(unittest.TestCase):
         # resolves the same file from the dependency directory.
         forms = (('src/build/config/gclient_args.gni', False), ('build/config/gclient_args.gni', True))
         with patch.object(Path, 'cwd', return_value=self.site):
+            Dependency('src', 'args.gni')._deps_to_objects({}, False)
             for filename, relative in forms:
                 Dependency('src', filename)._deps_to_objects({}, relative)
             shared = self.job / 'other-site-gclient_args.gni'
@@ -453,7 +454,7 @@ class AndroidCipdTests(unittest.TestCase):
                 output.symlink_to(self.job / 'unused')
                 with self.assertRaisesRegex(ValueError, 'unshared gclient output'):
                     Dependency('src', forms[0][0])._deps_to_objects({}, False)
-        self.assertEqual(converted, ['src', 'src'])
+        self.assertEqual(converted, ['src', 'src', 'src'])
         self.assertFalse((self.job / 'unused').exists())
 
     def test_rotation_preserves_registered_git_and_package_state(self):
@@ -475,6 +476,56 @@ class AndroidCipdTests(unittest.TestCase):
             cipd.require_rotation_registrations(self.site)
         self.assertTrue(os.path.samestat(before[0], self.source.stat()))
         self.assertTrue(os.path.samestat(before[1], next_src.stat()))
+
+    def test_sync_admits_only_private_metadata_and_contained_gcs_members(self):
+        for name in ('.gclient_entries', '.gcs_entries', '.gclient_previous_sync_commits'):
+            shared = self.site / name
+            os.link(self.deps, shared)
+            with self.assertRaisesRegex(ValueError, 'unshared gclient output'):
+                cipd.require_previous_sync_paths(self.site, '.gclient')
+            shared.unlink()
+        (self.site / '.gcs_entries').write_text('{"src":{"src/assets":["fixture"]}}')
+        assets = self.source / 'assets'
+        assets.mkdir()
+        manifest = assets / '.fixture_content_names'
+        manifest.write_text('["./sub/data", "sub/"]')
+        cipd.require_previous_sync_paths(self.site, '.gclient')
+        manifest.write_text('["../other/file"]')
+        with self.assertRaisesRegex(ValueError, 'cleanup path'):
+            cipd.require_previous_sync_paths(self.site, '.gclient')
+
+    def test_existing_dependency_requires_its_own_worktree(self):
+        from types import SimpleNamespace
+        from gclient_sync import guard_dependencies
+
+        class Dependency:
+            root = SimpleNamespace(root_dir=str(self.site))
+            def _deps_to_objects(self, deps, relative):
+                return list(deps)
+
+        guard_dependencies(SimpleNamespace(Dependency=Dependency), cipd.require_sync_solutions)
+        with patch.object(Path, 'cwd', return_value=self.site):
+            self.assertEqual(Dependency()._deps_to_objects({'src': {}}, False), ['src'])
+            self.git('config', 'core.worktree', str(self.job))
+            with self.assertRaisesRegex(ValueError, 'worktree root'):
+                Dependency()._deps_to_objects({'src': {}}, False)
+
+    def test_rotation_accepts_committed_crlf_and_checks_tracked_access(self):
+        (self.source / '.gitattributes').write_bytes(b'*.bat text eol=crlf\n')
+        script = self.source / 'fixture.bat'
+        script.write_bytes(b'echo fixture\r\n')
+        self.git('add', '.gitattributes', 'fixture.bat')
+        self.commit()
+        prepared = self.site / 'src.next'
+        subprocess.run(['git', 'clone', '-q', str(self.source), str(prepared)], check=True)
+        (self.site / '.gclient_entries').write_text("entries = {'src':'fixture'}")
+        self.assertEqual((prepared / script.name).read_bytes(), script.read_bytes())
+        cipd.require_rotation_registrations(self.site)
+        if os.name == 'posix':
+            script.chmod(0o644)
+            (prepared / script.name).chmod(0o600)
+            with self.assertRaisesRegex(ValueError, 'permissions differ'):
+                cipd.require_rotation_registrations(self.site)
 
     def test_rotation_checks_independent_cipd_install_without_gclient_entries(self):
         next_src = self.site / 'src.next'
@@ -688,6 +739,13 @@ class AndroidCipdTests(unittest.TestCase):
 
     def test_rotation_checks_the_primary_object_directory_after_exchange(self):
         prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
+        refs = prepared / '.git' / 'refs'
+        refs.rename(self.job / 'original-refs')
+        refs.symlink_to(self.source / '.git/refs', target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'would move'):
+            cipd.require_rotation_registrations(self.site)
+        refs.unlink()
+        (self.job / 'original-refs').rename(refs)
         objects = prepared / '.git' / 'objects'
         objects.rename(self.job / 'original-objects')
         active = self.source / '.git' / 'objects'

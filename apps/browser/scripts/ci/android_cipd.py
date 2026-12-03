@@ -183,7 +183,7 @@ def require_sync_solutions(site, names, *, files=(), mounts=None):
     # GCS writes named files and sidecars. Check each name relative to its own
     # object directory and validate the parent chain before conversion.
     outputs = {Path(directory) / relative_path(filename) for directory, filename in files}
-    for name in [*names, *(str(output.parent) for output in outputs)]:
+    for name in [*names, *(str(output.parent) for output in outputs if output.parent != Path('.'))]:
         relative = Path(name) if isinstance(name, str) else None
         if relative is None or relative.is_absolute() or not relative.parts or '..' in relative.parts:
             raise ValueError('Every gclient solution must be inside the registered Chromium site')
@@ -240,8 +240,37 @@ def previous_sync_entries(path):
 
 
 def require_previous_sync_paths(site, config):
+    require_sync_solutions(site, [], files=[('.', name) for name in
+                           (config + '_entries', '.gcs_entries', '.gclient_previous_sync_commits')])
     entries = previous_sync_entries(site / (config + '_entries'))
     require_sync_solutions(site, (name.partition(':')[0] for name, url in entries.items() if url))
+    ledger = site / '.gcs_entries'
+    if ledger.exists():
+        contents = ledger.read_bytes().strip()
+        for directories in json.loads(contents or b'{}').values():
+            require_gcs_manifests(site, directories)
+
+
+def require_gcs_manifests(site, directories):
+    directories = set(directories)
+    if not directories:
+        return
+    require_sync_solutions(site, directories)
+    for directory in directories:
+        parent = site / directory
+        for manifest in parent.glob('.*_content_names'):
+            require_sync_solutions(site, [], files=[(directory, manifest.name)])
+            members = json.loads(manifest.read_bytes())
+            if not isinstance(members, list):
+                raise ValueError(f'Expected a list of GCS archive members: {manifest}')
+            parents = set()
+            for member in members:
+                path = Path(member)
+                if path.is_absolute() or '..' in path.parts or path.drive:
+                    raise ValueError(f'GCS cleanup path leaves its registered directory: {member}')
+                if path.parts:
+                    parents.add(str((parent / path.parent).relative_to(site)))
+            require_sync_solutions(site, parents)
 
 
 def posix_acl(path, name):
@@ -362,7 +391,7 @@ def require_rotation_registrations(site):
         commits = [query('rev-parse', '--verify', 'HEAD^{commit}') for query in queries]
         if commits[0] != commits[1]:
             raise ValueError(f'Prepared Git dependency differs from the active registration: {incoming}')
-        require_tracked_checkout(incoming, queries[1], commits[0])
+        require_tracked_checkout(current, incoming, queries[1], commits[0])
         for filename in ('DEPS', '.gitmodules'):
             if os.path.lexists(current / filename) or os.path.lexists(incoming / filename):
                 require_matching_payload(current / filename, incoming / filename)
@@ -430,8 +459,8 @@ def require_relocatable_git(directory, query, moving):
                 raise ValueError(f'Git alternate would move during rotation: {value}')
     # count-objects lists alternates only. The primary object directory, or a
     # directory inside it, can be a link into the other checkout that moves.
-    objects = Path(query('rev-parse', '--path-format=absolute', '--git-common-dir')) / 'objects'
-    pending = [objects]
+    common = Path(query('rev-parse', '--path-format=absolute', '--git-common-dir'))
+    pending = [common / name for name in ('objects', 'refs', 'packed-refs', 'reftable')] + [git_dir / 'HEAD']
     visited = set()
     while pending:
         path = pending.pop()
@@ -447,7 +476,7 @@ def require_relocatable_git(directory, query, moving):
                            if entry.is_symlink() or entry.is_dir(follow_symlinks=False))
 
 
-def require_tracked_checkout(directory, query, revision):
+def require_tracked_checkout(active, directory, query, revision):
     if query('diff-index', '--cached', '--name-only', '-z', '--no-ext-diff',
              '--ignore-submodules=none', revision, '--', raw=True):
         raise ValueError(f'Prepared Git index differs from the registered commit: {directory}')
@@ -460,6 +489,7 @@ def require_tracked_checkout(directory, query, revision):
     # clean filters and assume-unchanged flags cannot vouch for a build input.
     entries = query('ls-tree', '-rz', '--full-tree', revision, raw=True)
     parents = {directory}
+    require_matching_access(active, directory, active.lstat(), directory.lstat())
     algorithm = 'sha1' if len(revision) == 40 else 'sha256'
     for entry in entries.split(b'\0'):
         if not entry:
@@ -473,9 +503,13 @@ def require_tracked_checkout(directory, query, revision):
         while ancestor not in parents:
             if not stat.S_ISDIR(ancestor.lstat().st_mode):
                 raise ValueError(f'Prepared Git directory differs: {ancestor}')
+            original = active / ancestor.relative_to(directory)
+            require_matching_access(original, ancestor, original.lstat(), ancestor.lstat())
             parents.add(ancestor)
             ancestor = ancestor.parent
         metadata = path.lstat()
+        original = active / path.relative_to(directory)
+        require_matching_access(original, path, original.lstat(), metadata)
         error = f'Prepared Git file differs from the registered commit: {path}'
         digest = hashlib.new(algorithm, usedforsecurity=False)
         if mode == b'120000' and stat.S_ISLNK(metadata.st_mode):
@@ -491,6 +525,13 @@ def require_tracked_checkout(directory, query, revision):
         else:
             raise ValueError(error)
         if digest.hexdigest().encode() != expected:
+            if kind == b'blob' and stat.S_ISREG(metadata.st_mode):
+                attribute = query('check-attr', '--cached', '-z', 'eol', '--', os.fsdecode(name), raw=True)
+                if attribute.endswith(b'\0crlf\0'):
+                    blob = query('cat-file', 'blob', expected.decode(), raw=True)
+                    with installed_regular_file(path, metadata, error) as stream:
+                        if stream.read() == blob.replace(b'\n', b'\r\n'):
+                            continue
             raise ValueError(error)
     if query('ls-files', '--others', '--exclude-standard', '--directory', '--no-empty-directory', '-z', raw=True):
         raise ValueError(f'Prepared Git checkout contains untracked files: {directory}')
