@@ -562,6 +562,14 @@ class AndroidCipdTests(unittest.TestCase):
     @unittest.skipUnless(os.name == 'posix', 'POSIX permissions')
     def test_rotation_checks_git_reader_access(self):
         prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
+        metadata = prepared / '.git'
+        mode = stat.S_IMODE(metadata.stat().st_mode)
+        metadata.chmod(mode & ~0o222)
+        try:
+            with self.assertRaisesRegex(ValueError, 'permissions differ'):
+                cipd.require_rotation_registrations(self.site)
+        finally:
+            metadata.chmod(mode)
         for name in ('.git', '.git/HEAD', '.git/objects', 'DEPS'):
             target = prepared / name
             original = stat.S_IMODE(target.stat().st_mode)
@@ -866,6 +874,17 @@ class AndroidCipdTests(unittest.TestCase):
         subprocess.run(['git', 'clone', '-q', '--bare', str(self.source), str(cache)], check=True)
         subprocess.run(['git', 'clone', '-q', '--shared', str(cache), str(prepared)], check=True)
         cipd.require_rotation_registrations(self.site)
+        if os.name == 'posix':
+            modes = {path: stat.S_IMODE(path.stat().st_mode)
+                     for path in (self.site, self.source / '.git', prepared / '.git')}
+            for path, mode in modes.items():
+                path.chmod(mode | 0o111)
+            try:
+                with self.assertRaisesRegex(ValueError, 'permissions differ'):
+                    cipd.require_rotation_registrations(self.site)
+            finally:
+                for path, mode in modes.items():
+                    path.chmod(mode)
         alias = prepared / 'cache-link'
         alias.symlink_to(cache, target_is_directory=True)
         (prepared / '.git/objects/info/alternates').write_bytes((alias.as_posix() + '/objects\n').encode())

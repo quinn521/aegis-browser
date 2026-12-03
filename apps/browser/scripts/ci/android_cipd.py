@@ -368,7 +368,7 @@ def require_matching_payload(active, prepared, *, permissions=False):
             raise ValueError(f'Unsupported registered dependency entry: {current}')
 
 
-def require_git_read_access(current, incoming, queries):
+def require_git_access(site, current, incoming, queries, stores):
     if os.name != 'posix':
         return
     left, right = (Path(query('rev-parse', '--absolute-git-dir')) for query in queries)
@@ -378,19 +378,51 @@ def require_git_read_access(current, incoming, queries):
                                 (incoming / '.git').stat(), mode_mask=0o444)
     # Repacking changes object names and write bits. New objects must be
     # readable by the same accounts as HEAD; new directories must be traversable.
-    pending = [right]
+    # A newly introduced alternate or object symlink also introduces a
+    # traversal requirement outside the checkout. Common ancestors and
+    # stores already used by the active checkout retain their permissions.
+    checked = {left, *left.parents}
+    def check_ancestors(target):
+        for parent in target.parents:
+            if parent in checked:
+                break
+            checked.add(parent)
+            details = parent.stat()
+            acl = sys.platform.startswith('linux') and posix_acl(parent, 'system.posix_acl_access')
+            if details.st_mode & 0o111 == 0o111 and not acl:
+                continue
+            for reference in (site, left):
+                try:
+                    require_matching_access(reference, parent, reference.stat(), details, mode_mask=0o111)
+                    break
+                except ValueError:
+                    if reference == left:
+                        raise
+
+    check_ancestors(right)
+    pending = [(right, left, True)]
+    for alternate in stores[1] - stores[0] - {right / 'objects'}:
+        check_ancestors(alternate)
+        pending.append((alternate, left / 'objects', False))
+    visited = set()
     while pending:
-        path = pending.pop()
+        path, previous, mutable = pending.pop()
+        if path.is_symlink():
+            path = path.resolve(strict=True)
+            check_ancestors(path)
         metadata = path.stat()
         directory = stat.S_ISDIR(metadata.st_mode)
-        previous = left / path.relative_to(right)
+        reference = previous
         if not previous.exists() or previous.is_dir() != directory:
-            previous = left if directory else left / 'HEAD'
-        require_matching_access(previous, path, previous.stat(), metadata,
-                                mode_mask=0o555 if directory else 0o444)
-        if directory and not path.is_symlink():
-            pending.extend(child for child in path.iterdir()
-                           if path != right or child.name not in ('hooks', 'modules', 'logs'))
+            reference = left if directory else left / 'HEAD'
+        mask = (0o7777 if mutable else 0o555) if directory else 0o444
+        if path.is_relative_to(right / 'logs') and not directory:
+            mask = 0o666  # Git appends reflogs in place.
+        require_matching_access(reference, path, reference.stat(), metadata, mode_mask=mask)
+        if directory and (path, mutable) not in visited:
+            visited.add((path, mutable))
+            pending.extend((child, previous / child.name, mutable) for child in path.iterdir()
+                           if path != right or child.name not in ('hooks', 'modules'))
 
 
 def require_rotation_counter(site):
@@ -498,15 +530,16 @@ def require_rotation_registrations(site):
         current = site / relative
         incoming = site / counterpart(relative)
         queries = []
+        stores = []
         for directory in (current, incoming):
             git_dir = directory / '.git'
             if git_dir.is_symlink() or not git_dir.exists():
                 raise ValueError(f'Prepared checkout lacks the registered Git dependency: {directory}')
             query = source_query(directory, 'git')
-            require_relocatable_git(directory, query, moving)
+            stores.append(require_relocatable_git(directory, query, moving))
             queries.append(query)
         require_sync_repository(site, incoming)
-        require_git_read_access(current, incoming, queries)
+        require_git_access(site, current, incoming, queries, stores)
         if relative not in git_dirs:
             require_rotation_base(current, queries, v8=False)
             revision = queries[1]('rev-parse', '--verify', 'HEAD^{commit}')
@@ -652,6 +685,7 @@ def require_relocatable_git(directory, query, moving):
         with os.scandir(path) as entries:
             pending.extend(Path(entry.path) for entry in entries
                            if entry.is_symlink() or entry.is_dir(follow_symlinks=False))
+    return stores
 
 
 def require_tracked_checkout(active, directory, query, revision, *, allow_new=False):
