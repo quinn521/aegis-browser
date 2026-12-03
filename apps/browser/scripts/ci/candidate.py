@@ -157,7 +157,7 @@ def verify_tree(src, base, patches):
         return actual
 
 
-def verify_sync_v8(source, patches):
+def verify_sync_v8(source, patches, chromium_pin):
     v8 = source / 'v8'
     guard = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
     guard['require_patch_v8'](source.parent, v8)
@@ -168,8 +168,18 @@ def verify_sync_v8(source, patches):
             or query('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none')):
         raise ValueError('Refusing to sync local V8 changes')
     base = query('rev-parse', '--verify', 'HEAD~' + str(len(series(patches / 'v8'))))
-    original = git(source, 'rev-parse', '--verify', f'HEAD~{len(series(patches))}:v8',
-                   env=dict(os.environ, GIT_NO_LAZY_FETCH='1'))
+    chromium = guard['source_query'](source, 'git')
+    # On a version roll the shallow checkout retains its original release
+    # tag. A product-only update may change the number of Chromium patches.
+    if not chromium('rev-parse', '--disambiguate=' + chromium_pin) or not chromium(
+            'rev-list', '-1', '--ancestry-path', chromium_pin + '..HEAD'):
+        tag = chromium('describe', '--tags', '--first-parent', '--abbrev=0',
+                       '--match', '[0-9]*.[0-9]*.[0-9]*.[0-9]*', 'HEAD')
+        if not re.fullmatch(r'[0-9]+(?:\.[0-9]+){3}', tag):
+            raise ValueError('Missing Chromium release tag for existing checkout')
+        chromium_pin = chromium('rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}')
+    chromium('merge-base', '--is-ancestor', chromium_pin, 'HEAD')
+    original = chromium('rev-parse', '--verify', chromium_pin + ':v8')
     if original != base:
         raise ValueError('V8 replay does not start at the Chromium gitlink')
     verify_tree(v8, base, patches / 'v8')

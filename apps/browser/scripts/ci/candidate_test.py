@@ -523,10 +523,15 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 ci.git(repo, 'format-patch', '-1', '-o', str(folder))
                 (folder / 'series').write_text(next(folder.glob('*.patch')).name + '\n')
             ci.git(v8, 'commit', '--amend', '-qm', 'alternate replay identity')
-            ci.verify_sync_v8(source, patches)
+            pin = ci.git(source, 'rev-parse', 'HEAD~1')
+            ci.git(source, 'tag', '158.0.8127.92', pin)
+            (source / '.git/shallow').write_bytes((pin + '\n').encode())
+            (patches / 'series').write_text((patches / 'series').read_text() + 'new.patch\n')
+            ci.verify_sync_v8(source, patches, pin)
+            ci.verify_sync_v8(source, patches, 'f' * 40)
             (v8 / 'input').write_bytes(b'changed\n')
             with self.assertRaisesRegex(ValueError, 'local V8 changes'):
-                ci.verify_sync_v8(source, patches)
+                ci.verify_sync_v8(source, patches, pin)
 
     def test_real_git_replay_detects_wrong_tree_and_preserves_worktree(self):
         with tempfile.TemporaryDirectory() as directory:

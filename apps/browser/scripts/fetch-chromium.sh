@@ -229,14 +229,14 @@ update_src_to_pin() {
       return 1
     fi
     if ! git -C "$src_path" diff --quiet --ignore-submodules=none -- v8; then
-      python3 -ISB - "$ROOT_DIR/scripts/ci/candidate.py" "$src_path" "$profile" <<'PYTHON' || return 1
+      python3 -ISB - "$ROOT_DIR/scripts/ci/candidate.py" "$src_path" "$profile" "$COMMIT" <<'PYTHON' || return 1
 from pathlib import Path
 from runpy import run_path
 import sys
 checks = run_path(sys.argv[1])
 source = Path(sys.argv[2]).resolve(strict=True)
 patches = checks['BROWSER'] / ('patches-android' if sys.argv[3] == 'android' else 'patches')
-checks['verify_sync_v8'](source, patches)
+checks['verify_sync_v8'](source, patches, sys.argv[4])
 PYTHON
       paths+=(':(exclude)v8')
     fi

@@ -553,6 +553,12 @@ class AndroidCipdTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             cipd.require_rotation_registrations(self.site)
         (self.site / disabled).rmdir()
+        (prepared / 'DEPS').write_bytes(self.deps.read_bytes() + b'# different declarations\n')
+        subprocess.run(['git', '-C', str(prepared), '-c', 'user.email=test@example.invalid',
+                        '-c', 'user.name=Test', '-c', 'commit.gpgSign=false', 'commit', '-qam', 'changed'], check=True)
+        with self.assertRaisesRegex(ValueError, 'dependency file differs'):
+            cipd.require_rotation_registrations(self.site)
+        subprocess.run(['git', '-C', str(prepared), 'checkout', '-q', '--detach', 'HEAD~1'], check=True)
         self.replace_bytes(prepared / self.payload.relative_to(self.source), b'changed')
         with self.assertRaisesRegex(ValueError, 'dependency file differs'):
             cipd.require_rotation_registrations(self.site)
@@ -572,6 +578,8 @@ class AndroidCipdTests(unittest.TestCase):
         self.commit()
         prepared = self.site / 'src.next'
         subprocess.run(['git', 'clone', '-q', '--no-local', '--depth=1', str(self.source), str(prepared)], check=True)
+        with self.assertRaisesRegex(ValueError, 'offline replay'):
+            cipd.require_rotation_registrations(self.site)
         (self.site / '.gclient_entries').write_text("entries = {'src':'fixture'}")
         with self.assertRaisesRegex(ValueError, 'offline replay'):
             cipd.require_rotation_registrations(self.site)
@@ -754,6 +762,12 @@ class AndroidCipdTests(unittest.TestCase):
         cipd.require_rotation_registrations(self.site)
         build_input = incoming / 'build.gn'
         build_input.write_bytes(b'modified\n')
+        entries = self.site / '.gclient_entries'
+        original_entries = entries.read_bytes()
+        entries.write_text("entries = {'src.next/third_party/engine': 'engine'}")
+        with self.assertRaisesRegex(ValueError, 'Prepared Git file differs'):
+            cipd.require_rotation_registrations(self.site)
+        entries.write_bytes(original_entries)
         with self.assertRaisesRegex(ValueError, 'Prepared Git file differs'):
             cipd.require_rotation_registrations(self.site)
         git(incoming, 'add', 'build.gn')

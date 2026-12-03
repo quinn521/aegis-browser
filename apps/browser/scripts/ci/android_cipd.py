@@ -430,6 +430,8 @@ def require_rotation_registrations(site):
     def fail_walk(error):
         raise error
 
+    # Reverse registrations also require checking the tree becoming active.
+    git_dirs |= {counterpart(entry) for entry in git_dirs if entry.parts[0] == 'src.next'}
     registered = git_dirs | {counterpart(entry) for entry in git_dirs}
     for root in moving:
         for folder, directories, filenames in os.walk(root, onerror=fail_walk):
@@ -464,12 +466,9 @@ def require_rotation_registrations(site):
             queries.append(query)
         require_sync_repository(site, incoming)
         if relative not in git_dirs:
+            require_rotation_base(current, queries, v8=False)
             revision = queries[1]('rev-parse', '--verify', 'HEAD^{commit}')
             require_tracked_checkout(incoming, incoming, queries[1], revision)
-            if payloads or git_dirs:
-                for filename in ('DEPS', '.gitmodules'):
-                    if os.path.lexists(current / filename) or os.path.lexists(incoming / filename):
-                        require_matching_payload(current / filename, incoming / filename)
             continue
         commits = [query('rev-parse', '--verify', 'HEAD^{commit}') for query in queries]
         if commits[0] != commits[1]:
@@ -481,6 +480,9 @@ def require_rotation_registrations(site):
         elif revisions.get(relative, set()) - {commits[1]}:
             raise ValueError(f'Prepared Git dependency differs from its registered revision: {incoming}')
         require_tracked_checkout(current, incoming, queries[1], commits[0])
+    declarations = git_dirs | ({PurePosixPath('src')} if payloads or git_dirs else set())
+    for relative in sorted(declarations):
+        current, incoming = site / relative, site / counterpart(relative)
         for filename in ('DEPS', '.gitmodules'):
             if os.path.lexists(current / filename) or os.path.lexists(incoming / filename):
                 require_matching_payload(current / filename, incoming / filename)
