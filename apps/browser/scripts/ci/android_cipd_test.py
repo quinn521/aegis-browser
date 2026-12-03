@@ -495,6 +495,29 @@ class AndroidCipdTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'cleanup path'):
             cipd.require_previous_sync_paths(self.site, '.gclient')
 
+    def test_incoming_archive_is_checked_before_extraction(self):
+        from types import SimpleNamespace
+        from gclient_sync import guard_extraction
+
+        class Archive:
+            root = SimpleNamespace(root_dir=str(self.site))
+            output_dir = self.source
+            artifact_output_file = self.job / 'asset.zip'
+            def _MaybeExtractArtifact(self):
+                with zipfile.ZipFile(self.artifact_output_file) as archive:
+                    archive.extractall(self.output_dir)
+
+        guard_extraction(SimpleNamespace(GcsDependency=Archive), cipd.require_sync_solutions)
+        with zipfile.ZipFile(Archive.artifact_output_file, 'w') as archive:
+            archive.writestr('new-file', b'updated')
+        dest = self.source / 'new-file'
+        os.link(self.deps, dest)
+        with self.assertRaisesRegex(ValueError, 'unshared gclient output'):
+            Archive()._MaybeExtractArtifact()
+        dest.unlink()
+        Archive()._MaybeExtractArtifact()
+        self.assertEqual(dest.read_bytes(), b'updated')
+
     def test_existing_dependency_requires_its_own_worktree(self):
         from types import SimpleNamespace
         from gclient_sync import guard_dependencies
@@ -753,6 +776,11 @@ class AndroidCipdTests(unittest.TestCase):
         subprocess.run(['git', 'clone', '-q', '--bare', str(self.source), str(cache)], check=True)
         subprocess.run(['git', 'clone', '-q', '--shared', str(cache), str(prepared)], check=True)
         cipd.require_rotation_registrations(self.site)
+        alias = prepared / 'cache-link'
+        alias.symlink_to(cache, target_is_directory=True)
+        (prepared / '.git/objects/info/alternates').write_bytes((alias.as_posix() + '/objects\n').encode())
+        with self.assertRaisesRegex(ValueError, 'Git alternate would move'):
+            cipd.require_rotation_registrations(self.site)
 
     def test_rotation_checks_the_primary_object_directory_after_exchange(self):
         prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
@@ -1480,6 +1508,9 @@ def print_notice_and_exit():
     raise SystemExit(0)
 
 metrics = SimpleNamespace(collector=SimpleNamespace(print_notice_and_exit=print_notice_and_exit))
+class GcsDependency:
+    def _MaybeExtractArtifact(self):
+        pass
 class Dependency:
     root = SimpleNamespace(root_dir=os.getcwd())
     target_os = json.loads(os.environ.get('TEST_PARSED_TARGET_OS', '[]'))

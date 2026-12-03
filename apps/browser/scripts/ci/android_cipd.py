@@ -477,6 +477,8 @@ def require_relocatable_git(directory, query, moving):
                 raise ValueError(f'Git directory reference would move during rotation: {pointer}')
     # Git enumerates the entire alternate chain, including transitive and
     # relative entries. External reference caches can stay mounted in place.
+    common = Path(query('rev-parse', '--path-format=absolute', '--git-common-dir'))
+    stores = {common / 'objects'}
     for line in query('-c', 'core.quotePath=true', 'count-objects', '-v').splitlines():
         if line.startswith('alternate: '):
             value = line.removeprefix('alternate: ')
@@ -485,10 +487,22 @@ def require_relocatable_git(directory, query, moving):
             target = Path(value).resolve(strict=True)
             if exchanged(target) != target:
                 raise ValueError(f'Git alternate would move during rotation: {value}')
+            stores.add(target)
+    for store in stores:
+        alternates = store / 'info/alternates'
+        if not alternates.is_file():
+            continue
+        for raw in alternates.read_bytes().split(b'\n'):
+            if not raw or raw.startswith(b'#'):
+                continue
+            if raw.startswith(b'"'):
+                raw = ast.literal_eval('b' + raw.decode('ascii'))
+            value = Path(os.fsdecode(raw))
+            if not portable_reference(store.resolve(strict=True), value):
+                raise ValueError(f'Git alternate would move during rotation: {value}')
     # count-objects lists alternates only. The primary object directory, or a
     # directory inside it, can be a link into the other checkout that moves.
-    common = Path(query('rev-parse', '--path-format=absolute', '--git-common-dir'))
-    pending = [common / name for name in ('objects', 'refs', 'packed-refs', 'reftable')] + [git_dir / 'HEAD']
+    pending = [*stores, common / 'refs', common / 'packed-refs', common / 'reftable', git_dir / 'HEAD']
     visited = set()
     while pending:
         path = pending.pop()
@@ -545,7 +559,7 @@ def require_tracked_checkout(active, directory, query, revision):
             digest.update(b'blob %d\0' % len(target))
             digest.update(target)
         elif (mode in (b'100644', b'100755') and stat.S_ISREG(metadata.st_mode)
-              and (mode == b'100755') == bool(metadata.st_mode & stat.S_IXUSR)):
+              and (os.name == 'nt' or (mode == b'100755') == bool(metadata.st_mode & stat.S_IXUSR))):
             digest.update(b'blob %d\0' % metadata.st_size)
             with installed_regular_file(path, metadata, error) as stream:
                 for block in iter(lambda: stream.read(1024 * 1024), b''):
