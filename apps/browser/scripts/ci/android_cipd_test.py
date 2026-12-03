@@ -559,6 +559,8 @@ class AndroidCipdTests(unittest.TestCase):
         (self.site / '.gcs_entries').unlink()
         nested = self.source / 'v8'
         subprocess.run(['git', 'clone', '-q', str(self.source), str(nested)], check=True)
+        with self.assertRaisesRegex(ValueError, 'lacks the registered Git dependency'):
+            cipd.require_rotation_registrations(self.site)
         linked = self.job / 'linked'
         subprocess.run(['git', '-C', str(nested), 'worktree', 'add', '-q', '--detach', str(linked)], check=True)
         with self.assertRaisesRegex(ValueError, 'Registered linked Git worktrees'):
@@ -737,6 +739,10 @@ class AndroidCipdTests(unittest.TestCase):
             '-c', 'commit.gpgSign=false', 'commit', '-qm', 'dependency')
         next_src = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
         incoming = next_src / dep.relative_to(self.source)
+        (self.site / '.gclient_entries').write_text(
+            "entries = " + repr({'src': 'browser', 'src/third_party/engine': 'engine@' + 'f' * 40}))
+        with self.assertRaisesRegex(ValueError, 'registered revision'):
+            cipd.require_rotation_registrations(self.site)
         (self.site / '.gclient_entries').write_text("entries = {'src': 'browser', 'src/third_party/engine': 'engine'}")
         cipd.require_rotation_registrations(self.site)
         for flag in ('--skip-worktree', '--assume-unchanged'):
@@ -1973,6 +1979,8 @@ PYTHON"""),
                 successor = self.site / 'src.next'
                 subprocess.run(['git', 'init', '-q', str(successor)], check=True)
                 (successor / 'fixture-marker').write_text('prepared checkout')
+                subprocess.run(['git', '-C', str(successor), 'add', 'fixture-marker'], check=True)
+                subprocess.run([*git_identity, '-C', str(successor), 'commit', '-qm', 'Prepared checkout'], check=True)
                 before = self.source.stat(), successor.stat()
                 fetch = subprocess.Popen(['bash', str(scripts / 'fetch-chromium.sh')],
                                          env={**env, 'TEST_SYNC_WAIT': str(marker)},

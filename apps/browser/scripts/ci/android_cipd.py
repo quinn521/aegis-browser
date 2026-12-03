@@ -376,6 +376,7 @@ def require_rotation_registrations(site):
         return PurePosixPath(exchanged_names[relative.parts[0]], *relative.parts[1:])
 
     git_dirs, payloads = set(), set()
+    revisions = {}
     for name in gcs_directories(site):
         relative = relative_path(name)
         if relative.parts[0] in exchanged_names and (
@@ -396,6 +397,10 @@ def require_rotation_registrations(site):
             relative = relative_path(name)
             if relative.parts[0] in exchanged_names:
                 (payloads if kind else git_dirs).add(relative)
+                if not kind and isinstance(url, str):
+                    pin = re.search(r'@([a-fA-F0-9]{40}|[a-fA-F0-9]{64})$', url)
+                    if pin:
+                        revisions.setdefault(relative, set()).add(pin[1].lower())
     if os.path.lexists(site / '.cipd'):
         client = os.environ.get('CUSTOM_CIPD_CLIENT') or shutil.which('cipd')
         if not client:
@@ -436,7 +441,14 @@ def require_rotation_registrations(site):
             if nested != root and PurePosixPath(nested.relative_to(site)) not in registered:
                 if (nested / '.git').is_symlink():
                     raise ValueError(f'Redirected nested Git directory: {nested}')
-                require_relocatable_git(nested, source_query(nested, 'git'), moving)
+                relative = PurePosixPath(nested.relative_to(site))
+                if root == moving[0]:
+                    git_dirs.add(relative)
+                    registered.update((relative, counterpart(relative)))
+                    require_sync_solutions(site, [str(relative), str(counterpart(relative))])
+                else:
+                    require_relocatable_git(nested, source_query(nested, 'git'), moving)
+                    require_sync_repository(site, nested)
     # Both top-level object databases must survive the exchange, including
     # fresh checkouts which have no gclient entries yet.
     for relative in sorted(git_dirs | {PurePosixPath('src')}):
@@ -459,7 +471,11 @@ def require_rotation_registrations(site):
         if commits[0] != commits[1]:
             raise ValueError(f'Prepared Git dependency differs from the active registration: {incoming}')
         if relative.parts[1:] in ((), ('v8',)):
+            for pin in revisions.get(relative, ()):
+                queries[1]('merge-base', '--is-ancestor', pin, 'HEAD')
             require_rotation_base(site / relative.parts[0], queries, v8=len(relative.parts) > 1)
+        elif revisions.get(relative, set()) - {commits[1]}:
+            raise ValueError(f'Prepared Git dependency differs from its registered revision: {incoming}')
         require_tracked_checkout(current, incoming, queries[1], commits[0])
         for filename in ('DEPS', '.gitmodules'):
             if os.path.lexists(current / filename) or os.path.lexists(incoming / filename):
