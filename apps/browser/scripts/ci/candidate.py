@@ -328,8 +328,8 @@ def android_candidate_site(source):
 @contextmanager
 def candidate_checkout(lock, android, *, source=None):
     lease = nullcontext()
+    site = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
     if android:
-        site = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
         # The writer lease verifies the producer's nested mounts before disk and build-lock checks.
         lease = site['chromium_site_lock'](lock.parent, exclusive=True, inspect_git=False)
     with lease as site_fd:
@@ -338,6 +338,10 @@ def candidate_checkout(lock, android, *, source=None):
             if source is not None:
                 site['registered_source_identity'](source, lock.parent)
                 verify_repository_indexes(lock.parent / 'src', android=True)
+            coordination = site['site_coordination'](lock.parent)
+            if coordination == lock.parent and lock.parent.stat().st_uid != os.geteuid():
+                raise ValueError('Have the CI administrator provision the shared site coordination directory')
+        lock = site['candidate_lock_path'](lock.parent)
         lock.mkdir()
         try:
             yield site_fd
@@ -406,9 +410,13 @@ def build(name, evidence, *, mac_upstream=False):
                 if git(repo, 'rev-parse', 'HEAD') == revision and shutil.disk_usage(repo).free < minimum * 1024**3:
                     raise ValueError(f'补丁源码盘可用空间不足：{repo}')
             if name == 'android':
-                from android_build_snapshot import create_snapshot, registry_path
+                from android_build_snapshot import create_snapshot, preflight_private_build, admit_registered_sync
                 snapshot_parent = Path(os.environ['AEGIS_ANDROID_PRIVATE_BUILD_ROOT'])
-                snapshot_job = create_snapshot(site, snapshot_parent)
+                driver = preflight_private_build()
+                admission = admit_registered_sync(site, site_fd, driver)
+                runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))['android_counter_path'](site)
+                snapshot_job = create_snapshot(site, snapshot_parent, minimum_free_gib=minimum,
+                                               admission=admission, descriptor=site_fd)
                 src = snapshot_job / 'src'
                 out = src / 'out' / out_name
                 verify_repository_indexes(src, android=True)
@@ -417,21 +425,25 @@ def build(name, evidence, *, mac_upstream=False):
             apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log', site_fd=site_fd)
             v8_tree = verify_tree(src / 'v8', v8_base, patches / 'v8')
             if name == 'android':
-                from android_build_snapshot import verify_private_inputs
+                from android_build_snapshot import verify_private_inputs, seal_private_inputs, verify_snapshot_source
                 result['androidInputs'] = verify_private_inputs(snapshot_job, site,
                     {'chromiumBase': pin['commit'], 'sourceHead': git(src, 'rev-parse', 'HEAD'),
                      'chromiumTree': source_tree, 'v8Tree': v8_tree}, 'apk')
+                seal_private_inputs(snapshot_job, result['androidInputs'])
+                source_verification = verify_snapshot_source(snapshot_job, descriptor=site_fd)
+                for field in ('chromiumBase', 'sourceHead', 'chromiumTree', 'v8Tree'):
+                    if source_verification.get(field) != result['androidInputs'][field]:
+                        raise ValueError('Android private source context differs from its sealed ' + field)
             out.mkdir(parents=True, exist_ok=True)
             tracking = out / '.aegis-ci'
             tracking.mkdir(exist_ok=True)
             counter = tracking / 'build-number.json'
             previous = json.loads(counter.read_text())['number'] if counter.exists() else 0
             if name == 'android':
-                durable_counter = registry_path(site, site / 'android-build-counter', snapshot_parent)
-                if durable_counter.exists():
-                    previous = max(previous, json.loads(durable_counter.read_bytes())['number'])
-                legacy = registered_out / '.aegis-ci/build-number.json'
                 guards = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+                durable_counter = guards['android_counter_path'](site)
+                previous = max(previous, json.loads(durable_counter.read_bytes())['number'])
+                legacy = registered_out / '.aegis-ci/build-number.json'
                 guards['require_sync_solutions'](site, [], files=[('src', str(legacy.relative_to(site / 'src')))])
                 if legacy.exists():
                     previous = max(previous, json.loads(legacy.read_bytes())['number'])
@@ -446,7 +458,7 @@ def build(name, evidence, *, mac_upstream=False):
                 version, number = contract.validate_version(src, BROWSER, previous, enforce_history=True, platform=name)
             write_json(counter, {'number': number, 'version': version, 'runId': run_id})
             if name == 'android':
-                write_json(durable_counter, {'number': number, 'version': version, 'runId': run_id})
+                guards['consume_android_number'](site, number, version, run_id, site_fd)
             result.update(chromium=pin, sourceHead=git(src, 'rev-parse', 'HEAD'), sourceTree=source_tree,
                           v8Tree=v8_tree, productVersion=version, status='building')
             write_json(state, result)
@@ -467,6 +479,8 @@ def build(name, evidence, *, mac_upstream=False):
                     targets.append('mini_installer')
                 if name == 'android':
                     targets = ['chrome_public_apk', 'aegis_agent_core_unittests']
+                    from android_build_snapshot import check_snapshot_lease
+                    check_snapshot_lease(snapshot_job, src, site_fd, require_inputs=True, profile='apk')
                 run([gn, 'gen', out, '--check'], src, evidence / 'gn.log', out, minimum, site_fd=site_fd)
                 run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src,
                     evidence / 'build.log', out, minimum, site_fd=site_fd)
@@ -493,6 +507,11 @@ def build(name, evidence, *, mac_upstream=False):
                     run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, artifact], src, evidence / 'package.log', evidence, minimum)
                 else:
                     built = out / ('mini_installer.exe' if name == 'windows' else 'apks/ChromePublic.apk')
+                    if name == 'android':
+                        from android_build_snapshot import revalidate_private_inputs
+                        if verify_snapshot_source(snapshot_job, descriptor=site_fd) != source_verification:
+                            raise ValueError('Android private source context changed during compilation')
+                        revalidate_private_inputs(snapshot_job, result['androidInputs'], descriptor=site_fd)
                     shutil.copy2(built, artifact)
                 result.update(artifact=artifact.name, artifactSha256=sha256(artifact), status='runtime_pending')
                 write_json(state, result)
@@ -522,6 +541,8 @@ def build(name, evidence, *, mac_upstream=False):
                     if (git(checkout, 'rev-parse', 'HEAD^{tree}') != expected
                             or git(checkout, 'status', '--porcelain', '--ignore-submodules=all')):
                         raise ValueError('验收期间Chromium或V8源码发生变化')
+                if name == 'android':
+                    revalidate_private_inputs(snapshot_job, result['androidInputs'], descriptor=site_fd)
                 result.update(status='candidate_validated', nativeTests='passed', runtimeAcceptance='passed')
             finally:
                 if old_args is None:

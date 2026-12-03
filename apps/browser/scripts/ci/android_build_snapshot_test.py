@@ -1,18 +1,783 @@
 """Regressions for importing maintenance-owned inputs as private build data."""
 from pathlib import Path
+import copy
+from contextlib import ExitStack, nullcontext
 import os
 import subprocess
 import tempfile
 import shutil
 import sys
+import textwrap
+import hashlib
+import importlib.util
+import json
 import unittest
 from unittest.mock import patch, Mock
+from types import SimpleNamespace
+import android_build_snapshot as snapshots
 
-from android_build_snapshot import copy_source, snapshot_git, record_snapshot, retained_snapshot, verify_private_inputs
+from android_build_snapshot import copy_source, copy_regular, create_snapshot, run_build
+from android_build_snapshot import snapshot_git, record_snapshot, retained_snapshot, verify_private_inputs
+from android_build_snapshot import payload_digest, validate_gcs_receipt
+from android_build_snapshot import retire_snapshot, registry_path
 
 
 @unittest.skipUnless(os.name == 'posix', 'Android snapshots use POSIX account isolation')
 class SnapshotTests(unittest.TestCase):
+    def test_private_retirement_checks_ownership_and_retries_interruption(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, storage = root / 'site', root / 'private'
+            site.mkdir()
+            (site / ('.aegis-producer-site-' + 'a' * 32)).mkdir()
+            storage.mkdir(mode=0o700)
+            job = storage / 'android-build-fixture'
+            job.mkdir(mode=0o700)
+            output = site / 'src/out/AegisAndroidDelivery-41-1'
+            private_out = job / 'src/out' / output.name
+            private_out.mkdir(parents=True)
+            (private_out / '.aegis-build-owner').write_text('41\n' + 'a' * 40 + '\n')
+            record_snapshot(site, output, job, {'productCommit': 'a' * 40})
+            record = registry_path(site, output, storage)
+            with self.assertRaisesRegex(ValueError, 'producer marker'):
+                retire_snapshot(site, output, storage, '42', 'b' * 40, None)
+            self.assertTrue(job.exists())
+            self.assertTrue(record.exists())
+            with patch('android_build_snapshot.shutil.rmtree', side_effect=OSError('interrupted cleanup')):
+                with self.assertRaisesRegex(OSError, 'interrupted cleanup'):
+                    retire_snapshot(site, output, storage, '41', 'a' * 40, None)
+            self.assertFalse(record.exists())
+            self.assertTrue(record.with_suffix('.retiring.json').exists())
+            retire_snapshot(site, output, storage, '41', 'a' * 40, None)
+            retire_snapshot(site, output, storage, '41', 'a' * 40, None)
+            self.assertEqual(list(storage.iterdir()), [])
+
+    def compiler_fixture(self, job, admission):
+        objects = []
+        for role in ('clang', 'clang-runtime', 'rust'):
+            destination = 'src/compiler-' + role
+            root = job / destination
+            root.mkdir(parents=True, exist_ok=True)
+            (root / 'binary').write_bytes(role.encode())
+            objects.append({'destination': destination, 'bucket': 'fixture', 'objectName': role + '.tar',
+                            'generation': 1, 'size': 1, 'sha256': 'a' * 64, 'role': role})
+        admission['gcsObjects'] = objects
+        private = (job / 'src').stat()
+        defaults = {'productCommit': 'c' * 40, 'siteId': 'a' * 32, 'donorHead': 'e' * 40,
+                    'donorV8Head': 'f' * 40, 'sourceDevice': private.st_dev, 'sourceInode': private.st_ino + 1,
+                    'syncReceiptSha256': 'e' * 64, 'gclientSha256': 'd' * 64}
+        for name, value in defaults.items():
+            admission.setdefault(name, value)
+        receipt = {**{name: admission[name] for name in snapshots.ADMISSION_BINDINGS},
+                   **dict.fromkeys(('sourceHead', 'chromiumTree', 'v8Tree'), 'a' * 40),
+                   'privateSourceDevice': private.st_dev, 'privateSourceInode': private.st_ino,
+                   'schemaVersion': 1, 'chromiumBase': admission['chromiumBase'],
+                   'syncConfigSha256': admission['syncConfigSha256'], 'profile': 'apk', 'objects': objects,
+                   'payloads': {row['destination']: payload_digest(job, [row['destination']]) for row in objects}}
+        receipt['verifiedGcsSha256'] = hashlib.sha256(
+            json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        return receipt
+
+    def registered_fixture(self, root):
+        site = root / 'registered'
+        (site / 'src/v8').mkdir(parents=True)
+        (site / ('.aegis-producer-site-' + 'a' * 32)).mkdir()
+        (site / '.aegis-cipd.lock').touch()
+        for repository in (site / 'src', site / 'src/v8'):
+            snapshot_git(repository, 'init', '-q')
+            (repository / 'BUILD.gn').write_text('verified source')
+            snapshot_git(repository, 'add', 'BUILD.gn')
+            snapshot_git(repository, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                         '-c', 'commit.gpgSign=false', 'commit', '-qm', 'fixture')
+        (site / '.gclient').write_text("target_os = ['android']\n")
+        (site / '.aegis-android-sync-architecture').write_text('{"fixture":true}\n')
+        source = (site / 'src').stat()
+        admission = {'schemaVersion': 1, 'productCommit': 'c' * 40, 'siteId': 'a' * 32,
+                     'chromiumBase': snapshot_git(site / 'src', 'rev-parse', 'HEAD').decode().strip(),
+                     'donorHead': snapshot_git(site / 'src', 'rev-parse', 'HEAD').decode().strip(),
+                     'donorV8Head': snapshot_git(site / 'src/v8', 'rev-parse', 'HEAD').decode().strip(),
+                     'sourceDevice': source.st_dev, 'sourceInode': source.st_ino,
+                     'syncHostCpu': 'x64', 'syncConfigSha256': 'b' * 64,
+                     'gclientSha256': hashlib.sha256((site / '.gclient').read_bytes()).hexdigest(),
+                     'syncReceiptSha256': hashlib.sha256((site / '.aegis-android-sync-architecture').read_bytes()).hexdigest()}
+        self.compiler_fixture(site, admission)
+        return site, admission
+
+    def private_fixture(self, root):
+        site, admission = self.registered_fixture(root)
+        job = root / 'android-build-fixture'
+        job.mkdir(mode=0o700)
+        copy_source(site / 'src', job / 'src')
+        shutil.copyfile(site / '.gclient', job / '.gclient')
+        private = (job / 'src').stat()
+        origin = {'site': str(site), 'sourceDevice': admission['sourceDevice'],
+                  'sourceInode': admission['sourceInode'], 'donorHead': admission['donorHead'],
+                  'privateSourceDevice': private.st_dev, 'privateSourceInode': private.st_ino,
+                  'syncAdmission': admission}
+        (job / 'origin.json').write_text(json.dumps(origin))
+        identities = {'chromiumBase': admission['chromiumBase'], **snapshots.source_identity(job)}
+        binding = {**{name: admission[name] for name in snapshots.ADMISSION_BINDINGS}, **identities,
+                   'privateSourceDevice': private.st_dev, 'privateSourceInode': private.st_ino, 'schemaVersion': 1}
+        dependency = {**binding, 'gitDependenciesSha256': 'd' * 64}
+        gcs = self.compiler_fixture(job, admission)
+        gcs.update(identities)
+        gcs['verifiedGcsSha256'] = snapshots.receipt_digest({k: v for k, v in gcs.items() if k != 'verifiedGcsSha256'})
+        driver = {'git': Mock(return_value=admission['productCommit']), 'ANDROID_PRIVATE_INPUTS_API': 1,
+                  'product_status': Mock(return_value=''), 'admit_android_sync': Mock(return_value=admission),
+                  'verify_android_private_deps': Mock(return_value=dependency),
+                  'verify_android_private_gcs': Mock(return_value=gcs)}
+        required = {'src/buildtools/linux64': [{'package': 'fixture/gn', 'instance_id': 'fixture-instance'}]}
+        packages = [{'directory': 'src/buildtools/linux64', 'package': 'fixture/gn',
+                     'instance': 'fixture-instance', 'files': 1}]
+        inventory = {'receiptKind': 'tool-inventory', 'chromiumCommit': admission['chromiumBase'],
+                     'sourceHead': admission['donorHead'], 'profile': 'apk', 'packages': packages,
+                     'verifiedCipdSha256': snapshots.receipt_digest(packages)}
+
+        def installed_tools(*args):
+            tool = args[-1] / 'src/buildtools/linux64'
+            tool.mkdir(parents=True)
+            (tool / 'gn').write_bytes(b'authenticated tool')
+            return inventory
+
+        return SimpleNamespace(site=site, admission=admission, job=job, origin=origin, identities=identities,
+                               dependency=dependency, gcs=gcs, driver=driver, required=required,
+                               inventory=inventory, installed=Mock(side_effect=installed_tools))
+
+    def verification_environment(self, fixture):
+        stack = ExitStack()
+        stack.enter_context(patch('android_build_snapshot.preflight_private_build', return_value=fixture.driver))
+        stack.enter_context(patch('android_build_snapshot.require_product_verifier', return_value=fixture.driver))
+        stack.enter_context(patch('android_build_snapshot.private_cipd_client', return_value=sys.executable))
+        stack.enter_context(patch('android_build_snapshot.admit_registered_sync', return_value=fixture.admission))
+        stack.enter_context(patch('android_build_snapshot.read_package_pins', return_value={}))
+        stack.enter_context(patch('android_build_snapshot.required_packages', return_value=fixture.required))
+        stack.enter_context(patch('android_build_snapshot.verify_installation', fixture.installed))
+        return stack
+
+    def delivery_module(self):
+        path = Path(__file__).resolve().parents[4] / 'scripts/release/android-delivery.py'
+        spec = importlib.util.spec_from_file_location('pr486_delivery_fixture', path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_malformed_admission_stops_before_private_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, valid = self.registered_fixture(root)
+            parent = root / 'private'
+            parent.mkdir(mode=0o700)
+            driver = {'git': Mock(return_value=valid['productCommit'])}
+            cases = [(name, None) for name in valid]
+            cases += [('schemaVersion', True), ('schemaVersion', 1.0), ('sourceDevice', True),
+                      ('sourceInode', True), ('sourceInode', valid['sourceInode'] + 1),
+                      ('productCommit', 'f' * 40), ('donorHead', 'f' * 40), ('donorV8Head', 'f' * 40),
+                      ('syncHostCpu', 'arm64'), ('siteId', 'f' * 32), ('gclientSha256', ['a' * 64])]
+            for field, value in (('destination', 'src/../outside'), ('destination', 'src//compiler'),
+                                 ('generation', True), ('size', 0), ('sha256', []), ('role', []),
+                                 ('objectName', '../compiler.tar'), ('bucket', 'invalid bucket')):
+                objects = copy.deepcopy(valid['gcsObjects'])
+                objects[0][field] = value
+                cases.append(('gcsObjects', objects))
+            for name, value in cases:
+                admission = copy.deepcopy(valid)
+                admission[name] = value
+                with (self.subTest(field=name, value=value),
+                      patch('android_build_snapshot.preflight_private_build', return_value=driver),
+                      patch('android_build_snapshot.copy_source') as copying,
+                      patch('android_build_snapshot.tempfile.mkdtemp') as allocating):
+                    with self.assertRaises(ValueError):
+                        create_snapshot(site, parent, minimum_free_gib=0, admission=admission)
+                    copying.assert_not_called()
+                    allocating.assert_not_called()
+            with (patch('android_build_snapshot.preflight_private_build', return_value=driver),
+                  self.assertRaisesRegex(ValueError, 'sync admission')):
+                create_snapshot(site, parent, minimum_free_gib=0)
+            self.assertEqual(list(parent.iterdir()), [])
+
+    def test_snapshot_rejects_an_admission_the_provider_did_not_authenticate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, admission = self.registered_fixture(root)
+            parent = root / 'private'
+            parent.mkdir(mode=0o700)
+            different = {**admission, 'syncConfigSha256': 'f' * 64}
+            driver = {'git': Mock(return_value=admission['productCommit'])}
+            with (patch('android_build_snapshot.preflight_private_build', return_value=driver),
+                  patch('android_build_snapshot.admit_registered_sync', return_value=different),
+                  patch('android_build_snapshot.tempfile.mkdtemp') as allocating,
+                  patch('android_build_snapshot.copy_source') as copying):
+                with self.assertRaisesRegex(ValueError, 'provider-authenticated'):
+                    create_snapshot(site, parent, admission=admission, minimum_free_gib=0)
+                allocating.assert_not_called()
+                copying.assert_not_called()
+
+    def test_delivery_rejects_malformed_admission_before_spool(self):
+        delivery = self.delivery_module()
+        with tempfile.TemporaryDirectory() as directory:
+            site, admission = self.registered_fixture(Path(directory).resolve())
+            for rejected in (None, {}, {**admission, 'schemaVersion': True}):
+                driver = {'git': Mock(return_value=admission['productCommit']),
+                          'admit_android_sync': Mock(return_value=rejected)}
+                with (self.subTest(admission=rejected),
+                      patch.object(delivery.build_snapshots, 'preflight_private_build', return_value=driver),
+                      patch.object(delivery, 'producer_spool') as spool,
+                      patch.object(delivery.signer_inputs, 'open_new_spool') as opening,
+                      (site / '.aegis-cipd.lock').open('rb') as lease):
+                    with self.assertRaisesRegex(ValueError, 'sync admission'):
+                        delivery.compile_locked_bundle({}, {'source': {}, 'runId': '41'},
+                                                       site, site / 'src/out/delivery', lease.fileno())
+                    spool.assert_not_called()
+                    opening.assert_not_called()
+                    self.assertFalse((site / 'src/out').exists())
+
+    def test_formal_copy_and_delivery_require_protected_coordination_before_allocation(self):
+        delivery = self.delivery_module()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, admission = self.registered_fixture(root)
+            parent = root / 'private'
+            parent.mkdir(mode=0o700)
+            driver = {'git': Mock(return_value=admission['productCommit']),
+                      'admit_android_sync': Mock(return_value=admission)}
+            with (patch('android_build_snapshot.preflight_private_build', return_value=driver),
+                  patch.object(delivery.build_snapshots, 'preflight_private_build', return_value=driver),
+                  patch('android_build_snapshot.copy_source') as copying,
+                  patch('android_build_snapshot.tempfile.mkdtemp') as allocating,
+                  patch.object(delivery, 'producer_spool') as spool,
+                  patch.object(delivery.signer_inputs, 'open_new_spool') as opening,
+                  (site / '.aegis-cipd.lock').open('rb') as lease):
+                with self.assertRaisesRegex(ValueError, 'protected split-account'):
+                    create_snapshot(site, parent, admission=admission, descriptor=lease.fileno())
+                with self.assertRaisesRegex(ValueError, 'protected split-account'):
+                    delivery.compile_locked_bundle({}, {'source': {}, 'runId': '41'},
+                                                   site, site / 'src/out/delivery', lease.fileno())
+                copying.assert_not_called()
+                allocating.assert_not_called()
+                spool.assert_not_called()
+                opening.assert_not_called()
+                self.assertEqual(list(parent.iterdir()), [])
+                self.assertFalse((site / 'src/out').exists())
+
+    def test_old_provider_stops_before_snapshot_or_delivery_spool(self):
+        delivery = self.delivery_module()
+        methods = {'git': Mock(), 'admit_android_sync': Mock(), 'verify_android_private_deps': Mock(),
+                   'verify_android_private_gcs': Mock()}
+        providers = [{}, {**methods, 'ANDROID_PRIVATE_INPUTS_API': 0},
+                     {**methods, 'ANDROID_PRIVATE_INPUTS_API': True},
+                     {**methods, 'ANDROID_PRIVATE_INPUTS_API': 1.0},
+                     {**methods, 'ANDROID_PRIVATE_INPUTS_API': 1, 'verify_android_private_gcs': None}]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, parent = root / 'site', root / 'private'
+            site.mkdir()
+            parent.mkdir(mode=0o700)
+            output = site / 'src/out/AegisAndroid'
+            for provider in providers:
+                with (self.subTest(provider=provider.get('ANDROID_PRIVATE_INPUTS_API')),
+                      patch('android_build_snapshot.trusted_program', side_effect=str),
+                      patch('android_build_snapshot.runpy.run_path', return_value=provider),
+                      patch('android_build_snapshot.copy_source') as copying,
+                      patch.object(delivery, 'producer_spool') as spool,
+                      patch.object(delivery.signer_inputs, 'open_new_spool') as opening):
+                    with self.assertRaisesRegex(ValueError, 'versioned recursive'):
+                        create_snapshot(site, parent, minimum_free_gib=0)
+                    with self.assertRaisesRegex(ValueError, 'versioned recursive'):
+                        delivery.compile_locked_bundle({}, {'source': {}, 'runId': '41'}, site, output, None)
+                    copying.assert_not_called()
+                    spool.assert_not_called()
+                    opening.assert_not_called()
+                    self.assertFalse(output.parent.exists())
+            self.assertEqual(list(parent.iterdir()), [])
+
+    def test_offline_client_stops_before_snapshot_or_delivery_spool(self):
+        delivery = self.delivery_module()
+        driver = {'ANDROID_PRIVATE_INPUTS_API': 1, 'git': Mock(), 'admit_android_sync': Mock(),
+                  'verify_android_private_deps': Mock(), 'verify_android_private_gcs': Mock()}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, parent = root / 'site', root / 'private'
+            site.mkdir()
+            parent.mkdir(mode=0o700)
+            client = root / 'not-executable'
+            client.write_text('fixture')
+            for configured in ('', 'cipd', str(root / 'missing'), str(client), str(root)):
+                with (self.subTest(client=configured),
+                      patch('android_build_snapshot.runpy.run_path', return_value=driver),
+                      patch('android_build_snapshot.trusted_program', side_effect=str),
+                      patch.dict(os.environ, {'CUSTOM_CIPD_CLIENT': configured, 'AEGIS_ANDROID_CIPD_ARCHIVES': '/offline'}),
+                      patch('android_build_snapshot.copy_source') as copying,
+                      patch.object(delivery, 'producer_spool') as spool):
+                    with self.assertRaisesRegex(ValueError, 'CUSTOM_CIPD_CLIENT'):
+                        create_snapshot(site, parent, minimum_free_gib=0)
+                    with self.assertRaisesRegex(ValueError, 'CUSTOM_CIPD_CLIENT'):
+                        delivery.compile_locked_bundle({}, {'source': {}, 'runId': '41'},
+                                                       site, site / 'src/out/delivery', None)
+                    copying.assert_not_called()
+                    spool.assert_not_called()
+            self.assertEqual(list(parent.iterdir()), [])
+
+    def test_dependency_receipt_requires_every_product_source_and_sync_binding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = self.private_fixture(Path(directory).resolve())
+            original = copy.deepcopy(fixture.dependency)
+            fields = (*snapshots.ADMISSION_BINDINGS, 'schemaVersion', 'privateSourceDevice',
+                      'privateSourceInode', 'sourceHead', 'chromiumTree', 'v8Tree', 'gitDependenciesSha256')
+            for name in fields:
+                for value in (None, True, [], 'wrong'):
+                    fixture.driver['verify_android_private_deps'].return_value = {**original, name: value}
+                    with self.subTest(field=name, value=value), self.verification_environment(fixture):
+                        with self.assertRaises(ValueError):
+                            verify_private_inputs(fixture.job, fixture.site, fixture.identities, 'apk')
+                        self.assertFalse((fixture.job / 'tools').exists())
+                        fixture.installed.assert_not_called()
+
+    def test_gcs_receipt_requires_full_bindings_archive_set_manifest_and_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = self.private_fixture(Path(directory).resolve())
+            fields = (*snapshots.ADMISSION_BINDINGS, 'schemaVersion', 'privateSourceDevice',
+                      'privateSourceInode', 'sourceHead', 'chromiumTree', 'v8Tree',
+                      'profile', 'objects', 'payloads', 'verifiedGcsSha256')
+            for name in fields:
+                for value in (None, True, [], 'wrong'):
+                    with self.subTest(field=name, value=value), self.assertRaises(ValueError):
+                        validate_gcs_receipt({**fixture.gcs, name: value}, fixture.admission,
+                                             'apk', fixture.job, verified=fixture.identities)
+            for mutation in ('missing-archive', 'duplicate-archive', 'bool-generation',
+                             'escaping-path', 'noncanonical-path', 'missing-runtime', 'missing-manifest'):
+                receipt = copy.deepcopy(fixture.gcs)
+                if mutation == 'missing-archive':
+                    receipt['objects'].pop()
+                elif mutation == 'duplicate-archive':
+                    receipt['objects'].append(copy.deepcopy(receipt['objects'][0]))
+                elif mutation == 'bool-generation':
+                    receipt['objects'][0]['generation'] = True
+                elif mutation == 'escaping-path':
+                    receipt['objects'][0]['destination'] = 'src/../outside'
+                elif mutation == 'noncanonical-path':
+                    receipt['objects'][0]['destination'] = 'src//compiler-clang'
+                elif mutation == 'missing-runtime':
+                    receipt['objects'][1]['role'] = 'clang'
+                else:
+                    receipt['payloads'].pop(next(iter(receipt['payloads'])))
+                receipt['verifiedGcsSha256'] = snapshots.receipt_digest({k: v for k, v in receipt.items() if k != 'verifiedGcsSha256'})
+                with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                    validate_gcs_receipt(receipt, fixture.admission, 'apk', fixture.job, verified=fixture.identities)
+
+    def test_patched_private_head_keeps_the_original_donor_for_tool_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = self.private_fixture(Path(directory).resolve())
+            (fixture.job / 'src/BUILD.gn').write_text('patched private source')
+            snapshot_git(fixture.job / 'src', 'add', 'BUILD.gn')
+            snapshot_git(fixture.job / 'src', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                         '-c', 'commit.gpgSign=false', 'commit', '-qm', 'private patch')
+            fixture.identities.update(snapshots.source_identity(fixture.job))
+            fixture.dependency.update(fixture.identities)
+            fixture.gcs.update(fixture.identities)
+            fixture.gcs['verifiedGcsSha256'] = snapshots.receipt_digest({k: v for k, v in fixture.gcs.items() if k != 'verifiedGcsSha256'})
+            self.assertNotEqual(fixture.identities['sourceHead'], fixture.admission['donorHead'])
+            with self.verification_environment(fixture):
+                inputs = verify_private_inputs(fixture.job, fixture.site, fixture.identities, 'apk')
+                snapshots.seal_private_inputs(fixture.job, inputs)
+                with (fixture.site / '.aegis-cipd.lock').open('rb') as lease:
+                    snapshots.revalidate_private_inputs(fixture.job, inputs, descriptor=lease.fileno())
+            self.assertEqual(fixture.installed.call_args.args[4], fixture.admission['donorHead'])
+            self.assertEqual(inputs['sourceHead'], fixture.identities['sourceHead'])
+            self.assertEqual(snapshot_git(fixture.site / 'src', 'rev-parse', 'HEAD').decode().strip(),
+                             fixture.admission['donorHead'])
+
+    def test_sealed_private_lease_rejects_missing_inputs_and_compiler_tampering(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = self.private_fixture(Path(directory).resolve())
+            with self.verification_environment(fixture), (fixture.site / '.aegis-cipd.lock').open('rb') as lease:
+                with self.assertRaisesRegex(ValueError, 'requires sealed'):
+                    snapshots.check_snapshot_lease(fixture.job, fixture.job / 'src', lease.fileno(),
+                                                   require_inputs=True, profile='apk')
+                inputs = verify_private_inputs(fixture.job, fixture.site, fixture.identities, 'apk')
+                context = snapshots.seal_private_inputs(fixture.job, inputs)
+                self.assertEqual(context['buildInputs'], inputs)
+                snapshots.check_snapshot_lease(fixture.job, fixture.job / 'src', lease.fileno(),
+                                               require_inputs=True, profile='apk')
+                with self.assertRaisesRegex(ValueError, 'profile'):
+                    snapshots.check_snapshot_lease(fixture.job, fixture.job / 'src', lease.fileno(),
+                                                   require_inputs=True, profile='aab')
+                for name, message in (('src/compiler-rust/binary', 'GCS compiler payload'),
+                                      ('src/buildtools/linux64/gn', 'CIPD payload')):
+                    compiler = fixture.job / name
+                    original = compiler.read_bytes()
+                    compiler.write_bytes(b'tampered compiler')
+                    with self.subTest(compiler=name), self.assertRaisesRegex(ValueError, message):
+                        snapshots.check_snapshot_lease(fixture.job, fixture.job / 'src', lease.fileno(),
+                                                       require_inputs=True, profile='apk')
+                    compiler.write_bytes(original)
+                fixture.driver['git'].return_value = 'f' * 40
+                with self.assertRaisesRegex(ValueError, 'product or site'):
+                    snapshots.revalidate_private_inputs(fixture.job, inputs, descriptor=lease.fileno())
+                fixture.driver['git'].return_value = inputs['productCommit']
+                fixture.driver['product_status'].return_value = ' M product-input'
+                with self.assertRaisesRegex(ValueError, 'product files changed'):
+                    snapshots.revalidate_private_inputs(fixture.job, inputs, descriptor=lease.fileno())
+                fixture.driver['product_status'].return_value = ''
+                fixture.dependency['gitDependenciesSha256'] = 'e' * 64
+                with self.assertRaisesRegex(ValueError, 'gitDependenciesSha256'):
+                    snapshots.revalidate_private_inputs(fixture.job, inputs, descriptor=lease.fileno())
+                fixture.dependency['gitDependenciesSha256'] = inputs['gitDependenciesSha256']
+                (fixture.job / 'src/BUILD.gn').write_text('changed source head')
+                snapshot_git(fixture.job / 'src', 'add', 'BUILD.gn')
+                snapshot_git(fixture.job / 'src', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                             '-c', 'commit.gpgSign=false', 'commit', '-qm', 'changed after seal')
+                with self.assertRaisesRegex(ValueError, 'source identity changed'):
+                    snapshots.revalidate_private_inputs(fixture.job, inputs, descriptor=lease.fileno())
+
+    def test_payload_links_cannot_hide_compilers_outside_the_authenticated_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory).resolve()
+            (job / 'src/compiler').mkdir(parents=True)
+            (job / 'src/unverified').mkdir()
+            (job / 'src/unverified/compiler').write_bytes(b'changed compiler')
+            (job / 'src/compiler/compiler').symlink_to('../unverified/compiler')
+            with self.assertRaisesRegex(ValueError, 'authenticated directory'):
+                payload_digest(job, ['src/compiler'])
+
+    def test_run_build_refreshes_sealed_context_and_revalidates_before_recording(self):
+        original_run = subprocess.run
+        for tampering in (None, 'src/compiler-clang/binary', 'src/buildtools/linux64/gn'):
+            with self.subTest(tampering=tampering), tempfile.TemporaryDirectory() as directory:
+                fixture = self.private_fixture(Path(directory).resolve())
+                contexts = []
+
+                def verify_source(source, **options):
+                    self.assertEqual(source, fixture.job / 'src')
+                    self.assertEqual(options['private_context'], json.loads((fixture.job / 'origin.json').read_bytes()))
+                    contexts.append(copy.deepcopy(options['private_context']))
+                    return fixture.identities
+
+                def compile_command(command, **options):
+                    if command != ['fixture-compiler']:
+                        return original_run(command, **options)
+                    sealed = json.loads((fixture.job / 'origin.json').read_bytes())
+                    self.assertEqual(sealed['buildInputsSha256'], snapshots.receipt_digest(sealed['buildInputs']))
+                    self.assertEqual(options['env']['AEGIS_ANDROID_PRIVATE_JOB'], str(fixture.job))
+                    if tampering:
+                        (fixture.job / tampering).write_bytes(b'compiler changed during compilation')
+                    return subprocess.CompletedProcess(command, 0)
+
+                with (self.verification_environment(fixture),
+                      patch('android_build_snapshot.trusted_build_directory'),
+                      patch('android_build_snapshot.trusted_program', side_effect=str),
+                      patch('android_build_snapshot.check_site_lock'),
+                      patch('android_build_snapshot.create_snapshot', return_value=fixture.job),
+                      patch('android_build_snapshot.runpy.run_path', return_value={'verify_source': verify_source}),
+                      patch('android_build_snapshot.subprocess.run', side_effect=compile_command),
+                      patch('android_build_snapshot.record_snapshot') as recorded):
+                    arguments = (fixture.site, fixture.site / 'src/out/AegisAndroid', fixture.job.parent, ['fixture-compiler'])
+                    if tampering:
+                        with self.assertRaisesRegex(ValueError, 'payload'):
+                            run_build(*arguments)
+                        recorded.assert_not_called()
+                    else:
+                        self.assertEqual(run_build(*arguments), fixture.job / 'src/out/AegisAndroid')
+                        recorded.assert_called_once()
+                    self.assertEqual(len(contexts), 2)
+                    self.assertNotIn('buildInputs', contexts[0])
+                    self.assertIn('buildInputs', contexts[1])
+
+    def test_private_source_verifier_reads_fresh_context_and_restores_lease_descriptor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = self.private_fixture(Path(directory).resolve())
+            contexts = []
+            with (self.verification_environment(fixture), (fixture.site / '.aegis-cipd.lock').open('rb') as lease):
+                try:
+                    before = os.fstat(8)
+                except OSError:
+                    before = None
+
+                def verify_source(source, **options):
+                    self.assertTrue(os.path.samestat(os.fstat(8), os.fstat(lease.fileno())))
+                    self.assertEqual(options['private_context'], snapshots.read_private_context(fixture.job))
+                    contexts.append(copy.deepcopy(options['private_context']))
+                    return fixture.identities
+
+                with patch('android_build_snapshot.runpy.run_path', return_value={'verify_source': verify_source}):
+                    snapshots.verify_snapshot_source(fixture.job, descriptor=lease.fileno())
+                    inputs = verify_private_inputs(fixture.job, fixture.site, fixture.identities, 'apk')
+                    snapshots.seal_private_inputs(fixture.job, inputs)
+                    snapshots.verify_snapshot_source(fixture.job, descriptor=lease.fileno())
+                self.assertNotIn('buildInputs', contexts[0])
+                self.assertEqual(contexts[1]['buildInputs'], inputs)
+                if before is None:
+                    with self.assertRaises(OSError):
+                        os.fstat(8)
+                else:
+                    self.assertTrue(os.path.samestat(before, os.fstat(8)))
+
+    def test_candidate_seals_and_checks_private_context_before_gn(self):
+        import candidate as ci
+
+        original_run_path = snapshots.runpy.run_path
+        for tampering in (False, True):
+            with self.subTest(tampering=tampering), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                fixture = self.private_fixture(root)
+                evidence = root / 'evidence'
+                (evidence / 'upstream').mkdir(parents=True)
+                (evidence / 'upstream/latest.json').write_text('{}')
+                counter = root / 'counter.json'
+                counter.write_text('{"number":0}')
+                guards = {'android_counter_path': Mock(return_value=counter),
+                          'require_sync_solutions': Mock(), 'consume_android_number': Mock()}
+                contexts = []
+
+                def git(repository, *arguments, **options):
+                    if repository in (ci.ROOT, ci.BROWSER):
+                        return fixture.admission['productCommit']
+                    if arguments == ('rev-parse', fixture.admission['chromiumBase'] + ':v8'):
+                        return fixture.admission['donorV8Head']
+                    return snapshot_git(repository, *arguments).decode().strip()
+
+                def verify_source(source, **options):
+                    context = options['private_context']
+                    self.assertEqual(context, snapshots.read_private_context(fixture.job))
+                    self.assertIn('buildInputs', context)
+                    contexts.append(context)
+                    if tampering:
+                        (fixture.job / 'src/compiler-rust/binary').write_bytes(b'changed before GN')
+                    return fixture.identities
+
+                def run_path(path, **options):
+                    if str(path).endswith('/ci/android_cipd.py'):
+                        return guards
+                    if str(path).endswith('/verify-build-source.py'):
+                        return {'verify_source': verify_source}
+                    return original_run_path(path, **options)
+
+                with (self.verification_environment(fixture) as stack,
+                      (fixture.site / '.aegis-cipd.lock').open('rb') as lease):
+                    changes = [patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(root),
+                                                       'CHROMIUM_ROOT': str(fixture.site), 'GITHUB_SHA': fixture.admission['productCommit']}),
+                               patch.object(ci, 'read_build_config', return_value={'sourceRoot': str(fixture.site / 'src')}),
+                               patch.object(ci, 'product_status', return_value=''),
+                               patch.object(ci, 'git', side_effect=git),
+                               patch.object(ci.contract, 'load', return_value=({'features': []}, 'b' * 64)),
+                               patch.object(ci.contract, 'validate_version', return_value=('0.8.0', 1)),
+                               patch.object(ci.platform, 'system', return_value='Linux'),
+                               patch.object(ci.platform, 'machine', return_value='x86_64'),
+                               patch.object(ci, 'candidate_pin', return_value=({'commit': fixture.admission['chromiumBase']}, root / 'patches')),
+                               patch.object(ci, 'candidate_checkout', return_value=nullcontext(lease.fileno())),
+                               patch.object(ci, 'verify_repository_indexes'), patch.object(ci, 'apply_if_base'),
+                               patch.object(ci, 'verify_tree', side_effect=[fixture.identities['chromiumTree'], fixture.identities['v8Tree']]),
+                               patch.object(ci.shutil, 'disk_usage', return_value=SimpleNamespace(free=1024**5)),
+                               patch.object(ci.runpy, 'run_path', side_effect=run_path)]
+                    for change in changes:
+                        stack.enter_context(change)
+                    copying = stack.enter_context(patch('android_build_snapshot.create_snapshot', return_value=fixture.job))
+                    compiling = stack.enter_context(patch.object(ci, 'run', side_effect=RuntimeError('fixture stopped at admitted GN')))
+                    message = 'GCS compiler payload' if tampering else 'fixture stopped at admitted GN'
+                    with self.assertRaisesRegex((ValueError, RuntimeError), message):
+                        ci.build('android', evidence)
+                    self.assertEqual(copying.call_args.kwargs['descriptor'], lease.fileno())
+                    self.assertEqual(len(contexts), 1)
+                    if tampering:
+                        compiling.assert_not_called()
+                    else:
+                        compiling.assert_called_once()
+                        self.assertEqual(compiling.call_args.args[0][0], fixture.job / 'src/buildtools/linux64/gn')
+
+    def test_gcs_receipt_rejects_changed_compiler_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            admission = {'chromiumBase': 'a' * 40, 'syncConfigSha256': 'b' * 64}
+            receipt = self.compiler_fixture(job, admission)
+            verified = dict.fromkeys(('sourceHead', 'chromiumTree', 'v8Tree'), 'a' * 40)
+            validate_gcs_receipt(receipt, admission, 'apk', job, verified=verified)
+            (job / 'src/compiler-rust/binary').write_bytes(b'changed compiler')
+            with self.assertRaisesRegex(ValueError, 'payload differs'):
+                validate_gcs_receipt(receipt, admission, 'apk', job, verified=verified)
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() == 0,
+                         'isolated Linux fixture requires UIDs and a private mount namespace')
+    def test_coordination_and_counter_work_through_bind_aliases_for_a_separate_builder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            root.chmod(0o755)
+            site, alias, storage = root / 'site', root / 'alias', root / 'private'
+            site.mkdir()
+            (site / 'src/out').mkdir(parents=True)
+            for path in (site, site / 'src', site / 'src/out'):
+                os.chown(path, 24001, 24003)
+                path.chmod(0o755)
+            os.chown(site, 0, 0)
+            site.chmod(0o1777)  # Administrator-owned shared root, not sync-owned.
+            lock = site / '.aegis-cipd.lock'
+            lock.touch()
+            os.chown(lock, 0, 24003)
+            lock.chmod(0o660)
+            coordination = site / ('.aegis-producer-site-' + 'ab' * 16)
+            coordination.mkdir()
+            os.chown(coordination, 24002, 24003)
+            coordination.chmod(0o2750)  # Sync's shared group has read/traverse ONLY.
+            counter = coordination / 'android-build-counter.json'
+            counter.write_text('{"number":0}')
+            os.chown(counter, 24002, 24003)
+            counter.chmod(0o600)
+            registration = site / '.aegis-android-site.json'
+            registration.write_text(json.dumps({'schemaVersion': 1, 'siteId': 'ab' * 16,
+                                                'syncUid': 24001, 'buildUid': 24002,
+                                                'coordinationInode': coordination.stat().st_ino,
+                                                'lockInode': lock.stat().st_ino}))
+            registration.chmod(0o644)
+            alias.mkdir()
+            storage.mkdir(mode=0o700)
+            os.chown(storage, 24002, 24002)
+            drivers = root / 'drivers'
+            repo = Path(__file__).resolve().parents[4]
+            for relative in ('apps/browser/scripts/ci/candidate.py',
+                             'apps/browser/scripts/ci/android_cipd.py',
+                             'apps/browser/scripts/ci/android_build_snapshot.py',
+                             'apps/browser/scripts/release-contract.py'):
+                target = drivers / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(repo / relative, target)
+            actor = root / 'builder.py'
+            actor.write_text(textwrap.dedent('''
+                from pathlib import Path
+                import os, sys
+                sys.path.insert(0, sys.argv[1])
+                from candidate import candidate_checkout
+                from android_cipd import consume_android_number, site_coordination, android_counter_path
+                from android_build_snapshot import registry_path
+                site, alias, storage = map(Path, sys.argv[2:5])
+                if len(sys.argv) > 5:
+                    for view in (site, alias):
+                        try:
+                            site_coordination(view)
+                            android_counter_path(view)
+                        except ValueError:
+                            pass
+                        else:
+                            raise AssertionError('missing/replaced/unprotected registration accepted')
+                    sys.exit(0)
+                first = registry_path(site, site / 'src/out/AegisAndroid', storage)
+                second = registry_path(alias, alias / 'src/out/AegisAndroid', storage)
+                assert first == second
+                with candidate_checkout(site / '.aegis-ci-lock', True) as fd:
+                    assert (site_coordination(site) / '.aegis-ci-lock').is_dir()
+                    assert not (site / '.aegis-ci-lock').exists()
+                    consume_android_number(site, 1, '0.8.0', '41', fd)
+                with candidate_checkout(alias / '.aegis-ci-lock', True) as fd:
+                    try:
+                        consume_android_number(alias, 1, '0.8.0', '42', fd)
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError('bind alias reused a consumed number')
+                    consume_android_number(alias, 2, '0.8.0', '42', fd)
+            '''))
+            sync_actor = root / 'sync.py'
+            sync_actor.write_text(textwrap.dedent('''
+                import os, sys
+                from pathlib import Path
+                for root in map(Path, sys.argv[1:]):
+                    coor = root / ('.aegis-producer-site-' + 'ab' * 16)
+                    counter = coor / 'android-build-counter.json'
+                    low = root / 'lower-counter'
+                    low.write_text('{"number":0}')
+                    replacement = root / 'replacement-coordination'
+                    replacement.mkdir()
+                    attacks = [lambda: counter.write_text('{"number":0}'), counter.unlink,
+                               lambda: os.replace(low, counter),
+                               lambda: coor.rename(root / 'hidden-coordination'), coor.rmdir,
+                               lambda: os.replace(replacement, coor),
+                               lambda: (root / '.aegis-cipd.lock').rename(root / 'hidden-lock'),
+                               lambda: (root / '.aegis-android-site.json').unlink()]
+                    for action in attacks:
+                        try: action()
+                        except PermissionError: pass
+                        else: raise AssertionError('sync changed protected coordination/counter/lock')
+                    low.unlink()
+                    replacement.rmdir()
+            '''))
+            namespace = root / 'namespace.py'
+            namespace.write_text(textwrap.dedent('''
+                import json, os, subprocess, sys
+                from pathlib import Path
+                subprocess.run(['mount', '--bind', sys.argv[1], sys.argv[2]], check=True)
+                builder = ['setpriv', '--reuid=24002', '--regid=24002', '--groups=24003',
+                           sys.executable, '-B', *sys.argv[3:]]
+                subprocess.run(builder, check=True)
+                site, alias = map(Path, sys.argv[1:3])
+                coordination = site / ('.aegis-producer-site-' + 'ab' * 16)
+                # Exercise real DAC and sticky semantics as the ordinary sync UID,
+                # through BOTH whole-site views. No fixture service is contacted.
+                subprocess.run(['setpriv', '--reuid=24001', '--regid=24001', '--groups=24003',
+                                sys.executable, '-B', str(Path(sys.argv[3]).with_name('sync.py')),
+                                str(site), str(alias)], check=True)
+                assert json.loads((coordination / 'android-build-counter.json').read_text())['number'] == 2
+                # Trusted-administrator fault injection must fail closed, never
+                # silently turn a registered site into a legacy site.
+                saved = coordination.rename(site / 'saved-coordination')
+                subprocess.run([*builder, 'expect-rejection'], check=True)
+                coordination.mkdir(mode=0o750)
+                os.chown(coordination, 24002, 24003)
+                subprocess.run([*builder, 'expect-rejection'], check=True)
+                coordination.rmdir()
+                saved.rename(coordination)
+                for owner, mode in ((24001, 0o2750), (24002, 0o2770)):
+                    os.chown(coordination, owner, 24003)
+                    coordination.chmod(mode)
+                    subprocess.run([*builder, 'expect-rejection'], check=True)
+                os.chown(coordination, 24002, 24003)
+                coordination.chmod(0o2750)
+                registration = site / '.aegis-android-site.json'
+                saved = registration.rename(site / 'saved-registration')
+                subprocess.run([*builder, 'expect-rejection'], check=True)
+                saved.rename(registration)
+                site.chmod(0o777)
+                subprocess.run([*builder, 'expect-rejection'], check=True)
+                site.chmod(0o1777)
+            '''))
+            subprocess.run(['unshare', '--mount', '--propagation', 'private', sys.executable,
+                            '-B', str(namespace), str(site), str(alias), str(actor),
+                            str(drivers / 'apps/browser/scripts/ci'), str(site), str(alias), str(storage)], check=True)
+
+    def test_missing_verifier_stops_before_copying(self):
+        with (patch('android_build_snapshot.trusted_build_directory'),
+              patch('android_build_snapshot.trusted_program', side_effect=str),
+              patch('android_build_snapshot.check_site_lock'),
+              patch('android_build_snapshot.runpy.run_path', return_value={}),
+              patch('android_build_snapshot.create_snapshot') as copying):
+            with self.assertRaisesRegex(ValueError, 'recursive dependency verifier'):
+                run_build(Path('/registered'), Path('/registered/src/out/AegisAndroid'),
+                          Path('/private'), ['bash', 'build-android.sh'])
+            copying.assert_not_called()
+
+    def test_low_private_space_stops_before_creating_a_job(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / 'site').mkdir()
+            parent = root / 'private'
+            parent.mkdir(mode=0o700)
+            with (patch('android_build_snapshot.preflight_private_build'),
+                  patch('android_build_snapshot.current_product_commit', return_value='c' * 40),
+                  patch('android_build_snapshot.validate_sync_admission'),
+                  patch('android_build_snapshot.admit_registered_sync', return_value=None),
+                  patch('android_build_snapshot.shutil.disk_usage', return_value=SimpleNamespace(free=0))):
+                with self.assertRaisesRegex(ValueError, 'free-space reserve'):
+                    create_snapshot(root / 'site', parent, minimum_free_gib=1)
+            self.assertEqual(list(parent.iterdir()), [])
+
+    def test_copy_preserves_the_reserve_when_another_writer_consumes_space(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, output = root / 'source', root / 'private'
+            source.write_bytes(b'x' * (9 * 1024 * 1024))
+            samples = [SimpleNamespace(free=100 * 1024 * 1024),
+                       SimpleNamespace(free=100 * 1024 * 1024), SimpleNamespace(free=0)]
+            with patch('android_build_snapshot.shutil.disk_usage', side_effect=samples):
+                with self.assertRaisesRegex(ValueError, 'free-space reserve'):
+                    copy_regular(source, output, reserve=1024 * 1024)
+            self.assertEqual(output.stat().st_size, 8 * 1024 * 1024)
+
     def test_formal_build_requires_the_recursive_dependency_verifier(self):
         identities = dict.fromkeys(('chromiumBase', 'sourceHead', 'chromiumTree', 'v8Tree'), 'a' * 40)
         with (patch('android_build_snapshot.snapshot_git', return_value=b'a' * 40),
@@ -23,24 +788,60 @@ class SnapshotTests(unittest.TestCase):
 
     def test_formal_receipt_binds_private_dependencies_and_tools(self):
         identities = dict.fromkeys(('chromiumBase', 'sourceHead', 'chromiumTree', 'v8Tree'), 'a' * 40)
-        validator = Mock(return_value='b' * 64)
-        driver = {'git': Mock(return_value='c' * 40), 'android_dependency_digest': validator}
         with tempfile.TemporaryDirectory() as directory:
             job, site = Path(directory), Path('/registered')
+            admission = {'chromiumBase': 'a' * 40, 'syncConfigSha256': 'f' * 64,
+                         'siteId': 'a' * 32, 'donorHead': 'e' * 40, 'productCommit': 'c' * 40}
+            gcs = self.compiler_fixture(job, admission)
+            (job / '.gclient').write_text("target_os = ['android']\n")
+            admission['gclientSha256'] = hashlib.sha256((job / '.gclient').read_bytes()).hexdigest()
+            gcs['gclientSha256'] = admission['gclientSha256']
+            gcs['verifiedGcsSha256'] = snapshots.receipt_digest({k: v for k, v in gcs.items() if k != 'verifiedGcsSha256'})
+            binding = {**{name: admission[name] for name in snapshots.ADMISSION_BINDINGS},
+                       'privateSourceDevice': (job / 'src').stat().st_dev,
+                       'privateSourceInode': (job / 'src').stat().st_ino}
+            validator = Mock(return_value={**identities, **binding, 'schemaVersion': 1, 'productCommit': 'c' * 40,
+                                          'syncConfigSha256': 'f' * 64, 'gitDependenciesSha256': 'b' * 64})
+            driver = {'git': Mock(return_value='c' * 40), 'ANDROID_PRIVATE_INPUTS_API': 1,
+                      'admit_android_sync': Mock(), 'verify_android_private_deps': validator,
+                      'verify_android_private_gcs': Mock(return_value=gcs)}
+            (job / 'origin.json').write_text(json.dumps({**binding, 'site': '/registered', 'donorHead': 'e' * 40,
+                                                        'syncAdmission': admission}))
+            required = {'src/buildtools/linux64': [{'package': 'fixture/gn', 'instance_id': 'fixture-instance'}]}
+            packages = [{'directory': 'src/buildtools/linux64', 'package': 'fixture/gn',
+                         'instance': 'fixture-instance', 'files': 1}]
+            inventory = {'receiptKind': 'tool-inventory', 'chromiumCommit': admission['chromiumBase'],
+                         'sourceHead': admission['donorHead'], 'profile': 'apk', 'packages': packages,
+                         'verifiedCipdSha256': snapshots.receipt_digest(packages)}
+
+            def installed_tools(*args):
+                tool = args[-1] / 'src/buildtools/linux64'
+                tool.mkdir(parents=True)
+                (tool / 'gn').write_bytes(b'authenticated tool')
+                return inventory
+
             with (patch('android_build_snapshot.snapshot_git', return_value=b'a' * 40),
                   patch('android_build_snapshot.trusted_program', side_effect=str),
                   patch('android_build_snapshot.runpy.run_path', return_value=driver),
+                  patch('android_build_snapshot.validate_sync_admission'),
                   patch('android_build_snapshot.read_package_pins', return_value={}),
-                  patch('android_build_snapshot.required_packages', return_value={}),
-                  patch('android_build_snapshot.verify_installation',
-                        return_value={'verifiedCipdSha256': 'd' * 64}) as installed,
+                  patch('android_build_snapshot.required_packages', return_value=required),
+                  patch('android_build_snapshot.verify_installation', side_effect=installed_tools) as installed,
                   patch.dict(os.environ, {'CUSTOM_CIPD_CLIENT': sys.executable})):
                 receipt = verify_private_inputs(job, site, identities, 'apk')
+                self.assertEqual(installed.call_args.args[:2], (site / 'src', site))
+                self.assertEqual(installed.call_args.args[4], 'e' * 40)
+                installed.reset_mock()
+                with patch.dict(os.environ, {'AEGIS_ANDROID_CIPD_ARCHIVES': '/offline'}, clear=True):
+                    with self.assertRaisesRegex(ValueError, 'CUSTOM_CIPD_CLIENT'):
+                        verify_private_inputs(job, site, identities, 'apk')
+                installed.assert_not_called()
             self.assertEqual(receipt['gitDependenciesSha256'], 'b' * 64)
-            self.assertEqual(receipt['verifiedCipdSha256'], 'd' * 64)
+            self.assertEqual(receipt['verifiedCipdSha256'], inventory['verifiedCipdSha256'])
+            self.assertEqual(receipt['verifiedGcsSha256'], gcs['verifiedGcsSha256'])
             self.assertEqual(receipt['v8Tree'], identities['v8Tree'])
-            self.assertEqual(validator.call_args.args[0], job / 'src')
-            self.assertEqual(installed.call_args.args[:2], (site / 'src', site))
+            self.assertEqual(validator.call_args.args[0], job)
+            self.assertEqual(validator.call_args.kwargs['admission'], admission)
 
     def test_formal_build_requires_every_source_identity_field(self):
         for name in ('chromiumBase', 'sourceHead', 'chromiumTree', 'v8Tree'):
@@ -64,6 +865,13 @@ class SnapshotTests(unittest.TestCase):
             snapshot_git(source, 'add', 'BUILD.gn')
             snapshot_git(source, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
                          '-c', 'commit.gpgSign=false', 'commit', '-qm', 'fixture')
+            v8 = source / 'v8'
+            v8.mkdir()
+            snapshot_git(v8, 'init', '-q')
+            (v8 / 'BUILD.gn').write_text('verified V8 input')
+            snapshot_git(v8, 'add', 'BUILD.gn')
+            snapshot_git(v8, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                         '-c', 'commit.gpgSign=false', 'commit', '-qm', 'fixture')
             (site / '.gclient').write_text("target_os = ['android']\n")
             for path in (site, *site.rglob('*')):
                 os.chown(path, 24001, 24001)
@@ -73,13 +881,31 @@ class SnapshotTests(unittest.TestCase):
             for name in ('android_build_snapshot.py', 'android_cipd.py'):
                 shutil.copyfile(Path(__file__).with_name(name), drivers / name)
             config = root / 'gitconfig'
-            config.write_text(f'[safe]\n\tdirectory = {source}\n')
+            config.write_text(f'[safe]\n\tdirectory = {source}\n\tdirectory = {v8}\n')
             env = {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'GIT_CONFIG_GLOBAL': str(config)}
+            # This data-copy fixture supplies only the unavailable provider
+            # boundary. Formal admission and compiler paths are tested above.
+            program = textwrap.dedent('''
+                import hashlib, sys
+                from pathlib import Path
+                from unittest.mock import patch
+                sys.path.insert(0, sys.argv[1])
+                from android_build_snapshot import create_snapshot
+                from android_cipd import source_query
+                site = Path(sys.argv[2])
+                admission = {'productCommit': 'c' * 40,
+                    'donorHead': source_query(site / 'src', 'git')('rev-parse', 'HEAD'),
+                    'donorV8Head': source_query(site / 'src/v8', 'git')('rev-parse', 'HEAD'),
+                    'gclientSha256': hashlib.sha256((site / '.gclient').read_bytes()).hexdigest()}
+                with (patch('android_build_snapshot.preflight_private_build'),
+                      patch('android_build_snapshot.current_product_commit', return_value='c' * 40),
+                      patch('android_build_snapshot.validate_sync_admission'),
+                      patch('android_build_snapshot.admit_registered_sync', return_value=admission),
+                      patch('android_build_snapshot.check_site_lock')):
+                    print(create_snapshot(site, Path(sys.argv[3]), minimum_free_gib=0, admission=admission))
+            ''')
             command = [shutil.which('setpriv'), '--reuid=24002', '--regid=24002', '--clear-groups',
-                       sys.executable, '-B', '-c',
-                       'import sys;from pathlib import Path;sys.path.insert(0,sys.argv[1]);'
-                       'from android_build_snapshot import create_snapshot;'
-                       'print(create_snapshot(Path(sys.argv[2]),Path(sys.argv[3])))',
+                       sys.executable, '-B', '-c', program,
                        str(drivers), str(site), str(parent)]
             job = Path(subprocess.check_output(command, env=env, text=True).strip())
             maintenance = [shutil.which('setpriv'), '--reuid=24001', '--regid=24001', '--clear-groups',
@@ -148,8 +974,9 @@ class SnapshotTests(unittest.TestCase):
             parent.chmod(0o700)
             site = parent / 'site'
             site.mkdir()
+            (site / ('.aegis-producer-site-' + 'a' * 32)).mkdir()
             output = site / 'src/out/AegisAndroid'
-            job = parent / 'job'
+            job = parent / 'android-build-fixture'
             job.mkdir(mode=0o700)
             private_out = job / 'src/out/AegisAndroid'
             private_out.mkdir(parents=True)

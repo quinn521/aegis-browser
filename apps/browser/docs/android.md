@@ -27,6 +27,22 @@ Android builds require a separate unprivileged build account and `AEGIS_ANDROID_
 
 Android remains **No-Go** until a current-source build and device acceptance are complete.
 
+## Protected coordination and private build prerequisites
+
+Deployment of these prerequisites belongs to the packaging window. `quinn` remains a trusted administrator. No runner account, site, signing route or service is provisioned by this code change. FORMAL private builds fail before copying, allocating a number or creating a signing spool unless protected split-account coordination and provider admission are available.
+
+The protected site root and its ancestry must be owned by administrator UID 0, distinct from the sync UID. This explicit trust anchor does not infer administrator status from source ownership; quinn retains administrator access and performs provisioning in the packaging window. Use an administrator-owned root without group/other write, or an administrator-owned sticky shared root whose sticky semantics protect administrator/builder-owned entries. Keep `.aegis-cipd.lock` administrator- or builder-owned with its original inode; grant sync the access needed for the existing flock. Create exactly one `.aegis-producer-site-<32 lowercase hex siteId>` directory owned by the unprivileged builder, with sync granted read/traverse only, for example `0755` or `2750` with a shared read group. Group/other write on coordination is rejected. GTest and every candidate use its shared `.aegis-ci-lock`; Android also retains the existing site flock.
+
+The administrator must protect `.aegis-android-site.json` against sync modification or replacement: administrator ownership, one regular-file link, no group/other write. Its schema is `schemaVersion: 1`, `siteId`, `syncUid`, `buildUid`, `coordinationInode`, `lockInode`. Record the existing coordination/lock inodes under the exclusive site lease; build UID is nonzero and differs from sync UID. Device numbers are deliberately not pinned, so remounting the original filesystem remains possible. A registered site's missing/replaced registration, coordination or lock fails closed, including through a bind alias. Source metadata cannot register a site or authorize a replacement.
+
+Before admitting the first upgraded candidate, the administrator must confirm the greatest number already allocated or consumed across both checkouts, retained private jobs and delivery records. Under the same exclusive lease, initialize builder-owned `android-build-counter.json` in coordination to at least that confirmed monotonic floor (`{"schemaVersion":1,"number":<confirmed maximum>}`), without group/other write. Never initialize it from an empty new private output or lower it during migration/retry. Existing reservations retain their names and volume bindings. If the builder cannot remove a legacy root reservation, including under sticky-directory rules, retirement refuses before deleting output or spool; the administrator must migrate that marker under the lease, then retry. Single-account legacy jobs may drain without a private root; stop admitting old-format jobs before migration.
+
+Product drivers and the provisioned `CUSTOM_CIPD_CLIENT` must reside in protected builder/administrator storage; offline archives do not waive the client prerequisite. The #444 provider must expose integer `ANDROID_PRIVATE_INPUTS_API = 1` and callable `git`, `admit_android_sync`, `verify_android_private_deps`, `verify_android_private_gcs`. Missing/old providers, clients or admission prevent spool creation. Admission binds the reviewed product commit, protected site ID, registered donor Chromium/V8 HEADs, source device/inode, committed Chromium base, x64 sync host and configuration/receipt digests. Patched private Chromium HEAD/tree and V8 tree are separate identities; they must not replace donor identities used to authenticate dependencies and tools.
+
+The versioned receipts bind the admission, private source device/inode, product/source identities and build profile. Authenticate all recursive Git dependencies, CIPD package instances and payload bytes, plus the complete GCS archive set for Clang, Clang runtime and Rust: destination, bucket, object name, generation, size, archive SHA-256 and private payload manifest/digest. Seal the verified inputs in builder-owned `origin.json`; source verification and GN use the sealed private context. Revalidate source, Git dependencies, CIPD and GCS bytes after compilation before recording or hashing the retained artifact. ARM64 with the pinned x64 tools through QEMU remains an allowed workaround; a native x64 host is not required by this contract.
+
+Packaging resolves the build-owned registry and retained `android-build-*` job, and hashes/copies its private APK/AAB and symbols. The registered `src/out` is a lifecycle location, not the source of package bytes. Keep private source/output and builder-owned coordination provenance through package recording. Only a successfully recorded sealed package may retire producer artifacts. Missing `AEGIS_ANDROID_PRIVATE_BUILD_ROOT` for a private job refuses before public/spool cleanup or reservation release, including after interrupted private cleanup. Restore the original private root and mounts and retry; durable cleanup proof survives until public output, spool and reservation have been retired successfully. Failed, cancelled or interrupted work retains evidence for reconciliation.
+
 ## Supported build environment
 
 Chromium Android clients cannot be built directly on macOS or Windows. This project requires a dedicated Linux checkout using the pinned **x86-64 toolchain** with:
@@ -36,7 +52,7 @@ Chromium Android clients cannot be built directly on macOS or Windows. This proj
 - the pinned Chromium base and exact patch inputs; and
 - no reuse of the macOS checkout as an Android build tree.
 
-During development, the `aegis-android-linux-arm64` runner executes the Linux x64 tools through QEMU. The same pins and checks apply on a native x64 host after cutover.
+During development, the `aegis-android-linux-arm64` runner executes the Linux x64 tools through QEMU. A native x64 host can use the same pins and checks; migration to native x64 is optional for this workaround.
 
 ## Future build entry point
 
@@ -117,7 +133,7 @@ python3 -ISB apps/browser/scripts/ci/android_cipd.py --source "$CHROMIUM_ROOT/sr
 
 Choose `apk`, `internal` (including instrumentation) or `aab` (including bundletool).
 The receipt records the authenticated packages and the SHA-256 of their inventory.
-Keep its private `toolRoot` directory through inspection. Before first use on an existing
+Keep its private `toolRoot` directory through inspection. The following initialization is for legacy single-account inventory only. For FORMAL split-account builds, the administrator must protect and register the existing lock as described above. Before first inventory use on a legacy
 site, have the sync account initialize the persistent `.aegis-cipd.lock` using the same
 checkout lock as the sync script. From the reviewed product checkout, run this as the
 sync account with `CHROMIUM_ROOT` exported. The example grants read access to the

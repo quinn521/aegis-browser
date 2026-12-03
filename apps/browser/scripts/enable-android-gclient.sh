@@ -18,18 +18,15 @@ enable_android_gclient() (
     echo "Android setup requires GCLIENT_FILE=.gclient." >&2
     return 1
   fi
+  local verified_site_state=""
   if [[ "${1:-}" == --verified-sync ]]; then
-    CHROMIUM_ROOT="$(python3 -ISB -c 'from pathlib import Path
+    verified_site_state="$(python3 -ISB -c 'import json
 from runpy import run_path
-import os, sys
-requested = Path(sys.argv[2])
-site = run_path(sys.argv[1])["trusted_build_directory"](requested)
-if requested != site:
-    sys.exit("Verified sync requires an absolute Chromium site path without symlinks")
-info = site.stat()
-if info.st_uid != os.geteuid() or info.st_mode & 0o022:
-    sys.exit(f"Verified sync requires exclusive write access for the sync account: {site}")
-print(site)' "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT")" || return 1
+import sys
+print(json.dumps(run_path(sys.argv[1])["verified_sync_site"](sys.argv[2])))' \
+        "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT")" || return 1
+    CHROMIUM_ROOT="$(python3 -ISB -c 'import json, sys
+print(json.loads(sys.argv[1])["path"])' "$verified_site_state")" || return 1
   fi
   cd -P -- "$CHROMIUM_ROOT" || return 1
   if [[ "${1:-}" == --verified-sync && "$CHROMIUM_ROOT" != "$PWD" ]]; then
@@ -44,11 +41,13 @@ print(site)' "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT")" || return
   fi
 
 # Configure the src solution without evaluating Python from a runner checkout.
-  python3 -ISB - "$CHROMIUM_ROOT" "${1:-}" <<'PY' || return 1
+  python3 -ISB - "$CHROMIUM_ROOT" "${1:-}" "$ROOT_DIR/scripts/ci/android_cipd.py" "$verified_site_state" <<'PY' || return 1
 import ast
 import errno
 import io
+import json
 import os
+from runpy import run_path
 import secrets
 import stat
 from pathlib import Path
@@ -58,7 +57,15 @@ import tokenize
 site = Path(sys.argv[1])
 config = Path(".gclient")
 verified = sys.argv[2] == "--verified-sync"
+guards = run_path(sys.argv[3]) if verified else None
+expected_site = json.loads(sys.argv[4]) if verified else None
 acl_name = "system.posix_acl_access"
+
+def require_current_site():
+    if verified:
+        if guards["verified_sync_site"](site) != expected_site:
+            sys.exit("Chromium site registration changed during migration")
+        guards["check_site_lock"](site, 8)
 
 def read_access_acl(fd):
     try:
@@ -68,19 +75,22 @@ def read_access_acl(fd):
             raise
         return None
 
+require_current_site()
 with os.fdopen(os.open(config, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
     initial = os.fstat(stream.fileno())
     if not stat.S_ISREG(initial.st_mode):
         sys.exit("Expected a regular .gclient configuration")
     if verified:
-        for path, info in ((config.parent, config.parent.stat()), (config, initial)):
-            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
-                sys.exit(f"Verified sync requires exclusive write access for the sync account: {path}")
+        if initial.st_nlink != 1:
+            sys.exit("Verified sync requires a physical, single-link .gclient configuration")
+        if initial.st_uid != os.geteuid() or initial.st_mode & 0o022:
+            sys.exit(f"Verified sync requires exclusive write access for the sync account: {config}")
     original = stream.read()
     if sys.platform.startswith("linux"):
         original_acl = read_access_acl(stream.fileno())
 
 def require_current_config():
+    require_current_site()
     current = config.lstat()
     if (not os.path.samefile(".", site) or not os.path.samestat(os.fstat(8), os.lstat(".aegis-cipd.lock"))
             or not os.path.samestat(initial, current) or initial.st_ctime_ns != current.st_ctime_ns):
@@ -272,6 +282,7 @@ for begin, end, replacement in sorted(edits, reverse=True):
     updated = updated[:begin] + replacement + updated[end:]
 if updated != original:
     ast.parse(updated)
+    require_current_config()
     # Use relative names in the locked cwd so rotating the site cannot
     # redirect either the temporary file or the final rename to its replacement.
     staging = Path(".gclient.aegis-" + secrets.token_hex(12))

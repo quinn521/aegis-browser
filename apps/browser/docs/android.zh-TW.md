@@ -19,6 +19,22 @@ Android 建置需要獨立的非特權建置帳號，並設定 `AEGIS_ANDROID_PR
 
 在完成目前原始碼建置和真機驗收前，Android 維持 **No-Go**。
 
+## 受保護協調目錄與私有建置前提
+
+這些前提由打包窗口部署，`quinn` 仍是受信管理員。本次程式碼修改不設定 runner 帳號、站點、簽署路由或服務。FORMAL 私有建置必須先通過受保護的分帳號協調與 provider 准入，才允許複製、分配建置編號或建立簽署 spool。
+
+受保護站點根目錄及其祖先須歸管理員 UID 0 所有，並與同步 UID 不同。這是明確的信任錨，不根據原始碼擁有者推定管理員身分；quinn 保留管理員權限，在打包窗口設定這些前提。可用管理員所有且 group/other 不可寫的根目錄，或管理員所有的 sticky 共用根目錄，以 sticky 語義保護管理員及 builder 所有的持久項目。`.aegis-cipd.lock` 須歸管理員或 builder 所有，保留原 inode，並授予 sync 使用既有 flock 所需的存取。只建立一個 `.aegis-producer-site-<32位小寫十六進位 siteId>`，歸非特權 builder 所有；sync 僅有讀取與遍歷權限，例如 `0755` 或配共用唯讀群組的 `2750`。協調目錄的 group/other 寫入權限會被拒絕。GTest 與各平台 candidate 共用其中的 `.aegis-ci-lock`，Android 另保留既有站點 flock。
+
+管理員保護 `.aegis-android-site.json`，防止 sync 修改或替換：管理員所有、單連結一般檔案、group/other 不可寫。欄位為 `schemaVersion: 1`、`siteId`、`syncUid`、`buildUid`、`coordinationInode`、`lockInode`。持獨占站點鎖登記既有協調目錄及鎖 inode；builder UID 非零且不同於 sync。裝置號碼不固化，以允許原檔案系統重新掛載。已註冊站點缺失或替換註冊檔案、協調目錄或鎖時必須拒絕，繫結掛載別名同樣適用，不得退回 legacy。原始碼提供的中繼資料不能註冊站點或授權替換。
+
+首次接納新版 candidate 前，管理員須核對兩個 checkout、保留的私有 job 與交付記錄中所有已分配或消耗的最大建置編號。持同一獨占鎖，把協調目錄內 builder 所有、group/other 不可寫的 `android-build-counter.json` 初始化為不低於這個已確認的單調下限（`{"schemaVersion":1,"number":<已確認最大值>}`）。不能用空的私有輸出作為零起點，也不能在遷移或重試時降低計數。舊 reservation 保留原名和卷綁定。如果 builder 無權移除根目錄內的舊 reservation，包括 sticky 語義的限制，退役在刪除 output/spool 前拒絕；由管理員持鎖遷移該標記後重試。真正的舊單帳號作業可繼續排空，無需私有根目錄；遷移前先停止接收舊格式的新作業。
+
+產品指令碼及預先設定的 `CUSTOM_CIPD_CLIENT` 位於 builder/管理員保護的儲存空間，使用離線封存也不能省略 client。#444 provider 須提供整數 `ANDROID_PRIVATE_INPUTS_API = 1` 及可呼叫的 `git`、`admit_android_sync`、`verify_android_private_deps`、`verify_android_private_gcs`。provider 缺失或過舊、client 或 admission 缺失時均不得建立 spool。准入綁定已審閱的產品提交、受保護 site ID、已註冊 donor 的 Chromium/V8 HEAD、原始碼裝置號碼與 inode、固定 Chromium 基線、x64 同步架構和設定/回執摘要。套用補丁後的私有 Chromium HEAD/tree 與 V8 tree 是獨立身分，不能覆蓋核驗相依項目和工具所用的 donor 身分。
+
+版本化回執同時綁定 admission、私有原始碼裝置號碼/inode、產品/原始碼身分和 profile。驗證全部遞迴 Git 相依項目、CIPD 套件實例與檔案內容，以及 Clang、Clang runtime、Rust 的完整 GCS 封存集合：目的地、bucket、object name、generation、大小、封存 SHA-256 與私有 payload 清單及摘要。在 builder 所有的 `origin.json` 封存已核驗輸入，原始碼核驗與 GN 使用封存的私有上下文。編譯結束後，記錄或計算保留產物摘要前，重新核驗原始碼、Git 相依項目、CIPD 和 GCS 內容。ARM64 透過 QEMU 使用固定的 x64 工具仍是允許的 workaround，此契約不要求原生 x64 主機。
+
+打包透過 builder 所有的 registry 定位保留的 `android-build-*` job，讀取私有 APK/AAB 與符號並計算摘要；註冊站點的 `src/out` 用於生命週期管理。保留私有原始碼、輸出及 builder 所有的協調 provenance，直到套件已登記。只有封存套件成功登記後才可退役產物。私有作業缺少 `AEGIS_ANDROID_PRIVATE_BUILD_ROOT` 時，必須在公共輸出/spool 清理或釋放 reservation 前拒絕，私有清理中斷後也一樣。還原原私有根目錄與掛載後重試；持久清理證明保留到公共輸出、spool 和 reservation 全部清理成功。失敗、取消或中斷的作業繼續保留證據供核對。
+
 ## 受支援的建置環境
 
 Chromium Android client 不能直接在 macOS 或 Windows 上建置。本專案需要獨立的 Linux checkout 與固定版本的 **x86-64 工具鏈**，並符合：

@@ -56,14 +56,19 @@ if [[ "$OUT" == "$requested_root/src/out/"* ]]; then
   OUT="$SRC/out/${OUT#"$requested_root/src/out/"}"
 fi
 # Keep the registered src stable through GN, Ninja and output verification.
-if [[ -n "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
-  python3 - "$ROOT_DIR/scripts/ci" "$AEGIS_ANDROID_PRIVATE_JOB" "$SRC" <<'PY'
+check_private_android_inputs() {
+  python3 - "$ROOT_DIR/scripts/ci" "$AEGIS_ANDROID_PRIVATE_JOB" "$SRC" "$private_profile" <<'PY'
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
 from android_build_snapshot import check_snapshot_lease
-check_snapshot_lease(Path(sys.argv[2]), Path(sys.argv[3]), 8)
+check_snapshot_lease(Path(sys.argv[2]), Path(sys.argv[3]), 8, require_inputs=True, profile=sys.argv[4])
 PY
+}
+if [[ -n "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
+  private_profile=apk
+  if [[ -n "$bundle_profile" ]]; then private_profile=aab; fi
+  check_private_android_inputs
 else
   lock_chromium_cipd_site exclusive false
   : "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:?Set a build-owned private Android snapshot directory}"
@@ -91,7 +96,8 @@ fi
 
 # 旧实现会先覆盖 overlay，再直接复用旧 build.ninja，可能把 151 缓存
 # 和 153 产品输入混在一起。构建只接受已完成迁移且可重放的干净源码。
-python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android
+python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
+  --private-context "$AEGIS_ANDROID_PRIVATE_JOB/origin.json"
 if [[ -n "$bundle_profile" ]]; then
   if [[ ! "${GITHUB_RUN_ID:-}" =~ ^[1-9][0-9]{0,15}$ || "${GITHUB_RUN_ATTEMPT:-}" != 1 ||
         ! "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ||
@@ -129,7 +135,9 @@ if [[ -n "$bundle_profile" ]]; then
   configure_delivery_ccache
   gn gen "$OUT" --args="$args"
   autoninja -C "$OUT" chrome_public_bundle
-  python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android
+  python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
+    --private-context "$AEGIS_ANDROID_PRIVATE_JOB/origin.json"
+  check_private_android_inputs
   exit 0
 fi
 if [[ "$OUT" != "$SRC/out/AegisAndroid" || -L "$SRC/out" || -L "$OUT" ]]; then
@@ -150,5 +158,8 @@ fi
 
 echo "Building chrome_public_apk at $OUT…"
 autoninja -C "$OUT" chrome_public_apk
+python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
+  --private-context "$AEGIS_ANDROID_PRIVATE_JOB/origin.json"
+check_private_android_inputs
 echo "APK: $OUT/apks/ChromePublic.apk"
 ls -lh "$OUT/apks/ChromePublic.apk"

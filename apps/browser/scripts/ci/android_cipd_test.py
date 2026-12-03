@@ -19,6 +19,332 @@ import zipfile
 import android_cipd as cipd
 
 
+class ProtectedCoordinationTests(unittest.TestCase):
+    """Portable contract checks; real DAC/bind attacks live in snapshot tests."""
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.site = Path(temporary.name).resolve()
+        self.source = self.site / 'src'
+        self.source.mkdir()
+        self.coordination = self.site / (cipd.COORDINATION_PREFIX + 'a' * 32)
+        self.coordination.mkdir(mode=0o755)
+        self.lock = self.site / '.aegis-cipd.lock'
+        self.lock.touch()
+        self.counter = self.coordination / 'android-build-counter.json'
+        self.counter.write_text('{"number":7}')
+        self.counter.chmod(0o600)
+        self.registration = self.site / cipd.SITE_REGISTRATION
+        self.registration.write_text(json.dumps({'schemaVersion': 1, 'siteId': 'a' * 32,
+                                                 'syncUid': 24001, 'buildUid': 24002,
+                                                 'coordinationInode': self.coordination.stat().st_ino,
+                                                 'lockInode': self.lock.stat().st_ino}))
+        self.registration.chmod(0o644)
+        self.overrides = {self.source: {'uid': 24001}, self.coordination: {'uid': 24002},
+                          self.counter: {'uid': 24002}}
+        original_lstat, original_stat = Path.lstat, Path.stat
+        administrator = self.site.stat().st_uid
+
+        def metadata(result, path):
+            changes = self.overrides.get(path, {})
+            values = list(result)
+            values[4] = changes.get('uid', 0 if result.st_uid == administrator else result.st_uid)
+            values[0] = changes.get('mode', result.st_mode)
+            return os.stat_result(values)
+
+        for method, original in (('lstat', original_lstat), ('stat', original_stat)):
+            def read_metadata(path, *args, original=original, **kwargs):
+                return metadata(original(path, *args, **kwargs), path)
+            replacement = patch.object(Path, method, autospec=True, side_effect=read_metadata)
+            replacement.start()
+            self.addCleanup(replacement.stop)
+
+    def test_registered_missing_or_replaced_state_never_falls_back_to_legacy(self):
+        self.assertEqual(cipd.site_coordination(self.site, protected=True), self.coordination)
+        for path in (self.registration, self.coordination, self.lock):
+            with self.subTest(path=path.name):
+                saved = path.rename(self.site / 'saved')
+                try:
+                    with self.assertRaises(ValueError):
+                        cipd.site_coordination(self.site)
+                    if path == self.coordination:
+                        path.mkdir(mode=0o755)
+                    else:
+                        path.write_bytes(saved.read_bytes())
+                    with self.assertRaises(ValueError):
+                        # A copied registration alone cannot authorize a new inode.
+                        if path == self.registration:
+                            self.overrides[path] = {'uid': 24001}
+                        cipd.site_coordination(self.site)
+                finally:
+                    self.overrides.pop(self.registration, None)
+                    if path.is_dir():
+                        path.rmdir()
+                    elif path.exists():
+                        path.unlink()
+                    saved.rename(path)
+
+    def test_sync_owned_or_writable_coordination_is_rejected(self):
+        for value in ({'uid': 24001}, {'uid': 24002, 'mode': stat.S_IFDIR | 0o2770}):
+            with self.subTest(value=value):
+                self.overrides[self.coordination] = value
+                with self.assertRaisesRegex(ValueError, 'replaced or is writable'):
+                    cipd.site_coordination(self.site)
+
+    def test_counter_requires_builder_ownership_and_no_sync_write(self):
+        self.assertEqual(cipd.android_counter_path(self.site), self.counter)
+        for value in ({'uid': 24001}, {'uid': 24002, 'mode': stat.S_IFREG | 0o660}):
+            with self.subTest(value=value):
+                self.overrides[self.counter] = value
+                with self.assertRaisesRegex(ValueError, 'builder-owned and nonwritable'):
+                    cipd.android_counter_path(self.site)
+
+    def test_source_cannot_claim_administrator_registration(self):
+        self.overrides[self.source] = {'uid': self.site.stat().st_uid}
+        with self.assertRaisesRegex(ValueError, 'trusted-administrator'):
+            cipd.site_coordination(self.site, protected=True)
+
+    def test_a_different_source_owner_does_not_make_an_untrusted_root_an_administrator(self):
+        self.overrides[self.site] = {'uid': 24003}
+        with self.assertRaisesRegex(ValueError, 'trusted-administrator UID 0'):
+            cipd.site_coordination(self.site, protected=True)
+
+    def test_formal_requires_protected_registration_while_single_account_can_drain(self):
+        self.registration.unlink()
+        with self.assertRaisesRegex(ValueError, 'restore the protected'):
+            cipd.site_coordination(self.site)
+        self.overrides[self.source] = {'uid': self.site.stat().st_uid}
+        self.assertEqual(cipd.site_coordination(self.site), self.coordination)
+        with self.assertRaisesRegex(ValueError, 'protected split-account'):
+            cipd.site_coordination(self.site, protected=True)
+        with self.assertRaisesRegex(ValueError, 'protected split-account'):
+            cipd.consume_android_number(self.site, 8, '0.8.0', '41', None)
+        self.assertEqual(json.loads(self.counter.read_bytes())['number'], 7)
+
+
+    def test_verified_sync_accepts_the_registered_sync_uid_and_administrator_sticky_root(self):
+        self.overrides[self.site] = {'uid': 0, 'mode': stat.S_IFDIR | 0o1777}
+        with patch.object(cipd.os, 'geteuid', return_value=24001):
+            identity = cipd.verified_sync_site(self.site)
+            self.assertEqual(identity['registration']['syncUid'], 24001)
+            self.assertEqual(identity['registration']['buildUid'], 24002)
+            saved = self.registration.rename(self.site / 'saved-registration')
+            self.registration.write_bytes(saved.read_bytes())
+            self.assertNotEqual(cipd.verified_sync_site(self.site), identity)
+            self.registration.unlink()
+            with self.assertRaisesRegex(ValueError, 'restore the protected'):
+                cipd.verified_sync_site(self.site)
+
+    def test_verified_sync_rejects_the_builder_and_unprotected_registered_state(self):
+        with patch.object(cipd.os, 'geteuid', return_value=24002):
+            with self.assertRaisesRegex(ValueError, 'registered sync UID'):
+                cipd.verified_sync_site(self.site)
+        with patch.object(cipd.os, 'geteuid', return_value=24001):
+            for path, changes in ((self.site, {'uid': 0, 'mode': stat.S_IFDIR | 0o777}),
+                                  (self.registration, {'uid': 24001}),
+                                  (self.coordination, {'uid': 24002, 'mode': stat.S_IFDIR | 0o2770})):
+                with self.subTest(path=path):
+                    previous = self.overrides.get(path)
+                    self.overrides[path] = changes
+                    try:
+                        with self.assertRaises(ValueError):
+                            cipd.verified_sync_site(self.site)
+                    finally:
+                        if previous is None:
+                            self.overrides.pop(path)
+                        else:
+                            self.overrides[path] = previous
+
+
+@unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() == 0,
+                     'isolated Linux root fixture uses fork/setgid/setuid, no account provisioning')
+class VerifiedSyncRealUidTests(unittest.TestCase):
+    def test_verified_sync_registered_site_with_real_uids(self):
+        with tempfile.TemporaryDirectory(prefix='aegis-verified-sync-') as directory:
+            root = Path(directory).resolve()
+            root.chmod(0o755)
+            site = root / 'site'
+            site.mkdir()
+            site.chmod(0o1777)
+            source = site / 'src'
+            source.mkdir(mode=0o755)
+            os.chown(source, 24001, 24001)
+            lock = site / '.aegis-cipd.lock'
+            lock.touch()
+            os.chown(lock, 0, 24003)
+            lock.chmod(0o660)
+            coordination = site / (cipd.COORDINATION_PREFIX + 'ab' * 16)
+            coordination.mkdir()
+            os.chown(coordination, 24002, 24003)
+            coordination.chmod(0o2750)
+            registration = site / cipd.SITE_REGISTRATION
+            record = {'schemaVersion': 1, 'siteId': 'ab' * 16, 'syncUid': 24001, 'buildUid': 24002,
+                      'coordinationInode': coordination.stat().st_ino, 'lockInode': lock.stat().st_ino}
+            registration.write_text(json.dumps(record))
+            registration.chmod(0o644)
+            config = site / '.gclient'
+            original = "solutions = [{'name': 'src', 'url': 'https://chromium.googlesource.com/chromium/src.git'}]\n"
+
+            def reset_config():
+                config.write_text(original)
+                os.chown(config, 24001, 24001)
+                config.chmod(0o640)
+
+            reset_config()
+            scripts = root / 'drivers/scripts'
+            for path in (scripts.parent, scripts, scripts / 'ci', root / 'bin', root / 'control'):
+                path.mkdir()
+                path.chmod(0o755)
+            os.chown(root / 'control', 24001, 24001)
+            for relative in ('common.sh', 'enable-android-gclient.sh', 'ci/android_cipd.py'):
+                target = scripts / relative
+                shutil.copyfile(Path(cipd.__file__).resolve().parents[1] / relative, target)
+                target.chmod(0o644)
+            # A test interpreter pauses either immediately under the lease or
+            # after staging chmod, immediately before the publication checks.
+            hook = root / 'bin/python3'
+            hook.write_text(f'#!{sys.executable}\n' + '''import os, sys, time
+from pathlib import Path
+if sys.argv[1:3] != ['-ISB', '-'] or len(sys.argv) != 7 or sys.argv[4] != '--verified-sync':
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+phase = os.environ.get('TEST_REGISTRATION_PHASE')
+def rendezvous():
+    control = Path(os.environ['TEST_REGISTRATION_CONTROL'])
+    (control / 'ready').touch()
+    deadline = time.monotonic() + 15
+    while not (control / 'release').exists():
+        if time.monotonic() >= deadline:
+            raise RuntimeError('administrator fault injection timed out')
+        time.sleep(.01)
+if phase == 'lease':
+    rendezvous()
+elif phase == 'publication':
+    chmod = os.fchmod
+    def staged_chmod(*args):
+        chmod(*args)
+        rendezvous()
+    os.fchmod = staged_chmod
+sys.argv = sys.argv[2:]
+exec(compile(sys.stdin.read(), '<verified-sync>', 'exec'))
+''')
+            hook.chmod(0o755)
+            env = {key: value for key, value in os.environ.items()
+                   if not key.startswith('AEGIS_CHROMIUM_SITE_LOCK_')}
+            env.update(CHROMIUM_ROOT=str(site), GCLIENT_FILE='.gclient', PYTHONDONTWRITEBYTECODE='1',
+                       PATH=str(root / 'bin') + os.pathsep + os.environ['PATH'],
+                       TEST_REGISTRATION_CONTROL=str(root / 'control'))
+
+            def run_as(uid, *, phase=None, mutate=None, argv=None):
+                def assume_uid():
+                    os.setgroups([24003])
+                    os.setgid(uid)
+                    os.setuid(uid)
+                for name in ('ready', 'release'):
+                    (root / 'control' / name).unlink(missing_ok=True)
+                child_env = {**env, 'TEST_REGISTRATION_PHASE': phase or ''}
+                command = argv or ['bash', str(scripts / 'enable-android-gclient.sh'), '--verified-sync']
+                with subprocess.Popen(command, cwd=root, env=child_env, preexec_fn=assume_uid,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                    try:
+                        if mutate is not None:
+                            deadline = time.monotonic() + 15
+                            while not (root / 'control/ready').exists():
+                                if child.poll() is not None or time.monotonic() >= deadline:
+                                    child.kill()
+                                    output, error = child.communicate()
+                                    self.fail(f'fault boundary was not reached: {output!r} {error!r}')
+                                time.sleep(.01)
+                            mutate()
+                            (root / 'control/release').touch()
+                        output, error = child.communicate(timeout=30)
+                        return subprocess.CompletedProcess(command, child.returncode, output, error)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                            child.communicate()
+
+            def rejected(**kwargs):
+                before, info = config.read_bytes(), config.stat()
+                result = run_as(24001, **kwargs)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(config.read_bytes(), before)
+                self.assertEqual((config.stat().st_ino, config.stat().st_ctime_ns), (info.st_ino, info.st_ctime_ns))
+                self.assertEqual(list(site.glob('.gclient.aegis-*')), [])
+
+            result = run_as(24001)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            values = {stmt.targets[0].id: ast.literal_eval(stmt.value) for stmt in ast.parse(config.read_bytes()).body}
+            self.assertIn('android', values['target_os'])
+            self.assertIn('src/third_party/wayland-protocols/gtk', values['solutions'][0]['custom_deps'])
+            self.assertEqual((config.stat().st_uid, config.stat().st_gid, stat.S_IMODE(config.stat().st_mode)),
+                             (24001, 24001, 0o640))
+            reset_config()
+            before, info = config.read_bytes(), config.stat()
+            denied = run_as(24002)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertIn(b'registered sync UID', denied.stderr)
+            # Real DAC also refuses a direct write and sticky-root replacement.
+            direct = '''import os, sys
+from pathlib import Path
+config = Path(sys.argv[1])
+try: config.write_text('builder overwrite')
+except PermissionError: pass
+else: raise AssertionError('builder wrote sync config')
+temporary = config.with_name('builder-replacement')
+temporary.write_text('builder replacement')
+try:
+    try: os.replace(temporary, config)
+    except PermissionError: pass
+    else: raise AssertionError('builder replaced sync config')
+finally: temporary.unlink(missing_ok=True)
+'''
+            denied = run_as(24002, argv=[sys.executable, '-B', '-c', direct, str(config)])
+            self.assertEqual(denied.returncode, 0, denied.stderr)
+            self.assertEqual(config.read_bytes(), before)
+            self.assertEqual((config.stat().st_ino, config.stat().st_ctime_ns), (info.st_ino, info.st_ctime_ns))
+            for mode in (0o660, 0o646):
+                with self.subTest(config_mode=oct(mode)):
+                    config.chmod(mode)
+                    rejected()
+            config.chmod(0o640)
+            shared = site / 'shared-config'
+            os.link(config, shared)
+            rejected()
+            shared.unlink()
+            for path in (coordination, lock):
+                with self.subTest(replaced=path.name):
+                    saved = path.rename(root / 'saved-state')
+                    try:
+                        if path == coordination:
+                            path.mkdir(mode=0o750)
+                            os.chown(path, 24002, 24003)
+                        else:
+                            path.touch(mode=0o660)
+                            os.chown(path, 0, 24003)
+                        rejected()
+                    finally:
+                        path.rmdir() if path.is_dir() else path.unlink()
+                        saved.rename(path)
+            # Administrator faults are injected after preflight, both under the
+            # lease and just before atomic publication. Identical JSON on a new
+            # registration inode must also be rejected during this invocation.
+            for phase in ('lease', 'publication'):
+                for fault in ('missing', 'invalid', 'replaced'):
+                    with self.subTest(phase=phase, registration=fault):
+                        saved = root / 'saved-registration'
+                        def mutate():
+                            registration.rename(saved)
+                            if fault != 'missing':
+                                registration.write_text('{}' if fault == 'invalid' else saved.read_text())
+                                registration.chmod(0o644)
+                        try:
+                            rejected(phase=phase, mutate=mutate)
+                        finally:
+                            if saved.exists():
+                                registration.unlink(missing_ok=True)
+                                saved.rename(registration)
+
+
 class AndroidCipdTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -599,6 +925,11 @@ class AndroidCipdTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Executable Git configuration'):
                     cipd.require_rotation_registrations(self.site)
                 subprocess.run(['git', '-C', str(prepared), 'config', '--unset', name], check=True)
+        hook = prepared / '.git/hooks/pre-commit'
+        hook.write_text('#!/bin/sh\nexit 0\n')
+        hook.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, 'Executable Git hooks'):
+            cipd.require_rotation_registrations(self.site)
 
     @unittest.skipUnless(os.name == 'posix', 'POSIX permissions')
     def test_rotation_checks_git_reader_access(self):
@@ -2484,7 +2815,7 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
         hook.write_text(f'#!{sys.executable}\n' + """import ast, os, sys
 from pathlib import Path
 site = Path(os.environ['CHROMIUM_ROOT'])
-if sys.argv[1:3] != ['-ISB', '-'] or len(sys.argv) != 5:
+if sys.argv[1:3] != ['-ISB', '-'] or len(sys.argv) != 7:
     os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 parse = ast.parse
 def rotate_after_parse(*args, **kwargs):
@@ -2664,6 +2995,51 @@ exec(compile(sys.stdin.read(), '<migration>', 'exec'))
         ancestor.chmod(0o750)
         enable('--verified-sync')
         self.assertTrue((self.site / '.aegis-cipd.lock').is_file())
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX config link identity')
+    def test_verified_sync_rejects_a_shared_gclient_before_editing(self):
+        config, enable = self.migration_fixture()
+        original = "solutions = [{'name': 'src', 'url': 'https://chromium.googlesource.com/chromium/src.git'}]\n"
+        config.write_text(original)
+        config.chmod(0o600)
+        shared = self.site / 'shared-gclient'
+        os.link(config, shared)
+        info = config.stat()
+        result = enable('--verified-sync', check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'single-link .gclient', result.stderr)
+        self.assertEqual(config.read_text(), original)
+        self.assertEqual((config.stat().st_ino, config.stat().st_ctime_ns), (info.st_ino, info.st_ctime_ns))
+        self.assertEqual(shared.read_text(), original)
+        self.assertEqual(list(self.site.glob('.gclient.aegis-*')), [])
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX physical site paths')
+    def test_verified_sync_normalizes_a_physical_site_path(self):
+        config, _ = self.migration_fixture()
+        config.write_text("solutions = [{'name': 'src', 'url': 'https://chromium.googlesource.com/chromium/src.git'}]\n")
+        config.chmod(0o600)
+        scripts = Path(cipd.__file__).resolve().parents[1]
+        env = {**os.environ, 'CHROMIUM_ROOT': str(self.site) + '/./',
+               'PATH': str(self.job) + os.pathsep + os.environ['PATH']}
+        result = subprocess.run(['bash', str(scripts / 'enable-android-gclient.sh'), '--verified-sync'],
+                                env=env, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b'target_os = ["android"]', config.read_bytes())
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX legacy root ownership')
+    def test_verified_sync_rejects_a_legacy_sticky_root_before_locking(self):
+        config, enable = self.migration_fixture()
+        original = "solutions = [{'name': 'src', 'url': 'https://chromium.googlesource.com/chromium/src.git'}]\n"
+        config.write_text(original)
+        config.chmod(0o600)
+        lock = self.site / '.aegis-cipd.lock'
+        lock.unlink()
+        self.site.chmod(0o1777)
+        result = enable('--verified-sync', check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'exclusive write access', result.stderr)
+        self.assertFalse(lock.exists())
+        self.assertEqual(config.read_text(), original)
 
     @unittest.skipUnless(os.name == 'posix', 'POSIX site access')
     def test_verified_sync_rejects_a_site_reached_through_an_alias(self):

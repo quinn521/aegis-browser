@@ -129,6 +129,29 @@ expect_failure "package:android identity 失败后仍发布了产物" \
   fail "identity 失败残留了暂存目录"
 
 # 代表性正常输入应先到达 identity，再发布四个普通文件。
+PRIVATE_SITE="$TEST_ROOT/private-site"
+PRIVATE_STORAGE="$TEST_ROOT/private-storage"
+PRIVATE_JOB="$PRIVATE_STORAGE/android-build-fixture"
+mkdir -p "$PRIVATE_SITE/src" "$PRIVATE_SITE/.aegis-producer-site-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "$PRIVATE_JOB/src/out/AegisAndroid/apks"
+chmod 700 "$PRIVATE_STORAGE" "$PRIVATE_JOB"
+touch "$PRIVATE_SITE/.aegis-cipd.lock"
+printf 'private-apk\n' > "$PRIVATE_JOB/src/out/AegisAndroid/apks/ChromePublic.apk"
+python3 - "$SCRIPT_DIR/ci" "$PRIVATE_SITE" "$PRIVATE_JOB" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from android_build_snapshot import record_snapshot
+site, job = map(Path, sys.argv[2:])
+record_snapshot(site, site / 'src/out/AegisAndroid', job, {'sourceVerified': True})
+PY
+env PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$PRIVATE_SITE" \
+  AEGIS_ANDROID_PRIVATE_BUILD_ROOT="$PRIVATE_STORAGE" \
+  DIST_DIR="$TEST_ROOT/private-dist" FAKE_NODE_REACHED="$TEST_ROOT/private-node" \
+  EXPECTED_CHROMIUM_SRC="$PRIVATE_JOB/src" FAKE_NODE_MODE=success \
+  bash "$SCRIPT_DIR/package-android.sh" >/dev/null
+[[ ! -e "$PRIVATE_SITE/src/out" ]] || fail "Private packaging created public build output"
+[[ "$(cat "$TEST_ROOT/private-dist/GCSA-aegis.apk")" == private-apk ]] || fail "Private APK was not packaged"
+
 SUCCESS_CASE="$TEST_ROOT/success-case"
 SUCCESS_DIST="$SUCCESS_CASE/dist"
 SUCCESS_NODE="$SUCCESS_CASE/node-reached"

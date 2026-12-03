@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 import json
+import runpy
 import subprocess
 from pathlib import Path
 import sys
@@ -445,6 +446,31 @@ SuiteTwo/Variant.
             with self.assertRaisesRegex(ValueError, "older Access"):
                 sut.acquire_lock(src)
             self.assertFalse(candidate.exists())
+
+    def test_provisioned_site_excludes_non_android_candidates_in_both_orders(self):
+        candidate = runpy.run_path(str(sut.BROWSER / 'scripts/ci/candidate.py'))
+        checkout = candidate['candidate_checkout']
+        for provisioned in (False, True):
+            with self.subTest(provisioned=provisioned), tempfile.TemporaryDirectory() as directory:
+                site = Path(directory).resolve()
+                src = site / 'src'
+                src.mkdir()
+                coordination = site
+                if provisioned:
+                    coordination = site / ('.aegis-producer-site-' + 'a' * 32)
+                    coordination.mkdir()
+                lock = sut.acquire_lock(src)
+                try:
+                    self.assertEqual(lock, coordination / '.aegis-ci-lock')
+                    with self.assertRaises(FileExistsError):
+                        with checkout(site / '.aegis-ci-lock', False):
+                            self.fail('candidate overlapped GTest')
+                finally:
+                    lock.rmdir()
+                with checkout(site / '.aegis-ci-lock', False):
+                    with self.assertRaisesRegex(ValueError, 'already active'):
+                        sut.acquire_lock(src)
+                self.assertFalse(lock.exists())
 
 
 if __name__ == "__main__":

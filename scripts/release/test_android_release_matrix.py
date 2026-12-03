@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 from threading import Thread
 import unittest
@@ -372,7 +373,9 @@ class PrivateSnapshotDelivery(unittest.TestCase):
             shared.mkdir()
             out = site / 'src/out/AegisAndroidDelivery-41-1'
             out.parent.mkdir(parents=True)
-            job = storage / 'job'
+            with delivery.site_locks.chromium_site_lock(site, exclusive=True) as lease:
+                delivery.producer_site_id(site, lease, create=True)
+            job = storage / 'android-build-fixture'
             job.mkdir(mode=0o700)
             private_out = job / 'src/out/AegisAndroidDelivery-41-1'
             identity = {'sha': SHA, 'version': VERSION, 'build': BUILD}
@@ -387,6 +390,8 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                 (out / 'apks/ChromePublic.aab').write_bytes(b'injected public output')
             with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage),
                                               'AEGIS_ANDROID_HANDOFF_ROOT': str(shared)}),
+                  mock.patch.object(delivery.build_snapshots, 'preflight_private_build'),
+                  mock.patch.object(delivery.build_snapshots, 'admit_registered_sync'),
                   mock.patch.object(delivery.subprocess, 'run', side_effect=compile_fixture),
                   mock.patch.object(delivery, 'source_identity', return_value=identity),
                   mock.patch.object(delivery, 'chromium_trees', side_effect=lambda path:
@@ -409,6 +414,10 @@ class DeliveryCommandMatrix(unittest.TestCase):
                                      side_effect=lambda site, output: (site, output))
         resolver.start()
         self.addCleanup(resolver.stop)
+        for boundary in ('preflight_private_build', 'admit_registered_sync'):
+            admission = mock.patch.object(delivery.build_snapshots, boundary)
+            admission.start()
+            self.addCleanup(admission.stop)
 
     def test_query_record_and_play_stage_matrix(self):
         admitted = simple('发布核对 / Release Wait', 'Release')
@@ -1195,6 +1204,191 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'original Android producer site'):
                     delivery.retire_producer_output(plan)
 
+    def test_legacy_reservation_permissions_precede_output_and_spool_cleanup(self):
+        for sticky in (False, True):
+            with self.subTest(sticky=sticky), tempfile.TemporaryDirectory() as directory:
+                site = Path(directory).resolve()
+                output = site / 'src/out/AegisAndroidDelivery-41-1'
+                slot = site / 'share/41-1'
+                output.mkdir(parents=True)
+                slot.mkdir(parents=True)
+                (output / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
+                (slot / '.aegis-producer').write_text(f'41\n{SHA}\n')
+                (output / 'artifact').write_bytes(b'output must survive')
+                (slot / 'unsigned.aab').write_bytes(b'spool must survive')
+                current_plan = simple('Package', 'Alpha')
+                record = {**current_plan, 'origin': {'runId': 41, 'attempt': 1, 'sourceSha': SHA, 'sourceTree': TREE}}
+                env = {'CHROMIUM_ROOT': str(site), 'GITHUB_RUN_ID': '41', 'GITHUB_SHA': SHA,
+                       'AEGIS_ANDROID_HANDOFF_ROOT': str(slot.parent)}
+                with (mock.patch.dict(os.environ, env, clear=True),
+                      mock.patch.object(delivery, 'source_identity', return_value={'sha': SHA, 'tree': TREE}),
+                      mock.patch.object(delivery.release, '_store', return_value=mock.Mock(read=lambda *args: record)),
+                      mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/'])):
+                    with (delivery.site_locks.chromium_site_lock(site, exclusive=True) as lease,
+                          delivery.signer_inputs.open_directory(output.parent) as output_fd,
+                          delivery.signer_inputs.open_directory(slot.parent) as handoff_fd):
+                        _, identity = delivery.producer_spool(41)
+                        reservation = delivery.publish_reservation(site, output, 41, SHA, slot, identity,
+                                                                   output_fd=output_fd, handoff_fd=handoff_fd, lock_fd=lease)
+                    # Old runners published the exact same reservation at the root.
+                    reservation = reservation.rename(site / reservation.name)
+                    if sticky:
+                        site.chmod(0o1777)
+                    with (mock.patch.object(delivery.os, 'access', return_value=sticky),
+                          mock.patch.object(delivery.os, 'geteuid', return_value=site.stat().st_uid + 10000),
+                          self.assertRaisesRegex(ValueError, 'administrator migration required')):
+                        delivery.retire_producer_output(current_plan)
+                    self.assertEqual((output / 'artifact').read_bytes(), b'output must survive')
+                    self.assertEqual((slot / 'unsigned.aab').read_bytes(), b'spool must survive')
+                    self.assertTrue(reservation.is_dir())
+                    # Model the administrator's name-preserving move under the lease.
+                    with delivery.site_locks.chromium_site_lock(site, exclusive=True):
+                        reservation = reservation.rename(delivery.site_locks.site_coordination(site) / reservation.name)
+                    delivery.retire_producer_output(current_plan)
+                    self.assertFalse(output.exists() or slot.exists() or reservation.exists())
+
+    def test_private_retirement_requires_the_root_even_after_interrupted_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, storage = root / 'site', root / 'private'
+            output = site / 'src/out/AegisAndroidDelivery-41-1'
+            slot = site / 'share/41-1'
+            output.mkdir(parents=True)
+            slot.mkdir(parents=True)
+            storage.mkdir(mode=0o700)
+            job = storage / 'android-build-41'
+            private_output = job / 'src/out' / output.name
+            private_output.mkdir(parents=True)
+            job.chmod(0o700)
+            for path, marker in ((output, '.aegis-build-owner'), (private_output, '.aegis-build-owner'),
+                                 (slot, '.aegis-producer')):
+                (path / marker).write_text(f'41\n{SHA}\n')
+                (path / 'artifact').write_bytes(b'retained artifact')
+            current_plan = simple('Package', 'Alpha')
+            record = {**current_plan, 'origin': {'runId': 41, 'attempt': 1, 'sourceSha': SHA, 'sourceTree': TREE}}
+            env = {'CHROMIUM_ROOT': str(site), 'GITHUB_RUN_ID': '41', 'GITHUB_SHA': SHA,
+                   'AEGIS_ANDROID_HANDOFF_ROOT': str(slot.parent)}
+            with (mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.object(delivery, 'source_identity', return_value={'sha': SHA, 'tree': TREE}),
+                  mock.patch.object(delivery.release, '_store', return_value=mock.Mock(read=lambda *args: record)),
+                  mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/'])):
+                with (delivery.site_locks.chromium_site_lock(site, exclusive=True) as lease,
+                      delivery.signer_inputs.open_directory(output.parent) as output_fd,
+                      delivery.signer_inputs.open_directory(slot.parent) as handoff_fd):
+                    site_id = delivery.producer_site_id(site, lease, create=True)
+                    delivery.build_snapshots.record_snapshot(site, output, job, {'productCommit': SHA})
+                    _, identity = delivery.producer_spool(41)
+                    reservation = delivery.publish_reservation(site, output, 41, SHA, slot, identity,
+                                                               output_fd=output_fd, handoff_fd=handoff_fd, lock_fd=lease)
+                os.environ['AEGIS_ANDROID_COMPILED_SITE'] = site_id
+                for phase in ('initial', 'private-interrupted', 'private-finished'):
+                    with self.subTest(phase=phase):
+                        with self.assertRaisesRegex(ValueError, 'Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT'):
+                            delivery.retire_producer_output(current_plan)
+                        self.assertTrue(reservation.is_dir())
+                        self.assertEqual((output / 'artifact').read_bytes(), b'retained artifact')
+                        self.assertEqual((slot / 'artifact').read_bytes(), b'retained artifact')
+                        with mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage)}):
+                            if phase == 'initial':
+                                with (mock.patch.object(shutil, 'rmtree', side_effect=OSError('private interrupted')),
+                                      self.assertRaisesRegex(OSError, 'private interrupted')):
+                                    delivery.retire_producer_output(current_plan)
+                            elif phase == 'private-interrupted':
+                                with (mock.patch.object(delivery, 'remove_recorded_output', side_effect=OSError('public interrupted')),
+                                      self.assertRaisesRegex(OSError, 'public interrupted')):
+                                    delivery.retire_producer_output(current_plan)
+                            else:
+                                with (mock.patch.object(delivery.build_snapshots, 'finish_private_retirement',
+                                                        side_effect=OSError('after reservation release')),
+                                      self.assertRaisesRegex(OSError, 'after reservation release')):
+                                    delivery.retire_producer_output(current_plan)
+                with self.assertRaisesRegex(ValueError, 'Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT'):
+                    delivery.retire_producer_output(current_plan)
+                with mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage)}):
+                    delivery.retire_producer_output(current_plan)
+                    delivery.retire_producer_output(current_plan)
+                self.assertFalse(output.exists() or slot.exists() or reservation.exists())
+                self.assertEqual(list(storage.iterdir()), [])
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() == 0,
+                         'isolated Linux fixture requires real builder/admin UIDs')
+    def test_real_uid_legacy_reservation_refuses_cleanup_then_retries_after_admin_migration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            site = Path(directory).resolve()
+            site.chmod(0o1777)
+            output = site / 'src/out/AegisAndroidDelivery-41-1'
+            slot = site / 'share/41-1'
+            output.mkdir(parents=True)
+            slot.mkdir(parents=True)
+            for path, marker in ((output, '.aegis-build-owner'), (slot, '.aegis-producer')):
+                (path / marker).write_text(f'41\n{SHA}\n')
+                (path / 'artifact').write_bytes(b'retain before administrator migration')
+            for folder, directories, files in os.walk(site):
+                os.chown(folder, 24002, 24002)
+                for name in files:
+                    os.chown(Path(folder) / name, 24002, 24002)
+            os.chown(site, 0, 0)
+            os.chown(site / 'src', 24001, 24001)
+            site.chmod(0o1777)
+            coordination = site / ('.aegis-producer-site-' + 'a' * 32)
+            coordination.mkdir(mode=0o755)
+            os.chown(coordination, 24002, 24002)
+            lock = site / '.aegis-cipd.lock'
+            lock.touch(mode=0o666)
+            lock.chmod(0o666)
+            registration = site / '.aegis-android-site.json'
+            registration.write_text(json.dumps({'schemaVersion': 1, 'siteId': 'a' * 32,
+                                                'syncUid': 24001, 'buildUid': 24002,
+                                                'coordinationInode': coordination.stat().st_ino,
+                                                'lockInode': lock.stat().st_ino}))
+            registration.chmod(0o644)
+            current_plan = simple('Package', 'Alpha')
+            record = {**current_plan, 'origin': {'runId': 41, 'attempt': 1, 'sourceSha': SHA, 'sourceTree': TREE}}
+            env = {'CHROMIUM_ROOT': str(site), 'GITHUB_RUN_ID': '41', 'GITHUB_SHA': SHA,
+                   'AEGIS_ANDROID_COMPILED_SITE': 'a' * 32, 'AEGIS_ANDROID_HANDOFF_ROOT': str(slot.parent)}
+            with (mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.object(delivery, 'source_identity', return_value={'sha': SHA, 'tree': TREE}),
+                  mock.patch.object(delivery.release, '_store', return_value=mock.Mock(read=lambda *args: record)),
+                  mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/'])):
+                with (delivery.site_locks.chromium_site_lock(site, exclusive=True) as lease,
+                      delivery.signer_inputs.open_directory(output.parent) as output_fd,
+                      delivery.signer_inputs.open_directory(slot.parent) as handoff_fd):
+                    _, identity = delivery.producer_spool(41)
+                    reservation = delivery.publish_reservation(site, output, 41, SHA, slot, identity,
+                                                               output_fd=output_fd, handoff_fd=handoff_fd, lock_fd=lease)
+                    reservation = reservation.rename(site / reservation.name)
+                self.assertEqual(reservation.stat().st_uid, 0)
+
+                def builder_retry(expect_refusal):
+                    child = os.fork()
+                    if child == 0:
+                        try:
+                            os.setgroups([])
+                            os.setgid(24002)
+                            os.setuid(24002)
+                            if expect_refusal:
+                                with self.assertRaisesRegex(ValueError, 'administrator migration required'):
+                                    delivery.retire_producer_output(current_plan)
+                                for path in (output, slot):
+                                    self.assertEqual((path / 'artifact').read_bytes(), b'retain before administrator migration')
+                                self.assertTrue(reservation.is_dir())
+                            else:
+                                delivery.retire_producer_output(current_plan)
+                                delivery.retire_producer_output(current_plan)
+                        except BaseException:
+                            import traceback
+                            traceback.print_exc()
+                            os._exit(1)
+                        os._exit(0)
+                    self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 0)
+
+                builder_retry(True)
+                with delivery.site_locks.chromium_site_lock(site, exclusive=True):
+                    reservation = reservation.rename(coordination / reservation.name)
+                    os.chown(reservation, 24002, 24002)
+                builder_retry(False)
+                self.assertFalse(output.exists() or slot.exists() or reservation.exists())
+
     def test_legacy_retirement_survives_removing_its_last_output_marker(self):
         with tempfile.TemporaryDirectory() as temp:
             site = Path(temp).resolve()
@@ -1336,7 +1530,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
             for committed in (False, True):
                 outputs = site / f'job-output-{committed}'
                 def interrupt(path, *args, **kwargs):
-                    if path.parent != site or not path.name.startswith(prefix):
+                    if path.parent != delivery.site_locks.site_coordination(site) or not path.name.startswith(prefix):
                         return original_mkdir(path, *args, **kwargs)
                     if committed:
                         original_mkdir(path, *args, **kwargs)
@@ -1357,7 +1551,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     emitted = dict(line.split('=', 1) for line in outputs.read_text().splitlines())
                     self.assertEqual(json.loads(emitted['handoff'])['sha256']['unsigned.aab'], digest)
                     self.assertRegex(emitted['producer_site'], '^[0-9a-f]{32}$')
-                    reservations = list(site.glob(prefix + '*'))
+                    reservations = list(delivery.site_locks.site_coordination(site).glob(prefix + '*'))
                     self.assertEqual(len(reservations), int(committed))
                     signer = {**job, 'id': 12, 'name': 'delivery / package', 'conclusion': 'cancelled',
                               'runner_id': None, 'runner_name': None, 'steps': []}

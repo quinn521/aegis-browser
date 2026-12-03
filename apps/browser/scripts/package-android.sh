@@ -73,6 +73,27 @@ PYTHON
 )"
   SRC="$registered"
 fi
+snapshot_output=""
+if [[ -n "$packaging_site" && -n "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" ]]; then
+  OUT="$(python3 -ISB - "$OUT" "$SRC" <<'PY'
+import os
+from pathlib import Path
+import sys
+output = Path(os.path.abspath(sys.argv[1]))
+parent = Path(sys.argv[2]) / 'out'
+if output == parent or not output.is_relative_to(parent):
+    raise SystemExit('Android snapshot output must be a strict child of src/out')
+print(output)
+PY
+)"
+  snapshot_output="$OUT"
+  resolve_snapshot() {
+    python3 "$ROOT_DIR/scripts/ci/android_build_snapshot.py" --site "$packaging_site" \
+      --output "$snapshot_output" --parent "$AEGIS_ANDROID_PRIVATE_BUILD_ROOT" --resolve "$1"
+  }
+  SRC="$(resolve_snapshot source)"
+  OUT="$(resolve_snapshot output)"
+fi
 if [[ ! -d "$OUT" || -L "$OUT" ]]; then
   echo "Android package OUT_DIR must be an existing real directory: $OUT" >&2
   exit 1
@@ -85,17 +106,6 @@ case "$OUT" in
     exit 1
     ;;
 esac
-
-snapshot_output=""
-if [[ -n "$packaging_site" && -n "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" ]]; then
-  snapshot_output="$OUT"
-  resolve_snapshot() {
-    python3 "$ROOT_DIR/scripts/ci/android_build_snapshot.py" --site "$packaging_site" \
-      --output "$snapshot_output" --parent "$AEGIS_ANDROID_PRIVATE_BUILD_ROOT" --resolve "$1"
-  }
-  SRC="$(resolve_snapshot source)"
-  OUT="$(resolve_snapshot output)"
-fi
 APK_DIR="$OUT/apks"
 APK_SRC="$APK_DIR/ChromePublic.apk"
 require_package_source_view() {

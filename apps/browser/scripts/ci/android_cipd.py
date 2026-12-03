@@ -274,6 +274,7 @@ def require_sync_repository(site, directory):
         raise ValueError(f'Git metadata does not belong to the registered checkout: {directory}')
     require_sync_solutions(site, [str(git_dir.relative_to(site))])
     require_private_git_metadata(git_dir)
+    require_inert_git_metadata(directory, query)
 
 
 def require_private_git_metadata(git_dir):
@@ -602,7 +603,7 @@ def require_rotation_base(source, queries, *, v8):
             raise ValueError('Prepared checkout loses Git history required for offline replay')
 
 
-def require_relocatable_git(directory, query, moving):
+def require_inert_git_metadata(directory, query):
     config = query('config', '--local', '--null', '--list', raw=True)
     for item in config.split(b'\0'):
         if not item:
@@ -618,10 +619,16 @@ def require_relocatable_git(directory, query, moving):
                       (name == 'core.hookspath' and value != os.fsencode(os.devnull)) or
                       (name == 'commit.gpgsign' and value.lower() not in (b'false', b'no', b'0')))
         if executable:
-            raise ValueError(f'Executable Git configuration cannot be rotated: {directory}: {name}')
-    hooks = Path(query('rev-parse', '--path-format=absolute', '--git-path', 'hooks'))
-    if hooks.is_dir() and any(item.is_file() and not item.name.endswith('.sample') for item in hooks.iterdir()):
-        raise ValueError(f'Executable Git hooks cannot be rotated: {directory}')
+            raise ValueError(f'Executable Git configuration is not allowed at the registered site: {directory}: {name}')
+    common_dir = Path(query('rev-parse', '--path-format=absolute', '--git-common-dir'))
+    hooks = common_dir / 'hooks'
+    if hooks.is_symlink() or (hooks.is_dir() and any(
+            item.is_file() and not item.name.endswith('.sample') for item in hooks.iterdir())):
+        raise ValueError(f'Executable Git hooks are not allowed at the registered site: {directory}')
+
+
+def require_relocatable_git(directory, query, moving):
+    require_inert_git_metadata(directory, query)
     def exchanged(path):
         for root, other in (moving, moving[::-1]):
             if path.is_relative_to(root):
@@ -824,17 +831,155 @@ def require_external_distribution(destination, *protected):
 
 
 RESERVATION_PREFIX = '.aegis-delivery-reservation-'
+COORDINATION_PREFIX = '.aegis-producer-site-'
+SITE_REGISTRATION = '.aegis-android-site.json'
+
+
+def site_registration(site):
+    """Read administrator-owned registration, never source-supplied metadata.
+
+    Inodes survive a remount of the same filesystem; device numbers need not.
+    The protected ancestry and sticky semantics protect the registration and
+    both persistent names, including through a whole-site bind alias.
+    """
+    site = Path(site).resolve(strict=True)
+    path = site / SITE_REGISTRATION
+    source = site / 'src'
+    source_uid = source.lstat().st_uid if source.exists() else site.stat().st_uid
+    if not os.path.lexists(path):
+        if site.stat().st_uid != source_uid:
+            raise ValueError('Have the CI administrator restore the protected Android site registration')
+        return None  # Existing single-account jobs may still drain.
+    root = site.stat()
+    # UID 0 is the explicit administrator trust anchor for an upgraded site.
+    # Merely being a different UID from the donor does not confer that trust.
+    # Provisioning belongs to the trusted administrator's packaging window.
+    if root.st_uid != 0:
+        raise ValueError('Protected Android site root requires trusted-administrator UID 0 ownership')
+    for directory in (*reversed(site.parents), site):
+        entry = directory.stat()
+        if (entry.st_uid != 0 or entry.st_uid == source_uid
+                or (entry.st_mode & 0o022 and not entry.st_mode & stat.S_ISVTX)):
+            raise ValueError('Android site root requires protected trusted-administrator ownership distinct from sync UID')
+    metadata = path.lstat()
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != root.st_uid
+            or metadata.st_mode & 0o022 or metadata.st_nlink != 1):
+        raise ValueError('Android site registration must be protected and administrator-owned')
+    registration = json.loads(path.read_bytes())
+    if (not isinstance(registration, dict) or type(registration.get('schemaVersion')) is not int
+            or registration['schemaVersion'] != 1
+            or not isinstance(registration.get('siteId'), str)
+            or not re.fullmatch('[0-9a-f]{32}', registration['siteId'])
+            or any(type(registration.get(key)) is not int or registration[key] < 0
+                   for key in ('syncUid', 'buildUid', 'coordinationInode', 'lockInode'))
+            or registration['syncUid'] != source_uid
+            or registration['buildUid'] in (0, source_uid)):
+        raise ValueError('Invalid protected Android site registration or account identities')
+    for name, inode, owner, kind in (
+            (COORDINATION_PREFIX + registration['siteId'], registration['coordinationInode'],
+             registration['buildUid'], stat.S_ISDIR),
+            ('.aegis-cipd.lock', registration['lockInode'], None, stat.S_ISREG)):
+        try:
+            entry = (site / name).lstat()
+        except FileNotFoundError as error:
+            raise ValueError('Registered Android coordination or persistent lock is missing; ask the CI administrator to restore it') from error
+        if (not kind(entry.st_mode) or entry.st_ino != inode or entry.st_uid == source_uid
+                or (owner is not None and (entry.st_uid != owner or entry.st_mode & 0o022))
+                or (owner is None and (entry.st_uid not in (root.st_uid, registration['buildUid']) or entry.st_nlink != 1))):
+            raise ValueError('Registered Android coordination or persistent lock was replaced or is writable by sync')
+    return registration
+
+
+def site_coordination(site, *, required=False, protected=False):
+    site = site.resolve(strict=True)
+    registration = site_registration(site)
+    if protected and registration is None:
+        raise ValueError('FORMAL private builds require protected split-account Android site coordination; ask the CI administrator to provision it')
+    candidates = list(site.glob(COORDINATION_PREFIX + '*'))
+    if not candidates and not required:
+        return site  # Legacy single-account sites retain their existing state.
+    if len(candidates) != 1:
+        raise ValueError('Have the CI administrator provision one Android site coordination directory')
+    directory = candidates[0]
+    if registration is not None and directory.name != COORDINATION_PREFIX + registration['siteId']:
+        raise ValueError('Use the administrator-registered Android site coordination')
+    if (not re.fullmatch(re.escape(COORDINATION_PREFIX) + '[0-9a-f]{32}', directory.name)
+            or directory.is_symlink() or not directory.is_dir() or directory.resolve() != directory):
+        raise ValueError(f'Invalid Android site coordination directory: {directory}')
+    require_registered_mount_view(site, directory, subtrees=True)
+    if sys.platform.startswith('linux'):
+        require_owned_mount(directory, list(linux_mounts()), 'Use the registered site coordination mount')
+    return directory
+
+
+def site_coordination_id(site):
+    return site_coordination(site, required=True).name.removeprefix(COORDINATION_PREFIX)
+
+
+def android_counter_path(site):
+    path = site_coordination(site, required=True) / 'android-build-counter.json'
+    if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError('Have the CI administrator provision the Android build-number floor')
+    registration = site_registration(site)
+    if registration is not None and (path.stat().st_uid != registration['buildUid'] or path.stat().st_mode & 0o022):
+        raise ValueError('Android build-number floor must be builder-owned and nonwritable to sync')
+    record = json.loads(path.read_bytes())
+    if type(record.get('number')) is not int or record['number'] < 0:
+        raise ValueError('Invalid Android build-number floor')
+    return path
+
+
+def consume_android_number(site, number, version, run_id, descriptor):
+    check_site_lock(site, descriptor)
+    site_coordination(site, protected=True)
+    path = android_counter_path(site)
+    previous = json.loads(path.read_bytes())['number']
+    if type(number) is not int or number <= previous:
+        raise ValueError('Android build number was already consumed at this registered site')
+    fd, temporary = tempfile.mkstemp(prefix='.android-counter-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump({'schemaVersion': 1, 'number': number, 'version': version, 'runId': run_id}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        check_site_lock(site, descriptor)
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.lexists(temporary):
+            os.unlink(temporary)
+
+
+def site_reservation_roots(site):
+    site = site.resolve(strict=True)
+    coordination = site_coordination(site)
+    return (site,) if coordination == site else (site, coordination)
+
+
+def candidate_lock_path(site):
+    site = Path(site).resolve(strict=True)
+    coordination = site_coordination(site)
+    if coordination != site and os.path.lexists(site / '.aegis-ci-lock'):
+        raise ValueError('A legacy Chromium candidate lock is still present')
+    return coordination / '.aegis-ci-lock'
 
 
 def require_unreserved_checkout(site, *, checkout='src'):
     """Call under the site lock before changing the active checkout or its sources."""
     # A non-recursive bind of the entire site still sees these entries even
     # when src/out is on a separate mount. Ignore unrelated run directories.
-    with os.scandir(site) as markers:
-        for marker in markers:
-            if marker.name.startswith(RESERVATION_PREFIX):
-                run_id = marker.name[len(RESERVATION_PREFIX):].split('-', 1)[0]
-                raise ValueError(f'Chromium checkout is reserved for Android delivery run {run_id} until retirement')
+    for root in site_reservation_roots(site):
+        if os.path.lexists(root / '.aegis-ci-lock'):
+            raise ValueError('Another Chromium candidate operation requires its existing checkout lock')
+        with os.scandir(root) as markers:
+            for marker in markers:
+                if marker.name.startswith(RESERVATION_PREFIX):
+                    run_id = marker.name[len(RESERVATION_PREFIX):].split('-', 1)[0]
+                    raise ValueError(f'Chromium checkout is reserved for Android delivery run {run_id} until retirement')
     # Retain the owned outputs and interrupted cleanup names of older runners.
     out = site / checkout / 'out'
     try:
@@ -866,6 +1011,7 @@ def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True, inspect_
         yield None
         return
     import fcntl
+    site_registration(site)
     lock = site / '.aegis-cipd.lock'
     try:
         access = os.O_RDWR if exclusive else os.O_RDONLY
@@ -901,6 +1047,7 @@ def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True, inspect_
 
 
 def check_site_lock(site, descriptor):
+    site_registration(site)
     if descriptor is None:
         return
     site = site.resolve(strict=True)
@@ -1109,6 +1256,29 @@ def trusted_build_directory(path):
                     (entry.st_mode & 0o022 and not entry.st_mode & stat.S_ISVTX)):
                 raise ValueError(f'Untrusted tool snapshot directory: {directory}')
     return parent
+
+
+def verified_sync_site(path):
+    """Validate the sync writer and retain its site/registration identity."""
+    site = Path(path).resolve(strict=True)
+    if Path(path) != site:
+        raise ValueError('Verified sync requires an absolute Chromium site path without symlinks')
+    registration = site_registration(site)
+    if registration is None:
+        trusted_build_directory(site)
+        info = site.stat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError(f'Verified sync requires exclusive write access for the sync account: {site}')
+    else:
+        if os.geteuid() != registration['syncUid']:
+            raise ValueError('Verified sync requires the administrator-registered sync UID')
+        site_coordination(site, protected=True)
+    info = site.stat()
+    identity = {'path': str(site), 'site': [info.st_dev, info.st_ino], 'registration': registration}
+    if registration is not None:
+        metadata = (site / SITE_REGISTRATION).lstat()
+        identity['registrationFile'] = [metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns]
+    return identity
 
 
 def private_job_directory(snapshot_parent):

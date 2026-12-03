@@ -410,7 +410,8 @@ def acquire_lock(src: Path) -> Path:
         raise ValueError(f"an older Access GTest run is already active: {legacy_lock}")
     # Use the same atomic lock as apps/browser/scripts/ci/candidate.py, in both
     # launch orders. Checking its existence while acquiring a different lock races.
-    lock = parent / ".aegis-ci-lock"
+    guards = runpy.run_path(str(BROWSER / "scripts/ci/android_cipd.py"))
+    lock = guards["candidate_lock_path"](parent)
     try:
         lock.mkdir()
     except FileExistsError as error:

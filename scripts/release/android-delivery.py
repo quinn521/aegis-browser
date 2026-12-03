@@ -95,6 +95,11 @@ def producer_site_id(site, lock_fd, *, create=False):
     # A per-site directory survives remounts. The compile job sends its identity
     # directly to retirement, including when a retry sees no remaining output.
     prefix = '.aegis-producer-site-'
+    registration = site_locks.site_registration(site)
+    if registration is not None:
+        site_locks.site_coordination(site, required=True)
+        site_locks.check_site_lock(site, lock_fd)
+        return registration['siteId']
     with signer_inputs.open_directory(site) as directory:
         site_locks.check_site_lock(site, lock_fd)
         if lock_fd is not None:
@@ -102,6 +107,8 @@ def producer_site_id(site, lock_fd, *, create=False):
                     'Use the original Android producer site')
         markers = [name for name in os.listdir(directory) if name.startswith(prefix)]
         if not markers and create:
+            require(os.fstat(directory).st_uid == os.geteuid(),
+                    'Have the CI administrator provision the shared site coordination directory')
             name = prefix + secrets.token_hex(16)
             os.mkdir(name, 0o700, dir_fd=directory)
             markers.append(name)
@@ -181,7 +188,8 @@ def volume_bindings(reservation, output, spool):
 
 def published_reservation(site, run_id):
     prefix = f'{site_locks.RESERVATION_PREFIX}{run_id}-'
-    entries = [path for path in site.iterdir() if path.name.startswith(prefix)]
+    entries = [path for root in site_locks.site_reservation_roots(site)
+               for path in root.iterdir() if path.name.startswith(prefix)]
     require(len(entries) <= 1, f'Ambiguous reservations for Android delivery run {run_id}')
     return entries[0] if entries else None
 
@@ -193,9 +201,11 @@ def require_output_mount(output, output_fd):
 
 def publish_reservation(site, output, run_id, sha, spool, spool_identity, *, output_fd, handoff_fd=None, lock_fd=None):
     require(published_reservation(site, run_id) is None, f'Android delivery run {run_id} already has a reservation')
+    producer_site_id(site, lock_fd, create=True)
     require_output_mount(output, output_fd)
     nonce = secrets.token_hex(16)
-    reservation = site / f'{site_locks.RESERVATION_PREFIX}{run_id}-{sha}-{spool_identity}-{nonce}'
+    coordination = site_locks.site_coordination(site, required=True)
+    reservation = coordination / f'{site_locks.RESERVATION_PREFIX}{run_id}-{sha}-{spool_identity}-{nonce}'
     # Bind both markers to the directories held during compilation. They survive
     # subsequent mounts of the original volumes and interrupted retirement.
     markers = volume_bindings(reservation, output, spool)
@@ -247,6 +257,18 @@ def release_reservation(reservation, output, spool, *, output_fd, handoff_fd=Non
     reservation.rmdir()
     for marker, fd in bindings:
         os.rmdir(marker.name, dir_fd=fd)
+
+
+def require_removable_reservation(reservation):
+    if reservation is None:
+        return
+    parent, entry = reservation.parent.stat(), reservation.lstat()
+    permitted = os.access(reservation.parent, os.W_OK | os.X_OK, effective_ids=True)
+    if parent.st_mode & stat.S_ISVTX and os.geteuid() not in (0, parent.st_uid, entry.st_uid):
+        permitted = False
+    require(permitted,
+            'CI administrator migration required before Android retirement: move the legacy reservation '
+            'under the existing site lock into builder-owned coordination, preserving its name and volume bindings; then retry')
 
 
 def entry_at(directory_fd, name):
@@ -398,6 +420,9 @@ def retire_producer_output(plan):
         if expected_site is not None:
             require(producer_site_id(chromium, lock_fd) == expected_site, 'Use the original Android producer site')
         reservation = current_reservation(chromium, output, run_id, source['sha'], spool, identity)
+        require_removable_reservation(reservation)
+        private_parent = os.environ.get('AEGIS_ANDROID_PRIVATE_BUILD_ROOT')
+        private_provenance = build_snapshots.private_retirement_preflight(chromium, output, private_parent)
         owned = reservation is not None
         if reservation is None:
             if output_fd is not None and entry_at(output_fd, output.name) is not None:
@@ -419,6 +444,8 @@ def retire_producer_output(plan):
         if expected_site is None:
             retain_legacy_retirement_proof(chromium, lock_fd, output_fd, record, spool, identity, handoff_fd,
                                            owned=owned, reserved=reservation is not None)
+        if private_parent:
+            build_snapshots.retire_snapshot(chromium, output, Path(private_parent), run_id, source['sha'], lock_fd)
         if spool is not None:
             remove_recorded_output(spool, run_id, source['sha'], parent_fd=handoff_fd)
         marker = '.aegis-build-owner' if reservation is not None else '.aegis-producer'
@@ -426,6 +453,8 @@ def retire_producer_output(plan):
         check_mounts()
         if reservation is not None:
             release_reservation(reservation, output, spool, output_fd=output_fd, handoff_fd=handoff_fd)
+        if private_provenance is not None:
+            build_snapshots.finish_private_retirement(chromium, output)
 
 
 def signing_job_never_started(job):
@@ -545,6 +574,9 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
     identity = producer['source']
     operator_vm = plan.get('signing_route') == 'operator-vm'
     require(not operator_vm or os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'), 'The operator VM requires a handoff spool')
+    # Do not reserve signing storage for a build this prerequisite cannot admit.
+    driver = build_snapshots.preflight_private_build()
+    build_snapshots.admit_registered_sync(chromium, lock_fd, driver)
     spool, spool_identity = producer_spool(producer['runId'])
     with ExitStack() as directories:
         out.parent.mkdir(exist_ok=True)
