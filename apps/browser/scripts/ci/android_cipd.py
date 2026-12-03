@@ -1670,6 +1670,7 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
         run_staging_tool(inventory_command, inventory, reserve)
         registered = json.loads(inventory.read_text(encoding='utf-8'))['result']
         receipt = []
+        staged_files = {}
         for subdir, pins_for_dir in sorted(required.items()):
             directory = package_directory(source, subdir)
             actual = sorted((row['pin']['package'], row['pin']['instance_id']) for row in registered.get(subdir, []))
@@ -1690,6 +1691,11 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
                 expected_files.update(files)
                 receipt.append({'directory': subdir, 'package': pin['package'], 'instance': identity, 'files': len(files)})
                 archive.unlink()
+            staged_files[subdir] = (directory, expected_files)
+
+        # A selected directory may contain another selected package. Compare
+        # against the complete private tree, including every staged child.
+        for subdir, (directory, expected_files) in staged_files.items():
             private_dir = staging / subdir
             for name in expected_files:
                 private = private_dir / name

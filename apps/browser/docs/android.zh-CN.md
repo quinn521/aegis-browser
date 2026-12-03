@@ -29,9 +29,23 @@ Android 构建需要独立的非特权构建账号，并设置 `AEGIS_ANDROID_PR
 
 首次接纳新版 candidate 前，管理员须核对两个 checkout、保留的私有 job 与交付记录中所有已分配或消耗的最大构建号。持同一独占锁，把协调目录内 builder 所有、group/other 不可写的 `android-build-counter.json` 初始化为不低于这个已确认的单调下限（`{"schemaVersion":1,"number":<已确认最大值>}`）。不能用空的私有输出作为零起点，也不能在迁移或重试时降低计数。旧 reservation 保留原名和卷绑定。如果 builder 无权移除根目录内的旧 reservation，包括 sticky 语义的限制，退役在删除 output/spool 前拒绝；由管理员持锁迁移该标记后重试。真正的旧单账号作业可继续排空，无需私有根目录；迁移前先停止接收旧格式的新作业。
 
-产品脚本及预配置的 `CUSTOM_CIPD_CLIENT` 位于 builder/管理员保护的存储，使用离线归档也不能省略 client。#444 provider 须提供整数 `ANDROID_PRIVATE_INPUTS_API = 1` 及可调用的 `git`、`admit_android_sync`、`verify_android_private_deps`、`verify_android_private_gcs`。provider 缺失或过旧、client 或 admission 缺失时均不得创建 spool。准入绑定已审阅的产品提交、受保护 site ID、已注册 donor 的 Chromium/V8 HEAD、源码设备号与 inode、固定 Chromium 基线、x64 同步架构和配置/回执摘要。打补丁后的私有 Chromium HEAD/tree 与 V8 tree 是独立身份，不能覆盖核验依赖和工具所用的 donor 身份。
+Fork PR #444 负责正式 provider 及其与 APK 和 AAB 产出流程的集成。provider 须提供整数 `ANDROID_PRIVATE_INPUTS_API = 2` 及可调用的 `git`、`admit_android_sync`、`verify_android_private_deps` 和 `verify_android_private_gcs`。产品脚本及预配置的 `CUSTOM_CIPD_CLIENT` 须位于 builder 或管理员保护的存储中，使用离线归档时也适用。如果 provider 缺失或不兼容、client 缺失，或准入缺失或无效，正式流程必须在创建 spool 前停止。独立 CIPD 校验仍可签发 `tool-inventory` 回执。正式构建必须使用封存的 `build-inputs` 回执。
 
-版本化回执同时绑定 admission、私有源码设备号/inode、产品/源码身份和 profile。认证全部递归 Git 依赖、CIPD 包实例与文件内容，以及 Clang、Clang runtime、Rust 的完整 GCS 归档集合：目的地、bucket、object name、generation、大小、归档 SHA-256 与私有 payload 清单及摘要。在 builder 所有的 `origin.json` 封存已核验输入，源码核验与 GN 使用封存的私有上下文。编译结束后，记录或计算保留产物摘要前，重新核验源码、Git 依赖、CIPD 和 GCS 内容。ARM64 通过 QEMU 使用固定的 x64 工具仍是允许的 workaround，此契约不要求原生 x64 主机。
+准入绑定已审阅的产品提交、受保护的 site ID、已注册 donor 的 Chromium/V8 HEAD、源码设备号与 inode、固定 Chromium 基线、x64 同步架构和配置及回执摘要。`gitDependencies` 将每个选定的递归 Git 依赖表示为 `src/` 下的路径及其完整的 40 字符提交 ID。V8 通过 `donorV8Head` 单独准入。快照仅复制已准入的 Chromium、V8 和依赖修订中的已跟踪条目，对照 Git blob 校验文件内容和符号链接目标，并对照 Git 模式校验普通文件的可执行位。仅有 gitlink 不足以准入嵌套仓库。`gitDependenciesSha256` 必须与准入映射的摘要一致。打补丁后的私有 Chromium HEAD/tree 与 V8 tree 保留各自身份，依赖和工具校验使用已准入的 donor 身份。
+
+provider 的 `generatedFiles` 清单必须恰好包含以下 hook 输出及其预期 SHA-256 摘要。`gclient_args.gni` 的摘要还必须与 `gclientArgsSha256` 一致。
+
+- `src/build/config/gclient_args.gni`
+- `src/build/util/LASTCHANGE`
+- `src/build/util/LASTCHANGE.committime`
+- `src/build/util/MINIBRANCH`
+- `src/gpu/config/gpu_lists_version.h`
+- `src/skia/ext/skia_commit_hash.h`
+- `src/gpu/webgpu/dawn_commit_hash.h`
+
+完整的 GCS 归档集合涵盖 Clang、Clang runtime 和 Rust，以及 `chromium-nodejs` bucket 中的 Linux WebUI Node（`node-linux`，目的地为 `src/third_party/node/linux`）和 `node_modules`（`node-modules`，目的地为 `src/third_party/node/node_modules`）。校验每个归档的目的地、bucket、对象名、generation、大小和 SHA-256，以及私有 payload 清单和摘要。单独校验选定的 CIPD 包实例及其内容。
+
+正式 `build-inputs` 回执通过 `syncAdmissionSha256` 绑定完整准入记录，同时绑定私有源码设备号与 inode、产品和源码身份及构建 profile。在 builder 所有的 `origin.json` 中封存已校验的输入。源码校验与 GN 使用封存的上下文。编译结束后，记录或计算保留产物摘要前，重新校验源码、Git 依赖、生成文件、CIPD 和 GCS。交接保留产物时，使用已记录的准入信息和封存的 GCS 回执重新校验生成文件和 GCS payload。ARM64 仍可通过 QEMU 使用固定的 x64 工具。
 
 打包通过 builder 所有的 registry 定位保留的 `android-build-*` job，读取私有 APK/AAB 与符号并计算摘要；注册站点的 `src/out` 用于生命周期管理。保留私有源码、输出及 builder 所有的协调 provenance，直到包已登记。只有封存包成功登记后才可退役产物。私有作业缺少 `AEGIS_ANDROID_PRIVATE_BUILD_ROOT` 时，必须在公共输出/spool 清理或释放 reservation 前拒绝，私有清理中断后也一样。恢复原私有根目录与挂载后重试；持久清理证明保留到公共输出、spool 和 reservation 全部清理成功。失败、取消或中断的作业继续保留证据供核对。
 

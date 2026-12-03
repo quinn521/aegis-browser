@@ -880,6 +880,105 @@ finally: temporary.unlink(missing_ok=True)
                                 saved.rename(registration)
 
 
+class NestedCipdInstallationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.site = root / 'site'
+        self.archives = root / 'archives'
+        self.staging = root / 'staging'
+        self.archives.mkdir()
+        self.staging.mkdir()
+        self.parent = 'src/tools'
+        self.child = self.parent + '/support'
+        self.disjoint = 'src/other'
+        for subdir, name, data in (
+            (self.parent, 'tool.txt', b'parent payload'),
+            (self.child, 'runtime.txt', b'child payload'),
+            (self.disjoint, 'data.txt', b'disjoint payload'),
+        ):
+            directory = self.site / subdir
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / name
+            path.write_bytes(data)
+            path.chmod(0o444)
+        self.required = {
+            self.child: [self.make_archive(self.child, 'example/support', 'runtime.txt')],
+            self.disjoint: [self.make_archive(self.disjoint, 'example/other', 'data.txt')],
+            self.parent: [self.make_archive(self.parent, 'example/tool', 'tool.txt')],
+        }
+        self.registrations = {subdir: [{'pin': pin} for pin in pins] for subdir, pins in self.required.items()}
+
+    def make_archive(self, subdir, package, *names):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w') as contents:
+            contents.writestr('.cipdpkg/manifest.json', json.dumps({'package_name': package}))
+            for name in names:
+                item = zipfile.ZipInfo(name)
+                item.external_attr = (stat.S_IFREG | 0o444) << 16
+                contents.writestr(item, (self.site / subdir / name).read_bytes())
+        data = archive.getvalue()
+        identity = base64.urlsafe_b64encode(hashlib.sha256(data).digest() + b'\x02').decode()
+        (self.archives / (identity + '.cipd')).write_bytes(data)
+        return {'package': package, 'instance_id': identity, 'version': identity}
+
+    def verify(self):
+        def inventory(argv, output, reserve):
+            self.assertEqual(argv, ['fixture-cipd', 'installed', '-root', str(self.site), '-json-output', str(output)])
+            self.assertEqual(reserve, 0)
+            output.write_text(json.dumps({'result': self.registrations}))
+
+        with (patch.object(cipd, 'checked_source_head', return_value='fixture-head'),
+              patch.object(cipd, 'run_staging_tool', side_effect=inventory)):
+            return cipd.verify_installation(self.site / 'src', self.site, 'apk', 'fixture-base', 'fixture-head',
+                                            {'depsBlob': 'fixture-deps'}, self.required, self.archives,
+                                            'fixture-git', 'fixture-cipd', self.staging, reserve=0)
+
+    def test_nested_and_disjoint_archives_stage_and_verify_together(self):
+        receipt = self.verify()
+        self.assertEqual([(row['directory'], row['files']) for row in receipt['packages']],
+                         [(subdir, 1) for subdir in sorted(self.required)])
+        self.assertEqual((self.staging / self.parent / 'tool.txt').read_bytes(), b'parent payload')
+        self.assertEqual((self.staging / self.child / 'runtime.txt').read_bytes(), b'child payload')
+        self.assertEqual((self.staging / self.disjoint / 'data.txt').read_bytes(), b'disjoint payload')
+
+    def test_nested_inventory_rejects_unowned_installed_entries(self):
+        (self.site / self.child / 'unowned').mkdir()
+        with self.assertRaisesRegex(ValueError, 'Unexpected installed package inventory'):
+            self.verify()
+
+    def test_nested_archive_requires_child_registration(self):
+        del self.registrations[self.child]
+        with self.assertRaisesRegex(ValueError, 'Installed CIPD instances differ'):
+            self.verify()
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX symlinks')
+    def test_nested_inventory_rejects_aliased_child_directory(self):
+        child = self.site / self.child
+        moved = child.with_name('moved')
+        child.rename(moved)
+        child.symlink_to(moved.name, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'Invalid CIPD installation directory'):
+            self.verify()
+
+    def test_nested_archive_rejects_modified_child_bytes(self):
+        path = self.site / self.child / 'runtime.txt'
+        path.chmod(0o644)
+        path.write_bytes(b'other payload')
+        path.chmod(0o444)
+        with self.assertRaisesRegex(ValueError, 'Installed package bytes differ'):
+            self.verify()
+
+    def test_nested_archives_reject_duplicate_payload_ownership(self):
+        pin = self.make_archive(self.parent, 'example/tool', 'tool.txt', 'support/runtime.txt')
+        self.required[self.parent] = [pin]
+        self.registrations[self.parent] = [{'pin': pin}]
+        with self.assertRaises(FileExistsError) as error:
+            self.verify()
+        self.assertEqual(Path(error.exception.filename), self.staging / self.child / 'runtime.txt')
+
+
 class AndroidCipdTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

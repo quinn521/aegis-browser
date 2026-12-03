@@ -37,9 +37,23 @@ The administrator must protect `.aegis-android-site.json` against sync modificat
 
 Before admitting the first upgraded candidate, the administrator must confirm the greatest number already allocated or consumed across both checkouts, retained private jobs and delivery records. Under the same exclusive lease, initialize builder-owned `android-build-counter.json` in coordination to at least that confirmed monotonic floor (`{"schemaVersion":1,"number":<confirmed maximum>}`), without group/other write. Never initialize it from an empty new private output or lower it during migration/retry. Existing reservations retain their names and volume bindings. If the builder cannot remove a legacy root reservation, including under sticky-directory rules, retirement refuses before deleting output or spool; the administrator must migrate that marker under the lease, then retry. Single-account legacy jobs may drain without a private root; stop admitting old-format jobs before migration.
 
-Product drivers and the provisioned `CUSTOM_CIPD_CLIENT` must reside in protected builder/administrator storage; offline archives do not waive the client prerequisite. The #444 provider must expose integer `ANDROID_PRIVATE_INPUTS_API = 1` and callable `git`, `admit_android_sync`, `verify_android_private_deps`, `verify_android_private_gcs`. Missing/old providers, clients or admission prevent spool creation. Admission binds the reviewed product commit, protected site ID, registered donor Chromium/V8 HEADs, source device/inode, committed Chromium base, x64 sync host and configuration/receipt digests. Patched private Chromium HEAD/tree and V8 tree are separate identities; they must not replace donor identities used to authenticate dependencies and tools.
+Fork PR #444 owns the formal provider and its integration with the APK and AAB producers. The provider must expose the integer `ANDROID_PRIVATE_INPUTS_API = 2` and callable `git`, `admit_android_sync`, `verify_android_private_deps` and `verify_android_private_gcs`. Keep product drivers and the provisioned `CUSTOM_CIPD_CLIENT` in protected builder/administrator storage, including when using offline archives. A missing or incompatible provider, a missing client, or a missing or invalid admission blocks the formal path before spool creation. Independent CIPD verification can still issue a `tool-inventory` receipt. Formal builds require a sealed `build-inputs` receipt.
 
-The versioned receipts bind the admission, private source device/inode, product/source identities and build profile. Authenticate all recursive Git dependencies, CIPD package instances and payload bytes, plus the complete GCS archive set for Clang, Clang runtime and Rust: destination, bucket, object name, generation, size, archive SHA-256 and private payload manifest/digest. Seal the verified inputs in builder-owned `origin.json`; source verification and GN use the sealed private context. Revalidate source, Git dependencies, CIPD and GCS bytes after compilation before recording or hashing the retained artifact. ARM64 with the pinned x64 tools through QEMU remains an allowed workaround; a native x64 host is not required by this contract.
+Admission binds the reviewed product commit, protected site ID, registered donor Chromium/V8 HEADs, source device/inode, committed Chromium base, x64 sync host and configuration/receipt digests. The `gitDependencies` map gives each selected recursive Git dependency as a path under `src/` and its full 40-character commit ID. V8 is admitted separately through `donorV8Head`. The snapshot copies only tracked entries from the admitted Chromium, V8 and dependency revisions, checking file bytes and symlink targets against Git blobs and regular-file executable bits against Git modes. Gitlinks alone do not admit nested repositories. `gitDependenciesSha256` must match the digest of the admitted map. The patched private Chromium HEAD/tree and V8 tree retain their own identities, and dependency and tool verification uses the admitted donor identities.
+
+The provider's `generatedFiles` manifest must contain exactly these hook outputs with their expected SHA-256 digests. The `gclient_args.gni` digest must also match `gclientArgsSha256`.
+
+- `src/build/config/gclient_args.gni`
+- `src/build/util/LASTCHANGE`
+- `src/build/util/LASTCHANGE.committime`
+- `src/build/util/MINIBRANCH`
+- `src/gpu/config/gpu_lists_version.h`
+- `src/skia/ext/skia_commit_hash.h`
+- `src/gpu/webgpu/dawn_commit_hash.h`
+
+The complete GCS archive set covers Clang, Clang runtime and Rust, plus Linux WebUI Node (`node-linux` at `src/third_party/node/linux`) and `node_modules` (`node-modules` at `src/third_party/node/node_modules`), both from the `chromium-nodejs` bucket. Verify each archive's destination, bucket, object name, generation, size and SHA-256, and the private payload manifest and digests. Verify the selected CIPD package instances and payload bytes separately.
+
+The formal `build-inputs` receipt binds the full admission through `syncAdmissionSha256`, along with the private source device/inode, product/source identities and build profile. Seal verified inputs in builder-owned `origin.json`. Source verification and GN use that sealed context. After compilation, revalidate source, Git dependencies, generated files, CIPD and GCS before recording or hashing the retained artifact. The retained handoff rechecks generated files and GCS payloads using the recorded admission and sealed GCS receipt. ARM64 with the pinned x64 tools through QEMU remains an allowed workaround.
 
 Packaging resolves the build-owned registry and retained `android-build-*` job, and hashes/copies its private APK/AAB and symbols. The registered `src/out` is a lifecycle location, not the source of package bytes. Keep private source/output and builder-owned coordination provenance through package recording. Only a successfully recorded sealed package may retire producer artifacts. Missing `AEGIS_ANDROID_PRIVATE_BUILD_ROOT` for a private job refuses before public/spool cleanup or reservation release, including after interrupted private cleanup. Restore the original private root and mounts and retry; durable cleanup proof survives until public output, spool and reservation have been retired successfully. Failed, cancelled or interrupted work retains evidence for reconciliation.
 
@@ -209,9 +223,9 @@ For offline verification, pass `--archives DIR` with the reference archives name
 The verifier checks the resolution file and reads installed registrations with the
 provisioned client directly. Online verification fetches each package by its DEPS selector. If needed, put `CIPD_CACHE_DIR` on a volume with space for the packages.
 
-Fork PR #444 integrates the verification with the APK and AAB producers. It is
-responsible for binding the Chromium and V8 trees and pinned Git dependencies to the
-verified CIPD inventory and mounting those private tools read-only during compilation.
+Fork PR #444 owns formal verification for the APK and AAB producers, including
+binding the Chromium and V8 trees and pinned Git dependencies to the verified CIPD
+inventory and mounting those private tools read-only during compilation.
 
 When bumping Chromium, read the Linux x64 package names and versions from that commit's DEPS.
 Prepare an ensure file with `$VerifiedPlatform linux-amd64`, `$ResolvedVersions resolved-versions.txt`,

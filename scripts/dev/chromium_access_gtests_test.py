@@ -475,7 +475,7 @@ SuiteTwo/Variant.
 
     def test_acquire_lock_rejects_candidate_or_parallel_run(self):
         with tempfile.TemporaryDirectory() as root:
-            parent = Path(root)
+            parent = Path(root).resolve()
             src = parent / "src"
             src.mkdir()
 
