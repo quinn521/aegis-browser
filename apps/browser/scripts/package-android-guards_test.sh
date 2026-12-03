@@ -128,7 +128,6 @@ expect_failure "package:android identity 失败后仍发布了产物" \
 [[ -z "$(find "$FAIL_CASE" -maxdepth 1 -name '.aegis-android-package.*' -print -quit)" ]] || \
   fail "identity 失败残留了暂存目录"
 
-# 代表性正常输入应先到达 identity，再发布四个普通文件。
 PRIVATE_SITE="$TEST_ROOT/private-site"
 PRIVATE_STORAGE="$TEST_ROOT/private-storage"
 PRIVATE_JOB="$PRIVATE_STORAGE/android-build-fixture"
@@ -188,13 +187,27 @@ path = registry_path(site, site / 'src/out/AegisAndroid', job.parent)
 # Recover after intent publication and before a matching private registry.
 path.unlink()
 PY
-env PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$PRIVATE_SITE" \
-  AEGIS_ANDROID_PRIVATE_BUILD_ROOT="$PRIVATE_STORAGE" \
-  DIST_DIR="$TEST_ROOT/private-dist" FAKE_NODE_REACHED="$TEST_ROOT/private-node" \
-  EXPECTED_CHROMIUM_SRC="$PRIVATE_JOB/src" FAKE_NODE_MODE=success \
-  bash "$SCRIPT_DIR/package-android.sh" >/dev/null
-[[ "$(cat "$PRIVATE_SITE/src/out/AegisAndroid/apks/ChromePublic.apk")" == stale-public-apk ]] || fail 'Private packaging changed stale public output'
-[[ "$(cat "$TEST_ROOT/private-dist/GCSA-aegis.apk")" == private-apk ]] || fail "Private APK was not packaged"
+# Both selectors must reach the real identity CLI after locating the retained
+# job. This single-account fixture cannot authenticate a private APK.
+mv "$PRIVATE_SITE/src" "$PRIVATE_SITE/src.next"
+mkdir -p "$PRIVATE_SITE/src/out" "$PRIVATE_SITE/src.next/out/nested"
+PRIVATE_ALIAS="$TEST_ROOT/private-site-alias"
+ln -s "$PRIVATE_SITE" "$PRIVATE_ALIAS"
+for selected in "$PRIVATE_SITE/src" "$PRIVATE_ALIAS/src.next"; do
+  expect_failure 'Private packaging did not reach the real identity gate' 'private Android identity failed' \
+    env CHROMIUM_ROOT="$PRIVATE_SITE" CHROMIUM_SRC="$selected" OUT_DIR="$selected/out/./AegisAndroid" \
+      AEGIS_ANDROID_PRIVATE_BUILD_ROOT="$PRIVATE_STORAGE" DIST_DIR="$TEST_ROOT/private-dist" \
+      bash "$SCRIPT_DIR/package-android.sh"
+done
+ln -s "$PRIVATE_SITE/src.next/out/AegisAndroid" "$PRIVATE_SITE/src.next/out/Redirected"
+for selector in nested/AegisAndroid nested/../AegisAndroid Redirected bad..name; do
+  expect_failure 'Private packaging accepted an invalid rotated output selector' 'physical direct child' \
+    env CHROMIUM_ROOT="$PRIVATE_SITE" CHROMIUM_SRC="$PRIVATE_SITE/src.next" \
+      OUT_DIR="$PRIVATE_SITE/src.next/out/$selector" AEGIS_ANDROID_PRIVATE_BUILD_ROOT="$PRIVATE_STORAGE" \
+      DIST_DIR="$TEST_ROOT/private-dist" bash "$SCRIPT_DIR/package-android.sh"
+done
+[[ "$(cat "$PRIVATE_SITE/src.next/out/AegisAndroid/apks/ChromePublic.apk")" == stale-public-apk ]] || fail 'Private packaging changed stale public output'
+[[ ! -e "$TEST_ROOT/private-dist" ]] || fail 'Failed private packaging published a distribution'
 
 mv "$PRIVATE_SITE"/.aegis-producer-site-*/.aegis-private-build-AegisAndroid.json "$TEST_ROOT/saved-intent"
 expect_failure 'Coordinated site fell back to a public APK without its proof or private root' \
@@ -220,6 +233,18 @@ env PATH="$FAKE_BIN:$PATH" \
 [[ "$(find "$SUCCESS_DIST" -mindepth 1 -maxdepth 1 -type f | wc -l | tr -d ' ')" == "4" ]] || \
   fail "合法路径未发布完整 APK 与 identity"
 [[ ! -e "$SUCCESS_CASE/.aegis-android-package.lock" ]] || fail "合法路径残留了 lock"
+
+# Legacy packaging still uses the selected checkout and supports nested outputs.
+LEGACY_PREVIOUS="$PACKAGE_ROOT/src.next"
+mkdir -p "$LEGACY_PREVIOUS/out/nested/AegisAndroid/apks"
+printf 'legacy-previous-apk\n' > "$LEGACY_PREVIOUS/out/nested/AegisAndroid/apks/ChromePublic.apk"
+env -u AEGIS_ANDROID_PRIVATE_BUILD_ROOT PATH="$FAKE_BIN:$PATH" \
+  CHROMIUM_ROOT="$PACKAGE_ROOT" CHROMIUM_SRC="$LEGACY_PREVIOUS" \
+  OUT_DIR="$LEGACY_PREVIOUS/out/nested/AegisAndroid" DIST_DIR="$TEST_ROOT/legacy-previous-dist" \
+  EXPECTED_CHROMIUM_SRC="$LEGACY_PREVIOUS" FAKE_NODE_REACHED="$TEST_ROOT/legacy-previous-node" \
+  FAKE_NODE_MODE=success bash "$SCRIPT_DIR/package-android.sh" >/dev/null
+cmp "$TEST_ROOT/legacy-previous-dist/GCSA-aegis.apk" \
+  "$LEGACY_PREVIOUS/out/nested/AegisAndroid/apks/ChromePublic.apk"
 
 # A real Linux mount needs a matching registered site. /proc is available
 # without creating a mount or requesting privileges on the CI worker.

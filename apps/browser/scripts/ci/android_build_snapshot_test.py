@@ -124,216 +124,380 @@ class SnapshotTests(unittest.TestCase):
             self.assertIn('private Android identity failed', result.stderr)
             self.assertFalse((storage / 'identity.json').exists())
 
-    def test_status_cli_selects_private_android_or_custom_desktop_before_lineage(self):
-        import fcntl
+        self.exercise_retained_apk_clis()
 
+    def cli_browser(self, product):
+        browser = product / 'apps/browser'
+        drivers = Path(__file__).resolve().parents[2]
+        for name in ('scripts/status.sh', 'scripts/common.sh', 'scripts/patch-lineage.mjs',
+                     'scripts/aegis-mac-app.mjs', 'scripts/apply-patches.sh', 'scripts/build-android.sh',
+                     'scripts/package-android.sh', 'scripts/write-build-identity.mjs', 'scripts/release-contract.py',
+                     'scripts/verify-build-source.py', 'scripts/ci/candidate.py',
+                     'scripts/ci/android_build_snapshot.py', 'scripts/ci/android_cipd.py',
+                     'config/source-identity-excludes'):
+            destination = browser / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(drivers / name, destination)
+        (browser / 'args').mkdir()
+        return browser
+
+    def cli_commit(self, repository, subject):
+        snapshot_git(repository, 'add', '--all')
+        snapshot_git(repository, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                     'commit', '--no-gpg-sign', '-qm', subject)
+        return snapshot_git(repository, 'rev-parse', 'HEAD').decode().strip()
+
+    def cli_patch_source(self, source, patches, version):
+        v8 = source / 'v8'
+        v8.mkdir(parents=True)
+        for repository in (source, v8):
+            snapshot_git(repository, 'init', '-q')
+            (repository / 'BUILD.gn').write_text(version + '\n')
+        v8_base = self.cli_commit(v8, 'base')
+        snapshot_git(source, 'update-index', '--add', '--cacheinfo', f'160000,{v8_base},v8')
+        (source / '.gitignore').write_text('/out/\n/buildtools/\n/third_party/\n')
+        base = self.cli_commit(source, 'base')
+        snapshot_git(source, 'tag', version)
+        for repository, directory, label in ((source, patches, 'Chromium'), (v8, patches / 'v8', 'V8')):
+            (repository / 'BUILD.gn').write_text(f'{version} {label} patch\n')
+            self.cli_commit(repository, f'{label} patch')
+            directory.mkdir(parents=True)
+            patch_name = '0001-fixture.patch'
+            (directory / patch_name).write_bytes(snapshot_git(repository, 'format-patch', '-1', '--stdout', '--full-index'))
+            (directory / 'series').write_text(patch_name + '\n')
+        return base
+
+    def cli_environment(self):
+        environment = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', GIT_ALLOW_PROTOCOL='', GIT_NO_LAZY_FETCH='1')
+        for name in ('CHROMIUM_SRC', 'OUT_DIR', 'DIST_DIR', 'AEGIS_STATUS_SOURCE_ONLY',
+                     'AEGIS_CHROMIUM_SITE_LOCK_FD', 'AEGIS_CHROMIUM_SITE_LOCK_MODE',
+                     'AEGIS_DEV_OUT', 'AEGIS_RELEASE_OUT', 'AEGIS_SKIP_OVERLAY_CHECK', 'AEGIS_EXPECTED_PATCH_COUNT',
+                     'AEGIS_OVERLAY_DIR', 'AEGIS_PATCH_DIR', 'AEGIS_SERIES_FILE', 'AEGIS_V8_PATCH_DIR',
+                     'AEGIS_V8_SERIES_FILE', 'AEGIS_ANDROID_PRIVATE_BUILD_ROOT', 'AEGIS_ALLOW_DIRTY_IDENTITY',
+                     'AEGIS_PACKAGE_VERSION'):
+            environment.pop(name, None)
+        return environment
+
+    def test_status_cli_accepts_custom_desktop_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            browser = root / 'browser'
-            drivers = Path(__file__).resolve().parents[2]
-            for name in ('scripts/status.sh', 'scripts/common.sh', 'scripts/patch-lineage.mjs',
-                         'scripts/ci/android_build_snapshot.py', 'scripts/ci/android_cipd.py',
-                         'config/source-identity-excludes', 'args/aegis-android.gn'):
-                (browser / name).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(drivers / name, browser / name)
-
-            def commit(repository, subject):
-                snapshot_git(repository, 'add', '--all')
-                snapshot_git(repository, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
-                             '-c', 'commit.gpgSign=false', 'commit', '-qm', subject)
-                return snapshot_git(repository, 'rev-parse', 'HEAD').decode().strip()
-
-            def export_patch(repository, patches):
-                patches.mkdir(parents=True, exist_ok=True)
-                name = '0001-fixture.patch'
-                (patches / name).write_bytes(snapshot_git(repository, 'format-patch', '-1', '--stdout', '--full-index'))
-                (patches / 'series').write_text(name + '\n')
-
-            def prepare_source(source, patches, version):
-                v8 = source / 'v8'
-                v8.mkdir(parents=True)
-                for repository in (source, v8):
-                    snapshot_git(repository, 'init', '-q')
-                    (repository / 'BUILD.gn').write_text(version + '\n')
-                v8_base = commit(v8, 'base')
-                snapshot_git(source, 'update-index', '--add', '--cacheinfo', f'160000,{v8_base},v8')
-                (source / '.gitignore').write_text('/out/\n')
-                base = commit(source, 'base')
-                snapshot_git(source, 'tag', version)
-                (source / 'BUILD.gn').write_text(version + ' Chromium patch\n')
-                commit(source, 'Chromium patch')
-                export_patch(source, patches)
-                (v8 / 'BUILD.gn').write_text(version + ' V8 patch\n')
-                commit(v8, 'V8 patch')
-                export_patch(v8, patches / 'v8')
-                return base
-
-            desktop_site, android_site = root / 'desktop', root / 'registered'
-            desktop, private = desktop_site / 'src', root / 'android-build-status' / 'src'
-            private.parent.mkdir(mode=0o700)
-            desktop_pin, android_pin = '158.0.8127.89', '158.0.8127.92'
-            desktop_base = prepare_source(desktop, browser / 'patches', desktop_pin)
-            android_base = prepare_source(private, browser / 'patches-android', android_pin)
-            self.assertNotEqual(desktop_base, android_base)
-            (browser / 'CHROMIUM_VERSION').write_text(desktop_pin + '\n')
-            (browser / 'CHROMIUM_COMMIT').write_text(desktop_base + '\n')
-            (browser / 'ci-pins').mkdir()
-            (browser / 'ci-pins/android.json').write_text(json.dumps({
-                'version': android_pin, 'commit': android_base, 'patchDirectory': 'patches-android',
-            }))
+            browser = self.cli_browser(root / 'product')
+            site = root / 'desktop'
+            source = site / 'src'
+            version = '158.0.8127.89'
+            base = self.cli_patch_source(source, browser / 'patches', version)
+            (browser / 'CHROMIUM_VERSION').write_text(version + '\n')
+            (browser / 'CHROMIUM_COMMIT').write_text(base + '\n')
             (browser / 'overlay').mkdir()
-            shutil.copyfile(desktop / 'BUILD.gn', browser / 'overlay/BUILD.gn')
-
-            output = android_site / 'src/out/AegisAndroid-2'
-            public_apk = output / 'apks/ChromePublic.apk'
-            public_apk.parent.mkdir(parents=True)
-            (android_site / 'src/BUILD.gn').write_text('unrelated donor')
-            (android_site / '.aegis-cipd.lock').touch()
-            (android_site / ('.aegis-producer-site-' + 'a' * 32)).mkdir()
-            alias = root / 'registered alias'
-            alias.symlink_to(android_site, target_is_directory=True)
-            private_out = private / 'out' / output.name
-            private_apk = private_out / 'apks/ChromePublic.apk'
-            private_apk.parent.mkdir(parents=True)
-            args = private_out / 'args.gn'
-            shutil.copyfile(browser / 'args/aegis-android.gn', args)
-            with zipfile.ZipFile(private_apk, 'w') as archive:
-                archive.writestr('synthetic', 'private artifact')
-            future = time.time() + 86400
-            os.utime(private_apk, (future, future))
-            with zipfile.ZipFile(public_apk, 'w') as archive:
-                archive.writestr('synthetic', 'stale public APK')
-            shutil.copyfile(args, output / 'args.gn')
-            os.utime(public_apk, (future, future))
-            public_bytes = public_apk.read_bytes()
-            record_snapshot(android_site, output, private.parent, {'profile': 'apk'})
-
-            # Exercise the Linux desktop output layout on macOS too.
-            tools = root / 'bin'
-            tools.mkdir()
-            uname = tools / 'uname'
-            uname.write_text('#!/bin/sh\necho Linux\n')
-            uname.chmod(0o755)
-            if sys.platform == 'darwin':
-                stat = tools / 'stat'
-                stat.write_text('#!/bin/sh\n[ "$1" = -c ] && [ "$2" = %Y ] || exit 2\n'
-                                'shift 2\nexec /usr/bin/stat -f %m "$@"\n')
-                stat.chmod(0o755)
-            custom = desktop / 'out/CustomDesktop'
-            custom.mkdir(parents=True)
-            desktop_args = 'is_component_build = true\n'
-            (browser / 'args/aegis.gn').write_text(desktop_args)
-            (custom / 'args.gn').write_text(desktop_args)
-            binary = custom / 'chrome'
+            shutil.copyfile(source / 'BUILD.gn', browser / 'overlay/BUILD.gn')
+            custom = source / 'out/CustomDesktop'
+            binary = custom / ('Aegis Browser.app/Contents/MacOS/Aegis Browser'
+                               if sys.platform == 'darwin' else 'chrome')
+            binary.parent.mkdir(parents=True)
+            args = 'is_component_build = true\n'
+            (browser / 'args/aegis.gn').write_text(args)
+            (custom / 'args.gn').write_text(args)
             shutil.copyfile(sys.executable, binary)
             binary.chmod(0o755)
+            future = time.time() + 86400
             os.utime(binary, (future, future))
-
-            base = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'],
-                    'CHROMIUM_ROOT': str(alias), 'OUT_DIR': str(alias) + '/./src/out/' + output.name,
-                    'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(root)}
-            for key in ('AEGIS_STATUS_SOURCE_ONLY', 'AEGIS_CHROMIUM_SITE_LOCK_FD', 'AEGIS_CHROMIUM_SITE_LOCK_MODE',
-                        'AEGIS_DEV_OUT', 'AEGIS_RELEASE_OUT', 'AEGIS_SKIP_OVERLAY_CHECK', 'AEGIS_EXPECTED_PATCH_COUNT',
-                        'AEGIS_OVERLAY_DIR', 'AEGIS_PATCH_DIR', 'AEGIS_SERIES_FILE', 'AEGIS_V8_PATCH_DIR',
-                        'AEGIS_V8_SERIES_FILE'):
-                base.pop(key, None)
-
-            def status(environment, *options, pass_fds=()):
-                result = subprocess.run(['bash', str(browser / 'scripts/status.sh'), *options],
-                                        env=environment, pass_fds=pass_fds, capture_output=True, text=True)
-                return result.returncode, result.stdout + result.stderr
-
-            with (android_site / '.aegis-cipd.lock').open('r+') as writer:
-                fcntl.flock(writer, fcntl.LOCK_EX)
-                code, log = status(base, '--android')
-                self.assertNotEqual(code, 0, log)
-                self.assertIn('site read lease unavailable', log)
-                inherited = {**base, 'AEGIS_CHROMIUM_SITE_LOCK_FD': str(writer.fileno()),
-                             'AEGIS_CHROMIUM_SITE_LOCK_MODE': 'exclusive'}
-                code, log = status(inherited, '--android', pass_fds=(writer.fileno(),))
-                self.assertEqual(code, 0, log)
-                self.assertIn(android_base, log)
-                self.assertIn(str(private), log)
-                self.assertIn('Android APK', log)
-                self.assertNotIn(desktop_base, log)
-                self.assertNotIn('overlay', log)
-                with ((android_site / '.aegis-cipd.lock').open('r') as reader,
-                      self.assertRaises(BlockingIOError)):
-                    fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
-
-            desktop_env = {**base, 'CHROMIUM_ROOT': str(desktop_site), 'OUT_DIR': str(custom)}
-            code, log = status(desktop_env)
-            self.assertEqual(code, 0, log)
-            self.assertIn(desktop_base, log)
+            environment = dict(self.cli_environment(), CHROMIUM_ROOT=str(site), OUT_DIR=str(custom))
+            result = subprocess.run(['bash', str(browser / 'scripts/status.sh')], env=environment,
+                                    capture_output=True, text=True)
+            log = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, log)
+            self.assertIn(base, log)
             self.assertIn('开发桌面产物 GN 参数匹配', log)
             self.assertIn('overlay 与 checkout 内容一致', log)
             self.assertNotIn('ChromePublic.apk', log)
             self.assertFalse((custom / 'apks').exists())
-            code, log = status(base, '--android')
-            self.assertEqual(code, 0, log)
 
-            for parent in (None, str(root / 'wrong-root')):
-                environment = {**base, 'AEGIS_STATUS_SOURCE_ONLY': '1'}
-                environment.pop('AEGIS_ANDROID_PRIVATE_BUILD_ROOT')
-                if parent is not None:
-                    environment['AEGIS_ANDROID_PRIVATE_BUILD_ROOT'] = parent
-                code, log = status(environment, '--android')
-                self.assertNotEqual(code, 0, log)
-                self.assertIn('private source/output', log)
+    def exercise_retained_apk_clis(self):
+        """Run from the mandatory Linux split-account fixture with real CLI drivers."""
+        import base64
+        import fcntl
 
-            registry = registry_path(android_site, output, root)
-            provenance = snapshots.private_provenance_path(android_site, output)
-            saved_registry = registry.rename(registry.with_suffix('.saved'))
-            try:
-                code, log = status(base, '--android')
-                self.assertEqual(code, 0, log)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            root.chmod(0o755)
+            product, site, storage = (root / name for name in ('product', 'registered', 'storage'))
+            browser = self.cli_browser(product)
+            storage.mkdir(mode=0o700)
+            job = storage / 'android-build-cli'
+            job.mkdir(mode=0o700)
+            source = job / 'src'
+            version = '158.0.8127.92'
+            base = self.cli_patch_source(source, browser / 'patches-android', version)
+            output = site / 'src/out/AegisAndroid-2'
+            private_out = source / 'out' / output.name
+            apk = private_out / 'apks/ChromePublic.apk'
+            apk.parent.mkdir(parents=True)
+            public_apk = output / 'apks/ChromePublic.apk'
+            public_apk.parent.mkdir(parents=True)
+            with zipfile.ZipFile(apk, 'w') as archive:
+                archive.writestr('synthetic', 'retained private artifact')
+            public_apk.write_bytes(b'stale public artifact')
+            args_template = browser / 'args/aegis-android.gn'
+            args_template.write_text('target_os = "android"\ntarget_cpu = "arm64"\n')
+            args = private_out / 'args.gn'
+            shutil.copyfile(args_template, args)
+            (private_out / 'build.ninja').write_text('# synthetic retained build graph\n')
+            (browser / 'ci-pins').mkdir()
+            (browser / 'ci-pins/android.json').write_text(json.dumps({
+                'version': version, 'commit': base, 'patchDirectory': 'patches-android',
+            }))
+            (browser / 'CHROMIUM_VERSION').write_text('158.0.8127.89\n')
+
+            # The retained reader executes the real verifier, registry, and
+            # identity writer. Only the missing #444 provider is supplied here,
+            # through a trusted file in this fixture's own clean product repo.
+            candidate = browser / 'scripts/ci/candidate.py'
+            with candidate.open('a') as stream:
+                stream.write(textwrap.dedent("""
+
+                    ANDROID_PRIVATE_INPUTS_API = 1
+
+                    def admit_android_sync(*args, **options):
+                        raise AssertionError('Retained verification must not re-admit the donor')
+
+                    def verify_android_private_gcs(*args, **options):
+                        raise AssertionError('Retained verification must not restage archives')
+
+                    def verify_android_private_deps(job, *, admission, browser, product_commit):
+                        from ci.android_build_snapshot import ADMISSION_BINDINGS, receipt_digest, source_identity
+                        dependency = job / 'src/third_party/dependency'
+                        source = (job / 'src').stat()
+                        if git(dependency, 'status', '--porcelain'):
+                            raise ValueError('Fixture dependency is dirty')
+                        return {**{key: admission[key] for key in ADMISSION_BINDINGS},
+                                **source_identity(job), 'schemaVersion': 1, 'productCommit': product_commit,
+                                'privateSourceDevice': source.st_dev, 'privateSourceInode': source.st_ino,
+                                'gitDependenciesSha256': receipt_digest(git(dependency, 'rev-parse', 'HEAD^{tree}'))}
+                    """))
+
+            def tool(path, body):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('#!/bin/sh\n' + body + '\n')
+                path.chmod(0o755)
+
+            gn = source / 'buildtools/linux64/gn'
+            tool(gn, 'if [ "$1" = format ]; then exec cat; fi\necho "GN fixture"')
+            ninja = source / 'third_party/ninja/ninja'
+            tool(ninja, 'echo "Ninja fixture"')
+            compiler = source / 'third_party/llvm-build/Release+Asserts'
+            tool(compiler / 'bin/clang', 'echo "Clang fixture"')
+            tool(compiler / 'bin/ld.lld', 'echo "LLD fixture"')
+            dependency = source / 'third_party/dependency'
+            dependency.mkdir()
+            snapshot_git(dependency, 'init', '-q')
+            (dependency / 'README').write_text('Pinned fixture dependency')
+            dependency_head = self.cli_commit(dependency, 'dependency')
+            dependency_tree = snapshot_git(dependency, 'rev-parse', f'{dependency_head}^{{tree}}').decode().strip()
+            pins, packages = {}, []
+            for name, binary in (('gn', gn), ('ninja', ninja)):
+                destination = binary.parent.relative_to(job).as_posix()
+                package = 'fixture/' + name
+                instance = base64.urlsafe_b64encode(hashlib.sha256(binary.read_bytes()).digest() + b'\x02').decode()
+                pins[destination] = [{'package': package, 'instance_id': instance, 'version': instance}]
+                packages.append({'directory': destination, 'package': package, 'instance': instance, 'files': 1})
+            (browser / 'ci-pins/android-cipd-linux-amd64.json').write_text(json.dumps({
+                'chromiumCommit': base, 'depsBlob': 'a' * 40, 'packages': pins,
+            }))
+            (browser / 'config/android-cipd-build-inputs.json').write_text(json.dumps({
+                directory: [pin['package'] for pin in entries] for directory, entries in pins.items()
+            }))
+            snapshot_git(product, 'init', '-q')
+            product_head = self.cli_commit(product, 'synthetic APK product')
+
+            # Bind to the old source inode, then rotate it and replace the sync
+            # files. All positive reads must use the independent retained job.
+            donor = site / 'src'
+            file = site / '.gclient'
+            file.write_text("target_os = ['android']\n")
+            shutil.copyfile(file, job / '.gclient')
+            sync_receipt = site / '.aegis-android-sync-architecture'
+            sync_receipt.write_text('old sync receipt')
+            lease = site / '.aegis-cipd.lock'
+            lease.touch()
+            site_id = 'a' * 32
+            coordination = site / ('.aegis-producer-site-' + site_id)
+            coordination.mkdir(mode=0o755)
+            identities = snapshots.source_identity(job)
+            admission = {'schemaVersion': 1, 'siteId': site_id, 'productCommit': product_head,
+                         'chromiumBase': base, 'donorHead': base, 'donorV8Head': 'f' * 40,
+                         'sourceDevice': donor.stat().st_dev, 'sourceInode': donor.stat().st_ino,
+                         'syncHostCpu': 'x64', 'syncConfigSha256': 'b' * 64,
+                         'gclientSha256': hashlib.sha256(file.read_bytes()).hexdigest(),
+                         'syncReceiptSha256': hashlib.sha256(sync_receipt.read_bytes()).hexdigest()}
+            gcs = self.compiler_fixture(job, admission, {
+                'clang': 'src/third_party/llvm-build/Release+Asserts/bin',
+                'clang-runtime': 'src/third_party/llvm-build/Release+Asserts/lib',
+                'rust': 'src/third_party/rust-toolchain',
+            })
+            binding = {**{name: admission[name] for name in snapshots.ADMISSION_BINDINGS}, **identities,
+                       'privateSourceDevice': source.stat().st_dev, 'privateSourceInode': source.stat().st_ino,
+                       'schemaVersion': 1}
+            gcs.update(binding)
+            gcs['verifiedGcsSha256'] = snapshots.receipt_digest({k: v for k, v in gcs.items() if k != 'verifiedGcsSha256'})
+            inventory = {'receiptKind': 'tool-inventory', 'chromiumCommit': base, 'sourceHead': base,
+                         'profile': 'apk', 'packages': packages, 'verifiedCipdSha256': snapshots.receipt_digest(packages)}
+            inputs = {**binding, 'receiptKind': 'build-inputs', 'profile': 'apk',
+                      'platform': 'android', 'patchDirectory': 'patches-android',
+                      'gitDependenciesSha256': snapshots.receipt_digest(dependency_tree),
+                      'cipdReceipt': inventory, 'verifiedCipdSha256': inventory['verifiedCipdSha256'],
+                      'gcsReceipt': gcs, 'verifiedGcsSha256': gcs['verifiedGcsSha256'],
+                      'privateCipdPayloadSha256': payload_digest(job, pins)}
+            origin = job / 'origin.json'
+            origin.write_text(json.dumps({**binding, 'site': str(site), 'syncAdmission': admission}))
+            snapshots.seal_private_inputs(job, inputs)
+            record = record_snapshot(site, output, job, inputs)
+            registry = registry_path(site, output, storage)
+            provenance = snapshots.private_provenance_path(site, output)
+            proof = json.loads(provenance.read_bytes())
+            previous = donor.rename(site / 'src.next')
+            public_apk = previous / public_apk.relative_to(donor)
+            (donor / 'out' / output.name).mkdir(parents=True)
+            (donor / 'BUILD.gn').write_text('different live donor')
+            file.write_text('different live gclient')
+            sync_receipt.write_text('different live sync receipt')
+            alias = root / 'registered alias'
+            alias.symlink_to(site, target_is_directory=True)
+            home = root / 'builder-home'
+            home.mkdir()
+            distribution = root / 'distribution'
+            distribution.mkdir()
+            for path in (storage, *storage.rglob('*'), coordination, provenance, home, distribution, lease):
+                os.chown(path, 24002, 24003)
+            for checkout in (donor, previous):
+                for path in (checkout, *checkout.rglob('*')):
+                    os.chown(path, 24001, 24003)
+            (site / '.aegis-android-site.json').write_text(json.dumps({
+                'schemaVersion': 1, 'siteId': site_id, 'syncUid': 24001, 'buildUid': 24002,
+                'coordinationInode': coordination.stat().st_ino, 'lockInode': lease.stat().st_ino,
+            }))
+            future = time.time() + 86400
+            os.utime(apk, (future, future))
+
+            environment = dict(self.cli_environment(), HOME=str(home), CHROMIUM_ROOT=str(alias),
+                               OUT_DIR=str(alias) + '/./src/out/' + output.name,
+                               AEGIS_ANDROID_PRIVATE_BUILD_ROOT=str(storage), CUSTOM_CIPD_CLIENT='/bin/false')
+
+            def builder():
+                os.setgroups([24003])
+                os.setgid(24002)
+                os.setuid(24002)
+
+            def invoke(script, *args, config=None, descriptor=None, expected=None):
+                command_env = environment if config is None else {**environment, **config}
+                inherited = () if descriptor is None else (descriptor,)
+                result = subprocess.run(['bash', str(browser / 'scripts' / script), *args], cwd=root,
+                                        env=command_env, pass_fds=inherited, preexec_fn=builder,
+                                        capture_output=True, text=True)
+                log = result.stdout + result.stderr
+                if expected is None:
+                    self.assertEqual(result.returncode, 0, log)
+                else:
+                    self.assertNotEqual(result.returncode, 0, log)
+                    self.assertIn(expected, log)
+                return log
+
+            def status(expected=None, **options):
+                return invoke('status.sh', '--android', expected=expected, **options)
+
+            def package(checkout, destination, expected=None, selector=None):
+                return invoke('package-android.sh', expected=expected, config={
+                    'CHROMIUM_SRC': str(checkout), 'OUT_DIR': str(checkout / 'out' / output.name) if selector is None else selector,
+                    'DIST_DIR': str(destination),
+                })
+
+            with lease.open('rb') as writer:
+                fcntl.flock(writer, fcntl.LOCK_EX)
+                status('site read lease unavailable')
+                log = status(config={'AEGIS_CHROMIUM_SITE_LOCK_FD': str(writer.fileno())}, descriptor=writer.fileno())
                 self.assertIn('Android APK', log)
-            finally:
-                saved_registry.rename(registry)
-            for missing, diagnostic in ((provenance, 'live retained private provenance'),
-                                        (private.parent, 'private source/output'),
-                                        (private_apk, 'private artifact unavailable'),
-                                        (args, 'args.gn')):
-                with self.subTest(missing=missing):
-                    saved = missing.rename(missing.with_name(missing.name + '.saved'))
+                with lease.open('rb') as reader, self.assertRaises(BlockingIOError):
+                    fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            log = status()
+            self.assertIn(str(source), log)
+            self.assertIn(base, log)
+            self.assertIn('Android APK', log)
+            self.assertNotIn('overlay', log)
+
+            for name, checkout in (('current', alias / 'src'), ('rotated', alias / 'src.next')):
+                dest = distribution / name
+                package(checkout, dest)
+                self.assertEqual((dest / 'GCSA-aegis.apk').read_bytes(), apk.read_bytes())
+                self.assertEqual(len(list(dest.iterdir())), 4)
+                identity_path, = dest.glob('*.build-identity.json')
+                identity = json.loads(identity_path.read_bytes())
+                self.assertEqual(identity['source']['root']['sha'], product_head)
+                self.assertEqual(identity['source']['privateAndroid']['inputSealSha256'], snapshots.receipt_digest(inputs))
+            package(previous, donor / 'out/new-dist', 'DIST_DIR must not overlap')
+            self.assertFalse((donor / 'out/new-dist').exists())
+            self.assertEqual(public_apk.read_bytes(), b'stale public artifact')
+
+            for path, diagnostic in ((origin, 'origin.json'), (registry, None), (provenance, 'live retained provenance'),
+                                     (apk, 'private artifact unavailable'), (args, 'args.gn')):
+                with self.subTest(missing=path.name):
+                    saved = path.rename(path.with_suffix('.saved'))
                     try:
-                        code, log = status(base, '--android')
-                        self.assertNotEqual(code, 0, log)
-                        self.assertIn(diagnostic, log)
+                        status(diagnostic)
+                        if path == origin:
+                            dest = distribution / 'no-origin'
+                            package(previous, dest, 'origin.json')
+                            self.assertFalse(dest.exists())
                     finally:
-                        saved.rename(missing)
+                        saved.rename(path)
+            status('Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT', config={'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': ''})
+            status('physical direct child',
+                   config={'OUT_DIR': str(alias / 'src/out/nested' / output.name)})
 
-            saved = private.parent.rename(root / 'saved-job')
-            private.parent.symlink_to(saved, target_is_directory=True)
-            try:
-                code, log = status(base, '--android')
-                self.assertNotEqual(code, 0, log)
-                self.assertIn('physical child', log)
-            finally:
-                private.parent.unlink()
-                saved.rename(private.parent)
+            sealed_origin = origin.read_bytes()
+            for changes, diagnostic in (({'profile': 'internal'}, 'another profile'),
+                                        ({'sourceHead': '0' * 40}, 'Private source identity changed'),
+                                        ({'patchDirectory': 'other'}, 'sealed source: patchDirectory'),
+                                        ({'verifiedCipdSha256': 'e' * 64}, 'CIPD receipt differs')):
+                with self.subTest(changes=changes):
+                    updated = {**inputs, **changes}
+                    publication = {**record, 'verified': updated}
+                    registry.write_text(json.dumps(publication))
+                    provenance.write_text(json.dumps({**proof, 'publication': publication}))
+                    status('seal is inconsistent')
+                    context = json.loads(sealed_origin)
+                    context.update(buildInputs=updated, buildInputsSha256=snapshots.receipt_digest(updated))
+                    origin.write_text(json.dumps(context))
+                    status(diagnostic)
+            registry.write_text(json.dumps(record))
+            provenance.write_text(json.dumps(proof))
+            origin.write_bytes(sealed_origin)
+            origin.write_text(json.dumps({**json.loads(sealed_origin), 'donorHead': '0' * 40}))
+            status('origin differs from the admitted donor')
+            origin.write_bytes(sealed_origin)
+            origin.chmod(0o622)
+            status('context must belong exclusively')
+            origin.chmod(0o600)
 
-            args.write_text(desktop_args)
-            code, log = status(base, '--android')
-            self.assertNotEqual(code, 0, log)
-            self.assertIn('args.gn', log)
-            shutil.copyfile(browser / 'args/aegis-android.gn', args)
-            os.utime(private_apk, (1, 1))
-            code, log = status(base, '--android')
-            self.assertNotEqual(code, 0, log)
-            self.assertIn('Android APK 早于 checkout HEAD', log)
-            os.utime(private_apk, (future, future))
+            actual_gn = gn.read_bytes()
+            gn.write_bytes(b'tampered')
+            status('Private CIPD payload changed')
+            gn.write_bytes(actual_gn)
+            binary = compiler / 'bin/clang'
+            actual_clang = binary.read_bytes()
+            binary.write_bytes(b'tampered')
+            status('Private GCS compiler payload differs')
+            binary.write_bytes(actual_clang)
+            (product / 'new-product').touch()
+            self.cli_commit(product, 'changed product')
+            status('sync admission differs from this product or site')
+            snapshot_git(product, 'reset', '--hard', product_head)
 
-            (private / 'untracked').touch()
-            code, log = status(base, '--android')
-            self.assertNotEqual(code, 0, log)
-            self.assertIn('checkout 存在脏改动', log)
-            (private / 'untracked').unlink()
-            (private / 'v8/untracked').touch()
-            code, log = status(base, '--android')
-            self.assertNotEqual(code, 0, log)
-            self.assertIn('V8 checkout 存在未封存改动', log)
-            self.assertEqual(public_apk.read_bytes(), public_bytes)
+            args.write_text('target_os = "linux"\n')
+            status('args.gn')
+            shutil.copyfile(args_template, args)
+            os.utime(apk, (1, 1))
+            status('Android APK 早于 checkout HEAD')
+            os.utime(apk, (future, future))
+            status()
 
     def test_initial_context_is_exclusive_0600_and_readable_before_sealing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -629,10 +793,10 @@ class SnapshotTests(unittest.TestCase):
             retire_snapshot(site, output, storage, '41', 'a' * 40, None)
             self.assertEqual(list(storage.iterdir()), [])
 
-    def compiler_fixture(self, job, admission):
+    def compiler_fixture(self, job, admission, destinations=None):
         objects = []
         for role in ('clang', 'clang-runtime', 'rust'):
-            destination = 'src/compiler-' + role
+            destination = destinations[role] if destinations else 'src/compiler-' + role
             root = job / destination
             root.mkdir(parents=True, exist_ok=True)
             (root / 'binary').write_bytes(role.encode())

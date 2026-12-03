@@ -113,9 +113,12 @@ jobs:
           sudo /usr/bin/chmod 0755 "$fixture_root"
           git archive "$GITHUB_SHA" -- apps/browser/scripts apps/browser/config/source-identity-excludes scripts/release |
             sudo /usr/bin/tar -x --no-same-owner --no-same-permissions -C "$fixture_root"
+          # common.sh needs HOME even with CHROMIUM_ROOT set. Both fixture UIDs can traverse it.
+          sudo /usr/bin/install -d -m 0755 -- "$fixture_root/home"
           python_bin="$(command -v python3)"
           node_bin="$(command -v node)"
           sudo /usr/bin/unshare --mount --propagation private /usr/bin/env -i \
+            HOME="$fixture_root/home" \
             PATH="$(dirname "$python_bin"):$(dirname "$node_bin"):/usr/bin:/bin:/usr/sbin:/sbin" \
             "$python_bin" -IB - "$fixture_root" <<'PY'
           import os

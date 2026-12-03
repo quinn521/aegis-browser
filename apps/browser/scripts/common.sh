@@ -74,6 +74,7 @@ configure_delivery_ccache() {
 # FD 8 keeps the lease through all child processes using this checkout.
 lock_chromium_cipd_site() {
   local site_lock="$CHROMIUM_ROOT/.aegis-cipd.lock" mode="${1:-exclusive}" inspect_git="${2:-true}"
+  local scope="${3:-android}"
   if [[ -L "$site_lock" || ( -e "$site_lock" && ! -f "$site_lock" ) ]]; then
     echo "Invalid Chromium site lock: $site_lock" >&2
     exit 1
@@ -93,13 +94,13 @@ lock_chromium_cipd_site() {
         echo "Have the sync account provision the Chromium site lock before packaging: $site_lock" >&2
         return 1
       fi
-      python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" <<'PYTHON' || return 1
+      python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" "$scope" <<'PYTHON' || return 1
 from pathlib import Path
 from runpy import run_path
 import os
 import sys
 checks = run_path(sys.argv[1])
-descriptor = checks['open_site_lock'](Path(sys.argv[2]), exclusive=True, create=True)
+descriptor = checks['open_site_lock'](Path(sys.argv[2]), exclusive=True, create=True, android=sys.argv[3] != 'generic')
 os.close(descriptor)
 PYTHON
     fi
@@ -154,34 +155,29 @@ PYTHON
   if [[ -r /proc/self/mountinfo ]]; then
     local physical_site
     physical_site="$(cd -P -- "$CHROMIUM_ROOT" && pwd -P)" || return 1
-    if [[ "$mode" == exclusive ]]; then
-      python3 -ISB -c 'from pathlib import Path
-from runpy import run_path
-import sys
-run_path(sys.argv[1])["require_writable_site"](Path(sys.argv[2]), inspect_git=sys.argv[3] == "true")' \
-        "$ROOT_DIR/scripts/ci/android_cipd.py" "$physical_site" "$inspect_git"
-    else
-      python3 -ISB -c 'from pathlib import Path
+    python3 -ISB -c 'from pathlib import Path
 from runpy import run_path
 import sys
 guards = run_path(sys.argv[1])
 site = Path(sys.argv[2])
-guards["check_site_lock"](site, 8)
-if (site / "src").is_dir():
+guards["check_site_lock"](site, 8, android=sys.argv[5] != "generic")
+if sys.argv[3] == "exclusive":
+    guards["require_writable_site"](site, inspect_git=sys.argv[4] == "true")
+elif (site / "src").is_dir():
     guards["require_unmounted_source"](site / "src")' \
-        "$ROOT_DIR/scripts/ci/android_cipd.py" "$physical_site"
-    fi
+      "$ROOT_DIR/scripts/ci/android_cipd.py" "$physical_site" "$mode" "$inspect_git" "$scope"
   fi
 }
 
 # Acquire the lease before inspecting reservations, and keep it through the write.
 lock_chromium_checkout_for_change() {
-  lock_chromium_cipd_site || return 1
+  local scope="${1:-android}"
+  lock_chromium_cipd_site exclusive true "$scope" || return 1
   python3 -ISB -c 'from pathlib import Path
 from runpy import run_path
 import sys
-run_path(sys.argv[1])["require_unreserved_checkout"](Path(sys.argv[2]))' \
-    "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT"
+run_path(sys.argv[1])["require_unreserved_checkout"](Path(sys.argv[2]), android=sys.argv[3] != "generic")' \
+    "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" "$scope"
 }
 
 require_unmounted_chromium_source() {
@@ -196,7 +192,7 @@ run_path(sys.argv[1])["require_unmounted_source"](Path(sys.argv[2]))' \
 lock_registered_checkout_for_change() {
   [[ "$(uname -s)" == Linux && -d "$CHROMIUM_ROOT" ]] || return 0
   CHROMIUM_ROOT="$(cd -P -- "$CHROMIUM_ROOT" && pwd -P)" || return 1
-  lock_chromium_checkout_for_change || return 1
+  lock_chromium_checkout_for_change generic || return 1
   if [[ -L "$CHROMIUM_ROOT/src" ]]; then
     echo "Set CHROMIUM_ROOT to the physical patch site for a redirected src" >&2
     return 1

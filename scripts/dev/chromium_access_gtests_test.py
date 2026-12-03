@@ -393,10 +393,23 @@ SuiteTwo/Variant.
 
         with tempfile.TemporaryDirectory() as temp:
             site = Path(temp).resolve()
-            (site / "src").mkdir()
+            source = site / "src"
+            source.mkdir()
+            owner = site.stat().st_uid
             (site / ".aegis-cipd.lock").touch()
+
+            lstat = Path.lstat
+
+            def split_ownership(path):
+                entry = lstat(path)
+                if path != source:
+                    return entry
+                fields = list(entry)
+                fields[4] = owner + 1
+                return os.stat_result(fields)
+
             def build(_options, src):
-                self.assertEqual(src, site / "src")
+                self.assertEqual(src, source)
                 fd, = sut.SITE_LEASE_FDS.get()
                 # Open an independent descriptor and check it in the build child.
                 command = ("import fcntl, os, sys\n"
@@ -405,10 +418,16 @@ SuiteTwo/Variant.
                            "    try: fcntl.flock(competing, fcntl.LOCK_SH | fcntl.LOCK_NB)\n"
                            "    except BlockingIOError: pass\n"
                            "    else: sys.exit(1)\n")
-                sut.run_process([sys.executable, "-c", command, str(fd), str(site / ".aegis-cipd.lock")])
+                lock = sut.acquire_lock(src)
+                try:
+                    self.assertEqual(lock, site / ".aegis-ci-lock")
+                    sut.run_process([sys.executable, "-c", command, str(fd), str(site / ".aegis-cipd.lock")])
+                finally:
+                    lock.rmdir()
                 return site
             with (mock.patch.object(sut, "resolve_chromium_root", return_value=site),
                   mock.patch.object(sut, "sys", mock.Mock(platform="linux")),
+                  mock.patch.object(Path, "lstat", split_ownership),
                   mock.patch.object(sut, "execute_checkout", side_effect=build) as checkout):
                 with (site / ".aegis-cipd.lock").open("rb") as reader:
                     fcntl.flock(reader, fcntl.LOCK_SH)
@@ -417,6 +436,10 @@ SuiteTwo/Variant.
                 checkout.assert_not_called()
                 self.assertEqual(sut.execute(None), site)
                 self.assertEqual(sut.SITE_LEASE_FDS.get(), ())
+                (site / ".aegis-android-sync-architecture").touch()
+                with self.assertRaisesRegex(ValueError, "restore the protected"):
+                    sut.execute(None)
+                checkout.assert_called_once_with(None, source)
 
     def test_acquire_lock_rejects_candidate_or_parallel_run(self):
         with tempfile.TemporaryDirectory() as root:

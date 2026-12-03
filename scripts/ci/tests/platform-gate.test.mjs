@@ -117,8 +117,10 @@ test('Android requires all named root fixtures on disposable Ubuntu and rejects 
   assert.equal(privileged['continue-on-error'], undefined);
   assert.doesNotMatch(ordinary.run, /\bsudo\b/u);
   assert.match(privileged.run, /git archive "\$GITHUB_SHA"[^\n]+\|\n\s+sudo \/usr\/bin\/tar -x --no-same-owner/u);
-  assert.match(privileged.run, /sudo \/usr\/bin\/unshare --mount --propagation private \/usr\/bin\/env -i/u);
-  const runner = privileged.run.match(/<<'PY'\n([\s\S]+)\nPY\n?$/u)?.[1];
+  assert.match(privileged.run, /sudo \/usr\/bin\/install -d -m 0755 -- "\$fixture_root\/home"/u);
+  assert.match(privileged.run, /trap 'sudo \/usr\/bin\/rm -rf -- "\$fixture_root"' EXIT/u);
+  execFileSync('bash', ['-n'], {input: privileged.run});
+  const runner = privileged.run.match(/sudo \/usr\/bin\/unshare --mount --propagation private (\/usr\/bin\/env -i[\s\S]+)$/u)?.[1];
   assert.ok(runner, 'strict test runner must be executed within the privileged step');
 
   const root = mkdtempSync(join(tmpdir(), 'platform-gate-root-fixtures-'));
@@ -127,9 +129,15 @@ test('Android requires all named root fixtures on disposable Ubuntu and rejects 
     const release = join(root, 'scripts/release');
     mkdirSync(ci, {recursive: true});
     mkdirSync(release, {recursive: true});
-    writeFileSync(join(ci, 'android_cipd_test.py'), `import unittest
+    mkdirSync(join(root, 'home'));
+    writeFileSync(join(ci, 'android_cipd_test.py'), `import os
+from pathlib import Path
+import unittest
 class VerifiedSyncRealUidTests(unittest.TestCase):
-    def test_verified_sync_registered_site_with_real_uids(self): pass
+    def test_verified_sync_registered_site_with_real_uids(self):
+        self.assertEqual(Path(os.environ['HOME']).resolve(), Path.cwd() / 'home')
+        self.assertTrue(os.access(os.environ['HOME'], os.R_OK | os.X_OK))
+        self.assertNotIn('AEGIS_PLATFORM_GATE_AMBIENT', os.environ)
 `);
     writeFileSync(join(ci, 'android_build_snapshot_test.py'), `import unittest
 class SnapshotTests(unittest.TestCase):
@@ -147,7 +155,14 @@ class SnapshotTests(unittest.TestCase):
       [`    def test_wrong_name(self): pass\n`, 1],
     ]) {
       writeFileSync(releaseModule, releaseClass + fixture);
-      const result = spawnSync('python3', ['-IB', '-', root], {input: runner, encoding: 'utf8'});
+      const result = spawnSync('bash', ['-e', '-c', `
+fixture_root=$1
+python_bin="$(command -v python3)"
+node_bin="$(command -v node)"
+${runner}`, 'fixture', root], {
+        encoding: 'utf8',
+        env: {...process.env, AEGIS_PLATFORM_GATE_AMBIENT: 'discard'},
+      });
       assert.equal(result.status, expected, result.stderr || result.error?.message);
       assert.match(result.stderr, /Ran 5 tests/u);
       if (expected) assert.match(result.stderr, /must run and pass without skips/u);

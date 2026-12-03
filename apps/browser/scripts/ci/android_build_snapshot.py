@@ -18,11 +18,13 @@ if __package__:
     from .android_cipd import check_site_lock, site_lock_mode, trusted_build_directory
     from .android_cipd import read_package_pins, require_free_space, required_packages, verify_installation
     from .android_cipd import private_member, site_coordination, site_coordination_id, staging_space
+    from .android_cipd import require_registered_mount_view, require_sync_solutions
 else:
     from android_cipd import private_job_directory, require_external_snapshot, source_git_command, source_query
     from android_cipd import check_site_lock, site_lock_mode, trusted_build_directory
     from android_cipd import read_package_pins, require_free_space, required_packages, verify_installation
     from android_cipd import private_member, site_coordination, site_coordination_id, staging_space
+    from android_cipd import require_registered_mount_view, require_sync_solutions
 
 
 def git_environment():
@@ -313,6 +315,21 @@ def private_packaging_required(site, output, parent):
     return bool(parent)
 
 
+def private_output_selector(site, source, output):
+    """Map a physical registered APK output key to its stable registry selector."""
+    if (source not in (site / 'src', site / 'src.next') or output.parent != source / 'out'
+            or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', output.name)
+            or '..' in output.name):
+        raise ValueError('Private Android OUT_DIR must be a safe physical direct child of src/out or src.next/out')
+    canonical = site / 'src/out' / output.name
+    paths = (output,) if output == canonical else (output, canonical)
+    if any(path.resolve() != path for path in paths):
+        raise ValueError('Private Android OUT_DIR must be a physical direct child of the registered output directory')
+    require_registered_mount_view(site, *paths, subtrees=True)
+    require_sync_solutions(site, [path.relative_to(site).as_posix() for path in paths])
+    return canonical
+
+
 def finish_private_retirement(site, output):
     path = private_provenance_path(site, output)
     if os.path.lexists(path):
@@ -368,9 +385,8 @@ def require_unused_output(site, output, parent):
 def resolve_private_identity(site, output, parent, *, descriptor=8):
     """Resolve selectors through live protected provenance, never supplied JSON."""
     held_mode = site_lock_mode(site, descriptor)  # Inspect only; never convert the lease.
-    relative = output.relative_to(site / 'src/out')
-    if len(relative.parts) != 1 or output.resolve() != output:
-        raise ValueError('Private identity output must be a physical direct child of src/out')
+    # Identity callers must use the stable selector passed to the registry.
+    output = private_output_selector(site, site / 'src', output)
     site_coordination(site, required=True, protected=True)
     record = retained_snapshot(site, output, parent)
     job = Path(record['job'])

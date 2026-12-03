@@ -843,21 +843,32 @@ COORDINATION_PREFIX = '.aegis-producer-site-'
 SITE_REGISTRATION = '.aegis-android-site.json'
 
 
-def site_registration(site):
+def android_site_evidence(site):
+    return (os.path.lexists(site / '.aegis-android-sync-architecture')
+            or any(entry.name.startswith((COORDINATION_PREFIX, RESERVATION_PREFIX,
+                                          '.aegis-private-build-')) for entry in site.iterdir())
+            or any(legacy_delivery_run(site / checkout / 'out') is not None
+                   for checkout in ('src', 'src.next')))
+
+
+def site_registration(site, *, android=True):
     """Read administrator-owned registration, never source-supplied metadata.
 
     Inodes survive a remount of the same filesystem; device numbers need not.
     The protected ancestry and sticky semantics protect the registration and
     both persistent names, including through a whole-site bind alias.
+    Generic callers allow unregistered split ownership at desktop-only sites.
     """
     site = Path(site).resolve(strict=True)
     path = site / SITE_REGISTRATION
     source = site / 'src'
     source_uid = source.lstat().st_uid if source.exists() else site.stat().st_uid
     if not os.path.lexists(path):
-        if site.stat().st_uid != source_uid:
+        # An administrator-owned desktop site can have a developer-owned src.
+        # The generic flock itself is not evidence of Android provisioning.
+        if site.stat().st_uid != source_uid and (android or android_site_evidence(site)):
             raise ValueError('Have the CI administrator restore the protected Android site registration')
-        return None  # Existing single-account jobs may still drain.
+        return None
     root = site.stat()
     # UID 0 is the explicit administrator trust anchor for an upgraded site.
     # Merely being a different UID from the donor does not confer that trust.
@@ -898,9 +909,9 @@ def site_registration(site):
     return registration
 
 
-def site_coordination(site, *, required=False, protected=False):
+def site_coordination(site, *, required=False, protected=False, android=True):
     site = site.resolve(strict=True)
-    registration = site_registration(site)
+    registration = site_registration(site, android=android or required or protected)
     if protected and registration is None:
         raise ValueError('FORMAL private builds require protected split-account Android site coordination; ask the CI administrator to provision it')
     candidates = list(site.glob(COORDINATION_PREFIX + '*'))
@@ -962,34 +973,26 @@ def consume_android_number(site, number, version, run_id, descriptor):
             os.unlink(temporary)
 
 
-def site_reservation_roots(site):
+def site_reservation_roots(site, *, android=True):
     site = site.resolve(strict=True)
-    coordination = site_coordination(site)
+    coordination = site_coordination(site, android=android)
     return (site,) if coordination == site else (site, coordination)
 
 
 def candidate_lock_path(site, *, android=False):
     """Resolve the common build lock for desktop callers and Android candidates."""
     site = Path(site).resolve(strict=True)
-    # A desktop-only site can have an administrator-owned parent and a
-    # developer-owned src. A generic Chromium flock is not Android evidence.
-    # Registration and Android lifecycle state always take the strict path.
-    if (not android and not os.path.lexists(site / SITE_REGISTRATION)
-            and not os.path.lexists(site / '.aegis-android-sync-architecture')
-            and not any(entry.name.startswith((COORDINATION_PREFIX, RESERVATION_PREFIX,
-                                               '.aegis-private-build-')) for entry in site.iterdir())):
-        return site / '.aegis-ci-lock'
-    coordination = site_coordination(site)
+    coordination = site_coordination(site, android=android)
     if coordination != site and os.path.lexists(site / '.aegis-ci-lock'):
         raise ValueError('A legacy Chromium candidate lock is still present')
     return coordination / '.aegis-ci-lock'
 
 
-def require_unreserved_checkout(site, *, checkout='src'):
+def require_unreserved_checkout(site, *, checkout='src', android=True):
     """Call under the site lock before changing the active checkout or its sources."""
     # A non-recursive bind of the entire site still sees these entries even
     # when src/out is on a separate mount. Ignore unrelated run directories.
-    for root in site_reservation_roots(site):
+    for root in site_reservation_roots(site, android=android):
         if os.path.lexists(root / '.aegis-ci-lock'):
             raise ValueError('Another Chromium candidate operation requires its existing checkout lock')
         with os.scandir(root) as markers:
@@ -998,7 +1001,12 @@ def require_unreserved_checkout(site, *, checkout='src'):
                     run_id = marker.name[len(RESERVATION_PREFIX):].split('-', 1)[0]
                     raise ValueError(f'Chromium checkout is reserved for Android delivery run {run_id} until retirement')
     # Retain the owned outputs and interrupted cleanup names of older runners.
-    out = site / checkout / 'out'
+    run_id = legacy_delivery_run(site / checkout / 'out')
+    if run_id is not None:
+        raise ValueError(f'Chromium checkout is reserved for Android delivery run {run_id} until retirement')
+
+
+def legacy_delivery_run(out):
     try:
         entries = os.scandir(out)
     except FileNotFoundError:
@@ -1013,17 +1021,16 @@ def require_unreserved_checkout(site, *, checkout='src'):
                 except FileNotFoundError:
                     continue
             if pending or retiring:
-                run_id = (pending or retiring).group(1)
-                raise ValueError(f'Chromium checkout is reserved for Android delivery run {run_id} until retirement')
+                return (pending or retiring).group(1)
 
 
 def read_site(site):
     return chromium_site_lock(site, exclusive=False)
 
 
-def open_site_lock(site, *, exclusive=False, create=False):
+def open_site_lock(site, *, exclusive=False, create=False, android=True):
     """Open existing locks without O_CREAT (including protected sticky roots)."""
-    registration = site_registration(site)
+    registration = site_registration(site, android=android)
     lock = site / '.aegis-cipd.lock'
     flags = os.O_NONBLOCK | os.O_NOFOLLOW
     access = os.O_RDWR if exclusive else os.O_RDONLY
@@ -1041,8 +1048,8 @@ def open_site_lock(site, *, exclusive=False, create=False):
         except FileNotFoundError as error:
             if not create or registration is not None:
                 raise ValueError(f'Have the sync account provision the Chromium site lock: {lock}') from error
-            # Only the exclusive creator of a confirmed legacy site may create.
-            if site_registration(site) is not None:
+            # An unregistered site may create a lock under its normal directory permissions.
+            if site_registration(site, android=android) is not None:
                 raise ValueError('Registered Chromium site requires its existing lock')
             try:
                 descriptor = os.open(lock, flags | access | os.O_CREAT | os.O_EXCL, 0o666)
@@ -1052,7 +1059,7 @@ def open_site_lock(site, *, exclusive=False, create=False):
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise ValueError(f'Invalid Chromium site lock: {lock}')
-        check_site_lock(site, descriptor)
+        check_site_lock(site, descriptor, android=android)
         return descriptor
     except BaseException:
         os.close(descriptor)
@@ -1074,7 +1081,7 @@ def site_lock_mode(site, descriptor):
 
 
 @contextmanager
-def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True, inspect_git=True):
+def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True, inspect_git=True, android=True):
     # Keep the same lock inode across syncs, including on Linux NFS mounts.
     if os.name != 'posix':
         yield None
@@ -1082,7 +1089,7 @@ def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True, inspect_
     import fcntl
     lock = site / '.aegis-cipd.lock'
     try:
-        descriptor = open_site_lock(site, exclusive=exclusive, create=exclusive and create)
+        descriptor = open_site_lock(site, exclusive=exclusive, create=exclusive and create, android=android)
     except ValueError as error:
         if exclusive and not create and isinstance(error.__cause__, FileNotFoundError):
             raise ValueError(f'Use the registered producer site with its existing Chromium lock: {site}') from error
@@ -1103,7 +1110,7 @@ def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True, inspect_
                 if remaining <= 0:
                     raise
                 time.sleep(min(1, remaining))
-        check_site_lock(site, descriptor)
+        check_site_lock(site, descriptor, android=android)
         if exclusive:
             require_writable_site(site, inspect_git=inspect_git)
         yield descriptor
@@ -1111,8 +1118,8 @@ def chromium_site_lock(site, *, exclusive, wait_seconds=0, create=True, inspect_
         os.close(descriptor)
 
 
-def check_site_lock(site, descriptor):
-    site_registration(site)
+def check_site_lock(site, descriptor, *, android=True):
+    site_registration(site, android=android)
     if descriptor is None:
         return
     site = site.resolve(strict=True)

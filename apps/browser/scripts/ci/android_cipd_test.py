@@ -140,6 +140,74 @@ class ProtectedCoordinationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'restore the protected'):
             cipd.candidate_lock_path(self.site, android=True)
 
+    def test_generic_site_lease_accepts_desktop_split_ownership_and_keeps_the_lock(self):
+        import fcntl
+
+        self.registration.unlink()
+        self.counter.unlink()
+        self.coordination.rmdir()
+        # An ordinary output with a delivery-shaped name is not a reservation.
+        (self.source / 'out/AegisAndroidDelivery-41-1').mkdir(parents=True)
+        inode = self.lock.stat().st_ino
+        with cipd.chromium_site_lock(self.site, exclusive=True, android=False) as fd:
+            self.assertEqual(os.fstat(fd).st_ino, inode)
+            cipd.require_unreserved_checkout(self.site, android=False)
+            with self.lock.open('rb') as other, self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(ValueError, 'restore the protected'):
+                cipd.check_site_lock(self.site, fd)
+            candidate = self.site / '.aegis-ci-lock'
+            candidate.mkdir()
+            with self.assertRaisesRegex(ValueError, 'candidate operation'):
+                cipd.require_unreserved_checkout(self.site, android=False)
+
+        self.lock.unlink()
+        with cipd.chromium_site_lock(self.site, exclusive=True, android=False) as fd:
+            self.assertTrue(os.path.samestat(os.fstat(fd), self.lock.stat()))
+
+    def test_generic_site_lease_rejects_missing_registration_with_android_evidence(self):
+        with cipd.chromium_site_lock(self.site, exclusive=True, android=False):
+            cipd.require_unreserved_checkout(self.site, android=False)
+            reservation = self.coordination / (cipd.RESERVATION_PREFIX + '41-active')
+            reservation.touch()
+            with self.assertRaisesRegex(ValueError, 'delivery run 41'):
+                cipd.require_unreserved_checkout(self.site, android=False)
+            reservation.unlink()
+        self.registration.unlink()
+        with self.assertRaisesRegex(ValueError, 'restore the protected'):
+            cipd.open_site_lock(self.site, android=False)
+        self.counter.unlink()
+        self.coordination.rmdir()
+        self.lock.unlink()
+
+        markers = (self.site / '.aegis-android-sync-architecture',
+                   self.site / (cipd.RESERVATION_PREFIX + '41-active'),
+                   self.site / '.aegis-private-build-AegisAndroid.json',
+                   self.source / 'out/AegisAndroidDelivery-41-1/.aegis-producer',
+                   self.site / ('src.next/out/.AegisAndroidDelivery-41-1.retiring-' + 'a' * 40))
+        for marker in markers:
+            with self.subTest(marker=marker):
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.symlink_to('missing')
+                try:
+                    with self.assertRaisesRegex(ValueError, 'restore the protected'):
+                        cipd.open_site_lock(self.site, exclusive=True, create=True, android=False)
+                    self.assertFalse(self.lock.exists())
+                    with self.assertRaisesRegex(ValueError, 'restore the protected'):
+                        cipd.require_unreserved_checkout(self.site, android=False)
+                finally:
+                    marker.unlink()
+
+    def test_generic_site_lease_rejects_invalid_registration(self):
+        self.registration.unlink()
+        self.registration.symlink_to('missing')
+        with self.assertRaisesRegex(ValueError, 'registration must be protected'):
+            cipd.open_site_lock(self.site, android=False)
+        self.registration.unlink()
+        self.registration.write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'Invalid protected Android site registration'):
+            cipd.require_unreserved_checkout(self.site, android=False)
+
     def test_registered_packaging_with_missing_proof_requires_explicit_private_root(self):
         from android_build_snapshot import private_packaging_required
 
@@ -180,6 +248,136 @@ class ProtectedCoordinationTests(unittest.TestCase):
                             self.overrides.pop(path)
                         else:
                             self.overrides[path] = previous
+
+
+@unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() == 0,
+                     'isolated Linux root fixture uses real administrator and developer UIDs')
+class DesktopSiteRealUidTests(unittest.TestCase):
+    def test_split_owner_build_apply_and_gtests_keep_the_site_lease(self):
+        with tempfile.TemporaryDirectory(prefix='aegis-desktop-site-') as directory:
+            root = Path(directory).resolve()
+            root.chmod(0o755)
+            developer, builder, shared_group = 24001, 24002, 24003
+            site = root / 'site'
+            site.mkdir()
+            os.chown(site, 0, shared_group)
+            site.chmod(0o2775)
+            source = site / 'src'
+            home = root / 'home'
+            for path in (source, home):
+                path.mkdir()
+                os.chown(path, developer, developer)
+
+            repo = Path(cipd.__file__).resolve().parents[4]
+            drivers = root / 'driver'
+            scripts = drivers / 'apps/browser/scripts'
+            args = scripts.parent / 'args/aegis.gn'
+            driver = drivers / 'scripts/dev/chromium_access_gtests.py'
+            for target in (scripts / 'common.sh', scripts / 'build.sh', scripts / 'apply-patches.sh',
+                           scripts / 'ci/android_cipd.py', driver):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(repo / target.relative_to(drivers), target)
+            args.parent.mkdir()
+            args.touch()
+
+            tools = root / 'bin'
+            tools.mkdir()
+            probe = tools / 'probe'
+            probe.write_text('''#!/usr/bin/env python3
+import fcntl, os, sys
+from pathlib import Path
+with (Path(os.environ['CHROMIUM_ROOT']) / '.aegis-cipd.lock').open('rb') as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        sys.exit('expected an exclusive Chromium site lease')
+print('exclusive lease held')
+''')
+            probe.chmod(0o755)
+            for tool in ('gn', 'autoninja'):
+                (tools / tool).symlink_to(probe)
+
+            pin = root / 'pin'
+            series = root / 'series'
+            series.touch()
+            env = {'PATH': os.environ['PATH'], 'HOME': str(home), 'LC_ALL': 'C',
+                   'CHROMIUM_ROOT': str(site), 'DEPOT_TOOLS_DIR': str(tools),
+                   'AEGIS_COMMIT_FILE': str(pin), 'AEGIS_SERIES_FILE': str(series)}
+
+            def run(*argv):
+                return subprocess.run(argv, cwd=root, env=env, user=developer, group=developer,
+                                      extra_groups=[shared_group], capture_output=True, timeout=20)
+
+            def git(*argv):
+                result = run('git', '-C', str(source), *argv)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout
+
+            git('init', '-q')
+            git('-c', 'user.email=fixture@example.invalid', '-c', 'user.name=Fixture',
+                '-c', 'commit.gpgSign=false', 'commit', '-qm', 'fixture', '--allow-empty')
+            pin.write_bytes(git('rev-parse', 'HEAD'))
+
+            build = ('bash', str(scripts / 'build.sh'))
+            apply = ('bash', str(scripts / 'apply-patches.sh'))
+            gtests = (sys.executable, '-IB', '-c', '''
+import runpy, sys
+from pathlib import Path
+from unittest.mock import patch
+driver = runpy.run_path(sys.argv[1])
+def checkout(_options, src):
+    lock = driver['acquire_lock'](src)
+    try:
+        print(driver['run_process']([sys.argv[2]]).stdout, end='')
+    finally:
+        lock.rmdir()
+with patch.dict(driver['execute'].__globals__, execute_checkout=checkout):
+    driver['execute'](None)
+''', str(driver), str(probe))
+
+            lock = site / '.aegis-cipd.lock'
+            lock.touch()
+            os.chown(lock, 0, shared_group)
+            lock.chmod(0o660)
+            for argv, receipt in ((build, b'exclusive lease held'), (apply, b'Checkout OK'),
+                                  (gtests, b'exclusive lease held')):
+                with self.subTest(command=argv[-1]):
+                    inode = lock.stat().st_ino
+                    result = run(*argv)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(receipt, result.stdout)
+                    self.assertEqual(lock.stat().st_ino, inode)
+            lock.unlink()
+            result = run(*build)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(lock.stat().st_uid, developer)
+            os.chown(lock, 0, shared_group)
+            lock.chmod(0o660)
+
+            # A split-account Android site must fail closed when registration is lost.
+            site.chmod(0o2755)
+            coordination = site / (cipd.COORDINATION_PREFIX + 'a' * 32)
+            coordination.mkdir()
+            os.chown(coordination, builder, shared_group)
+            coordination.chmod(0o750)
+            for argv in (build, apply, gtests):
+                result = run(*argv)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(b'restore the protected Android site registration', result.stderr)
+
+            registration = site / cipd.SITE_REGISTRATION
+            registration.write_text(json.dumps({'schemaVersion': 1, 'siteId': 'a' * 32,
+                                                 'syncUid': developer, 'buildUid': builder,
+                                                 'coordinationInode': coordination.stat().st_ino,
+                                                 'lockInode': lock.stat().st_ino}))
+            reservation = coordination / (cipd.RESERVATION_PREFIX + '41-active')
+            reservation.touch()
+            for argv in (build, apply, gtests):
+                result = run(*argv)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(b'delivery run 41', result.stderr)
 
 
 @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() == 0,
@@ -1450,8 +1648,9 @@ class AndroidCipdTests(unittest.TestCase):
               patch.object(Path, 'stat', stat_entry)):
             with cipd.read_site(self.site) as fd:
                 mounts.append((b'99:1', Path('/'), producer_lock))
-                with self.assertRaisesRegex(ValueError, 'registered Android mount view'):
-                    cipd.check_site_lock(self.site, fd)
+                for android in (True, False):
+                    with self.assertRaisesRegex(ValueError, 'registered Android mount view'):
+                        cipd.check_site_lock(self.site, fd, android=android)
             with self.assertRaisesRegex(ValueError, 'registered Android mount view'), cipd.read_site(self.site):
                 self.fail('accepted the underlying lock')
 
@@ -3475,10 +3674,10 @@ class SiteLockOpenTests(unittest.TestCase):
             lock.touch()
             original = cipd.check_site_lock
 
-            def replaced(path, descriptor):
+            def replaced(path, descriptor, **kwargs):
                 lock.rename(site / 'old-lock')
                 lock.touch()
-                original(path, descriptor)
+                original(path, descriptor, **kwargs)
 
             with patch.object(cipd, 'check_site_lock', side_effect=replaced):
                 with self.assertRaisesRegex(ValueError, 'lock changed'):

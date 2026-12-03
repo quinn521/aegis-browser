@@ -317,31 +317,24 @@ select_android_source() {
   if ! selection="$(python3 -ISB - "$ROOT_DIR" "$CHROMIUM_ROOT" "$requested_root" \
     "${OUT_DIR:-$CHROMIUM_ROOT/src/out/AegisAndroid}" "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" <<'PYTHON'
 import json
-import os
 from pathlib import Path
 import sys
 
 browser, site = map(Path, sys.argv[1:3])
-requested, output = (Path(os.path.abspath(value)) for value in sys.argv[3:5])
+requested, output = (Path.cwd() / value for value in sys.argv[3:5])
 parent = sys.argv[5]
 sys.path.insert(0, str(browser / 'scripts/ci'))
-from android_build_snapshot import private_retirement_preflight, retained_snapshot
-from android_cipd import check_site_lock
+from android_build_snapshot import resolve_private_identity
 
 # Match the build/package output key when CHROMIUM_ROOT is a logical alias.
 if output.is_relative_to(requested / 'src/out'):
     output = site / output.relative_to(requested)
-if output.parent != site / 'src/out' or output.resolve() != output:
-    raise ValueError('Android status OUT_DIR must select a physical direct child of src/out')
-check_site_lock(site, 8)
-if private_retirement_preflight(site, output, parent) is None:
-    raise ValueError('Android status requires live retained private provenance')
-record = retained_snapshot(site, output, parent)
+identity = resolve_private_identity(site, output, parent)
 pin = json.loads((browser / 'ci-pins/android.json').read_bytes())
 patches = (browser / pin['patchDirectory']).resolve(strict=True)
 if not patches.is_relative_to(browser):
     raise ValueError('Android patches must be inside the browser directory')
-print(Path(record['job']) / 'src', record['privateOutput'], pin['version'], pin['commit'], patches, sep='\n')
+print(identity['source'], identity['output'], pin['version'], pin['commit'], patches, sep='\n')
 PYTHON
 )"; then
     return 1

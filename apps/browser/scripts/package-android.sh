@@ -75,7 +75,8 @@ PYTHON
 fi
 snapshot_output=""
 if [[ -n "$packaging_site" ]]; then
-  OUT="$(python3 -ISB - "$OUT" "$SRC" <<'PY'
+  selected_output="$OUT"
+  OUT="$(python3 -ISB - "$selected_output" "$SRC" <<'PY'
 import os
 from pathlib import Path
 import sys
@@ -88,20 +89,22 @@ PY
 )"
   # The builder-owned record selects private packaging even if the caller lost
   # its root variable and a stale public APK still exists.
-  private_record="$(python3 - "$ROOT_DIR/scripts/ci" "$packaging_site" "$OUT" "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" <<'PY'
+  snapshot_output="$(python3 -ISB - "$ROOT_DIR/scripts/ci" "$packaging_site" "$SRC" \
+    "$selected_output" "$OUT" "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" <<'PY'
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
-from android_build_snapshot import private_packaging_required
-private = private_packaging_required(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
-print('private' if private else 'legacy')
+from android_build_snapshot import private_output_selector, private_packaging_required
+
+site, source, selected, output = map(Path, sys.argv[2:6])
+if private_packaging_required(site, output, sys.argv[6]):
+    print(private_output_selector(site, source, Path.cwd() / selected))
 PY
 )"
 fi
-if [[ -n "$packaging_site" && "$private_record" == private ]]; then
-  snapshot_output="$OUT"
+if [[ -n "$snapshot_output" ]]; then
   resolve_snapshot() {
-    python3 "$ROOT_DIR/scripts/ci/android_build_snapshot.py" --site "$packaging_site" \
+    python3 -B "$ROOT_DIR/scripts/ci/android_build_snapshot.py" --site "$packaging_site" \
       --output "$snapshot_output" --parent "$AEGIS_ANDROID_PRIVATE_BUILD_ROOT" --resolve "$1"
   }
   SRC="$(resolve_snapshot source)"
@@ -181,8 +184,11 @@ if [[ -d "$DIST_ROOT" ]] && \
   exit 1
 fi
 require_distribution_path() {
-  python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$DIST_ROOT" \
-    "$caller_source" "$SRC" "$OUT" "$APK_DIR" "$APK_SRC" <<'PY'
+  local -a protected_paths=("$caller_source" "$SRC" "$OUT" "$APK_DIR" "$APK_SRC")
+  if [[ -n "$snapshot_output" && -d "$packaging_site/src" ]]; then
+    protected_paths+=("$packaging_site/src")
+  fi
+  python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$DIST_ROOT" "${protected_paths[@]}" <<'PY'
 from pathlib import Path
 from runpy import run_path
 import sys
