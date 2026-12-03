@@ -120117,91 +120117,91 @@
         }
       }
     },
-    "未知": {
+    "全球": {
       "extractionState": "manual",
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Unbekannt"
+            "value": "Weltweit"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Unknown"
+            "value": "Global"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Desconocido"
+            "value": "Mundial"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Inconnu"
+            "value": "Monde entier"
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tidak diketahui"
+            "value": "Seluruh dunia"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sconosciuto"
+            "value": "Globale"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "不明"
+            "value": "全世界"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "알 수 없음"
+            "value": "전 세계"
           }
         },
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tidak diketahui"
+            "value": "Seluruh dunia"
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Desconhecido"
+            "value": "Mundial"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "ไม่ทราบ"
+            "value": "ทั่วโลก"
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Không xác định"
+            "value": "Toàn cầu"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "未知"
+            "value": "全球"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "未知"
+            "value": "全球"
           }
         }
       }

@@ -53,12 +53,12 @@ struct AccessNetworkCountryLink<Destination: View>: View {
 
     var body: some View {
         let country = AccessNetworkCountryPresentation(countryCode: hostStores.networkCountryCode(for: tab), locale: locale)
-        let name = country?.name ?? AegisLocalization.string("未知")
+        let name = country?.name ?? AegisLocalization.string("全球")
         NavigationLink {
             destination
         } label: {
             LabeledContent("网络环境") {
-                Text(verbatim: country?.text ?? name)
+                Text(verbatim: country?.text ?? AccessNetworkCountryPresentation.globalSymbol + " " + name)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                     .truncationMode(.tail)

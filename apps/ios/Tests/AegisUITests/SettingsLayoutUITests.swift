@@ -565,7 +565,7 @@ final class SettingsLayoutUITests: XCTestCase {
         let regionLink = app.buttons["regional-region-link"]
         XCTAssertTrue(reveal(regionLink, app))
         XCTAssertEqual(regionLink.label, "网络环境")
-        XCTAssertEqual(regionLink.value as? String, "未知")
+        XCTAssertEqual(regionLink.value as? String, "全球")
         let pending = app.descendants(matching: .any)["regional-region-pending"].firstMatch
         XCTAssertTrue(pending.label.contains("待应用"))
         XCTAssertTrue(pending.label.contains("手动选择"))
@@ -1266,9 +1266,10 @@ final class SettingsLayoutUITests: XCTestCase {
         let entry = app.buttons["access-region-link"]
         XCTAssertTrue(reveal(entry, app))
         XCTAssertEqual(entry.label, "网络环境")
-        XCTAssertEqual(entry.value as? String, "未知")
+        XCTAssertEqual(entry.value as? String, "全球")
         XCTAssertFalse(app.descendants(matching: .any)["access-region-status"].exists)
-        let unknownHeight = entry.frame.height
+        let globalHeight = entry.frame.height
+        capture("网络环境-全球-中文默认字号", app)
         entry.tap()
         let status = app.descendants(matching: .any)["access-region-status"].firstMatch
         func detect(_ expected: String) {
@@ -1282,7 +1283,7 @@ final class SettingsLayoutUITests: XCTestCase {
         app.buttons["access-region-cancel"].tap()
         XCTAssertEqual(entry.value as? String, "新加坡", "Name follows the app language, not en_US device formatting")
         XCTAssertEqual(entry.label, "网络环境")
-        XCTAssertLessThanOrEqual(entry.frame.height, unknownHeight + 2, "Country value stays on one line")
+        XCTAssertLessThanOrEqual(entry.frame.height, globalHeight + 2, "Country value stays on one line")
         capture("网络环境-单行国家-中文默认字号", app)
         entry.tap()
         detect("中国大陆以外")
@@ -1320,13 +1321,13 @@ final class SettingsLayoutUITests: XCTestCase {
     func testNetworkCountryEntryClearsAfterFailureAndManualCommit() {
         let app = XCUIApplication()
         app.launchArguments = ["--ui-testing", "--ui-testing-settings", "-AppleLanguages", "(en)", "-AppleLocale", "zh_CN", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
-        app.launchEnvironment["AEGIS_UI_TEST_REGION_SEQUENCE"] = "SG,unavailable,JP"
+        app.launchEnvironment["AEGIS_UI_TEST_REGION_SEQUENCE"] = "XK,unavailable,SG"
         app.launch()
         defer { app.terminate() }
         let entry = app.buttons["access-region-link"]
         XCTAssertTrue(reveal(entry, app))
-        XCTAssertEqual(entry.value as? String, "Unknown")
-        let unknownHeight = entry.frame.height
+        XCTAssertEqual(entry.value as? String, "Global")
+        let globalHeight = entry.frame.height
         func detect(_ expected: String) {
             entry.tap()
             let retry = app.buttons["access-region-retry"]
@@ -1338,20 +1339,20 @@ final class SettingsLayoutUITests: XCTestCase {
             app.buttons["access-region-cancel"].tap()
         }
         detect("Outside mainland China")
-        XCTAssertEqual(entry.value as? String, "Singapore")
-        XCTAssertLessThanOrEqual(entry.frame.height, unknownHeight + 2)
-        capture("Network-country-English-largest-type", app)
+        XCTAssertEqual(entry.value as? String, "Kosovo")
+        XCTAssertLessThanOrEqual(entry.frame.height, globalHeight + 2)
+        capture("Network-country-Kosovo-English-largest-type", app)
         detect("Unable to detect")
-        XCTAssertEqual(entry.value as? String, "Unknown")
+        XCTAssertEqual(entry.value as? String, "Global")
         detect("Outside mainland China")
-        XCTAssertEqual(entry.value as? String, "Japan")
+        XCTAssertEqual(entry.value as? String, "Singapore")
         entry.tap()
         app.buttons["access-region-source-manual"].tap()
         let outside = app.buttons["access-region-outsideMainland"]
         XCTAssertTrue(reveal(outside, app))
         outside.tap()
         app.buttons["access-region-confirm"].tap()
-        XCTAssertEqual(entry.value as? String, "Unknown", "Manual binary selection cannot imply a country")
+        XCTAssertEqual(entry.value as? String, "Global", "Manual binary selection cannot imply a country")
     }
 
     #endif

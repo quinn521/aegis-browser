@@ -354,8 +354,10 @@ final class AccessGeoSiteCacheTests: XCTestCase {
         XCTAssertThrowsError(try parse("{\"country_code\":\"CN\"}"))
         XCTAssertThrowsError(try parse("{\"country_code\":\"XX\"}"))
         XCTAssertThrowsError(try parse("{\"country_code\":\"ß\"}"))
-        XCTAssertThrowsError(try parse("{\"normalized_country_code\":\"EU\"}"))
-        XCTAssertThrowsError(try parse("{\"country_code\":\"UN\"}"))
+        for code in ["EU", "UN", "EZ", "QO", "001"] {
+            XCTAssertThrowsError(try parse("{\"normalized_country_code\":\"\(code)\"}"))
+            XCTAssertThrowsError(try parse("{\"country_code\":\"\(code)\"}"))
+        }
         XCTAssertThrowsError(try parse("null"))
         XCTAssertThrowsError(try parse("{\"normalized_country_code\":\"CN\"}", consistency: "HK"))
         XCTAssertThrowsError(try parse("{\"normalized_country_code\":\"SG\"}", status: 1))
@@ -379,9 +381,56 @@ final class AccessGeoSiteCacheTests: XCTestCase {
             XCTAssertFalse(en.name.unicodeScalars.contains { (0x1F1E6...0x1F1FF).contains($0.value) })
         }
         XCTAssertEqual(AccessNetworkCountryPresentation(countryCode: "SG", locale: Locale(identifier: "en"))?.text, "🇸🇬 Singapore")
-        for code in [nil, "", "XX", "EU", "UN", "ß", "USA"] {
+        let fallback = try XCTUnwrap(AccessNetworkCountryPresentation(countryCode: "AX", locale: Locale(identifier: "en"),
+                                                                    canRenderFlag: { _ in false }))
+        XCTAssertEqual(fallback.name, Locale(identifier: "en").localizedString(forRegionCode: "AX"))
+        XCTAssertEqual(fallback.text, "🌐 " + fallback.name)
+        for code in [nil, "", "XX", "EU", "UN", "EZ", "QO", "001", "ß", "USA"] {
             XCTAssertNil(AccessNetworkCountryPresentation(countryCode: code, locale: Locale(identifier: "en")))
         }
+    }
+
+    func testAppleGeographicalTerritoriesAndAllSupportedCountryLocales() throws {
+        // Deliberately use Apple's full alpha-2 inventory minus known nonterritories,
+        // independently of the production geographical-parent/leaf filter.
+        let organizations = Set(["EU", "UN", "EZ", "QO"])
+        let territories = Locale.Region.isoRegions.map(\.identifier).filter { code in
+            code.utf8.count == 2 && code.utf8.allSatisfy { (65...90).contains($0) }
+                && !organizations.contains(code)
+        }
+        let languages = AegisLanguageFamily.allCases.map(\.rawValue)
+        var rendered: [String: [String: String]] = [:]
+        for code in territories {
+            let detection = try Self.countryDetection(code)
+            XCTAssertEqual(detection.countryCode, code)
+            XCTAssertEqual(detection.region, code == "CN" ? .mainland : .outsideMainland)
+            if code != "CN" {
+                let raw = try AccessNetworkRegionLookup.detection(in: JSONSerialization.data(withJSONObject: [
+                    "code": 0, "data": ["ok": true, "country": "CN", "location": ["country_code": code.lowercased()]]
+                ]))
+                XCTAssertEqual(raw, detection)
+            }
+            let expectedScalars = code.unicodeScalars.map { $0.value - 65 + 0x1F1E6 }
+            var localizedValues: [String: String] = [:]
+            for language in languages {
+                let locale = Locale(identifier: language)
+                let expectedName = try XCTUnwrap(locale.localizedString(forRegionCode: code))
+                XCTAssertFalse(expectedName.isEmpty)
+                XCTAssertNotEqual(expectedName, code)
+                let value = try XCTUnwrap(AccessNetworkCountryPresentation(countryCode: code, locale: locale))
+                XCTAssertEqual(value.name, expectedName)
+                XCTAssertTrue(value.text.hasSuffix(" " + expectedName))
+                let symbol = String(value.text.split(separator: " ", maxSplits: 1)[0])
+                if symbol != "🌐" { XCTAssertEqual(symbol.unicodeScalars.map(\.value), expectedScalars) }
+                localizedValues[language] = value.text
+            }
+            rendered[code] = localizedValues
+        }
+        let attachment = XCTAttachment(data: try JSONSerialization.data(withJSONObject: rendered, options: [.prettyPrinted, .sortedKeys]),
+                                       uniformTypeIdentifier: "public.json")
+        attachment.name = "Apple geographical territories in all app languages"
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     func testCommittedCountryTTLFailurePreviewAndReset() async throws {
