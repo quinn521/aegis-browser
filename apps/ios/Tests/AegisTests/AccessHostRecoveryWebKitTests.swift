@@ -6104,6 +6104,11 @@ extension AccessHostRecoveryWebKitTests {
         defer { window.isHidden = true }
         let navigation = PinnedFixtureNavigation(tab: tab, hosts: hosts, certificate: certificate)
 
+        func targetGETCount(in origin: OriginReceipt, for target: URL) -> Int {
+            let requestLine = "GET \(target.path) "
+            return origin.transcript.components(separatedBy: "\r\n").filter { $0.hasPrefix(requestLine) }.count
+        }
+
         func loadAndWait(for target: URL, in page: BrowserTab, navigation: PinnedFixtureNavigation,
                          origin: OriginReceipt, title: String, seconds: TimeInterval = 12,
                          issue: () throws -> Void) async throws {
@@ -6115,8 +6120,7 @@ extension AccessHostRecoveryWebKitTests {
             }
             let previousDocument = page.liveCommittedDocumentSequence
             let previousFinishes = navigation.finishedDocumentCount
-            let requestLine = "GET \(target.path) "
-            let previousRequests = origin.transcript.components(separatedBy: requestLine).count
+            let previousRequests = targetGETCount(in: origin, for: target)
             _ = attachCurrent()
             try issue()
             try await waitUntil(seconds: seconds, {
@@ -6125,8 +6129,10 @@ extension AccessHostRecoveryWebKitTests {
                     && navigation.finishedDocumentCount > previousFinishes
                     && page.liveCommittedDocumentURL == target && view.url == target
                     && !page.isLoading && !view.isLoading && page.loadingError == nil && view.title == title
-                    && origin.transcript.components(separatedBy: requestLine).count > previousRequests
+                    && targetGETCount(in: origin, for: target) > previousRequests
             }, message: "\(title) must receive a new GET and finish \(target). Error: \(page.loadingError ?? "none")")
+            XCTAssertEqual(targetGETCount(in: origin, for: target) - previousRequests, 1,
+                           "Each completed navigation must deliver exactly one target GET")
         }
 
         XCTAssertEqual(coordinator.websiteAccelerationMode, .manual)
@@ -6172,12 +6178,11 @@ extension AccessHostRecoveryWebKitTests {
             var expectedEpoch = childEpoch
             var expectedAttempt = childAttempt
             if serviceOverride == .reloadBeforeClearing {
-                let priorConnects = managed.authorities.filter { $0 == childAuthority }.count
                 try await loadAndWait(for: landing, in: tab, navigation: navigation, origin: managedOrigin, title: managedTitle) {
                     tab.reload()
                 }
-                XCTAssertGreaterThan(managed.authorities.filter { $0 == childAuthority }.count, priorConnects)
                 XCTAssertFalse(original.authorities.contains(childAuthority))
+                XCTAssertEqual(targetGETCount(in: originalOrigin, for: landing), 0)
                 XCTAssertEqual(tab.parentForProxyLanding(landing), parent.rawValue)
                 expectedEpoch = tab.navigationEpoch
                 expectedAttempt = tab.currentAttemptIDForTests
@@ -6192,31 +6197,34 @@ extension AccessHostRecoveryWebKitTests {
             XCTAssertEqual(tab.currentAttemptIDForTests, expectedAttempt)
         }
 
-        let priorManagedConnects = managed.authorities.filter { $0 == childAuthority }.count
         try await loadAndWait(for: landing, in: tab, navigation: navigation,
                               origin: managedOrigin, title: managedTitle, seconds: 8) {
             tab.reload()
         }
-        XCTAssertGreaterThan(managed.authorities.filter { $0 == childAuthority }.count, priorManagedConnects)
         XCTAssertFalse(original.authorities.contains(childAuthority))
+        XCTAssertEqual(targetGETCount(in: originalOrigin, for: landing), 0)
         XCTAssertEqual(publisher.provisionCount, 1)
+        let priorOriginalConnects = original.authorities.filter { $0 == childAuthority }.count
+        let priorOriginalGETs = targetGETCount(in: originalOrigin, for: landing)
+        let beforeColdLoad = managed.authorities.filter { $0 == childAuthority }.count
+        let beforeColdManagedGETs = targetGETCount(in: managedOrigin, for: landing)
         let cold = browser.newTab()
         try await cold.prepareContentRulesForTests()
         for target in [start, landing] {
             XCTAssertFalse(coordinator.requiresProxy(tab: cold, url: target))
             XCTAssertFalse(coordinator.requiresProxyPreparation(tab: cold, url: target))
         }
-        let priorOriginalConnects = original.authorities.filter { $0 == childAuthority }.count
-        let beforeColdLoad = managed.authorities.filter { $0 == childAuthority }.count
         let coldNavigation = PinnedFixtureNavigation(tab: cold, hosts: hosts, certificate: certificate)
         try await loadAndWait(for: landing, in: cold, navigation: coldNavigation,
                               origin: originalOrigin, title: originalTitle, seconds: 8) {
             cold.load(URLRequest(url: landing, cachePolicy: .reloadIgnoringLocalCacheData))
         }
         XCTAssertGreaterThan(original.authorities.filter { $0 == childAuthority }.count, priorOriginalConnects)
+        XCTAssertEqual(targetGETCount(in: originalOrigin, for: landing) - priorOriginalGETs, 1)
         XCTAssertTrue(cold.websiteDataStore === cold.originalWebsiteDataStore)
         XCTAssertNil(cold.parentForProxyLanding(landing))
         XCTAssertEqual(managed.authorities.filter { $0 == childAuthority }.count, beforeColdLoad)
+        XCTAssertEqual(targetGETCount(in: managedOrigin, for: landing), beforeColdManagedGETs)
 
         browser.switchProfile(to: .privateMode)
         let privateTab = try XCTUnwrap(browser.activeTab)
