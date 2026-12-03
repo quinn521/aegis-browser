@@ -1827,6 +1827,8 @@ private final class PinnedFixtureNavigation: NSObject, WKNavigationDelegate {
     private let hosts: Set<String>
     private let certificate: SecCertificate
     private let leaf: Data
+    private var committedNavigation: WKNavigation?
+    private(set) var finishedDocumentCount = 0
 
     init(tab: BrowserTab, hosts: Set<String>, certificate: SecCertificate) {
         self.tab = tab
@@ -1882,18 +1884,25 @@ private final class PinnedFixtureNavigation: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ view: WKWebView, didCommit navigation: WKNavigation!) {
+        committedNavigation = navigation
         tab.webView(view, didCommit: navigation)
     }
 
     func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
         tab.webView(view, didFinish: navigation)
+        if let navigation, navigation === committedNavigation {
+            committedNavigation = nil
+            finishedDocumentCount += 1
+        }
     }
 
     func webView(_ view: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if navigation === committedNavigation { committedNavigation = nil }
         tab.webView(view, didFailProvisionalNavigation: navigation, withError: error)
     }
 
     func webView(_ view: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if navigation === committedNavigation { committedNavigation = nil }
         tab.webView(view, didFail: navigation, withError: error)
     }
 }
@@ -6053,8 +6062,24 @@ extension AccessHostRecoveryWebKitTests {
     private func verifyCommittedLegacyLanding(managedPort: UInt16, serviceOverride: LandingServiceOverride? = nil) async throws {
         // NWListener cancels asynchronously, so consecutive scenarios use separate port pairs.
         let originalPort = managedPort + 1
-        let managed = AnsweringOpener(body: "<title>Legacy route</title>")
-        let original = AnsweringOpener(finishAfterRecording: true)
+        let parent = try AccessSiteHost("review-legacy.invalid")
+        let child = try AccessSiteHost("www.review-legacy.invalid")
+        let hosts: Set<String> = [parent.rawValue, child.rawValue]
+        let start = try XCTUnwrap(URL(string: "https://\(parent.rawValue)/review-start"))
+        let landing = try XCTUnwrap(URL(string: "https://\(child.rawValue)/review-landing"))
+        let childAuthority = "\(child.rawValue):443"
+        let (managedTLS, certificate) = try fixtureTLSIdentity()
+        let (originalTLS, _) = try fixtureTLSIdentity()
+        let managedTitle = "Managed legacy landing"
+        let originalTitle = "Original legacy landing"
+        let managedOrigin = OriginReceipt(port: 0, body: "<title>\(managedTitle)</title><main>\(managedTitle)</main>", tls: managedTLS)
+        let originalOrigin = OriginReceipt(port: 0, body: "<title>\(originalTitle)</title><main>\(originalTitle)</main>", tls: originalTLS)
+        try await managedOrigin.start()
+        defer { managedOrigin.stop() }
+        try await originalOrigin.start()
+        defer { originalOrigin.stop() }
+        let managed = FixtureOriginTunnels(port: managedOrigin.port, hosts: hosts)
+        let original = FixtureOriginTunnels(port: originalOrigin.port, hosts: hosts)
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         let managedListener = try await makeListener(port: managedPort, tunnels: managed)
         try await managedListener.start(at: now)
@@ -6077,24 +6102,49 @@ extension AccessHostRecoveryWebKitTests {
         try await tab.prepareContentRulesForTests()
         let window = show(tab.webView)
         defer { window.isHidden = true }
+        let navigation = PinnedFixtureNavigation(tab: tab, hosts: hosts, certificate: certificate)
 
-        let parent = try AccessSiteHost("review-legacy.invalid")
-        let child = try AccessSiteHost("www.review-legacy.invalid")
-        let start = try XCTUnwrap(URL(string: "https://\(parent.rawValue)/review-start"))
-        let landing = try XCTUnwrap(URL(string: "https://\(child.rawValue)/review-landing"))
-        let childAuthority = "\(child.rawValue):443"
+        func loadAndWait(for target: URL, in page: BrowserTab, navigation: PinnedFixtureNavigation,
+                         origin: OriginReceipt, title: String, seconds: TimeInterval = 12,
+                         issue: () throws -> Void) async throws {
+            func attachCurrent() -> WKWebView {
+                let view = page.webView
+                if view.navigationDelegate !== navigation { view.navigationDelegate = navigation }
+                attach(view, to: window)
+                return view
+            }
+            let previousDocument = page.liveCommittedDocumentSequence
+            let previousFinishes = navigation.finishedDocumentCount
+            let requestLine = "GET \(target.path) "
+            let previousRequests = origin.transcript.components(separatedBy: requestLine).count
+            _ = attachCurrent()
+            try issue()
+            try await waitUntil(seconds: seconds, {
+                let view = attachCurrent()
+                return page.liveCommittedDocumentSequence != previousDocument
+                    && navigation.finishedDocumentCount > previousFinishes
+                    && page.liveCommittedDocumentURL == target && view.url == target
+                    && !page.isLoading && !view.isLoading && page.loadingError == nil && view.title == title
+                    && origin.transcript.components(separatedBy: requestLine).count > previousRequests
+            }, message: "\(title) must receive a new GET and finish \(target). Error: \(page.loadingError ?? "none")")
+        }
+
         XCTAssertEqual(coordinator.websiteAccelerationMode, .manual)
         XCTAssertFalse(coordinator.requiresProxy(tab: tab, url: start))
         XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: start))
-        tab.loadFromAddressBar(start)
-        try await commitGeoSiteReviewConnect(start, tab: tab, window: window, observer: managed)
+        try await loadAndWait(for: start, in: tab, navigation: navigation, origin: managedOrigin, title: managedTitle) {
+            tab.loadFromAddressBar(start)
+        }
+        XCTAssertTrue(managed.authorities.contains("\(parent.rawValue):443"))
         let entry = try XCTUnwrap(publisher.currentEndpoint)
         XCTAssertEqual(tab.boundHostName, parent.rawValue)
         XCTAssertNil(coordinator.websiteRouteChoice(for: tab))
         XCTAssertEqual(coordinator.registry.endpoint(scopeID: tab.browsingScopeID, host: parent, isPrivate: false), entry)
         let parentStore = tab.websiteDataStore
-        _ = try XCTUnwrap(tab.webView.load(URLRequest(url: landing)))
-        try await commitGeoSiteReviewConnect(landing, tab: tab, window: window, observer: managed)
+        try await loadAndWait(for: landing, in: tab, navigation: navigation, origin: managedOrigin, title: managedTitle) {
+            _ = try XCTUnwrap(tab.webView.load(URLRequest(url: landing)))
+        }
+        XCTAssertTrue(managed.authorities.contains(childAuthority))
         XCTAssertEqual(tab.parentForProxyLanding(landing), parent.rawValue)
         XCTAssertEqual(tab.boundHostName, child.rawValue)
         XCTAssertTrue(coordinator.requiresProxy(tab: tab, url: landing))
@@ -6103,6 +6153,7 @@ extension AccessHostRecoveryWebKitTests {
         XCTAssertFalse(childStore === parentStore)
         let childView = tab.webView
         let childEpoch = tab.navigationEpoch
+        let childAttempt = tab.currentAttemptIDForTests
 
         coordinator.setWebsiteAccelerationMode(.smart, for: tab)
         XCTAssertEqual(coordinator.websiteAccelerationMode, .smart)
@@ -6111,6 +6162,7 @@ extension AccessHostRecoveryWebKitTests {
         XCTAssertTrue(tab.websiteDataStore === childStore)
         XCTAssertTrue(tab.webView === childView)
         XCTAssertEqual(tab.navigationEpoch, childEpoch)
+        XCTAssertEqual(tab.currentAttemptIDForTests, childAttempt)
         XCTAssertTrue(coordinator.requiresProxy(tab: tab, url: landing))
         XCTAssertNil(tab.loadingError)
 
@@ -6118,14 +6170,17 @@ extension AccessHostRecoveryWebKitTests {
             coordinator.setWebsiteRouteChoice(.service, for: tab, displayedHost: child)
             XCTAssertEqual(coordinator.websiteRouteChoice(for: tab), .service)
             var expectedEpoch = childEpoch
+            var expectedAttempt = childAttempt
             if serviceOverride == .reloadBeforeClearing {
                 let priorConnects = managed.authorities.filter { $0 == childAuthority }.count
-                tab.reload()
-                try await commitGeoSiteReviewConnect(landing, tab: tab, window: window, observer: managed,
-                                                      after: priorConnects)
+                try await loadAndWait(for: landing, in: tab, navigation: navigation, origin: managedOrigin, title: managedTitle) {
+                    tab.reload()
+                }
+                XCTAssertGreaterThan(managed.authorities.filter { $0 == childAuthority }.count, priorConnects)
                 XCTAssertFalse(original.authorities.contains(childAuthority))
                 XCTAssertEqual(tab.parentForProxyLanding(landing), parent.rawValue)
                 expectedEpoch = tab.navigationEpoch
+                expectedAttempt = tab.currentAttemptIDForTests
             }
             coordinator.setWebsiteRouteChoice(nil, for: tab, displayedHost: child)
             XCTAssertNil(coordinator.websiteRouteChoice(for: tab))
@@ -6134,20 +6189,17 @@ extension AccessHostRecoveryWebKitTests {
             XCTAssertTrue(tab.webView === childView)
             XCTAssertTrue(tab.websiteDataStore === childStore)
             XCTAssertEqual(tab.navigationEpoch, expectedEpoch)
+            XCTAssertEqual(tab.currentAttemptIDForTests, expectedAttempt)
         }
 
         let priorManagedConnects = managed.authorities.filter { $0 == childAuthority }.count
-        tab.reload()
-        try await waitUntil({
-            self.attach(tab.webView, to: window)
-            return managed.authorities.filter { $0 == childAuthority }.count > priorManagedConnects
-                || original.authorities.contains(childAuthority) || (!tab.isLoading && tab.loadingError != nil)
-        }, message: "The committed legacy landing must remain reloadable in Smart mode")
+        try await loadAndWait(for: landing, in: tab, navigation: navigation,
+                              origin: managedOrigin, title: managedTitle, seconds: 8) {
+            tab.reload()
+        }
         XCTAssertGreaterThan(managed.authorities.filter { $0 == childAuthority }.count, priorManagedConnects)
         XCTAssertFalse(original.authorities.contains(childAuthority))
         XCTAssertEqual(publisher.provisionCount, 1)
-        tab.stop()
-
         let cold = browser.newTab()
         try await cold.prepareContentRulesForTests()
         for target in [start, landing] {
@@ -6156,10 +6208,12 @@ extension AccessHostRecoveryWebKitTests {
         }
         let priorOriginalConnects = original.authorities.filter { $0 == childAuthority }.count
         let beforeColdLoad = managed.authorities.filter { $0 == childAuthority }.count
-        attach(cold.webView, to: window)
-        cold.load(landing)
-        try await waitUntil({ original.authorities.filter { $0 == childAuthority }.count > priorOriginalConnects },
-                            message: "An independent cold tab must use its original store for the same host")
+        let coldNavigation = PinnedFixtureNavigation(tab: cold, hosts: hosts, certificate: certificate)
+        try await loadAndWait(for: landing, in: cold, navigation: coldNavigation,
+                              origin: originalOrigin, title: originalTitle, seconds: 8) {
+            cold.load(URLRequest(url: landing, cachePolicy: .reloadIgnoringLocalCacheData))
+        }
+        XCTAssertGreaterThan(original.authorities.filter { $0 == childAuthority }.count, priorOriginalConnects)
         XCTAssertTrue(cold.websiteDataStore === cold.originalWebsiteDataStore)
         XCTAssertNil(cold.parentForProxyLanding(landing))
         XCTAssertEqual(managed.authorities.filter { $0 == childAuthority }.count, beforeColdLoad)
