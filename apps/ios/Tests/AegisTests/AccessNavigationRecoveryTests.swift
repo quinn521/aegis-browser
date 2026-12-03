@@ -1570,10 +1570,10 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         let firstItem = try XCTUnwrap(history.currentItem), initialBack = history.backList
         let nonce = UUID().uuidString
         // Seed only this document, once. A new document cannot inherit this nonce.
-        let seededNonce = try await view.evaluateJavaScript("""
+        let seededNonce: Any? = try await view.evaluateJavaScript("""
             Object.defineProperty(document, '__aegisHistoryNonce', { value: '\(nonce)' });
             document.__aegisHistoryNonce;
-            """, in: nil, in: .page)
+            """, in: nil, contentWorld: .page)
         XCTAssertEqual(try XCTUnwrap(seededNonce as? String), nonce)
         tab.load(second)
         await waitUntil { tab.committedMainFrameURL == second && !tab.isLoading }
@@ -1611,7 +1611,7 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         XCTAssertEqual(history.forwardList, [secondItem])
         XCTAssertTrue(tab.webView === view)
         XCTAssertTrue(tab.websiteDataStore === store)
-        let restoredState = try await view.evaluateJavaScript("""
+        let restoredState: Any? = try await view.evaluateJavaScript("""
             (() => {
                 try {
                     if (location.href !== '\(first.absoluteString)') return 'invalid';
@@ -1620,7 +1620,7 @@ final class AccessNavigationRecoveryTests: XCTestCase {
                         ? 'preserved-document' : 'invalid';
                 } catch { return 'invalid'; }
             })();
-            """, in: nil, in: .page)
+            """, in: nil, contentWorld: .page)
         let documentState = try XCTUnwrap(restoredState as? String)
         let requests = origin.receivedRequests
         switch documentState {
