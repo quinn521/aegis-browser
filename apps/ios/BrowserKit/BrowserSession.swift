@@ -965,6 +965,9 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         if replayingFailure {
             lastMainFrameFailure = nil
         }
+        // A held history attempt can hand off to a new app-issued document load.
+        // Its policy acknowledgment is `.other`, unlike `go(to:)` history traversal.
+        if attempt.policyType == .backForward { attempt.policyType = nil }
         let recorded = attempt
         deferredDocumentNavigationID = nil
         if let url = request.url {

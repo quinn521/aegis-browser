@@ -1512,7 +1512,7 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         let origin = try PreservingRedirectOrigin(status: 307)
         defer { origin.stop() }
         let root = try await origin.redirectURL().deletingLastPathComponent()
-        let first = root.appendingPathComponent("page"), second = root.appendingPathComponent("next")
+        let first = root.appendingPathComponent("reload-history-page"), second = root.appendingPathComponent("reload-history-next")
         let tab = makeTab()
         let coordinator = OptionalHistoryPreparation()
         coordinator.enabled = false
@@ -1529,6 +1529,8 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         await waitUntil { tab.committedMainFrameURL == second && !tab.isLoading }
         XCTAssertEqual(tab.committedMainFrameURL, second)
         let before = origin.receivedRequests.count
+        XCTAssertEqual(origin.receivedRequests.map(\.method), ["GET", "GET"])
+        XCTAssertEqual(origin.receivedRequests.map(\.target), [first.path, second.path])
         coordinator.onHold = { pending in
             tab.continueWithoutDefaultRoute(pending)
             if detachStore { XCTAssertTrue(tab.detachStoreDuringProxyHold(pending)) }
@@ -1560,7 +1562,7 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         let origin = try PreservingRedirectOrigin(status: 307)
         defer { origin.stop() }
         let root = try await origin.redirectURL().deletingLastPathComponent()
-        let first = root.appendingPathComponent("page"), second = root.appendingPathComponent("next")
+        let first = root.appendingPathComponent("reload-history-page"), second = root.appendingPathComponent("reload-history-next")
         let tab = makeTab()
         let window = try await attachPage(tab, at: first)
         defer { window.isHidden = true; tab.stop() }
@@ -1569,6 +1571,9 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         tab.load(second)
         await waitUntil { tab.committedMainFrameURL == second && !tab.isLoading }
         let secondItem = try XCTUnwrap(history.currentItem)
+        let before = origin.receivedRequests.count
+        XCTAssertEqual(origin.receivedRequests.map(\.method), ["GET", "GET"])
+        XCTAssertEqual(origin.receivedRequests.map(\.target), [first.path, second.path])
         let trace = PageNavigationTrace(tab)
         view.navigationDelegate = trace
         defer { view.navigationDelegate = tab }
@@ -1576,6 +1581,7 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         coordinator.onHold = { pending in
             tab.continueWithoutDefaultRoute(pending)
             XCTAssertTrue(tab.detachStoreDuringProxyHold(pending))
+            XCTAssertEqual(origin.receivedRequests.count, before)
         }
         tab.hostCoordinator = coordinator
         tab.goBack()
@@ -1589,19 +1595,23 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         XCTAssertTrue(tab.webView === view)
         XCTAssertTrue(tab.websiteDataStore === store)
         XCTAssertEqual(coordinator.held.count, 1)
+        XCTAssertEqual(origin.receivedRequests.dropFirst(before).map(\.method), ["GET"])
+        XCTAssertEqual(origin.receivedRequests.dropFirst(before).map(\.target), [first.path])
     }
 
     func testNewExplicitProxyHoldOwnsPendingAfterOptionalHistoryFallback() async throws {
         let origin = try PreservingRedirectOrigin(status: 307)
         defer { origin.stop() }
         let root = try await origin.redirectURL().deletingLastPathComponent()
-        let first = root.appendingPathComponent("page"), second = root.appendingPathComponent("next")
+        let first = root.appendingPathComponent("reload-history-page"), second = root.appendingPathComponent("reload-history-next")
         let tab = makeTab()
         let window = try await attachPage(tab, at: first)
         defer { window.isHidden = true; tab.stop() }
         tab.load(second)
         await waitUntil { tab.committedMainFrameURL == second && !tab.isLoading }
         let view = tab.webView, store = tab.websiteDataStore, before = origin.receivedRequests.count
+        XCTAssertEqual(origin.receivedRequests.map(\.method), ["GET", "GET"])
+        XCTAssertEqual(origin.receivedRequests.map(\.target), [first.path, second.path])
         let coordinator = OptionalHistoryPreparation()
         coordinator.onHold = { pending in
             tab.continueWithoutDefaultRoute(pending)
@@ -1629,6 +1639,8 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         XCTAssertFalse(tab.isLoading)
         XCTAssertNil(tab.loadingError)
         XCTAssertEqual(tab.currentAttemptIDForTests, pending.navigationID)
+        XCTAssertTrue(tab.proxyRecoveryCommitted)
+        XCTAssertEqual(tab.recoveryLoadCount, 1)
         XCTAssertEqual(origin.receivedRequests.dropFirst(before).map(\.method), ["GET"])
         XCTAssertEqual(origin.receivedRequests.dropFirst(before).map(\.target), [first.path])
         XCTAssertFalse(tab.webView === view)
@@ -1639,7 +1651,7 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         let origin = try PreservingRedirectOrigin(status: 307)
         defer { origin.stop() }
         let root = try await origin.redirectURL().deletingLastPathComponent()
-        let first = root.appendingPathComponent("page"), second = root.appendingPathComponent("next")
+        let first = root.appendingPathComponent("reload-history-page"), second = root.appendingPathComponent("reload-history-next")
         let tab = makeTab()
         let window = try await attachPage(tab, at: first)
         defer { window.isHidden = true; tab.stop() }
@@ -1648,6 +1660,8 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         await waitUntil { tab.committedMainFrameURL == second && !tab.isLoading }
         let source = try XCTUnwrap(history.currentItem), back = history.backList, forward = history.forwardList
         let before = origin.receivedRequests.count
+        XCTAssertEqual(origin.receivedRequests.map(\.method), ["GET", "GET"])
+        XCTAssertEqual(origin.receivedRequests.map(\.target), [first.path, second.path])
         let coordinator = OptionalHistoryPreparation()
         coordinator.onHold = { pending in tab.continueWithoutDefaultRoute(pending); tab.stop() }
         tab.hostCoordinator = coordinator
@@ -1672,7 +1686,7 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         let origin = try PreservingRedirectOrigin(status: 307)
         defer { origin.stop() }
         let root = try await origin.redirectURL().deletingLastPathComponent()
-        let first = root.appendingPathComponent("page"), second = root.appendingPathComponent("next")
+        let first = root.appendingPathComponent("reload-history-page"), second = root.appendingPathComponent("reload-history-next")
         let tab = makeTab()
         let window = try await attachPage(tab, at: first)
         defer { window.isHidden = true; tab.stop() }
@@ -1680,6 +1694,9 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         tab.load(second)
         await waitUntil { tab.committedMainFrameURL == second && !tab.isLoading }
         let source = try XCTUnwrap(history.currentItem), back = history.backList, forward = history.forwardList
+        let before = origin.receivedRequests.count
+        XCTAssertEqual(origin.receivedRequests.map(\.method), ["GET", "GET"])
+        XCTAssertEqual(origin.receivedRequests.map(\.target), [first.path, second.path])
         let trace = PageNavigationTrace(tab)
         view.navigationDelegate = trace
         defer { view.navigationDelegate = tab }
@@ -1689,7 +1706,8 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         await waitUntil { coordinator.held.count == 1 && history.currentItem === source && !view.isLoading }
         XCTAssertTrue(history.currentItem === source, "WebKit must restore the source before the expired resume")
         let pending = try XCTUnwrap(coordinator.held.last)
-        let before = origin.receivedRequests.count, policies = trace.requests.count
+        XCTAssertEqual(origin.receivedRequests.count, before)
+        let policies = trace.requests.count
         tab.historyRollbackTimeoutForTesting = .zero
         tab.continueWithoutDefaultRoute(pending)
         // A duplicate callback must not replace the already-expired owner or deadline.
