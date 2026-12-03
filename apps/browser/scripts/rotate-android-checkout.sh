@@ -28,6 +28,7 @@ guards = run_path(sys.argv[1])
 guards["require_writable_site"](root, checkout="src.next")
 guards["require_sync_solutions"](root, ["src.next"])
 guards["require_unreserved_checkout"](root, checkout="src.next")
+guards["require_rotation_registrations"](root)
 if not os.path.samestat(os.fstat(8), os.lstat(".aegis-cipd.lock")):
     raise SystemExit("Chromium site lock changed before rotation")
 

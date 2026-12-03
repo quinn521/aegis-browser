@@ -278,6 +278,14 @@ prepare_vpython_network() {
   source "$ROOT_DIR/scripts/fix-vpython-network.sh" 8>&- 9>&-
 }
 
+run_sync_tool() {
+  if [[ "$host_os" == Linux && -n "${AEGIS_ANDROID_GCLIENT_RUNNER:-}" ]]; then
+    "$AEGIS_ANDROID_GCLIENT_RUNNER" "$@"
+  else
+    "$@"
+  fi
+}
+
 probe_gclient_architecture() (
   local probe
   probe="$(mktemp -d "${TMPDIR:-/tmp}/aegis-gclient-host.XXXXXX")" || return
@@ -285,11 +293,11 @@ probe_gclient_architecture() (
   write_gclient_host_probe "$probe" || return
   cd "$probe" || return
   # Evaluate Chromium's host_cpu with the same gclient launcher used for sync.
-  GCLIENT_FILE=.gclient gclient getdep --var=aegis_sync_host
+  GCLIENT_FILE=.gclient run_sync_tool gclient getdep --var=aegis_sync_host
 )
 
 probe_site_config() {
-  GCLIENT_FILE="$1" gclient getconfig
+  GCLIENT_FILE="$1" run_sync_tool gclient getconfig
 }
 
 read_sync_profile() {
@@ -412,21 +420,9 @@ print(profile)
 
 sync_checkout() {
   require_current_site || return
-  # Ask the selected gclient for its effective dependency graph. Plain revinfo
-  # reads DEPS with the same host, target and custom variables as sync.
-  GCLIENT_FILE="$config_name" gclient revinfo --output-json=- | python3 -ISB -c 'from pathlib import Path
-from runpy import run_path
-import json, sys
-checks = run_path(sys.argv[1])
-site = Path.cwd()
-graph = json.load(sys.stdin)
-if not isinstance(graph, dict) or "src" not in graph:
-    sys.exit("Incomplete gclient dependency graph before sync")
-checks["require_sync_solutions"](site, (name.partition(":")[0] for name in graph))
-checks["require_previous_sync_paths"](site, sys.argv[2])' \
-    "$ROOT_DIR/scripts/ci/android_cipd.py" "$config_name" || return
-  require_current_site || return
-  gclient sync --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"
+  GCLIENT_FILE="$config_name" PYTHONDONTWRITEBYTECODE=1 run_sync_tool vpython3 \
+    -vpython-spec "$DEPOT_TOOLS_DIR/vpython.toml" -I -B "$ROOT_DIR/scripts/ci/gclient_sync.py" \
+    "$DEPOT_TOOLS_DIR" "$tool_arch" --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"
 }
 
 run_fetch() {
@@ -456,7 +452,7 @@ run_fetch() {
   local tool_arch="" expected_arch gperf_package profile=desktop probe_result sync_profile
   if [[ "$host_os" == Linux ]]; then
     run_gclient_with_retries 'CIPD platform probe' capture_probe_output \
-      cipd expand-package-name 'infra/3pp/tools/gperf/${platform}'
+      run_sync_tool cipd expand-package-name 'infra/3pp/tools/gperf/${platform}'
     gperf_package="$probe_result"
     case "$host_arch:$gperf_package" in
       *:infra/3pp/tools/gperf/linux-amd64)

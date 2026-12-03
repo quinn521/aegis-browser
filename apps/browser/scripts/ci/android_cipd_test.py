@@ -303,6 +303,77 @@ class AndroidCipdTests(unittest.TestCase):
               patch.object(cipd, 'linux_mounts', return_value=[(dev, Path('/'), out)])):
             cipd.require_writable_site(self.site)
 
+    @unittest.skipUnless(os.name == 'posix', 'Linux mount ownership')
+    def test_subtree_mount_needs_its_original_parent_in_view(self):
+        out = self.source / 'out'
+        out.mkdir()
+        dev = f'{os.major(out.stat().st_dev)}:{os.minor(out.stat().st_dev)}'.encode()
+        unknown = Path('/unexposed/site/src/out')
+        with self.assertRaisesRegex(ValueError, 'mounted from outside'):
+            cipd.require_sync_solutions(self.site, ['src/out'], mounts=[(dev, unknown, out)])
+        # A view exposing the actual parent establishes that the subtree is
+        # mounted back under the original site and name.
+        owned = [(dev, self.site, self.site), (dev, out, out)]
+        cipd.require_sync_solutions(self.site, ['src/out'], mounts=owned)
+        cipd.require_sync_solutions(self.site, ['src/out'], mounts=[(dev, Path('/'), out)])
+
+    def test_guard_checks_each_recursive_deps_before_conversion(self):
+        from types import SimpleNamespace
+        from gclient_sync import guard_dependencies
+
+        events = []
+        class Dependency:
+            root = SimpleNamespace(root_dir=str(self.site))
+
+            def _deps_to_objects(self, deps, relative):
+                events.append(('convert', list(deps)))
+                return ['converted']
+
+        def inspect(site, names):
+            self.assertEqual(site, self.site)
+            events.append(('check', names))
+            if 'src/nested/pending' in names:
+                raise ValueError('fixture requires approval')
+
+        guard_dependencies(SimpleNamespace(Dependency=Dependency), inspect)
+        dep = Dependency()
+        with patch.object(Path, 'cwd', return_value=self.site):
+            self.assertEqual(dep._deps_to_objects({'src/nested': {}, 'src/disabled': None}, False), ['converted'])
+            with self.assertRaisesRegex(ValueError, 'requires approval'):
+                dep._deps_to_objects({'src/nested/pending': {'dep_type': 'gcs'}}, True)
+        self.assertEqual(events, [('check', ['src/nested']), ('convert', ['src/nested', 'src/disabled']),
+                                  ('check', ['src/nested/pending'])])
+
+    def test_rotation_preserves_registered_git_and_package_state(self):
+        next_src = self.site / 'src.next'
+        shutil.copytree(self.source, next_src, symlinks=True)
+        self.site.joinpath('.gclient_entries').write_text(
+            'entries = ' + repr({'src': 'fixture', self.subdir + ':fixture': 'fixture@version'}))
+        before = self.source.stat(), next_src.stat()
+        cipd.require_rotation_registrations(self.site)
+        incoming = next_src / self.payload.relative_to(self.source)
+        self.replace_bytes(incoming, b'other jar')
+        with self.assertRaisesRegex(ValueError, 'dependency file differs'):
+            cipd.require_rotation_registrations(self.site)
+        self.assertTrue(os.path.samestat(before[0], self.source.stat()))
+        self.assertTrue(os.path.samestat(before[1], next_src.stat()))
+
+    def test_rotation_checks_independent_cipd_install_without_gclient_entries(self):
+        next_src = self.site / 'src.next'
+        shutil.copytree(self.source, next_src, symlinks=True)
+        (self.site / '.cipd').mkdir()
+
+        def inventory(args):
+            self.assertEqual(args[1:5], ['installed', '-root', str(self.site), '-json-output'])
+            Path(args[5]).write_text(json.dumps({'result': self.registrations}))
+
+        with (patch.dict(os.environ, {'CUSTOM_CIPD_CLIENT': 'fixture-cipd'}),
+              patch.object(cipd, 'run_tool', side_effect=inventory)):
+            cipd.require_rotation_registrations(self.site)
+            self.replace_bytes(next_src / self.payload.relative_to(self.source), b'other jar')
+            with self.assertRaisesRegex(ValueError, 'dependency file differs'):
+                cipd.require_rotation_registrations(self.site)
+
     @unittest.skipUnless(os.name == 'posix', 'POSIX shared directory lease')
     def test_reader_cannot_use_a_hidden_producer_lock(self):
         alias = self.job / 'producer'
@@ -928,6 +999,7 @@ printf 'Filesystem blocks Used Available Capacity Mounted\nfixture 200000000 0 2
             shutil.copy(source_scripts / script, scripts / script)
         (scripts / 'ci').mkdir()
         shutil.copy(source_scripts / 'ci/android_cipd.py', scripts / 'ci')
+        shutil.copy(source_scripts / 'ci/gclient_sync.py', scripts / 'ci')
         with self.deps.open('a') as stream:
             stream.write('\n# infra/3pp/tools/gperf/${{platform}}\n')
         self.git('add', '--', 'DEPS')
@@ -938,11 +1010,32 @@ printf 'Filesystem blocks Used Available Capacity Mounted\nfixture 200000000 0 2
         tools = self.job / 'depot_tools'
         tools.mkdir()
         (tools / 'cipd_client_version').write_text('fixture-cipd-pin\n')
+        (tools / 'vpython.toml').touch()
+        (tools / 'detect_host_arch.py').write_text(
+            "import os\ndef HostArch():\n    return os.environ.get('TEST_VPYTHON_ARCH', os.environ.get('TEST_GCLIENT_ARCH', 'x64'))\n")
+        (tools / 'gclient.py').write_text("""from contextlib import nullcontext
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+metrics = SimpleNamespace(collector=SimpleNamespace(print_notice_and_exit=nullcontext))
+class Dependency:
+    root = SimpleNamespace(root_dir=os.getcwd())
+    def _deps_to_objects(self, deps, use_relative_paths):
+        return []
+
+def main(args):
+    graph = json.loads(Path(os.environ['TEST_DEP_GRAPH']).read_text()) if os.environ.get('TEST_DEP_GRAPH') else {}
+    Dependency()._deps_to_objects(graph, False)
+    os.execvp('gclient', ['gclient', *args])
+""")
+        run_vpython = 'test "$1" = -vpython-spec && test -f "$2" || exit 9\nshift 2\nexec python3 "$@"'
         wrappers = self.job / 'wrappers'
         wrappers.mkdir()
         for program, body in (
             ('uname', 'if [ "$1" = -s ]; then echo "${TEST_SYNC_OS:-Linux}"; else echo "${TEST_SYNC_HOST:-aarch64}"; fi'),
-            ('vpython3', 'printf "%s\\n" arm64'),
+            ('vpython3', run_vpython),
             ('cipd', """test "$1" = expand-package-name || exit 5
 test "$2" = 'infra/3pp/tools/gperf/${platform}' || exit 6
 test "$(cat "$DEPOT_TOOLS_DIR/cipd_client_version")" = fixture-cipd-pin || exit 10
@@ -1008,11 +1101,6 @@ if marker := os.environ.get('TEST_AFTER_CLASSIFICATION'):
         config.write_text(config.read_text() + '# changed after classification')
 CONFIG
 fi
-if [ "$1" = revinfo ]; then
-  test "$2" = --output-json=- || exit 20
-  if [ -n "$TEST_DEP_GRAPH" ]; then cat "$TEST_DEP_GRAPH"; else echo '{"src":{"url":"fixture"}}'; fi
-  exit
-fi
 test "$1" = sync || exit 1
 if [ -n "$TEST_SYNC_ENTERED" ]; then touch "$TEST_SYNC_ENTERED"; fi
 if [ -n "${TEST_EXPECTED_PIN:-}" ]; then
@@ -1047,7 +1135,7 @@ PYTHON"""),
             executable.write_text('#!/bin/sh\n' + body + '\n')
             executable.chmod(0o755)
         native = tools / 'vpython3'
-        native.write_text('#!/bin/sh\nexit 6\n')
+        native.write_text('#!/bin/sh\n' + run_vpython + '\n')
         native.chmod(0o755)
         launcher = wrappers / 'gclient'
         launcher.write_text('#!/bin/sh\nexport TEST_GCLIENT_SELECTED=1\nexec "$TEST_REAL_GCLIENT" "$@"\n')
@@ -1488,6 +1576,11 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
         self.assertIn(b'physical directory', rejected.stderr)
         self.assertFalse(entered.exists())
         component.unlink()
+
+        rejected = fetch(TEST_VPYTHON_ARCH='arm64', TEST_SYNC_ENTERED=str(entered), GCLIENT_MAX_ATTEMPTS='1')
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b'matching gclient, CIPD and vpython3', rejected.stderr)
+        self.assertFalse(entered.exists())
 
         sibling = site / 'desktop-sibling'
         sibling.mkdir()

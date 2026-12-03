@@ -148,7 +148,9 @@ must use this entry point.
 
 Copying an existing APK to a distribution directory uses a shared lock on the registered site. The packaging account needs read access to the provisioned lock. When a build passes its exclusive lease to packaging, the lease remains exclusive. Sync, compilation and checkout rotation continue to require exclusive access.
 
-Before syncing, gclient lists the incoming dependency destinations. Each destination and its existing path components must belong to the registered site. Use the Linux x64 gclient and CIPD launchers when multiple solutions can select Android through their own DEPS.
+During sync, Aegis checks the destinations from each incoming DEPS revision before depot_tools prepares its Git, CIPD or GCS outputs. Linux uses matching gclient, CIPD and vpython3 launchers. An ARM64 runner can supply all three through the same x64 QEMU command wrapper with `AEGIS_ANDROID_GCLIENT_RUNNER`.
+
+Checkout rotation compares the prepared tree with the site's registered Git revisions and installed package contents before exchanging directories. Use the locked sync to change dependency versions. A bind-mounted output or V8 subtree must expose its original parent in the runner's mount namespace. A dedicated volume can be mounted at its filesystem root.
 
 For a producer that predates both site receipts and reservations, the first cleanup checks the original compile and package jobs against the recorded package. A separate signer also requires its owned slot on the original handoff share. Keep both volumes available until cleanup finishes.
 

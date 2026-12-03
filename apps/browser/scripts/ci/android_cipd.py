@@ -149,14 +149,28 @@ def require_writable_site(site, *, checkout='src'):
 
 
 def require_owned_mount(directory, mounts, message):
-    if any(target == directory for _, _, target in mounts):
-        # A dedicated volume is valid. A checkout borrowed from a different
-        # directory is still governed by the other site's lock.
-        entry, parent = directory.stat(), directory.parent.stat()
-        for alias in mount_alias_paths(directory, entry, mounts):
-            if (same_visible_entry(alias, entry)
-                    and (alias.name != directory.name or not same_visible_entry(alias.parent, parent))):
-                raise ValueError(message)
+    mounted = [(dev, root) for dev, root, target in mounts if target == directory]
+    if not mounted:
+        return
+    entry, parent = directory.stat(), directory.parent.stat()
+    for alias in mount_alias_paths(directory, entry, mounts):
+        if (same_visible_entry(alias, entry)
+                and (alias.name != directory.name or not same_visible_entry(alias.parent, parent))):
+            raise ValueError(message)
+    # A filesystem root can be a dedicated volume. For a bind of a subtree,
+    # verify its original parent through a mount exposing that ancestor. Two
+    # views of the same bind alone cannot identify the site that owns it.
+    for dev, root in mounted:
+        if root == Path('/'):
+            continue
+        for other_dev, other_root, target in mounts:
+            if dev == other_dev and root.parent.is_relative_to(other_root):
+                original = target / root.relative_to(other_root)
+                if (original.name == directory.name and same_visible_entry(original, entry)
+                        and same_visible_entry(original.parent, parent)):
+                    break
+        else:
+            raise ValueError(message)
 
 
 def require_sync_solutions(site, names, *, mounts=None):
@@ -188,14 +202,11 @@ def require_sync_solutions(site, names, *, mounts=None):
             checked.add(target)
 
 
-def require_previous_sync_paths(site, config):
-    # gclient sync -D can retire dependencies from its previous entries file.
-    # CIPD entries use the form directory:package and share their install root.
-    path = site / (config + '_entries')
+def previous_sync_entries(path):
     try:
         entry = path.lstat()
     except FileNotFoundError:
-        return
+        return {}
     if not stat.S_ISREG(entry.st_mode):
         raise ValueError('Expected a regular gclient entries file')
     flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
@@ -204,7 +215,7 @@ def require_previous_sync_paths(site, config):
             raise ValueError('The gclient entries file changed before sync')
         tree = ast.parse(stream.read(), filename=str(path))
     if not tree.body:
-        return
+        return {}
     if (len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign)
             or len(tree.body[0].targets) != 1 or not isinstance(tree.body[0].targets[0], ast.Name)
             or tree.body[0].targets[0].id != 'entries'):
@@ -212,7 +223,99 @@ def require_previous_sync_paths(site, config):
     entries = ast.literal_eval(tree.body[0].value)
     if not isinstance(entries, dict) or not all(isinstance(name, str) for name in entries):
         raise ValueError('Expected the dependency entries written by gclient')
+    return entries
+
+
+def require_previous_sync_paths(site, config):
+    entries = previous_sync_entries(site / (config + '_entries'))
     require_sync_solutions(site, (name.partition(':')[0] for name, url in entries.items() if url))
+
+
+def require_matching_payload(active, prepared):
+    """Compare the two registered deployments without following directory links."""
+    todo = [(active, prepared)]
+    while todo:
+        current, incoming = todo.pop()
+        left, right = current.lstat(), incoming.lstat()
+        if stat.S_IFMT(left.st_mode) != stat.S_IFMT(right.st_mode):
+            raise ValueError(f'Prepared dependency type differs: {incoming}')
+        if stat.S_ISDIR(left.st_mode):
+            names = set(os.listdir(current))
+            if names != set(os.listdir(incoming)):
+                raise ValueError(f'Prepared dependency contents differ: {incoming}')
+            todo.extend((current / name, incoming / name) for name in names)
+        elif stat.S_ISLNK(left.st_mode):
+            if os.readlink(current) != os.readlink(incoming):
+                raise ValueError(f'Prepared dependency link differs: {incoming}')
+        elif stat.S_ISREG(left.st_mode):
+            error = f'Prepared dependency file differs: {incoming}'
+            if left.st_size != right.st_size or (left.st_mode ^ right.st_mode) & 0o111:
+                raise ValueError(error)
+            if not os.path.samestat(left, right):
+                with (installed_regular_file(current, left, error) as first,
+                      installed_regular_file(incoming, right, error) as second):
+                    if stream_digest(first, size=left.st_size) != stream_digest(second, size=right.st_size):
+                        raise ValueError(error)
+        else:
+            raise ValueError(f'Unsupported registered dependency entry: {current}')
+
+
+def require_rotation_registrations(site):
+    # Registration belongs to the site, while the exchange moves only the two
+    # checkouts. Verify the incoming copy against every retained entries file
+    # and include packages independently installed at this site's CIPD root.
+    git_dirs, payloads = set(), set()
+    for path in site.glob('*_entries'):
+        if not path.is_file() and not path.is_symlink():
+            continue
+        # Recognize depot_tools' entries name for canonical and alternate configs.
+        if not os.path.lexists(site / path.name.removesuffix('_entries')) and not path.name.startswith('.gclient'):
+            continue
+        for key, url in previous_sync_entries(path).items():
+            if not url:
+                continue
+            name, kind, _ = key.partition(':')
+            relative = relative_path(name)
+            if relative.parts[0] == 'src':
+                (payloads if kind else git_dirs).add(relative)
+    if os.path.lexists(site / '.cipd'):
+        client = os.environ.get('CUSTOM_CIPD_CLIENT') or shutil.which('cipd')
+        if not client:
+            raise ValueError('Set CUSTOM_CIPD_CLIENT to inspect the site before rotation')
+        with tempfile.TemporaryDirectory(prefix='aegis-rotation-cipd-') as temp:
+            inventory = Path(temp) / 'installed.json'
+            run_tool([client, 'installed', '-root', str(site), '-json-output', str(inventory)])
+            installed = json.loads(inventory.read_bytes())['result'] or {}
+        for subdir, packages in installed.items():
+            if not packages:
+                continue
+            if subdir in ('', '.'):
+                payloads.add(PurePosixPath('src'))
+                continue
+            relative = relative_path(subdir)
+            if relative.parts[0] == 'src':
+                payloads.add(relative)
+    paths = git_dirs | payloads
+    require_sync_solutions(site, [str(path) for path in paths] +
+                           [str(Path('src.next', *path.parts[1:])) for path in paths])
+    for relative in sorted(git_dirs):
+        current = site / relative
+        incoming = site / 'src.next' / relative.relative_to('src')
+        for directory in (current, incoming):
+            git_dir = directory / '.git'
+            if (git_dir.is_symlink() or not git_dir.exists()
+                    or Path(run_tool(['git', '-C', str(directory), 'rev-parse', '--show-toplevel']).strip()) != directory):
+                raise ValueError(f'Prepared checkout lacks the registered Git dependency: {directory}')
+        commits = [run_tool(['git', '--no-replace-objects', '-C', str(path), 'rev-parse', '--verify', 'HEAD'])
+                   for path in (current, incoming)]
+        if commits[0] != commits[1]:
+            raise ValueError(f'Prepared Git dependency differs from the active registration: {incoming}')
+        for filename in ('DEPS', '.gitmodules'):
+            if os.path.lexists(current / filename) or os.path.lexists(incoming / filename):
+                require_matching_payload(current / filename, incoming / filename)
+    for relative in sorted(payloads):
+        if not any(ancestor in payloads for ancestor in relative.parents):
+            require_matching_payload(site / relative, site / 'src.next' / relative.relative_to('src'))
 
 
 def require_patch_v8(site, v8, *, mounts=None):
