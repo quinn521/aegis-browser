@@ -1328,15 +1328,23 @@ final class SettingsLayoutUITests: XCTestCase {
         XCTAssertTrue(reveal(entry, app))
         XCTAssertEqual(entry.value as? String, "Global")
         let globalHeight = entry.frame.height
+        let editor = app.navigationBars["Network environment"]
+        let cancel = app.buttons["access-region-cancel"]
         func detect(_ expected: String) {
+            XCTAssertTrue(reveal(entry, app, dragOffsetX: 0.5))
             entry.tap()
+            XCTAssertTrue(editor.waitForExistence(timeout: 5))
             let retry = app.buttons["access-region-retry"]
-            XCTAssertTrue(reveal(retry, app))
+            // At largest text, the retry row is below the viewport. Scroll through
+            // the content center rather than the right-edge scroll indicator.
+            XCTAssertTrue(reveal(retry, app, dragOffsetX: 0.5))
             retry.tap()
             let status = app.descendants(matching: .any)["access-region-status"].firstMatch
             let resolved = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", expected), object: status)
             XCTAssertEqual(XCTWaiter.wait(for: [resolved], timeout: 12), .completed)
-            app.buttons["access-region-cancel"].tap()
+            cancel.tap()
+            XCTAssertTrue(cancel.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(editor.waitForNonExistence(timeout: 5))
         }
         detect("Outside mainland China")
         XCTAssertEqual(entry.value as? String, "Kosovo")
@@ -1346,7 +1354,9 @@ final class SettingsLayoutUITests: XCTestCase {
         XCTAssertEqual(entry.value as? String, "Global")
         detect("Outside mainland China")
         XCTAssertEqual(entry.value as? String, "Singapore")
+        XCTAssertTrue(reveal(entry, app, dragOffsetX: 0.5))
         entry.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
         app.buttons["access-region-source-manual"].tap()
         let outside = app.buttons["access-region-outsideMainland"]
         XCTAssertTrue(reveal(outside, app))
