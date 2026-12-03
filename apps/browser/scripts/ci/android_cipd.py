@@ -385,6 +385,12 @@ def require_relocatable_git(directory, query, moving):
         return path
 
     def portable_reference(base, value):
+        if os.name == 'nt':
+            spelling = value.as_posix()
+            if spelling.startswith('//?/UNC/'):
+                value = Path('//' + spelling[8:])
+            elif spelling.startswith('//?/') and spelling[5:7] == ':/':
+                value = Path(spelling[4:])
         target = (base / value).resolve(strict=True)
         if value.is_absolute():
             return value == target and exchanged(target) == target
