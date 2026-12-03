@@ -1,5 +1,5 @@
 """Run the selected depot_tools sync with destination checks on each parsed DEPS."""
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import os
 import sys
 
@@ -36,6 +36,16 @@ def guard_dependencies(gclient, check_paths, *, android_host=True):
                         obj.get('output_file') or '.' + flattened,
                         '.' + flattened.replace('.', '_') + '_hash',
                         gclient.download_from_google_storage.construct_migration_file_name(object_name)))
+        # WriteGNArgsFile() rewrites this file in place at the end of sync.
+        # ParseDepsFile() sets it before conversion. With use_relative_paths it
+        # is relative to the dependency. A gclient_gn_args_from target declares
+        # its own file in its own DEPS and is checked when that DEPS converts.
+        gn_args_file = getattr(dependency, '_gn_args_file', None)
+        if gn_args_file:
+            relative = PurePosixPath(gn_args_file)
+            if use_relative_paths:
+                relative = PurePosixPath(dependency.name) / relative
+            files.append((str(relative.parent), relative.name))
         check_paths(site, names, files=files)
         return convert(dependency, deps, use_relative_paths)
 

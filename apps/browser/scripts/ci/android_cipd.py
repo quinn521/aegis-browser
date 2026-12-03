@@ -205,7 +205,7 @@ def require_sync_solutions(site, names, *, files=(), mounts=None):
         except FileNotFoundError:
             continue
         if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
-            raise ValueError(f'Expected a physical, unshared GCS output file: {target}')
+            raise ValueError(f'Expected a physical, unshared gclient output file: {target}')
         require_owned_mount(target, mounts, message)
     # New DEPS entries need not exist in the previous _entries file. Check all
     # mountpoints in each writable solution, including file mounts, before sync.
@@ -422,12 +422,26 @@ def require_relocatable_git(directory, query, moving):
             target = Path(value).resolve(strict=True)
             if exchanged(target) != target:
                 raise ValueError(f'Git alternate would move during rotation: {value}')
+    # count-objects lists alternates only. The primary object directory, or a
+    # directory inside it, can be a link into the other checkout that moves.
+    objects = Path(query('rev-parse', '--path-format=absolute', '--git-common-dir')) / 'objects'
+    links = [objects] if objects.is_symlink() else []
+    with os.scandir(objects) as entries:
+        links.extend(Path(entry.path) for entry in entries if entry.is_symlink())
+    for link in links:
+        if not portable_reference(link.parent, Path(os.readlink(link))):
+            raise ValueError(f'Git object directory would move during rotation: {link}')
 
 
 def require_tracked_checkout(directory, query, revision):
     if query('diff-index', '--cached', '--name-only', '-z', '--no-ext-diff',
              '--ignore-submodules=none', revision, '--', raw=True):
         raise ValueError(f'Prepared Git index differs from the registered commit: {directory}')
+    # Match verify_repository_indexes(). Skip-worktree and assume-unchanged
+    # entries pass the byte check below but fail the next Android build.
+    for entry in query('-c', 'core.quotePath=true', 'ls-files', '-v').splitlines():
+        if not entry.startswith('H '):
+            raise ValueError(f'Prepared Git index hides tracked files: {directory}: {entry}')
     # Read the committed tree and hash the actual bytes. Index stat caches,
     # clean filters and assume-unchanged flags cannot vouch for a build input.
     entries = query('ls-tree', '-rz', '--full-tree', revision, raw=True)

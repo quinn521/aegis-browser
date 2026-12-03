@@ -433,6 +433,11 @@ for solution in solutions:
             profile = "android"
             break
         profile = "android-sibling"
+# gclient_sync.guard_dependencies() treats an android target_os entry as an
+# Android sync even when src disables checkout_android. Classify it the same
+# way here, before fetch changes HEAD, DEPS or the index.
+if profile == "desktop" and default:
+    profile = "android-target"
 # A sibling can enable Android in its own DEPS, including on its first
 # checkout. Classify multi-solution graphs with the x64 Android toolchain.
 if profile == "desktop" and len(solutions) > 1 and sys.argv[2] == "arm64":

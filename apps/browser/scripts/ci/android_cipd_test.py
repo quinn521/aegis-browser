@@ -389,7 +389,7 @@ class AndroidCipdTests(unittest.TestCase):
                 for leaf in ('.fixtures_asset.bin', '.fixtures_asset_bin_hash', marker(obj['object_name'])):
                     entry = directory / leaf
                     entry.symlink_to(self.job / 'unused')
-                    with self.subTest(leaf=leaf), self.assertRaisesRegex(ValueError, 'unshared GCS output'):
+                    with self.subTest(leaf=leaf), self.assertRaisesRegex(ValueError, 'unshared gclient output'):
                         Dependency()._deps_to_objects({'src/assets': {'dep_type': 'gcs', 'objects': [
                             {'object_name': obj['object_name']}]}}, False)
                     entry.unlink()
@@ -418,6 +418,43 @@ class AndroidCipdTests(unittest.TestCase):
                 with self.subTest(targets=targets), self.assertRaisesRegex(ValueError, 'requires Linux x64'):
                     Dependency(targets, variables)._deps_to_objects({}, False)
         self.assertEqual(events, ['converted'])
+
+    def test_gn_args_output_is_checked_before_dependency_conversion(self):
+        from types import SimpleNamespace
+        from gclient_sync import guard_dependencies
+
+        converted = []
+        class Dependency:
+            root = SimpleNamespace(root_dir=str(self.site))
+            def __init__(self, name, gn_args_file):
+                self.name, self._gn_args_file = name, gn_args_file
+            def _deps_to_objects(self, deps, relative):
+                converted.append(self.name)
+
+        guard_dependencies(SimpleNamespace(Dependency=Dependency), cipd.require_sync_solutions)
+        config = self.source / 'build' / 'config'
+        config.mkdir(parents=True, exist_ok=True)
+        output = config / 'gclient_args.gni'
+        output.write_text('# Generated from DEPS\n')
+        # The pinned DEPS uses a root-relative path. use_relative_paths
+        # resolves the same file from the dependency directory.
+        forms = (('src/build/config/gclient_args.gni', False), ('build/config/gclient_args.gni', True))
+        with patch.object(Path, 'cwd', return_value=self.site):
+            for filename, relative in forms:
+                Dependency('src', filename)._deps_to_objects({}, relative)
+            shared = self.job / 'other-site-gclient_args.gni'
+            os.link(output, shared)
+            for filename, relative in forms:
+                with self.subTest(relative=relative), self.assertRaisesRegex(ValueError, 'unshared gclient output'):
+                    Dependency('src', filename)._deps_to_objects({}, relative)
+            shared.unlink()
+            if os.name == 'posix':
+                output.unlink()
+                output.symlink_to(self.job / 'unused')
+                with self.assertRaisesRegex(ValueError, 'unshared gclient output'):
+                    Dependency('src', forms[0][0])._deps_to_objects({}, False)
+        self.assertEqual(converted, ['src', 'src'])
+        self.assertFalse((self.job / 'unused').exists())
 
     def test_rotation_preserves_registered_git_and_package_state(self):
         next_src = self.site / 'src.next'
@@ -574,6 +611,13 @@ class AndroidCipdTests(unittest.TestCase):
         incoming = next_src / dep.relative_to(self.source)
         (self.site / '.gclient_entries').write_text("entries = {'src': 'browser', 'src/third_party/engine': 'engine'}")
         cipd.require_rotation_registrations(self.site)
+        for flag in ('--skip-worktree', '--assume-unchanged'):
+            with self.subTest(flag=flag):
+                git(incoming, 'update-index', flag, 'build.gn')
+                with self.assertRaisesRegex(ValueError, 'Git index hides tracked files'):
+                    cipd.require_rotation_registrations(self.site)
+                git(incoming, 'update-index', '--no' + flag[1:], 'build.gn')
+        cipd.require_rotation_registrations(self.site)
         build_input = incoming / 'build.gn'
         build_input.write_bytes(b'modified\n')
         with self.assertRaisesRegex(ValueError, 'Prepared Git file differs'):
@@ -634,6 +678,27 @@ class AndroidCipdTests(unittest.TestCase):
         subprocess.run(['git', 'clone', '-q', '--bare', str(self.source), str(cache)], check=True)
         subprocess.run(['git', 'clone', '-q', '--shared', str(cache), str(prepared)], check=True)
         cipd.require_rotation_registrations(self.site)
+
+    def test_rotation_checks_the_primary_object_directory_after_exchange(self):
+        prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
+        objects = prepared / '.git' / 'objects'
+        shutil.rmtree(objects)
+        active = self.source / '.git' / 'objects'
+        # Both links resolve now. After the exchange each points back at itself.
+        for value in (active, Path('../../src/.git/objects')):
+            with self.subTest(value=value):
+                objects.symlink_to(value, target_is_directory=True)
+                with self.assertRaisesRegex(ValueError, 'Git object directory would move'):
+                    cipd.require_rotation_registrations(self.site)
+                objects.unlink()
+        cache = shutil.copytree(active, self.job / 'object cache', symlinks=True)
+        objects.symlink_to(cache, target_is_directory=True)
+        cipd.require_rotation_registrations(self.site)
+        pack = cache / 'pack'
+        shutil.rmtree(pack)
+        pack.symlink_to(active / 'pack', target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'Git object directory would move'):
+            cipd.require_rotation_registrations(self.site)
 
     def test_rotation_checks_relative_gitfile_and_commondir_after_exchange(self):
         nested = self.source / 'component'
@@ -1976,6 +2041,14 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
         allowed = fetch()
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
         desktop_src = {**android, 'custom_vars': {'checkout_android': False}}
+        # The sync guard rejects any android target_os on ARM64. Preflight must
+        # reach the same verdict before HEAD, DEPS or the index change.
+        config.write_text(f"target_os = ['android']\nsolutions = {[desktop_src]!r}\n")
+        denied = fetch(TEST_GCLIENT_ARCH='arm64', TEST_SYNC_CIPD_PLATFORM='linux-arm64')
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn(b'Android sync requires Linux x64 gclient and CIPD', denied.stderr)
+        self.assertEqual(git('rev-parse', 'HEAD'), android_commit)
+        self.assertEqual(git('status', '--porcelain', '--untracked-files=no'), '')
         config.write_text(f"target_os = ['android']\nsolutions = {[desktop_src, {'name': 'sibling'}]!r}\n")
         denied = fetch(TEST_GCLIENT_ARCH='arm64', TEST_SYNC_CIPD_PLATFORM='linux-arm64')
         self.assertNotEqual(denied.returncode, 0)
