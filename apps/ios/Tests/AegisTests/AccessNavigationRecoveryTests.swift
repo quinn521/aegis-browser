@@ -1568,12 +1568,19 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         defer { window.isHidden = true; tab.stop() }
         let view = tab.webView, history = view.backForwardList, store = tab.websiteDataStore
         let firstItem = try XCTUnwrap(history.currentItem), initialBack = history.backList
+        let nonce = UUID().uuidString
+        // Seed only this document, once. A new document cannot inherit this nonce.
+        let seededNonce = try await view.evaluateJavaScript("""
+            Object.defineProperty(document, '__aegisHistoryNonce', { value: '\(nonce)' });
+            document.__aegisHistoryNonce;
+            """, in: nil, in: .page)
+        XCTAssertEqual(try XCTUnwrap(seededNonce as? String), nonce)
         tab.load(second)
         await waitUntil { tab.committedMainFrameURL == second && !tab.isLoading }
         let secondItem = try XCTUnwrap(history.currentItem)
-        let before = origin.receivedRequests.count
-        XCTAssertEqual(origin.receivedRequests.map(\.method), ["GET", "GET"])
-        XCTAssertEqual(origin.receivedRequests.map(\.target), [first.path, second.path])
+        let baseline = origin.receivedRequests, before = baseline.count
+        XCTAssertEqual(baseline.map(\.method), ["GET", "GET"])
+        XCTAssertEqual(baseline.map(\.target), [first.path, second.path])
         let trace = PageNavigationTrace(tab)
         view.navigationDelegate = trace
         defer { view.navigationDelegate = tab }
@@ -1586,7 +1593,17 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         tab.hostCoordinator = coordinator
         tab.goBack()
         await waitUntil({ trace.finished != nil && history.currentItem === firstItem && !view.isLoading && !tab.isLoading }, timeout: 10)
-        XCTAssertNotNil(trace.finished)
+        let started = try XCTUnwrap(trace.started), finished = try XCTUnwrap(trace.finished)
+        XCTAssertTrue(started === finished)
+        XCTAssertEqual(coordinator.held.count, 1)
+        let pending = try XCTUnwrap(coordinator.held.first)
+        XCTAssertEqual(trace.startedAttemptID, pending.navigationID)
+        XCTAssertEqual(tab.currentAttemptIDForTests, pending.navigationID)
+        XCTAssertEqual(tab.recoveryLoadCount, 0)
+        XCTAssertFalse(tab.isLoading)
+        XCTAssertFalse(view.isLoading)
+        XCTAssertEqual(tab.committedMainFrameURL, first)
+        XCTAssertEqual(view.url, first)
         XCTAssertNil(tab.loadingError)
         XCTAssertNil(tab.pendingAddressNavigation)
         XCTAssertTrue(history.currentItem === firstItem)
@@ -1594,9 +1611,30 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         XCTAssertEqual(history.forwardList, [secondItem])
         XCTAssertTrue(tab.webView === view)
         XCTAssertTrue(tab.websiteDataStore === store)
-        XCTAssertEqual(coordinator.held.count, 1)
-        XCTAssertEqual(origin.receivedRequests.dropFirst(before).map(\.method), ["GET"])
-        XCTAssertEqual(origin.receivedRequests.dropFirst(before).map(\.target), [first.path])
+        let restoredState = try await view.evaluateJavaScript("""
+            (() => {
+                try {
+                    if (location.href !== '\(first.absoluteString)') return 'invalid';
+                    if (!Object.prototype.hasOwnProperty.call(document, '__aegisHistoryNonce')) return 'new-document';
+                    return typeof document.__aegisHistoryNonce === 'string' && document.__aegisHistoryNonce === '\(nonce)'
+                        ? 'preserved-document' : 'invalid';
+                } catch { return 'invalid'; }
+            })();
+            """, in: nil, in: .page)
+        let documentState = try XCTUnwrap(restoredState as? String)
+        let requests = origin.receivedRequests
+        switch documentState {
+        case "preserved-document":
+            XCTAssertEqual(requests.count, before, "The original DOM/JS must resume without another request")
+            XCTAssertEqual(requests.map(\.method), ["GET", "GET"])
+            XCTAssertEqual(requests.map(\.target), [first.path, second.path])
+        case "new-document":
+            XCTAssertEqual(requests.count, before + 1)
+            XCTAssertEqual(requests.map(\.method), ["GET", "GET", "GET"])
+            XCTAssertEqual(requests.map(\.target), [first.path, second.path, first.path])
+        default:
+            XCTFail("History restoration returned invalid document evidence: \(documentState)")
+        }
     }
 
     func testNewExplicitProxyHoldOwnsPendingAfterOptionalHistoryFallback() async throws {
