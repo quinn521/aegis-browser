@@ -400,6 +400,93 @@ class AndroidCipdTests(unittest.TestCase):
                     entry.chmod(original)
         cipd.require_rotation_registrations(self.site)
 
+    def test_rotation_preserves_registrations_under_prepared_name(self):
+        prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
+        reverse_package = 'src.next/' + self.subdir.split('/', 1)[1]
+        entries = self.site / '.gclient_entries'
+        entries.write_text('entries = ' + repr({reverse_package + ':fixture': 'installed'}))
+        cipd.require_rotation_registrations(self.site)
+        self.replace_bytes(self.payload, b'different jar')
+        with self.assertRaisesRegex(ValueError, 'dependency file differs'):
+            cipd.require_rotation_registrations(self.site)
+        entries.unlink()
+        (self.site / '.cipd').mkdir()
+        original = cipd.run_tool
+
+        def installed(args, **kwargs):
+            if args[0] != 'fixture-cipd':
+                return original(args, **kwargs)
+            Path(args[-1]).write_text(json.dumps({'result': {reverse_package: ['installed']}}))
+
+        with (patch.dict(os.environ, {'CUSTOM_CIPD_CLIENT': 'fixture-cipd'}),
+              patch.object(cipd, 'run_tool', side_effect=installed)):
+            with self.assertRaisesRegex(ValueError, 'dependency file differs'):
+                cipd.require_rotation_registrations(self.site)
+            self.replace_bytes(self.payload, (prepared / self.payload.relative_to(self.source)).read_bytes())
+            cipd.require_rotation_registrations(self.site)
+        (self.site / '.cipd').rmdir()
+        entries.write_text("entries = {'src.next': 'prepared tree'}")
+        self.deps.write_bytes(self.deps.read_bytes() + b'# local modification\n')
+        with self.assertRaisesRegex(ValueError, 'Prepared Git file differs'):
+            cipd.require_rotation_registrations(self.site)
+
+    def test_rotation_requires_a_portable_configured_git_worktree(self):
+        prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
+        for directory in (self.source, prepared):
+            git = ['git', '-C', str(directory), 'config', 'core.worktree']
+            for value in (str(directory), '../../' + directory.name):
+                subprocess.run([*git, value], check=True)
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'Configured Git worktree'):
+                    cipd.require_rotation_registrations(self.site)
+            subprocess.run([*git, '..'], check=True)
+            cipd.require_rotation_registrations(self.site)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX ownership and directory traversal')
+    def test_rotation_preserves_package_owner_group_and_traversal(self):
+        prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
+        (self.site / '.gclient_entries').write_text('entries = ' + repr({self.subdir + ':fixture': 'pinned'}))
+        incoming = prepared / self.payload.relative_to(self.source)
+        metadata = incoming.lstat()
+        for index in (stat.ST_UID, stat.ST_GID):
+            changed = list(metadata)
+            changed[index] += 1
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, 'dependency permissions differ'):
+                cipd.require_matching_access(self.payload, incoming, self.payload.lstat(), os.stat_result(changed))
+        parent = prepared / 'third_party'
+        previous = stat.S_IMODE(parent.stat().st_mode)
+        parent.chmod(previous ^ stat.S_IXGRP)
+        with self.assertRaisesRegex(ValueError, 'dependency permissions differ'):
+            cipd.require_rotation_registrations(self.site)
+        parent.chmod(previous)
+        cipd.require_rotation_registrations(self.site)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux POSIX ACLs')
+    def test_rotation_checks_named_access_and_inherited_default_acls(self):
+        import errno
+        import struct
+
+        prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
+        (self.site / '.gclient_entries').write_text('entries = ' + repr({self.subdir + ':fixture': 'install'}))
+        for active, attr in ((self.payload, 'system.posix_acl_access'),
+                             (self.source / 'third_party', 'system.posix_acl_default')):
+            incoming = prepared / active.relative_to(self.source)
+            perm = 5 if active.is_dir() else 4
+            def acl(uid):
+                entries = ((1, perm, -1), (2, perm, uid), (4, 0, -1), (16, perm, -1), (32, 0, -1))
+                return struct.pack('<I', 2) + b''.join(struct.pack('<HHi', *entry) for entry in entries)
+            try:
+                os.setxattr(active, attr, acl(65534))
+            except OSError as error:
+                if error.errno == errno.ENOTSUP:
+                    self.skipTest('temporary filesystem does not support POSIX ACLs')
+                raise
+            os.setxattr(incoming, attr, acl(65533))
+            self.assertEqual(stat.S_IMODE(active.stat().st_mode), stat.S_IMODE(incoming.stat().st_mode))
+            with self.subTest(attr=attr), self.assertRaisesRegex(ValueError, 'dependency ACL differs'):
+                cipd.require_rotation_registrations(self.site)
+            os.setxattr(incoming, attr, acl(65534))
+            cipd.require_rotation_registrations(self.site)
+
     def test_rotation_checks_tracked_files_and_index_in_nested_dependency(self):
         dep = self.source / 'third_party' / 'engine'
         dep.mkdir(parents=True)
@@ -429,6 +516,42 @@ class AndroidCipdTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             cipd.require_rotation_registrations(self.site)
         self.assertEqual((dep / 'build.gn').read_bytes(), b'original\n')
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux desktop checkout lease')
+    def test_desktop_builds_hold_site_lock_in_gn_and_ninja(self):
+        scripts = Path(cipd.__file__).resolve().parents[1]
+        self.migration_fixture()
+        marker = self.job / 'calls'
+        for tool in ('gn', 'autoninja'):
+            executable = self.job / tool
+            executable.write_text(
+                f'#!{sys.executable}\n'
+                'import fcntl, os, sys\nfrom pathlib import Path\n'
+                'lock = Path(os.environ["CHROMIUM_ROOT"]) / ".aegis-cipd.lock"\n'
+                'with lock.open("rb") as stream:\n'
+                '    try: fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)\n'
+                '    except BlockingIOError: pass\n'
+                '    else: sys.exit(93)\n'
+                'with Path(os.environ["CALLS"]).open("a") as out: print(Path(sys.argv[0]).name, file=out)\n'
+                'sys.exit(72 if Path(sys.argv[0]).name == "autoninja" else 0)\n')
+            executable.chmod(0o755)
+        node = self.job / 'node'
+        node.write_text('#!/bin/sh\nexit 0\n')
+        node.chmod(0o755)
+        env = {**os.environ, 'PATH': str(self.job) + os.pathsep + os.environ['PATH'],
+               'DEPOT_TOOLS_DIR': str(self.job), 'CHROMIUM_ROOT': str(self.site), 'CALLS': str(marker)}
+        env.pop('OUT_DIR', None)
+        for script in ('build.sh', 'build-release.sh'):
+            command = ['bash', str(scripts / script)]
+            with self.subTest(script=script), cipd.read_site(self.site):
+                blocked = subprocess.run(command, env=env, capture_output=True, timeout=15)
+                self.assertNotEqual(blocked.returncode, 0)
+                self.assertIn(b'holds', blocked.stderr)
+                self.assertFalse(marker.exists())
+            completed = subprocess.run(command, env=env, capture_output=True, timeout=20)
+            self.assertEqual(completed.returncode, 72, completed.stderr)
+            self.assertEqual(marker.read_text().splitlines(), ['gn', 'autoninja'])
+            marker.unlink()
 
     def test_rotation_accepts_external_git_cache_and_rejects_moving_alternate(self):
         prepared = self.site / 'src.next'

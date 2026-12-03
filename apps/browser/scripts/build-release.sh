@@ -21,6 +21,7 @@ case "${1:-}" in
   *) printf 'Unknown release build option.\n' >&2; exit 2 ;;
 esac
 
+lock_registered_checkout_for_change
 ensure_depot_tools_on_path
 detect_and_export_proxy >/dev/null 2>&1 || true
 

@@ -4,19 +4,23 @@
 from __future__ import annotations
 
 import argparse
+from contextvars import ContextVar
 import datetime as dt
 from dataclasses import dataclass
 import hashlib
 import json
 import os
+import runpy
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 from typing import Iterable
 
 ROOT = Path(__file__).resolve().parents[2]
 BROWSER = ROOT / "apps" / "browser"
+SITE_LEASE_FDS = ContextVar("site_lease_fds", default=())
 ARGS_FILE = BROWSER / "args" / "aegis.gn"
 COMMIT_FILE = BROWSER / "CHROMIUM_COMMIT"
 VERSION_FILE = BROWSER / "CHROMIUM_VERSION"
@@ -143,7 +147,8 @@ def run_process(command: Iterable[str], *, cwd=None, env=None,
     # receives remote input; changes to this trust boundary require a new review.
     # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
     return subprocess.run(argv, cwd=cwd, env=env, input=input_text, stdout=output,  # nosec B603
-                          stderr=subprocess.STDOUT, text=True, shell=False, check=check)
+                          stderr=subprocess.STDOUT, text=True, shell=False, check=check,
+                          pass_fds=SITE_LEASE_FDS.get())
 
 
 def git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
@@ -556,7 +561,21 @@ def finish_run(result, stable_inputs, report, state) -> None:
 
 
 def execute(options: argparse.Namespace) -> Path:
-    src = resolve_chromium_root() / "src"
+    site = resolve_chromium_root()
+    if not sys.platform.startswith("linux"):
+        return execute_checkout(options, site / "src")
+    guards = runpy.run_path(str(BROWSER / "scripts/ci/android_cipd.py"))
+    with guards["chromium_site_lock"](site, exclusive=True) as fd:
+        guards["require_unreserved_checkout"](site)
+        # GN, Ninja and the test processes retain the lease if the driver exits.
+        token = SITE_LEASE_FDS.set((fd,))
+        try:
+            return execute_checkout(options, site / "src")
+        finally:
+            SITE_LEASE_FDS.reset(token)
+
+
+def execute_checkout(options: argparse.Namespace, src: Path) -> Path:
     if not (src / "BUILD.gn").is_file():
         raise ValueError(f"fixed Chromium src is missing: {src}")
     report = (Path(options.report_dir).expanduser().resolve() if options.report_dir

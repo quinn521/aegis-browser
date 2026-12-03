@@ -386,6 +386,37 @@ SuiteTwo/Variant.
             self.assertEqual(row["build"], "PASS")
             self.assertEqual(row["listing"], "PASS")
 
+    @unittest.skipUnless(os.name == "posix", "Linux build-site lease")
+    def test_linux_run_keeps_site_lease_in_build_children(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as temp:
+            site = Path(temp).resolve()
+            (site / "src").mkdir()
+            (site / ".aegis-cipd.lock").touch()
+            def build(_options, src):
+                self.assertEqual(src, site / "src")
+                fd, = sut.SITE_LEASE_FDS.get()
+                # Open an independent descriptor and check it in the build child.
+                command = ("import fcntl, os, sys\n"
+                           "assert os.path.samestat(os.fstat(int(sys.argv[1])), os.stat(sys.argv[2]))\n"
+                           "with open(sys.argv[2], 'rb') as competing:\n"
+                           "    try: fcntl.flock(competing, fcntl.LOCK_SH | fcntl.LOCK_NB)\n"
+                           "    except BlockingIOError: pass\n"
+                           "    else: sys.exit(1)\n")
+                sut.run_process([sys.executable, "-c", command, str(fd), str(site / ".aegis-cipd.lock")])
+                return site
+            with (mock.patch.object(sut, "resolve_chromium_root", return_value=site),
+                  mock.patch.object(sut, "sys", mock.Mock(platform="linux")),
+                  mock.patch.object(sut, "execute_checkout", side_effect=build) as checkout):
+                with (site / ".aegis-cipd.lock").open("rb") as reader:
+                    fcntl.flock(reader, fcntl.LOCK_SH)
+                    with self.assertRaises(BlockingIOError):
+                        sut.execute(None)
+                checkout.assert_not_called()
+                self.assertEqual(sut.execute(None), site)
+                self.assertEqual(sut.SITE_LEASE_FDS.get(), ())
+
     def test_acquire_lock_rejects_candidate_or_parallel_run(self):
         with tempfile.TemporaryDirectory() as root:
             parent = Path(root)

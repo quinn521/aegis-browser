@@ -3,6 +3,7 @@ import argparse
 import ast
 from contextlib import contextmanager, nullcontext
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -231,6 +232,31 @@ def require_previous_sync_paths(site, config):
     require_sync_solutions(site, (name.partition(':')[0] for name, url in entries.items() if url))
 
 
+def posix_acl(path, name):
+    try:
+        return os.getxattr(path, name, follow_symlinks=False)
+    except OSError as error:
+        if error.errno in (errno.ENODATA, errno.ENOTSUP):
+            return None
+        raise
+
+
+def require_matching_access(active, prepared, left, right):
+    if os.name != 'posix' or os.path.samestat(left, right):
+        return
+    def access(entry):
+        return entry.st_uid, entry.st_gid, stat.S_IMODE(entry.st_mode)
+    if access(left) != access(right):
+        raise ValueError(f'Prepared dependency permissions differ: {prepared}')
+    if sys.platform.startswith('linux') and not stat.S_ISLNK(left.st_mode):
+        names = ['system.posix_acl_access']
+        if stat.S_ISDIR(left.st_mode):
+            names.append('system.posix_acl_default')
+        for name in names:
+            if posix_acl(active, name) != posix_acl(prepared, name):
+                raise ValueError(f'Prepared dependency ACL differs: {prepared}')
+
+
 def require_matching_payload(active, prepared, *, permissions=False):
     """Compare the two registered deployments without following directory links."""
     todo = [(active, prepared)]
@@ -239,9 +265,8 @@ def require_matching_payload(active, prepared, *, permissions=False):
         left, right = current.lstat(), incoming.lstat()
         if stat.S_IFMT(left.st_mode) != stat.S_IFMT(right.st_mode):
             raise ValueError(f'Prepared dependency type differs: {incoming}')
-        if (permissions and os.name == 'posix' and not stat.S_ISLNK(left.st_mode)
-                and stat.S_IMODE(left.st_mode) != stat.S_IMODE(right.st_mode)):
-            raise ValueError(f'Prepared dependency permissions differ: {incoming}')
+        if permissions:
+            require_matching_access(current, incoming, left, right)
         if stat.S_ISDIR(left.st_mode):
             names = set(os.listdir(current))
             if names != set(os.listdir(incoming)):
@@ -267,6 +292,11 @@ def require_rotation_registrations(site):
     # Registration belongs to the site, while the exchange moves only the two
     # checkouts. Verify the incoming copy against every retained entries file
     # and include packages independently installed at this site's CIPD root.
+    exchanged_names = {'src': 'src.next', 'src.next': 'src'}
+
+    def counterpart(relative):
+        return PurePosixPath(exchanged_names[relative.parts[0]], *relative.parts[1:])
+
     git_dirs, payloads = set(), set()
     for path in site.glob('*_entries'):
         if not path.is_file() and not path.is_symlink():
@@ -279,7 +309,7 @@ def require_rotation_registrations(site):
                 continue
             name, kind, _ = key.partition(':')
             relative = relative_path(name)
-            if relative.parts[0] == 'src':
+            if relative.parts[0] in exchanged_names:
                 (payloads if kind else git_dirs).add(relative)
     if os.path.lexists(site / '.cipd'):
         client = os.environ.get('CUSTOM_CIPD_CLIENT') or shutil.which('cipd')
@@ -296,17 +326,17 @@ def require_rotation_registrations(site):
                 payloads.add(PurePosixPath('src'))
                 continue
             relative = relative_path(subdir)
-            if relative.parts[0] == 'src':
+            if relative.parts[0] in exchanged_names:
                 payloads.add(relative)
     paths = git_dirs | payloads
     require_sync_solutions(site, [str(path) for path in paths] +
-                           [str(Path('src.next', *path.parts[1:])) for path in paths])
+                           [str(counterpart(path)) for path in paths])
     moving = (site / 'src', site / 'src.next')
     # Both top-level object databases must survive the exchange, including
     # fresh checkouts which have no gclient entries yet.
     for relative in sorted(git_dirs | {PurePosixPath('src')}):
         current = site / relative
-        incoming = site / 'src.next' / relative.relative_to('src')
+        incoming = site / counterpart(relative)
         queries = []
         for directory in (current, incoming):
             git_dir = directory / '.git'
@@ -324,10 +354,15 @@ def require_rotation_registrations(site):
         for filename in ('DEPS', '.gitmodules'):
             if os.path.lexists(current / filename) or os.path.lexists(incoming / filename):
                 require_matching_payload(current / filename, incoming / filename)
+    # A separate build account must also be able to traverse the directories
+    # above its installed packages. Check shared ancestors only once.
+    ancestors = {parent for relative in payloads for parent in relative.parents if parent.parts}
+    for relative in sorted(ancestors - payloads):
+        current, incoming = site / relative, site / counterpart(relative)
+        require_matching_access(current, incoming, current.lstat(), incoming.lstat())
     for relative in sorted(payloads):
         if not any(ancestor in payloads for ancestor in relative.parents):
-            require_matching_payload(site / relative, site / 'src.next' / relative.relative_to('src'),
-                                     permissions=True)
+            require_matching_payload(site / relative, site / counterpart(relative), permissions=True)
 
 
 def require_relocatable_git(directory, query, moving):
@@ -336,6 +371,14 @@ def require_relocatable_git(directory, query, moving):
         return any(resolved.is_relative_to(root) for root in moving)
 
     git_dir = Path(query('rev-parse', '--absolute-git-dir'))
+    configured = query('config', '--null', '--path', '--default', '', '--get', 'core.worktree', raw=True)
+    if configured != b'\0':
+        worktree = Path(os.fsdecode(configured.removesuffix(b'\0')))
+        root = next(root for root in moving if directory.is_relative_to(root))
+        # Git resolves core.worktree from its Git directory. An ordinary
+        # relative submodule path moves together with its parent checkout.
+        if not git_dir.is_relative_to(root) or worktree != Path(os.path.relpath(directory, git_dir)):
+            raise ValueError(f'Configured Git worktree would not follow the checkout during rotation: {directory}')
     # An external linked worktree can point back into the moving main clone,
     # even when the main clone's own .git directory is self-contained.
     worktrees = query('worktree', 'list', '--porcelain', '-z', raw=True).split(b'\0')
