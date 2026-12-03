@@ -219,6 +219,35 @@ class AndroidCipdTests(unittest.TestCase):
                 self.verify(site_root=self.site)
             self.assertEqual(list(self.job.iterdir()), [])
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX directory identity')
+    def test_writer_checks_v8_and_each_configured_solution(self):
+        v8 = self.source / 'v8'
+        (self.site / 'second/nested').mkdir(parents=True)
+        with (patch.object(cipd.sys, 'platform', 'linux'), patch.object(cipd, 'linux_mounts', return_value=[])):
+            cipd.require_writable_site(self.site)
+            cipd.require_sync_solutions(self.site, ['src', 'second/nested', 'cold/new'])
+            v8.mkdir(exist_ok=True)
+            with patch.object(cipd, 'require_owned_mount', wraps=cipd.require_owned_mount) as ownership:
+                cipd.require_writable_site(self.site)
+                self.assertEqual(ownership.call_args.args[0], v8)
+                cipd.require_sync_solutions(self.site, ['src', 'second/nested'])
+                self.assertIn(self.site / 'second/nested', [call.args[0] for call in ownership.call_args_list])
+            v8.rename(self.site / 'owned-v8')
+            v8.symlink_to(self.site / 'owned-v8', target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, 'physical directory'):
+                cipd.require_writable_site(self.site)
+
+    def test_previous_gclient_dependencies_stay_in_the_selected_site(self):
+        entries = self.site / '.gclient-other_entries'
+        safe = {'src': 'chromium', 'second/dependency': 'revision', 'src/tool:infra/tool': 'version'}
+        entries.write_text('entries = ' + repr(safe))
+        cipd.require_previous_sync_paths(self.site, '.gclient-other')
+        for prior in ('../other/dependency', '../other:infra/tool'):
+            entries.write_text('entries = ' + repr({**safe, prior: 'pinned'}))
+            with self.subTest(prior=prior), self.assertRaisesRegex(ValueError, 'registered Chromium site'):
+                cipd.require_previous_sync_paths(self.site, '.gclient-other')
+        cipd.require_previous_sync_paths(self.site, '.gclient')
+
     def test_mounted_tool_source_requires_explicit_site(self):
         with patch.object(cipd, 'require_unmounted_source', side_effect=ValueError('mounted source')) as guard:
             with self.assertRaisesRegex(ValueError, 'mounted source'):
@@ -1333,6 +1362,18 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
             self.assertEqual(git('rev-parse', 'HEAD'), android_commit)
         android = {'name': 'src', 'url': env['CHROMIUM_SRC_URL'], 'custom_vars': {'checkout_android': True}}
         desktop = {'name': 'src', 'url': env['CHROMIUM_SRC_URL']}
+        (site / 'linked-solution').symlink_to(self.job, target_is_directory=True)
+        for name in ('../another-site/solution', str(self.job), 'linked-solution/child'):
+            with self.subTest(solution=name):
+                config.write_text('solutions = ' + repr([android, {'name': name}]))
+                rejected = fetch()
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn(b'registered Chromium site', rejected.stderr)
+                self.assertEqual(git('rev-parse', 'HEAD'), android_commit)
+        config.write_text('solutions = ' + repr([{**android, 'custom_deps': {'../outside-dependency': env['CHROMIUM_SRC_URL']}}]))
+        rejected = fetch()
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b'registered Chromium site', rejected.stderr)
         for solutions in ([{**desktop, 'deps_file': 'ANDROID_DEPS'}],
                           [desktop, {'name': 'sibling', 'deps_file': 'ANDROID_DEPS'}]):
             with self.subTest(solutions=solutions):

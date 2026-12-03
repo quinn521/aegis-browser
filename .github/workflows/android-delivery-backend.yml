@@ -107,6 +107,7 @@ jobs:
     timeout-minutes: 4320
     outputs:
       handoff: ${{ steps.build.outputs.handoff }}
+      producer_site: ${{ steps.build.outputs.producer_site }}
     env:
       GH_TOKEN: ''
       ANDROID_DELIVERY_PLAN: ${{ needs.admission.outputs.plan }}
@@ -257,7 +258,7 @@ jobs:
           AEGIS_ANDROID_CERT_SHA256: ${{ vars.AEGIS_ANDROID_CERT_SHA256 }}
         run: python3 scripts/release/android-delivery.py record-package
   retire:
-    needs: [admission, record]
+    needs: [admission, compile, record]
     if: ${{ needs.record.result == 'success' }}
     runs-on: ${{ fromJSON(needs.admission.outputs.runner) }}
     permissions:
@@ -275,6 +276,7 @@ jobs:
       - name: Retire the recorded producer's build output
         env:
           CHROMIUM_ROOT: ${{ vars.AEGIS_CHROMIUM_ROOT }}
+          AEGIS_ANDROID_COMPILED_SITE: ${{ needs.compile.outputs.producer_site }}
         run: |
           if ! python3 scripts/release/android-delivery.py retire-producer-output; then
             echo '::warning title=Android producer output retirement failed::Review the producer log and remaining output on the build runner.'

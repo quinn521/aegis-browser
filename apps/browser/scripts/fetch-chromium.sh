@@ -55,23 +55,26 @@ if [[ -e src || -L src ]]; then open_src; fi
 # Check both the published names and the objects used by the active operation.
 # An absent default config is recorded until this process creates it exclusively.
 config_state=""
+solution_names="[]"
 track_default=0
 vpython_ready=0
 site_state() {
   python3 -ISB - "$CHROMIUM_ROOT" "$host_os" "$src_open" "$config_name" "$track_default" \
-    "$ROOT_DIR/scripts/ci/android_cipd.py" <<'PYTHON'
-import hashlib, os, stat, sys
+    "$ROOT_DIR/scripts/ci/android_cipd.py" "$solution_names" <<'PYTHON'
+import hashlib, json, os, stat, sys
 from pathlib import Path
 from runpy import run_path
 
-root, host, src_open, selected, track_default, guard = sys.argv[1:]
+root, host, src_open, selected, track_default, guard, solutions = sys.argv[1:]
 try:
     if not os.path.samefile(".", root) or (host == "Linux" and
             not os.path.samestat(os.fstat(8), os.lstat(".aegis-cipd.lock"))):
         sys.exit("Chromium site or sync lock was replaced; stopping sync")
+    checks = run_path(guard)
+    checks["require_sync_solutions"](Path(root), json.loads(solutions))
+    if host == "Linux" and sys.platform.startswith("linux"):
+        checks["require_writable_site"](Path(root))
     if src_open == "1":
-        if host == "Linux" and sys.platform.startswith("linux"):
-            run_path(guard)["require_writable_site"](Path(root))
         if not os.path.samestat(os.fstat(9), os.lstat("src")):
             sys.exit("Chromium src directory was replaced; stopping sync")
     elif os.path.lexists("src"):
@@ -316,7 +319,8 @@ for stmt in tree.body:
         sys.exit("Automatic Chromium pin selection requires a data-only gclient configuration")
 PYTHON
   run_gclient_with_retries 'gclient config probe' capture_probe_output probe_site_config "$1" || return 1
-  sync_profile="$(python3 -ISB -c '
+  local result
+  result="$(python3 -ISB -c '
 import json, re, sys
 config = json.load(sys.stdin)
 target_os = config.get("target_os", [])
@@ -371,12 +375,23 @@ for solution in solutions:
             profile = "android"
             break
         profile = "android-sibling"
+paths = [solution["name"] for solution in solutions]
+for solution in solutions:
+    paths.extend(name for name, url in (solution.get("custom_deps") or {}).items() if url)
+print(json.dumps(paths))
 print(profile)
-' "${2:-}" <<< "$probe_result")"
+' "${2:-}" <<< "$probe_result")" || return 1
+  sync_profile="${result##*$'\n'}"
+  if [[ "$1" == "$config_name" ]]; then solution_names="${result%%$'\n'*}"; fi
 }
 
 sync_checkout() {
   require_current_site || return
+  python3 -ISB -c 'from pathlib import Path
+from runpy import run_path
+import sys
+run_path(sys.argv[1])["require_previous_sync_paths"](Path.cwd(), sys.argv[2])' \
+    "$ROOT_DIR/scripts/ci/android_cipd.py" "$config_name" || return
   gclient sync --jobs=8 --with_branch_heads --with_tags -D --revision "src@$COMMIT"
 }
 

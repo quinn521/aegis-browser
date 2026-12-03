@@ -666,7 +666,10 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 with (mock.patch.dict('os.environ', {'GITHUB_OUTPUT': str(output_file), 'ANDROID_DELIVERY_PLAN': json.dumps(alpha)}),
                       mock.patch.object(delivery, 'sys_argv', return_value='compile')):
                     delivery.main()
-                handoff = json.loads(output_file.read_text().removeprefix('handoff='))
+                outputs = dict(line.split('=', 1) for line in output_file.read_text().splitlines())
+                handoff = json.loads(outputs['handoff'])
+                self.assertRegex(outputs['producer_site'], '^[0-9a-f]{32}$')
+                self.assertTrue((chromium / ('.aegis-producer-site-' + outputs['producer_site'])).is_dir())
                 with self.assertRaisesRegex(ValueError, 'delivery run 41'):
                     delivery.site_locks.require_unreserved_checkout(chromium)
                 reservation = delivery.current_reservation(chromium, original.parent.parent, '41', SHA, None, 'local')
@@ -1092,6 +1095,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                       mock.patch.object(delivery, 'source_identity', return_value={'sha': SHA, 'tree': TREE}),
                       mock.patch.object(delivery.release, '_store', return_value=mock.Mock(read=lambda *args: record)),
                       mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['test-share', '/'])):
+                    (site / '.aegis-cipd.lock').touch()
                     _, spool_identity = delivery.producer_spool(41)
                     with (delivery.signer_inputs.open_directory(out.parent) as output_fd,
                           delivery.signer_inputs.open_directory(share) as handoff_fd):
@@ -1107,10 +1111,46 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     delivery.retire_producer_output(plan)
                     self.assertFalse(reservation.exists() or slot.exists() or out.exists())
 
+    def test_retirement_retries_use_the_compiling_site(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            site, other = root / 'producer', root / 'replacement'
+            output = site / 'src/out/AegisAndroidDelivery-41-1'
+            output.mkdir(parents=True)
+            other.mkdir()
+            (output / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
+            with (delivery.site_locks.chromium_site_lock(site, exclusive=True) as lock,
+                  delivery.signer_inputs.open_directory(output.parent) as directory):
+                identity = delivery.producer_site_id(site, lock, create=True)
+                reservation = delivery.publish_reservation(site, output, 41, SHA, None, 'local',
+                                                           output_fd=directory, lock_fd=lock)
+            plan = simple('Package', 'Alpha')
+            record = {**plan, 'origin': {'runId': 41, 'attempt': 1, 'sourceSha': SHA, 'sourceTree': TREE}}
+            env = {'GITHUB_RUN_ID': '41', 'GITHUB_SHA': SHA, 'CHROMIUM_ROOT': str(other),
+                   'AEGIS_ANDROID_COMPILED_SITE': identity}
+            with (mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.object(delivery, 'source_identity', return_value={'sha': SHA, 'tree': TREE}),
+                  mock.patch.object(delivery.release, '_store', return_value=mock.Mock(read=lambda *args: record))):
+                with self.assertRaisesRegex(ValueError, 'existing Chromium lock'):
+                    delivery.retire_producer_output(plan)
+                self.assertEqual(list(other.iterdir()), [])
+                with delivery.site_locks.chromium_site_lock(other, exclusive=True) as lock:
+                    self.assertNotEqual(identity, delivery.producer_site_id(other, lock, create=True))
+                with self.assertRaisesRegex(ValueError, 'original Android producer site'):
+                    delivery.retire_producer_output(plan)
+                self.assertTrue(reservation.is_dir() and output.is_dir())
+                with mock.patch.dict(os.environ, {'CHROMIUM_ROOT': str(site)}):
+                    delivery.retire_producer_output(plan)
+                    delivery.retire_producer_output(plan)
+                    self.assertFalse(reservation.exists() or output.exists())
+                with self.assertRaisesRegex(ValueError, 'original Android producer site'):
+                    delivery.retire_producer_output(plan)
+
     def test_legacy_retirement_preserves_a_spool_after_the_output_was_removed(self):
         with tempfile.TemporaryDirectory() as temp:
             site = Path(temp).resolve()
             (site / 'src/out').mkdir(parents=True)
+            (site / '.aegis-cipd.lock').touch()
             share = site / 'share'
             slot = share / '41-1'
             slot.mkdir(parents=True)
@@ -1173,7 +1213,9 @@ class DeliveryCommandMatrix(unittest.TestCase):
                         finally:
                             os._exit(1)
                     self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), -signal.SIGKILL)
-                    self.assertEqual(json.loads(outputs.read_text().removeprefix('handoff='))['sha256']['unsigned.aab'], digest)
+                    emitted = dict(line.split('=', 1) for line in outputs.read_text().splitlines())
+                    self.assertEqual(json.loads(emitted['handoff'])['sha256']['unsigned.aab'], digest)
+                    self.assertRegex(emitted['producer_site'], '^[0-9a-f]{32}$')
                     reservations = list(site.glob(prefix + '*'))
                     self.assertEqual(len(reservations), int(committed))
                     signer = {**job, 'id': 12, 'name': 'delivery / package', 'conclusion': 'cancelled',
@@ -1259,6 +1301,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 self.assertTrue(output.exists())
                 marker.write_text(f'41\n{SHA}\n')
                 marker = marker.rename(output / '.aegis-build-owner')
+                (root / '.aegis-cipd.lock').touch()
                 with delivery.signer_inputs.open_directory(output.parent) as output_fd:
                     reservation = delivery.publish_reservation(root, output, 41, SHA, None, 'local', output_fd=output_fd)
                 # Model a non-recursive site bind: same site and lock, different

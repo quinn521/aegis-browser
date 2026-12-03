@@ -231,6 +231,30 @@ for name in chromium recursive-view; do
     DIST_DIR="$root/$name-dist" bash "$scripts/package-android.sh"
   cmp "$root/$name-dist/GCSA-aegis.apk" "$root/live-out/AegisAndroid/apks/ChromePublic.apk"
 done
+# The distribution parent can have a different pathname for the output volume.
+# Both a new child and an existing mounted destination must remain untouched.
+for dest in "$root/live-out/distribution" "$root/live-out"; do
+  if DIST_DIR="$dest" FAKE_NODE_REACHED="$root/dist-mount-node" bash "$scripts/package-android.sh" > "$root/dist-mount.log" 2>&1; then
+    echo 'Packaging accepted a distribution on its producer output' >&2
+    exit 1
+  fi
+  grep -F 'DIST_DIR must not overlap Chromium source or Android build output' "$root/dist-mount.log"
+done
+[[ ! -e "$root/live-out/distribution" && ! -e "$root/live-out/.aegis-android-package.lock" && ! -e "$root/dist-mount-node" ]]
+# A complete APK view still needs the same GN inputs as its producer.
+args="$CHROMIUM_ROOT/src/out/AegisAndroid/args.gn"
+printf 'is_debug = false\n' > "$args"
+printf 'is_debug = true\n' > "$root/producer-args.gn"
+mount --bind "$root/producer-args.gn" "$args"
+if CHROMIUM_ROOT="$root/recursive-view" CHROMIUM_SRC="$root/recursive-view/src" \
+    EXPECTED_CHROMIUM_SRC="$root/recursive-view/src" DIST_DIR="$root/identity-view-dist" \
+    FAKE_NODE_REACHED="$root/identity-view-node" bash "$scripts/package-android.sh" > "$root/identity-view.log" 2>&1; then
+  echo 'Packaging accepted a different view of the producer identity inputs' >&2
+  exit 1
+fi
+grep -F 'registered Android mount view' "$root/identity-view.log"
+[[ ! -e "$root/identity-view-node" && ! -e "$root/identity-view-dist" ]]
+umount "$args"
 # Writers must see the build lock on the producer's output volume. A
 # source-only mount must also be rejected at the normal sync entry point.
 python3 -IB - "$scripts/ci" "$root/site-view" <<'CANDIDATE_VIEW'

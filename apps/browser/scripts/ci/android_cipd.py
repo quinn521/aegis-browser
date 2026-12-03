@@ -139,23 +139,76 @@ def require_writable_site(site):
         # A writer may sync multiple gclient solutions, use an alternate config
         # or rotate the checkout. Its lease covers the whole registered site.
         require_registered_mount_view(site, site, subtrees=True, mounts=mounts)
+        v8 = site / 'src/v8'
+        if os.path.lexists(v8):
+            require_patch_v8(site, v8, mounts=mounts)
 
 
-def require_patch_v8(site, v8):
+def require_owned_mount(directory, mounts, message):
+    if any(target == directory for _, _, target in mounts):
+        # A dedicated volume is valid. A checkout borrowed from a different
+        # directory is still governed by the other site's lock.
+        entry, parent = directory.stat(), directory.parent.stat()
+        for alias in mount_alias_paths(directory, entry, mounts):
+            if (same_visible_entry(alias, entry)
+                    and (alias.name != directory.name or not same_visible_entry(alias.parent, parent))):
+                raise ValueError(message)
+
+
+def require_sync_solutions(site, names):
+    mounts = list(linux_mounts()) if sys.platform.startswith('linux') else []
+    checked = set()
+    for name in names:
+        relative = Path(name) if isinstance(name, str) else None
+        if relative is None or relative.is_absolute() or not relative.parts or '..' in relative.parts:
+            raise ValueError('Every gclient solution must be inside the registered Chromium site')
+        directory = site
+        for part in relative.parts:
+            directory /= part
+            if directory in checked:
+                continue
+            checked.add(directory)
+            if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+                raise ValueError('Every gclient solution must be a physical directory inside the registered Chromium site')
+            if directory.is_dir():
+                require_owned_mount(directory, mounts, 'gclient solution is mounted from outside its registered site')
+
+
+def require_previous_sync_paths(site, config):
+    # gclient sync -D can retire dependencies from its previous entries file.
+    # CIPD entries use the form directory:package and share their install root.
+    path = site / (config + '_entries')
+    try:
+        entry = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(entry.st_mode):
+        raise ValueError('Expected a regular gclient entries file')
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    with os.fdopen(os.open(path, flags), 'rb') as stream:
+        if not os.path.samestat(entry, os.fstat(stream.fileno())):
+            raise ValueError('The gclient entries file changed before sync')
+        tree = ast.parse(stream.read(), filename=str(path))
+    if not tree.body:
+        return
+    if (len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign)
+            or len(tree.body[0].targets) != 1 or not isinstance(tree.body[0].targets[0], ast.Name)
+            or tree.body[0].targets[0].id != 'entries'):
+        raise ValueError('Expected the dependency entries written by gclient')
+    entries = ast.literal_eval(tree.body[0].value)
+    if not isinstance(entries, dict) or not all(isinstance(name, str) for name in entries):
+        raise ValueError('Expected the dependency entries written by gclient')
+    require_sync_solutions(site, (name.partition(':')[0] for name, url in entries.items() if url))
+
+
+def require_patch_v8(site, v8, *, mounts=None):
     if v8.is_symlink() or not v8.is_dir():
         raise ValueError('V8 checkout must be a physical directory owned by the patch site')
     if not sys.platform.startswith('linux'):
         return
-    mounts = list(linux_mounts())
+    mounts = list(linux_mounts()) if mounts is None else mounts
     require_registered_mount_view(site, v8, mounts=mounts)
-    if any(target == v8 for _, _, target in mounts):
-        # A dedicated V8 volume can be mounted at its registered location.
-        # Refuse a shared checkout with another physical parent.
-        entry, parent_entry = v8.stat(), v8.parent.stat()
-        for alias in mount_alias_paths(v8, entry, mounts):
-            if (same_visible_entry(alias, entry) and
-                    (alias.name != v8.name or not same_visible_entry(alias.parent, parent_entry))):
-                raise ValueError('V8 checkout is mounted from outside its registered patch site')
+    require_owned_mount(v8, mounts, 'V8 checkout is mounted from outside its registered patch site')
 
 
 def require_external_snapshot(parent, site, source):
@@ -167,6 +220,29 @@ def require_external_snapshot(parent, site, source):
         for alias in mount_alias_paths(parent, entry, list(linux_mounts())):
             if (alias.is_relative_to(site) or alias.is_relative_to(source)) and same_visible_entry(alias, entry):
                 raise ValueError(message)
+
+
+def require_external_distribution(destination, *protected):
+    mounts = list(linux_mounts()) if sys.platform.startswith('linux') else []
+
+    def views(path):
+        yield path
+        if not mounts:
+            return
+        entry = path.stat()
+        for alias in mount_alias_paths(path, entry, mounts):
+            if same_visible_entry(alias, entry):
+                yield alias
+
+    protected_paths = {view for path in protected for view in views(path)}
+    parent_views = set(views(destination.parent))
+    destinations = {parent / destination.name for parent in parent_views}
+    if destination.exists():
+        destinations.update(views(destination))
+    for source in protected_paths:
+        if (any(parent.is_relative_to(source) for parent in parent_views)
+                or any(path.is_relative_to(source) or source.is_relative_to(path) for path in destinations)):
+            raise ValueError(f'DIST_DIR must not overlap Chromium source or Android build output: {destination}')
 
 
 RESERVATION_PREFIX = '.aegis-delivery-reservation-'

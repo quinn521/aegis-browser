@@ -81,6 +81,27 @@ def producer_output(run_id):
     return chromium, output
 
 
+def producer_site_id(site, lock_fd, *, create=False):
+    # A per-site directory survives remounts. The compile job sends its identity
+    # directly to retirement, including when a retry sees no remaining output.
+    prefix = '.aegis-producer-site-'
+    with signer_inputs.open_directory(site) as directory:
+        site_locks.check_site_lock(site, lock_fd)
+        if lock_fd is not None:
+            require(os.path.samestat(os.fstat(lock_fd), os.stat('.aegis-cipd.lock', dir_fd=directory, follow_symlinks=False)),
+                    'Use the original Android producer site')
+        markers = [name for name in os.listdir(directory) if name.startswith(prefix)]
+        if not markers and create:
+            name = prefix + secrets.token_hex(16)
+            os.mkdir(name, 0o700, dir_fd=directory)
+            markers.append(name)
+        require(len(markers) == 1 and re.fullmatch(re.escape(prefix) + '[0-9a-f]{32}', markers[0])
+                and stat.S_ISDIR(os.stat(markers[0], dir_fd=directory, follow_symlinks=False).st_mode),
+                'Use the original Android producer site')
+        site_locks.check_site_lock(site, lock_fd)
+        return markers[0][len(prefix):]
+
+
 def require_producer_output(output, run_id, sha, marker_name='.aegis-producer'):
     marker = output / marker_name
     require(output.is_dir() and output.resolve() == output and marker.is_file() and not marker.is_symlink()
@@ -305,20 +326,39 @@ def retire_producer_output(plan):
             and origin.get('sourceTree') == source['tree'],
             'Retain Android producer output until the sealed artifact is recorded')
     chromium, output = producer_output(run_id)
-    with (site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300) as lock_fd,
+    expected_site = os.environ.get('AEGIS_ANDROID_COMPILED_SITE')
+    if expected_site is not None:
+        require(re.fullmatch('[0-9a-f]{32}', expected_site), 'Missing or invalid Android compile site identity')
+    retiring_output = f".{output.name}.retiring-{source['sha']}"
+    # Older producers may predate the site lock. Only provision one where
+    # evidence for the original producer is still present, then check it under lock.
+    provision_lock = False
+    if expected_site is None and not os.path.lexists(chromium / '.aegis-cipd.lock'):
+        for directory in (output, output.with_name(retiring_output)):
+            if (directory / '.aegis-producer').is_file():
+                require_producer_output(directory, run_id, source['sha'])
+                provision_lock = True
+                break
+    with (site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300, create=provision_lock) as lock_fd,
           retirement_mounts(chromium, output, run_id, lock_fd) as (spool, identity, output_fd, handoff_fd, check_mounts)):
+        if expected_site is not None:
+            require(producer_site_id(chromium, lock_fd) == expected_site, 'Use the original Android producer site')
         reservation = current_reservation(chromium, output, run_id, source['sha'], spool, identity)
         if reservation is None:
             if output_fd is not None and entry_at(output_fd, output.name) is not None:
                 with signer_inputs.open_directory(output.name, dir_fd=output_fd) as fd:
                     check_owner_at(fd, '.aegis-producer', run_id, source['sha'])
-            elif spool is not None:
-                # Old producers did not record the share identity. A surviving slot
-                # after output-first cleanup cannot be distinguished from a slot on
-                # a different share. Preserve it and report the incomplete retirement.
-                retiring = f".{spool.name}.retiring-{source['sha']}"
-                require(entry_at(handoff_fd, spool.name) is None and entry_at(handoff_fd, retiring) is None,
-                        'Reconcile the original signing handoff before finishing legacy Android retirement')
+            else:
+                if spool is not None:
+                    # A surviving legacy slot could belong to a different share.
+                    retiring = f".{spool.name}.retiring-{source['sha']}"
+                    require(entry_at(handoff_fd, spool.name) is None and entry_at(handoff_fd, retiring) is None,
+                            'Reconcile the original signing handoff before finishing legacy Android retirement')
+                if expected_site is None:
+                    require(output_fd is not None and entry_at(output_fd, retiring_output) is not None,
+                            'Cannot prove the original Android producer site for legacy retirement')
+                    with signer_inputs.open_directory(retiring_output, dir_fd=output_fd) as fd:
+                        check_owner_at(fd, '.aegis-producer', run_id, source['sha'])
         check_mounts()
         if spool is not None:
             remove_recorded_output(spool, run_id, source['sha'], parent_fd=handoff_fd)
@@ -500,12 +540,14 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
                 os.fchmod(marker.fileno(), 0o640)
             require_current_spool()
         site_locks.check_site_lock(chromium, lock_fd)
+        site_id = producer_site_id(chromium, lock_fd, create=True)
         handoff = {**producer, 'trees': chromium_trees(chromium), 'sha256': digests}
         site_locks.check_site_lock(chromium, lock_fd)
         require_output_mount(out, output_fd)
         if outputs is not None:
             with outputs.open('a') as stream:
                 stream.write('handoff=' + json.dumps(handoff, separators=(',', ':')) + '\n')
+                stream.write(f'producer_site={site_id}\n')
         # Actions admits signing only after this job succeeds. Commit last, in one
         # directory operation. Earlier interruptions leave inspectable build output.
         if spool is not None:

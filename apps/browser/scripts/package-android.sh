@@ -88,17 +88,20 @@ esac
 
 APK_DIR="$OUT/apks"
 APK_SRC="$APK_DIR/ChromePublic.apk"
-require_apk_mount_view() {
+require_package_source_view() {
   if [[ -n "$packaging_site" && -r /proc/self/mountinfo ]]; then
-    python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$packaging_site" "$APK_SRC" <<'PY'
+    python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$packaging_site" "$SRC" <<'PY'
 from pathlib import Path
 from runpy import run_path
 import sys
-run_path(sys.argv[1])['require_registered_mount_view'](Path(sys.argv[2]), Path(sys.argv[3]))
+site, source = map(Path, sys.argv[2:])
+checks = run_path(sys.argv[1])
+checks['check_site_lock'](site, 8)
+checks['require_registered_mount_view'](site, source, subtrees=True)
 PY
   fi
 }
-require_apk_mount_view
+require_package_source_view
 if [[ ! -d "$APK_DIR" || -L "$APK_DIR" ]] || \
    [[ "$(cd "$APK_DIR" 2>/dev/null && pwd -P)" != "$APK_DIR" ]]; then
   echo "Android APK directory must be a real child of OUT: $APK_DIR" >&2
@@ -133,18 +136,16 @@ if [[ -d "$DIST_ROOT" ]] && \
   echo "DIST_DIR resolved unexpectedly: $DIST_ROOT" >&2
   exit 1
 fi
-paths_overlap() {
-  local first="$1"
-  local second="$2"
-  [[ "$first" == "$second" || "$first" == "$second/"* || \
-     "$second" == "$first/"* ]]
+require_distribution_path() {
+  python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$DIST_ROOT" \
+    "$caller_source" "$SRC" "$OUT" "$APK_DIR" "$APK_SRC" <<'PY'
+from pathlib import Path
+from runpy import run_path
+import sys
+run_path(sys.argv[1])['require_external_distribution'](*map(Path, sys.argv[2:]))
+PY
 }
-for protected_path in "$caller_source" "$SRC" "$OUT" "$APK_DIR" "$APK_SRC"; do
-  if paths_overlap "$DIST_ROOT" "$protected_path"; then
-    echo "DIST_DIR must not overlap Chromium source or Android build output: $DIST_ROOT" >&2
-    exit 1
-  fi
-done
+require_distribution_path
 
 APK_NAME="GCSA-aegis-${APP_VERSION}-chromium-${VERSION}-android-arm64.apk"
 ALIAS_NAME="GCSA-aegis.apk"
@@ -217,7 +218,8 @@ if [[ "${AEGIS_ALLOW_DIRTY_IDENTITY:-0}" == "1" ]]; then
 fi
 CHROMIUM_SRC="$SRC" AEGIS_IDENTITY_TARGET=android node "$ROOT_DIR/scripts/write-build-identity.mjs" "${identity_args[@]}"
 
-require_apk_mount_view
+require_package_source_view
+require_distribution_path
 
 STAGED_OUTPUTS=(
   "$STAGED_APK"
