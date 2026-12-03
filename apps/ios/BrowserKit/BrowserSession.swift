@@ -302,19 +302,33 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         // The owned task is revoked by Stop, a newer navigation or view teardown.
         loadTask = Task { @MainActor [weak self] in
             await Task.yield()
-            guard let self, !Task.isCancelled, generation == self.loadGeneration,
-                  self.matchesPendingAddressNavigation(pending), self.pendingProxyRequest != nil else { return }
-            guard let view = history.view, view === self.loadedWebView,
-                  view.backForwardList.currentItem === history.source,
-                  (view.backForwardList.backList + view.backForwardList.forwardList).contains(where: { $0 === history.target }) else {
-                self.failPendingProxyNavigation(pending)
-                return
+            let rollbackDeadline = ContinuousClock.now + .seconds(2)
+            while let self, !Task.isCancelled, generation == self.loadGeneration,
+                  self.matchesPendingAddressNavigation(pending), self.pendingProxyRequest != nil {
+                guard let view = history.view, view === self.loadedWebView else {
+                    self.failPendingProxyNavigation(pending)
+                    return
+                }
+                let list = view.backForwardList
+                let current = list.currentItem
+                let otherItems = list.backList + list.forwardList
+                if current === history.source, otherItems.contains(where: { $0 === history.target }) {
+                    self.pendingAddressNavigation = nil
+                    self.pendingProxyRequest = nil
+                    self.navigationState.continueLoad(url: history.target.url, method: self.attempt.method,
+                                                      unsafeReplay: self.attempt.hasReplayableBody)
+                    self.issueHistoryNavigation(to: history.target, in: view)
+                    return
+                }
+                // WebKit can move the cursor to the target before policy, then
+                // restore the source asynchronously after receiving our cancel.
+                guard current === history.target, otherItems.contains(where: { $0 === history.source }),
+                      ContinuousClock.now < rollbackDeadline else {
+                    self.failPendingProxyNavigation(pending)
+                    return
+                }
+                do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
             }
-            self.pendingAddressNavigation = nil
-            self.pendingProxyRequest = nil
-            self.navigationState.continueLoad(url: history.target.url, method: self.attempt.method,
-                                              unsafeReplay: self.attempt.hasReplayableBody)
-            self.issueHistoryNavigation(to: history.target, in: view)
         }
     }
     private var terminatingProxyDocuments = 0

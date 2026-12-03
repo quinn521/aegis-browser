@@ -3171,6 +3171,13 @@ extension AccessHostRecoveryWebKitTests {
         try await exercisePublicRegionalSites(usesBetaCatalogue: true, checksRegion: true)
     }
 
+    func testPrivateBetaFirstNodeRegionComparisonOnDevice() async throws {
+        guard ProcessInfo.processInfo.environment["AEGIS_VERIFY_PRIVATE_BETA_REGION"] == "1" else {
+            throw XCTSkip("Requires a real iPhone and the first private Beta node")
+        }
+        try await exercisePublicRegionalSites(usesBetaCatalogue: true, checksRegion: true, checksRegionOnly: true)
+    }
+
     func testManualWebsiteFailureOffersOneShotProxyRetryOnDevice() async throws {
         guard ProcessInfo.processInfo.environment["AEGIS_VERIFY_MANUAL_PROXY_RETRY"] == "1" else {
             throw XCTSkip("Requires an explicit real-iPhone manual proxy retry check")
@@ -3395,7 +3402,7 @@ extension AccessHostRecoveryWebKitTests {
         XCTAssertTrue(laterIsOriginal)
     }
 
-    private func exercisePublicRegionalSites(usesBetaCatalogue: Bool, checksRegion: Bool = false,
+    private func exercisePublicRegionalSites(usesBetaCatalogue: Bool, checksRegion: Bool = false, checksRegionOnly: Bool = false,
                                              checksManualRetry: Bool = false, checksOutsideRegion: Bool = false) async throws {
         let fixture = AccessGeoSiteCacheTests.Fixture()
         defer { fixture.clean() }
@@ -3562,6 +3569,11 @@ extension AccessHostRecoveryWebKitTests {
                 throw XCTSkip("The independent original exit is not outside mainland China")
             } catch {
                 XCTFail("The independent original and managed exit observations could not both complete")
+            }
+            if checksRegionOnly {
+                browser.closeWindow()
+                if let core { _ = await core.stopAndConfirm() }
+                return
             }
             if checksRegion {
                 if coordinator.websiteSelection?.usesAutomaticRegion == true {
@@ -5609,6 +5621,10 @@ extension AccessHostRecoveryWebKitTests {
         let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: coordinator)
         defer { browser.closeWindow() }
         let tab = try XCTUnwrap(browser.activeTab)
+#if DEBUG && targetEnvironment(simulator)
+        // The in-memory origin serves only plaintext HTTP on the synthetic hosts.
+        tab.keepsExplicitHTTPForTesting = true
+#endif
         try await tab.prepareContentRulesForTests()
         let restoreOriginal = try observeOriginalStore(of: tab, port: originalPort)
         defer { restoreOriginal() }
@@ -5620,7 +5636,8 @@ extension AccessHostRecoveryWebKitTests {
         tab.load(post)
         XCTAssertNotNil(tab.loadingError)
         XCTAssertEqual(publisher.provisionCount, 0)
-        post.httpBody = Data("site-write".utf8)
+        let postBody = "site-write"
+        post.httpBody = Data(postBody.utf8)
         tab.load(post)
         XCTAssertNotNil(tab.loadingError)
         XCTAssertEqual(publisher.provisionCount, 0)
@@ -5629,25 +5646,46 @@ extension AccessHostRecoveryWebKitTests {
         try await waitUntil(seconds: 15, {
             self.attach(tab.webView, to: window)
             return tab.committedMainFrameURL == final && !tab.isLoading && managed.transcript.contains("GET /a.css ")
-        }, message: "A managed redirect must commit a real document and load its unmatched stylesheet: \(managed.transcript)")
+        }, message: "A managed redirect must commit a real document and load its unmatched stylesheet. "
+            + "Managed connections: \(managed.authorities); original connections: \(original.authorities); "
+            + "error: \(tab.loadingError ?? "none"); requests: \(managed.transcript)")
         XCTAssertEqual(tab.boundHostName, final.host)
         XCTAssertTrue(managed.transcript.contains("GET /redirect "))
         XCTAssertTrue(managed.transcript.contains("GET /final "))
         XCTAssertTrue(managed.authorities.contains("cdn.invalid:80"))
         XCTAssertTrue(original.authorities.isEmpty)
         XCTAssertFalse(managed.transcript.contains("cold-post"))
+        let landingView = tab.webView
+        let landingStore = tab.websiteDataStore
 
         post.url = start.appendingPathComponent("cross-store-post")
         tab.load(post)
         XCTAssertNotNil(tab.loadingError)
         XCTAssertEqual(tab.boundHostName, final.host)
+        XCTAssertTrue(tab.webView === landingView)
+        XCTAssertTrue(tab.websiteDataStore === landingStore)
         XCTAssertFalse(managed.transcript.contains("cross-store-post"))
 
-        post.url = final.appendingPathComponent("same-store-post")
+        let sameStorePost = final.appendingPathComponent("same-store-post")
+        let postRequestLine = "POST /final/same-store-post "
+        post.url = sameStorePost
+        let previousOpenCount = managed.authorities.count
+        let previousTranscriptLength = managed.transcript.count
         tab.load(post)
-        try await waitUntil({ managed.transcript.contains("POST /final/same-store-post ") && !tab.isLoading },
-                            message: "A write in its existing managed store must reach the listener")
-        XCTAssertEqual(managed.transcript.components(separatedBy: "POST /final/same-store-post ").count, 2)
+        try await waitUntil({ tab.committedMainFrameURL == sameStorePost && !tab.isLoading && managed.transcript.contains(postRequestLine) },
+                            message: "A write in its existing managed store must reach the listener and commit. "
+                                + "New managed connections: \(managed.authorities.dropFirst(previousOpenCount)); "
+                                + "original connections: \(original.authorities); error: \(tab.loadingError ?? "none"); "
+                                + "requested: \(String(describing: tab.requestedURL)); committed: \(String(describing: tab.committedMainFrameURL)); "
+                                + "requests: \(managed.transcript.dropFirst(previousTranscriptLength))")
+        XCTAssertTrue(tab.webView === landingView)
+        XCTAssertTrue(tab.websiteDataStore === landingStore)
+        let transcript = managed.transcript
+        XCTAssertEqual(transcript.components(separatedBy: postRequestLine).count - 1, 1)
+        XCTAssertEqual(transcript.components(separatedBy: postBody).count - 1, 1)
+        XCTAssertFalse(transcript.contains("cold-post"))
+        XCTAssertTrue(original.authorities.isEmpty)
+        XCTAssertFalse(transcript.contains("cross-store-post"))
         XCTAssertEqual(publisher.provisionCount, 1)
 
         XCTAssertFalse(coordinator.snapshot(for: tab).autoRecoveryEnabled)

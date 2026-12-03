@@ -1447,6 +1447,12 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         let duplicate = try XCTUnwrap(history.currentItem)
         XCTAssertFalse(duplicate === firstItem)
         let coordinator = OptionalHistoryPreparation()
+        var heldItem: WKBackForwardListItem?
+        coordinator.onHold = { pending in
+            // An unavailable optional route can return before WebKit restores the cursor.
+            heldItem = history.currentItem
+            tab.continueWithoutDefaultRoute(pending)
+        }
         tab.hostCoordinator = coordinator
         let steps: [(back: Bool, item: WKBackForwardListItem, previous: [WKBackForwardListItem], next: [WKBackForwardListItem])] = [
             (true, secondItem, initialBack + [firstItem], [duplicate]),
@@ -1455,20 +1461,32 @@ final class AccessNavigationRecoveryTests: XCTestCase {
             (false, duplicate, initialBack + [firstItem, secondItem], []),
         ]
         for (index, step) in steps.enumerated() {
+            let source = history.currentItem
             trace.finished = nil
+            let previousHoldCount = coordinator.held.count
             if step.back { tab.goBack() } else { tab.goForward() }
             let identity = tab.currentAttemptIDForTests
             await waitUntil({ coordinator.held.count == index + 1 }, timeout: 10)
-            let pending = try XCTUnwrap(coordinator.held.last)
+            let pending = try XCTUnwrap(coordinator.held.dropFirst(previousHoldCount).first,
+                "Step \(index) must hold the new history traversal before resuming it")
             XCTAssertEqual(pending.navigationID, identity, "Preparation must retain the history operation's identity")
-            tab.continueWithoutDefaultRoute(pending)
             // URL 相同不能证明已经回到目标历史项；等待 WebKit 的真实游标。
             await waitUntil({ trace.finished != nil && history.currentItem === step.item && !view.isLoading && !tab.isLoading }, timeout: 10)
-            XCTAssertNotNil(trace.finished, "历史回退必须完成：\(tab.loadingError ?? "无加载错误")")
+            XCTAssertNotNil(trace.finished, "Step \(index) must finish. Error: \(tab.loadingError ?? "none")")
             XCTAssertTrue(tab.webView === view)
-            XCTAssertTrue(history.currentItem === step.item, "Fallback must traverse the original item rather than append its URL")
-            XCTAssertEqual(history.backList, step.previous); XCTAssertEqual(history.forwardList, step.next)
-            XCTAssertEqual(tab.canGoBack, !step.previous.isEmpty); XCTAssertEqual(tab.canGoForward, !step.next.isEmpty)
+            XCTAssertTrue(history.currentItem === step.item,
+                "Fallback must traverse the original item rather than append its URL. Step \(index): "
+                    + "current \(String(describing: history.currentItem.map(ObjectIdentifier.init))), "
+                    + "source \(String(describing: source.map(ObjectIdentifier.init))), held \(String(describing: heldItem.map(ObjectIdentifier.init))), "
+                    + "expected \(ObjectIdentifier(step.item))")
+            XCTAssertEqual(history.backList, step.previous)
+            XCTAssertEqual(history.forwardList, step.next)
+            XCTAssertEqual(tab.currentAttemptIDForTests, pending.navigationID)
+            XCTAssertEqual(view.url, step.item.url)
+            XCTAssertEqual(tab.committedMainFrameURL, step.item.url)
+            XCTAssertNil(tab.loadingError)
+            XCTAssertEqual(tab.canGoBack, !step.previous.isEmpty)
+            XCTAssertEqual(tab.canGoForward, !step.next.isEmpty)
             XCTAssertEqual(coordinator.held.count, index + 1, "Resuming the same attempt must not prepare in a loop")
             guard history.currentItem === step.item else { return }
         }
@@ -1491,6 +1509,7 @@ final class AccessNavigationRecoveryTests: XCTestCase {
         let pending = try XCTUnwrap(coordinator.held.last)
         coordinator.enabled = false
         let newer = root.appendingPathComponent("newer")
+        tab.continueWithoutDefaultRoute(pending)
         tab.load(newer)
         await waitUntil { tab.committedMainFrameURL == newer && !tab.isLoading }
         let history = tab.webView.backForwardList, item = history.currentItem, back = history.backList
@@ -2214,6 +2233,7 @@ private final class OptionalHistoryPreparation: BrowserHostStoreCoordinating {
     var enabled = true
     var required = false
     var held: [BrowserPendingAddressNavigation] = []
+    var onHold: (@MainActor (BrowserPendingAddressNavigation) -> Void)?
     // Local HTTP is exempt in production; this adapter controls only the optional
     // service outcome while history, policy callbacks and recovery use real WebKit.
     func requiresProxyPreparation(tab: BrowserTab, url: URL) -> Bool { enabled && tab.canTryDefaultRoute(for: url) }
@@ -2222,6 +2242,7 @@ private final class OptionalHistoryPreparation: BrowserHostStoreCoordinating {
         guard let url = request.url, requiresProxyPreparation(tab: tab, url: url) else { return false }
         guard let pending = required ? tab.holdForProxy(request) : tab.holdForOptionalProxy(request) else { return false }
         held.append(pending)
+        onHold?(pending)
         return true
     }
     func wouldSwitchStore(tab: BrowserTab, url: URL) -> Bool { false }
