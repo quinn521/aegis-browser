@@ -224,8 +224,23 @@ update_src_to_pin() {
   if [[ -n "$current" && "$current" != "$COMMIT" ]]; then
     local paths=(.)
     if [[ -n "$tool_arch" ]]; then paths+=(':(exclude)DEPS'); fi
-    if ! git -C "$src_path" diff --quiet --cached -- "${paths[@]}" ||
-       ! git -C "$src_path" diff --quiet -- "${paths[@]}"; then
+    if ! git -C "$src_path" diff --quiet --cached --ignore-submodules=none -- "${paths[@]}"; then
+      echo "Refusing to switch Chromium revisions with local changes in src." >&2
+      return 1
+    fi
+    if ! git -C "$src_path" diff --quiet --ignore-submodules=none -- v8; then
+      python3 -ISB - "$ROOT_DIR/scripts/ci/candidate.py" "$src_path" "$profile" <<'PYTHON' || return 1
+from pathlib import Path
+from runpy import run_path
+import sys
+checks = run_path(sys.argv[1])
+source = Path(sys.argv[2]).resolve(strict=True)
+patches = checks['BROWSER'] / ('patches-android' if sys.argv[3] == 'android' else 'patches')
+checks['verify_sync_v8'](source, patches)
+PYTHON
+      paths+=(':(exclude)v8')
+    fi
+    if ! git -C "$src_path" diff --quiet -- "${paths[@]}"; then
       echo "Refusing to switch Chromium revisions with local changes in src." >&2
       return 1
     fi

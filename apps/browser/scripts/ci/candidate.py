@@ -157,6 +157,24 @@ def verify_tree(src, base, patches):
         return actual
 
 
+def verify_sync_v8(source, patches):
+    v8 = source / 'v8'
+    guard = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+    guard['require_patch_v8'](source.parent, v8)
+    guard['require_sync_repository'](source.parent, v8)
+    query = guard['source_query'](v8, 'git')
+    if (not git(source, 'ls-tree', 'HEAD', '--', 'v8').startswith('160000 commit ')
+            or any(not entry.startswith('H ') for entry in query('-c', 'core.quotePath=true', 'ls-files', '-v').splitlines())
+            or query('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none')):
+        raise ValueError('Refusing to sync local V8 changes')
+    base = query('rev-parse', '--verify', 'HEAD~' + str(len(series(patches / 'v8'))))
+    original = git(source, 'rev-parse', '--verify', f'HEAD~{len(series(patches))}:v8',
+                   env=dict(os.environ, GIT_NO_LAZY_FETCH='1'))
+    if original != base:
+        raise ValueError('V8 replay does not start at the Chromium gitlink')
+    verify_tree(v8, base, patches / 'v8')
+
+
 def read_candidate_pin(name, browser=BROWSER, *, require_override=False):
     # 不同平台发布补丁号可能不同；可在审核后的候选分支提供独立 pin 与补丁目录。
     override = browser / 'ci-pins' / (name + '.json')

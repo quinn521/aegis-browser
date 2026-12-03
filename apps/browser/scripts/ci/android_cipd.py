@@ -466,6 +466,10 @@ def require_rotation_registrations(site):
         if relative not in git_dirs:
             revision = queries[1]('rev-parse', '--verify', 'HEAD^{commit}')
             require_tracked_checkout(incoming, incoming, queries[1], revision)
+            if payloads or git_dirs:
+                for filename in ('DEPS', '.gitmodules'):
+                    if os.path.lexists(current / filename) or os.path.lexists(incoming / filename):
+                        require_matching_payload(current / filename, incoming / filename)
             continue
         commits = [query('rev-parse', '--verify', 'HEAD^{commit}') for query in queries]
         if commits[0] != commits[1]:

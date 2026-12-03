@@ -502,6 +502,32 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             self.assertEqual(ci.windows_system_executable('taskkill.exe'),
                              str(taskkill.resolve()))
 
+    def test_sync_accepts_only_a_clean_replayed_v8_gitlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source, patches = root / 'src', root / 'patches'
+            v8 = source / 'v8'
+            v8.mkdir(parents=True)
+            (patches / 'v8').mkdir(parents=True)
+            for repo in (source, v8):
+                ci.git(repo, 'init', '-q')
+                ci.git(repo, 'config', 'user.name', 'Fixture')
+                ci.git(repo, 'config', 'user.email', 'test@example.invalid')
+                ci.git(repo, 'config', 'core.autocrlf', 'false')
+            for value in (b'base\n', b'replayed\n'):
+                (v8 / 'input').write_bytes(value)
+                for repo, name in ((v8, 'input'), (source, 'v8')):
+                    ci.git(repo, 'add', name)
+                    ci.git(repo, 'commit', '-qm', 'fixture')
+            for repo, folder in ((v8, patches / 'v8'), (source, patches)):
+                ci.git(repo, 'format-patch', '-1', '-o', str(folder))
+                (folder / 'series').write_text(next(folder.glob('*.patch')).name + '\n')
+            ci.git(v8, 'commit', '--amend', '-qm', 'alternate replay identity')
+            ci.verify_sync_v8(source, patches)
+            (v8 / 'input').write_bytes(b'changed\n')
+            with self.assertRaisesRegex(ValueError, 'local V8 changes'):
+                ci.verify_sync_v8(source, patches)
+
     def test_real_git_replay_detects_wrong_tree_and_preserves_worktree(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
