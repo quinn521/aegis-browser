@@ -1245,12 +1245,14 @@ PYTHON"""),
         wrapper = wrapper_dir / 'python3'
         wrapper.write_text(f'#!{sys.executable}\n' + """import os, sys
 from pathlib import Path
-if sys.argv[1:] == ['-ISB', '-', os.environ['CHROMIUM_ROOT'], 'Linux', '1', '.gclient-other', '1']:
+stage = ['-ISB', '-', os.environ['CHROMIUM_ROOT'], 'Linux', '1', '.gclient-other', '1']
+if sys.argv[1:1 + len(stage)] == stage:
     config = Path('.gclient-other')
     if os.environ['CONFIG_CHANGE'] == 'remove':
         config.unlink()
     else:
         config.write_text(config.read_text() + '# replacement during profile selection\\n')
+    Path(__file__).with_name(os.environ['CONFIG_CHANGE'] + '.applied').touch()
 os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 """)
         wrapper.chmod(0o755)
@@ -1260,6 +1262,7 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
                 result = subprocess.run(command, capture_output=True, timeout=30,
                                         env={**env, 'PATH': str(wrapper_dir) + os.pathsep + env['PATH'],
                                              'CONFIG_CHANGE': change})
+                self.assertTrue((wrapper_dir / (change + '.applied')).is_file(), result.stderr)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(b'gclient configuration changed during sync', result.stderr)
                 self.assertEqual(self.deps.read_bytes(), before)
