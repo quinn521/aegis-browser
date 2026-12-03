@@ -28,6 +28,10 @@ if ! command -v gclient >/dev/null; then
   exit 1
 fi
 
+case "${AEGIS_ANDROID_GCLIENT_RUNNER:-}" in
+  /*) ;;
+  */*) export AEGIS_ANDROID_GCLIENT_RUNNER="$PWD/$AEGIS_ANDROID_GCLIENT_RUNNER" ;;
+esac
 mkdir -p "$CHROMIUM_ROOT"
 cd -P -- "$CHROMIUM_ROOT"
 CHROMIUM_ROOT="$PWD"
@@ -203,6 +207,8 @@ if current not in (committed, legacy):
     sys.exit(f"Refusing to change local Chromium DEPS edits: {deps}")
 wanted = legacy if sys.argv[2] == "arm64" else committed
 if current != wanted:
+    if deps.stat().st_nlink != 1:
+        sys.exit(f"Refusing to rewrite a shared Chromium DEPS file: {deps}")
     deps.write_bytes(wanted)
 print("--skip-worktree" if wanted != committed else "--no-skip-worktree")
 PYTHON

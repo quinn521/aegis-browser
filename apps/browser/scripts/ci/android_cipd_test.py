@@ -457,12 +457,18 @@ class AndroidCipdTests(unittest.TestCase):
         self.assertFalse((self.job / 'unused').exists())
 
     def test_rotation_preserves_registered_git_and_package_state(self):
+        (self.source / '.git/info/exclude').write_text('/' + str(self.payload.relative_to(self.source).as_posix()) + '\n')
         next_src = self.site / 'src.next'
         shutil.copytree(self.source, next_src, symlinks=True)
         self.site.joinpath('.gclient_entries').write_text(
             'entries = ' + repr({'src': 'fixture', self.subdir + ':fixture': 'fixture@version'}))
         before = self.source.stat(), next_src.stat()
         cipd.require_rotation_registrations(self.site)
+        unexpected = next_src / 'local-input.gni'
+        unexpected.touch()
+        with self.assertRaisesRegex(ValueError, 'untracked files'):
+            cipd.require_rotation_registrations(self.site)
+        unexpected.unlink()
         incoming = next_src / self.payload.relative_to(self.source)
         self.replace_bytes(incoming, b'other jar')
         with self.assertRaisesRegex(ValueError, 'dependency file differs'):
@@ -598,6 +604,7 @@ class AndroidCipdTests(unittest.TestCase):
     def test_rotation_checks_tracked_files_and_index_in_nested_dependency(self):
         dep = self.source / 'third_party' / 'engine'
         dep.mkdir(parents=True)
+        (self.source / '.git/info/exclude').write_text('/third_party/\n')
 
         def git(directory, *args):
             return cipd.run_tool(['git', '-C', str(directory), *args])
@@ -682,7 +689,7 @@ class AndroidCipdTests(unittest.TestCase):
     def test_rotation_checks_the_primary_object_directory_after_exchange(self):
         prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
         objects = prepared / '.git' / 'objects'
-        shutil.rmtree(objects)
+        objects.rename(self.job / 'original-objects')
         active = self.source / '.git' / 'objects'
         # Both links resolve now. After the exchange each points back at itself.
         for value in (active, Path('../../src/.git/objects')):
@@ -695,6 +702,13 @@ class AndroidCipdTests(unittest.TestCase):
         objects.symlink_to(cache, target_is_directory=True)
         cipd.require_rotation_registrations(self.site)
         pack = cache / 'pack'
+        packed_link = pack / 'linked.idx'
+        packed_target = active / 'pack' / 'linked.idx'
+        packed_target.touch()
+        packed_link.symlink_to(packed_target)
+        with self.assertRaisesRegex(ValueError, 'Git object directory would move'):
+            cipd.require_rotation_registrations(self.site)
+        packed_link.unlink()
         shutil.rmtree(pack)
         pack.symlink_to(active / 'pack', target_is_directory=True)
         with self.assertRaisesRegex(ValueError, 'Git object directory would move'):
@@ -1948,7 +1962,18 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 
         deps.write_bytes(clean.replace(b'gperf/${{platform}}', b'gperf/linux-amd64'))
         git('update-index', '--skip-worktree', '--', 'DEPS')
-        migrated = fetch()
+        retained = self.job / 'retained-DEPS'
+        retained_bytes = deps.read_bytes()
+        os.link(deps, retained)
+        rejected = fetch()
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b'shared Chromium DEPS', rejected.stderr)
+        self.assertEqual(retained.read_bytes(), retained_bytes)
+        retained.unlink()
+        runner = self.job / 'relative-runner'
+        runner.write_text('#!/bin/sh\nexec "$@"\n')
+        runner.chmod(0o755)
+        migrated = fetch(AEGIS_ANDROID_GCLIENT_RUNNER=os.path.relpath(runner))
         self.assertEqual(migrated.returncode, 0, migrated.stderr)
         self.assertEqual(git('rev-parse', 'HEAD'), android_commit)
         self.assertEqual(git('ls-files', '-v', '--', 'DEPS'), 'H DEPS')

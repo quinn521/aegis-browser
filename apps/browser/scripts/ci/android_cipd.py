@@ -425,12 +425,20 @@ def require_relocatable_git(directory, query, moving):
     # count-objects lists alternates only. The primary object directory, or a
     # directory inside it, can be a link into the other checkout that moves.
     objects = Path(query('rev-parse', '--path-format=absolute', '--git-common-dir')) / 'objects'
-    links = [objects] if objects.is_symlink() else []
-    with os.scandir(objects) as entries:
-        links.extend(Path(entry.path) for entry in entries if entry.is_symlink())
-    for link in links:
-        if not portable_reference(link.parent, Path(os.readlink(link))):
-            raise ValueError(f'Git object directory would move during rotation: {link}')
+    pending = [objects]
+    visited = set()
+    while pending:
+        path = pending.pop()
+        if path.is_symlink():
+            if not portable_reference(path.parent, Path(os.readlink(path))):
+                raise ValueError(f'Git object directory would move during rotation: {path}')
+            path = path.resolve(strict=True)
+        if path in visited or not path.is_dir():
+            continue
+        visited.add(path)
+        with os.scandir(path) as entries:
+            pending.extend(Path(entry.path) for entry in entries
+                           if entry.is_symlink() or entry.is_dir(follow_symlinks=False))
 
 
 def require_tracked_checkout(directory, query, revision):
@@ -478,6 +486,8 @@ def require_tracked_checkout(directory, query, revision):
             raise ValueError(error)
         if digest.hexdigest().encode() != expected:
             raise ValueError(error)
+    if query('ls-files', '--others', '--exclude-standard', '--directory', '--no-empty-directory', '-z', raw=True):
+        raise ValueError(f'Prepared Git checkout contains untracked files: {directory}')
 
 
 def require_patch_v8(site, v8, *, mounts=None):
