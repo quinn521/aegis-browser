@@ -3,6 +3,7 @@
 #ifndef CHROME_BROWSER_AEGIS_ACCESS_ACCESS_PROXYING_URL_LOADER_FACTORY_H_
 #define CHROME_BROWSER_AEGIS_ACCESS_ACCESS_PROXYING_URL_LOADER_FACTORY_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -20,6 +21,7 @@
 #include "content/public/browser/weak_document_ptr.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
 #include "mojo/public/cpp/bindings/remote.h"
+#include "mojo/public/cpp/system/message_pipe.h"
 #include "services/network/public/cpp/url_loader_factory_builder.h"
 #include "services/network/public/mojom/url_loader_factory.mojom.h"
 #include "services/network/public/mojom/aegis_access_route.mojom.h"
@@ -29,6 +31,7 @@ class Profile;
 
 namespace content {
 class RenderFrameHost;
+class RenderProcessHost;
 class StoragePartition;
 class WebContents;
 }
@@ -50,7 +53,7 @@ class AccessProxyingURLTrackedRequest;
 // remain bound to one stable logical request identity. Search/browser-process
 // prefetch outside LoadingPredictor, explicit ServiceWorker update-check,
 // preconnect,
-// WebSocket, BFCache, and prerender remain later slices.
+// BFCache and prerender remain later slices.
 // Each request is re-evaluated from its browser-owned attribution source and the
 // latest published Access state
 // before it may reach the target Network Service factory.
@@ -84,6 +87,17 @@ class AccessProxyingURLLoaderFactory : public network::mojom::URLLoaderFactory {
   AccessProxyingURLLoaderFactory& operator=(
       const AccessProxyingURLLoaderFactory&) = delete;
   ~AccessProxyingURLLoaderFactory() override;
+
+#if BUILDFLAG(IS_MAC)
+  static void PrepareWebSocketAccessRoute(
+      content::RenderProcessHost& process,
+      content::RenderFrameHost* creator_frame,
+      const GURL& url,
+      mojo::MessagePipeHandle handshake_pipe,
+      base::OnceCallback<void(
+          int, network::mojom::AegisAccessWebSocketRoutePtr)> callback);
+  static size_t PendingWebSocketPreparationsForTesting(Profile* profile);
+#endif
 
   static void MaybeProxyDocumentSubresource(
       Profile* profile,

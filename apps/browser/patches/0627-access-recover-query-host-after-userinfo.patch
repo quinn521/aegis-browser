@@ -1,0 +1,160 @@
+From 937f24779f184a40610af2923c1da903888d4a4d Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 13:47:02 +0800
+Subject: [PATCH] Recover explicit URL host after escaped userinfo
+
+---
+ .../browser/aegis/access/access_core_log.cc   | 86 +++++++++++--------
+ .../aegis/access/access_core_log_unittest.cc  |  7 ++
+ 2 files changed, 59 insertions(+), 34 deletions(-)
+
+diff --git a/chrome/browser/aegis/access/access_core_log.cc b/chrome/browser/aegis/access/access_core_log.cc
+index 5c112c166a2836414d7d86d789aaff1241ce4328..381cf9f47cc8bb3cca859c84bb7ce1d9da576b6d 100644
+--- a/chrome/browser/aegis/access/access_core_log.cc
++++ b/chrome/browser/aegis/access/access_core_log.cc
+@@ -782,6 +782,8 @@ class ProtectedValues {
+     const auto host = TrimEndpointWhitespace(value.substr(1, close - 1));
+     if (host.empty() || host.find_first_of("@[]") != host.npos)
+       return std::nullopt;
++    if (host.find(':') != host.npos && !ParseQueryIpHost(host))
++      return std::nullopt;
+     const auto suffix = value.substr(close + 1);
+     const auto port = suffix.substr(0, QueryEndpointEnd(suffix));
+     if (!ValidOptionalPort(port))
+@@ -790,45 +792,54 @@ class ProtectedValues {
+   }
+ 
+   static std::string_view BoundQueryEndpoint(std::string_view value) {
++    if (const auto end = BracketedQueryEndpointEnd(value))
++      return value.substr(0, *end);
+     const auto boundary = QueryEndpointEnd(value);
+     const auto userinfo = value.rfind("@[", boundary);
+-    const auto endpoint = userinfo == value.npos
+-                              ? value
+-                              : value.substr(userinfo + 1);
+-    if (const auto end = BracketedQueryEndpointEnd(endpoint))
+-      return endpoint.substr(0, *end);
+-    return value.substr(0, boundary);
++    if (userinfo != value.npos) {
++      const auto endpoint = value.substr(userinfo + 1);
++      if (const auto end = BracketedQueryEndpointEnd(endpoint))
++        return endpoint.substr(0, *end);
++    }
++    value = value.substr(0, boundary);
++    if (const auto final_userinfo = value.rfind('@');
++        final_userinfo != value.npos) {
++      value.remove_prefix(final_userinfo + 1);
++    }
++    if (value.starts_with('[') && !BracketedQueryEndpointEnd(value))
++      return {};
++    return value;
++  }
++
++  static std::string_view SelectQueryEndpoint(std::string_view raw,
++                                             std::string_view decoded) {
++    if (const auto end = BracketedQueryEndpointEnd(decoded))
++      return decoded.substr(0, *end);
++
++    const auto userinfo = decoded.find('@');
++    if (userinfo < decoded.find_first_of("/?#\\")) {
++      const auto endpoint = BoundQueryEndpoint(decoded.substr(userinfo + 1));
++      if (!endpoint.empty())
++        return endpoint;
++    }
++
++    // Escaped separators in genuine userinfo can look like a path after
++    // decoding. Consult the literal separator if the decoded span is absent.
++    const auto literal = raw.find('@');
++    if (literal != raw.npos) {
++      const auto offset =
++          base::UnescapeBinaryURLComponent(raw.substr(0, literal)).size();
++      return BoundQueryEndpoint(decoded.substr(offset + 1));
++    }
++    return BoundQueryEndpoint(decoded);
+   }
+ 
+   void AddExplicitQueryHost(std::string_view raw) {
+     raw = raw.substr(0, raw.find_first_of("/?#\\"));
+     const auto decoded = base::UnescapeBinaryURLComponent(
+         raw, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
+-    auto authority = std::string_view(decoded);
+-    if (const auto end = BracketedQueryEndpointEnd(authority)) {
+-      authority = authority.substr(0, *end);
+-    } else {
+-      const auto path = authority.find_first_of("/?#\\");
+-      auto userinfo = authority.find('@');
+-      if (userinfo >= path) {
+-        // An escaped separator can belong to userinfo before a literal '@'.
+-        // Without such a delimiter, the decoded path ends the authority.
+-        const auto literal = raw.find('@');
+-        userinfo = literal == raw.npos
+-            ? authority.npos
+-            : base::UnescapeBinaryURLComponent(raw.substr(0, literal)).size();
+-      }
+-
+-      if (userinfo != authority.npos)
+-        authority.remove_prefix(userinfo + 1);
+-      authority = BoundQueryEndpoint(authority);
+-      if (const auto final_userinfo = authority.rfind('@');
+-          final_userinfo != authority.npos) {
+-        authority.remove_prefix(final_userinfo + 1);
+-      }
+-    }
+-    if (authority.empty() ||
+-        (authority.starts_with('[') && authority.find(']') == authority.npos))
++    const auto authority = SelectQueryEndpoint(raw, decoded);
++    if (authority.empty())
+       return;
+     AddAuthorityHost(authority);
+     const size_t offset = authority.data() - decoded.data();
+@@ -933,15 +944,22 @@ class ProtectedValues {
+     AddAuthorityHost(authority);
+   }
+ 
+-  bool AddIpHost(std::string_view value) {
++  static std::optional<net::IPAddress> ParseQueryIpHost(std::string_view value) {
+     const size_t zone = value.find('%');
+     net::IPAddress address;
+     if (!address.AssignFromIPLiteral(value.substr(0, zone)))
+-      return false;
++      return std::nullopt;
+     // The Go HTTP wire authority has no IPv6 zone even when the dial uses one.
+     if (zone != value.npos && (!address.IsIPv6() || zone + 1 == value.size()))
++      return std::nullopt;
++    return address;
++  }
++
++  bool AddIpHost(std::string_view value) {
++    const auto address = ParseQueryIpHost(value);
++    if (!address)
+       return false;
+-    AddDestination(CanonicalIpHost(address));
++    AddDestination(CanonicalIpHost(*address));
+     return true;
+   }
+ 
+diff --git a/chrome/browser/aegis/access/access_core_log_unittest.cc b/chrome/browser/aegis/access/access_core_log_unittest.cc
+index e0b21ceedc255dc0c40897be5f66d6a0119a0d69..3e100ff688397af4f161a1811876c8452e2efa7c 100644
+--- a/chrome/browser/aegis/access/access_core_log_unittest.cc
++++ b/chrome/browser/aegis/access/access_core_log_unittest.cc
+@@ -366,6 +366,10 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
+       "empty-bracket-userinfo.example/path"
+       "&blank-bracket-userinfo=https://%5B%20%5D%2Faccount@"
+       "blank-bracket-userinfo.example/path"
++      "&label-bracket-userinfo=https://%5Bteam%3Arole%5D%2Faccount@"
++      "label-bracket-userinfo.example/path"
++      "&escaped-delimiter-userinfo=https://team%40%2Faccount@"
++      "escaped-delimiter-userinfo.example/path"
+       "&form-url=https://form-url.example+trailing"
+       "&form-url-note=https://account@form-url-note.example"
+       "+contact@form-note.example"
+@@ -421,6 +425,9 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
+   EXPECT_TRUE(HasDestinationRedactor(values, "encoded-prefix.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "empty-bracket-userinfo.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "blank-bracket-userinfo.example"));
++  EXPECT_TRUE(HasDestinationRedactor(values, "label-bracket-userinfo.example"));
++  EXPECT_TRUE(
++      HasDestinationRedactor(values, "escaped-delimiter-userinfo.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "form-url.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "form-url-note.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "form-url-bracket.example"));
