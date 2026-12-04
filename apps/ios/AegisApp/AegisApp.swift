@@ -63,8 +63,7 @@ struct AegisApp: App {
     @StateObject private var settings: BrowserSettings
     @StateObject private var downloads: DownloadManager
     @StateObject private var assistantTasks: AssistantTaskStore
-    // The account-backend adapter is retained for future integration, not enabled in this product.
-    @StateObject private var accountSession = AccessAccountSession(client: nil)
+    @StateObject private var accountSession: AccessAccountSession
     @StateObject private var subscriptionUsage: AccessSubscriptionUsageSession
     @StateObject private var readingLibrary: ReadingLibrary
     @StateObject private var accessSiteProxyRegistry: AccessSiteProxyStoreRegistry
@@ -136,14 +135,23 @@ struct AegisApp: App {
         let subscription = AccessSubscriptionUsageSession.product(usesAlphaNodes: alphaNodes.isConfigured,
                                                                   alphaRoutes: alphaNodes.routes)
         _subscriptionUsage = StateObject(wrappedValue: subscription)
+        let account = AccessAccountSession.product()
+        _accountSession = StateObject(wrappedValue: account)
         let hostRegistry = AccessHostDataStoreRegistry()
         weak var retirementOwner: AccessHostStoreCoordinator?
-        let publisher = AccessThreeXUIWebEntry.makePublisher(for: subscription, alphaNodes: alphaNodes) { identity, finish in
+        let retire: @MainActor (String, @escaping @MainActor () -> Void) -> Void = { identity, finish in
             if let retirementOwner {
                 retirementOwner.retireManagedDocuments(identity: identity, finish: finish)
             } else {
                 _ = hostRegistry.retireListener(identity: identity, finish: finish)
             }
+        }
+        let standard = AccessThreeXUIWebEntry.makePublisher(for: subscription, alphaNodes: alphaNodes, retireDocuments: retire)
+        let publisher: any AccessProxyEntryPublishing
+        if account.supportsTCPRoutes {
+            publisher = account.tcpRoutes.makePublisher(privateEntry: standard, retire: retire)
+        } else {
+            publisher = standard
         }
         let channel = AccessProductChannel.resolve()
         let alphaAcceleration = alphaNodes.enablesWebsiteAcceleration
@@ -162,6 +170,7 @@ struct AegisApp: App {
             channel: channel,
             alphaWebsiteAcceleration: alphaAcceleration,
             privateBetaWebsiteAcceleration: betaAcceleration,
+            accountWebsiteRoutes: account.supportsTCPRoutes,
             locationPreferences: defaults,
             geoSiteCache: geoSiteCache,
             geoSiteTransport: refreshGeoSite ? AccessGeoSiteUpdateTransport() : nil,
@@ -241,6 +250,10 @@ struct AegisApp: App {
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             subscriptionUsage.setActive(phase == .active)
+            if accountSession.supportsTCPRoutes {
+                accountSession.usageRefresh.setActive(phase == .active)
+                if phase == .background { accountSession.suspend() }
+            }
             if phase == .active { hostStores.checkpointGeoSiteClock() }
         }
     }
