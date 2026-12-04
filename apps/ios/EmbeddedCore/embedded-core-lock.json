@@ -51,8 +51,8 @@
     "reason": "XTLS/Xray-core Contents/Commits API returns no such ref (2026-11-10). Do not invent a digest."
   },
   "artifacts": {
-    "iosArm64Sha256": "600aea06919fb9c7a028b748a65f6b0482455fe758e506cc7d50da6f94c15621",
-    "iosArm64SimulatorSha256": "e7eea449ff620aeed561d04155572d36545cfdb01c9553a8565eb07780af628c",
+    "iosArm64Sha256": "c9407b5f93a0cae3593d4fc6dcef132aa1efdf54f2ab38c7efc1b8d16e667b7a",
+    "iosArm64SimulatorSha256": "32643604d5e3f9f08ae9d8ef357537e839fd5acbdb3dc145655fd50a60e34cb3",
     "xcframework": "AegisEmbeddedCore.xcframework"
   },
   "amneziaWG": {

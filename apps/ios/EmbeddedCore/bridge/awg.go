@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -57,7 +58,9 @@ func parseAWG(text string) (*awgProfile, error) {
 	section := ""
 	seen := make(map[string]bool)
 	var publicKey string
-	hasAWG := false
+	options := make(map[string]string)
+	var allowed []netip.Prefix
+	addresses := make(map[netip.Addr]bool)
 	for _, raw := range strings.Split(text, "\n") {
 		line, _, _ := strings.Cut(raw, "#")
 		line = strings.TrimSpace(line)
@@ -86,15 +89,18 @@ func parseAWG(text string) (*awgProfile, error) {
 		case "[interface]address":
 			for _, item := range strings.Split(value, ",") {
 				prefix, err := netip.ParsePrefix(strings.TrimSpace(item))
-				if err != nil || prefix.Addr().IsUnspecified() || prefix.Addr().IsMulticast() {
+				ip := prefix.Addr().Unmap()
+				if err != nil || ip.IsUnspecified() || ip.IsMulticast() || addresses[ip] {
 					return nil, errAWGProfile
 				}
-				p.addresses = append(p.addresses, prefix.Addr())
+				addresses[ip] = true
+				p.addresses = append(p.addresses, ip)
 			}
 		case "[interface]dns":
 			for _, item := range strings.Split(value, ",") {
 				ip, err := netip.ParseAddr(strings.TrimSpace(item))
-				if err != nil || ip.IsUnspecified() || ip.IsMulticast() {
+				ip = ip.Unmap()
+				if err != nil || ip.Zone() != "" || ip.IsUnspecified() || ip.IsMulticast() {
 					return nil, errAWGProfile
 				}
 				p.dns = append(p.dns, ip)
@@ -131,6 +137,7 @@ func parseAWG(text string) (*awgProfile, error) {
 				if err != nil {
 					return nil, errAWGProfile
 				}
+				allowed = append(allowed, prefix)
 				p.peer = append(p.peer, "allowed_ip="+prefix.String())
 			}
 		case "[peer]persistentkeepalive":
@@ -148,10 +155,15 @@ func parseAWG(text string) (*awgProfile, error) {
 				}
 			}
 			p.device = append(p.device, wire+"="+value)
-			hasAWG = true
+			options[wire] = value
 		}
 	}
-	if !hasAWG || len(p.addresses) == 0 || p.endpoint == "" || !seen["[interface]privatekey"] ||
+	// Keep only resolvers reachable via an interface family and this peer's routes.
+	p.dns = slices.DeleteFunc(p.dns, func(ip netip.Addr) bool {
+		return !slices.ContainsFunc(p.addresses, func(local netip.Addr) bool { return local.Is4() == ip.Is4() }) ||
+			!slices.ContainsFunc(allowed, func(route netip.Prefix) bool { return route.Contains(ip) })
+	})
+	if len(options) == 0 || len(p.dns) == 0 || !withinAWGBudget(options, p.mtu) || p.endpoint == "" || !seen["[interface]privatekey"] ||
 		publicKey == "" || !seen["[peer]allowedips"] {
 		return nil, errAWGProfile
 	}

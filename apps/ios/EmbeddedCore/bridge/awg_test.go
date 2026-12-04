@@ -5,18 +5,24 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
-func TestAWGProfileRejectsExtraPeersAndHostConfiguration(t *testing.T) {
+func fixtureAWGProfile() string {
 	key := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("a", 32)))
-	profile := "[Interface]\nPrivateKey=" + key + "\nAddress=10.0.0.2/32\nDNS=10.0.0.1\nJc=4\n" +
+	return "[Interface]\nPrivateKey=" + key + "\nAddress=10.0.0.2/32\nDNS=10.0.0.1\nJc=4\n" +
 		"[Peer]\nPublicKey=" + key + "\nEndpoint=peer.example:51820\nAllowedIPs=0.0.0.0/0\n"
+}
+
+func TestAWGProfileRejectsExtraPeersAndHostConfiguration(t *testing.T) {
+	profile := fixtureAWGProfile()
 	if !ValidateAWGProfile(profile) {
 		t.Fatal("single peer should be admitted")
 	}
@@ -27,6 +33,77 @@ func TestAWGProfileRejectsExtraPeersAndHostConfiguration(t *testing.T) {
 	} {
 		if ValidateAWGProfile(invalid) {
 			t.Fatal("invalid configuration admitted")
+		}
+	}
+}
+
+func TestAWGHandshakeAllocationBudget(t *testing.T) {
+	// 40 * 1500 bytes of junk, one reserved datagram and three templates.
+	atLimit := "Jc=40\nJmax=1500\nI1=<r 1700>\nI2=<rc 1700>\nI3=<b 0x1234><t><d><ds><dz 10><rd 420>"
+	for _, tc := range []struct {
+		name, fields string
+		want         bool
+	}{
+		{"exact budget", atLimit, true},
+		{"over budget by one", strings.Replace(atLimit, "rd 420", "rd 421", 1), false},
+		{"packet count cap", "Jc=65", false},
+		{"packet size cap", "Jmax=1701", false},
+		{"inverted range", "Jmin=2\nJmax=1", false},
+		{"invalid count", "Jc=-1", false},
+		{"oversized numeric field", "Jmax=65536", false},
+		{"oversized template", "I1=<r 1600><rc 101>", false},
+		{"unknown template directive", "I5=<unknown>", false},
+		{"init padding cap", "S1=1553", false},
+		{"response padding cap", "S2=1609", false},
+		{"cookie padding cap", "S3=1637", false},
+		{"transport capacity", "S4=388", true},
+		{"transport overflow", "S4=389", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			profile := strings.Replace(fixtureAWGProfile(), "Jc=4", tc.fields, 1)
+			if got := ValidateAWGProfile(profile); got != tc.want {
+				t.Errorf("admitted=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAWGWebRouteRequiresTunnelDNS(t *testing.T) {
+	profile := fixtureAWGProfile()
+	for _, bad := range []string{
+		strings.Replace(profile, "DNS=10.0.0.1\n", "", 1),
+		strings.Replace(profile, "DNS=10.0.0.1", "DNS=fd00::1", 1),
+		strings.Replace(profile, "0.0.0.0/0", "10.20.0.0/16", 1),
+	} {
+		if ValidateAWGProfile(bad) {
+			t.Fatal("admitted profile without a routed DNS address")
+		}
+	}
+	mixed := strings.Replace(profile, "DNS=10.0.0.1", "DNS=fd00::1,10.0.0.1", 1)
+	got, err := parseAWG(mixed)
+	if err != nil || !slices.Equal(got.dns, []netip.Addr{netip.MustParseAddr("10.0.0.1")}) {
+		t.Fatal("expected reachable IPv4 DNS only")
+	}
+	ipv6 := strings.NewReplacer("10.0.0.2/32", "fd00::2/128", "10.0.0.1", "fd00::1", "0.0.0.0/0", "::/0").Replace(profile)
+	if !ValidateAWGProfile(ipv6) {
+		t.Fatal("rejected routed IPv6 DNS")
+	}
+}
+
+func TestAWGInterfaceAddressUniqueness(t *testing.T) {
+	for _, tc := range []struct {
+		addresses string
+		valid     bool
+	}{
+		{"10.0.0.2/32, 10.0.0.2/32", false},
+		{"10.0.0.2/24, 10.0.0.2/32", false},
+		{"10.0.0.2/32, ::ffff:10.0.0.2/128", false},
+		{"10.0.0.2/32, fd00::1/64, fd00:0::1/128", false},
+		{"10.0.0.2/24, 10.0.0.3/24, fd00::2/64", true},
+	} {
+		got := ValidateAWGProfile(strings.Replace(fixtureAWGProfile(), "10.0.0.2/32", tc.addresses, 1))
+		if got != tc.valid {
+			t.Errorf("%s: admitted=%v, want %v", tc.addresses, got, tc.valid)
 		}
 	}
 }

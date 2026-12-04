@@ -580,6 +580,13 @@ an in-process AWG network stack using the profile DNS. Ordinary Access-enabled
 webpages retain end-to-end HTTPS. The private-window publisher keeps its own
 lifecycle. The app requires neither a system VPN nor an additional certificate.
 
+For the iOS importer, assign distinct tunnel IPs and supply at least one DNS
+server in an assigned address family covered by the peer's AllowedIPs. One
+handshake may use at most 64 KiB of packet payload buffers, including the junk
+packets, all five expanded templates and a 1700-byte reservation for the
+handshake datagram. The importer caps junk packets at 64 and individual packets
+at the pinned iOS engine's 1700-byte buffer size.
+
 For the simulator test pass `--awg-file ~/Downloads/awg-client-01.conf` to
 `apps/ios/scripts/account-entitlement-fixture.py` before the xcodebuild command.
 Use a dedicated peer and an owner-only (0600) export on the fixture host.
