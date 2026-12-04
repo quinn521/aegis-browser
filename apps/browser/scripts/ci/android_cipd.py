@@ -1019,6 +1019,12 @@ def site_registration(site, *, android=True):
     return registration
 
 
+def require_registered_build_uid(site):
+    registration = site_registration(site)
+    if registration is not None and os.geteuid() != registration['buildUid']:
+        raise ValueError('Android delivery requires the administrator-registered build UID')
+
+
 def site_coordination(site, *, required=False, protected=False, android=True):
     site = site.resolve(strict=True)
     registration = site_registration(site, android=android or required or protected)

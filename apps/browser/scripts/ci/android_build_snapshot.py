@@ -21,7 +21,7 @@ if __package__:
     from .android_cipd import check_site_lock, site_lock_mode, trusted_build_directory
     from .android_cipd import read_package_pins, require_free_space, required_packages, verify_installation
     from .android_cipd import private_member, site_coordination, site_coordination_id, staging_space
-    from .android_cipd import require_registered_mount_view, require_sync_solutions
+    from .android_cipd import require_registered_build_uid, require_registered_mount_view, require_sync_solutions
     from .android_cipd import BUNDLETOOLS, DAWN, GCLIENT_ARGS, REQUIRED_GENERATED_FILES
     from .android_cipd import linux_mounts, scoped_git_trust, stream_digest
     from .android_cipd import committed_crlf_bytes
@@ -30,7 +30,7 @@ else:
     from android_cipd import check_site_lock, site_lock_mode, trusted_build_directory
     from android_cipd import read_package_pins, require_free_space, required_packages, verify_installation
     from android_cipd import private_member, site_coordination, site_coordination_id, staging_space
-    from android_cipd import require_registered_mount_view, require_sync_solutions
+    from android_cipd import require_registered_build_uid, require_registered_mount_view, require_sync_solutions
     from android_cipd import BUNDLETOOLS, DAWN, GCLIENT_ARGS, REQUIRED_GENERATED_FILES
     from android_cipd import linux_mounts, scoped_git_trust, stream_digest
     from android_cipd import committed_crlf_bytes
@@ -383,6 +383,7 @@ def create_snapshot(site, parent, *, profile='apk', minimum_free_gib=80, admissi
     validate_sync_admission(site, admission, current_product_commit(driver))
     if receipt_digest(admit_registered_sync(site, descriptor, driver)) != receipt_digest(admission):
         raise ValueError('Private copying requires the provider-authenticated sync admission')
+    require_registered_build_uid(site)
     parent = private_job_directory(Path(parent))
     if type(minimum_free_gib) is not int or minimum_free_gib < 0:
         raise ValueError('Private Android free-space reserve must be a nonnegative GiB count')
@@ -1371,20 +1372,31 @@ def open_bundletool(root):
         yield jar
 
 
-def stage_retained_bundletool(record, destination):
+def stage_retained_bundletool(record, destination, *, site, output, descriptor=None):
     """Stage the sealed AAB tool while the caller holds a registered site lease."""
     inputs = record.get('verified')
     if (not isinstance(inputs, dict) or inputs.get('receiptKind') != 'build-inputs'
             or inputs.get('profile') != 'aab' or not is_digest(inputs.get('bundletoolSha256'))):
         raise ValueError('Retained AAB requires an authenticated bundletool digest')
+    site, output = Path(site), Path(output)
+    if descriptor is not None:
+        site_lock_mode(site, descriptor)
+    recorded_site = Path(record['site'])
+    if record.get('siteId') is not None:
+        if record['siteId'] != site_coordination_id(site) or record['outputName'] != output.name:
+            raise ValueError('Snapshot record belongs to another site or output')
+    elif record['site'] != str(site) or record['output'] != str(output):
+        raise ValueError('Snapshot record belongs to another site or output')
     job = Path(record['job'])
-    site, output = Path(record['site']), Path(record['output'])
     provenance = private_retirement_preflight(site, output, job.parent)
     if provenance is None or provenance['retired'] or provenance.get('publication') != record:
         raise ValueError('Retained AAB requires its protected publication')
-    if os.path.lexists(registry_path(site, output, job.parent).with_suffix('.retiring.json')):
+    registry = registry_path(site, output, job.parent)
+    if os.path.lexists(registry.with_suffix('.retiring.json')):
         raise ValueError('Private Android output is being retired')
-    validate_retained_seal(job, inputs, recorded_site=site, profile='aab')
+    if os.path.lexists(registry) and read_private_record(registry) != record:
+        raise ValueError('Private registry differs from the retained job provenance')
+    validate_retained_seal(job, inputs, recorded_site=recorded_site, profile='aab')
 
     destination = Path(destination)
     staging = private_job_directory(destination.parent)

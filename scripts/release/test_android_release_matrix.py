@@ -424,7 +424,9 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                               'admit_android_sync': mock.Mock(return_value={'chromiumBase': pin['commit']})}
                     private_out = storage / 'fixture' / out.name
 
-                    def compile_fixture(*args, **kwargs):
+                    def compile_fixture(argv, **kwargs):
+                        self.assertEqual(argv, ['bash', str(delivery.ROOT / 'apps/browser/scripts/build-android.sh'),
+                                                '--app-bundle', 'alpha'])
                         (private_out / 'apks').mkdir(parents=True)
                         (private_out / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
                         with zipfile.ZipFile(private_out / 'apks/ChromePublic.aab', 'x') as bundle:
@@ -434,6 +436,7 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                           mock.patch.object(sys, 'argv', ['android-delivery.py', 'compile']),
                           mock.patch.object(delivery, 'source_identity', return_value=identity),
                           mock.patch.object(delivery.build_snapshots, 'preflight_private_build', return_value=driver),
+                          mock.patch.object(delivery.build_snapshots, 'scoped_git_trust', return_value=[]),
                           mock.patch.object(delivery.build_snapshots, 'validate_sync_admission'),
                           mock.patch.object(delivery.build_snapshots, 'admitted_package_pins'),
                           mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/']),
@@ -712,9 +715,12 @@ class DeliveryCommandMatrix(unittest.TestCase):
             retained_record = {'job': str(site), 'privateOutput': str(output), 'verified': {'fixtureSeal': True}}
             return retained_record
 
-        def stage(record, destination):
+        def stage(record, destination, *, site, output, descriptor):
             self.assertTrue(active)
             self.assertIs(record, retained_record)
+            self.assertEqual((site, output), (Path(record['job']), Path(record['privateOutput'])))
+            self.assertIsNotNone(descriptor)
+            delivery.site_locks.check_site_lock(site, descriptor)
             self.assertFalse(destination.is_relative_to(site))
             destination.write_bytes(b'verified fixture bundletool')
             return destination
@@ -1279,6 +1285,110 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     manifest = json.loads((isolated_root / '.artifacts/android-delivery/unpacked/android-manifest.json').read_bytes())
                     self.assertEqual(manifest['details']['build'], {'builderRunnerId': 37, 'signerRunnerId': 38,
                                       'trees': trees, 'unsignedAssetSha256': handoff['sha256']})
+
+    def test_local_package_commands_stage_bundletool_through_current_site(self):
+        snapshots = delivery.build_snapshots
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            storage = root / 'private'
+            storage.mkdir(mode=0o700)
+            historical = root / 'build-view'
+            site_id = 'a' * 32
+            (historical / (delivery.site_locks.COORDINATION_PREFIX + site_id)).mkdir(parents=True)
+            (historical / '.aegis-cipd.lock').touch()
+            old_output = historical / 'src/out/AegisAndroidDelivery-41-1'
+            job = storage / 'android-build-fixture'
+            job.mkdir(mode=0o700)
+            private_out = job / 'src/out' / old_output.name
+            (private_out / 'apks').mkdir(parents=True)
+            (private_out / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
+            sealed, _digest, origin = sealed_package(root)
+            package_zip = root / 'download.zip'
+            archive.zip_flat(sealed, package_zip)
+            files = delivery.producer_files(private_out, 'release')
+            aab_name, symbols_name = archive.asset_names(VERSION, BUILD)
+            shutil.copyfile(sealed / aab_name, files['unsigned.aab'])
+            shutil.copyfile(sealed / symbols_name, files['symbols.zip'])
+            tool = job / snapshots.BUNDLETOOL_JAR
+            tool.parent.mkdir(parents=True)
+            tool.write_bytes(b'sealed fixture bundletool')
+            inputs = {'receiptKind': 'build-inputs', 'profile': 'aab', 'siteId': site_id,
+                      'bundletoolSha256': archive.sha256(tool)}
+            publication = {'site': str(historical), 'output': str(old_output), 'job': str(job),
+                           'privateOutput': str(private_out), 'verified': inputs, 'jobName': job.name,
+                           'siteId': site_id, 'outputName': old_output.name}
+            proof = {'schemaVersion': 1, 'outputName': old_output.name, 'privateRoot': str(storage),
+                     'jobName': job.name, 'retired': False, 'publication': publication}
+            snapshots.write_private_provenance(historical, old_output, proof)
+            site = historical.rename(root / 'current-view')
+            self.assertFalse(historical.exists())
+
+            identity = {'sha': SHA, 'tree': TREE, 'version': VERSION, 'build': BUILD}
+            package = simple('Package', 'Release')
+            trees = {'chromium': SHA, 'v8': TREE}
+            handoff = {'repository': delivery.REPOSITORY, 'runId': '41', 'attempt': '1', 'runner': 'fixture',
+                       'source': identity, 'operation': 'package', 'profile': 'release', 'trees': trees,
+                       'sha256': {name: archive.sha256(path) for name, path in files.items()}}
+            summary = root / 'summary'
+            env = {'ANDROID_DELIVERY_PLAN': json.dumps(package), 'CHROMIUM_ROOT': str(site),
+                   'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage), 'GITHUB_RUN_ID': '41',
+                   'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': SHA, 'RUNNER_NAME': 'fixture',
+                   'AEGIS_ANDROID_RELEASE_RUNNER_NAME': 'fixture', 'AEGIS_ANDROID_CERT_SHA256': 'cd' * 32,
+                   'AEGIS_ANDROID_KEYSTORE': str(root / 'unused-key'), 'GITHUB_STEP_SUMMARY': str(summary),
+                   'AEGIS_ANDROID_COMPILE_HANDOFF': json.dumps(handoff), 'AEGIS_ANDROID_PACKAGE_ARTIFACT_ID': '70',
+                   'AEGIS_ANDROID_PACKAGE_ARTIFACT_DIGEST': archive.sha256(package_zip)}
+            store = self._store()
+
+            def admit_lease(path, fd):
+                self.assertEqual(path, site)
+                self.assertIsNotNone(fd)
+                delivery.site_locks.check_site_lock(path, fd)
+                return 'shared'
+
+            def download(run_id, artifact_id, target, *, expected_digest):
+                self.assertEqual((run_id, artifact_id, expected_digest),
+                                 (41, 70, 'sha256:' + archive.sha256(package_zip)))
+                shutil.copyfile(package_zip, target)
+
+            def verify_staged(jar, aab, build, version):
+                self.assertNotEqual(jar, tool)
+                self.assertEqual(jar.read_bytes(), b'sealed fixture bundletool')
+                self.assertEqual((build, version), (BUILD, VERSION))
+
+            with (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(delivery, 'ROOT', root),
+                  mock.patch.object(delivery, 'source_identity', return_value=identity),
+                  mock.patch.object(delivery, 'chromium_trees', return_value=trees),
+                  mock.patch.object(delivery, 'require_package_runner', return_value=(1, 1)),
+                  mock.patch.object(delivery, 'current_reservation', return_value={'local': True}),
+                  mock.patch.object(snapshots, 'site_lock_mode', side_effect=admit_lease) as inspect,
+                  mock.patch.object(snapshots, 'validate_retained_seal', return_value=({}, (0, 0))) as verify_seal,
+                  mock.patch.object(snapshots, 'validate_sealed_gcs'),
+                  mock.patch.multiple(delivery.release, _assert_current_release_source=mock.Mock(),
+                                      _store=mock.Mock(return_value=store), _get_run=mock.Mock(return_value={}),
+                                      _get_jobs=mock.Mock(return_value=[]), _package_job=mock.Mock(return_value={'id': 11}),
+                                      download_package_artifact=mock.Mock(side_effect=download)),
+                  mock.patch.object(delivery.verifier, 'certificate_sha256', return_value='cd' * 32),
+                  mock.patch.object(delivery, 'verify_manifest_with_jar', side_effect=verify_staged) as verify_manifest,
+                  mock.patch.object(delivery, 'sign_bundle') as sign,
+                  mock.patch.object(delivery, 'seal_package') as seal,
+                  mock.patch.object(delivery.subprocess, 'run', side_effect=AssertionError('Unexpected subprocess'))):
+                for command in ('package', 'record-package'):
+                    with self.subTest(command=command), mock.patch.object(sys, 'argv', ['android-delivery.py', command]):
+                        inspect.reset_mock()
+                        verify_seal.reset_mock()
+                        verify_manifest.reset_mock()
+                        delivery.main()
+                        inspect.assert_called_once()
+                        verify_seal.assert_called_with(job, inputs, recorded_site=historical, profile='aab')
+                        verify_manifest.assert_called_once()
+                        if command == 'package':
+                            sign.assert_called_once()
+                            seal.assert_called_once()
+                        else:
+                            key = records.allocation(archive.APPLICATION_ID, VERSION, BUILD)
+                            self.assertEqual(store.read('package', key)['origin'], origin)
+                            expected = receipt.encode('release', VERSION, BUILD, 41, 41, 1, origin['manifestSha256'])
+                            self.assertIn(expected, summary.read_text())
 
     def test_registration_recovers_original_bytes_after_the_record_response_is_lost(self):
         with tempfile.TemporaryDirectory() as temp:

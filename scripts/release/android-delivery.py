@@ -824,10 +824,7 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
     driver = build_snapshots.preflight_private_build()
     build_snapshots.admit_registered_sync(chromium, lock_fd, driver)
     require_private_build_storage(chromium)
-    registration = site_locks.site_registration(chromium)
-    if registration is not None:
-        require(os.geteuid() == registration['buildUid'],
-                'Android delivery requires the administrator-registered build UID')
+    site_locks.require_registered_build_uid(chromium)
     spool, spool_identity = producer_spool(producer['runId'])
     with ExitStack() as directories:
         out.parent.mkdir(exist_ok=True)
@@ -1012,7 +1009,8 @@ def sign_and_seal(plan, handoff):
             if isolated:
                 _, jar = signer_assets()
             else:
-                jar = build_snapshots.stage_retained_bundletool(record, staged_inputs / 'bundletool.jar')
+                jar = build_snapshots.stage_retained_bundletool(
+                    record, staged_inputs / 'bundletool.jar', site=chromium, output=out, descriptor=lock_fd)
                 site_locks.check_site_lock(chromium, lock_fd)
         verify_manifest_with_jar(jar, unsigned, identity['build'], identity['version'])
         symbols = staged_inputs / 'symbols.zip' if 'symbols.zip' in files else None
@@ -1141,7 +1139,8 @@ def register_uploaded_package(plan, store):
         if not isolated:
             with site_locks.chromium_site_lock(registered, exclusive=False, inspect_git=False) as lock_fd:
                 record = retained_producer_snapshot(registered, output)
-                jar = build_snapshots.stage_retained_bundletool(record, Path(temp) / 'bundletool.jar')
+                jar = build_snapshots.stage_retained_bundletool(
+                    record, Path(temp) / 'bundletool.jar', site=registered, output=output, descriptor=lock_fd)
                 site_locks.check_site_lock(registered, lock_fd)
         # Certificate verification also starts Java. Admit the local tool first.
         require(verifier.certificate_sha256(aab) == manifest['details']['certificateSha256'] == certificate,

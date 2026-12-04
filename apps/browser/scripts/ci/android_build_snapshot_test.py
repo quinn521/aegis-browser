@@ -1178,12 +1178,13 @@ class SnapshotTests(unittest.TestCase):
             compiler.write_bytes(original)
             jar = fixture.job / snapshots.BUNDLETOOL_JAR
             destination = root / 'bundletool.jar'
-            self.assertEqual(snapshots.stage_retained_bundletool(record, str(destination)), destination)
+            options = {'site': fixture.site, 'output': fixture.output}
+            self.assertEqual(snapshots.stage_retained_bundletool(record, str(destination), **options), destination)
             jar.write_bytes(b'altered inert bundletool')
             self.assertEqual(destination.read_bytes(), BUNDLETOOL_BYTES)
             destination.unlink()
             with self.assertRaisesRegex(ValueError, 'authenticated digest'):
-                snapshots.stage_retained_bundletool(record, destination)
+                snapshots.stage_retained_bundletool(record, destination, **options)
             self.assertFalse(destination.exists())
 
             jar.write_bytes(BUNDLETOOL_BYTES)
@@ -1198,7 +1199,7 @@ class SnapshotTests(unittest.TestCase):
 
             with patch('android_build_snapshot.stream_digest', side_effect=corrupt_staged_bytes):
                 with self.assertRaisesRegex(ValueError, 'authenticated digest'):
-                    snapshots.stage_retained_bundletool(record, destination)
+                    snapshots.stage_retained_bundletool(record, destination, **options)
             self.assertFalse(destination.exists())
 
             jar.unlink()
@@ -1206,18 +1207,103 @@ class SnapshotTests(unittest.TestCase):
             outside.write_bytes(BUNDLETOOL_BYTES)
             jar.symlink_to(outside)
             with self.assertRaisesRegex(ValueError, 'physical bundletool'):
-                snapshots.stage_retained_bundletool(record, destination)
+                snapshots.stage_retained_bundletool(record, destination, **options)
             jar.unlink()
             os.link(outside, jar)
             with self.assertRaisesRegex(ValueError, 'unshared bundletool'):
-                snapshots.stage_retained_bundletool(record, destination)
+                snapshots.stage_retained_bundletool(record, destination, **options)
             for verified in ({}, {**fixture.inputs, 'profile': 'apk'}, {**fixture.inputs, 'bundletoolSha256': None}):
                 with self.subTest(profile=verified.get('profile')), self.assertRaisesRegex(ValueError, 'authenticated'):
-                    snapshots.stage_retained_bundletool({**record, 'verified': verified}, destination)
+                    snapshots.stage_retained_bundletool({**record, 'verified': verified}, destination, **options)
             with self.assertRaisesRegex(ValueError, 'protected publication'):
                 snapshots.stage_retained_bundletool(
-                    {**record, 'verified': {**fixture.inputs, 'bundletoolSha256': '0' * 64}}, destination)
+                    {**record, 'verified': {**fixture.inputs, 'bundletoolSha256': '0' * 64}}, destination, **options)
             self.assertFalse(destination.exists())
+
+    def test_retained_aab_stages_bundletool_through_current_site(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as directory, self.synthetic_protected_coordination():
+            root = Path(directory).resolve()
+            fixture = self.publish_snapshot_fixture(root, profile='aab')
+            historical = fixture.site
+            site = historical.rename(root / 'current-view')
+            output = site / fixture.output.relative_to(historical)
+            arguments = site, output, fixture.storage
+            record = retained_snapshot(*arguments)
+            self.assertFalse(historical.exists())
+            self.assertEqual(record['site'], str(historical))
+
+            held = False
+
+            def inspect_lease(path, descriptor):
+                self.assertEqual(path, site)
+                snapshots.check_site_lock(path, descriptor)
+                if not held:
+                    raise ValueError('Inherited Chromium site descriptor has no verifiable flock')
+                return 'shared'
+
+            destination = root / 'bundletool.jar'
+            with ((site / '.aegis-cipd.lock').open('rb') as lease,
+                  patch.object(snapshots, 'site_lock_mode', side_effect=inspect_lease) as inspect):
+                options = {'site': site, 'output': output, 'descriptor': lease.fileno()}
+                fcntl.flock(lease, fcntl.LOCK_SH)
+                held = True
+                self.assertEqual(snapshots.stage_retained_bundletool(record, destination, **options), destination)
+                self.assertEqual(destination.read_bytes(), BUNDLETOOL_BYTES)
+                destination.unlink()
+                inspect.assert_called_once_with(site, lease.fileno())
+
+                proof = snapshots.private_retirement_preflight(*arguments)
+                other = root / 'other-site'
+                (other / ('.aegis-producer-site-' + 'b' * 32)).mkdir(parents=True)
+                other_output = other / 'src/out' / output.name
+                snapshots.write_private_record(snapshots.private_provenance_path(other, other_output), proof)
+                with self.assertRaisesRegex(ValueError, 'another site or output'):
+                    snapshots.stage_retained_bundletool(record, destination, site=other, output=other_output)
+                self.assertFalse(destination.exists())
+
+                changed = {**record, 'site': str(root / 'different-build-view')}
+                with self.assertRaisesRegex(ValueError, 'protected publication'):
+                    snapshots.stage_retained_bundletool(changed, destination, **options)
+                self.assertFalse(destination.exists())
+
+                registry = registry_path(*arguments)
+                snapshots.write_private_record(registry, changed, replace=True)
+                with self.assertRaisesRegex(ValueError, 'registry differs'):
+                    snapshots.stage_retained_bundletool(record, destination, **options)
+                self.assertFalse(destination.exists())
+                snapshots.write_private_record(registry, record, replace=True)
+
+                retiring = registry.rename(registry.with_suffix('.retiring.json'))
+                with self.assertRaisesRegex(ValueError, 'being retired'):
+                    snapshots.stage_retained_bundletool(record, destination, **options)
+                self.assertFalse(destination.exists())
+                retiring.rename(registry)
+                snapshots.write_private_provenance(site, output, {**proof, 'retired': True})
+                with self.assertRaisesRegex(ValueError, 'protected publication'):
+                    snapshots.stage_retained_bundletool(record, destination, **options)
+                self.assertFalse(destination.exists())
+                snapshots.write_private_provenance(site, output, proof)
+
+                marker = fixture.storage / snapshots.storage_marker(fixture.inputs['privateStorage'])
+                saved = marker.rename(fixture.storage / 'saved-marker')
+                with self.assertRaisesRegex(ValueError, 'storage binding'):
+                    snapshots.stage_retained_bundletool(record, destination, **options)
+                self.assertFalse(destination.exists())
+                saved.rename(marker)
+
+                with (other / '.aegis-cipd.lock').open('w+b') as wrong:
+                    fcntl.flock(wrong, fcntl.LOCK_SH)
+                    with self.assertRaisesRegex(ValueError, 'site lock changed'):
+                        snapshots.stage_retained_bundletool(record, destination, site=site, output=output,
+                                                            descriptor=wrong.fileno())
+                self.assertFalse(destination.exists())
+                fcntl.flock(lease, fcntl.LOCK_UN)
+                held = False
+                with self.assertRaisesRegex(ValueError, 'no verifiable flock'):
+                    snapshots.stage_retained_bundletool(record, destination, **options)
+                self.assertFalse(destination.exists())
 
     def test_aab_input_seal_rejects_a_link_in_authenticated_cipd_staging(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1946,6 +2032,90 @@ class SnapshotTests(unittest.TestCase):
                     self.assertEqual(copying.call_args.kwargs['profile'], profile)
                     self.assertNotIn('buildInputs', contexts[0])
                     self.assertIn('buildInputs', contexts[1])
+
+    @unittest.skipUnless(os.name == 'posix' and os.geteuid() != 0, 'Private Android builds require an unprivileged POSIX owner')
+    def test_run_build_checks_registered_builder_before_copying(self):
+        import fcntl
+        import android_cipd
+
+        uid = os.geteuid()
+        for registered_builder in (False, True):
+            with self.subTest(registered_builder=registered_builder), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                site, admission = self.registered_fixture(root)
+                storage = root / 'private'
+                storage.mkdir(mode=0o700)
+                output = site / 'src/out/AegisAndroid'
+                output.parent.mkdir()
+                before = storage.stat(), output.parent.stat()
+                donor = (site / 'src').stat()
+                fstat = os.fstat
+                command = ['fixture-compiler']
+                inputs = {'profile': 'apk'}
+                driver = {'git': Mock(return_value=admission['productCommit'])}
+                registration = {'siteId': admission['siteId'], 'syncUid': uid + 1,
+                                'buildUid': uid if registered_builder else uid + 2}
+
+                def split_donor_owner(fd):
+                    entry = fstat(fd)
+                    if os.path.samestat(entry, donor):
+                        fields = list(entry)
+                        fields[4] = registration['syncUid']
+                        return os.stat_result(fields)
+                    return entry
+
+                def compile_fixture(argv, *, env, check, pass_fds):
+                    self.assertEqual(argv, command)
+                    self.assertTrue(check)
+                    self.assertEqual(pass_fds, (8,))
+                    job = Path(env['AEGIS_ANDROID_PRIVATE_JOB'])
+                    self.assertEqual((job / 'src/BUILD.gn').read_text(), 'verified source')
+                    private_out = Path(env['OUT_DIR'])
+                    private_out.mkdir(parents=True)
+                    (private_out / 'fixture.apk').write_bytes(b'synthetic APK')
+
+                compiler = Mock(side_effect=compile_fixture)
+                with ((site / '.aegis-cipd.lock').open('r+b') as lease,
+                      patch.dict(os.environ, AEGIS_ANDROID_MIN_FREE_GB='0', DEPOT_TOOLS_DIR=str(root)),
+                      patch.object(android_cipd, 'site_registration', return_value=registration),
+                      patch.object(os, 'fstat', side_effect=split_donor_owner),
+                      patch.multiple(snapshots, trusted_build_directory=Mock(side_effect=Path), trusted_program=Mock(),
+                                     site_lock_mode=Mock(return_value='exclusive'),
+                                     check_site_lock=Mock(side_effect=lambda site, fd:
+                                                          android_cipd.check_site_lock(site, lease.fileno())),
+                                     preflight_private_build=Mock(return_value=driver),
+                                     scoped_git_trust=Mock(return_value=[]),
+                                     admit_registered_sync=Mock(return_value=admission),
+                                     admitted_package_pins=Mock(return_value={}), required_packages=Mock(return_value={})),
+                      patch.object(snapshots.tempfile, 'mkdtemp', wraps=tempfile.mkdtemp) as allocate,
+                      patch.object(snapshots, 'copy_source', wraps=copy_source) as copying,
+                      patch.object(snapshots.runpy, 'run_path', return_value={'verify_source': Mock(return_value={})}),
+                      patch.object(snapshots, 'verify_private_inputs', return_value=inputs),
+                      patch.object(snapshots, 'seal_private_inputs', side_effect=lambda job, _: snapshots.read_private_context(job)),
+                      patch.object(snapshots, 'revalidate_private_inputs'),
+                      patch.object(snapshots, 'subprocess', SimpleNamespace(run=compiler, check_output=subprocess.check_output,
+                                                                           Popen=subprocess.Popen, PIPE=subprocess.PIPE))):
+                    fcntl.flock(lease, fcntl.LOCK_EX)
+                    if registered_builder:
+                        private_out = run_build(site, output, storage, command)
+                        self.assertEqual((private_out / 'fixture.apk').read_bytes(), b'synthetic APK')
+                        self.assertEqual(retained_snapshot(site, output, storage)['privateOutput'], str(private_out))
+                        allocate.assert_any_call(prefix='android-build-', dir=storage)
+                        copying.assert_called_once()
+                        compiler.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'administrator-registered build UID'):
+                            run_build(site, output, storage, command)
+                        allocate.assert_not_called()
+                        copying.assert_not_called()
+                        compiler.assert_not_called()
+                        self.assertEqual(list(storage.iterdir()), [])
+                        self.assertEqual(list(output.parent.iterdir()), [])
+                        self.assertFalse(snapshots.private_provenance_path(site, output).exists())
+                        for path, previous in zip((storage, output.parent), before):
+                            current = path.stat()
+                            self.assertTrue(os.path.samestat(previous, current), path)
+                            self.assertEqual(previous.st_mtime_ns, current.st_mtime_ns, path)
 
     def test_run_build_passes_validated_depot_tools_after_alias_is_removed(self):
         original_run = subprocess.run
