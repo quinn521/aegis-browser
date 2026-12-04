@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 import runpy
-from unittest.mock import DEFAULT, call, patch
+from unittest.mock import DEFAULT, Mock, call, patch
 
 spec = importlib.util.spec_from_file_location('candidate', Path(__file__).with_name('candidate.py'))
 ci = importlib.util.module_from_spec(spec)
@@ -650,6 +650,8 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             browser = product / 'apps/browser'
             patches = browser / 'patches-android'
             v8 = source / 'v8'
+            deps = source / 'DEPS'
+            committed_deps = b"gperf = 'infra/3pp/tools/gperf/${{platform}}'\n"
             v8.mkdir(parents=True)
             (patches / 'v8').mkdir(parents=True)
             (browser / 'ci-pins').mkdir()
@@ -671,7 +673,8 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             link = ci.git(v8, 'rev-parse', 'HEAD')
             ci.git(source, 'update-index', '--add', '--cacheinfo', f'160000,{link},v8')
             (source / 'input').write_bytes(b'base\n')
-            ci.git(source, 'add', 'input')
+            deps.write_bytes(committed_deps)
+            ci.git(source, 'add', 'DEPS', 'input')
             ci.git(source, 'commit', '-qm', 'Chromium base')
             base = ci.git(source, 'rev-parse', 'HEAD')
             ci.write_json(pin_path, {'version': '158.0.8127.92', 'commit': base, 'patchDirectory': patches.name})
@@ -698,7 +701,16 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             with (patch.object(ci, 'ROOT', product), patch.object(ci, 'BROWSER', browser),
                   patch.object(ci.runpy, 'run_path', return_value=guard)):
                 incoming = 'f' * 40
-                self.check_sync_replay_trust(root, source, v8, patches, incoming)
+                ci.git(source, 'update-index', '--skip-worktree', 'DEPS')
+                deps.write_bytes(b"gperf = 'infra/3pp/tools/gperf/linux-amd64'\n")
+                self.assertEqual(ci.git(source, 'ls-files', '-v', '--', 'DEPS'), 'S DEPS')
+                with patch.object(ci, 'sys', SimpleNamespace(platform='linux')):
+                    self.check_sync_replay_trust(root, source, v8, patches, incoming, guard)
+                    deps.write_bytes(committed_deps + b'# unrelated change\n')
+                    with self.assertRaisesRegex(ValueError, 'local Chromium changes'):
+                        ci.verify_sync_v8(source, patches, incoming)
+                deps.write_bytes(committed_deps)
+                ci.git(source, 'update-index', '--no-skip-worktree', 'DEPS')
                 (patches / 'v8/fixture.patch').write_bytes(replacement)
                 ci.git(product, 'commit', '-qam', 'replace V8 patch with the same Chromium pin')
                 ci.verify_sync_v8(source, patches, base)
@@ -736,13 +748,14 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 with self.assertRaisesRegex(ValueError, 'authenticated outgoing patch series'):
                     ci.verify_sync_v8(source, patches, incoming)
 
-    def check_sync_replay_trust(self, root, source, v8, patches, incoming):
+    def check_sync_replay_trust(self, root, source, v8, patches, incoming, guard):
         xdg = root / 'xdg'
         config = xdg / 'git/config'
         config.parent.mkdir(parents=True)
         ambient = {key: value for key, value in ci.os.environ.items() if not key.startswith('GIT_')}
         ambient.update(XDG_CONFIG_HOME=str(xdg), GIT_CONFIG_NOSYSTEM='1', GIT_DIR=str(root / 'absent'))
         actual_git = subprocess.check_output
+        executable = ci.git_executable()
         broad = ['*', source.parent.as_posix() + '/*', 'src', 'src/v8']
         cases = (('exact grants', [source.as_posix(), v8.as_posix(), *broad], [(v8, True), (source, True)]),
                  ('Chromium grant reset', [source.as_posix(), '', v8.as_posix(), *broad],
@@ -753,8 +766,10 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 config.write_text('[safe]\n' + ''.join(f'\tdirectory = {json.dumps(value)}\n' for value in grants))
                 trust = dict(repos)
                 replayed = set()
+                source_query = Mock(wraps=guard['source_query'])
 
                 def foreign_git(command, *, env, **options):
+                    self.assertEqual(command[0], executable)
                     repo = Path(command[2])
                     replayed.add(repo)
                     expected = ['-c', 'safe.directory=']
@@ -772,12 +787,15 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                                       stderr=subprocess.PIPE, **options)
 
                 with (patch.dict(ci.os.environ, ambient, clear=True),
+                      patch.dict(guard, {'source_query': source_query}),
                       patch.object(ci.subprocess, 'check_output', side_effect=foreign_git)):
                     if all(trust.values()):
                         ci.verify_sync_v8(source, patches, incoming)
                     else:
                         with self.assertRaisesRegex(ValueError, 'authenticated outgoing patch series'):
                             ci.verify_sync_v8(source, patches, incoming)
+                self.assertEqual(source_query.call_args_list,
+                                 [call(repo, executable) for repo in (source, v8, ci.ROOT)])
                 self.assertEqual(replayed, set(trust))
 
     def test_real_git_replay_detects_wrong_tree_and_preserves_worktree(self):

@@ -193,8 +193,8 @@ def verify_sync_v8(source, patches, incoming_pin):
             committed = query('show', 'HEAD:DEPS', raw=True)
             legacy = committed.replace(b'infra/3pp/tools/gperf/${{platform}}', b'infra/3pp/tools/gperf/linux-amd64', 1)
             deps = repo / 'DEPS'
-            executable = query('ls-tree', 'HEAD', '--', 'DEPS').startswith('100755 blob ')
-            if (not deps.is_symlink() and deps.is_file() and bool(deps.stat().st_mode & 0o100) == executable
+            deps_executable = query('ls-tree', 'HEAD', '--', 'DEPS').startswith('100755 blob ')
+            if (not deps.is_symlink() and deps.is_file() and bool(deps.stat().st_mode & 0o100) == deps_executable
                     and deps.read_bytes() in (committed, legacy)):
                 entries.remove('S DEPS')
         if (any(not entry.startswith('H ') for entry in entries)
