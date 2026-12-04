@@ -439,7 +439,7 @@ def candidate_checkout(lock, android, *, source=None, expected_identity=None):
                 site['registered_source_identity'](source, lock.parent)
                 verify_repository_indexes(lock.parent / 'src', android=True)
             coordination = site['site_coordination'](lock.parent)
-            if coordination == lock.parent and lock.parent.stat().st_uid != os.geteuid():
+            if os.name == 'posix' and coordination == lock.parent and lock.parent.stat().st_uid != os.geteuid():
                 raise ValueError('Have the CI administrator provision the shared site coordination directory')
         lock = site['candidate_lock_path'](lock.parent, android=android)
         lock.mkdir()
@@ -529,7 +529,7 @@ def build(name, evidence, *, mac_upstream=False):
                             trusted_build_directory(directory)
                     if counter.exists():
                         entry = counter.stat()
-                        if entry.st_uid not in (0, os.geteuid()) or entry.st_mode & 0o022:
+                        if os.name == 'posix' and (entry.st_uid not in (0, os.geteuid()) or entry.st_mode & 0o022):
                             raise ValueError(f'Untrusted Android candidate counter: {counter}')
             if not private_inputs:
                 output_volume = next(path for path in (out, *out.parents) if path.exists())

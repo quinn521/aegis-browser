@@ -384,7 +384,7 @@ for tool in buildtools/linux64/gn buildtools/mac/gn third_party/ninja/ninja \
     third_party/llvm-build/Release+Asserts/bin/{clang,ld.lld,ld64.lld}; do
   mkdir -p "$(dirname "$identity_src/$tool")"
   cat > "$identity_src/$tool" <<'TOOL'
-#!/bin/sh
+#!/usr/bin/env bash
 if [ "$1" = format ]; then cat; else echo fixture-tool; fi
 TOOL
   chmod 755 "$identity_src/$tool"
@@ -498,11 +498,11 @@ PY
 build_bin="$TEST_ROOT/build-bin"
 mkdir "$build_bin"
 cat > "$build_bin/uname" <<'TOOL'
-#!/bin/sh
+#!/usr/bin/env bash
 case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac
 TOOL
 cat > "$identity_src/buildtools/linux64/gn" <<'TOOL'
-#!/bin/sh
+#!/usr/bin/env bash
 set -eu
 case "$1" in
   format) cat ;;
@@ -513,7 +513,7 @@ case "$1" in
 esac
 TOOL
 cat > "$build_bin/autoninja" <<'TOOL'
-#!/bin/sh
+#!/usr/bin/env bash
 set -eu
 test "$3" = chrome_public_apk
 grep -qx '# rebuilt official graph' "$2/build.ninja"
@@ -526,7 +526,7 @@ TOOL
 chmod +x "$build_bin/uname" "$build_bin/autoninja"
 mkdir "$TEST_ROOT/caller-bin"
 cat > "$TEST_ROOT/caller-bin/autoninja" <<'TOOL'
-#!/bin/sh
+#!/usr/bin/env bash
 echo 'Caller PATH selected the wrong Ninja launcher' >&2
 exit 99
 TOOL
@@ -813,7 +813,7 @@ assert not lock.exists()
 CANDIDATE_VIEW
 mkdir -p "$root/sync-tools"
 cat > "$root/sync-tools/gclient" <<'SYNC_WORKER'
-#!/bin/sh
+#!/usr/bin/env bash
 touch "$SYNC_WORKER_CALLED"
 exit 1
 SYNC_WORKER

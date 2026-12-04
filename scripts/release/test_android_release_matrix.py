@@ -454,6 +454,7 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                 source = site / 'src'
                 out = source / 'out/AegisAndroidDelivery-41-1'
                 git_env = {'HOME': str(root), 'TMPDIR': str(root), 'PATH': os.environ['PATH'],
+                           'LC_ALL': 'C', 'LANG': 'C', 'PYTHONUTF8': '1',
                            'GIT_CONFIG_GLOBAL': os.devnull,
                            'GIT_CONFIG_NOSYSTEM': '1', 'GIT_ATTR_NOSYSTEM': '1'}
                 for path in (site, source, out.parent):
@@ -570,14 +571,16 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                     self.assertEqual(list(out.parent.iterdir()), [])
                     self.assertFalse(workflow_output.exists() or events.exists())
                     self.assertEqual(list(shared.iterdir()), [])
-                    failed = subprocess.run(['bash', str(compiler)], capture_output=True, text=True)
+                    failed = subprocess.run(['bash', str(compiler)], capture_output=True, text=True,
+                                            encoding='utf-8', errors='replace')
                     self.assertNotEqual(failed.returncode, 0)
                     self.assertIn('original private Android site coordination', failed.stderr)
                     self.assertEqual(list(out.parent.iterdir()), [])
                     self.assertFalse(events.exists())
 
                     coordination.rmdir()
-                    compiled = subprocess.run(['bash', str(compiler)], capture_output=True, text=True)
+                    compiled = subprocess.run(['bash', str(compiler)], capture_output=True, text=True,
+                                              encoding='utf-8', errors='replace')
                     self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
                     apk_out = source / 'out/AegisAndroid'
                     apk_receipt = json.loads((apk_out / '.aegis-apk-build.json').read_text())

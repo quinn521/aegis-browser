@@ -224,13 +224,13 @@ lock_registered_checkout_for_change() {
 }
 
 normalized_gn_args() {
-  awk '
+  LC_ALL=C awk '
     {
       sub(/[[:space:]]*#.*/, "")
       gsub(/[[:space:]]/, "")
       if (length > 0) print
     }
-  ' "$1" | sort
+  ' "$1" | LC_ALL=C sort
 }
 
 gn_args_match() {

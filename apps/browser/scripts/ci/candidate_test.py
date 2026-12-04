@@ -1104,6 +1104,31 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
         self.assertIn("raise RuntimeError('补丁冲突已保留：' + name)", source)
         self.assertNotIn("'am', '--abort'", source)
 
+    def test_android_site_config_supports_windows_hosts_without_geteuid(self):
+        import android_cipd
+        real_os = ci.os
+        windows_os = SimpleNamespace(**{**{key: value for key, value in real_os.__dict__.items() if key != 'geteuid'},
+                                        'name': 'nt'})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site = root / 'site'
+            (site / 'src').mkdir(parents=True)
+            config = Path(self.android_config(root, site / 'src'))
+            config.chmod(0o666)
+            with (patch.object(android_cipd, 'os', windows_os),
+                  patch.object(ci, 'os', windows_os)):
+                parsed, identity = android_cipd.read_android_site_config(config, candidate=True, include_config=True)
+                self.assertEqual(parsed['sourceRoot'], str(site / 'src'))
+                self.assertEqual(len(identity), 2)
+                lock = site / '.aegis-ci-lock'
+                with ci.candidate_checkout(lock, True):
+                    self.assertTrue(lock.is_dir())
+                self.assertFalse(lock.exists())
+                alias = root / 'config-hardlink.json'
+                real_os.link(config, alias)
+                with self.assertRaisesRegex(ValueError, 'protected root- or builder-owned file'):
+                    android_cipd.read_android_site_config(config, candidate=True)
+
     def test_candidate_workflow_is_manual_until_dedicated_runners_are_ready(self):
         workflow = (ci.ROOT / '.github/workflows/chromium-candidate.yml').read_text()
         trigger = workflow.split('permissions:', 1)[0]

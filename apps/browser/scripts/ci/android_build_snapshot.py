@@ -60,15 +60,24 @@ def git_environment():
     return environment
 
 
+_PINNED_EXECUTABLES = {}
+
+
+def active_git_executable():
+    return _PINNED_EXECUTABLES.get('git', 'git')
+
+
 def snapshot_git(repository, *arguments, input=None):
     return subprocess.check_output(
-        ['git', '--no-replace-objects', '-c', f'core.hooksPath={os.devnull}',
+        [active_git_executable(), '--no-replace-objects', '-c', f'core.hooksPath={os.devnull}',
          '-c', 'core.fsmonitor=false', '-c', f'core.attributesFile={os.devnull}',
          '-C', str(repository), *arguments],
         input=input, env=dict(git_environment(), GIT_ATTR_NOSYSTEM='1'))
 
 
 def trusted_program(path):
+    if not path:
+        raise ValueError('Missing required build executable')
     target = Path(path).resolve(strict=True)
     trusted_build_directory(target.parent)
     metadata = target.stat()
@@ -76,6 +85,47 @@ def trusted_program(path):
             or metadata.st_mode & 0o022):
         raise ValueError(f'Build driver is writable by another account: {target}')
     return str(target)
+
+
+def trusted_executable(name):
+    found = shutil.which(name)
+    if not found:
+        raise ValueError(f'Missing required build executable: {name}')
+    validated = trusted_program(found)
+    return validated if isinstance(validated, str) else found
+
+
+@contextmanager
+def pinned_executables(executables):
+    previous_pinned = dict(_PINNED_EXECUTABLES)
+    _PINNED_EXECUTABLES.update(executables)
+    bin_dir = None
+    try:
+        raw_temp = Path(tempfile.gettempdir()).resolve(strict=True)
+        validated_temp = trusted_build_directory(raw_temp)
+        temp_root = validated_temp if isinstance(validated_temp, Path) else raw_temp
+        candidate_dir = temp_root / f'aegis-trusted-bin-{secrets.token_hex(16)}'
+        os.mkdir(candidate_dir, 0o700)
+        bin_dir = candidate_dir
+        with open_directory(bin_dir) as directory_fd:
+            os.fchmod(directory_fd, 0o700)
+            for name, target in executables.items():
+                os.symlink(target, name, dir_fd=directory_fd)
+        current = os.environ.get('PATH')
+        pinned = f'{bin_dir}{os.pathsep}{current}' if current else str(bin_dir)
+        os.environ['PATH'] = pinned
+        try:
+            yield pinned
+        finally:
+            if current is None:
+                os.environ.pop('PATH', None)
+            else:
+                os.environ['PATH'] = current
+    finally:
+        if bin_dir is not None:
+            shutil.rmtree(bin_dir)
+        _PINNED_EXECUTABLES.clear()
+        _PINNED_EXECUTABLES.update(previous_pinned)
 
 
 @contextmanager
@@ -172,7 +222,8 @@ def donor_git(root, directory, source, relative, entry):
             pass
         else:
             raise ValueError(f'Git metadata must be self-contained: {source / relative}')
-        command = ['git', '--no-replace-objects', '-c', f'core.hooksPath={os.devnull}',
+        git_bin = active_git_executable()
+        command = [git_bin, '--no-replace-objects', '-c', f'core.hooksPath={os.devnull}',
                    '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false',
                    '--git-dir=.', '--work-tree=.']
         env = dict(git_environment(), GIT_COMMON_DIR='.', GIT_OPTIONAL_LOCKS='0', GIT_GRAFT_FILE=os.devnull)
@@ -180,7 +231,7 @@ def donor_git(root, directory, source, relative, entry):
         # the site's exact safe.directory grant before using the held metadata.
         if any(os.fstat(fd).st_uid != os.geteuid() for fd in (directory, git_dir)):
             operator_env = {key: value for key, value in env.items() if not key.startswith('GIT_')}
-            trust = scoped_git_trust(source / relative, 'git', operator_env)
+            trust = scoped_git_trust(source / relative, git_bin, operator_env)
             if len(trust) == 2:
                 raise ValueError(f'Git requires an exact safe.directory grant: {source / relative}')
         options = {'env': env, 'pass_fds': (git_dir,)}
@@ -1170,7 +1221,7 @@ def preflight_private_build():
 def product_git(driver, *arguments):
     root = Path(__file__).resolve().parents[4]
     operator_environment = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
-    trust = scoped_git_trust(root, 'git', operator_environment)
+    trust = scoped_git_trust(root, active_git_executable(), operator_environment)
     return driver['git'](root, '--no-replace-objects', *trust, *arguments, env=git_environment())
 
 
@@ -1593,9 +1644,10 @@ def verify_private_inputs(job, site, verified, profile):
     staging_space(job, reserve, entries=1)
     with tempfile.TemporaryDirectory(prefix='.cipd-staging-', dir=job) as directory:
         tools = Path(directory)
+        git_bin = _PINNED_EXECUTABLES.get('git') or trusted_executable('git')
         inventory = verify_installation(site / 'src', site, profile, verified['chromiumBase'],
                                         donor_head, pins, required,
-                                        Path(reference) if reference else None, shutil.which('git'), client,
+                                        Path(reference) if reference else None, git_bin, client,
                                         tools, reserve=reserve)
         validate_cipd_receipt(inventory, required, admission, profile)
         for relative in roots:
@@ -1712,8 +1764,13 @@ def run_build(site, output, parent, command):
     require_exclusive_build_lease(site, 8)
     browser = Path(__file__).resolve().parents[2]
     trusted_build_directory(browser)
-    for executable in ('git', 'bash'):
-        trusted_program(shutil.which(executable))
+    executables = {name: trusted_executable(name) for name in ('git', 'bash')}
+    if command[0] in executables:
+        command = [executables[command[0]], *command[1:]]
+    elif '/' in command[0] or os.sep in command[0]:
+        validated_command = trusted_program(command[0])
+        if isinstance(validated_command, str):
+            command = [validated_command, *command[1:]]
     depot_tools = trusted_build_directory(Path(os.environ.get('DEPOT_TOOLS_DIR') or Path.home() / 'depot_tools'))
     relative = output.relative_to(site / 'src/out')
     if len(relative.parts) != 1 or output.resolve() != output:
@@ -1733,35 +1790,36 @@ def run_build(site, output, parent, command):
     elif (not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', output.name)
           or '..' in output.name or output.name.startswith('AegisAndroidDelivery-')):
         raise ValueError('APK OUT_DIR must be a safe physical direct child of src/out; choose e.g. AegisAndroid-2')
-    driver = preflight_private_build()
-    require_unused_output(site, output, parent)
-    admission = admit_registered_sync(site, 8, driver)
-    if profile == 'aab' and admission['productCommit'] != product_sha:
-        raise ValueError('Delivery lifecycle marker differs from the admitted product commit')
-    job = create_snapshot(site, parent, profile=profile,
-                          minimum_free_gib=int(os.environ.get('AEGIS_ANDROID_MIN_FREE_GB', '80')),
-                          admission=admission)
-    private_out = job / 'src/out' / relative
-    sys.path.insert(0, str(browser / 'scripts'))
-    verifier = runpy.run_path(str(browser / 'scripts/verify-build-source.py'))
-    context = read_private_context(job)
-    source_verification = verifier['verify_source'](job / 'src', browser=browser, platform='android', private_context=context)
-    verified = verify_private_inputs(job, site, source_verification, profile)
-    context = seal_private_inputs(job, verified)
-    # GN and Ninja can import Python modules from the sealed CIPD payload.
-    environment = dict(os.environ, CHROMIUM_ROOT=str(job), OUT_DIR=str(private_out),
-                       DEPOT_TOOLS_DIR=str(depot_tools),
-                       AEGIS_ANDROID_PRIVATE_JOB=str(job),
-                       PYTHONDONTWRITEBYTECODE='1',
-                       CHROMIUM_BUILDTOOLS_PATH=str(job / 'src/buildtools'))
-    subprocess.run(command, env=environment, check=True, pass_fds=(8,))
-    require_exclusive_build_lease(site, 8)
-    final = verifier['verify_source'](job / 'src', browser=browser, platform='android', private_context=context)
-    if final != source_verification:
-        raise ValueError('Private source identity changed during compilation')
-    revalidate_private_inputs(job, verified)
-    record_snapshot(site, output, job, verified)
-    return private_out
+    with pinned_executables(executables) as pinned_path:
+        driver = preflight_private_build()
+        require_unused_output(site, output, parent)
+        admission = admit_registered_sync(site, 8, driver)
+        if profile == 'aab' and admission['productCommit'] != product_sha:
+            raise ValueError('Delivery lifecycle marker differs from the admitted product commit')
+        job = create_snapshot(site, parent, profile=profile,
+                              minimum_free_gib=int(os.environ.get('AEGIS_ANDROID_MIN_FREE_GB', '80')),
+                              admission=admission)
+        private_out = job / 'src/out' / relative
+        sys.path.insert(0, str(browser / 'scripts'))
+        verifier = runpy.run_path(str(browser / 'scripts/verify-build-source.py'))
+        context = read_private_context(job)
+        source_verification = verifier['verify_source'](job / 'src', browser=browser, platform='android', private_context=context)
+        verified = verify_private_inputs(job, site, source_verification, profile)
+        context = seal_private_inputs(job, verified)
+        # GN and Ninja can import Python modules from the sealed CIPD payload.
+        environment = dict(os.environ, PATH=pinned_path, CHROMIUM_ROOT=str(job), OUT_DIR=str(private_out),
+                           DEPOT_TOOLS_DIR=str(depot_tools),
+                           AEGIS_ANDROID_PRIVATE_JOB=str(job),
+                           PYTHONDONTWRITEBYTECODE='1',
+                           CHROMIUM_BUILDTOOLS_PATH=str(job / 'src/buildtools'))
+        subprocess.run(command, env=environment, check=True, pass_fds=(8,))
+        require_exclusive_build_lease(site, 8)
+        final = verifier['verify_source'](job / 'src', browser=browser, platform='android', private_context=context)
+        if final != source_verification:
+            raise ValueError('Private source identity changed during compilation')
+        revalidate_private_inputs(job, verified)
+        record_snapshot(site, output, job, verified)
+        return private_out
 
 
 def resolve_snapshot_paths(site, output, parent, selection, *, descriptor=8):

@@ -1599,6 +1599,7 @@ class SnapshotTests(unittest.TestCase):
         stack.enter_context(patch('android_build_snapshot.preflight_private_build', return_value=fixture.driver))
         stack.enter_context(patch('android_build_snapshot.require_product_verifier', return_value=fixture.driver))
         stack.enter_context(patch('android_build_snapshot.private_cipd_client', return_value=sys.executable))
+        stack.enter_context(patch('android_build_snapshot.trusted_program', side_effect=str))
         stack.enter_context(patch('android_build_snapshot.admit_registered_sync', return_value=fixture.admission))
         stack.enter_context(patch('android_build_snapshot.read_package_pins', return_value={}))
         stack.enter_context(patch('android_build_snapshot.required_packages', return_value=fixture.required))
@@ -2247,7 +2248,9 @@ class SnapshotTests(unittest.TestCase):
                     return original_run(argv, **options)
                 self.assertFalse(alias.is_symlink())
                 self.assertEqual(options['env']['DEPOT_TOOLS_DIR'], str(depot_tools))
-                self.assertEqual(options['env']['PATH'], inherited_path)
+                entries = options['env']['PATH'].split(os.pathsep)
+                self.assertEqual(entries[1:], inherited_path.split(os.pathsep))
+                self.assertNotIn(str(alias), entries)
                 self.assertEqual(options['pass_fds'], (8,))
                 return subprocess.CompletedProcess(argv, 0)
 
@@ -2264,6 +2267,91 @@ class SnapshotTests(unittest.TestCase):
                   patch('android_build_snapshot.record_snapshot')):
                 self.assertEqual(run_build(fixture.site, output, root, command), fixture.job / 'src/out/AegisAndroid')
                 trusted_directories.assert_any_call(alias)
+
+    def test_run_build_pins_validated_git_and_bash_across_symlink_retargeting(self):
+        original_run = subprocess.run
+        real_trusted_program = snapshots.trusted_program
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            fixture = self.private_fixture(root)
+            protected_bin, mutable_bin, hostile_bin = root / 'protected-bin', root / 'mutable-bin', root / 'hostile-bin'
+            depot_tools = root / 'depot-tools'
+            for folder in (protected_bin, mutable_bin, hostile_bin, depot_tools):
+                folder.mkdir(mode=0o755)
+            real_git = Path(shutil.which('git')).resolve(strict=True)
+            real_bash = Path('/bin/bash' if Path('/bin/bash').is_file() else shutil.which('bash')).resolve(strict=True)
+            for name, source_bin in (('git', real_git), ('bash', real_bash)):
+                target = protected_bin / name
+                target.write_text(f'#!/bin/sh\nexec "{source_bin}" "$@"\n')
+                target.chmod(0o755)
+                (mutable_bin / name).symlink_to(target)
+                hostile = hostile_bin / name
+                hostile.write_text(f'#!/bin/sh\ntouch "{root / ("hostile-" + name)}"\nexit 91\n')
+                hostile.chmod(0o755)
+
+            output = fixture.site / 'src/out/AegisAndroid'
+            retargeted = False
+
+            def create_and_retarget(*args, **options):
+                nonlocal retargeted
+                for name in ('git', 'bash'):
+                    link = mutable_bin / name
+                    link.unlink()
+                    link.symlink_to(hostile_bin / name)
+                retargeted = True
+                return fixture.job
+
+            def verify_source(*args, **options):
+                self.assertTrue(retargeted)
+                resolved_git = Path(shutil.which('git')).resolve(strict=True)
+                self.assertEqual(resolved_git, protected_bin / 'git')
+                return fixture.identities
+
+            def verify_inputs(job, site, verified, profile):
+                self.assertTrue(retargeted)
+                self.assertEqual(snapshots._PINNED_EXECUTABLES['git'], str(protected_bin / 'git'))
+                return {'privateCipdPayloadSha256': payload_digest(job, [])}
+
+            def compile_child(argv, *, env, check, pass_fds):
+                self.assertEqual(pass_fds, (8,))
+                self.assertEqual(argv[0], str(protected_bin / 'bash'))
+                return original_run(argv, env=env, check=check, cwd=root)
+
+            with self.assertRaisesRegex(ValueError, 'Missing required build executable'):
+                real_trusted_program('')
+            with self.assertRaisesRegex(ValueError, 'Missing required build executable'):
+                snapshots.trusted_executable('aegis-missing-build-executable')
+
+            inherited_path = f'{mutable_bin}{os.pathsep}{os.environ.get("PATH", os.defpath)}'
+            for compiler_entry in ('bash', str(mutable_bin / 'bash')):
+                retargeted = False
+                child_marker = root / 'child-ok'
+                if child_marker.exists():
+                    child_marker.unlink()
+                for name in ('git', 'bash'):
+                    link = mutable_bin / name
+                    if os.path.lexists(link):
+                        link.unlink()
+                    link.symlink_to(protected_bin / name)
+                command = [compiler_entry, '-c', 'git --version >/dev/null && bash -c "printf pinned > child-ok"']
+                with (patch.dict(os.environ, DEPOT_TOOLS_DIR=str(depot_tools), PATH=inherited_path),
+                      patch.object(snapshots, 'trusted_build_directory', side_effect=lambda path: Path(path).resolve(strict=True)),
+                      patch.object(snapshots, 'trusted_program', side_effect=real_trusted_program),
+                      patch.object(snapshots, 'require_exclusive_build_lease'),
+                      patch.object(snapshots, 'require_unused_output'),
+                      patch.object(snapshots, 'preflight_private_build'),
+                      patch.object(snapshots, 'admit_registered_sync'),
+                      patch.object(snapshots, 'create_snapshot', side_effect=create_and_retarget),
+                      patch.object(snapshots.runpy, 'run_path', return_value={'verify_source': verify_source}),
+                      patch.object(snapshots, 'verify_private_inputs', side_effect=verify_inputs),
+                      patch.object(snapshots, 'validate_input_seal'),
+                      patch.object(snapshots, 'revalidate_private_inputs'),
+                      patch.object(snapshots, 'record_snapshot'),
+                      patch.object(snapshots.subprocess, 'run', side_effect=compile_child)):
+                    self.assertEqual(run_build(fixture.site, output, root, command), fixture.job / 'src/out/AegisAndroid')
+                self.assertEqual(child_marker.read_text(), 'pinned')
+            self.assertFalse((root / 'hostile-git').exists())
+            self.assertFalse((root / 'hostile-bash').exists())
 
     def test_run_build_keeps_python_imports_out_of_the_sealed_cipd_payload(self):
         original_run = subprocess.run

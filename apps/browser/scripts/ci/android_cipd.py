@@ -1074,8 +1074,8 @@ def read_android_site_config(path, *, candidate=False, include_config=False):
         raise ValueError(f'Android site configuration requires a physical parent: {path}')
     entry = path.lstat()
     message = 'Android site configuration must be a protected root- or builder-owned file'
-    if (not stat.S_ISREG(entry.st_mode) or entry.st_uid not in (0, os.geteuid())
-            or entry.st_mode & 0o022 or entry.st_nlink != 1):
+    if (not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1
+            or (os.name == 'posix' and (entry.st_uid not in (0, os.geteuid()) or entry.st_mode & 0o022))):
         raise ValueError(f'{message}: {path}')
     with installed_regular_file(path, entry, message) as stream:
         contents = stream.read().decode('utf-8')
