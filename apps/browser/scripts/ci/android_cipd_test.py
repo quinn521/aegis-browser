@@ -1872,7 +1872,7 @@ class AndroidCipdTests(unittest.TestCase):
                 cipd.require_rotation_registrations(self.site)
 
     def test_rotation_rejects_crlf_authorized_only_by_info_attributes(self):
-        (self.source / '.gitattributes').write_bytes(b'fixture.bat text eol=lf\n')
+        (self.source / '.gitattributes').write_bytes(b'.gitattributes text eol=lf\nfixture.bat text eol=lf\n')
         script = self.source / 'fixture.bat'
         script.write_bytes(b'echo fixture\n')
         self.git('add', '.gitattributes', script.name)
