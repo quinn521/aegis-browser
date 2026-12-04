@@ -264,15 +264,28 @@ final class AccessAccountSessionTests: XCTestCase {
     func testOperatorTCPRouteLoadsHTTPSInWebKit() async throws {
         let env = ProcessInfo.processInfo.environment
         guard env["AEGIS_S1_FIXTURE_WEB"] == "YES" else { throw XCTSkip("Requires an operator TCP node") }
+        try await loadOperatorPage(env, mode: "YES", account: "C")
+    }
+
+    func testOperatorAWGRouteLoadsHTTPSInWebKit() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["AEGIS_S1_FIXTURE_AWG_WEB"] == "YES" else { throw XCTSkip("Requires an operator AWG peer") }
+        try await loadOperatorPage(env, mode: "AWG", account: "D")
+    }
+
+    private func loadOperatorPage(_ env: [String: String], mode: String, account: String) async throws {
         let session = AccessAccountSession.product(environment: [
             "AEGIS_ACCOUNT_SIM_ORIGIN": try XCTUnwrap(env["AEGIS_S1_FIXTURE_ORIGIN"]),
-            "AEGIS_ACCOUNT_SIM_TCP_ROUTES": "YES", "AEGIS_ACCOUNT_SIM_ACTION": "bind",
-            "AEGIS_ACCOUNT_SIM_ID": "C", "AEGIS_ACCOUNT_SIM_TOKEN": try XCTUnwrap(env["AEGIS_S1_FIXTURE_C"])
+            "AEGIS_ACCOUNT_SIM_TCP_ROUTES": mode, "AEGIS_ACCOUNT_SIM_ACTION": "bind",
+            "AEGIS_ACCOUNT_SIM_ID": account, "AEGIS_ACCOUNT_SIM_TOKEN": try XCTUnwrap(env["AEGIS_S1_FIXTURE_" + account])
         ], keychain: isolatedStore())
         await session.refresh()?.value
         defer { session.signOut() }
         let registry = AccessHostDataStoreRegistry()
-        let publisher = session.tcpRoutes.makePublisher(privateEntry: AccessFailClosedProxyEntryPublisher()) { identity, finish in
+        if mode == "AWG" {
+            guard case .amneziaWG? = session.tcpRoutes.current else { return XCTFail("AWG grant unavailable") }
+        }
+        let publisher = session.webPublisher(standard: AccessFailClosedProxyEntryPublisher()) { identity, finish in
             _ = registry.retireListener(identity: identity, finish: finish)
         }
         let request = AccessProxyEntryPrepareRequest(operationID: UUID(), deadline: .seconds(15))

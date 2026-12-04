@@ -5,8 +5,8 @@ import Synchronization
 /// Builds the product proxy entry publisher.
 ///
 /// Stay fail-closed unless: lock is `verified_build`, the thin
-/// `AegisEmbeddedCore` module is linked, a local or account-provided Reality
-/// Vision config is present, and loopback CONNECT can start. Digests alone never dial.
+/// `AegisEmbeddedCore` module is linked, the selected route is available,
+/// and the loopback listener can start. Digests alone never dial.
 @MainActor
 public enum AccessEmbeddedProxyEntryFactory {
     public static let lockResourceName = "embedded-core-lock"
@@ -19,6 +19,7 @@ public enum AccessEmbeddedProxyEntryFactory {
         verifiedCore: (any AccessEmbeddedCoreControlling)? = nil,
         isolatedCore: Bool = false,
         parameters: (@MainActor () async throws -> AccessRealityVisionParameters)? = nil,
+        accountNode: (@MainActor () async throws -> AccessAccountWebNode)? = nil,
         connectionAllowed: (@MainActor () -> Bool)? = nil,
         retireDocuments: (@MainActor (String, @escaping @MainActor () -> Void) -> Void)? = nil,
         transport: AccessInboundTransport = .http
@@ -29,7 +30,9 @@ public enum AccessEmbeddedProxyEntryFactory {
             }
             let core = try validatedCore(lockData: lockData, supplied: verifiedCore, transport: transport, isolated: isolatedCore)
             let session: AccessEmbeddedProxyEntrySession
-            if let parameters {
+            if let accountNode {
+                session = AccessEmbeddedProxyEntrySession(core: core, accountNode: accountNode, retireDocuments: retireDocuments, transport: transport)
+            } else if let parameters {
                 session = AccessEmbeddedProxyEntrySession(core: core, parameters: parameters, retireDocuments: retireDocuments, transport: transport)
             } else {
                 guard let configPath else { return AccessFailClosedProxyEntryPublisher() }
@@ -113,6 +116,7 @@ final class AccessEmbeddedProxyEntrySession {
     private enum Outbound {
         case realityVision(AccessRealityVisionOutboundConfig)
         case internalNode(AccessOutboundNode)
+        case amneziaWG(String)
     }
 
     private let loadOutbound: @MainActor () async throws -> Outbound
@@ -139,8 +143,19 @@ final class AccessEmbeddedProxyEntrySession {
         self.reserveSocket = { try await Self.reserveLoopbackSocket() }
     }
 
-    init(core: any AccessEmbeddedCoreControlling,
+    convenience init(core: any AccessEmbeddedCoreControlling,
          parameters: @escaping @MainActor () async throws -> AccessRealityVisionParameters,
+         retireDocuments: @escaping @MainActor (String, @escaping @MainActor () -> Void) -> Void,
+         transport: AccessInboundTransport = .http,
+         reserveSocket: @escaping @MainActor () async throws -> NWListener = {
+             try await AccessEmbeddedProxyEntrySession.reserveLoopbackSocket()
+         }) {
+        self.init(core: core, accountNode: { .realityVision(try await parameters()) },
+                  retireDocuments: retireDocuments, transport: transport, reserveSocket: reserveSocket)
+    }
+
+    init(core: any AccessEmbeddedCoreControlling,
+         accountNode: @escaping @MainActor () async throws -> AccessAccountWebNode,
          retireDocuments: @escaping @MainActor (String, @escaping @MainActor () -> Void) -> Void,
          transport: AccessInboundTransport = .http,
          reserveSocket: @escaping @MainActor () async throws -> NWListener = {
@@ -149,7 +164,13 @@ final class AccessEmbeddedProxyEntrySession {
         self.core = core
         self.transport = transport
         self.redactsStartupErrors = true
-        self.loadOutbound = { .realityVision(try AccessRealityVisionOutboundConfigBuilder.build(parameters: await parameters())) }
+        self.loadOutbound = {
+            switch try await accountNode() {
+            case .amneziaWG(let profile): return .amneziaWG(profile)
+            case .realityVision(let parameters):
+                return .realityVision(try AccessRealityVisionOutboundConfigBuilder.build(parameters: parameters))
+            }
+        }
         self.retireDocuments = retireDocuments
         self.reserveSocket = reserveSocket
     }
@@ -225,6 +246,8 @@ final class AccessEmbeddedProxyEntrySession {
                         core: core, outbound: config, diagnostics: .shared,
                         level: AccessDiagnosticLog.selectedLevel()
                     )
+                case .amneziaWG(let profile):
+                    try await core.start(configData: JSONEncoder().encode(["aegisAWGProfile": profile]))
                 case .internalNode(let node):
                     logLease = try await Self.startCoreWithDiagnostics(
                         core: core, diagnostics: .shared, level: AccessDiagnosticLog.selectedLevel(),

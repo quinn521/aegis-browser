@@ -110,13 +110,17 @@ final class AccessAccountSession: ObservableObject {
 
     static func product(bundle: Bundle = .main, environment: [String: String] = ProcessInfo.processInfo.environment,
                         keychain: AccessAccountKeychain = .init()) -> AccessAccountSession {
+        func configured(_ client: AccessAccountClient?, mode: String?) -> AccessAccountSession {
+            let awg = mode == "AWG"
+            return AccessAccountSession(client: client, keychain: keychain, supportsTCPRoutes: awg || mode == "YES",
+                                        fetchTCPRoutes: { try await $0.tcpRoutes($1, period: $2, awg: awg) })
+        }
         let origin = bundle.object(forInfoDictionaryKey: "AegisAccountServiceOrigin") as? String ?? ""
 #if DEBUG && targetEnvironment(simulator)
         if let controlledOrigin = environment["AEGIS_ACCOUNT_SIM_ORIGIN"] {
             let candidate = try? AccessAccountClient(origin: controlledOrigin, allowSimulatorLoopback: true)
             let client = candidate?.endpoint.host == "127.0.0.1" ? candidate : nil
-            let session = AccessAccountSession(client: client, keychain: keychain,
-                                               supportsTCPRoutes: environment["AEGIS_ACCOUNT_SIM_TCP_ROUTES"] == "YES")
+            let session = configured(client, mode: environment["AEGIS_ACCOUNT_SIM_TCP_ROUTES"])
             // Only a trusted local simulator launcher can supply these inputs.
             if environment["AEGIS_ACCOUNT_SIM_ACTION"] == "clear" { session.signOut() }
             if environment["AEGIS_ACCOUNT_SIM_ACTION"] == "bind" {
@@ -126,8 +130,8 @@ final class AccessAccountSession: ObservableObject {
             return session
         }
 #endif
-        return AccessAccountSession(client: try? AccessAccountClient(origin: origin), keychain: keychain,
-                                    supportsTCPRoutes: bundle.object(forInfoDictionaryKey: "AegisAccessAccountTCPRoutes") as? String == "YES")
+        return configured(try? AccessAccountClient(origin: origin),
+                          mode: bundle.object(forInfoDictionaryKey: "AegisAccessAccountTCPRoutes") as? String)
     }
 
     func suspend() {
