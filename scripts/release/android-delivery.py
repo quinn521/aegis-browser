@@ -85,6 +85,17 @@ def producer_output(run_id):
     return chromium, output
 
 
+def delivery_site_identity():
+    configured = os.environ.get('AEGIS_ANDROID_DELIVERY_SITE')
+    require(configured, 'Android delivery requires AEGIS_ANDROID_DELIVERY_SITE from the workflow repository configuration')
+    return site_locks.android_site_identity(configured)
+
+
+def delivery_input_mode(site, lock_fd, expected_identity):
+    return site_locks.android_build_uses_private_inputs(
+        site, site / 'src', descriptor=lock_fd, expected_identity=expected_identity)
+
+
 def retained_producer_snapshot(chromium, output):
     parent = Path(os.environ['AEGIS_ANDROID_PRIVATE_BUILD_ROOT'])
     return build_snapshots.retained_snapshot(chromium, output, parent)
@@ -195,11 +206,12 @@ def require_output_mount(output, output_fd):
             'Use the registered producer output mount')
 
 
-def publish_reservation(site, output, run_id, sha, spool, spool_identity, *, output_fd, handoff_fd=None, lock_fd=None):
+def publish_reservation(site, output, run_id, sha, spool, spool_identity, *,
+                        output_fd, handoff_fd=None, lock_fd=None, nonce=None):
     require(published_reservation(site, run_id) is None, f'Android delivery run {run_id} already has a reservation')
     producer_site_id(site, lock_fd, create=True)
     require_output_mount(output, output_fd)
-    nonce = secrets.token_hex(16)
+    nonce = secrets.token_hex(16) if nonce is None else nonce
     coordination = site_locks.site_coordination(site, required=True)
     reservation = coordination / f'{site_locks.RESERVATION_PREFIX}{run_id}-{sha}-{spool_identity}-{nonce}'
     # Bind both markers to the directories held during compilation. They survive
@@ -864,21 +876,34 @@ def compile_bundle(plan, *, outputs=None):
     identity = producer['source']
     package_admission(plan, identity)
     chromium, out = producer_output(producer['runId'])
-    with site_locks.chromium_site_lock(chromium, exclusive=True, inspect_git=False) as lock_fd:
-        return compile_locked_bundle(plan, producer, chromium, out, lock_fd, outputs=outputs)
+    expected_identity = delivery_site_identity()
+    if not os.path.lexists(chromium / '.aegis-cipd.lock'):
+        fd = site_locks.open_legacy_android_site_lock(
+            chromium, chromium / 'src', expected_identity=expected_identity, exclusive=True)
+        os.close(fd)
+    with site_locks.chromium_site_lock(chromium, exclusive=True, create=False, inspect_git=False) as lock_fd:
+        return compile_locked_bundle(plan, producer, chromium, out, lock_fd,
+                                     expected_identity=expected_identity, outputs=outputs)
 
 
-def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=None):
+def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, expected_identity, outputs=None):
     identity = producer['source']
     operator_vm = plan.get('signing_route') == 'operator-vm'
     require(not operator_vm or os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'), 'The operator VM requires a handoff spool')
-    driver = build_snapshots.preflight_private_build()
-    build_snapshots.admit_registered_sync(chromium, lock_fd, driver)
-    require_private_build_storage(chromium)
-    site_locks.require_registered_build_uid(chromium)
+    private_inputs = delivery_input_mode(chromium, lock_fd, expected_identity)
+    if private_inputs:
+        driver = build_snapshots.preflight_private_build()
+        build_snapshots.admit_registered_sync(chromium, lock_fd, driver)
+        require_private_build_storage(chromium)
+        site_locks.require_registered_build_uid(chromium)
+    else:
+        require(not os.path.lexists(out), 'Android App Bundle requires a new output directory for this producer run')
+        if out.parent.exists():
+            site_locks.trusted_build_directory(out.parent)
     spool, spool_identity = producer_spool(producer['runId'])
+    local_build = not private_inputs and spool is None
     with ExitStack() as directories:
-        out.parent.mkdir(exist_ok=True)
+        out.parent.mkdir(mode=0o755, exist_ok=True)
         output_fd = directories.enter_context(signer_inputs.open_directory(out.parent))
         root_fd = None
         if spool is not None:
@@ -891,9 +916,10 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
 
             require_current_share()
 
-        # Keep lifecycle evidence in the registered output. Build bytes stay private.
         require_output_mount(out, output_fd)
-        prepare_delivery_output(output_fd, out, producer['runId'], identity['sha'])
+        if private_inputs:
+            # Keep lifecycle evidence in the registered output. Build bytes stay private.
+            prepare_delivery_output(output_fd, out, producer['runId'], identity['sha'])
         if spool is not None:
             require_current_share()
             slot_fd = directories.enter_context(signer_inputs.open_new_spool(spool, root_fd))
@@ -905,22 +931,34 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
 
         # The unsigned AAB and symbols must come from this run's empty GN output.
         env = {**os.environ, 'CHROMIUM_ROOT': str(chromium), 'OUT_DIR': str(out),
-               'AEGIS_ANDROID_VERSION_NAME': identity['version'], 'AEGIS_ANDROID_VERSION_CODE': identity['build'],
-               'AEGIS_ANDROID_DELIVERY_MARKER': '1'}
+               'AEGIS_ANDROID_VERSION_NAME': identity['version'], 'AEGIS_ANDROID_VERSION_CODE': identity['build']}
+        if private_inputs:
+            env['AEGIS_ANDROID_DELIVERY_MARKER'] = '1'
         if lock_fd is not None:
             env['AEGIS_CHROMIUM_SITE_LOCK_FD'] = str(lock_fd)
             env['AEGIS_CHROMIUM_SITE_LOCK_MODE'] = 'exclusive'
+        if local_build:
+            site_id = producer_site_id(chromium, lock_fd, create=True)
+            initial_trees = chromium_trees(chromium)
+            tool_digest = local_bundletool_digest(chromium)
+            reservation_nonce = secrets.token_hex(16)
+            site_locks.check_site_lock(chromium, lock_fd)
         subprocess.run(['bash', str(ROOT / 'apps/browser/scripts/build-android.sh'), '--app-bundle', plan['profile']],
                        cwd=ROOT, env=env, check=True, pass_fds=() if lock_fd is None else (lock_fd,))
-        private_site, private_out = private_producer_output(chromium, out)
+        site_locks.check_site_lock(chromium, lock_fd)
+        require(delivery_input_mode(chromium, lock_fd, expected_identity) == private_inputs,
+                'Android delivery input mode changed during compilation')
+        build_site, build_out = private_producer_output(chromium, out) if private_inputs else (chromium, out)
         require_output_mount(out, output_fd)
+        if not private_inputs:
+            site_locks.trusted_build_directory(build_out)
         require(source_identity() == identity, 'Android producer source changed during the build')
-        require_producer_output(private_out, producer['runId'], identity['sha'], '.aegis-build-owner')
-        files = producer_files(private_out, plan['profile'])
+        require_producer_output(build_out, producer['runId'], identity['sha'], '.aegis-build-owner')
+        files = producer_files(build_out, plan['profile'])
         require_producer_file(files['unsigned.aab'])
         archive.assert_aab(files['unsigned.aab'])
         if 'symbols.zip' in files:
-            zip_symbols(private_out, files['symbols.zip'])
+            zip_symbols(build_out, files['symbols.zip'])
             require_producer_file(files['symbols.zip'])
         digests = {name: archive.sha256(path) for name, path in files.items()}
         if spool is not None:
@@ -948,9 +986,23 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
                 os.fsync(slot_fd)
             require_current_spool()
         site_locks.check_site_lock(chromium, lock_fd)
-        site_id = producer_site_id(chromium, lock_fd, create=True)
-        handoff = {**producer, 'trees': chromium_trees(private_site), 'sha256': digests}
+        trees = chromium_trees(build_site)
+        handoff = {**producer, 'sha256': digests}
+        if local_build:
+            require(trees == initial_trees and producer_site_id(chromium, lock_fd) == site_id,
+                    'Android local build source trees or producer site changed during compilation')
+            require(local_bundletool_digest(chromium) == tool_digest,
+                    'Android local bundletool changed during compilation')
+            handoff['localBuild'] = {'siteId': site_id, 'siteIdentity': [list(entry) for entry in expected_identity],
+                                     'reservationNonce': reservation_nonce,
+                                     'trees': trees, 'bundletoolSha256': tool_digest}
+        else:
+            site_id = producer_site_id(chromium, lock_fd, create=True)
+            reservation_nonce = None
+            handoff['trees'] = trees
         site_locks.check_site_lock(chromium, lock_fd)
+        require(delivery_input_mode(chromium, lock_fd, expected_identity) == private_inputs,
+                'Android delivery input mode changed during compilation')
         require_output_mount(out, output_fd)
         if outputs is not None:
             with outputs.open('a') as stream:
@@ -961,9 +1013,11 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
         if spool is not None:
             require_current_spool()
         site_locks.check_site_lock(chromium, lock_fd)
+        require(delivery_input_mode(chromium, lock_fd, expected_identity) == private_inputs,
+                'Android delivery input mode changed during compilation')
         if not operator_vm:
             publish_reservation(chromium, out, producer['runId'], identity['sha'], spool, spool_identity,
-                                output_fd=output_fd, handoff_fd=root_fd, lock_fd=lock_fd)
+                                output_fd=output_fd, handoff_fd=root_fd, lock_fd=lock_fd, nonce=reservation_nonce)
         return handoff
 
 
@@ -1003,6 +1057,71 @@ def local_package_staging_root():
     return site_locks.private_job_directory(Path(os.environ['AEGIS_ANDROID_PRIVATE_BUILD_ROOT']))
 
 
+def temporary_staging_root():
+    try:
+        return site_locks.trusted_build_directory(Path(tempfile.gettempdir()))
+    except (OSError, ValueError):
+        return site_locks.trusted_build_directory(Path('/tmp'))
+
+
+def local_package_input(site, out, lock_fd):
+    if build_snapshots.private_packaging_required(
+            site, out, os.environ.get('AEGIS_ANDROID_PRIVATE_BUILD_ROOT'), descriptor=lock_fd):
+        return retained_producer_snapshot(site, out)
+    site_locks.trusted_build_directory(out)
+    return None
+
+
+def require_local_producer(site, out, run_id, sha, *, build_output=None):
+    reservation = current_reservation(site, out, run_id, sha, None, 'local')
+    require(reservation is not None, 'Android signing requires the published local handoff')
+    require_producer_output(build_output or out, run_id, sha, '.aegis-build-owner')
+    return reservation
+
+
+def require_local_build(site, out, run_id, sha, proof, lock_fd, *, expected_identity):
+    require(isinstance(proof, dict)
+            and proof.keys() == {'siteId', 'siteIdentity', 'reservationNonce', 'trees', 'bundletoolSha256'}
+            and release.is_sha(proof['siteId'], 32) and release.is_sha(proof['reservationNonce'], 32)
+            and release.is_sha(proof['bundletoolSha256'], 64)
+            and isinstance(proof['trees'], dict) and proof['trees'].keys() == {'chromium', 'v8'}
+            and all(release.is_sha(tree) for tree in proof['trees'].values()),
+            'Missing or invalid Android local compile handoff evidence')
+    require(proof['siteIdentity'] == [list(entry) for entry in expected_identity],
+            'Android compile handoff checkout differs from the original site and active source')
+    require(producer_site_id(site, lock_fd) == proof['siteId'], 'Use the original Android producer site')
+    reservation = require_local_producer(site, out, run_id, sha)
+    require(reservation.name.rsplit('-', 1)[1] == proof['reservationNonce'],
+            'Use the original Android producer reservation')
+    require(chromium_trees(site) == proof['trees'], 'Android compile handoff source trees differ')
+    site_locks.check_site_lock(site, lock_fd)
+
+
+def open_local_bundletool(site):
+    jar = site / build_snapshots.BUNDLETOOL_JAR
+    site_locks.trusted_build_directory(jar.parent)
+    site_locks.require_sync_solutions(site, [], files=[('src', str(jar.relative_to(site / 'src')))])
+    return build_snapshots.open_bundletool(site)
+
+
+def local_bundletool_digest(site):
+    with open_local_bundletool(site) as jar:
+        return site_locks.stream_digest(jar).hex()
+
+
+def stage_local_bundletool(site, out, record, destination, lock_fd, *, local_build=None):
+    if record is not None:
+        return build_snapshots.stage_retained_bundletool(
+            record, destination, site=site, output=out, descriptor=lock_fd)
+    with open_local_bundletool(site) as source, destination.open('xb') as staged:
+        os.fchmod(staged.fileno(), 0o600)
+        shutil.copyfileobj(source, staged)
+    require(archive.sha256(destination) == local_build['bundletoolSha256'],
+            'Staged Android local bundletool differs from the compile handoff digest')
+    site_locks.check_site_lock(site, lock_fd)
+    return destination
+
+
 def sign_and_seal(plan, handoff):
     producer = producer_identity(plan, signer=True)
     identity = producer['source']
@@ -1011,6 +1130,7 @@ def sign_and_seal(plan, handoff):
     isolated = bool(os.environ.get('AEGIS_ANDROID_SIGNER_RUNNER_NAME'))
     require(isinstance(handoff, dict), 'Invalid Android compile handoff')
     trees = handoff.get('trees')
+    local_build = handoff.get('localBuild')
     if isolated:
         home, _ = signer_assets()
         spool = signer_inputs.spool_directory(run_id)
@@ -1022,7 +1142,9 @@ def sign_and_seal(plan, handoff):
     else:
         keystore = Path(os.environ['AEGIS_ANDROID_KEYSTORE'])
         chromium, out = producer_output(run_id)
-    expected = {**producer, 'trees': trees}
+        expected_identity = delivery_site_identity()
+    expected = ({**producer, 'localBuild': local_build} if not isolated and 'localBuild' in handoff
+                else {**producer, 'trees': trees})
     require({key: value for key, value in handoff.items() if key != 'sha256'} == expected,
             'Android compile handoff does not match this run, runner or source')
     digests = handoff.get('sha256')
@@ -1036,24 +1158,33 @@ def sign_and_seal(plan, handoff):
         store.require_newer_package_build(plan['version'], plan['build'])
     certificate = verifier.normalize_certificate(os.environ['AEGIS_ANDROID_CERT_SHA256'])
     release_dir = ROOT / '.artifacts/android-delivery'
-    release_dir.mkdir(parents=True, exist_ok=True)
-    staging_root = release_dir if isolated else local_package_staging_root()
-    with tempfile.TemporaryDirectory(prefix='producer-', dir=staging_root) as temp:
-        staged_inputs = Path(temp)
-        unsigned = staged_inputs / 'unsigned.aab'
-        lease = nullcontext() if isolated else site_locks.chromium_site_lock(chromium, exclusive=False, inspect_git=False)
+    lease = nullcontext() if isolated else site_locks.chromium_site_lock(chromium, exclusive=False, inspect_git=False)
+    with ExitStack() as temporary:
+        # Release the site lease after the required bytes have been staged.
         with lease as lock_fd:
+            record = None
             if isolated:
                 files = {name: spool / name for name in digests}
+                release_dir.mkdir(parents=True, exist_ok=True)
+                staging_root = release_dir
             else:
-                require(current_reservation(chromium, out, run_id, identity['sha'], None, 'local') is not None,
-                        'Android signing requires the published local handoff')
-                record = retained_producer_snapshot(chromium, out)
-                require(chromium_trees(Path(record['job'])) == trees,
-                        'Android compile handoff does not match this run, runner or source')
-                private_out = Path(record['privateOutput'])
-                require_producer_output(private_out, run_id, identity['sha'], '.aegis-build-owner')
-                files = producer_files(private_out, plan['profile'])
+                delivery_input_mode(chromium, lock_fd, expected_identity)
+                record = local_package_input(chromium, out, lock_fd)
+                build_site = chromium if record is None else Path(record['job'])
+                build_out = out if record is None else Path(record['privateOutput'])
+                if record is None:
+                    require_local_build(chromium, out, run_id, identity['sha'], local_build, lock_fd,
+                                        expected_identity=expected_identity)
+                else:
+                    require('localBuild' not in handoff, 'Invalid Android compile handoff for private inputs')
+                    require_local_producer(chromium, out, run_id, identity['sha'], build_output=build_out)
+                    require(chromium_trees(build_site) == trees,
+                            'Android compile handoff does not match this run, runner or source')
+                files = producer_files(build_out, plan['profile'])
+                staging_root = temporary_staging_root() if record is None else local_package_staging_root()
+            temp = temporary.enter_context(tempfile.TemporaryDirectory(prefix='producer-', dir=staging_root))
+            staged_inputs = Path(temp)
+            unsigned = staged_inputs / 'unsigned.aab'
             for name, path in files.items():
                 staged = staged_inputs / name
                 if isolated:
@@ -1066,9 +1197,9 @@ def sign_and_seal(plan, handoff):
             if isolated:
                 _, jar = signer_assets()
             else:
-                jar = build_snapshots.stage_retained_bundletool(
-                    record, staged_inputs / 'bundletool.jar', site=chromium, output=out, descriptor=lock_fd)
-                site_locks.check_site_lock(chromium, lock_fd)
+                jar = stage_local_bundletool(chromium, out, record, staged_inputs / 'bundletool.jar', lock_fd,
+                                            local_build=local_build)
+                delivery_input_mode(chromium, lock_fd, expected_identity)
         verify_manifest_with_jar(jar, unsigned, identity['build'], identity['version'])
         symbols = staged_inputs / 'symbols.zip' if 'symbols.zip' in files else None
         if symbols is not None:
@@ -1081,7 +1212,9 @@ def sign_and_seal(plan, handoff):
         if isolated:
             build_provenance = {'builderRunnerId': builder_id, 'signerRunnerId': signer_id,
                                 'trees': trees, 'unsignedAssetSha256': digests}
-        return seal_package(plan, identity, signed, symbols, certificate, int(run_id), build_provenance=build_provenance)
+        release_dir.mkdir(parents=True, exist_ok=True)
+        return seal_package(plan, identity, signed, symbols, certificate, int(run_id),
+                            build_provenance=build_provenance, local_build=local_build)
 
 
 def sign_bundle(keystore, unsigned, signed, certificate, signing_env):
@@ -1095,7 +1228,7 @@ def sign_bundle(keystore, unsigned, signed, certificate, signing_env):
             'App Bundle certificate differs from the pinned upload key')
 
 
-def seal_package(plan, identity, aab, symbols, certificate, run_id, *, build_provenance=None, output=None):
+def seal_package(plan, identity, aab, symbols, certificate, run_id, *, build_provenance=None, local_build=None, output=None):
     version, build = plan['version'], plan['build']
     require((version, build) == (identity['version'], identity['build']),
             'Requested versionCode differs from the committed Android source')
@@ -1111,6 +1244,8 @@ def seal_package(plan, identity, aab, symbols, certificate, run_id, *, build_pro
                 'assets': []}
     if build_provenance:
         manifest['details']['build'] = build_provenance
+    if local_build is not None:
+        manifest['details']['localBuild'] = local_build
     for name, path in files.items():
         manifest['assets'].append({'name': name, 'size': Path(path).stat().st_size, 'sha256': archive.sha256(path)})
     manifest['assets'].sort(key=lambda row: row['name'])
@@ -1132,7 +1267,7 @@ def require_absent(version, build, store, kinds):
         require(store.read(kind, key) is None, 'This versionCode is already recorded; reconcile instead of replaying')
 
 
-def record_package(pending, artifact, job_id, store, *, plan=None, replay_only=False):
+def record_package(pending, artifact, job_id, store, *, plan=None, replay_only=False, validate_producer=None):
     key = records.allocation(archive.APPLICATION_ID, pending['version'], pending['build'])
     payload = {'origin': pending['origin'], 'package_job_id': job_id, 'artifact_id': artifact['id'],
                'artifact_digest': artifact['digest'], 'artifact_name': artifact['name'],
@@ -1156,6 +1291,8 @@ def record_package(pending, artifact, job_id, store, *, plan=None, replay_only=F
     def authorize_create():
         require(store.read('vm-handoff', key) is None, 'VersionCode is reserved for VM signing')
         authorize_package_source(identity, admission, phase='recording')
+        if validate_producer is not None:
+            validate_producer()
 
     return store.create('package', key, payload, authorize_create=authorize_create)
 
@@ -1185,22 +1322,28 @@ def register_uploaded_package(plan, store):
     replay = not isolated and store.read('package', key) is not None
     if isolated:
         staging_root = ROOT
-    elif replay:
+    else:
         compile_job = release._successful_job(run, release.PREFIXES[run['path']] + 'compile')
         runner = os.environ.get('RUNNER_NAME')
         runner_id = job.get('runner_id')
         require(runner and job.get('runner_name') == compile_job.get('runner_name') == runner
                 and release.is_id(runner_id) and compile_job.get('runner_id') == runner_id,
-                'Android receipt replay requires the same runner as compile and package')
-        # Retirement removes the tool and its private storage may be offline.
-        try:
-            staging_root = site_locks.trusted_build_directory(Path(tempfile.gettempdir()))
-        except (OSError, ValueError):
-            staging_root = site_locks.trusted_build_directory(Path('/tmp'))
-    else:
-        registered, output = producer_output(run_id)
-        staging_root = local_package_staging_root()
-    with tempfile.TemporaryDirectory(prefix='aegis-android-record-', dir=staging_root) as temp:
+                'Android receipt requires the same runner as compile and package')
+        if replay:
+            # Retirement removes the tool and its private storage may be offline.
+            staging_root = temporary_staging_root()
+        else:
+            registered, output = producer_output(run_id)
+            expected_identity = delivery_site_identity()
+            with site_locks.chromium_site_lock(registered, exclusive=False, inspect_git=False) as lock_fd:
+                delivery_input_mode(registered, lock_fd, expected_identity)
+                private = build_snapshots.private_packaging_required(
+                    registered, output, os.environ.get('AEGIS_ANDROID_PRIVATE_BUILD_ROOT'), descriptor=lock_fd)
+                if not private:
+                    require_local_producer(registered, output, run_id, source['sha'])
+            staging_root = local_package_staging_root() if private else temporary_staging_root()
+    with (tempfile.TemporaryDirectory(prefix='aegis-android-record-', dir=staging_root) as temp,
+          ExitStack() as producer_lease):
         bundle = Path(temp) / 'package.zip'
         directory = Path(temp) / 'package'
         release.download_package_artifact(run_id, artifact['id'], bundle, expected_digest=artifact['digest'])
@@ -1215,23 +1358,51 @@ def register_uploaded_package(plan, store):
         require(all(manifest.get(field) == plan[field] for field in ('version', 'build', 'profile')),
                 'Downloaded Android package differs from the admitted product')
         aab = directory / archive.asset_names(plan['version'], plan['build'])[0]
+        details = manifest['details']
+        local_build = None
         if replay:
-            require('build' not in manifest['details'], 'Android receipt replay requires a same-runner package')
-        elif not isolated:
-            with site_locks.chromium_site_lock(registered, exclusive=False, inspect_git=False) as lock_fd:
-                record = retained_producer_snapshot(registered, output)
-                jar = build_snapshots.stage_retained_bundletool(
-                    record, Path(temp) / 'bundletool.jar', site=registered, output=output, descriptor=lock_fd)
-                site_locks.check_site_lock(registered, lock_fd)
+            require('build' not in details, 'Android receipt replay requires a same-runner package')
+        elif isolated:
+            require('localBuild' not in details, 'Unexpected Android local compile evidence for the signing VM')
+        else:
+            lock_fd = producer_lease.enter_context(
+                site_locks.chromium_site_lock(registered, exclusive=False, inspect_git=False))
+            delivery_input_mode(registered, lock_fd, expected_identity)
+            record = local_package_input(registered, output, lock_fd)
+            require((record is not None) == private, 'Android package inputs changed before recording')
+            if private:
+                require('localBuild' not in details, 'Unexpected Android local compile evidence for private inputs')
+            else:
+                require('build' not in details, 'Android local receipt requires a same-runner package')
+                local_build = details.get('localBuild')
+                require_local_build(registered, output, run_id, source['sha'], local_build, lock_fd,
+                                    expected_identity=expected_identity)
+            jar = stage_local_bundletool(registered, output, record, Path(temp) / 'bundletool.jar', lock_fd,
+                                        local_build=local_build)
+            delivery_input_mode(registered, lock_fd, expected_identity)
+            if private:
+                producer_lease.close()
         # For a new local record, admit the retained tool before starting Java.
-        require(verifier.certificate_sha256(aab) == manifest['details']['certificateSha256'] == certificate,
+        require(verifier.certificate_sha256(aab) == details['certificateSha256'] == certificate,
                 'Downloaded App Bundle certificate differs from the pinned upload key')
         if not replay:
             if isolated:
                 _, jar = signer_assets()
             verify_manifest_with_jar(jar, aab, plan['build'], plan['version'])
-    pending = {'origin': origin, 'profile': manifest['profile'], 'version': manifest['version'], 'build': manifest['build']}
-    return record_package(pending, artifact, job['id'], store, plan=plan, replay_only=replay)
+
+        def validate_producer():
+            # Recheck the live inputs after authorization and before publishing the receipt ref.
+            require(source_identity() == source, 'Android package source changed before recording')
+            delivery_input_mode(registered, lock_fd, expected_identity)
+            require_local_build(registered, output, run_id, source['sha'], local_build, lock_fd,
+                                expected_identity=expected_identity)
+            require(local_bundletool_digest(registered) == local_build['bundletoolSha256'],
+                    'Android local bundletool differs from the compile handoff digest before recording')
+            delivery_input_mode(registered, lock_fd, expected_identity)
+
+        pending = {'origin': origin, 'profile': manifest['profile'], 'version': manifest['version'], 'build': manifest['build']}
+        return record_package(pending, artifact, job['id'], store, plan=plan, replay_only=replay,
+                              validate_producer=validate_producer if local_build is not None else None)
 
 
 def approved_package(plan, store):

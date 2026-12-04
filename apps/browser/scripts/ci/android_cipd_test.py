@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,177 @@ import zipfile
 
 import android_build_snapshot as snapshots
 import android_cipd as cipd
+
+
+@unittest.skipUnless(os.name == 'posix', 'Android transition requires POSIX ownership and flock')
+class LegacyAndroidSiteTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.site = self.checkout('delivery-site')
+        self.source = self.site / 'src'
+        self.output = self.source / 'out/AegisAndroid'
+        self.lock = self.site / '.aegis-cipd.lock'
+
+    def checkout(self, name):
+        site = self.root / name
+        site.mkdir(mode=0o755)
+        (site / 'src').mkdir(mode=0o755)
+        (site / 'src/BUILD.gn').touch()
+        (site / '.gclient').write_text("target_os = ['android']\n")
+        return site
+
+    def other_owner(self, target):
+        original = Path.lstat
+
+        def metadata(path):
+            entry = original(path)
+            if path == target:
+                values = list(entry)
+                values[4] = os.geteuid() + 1
+                return os.stat_result(values)
+            return entry
+
+        return patch.object(Path, 'lstat', autospec=True, side_effect=metadata)
+
+    def test_entry_configurations_admit_their_own_sites(self):
+        candidate = self.checkout('candidate-site')
+        config = self.root / 'candidate.json'
+        config.write_text(json.dumps({'sourceRoot': str(candidate / 'src')}))
+        candidate_identity = cipd.read_android_site_config(config, candidate=True)
+        delivery_identity = cipd.android_site_identity(self.site)
+        marker = self.root / '.chromium-root'
+        marker.write_text(f'{self.site}\n')
+        self.assertEqual(cipd.read_android_site_config(marker), delivery_identity)
+
+        for site, admitted, different in ((self.site, delivery_identity, candidate_identity),
+                                          (candidate, candidate_identity, delivery_identity)):
+            with self.subTest(site=site), cipd.chromium_site_lock(site, exclusive=True, inspect_git=False) as fd:
+                self.assertFalse(cipd.android_build_uses_private_inputs(site, site / 'src', descriptor=fd,
+                                                                       expected_identity=admitted))
+                # Local output selection can use either checkout independently.
+                self.assertFalse(cipd.android_build_uses_private_inputs(site, site / 'src', descriptor=fd))
+                with self.assertRaisesRegex(ValueError, 'differs from the configured site'):
+                    cipd.android_build_uses_private_inputs(site, site / 'src', descriptor=fd,
+                                                          expected_identity=different)
+
+    def test_untrusted_config_cannot_authorize_a_checkout(self):
+        config = self.root / 'candidate.json'
+        config.write_text(json.dumps({'sourceRoot': str(self.source)}))
+        config.chmod(0o664)
+        with self.assertRaisesRegex(ValueError, 'protected root- or builder-owned'):
+            cipd.read_android_site_config(config, candidate=True)
+        config.chmod(0o644)
+        with self.other_owner(config), self.assertRaisesRegex(ValueError, 'protected root- or builder-owned'):
+            cipd.read_android_site_config(config, candidate=True)
+        link = self.root / 'redirect.json'
+        link.symlink_to(config)
+        with self.assertRaisesRegex(ValueError, 'protected root- or builder-owned'):
+            cipd.read_android_site_config(link, candidate=True)
+        self.root.chmod(0o777)
+        with self.assertRaisesRegex(ValueError, 'Untrusted tool snapshot directory'):
+            cipd.read_android_site_config(config, candidate=True)
+
+    def test_first_shared_lock_checks_identity_and_permissions(self):
+        import fcntl
+
+        identity = cipd.android_site_identity(self.site)
+        other = self.checkout('other-site')
+        with self.assertRaisesRegex(ValueError, 'differs from the configured site'):
+            cipd.open_legacy_android_site_lock(other, other / 'src', expected_identity=identity)
+        self.assertFalse((other / self.lock.name).exists())
+        for path in (self.site, self.source):
+            with self.other_owner(path), self.assertRaisesRegex(ValueError, 'ownership|registration'):
+                cipd.open_legacy_android_site_lock(self.site, self.source, expected_identity=identity)
+            self.assertFalse(self.lock.exists())
+        with self.assertRaisesRegex(ValueError, 'independently configured'):
+            cipd.open_legacy_android_site_lock(self.site, self.source, expected_identity=None)
+        self.assertFalse(self.lock.exists())
+
+        # Retain the older same-account producer's coordination directory.
+        (self.site / (cipd.COORDINATION_PREFIX + 'a' * 32)).mkdir(mode=0o700)
+        umask = os.umask(0)
+        try:
+            descriptor = cipd.open_legacy_android_site_lock(self.site, self.source, expected_identity=identity)
+        finally:
+            os.umask(umask)
+        with os.fdopen(descriptor, 'rb') as lock:
+            fd = lock.fileno()
+            self.assertEqual(stat.S_IMODE(os.fstat(fd).st_mode), 0o644)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.assertFalse(cipd.android_build_uses_private_inputs(self.site, self.source, descriptor=fd,
+                                                                   expected_identity=identity))
+            with self.lock.open('rb') as competing, self.assertRaises(BlockingIOError):
+                fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_checkout_replacement_and_damaged_split_state_are_rejected(self):
+        identity = cipd.android_site_identity(self.site)
+        saved = self.source.rename(self.site / 'other-src')
+        self.source.mkdir(mode=0o755)
+        with self.assertRaisesRegex(ValueError, 'differs from the configured site'):
+            cipd.open_legacy_android_site_lock(self.site, self.source, expected_identity=identity)
+        self.source.rmdir()
+        saved.rename(self.source)
+        for marker in (cipd.SITE_REGISTRATION, '.aegis-android-sync-architecture',
+                       '.aegis-private-build-AegisAndroid.json'):
+            metadata = self.site / marker
+            with self.subTest(marker=marker):
+                metadata.symlink_to('missing')
+                with self.assertRaises(ValueError):
+                    cipd.open_legacy_android_site_lock(self.site, self.source, expected_identity=identity)
+                self.assertFalse(self.lock.exists())
+                metadata.unlink()
+
+    def test_reused_output_validates_graph_and_artifacts(self):
+        def verify():
+            cipd.require_legacy_android_output(self.site, self.source, self.output)
+
+        verify()  # Fresh output has no graph to validate.
+        graph = self.output / 'obj/child.ninja'
+        artifact = self.output / 'apks/ChromePublic.apk'
+        for path in (graph, artifact, self.output / 'args.gn', self.output / 'build.ninja', self.output / '.ninja_deps'):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'fixture')
+        alias = graph.with_name('child-alias.ninja')
+        alias.symlink_to(graph.name)
+        (artifact.parent / 'graph.ninja').symlink_to('../obj/child.ninja')
+        verify()
+        for path in (self.output.parent, self.output, graph.parent, graph, artifact):
+            with self.subTest(path=path):
+                with self.other_owner(path), self.assertRaisesRegex(ValueError, 'Untrusted legacy Android output'):
+                    verify()
+                mode = stat.S_IMODE(path.stat().st_mode)
+                path.chmod(mode | 0o020)
+                try:
+                    with self.assertRaisesRegex(ValueError, 'Untrusted legacy Android output'):
+                        verify()
+                finally:
+                    path.chmod(mode)
+        alias.unlink()
+        alias.symlink_to(self.source / 'BUILD.gn')
+        with self.assertRaisesRegex(ValueError, 'link leaves the checked build tree'):
+            verify()
+        alias.unlink()
+        os.link(graph, self.root / 'shared.ninja')
+        with self.assertRaisesRegex(ValueError, 'Untrusted legacy Android output'):
+            verify()
+
+    def test_linux_default_acl_cannot_make_new_output_writable(self):
+        def acl(mask):
+            return struct.pack('<I', 2) + b''.join(struct.pack('<HHI', tag, permissions, 0xffffffff)
+                                                  for tag, permissions in ((1, 7), (2, 6), (4, 5), (16, mask), (32, 5)))
+
+        self.output.parent.mkdir(mode=0o755)
+        with patch.object(cipd.sys, 'platform', 'linux'), patch.object(cipd, 'linux_mounts', return_value=[]):
+            for mask in (4, 6):
+                with self.subTest(mask=mask), patch.object(cipd, 'posix_acl', side_effect=lambda path, _: (
+                        acl(mask) if path == self.output.parent else None)):
+                    if mask == 4:
+                        cipd.require_legacy_android_output(self.site, self.source, self.output)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'Untrusted legacy Android output'):
+                            cipd.require_legacy_android_output(self.site, self.source, self.output)
 
 
 @unittest.skipUnless(os.name == 'posix', 'Coordination requires POSIX UIDs and permission modes')
@@ -86,6 +258,22 @@ class ProtectedCoordinationTests(unittest.TestCase):
                     elif path.exists():
                         path.unlink()
                     saved.rename(path)
+
+    def test_registered_checkout_keeps_registered_builder_and_existing_lock(self):
+        import fcntl
+
+        identity = cipd.android_site_identity(self.site)
+        with self.lock.open('rb') as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            with patch.object(cipd.os, 'geteuid', return_value=24001):
+                with self.assertRaisesRegex(ValueError, 'administrator-registered build UID'):
+                    cipd.android_build_uses_private_inputs(self.site, self.source, descriptor=lock.fileno(),
+                                                          expected_identity=identity)
+            with patch.object(cipd.os, 'geteuid', return_value=24002):
+                self.assertTrue(cipd.android_build_uses_private_inputs(self.site, self.source, descriptor=lock.fileno(),
+                                                                      expected_identity=identity))
+                with self.assertRaisesRegex(ValueError, 'require their existing lock'):
+                    cipd.open_legacy_android_site_lock(self.site, self.source, expected_identity=identity)
 
     def test_sync_owned_or_writable_coordination_is_rejected(self):
         for value in ({'uid': 24001}, {'uid': 24002, 'mode': stat.S_IFDIR | 0o2770}):
@@ -213,9 +401,15 @@ class ProtectedCoordinationTests(unittest.TestCase):
         from android_build_snapshot import private_packaging_required
 
         output = self.site / 'src/out/AegisAndroid'
-        with self.assertRaisesRegex(ValueError, 'Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT'):
-            private_packaging_required(self.site, output, None)
-        self.assertTrue(private_packaging_required(self.site, output, self.site))
+        with patch.object(cipd.os, 'geteuid', return_value=24002):
+            with patch('android_build_snapshot.runpy.run_path', return_value={}):
+                for parent in (None, self.site):
+                    with self.assertRaisesRegex(ValueError, 'versioned recursive dependency verifier'):
+                        private_packaging_required(self.site, output, parent)
+            with patch('android_build_snapshot.require_product_verifier'):
+                with self.assertRaisesRegex(ValueError, 'Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT'):
+                    private_packaging_required(self.site, output, None)
+                self.assertTrue(private_packaging_required(self.site, output, self.site))
 
     def test_verified_sync_accepts_the_registered_sync_uid_and_administrator_sticky_root(self):
         self.overrides[self.site] = {'uid': 0, 'mode': stat.S_IFDIR | 0o1777}
@@ -2331,6 +2525,14 @@ class AndroidCipdTests(unittest.TestCase):
             self.assertEqual(marker.read_text().splitlines(), ['gn', 'autoninja'])
             marker.unlink()
 
+    def symlink_or_skip(self, link, target, *, target_is_directory=False):
+        try:
+            link.symlink_to(target, target_is_directory=target_is_directory)
+        except OSError as error:
+            if os.name == 'nt' and getattr(error, 'winerror', None) == 1314:
+                self.skipTest('Windows symlink creation requires permission (WinError 1314)')
+            raise
+
     def test_rotation_accepts_external_git_cache_and_rejects_moving_alternate(self):
         prepared = self.site / 'src.next'
         subprocess.run(['git', 'clone', '-q', '--shared', str(self.source), str(prepared)], check=True)
@@ -2352,24 +2554,26 @@ class AndroidCipdTests(unittest.TestCase):
             finally:
                 for path, mode in modes.items():
                     path.chmod(mode)
-        alias = prepared / 'cache-link'
-        alias.symlink_to(cache, target_is_directory=True)
-        (prepared / '.git/objects/info/alternates').write_bytes((alias.as_posix() + '/objects\n').encode())
-        with self.assertRaisesRegex(ValueError, 'Git alternate would move'):
-            cipd.require_rotation_registrations(self.site)
+        with self.subTest(alternate='symlink inside the prepared checkout'):
+            alias = prepared / 'cache-link'
+            self.symlink_or_skip(alias, cache, target_is_directory=True)
+            (prepared / '.git/objects/info/alternates').write_bytes((alias.as_posix() + '/objects\n').encode())
+            with self.assertRaisesRegex(ValueError, 'Git alternate would move'):
+                cipd.require_rotation_registrations(self.site)
 
     def test_rotation_checks_the_primary_object_directory_after_exchange(self):
         prepared = shutil.copytree(self.source, self.site / 'src.next', symlinks=True)
+        # The first file and directory links check Windows symlink permission.
         index = prepared / '.git/index'
         index.rename(self.job / 'original-index')
-        index.symlink_to(self.source / '.git/index')
+        self.symlink_or_skip(index, self.source / '.git/index')
         with self.assertRaisesRegex(ValueError, 'Shared Git metadata'):
             cipd.require_rotation_registrations(self.site)
         index.unlink()
         (self.job / 'original-index').rename(index)
         refs = prepared / '.git' / 'refs'
         refs.rename(self.job / 'original-refs')
-        refs.symlink_to(self.source / '.git/refs', target_is_directory=True)
+        self.symlink_or_skip(refs, self.source / '.git/refs', target_is_directory=True)
         with self.assertRaisesRegex(ValueError, 'would move'):
             cipd.require_rotation_registrations(self.site)
         refs.unlink()
@@ -3055,13 +3259,13 @@ class AndroidCipdTests(unittest.TestCase):
         tools.mkdir()
         programs = {
             'uname': 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac',
-            'python3': '''case "$1" in */android_build_snapshot.py)
+            'python3': '''case "$1" in */verify-build-source.py)
 "$REAL_PYTHON" -c 'import os; os.symlink(os.environ["NEXT_SITE"], os.environ["ROOT_ALIAS"]+".next"); os.replace(os.environ["ROOT_ALIAS"]+".next", os.environ["ROOT_ALIAS"])'
-printf '%s/src\\n' "$3" > "$PROBE"
+printf '%s\\n' "$3" > "$PROBE"
 exit 71;; esac
 exec "$REAL_PYTHON" "$@"''',
         }
-        # Swap the alias at the snapshot boundary and inspect its physical input.
+        # Swap the alias after admission and inspect the verifier's physical input.
         for name, body in programs.items():
             path = tools / name
             path.write_text('#!/bin/sh\n' + body + '\n')
@@ -3070,7 +3274,7 @@ exec "$REAL_PYTHON" "$@"''',
         env = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'],
                'CHROMIUM_ROOT': str(alias), 'ROOT_ALIAS': str(alias), 'NEXT_SITE': str(replacement),
                'REAL_PYTHON': sys.executable, 'PROBE': str(probe),
-               'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(self.job)}
+               'AEGIS_ANDROID_MIN_FREE_GB': '0'}
         run = subprocess.run(['bash', str(scripts / 'build-android.sh')], env=env, capture_output=True, timeout=15)
         self.assertEqual(run.returncode, 71, run.stderr)
         self.assertEqual(alias.resolve(), replacement)

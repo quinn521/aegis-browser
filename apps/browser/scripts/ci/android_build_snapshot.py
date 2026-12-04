@@ -18,7 +18,8 @@ import sys
 
 if __package__:
     from .android_cipd import private_job_directory, require_external_snapshot
-    from .android_cipd import check_site_lock, site_lock_mode, trusted_build_directory
+    from .android_cipd import android_build_uses_private_inputs, check_site_lock, site_lock_mode, site_registration
+    from .android_cipd import android_site_identity, trusted_build_directory
     from .android_cipd import read_package_pins, require_free_space, required_packages, verify_installation
     from .android_cipd import private_member, site_coordination, site_coordination_id, staging_space
     from .android_cipd import require_registered_build_uid, require_registered_mount_view, require_sync_solutions
@@ -27,7 +28,8 @@ if __package__:
     from .android_cipd import committed_crlf_bytes
 else:
     from android_cipd import private_job_directory, require_external_snapshot
-    from android_cipd import check_site_lock, site_lock_mode, trusted_build_directory
+    from android_cipd import android_build_uses_private_inputs, check_site_lock, site_lock_mode, site_registration
+    from android_cipd import android_site_identity, trusted_build_directory
     from android_cipd import read_package_pins, require_free_space, required_packages, verify_installation
     from android_cipd import private_member, site_coordination, site_coordination_id, staging_space
     from android_cipd import require_registered_build_uid, require_registered_mount_view, require_sync_solutions
@@ -658,14 +660,34 @@ def private_retirement_preflight(site, output, parent):
     return record
 
 
-def private_packaging_required(site, output, parent):
-    if private_retirement_preflight(site, output, parent) is not None:
+def private_packaging_required(site, output, parent, *, source=None, descriptor=None, expected_identity=None):
+    # An earlier protected build's output key remains bound through retirement
+    # and replay, independent of the active production entrypoint.
+    check_site_lock(site, descriptor)
+    registered = site_registration(site) is not None
+    if (not registered and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]*', Path(output).name)
+            and private_retirement_preflight(site, output, parent) is not None):
+        if expected_identity is not None:
+            if (descriptor is None or source not in (site / 'src', site / 'src.next')
+                    or android_site_identity(site) != expected_identity):
+                raise ValueError('Android checkout differs from the configured site and active source')
+            if sys.platform.startswith('linux'):
+                site_lock_mode(site, descriptor)
+        trusted_build_directory(site_coordination(site))
+        require_registered_mount_view(site, site, subtrees=True)
         return True
-    # Older interrupted writes may have only an inaccessible private registry
-    # entry. A protected producer site must never take the public APK path.
-    if not parent and site_coordination(Path(site)) != Path(site).resolve(strict=True):
+    admission_source = source or site / 'src'
+    if registered and expected_identity is not None and admission_source == site / 'src.next':
+        # The retained private selector may address either checkout after rotation.
+        admission_source = site / 'src'
+    private = android_build_uses_private_inputs(site, admission_source, descriptor=descriptor,
+                                                expected_identity=expected_identity)
+    if private:
+        require_product_verifier()
+        private_retirement_preflight(site, output, parent)
+    if private and not parent:
         raise ValueError('Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT for protected Android packaging')
-    return bool(parent)
+    return private
 
 
 def private_output_selector(site, source, output):

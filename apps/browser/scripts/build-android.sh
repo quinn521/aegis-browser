@@ -55,9 +55,23 @@ OUT="${OUT_DIR:-$SRC/out/AegisAndroid}"
 if [[ "$OUT" == "$requested_root/src/out/"* ]]; then
   OUT="$SRC/out/${OUT#"$requested_root/src/out/"}"
 fi
+if [[ -z "$bundle_profile" ]]; then
+  umask "$(printf '%04o' "$(( $(umask) | 0022 ))")"
+  python3 -ISB - "$SRC" "$OUT" <<'PY'
+from pathlib import Path
+import re
+import sys
+source, output = map(Path, sys.argv[1:])
+if (output.parent != source / 'out' or output.resolve() != output
+        or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', output.name)
+        or '..' in output.name or output.name.startswith('AegisAndroidDelivery-')
+        or output.name.lower() == 'aegisandroidcandidate'):
+    raise SystemExit('APK OUT_DIR must be a safe physical direct child of src/out; choose e.g. AegisAndroid-2')
+PY
+fi
 # Keep the registered src stable through GN, Ninja and output verification.
 check_private_android_inputs() {
-  python3 - "$ROOT_DIR/scripts/ci" "$AEGIS_ANDROID_PRIVATE_JOB" "$SRC" "$private_profile" <<'PY'
+  python3 -ISB - "$ROOT_DIR/scripts/ci" "$AEGIS_ANDROID_PRIVATE_JOB" "$SRC" "$private_profile" <<'PY'
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -65,16 +79,48 @@ from android_build_snapshot import check_snapshot_lease
 check_snapshot_lease(Path(sys.argv[2]), Path(sys.argv[3]), 8, require_inputs=True, profile=sys.argv[4], exclusive=True)
 PY
 }
+source_args=()
 if [[ -n "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
   private_profile=apk
   if [[ -n "$bundle_profile" ]]; then private_profile=aab; fi
   check_private_android_inputs
+  source_args+=(--private-context "$AEGIS_ANDROID_PRIVATE_JOB/origin.json")
 else
-  lock_chromium_cipd_site exclusive false
-  : "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:?Set a build-owned private Android snapshot directory}"
-  exec python3 "$ROOT_DIR/scripts/ci/android_build_snapshot.py" \
-    --site "$CHROMIUM_ROOT" --output "$OUT" --parent "$AEGIS_ANDROID_PRIVATE_BUILD_ROOT" \
-    -- bash "$ROOT_DIR/scripts/build-android.sh" "$@"
+  expected_identity=null
+  if [[ -z "$bundle_profile" ]]; then
+    expected_identity="$(android_apk_receipt site-identity "$SRC")"
+    lock_chromium_cipd_site exclusive false android "$SRC" "$expected_identity"
+  else
+    lock_chromium_cipd_site exclusive false
+  fi
+  input_mode="$(python3 -ISB - "$ROOT_DIR/scripts/ci" "$CHROMIUM_ROOT" "$SRC" "$expected_identity" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from android_cipd import android_build_uses_private_inputs
+from android_build_snapshot import preflight_private_build
+expected_identity = None
+if sys.argv[4] != 'null':
+    from android_apk import decode_site_identity
+    expected_identity = decode_site_identity(sys.argv[4])
+if android_build_uses_private_inputs(Path(sys.argv[2]), Path(sys.argv[3]), descriptor=8,
+                                     expected_identity=expected_identity):
+    preflight_private_build()
+    print('private')
+else:
+    print('local')
+PY
+)"
+  case "$input_mode" in
+    private)
+      : "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:?Set a build-owned private Android snapshot directory}"
+      exec python3 "$ROOT_DIR/scripts/ci/android_build_snapshot.py" \
+        --site "$CHROMIUM_ROOT" --output "$OUT" --parent "$AEGIS_ANDROID_PRIVATE_BUILD_ROOT" \
+        -- bash "$ROOT_DIR/scripts/build-android.sh" "$@"
+      ;;
+    local) ;;
+    *) exit 1 ;;
+  esac
 fi
 # Select the authenticated snapshot tools even when the caller inherited a
 # depot_tools override from another checkout.
@@ -100,8 +146,14 @@ fi
 
 # 旧实现会先覆盖 overlay，再直接复用旧 build.ninja，可能把 151 缓存
 # 和 153 产品输入混在一起。构建只接受已完成迁移且可重放的干净源码。
-python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
-  --private-context "$AEGIS_ANDROID_PRIVATE_JOB/origin.json"
+if [[ -n "$bundle_profile" || -n "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
+  python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
+    ${source_args[@]+"${source_args[@]}"}
+else
+  verified_source="$(PYTHONDONTWRITEBYTECODE=1 GIT_NO_LAZY_FETCH=1 python3 \
+    "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android)"
+  printf '%s\n' "$verified_source"
+fi
 if [[ -n "$bundle_profile" ]]; then
   if [[ ! "${GITHUB_RUN_ID:-}" =~ ^[1-9][0-9]{0,15}$ || "${GITHUB_RUN_ATTEMPT:-}" != 1 ||
         ! "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ||
@@ -139,31 +191,37 @@ if [[ -n "$bundle_profile" ]]; then
   configure_delivery_ccache
   "$GN" gen "$OUT" --args="$args"
   autoninja -C "$OUT" chrome_public_bundle
+  if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
+    python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android
+  fi
   exit 0
-fi
-python3 -ISB - "$SRC" "$OUT" <<'PY'
-from pathlib import Path
-import re
-import sys
-source, output = map(Path, sys.argv[1:])
-if (output.parent != source / 'out' or output.resolve() != output
-        or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', output.name)
-        or '..' in output.name or output.name.startswith('AegisAndroidDelivery-')):
-    raise SystemExit('APK OUT_DIR must be a safe physical direct child of src/out; choose e.g. AegisAndroid-2')
-PY
-if [[ -f "$OUT/build.ninja" ]] && ! gn_args_match "$ARGS_FILE" "$OUT/args.gn"; then
-  echo "已有 Android 构建参数与当前配置不同；请先核对并重新生成，禁止沿用旧构建图。" >&2
-  exit 1
 fi
 ensure_depot_tools_on_path
 
 cd "$SRC"
-if [[ ! -f "$OUT/build.ninja" ]]; then
+if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
+  # Replace any retained candidate graph from the old shared output before Ninja.
+  android_apk_receipt begin "$SRC" "$OUT" --verified-source "$verified_source"
+  echo "Generating $OUT with aegis-android.gn…"
+  "$GN" gen "$OUT" --args="$(cat "$ARGS_FILE")"
+elif [[ -f "$OUT/build.ninja" ]]; then
+  if ! gn_args_match "$ARGS_FILE" "$OUT/args.gn"; then
+    echo "已有 Android 构建参数与当前配置不同；请先核对并重新生成，禁止沿用旧构建图。" >&2
+    exit 1
+  fi
+else
   echo "Generating $OUT with aegis-android.gn…"
   "$GN" gen "$OUT" --args="$(cat "$ARGS_FILE")"
 fi
 
 echo "Building chrome_public_apk at $OUT…"
 autoninja -C "$OUT" chrome_public_apk
+if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
+  gn_args_match "$ARGS_FILE" "$OUT/args.gn" || {
+    echo 'Android APK build args changed or differ from the product template.' >&2
+    exit 1
+  }
+  android_apk_receipt seal "$SRC" "$OUT"
+fi
 echo "APK: $OUT/apks/ChromePublic.apk"
 ls -lh "$OUT/apks/ChromePublic.apk"

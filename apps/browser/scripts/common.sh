@@ -71,10 +71,19 @@ configure_delivery_ccache() {
   fi
 }
 
+android_apk_receipt() {
+  python3 -ISB -c 'from pathlib import Path
+from runpy import run_path
+import sys
+script = Path(sys.argv.pop(1))
+sys.path.insert(0, str(script.parent))
+run_path(str(script), run_name="__main__")' "$ROOT_DIR/scripts/ci/android_apk.py" "$@"
+}
+
 # FD 8 keeps the lease through all child processes using this checkout.
 lock_chromium_cipd_site() {
   local site_lock="$CHROMIUM_ROOT/.aegis-cipd.lock" mode="${1:-exclusive}" inspect_git="${2:-true}"
-  local scope="${3:-android}"
+  local scope="${3:-android}" apk_source="${4:-}" apk_identity="${5:-null}" bootstrapped=""
   if [[ -L "$site_lock" || ( -e "$site_lock" && ! -f "$site_lock" ) ]]; then
     echo "Invalid Chromium site lock: $site_lock" >&2
     exit 1
@@ -90,20 +99,27 @@ lock_chromium_cipd_site() {
     export AEGIS_CHROMIUM_SITE_LOCK_FD=8
   elif [[ "$inherited" != 8 && ! "$site_lock" -ef /dev/fd/8 ]]; then
     if [[ ! -f "$site_lock" ]]; then
-      if [[ "$mode" == shared ]]; then
+      if [[ -n "$apk_source" && "$apk_identity" != null ]]; then
+        local bootstrap_args=()
+        if [[ "$mode" == exclusive ]]; then bootstrap_args+=(--exclusive); fi
+        bootstrapped="$(android_apk_receipt bootstrap-lock "$apk_source" --site-identity "$apk_identity" \
+          ${bootstrap_args[@]+"${bootstrap_args[@]}"})" || return 1
+      elif [[ "$mode" == shared ]]; then
         echo "Have the sync account provision the Chromium site lock before packaging: $site_lock" >&2
         return 1
-      fi
-      python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" "$scope" <<'PYTHON' || return 1
+      else
+        python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" "$scope" "$apk_source" <<'PYTHON' || return 1
 from pathlib import Path
 from runpy import run_path
 import os
 import sys
 checks = run_path(sys.argv[1])
 descriptor = checks['open_site_lock'](Path(sys.argv[2]), exclusive=True, create=True,
-                                      android=sys.argv[3] not in ('generic', 'desktop-output'))
+                                      android=sys.argv[3] not in ('generic', 'desktop-output'),
+                                      creation_mode=0o644 if sys.argv[4] else 0o666)
 os.close(descriptor)
 PYTHON
+      fi
     fi
     exec 8< "$site_lock" || return 1
     if [[ "$mode" == exclusive && -d /proc/self/fd ]]; then
@@ -153,6 +169,10 @@ print(mode)
 PYTHON
 )" || return 1
   export AEGIS_CHROMIUM_SITE_LOCK_MODE="$held_mode"
+  if [[ -n "$bootstrapped" ]]; then
+    android_apk_receipt verify-bootstrap "$apk_source" --site-identity "$apk_identity" \
+      --lock-inode "$bootstrapped" || return 1
+  fi
   if [[ "$(uname -s)" == Linux ]]; then
     local physical_site
     physical_site="$(cd -P -- "$CHROMIUM_ROOT" && pwd -P)" || return 1

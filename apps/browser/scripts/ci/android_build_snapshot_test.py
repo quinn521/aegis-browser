@@ -1681,6 +1681,7 @@ class SnapshotTests(unittest.TestCase):
                 driver = {'git': Mock(return_value=admission['productCommit']),
                           'admit_android_sync': Mock(return_value=rejected)}
                 with (self.subTest(admission=rejected),
+                      patch.object(delivery.site_locks, 'android_build_uses_private_inputs', return_value=True),
                       patch.object(delivery.build_snapshots, 'preflight_private_build', return_value=driver),
                       patch.object(delivery, 'producer_spool') as spool,
                       patch.object(delivery.signer_inputs, 'open_new_spool') as opening,
@@ -1702,6 +1703,7 @@ class SnapshotTests(unittest.TestCase):
             driver = {'git': Mock(return_value=admission['productCommit']),
                       'admit_android_sync': Mock(return_value=admission)}
             with (patch('android_build_snapshot.preflight_private_build', return_value=driver),
+                  patch.object(delivery.site_locks, 'android_build_uses_private_inputs', return_value=True),
                   patch.object(delivery.build_snapshots, 'preflight_private_build', return_value=driver),
                   patch('android_build_snapshot.copy_source') as copying,
                   patch('android_build_snapshot.tempfile.mkdtemp') as allocating,
@@ -1737,6 +1739,7 @@ class SnapshotTests(unittest.TestCase):
             output = site / 'src/out/AegisAndroid'
             for provider in providers:
                 with (self.subTest(provider=provider.get('ANDROID_PRIVATE_INPUTS_API')),
+                      patch.object(delivery.site_locks, 'android_build_uses_private_inputs', return_value=True),
                       patch('android_build_snapshot.trusted_program', side_effect=str),
                       patch('android_build_snapshot.runpy.run_path', return_value=provider),
                       patch('android_build_snapshot.copy_source') as copying,
@@ -1765,6 +1768,7 @@ class SnapshotTests(unittest.TestCase):
             client.write_text('fixture')
             for configured in ('', 'cipd', str(root / 'missing'), str(client), str(root)):
                 with (self.subTest(client=configured),
+                      patch.object(delivery.site_locks, 'android_build_uses_private_inputs', return_value=True),
                       patch('android_build_snapshot.runpy.run_path', return_value=driver),
                       patch('android_build_snapshot.trusted_program', side_effect=str),
                       patch.dict(os.environ, {'CUSTOM_CIPD_CLIENT': configured, 'AEGIS_ANDROID_CIPD_ARCHIVES': '/offline'}),
@@ -2355,7 +2359,7 @@ class SnapshotTests(unittest.TestCase):
                 for name, body in {
                         'uname': 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac',
                         'python3': '''case "$1" in
-  -) echo inputs >> "$FIXTURE_TRACE";;
+  -ISB) if [ "$2" = - ] && [ "$#" = 6 ]; then echo inputs >> "$FIXTURE_TRACE"; fi;;
   */verify-build-source.py) echo source >> "$FIXTURE_TRACE";;
 esac''',
                         'autoninja': 'exit 97',
@@ -2489,6 +2493,10 @@ ensure_depot_tools_on_path() { :; }
                 evidence = root / 'evidence'
                 (evidence / 'upstream').mkdir(parents=True)
                 (evidence / 'upstream/latest.json').write_text('{}')
+                config = root / 'runner.json'
+                config.write_text(json.dumps({'sourceRoot': str(fixture.site / 'src')}))
+                config.chmod(0o644)
+                fixture.site.chmod(0o755)
                 counter = root / 'counter.json'
                 counter.write_text('{"number":0}')
                 guards = {'android_counter_path': Mock(return_value=counter),
@@ -2521,8 +2529,8 @@ ensure_depot_tools_on_path() { :; }
                 with (self.verification_environment(fixture) as stack,
                       (fixture.site / '.aegis-cipd.lock').open('rb') as lease):
                     changes = [patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(root),
-                                                       'CHROMIUM_ROOT': str(fixture.site), 'GITHUB_SHA': fixture.admission['productCommit']}),
-                               patch.object(ci, 'read_build_config', return_value={'sourceRoot': str(fixture.site / 'src')}),
+                                                       'CHROMIUM_ROOT': str(fixture.site), 'AEGIS_CI_CONFIG': str(config),
+                                                       'GITHUB_SHA': fixture.admission['productCommit']}),
                                patch.object(ci, 'product_status', return_value=''),
                                patch.object(ci, 'git', side_effect=git),
                                patch.object(ci.contract, 'load', return_value=({'features': []}, 'b' * 64)),
@@ -2531,6 +2539,7 @@ ensure_depot_tools_on_path() { :; }
                                patch.object(ci.platform, 'machine', return_value='x86_64'),
                                patch.object(ci, 'candidate_pin', return_value=({'commit': fixture.admission['chromiumBase']}, root / 'patches')),
                                patch.object(ci, 'candidate_checkout', return_value=nullcontext(lease.fileno())),
+                               patch('android_cipd.android_build_uses_private_inputs', return_value=True),
                                patch.object(ci, 'verify_repository_indexes'), patch.object(ci, 'apply_if_base'),
                                patch.object(ci, 'verify_tree', side_effect=[fixture.identities['chromiumTree'], fixture.identities['v8Tree']]),
                                patch.object(ci.shutil, 'disk_usage', return_value=SimpleNamespace(free=1024**5)),

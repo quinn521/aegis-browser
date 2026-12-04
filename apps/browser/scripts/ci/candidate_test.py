@@ -5,6 +5,7 @@ import io
 import json
 import re
 import shlex
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 import subprocess
@@ -21,6 +22,138 @@ spec.loader.exec_module(ci)
 
 
 class CandidateTests(unittest.TestCase):
+    def android_config(self, root, source, **options):
+        path = root / 'runner.json'
+        ci.write_json(path, {'sourceRoot': str(source), **options})
+        path.chmod(0o644)
+        return str(path)
+
+    @unittest.skipUnless(ci.os.name == 'posix', 'Android site flock')
+    def test_single_account_candidate_uses_the_existing_counter_and_reaches_acceptance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, evidence = root / 'site', root / 'evidence'
+            src = site / 'src'
+            formal = src / 'out/AegisAndroid'
+            out = src / 'out/AegisAndroidCandidate'
+            coordination = site / ('.aegis-producer-site-' + 'a' * 32)
+            for path in (site, src, out.parent, coordination):
+                path.mkdir(mode=0o755)
+                path.chmod(0o755)
+            lease = site / '.aegis-cipd.lock'
+            (src / 'BUILD.gn').touch()
+            (site / '.gclient').touch()
+            config = self.android_config(root, src, acceptanceCommand=[str(Path(sys.executable).resolve())])
+            wrong_site = root / 'other'
+            (wrong_site / 'src').mkdir(parents=True)
+            (wrong_site / '.gclient').touch()
+            ci.write_json(evidence / 'upstream/latest.json', {})
+            commit, chromium_tree, v8_tree = 'a' * 40, 'b' * 40, 'c' * 40
+
+            def git(repo, *args):
+                if args[0] == 'status':
+                    return ''
+                if args[0] == 'rev-parse' and args[-1] == 'HEAD^{tree}':
+                    return v8_tree if repo.name == 'v8' else chromium_tree
+                return commit
+
+            def run(command, cwd, log, *_args, **_options):
+                self.assertEqual(cwd, src)
+                if log.name in ('gn.log', 'build.log'):
+                    self.assertIn(out, command)
+                if log.name == 'build.log':
+                    self.assertEqual(command[-2:], ['chrome_public_apk', 'aegis_agent_core_unittests'])
+                    (out / 'apks').mkdir()
+                    (out / 'apks/ChromePublic.apk').write_bytes(b'candidate fixture')
+                if log.name == 'acceptance.log':
+                    log.write_text('fixture acceptance')
+                    baseline = json.loads((evidence / 'feature-baseline.json').read_bytes())
+                    ci.write_json(evidence / 'acceptance.json', {
+                        **baseline, 'runId': 'local-1', 'artifactSha256': ci.sha256(evidence / 'candidate.apk'),
+                        'checks': dict.fromkeys(ci.REQUIRED_CHECKS, 'passed'), 'evidenceFiles': [log.name]})
+
+            with (patch.dict(ci.os.environ, {'CHROMIUM_ROOT': str(site),
+                                            'AEGIS_CI_CONFIG': config,
+                                            'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(root / 'unused')}, clear=True),
+                  patch.object(ci, 'product_status', return_value=''),
+                  patch.object(ci, 'git', side_effect=git),
+                  patch.object(ci.contract, 'load', return_value=({'features': []}, 'digest')),
+                  patch.object(ci.contract, 'validate_version', return_value=('1.0.0.8', 8)) as number,
+                  patch.object(ci.contract, 'validate_features'),
+                  patch.object(ci.platform, 'system', return_value='Linux'),
+                  patch.object(ci.platform, 'machine', return_value='x86_64'),
+                  patch.object(ci, 'candidate_pin', return_value=({'commit': commit}, root)),
+                  patch.object(ci, 'verify_repository_indexes'),
+                  patch.object(ci, 'apply_if_base') as apply,
+                  patch.object(ci, 'verify_tree', side_effect=[chromium_tree, v8_tree]),
+                  patch.object(ci, 'run', side_effect=run) as invoke,
+                  patch.object(ci.shutil, 'disk_usage', return_value=SimpleNamespace(free=200 * 1024**3))):
+                with (patch.dict(ci.os.environ, {'CHROMIUM_ROOT': str(wrong_site)}),
+                      self.assertRaisesRegex(ValueError, 'physical Android checkout and its original site')):
+                    ci.build('android', evidence)
+                self.assertFalse((wrong_site / '.aegis-cipd.lock').exists())
+                Path(config).chmod(0o664)
+                with self.assertRaisesRegex(ValueError, 'protected root- or builder-owned file'):
+                    ci.build('android', evidence)
+                Path(config).chmod(0o644)
+                with self.assertRaisesRegex(ValueError, 'original private Android site coordination'):
+                    ci.build('android', evidence)
+                self.assertFalse(lease.exists())
+
+                coordination.chmod(0o700)
+                out.parent.chmod(0o775)
+                with self.assertRaisesRegex(ValueError, f'^Untrusted legacy Android output.*: {re.escape(str(out.parent))}$'):
+                    ci.build('android', evidence)
+                self.assertFalse(out.exists())
+                number.assert_not_called()
+                apply.assert_not_called()
+                invoke.assert_not_called()
+
+                out.parent.chmod(0o755)
+                previous_source = site / 'previous-src'
+
+                def rotate_after_config(*_):
+                    src.rename(previous_source)
+                    src.mkdir(mode=0o755)
+                    return {'commit': commit}, root
+
+                try:
+                    with (patch.object(ci, 'candidate_pin', side_effect=rotate_after_config),
+                          self.assertRaisesRegex(ValueError, 'configured site and active source')):
+                        ci.build('android', evidence)
+                finally:
+                    src.rmdir()
+                    previous_source.rename(src)
+                number.assert_not_called()
+                apply.assert_not_called()
+                invoke.assert_not_called()
+
+                counter = formal / '.aegis-ci/build-number.json'
+                formal.mkdir(mode=0o755)
+                counter.parent.mkdir(mode=0o755)
+                ci.write_json(counter, {'number': 7})
+                counter.chmod(0o644)
+                (formal / 'apks').mkdir()
+                (formal / 'apks/ChromePublic.apk').write_bytes(b'formal fixture')
+                (formal / 'build.ninja').write_text('formal graph')
+                (formal / 'args.gn').write_text('formal args')
+                ci.build('android', evidence)
+                self.assertEqual(number.call_args.args[2], 7)
+                self.assertEqual(json.loads(counter.read_bytes())['number'], 8)
+                self.assertEqual(stat.S_IMODE(lease.stat().st_mode), 0o644)
+                self.assertEqual(stat.S_IMODE((out / 'args.gn').stat().st_mode), 0o644)
+                self.assertFalse((coordination / 'android-build-counter.json').exists())
+                self.assertEqual([row.args[2].name for row in invoke.call_args_list],
+                                 ['gn.log', 'build.log', 'acceptance.log'])
+                result = json.loads((evidence / 'result.json').read_bytes())
+                self.assertEqual(result['status'], 'candidate_validated')
+                self.assertEqual(result['artifactSha256'], ci.sha256(evidence / 'candidate.apk'))
+                self.assertEqual((evidence / 'candidate.apk').read_bytes(), b'candidate fixture')
+                self.assertEqual((formal / 'apks/ChromePublic.apk').read_bytes(), b'formal fixture')
+                self.assertEqual((formal / 'build.ninja').read_text(), 'formal graph')
+                self.assertEqual((formal / 'args.gn').read_text(), 'formal args')
+                self.assertIn('use_siso = false', (out / 'args.gn').read_text())
+
     @unittest.skipUnless(ci.os.name == 'posix', 'Android candidate subprocess environment')
     def test_android_build_tools_preserve_the_private_python_payload(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -206,11 +339,12 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             (alias / 'BUILD.gn').touch()
             lock = site / 'src/out/AegisAndroid/.aegis/build.lock'
             lock.mkdir(parents=True)
+            site.chmod(0o755)
             (site / '.gclient').touch()
             ci.write_json(evidence / 'upstream/latest.json', {})
-            # A bind mount can omit the nested mount containing the registered output.
-            with (patch.dict(ci.os.environ, {'CHROMIUM_ROOT': str(site)}, clear=True),
-                  patch.object(ci, 'read_build_config', return_value={'sourceRoot': str(alias)}),
+            config = self.android_config(root, site / 'src')
+            (site / 'src/BUILD.gn').touch()
+            with (patch.dict(ci.os.environ, {'CHROMIUM_ROOT': str(site), 'AEGIS_CI_CONFIG': config}, clear=True),
                   patch.object(ci, 'product_status', return_value=''), patch.object(ci, 'git', return_value='a' * 40),
                   patch.object(ci.contract, 'load', return_value=({}, 'digest')),
                   patch.object(ci.platform, 'system', return_value='Linux'),
@@ -239,20 +373,22 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     build_out.unlink()
                 self.assertFalse((site / 'src/out/AegisAndroid/.aegis-ci/build-number.json').exists())
 
-    def test_android_checks_evidence_and_private_capacity_before_copying_or_patching(self):
+    @patch('android_cipd.android_build_uses_private_inputs', return_value=True)
+    def test_android_checks_evidence_and_private_capacity_before_copying_or_patching(self, _):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             site, private, evidence = root / 'site', root / 'private', root / 'evidence'
             src, snapshot = site / 'src', private / 'snapshot'
             (src / 'out/AegisAndroid').mkdir(parents=True)
+            site.chmod(0o755)
             private.mkdir(mode=0o700)
             (src / 'BUILD.gn').touch()
             (site / '.gclient').touch()
             ci.write_json(evidence / 'upstream/latest.json', {})
-            env = {'CHROMIUM_ROOT': str(site), 'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(private)}
+            env = {'CHROMIUM_ROOT': str(site), 'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(private),
+                   'AEGIS_CI_CONFIG': self.android_config(root, src, minFreeGiB=60)}
             guards = {'android_counter_path': lambda _: site / 'counter'}
             with (patch.dict(ci.os.environ, env, clear=True),
-                  patch.object(ci, 'read_build_config', return_value={'sourceRoot': str(src), 'minFreeGiB': 60}),
                   patch.object(ci, 'product_status', return_value=''), patch.object(ci, 'git', return_value='a' * 40),
                   patch.object(ci.contract, 'load', return_value=({}, 'digest')),
                   patch.object(ci.platform, 'system', return_value='Linux'),
@@ -299,12 +435,14 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 self.assertEqual(apply.call_args.args[0], snapshot / 'src')
                 self.assertFalse((src / 'out/AegisAndroid/.aegis-ci').exists())
 
-    def test_android_build_keeps_instrumentation_profile_through_verification(self):
+    @patch('android_cipd.android_build_uses_private_inputs', return_value=True)
+    def test_android_build_keeps_instrumentation_profile_through_verification(self, _):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             site, private, evidence = root / 'site', root / 'private', root / 'evidence'
             source, job = site / 'src', private / 'candidate'
             source.mkdir(parents=True)
+            site.chmod(0o755)
             (source / 'BUILD.gn').touch()
             (site / '.gclient').touch()
             counter = root / 'counter.json'
@@ -313,8 +451,9 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             base, head, tree, v8_tree = (letter * 40 for letter in 'abcd')
             identity = {'chromiumBase': base, 'sourceHead': head, 'chromiumTree': tree, 'v8Tree': v8_tree}
             out = job / 'src/out/AegisAndroid'
-            config = {'sourceRoot': str(source), 'acceptanceCommand': [str(Path(sys.executable).resolve())]}
-            env = {'CHROMIUM_ROOT': str(site), 'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(private)}
+            env = {'CHROMIUM_ROOT': str(site), 'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(private),
+                   'AEGIS_CI_CONFIG': self.android_config(root, source,
+                       acceptanceCommand=[str(Path(sys.executable).resolve())])}
             guards = {'android_counter_path': lambda _: counter, 'require_sync_solutions': lambda *a, **kw: None,
                       'consume_android_number': lambda *a: None}
 
@@ -340,7 +479,6 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 return head
 
             with (patch.dict(ci.os.environ, env, clear=True),
-                  patch.object(ci, 'read_build_config', return_value=config),
                   patch.object(ci, 'product_status', return_value=''), patch.object(ci, 'git', side_effect=git),
                   patch.object(ci.contract, 'load', return_value=({'features': []}, 'digest')),
                   patch.object(ci.contract, 'validate_version', return_value=('1.0.0.1', 1)),

@@ -398,6 +398,10 @@ function privateAndroidGnPath(chromiumSrc) {
   return join(chromiumSrc, 'buildtools/linux64/gn');
 }
 
+function localAndroidGnPath(chromiumSrc) {
+  return process.platform === 'linux' ? privateAndroidGnPath(chromiumSrc) : gnToolPath(chromiumSrc);
+}
+
 function normalizedGnArgs(gnPath, value) {
   return runWithInput(gnPath, ['format', '--stdin'], repoRoot, value);
 }
@@ -445,8 +449,7 @@ function collectAndroidSourceSnapshot(chromiumSrc, outDir, selectors, resolveIde
   return {source, build, inputSha256: sha256Buffer(canonical({source, build}))};
 }
 
-function collectAndroidBuildEvidence(chromiumSrc, outDir, argsPath) {
-  const gnPath = privateAndroidGnPath(chromiumSrc);
+function collectAndroidBuildEvidence(chromiumSrc, outDir, argsPath, gnPath = privateAndroidGnPath(chromiumSrc)) {
   return {
     target: 'chrome_public_apk', outDir: relative(chromiumSrc, outDir).split(sep).join('/'),
     expectedGnArgsSha256: sha256Buffer(normalizedGnArgs(gnPath, readFileSync(argsPath, 'utf8'))),
@@ -485,6 +488,44 @@ function projectAndroidSource(evidence, pin, details) {
   };
 }
 
+function collectLocalAndroidSourceSnapshot(chromiumSrc, outDir) {
+  const check = spawnSync('python3', ['-ISB', '-c', `
+import os
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from android_build_snapshot import private_packaging_required
+source, output = map(Path, sys.argv[2:])
+configured = os.environ.get('CHROMIUM_ROOT')
+if configured:
+    root = Path(configured).resolve()
+    checkouts = [path for path in (root / 'src', root / 'src.next') if path.is_dir()]
+    if checkouts and not any(source.samefile(path) for path in checkouts):
+        raise SystemExit('CHROMIUM_SRC must select a checkout at the specified CHROMIUM_ROOT')
+if private_packaging_required(source.parent, output, None, source=source):
+    raise SystemExit('Android build identity requires authenticated private selectors')
+`, join(scriptDir, 'ci'), chromiumSrc, outDir], {encoding: 'utf8'});
+  assert(check.status === 0,
+    `Android identity site admission failed: ${check.stderr?.trim() || check.error?.message || check.status}`);
+  const pin = JSON.parse(readFileSync(join(browserRoot, 'ci-pins/android.json'), 'utf8'));
+  const patchRoot = realpathSync(join(browserRoot, pin.patchDirectory));
+  assert(pathIsInside(browserRoot, patchRoot), 'Android patches escape browser root');
+  const v8 = realpathSync(join(chromiumSrc, 'v8'));
+  const v8Base = run('git', ['rev-parse', `${pin.commit}:v8`], chromiumSrc);
+  const argsPath = join(browserRoot, 'args/aegis-android.gn');
+  const source = {
+    root: gitIdentity(repoRoot),
+    chromium: gitIdentity(chromiumSrc, true, ['v8']),
+    v8: {base: v8Base, checkout: gitIdentity(v8, true),
+      patches: collectPatchEvidence(v8, v8Base, join(patchRoot, 'v8'), 'V8')},
+    chromiumBase: pin.commit, chromiumVersion: pin.version,
+    patches: collectPatchEvidence(chromiumSrc, pin.commit, patchRoot),
+    releaseArgsTemplate: fileEvidence(argsPath), buildDrivers: buildDriverEvidence('android'),
+  };
+  const build = collectAndroidBuildEvidence(chromiumSrc, outDir, argsPath, localAndroidGnPath(chromiumSrc));
+  return {source, build, inputSha256: sha256Buffer(canonical({source, build}))};
+}
+
 function collectSourceSnapshot(outDir, selectors = {}, resolveIdentity = resolveAndroidIdentity) {
   const resolvedOutDir = realpathSync(outDir);
   const chromiumSrc = configuredChromiumSource();
@@ -495,6 +536,9 @@ function collectSourceSnapshot(outDir, selectors = {}, resolveIdentity = resolve
   if (selectors.androidSite) {
     return collectAndroidSourceSnapshot(chromiumSrc, resolvedOutDir, selectors, resolveIdentity);
   }
+  if (process.env.AEGIS_IDENTITY_TARGET === 'android') {
+    return collectLocalAndroidSourceSnapshot(chromiumSrc, resolvedOutDir);
+  }
   const chromiumBase = readFileSync(join(browserRoot, 'CHROMIUM_COMMIT'), 'utf8').trim();
   assert(/^[0-9a-f]{40}$/u.test(chromiumBase), 'CHROMIUM_COMMIT is invalid');
   const v8Source = realpathSync(join(chromiumSrc, 'v8'));
@@ -502,9 +546,8 @@ function collectSourceSnapshot(outDir, selectors = {}, resolveIdentity = resolve
   assert(/^[0-9a-f]{40}$/u.test(v8Base), 'pinned Chromium commit has no V8 gitlink');
   const gnPath = gnToolPath(chromiumSrc);
   const identityTarget = process.env.AEGIS_IDENTITY_TARGET || 'desktop';
-  assert(['desktop', 'android'].includes(identityTarget), 'unsupported identity target');
-  const releaseArgsPath = join(browserRoot, 'args',
-      identityTarget === 'android' ? 'aegis-android.gn' : 'aegis-release.gn');
+  assert(identityTarget === 'desktop', 'unsupported identity target');
+  const releaseArgsPath = join(browserRoot, 'args/aegis-release.gn');
   const releaseArgs = readFileSync(releaseArgsPath, 'utf8');
   const expectedGnArgs = normalizedGnArgs(gnPath, releaseArgs);
   const overlayRepository = treeEvidence(join(browserRoot, 'overlay'));
@@ -540,7 +583,7 @@ function collectSourceSnapshot(outDir, selectors = {}, resolveIdentity = resolve
     buildDrivers: buildDriverEvidence(),
   };
   const build = {
-    target: identityTarget === 'android' ? 'chrome_public_apk' : 'chrome',
+    target: 'chrome',
     outDir: relative(chromiumSrc, resolvedOutDir).split(sep).join('/'),
     expectedGnArgsSha256: sha256Buffer(expectedGnArgs),
     host: {
@@ -587,7 +630,8 @@ function collectBuildGraphSnapshot(outDir, selectors, collectSource = collectSou
   assert(existsSync(gnArgsPath), `missing GN args: ${gnArgsPath}`);
   assert(existsSync(buildNinjaPath), `missing build graph: ${buildNinjaPath}`);
   const gnArgs = readFileSync(gnArgsPath, 'utf8');
-  const gnPath = selectors?.androidSite ? privateAndroidGnPath(chromiumSrc) : gnToolPath(chromiumSrc);
+  const gnPath = selectors?.androidSite ? privateAndroidGnPath(chromiumSrc)
+    : input.build.target === 'chrome_public_apk' ? localAndroidGnPath(chromiumSrc) : gnToolPath(chromiumSrc);
   const normalized = normalizedGnArgs(gnPath, gnArgs);
   const normalizedSha256 = sha256Buffer(normalized);
   assert(

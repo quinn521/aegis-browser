@@ -127,6 +127,8 @@ jobs:
         name: Compile unsigned AAB / 编译未签名 AAB
         env:
           CHROMIUM_ROOT: ${{ vars.AEGIS_CHROMIUM_ROOT }}
+          # The admitted producer uses this repository configuration as its site anchor.
+          AEGIS_ANDROID_DELIVERY_SITE: ${{ vars.AEGIS_CHROMIUM_ROOT }}
           DEPOT_TOOLS_DIR: ${{ vars.AEGIS_DEPOT_TOOLS_DIR }}
           AEGIS_ANDROID_EXPERIMENTAL_ARM64: ${{ vars.AEGIS_ANDROID_EXPERIMENTAL_ARM64 }}
         run: python3 scripts/release/android-delivery.py compile
@@ -205,6 +207,7 @@ jobs:
       - name: Sign admitted AAB and verify upload signature / 签名并验签
         env:
           CHROMIUM_ROOT: ${{ vars.AEGIS_CHROMIUM_ROOT }}
+          AEGIS_ANDROID_DELIVERY_SITE: ${{ vars.AEGIS_CHROMIUM_ROOT }}
           AEGIS_ANDROID_COMPILE_HANDOFF: ${{ needs.compile.outputs.handoff }}
           AEGIS_ANDROID_KEYSTORE: ${{ vars.AEGIS_ANDROID_KEYSTORE }}
           AEGIS_ANDROID_KEY_ALIAS: ${{ vars.AEGIS_ANDROID_KEY_ALIAS }}
@@ -255,6 +258,7 @@ jobs:
           AEGIS_ANDROID_PACKAGE_ARTIFACT_ID: ${{ needs.package.outputs.artifact_id }}
           AEGIS_ANDROID_PACKAGE_ARTIFACT_DIGEST: ${{ needs.package.outputs.artifact_digest }}
           CHROMIUM_ROOT: ${{ vars.AEGIS_CHROMIUM_ROOT }}
+          AEGIS_ANDROID_DELIVERY_SITE: ${{ vars.AEGIS_CHROMIUM_ROOT }}
           AEGIS_ANDROID_CERT_SHA256: ${{ vars.AEGIS_ANDROID_CERT_SHA256 }}
         run: python3 scripts/release/android-delivery.py record-package
   retire:

@@ -11,6 +11,7 @@ import re
 from pathlib import Path, PurePosixPath
 import shutil
 import stat
+import struct
 import sys
 import subprocess  # nosec B404 - literal argument arrays, no shell
 import tempfile
@@ -1051,6 +1052,202 @@ def site_coordination_id(site):
     return site_coordination(site, required=True).name.removeprefix(COORDINATION_PREFIX)
 
 
+def android_site_identity(configured_site):
+    """Capture the site and active checkout from a trusted caller's configuration."""
+    site = Path(configured_site)
+    if site != site.resolve(strict=True):
+        raise ValueError('Configured Android site must be a physical path')
+    trusted_build_directory(site)
+    site_registration(site)
+    source = registered_source_identity(site / 'src', site)
+    return _android_checkout_inodes(site.lstat(), source)
+
+
+def _android_checkout_inodes(site_entry, source_entry):
+    return (site_entry.st_dev, site_entry.st_ino), (source_entry.st_dev, source_entry.st_ino)
+
+
+def read_android_site_config(path, *, candidate=False, include_config=False):
+    """Read a protected runner JSON sourceRoot or a local .chromium-root marker."""
+    path = Path(path).absolute()
+    if trusted_build_directory(path.parent) != path.parent:
+        raise ValueError(f'Android site configuration requires a physical parent: {path}')
+    entry = path.lstat()
+    message = 'Android site configuration must be a protected root- or builder-owned file'
+    if (not stat.S_ISREG(entry.st_mode) or entry.st_uid not in (0, os.geteuid())
+            or entry.st_mode & 0o022 or entry.st_nlink != 1):
+        raise ValueError(f'{message}: {path}')
+    with installed_regular_file(path, entry, message) as stream:
+        contents = stream.read().decode('utf-8')
+    value = json.loads(contents) if candidate else {'sourceRoot': contents.strip()}
+    if not isinstance(value, dict) or not isinstance(value.get('sourceRoot'), str):
+        raise ValueError(f'Android site configuration requires a source path: {path}')
+    configured = Path(value['sourceRoot'])
+    if candidate:
+        if configured.name != 'src':
+            raise ValueError('Android candidate sourceRoot must select the active src checkout')
+        configured = configured.parent
+    identity = android_site_identity(configured)
+    return (value, identity) if include_config else identity
+
+
+def android_build_uses_private_inputs(site, source, *, descriptor=None, expected_identity=None):
+    """Select private inputs, optionally binding a trusted entry's active checkout.
+
+    Formal callers supply expected_identity independently of the selected paths.
+    Local callers may select their own single-account checkout.
+    """
+    return _android_input_mode(site, source, descriptor, expected_identity)
+
+
+def _android_input_mode(site, source, descriptor, expected_identity, *, before_lock=False):
+    site, source = Path(site), Path(source)
+    if site != site.resolve(strict=True) or source.parent != site:
+        raise ValueError('Use the physical Android checkout and its original site')
+    check_site_lock(site, descriptor)
+    if expected_identity is not None:
+        entry = source.lstat()
+        if (source != site / 'src' or not stat.S_ISDIR(entry.st_mode)
+                or _android_checkout_inodes(site.lstat(), entry) != expected_identity):
+            raise ValueError('Android checkout differs from the configured site and active source')
+        if not before_lock:
+            if descriptor is None:
+                raise ValueError('Configured Android checkout verification requires a site lock')
+            if sys.platform.startswith('linux'):
+                site_lock_mode(site, descriptor)
+    registration = site_registration(site)
+    coordination = site_coordination(site)
+    mounts = list(linux_mounts()) if sys.platform.startswith('linux') else []
+    require_unmounted_source(source, mounts=mounts)
+    require_registered_mount_view(site, site, subtrees=True, mounts=mounts)
+    if registration is not None:
+        if source.name not in ('src', 'src.next'):
+            raise ValueError('Use the administrator-registered Android checkout')
+        require_registered_build_uid(site)
+        return True
+
+    # #444 replaces this single-account admission when all production
+    # entrypoints and their API 2 provider are ready to switch together.
+    # The old runner owns both the site and the checkout.
+    uid = os.geteuid()
+    for directory in {site, source, coordination}:
+        entry = directory.lstat()
+        if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != uid or entry.st_mode & 0o022:
+            raise ValueError(f'Android builds require trusted single-account ownership or protected registration: {directory}')
+    trusted_build_directory(site)
+    site_entry = site.stat()
+    views = [site, *(alias for alias in mount_alias_paths(site, site_entry, mounts)
+                     if same_visible_entry(alias, site_entry))]
+    if any(os.path.lexists(parent / SITE_REGISTRATION)
+           for view in views for parent in (view, *view.parents)):
+        raise ValueError('Use the original protected Android site and checkout')
+    if site.name.startswith('android-build-') and os.path.lexists(site / 'origin.json'):
+        raise ValueError('A private Android job requires its authenticated snapshot context')
+    if coordination != site and (coordination.stat().st_mode & 0o077):
+        raise ValueError('Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT or the original private Android site coordination')
+    if (os.path.lexists(site / '.aegis-android-sync-architecture')
+            or any(os.path.lexists(directory / 'android-build-counter.json')
+                   or any(entry.name.startswith('.aegis-private-build-') for entry in directory.iterdir())
+                   for directory in {site, coordination})):
+        raise ValueError('Android private build state requires protected site registration')
+    if os.path.lexists(site / '.aegis-cipd.lock'):
+        entry = (site / '.aegis-cipd.lock').lstat()
+        if not stat.S_ISREG(entry.st_mode) or entry.st_uid != uid or entry.st_mode & 0o022 or entry.st_nlink != 1:
+            raise ValueError('Untrusted single-account Android site lock')
+    require_sync_solutions(site, [source.name], mounts=mounts)
+    return False
+
+
+def open_legacy_android_site_lock(site, source, *, expected_identity, exclusive=False):
+    """Open or initialize an admitted legacy lock; caller flocks and revalidates."""
+    site = Path(site)
+    if expected_identity is None:
+        raise ValueError('An independently configured Android site is required to initialize its lock')
+    if _android_input_mode(site, source, None, expected_identity, before_lock=True):
+        raise ValueError('Registered Android sites require their existing lock')
+    descriptor = open_site_lock(site, exclusive=exclusive, create=True, creation_mode=0o644)
+    try:
+        # A competing creator can win the O_EXCL race. Validate the resulting
+        # inode and its eligibility before handing the descriptor to the caller.
+        if _android_input_mode(site, source, descriptor, expected_identity, before_lock=True):
+            raise ValueError('Registered Android sites require their existing lock')
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def require_legacy_android_output(site, source, output):
+    """Check legacy output directories, Ninja graphs and artifacts under the lease."""
+    site, source, output = map(Path, (site, source, output))
+    parent = source / 'out'
+    if (site != site.resolve(strict=True) or source.parent != site
+            or output == parent or not output.is_relative_to(parent)
+            or '..' in output.parts):
+        raise ValueError('Android output must be a physical child of the checkout out directory')
+    mounts = list(linux_mounts()) if sys.platform.startswith('linux') else []
+    require_sync_solutions(site, [str(output.relative_to(site))], mounts=mounts)
+    require_registered_mount_view(site, output, subtrees=True, mounts=mounts)
+    uid = os.geteuid()
+    error = 'Untrusted legacy Android output ownership, permissions or file type'
+
+    def check_directory(path, entry):
+        if (not stat.S_ISDIR(entry.st_mode) or entry.st_uid != uid or entry.st_mode & 0o022
+                or (sys.platform.startswith('linux') and _android_default_acl_allows_write(path))):
+            raise ValueError(f'{error}: {path}')
+
+    # A missing directory is safe to create only through the already checked ancestors.
+    check_directory(source, source.lstat())
+    path = source
+    for part in output.relative_to(source).parts:
+        path /= part
+        try:
+            entry = path.lstat()
+        except FileNotFoundError:
+            return
+        check_directory(path, entry)
+
+    pending = [output]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                info = path.lstat()
+                if stat.S_ISDIR(info.st_mode):
+                    check_directory(path, info)
+                    pending.append(path)
+                elif stat.S_ISLNK(info.st_mode):
+                    if info.st_uid not in (0, uid) or not _android_output_link_stays_inside(path, output):
+                        raise ValueError(f'Android output link leaves the checked build tree: {path}')
+                elif (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, uid)
+                        or info.st_mode & 0o022 or info.st_nlink != 1):
+                    raise ValueError(f'{error}: {path}')
+
+
+def _android_output_link_stays_inside(path, output):
+    target = Path(os.readlink(path))
+    parts = target.parts
+    if target.is_absolute():
+        return target.is_relative_to(output) and '..' not in parts
+    # Apply any leading '..' from the link's physical parent. An upward step
+    # after a named component could instead follow that component's symlink.
+    up = next((index for index, part in enumerate(parts) if part != '..'), len(parts))
+    return up <= len(path.parent.relative_to(output).parts) and '..' not in parts[up:]
+
+
+def _android_default_acl_allows_write(path):
+    acl = posix_acl(path, 'system.posix_acl_default')
+    if acl is None:
+        return False
+    # Linux stores a version word followed by eight-byte (tag, permissions, id)
+    # entries. The mask bounds named user/group and owning-group permissions.
+    group_class = {2, 4, 8}  # Named user, owning group, named group
+    entries = list(struct.iter_unpack('<HHI', acl[4:]))
+    writable = {tag for tag, permissions, _ in entries if permissions & 2}
+    mask = next((permissions for tag, permissions, _ in entries if tag == 16), 7)
+    return 32 in writable or bool(mask & 2 and writable & group_class)
+
+
 def android_counter_path(site):
     path = site_coordination(site, required=True) / 'android-build-counter.json'
     if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
@@ -1144,7 +1341,7 @@ def read_site(site):
     return chromium_site_lock(site, exclusive=False)
 
 
-def open_site_lock(site, *, exclusive=False, create=False, android=True):
+def open_site_lock(site, *, exclusive=False, create=False, android=True, creation_mode=0o666):
     """Open existing locks without O_CREAT (including protected sticky roots)."""
     registration = site_registration(site, android=android)
     lock = site / '.aegis-cipd.lock'
@@ -1168,7 +1365,7 @@ def open_site_lock(site, *, exclusive=False, create=False, android=True):
             if site_registration(site, android=android) is not None:
                 raise ValueError('Registered Chromium site requires its existing lock')
             try:
-                descriptor = os.open(lock, flags | access | os.O_CREAT | os.O_EXCL, 0o666)
+                descriptor = os.open(lock, flags | access | os.O_CREAT | os.O_EXCL, creation_mode)
                 break
             except FileExistsError:
                 continue

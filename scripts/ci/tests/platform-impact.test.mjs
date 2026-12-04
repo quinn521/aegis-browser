@@ -8,6 +8,7 @@ import YAML from 'yaml';
 import {selectPlatformChecks} from '../check-platform-gate.mjs';
 
 const script = resolve('scripts/ci/platform-impact.mjs');
+const androidApk = 'apps/browser/scripts/ci/android_apk.py';
 
 test('Android coverage uses the complete tested diff and the actual PR parents', () => {
   const root = mkdtempSync(join(tmpdir(), 'coverage-impact-'));
@@ -83,6 +84,7 @@ test('Android coverage uses the complete tested diff and the actual PR parents',
       return {changedHead, changedTested};
     };
     exerciseSingleInput('apps/ios/Later.swift', false);
+    exerciseSingleInput(androidApk, true);
     exerciseSingleInput('apps/browser/CHROMIUM_VERSION', true);
     exerciseSingleInput(fdReader, true);
     const {changedHead, changedTested} = exerciseSingleInput(
@@ -371,6 +373,16 @@ test('paths select platforms and commit types select stage depth', () => {
     const route = ({ios, android, macos, windows, linux, integrate, deep}) => ({ios, android, macos, windows, linux, integrate, deep});
     const iosRoute = {ios: true, android: false, macos: false, windows: false, linux: false, integrate: true, deep: true};
     const androidRoute = {...iosRoute, ios: false, android: true};
+    const apk = pr(() => save(androidApk, 'receipt helper'), 'fix: verify APK receipts');
+    assert.deepEqual(route(apk), androidRoute);
+    assert.deepEqual(selectPlatformChecks(apk, apk.tested, apk.rulesSha), ['android']);
+    const mixedApk = pr(() => {
+      save(androidApk, 'receipt helper');
+      save(iosPrepareWorker, 'iOS worker');
+      save('scripts/ci/platform-tests/windows-acceptance.ps1', 'Windows tests');
+    }, 'fix: verify platform inputs');
+    assert.deepEqual(route(mixedApk), {...iosRoute, android: true, windows: true});
+    assert.deepEqual(selectPlatformChecks(mixedApk, mixedApk.tested, mixedApk.rulesSha), ['android', 'ios', 'windows']);
     for (const guide of androidGuides) {
       const plan = pr(() => save(guide, 'updated guide'), 'docs: explain Android releases');
       assert.equal(plan.changes[0].status, 'M', guide);

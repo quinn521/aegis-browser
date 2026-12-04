@@ -364,16 +364,419 @@ def sealed_package(root):
 
 
 class PrivateSnapshotDelivery(unittest.TestCase):
+    def prepare_apk_product(self, product, source, git_env):
+        # Match package-android-guards_test.sh: replay both patch series from
+        # independent Git repositories and bind the APK to a clean product tree.
+        def git(repository, *args):
+            return subprocess.check_output(
+                ['git', '-C', str(repository), '-c', 'user.name=Fixture',
+                 '-c', 'user.email=fixture@example.invalid', *args], env=git_env, text=True)
+
+        def patch_repository(repository, patches, *, v8_base=None):
+            git(repository, 'init', '-q', '--template=', '--object-format=sha1')
+            if v8_base is not None:
+                (repository / '.gitignore').write_text('/out/\n/buildtools/\n/third_party/\n')
+                git(repository, 'add', '.gitignore')
+                git(repository, 'update-index', '--add', '--cacheinfo', f'160000,{v8_base},v8')
+            (repository / 'input').write_text('base\n')
+            git(repository, 'add', 'input')
+            git(repository, 'commit', '-qm', 'Fixture pin')
+            base = git(repository, 'rev-parse', 'HEAD').strip()
+            (repository / 'input').write_text('patched\n')
+            git(repository, 'commit', '-qam', 'Fixture patch')
+            patches.mkdir(parents=True, exist_ok=True)
+            (patches / '0001.patch').write_text(git(repository, 'format-patch', '-1', '--stdout'))
+            (patches / 'series').write_text('0001.patch\n')
+            return base
+
+        browser = product / 'apps/browser'
+        for directory in (product, browser.parent, browser):
+            directory.mkdir(mode=0o755)
+        inputs = ('CHROMIUM_VERSION', 'args/aegis-android.gn', 'scripts/build-android.sh',
+                  'scripts/common.sh', 'scripts/release-contract.py', 'scripts/verify-build-source.py',
+                  'scripts/ci/android_apk.py', 'scripts/ci/android_build_snapshot.py',
+                  'scripts/ci/android_cipd.py', 'scripts/ci/candidate.py')
+        for name in inputs:
+            target = browser / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(delivery.ROOT / 'apps/browser' / name, target)
+        v8 = source / 'v8'
+        v8.mkdir(mode=0o755)
+        patches = browser / 'patches-android'
+        v8_base = patch_repository(v8, patches / 'v8')
+        chromium_base = patch_repository(source, patches, v8_base=v8_base)
+        (browser / 'ci-pins').mkdir()
+        (browser / 'ci-pins/android.json').write_text(json.dumps({
+            'version': (browser / 'CHROMIUM_VERSION').read_text().strip(),
+            'commit': chromium_base, 'patchDirectory': patches.name}))
+        marker = browser / '.chromium-root'
+        marker.write_text(f'{source.parent}\n')
+        marker.chmod(0o644)
+        git(product, 'init', '-q', '--template=', '--object-format=sha1')
+        git(product, 'add', 'apps')
+        git(product, 'commit', '-qm', 'Fixture product inputs')
+
+    def test_single_account_compile_and_consumers_use_the_existing_checkout(self):
+        for route in ('actions', 'operator-vm'):
+            with self.subTest(route=route), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                site, depot, shared = root / 'site', root / 'depot', root / 'shared'
+                product = root / 'product'
+                source = site / 'src'
+                out = source / 'out/AegisAndroidDelivery-41-1'
+                git_env = {'HOME': str(root), 'TMPDIR': str(root), 'PATH': os.environ['PATH'],
+                           'GIT_CONFIG_GLOBAL': os.devnull,
+                           'GIT_CONFIG_NOSYSTEM': '1', 'GIT_ATTR_NOSYSTEM': '1'}
+                for path in (site, source, out.parent):
+                    path.mkdir(mode=0o755)
+                self.prepare_apk_product(product, source, git_env)
+                (site / '.aegis-cipd.lock').touch(mode=0o644)
+                depot.mkdir()
+                shared.mkdir()
+                (site / '.gclient').write_text("target_os = ['android']\n")
+                tool = site / delivery.build_snapshots.BUNDLETOOL_JAR
+                tool.parent.mkdir(parents=True)
+                for parent in tool.parents:
+                    if not parent.is_relative_to(source):
+                        break
+                    parent.chmod(0o755)
+                tool.write_bytes(b'fixture bundletool')
+                tool.chmod(0o644)
+                distribution = root / 'synthetic.aab'
+                with zipfile.ZipFile(distribution, 'x') as bundle:
+                    bundle.writestr('BundleConfig.pb', b'legacy producer')
+                tools = {
+                    depot / 'uname': 'if [[ "$1" == "-s" ]]; then echo Linux; else echo x86_64; fi',
+                    depot / 'python3': (
+                        'if [[ "$1" == */verify-build-source.py ]]; then '
+                        'printf "source\n" >> "$TEST_EVENTS"; fi\n'
+                        'exec "$TEST_PYTHON" -B "$@"'),
+                    source / 'buildtools/linux64/gn': (
+                        'test "$1" = gen\n'
+                        'printf "%s\n" "${3#--args=}" > "$2/args.gn"\n'
+                        'printf "# fixture graph\n" > "$2/build.ninja"\n'
+                        'printf "gn\n" >> "$TEST_EVENTS"'),
+                    depot / 'autoninja': (
+                        'grep -qx "# fixture graph" "$2/build.ninja"\n'
+                        'printf "%s\n" "$3" >> "$TEST_EVENTS"\nmkdir -p "$2/apks"\n'
+                        'chmod 0755 "$2" "$2/apks"\n'
+                        'if [[ "$3" == chrome_public_apk ]]; then '
+                        'printf "apk fixture\n" > "$2/apks/ChromePublic.apk"; '
+                        'else cp "$TEST_BUNDLE" "$2/apks/ChromePublic.aab"; fi'),
+                }
+                for path, command in tools.items():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text('#!/bin/bash\nset -eu\n' + command + '\n')
+                    path.chmod(0o700)
+                workflow_output = root / 'job-output'
+                events = root / 'events'
+                identity = {'sha': SHA, 'tree': TREE, 'version': '0.8.0', 'build': '1'}
+                package = simple('Package', 'Alpha', '0.8.0', '1', signing_route=route,
+                                 **({'expected_source_sha': SHA} if route == 'operator-vm' else {}))
+                env = {**git_env, 'CHROMIUM_ROOT': str(site), 'AEGIS_ANDROID_DELIVERY_SITE': str(site),
+                       'DEPOT_TOOLS_DIR': str(depot),
+                       'PATH': str(depot) + os.pathsep + git_env['PATH'], 'TEST_EVENTS': str(events),
+                       'TEST_PYTHON': sys.executable, 'TEST_BUNDLE': str(distribution),
+                       'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(root / 'unused'),
+                       'AEGIS_ANDROID_MIN_FREE_GB': '0', 'GITHUB_RUN_ID': '41', 'GITHUB_RUN_ATTEMPT': '1',
+                       'GITHUB_SHA': SHA, 'RUNNER_NAME': 'fixture', 'AEGIS_ANDROID_RELEASE_RUNNER_NAME': 'fixture',
+                       'AEGIS_ANDROID_CERT_SHA256': 'cd' * 32, 'AEGIS_ANDROID_KEYSTORE': str(root / 'fixture-key')}
+                if route == 'operator-vm':
+                    env['AEGIS_ANDROID_HANDOFF_ROOT'] = str(shared)
+                    env['AEGIS_ANDROID_PACKAGE_ADMISSION'] = json.dumps({
+                        'source': {'sha': SHA, 'tree': TREE}, 'runId': 41, 'attempt': 1,
+                        'profile': 'alpha', 'version': '0.8.0', 'build': '1'})
+                compiler = product / 'apps/browser/scripts/build-android.sh'
+                site_lock = delivery.site_locks.chromium_site_lock
+
+                @contextmanager
+                def rotate_before_admission(path, **kwargs):
+                    with site_lock(path, **kwargs) as fd:
+                        previous = source.rename(site / 'previous-src')
+                        source.mkdir(mode=0o755)
+                        try:
+                            yield fd
+                        finally:
+                            source.rmdir()
+                            previous.rename(source)
+
+                with (mock.patch.dict(os.environ, env, clear=True),
+                      mock.patch.object(delivery, 'ROOT', product),
+                      mock.patch.object(delivery, 'source_identity', return_value=identity),
+                      mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/'])):
+                    tree = delivery.chromium_trees(site)
+                    other = root / 'other-checkout'
+                    other.mkdir(mode=0o755)
+                    (other / 'src').mkdir(mode=0o755)
+                    for settings, error in (
+                            ({'AEGIS_ANDROID_DELIVERY_SITE': ''}, 'requires AEGIS_ANDROID_DELIVERY_SITE'),
+                            ({'CHROMIUM_ROOT': str(other)}, 'differs from the configured site and active source')):
+                        with mock.patch.dict(os.environ, settings), self.assertRaisesRegex(ValueError, error):
+                            delivery.compile_bundle(package, outputs=workflow_output)
+                        self.assertFalse((other / '.aegis-cipd.lock').exists())
+                        self.assertFalse((other / 'src/out').exists())
+                        self.assertFalse(workflow_output.exists() or events.exists())
+                        self.assertEqual(list(out.parent.iterdir()), [])
+                        self.assertEqual(list(shared.iterdir()), [])
+                    other_lock = other / '.aegis-cipd.lock'
+                    other_lock.touch(mode=0o644)
+                    with (mock.patch.dict(os.environ, {'CHROMIUM_ROOT': str(other)}),
+                          self.assertRaisesRegex(ValueError, 'differs from the configured site and active source')):
+                        delivery.compile_bundle(package, outputs=workflow_output)
+                    self.assertEqual(list((other / 'src').iterdir()), [])
+                    self.assertFalse(workflow_output.exists() or events.exists())
+                    self.assertEqual(list(shared.iterdir()), [])
+                    with (mock.patch.object(delivery.site_locks, 'chromium_site_lock', side_effect=rotate_before_admission),
+                          self.assertRaisesRegex(ValueError, 'differs from the configured site and active source')):
+                        delivery.compile_bundle(package, outputs=workflow_output)
+                    self.assertFalse(workflow_output.exists() or events.exists())
+                    self.assertEqual(list(out.parent.iterdir()), [])
+                    self.assertEqual(list(shared.iterdir()), [])
+                    coordination = site / (delivery.site_locks.COORDINATION_PREFIX + 'a' * 32)
+                    coordination.mkdir(mode=0o755)
+                    with self.assertRaisesRegex(ValueError, 'original private Android site coordination'):
+                        delivery.compile_bundle(package, outputs=workflow_output)
+                    self.assertEqual(list(out.parent.iterdir()), [])
+                    self.assertFalse(workflow_output.exists() or events.exists())
+                    self.assertEqual(list(shared.iterdir()), [])
+                    failed = subprocess.run(['bash', str(compiler)], capture_output=True, text=True)
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertIn('original private Android site coordination', failed.stderr)
+                    self.assertEqual(list(out.parent.iterdir()), [])
+                    self.assertFalse(events.exists())
+
+                    coordination.rmdir()
+                    compiled = subprocess.run(['bash', str(compiler)], capture_output=True, text=True)
+                    self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+                    apk_out = source / 'out/AegisAndroid'
+                    apk_receipt = json.loads((apk_out / '.aegis-apk-build.json').read_text())
+                    self.assertEqual(apk_receipt['state'], 'built')
+                    self.assertEqual(apk_receipt['source']['chromiumTree'], tree['chromium'])
+                    self.assertEqual(apk_receipt['source']['v8Tree'], tree['v8'])
+                    apk_files = ('args.gn', 'build.ninja', 'apks/ChromePublic.apk')
+                    self.assertEqual(apk_receipt['sha256'], {name: archive.sha256(apk_out / name) for name in apk_files})
+                    for name in apk_files:
+                        self.assertEqual(stat.S_IMODE((apk_out / name).stat().st_mode), 0o644, name)
+                    handoff = delivery.compile_bundle(package, outputs=workflow_output)
+                    self.assertEqual(events.read_text().splitlines(),
+                                     ['source', 'gn', 'chrome_public_apk', 'source', 'gn', 'chrome_public_bundle', 'source'])
+                    self.assertEqual(handoff['sha256']['unsigned.aab'], archive.sha256(distribution))
+                    outputs = dict(line.split('=', 1) for line in workflow_output.read_text().splitlines())
+                    self.assertEqual(json.loads(outputs['handoff']), handoff)
+                    self.assertFalse((root / 'unused').exists())
+                    if route == 'operator-vm':
+                        self.assertEqual(handoff['trees'], tree)
+                        self.assertNotIn('localBuild', handoff)
+                        self.assertEqual((shared / '41-1/unsigned.aab').read_bytes(), distribution.read_bytes())
+                        self.assertIsNone(delivery.published_reservation(site, 41))
+                    else:
+                        proof = handoff['localBuild']
+                        reservation = delivery.published_reservation(site, 41)
+                        self.assertEqual(proof, {'siteId': outputs['producer_site'], 'trees': tree,
+                                                 'siteIdentity': [[path.stat().st_dev, path.stat().st_ino]
+                                                                  for path in (site, source)],
+                                                 'reservationNonce': reservation.name.rsplit('-', 1)[1],
+                                                 'bundletoolSha256': archive.sha256(tool)})
+                        self.check_single_account_package(root, site, out, package, handoff, reservation)
+
+    def check_single_account_package(self, root, site, out, package, handoff, reservation):
+        store = DeliveryCommandMatrix()._store()
+        run = evidence()['package_run']
+        job = run['jobs'][0]
+        job.update(runner_id=1, runner_name='fixture')
+        run['jobs'].append({**job, 'id': 12, 'name': 'delivery / compile'})
+        sealed_file = root / 'historical/package.zip'
+        proof = handoff['localBuild']
+        tool = site / delivery.build_snapshots.BUNDLETOOL_JAR
+        other = root / 'other-site'
+        shutil.copytree(site, other)
+        marker = site / ('.aegis-producer-site-' + proof['siteId'])
+        original_source = site / 'src'
+
+        @contextmanager
+        def replace_source():
+            displaced = original_source.rename(site / 'previous-src')
+            try:
+                shutil.copytree(displaced, original_source)
+                yield
+            finally:
+                shutil.rmtree(original_source)
+                displaced.rename(original_source)
+
+        def verify_manifest(jar, aab, build, version):
+            self.assertEqual((build, version), ('1', '0.8.0'))
+            self.assertEqual(jar.read_bytes(), b'fixture bundletool')
+            self.assertFalse(jar.is_relative_to(site))
+            self.assertEqual(stat.S_IMODE(jar.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(jar.parent.stat().st_mode), 0o700)
+            self.assertTrue(aab.is_file())
+
+        def download(run_id, artifact_id, target, *, expected_digest):
+            self.assertEqual((run_id, artifact_id, expected_digest), (41, 70, 'sha256:' + archive.sha256(sealed_file)))
+            shutil.copyfile(sealed_file, target)
+
+        def reject_drift(consume):
+            with (mock.patch.dict(os.environ, {'CHROMIUM_ROOT': str(other)}),
+                  self.assertRaisesRegex(ValueError, 'differs from the configured site and active source')):
+                consume()
+            with (mock.patch.dict(os.environ, {'CHROMIUM_ROOT': str(other), 'AEGIS_ANDROID_DELIVERY_SITE': str(other)}),
+                  self.assertRaisesRegex(ValueError, 'differs from the original site and active source')):
+                consume()
+            with replace_source(), self.assertRaisesRegex(ValueError, 'differs from the original site and active source'):
+                consume()
+            changed = marker.rename(marker.with_name('.aegis-producer-site-' + 'f' * 32))
+            with (ExitStack() as restore,
+                  self.assertRaisesRegex(ValueError, 'original Android producer site')):
+                restore.callback(changed.rename, marker)
+                consume()
+            with (mock.patch.object(delivery, 'chromium_trees', return_value={**proof['trees'], 'v8': 'e' * 40}),
+                  self.assertRaisesRegex(ValueError, 'compile handoff source trees differ')):
+                consume()
+            replacement = reservation.with_name(reservation.name[:-32] + 'e' * 32)
+            volume, = delivery.volume_bindings(reservation, out, None)
+            replacement_volume, = delivery.volume_bindings(replacement, out, None)
+            with ExitStack() as restore:
+                reservation.rename(replacement)
+                restore.callback(replacement.rename, reservation)
+                volume.rename(replacement_volume)
+                restore.callback(replacement_volume.rename, volume)
+                with self.assertRaisesRegex(ValueError, 'original Android producer reservation'):
+                    consume()
+            with ExitStack() as restore:
+                restore.callback(tool.write_bytes, tool.read_bytes())
+                tool.write_bytes(b'different bundletool bytes')
+                with self.assertRaisesRegex(ValueError, 'bundletool differs from the compile handoff digest'):
+                    consume()
+
+        with (mock.patch.object(delivery, 'ROOT', root),
+              mock.patch.object(delivery, 'require_package_runner', return_value=(1, 1)),
+              mock.patch.object(delivery, 'sign_bundle',
+                                side_effect=lambda _key, src, dst, *_: shutil.copyfile(src, dst)) as sign,
+              mock.patch.object(delivery, 'verify_manifest_with_jar', side_effect=verify_manifest) as manifest,
+              mock.patch.object(delivery.verifier, 'certificate_sha256', return_value='cd' * 32),
+              mock.patch.object(delivery.release, '_assert_current_release_source'),
+              mock.patch.object(delivery.release, '_store', return_value=store),
+              mock.patch.object(delivery.release, '_get_run', return_value=run),
+              mock.patch.object(delivery.release, '_get_jobs', return_value=run['jobs']),
+              mock.patch.object(delivery.release, 'download_package_artifact', side_effect=download)):
+            historical = {key: value for key, value in handoff.items() if key != 'localBuild'}
+            with self.assertRaisesRegex(ValueError, 'Missing or invalid Android local compile handoff evidence'):
+                delivery.sign_and_seal(package, {**historical, 'trees': proof['trees']})
+            old_proof = {key: value for key, value in proof.items() if key != 'siteIdentity'}
+            with self.assertRaisesRegex(ValueError, 'Missing or invalid Android local compile handoff evidence'):
+                delivery.sign_and_seal(package, {**handoff, 'localBuild': old_proof})
+            reject_drift(lambda: delivery.sign_and_seal(package, handoff))
+            sign.assert_not_called()
+            manifest.assert_not_called()
+
+            sealed_file.parent.mkdir()
+            old_pending = delivery.seal_package(package, handoff['source'],
+                                                delivery.producer_files(out, 'alpha')['unsigned.aab'],
+                                                None, 'cd' * 32, 41, local_build=old_proof, output=sealed_file.parent)
+            old_digest = archive.sha256(sealed_file)
+            with mock.patch.dict(os.environ, {'AEGIS_ANDROID_PACKAGE_ARTIFACT_ID': '70',
+                                              'AEGIS_ANDROID_PACKAGE_ARTIFACT_DIGEST': old_digest}):
+                with self.assertRaisesRegex(ValueError, 'Missing or invalid Android local compile handoff evidence'):
+                    delivery.register_uploaded_package(package, store)
+                historical_store = DeliveryCommandMatrix()._store()
+                old_record = delivery.record_package(
+                    old_pending, {'id': 70, 'name': 'android-package-41-1', 'digest': 'sha256:' + old_digest},
+                    job['id'], historical_store, plan=package)
+                self.assertEqual(delivery.register_uploaded_package(package, historical_store), old_record)
+            manifest.assert_not_called()
+
+            pending = delivery.sign_and_seal(package, handoff)
+            sealed_file = root / '.artifacts/android-delivery/package.zip'
+            package_dir = sealed_file.parent / 'unpacked'
+            sealed_manifest = json.loads((package_dir / 'android-manifest.json').read_text())
+            self.assertEqual(sealed_manifest['details']['localBuild'], proof)
+            with mock.patch.dict(os.environ, {'AEGIS_ANDROID_PACKAGE_ARTIFACT_ID': '70',
+                                              'AEGIS_ANDROID_PACKAGE_ARTIFACT_DIGEST': archive.sha256(sealed_file)}):
+                reject_drift(lambda: delivery.register_uploaded_package(package, store))
+                key = records.allocation(archive.APPLICATION_ID, package['version'], package['build'])
+                self.assertIsNone(store.read('package', key))
+                self.assertEqual(manifest.call_count, 1)
+                with (mock.patch.object(delivery.release, '_assert_current_release_source',
+                                        side_effect=lambda _: tool.write_bytes(b'changed during authorization')),
+                      self.assertRaisesRegex(ValueError, 'bundletool differs from the compile handoff digest')):
+                    delivery.register_uploaded_package(package, store)
+                self.assertIsNone(store.read('package', key))
+                tool.write_bytes(b'fixture bundletool')
+                with (ExitStack() as restore,
+                      mock.patch.object(delivery.release, '_assert_current_release_source',
+                                        side_effect=lambda _: restore.enter_context(replace_source())),
+                      self.assertRaisesRegex(ValueError, 'differs from the configured site and active source')):
+                    delivery.register_uploaded_package(package, store)
+                self.assertIsNone(store.read('package', key))
+                record = delivery.register_uploaded_package(package, store)
+                self.assertEqual(record['origin'], pending['origin'])
+                self.assertEqual(manifest.call_count, 4)
+                with mock.patch.dict(os.environ, {'AEGIS_ANDROID_COMPILED_SITE': proof['siteId'],
+                                                  'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': ''}):
+                    delivery.retire_producer_output(package)
+                    delivery.retire_producer_output(package)
+                self.assertFalse(out.exists() or reservation.exists())
+                tool.unlink()
+                site.rename(root / 'offline-site')
+                with mock.patch.dict(os.environ, {'GITHUB_RUN_ATTEMPT': '2'}):
+                    self.assertEqual(delivery.register_uploaded_package(package, store), record)
+                self.assertEqual(manifest.call_count, 4)
+
+    def test_local_compile_rejects_bundletool_drift_before_publication(self):
+        with tempfile.TemporaryDirectory() as temp:
+            site = Path(temp).resolve()
+            out = site / 'src/out/AegisAndroidDelivery-41-1'
+            tool = site / delivery.build_snapshots.BUNDLETOOL_JAR
+            tool.parent.mkdir(parents=True)
+            for parent in tool.parents:
+                if parent == site:
+                    break
+                parent.chmod(0o755)
+            tool.write_bytes(b'original bundletool')
+            tool.chmod(0o644)
+            outputs = site / 'job-output'
+            identity = {'sha': SHA, 'tree': TREE, 'version': VERSION, 'build': BUILD}
+            env = {'CHROMIUM_ROOT': str(site), 'AEGIS_ANDROID_DELIVERY_SITE': str(site),
+                   'GITHUB_RUN_ID': '41', 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': SHA,
+                   'RUNNER_NAME': 'fixture', 'AEGIS_ANDROID_RELEASE_RUNNER_NAME': 'fixture'}
+
+            def compile_fixture(*args, **kwargs):
+                out.mkdir(mode=0o755)
+                (out / 'apks').mkdir(mode=0o755)
+                (out / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
+                with zipfile.ZipFile(out / 'apks/ChromePublic.aab', 'x') as bundled:
+                    bundled.writestr('BundleConfig.pb', b'fixture')
+                tool.write_bytes(b'changed during compilation')
+
+            with (mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.object(delivery, 'source_identity', return_value=identity),
+                  mock.patch.object(delivery, 'chromium_trees', return_value={'chromium': SHA, 'v8': TREE}),
+                  mock.patch.object(delivery.subprocess, 'run', side_effect=compile_fixture),
+                  self.assertRaisesRegex(ValueError, 'bundletool changed during compilation')):
+                delivery.compile_bundle(simple('Package', 'Alpha'), outputs=outputs)
+            self.assertEqual(stat.S_IMODE((site / '.aegis-cipd.lock').stat().st_mode), 0o644)
+            self.assertFalse(outputs.exists())
+            self.assertIsNone(delivery.published_reservation(site, 41))
+
     @unittest.skipUnless(os.name == 'posix' and os.geteuid() != 0, 'Private Android builds require an unprivileged POSIX owner')
     def test_workflow_compile_requires_the_registered_builder_on_both_routes(self):
+        missing_provider = 'Missing Android private-input provider (API 2)'
+        cases = {
+            'wrong_uid': 'Android delivery requires the administrator-registered build UID',
+            'missing_registration': 'Have the CI administrator restore the protected Android site registration',
+            'writable_coordination': 'Registered Android coordination or persistent lock was replaced or is writable by sync',
+            'missing_provider': missing_provider,
+            'registered_builder': None,
+        }
         for route in ('actions', 'operator-vm'):
-            for registered_builder in (False, True):
-                with (self.subTest(route=route, registered_builder=registered_builder),
+            for case, error in cases.items():
+                with (self.subTest(route=route, case=case),
                       tempfile.TemporaryDirectory() as directory):
                     root = Path(directory).resolve()
                     site, storage, share = root / 'site', root / 'private', root / 'share'
                     source = site / 'src'
-                    source.mkdir(parents=True)
+                    site.mkdir(mode=0o755)
+                    source.mkdir(mode=0o755)
                     storage.mkdir(mode=0o700)
                     share.mkdir()
                     out = source / 'out/AegisAndroidDelivery-41-1'
@@ -383,27 +786,30 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                     coordination.mkdir(mode=0o755)
                     floor = coordination / 'android-build-counter.json'
                     floor.write_text('{"number":1}')
+                    floor.chmod(0o644)
                     lock = site / '.aegis-cipd.lock'
-                    lock.touch()
+                    lock.touch(mode=0o644)
                     uid = os.geteuid()
-                    sync_uid, build_uid = uid + 1, uid if registered_builder else uid + 2
+                    sync_uid, build_uid = uid + 1, uid + 2 if case == 'wrong_uid' else uid
                     registration.write_text(json.dumps({
                         'schemaVersion': 1, 'siteId': site_id, 'syncUid': sync_uid, 'buildUid': build_uid,
                         'coordinationInode': coordination.stat().st_ino, 'lockInode': lock.stat().st_ino,
                     }))
-                    # Model a protected site using real entries and inodes without chown or root.
+                    registration.chmod(0o644)
+                    if case == 'missing_registration':
+                        registration.unlink()
+                    elif case == 'writable_coordination':
+                        coordination.chmod(0o775)
+                    # Simulate account ownership while keeping actual modes and inodes.
                     owners = dict.fromkeys((site, *site.parents, registration, lock), 0)
                     owners.update({source: sync_uid, coordination: build_uid, floor: build_uid})
-                    stat_path = os.stat
 
-                    def site_metadata(path, *args, **kwargs):
-                        entry = stat_path(path, *args, **kwargs)
-                        physical = Path(path) if isinstance(path, (str, Path)) else None
-                        if physical not in owners:
+                    def site_metadata(path, *, follow_symlinks=True):
+                        entry = os.stat(path, follow_symlinks=follow_symlinks)
+                        if path not in owners:
                             return entry
                         fields = list(entry)
-                        fields[0] &= ~0o022
-                        fields[4] = owners[physical]
+                        fields[4] = owners[path]
                         return os.stat_result(fields)
 
                     identity = {'sha': SHA, 'tree': TREE, 'version': VERSION, 'build': BUILD}
@@ -413,8 +819,9 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                     workflow_output = root / 'workflow-output'
                     workflow_output.write_text('existing=value\n')
                     protected_paths = (floor, workflow_output, source, coordination, share, storage)
-                    before = {path: stat_path(path) for path in protected_paths}
-                    env = {'CHROMIUM_ROOT': str(site), 'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage),
+                    before = {path: os.stat(path) for path in protected_paths}
+                    env = {'CHROMIUM_ROOT': str(site), 'AEGIS_ANDROID_DELIVERY_SITE': str(site),
+                           'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage),
                            'AEGIS_ANDROID_MIN_FREE_GB': '0', 'AEGIS_ANDROID_HANDOFF_ROOT': str(share),
                            'GITHUB_RUN_ID': '41', 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': SHA,
                            'RUNNER_NAME': 'fixture', 'AEGIS_ANDROID_RELEASE_RUNNER_NAME': 'fixture',
@@ -433,10 +840,12 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                         with zipfile.ZipFile(private_out / 'apks/ChromePublic.aab', 'x') as bundle:
                             bundle.writestr('BundleConfig.pb', b'fixture')
 
-                    with (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(os, 'stat', site_metadata),
+                    with (mock.patch.dict(os.environ, env, clear=True),
+                          mock.patch.object(Path, 'stat', site_metadata),
+                          mock.patch.object(Path, 'lstat', lambda path: site_metadata(path, follow_symlinks=False)),
                           mock.patch.object(sys, 'argv', ['android-delivery.py', 'compile']),
                           mock.patch.object(delivery, 'source_identity', return_value=identity),
-                          mock.patch.object(delivery.build_snapshots, 'preflight_private_build', return_value=driver),
+                          mock.patch.object(delivery.build_snapshots, 'preflight_private_build', return_value=driver) as provider,
                           mock.patch.object(delivery.build_snapshots, 'scoped_git_trust', return_value=[]),
                           mock.patch.object(delivery.build_snapshots, 'validate_sync_admission'),
                           mock.patch.object(delivery.build_snapshots, 'admitted_package_pins'),
@@ -444,7 +853,13 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                           mock.patch.object(delivery.subprocess, 'run', side_effect=compile_fixture) as compiler,
                           mock.patch.object(delivery, 'private_producer_output', return_value=(storage, private_out)),
                           mock.patch.object(delivery, 'chromium_trees', return_value={'chromium': SHA, 'v8': TREE})):
-                        if registered_builder:
+                        if error is None:
+                            # Model an existing registered output with its original lifecycle marker.
+                            out.parent.mkdir(mode=0o755)
+                            out.mkdir(mode=0o755)
+                            marker = out / '.aegis-build-owner'
+                            marker.write_text(f'41\n{SHA}\n')
+                            marker.chmod(0o644)
                             delivery.main()
                             compiler.assert_called_once()
                             self.assertEqual((out / '.aegis-build-owner').read_text(), f'41\n{SHA}\n')
@@ -452,8 +867,15 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                             self.assertIn(f'producer_site={site_id}\n', workflow_output.read_text())
                             self.assertEqual(delivery.published_reservation(site, 41) is not None, route == 'actions')
                         else:
-                            with self.assertRaisesRegex(ValueError, 'administrator-registered build UID'):
+                            if case == 'missing_provider':
+                                provider.side_effect = ValueError(missing_provider)
+                            with self.assertRaises(ValueError) as rejection:
                                 delivery.main()
+                            self.assertEqual(str(rejection.exception), error)
+                            if case == 'missing_provider':
+                                provider.assert_called_once()
+                            else:
+                                provider.assert_not_called()
                             compiler.assert_not_called()
                             self.assertFalse(out.parent.exists())
                             self.assertEqual(list(share.iterdir()), [])
@@ -462,7 +884,7 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                             self.assertEqual(floor.read_text(), '{"number":1}')
                             self.assertEqual(workflow_output.read_text(), 'existing=value\n')
                             for path, previous in before.items():
-                                current = stat_path(path)
+                                current = os.stat(path)
                                 self.assertTrue(os.path.samestat(previous, current), path)
                                 self.assertEqual(previous.st_mtime_ns, current.st_mtime_ns, path)
 
@@ -510,6 +932,7 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                 if path is not None:
                     env['AEGIS_ANDROID_PRIVATE_BUILD_ROOT'] = str(path)
                 with (self.subTest(path=path, reserve=reserve), mock.patch.dict(os.environ, env, clear=True),
+                      mock.patch.object(delivery.site_locks, 'android_build_uses_private_inputs', return_value=True),
                       mock.patch.object(delivery.build_snapshots, 'preflight_private_build'),
                       mock.patch.object(delivery.build_snapshots, 'admit_registered_sync'),
                       mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/']),
@@ -517,7 +940,8 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                       mock.patch.object(delivery.shutil, 'disk_usage', return_value=mock.Mock(free=0)),
                       mock.patch.object(delivery.subprocess, 'run') as compile_command):
                     with self.assertRaisesRegex(ValueError, error):
-                        delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, site, out, None)
+                        delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, site, out, None,
+                                                       expected_identity=None)
                     allocate.assert_not_called()
                     compile_command.assert_not_called()
                     self.assertFalse(out.parent.exists())
@@ -566,6 +990,7 @@ class PrivateSnapshotDelivery(unittest.TestCase):
             with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage),
                                               'AEGIS_ANDROID_MIN_FREE_GB': '1',
                                               'AEGIS_ANDROID_HANDOFF_ROOT': str(shared)}),
+                  mock.patch.object(delivery.site_locks, 'android_build_uses_private_inputs', return_value=True),
                   mock.patch.object(delivery.build_snapshots, 'preflight_private_build'),
                   mock.patch.object(delivery.build_snapshots, 'admit_registered_sync'),
                   mock.patch.object(delivery, 'require_private_build_storage', side_effect=split_account_storage),
@@ -577,7 +1002,7 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                   mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/'])):
                 handoff = delivery.compile_locked_bundle(
                     {**simple('Package', 'Alpha'), 'signing_route': 'operator-vm'},
-                    {'source': identity, 'runId': '41'}, site, out, None)
+                    {'source': identity, 'runId': '41'}, site, out, None, expected_identity=None)
             capacity.assert_called_once_with(storage)
             expected = archive.sha256(private_out / 'apks/ChromePublic.aab')
             self.assertEqual(handoff['sha256'], {'unsigned.aab': expected})
@@ -669,6 +1094,9 @@ class DeliveryCommandMatrix(unittest.TestCase):
         storage = mock.patch.object(delivery, 'require_private_build_storage')
         storage.start()
         self.addCleanup(storage.stop)
+        policy = mock.patch.object(delivery.site_locks, 'android_build_uses_private_inputs', return_value=True)
+        policy.start()
+        self.addCleanup(policy.stop)
         for boundary in ('preflight_private_build', 'admit_registered_sync'):
             admission = mock.patch.object(delivery.build_snapshots, boundary)
             admission.start()
@@ -731,6 +1159,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
 
         with (mock.patch.dict('os.environ', {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage)}),
               mock.patch.object(delivery.site_locks, 'chromium_site_lock', side_effect=lock) as lease,
+              mock.patch.object(delivery.build_snapshots, 'private_packaging_required', return_value=True),
               mock.patch.object(delivery.build_snapshots, 'retained_snapshot', side_effect=resolve) as retained,
               mock.patch.object(delivery.build_snapshots, 'stage_retained_bundletool',
                                 side_effect=stage, create=True) as bundletool):
@@ -775,7 +1204,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                       mock.patch.object(delivery.signer_inputs, 'open_new_spool') as allocate,
                       mock.patch.object(delivery.subprocess, 'run') as compile_command):
                     with self.assertRaisesRegex(ValueError, 'ownership|lifecycle marker'):
-                        delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, site, out, None)
+                        delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, site, out, None, expected_identity=None)
                     allocate.assert_not_called()
                     compile_command.assert_not_called()
                 after = {path.name: (path.lstat(), path.read_bytes()) for path in actual.iterdir()}
@@ -794,7 +1223,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                   mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/']),
                   mock.patch.object(delivery.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'build')) as build):
                 with self.assertRaises(subprocess.CalledProcessError):
-                    delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, site, out, None)
+                    delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, site, out, None, expected_identity=None)
                 marker = out / '.aegis-build-owner'
                 original = marker.stat()
                 self.assertEqual(marker.read_text(), f'41\n{SHA}\n')
@@ -802,7 +1231,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 self.assertEqual(list((share / '41-1').iterdir()), [])
                 self.assertIsNone(delivery.published_reservation(site, 41))
                 with self.assertRaises(FileExistsError):
-                    delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, site, out, None)
+                    delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, site, out, None, expected_identity=None)
                 build.assert_called_once()
                 self.assertTrue(os.path.samestat(original, marker.stat()))
                 self.assertEqual(original.st_mtime_ns, marker.stat().st_mtime_ns)
@@ -980,13 +1409,16 @@ class DeliveryCommandMatrix(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
             chromium = root / 'chromium'
-            (chromium / 'src').mkdir(parents=True)
+            chromium.mkdir(mode=0o755)
+            (chromium / 'src').mkdir(mode=0o755)
+            (chromium / '.aegis-cipd.lock').touch(mode=0o644)
             (chromium / '.gclient').write_text("target_os = ['android']\n")
             depot = root / 'depot'
             depot.mkdir()
             commands = {
                 'uname': '#!/bin/bash\nif [[ "$1" == "-s" ]]; then echo Linux; else echo "$TEST_HOST_ARCH"; fi\n',
-                'python3': '#!/bin/bash\nexit 0\n',
+                'python3': '#!/bin/bash\nif [[ "$1" == */verify-build-source.py ]]; then exit 0; fi\n'
+                           'exec "$TEST_PYTHON" "$@"\n',
                 'gn': '#!/bin/bash\nprintf "%s\n" "$3" > "$TEST_GN_ARGS"\n',
                 'autoninja': '#!/bin/bash\nexit 0\n',
             }
@@ -1006,7 +1438,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                            'PATH': str(depot) + os.pathsep + os.environ['PATH'], 'TEST_HOST_ARCH': arch,
                            'TEST_GN_ARGS': str(captured), 'AEGIS_ANDROID_EXPERIMENTAL_ARM64': experimental,
                            'AEGIS_ANDROID_ALLOW_ARM64_HOST': allowed, 'AEGIS_ANDROID_MIN_FREE_GB': '0',
-                           'AEGIS_ANDROID_PRIVATE_JOB': str(chromium),
+                           'TEST_PYTHON': sys.executable,
                            'AEGIS_ANDROID_VERSION_NAME': '0.8.0', 'AEGIS_ANDROID_VERSION_CODE': '1',
                            'GITHUB_RUN_ID': run_id, 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': SHA,
                            'OUT_DIR': str(chromium / 'src/out' / f'AegisAndroidDelivery-{run_id}-1')}
@@ -1021,14 +1453,15 @@ class DeliveryCommandMatrix(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
             chromium = root / 'chromium'
-            chromium.mkdir()
+            chromium.mkdir(mode=0o755)
+            (chromium / '.aegis-cipd.lock').touch(mode=0o644)
             key = root / 'fixture.p12'
             key.touch()
             identity = {'sha': SHA, 'tree': TREE, 'version': '0.8.0', 'build': '1'}
             trees = {'chromium': 'd' * 40, 'v8': 'e' * 40}
             env = {'GITHUB_SHA': SHA, 'GITHUB_RUN_ID': '41', 'GITHUB_RUN_ATTEMPT': '1',
                    'RUNNER_NAME': 'fixture-runner', 'AEGIS_ANDROID_RELEASE_RUNNER_NAME': 'fixture-runner',
-                   'CHROMIUM_ROOT': str(chromium)}
+                   'CHROMIUM_ROOT': str(chromium), 'AEGIS_ANDROID_DELIVERY_SITE': str(chromium)}
             signing_env = {'AEGIS_ANDROID_CERT_SHA256': 'cd' * 32, 'AEGIS_ANDROID_KEYSTORE': str(key),
                            'AEGIS_ANDROID_KEY_ALIAS': 'fixture'}
             expected_out = chromium / 'src/out/AegisAndroidDelivery-41-1'
@@ -1107,7 +1540,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     delivery.compile_bundle(alpha)
                 self.assertEqual(commands, [])
                 link.unlink()
-                link.mkdir()
+                link.mkdir(mode=0o755)
                 with mock.patch.dict('os.environ', {'RUNNER_NAME': 'other-runner'}):
                     with self.assertRaisesRegex(ValueError, 'admitted runner'):
                         delivery.compile_bundle(alpha)
@@ -1267,6 +1700,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     transfer = spool / '44-1/unsigned.aab'
                     compiled = transfer.read_bytes()
                     with mock.patch.dict('os.environ', {**signing_env, 'CHROMIUM_ROOT': '/unmounted/linux',
+                                                       'AEGIS_ANDROID_DELIVERY_SITE': '/unmounted/linux',
                                                        'RUNNER_NAME': 'fixture-signer',
                                                        'AEGIS_ANDROID_SIGNER_RUNNER_NAME': 'fixture-signer',
                                                        'AEGIS_ANDROID_SIGNER_RUNNER_GROUP': 'fixture-signing'}):
@@ -1307,8 +1741,10 @@ class DeliveryCommandMatrix(unittest.TestCase):
             storage.mkdir(mode=0o700)
             historical = root / 'build-view'
             site_id = 'a' * 32
-            (historical / (delivery.site_locks.COORDINATION_PREFIX + site_id)).mkdir(parents=True)
-            (historical / '.aegis-cipd.lock').touch()
+            historical.mkdir(mode=0o755)
+            (historical / 'src').mkdir(mode=0o755)
+            (historical / (delivery.site_locks.COORDINATION_PREFIX + site_id)).mkdir(mode=0o700)
+            (historical / '.aegis-cipd.lock').touch(mode=0o644)
             old_output = historical / 'src/out/AegisAndroidDelivery-41-1'
             job = storage / 'android-build-fixture'
             job.mkdir(mode=0o700)
@@ -1333,6 +1769,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                            'siteId': site_id, 'outputName': old_output.name}
             proof = {'schemaVersion': 1, 'outputName': old_output.name, 'privateRoot': str(storage),
                      'jobName': job.name, 'retired': False, 'publication': publication}
+            registry = snapshots.registry_path(historical, old_output, storage)
+            snapshots.write_private_record(registry, publication)
             snapshots.write_private_provenance(historical, old_output, proof)
             site = historical.rename(root / 'current-view')
             self.assertFalse(historical.exists())
@@ -1345,6 +1783,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                        'sha256': {name: archive.sha256(path) for name, path in files.items()}}
             summary = root / 'summary'
             env = {'TMPDIR': str(group_tmp), 'ANDROID_DELIVERY_PLAN': json.dumps(package), 'CHROMIUM_ROOT': str(site),
+                   'AEGIS_ANDROID_DELIVERY_SITE': str(site),
                    'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage), 'GITHUB_RUN_ID': '41',
                    'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': SHA, 'RUNNER_NAME': 'fixture',
                    'AEGIS_ANDROID_RELEASE_RUNNER_NAME': 'fixture', 'AEGIS_ANDROID_CERT_SHA256': 'cd' * 32,
@@ -1433,7 +1872,12 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     delivery.main()
                 self.assertFalse(output.exists() or job.exists() or reservation.exists())
                 self.assertFalse(snapshots.private_provenance_path(site, output).exists())
-                storage.rmdir()
+                self.assertFalse(registry.exists() or registry.with_suffix('.retiring.json').exists())
+                marker, = storage.glob(f'.aegis-private-volume-{site_id}-*')
+                self.assertEqual(list(storage.iterdir()), [marker])
+                offline_storage = storage.rename(root / 'offline-private')
+                self.assertFalse(storage.exists())
+                self.assertTrue((offline_storage / marker.name).is_dir())
                 del os.environ['AEGIS_ANDROID_PRIVATE_BUILD_ROOT']
 
                 recorded = store.read('package', key)
@@ -1468,6 +1912,9 @@ class DeliveryCommandMatrix(unittest.TestCase):
                             'ANDROID_DELIVERY_PLAN': json.dumps({**package, 'version': '7.2.1.339'})}),
                           self.assertRaisesRegex(ValueError, 'checked-out producer source and version')):
                         delivery.main()
+                    with (mock.patch.object(delivery, 'source_identity', return_value={**identity, 'tree': 'e' * 40}),
+                          self.assertRaisesRegex(ValueError, 'does not belong to the original producer')):
+                        delivery.main()
                     with (mock.patch.object(store, 'read', return_value={
                             **recorded, 'origin': {**origin, 'manifestSha256': 'ef' * 32}}),
                           self.assertRaisesRegex(ValueError, 'Existing package record does not match')):
@@ -1493,7 +1940,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     empty_store = self._store()
                     with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage)}),
                           mock.patch.object(delivery.release, '_store', return_value=empty_store),
-                          self.assertRaises(FileNotFoundError)):
+                          self.assertRaisesRegex(ValueError, 'Cannot prove ownership of Android producer output')):
                         delivery.main()
                     self.assertIsNone(empty_store.read('package', key))
                     self.assertEqual(empty_store.api.commits, {})
@@ -1501,7 +1948,9 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 pinned_jar = root / 'signer-bundletool.jar'
                 with (mock.patch.dict(os.environ, {'GITHUB_RUN_ATTEMPT': '2',
                                                    'AEGIS_ANDROID_SIGNER_RUNNER_NAME': 'fixture',
-                                                   'AEGIS_ANDROID_SIGNER_RUNNER_GROUP': 'fixture-group'}),
+                                                   'AEGIS_ANDROID_SIGNER_RUNNER_GROUP': 'fixture-group',
+                                                   'AEGIS_ANDROID_DELIVERY_SITE': '/unmounted/linux',
+                                                   'CHROMIUM_ROOT': '/unmounted/linux'}),
                       mock.patch.dict(package_job, {'runner_group_name': 'fixture-group', 'runner_group_id': 1}),
                       mock.patch.object(sys, 'argv', ['android-delivery.py', 'record-package']),
                       mock.patch.object(delivery, 'signer_assets', return_value=(root, pinned_jar)),
@@ -1515,7 +1964,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
             site = root / 'chromium'
-            site.mkdir()
+            site.mkdir(mode=0o755)
+            (site / 'src').mkdir(mode=0o755)
             storage = root / 'private'
             sealed, digest, origin = sealed_package(root)
             plan = simple('Package', 'Release')
@@ -1533,7 +1983,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
             store = self._store()
             key = records.allocation(archive.APPLICATION_ID, VERSION, BUILD)
             source = {'sha': SHA, 'tree': TREE, 'version': VERSION, 'build': BUILD}
-            env = {'CHROMIUM_ROOT': str(site), 'GITHUB_RUN_ID': '41', 'GITHUB_RUN_ATTEMPT': '1',
+            env = {'CHROMIUM_ROOT': str(site), 'AEGIS_ANDROID_DELIVERY_SITE': str(site),
+                   'GITHUB_RUN_ID': '41', 'GITHUB_RUN_ATTEMPT': '1',
                    'GITHUB_SHA': SHA, 'RUNNER_NAME': 'fixture', 'AEGIS_ANDROID_CERT_SHA256': 'cd' * 32,
                    'AEGIS_ANDROID_PACKAGE_ARTIFACT_ID': '70',
                    'AEGIS_ANDROID_PACKAGE_ARTIFACT_DIGEST': archive.sha256(outer)}
@@ -1609,7 +2060,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 with mock.patch.object(store, 'create', side_effect=lose_response):
                     with self.assertRaisesRegex(ValueError, 'Record response lost'):
                         delivery.register_uploaded_package(plan, store)
-                lease.assert_called_once_with(site, exclusive=False, inspect_git=False)
+                self.assertEqual(lease.call_args_list, [mock.call(site, exclusive=False, inspect_git=False)] * 2)
                 retained.assert_called_once_with(site, site / 'src/out/AegisAndroidDelivery-41-1', storage)
                 bundletool.assert_called_once()
                 manifest.assert_called_once_with(bundletool.call_args.args[1], mock.ANY, BUILD, VERSION)
@@ -1659,11 +2110,11 @@ class DeliveryCommandMatrix(unittest.TestCase):
                   mock.patch.object(delivery, 'source_identity', return_value=identity),
                   mock.patch.dict(os.environ, {}, clear=True)):
                 with self.assertRaisesRegex(ValueError, 'compile output is missing'):
-                    delivery.compile_locked_bundle(alpha, producer, root, out, None)
+                    delivery.compile_locked_bundle(alpha, producer, root, out, None, expected_identity=None)
                 delivery.site_locks.require_unreserved_checkout(root)
                 vm = {**alpha, 'signing_route': 'operator-vm'}
                 with self.assertRaisesRegex(ValueError, 'requires a handoff spool'):
-                    delivery.compile_locked_bundle(vm, producer, root, out, None)
+                    delivery.compile_locked_bundle(vm, producer, root, out, None, expected_identity=None)
                 spool = root / 'shared'
                 spool.mkdir()
                 with zipfile.ZipFile(aab, 'x') as bundle:
@@ -1678,15 +2129,16 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 with mock.patch.object(delivery, 'chromium_trees', return_value={'chromium': SHA, 'v8': TREE}):
                     with mock.patch.object(os, 'mkdir', side_effect=fail_reservation):
                         with self.assertRaisesRegex(OSError, 'disk full'):
-                            delivery.compile_locked_bundle(alpha, producer, root, out, None)
+                            delivery.compile_locked_bundle(alpha, producer, root, out, None, expected_identity=None)
                     with self.assertRaises(OSError):
-                        delivery.compile_locked_bundle(alpha, producer, root, out, None, outputs=root)
+                        delivery.compile_locked_bundle(alpha, producer, root, out, None,
+                                                       expected_identity=None, outputs=root)
                     self.assertEqual(owner.read_text(), f'41\n{SHA}\n')
                     self.assertTrue(aab.is_file())
                     delivery.site_locks.require_unreserved_checkout(root)
                     with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': str(spool)}),
                           mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['vm-share', '/'])):
-                        handoff = delivery.compile_locked_bundle(vm, producer, root, out, None)
+                        handoff = delivery.compile_locked_bundle(vm, producer, root, out, None, expected_identity=None)
                 self.assertEqual(archive.sha256(spool / '41-1/unsigned.aab'), handoff['sha256']['unsigned.aab'])
                 self.assertEqual(list(out.iterdir()), [owner])
                 self.assertTrue(os.path.samestat(initial_owner, owner.stat()))
@@ -1724,7 +2176,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                       mock.patch.object(os, 'mkdir', side_effect=make_marker),
                       mock.patch.object(os, 'fsync') as sync,
                       self.assertRaisesRegex(ValueError, 'signing handoff mount')):
-                    delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, root, out, None)
+                    delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, root, out, None, expected_identity=None)
                 self.assertEqual(sync.call_count, 0 if phase == 'build' else 3)
                 self.assertEqual(list(shared.iterdir()), [shared / '41-1'])
                 self.assertEqual(list((shared / '41-1').iterdir()), [])
@@ -1758,7 +2210,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                       mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['test-share', '/']),
                       mock.patch.object(delivery, 'chromium_trees', side_effect=switch_output),
                       self.assertRaisesRegex(ValueError, 'producer output mount')):
-                    delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, site, out, None)
+                    delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, site, out, None, expected_identity=None)
                 self.assertIsNone(delivery.published_reservation(site, 41))
                 self.assertEqual(list(out.parent.iterdir()), [])
                 self.assertEqual(list(original.glob('.aegis-output-binding-*')), [])
@@ -1803,7 +2255,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                           mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['test-share', '/']),
                           mock.patch.object(delivery, 'chromium_trees', side_effect=trees) as read_trees,
                           self.assertRaisesRegex(ValueError, 'site lock changed')):
-                        delivery.compile_locked_bundle(plan, producer, site, out, lock_fd, outputs=output)
+                        delivery.compile_locked_bundle(plan, producer, site, out, lock_fd,
+                                                       expected_identity=None, outputs=output)
                     if phase == 'compile':
                         read_trees.assert_not_called()
                     self.assertIsNone(delivery.published_reservation(site, 41))
@@ -1910,12 +2363,12 @@ class DeliveryCommandMatrix(unittest.TestCase):
                         expected = [*staged.values(), 'slot', 'owner', 'output run', 'output parent',
                                     'spool parent', 'coordination']
                         if failure is None:
-                            handoff = delivery.compile_locked_bundle(plan, producer, site, out, lock_fd)
+                            handoff = delivery.compile_locked_bundle(plan, producer, site, out, lock_fd, expected_identity=None)
                             self.assertEqual(handoff['sha256'], {name: archive.sha256(slot / name)
                                                                 for name in ('unsigned.aab', 'symbols.zip')})
                         else:
                             with self.assertRaises(OSError) as error:
-                                delivery.compile_locked_bundle(plan, producer, site, out, lock_fd)
+                                delivery.compile_locked_bundle(plan, producer, site, out, lock_fd, expected_identity=None)
                             self.assertEqual(str(error.exception), f'fixture {failure} fsync failure')
                             expected = expected[:expected.index(failure) + 1]
                             self.assertIsNone(delivery.published_reservation(site, 41))
@@ -2728,7 +3181,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                                   mock.patch.object(delivery.subprocess, 'run'), mock.patch.object(os, 'mkdir', interrupt),
                                   mock.patch.object(delivery, 'source_identity', return_value=identity),
                                   mock.patch.object(delivery, 'chromium_trees', return_value={'chromium': SHA, 'v8': TREE})):
-                                delivery.compile_locked_bundle(plan, producer, site, out, fd, outputs=outputs)
+                                delivery.compile_locked_bundle(plan, producer, site, out, fd,
+                                                               expected_identity=None, outputs=outputs)
                         finally:
                             os._exit(1)
                     self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), -signal.SIGKILL)

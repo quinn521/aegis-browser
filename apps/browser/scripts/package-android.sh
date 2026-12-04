@@ -1,11 +1,21 @@
 #!/usr/bin/env bash
 # 把 ChromePublic.apk 拷成可侧载的 GCSA-aegis.apk（包名 com.gcsa.aegis）。
 set -euo pipefail
+requested_site="${CHROMIUM_ROOT:-}"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
+
+legacy_apk_args=()
+if [[ "$#" == 1 && "$1" == --legacy-unbound-apk ]]; then
+  legacy_apk_args=(--legacy-unbound-apk)
+elif [[ "$#" != 0 ]]; then
+  echo 'Usage: package-android.sh [--legacy-unbound-apk]' >&2
+  exit 2
+fi
+umask "$(printf '%04o' "$(( $(umask) | 0022 ))")"
 
 SRC="${CHROMIUM_SRC:-$CHROMIUM_ROOT/src}"
 requested_src="$SRC"
-VERSION="$(read_pinned_value "$VERSION_FILE" 2>/dev/null || echo "0.0.0")"
+VERSION="$(python3 -ISB -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT_DIR/ci-pins/android.json")"
 APP_VERSION="${AEGIS_PACKAGE_VERSION:-0.1.0}"
 DIST_ROOT="${DIST_DIR:-$ROOT_DIR/dist}"
 
@@ -24,6 +34,7 @@ if [[ ! -d "$SRC" || -L "$SRC" ]]; then
 fi
 SRC="$(cd "$SRC" && pwd -P)"
 caller_source="$SRC"
+expected_identity="$(android_apk_receipt site-identity "$SRC")"
 source_site="${SRC%/*}"
 # Prefer the registered checkout view, including any nested output mounts.
 registered=""
@@ -37,9 +48,13 @@ if [[ -d "$CHROMIUM_ROOT" ]]; then
     fi
   done
 fi
+if [[ -n "$requested_site" && -z "$registered" && ( -d "$CHROMIUM_ROOT/src" || -d "$CHROMIUM_ROOT/src.next" ) ]]; then
+  echo "CHROMIUM_SRC must select a checkout at the specified CHROMIUM_ROOT." >&2
+  exit 1
+fi
 if [[ -n "$registered" ]]; then
   require_unmounted_chromium_source "$registered"
-  lock_chromium_cipd_site shared
+  lock_chromium_cipd_site shared true android "$registered" "$expected_identity"
   packaging_site="$CHROMIUM_ROOT"
   require_unmounted_chromium_source "$registered"
   if [[ -L "$registered" || ! "$SRC" -ef "$registered" ]]; then
@@ -50,7 +65,7 @@ else
   require_unmounted_chromium_source "$SRC"
   if [[ "${SRC##*/}" == src || "${SRC##*/}" == src.next ]] &&
      [[ -e "$source_site/.gclient" || -e "$source_site/.aegis-cipd.lock" ]]; then
-    CHROMIUM_ROOT="$source_site" lock_chromium_cipd_site shared
+    CHROMIUM_ROOT="$source_site" lock_chromium_cipd_site shared true android "$SRC" "$expected_identity"
     packaging_site="$source_site"
     require_unmounted_chromium_source "$SRC"
   fi
@@ -87,20 +102,27 @@ if output == parent or not output.is_relative_to(parent):
 print(output)
 PY
 )"
-  # The builder-owned record selects private packaging even if the caller lost
-  # its root variable and a stale public APK still exists.
-  snapshot_output="$(python3 -ISB - "$ROOT_DIR/scripts/ci" "$packaging_site" "$SRC" \
-    "$selected_output" "$OUT" "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" <<'PY'
+fi
+# Admit the checkout even when CHROMIUM_SRC names a standalone legacy path.
+# The builder-owned record still binds previously published private output.
+snapshot_output="$(python3 -ISB - "$ROOT_DIR/scripts/ci" "${packaging_site:-$source_site}" "$SRC" \
+  "${selected_output:-$OUT}" "$OUT" "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:-}" "$packaging_site" "$expected_identity" <<'PY'
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
 from android_build_snapshot import private_output_selector, private_packaging_required
+from android_apk import decode_site_identity
 
 site, source, selected, output = map(Path, sys.argv[2:6])
-if private_packaging_required(site, output, sys.argv[6]):
+if private_packaging_required(site, output, sys.argv[6], source=source,
+                              descriptor=8 if sys.argv[7] else None,
+                              expected_identity=decode_site_identity(sys.argv[8])):
     print(private_output_selector(site, source, Path.cwd() / selected))
 PY
 )"
+if [[ -n "$snapshot_output" && -z "$packaging_site" ]]; then
+  echo 'Use the original Android packaging site and its existing lock.' >&2
+  exit 1
 fi
 resolve_snapshot_paths() {
   local paths
@@ -120,14 +142,13 @@ resolve_snapshot_paths() {
   resolved_output="${paths#*$'\n'}"
 }
 if [[ -n "$snapshot_output" ]]; then
+  if [[ ${#legacy_apk_args[@]} -ne 0 ]]; then
+    echo 'Protected Android packaging requires authenticated provenance.' >&2
+    exit 1
+  fi
   resolve_snapshot_paths
   SRC="$resolved_source"
   OUT="$resolved_output"
-  VERSION="$(python3 -ISB -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT_DIR/ci-pins/android.json")"
-  if ! safe_path_component "$VERSION"; then
-    echo "Unsafe Android pin version." >&2
-    exit 1
-  fi
 fi
 if [[ ! -d "$OUT" || -L "$OUT" ]]; then
   echo "Android package OUT_DIR must be an existing real directory: $OUT" >&2
@@ -141,6 +162,7 @@ case "$OUT" in
     exit 1
     ;;
 esac
+android_apk_receipt check-output "$SRC" "$OUT"
 APK_DIR="$OUT/apks"
 APK_SRC="$APK_DIR/ChromePublic.apk"
 require_package_source_view() {
@@ -152,19 +174,19 @@ require_package_source_view() {
     fi
     return 0
   fi
-  if [[ -n "$packaging_site" && -r /proc/self/mountinfo ]]; then
-    python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$packaging_site" "$SRC" "$APK_SRC" <<'PY'
+  python3 -ISB - "$ROOT_DIR/scripts/ci" "$SRC" "$OUT" "$packaging_site" "$expected_identity" <<'PY'
 from pathlib import Path
-from runpy import run_path
 import sys
-site, source, apk = map(Path, sys.argv[2:])
-checks = run_path(sys.argv[1])
-checks['check_site_lock'](site, 8)
-checks['require_registered_mount_view'](site, source, subtrees=True)
-checks['require_sync_solutions'](site, [str(apk.parent.relative_to(site))])
-checks['require_owned_mount'](apk, list(checks['linux_mounts']()), 'APK is mounted from outside its registered site')
+sys.path.insert(0, sys.argv[1])
+from android_apk import decode_site_identity, verify_output_paths
+from android_cipd import android_build_uses_private_inputs
+source, output = map(Path, sys.argv[2:4])
+site = source.parent
+if android_build_uses_private_inputs(site, source, descriptor=8 if sys.argv[4] else None,
+                                     expected_identity=decode_site_identity(sys.argv[5])):
+    raise SystemExit('Protected Android packaging requires retained provenance')
+verify_output_paths(source, output)
 PY
-  fi
 }
 require_package_source_view
 if [[ ! -d "$APK_DIR" || -L "$APK_DIR" ]] || \
@@ -271,7 +293,15 @@ STAGED_APK="$STAGED_ROOT/$APK_NAME"
 STAGED_ALIAS="$STAGED_ROOT/$ALIAS_NAME"
 STAGED_IDENTITY="$STAGED_ROOT/$IDENTITY_NAME"
 cp -p "$APK_SRC" "$STAGED_APK"
-cp -p "$APK_SRC" "$STAGED_ALIAS"
+if [[ -z "$snapshot_output" ]]; then
+  apk_receipt="$(android_apk_receipt verify "$SRC" "$OUT" --staged "$STAGED_APK")"
+  if [[ "$apk_receipt" == historical-unbound ]]; then
+    echo 'Packaging a historical local APK without a build receipt.' >&2
+  else
+    echo "Verified local APK build receipt SHA-256 $apk_receipt"
+  fi
+fi
+cp -p "$STAGED_APK" "$STAGED_ALIAS"
 
 identity_args=(
   --phase snapshot

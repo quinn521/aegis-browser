@@ -165,6 +165,7 @@ try {
     'apps/browser/scripts/bump-mac-product.py',
     'apps/browser/scripts/check-chromium-upstream.py',
     'apps/browser/scripts/check-keychain-upgrade.py',
+    'apps/browser/scripts/ci/android_apk.py',
     'apps/browser/scripts/ci/android_build_snapshot.py',
     'apps/browser/scripts/ci/android_cipd.py',
     'apps/browser/scripts/ci/candidate.py',

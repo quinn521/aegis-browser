@@ -324,17 +324,22 @@ browser, site = map(Path, sys.argv[1:3])
 requested, output = (Path.cwd() / value for value in sys.argv[3:5])
 parent = sys.argv[5]
 sys.path.insert(0, str(browser / 'scripts/ci'))
-from android_build_snapshot import resolve_private_identity
+from android_build_snapshot import private_packaging_required, resolve_private_identity
 
 # Match the build/package output key when CHROMIUM_ROOT is a logical alias.
 if output.is_relative_to(requested / 'src/out'):
     output = site / output.relative_to(requested)
-identity = resolve_private_identity(site, output, parent)
+source = site / 'src'
+if private_packaging_required(site, output, parent, descriptor=8):
+    identity = resolve_private_identity(site, output, parent)
+    source, output = identity['source'], identity['output']
+elif output.parent != source / 'out' or output.resolve() != output:
+    raise ValueError('Android status requires a physical output directly below src/out')
 pin = json.loads((browser / 'ci-pins/android.json').read_bytes())
 patches = (browser / pin['patchDirectory']).resolve(strict=True)
 if not patches.is_relative_to(browser):
     raise ValueError('Android patches must be inside the browser directory')
-print(identity['source'], identity['output'], pin['version'], pin['commit'], patches, sep='\n')
+print(source, output, pin['version'], pin['commit'], patches, sep='\n')
 PYTHON
 )"; then
     return 1
@@ -361,7 +366,7 @@ check_android_output() {
   local apk_type
 
   if [[ ! -d "$out_dir" || -L "$out_dir" || -L "$out_dir/apks" || ! -f "$apk" || -L "$apk" ]]; then
-    fail "Android private artifact unavailable: $apk"
+    fail "Android artifact unavailable: $apk"
     return
   fi
   if [[ ! -f "$args_file" || -L "$args_file" ]] || ! gn_args_match "$args_template" "$args_file"; then
