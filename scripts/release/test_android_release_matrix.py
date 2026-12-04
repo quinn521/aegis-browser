@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -469,7 +470,8 @@ class PrivateSnapshotDelivery(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             site, storage, shared = root / 'site', root / 'private', root / 'shared'
-            (site / 'src').mkdir(parents=True)
+            site.mkdir(mode=0o755)
+            (site / 'src').mkdir()
             storage.mkdir(mode=0o700)
             shared.mkdir()
             alias = root / 'alias'
@@ -693,7 +695,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
         return aab
 
     @contextmanager
-    def retained_bundletool_fixture(self, site):
+    def retained_bundletool_fixture(self, site, storage):
+        storage.mkdir(mode=0o700)
         site_lock = delivery.site_locks.chromium_site_lock
         active = False
         retained_record = None
@@ -711,7 +714,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
         def resolve(registered, output, parent):
             nonlocal retained_record
             self.assertTrue(active)
-            self.assertEqual((registered, parent), (site, site))
+            self.assertEqual((registered, parent), (site, storage))
             retained_record = {'job': str(site), 'privateOutput': str(output), 'verified': {'fixtureSeal': True}}
             return retained_record
 
@@ -723,9 +726,10 @@ class DeliveryCommandMatrix(unittest.TestCase):
             delivery.site_locks.check_site_lock(site, descriptor)
             self.assertFalse(destination.is_relative_to(site))
             destination.write_bytes(b'verified fixture bundletool')
+            destination.chmod(0o600)
             return destination
 
-        with (mock.patch.dict('os.environ', {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(site)}),
+        with (mock.patch.dict('os.environ', {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage)}),
               mock.patch.object(delivery.site_locks, 'chromium_site_lock', side_effect=lock) as lease,
               mock.patch.object(delivery.build_snapshots, 'retained_snapshot', side_effect=resolve) as retained,
               mock.patch.object(delivery.build_snapshots, 'stage_retained_bundletool',
@@ -1089,7 +1093,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                   mock.patch.object(delivery, 'verify_manifest_with_jar') as verify_manifest,
                   mock.patch.object(delivery.subprocess, 'run', side_effect=run),
                   mock.patch.object(delivery.verifier, 'certificate_sha256', return_value='cd' * 32),
-                  self.retained_bundletool_fixture(chromium) as (lease, retained, bundletool, lease_active)):
+                  self.retained_bundletool_fixture(chromium, root / 'private') as (lease, retained, bundletool, lease_active)):
                 read_source.return_value = {**identity, 'sha': 'f' * 40}
                 with self.assertRaisesRegex(ValueError, 'checkout differs'):
                     delivery.compile_bundle(alpha)
@@ -1183,7 +1187,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 signed = root / '.artifacts/android-delivery/unpacked/Aegis-0.8.0-1-android.aab'
                 self.assertEqual(signed.read_bytes(), original_bytes)
                 lease.assert_called_once_with(chromium, exclusive=False, inspect_git=False)
-                retained.assert_called_once_with(chromium, expected_out, chromium)
+                retained.assert_called_once_with(chromium, expected_out, root / 'private')
                 jar = bundletool.call_args.args[1]
                 bundletool.assert_called_once()
                 verify_manifest.assert_called_once_with(jar, mock.ANY, '1', '0.8.0')
@@ -1290,6 +1294,15 @@ class DeliveryCommandMatrix(unittest.TestCase):
         snapshots = delivery.build_snapshots
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
+            group_tmp = root / 'group-tmp'
+            previous_umask = os.umask(0o002)
+            try:
+                group_tmp.mkdir()
+            finally:
+                os.umask(previous_umask)
+            self.assertEqual(stat.S_IMODE(group_tmp.stat().st_mode), 0o775)
+            trusted_tmp = root / 'trusted-tmp'
+            trusted_tmp.mkdir(mode=0o700)
             storage = root / 'private'
             storage.mkdir(mode=0o700)
             historical = root / 'build-view'
@@ -1312,6 +1325,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
             tool = job / snapshots.BUNDLETOOL_JAR
             tool.parent.mkdir(parents=True)
             tool.write_bytes(b'sealed fixture bundletool')
+            tool.chmod(0o600)
             inputs = {'receiptKind': 'build-inputs', 'profile': 'aab', 'siteId': site_id,
                       'bundletoolSha256': archive.sha256(tool)}
             publication = {'site': str(historical), 'output': str(old_output), 'job': str(job),
@@ -1330,7 +1344,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                        'source': identity, 'operation': 'package', 'profile': 'release', 'trees': trees,
                        'sha256': {name: archive.sha256(path) for name, path in files.items()}}
             summary = root / 'summary'
-            env = {'ANDROID_DELIVERY_PLAN': json.dumps(package), 'CHROMIUM_ROOT': str(site),
+            env = {'TMPDIR': str(group_tmp), 'ANDROID_DELIVERY_PLAN': json.dumps(package), 'CHROMIUM_ROOT': str(site),
                    'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage), 'GITHUB_RUN_ID': '41',
                    'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': SHA, 'RUNNER_NAME': 'fixture',
                    'AEGIS_ANDROID_RELEASE_RUNNER_NAME': 'fixture', 'AEGIS_ANDROID_CERT_SHA256': 'cd' * 32,
@@ -1338,6 +1352,11 @@ class DeliveryCommandMatrix(unittest.TestCase):
                    'AEGIS_ANDROID_COMPILE_HANDOFF': json.dumps(handoff), 'AEGIS_ANDROID_PACKAGE_ARTIFACT_ID': '70',
                    'AEGIS_ANDROID_PACKAGE_ARTIFACT_DIGEST': archive.sha256(package_zip)}
             store = self._store()
+            run = evidence()['package_run']
+            package_job = run['jobs'][0]
+            package_job.update(runner_id=1, runner_name='fixture')
+            compile_job = {**package_job, 'id': 12, 'name': 'delivery / compile'}
+            run['jobs'].append(compile_job)
 
             def admit_lease(path, fd):
                 self.assertEqual(path, site)
@@ -1348,51 +1367,156 @@ class DeliveryCommandMatrix(unittest.TestCase):
             def download(run_id, artifact_id, target, *, expected_digest):
                 self.assertEqual((run_id, artifact_id, expected_digest),
                                  (41, 70, 'sha256:' + archive.sha256(package_zip)))
+                self.assertEqual(stat.S_IMODE(target.parent.stat().st_mode), 0o700)
                 shutil.copyfile(package_zip, target)
 
             def verify_staged(jar, aab, build, version):
                 self.assertNotEqual(jar, tool)
                 self.assertEqual(jar.read_bytes(), b'sealed fixture bundletool')
+                self.assertEqual(stat.S_IMODE(jar.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(jar.parent.stat().st_mode), 0o700)
                 self.assertEqual((build, version), (BUILD, VERSION))
 
-            with (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(delivery, 'ROOT', root),
-                  mock.patch.object(delivery, 'source_identity', return_value=identity),
-                  mock.patch.object(delivery, 'chromium_trees', return_value=trees),
-                  mock.patch.object(delivery, 'require_package_runner', return_value=(1, 1)),
-                  mock.patch.object(delivery, 'current_reservation', return_value={'local': True}),
+            with (mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.object(tempfile, 'tempdir', None),
+                  mock.patch.multiple(delivery, ROOT=root, source_identity=mock.Mock(return_value=identity),
+                                      chromium_trees=mock.Mock(return_value=trees),
+                                      require_package_runner=mock.Mock(return_value=(1, 1)),
+                                      current_reservation=mock.Mock(return_value={'local': True})),
                   mock.patch.object(snapshots, 'site_lock_mode', side_effect=admit_lease) as inspect,
                   mock.patch.object(snapshots, 'validate_retained_seal', return_value=({}, (0, 0))) as verify_seal,
                   mock.patch.object(snapshots, 'validate_sealed_gcs'),
                   mock.patch.multiple(delivery.release, _assert_current_release_source=mock.Mock(),
-                                      _store=mock.Mock(return_value=store), _get_run=mock.Mock(return_value={}),
-                                      _get_jobs=mock.Mock(return_value=[]), _package_job=mock.Mock(return_value={'id': 11}),
+                                      _store=mock.Mock(return_value=store), _get_run=mock.Mock(return_value=run),
+                                      _get_jobs=mock.Mock(return_value=run['jobs']),
                                       download_package_artifact=mock.Mock(side_effect=download)),
-                  mock.patch.object(delivery.verifier, 'certificate_sha256', return_value='cd' * 32),
+                  mock.patch.object(delivery.verifier, 'certificate_sha256', return_value='cd' * 32) as certificate,
                   mock.patch.object(delivery, 'verify_manifest_with_jar', side_effect=verify_staged) as verify_manifest,
                   mock.patch.object(delivery, 'sign_bundle') as sign,
                   mock.patch.object(delivery, 'seal_package') as seal,
                   mock.patch.object(delivery.subprocess, 'run', side_effect=AssertionError('Unexpected subprocess'))):
+                self.assertEqual(tempfile.gettempdir(), str(group_tmp))
+                authorize = delivery.release._assert_current_release_source
                 for command in ('package', 'record-package'):
                     with self.subTest(command=command), mock.patch.object(sys, 'argv', ['android-delivery.py', command]):
                         inspect.reset_mock()
                         verify_seal.reset_mock()
                         verify_manifest.reset_mock()
+                        authorize.reset_mock()
                         delivery.main()
                         inspect.assert_called_once()
                         verify_seal.assert_called_with(job, inputs, recorded_site=historical, profile='aab')
                         verify_manifest.assert_called_once()
+                        jar, aab, *_ = verify_manifest.call_args.args
+                        self.assertEqual(jar.parent.parent, storage)
+                        self.assertFalse(jar.parent.exists())
                         if command == 'package':
+                            self.assertEqual(jar.parent, aab.parent)
                             sign.assert_called_once()
                             seal.assert_called_once()
                         else:
+                            self.assertEqual(jar.parent, aab.parent.parent)
+                            authorize.assert_called_once_with({'source': {'sha': SHA, 'tree': TREE}})
                             key = records.allocation(archive.APPLICATION_ID, VERSION, BUILD)
                             self.assertEqual(store.read('package', key)['origin'], origin)
                             expected = receipt.encode('release', VERSION, BUILD, 41, 41, 1, origin['manifestSha256'])
                             self.assertIn(expected, summary.read_text())
 
+                output = site / 'src/out' / old_output.name
+                self.public_owner_fixture(output)
+                with (delivery.site_locks.chromium_site_lock(site, exclusive=True, inspect_git=False) as lease,
+                      delivery.signer_inputs.open_directory(output.parent) as output_fd):
+                    reservation = delivery.publish_reservation(site, output, 41, SHA, None, 'local',
+                                                              output_fd=output_fd, lock_fd=lease)
+                with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_COMPILED_SITE': site_id}),
+                      mock.patch.object(sys, 'argv', ['android-delivery.py', 'retire-producer-output'])):
+                    delivery.main()
+                self.assertFalse(output.exists() or job.exists() or reservation.exists())
+                self.assertFalse(snapshots.private_provenance_path(site, output).exists())
+                storage.rmdir()
+                del os.environ['AEGIS_ANDROID_PRIVATE_BUILD_ROOT']
+
+                recorded = store.read('package', key)
+                verify_seal.reset_mock()
+                verify_manifest.reset_mock()
+                fetch = delivery.release.download_package_artifact
+                with (mock.patch.dict(os.environ, {'GITHUB_RUN_ATTEMPT': '2'}),
+                      mock.patch.object(sys, 'argv', ['android-delivery.py', 'record-package']),
+                      mock.patch.object(store, 'create', wraps=store.create) as create):
+                    for tmpdir, staging_root in ((trusted_tmp, trusted_tmp), (group_tmp, Path('/tmp').resolve())):
+                        with (self.subTest(tmpdir=tmpdir.name),
+                              mock.patch.dict(os.environ, {'TMPDIR': str(tmpdir)}),
+                              mock.patch.object(tempfile, 'tempdir', None)):
+                            self.assertEqual(tempfile.gettempdir(), str(tmpdir))
+                            fetch.reset_mock()
+                            certificate.reset_mock()
+                            authorize.reset_mock()
+                            delivery.main()
+                            fetch.assert_called_once()
+                            _, _, bundle = fetch.call_args.args
+                            self.assertEqual(bundle.parent.parent, staging_root)
+                            certificate.assert_called_once_with(bundle.parent / 'package' / aab_name)
+                            self.assertFalse(bundle.parent.exists())
+                            authorize.assert_called_once_with({'source': {'sha': SHA, 'tree': TREE}})
+                            self.assertEqual(store.read('package', key), recorded)
+                    self.assertEqual(summary.read_text().count(expected), 3)
+
+                    with (mock.patch.dict(package_job, {'id': 13}),
+                          self.assertRaisesRegex(ValueError, 'Existing package record does not match')):
+                        delivery.main()
+                    with (mock.patch.dict(os.environ, {
+                            'ANDROID_DELIVERY_PLAN': json.dumps({**package, 'version': '7.2.1.339'})}),
+                          self.assertRaisesRegex(ValueError, 'checked-out producer source and version')):
+                        delivery.main()
+                    with (mock.patch.object(store, 'read', return_value={
+                            **recorded, 'origin': {**origin, 'manifestSha256': 'ef' * 32}}),
+                          self.assertRaisesRegex(ValueError, 'Existing package record does not match')):
+                        delivery.main()
+                    with (mock.patch.dict(os.environ, {'RUNNER_NAME': 'other'}),
+                          self.assertRaisesRegex(ValueError, 'same runner')):
+                        delivery.main()
+                    with (mock.patch.object(delivery.verifier, 'certificate_sha256', return_value='ef' * 32),
+                          self.assertRaisesRegex(ValueError, 'pinned upload key')):
+                        delivery.main()
+                    with (mock.patch.object(delivery.release, '_assert_current_release_source',
+                                            side_effect=ValueError('Publication source is no longer current main')),
+                          self.assertRaisesRegex(ValueError, 'no longer current main')):
+                        delivery.main()
+                    with (mock.patch.object(store, 'read', side_effect=[recorded, None]),
+                          self.assertRaisesRegex(ValueError, 'Existing package record is required')):
+                        delivery.main()
+                    create.assert_not_called()
+                    verify_seal.assert_not_called()
+                    verify_manifest.assert_not_called()
+                    self.assertEqual(summary.read_text().count(expected), 3)
+
+                    empty_store = self._store()
+                    with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage)}),
+                          mock.patch.object(delivery.release, '_store', return_value=empty_store),
+                          self.assertRaises(FileNotFoundError)):
+                        delivery.main()
+                    self.assertIsNone(empty_store.read('package', key))
+                    self.assertEqual(empty_store.api.commits, {})
+
+                pinned_jar = root / 'signer-bundletool.jar'
+                with (mock.patch.dict(os.environ, {'GITHUB_RUN_ATTEMPT': '2',
+                                                   'AEGIS_ANDROID_SIGNER_RUNNER_NAME': 'fixture',
+                                                   'AEGIS_ANDROID_SIGNER_RUNNER_GROUP': 'fixture-group'}),
+                      mock.patch.dict(package_job, {'runner_group_name': 'fixture-group', 'runner_group_id': 1}),
+                      mock.patch.object(sys, 'argv', ['android-delivery.py', 'record-package']),
+                      mock.patch.object(delivery, 'signer_assets', return_value=(root, pinned_jar)),
+                      mock.patch.object(delivery, 'verify_manifest_with_jar',
+                                        side_effect=ValueError('Signer manifest verification failed')) as check):
+                    with self.assertRaisesRegex(ValueError, 'Signer manifest verification failed'):
+                        delivery.main()
+                    check.assert_called_once_with(pinned_jar, mock.ANY, BUILD, VERSION)
+
     def test_registration_recovers_original_bytes_after_the_record_response_is_lost(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
+            site = root / 'chromium'
+            site.mkdir()
+            storage = root / 'private'
             sealed, digest, origin = sealed_package(root)
             plan = simple('Package', 'Release')
             package = root / 'package.zip'
@@ -1404,15 +1528,17 @@ class DeliveryCommandMatrix(unittest.TestCase):
                         'digest': 'sha256:' + archive.sha256(outer)}
             run = {**evidence()['package_run'], 'conclusion': 'failure'}
             jobs = run['jobs']
+            jobs[0].update(runner_id=1, runner_name='fixture')
+            jobs.append({**jobs[0], 'id': 12, 'name': 'delivery / compile'})
             store = self._store()
             key = records.allocation(archive.APPLICATION_ID, VERSION, BUILD)
             source = {'sha': SHA, 'tree': TREE, 'version': VERSION, 'build': BUILD}
-            env = {'CHROMIUM_ROOT': str(root), 'GITHUB_RUN_ID': '41', 'GITHUB_RUN_ATTEMPT': '1',
-                   'GITHUB_SHA': SHA, 'AEGIS_ANDROID_CERT_SHA256': 'cd' * 32,
+            env = {'CHROMIUM_ROOT': str(site), 'GITHUB_RUN_ID': '41', 'GITHUB_RUN_ATTEMPT': '1',
+                   'GITHUB_SHA': SHA, 'RUNNER_NAME': 'fixture', 'AEGIS_ANDROID_CERT_SHA256': 'cd' * 32,
                    'AEGIS_ANDROID_PACKAGE_ARTIFACT_ID': '70',
                    'AEGIS_ANDROID_PACKAGE_ARTIFACT_DIGEST': archive.sha256(outer)}
             # The compile job created the registered site's lock before handing off.
-            with delivery.site_locks.chromium_site_lock(root, exclusive=True, inspect_git=False):
+            with delivery.site_locks.chromium_site_lock(site, exclusive=True, inspect_git=False):
                 pass
 
             def download(artifact_id, path):
@@ -1444,7 +1570,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                   mock.patch.object(delivery.verifier, 'certificate_sha256', return_value='cd' * 32) as certificate,
                   mock.patch.object(delivery, 'sign_and_seal') as sign,
                   mock.patch.object(delivery, 'compile_bundle') as build_bundle,
-                  self.retained_bundletool_fixture(root) as (lease, retained, bundletool, lease_active)):
+                  self.retained_bundletool_fixture(site, storage) as (lease, retained, bundletool, lease_active)):
                 jobs[0]['conclusion'] = 'failure'
                 with self.assertRaisesRegex(ValueError, 'Required job did not succeed'):
                     delivery.register_uploaded_package(plan, store)
@@ -1465,6 +1591,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     bundletool.side_effect = ValueError(rejection)
                     with self.subTest(rejection=rejection), self.assertRaisesRegex(ValueError, rejection):
                         delivery.register_uploaded_package(plan, store)
+                    self.assertFalse(bundletool.call_args.args[1].parent.exists())
                 bundletool.side_effect = stage_copy
                 self.assertEqual(bundletool.call_count, 2)
                 manifest.assert_not_called()
@@ -1482,14 +1609,16 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 with mock.patch.object(store, 'create', side_effect=lose_response):
                     with self.assertRaisesRegex(ValueError, 'Record response lost'):
                         delivery.register_uploaded_package(plan, store)
-                lease.assert_called_once_with(root, exclusive=False, inspect_git=False)
-                retained.assert_called_once_with(root, root / 'src/out/AegisAndroidDelivery-41-1', root)
+                lease.assert_called_once_with(site, exclusive=False, inspect_git=False)
+                retained.assert_called_once_with(site, site / 'src/out/AegisAndroidDelivery-41-1', storage)
                 bundletool.assert_called_once()
                 manifest.assert_called_once_with(bundletool.call_args.args[1], mock.ANY, BUILD, VERSION)
                 recorded = store.read('package', key)
                 self.assertEqual(recorded['origin'], origin)
                 self.assertEqual(recorded['artifact_id'], 70)
                 self.assertEqual(recorded['package_job_id'], 11)
+                for call in (lease, retained, bundletool, manifest, certificate):
+                    call.reset_mock()
                 with (mock.patch.dict('os.environ', {'GITHUB_RUN_ATTEMPT': '2'}),
                       mock.patch.object(store, 'create') as repeated_create):
                     run['conclusion'] = 'cancelled'
@@ -1497,8 +1626,16 @@ class DeliveryCommandMatrix(unittest.TestCase):
                         delivery.register_uploaded_package(plan, store)
                     run['conclusion'] = 'failure'
                     self.assertEqual(delivery.register_uploaded_package(plan, store), recorded)
+                    certificate.assert_called_once()
+                    unverified = root / 'unverified.zip'
+                    unverified.write_bytes(b'unverified download')
+                    with (mock.patch.object(delivery.release, '_download_actions_artifact_zip',
+                                            side_effect=lambda _id, target: shutil.copyfile(unverified, target)),
+                          self.assertRaisesRegex(ValueError, 'Downloaded package artifact digest differs')):
+                        delivery.register_uploaded_package(plan, store)
                     repeated_create.assert_not_called()
-                manifest.assert_called_with(bundletool.call_args.args[1], mock.ANY, BUILD, VERSION)
+                for call in (lease, retained, bundletool, manifest):
+                    call.assert_not_called()
                 with mock.patch.dict('os.environ', {'GITHUB_RUN_ID': '50'}):
                     upload = {**plan, 'operation': 'upload', 'package_run_id': '41', 'source_attempt': '1',
                               'manifest_sha256': digest}
@@ -2164,7 +2301,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     delivery.retire_producer_output(current_plan)
                     self.assertFalse(output.exists() or slot.exists() or reservation.exists())
 
-    def test_private_retirement_requires_the_root_even_after_interrupted_cleanup(self):
+    @contextmanager
+    def private_retirement_fixture(self, *, legacy_reservation=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             site, storage = root / 'site', root / 'private'
@@ -2197,39 +2335,165 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     _, identity = delivery.producer_spool(41)
                     reservation = delivery.publish_reservation(site, output, 41, SHA, slot, identity,
                                                                output_fd=output_fd, handoff_fd=handoff_fd, lock_fd=lease)
+                    if legacy_reservation:
+                        reservation = reservation.rename(site / reservation.name)
                 os.environ['AEGIS_ANDROID_COMPILED_SITE'] = site_id
-                for phase in ('initial', 'private-interrupted', 'private-finished'):
-                    with self.subTest(phase=phase):
-                        with self.assertRaisesRegex(ValueError, 'Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT'):
+                yield site, storage, output, slot, reservation, current_plan
+
+    def test_private_retirement_requires_the_root_even_after_interrupted_cleanup(self):
+        with self.private_retirement_fixture() as (site, storage, output, slot, reservation, current_plan):
+            rmdir = os.rmdir
+
+            def interrupt_reservation(name, *args, **kwargs):
+                if str(name).startswith(delivery.site_locks.RESERVATION_PREFIX + '41-cleanup-retire-'):
+                    raise InterruptedError('before removing the pending reservation')
+                return rmdir(name, *args, **kwargs)
+
+            faults = ((shutil, 'rmtree', OSError('private interrupted')),
+                      (delivery, 'remove_recorded_output', OSError('public interrupted')),
+                      (os, 'rmdir', interrupt_reservation))
+            for module, method, failure in faults:
+                with self.subTest(method=method):
+                    with self.assertRaisesRegex(ValueError, 'Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT'):
+                        delivery.retire_producer_output(current_plan)
+                    self.assertTrue(reservation.is_dir())
+                    self.assertEqual((output / 'artifact').read_bytes(), b'retained artifact')
+                    self.assertEqual((slot / 'artifact').read_bytes(), b'retained artifact')
+                    if method == 'rmdir':
+                        # Private cleanup is complete, while both public volumes still hold the run.
+                        original = storage.rename(storage.with_name('original-private'))
+                        storage.mkdir(mode=0o700)
+                        with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage)}),
+                              self.assertRaisesRegex(ValueError, 'original private storage volume')):
                             delivery.retire_producer_output(current_plan)
-                        self.assertTrue(reservation.is_dir())
-                        self.assertEqual((output / 'artifact').read_bytes(), b'retained artifact')
-                        self.assertEqual((slot / 'artifact').read_bytes(), b'retained artifact')
-                        with mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage)}):
-                            if phase == 'initial':
-                                with (mock.patch.object(shutil, 'rmtree', side_effect=OSError('private interrupted')),
-                                      self.assertRaisesRegex(OSError, 'private interrupted')):
-                                    delivery.retire_producer_output(current_plan)
-                            elif phase == 'private-interrupted':
-                                with (mock.patch.object(delivery, 'remove_recorded_output', side_effect=OSError('public interrupted')),
-                                      self.assertRaisesRegex(OSError, 'public interrupted')):
-                                    delivery.retire_producer_output(current_plan)
-                            else:
-                                with (mock.patch.object(delivery.build_snapshots, 'finish_private_retirement',
-                                                        side_effect=OSError('before finalizing pending cleanup')),
-                                      self.assertRaisesRegex(OSError, 'before finalizing pending cleanup')):
-                                    delivery.retire_producer_output(current_plan)
-                                self.assertFalse(reservation.exists())
-                                self.assertIsNotNone(delivery.published_reservation(site, 41))
-                                with self.assertRaisesRegex(ValueError, 'delivery run 41'):
-                                    delivery.site_locks.require_unreserved_checkout(site)
+                        self.assertTrue(reservation.is_dir() and output.is_dir() and slot.is_dir())
+                        self.assertEqual(list(storage.iterdir()), [])
+                        storage.rmdir()
+                        original.rename(storage)
+                    with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage)}),
+                          mock.patch.object(module, method, side_effect=failure), self.assertRaises(OSError)):
+                        delivery.retire_producer_output(current_plan)
+            self.assertFalse(reservation.exists())
+            pending = delivery.published_reservation(site, 41)
+            self.assertTrue(pending.is_dir())
+            with self.assertRaisesRegex(ValueError, 'delivery run 41'):
+                delivery.site_locks.require_unreserved_checkout(site)
+            with self.assertRaisesRegex(ValueError, 'Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT'):
+                delivery.retire_producer_output(current_plan)
+            with mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage)}):
+                original = storage.rename(storage.with_name('original-private'))
+                storage.mkdir(mode=0o700)
+                with self.assertRaisesRegex(ValueError, 'original private storage volume'):
+                    delivery.retire_producer_output(current_plan)
+                self.assertTrue(pending.is_dir())
+                self.assertEqual(list(storage.iterdir()), [])
+                storage.rmdir()
+                original.rename(storage)
+                delivery.retire_producer_output(current_plan)
+                delivery.retire_producer_output(current_plan)
+            self.assertFalse(output.exists() or slot.exists() or pending.exists())
+            witness, = storage.glob('.aegis-private-volume-*')
+            self.assertEqual(list(storage.iterdir()), [witness])
+
+    def test_private_retirement_keeps_proof_until_the_reservation_removal_is_durable(self):
+        for rollback in (False, True):
+            with (self.subTest(rollback=rollback), self.private_retirement_fixture(legacy_reservation=rollback)
+                  as (site, storage, output, slot, reservation, current_plan)):
+                proof = delivery.build_snapshots.private_provenance_path(site, output)
+                roots = delivery.site_locks.site_reservation_roots(site)
+                fsync, rmdir = os.fsync, os.rmdir
+                pending_names = []
+
+                def remember_pending(name, *args, **kwargs):
+                    if str(name).startswith(delivery.site_locks.RESERVATION_PREFIX + '41-cleanup-retire-'):
+                        pending_names.append(reservation.with_name(name))
+                    return rmdir(name, *args, **kwargs)
+
+                def fail_reservation_sync(fd):
+                    if pending_names and os.path.samestat(os.fstat(fd), reservation.parent.stat()):
+                        self.assertFalse(pending_names[-1].exists())
+                        self.assertTrue(proof.is_file())
+                        raise InterruptedError('reservation removal sync interrupted')
+                    fsync(fd)
+
+                with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage)}),
+                      mock.patch.object(os, 'rmdir', side_effect=remember_pending),
+                      mock.patch.object(os, 'fsync', side_effect=fail_reservation_sync),
+                      self.assertRaisesRegex(InterruptedError, 'reservation removal sync interrupted')):
+                    delivery.retire_producer_output(current_plan)
+                self.assertIsNone(delivery.published_reservation(site, 41))
+                self.assertFalse(output.exists() or slot.exists())
+                saved_proof = proof.read_bytes()
+                if rollback:
+                    # Model the unsynced reservation rmdir rolling back on restart.
+                    pending_names[0].mkdir(mode=0o700)
                 with self.assertRaisesRegex(ValueError, 'Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT'):
                     delivery.retire_producer_output(current_plan)
+                self.assertEqual(proof.read_bytes(), saved_proof)
+                confirmed_roots = []
+                finish = delivery.build_snapshots.finish_private_retirement
+
+                def remember_sync(fd):
+                    if delivery.published_reservation(site, 41) is None:
+                        confirmed_roots.extend(root for root in roots if os.path.samestat(os.fstat(fd), root.stat()))
+                    fsync(fd)
+
+                def finish_after_sync(*args, **kwargs):
+                    self.assertIsNone(delivery.published_reservation(site, 41))
+                    self.assertEqual(proof.read_bytes(), saved_proof)
+                    self.assertIn(reservation.parent, confirmed_roots)
+                    if not rollback:
+                        self.assertTrue(all(root in confirmed_roots for root in roots))
+                    finish(*args, **kwargs)
+
                 with mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage)}):
+                    with (mock.patch.object(os, 'fsync', side_effect=remember_sync),
+                          mock.patch.object(delivery.build_snapshots, 'finish_private_retirement', side_effect=finish_after_sync) as complete):
+                        delivery.retire_producer_output(current_plan)
+                    complete.assert_called_once()
                     delivery.retire_producer_output(current_plan)
+                self.assertFalse(proof.exists())
+                delivery.site_locks.require_unreserved_checkout(site)
+
+    def test_old_pending_private_retirement_requires_a_verifiable_legacy_record(self):
+        with self.private_retirement_fixture() as (site, storage, output, slot, reservation, current_plan):
+            snapshots = delivery.build_snapshots
+            old_proof = snapshots.private_retirement_preflight(site, output, storage)
+            proof_path = snapshots.private_provenance_path(site, output)
+            rmdir = os.rmdir
+
+            def interrupt_pending(name, *args, **kwargs):
+                if str(name).startswith(delivery.site_locks.RESERVATION_PREFIX + '41-cleanup-retire-'):
+                    raise InterruptedError('before pending reservation removal')
+                return rmdir(name, *args, **kwargs)
+
+            with mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage)}):
+                with mock.patch.object(os, 'rmdir', side_effect=interrupt_pending), self.assertRaises(InterruptedError):
                     delivery.retire_producer_output(current_plan)
-                self.assertFalse(output.exists() or slot.exists() or reservation.exists())
-                self.assertEqual(list(storage.iterdir()), [])
+                pending = delivery.published_reservation(site, 41)
+                witnesses = {role: next(parent.glob('.aegis-delivery-volume-*')).name.removeprefix('.aegis-delivery-volume-')
+                             for role, parent in (('output', output.parent), ('handoff', slot.parent))}
+                site_id = os.environ['AEGIS_ANDROID_COMPILED_SITE']
+                digest = snapshots.receipt_digest([reservation.name, site_id, reservation.parent.name, 'retire', witnesses])
+                pending = pending.rename(pending.with_name(pending.name.rsplit('-', 1)[0] + '-' + digest))
+                witness, = storage.glob('.aegis-private-volume-*')
+                witness.rmdir()
+                proof_path.unlink()
+
+                # Old pending names predate the private witness in the cleanup digest.
+                with self.assertRaisesRegex(ValueError, 'Cannot verify private retirement'):
+                    delivery.retire_producer_output(current_plan)
+                self.assertTrue(pending.is_dir())
+
+                snapshots.write_private_provenance(site, output, {**old_proof, 'retired': True})
+                with self.assertRaisesRegex(ValueError, 'original private storage for legacy retirement'):
+                    delivery.retire_producer_output(current_plan)
+                self.assertTrue(pending.is_dir())
+                ticket = snapshots.registry_path(site, output, storage).with_suffix('.retiring.json')
+                snapshots.write_private_record(ticket, {**old_proof['publication'],
+                                                        'retirement': {'runId': '41', 'productCommit': SHA}})
+                delivery.retire_producer_output(current_plan)
+                self.assertFalse(ticket.exists() or proof_path.exists() or pending.exists())
 
     @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() == 0,
                          'isolated Linux fixture requires real builder/admin UIDs')

@@ -313,26 +313,49 @@ def held_reservation_roots(site, check_mounts):
 
 
 @contextmanager
-def release_reservation(site, output, run_id, sha, operation, lock_fd, mounts, *, expected_site=None):
+def release_reservation(site, output, run_id, sha, operation, lock_fd, mounts, *, expected_site=None, private_parent=None):
     """Preflight the reservation, then release it after the caller's checks and cleanup."""
     spool, spool_identity, output_fd, handoff_fd, check_mounts = mounts
     changed = 'Android delivery reservation changed during cleanup'
     if expected_site is not None:
         require(producer_site_id(site, lock_fd) == expected_site, 'Use the original Android producer site')
     reservation = published_reservation(site, run_id)
+
+    def read_private_proof():
+        if operation == 'retire':
+            return build_snapshots.private_retirement_preflight(site, output, private_parent)
+        return None
+
+    initial_private = read_private_proof()
+
+    def ready_private_proof():
+        proof = read_private_proof()
+        if proof is None:
+            require(initial_private is None, 'Private retirement proof disappeared during cleanup')
+        else:
+            retirement = proof.get('retirement', {})
+            require(proof['retired'] and retirement.get('runId') == str(run_id) and retirement.get('productCommit') == sha,
+                    'Cannot verify the completed Android private retirement')
+        return proof
+
     if reservation is None:
         yield None, False
+        private = ready_private_proof()
         # A previous invocation may have unlinked the pending name and failed
         # its final sync. Legacy retirement can also provision a root above.
         with held_reservation_roots(site, check_mounts) as (root_fds, check_parents):
             require(published_reservation(site, run_id, root_fds=root_fds) is None, changed)
-            if operation == 'retire':
-                build_snapshots.finish_private_retirement(site, output)
             for fd in root_fds.values():
                 check_parents()
+                require(read_private_proof() == private, 'Private retirement changed during cleanup')
                 os.fsync(fd)
                 check_parents()
             require(published_reservation(site, run_id, root_fds=root_fds) is None, changed)
+            if private is not None:
+                require(ready_private_proof() == private, 'Private retirement changed during cleanup')
+                private_fd = root_fds[site_locks.site_coordination(site)]
+                build_snapshots.finish_private_retirement(site, output, directory_fd=private_fd)
+                check_parents()
         return
 
     error = 'Use the registered producer output mount and signing handoff mount'
@@ -367,9 +390,11 @@ def release_reservation(site, output, run_id, sha, operation, lock_fd, mounts, *
             os.fsync(fd)
             check_parents()
 
-        def cleanup_name(*, create=False):
+        def cleanup_name(private=None, *, create=False, legacy=False):
             witnesses = {role: reservation_volume_witness(fd, error, create=create)
                          for role, (_, fd) in zip(('output', 'handoff'), bindings)}
+            if operation == 'retire' and not legacy:
+                witnesses['private'] = None if private is None else private['retirement']['storage']
             # The active name binds the source, nonce and local/shared route.
             # Directory identities in the record must survive a remount.
             proof = [active.name, site_id, root_role, operation, witnesses]
@@ -382,11 +407,25 @@ def release_reservation(site, output, run_id, sha, operation, lock_fd, mounts, *
                     and os.path.samestat(entry, empty_child_at(coordination_fd, name, changed)), changed)
 
         check_record(reservation.name)
+        legacy_pending = False
         if pending:
-            require(cleanup_name() == reservation.name, error)
+            legacy_pending = operation == 'retire' and cleanup_name(legacy=True) == reservation.name
+            if legacy_pending:
+                # Old pending names are identical for public-only cleanup and
+                # interrupted private cleanup that already lost its proof.
+                require(initial_private is not None, 'Cannot verify private retirement for the legacy pending reservation')
+            else:
+                require(initial_private is None or 'retirement' in initial_private, error)
+                require(cleanup_name(initial_private) == reservation.name, error)
         for marker, fd in bindings:
             empty_child_at(fd, marker.name, error, missing_ok=pending)
         yield reservation, pending
+        private = ready_private_proof()
+
+        def check_cleanup(name):
+            check_record(name)
+            require(ready_private_proof() == private, 'Private retirement changed during cleanup')
+            require(cleanup_name(private, legacy=legacy_pending) == name, error)
 
         if legacy_site:
             # The active reservation predates site coordination. Its original
@@ -407,25 +446,25 @@ def release_reservation(site, output, run_id, sha, operation, lock_fd, mounts, *
         else:
             for marker, fd in bindings:
                 empty_child_at(fd, marker.name, error)
-            name = cleanup_name(create=True)
+            name = cleanup_name(private, create=True)
             for _, fd in bindings:
                 sync(fd)
-            require(cleanup_name() == name, error)
+            require(cleanup_name(private) == name, error)
             for marker, fd in bindings:
                 empty_child_at(fd, marker.name, error)
             check_record(reservation.name)
+            require(ready_private_proof() == private, 'Private retirement changed during cleanup')
             require(entry_at(coordination_fd, name) is None, 'Android delivery cleanup destination already exists')
             os.rename(reservation.name, name, src_dir_fd=coordination_fd, dst_dir_fd=coordination_fd)
 
         # Sync the rename even during replay, where the pending name could be
         # visible after an interrupted sync. No binding may disappear earlier.
-        check_record(name)
+        check_cleanup(name)
         sync(coordination_fd)
-        require(cleanup_name() == name, error)
+        check_cleanup(name)
         entries = [empty_child_at(fd, marker.name, error, missing_ok=pending) for marker, fd in bindings]
         for (marker, fd), original in zip(bindings, entries):
-            check_record(name)
-            require(cleanup_name() == name, error)
+            check_cleanup(name)
             current = empty_child_at(fd, marker.name, error, missing_ok=pending)
             require((current is None and original is None)
                     or (current is not None and original is not None and os.path.samestat(current, original)), error)
@@ -433,17 +472,15 @@ def release_reservation(site, output, run_id, sha, operation, lock_fd, mounts, *
                 os.rmdir(marker.name, dir_fd=fd)
             sync(fd)
 
-        if operation == 'retire':
-            build_snapshots.finish_private_retirement(site, output)
-            # Migrated and new reservations normally share the provenance root.
-            # An older reservation can live at the site root instead.
-            private_fd = root_fds[site_locks.site_coordination(site)]
-            if private_fd != coordination_fd:
-                sync(private_fd)
-        check_record(name)
-        require(cleanup_name() == name and all(entry_at(fd, marker.name) is None for marker, fd in bindings), error)
+        check_cleanup(name)
+        require(all(entry_at(fd, marker.name) is None for marker, fd in bindings), error)
         os.rmdir(name, dir_fd=coordination_fd)
         sync(coordination_fd)
+        if private is not None:
+            require(ready_private_proof() == private, 'Private retirement changed during cleanup')
+            private_fd = root_fds[site_locks.site_coordination(site)]
+            build_snapshots.finish_private_retirement(site, output, directory_fd=private_fd)
+            check_parents()
 
 
 def require_removable_reservation(reservation):
@@ -600,6 +637,7 @@ def retire_producer_output(plan):
     expected_site = os.environ.get('AEGIS_ANDROID_COMPILED_SITE')
     if expected_site is not None:
         require(re.fullmatch('[0-9a-f]{32}', expected_site), 'Missing or invalid Android compile site identity')
+    private_parent = os.environ.get('AEGIS_ANDROID_PRIVATE_BUILD_ROOT')
     retiring_output = f".{output.name}.retiring-{source['sha']}"
     # Older producers may predate the site lock. Only provision one where
     # evidence for the original producer is still present, then check it under lock.
@@ -614,11 +652,15 @@ def retire_producer_output(plan):
                                        create=provision_lock, inspect_git=False) as lock_fd,
           retirement_mounts(chromium, output, run_id, lock_fd) as mounts,
           release_reservation(chromium, output, run_id, source['sha'], 'retire', lock_fd, mounts,
-                              expected_site=expected_site) as (reservation, pending)):
+                              expected_site=expected_site, private_parent=private_parent) as (reservation, pending)):
         spool, identity, output_fd, handoff_fd, check_mounts = mounts
-        private_parent = os.environ.get('AEGIS_ANDROID_PRIVATE_BUILD_ROOT')
-        build_snapshots.private_retirement_preflight(chromium, output, private_parent)
+        private = build_snapshots.private_retirement_preflight(chromium, output, private_parent)
         if pending:
+            require(private is None or private['retired'], 'Cannot verify the completed Android private retirement')
+            if private is not None:
+                # Upgrade recoverable older proofs and finish private bookkeeping
+                # before removing any remaining reservation bindings.
+                build_snapshots.retire_snapshot(chromium, output, Path(private_parent), run_id, source['sha'], lock_fd)
             return  # Run and spool cleanup was synced before the pending rename.
         owned = reservation is not None
         if reservation is None:
@@ -642,17 +684,26 @@ def retire_producer_output(plan):
             retain_legacy_retirement_proof(chromium, lock_fd, output_fd, record, spool, identity, handoff_fd,
                                            owned=owned, reserved=reservation is not None)
         if private_parent:
-            build_snapshots.retire_snapshot(chromium, output, Path(private_parent), run_id, source['sha'], lock_fd)
+            private = build_snapshots.retire_snapshot(chromium, output, Path(private_parent), run_id, source['sha'], lock_fd)
+
+        def check_cleanup_mounts():
+            check_mounts()
+            if private is not None:
+                require(build_snapshots.private_retirement_preflight(chromium, output, private_parent) == private,
+                        'Private retirement changed during cleanup')
+
         if spool is not None:
+            check_cleanup_mounts()
             remove_recorded_output(spool, run_id, source['sha'], parent_fd=handoff_fd)
+        check_cleanup_mounts()
         marker = '.aegis-build-owner' if reservation is not None else '.aegis-producer'
         remove_recorded_output(output, run_id, source['sha'], marker, parent_fd=output_fd)
         # An earlier attempt may have removed a run entry and failed to sync it.
         for directory_fd in (handoff_fd, output_fd):
             if directory_fd is not None:
-                check_mounts()
+                check_cleanup_mounts()
                 os.fsync(directory_fd)
-        check_mounts()
+        check_cleanup_mounts()
 
 
 def signing_job_never_started(job):
@@ -947,6 +998,11 @@ def require_package_runner(run_id, sha):
     return runner_id, package_runner_id
 
 
+def local_package_staging_root():
+    # The retained tool requires trusted ancestry, even when workspace directories are group-writable.
+    return site_locks.private_job_directory(Path(os.environ['AEGIS_ANDROID_PRIVATE_BUILD_ROOT']))
+
+
 def sign_and_seal(plan, handoff):
     producer = producer_identity(plan, signer=True)
     identity = producer['source']
@@ -981,7 +1037,8 @@ def sign_and_seal(plan, handoff):
     certificate = verifier.normalize_certificate(os.environ['AEGIS_ANDROID_CERT_SHA256'])
     release_dir = ROOT / '.artifacts/android-delivery'
     release_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='producer-', dir=release_dir) as temp:
+    staging_root = release_dir if isolated else local_package_staging_root()
+    with tempfile.TemporaryDirectory(prefix='producer-', dir=staging_root) as temp:
         staged_inputs = Path(temp)
         unsigned = staged_inputs / 'unsigned.aab'
         lease = nullcontext() if isolated else site_locks.chromium_site_lock(chromium, exclusive=False, inspect_git=False)
@@ -1075,7 +1132,7 @@ def require_absent(version, build, store, kinds):
         require(store.read(kind, key) is None, 'This versionCode is already recorded; reconcile instead of replaying')
 
 
-def record_package(pending, artifact, job_id, store, *, plan=None):
+def record_package(pending, artifact, job_id, store, *, plan=None, replay_only=False):
     key = records.allocation(archive.APPLICATION_ID, pending['version'], pending['build'])
     payload = {'origin': pending['origin'], 'package_job_id': job_id, 'artifact_id': artifact['id'],
                'artifact_digest': artifact['digest'], 'artifact_name': artifact['name'],
@@ -1089,8 +1146,13 @@ def record_package(pending, artifact, job_id, store, *, plan=None):
         payload['package_admission'] = admission
     existing = store.read('package', key)
     if existing is not None:
-        require(existing == payload, 'Existing package record does not match this sealed artifact')
+        require(records.canonical(existing) == records.canonical(payload),
+                'Existing package record does not match this sealed artifact')
+        if replay_only:
+            authorize_package_source(identity, admission, phase='recording')
         return existing
+    require(not replay_only, 'Existing package record is required to replay the Android receipt')
+
     def authorize_create():
         require(store.read('vm-handoff', key) is None, 'VersionCode is reserved for VM signing')
         authorize_package_source(identity, admission, phase='recording')
@@ -1119,9 +1181,26 @@ def register_uploaded_package(plan, store):
     name = f'android-package-{run_id}-1'
     artifact = {'id': artifact_id, 'name': name, 'digest': 'sha256:' + digest}
     certificate = verifier.normalize_certificate(os.environ['AEGIS_ANDROID_CERT_SHA256'])
-    if not isolated:
+    key = records.allocation(archive.APPLICATION_ID, plan['version'], plan['build'])
+    replay = not isolated and store.read('package', key) is not None
+    if isolated:
+        staging_root = ROOT
+    elif replay:
+        compile_job = release._successful_job(run, release.PREFIXES[run['path']] + 'compile')
+        runner = os.environ.get('RUNNER_NAME')
+        runner_id = job.get('runner_id')
+        require(runner and job.get('runner_name') == compile_job.get('runner_name') == runner
+                and release.is_id(runner_id) and compile_job.get('runner_id') == runner_id,
+                'Android receipt replay requires the same runner as compile and package')
+        # Retirement removes the tool and its private storage may be offline.
+        try:
+            staging_root = site_locks.trusted_build_directory(Path(tempfile.gettempdir()))
+        except (OSError, ValueError):
+            staging_root = site_locks.trusted_build_directory(Path('/tmp'))
+    else:
         registered, output = producer_output(run_id)
-    with tempfile.TemporaryDirectory(prefix='aegis-android-record-', dir=ROOT if isolated else None) as temp:
+        staging_root = local_package_staging_root()
+    with tempfile.TemporaryDirectory(prefix='aegis-android-record-', dir=staging_root) as temp:
         bundle = Path(temp) / 'package.zip'
         directory = Path(temp) / 'package'
         release.download_package_artifact(run_id, artifact['id'], bundle, expected_digest=artifact['digest'])
@@ -1136,20 +1215,23 @@ def register_uploaded_package(plan, store):
         require(all(manifest.get(field) == plan[field] for field in ('version', 'build', 'profile')),
                 'Downloaded Android package differs from the admitted product')
         aab = directory / archive.asset_names(plan['version'], plan['build'])[0]
-        if not isolated:
+        if replay:
+            require('build' not in manifest['details'], 'Android receipt replay requires a same-runner package')
+        elif not isolated:
             with site_locks.chromium_site_lock(registered, exclusive=False, inspect_git=False) as lock_fd:
                 record = retained_producer_snapshot(registered, output)
                 jar = build_snapshots.stage_retained_bundletool(
                     record, Path(temp) / 'bundletool.jar', site=registered, output=output, descriptor=lock_fd)
                 site_locks.check_site_lock(registered, lock_fd)
-        # Certificate verification also starts Java. Admit the local tool first.
+        # For a new local record, admit the retained tool before starting Java.
         require(verifier.certificate_sha256(aab) == manifest['details']['certificateSha256'] == certificate,
                 'Downloaded App Bundle certificate differs from the pinned upload key')
-        if isolated:
-            _, jar = signer_assets()
-        verify_manifest_with_jar(jar, aab, plan['build'], plan['version'])
+        if not replay:
+            if isolated:
+                _, jar = signer_assets()
+            verify_manifest_with_jar(jar, aab, plan['build'], plan['version'])
     pending = {'origin': origin, 'profile': manifest['profile'], 'version': manifest['version'], 'build': manifest['build']}
-    return record_package(pending, artifact, job['id'], store, plan=plan)
+    return record_package(pending, artifact, job['id'], store, plan=plan, replay_only=replay)
 
 
 def approved_package(plan, store):

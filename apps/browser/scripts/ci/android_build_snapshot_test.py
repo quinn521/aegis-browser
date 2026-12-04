@@ -45,6 +45,7 @@ def write_generated_files(job):
         path.parent.mkdir(parents=True, exist_ok=True)
         data = GCLIENT_ARGS_BYTES if name == GCLIENT_ARGS else f'fixture for {name}\n'.encode()
         path.write_bytes(data)
+        path.chmod(0o644)
         generated[name] = hashlib.sha256(data).hexdigest()
     return generated
 
@@ -392,6 +393,7 @@ class SnapshotTests(unittest.TestCase):
             origin = job / 'origin.json'
             origin.write_text(json.dumps({**binding, 'site': str(site), 'syncAdmission': admission,
                                           'buildProfile': 'apk'}))
+            origin.chmod(0o600)
             snapshots.seal_private_inputs(job, inputs)
             record = record_snapshot(site, output, job, inputs)
             registry = registry_path(site, output, storage)
@@ -886,7 +888,8 @@ class SnapshotTests(unittest.TestCase):
                 retained_snapshot(site, output, storage)
             retire_snapshot(site, output, storage, '41', 'a' * 40, None)
             retire_snapshot(site, output, storage, '41', 'a' * 40, None)
-            self.assertEqual(list(storage.iterdir()), [])
+            self.assertEqual(list(storage.iterdir()), list(storage.glob('.aegis-private-volume-*')))
+            self.assertEqual(len(list(storage.iterdir())), 1)
 
     def publish_snapshot_fixture(self, root, *, profile='apk', bound=True, product_commit='c' * 40):
         storage = root / 'private'
@@ -1156,7 +1159,105 @@ class SnapshotTests(unittest.TestCase):
             shutil.rmtree(retiring / 'src')  # Simulate an interrupted removal of the renamed tree.
             retire_snapshot(*arguments, '41', product, None)
             retire_snapshot(*arguments, '41', product, None)
+            witness, = fixture.storage.glob('.aegis-private-volume-*')
+            self.assertEqual(list(fixture.storage.iterdir()), [witness])
+
+    def test_retired_snapshot_retries_on_original_volume_after_site_alias_changes(self):
+        from android_cipd import chromium_site_lock
+
+        with tempfile.TemporaryDirectory() as directory, self.synthetic_protected_coordination():
+            root = Path(directory).resolve()
+            fixture = self.publish_snapshot_fixture(root, profile='aab')
+            product = fixture.admission['productCommit']
+            (fixture.job / 'src/out' / fixture.output.name / '.aegis-build-owner').write_text(f'41\n{product}\n')
+            site = fixture.site.rename(root / 'current-site')
+            self.assertFalse(fixture.site.exists())
+            output = site / 'src/out' / fixture.output.name
+            arguments = site, output, fixture.storage
+            binding_marker = fixture.storage / snapshots.storage_marker(fixture.inputs['privateStorage'])
+            ticket = registry_path(*arguments).with_suffix('.retiring.json')
+            unlink, fsync = os.unlink, os.fsync
+
+            def interrupt_ticket(name, *args, **kwargs):
+                if name == ticket.name:
+                    raise InterruptedError('before removing private retiring record')
+                return unlink(name, *args, **kwargs)
+
+            def interrupt_marker_sync(fd):
+                if os.path.samestat(os.fstat(fd), fixture.storage.stat()) and not binding_marker.exists():
+                    raise InterruptedError('after removing private binding marker')
+                fsync(fd)
+
+            with chromium_site_lock(site, exclusive=True, inspect_git=False) as lease:
+                for boundary, operation in ((interrupt_ticket, 'unlink'), (interrupt_marker_sync, 'fsync')):
+                    with (self.subTest(boundary=operation), patch.object(os, operation, side_effect=boundary),
+                          self.assertRaises(InterruptedError)):
+                        retire_snapshot(*arguments, '41', product, lease)
+                    proof = snapshots.private_retirement_preflight(*arguments)
+                    self.assertTrue(proof['retired'])
+                    self.assertFalse(fixture.job.exists())
+                    self.assertEqual(ticket.exists(), operation == 'unlink')
+                    self.assertEqual(binding_marker.exists(), operation == 'unlink')
+                    original = fixture.storage.rename(root / 'original-private')
+                    with self.assertRaisesRegex(ValueError, 'Restore the original AEGIS_ANDROID_PRIVATE_BUILD_ROOT'):
+                        retire_snapshot(*arguments, '41', product, lease)
+                    fixture.storage.mkdir(mode=0o700)
+                    with self.assertRaisesRegex(ValueError, 'original private storage volume'):
+                        retire_snapshot(*arguments, '41', product, lease)
+                    self.assertEqual(list(fixture.storage.iterdir()), [])
+                    self.assertEqual((original / ticket.name).exists(), operation == 'unlink')
+                    fixture.storage.rmdir()
+                    original.rename(fixture.storage)
+                self.assertEqual(retire_snapshot(*arguments, '41', product, lease), proof)
+                witness, = fixture.storage.glob('.aegis-private-volume-*')
+                self.assertEqual(list(fixture.storage.iterdir()), [witness])
+
+    def test_legacy_retired_snapshot_requires_surviving_original_binding(self):
+        with tempfile.TemporaryDirectory() as directory, self.synthetic_protected_coordination():
+            root = Path(directory).resolve()
+            fixture = self.publish_snapshot_fixture(root, profile='aab')
+            arguments = fixture.site, fixture.output, fixture.storage
+            product = fixture.admission['productCommit']
+            proof = snapshots.private_retirement_preflight(*arguments)
+            # The previous format persisted the retired flag before removing the job binding.
+            shutil.rmtree(fixture.job)
+            registry_path(*arguments).unlink()
+            snapshots.write_private_provenance(fixture.site, fixture.output, {**proof, 'retired': True})
+            marker = fixture.storage / snapshots.storage_marker(fixture.inputs['privateStorage'])
+            saved = marker.rename(root / 'saved-binding')
+            with self.assertRaisesRegex(ValueError, 'original marker'):
+                retire_snapshot(*arguments, '41', product, None)
             self.assertEqual(list(fixture.storage.iterdir()), [])
+            saved.rename(marker)
+            self.assertTrue(retire_snapshot(*arguments, '41', product, None)['retired'])
+            self.assertFalse(marker.exists())
+            self.assertTrue(retire_snapshot(*arguments, '41', product, None)['retirement']['storage'])
+
+    def test_registry_only_retirement_retains_the_old_key_across_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, storage = root / 'old-site', root / 'private'
+            (site / ('.aegis-producer-site-' + 'a' * 32)).mkdir(parents=True)
+            storage.mkdir(mode=0o700)
+            job = storage / 'android-build-legacy'
+            job.mkdir(mode=0o700)
+            output = site / 'src/out/AegisAndroidDelivery-41-1'
+            private_out = job / 'src/out' / output.name
+            private_out.mkdir(parents=True)
+            product = 'a' * 40
+            (private_out / '.aegis-build-owner').write_text(f'41\n{product}\n')
+            registry = registry_path(site, output, storage, legacy=True)
+            snapshots.write_private_record(registry, {'site': str(site), 'output': str(output), 'job': str(job),
+                                                      'privateOutput': str(private_out), 'verified': {}})
+            with (patch.object(shutil, 'rmtree', side_effect=InterruptedError('private removal interrupted')),
+                  self.assertRaises(InterruptedError)):
+                retire_snapshot(site, output, storage, '41', product, None)
+            self.assertTrue(registry.with_suffix('.retiring.json').is_file())
+            live_site = site.rename(root / 'current-site')
+            live_output = live_site / output.relative_to(site)
+            self.assertTrue(retire_snapshot(live_site, live_output, storage, '41', product, None)['retired'])
+            witness, = storage.glob('.aegis-private-volume-*')
+            self.assertEqual(list(storage.iterdir()), [witness])
 
     def test_retained_bundletool_stages_only_the_sealed_physical_jar(self):
         with tempfile.TemporaryDirectory() as directory, self.synthetic_protected_coordination():
@@ -1455,7 +1556,9 @@ class SnapshotTests(unittest.TestCase):
                   'sourceInode': admission['sourceInode'], 'donorHead': admission['donorHead'],
                   'privateSourceDevice': private.st_dev, 'privateSourceInode': private.st_ino,
                   'syncAdmission': admission, 'buildProfile': profile}
-        (job / 'origin.json').write_text(json.dumps(origin))
+        context = job / 'origin.json'
+        context.write_text(json.dumps(origin))
+        context.chmod(0o600)
         identities = {'chromiumBase': admission['chromiumBase'], **snapshots.source_identity(job)}
         binding = {**snapshots.receipt_admission_binding(admission), **identities,
                    'privateSourceDevice': private.st_dev, 'privateSourceInode': private.st_ino, 'schemaVersion': 1}
@@ -1484,6 +1587,7 @@ class SnapshotTests(unittest.TestCase):
                 jar = args[-1] / snapshots.BUNDLETOOL_JAR
                 jar.parent.mkdir(parents=True)
                 jar.write_bytes(BUNDLETOOL_BYTES)
+                jar.chmod(0o600)
             return inventory
 
         return SimpleNamespace(site=site, admission=admission, job=job, origin=origin, identities=identities,
@@ -2124,7 +2228,7 @@ class SnapshotTests(unittest.TestCase):
             root = Path(directory).resolve()
             fixture = self.private_fixture(root)
             depot_tools = root / 'depot tools'
-            depot_tools.mkdir()
+            depot_tools.mkdir(mode=0o755)
             alias = root / 'depot-tools-alias'
             alias.symlink_to(depot_tools, target_is_directory=True)
             output = fixture.site / 'src/out/AegisAndroid'
@@ -2171,7 +2275,9 @@ class SnapshotTests(unittest.TestCase):
             payload = job / relative
             payload.mkdir(parents=True)
             (payload / 'sealed_tool_probe.py').write_bytes(b'VALUE = 486\n')
-            (job / 'origin.json').write_text('{}')
+            origin = job / 'origin.json'
+            origin.write_text('{}')
+            origin.chmod(0o600)
             inputs = {'privateCipdPayloadSha256': payload_digest(job, [relative])}
             command = [sys.executable, '-S', '-c',
                        'import sys; sys.path.insert(0, sys.argv[1]); import sealed_tool_probe; '
@@ -2687,8 +2793,10 @@ ensure_depot_tools_on_path() { :; }
             driver = {'git': Mock(return_value='c' * 40), 'ANDROID_PRIVATE_INPUTS_API': 2,
                       'admit_android_sync': Mock(), 'verify_android_private_deps': validator,
                       'verify_android_private_gcs': Mock(side_effect=stage_gcs)}
-            (job / 'origin.json').write_text(json.dumps({**binding, 'site': '/registered', 'donorHead': 'e' * 40,
-                                                        'syncAdmission': admission, 'buildProfile': 'apk'}))
+            origin = job / 'origin.json'
+            origin.write_text(json.dumps({**binding, 'site': '/registered', 'donorHead': 'e' * 40,
+                                          'syncAdmission': admission, 'buildProfile': 'apk'}))
+            origin.chmod(0o600)
             required = {'src/buildtools/linux64': [{'package': 'fixture/gn', 'instance_id': 'fixture-instance'}]}
             packages = [{'directory': 'src/buildtools/linux64', 'package': 'fixture/gn',
                          'instance': 'fixture-instance', 'files': 1}]

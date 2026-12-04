@@ -443,9 +443,8 @@ def create_snapshot(site, parent, *, profile='apk', minimum_free_gib=80, admissi
     return job
 
 
-def registry_path(site, output, parent):
-    coordination = site_coordination(Path(site))
-    if coordination != Path(site):
+def registry_path(site, output, parent, *, legacy=False):
+    if not legacy and site_coordination(Path(site)) != Path(site):
         name = Path(output).name
         if name in ('', '.', '..'):
             raise ValueError('Invalid Android output record name')
@@ -533,6 +532,47 @@ def validate_storage_binding(job, binding, source_inode, *, removing=False):
         raise ValueError('Private storage binding requires its original marker and physical directories') from error
 
 
+def private_retirement_volume(site, root, root_fd, witness=None):
+    """A reusable volume marker outlives all per-job entries on this site."""
+    prefix = '.aegis-private-volume-' + site_coordination_id(Path(site)) + '-'
+    error = 'Private retirement requires its original private storage volume'
+    root_entry = os.fstat(root_fd)
+    if witness is None:
+        # Called under the site's exclusive lease, with the old job or binding verified.
+        names = [name for name in os.listdir(root_fd) if name.startswith(prefix)]
+        if not names:
+            name = prefix + secrets.token_hex(16)
+            os.mkdir(name, 0o700, dir_fd=root_fd)
+            names.append(name)
+        if len(names) != 1 or not is_digest(names[0][len(prefix):], 32):
+            raise ValueError(error)
+        nonce = names[0][len(prefix):]
+    else:
+        if not isinstance(witness, dict) or not is_digest(witness.get('nonce'), 32):
+            raise ValueError(error)
+        nonce = witness['nonce']
+    marker = prefix + nonce
+    require_storage_mount(root, root / marker)
+    try:
+        with open_directory(marker, parent=root_fd) as marker_fd:
+            entry = os.fstat(marker_fd)
+            actual = {'nonce': nonce, 'rootInode': root_entry.st_ino, 'markerInode': entry.st_ino}
+            if (root_entry.st_uid != os.geteuid() or root_entry.st_mode & 0o077
+                    or entry.st_dev != root_entry.st_dev or entry.st_uid != os.geteuid()
+                    or entry.st_mode & 0o077 or os.listdir(marker_fd)
+                    or (witness is not None and actual != witness)):
+                raise ValueError(error)
+            if witness is None:
+                os.fsync(marker_fd)
+                os.fsync(root_fd)
+            if (not os.path.samestat(root_entry, root.lstat())
+                    or not os.path.samestat(entry, os.stat(marker, dir_fd=root_fd, follow_symlinks=False))):
+                raise ValueError(error)
+    except OSError as cause:
+        raise ValueError(error) from cause
+    return actual
+
+
 def private_provenance_path(site, output):
     name = Path(output).name
     if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]*', name):
@@ -601,9 +641,20 @@ def private_retirement_preflight(site, output, parent):
         site_coordination(Path(site), required=True, protected=True)
     if not parent:
         raise ValueError('Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT for this private Android delivery, then retry retirement')
-    root = private_job_directory(Path(parent))
+    try:
+        root = private_job_directory(Path(parent))
+    except FileNotFoundError as error:
+        raise ValueError('Restore the original AEGIS_ANDROID_PRIVATE_BUILD_ROOT before retirement') from error
     if str(root) != record['privateRoot']:
         raise ValueError('Restore the original AEGIS_ANDROID_PRIVATE_BUILD_ROOT before retirement')
+    if 'retirement' in record:
+        retirement = record['retirement']
+        if (not isinstance(retirement, dict) or not isinstance(retirement.get('runId'), str)
+                or not is_digest(retirement.get('productCommit'), 40)
+                or not isinstance(retirement.get('storage'), dict)):
+            raise ValueError('Invalid private retirement proof')
+        with open_directory(root, expected=root.lstat()) as root_fd:
+            private_retirement_volume(site, root, root_fd, retirement['storage'])
     return record
 
 
@@ -632,11 +683,13 @@ def private_output_selector(site, source, output):
     return canonical
 
 
-def finish_private_retirement(site, output):
+def finish_private_retirement(site, output, *, directory_fd):
     path = private_provenance_path(site, output)
-    if os.path.lexists(path):
-        path.unlink()
-        flush_directory(path.parent)
+    try:
+        os.unlink(path.name, dir_fd=directory_fd)
+    except FileNotFoundError:
+        return
+    os.fsync(directory_fd)
 
 
 def record_snapshot(site, output, job, verified):
@@ -731,13 +784,38 @@ def validate_retained_seal(job, inputs, *, recorded_site, profile=None):
     return admission, source_tuple
 
 
+def require_snapshot_selector(site, output, record):
+    if record.get('siteId') is not None:
+        if record['siteId'] != site_coordination_id(Path(site)) or record['outputName'] != Path(output).name:
+            raise ValueError('Snapshot record belongs to another site or output')
+    elif record['site'] != str(site) or record['output'] != str(output):
+        raise ValueError('Snapshot record belongs to another output')
+
+
+def retirement_registry_path(site, output, parent, provenance):
+    path = registry_path(site, output, parent)
+    publication = (provenance or {}).get('publication', {})
+    if publication.get('siteId') is not None:
+        return path
+    # Registry-only jobs used a path-derived key. After migration, the protected
+    # publication preserves that key even if the old site alias disappears.
+    legacy = registry_path(publication.get('site', site), publication.get('output', output), parent, legacy=True)
+    if legacy != path and any(os.path.lexists(entry) for entry in (legacy, legacy.with_suffix('.retiring.json'))):
+        if any(os.path.lexists(entry) for entry in (path, path.with_suffix('.retiring.json'))):
+            raise ValueError('Ambiguous private Android retirement registry')
+        return legacy
+    return path
+
+
 def retained_snapshot(site, output, parent, *, descriptor=None, retiring_legacy=False, verify_gcs_payloads=True):
     """Resolve a build-owned record without trusting public sidecar files."""
     provenance = private_retirement_preflight(site, output, parent)
     if provenance is None and not retiring_legacy:
         raise ValueError('Private Android output requires live retained provenance')
-    path = registry_path(site, output, parent)
-    if os.path.lexists(path.with_suffix('.retiring.json')) or (provenance and provenance['retired']):
+    path = (retirement_registry_path(site, output, parent, provenance) if retiring_legacy
+            else registry_path(site, output, parent))
+    if (os.path.lexists(path.with_suffix('.retiring.json'))
+            or (provenance and (provenance['retired'] or ('retirement' in provenance and not retiring_legacy)))):
         raise ValueError('Private Android output is being retired')
     publication = provenance.get('publication') if provenance is not None else None
     if publication is not None and not os.path.lexists(path):
@@ -746,11 +824,9 @@ def retained_snapshot(site, output, parent, *, descriptor=None, retiring_legacy=
         record = read_private_record(path)
         if publication is not None and record != publication:
             raise ValueError('Private registry differs from the retained job provenance')
-    if record.get('siteId') is not None:
-        if record['siteId'] != site_coordination_id(Path(site)) or record['outputName'] != Path(output).name:
-            raise ValueError('Snapshot record belongs to another site or output')
-    elif record['site'] != str(site) or record['output'] != str(output):
-        raise ValueError('Snapshot record belongs to another output')
+    historical_selector = retiring_legacy and provenance and 'retirement' in provenance and publication == record
+    if record.get('siteId') is not None or not historical_selector:
+        require_snapshot_selector(site, output, record)
     name = record.get('jobName', Path(record['job']).name)
     if provenance is not None and name != provenance['jobName']:
         raise ValueError('Private registry differs from the retained job provenance')
@@ -788,97 +864,128 @@ def retained_snapshot(site, output, parent, *, descriptor=None, retiring_legacy=
     return {**record, 'job': str(job), 'privateOutput': str(private_out)}
 
 
-def remove_storage_marker(job, inputs):
-    marker = job.parent / storage_marker(inputs['privateStorage'])
-    if os.path.lexists(marker):
-        validate_storage_binding(job, inputs['privateStorage'], inputs['privateSourceInode'], removing=True)
-        marker.rmdir()
-        flush_directory(job.parent)
-
-
 def retire_snapshot(site, output, parent, run_id, product_commit, descriptor):
     """Remove only a recorded delivery's authenticated private job, retryably."""
     check_site_lock(site, descriptor)
     provenance = private_retirement_preflight(site, output, parent)
     parent = private_job_directory(Path(parent))
-    path = registry_path(site, output, parent)
+    root_entry = parent.lstat()
+    path = retirement_registry_path(site, output, parent, provenance)
     retiring_record = path.with_suffix('.retiring.json')
-    proof = {'runId': str(run_id), 'productCommit': product_commit}
-    publication = provenance.get('publication') if provenance else None
-    bound = provenance is not None and provenance['schemaVersion'] == 2
-    if not os.path.lexists(path) and not os.path.lexists(retiring_record):
-        if provenance is None:
-            return
-        if provenance['retired']:
-            if bound:
-                job = parent / ('.' + provenance['jobName'] + '.retiring')
-                remove_storage_marker(job, publication['verified'])
-            return
-        if publication is None:
-            raise ValueError('Private delivery lacks its retained registry; restore private storage before retrying')
-    if os.path.lexists(retiring_record):
+    owner = {'runId': str(run_id), 'productCommit': product_commit}
+    publication = (provenance or {}).get('publication')
+    retired = bool(provenance and provenance['retired'])
+    prepared = (provenance or {}).get('retirement')
+    has_registry, has_ticket = map(os.path.lexists, (path, retiring_record))
+    bound = bool(provenance and provenance['schemaVersion'] == 2)
+    if prepared and prepared != {**owner, 'storage': prepared['storage']}:
+        raise ValueError('Private retirement belongs to another producer')
+    if has_ticket:
         record = read_private_record(retiring_record)
-        if record.get('retirement') != proof:
+        if record.pop('retirement', None) != owner:
             raise ValueError('Private retirement belongs to another producer')
+    elif retired:
+        record = publication
     else:
-        record = retained_snapshot(site, output, parent, retiring_legacy=True)
+        if publication is None and not has_registry:
+            if provenance is None:
+                return None
+            raise ValueError('Private delivery lacks its retained registry; restore private storage before retrying')
+        record = retained_snapshot(site, output, parent, descriptor=descriptor, retiring_legacy=True)
         marker = Path(record['privateOutput']) / '.aegis-build-owner'
         if marker.is_symlink() or not marker.is_file() or marker.read_text() != f'{run_id}\n{product_commit}\n':
             raise ValueError('Private retirement lacks the matching producer marker')
-        record['retirement'] = proof
-        temporary_fd, temporary = tempfile.mkstemp(prefix='.retirement-', dir=parent)
-        try:
-            with os.fdopen(temporary_fd, 'w', encoding='utf-8') as stream:
-                json.dump(record, stream)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, retiring_record)
-            flush_directory(parent)
-        finally:
-            if os.path.lexists(temporary):
-                os.unlink(temporary)
-    name = record.get('jobName')
+    if record is None:
+        raise ValueError('Cannot verify the original private storage for legacy retirement; restore its retained records')
+    if publication is not None and record != publication:
+        raise ValueError('Private retirement differs from the protected publication')
+    if record.get('siteId') is not None or prepared is None or publication is None:
+        require_snapshot_selector(site, output, record)
+    name = record.get('jobName', Path(record['job']).name)
+    if (not isinstance(name, str) or not re.fullmatch('android-build-[A-Za-z0-9_-]+', name)
+            or record['job'] != str(parent / name)
+            or record['privateOutput'] != str(parent / name / 'src/out' / Path(output).name)):
+        raise ValueError('Private retirement requires a generated build-job name')
     if provenance is not None and name != provenance['jobName']:
         raise ValueError('Private registry differs from the retained job provenance')
-    if not isinstance(name, str) or not re.fullmatch('android-build-[A-Za-z0-9_-]+', name):
-        raise ValueError('Private retirement requires a generated build-job name')
     original, retiring = parent / name, parent / ('.' + name + '.retiring')
-    if 'privateStorage' in record['verified'] or bound:
-        if not bound or {key: value for key, value in record.items() if key != 'retirement'} != publication:
-            raise ValueError('Private retirement differs from the protected publication')
-        inputs = publication['verified']
-        require_storage_mount(parent, path, retiring_record, original, retiring)
-        if os.path.lexists(original):
-            validate_storage_binding(original, inputs['privateStorage'], inputs['privateSourceInode'])
-        else:
-            validate_storage_binding(retiring, inputs['privateStorage'], inputs['privateSourceInode'], removing=True)
-    if os.path.lexists(original) and os.path.lexists(retiring):
+    require_storage_mount(parent, path, retiring_record, original, retiring)
+    has_job, has_tree = map(os.path.lexists, (original, retiring))
+    if (has_job and has_tree) or (retired and (has_job or has_tree or has_registry)):
         raise ValueError('Ambiguous private retirement job')
-    if os.path.lexists(path):
-        current = read_private_record(path)
-        if current.get('jobName') != name or (bound and current != publication):
-            raise ValueError('Private build registry changed during retirement')
-        path.unlink()
-    if os.path.lexists(original):
-        private_job_directory(original)
-        original.rename(retiring)
-        flush_directory(parent)
-    if os.path.lexists(retiring):
-        private_job_directory(retiring)
-        for folder, directories, _ in os.walk(retiring, followlinks=False):
-            folder = Path(folder)
-            if folder.lstat().st_uid != os.geteuid():
-                raise ValueError('Private retirement encountered another account owner')
-            folder.chmod(0o700)
-        shutil.rmtree(retiring)
-    flush_directory(parent)
-    check_site_lock(site, descriptor)
-    if provenance is not None:
-        write_private_provenance(site, output, {**provenance, 'retired': True})
-    retiring_record.unlink()
-    flush_directory(parent)
+    inputs = record['verified']
+    if bound != ('privateStorage' in inputs):
+        raise ValueError('Private retirement requires the protected storage binding')
+    binding_marker = None
     if bound:
-        remove_storage_marker(retiring, publication['verified'])
+        binding = inputs['privateStorage']
+        binding_marker = parent / storage_marker(binding)
+        if not retired or prepared is None or os.path.lexists(binding_marker):
+            validate_storage_binding(original if has_job else retiring, binding, inputs['privateSourceInode'],
+                                     removing=not has_job)
+    elif retired and prepared is None and not has_ticket:
+        raise ValueError('Cannot verify the original private storage for legacy retirement; restore its retained records')
+
+    with open_directory(parent, expected=root_entry) as root_fd:
+        if prepared is None:
+            storage = private_retirement_volume(site, parent, root_fd)
+            prepared = {**owner, 'storage': storage}
+            provenance = {**(provenance or {}), 'schemaVersion': 2 if bound else 1, 'outputName': Path(output).name,
+                          'privateRoot': str(parent), 'jobName': name, 'publication': record,
+                          'retired': retired, 'retirement': prepared}
+            check_site_lock(site, descriptor)
+            write_private_provenance(site, output, provenance)
+        else:
+            # A visible write from a failed attempt may still need its parent synced.
+            flush_directory(private_provenance_path(site, output).parent)
+
+        def check_volume():
+            check_site_lock(site, descriptor)
+            require_storage_mount(parent, path, retiring_record, original, retiring)
+            private_retirement_volume(site, parent, root_fd, prepared['storage'])
+
+        check_volume()
+        if not retired:
+            if not has_ticket:
+                write_private_record(retiring_record, {**record, 'retirement': owner})
+            else:
+                os.fsync(root_fd)
+            check_volume()
+            if has_registry:
+                if read_private_record(path) != record:
+                    raise ValueError('Private build registry changed during retirement')
+                os.unlink(path.name, dir_fd=root_fd)
+            if has_job:
+                if private_job_directory(original) != original:
+                    raise ValueError('Private retirement requires a physical job directory')
+                os.rename(original.name, retiring.name, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+                os.fsync(root_fd)
+            if has_job or has_tree:
+                if private_job_directory(retiring) != retiring:
+                    raise ValueError('Private retirement requires a physical job directory')
+                for _, _, _, directory_fd in os.fwalk(retiring.name, dir_fd=root_fd, follow_symlinks=False):
+                    if os.fstat(directory_fd).st_uid != os.geteuid():
+                        raise ValueError('Private retirement encountered another account owner')
+                    os.fchmod(directory_fd, 0o700)
+                shutil.rmtree(retiring.name, dir_fd=root_fd)
+            os.fsync(root_fd)
+            check_volume()
+            provenance = {**provenance, 'retired': True}
+            write_private_provenance(site, output, provenance)
+
+        check_volume()
+        if has_ticket or not retired:
+            os.unlink(retiring_record.name, dir_fd=root_fd)
+        os.fsync(root_fd)  # The job and retiring record must be durable before removing the job marker.
+        check_volume()
+        if binding_marker is not None and os.path.lexists(binding_marker):
+            validate_storage_binding(retiring, binding, inputs['privateSourceInode'], removing=True)
+            check_volume()
+            os.rmdir(binding_marker.name, dir_fd=root_fd)
+        if binding_marker is not None:
+            os.fsync(root_fd)  # Also sync a prior attempt's visible marker removal.
+        check_volume()
+    return provenance
 
 
 def read_private_context(job):
@@ -1389,7 +1496,8 @@ def stage_retained_bundletool(record, destination, *, site, output, descriptor=N
         raise ValueError('Snapshot record belongs to another site or output')
     job = Path(record['job'])
     provenance = private_retirement_preflight(site, output, job.parent)
-    if provenance is None or provenance['retired'] or provenance.get('publication') != record:
+    if (provenance is None or provenance['retired'] or 'retirement' in provenance
+            or provenance.get('publication') != record):
         raise ValueError('Retained AAB requires its protected publication')
     registry = registry_path(site, output, job.parent)
     if os.path.lexists(registry.with_suffix('.retiring.json')):
