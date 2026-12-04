@@ -37,22 +37,21 @@ test('the fork weekly workflow is byte-identical to the pre-cutover workflow', (
   assert.notEqual(workflowPath, legacyWorkflowPath);
 });
 
-test('upstream main refreshes by manual dispatch or on the three-day UTC cadence after cutover', t => {
-  const {cadence, refresh} = workflow.jobs;
-  assert.equal(cadence.if, expression("github.repository == 'gcsagroup/aegis-browser' && github.ref == 'refs/heads/main'"));
-  assert.deepEqual(workflow.on, {schedule: [{cron: '23 4 * * *'}], workflow_dispatch: null});
+test('upstream main refreshes by manual dispatch or every Monday UTC after cutover', t => {
+  const {cutover, refresh} = workflow.jobs;
+  assert.equal(cutover.if, expression("github.repository == 'gcsagroup/aegis-browser' && github.ref == 'refs/heads/main'"));
+  assert.deepEqual(workflow.on, {schedule: [{cron: '23 4 * * 1'}], workflow_dispatch: null});
   assert.deepEqual(workflow.permissions, {});
-  assert.deepEqual(cadence.permissions, {actions: 'read'});
-  assert.equal(cadence.steps[0].env.GH_TOKEN, expression('github.token'));
-  assert.equal(refresh.needs, 'cadence');
-  assert.equal(refresh.if, expression("needs.cadence.outputs.due == 'true'"));
+  assert.equal(cutover.permissions, undefined);
+  assert.deepEqual(cutover.outputs, {ready: expression('steps.cutover.outputs.ready')});
+  assert.equal(refresh.needs, 'cutover');
+  assert.equal(refresh.if, expression("needs.cutover.outputs.ready == 'true'"));
   assert.deepEqual(refresh.permissions, {contents: 'read'});
   assert.equal(refresh.steps[0].with['persist-credentials'], false);
   assert.match(refresh.steps.find(step => step.id === 'refresh').run,
     /ios-refresh-geosite\.py[\s\S]*git diff --quiet[\s\S]*test_ios_geosite_release\.py[\s\S]*third_party_notices\.py check/u);
 
   const root = workspace(t);
-  writeFileSync(join(root, 'date'), '#!/bin/sh\nprintf "%s\\n" "$RUNNER_SECONDS"\n', {mode: 0o755});
   writeFileSync(join(root, 'curl'), [
     '#!/bin/sh',
     'printf "%s\\n" "$*" >> "$LEGACY_CALLS"',
@@ -61,105 +60,54 @@ test('upstream main refreshes by manual dispatch or on the three-day UTC cadence
     'exit "$LEGACY_API_STATUS"',
     '',
   ].join('\n'), {mode: 0o755});
-  writeFileSync(join(root, 'gh'), [
-    '#!/bin/sh',
-    'printf "%s\\n" "$*" >> "$API_CALLS"',
-    '[ "$GH_TOKEN" = read-fixture ] || exit 1',
-    '[ "$*" = "api --hostname github.com --method GET repos/gcsagroup/aegis-browser/actions/runs/123" ] || exit 1',
-    'cat "$RUN_RESPONSE"',
-    'exit "$API_STATUS"',
-    '',
-  ].join('\n'), {mode: 0o755});
   const output = join(root, 'output');
-  const response = join(root, 'run.json');
   const legacyResponse = join(root, 'legacy.json');
-  const apiCalls = join(root, 'api-calls');
   const legacyCalls = join(root, 'legacy-calls');
-  const sha = 'a'.repeat(40);
-  const metadata = date => ({
-    id: 123, repository: {id: 1, full_name: upstream}, event: 'schedule', path: workflowPath,
-    head_branch: 'main', head_sha: sha, created_at: date + 'T04:23:00Z',
-  });
-  const evaluate = (run, {event = 'schedule', attempt = 1, runnerDate = run.created_at, apiStatus = 0,
-    legacy = {path: legacyWorkflowPath, state: 'disabled_manually'}, legacyApiStatus = 0} = {}) => {
+  const evaluate = ({event = 'schedule', legacy = {path: legacyWorkflowPath, state: 'disabled_manually'},
+    legacyApiStatus = 0} = {}) => {
     writeFileSync(output, '');
-    writeFileSync(response, JSON.stringify(run));
     writeFileSync(legacyResponse, JSON.stringify(legacy));
-    writeFileSync(apiCalls, '');
     writeFileSync(legacyCalls, '');
-    const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', cadence.steps[0].run], {
+    const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', cutover.steps[0].run], {
       encoding: 'utf8',
       env: {PATH: root + ':' + process.env.PATH, GITHUB_EVENT_NAME: event, GITHUB_OUTPUT: output,
-        GITHUB_REPOSITORY: upstream, GITHUB_REPOSITORY_ID: '1', GITHUB_RUN_ID: '123', GITHUB_SHA: sha,
-        GITHUB_RUN_ATTEMPT: String(attempt), GH_TOKEN: 'read-fixture', RUN_RESPONSE: response, API_CALLS: apiCalls,
-        API_STATUS: String(apiStatus), RUNNER_SECONDS: String(Date.parse(runnerDate) / 1000),
         LEGACY_RESPONSE: legacyResponse, LEGACY_CALLS: legacyCalls, LEGACY_API_STATUS: String(legacyApiStatus)},
     });
-    return {...result, output: readFileSync(output, 'utf8'), calls: readFileSync(apiCalls, 'utf8'),
-      legacyCalls: readFileSync(legacyCalls, 'utf8')};
+    return {...result, output: readFileSync(output, 'utf8'), legacyCalls: readFileSync(legacyCalls, 'utf8')};
   };
-  const dates = ['2028-02-26', '2028-02-27', '2028-02-28', '2028-02-29', '2028-03-01', '2028-03-02', '2028-03-03'];
-  const days = dates.map(date => {
-    const result = evaluate(metadata(date));
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.legacyCalls !== '', result.output === 'due=true\n');
-    return result.output;
-  });
-  assert.deepEqual(days, ['due=true\n', '', '', 'due=true\n', '', '', 'due=true\n']);
 
-  for (const [date, rerunDate, expected] of [
-    ['2028-02-26', '2028-02-27', 'due=true\n'],
-    ['2028-02-28', '2028-02-29', ''],
-  ]) {
-    const runnerDate = rerunDate + 'T04:23:00Z';
-    const rerun = evaluate({...metadata(date), run_attempt: 2, run_started_at: runnerDate, updated_at: runnerDate},
-      {attempt: 2, runnerDate});
-    assert.equal(rerun.status, 0, rerun.stderr);
-    assert.equal(rerun.output, expected);
-    assert.notEqual(rerun.calls, '');
-  }
-  const dispatch = evaluate({}, {event: 'workflow_dispatch', attempt: 2, apiStatus: 1,
-    legacy: {path: legacyWorkflowPath, state: 'active'}, legacyApiStatus: 1});
+  const dispatch = evaluate({event: 'workflow_dispatch', legacy: {path: legacyWorkflowPath, state: 'active'},
+    legacyApiStatus: 1});
   assert.equal(dispatch.status, 0, dispatch.stderr);
-  assert.equal(dispatch.output, 'due=true\n');
-  assert.equal(dispatch.calls, '');
+  assert.equal(dispatch.output, 'ready=true\n');
   assert.equal(dispatch.legacyCalls, '');
 
-  const valid = metadata('2028-02-26');
+  const unexpectedEvent = evaluate({event: 'push'});
+  assert.equal(unexpectedEvent.status, 1);
+  assert.equal(unexpectedEvent.output, '');
+  assert.equal(unexpectedEvent.legacyCalls, '');
+
+  const ready = evaluate();
+  assert.equal(ready.status, 0, ready.stderr);
+  assert.equal(ready.output, 'ready=true\n');
+  assert.notEqual(ready.legacyCalls, '');
+
   for (const state of ['active', 'disabled_inactivity', 'disabled_fork']) {
-    const paused = evaluate(valid, {legacy: {path: legacyWorkflowPath, state}});
+    const paused = evaluate({legacy: {path: legacyWorkflowPath, state}});
     assert.equal(paused.status, 0, paused.stderr);
     assert.equal(paused.output, '');
     assert.notEqual(paused.legacyCalls, '');
     assert.match(paused.stdout, /after manual PR validation/u);
   }
-  const unavailable = evaluate(valid, {legacyApiStatus: 1});
+  const unavailable = evaluate({legacyApiStatus: 1});
   assert.equal(unavailable.status, 1, unavailable.stdout);
   assert.equal(unavailable.output, '');
   assert.match(unavailable.stdout, /Could not verify the fork weekly GeoSite workflow state/u);
   for (const legacy of [{path: workflowPath, state: 'disabled_manually'}, {path: legacyWorkflowPath, state: 'unknown'}]) {
-    const rejected = evaluate(valid, {legacy});
+    const rejected = evaluate({legacy});
     assert.equal(rejected.status, 1, rejected.stdout);
     assert.equal(rejected.output, '');
   }
-  for (const invalid of [
-    {...valid, id: 124},
-    {...valid, repository: {id: 2, full_name: upstream}},
-    {...valid, event: 'workflow_dispatch'},
-    {...valid, path: legacyWorkflowPath},
-    {...valid, path: '.github/workflows/other.yml'},
-    {...valid, head_sha: 'b'.repeat(40)},
-    {...valid, created_at: null},
-    {...valid, created_at: '2028-02-30T04:23:00Z'},
-  ]) {
-    const rejected = evaluate(invalid);
-    assert.equal(rejected.status, 1, rejected.stdout);
-    assert.equal(rejected.output, '');
-    assert.match(rejected.stdout, /Could not verify the original scheduled run creation time/u);
-  }
-  const failedApi = evaluate(valid, {apiStatus: 1});
-  assert.equal(failedApi.status, 1);
-  assert.equal(failedApi.output, '');
 });
 
 test('manual publication can push and open with the fork weekly active, and resume without duplicates', t => {

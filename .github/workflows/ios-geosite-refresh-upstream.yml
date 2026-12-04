@@ -2,7 +2,7 @@ name: iOS GeoSite Refresh Upstream
 
 on:
   schedule:
-    - cron: '23 4 * * *'
+    - cron: '23 4 * * 1'
   workflow_dispatch:
 
 permissions: {}
@@ -12,41 +12,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  cadence:
+  cutover:
     if: ${{ github.repository == 'gcsagroup/aegis-browser' && github.ref == 'refs/heads/main' }}
-    permissions:
-      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     outputs:
-      due: ${{ steps.cadence.outputs.due }}
+      ready: ${{ steps.cutover.outputs.ready }}
     steps:
-      - name: Gate scheduled checks on cadence and manual cutover
-        id: cadence
+      - name: Wait for manual cutover before weekly refresh
+        id: cutover
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            # The run ID and its creation time are shared by all attempts.
-            [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
-            utc_seconds=$(gh api --hostname github.com --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" |
-              jq -er --arg id "$GITHUB_RUN_ID" --arg repo_id "$GITHUB_REPOSITORY_ID" \
-                --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" '
-                  select((.id | tostring) == $id and (.repository.id | tostring) == $repo_id and
-                         .repository.full_name == $repo and .event == "schedule" and
-                         .path == ".github/workflows/ios-geosite-refresh-upstream.yml" and
-                         .head_branch == "main" and .head_sha == $sha)
-                  | .created_at | strings | fromdateiso8601 as $seconds
-                  | select(($seconds | todateiso8601) == .) | $seconds
-                ') || {
-              echo "::error::Could not verify the original scheduled run creation time."
-              exit 1
-            }
-            # Days since 1970-01-01 UTC. Month boundaries do not reset the cadence.
-            if (( utc_seconds / 86400 % 3 != 0 )); then
-              exit 0
-            fi
             legacy_state=$(curl --disable --fail --silent --show-error --max-time 20 \
               'https://api.github.com/repos/quinn521/aegis-browser/actions/workflows/ios-geosite-refresh.yml' |
               jq -er 'select(.path == ".github/workflows/ios-geosite-refresh.yml") | .state | strings') || {
@@ -64,14 +41,15 @@ jobs:
                 exit 1
                 ;;
             esac
-          else
-            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+          elif [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            echo "::error::Unsupported GeoSite refresh event: $GITHUB_EVENT_NAME"
+            exit 1
           fi
-          printf 'due=true\n' >> "$GITHUB_OUTPUT"
+          printf 'ready=true\n' >> "$GITHUB_OUTPUT"
 
   refresh:
-    needs: cadence
-    if: ${{ needs.cadence.outputs.due == 'true' }}
+    needs: cutover
+    if: ${{ needs.cutover.outputs.ready == 'true' }}
     permissions:
       contents: read
     runs-on: macos-26
