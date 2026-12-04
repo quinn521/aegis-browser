@@ -18,20 +18,24 @@
 
 ## 内置快照自动刷新
 
-`gcsagroup/aegis-browser` 的默认分支 `main` 每天 04:23 UTC（新加坡时间 12:23）唤醒工作流。自 1970-01-01 UTC 起的连续日序能被 3 整除时才检查 XTLS，跨月和跨年沿用同一节奏。定时执行按 GitHub 记录的原工作流运行 `created_at` 计算，跨日重跑全部作业仍用同一天。定时门槛只读取同一 run ID 的 Actions 元数据，读取失败或身份不匹配时停止。可在上游 `main` 手动运行 `iOS GeoSite Refresh` 跳过日期门槛。GitHub 可能延迟或漏发定时事件，漏检可手动补跑。相同内置版本校验通过后直接结束。有新版本时再检查差异格式、第三方声明，以及在 macOS 上用 Swift 对按 App 目录结构暂存的资源执行入包准入。实际 Xcode 归档仍由常规 PR 和发包门槛验证。
+`gcsagroup/aegis-browser` 的默认分支 `main` 每天 04:23 UTC（新加坡时间 12:23）唤醒 `iOS GeoSite Refresh Upstream`（`ios-geosite-refresh-upstream.yml`）。自 1970-01-01 UTC 起的连续日序能被 3 整除且 fork 的旧周更工作流状态为 `disabled_manually` 时才检查 XTLS。定时执行按 GitHub 记录的原运行 `created_at` 计算，跨月、跨年和跨日重跑沿用该节奏。门槛核对同一 run ID 的 Actions 元数据及旧工作流的实际状态，读取失败或身份不符时停止。可在上游 `main` 手动运行同名工作流，直接检查 XTLS。GitHub 可能延迟或漏发定时事件，漏检可手动补跑。相同内置版本校验通过后直接结束。有新版本时再检查差异格式、第三方声明，以及在 macOS 上用 Swift 对按 App 目录结构暂存的资源执行入包准入。实际 Xcode 归档仍由常规 PR 和发包门槛验证。
 
 工作流验证 fork 的父仓库和源仓库身份，随后从上游 `main` 的已验证提交生成数据更新，只创建 `quinn521/aegis-browser:feat/upstream-geosite-refresh-<tag>` 分支。PR 开往 `gcsagroup/aegis-browser:main`，以 Ready 状态进入现有 PR CI 和评审。相同 tag 已合并或已有经核对的 open PR 时跳过。关闭未合并的 PR 需由维护者重开。若之前已推分支但开 PR 失败，重跑会验证分支提交的父提交属于上游 `main` 历史、合并树与刚验证的候选一致，然后复用分支。创建或复用 open PR 时还会核对 API 回传的 base SHA。若 `main` 已前进且 PR 已存在，工作流报告 PR 链接，请从上游 `main` 重新手动运行以验证新基线。
 
 ### 启用条件
 
-先在 fork 停用旧版 `iOS GeoSite Refresh`，或通过常规同步把同一份上游专用工作流带到 fork 的默认分支。若 fork 仍启用了不同版本的旧工作流，上游的检查可以运行，但会在发布前停止。两个 secret 均在 **上游仓库** 的 Actions secrets 中配置，分别限定资源所有者和仓库。
+fork 原有的 `iOS GeoSite Refresh`（`ios-geosite-refresh.yml`）继续每周一 12:23（新加坡时间）从 `develop` 检查，并使用原有版本分支和凭据。按以下顺序切换：
+
+1. 先在 **上游仓库** 配置下表中的两个 Actions secrets，确认授权就绪，再把包含新工作流的 `develop` 晋升到上游 `main`。
+2. 保持 fork 周更启用，在上游 `main` 手动运行 `iOS GeoSite Refresh Upstream`。有可用的新版本时，确认工作流实际推送 fork 版本分支并创建发往上游 `main` 的 PR，再核对该 PR 的 head、base 和必需 CI。若本轮已是最新版本，保留 fork 周更，等下一次可用更新再手动验证。
+3. 真实 PR 的必需 CI 通过后，由维护者确认旧周更运行已结束，再手动停用 fork 的 `ios-geosite-refresh.yml`。后续符合三日周期的上游定时运行在读到 `disabled_manually` 后接手。
 
 | Secret | 资源所有者和仓库 | 权限 |
 | --- | --- | --- |
 | `AEGIS_GEOSITE_FORK_TOKEN` | `quinn521` 的 `quinn521/aegis-browser` | Contents 读写 |
 | `AEGIS_GEOSITE_PR_TOKEN` | `gcsagroup` 的 `gcsagroup/aegis-browser` | Pull requests 读写 |
 
-使用专用的细粒度 token，保留 GitHub 隐含的 Metadata 只读，按组织策略审批并轮换。fork token 的身份需能创建该 fork 的版本分支。上游 token 的身份需符合组织的细粒度 token 策略，并具备 GitHub 对跨仓库 PR 要求的源分支写权限，即使该 token 自身只授权上游 Pull requests。选择满足两端身份条件的专用凭据后，先在上游 `main` 手动运行，确认 PR 的 head/base 和必需 CI。外部贡献者或首次贡献者仍受上游的 fork PR workflow 审批规则约束，若需要审批，由维护者在 PR 上完成。工作流的 `GITHUB_TOKEN` 只用于读取，专用 token 缺失或被拒绝时发布失败。无需开启全仓的“允许 GitHub Actions 创建和批准 PR”设置。详见 [GitHub 的 PR API](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)、[`GITHUB_TOKEN` 的触发规则](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs)和 [fork PR 的 Actions 审批规则](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#controlling-changes-from-forks-to-workflows-in-public-repositories)。
+使用专用的细粒度 token，保留 GitHub 隐含的 Metadata 只读，按组织策略审批并轮换。fork token 的身份需能创建该 fork 的版本分支。上游 token 的身份需符合组织的细粒度 token 策略，并具备 GitHub 对跨仓库 PR 要求的源分支写权限，即使该 token 自身只授权上游 Pull requests。外部贡献者或首次贡献者仍受上游的 fork PR workflow 审批规则约束，若需要审批，由维护者在 PR 上完成。工作流的 `GITHUB_TOKEN` 只用于读取，专用 token 缺失或被拒绝时发布失败。无需开启全仓的“允许 GitHub Actions 创建和批准 PR”设置。详见 [GitHub 的 PR API](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)、[`GITHUB_TOKEN` 的触发规则](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs)和 [fork PR 的 Actions 审批规则](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#controlling-changes-from-forks-to-workflows-in-public-repositories)。
 
 ## 检查周期
 

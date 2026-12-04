@@ -7,7 +7,6 @@ upstream_url="https://github.com/$upstream.git"
 fork_url="https://github.com/$fork.git"
 base=main
 base_ref="refs/heads/$base"
-workflow=.github/workflows/ios-geosite-refresh.yml
 
 fail() {
   printf '%s\n' "$*" >&2
@@ -65,7 +64,7 @@ prepare() {
              .source.full_name == $upstream and .source.id == $upstream_id) | .id
     ') || fail 'The configured repository is not the expected upstream fork.'
 
-  local existing url remote parent merged_tree head state deployed
+  local existing url remote parent merged_tree head
   existing=$(github_api --method GET --paginate --slurp "repos/$upstream/pulls" \
     -f "base=$base" -f "head=quinn521:$branch" -f state=all |
     jq -c 'add | if length > 1 then error("Multiple GeoSite PRs for this tag") else .[0] end')
@@ -107,19 +106,6 @@ prepare() {
     printf 'GeoSite %s already has a verified PR at %s\n' "$TAG" "$url"
     return
   fi
-
-  # Avoid overlapping the old fork schedule during rollout.
-  state=$(curl --disable --fail --silent --show-error --max-time 20 \
-    "https://api.github.com/repos/$fork/actions/workflows/ios-geosite-refresh.yml" | jq -er .state)
-  case "$state" in
-    active)
-      deployed=$(github_api "repos/$fork/contents/$workflow" --jq .sha)
-      [[ "$deployed" == "$(git hash-object "$workflow")" ]] ||
-        fail 'Disable the legacy GeoSite workflow on the fork or sync the upstream-only workflow before publishing.'
-      ;;
-    disabled_manually|disabled_inactivity|disabled_fork) ;;
-    *) fail "Unexpected fork GeoSite workflow state: $state" ;;
-  esac
 
   if [[ -z "$remote" ]]; then
     printf 'push=true\n' >> "$GITHUB_OUTPUT"

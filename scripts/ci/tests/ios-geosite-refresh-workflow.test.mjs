@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
@@ -7,7 +8,8 @@ import {pathToFileURL} from 'node:url';
 import test from 'node:test';
 import {parse} from 'yaml';
 
-const workflowPath = '.github/workflows/ios-geosite-refresh.yml';
+const legacyWorkflowPath = '.github/workflows/ios-geosite-refresh.yml';
+const workflowPath = '.github/workflows/ios-geosite-refresh-upstream.yml';
 const workflow = parse(readFileSync(workflowPath, 'utf8'));
 const publisher = resolve('scripts/release/ios-geosite-publish.sh');
 const upstream = 'gcsagroup/aegis-browser';
@@ -23,7 +25,19 @@ function workspace(t) {
   return root;
 }
 
-test('only upstream main refreshes on continuous three-day UTC cadence or by dispatch', t => {
+test('the fork weekly workflow is byte-identical to the pre-cutover workflow', () => {
+  const bytes = readFileSync(legacyWorkflowPath);
+  // Pin the develop version immediately before the upstream workflow was added.
+  assert.equal(createHash('sha256').update(bytes).digest('hex'),
+    'a8ef4e2786d80e3b55290decca160d4e4c578ddad7b246a37a2c309d583483f1');
+  const legacy = parse(bytes.toString('utf8'));
+  assert.notEqual(workflow.name, legacy.name);
+  assert.notEqual(workflow.concurrency.group, legacy.concurrency.group);
+  assert.equal(workflow.concurrency['cancel-in-progress'], false);
+  assert.notEqual(workflowPath, legacyWorkflowPath);
+});
+
+test('upstream main refreshes by manual dispatch or on the three-day UTC cadence after cutover', t => {
   const {cadence, refresh} = workflow.jobs;
   assert.equal(cadence.if, expression("github.repository == 'gcsagroup/aegis-browser' && github.ref == 'refs/heads/main'"));
   assert.deepEqual(workflow.on, {schedule: [{cron: '23 4 * * *'}], workflow_dispatch: null});
@@ -39,6 +53,14 @@ test('only upstream main refreshes on continuous three-day UTC cadence or by dis
 
   const root = workspace(t);
   writeFileSync(join(root, 'date'), '#!/bin/sh\nprintf "%s\\n" "$RUNNER_SECONDS"\n', {mode: 0o755});
+  writeFileSync(join(root, 'curl'), [
+    '#!/bin/sh',
+    'printf "%s\\n" "$*" >> "$LEGACY_CALLS"',
+    '[ "$*" = "--disable --fail --silent --show-error --max-time 20 https://api.github.com/repos/quinn521/aegis-browser/actions/workflows/ios-geosite-refresh.yml" ] || exit 1',
+    'cat "$LEGACY_RESPONSE"',
+    'exit "$LEGACY_API_STATUS"',
+    '',
+  ].join('\n'), {mode: 0o755});
   writeFileSync(join(root, 'gh'), [
     '#!/bin/sh',
     'printf "%s\\n" "$*" >> "$API_CALLS"',
@@ -50,29 +72,37 @@ test('only upstream main refreshes on continuous three-day UTC cadence or by dis
   ].join('\n'), {mode: 0o755});
   const output = join(root, 'output');
   const response = join(root, 'run.json');
+  const legacyResponse = join(root, 'legacy.json');
   const apiCalls = join(root, 'api-calls');
+  const legacyCalls = join(root, 'legacy-calls');
   const sha = 'a'.repeat(40);
   const metadata = date => ({
     id: 123, repository: {id: 1, full_name: upstream}, event: 'schedule', path: workflowPath,
     head_branch: 'main', head_sha: sha, created_at: date + 'T04:23:00Z',
   });
-  const evaluate = (run, {event = 'schedule', attempt = 1, runnerDate = run.created_at, apiStatus = 0} = {}) => {
+  const evaluate = (run, {event = 'schedule', attempt = 1, runnerDate = run.created_at, apiStatus = 0,
+    legacy = {path: legacyWorkflowPath, state: 'disabled_manually'}, legacyApiStatus = 0} = {}) => {
     writeFileSync(output, '');
     writeFileSync(response, JSON.stringify(run));
+    writeFileSync(legacyResponse, JSON.stringify(legacy));
     writeFileSync(apiCalls, '');
+    writeFileSync(legacyCalls, '');
     const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', cadence.steps[0].run], {
       encoding: 'utf8',
       env: {PATH: root + ':' + process.env.PATH, GITHUB_EVENT_NAME: event, GITHUB_OUTPUT: output,
         GITHUB_REPOSITORY: upstream, GITHUB_REPOSITORY_ID: '1', GITHUB_RUN_ID: '123', GITHUB_SHA: sha,
         GITHUB_RUN_ATTEMPT: String(attempt), GH_TOKEN: 'read-fixture', RUN_RESPONSE: response, API_CALLS: apiCalls,
-        API_STATUS: String(apiStatus), RUNNER_SECONDS: String(Date.parse(runnerDate) / 1000)},
+        API_STATUS: String(apiStatus), RUNNER_SECONDS: String(Date.parse(runnerDate) / 1000),
+        LEGACY_RESPONSE: legacyResponse, LEGACY_CALLS: legacyCalls, LEGACY_API_STATUS: String(legacyApiStatus)},
     });
-    return {...result, output: readFileSync(output, 'utf8'), calls: readFileSync(apiCalls, 'utf8')};
+    return {...result, output: readFileSync(output, 'utf8'), calls: readFileSync(apiCalls, 'utf8'),
+      legacyCalls: readFileSync(legacyCalls, 'utf8')};
   };
   const dates = ['2028-02-26', '2028-02-27', '2028-02-28', '2028-02-29', '2028-03-01', '2028-03-02', '2028-03-03'];
   const days = dates.map(date => {
     const result = evaluate(metadata(date));
     assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.legacyCalls !== '', result.output === 'due=true\n');
     return result.output;
   });
   assert.deepEqual(days, ['due=true\n', '', '', 'due=true\n', '', '', 'due=true\n']);
@@ -88,16 +118,35 @@ test('only upstream main refreshes on continuous three-day UTC cadence or by dis
     assert.equal(rerun.output, expected);
     assert.notEqual(rerun.calls, '');
   }
-  const dispatch = evaluate({}, {event: 'workflow_dispatch', attempt: 2, apiStatus: 1});
+  const dispatch = evaluate({}, {event: 'workflow_dispatch', attempt: 2, apiStatus: 1,
+    legacy: {path: legacyWorkflowPath, state: 'active'}, legacyApiStatus: 1});
   assert.equal(dispatch.status, 0, dispatch.stderr);
   assert.equal(dispatch.output, 'due=true\n');
   assert.equal(dispatch.calls, '');
+  assert.equal(dispatch.legacyCalls, '');
 
   const valid = metadata('2028-02-26');
+  for (const state of ['active', 'disabled_inactivity', 'disabled_fork']) {
+    const paused = evaluate(valid, {legacy: {path: legacyWorkflowPath, state}});
+    assert.equal(paused.status, 0, paused.stderr);
+    assert.equal(paused.output, '');
+    assert.notEqual(paused.legacyCalls, '');
+    assert.match(paused.stdout, /after manual PR validation/u);
+  }
+  const unavailable = evaluate(valid, {legacyApiStatus: 1});
+  assert.equal(unavailable.status, 1, unavailable.stdout);
+  assert.equal(unavailable.output, '');
+  assert.match(unavailable.stdout, /Could not verify the fork weekly GeoSite workflow state/u);
+  for (const legacy of [{path: workflowPath, state: 'disabled_manually'}, {path: legacyWorkflowPath, state: 'unknown'}]) {
+    const rejected = evaluate(valid, {legacy});
+    assert.equal(rejected.status, 1, rejected.stdout);
+    assert.equal(rejected.output, '');
+  }
   for (const invalid of [
     {...valid, id: 124},
     {...valid, repository: {id: 2, full_name: upstream}},
     {...valid, event: 'workflow_dispatch'},
+    {...valid, path: legacyWorkflowPath},
     {...valid, path: '.github/workflows/other.yml'},
     {...valid, head_sha: 'b'.repeat(40)},
     {...valid, created_at: null},
@@ -113,7 +162,7 @@ test('only upstream main refreshes on continuous three-day UTC cadence or by dis
   assert.equal(failedApi.output, '');
 });
 
-test('publication splits credentials and can resume a verified fork branch without duplicating a PR', t => {
+test('manual publication can push and open with the fork weekly active, and resume without duplicates', t => {
   const {steps} = workflow.jobs.refresh;
   assert.equal(steps.find(step => step.id === 'publication').env.GH_TOKEN, expression('github.token'));
   assert.equal(steps.find(step => step.run?.endsWith('.sh push')).env.GH_TOKEN, expression('secrets.AEGIS_GEOSITE_FORK_TOKEN'));
@@ -145,8 +194,17 @@ test('publication splits credentials and can resume a verified fork branch witho
   git(root, 'clone', '--bare', source, upstreamGit);
   git(root, 'clone', '--bare', source, forkGit);
   git(forkGit, 'update-ref', 'refs/heads/develop', originalBase);
+  const legacyRef = 'refs/heads/feat/ios-geosite-refresh-' + tag;
+  git(forkGit, 'update-ref', legacyRef, originalBase);
   writeFileSync(response, '[[]]');
-  writeFileSync(join(root, 'curl'), '#!/bin/sh\nprintf \'{"state":"%s"}\\n\' "$WORKFLOW_STATE"\n', {mode: 0o755});
+  writeFileSync(join(root, 'curl'), [
+    '#!/bin/sh',
+    'printf \'{"state":"active"}\\n\'',
+    'printf "%s\\n" "$*" >> "$LEGACY_CALLS"',
+    '',
+  ].join('\n'), {mode: 0o755});
+  const legacyCalls = join(root, 'legacy-calls');
+  writeFileSync(legacyCalls, '');
   writeFileSync(join(root, 'gh'), [
     '#!/usr/bin/env python3',
     'import json, os, sys',
@@ -161,9 +219,6 @@ test('publication splits credentials and can resume a verified fork branch witho
     '    assert token == "read-fixture"',
     '    parent = dict(repo, id=5) if os.getenv("BAD_FORK") else repo',
     '    print(json.dumps(dict(id=2, full_name=fork, owner=dict(login="quinn521"), fork=True, parent=parent, source=repo)))',
-    'elif args[0].startswith("repos/" + fork + "/contents/"):',
-    '    assert token == "read-fixture"',
-    '    print(os.getenv("DEPLOYED_WORKFLOW", "legacy-workflow-blob"))',
     'elif "GET" in args:',
     '    assert token == "read-fixture"',
     '    assert args == ["--method", "GET", "--paginate", "--slurp", "repos/" + upstream + "/pulls",',
@@ -194,18 +249,16 @@ test('publication splits credentials and can resume a verified fork branch witho
       GITHUB_REPOSITORY: upstream, GITHUB_REPOSITORY_ID: '1', GITHUB_REF: 'refs/heads/main',
       GITHUB_SHA: originalBase, TAG: tag, GITHUB_OUTPUT: output, PR_RESPONSE: response, CREATED: created,
       UPSTREAM: upstream, FORK: fork, BRANCH: branch,
-      WORKFLOW_STATE: 'disabled_manually', GH_TOKEN: 'read-fixture', ...settings}});
+      GITHUB_EVENT_NAME: 'workflow_dispatch', LEGACY_CALLS: legacyCalls, GH_TOKEN: 'read-fixture', ...settings}});
   }
 
   const foreign = fresh('foreign');
   assert.match(run(foreign, 'prepare', {GITHUB_REPOSITORY: fork}).stderr, /restricted/u);
   assert.match(run(foreign, 'prepare', {BAD_FORK: 'true'}).stderr, /expected upstream fork/u);
-  assert.match(run(fresh('legacy'), 'prepare', {WORKFLOW_STATE: 'active'}).stderr, /Disable the legacy/u);
   assert.equal(readFileSync(output, 'utf8'), '');
 
   const first = fresh('first');
-  const prepared = run(first, 'prepare', {WORKFLOW_STATE: 'active',
-    DEPLOYED_WORKFLOW: git(first, 'hash-object', workflowPath)});
+  const prepared = run(first, 'prepare');
   assert.equal(prepared.status, 0, prepared.stderr);
   const head = git(first, 'rev-parse', 'HEAD');
   assert.equal(readFileSync(output, 'utf8'), 'push=true\nopen=true\nhead=' + head + '\nfork_id=2\n');
@@ -220,6 +273,7 @@ test('publication splits credentials and can resume a verified fork branch witho
   git(forkGit, 'update-ref', '-d', ref);
   const pushed = run(first, 'push', pushEnv);
   assert.equal(pushed.status, 0, pushed.stderr);
+  assert.equal(git(forkGit, 'rev-parse', legacyRef), originalBase);
   assert.equal(git(upstreamGit, 'for-each-ref', '--format=%(refname)'), 'refs/heads/main');
   for (const name of ['main', 'develop']) {
     assert.equal(git(forkGit, 'rev-parse', 'refs/heads/' + name), originalBase);
@@ -248,6 +302,7 @@ test('publication splits credentials and can resume a verified fork branch witho
   const opened = run(retry, 'open', openEnv);
   assert.equal(opened.status, 0, opened.stderr);
   assert.equal(opened.stdout.trim(), url);
+  assert.equal(readFileSync(legacyCalls, 'utf8'), '');
 
   // The upstream ref passed the preflight, then GitHub opened the PR against a newer base.
   const drifted = {...pr, base: {...pr.base, sha: 'c'.repeat(40)}};

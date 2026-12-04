@@ -2,61 +2,20 @@ name: iOS GeoSite Refresh
 
 on:
   schedule:
-    - cron: '23 4 * * *'
+    - cron: '23 4 * * 1'
   workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: read
+  pull-requests: read
 
 concurrency:
   group: ios-geosite-refresh
   cancel-in-progress: false
 
 jobs:
-  cadence:
-    if: ${{ github.repository == 'gcsagroup/aegis-browser' && github.ref == 'refs/heads/main' }}
-    permissions:
-      actions: read
-    runs-on: ubuntu-24.04
-    timeout-minutes: 2
-    outputs:
-      due: ${{ steps.cadence.outputs.due }}
-    steps:
-      - name: Gate checks on a continuous UTC three-day cadence
-        id: cadence
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            # The run ID and its creation time are shared by all attempts.
-            [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
-            utc_seconds=$(gh api --hostname github.com --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" |
-              jq -er --arg id "$GITHUB_RUN_ID" --arg repo_id "$GITHUB_REPOSITORY_ID" \
-                --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" '
-                  select((.id | tostring) == $id and (.repository.id | tostring) == $repo_id and
-                         .repository.full_name == $repo and .event == "schedule" and
-                         .path == ".github/workflows/ios-geosite-refresh.yml" and
-                         .head_branch == "main" and .head_sha == $sha)
-                  | .created_at | strings | fromdateiso8601 as $seconds
-                  | select(($seconds | todateiso8601) == .) | $seconds
-                ') || {
-              echo "::error::Could not verify the original scheduled run creation time."
-              exit 1
-            }
-            # Days since 1970-01-01 UTC. Month boundaries do not reset the cadence.
-            if (( utc_seconds / 86400 % 3 != 0 )); then
-              exit 0
-            fi
-          else
-            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
-          fi
-          printf 'due=true\n' >> "$GITHUB_OUTPUT"
-
   refresh:
-    needs: cadence
-    if: ${{ needs.cadence.outputs.due == 'true' }}
-    permissions:
-      contents: read
+    if: ${{ github.repository == 'quinn521/aegis-browser' && github.ref == 'refs/heads/develop' }}
     runs-on: macos-26
     timeout-minutes: 15
     steps:
@@ -76,32 +35,62 @@ jobs:
             exit 0
           fi
           git diff --check
-          # This suite runs Swift bundle admission on macOS.
           python3 -B -m unittest scripts/release/test_ios_geosite_release.py
           python3 -B scripts/licenses/third_party_notices.py check
           tag=$(jq -er .tag_name apps/ios/AegisApp/GeoSite/geosite-release.json)
           [[ "$tag" =~ ^[0-9]{14}$ ]]
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
-      - name: Plan publication and verify any existing fork branch
-        id: publication
+      - name: Open refresh pull request
         if: ${{ steps.refresh.outputs.tag != '' }}
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.AEGIS_FORK_AUTOMATION_TOKEN }}
           TAG: ${{ steps.refresh.outputs.tag }}
-        run: bash scripts/release/ios-geosite-publish.sh prepare
-      - name: Push the verified version branch to the fork
-        if: ${{ steps.publication.outputs.push == 'true' }}
-        env:
-          GH_TOKEN: ${{ secrets.AEGIS_GEOSITE_FORK_TOKEN }}
-          PR_TOKEN_CONFIGURED: ${{ secrets.AEGIS_GEOSITE_PR_TOKEN != '' }}
-          TAG: ${{ steps.refresh.outputs.tag }}
-          CANDIDATE: ${{ steps.publication.outputs.head }}
-        run: bash scripts/release/ios-geosite-publish.sh push
-      - name: Open the fork-to-upstream pull request
-        if: ${{ steps.publication.outputs.open == 'true' }}
-        env:
-          GH_TOKEN: ${{ secrets.AEGIS_GEOSITE_PR_TOKEN }}
-          TAG: ${{ steps.refresh.outputs.tag }}
-          CANDIDATE: ${{ steps.publication.outputs.head }}
-          FORK_ID: ${{ steps.publication.outputs.fork_id }}
-        run: bash scripts/release/ios-geosite-publish.sh open
+        run: |
+          : "${GH_TOKEN:?Configure AEGIS_FORK_AUTOMATION_TOKEN with Contents and Pull requests write access}"
+          branch="feat/ios-geosite-refresh-$TAG"
+          existing_number=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f base=develop -f "head=$GITHUB_REPOSITORY_OWNER:$branch" -f state=all \
+            --jq '.[0].number // empty')
+          if [[ -n "$existing_number" ]]; then
+            existing=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$existing_number")
+            existing_url=$(jq -er .html_url <<< "$existing")
+            if ! jq -e '.state == "open" or .merged == true' <<< "$existing" >/dev/null; then
+              printf 'GeoSite %s has a closed, unmerged pull request. Reopen %s to continue.\n' \
+                "$TAG" "$existing_url" >&2
+              exit 1
+            fi
+            printf 'GeoSite %s already has a pull request at %s\n' "$TAG" "$existing_url"
+            exit 0
+          fi
+          title="fix(ios): refresh bundled GeoSite to $TAG"
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -am "$title"
+          gh auth setup-git --hostname github.com
+          ref="refs/heads/$branch"
+          remote=$(git ls-remote --heads origin "$ref")
+          if [[ -n "$remote" ]]; then
+            remote_head="refs/remotes/origin/$branch"
+            fetch_args=(--no-tags)
+            if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
+              fetch_args+=(--unshallow)
+            fi
+            git fetch "${fetch_args[@]}" origin refs/heads/develop "$ref:$remote_head"
+            parent=$(git show -s --format=%P "$remote_head")
+            if [[ ! "$parent" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$parent" HEAD^; then
+              printf 'Existing refresh branch %s is not based on develop history\n' "$branch" >&2
+              exit 1
+            fi
+            expected_tree=$(git rev-parse 'HEAD^{tree}')
+            if ! merged_tree=$(git merge-tree --write-tree HEAD^ "$remote_head") || [[ "$merged_tree" != "$expected_tree" ]]; then
+              printf 'Existing refresh branch %s would not produce the verified tree\n' "$branch" >&2
+              exit 1
+            fi
+          else
+            git push origin "HEAD:$ref"
+          fi
+          body="$RUNNER_TEMP/geosite-pr.md"
+          {
+            printf 'Refresh the bundled DAT, checksum, provenance pins, and notices from [XTLS release %s](https://github.com/XTLS/Xray-rules-dat/releases/tag/%s).\n\n' "$TAG" "$TAG"
+            printf '%s\n' 'The DEBIAN, DOUBAN, and MEITUAN typed digests and Swift bundle admission passed verification.'
+          } > "$body"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base develop --head "$branch" --title "$title" --body-file "$body"
