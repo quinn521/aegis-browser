@@ -22,24 +22,49 @@ spec.loader.exec_module(ci)
 
 class CandidateTests(unittest.TestCase):
     @unittest.skipUnless(ci.os.name == 'posix', 'Android candidate subprocess environment')
-    def test_android_child_uses_private_buildtools_despite_foreign_override(self):
+    def test_android_build_tools_preserve_the_private_python_payload(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             source = root / 'private/src'
             gn = source / 'buildtools/linux64/gn'
-            gn.parent.mkdir(parents=True)
-            marker, hostile = root / 'private-gn', root / 'hostile-gn'
-            gn.write_text('#!/bin/sh\nprintf "%s\\n" "$CHROMIUM_BUILDTOOLS_PATH" > "$GN_USED"\n')
-            gn.chmod(0o755)
+            ninja = source / 'third_party/ninja/ninja'
+            hostile = root / 'hostile-gn'
             foreign = root / 'foreign/linux64/gn'
             foreign.parent.mkdir(parents=True)
             foreign.write_text('#!/bin/sh\ntouch "$HOSTILE_GN_USED"\nexit 99\n')
             foreign.chmod(0o755)
-            with ((root / 'lease').open('w') as lease,
-                  patch.dict(ci.os.environ, {'CHROMIUM_BUILDTOOLS_PATH': str(foreign.parent.parent),
-                                            'GN_USED': str(marker), 'HOSTILE_GN_USED': str(hostile)})):
-                ci.run([gn, 'gen', root / 'out'], source, root / 'gn.log', root, 0, site_fd=lease.fileno())
-            self.assertEqual(marker.read_text().strip(), str(source / 'buildtools'))
+            probe = root / 'probe.py'
+            probe.write_text("""\
+import os
+import sys
+sys.path.insert(0, sys.argv[1])
+import sealed_tool_probe
+assert sealed_tool_probe.VALUE == 486
+assert os.environ['AEGIS_CHROMIUM_SITE_LOCK_MODE'] == 'exclusive'
+os.fstat(int(os.environ['AEGIS_CHROMIUM_SITE_LOCK_FD']))
+print(os.environ['CHROMIUM_BUILDTOOLS_PATH'])
+print(os.environ.get('PYTHONDONTWRITEBYTECODE'))
+""")
+            for tool, args in ((gn, ['gen', root / 'out']), (ninja, ['-C', root / 'out'])):
+                with self.subTest(tool=tool.name):
+                    payload = source / 'third_party/cpython3/host' / tool.name
+                    payload.mkdir(parents=True)
+                    module = payload / 'sealed_tool_probe.py'
+                    module.write_bytes(b'VALUE = 486\n')
+                    tool.parent.mkdir(parents=True, exist_ok=True)
+                    launcher = shlex.join([sys.executable, '-S', str(probe), str(payload)])
+                    tool.write_text(f'#!/bin/sh\nexec {launcher}\n')
+                    tool.chmod(0o755)
+                    log = root / f'{tool.name}.log'
+                    with ((root / 'lease').open('w') as lease,
+                          patch.dict(ci.os.environ, {'CHROMIUM_BUILDTOOLS_PATH': str(foreign.parent.parent),
+                                                    'HOSTILE_GN_USED': str(hostile)})):
+                        ci.os.environ.pop('PYTHONDONTWRITEBYTECODE', None)
+                        ci.os.environ.pop('PYTHONPYCACHEPREFIX', None)
+                        ci.run([tool, *args], source, log, root, 0, site_fd=lease.fileno())
+                    self.assertEqual(sorted(path.name for path in payload.iterdir()), [module.name])
+                    self.assertEqual(module.read_bytes(), b'VALUE = 486\n')
+                    self.assertEqual(log.read_text().splitlines(), [str(source / 'buildtools'), '1'])
             self.assertFalse(hostile.exists())
 
     @unittest.skipUnless(ci.os.name == 'posix', 'Android candidate subprocess lock')
@@ -294,6 +319,8 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                       'consume_android_number': lambda *a: None}
 
             def invoke(command, cwd, log, disk_path, minimum, **options):
+                if log.name in ('gn.log', 'build.log'):
+                    self.assertEqual(options['site_fd'], 8)
                 if log.name == 'build.log':
                     self.assertEqual(command[-2:], ['chrome_public_apk', 'aegis_agent_core_unittests'])
                     (out / 'apks').mkdir()
@@ -323,7 +350,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                   patch.object(ci, 'candidate_pin', return_value=({'commit': base}, root)),
                   patch.object(ci, 'candidate_checkout') as checkout, patch.object(ci, 'verify_repository_indexes'),
                   patch.object(ci, 'apply_if_base'), patch.object(ci, 'verify_tree', side_effect=[tree, v8_tree]),
-                  patch.object(ci.runpy, 'run_path', return_value=guards), patch.object(ci, 'run', side_effect=invoke),
+                  patch.object(ci.runpy, 'run_path', return_value=guards), patch.object(ci, 'run', side_effect=invoke) as run,
                   patch.object(ci.shutil, 'disk_usage', return_value=SimpleNamespace(free=200 * 1024**3)),
                   patch.multiple('android_build_snapshot', preflight_private_build=DEFAULT, admit_registered_sync=DEFAULT,
                                  private_job_directory=DEFAULT, require_external_snapshot=DEFAULT,
@@ -338,6 +365,8 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     lambda job, site, verified, profile: {**verified, 'profile': profile})
                 ci.build('android', evidence)
 
+            self.assertEqual([invocation.args[0][0] for invocation in run.call_args_list[:2]],
+                             [job / 'src/buildtools/linux64/gn', job / 'src/third_party/ninja/ninja'])
             self.assertEqual(snapshot['create_snapshot'].call_args.kwargs['profile'], 'internal')
             snapshot['verify_private_inputs'].assert_called_once_with(job, site, identity, 'internal')
             inputs = {**identity, 'profile': 'internal'}
@@ -376,6 +405,8 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                             child.wait.assert_called()
                         else:
                             ci.run([sys.executable], base, log, disk, 1)
+                        self.assertNotIn('env', spawn.call_args.kwargs)
+                        self.assertNotIn('pass_fds', spawn.call_args.kwargs)
                         self.assertIs(visited[0], disk)
                         self.assertEqual(len(visited), 2 if separate else 1)
                         if separate:

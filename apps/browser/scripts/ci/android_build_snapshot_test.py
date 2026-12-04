@@ -1810,6 +1810,96 @@ class SnapshotTests(unittest.TestCase):
                     self.assertNotIn('buildInputs', contexts[0])
                     self.assertIn('buildInputs', contexts[1])
 
+    def test_run_build_passes_validated_depot_tools_after_alias_is_removed(self):
+        original_run = subprocess.run
+        validate_directory = snapshots.trusted_build_directory
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            fixture = self.private_fixture(root)
+            depot_tools = root / 'depot tools'
+            depot_tools.mkdir()
+            alias = root / 'depot-tools-alias'
+            alias.symlink_to(depot_tools, target_is_directory=True)
+            output = fixture.site / 'src/out/AegisAndroid'
+            command = ['fixture-compiler']
+            inherited_path = os.environ.get('PATH', os.defpath)
+
+            def validate(path):
+                return validate_directory(path) if path == alias else path
+
+            def create_snapshot(*args, **options):
+                alias.unlink()
+                return fixture.job
+
+            def dispatch(argv, **options):
+                if argv != command:
+                    return original_run(argv, **options)
+                self.assertFalse(alias.is_symlink())
+                self.assertEqual(options['env']['DEPOT_TOOLS_DIR'], str(depot_tools))
+                self.assertEqual(options['env']['PATH'], inherited_path)
+                self.assertEqual(options['pass_fds'], (8,))
+                return subprocess.CompletedProcess(argv, 0)
+
+            with (patch.dict(os.environ, DEPOT_TOOLS_DIR=str(alias), PATH=inherited_path),
+                  self.verification_environment(fixture),
+                  patch('android_build_snapshot.trusted_build_directory', side_effect=validate) as trusted_directories,
+                  patch('android_build_snapshot.trusted_program'),
+                  patch('android_build_snapshot.check_site_lock'),
+                  patch('android_build_snapshot.require_exclusive_build_lease'),
+                  patch('android_build_snapshot.create_snapshot', side_effect=create_snapshot),
+                  patch('android_build_snapshot.runpy.run_path',
+                        return_value={'verify_source': Mock(return_value=fixture.identities)}),
+                  patch('android_build_snapshot.subprocess.run', side_effect=dispatch),
+                  patch('android_build_snapshot.record_snapshot')):
+                self.assertEqual(run_build(fixture.site, output, root, command), fixture.job / 'src/out/AegisAndroid')
+                trusted_directories.assert_any_call(alias)
+
+    def test_run_build_keeps_python_imports_out_of_the_sealed_cipd_payload(self):
+        original_run = subprocess.run
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, job = root / 'site', root / 'private'
+            output = site / 'src/out/AegisAndroid'
+            relative = 'src/third_party/cpython3/host'
+            payload = job / relative
+            payload.mkdir(parents=True)
+            (payload / 'sealed_tool_probe.py').write_bytes(b'VALUE = 486\n')
+            (job / 'origin.json').write_text('{}')
+            inputs = {'privateCipdPayloadSha256': payload_digest(job, [relative])}
+            command = [sys.executable, '-S', '-c',
+                       'import sys; sys.path.insert(0, sys.argv[1]); import sealed_tool_probe; '
+                       'assert sealed_tool_probe.VALUE == 486', str(payload)]
+
+            def compile_child(argv, *, env, check, pass_fds):
+                # The registered site's lease is stubbed. Check the production
+                # FD contract before running the real import without that FD.
+                self.assertEqual(pass_fds, (8,))
+                self.assertEqual(snapshots.read_private_context(job)['buildInputs'], inputs)
+                return original_run(argv, env=env, check=check, cwd=root)
+
+            def revalidate(private_job, verified):
+                self.assertEqual(payload_digest(private_job, [relative]), verified['privateCipdPayloadSha256'])
+
+            with (patch.dict(os.environ, {'DEPOT_TOOLS_DIR': str(root / 'depot-tools')}, clear=True),
+                  patch.object(snapshots, 'trusted_build_directory', side_effect=lambda path: path),
+                  patch.object(snapshots, 'trusted_program'),
+                  patch.object(snapshots, 'require_exclusive_build_lease'),
+                  patch.object(snapshots, 'require_unused_output'),
+                  patch.object(snapshots, 'preflight_private_build'),
+                  patch.object(snapshots, 'admit_registered_sync'),
+                  patch.object(snapshots, 'create_snapshot', return_value=job),
+                  patch.object(snapshots.runpy, 'run_path', return_value={'verify_source': Mock(return_value={})}),
+                  patch.object(snapshots, 'verify_private_inputs', return_value=inputs),
+                  patch.object(snapshots, 'validate_input_seal'),
+                  patch.object(snapshots, 'revalidate_private_inputs', side_effect=revalidate) as revalidated,
+                  patch.object(snapshots, 'record_snapshot') as recorded,
+                  patch.object(snapshots.subprocess, 'run', side_effect=compile_child) as compiler):
+                private_out = run_build(site, output, root, command)
+            self.assertEqual(private_out, job / 'src/out/AegisAndroid')
+            self.assertEqual(compiler.call_args.kwargs['env']['PYTHONDONTWRITEBYTECODE'], '1')
+            revalidated.assert_called_once_with(job, inputs)
+            recorded.assert_called_once_with(site, output, job, inputs)
+
     def test_shared_site_read_cannot_enter_outer_or_nested_compilation(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = self.private_fixture(Path(directory).resolve())
@@ -1826,7 +1916,7 @@ class SnapshotTests(unittest.TestCase):
                 preflight.assert_not_called()
                 self.assertEqual(mode.call_count, 2)
 
-    def test_build_script_uses_snapshot_gn_despite_hostile_overrides(self):
+    def test_build_script_selects_snapshot_gn_and_configured_depot_tools(self):
         """Exercise shell command selection; validation/Ninja are fixture stubs."""
         for bundle in (False, True):
             with self.subTest(bundle=bundle), tempfile.TemporaryDirectory() as directory:
@@ -1838,13 +1928,10 @@ class SnapshotTests(unittest.TestCase):
                 (browser / 'args/aegis-android.gn').write_text('is_debug = false\n')
                 original = Path(__file__).resolve().parents[1] / 'build-android.sh'
                 shutil.copyfile(original, scripts / original.name)
-                (scripts / 'common.sh').write_text('''ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SRC="$CHROMIUM_ROOT/src"
-VERSION_FILE="$ROOT_DIR/version"
-read_pinned_value() { echo 153.0.0.0; }
-ensure_depot_tools_on_path() { :; }
-configure_delivery_ccache() { :; }
-''')
+                shutil.copyfile(original.with_name('common.sh'), scripts / 'common.sh')
+                (browser / 'CHROMIUM_VERSION').write_text('153.0.0.0\n')
+                depot_tools = root / 'depot tools'
+                depot_tools.mkdir()
                 gn = job / 'src/buildtools/linux64/gn'
                 gn.parent.mkdir(parents=True)
                 gn.write_text('#!/bin/sh\nprintf "%s\\n" "$CHROMIUM_BUILDTOOLS_PATH" > "$GN_USED"\n'
@@ -1858,20 +1945,26 @@ configure_delivery_ccache() { :; }
   -) echo inputs >> "$FIXTURE_TRACE";;
   */verify-build-source.py) echo source >> "$FIXTURE_TRACE";;
 esac''',
-                        'autoninja': '''echo ninja >> "$FIXTURE_TRACE"
-if [ "$3" = chrome_public_apk ]; then
-  mkdir -p "$2/apks"
-  touch "$2/apks/ChromePublic.apk"
-fi''',
+                        'autoninja': 'exit 97',
                         'gn': 'touch "$HOSTILE_GN_USED"; exit 99'}.items():
                     tool = tools / name
                     tool.write_text('#!/bin/sh\n' + body + '\n')
                     tool.chmod(0o755)
+                ninja = depot_tools / 'autoninja'
+                ninja.write_text('''#!/bin/sh
+echo ninja >> "$FIXTURE_TRACE"
+if [ "$3" = chrome_public_apk ]; then
+  mkdir -p "$2/apks"
+  touch "$2/apks/ChromePublic.apk"
+fi
+''')
+                ninja.chmod(0o755)
                 outside = root / 'outside/linux64'
                 outside.mkdir(parents=True)
                 shutil.copyfile(tools / 'gn', outside / 'gn')
                 (outside / 'gn').chmod(0o755)
-                env = dict(CHROMIUM_ROOT=str(job), AEGIS_ANDROID_PRIVATE_JOB=str(job),
+                env = dict(HOME=str(root), DEPOT_TOOLS_DIR=str(depot_tools),
+                           CHROMIUM_ROOT=str(job), AEGIS_ANDROID_PRIVATE_JOB=str(job),
                            AEGIS_ANDROID_MIN_FREE_GB='0', CHROMIUM_BUILDTOOLS_PATH=str(outside.parent),
                            GN_USED=str(root / 'private-gn-used'), HOSTILE_GN_USED=str(root / 'hostile-gn-used'),
                            FIXTURE_TRACE=str(root / 'trace'),

@@ -483,54 +483,73 @@ class PrivateSnapshotDelivery(unittest.TestCase):
 
 class ReservationReleaseMatrix(unittest.TestCase):
     def test_reservation_release_syncs_coordination_before_removing_bindings(self):
-        for shared, legacy, fail_once in ((False, False, False), (True, True, False), (True, False, True)):
-            with self.subTest(shared=shared, legacy=legacy, fail_once=fail_once), tempfile.TemporaryDirectory() as temp:
+        for shared, legacy, fault in ((False, False, None), (False, False, 'rename-visible'),
+                                       (True, True, None), (True, False, 'witness'),
+                                       (True, False, 'rename-visible'), (True, False, 'rename-rolled-back')):
+            with self.subTest(shared=shared, legacy=legacy, fault=fault), tempfile.TemporaryDirectory() as temp:
                 site = Path(temp).resolve()
-                coordination = site if legacy else site / (delivery.site_locks.COORDINATION_PREFIX + 'c' * 32)
-                coordination.mkdir(exist_ok=True)
-                output = site / 'out/AegisAndroidDelivery-41-1'
+                output = site / 'src/out/AegisAndroidDelivery-41-1'
                 spool = site / 'handoff/41-1' if shared else None
                 identity = 'b' * 64 if shared else 'local'
-                name = f'{delivery.site_locks.RESERVATION_PREFIX}41-{SHA}-{identity}-' + 'd' * 32
-                reservation = coordination / name
-                reservation.mkdir()
-                bindings = delivery.volume_bindings(reservation, output, spool)
-                for marker in bindings:
-                    marker.mkdir(parents=True)
-                calls = []
+                with (delivery.site_locks.chromium_site_lock(site, exclusive=True, inspect_git=False) as lease,
+                      mock.patch.object(delivery, 'producer_spool', return_value=(spool, identity))):
+                    if not legacy:
+                        delivery.producer_site_id(site, lease, create=True)
+                    coordination = site if legacy else delivery.site_locks.site_coordination(site)
+                    name = f'{delivery.site_locks.RESERVATION_PREFIX}41-{SHA}-{identity}-' + 'd' * 32
+                    reservation = coordination / name
+                    reservation.mkdir()
+                    bindings = delivery.volume_bindings(reservation, output, spool)
+                    for marker in bindings:
+                        marker.mkdir(parents=True)
+                    calls = []
+                    real_sync = os.fsync
 
-                def sync(fd):
-                    parent = os.fstat(fd)
-                    self.assertFalse(reservation.exists())
-                    if os.path.samestat(parent, coordination.stat()):
-                        calls.append(coordination)
-                        self.assertTrue(all(marker.is_dir() for marker in bindings))
-                        if fail_once and len(calls) == 1:
-                            raise OSError('fixture coordination fsync failure')
-                        return
-                    marker, = (marker for marker in bindings if os.path.samestat(parent, marker.parent.stat()))
-                    calls.append(marker.parent)
-                    self.assertFalse(marker.exists())
-
-                with (delivery.site_locks.chromium_site_lock(site, exclusive=True), ExitStack() as stack,
-                      mock.patch.object(os, 'fsync', side_effect=sync)):
-                    output_fd = stack.enter_context(delivery.signer_inputs.open_directory(output.parent))
-                    handoff_fd = stack.enter_context(delivery.signer_inputs.open_directory(spool.parent)) if shared else None
+                    def sync(fd):
+                        info = os.fstat(fd)
+                        if os.path.samestat(info, coordination.stat()):
+                            current = delivery.published_reservation(site, 41)
+                            if current == reservation:
+                                self.assertTrue(legacy)
+                                step = 'legacy site identity'
+                            else:
+                                step = 'rename' if current else 'final unlink'
+                            self.assertEqual([marker.exists() for marker in bindings], [bool(current)] * len(bindings))
+                        else:
+                            marker, = (marker for marker in bindings if os.path.samestat(info, marker.parent.stat()))
+                            step = 'witness' if reservation.exists() else 'binding'
+                            self.assertEqual(marker.exists(), step == 'witness')
+                        calls.append(step)
+                        if fault and step == fault.split('-')[0]:
+                            raise OSError(f'fixture {step} fsync failure')
+                        real_sync(fd)
 
                     def release_fixture():
-                        delivery.release_reservation(reservation, output, spool, output_fd=output_fd, handoff_fd=handoff_fd)
+                        with (delivery.retirement_mounts(site, output, 41, lease) as mounts,
+                              delivery.release_reservation(site, output, 41, SHA, 'recover', lease, mounts)):
+                            pass
 
-                    if fail_once:
-                        with self.assertRaisesRegex(OSError, 'fixture coordination fsync failure'):
-                            release_fixture()
-                        self.assertEqual(calls, [coordination])
-                        self.assertTrue(all(marker.is_dir() for marker in bindings))
-                        # Model restart with the unsynced reservation unlink rolled back.
-                        reservation.mkdir()
-                        self.assertEqual(delivery.current_reservation(site, output, 41, SHA, spool, identity), reservation)
-
-                    release_fixture()
-                self.assertEqual(calls, [coordination] * (2 if fail_once else 1) + [marker.parent for marker in bindings])
+                    with mock.patch.object(os, 'fsync', side_effect=sync):
+                        if fault:
+                            with self.assertRaisesRegex(OSError, 'fixture .* fsync failure'):
+                                release_fixture()
+                            self.assertEqual(calls, ['witness'] if fault == 'witness' else ['witness'] * len(bindings) + ['rename'])
+                            self.assertTrue(all(marker.is_dir() for marker in bindings))
+                            if fault == 'rename-rolled-back':
+                                # Model the active name reappearing after rollback of the unsynced rename.
+                                delivery.published_reservation(site, 41).rename(reservation)
+                            active = reservation.exists()
+                            witnesses = [list(marker.parent.glob('.aegis-delivery-volume-*')) for marker in bindings]
+                            calls.clear()
+                            fault = None
+                        else:
+                            active, witnesses = True, None
+                        release_fixture()
+                    if witnesses is not None:
+                        self.assertEqual(witnesses, [list(marker.parent.glob('.aegis-delivery-volume-*')) for marker in bindings])
+                self.assertEqual(calls, (['legacy site identity'] if legacy else [])
+                                 + ['witness'] * (len(bindings) if active else 0) + ['rename']
+                                 + ['binding'] * len(bindings) + ['final unlink'])
                 self.assertIsNone(delivery.current_reservation(site, output, 41, SHA, spool, identity))
                 self.assertFalse(any(marker.exists() for marker in bindings))
 
@@ -1595,9 +1614,13 @@ class DeliveryCommandMatrix(unittest.TestCase):
                         info = os.fstat(fd)
                         if os.path.samestat(info, reservation.parent.stat()):
                             self.assertFalse(reservation.exists())
-                            self.assertTrue(all(marker.is_dir() for marker in bindings))
                             self.assertTrue(all(not run.exists() for run in (*runs.values(), *retiring.values())))
-                            calls.append('coordination')
+                            if delivery.published_reservation(site, 41) is None:
+                                self.assertFalse(any(marker.exists() for marker in bindings))
+                                calls.append('final unlink')
+                            else:
+                                self.assertTrue(all(marker.is_dir() for marker in bindings))
+                                calls.append('pending rename')
                             return
                         for phase, run in runs.items():
                             if retiring[phase].is_dir() and os.path.samestat(info, retiring[phase].stat()):
@@ -1612,8 +1635,14 @@ class DeliveryCommandMatrix(unittest.TestCase):
                                     self.assertFalse(run.exists())
                                     calls.append(f'{phase} rename')
                                     return
-                                calls.append(phase if reservation.is_dir() else f'{phase} binding')
-                                if phase == failure and reservation.is_dir():
+                                if not reservation.is_dir():
+                                    step = f'{phase} binding'
+                                elif f'{phase} parent' in calls:
+                                    step = f'{phase} witness'
+                                else:
+                                    step = f'{phase} parent'
+                                calls.append(step)
+                                if phase == failure and step == f'{phase} parent':
                                     raise OSError(f'fixture {phase} removal fsync failure')
                                 return
                         self.fail('Unexpected directory sync')
@@ -1624,17 +1653,183 @@ class DeliveryCommandMatrix(unittest.TestCase):
                                 delivery.retire_producer_output(plan)
                             self.assertTrue(reservation.is_dir())
                             self.assertTrue(all(marker.is_dir() for marker in bindings))
-                            removed = list(runs)[:list(runs).index(failure) + 1]
+                            removed = [f'{phase} parent' for phase in list(runs)[:list(runs).index(failure) + 1]]
                             self.assertEqual(calls, cleanup + removed)
                             self.assertTrue(all(not run.exists() for run in (*runs.values(), *retiring.values())))
                             failure = None
                             calls.clear()
                             cleanup.clear()
                         delivery.retire_producer_output(plan)
-                    self.assertEqual(calls, [*cleanup, *runs, 'coordination', 'output binding']
-                                     + (['handoff binding'] if shared else []))
+                    binding_order = ['output', 'handoff'] if shared else ['output']
+                    self.assertEqual(calls, [*cleanup, *(f'{phase} parent' for phase in runs),
+                                             *(f'{phase} witness' for phase in binding_order), 'pending rename',
+                                             *(f'{phase} binding' for phase in binding_order), 'final unlink'])
                     self.assertFalse(reservation.exists())
                     self.assertFalse(any(marker.exists() for marker in bindings))
+
+    def test_public_cleanup_retries_after_the_active_name_is_gone(self):
+        commands = ('retire-producer-output', 'recover-failed-compile')
+        for command in commands:
+            for survivors in (2, 1, 0):
+                with self.subTest(command=command, survivors=survivors):
+                    self.check_interrupted_binding_cleanup(command, survivors)
+
+    def check_interrupted_binding_cleanup(self, command, survivors):
+        with tempfile.TemporaryDirectory() as temp:
+            site = Path(temp).resolve()
+            output = site / 'src/out/AegisAndroidDelivery-41-1'
+            owner = self.public_owner_fixture(output)
+            slot = site / 'share/41-1'
+            slot.mkdir(parents=True)
+            (slot / '.aegis-producer').write_text(f'41\n{SHA}\n')
+            output_file, spool_file = output / 'artifact', slot / 'unsigned.aab'
+            for artifact in (output_file, spool_file):
+                artifact.write_bytes(b'synthetic output')
+            plan = simple('Package', 'Alpha')
+            record = {**plan, 'origin': {'runId': 41, 'attempt': 1, 'sourceSha': SHA, 'sourceTree': TREE}}
+            workflow = '.github/workflows/android-delivery.yml'
+            repository = {'full_name': release.REPOSITORY, 'id': release.REPOSITORY_ID}
+            run = {'id': 41, 'run_attempt': 1, 'head_sha': SHA, 'head_branch': 'main', 'status': 'completed',
+                   'conclusion': 'failure', 'event': 'workflow_dispatch', 'path': workflow,
+                   'repository': repository, 'head_repository': repository}
+            job = {'id': 11, 'name': 'delivery / compile', 'run_id': 41, 'run_attempt': 1, 'head_sha': SHA,
+                   'status': 'completed', 'conclusion': 'failure'}
+            signer = {**job, 'id': 12, 'name': 'delivery / package', 'conclusion': 'skipped'}
+            env = {'CHROMIUM_ROOT': str(site), 'GITHUB_RUN_ID': '41', 'GITHUB_SHA': SHA,
+                   'AEGIS_ANDROID_HANDOFF_ROOT': str(slot.parent), 'ANDROID_DELIVERY_PLAN': json.dumps(plan)}
+            with (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, 'argv', ['android-delivery.py', command]),
+                  mock.patch.object(delivery, 'source_identity', return_value={'sha': SHA, 'tree': TREE}),
+                  mock.patch.object(delivery.release, '_store', return_value=mock.Mock(read=lambda *args: record)),
+                  mock.patch.object(delivery.release, '_get_run', return_value=run),
+                  mock.patch.object(delivery.release, '_get_jobs', return_value=[job, signer]),
+                  mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/'])):
+                with (delivery.site_locks.chromium_site_lock(site, exclusive=True, inspect_git=False) as lease,
+                      delivery.signer_inputs.open_directory(output.parent) as output_fd,
+                      delivery.signer_inputs.open_directory(slot.parent) as handoff_fd):
+                    os.environ['AEGIS_ANDROID_COMPILED_SITE'] = delivery.producer_site_id(site, lease, create=True)
+                    _, identity = delivery.producer_spool(41)
+                    reservation = delivery.publish_reservation(site, output, 41, SHA, slot, identity,
+                                                               output_fd=output_fd, handoff_fd=handoff_fd, lock_fd=lease)
+                bindings = delivery.volume_bindings(reservation, output, slot)
+                sync = os.fsync
+                cut_parent = (slot.parent, output.parent, reservation.parent)[survivors]
+
+                def interrupt(fd):
+                    sync(fd)
+                    if (not reservation.exists() and os.path.samestat(os.fstat(fd), cut_parent.stat())
+                            and sum(marker.exists() for marker in bindings) == survivors):
+                        raise OSError('interrupted after durable active-name removal')
+
+                with (mock.patch.object(os, 'fsync', side_effect=interrupt),
+                      self.assertRaisesRegex(OSError, 'interrupted after durable active-name removal')):
+                    delivery.main()
+                self.assertFalse(reservation.exists())
+                self.assertEqual(sum(marker.exists() for marker in bindings), survivors)
+                with self.assertRaisesRegex(ValueError, 'delivery run 41'):
+                    delivery.site_locks.require_unreserved_checkout(site)
+                original_bindings = [marker.exists() for marker in bindings]
+                other_command = 'recover-failed-compile' if command == 'retire-producer-output' else 'retire-producer-output'
+                with (mock.patch.object(sys, 'argv', ['android-delivery.py', other_command]),
+                      self.assertRaisesRegex(ValueError, 'pending for a different operation')):
+                    delivery.main()
+                with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': ''}),
+                      self.assertRaisesRegex(ValueError, 'producer output mount.*signing handoff mount')):
+                    delivery.main()
+                if command == 'recover-failed-compile':
+                    with (mock.patch.dict(signer, {'conclusion': 'success'}),
+                          self.assertRaisesRegex(ValueError, 'no signing handoff admitted')):
+                        delivery.main()
+                    owner.write_text(f'40\n{SHA}\n')
+                    try:
+                        with self.assertRaisesRegex(ValueError, 'prove ownership'):
+                            delivery.main()
+                    finally:
+                        owner.write_text(f'41\n{SHA}\n')
+                self.assertEqual([marker.exists() for marker in bindings], original_bindings)
+
+                pending = delivery.published_reservation(site, 41)
+                with self.assertRaisesRegex(ValueError, 'registered producer output mount'):
+                    delivery.current_reservation(site, output, 41, SHA, slot, identity)
+                duplicate = site / pending.name
+                duplicate.mkdir()
+                try:
+                    with self.assertRaisesRegex(ValueError, 'Ambiguous reservations'):
+                        delivery.main()
+                finally:
+                    duplicate.rmdir()
+                self.assertEqual([marker.exists() for marker in bindings], original_bindings)
+
+                if survivors == 2:
+                    output_witness, = output.parent.glob('.aegis-delivery-volume-*')
+                    for entry in (output_witness, bindings[1]):
+                        original_entry = entry.rename(site / 'original-entry')
+                        entry.symlink_to(original_entry, target_is_directory=True)
+                        try:
+                            with self.assertRaisesRegex(ValueError, 'producer output mount.*signing handoff mount'):
+                                delivery.main()
+                            self.assertTrue(bindings[0].is_dir())
+                        finally:
+                            entry.unlink()
+                            original_entry.rename(entry)
+
+                # Keep the same reported mount label and replace one physical view at a time.
+                for parent in (output.parent, slot.parent):
+                    original_view = parent.rename(site / 'original-volume')
+                    parent.mkdir()
+                    try:
+                        with self.assertRaisesRegex(ValueError, 'producer output mount.*signing handoff mount'):
+                            delivery.main()
+                        self.assertEqual(list(parent.iterdir()), [])
+                    finally:
+                        parent.rmdir()
+                        original_view.rename(parent)
+                    self.assertEqual([marker.exists() for marker in bindings], original_bindings)
+
+                if survivors == 1:
+                    # Re-expose the durable contents with new directory inodes.
+                    for role, parent in (('output', output.parent), ('handoff', slot.parent)):
+                        previous = parent.rename(site / f'previous-{role}')
+                        shutil.copytree(previous, parent)
+                        self.assertFalse(os.path.samefile(parent, previous))
+
+                if survivors == 0:
+                    synced_bindings = []
+
+                    def fail_final_sync(fd):
+                        for marker in bindings:
+                            if os.path.samestat(os.fstat(fd), marker.parent.stat()):
+                                synced_bindings.append(marker)
+                        if (not pending.exists() and os.path.samestat(os.fstat(fd), pending.parent.stat())):
+                            raise OSError('interrupted final unlink sync')
+                        sync(fd)
+
+                    with (mock.patch.object(os, 'fsync', side_effect=fail_final_sync),
+                          self.assertRaisesRegex(OSError, 'interrupted final unlink sync')):
+                        delivery.main()
+                    self.assertEqual(synced_bindings, bindings)
+                    self.assertFalse(pending.exists())
+                    synced_roots = []
+
+                    def track_absent_retry_sync(fd):
+                        for root in (site, pending.parent):
+                            if os.path.samestat(os.fstat(fd), root.stat()):
+                                synced_roots.append(root)
+                        sync(fd)
+
+                    with mock.patch.object(os, 'fsync', side_effect=track_absent_retry_sync):
+                        delivery.main()
+                    self.assertEqual(synced_roots, [site, pending.parent])
+
+                delivery.main()
+                delivery.main()
+                delivery.site_locks.require_unreserved_checkout(site)
+                self.assertFalse(any(marker.exists() for marker in bindings))
+                if command == 'recover-failed-compile':
+                    self.assertEqual(owner.read_text(), f'41\n{SHA}\n')
+                    for artifact in (output_file, spool_file):
+                        self.assertEqual(artifact.read_bytes(), b'synthetic output')
+                else:
+                    self.assertFalse(output.exists() or slot.exists())
 
     def test_retirement_keeps_the_reservation_when_a_volume_changes_during_cleanup(self):
         for replaced in ('output', 'share'):
@@ -1812,9 +2007,13 @@ class DeliveryCommandMatrix(unittest.TestCase):
                                     delivery.retire_producer_output(current_plan)
                             else:
                                 with (mock.patch.object(delivery.build_snapshots, 'finish_private_retirement',
-                                                        side_effect=OSError('after reservation release')),
-                                      self.assertRaisesRegex(OSError, 'after reservation release')):
+                                                        side_effect=OSError('before finalizing pending cleanup')),
+                                      self.assertRaisesRegex(OSError, 'before finalizing pending cleanup')):
                                     delivery.retire_producer_output(current_plan)
+                                self.assertFalse(reservation.exists())
+                                self.assertIsNotNone(delivery.published_reservation(site, 41))
+                                with self.assertRaisesRegex(ValueError, 'delivery run 41'):
+                                    delivery.site_locks.require_unreserved_checkout(site)
                 with self.assertRaisesRegex(ValueError, 'Restore AEGIS_ANDROID_PRIVATE_BUILD_ROOT'):
                     delivery.retire_producer_output(current_plan)
                 with mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage)}):
@@ -2183,8 +2382,11 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': str(spool)}),
                       mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['sign-share', '/']) as mount):
                     slot, mount_identity = delivery.producer_spool(41)
-                    with delivery.signer_inputs.open_directory(output.parent) as output_fd:
-                        delivery.release_reservation(reservation, output, None, output_fd=output_fd)
+                    with (delivery.site_locks.chromium_site_lock(root, exclusive=True, inspect_git=False) as lease,
+                          mock.patch.object(delivery, 'producer_spool', return_value=(None, 'local')),
+                          delivery.retirement_mounts(root, output, 41, lease) as mounts,
+                          delivery.release_reservation(root, output, 41, SHA, 'recover', lease, mounts)):
+                        pass
                     with (delivery.signer_inputs.open_directory(spool) as root_fd,
                           delivery.signer_inputs.open_directory(output.parent) as output_fd):
                         reservation = delivery.publish_reservation(root, output, 41, SHA, slot, mount_identity,

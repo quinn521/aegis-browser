@@ -355,8 +355,10 @@ def run(command, cwd, log, disk_path, minimum, *, allow_path_lookup=True, site_f
             volumes.append(log.parent if os.name == 'nt' else stream.fileno())
         options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
         if site_fd is not None:
+            # Android build tools import Python modules from the sealed CIPD payload.
             options.update(pass_fds=(site_fd,), env={**os.environ, 'AEGIS_CHROMIUM_SITE_LOCK_FD': str(site_fd),
                                                     'AEGIS_CHROMIUM_SITE_LOCK_MODE': 'exclusive',
+                                                    'PYTHONDONTWRITEBYTECODE': '1',
                                                     'CHROMIUM_BUILDTOOLS_PATH': str(Path(cwd) / 'buildtools')})
         process = subprocess.Popen(argv, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, shell=False, **options)
         try:

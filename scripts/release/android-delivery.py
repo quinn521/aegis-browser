@@ -181,10 +181,11 @@ def volume_bindings(reservation, output, spool):
     return markers
 
 
-def published_reservation(site, run_id):
+def published_reservation(site, run_id, *, root_fds=None):
     prefix = f'{site_locks.RESERVATION_PREFIX}{run_id}-'
-    entries = [path for root in site_locks.site_reservation_roots(site)
-               for path in root.iterdir() if path.name.startswith(prefix)]
+    roots = site_locks.site_reservation_roots(site) if root_fds is None else root_fds
+    entries = [root / name for root in roots for name in os.listdir(root if root_fds is None else root_fds[root])
+               if name.startswith(prefix)]
     require(len(entries) <= 1, f'Ambiguous reservations for Android delivery run {run_id}')
     return entries[0] if entries else None
 
@@ -262,26 +263,187 @@ def current_reservation(site, output, run_id, sha, spool, spool_identity):
     return reservation
 
 
-def release_reservation(reservation, output, spool, *, output_fd, handoff_fd=None):
-    bindings = list(zip(volume_bindings(reservation, output, spool), (output_fd, handoff_fd)))
-    for marker, fd in bindings:
-        require(fd is not None and os.path.samestat(os.fstat(fd), marker.parent.lstat())
-                and stat.S_ISDIR(os.stat(marker.name, dir_fd=fd, follow_symlinks=False).st_mode),
-                'Use the registered producer output mount and signing handoff mount')
-    # A crash can restore an unsynced reservation unlink independently of the
-    # binding removals on other filesystems. Keep the proofs until the unlink
-    # is durable in the original coordination directory.
-    coordination = reservation.parent
-    with signer_inputs.open_directory(coordination) as coordination_fd:
-        require(os.path.samestat(os.fstat(coordination_fd), coordination.lstat()),
-                'Use the registered site coordination mount')
-        os.rmdir(reservation.name, dir_fd=coordination_fd)
-        os.fsync(coordination_fd)
-        require(os.path.samestat(os.fstat(coordination_fd), coordination.lstat()),
-                'Use the registered site coordination mount')
-    for marker, fd in bindings:
-        os.rmdir(marker.name, dir_fd=fd)
-        os.fsync(fd)
+def empty_child_at(parent_fd, name, error, *, missing_ok=False, owner=None):
+    entry = entry_at(parent_fd, name)
+    if entry is None and missing_ok:
+        return None
+    require(entry is not None and stat.S_ISDIR(entry.st_mode) and entry.st_dev == os.fstat(parent_fd).st_dev,
+            error)
+    if owner is not None:
+        require(entry.st_uid == owner and entry.st_mode & 0o077 == 0, error)
+    try:
+        with signer_inputs.open_directory(name, dir_fd=parent_fd) as child_fd:
+            require(os.path.samestat(os.fstat(child_fd), entry) and not os.listdir(child_fd), error)
+    except PermissionError:
+        # A migrated legacy reservation or nonce marker can be admin-owned
+        # with mode 0700. Its held parent still permits an empty-only rmdir.
+        if owner is not None:
+            raise
+    return entry
+
+
+def reservation_volume_witness(fd, error, *, create=False):
+    # An empty directory encodes its identity in its name, so creation never
+    # leaves partly written content to repair. A retry can reuse it after mkdir.
+    prefix = '.aegis-delivery-volume-'
+    names = [name for name in os.listdir(fd) if name.startswith(prefix)]
+    if not names and create:
+        name = prefix + secrets.token_hex(16)
+        os.mkdir(name, 0o700, dir_fd=fd)
+        names.append(name)
+    require(len(names) == 1 and re.fullmatch(re.escape(prefix) + '[0-9a-f]{32}', names[0]), error)
+    empty_child_at(fd, names[0], error, owner=os.geteuid())
+    return names[0][len(prefix):]
+
+
+@contextmanager
+def held_reservation_roots(site, check_mounts):
+    roots = site_locks.site_reservation_roots(site)
+    with ExitStack() as directories:
+        fds = {root: directories.enter_context(signer_inputs.open_directory(root)) for root in roots}
+
+        def check_parents():
+            check_mounts()
+            require(site_locks.site_reservation_roots(site) == tuple(fds)
+                    and all(os.path.samestat(os.fstat(fd), root.lstat()) for root, fd in fds.items()),
+                    'Use the registered site coordination mount')
+
+        check_parents()
+        yield fds, check_parents
+
+
+@contextmanager
+def release_reservation(site, output, run_id, sha, operation, lock_fd, mounts, *, expected_site=None):
+    """Preflight the reservation, then release it after the caller's checks and cleanup."""
+    spool, spool_identity, output_fd, handoff_fd, check_mounts = mounts
+    changed = 'Android delivery reservation changed during cleanup'
+    if expected_site is not None:
+        require(producer_site_id(site, lock_fd) == expected_site, 'Use the original Android producer site')
+    reservation = published_reservation(site, run_id)
+    if reservation is None:
+        yield None, False
+        # A previous invocation may have unlinked the pending name and failed
+        # its final sync. Legacy retirement can also provision a root above.
+        with held_reservation_roots(site, check_mounts) as (root_fds, check_parents):
+            require(published_reservation(site, run_id, root_fds=root_fds) is None, changed)
+            if operation == 'retire':
+                build_snapshots.finish_private_retirement(site, output)
+            for fd in root_fds.values():
+                check_parents()
+                os.fsync(fd)
+                check_parents()
+            require(published_reservation(site, run_id, root_fds=root_fds) is None, changed)
+        return
+
+    error = 'Use the registered producer output mount and signing handoff mount'
+    run_prefix = f'{site_locks.RESERVATION_PREFIX}{run_id}-'
+    active_prefix = f'{run_prefix}{sha}-{spool_identity}-'
+    active_nonce = re.fullmatch(re.escape(active_prefix) + '([0-9a-f]{32})', reservation.name)
+    pending = active_nonce is None
+    if pending:
+        match = re.fullmatch(re.escape(run_prefix) + r'cleanup-(retire|recover)-([0-9a-f]{32})-[0-9a-f]{64}',
+                             reservation.name)
+        require(match is not None, error)
+        require(match[1] == operation, 'Android delivery cleanup is pending for a different operation')
+        nonce = match[2]
+    else:
+        nonce = active_nonce[1]
+    active = reservation.with_name(active_prefix + nonce)
+    markers = volume_bindings(active, output, spool)
+    bindings = list(zip(markers, (output_fd, handoff_fd)))
+    require(all(fd is not None for _, fd in bindings), error)
+    require_removable_reservation(reservation)
+
+    with (held_reservation_roots(site, check_mounts) as (root_fds, check_parents),
+          ExitStack() as legacy_coordination):
+        coordination_fd = root_fds[reservation.parent]
+        legacy_site = not pending and len(root_fds) == 1
+        site_id = None if legacy_site else producer_site_id(site, lock_fd)
+        root_role = '.' if reservation.parent == site else reservation.parent.name
+        entry = empty_child_at(coordination_fd, reservation.name, changed)
+
+        def sync(fd):
+            check_parents()
+            os.fsync(fd)
+            check_parents()
+
+        def cleanup_name(*, create=False):
+            witnesses = {role: reservation_volume_witness(fd, error, create=create)
+                         for role, (_, fd) in zip(('output', 'handoff'), bindings)}
+            # The active name binds the source, nonce and local/shared route.
+            # Directory identities in the record must survive a remount.
+            proof = [active.name, site_id, root_role, operation, witnesses]
+            digest = hashlib.sha256(json.dumps(proof, sort_keys=True, separators=(',', ':')).encode('ascii')).hexdigest()
+            return f'{run_prefix}cleanup-{operation}-{nonce}-{digest}'
+
+        def check_record(name):
+            check_parents()
+            require(published_reservation(site, run_id, root_fds=root_fds) == reservation.with_name(name)
+                    and os.path.samestat(entry, empty_child_at(coordination_fd, name, changed)), changed)
+
+        check_record(reservation.name)
+        if pending:
+            require(cleanup_name() == reservation.name, error)
+        for marker, fd in bindings:
+            empty_child_at(fd, marker.name, error, missing_ok=pending)
+        yield reservation, pending
+
+        if legacy_site:
+            # The active reservation predates site coordination. Its original
+            # root stays held even if legacy retirement provisioned coordination.
+            check_mounts()
+            require(os.path.samestat(os.fstat(coordination_fd), site.lstat()), changed)
+            for marker, fd in bindings:
+                empty_child_at(fd, marker.name, error)
+            site_id = producer_site_id(site, lock_fd, create=True)
+            root = site_locks.site_coordination(site, required=True)
+            root_fds[root] = legacy_coordination.enter_context(signer_inputs.open_directory(root))
+            check_record(reservation.name)
+            sync(coordination_fd)  # Make the site identity durable before binding it into the pending name.
+
+        check_record(reservation.name)
+        if pending:
+            name = reservation.name
+        else:
+            for marker, fd in bindings:
+                empty_child_at(fd, marker.name, error)
+            name = cleanup_name(create=True)
+            for _, fd in bindings:
+                sync(fd)
+            require(cleanup_name() == name, error)
+            for marker, fd in bindings:
+                empty_child_at(fd, marker.name, error)
+            check_record(reservation.name)
+            require(entry_at(coordination_fd, name) is None, 'Android delivery cleanup destination already exists')
+            os.rename(reservation.name, name, src_dir_fd=coordination_fd, dst_dir_fd=coordination_fd)
+
+        # Sync the rename even during replay, where the pending name could be
+        # visible after an interrupted sync. No binding may disappear earlier.
+        check_record(name)
+        sync(coordination_fd)
+        require(cleanup_name() == name, error)
+        entries = [empty_child_at(fd, marker.name, error, missing_ok=pending) for marker, fd in bindings]
+        for (marker, fd), original in zip(bindings, entries):
+            check_record(name)
+            require(cleanup_name() == name, error)
+            current = empty_child_at(fd, marker.name, error, missing_ok=pending)
+            require((current is None and original is None)
+                    or (current is not None and original is not None and os.path.samestat(current, original)), error)
+            if current is not None:
+                os.rmdir(marker.name, dir_fd=fd)
+            sync(fd)
+
+        if operation == 'retire':
+            build_snapshots.finish_private_retirement(site, output)
+            # Migrated and new reservations normally share the provenance root.
+            # An older reservation can live at the site root instead.
+            private_fd = root_fds[site_locks.site_coordination(site)]
+            if private_fd != coordination_fd:
+                sync(private_fd)
+        check_record(name)
+        require(cleanup_name() == name and all(entry_at(fd, marker.name) is None for marker, fd in bindings), error)
+        os.rmdir(name, dir_fd=coordination_fd)
+        sync(coordination_fd)
 
 
 def require_removable_reservation(reservation):
@@ -450,13 +612,14 @@ def retire_producer_output(plan):
                 break
     with (site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300,
                                        create=provision_lock, inspect_git=False) as lock_fd,
-          retirement_mounts(chromium, output, run_id, lock_fd) as (spool, identity, output_fd, handoff_fd, check_mounts)):
-        if expected_site is not None:
-            require(producer_site_id(chromium, lock_fd) == expected_site, 'Use the original Android producer site')
-        reservation = current_reservation(chromium, output, run_id, source['sha'], spool, identity)
-        require_removable_reservation(reservation)
+          retirement_mounts(chromium, output, run_id, lock_fd) as mounts,
+          release_reservation(chromium, output, run_id, source['sha'], 'retire', lock_fd, mounts,
+                              expected_site=expected_site) as (reservation, pending)):
+        spool, identity, output_fd, handoff_fd, check_mounts = mounts
         private_parent = os.environ.get('AEGIS_ANDROID_PRIVATE_BUILD_ROOT')
-        private_provenance = build_snapshots.private_retirement_preflight(chromium, output, private_parent)
+        build_snapshots.private_retirement_preflight(chromium, output, private_parent)
+        if pending:
+            return  # Run and spool cleanup was synced before the pending rename.
         owned = reservation is not None
         if reservation is None:
             if output_fd is not None and entry_at(output_fd, output.name) is not None:
@@ -487,12 +650,9 @@ def retire_producer_output(plan):
         # An earlier attempt may have removed a run entry and failed to sync it.
         for directory_fd in (handoff_fd, output_fd):
             if directory_fd is not None:
+                check_mounts()
                 os.fsync(directory_fd)
         check_mounts()
-        if reservation is not None:
-            release_reservation(reservation, output, spool, output_fd=output_fd, handoff_fd=handoff_fd)
-        if private_provenance is not None:
-            build_snapshots.finish_private_retirement(chromium, output)
 
 
 def signing_job_never_started(job):
@@ -527,15 +687,14 @@ def recover_failed_compile(run_id):
     chromium, output = producer_output(run_id)
     with (site_locks.chromium_site_lock(chromium, exclusive=True, wait_seconds=300,
                                        create=False, inspect_git=False) as lock_fd,
-          retirement_mounts(chromium, output, run_id, lock_fd) as (spool, identity, output_fd, handoff_fd, check_mounts)):
-        reservation = current_reservation(chromium, output, run_id, sha, spool, identity)
+          retirement_mounts(chromium, output, run_id, lock_fd) as mounts,
+          release_reservation(chromium, output, run_id, sha, 'recover', lock_fd, mounts)):
+        _, _, output_fd, _, check_mounts = mounts
         require(output_fd is not None and entry_at(output_fd, output.name) is not None,
                 'Cannot prove ownership of Android producer output for this recovery')
         with signer_inputs.open_directory(output.name, dir_fd=output_fd) as fd:
             check_owner_at(fd, '.aegis-build-owner', run_id, sha)
         check_mounts()
-        if reservation is not None:
-            release_reservation(reservation, output, spool, output_fd=output_fd, handoff_fd=handoff_fd)
 
 
 def producer_identity(plan, *, signer=False):

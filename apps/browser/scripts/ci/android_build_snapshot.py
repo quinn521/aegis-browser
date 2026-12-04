@@ -1539,7 +1539,7 @@ def run_build(site, output, parent, command):
     trusted_build_directory(browser)
     for executable in ('git', 'bash'):
         trusted_program(shutil.which(executable))
-    trusted_build_directory(Path(os.environ.get('DEPOT_TOOLS_DIR', Path.home() / 'depot_tools')))
+    depot_tools = trusted_build_directory(Path(os.environ.get('DEPOT_TOOLS_DIR') or Path.home() / 'depot_tools'))
     relative = output.relative_to(site / 'src/out')
     if len(relative.parts) != 1 or output.resolve() != output:
         raise ValueError('Private builds require a physical output directly below src/out')
@@ -1573,8 +1573,11 @@ def run_build(site, output, parent, command):
     source_verification = verifier['verify_source'](job / 'src', browser=browser, platform='android', private_context=context)
     verified = verify_private_inputs(job, site, source_verification, profile)
     context = seal_private_inputs(job, verified)
+    # GN and Ninja can import Python modules from the sealed CIPD payload.
     environment = dict(os.environ, CHROMIUM_ROOT=str(job), OUT_DIR=str(private_out),
+                       DEPOT_TOOLS_DIR=str(depot_tools),
                        AEGIS_ANDROID_PRIVATE_JOB=str(job),
+                       PYTHONDONTWRITEBYTECODE='1',
                        CHROMIUM_BUILDTOOLS_PATH=str(job / 'src/buildtools'))
     subprocess.run(command, env=environment, check=True, pass_fds=(8,))
     require_exclusive_build_lease(site, 8)
