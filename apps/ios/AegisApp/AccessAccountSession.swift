@@ -83,10 +83,13 @@ final class AccessAccountSession: ObservableObject {
     })
 
     convenience init(client: AccessAccountClient?, keychain: AccessAccountKeychain = .init(),
-                     uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
                      fetch: @escaping @Sendable (AccessAccountClient, AccessAccountCredential) async throws -> AccessAccountEntitlement = { try await $0.read($1) }) {
-        self.init(client: client, keychain: keychain,
-                  uptime: uptime, supportsTCPRoutes: false, allowsAccountDownloads: true, fetch: fetch)
+        self.init(client: client, keychain: keychain, uptime: { ProcessInfo.processInfo.systemUptime }, fetch: fetch)
+    }
+
+    convenience init(client: AccessAccountClient?, keychain: AccessAccountKeychain = .init(), uptime: @escaping () -> TimeInterval,
+                     fetch: @escaping @Sendable (AccessAccountClient, AccessAccountCredential) async throws -> AccessAccountEntitlement = { try await $0.read($1) }) {
+        self.init(client: client, keychain: keychain, uptime: uptime, supportsTCPRoutes: false, allowsAccountDownloads: true, fetch: fetch)
     }
 
     init(client: AccessAccountClient?, keychain: AccessAccountKeychain = .init(),
