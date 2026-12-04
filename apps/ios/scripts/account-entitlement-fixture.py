@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run one simulator xcodebuild command against a temporary real Aegis account service."""
+import base64
 from contextlib import closing
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +44,7 @@ def run(command):
         env = os.environ.copy()
         with closing(sqlite3.connect(path)) as db:
             db.executescript((ROOT / 'services/access_account/schema.sql').read_text())
+            db.executescript((ROOT / 'services/access_account/web_routes.sql').read_text())
             for account, quota, up, down in [('A', 9007199254740997, 65539, 97), ('B', 1011, 1010, 17), ('C', 10000, 10, 20)]:
                 token = secrets.token_urlsafe(32)
                 db.execute('INSERT INTO accounts VALUES (?)', (account,))
@@ -50,6 +52,12 @@ def run(command):
                 db.execute('INSERT INTO plans VALUES (?,?,?,?,?,?)', (account, 'p', '1', now-10000, now+10000, account))
                 db.execute('INSERT INTO snapshots VALUES (?,?,?,?,?,?,NULL,?)', (account, '1', quota, up, down, now+10000, now))
                 if account == 'C':
+                    key = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip('=')
+                    config = ("vless://ca254b1c-ccc6-4a40-a931-16a08d7402a9@node.example:443"
+                              f"?security=reality&type=tcp&flow=xtls-rprx-vision&sni=example.com&pbk={key}&sid=0123456789abcdef&fp=chrome")
+                    db.execute('INSERT INTO web_route_nodes VALUES (?,?,?,?,?,?,?,?,?,?)',
+                               (account, sha256(token.encode()).digest(), '1', 'reality', 'session-C', 1, config,
+                                'browser-relay.example', '10.79.0.1:443', secrets.token_urlsafe(32)))
                     db.execute('UPDATE snapshots SET measured_at=? WHERE account_id=?', (now, account))
                 env['TEST_RUNNER_AEGIS_S1_FIXTURE_' + account] = token
             db.commit()

@@ -289,7 +289,7 @@ final class AccessEmbeddedProxyEntrySession {
             switch transport {
             case .http: next = .http(try AccessHTTPInboundListener(registration: registration, preparedSocket: boundSocket, tunnels: opener))
             case .socks5: next = .socks5(try AccessSOCKS5InboundListener(registration: registration, preparedSocket: boundSocket, tunnels: opener))
-            case .https: throw AccessSiteSessionError.runtimeNotReady
+            case .https, .masque: throw AccessSiteSessionError.runtimeNotReady
             }
             try await next.startPaused(at: Date())
         } catch {

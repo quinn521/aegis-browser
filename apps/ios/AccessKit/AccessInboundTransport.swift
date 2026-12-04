@@ -9,6 +9,9 @@ public enum AccessInboundTransport: UInt8, Codable, Sendable, Equatable, Hashabl
     case http = 1
     case https = 2
     case socks5 = 3
+    /// Process-owned WebKit relay. It can only be bound with the matching
+    /// ephemeral TLS identity. External registration records cannot grant it.
+    case masque = 4
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -17,6 +20,7 @@ public enum AccessInboundTransport: UInt8, Codable, Sendable, Equatable, Hashabl
     }
 
     public func encode(to encoder: Encoder) throws {
+        guard self != .masque else { throw AccessContractError.unknownInboundTransport(rawValue) }
         var container = encoder.singleValueContainer()
         try container.encode(rawValue)
     }

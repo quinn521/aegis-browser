@@ -10,11 +10,13 @@ public struct AccessManagedProxyEndpoint: Sendable, Equatable {
     public var port: UInt16
     public var state: AccessProxyEndpointState
     public var transport: AccessInboundTransport
+    public var relay: AccessWholeRouteBinding?
 
     public var hasAdmittedBinding: Bool {
         !identity.isEmpty && generation != 0
             && (loopbackHost == "127.0.0.1" || loopbackHost == "::1")
             && port != 0 && (transport != .socks5 || port != 1080)
+            && ((transport == .masque) == (relay != nil))
     }
 
     public init(
@@ -23,7 +25,8 @@ public struct AccessManagedProxyEndpoint: Sendable, Equatable {
         loopbackHost: String,
         port: UInt16,
         state: AccessProxyEndpointState,
-        transport: AccessInboundTransport = .http
+        transport: AccessInboundTransport = .http,
+        relay: AccessWholeRouteBinding? = nil
     ) {
         self.identity = identity
         self.generation = generation
@@ -31,6 +34,7 @@ public struct AccessManagedProxyEndpoint: Sendable, Equatable {
         self.port = port
         self.state = state
         self.transport = transport
+        self.relay = relay
     }
 }
 
@@ -395,6 +399,9 @@ public final class AccessHostDataStoreRegistry {
         case .http: configuration = ProxyConfiguration(httpCONNECTProxy: address)
         case .https: configuration = ProxyConfiguration(httpCONNECTProxy: address, tlsOptions: NWProtocolTLS.Options())
         case .socks5: configuration = ProxyConfiguration(socksv5Proxy: address)
+        case .masque:
+            guard let binding = endpoint.relay else { return nil }
+            configuration = binding.configuration(port: port)
         }
         configuration.allowFailover = false
         return configuration

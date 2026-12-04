@@ -6,6 +6,8 @@
 	<string>$(AEGIS_ACCESS_RELEASE_CHANNEL)</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh-Hans</string>
+	<key>AegisAccessRealityWebRoutes</key>
+	<string>$(AEGIS_ACCESS_REALITY_WEB_ROUTES)</string>
 	<key>AegisAccountServiceOrigin</key>
 	<string>$(AEGIS_ACCOUNT_SERVICE_ORIGIN)</string>
 	<key>AegisFirebaseChannel</key>

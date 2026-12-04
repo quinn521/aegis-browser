@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import time
 
-from . import credentials, orders, store
+from . import credentials, orders, store, web_routes
 from .panel import Panel
 
 
@@ -176,7 +176,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         # BaseHTTPRequestHandler normalizes a leading "//"; require the wire target.
-        if self.requestline.split()[1] != _PATH:
+        target = self.requestline.split()[1]
+        if target not in (_PATH, "/v1/me/web-routes"):
             self._json(404, {"error": "not_found"})
             return
         lengths = self.headers.get_all("Content-Length", [])
@@ -188,8 +189,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(401, {"error": "unauthorized"})
             return
         try:
-            snapshot = store.read_current(self.server.database_path, token, self.server.clock_ms,
-                                          panel=self.server.panel)
+            snapshot = store.read_current(self.server.database_path, token, self.server.clock_ms, panel=self.server.panel,
+                                          project=web_routes.catalogue if target == "/v1/me/web-routes" else None)
         except store.Unavailable:
             self._json(503, {"error": "entitlement_unavailable"})
             return

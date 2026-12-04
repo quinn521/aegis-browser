@@ -115,6 +115,7 @@
 		4CA79BF45CD8160FBE76B2B9 /* AegisEmbeddedCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 40E16AA269A91C551848C9F3 /* AegisEmbeddedCore.xcframework */; };
 		4E1C80649D945BD9177D08EE /* AccessSiteSessionFaultFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5ADAEF9C8D88D0B0D8141614 /* AccessSiteSessionFaultFixture.swift */; };
 		4F504AF95652B64B5FAB7DBD /* icon-96.png in Resources */ = {isa = PBXBuildFile; fileRef = 1D09CCA62AF745FE8DD82CBE /* icon-96.png */; };
+		4FB566B7B65234A6002CDD72 /* AccessWholeRouteSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 374280A8B9FECD0984F64449 /* AccessWholeRouteSelection.swift */; };
 		506B25D23A79E9EEB668B1DE /* manifest.json in Resources */ = {isa = PBXBuildFile; fileRef = 929074D962010764650D38AB /* manifest.json */; };
 		50CBB62480F78124F9AABD3B /* TabLifecycleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1486ACADEC6B1D6FBFF390F1 /* TabLifecycleTests.swift */; };
 		51A012093196ED6DBBDC7C07 /* PhishingScorerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69CE8B03056668D2B0F3FD6F /* PhishingScorerTests.swift */; };
@@ -150,6 +151,7 @@
 		5F330B083DC9F2371801C627 /* AccessDevAllowBlockSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21DFE3B27F6365B330F0E739 /* AccessDevAllowBlockSectionView.swift */; };
 		5F3417E7B4BCA29FBC13A8EC /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 68E446701B5F847B61CB3995 /* PrivacyInfo.xcprivacy */; };
 		5F49F1C483F473646F56D052 /* ReadingLibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9594C0B3C26733D2849ABD0 /* ReadingLibraryView.swift */; };
+		5F4BF470175815BD4AB5C42A /* AccessWholeRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66CAED4EF6079626AC0DFC33 /* AccessWholeRoute.swift */; };
 		5FE3981BD2CDA9CC144757EA /* MarkdownDocument.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA0DA9F3DA9CF9D087B20D97 /* MarkdownDocument.swift */; };
 		6010939F102376A554F2AAC6 /* MarkdownReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0A2CF06F4CE8F740E55AED0 /* MarkdownReaderView.swift */; };
 		60B3F5A46ED48E0EEE59FDEC /* AccessProxyCapabilityPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 848462AF10B5714544903958 /* AccessProxyCapabilityPresentation.swift */; };
@@ -653,6 +655,7 @@
 		357D332C873868D468F3899E /* pt */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = pt; path = pt.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		36ACB8E5525D10A647ACB313 /* WorkspaceAndDownloadTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceAndDownloadTests.swift; sourceTree = "<group>"; };
 		371AA99E2C992DA2574009F0 /* RemoteDiagnosticsControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteDiagnosticsControllerTests.swift; sourceTree = "<group>"; };
+		374280A8B9FECD0984F64449 /* AccessWholeRouteSelection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessWholeRouteSelection.swift; sourceTree = "<group>"; };
 		377FD9FAC5FA036BC6F4BA0D /* BrowserLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserLibraryView.swift; sourceTree = "<group>"; };
 		39572A60EB59172506D03265 /* AegisUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = AegisUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		397CB2F7CB8A372260242996 /* AegisApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AegisApp.swift; sourceTree = "<group>"; };
@@ -719,6 +722,7 @@
 		64D2BFEF59B3EFF8EE72A6DC /* PIIScannerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PIIScannerTests.swift; sourceTree = "<group>"; };
 		660CBFFCF5B233BB1EB17FA5 /* AccessSiteIntentStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessSiteIntentStore.swift; sourceTree = "<group>"; };
 		669E8874CA5612998070CDBC /* LocalizationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalizationTests.swift; sourceTree = "<group>"; };
+		66CAED4EF6079626AC0DFC33 /* AccessWholeRoute.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessWholeRoute.swift; sourceTree = "<group>"; };
 		66D2695453C0647BA59FA6AE /* WebExtensionRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebExtensionRuntime.swift; sourceTree = "<group>"; };
 		6733AFE11F915473A79FECC7 /* AccessSiteIntentError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessSiteIntentError.swift; sourceTree = "<group>"; };
 		680E0746E69F8E18145002C0 /* AccessNavigationRetryPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessNavigationRetryPolicy.swift; sourceTree = "<group>"; };
@@ -1478,6 +1482,7 @@
 				80D84634472E2C87E1E94807 /* AccessSOCKS5InboundListener.swift */,
 				5C847A626F65D47D1D17E704 /* AccessSOCKS5InboundParser.swift */,
 				1C7C36C3C9090166DBD16A0B /* AccessSOCKS5InboundSession.swift */,
+				66CAED4EF6079626AC0DFC33 /* AccessWholeRoute.swift */,
 				0B0D310258CB99216B852E7F /* AccessXrayArchitecture.swift */,
 				BAC0E9894849CCDEEA99381C /* AccessXrayAssetDigest.swift */,
 				CCA7AEB1B5BC8BB28B46A10E /* AccessXrayAssetKind.swift */,
@@ -1584,6 +1589,7 @@
 				F8125D6AEB6AD1F1B223D1B9 /* AccessThreeXUIWebEntry.swift */,
 				0CE69F147725CCB975EFDA4B /* AccessUsagePage.swift */,
 				A71C6CF9E940DE74ED2C5C5B /* AccessUsageSummaryView.swift */,
+				374280A8B9FECD0984F64449 /* AccessWholeRouteSelection.swift */,
 				397CB2F7CB8A372260242996 /* AegisApp.swift */,
 				C485534B4976D4BE952AF1A6 /* AegisFirebase.swift */,
 				ABC674B39EE41277890C67F8 /* AegisRootView.swift */,
@@ -2388,6 +2394,7 @@
 				03260D511FCB04A738F9D49F /* AccessThreeXUIWebEntry.swift in Sources */,
 				5DF6C5DD65244348EE137046 /* AccessUsagePage.swift in Sources */,
 				857C11DBFB6FC8DD89F67A46 /* AccessUsageSummaryView.swift in Sources */,
+				4FB566B7B65234A6002CDD72 /* AccessWholeRouteSelection.swift in Sources */,
 				61797526B136E555C3ABCC83 /* AegisApp.swift in Sources */,
 				8C62DE4513C296C37692E06F /* AegisFirebase.swift in Sources */,
 				8783373417B125F59C243517 /* AegisRootView.swift in Sources */,
@@ -2635,6 +2642,7 @@
 				481ED0183FA05FF75F30F8C7 /* AccessSiteSessionOrchestrating.swift in Sources */,
 				EA28A1D438288C623F2FFF43 /* AccessSiteSessionRequestRoute.swift in Sources */,
 				8C8F17DDAB4891C02A73AC86 /* AccessSiteSessionState.swift in Sources */,
+				5F4BF470175815BD4AB5C42A /* AccessWholeRoute.swift in Sources */,
 				EB9DAD243C19D743DA4AE6CF /* AccessXrayArchitecture.swift in Sources */,
 				2FD590B208522C7911B8E712 /* AccessXrayAssetDigest.swift in Sources */,
 				0CE8140B92FDC5BE379CF5FB /* AccessXrayAssetKind.swift in Sources */,

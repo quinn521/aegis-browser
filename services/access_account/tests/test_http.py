@@ -83,6 +83,38 @@ class EntitlementHTTPTest(unittest.TestCase):
         self.assertIn("no-store", (response.getheader("Cache-Control") or "").lower().split(", "))
         return response.status, json.loads(response.read())
 
+    def test_web_routes_follow_login_period_and_node_rotation(self):
+        self.db.executescript(SCHEMA.with_name("web_routes.sql").read_text())
+        route = "/v1/me/web-routes"
+        fields = ("A", hashlib.sha256(self.tokens["A"].encode("ascii")).digest(), "period-A", "reality", "node-a", 1, "vless-fixture-a",
+                  "local.aegis.example", "10.77.0.1:443", "a" * 24)
+        self.db.execute("INSERT INTO web_route_nodes VALUES (?,?,?,?,?,?,?,?,?,?)", fields)
+        self.db.commit()
+
+        def read(account):
+            return self.query(http.client.HTTPConnection(*self.server.server_address), self.tokens[account], path=route)
+
+        status, first = read("A")
+        self.assertEqual(status, 200)
+        self.assertEqual((first["accountId"], first["periodId"]), ("A", "period-A"))
+        self.assertLessEqual(first["expiresAt"], NOW + 60_000)
+        self.assertEqual([n["id"] for n in first["nodes"]], ["node-a"])
+        second_login = self.session("A")
+        self.db.commit()
+        self.assertEqual(self.query(http.client.HTTPConnection(*self.server.server_address), second_login, path=route)[1]["nodes"], [])
+        self.assertEqual(read("B")[1]["nodes"], [])
+        self.assertEqual(read("expired")[1]["nodes"], [])
+        self.assertEqual(self.query(http.client.HTTPConnection(*self.server.server_address), "invalid", path=route)[0], 401)
+        self.db.execute("UPDATE web_route_nodes SET node_id='node-b', revision=2, client_config=?, gateway=?, gateway_token=?",
+                        ("vless-fixture-b", "10.77.0.2:443", "b" * 24))
+        self.db.commit()
+        node, = read("A")[1]["nodes"]
+        self.assertEqual((node["id"], node["revision"], node["gateway"], node["bearerToken"]),
+                         ("node-b", 2, "10.77.0.2:443", "b" * 24))
+        self.db.execute("DELETE FROM web_route_nodes")
+        self.db.commit()
+        self.assertEqual(read("A")[1]["nodes"], [])
+
     def ok(self, client, account):
         status, data = self.query(client, self.tokens[account])
         self.assertEqual(status, 200)

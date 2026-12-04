@@ -6,10 +6,11 @@ import VisionKit
 extension AccessTestNodePage: Identifiable {}
 
 struct AccessTestNodeOptionsLink: View {
+    @EnvironmentObject private var account: AccessAccountSession
     let isPrivate: Bool
 
     var body: some View {
-        if AccessTestNodeRepository.shared.allowsEditing(isPrivate: isPrivate) {
+        if !isPrivate && (AccessTestNodeRepository.shared.allowsEditing(isPrivate: false) || account.supportsWebRoutes) {
             NavigationLink {
                 AccessTestNodeProfilesView(isPrivate: isPrivate)
             } label: {
@@ -21,10 +22,23 @@ struct AccessTestNodeOptionsLink: View {
 }
 
 private struct AccessTestNodeProfilesView: View {
+    @EnvironmentObject private var account: AccessAccountSession
     let isPrivate: Bool
 
     var body: some View {
         Form {
+            if !isPrivate && account.supportsWebRoutes && account.webRoutes.account != nil {
+                LabeledContent {
+                    if account.webRoutes.current != nil {
+                        Text("全 REALITY", tableName: "AccessTestNode")
+                    } else {
+                        Text("当前订阅线路暂不可用。", tableName: "AccessTestNode")
+                    }
+                } label: {
+                    Text("当前账号的网页线路", tableName: "AccessTestNode")
+                }
+                .accessibilityIdentifier("access-account-web-route")
+            }
             if AccessTestNodeRepository.shared.allowsEditing(isPrivate: isPrivate) {
                 NavigationLink {
                     AccessTestNodeDetailView(isPrivate: isPrivate)
