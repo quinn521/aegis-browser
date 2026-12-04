@@ -6,6 +6,20 @@ import Synchronization
 import AegisEmbeddedCore
 #endif
 
+public enum AccessAccountWebNode: Equatable, Sendable {
+    case realityVision(AccessRealityVisionParameters)
+    case amneziaWG(String)
+
+    public static func validatedAWG(_ profile: String) throws -> Self {
+        #if canImport(AegisEmbeddedCore)
+        guard EmbeddedcoreValidateAWGProfile(profile) else { throw AccessSiteSessionError.nodeUnavailable }
+        return .amneziaWG(profile)
+        #else
+        throw AccessGoEmbeddedCore.LinkError.frameworkNotLinked
+        #endif
+    }
+}
+
 /// In-process Xray bridge backed by the gomobile `AegisEmbeddedCore` package.
 ///
 /// Construction succeeds only when the verified framework is linked. Digests

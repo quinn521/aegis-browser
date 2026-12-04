@@ -564,6 +564,30 @@ Pass `--node-file ~/Downloads/Aegis-Mock-Nodes.json` before the test command in
 the WebKit HTTPS test on a reachable operator node. Keep the private input on the
 fixture host, outside the app bundle and source tree.
 
+### AmneziaWG for ordinary iOS webpages
+
+Set the signed build setting `AEGIS_ACCESS_ACCOUNT_TCP_ROUTES=AWG` with the same
+account-service origin to select the AWG route. Initialize the optional table
+with `sqlite3 accounts.sqlite < services/access_account/awg_routes.sql`. Provision
+one single-peer 3X-UI client profile per session hash, account and period. Treat
+the profile and database backups as private keys. A client key belongs to one
+device. Give each device its own peer configuration.
+
+The login callback and entitlement refresh fetch `GET /v1/me/awg-routes` with the
+existing bearer. The server applies the same expiry and entitlement checks as
+REALITY. WebKit opens the app-owned loopback CONNECT listener, which dials through
+an in-process AWG network stack using the profile DNS. Ordinary Access-enabled
+webpages retain end-to-end HTTPS. The private-window publisher keeps its own
+lifecycle. The app requires neither a system VPN nor an additional certificate.
+
+For the simulator test pass `--awg-file ~/Downloads/awg-client-01.conf` to
+`apps/ios/scripts/account-entitlement-fixture.py` before the xcodebuild command.
+Use a dedicated peer and an owner-only (0600) export on the fixture host.
+The fixture provisions account D and the simulator receives the profile after
+mock login. Run `AccessAccountSessionTests/testOperatorAWGRouteLoadsHTTPSInWebKit`
+to verify the rendered HTTPS page. The bridge's `TestOperatorAccountAWGHandshake`
+can be run through the same fixture in a separate invocation.
+
 ### Follow-up
 
 - [ ] Verify the production identity provider callback and session-scoped node provisioning on a signed device.

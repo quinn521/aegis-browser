@@ -60,7 +60,7 @@ class NoticePackageTests(unittest.TestCase):
             "\nstruct ThirdPartyNoticesView:", 1)[0]
         generated = notices.render("ios")
         expected_sources = re.findall(rb"^Source file: (.+)$", generated, re.MULTILINE)
-        self.assertEqual(len(expected_sources), 31)
+        self.assertEqual(len(expected_sources), 35)
         self.assertIn(b"scripts/licenses/sdk-licenses/mbprogresshud.txt", expected_sources)
         inherited = notices.read(notices.ROOT, f"{notices.ACCESS}/v2fly-domain-list-community.txt")
         self.assertEqual(hashlib.sha256(inherited).hexdigest(), "b9d84a22870d3f21c91a4c6e410c9cc51d00902f5233ad0c84011479244bf7d2")
@@ -131,6 +131,7 @@ for notice in document.notices.dropFirst(6) {
 precondition(presented.contains { $0.body.contains("Source snapshot: https://github.com/publicsuffix/list/blob/") })
 precondition(presented.contains { $0.title.contains("Xray-core") && $0.body.contains("Mozilla Public License Version 2.0") })
 precondition(presented.contains { $0.title.contains("libXray") && $0.body.contains("MIT License") })
+precondition(presented.contains { $0.title.contains("amneziawg-go") && $0.body.contains("WireGuard LLC") })
 precondition(presented.contains {
     $0.title == "GeoSite standard data — sources and licenses"
         && $0.body.contains("The unmodified standard geosite.dat is shipped in the iOS app.")
