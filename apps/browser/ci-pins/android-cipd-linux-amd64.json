@@ -1,6 +1,10 @@
 {
   "chromiumCommit": "aa8057651dc34373e52d0a0cefd7904a11b3e130",
   "depsBlob": "b35a8409181b8861279ee465e6084c459ecc1c45",
+  "dawn": {
+    "revision": "6e24542436a3ef58d4a1110f01712da9afbff3e3",
+    "depsBlob": "eb32330c6efe37e17d244dd363fd234d7c5710e7"
+  },
   "packages": {
     "src/buildtools/linux64": [
       {
@@ -162,6 +166,20 @@
         "version": "version:3@3.11.9.chromium.38"
       }
     ],
+    "src/third_party/dawn/tools/golang/linux-amd64": [
+      {
+        "package": "infra/3pp/tools/go/linux-amd64",
+        "instance_id": "Mf0NcfJEiXdaREt9DByU9IP9spfElIU5qSPjm8QA_-cC",
+        "version": "version:3@1.26.6"
+      }
+    ],
+    "src/third_party/dawn/tools/golang/linux-arm64": [
+      {
+        "package": "infra/3pp/tools/go/linux-arm64",
+        "instance_id": "nDhF1jsIvmuBvWAtRLVtzhs_lQQ8Q1bHmrvLhldyvDMC",
+        "version": "version:3@1.26.6"
+      }
+    ],
     "src/third_party/gperf/cipd": [
       {
         "package": "infra/3pp/tools/gperf/linux-amd64",
@@ -219,5 +237,5 @@
       }
     ]
   },
-  "resolvedVersionsSha256": "b73ad0d70e4cfbbe893ab0678842f5de1841845f961dc18e541d5606bd07597c"
+  "resolvedVersionsSha256": "ac870fb5fd7a58ca6f138c7a8635c80e36c9b6fc4212a3d4bf1f12799344476b"
 }

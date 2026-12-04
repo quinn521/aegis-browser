@@ -45,6 +45,14 @@ infra/3pp/tools/cpython3/linux-amd64
 	version:3@3.11.9.chromium.38
 	t7igptFxuJGP2lGu4db_6wyKFMeR-x0LxddFTIydlJsC
 
+infra/3pp/tools/go/linux-amd64
+	version:3@1.26.6
+	Mf0NcfJEiXdaREt9DByU9IP9spfElIU5qSPjm8QA_-cC
+
+infra/3pp/tools/go/linux-arm64
+	version:3@1.26.6
+	nDhF1jsIvmuBvWAtRLVtzhs_lQQ8Q1bHmrvLhldyvDMC
+
 infra/3pp/tools/gperf/linux-amd64
 	version:3@3.2.chromium.1
 	SdFRZXXOL0iqj1llLHRtlQIuMc9f2AeWE-Fv1B4BXOEC

@@ -63,6 +63,12 @@
   "src/third_party/cpython3/host": [
     "infra/3pp/tools/cpython3/linux-amd64"
   ],
+  "src/third_party/dawn/tools/golang/linux-amd64": [
+    "infra/3pp/tools/go/linux-amd64"
+  ],
+  "src/third_party/dawn/tools/golang/linux-arm64": [
+    "infra/3pp/tools/go/linux-arm64"
+  ],
   "src/third_party/gperf/cipd": [
     "infra/3pp/tools/gperf/linux-amd64"
   ],

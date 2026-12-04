@@ -22,7 +22,7 @@ if __package__:
     from .android_cipd import read_package_pins, require_free_space, required_packages, verify_installation
     from .android_cipd import private_member, site_coordination, site_coordination_id, staging_space
     from .android_cipd import require_registered_mount_view, require_sync_solutions
-    from .android_cipd import BUNDLETOOLS, GCLIENT_ARGS, REQUIRED_GENERATED_FILES
+    from .android_cipd import BUNDLETOOLS, DAWN, GCLIENT_ARGS, REQUIRED_GENERATED_FILES
     from .android_cipd import linux_mounts, scoped_git_trust, stream_digest
     from .android_cipd import committed_crlf_bytes
 else:
@@ -31,7 +31,7 @@ else:
     from android_cipd import read_package_pins, require_free_space, required_packages, verify_installation
     from android_cipd import private_member, site_coordination, site_coordination_id, staging_space
     from android_cipd import require_registered_mount_view, require_sync_solutions
-    from android_cipd import BUNDLETOOLS, GCLIENT_ARGS, REQUIRED_GENERATED_FILES
+    from android_cipd import BUNDLETOOLS, DAWN, GCLIENT_ARGS, REQUIRED_GENERATED_FILES
     from android_cipd import linux_mounts, scoped_git_trust, stream_digest
     from android_cipd import committed_crlf_bytes
 
@@ -380,7 +380,7 @@ def create_snapshot(site, parent, *, profile='apk', minimum_free_gib=80, admissi
         raise ValueError('Private Android free-space reserve must be a nonnegative GiB count')
     reserve = minimum_free_gib * 1024**3
     require_free_space(parent, reserve)
-    required = required_packages(read_package_pins(admission['chromiumBase']), profile)
+    required = required_packages(admitted_package_pins(admission), profile)
     payloads = set(required) | selected_gcs_destinations(admission)
     source = site / 'src'
     require_external_snapshot(parent, site, source)
@@ -1090,6 +1090,13 @@ def validate_dependency_digest(receipt, admission):
         raise ValueError('Private gitDependenciesSha256 differs from the admitted Git revisions')
 
 
+def admitted_package_pins(admission):
+    pins = read_package_pins(admission['chromiumBase'])
+    if 'dawn' in pins and admission['gitDependencies'].get(DAWN) != pins['dawn']['revision']:
+        raise ValueError('Android sync admission must select the pinned Dawn Git revision')
+    return pins
+
+
 def required_generated_files(admission):
     generated = admission.get('generatedFiles')
     if not isinstance(generated, dict) or set(generated) != REQUIRED_GENERATED_FILES:
@@ -1172,6 +1179,7 @@ def admit_registered_sync(site, descriptor, driver):
     pin = json.loads((browser / 'ci-pins/android.json').read_bytes())
     if admission['chromiumBase'] != pin['commit']:
         raise ValueError('Android sync admission differs from the committed Chromium pin')
+    admitted_package_pins(admission)
     check_site_lock(site, descriptor)
     return admission
 
@@ -1387,11 +1395,11 @@ def verify_private_inputs(job, site, verified, profile):
     if origin.get('buildProfile') != profile:
         raise ValueError('Private snapshot was copied for another Android build profile')
     validate_snapshot_origin(job, site, origin, admission)
+    pins = admitted_package_pins(admission)
     dependency_receipt = driver['verify_android_private_deps'](
         job, admission=admission, browser=browser, product_commit=product_commit)
     validate_receipt_binding(dependency_receipt, admission, verified, job)
     validate_dependency_digest(dependency_receipt, admission)
-    pins = read_package_pins(verified['chromiumBase'])
     required = required_packages(pins, profile)
     roots = {Path(name) for name in required}
     sealed_tools = {}
@@ -1477,7 +1485,7 @@ def revalidate_private_inputs(job, inputs, *, descriptor=8, retained=False):
     for name in ('chromiumBase', 'sourceHead', 'chromiumTree', 'v8Tree', 'gitDependenciesSha256', 'syncConfigSha256'):
         if current.get(name) != inputs[name]:
             raise ValueError(f'Private dependency input changed during compilation: {name}')
-    required = required_packages(read_package_pins(inputs['chromiumBase']), inputs['profile'])
+    required = required_packages(admitted_package_pins(admission), inputs['profile'])
     validate_cipd_receipt(inputs.get('cipdReceipt'), required, admission, inputs['profile'])
     if inputs['cipdReceipt']['verifiedCipdSha256'] != inputs['verifiedCipdSha256']:
         raise ValueError('Private CIPD receipt differs from the input seal')

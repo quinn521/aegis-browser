@@ -49,6 +49,7 @@ The provider's `generatedFiles` manifest must contain exactly these hook outputs
 - `src/build/util/MINIBRANCH`
 - `src/gpu/config/gpu_lists_version.h`
 - `src/skia/ext/skia_commit_hash.h`
+- `src/gpu/webgpu/DAWN_VERSION`
 - `src/gpu/webgpu/dawn_commit_hash.h`
 
 The complete GCS archive set covers Clang, Clang runtime and Rust, plus Linux WebUI Node (`node-linux` at `src/third_party/node/linux`) and `node_modules` (`node-modules` at `src/third_party/node/node_modules`), both from the `chromium-nodejs` bucket. Verify each archive's destination, bucket, object name, generation, size and SHA-256, and the private payload manifest and digests. Verify the selected CIPD package instances and payload bytes separately.
@@ -228,6 +229,10 @@ binding the Chromium and V8 trees and pinned Git dependencies to the verified CI
 inventory and mounting those private tools read-only during compilation.
 
 When bumping Chromium, read the Linux x64 package names and versions from that commit's DEPS.
+For Dawn, verify the Chromium gitlink and recursive DEPS declaration, then read the Linux amd64 and arm64
+Go selectors from that Dawn revision's DEPS. Record the Dawn revision and DEPS blob under `dawn` in the
+CIPD pins. Formal sync admission must include that revision at `src/third_party/dawn` in `gitDependencies`.
+Every Android build profile verifies and stages both Go packages because Tint selects a host tool at runtime.
 Prepare an ensure file with `$VerifiedPlatform linux-amd64`, `$ResolvedVersions resolved-versions.txt`,
 and one `@Subdir` group per tool directory containing its package names and DEPS selectors.
 Run `cipd ensure-file-resolve -ensure-file tools.ensure` in that directory, retain the resulting

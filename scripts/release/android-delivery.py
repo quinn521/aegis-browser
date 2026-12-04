@@ -210,18 +210,27 @@ def publish_reservation(site, output, run_id, sha, spool, spool_identity, *, out
                 'Android signing handoff mount changed before reservation')
         bindings.append((markers[1], handoff_fd))
     created = []
-    with signer_inputs.open_directory(coordination) as coordination_fd:
+    with (signer_inputs.open_directory(coordination) as coordination_fd,
+          signer_inputs.open_directory(output.name, dir_fd=output_fd) as run_fd):
         try:
             for marker, directory_fd in bindings:
                 os.mkdir(marker.name, 0o700, dir_fd=directory_fd)
                 created.append((marker.name, directory_fd))
             require_volume_bindings(reservation, output, spool)
             site_locks.check_site_lock(site, lock_fd)
+            check_owner_at(run_fd, '.aegis-build-owner', run_id, sha, sync=True)
+            os.fsync(run_fd)
             for _, directory_fd in bindings:
                 os.fsync(directory_fd)
             # Sync can block. Recheck the bindings and lease at publication.
             require_volume_bindings(reservation, output, spool)
             site_locks.check_site_lock(site, lock_fd)
+            require_output_mount(output, output_fd)
+            require(os.path.samestat(os.fstat(run_fd), output.lstat()),
+                    'Android producer output changed before reservation')
+            if spool is not None:
+                require(os.path.samestat(os.fstat(handoff_fd), spool.parent.lstat()),
+                        'Android signing handoff mount changed before reservation')
             require(os.path.samestat(os.fstat(coordination_fd), coordination.lstat()),
                     'Use the registered site coordination mount')
             os.mkdir(reservation.name, 0o700, dir_fd=coordination_fd)
@@ -294,7 +303,7 @@ def entry_at(directory_fd, name):
         return None
 
 
-def check_owner_at(fd, marker, run_id, sha):
+def check_owner_at(fd, marker, run_id, sha, *, sync=False):
     expected = f'{run_id}\n{sha}\n'.encode('ascii')
     ownership = entry_at(fd, marker)
     require(ownership and stat.S_ISREG(ownership.st_mode), 'Cannot prove ownership of Android producer output')
@@ -302,6 +311,8 @@ def check_owner_at(fd, marker, run_id, sha):
     with os.fdopen(os.open(marker, flags, dir_fd=fd), 'rb') as stream:
         require(os.path.samestat(ownership, os.fstat(stream.fileno())) and stream.read(len(expected) + 1) == expected,
                 'Cannot prove ownership of Android producer output')
+        if sync:
+            os.fsync(stream.fileno())
 
 
 def remove_recorded_output(path, run_id, sha, marker_name='.aegis-producer', *, parent_fd):
@@ -321,6 +332,9 @@ def remove_recorded_output(path, run_id, sha, marker_name='.aegis-producer', *, 
     with signer_inputs.open_directory(retiring, dir_fd=parent_fd) as fd:
         if entry_at(fd, marker_name) is not None:
             check_owner_at(fd, marker_name, run_id, sha)
+            # Keep the retirement name and cleaned directory recoverable before
+            # removing the ownership proof, including after an interrupted rename.
+            os.fsync(parent_fd)
             with os.scandir(fd) as children:
                 for child in list(children):
                     if child.name == marker_name:
@@ -330,6 +344,7 @@ def remove_recorded_output(path, run_id, sha, marker_name='.aegis-producer', *, 
                     else:
                         os.unlink(child.name, dir_fd=fd)
             require(os.listdir(fd) == [marker_name], 'Android producer retirement directory still contains files')
+            os.fsync(fd)
             os.unlink(marker_name, dir_fd=fd)
         # Without a marker only the already-empty retirement directory may be removed.
         require(os.path.samestat(os.fstat(fd), os.stat(retiring, dir_fd=parent_fd, follow_symlinks=False)),
@@ -397,6 +412,8 @@ def retain_legacy_retirement_proof(site, lock_fd, output_fd, record, spool, spoo
     else:
         require(existing == [proof] and stat.S_ISDIR(os.stat(proof, dir_fd=output_fd, follow_symlinks=False).st_mode),
                 error)
+    # The legacy proof must survive even if the other volume loses its run slot first.
+    os.fsync(output_fd)
 
 
 def retire_producer_output(plan):
@@ -467,6 +484,10 @@ def retire_producer_output(plan):
             remove_recorded_output(spool, run_id, source['sha'], parent_fd=handoff_fd)
         marker = '.aegis-build-owner' if reservation is not None else '.aegis-producer'
         remove_recorded_output(output, run_id, source['sha'], marker, parent_fd=output_fd)
+        # An earlier attempt may have removed a run entry and failed to sync it.
+        for directory_fd in (handoff_fd, output_fd):
+            if directory_fd is not None:
+                os.fsync(directory_fd)
         check_mounts()
         if reservation is not None:
             release_reservation(reservation, output, spool, output_fd=output_fd, handoff_fd=handoff_fd)
@@ -697,13 +718,23 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
             def open_in_slot(name, flags):
                 return os.open(name, flags | os.O_NOFOLLOW, 0o640, dir_fd=slot_fd)
 
+            # Flush the staged files on their original descriptors before syncing
+            # the slot entry in the parent as part of reservation publication.
             for name, path in files.items():
                 with path.open('rb') as source, open(name, 'xb', opener=open_in_slot) as output:
                     shutil.copyfileobj(source, output)
                     os.fchmod(output.fileno(), 0o640)
+                    if not operator_vm:
+                        output.flush()
+                        os.fsync(output.fileno())
             with open('.aegis-producer', 'x', encoding='ascii', opener=open_in_slot) as marker:
                 marker.write(f"{producer['runId']}\n{identity['sha']}\n")
                 os.fchmod(marker.fileno(), 0o640)
+                if not operator_vm:
+                    marker.flush()
+                    os.fsync(marker.fileno())
+            if not operator_vm:
+                os.fsync(slot_fd)
             require_current_spool()
         site_locks.check_site_lock(chromium, lock_fd)
         site_id = producer_site_id(chromium, lock_fd, create=True)

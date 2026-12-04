@@ -22,6 +22,8 @@ PINS = Path(__file__).resolve().parents[2] / 'ci-pins' / 'android-cipd-linux-amd
 BUILD_INPUTS = Path(__file__).resolve().parents[2] / 'config' / 'android-cipd-build-inputs.json'
 BUNDLETOOLS = 'src/third_party/android_build_tools/bundletool/cipd'
 INSTRUMENTATION_TOOLS = {'src/third_party/hamcrest/cipd', 'src/third_party/aosp_dalvik/cipd'}
+DAWN = 'src/third_party/dawn'
+DAWN_GO_DIRECTORIES = frozenset(f'{DAWN}/tools/golang/linux-{arch}' for arch in ('amd64', 'arm64'))
 GCLIENT_ARGS = 'src/build/config/gclient_args.gni'
 REQUIRED_GENERATED_FILES = frozenset((
     GCLIENT_ARGS,
@@ -30,6 +32,7 @@ REQUIRED_GENERATED_FILES = frozenset((
     'src/build/util/MINIBRANCH',
     'src/gpu/config/gpu_lists_version.h',
     'src/skia/ext/skia_commit_hash.h',
+    'src/gpu/webgpu/DAWN_VERSION',
     'src/gpu/webgpu/dawn_commit_hash.h',
 ))
 GIT_HOOK_NAMES = (
@@ -174,11 +177,10 @@ def require_writable_site(site, *, checkout='src', inspect_git=True, desktop_out
         # directory mounts, and check that the output parent is a physical path.
         require_sync_solutions(site, [checkout, checkout + '/out'], mounts=mounts)
         if inspect_git:
-            # GN and Ninja can coexist with installed hooks on a desktop-only site.
-            inert_git = (not desktop_output or site_registration(site, android=False) is not None
-                         or android_site_evidence(site))
+            desktop_only = (desktop_output and site_registration(site, android=False) is None
+                            and not android_site_evidence(site))
             for repository in (source, v8):
-                require_sync_repository(site, repository, inert_git=inert_git)
+                require_sync_repository(site, repository, desktop_only=desktop_only)
 
 
 def require_owned_mount(directory, mounts, message):
@@ -291,19 +293,23 @@ def gcs_directories(site):
     return {str(relative_path(name)) for group in contents.values() for name in group}
 
 
-def require_sync_repository(site, directory, *, inert_git=True):
+def require_sync_repository(site, directory, *, desktop_only=False):
     pointer = directory / '.git'
     if not os.path.lexists(pointer):
         return
     query = source_query(directory, 'git')
     git_dir = Path(query('rev-parse', '--absolute-git-dir')).resolve(strict=True)
     common = Path(query('rev-parse', '--path-format=absolute', '--git-common-dir')).resolve(strict=True)
+    # Desktop output operations leave registered Git metadata in place.
+    if (desktop_only and not pointer.is_symlink() and pointer.is_file()
+            and git_dir.parent == common / 'worktrees'):
+        return
     if (pointer.is_symlink() or common != git_dir or not git_dir.is_relative_to(site)
             or (pointer.is_file() and not query('config', '--default', '', '--get', 'core.worktree'))):
         raise ValueError(f'Git metadata does not belong to the registered checkout: {directory}')
     require_sync_solutions(site, [str(git_dir.relative_to(site))])
     require_private_git_metadata(git_dir)
-    if inert_git:
+    if not desktop_only:
         require_inert_git_metadata(directory, query)
 
 
@@ -1409,6 +1415,15 @@ def read_package_pins(chromium_commit):
         raise ValueError('Invalid Chromium DEPS blob in Android CIPD pins')
     if not isinstance(pins.get('packages'), dict) or not pins['packages']:
         raise ValueError('No Android CIPD packages')
+    dawn_packages = {path for path in pins['packages'] if path.startswith(DAWN + '/')}
+    if dawn_packages or 'dawn' in pins:
+        dawn = pins.get('dawn')
+        if (not isinstance(dawn, dict) or set(dawn) != {'revision', 'depsBlob'}
+                or any(not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{40}', value)
+                       for value in dawn.values())):
+            raise ValueError('Invalid Dawn revision or DEPS blob in Android CIPD pins')
+        if dawn_packages != DAWN_GO_DIRECTORIES:
+            raise ValueError('Android CIPD pins require both Dawn Linux Go packages')
     has_tags = False
     for directory, packages in pins['packages'].items():
         if not relative_path(directory).relative_to('src').parts or not isinstance(packages, list) or not packages:
@@ -1446,6 +1461,8 @@ def required_packages(pins, profile):
         selected[path] = pins_for_dir
     if set(pins['packages']) - set(inputs):
         raise ValueError('Android CIPD pins contain an undeclared package directory')
+    if 'dawn' in pins and not DAWN_GO_DIRECTORIES <= selected.keys():
+        raise ValueError('Android build profiles require both Dawn Linux Go packages')
     return selected
 
 
@@ -1531,6 +1548,8 @@ def verify(source, profile, chromium_commit, *, expected_head, snapshot_parent, 
         identity = registered_source_identity(source, site)
         required = required_packages(pins, profile)
         inputs = [site / 'src/.git', site / 'src/DEPS', site / '.cipd', *(site / subdir for subdir in required)]
+        if 'dawn' in pins:
+            inputs.extend((site / DAWN / '.git', site / DAWN / 'DEPS'))
         require_registered_mount_view(site, *inputs, subtrees=True)
         # Rename only the verified tree into place. TemporaryDirectory removes
         # partial output on errors, including interruption during a package copy.
@@ -1586,17 +1605,19 @@ def scoped_git_trust(source, git, git_env):
     return args
 
 
-def check_deps_selectors(contents, required):
-    """Read only the package declarations for the pinned Linux x64 tool sets."""
+def check_deps_selectors(contents, required, *, dawn_revision=None, relative_to=None):
+    """Read selected package declarations without evaluating a DEPS file."""
+    label = 'Dawn DEPS' if relative_to == DAWN else 'Chromium DEPS'
+
     def fields(node):
         if not isinstance(node, ast.Dict):
-            raise ValueError('Expected a dictionary in Chromium DEPS')
+            raise ValueError(f'Expected a dictionary in {label}')
         return {ast.literal_eval(key): value for key, value in zip(node.keys, node.values, strict=True)}
 
     assignments = {stmt.targets[0].id: stmt.value for stmt in ast.parse(contents).body
                    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)}
     variables = fields(assignments['vars']) if 'vars' in assignments else {}
-    deps = fields(assignments['deps'])
+    deps = fields(assignments.get('deps'))
 
     def string(node):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -1609,24 +1630,36 @@ def check_deps_selectors(contents, required):
                 return string(variables[value])
             if node.func.id == 'Str' and isinstance(value, str):
                 return value
-        raise ValueError('Unsupported package selector expression in Chromium DEPS')
+        raise ValueError(f'Unsupported selector expression in {label}')
+
+    if dawn_revision is not None:
+        recursive = assignments.get('recursedeps')
+        if (DAWN not in deps or not string(deps[DAWN]).endswith('@' + dawn_revision)
+                or not isinstance(recursive, ast.List) or DAWN not in ast.literal_eval(recursive)):
+            raise ValueError('Chromium DEPS does not pin and recurse into the selected Dawn revision')
+    if relative_to is not None:
+        relative = assignments.get('use_relative_paths')
+        if not isinstance(relative, ast.Constant) or relative.value is not True:
+            raise ValueError(f'Expected relative package paths in {label}')
 
     for path, pins in required.items():
-        if path not in deps:
-            raise ValueError(f'Missing CIPD path in Chromium DEPS: {path}')
-        entry = fields(deps[path])
+        key = str(relative_path(path).relative_to(relative_to)) if relative_to is not None else path
+        if key not in deps:
+            raise ValueError(f'Missing CIPD path in {label}: {path}')
+        entry = fields(deps[key])
         packages = entry.get('packages')
         if string(entry.get('dep_type')) != 'cipd' or not isinstance(packages, ast.List):
-            raise ValueError(f'Expected CIPD packages in Chromium DEPS: {path}')
+            raise ValueError(f'Expected CIPD packages in {label}: {path}')
         selectors = []
         for package in packages.elts:
             row = fields(package)
             name = string(row.get('package'))
-            for key, value in (('platform', 'linux-amd64'), ('arch', 'amd64'), ('os', 'linux')):
-                name = name.replace('${{' + key + '}}', value)
+            if relative_to is None:
+                for placeholder, value in (('platform', 'linux-amd64'), ('arch', 'amd64'), ('os', 'linux')):
+                    name = name.replace('${{' + placeholder + '}}', value)
             selectors.append((name, string(row.get('version'))))
         if sorted(selectors) != sorted((pin['package'], pin['version']) for pin in pins):
-            raise ValueError(f'Android package selectors differ from Chromium DEPS: {path}')
+            raise ValueError(f'Android package selectors differ from {label}: {path}')
 
 
 def check_offline_resolutions(record, pins, required, *, complete=False):
@@ -1691,8 +1724,18 @@ def source_query(source, git):
     return query
 
 
-def checked_source_head(source, git, chromium_commit, deps_blob, required=None):
+def check_deps_blob(source, query, revisions, blob, project):
     deps = source / 'DEPS'
+    if not stat.S_ISREG(deps.lstat().st_mode):
+        raise ValueError(f'{project} DEPS must be a regular file')
+    for revision in revisions:
+        if query('rev-parse', f'{revision}:DEPS') != blob:
+            raise ValueError(f'{project} DEPS differs from the Android tool package pins')
+    if query('hash-object', '--no-filters', str(deps)) != blob:
+        raise ValueError(f'{project} DEPS differs from the Android tool package pins')
+
+
+def checked_source_head(source, git, chromium_commit, pins, required=None):
     query = source_query(source, git)
     head = query('rev-parse', '--verify', 'HEAD^{commit}')
     try:
@@ -1701,14 +1744,30 @@ def checked_source_head(source, git, chromium_commit, deps_blob, required=None):
         if error.returncode != 1:
             raise
         raise ValueError('Chromium checkout does not descend from the pinned commit') from error
-    if not stat.S_ISREG(deps.lstat().st_mode):
-        raise ValueError('Chromium DEPS must be a regular file')
-    for command in (['rev-parse', f'{chromium_commit}:DEPS'], ['rev-parse', f'{head}:DEPS'],
-                    ['hash-object', '--no-filters', str(deps)]):
-        if query(*command) != deps_blob:
-            raise ValueError('Chromium DEPS differs from the Android tool package pins')
-    if required is not None:
+    revisions = (chromium_commit,) if head == chromium_commit else (chromium_commit, head)
+    deps_blob = pins['depsBlob']
+    check_deps_blob(source, query, revisions, deps_blob, 'Chromium')
+    dawn = pins.get('dawn')
+    if dawn is not None:
+        dawn_revision = dawn['revision']
+        dawn_relative = DAWN.removeprefix('src/')
+        for revision in revisions:
+            if query('ls-tree', revision, '--', dawn_relative) != f'160000 commit {dawn_revision}\t{dawn_relative}':
+                raise ValueError('Chromium Dawn gitlink differs from the pinned Dawn revision')
+        dawn_root = source / dawn_relative
+        if dawn_root.resolve(strict=True) != dawn_root:
+            raise ValueError('Dawn checkout must be a physical directory')
+        dawn_query = source_query(dawn_root, git)
+        if dawn_query('rev-parse', '--verify', 'HEAD^{commit}') != dawn_revision:
+            raise ValueError('Dawn HEAD differs from the pinned Dawn revision')
+        check_deps_blob(dawn_root, dawn_query, (dawn_revision,), dawn['depsBlob'], 'Dawn')
+    if required is not None and dawn is None:
         check_deps_selectors(query('cat-file', 'blob', deps_blob), required)
+    elif required is not None:
+        top_level = {path: rows for path, rows in required.items() if path not in DAWN_GO_DIRECTORIES}
+        check_deps_selectors(query('cat-file', 'blob', deps_blob), top_level, dawn_revision=dawn_revision)
+        recursive = {path: required[path] for path in DAWN_GO_DIRECTORIES}
+        check_deps_selectors(dawn_query('cat-file', 'blob', dawn['depsBlob']), recursive, relative_to=DAWN)
     return head
 
 
@@ -1749,7 +1808,10 @@ def run_staging_tool(argv, output, reserve):
 
 def verify_installation(source, site, profile, chromium_commit, expected_head, pins, required,
                         archives, git, cipd, staging, *, reserve=None):
-    source_head = checked_source_head(source, git, chromium_commit, pins['depsBlob'], required)
+    dawn_inputs = (site / DAWN / '.git', site / DAWN / 'DEPS') if 'dawn' in pins else ()
+    if dawn_inputs:
+        require_registered_mount_view(site, *dawn_inputs, subtrees=True)
+    source_head = checked_source_head(source, git, chromium_commit, pins, required)
     if source_head != expected_head:
         raise ValueError('Chromium HEAD differs from the source verification result')
     registered_source = site / 'src'
@@ -1757,7 +1819,7 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
     def check_registered_head():
         # A non-recursive bind may hide mounts below the identical src inode.
         if source != registered_source and checked_source_head(
-                registered_source, git, chromium_commit, pins['depsBlob']) != source_head:
+                registered_source, git, chromium_commit, pins) != source_head:
             raise ValueError('Registered Chromium HEAD differs from the selected source')
 
     check_registered_head()
@@ -1825,9 +1887,11 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
             raise ValueError('Android CIPD registration changed during verification')
     check_registered_package_view(source, site, snapshots)
     encoded = json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()
-    if checked_source_head(source, git, chromium_commit, pins['depsBlob']) != source_head:
+    if checked_source_head(source, git, chromium_commit, pins) != source_head:
         raise ValueError('Chromium HEAD changed during verification')
     check_registered_head()
+    if dawn_inputs:
+        require_registered_mount_view(site, *dawn_inputs, subtrees=True)
     return {'receiptKind': 'tool-inventory', 'chromiumCommit': chromium_commit, 'sourceHead': source_head,
             'profile': profile, 'packages': receipt, 'verifiedCipdSha256': hashlib.sha256(encoded).hexdigest()}
 

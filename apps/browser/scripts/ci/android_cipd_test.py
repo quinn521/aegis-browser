@@ -395,10 +395,10 @@ else:
                     'TEST_ARCH': 'x64', 'TEST_SPLIT_SITE': '1', 'TEST_CALLS': str(self.calls),
                     'http_proxy': 'http://127.0.0.1:1'}
 
-    def run_script(self, script, *args, **env):
+    def run_script(self, script, *args, timeout=20, **env):
         self.calls.unlink(missing_ok=True)
         return subprocess.run(['bash', str(self.scripts / script), *args], env={**self.env, **env},
-                              capture_output=True, timeout=20)
+                              capture_output=True, timeout=timeout)
 
     def install_hook(self):
         self.hook.write_text('placeholder\n')
@@ -503,7 +503,7 @@ else:
                     (v8 / 'input').read_bytes(), self.config.read_bytes())
 
         def fetch(target):
-            return self.run_script('fetch-chromium.sh', '--sync-only', **{
+            return self.run_script('fetch-chromium.sh', '--sync-only', timeout=60, **{
                 **git_env, 'TEST_REAL_GIT': native_git, 'TEST_SPLIT_SITE': '0', 'TEST_PIN': target})
 
         desktop_config = self.config.read_text()
@@ -625,6 +625,49 @@ else:
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(b'mounted Android source', result.stderr)
                 self.assertFalse(self.calls.exists())
+
+    def test_desktop_linked_worktree_keeps_lock_reservation_and_mount_checks(self):
+        import fcntl
+
+        repo = self.site.parent / 'repository'
+        repo.mkdir()
+        native_git = shutil.which('git')
+
+        def git(*args):
+            return cipd.run_tool([native_git, '-C', str(repo), *args]).strip()
+
+        git('init', '-q')
+        git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+            '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', 'desktop fixture')
+        shutil.rmtree(self.source)
+        git('worktree', 'add', '-q', '--detach', str(self.source), 'HEAD')
+        env = {'TEST_REAL_GIT': native_git, 'TEST_SPLIT_SITE': '0'}
+        for script in ('build.sh', 'build-release.sh'):
+            with self.subTest(script=script):
+                with self.lock.open('rb') as holder:
+                    fcntl.flock(holder, fcntl.LOCK_SH)
+                    result = self.run_script(script, **env)
+                    self.assertIn(b'Another Chromium sync or CIPD verification holds', result.stderr)
+                    self.assertFalse(self.calls.exists())
+                reserved = self.site / '.aegis-ci-lock'
+                reserved.mkdir()
+                result = self.run_script(script, **env)
+                self.assertIn(b'candidate operation requires its existing checkout lock', result.stderr)
+                self.assertFalse(self.calls.exists())
+                reserved.rmdir()
+                result = self.run_script(script, **env, TEST_MOUNTED_SRC='1')
+                self.assertIn(b'mounted Android source', result.stderr)
+                self.assertFalse(self.calls.exists())
+                result = self.run_script(script, **env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls.read_text().splitlines(), ['gn', 'autoninja'])
+
+        with patch.object(cipd.sys, 'platform', 'linux'), patch.object(cipd, 'linux_mounts', return_value=[]):
+            with self.assertRaisesRegex(ValueError, 'Git metadata does not belong'):
+                cipd.require_writable_site(self.site)
+            (self.site / '.aegis-android-sync-architecture').write_text('x64\n')
+            with self.assertRaisesRegex(ValueError, 'Git metadata does not belong'):
+                cipd.require_writable_site(self.site, desktop_output=True)
 
 
 @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() == 0,
@@ -1235,13 +1278,13 @@ class AndroidCipdTests(unittest.TestCase):
         self.pins.write_text(json.dumps({'chromiumCommit': self.commit_id, 'depsBlob': self.git('rev-parse', 'HEAD:DEPS'),
                                         'packages': {self.subdir: [dict(pin, version=pin['instance_id']) for pin in self.packages]}}))
 
-    def make_archive(self, package, payload, mode, *, version_file=None, link=None):
+    def make_archive(self, package, payload, mode, *, version_file=None, link=None, member=None):
         archive = self.site / 'reference.cipd'
         manifest = {'package_name': package}
         if version_file:
             manifest['version_file'] = version_file
         with zipfile.ZipFile(archive, 'w') as z:
-            item = zipfile.ZipInfo(payload.name)
+            item = zipfile.ZipInfo(member or payload.name)
             item.external_attr = (stat.S_IFREG | mode) << 16
             z.writestr(item, payload.read_bytes())
             if link is not None:
@@ -1307,6 +1350,121 @@ class AndroidCipdTests(unittest.TestCase):
         self.registrations.clear()
         with self.assertRaisesRegex(ValueError, 'instances differ'):
             self.verify()
+
+    def install_dawn_go_fixture(self):
+        dawn = self.site / cipd.DAWN
+        dawn.mkdir()
+        deps = dawn / 'DEPS'
+        declarations = {}
+        inputs = json.loads(self.inputs.read_text())
+        pins = json.loads(self.pins.read_text())
+        record = self.site / 'resolved-versions.txt'
+        versions = []
+        for path in sorted(cipd.DAWN_GO_DIRECTORIES):
+            arch = Path(path).name
+            package = f'infra/3pp/tools/go/{arch}'
+            executable = self.site / path / 'bin/go'
+            executable.parent.mkdir(parents=True)
+            executable.write_bytes(arch.encode())
+            pin = self.make_archive(package, executable, 0o555, member='bin/go')
+            self.registrations[path] = [{'pin': pin}]
+            inputs[path] = [package]
+            pins['packages'][path] = [dict(pin, version='version:3@1.26.6')]
+            versions.extend((package, 'version:3@1.26.6', pin['instance_id']))
+            declarations[path.removeprefix(cipd.DAWN + '/')] = (
+                "{'dep_type': 'cipd', 'packages': ["
+                f"{{'package': {package!r}, 'version': Var('go_version')}}]}}")
+        entries = ',\n'.join(f'{key!r}: {value}' for key, value in declarations.items())
+        deps.write_text(f"use_relative_paths = True\nvars = {{'go_version': 'version:3@1.26.6'}}\n"
+                        f'deps = {{\n{entries}\n}}\n')
+
+        def git_dawn(*args):
+            return cipd.run_tool(['git', '-C', str(dawn), *args]).strip()
+
+        git_dawn('init', '-q')
+        git_dawn('add', 'DEPS')
+        git_dawn('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                 '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Dawn fixture')
+        revision = git_dawn('rev-parse', 'HEAD')
+        top = ast.literal_eval(ast.parse(self.deps.read_bytes()).body[0].value)
+        top[cipd.DAWN] = 'https://dawn.googlesource.com/dawn.git@' + revision
+        self.deps.write_text(f'deps = {top!r}\nrecursedeps = [{cipd.DAWN!r}]\n')
+        self.git('add', 'DEPS')
+        self.git('update-index', '--add', '--cacheinfo', f'160000,{revision},third_party/dawn')
+        self.commit()
+        self.commit_id = self.git('rev-parse', 'HEAD')
+        record.write_text('\n'.join(versions) + '\n')
+        pins.update(chromiumCommit=self.commit_id, depsBlob=self.git('rev-parse', 'HEAD:DEPS'),
+                    dawn={'revision': revision, 'depsBlob': git_dawn('rev-parse', 'HEAD:DEPS')},
+                    resolvedVersionsSha256=hashlib.sha256(record.read_bytes()).hexdigest())
+        self.inputs.write_text(json.dumps(inputs))
+        self.pins.write_text(json.dumps(pins))
+        return dawn, pins
+
+    def test_recursive_dawn_go_stages_both_architectures_without_v8(self):
+        self.install_dawn_go_fixture()
+        receipt = self.verify()
+        self.assertFalse((self.source / 'v8').exists())
+        self.assertEqual(receipt['receiptKind'], 'tool-inventory')
+        self.assertNotIn('v8Tree', receipt)
+        rows = {row['directory']: row for row in receipt['packages']}
+        for directory in sorted(cipd.DAWN_GO_DIRECTORIES):
+            with self.subTest(directory=directory):
+                staged = Path(receipt['toolRoot']) / directory / 'bin/go'
+                self.assertEqual(staged.read_bytes(), Path(directory).name.encode())
+                self.assertTrue(os.access(staged, os.X_OK))
+                self.assertEqual(rows[directory]['instance'], self.registrations[directory][0]['pin']['instance_id'])
+                registration = self.registrations.pop(directory)
+                try:
+                    with self.assertRaisesRegex(ValueError, 'instances differ'):
+                        self.verify()
+                finally:
+                    self.registrations[directory] = registration
+        self.assertEqual(list(self.job.iterdir()), [Path(receipt['toolRoot'])])
+
+    def test_recursive_dawn_go_rejects_unpinned_gitlinks_deps_and_selectors(self):
+        dawn, pins = self.install_dawn_go_fixture()
+        dawn_git = cipd.source_query(dawn, 'git')
+        deps = dawn / 'DEPS'
+        original = deps.read_bytes()
+        deps.write_bytes(original + b'\n# drift\n')
+        with self.assertRaisesRegex(ValueError, 'Dawn DEPS differs'):
+            self.verify()
+        deps.write_bytes(original)
+        original_head = dawn_git('rev-parse', 'HEAD')
+        git = ['git', '-C', str(dawn)]
+        cipd.run_tool([*git, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                       '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', 'unadmitted Dawn'])
+        with self.assertRaisesRegex(ValueError, 'Dawn HEAD differs'):
+            self.verify()
+        cipd.run_tool([*git, 'checkout', '-q', '--detach', original_head])
+        wrong_selector = sorted(cipd.DAWN_GO_DIRECTORIES)[0]
+        pins['packages'][wrong_selector][0]['version'] = 'version:3@1.26.5'
+        self.pins.write_text(json.dumps(pins))
+        with self.assertRaisesRegex(ValueError, 'selectors differ from Dawn DEPS'):
+            self.verify()
+        pins['packages'][wrong_selector][0]['version'] = 'version:3@1.26.6'
+        self.pins.write_text(json.dumps(pins))
+        self.git('update-index', '--cacheinfo', f'160000,{self.commit_id},third_party/dawn')
+        self.commit()
+        with self.assertRaisesRegex(ValueError, 'Dawn gitlink differs'):
+            self.verify(expected_head=self.git('rev-parse', 'HEAD'))
+        self.assertEqual(list(self.job.iterdir()), [])
+
+    def test_dawn_pin_requires_chromium_recursion_and_both_linux_packages(self):
+        _, pins = self.install_dawn_go_fixture()
+        top = self.deps.read_text()
+        for contents in (top.split('recursedeps')[0], top.replace(pins['dawn']['revision'], 'f' * 40)):
+            with self.subTest(contents=contents), self.assertRaisesRegex(ValueError, 'pin and recurse into'):
+                cipd.check_deps_selectors(contents, {}, dawn_revision=pins['dawn']['revision'])
+
+        for directory in sorted(cipd.DAWN_GO_DIRECTORIES):
+            with self.subTest(directory=directory), patch.object(cipd, 'PINS', self.pins):
+                incomplete = {**pins, 'packages': {path: rows for path, rows in pins['packages'].items()
+                                                  if path != directory}}
+                self.pins.write_text(json.dumps(incomplete))
+                with self.assertRaisesRegex(ValueError, 'require both Dawn Linux Go packages'):
+                    cipd.read_package_pins(self.commit_id)
 
     @unittest.skipUnless(os.name == 'posix', 'POSIX site locking')
     def test_tool_verification_uses_a_lock_provisioned_by_the_sync_account(self):
@@ -4243,6 +4401,7 @@ deps = {'src/tool': {'dep_type': 'cipd', 'packages': [
             self.assertIn('src/third_party/gperf/cipd', packages)
             self.assertIn('src/third_party/typescript/linux-amd64/src', packages)
             self.assertIn('src/buildtools/third_party/mold/cipd', packages)
+            self.assertTrue(cipd.DAWN_GO_DIRECTORIES <= packages.keys())
             for directory in ('src/third_party/hamcrest/cipd', 'src/third_party/aosp_dalvik/cipd'):
                 self.assertEqual(directory in packages, profile == 'internal')
             self.assertEqual(cipd.BUNDLETOOLS in packages, profile == 'aab')

@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager, nullcontext
 import datetime as dt
+from functools import partial
 import hashlib
 import importlib.util
 import json
@@ -26,6 +27,8 @@ PLATFORMS = {
     'android': ('Android', 'Linux', {'amd64', 'x86_64'}, 'aegis-android.gn', 'AegisAndroid'),
 }
 REQUIRED_CHECKS = {'native_tests', 'browser_smoke', 'actor_permissions', 'v8_security_regressions'}
+# The candidate builds both the product APK and the native test APK.
+ANDROID_CANDIDATE_PROFILE = 'internal'
 
 spec = importlib.util.spec_from_file_location('release_contract', BROWSER / 'scripts/release-contract.py')
 contract = importlib.util.module_from_spec(spec)
@@ -150,8 +153,9 @@ def verify_tree(src, base, patches):
     return actual
 
 
-def replay_tree(src, base, patch_files, offline_env):
-    original_objects = git(src, 'rev-parse', '--path-format=absolute', '--git-path', 'objects', env=offline_env)
+def replay_tree(src, base, patch_files, offline_env, *, trust_args=()):
+    replay_git = partial(git, src, *trust_args)
+    original_objects = replay_git('rev-parse', '--path-format=absolute', '--git-path', 'objects', env=offline_env)
     with tempfile.TemporaryDirectory(prefix='aegis-ci-verify-') as directory:
         temporary = Path(directory)
         objects = temporary / 'objects'
@@ -162,10 +166,10 @@ def replay_tree(src, base, patch_files, offline_env):
             Path(original_objects).as_posix() + '\n', encoding='utf-8', newline='\n')
         env = dict(offline_env, GIT_INDEX_FILE=str(temporary / 'index'),
                    GIT_OBJECT_DIRECTORY=str(objects))
-        git(src, 'read-tree', base, env=env)
+        replay_git('read-tree', base, env=env)
         for patch_file in patch_files:
-            git(src, 'apply', '--cached', '--whitespace=nowarn', str(patch_file), env=env)
-        return git(src, 'write-tree', env=env)
+            replay_git('apply', '--cached', '--whitespace=nowarn', str(patch_file), env=env)
+        return replay_git('write-tree', env=env)
 
 
 def verify_sync_v8(source, patches, incoming_pin):
@@ -176,10 +180,11 @@ def verify_sync_v8(source, patches, incoming_pin):
     v8 = source / 'v8'
     guard = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
     guard['require_patch_v8'](source.parent, v8)
+    executable = git_executable()
     queries = {}
     for repo, label, submodules in ((source, 'Chromium', 'all'), (v8, 'V8', 'none')):
         guard['require_sync_repository'](source.parent, repo)
-        query = guard['source_query'](repo, git_executable())
+        query = guard['source_query'](repo, executable)
         queries[repo] = query
         entries = query('-c', 'core.quotePath=true', 'ls-files', '-v').splitlines()
         if repo == source and sys.platform.startswith('linux') and 'S DEPS' in entries:
@@ -202,13 +207,15 @@ def verify_sync_v8(source, patches, incoming_pin):
     chromium, v8_query = queries[source], queries[v8]
     if not chromium('ls-tree', 'HEAD', '--', 'v8').startswith('160000 commit '):
         raise ValueError('Refusing to sync Chromium without its V8 gitlink')
-    product = guard['source_query'](ROOT, git_executable())
+    product = guard['source_query'](ROOT, executable)
     browser_path = BROWSER.relative_to(ROOT).as_posix()
     global_pin = browser_path + '/CHROMIUM_COMMIT'
     android_pin = browser_path + '/ci-pins/android.json'
     paths = (directory, global_pin, android_pin) if patches.name == 'patches-android' else (directory, global_pin)
     revisions = product('log', '--first-parent', '--format=%H', 'HEAD', '--', *paths).splitlines()
     offline_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    # Capture only each validated checkout's exact grant before disabling protected config for replay.
+    replay_trust = {repo: guard['scoped_git_trust'](repo, executable, offline_env) for repo in queries}
     offline_env.update(GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='', GIT_NO_REPLACE_OBJECTS='1',
                        GIT_GRAFT_FILE=os.devnull, GIT_OPTIONAL_LOCKS='0', GIT_CONFIG_GLOBAL=os.devnull,
                        GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_COUNT='2',
@@ -250,7 +257,8 @@ def verify_sync_v8(source, patches, incoming_pin):
                     scratch.mkdir()
                     for name in names:
                         (scratch / name).write_bytes(product('cat-file', 'blob', f'{tree[2]}:{folder}{name}', raw=True))
-                    expected = replay_tree(repo, start, [scratch / name for name in names], offline_env)
+                    expected = replay_tree(repo, start, [scratch / name for name in names], offline_env,
+                                           trust_args=replay_trust[repo])
                     if query('rev-parse', 'HEAD^{tree}') != expected:
                         break
                 else:
@@ -497,8 +505,8 @@ def build(name, evidence, *, mac_upstream=False):
                 require_free_space(snapshot_parent, minimum * 1024**3)
                 admission = admit_registered_sync(site, site_fd, driver)
                 runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))['android_counter_path'](site)
-                snapshot_job = create_snapshot(site, snapshot_parent, profile='apk', minimum_free_gib=minimum,
-                                               admission=admission, descriptor=site_fd)
+                snapshot_job = create_snapshot(site, snapshot_parent, profile=ANDROID_CANDIDATE_PROFILE,
+                                               minimum_free_gib=minimum, admission=admission, descriptor=site_fd)
                 src = snapshot_job / 'src'
                 out = src / 'out' / out_name
                 verify_repository_indexes(src, android=True)
@@ -515,7 +523,7 @@ def build(name, evidence, *, mac_upstream=False):
                 from android_build_snapshot import verify_private_inputs, seal_private_inputs, verify_snapshot_source
                 result['androidInputs'] = verify_private_inputs(snapshot_job, site,
                     {'chromiumBase': pin['commit'], 'sourceHead': git(src, 'rev-parse', 'HEAD'),
-                     'chromiumTree': source_tree, 'v8Tree': v8_tree}, 'apk')
+                     'chromiumTree': source_tree, 'v8Tree': v8_tree}, ANDROID_CANDIDATE_PROFILE)
                 seal_private_inputs(snapshot_job, result['androidInputs'])
                 source_verification = verify_snapshot_source(snapshot_job, descriptor=site_fd)
                 for field in ('chromiumBase', 'sourceHead', 'chromiumTree', 'v8Tree'):
@@ -567,7 +575,8 @@ def build(name, evidence, *, mac_upstream=False):
                 if name == 'android':
                     targets = ['chrome_public_apk', 'aegis_agent_core_unittests']
                     from android_build_snapshot import check_snapshot_lease
-                    check_snapshot_lease(snapshot_job, src, site_fd, require_inputs=True, profile='apk')
+                    check_snapshot_lease(snapshot_job, src, site_fd, require_inputs=True,
+                                         profile=ANDROID_CANDIDATE_PROFILE)
                 run([gn, 'gen', out, '--check'], src, evidence / 'gn.log', out, minimum, site_fd=site_fd)
                 run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src,
                     evidence / 'build.log', out, minimum, site_fd=site_fd)

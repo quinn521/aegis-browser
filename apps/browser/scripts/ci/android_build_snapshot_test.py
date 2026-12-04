@@ -26,6 +26,7 @@ from android_build_snapshot import retire_snapshot, registry_path
 GCLIENT_ARGS = 'src/build/config/gclient_args.gni'
 GCLIENT_ARGS_BYTES = b'fixture_android_enabled = true\n'
 LASTCHANGE = 'src/build/util/LASTCHANGE'
+DAWN_VERSION = 'src/gpu/webgpu/DAWN_VERSION'
 BUNDLETOOL_BYTES = b'inert bundletool fixture'
 
 
@@ -1320,6 +1321,7 @@ class SnapshotTests(unittest.TestCase):
                       ('syncHostCpu', 'arm64'), ('siteId', 'f' * 32), ('gclientSha256', ['a' * 64]),
                       ('gclientArgsSha256', 'bad digest')]
             cases += [('generatedFiles', {k: v for k, v in valid['generatedFiles'].items() if k != LASTCHANGE}),
+                      ('generatedFiles', {k: v for k, v in valid['generatedFiles'].items() if k != DAWN_VERSION}),
                       ('generatedFiles', {**valid['generatedFiles'], 'src/__pycache__/extra.pyc': 'a' * 64}),
                       ('generatedFiles', {**valid['generatedFiles'], GCLIENT_ARGS: 'b' * 64}),
                       ('gitDependencies', {'src/third_party/../unselected': 'a' * 40}),
@@ -1618,7 +1620,7 @@ class SnapshotTests(unittest.TestCase):
                 output = fixture.site / 'src/out/AegisAndroidDelivery-41-1'
                 record_snapshot(fixture.site, output, fixture.job, inputs)
                 self.assertEqual(retained_snapshot(fixture.site, output, root)['verified'], inputs)
-                assets = [(LASTCHANGE, 'LASTCHANGE'), *(
+                assets = [(LASTCHANGE, 'LASTCHANGE'), (DAWN_VERSION, 'DAWN_VERSION'), *(
                     (name + '/binary', 'GCS payload') for name in snapshots.NODE_GCS_DESTINATIONS.values())]
                 for path, message in assets:
                     asset = fixture.job / path
@@ -1657,6 +1659,22 @@ class SnapshotTests(unittest.TestCase):
                     snapshots.copy_generated_files(source, job, admission, 0)
             self.assertFalse((job / LASTCHANGE).exists())
             self.assertEqual(list(job.iterdir()), [job / 'src'])
+
+    def test_copies_and_revalidates_the_admitted_dawn_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, admission = self.registered_fixture(root)
+            job = root / 'android-build-fixture'
+            (job / 'src').mkdir(parents=True)
+            with snapshots.open_directory(site / 'src') as source:
+                snapshots.copy_generated_files(source, job, admission, 0)
+            version = job / DAWN_VERSION
+            self.assertEqual(version.read_bytes(), (site / DAWN_VERSION).read_bytes())
+            with snapshots.open_directory(job / 'src') as source:
+                snapshots.validate_generated_files(source, admission, private=True)
+                version.write_bytes(b'changed after copying')
+                with self.assertRaisesRegex(ValueError, 'DAWN_VERSION differs'):
+                    snapshots.validate_generated_files(source, admission, private=True)
 
     def test_nested_cipd_destinations_are_installed_from_authenticated_staging(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2240,8 +2258,10 @@ ensure_depot_tools_on_path() { :; }
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             job, site, reference = root / 'job', Path('/registered'), root / 'gcs-reference'
+            dawn_revision = 'd' * 40
             admission = {'chromiumBase': 'a' * 40, 'syncConfigSha256': 'f' * 64,
-                         'siteId': 'a' * 32, 'donorHead': 'e' * 40, 'productCommit': 'c' * 40}
+                         'siteId': 'a' * 32, 'donorHead': 'e' * 40, 'productCommit': 'c' * 40,
+                         'gitDependencies': {snapshots.DAWN: dawn_revision}}
             admission['generatedFiles'] = write_generated_files(job)
             (job / '.gclient').write_text("target_os = ['android']\n")
             admission['gclientSha256'] = hashlib.sha256((job / '.gclient').read_bytes()).hexdigest()
@@ -2271,6 +2291,12 @@ ensure_depot_tools_on_path() { :; }
             required = {'src/buildtools/linux64': [{'package': 'fixture/gn', 'instance_id': 'fixture-instance'}]}
             packages = [{'directory': 'src/buildtools/linux64', 'package': 'fixture/gn',
                          'instance': 'fixture-instance', 'files': 1}]
+            for arch in ('amd64', 'arm64'):
+                destination = f'{snapshots.DAWN}/tools/golang/linux-{arch}'
+                package = f'infra/3pp/tools/go/linux-{arch}'
+                instance = f'fixture-go-{arch}'
+                required[destination] = [{'package': package, 'instance_id': instance}]
+                packages.append({'directory': destination, 'package': package, 'instance': instance, 'files': 1})
             inventory = {'receiptKind': 'tool-inventory', 'chromiumCommit': admission['chromiumBase'],
                          'sourceHead': admission['donorHead'], 'profile': 'apk', 'packages': packages,
                          'verifiedCipdSha256': snapshots.receipt_digest(packages)}
@@ -2279,13 +2305,17 @@ ensure_depot_tools_on_path() { :; }
                 tool = args[-1] / 'src/buildtools/linux64'
                 tool.mkdir(parents=True)
                 (tool / 'gn').write_bytes(b'authenticated tool')
+                for arch in ('amd64', 'arm64'):
+                    go = args[-1] / snapshots.DAWN / 'tools/golang' / f'linux-{arch}' / 'bin/go'
+                    go.parent.mkdir(parents=True)
+                    go.write_bytes(f'authenticated Go {arch}'.encode())
                 return inventory
 
             with (patch('android_build_snapshot.snapshot_git', return_value=b'a' * 40),
                   patch('android_build_snapshot.trusted_program', side_effect=str),
                   patch('android_build_snapshot.runpy.run_path', return_value=driver),
                   patch('android_build_snapshot.validate_sync_admission'),
-                  patch('android_build_snapshot.read_package_pins', return_value={}),
+                  patch('android_build_snapshot.read_package_pins', return_value={'dawn': {'revision': dawn_revision}}),
                   patch('android_build_snapshot.required_packages', return_value=required),
                   patch('android_build_snapshot.verify_installation', side_effect=installed_tools) as installed,
                   patch.dict(os.environ, {'CUSTOM_CIPD_CLIENT': sys.executable})):
@@ -2294,6 +2324,10 @@ ensure_depot_tools_on_path() { :; }
                 self.assertEqual(installed.call_args.args[4], 'e' * 40)
                 self.assertFalse(installed.call_args.args[-1].exists())
                 self.assertEqual((job / 'src/buildtools/linux64/gn').read_bytes(), b'authenticated tool')
+                for arch in ('amd64', 'arm64'):
+                    go = job / snapshots.DAWN / 'tools/golang' / f'linux-{arch}' / 'bin/go'
+                    self.assertEqual(go.read_bytes(), f'authenticated Go {arch}'.encode())
+                self.assertEqual(receipt['privateCipdPayloadSha256'], payload_digest(job, required))
                 installed.reset_mock()
                 with patch.dict(os.environ, {'AEGIS_ANDROID_CIPD_ARCHIVES': '/offline'}, clear=True):
                     with self.assertRaisesRegex(ValueError, 'CUSTOM_CIPD_CLIENT'):
@@ -2307,6 +2341,23 @@ ensure_depot_tools_on_path() { :; }
                 self.assertEqual((job / destination / 'binary').read_bytes(), role.encode())
             self.assertEqual(validator.call_args.args[0], job)
             self.assertEqual(validator.call_args.kwargs['admission'], admission)
+
+    def test_formal_admission_requires_the_same_dawn_revision_as_cipd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = self.private_fixture(Path(directory).resolve())
+            revision = 'a' * 40
+            pins = {'dawn': {'revision': revision}}
+            with (self.verification_environment(fixture),
+                  patch('android_build_snapshot.read_package_pins', return_value=pins)):
+                for dependencies in ({}, {snapshots.DAWN: 'b' * 40}):
+                    with self.subTest(dependencies=dependencies):
+                        origin = snapshots.read_private_context(fixture.job)
+                        origin['syncAdmission']['gitDependencies'] = dependencies
+                        (fixture.job / 'origin.json').write_text(json.dumps(origin))
+                        with self.assertRaisesRegex(ValueError, 'admission must select the pinned Dawn'):
+                            verify_private_inputs(fixture.job, fixture.site, fixture.identities, 'apk')
+                fixture.installed.assert_not_called()
+                fixture.driver['verify_android_private_deps'].assert_not_called()
 
     def test_formal_build_requires_every_source_identity_field(self):
         for name in ('chromiumBase', 'sourceHead', 'chromiumTree', 'v8Tree'):

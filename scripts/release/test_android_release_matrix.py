@@ -1360,7 +1360,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                       mock.patch.object(os, 'fsync') as sync,
                       self.assertRaisesRegex(ValueError, 'signing handoff mount')):
                     delivery.compile_locked_bundle(simple('Package', 'Alpha'), producer, root, out, None)
-                sync.assert_not_called()
+                self.assertEqual(sync.call_count, 0 if phase == 'build' else 3)
                 self.assertEqual(list(shared.iterdir()), [shared / '41-1'])
                 self.assertEqual(list((shared / '41-1').iterdir()), [])
                 self.assertIsNone(delivery.published_reservation(root, 41))
@@ -1443,9 +1443,9 @@ class DeliveryCommandMatrix(unittest.TestCase):
                         read_trees.assert_not_called()
                     self.assertIsNone(delivery.published_reservation(site, 41))
 
-    def test_reservation_syncs_bound_parents_before_publication(self):
-        for shared, failure in ((False, None), (True, None), (True, 'output'),
-                                (True, 'handoff'), (True, 'coordination')):
+    def test_reservation_syncs_build_owner_and_bound_directories_before_publication(self):
+        for shared, failure in ((False, None), (False, 'owner'), (True, None), (True, 'run'),
+                                (True, 'output'), (True, 'handoff'), (True, 'coordination')):
             with self.subTest(shared=shared, failure=failure), tempfile.TemporaryDirectory() as temp:
                 site = Path(temp).resolve()
                 output = site / 'src/out/AegisAndroidDelivery-41-1'
@@ -1464,28 +1464,23 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     name = f'{delivery.site_locks.RESERVATION_PREFIX}41-{SHA}-{identity}-' + 'c' * 32
                     reservation = coordination / name
                     markers = delivery.volume_bindings(reservation, output, bound_spool)
-                    binding_fds = {output_fd: 'output', handoff_fd: 'handoff'}
+                    paths = {owner: 'owner', output: 'run', output.parent: 'output', spool.parent: 'handoff',
+                             coordination: 'coordination'}
                     calls = []
-                    fsync = os.fsync
 
                     def sync(fd):
-                        if fd in binding_fds:
-                            phase = binding_fds[fd]
-                        else:
-                            self.assertTrue(os.path.samestat(os.fstat(fd), coordination.stat()))
-                            phase = 'coordination'
+                        phase, = (phase for path, phase in paths.items() if os.path.samestat(os.fstat(fd), path.stat()))
                         calls.append(phase)
                         self.assertEqual(reservation.is_dir(), phase == 'coordination')
                         self.assertTrue(all(marker.is_dir() for marker in markers))
                         if phase == failure:
                             raise OSError(f'fixture {phase} fsync failure')
-                        fsync(fd)
 
                     def publish():
                         return delivery.publish_reservation(site, output, 41, SHA, bound_spool, identity,
                                                             output_fd=output_fd, handoff_fd=handoff_fd, lock_fd=lock_fd)
 
-                    expected = ['output', 'handoff', 'coordination'] if shared else ['output', 'coordination']
+                    expected = ['owner', 'run', 'output'] + (['handoff'] if shared else []) + ['coordination']
                     with (mock.patch.object(os, 'fsync', side_effect=sync),
                           mock.patch.object(delivery.secrets, 'token_hex', return_value='c' * 32)):
                         if failure is None:
@@ -1501,6 +1496,145 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     self.assertEqual([marker.is_dir() for marker in markers], [published] * len(markers))
                     self.assertEqual(owner.read_text(), f'41\n{SHA}\n')
                     self.assertEqual(handoff.read_bytes(), b'fixture')
+
+    def test_split_compile_flushes_staged_files_before_publishing_reservation(self):
+        for failure in (None, 'unsigned.aab', 'symbols.zip', '.aegis-producer', 'slot'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
+                site = Path(temp).resolve()
+                out = site / 'src/out/AegisAndroidDelivery-41-1'
+                owner = self.public_owner_fixture(out)
+                aab = self.private_bundle_fixture(site, out)
+                private_out = aab.parent.parent
+                library = private_out / 'lib.unstripped/libfixture.so'
+                library.parent.mkdir()
+                library.write_bytes(b'fixture symbols')
+                share = site / 'share'
+                share.mkdir()
+                slot = share / '41-1'
+                source = {'sha': SHA, 'version': VERSION, 'build': BUILD}
+                producer = {'source': source, 'runId': '41'}
+                with delivery.site_locks.chromium_site_lock(site, exclusive=True) as lock_fd:
+                    delivery.producer_site_id(site, lock_fd, create=True)
+                    coordination = delivery.site_locks.site_coordination(site)
+                    staged = {slot / name: name for name in ('unsigned.aab', 'symbols.zip', '.aegis-producer')}
+                    paths = {**staged, slot: 'slot', owner: 'owner', out: 'output run', out.parent: 'output parent',
+                             share: 'spool parent', coordination: 'coordination'}
+                    calls = []
+
+                    def sync(fd):
+                        path, = (path for path in paths if path.exists() and os.path.samestat(os.fstat(fd), path.stat()))
+                        phase = paths[path]
+                        calls.append(phase)
+                        self.assertEqual(delivery.published_reservation(site, 41) is not None, phase == 'coordination')
+                        if phase == 'unsigned.aab':
+                            self.assertEqual(path.read_bytes(), aab.read_bytes())
+                        elif phase == 'symbols.zip':
+                            self.assertEqual(path.read_bytes(), (private_out / 'android-native-symbols.zip').read_bytes())
+                        elif phase == '.aegis-producer':
+                            self.assertEqual(path.read_text(), f'41\n{SHA}\n')
+                        if phase == failure:
+                            raise OSError(f'fixture {failure} fsync failure')
+
+                    plan = simple('Package', 'Release')
+                    with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_HANDOFF_ROOT': str(share)}, clear=True),
+                          mock.patch.object(delivery.subprocess, 'run'),
+                          mock.patch.object(delivery, 'source_identity', return_value=source),
+                          mock.patch.object(delivery, 'chromium_trees', return_value={'chromium': SHA, 'v8': TREE}),
+                          mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/']),
+                          mock.patch.object(os, 'fsync', side_effect=sync)):
+                        expected = [*staged.values(), 'slot', 'owner', 'output run', 'output parent',
+                                    'spool parent', 'coordination']
+                        if failure is None:
+                            handoff = delivery.compile_locked_bundle(plan, producer, site, out, lock_fd)
+                            self.assertEqual(handoff['sha256'], {name: archive.sha256(slot / name)
+                                                                for name in ('unsigned.aab', 'symbols.zip')})
+                        else:
+                            with self.assertRaises(OSError) as error:
+                                delivery.compile_locked_bundle(plan, producer, site, out, lock_fd)
+                            self.assertEqual(str(error.exception), f'fixture {failure} fsync failure')
+                            expected = expected[:expected.index(failure) + 1]
+                            self.assertIsNone(delivery.published_reservation(site, 41))
+                            self.assertFalse(list(out.parent.glob('.aegis-output-binding-*')))
+                            self.assertFalse(list(share.glob('.aegis-handoff-binding-*')))
+                        self.assertEqual(calls, expected)
+
+    def test_retirement_syncs_removed_run_entries_before_releasing_reservation(self):
+        for shared, failure in ((False, None), (False, 'output'), (True, 'handoff'), (True, 'output')):
+            with self.subTest(shared=shared, failure=failure), tempfile.TemporaryDirectory() as temp:
+                site = Path(temp).resolve()
+                output = site / 'src/out/AegisAndroidDelivery-41-1'
+                self.public_owner_fixture(output)
+                spool = site / 'share/41-1' if shared else None
+                env = {'CHROMIUM_ROOT': str(site), 'GITHUB_RUN_ID': '41', 'GITHUB_SHA': SHA}
+                runs = {'output': output}
+                if shared:
+                    spool.mkdir(parents=True)
+                    (spool / '.aegis-producer').write_text(f'41\n{SHA}\n')
+                    (spool / 'unsigned.aab').write_bytes(b'fixture')
+                    env['AEGIS_ANDROID_HANDOFF_ROOT'] = str(spool.parent)
+                    runs = {'handoff': spool, **runs}
+                retiring = {phase: run.with_name(f'.{run.name}.retiring-{SHA}') for phase, run in runs.items()}
+                plan = simple('Package', 'Alpha')
+                record = {**plan, 'origin': {'runId': 41, 'attempt': 1, 'sourceSha': SHA, 'sourceTree': TREE}}
+                with (mock.patch.dict(os.environ, env, clear=True),
+                      mock.patch.object(delivery, 'source_identity', return_value={'sha': SHA, 'tree': TREE}),
+                      mock.patch.object(delivery.release, '_store', return_value=mock.Mock(read=lambda *args: record)),
+                      mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/'])):
+                    with (delivery.site_locks.chromium_site_lock(site, exclusive=True) as lock_fd, ExitStack() as stack):
+                        os.environ['AEGIS_ANDROID_COMPILED_SITE'] = delivery.producer_site_id(site, lock_fd, create=True)
+                        output_fd = stack.enter_context(delivery.signer_inputs.open_directory(output.parent))
+                        handoff_fd = stack.enter_context(delivery.signer_inputs.open_directory(spool.parent)) if shared else None
+                        _, identity = delivery.producer_spool(41)
+                        reservation = delivery.publish_reservation(site, output, 41, SHA, spool, identity,
+                                                                   output_fd=output_fd, handoff_fd=handoff_fd, lock_fd=lock_fd)
+                    bindings = delivery.volume_bindings(reservation, output, spool)
+                    calls = []
+                    cleanup = [step for phase in runs for step in (f'{phase} rename', f'{phase} contents')]
+
+                    def sync(fd):
+                        info = os.fstat(fd)
+                        if os.path.samestat(info, reservation.parent.stat()):
+                            self.assertFalse(reservation.exists())
+                            self.assertTrue(all(marker.is_dir() for marker in bindings))
+                            self.assertTrue(all(not run.exists() for run in (*runs.values(), *retiring.values())))
+                            calls.append('coordination')
+                            return
+                        for phase, run in runs.items():
+                            if retiring[phase].is_dir() and os.path.samestat(info, retiring[phase].stat()):
+                                self.assertTrue(reservation.is_dir())
+                                self.assertEqual([path.name for path in retiring[phase].iterdir()],
+                                                 ['.aegis-producer' if phase == 'handoff' else '.aegis-build-owner'])
+                                calls.append(f'{phase} contents')
+                                return
+                            if os.path.samestat(info, run.parent.stat()):
+                                if retiring[phase].exists():
+                                    self.assertTrue(reservation.is_dir())
+                                    self.assertFalse(run.exists())
+                                    calls.append(f'{phase} rename')
+                                    return
+                                calls.append(phase if reservation.is_dir() else f'{phase} binding')
+                                if phase == failure and reservation.is_dir():
+                                    raise OSError(f'fixture {phase} removal fsync failure')
+                                return
+                        self.fail('Unexpected directory sync')
+
+                    with mock.patch.object(os, 'fsync', side_effect=sync):
+                        if failure is not None:
+                            with self.assertRaisesRegex(OSError, f'fixture {failure} removal fsync failure'):
+                                delivery.retire_producer_output(plan)
+                            self.assertTrue(reservation.is_dir())
+                            self.assertTrue(all(marker.is_dir() for marker in bindings))
+                            removed = list(runs)[:list(runs).index(failure) + 1]
+                            self.assertEqual(calls, cleanup + removed)
+                            self.assertTrue(all(not run.exists() for run in (*runs.values(), *retiring.values())))
+                            failure = None
+                            calls.clear()
+                            cleanup.clear()
+                        delivery.retire_producer_output(plan)
+                    self.assertEqual(calls, [*cleanup, *runs, 'coordination', 'output binding']
+                                     + (['handoff binding'] if shared else []))
+                    self.assertFalse(reservation.exists())
+                    self.assertFalse(any(marker.exists() for marker in bindings))
 
     def test_retirement_keeps_the_reservation_when_a_volume_changes_during_cleanup(self):
         for replaced in ('output', 'share'):

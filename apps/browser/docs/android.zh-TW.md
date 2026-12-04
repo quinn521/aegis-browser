@@ -41,7 +41,10 @@ provider 的 `generatedFiles` 清單必須恰好包含以下 hook 輸出及其�
 - `src/build/util/MINIBRANCH`
 - `src/gpu/config/gpu_lists_version.h`
 - `src/skia/ext/skia_commit_hash.h`
+- `src/gpu/webgpu/DAWN_VERSION`
 - `src/gpu/webgpu/dawn_commit_hash.h`
+
+Dawn 的 Linux amd64 和 arm64 Go 工具使用其固定版本的遞迴 DEPS 宣告。驗證 CIPD 內容時同時核對 Chromium 的 Dawn gitlink、Dawn 提交和 DEPS blob。
 
 完整的 GCS 封存集合涵蓋 Clang、Clang runtime 和 Rust，以及 `chromium-nodejs` bucket 中的 Linux WebUI Node（`node-linux`，目的地為 `src/third_party/node/linux`）和 `node_modules`（`node-modules`，目的地為 `src/third_party/node/node_modules`）。驗證每個封存的目的地、bucket、物件名稱、generation、大小和 SHA-256，以及私有 payload 清單和摘要。個別驗證選定的 CIPD 套件實例及其內容。
 

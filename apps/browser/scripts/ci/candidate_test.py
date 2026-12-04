@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 import runpy
-from unittest.mock import patch
+from unittest.mock import DEFAULT, call, patch
 
 spec = importlib.util.spec_from_file_location('candidate', Path(__file__).with_name('candidate.py'))
 ci = importlib.util.module_from_spec(spec)
@@ -273,6 +273,81 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 self.assertEqual(copy.call_args.kwargs['minimum_free_gib'], 60)
                 self.assertEqual(apply.call_args.args[0], snapshot / 'src')
                 self.assertFalse((src / 'out/AegisAndroid/.aegis-ci').exists())
+
+    def test_android_build_keeps_instrumentation_profile_through_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site, private, evidence = root / 'site', root / 'private', root / 'evidence'
+            source, job = site / 'src', private / 'candidate'
+            source.mkdir(parents=True)
+            (source / 'BUILD.gn').touch()
+            (site / '.gclient').touch()
+            counter = root / 'counter.json'
+            ci.write_json(counter, {'number': 0})
+            ci.write_json(evidence / 'upstream/latest.json', {})
+            base, head, tree, v8_tree = (letter * 40 for letter in 'abcd')
+            identity = {'chromiumBase': base, 'sourceHead': head, 'chromiumTree': tree, 'v8Tree': v8_tree}
+            out = job / 'src/out/AegisAndroid'
+            config = {'sourceRoot': str(source), 'acceptanceCommand': [str(Path(sys.executable).resolve())]}
+            env = {'CHROMIUM_ROOT': str(site), 'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(private)}
+            guards = {'android_counter_path': lambda _: counter, 'require_sync_solutions': lambda *a, **kw: None,
+                      'consume_android_number': lambda *a: None}
+
+            def invoke(command, cwd, log, disk_path, minimum, **options):
+                if log.name == 'build.log':
+                    self.assertEqual(command[-2:], ['chrome_public_apk', 'aegis_agent_core_unittests'])
+                    (out / 'apks').mkdir()
+                    (out / 'apks/ChromePublic.apk').write_bytes(b'synthetic APK')
+                if log.name == 'acceptance.log':
+                    log.write_text('synthetic acceptance')
+                    baseline = json.loads((evidence / 'feature-baseline.json').read_bytes())
+                    ci.write_json(evidence / 'acceptance.json', {
+                        **baseline, 'runId': 'local-1', 'artifactSha256': ci.sha256(evidence / 'candidate.apk'),
+                        'checks': dict.fromkeys(ci.REQUIRED_CHECKS, 'passed'), 'evidenceFiles': [log.name]})
+
+            def git(repo, *args):
+                if args[0] == 'status':
+                    return ''
+                if args[-1] == 'HEAD^{tree}':
+                    return v8_tree if repo.name == 'v8' else tree
+                return head
+
+            with (patch.dict(ci.os.environ, env, clear=True),
+                  patch.object(ci, 'read_build_config', return_value=config),
+                  patch.object(ci, 'product_status', return_value=''), patch.object(ci, 'git', side_effect=git),
+                  patch.object(ci.contract, 'load', return_value=({'features': []}, 'digest')),
+                  patch.object(ci.contract, 'validate_version', return_value=('1.0.0.1', 1)),
+                  patch.object(ci.contract, 'validate_features'),
+                  patch.object(ci.platform, 'system', return_value='Linux'),
+                  patch.object(ci.platform, 'machine', return_value='x86_64'),
+                  patch.object(ci, 'candidate_pin', return_value=({'commit': base}, root)),
+                  patch.object(ci, 'candidate_checkout') as checkout, patch.object(ci, 'verify_repository_indexes'),
+                  patch.object(ci, 'apply_if_base'), patch.object(ci, 'verify_tree', side_effect=[tree, v8_tree]),
+                  patch.object(ci.runpy, 'run_path', return_value=guards), patch.object(ci, 'run', side_effect=invoke),
+                  patch.object(ci.shutil, 'disk_usage', return_value=SimpleNamespace(free=200 * 1024**3)),
+                  patch.multiple('android_build_snapshot', preflight_private_build=DEFAULT, admit_registered_sync=DEFAULT,
+                                 private_job_directory=DEFAULT, require_external_snapshot=DEFAULT,
+                                 require_free_space=DEFAULT, create_snapshot=DEFAULT, verify_private_inputs=DEFAULT,
+                                 seal_private_inputs=DEFAULT, verify_snapshot_source=DEFAULT,
+                                 check_snapshot_lease=DEFAULT, revalidate_private_inputs=DEFAULT) as snapshot):
+                checkout.return_value.__enter__.return_value = 8
+                snapshot['private_job_directory'].return_value = private
+                snapshot['create_snapshot'].return_value = job
+                snapshot['verify_snapshot_source'].return_value = identity
+                snapshot['verify_private_inputs'].side_effect = (
+                    lambda job, site, verified, profile: {**verified, 'profile': profile})
+                ci.build('android', evidence)
+
+            self.assertEqual(snapshot['create_snapshot'].call_args.kwargs['profile'], 'internal')
+            snapshot['verify_private_inputs'].assert_called_once_with(job, site, identity, 'internal')
+            inputs = {**identity, 'profile': 'internal'}
+            snapshot['seal_private_inputs'].assert_called_once_with(job, inputs)
+            snapshot['check_snapshot_lease'].assert_called_once_with(
+                job, job / 'src', 8, require_inputs=True, profile='internal')
+            self.assertEqual(snapshot['revalidate_private_inputs'].call_args_list, [call(job, inputs, descriptor=8)] * 2)
+            result = json.loads((evidence / 'result.json').read_bytes())
+            self.assertEqual(result['androidInputs'], inputs)
+            self.assertEqual(result['status'], 'candidate_validated')
 
     def test_running_command_monitors_output_and_log_devices_once_each(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -623,6 +698,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             with (patch.object(ci, 'ROOT', product), patch.object(ci, 'BROWSER', browser),
                   patch.object(ci.runpy, 'run_path', return_value=guard)):
                 incoming = 'f' * 40
+                self.check_sync_replay_trust(root, source, v8, patches, incoming)
                 (patches / 'v8/fixture.patch').write_bytes(replacement)
                 ci.git(product, 'commit', '-qam', 'replace V8 patch with the same Chromium pin')
                 ci.verify_sync_v8(source, patches, base)
@@ -659,6 +735,50 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 ci.git(source, 'tag', '158.0.8127.92', base)
                 with self.assertRaisesRegex(ValueError, 'authenticated outgoing patch series'):
                     ci.verify_sync_v8(source, patches, incoming)
+
+    def check_sync_replay_trust(self, root, source, v8, patches, incoming):
+        xdg = root / 'xdg'
+        config = xdg / 'git/config'
+        config.parent.mkdir(parents=True)
+        ambient = {key: value for key, value in ci.os.environ.items() if not key.startswith('GIT_')}
+        ambient.update(XDG_CONFIG_HOME=str(xdg), GIT_CONFIG_NOSYSTEM='1', GIT_DIR=str(root / 'absent'))
+        actual_git = subprocess.check_output
+        broad = ['*', source.parent.as_posix() + '/*', 'src', 'src/v8']
+        cases = (('exact grants', [source.as_posix(), v8.as_posix(), *broad], [(v8, True), (source, True)]),
+                 ('Chromium grant reset', [source.as_posix(), '', v8.as_posix(), *broad],
+                  [(v8, True), (source, False)]),
+                 ('no exact V8 grant', [source.as_posix(), *broad], [(v8, False)]))
+        for label, grants, repos in cases:
+            with self.subTest(trust=label):
+                config.write_text('[safe]\n' + ''.join(f'\tdirectory = {json.dumps(value)}\n' for value in grants))
+                trust = dict(repos)
+                replayed = set()
+
+                def foreign_git(command, *, env, **options):
+                    repo = Path(command[2])
+                    replayed.add(repo)
+                    expected = ['-c', 'safe.directory=']
+                    if trust[repo]:
+                        expected += ['-c', f'safe.directory={repo.as_posix()}']
+                    self.assertEqual(command[3:3 + len(expected)], expected)
+                    self.assertNotEqual(command[3 + len(expected)], '-c')
+                    self.assertEqual(env['GIT_CONFIG_GLOBAL'], ci.os.devnull)
+                    self.assertEqual(env['GIT_CONFIG_NOSYSTEM'], '1')
+                    self.assertEqual(env['GIT_ALLOW_PROTOCOL'], '')
+                    self.assertEqual(env['GIT_NO_LAZY_FETCH'], '1')
+                    self.assertNotIn('GIT_DIR', env)
+                    # Only the fixture process simulates another UID, without changing filesystem ownership.
+                    return actual_git(command, env={**env, 'GIT_TEST_ASSUME_DIFFERENT_OWNER': '1'},
+                                      stderr=subprocess.PIPE, **options)
+
+                with (patch.dict(ci.os.environ, ambient, clear=True),
+                      patch.object(ci.subprocess, 'check_output', side_effect=foreign_git)):
+                    if all(trust.values()):
+                        ci.verify_sync_v8(source, patches, incoming)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'authenticated outgoing patch series'):
+                            ci.verify_sync_v8(source, patches, incoming)
+                self.assertEqual(replayed, set(trust))
 
     def test_real_git_replay_detects_wrong_tree_and_preserves_worktree(self):
         with tempfile.TemporaryDirectory() as directory:
