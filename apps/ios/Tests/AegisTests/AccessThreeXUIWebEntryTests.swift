@@ -550,7 +550,7 @@ final class AccessThreeXUIWebEntryTests: XCTestCase {
         // Deliberately do not supply AccessAccountSession: a fallback to the
         // future account UI would require that environment and fail rendering.
         let host = UIHostingController(rootView: NavigationStack { AccessUsagePage(isPrivate: false) }
-            .environmentObject(usage).environment(\.locale, Locale(identifier: "zh-Hans")))
+            .environmentObject(AccessAccountSession(client: nil)).environmentObject(usage).environment(\.locale, Locale(identifier: "zh-Hans")))
         window.rootViewController = host
         window.makeKeyAndVisible()
         host.view.layoutIfNeeded()

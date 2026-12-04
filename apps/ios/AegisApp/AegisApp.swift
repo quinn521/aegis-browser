@@ -11,15 +11,20 @@ private actor UITestNetworkRegionSequence {
         remaining = value.map { $0.components(separatedBy: ",") } ?? []
     }
 
-    func next() async throws -> AccessGeoSiteCache.Region {
+    func next() async throws -> AccessNetworkRegionLookup.Detection {
         guard !remaining.isEmpty else { throw AccessNetworkRegionLookup.Failure.unavailable }
         let value = remaining.removeFirst().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let region = AccessGeoSiteCache.Region(rawValue: value) else {
-            throw AccessNetworkRegionLookup.Failure.unavailable
+        let detection: AccessNetworkRegionLookup.Detection
+        if let region = AccessGeoSiteCache.Region(rawValue: value) {
+            detection = .init(region: region)
+        } else {
+            // Country fixtures exercise the production parser; no network is involved.
+            let body = Data("{\"code\":0,\"data\":{\"ok\":true,\"location\":{\"normalized_country_code\":\"\(value)\"}}}".utf8)
+            detection = try AccessNetworkRegionLookup.detection(in: body)
         }
         // Give the UI test a deterministic opportunity to observe the checking state.
         try await Task.sleep(for: .milliseconds(3800))
-        return region
+        return detection
     }
 }
 #endif
@@ -58,8 +63,7 @@ struct AegisApp: App {
     @StateObject private var settings: BrowserSettings
     @StateObject private var downloads: DownloadManager
     @StateObject private var assistantTasks: AssistantTaskStore
-    // The account-backend adapter is retained for future integration, not enabled in this product.
-    @StateObject private var accountSession = AccessAccountSession(client: nil)
+    @StateObject private var accountSession: AccessAccountSession
     @StateObject private var subscriptionUsage: AccessSubscriptionUsageSession
     @StateObject private var readingLibrary: ReadingLibrary
     @StateObject private var accessSiteProxyRegistry: AccessSiteProxyStoreRegistry
@@ -131,15 +135,19 @@ struct AegisApp: App {
         let subscription = AccessSubscriptionUsageSession.product(usesAlphaNodes: alphaNodes.isConfigured,
                                                                   alphaRoutes: alphaNodes.routes)
         _subscriptionUsage = StateObject(wrappedValue: subscription)
+        let account = AccessAccountSession.product()
+        _accountSession = StateObject(wrappedValue: account)
         let hostRegistry = AccessHostDataStoreRegistry()
         weak var retirementOwner: AccessHostStoreCoordinator?
-        let publisher = AccessThreeXUIWebEntry.makePublisher(for: subscription, alphaNodes: alphaNodes) { identity, finish in
+        let retire: @MainActor (String, @escaping @MainActor () -> Void) -> Void = { identity, finish in
             if let retirementOwner {
                 retirementOwner.retireManagedDocuments(identity: identity, finish: finish)
             } else {
                 _ = hostRegistry.retireListener(identity: identity, finish: finish)
             }
         }
+        let standard = AccessThreeXUIWebEntry.makePublisher(for: subscription, alphaNodes: alphaNodes, retireDocuments: retire)
+        let publisher = account.webPublisher(standard: standard, retire: retire)
         let channel = AccessProductChannel.resolve()
         let alphaAcceleration = alphaNodes.enablesWebsiteAcceleration
         // Enforce saved service routes even while a protected catalogue awaits its device grant.
@@ -157,6 +165,7 @@ struct AegisApp: App {
             channel: channel,
             alphaWebsiteAcceleration: alphaAcceleration,
             privateBetaWebsiteAcceleration: betaAcceleration,
+            accountWebsiteRoutes: account.supportsTCPRoutes,
             locationPreferences: defaults,
             geoSiteCache: geoSiteCache,
             geoSiteTransport: refreshGeoSite ? AccessGeoSiteUpdateTransport() : nil,
@@ -236,6 +245,10 @@ struct AegisApp: App {
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             subscriptionUsage.setActive(phase == .active)
+            if accountSession.supportsTCPRoutes {
+                accountSession.usageRefresh.setActive(phase == .active)
+                if phase == .background { accountSession.suspend() }
+            }
             if phase == .active { hostStores.checkpointGeoSiteClock() }
         }
     }

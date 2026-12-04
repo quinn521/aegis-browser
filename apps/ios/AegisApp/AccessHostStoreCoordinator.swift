@@ -130,6 +130,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         channel: AccessReleaseChannel = .release,
         alphaWebsiteAcceleration: Bool = false,
         privateBetaWebsiteAcceleration: Bool = false,
+        accountWebsiteRoutes: Bool = false,
         probeRunner: AccessSiteProbeRunner = AccessSiteProbeRunner(),
         defaultLocationPrivacy: Bool = false,
         locationPreferences: UserDefaults? = nil,
@@ -145,7 +146,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         self.publisher = publisher ?? AccessFailClosedProxyEntryPublisher()
         self.clock = clock ?? AccessContinuousPreparationClock()
         self.releaseChannel = channel == .unknown ? .release : channel
-        self.supportsWebsiteAcceleration = channel == .dev || (channel == .alpha && alphaWebsiteAcceleration)
+        self.supportsWebsiteAcceleration = accountWebsiteRoutes || channel == .dev || (channel == .alpha && alphaWebsiteAcceleration)
             || (channel == .beta && privateBetaWebsiteAcceleration)
         self.probeRunner = probeRunner
         self.defaultLocationPrivacy = defaultLocationPrivacy
@@ -250,6 +251,12 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
 
     func setGeoSiteForeground(window: UUID, eligible: Bool) {
         guard geoSiteCache != nil else { return }
+        if (geoSiteForegroundWindows[window] != nil) != eligible,
+           networkRegion?.currentCountryCode != nil {
+            // Eligibility is not published. Refresh presentation without changing
+            // routing/approval revisions or creating lookup demand.
+            objectWillChange.send()
+        }
         if eligible {
             guard geoSiteForegroundWindows[window] == nil else { return }
             geoSiteForegroundWindows[window] = UUID()
@@ -514,6 +521,17 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     var websiteSelection: AccessGeoSiteCache.Selection? { geoSiteView?.selection }
 
     var networkRegionState: AccessNetworkRegionResolver.State { networkRegion?.currentState ?? .idle }
+
+    // Reading presentation never adds lookup demand. Reuse the full privacy gate,
+    // including private/ineligible tabs, rather than the foreground-only UI warning.
+    func networkCountryCode(for tab: BrowserTab) -> String? {
+        guard websiteSelection?.usesAutomaticRegion == true,
+              canExplicitlyLookupRegion(for: tab),
+              geoSiteForegroundWindows.keys.contains(where: {
+                  BrowserSession.foregroundStandardTab(in: $0) === tab
+              }) else { return nil }
+        return networkRegion?.currentCountryCode
+    }
 
     private func networkRegionChanged(_ event: AccessNetworkRegionResolver.Change) {
         if event == .resolved || event == .lookupFailed {
@@ -1609,7 +1627,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
 
     private func readyWebsiteEndpoint(for key: AccessHostStoreKey) -> AccessManagedProxyEndpoint? {
         guard let endpoint = endpoint(for: key), endpoint.state == .ready,
-              publisher.currentEndpoint == endpoint else { return nil }
+              publisher.currentEndpoint(for: key) == endpoint else { return nil }
         return endpoint
     }
 
@@ -2625,7 +2643,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 defer { publisher.cancel(operationID: operationID) }
                 do {
                     let result = try await publisher.prepare(
-                        AccessProxyEntryPrepareRequest(operationID: operationID, deadline: deadline)
+                        AccessProxyEntryPrepareRequest(operationID: operationID, deadline: deadline, isPrivate: key.isPrivate)
                     )
                     self?.finishPrepare(operationID, result: result)
                 } catch {
