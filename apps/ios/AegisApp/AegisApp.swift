@@ -3,6 +3,32 @@ import AgentKit
 import BrowserKit
 import SwiftUI
 
+#if DEBUG && targetEnvironment(simulator)
+private actor UITestNetworkRegionSequence {
+    private var remaining: [String]
+
+    init(_ value: String?) {
+        remaining = value.map { $0.components(separatedBy: ",") } ?? []
+    }
+
+    func next() async throws -> AccessNetworkRegionLookup.Detection {
+        guard !remaining.isEmpty else { throw AccessNetworkRegionLookup.Failure.unavailable }
+        let value = remaining.removeFirst().trimmingCharacters(in: .whitespacesAndNewlines)
+        let detection: AccessNetworkRegionLookup.Detection
+        if let region = AccessGeoSiteCache.Region(rawValue: value) {
+            detection = .init(region: region)
+        } else {
+            // Country fixtures exercise the production parser; no network is involved.
+            let body = Data("{\"code\":0,\"data\":{\"ok\":true,\"location\":{\"normalized_country_code\":\"\(value)\"}}}".utf8)
+            detection = try AccessNetworkRegionLookup.detection(in: body)
+        }
+        // Give the UI test a deterministic opportunity to observe the checking state.
+        try await Task.sleep(for: .milliseconds(3800))
+        return detection
+    }
+}
+#endif
+
 final class AegisAppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         _ = AccessDiagnosticArchive.hasPendingCleanup
@@ -121,7 +147,8 @@ struct AegisApp: App {
         }
         let channel = AccessProductChannel.resolve()
         let alphaAcceleration = alphaNodes.enablesWebsiteAcceleration
-        let betaAcceleration = alphaNodes.isBetaCatalogue && alphaAcceleration
+        // Enforce saved service routes even while a protected catalogue awaits its device grant.
+        let betaAcceleration = alphaNodes.isBetaCatalogue
         let regionalAcceleration = channel == .dev || (channel == .alpha && alphaAcceleration) || betaAcceleration
         let geoSiteCache = regionalAcceleration ? Self.makeGeoSiteCache(isUITest: isTest) : nil
 #if DEBUG && targetEnvironment(simulator)
@@ -142,9 +169,18 @@ struct AegisApp: App {
             networkRegion: geoSiteCache.map { _ in
 #if DEBUG
                 if isTest {
+#if targetEnvironment(simulator)
+                    let sequence = UITestNetworkRegionSequence(
+                        ProcessInfo.processInfo.environment["AEGIS_UI_TEST_REGION_SEQUENCE"]
+                    )
+                    let resolver = AccessNetworkRegionResolver(lookup: {
+                        try await sequence.next()
+                    }, monitorNetwork: false)
+#else
                     let resolver = AccessNetworkRegionResolver(lookup: {
                         throw AccessNetworkRegionLookup.Failure.unavailable
                     }, monitorNetwork: false)
+#endif
                     resolver.networkChanged(connected: true)
                     return resolver
                 }
