@@ -97,6 +97,7 @@ jobs:
           bash -n apps/browser/scripts/package-android.sh
           python3 -B scripts/ci/check-android-platform-inputs.py
           python3 -B apps/browser/scripts/ci/android_cipd_test.py
+          python3 -B apps/browser/scripts/ci/android_apk_test.py
           python3 -B apps/browser/scripts/ci/android_build_snapshot_test.py
           bash apps/browser/scripts/fetch-toolchain_test.sh
           python3 -B apps/browser/scripts/ci/candidate_test.py

@@ -330,7 +330,8 @@ from android_build_snapshot import private_packaging_required, resolve_private_i
 if output.is_relative_to(requested / 'src/out'):
     output = site / output.relative_to(requested)
 source = site / 'src'
-if private_packaging_required(site, output, parent, descriptor=8):
+private = private_packaging_required(site, output, parent, descriptor=8)
+if private:
     identity = resolve_private_identity(site, output, parent)
     source, output = identity['source'], identity['output']
 elif output.parent != source / 'out' or output.resolve() != output:
@@ -339,12 +340,13 @@ pin = json.loads((browser / 'ci-pins/android.json').read_bytes())
 patches = (browser / pin['patchDirectory']).resolve(strict=True)
 if not patches.is_relative_to(browser):
     raise ValueError('Android patches must be inside the browser directory')
-print(source, output, pin['version'], pin['commit'], patches, sep='\n')
+print('private' if private else 'local', source, output, pin['version'], pin['commit'], patches, sep='\n')
 PYTHON
 )"; then
     return 1
   fi
   {
+    IFS= read -r ANDROID_OUTPUT_KIND
     IFS= read -r SRC
     IFS= read -r ANDROID_OUT
     IFS= read -r version
@@ -363,7 +365,7 @@ check_android_output() {
   local args_template="$ROOT_DIR/args/aegis-android.gn"
   local args_file="$out_dir/args.gn"
   local apk="$out_dir/apks/ChromePublic.apk"
-  local apk_type
+  local apk_type receipt
 
   if [[ ! -d "$out_dir" || -L "$out_dir" || -L "$out_dir/apks" || ! -f "$apk" || -L "$apk" ]]; then
     fail "Android artifact unavailable: $apk"
@@ -380,6 +382,15 @@ check_android_output() {
     ok "Android 产物：$apk_type"
   fi
   check_freshness "Android APK" "$apk" "$args_template"
+  if [[ "$ANDROID_OUTPUT_KIND" == local ]]; then
+    if ! receipt="$(android_apk_receipt status "$SRC" "$out_dir" 2>&1)"; then
+      fail "Android APK build receipt 校验失败：$receipt"
+    elif [[ "$receipt" == historical-unbound ]]; then
+      warn "Android APK 未绑定构建回执（historical-unbound）"
+    else
+      ok "Android APK build receipt SHA-256 $receipt"
+    fi
+  fi
 }
 
 if [[ "${AEGIS_STATUS_SOURCE_ONLY:-0}" == "1" && "${BASH_SOURCE[0]}" != "$0" ]]; then

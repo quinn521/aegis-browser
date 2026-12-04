@@ -108,15 +108,14 @@ lock_chromium_cipd_site() {
         echo "Have the sync account provision the Chromium site lock before packaging: $site_lock" >&2
         return 1
       else
-        python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" "$scope" "$apk_source" <<'PYTHON' || return 1
+        python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" "$scope" <<'PYTHON' || return 1
 from pathlib import Path
 from runpy import run_path
 import os
 import sys
 checks = run_path(sys.argv[1])
 descriptor = checks['open_site_lock'](Path(sys.argv[2]), exclusive=True, create=True,
-                                      android=sys.argv[3] not in ('generic', 'desktop-output'),
-                                      creation_mode=0o644 if sys.argv[4] else 0o666)
+                                      android=sys.argv[3] not in ('generic', 'desktop-output'))
 os.close(descriptor)
 PYTHON
       fi

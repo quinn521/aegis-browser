@@ -170,7 +170,7 @@ class SnapshotTests(unittest.TestCase):
                      'scripts/aegis-mac-app.mjs', 'scripts/apply-patches.sh', 'scripts/build-android.sh',
                      'scripts/package-android.sh', 'scripts/write-build-identity.mjs', 'scripts/release-contract.py',
                      'scripts/verify-build-source.py',
-                     'scripts/ci/android_build_snapshot.py', 'scripts/ci/android_cipd.py',
+                     'scripts/ci/android_apk.py', 'scripts/ci/android_build_snapshot.py', 'scripts/ci/android_cipd.py',
                      'config/source-identity-excludes'):
             destination = browser / name
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1681,7 +1681,6 @@ class SnapshotTests(unittest.TestCase):
                 driver = {'git': Mock(return_value=admission['productCommit']),
                           'admit_android_sync': Mock(return_value=rejected)}
                 with (self.subTest(admission=rejected),
-                      patch.object(delivery.site_locks, 'android_build_uses_private_inputs', return_value=True),
                       patch.object(delivery.build_snapshots, 'preflight_private_build', return_value=driver),
                       patch.object(delivery, 'producer_spool') as spool,
                       patch.object(delivery.signer_inputs, 'open_new_spool') as opening,
@@ -1703,7 +1702,6 @@ class SnapshotTests(unittest.TestCase):
             driver = {'git': Mock(return_value=admission['productCommit']),
                       'admit_android_sync': Mock(return_value=admission)}
             with (patch('android_build_snapshot.preflight_private_build', return_value=driver),
-                  patch.object(delivery.site_locks, 'android_build_uses_private_inputs', return_value=True),
                   patch.object(delivery.build_snapshots, 'preflight_private_build', return_value=driver),
                   patch('android_build_snapshot.copy_source') as copying,
                   patch('android_build_snapshot.tempfile.mkdtemp') as allocating,
@@ -1739,7 +1737,6 @@ class SnapshotTests(unittest.TestCase):
             output = site / 'src/out/AegisAndroid'
             for provider in providers:
                 with (self.subTest(provider=provider.get('ANDROID_PRIVATE_INPUTS_API')),
-                      patch.object(delivery.site_locks, 'android_build_uses_private_inputs', return_value=True),
                       patch('android_build_snapshot.trusted_program', side_effect=str),
                       patch('android_build_snapshot.runpy.run_path', return_value=provider),
                       patch('android_build_snapshot.copy_source') as copying,
@@ -1768,7 +1765,6 @@ class SnapshotTests(unittest.TestCase):
             client.write_text('fixture')
             for configured in ('', 'cipd', str(root / 'missing'), str(client), str(root)):
                 with (self.subTest(client=configured),
-                      patch.object(delivery.site_locks, 'android_build_uses_private_inputs', return_value=True),
                       patch('android_build_snapshot.runpy.run_path', return_value=driver),
                       patch('android_build_snapshot.trusted_program', side_effect=str),
                       patch.dict(os.environ, {'CUSTOM_CIPD_CLIENT': configured, 'AEGIS_ANDROID_CIPD_ARCHIVES': '/offline'}),

@@ -1197,7 +1197,8 @@ def require_legacy_android_output(site, source, output):
             raise ValueError(f'{error}: {path}')
 
     # A missing directory is safe to create only through the already checked ancestors.
-    check_directory(source, source.lstat())
+    source_entry = source.lstat()
+    check_directory(source, source_entry)
     path = source
     for part in output.relative_to(source).parts:
         path /= part
@@ -1207,6 +1208,7 @@ def require_legacy_android_output(site, source, output):
             return
         check_directory(path, entry)
 
+    hardlinks = {}
     pending = [output]
     while pending:
         with os.scandir(pending.pop()) as entries:
@@ -1220,8 +1222,60 @@ def require_legacy_android_output(site, source, output):
                     if info.st_uid not in (0, uid) or not _android_output_link_stays_inside(path, output):
                         raise ValueError(f'Android output link leaves the checked build tree: {path}')
                 elif (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, uid)
-                        or info.st_mode & 0o022 or info.st_nlink != 1):
+                        or info.st_mode & 0o022 or not info.st_nlink):
                     raise ValueError(f'{error}: {path}')
+                elif info.st_nlink > 1:
+                    # Chromium's GN copy tool tries ln before falling back to cp.
+                    inode = (info.st_dev, info.st_ino)
+                    first, expected, count = hardlinks.get(inode, (path, info, 0))
+                    if info.st_nlink != expected.st_nlink or count >= info.st_nlink:
+                        raise ValueError(f'{error}: changed hardlinks at {path}')
+                    hardlinks[inode] = first, expected, count + 1
+
+    missing = {}
+    for inode, (path, entry, count) in hardlinks.items():
+        if count < entry.st_nlink:
+            if entry.st_dev != source_entry.st_dev:
+                raise ValueError(f'{error}: unaccounted hardlinks at {path}')
+            missing[inode] = entry.st_nlink - count
+    if missing:
+        _find_legacy_android_source_links(source, source_entry.st_dev, uid, mounts, missing)
+    for inode, (path, entry, _) in hardlinks.items():
+        current = path.lstat()
+        if (inode in missing or not os.path.samestat(entry, current)
+                or (entry.st_nlink, entry.st_mode, entry.st_uid) != (current.st_nlink, current.st_mode, current.st_uid)):
+            raise ValueError(f'{error}: unaccounted or changed hardlinks at {path}')
+
+
+def _find_legacy_android_source_links(source, device, uid, mounts, missing):
+    """Account for source-to-output copies in one pass through protected source paths."""
+    excluded = {os.fspath(source / 'out')}
+    excluded.update(os.fspath(target) for _, _, target in mounts if target.is_relative_to(source))
+    pending = [source]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    # Other builds, Git metadata, symlinks and mounted views
+                    # cannot supply an independent name in this source tree.
+                    if entry.name == '.git' or entry.path in excluded:
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                    if info.st_dev != device or info.st_uid not in (0, uid) or info.st_mode & 0o022:
+                        continue
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(entry.path)
+                    elif stat.S_ISREG(info.st_mode):
+                        inode = (info.st_dev, info.st_ino)
+                        if inode in missing:
+                            missing[inode] -= 1
+                            if not missing[inode]:
+                                del missing[inode]
+                                if not missing:
+                                    return
+        except PermissionError:
+            # An unreadable directory cannot prove a source name.
+            continue
 
 
 def _android_output_link_stays_inside(path, output):
@@ -1341,7 +1395,7 @@ def read_site(site):
     return chromium_site_lock(site, exclusive=False)
 
 
-def open_site_lock(site, *, exclusive=False, create=False, android=True, creation_mode=0o666):
+def open_site_lock(site, *, exclusive=False, create=False, android=True, creation_mode=None):
     """Open existing locks without O_CREAT (including protected sticky roots)."""
     registration = site_registration(site, android=android)
     lock = site / '.aegis-cipd.lock'
@@ -1361,9 +1415,17 @@ def open_site_lock(site, *, exclusive=False, create=False, android=True, creatio
         except FileNotFoundError as error:
             if not create or registration is not None:
                 raise ValueError(f'Have the sync account provision the Chromium site lock: {lock}') from error
-            # An unregistered site may create a lock under its normal directory permissions.
             if site_registration(site, android=android) is not None:
                 raise ValueError('Registered Chromium site requires its existing lock')
+            if creation_mode is None:
+                # Even a generic fetch can bootstrap a future Android site.
+                # Keep group access for sites using distinct desktop accounts.
+                owner = site.stat().st_uid
+                try:
+                    source_owner = (site / 'src').lstat().st_uid
+                except FileNotFoundError:
+                    source_owner = owner
+                creation_mode = 0o644 if owner == source_owner == os.geteuid() else 0o666
             try:
                 descriptor = os.open(lock, flags | access | os.O_CREAT | os.O_EXCL, creation_mode)
                 break

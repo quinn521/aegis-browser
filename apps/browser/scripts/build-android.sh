@@ -55,8 +55,9 @@ OUT="${OUT_DIR:-$SRC/out/AegisAndroid}"
 if [[ "$OUT" == "$requested_root/src/out/"* ]]; then
   OUT="$SRC/out/${OUT#"$requested_root/src/out/"}"
 fi
+# APK receipts and delivery handoffs require outputs without group or other write access.
+umask "$(printf '%04o' "$(( $(umask) | 0022 ))")"
 if [[ -z "$bundle_profile" ]]; then
-  umask "$(printf '%04o' "$(( $(umask) | 0022 ))")"
   python3 -ISB - "$SRC" "$OUT" <<'PY'
 from pathlib import Path
 import re

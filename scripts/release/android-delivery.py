@@ -38,6 +38,7 @@ sys.path.insert(0, str(ROOT / 'apps/browser/scripts/ci'))
 build_snapshots = module('android_build_snapshot', ROOT / 'apps/browser/scripts/ci/android_build_snapshot.py')
 REPOSITORY = archive.REPOSITORY
 PACKAGE_OPERATIONS = frozenset({'package', 'package-upload', 'draft'})
+LOCAL_BUILD_DIRECTORIES = ('site', 'src', 'outputParent')
 
 
 def require(condition, message):
@@ -92,6 +93,10 @@ def delivery_site_identity():
 
 
 def delivery_input_mode(site, lock_fd, expected_identity):
+    # The direct compile entrypoint predates independent site configuration and
+    # always requires authenticated private inputs.
+    if expected_identity is None:
+        return True
     return site_locks.android_build_uses_private_inputs(
         site, site / 'src', descriptor=lock_fd, expected_identity=expected_identity)
 
@@ -204,6 +209,28 @@ def published_reservation(site, run_id, *, root_fds=None):
 def require_output_mount(output, output_fd):
     require(os.path.samestat(os.fstat(output_fd), output.parent.lstat()),
             'Use the registered producer output mount')
+
+
+def require_local_output_mount(output, output_fd):
+    require_output_mount(output, output_fd)
+    entry = output.lstat()
+    require(stat.S_ISDIR(entry.st_mode) and entry.st_dev == os.fstat(output_fd).st_dev,
+            'Use the registered producer output mount')
+
+
+def local_build_identity(site, out, output_fd, expected_identity):
+    with (signer_inputs.open_directory(site) as site_fd,
+          signer_inputs.open_directory('src', dir_fd=site_fd) as source_fd):
+        paths = (site, site / 'src', out.parent)
+        fds = (site_fd, source_fd, output_fd)
+        entries = tuple(map(os.fstat, fds))
+        require(tuple((entry.st_dev, entry.st_ino) for entry in entries[:2]) == expected_identity,
+                'Android checkout differs from the configured site and active source')
+        proof = {role: {'filesystemUuid': signer_inputs.filesystem_uuid(path, fd), 'inode': entry.st_ino}
+                 for role, path, fd, entry in zip(LOCAL_BUILD_DIRECTORIES, paths, fds, entries)}
+        require(all(os.path.samestat(entry, path.lstat()) for entry, path in zip(entries, paths)),
+                'Android local delivery directories changed during filesystem UUID verification')
+    return proof
 
 
 def publish_reservation(site, output, run_id, sha, spool, spool_identity, *,
@@ -886,7 +913,7 @@ def compile_bundle(plan, *, outputs=None):
                                      expected_identity=expected_identity, outputs=outputs)
 
 
-def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, expected_identity, outputs=None):
+def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, expected_identity=None, outputs=None):
     identity = producer['source']
     operator_vm = plan.get('signing_route') == 'operator-vm'
     require(not operator_vm or os.environ.get('AEGIS_ANDROID_HANDOFF_ROOT'), 'The operator VM requires a handoff spool')
@@ -938,6 +965,7 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, expected_id
             env['AEGIS_CHROMIUM_SITE_LOCK_FD'] = str(lock_fd)
             env['AEGIS_CHROMIUM_SITE_LOCK_MODE'] = 'exclusive'
         if local_build:
+            retained_identity = local_build_identity(chromium, out, output_fd, expected_identity)
             site_id = producer_site_id(chromium, lock_fd, create=True)
             initial_trees = chromium_trees(chromium)
             tool_digest = local_bundletool_digest(chromium)
@@ -989,11 +1017,14 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, expected_id
         trees = chromium_trees(build_site)
         handoff = {**producer, 'sha256': digests}
         if local_build:
+            require_local_output_mount(out, output_fd)
+            require(local_build_identity(chromium, out, output_fd, expected_identity) == retained_identity,
+                    'Android local build filesystem identity changed during compilation')
             require(trees == initial_trees and producer_site_id(chromium, lock_fd) == site_id,
                     'Android local build source trees or producer site changed during compilation')
             require(local_bundletool_digest(chromium) == tool_digest,
                     'Android local bundletool changed during compilation')
-            handoff['localBuild'] = {'siteId': site_id, 'siteIdentity': [list(entry) for entry in expected_identity],
+            handoff['localBuild'] = {'siteId': site_id, 'siteIdentity': retained_identity,
                                      'reservationNonce': reservation_nonce,
                                      'trees': trees, 'bundletoolSha256': tool_digest}
         else:
@@ -1079,18 +1110,37 @@ def require_local_producer(site, out, run_id, sha, *, build_output=None):
     return reservation
 
 
-def require_local_build(site, out, run_id, sha, proof, lock_fd, *, expected_identity):
+def require_local_build(site, out, run_id, sha, proof, lock_fd, *, expected_identity, output_fd):
+    error = 'Missing or invalid Android local compile handoff evidence'
     require(isinstance(proof, dict)
             and proof.keys() == {'siteId', 'siteIdentity', 'reservationNonce', 'trees', 'bundletoolSha256'}
             and release.is_sha(proof['siteId'], 32) and release.is_sha(proof['reservationNonce'], 32)
             and release.is_sha(proof['bundletoolSha256'], 64)
             and isinstance(proof['trees'], dict) and proof['trees'].keys() == {'chromium', 'v8'}
             and all(release.is_sha(tree) for tree in proof['trees'].values()),
-            'Missing or invalid Android local compile handoff evidence')
-    require(proof['siteIdentity'] == [list(entry) for entry in expected_identity],
-            'Android compile handoff checkout differs from the original site and active source')
+            error)
+    retained = proof['siteIdentity']
+    checkout_error = 'Android compile handoff checkout differs from the original site and active source'
+    if isinstance(retained, list):
+        require(len(retained) == 2 and all(isinstance(pair, list) and len(pair) == 2
+                and type(pair[0]) is int and pair[0] >= 0 and type(pair[1]) is int and pair[1] > 0
+                for pair in retained), error)
+        # A pre-UUID handoff can prove first use only against its original live identity.
+        require([pair[1] for pair in retained] == [entry[1] for entry in expected_identity], checkout_error)
+        require(retained == [list(entry) for entry in expected_identity],
+                'Legacy Android compile handoff has no filesystem UUID proof for the changed device. '
+                'Recompile from the original site.')
+    else:
+        require(isinstance(retained, dict) and retained.keys() == set(LOCAL_BUILD_DIRECTORIES)
+                and all(isinstance(entry, dict) and entry.keys() == {'filesystemUuid', 'inode'}
+                        and release.is_sha(entry['filesystemUuid'], 32) and type(entry['inode']) is int and entry['inode'] > 0
+                        for entry in retained.values()), error)
+        live = local_build_identity(site, out, output_fd, expected_identity)
+        require(retained['site'] == live['site'] and retained['src'] == live['src'], checkout_error)
+        require(retained['outputParent'] == live['outputParent'], 'Use the registered producer output mount')
     require(producer_site_id(site, lock_fd) == proof['siteId'], 'Use the original Android producer site')
     reservation = require_local_producer(site, out, run_id, sha)
+    require_local_output_mount(out, output_fd)
     require(reservation.name.rsplit('-', 1)[1] == proof['reservationNonce'],
             'Use the original Android producer reservation')
     require(chromium_trees(site) == proof['trees'], 'Android compile handoff source trees differ')
@@ -1161,8 +1211,9 @@ def sign_and_seal(plan, handoff):
     lease = nullcontext() if isolated else site_locks.chromium_site_lock(chromium, exclusive=False, inspect_git=False)
     with ExitStack() as temporary:
         # Release the site lease after the required bytes have been staged.
-        with lease as lock_fd:
+        with lease as lock_fd, ExitStack() as producer_directories:
             record = None
+            output_fd = None
             if isolated:
                 files = {name: spool / name for name in digests}
                 release_dir.mkdir(parents=True, exist_ok=True)
@@ -1173,8 +1224,9 @@ def sign_and_seal(plan, handoff):
                 build_site = chromium if record is None else Path(record['job'])
                 build_out = out if record is None else Path(record['privateOutput'])
                 if record is None:
+                    output_fd = producer_directories.enter_context(signer_inputs.open_directory(out.parent))
                     require_local_build(chromium, out, run_id, identity['sha'], local_build, lock_fd,
-                                        expected_identity=expected_identity)
+                                        expected_identity=expected_identity, output_fd=output_fd)
                 else:
                     require('localBuild' not in handoff, 'Invalid Android compile handoff for private inputs')
                     require_local_producer(chromium, out, run_id, identity['sha'], build_output=build_out)
@@ -1200,6 +1252,8 @@ def sign_and_seal(plan, handoff):
                 jar = stage_local_bundletool(chromium, out, record, staged_inputs / 'bundletool.jar', lock_fd,
                                             local_build=local_build)
                 delivery_input_mode(chromium, lock_fd, expected_identity)
+                if output_fd is not None:
+                    require_local_output_mount(out, output_fd)
         verify_manifest_with_jar(jar, unsigned, identity['build'], identity['version'])
         symbols = staged_inputs / 'symbols.zip' if 'symbols.zip' in files else None
         if symbols is not None:
@@ -1365,6 +1419,10 @@ def register_uploaded_package(plan, store):
         elif isolated:
             require('localBuild' not in details, 'Unexpected Android local compile evidence for the signing VM')
         else:
+            if not private:
+                # The preflight lease ended before download. Admit the current
+                # live mount under a new lease, then match its retained proof.
+                expected_identity = delivery_site_identity()
             lock_fd = producer_lease.enter_context(
                 site_locks.chromium_site_lock(registered, exclusive=False, inspect_git=False))
             delivery_input_mode(registered, lock_fd, expected_identity)
@@ -1375,13 +1433,16 @@ def register_uploaded_package(plan, store):
             else:
                 require('build' not in details, 'Android local receipt requires a same-runner package')
                 local_build = details.get('localBuild')
+                output_fd = producer_lease.enter_context(signer_inputs.open_directory(output.parent))
                 require_local_build(registered, output, run_id, source['sha'], local_build, lock_fd,
-                                    expected_identity=expected_identity)
+                                    expected_identity=expected_identity, output_fd=output_fd)
             jar = stage_local_bundletool(registered, output, record, Path(temp) / 'bundletool.jar', lock_fd,
                                         local_build=local_build)
             delivery_input_mode(registered, lock_fd, expected_identity)
             if private:
                 producer_lease.close()
+            else:
+                require_local_output_mount(output, output_fd)
         # For a new local record, admit the retained tool before starting Java.
         require(verifier.certificate_sha256(aab) == details['certificateSha256'] == certificate,
                 'Downloaded App Bundle certificate differs from the pinned upload key')
@@ -1395,10 +1456,11 @@ def register_uploaded_package(plan, store):
             require(source_identity() == source, 'Android package source changed before recording')
             delivery_input_mode(registered, lock_fd, expected_identity)
             require_local_build(registered, output, run_id, source['sha'], local_build, lock_fd,
-                                expected_identity=expected_identity)
+                                expected_identity=expected_identity, output_fd=output_fd)
             require(local_bundletool_digest(registered) == local_build['bundletoolSha256'],
                     'Android local bundletool differs from the compile handoff digest before recording')
             delivery_input_mode(registered, lock_fd, expected_identity)
+            require_local_output_mount(output, output_fd)
 
         pending = {'origin': origin, 'profile': manifest['profile'], 'version': manifest['version'], 'build': manifest['build']}
         return record_package(pending, artifact, job['id'], store, plan=plan, replay_only=replay,

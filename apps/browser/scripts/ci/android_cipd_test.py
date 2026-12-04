@@ -41,6 +41,10 @@ class LegacyAndroidSiteTests(unittest.TestCase):
         (site / '.gclient').write_text("target_os = ['android']\n")
         return site
 
+    def make_output(self):
+        self.output.parent.mkdir(mode=0o755)
+        self.output.mkdir(mode=0o755)
+
     def other_owner(self, target):
         original = Path.lstat
 
@@ -58,10 +62,12 @@ class LegacyAndroidSiteTests(unittest.TestCase):
         candidate = self.checkout('candidate-site')
         config = self.root / 'candidate.json'
         config.write_text(json.dumps({'sourceRoot': str(candidate / 'src')}))
+        config.chmod(0o644)
         candidate_identity = cipd.read_android_site_config(config, candidate=True)
         delivery_identity = cipd.android_site_identity(self.site)
         marker = self.root / '.chromium-root'
         marker.write_text(f'{self.site}\n')
+        marker.chmod(0o644)
         self.assertEqual(cipd.read_android_site_config(marker), delivery_identity)
 
         for site, admitted, different in ((self.site, delivery_identity, candidate_identity),
@@ -124,6 +130,21 @@ class LegacyAndroidSiteTests(unittest.TestCase):
             with self.lock.open('rb') as competing, self.assertRaises(BlockingIOError):
                 fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def test_existing_writable_legacy_lock_is_rejected_without_changing_it(self):
+        self.lock.write_bytes(b'existing lock')
+        self.lock.chmod(0o664)
+        before = self.lock.stat()
+        identity = cipd.android_site_identity(self.site)
+        with cipd.chromium_site_lock(self.site, exclusive=True, inspect_git=False) as fd:
+            self.assertTrue(os.path.samestat(os.fstat(fd), before))
+            with self.assertRaisesRegex(ValueError, 'Untrusted single-account Android site lock'):
+                cipd.android_build_uses_private_inputs(self.site, self.source, descriptor=fd,
+                                                       expected_identity=identity)
+        current = self.lock.stat()
+        self.assertEqual((current.st_ino, current.st_mode, current.st_ctime_ns),
+                         (before.st_ino, before.st_mode, before.st_ctime_ns))
+        self.assertEqual(self.lock.read_bytes(), b'existing lock')
+
     def test_checkout_replacement_and_damaged_split_state_are_rejected(self):
         identity = cipd.android_site_identity(self.site)
         saved = self.source.rename(self.site / 'other-src')
@@ -147,11 +168,14 @@ class LegacyAndroidSiteTests(unittest.TestCase):
             cipd.require_legacy_android_output(self.site, self.source, self.output)
 
         verify()  # Fresh output has no graph to validate.
+        self.make_output()
         graph = self.output / 'obj/child.ninja'
         artifact = self.output / 'apks/ChromePublic.apk'
+        graph.parent.mkdir(mode=0o755)
+        artifact.parent.mkdir(mode=0o755)
         for path in (graph, artifact, self.output / 'args.gn', self.output / 'build.ninja', self.output / '.ninja_deps'):
-            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b'fixture')
+            path.chmod(0o644)
         alias = graph.with_name('child-alias.ninja')
         alias.symlink_to(graph.name)
         (artifact.parent / 'graph.ninja').symlink_to('../obj/child.ninja')
@@ -175,6 +199,116 @@ class LegacyAndroidSiteTests(unittest.TestCase):
         os.link(graph, self.root / 'shared.ninja')
         with self.assertRaisesRegex(ValueError, 'Untrusted legacy Android output'):
             verify()
+
+    def test_generated_resource_names_stay_within_one_output_walk(self):
+        self.make_output()
+        (self.output / 'gen').mkdir(mode=0o755)
+        (self.output / 'apks').mkdir(mode=0o755)
+        resource = self.output / 'gen/chrome_public_apk__compile_resources_R.txt'
+        resource.write_text('int string app_name 0x7f000001\n')
+        resource.chmod(0o644)
+        os.link(resource, self.output / 'apks/ChromePublic.apk.R.txt')
+        os.link(resource, self.output / 'gen/archive.rtxt')
+        self.assertEqual(resource.stat().st_nlink, 3)
+        with patch.object(cipd.os, 'scandir', wraps=os.scandir) as scan:
+            cipd.require_legacy_android_output(self.site, self.source, self.output)
+        self.assertCountEqual([Path(call.args[0]) for call in scan.call_args_list],
+                              [self.output, self.output / 'gen', self.output / 'apks'])
+
+    def test_multiple_source_to_output_links_use_one_source_walk(self):
+        self.make_output()
+        assets = self.source / 'build'
+        assets.mkdir(mode=0o755)
+        for number in range(16):
+            name = f'asset-{number}.txt'
+            source = assets / name
+            source.write_text(name)
+            source.chmod(0o644)
+            os.link(source, self.output / name)
+            os.link(source, self.output / f'copy-{name}')
+            os.link(source, assets / f'alias-{name}')
+            self.assertEqual(source.stat().st_nlink, 4)
+        with patch.object(cipd.os, 'scandir', wraps=os.scandir) as scan:
+            cipd.require_legacy_android_output(self.site, self.source, self.output)
+        self.assertCountEqual([Path(call.args[0]) for call in scan.call_args_list],
+                              [self.output, self.source, assets])
+
+    def test_links_in_other_outputs_and_untrusted_source_paths_do_not_count(self):
+        self.make_output()
+        graph = self.output / 'build.ninja'
+        graph.touch(mode=0o644)
+        os.link(graph, self.source / 'build-input')
+        sibling = self.output.parent / 'AnotherBuild'
+        writable = self.source / 'writable'
+        outside = self.root / 'outside'
+        git = self.source / '.git'
+        for directory in (sibling, writable, outside, git):
+            directory.mkdir(mode=0o755)
+        writable.chmod(0o775)
+        (self.source / 'redirect').symlink_to(outside, target_is_directory=True)
+        for directory in (sibling, writable, outside, git):
+            with self.subTest(directory=directory):
+                alias = directory / 'alias.ninja'
+                os.link(graph, alias)
+                try:
+                    with self.assertRaisesRegex(ValueError, 'unaccounted or changed hardlinks'):
+                        cipd.require_legacy_android_output(self.site, self.source, self.output)
+                finally:
+                    alias.unlink()
+        cipd.require_legacy_android_output(self.site, self.source, self.output)
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() == 0,
+                         'Linux root fixture for actual nonprivileged build and foreign ownership')
+    def test_linux_copy_as_nonroot_and_foreign_output_ownership(self):
+        builder, other = 24001, 24002
+        self.make_output()
+        self.root.chmod(0o755)
+        for directory in (self.site, self.source, self.output.parent, self.output):
+            os.chown(directory, builder, builder)
+        builder_asset = self.source / 'builder-asset.txt'
+        root_asset = self.source / 'root-asset.txt'
+        for path in (builder_asset, root_asset):
+            path.write_text(path.name)
+            path.chmod(0o644)
+        os.chown(builder_asset, builder, builder)
+        command = ('ln -f "$1" "$2" 2>/dev/null || '
+                   '(rm -rf "$2.tmp" && cp -af "$1" "$2.tmp" && mv -f "$2.tmp" "$2")')
+        for path in (builder_asset, root_asset):
+            dest = self.output / path.name
+            subprocess.run(['sh', '-c', command, 'chromium-copy', path, dest], check=True, timeout=10,
+                           user=builder, group=builder, extra_groups=[])
+            self.assertEqual(dest.read_bytes(), path.read_bytes())
+            if path == builder_asset or Path('/proc/sys/fs/protected_hardlinks').read_text().strip() == '0':
+                self.assertTrue(path.samefile(dest))
+            else:
+                self.assertEqual(dest.stat().st_uid, builder)
+                self.assertEqual(dest.stat().st_nlink, 1)
+                self.assertFalse(path.samefile(dest))
+
+        verify = [sys.executable, '-IB', '-c', '''import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from android_cipd import require_legacy_android_output
+require_legacy_android_output(*map(Path, sys.argv[2:]))
+''', str(Path(cipd.__file__).parent), str(self.site), str(self.source), str(self.output)]
+        as_builder = {'user': builder, 'group': builder, 'extra_groups': [], 'capture_output': True, 'timeout': 10}
+        result = subprocess.run(verify, **as_builder)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        foreign = self.output / 'foreign.ninja'
+        foreign.touch(mode=0o644)
+        os.chown(foreign, other, other)
+        result = subprocess.run(verify, **as_builder)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(b'Untrusted legacy Android output', result.stderr)
+        self.assertIn(b'foreign.ninja', result.stderr)
+        foreign.unlink()
+        foreign_source = self.source / 'foreign-source'
+        foreign_source.mkdir(mode=0o755)
+        os.chown(foreign_source, other, other)
+        os.link(builder_asset, foreign_source / 'asset.txt')
+        result = subprocess.run(verify, **as_builder)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(b'unaccounted or changed hardlinks', result.stderr)
 
     def test_linux_default_acl_cannot_make_new_output_writable(self):
         def acl(mask):
@@ -394,6 +528,7 @@ class ProtectedCoordinationTests(unittest.TestCase):
             cipd.open_site_lock(self.site, android=False)
         self.registration.unlink()
         self.registration.write_text('{}')
+        self.registration.chmod(0o644)
         with self.assertRaisesRegex(ValueError, 'Invalid protected Android site registration'):
             cipd.require_unreserved_checkout(self.site, android=False)
 
@@ -419,6 +554,7 @@ class ProtectedCoordinationTests(unittest.TestCase):
             self.assertEqual(identity['registration']['buildUid'], 24002)
             saved = self.registration.rename(self.site / 'saved-registration')
             self.registration.write_bytes(saved.read_bytes())
+            self.registration.chmod(0o644)
             self.assertNotEqual(cipd.verified_sync_site(self.site), identity)
             self.registration.unlink()
             with self.assertRaisesRegex(ValueError, 'restore the protected'):
@@ -615,6 +751,21 @@ else:
                 self.assertEqual(self.lock.stat().st_ino, inode)
                 self.assertTrue(self.config.is_file())
                 self.assertFalse(self.marker.exists())
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux fetch site lock bootstrap')
+    def test_same_account_fetch_bootstraps_an_android_compatible_lock(self):
+        self.lock.unlink()
+        self.site.chmod(0o755)
+        self.source.chmod(0o755)
+        result = self.run_script('fetch-chromium.sh', '--sync-only', TEST_SPLIT_SITE='0')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('sync', self.calls.read_text().splitlines())
+        mode = stat.S_IMODE(self.lock.stat().st_mode)
+        self.assertFalse(mode & 0o022, f'New legacy lock has mode {mode:04o}')
+        identity = cipd.android_site_identity(self.site)
+        with cipd.chromium_site_lock(self.site, exclusive=False) as fd:
+            self.assertFalse(cipd.android_build_uses_private_inputs(self.site, self.source, descriptor=fd,
+                                                                   expected_identity=identity))
 
     def test_fetch_records_implicitly_discovered_checkout(self):
         home = self.site.parent / 'home'
@@ -967,6 +1118,8 @@ with patch.dict(driver['execute'].__globals__, execute_checkout=checkout):
             result = run(*build)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(lock.stat().st_uid, developer)
+            mask = int(subprocess.check_output(['bash', '-c', 'umask'], text=True), 8)
+            self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o666 & ~mask)
             os.chown(lock, 0, shared_group)
             lock.chmod(0o660)
 
@@ -986,6 +1139,7 @@ with patch.dict(driver['execute'].__globals__, execute_checkout=checkout):
                                                  'syncUid': developer, 'buildUid': builder,
                                                  'coordinationInode': coordination.stat().st_ino,
                                                  'lockInode': lock.stat().st_ino}))
+            registration.chmod(0o644)
             reservation = coordination / (cipd.RESERVATION_PREFIX + '41-active')
             reservation.touch()
             for argv in (build, apply, gtests):
@@ -1162,7 +1316,8 @@ for exclusive in (False, True):
                 result = run_as(24001, argv=[sys.executable, '-B', '-c', lock_probe,
                                             str(scripts / 'ci'), str(site), permission])
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual((lock.stat().st_ino, lock.stat().st_uid), (inode, 24002))
+                info = lock.stat()
+                self.assertEqual((info.st_ino, info.st_uid, stat.S_IMODE(info.st_mode)), (inode, 24002, lock_mode))
             lock.chmod(0o660)
             reset_config()
             before, info = config.read_bytes(), config.stat()
@@ -3163,6 +3318,7 @@ class AndroidCipdTests(unittest.TestCase):
 
         common = Path(cipd.__file__).resolve().parents[1] / 'common.sh'
         lock = self.site / '.aegis-cipd.lock'
+        self.source.chmod(0o755)
         env = {**os.environ, 'CHROMIUM_ROOT': str(self.site)}
         env.pop('AEGIS_CHROMIUM_SITE_LOCK_FD', None)
         args = ['bash', '-c', 'source "$1" && lock_chromium_cipd_site shared', 'fixture', str(common)]
@@ -3251,6 +3407,8 @@ class AndroidCipdTests(unittest.TestCase):
     @unittest.skipUnless(os.name == 'posix', 'Linux build fixture')
     def test_build_keeps_physical_paths_when_the_root_alias_changes(self):
         scripts = Path(cipd.__file__).resolve().parents[1]
+        self.source.chmod(0o755)
+        (self.site / '.aegis-cipd.lock').chmod(0o644)
         alias, replacement = self.job / 'active', self.job / 'replacement'
         replacement.mkdir()
         alias.symlink_to(self.site, target_is_directory=True)
@@ -3317,8 +3475,8 @@ exec "$REAL_PYTHON" "$@"''',
                        'rotate-android-checkout.sh', 'build-android.sh', 'package-android.sh'):
             shutil.copy(source_scripts / script, scripts / script)
         (scripts / 'ci').mkdir()
-        shutil.copy(source_scripts / 'ci/android_cipd.py', scripts / 'ci')
-        shutil.copy(source_scripts / 'ci/gclient_sync.py', scripts / 'ci')
+        for module in ('android_apk.py', 'android_cipd.py', 'gclient_sync.py'):
+            shutil.copy(source_scripts / 'ci' / module, scripts / 'ci')
         with self.deps.open('a') as stream:
             stream.write('\n# infra/3pp/tools/gperf/${{platform}}\n')
         self.git('add', '--', 'DEPS')
@@ -3681,6 +3839,9 @@ PYTHON"""),
                 self.check_android_pin_transitions(cold, cold_env, command,
                                                    (product / 'CHROMIUM_COMMIT').read_text(),
                                                    android_commit, expected_deps)
+                # Fetch reads the committed pin, but packaging reads the working-tree copy.
+                subprocess.run(['git', '-C', str(product), 'restore', '--worktree', '--', 'ci-pins/android.json'],
+                               check=True)
                 native = {**env, 'TEST_GCLIENT_ARCH': 'arm64', 'TEST_SYNC_CIPD_PLATFORM': 'linux-arm64',
                           'GCLIENT_MAX_ATTEMPTS': '1'}
                 override = {'name': 'src', 'url': fixture_url, 'custom_vars': {'checkout_android': True}}
@@ -3772,6 +3933,11 @@ PYTHON"""),
                 subprocess.run(['git', '-C', str(successor), 'add', 'fixture-marker'], check=True)
                 subprocess.run([*git_identity, '-C', str(successor), 'commit', '-qm', 'Prepared checkout'], check=True)
                 before = self.source.stat(), successor.stat()
+                original_lock = lock.lstat()
+                lock_contents = lock.read_bytes()
+                proxy_pid = proxy.read_bytes()
+                artifacts = self.job / 'contended-artifacts'
+                artifacts.mkdir()
                 fetch = subprocess.Popen(['bash', str(scripts / 'fetch-chromium.sh')],
                                          env={**env, 'TEST_SYNC_WAIT': str(marker)},
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -3780,17 +3946,32 @@ PYTHON"""),
                     while not marker.exists() and fetch.poll() is None and time.monotonic() < deadline:
                         time.sleep(0.02)
                     self.assertTrue(marker.exists(), 'gclient did not start')
-                    for entry in ('rotate-android-checkout.sh', 'build-android.sh', 'package-android.sh'):
-                        denied = subprocess.run(['bash', str(scripts / entry)], capture_output=True, timeout=15,
-                                                env={**env, 'AEGIS_ANDROID_ALLOW_ARM64_HOST': '1'})
-                        self.assertNotEqual(denied.returncode, 0)
-                        self.assertIn(b'Another Chromium sync or CIPD verification', denied.stderr)
+                    for entry, site, source, reported_lock in (
+                        ('rotate-android-checkout.sh', self.site, self.source, f'./{lock.name}'),
+                        ('build-android.sh', self.site, self.source, lock),
+                        ('package-android.sh', self.site, self.source, lock),
+                        ('package-android.sh', other_site, self.source, lock),
+                        ('package-android.sh', other_site, successor, lock),
+                    ):
+                        with self.subTest(command=entry, site=site, source=source):
+                            denied = subprocess.run(
+                                ['bash', str(scripts / entry)], capture_output=True, timeout=15,
+                                env={**env, 'AEGIS_ANDROID_ALLOW_ARM64_HOST': '1', 'CHROMIUM_ROOT': str(site),
+                                     'CHROMIUM_SRC': str(source), 'OUT_DIR': str(source / 'out/AegisAndroid'),
+                                     'DIST_DIR': str(artifacts / 'dist'), 'TMPDIR': str(artifacts)})
+                            self.assertEqual(denied.returncode, 1, denied.stdout + denied.stderr)
+                            expected = os.fsencode(f'Another Chromium sync or CIPD verification holds {reported_lock}')
+                            self.assertEqual(denied.stderr.splitlines()[-1:], [expected], denied.stderr)
+                    current_lock = lock.lstat()
+                    self.assertTrue(os.path.samestat(original_lock, current_lock))
+                    self.assertEqual((current_lock.st_uid, current_lock.st_gid, current_lock.st_mode),
+                                     (original_lock.st_uid, original_lock.st_gid, original_lock.st_mode))
+                    self.assertEqual(lock.read_bytes(), lock_contents)
+                    self.assertEqual(proxy.read_bytes(), proxy_pid)
+                    self.assertEqual(list(other_site.iterdir()), [])
+                    self.assertEqual(list(artifacts.iterdir()), [])
                     for source in (self.source, successor):
-                        retained = subprocess.run(['bash', str(scripts / 'package-android.sh')],
-                                                  env={**env, 'CHROMIUM_ROOT': str(other_site),
-                                                       'CHROMIUM_SRC': str(source)}, capture_output=True, timeout=15)
-                        self.assertNotEqual(retained.returncode, 0)
-                        self.assertIn(b'Another Chromium sync or CIPD verification', retained.stderr)
+                        self.assertFalse(os.path.lexists(source / 'out'), source)
                     self.assertTrue(os.path.samestat(before[0], self.source.stat()))
                     self.assertTrue(os.path.samestat(before[1], successor.stat()))
                     self.assertEqual((successor / 'fixture-marker').read_text(), 'prepared checkout')
@@ -4213,6 +4394,24 @@ exec(compile(sys.stdin.read(), '<migration>', 'exec'))
                 self.assertFalse((self.site / gperf / 'bin/gperf').is_symlink())
                 enable()
                 self.assertEqual(config.read_bytes(), first)
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
+    def test_plain_enable_bootstraps_an_android_compatible_lock(self):
+        config, enable = self.migration_fixture()
+        config.write_text("solutions = [{'name': 'src'}]\n")
+        self.source.chmod(0o755)
+        lock = self.site / '.aegis-cipd.lock'
+        lock.unlink()
+        enable()
+        targets = ast.parse(config.read_bytes()).body[-1]
+        self.assertEqual(targets.targets[0].id, 'target_os')
+        self.assertEqual(ast.literal_eval(targets.value), ['android'])
+        mode = stat.S_IMODE(lock.stat().st_mode)
+        self.assertFalse(mode & 0o022, f'New legacy lock has mode {mode:04o}')
+        identity = cipd.android_site_identity(self.site)
+        with cipd.chromium_site_lock(self.site, exclusive=True, inspect_git=False) as fd:
+            self.assertFalse(cipd.android_build_uses_private_inputs(self.site, self.source, descriptor=fd,
+                                                                   expected_identity=identity))
 
     @unittest.skipUnless(os.name == 'posix', 'Linux setup shell fixture')
     def test_migration_checks_src_android_override_before_writing(self):

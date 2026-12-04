@@ -1,5 +1,6 @@
 """Inputs shared between the Linux Android builder and the private CI signer."""
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import platform
@@ -8,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import uuid
 
 SIGNER_USER = 'quinn'
 SIGNER_HOME = Path('/home') / SIGNER_USER
@@ -62,6 +64,61 @@ def require_handoff_mount(root, *, readonly):
             and required.issubset(fields[1].split(',')),
             f'Android handoff requires a dedicated {access} virtiofs mount')
     return fields[2:]
+
+
+def linux_filesystem_uuid(path, device):
+    # Use the mount containing this entry, including bind views of a subtree.
+    # The source must be the block device backing the opened filesystem.
+    result = subprocess.run(['/usr/bin/findmnt', '--kernel', '--list', '--json', '--nofsroot',
+                             '--target', str(path), '--output', 'MAJ:MIN,SOURCE,UUID'],
+                            check=True, capture_output=True, text=True, timeout=10, env={'LC_ALL': 'C'})
+    data = json.loads(result.stdout)
+    rows = data.get('filesystems') if isinstance(data, dict) else None
+    error = 'Expected a mounted block filesystem with a UUID'
+    require(isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict), error)
+    mount, = rows
+    source = mount.get('source')
+    value = mount.get('uuid')
+    require(mount.get('maj:min') == f'{os.major(device)}:{os.minor(device)}'
+            and isinstance(source, str) and Path(source).is_relative_to('/dev')
+            and isinstance(value, str), error)
+    backing = Path(source).stat()
+    require(stat.S_ISBLK(backing.st_mode) and backing.st_rdev == device, error)
+    return uuid.UUID(value)
+
+
+def macos_volume_uuid(fd):
+    import ctypes
+    import struct
+
+    # Read ATTR_VOL_INFO | ATTR_VOL_UUID from the open directory. APFS system
+    # and data volumes can expose the same st_dev through firmlinks.
+    attributes = ctypes.create_string_buffer(struct.pack('=HHIIIII', 5, 0, 0, 0x80040000, 0, 0, 0))
+    volume = ctypes.create_string_buffer(20)
+    getattrs = ctypes.CDLL(None, use_errno=True).fgetattrlist
+    getattrs.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong)
+    if getattrs(fd, attributes, volume, len(volume), 0) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    size, value = struct.unpack('=I16s', volume.raw)
+    require(size == len(volume), 'Expected a macOS volume UUID')
+    return uuid.UUID(bytes=value)
+
+
+def filesystem_uuid(path, fd):
+    """Return the volume's filesystem UUID independently of its current device number."""
+    error = f'Cannot verify the filesystem UUID for Android local delivery: {path}'
+    try:
+        if sys.platform == 'linux':
+            value = linux_filesystem_uuid(path, os.fstat(fd).st_dev)
+        elif sys.platform == 'darwin':
+            value = macos_volume_uuid(fd)
+        else:
+            raise ValueError('Filesystem UUID lookup is unavailable on this platform')
+        require(value.int != 0, 'Expected a nonzero filesystem UUID')
+    except (OSError, ValueError, subprocess.SubprocessError) as cause:
+        raise ValueError(error) from cause
+    return value.hex
 
 
 def copy_spooled_file(directory, name, destination, limit):

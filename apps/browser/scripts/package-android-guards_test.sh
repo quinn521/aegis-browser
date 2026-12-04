@@ -356,8 +356,8 @@ fixture_git "$identity_src/v8" commit -qm 'V8 pin'
 v8_base="$(fixture_git "$identity_src/v8" rev-parse HEAD)"
 printf 'v8 patched\n' > "$identity_src/v8/input"
 fixture_git "$identity_src/v8" commit -qam 'V8 patch'
-fixture_git "$identity_src/v8" format-patch -1 --stdout > "$identity_browser/patches-android/v8/0001.patch"
-printf '0001.patch\n' > "$identity_browser/patches-android/v8/series"
+fixture_git "$identity_src/v8" format-patch -1 --stdout > "$identity_browser/patches-android/v8/0001-fixture.patch"
+printf '0001-fixture.patch\n' > "$identity_browser/patches-android/v8/series"
 fixture_git "$identity_src" init -q
 printf '/out/\n/buildtools/\n/third_party/\n' > "$identity_src/.gitignore"
 printf 'chromium base\n' > "$identity_src/input"
@@ -368,8 +368,8 @@ chromium_base="$(fixture_git "$identity_src" rev-parse HEAD)"
 printf 'chromium patched\n' > "$identity_src/input"
 fixture_git "$identity_src" add input
 fixture_git "$identity_src" commit -qm 'Android Chromium patch'
-fixture_git "$identity_src" format-patch -1 --stdout > "$identity_browser/patches-android/0001.patch"
-printf '0001.patch\n' > "$identity_browser/patches-android/series"
+fixture_git "$identity_src" format-patch -1 --stdout > "$identity_browser/patches-android/0001-fixture.patch"
+printf '0001-fixture.patch\n' > "$identity_browser/patches-android/series"
 printf '{"version":"158.0.0.92","commit":"%s","patchDirectory":"patches-android"}\n' "$chromium_base" \
   > "$identity_browser/ci-pins/android.json"
 printf '.chromium-root\n' > "$identity_product/.gitignore"
@@ -392,12 +392,39 @@ done
 mkdir -p "$identity_out/apks"
 cp "$identity_browser/args/aegis-android.gn" "$identity_out/args.gn"
 printf '# fixture graph\n' > "$identity_out/build.ninja"
-cp "$APK_SRC" "$identity_out/apks/ChromePublic.apk"
+python3 -ISB - "$TEST_ROOT" <<'PY'
+from pathlib import Path
+import sys
+from zipfile import ZipFile
+
+for name in ('historical', 'compiled', 'partial'):
+    with ZipFile(Path(sys.argv[1]) / f'{name}.apk', 'w') as archive:
+        archive.writestr('AndroidManifest.xml', f'<manifest package="fixture.{name}"/>')
+PY
+identity_apk="$identity_out/apks/ChromePublic.apk"
+identity_receipt="$identity_out/.aegis-apk-build.json"
+cp "$TEST_ROOT/historical.apk" "$identity_apk"
 identity_package() {
   local dist="$1"
   shift
   env -u CHROMIUM_SRC -u OUT_DIR CHROMIUM_ROOT="$identity_site" DIST_DIR="$dist" \
     bash "$identity_browser/scripts/package-android.sh" "$@"
+}
+identity_status() {
+  env -u CHROMIUM_SRC CHROMIUM_ROOT="${STATUS_SITE:-$identity_site}" \
+    OUT_DIR="${STATUS_OUT:-$identity_out}" bash "$identity_browser/scripts/status.sh" --android
+}
+expect_status_receipt_failure() {
+  local output expected
+  if output="$(identity_status 2>&1)"; then
+    fail "Android status accepted an invalid receipt: $1"
+  fi
+  for expected in '[OK]   Android 产物：' '[OK]   Android APK 新鲜度时间戳=' "$@"; do
+    if [[ "$output" != *"$expected"* ]]; then
+      printf 'FAIL: Android status did not report %s\n%s\n' "$expected" "$output" >&2
+      exit 1
+    fi
+  done
 }
 
 # The independent .chromium-root selects the site, even if the environment
@@ -418,6 +445,18 @@ rm "$identity_site/.aegis-android-site.json"
 env -u CHROMIUM_ROOT -u CHROMIUM_SRC -u OUT_DIR DIST_DIR="$TEST_ROOT/identity-dist" \
   bash "$identity_browser/scripts/package-android.sh" >/dev/null
 [[ -f "$identity_site/.aegis-cipd.lock" && ! -e "$identity_out/.aegis-apk-build.json" ]]
+identity_status > "$TEST_ROOT/historical-status.log"
+grep -F 'historical-unbound' "$TEST_ROOT/historical-status.log"
+[[ ! -e "$identity_receipt" ]]
+# The explicit diagnostic site can differ from the package anchor.
+diagnostic_site="$TEST_ROOT/diagnostic-site"
+mkdir "$diagnostic_site"
+cp -R "$identity_src" "$diagnostic_site/src"
+mv "$diagnostic_site/src/out/AegisAndroid" "$diagnostic_site/src/out/AegisAndroidLocal"
+touch "$diagnostic_site/.aegis-cipd.lock"
+STATUS_SITE="$diagnostic_site" STATUS_OUT="$diagnostic_site/src/out/AegisAndroidLocal" \
+  identity_status > "$TEST_ROOT/explicit-status.log"
+grep -F 'historical-unbound' "$TEST_ROOT/explicit-status.log"
 identity_package "$TEST_ROOT/legacy-flag-dist" --legacy-unbound-apk >/dev/null
 cmp "$TEST_ROOT/identity-dist/GCSA-aegis.apk" "$TEST_ROOT/legacy-flag-dist/GCSA-aegis.apk"
 touch "$test_wrong_site/.aegis-cipd.lock"
@@ -472,8 +511,8 @@ test "$3" = chrome_public_apk
 grep -qx '# rebuilt official graph' "$2/build.ninja"
 test ! -e "$2/apks/ChromePublic.apk"
 case "${FIXTURE_BUILD:-success}" in
-  success) printf 'compiled ordinary apk\n' > "$2/apks/ChromePublic.apk" ;;
-  fail) printf 'partial apk\n' > "$2/apks/ChromePublic.apk"; exit 23 ;;
+  success) cp "$FIXTURE_APK_DIR/compiled.apk" "$2/apks/ChromePublic.apk" ;;
+  fail) cp "$FIXTURE_APK_DIR/partial.apk" "$2/apks/ChromePublic.apk"; exit 23 ;;
 esac
 TOOL
 chmod +x "$build_bin/uname" "$build_bin/autoninja"
@@ -486,6 +525,7 @@ TOOL
 chmod 755 "$TEST_ROOT/caller-bin/autoninja"
 identity_build() {
   env -u OUT_DIR -u AEGIS_ANDROID_PRIVATE_JOB CHROMIUM_ROOT="$identity_site" \
+    FIXTURE_APK_DIR="$TEST_ROOT" \
     PATH="$TEST_ROOT/caller-bin:$build_bin:$PATH" DEPOT_TOOLS_DIR="$build_bin" AEGIS_ANDROID_MIN_FREE_GB=0 \
     bash "$identity_browser/scripts/build-android.sh"
 }
@@ -500,6 +540,9 @@ rm "$identity_site/.aegis-cipd.lock"
 identity_build > "$TEST_ROOT/build.log"
 identity_package "$TEST_ROOT/bound-dist" > "$TEST_ROOT/bound-package.log"
 grep -F 'Verified local APK build receipt SHA-256' "$TEST_ROOT/bound-package.log"
+identity_status > "$TEST_ROOT/bound-status.log"
+receipt_sha="$(awk '/Verified local APK build receipt SHA-256/ {print $NF}' "$TEST_ROOT/bound-package.log")"
+grep -F "Android APK build receipt SHA-256 $receipt_sha" "$TEST_ROOT/bound-status.log"
 cmp "$TEST_ROOT/bound-dist/GCSA-aegis.apk" "$identity_out/apks/ChromePublic.apk"
 python3 -ISB - "$identity_site" "$identity_out" <<'PY'
 from pathlib import Path
@@ -514,6 +557,9 @@ mv "$identity_browser/.chromium-root" "$TEST_ROOT/saved-marker"
 rm "$identity_site/.aegis-cipd.lock"
 AEGIS_CI_CONFIG="$TEST_ROOT/runner.json" identity_package "$TEST_ROOT/runner-dist" >/dev/null
 [[ -f "$identity_site/.aegis-cipd.lock" ]]
+env -u AEGIS_CI_CONFIG CHROMIUM_ROOT="$identity_site" OUT_DIR="$identity_out" \
+  bash "$identity_browser/scripts/status.sh" --android > "$TEST_ROOT/unconfigured-status.log"
+grep -F "Android APK build receipt SHA-256 $receipt_sha" "$TEST_ROOT/unconfigured-status.log"
 mv "$TEST_ROOT/saved-marker" "$identity_browser/.chromium-root"
 python3 -ISB - "$identity_site" "$identity_browser/scripts" "$build_bin" "$TEST_ROOT" <<'PY'
 import fcntl
@@ -532,6 +578,14 @@ with lock.open('rb') as lease:
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     subprocess.run(['bash', scripts / 'package-android.sh'], env=env, pass_fds=(fd,), check=True,
                    stdout=subprocess.DEVNULL)
+    status_env = dict(env, PATH=os.environ['PATH'])
+    blocked = subprocess.run(['bash', scripts / 'status.sh', '--android'],
+                             env={k: v for k, v in status_env.items() if not k.startswith('AEGIS_CHROMIUM_SITE_LOCK_')},
+                             capture_output=True, text=True)
+    assert blocked.returncode and 'site read lease unavailable' in blocked.stdout, blocked.stdout + blocked.stderr
+    status = subprocess.run(['bash', scripts / 'status.sh', '--android'], env=status_env, pass_fds=(fd,),
+                            capture_output=True, text=True)
+    assert status.returncode == 0 and 'Android APK build receipt SHA-256' in status.stdout, status.stdout + status.stderr
     with lock.open('rb') as independent:
         try:
             fcntl.flock(independent.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -548,27 +602,36 @@ PY
 expect_failure 'Build accepted the isolated candidate output' 'safe physical direct child' \
   env CHROMIUM_ROOT="$identity_site" OUT_DIR="$identity_src/out/AegisAndroidCandidate" \
     PATH="$build_bin:$PATH" bash "$identity_browser/scripts/build-android.sh"
-cp "$identity_out/apks/ChromePublic.apk" "$TEST_ROOT/bound.apk"
-printf 'wrong APK bytes\n' > "$identity_out/apks/ChromePublic.apk"
+cp "$TEST_ROOT/historical.apk" "$identity_apk"
 expect_failure 'Package accepted modified APK despite the build receipt' 'does not match the build receipt' \
   identity_package "$TEST_ROOT/tampered-dist" --legacy-unbound-apk
 [[ ! -e "$TEST_ROOT/tampered-dist" ]]
-cp "$TEST_ROOT/bound.apk" "$identity_out/apks/ChromePublic.apk"
+expect_status_receipt_failure 'does not match the build receipt'
+cp "$TEST_ROOT/compiled.apk" "$identity_apk"
 printf '# changed graph\n' >> "$identity_out/build.ninja"
 expect_failure 'Package accepted a changed build graph' 'does not match the build receipt' \
   identity_package "$TEST_ROOT/wrong-graph-dist"
 [[ ! -e "$TEST_ROOT/wrong-graph-dist" ]]
+expect_status_receipt_failure 'does not match the build receipt'
 printf '# rebuilt official graph\n' > "$identity_out/build.ninja"
+cp "$identity_out/args.gn" "$TEST_ROOT/bound-args.gn"
+printf '\n# changed args bytes with equivalent GN settings\n' >> "$identity_out/args.gn"
+expect_status_receipt_failure 'does not match the build receipt'
+cp "$TEST_ROOT/bound-args.gn" "$identity_out/args.gn"
 fixture_git "$identity_product" commit --allow-empty -qm 'Different product revision'
 expect_failure 'Package reused a receipt for another product commit' 'product, source or output changed' \
   identity_package "$TEST_ROOT/wrong-product-dist"
 [[ ! -e "$TEST_ROOT/wrong-product-dist" ]]
+expect_status_receipt_failure 'product, source or output changed'
 fixture_git "$identity_product" reset --quiet --soft HEAD^
-fixture_git "$identity_src" commit --allow-empty -qm 'Different verified Chromium head'
+source_head="$(fixture_git "$identity_src" rev-parse HEAD)"
+fixture_git "$identity_src" commit --amend --no-edit -q --date '2000-01-01T00:00:00Z'
+touch "$identity_apk"
 expect_failure 'Package reused a receipt for another verified source HEAD' 'product, source or output changed' \
   identity_package "$TEST_ROOT/wrong-source-dist"
 [[ ! -e "$TEST_ROOT/wrong-source-dist" ]]
-fixture_git "$identity_src" reset --quiet --soft HEAD^
+expect_status_receipt_failure 'product, source or output changed' 'checkout 等价重放的逐提交精确树/规范化 ID 匹配'
+fixture_git "$identity_src" reset --quiet --soft "$source_head"
 
 cp -R "$identity_out" "$identity_src/out/OtherOutput"
 expect_failure 'Package reused a receipt for another output' 'product, source or output changed' \
@@ -586,6 +649,7 @@ fi
 expect_failure 'Failed build output was treated as historical or bound' 'receipt is not built' \
   identity_package "$TEST_ROOT/failed-build-dist" --legacy-unbound-apk
 [[ ! -e "$TEST_ROOT/failed-build-dist" ]]
+expect_status_receipt_failure 'receipt is not built'
 expect_failure 'No-op Ninja claimed an old APK as freshly built' 'ChromePublic.apk' \
   env FIXTURE_BUILD=no-op CHROMIUM_ROOT="$identity_site" PATH="$build_bin:$PATH" \
     DEPOT_TOOLS_DIR="$build_bin" AEGIS_ANDROID_MIN_FREE_GB=0 bash "$identity_browser/scripts/build-android.sh"

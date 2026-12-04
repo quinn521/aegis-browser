@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Thread
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 import zipfile
@@ -364,6 +365,34 @@ def sealed_package(root):
 
 
 class PrivateSnapshotDelivery(unittest.TestCase):
+    def test_linux_filesystem_uuid_is_bound_to_the_mounted_block_device(self):
+        device = os.makedev(7, 31)
+        source = '/dev/loop31'
+        value = '136B336B-609E-4D83-8CC1-AD53D21F234F'
+        mount = {'maj:min': '7:31', 'source': source, 'uuid': value}
+        signer = delivery.signer_inputs
+
+        def findmnt(*rows):
+            return subprocess.CompletedProcess([], 0, json.dumps({'filesystems': list(rows)}))
+
+        with (mock.patch.object(Path, 'stat', autospec=True,
+                                return_value=SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=device)) as backing,
+              mock.patch.object(signer.subprocess, 'run', return_value=findmnt(mount)) as queried):
+            for path in (Path('/mnt/original/site'), Path('/mnt/bind alias/site')):
+                self.assertEqual(signer.linux_filesystem_uuid(path, device).hex, value.lower().replace('-', ''))
+                queried.assert_called_with(['/usr/bin/findmnt', '--kernel', '--list', '--json', '--nofsroot',
+                                            '--target', str(path), '--output', 'MAJ:MIN,SOURCE,UUID'],
+                                           check=True, capture_output=True, text=True, timeout=10, env={'LC_ALL': 'C'})
+                backing.assert_called_with(Path(source))
+            for rows in (({**mount, 'uuid': None},), ({**mount, 'maj:min': '7:32'},), (mount, mount)):
+                queried.return_value = findmnt(*rows)
+                with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, 'mounted block filesystem'):
+                    signer.linux_filesystem_uuid(path, device)
+            queried.return_value = findmnt(mount)
+            backing.return_value = SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=os.makedev(7, 32))
+            with self.assertRaisesRegex(ValueError, 'mounted block filesystem'):
+                signer.linux_filesystem_uuid(path, device)
+
     def prepare_apk_product(self, product, source, git_env):
         # Match package-android-guards_test.sh: replay both patch series from
         # independent Git repositories and bind the APK to a clean product tree.
@@ -452,17 +481,19 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                         'printf "source\n" >> "$TEST_EVENTS"; fi\n'
                         'exec "$TEST_PYTHON" -B "$@"'),
                     source / 'buildtools/linux64/gn': (
-                        'test "$1" = gen\n'
+                        '[[ "$#" == 3 && "$1" == gen && "$3" == --args=* ]]\n'
                         'printf "%s\n" "${3#--args=}" > "$2/args.gn"\n'
                         'printf "# fixture graph\n" > "$2/build.ninja"\n'
                         'printf "gn\n" >> "$TEST_EVENTS"'),
                     depot / 'autoninja': (
+                        '[[ "$#" == 3 && "$1" == -C ]]\n'
                         'grep -qx "# fixture graph" "$2/build.ninja"\n'
                         'printf "%s\n" "$3" >> "$TEST_EVENTS"\nmkdir -p "$2/apks"\n'
-                        'chmod 0755 "$2" "$2/apks"\n'
-                        'if [[ "$3" == chrome_public_apk ]]; then '
-                        'printf "apk fixture\n" > "$2/apks/ChromePublic.apk"; '
-                        'else cp "$TEST_BUNDLE" "$2/apks/ChromePublic.aab"; fi'),
+                        'case "$3" in\n'
+                        '  chrome_public_apk) printf "apk fixture\n" > "$2/apks/ChromePublic.apk" ;;\n'
+                        '  chrome_public_bundle) cp "$TEST_BUNDLE" "$2/apks/ChromePublic.aab" ;;\n'
+                        '  *) exit 2 ;;\n'
+                        'esac'),
                 }
                 for path, command in tools.items():
                     path.parent.mkdir(parents=True, exist_ok=True)
@@ -572,9 +603,13 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                     else:
                         proof = handoff['localBuild']
                         reservation = delivery.published_reservation(site, 41)
+                        checkout = {}
+                        for role, path in (('site', site), ('src', source), ('outputParent', out.parent)):
+                            with delivery.signer_inputs.open_directory(path) as fd:
+                                checkout[role] = {'filesystemUuid': delivery.signer_inputs.filesystem_uuid(path, fd),
+                                                  'inode': path.stat().st_ino}
                         self.assertEqual(proof, {'siteId': outputs['producer_site'], 'trees': tree,
-                                                 'siteIdentity': [[path.stat().st_dev, path.stat().st_ino]
-                                                                  for path in (site, source)],
+                                                 'siteIdentity': checkout,
                                                  'reservationNonce': reservation.name.rsplit('-', 1)[1],
                                                  'bundletoolSha256': archive.sha256(tool)})
                         self.check_single_account_package(root, site, out, package, handoff, reservation)
@@ -592,6 +627,7 @@ class PrivateSnapshotDelivery(unittest.TestCase):
         shutil.copytree(site, other)
         marker = site / ('.aegis-producer-site-' + proof['siteId'])
         original_source = site / 'src'
+        filesystem_uuid = delivery.signer_inputs.filesystem_uuid
 
         @contextmanager
         def replace_source():
@@ -616,6 +652,9 @@ class PrivateSnapshotDelivery(unittest.TestCase):
             shutil.copyfile(sealed_file, target)
 
         def reject_drift(consume):
+            with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_DELIVERY_SITE': ''}),
+                  self.assertRaisesRegex(ValueError, 'requires AEGIS_ANDROID_DELIVERY_SITE')):
+                consume()
             with (mock.patch.dict(os.environ, {'CHROMIUM_ROOT': str(other)}),
                   self.assertRaisesRegex(ValueError, 'differs from the configured site and active source')):
                 consume()
@@ -624,6 +663,19 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                 consume()
             with replace_source(), self.assertRaisesRegex(ValueError, 'differs from the original site and active source'):
                 consume()
+            for selected, error in ((site, 'differs from the original site and active source'),
+                                    (original_source, 'differs from the original site and active source'),
+                                    (out.parent, 'Use the registered producer output mount')):
+                def replaced_volume(path, fd):
+                    observed = filesystem_uuid(path, fd)
+                    if path == selected:
+                        return ('0' if observed[0] != '0' else '1') + observed[1:]
+                    return observed
+
+                with (self.subTest(other_volume=selected.name),
+                      mock.patch.object(delivery.signer_inputs, 'filesystem_uuid', side_effect=replaced_volume),
+                      self.assertRaisesRegex(ValueError, error)):
+                    consume()
             changed = marker.rename(marker.with_name('.aegis-producer-site-' + 'f' * 32))
             with (ExitStack() as restore,
                   self.assertRaisesRegex(ValueError, 'original Android producer site')):
@@ -665,6 +717,14 @@ class PrivateSnapshotDelivery(unittest.TestCase):
             old_proof = {key: value for key, value in proof.items() if key != 'siteIdentity'}
             with self.assertRaisesRegex(ValueError, 'Missing or invalid Android local compile handoff evidence'):
                 delivery.sign_and_seal(package, {**handoff, 'localBuild': old_proof})
+            incomplete = {**proof, 'siteIdentity': {**proof['siteIdentity'], 'src': {'inode': original_source.stat().st_ino}}}
+            with self.assertRaisesRegex(ValueError, 'Missing or invalid Android local compile handoff evidence'):
+                delivery.sign_and_seal(package, {**handoff, 'localBuild': incomplete})
+            legacy_identity = [[path.stat().st_dev, path.stat().st_ino] for path in (site, original_source)]
+            legacy = {**proof, 'siteIdentity': legacy_identity}
+            stale = {**legacy, 'siteIdentity': [[device + 1, inode] for device, inode in legacy_identity]}
+            with self.assertRaisesRegex(ValueError, 'Legacy Android compile handoff has no filesystem UUID proof'):
+                delivery.sign_and_seal(package, {**handoff, 'localBuild': stale})
             reject_drift(lambda: delivery.sign_and_seal(package, handoff))
             sign.assert_not_called()
             manifest.assert_not_called()
@@ -684,6 +744,19 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                     job['id'], historical_store, plan=package)
                 self.assertEqual(delivery.register_uploaded_package(package, historical_store), old_record)
             manifest.assert_not_called()
+
+            legacy_root = root / 'legacy'
+            legacy_store = DeliveryCommandMatrix()._store()
+            with (mock.patch.object(delivery, 'ROOT', legacy_root),
+                  mock.patch.object(delivery.release, '_store', return_value=legacy_store)):
+                legacy_pending = delivery.sign_and_seal(package, {**handoff, 'localBuild': legacy})
+            legacy_file = sealed_file = legacy_root / '.artifacts/android-delivery/package.zip'
+            legacy_digest = archive.sha256(legacy_file)
+            with mock.patch.dict(os.environ, {'AEGIS_ANDROID_PACKAGE_ARTIFACT_ID': '70',
+                                              'AEGIS_ANDROID_PACKAGE_ARTIFACT_DIGEST': legacy_digest}):
+                legacy_record = delivery.register_uploaded_package(package, legacy_store)
+                self.assertEqual(legacy_record['origin'], legacy_pending['origin'])
+            manifest.reset_mock()
 
             pending = delivery.sign_and_seal(package, handoff)
             sealed_file = root / '.artifacts/android-delivery/package.zip'
@@ -718,8 +791,11 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                 self.assertFalse(out.exists() or reservation.exists())
                 tool.unlink()
                 site.rename(root / 'offline-site')
-                with mock.patch.dict(os.environ, {'GITHUB_RUN_ATTEMPT': '2'}):
+                with mock.patch.dict(os.environ, {'GITHUB_RUN_ATTEMPT': '2', 'AEGIS_ANDROID_DELIVERY_SITE': ''}):
                     self.assertEqual(delivery.register_uploaded_package(package, store), record)
+                    sealed_file = legacy_file
+                    with mock.patch.dict(os.environ, {'AEGIS_ANDROID_PACKAGE_ARTIFACT_DIGEST': legacy_digest}):
+                        self.assertEqual(delivery.register_uploaded_package(package, legacy_store), legacy_record)
                 self.assertEqual(manifest.call_count, 4)
 
     def test_local_compile_rejects_bundletool_drift_before_publication(self):
@@ -740,7 +816,11 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                    'GITHUB_RUN_ID': '41', 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': SHA,
                    'RUNNER_NAME': 'fixture', 'AEGIS_ANDROID_RELEASE_RUNNER_NAME': 'fixture'}
 
-            def compile_fixture(*args, **kwargs):
+            run = delivery.subprocess.run
+
+            def compile_fixture(command, *args, **kwargs):
+                if command[0] != 'bash':
+                    return run(command, *args, **kwargs)
                 out.mkdir(mode=0o755)
                 (out / 'apks').mkdir(mode=0o755)
                 (out / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
@@ -932,7 +1012,6 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                 if path is not None:
                     env['AEGIS_ANDROID_PRIVATE_BUILD_ROOT'] = str(path)
                 with (self.subTest(path=path, reserve=reserve), mock.patch.dict(os.environ, env, clear=True),
-                      mock.patch.object(delivery.site_locks, 'android_build_uses_private_inputs', return_value=True),
                       mock.patch.object(delivery.build_snapshots, 'preflight_private_build'),
                       mock.patch.object(delivery.build_snapshots, 'admit_registered_sync'),
                       mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/']),
@@ -990,7 +1069,6 @@ class PrivateSnapshotDelivery(unittest.TestCase):
             with (mock.patch.dict(os.environ, {'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage),
                                               'AEGIS_ANDROID_MIN_FREE_GB': '1',
                                               'AEGIS_ANDROID_HANDOFF_ROOT': str(shared)}),
-                  mock.patch.object(delivery.site_locks, 'android_build_uses_private_inputs', return_value=True),
                   mock.patch.object(delivery.build_snapshots, 'preflight_private_build'),
                   mock.patch.object(delivery.build_snapshots, 'admit_registered_sync'),
                   mock.patch.object(delivery, 'require_private_build_storage', side_effect=split_account_storage),

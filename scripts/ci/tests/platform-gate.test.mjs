@@ -73,6 +73,7 @@ test('the observational check is separate from quality and always summarizes its
   }
   const android = workflow.jobs.android.steps.find(step => step.name === 'Run Android host, pin and release regressions');
   assert.match(android.run, /python3 -B scripts\/ci\/check-android-platform-inputs\.py/u);
+  assert.match(android.run, /^python3 -B apps\/browser\/scripts\/ci\/android_apk_test\.py$/mu);
   assert.match(android.run, /node apps\/browser\/scripts\/write-build-identity\.mjs --self-test/u);
   assert.match(android.run, /node --test scripts\/ci\/tests\/android-\*\.test\.mjs/u);
   assert.ok(workflow.jobs.android.steps.some(step => step.run === 'pnpm install --frozen-lockfile --ignore-scripts'));

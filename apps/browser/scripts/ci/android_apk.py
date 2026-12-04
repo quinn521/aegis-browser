@@ -29,13 +29,16 @@ def require_apk_output(source, output):
         raise ValueError(f'Reserved Android APK output: {output}')
 
 
-def verify_output_paths(source, output):
-    site = source.parent
-    require_legacy_android_output(site, source, output)
-    require_sync_solutions(site, [], files=[
+def verify_receipt_paths(source, output):
+    require_sync_solutions(source.parent, [], files=[
         (source.name, (output / name).relative_to(source).as_posix())
         for name in ('args.gn', 'build.ninja', APK, RECEIPT)
     ])
+
+
+def verify_output_paths(source, output):
+    require_legacy_android_output(source.parent, source, output)
+    verify_receipt_paths(source, output)
 
 
 def file_digest(path):
@@ -124,7 +127,7 @@ def bootstrap_lock(source, expected_identity, *, exclusive):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=('begin', 'seal', 'verify', 'site-identity', 'bootstrap-lock',
+    parser.add_argument('operation', choices=('begin', 'seal', 'verify', 'status', 'site-identity', 'bootstrap-lock',
                                               'verify-bootstrap', 'check-output'))
     parser.add_argument('source', type=Path)
     parser.add_argument('output', type=Path, nargs='?')
@@ -147,7 +150,8 @@ def main():
                                                      expected_identity=args.site_identity)):
             raise ValueError('Android checkout or lock changed while initializing its lock')
         return
-    require_apk_output(source, output)
+    if args.operation != 'status':
+        require_apk_output(source, output)
     if args.operation == 'check-output':
         return
 
@@ -166,6 +170,12 @@ def main():
         check_site_lock(source.parent, 8)
     if args.operation in ('begin', 'seal'):
         verify_output_paths(source, output)
+    elif args.operation == 'status':
+        if not os.path.lexists(path):
+            print('historical-unbound')
+            return
+        require_apk_output(source, output)
+        verify_receipt_paths(source, output)
     building = args.operation == 'begin'
     state = 'building' if args.operation == 'seal' else 'built'
     if building:
@@ -188,7 +198,8 @@ def main():
     if args.operation == 'seal':
         write_receipt(path, {**current, 'state': 'built', 'sha256': hashes})
     else:
-        if receipt.get('sha256') != hashes or file_digest(args.staged) != hashes[APK]:
+        if (receipt.get('sha256') != hashes
+                or (args.operation == 'verify' and file_digest(args.staged) != hashes[APK])):
             raise ValueError('Android APK or build graph does not match the build receipt')
         print(file_digest(path))
 
