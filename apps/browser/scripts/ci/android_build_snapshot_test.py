@@ -1978,7 +1978,7 @@ ensure_depot_tools_on_path() { :; }
         for tampering in (False, True):
             with self.subTest(tampering=tampering), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
-                fixture = self.private_fixture(root)
+                fixture = self.private_fixture(root, profile='internal')
                 evidence = root / 'evidence'
                 (evidence / 'upstream').mkdir(parents=True)
                 (evidence / 'upstream/latest.json').write_text('{}')
@@ -2036,7 +2036,7 @@ ensure_depot_tools_on_path() { :; }
                     with self.assertRaisesRegex((ValueError, RuntimeError), message):
                         ci.build('android', evidence)
                     self.assertEqual(copying.call_args.kwargs['descriptor'], lease.fileno())
-                    self.assertEqual(copying.call_args.kwargs['profile'], 'apk')
+                    self.assertEqual(copying.call_args.kwargs['profile'], 'internal')
                     self.assertEqual(len(contexts), 1)
                     if tampering:
                         compiling.assert_not_called()
