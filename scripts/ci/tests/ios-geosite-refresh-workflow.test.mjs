@@ -31,16 +31,17 @@ test('the fork weekly workflow is byte-identical to the pre-cutover workflow', (
   assert.equal(createHash('sha256').update(bytes).digest('hex'),
     'a8ef4e2786d80e3b55290decca160d4e4c578ddad7b246a37a2c309d583483f1');
   const legacy = parse(bytes.toString('utf8'));
+  assert.deepEqual(legacy.on.schedule, [{cron: '23 4 * * 1'}]);
   assert.notEqual(workflow.name, legacy.name);
   assert.notEqual(workflow.concurrency.group, legacy.concurrency.group);
   assert.equal(workflow.concurrency['cancel-in-progress'], false);
   assert.notEqual(workflowPath, legacyWorkflowPath);
 });
 
-test('upstream main refreshes by manual dispatch or every Monday UTC after cutover', t => {
+test('upstream main refreshes by manual dispatch or every Monday at 00:30 UTC after cutover', t => {
   const {cutover, refresh} = workflow.jobs;
   assert.equal(cutover.if, expression("github.repository == 'gcsagroup/aegis-browser' && github.ref == 'refs/heads/main'"));
-  assert.deepEqual(workflow.on, {schedule: [{cron: '23 4 * * 1'}], workflow_dispatch: null});
+  assert.deepEqual(workflow.on, {schedule: [{cron: '30 0 * * 1'}], workflow_dispatch: null});
   assert.deepEqual(workflow.permissions, {});
   assert.equal(cutover.permissions, undefined);
   assert.deepEqual(cutover.outputs, {ready: expression('steps.cutover.outputs.ready')});

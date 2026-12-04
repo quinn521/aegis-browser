@@ -18,13 +18,13 @@
 
 ## 内置快照自动刷新
 
-`gcsagroup/aegis-browser` 的默认分支 `main` 每周一 04:23 UTC（新加坡时间 12:23）唤醒 `iOS GeoSite Refresh Upstream`（`ios-geosite-refresh-upstream.yml`）。定时运行只在 fork 的旧周更工作流状态为 `disabled_manually` 时检查 XTLS，状态读取失败或工作流路径不符时停止。可在上游 `main` 手动运行同名工作流，直接检查 XTLS。GitHub 可能延迟或漏发定时事件，漏检可手动补跑。该周更只用于离线打包的 GeoSite 内置数据，App 仍按下文的客户端检查周期运行。相同内置版本校验通过后直接结束。有新版本时再检查差异格式、第三方声明，以及在 macOS 上用 Swift 对按 App 目录结构暂存的资源执行入包准入。实际 Xcode 归档仍由常规 PR 和发包门槛验证。
+`gcsagroup/aegis-browser` 的默认分支 `main` 每周一 00:30 UTC（新加坡时间 08:30）唤醒 `iOS GeoSite Refresh Upstream`（`ios-geosite-refresh-upstream.yml`）。定时运行只在 fork 的旧周更工作流状态为 `disabled_manually` 时检查 XTLS，状态读取失败或工作流路径不符时停止。可在上游 `main` 手动运行同名工作流，直接检查 XTLS。GitHub 可能延迟或漏发定时事件，漏检可手动补跑。该周更只用于离线打包的 GeoSite 内置数据，App 仍按下文的客户端检查周期运行。相同内置版本校验通过后直接结束。有新版本时再检查差异格式、第三方声明，以及在 macOS 上用 Swift 对按 App 目录结构暂存的资源执行入包准入。实际 Xcode 归档仍由常规 PR 和发包门槛验证。
 
 工作流验证 fork 的父仓库和源仓库身份，随后从上游 `main` 的已验证提交生成数据更新，只创建 `quinn521/aegis-browser:feat/upstream-geosite-refresh-<tag>` 分支。PR 开往 `gcsagroup/aegis-browser:main`，以 Ready 状态进入现有 PR CI 和评审。相同 tag 已合并或已有经核对的 open PR 时跳过。关闭未合并的 PR 需由维护者重开。若之前已推分支但开 PR 失败，重跑会验证分支提交的父提交属于上游 `main` 历史、合并树与刚验证的候选一致，然后复用分支。创建或复用 open PR 时还会核对 API 回传的 base SHA。若 `main` 已前进且 PR 已存在，工作流报告 PR 链接，请从上游 `main` 重新手动运行以验证新基线。
 
 ### 启用条件
 
-fork 原有的 `iOS GeoSite Refresh`（`ios-geosite-refresh.yml`）继续每周一 12:23（新加坡时间）从 `develop` 检查，并使用原有版本分支和凭据。按以下顺序切换：
+fork 原有的 `iOS GeoSite Refresh`（`ios-geosite-refresh.yml`）继续每周一 04:23 UTC（新加坡时间 12:23）从 `develop` 检查，并使用原有版本分支和凭据。按以下顺序切换：
 
 1. 先在 **上游仓库** 配置下表中的两个 Actions secrets，确认授权就绪，再把包含新工作流的 `develop` 晋升到上游 `main`。
 2. 保持 fork 周更启用，在上游 `main` 手动运行 `iOS GeoSite Refresh Upstream`。有可用的新版本时，确认工作流实际推送 fork 版本分支并创建发往上游 `main` 的 PR，再核对该 PR 的 head、base 和必需 CI。若本轮已是最新版本，保留 fork 周更，等下一次可用更新再手动验证。

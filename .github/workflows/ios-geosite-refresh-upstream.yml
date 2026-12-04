@@ -2,7 +2,7 @@ name: iOS GeoSite Refresh Upstream
 
 on:
   schedule:
-    - cron: '23 4 * * 1'
+    - cron: '30 0 * * 1'
   workflow_dispatch:
 
 permissions: {}
