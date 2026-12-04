@@ -26,16 +26,16 @@
 
 fork 原有的 `iOS GeoSite Refresh`（`ios-geosite-refresh.yml`）继续每周一 04:23 UTC（新加坡时间 12:23）从 `develop` 检查，并使用原有版本分支和凭据。按以下顺序切换：
 
-1. 先在 **上游仓库** 配置下表中的两个 Actions secrets，确认授权就绪，再把包含新工作流的 `develop` 晋升到上游 `main`。
-2. 保持 fork 周更启用，在上游 `main` 手动运行 `iOS GeoSite Refresh Upstream`。有可用的新版本时，确认工作流实际推送 fork 版本分支并创建发往上游 `main` 的 PR，再核对该 PR 的 head、base 和必需 CI。若本轮已是最新版本，保留 fork 周更，等下一次可用更新再手动验证。
+1. 先在 **上游仓库** 配置 fork 分支写入凭据。若组织允许专用自动开 PR 凭据，也可配置上游 PR 凭据。再把包含新工作流的 `develop` 晋升到上游 `main`。
+2. 保持 fork 周更启用，在上游 `main` 手动运行 `iOS GeoSite Refresh Upstream`。有新版本时，确认工作流实际推送 fork 版本分支。如果上游 PR 凭据未配置，由维护者按运行摘要的对比链接向上游 `main` 开 Ready PR，并核对摘要中的两个 SHA。确认实际 PR 的 head、base 和必需 CI。若本轮已是最新版本，保留 fork 周更，等下一次可用更新再验证。
 3. 真实 PR 的必需 CI 通过后，由维护者确认旧周更运行已结束，再手动停用 fork 的 `ios-geosite-refresh.yml`。上游工作流从读到 `disabled_manually` 的下一次周一定时运行开始接手。
 
 | Secret | 资源所有者和仓库 | 权限 |
 | --- | --- | --- |
 | `AEGIS_GEOSITE_FORK_TOKEN` | `quinn521` 的 `quinn521/aegis-browser` | Contents 读写 |
-| `AEGIS_GEOSITE_PR_TOKEN` | `gcsagroup` 的 `gcsagroup/aegis-browser` | Pull requests 读写 |
+| `AEGIS_GEOSITE_PR_TOKEN`（可选，用于自动开 PR） | `gcsagroup` 的 `gcsagroup/aegis-browser` | Pull requests 读写 |
 
-使用专用的细粒度 token，保留 GitHub 隐含的 Metadata 只读，按组织策略审批并轮换。fork token 的身份需能创建该 fork 的版本分支。上游 token 的身份需符合组织的细粒度 token 策略，并具备 GitHub 对跨仓库 PR 要求的源分支写权限，即使该 token 自身只授权上游 Pull requests。外部贡献者或首次贡献者仍受上游的 fork PR workflow 审批规则约束，若需要审批，由维护者在 PR 上完成。工作流的 `GITHUB_TOKEN` 只用于读取，专用 token 缺失或被拒绝时发布失败。无需开启全仓的“允许 GitHub Actions 创建和批准 PR”设置。详见 [GitHub 的 PR API](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)、[`GITHUB_TOKEN` 的触发规则](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs)和 [fork PR 的 Actions 审批规则](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#controlling-changes-from-forks-to-workflows-in-public-repositories)。
+使用专用的细粒度 token，保留 GitHub 隐含的 Metadata 只读，按组织策略审批并轮换。fork token 的身份需能创建该 fork 的版本分支。上游 token 的身份需符合组织的细粒度 token 策略，并具备跨仓库开 PR 所需的访问权限。工作流的 `GITHUB_TOKEN` 只用于读取。未配置上游 PR token 时，运行摘要提供人工开 PR 的链接，后续运行可复用经核对的分支。已配置的 token 被拒绝时，工作流报告失败。若上游要求审批 fork PR 的工作流，由维护者在 PR 上完成。详见 [GitHub 的 PR API](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)和 [fork PR 的 Actions 审批规则](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#controlling-changes-from-forks-to-workflows-in-public-repositories)。
 
 ## 客户端检查周期
 

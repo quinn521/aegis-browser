@@ -88,11 +88,10 @@ jobs:
         if: ${{ steps.publication.outputs.push == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.AEGIS_GEOSITE_FORK_TOKEN }}
-          PR_TOKEN_CONFIGURED: ${{ secrets.AEGIS_GEOSITE_PR_TOKEN != '' }}
           TAG: ${{ steps.refresh.outputs.tag }}
           CANDIDATE: ${{ steps.publication.outputs.head }}
         run: bash scripts/release/ios-geosite-publish.sh push
-      - name: Open the fork-to-upstream pull request
+      - name: Open the pull request or publish a maintainer handoff
         if: ${{ steps.publication.outputs.open == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.AEGIS_GEOSITE_PR_TOKEN }}

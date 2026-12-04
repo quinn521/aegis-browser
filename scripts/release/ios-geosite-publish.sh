@@ -117,7 +117,6 @@ case "${1:-}" in
   prepare) prepare ;;
   push)
     : "${GH_TOKEN:?Configure AEGIS_GEOSITE_FORK_TOKEN with fork Contents write access}"
-    [[ "$PR_TOKEN_CONFIGURED" == true ]] || fail 'Configure AEGIS_GEOSITE_PR_TOKEN before pushing a refresh branch.'
     [[ "$CANDIDATE" == "$(git rev-parse HEAD)" && "$(git show -s --format=%P HEAD)" == "$GITHUB_SHA" ]] ||
       fail 'The candidate is not the verified refresh commit.'
     check_base
@@ -127,10 +126,21 @@ case "${1:-}" in
       --recurse-submodules=no --force-with-lease="$ref:" "$fork_url" "$CANDIDATE:$ref"
     ;;
   open)
-    : "${GH_TOKEN:?Configure AEGIS_GEOSITE_PR_TOKEN with upstream Pull requests write access}"
     check_base
     [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ && "$(remote_head "$fork_url" "$ref")" == "$CANDIDATE" ]] ||
       fail 'The verified fork branch changed before PR creation.'
+    if [[ -z "${GH_TOKEN:-}" ]]; then
+      compare_url="https://github.com/$upstream/compare/$base...quinn521:$branch?expand=1"
+      {
+        printf '### GeoSite %s is ready for a maintainer to open a pull request\n\n' "$TAG"
+        printf 'Open a Ready PR against `%s:%s` from `%s:%s`.\n\n' "$upstream" "$base" "$fork" "$branch"
+        printf 'Verified upstream base: `%s`\n\nVerified fork head: `%s`\n\n' "$GITHUB_SHA" "$CANDIDATE"
+        printf '[Compare and open the PR](%s)\n\n' "$compare_url"
+        printf 'If either SHA has changed, rerun this workflow before opening the PR.\n'
+      } >> "${GITHUB_STEP_SUMMARY:?Missing GitHub Actions job summary path}"
+      printf '::notice::GeoSite %s branch verified. A maintainer can open the PR using the workflow summary.\n' "$TAG"
+      exit 0
+    fi
     body=$(printf 'Refresh the bundled DAT, checksum, provenance pins, and notices from [XTLS release %s](https://github.com/XTLS/Xray-rules-dat/releases/tag/%s).\n\n%s' \
       "$TAG" "$TAG" 'The DEBIAN, DOUBAN, and MEITUAN typed digests and Swift bundle admission passed verification.')
     created=$(github_api --method POST "repos/$upstream/pulls" -f "base=$base" -f "head=quinn521:$branch" \

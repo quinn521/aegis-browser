@@ -111,7 +111,7 @@ test('upstream main refreshes by manual dispatch or every Monday at 00:30 UTC af
   }
 });
 
-test('manual publication can push and open with the fork weekly active, and resume without duplicates', t => {
+test('publication can push with the fork weekly active and hand off or open a PR without duplicates', t => {
   const {steps} = workflow.jobs.refresh;
   assert.equal(steps.find(step => step.id === 'publication').env.GH_TOKEN, expression('github.token'));
   assert.equal(steps.find(step => step.run?.endsWith('.sh push')).env.GH_TOKEN, expression('secrets.AEGIS_GEOSITE_FORK_TOKEN'));
@@ -122,6 +122,7 @@ test('manual publication can push and open with the fork weekly active, and resu
   const upstreamGit = join(root, 'upstream');
   const forkGit = join(root, 'fork');
   const output = join(root, 'output');
+  const summary = join(root, 'summary');
   const response = join(root, 'prs.json');
   const created = join(root, 'created.json');
   const env = {GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
@@ -194,9 +195,11 @@ test('manual publication can push and open with the fork weekly active, and resu
 
   function run(cwd, operation, settings = {}) {
     writeFileSync(output, '');
+    writeFileSync(summary, '');
     return spawnSync('bash', [publisher, operation], {cwd, encoding: 'utf8', env: {...env,
       GITHUB_REPOSITORY: upstream, GITHUB_REPOSITORY_ID: '1', GITHUB_REF: 'refs/heads/main',
-      GITHUB_SHA: originalBase, TAG: tag, GITHUB_OUTPUT: output, PR_RESPONSE: response, CREATED: created,
+      GITHUB_SHA: originalBase, TAG: tag, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary,
+      PR_RESPONSE: response, CREATED: created,
       UPSTREAM: upstream, FORK: fork, BRANCH: branch,
       GITHUB_EVENT_NAME: 'workflow_dispatch', LEGACY_CALLS: legacyCalls, GH_TOKEN: 'read-fixture', ...settings}});
   }
@@ -211,9 +214,8 @@ test('manual publication can push and open with the fork weekly active, and resu
   assert.equal(prepared.status, 0, prepared.stderr);
   const head = git(first, 'rev-parse', 'HEAD');
   assert.equal(readFileSync(output, 'utf8'), 'push=true\nopen=true\nhead=' + head + '\nfork_id=2\n');
-  const pushEnv = {CANDIDATE: head, GH_TOKEN: 'fork-fixture', PR_TOKEN_CONFIGURED: 'true'};
+  const pushEnv = {CANDIDATE: head, GH_TOKEN: 'fork-fixture'};
   assert.match(run(first, 'push', {...pushEnv, GH_TOKEN: ''}).stderr, /AEGIS_GEOSITE_FORK_TOKEN/u);
-  assert.match(run(first, 'push', {...pushEnv, PR_TOKEN_CONFIGURED: 'false'}).stderr, /AEGIS_GEOSITE_PR_TOKEN/u);
   assert.equal(git(forkGit, 'for-each-ref', '--format=%(refname)').includes(ref), false);
   git(forkGit, 'update-ref', ref, originalBase);
   const raced = run(first, 'push', pushEnv);
@@ -247,10 +249,21 @@ test('manual publication can push and open with the fork weekly active, and resu
     base: {ref: 'main', sha: newBase, repo: {id: 1, full_name: upstream}}};
   writeFileSync(created, JSON.stringify(pr));
   const openEnv = {GITHUB_SHA: newBase, CANDIDATE: head, FORK_ID: '2', GH_TOKEN: 'pr-fixture'};
-  assert.match(run(retry, 'open', {...openEnv, GH_TOKEN: ''}).stderr, /AEGIS_GEOSITE_PR_TOKEN/u);
+  const manualEnv = {...openEnv, GH_TOKEN: ''};
+  const manual = run(retry, 'open', manualEnv);
+  assert.equal(manual.status, 0, manual.stderr);
+  const handoff = readFileSync(summary, 'utf8');
+  assert(handoff.includes(newBase));
+  assert(handoff.includes(head));
+  assert(handoff.includes('https://github.com/' + upstream + '/compare/main...quinn521:' + branch + '?expand=1'));
+  assert.match(run(retry, 'open', {...manualEnv, CANDIDATE: newBase}).stderr, /branch changed/u);
+  assert.equal(readFileSync(summary, 'utf8'), '');
+  assert.match(run(retry, 'open', {...manualEnv, GITHUB_SHA: originalBase}).stderr, /main advanced/u);
+  assert.equal(readFileSync(summary, 'utf8'), '');
   const opened = run(retry, 'open', openEnv);
   assert.equal(opened.status, 0, opened.stderr);
   assert.equal(opened.stdout.trim(), url);
+  assert.equal(readFileSync(summary, 'utf8'), '');
   assert.equal(readFileSync(legacyCalls, 'utf8'), '');
 
   // The upstream ref passed the preflight, then GitHub opened the PR against a newer base.
