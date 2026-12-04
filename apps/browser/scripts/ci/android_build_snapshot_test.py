@@ -14,7 +14,7 @@ import json
 import unittest
 import zipfile
 import time
-from unittest.mock import patch, Mock
+from unittest.mock import call, patch, Mock
 from types import SimpleNamespace
 import android_build_snapshot as snapshots
 
@@ -937,10 +937,28 @@ class SnapshotTests(unittest.TestCase):
                   patch('android_build_snapshot.snapshot_git', side_effect=product_tree_query),
                   patch('android_build_snapshot.check_site_lock'),
                   patch('android_build_snapshot.site_lock_mode', return_value='shared'),
-                  patch('android_build_snapshot.verify_snapshot_source', return_value=fixture.identities)):
+                  patch('android_build_snapshot.verify_snapshot_source', return_value=fixture.identities),
+                  patch('android_build_snapshot.payload_digest', wraps=payload_digest) as digest):
+                source = str(fixture.job / 'src')
+                output = str(fixture.job / 'src/out' / fixture.output.name)
+                self.assertEqual(snapshots.resolve_snapshot_paths(*arguments, 'paths'), f'{source}\n{output}')
+                digest.assert_not_called()
                 identity = snapshots.resolve_private_identity(*arguments)
-                self.assertEqual(identity['source'], str(fixture.job / 'src'))
-                self.assertEqual(identity['output'], str(fixture.job / 'src/out' / fixture.output.name))
+                self.assertEqual((identity['source'], identity['output']), (source, output))
+                expected_reads = [call(fixture.job, [destination]) for destination in fixture.gcs['payloads']]
+                expected_reads.append(call(fixture.job, fixture.required))
+                self.assertCountEqual(digest.call_args_list, expected_reads)
+
+                compiler = fixture.job / 'src/compiler-rust/binary'
+                original = compiler.read_bytes()
+                compiler.write_bytes(b'changed synthetic compiler')
+                digest.reset_mock()
+                self.assertEqual(snapshots.resolve_snapshot_paths(*arguments, 'paths'), f'{source}\n{output}')
+                digest.assert_not_called()
+                with self.assertRaisesRegex(ValueError, 'Private GCS payload differs'):
+                    snapshots.resolve_private_identity(*arguments)
+                compiler.write_bytes(original)
+
                 with self.assertRaisesRegex(ValueError, 'Private source was replaced'):
                     snapshots.check_snapshot_lease(fixture.job, fixture.job / 'src', 8)
                 fixture.dependency['privateSourceDevice'] = historical
@@ -950,6 +968,9 @@ class SnapshotTests(unittest.TestCase):
             self.simulate_compilation_device(fixture, historical, gcs_device=current)
             with self.assertRaisesRegex(ValueError, 'admitted privateSourceDevice'):
                 retained_snapshot(*arguments)
+            with (patch('android_build_snapshot.check_site_lock'),
+                  self.assertRaisesRegex(ValueError, 'admitted privateSourceDevice')):
+                snapshots.resolve_snapshot_paths(*arguments, 'paths')
 
     def test_retained_storage_rejects_wrong_marker_source_and_root_on_original_device(self):
         with tempfile.TemporaryDirectory() as directory, self.synthetic_protected_coordination():
@@ -1033,7 +1054,16 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(fixture.inputs['bundletoolSha256'], hashlib.sha256(BUNDLETOOL_BYTES).hexdigest())
             self.assertNotIn('bundletoolSha256', fixture.inputs['cipdReceipt'])
             self.simulate_compilation_device(fixture, fixture.inputs['privateSourceDevice'] + 1)
-            record = retained_snapshot(*arguments)
+            with patch('android_build_snapshot.payload_digest', wraps=payload_digest) as digest:
+                record = retained_snapshot(*arguments)
+            self.assertCountEqual(digest.call_args_list, [
+                call(fixture.job, [destination]) for destination in fixture.gcs['payloads']])
+            compiler = fixture.job / 'src/compiler-rust/binary'
+            original = compiler.read_bytes()
+            compiler.write_bytes(b'changed synthetic compiler')
+            with self.assertRaisesRegex(ValueError, 'Private GCS payload differs'):
+                retained_snapshot(*arguments)
+            compiler.write_bytes(original)
             jar = fixture.job / snapshots.BUNDLETOOL_JAR
             destination = root / 'bundletool.jar'
             self.assertEqual(snapshots.stage_retained_bundletool(record, str(destination)), destination)
@@ -1105,11 +1135,47 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(snapshots.resolve_snapshot_paths(*arguments, 'paths'),
                              '/private/build/src\n/private/build/src/out/APK')
             lease.assert_called_once_with(arguments[0], 8)
-            lookup.assert_called_once_with(*arguments)
+            lookup.assert_called_once_with(*arguments, verify_gcs_payloads=False)
             for field, character in (('job', '\n'), ('privateOutput', '\r')):
                 with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'CR or LF'):
                     lookup.return_value = {**record, field: record[field] + character}
                     snapshots.resolve_snapshot_paths(*arguments, 'paths')
+
+    def test_resolve_paths_rechecks_retained_publication_paths_storage_and_seal(self):
+        with (tempfile.TemporaryDirectory() as directory, self.synthetic_protected_coordination(),
+              patch('android_build_snapshot.check_site_lock')):
+            root = Path(directory).resolve()
+            fixture = self.publish_snapshot_fixture(root)
+            arguments = fixture.site, fixture.output, fixture.storage
+            registry = registry_path(*arguments)
+            publication = snapshots.private_provenance_path(*arguments[:2])
+            output = fixture.job / 'src/out' / fixture.output.name
+            marker = fixture.storage / snapshots.storage_marker(fixture.inputs['privateStorage'])
+            origin = fixture.job / 'origin.json'
+            for path, diagnostic in ((publication, 'live retained provenance'), (marker, 'storage binding')):
+                with self.subTest(path=path):
+                    saved = path.rename(path.with_suffix('.saved'))
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        snapshots.resolve_snapshot_paths(*arguments, 'paths')
+                    saved.rename(path)
+
+            alternate = output.rename(output.with_name('alternate-output'))
+            output.symlink_to(alternate)
+            with self.assertRaisesRegex(ValueError, 'invalid private output'):
+                snapshots.resolve_snapshot_paths(*arguments, 'paths')
+            output.unlink()
+            alternate.rename(output)
+
+            record = registry.read_bytes()
+            registry.write_text(json.dumps({**json.loads(record), 'jobName': 'android-build-other'}))
+            with self.assertRaisesRegex(ValueError, 'retained job provenance'):
+                snapshots.resolve_snapshot_paths(*arguments, 'paths')
+            registry.write_bytes(record)
+
+            context = snapshots.read_private_context(fixture.job)
+            origin.write_text(json.dumps({**context, 'buildInputsSha256': '0' * 64}))
+            with self.assertRaisesRegex(ValueError, 'seal is inconsistent'):
+                snapshots.resolve_snapshot_paths(*arguments, 'paths')
 
     def compiler_fixture(self, job, admission, destinations=None):
         objects = []
@@ -1424,6 +1490,11 @@ class SnapshotTests(unittest.TestCase):
     def test_gcs_receipt_requires_full_bindings_archive_set_manifest_and_digest(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = self.private_fixture(Path(directory).resolve())
+            with (patch('android_build_snapshot.payload_digest') as digest,
+                  self.assertRaisesRegex(ValueError, 'GCS receipt digest')):
+                validate_gcs_receipt({**fixture.gcs, 'verifiedGcsSha256': '0' * 64}, fixture.admission,
+                                     'apk', fixture.job, verified=fixture.identities, verify_payloads=False)
+            digest.assert_not_called()
             fields = (*snapshots.ADMISSION_BINDINGS, 'syncAdmissionSha256', 'schemaVersion', 'privateSourceDevice',
                       'privateSourceInode', 'sourceHead', 'chromiumTree', 'v8Tree',
                       'profile', 'objects', 'payloads', 'verifiedGcsSha256')

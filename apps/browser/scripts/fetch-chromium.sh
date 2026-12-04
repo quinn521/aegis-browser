@@ -245,28 +245,39 @@ update_src_to_pin() {
   local current
   current="$(git -C "$src_path" rev-parse --verify HEAD 2>/dev/null || true)"
   if [[ -n "$current" && "$current" != "$COMMIT" ]]; then
+    local readonly_git=(env GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= git -C "$src_path")
     local paths=(.)
     if [[ -n "$tool_arch" ]]; then paths+=(':(exclude)DEPS'); fi
-    if ! git -C "$src_path" diff --quiet --cached --ignore-submodules=none -- "${paths[@]}"; then
+    if ! "${readonly_git[@]}" diff --quiet --cached --ignore-submodules=none -- "${paths[@]}"; then
       echo "Refusing to switch Chromium revisions with local changes in src." >&2
       return 1
     fi
-    if ! git -C "$src_path" diff --quiet --ignore-submodules=none -- v8; then
+    if ! "${readonly_git[@]}" diff --quiet --ignore-submodules=none -- v8; then
       python3 -ISB - "$ROOT_DIR/scripts/ci/candidate.py" "$src_path" "$profile" "$COMMIT" <<'PYTHON' || return 1
 from pathlib import Path
 from runpy import run_path
 import sys
 checks = run_path(sys.argv[1])
 source = Path(sys.argv[2]).resolve(strict=True)
-patches = checks['BROWSER'] / ('patches-android' if sys.argv[3] == 'android' else 'patches')
-checks['verify_sync_v8'](source, patches, sys.argv[4])
+browser = checks['BROWSER']
+verify = checks['verify_sync_v8']
+profiles = ('patches-android', 'patches') if sys.argv[3] == 'android' else ('patches', 'patches-android')
+# The gclient profile orders the search. Both outgoing trees must match a
+# single committed profile before the incoming pin can change the checkout.
+try:
+    verify(source, browser / profiles[0], sys.argv[4])
+except ValueError as error:
+    if str(error) != 'Refusing to sync Chromium/V8 without an authenticated outgoing patch series':
+        raise
+    verify(source, browser / profiles[1], sys.argv[4])
 PYTHON
       paths+=(':(exclude)v8')
     fi
-    if ! git -C "$src_path" diff --quiet -- "${paths[@]}"; then
+    if ! "${readonly_git[@]}" diff --quiet -- "${paths[@]}"; then
       echo "Refusing to switch Chromium revisions with local changes in src." >&2
       return 1
     fi
+    require_current_site || return 1
     # Check against the old HEAD while local changes are still observable.
     # Restore only the known gperf substitution before switching revisions.
     if [[ -n "$tool_arch" ]]; then prepare_linux_deps x64; fi

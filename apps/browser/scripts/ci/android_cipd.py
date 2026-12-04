@@ -1,7 +1,7 @@
 """Verify installed Android host tools against the CIPD archives pinned for Chromium."""
 import argparse
 import ast
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import base64
 import errno
 import hashlib
@@ -762,7 +762,71 @@ def require_relocatable_git(directory, query, moving):
     return stores
 
 
+@contextmanager
+def committed_git_query(source_query, revision):
+    """Read the committed index and objects without the checkout's attributes or config."""
+    environment = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    environment.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM='1',
+                       GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='', GIT_TERMINAL_PROMPT='0')
+    with ExitStack() as stack:
+        command = None
+
+        def query(*arguments):
+            nonlocal command
+            if command is None:
+                objects = source_query('rev-parse', '--path-format=absolute', '--git-path', 'objects')
+                directory = stack.enter_context(tempfile.TemporaryDirectory(prefix='aegis-rotation-git-'))
+                command = ['git', '--no-replace-objects', '-c', f'core.attributesFile={os.devnull}',
+                           '-c', f'core.hooksPath={os.devnull}', '-c', 'core.fsmonitor=false',
+                           '-C', directory]
+                algorithm = 'sha1' if len(revision) == 40 else 'sha256'
+                run_tool([*command, 'init', '-q', '--template=', f'--object-format={algorithm}'], env=environment)
+                # Rebuild the index locally and read objects in place, preserving
+                # the source's relative object alternates.
+                environment['GIT_OBJECT_DIRECTORY'] = objects
+                run_tool([*command, 'read-tree', revision], env=environment)
+            return run_tool([*command, *arguments], env=environment, raw=True)
+
+        yield query
+
+
+def committed_crlf_bytes(query, path, blob):
+    """Return CRLF checkout bytes or None from a query isolated to committed attributes."""
+    attributes = query('check-attr', '--cached', '-z', 'eol', 'text', 'crlf', '--', str(path))
+    eol, text, legacy = attributes.split(b'\0')[2::3]
+    if eol != b'crlf':
+        return None
+    if text not in (b'set', b'unset', b'auto', b'input'):
+        text = legacy
+    if text == b'unset':
+        return None
+    if text == b'auto':
+        # Automatic conversion only expands LF-only text blobs.
+        info = query('--literal-pathspecs', 'ls-files', '--eol', '-z', '--', str(path))
+        if not info.startswith(b'i/lf '):
+            return None
+    committed = query('cat-file', 'blob', blob.decode('ascii'))
+    # Git leaves existing CRLF intact, including in older mixed-EOL blobs.
+    return re.sub(rb'(?<!\r)\n', b'\r\n', committed)
+
+
 def require_tracked_checkout(active, directory, query, revision, *, allow_new=False):
+    if query('diff-index', '--cached', '--name-only', '-z', '--no-ext-diff',
+             '--ignore-submodules=none', revision, '--', raw=True):
+        raise ValueError(f'Prepared Git index differs from the registered commit: {directory}')
+    # Match verify_repository_indexes(). Skip-worktree and assume-unchanged
+    # entries pass the byte check below but fail the next Android build.
+    for entry in query('-c', 'core.quotePath=true', 'ls-files', '-v').splitlines():
+        if not entry.startswith('H '):
+            raise ValueError(f'Prepared Git index hides tracked files: {directory}: {entry}')
+    entries = query('ls-tree', '-rz', '--full-tree', revision, raw=True)
+    with committed_git_query(query, revision) as committed_query:
+        require_tracked_files(active, directory, entries, committed_query, revision, allow_new=allow_new)
+    if query('ls-files', '--others', '--exclude-standard', '--directory', '--no-empty-directory', '-z', raw=True):
+        raise ValueError(f'Prepared Git checkout contains untracked files: {directory}')
+
+
+def require_tracked_files(active, directory, entries, committed_query, revision, *, allow_new):
     def check_access(path, entry):
         previous = active / path.relative_to(directory)
         if allow_new and not os.path.lexists(previous):
@@ -775,17 +839,8 @@ def require_tracked_checkout(active, directory, query, revision, *, allow_new=Fa
         else:
             require_matching_access(previous, path, previous.lstat(), entry)
 
-    if query('diff-index', '--cached', '--name-only', '-z', '--no-ext-diff',
-             '--ignore-submodules=none', revision, '--', raw=True):
-        raise ValueError(f'Prepared Git index differs from the registered commit: {directory}')
-    # Match verify_repository_indexes(). Skip-worktree and assume-unchanged
-    # entries pass the byte check below but fail the next Android build.
-    for entry in query('-c', 'core.quotePath=true', 'ls-files', '-v').splitlines():
-        if not entry.startswith('H '):
-            raise ValueError(f'Prepared Git index hides tracked files: {directory}: {entry}')
     # Read the committed tree and hash the actual bytes. Index stat caches,
     # clean filters and assume-unchanged flags cannot vouch for a build input.
-    entries = query('ls-tree', '-rz', '--full-tree', revision, raw=True)
     parents = {directory}
     require_matching_access(active, directory, active.lstat(), directory.lstat())
     algorithm = 'sha1' if len(revision) == 40 else 'sha256'
@@ -822,15 +877,12 @@ def require_tracked_checkout(active, directory, query, revision, *, allow_new=Fa
             raise ValueError(error)
         if digest.hexdigest().encode() != expected:
             if kind == b'blob' and stat.S_ISREG(metadata.st_mode):
-                attribute = query('check-attr', '--cached', '-z', 'eol', '--', os.fsdecode(name), raw=True)
-                if attribute.endswith(b'\0crlf\0'):
-                    blob = query('cat-file', 'blob', expected.decode(), raw=True)
+                expanded = committed_crlf_bytes(committed_query, os.fsdecode(name), expected)
+                if expanded is not None:
                     with installed_regular_file(path, metadata, error) as stream:
-                        if stream.read() == blob.replace(b'\n', b'\r\n'):
+                        if stream.read() == expanded:
                             continue
             raise ValueError(error)
-    if query('ls-files', '--others', '--exclude-standard', '--directory', '--no-empty-directory', '-z', raw=True):
-        raise ValueError(f'Prepared Git checkout contains untracked files: {directory}')
 
 
 def require_patch_v8(site, v8, *, mounts=None):

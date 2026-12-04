@@ -23,6 +23,7 @@ if __package__:
     from .android_cipd import private_member, site_coordination, site_coordination_id, staging_space
     from .android_cipd import require_registered_mount_view, require_sync_solutions
     from .android_cipd import BUNDLETOOLS, linux_mounts, scoped_git_trust, stream_digest
+    from .android_cipd import committed_crlf_bytes
 else:
     from android_cipd import private_job_directory, require_external_snapshot
     from android_cipd import check_site_lock, site_lock_mode, trusted_build_directory
@@ -30,6 +31,7 @@ else:
     from android_cipd import private_member, site_coordination, site_coordination_id, staging_space
     from android_cipd import require_registered_mount_view, require_sync_solutions
     from android_cipd import BUNDLETOOLS, linux_mounts, scoped_git_trust, stream_digest
+    from android_cipd import committed_crlf_bytes
 
 
 GCLIENT_ARGS = 'src/build/config/gclient_args.gni'
@@ -107,23 +109,9 @@ def git_blob_digest(blob, size):
 
 
 def matches_committed_crlf(repository, path, blob, copied_digest):
-    # The private index was rebuilt from HEAD, and its Git metadata has no donor attributes.
-    attributes = snapshot_git(repository, 'check-attr', '--cached', '-z', 'eol', 'text', 'crlf', '--', str(path))
-    eol, text, legacy = attributes.split(b'\0')[2::3]
-    if eol != b'crlf':
+    expanded = committed_crlf_bytes(partial(snapshot_git, repository), path, blob)
+    if expanded is None:
         return False
-    if text not in (b'set', b'unset', b'auto', b'input'):
-        text = legacy
-    if text == b'unset':
-        return False
-    if text == b'auto':
-        # Git's automatic checkout conversion only expands LF-only text blobs.
-        info = snapshot_git(repository, '--literal-pathspecs', 'ls-files', '--eol', '-z', '--', str(path))
-        if not info.startswith(b'i/lf '):
-            return False
-    committed = snapshot_git(repository, 'cat-file', 'blob', blob.decode('ascii'))
-    # Git expands bare LF and leaves CRLF already present in older blobs intact.
-    expanded = re.sub(rb'(?<!\r)\n', b'\r\n', committed)
     expected = git_blob_digest(blob, len(expanded))
     expected.update(expanded)
     return copied_digest.digest() == expected.digest()
@@ -708,7 +696,8 @@ def resolve_private_identity(site, output, parent, *, descriptor=8):
     # Identity callers must use the stable selector passed to the registry.
     output = private_output_selector(site, site / 'src', output)
     site_coordination(site, required=True, protected=True)
-    record = retained_snapshot(site, output, parent)
+    # Recompute authenticated payloads in revalidate_private_inputs under this lease.
+    record = retained_snapshot(site, output, parent, verify_gcs_payloads=False)
     job = Path(record['job'])
     origin = read_private_context(job)
     inputs = record['verified']
@@ -738,7 +727,7 @@ def validate_retained_seal(job, inputs, *, profile=None):
     return admission, source_tuple
 
 
-def retained_snapshot(site, output, parent, *, retiring_legacy=False):
+def retained_snapshot(site, output, parent, *, retiring_legacy=False, verify_gcs_payloads=True):
     """Resolve a build-owned record without trusting public sidecar files."""
     provenance = private_retirement_preflight(site, output, parent)
     if provenance is None and not retiring_legacy:
@@ -781,7 +770,8 @@ def retained_snapshot(site, output, parent, *, retiring_legacy=False):
         # The AAB handoff reads these receipts without re-admitting the live donor.
         admission, source_tuple = validate_retained_seal(job, inputs)
         if not retiring_legacy:
-            validate_sealed_gcs(job, inputs, admission, source_tuple=source_tuple)
+            validate_sealed_gcs(job, inputs, admission, source_tuple=source_tuple,
+                                verify_payloads=verify_gcs_payloads)
     return {**record, 'job': str(job), 'privateOutput': str(private_out)}
 
 
@@ -1282,7 +1272,8 @@ def selected_gcs_destinations(admission):
     return destinations
 
 
-def validate_gcs_receipt(receipt, admission, profile, job, *, verified=None, source_tuple=None):
+def validate_gcs_receipt(receipt, admission, profile, job, *, verified=None, source_tuple=None,
+                         verify_payloads=True):
     if verified is None:
         verified = source_identity(job)
     validate_receipt_binding(receipt, admission, verified, job, source_tuple=source_tuple)
@@ -1296,7 +1287,7 @@ def validate_gcs_receipt(receipt, admission, profile, job, *, verified=None, sou
     if not isinstance(payloads, dict) or set(payloads) != destinations:
         raise ValueError('GCS receipt lacks a complete private payload manifest')
     for destination, expected in payloads.items():
-        if not is_digest(expected) or payload_digest(job, [destination]) != expected:
+        if not is_digest(expected) or (verify_payloads and payload_digest(job, [destination]) != expected):
             raise ValueError(f'Private GCS payload differs from its authenticated archive: {destination}')
     content = {name: value for name, value in receipt.items() if name != 'verifiedGcsSha256'}
     digest = receipt_digest(content)
@@ -1304,9 +1295,10 @@ def validate_gcs_receipt(receipt, admission, profile, job, *, verified=None, sou
         raise ValueError('GCS receipt digest is incomplete or inconsistent')
 
 
-def validate_sealed_gcs(job, inputs, admission, *, source_tuple=None):
+def validate_sealed_gcs(job, inputs, admission, *, source_tuple=None, verify_payloads=True):
     receipt = inputs.get('gcsReceipt')
-    validate_gcs_receipt(receipt, admission, inputs['profile'], job, verified=inputs, source_tuple=source_tuple)
+    validate_gcs_receipt(receipt, admission, inputs['profile'], job, verified=inputs, source_tuple=source_tuple,
+                         verify_payloads=verify_payloads)
     if receipt['verifiedGcsSha256'] != inputs['verifiedGcsSha256']:
         raise ValueError('Private GCS receipt differs from the input seal')
 
@@ -1596,7 +1588,7 @@ def run_build(site, output, parent, command):
 
 def resolve_snapshot_paths(site, output, parent, selection):
     check_site_lock(site, 8)
-    record = retained_snapshot(site, output, parent)
+    record = retained_snapshot(site, output, parent, verify_gcs_payloads=selection != 'paths')
     source, private_output = str(Path(record['job']) / 'src'), record['privateOutput']
     if selection == 'paths':
         if any(character in path for path in (source, private_output) for character in '\r\n'):

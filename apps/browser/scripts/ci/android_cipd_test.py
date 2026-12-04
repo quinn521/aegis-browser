@@ -269,7 +269,7 @@ class DesktopEntryPointTests(unittest.TestCase):
         self.desktop = {'name': 'src', 'url': self.url}
         self.config.write_text(f'solutions = {[self.desktop]!r}\n')
         self.calls = root / 'calls'
-        self.scripts = root / 'browser/scripts'
+        self.scripts = root / 'apps/browser/scripts'
         (self.scripts / 'ci').mkdir(parents=True)
         scripts = Path(cipd.__file__).resolve().parents[1]
         for name in ('common.sh', 'fetch-chromium.sh', 'build.sh', 'build-release.sh', 'ci/android_cipd.py'):
@@ -349,7 +349,14 @@ elif name == 'vpython3':
         assert Path.cwd() == src.parent and args[-2:] == ['--revision', 'src@' + pin]
     else:
         sys.exit(f'Unexpected gclient operation: {operation}')
-elif name == 'git':
+elif name == 'git' or (name == 'fixture-tool' and 'TEST_REAL_GIT' in os.environ):
+    if real_git := os.environ.get('TEST_REAL_GIT'):
+        if 'fetch' in args:
+            record('fetch')
+            sys.exit('The fixture pins are already available locally')
+        if args[2:3] in (['checkout'], ['remote'], ['reset'], ['update-index']):
+            record(args[2])
+        os.execv(real_git, [real_git, *args])
     if args[-1] == 'safe.directory':
         sys.exit(1)
     if args[-1] == '--show-toplevel':
@@ -429,6 +436,112 @@ else:
         result = self.run_script('fetch-chromium.sh', '--sync-only', HOME=str(home), CHROMIUM_ROOT='')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.marker.read_text(), f'{self.site}\n')
+
+    def test_pin_switch_authenticates_the_outgoing_chromium_and_v8_profile(self):
+        native_git = shutil.which('git')
+        git_env = {**self.env, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}
+        v8 = self.source / 'v8'
+        v8.mkdir()
+        product = self.scripts.parent
+        for name in ('ci/candidate.py', 'release-contract.py'):
+            shutil.copyfile(Path(cipd.__file__).resolve().parents[1] / name, self.scripts / name)
+
+        def git(repo, *args):
+            return subprocess.check_output([native_git, '-C', str(repo), *args], env=git_env,
+                                           stderr=subprocess.PIPE)
+
+        def head(repo):
+            return git(repo, 'rev-parse', 'HEAD').strip().decode()
+
+        for repo in (product.parents[1], self.source, v8):
+            git(repo, 'init', '-q')
+            for key, value in (('user.name', 'Fixture'), ('user.email', 'test@example.invalid'),
+                               ('core.autocrlf', 'false'), ('commit.gpgsign', 'false')):
+                git(repo, 'config', key, value)
+        git(self.source, 'remote', 'add', 'origin', 'file:///fixture/previous-origin')
+        (v8 / 'input').write_bytes(b'base\n')
+        git(v8, 'add', 'input')
+        git(v8, 'commit', '-qm', 'V8 base')
+        v8_base = head(v8)
+        git(self.source, 'update-index', '--add', '--cacheinfo', f'160000,{v8_base},v8')
+        (self.source / 'input').write_bytes(b'base\n')
+        git(self.source, 'add', 'DEPS', 'input')
+        git(self.source, 'commit', '-qm', 'Chromium desktop base')
+        desktop_pin = head(self.source)
+        git(self.source, 'commit', '--allow-empty', '-qm', 'Chromium Android base')
+        android_pin = head(self.source)
+
+        pairs = {}
+        for name, base, directory in (('desktop', desktop_pin, 'patches'),
+                                      ('android', android_pin, 'patches-android')):
+            git(self.source, 'checkout', '-q', '--detach', base)
+            git(v8, 'checkout', '-q', '--detach', v8_base)
+            for repo, folder in ((self.source, product / directory), (v8, product / directory / 'v8')):
+                folder.mkdir(exist_ok=True)
+                (repo / 'input').write_bytes(f'{name}\n'.encode())
+                git(repo, 'commit', '-qm', f'{name} patch', '--', 'input')
+                (folder / 'fixture.patch').write_bytes(git(repo, 'format-patch', '-1', '--stdout'))
+                (folder / 'series').write_bytes(b'fixture.patch\n')
+            pairs[name] = (head(self.source), head(v8))
+        (product / 'CHROMIUM_COMMIT').write_text(desktop_pin + '\n')
+        pin = product / 'ci-pins/android.json'
+        pin.parent.mkdir()
+        pin.write_text(json.dumps({'version': '158.0.0.1', 'commit': android_pin,
+                                   'patchDirectory': 'patches-android'}))
+        git(product, 'add', 'CHROMIUM_COMMIT', 'ci-pins', 'patches', 'patches-android')
+        git(product, 'commit', '-qm', 'Commit both product profiles')
+
+        def select_pair(chromium, v8_head):
+            git(self.source, 'checkout', '-q', '--detach', chromium)
+            git(v8, 'checkout', '-q', '--detach', v8_head)
+
+        def state():
+            return (head(self.source), head(v8), git(self.source, 'remote', 'get-url', 'origin'),
+                    (self.source / '.git/index').read_bytes(), (v8 / '.git/index').read_bytes(),
+                    self.deps.read_bytes(), (self.source / 'input').read_bytes(),
+                    (v8 / 'input').read_bytes(), self.config.read_bytes())
+
+        def fetch(target):
+            return self.run_script('fetch-chromium.sh', '--sync-only', **{
+                **git_env, 'TEST_REAL_GIT': native_git, 'TEST_SPLIT_SITE': '0', 'TEST_PIN': target})
+
+        desktop_config = self.config.read_text()
+        android_config = desktop_config + "target_os = ['android']\n"
+        self.config.write_text(android_config)
+        desktop_chromium, desktop_v8 = pairs['desktop']
+        _, android_v8 = pairs['android']
+        (v8 / 'input').write_bytes(b'unrecognized\n')
+        git(v8, 'commit', '--amend', '-qm', 'Unrecognized V8 revision', '--', 'input')
+        unknown_v8 = head(v8)
+        for case, v8_head, message in (
+                ('mixed', android_v8, b'authenticated outgoing patch series'),
+                ('unknown', unknown_v8, b'authenticated outgoing patch series'),
+                ('uncommitted', desktop_v8, b'local V8 changes')):
+            with self.subTest(case=case):
+                select_pair(desktop_chromium, v8_head)
+                if case == 'uncommitted':
+                    (v8 / 'input').write_bytes(b'local edit\n')
+                before = state()
+                result = fetch(android_pin)
+                after = state()
+                if case == 'uncommitted':
+                    git(v8, 'restore', '--worktree', 'input')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(after, before)
+                self.assertEqual(self.calls.read_text().splitlines(), ['getdep', 'getconfig'])
+
+        for outgoing, target, config in (('desktop', android_pin, android_config),
+                                         ('android', desktop_pin, desktop_config)):
+            with self.subTest(outgoing=outgoing):
+                select_pair(*pairs[outgoing])
+                self.config.write_text(config)
+                result = fetch(target)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertEqual(head(self.source), target)
+                self.assertEqual(self.calls.read_text().splitlines(),
+                                 ['getdep', 'getconfig', 'update-index', 'update-index', 'remote',
+                                  'checkout', 'update-index', 'update-index', 'sync'])
 
     def test_split_owner_fetch_checks_registration_after_profile_selection(self):
         android_var = {'checkout_android': True}
@@ -1757,6 +1870,19 @@ class AndroidCipdTests(unittest.TestCase):
             (prepared / script.name).chmod(0o600)
             with self.assertRaisesRegex(ValueError, 'permissions differ'):
                 cipd.require_rotation_registrations(self.site)
+
+    def test_rotation_rejects_crlf_authorized_only_by_info_attributes(self):
+        (self.source / '.gitattributes').write_bytes(b'fixture.bat text eol=lf\n')
+        script = self.source / 'fixture.bat'
+        script.write_bytes(b'echo fixture\n')
+        self.git('add', '.gitattributes', script.name)
+        self.commit()
+        prepared = self.site / 'src.next'
+        subprocess.run(['git', 'clone', '-q', str(self.source), str(prepared)], check=True)
+        (prepared / '.git/info/attributes').write_bytes(b'fixture.bat text eol=crlf\n')
+        (prepared / script.name).write_bytes(b'echo fixture\r\n')
+        with self.assertRaisesRegex(ValueError, r'differs from the registered commit: .*fixture\.bat'):
+            cipd.require_rotation_registrations(self.site)
 
     def test_rotation_checks_independent_cipd_install_without_gclient_entries(self):
         next_src = self.site / 'src.next'
