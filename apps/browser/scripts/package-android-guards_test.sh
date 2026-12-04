@@ -436,11 +436,19 @@ expect_failure 'First package initialized a different same-account site' 'config
   env -u CHROMIUM_SRC -u OUT_DIR CHROMIUM_ROOT="$test_wrong_site" DIST_DIR="$TEST_ROOT/wrong-anchor-dist" \
   bash "$identity_browser/scripts/package-android.sh" --legacy-unbound-apk
 [[ ! -e "$test_wrong_site/.aegis-cipd.lock" && ! -e "$TEST_ROOT/wrong-anchor-dist" ]]
-printf '{}\n' > "$identity_site/.aegis-android-site.json"
-expect_failure 'First package initialized a site with protected registration evidence' 'Protected Android site' \
+registration="$identity_site/.aegis-android-site.json"
+printf '{}\n' > "$registration"
+# A same-UID fixture cannot represent a protected split-account site. Root
+# owns the site but also owns src, so it reaches the distinct-sync-UID check.
+registration_error='Protected Android site root requires trusted-administrator UID 0 ownership'
+if (( EUID == 0 )); then
+  registration_error='Android site root requires protected trusted-administrator ownership distinct from sync UID'
+fi
+expect_failure 'First package initialized a site with protected registration evidence' "$registration_error" \
   identity_package "$TEST_ROOT/registered-no-lock-dist" --legacy-unbound-apk
-[[ ! -e "$identity_site/.aegis-cipd.lock" && ! -e "$TEST_ROOT/registered-no-lock-dist" ]]
-rm "$identity_site/.aegis-android-site.json"
+[[ ! -e "$identity_site/.aegis-cipd.lock" && ! -e "$TEST_ROOT/registered-no-lock-dist" &&
+   "$(cat "$registration")" == '{}' ]] || fail 'Rejected first package changed the site or distribution'
+rm "$registration"
 
 env -u CHROMIUM_ROOT -u CHROMIUM_SRC -u OUT_DIR DIST_DIR="$TEST_ROOT/identity-dist" \
   bash "$identity_browser/scripts/package-android.sh" >/dev/null
@@ -695,7 +703,9 @@ if [[ "$(uname -s)" == Linux ]] && command -v unshare >/dev/null; then
   if ! "${namespace[@]}" true 2>/dev/null; then
     namespace=(unshare --user --map-root-user --mount --propagation private)
   fi
-  if "${namespace[@]}" true 2>/dev/null; then
+  # A mapped UID 0 still needs to see the trusted filesystem root as UID 0.
+  # An unmapped root owner cannot host the valid legacy packaging fixtures.
+  if "${namespace[@]}" bash -c '(( EUID != 0 )) || [[ -O / ]]' 2>/dev/null; then
     "${namespace[@]}" bash -s -- "$SCRIPT_DIR" "$TEST_ROOT" "$FAKE_BIN" <<'MOUNT_CASE'
 set -euo pipefail
 scripts=$1
@@ -744,7 +754,8 @@ fi
 grep -F 'mounted from outside its registered site' "$root/foreign-mount.log"
 [[ ! -e "$root/foreign-dist" ]]
 umount "$CHROMIUM_ROOT/src/out"
-mount -t tmpfs -o size=8m tmpfs "$CHROMIUM_ROOT/src/out"
+# This volume represents a protected producer output directory.
+mount -t tmpfs -o size=8m,mode=0755 tmpfs "$CHROMIUM_ROOT/src/out"
 cp -R "$root/live-out/AegisAndroid" "$CHROMIUM_ROOT/src/out/"
 mount --bind "$CHROMIUM_ROOT" "$root/site-view"
 mount --rbind "$CHROMIUM_ROOT" "$root/recursive-view"
@@ -801,7 +812,11 @@ except ValueError as error:
 assert not lock.exists()
 CANDIDATE_VIEW
 mkdir -p "$root/sync-tools"
-printf '#!/bin/sh\\ntouch "$SYNC_WORKER_CALLED"\\nexit 1\\n' > "$root/sync-tools/gclient"
+cat > "$root/sync-tools/gclient" <<'SYNC_WORKER'
+#!/bin/sh
+touch "$SYNC_WORKER_CALLED"
+exit 1
+SYNC_WORKER
 chmod +x "$root/sync-tools/gclient"
 if CHROMIUM_ROOT="$root/alias" DEPOT_TOOLS_DIR="$root/sync-tools" SYNC_WORKER_CALLED="$root/alias-worker" \
     PATH="$root/sync-tools:$PATH" bash "$scripts/fetch-chromium.sh" --sync-only > "$root/site-sync.log" 2>&1; then
@@ -813,7 +828,7 @@ grep -F 'registered site for a mounted Android source' "$root/site-sync.log"
 printf 'PASS: mounted APK identity, whole-site output views and patch-site selection\n'
 MOUNT_CASE
   else
-    echo 'SKIP: private mount namespace unavailable'
+    echo 'SKIP: private mount namespace with trusted root ownership unavailable'
   fi
 fi
 

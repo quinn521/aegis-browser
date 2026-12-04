@@ -368,7 +368,11 @@ check_android_output() {
   local apk_type receipt
 
   if [[ ! -d "$out_dir" || -L "$out_dir" || -L "$out_dir/apks" || ! -f "$apk" || -L "$apk" ]]; then
-    fail "Android artifact unavailable: $apk"
+    if [[ "$ANDROID_OUTPUT_KIND" == private ]]; then
+      fail "Android private artifact unavailable: $apk"
+    else
+      fail "Android artifact unavailable: $apk"
+    fi
     return
   fi
   if [[ ! -f "$args_file" || -L "$args_file" ]] || ! gn_args_match "$args_template" "$args_file"; then
