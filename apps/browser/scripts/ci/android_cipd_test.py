@@ -1360,13 +1360,14 @@ class AndroidCipdTests(unittest.TestCase):
         pins = json.loads(self.pins.read_text())
         record = self.site / 'resolved-versions.txt'
         versions = []
+        mode = 0o555 if os.name == 'posix' else 0o444
         for path in sorted(cipd.DAWN_GO_DIRECTORIES):
             arch = Path(path).name
             package = f'infra/3pp/tools/go/{arch}'
             executable = self.site / path / 'bin/go'
             executable.parent.mkdir(parents=True)
             executable.write_bytes(arch.encode())
-            pin = self.make_archive(package, executable, 0o555, member='bin/go')
+            pin = self.make_archive(package, executable, mode, member='bin/go')
             self.registrations[path] = [{'pin': pin}]
             inputs[path] = [package]
             pins['packages'][path] = [dict(pin, version='version:3@1.26.6')]
@@ -1376,7 +1377,7 @@ class AndroidCipdTests(unittest.TestCase):
                 f"{{'package': {package!r}, 'version': Var('go_version')}}]}}")
         entries = ',\n'.join(f'{key!r}: {value}' for key, value in declarations.items())
         deps.write_text(f"use_relative_paths = True\nvars = {{'go_version': 'version:3@1.26.6'}}\n"
-                        f'deps = {{\n{entries}\n}}\n')
+                        f'deps = {{\n{entries}\n}}\n', newline='\n')
 
         def git_dawn(*args):
             return cipd.run_tool(['git', '-C', str(dawn), *args]).strip()
@@ -1388,7 +1389,7 @@ class AndroidCipdTests(unittest.TestCase):
         revision = git_dawn('rev-parse', 'HEAD')
         top = ast.literal_eval(ast.parse(self.deps.read_bytes()).body[0].value)
         top[cipd.DAWN] = 'https://dawn.googlesource.com/dawn.git@' + revision
-        self.deps.write_text(f'deps = {top!r}\nrecursedeps = [{cipd.DAWN!r}]\n')
+        self.deps.write_text(f'deps = {top!r}\nrecursedeps = [{cipd.DAWN!r}]\n', newline='\n')
         self.git('add', 'DEPS')
         self.git('update-index', '--add', '--cacheinfo', f'160000,{revision},third_party/dawn')
         self.commit()
@@ -1412,7 +1413,8 @@ class AndroidCipdTests(unittest.TestCase):
             with self.subTest(directory=directory):
                 staged = Path(receipt['toolRoot']) / directory / 'bin/go'
                 self.assertEqual(staged.read_bytes(), Path(directory).name.encode())
-                self.assertTrue(os.access(staged, os.X_OK))
+                if os.name == 'posix':
+                    self.assertTrue(os.access(staged, os.X_OK))
                 self.assertEqual(rows[directory]['instance'], self.registrations[directory][0]['pin']['instance_id'])
                 registration = self.registrations.pop(directory)
                 try:
@@ -1437,7 +1439,7 @@ class AndroidCipdTests(unittest.TestCase):
                        '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', 'unadmitted Dawn'])
         with self.assertRaisesRegex(ValueError, 'Dawn HEAD differs'):
             self.verify()
-        cipd.run_tool([*git, 'checkout', '-q', '--detach', original_head])
+        cipd.run_tool([*git, 'reset', '--soft', original_head])
         wrong_selector = sorted(cipd.DAWN_GO_DIRECTORIES)[0]
         pins['packages'][wrong_selector][0]['version'] = 'version:3@1.26.5'
         self.pins.write_text(json.dumps(pins))
