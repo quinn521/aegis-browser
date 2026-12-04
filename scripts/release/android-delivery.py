@@ -824,6 +824,10 @@ def compile_locked_bundle(plan, producer, chromium, out, lock_fd, *, outputs=Non
     driver = build_snapshots.preflight_private_build()
     build_snapshots.admit_registered_sync(chromium, lock_fd, driver)
     require_private_build_storage(chromium)
+    registration = site_locks.site_registration(chromium)
+    if registration is not None:
+        require(os.geteuid() == registration['buildUid'],
+                'Android delivery requires the administrator-registered build UID')
     spool, spool_identity = producer_spool(producer['runId'])
     with ExitStack() as directories:
         out.parent.mkdir(exist_ok=True)

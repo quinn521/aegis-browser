@@ -363,6 +363,105 @@ def sealed_package(root):
 
 
 class PrivateSnapshotDelivery(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix' and os.geteuid() != 0, 'Private Android builds require an unprivileged POSIX owner')
+    def test_workflow_compile_requires_the_registered_builder_on_both_routes(self):
+        for route in ('actions', 'operator-vm'):
+            for registered_builder in (False, True):
+                with (self.subTest(route=route, registered_builder=registered_builder),
+                      tempfile.TemporaryDirectory() as directory):
+                    root = Path(directory).resolve()
+                    site, storage, share = root / 'site', root / 'private', root / 'share'
+                    source = site / 'src'
+                    source.mkdir(parents=True)
+                    storage.mkdir(mode=0o700)
+                    share.mkdir()
+                    out = source / 'out/AegisAndroidDelivery-41-1'
+                    registration = site / delivery.site_locks.SITE_REGISTRATION
+                    site_id = 'a' * 32
+                    coordination = site / (delivery.site_locks.COORDINATION_PREFIX + site_id)
+                    coordination.mkdir(mode=0o755)
+                    floor = coordination / 'android-build-counter.json'
+                    floor.write_text('{"number":1}')
+                    lock = site / '.aegis-cipd.lock'
+                    lock.touch()
+                    uid = os.geteuid()
+                    sync_uid, build_uid = uid + 1, uid if registered_builder else uid + 2
+                    registration.write_text(json.dumps({
+                        'schemaVersion': 1, 'siteId': site_id, 'syncUid': sync_uid, 'buildUid': build_uid,
+                        'coordinationInode': coordination.stat().st_ino, 'lockInode': lock.stat().st_ino,
+                    }))
+                    # Model a protected site using real entries and inodes without chown or root.
+                    owners = dict.fromkeys((site, *site.parents, registration, lock), 0)
+                    owners.update({source: sync_uid, coordination: build_uid, floor: build_uid})
+                    stat_path = os.stat
+
+                    def site_metadata(path, *args, **kwargs):
+                        entry = stat_path(path, *args, **kwargs)
+                        physical = Path(path) if isinstance(path, (str, Path)) else None
+                        if physical not in owners:
+                            return entry
+                        fields = list(entry)
+                        fields[0] &= ~0o022
+                        fields[4] = owners[physical]
+                        return os.stat_result(fields)
+
+                    identity = {'sha': SHA, 'tree': TREE, 'version': VERSION, 'build': BUILD}
+                    package = simple('Package', 'Alpha', expected_source_sha=SHA, signing_route=route)
+                    admission = {'source': {'sha': SHA, 'tree': TREE}, 'runId': 41, 'attempt': 1,
+                                 'profile': 'alpha', 'version': VERSION, 'build': BUILD}
+                    workflow_output = root / 'workflow-output'
+                    workflow_output.write_text('existing=value\n')
+                    protected_paths = (floor, workflow_output, source, coordination, share, storage)
+                    before = {path: stat_path(path) for path in protected_paths}
+                    env = {'CHROMIUM_ROOT': str(site), 'AEGIS_ANDROID_PRIVATE_BUILD_ROOT': str(storage),
+                           'AEGIS_ANDROID_MIN_FREE_GB': '0', 'AEGIS_ANDROID_HANDOFF_ROOT': str(share),
+                           'GITHUB_RUN_ID': '41', 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': SHA,
+                           'RUNNER_NAME': 'fixture', 'AEGIS_ANDROID_RELEASE_RUNNER_NAME': 'fixture',
+                           'ANDROID_DELIVERY_PLAN': json.dumps(package), 'GITHUB_OUTPUT': str(workflow_output),
+                           'AEGIS_ANDROID_PACKAGE_ADMISSION': json.dumps(admission)}
+                    pin = json.loads((delivery.ROOT / 'apps/browser/ci-pins/android.json').read_bytes())
+                    driver = {'git': mock.Mock(return_value=SHA),
+                              'admit_android_sync': mock.Mock(return_value={'chromiumBase': pin['commit']})}
+                    private_out = storage / 'fixture' / out.name
+
+                    def compile_fixture(*args, **kwargs):
+                        (private_out / 'apks').mkdir(parents=True)
+                        (private_out / '.aegis-build-owner').write_text(f'41\n{SHA}\n')
+                        with zipfile.ZipFile(private_out / 'apks/ChromePublic.aab', 'x') as bundle:
+                            bundle.writestr('BundleConfig.pb', b'fixture')
+
+                    with (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(os, 'stat', site_metadata),
+                          mock.patch.object(sys, 'argv', ['android-delivery.py', 'compile']),
+                          mock.patch.object(delivery, 'source_identity', return_value=identity),
+                          mock.patch.object(delivery.build_snapshots, 'preflight_private_build', return_value=driver),
+                          mock.patch.object(delivery.build_snapshots, 'validate_sync_admission'),
+                          mock.patch.object(delivery.build_snapshots, 'admitted_package_pins'),
+                          mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture', '/']),
+                          mock.patch.object(delivery.subprocess, 'run', side_effect=compile_fixture) as compiler,
+                          mock.patch.object(delivery, 'private_producer_output', return_value=(storage, private_out)),
+                          mock.patch.object(delivery, 'chromium_trees', return_value={'chromium': SHA, 'v8': TREE})):
+                        if registered_builder:
+                            delivery.main()
+                            compiler.assert_called_once()
+                            self.assertEqual((out / '.aegis-build-owner').read_text(), f'41\n{SHA}\n')
+                            self.assertTrue((share / '41-1/unsigned.aab').is_file())
+                            self.assertIn(f'producer_site={site_id}\n', workflow_output.read_text())
+                            self.assertEqual(delivery.published_reservation(site, 41) is not None, route == 'actions')
+                        else:
+                            with self.assertRaisesRegex(ValueError, 'administrator-registered build UID'):
+                                delivery.main()
+                            compiler.assert_not_called()
+                            self.assertFalse(out.parent.exists())
+                            self.assertEqual(list(share.iterdir()), [])
+                            self.assertEqual(list(storage.iterdir()), [])
+                            self.assertEqual(list(coordination.iterdir()), [floor])
+                            self.assertEqual(floor.read_text(), '{"number":1}')
+                            self.assertEqual(workflow_output.read_text(), 'existing=value\n')
+                            for path, previous in before.items():
+                                current = stat_path(path)
+                                self.assertTrue(os.path.samestat(previous, current), path)
+                                self.assertEqual(previous.st_mtime_ns, current.st_mtime_ns, path)
+
     def test_invalid_private_storage_leaves_no_delivery_output_or_signing_slot(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

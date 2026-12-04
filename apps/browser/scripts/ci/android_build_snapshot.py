@@ -41,6 +41,14 @@ NODE_GCS_DESTINATIONS = {
     'node-linux': 'src/third_party/node/linux',
     'node-modules': 'src/third_party/node/node_modules',
 }
+# Chromium 158.0.8127.92 DEPS selects this for checkout_linux and checkout_x64.
+LINUX_HOST_SYSROOT = {
+    'destination': 'src/build/linux/debian_bullseye_amd64-sysroot',
+    'bucket': 'chrome-linux-sysroot', 'role': 'host-sysroot',
+    'objectName': 'f851add76bdae472fb6c94b4f920bc4a132d85ac607951391297f636af7e934e',
+    'sha256': 'f851add76bdae472fb6c94b4f920bc4a132d85ac607951391297f636af7e934e',
+    'generation': 1792192152972543, 'size': 19314716,
+}
 
 
 def git_environment():
@@ -689,37 +697,40 @@ def resolve_private_identity(site, output, parent, *, descriptor=8):
     output = private_output_selector(site, site / 'src', output)
     site_coordination(site, required=True, protected=True)
     # Recompute authenticated payloads in revalidate_private_inputs under this lease.
-    record = retained_snapshot(site, output, parent, verify_gcs_payloads=False)
+    record = retained_snapshot(site, output, parent, descriptor=descriptor, verify_gcs_payloads=False)
     job = Path(record['job'])
     origin = read_private_context(job)
     inputs = record['verified']
     if inputs.get('profile') != 'apk':
         raise ValueError('Private input verification belongs to another profile')
-    if not site.samefile(origin['site']):
-        raise ValueError('Private identity belongs to another registered site')
-    revalidate_private_inputs(job, inputs, descriptor=descriptor, retained=True)
-    current = verify_snapshot_source(job, descriptor=descriptor, retained=True)
+    revalidate_private_inputs(job, inputs, descriptor=descriptor, retained_site=site,
+                              recorded_site=Path(record['site']))
+    current = verify_snapshot_source(job, descriptor=descriptor, retained_site=site)
     for field in ('platform', 'chromiumBase', 'patchDirectory', 'sourceHead', 'chromiumTree', 'v8Tree'):
         if current.get(field) != inputs.get(field):
             raise ValueError(f'Private identity differs from the sealed source: {field}')
+    driver = require_product_verifier()
+    commit = inputs['productCommit']
+    tree = product_git(driver, 'rev-parse', '--verify', f'{commit}^{{tree}}')
+    if not is_digest(tree, 40) or current_product_commit(driver) != commit:
+        raise ValueError('Private identity product commit changed or its tree is invalid')
     if site_lock_mode(site, descriptor) != held_mode:
         raise ValueError('Private identity lost its inherited site lease mode')
     return {'source': str(job / 'src'), 'output': record['privateOutput'],
-            'verified': current, 'productCommit': inputs['productCommit'],
-            'productTree': snapshot_git(Path(__file__).resolve().parents[2], 'rev-parse', 'HEAD^{tree}').decode().strip(),
+            'verified': current, 'productCommit': commit, 'productTree': tree,
             'profile': inputs['profile'], 'inputSealSha256': origin['buildInputsSha256']}
 
 
-def validate_retained_seal(job, inputs, *, profile=None):
+def validate_retained_seal(job, inputs, *, recorded_site, profile=None):
     origin = read_private_context(job)
     admission = origin['syncAdmission']
-    source_tuple = validate_snapshot_origin(job, Path(origin['site']), origin, admission,
+    source_tuple = validate_snapshot_origin(job, recorded_site, origin, admission,
                                             storage_binding=inputs.get('privateStorage'))
     validate_input_seal(job, origin, inputs, profile=profile, source_tuple=source_tuple)
     return admission, source_tuple
 
 
-def retained_snapshot(site, output, parent, *, retiring_legacy=False, verify_gcs_payloads=True):
+def retained_snapshot(site, output, parent, *, descriptor=None, retiring_legacy=False, verify_gcs_payloads=True):
     """Resolve a build-owned record without trusting public sidecar files."""
     provenance = private_retirement_preflight(site, output, parent)
     if provenance is None and not retiring_legacy:
@@ -759,8 +770,17 @@ def retained_snapshot(site, output, parent, *, retiring_legacy=False, verify_gcs
         if record['job'] != str(job) or record['privateOutput'] != str(private_out):
             raise ValueError('Private publication differs from the physical job or output path')
     if inputs.get('receiptKind') == 'build-inputs':
+        # The publication preserves the build namespace's selectors. The live
+        # coordination directory and lock come from the caller's mount view.
+        recorded_site = Path(record['site'])
+        if (not recorded_site.is_absolute() or record['output'] != str(recorded_site / 'src/out' / relative)
+                or record.get('siteId') != inputs.get('siteId')):
+            raise ValueError('Private publication differs from its original site or output')
+        if inputs.get('profile') == 'apk' and recorded_site != Path(site):
+            site_lock_mode(site, descriptor)
+            site_coordination(Path(site), required=True, protected=True)
         # The AAB handoff reads these receipts without re-admitting the live donor.
-        admission, source_tuple = validate_retained_seal(job, inputs)
+        admission, source_tuple = validate_retained_seal(job, inputs, recorded_site=recorded_site)
         if not retiring_legacy:
             validate_sealed_gcs(job, inputs, admission, source_tuple=source_tuple,
                                 verify_payloads=verify_gcs_payloads)
@@ -1017,12 +1037,19 @@ def preflight_private_build():
     return driver
 
 
+def product_git(driver, *arguments):
+    root = Path(__file__).resolve().parents[4]
+    operator_environment = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    trust = scoped_git_trust(root, 'git', operator_environment)
+    return driver['git'](root, '--no-replace-objects', *trust, *arguments, env=git_environment())
+
+
 def current_product_commit(driver):
-    browser = Path(__file__).resolve().parents[2]
-    commit = driver['git'](browser, 'rev-parse', 'HEAD')
+    root = Path(__file__).resolve().parents[4]
+    commit = product_git(driver, 'rev-parse', '--verify', 'HEAD^{commit}')
     if not is_digest(commit, 40):
         raise ValueError('Private Android build requires a complete product commit')
-    if callable(driver.get('product_status')) and driver['product_status'](browser.parents[1]):
+    if callable(driver.get('product_status')) and driver['product_status'](root):
         raise ValueError('Android product files changed during private compilation')
     return commit
 
@@ -1238,6 +1265,7 @@ def selected_gcs_destinations(admission):
     roles = set()
     identities = set()
     webui_objects = []
+    host_sysroots = []
     for item in selected:
         if (not isinstance(item, dict) or not isinstance(item.get('destination'), str)
                 or not is_digest(item.get('sha256'))
@@ -1259,6 +1287,8 @@ def selected_gcs_destinations(admission):
         roles.add(item['role'])
         if item['role'] in NODE_GCS_DESTINATIONS or item['destination'] in NODE_GCS_DESTINATIONS.values():
             webui_objects.append((item['role'], item['destination'], item['bucket']))
+        if item['destination'] == LINUX_HOST_SYSROOT['destination'] or item['role'] == LINUX_HOST_SYSROOT['role']:
+            host_sysroots.append({name: item[name] for name in LINUX_HOST_SYSROOT})
         identity = (item['bucket'], item['objectName'], item['generation'], item['destination'])
         if identity in identities:
             raise ValueError('Duplicate selected GCS object')
@@ -1269,6 +1299,8 @@ def selected_gcs_destinations(admission):
                             for role, destination in NODE_GCS_DESTINATIONS.items())
     if sorted(webui_objects) != expected_webui:
         raise ValueError('GCS receipt requires the pinned Linux WebUI Node and node_modules destinations')
+    if host_sysroots != [LINUX_HOST_SYSROOT]:
+        raise ValueError('GCS receipt requires the pinned Linux host sysroot')
     return destinations
 
 
@@ -1352,7 +1384,7 @@ def stage_retained_bundletool(record, destination):
         raise ValueError('Retained AAB requires its protected publication')
     if os.path.lexists(registry_path(site, output, job.parent).with_suffix('.retiring.json')):
         raise ValueError('Private Android output is being retired')
-    validate_retained_seal(job, inputs, profile='aab')
+    validate_retained_seal(job, inputs, recorded_site=site, profile='aab')
 
     destination = Path(destination)
     staging = private_job_directory(destination.parent)
@@ -1458,9 +1490,10 @@ def verify_private_inputs(job, site, verified, profile):
             'privateCipdPayloadSha256': payload_digest(job, required)}
 
 
-def revalidate_private_inputs(job, inputs, *, descriptor=8, retained=False):
+def revalidate_private_inputs(job, inputs, *, descriptor=8, retained_site=None, recorded_site=None):
     origin = read_private_context(job)
-    site = Path(origin['site'])
+    retained = retained_site is not None
+    site = retained_site if retained else Path(origin['site'])
     if retained:
         site_lock_mode(site, descriptor)
         site_coordination(site, required=True, protected=True)
@@ -1471,7 +1504,7 @@ def revalidate_private_inputs(job, inputs, *, descriptor=8, retained=False):
     product_commit = current_product_commit(driver)
     validate_sync_admission(site, admission, product_commit, retained=retained)
     # The retained caller resolved these inputs through protected provenance.
-    source_tuple = validate_snapshot_origin(job, site, origin, admission,
+    source_tuple = validate_snapshot_origin(job, recorded_site if retained else site, origin, admission,
                                             storage_binding=inputs.get('privateStorage') if retained else None)
     validate_input_seal(job, origin, inputs, source_tuple=source_tuple)
     if not retained and receipt_digest(admit_registered_sync(site, descriptor, driver)) != receipt_digest(admission):
@@ -1499,14 +1532,14 @@ def revalidate_private_inputs(job, inputs, *, descriptor=8, retained=False):
     check_site_lock(site, descriptor)
 
 
-def verify_snapshot_source(job, *, descriptor=8, retained=False):
+def verify_snapshot_source(job, *, descriptor=8, retained_site=None):
     """Supply a fresh context to #444, whose shell protocol holds its lease on 8."""
     browser = Path(__file__).resolve().parents[2]
-    context = read_private_context(job)
-    check_site_lock(Path(context['site']), descriptor)
+    context = read_private_context(job) if retained_site is None else None
+    check_site_lock(retained_site if retained_site is not None else Path(context['site']), descriptor)
     sys.path.insert(0, str(browser / 'scripts'))
     verifier = runpy.run_path(str(browser / 'scripts/verify-build-source.py'))
-    if retained:
+    if retained_site is not None:
         # The retained caller has verified the sealed context separately.
         # Passing it to the compilation verifier would re-admit the live donor.
         return verifier['verify_source'](job / 'src', browser=browser, platform='android')
@@ -1589,9 +1622,9 @@ def run_build(site, output, parent, command):
     return private_out
 
 
-def resolve_snapshot_paths(site, output, parent, selection):
-    check_site_lock(site, 8)
-    record = retained_snapshot(site, output, parent, verify_gcs_payloads=selection != 'paths')
+def resolve_snapshot_paths(site, output, parent, selection, *, descriptor=8):
+    check_site_lock(site, descriptor)
+    record = retained_snapshot(site, output, parent, descriptor=descriptor, verify_gcs_payloads=selection != 'paths')
     source, private_output = str(Path(record['job']) / 'src'), record['privateOutput']
     if selection == 'paths':
         if any(character in path for path in (source, private_output) for character in '\r\n'):

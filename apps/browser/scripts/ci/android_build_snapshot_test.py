@@ -28,6 +28,14 @@ GCLIENT_ARGS_BYTES = b'fixture_android_enabled = true\n'
 LASTCHANGE = 'src/build/util/LASTCHANGE'
 DAWN_VERSION = 'src/gpu/webgpu/DAWN_VERSION'
 BUNDLETOOL_BYTES = b'inert bundletool fixture'
+# Linux x64 archive from the Chromium 158 DEPS pin. The payload below is synthetic.
+HOST_SYSROOT = {
+    'destination': 'src/build/linux/debian_bullseye_amd64-sysroot',
+    'bucket': 'chrome-linux-sysroot', 'role': 'host-sysroot',
+    'objectName': 'f851add76bdae472fb6c94b4f920bc4a132d85ac607951391297f636af7e934e',
+    'sha256': 'f851add76bdae472fb6c94b4f920bc4a132d85ac607951391297f636af7e934e',
+    'generation': 1792192152972543, 'size': 19314716,
+}
 
 
 def write_generated_files(job):
@@ -185,7 +193,7 @@ class SnapshotTests(unittest.TestCase):
             (repository / 'BUILD.gn').write_text(version + '\n')
         v8_base = self.cli_commit(v8, 'base')
         snapshot_git(source, 'update-index', '--add', '--cacheinfo', f'160000,{v8_base},v8')
-        ignored = ('/out/', '/buildtools/', '/third_party/', *(
+        ignored = ('/out/', '/buildtools/', '/third_party/', HOST_SYSROOT['destination'][3:] + '/', *(
             '/' + name.removeprefix('src/') for name in sorted(snapshots.REQUIRED_GENERATED_FILES)))
         (source / '.gitignore').write_text('\n'.join(ignored) + '\n')
         base = self.cli_commit(source, 'base')
@@ -395,16 +403,14 @@ class SnapshotTests(unittest.TestCase):
             (donor / 'BUILD.gn').write_text('different live donor')
             file.write_text('different live gclient')
             sync_receipt.write_text('different live sync receipt')
-            alias = root / 'registered alias'
-            alias.symlink_to(site, target_is_directory=True)
             home = root / 'builder-home'
             home.mkdir()
+            config = home / '.gitconfig'
+            config.write_text(f'[safe]\n\tdirectory = {product}\n')
             distribution = root / 'distribution'
             distribution.mkdir()
             for path in (storage, *storage.rglob('*'), coordination, provenance, home, distribution, lease):
                 os.chown(path, 24002, 24003)
-            for path in (product, *product.rglob('*')):
-                os.chown(path, 24002, 24003, follow_symlinks=False)
             for checkout in (donor, previous):
                 for path in (checkout, *checkout.rglob('*')):
                     os.chown(path, 24001, 24003)
@@ -412,11 +418,20 @@ class SnapshotTests(unittest.TestCase):
                 'schemaVersion': 1, 'siteId': site_id, 'syncUid': 24001, 'buildUid': 24002,
                 'coordinationInode': coordination.stat().st_ino, 'lockInode': lease.stat().st_ino,
             }))
+            # Keep the registered site and lock inodes but hide the historical name.
+            historical = site
+            site = historical.rename(root / 'current registered view')
+            self.assertFalse(historical.exists())
+            alias = root / 'registered alias'
+            alias.symlink_to(site, target_is_directory=True)
+            donor, previous, public_apk, lease, provenance = (
+                site / path.relative_to(historical) for path in (donor, previous, public_apk, lease, provenance))
             future = time.time() + 86400
             os.utime(apk, (future, future))
 
             environment = dict(self.cli_environment(), HOME=str(home), CHROMIUM_ROOT=str(alias),
                                OUT_DIR=str(alias) + '/./src/out/' + output.name,
+                               GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_NOSYSTEM='1',
                                AEGIS_ANDROID_PRIVATE_BUILD_ROOT=str(storage), CUSTOM_CIPD_CLIENT='/bin/false')
 
             def builder():
@@ -465,6 +480,9 @@ class SnapshotTests(unittest.TestCase):
             self.assertIn(base, log)
             self.assertIn('Android APK', log)
             self.assertNotIn('overlay', log)
+            config.write_text('[safe]\n\tdirectory = *\n')
+            status('dubious ownership')
+            config.write_text(f'[safe]\n\tdirectory = {product}\n')
 
             for name, checkout in (('current', alias / 'src'), ('rotated', alias / 'src.next')):
                 dest = distribution / name
@@ -530,10 +548,10 @@ class SnapshotTests(unittest.TestCase):
             binary.write_bytes(b'tampered')
             status('Private GCS payload differs')
             binary.write_bytes(actual_clang)
-            product_git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-                        'commit', '--no-gpg-sign', '--allow-empty', '-qm', 'changed product')
+            snapshot_git(product, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                         'commit', '--no-gpg-sign', '--allow-empty', '-qm', 'changed product')
             status('sync admission differs from this product or site')
-            product_git('reset', '--hard', product_head)
+            snapshot_git(product, 'reset', '--hard', product_head)
             self.assertEqual(product_git('status', '--porcelain'), b'')
 
             args.write_text('target_os = "linux"\n')
@@ -758,12 +776,6 @@ class SnapshotTests(unittest.TestCase):
                     return coordination(site, required=options.get('required', False))
 
                 product_tree = 'b' * 40
-                product_repository = Path(snapshots.__file__).resolve().parents[2]
-
-                def product_tree_query(repository, *arguments, **options):
-                    if repository == product_repository and arguments == ('rev-parse', 'HEAD^{tree}'):
-                        return (product_tree + '\n').encode()
-                    return snapshot_git(repository, *arguments, **options)
 
                 with (patch('android_build_snapshot.site_lock_mode', return_value='shared') as lease,
                       patch('android_build_snapshot.site_coordination', side_effect=protected_coordination) as protected,
@@ -773,12 +785,13 @@ class SnapshotTests(unittest.TestCase):
                     donor.rename(fixture.site / 'src.next')
                     shutil.copytree(fixture.site / 'src.next', donor)
                     (fixture.site / '.aegis-android-sync-architecture').write_text('new sync receipt')
-                    with (patch('android_build_snapshot.snapshot_git', side_effect=product_tree_query),
+                    with (patch('android_build_snapshot.product_git', side_effect=lambda driver, *args:
+                                product_tree if args[-1].endswith('^{tree}') else driver['git']()),
                           patch('android_build_snapshot.admit_registered_sync') as admit):
                         identity = snapshots.resolve_private_identity(fixture.site, output, root)
                     admit.assert_not_called()
                     protected.assert_any_call(fixture.site, required=True, protected=True)
-                    source.assert_called_once_with(fixture.job, descriptor=8, retained=True)
+                    source.assert_called_once_with(fixture.job, descriptor=8, retained_site=fixture.site)
                     self.assertEqual(lease.call_count, 3)
                     with self.assertRaisesRegex(ValueError, 'Registered source was replaced'):
                         snapshots.check_snapshot_lease(fixture.job, fixture.job / 'src', 8)
@@ -875,10 +888,10 @@ class SnapshotTests(unittest.TestCase):
             retire_snapshot(site, output, storage, '41', 'a' * 40, None)
             self.assertEqual(list(storage.iterdir()), [])
 
-    def publish_snapshot_fixture(self, root, *, profile='apk', bound=True):
+    def publish_snapshot_fixture(self, root, *, profile='apk', bound=True, product_commit='c' * 40):
         storage = root / 'private'
         storage.mkdir(mode=0o700)
-        fixture = self.private_fixture(root, profile=profile, storage=storage)
+        fixture = self.private_fixture(root, profile=profile, storage=storage, product_commit=product_commit)
         fixture.storage = storage
         fixture.output = fixture.site / 'src/out/AegisAndroid'
         fixture.identities.update(platform='android', patchDirectory='patches-android')
@@ -927,15 +940,7 @@ class SnapshotTests(unittest.TestCase):
             registry_path(*arguments).unlink()
             self.assertEqual(retained_snapshot(*arguments)['verified'], fixture.inputs)
 
-            product_repository = Path(snapshots.__file__).resolve().parents[2]
-
-            def product_tree_query(repository, *arguments, **options):
-                if repository == product_repository and arguments == ('rev-parse', 'HEAD^{tree}'):
-                    return b'b' * 40 + b'\n'
-                return snapshot_git(repository, *arguments, **options)
-
             with (self.verification_environment(fixture),
-                  patch('android_build_snapshot.snapshot_git', side_effect=product_tree_query),
                   patch('android_build_snapshot.check_site_lock'),
                   patch('android_build_snapshot.site_lock_mode', return_value='shared'),
                   patch('android_build_snapshot.verify_snapshot_source', return_value=fixture.identities),
@@ -972,6 +977,112 @@ class SnapshotTests(unittest.TestCase):
             with (patch('android_build_snapshot.check_site_lock'),
                   self.assertRaisesRegex(ValueError, 'admitted privateSourceDevice')):
                 snapshots.resolve_snapshot_paths(*arguments, 'paths')
+
+    def test_retained_apk_uses_current_leased_site_when_historical_path_is_absent(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as directory, self.synthetic_protected_coordination():
+            root = Path(directory).resolve()
+            fixture = self.publish_snapshot_fixture(root)
+            context = (fixture.job / 'origin.json').read_bytes()
+            historical = fixture.site
+            site = historical.rename(root / 'current-view')
+            output = site / fixture.output.relative_to(historical)
+            verify = Mock(return_value=fixture.identities)
+
+            def inspect_lease(path, descriptor):
+                self.assertEqual(path, site)
+                snapshots.check_site_lock(path, descriptor)
+                if not held:
+                    raise ValueError('no verifiable flock')
+                return 'shared'
+
+            with (self.verification_environment(fixture), (site / '.aegis-cipd.lock').open('rb') as lease,
+                  patch('android_build_snapshot.site_lock_mode', side_effect=inspect_lease),
+                  patch('android_build_snapshot.runpy.run_path', return_value={'verify_source': verify})):
+                held = True
+                fcntl.flock(lease, fcntl.LOCK_SH)
+                args = site, output, fixture.storage
+                paths = snapshots.resolve_snapshot_paths(*args, 'paths', descriptor=lease.fileno())
+                identity = snapshots.resolve_private_identity(*args, descriptor=lease.fileno())
+                self.assertEqual(identity['source'], str(fixture.job / 'src'))
+                self.assertEqual(identity['output'], str(fixture.job / 'src/out' / output.name))
+                self.assertEqual(paths, '\n'.join((identity['source'], identity['output'])))
+                self.assertNotIn('private_context', verify.call_args.kwargs)
+                fixture.driver['admit_android_sync'].assert_not_called()
+                self.assertEqual(snapshots.read_private_record(registry_path(*args))['site'], str(historical))
+                self.assertEqual((fixture.job / 'origin.json').read_bytes(), context)
+                self.assertFalse(historical.exists())
+
+                other = root / 'other-site'
+                other_coordination = other / ('.aegis-producer-site-' + 'b' * 32)
+                other_coordination.mkdir(parents=True)
+                other_output = other / 'src/out' / output.name
+                proof = snapshots.read_private_record(snapshots.private_provenance_path(site, output))
+                snapshots.write_private_record(snapshots.private_provenance_path(other, other_output), proof)
+                with self.assertRaisesRegex(ValueError, 'another site'):
+                    retained_snapshot(other, other_output, fixture.storage, descriptor=lease.fileno())
+                with (other / 'other.lock').open('w+b') as wrong_lock:
+                    fcntl.flock(wrong_lock, fcntl.LOCK_SH)
+                    with self.assertRaisesRegex(ValueError, 'site lock changed'):
+                        snapshots.resolve_private_identity(*args, descriptor=wrong_lock.fileno())
+
+                marker = fixture.storage / snapshots.storage_marker(fixture.inputs['privateStorage'])
+                saved = marker.rename(fixture.storage / 'saved-marker')
+                with self.assertRaisesRegex(ValueError, 'storage binding'):
+                    snapshots.resolve_private_identity(*args, descriptor=lease.fileno())
+                saved.rename(marker)
+
+                fcntl.flock(lease, fcntl.LOCK_UN)
+                held = False
+                with self.assertRaisesRegex(ValueError, 'no verifiable flock'):
+                    snapshots.resolve_private_identity(*args, descriptor=lease.fileno())
+                with self.assertRaisesRegex(ValueError, 'no verifiable flock'):
+                    snapshots.resolve_snapshot_paths(*args, 'paths', descriptor=lease.fileno())
+
+    def test_retained_product_tree_uses_scoped_product_git_and_the_sealed_commit(self):
+        from candidate import git
+
+        with tempfile.TemporaryDirectory() as directory, self.synthetic_protected_coordination():
+            root = Path(directory).resolve()
+            product = root / 'product with spaces'
+            driver_path = product / 'apps/browser/scripts/ci/android_build_snapshot.py'
+            driver_path.parent.mkdir(parents=True)
+            driver_path.write_text('Synthetic product input\n')
+            snapshot_git(product, 'init', '-q')
+            commit = self.cli_commit(product, 'synthetic product identity')
+            tree = snapshot_git(product, 'rev-parse', f'{commit}^{{tree}}').decode().strip()
+            config = root / 'gitconfig'
+            config.write_text(f'[safe]\n\tdirectory = *\n\tdirectory = {product}\n')
+            fixture = self.publish_snapshot_fixture(root, product_commit=commit)
+            fixture.driver['git'] = Mock(wraps=git)
+            source = Mock(return_value=fixture.identities)
+            with (self.verification_environment(fixture),
+                  patch('android_build_snapshot.__file__', str(driver_path)),
+                  patch('android_build_snapshot.site_lock_mode', return_value='shared'),
+                  patch('android_build_snapshot.check_site_lock'),
+                  patch('android_build_snapshot.verify_snapshot_source', source),
+                  patch.dict(os.environ, {'GIT_CONFIG_GLOBAL': str(config), 'GIT_CONFIG_NOSYSTEM': '1'})):
+                args = fixture.site, fixture.output, fixture.storage
+                self.assertEqual(snapshots.resolve_private_identity(*args)['productTree'], tree)
+                queries = [call for call in fixture.driver['git'].call_args_list if call.args[-1].endswith('^{tree}')]
+                self.assertEqual(len(queries), 1)
+                query = queries[0]
+                self.assertEqual(query.args[0], product)
+                self.assertEqual(query.args[-1], f'{commit}^{{tree}}')
+                self.assertIn('safe.directory=', query.args)
+                self.assertIn(f'safe.directory={product}', query.args)
+                self.assertNotIn('safe.directory=*', query.args)
+                self.assertEqual(query.kwargs['env']['GIT_CONFIG_GLOBAL'], os.devnull)
+
+                def move_product_head(*args, **kwargs):
+                    (driver_path.parent / 'new-input').write_text('changed product\n')
+                    self.cli_commit(product, 'different product identity')
+                    return fixture.identities
+
+                source.side_effect = move_product_head
+                with self.assertRaisesRegex(ValueError, 'product commit changed'):
+                    snapshots.resolve_private_identity(*args)
 
     def test_retained_storage_rejects_wrong_marker_source_and_root_on_original_device(self):
         with tempfile.TemporaryDirectory() as directory, self.synthetic_protected_coordination():
@@ -1136,7 +1247,7 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(snapshots.resolve_snapshot_paths(*arguments, 'paths'),
                              '/private/build/src\n/private/build/src/out/APK')
             lease.assert_called_once_with(arguments[0], 8)
-            lookup.assert_called_once_with(*arguments, verify_gcs_payloads=False)
+            lookup.assert_called_once_with(*arguments, descriptor=8, verify_gcs_payloads=False)
             for field, character in (('job', '\n'), ('privateOutput', '\r')):
                 with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'CR or LF'):
                     lookup.return_value = {**record, field: record[field] + character}
@@ -1189,6 +1300,10 @@ class SnapshotTests(unittest.TestCase):
             bucket = 'chromium-nodejs' if role in snapshots.NODE_GCS_DESTINATIONS else 'fixture'
             objects.append({'destination': destination, 'bucket': bucket, 'objectName': role + '.tar',
                             'generation': 1, 'size': 1, 'sha256': 'a' * 64, 'role': role})
+        sysroot = job / HOST_SYSROOT['destination']
+        sysroot.mkdir(parents=True, exist_ok=True)
+        (sysroot / 'fixture-header.h').write_bytes(b'host sysroot fixture')
+        objects.append(dict(HOST_SYSROOT))
         admission['gcsObjects'] = objects
         private = (job / 'src').stat()
         defaults = {'productCommit': 'c' * 40, 'siteId': 'a' * 32, 'donorHead': 'e' * 40,
@@ -1207,7 +1322,7 @@ class SnapshotTests(unittest.TestCase):
             json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         return receipt
 
-    def registered_fixture(self, root):
+    def registered_fixture(self, root, *, product_commit='c' * 40):
         site = root / 'registered'
         (site / 'src/v8').mkdir(parents=True)
         (site / ('.aegis-producer-site-' + 'a' * 32)).mkdir()
@@ -1220,7 +1335,7 @@ class SnapshotTests(unittest.TestCase):
                          '-c', 'commit.gpgSign=false', 'commit', '-qm', 'fixture')
         v8_head = snapshot_git(site / 'src/v8', 'rev-parse', 'HEAD').decode().strip()
         snapshot_git(site / 'src', 'update-index', '--add', '--cacheinfo', f'160000,{v8_head},v8')
-        ignored = ('/out/', '/buildtools/', '/third_party/', '/compiler-*/', *(
+        ignored = ('/out/', '/buildtools/', '/third_party/', '/compiler-*/', HOST_SYSROOT['destination'][3:] + '/', *(
             '/' + name.removeprefix('src/') for name in sorted(snapshots.REQUIRED_GENERATED_FILES)))
         (site / 'src/.gitignore').write_text('\n'.join(ignored) + '\n')
         snapshot_git(site / 'src', 'add', '.gitignore')
@@ -1230,7 +1345,7 @@ class SnapshotTests(unittest.TestCase):
         (site / '.aegis-android-sync-architecture').write_text('{"fixture":true}\n')
         generated = write_generated_files(site)
         source = (site / 'src').stat()
-        admission = {'schemaVersion': 1, 'productCommit': 'c' * 40, 'siteId': 'a' * 32,
+        admission = {'schemaVersion': 1, 'productCommit': product_commit, 'siteId': 'a' * 32,
                      'chromiumBase': snapshot_git(site / 'src', 'rev-parse', 'HEAD').decode().strip(),
                      'donorHead': snapshot_git(site / 'src', 'rev-parse', 'HEAD').decode().strip(),
                      'donorV8Head': snapshot_git(site / 'src/v8', 'rev-parse', 'HEAD').decode().strip(),
@@ -1242,8 +1357,8 @@ class SnapshotTests(unittest.TestCase):
         self.compiler_fixture(site, admission)
         return site, admission
 
-    def private_fixture(self, root, *, profile='apk', storage=None):
-        site, admission = self.registered_fixture(root)
+    def private_fixture(self, root, *, profile='apk', storage=None, product_commit='c' * 40):
+        site, admission = self.registered_fixture(root, product_commit=product_commit)
         job = (storage or root) / 'android-build-fixture'
         job.mkdir(mode=0o700)
         copy_source(site / 'src', job / 'src', dependencies={Path('v8'): admission['donorV8Head']})
@@ -1536,6 +1651,28 @@ class SnapshotTests(unittest.TestCase):
                     changed = [{**item, key: replacement} if item['role'] == role else item for item in rows]
                     with self.subTest(role=role, field=key), self.assertRaisesRegex(ValueError, 'WebUI Node'):
                         snapshots.selected_gcs_destinations({**admission, 'gcsObjects': changed})
+
+    def test_linux_host_sysroot_is_required_even_when_provider_receipts_agree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = self.private_fixture(Path(directory).resolve())
+            other = [row for row in fixture.admission['gcsObjects'] if row != HOST_SYSROOT]
+            wrong_fields = {'role': 'cross-sysroot', 'bucket': 'other-bucket',
+                            'destination': HOST_SYSROOT['destination'].replace('amd64', 'arm64'),
+                            'objectName': 'other-archive', 'sha256': 'a' * 64, 'size': 1, 'generation': 1}
+            replacements = [[]] + [[{**HOST_SYSROOT, field: wrong}] for field, wrong in wrong_fields.items()]
+            for sysroot in replacements:
+                admission = {**fixture.admission, 'gcsObjects': other + sysroot}
+                receipt = {**fixture.gcs, **snapshots.receipt_admission_binding(admission),
+                           'objects': admission['gcsObjects'],
+                           'payloads': {row['destination']: 'a' * 64 for row in admission['gcsObjects']}}
+                receipt.pop('verifiedGcsSha256')
+                receipt['verifiedGcsSha256'] = snapshots.receipt_digest(receipt)
+                with self.subTest(sysroot=sysroot):
+                    with self.assertRaisesRegex(ValueError, 'Linux host sysroot'):
+                        snapshots.validate_sync_admission(fixture.site, admission, admission['productCommit'])
+                    with self.assertRaisesRegex(ValueError, 'Linux host sysroot'):
+                        validate_gcs_receipt(receipt, admission, 'apk', fixture.job,
+                                             verified=fixture.identities, verify_payloads=False)
 
     def test_patched_private_head_keeps_the_original_donor_for_tool_verification(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2054,7 +2191,8 @@ ensure_depot_tools_on_path() { :; }
                     snapshots.verify_snapshot_source(fixture.job, descriptor=lease.fileno())
                 retained_verify = Mock(return_value=fixture.identities)
                 with patch('android_build_snapshot.runpy.run_path', return_value={'verify_source': retained_verify}):
-                    snapshots.verify_snapshot_source(fixture.job, descriptor=lease.fileno(), retained=True)
+                    snapshots.verify_snapshot_source(fixture.job, descriptor=lease.fileno(),
+                                                     retained_site=fixture.site)
                 self.assertNotIn('private_context', retained_verify.call_args.kwargs)
                 self.assertNotIn('buildInputs', contexts[0])
                 self.assertEqual(contexts[1]['buildInputs'], inputs)
