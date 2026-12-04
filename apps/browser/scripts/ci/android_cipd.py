@@ -22,6 +22,16 @@ PINS = Path(__file__).resolve().parents[2] / 'ci-pins' / 'android-cipd-linux-amd
 BUILD_INPUTS = Path(__file__).resolve().parents[2] / 'config' / 'android-cipd-build-inputs.json'
 BUNDLETOOLS = 'src/third_party/android_build_tools/bundletool/cipd'
 INSTRUMENTATION_TOOLS = {'src/third_party/hamcrest/cipd', 'src/third_party/aosp_dalvik/cipd'}
+GCLIENT_ARGS = 'src/build/config/gclient_args.gni'
+REQUIRED_GENERATED_FILES = frozenset((
+    GCLIENT_ARGS,
+    'src/build/util/LASTCHANGE',
+    'src/build/util/LASTCHANGE.committime',
+    'src/build/util/MINIBRANCH',
+    'src/gpu/config/gpu_lists_version.h',
+    'src/skia/ext/skia_commit_hash.h',
+    'src/gpu/webgpu/dawn_commit_hash.h',
+))
 GIT_HOOK_NAMES = (
     'applypatch-msg', 'commit-msg', 'fsmonitor-watchman', 'p4-changelist', 'p4-post-changelist',
     'p4-pre-submit', 'p4-prepare-changelist', 'post-applypatch', 'post-checkout', 'post-commit',
@@ -515,11 +525,14 @@ def require_rotation_registrations(site):
             relative = relative_path(subdir)
             if relative.parts[0] in exchanged_names:
                 payloads.add(relative)
-    for name in exchanged_names:
-        generated = PurePosixPath(name, 'build/config/gclient_args.gni')
-        if os.path.lexists(site / generated):
-            require_sync_solutions(site, [], files=[('.', str(generated)), ('.', str(counterpart(generated)))])
-            require_matching_payload(site / generated, site / counterpart(generated), permissions=True)
+    # Unsynced and legacy sites may have no copy of some hook outputs.
+    # Preserve every output present under either checkout name.
+    for name in sorted(REQUIRED_GENERATED_FILES):
+        generated = PurePosixPath(name)
+        incoming = counterpart(generated)
+        if os.path.lexists(site / generated) or os.path.lexists(site / incoming):
+            require_sync_solutions(site, [], files=[('.', str(generated)), ('.', str(incoming))])
+            require_matching_payload(site / generated, site / incoming, permissions=True)
     paths = git_dirs | payloads
     require_sync_solutions(site, [str(path) for path in paths] +
                            [str(counterpart(path)) for path in paths])

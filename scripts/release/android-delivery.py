@@ -259,12 +259,20 @@ def release_reservation(reservation, output, spool, *, output_fd, handoff_fd=Non
         require(fd is not None and os.path.samestat(os.fstat(fd), marker.parent.lstat())
                 and stat.S_ISDIR(os.stat(marker.name, dir_fd=fd, follow_symlinks=False).st_mode),
                 'Use the registered producer output mount and signing handoff mount')
-    # All owned output has been retired, or a failed compile was proven to have
-    # no signer. Removing the reservation first leaves only empty binding markers
-    # if the process is interrupted. Remove those through the original volumes.
-    reservation.rmdir()
+    # A crash can restore an unsynced reservation unlink independently of the
+    # binding removals on other filesystems. Keep the proofs until the unlink
+    # is durable in the original coordination directory.
+    coordination = reservation.parent
+    with signer_inputs.open_directory(coordination) as coordination_fd:
+        require(os.path.samestat(os.fstat(coordination_fd), coordination.lstat()),
+                'Use the registered site coordination mount')
+        os.rmdir(reservation.name, dir_fd=coordination_fd)
+        os.fsync(coordination_fd)
+        require(os.path.samestat(os.fstat(coordination_fd), coordination.lstat()),
+                'Use the registered site coordination mount')
     for marker, fd in bindings:
         os.rmdir(marker.name, dir_fd=fd)
+        os.fsync(fd)
 
 
 def require_removable_reservation(reservation):

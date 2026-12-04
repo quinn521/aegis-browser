@@ -17,6 +17,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 import zipfile
 
+import android_build_snapshot as snapshots
 import android_cipd as cipd
 
 
@@ -1852,6 +1853,83 @@ class AndroidCipdTests(unittest.TestCase):
             generated.parent.mkdir(parents=True)
             generated.write_text('checkout_android = ' + str(directory == self.source).lower())
         with self.assertRaisesRegex(ValueError, 'dependency file differs'):
+            cipd.require_rotation_registrations(self.site)
+
+    def prepare_generated_rotation(self, names):
+        ignored = []
+        for name in sorted(names):
+            relative = name.removeprefix('src/')
+            generated = self.source / relative
+            generated.parent.mkdir(parents=True, exist_ok=True)
+            generated.write_bytes(b'fixture generated input\n')
+            ignored.append('/' + relative)
+        with (self.source / '.git/info/exclude').open('a', encoding='ascii') as exclude:
+            exclude.write('\n'.join(ignored) + '\n')
+        prepared = self.site / 'src.next'
+        shutil.copytree(self.source, prepared)
+        return prepared
+
+    def test_rotation_requires_all_materialized_generated_files(self):
+        prepared = self.prepare_generated_rotation(snapshots.REQUIRED_GENERATED_FILES)
+        (self.site / '.gclient_entries').write_text("entries = {'src':'fixture'}")
+        for name in sorted(snapshots.REQUIRED_GENERATED_FILES):
+            incoming = prepared / name.removeprefix('src/')
+            original = incoming.read_bytes()
+            with self.subTest(name=name, change='omitted'):
+                incoming.unlink()
+                try:
+                    with self.assertRaises(FileNotFoundError) as error:
+                        cipd.require_rotation_registrations(self.site)
+                    self.assertEqual(Path(error.exception.filename), incoming)
+                finally:
+                    incoming.write_bytes(original)
+            with self.subTest(name=name, change='bytes'):
+                incoming.write_bytes(original.upper())
+                try:
+                    with self.assertRaisesRegex(ValueError, 'dependency file differs'):
+                        cipd.require_rotation_registrations(self.site)
+                finally:
+                    incoming.write_bytes(original)
+        cipd.require_rotation_registrations(self.site)
+
+    def test_rotation_accepts_legacy_generated_file_subset(self):
+        name = snapshots.GCLIENT_ARGS
+        prepared = self.prepare_generated_rotation([name])
+        cipd.require_rotation_registrations(self.site)
+        (self.site / name).unlink()
+        incoming = prepared / name.removeprefix('src/')
+        with self.assertRaises(FileNotFoundError) as error:
+            cipd.require_rotation_registrations(self.site)
+        self.assertEqual(Path(error.exception.filename), self.site / name)
+        incoming.unlink()
+        cipd.require_rotation_registrations(self.site)
+
+    def test_rotation_rejects_shared_generated_file_on_either_side(self):
+        name = 'src/build/util/LASTCHANGE'
+        prepared = self.prepare_generated_rotation([name])
+        shared = self.site / 'shared-generated'
+        for target in (self.site / name, prepared / name.removeprefix('src/')):
+            with self.subTest(target=target):
+                os.link(target, shared)
+                try:
+                    with self.assertRaisesRegex(ValueError, 'unshared gclient output'):
+                        cipd.require_rotation_registrations(self.site)
+                finally:
+                    shared.unlink()
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX symlinks and file permissions')
+    def test_rotation_checks_generated_file_containment_and_permissions(self):
+        name = 'src/build/util/LASTCHANGE'
+        prepared = self.prepare_generated_rotation([name])
+        incoming = prepared / name.removeprefix('src/')
+        (self.site / name).chmod(0o644)
+        incoming.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, 'permissions differ'):
+            cipd.require_rotation_registrations(self.site)
+        incoming.chmod(0o644)
+        redirected = incoming.parent.rename(self.site / 'redirected-generated')
+        incoming.parent.symlink_to(redirected, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'physical directory'):
             cipd.require_rotation_registrations(self.site)
 
     def test_rotation_accepts_committed_crlf_and_checks_tracked_access(self):

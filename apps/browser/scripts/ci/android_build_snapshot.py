@@ -22,7 +22,8 @@ if __package__:
     from .android_cipd import read_package_pins, require_free_space, required_packages, verify_installation
     from .android_cipd import private_member, site_coordination, site_coordination_id, staging_space
     from .android_cipd import require_registered_mount_view, require_sync_solutions
-    from .android_cipd import BUNDLETOOLS, linux_mounts, scoped_git_trust, stream_digest
+    from .android_cipd import BUNDLETOOLS, GCLIENT_ARGS, REQUIRED_GENERATED_FILES
+    from .android_cipd import linux_mounts, scoped_git_trust, stream_digest
     from .android_cipd import committed_crlf_bytes
 else:
     from android_cipd import private_job_directory, require_external_snapshot
@@ -30,21 +31,12 @@ else:
     from android_cipd import read_package_pins, require_free_space, required_packages, verify_installation
     from android_cipd import private_member, site_coordination, site_coordination_id, staging_space
     from android_cipd import require_registered_mount_view, require_sync_solutions
-    from android_cipd import BUNDLETOOLS, linux_mounts, scoped_git_trust, stream_digest
+    from android_cipd import BUNDLETOOLS, GCLIENT_ARGS, REQUIRED_GENERATED_FILES
+    from android_cipd import linux_mounts, scoped_git_trust, stream_digest
     from android_cipd import committed_crlf_bytes
 
 
-GCLIENT_ARGS = 'src/build/config/gclient_args.gni'
 BUNDLETOOL_JAR = Path(BUNDLETOOLS) / 'bundletool.jar'
-REQUIRED_GENERATED_FILES = frozenset((
-    GCLIENT_ARGS,
-    'src/build/util/LASTCHANGE',
-    'src/build/util/LASTCHANGE.committime',
-    'src/build/util/MINIBRANCH',
-    'src/gpu/config/gpu_lists_version.h',
-    'src/skia/ext/skia_commit_hash.h',
-    'src/gpu/webgpu/dawn_commit_hash.h',
-))
 NODE_GCS_DESTINATIONS = {
     'node-linux': 'src/third_party/node/linux',
     'node-modules': 'src/third_party/node/node_modules',

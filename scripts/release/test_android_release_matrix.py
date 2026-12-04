@@ -1,5 +1,5 @@
 """Android delivery matrix: plan, Play, archive, records, evidence, and publication."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
@@ -479,6 +479,60 @@ class PrivateSnapshotDelivery(unittest.TestCase):
             self.assertEqual(handoff['sha256'], {'unsigned.aab': expected})
             self.assertEqual(archive.sha256(shared / '41-1/unsigned.aab'), expected)
             self.assertNotEqual(archive.sha256(out / 'apks/ChromePublic.aab'), expected)
+
+
+class ReservationReleaseMatrix(unittest.TestCase):
+    def test_reservation_release_syncs_coordination_before_removing_bindings(self):
+        for shared, legacy, fail_once in ((False, False, False), (True, True, False), (True, False, True)):
+            with self.subTest(shared=shared, legacy=legacy, fail_once=fail_once), tempfile.TemporaryDirectory() as temp:
+                site = Path(temp).resolve()
+                coordination = site if legacy else site / (delivery.site_locks.COORDINATION_PREFIX + 'c' * 32)
+                coordination.mkdir(exist_ok=True)
+                output = site / 'out/AegisAndroidDelivery-41-1'
+                spool = site / 'handoff/41-1' if shared else None
+                identity = 'b' * 64 if shared else 'local'
+                name = f'{delivery.site_locks.RESERVATION_PREFIX}41-{SHA}-{identity}-' + 'd' * 32
+                reservation = coordination / name
+                reservation.mkdir()
+                bindings = delivery.volume_bindings(reservation, output, spool)
+                for marker in bindings:
+                    marker.mkdir(parents=True)
+                calls = []
+
+                def sync(fd):
+                    parent = os.fstat(fd)
+                    self.assertFalse(reservation.exists())
+                    if os.path.samestat(parent, coordination.stat()):
+                        calls.append(coordination)
+                        self.assertTrue(all(marker.is_dir() for marker in bindings))
+                        if fail_once and len(calls) == 1:
+                            raise OSError('fixture coordination fsync failure')
+                        return
+                    marker, = (marker for marker in bindings if os.path.samestat(parent, marker.parent.stat()))
+                    calls.append(marker.parent)
+                    self.assertFalse(marker.exists())
+
+                with (delivery.site_locks.chromium_site_lock(site, exclusive=True), ExitStack() as stack,
+                      mock.patch.object(os, 'fsync', side_effect=sync)):
+                    output_fd = stack.enter_context(delivery.signer_inputs.open_directory(output.parent))
+                    handoff_fd = stack.enter_context(delivery.signer_inputs.open_directory(spool.parent)) if shared else None
+
+                    def release_fixture():
+                        delivery.release_reservation(reservation, output, spool, output_fd=output_fd, handoff_fd=handoff_fd)
+
+                    if fail_once:
+                        with self.assertRaisesRegex(OSError, 'fixture coordination fsync failure'):
+                            release_fixture()
+                        self.assertEqual(calls, [coordination])
+                        self.assertTrue(all(marker.is_dir() for marker in bindings))
+                        # Model restart with the unsynced reservation unlink rolled back.
+                        reservation.mkdir()
+                        self.assertEqual(delivery.current_reservation(site, output, 41, SHA, spool, identity), reservation)
+
+                    release_fixture()
+                self.assertEqual(calls, [coordination] * (2 if fail_once else 1) + [marker.parent for marker in bindings])
+                self.assertIsNone(delivery.current_reservation(site, output, 41, SHA, spool, identity))
+                self.assertFalse(any(marker.exists() for marker in bindings))
 
 
 class DeliveryCommandMatrix(unittest.TestCase):
