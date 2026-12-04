@@ -69,13 +69,8 @@ struct BrowserSettingsView: View {
                 }
                 Section("网络加速") {
                     if let tab = browser.activeTab, hostStores.offersWebsiteAcceleration(for: tab) {
-                        NavigationLink {
+                        AccessNetworkCountryLink(tab: tab) {
                             AccessRegionSettingsView(tab: tab)
-                        } label: {
-                            LabeledContent("当前上网地区") {
-                                AccessRegionSummary(selection: hostStores.websiteSelection,
-                                                    state: hostStores.networkRegionState)
-                            }
                         }
                         .accessibilityIdentifier("access-region-link")
                         NavigationLink("网站加速") { WebsiteAccelerationSettingsView(tab: tab) }
@@ -193,7 +188,7 @@ private struct WebsiteAccelerationSettingsView: View {
                     if !hostStores.automaticSelected {
                         Text("默认使用原有连接。加载失败时可选择加速重试。")
                     } else if hostStores.websiteSelection?.needsManualRegion == true {
-                        Text("请选择当前上网地区以应用地区规则。")
+                        Text("请设置网络环境以应用地区规则。")
                     }
                     if !hostStores.offersLocationService {
                         Text("加速服务未配置。")
@@ -328,6 +323,7 @@ struct WebsiteCategoriesView: View {
     @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var tab: BrowserTab
+    var visibleCategories: Set<AccessGeoSiteCategory>?
     @State private var approval: Task<Void, Never>?
     @State private var unsavedApproval: AccessGeoSiteCache.Proposal?
 
@@ -335,7 +331,7 @@ struct WebsiteCategoriesView: View {
         Form {
             if browser.activeTab === tab, let categories = hostStores.websiteCategories(for: tab) {
                 Section("分类范围") {
-                    ForEach(AccessGeoSiteCategory.allCases, id: \.self) { category in
+                    ForEach(AccessGeoSiteCategory.allCases.filter { visibleCategories?.contains($0) ?? true }, id: \.self) { category in
                         if category != .debian || categories.selected.contains(.debian) {
                             DisclosureGroup {
                                 scopeDetails(category, categories: categories)
