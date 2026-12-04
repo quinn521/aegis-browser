@@ -59,6 +59,14 @@ final class AccessAccountTCPRoutes {
     }
 }
 
+extension AccessAccountSession {
+    func webPublisher(standard: any AccessProxyEntryPublishing,
+                      retire: @escaping @MainActor (String, @escaping @MainActor () -> Void) -> Void) -> any AccessProxyEntryPublishing {
+        guard supportsTCPRoutes else { return standard }
+        return tcpRoutes.makePublisher(privateEntry: standard, retire: retire)
+    }
+}
+
 /// Ordinary account routes and private routes have separate listeners and owners.
 @MainActor
 final class AccessAccountTCPPublisher: AccessProxyEntryPublishing {

@@ -147,12 +147,7 @@ struct AegisApp: App {
             }
         }
         let standard = AccessThreeXUIWebEntry.makePublisher(for: subscription, alphaNodes: alphaNodes, retireDocuments: retire)
-        let publisher: any AccessProxyEntryPublishing
-        if account.supportsTCPRoutes {
-            publisher = account.tcpRoutes.makePublisher(privateEntry: standard, retire: retire)
-        } else {
-            publisher = standard
-        }
+        let publisher = account.webPublisher(standard: standard, retire: retire)
         let channel = AccessProductChannel.resolve()
         let alphaAcceleration = alphaNodes.enablesWebsiteAcceleration
         // Enforce saved service routes even while a protected catalogue awaits its device grant.
