@@ -23,6 +23,40 @@ import android_build_snapshot as snapshots
 import android_cipd as cipd
 
 
+_FAST_GIT_TEMP = None
+_ORIGINAL_MODULE_PATH = None
+
+
+def setUpModule():
+    global _FAST_GIT_TEMP, _ORIGINAL_MODULE_PATH
+    if sys.platform != 'darwin':
+        return
+    try:
+        found = subprocess.check_output(['xcrun', '--find', 'git'], text=True, stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.SubprocessError):
+        return
+    if not found or not Path(found).is_file():
+        return
+    _FAST_GIT_TEMP = tempfile.TemporaryDirectory(prefix='aegis-fast-git-')
+    bin_dir = Path(_FAST_GIT_TEMP.name)
+    bin_dir.chmod(0o700)
+    (bin_dir / 'git').symlink_to(found)
+    _ORIGINAL_MODULE_PATH = os.environ.get('PATH')
+    os.environ['PATH'] = f'{bin_dir}{os.pathsep}{_ORIGINAL_MODULE_PATH}' if _ORIGINAL_MODULE_PATH else str(bin_dir)
+
+
+def tearDownModule():
+    global _FAST_GIT_TEMP, _ORIGINAL_MODULE_PATH
+    if _ORIGINAL_MODULE_PATH is not None:
+        os.environ['PATH'] = _ORIGINAL_MODULE_PATH
+        _ORIGINAL_MODULE_PATH = None
+    elif _FAST_GIT_TEMP is not None:
+        os.environ.pop('PATH', None)
+    if _FAST_GIT_TEMP is not None:
+        _FAST_GIT_TEMP.cleanup()
+        _FAST_GIT_TEMP = None
+
+
 @unittest.skipUnless(os.name == 'posix', 'Android transition requires POSIX ownership and flock')
 class LegacyAndroidSiteTests(unittest.TestCase):
     def setUp(self):
@@ -1614,34 +1648,84 @@ class GitHooksMetadataTests(unittest.TestCase):
 
 
 class AndroidCipdTests(unittest.TestCase):
+    _template_dir = None
+    _template_site = None
+    _template_pin = None
+    _template_commit_id = None
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            if cls._template_dir is not None:
+                cls._cleanup_temp(cls._template_dir)
+                cls._template_dir = None
+                cls._template_site = None
+                cls._template_pin = None
+                cls._template_commit_id = None
+        finally:
+            super().tearDownClass()
+
+    @staticmethod
+    def _cleanup_temp(temp):
+        for attempt in range(3):
+            try:
+                temp.cleanup()
+                return
+            except OSError:
+                if attempt == 2 or not Path(temp.name).exists():
+                    if Path(temp.name).exists():
+                        raise
+                    return
+                time.sleep(0.05)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
+        self.addCleanup(self._cleanup_temp, temp)
         self.site = Path(temp.name).resolve()
-        (self.site / '.aegis-cipd.lock').touch()
         job = tempfile.TemporaryDirectory()
-        self.addCleanup(job.cleanup)
+        self.addCleanup(self._cleanup_temp, job)
         self.job = Path(job.name).resolve()
         self.subdir = cipd.BUNDLETOOLS
+        cls = type(self)
+        if cls._template_site is None:
+            cls._template_dir = tempfile.TemporaryDirectory(prefix='aegis-cipd-template-')
+            template_site = Path(cls._template_dir.name).resolve() / 'site'
+            template_site.mkdir(mode=0o700)
+            self.site = template_site
+            (self.site / '.aegis-cipd.lock').touch()
+            self.directory = self.site / self.subdir
+            self.directory.mkdir(parents=True)
+            self.payload = self.directory / 'bundletool.jar'
+            self.payload.write_bytes(b'fixed jar')
+            self.source = self.site / 'src'
+            self.deps = self.source / 'DEPS'
+            self.git('init', '-q')
+            (self.source / '.git/info/exclude').write_text('/third_party/\n')
+            self.pins = self.site / 'pins.json'
+            self.inputs = self.site / 'build-inputs.json'
+            self.pin = self.make_archive('chromium/third_party/android_build_tools/bundletool',
+                                         self.payload, 0o444)
+            self.packages = [self.pin]
+            self.write_pins()
+            cls._template_site = template_site
+            cls._template_pin = dict(self.pin)
+            cls._template_commit_id = self.commit_id
+            self.site = Path(temp.name).resolve()
+        shutil.copytree(cls._template_site, self.site, symlinks=True, dirs_exist_ok=True)
         self.directory = self.site / self.subdir
-        self.directory.mkdir(parents=True)
         self.payload = self.directory / 'bundletool.jar'
-        self.payload.write_bytes(b'fixed jar')
         self.source = self.site / 'src'
         self.deps = self.source / 'DEPS'
-        self.git('init', '-q')
-        (self.source / '.git/info/exclude').write_text('/third_party/\n')
         self.pins = self.site / 'pins.json'
         self.inputs = self.site / 'build-inputs.json'
-        self.pin = self.make_archive('chromium/third_party/android_build_tools/bundletool',
-                                     self.payload, 0o444)
+        self.pin = dict(cls._template_pin)
         self.archive = self.site / (self.pin['instance_id'] + '.cipd')
         self.packages = [self.pin]
         self.registrations = {self.subdir: [{'pin': self.pin}]}
-        self.write_pins()
+        self.commit_id = cls._template_commit_id
 
     def git(self, *args):
-        return cipd.run_tool(['git', '-C', str(self.source), *args]).strip()
+        return cipd.run_tool(['git', '-c', 'gc.auto=0', '-C', str(self.source), *args]).strip()
 
     def commit(self):
         self.git('-c', 'user.email=test@example.invalid', '-c', 'user.name=Test',
@@ -1760,7 +1844,7 @@ class AndroidCipdTests(unittest.TestCase):
                         f'deps = {{\n{entries}\n}}\n', newline='\n')
 
         def git_dawn(*args):
-            return cipd.run_tool(['git', '-C', str(dawn), *args]).strip()
+            return cipd.run_tool(['git', '-c', 'gc.auto=0', '-C', str(dawn), *args]).strip()
 
         git_dawn('init', '-q')
         git_dawn('add', 'DEPS')
@@ -3556,7 +3640,7 @@ def main(args):
     Dependency()._deps_to_objects(graph, False)
     os.execvp('gclient', ['gclient', *args])
 """)
-        run_vpython = 'test "$1" = -vpython-spec && test -f "$2" || exit 9\nshift 2\nexec python3 "$@"'
+        run_vpython = 'test "$1" = -vpython-spec && test -f "$2" || exit 9\nshift 2\nexec python3 -S "$@"'
         wrappers = self.job / 'wrappers'
         wrappers.mkdir()
         for program, body in (
@@ -3636,7 +3720,7 @@ test "$GCLIENT_FILE" = .gclient-other || exit 11
 case " $* " in *" --gclientfile"*) exit 2 ;; esac
 test -f "$GCLIENT_FILE" || exit 12
 if [ "${TEST_SYNC_OS:-Linux}" = Darwin ]; then exit 0; fi
-exec python3 - "$CHROMIUM_ROOT/.aegis-cipd.lock" <<'PYTHON'
+exec python3 -ISB - "$CHROMIUM_ROOT/.aegis-cipd.lock" <<'PYTHON'
 import fcntl, os, sys, time
 from pathlib import Path
 

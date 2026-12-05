@@ -59,8 +59,66 @@ def run_build_shell_fixture(script, tools, env, *args):
                           capture_output=True, encoding='utf-8', errors='backslashreplace')
 
 
+_FAST_GIT_TEMP = None
+_ORIGINAL_MODULE_PATH = None
+
+
+def setUpModule():
+    global _FAST_GIT_TEMP, _ORIGINAL_MODULE_PATH
+    if sys.platform != 'darwin':
+        return
+    try:
+        found = subprocess.check_output(['xcrun', '--find', 'git'], text=True, stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.SubprocessError):
+        return
+    if not found or not Path(found).is_file():
+        return
+    _FAST_GIT_TEMP = tempfile.TemporaryDirectory(prefix='aegis-fast-git-')
+    bin_dir = Path(_FAST_GIT_TEMP.name)
+    bin_dir.chmod(0o700)
+    (bin_dir / 'git').symlink_to(found)
+    _ORIGINAL_MODULE_PATH = os.environ.get('PATH')
+    os.environ['PATH'] = f'{bin_dir}{os.pathsep}{_ORIGINAL_MODULE_PATH}' if _ORIGINAL_MODULE_PATH else str(bin_dir)
+
+
+def tearDownModule():
+    global _FAST_GIT_TEMP, _ORIGINAL_MODULE_PATH
+    if _ORIGINAL_MODULE_PATH is not None:
+        os.environ['PATH'] = _ORIGINAL_MODULE_PATH
+        _ORIGINAL_MODULE_PATH = None
+    elif _FAST_GIT_TEMP is not None:
+        os.environ.pop('PATH', None)
+    if _FAST_GIT_TEMP is not None:
+        _FAST_GIT_TEMP.cleanup()
+        _FAST_GIT_TEMP = None
+
+
 @unittest.skipUnless(os.name == 'posix', 'Android snapshots use POSIX account isolation')
 class SnapshotTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._fixture_cache_dir = tempfile.TemporaryDirectory(prefix='aegis-snapshot-templates-')
+        cls._fixture_cache_root = Path(cls._fixture_cache_dir.name).resolve()
+        cls._fixture_cache_root.chmod(0o700)
+        cls._registered_template = None
+        cls._private_templates = {}
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            for attempt in range(3):
+                try:
+                    cls._fixture_cache_dir.cleanup()
+                    break
+                except OSError:
+                    if attempt == 2 or not Path(cls._fixture_cache_dir.name).exists():
+                        if Path(cls._fixture_cache_dir.name).exists():
+                            raise
+                        break
+                    time.sleep(0.05)
+        finally:
+            super().tearDownClass()
     @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() == 0,
                          'Linux root fixture for real Node/Python CLI and protected split UIDs')
     def test_real_node_cli_rejects_missing_provider_forged_seal_and_unheld_fd8(self):
@@ -182,7 +240,7 @@ class SnapshotTests(unittest.TestCase):
 
     def cli_commit(self, repository, subject):
         snapshot_git(repository, 'add', '--all')
-        snapshot_git(repository, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+        snapshot_git(repository, '-c', 'gc.auto=0', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
                      'commit', '--no-gpg-sign', '-qm', subject)
         return snapshot_git(repository, 'rev-parse', 'HEAD').decode().strip()
 
@@ -1509,7 +1567,7 @@ class SnapshotTests(unittest.TestCase):
             json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         return receipt
 
-    def registered_fixture(self, root, *, product_commit='c' * 40):
+    def _build_registered_fixture(self, root, *, product_commit='c' * 40):
         site = root / 'registered'
         (site / 'src/v8').mkdir(parents=True)
         (site / ('.aegis-producer-site-' + 'a' * 32)).mkdir()
@@ -1518,7 +1576,7 @@ class SnapshotTests(unittest.TestCase):
             snapshot_git(repository, 'init', '-q')
             (repository / 'BUILD.gn').write_text('verified source')
             snapshot_git(repository, 'add', 'BUILD.gn')
-            snapshot_git(repository, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+            snapshot_git(repository, '-c', 'gc.auto=0', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
                          '-c', 'commit.gpgSign=false', 'commit', '-qm', 'fixture')
         v8_head = snapshot_git(site / 'src/v8', 'rev-parse', 'HEAD').decode().strip()
         snapshot_git(site / 'src', 'update-index', '--add', '--cacheinfo', f'160000,{v8_head},v8')
@@ -1526,7 +1584,7 @@ class SnapshotTests(unittest.TestCase):
             '/' + name.removeprefix('src/') for name in sorted(snapshots.REQUIRED_GENERATED_FILES)))
         (site / 'src/.gitignore').write_text('\n'.join(ignored) + '\n')
         snapshot_git(site / 'src', 'add', '.gitignore')
-        snapshot_git(site / 'src', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+        snapshot_git(site / 'src', '-c', 'gc.auto=0', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
                      'commit', '--no-gpg-sign', '-qm', 'V8 gitlink')
         (site / '.gclient').write_text("target_os = ['android']\n")
         (site / '.aegis-android-sync-architecture').write_text('{"fixture":true}\n')
@@ -1544,14 +1602,47 @@ class SnapshotTests(unittest.TestCase):
         self.compiler_fixture(site, admission)
         return site, admission
 
+    def registered_fixture(self, root, *, product_commit='c' * 40):
+        cls = type(self)
+        if cls._registered_template is None:
+            template_root = cls._fixture_cache_root / 'registered-base'
+            template_root.mkdir(mode=0o700)
+            cls._registered_template = self._build_registered_fixture(template_root)
+        template_site, template_admission = cls._registered_template
+        site = root / 'registered'
+        shutil.copytree(template_site, site, symlinks=True)
+        source = (site / 'src').stat()
+        admission = copy.deepcopy(template_admission)
+        admission.update(productCommit=product_commit, sourceDevice=source.st_dev, sourceInode=source.st_ino)
+        return site, admission
+
     def private_fixture(self, root, *, profile='apk', storage=None, product_commit='c' * 40):
-        site, admission = self.registered_fixture(root, product_commit=product_commit)
+        cls = type(self)
+        if profile not in cls._private_templates:
+            template_root = cls._fixture_cache_root / f'private-{profile}'
+            template_root.mkdir(mode=0o700)
+            template_site, template_admission = self.registered_fixture(template_root)
+            template_job = template_root / 'android-build-fixture'
+            template_job.mkdir(mode=0o700)
+            copy_source(template_site / 'src', template_job / 'src',
+                        dependencies={Path('v8'): template_admission['donorV8Head']})
+            write_generated_files(template_job)
+            shutil.copyfile(template_site / '.gclient', template_job / '.gclient')
+            template_identities = {'chromiumBase': template_admission['chromiumBase'],
+                                   **snapshots.source_identity(template_job)}
+            template_gcs = self.compiler_fixture(template_job, copy.deepcopy(template_admission))
+            cls._private_templates[profile] = (template_site, template_admission, template_job,
+                                               template_identities, template_gcs)
+        template_site, template_admission, template_job, template_identities, template_gcs = cls._private_templates[profile]
+        site = root / 'registered'
+        shutil.copytree(template_site, site, symlinks=True)
         job = (storage or root) / 'android-build-fixture'
-        job.mkdir(mode=0o700)
-        copy_source(site / 'src', job / 'src', dependencies={Path('v8'): admission['donorV8Head']})
-        write_generated_files(job)
-        shutil.copyfile(site / '.gclient', job / '.gclient')
+        shutil.copytree(template_job, job, symlinks=True)
+        job.chmod(0o700)
+        source = (site / 'src').stat()
         private = (job / 'src').stat()
+        admission = copy.deepcopy(template_admission)
+        admission.update(productCommit=product_commit, sourceDevice=source.st_dev, sourceInode=source.st_ino)
         origin = {'site': str(site), 'sourceDevice': admission['sourceDevice'],
                   'sourceInode': admission['sourceInode'], 'donorHead': admission['donorHead'],
                   'privateSourceDevice': private.st_dev, 'privateSourceInode': private.st_ino,
@@ -1559,12 +1650,12 @@ class SnapshotTests(unittest.TestCase):
         context = job / 'origin.json'
         context.write_text(json.dumps(origin))
         context.chmod(0o600)
-        identities = {'chromiumBase': admission['chromiumBase'], **snapshots.source_identity(job)}
+        identities = dict(template_identities)
         binding = {**snapshots.receipt_admission_binding(admission), **identities,
                    'privateSourceDevice': private.st_dev, 'privateSourceInode': private.st_ino, 'schemaVersion': 1}
         dependency = {**binding, 'gitDependenciesSha256': snapshots.receipt_digest(admission['gitDependencies'])}
-        gcs = self.compiler_fixture(job, admission)
-        gcs.update(identities, profile=profile)
+        gcs = copy.deepcopy(template_gcs)
+        gcs.update(binding, profile=profile)
         gcs['verifiedGcsSha256'] = snapshots.receipt_digest({k: v for k, v in gcs.items() if k != 'verifiedGcsSha256'})
         driver = {'git': Mock(return_value=admission['productCommit']), 'ANDROID_PRIVATE_INPUTS_API': 2,
                   'product_status': Mock(return_value=''), 'admit_android_sync': Mock(return_value=admission),
@@ -1786,14 +1877,15 @@ class SnapshotTests(unittest.TestCase):
             original = copy.deepcopy(fixture.dependency)
             fields = (*snapshots.ADMISSION_BINDINGS, 'syncAdmissionSha256', 'schemaVersion', 'privateSourceDevice',
                       'privateSourceInode', 'sourceHead', 'chromiumTree', 'v8Tree', 'gitDependenciesSha256')
-            for name in fields:
-                for value in (None, True, [], 'wrong'):
-                    fixture.driver['verify_android_private_deps'].return_value = {**original, name: value}
-                    with self.subTest(field=name, value=value), self.verification_environment(fixture):
-                        with self.assertRaises(ValueError):
-                            verify_private_inputs(fixture.job, fixture.site, fixture.identities, 'apk')
-                        self.assertFalse((fixture.job / 'tools').exists())
-                        fixture.installed.assert_not_called()
+            with self.verification_environment(fixture):
+                for name in fields:
+                    for value in (None, True, [], 'wrong'):
+                        fixture.driver['verify_android_private_deps'].return_value = {**original, name: value}
+                        with self.subTest(field=name, value=value):
+                            with self.assertRaises(ValueError):
+                                verify_private_inputs(fixture.job, fixture.site, fixture.identities, 'apk')
+                            self.assertFalse((fixture.job / 'tools').exists())
+                            fixture.installed.assert_not_called()
 
     def test_gcs_receipt_requires_full_bindings_archive_set_manifest_and_digest(self):
         with tempfile.TemporaryDirectory() as directory:
