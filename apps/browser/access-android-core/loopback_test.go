@@ -225,6 +225,9 @@ func TestLoopbackRejectsUnsupportedRequests(t *testing.T) {
 		"HTTP missing Host":                  {loopbackHTTP, "GET http://example.test/ HTTP/1.1\r\n\r\n", "HTTP/1.1 400 "},
 		"HTTP invalid Host":                  {loopbackHTTP, "GET http://example.test/ HTTP/1.1\r\nHost: bad host\r\n\r\n", "HTTP/1.1 400 "},
 		"HTTP/1.0 transfer coding":           {loopbackHTTP, "POST http://example.test/ HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", "HTTP/1.1 400 "},
+		"HTTP/1.0 invalid Host":              {loopbackHTTP, "GET http://example.test/ HTTP/1.0\r\nHost: bad host\r\n\r\n", "HTTP/1.1 400 "},
+		"HTTP/1.0 duplicate Host":            {loopbackHTTP, "GET http://example.test/ HTTP/1.0\r\nHost: example.test\r\nHost: other.test\r\n\r\n", "HTTP/1.1 400 "},
+		"HTTP transfer coding with length":   {loopbackHTTP, "POST http://example.test/ HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n", "HTTP/1.1 400 "},
 		"HTTP whitespace before field colon": {loopbackHTTP, "POST http://example.test/ HTTP/1.1\r\nContent-Length : 4\r\n\r\nbody", "HTTP/1.1 400 "},
 		"HTTP conflicting content lengths":   {loopbackHTTP, "POST http://example.test/ HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\n", "HTTP/1.1 400 "},
 		"oversized HTTP forwarding header": {loopbackHTTP, "GET http://example.test/ HTTP/1.1\r\nCookie: " +

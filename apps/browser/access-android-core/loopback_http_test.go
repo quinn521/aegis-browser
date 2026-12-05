@@ -286,8 +286,9 @@ func TestHTTPForwardBoundsIdleUploadAfterEarlySuccess(t *testing.T) {
 
 func TestHTTPForwardRejectsInvalidOriginHead(t *testing.T) {
 	for name, header := range map[string]string{
-		"HTTP/1.0 transfer coding": "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
-		"invalid status":           "HTTP/1.1 700 Invalid\r\nContent-Length: 0\r\n\r\n",
+		"HTTP/1.0 transfer coding":    "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+		"transfer coding with length": "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
+		"invalid status":              "HTTP/1.1 700 Invalid\r\nContent-Length: 0\r\n\r\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			client, peer := startTimedHTTPForward(t, 3*time.Second, 3*time.Second)

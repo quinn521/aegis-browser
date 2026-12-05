@@ -82,13 +82,15 @@ func readLoopbackHTTP(input *bufio.Reader, output io.Writer) (loopbackRequest, b
 		return loopbackRequest{}, false
 	}
 	fields, err := readLoopbackWireFields(header)
-	if err != nil || (request.ProtoMinor == 0 && len(fields.Values("Transfer-Encoding")) != 0) {
+	if err != nil || (request.ProtoMinor == 0 && len(fields.Values("Transfer-Encoding")) != 0) ||
+		(len(fields.Values("Transfer-Encoding")) != 0 && len(fields.Values("Content-Length")) != 0) {
 		writeLoopbackHTTPStatus(output, http.StatusBadRequest)
 		return loopbackRequest{}, false
 	}
 	// For CONNECT, ReadRequest supplies Host from the request target. Check
-	// the original field to enforce the HTTP/1.1 header requirement.
-	if hosts := fields.Values("Host"); request.ProtoMinor == 1 && (len(hosts) != 1 || !validHTTPHost(hosts[0])) {
+	// the original field to enforce HTTP/1.x Host syntax and HTTP/1.1 presence.
+	if hosts := fields.Values("Host"); len(hosts) > 1 || (request.ProtoMinor == 1 && len(hosts) == 0) ||
+		(len(hosts) == 1 && !validHTTPHost(hosts[0])) {
 		writeLoopbackHTTPStatus(output, http.StatusBadRequest)
 		return loopbackRequest{}, false
 	}

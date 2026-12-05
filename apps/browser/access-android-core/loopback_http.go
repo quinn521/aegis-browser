@@ -310,7 +310,8 @@ func readForwardHTTPResponse(input *bufio.Reader, request *http.Request, client 
 			return nil, err
 		}
 		if response.ProtoMajor != 1 || response.ProtoMinor > 1 || response.StatusCode < 100 || response.StatusCode > 599 ||
-			(response.ProtoMinor == 0 && len(fields.Values("Transfer-Encoding")) != 0) {
+			(response.ProtoMinor == 0 && len(fields.Values("Transfer-Encoding")) != 0) ||
+			(len(fields.Values("Transfer-Encoding")) != 0 && len(fields.Values("Content-Length")) != 0) {
 			return nil, errLoopbackHTTP
 		}
 		removeHTTPHopHeaders(response.Header, fields.Values("Connection"))

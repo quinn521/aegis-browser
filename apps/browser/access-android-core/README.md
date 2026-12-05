@@ -10,6 +10,8 @@ The browser integration must check the trusted channel and Profile before creati
 
 For HTTP forwarding, each client connection carries one request. The listener uses the absolute URI for the destination, sends the request in origin form, strips hop-by-hop headers and proxy credentials, and closes the connection after the response. It never retries a request or dials the origin directly.
 
+For HTTP CONNECT and SOCKS5 tunnels, the pinned Xray stream dispatches asynchronously and exposes only full stream closure: the listener replies once the stream is registered, resets the client socket if the outbound fails before a clean EOF, and drains the downlink under the half-close idle timer and remaining lease after a client write EOF.
+
 The loopback ABI is source-level integration for [#259](https://github.com/gcsagroup/aegis-browser/issues/259). Browser JNI and Network Service registration are tracked in [#260](https://github.com/gcsagroup/aegis-browser/issues/260) and [#261](https://github.com/gcsagroup/aegis-browser/issues/261).
 
 Run source tests from this directory with Go 1.27.3.
