@@ -44,19 +44,75 @@ try:
 finally:
     os.close(site)
 
-git_marker = root / "src/.git/aegis-android-sync-architecture"
-if os.path.lexists(git_marker) and guards["site_registration"](root, android=False) is not None:
+registration = guards["site_registration"](root, android=False)
+if registration is not None:
+    import re
     import tempfile
-    marker_stat = git_marker.lstat()
-    if not stat.S_ISREG(marker_stat.st_mode):
-        raise SystemExit(f"Expected a regular sync architecture record at {git_marker}")
-    record = git_marker.read_text(encoding="ascii")
-    site_marker = root / ".aegis-android-sync-architecture"
+
+    sync_uid = registration["syncUid"]
+    record = ""
+    src_fd = os.open("src", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        src_stat = os.fstat(src_fd)
+        git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=src_fd)
+        try:
+            try:
+                rec_fd = os.open(
+                    "aegis-android-sync-architecture",
+                    os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
+                    dir_fd=git_fd,
+                )
+            except FileNotFoundError:
+                rec_fd = None
+            if rec_fd is not None:
+                with os.fdopen(rec_fd, "rb") as rec_stream:
+                    rec_stat = os.fstat(rec_stream.fileno())
+                    if (not stat.S_ISREG(rec_stat.st_mode) or rec_stat.st_nlink != 1
+                            or rec_stat.st_uid != sync_uid or rec_stat.st_size > 256):
+                        raise SystemExit("Invalid sync architecture record in incoming src/.git")
+                    raw = rec_stream.read(257)
+                if len(raw) > 256:
+                    raise SystemExit("Sync architecture record exceeds maximum length")
+                text = raw.decode("ascii", errors="strict").strip()
+                matched = re.fullmatch(r"v3 x64 [0-9a-f]{40} (\d+):(\d+) [0-9a-f]{64}", text)
+                if not matched or (int(matched.group(1)), int(matched.group(2))) != (src_stat.st_dev, src_stat.st_ino):
+                    raise SystemExit("Incoming src/.git sync architecture record does not match active checkout")
+                record = text + "\n"
+        finally:
+            os.close(git_fd)
+    finally:
+        os.close(src_fd)
+
+    site_marker = root / ".aegis-android-sync-architecture"
+    updated_in_place = False
+    try:
+        m_fd = os.open(site_marker, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        m_fd = None
+    except PermissionError:
+        if os.geteuid() != 0:
+            raise
+        m_fd = None
+    if m_fd is not None:
+        with os.fdopen(m_fd, "w", encoding="ascii") as handle:
+            meta = os.fstat(handle.fileno())
+            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                raise SystemExit("Registered Android sync architecture marker must be a single-link regular file")
+            if os.geteuid() == 0 and meta.st_uid != sync_uid:
+                os.fchown(handle.fileno(), sync_uid, src_stat.st_gid)
+                os.fchmod(handle.fileno(), 0o644)
+            handle.write(record)
+            handle.flush()
+            os.fsync(handle.fileno())
+        updated_in_place = True
+
+    if not updated_in_place and record:
         fd, temp_name = tempfile.mkstemp(prefix=".sync-architecture.", dir=root)
         try:
             os.fchmod(fd, 0o644)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            if os.geteuid() == 0:
+                os.fchown(fd, sync_uid, src_stat.st_gid)
+            with os.fdopen(fd, "w", encoding="ascii") as handle:
                 fd = None
                 handle.write(record)
                 handle.flush()
@@ -70,15 +126,6 @@ if os.path.lexists(git_marker) and guards["site_registration"](root, android=Fal
             except FileNotFoundError:
                 pass
             raise
-    except PermissionError:
-        fd = os.open(site_marker, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            meta = os.fstat(handle.fileno())
-            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
-                raise SystemExit("Registered Android sync architecture marker must be a single-link regular file")
-            handle.write(record)
-            handle.flush()
-            os.fsync(handle.fileno())
 
 print("Rotated src and retained the previous checkout at src.next")
 PY

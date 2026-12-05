@@ -42,7 +42,7 @@ class ContractTests(unittest.TestCase):
     @staticmethod
     def write(path, text):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        path.write_text(text, encoding='utf-8')
 
     def save_features(self):
         self.write(self.browser / 'release-feature-contract.json', json.dumps(self.features))
@@ -153,7 +153,7 @@ class ContractTests(unittest.TestCase):
         for path in (browser / 'overlay').rglob('*test.cc'):
             for fixture, name in re.findall(
                     r'(?:IN_PROC_BROWSER_TEST_F|TEST_F|TEST)\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)',
-                    path.read_text()):
+                    path.read_text(encoding='utf-8')):
                 tests.add(fixture + '.' + name)
         for key in ['reading-library', 'reading-translation', 'pdf-text-notes',
                     'foreground-page-watch', 'kAegisWebsiteEnhancements',

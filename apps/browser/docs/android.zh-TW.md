@@ -23,7 +23,7 @@ Android 受保護站點建置需要獨立的非特權建置帳號，並設定 `A
 
 這些前提由打包窗口部署，`quinn` 仍是受信管理員。本次程式碼修改不設定 runner 帳號、站點、簽署路由或服務。FORMAL 私有建置必須先通過受保護的分帳號協調與 provider 准入，才允許複製、分配建置編號或建立簽署 spool。
 
-受保護站點根目錄及其祖先須歸管理員 UID 0 所有，並與同步 UID 不同。這是明確的信任錨，不根據原始碼擁有者推定管理員身分；quinn 保留管理員權限，在打包窗口設定這些前提。可用管理員所有且 group/other 不可寫的根目錄，或管理員所有的 sticky 共用根目錄，以 sticky 語義保護管理員及 builder 所有的持久項目。`.aegis-cipd.lock` 須歸管理員或 builder 所有，保留原 inode，並授予 sync 使用既有 flock 所需的存取。只建立一個 `.aegis-producer-site-<32位小寫十六進位 siteId>`，歸非特權 builder 所有；sync 僅有讀取與遍歷權限，例如 `0755` 或配共用唯讀群組的 `2750`。協調目錄的 group/other 寫入權限會被拒絕。GTest 與各平台 candidate 共用其中的 `.aegis-ci-lock`，Android 另保留既有站點 flock。
+受保護站點根目錄及其祖先須歸管理員 UID 0 所有，並與同步 UID 不同。這是明確的信任錨，不根據原始碼擁有者推定管理員身分；quinn 保留管理員權限，在打包窗口設定這些前提。可用管理員所有且 group/other 不可寫的根目錄，或管理員所有的 sticky 共用根目錄，以 sticky 語義保護管理員及 builder 所有的持久項目。`.aegis-cipd.lock` 須歸管理員或 builder 所有，保留原 inode，並授予 sync 使用既有 flock 所需的存取；若站點根目錄為管理員所有且非 sticky 的 `0755`，須在 `.gclient` 旁預先建立歸 `syncUid` 所有的單連結 `0644` `.aegis-android-sync-architecture`，供同步與檢出輪轉原位更新回執；分帳號情境還須在受保護的 Git 設定中將精確的 `$CHROMIUM_ROOT/src` 與 `$CHROMIUM_ROOT/src/v8` 路徑加入 `safe.directory`。只建立一個 `.aegis-producer-site-<32位小寫十六進位 siteId>`，歸非特權 builder 所有；sync 僅有讀取與遍歷權限，例如 `0755` 或配共用唯讀群組的 `2750`。協調目錄的 group/other 寫入權限會被拒絕。GTest 與各平台 candidate 共用其中的 `.aegis-ci-lock`，Android 另保留既有站點 flock。
 
 管理員保護 `.aegis-android-site.json`，防止 sync 修改或替換：管理員所有、單連結一般檔案、group/other 不可寫。欄位為 `schemaVersion: 1`、`siteId`、`syncUid`、`buildUid`、`coordinationInode`、`lockInode`。持獨占站點鎖登記既有協調目錄及鎖 inode；builder UID 非零且不同於 sync。裝置號碼不固化，以允許原檔案系統重新掛載。已註冊站點缺失或替換註冊檔案、協調目錄或鎖時必須拒絕，繫結掛載別名同樣適用，不得退回 legacy。原始碼提供的中繼資料不能註冊站點或授權替換。
 

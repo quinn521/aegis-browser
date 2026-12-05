@@ -861,7 +861,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     self.assertEqual(monitored['package.log'], evidence)
 
     def test_candidate_workflow_routes_to_supported_host_architectures(self):
-        workflow = (ci.ROOT / '.github/workflows/chromium-candidate.yml').read_text()
+        workflow = (ci.ROOT / '.github/workflows/chromium-candidate.yml').read_text(encoding='utf-8')
         route_table = re.search(r"fromJSON\('(\{\s*\"mac\".*?\})'\)\[", workflow, re.S)
         routes = json.loads(route_table[1])
         native_labels = routes.pop('android-x64')
@@ -947,12 +947,12 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 return ci.git(root, *args)
             git('init', '-q'); git('config', 'user.name', 'test')
             git('config', 'user.email', 'test@example.invalid')
-            (root / 'source.txt').write_text('产品输入')
+            (root / 'source.txt').write_text('产品输入', encoding='utf-8')
             git('add', 'source.txt'); git('commit', '-qm', '初始输入')
             (root / 'ci-evidence').mkdir()
-            (root / 'ci-evidence/result.json').write_text('{}')
+            (root / 'ci-evidence/result.json').write_text('{}', encoding='utf-8')
             self.assertEqual(ci.product_status(root), '')
-            (root / 'new-feature.txt').write_text('新增功能')
+            (root / 'new-feature.txt').write_text('新增功能', encoding='utf-8')
             self.assertIn('new-feature.txt', ci.product_status(root))
             git('add', 'ci-evidence/result.json')
             with self.assertRaisesRegex(ValueError, '已跟踪'):
@@ -1456,7 +1456,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             evidence = Path(directory)
             with self.assertRaisesRegex(ValueError, 'AEGIS_CI_CONFIG'):
                 ci.build('windows', evidence)
-            result = json.loads((evidence / 'result.json').read_text())
+            result = json.loads((evidence / 'result.json').read_text(encoding='utf-8'))
             self.assertEqual(result['status'], 'failed')
             self.assertFalse(result['releaseReady'])
             self.assertEqual(result['runtimeAcceptance'], 'pending')
@@ -1515,7 +1515,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                       patch.object(ci.platform, 'machine', return_value=host)):
                     with self.assertRaisesRegex(ValueError, f'{error}, expected x86_64'):
                         ci.build('android', root / 'evidence')
-                result = json.loads((root / 'evidence/result.json').read_text())
+                result = json.loads((root / 'evidence/result.json').read_text(encoding='utf-8'))
                 self.assertEqual((result['status'], result['hostArchitecture'], result['expectedHostArchitecture']),
                                  ('failed', host, 'x86_64'))
 
@@ -1531,7 +1531,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                   patch.object(ci.contract, 'load', return_value=({'features': []}, hashlib.sha256(b'stale').hexdigest()))):
                 with self.assertRaisesRegex(ValueError, 'Android release feature contract differs'):
                     ci.build('android', root / 'evidence')
-            self.assertEqual(json.loads((root / 'evidence/result.json').read_text())['status'], 'failed')
+            self.assertEqual(json.loads((root / 'evidence/result.json').read_text(encoding='utf-8'))['status'], 'failed')
 
     def test_android_gitlink_exclusions_follow_active_gclient_profile(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2245,7 +2245,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     self.assertFalse((output / 'apks/ChromePublic.apk').exists())
                 if host_arch == 'aarch64':
                     self.assertIn('host_cpu = "x64"', (source / 'generated-args.gn').read_text().splitlines())
-                result = json.loads((evidence / 'result.json').read_text())
+                result = json.loads((evidence / 'result.json').read_text(encoding='utf-8'))
                 self.assertEqual(result['status'], 'failed')
                 self.assertEqual(result['androidToolchainAttestation'], 'pending')
                 self.assertFalse(result['nativeRunnerCutoverReady'])
@@ -2322,7 +2322,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     android_cipd.read_android_site_config(config, candidate=True)
 
     def test_candidate_workflow_is_manual_until_dedicated_runners_are_ready(self):
-        workflow = (ci.ROOT / '.github/workflows/chromium-candidate.yml').read_text()
+        workflow = (ci.ROOT / '.github/workflows/chromium-candidate.yml').read_text(encoding='utf-8')
         trigger = workflow.split('permissions:', 1)[0]
         self.assertIn('workflow_dispatch:', trigger)
         self.assertNotIn('\n  push:', trigger)

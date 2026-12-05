@@ -721,6 +721,16 @@ config_name = sys.argv[5]
 sys.path.insert(0, str(scripts))
 sys.path.insert(0, str(scripts / 'ci'))
 import android_cipd
+
+site = Path.cwd()
+registration = android_cipd.site_registration(site)
+if not (scripts / 'ci/candidate.py').is_file():
+    if registration is not None:
+        raise RuntimeError('Android sync receipt requires scripts/ci/candidate.py')
+    if config_name == '.gclient':
+        (site / '.aegis-android-sync-architecture').unlink(missing_ok=True)
+    raise SystemExit(0)
+
 from ci.candidate import android_sync_configuration_sha256, parse_gclient_configuration_bytes
 
 def atomic_write(parent_dir, target, text):
@@ -742,10 +752,9 @@ def atomic_write(parent_dir, target, text):
             pass
         raise
 
-site = Path.cwd()
-canonical_cfg = site / '.gclient' if (site / '.gclient').is_file() else site / config_name
-cfg = parse_gclient_configuration_bytes(canonical_cfg.read_bytes(), canonical_cfg)
-checkout_name = solutions[0] if solutions else 'src'
+selected_cfg = site / config_name
+cfg = parse_gclient_configuration_bytes(selected_cfg.read_bytes(), selected_cfg)
+checkout_name = 'src' if 'src' in solutions else (solutions[0] if solutions else 'src')
 checkout_path = site / checkout_name
 checkout_stat = checkout_path.stat()
 config_sha = android_sync_configuration_sha256(checkout_path, tool_arch, configuration=cfg)
@@ -755,7 +764,7 @@ if git_dir.is_dir() and not git_dir.is_symlink():
     atomic_write(git_dir, git_dir / 'aegis-android-sync-architecture', record)
 if config_name == '.gclient':
     site_marker = site / '.aegis-android-sync-architecture'
-    if android_cipd.site_registration(site) is not None:
+    if registration is not None:
         try:
             atomic_write(site, site_marker, record)
         except PermissionError:

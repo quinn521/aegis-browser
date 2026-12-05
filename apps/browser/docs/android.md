@@ -211,7 +211,7 @@ from the sync account.
 
 Keep the lock inode in place between runs. The sync account needs write access to the
 lock and the verifier needs read access. For separate accounts, also authorize the exact
-Chromium checkout path with Git's protected `safe.directory` configuration. For a bind-mounted
+Chromium and V8 checkout paths (`$CHROMIUM_ROOT/src` and `$CHROMIUM_ROOT/src/v8`) with Git's protected `safe.directory` configuration. For a bind-mounted
 solution, pass its mount as `--source` and the original installation root as `--site-root`.
 The verifier checks that the mount and that site's `src` resolve to the same filesystem
 directory and expose the same package trees while it holds the site's lock.
