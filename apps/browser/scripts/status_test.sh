@@ -250,18 +250,19 @@ GN
   chmod +x "$SRC/buildtools/linux64/gn"
   touch "$SRC/.gn"
   touch "$android_out/apks/ChromePublic.apk"
-  mkdir "$android_out/.aegis"
-  touch "$android_out/.aegis/"{build-manifest.json,build-manifest.json.sha256}
+  touch "$android_out/.aegis-apk-build.json"
   file() { printf 'Android package (APK)\n'; }
-  node() {
-    [[ "$AEGIS_IDENTITY_TARGET" == android && "$CHROMIUM_SRC" == "$SRC" &&
-       "$2" == --phase && "$3" == verify && "$4" == --manifest &&
-       "$5" == "$android_out/.aegis/build-manifest.json" && "$8" == --artifact &&
-       "$9" == "$android_out/apks/ChromePublic.apk" ]] || return 1
+  android_apk_receipt() {
+    [[ "$1" == status && "$2" == "$SRC" && "$3" == "$android_out" ]] || return 1
+    if [[ ! -f "$android_out/.aegis-apk-build.json" ]]; then
+      printf 'Missing Android APK build receipt\n' >&2
+      return 1
+    fi
     if [[ "${TEST_STATUS_BAD_IDENTITY:-0}" == 1 ]]; then
       printf 'APK digest mismatched\n' >&2
       return 1
     fi
+    printf '%064d\n' 0
   }
   for build_host in x86_64 arm64; do
     bash "$ROOT_DIR/scripts/android-build-profile.sh" --default-args \
@@ -284,14 +285,15 @@ GN
   assert_eq 1 "$warnings" "Android 状态应报告工作区模板漂移"
   git -C "$REPO_ROOT" update-index --no-skip-worktree apps/browser/args/aegis-android.gn
   git -C "$REPO_ROOT" restore -- apps/browser/args/aegis-android.gn
+  touch "$android_out/apks/ChromePublic.apk"
   errors=0
   TEST_STATUS_BAD_IDENTITY=1 check_android_output >/dev/null
   assert_eq 1 "$errors" "Android 状态应拒绝 APK 摘要不匹配"
-  mv "$android_out/.aegis/build-manifest.json" "$fixture_root/saved-android-manifest"
+  mv "$android_out/.aegis-apk-build.json" "$fixture_root/saved-android-receipt"
   errors=0
   check_android_output >/dev/null
   assert_eq 1 "$errors" "Android 状态应拒绝缺少构建清单的 APK"
-  mv "$fixture_root/saved-android-manifest" "$android_out/.aegis/build-manifest.json"
+  mv "$fixture_root/saved-android-receipt" "$android_out/.aegis-apk-build.json"
   errors=0
   TEST_STATUS_INTERNAL=true check_android_output >/dev/null 2>&1
   assert_eq 1 "$errors" "Android 状态检查应识别导入启用的内部配置"

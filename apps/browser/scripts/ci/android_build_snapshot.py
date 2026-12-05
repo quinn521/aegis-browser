@@ -64,7 +64,24 @@ _PINNED_EXECUTABLES = {}
 
 
 def active_git_executable():
-    return _PINNED_EXECUTABLES.get('git', 'git')
+    pinned = _PINNED_EXECUTABLES.get('git')
+    if pinned:
+        return pinned
+    try:
+        return trusted_executable('git')
+    except ValueError:
+        if sys.platform != 'darwin':
+            raise
+        found = shutil.which('git')
+        if not found:
+            raise
+        target = Path(found).resolve(strict=True)
+        metadata = target.stat()
+        if (stat.S_ISREG(metadata.st_mode) and metadata.st_uid in (0, os.geteuid()) and not (metadata.st_mode & 0o022)
+                and any(target.is_relative_to(Path(prefix))
+                        for prefix in ('/Applications/Xcode.app/', '/Library/Developer/'))):
+            return str(target)
+        raise
 
 
 def snapshot_git(repository, *arguments, input=None):
@@ -232,6 +249,8 @@ def donor_git(root, directory, source, relative, entry):
         if any(os.fstat(fd).st_uid != os.geteuid() for fd in (directory, git_dir)):
             operator_env = {key: value for key, value in env.items() if not key.startswith('GIT_')}
             trust = scoped_git_trust(source / relative, git_bin, operator_env)
+            if len(trust) == 2 and relative not in (Path(), Path('v8')):
+                trust = scoped_git_trust(source, git_bin, operator_env)
             if len(trust) == 2:
                 raise ValueError(f'Git requires an exact safe.directory grant: {source / relative}')
         options = {'env': env, 'pass_fds': (git_dir,)}
@@ -817,7 +836,7 @@ def require_unused_output(site, output, parent):
                              'directly below src/out, for example AegisAndroid-2')
 
 
-def resolve_private_identity(site, output, parent, *, descriptor=8):
+def resolve_private_identity(site, output, parent, *, descriptor=8, allowed_profiles=('apk',)):
     """Resolve selectors through live protected provenance, never supplied JSON."""
     held_mode = site_lock_mode(site, descriptor)  # Inspect only; never convert the lease.
     # Identity callers must use the stable selector passed to the registry.
@@ -828,7 +847,7 @@ def resolve_private_identity(site, output, parent, *, descriptor=8):
     job = Path(record['job'])
     origin = read_private_context(job)
     inputs = record['verified']
-    if inputs.get('profile') != 'apk':
+    if inputs.get('profile') not in allowed_profiles:
         raise ValueError('Private input verification belongs to another profile')
     revalidate_private_inputs(job, inputs, descriptor=descriptor, retained_site=site,
                               recorded_site=Path(record['site']))
@@ -1185,7 +1204,7 @@ def seal_private_inputs(job, inputs):
 def require_product_verifier():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     driver_path = trusted_program(Path(__file__).with_name('candidate.py'))
-    driver = runpy.run_path(driver_path)
+    driver = runpy.run_path(driver_path, init_globals={'_PINNED_GIT_EXECUTABLE': active_git_executable()})
     methods = ('git', 'admit_android_sync', 'verify_android_private_deps', 'verify_android_private_gcs')
     version = driver.get('ANDROID_PRIVATE_INPUTS_API')
     if type(version) is not int or version != 2 or not all(callable(driver.get(name)) for name in methods):

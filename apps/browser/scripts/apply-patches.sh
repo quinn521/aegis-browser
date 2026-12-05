@@ -13,7 +13,9 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 ensure_depot_tools_on_path
 
-lock_registered_checkout_for_change
+if [[ "$android_patch" == 0 ]]; then
+  lock_registered_checkout_for_change
+fi
 SRC="$CHROMIUM_ROOT/src"
 PATCH_DIR="${AEGIS_PATCH_DIR:-$ROOT_DIR/patches}"
 SERIES="${AEGIS_SERIES_FILE:-$PATCH_DIR/series}"
@@ -60,6 +62,17 @@ if [[ "$android_patch" == 1 ]]; then
     exit 1
   fi
   SRC="$(cd "$SRC" && pwd -P)"
+  CHROMIUM_ROOT="$(cd "${SRC%/*}" && pwd -P)"
+  if [[ "$(git -C "$SRC" rev-parse --show-toplevel 2>/dev/null)" != "$SRC" ]]; then
+    echo "Android patching requires a real, independent Chromium checkout at $SRC." >&2
+    exit 1
+  fi
+  v8_path="$SRC/v8"
+  if [[ ! -d "$v8_path" || -L "$v8_path" ]] ||
+     [[ "$(git -C "$v8_path" rev-parse --show-toplevel 2>/dev/null)" != "$v8_path" ]]; then
+    echo "Android patching requires a real, independent V8 checkout at $v8_path." >&2
+    exit 1
+  fi
   product_commit="$(git -C "$ROOT_DIR" rev-parse --verify HEAD)"
   android_pin="$(git -C "$ROOT_DIR" show "${product_commit}:./ci-pins/android.json" |
     python3 -c 'import json, sys
@@ -68,9 +81,18 @@ if pin["patchDirectory"] != "patches-android":
     sys.exit("Android pin must select patches-android.")
 print(pin["commit"])')"
   BASE_FILE="$ROOT_DIR/ci-pins/android.json"
+  if [[ "$(uname -s)" == Linux ]]; then
+    lock_chromium_cipd_site exclusive true android
+  fi
   android_snapshot=""
   # Use the same checkout lock as sync, APK compilation and publication.
-  source_lock="${SRC%/*}/.aegis-ci-lock"
+  source_lock="$(python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" <<'PY'
+from pathlib import Path
+from runpy import run_path
+import sys
+print(run_path(sys.argv[1])["candidate_lock_path"](Path(sys.argv[2]), android=True))
+PY
+)"
   cancel_status=0
   starting=1
   patch_worker=""
@@ -86,6 +108,23 @@ print(pin["commit"])')"
   fi
   starting=0
   if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
+  python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" <<'PY'
+import os
+from pathlib import Path
+from runpy import run_path
+import sys
+guards = run_path(sys.argv[1])
+site = Path(sys.argv[2]).resolve(strict=True)
+for root in guards["site_reservation_roots"](site, android=True):
+    with os.scandir(root) as markers:
+        for marker in markers:
+            if marker.name.startswith(guards["RESERVATION_PREFIX"]):
+                run_id = marker.name[len(guards["RESERVATION_PREFIX"]):].split("-", 1)[0]
+                raise SystemExit(f"Chromium checkout is reserved for Android delivery run {run_id} until retirement")
+run_id = guards["legacy_delivery_run"](site / "src/out")
+if run_id is not None:
+    raise SystemExit(f"Chromium checkout is reserved for Android delivery run {run_id} until retirement")
+PY
   android_snapshot="$(mktemp -d "${TMPDIR:-/tmp}/aegis-android-patch-inputs.XXXXXX")"
   android_snapshot="$(cd "$android_snapshot" && pwd -P)"
   PATCH_DIR="$android_snapshot/patches"
@@ -103,16 +142,6 @@ print(pin["commit"])')"
       exit 1
     fi
   done
-  if [[ "$(git -C "$SRC" rev-parse --show-toplevel 2>/dev/null)" != "$SRC" ]]; then
-    echo "Android patching requires a real, independent Chromium checkout at $SRC." >&2
-    exit 1
-  fi
-  v8_path="$SRC/v8"
-  if [[ ! -d "$v8_path" || -L "$v8_path" ]] ||
-     [[ "$(git -C "$v8_path" rev-parse --show-toplevel 2>/dev/null)" != "$v8_path" ]]; then
-    echo "Android patching requires a real, independent V8 checkout at $v8_path." >&2
-    exit 1
-  fi
 fi
 
 if ! git -C "$SRC" rev-parse --is-inside-work-tree >/dev/null 2>&1; then

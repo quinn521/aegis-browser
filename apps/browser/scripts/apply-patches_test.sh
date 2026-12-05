@@ -270,8 +270,9 @@ assert_eq '' "$(git -C "$nested_v8" status --porcelain)" \
   "V8 嵌套 fixture 重放后必须干净"
 
 android_browser="$fixture_root/product/apps/browser"
-mkdir -p "$android_browser/scripts" "$android_browser/ci-pins"
+mkdir -p "$android_browser/scripts/ci" "$android_browser/ci-pins"
 cp "$SCRIPT_DIR"/{apply-patches.sh,common.sh,build_processes.py} "$android_browser/scripts/"
+cp "$SCRIPT_DIR/ci/android_cipd.py" "$android_browser/scripts/ci/"
 cp -R "$nested_patch_dir" "$android_browser/patches-android"
 printf '{"commit":"%s","patchDirectory":"patches-android"}\n' "$nested_base_sha" > "$android_browser/ci-pins/android.json"
 git init -q "$fixture_root/product"

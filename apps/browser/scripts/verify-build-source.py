@@ -33,10 +33,18 @@ def _file_android_inputs(browser):
     return nullcontext((pin, patch_dir))
 
 
+def _checkout_has_committed_deps(source):
+    try:
+        return bool(git(source, 'ls-tree', 'HEAD', '--', 'DEPS'))
+    except Exception:
+        return False
+
+
 def verify_source(source, browser=BROWSER, platform='desktop', product_commit=None, source_baseline=None,
                   producer_host=None, *, private_context=None):
     source = Path(source)
     browser = Path(browser).resolve(strict=True)
+    is_private_snapshot = False
     if private_context is not None:
         from ci.android_build_snapshot import check_snapshot_lease, read_private_context
         if platform != 'android':
@@ -47,8 +55,13 @@ def verify_source(source, browser=BROWSER, platform='desktop', product_commit=No
         if context != private_context:
             raise ValueError('Private verification context differs from its build-owned record')
         check_snapshot_lease(source.parent, source, 8)
+        is_private_snapshot = True
     else:
         source = source.resolve(strict=True)
+        if platform == 'android' and os.path.lexists(source.parent / 'origin.json'):
+            from ci.android_build_snapshot import read_private_context
+            read_private_context(source.parent)
+            is_private_snapshot = True
     verify_repository_indexes(source, android=platform == 'android')
     for repository in (source, source / 'v8'):
         if Path(git(repository, 'rev-parse', '--show-toplevel')).resolve() != repository:
@@ -56,16 +69,18 @@ def verify_source(source, browser=BROWSER, platform='desktop', product_commit=No
     if source_baseline is not None and platform != 'android':
         raise ValueError('只有 Android 构建可复用本次重放基线')
 
-    private_or_legacy = False
+    single_account_lock = False
+    check_android_deps = False
     if platform == 'android':
-        private_or_legacy = (
-            private_context is not None
-            or (source.parent / 'origin.json').is_file()
-            or (
-                os.path.lexists(source.parent / '.aegis-cipd.lock')
-                and not os.path.lexists(source.parent / '.aegis-android-site.json')
-                and not os.path.lexists(source.parent / '.aegis-android-sync-architecture')
-            )
+        single_account_lock = (
+            not is_private_snapshot
+            and os.path.lexists(source.parent / '.aegis-cipd.lock')
+            and not os.path.lexists(source.parent / '.aegis-android-site.json')
+            and not os.path.lexists(source.parent / '.aegis-android-sync-architecture')
+        )
+        check_android_deps = (
+            not is_private_snapshot
+            and (not single_account_lock or _checkout_has_committed_deps(source))
         )
         if product_commit is not None or _browser_is_git_tracked(browser):
             product_commit = product_commit or git(browser, 'rev-parse', 'HEAD')
@@ -82,8 +97,11 @@ def verify_source(source, browser=BROWSER, platform='desktop', product_commit=No
     sync_host_cpu = None
     with inputs as (pin, patches):
         base = pin['commit']
-        if platform == 'android' and not private_or_legacy:
-            sync_host_cpu = android_sync_architecture(source, base)
+        if platform == 'android' and check_android_deps:
+            if single_account_lock:
+                sync_host_cpu = 'x64'
+            else:
+                sync_host_cpu = android_sync_architecture(source, base)
         if source_baseline is None:
             chromium_tree = verify_tree(source, base, patches)
             v8_base = git(source, 'rev-parse', base + ':v8')
@@ -113,20 +131,21 @@ def verify_source(source, browser=BROWSER, platform='desktop', product_commit=No
               'chromiumTree': chromium_tree, 'v8Tree': v8_tree,
               'overlayFilesChecked': checked, 'sourceVerified': True,
               'built': False, 'runtimeTested': False}
-    if platform == 'android' and not private_or_legacy:
+    if platform == 'android' and check_android_deps:
         result['productCommit'] = product_commit
         result['chromiumVersion'] = pin['version']
         result['v8Head'] = git(source / 'v8', 'rev-parse', 'HEAD')
         system, architecture = producer_host or (host_platform.system(), host_platform.machine())
         result['producerHost'] = {'platform': system.lower(), 'architecture': architecture.lower()}
         result['syncHostCpu'] = sync_host_cpu
-        result['dependenciesSha256'] = android_dependency_digest(source, browser, product_commit)
-        if source_baseline is not None:
-            if source_baseline != result:
-                raise ValueError('Android 源码与本次重放基线不一致')
-            # An exact comparison does not establish that a caller replayed the patches.
-            result['sourceVerified'] = False
-            result['sourceMatchesBaseline'] = True
+        result['dependenciesSha256'] = android_dependency_digest(
+            source, browser, product_commit, require_sync_marker=not single_account_lock)
+    if source_baseline is not None:
+        if source_baseline != result:
+            raise ValueError('Android 源码与本次重放基线不一致')
+        # An exact comparison does not establish that a caller replayed the patches.
+        result['sourceVerified'] = False
+        result['sourceMatchesBaseline'] = True
     return result
 
 

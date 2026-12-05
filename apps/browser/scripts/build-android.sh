@@ -26,9 +26,7 @@ committed_args=""
 default_args=""
 has_profile_helper=0
 if [[ -n "$product_top" ]]; then
-  rel_browser="${ROOT_DIR#"$product_top"}"
-  rel_browser="${rel_browser#/}"
-  rel_prefix="${rel_browser:+$rel_browser/}"
+  rel_prefix="$(git -C "$ROOT_DIR" rev-parse --show-prefix 2>/dev/null || true)"
   product_commit="$(git -C "$product_top" rev-parse --verify HEAD 2>/dev/null || true)"
 fi
 if [[ -n "$product_commit" ]] &&
@@ -148,7 +146,11 @@ PY
 source_args=()
 if [[ -n "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
   private_profile=apk
-  if [[ -n "$bundle_profile" ]]; then private_profile=aab; fi
+  if [[ -n "$bundle_profile" ]]; then
+    private_profile=aab
+  elif [[ -n "$internal_profile" ]]; then
+    private_profile=internal
+  fi
   check_private_android_inputs
   source_args+=(--private-context "$AEGIS_ANDROID_PRIVATE_JOB/origin.json")
 else
@@ -220,7 +222,8 @@ fi
 verify_bundle_source_drivers() {
   if [[ -z "$product_top" ]]; then return 0; fi
   local driver
-  for driver in scripts/verify-build-source.py scripts/ci/candidate.py scripts/release-contract.py; do
+  for driver in scripts/verify-build-source.py scripts/ci/candidate.py scripts/release-contract.py \
+      scripts/ci/android_build_snapshot.py scripts/ci/android_cipd.py; do
     if [[ -L "$ROOT_DIR/$driver" ]] ||
         ! git -C "$product_top" show "${product_commit}:${rel_prefix}$driver" | cmp -s - "$ROOT_DIR/$driver"; then
       echo "Android App Bundle source driver differs from the producer commit: $driver" >&2
@@ -302,6 +305,14 @@ else
   profile_args="$default_args"
 fi
 
+apk_args_match() {
+  if (( has_profile_helper )); then
+    aegis_android_gn_args_match "$1" "$2"
+  else
+    gn_args_match "$1" "$2"
+  fi
+}
+
 cd "$SRC"
 if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
   # Replace any retained candidate graph from the old shared output before Ninja.
@@ -309,7 +320,7 @@ if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
   echo "Generating $OUT with $selected_profile…"
   "$GN" gen "$OUT" --args="$profile_args"
 elif [[ -f "$OUT/build.ninja" ]]; then
-  if ! gn_args_match <(printf '%s\n' "$profile_args") "$OUT/args.gn"; then
+  if ! apk_args_match <(printf '%s\n' "$profile_args") "$OUT/args.gn"; then
     echo "已有 Android 构建参数与当前配置不同；请先核对并重新生成，禁止沿用旧构建图。" >&2
     exit 1
   fi
@@ -321,20 +332,22 @@ if (( has_profile_helper )); then aegis_android_verify_gn_args "$OUT" "$selected
 
 echo "Building ${apk_targets[*]} at $OUT…"
 autoninja -C "$OUT" "${apk_targets[@]}"
-if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
-  gn_args_match <(printf '%s\n' "$profile_args") "$OUT/args.gn" || {
+if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]] || (( has_profile_helper )); then
+  apk_args_match <(printf '%s\n' "$profile_args") "$OUT/args.gn" || {
     echo 'Android APK build args changed or differ from the product template.' >&2
     exit 1
   }
-  if (( has_profile_helper )); then aegis_android_verify_gn_args "$OUT" "$selected_profile" "$GN"; fi
-  if [[ -n "$internal_profile" ]]; then
-    for apk in "$OUT/apks/ChromePublic.apk" "$OUT/apks/AegisAccessOptionsTest.apk"; do
-      if [[ -L "$OUT/apks" || -L "$apk" || ! -f "$apk" ]]; then
-        echo "Internal Android build did not produce $apk." >&2
-        exit 1
-      fi
-    done
-  fi
+fi
+if (( has_profile_helper )); then aegis_android_verify_gn_args "$OUT" "$selected_profile" "$GN"; fi
+if [[ -n "$internal_profile" ]]; then
+  for apk in "$OUT/apks/ChromePublic.apk" "$OUT/apks/AegisAccessOptionsTest.apk"; do
+    if [[ -L "$OUT/apks" || -L "$apk" || ! -f "$apk" ]]; then
+      echo "Internal Android build did not produce $apk." >&2
+      exit 1
+    fi
+  done
+fi
+if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
   android_apk_receipt seal "$SRC" "$OUT"
 fi
 echo "APK: $OUT/apks/ChromePublic.apk"

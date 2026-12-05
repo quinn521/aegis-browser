@@ -80,6 +80,83 @@ class CandidateTests(unittest.TestCase):
         self.addCleanup(environment.stop)
         os.environ.pop("CHROMIUM_ROOT", None)
 
+    @unittest.skipUnless(ci.os.name == 'posix', 'POSIX checkout cancellation')
+    def test_candidate_sigterm_during_verification_releases_only_its_own_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            lock = root / '.aegis-ci-lock'
+            previous = signal.getsignal(signal.SIGTERM)
+            with self.assertRaises(InterruptedError):
+                with ci.candidate_checkout(lock, False):
+                    os.kill(os.getpid(), signal.SIGTERM)
+            self.assertFalse(lock.exists())
+            self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+            lock.mkdir()
+            with self.assertRaises(FileExistsError):
+                with ci.candidate_checkout(lock, False):
+                    self.fail('entered another operation’s lock')
+            self.assertTrue(lock.is_dir())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux candidate subprocess supervisor')
+    def test_candidate_interrupt_waits_for_the_command_before_unlock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'worker.py').write_text("""
+import signal, time
+from pathlib import Path
+def stop(*args):
+    Path('stopping').touch()
+    while not Path('release').exists():
+        time.sleep(0.01)
+    raise SystemExit(143)
+signal.signal(signal.SIGTERM, stop)
+Path('started').touch()
+while not Path('release').exists():
+    time.sleep(0.01)
+""")
+            driver = """
+import candidate, sys
+from pathlib import Path
+root = Path.cwd()
+lock = root / '.aegis-ci-lock'
+lock.mkdir()
+try:
+    candidate.run([sys.executable, 'worker.py'], root, root / 'log', root, 0)
+finally:
+    lock.rmdir()
+"""
+            env = dict(os.environ, PYTHONPATH=str(Path(__file__).parent.resolve()))
+            with subprocess.Popen([sys.executable, '-c', driver], cwd=root, env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as launcher:
+                try:
+                    for name in ('started', 'stopping'):
+                        deadline = time.monotonic() + 10
+                        while not (root / name).exists() and time.monotonic() < deadline and launcher.poll() is None:
+                            time.sleep(0.02)
+                        self.assertTrue((root / name).is_file(), name)
+                        self.assertTrue((root / '.aegis-ci-lock').is_dir())
+                        if name == 'started':
+                            launcher.send_signal(signal.SIGINT)
+                finally:
+                    (root / 'release').touch()
+                    launcher.communicate(timeout=20)
+                self.assertNotEqual(launcher.returncode, 0)
+                self.assertFalse((root / '.aegis-ci-lock').exists())
+
+    @unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'POSIX supervisor signals')
+    def test_candidate_interrupt_during_supervisor_cleanup(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        with patch.object(ci.subprocess, 'Popen') as spawn:
+            process = spawn.return_value
+            def finish():
+                signal.raise_signal(signal.SIGTERM)
+                return 0
+            process.poll.side_effect = finish
+            with self.assertRaises(InterruptedError):
+                with ci.supervised_linux_command(['fixture'], None, None, None, ''):
+                    pass
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+
     def test_profile_stdout_is_separate_from_runner_diagnostics(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -141,7 +218,7 @@ class CandidateTests(unittest.TestCase):
 
     def android_config(self, root, source, **options):
         path = root / 'runner.json'
-        ci.write_json(path, {'sourceRoot': str(source), **options})
+        ci.write_json(path, {'sourceRoot': str(source), 'androidAdb': None, **options})
         path.chmod(0o644)
         return str(path)
 
@@ -757,7 +834,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 def git(_repo, *args):
                     return 'b' * 40 if args[-1].endswith(':v8') else 'c' * 40
 
-                with (patch.dict(ci.os.environ, {}, clear=True), patch.object(ci, 'product_status', return_value=''),
+                with (patch.dict(ci.os.environ, {'AEGIS_CI_CONFIG': 'fixture'}, clear=True), patch.object(ci, 'product_status', return_value=''),
                       patch.object(ci, 'read_build_config', return_value={'sourceRoot': str(src)}),
                       patch.object(ci, 'git', side_effect=git), patch.object(ci, 'apply_if_base'),
                       patch.object(ci, 'verify_tree', return_value='d' * 40),
@@ -2320,13 +2397,34 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 (archives / digest).write_bytes(data)
                 return name, digest, len(data)
 
+            def make_sysroot_tar():
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode='w:gz') as tf:
+                    payload = b'/* sysroot */\n'
+                    reg = tarfile.TarInfo('./usr/include/stdio.h')
+                    reg.size = len(payload)
+                    reg.mode = 0o644
+                    tf.addfile(reg, io.BytesIO(payload))
+                    dot = tarfile.TarInfo('./.clang-format')
+                    dot.size = 4
+                    dot.mode = 0o644
+                    tf.addfile(dot, io.BytesIO(b'---\n'))
+                    hard = tarfile.TarInfo('./usr/include/stdio_alias.h')
+                    hard.type = tarfile.LNKTYPE
+                    hard.linkname = 'usr/include/stdio.h'
+                    tf.addfile(hard)
+                data = buf.getvalue()
+                digest = hashlib.sha256(data).hexdigest()
+                (archives / digest).write_bytes(data)
+                return digest, len(data)
+
             clang_obj, clang_sha, clang_size = make_tar('Linux_x64/clang-llvmorg-fixture.tgz', 'bin/clang', '#!/bin/sh\n')
             rt_obj, rt_sha, rt_size = make_tar('Linux_x64/clangrt-builtins-fixture.tgz', 'lib/libclang_rt.a', 'rt\n')
             rust_obj, rust_sha, rust_size = make_tar('Linux_x64/rust-toolchain-fixture.tgz', 'bin/rustc', '#!/bin/sh\n')
             node_obj, node_sha, node_size = make_tar('20.0.0/node-linux-x64.tar.gz', 'bin/node', '#!/bin/sh\n')
             mod_obj, mod_sha, mod_size = make_zip('node_modules.zip', 'pkg/index.js', 'export default 1;\n')
             sysroot = dict(snapshots.LINUX_HOST_SYSROOT)
-            _, sys_sha, sys_size = make_tar('sysroot.tgz', 'usr/include/stdio.h', '/* sysroot */\n')
+            sys_sha, sys_size = make_sysroot_tar()
             sysroot.update(objectName=sys_sha, sha256=sys_sha, size=sys_size)
 
             deps_source = f"""
@@ -2367,6 +2465,14 @@ deps = {{
         'bucket': 'chromium-nodejs',
         'objects': [
             {{'object_name': {mod_obj!r}, 'sha256sum': {mod_sha!r}, 'size_bytes': {mod_size}, 'generation': 15}},
+        ],
+    }},
+    {sysroot['destination']!r}: {{
+        'dep_type': 'gcs',
+        'condition': 'checkout_linux and checkout_x64',
+        'bucket': {sysroot['bucket']!r},
+        'objects': [
+            {{'object_name': {sysroot['objectName']!r}, 'sha256sum': {sys_sha!r}, 'size_bytes': {sys_size}, 'generation': {sysroot['generation']}}},
         ],
     }},
 }}
@@ -2441,6 +2547,9 @@ deps = {{
                     job, admission=admission, browser=browser, product_commit=product_commit,
                     profile='apk', archives=archives)
                 snapshots.validate_gcs_receipt(gcs_receipt, admission, 'apk', job)
+                sysroot_dir = job / sysroot['destination']
+                self.assertTrue((sysroot_dir / '.clang-format').is_file())
+                self.assertTrue((sysroot_dir / 'usr/include/stdio.h').samefile(sysroot_dir / 'usr/include/stdio_alias.h'))
 
                 # Negative check: tampered private dependency file is rejected.
                 (job / 'src/third_party/fixture_dep/dep.txt').write_text('tampered\n')
