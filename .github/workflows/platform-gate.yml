@@ -94,7 +94,9 @@ jobs:
           node --test apps/browser/scripts/verify-android-agent-target_test.mjs apps/browser/scripts/android-agent-ui_test.mjs
           node apps/browser/scripts/write-build-identity.mjs --self-test
           bash apps/browser/scripts/package-android-guards_test.sh
+          bash apps/browser/scripts/android-build-profile_test.sh
           bash -n apps/browser/scripts/package-android.sh
+          bash -n apps/browser/scripts/build-android.sh
           python3 -B scripts/ci/check-android-platform-inputs.py
           python3 -B apps/browser/scripts/ci/android_cipd_test.py
           python3 -B apps/browser/scripts/ci/android_apk_test.py

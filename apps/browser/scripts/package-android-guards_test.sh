@@ -341,7 +341,7 @@ identity_site="$TEST_ROOT/identity-site"
 identity_src="$identity_site/src"
 identity_out="$identity_src/out/AegisAndroid"
 mkdir -p "$identity_browser"/{args,ci-pins,config,scripts/ci,patches-android/v8} "$identity_src/v8"
-cp "$SCRIPT_DIR"/{aegis-mac-app.mjs,apply-patches.sh,build-android.sh,common.sh,package-android.sh,patch-lineage.mjs,release-contract.py,status.sh,verify-build-source.py,write-build-identity.mjs} \
+cp "$SCRIPT_DIR"/{aegis-mac-app.mjs,android-build-profile.sh,apply-patches.sh,build-android.sh,common.sh,package-android.sh,patch-lineage.mjs,release-contract.py,status.sh,verify-build-source.py,write-build-identity.mjs} \
   "$identity_browser/scripts/"
 cp "$SCRIPT_DIR"/ci/{android_apk.py,android_build_snapshot.py,android_cipd.py,candidate.py} "$identity_browser/scripts/ci/"
 cp "$SCRIPT_DIR/../args/aegis-android.gn" "$identity_browser/args/"
@@ -509,6 +509,8 @@ case "$1" in
   gen)
     printf '%s\n' "${3#--args=}" > "$2/args.gn"
     printf '# rebuilt official graph\n' > "$2/build.ninja" ;;
+  args)
+    printf '%s\n' '[{"name":"aegis_android_internal_access_options","default":{"value":"false"}},{"name":"aegis_android_access_product_channel","default":{"value":"\"unknown\""}},{"name":"android_channel","default":{"value":"\"default\""}},{"name":"chrome_public_manifest_package","default":{"value":"\"com.gcsa.aegis\""}},{"name":"host_cpu","default":{"value":"\"x64\""}},{"name":"target_os","default":{"value":"\"android\""}},{"name":"target_cpu","default":{"value":"\"arm64\""}}]' ;;
   *) echo fixture-tool ;;
 esac
 TOOL
@@ -623,6 +625,15 @@ PY
 expect_failure 'Build accepted the isolated candidate output' 'safe physical direct child' \
   env CHROMIUM_ROOT="$identity_site" OUT_DIR="$identity_src/out/AegisAndroidCandidate" \
     PATH="$build_bin:$PATH" bash "$identity_browser/scripts/build-android.sh"
+expect_failure 'Default build accepted reserved internal Access Options output' 'safe physical direct child' \
+  env CHROMIUM_ROOT="$identity_site" OUT_DIR="$identity_src/out/AegisAndroidInternalAlpha" \
+    PATH="$build_bin:$PATH" bash "$identity_browser/scripts/build-android.sh"
+mkdir -p "$identity_src/out/AegisAndroidInternalAlpha/apks"
+cp "$TEST_ROOT/compiled.apk" "$identity_src/out/AegisAndroidInternalAlpha/apks/ChromePublic.apk"
+expect_failure 'Package accepted internal Access Options output' 'Internal Android Access Options outputs cannot be packaged' \
+  env -u CHROMIUM_SRC CHROMIUM_ROOT="$identity_site" OUT_DIR="$identity_src/out/AegisAndroidInternalAlpha" \
+    DIST_DIR="$TEST_ROOT/internal-package-dist" bash "$identity_browser/scripts/package-android.sh"
+rm -rf "$identity_src/out/AegisAndroidInternalAlpha"
 cp "$TEST_ROOT/historical.apk" "$identity_apk"
 expect_failure 'Package accepted modified APK despite the build receipt' 'does not match the build receipt' \
   identity_package "$TEST_ROOT/tampered-dist" --legacy-unbound-apk

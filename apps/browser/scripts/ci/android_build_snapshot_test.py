@@ -236,7 +236,8 @@ class SnapshotTests(unittest.TestCase):
         browser = product / 'apps/browser'
         drivers = Path(__file__).resolve().parents[2]
         for name in ('scripts/status.sh', 'scripts/common.sh', 'scripts/patch-lineage.mjs',
-                     'scripts/aegis-mac-app.mjs', 'scripts/apply-patches.sh', 'scripts/build-android.sh',
+                     'scripts/aegis-mac-app.mjs', 'scripts/android-build-profile.sh',
+                     'scripts/apply-patches.sh', 'scripts/build-android.sh',
                      'scripts/package-android.sh', 'scripts/write-build-identity.mjs', 'scripts/release-contract.py',
                      'scripts/verify-build-source.py',
                      'scripts/ci/android_apk.py', 'scripts/ci/android_build_snapshot.py', 'scripts/ci/android_cipd.py',

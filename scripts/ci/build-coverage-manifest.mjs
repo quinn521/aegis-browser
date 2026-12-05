@@ -163,6 +163,7 @@ try {
     'apps/browser/scripts/build_capacity.py',
     'apps/browser/scripts/build_processes.py',
     'apps/browser/scripts/bump-mac-product.py',
+    'apps/browser/scripts/check-android-candidate-version.py',
     'apps/browser/scripts/check-chromium-upstream.py',
     'apps/browser/scripts/check-keychain-upgrade.py',
     'apps/browser/scripts/ci/android_apk.py',

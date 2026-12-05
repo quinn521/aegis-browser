@@ -465,10 +465,11 @@ class PrivateSnapshotDelivery(unittest.TestCase):
         browser = product / 'apps/browser'
         for directory in (product, browser.parent, browser):
             directory.mkdir(mode=0o755)
-        inputs = ('CHROMIUM_VERSION', 'args/aegis-android.gn', 'scripts/build-android.sh',
-                  'scripts/common.sh', 'scripts/release-contract.py', 'scripts/verify-build-source.py',
-                  'scripts/ci/android_apk.py', 'scripts/ci/android_build_snapshot.py',
-                  'scripts/ci/android_cipd.py', 'scripts/ci/candidate.py')
+        inputs = ('CHROMIUM_VERSION', 'args/aegis-android.gn', 'scripts/android-build-profile.sh',
+                  'scripts/build-android.sh', 'scripts/common.sh', 'scripts/release-contract.py',
+                  'scripts/verify-build-source.py', 'scripts/ci/android_apk.py',
+                  'scripts/ci/android_build_snapshot.py', 'scripts/ci/android_cipd.py',
+                  'scripts/ci/candidate.py')
         for name in inputs:
             target = browser / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -526,6 +527,10 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                         'printf "source\n" >> "$TEST_EVENTS"; fi\n'
                         'exec "$TEST_PYTHON" -B "$@"'),
                     source / 'buildtools/linux64/gn': (
+                        'if [[ "$1" == args ]]; then\n'
+                        '  printf \'%s\\n\' \'[{"name":"aegis_android_internal_access_options","default":{"value":"false"}},{"name":"aegis_android_access_product_channel","default":{"value":"\\"unknown\\""}},{"name":"android_channel","default":{"value":"\\"default\\""}},{"name":"chrome_public_manifest_package","default":{"value":"\\"com.gcsa.aegis\\""}},{"name":"host_cpu","default":{"value":"\\"x64\\""}},{"name":"target_os","default":{"value":"\\"android\\""}},{"name":"target_cpu","default":{"value":"\\"arm64\\""}}]\'\n'
+                        '  exit 0\n'
+                        'fi\n'
                         '[[ "$#" == 3 && "$1" == gen && "$3" == --args=* ]]\n'
                         'printf "%s\n" "${3#--args=}" > "$2/args.gn"\n'
                         'printf "# fixture graph\n" > "$2/build.ninja"\n'
@@ -1530,9 +1535,59 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'three components'):
                     delivery.source_identity(root)
 
+    def test_bundle_shell_drivers_must_match_the_committed_checkout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scripts = root / 'apps/browser/scripts'
+            scripts.mkdir(parents=True)
+            drivers = [scripts / name for name in ('build-android.sh', 'android-build-profile.sh', 'common.sh')]
+            for driver in drivers:
+                driver.write_text('# committed shell driver\n')
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(root), *args], text=True).strip()
+            git('init', '-q')
+            git('add', 'apps/browser/scripts')
+            git('-c', 'user.name=CI test', '-c', 'user.email=ci@example.invalid',
+                'commit', '--no-gpg-sign', '-qm', 'Commit bundle drivers')
+            sha = git('rev-parse', 'HEAD')
+            delivery.verify_bundle_shell_drivers(root, sha)
+            for driver in drivers:
+                with self.subTest(driver=driver.name):
+                    git('update-index', '--skip-worktree', str(driver.relative_to(root)))
+                    driver.write_text('# uncommitted shell driver\n')
+                    self.assertEqual(git('status', '--porcelain'), '')
+                    with self.assertRaisesRegex(ValueError, f'producer commit: apps/browser/scripts/{driver.name}'):
+                        delivery.verify_bundle_shell_drivers(root, sha)
+                    driver.write_text('# committed shell driver\n')
+
     def test_emulated_arm64_bundle_uses_x64_host_tools(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
+            checkout = root / 'product'
+            browser = checkout / 'apps/browser'
+            (browser / 'scripts/ci').mkdir(parents=True)
+            (browser / 'args').mkdir()
+            repo_browser = delivery.ROOT / 'apps/browser'
+            for path in ('scripts/build-android.sh', 'scripts/android-build-profile.sh', 'scripts/common.sh',
+                         'scripts/verify-build-source.py', 'scripts/ci/android_apk.py',
+                         'scripts/ci/android_build_snapshot.py', 'scripts/ci/android_cipd.py',
+                         'scripts/ci/candidate.py', 'scripts/release-contract.py',
+                         'args/aegis-android.gn', 'CHROMIUM_VERSION'):
+                shutil.copyfile(repo_browser / path, browser / path)
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(checkout), *args], text=True).strip()
+            git('init', '--quiet')
+            git('add', 'apps/browser')
+            git('-c', 'user.name=CI test', '-c', 'user.email=ci@example.invalid',
+                'commit', '--no-gpg-sign', '-qm', 'Commit Android template')
+            source_sha = git('rev-parse', 'HEAD')
+            template = 'apps/browser/args/aegis-android.gn'
+            git('update-index', '--skip-worktree', template)
+            with (checkout / template).open('a') as args_file:
+                args_file.write('\nandroid_static_analysis = false # hidden-local-edit\n')
+            profile = 'apps/browser/scripts/android-build-profile.sh'
+            git('update-index', '--skip-worktree', profile)
+            (checkout / profile).write_text('echo fixture-working-profile >&2\nexit 99\n')
             chromium = root / 'chromium'
             chromium.mkdir(mode=0o755)
             (chromium / 'src').mkdir(mode=0o755)
@@ -1542,37 +1597,100 @@ class DeliveryCommandMatrix(unittest.TestCase):
             depot.mkdir()
             commands = {
                 'uname': '#!/bin/bash\nif [[ "$1" == "-s" ]]; then echo Linux; else echo "$TEST_HOST_ARCH"; fi\n',
-                'python3': '#!/bin/bash\nif [[ "$1" == */verify-build-source.py ]]; then exit 0; fi\n'
+                'python3': '#!/bin/bash\n'
+                           'if [[ "$1" == */verify-build-source.py ]]; then\n'
+                           '  if [[ -f "$TEST_GN_ARGS" ]]; then\n'
+                           '    [[ "${TEST_SOURCE_DRIFT:-}" != 1 ]] || exit 1\n'
+                           '  fi\n'
+                           '  exit 0\n'
+                           'fi\n'
                            'exec "$TEST_PYTHON" "$@"\n',
-                'gn': '#!/bin/bash\nprintf "%s\n" "$3" > "$TEST_GN_ARGS"\n',
-                'autoninja': '#!/bin/bash\nexit 0\n',
+                'gn': '#!/bin/bash\n'
+                      'case "$1" in\n'
+                      '  format) test "$2" = --stdin && cat ;;\n'
+                      '  gen) printf "%s\n" "${3#--args=}" > "$TEST_GN_ARGS" && cp "$TEST_GN_ARGS" "$2/args.gn" ;;\n'
+                      '  args)\n'
+                      '    cpu=arm64\n'
+                      '    if [[ "$TEST_HOST_ARCH" == x86_64 ]] || grep -Fxq \'host_cpu = "x64"\' "$TEST_GN_ARGS"; then\n'
+                      '      cpu=x64\n'
+                      '    fi\n'
+                      '    effective="$TEST_GN_EFFECTIVE_ARGS"\n'
+                      '    if [[ "${TEST_EFFECTIVE_DRIFT:-}" == 1 && -f "$2/ninja-completed" ]]; then\n'
+                      '      effective="$(sed \'s/"false"/"true"/\' <<< "$effective")"\n'
+                      '    fi\n'
+                      '    printf "%s\n" "$effective" | sed "s/FIXTURE_HOST_CPU/$cpu/g" ;;\n'
+                      '  *) exit 2 ;;\n'
+                      'esac\n',
+                'autoninja': '#!/bin/bash\n'
+                             'test "$1" = -C && test "$3" = chrome_public_bundle || exit 95\n'
+                             'if [[ "${TEST_ARGS_DRIFT:-}" == 1 ]]; then\n'
+                             '  printf \'android_override_version_code = "999"\\n\' >> "$2/args.gn"\n'
+                             'fi\n'
+                             'mkdir -p "$2/apks" && echo fixture-aab > "$2/apks/ChromePublic.aab"\n'
+                             'touch "$2/ninja-completed"\n',
             }
             for name, contents in commands.items():
                 path = chromium / 'src/buildtools/linux64/gn' if name == 'gn' else depot / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(contents)
                 path.chmod(0o755)
+            effective_args = json.dumps([
+                {'name': 'aegis_android_internal_access_options', 'default': {'value': 'false'}},
+                {'name': 'aegis_android_access_product_channel', 'default': {'value': '"unknown"'}},
+                {'name': 'android_channel', 'default': {'value': '"default"'}},
+                {'name': 'chrome_public_manifest_package', 'default': {'value': '"com.gcsa.aegis"'}},
+                {'name': 'host_cpu', 'default': {'value': '"FIXTURE_HOST_CPU"'}},
+                {'name': 'target_os', 'default': {'value': '"android"'}},
+                {'name': 'target_cpu', 'default': {'value': '"arm64"'}},
+            ])
             for run_id, arch, experimental, allowed, expected in (
                     ('41', 'aarch64', 'true', '', True),
                     ('42', 'arm64', 'true', '', True),
                     ('43', 'x86_64', 'true', '', False),
-                    ('44', 'aarch64', '', '1', False)):
+                    ('44', 'aarch64', '', '1', True)):
                 with self.subTest(arch=arch, experimental=experimental):
                     captured = root / f'gn-{run_id}.txt'
                     env = {**os.environ, 'CHROMIUM_ROOT': str(chromium), 'DEPOT_TOOLS_DIR': str(depot),
                            'PATH': str(depot) + os.pathsep + os.environ['PATH'], 'TEST_HOST_ARCH': arch,
-                           'TEST_GN_ARGS': str(captured), 'AEGIS_ANDROID_EXPERIMENTAL_ARM64': experimental,
+                           'TEST_GN_ARGS': str(captured), 'TEST_GN_EFFECTIVE_ARGS': effective_args,
+                           'AEGIS_ANDROID_EXPERIMENTAL_ARM64': experimental,
                            'AEGIS_ANDROID_ALLOW_ARM64_HOST': allowed, 'AEGIS_ANDROID_MIN_FREE_GB': '0',
                            'TEST_PYTHON': sys.executable,
                            'AEGIS_ANDROID_VERSION_NAME': '0.8.0', 'AEGIS_ANDROID_VERSION_CODE': '1',
-                           'GITHUB_RUN_ID': run_id, 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': SHA,
+                           'GITHUB_RUN_ID': run_id, 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': source_sha,
                            'OUT_DIR': str(chromium / 'src/out' / f'AegisAndroidDelivery-{run_id}-1')}
-                    subprocess.run(['bash', str(delivery.ROOT / 'apps/browser/scripts/build-android.sh'),
+                    subprocess.run(['bash', str(browser / 'scripts/build-android.sh'),
                                     '--app-bundle', 'alpha'], env=env, check=True, capture_output=True, text=True)
                     args = captured.read_text()
                     self.assertEqual('host_cpu = "x64"' in args, expected)
                     self.assertIn('android_override_version_name = "0.8.0"', args)
                     self.assertIn('android_override_version_code = "1"', args)
+                    self.assertNotIn('hidden-local-edit', args)
+                    self.assertNotIn('android_static_analysis = false', args)
+
+            for run_id, switch, diagnostic in (
+                    ('45', 'TEST_SOURCE_DRIFT', 'Android App Bundle source changed during compilation.'),
+                    ('46', 'TEST_ARGS_DRIFT', 'Android App Bundle GN arguments changed during compilation.'),
+                    ('47', 'TEST_EFFECTIVE_DRIFT', 'aegis_android_internal_access_options = false')):
+                drift_env = {**env, switch: '1', 'TEST_GN_ARGS': str(root / f'gn-{run_id}.txt'),
+                             'GITHUB_RUN_ID': run_id,
+                             'OUT_DIR': str(chromium / 'src/out' / f'AegisAndroidDelivery-{run_id}-1')}
+                drift = subprocess.run(['bash', str(browser / 'scripts/build-android.sh'), '--app-bundle', 'alpha'],
+                                       env=drift_env, capture_output=True, text=True)
+                self.assertEqual(drift.returncode, 1, drift.stderr)
+                self.assertIn(diagnostic, drift.stderr)
+
+            verifier_path = 'apps/browser/scripts/verify-build-source.py'
+            git('update-index', '--skip-worktree', verifier_path)
+            with (checkout / verifier_path).open('a') as verifier_script:
+                verifier_script.write('\n# hidden verifier change\n')
+            busy_out = chromium / 'src/out/AegisAndroidDelivery-48-1'
+            busy_env = {**env, 'TEST_GN_ARGS': str(root / 'gn-48.txt'), 'OUT_DIR': str(busy_out), 'GITHUB_RUN_ID': '48'}
+            modified = subprocess.run(['bash', str(browser / 'scripts/build-android.sh'), '--app-bundle', 'alpha'],
+                                      env=busy_env, capture_output=True, text=True)
+            self.assertEqual(modified.returncode, 1, modified.stderr)
+            self.assertIn('Android App Bundle source driver differs from the producer commit', modified.stderr)
+            self.assertFalse(busy_out.exists())
 
     def test_compile_handoff_only_signs_verified_bytes_from_this_run(self):
         with tempfile.TemporaryDirectory() as temp:

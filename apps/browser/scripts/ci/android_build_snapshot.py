@@ -64,7 +64,25 @@ _PINNED_EXECUTABLES = {}
 
 
 def active_git_executable():
-    return _PINNED_EXECUTABLES.get('git', 'git')
+    pinned = _PINNED_EXECUTABLES.get('git')
+    if pinned:
+        return pinned
+    try:
+        return trusted_executable('git')
+    except ValueError:
+        if sys.platform != 'darwin':
+            raise
+        found = shutil.which('git')
+        if not found:
+            raise
+        target = Path(found).resolve(strict=True)
+        metadata = target.stat()
+        if (stat.S_ISREG(metadata.st_mode) and metadata.st_uid in {0, os.getuid(), os.geteuid()}
+                and not (metadata.st_mode & 0o022)
+                and any(target.is_relative_to(Path(prefix))
+                        for prefix in ('/Applications/Xcode.app/', '/Library/Developer/'))):
+            return str(target)
+        raise
 
 
 def snapshot_git(repository, *arguments, input=None):
@@ -232,6 +250,8 @@ def donor_git(root, directory, source, relative, entry):
         if any(os.fstat(fd).st_uid != os.geteuid() for fd in (directory, git_dir)):
             operator_env = {key: value for key, value in env.items() if not key.startswith('GIT_')}
             trust = scoped_git_trust(source / relative, git_bin, operator_env)
+            if len(trust) == 2 and relative not in (Path(), Path('v8')):
+                trust = scoped_git_trust(source, git_bin, operator_env)
             if len(trust) == 2:
                 raise ValueError(f'Git requires an exact safe.directory grant: {source / relative}')
         options = {'env': env, 'pass_fds': (git_dir,)}
@@ -429,6 +449,69 @@ def copy_generated_files(root, job, admission, reserve):
             staged.rename(target)
 
 
+def _destination_holds_only_tracked_source(job, rel_path):
+    target = job / rel_path
+    if target.parent.resolve() != target.parent:
+        return False
+    if not os.path.lexists(target):
+        return True
+    rel_posix = Path(rel_path).as_posix()
+    if (not rel_posix.startswith('src/') or target.is_symlink() or not target.is_dir()
+            or target.resolve() != target or not (job / 'src/.git').exists()):
+        return False
+    sub_prefix = rel_posix.removeprefix('src/')
+    raw = snapshot_git(job / 'src', 'ls-tree', '-rz', 'HEAD', '--', sub_prefix)
+    tracked_files = set()
+    tracked_dirs = set()
+    for row in (item for item in raw.split(b'\0') if item):
+        meta, path_bytes = row.split(b'\t', 1)
+        _, kind, _ = meta.split()
+        full_rel = os.fsdecode(path_bytes)
+        if kind != b'blob' or not full_rel.startswith(sub_prefix + '/'):
+            return False
+        sub_rel = Path(full_rel).relative_to(sub_prefix).as_posix()
+        tracked_files.add(sub_rel)
+        for parent in Path(sub_rel).parents:
+            if parent.as_posix() != '.':
+                tracked_dirs.add(parent.as_posix())
+    if not tracked_files:
+        return False
+    actual_files = set()
+    actual_dirs = set()
+    pending = list(target.iterdir())
+    while pending:
+        item = pending.pop()
+        sub_rel = item.relative_to(target).as_posix()
+        st = item.lstat()
+        if stat.S_ISDIR(st.st_mode):
+            actual_dirs.add(sub_rel)
+            pending.extend(item.iterdir())
+        else:
+            actual_files.add(sub_rel)
+    return actual_files == tracked_files and actual_dirs == tracked_dirs
+
+
+def _merge_staged_tool_directory(staged_dir, target_dir, *, reserve):
+    target_dir.chmod(0o700)
+    for child in sorted(staged_dir.iterdir()):
+        dest = target_dir / child.name
+        child_stat = child.lstat()
+        if stat.S_ISDIR(child_stat.st_mode):
+            if os.path.lexists(dest):
+                dest_stat = dest.lstat()
+                if not stat.S_ISDIR(dest_stat.st_mode):
+                    raise ValueError(f'Private CIPD directory collides with tracked source file: {dest}')
+                _merge_staged_tool_directory(child, dest, reserve=reserve)
+            else:
+                staging_space(target_dir, reserve, entries=1)
+                child.rename(dest)
+        else:
+            if os.path.lexists(dest):
+                raise ValueError(f'Private CIPD file collides with tracked source entry: {dest}')
+            staging_space(target_dir, reserve, entries=1)
+            child.rename(dest)
+
+
 def create_snapshot(site, parent, *, profile='apk', minimum_free_gib=80, admission=None, descriptor=8):
     """Return a retained private copy. Callers must verify it before compiling."""
     site = Path(site).resolve(strict=True)
@@ -466,8 +549,7 @@ def create_snapshot(site, parent, *, profile='apk', minimum_free_gib=80, admissi
         copy_source(source, job / 'src', reserve=reserve, lineages=lineages, dependencies=dependencies,
                     source_fd=root, expected_head=donor_head)
         for path in payloads:
-            target = job / path
-            if target.parent.resolve() != target.parent or os.path.lexists(target):
+            if not _destination_holds_only_tracked_source(job, path):
                 raise ValueError(f'Tracked source overlaps a private tool destination: {path}')
         copy_generated_files(root, job, admission, reserve)
         copy_regular('.gclient', job / '.gclient', reserve=reserve, parent=site_fd)
@@ -817,7 +899,7 @@ def require_unused_output(site, output, parent):
                              'directly below src/out, for example AegisAndroid-2')
 
 
-def resolve_private_identity(site, output, parent, *, descriptor=8):
+def resolve_private_identity(site, output, parent, *, descriptor=8, allowed_profiles=('apk',)):
     """Resolve selectors through live protected provenance, never supplied JSON."""
     held_mode = site_lock_mode(site, descriptor)  # Inspect only; never convert the lease.
     # Identity callers must use the stable selector passed to the registry.
@@ -828,7 +910,7 @@ def resolve_private_identity(site, output, parent, *, descriptor=8):
     job = Path(record['job'])
     origin = read_private_context(job)
     inputs = record['verified']
-    if inputs.get('profile') != 'apk':
+    if inputs.get('profile') not in allowed_profiles:
         raise ValueError('Private input verification belongs to another profile')
     revalidate_private_inputs(job, inputs, descriptor=descriptor, retained_site=site,
                               recorded_site=Path(record['site']))
@@ -1185,7 +1267,7 @@ def seal_private_inputs(job, inputs):
 def require_product_verifier():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     driver_path = trusted_program(Path(__file__).with_name('candidate.py'))
-    driver = runpy.run_path(driver_path)
+    driver = runpy.run_path(driver_path, init_globals={'_PINNED_GIT_EXECUTABLE': active_git_executable()})
     methods = ('git', 'admit_android_sync', 'verify_android_private_deps', 'verify_android_private_gcs')
     version = driver.get('ANDROID_PRIVATE_INPUTS_API')
     if type(version) is not int or version != 2 or not all(callable(driver.get(name)) for name in methods):
@@ -1630,7 +1712,7 @@ def verify_private_inputs(job, site, verified, profile):
     sealed_tools = {}
     for relative in roots:
         target = job / relative
-        if target.parent.resolve() != target.parent or os.path.lexists(target):
+        if not _destination_holds_only_tracked_source(job, relative):
             raise ValueError(f'Expected an empty private CIPD destination: {target}')
     reference = os.environ.get('AEGIS_ANDROID_CIPD_ARCHIVES')
     client = private_cipd_client()
@@ -1662,9 +1744,15 @@ def verify_private_inputs(job, site, verified, profile):
         for relative in sorted(roots):
             if any(parent in roots for parent in relative.parents):
                 continue
-            target = private_member(job, relative, reserve=reserve)
-            staging_space(target.parent, reserve, entries=1)
-            (tools / relative).rename(target)
+            existing_target = job / relative
+            if os.path.lexists(existing_target):
+                if not _destination_holds_only_tracked_source(job, relative):
+                    raise ValueError(f'Expected an empty private CIPD destination: {existing_target}')
+                _merge_staged_tool_directory(tools / relative, existing_target, reserve=reserve)
+            else:
+                target = private_member(job, relative, reserve=reserve)
+                staging_space(target.parent, reserve, entries=1)
+                (tools / relative).rename(target)
     require_free_space(job, reserve)
     gcs_reference = os.environ.get('AEGIS_ANDROID_GCS_ARCHIVES')
     gcs = driver['verify_android_private_gcs'](job, admission=admission, browser=browser,
@@ -1799,6 +1887,17 @@ def run_build(site, output, parent, command):
         job = create_snapshot(site, parent, profile=profile,
                               minimum_free_gib=int(os.environ.get('AEGIS_ANDROID_MIN_FREE_GB', '80')),
                               admission=admission)
+        if (isinstance(admission, dict) and isinstance(driver, dict)
+                and admission.get('donorHead') == admission.get('chromiumBase')
+                and 'committed_android_inputs' in driver and 'apply_if_base' in driver):
+            supervisor_path = browser / 'scripts/build_processes.py'
+            supervisor = supervisor_path.read_text(encoding='utf-8') if supervisor_path.is_file() else None
+            with driver['committed_android_inputs'](browser, admission['productCommit']) as (pin, patches):
+                driver['apply_if_base'](job / 'src', pin['commit'], patches,
+                                        job / 'chromium-patches.log', site_fd=8, supervisor=supervisor)
+                v8_base = snapshot_git(job / 'src', 'rev-parse', pin['commit'] + ':v8').decode().strip()
+                driver['apply_if_base'](job / 'src/v8', v8_base, patches / 'v8',
+                                        job / 'v8-patches.log', site_fd=8, supervisor=supervisor)
         private_out = job / 'src/out' / relative
         sys.path.insert(0, str(browser / 'scripts'))
         verifier = runpy.run_path(str(browser / 'scripts/verify-build-source.py'))
