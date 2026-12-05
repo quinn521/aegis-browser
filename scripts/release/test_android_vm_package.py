@@ -42,6 +42,7 @@ class VmHandoffTests(unittest.TestCase):
             jar = home / 'tools/bundletool.jar'
             jar.parent.mkdir()
             jar.write_bytes(b'fixture-tool')
+            jar.chmod(0o644)
             final = home / 'sealed-alpha/1'
             final.mkdir(parents=True, mode=0o700)
             final.parent.chmod(0o700)

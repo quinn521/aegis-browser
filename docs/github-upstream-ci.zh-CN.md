@@ -73,6 +73,8 @@ Mac 大规格机器公布存储仍为 14 GB，完整 Mac 构建暂沿用现有�
 
 Windows 使用相应 Windows 路径，Android 使用 Linux 路径。`minFreeGiB` 不得小于 30；监测低于阈值时中止进程树，保留文件。`.aegis-ci-lock` 位于源码父目录；已有锁时直接停止，只有确认原进程已退出才能由维护者处理遗留锁。源码目录必须由此 runner 独占，不能与本地构建或另一任务同时使用。
 
+Android runner 的配置文件须由 root 或构建账号持有，且仅属主可写。`sourceRoot` 指向站点的物理 `src`，构建在站点锁内核对其身份。同账号站点将候选编译产物写入 `src/out/AegisAndroidCandidate`，构建号继续读写 `src/out/AegisAndroid/.aegis-ci/build-number.json`。
+
 三个 runner 在线且接受对应标签、依赖与验收程序均准备好后，才将仓库变量 `AEGIS_BUILD_RUNNERS_READY` 设为 `true`。变量不存在时工作流前置检查明确失败，不会无限等待不存在的机器。
 
 ## 各平台版本与补丁

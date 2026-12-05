@@ -4,15 +4,25 @@ import json
 from pathlib import Path
 import sys
 
-from ci.candidate import BROWSER, git, verify_tree
+from ci.candidate import BROWSER, git, verify_repository_indexes, verify_tree
 
 
-def verify_source(source, browser=BROWSER, platform='desktop'):
-    source = Path(source).resolve(strict=True)
+def verify_source(source, browser=BROWSER, platform='desktop', *, private_context=None):
+    source = Path(source)
     browser = Path(browser).resolve(strict=True)
-    for repository in (source, source / 'v8'):
-        if Path(git(repository, 'rev-parse', '--show-toplevel')).resolve() != repository:
-            raise ValueError('构建依赖缺少独立 Git 来源，不能借用父仓库身份：' + str(repository))
+    if private_context is not None:
+        from ci.android_build_snapshot import check_snapshot_lease, read_private_context
+        if platform != 'android':
+            raise ValueError('Private Android context requires the Android verifier')
+        if source != source.resolve(strict=True):
+            raise ValueError('Private verification requires the physical Android source path')
+        context = read_private_context(source.parent)
+        if context != private_context:
+            raise ValueError('Private verification context differs from its build-owned record')
+        check_snapshot_lease(source.parent, source, 8)
+    else:
+        source = source.resolve(strict=True)
+    verify_repository_indexes(source, android=platform == 'android')
     if platform == 'android':
         pin = json.loads((browser / 'ci-pins/android.json').read_text())
         base = pin['commit']
@@ -54,9 +64,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--platform', choices=['desktop', 'android'], default='desktop')
+    parser.add_argument('--private-context', type=Path)
     args = parser.parse_args()
     try:
-        print(json.dumps(verify_source(args.source, platform=args.platform), ensure_ascii=False, indent=2))
+        context = json.loads(args.private_context.read_bytes()) if args.private_context is not None else None
+        print(json.dumps(verify_source(args.source, platform=args.platform, private_context=context), ensure_ascii=False, indent=2))
     except Exception as error:
         print('构建前源码核对未通过：' + str(error), file=sys.stderr)
         sys.exit(1)

@@ -193,6 +193,47 @@ git -C "$nested_v8" format-patch --stdout -1 HEAD > \
 git -C "$nested_v8" reset -q --hard "$nested_v8_base"
 printf '%s\n' '0001-v8-fixture.patch' > "$nested_v8_patch_dir/series"
 
+# A foreign V8 checkout can be clean and have the expected gitlink. It
+# must be rejected before either the Chromium or the V8 commit changes.
+foreign_v8="$fixture_root/other-site/src/v8"
+mkdir -p "$(dirname "$foreign_v8")"
+git clone -q "$nested_v8" "$foreign_v8"
+configure_repo "$foreign_v8"
+mv "$nested_v8" "$nested_chromium_root/original-v8"
+ln -s "$foreign_v8" "$nested_v8"
+if run_apply "$nested_chromium_root" "$nested_patch_dir" "$nested_patch_dir/series" "$nested_base_file" \
+    > "$fixture_root/redirected-v8.log" 2>&1; then
+  echo 'Foreign V8 symlink accepted for patching' >&2
+  exit 1
+fi
+assert_eq "$nested_base_sha" "$(git -C "$nested_src" rev-parse HEAD)" "Chromium changed before V8 ownership passed"
+assert_eq "$nested_v8_base" "$(git -C "$foreign_v8" rev-parse HEAD)" "Foreign V8 changed"
+unlink "$nested_v8"
+mv "$nested_chromium_root/original-v8" "$nested_v8"
+if [[ "$(uname -s)" == Linux ]] && command -v unshare >/dev/null && unshare --mount --propagation private true 2>/dev/null; then
+  unshare --mount --propagation private bash -s -- "$SCRIPT_UNDER_TEST" "$nested_chromium_root" "$nested_patch_dir" \
+    "$nested_base_file" "$foreign_v8" "$fixture_root/bound-v8.log" <<'V8_MOUNT'
+set -euo pipefail
+mount --bind "$5" "$2/src/v8"
+if CHROMIUM_ROOT="$2" AEGIS_PATCH_DIR="$3" AEGIS_SERIES_FILE="$3/series" AEGIS_COMMIT_FILE="$4" bash "$1" > "$6" 2>&1; then
+  echo 'Foreign V8 bind accepted for patching' >&2
+  exit 1
+fi
+grep -F 'V8 checkout' "$6"
+umount "$2/src/v8"
+mkdir -p "$2/src/chrome"
+mount --bind "$5" "$2/src/chrome"
+if CHROMIUM_ROOT="$2" bash "$(dirname "$1")/seed-webui-patch.sh" > "$6.chrome" 2>&1; then
+  echo 'Foreign chrome bind accepted by the WebUI patch writer' >&2
+  exit 1
+fi
+grep -F 'mounted from outside' "$6.chrome"
+[[ ! -e "$5/browser" ]]
+V8_MOUNT
+  assert_eq "$nested_base_sha" "$(git -C "$nested_src" rev-parse HEAD)" "Chromium changed under a V8 bind"
+  assert_eq "$nested_v8_base" "$(git -C "$foreign_v8" rev-parse HEAD)" "Bound V8 changed"
+fi
+
 run_apply "$nested_chromium_root" "$nested_patch_dir" \
   "$nested_patch_dir/series" "$nested_base_file" >/dev/null
 assert_eq 1 \

@@ -1,22 +1,104 @@
 """真实小型 Git 仓库验证源码门禁，不启动 Chromium 编译。"""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess  # nosec B404 - 使用参数数组且不启用 shell。
+import sys
 import tempfile
 import unittest
+
+from ci.candidate import candidate_checkout
 
 spec = importlib.util.spec_from_file_location('verify_source', Path(__file__).with_name('verify-build-source.py'))
 check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check)
 
+_FAST_GIT_TEMP = None
+_ORIGINAL_MODULE_PATH = None
+
+
+def _resolve_darwin_native_git():
+    try:
+        found = subprocess.check_output(['xcrun', '--find', 'git'], text=True, stderr=subprocess.DEVNULL).strip()
+        if found and Path(found).is_file() and os.access(found, os.X_OK):
+            return found
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for candidate in ('/Applications/Xcode.app/Contents/Developer/usr/bin/git',
+                      '/Library/Developer/CommandLineTools/usr/bin/git'):
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def setUpModule():
+    global _FAST_GIT_TEMP, _ORIGINAL_MODULE_PATH
+    if sys.platform != 'darwin':
+        return
+    found = _resolve_darwin_native_git()
+    if not found:
+        return
+    _FAST_GIT_TEMP = tempfile.TemporaryDirectory(prefix='aegis-fast-git-')
+    bin_dir = Path(_FAST_GIT_TEMP.name)
+    bin_dir.chmod(0o700)
+    (bin_dir / 'git').symlink_to(found)
+    _ORIGINAL_MODULE_PATH = os.environ.get('PATH')
+    os.environ['PATH'] = f'{bin_dir}{os.pathsep}{_ORIGINAL_MODULE_PATH}' if _ORIGINAL_MODULE_PATH else str(bin_dir)
+
+
+def tearDownModule():
+    global _FAST_GIT_TEMP, _ORIGINAL_MODULE_PATH
+    if _ORIGINAL_MODULE_PATH is not None:
+        os.environ['PATH'] = _ORIGINAL_MODULE_PATH
+        _ORIGINAL_MODULE_PATH = None
+    elif _FAST_GIT_TEMP is not None:
+        os.environ.pop('PATH', None)
+    if _FAST_GIT_TEMP is not None:
+        _FAST_GIT_TEMP.cleanup()
+        _FAST_GIT_TEMP = None
+
 
 class SourceTests(unittest.TestCase):
+    def test_private_verifier_cli_imports_in_a_clean_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / 'src'
+            source.mkdir()
+            context = root / 'context.json'
+            context.write_text('{}')
+            (root / 'origin.json').write_text('{"different": true}')
+            environment = {name: os.environ[name] for name in ('PATH', 'TMPDIR', 'SYSTEMROOT') if name in os.environ}
+            environment['PYTHONDONTWRITEBYTECODE'] = '1'
+            for platform, expected in (
+                    ('android', 'Private verification context differs from its build-owned record'),
+                    ('desktop', 'Private Android context requires the Android verifier')):
+                with self.subTest(platform=platform):
+                    result = subprocess.run(
+                        [sys.executable, '-B', str(Path(__file__).with_name('verify-build-source.py').resolve()),
+                         '--source', str(source), '--platform', platform, '--private-context', str(context)],
+                        cwd=root, env=environment, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(expected, result.stderr)
+                    self.assertNotIn('ModuleNotFoundError', result.stderr)
+                    self.assertNotIn('No module named', result.stderr)
+            if os.name == 'posix':
+                # Matching context enters the real lease checker: a public job
+                # directory must fail its ownership/mode gate in this process.
+                (root / 'origin.json').write_text(context.read_text())
+                root.chmod(0o755)
+                result = subprocess.run(
+                    [sys.executable, '-B', str(Path(__file__).with_name('verify-build-source.py').resolve()),
+                     '--source', str(source), '--platform', 'android', '--private-context', str(context)],
+                    cwd=root, env=environment, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('Use a private job directory for tool snapshots', result.stderr)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        root = Path(self.temp.name)
+        root = Path(self.temp.name).resolve()
         self.src = root / 'src'
         self.browser = root / 'browser'
         self.src.mkdir()
@@ -88,6 +170,23 @@ class SourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '源码与本次候选补丁不一致'):
             check.verify_source(self.src, self.browser, platform='android')
         self.assertEqual((self.src / 'value').read_text(), 'unrelated Android source\n')
+
+    def test_android_rejects_hidden_worktree_changes_in_chromium_and_v8(self):
+        self.prepare_android()
+        for repo in (self.src, self.src / 'v8'):
+            for flag in ('skip-worktree', 'assume-unchanged'):
+                with self.subTest(repo=repo, flag=flag):
+                    self.git(repo, 'update-index', '--' + flag, '--', 'value')
+                    (repo / 'value').write_text('local edit\n')
+                    self.assertEqual(self.git(repo, 'status', '--porcelain', '--ignore-submodules=all'), '')
+                    with self.assertRaisesRegex(ValueError, 'source index'):
+                        check.verify_source(self.src, self.browser, platform='android')
+                    with (self.assertRaisesRegex(ValueError, 'source index'),
+                          candidate_checkout(self.src.parent / '.aegis-ci-lock', True, source=self.src)):
+                        self.fail('candidate admitted a hidden index entry before patch application')
+                    self.assertEqual((repo / 'value').read_text(), 'local edit\n')
+                    self.git(repo, 'update-index', '--no-' + flag, '--', 'value')
+                    self.git(repo, 'restore', '--', 'value')
 
     def test_android_rejects_wrong_v8(self):
         self.prepare_android()

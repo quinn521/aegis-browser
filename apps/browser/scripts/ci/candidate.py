@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """专用构建机的三平台候选流程；失败保留源码、产物及日志。"""
 import argparse
+from contextlib import contextmanager, nullcontext
 import datetime as dt
+from functools import partial
 import hashlib
 import importlib.util
 import json
@@ -10,6 +12,7 @@ from pathlib import Path
 import platform
 import plistlib
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -24,6 +27,9 @@ PLATFORMS = {
     'android': ('Android', 'Linux', {'amd64', 'x86_64'}, 'aegis-android.gn', 'AegisAndroid'),
 }
 REQUIRED_CHECKS = {'native_tests', 'browser_smoke', 'actor_permissions', 'v8_security_regressions'}
+# The candidate builds both the product APK and the native test APK.
+ANDROID_CANDIDATE_PROFILE = 'internal'
+ANDROID_CANDIDATE_OUTPUT = 'AegisAndroidCandidate'
 
 spec = importlib.util.spec_from_file_location('release_contract', BROWSER / 'scripts/release-contract.py')
 contract = importlib.util.module_from_spec(spec)
@@ -80,20 +86,43 @@ def product_status(root):
     return git(root, 'status', '--porcelain', '--', '.', ':(exclude)ci-evidence')
 
 
-def series(directory):
-    names = [s.strip() for s in (directory / 'series').read_text().splitlines()
+def series_names(contents):
+    names = [s.strip() for s in contents.splitlines()
              if s.strip() and not s.lstrip().startswith('#')]
     if not names or len(names) != len(set(names)):
         raise ValueError('补丁列表为空或重复')
     for name in names:
         if Path(name).name != name or '..' in name or '\\' in name:
             raise ValueError('不安全的补丁路径：' + name)
+    return names
+
+
+def series(directory):
+    names = series_names((directory / 'series').read_text())
+    for name in names:
         if not (directory / name).is_file():
             raise ValueError('补丁不存在：' + name)
     return names
 
 
-def apply_if_base(src, base, patches, log):
+def verify_repository_indexes(source, *, android):
+    if android:
+        guard = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+        guard['require_patch_v8'](source.parent, source / 'v8')
+    for repository in (source, source / 'v8'):
+        query = guard['source_query'](repository, 'git') if android else lambda *args: git(repository, *args)
+        if Path(query('rev-parse', '--show-toplevel')).resolve() != repository:
+            raise ValueError('构建依赖缺少独立 Git 来源，不能借用父仓库身份：' + str(repository))
+        if android:
+            # ls-files -v marks skip-worktree with S and assume-unchanged with lowercase.
+            # Without -z, Git quotes paths containing newlines and other special bytes.
+            entries = query('-c', 'core.quotePath=true', 'ls-files', '-v')
+            for entry in entries.splitlines():
+                if not entry.startswith('H '):
+                    raise ValueError(f'Android source index must expose all tracked files: {repository}: {entry}')
+
+
+def apply_if_base(src, base, patches, log, *, site_fd=None):
     """只在干净官方基线上首次应用补丁；冲突保留 git am 现场。"""
     if git(src, 'status', '--porcelain', '--ignore-submodules=all'):
         raise ValueError('源码不干净，禁止覆盖补丁冲突现场')
@@ -108,7 +137,7 @@ def apply_if_base(src, base, patches, log):
             # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
             result = subprocess.run([git_executable(), '-C', str(src), '-c', 'user.name=Aegis CI',  # nosec B603
                 '-c', 'user.email=aegis-ci@users.noreply.github.com', 'am', '--3way', str(patches / name)],
-                stdout=output, stderr=subprocess.STDOUT, shell=False)
+                stdout=output, stderr=subprocess.STDOUT, shell=False, pass_fds=() if site_fd is None else (site_fd,))
             if result.returncode:
                 raise RuntimeError('补丁冲突已保留：' + name)
 
@@ -118,7 +147,16 @@ def verify_tree(src, base, patches):
     offline_env = dict(os.environ, GIT_NO_LAZY_FETCH='1')
     if git(src, 'status', '--porcelain', '--ignore-submodules=all', env=offline_env):
         raise ValueError('源码有未保存的改动或冲突，保留现场后停止：' + str(src))
-    original_objects = git(src, 'rev-parse', '--path-format=absolute', '--git-path', 'objects', env=offline_env)
+    expected = replay_tree(src, base, [patches / name for name in series(patches)], offline_env)
+    actual = git(src, 'rev-parse', 'HEAD^{tree}', env=offline_env)
+    if expected != actual:
+        raise ValueError('构建机源码与本次候选补丁不一致，禁止编译旧源码')
+    return actual
+
+
+def replay_tree(src, base, patch_files, offline_env, *, trust_args=()):
+    replay_git = partial(git, src, *trust_args)
+    original_objects = replay_git('rev-parse', '--path-format=absolute', '--git-path', 'objects', env=offline_env)
     with tempfile.TemporaryDirectory(prefix='aegis-ci-verify-') as directory:
         temporary = Path(directory)
         objects = temporary / 'objects'
@@ -129,14 +167,108 @@ def verify_tree(src, base, patches):
             Path(original_objects).as_posix() + '\n', encoding='utf-8', newline='\n')
         env = dict(offline_env, GIT_INDEX_FILE=str(temporary / 'index'),
                    GIT_OBJECT_DIRECTORY=str(objects))
-        git(src, 'read-tree', base, env=env)
-        for name in series(patches):
-            git(src, 'apply', '--cached', '--whitespace=nowarn', str(patches / name), env=env)
-        expected = git(src, 'write-tree', env=env)
-        actual = git(src, 'rev-parse', 'HEAD^{tree}', env=offline_env)
-        if expected != actual:
-            raise ValueError('构建机源码与本次候选补丁不一致，禁止编译旧源码')
-        return actual
+        replay_git('read-tree', base, env=env)
+        for patch_file in patch_files:
+            replay_git('apply', '--cached', '--whitespace=nowarn', str(patch_file), env=env)
+        return replay_git('write-tree', env=env)
+
+
+def verify_sync_v8(source, patches, incoming_pin):
+    """Authenticate both outgoing trees from committed product inputs before sync."""
+    directory = patches.relative_to(ROOT).as_posix()
+    if patches not in (BROWSER / 'patches', BROWSER / 'patches-android') or not re.fullmatch('[0-9a-f]{40}', incoming_pin):
+        raise ValueError('Invalid Chromium sync inputs')
+    v8 = source / 'v8'
+    guard = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+    guard['require_patch_v8'](source.parent, v8)
+    executable = git_executable()
+    queries = {}
+    for repo, label, submodules in ((source, 'Chromium', 'all'), (v8, 'V8', 'none')):
+        guard['require_sync_repository'](source.parent, repo)
+        query = guard['source_query'](repo, executable)
+        queries[repo] = query
+        entries = query('-c', 'core.quotePath=true', 'ls-files', '-v').splitlines()
+        if repo == source and sys.platform.startswith('linux') and 'S DEPS' in entries:
+            # The Linux fetch entry point historically hid just this gperf
+            # substitution. Check the bytes before permitting that index flag.
+            committed = query('show', 'HEAD:DEPS', raw=True)
+            legacy = committed.replace(b'infra/3pp/tools/gperf/${{platform}}', b'infra/3pp/tools/gperf/linux-amd64', 1)
+            deps = repo / 'DEPS'
+            deps_executable = query('ls-tree', 'HEAD', '--', 'DEPS').startswith('100755 blob ')
+            if (not deps.is_symlink() and deps.is_file() and bool(deps.stat().st_mode & 0o100) == deps_executable
+                    and deps.read_bytes() in (committed, legacy)):
+                entries.remove('S DEPS')
+        if (any(not entry.startswith('H ') for entry in entries)
+                or query('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=' + submodules)
+                or query('diff-index', '--cached', '--name-only', '--ignore-submodules=none', 'HEAD', '--')
+                or any(Path(query('rev-parse', '--path-format=absolute', '--git-path', name)).exists()
+                       for name in ('rebase-apply', 'rebase-merge', 'MERGE_HEAD', 'CHERRY_PICK_HEAD'))):
+            raise ValueError(f'Refusing to sync local {label} changes')
+
+    chromium, v8_query = queries[source], queries[v8]
+    if not chromium('ls-tree', 'HEAD', '--', 'v8').startswith('160000 commit '):
+        raise ValueError('Refusing to sync Chromium without its V8 gitlink')
+    product = guard['source_query'](ROOT, executable)
+    browser_path = BROWSER.relative_to(ROOT).as_posix()
+    global_pin = browser_path + '/CHROMIUM_COMMIT'
+    android_pin = browser_path + '/ci-pins/android.json'
+    paths = (directory, global_pin, android_pin) if patches.name == 'patches-android' else (directory, global_pin)
+    revisions = product('log', '--first-parent', '--format=%H', 'HEAD', '--', *paths).splitlines()
+    offline_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    # Capture only each validated checkout's exact grant before disabling protected config for replay.
+    replay_trust = {repo: guard['scoped_git_trust'](repo, executable, offline_env) for repo in queries}
+    offline_env.update(GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='', GIT_NO_REPLACE_OBJECTS='1',
+                       GIT_GRAFT_FILE=os.devnull, GIT_OPTIONAL_LOCKS='0', GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_COUNT='2',
+                       GIT_CONFIG_KEY_0='advice.graftFileDeprecated', GIT_CONFIG_VALUE_0='false',
+                       GIT_CONFIG_KEY_1='core.fsmonitor', GIT_CONFIG_VALUE_1='false')
+    seen = set()
+
+    # A local Chromium tag, detached HEAD, or receipt cannot authorize a
+    # checkout. Pin and both series must come from the same product revision.
+    for revision in revisions:
+        if patches.name == 'patches-android' and product('ls-tree', revision, '--', android_pin):
+            pin = json.loads(product('cat-file', 'blob', f'{revision}:{android_pin}'))
+            if pin.get('patchDirectory') != patches.name:
+                continue
+            base = pin['commit']
+        elif product('ls-tree', revision, '--', global_pin):
+            base = product('cat-file', 'blob', f'{revision}:{global_pin}')
+        else:
+            continue
+        tree = product('ls-tree', revision, '--', directory).partition('\t')[0].split()
+        if not re.fullmatch('[0-9a-f]{40}', base) or tree[:2] != ['040000', 'tree'] or (base, tree[2]) in seen:
+            continue
+        seen.add((base, tree[2]))
+        if not chromium('rev-parse', '--disambiguate=' + base):
+            continue
+        try:
+            v8_link = chromium('ls-tree', base, '--', 'v8').partition('\t')[0].split()
+            if v8_link[:2] != ['160000', 'commit']:
+                continue
+            with tempfile.TemporaryDirectory(prefix='aegis-sync-patches-') as temporary:
+                # Verify V8 first to avoid replaying the larger Chromium series for a mismatch.
+                for repo, query, start, folder in ((v8, v8_query, v8_link[2], 'v8/'), (source, chromium, base, '')):
+                    names = series_names(product('cat-file', 'blob', f'{tree[2]}:{folder}series'))
+                    lineage = query('rev-list', '--first-parent', '--parents', '-n', str(len(names)), 'HEAD').splitlines()
+                    if (len(lineage) != len(names) or any(len(commit.split()) != 2 for commit in lineage)
+                            or lineage[-1].split()[1] != start):
+                        break
+                    scratch = Path(temporary) / repo.name
+                    scratch.mkdir()
+                    for name in names:
+                        (scratch / name).write_bytes(product('cat-file', 'blob', f'{tree[2]}:{folder}{name}', raw=True))
+                    expected = replay_tree(repo, start, [scratch / name for name in names], offline_env,
+                                           trust_args=replay_trust[repo])
+                    if query('rev-parse', 'HEAD^{tree}') != expected:
+                        break
+                else:
+                    return
+        except subprocess.CalledProcessError:
+            # A shallow or incomplete checkout may lack a historical base.
+            # Only a complete, matching replay authorizes switching HEAD.
+            continue
+    raise ValueError('Refusing to sync Chromium/V8 without an authenticated outgoing patch series')
 
 
 def read_candidate_pin(name, browser=BROWSER, *, require_override=False):
@@ -205,27 +337,42 @@ def windows_system_executable(name):
     return str(executable)
 
 
-def run(command, cwd, log, source, minimum, *, allow_path_lookup=True):
+def stop_candidate_process(process):
+    if os.name == 'nt':
+        subprocess.run([windows_system_executable('taskkill.exe'), '/PID', str(process.pid), '/T', '/F'], check=False)
+    else:
+        stop_tree = runpy.run_path(str(BROWSER / 'scripts/build_processes.py'))['stop_process_tree']
+        try:
+            stop_tree(process.pid)
+        except ProcessLookupError:
+            pass  # The child may finish while the owned process tree is being inspected.
+
+
+def run(command, cwd, log, disk_path, minimum, *, allow_path_lookup=True, site_fd=None):
     argv = command_argv(command, allow_path_lookup=allow_path_lookup)
     with log.open('w', encoding='utf-8') as stream:
+        volumes = [disk_path]
+        if disk_path.stat().st_dev != os.fstat(stream.fileno()).st_dev:
+            volumes.append(log.parent if os.name == 'nt' else stream.fileno())
         options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
+        if site_fd is not None:
+            # Android build tools import Python modules from the sealed CIPD payload.
+            options.update(pass_fds=(site_fd,), env={**os.environ, 'AEGIS_CHROMIUM_SITE_LOCK_FD': str(site_fd),
+                                                    'AEGIS_CHROMIUM_SITE_LOCK_MODE': 'exclusive',
+                                                    'PYTHONDONTWRITEBYTECODE': '1',
+                                                    'CHROMIUM_BUILDTOOLS_PATH': str(Path(cwd) / 'buildtools')})
         process = subprocess.Popen(argv, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, shell=False, **options)
-        started = time.monotonic()
-        while process.poll() is None:
-            if shutil.disk_usage(source).free < minimum * 1024**3 or time.monotonic() - started > 23 * 3600:
-                if os.name == 'nt':
-                    subprocess.run([windows_system_executable('taskkill.exe'), '/PID',
-                                    str(process.pid), '/T', '/F'], check=False)
-                else:
-                    import signal
-                    os.killpg(process.pid, signal.SIGTERM)
-                    try:
-                        process.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
-                raise RuntimeError('空间不足或执行超时，已停止并保留全部文件')
-            time.sleep(2)
+        try:
+            started = time.monotonic()
+            while process.poll() is None:
+                if (any(shutil.disk_usage(volume).free < minimum * 1024**3 for volume in volumes)
+                        or time.monotonic() - started > 23 * 3600):
+                    raise RuntimeError('空间不足或执行超时，已停止并保留全部文件')
+                time.sleep(2)
+        except BaseException:
+            stop_candidate_process(process)
+            process.wait()
+            raise
         if process.returncode:
             raise RuntimeError(f'命令退出 {process.returncode}，见 {log.name}')
 
@@ -247,10 +394,14 @@ def mac_product_version(src, browser, previous):
     return version, number
 
 
-def read_build_config(mac_upstream=False):
+def read_build_config(mac_upstream=False, *, android=False):
     config_path = os.environ.get('AEGIS_CI_CONFIG')
     if not config_path:
         raise ValueError('缺少构建机环境 AEGIS_CI_CONFIG，参见接入文档')
+    if android:
+        from android_cipd import read_android_site_config
+
+        return read_android_site_config(config_path, candidate=True, include_config=True)
     config = json.loads(Path(config_path).read_text(encoding='utf-8'))
     if mac_upstream:
         root = os.environ.get('CHROMIUM_ROOT')
@@ -260,6 +411,44 @@ def read_build_config(mac_upstream=False):
     return config
 
 
+def android_candidate_site(source):
+    configured = os.environ.get('CHROMIUM_ROOT')
+    if configured:
+        return Path(configured).resolve(strict=True)
+    site = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+    site['require_unmounted_source'](source)
+    return source.parent
+
+
+@contextmanager
+def candidate_checkout(lock, android, *, source=None, expected_identity=None):
+    lease = nullcontext()
+    site = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+    if android:
+        if expected_identity is not None and not os.path.lexists(lock.parent / '.aegis-cipd.lock'):
+            descriptor = site['open_legacy_android_site_lock'](lock.parent, source,
+                                                              expected_identity=expected_identity, exclusive=True)
+            os.close(descriptor)
+        # The writer lease verifies the producer's nested mounts before disk and build-lock checks.
+        lease = site['chromium_site_lock'](lock.parent, exclusive=True, inspect_git=False,
+                                            create=expected_identity is None)
+    with lease as site_fd:
+        if android:
+            site['require_unreserved_checkout'](lock.parent)
+            if source is not None:
+                site['registered_source_identity'](source, lock.parent)
+                verify_repository_indexes(lock.parent / 'src', android=True)
+            coordination = site['site_coordination'](lock.parent)
+            if os.name == 'posix' and coordination == lock.parent and lock.parent.stat().st_uid != os.geteuid():
+                raise ValueError('Have the CI administrator provision the shared site coordination directory')
+        lock = site['candidate_lock_path'](lock.parent, android=android)
+        lock.mkdir()
+        try:
+            yield site_fd
+        finally:
+            lock.rmdir()
+
+
 def build(name, evidence, *, mac_upstream=False):
     evidence.mkdir(parents=True, exist_ok=True)
     run_id = f"{os.environ.get('GITHUB_RUN_ID', 'local')}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
@@ -267,10 +456,15 @@ def build(name, evidence, *, mac_upstream=False):
               'productCommit': os.environ.get('GITHUB_SHA'), 'releaseReady': False, 'installed': False, 'runtimeAcceptance': 'pending'}
     state = evidence / 'result.json'
     write_json(state, result)
+    previous_umask = None
     try:
         if mac_upstream and name != 'mac':
             raise ValueError('独立 Mac 验收只接受 mac 平台')
-        config = read_build_config(mac_upstream)
+        expected_identity = None
+        if name == 'android':
+            config, expected_identity = read_build_config(android=True)
+        else:
+            config = read_build_config(mac_upstream)
         if product_status(ROOT):
             raise ValueError('产品仓库存在未提交改动，不能绑定发行基线')
         product_commit = git(ROOT, 'rev-parse', 'HEAD')
@@ -281,30 +475,118 @@ def build(name, evidence, *, mac_upstream=False):
         _, host, arch, args_name, out_name = PLATFORMS[name]
         if platform.system() != host or platform.machine().lower() not in arch:
             raise ValueError(f'{name} 构建机系统或架构不匹配')
+        if name == 'android':
+            previous_umask = os.umask(0o022)
+            os.umask(previous_umask | 0o022)
         src = Path(config['sourceRoot']).resolve(strict=True)
-        if not (src / 'BUILD.gn').is_file() or not (src.parent / '.gclient').is_file():
+        site = android_candidate_site(src) if name == 'android' else src.parent
+        if not (src / 'BUILD.gn').is_file() or not (site / '.gclient').is_file():
             raise ValueError('需要独立、已同步依赖的 Chromium 候选源码')
         report = json.loads((evidence / ('mac/latest.json' if mac_upstream else 'upstream/latest.json')).read_text())
         pin, patches = candidate_pin(name, report)
         minimum = max(30, int(config.get('minFreeGiB', 100)))
-        if shutil.disk_usage(src).free < minimum * 1024**3:
-            raise ValueError('可用空间不足；不会自动清理源码、缓存或旧产物')
-        if (src / 'out' / out_name / '.aegis/build.lock').exists():
-            raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
-        lock = src.parent / '.aegis-ci-lock'
-        lock.mkdir()  # 已存在时停止，不删除其他运行留下的锁。
-        try:
-            apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log')
-            source_tree = verify_tree(src, pin['commit'], patches)
+        lock = site / '.aegis-ci-lock'
+        with candidate_checkout(lock, name == 'android', source=src, expected_identity=expected_identity) as site_fd:
+            registered_out = site / 'src/out' / out_name
+            private_inputs = False
+            if name == 'android':
+                src = site / 'src'
+                out = src / 'out' / ANDROID_CANDIDATE_OUTPUT
+                # Keep the number at its historical location. Checkout rotation
+                # and private candidates both consult the same number floor.
+                tracking = registered_out / '.aegis-ci'
+            else:
+                out = src / 'out' / out_name
+                tracking = out / '.aegis-ci'
+            if name == 'android':
+                # The candidate writes its graph and tracking data under the
+                # registered site lease. Check before inspecting capacity or patching.
+                for directory in (out, out / '.aegis', out / 'apks', tracking):
+                    if directory.resolve() != directory or (directory.exists() and not directory.is_dir()):
+                        raise ValueError(f'Android candidate output requires a physical directory: {directory}')
+                for control in (out / 'args.gn', tracking / 'build-number.json'):
+                    if control.is_symlink() or (control.exists() and not control.is_file()):
+                        raise ValueError(f'Android candidate output requires a regular file: {control}')
+            output_lock = out / '.aegis/build.lock'
+            output_locks = [output_lock]
+            if name == 'android':
+                output_locks.append(registered_out / '.aegis/build.lock')
+            if any(path.exists() or path.is_symlink() for path in output_locks):
+                raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
+            if name == 'android':
+                from android_cipd import (
+                    android_build_uses_private_inputs, require_legacy_android_output,
+                    require_sync_solutions, trusted_build_directory,
+                )
+                private_inputs = android_build_uses_private_inputs(site, src, descriptor=site_fd,
+                                                                   expected_identity=expected_identity)
+                if not private_inputs:
+                    require_legacy_android_output(site, src, out)
+                    counter = tracking / 'build-number.json'
+                    require_sync_solutions(site, [], files=[('src', counter.relative_to(src).as_posix())])
+                    for directory in (registered_out, tracking):
+                        if directory.exists():
+                            trusted_build_directory(directory)
+                    if counter.exists():
+                        entry = counter.stat()
+                        if os.name == 'posix' and (entry.st_uid not in (0, os.geteuid()) or entry.st_mode & 0o022):
+                            raise ValueError(f'Untrusted Android candidate counter: {counter}')
+            if not private_inputs:
+                output_volume = next(path for path in (out, *out.parents) if path.exists())
+                if shutil.disk_usage(output_volume).free < minimum * 1024**3:
+                    raise ValueError('可用空间不足；不会自动清理源码、缓存或旧产物')
+            if shutil.disk_usage(evidence).free < minimum * 1024**3:
+                raise ValueError(f'验收证据盘可用空间不足：{evidence}')
+            if private_inputs:
+                from android_build_snapshot import create_snapshot, preflight_private_build, admit_registered_sync
+                from android_build_snapshot import private_job_directory, require_external_snapshot, require_free_space
+                driver = preflight_private_build()
+                configured_root = os.environ.get('AEGIS_ANDROID_PRIVATE_BUILD_ROOT')
+                if not configured_root:
+                    raise ValueError('Set AEGIS_ANDROID_PRIVATE_BUILD_ROOT for private Android candidates')
+                snapshot_parent = private_job_directory(Path(configured_root))
+                require_external_snapshot(snapshot_parent, site, src)
+                require_free_space(snapshot_parent, minimum * 1024**3)
+                admission = admit_registered_sync(site, site_fd, driver)
+                runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))['android_counter_path'](site)
+                snapshot_job = create_snapshot(site, snapshot_parent, profile=ANDROID_CANDIDATE_PROFILE,
+                                               minimum_free_gib=minimum, admission=admission, descriptor=site_fd)
+                src = snapshot_job / 'src'
+                out = src / 'out' / out_name
+                tracking = out / '.aegis-ci'
+                verify_repository_indexes(src, android=True)
             v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')
-            apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log')
+            if not private_inputs:
+                # Only repositories that will be patched need the source reserve.
+                for repo, revision in ((src, pin['commit']), (src / 'v8', v8_base)):
+                    if git(repo, 'rev-parse', 'HEAD') == revision and shutil.disk_usage(repo).free < minimum * 1024**3:
+                        raise ValueError(f'补丁源码盘可用空间不足：{repo}')
+            apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log', site_fd=site_fd)
+            source_tree = verify_tree(src, pin['commit'], patches)
+            apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log', site_fd=site_fd)
             v8_tree = verify_tree(src / 'v8', v8_base, patches / 'v8')
-            out = src / 'out' / out_name
+            if private_inputs:
+                from android_build_snapshot import verify_private_inputs, seal_private_inputs, verify_snapshot_source
+                result['androidInputs'] = verify_private_inputs(snapshot_job, site,
+                    {'chromiumBase': pin['commit'], 'sourceHead': git(src, 'rev-parse', 'HEAD'),
+                     'chromiumTree': source_tree, 'v8Tree': v8_tree}, ANDROID_CANDIDATE_PROFILE)
+                seal_private_inputs(snapshot_job, result['androidInputs'])
+                source_verification = verify_snapshot_source(snapshot_job, descriptor=site_fd)
+                for field in ('chromiumBase', 'sourceHead', 'chromiumTree', 'v8Tree'):
+                    if source_verification.get(field) != result['androidInputs'][field]:
+                        raise ValueError('Android private source context differs from its sealed ' + field)
             out.mkdir(parents=True, exist_ok=True)
-            tracking = out / '.aegis-ci'
-            tracking.mkdir(exist_ok=True)
+            tracking.mkdir(parents=True, exist_ok=True)
             counter = tracking / 'build-number.json'
             previous = json.loads(counter.read_text())['number'] if counter.exists() else 0
+            if private_inputs:
+                guards = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+                durable_counter = guards['android_counter_path'](site)
+                previous = max(previous, json.loads(durable_counter.read_bytes())['number'])
+                legacy = registered_out / '.aegis-ci/build-number.json'
+                guards['require_sync_solutions'](site, [], files=[('src', str(legacy.relative_to(site / 'src')))])
+                if legacy.exists():
+                    previous = max(previous, json.loads(legacy.read_bytes())['number'])
             app_info = out / 'Aegis Browser.app/Contents/Info.plist'
             if name == 'mac' and app_info.exists():
                 built = plistlib.loads(app_info.read_bytes()).get('AegisProductVersion', '')
@@ -315,6 +597,8 @@ def build(name, evidence, *, mac_upstream=False):
             else:
                 version, number = contract.validate_version(src, BROWSER, previous, enforce_history=True, platform=name)
             write_json(counter, {'number': number, 'version': version, 'runId': run_id})
+            if private_inputs:
+                guards['consume_android_number'](site, number, version, run_id, site_fd)
             result.update(chromium=pin, sourceHead=git(src, 'rev-parse', 'HEAD'), sourceTree=source_tree,
                           v8Tree=v8_tree, productVersion=version, status='building')
             write_json(state, result)
@@ -323,7 +607,8 @@ def build(name, evidence, *, mac_upstream=False):
                         'featureContractSha256': feature_hash, 'features': features['features']}
             write_json(evidence / 'feature-baseline.json', baseline)
             args_file = out / 'args.gn'
-            old_args = args_file.read_bytes() if args_file.exists() else None
+            local_android = name == 'android' and not private_inputs
+            old_args = args_file.read_bytes() if not local_android and args_file.exists() else None
             try:
                 gn_args = (BROWSER / 'args' / args_name).read_text()
                 gn_args = re.sub(r'^use_siso\s*=.*$', '', gn_args, flags=re.M)
@@ -335,13 +620,20 @@ def build(name, evidence, *, mac_upstream=False):
                     targets.append('mini_installer')
                 if name == 'android':
                     targets = ['chrome_public_apk', 'aegis_agent_core_unittests']
-                run([gn, 'gen', out, '--check'], src, evidence / 'gn.log', src, minimum)
-                run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src, evidence / 'build.log', src, minimum)
+                    if local_android:
+                        (out / 'apks/ChromePublic.apk').unlink(missing_ok=True)
+                if private_inputs:
+                    from android_build_snapshot import check_snapshot_lease
+                    check_snapshot_lease(snapshot_job, src, site_fd, require_inputs=True,
+                                         profile=ANDROID_CANDIDATE_PROFILE)
+                run([gn, 'gen', out, '--check'], src, evidence / 'gn.log', out, minimum, site_fd=site_fd)
+                run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src,
+                    evidence / 'build.log', out, minimum, site_fd=site_fd)
                 result['build'] = 'passed'
                 if name != 'android':
                     for target in targets[1:3]:
                         binary = out / (target + ('.exe' if name == 'windows' else ''))
-                        run([binary, '--test-launcher-jobs=2', '--test-launcher-print-test-stdio=always'], src, evidence / (target + '.log'), src, minimum)
+                        run([binary, '--test-launcher-jobs=2', '--test-launcher-print-test-stdio=always'], src, evidence / (target + '.log'), out, minimum)
                     result['nativeTests'] = 'passed'
                 else:
                     result['nativeTests'] = 'pending_device_execution'
@@ -354,12 +646,21 @@ def build(name, evidence, *, mac_upstream=False):
                         dmg = importlib.util.module_from_spec(spec)
                         spec.loader.exec_module(dmg)
                         for index, command in enumerate(dmg.sign_plan(app, '-')):
-                            run(command, src, evidence / f'candidate-sign-{index}.log', src, minimum)
+                            run(command, src, evidence / f'candidate-sign-{index}.log', out, minimum)
                     else:
-                        run(['bash', BROWSER / 'scripts/sign-chromium-app.sh', app, out], src, evidence / 'gcsa-sign.log', src, minimum)
-                    run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, artifact], src, evidence / 'package.log', src, minimum)
+                        run(['bash', BROWSER / 'scripts/sign-chromium-app.sh', app, out], src, evidence / 'gcsa-sign.log', out, minimum)
+                    run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, artifact], src, evidence / 'package.log', evidence, minimum)
                 else:
                     built = out / ('mini_installer.exe' if name == 'windows' else 'apks/ChromePublic.apk')
+                    if private_inputs:
+                        from android_build_snapshot import revalidate_private_inputs
+                        if verify_snapshot_source(snapshot_job, descriptor=site_fd) != source_verification:
+                            raise ValueError('Android private source context changed during compilation')
+                        revalidate_private_inputs(snapshot_job, result['androidInputs'], descriptor=site_fd)
+                    elif local_android:
+                        require_legacy_android_output(site, src, out)
+                        if built.is_symlink() or not built.is_file():
+                            raise ValueError('Android candidate build did not produce a real APK')
                     shutil.copy2(built, artifact)
                 result.update(artifact=artifact.name, artifactSha256=sha256(artifact), status='runtime_pending')
                 write_json(state, result)
@@ -370,8 +671,8 @@ def build(name, evidence, *, mac_upstream=False):
                 receipt = evidence / 'acceptance.json'
                 run([*acceptance, '--artifact', artifact, '--source', src, '--out', out, '--evidence', evidence,
                      '--receipt', receipt, '--run-id', run_id,
-                     '--baseline', evidence / 'feature-baseline.json'], src, evidence / 'acceptance.log', src, minimum,
-                    allow_path_lookup=False)
+                     '--baseline', evidence / 'feature-baseline.json'], src, evidence / 'acceptance.log', evidence, minimum,
+                    allow_path_lookup=False, site_fd=site_fd)
                 accepted = json.loads(receipt.read_text())
                 validate_receipt(accepted, result['artifactSha256'], run_id)
                 for key in ('productCommit', 'productVersion', 'sourceTree', 'v8Tree'):
@@ -389,18 +690,22 @@ def build(name, evidence, *, mac_upstream=False):
                     if (git(checkout, 'rev-parse', 'HEAD^{tree}') != expected
                             or git(checkout, 'status', '--porcelain', '--ignore-submodules=all')):
                         raise ValueError('验收期间Chromium或V8源码发生变化')
+                if private_inputs:
+                    revalidate_private_inputs(snapshot_job, result['androidInputs'], descriptor=site_fd)
                 result.update(status='candidate_validated', nativeTests='passed', runtimeAcceptance='passed')
             finally:
-                if old_args is None:
-                    args_file.unlink(missing_ok=True)
-                else:
-                    args_file.write_bytes(old_args)
-        finally:
-            lock.rmdir()
+                # The isolated Android candidate graph keeps its own arguments.
+                if not local_android:
+                    if old_args is None:
+                        args_file.unlink(missing_ok=True)
+                    else:
+                        args_file.write_bytes(old_args)
     except Exception as error:
         result.update(status='failed', error=str(error))
         raise
     finally:
+        if previous_umask is not None:
+            os.umask(previous_umask)
         result['finishedAt'] = now()
         write_json(state, result)
 

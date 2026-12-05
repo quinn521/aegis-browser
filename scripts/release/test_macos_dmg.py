@@ -471,20 +471,14 @@ class BuildLifecycleLockTests(unittest.TestCase):
             release = root / 'scripts/release'
             depot = root / 'depot_tools'
             src = root / 'chromium/src'
-            for path in (browser / 'scripts', browser / 'args', release, depot,
+            for path in (browser / 'scripts/ci', browser / 'args', release, depot,
                          src / 'chrome', src / 'build', src / 'buildtools/mac'):
                 path.mkdir(parents=True, exist_ok=True)
-            for relative in ('apps/browser/scripts/build-release.sh',
-                             'scripts/release/macos-rebuild-dmg.sh'):
+            for relative in ('apps/browser/scripts/build-release.sh', 'apps/browser/scripts/common.sh',
+                             'apps/browser/scripts/ci/android_cipd.py', 'scripts/release/macos-rebuild-dmg.sh'):
                 shutil.copyfile(ROOT / relative, root / relative)
             (src / 'chrome/BUILD.gn').touch()
             (browser / 'args/aegis-release.gn').write_text('is_component_build=false\n')
-            (browser / 'scripts/common.sh').write_text('''ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ensure_depot_tools_on_path() { :; }
-configure_delivery_ccache() { :; }
-detect_and_export_proxy() { :; }
-desktop_app_path() { printf '%s/GCSA Aegis.app\\n' "$1"; }
-''')
             (depot / 'check-lock').write_text('''set -euo pipefail
 lock="$FAKE_OUT/.aegis/build.lock"
 [[ -d "$lock" ]] || exit 91
@@ -498,8 +492,8 @@ printf '%s\\n' "$1" >> "$FAKE_PHASE_LOG"
                 depot / 'autoninja': '''#!/bin/bash
 set -euo pipefail
 source "$FAKE_DEPOT/check-lock" compile
-mkdir -p "$FAKE_OUT/GCSA Aegis.app/Contents"
-touch "$FAKE_OUT/GCSA Aegis.app/Contents/Info.plist"
+mkdir -p "$FAKE_OUT/Aegis Browser.app/Contents"
+touch "$FAKE_OUT/Aegis Browser.app/Contents/Info.plist"
 ''',
                 depot / 'node': '''#!/bin/bash
 set -euo pipefail
