@@ -325,16 +325,47 @@ if [[ "$(uname -s)" == Linux ]]; then
   hook="$nested_src/.git/hooks/post-applypatch"
   cat > "$hook" <<'HOOK'
 #!/bin/sh
-(sleep 0.2 && test -d "$CHROMIUM_ROOT/.aegis-ci-lock" && touch "$CHROMIUM_ROOT/hook-finished"; exit 23) </dev/null >/dev/null 2>&1 &
+echo "unexpected hook execution" >&2
+exit 99
 HOOK
   chmod +x "$hook"
-  if CHROMIUM_ROOT="$nested_chromium_root" bash "$android_browser/scripts/apply-patches.sh" --android \
-      >"$fixture_root/hook-replay.log" 2>&1; then
+  if hook_output="$(CHROMIUM_ROOT="$nested_chromium_root" bash "$android_browser/scripts/apply-patches.sh" --android 2>&1)"; then
+    fail "Android patching accepted an executable Git hook"
+  fi
+  assert_contains "$hook_output" 'Executable Git hooks are not allowed' "Android Git hook 保护"
+  assert_eq "$nested_base_sha" "$(git -C "$nested_src" rev-parse HEAD)" "拒绝可执行 hook 前不能修改 Chromium"
+  [[ ! -e "$nested_chromium_root/.aegis-ci-lock" ]] || fail "拒绝可执行 hook 后未释放锁"
+  rm "$hook"
+
+  fake_git_dir="$fixture_root/fake-git"
+  mkdir -p "$fake_git_dir"
+  command -v git > "$fake_git_dir/real-git"
+  cat > "$fake_git_dir/git" <<'PY'
+#!/usr/bin/env python3
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+real_git = Path(__file__).with_name('real-git').read_text(encoding='utf-8').strip()
+if 'am' not in sys.argv[1:]:
+    os.execv(real_git, [real_git, *sys.argv[1:]])
+rc = subprocess.call([real_git, *sys.argv[1:]])
+subprocess.Popen(
+    ['/bin/sh', '-c', 'sleep 0.2 && test -d "$CHROMIUM_ROOT/.aegis-ci-lock" && touch "$CHROMIUM_ROOT/hook-finished"; exit 23'],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+raise SystemExit(rc)
+PY
+  chmod +x "$fake_git_dir/git"
+  if PATH="$fake_git_dir:$PATH" CHROMIUM_ROOT="$nested_chromium_root" \
+      bash "$android_browser/scripts/apply-patches.sh" --android >"$fixture_root/hook-replay.log" 2>&1; then
     fail "Android patching ignored a failed hook descendant"
   fi
   [[ -f "$nested_chromium_root/hook-finished" ]] || fail "Android patching released the lock before its hook finished"
   [[ ! -e "$nested_chromium_root/.aegis-ci-lock" ]] || fail "Android patching retained the lock after its hook finished"
-  rm "$hook"
   git -C "$nested_src" reset -q --hard "$nested_base_sha"
 fi
 for checkout in "$nested_src" "$nested_v8"; do

@@ -45,7 +45,8 @@ apply_patch_file() {
   if [[ "$android_patch" == 0 ]]; then git am --3way "$1"; return; fi
   starting=1
   if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
-  python3 "$android_snapshot/build_processes.py" git -c 'user.name=Aegis CI' \
+  python3 "$android_snapshot/build_processes.py" git -c core.hooksPath=/dev/null \
+    -c core.fsmonitor=false -c commit.gpgSign=false -c 'user.name=Aegis CI' \
     -c user.email=aegis-ci@users.noreply.github.com am --3way "$1" <&0 &
   patch_worker=$!
   starting=0

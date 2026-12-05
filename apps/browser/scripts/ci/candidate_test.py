@@ -721,78 +721,86 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             base = Path(directory)
             log = base / 'build.log'
             device = base.stat().st_dev
-            for separate in (False, True):
-                with self.subTest(separate=separate):
-                    disk = SimpleNamespace(stat=lambda: SimpleNamespace(st_dev=device + int(separate)))
-                    visited = []
+            platforms = (ci.sys.platform,) if ci.os.name == 'nt' else tuple(dict.fromkeys((ci.sys.platform, 'linux')))
+            for platform_name in platforms:
+                for separate in (False, True):
+                    with self.subTest(platform=platform_name, separate=separate):
+                        disk = SimpleNamespace(stat=lambda: SimpleNamespace(st_dev=device + int(separate)))
+                        visited = []
 
-                    def free(path):
-                        visited.append(path)
-                        return SimpleNamespace(free=2 * 1024**3 if path is disk else 0)
+                        def free(path):
+                            visited.append(path)
+                            return SimpleNamespace(free=2 * 1024**3 if path is disk else 0)
 
-                    with (patch.object(ci.shutil, 'disk_usage', side_effect=free),
-                          patch.object(ci.subprocess, 'Popen') as spawn,
-                          patch.object(ci.time, 'sleep'),
-                          patch.object(ci, 'stop_candidate_process') as stop):
-                        child = spawn.return_value
-                        child.poll.side_effect = [None, 0]
-                        child.returncode = 0
-                        if separate:
-                            with self.assertRaisesRegex(RuntimeError, '空间不足'):
-                                ci.run([sys.executable], base, log, disk, 1)
-                            child.wait.assert_called()
-                        else:
-                            ci.run([sys.executable], base, log, disk, 1)
-                        self.assertNotIn('env', spawn.call_args.kwargs)
-                        self.assertNotIn('pass_fds', spawn.call_args.kwargs)
-                        self.assertIs(visited[0], disk)
-                        self.assertEqual(len(visited), 2 if separate else 1)
-                        if separate:
-                            stop.assert_called_once_with(child)
-                            if ci.os.name == 'nt':
-                                self.assertEqual(visited[1], log.parent)
+                        with (patch.object(ci.sys, 'platform', platform_name),
+                              patch.object(ci, '_git_blob', return_value=b''),
+                              patch.object(ci.shutil, 'disk_usage', side_effect=free),
+                              patch.object(ci.subprocess, 'Popen') as spawn,
+                              patch.object(ci.time, 'sleep'),
+                              patch.object(ci, 'stop_candidate_process') as stop):
+                            child = spawn.return_value
+                            child.poll.side_effect = [None, 0]
+                            child.returncode = 0
+                            if separate:
+                                with self.assertRaisesRegex(RuntimeError, '空间不足'):
+                                    ci.run([sys.executable], base, log, disk, 1)
+                                child.wait.assert_called()
                             else:
-                                self.assertIsInstance(visited[1], int)
+                                ci.run([sys.executable], base, log, disk, 1)
+                            self.assertNotIn('env', spawn.call_args.kwargs)
+                            self.assertNotIn('pass_fds', spawn.call_args.kwargs)
+                            self.assertIs(visited[0], disk)
+                            self.assertEqual(len(visited), 2 if separate else 1)
+                            if separate:
+                                stop.assert_called_once_with(child)
+                                if ci.os.name == 'nt':
+                                    self.assertEqual(visited[1], log.parent)
+                                else:
+                                    self.assertIsInstance(visited[1], int)
 
     def test_log_rotation_preserves_monitoring_and_monitor_failure_reaps_build(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             log = base / 'build.log'
             disk = SimpleNamespace(stat=lambda: SimpleNamespace(st_dev=base.stat().st_dev + 1))
-            for fail in (False, True):
-                with self.subTest(fail=fail):
-                    visited = []
+            platforms = (ci.sys.platform,) if ci.os.name == 'nt' else tuple(dict.fromkeys((ci.sys.platform, 'linux')))
+            for platform_name in platforms:
+                for fail in (False, True):
+                    with self.subTest(platform=platform_name, fail=fail):
+                        visited = []
 
-                    def available(volume):
-                        if volume is disk:
-                            if ci.os.name != 'nt':
-                                log.rename(base / 'old.log')
+                        def available(volume):
+                            if volume is disk:
+                                if ci.os.name != 'nt':
+                                    log.rename(base / 'old.log')
+                                return SimpleNamespace(free=2 * 1024**3)
+                            visited.append(volume)
+                            if fail:
+                                raise OSError('evidence filesystem unavailable')
+                            # The open log or its containing directory survives rotation.
+                            ci.os.stat(volume)
                             return SimpleNamespace(free=2 * 1024**3)
-                        visited.append(volume)
-                        if fail:
-                            raise OSError('evidence filesystem unavailable')
-                        # The open log or its containing directory survives rotation.
-                        ci.os.stat(volume)
-                        return SimpleNamespace(free=2 * 1024**3)
 
-                    with (patch.object(ci.shutil, 'disk_usage', side_effect=available),
-                          patch.object(ci.subprocess, 'Popen') as spawn,
-                          patch.object(ci, 'stop_candidate_process') as stop,
-                          patch.object(ci.time, 'sleep')):
-                        child = spawn.return_value
-                        child.poll.side_effect = [None, 0]
-                        child.returncode = 0
-                        if fail:
-                            with self.assertRaisesRegex(OSError, 'filesystem unavailable'):
+                        with (patch.object(ci.sys, 'platform', platform_name),
+                              patch.object(ci, '_git_blob', return_value=b''),
+                              patch.object(ci.shutil, 'disk_usage', side_effect=available),
+                              patch.object(ci.subprocess, 'Popen') as spawn,
+                              patch.object(ci, 'stop_candidate_process') as stop,
+                              patch.object(ci.time, 'sleep')):
+                            child = spawn.return_value
+                            child.poll.side_effect = [None, 0]
+                            child.returncode = 0
+                            if fail:
+                                with self.assertRaisesRegex(OSError, 'filesystem unavailable'):
+                                    ci.run([sys.executable], base, log, disk, 1)
+                                stop.assert_called_once_with(child)
+                                child.wait.assert_called_once()
+                            else:
                                 ci.run([sys.executable], base, log, disk, 1)
-                            stop.assert_called_once_with(child)
-                            child.wait.assert_called_once()
-                        else:
-                            ci.run([sys.executable], base, log, disk, 1)
-                            stop.assert_not_called()
-                        self.assertEqual(len(visited), 1)
-                    if ci.os.name != 'nt':
-                        (base / 'old.log').unlink()
+                                stop.assert_not_called()
+                            self.assertEqual(len(visited), 1)
+                        if ci.os.name != 'nt':
+                            (base / 'old.log').unlink()
 
     @unittest.skipUnless(ci.os.name == 'posix', 'POSIX process group cleanup')
     def test_monitor_error_reaps_the_running_child(self):

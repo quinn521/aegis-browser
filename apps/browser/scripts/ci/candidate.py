@@ -2164,7 +2164,8 @@ def supervised_linux_command(argv, cwd, stdout, stderr, supervisor, env=None, *,
         yield process
     finally:
         try:
-            if process is not None and process.poll() is None:
+            if (process is not None and getattr(process, '_aegis_reaped', False) is not True
+                    and process.poll() is None):
                 process.terminate()
                 process.wait()
         finally:
@@ -2225,9 +2226,11 @@ def _execute_monitored_command(command, cwd, log, disk_path, minimum, *, allow_p
                         or time.monotonic() - started > 23 * 3600):
                     raise RuntimeError('空间不足或执行超时，已停止并保留全部文件')
                 time.sleep(2)
+            process._aegis_reaped = True
         except BaseException:
             stop_candidate_process(process)
             process.wait()
+            process._aegis_reaped = True
             raise
         if stdout_path is not None:
             stdout.seek(0)
