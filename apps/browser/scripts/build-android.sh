@@ -103,11 +103,16 @@ CHROMIUM_ROOT="$(cd -P -- "$requested_root" && pwd -P)"
 SRC="$CHROMIUM_ROOT/src"
 if [[ -n "$internal_profile" ]]; then
   internal_out_name="$(aegis_android_internal_out_name "$internal_profile")"
-  if [[ -n "${OUT_DIR:-}" && ( -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" || "$OUT_DIR" != "$SRC/out/$internal_out_name" ) ]]; then
-    echo "内部 Access Options 构建只使用固定的实际输出目录：$SRC/out/$internal_out_name" >&2
+  OUT="${OUT_DIR:-$SRC/out/$internal_out_name}"
+  if [[ "$OUT" == "$requested_root/src/out/"* ]]; then
+    OUT="$SRC/out/${OUT#"$requested_root/src/out/"}"
+  fi
+  if [[ "$(dirname "$OUT")" != "$SRC/out" ]] ||
+     ! [[ "$(basename "$OUT")" =~ ^${internal_out_name}(-[A-Za-z0-9][A-Za-z0-9._-]{0,31})?$ ]] ||
+     [[ "$(basename "$OUT")" == *..* ]]; then
+    echo "内部 Access Options 构建只使用受保护的内部输出目录：$SRC/out/$internal_out_name（或 $internal_out_name-<后缀>）" >&2
     exit 1
   fi
-  OUT="$SRC/out/$internal_out_name"
 else
   OUT="${OUT_DIR:-$SRC/out/AegisAndroid}"
   if [[ "$OUT" == "$requested_root/src/out/"* ]]; then
@@ -124,7 +129,10 @@ import sys
 source, output = map(Path, sys.argv[1:3])
 internal = sys.argv[3]
 lower = output.name.lower()
-reserved_internal = lower in ('aegisandroidinternalalpha', 'aegisandroidinternaldebug')
+reserved_internal = (
+    lower in ('aegisandroidinternalalpha', 'aegisandroidinternaldebug')
+    or lower.startswith(('aegisandroidinternalalpha-', 'aegisandroidinternaldebug-'))
+)
 if (output.parent != source / 'out' or output.resolve() != output
         or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', output.name)
         or '..' in output.name or output.name.startswith('AegisAndroidDelivery-')

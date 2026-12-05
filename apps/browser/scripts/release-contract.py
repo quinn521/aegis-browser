@@ -60,12 +60,12 @@ def load(browser, enforce_history=False):
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         revisions = subprocess.check_output(  # nosec B603 - 可执行文件已解析，参数数组不经 shell。
             [executable, '--no-replace-objects', '-C', str(root), 'log', '-2', '--format=%H', '--', relative],
-            text=True, timeout=30, shell=False).splitlines()
+            text=True, encoding='utf-8', timeout=30, shell=False).splitlines()
         if len(revisions) == 2:
             # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
             previous = subprocess.check_output(  # nosec B603 - 可执行文件已解析，参数数组不经 shell。
                 [executable, '--no-replace-objects', '-C', str(root), 'show', revisions[1] + ':' + relative],
-                text=True, timeout=30, shell=False)
+                text=True, encoding='utf-8', timeout=30, shell=False)
             validate_evolution(contract, json.loads(previous))
     return contract, hashlib.sha256(content).hexdigest()
 
@@ -175,7 +175,7 @@ def validate_android_history(browser, code, label):
         # 固定只读命令，修订来自 Git 自身，不经 shell。
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         return subprocess.check_output([executable, '--no-replace-objects', '-C', str(root), *args],  # nosec B603
-                                       text=True, timeout=30, shell=False)
+                                       text=True, encoding='utf-8', timeout=30, shell=False)
     if git('rev-parse', '--is-shallow-repository').strip() != 'false':
         raise ValueError('Android版本历史不完整：浅克隆必须补齐历史后再构建')
     for revision in git('log', '--format=%H', '--', relative).splitlines():

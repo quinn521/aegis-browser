@@ -696,9 +696,14 @@ if config_name == '.gclient':
         entry = site_marker.lstat()
         if os.access(site, os.W_OK) and entry.st_uid == os.geteuid():
             site_marker.unlink()
-        elif stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1:
-            fd = os.open(site_marker, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
-            os.close(fd)
+        elif stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1 and entry.st_uid == os.geteuid():
+            fd = os.open(site_marker, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            try:
+                meta = os.fstat(fd)
+                if stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and meta.st_uid == os.geteuid():
+                    os.ftruncate(fd, 0)
+            finally:
+                os.close(fd)
 PYTHON
   fi
   run_gclient_with_retries 'gclient sync' sync_checkout
@@ -768,11 +773,12 @@ if config_name == '.gclient':
         try:
             atomic_write(site, site_marker, record)
         except PermissionError:
-            fd = os.open(site_marker, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
+            fd = os.open(site_marker, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
             with os.fdopen(fd, 'w', encoding='utf-8') as handle:
                 meta = os.fstat(handle.fileno())
-                if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
-                    raise ValueError('Registered Android sync architecture marker must be a single-link regular file')
+                if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_uid != os.geteuid():
+                    raise ValueError('Registered Android sync architecture marker must be a sync-owned single-link regular file')
+                os.ftruncate(handle.fileno(), 0)
                 handle.write(record)
                 handle.flush()
                 os.fsync(handle.fileno())

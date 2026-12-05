@@ -107,6 +107,8 @@ def git(src, *args, env=None, binary=False, timeout=None):
     if '--no-replace-objects' not in args:
         prefix.append('--no-replace-objects')
     kwargs = {'env': env, 'text': not binary, 'shell': False}
+    if not binary:
+        kwargs['encoding'] = 'utf-8'
     if timeout is not None:
         kwargs['timeout'] = timeout
     # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args

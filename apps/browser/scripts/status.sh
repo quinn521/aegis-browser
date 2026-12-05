@@ -374,9 +374,9 @@ check_android_output() {
 
   # shellcheck source=android-build-profile.sh
   source "$ROOT_DIR/scripts/android-build-profile.sh"
-  case "$(basename "$out_dir")" in
-    AegisAndroidInternalAlpha) expected_profile=internal-alpha ;;
-    AegisAndroidInternalDebug) expected_profile=internal-debug ;;
+  case "$(basename "$out_dir" | tr '[:upper:]' '[:lower:]')" in
+    aegisandroidinternalalpha|aegisandroidinternalalpha-*) expected_profile=internal-alpha ;;
+    aegisandroidinternaldebug|aegisandroidinternaldebug-*) expected_profile=internal-debug ;;
   esac
   if [[ "$current_host" == Darwin ]]; then
     gn_bin="$SRC/buildtools/mac/gn"

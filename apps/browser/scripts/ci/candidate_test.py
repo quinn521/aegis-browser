@@ -1150,7 +1150,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             self.assertEqual(ci.git('repo & data', 'rev-parse', 'HEAD^{tree}', env=environment, timeout=30), 'value')
         output.assert_called_once_with(
             [executable, '--no-replace-objects', '-C', 'repo & data', 'rev-parse', 'HEAD^{tree}'],
-            env=environment, text=True, shell=False, timeout=30)
+            env=environment, text=True, encoding='utf-8', shell=False, timeout=30)
 
     @unittest.skipUnless(ci.os.name == 'nt', 'Windows 原生 Git 入口契约')
     def test_windows_git_rejects_resolved_batch_entry(self):

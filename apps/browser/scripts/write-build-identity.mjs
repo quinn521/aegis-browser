@@ -451,11 +451,11 @@ function collectAndroidSourceSnapshot(chromiumSrc, outDir, selectors, resolveIde
 }
 
 function androidProfileForOutput(chromiumSrc, outDir) {
-  const name = basename(outDir);
-  if (outDir === join(chromiumSrc, 'out/AegisAndroidInternalAlpha') || name === 'AegisAndroidInternalAlpha') {
+  const lower = basename(outDir).toLowerCase();
+  if (lower === 'aegisandroidinternalalpha' || lower.startsWith('aegisandroidinternalalpha-')) {
     return 'internal-alpha';
   }
-  if (outDir === join(chromiumSrc, 'out/AegisAndroidInternalDebug') || name === 'AegisAndroidInternalDebug') {
+  if (lower === 'aegisandroidinternaldebug' || lower.startsWith('aegisandroidinternaldebug-')) {
     return 'internal-debug';
   }
   return 'default';

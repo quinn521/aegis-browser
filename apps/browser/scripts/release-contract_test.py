@@ -223,7 +223,7 @@ class ContractTests(unittest.TestCase):
             receipt['featureChecks']['kAegisEnabled']['executed'] = count
             with self.assertRaisesRegex(ValueError, '实际执行'):
                 self.validate(receipt)
-        (self.root / 'native.log').write_text('日志已被修改')
+        (self.root / 'native.log').write_text('日志已被修改', encoding='utf-8')
         with self.assertRaisesRegex(ValueError, '摘要不一致'):
             self.validate(good)
 

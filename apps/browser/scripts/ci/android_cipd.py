@@ -2082,43 +2082,42 @@ def _tracked_cipd_subdir_entries(source, git, source_head, subdir, directory):
     raw_tree = query('ls-tree', '-rz', source_head, '--', rel_prefix, raw=True)
     tracked_files = set()
     tracked_dirs = set()
-    crlf_query = None
-    for row in (item for item in raw_tree.split(b'\0') if item):
-        meta, rel_bytes = row.split(b'\t', 1)
-        mode, kind, oid = meta.split()
-        full_rel = os.fsdecode(rel_bytes)
-        if kind != b'blob' or not full_rel.startswith(rel_prefix + '/'):
-            return None
-        sub_rel = Path(full_rel).relative_to(rel_prefix).as_posix()
-        disk_path = directory / sub_rel
-        try:
-            st = disk_path.lstat()
-        except OSError:
-            return None
-        expected_blob = query('cat-file', 'blob', oid.decode('ascii'), raw=True)
-        if mode == b'120000':
-            if not stat.S_ISLNK(st.st_mode) or os.fsencode(os.readlink(disk_path)) != expected_blob:
+    with ExitStack() as stack:
+        crlf_query = None
+        for row in (item for item in raw_tree.split(b'\0') if item):
+            meta, rel_bytes = row.split(b'\t', 1)
+            mode, kind, oid = meta.split()
+            full_rel = os.fsdecode(rel_bytes)
+            if kind != b'blob' or not full_rel.startswith(rel_prefix + '/'):
                 return None
-        elif mode in (b'100644', b'100755'):
-            if not stat.S_ISREG(st.st_mode) or bool(st.st_mode & stat.S_IXUSR) != (mode == b'100755'):
+            sub_rel = Path(full_rel).relative_to(rel_prefix).as_posix()
+            disk_path = directory / sub_rel
+            try:
+                st = disk_path.lstat()
+            except OSError:
                 return None
-            with installed_regular_file(disk_path, st, 'Modified tracked file in CIPD directory') as stream:
-                actual_bytes = stream.read()
-            if actual_bytes != expected_blob:
-                if crlf_query is None:
-                    with committed_git_query(query, source_head) as cq:
-                        expanded = committed_crlf_bytes(cq, full_rel, oid)
-                else:
-                    expanded = None
-                if expanded is None or actual_bytes != expanded:
+            expected_blob = query('cat-file', 'blob', oid.decode('ascii'), raw=True)
+            if mode == b'120000':
+                if not stat.S_ISLNK(st.st_mode) or os.fsencode(os.readlink(disk_path)) != expected_blob:
                     return None
-        else:
-            return None
-        tracked_files.add(sub_rel)
-        for parent in Path(sub_rel).parents:
-            parent_str = parent.as_posix()
-            if parent_str != '.':
-                tracked_dirs.add(parent_str)
+            elif mode in (b'100644', b'100755'):
+                if not stat.S_ISREG(st.st_mode) or bool(st.st_mode & stat.S_IXUSR) != (mode == b'100755'):
+                    return None
+                with installed_regular_file(disk_path, st, 'Modified tracked file in CIPD directory') as stream:
+                    actual_bytes = stream.read()
+                if actual_bytes != expected_blob:
+                    if crlf_query is None:
+                        crlf_query = stack.enter_context(committed_git_query(query, source_head))
+                    expanded = committed_crlf_bytes(crlf_query, full_rel, oid)
+                    if expanded is None or actual_bytes != expanded:
+                        return None
+            else:
+                return None
+            tracked_files.add(sub_rel)
+            for parent in Path(sub_rel).parents:
+                parent_str = parent.as_posix()
+                if parent_str != '.':
+                    tracked_dirs.add(parent_str)
     return tracked_files, tracked_dirs
 
 

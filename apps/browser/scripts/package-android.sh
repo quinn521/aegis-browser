@@ -163,7 +163,7 @@ case "$OUT" in
     ;;
 esac
 case "$(basename "$OUT" | tr '[:upper:]' '[:lower:]')" in
-  aegisandroidinternalalpha|aegisandroidinternaldebug)
+  aegisandroidinternalalpha|aegisandroidinternalalpha-*|aegisandroidinternaldebug|aegisandroidinternaldebug-*)
     echo "Internal Android Access Options outputs cannot be packaged as GCSA-aegis.apk: $OUT" >&2
     exit 1
     ;;
