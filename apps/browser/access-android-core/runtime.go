@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 
 	embeddedcore "aegis.browser/ios/embeddedcore"
 )
@@ -51,10 +52,15 @@ func proxyConfig(raw []byte) ([]byte, error) {
 	if err := json.Unmarshal(outbound["protocol"], &protocol); err != nil {
 		return nil, errConfig
 	}
-	if !validSettings(protocol, outbound["settings"]) {
+	address, ok := validSettings(protocol, outbound["settings"])
+	if !ok {
 		return nil, errConfig
 	}
-	if stream, present := outbound["streamSettings"]; present && !validStreamSettings(stream) {
+	if stream, present := outbound["streamSettings"]; present {
+		if !validStreamSettings(stream) {
+			return nil, errConfig
+		}
+	} else if protocol != "vless" || address != "127.0.0.1" {
 		return nil, errConfig
 	}
 
@@ -111,6 +117,19 @@ func validStreamSettings(raw json.RawMessage) bool {
 	var stream map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &stream); err != nil || stream == nil {
 		return false
+	}
+	if !oneOf(stream["security"], "tls", "reality") {
+		return false
+	}
+	if oneOf(stream["security"], "reality") {
+		if _, present := stream["realitySettings"]; !present {
+			return false
+		}
+	}
+	if oneOf(stream["security"], "tls") {
+		if _, present := stream["tlsSettings"]; !present {
+			return false
+		}
 	}
 	for key, value := range stream {
 		switch key {
@@ -199,32 +218,46 @@ func oneOf(raw json.RawMessage, allowed ...string) bool {
 
 // Accept the endpoint shapes produced by the shared Access configuration
 // generators. In particular, a nil entry must never reach Xray's builders.
-func validSettings(protocol string, raw json.RawMessage) bool {
+func validSettings(protocol string, raw json.RawMessage) (string, bool) {
 	var settings map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &settings); err != nil {
-		return false
+		return "", false
 	}
 	switch protocol {
 	case "vless":
 		var endpoints []map[string]json.RawMessage
 		if len(settings) != 1 || json.Unmarshal(settings["vnext"], &endpoints) != nil || len(endpoints) != 1 {
-			return false
+			return "", false
 		}
 		endpoint := endpoints[0]
+		address, ok := validEndpoint(endpoint)
 		var users []map[string]json.RawMessage
-		return len(endpoint) == 3 && validEndpoint(endpoint) &&
-			json.Unmarshal(endpoint["users"], &users) == nil && len(users) == 1 && validVLESSUser(users[0])
+		if len(endpoint) != 3 || !ok || json.Unmarshal(endpoint["users"], &users) != nil ||
+			len(users) != 1 || !validVLESSUser(users[0]) {
+			return "", false
+		}
+		return address, true
 	case "vmess":
-		return len(settings) == 4 && validEndpoint(settings) &&
-			nonemptyString(settings["id"]) && nonemptyString(settings["security"])
+		address, ok := validEndpoint(settings)
+		if len(settings) != 4 || !ok || !nonemptyString(settings["id"]) || !nonemptyString(settings["security"]) {
+			return "", false
+		}
+		return address, true
 	case "trojan":
-		return len(settings) == 3 && validEndpoint(settings) && nonemptyString(settings["password"])
+		address, ok := validEndpoint(settings)
+		if len(settings) != 3 || !ok || !nonemptyString(settings["password"]) {
+			return "", false
+		}
+		return address, true
 	case "hysteria":
+		address, ok := validEndpoint(settings)
 		var version int
-		return len(settings) == 3 && validEndpoint(settings) &&
-			json.Unmarshal(settings["version"], &version) == nil && version == 2
+		if len(settings) != 3 || !ok || json.Unmarshal(settings["version"], &version) != nil || version != 2 {
+			return "", false
+		}
+		return address, true
 	}
-	return false
+	return "", false
 }
 
 // The generated user does not configure Xray's background preconnect workers.
@@ -238,9 +271,27 @@ func validVLESSUser(user map[string]json.RawMessage) bool {
 	return len(user) == 2
 }
 
-func validEndpoint(fields map[string]json.RawMessage) bool {
+func validEndpoint(fields map[string]json.RawMessage) (string, bool) {
+	var address string
 	var port uint16
-	return nonemptyString(fields["address"]) && json.Unmarshal(fields["port"], &port) == nil && port != 0
+	if json.Unmarshal(fields["address"], &address) != nil || !validDialHost(address) ||
+		strings.HasPrefix(strings.ToLower(address), "env:") ||
+		json.Unmarshal(fields["port"], &port) != nil || port == 0 {
+		return "", false
+	}
+	return address, true
+}
+
+func validDialHost(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, r := range host {
+		if r <= 0x20 || r == 0x7f || r == '%' || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func nonemptyString(raw json.RawMessage) bool {

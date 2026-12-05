@@ -784,7 +784,7 @@ for scenario in ("normal", "slow-census", "census", "identity"):
             sleep(timeout)
             raise subprocess.TimeoutExpired("ps fixture", timeout)
         if scenario == "slow-census":
-            scan_time = supervisor.CENSUS_TIMEOUT - 0.02
+            scan_time = (supervisor.STOP_CONFIRM_TIMEOUT - 2 * supervisor.POLL_INTERVAL) / 3 - 0.02
             if timeout < scan_time:
                 sleep(timeout)
                 raise subprocess.TimeoutExpired("ps fixture", timeout)

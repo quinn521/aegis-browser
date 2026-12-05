@@ -434,7 +434,7 @@ test('paths select platforms and commit types select stage depth', () => {
       save('scripts/ci/platform-tests/windows-acceptance.ps1', 'Windows tests');
     }, 'fix: verify platform inputs');
     assert.deepEqual(route(mixedApk), {...iosRoute, android: true, windows: true});
-    assert.deepEqual(selectPlatformChecks(mixedApk, mixedApk.tested, apk.rulesSha), ['android', 'ios', 'windows']);
+    assert.deepEqual(selectPlatformChecks(mixedApk, mixedApk.tested, mixedApk.rulesSha), ['android', 'ios', 'windows']);
     for (const guide of androidGuides) {
       const plan = pr(() => save(guide, 'updated guide'), 'docs: explain Android releases');
       assert.equal(plan.changes[0].status, 'M', guide);
