@@ -205,4 +205,111 @@ if [[ "$gitlink_status" != *third_party/dependency* ]]; then
   exit 1
 fi
 
+(
+  SRC="$fixture_root/android-src"
+  android_out="$SRC/out/AegisAndroid"
+  REPO_ROOT="$fixture_root/android-product"
+  browser_fixture="$REPO_ROOT/apps/browser"
+  mkdir -p "$android_out/apks" "$browser_fixture/scripts" "$browser_fixture/args" "$SRC/buildtools/linux64"
+  cp "$ROOT_DIR/scripts/android-build-profile.sh" "$browser_fixture/scripts/"
+  cat "$ROOT_DIR/args/aegis-android.gn" > "$browser_fixture/args/aegis-android.gn"
+  printf '%s\n' 'import("//z.gni")' 'import("//a.gni")' >> "$browser_fixture/args/aegis-android.gn"
+  git -C "$REPO_ROOT" init -q
+  git -C "$REPO_ROOT" add apps/browser
+  git -C "$REPO_ROOT" -c user.name=AegisFixture -c user.email=aegis-fixture@example.invalid \
+    commit --no-gpg-sign -qm 'Commit Android GN template'
+  ROOT_DIR="$browser_fixture"
+  host=Linux
+  cat > "$SRC/buildtools/linux64/gn" <<'GN'
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import sys
+
+if sys.argv[1:] == ["format", "--stdin"]:
+    lines = sys.stdin.readlines()
+    last = 'import("//z.gni")'
+    sys.stdout.writelines(line for line in lines if line.rstrip("\n") != last)
+    if any(line.rstrip("\n") == last for line in lines):
+        print(last)
+elif sys.argv[1:2] == ["args"] and Path(".gn").is_file():
+    values = {
+        "aegis_android_internal_access_options": os.environ.get("TEST_STATUS_INTERNAL", "false"),
+        "aegis_android_access_product_channel": '"unknown"',
+        "android_channel": '"default"',
+        "chrome_public_manifest_package": '"com.gcsa.aegis"',
+        "host_cpu": '"x64"',
+        "target_os": '"android"',
+        "target_cpu": '"arm64"',
+    }
+    print(json.dumps([{"name": name, "default": {"value": value}} for name, value in values.items()]))
+else:
+    sys.exit(1)
+GN
+  chmod +x "$SRC/buildtools/linux64/gn"
+  touch "$SRC/.gn"
+  touch "$android_out/apks/ChromePublic.apk"
+  touch "$android_out/.aegis-apk-build.json"
+  file() { printf 'Android package (APK)\n'; }
+  android_apk_receipt() {
+    [[ "$1" == status && "$2" == "$SRC" && "$3" == "$android_out" ]] || return 1
+    if [[ ! -f "$android_out/.aegis-apk-build.json" ]]; then
+      printf 'Missing Android APK build receipt\n' >&2
+      return 1
+    fi
+    if [[ "${TEST_STATUS_BAD_IDENTITY:-0}" == 1 ]]; then
+      printf 'APK digest mismatched\n' >&2
+      return 1
+    fi
+    printf '%064d\n' 0
+  }
+  for build_host in x86_64 arm64; do
+    bash "$ROOT_DIR/scripts/android-build-profile.sh" --default-args \
+      "$ROOT_DIR/args/aegis-android.gn" "$build_host" |
+      "$SRC/buildtools/linux64/gn" format --stdin > "$android_out/args.gn"
+    errors=0
+    check_android_output >/dev/null
+    assert_eq 0 "$errors" "Android $build_host 默认参数应通过状态检查"
+  done
+  touch -t 203001010000 "$android_out/args.gn"
+  errors=0
+  check_android_output >/dev/null
+  assert_eq 0 "$errors" "身份核验通过后不按 args.gn 的修改时间拒绝产物"
+  git -C "$REPO_ROOT" update-index --skip-worktree apps/browser/args/aegis-android.gn
+  printf '\naegis_android_internal_access_options = true\n' >> "$ROOT_DIR/args/aegis-android.gn"
+  errors=0
+  warnings=0
+  check_android_output >/dev/null
+  assert_eq 0 "$errors" "Android 状态应按提交模板校验产物"
+  assert_eq 1 "$warnings" "Android 状态应报告工作区模板漂移"
+  git -C "$REPO_ROOT" update-index --no-skip-worktree apps/browser/args/aegis-android.gn
+  git -C "$REPO_ROOT" restore -- apps/browser/args/aegis-android.gn
+  touch "$android_out/apks/ChromePublic.apk"
+  errors=0
+  TEST_STATUS_BAD_IDENTITY=1 check_android_output >/dev/null
+  assert_eq 1 "$errors" "Android 状态应拒绝 APK 摘要不匹配"
+  mv "$android_out/.aegis-apk-build.json" "$fixture_root/saved-android-receipt"
+  errors=0
+  check_android_output >/dev/null
+  assert_eq 1 "$errors" "Android 状态应拒绝缺少构建清单的 APK"
+  mv "$fixture_root/saved-android-receipt" "$android_out/.aegis-apk-build.json"
+  errors=0
+  TEST_STATUS_INTERNAL=true check_android_output >/dev/null 2>&1
+  assert_eq 1 "$errors" "Android 状态检查应识别导入启用的内部配置"
+  mkdir -p "$SRC/buildtools/mac"
+  cp "$SRC/buildtools/linux64/gn" "$SRC/buildtools/mac/gn"
+  host=Darwin
+  errors=0
+  warnings=0
+  TEST_STATUS_INTERNAL=true check_android_output >/dev/null 2>&1
+  assert_eq 0 "$errors" "macOS 不应推断 Linux 的生效参数"
+  assert_eq 1 "$warnings" "macOS 应报告生效参数未验证"
+  host=Linux
+  printf '\naegis_android_internal_access_options = true\n' >> "$android_out/args.gn"
+  errors=0
+  check_android_output >/dev/null
+  assert_eq 1 "$errors" "Android 状态检查仍须拒绝内部参数"
+)
+
 printf 'PASS: status.sh fixture\n'

@@ -33,9 +33,9 @@ def slow_startup_census(*args):
     return process_states(*args)
 
 
-def reap_then_cancel(pid, signal_worker):
+def reap_then_cancel(pid, signal_worker, cancelled_at=lambda: None):
     global reaped_stages
-    status = stop_and_reap(pid, signal_worker)
+    status = stop_and_reap(pid, signal_worker, cancelled_at)
     reaped_stages += 1
     if reaped_stages == 2:  # Compiler, after the successful pre-compile check.
         os.kill(os.getpid(), signal.SIGINT)

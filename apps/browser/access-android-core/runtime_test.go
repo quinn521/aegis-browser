@@ -28,6 +28,13 @@ func TestProxyConfigRequiresOneProxyOutbound(t *testing.T) {
 		`{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":9,"users":[
 			{"id":"fixture","encryption":"none","testpre":1}]}]}}]}`,
 		`{"outbounds":[{"protocol":"hysteria","settings":{"address":null,"port":9,"version":2}}]}`,
+		`{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"node.example","port":443,"users":[{"id":"fixture","encryption":"none"}]}]}}]}`,
+		`{"outbounds":[{"protocol":"vmess","settings":{"address":"127.0.0.1","port":9,"id":"fixture","security":"auto"}}]}`,
+		`{"outbounds":[{"protocol":"vmess","settings":{"address":"node.example","port":443,"id":"fixture","security":"auto"},"streamSettings":{"network":"ws","wsSettings":{"host":"node.example","path":"/test"}}}]}`,
+		`{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"env:AEGIS_HOST","port":443,"users":[{"id":"fixture","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"node.example","useSystemCA":true}}}]}`,
+		`{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"fe80::1%wlan0","port":443,"users":[{"id":"fixture","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"node.example","useSystemCA":true}}}]}`,
+		`{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"node.example","port":443,"users":[{"id":"fixture","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"reality"}}]}`,
+		`{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"node.example","port":443,"users":[{"id":"fixture","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls"}}]}`,
 		strings.Repeat(" ", maxTransfer+1),
 	} {
 		if _, err := proxyConfig([]byte(raw)); err != errConfig {
@@ -35,11 +42,13 @@ func TestProxyConfigRequiresOneProxyOutbound(t *testing.T) {
 		}
 	}
 
+	tlsStream := `,"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"node.example","useSystemCA":true}}`
+	hysteriaStream := `,"streamSettings":{"network":"hysteria","security":"tls","tlsSettings":{"serverName":"node.example","useSystemCA":true,"alpn":["h3"]},"hysteriaSettings":{"version":2,"auth":"fixture"}}`
 	for protocol, settings := range map[string]string{
-		"vless":    `{"vnext":[{"address":"127.0.0.1","port":9,"users":[{"id":"fixture","encryption":"none"}]}]}`,
-		"vmess":    `{"address":"127.0.0.1","port":9,"id":"fixture","security":"auto"}`,
-		"trojan":   `{"address":"127.0.0.1","port":9,"password":"fixture"}`,
-		"hysteria": `{"address":"127.0.0.1","port":9,"version":2}`,
+		"vless":    `{"vnext":[{"address":"node.example","port":443,"users":[{"id":"fixture","encryption":"none"}]}]}` + tlsStream,
+		"vmess":    `{"address":"node.example","port":443,"id":"fixture","security":"auto"}` + tlsStream,
+		"trojan":   `{"address":"node.example","port":443,"password":"fixture"}` + tlsStream,
+		"hysteria": `{"address":"node.example","port":443,"version":2}` + hysteriaStream,
 	} {
 		raw := `{"outbounds":[{"protocol":"` + protocol + `","tag":"owned","settings":` + settings + `}]}`
 		config, err := proxyConfig([]byte(raw))
@@ -271,6 +280,19 @@ func TestReadsOnOneStreamAreSerializedAndCloseInterrupts(t *testing.T) {
 			}
 		case <-time.After(time.Second):
 			t.Fatal("close did not interrupt pending reads")
+		}
+	}
+}
+
+func TestValidDialHostRejectsZonesAndWhitespace(t *testing.T) {
+	for _, invalid := range []string{"", "   ", "host name", "host\n", "fe80::1%wlan0", "[fe80::1%25wlan0]\t", strings.Repeat("a", 254)} {
+		if validDialHost(invalid) {
+			t.Errorf("expected dial host %q to be rejected", invalid)
+		}
+	}
+	for _, valid := range []string{"127.0.0.1", "::1", "node.example", "2001:db8::1"} {
+		if !validDialHost(valid) {
+			t.Errorf("expected dial host %q to be accepted", valid)
 		}
 	}
 }

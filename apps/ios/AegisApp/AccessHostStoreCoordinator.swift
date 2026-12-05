@@ -20,8 +20,6 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     private let ruleGroups = AccessSiteRuleGroupRegistry()
     private var intents: [AccessHostStoreKey: AccessProxyIntentState] = [:]
     var offersLocationService: Bool { !(publisher is AccessFailClosedProxyEntryPublisher) }
-    /// Smart mode replaces the default location-privacy first attempt for sites outside its rules.
-    var smartModeReplacesDefaultLocationPrivacy: Bool { defaultLocationPrivacy }
     private let defaultLocationPrivacy: Bool
     private let locationPreferences: UserDefaults?
     private static let directSitesKey = "browser.locationPrivacy.directSites"
@@ -33,11 +31,42 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     private let websiteRoutePolicy: AccessWebsiteRoutePolicy
     let geoSiteCache: AccessGeoSiteCache?
     private var geoSiteView: AccessGeoSiteCache.View?
-    private var comparingWebsitePolicy = false
+    private let networkRegion: AccessNetworkRegionResolver?
+    private var regionSettingsWindows: Set<UUID> = []
+    private var explicitRegionWindows: [UUID: (tab: UUID, edit: UUID?)] = [:]
+    private var regionEdits: [UUID: RegionEdit] = [:]
+    @Published private var regionPreviews: [UUID: AccessNetworkRegionResolver.State] = [:]
+    private var regionPreviewEpochs: [UUID: UUID] = [:]
+    private var lastDetectedRegion: AccessGeoSiteCache.Region?
+    struct RegionChangeNotice: Identifiable {
+        let id = UUID()
+        let window: UUID
+        let region: AccessGeoSiteCache.Region
+    }
+    @Published private(set) var regionChangeNotice: RegionChangeNotice?
+    private var websitePolicySnapshot: WebsitePolicySnapshot?
     private var geoSiteRestoreTask: Task<Void, Never>?
     private let geoSiteTransport: AccessGeoSiteUpdateTransport?
     private var geoSiteForegroundWindows: [UUID: UUID] = [:]
     private var geoSiteRefresh: (context: AccessGeoSiteCache.Context, task: Task<Void, Never>)?
+    enum RuleUpdateState: Equatable {
+        case idle, checking, downloading(Int, Int), verifying
+        case interrupted(Int), failed, current, updated
+
+        var isInterrupted: Bool {
+            if case .interrupted = self { return true }
+            return false
+        }
+    }
+
+    @Published private(set) var ruleUpdateState: RuleUpdateState = .idle
+    var isRefreshingGeoSite: Bool { geoSiteRefresh != nil }
+    @Published private var manualRuleUpdateRequested = false
+    private var ruleReviewWaiters = 0
+    private var ruleUpdateIncludesOverseas = false
+    private var ruleDownloadCleanup: Task<Void, Never>?
+    private var ruleDownloadGeneration = UUID()
+    private var lastRuleDownload: AccessGeoSiteDownload?
     private var geoSiteRemoteTask: Task<Void, Never>?
     private var geoSiteRemoteRetryAfter: Date?
     private let geoSiteRemoteSource: AccessGeoSiteRemoteSource?
@@ -46,6 +75,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     @Published private(set) var overseasAccelerationEnabled = false
     @Published private var overseasRules: AccessOverseasRuleList?
     var overseasAccelerationHostCount: Int { overseasRules?.count ?? 0 }
+    private var protectedSites: Set<AccessHostStoreKey> = []
     private var websiteRouteChoices: [AccessSiteHost: AccessWebsiteRouteChoice] = [:]
     private let categoryOwner = UUID()
     private var categorySelectionRevision: UInt64 = 0
@@ -99,6 +129,8 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         clock: (any AccessPreparationClock)? = nil,
         channel: AccessReleaseChannel = .release,
         alphaWebsiteAcceleration: Bool = false,
+        privateBetaWebsiteAcceleration: Bool = false,
+        accountWebsiteRoutes: Bool = false,
         probeRunner: AccessSiteProbeRunner = AccessSiteProbeRunner(),
         defaultLocationPrivacy: Bool = false,
         locationPreferences: UserDefaults? = nil,
@@ -106,6 +138,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         geoSiteCache: AccessGeoSiteCache? = nil,
         geoSiteTransport: AccessGeoSiteUpdateTransport? = nil,
         geoSiteRemoteSource: AccessGeoSiteRemoteSource? = nil,
+        networkRegion: AccessNetworkRegionResolver? = nil,
         registry: AccessHostDataStoreRegistry = AccessHostDataStoreRegistry(),
         overseasRules: AccessOverseasRuleList? = nil
     ) {
@@ -113,7 +146,8 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         self.publisher = publisher ?? AccessFailClosedProxyEntryPublisher()
         self.clock = clock ?? AccessContinuousPreparationClock()
         self.releaseChannel = channel == .unknown ? .release : channel
-        self.supportsWebsiteAcceleration = channel == .dev || (channel == .alpha && alphaWebsiteAcceleration)
+        self.supportsWebsiteAcceleration = accountWebsiteRoutes || channel == .dev || (channel == .alpha && alphaWebsiteAcceleration)
+            || (channel == .beta && privateBetaWebsiteAcceleration)
         self.probeRunner = probeRunner
         self.defaultLocationPrivacy = defaultLocationPrivacy
         self.locationPreferences = locationPreferences
@@ -121,6 +155,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         self.geoSiteCache = self.supportsWebsiteAcceleration ? geoSiteCache : nil
         self.geoSiteTransport = self.geoSiteCache == nil ? nil : geoSiteTransport
         self.geoSiteRemoteSource = self.geoSiteCache == nil ? nil : geoSiteRemoteSource
+        self.networkRegion = self.geoSiteCache == nil ? nil : networkRegion
         geoSiteView = self.geoSiteCache?.view
         if self.supportsWebsiteAcceleration, self.geoSiteCache == nil {
             if let stored = locationPreferences?.data(forKey: Self.overseasListKey) {
@@ -141,14 +176,21 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 selectedWebsiteCategories = Set(stored.compactMap(AccessGeoSiteCategory.init(rawValue:)))
             }
         }
-        if self.supportsWebsiteAcceleration, let locationPreferences {
-            websiteAccelerationMode = locationPreferences.string(forKey: Self.accelerationModeKey)
-                .flatMap(AccessWebsiteAccelerationMode.init(rawValue:)) ?? .manual
+        if let locationPreferences {
+            if self.supportsWebsiteAcceleration {
+                websiteAccelerationMode = locationPreferences.string(forKey: Self.accelerationModeKey)
+                    .flatMap(AccessWebsiteAccelerationMode.init(rawValue:)) ?? .manual
+            }
             for (name, value) in locationPreferences.dictionary(forKey: Self.accelerationChoicesKey) ?? [:] {
-                guard let url = URL(string: "https://\(name)/"), let host = AccessWebsiteRoutePolicy.websiteHost(url),
-                      host.rawValue == name, let raw = value as? String,
-                      let choice = AccessWebsiteRouteChoice(rawValue: raw) else { continue }
-                websiteRouteChoices[host] = choice
+                guard let url = URL(string: "https://\(name)/"), let raw = value as? String else { continue }
+                if raw == "privacy" || raw == "privacy+service" {
+                    guard let host = Self.httpHost(url), host.rawValue == name,
+                          AccessLocalSite.classify(name) == nil else { continue }
+                    protectedSites.insert(.init(scopeID: "ordinary", host: host, isPrivate: false))
+                    if raw == "privacy+service" { websiteRouteChoices[host] = .service }
+                } else if let host = AccessWebsiteRoutePolicy.websiteHost(url), host.rawValue == name {
+                    websiteRouteChoices[host] = AccessWebsiteRouteChoice(rawValue: raw)
+                }
             }
         }
         for name in locationPreferences?.stringArray(forKey: Self.directSitesKey) ?? [] {
@@ -173,6 +215,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             }
         }
         if let cache = self.geoSiteCache {
+            self.networkRegion?.onChange = { [weak self] change in self?.networkRegionChanged(change) }
             cache.onChange = { [weak self] view in self?.applyGeoSiteView(view) }
             restoreGeoSiteCache(cache)
         }
@@ -208,30 +251,45 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
 
     func setGeoSiteForeground(window: UUID, eligible: Bool) {
         guard geoSiteCache != nil else { return }
+        if (geoSiteForegroundWindows[window] != nil) != eligible,
+           networkRegion?.currentCountryCode != nil {
+            // Eligibility is not published. Refresh presentation without changing
+            // routing/approval revisions or creating lookup demand.
+            objectWillChange.send()
+        }
         if eligible {
             guard geoSiteForegroundWindows[window] == nil else { return }
             geoSiteForegroundWindows[window] = UUID()
             checkpointGeoSiteClock()
         } else {
             geoSiteForegroundWindows[window] = nil
+            explicitRegionWindows[window] = nil
+            networkRegion?.validatePreview()
             if geoSiteForegroundWindows.isEmpty { geoSiteRemoteTask?.cancel() }
             if let geoSiteTransport { reconcileGeoSiteRefresh(using: geoSiteTransport) }
         }
+        reconcileNetworkRegionDemand(startIfNeeded: eligible)
     }
 
     private func reconcileGeoSiteRefresh(using transport: AccessGeoSiteUpdateTransport) {
         guard let cache = geoSiteCache else { return }
-        let context = geoSiteForegroundWindows.isEmpty ? nil : cache.updateContext()
+        let demand = cache.updateContext()
+        let context = geoSiteForegroundWindows.isEmpty ? nil : demand
         if let running = geoSiteRefresh {
             if context != running.context { running.task.cancel() }
             return
         }
-        guard let context, cache.refreshState.nextAttempt.map({ $0 <= cache.effectiveTime }) != false else { return }
+        if demand == nil, cache.ruleDownload == nil { discardRuleDownload() }
+        guard ruleDownloadCleanup == nil, let context,
+              cache.refreshState.nextAttempt.map({ $0 <= cache.effectiveTime }) != false else { return }
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.refreshGeoSite(cache, transport: transport, context: context)
         }
         geoSiteRefresh = (context, task)
+        ruleDownloadGeneration = UUID()
+        ruleUpdateIncludesOverseas = cache.wantsOverseasRules
+        ruleUpdateState = .checking
     }
 
     private func refreshGeoSite(_ cache: AccessGeoSiteCache, transport: AccessGeoSiteUpdateTransport,
@@ -242,44 +300,121 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 reconcileGeoSiteRefresh(using: transport)
             }
         }
-        guard canPublishGeoSiteRefresh(context) else { return }
         let now = cache.effectiveTime
         let prior = cache.refreshState
+        let download = cache.ruleDownload
+        lastRuleDownload = download
+        let includesOverseas = ruleUpdateIncludesOverseas
+        let admission = cache.downloadAdmission()
         var attempting = prior
         attempting.lastRequest = now
         attempting.checkedAt = nil
         attempting.nextAttempt = now.addingTimeInterval(Self.geoSiteRetry[min(prior.failureCount, 3)])
-        do { try cache.setRefreshState(attempting, using: context) }
-        catch { return }
 
+        let (events, progress) = AsyncStream<AccessGeoSiteUpdateTransport.Progress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let reporter = Task { @MainActor in
+            for await event in events where self.canPublishGeoSiteRefresh(context) {
+                switch event {
+                case .checking: self.ruleUpdateState = .checking
+                case .downloading(let bytes, let total): self.ruleUpdateState = .downloading(bytes, total)
+                case .verifying: self.ruleUpdateState = .verifying
+                }
+            }
+        }
         do {
+            guard canPublishGeoSiteRefresh(context) else { throw CancellationError() }
+            try cache.setRefreshState(attempting, using: context)
             let conditional = await cache.conditionalReceipt(using: context)
-            guard canPublishGeoSiteRefresh(context) else { return }
+            guard canPublishGeoSiteRefresh(context) else { throw CancellationError() }
             let overseasFlight = try cache.beginOverseasRefresh(using: context)
             defer { cache.endOverseasRefresh(overseasFlight) }
             let result = try await transport.load(etag: conditional?.etag, highWater: cache.highWater, now: now,
-                                                  includeOverseas: cache.wantsOverseasRules) { admitted in
+                                                  includeOverseas: includesOverseas, download: download,
+                                                  allowsReceipt: admission, progress: { progress.yield($0) }) { admitted in
                 try? await cache.apply(admitted, using: context) { false }
             }
+            progress.finish()
+            await reporter.value
             var refreshed = AccessGeoSiteCache.RefreshState(lastRequest: now, checkedAt: cache.effectiveTime)
+            let completed: RuleUpdateState
             switch result {
             case .candidate(let candidate, let etag):
                 refreshed.etag = etag
                 try await cache.apply(candidate, using: context, refreshed: refreshed) {
                     self.canPublishGeoSiteRefresh(context)
                 }
+                completed = includesOverseas && candidate.overseas == nil ? .failed : .updated
             case .notModified(let responseETag):
                 guard let conditional, responseETag == nil || responseETag == conditional.etag,
                       await cache.conditionalReceipt(using: context) == conditional,
                       canPublishGeoSiteRefresh(context) else { throw AccessGeoSiteCache.Failure.stale }
                 refreshed.etag = conditional.etag
                 try cache.setRefreshState(refreshed, using: context)
+                completed = .current
             }
+            await Task.detached(priority: .utility) { try? download?.discard() }.value
+            lastRuleDownload = nil
+            if includesOverseas { manualRuleUpdateRequested = false }
+            ruleUpdateState = completed
         } catch {
-            guard canPublishGeoSiteRefresh(context) else { return }
-            let failures = min(prior.failureCount + 1, Self.geoSiteRetry.count)
-            let next = cache.effectiveTime.addingTimeInterval(Self.geoSiteRetry[failures - 1])
-            try? cache.setRefreshState(.init(failureCount: failures, nextAttempt: next, lastRequest: now), using: context)
+            progress.finish()
+            await reporter.value
+            let stillEligible = cache.updateContext() != nil
+            let valid = canPublishGeoSiteRefresh(context)
+            if valid {
+                let failures = min(prior.failureCount + 1, Self.geoSiteRetry.count)
+                let next = cache.effectiveTime.addingTimeInterval(Self.geoSiteRetry[failures - 1])
+                try? cache.setRefreshState(.init(failureCount: failures, nextAttempt: next, lastRequest: now), using: context)
+            }
+            let now = cache.effectiveTime
+            let allowed = cache.downloadAdmission()
+            let paused = await Task.detached(priority: .utility) { () -> Int? in
+                let saved = download?.checkpoint(now: now)
+                if let saved, stillEligible, allowed(saved.receipt) { return saved.count }
+                try? download?.discard()
+                return nil
+            }.value
+            if let paused, cache.updateContext() != nil {
+                ruleUpdateState = .interrupted(paused)
+            } else {
+                if paused != nil {
+                    await Task.detached(priority: .utility) { try? download?.discard() }.value
+                }
+                lastRuleDownload = nil
+                ruleUpdateState = valid && canPublishGeoSiteRefresh(context) ? .failed : .idle
+            }
+        }
+    }
+
+    func restoreRuleDownloadStatus() async {
+        guard geoSiteRefresh == nil, ruleDownloadCleanup == nil, let cache = geoSiteCache,
+              let download = cache.ruleDownload, !overseasSettings.remotelyPaused else { return }
+        switch ruleUpdateState {
+        case .idle, .interrupted, .failed: break
+        default: return
+        }
+        let generation = ruleDownloadGeneration
+        let now = cache.effectiveTime
+        let checkpoint = await Task.detached(priority: .utility) { download.checkpoint(now: now) }.value
+        guard !Task.isCancelled, ruleDownloadGeneration == generation, geoSiteRefresh == nil,
+              cache.ruleDownload?.owner == download.owner, !overseasSettings.remotelyPaused else { return }
+        if let checkpoint, cache.downloadAdmission()(checkpoint.receipt) {
+            lastRuleDownload = download
+            ruleUpdateState = .interrupted(checkpoint.count)
+        } else if case .interrupted = ruleUpdateState {
+            ruleUpdateState = .idle
+        }
+    }
+
+    private func discardRuleDownload() {
+        guard geoSiteRefresh == nil, ruleDownloadCleanup == nil, let download = lastRuleDownload else { return }
+        lastRuleDownload = nil
+        ruleDownloadGeneration = UUID()
+        ruleDownloadCleanup = Task { @MainActor [weak self] in
+            await Task.detached(priority: .utility) { try? download.discard() }.value
+            guard let self else { return }
+            self.ruleDownloadCleanup = nil
+            if let transport = self.geoSiteTransport { self.reconcileGeoSiteRefresh(using: transport) }
         }
     }
 
@@ -298,9 +433,14 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     private func restoreGeoSiteCache(_ cache: AccessGeoSiteCache) {
-        let migration = AccessGeoSiteCache.Selection(mode: websiteAccelerationMode, categories: selectedWebsiteCategories)
         let hasLegacySettings = locationPreferences?.object(forKey: Self.accelerationModeKey) != nil
             || locationPreferences?.object(forKey: Self.accelerationCategoriesKey) != nil
+        let hasPriorAccessSettings = hasLegacySettings || [Self.overseasEnabledKey, Self.overseasListKey,
+                                                          Self.accelerationChoicesKey, Self.directSitesKey]
+            .contains { locationPreferences?.object(forKey: $0) != nil }
+        let migration = hasPriorAccessSettings
+            ? AccessGeoSiteCache.Selection(mode: websiteAccelerationMode, categories: selectedWebsiteCategories)
+            : .init(categories: [], automaticScope: .all, mainlandEnabled: false, regionSource: .automatic)
         geoSiteRestoreTask = Task { await cache.restore(migrating: migration, usesLegacyBundledConsent: hasLegacySettings) }
     }
 
@@ -328,16 +468,41 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
 
     private func applyGeoSiteView(_ view: AccessGeoSiteCache.View) {
         let selection = view.selection
-        let modeChanged = selection.map { $0.mode != websiteAccelerationMode } == true
+        let revokedRules = (geoSiteView?.selection?.mode == .smart && selection?.mode == .manual)
+            || (geoSiteView?.overseas.selection.enabled == true && !view.overseas.selection.enabled)
+            || (geoSiteView?.overseas.remotelyPaused != true && view.overseas.remotelyPaused)
+        let modeChanged = selection?.mode != geoSiteView?.selection?.mode
+            || selection?.region != geoSiteView?.selection?.region
+            || selection?.regionSource != geoSiteView?.selection?.regionSource
+            || selection?.automaticScope != geoSiteView?.selection?.automaticScope
+            || selection?.mainlandEnabled != geoSiteView?.selection?.mainlandEnabled
         changeWebsitePolicy(modeChanged ? .mode : .catalogue) {
             geoSiteView = view
+            if selection?.usesAutomaticRegion != true {
+                networkRegion?.reset()
+                geoSiteCache?.automaticRegion = nil
+                lastDetectedRegion = nil
+            }
             if let selection {
                 websiteAccelerationMode = selection.mode
                 selectedWebsiteCategories = selection.categories
             }
             categorySelectionRevision &+= 1
         }
+        if revokedRules, let cache = geoSiteCache {
+            manualRuleUpdateRequested = false
+            cache.cancelOverseasPreview()
+            if !cache.hasAutomaticRefreshDemand {
+                discardRuleDownload()
+                ruleUpdateState = .idle
+            }
+        }
+        if geoSiteCache?.runtimeStatus != .ready || selection.map({ $0.usesAutomaticRegion && hasRegionDependentScopes($0) }) != true {
+            clearPausedRegionLookups()
+        }
         if let geoSiteTransport { reconcileGeoSiteRefresh(using: geoSiteTransport) }
+        networkRegion?.validatePreview()
+        reconcileNetworkRegionDemand()
     }
 
     private func accelerationAllowed(for key: AccessHostStoreKey) -> Bool {
@@ -353,6 +518,411 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             && accelerationAllowed(scopeID: tab.browsingScopeID, isPrivate: tab.profile.isPrivate)
     }
 
+    var websiteSelection: AccessGeoSiteCache.Selection? { geoSiteView?.selection }
+
+    var networkRegionState: AccessNetworkRegionResolver.State { networkRegion?.currentState ?? .idle }
+
+    // Reading presentation never adds lookup demand. Reuse the full privacy gate,
+    // including private/ineligible tabs, rather than the foreground-only UI warning.
+    func networkCountryCode(for tab: BrowserTab) -> String? {
+        guard websiteSelection?.usesAutomaticRegion == true,
+              canExplicitlyLookupRegion(for: tab),
+              geoSiteForegroundWindows.keys.contains(where: {
+                  BrowserSession.foregroundStandardTab(in: $0) === tab
+              }) else { return nil }
+        return networkRegion?.currentCountryCode
+    }
+
+    private func networkRegionChanged(_ event: AccessNetworkRegionResolver.Change) {
+        if event == .resolved || event == .lookupFailed {
+            clearPausedRegionLookups()
+            explicitRegionWindows.removeAll()
+        }
+        if event == .resolved || event == .invalidated,
+           websiteSelection?.usesAutomaticRegion == true, let cache = geoSiteCache {
+            let region = networkRegion?.appliedRegion
+            let changedRegion = cache.automaticRegion != region
+            let reconcileRegionalRoutes = websiteSelection?.mode == .smart && websiteSelection?.automaticScope != nil
+            if reconcileRegionalRoutes {
+                let scope: WebsitePolicyChange = changedRegion ? .mode : .catalogue
+                changeWebsitePolicy(scope, regionUpdate: region == nil ? .invalidated : .resolved) {
+                    cache.automaticRegion = region
+                }
+            } else {
+                // An explicit retry in manual website mode owns its own authorization.
+                cache.automaticRegion = region
+                revision &+= 1
+            }
+            if event == .resolved, let region {
+                if let previous = lastDetectedRegion, previous != region,
+                   websiteSelection?.mode == .smart, websiteSelection?.automaticScope != nil,
+                   regionalRulesApply(in: region),
+                   let window = geoSiteForegroundWindows.keys.first(where: { window in
+                       guard let tab = BrowserSession.foregroundStandardTab(in: window) else { return false }
+                       return canExplicitlyLookupRegion(for: tab)
+                   }) {
+                    regionChangeNotice = .init(window: window, region: region)
+                }
+                lastDetectedRegion = region
+            }
+        } else {
+            revision &+= 1
+        }
+    }
+
+    private func regionalRulesApply(in region: AccessGeoSiteCache.Region) -> Bool {
+        guard geoSiteCache?.runtimeStatus == .ready, let selection = websiteSelection else { return false }
+        if region == .mainland {
+            return overseasSettings.ready && !overseasSettings.unsaved && !overseasSettings.remotelyPaused
+                && overseasSettings.selection.hasEnabledScope
+        }
+        return selection.selectedMainlandCategories.contains { category in
+            guard case .available? = geoSiteView?.groups[category] else { return false }
+            return true
+        }
+    }
+
+    private func reconcileNetworkRegionDemand(startIfNeeded: Bool = true) {
+        networkRegion?.setDemand(startIfNeeded: startIfNeeded) { [weak self] in self?.needsNetworkRegionLookup() == true }
+    }
+
+    private func clearPausedRegionLookups() {
+        for tab in BrowserSession.openTabs() where tab.hostCoordinator === self { tab.clearPausedRegionLookup() }
+    }
+
+    private func hasRegionDependentScopes(_ selection: AccessGeoSiteCache.Selection) -> Bool {
+        let overseas = overseasSettings
+        let overseasNeedsRegion = !overseas.unsaved && !overseas.remotelyPaused && overseas.selection.hasEnabledScope
+        return selection.mode == .smart && selection.automaticScope != nil
+            && (!selection.selectedMainlandCategories.isEmpty || overseasNeedsRegion)
+    }
+
+    private func needsNetworkRegionLookup(from origin: BrowserTab? = nil) -> Bool {
+        let status = geoSiteCache?.runtimeStatus
+        guard let selection = websiteSelection, selection.usesAutomaticRegion, status == .ready || status == .clockRollback
+        else { return false }
+        if origin == nil, explicitRegionWindows.contains(where: { window, demand in
+            guard geoSiteForegroundWindows[window] != nil,
+                  let tab = BrowserSession.foregroundStandardTab(in: window), tab.instanceID == demand.tab else { return false }
+            return canExplicitlyLookupRegion(for: tab)
+        }) { return true }
+        return status == .ready && hasRegionDependentScopes(selection)
+            && geoSiteForegroundWindows.keys.contains { window in
+                guard let tab = BrowserSession.foregroundStandardTab(in: window), origin == nil || origin === tab else { return false }
+                return canLookupRegion(for: tab)
+            }
+    }
+
+    private func canLookupRegion(for tab: BrowserTab) -> Bool {
+        guard offersWebsiteAcceleration(for: tab), !tab.hasCommittedLocationProtection else { return false }
+        let destinations = [tab.mainFrameRouteTargetURL, tab.activeMainFrameNavigationURL,
+                            tab.liveCommittedDocumentURL, tab.pausedRegionLookupURL]
+        guard destinations.contains(where: { $0.flatMap(AccessWebsiteRoutePolicy.websiteHost) != nil }) else { return false }
+        return !(destinations + [tab.addressBarURL]).compactMap { $0.flatMap(Self.httpHost) }
+            .contains { requiresLocationPrivacy(tab: tab, host: $0.rawValue) }
+    }
+
+    private func canExplicitlyLookupRegion(for tab: BrowserTab) -> Bool {
+        guard offersWebsiteAcceleration(for: tab), !tab.hasCommittedLocationProtection else { return false }
+        let urls = [tab.mainFrameRouteTargetURL, tab.activeMainFrameNavigationURL,
+                    tab.liveCommittedDocumentURL, tab.pausedRegionLookupURL, tab.addressBarURL]
+        return !urls.compactMap { $0.flatMap(Self.httpHost) }
+            .contains { requiresLocationPrivacy(tab: tab, host: $0.rawValue) }
+    }
+
+    func isRegionDetectionBlockedByLocationProtection(for tab: BrowserTab) -> Bool {
+        guard offersWebsiteAcceleration(for: tab), geoSiteForegroundWindows.keys.contains(where: {
+            BrowserSession.foregroundStandardTab(in: $0) === tab
+        }) else { return false }
+        return !canExplicitlyLookupRegion(for: tab)
+    }
+
+    func setRegionSettingsVisible(_ visible: Bool, window: UUID) {
+        if visible { regionSettingsWindows.insert(window) }
+        else {
+            regionSettingsWindows.remove(window)
+            if explicitRegionWindows[window]?.edit != nil { explicitRegionWindows[window] = nil }
+        }
+        reconcileNetworkRegionDemand(startIfNeeded: false)
+    }
+
+    func foregroundNavigationChanged(tab: BrowserTab?) {
+        guard networkRegion != nil else { return }
+        for (window, demand) in explicitRegionWindows {
+            guard let active = BrowserSession.foregroundStandardTab(in: window),
+                  active.instanceID == demand.tab, canExplicitlyLookupRegion(for: active) else {
+                explicitRegionWindows[window] = nil
+                continue
+            }
+        }
+        networkRegion?.validatePreview()
+        reconcileNetworkRegionDemand(startIfNeeded: tab.map { needsNetworkRegionLookup(from: $0) } == true)
+    }
+
+    func retryNetworkRegion() {
+        guard let window = regionSettingsWindows.first(where: { window in
+            guard geoSiteForegroundWindows[window] != nil,
+                  let tab = BrowserSession.foregroundStandardTab(in: window) else { return false }
+            return canExplicitlyLookupRegion(for: tab)
+        }), let tab = BrowserSession.foregroundStandardTab(in: window) else { return }
+        explicitRegionWindows[window] = (tab.instanceID, nil)
+        reconcileNetworkRegionDemand()
+        networkRegion?.retry()
+    }
+
+    func retryNetworkRegion(for edit: RegionEdit, browser: BrowserSession) {
+        guard validRegionEdit(edit, browser: browser), let tab = browser.activeTab,
+              canExplicitlyLookupRegion(for: tab) else { return }
+        explicitRegionWindows[edit.window] = (tab.instanceID, edit.id)
+        reconcileNetworkRegionDemand()
+        networkRegion?.retry()
+    }
+
+    struct RegionEdit: Identifiable {
+        let id: UUID
+        let selection: AccessGeoSiteCache.Selection
+        fileprivate let owner: UUID
+        fileprivate let window: UUID
+        fileprivate let epoch: UUID
+        fileprivate let tabID: UUID
+        fileprivate let tabRevision: UInt64
+    }
+
+    func beginRegionEdit(for browser: BrowserSession) throws -> RegionEdit {
+        guard let tab = browser.activeTab, offersWebsiteAcceleration(for: tab),
+              let cache = geoSiteCache, let selection = cache.selection, let owner = cache.selectionOwner,
+              let epoch = geoSiteForegroundWindows[browser.standardProfileID] else {
+            throw AccessGeoSiteCache.Failure.ineligible
+        }
+        let edit = RegionEdit(id: UUID(), selection: selection, owner: owner, window: browser.standardProfileID,
+                              epoch: epoch, tabID: tab.instanceID, tabRevision: browser.tabSelectionRevision)
+        regionEdits[edit.id] = edit
+        return edit
+    }
+
+    private func validRegionEdit(_ edit: RegionEdit, browser: BrowserSession) -> Bool {
+        guard regionEdits[edit.id] != nil, browser.standardProfileID == edit.window,
+              geoSiteForegroundWindows[edit.window] == edit.epoch,
+              browser.tabSelectionRevision == edit.tabRevision, let tab = browser.activeTab,
+              tab.instanceID == edit.tabID, offersWebsiteAcceleration(for: tab),
+              geoSiteCache?.selectionOwner == edit.owner, geoSiteCache?.selection == edit.selection else { return false }
+        return true
+    }
+
+    func regionPreviewState(for edit: RegionEdit) -> AccessNetworkRegionResolver.State {
+        regionPreviews[edit.id] ?? .idle
+    }
+
+    func previewRegion(for edit: RegionEdit, browser: BrowserSession) {
+        guard validRegionEdit(edit, browser: browser), let tab = browser.activeTab,
+              geoSiteCache?.runtimeStatus == .ready || geoSiteCache?.runtimeStatus == .clockRollback,
+              canExplicitlyLookupRegion(for: tab), let networkRegion else { return }
+        networkRegion.preview(id: edit.id, eligible: { [weak self, weak browser] in
+            guard let self, let browser, self.validRegionEdit(edit, browser: browser),
+                  self.geoSiteCache?.runtimeStatus == .ready || self.geoSiteCache?.runtimeStatus == .clockRollback,
+                  let tab = browser.activeTab else { return false }
+            return self.canExplicitlyLookupRegion(for: tab)
+        }, changed: { [weak self] state in
+            guard let self else { return }
+            self.regionPreviews[edit.id] = state
+            let epoch = UUID()
+            self.regionPreviewEpochs[edit.id] = epoch
+            if case .resolved = state {
+                Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: .seconds(180)) } catch { return }
+                    guard let self, self.regionPreviewEpochs[edit.id] == epoch else { return }
+                    self.cancelRegionPreview(edit)
+                }
+            }
+        })
+    }
+
+    func cancelRegionPreview(_ edit: RegionEdit) {
+        networkRegion?.cancelPreview(id: edit.id)
+        regionPreviews[edit.id] = nil
+        regionPreviewEpochs[edit.id] = nil
+    }
+
+    func cancelRegionEdit(_ edit: RegionEdit, for browser: BrowserSession) {
+        guard edit.window == browser.standardProfileID else { return }
+        cancelRegionPreview(edit)
+        if explicitRegionWindows[edit.window]?.edit == edit.id {
+            explicitRegionWindows[edit.window] = nil
+            reconcileNetworkRegionDemand(startIfNeeded: false)
+        }
+        regionEdits[edit.id] = nil
+    }
+
+    @discardableResult
+    func commitRegionEdit(_ edit: RegionEdit, source: AccessGeoSiteCache.RegionSource,
+                          region: AccessGeoSiteCache.Region?, for browser: BrowserSession) throws -> AccessGeoSiteCache.Selection {
+        guard validRegionEdit(edit, browser: browser), let cache = geoSiteCache else {
+            throw AccessGeoSiteCache.Failure.stale
+        }
+        guard source == .automatic || region != nil else { throw AccessGeoSiteCache.Failure.ineligible }
+        var selection = edit.selection
+        selection.regionSource = source
+        if source == .manual { selection.region = region }
+        try cache.setSelection(selection)
+        cancelRegionEdit(edit, for: browser)
+        if source == .automatic {
+            requestCommittedRegionDetection(for: browser)
+        }
+        return selection
+    }
+
+    private func requestCommittedRegionDetection(for browser: BrowserSession) {
+        guard geoSiteForegroundWindows[browser.standardProfileID] != nil,
+              let tab = browser.activeTab, canExplicitlyLookupRegion(for: tab) else { return }
+        explicitRegionWindows[browser.standardProfileID] = (tab.instanceID, nil)
+        reconcileNetworkRegionDemand()
+    }
+
+    var automaticSelected: Bool {
+        websiteAccelerationMode == .smart
+            || (websiteSelection?.automaticScope == nil
+                && (geoSiteCache == nil ? overseasAccelerationEnabled : overseasSettings.selection.enabled))
+    }
+
+    func showsManualConnectionPrompt(for tab: BrowserTab) -> Bool {
+        guard offersWebsiteAcceleration(for: tab) else { return true }
+        guard geoSiteCache == nil || websiteSelection != nil else { return false }
+        return !automaticSelected
+    }
+
+    func chooseRegion(_ region: AccessGeoSiteCache.Region, for tab: BrowserTab) throws {
+        guard offersWebsiteAcceleration(for: tab), let cache = geoSiteCache,
+              var selection = cache.selection, !selection.usesAutomaticRegion else {
+            throw AccessGeoSiteCache.Failure.ineligible
+        }
+        selection.region = region
+        selection.regionSource = .manual
+        try cache.setSelection(selection)
+    }
+
+    func selectRegionSource(_ source: AccessGeoSiteCache.RegionSource, for tab: BrowserTab) throws {
+        guard offersWebsiteAcceleration(for: tab), let cache = geoSiteCache,
+              var selection = cache.selection else { throw AccessGeoSiteCache.Failure.ineligible }
+        selection.regionSource = source
+        try cache.setSelection(selection)
+    }
+
+    func selectManual(for tab: BrowserTab) throws {
+        guard offersWebsiteAcceleration(for: tab), let cache = geoSiteCache,
+              var selection = cache.selection else { throw AccessGeoSiteCache.Failure.ineligible }
+        if selection.automaticScope == nil {
+            selection.categories = selection.regionalCategoryDraft
+            selection.automaticScope = overseasSettings.hasSavedSelection
+                ? overseasSettings.selection.mode : (selection.mode == .manual ? .all : .categories)
+        }
+        selection.mode = .manual
+        try cache.setSelection(selection)
+    }
+
+    struct RegionalConfirmation: Identifiable {
+        let id = UUID()
+        let website: AccessGeoSiteCache.Selection
+        let overseas: AccessOverseasSelection
+        let offer: AccessGeoSiteCache.OverseasConfirmation?
+        let domesticVersions: [AccessGeoSiteCategory: String]
+        let overseasVersion: String?
+        fileprivate let revision: UInt64
+        fileprivate let window: UUID
+        fileprivate let tabRevision: UInt64
+        fileprivate let tabID: UUID
+    }
+
+    enum RegionalConfirmationFailure: Error { case rulesUnavailable }
+
+    func regionalConfirmation(_ website: AccessGeoSiteCache.Selection, overseas: AccessOverseasSelection,
+                              for browser: BrowserSession, reviewOverseasExpansion: Bool = false) async throws -> RegionalConfirmation {
+        guard let tab = browser.activeTab, offersWebsiteAcceleration(for: tab), let cache = geoSiteCache,
+              let epoch = geoSiteForegroundWindows[browser.standardProfileID], website.isValid,
+              website.mode == .smart, website.automaticScope == overseas.mode else { throw AccessGeoSiteCache.Failure.ineligible }
+        let tabRevision = browser.tabSelectionRevision
+        let previousWebsite = cache.selection
+        let saved = overseasSettings
+        func stillEditing() -> Bool {
+            !Task.isCancelled && browser.activeTab === tab && browser.tabSelectionRevision == tabRevision
+                && geoSiteForegroundWindows[browser.standardProfileID] == epoch
+                && cache.selection == previousWebsite && overseasSettings.selection == saved.selection
+        }
+        func waitForRules() async throws {
+            while let refresh = geoSiteRefresh {
+                await refresh.task.value
+                try Task.checkCancellation()
+                guard stillEditing() else { throw AccessGeoSiteCache.Failure.stale }
+            }
+        }
+        let needsApproval = overseas.enabled && (!saved.selection.enabled || saved.selection.scope != overseas.scope)
+        if needsApproval {
+            ruleReviewWaiters += 1
+            defer {
+                ruleReviewWaiters -= 1
+                if ruleReviewWaiters == 0, !manualRuleUpdateRequested { cache.cancelOverseasPreview() }
+            }
+            // A running refresh owns the overseas journal. Use its verified
+            // result before asking for a new approval.
+            let wasFetchingOverseas = geoSiteRefresh != nil && cache.wantsOverseasRules
+            try await waitForRules()
+            if cache.overseasPreview == nil, !wasFetchingOverseas, let transport = geoSiteTransport {
+                try cache.requestOverseasPreview()
+                reconcileGeoSiteRefresh(using: transport)
+                try await waitForRules()
+            }
+            guard stillEditing() else { throw AccessGeoSiteCache.Failure.stale }
+            guard cache.overseasPreview != nil else { throw RegionalConfirmationFailure.rulesUnavailable }
+        }
+        let revision = cache.revision
+        let versions = website.selectedMainlandCategories.reduce(into: [AccessGeoSiteCategory: String]()) { versions, category in
+            if case .available(_, let version) = cache.view.groups[category] {
+                versions[category] = version?.release.tag ?? AccessGeoSiteCatalogue.bundled.tag
+            }
+        }
+        var offer: AccessGeoSiteCache.OverseasConfirmation?
+        if needsApproval {
+            offer = try await cache.overseasConfirmation(for: overseas)
+        } else if reviewOverseasExpansion, overseas.enabled, overseasSettings.awaitingExpansion,
+                  cache.overseasPreview != nil {
+            do {
+                offer = try await cache.overseasConfirmation(for: overseas)
+            } catch AccessGeoSiteCache.Failure.expansionTooLarge {
+                offer = nil
+            }
+        }
+        guard stillEditing(), cache.revision == revision
+        else { throw AccessGeoSiteCache.Failure.stale }
+        return .init(website: website, overseas: overseas, offer: offer, domesticVersions: versions,
+                     overseasVersion: offer?.release ?? overseasSettings.activeTag, revision: revision,
+                     window: epoch, tabRevision: tabRevision, tabID: tab.instanceID)
+    }
+
+    func confirmRegional(_ confirmation: RegionalConfirmation, for browser: BrowserSession,
+                         whileValid: @escaping @MainActor () -> Bool) async throws {
+        guard let tab = browser.activeTab, let cache = geoSiteCache else { throw AccessGeoSiteCache.Failure.ineligible }
+        let startsAutomaticDetection = cache.selection?.usesAutomaticRegion != true
+            && confirmation.website.usesAutomaticRegion
+        let valid: @MainActor () -> Bool = {
+            self.geoSiteForegroundWindows[browser.standardProfileID] == confirmation.window
+                && browser.activeTab === tab && tab.instanceID == confirmation.tabID
+                && browser.tabSelectionRevision == confirmation.tabRevision
+                && cache.revision == confirmation.revision
+                && self.offersWebsiteAcceleration(for: tab) && whileValid()
+        }
+        guard valid() else { throw AccessGeoSiteCache.Failure.stale }
+        if let offer = confirmation.offer {
+            try await cache.confirmOverseas(offer, website: confirmation.website, whileValid: valid)
+        } else {
+            try cache.saveRegionalSelection(confirmation.website, overseas: confirmation.overseas,
+                                            expectedRevision: confirmation.revision)
+        }
+        if startsAutomaticDetection, browser.activeTab === tab,
+           browser.tabSelectionRevision == confirmation.tabRevision,
+           geoSiteForegroundWindows[browser.standardProfileID] == confirmation.window {
+            requestCommittedRegionDetection(for: browser)
+        }
+    }
+
     var overseasSettings: AccessGeoSiteCache.OverseasView { geoSiteView?.overseas ?? .init() }
     var geoSiteRefreshDays: Int { geoSiteView?.refreshDays ?? 3 }
 
@@ -363,17 +933,50 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
     var overseasPreview: AccessGeoSiteCache.OverseasPreview? { geoSiteCache?.overseasPreview }
     var canFetchOverseasPreview: Bool { geoSiteTransport != nil && geoSiteStatus == .ready }
+    var displayedRuleUpdateState: RuleUpdateState {
+        switch ruleUpdateState {
+        case .current, .updated:
+            return overseasPreview?.bundled == false ? ruleUpdateState : .idle
+        default:
+            return ruleUpdateState
+        }
+    }
+    var canCancelRuleUpdate: Bool {
+        manualRuleUpdateRequested || (ruleUpdateState.isInterrupted && geoSiteCache?.hasAutomaticRefreshDemand == false)
+    }
 
     func requestOverseasPreview(for tab: BrowserTab) throws {
-        guard offersWebsiteAcceleration(for: tab), let cache = geoSiteCache, let transport = geoSiteTransport
+        guard offersWebsiteAcceleration(for: tab), !geoSiteForegroundWindows.isEmpty,
+              !overseasSettings.remotelyPaused, let cache = geoSiteCache, let transport = geoSiteTransport
         else { throw AccessGeoSiteCache.Failure.ineligible }
-        try cache.requestOverseasPreview()
+        let replacingRefresh = geoSiteRefresh.map { $0.task.isCancelled || $0.context != cache.updateContext() } ?? false
+        let joinsRefresh = geoSiteRefresh != nil && !replacingRefresh && ruleUpdateIncludesOverseas
+        manualRuleUpdateRequested = true
+        if !joinsRefresh {
+            do {
+                try cache.requestOverseasPreview(resuming: ruleUpdateState.isInterrupted || ruleUpdateState == .failed,
+                                                 replacingRefresh: replacingRefresh)
+            } catch {
+                manualRuleUpdateRequested = false
+                throw error
+            }
+        }
         reconcileGeoSiteRefresh(using: transport)
+        if geoSiteRefresh == nil && ruleDownloadCleanup == nil {
+            manualRuleUpdateRequested = false
+        }
     }
 
     func cancelOverseasPreview(for tab: BrowserTab) {
-        guard offersWebsiteAcceleration(for: tab) else { return }
-        geoSiteCache?.cancelOverseasPreview()
+        guard offersWebsiteAcceleration(for: tab), let cache = geoSiteCache, canCancelRuleUpdate else { return }
+        manualRuleUpdateRequested = false
+        if ruleReviewWaiters == 0 { cache.cancelOverseasPreview() }
+        if !cache.hasAutomaticRefreshDemand && ruleReviewWaiters == 0 {
+            geoSiteRefresh?.task.cancel()
+            discardRuleDownload()
+            ruleUpdateState = .idle
+        }
+        if let geoSiteTransport { reconcileGeoSiteRefresh(using: geoSiteTransport) }
     }
 
     struct OverseasSettingsConfirmation: Identifiable {
@@ -443,7 +1046,9 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     func setWebsiteAccelerationMode(_ mode: AccessWebsiteAccelerationMode, for tab: BrowserTab) {
         guard offersWebsiteAcceleration(for: tab), websiteAccelerationMode != mode else { return }
         if let geoSiteCache {
-            try? geoSiteCache.setSelection(.init(mode: mode, categories: selectedWebsiteCategories))
+            guard var selection = geoSiteCache.selection else { return }
+            selection.mode = mode
+            try? geoSiteCache.setSelection(selection)
             return
         }
         changeWebsitePolicy(.mode) {
@@ -489,7 +1094,9 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             var categories = selectedWebsiteCategories
             if selected { categories.insert(category) }
             else { categories.remove(category) }
-            try? geoSiteCache.setSelection(.init(mode: websiteAccelerationMode, categories: categories))
+            guard var selection = geoSiteCache.selection else { return }
+            selection.categories = categories
+            try? geoSiteCache.setSelection(selection)
             return
         }
         changeWebsitePolicy(.catalogue) {
@@ -549,11 +1156,13 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
 
     func setWebsiteRouteChoice(_ choice: AccessWebsiteRouteChoice?, for tab: BrowserTab, displayedHost: AccessSiteHost) {
         guard websiteAccelerationHost(for: tab) == displayedHost,
-              websiteRouteChoices[displayedHost] != choice else { return }
+              websiteRouteChoices[displayedHost] != choice || (choice == .original && requiresLocationPrivacy(tab: tab, host: displayedHost.rawValue)) else { return }
         changeWebsitePolicy(.exact(displayedHost)) {
             websiteRouteChoices[displayedHost] = choice
-            let stored = Dictionary(uniqueKeysWithValues: websiteRouteChoices.map { ($0.key.rawValue, $0.value.rawValue) })
-            locationPreferences?.set(stored, forKey: Self.accelerationChoicesKey)
+            if choice == .original {
+                protectedSites.remove(.init(scopeID: "ordinary", host: displayedHost, isPrivate: false))
+            }
+            saveSiteChoices()
             if choice == .original {
                 let key = AccessHostStoreKey(scopeID: "ordinary", host: displayedHost, isPrivate: false)
                 executing.remove(key)
@@ -568,15 +1177,25 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         case catalogue
     }
 
+    private enum NetworkRegionUpdate: Equatable { case invalidated, resolved }
+
+    private struct WebsitePolicySnapshot {
+        let view: AccessGeoSiteCache.View?
+        let boundRegion: AccessGeoSiteCache.Region?
+        let currentRegion: AccessGeoSiteCache.Region?
+    }
+
     private func boundWebsiteRouteURL(for tab: BrowserTab) -> URL? {
         guard let boundHost = tab.boundHostName else { return nil }
         return [tab.liveCommittedDocumentURL, tab.addressBarURL, tab.requestedURL].compactMap { $0 }
             .first { Self.httpHost($0)?.rawValue == boundHost } ?? URL(string: "https://\(boundHost)/")
     }
 
-    private func changeWebsitePolicy(_ scope: WebsitePolicyChange, _ change: () -> Void) {
-        comparingWebsitePolicy = true
-        defer { comparingWebsitePolicy = false }
+    private func changeWebsitePolicy(_ scope: WebsitePolicyChange, regionUpdate: NetworkRegionUpdate? = nil, _ change: () -> Void) {
+        let priorSnapshot = websitePolicySnapshot
+        defer { websitePolicySnapshot = priorSnapshot }
+        websitePolicySnapshot = .init(view: geoSiteView, boundRegion: geoSiteCache?.automaticRegion,
+                                      currentRegion: networkRegion?.currentRegion)
         let tabs = BrowserSession.openTabs().filter { offersWebsiteAcceleration(for: $0) }
         let wasRequired = Set<UUID>(tabs.compactMap { tab in
             tab.addressBarURL.map { precludesOriginal(tab: tab, url: $0) } == true ? tab.instanceID : nil
@@ -595,12 +1214,31 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                     let urls = Set([tab.liveCommittedDocumentURL, tab.activeMainFrameNavigationURL]
                         .compactMap { $0 }.filter { Self.httpHost($0) != nil })
                     originalNavigations[tab.instanceID] = urls.filter {
-                        !mandatoryWebsitePolicyBlocksOriginal(tab: tab, url: $0)
+                        // A same-region result can require acceleration for a page that opened during detection.
+                        regionUpdate != nil || !mandatoryWebsitePolicyBlocksOriginal(tab: tab, url: $0)
                     }
                 }
             }
         }
         change()
+        // Capture the send-time rules once. Changes to the regional scopes can
+        // keep a committed route using the last region on this network.
+        let currentRegion = networkRegion?.currentRegion
+        let boundRegion: AccessGeoSiteCache.Region?
+        if case .exact = scope { boundRegion = currentRegion }
+        else { boundRegion = geoSiteCache?.automaticRegion }
+        websitePolicySnapshot = .init(view: geoSiteCache?.runtimeView(),
+                                      boundRegion: boundRegion,
+                                      currentRegion: currentRegion)
+        let preservesNetworkChangeTarget = regionUpdate == .invalidated && websitePolicySnapshot?.view?.status == .ready
+        let preservesClockHeldTarget: Bool
+        if case .exact = scope {
+            preservesClockHeldTarget = websitePolicySnapshot?.view?.status == .clockRollback
+        } else {
+            preservesClockHeldTarget = false
+        }
+        let preserveLookupTargets = (preservesNetworkChangeTarget || preservesClockHeldTarget)
+            && websiteSelection.map { $0.usesAutomaticRegion && hasRegionDependentScopes($0) } == true
         // Keep equivalent preparations live on catalogue changes, including
         // a host still protected by another category or an independent grant.
         if scope == .mode { policyEpoch &+= 1 }
@@ -615,7 +1253,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             }
             if let tab = tabsByID[operation.tabID] {
                 var checked = operation
-                if scope == .mode, checked.policyEpoch != nil { checked.policyEpoch = policyEpoch }
+                if scope == .mode, !checked.oneShot, checked.policyEpoch != nil { checked.policyEpoch = policyEpoch }
                 if authorizationStillValid(checked, tab: tab) {
                     operations[id] = checked
                     continue
@@ -649,7 +1287,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 operations.values.contains { $0.tabID == tabID && $0.state == .preparing && $0.addressNavigation == pending }
             } == true
             let interrupted = tab.isLoading && (invalidatedTabs.contains(tabID)
-                || (required != wasRequired.contains(tab.instanceID) && !keepsProtectedHold))
+                || (required != wasRequired.contains(tab.instanceID) && !keepsProtectedHold && !tab.isWaitingForRoutePolicy))
             let retireOriginal = originalNavigations[tab.instanceID]?.contains {
                 mandatoryWebsitePolicyBlocksOriginal(tab: tab, url: $0)
             } == true
@@ -669,6 +1307,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 }
             }
             guard mustDetach || interrupted || retireOriginal else { continue }
+            let keepLookup = preserveLookupTargets && canLookupRegion(for: tab)
             if mustDetach, let bound = tab.boundHostName.flatMap({ try? AccessSiteHost($0) }) {
                 let key = AccessHostStoreKey(scopeID: tab.browsingScopeID, host: bound, isPrivate: false)
                 let release = registry.retainRetiringDocument(scopeID: key.scopeID, host: bound, isPrivate: false)
@@ -687,7 +1326,8 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             }
             if retireOriginal, !interrupted, let pending = tab.pendingAddressNavigation,
                tab.retireOriginalDocumentDuringProxyHold(pending) { continue }
-            tab.pauseAfterWebsiteRouteChange(detachStore: mustDetach, retireOriginalDocument: retireOriginal)
+            tab.pauseAfterWebsiteRouteChange(detachStore: mustDetach, retireOriginalDocument: retireOriginal,
+                                             keepRegionLookupTarget: keepLookup)
         }
         revision &+= 1
     }
@@ -711,7 +1351,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             revision &+= 1
             return
         }
-        if websiteChoice(for: key) == .service || (groupStillLists(key) && !explicitDirect.contains(key)) {
+        if protectedSites.contains(key) || websiteChoice(for: key) == .service || (groupStillLists(key) && !explicitDirect.contains(key)) {
             revision &+= 1
             return
         }
@@ -737,12 +1377,51 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         }
     }
 
+    private func saveSiteChoices() {
+        var choices = Dictionary(uniqueKeysWithValues: websiteRouteChoices.map { ($0.key.rawValue, $0.value.rawValue) })
+        for key in protectedSites where !key.isPrivate && key.scopeID == "ordinary" {
+            choices[key.host.rawValue] = websiteRouteChoices[key.host] == .service ? "privacy+service" : "privacy"
+        }
+        locationPreferences?.set(choices, forKey: Self.accelerationChoicesKey)
+    }
+
+    func requiresLocationPrivacy(tab: BrowserTab, host: String) -> Bool {
+        guard let host = try? AccessSiteHost(host) else { return false }
+        return protectedSites.contains(.init(scopeID: tab.browsingScopeID, host: host, isPrivate: tab.profile.isPrivate))
+    }
+
+    private func setLocationPrivacy(_ enabled: Bool, key: AccessHostStoreKey) {
+        guard protectedSites.contains(key) != enabled,
+              !enabled || (BrowserTab.supportsSiteLocationPrivacy && offersLocationService && AccessLocalSite.classify(key.host.rawValue) == nil)
+        else { return }
+        if enabled {
+            protectedSites.insert(key)
+            if !key.isPrivate, websiteRouteChoices[key.host] == .original { websiteRouteChoices[key.host] = nil }
+        } else { protectedSites.remove(key) }
+        if !key.isPrivate { saveSiteChoices() }
+        reconcileNetworkRegionDemand()
+        for current in BrowserSession.openTabs() where current.hostCoordinator === self && current.browsingScopeID == key.scopeID
+            && current.profile.isPrivate == key.isPrivate {
+            let target = current.addressBarURL.flatMap(Self.httpHost)
+            guard target == key.host || current.liveCommittedDocumentURL.flatMap(Self.httpHost) == key.host else { continue }
+            let request = current.safeRouteReloadRequest
+            pendingRecoveryInvalidated(tab: current)
+            current.pauseAfterWebsiteRouteChange(detachStore: current.boundHostName != nil, retireOriginalDocument: true)
+            if let request, request.url.flatMap(Self.httpHost) == target { current.load(request) }
+        }
+        revision &+= 1
+    }
+
     /// An explicit page route has priority over optional automatic recovery.
     /// Revalidate the host shown by the control before changing any shared state.
     func setSiteProxyEnabled(_ enabled: Bool, for tab: BrowserTab, displayedHost: AccessSiteHost, forLocationControl: Bool = false) {
         let currentHost = forLocationControl ? locationControlHost(for: tab) : host(for: tab)
         guard !tab.isDisposed, hasValidRouteOwner(for: tab), currentHost == displayedHost else { return }
         let key = AccessHostStoreKey(scopeID: tab.browsingScopeID, host: displayedHost, isPrivate: tab.profile.isPrivate)
+        if forLocationControl {
+            setLocationPrivacy(enabled, key: key)
+            return
+        }
         let affected = BrowserSession.openTabs().filter { current in
             // A committed document may remain visible while a different host is
             // loading or held for proxy preparation. Its new navigation is not
@@ -780,7 +1459,10 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     private func precludesOriginal(tab: BrowserTab, url: URL) -> Bool {
-        requiresProxy(tab: tab, url: url) || isMainFrameRouteIndeterminate(tab: tab, url: url)
+        guard let host = Self.httpHost(url) else { return false }
+        let key = AccessHostStoreKey(scopeID: tab.browsingScopeID, host: host, isPrivate: tab.profile.isPrivate)
+        let route = websiteRoute(tab: tab, url: url, key: key, useCurrentRegion: tab.boundHostName == nil)
+        return route == .indeterminate || navigationIntent(tab: tab, key: key, route: route) == .on
     }
 
     // A warm optional endpoint may affect the next request without changing
@@ -788,7 +1470,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     private func mandatoryWebsitePolicyBlocksOriginal(tab: BrowserTab, url: URL) -> Bool {
         guard let host = Self.httpHost(url) else { return false }
         let key = AccessHostStoreKey(scopeID: tab.browsingScopeID, host: host, isPrivate: tab.profile.isPrivate)
-        let route = websiteRoute(tab: tab, url: url, key: key)
+        let route = websiteRoute(tab: tab, url: url, key: key, useCurrentRegion: true)
         return route == .indeterminate || route.requiredPreparation != nil
     }
 
@@ -828,11 +1510,17 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         let inheritsDefaultPrivacy: Bool
     }
 
-    private func websiteRoute(tab: BrowserTab, url: URL, key: AccessHostStoreKey, allowLanding: Bool = true) -> WebsiteRoute {
+    private func websiteRoute(tab: BrowserTab, url: URL, key: AccessHostStoreKey, allowLanding: Bool = true,
+                              useCurrentRegion: Bool = false) -> WebsiteRoute {
         guard hasValidRouteOwner(for: tab) else { return .original }
+        if protectedSites.contains(key) { return BrowserTab.supportsSiteLocationPrivacy ? .service : .indeterminate }
         if let choice = websiteChoice(for: key) {
             return choice == .service ? .service : .original
         }
+        if let id = tab.activeRecoveryOperationID, let operation = operations[id],
+           operation.oneShot, operation.state == .sent, operation.key == key,
+           operation.tabID == tab.instanceID.uuidString, tab.authorizesOneShotRequest(to: url),
+           authorizationStillValid(operation, tab: tab) { return .service }
         if explicitDirect.contains(key) || intents[key] == .off {
             // Legacy .off still permits an independently authorized recovery group.
             if accelerationAllowed(for: key), websiteAccelerationMode == .smart {
@@ -845,9 +1533,9 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             return .landing(landing)
         }
         guard accelerationAllowed(for: key) else { return .legacy }
-        let smart = smartMatch(url)
+        let smart = smartMatch(url, useCurrentRegion: useCurrentRegion)
         if smart == .managed { return .service }
-        let overseas = overseasRoute(url)
+        let overseas = overseasRoute(url, useCurrentRegion: useCurrentRegion)
         if overseas.match == .managed { return .overseas(overseas.grant) }
         // A one-shot address action, explicit recovery group, or an already
         // protected document retains its independent authorization.
@@ -856,10 +1544,11 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         return websiteAccelerationMode == .smart ? .original : .legacy
     }
 
-    private func overseasRoute(_ url: URL) -> (match: AccessGeoSiteCache.Match, grant: AccessGeoSiteCache.OverseasView.Grant?) {
+    private func overseasRoute(_ url: URL, useCurrentRegion: Bool = false)
+        -> (match: AccessGeoSiteCache.Match, grant: AccessGeoSiteCache.OverseasView.Grant?) {
         if let geoSiteCache {
-            let view = comparingWebsitePolicy ? geoSiteView : geoSiteCache.runtimeView()
-            return view?.overseas.route(for: url) ?? (.indeterminate, nil)
+            let view = websitePolicyView(using: geoSiteCache)
+            return view?.overseasRoute(url, automaticRegion: routingRegion(useCurrent: useCurrentRegion)) ?? (.indeterminate, nil)
         }
         guard overseasAccelerationEnabled, let host = AccessWebsiteRoutePolicy.websiteHost(url),
               AccessLocalSite.classify(host.rawValue) == nil else { return (.original, nil) }
@@ -875,13 +1564,23 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         }
     }
 
-    private func smartMatch(_ url: URL) -> AccessGeoSiteCache.Match {
+    private func smartMatch(_ url: URL, useCurrentRegion: Bool = false) -> AccessGeoSiteCache.Match {
         if let geoSiteCache {
-            let view = comparingWebsitePolicy ? geoSiteView : geoSiteCache.runtimeView()
-            return view?.match(url) ?? .indeterminate
+            let view = websitePolicyView(using: geoSiteCache)
+            return view?.match(url, automaticRegion: routingRegion(useCurrent: useCurrentRegion)) ?? .indeterminate
         }
         return websiteAccelerationMode == .smart && websiteRoutePolicy.matches(url, categories: selectedWebsiteCategories)
             ? .managed : .original
+    }
+
+    private func routingRegion(useCurrent: Bool) -> AccessGeoSiteCache.Region? {
+        guard let snapshot = websitePolicySnapshot else { return networkRegion?.currentRegion }
+        return useCurrent ? snapshot.currentRegion : snapshot.boundRegion
+    }
+
+    private func websitePolicyView(using cache: AccessGeoSiteCache) -> AccessGeoSiteCache.View? {
+        if let snapshot = websitePolicySnapshot { return snapshot.view }
+        return cache.runtimeView()
     }
 
     private func landingRoute(tab: BrowserTab, url: URL, destination: AccessHostStoreKey) -> LandingRoute? {
@@ -928,7 +1627,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
 
     private func readyWebsiteEndpoint(for key: AccessHostStoreKey) -> AccessManagedProxyEndpoint? {
         guard let endpoint = endpoint(for: key), endpoint.state == .ready,
-              publisher.currentEndpoint == endpoint else { return nil }
+              publisher.currentEndpoint(for: key) == endpoint else { return nil }
         return endpoint
     }
 
@@ -960,6 +1659,11 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         case website(WebsiteRoute)
         case legacyRequired
         case legacyOptional
+
+        var isWebsite: Bool {
+            if case .website = self { return true }
+            return false
+        }
     }
 
     private func routePreparation(tab: BrowserTab, url: URL, key: AccessHostStoreKey) -> RoutePreparation? {
@@ -1018,6 +1722,11 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         _ = beginPrepare(for: tab, key: key, failure: nil, trigger: optional ? .automatic : .userRetry,
                          addressNavigation: pending, routePreparation: preparation)
         return true
+    }
+
+    func pendingRoutePolicyLoad(tab: BrowserTab, url: URL) -> Task<Void, Never>? {
+        guard geoSiteCache?.status == .loading, isMainFrameRouteIndeterminate(tab: tab, url: url) else { return nil }
+        return geoSiteRestoreTask
     }
 
     func attachment(tab: BrowserTab, host: AccessSiteHost) -> AccessProxyAttachment {
@@ -1133,6 +1842,29 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             snapshot.probeBusy = probeBusyTabs.contains(tabID)
                 && (probeSiteHosts[tabID] == nil || probeSiteHosts[tabID] == host)
         }
+        if forLocationControl {
+            let requested = protectedSites.contains(key)
+            snapshot.toggleOn = requested
+            snapshot.toggleEnabled = requested || (BrowserTab.supportsSiteLocationPrivacy && offersLocationService
+                && AccessLocalSite.classify(host.rawValue) == nil)
+            snapshot.locationBlockingActive = requested && tab.hasCommittedLocationProtection
+                && tab.liveCommittedDocumentURL.flatMap(Self.httpHost) == host
+            snapshot.locationProtected = snapshot.locationBlockingActive && readyWebsiteEndpoint(for: key) != nil
+                && ownsHostStore(tab: tab, key: key)
+            if !snapshot.toggleEnabled || !BrowserTab.supportsSiteLocationPrivacy {
+                snapshot.locationStatus = "位置保护不可用"
+            } else if snapshot.locationProtected {
+                snapshot.locationStatus = "已隐藏 IP 位置并阻止网页定位"
+            } else if requested {
+                if tab.loadingError != nil || attachment == .attachedUnavailable {
+                    snapshot.locationStatus = "位置保护已中断"
+                } else {
+                    snapshot.locationStatus = "位置保护尚未就绪"
+                }
+            } else {
+                snapshot.locationStatus = "未启用"
+            }
+        }
         return snapshot
     }
 
@@ -1227,6 +1959,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     func mainFrameRouteApproved(tab: BrowserTab, url: URL, sequence: UInt64) {
+        foregroundNavigationChanged(tab: tab)
         let id = tab.instanceID.uuidString
         guard let binding = websiteBindings[id], binding.key.host == Self.httpHost(url),
               let grant = binding.overseasGrant, ownsHostStore(tab: tab, key: binding.key) else {
@@ -1239,6 +1972,9 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
 
     func mainFrameRouteCommitted(tab: BrowserTab, url: URL, sequence: UInt64) {
         let id = tab.instanceID.uuidString
+        // Subresources retain the committed document's store. The next top-level
+        // request has to qualify under its own authorization.
+        finishOneShotRecovery(tab: tab, operationID: tab.activeRecoveryOperationID)
         let previous = committedOverseasGrants.removeValue(forKey: id)
         if let receipt = approvedOverseasGrants[id], receipt.sequence == sequence {
             approvedOverseasGrants.removeValue(forKey: id)
@@ -1247,7 +1983,8 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 committedOverseasGrants[id] = receipt
             }
         }
-        if previous != nil || committedOverseasGrants[id] != nil { revision &+= 1 }
+        if previous != nil || committedOverseasGrants[id] != nil || tab.hasCommittedLocationProtection { revision &+= 1 }
+        foregroundNavigationChanged(tab: tab)
     }
 
     /// A landing store owns its entry independently of the idle redirect source.
@@ -1498,6 +2235,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
 
     func mainFrameFailed(tab: BrowserTab, failure: BrowserMainFrameFailure, error: NSError) {
         guard !tab.isDisposed, hasValidRouteOwner(for: tab) else { return }
+        finishOneShotRecovery(tab: tab, operationID: failure.recoveryOperationID)
         guard BrowserNavigationFailure.isRecoverableNetworkFailure(error) else { return }
         guard failure.recoveryOperationID == nil else { return }
         guard !failure.hasReplayableBody else { return }
@@ -1620,7 +2358,8 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     func pendingAddressProxyState(tab: BrowserTab, pending: BrowserPendingAddressNavigation) -> PendingAddressProxyState {
-        switch pendingAddressProxyAction(tab: tab, pending: pending) {
+        if tab.isWaitingForRoutePolicy, tab.matchesPendingAddressNavigation(pending) { return .preparing }
+        return switch pendingAddressProxyAction(tab: tab, pending: pending) {
         case .prepare: .available
         case .reuse: .preparing
         case nil: .unavailable
@@ -1654,7 +2393,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     private func pendingAddressProxyAction(tab: BrowserTab, pending: BrowserPendingAddressNavigation) -> PendingAddressProxyAction? {
-        guard tab.hostCoordinator === self, tab.matchesPendingAddressNavigation(pending),
+        guard tab.hostCoordinator === self, !tab.isWaitingForRoutePolicy, tab.matchesPendingAddressNavigation(pending),
               let host = Self.httpHost(pending.url) else { return nil }
         let key = AccessHostStoreKey(scopeID: tab.browsingScopeID, host: host, isPrivate: tab.profile.isPrivate)
         let tabID = tab.instanceID.uuidString
@@ -1684,12 +2423,12 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         return (failure, key)
     }
 
-    private func manualProxyRoute(tab: BrowserTab, url: URL, key: AccessHostStoreKey) -> WebsiteRoute? {
+    private func manualProxyRoute(tab: BrowserTab, url: URL, key: AccessHostStoreKey, useCurrentRegion: Bool = false) -> WebsiteRoute? {
         // A Smart-mode miss can still opt into location privacy. An exact original choice takes precedence.
         guard hasValidRouteOwner(for: tab), websiteChoice(for: key) != .original else { return nil }
-        let route = websiteRoute(tab: tab, url: url, key: key)
+        let route = websiteRoute(tab: tab, url: url, key: key, useCurrentRegion: useCurrentRegion)
         // An inherited landing can retry or resume only through an authorized route.
-        guard route.requiredPreparation != nil || tab.parentForProxyLanding(url) == nil else { return nil }
+        guard route != .indeterminate, route.requiredPreparation != nil || tab.parentForProxyLanding(url) == nil else { return nil }
         return route
     }
 
@@ -1706,7 +2445,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         guard failure.navigationID == ticket.navigationID else { return }
         guard hostRevisions[operation.key] ?? 0 == operation.hostRevision else { return }
         guard authorizationStillValid(operation, tab: tab) else { return }
-        let ready = if case .website? = operation.routePreparation {
+        let ready = if operation.oneShot || operation.routePreparation?.isWebsite == true {
             readyWebsiteEndpoint(for: operation.key) != nil
         } else {
             endpoint(for: operation.key)?.state == .ready
@@ -1783,6 +2522,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     func endPrivateSession(scopeID: String) {
+        protectedSites = protectedSites.filter { !$0.isPrivate || $0.scopeID != scopeID }
         for group in ruleGroups.revokeAll(scopeID: scopeID, isPrivate: true) {
             invalidateOperations(groupID: group.groupID)
         }
@@ -1850,7 +2590,8 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         }
         let operationID = UUID()
         let deadline = clock.now + prepareBudget
-        if addressNavigation == nil, authorization == nil, preparation == nil, intents[key] != .on {
+        let oneShot = trigger == .userRetry && failure != nil && authorization == nil && preparation == nil && intents[key] != .on
+        if !oneShot, addressNavigation == nil, authorization == nil, preparation == nil, intents[key] != .on {
             setProxyEnabled(true, host: key.host, scopeID: key.scopeID, isPrivate: key.isPrivate)
         }
         var ticket: AccessNavigationRetryTicket?
@@ -1882,6 +2623,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             authorization: authorization,
             addressNavigation: addressNavigation,
             routePreparation: preparation,
+            oneShot: oneShot,
             policyEpoch: accelerationAllowed(for: key) ? policyEpoch : nil
         )
         phases[tab.instanceID.uuidString] = .preparing
@@ -1901,7 +2643,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 defer { publisher.cancel(operationID: operationID) }
                 do {
                     let result = try await publisher.prepare(
-                        AccessProxyEntryPrepareRequest(operationID: operationID, deadline: deadline)
+                        AccessProxyEntryPrepareRequest(operationID: operationID, deadline: deadline, isPrivate: key.isPrivate)
                     )
                     self?.finishPrepare(operationID, result: result)
                 } catch {
@@ -1942,8 +2684,8 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             fail(operationID, reason: "代理入口还不能使用")
             return
         }
-        if case .website? = operation.routePreparation {
-            if accelerationAllowed(for: operation.key), !defaultProtectedHosts.contains(operation.key) {
+        if operation.routePreparation?.isWebsite == true || operation.oneShot {
+            if (operation.oneShot || accelerationAllowed(for: operation.key)), !defaultProtectedHosts.contains(operation.key) {
                 websiteOnlyEndpoints.insert(operation.key)
             }
         } else {
@@ -2199,9 +2941,16 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     private func authorizationStillValid(_ operation: RecoveryOperation, tab: BrowserTab? = nil) -> Bool {
         if let epoch = operation.policyEpoch, epoch != policyEpoch { return false }
         guard websiteChoice(for: operation.key) != .original else { return false }
+        if operation.oneShot {
+            guard let tab, tab.instanceID.uuidString == operation.tabID,
+                  operation.hostRevision == (hostRevisions[operation.key] ?? 0) else { return false }
+            return operation.state == .sent
+                ? tab.activeRecoveryOperationID == operation.id
+                : tab.lastMainFrameFailure?.failureID == operation.failureID
+        }
         if let preparation = operation.routePreparation {
             guard let tab, let url = operation.addressNavigation?.url ?? operation.ticket?.url else { return false }
-            let route = websiteRoute(tab: tab, url: url, key: operation.key)
+            let route = websiteRoute(tab: tab, url: url, key: operation.key, useCurrentRegion: operation.state == .preparing)
             switch preparation {
             case .website(let authorized):
                 if route == authorized || (route.isExactHostService && authorized.isExactHostService) { return true }
@@ -2219,7 +2968,8 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             }
         }
         if let pending = operation.addressNavigation {
-            guard let tab, let route = manualProxyRoute(tab: tab, url: pending.url, key: operation.key) else { return false }
+            guard let tab, let route = manualProxyRoute(tab: tab, url: pending.url, key: operation.key,
+                                                       useCurrentRegion: operation.state == .preparing) else { return false }
             // An existing explicit address action already authorizes this exact
             // protected request. An additional exact-host grant shares its hold.
             return route.requiredPreparation == nil || route.isExactHostService
@@ -2241,6 +2991,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     private func hasIndependentRoute(_ key: AccessHostStoreKey) -> Bool {
+        if protectedSites.contains(key) { return true }
         if let choice = websiteChoice(for: key) { return choice == .service }
         if explicitDirect.contains(key) || intents[key] == .off { return false }
         if accelerationAllowed(for: key), let url = URL(string: "https://\(key.host.rawValue)/"),
@@ -2387,8 +3138,17 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         _ = tab.retryFailedNavigation(
             request,
             expectedNavigationID: ticket.navigationID,
-            recoveryOperationID: ticket.operationID
+            recoveryOperationID: ticket.operationID,
+            oneShot: operations[ticket.operationID]?.oneShot == true
         )
+    }
+
+    private func finishOneShotRecovery(tab: BrowserTab, operationID: UUID?) {
+        guard let operationID, let operation = operations[operationID], operation.oneShot,
+              operation.tabID == tab.instanceID.uuidString else { return }
+        operations.removeValue(forKey: operationID)
+        phases[operation.tabID] = nil
+        revision &+= 1
     }
 
     private struct RecoveryOperation {
@@ -2404,6 +3164,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         var authorization: AccessAutoRecoveryGrant?
         var addressNavigation: BrowserPendingAddressNavigation? = nil
         var routePreparation: RoutePreparation? = nil
+        var oneShot = false
         var policyEpoch: UInt64? = nil
         var automaticFirstVisit: Bool { routePreparation == .legacyOptional }
 

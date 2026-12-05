@@ -1,194 +1,734 @@
 import AccessKit
 import BrowserKit
 import SwiftUI
+import UIKit
 
-struct OverseasAccelerationSettingsView: View {
+extension AccessGeoSiteCache.Region {
+    var localizedTitle: LocalizedStringKey {
+        switch self {
+        case .mainland: "中国大陆"
+        case .outsideMainland: "中国大陆以外"
+        }
+    }
+}
+
+struct AccessRegionSummary: View {
+    let selection: AccessGeoSiteCache.Selection?
+    let state: AccessNetworkRegionResolver.State
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 2) {
+            if selection == nil {
+                Text("暂不可用")
+            } else if selection?.usesAutomaticRegion == true {
+                Text("自动检测")
+                switch state {
+                case .idle: Text("尚未检测")
+                case .checking: Text("正在检测")
+                case .resolved(let region): Text(region.localizedTitle)
+                case .unavailable: Text("无法检测")
+                }
+            } else {
+                Text("手动选择")
+                if let region = selection?.region { Text(region.localizedTitle) }
+                else { Text("未选择") }
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("access-region-status")
+    }
+}
+
+// Only entry links use this value. Detail/confirmation summaries retain source and scope.
+struct AccessNetworkCountryLink<Destination: View>: View {
+    @Environment(\.locale) private var locale
+    @EnvironmentObject private var hostStores: AccessHostStoreCoordinator
+    @ObservedObject var tab: BrowserTab
+    private let destination: Destination
+
+    init(tab: BrowserTab, @ViewBuilder destination: () -> Destination) {
+        self.tab = tab
+        self.destination = destination()
+    }
+
+    var body: some View {
+        let country = AccessNetworkCountryPresentation(countryCode: hostStores.networkCountryCode(for: tab), locale: locale)
+        let name = country?.name ?? AegisLocalization.string("全球")
+        NavigationLink {
+            destination
+        } label: {
+            LabeledContent("网络环境") {
+                Text(verbatim: country?.text ?? AccessNetworkCountryPresentation.globalSymbol + " " + name)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .truncationMode(.tail)
+            }
+        }
+        .accessibilityLabel(Text("网络环境"))
+        .accessibilityValue(Text(verbatim: name))
+    }
+}
+
+private struct AccessRegionChoices: View {
+    let selected: AccessGeoSiteCache.Region?
+    let choose: (AccessGeoSiteCache.Region) -> Void
+
+    var body: some View {
+        ForEach(AccessGeoSiteCache.Region.allCases, id: \.self) { region in
+            Button {
+                choose(region)
+            } label: {
+                HStack {
+                    Text(region.localizedTitle)
+                    Spacer()
+                    if selected == region { Image(systemName: "checkmark").accessibilityHidden(true) }
+                }
+                .contentShape(Rectangle())
+            }
+            .accessibilityAddTraits(selected == region ? .isSelected : [])
+            .accessibilityIdentifier("access-region-" + region.rawValue)
+        }
+    }
+}
+
+struct AccessRegionDraft {
+    let source: AccessGeoSiteCache.RegionSource
+    let region: AccessGeoSiteCache.Region?
+}
+
+private struct AccessRegionBackSwipe: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ controller: Controller, context: Context) { }
+
+    final class Controller: UIViewController {
+        private weak var gesture: UIGestureRecognizer?
+        private weak var previousDelegate: (any UIGestureRecognizerDelegate)?
+        private var previouslyEnabled = false
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            guard let navigationController, navigationController.viewControllers.count > 1,
+                  let gesture = navigationController.interactivePopGestureRecognizer else { return }
+            if self.gesture !== gesture {
+                restoreGesture()
+                self.gesture = gesture
+                previousDelegate = gesture.delegate
+                previouslyEnabled = gesture.isEnabled
+            }
+            gesture.delegate = nil
+            gesture.isEnabled = true
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            restoreGesture()
+        }
+
+        private func restoreGesture() {
+            if let gesture, gesture.delegate == nil {
+                gesture.delegate = previousDelegate
+                gesture.isEnabled = previouslyEnabled
+            }
+            gesture = nil
+            previousDelegate = nil
+        }
+    }
+}
+
+struct AccessRegionSettingsView: View {
+    @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var browser: BrowserSession
     @EnvironmentObject private var hostStores: AccessHostStoreCoordinator
+    @ObservedObject var tab: BrowserTab
+    var initialDraft: AccessRegionDraft?
+    var stageChange: ((AccessRegionDraft) -> Void)?
+    var didCommit: ((AccessGeoSiteCache.Selection, AccessGeoSiteCache.Selection) -> Void)?
+    @State private var edit: AccessHostStoreCoordinator.RegionEdit?
+    @State private var source: AccessGeoSiteCache.RegionSource = .automatic
+    @State private var region: AccessGeoSiteCache.Region?
+    @State private var saveFailed = false
+    @State private var editIsStale = false
+
+    var body: some View {
+        Form {
+            if browser.activeTab === tab, let edit {
+                Section {
+                    sourceChoice(.automatic, title: "自动检测")
+                    sourceChoice(.manual, title: "手动选择")
+                } footer: {
+                    Text("GCSA 会看到当前网络的公网 IP。使用系统 VPN 时，检测到的是 VPN 出口。")
+                }
+                Section {
+                    if source == .automatic {
+                        if edit.selection.usesAutomaticRegion {
+                            AccessRegionSummary(selection: edit.selection, state: hostStores.networkRegionState)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button("重新检测") { hostStores.retryNetworkRegion(for: edit, browser: browser) }
+                                .disabled(hostStores.isRegionDetectionBlockedByLocationProtection(for: tab))
+                                .accessibilityIdentifier("access-region-retry")
+                        } else {
+                            Text("确认后自动检测")
+                            AccessRegionSummary(selection: previewSelection(edit.selection),
+                                                state: hostStores.regionPreviewState(for: edit))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button("检测一次") { hostStores.previewRegion(for: edit, browser: browser) }
+                                .disabled(hostStores.isRegionDetectionBlockedByLocationProtection(for: tab))
+                                .accessibilityIdentifier("access-region-preview")
+                        }
+                        if hostStores.isRegionDetectionBlockedByLocationProtection(for: tab) {
+                            Text("为保护此网站的位置隐私，请在普通新标签页检测，或手动选择网络环境。")
+                                .foregroundStyle(.secondary)
+                                .accessibilityIdentifier("access-region-detection-blocked")
+                        }
+                    } else {
+                        AccessRegionChoices(selected: region) { choice in
+                            region = choice
+                        }
+                    }
+                } footer: {
+                    if source == .manual { Text("港澳台请选择中国大陆以外。") }
+                }
+            }
+            if editIsStale {
+                Section {
+                    Text("设置已更改，请重新查看。")
+                        .accessibilityIdentifier("access-region-stale-error")
+                    Text("请取消并重新打开网络环境设置。")
+                }
+            } else if saveFailed {
+                Text("设置未保存，请重试。").accessibilityIdentifier("access-region-save-error")
+            }
+        }
+        .localizedNavigationTitle("网络环境")
+        .navigationBarBackButtonHidden(true)
+        .background(AccessRegionBackSwipe().frame(width: 0, height: 0))
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("取消") { dismiss() }.accessibilityIdentifier("access-region-cancel")
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("确认", action: save)
+                    .disabled(!canSave)
+                    .accessibilityIdentifier("access-region-confirm")
+            }
+        }
+        .onAppear {
+            hostStores.setRegionSettingsVisible(true, window: browser.standardProfileID)
+            guard edit == nil else { return }
+            do {
+                let draft = try hostStores.beginRegionEdit(for: browser)
+                edit = draft
+                source = initialDraft?.source ?? draft.selection.regionSource ?? .manual
+                region = initialDraft?.region ?? draft.selection.region
+            } catch { saveFailed = true }
+        }
+        .onDisappear {
+            if let edit { hostStores.cancelRegionEdit(edit, for: browser) }
+            hostStores.setRegionSettingsVisible(false, window: browser.standardProfileID)
+        }
+    }
+
+    private var canSave: Bool {
+        guard let edit, !editIsStale, browser.activeTab === tab else { return false }
+        guard source != .manual || region != nil else { return false }
+        let startingSource = initialDraft?.source ?? edit.selection.regionSource ?? .manual
+        let startingRegion = initialDraft?.region ?? edit.selection.region
+        return source != startingSource || (source == .manual && region != startingRegion)
+    }
+
+    private func sourceChoice(_ choice: AccessGeoSiteCache.RegionSource, title: LocalizedStringKey) -> some View {
+        Button {
+            if choice == .manual, let edit { hostStores.cancelRegionPreview(edit) }
+            source = choice
+        } label: {
+            HStack {
+                Text(title)
+                Spacer()
+                if source == choice { Image(systemName: "checkmark").accessibilityHidden(true) }
+            }
+            .contentShape(Rectangle())
+        }
+        .accessibilityAddTraits(source == choice ? .isSelected : [])
+        .accessibilityIdentifier("access-region-source-" + choice.rawValue)
+    }
+
+    private func previewSelection(_ selection: AccessGeoSiteCache.Selection) -> AccessGeoSiteCache.Selection {
+        var preview = selection
+        preview.regionSource = .automatic
+        return preview
+    }
+
+    private func save() {
+        guard let edit, !editIsStale else { return }
+        if let stageChange {
+            stageChange(AccessRegionDraft(source: source, region: source == .manual ? region : edit.selection.region))
+            hostStores.cancelRegionEdit(edit, for: browser)
+            dismiss()
+            return
+        }
+        do {
+            let committed = try hostStores.commitRegionEdit(edit, source: source, region: region, for: browser)
+            didCommit?(edit.selection, committed)
+            saveFailed = false
+            dismiss()
+        } catch AccessGeoSiteCache.Failure.stale {
+            editIsStale = true
+            saveFailed = false
+        } catch { saveFailed = true }
+    }
+}
+
+struct RegionalAccelerationSettingsView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var scenePhase
-    @State private var mode: AccessOverseasSelection.Mode = .categories
-    @State private var categories: Set<AccessOverseasCategory> = []
-    @State private var confirmation: AccessHostStoreCoordinator.OverseasSettingsConfirmation?
-    @State private var preparing: Task<Void, Never>?
-    @State private var saving: Task<Void, Never>?
+    @Environment(\.regionNoticeConfirmationPresented) private var noticeConfirmationPresented
+    @EnvironmentObject private var browser: BrowserSession
+    @EnvironmentObject private var hostStores: AccessHostStoreCoordinator
+    @ObservedObject var tab: BrowserTab
+    @State private var scope: AccessOverseasSelection.Mode = .all
+    @State private var overseasEnabled = false
+    @State private var mainlandEnabled = false
+    @State private var overseas: Set<AccessOverseasCategory> = []
+    @State private var mainland: Set<AccessGeoSiteCategory> = []
+    @State private var confirmation: AccessHostStoreCoordinator.RegionalConfirmation?
+    @State private var operation: Task<Void, Never>?
     @State private var message: LocalizedStringKey?
-    @State private var isWaitingForRules = false
-    let tab: BrowserTab
+    @State private var populated = false
+    @State private var reviewedRegion: AccessGeoSiteCache.Region?
+    @State private var lastEditingRegion: AccessGeoSiteCache.Region?
+    @State private var reviewedRegionState: AccessNetworkRegionResolver.State = .idle
+    @State private var previousRegionState: AccessNetworkRegionResolver.State = .idle
+    @State private var previousWebsite: AccessGeoSiteCache.Selection?
+    @State private var previousOverseas: AccessOverseasSelection?
+    @State private var previousOverseasVersion: String?
+    @State private var previousDomesticVersions: [AccessGeoSiteCategory: String] = [:]
+    @State private var baselineWebsite: AccessGeoSiteCache.Selection?
+    @State private var baselineOverseas: AccessOverseasSelection?
+    @State private var initialScope: AccessOverseasSelection.Mode = .all
+    @State private var initialOverseasEnabled = false
+    @State private var initialMainlandEnabled = false
+    @State private var initialOverseas: Set<AccessOverseasCategory> = []
+    @State private var initialMainland: Set<AccessGeoSiteCategory> = []
+    @State private var pendingRegion: AccessRegionDraft?
 
     private var canEdit: Bool {
         browser.activeTab === tab && hostStores.offersWebsiteAcceleration(for: tab)
     }
 
+    private var effectiveRegion: AccessGeoSiteCache.Region? {
+        guard let selection = displayedSelection else { return nil }
+        if !selection.usesAutomaticRegion { return selection.region }
+        if case .resolved(let region) = displayedRegionState { return region }
+        return nil
+    }
+
+    private var displayedSelection: AccessGeoSiteCache.Selection? {
+        guard var selection = hostStores.websiteSelection else { return nil }
+        if let pendingRegion {
+            selection.regionSource = pendingRegion.source
+            selection.region = pendingRegion.region
+        }
+        return selection
+    }
+
+    private var displayedRegionState: AccessNetworkRegionResolver.State {
+        if pendingRegion?.source == .automatic && hostStores.websiteSelection?.usesAutomaticRegion != true { return .idle }
+        return hostStores.networkRegionState
+    }
+
+    private var hasScopeChanges: Bool {
+        scope != initialScope || overseasEnabled != initialOverseasEnabled || mainlandEnabled != initialMainlandEnabled
+            || overseas != initialOverseas || mainland != initialMainland
+    }
+
+    private var regionEditor: some View {
+        AccessRegionSettingsView(tab: tab, initialDraft: pendingRegion,
+                                 stageChange: hasScopeChanges || pendingRegion != nil ? { draft in
+            pendingRegion = draft
+        } : nil, didCommit: { previous, committed in
+            guard var baseline = baselineWebsite,
+                  baseline.region == previous.region,
+                  baseline.regionSource == previous.regionSource else { return }
+            baseline.region = committed.region
+            baseline.regionSource = committed.regionSource
+            baselineWebsite = baseline
+        })
+    }
+
     var body: some View {
         Form {
-            if canEdit {
-                let state = hostStores.overseasSettings
+            if canEdit, hostStores.websiteSelection != nil {
                 Section {
-                    if state.selection.enabled {
-                        Text(state.remotelyPaused ? "海外加速已暂停。" : (state.ready ? "已启用" : "连接暂不可用"))
-                        if state.ready, state.ceiling == nil,
-                           let policy = state.pendingPolicy ?? state.policy, let tag = state.pendingTag ?? state.activeTag {
-                            NavigationLink("当前保护范围") {
-                                OverseasScopeDetails(version: state.bundledTag ?? tag, policy: policy,
-                                                     bundled: state.usingBundledRules)
-                                    .localizedNavigationTitle("当前保护范围")
+                    AccessNetworkCountryLink(tab: tab) {
+                        regionEditor
+                    }
+                    .accessibilityIdentifier("regional-region-link")
+                } footer: {
+                    if let pendingRegion {
+                        HStack {
+                            Text("待应用")
+                            if pendingRegion.source == .automatic {
+                                Text("自动检测")
+                            } else {
+                                Text("手动选择")
+                                if let region = pendingRegion.region { Text(region.localizedTitle) }
                             }
                         }
-                        Button("关闭", role: .destructive, action: disable)
-                            .accessibilityIdentifier("overseas-disable")
-                    } else {
-                        Text("未启用")
-                            .accessibilityIdentifier("overseas-disabled")
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("regional-region-pending")
                     }
-                    if state.awaitingExpansion { Text("等待确认") }
-                    if state.usingBundledRules { Text("已使用内置规则。") }
-                    if state.unsaved { Text("设置未保存，请重试。") }
+                }
+                Section {
+                    scopeChoice(.all, title: "全量")
+                    scopeChoice(.categories, title: "按分类")
+                } header: {
+                    Text("加速范围")
                 } footer: {
-                    Text("按网站主机选择连接。页面内资源可能共用该连接。本站选择优先。")
+                    Text("跨地区命中规则时加速，同地区优先使用原有连接。")
                 }
-                if let preview = hostStores.overseasPreview {
-                    selectionControls(preview)
-                    if preview.bundled { onlineRulesSection(state) }
-                } else if !state.remotelyPaused {
-                    onlineRulesSection(state)
+                if effectiveRegion == .mainland {
+                    overseasSection
+                } else if effectiveRegion == .outsideMainland {
+                    mainlandSection
+                } else {
+                    Section {
+                        Text("请设置网络环境以应用地区规则。")
+                        NavigationLink("设置网络环境") { regionEditor }
+                            .accessibilityIdentifier("regional-set-network-environment")
+                    }
                 }
-                if let message { Section { Text(message).foregroundStyle(.secondary) } }
-                if !hostStores.offersLocationService { Section { Text("加速服务未配置。") } }
+                if hostStores.canFetchOverseasPreview, !hostStores.overseasSettings.remotelyPaused {
+                    Section { ruleUpdateRow }
+                }
+                if hostStores.websiteSelection?.regionalCategoryDraft.contains(.debian) == true {
+                    Section {
+                        Toggle("Debian", isOn: Binding(get: { mainland.contains(.debian) },
+                                                      set: { if $0 { mainland.insert(.debian) } else { mainland.remove(.debian) } }))
+                        if hostStores.websiteAccelerationMode == .smart {
+                            NavigationLink("分类范围") { WebsiteCategoriesView(tab: tab, visibleCategories: [.debian]) }
+                                .accessibilityIdentifier("website-acceleration-debian-categories")
+                        }
+                    }
+                }
+                Section {
+                    Button(action: prepare) {
+                        HStack {
+                            Text("检查并应用")
+                            if operation != nil && confirmation == nil {
+                                Spacer()
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(operation != nil || scenePhase != .active || !canReview)
+                    .accessibilityIdentifier("regional-review-choice")
+                    if let message { Text(message).foregroundStyle(.secondary) }
+                }
             }
         }
-        .localizedNavigationTitle("海外加速（针对大陆地区）")
-        .onChange(of: hostStores.overseasSettings.selection, initial: true) { _, persisted in
-            mode = persisted.mode
-            categories = Set(persisted.categories)
+        .overlay {
+            let status = ruleUpdateHUDStatus
+            GeoSiteRuleUpdateHUD(status: status) { hostStores.cancelOverseasPreview(for: tab) }
+                .allowsHitTesting(status != nil)
         }
-        .onChange(of: hostStores.overseasSettings.previewTag) { _, version in
-            if version != nil { isWaitingForRules = false }
+        .localizedNavigationTitle("自动")
+        .onChange(of: hostStores.websiteSelection, initial: true) { previous, selection in
+            if previous?.region != selection?.region || previous?.regionSource != selection?.regionSource {
+                invalidateConfirmation()
+            }
+            if !populated {
+                populate(selection)
+                populated = selection != nil
+            }
+        }
+        .onChange(of: effectiveRegion, initial: true) { _, region in
+            if let region { lastEditingRegion = region }
+        }
+        .task(id: canEdit && hostStores.canFetchOverseasPreview) {
+            if canEdit && hostStores.canFetchOverseasPreview {
+                await hostStores.restoreRuleDownloadStatus()
+            }
+        }
+        .onChange(of: ruleUpdateAnnouncement) { _, announcement in
+            if canEdit, let announcement { AccessibilityNotification.Announcement(announcement).post() }
         }
         .onChange(of: browser.tabSelectionRevision) { _, _ in invalidateConfirmation() }
-        .onChange(of: scenePhase) { _, phase in
-            if phase != .active { invalidateConfirmation() }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { invalidateConfirmation() } }
+        .onChange(of: confirmation?.id) { _, id in
+            if id != nil { noticeConfirmationPresented.wrappedValue = true }
         }
         .onDisappear(perform: invalidateConfirmation)
-        .sheet(item: $confirmation, onDismiss: { saving?.cancel() }) { confirmation in
-            let offer = confirmation.offer
-            NavigationStack {
-                OverseasScopeDetails(version: offer.release, policy: offer.policy,
-                                     bundled: offer.bundled,
-                                     addedRules: offer.newRules, removedExclusions: offer.removedExclusions)
-                    .localizedNavigationTitle(offer.selection.mode == .all ? "全部名单" : "分类范围")
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("取消", action: invalidateConfirmation)
-                        }
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("确认启用") { save(confirmation) }
-                                .disabled(saving != nil)
-                                .accessibilityIdentifier("overseas-confirm")
-                        }
-                    }
-            }
+        .sheet(item: $confirmation, onDismiss: {
+            noticeConfirmationPresented.wrappedValue = false
+            operation?.cancel()
+        }) { confirmation in
+            confirmationDetails(confirmation)
         }
     }
 
-    private func onlineRulesSection(_ state: AccessGeoSiteCache.OverseasView) -> some View {
-        Section {
-            Button("获取官方规则", action: requestRules)
-                .disabled(!hostStores.canFetchOverseasPreview || state.previewRequested)
-                .accessibilityIdentifier("overseas-fetch-rules")
-            if isWaitingForRules {
-                Text(state.refreshFailed ? "下载失败" : "正在更新规则…")
+    private func scopeChoice(_ choice: AccessOverseasSelection.Mode, title: LocalizedStringKey) -> some View {
+        Button {
+            scope = choice
+        } label: {
+            HStack {
+                Text(title)
+                Spacer()
+                if scope == choice { Image(systemName: "checkmark").accessibilityHidden(true) }
             }
-            if state.previewRequested && !state.selection.enabled {
-                Button("取消") {
-                    hostStores.cancelOverseasPreview(for: tab)
-                    isWaitingForRules = false
-                }
-            }
+            .contentShape(Rectangle())
         }
+        .accessibilityAddTraits(scope == choice ? .isSelected : [])
+        .accessibilityIdentifier("regional-scope-" + choice.rawValue)
     }
 
-    private func selectionControls(_ preview: AccessGeoSiteCache.OverseasPreview) -> some View {
+    private var overseasSection: some View {
         Section {
-            if preview.bundled { Text("内置规则") }
-            Picker("加速范围", selection: $mode) {
-                Text("按分类").tag(AccessOverseasSelection.Mode.categories)
-                Text("全部名单").tag(AccessOverseasSelection.Mode.all)
-            }
-            if mode == .categories {
+            Toggle("大陆以外网站", isOn: $overseasEnabled)
+                .accessibilityIdentifier("regional-overseas-enabled")
+            if !overseasEnabled { Text("此方向尚未启用").foregroundStyle(.secondary) }
+            if scope == .categories && overseasEnabled {
                 ForEach(AccessOverseasCategory.allCases, id: \.self) { category in
-                    categoryButton(category, hosts: preview.catalogue.hosts[category] ?? [])
+                    Toggle(category.localizedTitle, isOn: Binding(
+                        get: { overseas.contains(category) },
+                        set: { if $0 { overseas.insert(category) } else { overseas.remove(category) } }
+                    ))
+                    .accessibilityIdentifier("overseas-category-" + category.rawValue)
                 }
-            } else {
-                Text("使用本版本已通过校验的网站规则，含未归类网站。")
             }
-            NavigationLink {
-                OverseasScopeDetails(version: preview.release, policy: preview.fullPolicy,
-                                     bundled: preview.bundled,
-                                     counts: preview.catalogue.counts, projections: preview.catalogue.hosts,
-                                     unused: preview.catalogue.unusedRules)
-                    .localizedNavigationTitle("全部名单")
-            } label: {
-                Text("分类范围")
-            }
-            Button("检查并应用", action: prepareConfirmation)
-                .disabled(preparing != nil)
-                .accessibilityIdentifier("overseas-review-choice")
-        }
-    }
-
-    private func categoryButton(_ category: AccessOverseasCategory, hosts: Set<String>) -> some View {
-        Toggle(isOn: Binding(get: { categories.contains(category) }, set: { selected in
-            if selected { categories.insert(category) } else { categories.remove(category) }
-        })) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(category.localizedTitle)
-                if !hosts.isEmpty {
-                    Text(verbatim: hosts.sorted().joined(separator: " · "))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+            if hostStores.overseasSettings.remotelyPaused { Text("海外加速已暂停。") }
+            if hostStores.overseasSettings.awaitingExpansion { Text("等待确认") }
+            if let preview = hostStores.overseasPreview {
+                NavigationLink("分类范围") {
+                    OverseasScopeDetails(version: preview.release, policy: preview.fullPolicy, bundled: preview.bundled,
+                                         counts: preview.catalogue.counts, projections: preview.catalogue.hosts,
+                                         unused: preview.catalogue.unusedRules)
+                        .localizedNavigationTitle("分类范围")
                 }
             }
         }
-        .accessibilityIdentifier("overseas-category-" + category.rawValue)
     }
 
-    private func requestRules() {
-        guard canEdit else { return }
+    @ViewBuilder
+    private var ruleUpdateRow: some View {
+        let showingHUD = ruleUpdateHUDStatus != nil
+        switch hostStores.displayedRuleUpdateState {
+        case .idle:
+            if hostStores.overseasPreview?.bundled != false {
+                Button("检查规则更新", action: fetchOfficialRules)
+                    .accessibilityIdentifier("geosite-check-update")
+            }
+        case .checking:
+            if !showingHUD { ruleActivity("正在检查更新…") }
+        case .downloading(let received, let total):
+            if !showingHUD {
+                ProgressView(value: Double(received), total: Double(total)) {
+                    Text("正在下载规则…")
+                } currentValueLabel: {
+                    Text(verbatim: downloadSize(received: received, total: total))
+                }
+                .accessibilityIdentifier("geosite-download-progress")
+            }
+        case .verifying:
+            if !showingHUD { ruleActivity("正在校验规则…") }
+        case .interrupted(let saved):
+            Text("下载已中断")
+            Text("已保存 \(megabytesLabel(saved)) MB").foregroundStyle(.secondary)
+            Button("继续下载", action: fetchOfficialRules)
+                .accessibilityIdentifier("geosite-continue-update")
+        case .failed:
+            Text("规则更新失败")
+            Button("重试", action: fetchOfficialRules)
+                .accessibilityIdentifier("geosite-retry-update")
+        case .current:
+            Text("已是最新版本").foregroundStyle(.secondary)
+        case .updated:
+            if !hostStores.overseasSettings.awaitingExpansion {
+                Text("规则已更新").foregroundStyle(.secondary)
+            }
+        }
+        if hostStores.canCancelRuleUpdate && !showingHUD {
+            Button("取消") { hostStores.cancelOverseasPreview(for: tab) }
+                .accessibilityIdentifier("geosite-cancel-update")
+        }
+    }
+
+    private var ruleUpdateHUDStatus: GeoSiteRuleUpdateHUD.Status? {
+        guard canEdit, scenePhase == .active, confirmation == nil, hostStores.canFetchOverseasPreview,
+              !hostStores.overseasSettings.remotelyPaused, hostStores.canCancelRuleUpdate else { return nil }
+        switch hostStores.displayedRuleUpdateState {
+        case .checking: return .checking
+        case .downloading(let received, let total):
+            return .downloading(fraction: Double(received) / Double(total), size: downloadSize(received: received, total: total))
+        case .verifying: return .verifying
+        case .idle, .interrupted, .failed, .current, .updated: return nil
+        }
+    }
+
+    private func downloadSize(received: Int, total: Int) -> String {
+        "\(megabytesLabel(received)) / \(megabytesLabel(total)) MB"
+    }
+
+    private var ruleUpdateAnnouncement: String? {
+        switch hostStores.displayedRuleUpdateState {
+        case .checking: String(localized: "正在检查更新…")
+        case .downloading: String(localized: "正在下载规则…")
+        case .verifying: String(localized: "正在校验规则…")
+        case .interrupted: String(localized: "下载已中断")
+        case .failed: String(localized: "规则更新失败")
+        case .current: String(localized: "已是最新版本")
+        case .updated:
+            hostStores.overseasSettings.awaitingExpansion ? String(localized: "等待确认") : String(localized: "规则已更新")
+        case .idle: nil
+        }
+    }
+
+    private func megabytesLabel(_ bytes: Int) -> String {
+        (Double(bytes) / 1_000_000).formatted(.number.precision(.fractionLength(1)).locale(locale))
+    }
+
+    private func ruleActivity(_ title: LocalizedStringKey) -> some View {
+        HStack {
+            ProgressView().accessibilityHidden(true)
+            Text(title)
+        }
+        .accessibilityIdentifier("geosite-update-activity")
+    }
+
+    private var mainlandSection: some View {
+        Section {
+            Toggle("中国大陆网站", isOn: $mainlandEnabled)
+                .accessibilityIdentifier("regional-mainland-enabled")
+            if !mainlandEnabled { Text("此方向尚未启用").foregroundStyle(.secondary) }
+            if scope == .categories && mainlandEnabled {
+                ForEach(AccessGeoSiteCategory.allCases.filter { AccessGeoSiteCache.Selection.mainlandCategories.contains($0) }, id: \.self) { category in
+                    Toggle(String(localized: category.displayName), isOn: Binding(
+                        get: { mainland.contains(category) },
+                        set: { if $0 { mainland.insert(category) } else { mainland.remove(category) } }
+                    ))
+                    .accessibilityIdentifier("website-acceleration-category-" + category.rawValue)
+                }
+            }
+            NavigationLink("分类范围") { WebsiteCategoriesView(tab: tab) }
+                .accessibilityIdentifier("website-acceleration-categories")
+        }
+    }
+
+    private func populate(_ selection: AccessGeoSiteCache.Selection?) {
+        guard let selection else { return }
+        invalidateConfirmation()
+        let state = hostStores.overseasSettings
+        baselineWebsite = selection
+        baselineOverseas = state.selection
+        scope = selection.automaticScope
+            ?? (state.hasSavedSelection ? state.selection.mode : (selection.mode == .smart ? .categories : .all))
+        overseasEnabled = state.hasSavedSelection && state.selection.enabled
+        overseas = state.hasSavedSelection ? Set(state.selection.categories) : []
+        mainlandEnabled = Self.mainlandWasEnabled(selection)
+        if selection.automaticScope == nil && selection.mode == .manual && selection.categories == [.debian] {
+            mainland = []
+        } else {
+            mainland = selection.regionalCategoryDraft
+        }
+        initialScope = scope
+        initialOverseasEnabled = overseasEnabled
+        initialMainlandEnabled = mainlandEnabled
+        initialOverseas = overseas
+        initialMainland = mainland
+    }
+
+    private static func mainlandWasEnabled(_ selection: AccessGeoSiteCache.Selection) -> Bool {
+        if let enabled = selection.mainlandEnabled { return enabled }
+        if selection.automaticScope != nil { return selection.mode == .smart }
+        return selection.mode == .smart
+            && !selection.categories.intersection(AccessGeoSiteCache.Selection.mainlandCategories).isEmpty
+    }
+
+    private var canReview: Bool {
+        guard let selection = displayedSelection, !selection.needsManualRegion else { return false }
+        guard effectiveRegion != nil || lastEditingRegion != nil else {
+            return pendingRegion?.source == .automatic
+        }
+        return hostStores.automaticSelected || overseasEnabled || mainlandEnabled || mainland.contains(.debian)
+    }
+
+    private var configurationStillCurrent: Bool {
+        guard let current = hostStores.websiteSelection, let baselineWebsite,
+              hostStores.overseasSettings.selection == baselineOverseas else { return false }
+        return current == baselineWebsite
+    }
+
+    private func fetchOfficialRules() {
         do {
             try hostStores.requestOverseasPreview(for: tab)
-            isWaitingForRules = true
             message = nil
-        } catch { message = "连接暂不可用" }
+        } catch {
+            message = "暂不可用"
+        }
     }
 
-    private func prepareConfirmation() {
-        guard canEdit, preparing == nil, scenePhase == .active else { return }
-        let choice = AccessOverseasSelection(enabled: true, mode: mode, categories: categories)
-        preparing = Task { @MainActor in
-            defer { preparing = nil }
+    private func prepare() {
+        guard let selection = hostStores.websiteSelection,
+              canEdit, canReview, operation == nil, scenePhase == .active else { return }
+        guard configurationStillCurrent else {
+            message = "设置已更改，请重新查看。"
+            return
+        }
+        let currentRegionAtReview = effectiveRegion
+        let regionAtReview = currentRegionAtReview ?? lastEditingRegion
+        let regionStateAtReview = displayedRegionState
+        let previousRegionStateAtReview = hostStores.networkRegionState
+        let savedOverseas = hostStores.overseasSettings
+        let oldDomesticVersions = selection.selectedMainlandCategories.reduce(into: [AccessGeoSiteCategory: String]()) { versions, category in
+            if case .available(_, let version) = hostStores.geoSiteCache?.view.groups[category] {
+                versions[category] = version?.release.tag ?? AccessGeoSiteCatalogue.bundled.tag
+            }
+        }
+        let website = AccessGeoSiteCache.Selection(mode: .smart, categories: mainland, region: pendingRegion?.region ?? selection.region,
+                                                   automaticScope: scope, mainlandEnabled: mainlandEnabled,
+                                                   regionSource: pendingRegion?.source ?? selection.regionSource)
+        let choice = AccessOverseasSelection(enabled: overseasEnabled, mode: scope, categories: overseas)
+        operation = Task { @MainActor in
+            defer { operation = nil }
             do {
-                let prepared = try await hostStores.overseasConfirmation(choice, for: browser)
+                let result = try await hostStores.regionalConfirmation(website, overseas: choice, for: browser,
+                                                                       reviewOverseasExpansion: currentRegionAtReview == .mainland)
                 try Task.checkCancellation()
-                guard canEdit, scenePhase == .active, choice.mode == mode, Set(choice.categories) == categories else { return }
-                confirmation = prepared
+                guard hostStores.websiteSelection == selection, scope == choice.mode, overseasEnabled == choice.enabled,
+                      overseas == Set(choice.categories), mainland == website.categories, mainlandEnabled == website.mainlandEnabled
+                else { return }
+                reviewedRegion = regionAtReview
+                reviewedRegionState = regionStateAtReview
+                previousRegionState = previousRegionStateAtReview
+                previousWebsite = selection
+                previousOverseas = savedOverseas.selection
+                previousOverseasVersion = savedOverseas.activeTag
+                previousDomesticVersions = oldDomesticVersions
+                confirmation = result
                 message = nil
             } catch is CancellationError {
                 return
             } catch AccessGeoSiteCache.Failure.expansionTooLarge {
                 message = "新增范围过大，无法批准。"
-            } catch { message = "连接暂不可用" }
+            } catch AccessHostStoreCoordinator.RegionalConfirmationFailure.rulesUnavailable {
+                message = hostStores.ruleUpdateState.isInterrupted ? "下载已中断"
+                    : hostStores.overseasSettings.refreshFailed ? "规则更新失败" : "暂不可用"
+            } catch {
+                message = "连接暂不可用"
+            }
         }
     }
 
-    private func save(_ offer: AccessHostStoreCoordinator.OverseasSettingsConfirmation) {
-        guard saving == nil, canEdit, scenePhase == .active else { return }
-        saving = Task { @MainActor in
-            defer { saving = nil }
+    private func save(_ offer: AccessHostStoreCoordinator.RegionalConfirmation) {
+        guard operation == nil, canEdit, scenePhase == .active else { return }
+        operation = Task { @MainActor in
+            defer { operation = nil }
             do {
-                try await hostStores.confirmOverseas(offer, for: browser) {
+                try await hostStores.confirmRegional(offer, for: browser) {
                     canEdit && scenePhase == .active && confirmation?.id == offer.id
                 }
                 confirmation = nil
+                dismiss()
             } catch is CancellationError {
                 return
             } catch {
@@ -198,18 +738,150 @@ struct OverseasAccelerationSettingsView: View {
         }
     }
 
-    private func disable() {
-        guard canEdit else { return }
-        do {
-            try hostStores.disableOverseas(for: tab)
-            message = nil
-        } catch { message = "设置未保存，请重试。" }
+    private func invalidateConfirmation() {
+        operation?.cancel()
+        confirmation = nil
     }
 
-    private func invalidateConfirmation() {
-        preparing?.cancel()
-        saving?.cancel()
-        confirmation = nil
+    private func confirmationDetails(_ confirmation: AccessHostStoreCoordinator.RegionalConfirmation) -> some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if pendingRegion != nil, let previousWebsite {
+                        LabeledContent("变更前") {
+                            AccessRegionSummary(selection: previousWebsite, state: previousRegionState)
+                        }
+                    }
+                    LabeledContent("网络环境") {
+                        AccessRegionSummary(selection: confirmation.website, state: reviewedRegionState)
+                    }
+                    LabeledContent("加速范围") { Text(confirmation.overseas.mode == .all ? "全量" : "按分类") }
+                }
+                if reviewedRegion == .mainland || overseasChanged(confirmation) || sharedScopeChanged || confirmation.offer != nil {
+                    overseasConfirmation(confirmation)
+                }
+                if reviewedRegion == .outsideMainland || mainlandChanged(confirmation) || sharedScopeChanged {
+                    mainlandConfirmation(confirmation)
+                }
+                if let previousWebsite,
+                   previousWebsite.regionalCategoryDraft.contains(.debian) != confirmation.website.categories.contains(.debian) {
+                    Section("Debian") {
+                        LabeledContent("变更前") {
+                            Text(previousWebsite.regionalCategoryDraft.contains(.debian) ? "已启用" : "未启用")
+                        }
+                        LabeledContent("变更后") {
+                            Text(confirmation.website.categories.contains(.debian) ? "已启用" : "未启用")
+                        }
+                    }
+                }
+                if reviewedRegion == nil {
+                    Text("请设置网络环境以应用地区规则。")
+                }
+                Section {
+                    Text("GCSA 会看到当前网络的公网 IP。使用系统 VPN 时，检测到的是 VPN 出口。")
+                }
+            }
+            .localizedNavigationTitle("确认启用")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消", action: invalidateConfirmation) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("确认") { save(confirmation) }
+                        .disabled(operation != nil)
+                        .accessibilityIdentifier("regional-confirm")
+                }
+            }
+            .modifier(RegionChangeNoticeOverlay())
+        }
+    }
+
+    private var sharedScopeChanged: Bool {
+        guard let previousWebsite else { return false }
+        let oldScope = previousWebsite.automaticScope ?? previousOverseas?.mode ?? .categories
+        return oldScope != scope
+    }
+
+    private func overseasChanged(_ confirmation: AccessHostStoreCoordinator.RegionalConfirmation) -> Bool {
+        previousOverseas != confirmation.overseas
+    }
+
+    private func mainlandChanged(_ confirmation: AccessHostStoreCoordinator.RegionalConfirmation) -> Bool {
+        guard let previousWebsite else { return false }
+        return Self.mainlandChanged(from: previousWebsite, to: confirmation.website)
+    }
+
+    static func mainlandChanged(from previousWebsite: AccessGeoSiteCache.Selection,
+                                to website: AccessGeoSiteCache.Selection) -> Bool {
+        let wasEnabled = mainlandWasEnabled(previousWebsite)
+        let oldCategories = previousWebsite.categories.intersection(AccessGeoSiteCache.Selection.mainlandCategories)
+        let newCategories = website.categories.intersection(AccessGeoSiteCache.Selection.mainlandCategories)
+        return wasEnabled != mainlandWasEnabled(website) || oldCategories != newCategories
+            || previousWebsite.selectedMainlandCategories != website.selectedMainlandCategories
+    }
+
+    private func overseasConfirmation(_ confirmation: AccessHostStoreCoordinator.RegionalConfirmation) -> some View {
+        Section("大陆以外网站") {
+            let offeredSelection = confirmation.offer?.selection ?? confirmation.overseas
+            if (sharedScopeChanged || overseasChanged(confirmation)), let previousOverseas {
+                Text("变更前")
+                if previousOverseas.enabled {
+                    Text(previousOverseas.mode == .all ? "全量" : "按分类")
+                    if let previousOverseasVersion { LabeledContent("版本", value: previousOverseasVersion) }
+                    if previousOverseas.mode == .categories {
+                        if previousOverseas.categories.isEmpty { Text("未选择") }
+                        ForEach(previousOverseas.categories, id: \.self) { Text($0.localizedTitle) }
+                    }
+                } else { Text("未启用") }
+                Text("变更后")
+            }
+            if offeredSelection.enabled {
+                Text(offeredSelection.mode == .all ? "全量" : "按分类")
+                if let version = confirmation.offer?.release ?? confirmation.overseasVersion {
+                    LabeledContent("版本", value: version)
+                } else {
+                    Text("暂不可用")
+                }
+                if offeredSelection.mode == .categories {
+                    if offeredSelection.categories.isEmpty { Text("未选择") }
+                    ForEach(offeredSelection.categories, id: \.self) { Text($0.localizedTitle) }
+                }
+            } else { Text("未启用") }
+            if let offer = confirmation.offer {
+                NavigationLink("分类范围") {
+                    OverseasScopeDetails(version: offer.release, policy: offer.policy, bundled: offer.bundled,
+                                         addedRules: offer.newRules, removedExclusions: offer.removedExclusions)
+                        .localizedNavigationTitle("分类范围")
+                }
+            }
+        }
+    }
+
+    private func mainlandConfirmation(_ confirmation: AccessHostStoreCoordinator.RegionalConfirmation) -> some View {
+        Section("中国大陆网站") {
+            if (sharedScopeChanged || mainlandChanged(confirmation)), let previousWebsite {
+                Text("变更前")
+                if Self.mainlandWasEnabled(previousWebsite) {
+                    Text(previousWebsite.automaticScope == .all ? "全量" : "按分类")
+                    if previousWebsite.selectedMainlandCategories.isEmpty { Text("未选择") }
+                    ForEach(AccessGeoSiteCategory.allCases.filter { previousWebsite.selectedMainlandCategories.contains($0) }, id: \.self) { category in
+                        LabeledContent {
+                            if let version = previousDomesticVersions[category] { Text(verbatim: version) }
+                            else { Text("暂不可用") }
+                        } label: { Text(String(localized: category.displayName)) }
+                    }
+                } else { Text("未启用") }
+                Text("变更后")
+            }
+            if confirmation.website.mainlandEnabled != false {
+                Text(confirmation.website.automaticScope == .all ? "全量" : "按分类")
+                if confirmation.website.selectedMainlandCategories.isEmpty { Text("未选择") }
+                ForEach(AccessGeoSiteCategory.allCases.filter { confirmation.website.selectedMainlandCategories.contains($0) }, id: \.self) { category in
+                    LabeledContent {
+                        if let version = confirmation.domesticVersions[category] { Text(verbatim: version) }
+                        else { Text("暂不可用") }
+                    } label: { Text(String(localized: category.displayName)) }
+                }
+            } else { Text("未启用") }
+        }
     }
 }
 

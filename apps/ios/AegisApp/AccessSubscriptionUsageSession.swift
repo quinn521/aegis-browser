@@ -163,6 +163,7 @@ final class AccessSubscriptionUsageSession: ObservableObject {
     private var selectedNode: AccessRealityVisionParameters?
     private let fetchAlphaNodes: (@Sendable (AccessSubscriptionConfiguration, String) async throws -> [AccessInternalTestNode])?
     private let alphaRoutes: [AccessInternalTestNode]
+    private let privateBetaAnchor: AccessRealityVisionParameters?
     private var selectedAlphaNode: AccessInternalTestNode?
     @Published private(set) var availableAlphaRouteIDs: Set<Int> = []
     @Published private(set) var availableConnectionCount = 0
@@ -195,6 +196,7 @@ final class AccessSubscriptionUsageSession: ObservableObject {
          fetchNodes: @escaping @Sendable (AccessSubscriptionConfiguration, String) async throws -> [AccessRealityVisionParameters] = { try await AccessSubscriptionClient.nodes($0, userID: $1) },
          fetchAlphaNodes: (@Sendable (AccessSubscriptionConfiguration, String) async throws -> [AccessInternalTestNode])? = nil,
          alphaRoutes: [AccessInternalTestNode] = [],
+         privateBetaAnchor: AccessRealityVisionParameters? = nil,
          fetch: @escaping @Sendable (AccessSubscriptionConfiguration) async throws -> AccessSubscriptionUsage = { try await AccessSubscriptionClient.read($0) }) {
         self.isSelected = isSelected
         self.configuration = configuration
@@ -203,6 +205,7 @@ final class AccessSubscriptionUsageSession: ObservableObject {
         self.fetchNodes = fetchNodes
         self.fetchAlphaNodes = fetchAlphaNodes
         self.alphaRoutes = alphaRoutes
+        self.privateBetaAnchor = privateBetaAnchor
         self.fetch = fetch
     }
 
@@ -211,6 +214,33 @@ final class AccessSubscriptionUsageSession: ObservableObject {
         let channel = bundle.object(forInfoDictionaryKey: "AegisAccessReleaseChannel") as? String
         guard ["dev", "alpha", "beta"].contains(channel ?? "") else {
             return .init(isSelected: false, configuration: nil)
+        }
+        if channel == "beta" {
+            guard usesAlphaNodes, bundle.bundleIdentifier == "com.gcsa.aegis",
+                  bundle.object(forInfoDictionaryKey: "AegisReleaseProfile") as? String == "beta",
+                  bundle.object(forInfoDictionaryKey: "TFInternalTestingOnly") as? Bool == true,
+                  let url = bundle.url(forResource: "AegisInternalBetaNodes", withExtension: "sealed")
+            else { return .init(isSelected: false, configuration: nil) }
+            struct PrivateRecord: Decodable {
+                let anchor: String
+                let subscription: AccessSubscriptionConfiguration
+            }
+            do {
+                let bytes = try AccessExternalBetaEnvelope.resource(url)
+                if bytes.starts(with: AccessExternalBetaEnvelope.unknownQuotaHeader) {
+                    return .init(isSelected: false, configuration: nil)
+                }
+                let managed = UserDefaults.standard.dictionary(forKey: "com.apple.configuration.managed")
+                let clear = try AccessExternalBetaEnvelope.read(bytes, internalBeta: true, grant: managed?["AegisBetaDeviceGrant"] as? String)
+                let record = try JSONDecoder().decode(PrivateRecord.self, from: clear)
+                try record.subscription.validate(node: Data(record.anchor.utf8))
+                let anchor = try AccessLocalV2RayConfigLoader.parseSingleShareURI(record.anchor)
+                guard let first = alphaRoutes.first, first.isWireIdentical(to: .realityVision(anchor))
+                else { throw AccessSubscriptionQueryError.invalid }
+                return .init(isSelected: true, configuration: record.subscription, managesConnections: true,
+                             nodeUserID: anchor.userID, fetchAlphaNodes: AccessSubscriptionClient.alphaNodes,
+                             alphaRoutes: alphaRoutes, privateBetaAnchor: anchor)
+            } catch { return .init(isSelected: true, configuration: nil, managesConnections: true) }
         }
         // A bundled list and its quota must use the same signed anchor, including on Dev.
         let anchor = usesAlphaNodes
@@ -229,7 +259,8 @@ final class AccessSubscriptionUsageSession: ObservableObject {
             guard data.count <= 8192 else { throw AccessSubscriptionQueryError.invalid }
             let decoded = try JSONDecoder().decode(AccessSubscriptionConfiguration.self, from: data)
             try decoded.validate(node: Data(contentsOf: URL(fileURLWithPath: path)))
-            userID = try AccessLocalV2RayConfigLoader.load(path: path).parameters.userID
+            let parameters = try AccessLocalV2RayConfigLoader.load(path: path).parameters
+            userID = parameters.userID
             config = decoded
         } catch { config = nil }
         return .init(isSelected: true, configuration: config, managesConnections: true, nodeUserID: userID,
@@ -253,6 +284,19 @@ final class AccessSubscriptionUsageSession: ObservableObject {
 
     private func isAvailableAlphaRoute(_ route: AccessInternalTestNode) -> Bool {
         availableAlphaRouteIDs.contains { alphaRoutes[$0].isWireIdentical(to: route) }
+    }
+
+    private static func matchesPublishedRoute(_ node: AccessInternalTestNode, signed: AccessInternalTestNode,
+                                              privateBetaAnchor: AccessRealityVisionParameters?) -> Bool {
+        if node.isWireIdentical(to: signed) { return true }
+        guard let anchor = privateBetaAnchor, signed.isWireIdentical(to: .realityVision(anchor)),
+              case .realityVision(let live) = node else { return false }
+        // 3X-UI can select a different SNI, short ID, fingerprint and spider path on each export.
+        // This binds the current entitlement to the signed client and relay key at the signed
+        // endpoint. The publisher still dials with the entire signed route.
+        return live.port == anchor.port && live.userID == anchor.userID
+            && live.address.utf8.elementsEqual(anchor.address.utf8)
+            && live.publicKey.utf8.elementsEqual(anchor.publicKey.utf8)
     }
 
     /// A bundled route may be shown as enabled or saved only while the current allowance still permits it.
@@ -322,6 +366,7 @@ final class AccessSubscriptionUsageSession: ObservableObject {
         let token = UUID(); generation = token
         let fetch = fetch
         let alphaRoutes = alphaRoutes
+        let privateBetaAnchor = privateBetaAnchor
         isRefreshing = true
         task = Task { [weak self] in
             do {
@@ -332,10 +377,12 @@ final class AccessSubscriptionUsageSession: ObservableObject {
                 if self?.managesConnections == true, value.permitsConnection, let userID = self?.nodeUserID {
                     // Node failure leaves valid counters visible but never reuses an old connection list.
                     if let fetchAlphaNodes = self?.fetchAlphaNodes {
-                        // Only bundled choices the live subscription publishes byte-for-byte are usable.
                         let published = (try? await fetchAlphaNodes(configuration, userID)) ?? []
                         alphaRouteIDs = Set(alphaRoutes.indices.filter { index in
-                            published.contains { $0.isWireIdentical(to: alphaRoutes[index]) }
+                            published.contains {
+                                Self.matchesPublishedRoute($0, signed: alphaRoutes[index],
+                                                           privateBetaAnchor: index == 0 ? privateBetaAnchor : nil)
+                            }
                         })
                     } else {
                         candidates = (try? await self?.fetchNodes(configuration, userID)) ?? []

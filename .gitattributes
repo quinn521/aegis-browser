@@ -39,3 +39,6 @@ apps/browser/overlay/chrome/browser/resources/aegis/ocr_assets/tesseract-core-LI
 
 # Unified diff context includes blank lines and tab-indented plist entries.
 apps/ios/scripts/paired-probe/device-trace.patch whitespace=-blank-at-eol,-space-before-tab
+
+# Preserve the CIPD resolver output used for byte-for-byte offline verification.
+apps/browser/ci-pins/android-cipd-linux-amd64.versions -text

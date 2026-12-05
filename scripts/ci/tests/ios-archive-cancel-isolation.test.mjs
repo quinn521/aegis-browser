@@ -31,12 +31,10 @@ function running(pid) {
   return !state.stdout.trim().startsWith('Z');
 }
 
-// Reaching verification can include three stage preflights and two preceding
-// cleanup passes. Cancellation still has a separate budget after readiness.
-const startupAllowanceMs = 36_000;
-const cleanupAllowanceMs = 8_000;
-
-async function waitFor(predicate, label, timeoutMs = cleanupAllowanceMs) {
+// Startup can include several supervised verification stages and census retries before the first marker.
+const stageTimeoutMs = 40_000;
+const cancellationTimeoutMs = 8_000;
+async function waitFor(predicate, label, timeoutMs = cancellationTimeoutMs) {
   const deadline = performance.now() + timeoutMs;
   while (performance.now() < deadline) {
     if (predicate()) return;
@@ -165,9 +163,9 @@ with open(sys.argv[1], "rb") as log:
     const ready = () => [loggerReady, ...roles.map(role => join(root, role))].every(path => existsSync(path));
     try {
       await waitFor(() => nextCheckoutStarted || (ready() && stdout.includes(withheld)),
-        'process markers and status notice', startupAllowanceMs);
+        'process markers and status notice', stageTimeoutMs);
       assert(ready(), diagnostic);
-      if (slowCensus) assert(performance.now() - started > cleanupAllowanceMs, 'fixture must outlast the cleanup budget');
+      if (slowCensus) assert(performance.now() - started > cancellationTimeoutMs, 'fixture must outlast the cleanup budget');
       const [[compilerPid, supervisorPid, group, session], [helperPid, compilerParent, helperGroup, helperSession],
         [grandchildPid, helperParent, grandchildGroup, grandchildSession]] = roles.map(role =>
         JSON.parse(readFileSync(join(root, role), 'utf8')));
@@ -181,7 +179,8 @@ with open(sys.argv[1], "rb") as log:
         assert(stdout.includes(withheld), diagnostic);
         assert.equal(child.kill(signal), true);
       }
-      await waitFor(() => nextCheckoutStarted, 'wrapper exit and next-checkout probe');
+      await waitFor(() => nextCheckoutStarted, 'wrapper exit and next-checkout probe',
+        signal ? cancellationTimeoutMs : stageTimeoutMs);
       assert.equal(child.exitCode, exitCode, diagnostic);
       const retained = readFileSync(log, 'utf8');
       for (const sink of [retained, stdout + diagnostic]) {
@@ -528,7 +527,7 @@ fi
       let stderr = '';
       child.stderr.on('data', data => { stderr += data; });
       t.after(() => { if (child.exitCode === null) child.kill('SIGTERM'); });
-      await waitFor(() => existsSync(ready) || child.exitCode !== null, 'file-backed diagnostic', startupAllowanceMs);
+      await waitFor(() => existsSync(ready) || child.exitCode !== null, 'file-backed diagnostic', stageTimeoutMs);
       assert(existsSync(ready), stderr);
       const scratch = readFileSync(ready, 'utf8').trim();
       assert.equal(readFileSync(join(scratch, 'Aegis.xcresult/diagnostics'), 'utf8').trim(), authenticatedProxy);
@@ -613,7 +612,7 @@ time.sleep(15)
   child.stderr.on('data', data => { diagnostic += data; });
   try {
     // Leave stdout unread until the supervisor has exited.
-    await waitFor(() => existsSync(ready) || child.exitCode !== null, 'compiler flood', startupAllowanceMs);
+    await waitFor(() => existsSync(ready) || child.exitCode !== null, 'compiler flood', stageTimeoutMs);
     assert(existsSync(ready), diagnostic);
     assert.equal(child.kill('SIGTERM'), true);
     await waitFor(() => child.exitCode !== null, 'cancellation with stdout blocked');
@@ -649,7 +648,7 @@ exit 65
         child.stdout.destroy();
         child.stderr.destroy();
         try {
-          await waitFor(() => child.exitCode !== null, 'natural failure with no console readers');
+          await waitFor(() => child.exitCode !== null, 'natural failure with no console readers', stageTimeoutMs);
           assert.equal(child.exitCode, 65);
         } finally {
           if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
@@ -699,7 +698,7 @@ for (const [phase, selector] of [
     child.stderr.on('data', data => { diagnostic += data; });
     try {
       const markers = ['stage-worker', 'stage-helper'].map(role => join(root, role));
-      await waitFor(() => markers.every(existsSync) || child.exitCode !== null, `${phase} process markers`, startupAllowanceMs);
+      await waitFor(() => markers.every(existsSync) || child.exitCode !== null, `${phase} process markers`, stageTimeoutMs);
       assert(markers.every(existsSync), diagnostic);
       const [[worker, parent, group, session], [helper, helperParent, helperGroup, helperSession]] =
         markers.map(path => JSON.parse(readFileSync(path, 'utf8')));
@@ -785,7 +784,7 @@ for scenario in ("normal", "slow-census", "census", "identity"):
             sleep(timeout)
             raise subprocess.TimeoutExpired("ps fixture", timeout)
         if scenario == "slow-census":
-            scan_time = supervisor.CENSUS_TIMEOUT - 0.02
+            scan_time = (supervisor.STOP_CONFIRM_TIMEOUT - 2 * supervisor.POLL_INTERVAL) / 3 - 0.02
             if timeout < scan_time:
                 sleep(timeout)
                 raise subprocess.TimeoutExpired("ps fixture", timeout)
@@ -806,7 +805,7 @@ for scenario in ("normal", "slow-census", "census", "identity"):
          patch.object(os, "killpg", lambda pid, signum: calls.append((signum, now))), \
          patch.object(os, "getpgid", lambda pid: pid), patch.object(os, "waitpid", waitpid):
         try:
-            assert supervisor.stop_and_reap(101, signal_worker) == 0
+            assert supervisor.stop_and_reap(101, signal_worker, lambda: 0.0) == 0
         except OSError as error:
             assert scenario in ("census", "identity") and "could not confirm" in str(error), error
             if scenario == "identity":
@@ -816,7 +815,55 @@ for scenario in ("normal", "slow-census", "census", "identity"):
     assert calls[:3] == [(signal.SIGTERM, 0), ("census", 0), (signal.SIGKILL, supervisor.TERM_GRACE)], calls[:3]
     if scenario in ("normal", "slow-census"):
         assert signaled and sum(event == "census" for event, _ in calls) == 4, calls
+    assert now <= supervisor.TERM_GRACE + supervisor.STOP_CONFIRM_TIMEOUT
     waitpid.assert_called_once_with(101, os.WNOHANG)
+`, supervisorScript], {encoding: 'utf8'});
+});
+
+test('slow process snapshots permit startup and two confirmed empty scans after helper escalation', () => {
+  execFileSync('python3', ['-B', '-c', String.raw`
+import importlib.util, os, signal, subprocess, sys
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location("supervisor", sys.argv[1])
+supervisor = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(supervisor)
+now = 0
+alive = True
+empty_scans = 0
+
+def sleep(seconds):
+    global now
+    now += seconds
+
+def snapshot(*args, timeout, **kwargs):
+    # The startup scan is slower than the old two-second deadline. An active
+    # session needs one scan to find the helper and two to confirm its exit.
+    duration = 2.5 if now == 0 else 3.25
+    sleep(min(duration, timeout))
+    if timeout < duration:
+        raise subprocess.TimeoutExpired("ps", timeout)
+    global empty_scans
+    if alive:
+        return "202 S\n"
+    empty_scans += 1
+    return ""
+
+def signal_worker(pid, session, signum):
+    global alive
+    assert (pid, session, signum) == (202, 101, signal.SIGKILL)
+    alive = False
+
+with patch.object(subprocess, "check_output", snapshot), patch.object(supervisor, "in_session", lambda *_: True), \
+     patch.object(supervisor.time, "monotonic", lambda: now), patch.object(supervisor.time, "sleep", sleep), \
+     patch.object(os, "getpgid", return_value=202), patch.object(os, "killpg") as primary, \
+     patch.object(os, "waitpid", return_value=(101, 0)) as reap:
+    assert supervisor.process_states() == [(202, "S")]
+    start = now
+    assert supervisor.stop_and_reap(101, signal_worker) == 0
+    assert empty_scans == 2 and 7.5 < now - start < supervisor.NORMAL_CONFIRM_TIMEOUT + supervisor.TERM_GRACE
+    primary.assert_any_call(101, signal.SIGKILL)
+    reap.assert_called_once_with(101, os.WNOHANG)
 `, supervisorScript], {encoding: 'utf8'});
 });
 

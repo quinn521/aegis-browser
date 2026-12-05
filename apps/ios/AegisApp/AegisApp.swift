@@ -3,6 +3,32 @@ import AgentKit
 import BrowserKit
 import SwiftUI
 
+#if DEBUG && targetEnvironment(simulator)
+private actor UITestNetworkRegionSequence {
+    private var remaining: [String]
+
+    init(_ value: String?) {
+        remaining = value.map { $0.components(separatedBy: ",") } ?? []
+    }
+
+    func next() async throws -> AccessNetworkRegionLookup.Detection {
+        guard !remaining.isEmpty else { throw AccessNetworkRegionLookup.Failure.unavailable }
+        let value = remaining.removeFirst().trimmingCharacters(in: .whitespacesAndNewlines)
+        let detection: AccessNetworkRegionLookup.Detection
+        if let region = AccessGeoSiteCache.Region(rawValue: value) {
+            detection = .init(region: region)
+        } else {
+            // Country fixtures exercise the production parser; no network is involved.
+            let body = Data("{\"code\":0,\"data\":{\"ok\":true,\"location\":{\"normalized_country_code\":\"\(value)\"}}}".utf8)
+            detection = try AccessNetworkRegionLookup.detection(in: body)
+        }
+        // Give the UI test a deterministic opportunity to observe the checking state.
+        try await Task.sleep(for: .milliseconds(3800))
+        return detection
+    }
+}
+#endif
+
 final class AegisAppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         _ = AccessDiagnosticArchive.hasPendingCleanup
@@ -37,8 +63,7 @@ struct AegisApp: App {
     @StateObject private var settings: BrowserSettings
     @StateObject private var downloads: DownloadManager
     @StateObject private var assistantTasks: AssistantTaskStore
-    // The account-backend adapter is retained for future integration, not enabled in this product.
-    @StateObject private var accountSession = AccessAccountSession(client: nil)
+    @StateObject private var accountSession: AccessAccountSession
     @StateObject private var subscriptionUsage: AccessSubscriptionUsageSession
     @StateObject private var readingLibrary: ReadingLibrary
     @StateObject private var accessSiteProxyRegistry: AccessSiteProxyStoreRegistry
@@ -110,33 +135,62 @@ struct AegisApp: App {
         let subscription = AccessSubscriptionUsageSession.product(usesAlphaNodes: alphaNodes.isConfigured,
                                                                   alphaRoutes: alphaNodes.routes)
         _subscriptionUsage = StateObject(wrappedValue: subscription)
+        let account = AccessAccountSession.product()
+        _accountSession = StateObject(wrappedValue: account)
         let hostRegistry = AccessHostDataStoreRegistry()
         weak var retirementOwner: AccessHostStoreCoordinator?
-        let publisher = AccessThreeXUIWebEntry.makePublisher(for: subscription, alphaNodes: alphaNodes) { identity, finish in
+        let retire: @MainActor (String, @escaping @MainActor () -> Void) -> Void = { identity, finish in
             if let retirementOwner {
                 retirementOwner.retireManagedDocuments(identity: identity, finish: finish)
             } else {
                 _ = hostRegistry.retireListener(identity: identity, finish: finish)
             }
         }
+        let standard = AccessThreeXUIWebEntry.makePublisher(for: subscription, alphaNodes: alphaNodes, retireDocuments: retire)
+        let publisher = account.webPublisher(standard: standard, retire: retire)
         let channel = AccessProductChannel.resolve()
         let alphaAcceleration = alphaNodes.enablesWebsiteAcceleration
-        let geoSiteCache = Self.makeGeoSiteCache(channel: channel, alphaAcceleration: alphaAcceleration, isUITest: isTest)
+        // Enforce saved service routes even while a protected catalogue awaits its device grant.
+        let betaAcceleration = alphaNodes.isBetaCatalogue
+        let regionalAcceleration = channel == .dev || (channel == .alpha && alphaAcceleration) || betaAcceleration
+        let geoSiteCache = regionalAcceleration ? Self.makeGeoSiteCache(isUITest: isTest) : nil
 #if DEBUG && targetEnvironment(simulator)
         let isHostedTest = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
 #else
         let isHostedTest = false
 #endif
-        let refreshGeoSite = (channel == .dev || (channel == .alpha && alphaAcceleration)) && !isTest && !isHostedTest
+        let refreshGeoSite = regionalAcceleration && !isTest && !isHostedTest
         let hostStores = AccessHostStoreCoordinator(
             publisher: publisher,
             channel: channel,
             alphaWebsiteAcceleration: alphaAcceleration,
-            defaultLocationPrivacy: !(publisher is AccessFailClosedProxyEntryPublisher),
+            privateBetaWebsiteAcceleration: betaAcceleration,
+            accountWebsiteRoutes: account.supportsTCPRoutes,
             locationPreferences: defaults,
             geoSiteCache: geoSiteCache,
             geoSiteTransport: refreshGeoSite ? AccessGeoSiteUpdateTransport() : nil,
             geoSiteRemoteSource: refreshGeoSite ? AccessGeoSiteRemoteSource.configured() : nil,
+            networkRegion: geoSiteCache.map { _ in
+#if DEBUG
+                if isTest {
+#if targetEnvironment(simulator)
+                    let sequence = UITestNetworkRegionSequence(
+                        ProcessInfo.processInfo.environment["AEGIS_UI_TEST_REGION_SEQUENCE"]
+                    )
+                    let resolver = AccessNetworkRegionResolver(lookup: {
+                        try await sequence.next()
+                    }, monitorNetwork: false)
+#else
+                    let resolver = AccessNetworkRegionResolver(lookup: {
+                        throw AccessNetworkRegionLookup.Failure.unavailable
+                    }, monitorNetwork: false)
+#endif
+                    resolver.networkChanged(connected: true)
+                    return resolver
+                }
+#endif
+                return AccessNetworkRegionResolver(lookup: { try await AccessNetworkRegionLookup.resolve(channel: channel) })
+            },
             registry: hostRegistry
         )
         retirementOwner = hostStores
@@ -146,8 +200,7 @@ struct AegisApp: App {
         _hostStores = StateObject(wrappedValue: hostStores)
     }
 
-    private static func makeGeoSiteCache(channel: AccessReleaseChannel, alphaAcceleration: Bool, isUITest: Bool) -> AccessGeoSiteCache? {
-        guard channel == .dev || (channel == .alpha && alphaAcceleration) else { return nil }
+    private static func makeGeoSiteCache(isUITest: Bool) -> AccessGeoSiteCache? {
 #if DEBUG
         if isUITest {
             let arguments = ProcessInfo.processInfo.arguments
@@ -160,10 +213,9 @@ struct AegisApp: App {
                 return AccessGeoSiteCache(storage: storage)
             }
 #endif
-            guard arguments.contains("--ui-testing-geosite-cache"),
-                  let storage = try? AccessGeoSiteStorage.uiTest(keep: arguments.contains("--ui-testing-geosite-cache-keep"))
+            guard let storage = try? AccessGeoSiteStorage.uiTest(keep: arguments.contains("--ui-testing-geosite-cache-keep"))
             else { return nil }
-            return AccessGeoSiteCache(storage: storage)
+            return AccessGeoSiteCache(storage: storage, useProductBaseline: true)
         }
 #endif
         return AccessGeoSiteCache(storage: .product(), useProductBaseline: true)
@@ -193,6 +245,10 @@ struct AegisApp: App {
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             subscriptionUsage.setActive(phase == .active)
+            if accountSession.supportsTCPRoutes {
+                accountSession.usageRefresh.setActive(phase == .active)
+                if phase == .background { accountSession.suspend() }
+            }
             if phase == .active { hostStores.checkpointGeoSiteClock() }
         }
     }

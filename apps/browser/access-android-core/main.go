@@ -88,7 +88,7 @@ func AegisAndroidCoreDial(id C.uint64_t, host *C.char, length C.int, port C.uint
 		return C.AEGIS_ANDROID_CORE_INVALID_ARGUMENT
 	}
 	destination := C.GoBytes(unsafe.Pointer(host), length)
-	if !utf8.Valid(destination) || bytes.IndexByte(destination, 0) >= 0 {
+	if !utf8.Valid(destination) || bytes.IndexByte(destination, 0) >= 0 || !validDialHost(string(destination)) {
 		return C.AEGIS_ANDROID_CORE_INVALID_ARGUMENT
 	}
 	instance := cores.lookup(uint64(id))

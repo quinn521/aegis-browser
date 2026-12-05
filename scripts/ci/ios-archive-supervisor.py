@@ -18,11 +18,13 @@ import time
 
 POLL_INTERVAL = 0.05
 TERM_GRACE = 0.5
-CENSUS_TIMEOUT = 2
+CENSUS_TIMEOUT = 4
 CENSUS_START_ATTEMPTS = 3
-# Budget a scan to find separate workers, two to confirm exit, and time to poll
-# and signal between scans.
-SESSION_CONFIRM_TIMEOUT = 3 * CENSUS_TIMEOUT + 0.5
+# Escalation may need to find a separate-group helper, signal it, and then
+# observe two empty snapshots. Keep the whole stop within the runner's grace.
+STOP_CONFIRM_TIMEOUT = 6
+# On normal exit allow a full census for the last helper and two for confirming its exit.
+NORMAL_CONFIRM_TIMEOUT = 3 * (CENSUS_TIMEOUT + POLL_INTERVAL) + 1
 
 
 def archive_environment():
@@ -137,16 +139,19 @@ def signal_primary_group(pid, signum):
     return None
 
 
-def stop_and_reap(pid, signal_worker):
+def stop_and_reap(pid, signal_worker, cancelled_at=lambda: None):
     # Keep the leader unreaped to reserve both the primary PGID and session ID.
     primary_problem = signal_primary_group(pid, signal.SIGTERM)
     escalate_at = time.monotonic() + TERM_GRACE
-    confirm_by = escalate_at + SESSION_CONFIRM_TIMEOUT
+    confirm_by = escalate_at + NORMAL_CONFIRM_TIMEOUT
     sent_helper_term = False
     empty = False
     problem = None
     while True:
         now = time.monotonic()
+        requested = cancelled_at()
+        if requested is not None:
+            confirm_by = min(confirm_by, max(escalate_at, requested + TERM_GRACE) + STOP_CONFIRM_TIMEOUT)
         force = now >= escalate_at
         if force:
             primary_problem = signal_primary_group(pid, signal.SIGKILL) or primary_problem
@@ -310,7 +315,7 @@ def run_stage(command, environment, cancelled, signal_worker):
     try:
         wait_until_exit(pid, cancelled)
     finally:
-        status = stop_and_reap(pid, signal_worker)
+        status = stop_and_reap(pid, signal_worker, cancelled)
     code = os.waitstatus_to_exitcode(status)
     if code < 0:
         return 128 - code
@@ -415,17 +420,19 @@ def archive(log, shell, wrapper, environment, cancelled, signal_worker, cancel_s
 
 def main(*arguments):
     received = 0
+    received_at = None
 
     def cancel(signum, _frame):
-        nonlocal received
-        received = received or signum
+        nonlocal received, received_at
+        if not received:
+            received, received_at = signum, time.monotonic()
 
     signal.signal(signal.SIGINT, cancel)
     signal.signal(signal.SIGTERM, cancel)
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 
     def cancelled():
-        return received != 0
+        return received_at
 
     signal_worker = worker_signaler()
     environment = archive_environment()

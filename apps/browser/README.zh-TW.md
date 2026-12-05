@@ -22,7 +22,7 @@ GCSA-aegis Browser 將隱私與安全能力直接整合到 Chromium 瀏覽器及
 
 | 檔案 | 含義 |
 |---|---|
-| [CHROMIUM_VERSION](./CHROMIUM_VERSION) | 本分支桌面基线 `158.0.8127.89`，尚未正式发布 |
+| [CHROMIUM_VERSION](./CHROMIUM_VERSION) | 目前桌面原始碼使用的 Chromium 版本 |
 | [CHROMIUM_COMMIT](./CHROMIUM_COMMIT) | 補丁所基於的精確 Chromium commit |
 
 此版本是固定快照，不會自動跟隨更新的 Stable 版本。
@@ -153,11 +153,12 @@ Windows 介面驗收使用共享的 [驗收腳本](./scripts/windows-agent-ui-ac
 
 ## Android
 
-Android 與桌面共用固定 Chromium 基線，並從乾淨的 x86-64 Linux checkout 建置。只有完成 APK 精確身分和實機執行記錄後才可接受該建置；macOS 和 Windows 不能作為 Chromium Android 建置主機。
+Android 使用[獨立的 Chromium 版本和提交](./ci-pins/android.json)，並從乾淨的 Linux checkout 使用固定的 x86-64 工具鏈建置（開發前期 `aegis-android-linux-arm64` runner 可透過 QEMU 執行固定的 Linux x86-64 工具鏈）。只有逐一完成套件精確身分核對並記錄 arm64 實機執行結果後才可接受該建置；macOS 和 Windows 不能作為 Chromium Android 建置主機。
 
 請參閱 [Android 建置與驗收狀態](./docs/android.zh-TW.md) 和 [Play Store 準備草案](./docs/play-store.zh-TW.md)。以下是建置入口，本身不構成驗收證據：
 
 ```bash
+export AEGIS_ANDROID_ALLOW_ARM64_HOST=1
 pnpm --filter @gcsa-aegis/browser build:android
 pnpm --filter @gcsa-aegis/browser package:android
 ```

@@ -1,5 +1,6 @@
 import AccessKit
 import BrowserKit
+import Combine
 import CryptoKit
 import Foundation
 import os
@@ -16,6 +17,603 @@ final class AccessGeoSiteCacheTests: XCTestCase {
     private let added = URL(string: "https://sub.new-coverage.example.com/")!
     private let outside = URL(string: "https://example.net/")!
     private let smartAll = Cache.Selection(mode: .smart, categories: [.debian, .douban, .meituan])
+
+    func testFreshCoordinatorDefaultsToAutomaticRegionAndManualWebsites() async throws {
+        let fixture = Fixture()
+        defer { fixture.clean() }
+        let cache = fixture.cache()
+        let coordinator = AccessHostStoreCoordinator(channel: .dev, geoSiteCache: cache)
+        for _ in 0..<100 where cache.status == .loading { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(coordinator.websiteSelection?.regionSource, .automatic)
+        XCTAssertEqual(coordinator.websiteSelection?.mode, .manual)
+        XCTAssertEqual(coordinator.websiteSelection?.automaticScope, .all)
+        XCTAssertEqual(coordinator.websiteSelection?.categories, [])
+        XCTAssertEqual(coordinator.websiteSelection?.mainlandEnabled, false)
+        XCTAssertEqual(coordinator.websiteSelection?.selectedMainlandCategories, [])
+        let reopened = fixture.cache()
+        await reopened.restore()
+        XCTAssertEqual(reopened.selection?.regionSource, .automatic)
+        XCTAssertEqual(reopened.selection?.mode, .manual)
+        XCTAssertEqual(reopened.selection?.automaticScope, .all)
+        XCTAssertEqual(reopened.selection?.categories, [])
+        XCTAssertEqual(reopened.selection?.mainlandEnabled, false)
+        XCTAssertEqual(reopened.selection?.selectedMainlandCategories, [])
+        var enabled = try XCTUnwrap(reopened.selection)
+        enabled.mainlandEnabled = true
+        XCTAssertEqual(enabled.selectedMainlandCategories, Cache.Selection.mainlandCategories)
+    }
+
+    func testLegacyOverseasPreferenceDoesNotUseFreshRegionDefault() async throws {
+        let fixture = Fixture()
+        defer { fixture.clean() }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "browser.websiteAcceleration.overseasEnabled.v1")
+        let cache = fixture.cache()
+        let coordinator = AccessHostStoreCoordinator(channel: .dev, locationPreferences: defaults, geoSiteCache: cache)
+        for _ in 0..<100 where cache.status == .loading { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertNil(coordinator.websiteSelection?.regionSource)
+        XCTAssertEqual(coordinator.websiteSelection?.mode, .manual)
+        XCTAssertFalse(cache.view.overseas.hasSavedSelection)
+    }
+
+    func testRegionPreviewIsIsolatedAndInvalidatedByNetworkChange() async throws {
+        let calls = RegionLookupCalls()
+        let resolver = AccessNetworkRegionResolver(lookup: { try await calls.next() }, monitorNetwork: false)
+        var preview: AccessNetworkRegionResolver.State = .idle
+        resolver.networkChanged(connected: true)
+        resolver.preview(eligible: { true }, changed: { preview = $0 })
+        for _ in 0..<100 where await calls.count < 1 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(preview, .checking)
+        await calls.finish(0, with: .success(.mainland))
+        for _ in 0..<100 where preview != .resolved(.mainland) { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(preview, .resolved(.mainland))
+        XCTAssertNil(resolver.currentRegion)
+        XCTAssertEqual(resolver.state, .idle)
+        resolver.networkChanged(connected: true)
+        XCTAssertEqual(preview, .idle)
+        XCTAssertNil(resolver.currentRegion)
+    }
+
+    func testPreviewCoalescesAndEachWindowCanCancelIndependently() async throws {
+        let calls = RegionLookupCalls()
+        let resolver = AccessNetworkRegionResolver(lookup: { try await calls.next() }, monitorNetwork: false)
+        resolver.networkChanged(connected: true)
+        let first = UUID()
+        let second = UUID()
+        var firstState: AccessNetworkRegionResolver.State = .idle
+        var secondState: AccessNetworkRegionResolver.State = .idle
+        resolver.preview(id: first, eligible: { true }, changed: { firstState = $0 })
+        resolver.cancelPreview(id: first)
+        try await Task.sleep(for: .milliseconds(20))
+        let cancelledCount = await calls.count
+        XCTAssertEqual(cancelledCount, 0)
+
+        resolver.preview(id: first, eligible: { true }, changed: { firstState = $0 })
+        resolver.preview(id: first, eligible: { true }, changed: { firstState = $0 })
+        resolver.preview(id: second, eligible: { true }, changed: { secondState = $0 })
+        for _ in 0..<100 where await calls.count < 1 { try await Task.sleep(for: .milliseconds(10)) }
+        let sharedCount = await calls.count
+        XCTAssertEqual(sharedCount, 1)
+        resolver.cancelPreview(id: first)
+        XCTAssertEqual(firstState, .idle)
+        await calls.finish(0, with: .success(.mainland))
+        for _ in 0..<100 where secondState != .resolved(.mainland) { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(secondState, .resolved(.mainland))
+        XCTAssertEqual(firstState, .idle)
+        XCTAssertNil(resolver.currentRegion)
+    }
+
+    func testExplicitRegionRequestStopsWhenItsEditingWindowLeaves() async throws {
+        let fixture = Fixture()
+        defer { fixture.clean() }
+        let cache = fixture.cache()
+        await cache.restore(migrating: .init(mode: .manual, automaticScope: .all, regionSource: .automatic))
+        let calls = RegionLookupCalls()
+        let resolver = AccessNetworkRegionResolver(lookup: { try await calls.next() }, monitorNetwork: false)
+        resolver.networkChanged(connected: true)
+        let coordinator = AccessHostStoreCoordinator(channel: .dev, geoSiteCache: cache, networkRegion: resolver)
+        let first = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: coordinator)
+        let second = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: coordinator)
+        defer { first.closeWindow(); second.closeWindow() }
+        first.setWindowForeground(true)
+        second.setWindowForeground(true)
+        coordinator.setRegionSettingsVisible(true, window: first.standardProfileID)
+        coordinator.setRegionSettingsVisible(true, window: second.standardProfileID)
+        let edit = try coordinator.beginRegionEdit(for: first)
+        coordinator.retryNetworkRegion(for: edit, browser: first)
+        for _ in 0..<100 where await calls.count < 1 { try await Task.sleep(for: .milliseconds(10)) }
+        coordinator.cancelRegionEdit(edit, for: first)
+        coordinator.setRegionSettingsVisible(false, window: first.standardProfileID)
+        await calls.finish(0, with: .success(.mainland))
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertNil(resolver.currentRegion)
+        XCTAssertEqual(resolver.state, .idle)
+        let requestCount = await calls.count
+        XCTAssertEqual(requestCount, 1)
+    }
+
+    func testRegionalConfirmationStartsDetectionOnlyAfterAutomaticSourceIsCommitted() async throws {
+        let fixture = Fixture()
+        defer { fixture.clean() }
+        let cache = fixture.cache()
+        let original = Cache.Selection(mode: .manual, categories: [], region: .mainland,
+                                       automaticScope: .categories, mainlandEnabled: false, regionSource: .manual)
+        await cache.restore(migrating: original)
+        let calls = RegionLookupCalls()
+        let resolver = AccessNetworkRegionResolver(lookup: { try await calls.next() }, monitorNetwork: false)
+        resolver.networkChanged(connected: true)
+        let coordinator = AccessHostStoreCoordinator(channel: .dev, geoSiteCache: cache, networkRegion: resolver)
+        let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: coordinator)
+        defer { browser.closeWindow() }
+        browser.setWindowForeground(true)
+        var website = original
+        website.mode = .smart
+        website.regionSource = .automatic
+        let overseas = AccessOverseasSelection(enabled: false, mode: .categories)
+        let confirmation = try await coordinator.regionalConfirmation(website, overseas: overseas, for: browser)
+        let beforeConfirmation = await calls.count
+        XCTAssertEqual(beforeConfirmation, 0)
+        do {
+            try await coordinator.confirmRegional(confirmation, for: browser) { false }
+            XCTFail("A cancelled confirmation must not save")
+        } catch AccessGeoSiteCache.Failure.stale {
+        }
+        let afterCancellation = await calls.count
+        XCTAssertEqual(afterCancellation, 0)
+        XCTAssertEqual(cache.selection, original)
+        try await coordinator.confirmRegional(confirmation, for: browser) { true }
+        for _ in 0..<100 where await calls.count < 1 { try await Task.sleep(for: .milliseconds(10)) }
+        let afterCommit = await calls.count
+        XCTAssertEqual(afterCommit, 1)
+        XCTAssertEqual(cache.selection, website)
+        await calls.finish(0, with: .success(.outsideMainland))
+        for _ in 0..<100 where resolver.currentRegion != .outsideMainland {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(resolver.currentRegion, .outsideMainland)
+        let finalCount = await calls.count
+        XCTAssertEqual(finalCount, 1)
+    }
+
+    func testRegionEditIsAtomicRetryableAndRejectsAnotherWindow() async throws {
+        let fixture = Fixture()
+        defer { fixture.clean() }
+        let cache = fixture.cache()
+        let saved = Cache.Selection(mode: .manual, region: .mainland, automaticScope: .all, regionSource: .automatic)
+        await cache.restore(migrating: saved)
+        let coordinator = AccessHostStoreCoordinator(channel: .dev, geoSiteCache: cache)
+        let first = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: coordinator)
+        let second = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: coordinator)
+        defer { first.closeWindow(); second.closeWindow() }
+        first.setWindowForeground(true)
+        second.setWindowForeground(true)
+        let firstEdit = try coordinator.beginRegionEdit(for: first)
+        let staleEdit = try coordinator.beginRegionEdit(for: second)
+        fixture.fault.withLock { $0 = .writeLedger }
+        XCTAssertThrowsError(try coordinator.commitRegionEdit(firstEdit, source: .manual,
+                                                               region: .outsideMainland, for: first))
+        XCTAssertEqual(cache.selection, saved)
+        XCTAssertEqual(cache.status, .unsaved)
+        fixture.fault.withLock { $0 = nil }
+        try coordinator.commitRegionEdit(firstEdit, source: .manual, region: .outsideMainland, for: first)
+        XCTAssertEqual(cache.selection?.regionSource, .manual)
+        XCTAssertEqual(cache.selection?.region, .outsideMainland)
+        XCTAssertThrowsError(try coordinator.commitRegionEdit(staleEdit, source: .manual,
+                                                               region: .mainland, for: second))
+        XCTAssertEqual(cache.selection?.region, .outsideMainland)
+        second.switchProfile(to: .privateMode)
+        XCTAssertThrowsError(try coordinator.beginRegionEdit(for: second))
+    }
+
+    func testRegionChangeNoticeRequiresApprovedDestinationAndSkipsFirstAndSameResult() async throws {
+        let fixture = Fixture()
+        defer { fixture.clean() }
+        let cache = fixture.cache()
+        var selection = Cache.Selection(mode: .smart, categories: [.douban], automaticScope: .categories,
+                                        mainlandEnabled: true, regionSource: .automatic)
+        await cache.restore(migrating: selection)
+        let calls = RegionLookupCalls()
+        let resolver = AccessNetworkRegionResolver(lookup: { try await calls.next() }, monitorNetwork: false)
+        resolver.networkChanged(connected: true)
+        let coordinator = AccessHostStoreCoordinator(channel: .dev, geoSiteCache: cache, networkRegion: resolver)
+        let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: coordinator)
+        defer { browser.closeWindow() }
+        browser.setWindowForeground(true)
+        coordinator.setRegionSettingsVisible(true, window: browser.standardProfileID)
+
+        func detect(_ region: Cache.Region, call: Int) async throws {
+            coordinator.retryNetworkRegion()
+            for _ in 0..<100 where await calls.count <= call { try await Task.sleep(for: .milliseconds(10)) }
+            await calls.finish(call, with: .success(region))
+            for _ in 0..<100 where resolver.currentRegion != region { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(resolver.currentRegion, region)
+        }
+
+        try await detect(.mainland, call: 0)
+        XCTAssertNil(coordinator.regionChangeNotice)
+        resolver.networkChanged(connected: true)
+        XCTAssertNil(resolver.currentRegion)
+        try await detect(.outsideMainland, call: 1)
+        let notice = try XCTUnwrap(coordinator.regionChangeNotice)
+        XCTAssertEqual(notice.window, browser.standardProfileID)
+        XCTAssertEqual(notice.region, .outsideMainland)
+        try await detect(.outsideMainland, call: 2)
+        XCTAssertEqual(coordinator.regionChangeNotice?.id, notice.id)
+
+        selection.regionSource = .manual
+        selection.region = .mainland
+        try cache.setSelection(selection)
+        selection.regionSource = .automatic
+        selection.mainlandEnabled = false
+        try cache.setSelection(selection)
+        try await detect(.mainland, call: 3)
+        resolver.networkChanged(connected: true)
+        try await detect(.outsideMainland, call: 4)
+        XCTAssertEqual(coordinator.regionChangeNotice?.id, notice.id)
+    }
+
+    func testLegacySmartMainlandExpansionIsIncludedInConfirmation() {
+        let previous = Cache.Selection(mode: .smart, categories: [.douban], region: .mainland,
+                                       regionSource: .manual)
+        let approvedOverseas = AccessOverseasSelection(enabled: true, mode: .all)
+        let proposed = Cache.Selection(mode: .smart, categories: [.douban], region: .mainland,
+                                       automaticScope: approvedOverseas.mode, mainlandEnabled: true,
+                                       regionSource: .manual)
+
+        XCTAssertEqual(previous.categories, proposed.categories)
+        XCTAssertEqual(previous.selectedMainlandCategories, [.douban])
+        XCTAssertEqual(proposed.selectedMainlandCategories, [.douban, .meituan])
+        XCTAssertTrue(RegionalAccelerationSettingsView.mainlandChanged(from: previous, to: proposed))
+
+        var unchangedScope = proposed
+        unchangedScope.automaticScope = .categories
+        XCTAssertFalse(RegionalAccelerationSettingsView.mainlandChanged(from: previous, to: unchangedScope))
+    }
+
+    func testRegionSourceMigrationAndUnknownRegionKeepTheApprovalLedger() async throws {
+        let fixture = Fixture()
+        defer { fixture.clean() }
+        let cache = fixture.cache()
+        let legacy = Cache.Selection(mode: .smart, categories: [.douban], region: .outsideMainland,
+                                     automaticScope: .categories)
+        await cache.restore(migrating: legacy)
+        XCTAssertEqual(cache.selection, legacy)
+        XCTAssertEqual(cache.match(douban), .managed)
+
+        var automatic = legacy
+        automatic.regionSource = .automatic
+        try cache.setSelection(automatic)
+        let cold = fixture.cache()
+        await cold.restore()
+        XCTAssertEqual(cold.selection, automatic)
+        XCTAssertEqual(cold.match(douban), .original)
+        let refresh = try XCTUnwrap(cold.updateContext())
+        cold.automaticRegion = .outsideMainland
+        XCTAssertEqual(cold.match(douban), .managed)
+        XCTAssertEqual(cold.updateContext(), refresh)
+        cold.automaticRegion = .mainland
+        XCTAssertEqual(cold.match(douban), .original)
+        XCTAssertEqual(cold.updateContext(), refresh)
+
+        var manual = automatic
+        manual.regionSource = .manual
+        try cold.setSelection(manual)
+        XCTAssertEqual(cold.match(douban), .managed)
+    }
+
+    func testUnknownAutomaticRegionPreservesRuleLedgerHolds() async throws {
+        let fixture = Fixture()
+        defer { fixture.clean() }
+        let cache = fixture.cache()
+        let selection = Cache.Selection(mode: .smart, categories: [.douban], automaticScope: .all, regionSource: .automatic)
+        await cache.restore(migrating: selection)
+        XCTAssertFalse(selection.needsManualRegion)
+        var manual = selection
+        manual.regionSource = .manual
+        XCTAssertTrue(manual.needsManualRegion)
+        XCTAssertEqual(cache.match(douban), .original)
+
+        fixture.clock.setWall(Vector.now.addingTimeInterval(-301))
+        let cold = fixture.cache()
+        await cold.restore()
+        XCTAssertEqual(cold.status, .clockRollback)
+        XCTAssertEqual(cold.match(douban), .indeterminate)
+        cold.automaticRegion = .mainland
+        XCTAssertEqual(cold.match(douban), .indeterminate)
+
+        var view = cold.runtimeView()
+        view.overseas.selection = .init(enabled: true, mode: .all)
+        XCTAssertEqual(view.overseasRoute(outside, automaticRegion: nil).match, .indeterminate)
+        XCTAssertEqual(view.overseasRoute(outside, automaticRegion: .outsideMainland).match, .indeterminate)
+        let manualView = Cache.View(status: view.status, selection: manual, groups: view.groups, overseas: view.overseas)
+        XCTAssertEqual(manualView.match(douban), .indeterminate)
+        XCTAssertEqual(manualView.overseasRoute(outside, automaticRegion: nil).match, .indeterminate)
+        view.overseas.selection.enabled = false
+        XCTAssertEqual(view.overseasRoute(outside, automaticRegion: nil).match, .original)
+    }
+
+    func testNetworkRegionCodesRejectAmbiguousMainlandAndConflicts() throws {
+        func parse(_ location: String, consistency: String? = nil, status: Int = 0, ok: Bool = true) throws -> AccessNetworkRegionLookup.Detection {
+            let extra = consistency.map { ",\"geo_consistency\":{\"location_country\":\"\($0)\"}" } ?? ""
+            return try AccessNetworkRegionLookup.detection(in: Data(
+                "{\"code\":\(status),\"data\":{\"ok\":\(ok),\"country\":\"CN\",\"location\":\(location)\(extra)}}".utf8
+            ))
+        }
+        for code in ["CN", "HK", "MO", "TW", "SG", "JP", "AX"] {
+            let expected: Cache.Region = code == "CN" ? .mainland : .outsideMainland
+            let normalized = try parse("{\"country_code\":\"CN\",\"normalized_country_code\":\" \(code.lowercased()) \"}")
+            XCTAssertEqual(normalized.countryCode, code)
+            XCTAssertEqual(normalized.region, expected)
+            XCTAssertEqual(try parse("{\"country_code\":\"CN\"}", consistency: code), normalized)
+        }
+        let raw = try parse("{\"country_code\":\" sg \"}")
+        XCTAssertEqual(raw.region, .outsideMainland)
+        XCTAssertEqual(raw.countryCode, "SG")
+        XCTAssertThrowsError(try parse("{\"country_code\":\"CN\"}"))
+        XCTAssertThrowsError(try parse("{\"country_code\":\"XX\"}"))
+        XCTAssertThrowsError(try parse("{\"country_code\":\"ß\"}"))
+        for code in ["EU", "UN", "EZ", "QO", "001"] {
+            XCTAssertThrowsError(try parse("{\"normalized_country_code\":\"\(code)\"}"))
+            XCTAssertThrowsError(try parse("{\"country_code\":\"\(code)\"}"))
+        }
+        XCTAssertThrowsError(try parse("null"))
+        XCTAssertThrowsError(try parse("{\"normalized_country_code\":\"CN\"}", consistency: "HK"))
+        XCTAssertThrowsError(try parse("{\"normalized_country_code\":\"SG\"}", status: 1))
+        XCTAssertThrowsError(try parse("{\"normalized_country_code\":\"SG\"}", ok: false))
+    }
+
+    private static func countryDetection(_ code: String) throws -> AccessNetworkRegionLookup.Detection {
+        try AccessNetworkRegionLookup.detection(in: Data(
+            "{\"code\":0,\"data\":{\"ok\":true,\"location\":{\"normalized_country_code\":\"\(code)\"}}}".utf8
+        ))
+    }
+
+    func testCountryPresentationUsesAppLocaleAndDoesNotInferUnknown() throws {
+        for code in ["CN", "HK", "MO", "TW", "SG", "JP", "AX"] {
+            let en = try XCTUnwrap(AccessNetworkCountryPresentation(countryCode: code, locale: Locale(identifier: "en")))
+            let zh = try XCTUnwrap(AccessNetworkCountryPresentation(countryCode: code, locale: Locale(identifier: "zh-Hans")))
+            XCTAssertEqual(en.name, Locale(identifier: "en").localizedString(forRegionCode: code))
+            XCTAssertEqual(zh.name, Locale(identifier: "zh-Hans").localizedString(forRegionCode: code))
+            XCTAssertNotEqual(en.name, zh.name)
+            XCTAssertTrue(en.text.hasSuffix(" " + en.name))
+            XCTAssertFalse(en.name.unicodeScalars.contains { (0x1F1E6...0x1F1FF).contains($0.value) })
+        }
+        XCTAssertEqual(AccessNetworkCountryPresentation(countryCode: "SG", locale: Locale(identifier: "en"))?.text, "🇸🇬 Singapore")
+        let fallback = try XCTUnwrap(AccessNetworkCountryPresentation(countryCode: "AX", locale: Locale(identifier: "en"),
+                                                                    canRenderFlag: { _ in false }))
+        XCTAssertEqual(fallback.name, Locale(identifier: "en").localizedString(forRegionCode: "AX"))
+        XCTAssertEqual(fallback.text, "🌐 " + fallback.name)
+        for code in [nil, "", "XX", "EU", "UN", "EZ", "QO", "001", "ß", "USA"] {
+            XCTAssertNil(AccessNetworkCountryPresentation(countryCode: code, locale: Locale(identifier: "en")))
+        }
+    }
+
+    func testAppleGeographicalTerritoriesAndAllSupportedCountryLocales() throws {
+        // Deliberately use Apple's full alpha-2 inventory minus known nonterritories,
+        // independently of the production geographical-parent/leaf filter.
+        let organizations = Set(["EU", "UN", "EZ", "QO"])
+        let territories = Locale.Region.isoRegions.map(\.identifier).filter { code in
+            code.utf8.count == 2 && code.utf8.allSatisfy { (65...90).contains($0) }
+                && !organizations.contains(code)
+        }
+        let languages = AegisLanguageFamily.allCases.map(\.rawValue)
+        var rendered: [String: [String: String]] = [:]
+        for code in territories {
+            let detection = try Self.countryDetection(code)
+            XCTAssertEqual(detection.countryCode, code)
+            XCTAssertEqual(detection.region, code == "CN" ? .mainland : .outsideMainland)
+            if code != "CN" {
+                let raw = try AccessNetworkRegionLookup.detection(in: JSONSerialization.data(withJSONObject: [
+                    "code": 0, "data": ["ok": true, "country": "CN", "location": ["country_code": code.lowercased()]]
+                ]))
+                XCTAssertEqual(raw, detection)
+            }
+            let expectedScalars = code.unicodeScalars.map { $0.value - 65 + 0x1F1E6 }
+            var localizedValues: [String: String] = [:]
+            for language in languages {
+                let locale = Locale(identifier: language)
+                let expectedName = try XCTUnwrap(locale.localizedString(forRegionCode: code))
+                XCTAssertFalse(expectedName.isEmpty)
+                XCTAssertNotEqual(expectedName, code)
+                let value = try XCTUnwrap(AccessNetworkCountryPresentation(countryCode: code, locale: locale))
+                XCTAssertEqual(value.name, expectedName)
+                XCTAssertTrue(value.text.hasSuffix(" " + expectedName))
+                let symbol = String(value.text.split(separator: " ", maxSplits: 1)[0])
+                if symbol != "🌐" { XCTAssertEqual(symbol.unicodeScalars.map(\.value), expectedScalars) }
+                localizedValues[language] = value.text
+            }
+            rendered[code] = localizedValues
+        }
+        let attachment = XCTAttachment(data: try JSONSerialization.data(withJSONObject: rendered, options: [.prettyPrinted, .sortedKeys]),
+                                       uniformTypeIdentifier: "public.json")
+        attachment.name = "Apple geographical territories in all app languages"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    func testCommittedCountryTTLFailurePreviewAndReset() async throws {
+        let calls = RegionLookupCalls()
+        var now: TimeInterval = 1
+        let resolver = AccessNetworkRegionResolver(lookup: { try await calls.next() }, uptime: { now }, monitorNetwork: false)
+        func waitFor(_ condition: () async -> Bool) async throws {
+            for _ in 0..<100 {
+                if await condition() { return }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTFail("Country lookup did not reach expected state")
+        }
+        resolver.networkChanged(connected: true)
+        resolver.setDemand { true }
+        try await waitFor { await calls.count == 1 }
+        await calls.finishDetection(0, with: .success(try Self.countryDetection("SG")))
+        try await waitFor { resolver.currentCountryCode == "SG" }
+        resolver.setDemand { false }
+        let previewID = UUID()
+        var preview: AccessNetworkRegionResolver.State = .idle
+        resolver.preview(id: previewID, eligible: { true }, changed: { preview = $0 })
+        try await waitFor { await calls.count == 2 }
+        await calls.finishDetection(1, with: .success(try Self.countryDetection("JP")))
+        try await waitFor { preview == .resolved(.outsideMainland) }
+        XCTAssertEqual(resolver.currentCountryCode, "SG", "Preview must not replace committed country")
+        resolver.cancelPreview(id: previewID)
+        now += 180
+        XCTAssertNil(resolver.currentCountryCode)
+        XCTAssertEqual(resolver.appliedRegion, .outsideMainland)
+        XCTAssertEqual(resolver.currentState, .idle)
+        resolver.setDemand { true }
+        try await waitFor { await calls.count == 3 }
+        XCTAssertNil(resolver.currentCountryCode)
+        await calls.finishDetection(2, with: .failure(AccessNetworkRegionLookup.Failure.unavailable))
+        try await waitFor { resolver.state == .unavailable }
+        XCTAssertNil(resolver.currentCountryCode)
+        XCTAssertEqual(resolver.appliedRegion, .outsideMainland)
+        resolver.retry()
+        try await waitFor { await calls.count == 4 }
+        await calls.finishDetection(3, with: .success(try Self.countryDetection("JP")))
+        try await waitFor { resolver.currentCountryCode == "JP" }
+        resolver.reset()
+        XCTAssertNil(resolver.currentCountryCode)
+        XCTAssertNil(resolver.appliedRegion)
+        resolver.preview(eligible: { true }, changed: { preview = $0 })
+        try await waitFor { await calls.count == 5 }
+        await calls.finishDetection(4, with: .success(try Self.countryDetection("CN")))
+        try await waitFor { preview == .resolved(.mainland) }
+        XCTAssertNil(resolver.currentCountryCode, "A preview without a formal result cannot supply a country")
+        resolver.networkChanged(connected: false)
+        XCTAssertNil(resolver.appliedRegion)
+    }
+
+    func testCountryVisibilityRefreshesWithoutDemandAndSameRegionKeepsConfirmation() async throws {
+        let fixture = Fixture()
+        defer { fixture.clean() }
+        let cache = fixture.cache()
+        await cache.restore(migrating: .init(mode: .manual, automaticScope: .all, regionSource: .automatic))
+        let calls = RegionLookupCalls()
+        let resolver = AccessNetworkRegionResolver(lookup: { try await calls.next() }, monitorNetwork: false)
+        resolver.networkChanged(connected: true)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["protected.example.invalid": "privacy"], forKey: "browser.websiteAcceleration.siteChoices.v1")
+        let coordinator = AccessHostStoreCoordinator(channel: .dev, locationPreferences: defaults, geoSiteCache: cache, networkRegion: resolver)
+        let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: coordinator)
+        defer { browser.closeWindow() }
+        browser.setWindowForeground(true)
+        let tab = try XCTUnwrap(browser.activeTab)
+        coordinator.setRegionSettingsVisible(true, window: browser.standardProfileID)
+        func detect(_ code: String, index: Int) async throws {
+            coordinator.retryNetworkRegion()
+            for _ in 0..<100 where await calls.count <= index { try await Task.sleep(for: .milliseconds(10)) }
+            await calls.finishDetection(index, with: .success(try Self.countryDetection(code)))
+            for _ in 0..<100 where resolver.currentCountryCode != code { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(coordinator.networkCountryCode(for: tab), code)
+        }
+        try await detect("SG", index: 0)
+        var changes = 0
+        let observation = coordinator.objectWillChange.sink { changes += 1 }
+        defer { observation.cancel() }
+        let revision = coordinator.revision
+        browser.setWindowForeground(false)
+        XCTAssertNil(coordinator.networkCountryCode(for: tab))
+        XCTAssertGreaterThan(changes, 0)
+        let beforeForeground = changes
+        browser.setWindowForeground(true)
+        XCTAssertEqual(coordinator.networkCountryCode(for: tab), "SG")
+        XCTAssertGreaterThan(changes, beforeForeground)
+        XCTAssertEqual(coordinator.revision, revision)
+        let count = await calls.count
+        XCTAssertEqual(count, 1, "Displaying a cached result cannot add lookup demand")
+        var website = try XCTUnwrap(cache.selection)
+        website.mode = .smart
+        let confirmation = try await coordinator.regionalConfirmation(website, overseas: .init(enabled: false, mode: .all), for: browser)
+        let reviewedRevision = cache.revision
+        try await detect("JP", index: 1)
+        XCTAssertEqual(cache.revision, reviewedRevision)
+        try await coordinator.confirmRegional(confirmation, for: browser) { true }
+        browser.switchProfile(to: .privateMode)
+        XCTAssertNil(coordinator.networkCountryCode(for: tab), "Inactive ordinary tabs cannot expose the cached country")
+        XCTAssertNil(coordinator.networkCountryCode(for: try XCTUnwrap(browser.activeTab)))
+        browser.switchProfile(to: .standard)
+        let ordinary = try XCTUnwrap(browser.activeTab)
+        ordinary.loadFromAddressBar(URL(string: "https://protected.example.invalid/")!)
+        XCTAssertNil(coordinator.networkCountryCode(for: ordinary))
+    }
+
+    func testRegionLookupDiscardsPreviousPathAndStopsInManualMode() async throws {
+        let calls = RegionLookupCalls()
+        var now: TimeInterval = 1
+        let resolver = AccessNetworkRegionResolver(lookup: { try await calls.next() },
+                                                   uptime: { now }, monitorNetwork: false)
+        func waitFor(_ condition: () async -> Bool) async throws {
+            for _ in 0..<100 {
+                if await condition() { return }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTFail("Region lookup did not reach its expected state")
+        }
+
+        resolver.networkChanged(connected: true)
+        resolver.setDemand { true }
+        try await waitFor { await calls.count == 1 }
+        resolver.networkChanged(connected: true)
+        try await waitFor { await calls.count == 2 }
+        await calls.finish(1, with: .success(.mainland))
+        try await waitFor { resolver.currentRegion == .mainland }
+        await calls.finish(0, with: .success(.outsideMainland))
+        resolver.setDemand { true }
+        let cachedCount = await calls.count
+        XCTAssertEqual(cachedCount, 2)
+        XCTAssertEqual(resolver.currentRegion, .mainland)
+
+        now += 181
+        XCTAssertNil(resolver.currentRegion)
+        resolver.setDemand { true }
+        try await waitFor { await calls.count == 3 }
+        await calls.finish(2, with: .failure(AccessNetworkRegionLookup.Failure.rateLimited(120)))
+        try await waitFor { resolver.state == .unavailable }
+        resolver.retry()
+        let limitedCount = await calls.count
+        XCTAssertEqual(limitedCount, 3)
+
+        now += 120
+        resolver.setDemand { true }
+        try await waitFor { await calls.count == 4 }
+        resolver.reset()
+        await calls.finish(3, with: .success(.mainland))
+        resolver.networkChanged(connected: true)
+        let manualCount = await calls.count
+        XCTAssertEqual(manualCount, 4)
+        XCTAssertNil(resolver.currentRegion)
+        XCTAssertEqual(resolver.state, .idle)
+    }
+
+    private actor RegionLookupCalls {
+        private var continuations: [CheckedContinuation<AccessNetworkRegionLookup.Detection, Error>] = []
+        var count: Int { continuations.count }
+
+        func next() async throws -> AccessNetworkRegionLookup.Detection {
+            try await withCheckedThrowingContinuation { continuations.append($0) }
+        }
+
+        func finish(_ index: Int, with result: Result<Cache.Region, Error>) {
+            guard continuations.indices.contains(index) else {
+                XCTFail("Region lookup request \(index) was not issued; received \(continuations.count) request(s)")
+                return
+            }
+            finishDetection(index, with: result.map { .init(region: $0) })
+        }
+
+        func finishDetection(_ index: Int, with result: Result<AccessNetworkRegionLookup.Detection, Error>) {
+            guard continuations.indices.contains(index) else {
+                XCTFail("Country lookup request was not issued")
+                return
+            }
+            continuations[index].resume(with: result)
+        }
+
+    }
 
     func testLegacyDefaultsWithoutLedgerDoNotAuthorizeNewDebianHost() async throws {
         let fixture = Fixture()
@@ -57,6 +655,78 @@ final class AccessGeoSiteCacheTests: XCTestCase {
         XCTAssertNil(cache.refreshState.nextAttempt)
         let overseas = await cache.conditionalReceipt(using: try XCTUnwrap(cache.updateContext()))
         XCTAssertNil(overseas)
+    }
+
+    func testRegionalConfirmationCommitsBothScopesAndRetainsEmptyCategories() async throws {
+        let fixture = Fixture()
+        defer { fixture.clean() }
+        let cache = fixture.cache(useProductBaseline: true)
+        let manual = Cache.Selection(categories: Cache.Selection.mainlandCategories, automaticScope: .all)
+        await cache.restore(migrating: manual)
+        let domestic = try XCTUnwrap(URL(string: "https://www.douban.com/"))
+        let overseas = try XCTUnwrap(URL(string: "https://www.youtube.com/"))
+        XCTAssertEqual(cache.match(domestic), .original)
+        XCTAssertEqual(cache.view.selection, manual)
+        XCTAssertFalse(cache.view.overseas.hasSavedSelection)
+
+        let all = try await cache.overseasConfirmation(for: .init(enabled: true, mode: .all))
+        let mainland = Cache.Selection(mode: .smart, categories: [], region: .mainland, automaticScope: .all)
+        await expectFailure { try await cache.confirmOverseas(all, website: mainland) { false } }
+        fixture.fault.withLock { $0 = .writeLedger }
+        await expectFailure { try await cache.confirmOverseas(all, website: mainland) { true } }
+        fixture.fault.withLock { $0 = nil }
+        let uncommitted = fixture.cache(useProductBaseline: true)
+        await uncommitted.restore()
+        XCTAssertEqual(uncommitted.selection, manual)
+        XCTAssertFalse(uncommitted.view.overseas.selection.enabled)
+
+        try await cache.confirmOverseas(all, website: mainland) { true }
+        XCTAssertTrue(try XCTUnwrap(cache.selection).usesOverseasRules)
+        XCTAssertEqual(cache.match(domestic), .original)
+        XCTAssertEqual(cache.view.overseas.route(for: overseas).match, .managed)
+
+        var outside = mainland
+        outside.region = .outsideMainland
+        try cache.saveRegionalSelection(outside, overseas: all.selection, expectedRevision: cache.revision)
+        XCTAssertEqual(cache.match(domestic), .managed)
+        XCTAssertFalse(try XCTUnwrap(cache.selection).usesOverseasRules)
+        XCTAssertEqual(cache.match(try XCTUnwrap(URL(string: "https://www.debian.org/"))), .original)
+
+        outside.automaticScope = .categories
+        let empty = try await cache.overseasConfirmation(for: .init(enabled: true, mode: .categories))
+        try await cache.confirmOverseas(empty, website: outside) { true }
+        let recovered = fixture.cache(useProductBaseline: true)
+        await recovered.restore()
+        XCTAssertEqual(recovered.selection, outside)
+        XCTAssertTrue(recovered.view.overseas.hasSavedSelection)
+        XCTAssertTrue(recovered.view.overseas.selection.enabled)
+        XCTAssertTrue(recovered.view.overseas.selection.categories.isEmpty)
+        XCTAssertEqual(recovered.match(domestic), .original)
+    }
+
+    func testExplicitRuleRetryClearsBackoffAndKeepsFailureCount() async throws {
+        let fixture = Fixture()
+        defer { fixture.clean() }
+        let cache = fixture.cache()
+        await cache.restore()
+        try cache.requestOverseasPreview()
+        let context = try XCTUnwrap(cache.updateContext())
+        let now = cache.effectiveTime
+        try cache.setRefreshState(.init(failureCount: 4, nextAttempt: now.addingTimeInterval(21_600),
+                                       lastRequest: now), using: context)
+        XCTAssertTrue(cache.view.overseas.refreshFailed)
+        XCTAssertGreaterThan(try XCTUnwrap(cache.refreshState.nextAttempt), now)
+
+        let flight = try XCTUnwrap(cache.beginOverseasRefresh(using: context))
+        try cache.requestOverseasPreview()
+        XCTAssertNotNil(cache.refreshState.nextAttempt)
+        cache.endOverseasRefresh(flight)
+
+        try cache.requestOverseasPreview()
+        XCTAssertNil(cache.refreshState.nextAttempt)
+        XCTAssertEqual(cache.refreshState.failureCount, 4)
+        XCTAssertTrue(cache.view.overseas.previewRequested)
+        XCTAssertEqual(cache.updateContext()?.owner, context.owner)
     }
 
     func testOldBundledConsentDoesNotIncludeNewDebianHost() async throws {
@@ -855,6 +1525,38 @@ final class AccessGeoSiteCacheTests: XCTestCase {
         XCTAssertEqual(reopened.runtimeView().overseas.match(url("dl.google.com")), .managed)
         XCTAssertEqual(reopened.runtimeView().overseas.match(url("fonts.google.com")), .original)
         XCTAssertEqual(reopened.runtimeView().overseas.match(url("netflix.com")), .managed)
+    }
+
+    func testRegionalConfirmationReviewsOverseasExpansionOnlyWhenRequested() async throws {
+        let fixture = Fixture()
+        defer { fixture.clean() }
+        let cache = fixture.cache()
+        await cache.restore(migrating: .init(mode: .smart, categories: []))
+        try cache.requestOverseasPreview()
+        let first = try Self.overseas(1, positive: ["google.com"], excluding: [])
+        try await cache.apply(first, using: XCTUnwrap(cache.updateContext()))
+        let choice = AccessOverseasSelection(enabled: true, mode: .all)
+        try await cache.confirmOverseas(cache.overseasConfirmation(for: choice)) { true }
+        let expanded = try Self.overseas(2, positive: ["google.com", "netflix.com"], excluding: [])
+        try await cache.apply(expanded, using: XCTUnwrap(cache.updateContext()))
+        XCTAssertTrue(cache.view.overseas.awaitingExpansion)
+        let coordinator = AccessHostStoreCoordinator(channel: .dev, geoSiteCache: cache)
+        let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: coordinator)
+        defer { browser.closeWindow() }
+        browser.setWindowForeground(true)
+        let website = Cache.Selection(mode: .smart, categories: [], region: .outsideMainland,
+                                      automaticScope: .all, mainlandEnabled: false, regionSource: .manual)
+        let hidden = try await coordinator.regionalConfirmation(website, overseas: choice, for: browser)
+        XCTAssertNil(hidden.offer)
+        try await coordinator.confirmRegional(hidden, for: browser) { true }
+        XCTAssertTrue(cache.view.overseas.awaitingExpansion)
+        XCTAssertEqual(cache.runtimeView().overseas.match(URL(string: "https://netflix.com")!), .original)
+        let visible = try await coordinator.regionalConfirmation(website, overseas: choice, for: browser,
+                                                                 reviewOverseasExpansion: true)
+        XCTAssertNotNil(visible.offer)
+        try await coordinator.confirmRegional(visible, for: browser) { true }
+        XCTAssertFalse(cache.view.overseas.awaitingExpansion)
+        XCTAssertEqual(cache.runtimeView().overseas.match(URL(string: "https://netflix.com")!), .managed)
     }
 
     func testOverseasAccelerationIsIndependentOfTheDomesticMode() async throws {

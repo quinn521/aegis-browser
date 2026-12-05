@@ -36,7 +36,7 @@ The [2026-09-10 audit](../../docs/audit/main-consolidation-2026-09-10.md) record
 
 | File | Meaning |
 |---|---|
-| [CHROMIUM_VERSION](./CHROMIUM_VERSION) | 本分支桌面基线 `158.0.8127.89`，尚未正式发布 |
+| [CHROMIUM_VERSION](./CHROMIUM_VERSION) | 当前桌面源码使用的 Chromium 版本 |
 | [CHROMIUM_COMMIT](./CHROMIUM_COMMIT) | Exact Chromium commit used as the patch base |
 
 The pin is a fixed snapshot. It does not track newer Stable releases automatically.
@@ -168,11 +168,12 @@ Before any desktop publication, the same candidate must have:
 
 ## Android
 
-Android shares the pinned Chromium base and is built from a clean x86-64 Linux checkout. A build becomes accepted only after the exact APK identity and physical-device runtime record are complete; macOS and Windows are not supported Chromium Android build hosts.
+Android uses its own pin in `ci-pins/android.json`. During development, the `aegis-android-linux-arm64` runner builds the APKs with the pinned Linux x86-64 toolchain under QEMU. Acceptance requires the exact APK identities and results from physical arm64 devices.
 
 See [Android build and acceptance status](./docs/android.md) and [Play Store readiness draft](./docs/play-store.md). These commands are build entry points, not acceptance evidence by themselves:
 
 ```bash
+export AEGIS_ANDROID_ALLOW_ARM64_HOST=1
 pnpm --filter @gcsa-aegis/browser build:android
 pnpm --filter @gcsa-aegis/browser package:android
 ```
