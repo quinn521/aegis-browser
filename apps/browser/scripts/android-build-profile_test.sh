@@ -160,7 +160,7 @@ fixture_chromium="$TEST_ROOT/chromium"
 fixture_out="$fixture_chromium/src/out/AegisAndroid"
 mkdir -p "$fixture/scripts/ci" "$fixture/args" "$fixture_out"
 cp "$SCRIPT_DIR/"{build-android.sh,android-build-profile.sh,build_processes.py,common.sh,release-contract.py,verify-build-source.py} "$fixture/scripts/"
-cp "$SCRIPT_DIR/ci/candidate.py" "$fixture/scripts/ci/"
+cp "$SCRIPT_DIR/ci/"{android_apk.py,android_build_snapshot.py,android_cipd.py,candidate.py} "$fixture/scripts/ci/"
 git -C "$fixture_product" init -q
 git -C "$fixture_product" config user.name 'Aegis fixture'
 git -C "$fixture_product" config user.email 'fixture@example.invalid'
@@ -187,6 +187,17 @@ check_default_build_rejects_enabled_args
   unset OUT_DIR AEGIS_TEST_UNAME_MACHINE AEGIS_ANDROID_ALLOW_ARM64_HOST AEGIS_ANDROID_EXPERIMENTAL_ARM64
   cp "$BROWSER_DIR/CHROMIUM_VERSION" "$fixture/"
   printf 'target_os = ["android"]\n' > "$CHROMIUM_ROOT/.gclient"
+  touch "$CHROMIUM_ROOT/.aegis-cipd.lock"
+  mkdir -p "$CHROMIUM_ROOT/src/v8"
+  for repo in "$CHROMIUM_ROOT/src" "$CHROMIUM_ROOT/src/v8"; do
+    git -C "$repo" init -q
+    git -C "$repo" config user.name 'Aegis fixture'
+    git -C "$repo" config user.email 'fixture@example.invalid'
+    git -C "$repo" config commit.gpgsign false
+    git -C "$repo" commit --allow-empty -qm 'Fixture base'
+  done
+  chmod 0755 "$CHROMIUM_ROOT" "$CHROMIUM_ROOT/src" "$CHROMIUM_ROOT/src/out" "$CHROMIUM_ROOT/src/v8"
+  chmod 0644 "$CHROMIUM_ROOT/.aegis-cipd.lock"
   { cat "$commented_base"; echo 'import("//internal.gni")'; } > "$fixture/args/aegis-android.gn"
   cp "$fixture/args/aegis-android.gn" "$fixture_out/args.gn"
 
@@ -199,7 +210,8 @@ check_default_build_rejects_enabled_args
   }
   python3() {
     if [[ "$1" == */verify-build-source.py ]]; then
-      [[ -d "$CHROMIUM_ROOT/.aegis-ci-lock" ]]
+      command python3 -c 'import os; os.fstat(8)'
+      printf '{"chromiumBase":"%040d","patchDirectory":"patches-android","sourceHead":"%040d","chromiumTree":"%040d","v8Tree":"%040d"}\n' 1 2 3 4
       return
     fi
     command python3 "$@"
@@ -275,20 +287,21 @@ check_default_build_rejects_enabled_args
     esac
   }
   autoninja() {
-    [[ "$1" == -C && "$3" == -j ]] || return 1
+    [[ "$1" == -C ]] || return 1
     touch "$CHROMIUM_ROOT/ninja-invoked"
     cp "$2/build.ninja" "$CHROMIUM_ROOT/ninja-graph"
     cp "$2/args.gn" "$CHROMIUM_ROOT/ninja-args"
-    printf '%s\n' "${@:5}" > "$CHROMIUM_ROOT/ninja-targets"
+    printf '%s\n' "${@:3}" > "$CHROMIUM_ROOT/ninja-targets"
     return 1
   }
   # This fixture exercises profile admission. The package guard runs the full identity.
   node() { [[ "$2" == --verify-android-drivers || ( "$2" == --phase && "$3" == begin ) ]]; }
   export -f uname python3 format_fixture_gn gn_fixture_arg gn autoninja node
-  mkdir -p "$CHROMIUM_ROOT/src/buildtools/linux64" "$CHROMIUM_ROOT/src/third_party/ninja"
+  mkdir -p "$CHROMIUM_ROOT/src/buildtools/linux64" "$CHROMIUM_ROOT/src/third_party/ninja" "$DEPOT_TOOLS_DIR"
   printf '%s\n' '#!/usr/bin/env bash' 'gn "$@"' > "$CHROMIUM_ROOT/src/buildtools/linux64/gn"
   printf '%s\n' '#!/usr/bin/env bash' 'autoninja "$@"' > "$CHROMIUM_ROOT/src/third_party/ninja/ninja"
-  chmod +x "$CHROMIUM_ROOT/src/buildtools/linux64/gn" "$CHROMIUM_ROOT/src/third_party/ninja/ninja"
+  printf '%s\n' '#!/usr/bin/env bash' 'autoninja "$@"' > "$DEPOT_TOOLS_DIR/autoninja"
+  chmod +x "$CHROMIUM_ROOT/src/buildtools/linux64/gn" "$CHROMIUM_ROOT/src/third_party/ninja/ninja" "$DEPOT_TOOLS_DIR/autoninja"
 
   run_profile_build() {
     local archive

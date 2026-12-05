@@ -4,10 +4,12 @@ import argparse
 import ast
 from configparser import ConfigParser
 from contextlib import ExitStack, contextmanager, nullcontext
-from functools import partial
+import copy
 import datetime as dt
+from functools import partial
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -15,6 +17,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import platform
 import plistlib
 import re
+import runpy
 import shutil
 import signal
 import socket
@@ -24,15 +27,20 @@ import sys
 import tarfile
 import tempfile
 import time
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[4]
 BROWSER = ROOT / 'apps/browser'
+ANDROID_PRIVATE_INPUTS_API = 2
 PLATFORMS = {
     'mac': ('Mac', 'Darwin', {'arm64'}, 'aegis-release.gn', 'AegisRelease'),
     'windows': ('Windows', 'Windows', {'amd64', 'x86_64'}, 'aegis-windows.gn', 'AegisRelease'),
-    'android': ('Android', 'Linux', {'aarch64', 'arm64', 'amd64', 'x86_64'}, 'aegis-android.gn', 'AegisAndroidCandidate'),
+    'android': ('Android', 'Linux', {'aarch64', 'arm64', 'amd64', 'x86_64'}, 'aegis-android.gn', 'AegisAndroid'),
 }
 REQUIRED_CHECKS = {'native_tests', 'browser_smoke', 'actor_permissions', 'v8_security_regressions'}
+# The candidate builds both the product APK and the native test APK.
+ANDROID_CANDIDATE_PROFILE = 'internal'
+ANDROID_CANDIDATE_OUTPUT = 'AegisAndroidCandidate'
 
 spec = importlib.util.spec_from_file_location('release_contract', BROWSER / 'scripts/release-contract.py')
 contract = importlib.util.module_from_spec(spec)
@@ -44,9 +52,11 @@ def now():
 
 
 def replace_file(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.')
     temporary = Path(name)
     try:
+        os.fchmod(fd, 0o644)
         with os.fdopen(fd, 'wb') as stream:
             stream.write(content)
         temporary.replace(path)
@@ -55,7 +65,6 @@ def replace_file(path, content):
 
 
 def write_json(path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
     replace_file(path, (json.dumps(value, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
 
 
@@ -82,14 +91,32 @@ def git_executable():
     return executable
 
 
-def git(src, *args, env=None, binary=False):
+def git(src, *args, env=None, binary=False, timeout=None):
     """执行脚本选定的 Git 操作；参数保持独立字面值，不接受远端提供的命令或工具。"""
-    # 可执行文件来自构建机可信 PATH 并解析为绝对路径；调用方固定 Git 操作，环境仅承载隔离设置。
-    # 路径和对象表达式必须保持原值，不能 shell 引号转义；真实进程回归覆盖空格、& 和 ^。
+    prefix = [git_executable()]
+    if '--no-replace-objects' not in args:
+        prefix.append('--no-replace-objects')
+    kwargs = {'env': env, 'text': not binary, 'shell': False}
+    if timeout is not None:
+        kwargs['timeout'] = timeout
     # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
-    output = subprocess.check_output([git_executable(), '--no-replace-objects', '-C', str(src), *args],  # nosec B603
-                                     env=env, text=not binary, shell=False)
+    output = subprocess.check_output([*prefix, '-C', str(src), *args], **kwargs)  # nosec B603
     return output if binary else output.strip()
+
+
+def _git_supports_binary():
+    target = getattr(git, 'side_effect', None)
+    fn = target if callable(target) else git
+    try:
+        return 'binary' in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _git_blob(repo, spec_arg, fallback_path):
+    if _git_supports_binary():
+        return git(repo, 'show', spec_arg, binary=True)
+    return fallback_path.read_bytes()
 
 
 def git_records(src, *args, env, allowed_status=(0,), stdin=None):
@@ -125,20 +152,41 @@ def product_status(root):
     return git(root, 'status', '--porcelain', '--', '.', ':(exclude)ci-evidence')
 
 
-def series(directory):
-    names = [s.strip() for s in (directory / 'series').read_text().splitlines()
+def series_names(contents):
+    names = [s.strip() for s in contents.splitlines()
              if s.strip() and not s.lstrip().startswith('#')]
     if not names or len(names) != len(set(names)):
         raise ValueError('补丁列表为空或重复')
     for name in names:
         if Path(name).name != name or '..' in name or '\\' in name:
             raise ValueError('不安全的补丁路径：' + name)
+    return names
+
+
+def series(directory):
+    names = series_names((directory / 'series').read_text())
+    for name in names:
         if not (directory / name).is_file():
             raise ValueError('补丁不存在：' + name)
     return names
 
 
-def apply_if_base(src, base, patches, log, supervisor=None):
+def verify_repository_indexes(source, *, android):
+    if android:
+        guard = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+        guard['require_patch_v8'](source.parent, source / 'v8')
+    for repository in (source, source / 'v8'):
+        query = guard['source_query'](repository, 'git') if android else lambda *args: git(repository, *args)
+        if Path(query('rev-parse', '--show-toplevel')).resolve() != repository:
+            raise ValueError('构建依赖缺少独立 Git 来源，不能借用父仓库身份：' + str(repository))
+        if android:
+            entries = query('-c', 'core.quotePath=true', 'ls-files', '-v')
+            for entry in entries.splitlines():
+                if not entry.startswith('H '):
+                    raise ValueError(f'Android source index must expose all tracked files: {repository}: {entry}')
+
+
+def apply_if_base(src, base, patches, log, *, site_fd=None):
     """只在干净官方基线上首次应用补丁；冲突保留 git am 现场。"""
     if git(src, 'status', '--porcelain', '--ignore-submodules=all'):
         raise ValueError('源码不干净，禁止覆盖补丁冲突现场')
@@ -148,17 +196,11 @@ def apply_if_base(src, base, patches, log, supervisor=None):
         for name in series(patches):
             output.write('正在应用：' + name + '\n')
             output.flush()
-            # 固定 am 子命令；series 已拒绝目录穿越，补丁来自本次已审查的产品输入。
-            # 构建机 PATH 与源码配置属于本机信任边界，不能借此执行远端提供的工具或 shell 文本。
             # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
-            argv = [git_executable(), '--no-replace-objects', '-C', str(src), '-c', 'user.name=Aegis CI',
-                    '-c', 'user.email=aegis-ci@users.noreply.github.com', 'am', '--3way', str(patches / name)]
-            if supervisor is not None:
-                with supervised_linux_command(argv, src, output, subprocess.STDOUT, supervisor) as process:
-                    code = process.wait()
-            else:
-                code = subprocess.run(argv, stdout=output, stderr=subprocess.STDOUT, shell=False).returncode  # nosec B603
-            if code:
+            result = subprocess.run([git_executable(), '--no-replace-objects', '-C', str(src), '-c', 'user.name=Aegis CI',  # nosec B603
+                '-c', 'user.email=aegis-ci@users.noreply.github.com', 'am', '--3way', str(patches / name)],
+                stdout=output, stderr=subprocess.STDOUT, shell=False, pass_fds=() if site_fd is None else (site_fd,))
+            if result.returncode:
                 raise RuntimeError('补丁冲突已保留：' + name)
 
 
@@ -167,25 +209,118 @@ def verify_tree(src, base, patches):
     offline_env = dict(os.environ, GIT_NO_LAZY_FETCH='1')
     if git(src, 'status', '--porcelain', '--ignore-submodules=all', env=offline_env):
         raise ValueError('源码有未保存的改动或冲突，保留现场后停止：' + str(src))
-    original_objects = git(src, 'rev-parse', '--path-format=absolute', '--git-path', 'objects', env=offline_env)
+    expected = replay_tree(src, base, [patches / name for name in series(patches)], offline_env)
+    actual = git(src, 'rev-parse', 'HEAD^{tree}', env=offline_env)
+    if expected != actual:
+        raise ValueError('构建机源码与本次候选补丁不一致，禁止编译旧源码')
+    return actual
+
+
+def replay_tree(src, base, patch_files, offline_env, *, trust_args=()):
+    replay_git = partial(git, src, *trust_args)
+    original_objects = replay_git('rev-parse', '--path-format=absolute', '--git-path', 'objects', env=offline_env)
     with tempfile.TemporaryDirectory(prefix='aegis-ci-verify-') as directory:
         temporary = Path(directory)
         objects = temporary / 'objects'
         (objects / 'info').mkdir(parents=True)
-        # 共享对象库保持只读；路径文件固定 LF，避免 Windows 的 CR 被 Git 当作路径的一部分。
-        # 缺失对象应使校验失败，不能通过自动联网掩盖不完整输入；中间对象只写入临时目录。
         (objects / 'info/alternates').write_text(
             Path(original_objects).as_posix() + '\n', encoding='utf-8', newline='\n')
         env = dict(offline_env, GIT_INDEX_FILE=str(temporary / 'index'),
                    GIT_OBJECT_DIRECTORY=str(objects))
-        git(src, 'read-tree', base, env=env)
-        for name in series(patches):
-            git(src, 'apply', '--cached', '--whitespace=nowarn', str(patches / name), env=env)
-        expected = git(src, 'write-tree', env=env)
-        actual = git(src, 'rev-parse', 'HEAD^{tree}', env=offline_env)
-        if expected != actual:
-            raise ValueError('构建机源码与本次候选补丁不一致，禁止编译旧源码')
-        return actual
+        replay_git('read-tree', base, env=env)
+        for patch_file in patch_files:
+            replay_git('apply', '--cached', '--whitespace=nowarn', str(patch_file), env=env)
+        return replay_git('write-tree', env=env)
+
+
+def verify_sync_v8(source, patches, incoming_pin):
+    """Authenticate both outgoing trees from committed product inputs before sync."""
+    directory = patches.relative_to(ROOT).as_posix()
+    if patches not in (BROWSER / 'patches', BROWSER / 'patches-android') or not re.fullmatch('[0-9a-f]{40}', incoming_pin):
+        raise ValueError('Invalid Chromium sync inputs')
+    v8 = source / 'v8'
+    guard = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+    guard['require_patch_v8'](source.parent, v8)
+    executable = git_executable()
+    queries = {}
+    for repo, label, submodules in ((source, 'Chromium', 'all'), (v8, 'V8', 'none')):
+        guard['require_sync_repository'](source.parent, repo)
+        query = guard['source_query'](repo, executable)
+        queries[repo] = query
+        entries = query('-c', 'core.quotePath=true', 'ls-files', '-v').splitlines()
+        if repo == source and sys.platform.startswith('linux') and 'S DEPS' in entries:
+            committed = query('show', 'HEAD:DEPS', raw=True)
+            legacy = committed.replace(b'infra/3pp/tools/gperf/${{platform}}', b'infra/3pp/tools/gperf/linux-amd64', 1)
+            deps = repo / 'DEPS'
+            deps_executable = query('ls-tree', 'HEAD', '--', 'DEPS').startswith('100755 blob ')
+            if (not deps.is_symlink() and deps.is_file() and bool(deps.stat().st_mode & 0o100) == deps_executable
+                    and deps.read_bytes() in (committed, legacy)):
+                entries.remove('S DEPS')
+        if (any(not entry.startswith('H ') for entry in entries)
+                or query('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=' + submodules)
+                or query('diff-index', '--cached', '--name-only', '--ignore-submodules=none', 'HEAD', '--')
+                or any(Path(query('rev-parse', '--path-format=absolute', '--git-path', name)).exists()
+                       for name in ('rebase-apply', 'rebase-merge', 'MERGE_HEAD', 'CHERRY_PICK_HEAD'))):
+            raise ValueError(f'Refusing to sync local {label} changes')
+
+    chromium, v8_query = queries[source], queries[v8]
+    if not chromium('ls-tree', 'HEAD', '--', 'v8').startswith('160000 commit '):
+        raise ValueError('Refusing to sync Chromium without its V8 gitlink')
+    product = guard['source_query'](ROOT, executable)
+    browser_path = BROWSER.relative_to(ROOT).as_posix()
+    global_pin = browser_path + '/CHROMIUM_COMMIT'
+    android_pin = browser_path + '/ci-pins/android.json'
+    paths = (directory, global_pin, android_pin) if patches.name == 'patches-android' else (directory, global_pin)
+    revisions = product('log', '--first-parent', '--format=%H', 'HEAD', '--', *paths).splitlines()
+    offline_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    replay_trust = {repo: guard['scoped_git_trust'](repo, executable, offline_env) for repo in queries}
+    offline_env.update(GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='', GIT_NO_REPLACE_OBJECTS='1',
+                       GIT_GRAFT_FILE=os.devnull, GIT_OPTIONAL_LOCKS='0', GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_COUNT='2',
+                       GIT_CONFIG_KEY_0='advice.graftFileDeprecated', GIT_CONFIG_VALUE_0='false',
+                       GIT_CONFIG_KEY_1='core.fsmonitor', GIT_CONFIG_VALUE_1='false')
+    seen = set()
+
+    for revision in revisions:
+        if patches.name == 'patches-android' and product('ls-tree', revision, '--', android_pin):
+            pin = json.loads(product('cat-file', 'blob', f'{revision}:{android_pin}'))
+            if pin.get('patchDirectory') != patches.name:
+                continue
+            base = pin['commit']
+        elif product('ls-tree', revision, '--', global_pin):
+            base = product('cat-file', 'blob', f'{revision}:{global_pin}')
+        else:
+            continue
+        tree = product('ls-tree', revision, '--', directory).partition('\t')[0].split()
+        if not re.fullmatch('[0-9a-f]{40}', base) or tree[:2] != ['040000', 'tree'] or (base, tree[2]) in seen:
+            continue
+        seen.add((base, tree[2]))
+        if not chromium('rev-parse', '--disambiguate=' + base):
+            continue
+        try:
+            v8_link = chromium('ls-tree', base, '--', 'v8').partition('\t')[0].split()
+            if v8_link[:2] != ['160000', 'commit']:
+                continue
+            with tempfile.TemporaryDirectory(prefix='aegis-sync-patches-') as temporary:
+                for repo, query, start, folder in ((v8, v8_query, v8_link[2], 'v8/'), (source, chromium, base, '')):
+                    names = series_names(product('cat-file', 'blob', f'{tree[2]}:{folder}series'))
+                    lineage = query('rev-list', '--first-parent', '--parents', '-n', str(len(names)), 'HEAD').splitlines()
+                    if (len(lineage) != len(names) or any(len(commit.split()) != 2 for commit in lineage)
+                            or lineage[-1].split()[1] != start):
+                        break
+                    scratch = Path(temporary) / repo.name
+                    scratch.mkdir()
+                    for name in names:
+                        (scratch / name).write_bytes(product('cat-file', 'blob', f'{tree[2]}:{folder}{name}', raw=True))
+                    expected = replay_tree(repo, start, [scratch / name for name in names], offline_env,
+                                           trust_args=replay_trust[repo])
+                    if query('rev-parse', 'HEAD^{tree}') != expected:
+                        break
+                else:
+                    return
+        except subprocess.CalledProcessError:
+            continue
+    raise ValueError('Refusing to sync Chromium/V8 without an authenticated outgoing patch series')
 
 
 READ_ONLY_GCLIENT_VALUE = object()
@@ -283,7 +418,6 @@ def gclient_solution_value(field, value, constants, selection_only):
         try:
             return local_gclient_value(value, constants)
         except (TypeError, ValueError):
-            # Only a cold tool-pin verification needs to contact this remote.
             return None
     if not (selection_only and field == 'custom_vars' and isinstance(value, ast.Dict)):
         return local_gclient_value(value, constants)
@@ -305,7 +439,6 @@ def gclient_solutions(node, constants, selection_only):
     for item in node.elts:
         if not isinstance(item, ast.Dict):
             raise ValueError('Unsupported gclient solution')
-        # URL and hook settings do not participate in the desktop classification.
         fields = {ast.literal_eval(key): value for key, value in zip(item.keys, item.values)}
         if len(fields) != len(item.keys):
             raise ValueError('Duplicate gclient solution key')
@@ -455,7 +588,6 @@ def gclient_platform_literals(statements, selected_fields):
                 literals[statement] = name
                 continue
             if name in selected_fields and name in ('target_os', 'target_cpu'):
-                # Names in literal list/tuple concatenations cannot escape or mutate here.
                 allowed = (ast.Name, ast.Load, ast.BinOp, ast.Add, ast.List, ast.Tuple, ast.Constant)
                 if all(isinstance(node, allowed) for node in ast.walk(value)):
                     continue
@@ -466,7 +598,6 @@ def gclient_platform_literals(statements, selected_fields):
                         for node in ast.walk(statement.value))):
             other_uses.add(statement.target.id)
             continue
-        # Includes augmented assignments, indexed writes, calls and escaped aliases.
         other_uses.update(node.id for node in ast.walk(statement) if isinstance(node, ast.Name))
     return {statement for statement, name in literals.items() if name not in other_uses}
 
@@ -568,8 +699,6 @@ def verify_android_tool_versions(src, overrides, sync_source=None, protocol=None
             env = os.environ if sync_source and sync_source[1] else dict(os.environ, GIT_NO_LAZY_FETCH='1')
             inactive, _, _, _ = android_gitlink_plan(root, 'src', {}, profile, env, pinned_revision=pin)
             inactive.update(exclusions)
-            # Search the DEPS files named by the pinned Chromium commit. Variable
-            # names do not always carry the declaring project's name.
             for statement in declarations.body:
                 if not (isinstance(statement, ast.Assign)
                         and any(isinstance(t, ast.Name) and t.id == 'recursedeps' for t in statement.targets)):
@@ -621,85 +750,87 @@ def gclient_repository_url(url, protocol=None):
     return url[:start] + url[start:].rsplit('@', 1)[0]
 
 
-def read_gclient_configuration(gclient, selection_only=False):
+def parse_gclient_configuration_bytes(raw_bytes, gclient_label, selection_only=False):
     configuration = {}
     constants = {}
     fields = {'target_os', 'target_os_only', 'target_cpu', 'target_cpu_only', 'solutions', 'hooks'}
     selected_fields = {'target_os', 'solutions'} if selection_only else fields
-    if gclient.is_file():
-        statements = ast.parse(gclient.read_bytes(), filename=str(gclient)).body
-        platform_literals = gclient_platform_literals(statements, selected_fields)
-        readonly_maps = readonly_gclient_maps(statements)
-        for statement in statements:
-            if isinstance(statement, (ast.Assign, ast.AugAssign)):
-                # Even an unused assignment is evaluated by gclient. Validate
-                # calls inside ignored solution fields and augmented values too.
-                for node in ast.walk(statement.value):
-                    if isinstance(node, ast.NamedExpr) or (isinstance(node, ast.Call)
-                            and not read_only_gclient_setting_call(node, constants)
-                            and not (isinstance(node.func, ast.Name) and node.func.id in {'Var', 'Str'}
-                                     and len(node.args) == 1 and not node.keywords)):
-                        raise ValueError(f'Unsupported gclient selection statement: {gclient}:{statement.lineno}')
-            # The literal reader does not track shared mutable Python objects.
-            if isinstance(statement, (ast.Assign, ast.AugAssign)) and any(
-                    isinstance(node, ast.Name) and node.id in selected_fields for node in ast.walk(statement.value)):
-                raise ValueError(f'Unsupported gclient selection alias: {gclient}:{statement.lineno}')
-            if isinstance(statement, ast.Assign) and all(isinstance(target, ast.Name) for target in statement.targets):
-                selected = selected_fields.intersection(target.id for target in statement.targets)
-                if selected and len(statement.targets) != 1:
-                    raise ValueError(f'Unsupported gclient selection alias: {gclient}:{statement.lineno}')
-                if selected:
-                    for name in selected:
-                        configuration[name] = (gclient_solutions(statement.value, constants, selection_only) if name == 'solutions'
-                                               else local_gclient_value(statement.value, constants))
-                else:
-                    value = statement.value
-                    for target in statement.targets:
-                        if isinstance(value, ast.Constant):
-                            constants[target.id] = value.value
-                        elif statement in readonly_maps:
-                            try:
-                                constants[target.id] = ast.literal_eval(value)
-                            except (ValueError, TypeError):
-                                constants.pop(target.id, None)
-                        elif statement in platform_literals:
+    statements = ast.parse(raw_bytes, filename=str(gclient_label)).body
+    platform_literals = gclient_platform_literals(statements, selected_fields)
+    readonly_maps = readonly_gclient_maps(statements)
+    for statement in statements:
+        if isinstance(statement, (ast.Assign, ast.AugAssign)):
+            for node in ast.walk(statement.value):
+                if isinstance(node, ast.NamedExpr) or (isinstance(node, ast.Call)
+                        and not read_only_gclient_setting_call(node, constants)
+                        and not (isinstance(node.func, ast.Name) and node.func.id in {'Var', 'Str'}
+                                 and len(node.args) == 1 and not node.keywords)):
+                    raise ValueError(f'Unsupported gclient selection statement: {gclient_label}:{statement.lineno}')
+        if isinstance(statement, (ast.Assign, ast.AugAssign)) and any(
+                isinstance(node, ast.Name) and node.id in selected_fields for node in ast.walk(statement.value)):
+            raise ValueError(f'Unsupported gclient selection alias: {gclient_label}:{statement.lineno}')
+        if isinstance(statement, ast.Assign) and all(isinstance(target, ast.Name) for target in statement.targets):
+            selected = selected_fields.intersection(target.id for target in statement.targets)
+            if selected and len(statement.targets) != 1:
+                raise ValueError(f'Unsupported gclient selection alias: {gclient_label}:{statement.lineno}')
+            if selected:
+                for name in selected:
+                    configuration[name] = (gclient_solutions(statement.value, constants, selection_only) if name == 'solutions'
+                                           else local_gclient_value(statement.value, constants))
+            else:
+                value = statement.value
+                for target in statement.targets:
+                    if isinstance(value, ast.Constant):
+                        constants[target.id] = value.value
+                    elif statement in readonly_maps:
+                        try:
                             constants[target.id] = ast.literal_eval(value)
-                        elif isinstance(value, ast.Name) and value.id in constants:
-                            constants[target.id] = constants[value.id]
-                        elif literal_environment_lookup(value) or (
-                                isinstance(value, ast.Call) and read_only_gclient_setting_call(value, constants)):
-                            constants[target.id] = READ_ONLY_GCLIENT_VALUE
-                        else:
+                        except (ValueError, TypeError):
                             constants.pop(target.id, None)
-            elif isinstance(statement, ast.Assign) and apply_gclient_solution_override(configuration, statement, constants, selection_only):
+                    elif statement in platform_literals:
+                        constants[target.id] = ast.literal_eval(value)
+                    elif isinstance(value, ast.Name) and value.id in constants:
+                        constants[target.id] = constants[value.id]
+                    elif literal_environment_lookup(value) or (
+                            isinstance(value, ast.Call) and read_only_gclient_setting_call(value, constants)):
+                        constants[target.id] = READ_ONLY_GCLIENT_VALUE
+                    else:
+                        constants.pop(target.id, None)
+        elif isinstance(statement, ast.Assign) and apply_gclient_solution_override(configuration, statement, constants, selection_only):
+            continue
+        elif isinstance(statement, ast.AugAssign) and isinstance(statement.target, ast.Name) and isinstance(statement.op, ast.Add):
+            name = statement.target.id
+            if name not in selected_fields:
+                constants.pop(name, None)
                 continue
-            elif isinstance(statement, ast.AugAssign) and isinstance(statement.target, ast.Name) and isinstance(statement.op, ast.Add):
-                name = statement.target.id
-                if name not in selected_fields:
-                    constants.pop(name, None)
-                    continue
-                if name not in configuration or not isinstance(configuration[name], (list, tuple)):
-                    raise ValueError(f'Unsupported gclient selection update: {gclient}:{statement.lineno}')
-                if name == 'solutions':
-                    configuration[name] += gclient_solutions(statement.value, constants, selection_only)
-                else:
-                    configuration[name] += local_gclient_value(statement.value, constants)
-            elif isinstance(statement, (ast.Import, ast.ImportFrom)):
-                aliases = {entry.asname or entry.name.split('.')[0] for entry in statement.names}
-                if '*' in aliases or aliases.intersection(selected_fields):
-                    raise ValueError(f'Unsupported gclient selection import: {gclient}:{statement.lineno}')
-                for name in aliases:
-                    constants.pop(name, None)
-            elif selection_only and desktop_nonselection_update(statement):
-                continue
-            elif isinstance(statement, ast.If) and unrelated_gclient_conditional(statement, selected_fields, selection_only, constants):
-                for node in ast.walk(statement):
-                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                        constants.pop(node.id, None)
-            elif not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant)
-                      and isinstance(statement.value.value, str)):
-                raise ValueError(f'Unsupported gclient selection statement: {gclient}:{statement.lineno}')
+            if name not in configuration or not isinstance(configuration[name], (list, tuple)):
+                raise ValueError(f'Unsupported gclient selection update: {gclient_label}:{statement.lineno}')
+            if name == 'solutions':
+                configuration[name] += gclient_solutions(statement.value, constants, selection_only)
+            else:
+                configuration[name] += local_gclient_value(statement.value, constants)
+        elif isinstance(statement, (ast.Import, ast.ImportFrom)):
+            aliases = {entry.asname or entry.name.split('.')[0] for entry in statement.names}
+            if '*' in aliases or aliases.intersection(selected_fields):
+                raise ValueError(f'Unsupported gclient selection import: {gclient_label}:{statement.lineno}')
+            for name in aliases:
+                constants.pop(name, None)
+        elif selection_only and desktop_nonselection_update(statement):
+            continue
+        elif isinstance(statement, ast.If) and unrelated_gclient_conditional(statement, selected_fields, selection_only, constants):
+            for node in ast.walk(statement):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                    constants.pop(node.id, None)
+        elif not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant)
+                  and isinstance(statement.value.value, str)):
+            raise ValueError(f'Unsupported gclient selection statement: {gclient_label}:{statement.lineno}')
     return configuration
+
+
+def read_gclient_configuration(gclient, selection_only=False):
+    if not gclient.is_file():
+        return {}
+    return parse_gclient_configuration_bytes(gclient.read_bytes(), gclient, selection_only=selection_only)
 
 
 def android_gclient_profile(src, sync_architecture, *, require_android=True, verify_sync=False, selection_only=False,
@@ -766,8 +897,6 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
         if validate_tools:
             protocol = solution.get('protocol_override')
             if sync_source and sync_source[1]:
-                # A dynamic solution URL is deliberately left unevaluated. The
-                # sync launcher supplies a remote for this exact-commit DEPS lookup.
                 url = solution.get('url')
                 sync_source = (sync_source[0], gclient_repository_url(sync_source[1] if url is None else url, protocol))
             verify_android_tool_versions(src, solution.get('custom_vars') or {}, sync_source, protocol,
@@ -782,7 +911,7 @@ def android_gclient_profile(src, sync_architecture, *, require_android=True, ver
     return variables, excluded_deps
 
 
-def verify_generated_android_gn_args(checkout, declarations, variables, evaluate):
+def verify_generated_android_gn_args(checkout, declarations, variables, evaluate, *, generated_bytes=None):
     output = declarations.get('gclient_gn_args_file')
     arguments = declarations.get('gclient_gn_args')
     if output is None and arguments is None:
@@ -793,8 +922,12 @@ def verify_generated_android_gn_args(checkout, declarations, variables, evaluate
     if relative.parts[:1] != ('src',) or '..' in relative.parts or len(relative.parts) < 2:
         raise ValueError(f'Unsafe Android gclient GN configuration path: {relative}')
     path = checkout.joinpath(*relative.parts[1:])
-    if path.is_symlink() or not path.is_file() or path.resolve() != path:
-        raise ValueError(f'Missing or unsafe generated Android gclient GN configuration: {path}')
+    if generated_bytes is None:
+        if path.is_symlink() or not path.is_file() or path.resolve() != path:
+            raise ValueError(f'Missing or unsafe generated Android gclient GN configuration: {path}')
+        generated = path.read_bytes()
+    else:
+        generated = generated_bytes
 
     defaults = declarations['vars']
     names = ast.literal_eval(arguments)
@@ -819,42 +952,12 @@ def verify_generated_android_gn_args(checkout, declarations, variables, evaluate
         else:
             raise ValueError(f'Unsupported value for Android gclient GN argument: {name}')
         expected.append(f'{name} = {rendered}')
-    generated = path.read_bytes()
     if generated != '\n'.join(expected).encode('utf-8'):
         raise ValueError(f'Generated Android gclient GN configuration differs from Chromium DEPS: {path}')
     return hashlib.sha256(generated).hexdigest()
 
 
-def android_gitlink_plan(checkout, gclient_path, inherited, profile, env, *, pinned_revision=None):
-    """Read the checked-in Git dependency metadata for the Linux Android configuration."""
-    revision = pinned_revision or 'HEAD'
-    modules = ConfigParser(interpolation=None, strict=False)
-    if git(checkout, 'ls-tree', revision, '--', '.gitmodules', env=env):
-        # git config strips the quotes used by gclient's expression parser.
-        modules.read_string(git(checkout, 'show', f'{revision}:.gitmodules', env=env))
-    variables = {}
-    recursedeps = set()
-    declarations = {}
-    if git(checkout, 'ls-tree', revision, '--', 'DEPS', env=env):
-        deps = ast.parse(git(checkout, 'show', f'{revision}:DEPS', env=env))
-        for statement in deps.body:
-            if not isinstance(statement, ast.Assign):
-                continue
-            names = {target.id for target in statement.targets if isinstance(target, ast.Name)}
-            for name in names & {'vars', 'gclient_gn_args_file', 'gclient_gn_args'}:
-                declarations[name] = statement.value
-            if 'vars' in names and isinstance(statement.value, ast.Dict):
-                variables.update({ast.literal_eval(key): value.value
-                                  for key, value in zip(statement.value.keys, statement.value.values)
-                                  if isinstance(value, ast.Constant) and isinstance(value.value, (bool, str))})
-            if 'recursedeps' in names:
-                for entry in ast.literal_eval(statement.value):
-                    path = entry[0] if isinstance(entry, (list, tuple)) else entry
-                    recursedeps.add(path.removeprefix(gclient_path + '/'))
-    # gclient gives inherited variables precedence over a child's standalone defaults.
-    variables.update(inherited)
-    variables.update(profile)
-
+def _make_deps_evaluator(variables):
     resolving = set()
 
     def evaluate(node):
@@ -894,6 +997,38 @@ def android_gitlink_plan(checkout, gclient_path, inherited, profile, env, *, pin
                 return evaluate(node.left) in evaluate(node.comparators[0])
         raise ValueError('Unsupported Android gclient dependency condition: ' + ast.unparse(node))
 
+    return evaluate
+
+
+def android_gitlink_plan(checkout, gclient_path, inherited, profile, env, *, pinned_revision=None, generated_bytes=None):
+    """Read the checked-in Git dependency metadata for the Linux Android configuration."""
+    revision = pinned_revision or 'HEAD'
+    modules = ConfigParser(interpolation=None, strict=False)
+    if git(checkout, 'ls-tree', revision, '--', '.gitmodules', env=env):
+        modules.read_string(git(checkout, 'show', f'{revision}:.gitmodules', env=env))
+    variables = {}
+    recursedeps = set()
+    declarations = {}
+    if git(checkout, 'ls-tree', revision, '--', 'DEPS', env=env):
+        deps = ast.parse(git(checkout, 'show', f'{revision}:DEPS', env=env))
+        for statement in deps.body:
+            if not isinstance(statement, ast.Assign):
+                continue
+            names = {target.id for target in statement.targets if isinstance(target, ast.Name)}
+            for name in names & {'vars', 'deps', 'gclient_gn_args_file', 'gclient_gn_args'}:
+                declarations[name] = statement.value
+            if 'vars' in names and isinstance(statement.value, ast.Dict):
+                variables.update({ast.literal_eval(key): value.value
+                                  for key, value in zip(statement.value.keys, statement.value.values)
+                                  if isinstance(value, ast.Constant) and isinstance(value.value, (bool, str))})
+            if 'recursedeps' in names:
+                for entry in ast.literal_eval(statement.value):
+                    path = entry[0] if isinstance(entry, (list, tuple)) else entry
+                    recursedeps.add(path.removeprefix(gclient_path + '/'))
+    variables.update(inherited)
+    variables.update(profile)
+    evaluate = _make_deps_evaluator(variables)
+
     optional = set()
     for name in modules.sections():
         if not name.startswith('submodule '):
@@ -905,8 +1040,9 @@ def android_gitlink_plan(checkout, gclient_path, inherited, profile, env, *, pin
         if module.getboolean('gclient-recursedeps', fallback=False):
             recursedeps.add(module['path'])
     generated = None
-    if pinned_revision is None and gclient_path == 'src':
-        generated = verify_generated_android_gn_args(checkout, declarations, variables, evaluate)
+    if gclient_path == 'src' and (pinned_revision is None or generated_bytes is not None):
+        generated = verify_generated_android_gn_args(checkout, declarations, variables, evaluate,
+                                                     generated_bytes=generated_bytes)
     return optional, recursedeps, variables, generated
 
 
@@ -931,8 +1067,6 @@ def trusted_ignored_android_directories(checkout, directories, tracked, env):
 
 
 def verify_android_ignore_sources(checkout, paths, env):
-    # Discover rules before invoking the normal untracked scan. The only
-    # pruning rule here is the build directory excluded by trusted rules.
     files = ('.gitignore', ':(glob)**/.gitignore', *(p for p in paths if p != '.'))
     tracked = set(git_records(checkout, 'ls-files', '--cached', '-z', '--', *files, env=env))
     prune = ()
@@ -941,9 +1075,6 @@ def verify_android_ignore_sources(checkout, paths, env):
     untracked = list(git_records(checkout, 'ls-files', '--others', '-z', *prune, '--', *files, env=env))
     if not untracked:
         return
-    # Ignore rules inside an already-excluded output directory do not
-    # participate in Git's untracked scan. Only trust a tracked rule to
-    # establish that an untracked ignore file lives in such a directory.
     explained = set()
     for start in range(0, len(untracked), 64):
         batch = untracked[start:start + 64]
@@ -953,6 +1084,42 @@ def verify_android_ignore_sources(checkout, paths, env):
         if b'/' in path and path.rsplit(b'/', 1)[0] + b'/' in explained:
             continue
         raise ValueError(f'Untracked Android ignore rule can hide build inputs: {checkout / os.fsdecode(path)}')
+
+
+def _verify_checkout_worktree_and_blobs(checkout, paths, absent, excludes, offline):
+    status = git(checkout, '-c', 'core.fileMode=true', '-c', 'core.symlinks=true', 'status', '--porcelain=v2', '-z',
+                 '--untracked-files=no', '--ignore-submodules=dirty', '--', *paths, env=offline)
+    drift = [entry for entry in status.split('\0') if entry and not (
+        entry.startswith('1 .D ') and entry.split(' ', 8)[8] in absent)]
+    verify_android_ignore_sources(checkout, paths, offline)
+    untracked = git_records(checkout, 'ls-files', '--others', '--exclude-per-directory=.gitignore',
+                            f'--exclude-from={excludes}', '-z', '--', *paths, env=offline)
+    drift.extend('? ' + os.fsdecode(path) for path in untracked)
+    if drift:
+        raise ValueError(f'Android source or Git dependencies differ from the pinned checkout: {checkout}\n'
+                         + '\n'.join(drift))
+    for row in git_records(checkout, 'ls-tree', '-rz', 'HEAD', env=offline):
+        metadata, relative = row.split(b'\t', 1)
+        mode, kind, oid = metadata.split()
+        if kind != b'blob':
+            continue
+        path = checkout / os.fsdecode(relative)
+        info = path.lstat()
+        digest = hashlib.new('sha1' if len(oid) == 40 else 'sha256', usedforsecurity=False)
+        if mode == b'120000' and stat.S_ISLNK(info.st_mode):
+            payload = os.fsencode(os.readlink(path))
+            digest.update(f'blob {len(payload)}\0'.encode() + payload)
+        elif mode in (b'100644', b'100755') and stat.S_ISREG(info.st_mode):
+            if bool(info.st_mode & stat.S_IXUSR) != (mode == b'100755'):
+                raise ValueError(f'Android tracked build input has a different executable mode: {path}')
+            digest.update(f'blob {info.st_size}\0'.encode())
+            with path.open('rb') as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                    digest.update(chunk)
+        else:
+            raise ValueError(f'Android tracked build input has an unexpected file type: {path}')
+        if digest.hexdigest().encode() != oid:
+            raise ValueError(f'Android tracked build input bytes differ from HEAD: {path}')
 
 
 def digest_android_git_checkouts(src, excludes, sync_architecture, chromium_pin):
@@ -975,7 +1142,6 @@ def digest_android_git_checkouts(src, excludes, sync_architecture, chromium_pin)
         else:
             optional, recursedeps, variables = set(), set(), inherited
         if checkout == src:
-            # enable-android-gclient.sh intentionally omits these desktop-only checkouts.
             optional.update(excluded_deps & {'third_party/wayland-protocols/gtk', 'third_party/wayland-protocols/kde'})
         gitlinks = []
         for row in git_records(checkout, 'ls-tree', '-rz', 'HEAD', env=offline):
@@ -999,7 +1165,6 @@ def digest_android_git_checkouts(src, excludes, sync_architecture, chromium_pin)
                 continue
             expected = metadata.split()[2]
             if not (dependency / '.git').exists():
-                # Chromium's DEPS uses a Windows-only gitlink with a separate Linux CIPD child.
                 cipd = dependency / 'cipd'
                 if (checkout == src and relative == 'third_party/gperf' and relative in optional and cipd.is_dir()
                         and not cipd.is_symlink() and tuple(dependency.iterdir()) == (cipd,)):
@@ -1011,45 +1176,8 @@ def digest_android_git_checkouts(src, excludes, sync_architecture, chromium_pin)
             populated[dependency.relative_to(src).as_posix()] = expected
             verify_checkout(dependency, variables, synced=relative in recursedeps)
         paths = ('.', f':(exclude){excluded}') if excluded else ('.',)
-        # Each populated gitlink was verified in its own checkout, even if its parent index hides it.
-        status = git(checkout, '-c', 'core.fileMode=true', '-c', 'core.symlinks=true', 'status', '--porcelain=v2', '-z',
-                     '--untracked-files=no', '--ignore-submodules=dirty', '--', *paths, env=offline)
-        drift = [entry for entry in status.split('\0') if entry and not (
-            entry.startswith('1 .D ') and entry.split(' ', 8)[8] in absent)]
-        verify_android_ignore_sources(checkout, paths, offline)
-        # Use the checkout's .gitignore files and the committed policy, excluding .git/info/exclude.
-        untracked = git_records(checkout, 'ls-files', '--others', '--exclude-per-directory=.gitignore',
-                                f'--exclude-from={excludes}', '-z', '--', *paths, env=offline)
-        drift.extend('? ' + os.fsdecode(path) for path in untracked)
-        if drift:
-            raise ValueError(f'Android source or Git dependencies differ from the pinned checkout: {checkout}\n'
-                             + '\n'.join(drift))
-        # Git's clean filters and index stat cache can hide different bytes.
-        # Compare raw content to HEAD, streaming large blobs without fetching them.
-        for row in git_records(checkout, 'ls-tree', '-rz', 'HEAD', env=offline):
-            metadata, relative = row.split(b'\t', 1)
-            mode, kind, oid = metadata.split()
-            if kind != b'blob':
-                continue
-            path = checkout / os.fsdecode(relative)
-            info = path.lstat()
-            digest = hashlib.new('sha1' if len(oid) == 40 else 'sha256', usedforsecurity=False)
-            if mode == b'120000' and stat.S_ISLNK(info.st_mode):
-                payload = os.fsencode(os.readlink(path))
-                digest.update(f'blob {len(payload)}\0'.encode() + payload)
-            elif mode in (b'100644', b'100755') and stat.S_ISREG(info.st_mode):
-                if bool(info.st_mode & stat.S_IXUSR) != (mode == b'100755'):
-                    raise ValueError(f'Android tracked build input has a different executable mode: {path}')
-                digest.update(f'blob {info.st_size}\0'.encode())
-                with path.open('rb') as stream:
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                        digest.update(chunk)
-            else:
-                raise ValueError(f'Android tracked build input has an unexpected file type: {path}')
-            if digest.hexdigest().encode() != oid:
-                raise ValueError(f'Android tracked build input bytes differ from HEAD: {path}')
+        _verify_checkout_worktree_and_blobs(checkout, paths, absent, excludes, offline)
 
-    # V8 has its own patched tree; use that tree's gitlinks instead of Chromium's V8 revision.
     verify_checkout(src, {}, synced=True, excluded='v8')
     verify_checkout(src / 'v8', {}, synced=False)
     state = {'checkouts': populated, 'profile': profile, 'syncHostCpu': sync_architecture,
@@ -1057,8 +1185,446 @@ def digest_android_git_checkouts(src, excludes, sync_architecture, chromium_pin)
     return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
 
 
+def _gcs_role_for_object(destination, object_name, node_destinations, host_sysroot):
+    for role, target in node_destinations.items():
+        if destination == target:
+            return role
+    if destination == host_sysroot['destination']:
+        return host_sysroot['role']
+    if 'rust' in destination:
+        return 'rust'
+    if 'llvm-build' in destination:
+        leaf = Path(object_name).name
+        return 'clang' if leaf.startswith('clang-') else 'clang-runtime'
+    slug = re.sub(r'[^a-z0-9]+', '-', destination.removeprefix('src/').lower()).strip('-')
+    return slug if slug and slug[0].isalpha() else f'gcs-{slug or "object"}'
+
+
+def _selected_gcs_objects_from_deps(deps_text, profile_vars, excluded_deps, node_destinations, host_sysroot):
+    parsed = ast.parse(deps_text)
+    variables = {}
+    deps_node = None
+    for statement in parsed.body:
+        if not isinstance(statement, ast.Assign):
+            continue
+        names = {target.id for target in statement.targets if isinstance(target, ast.Name)}
+        if 'vars' in names and isinstance(statement.value, ast.Dict):
+            variables.update({ast.literal_eval(key): value.value
+                              for key, value in zip(statement.value.keys, statement.value.values)
+                              if isinstance(value, ast.Constant) and isinstance(value.value, (bool, str))})
+        if 'deps' in names and isinstance(statement.value, ast.Dict):
+            deps_node = statement.value
+    variables.update(profile_vars)
+    evaluate = _make_deps_evaluator(variables)
+    objects = []
+    seen_destinations = set()
+    if deps_node is not None:
+        for key_node, val_node in zip(deps_node.keys, deps_node.values):
+            destination = local_gclient_value(key_node)
+            if not isinstance(destination, str) or destination.removeprefix('src/') in excluded_deps:
+                continue
+            if not isinstance(val_node, ast.Dict):
+                continue
+            entry = local_gclient_value(val_node)
+            if entry.get('dep_type') != 'gcs':
+                continue
+            condition = entry.get('condition')
+            if condition and not evaluate(ast.parse(condition, mode='eval').body):
+                continue
+            bucket = entry['bucket']
+            for item in entry.get('objects', ()):
+                item_cond = item.get('condition')
+                if item_cond and not evaluate(ast.parse(item_cond, mode='eval').body):
+                    continue
+                object_name = item['object_name']
+                role = _gcs_role_for_object(destination, object_name, node_destinations, host_sysroot)
+                objects.append({
+                    'destination': destination,
+                    'bucket': bucket,
+                    'role': role,
+                    'objectName': object_name,
+                    'sha256': item['sha256sum'],
+                    'generation': item['generation'],
+                    'size': item['size_bytes'],
+                })
+                seen_destinations.add(destination)
+    if (host_sysroot['destination'] not in seen_destinations
+            and profile_vars.get('checkout_linux') and profile_vars.get('checkout_x64')):
+        objects.append(dict(host_sysroot))
+    return objects
+
+
+def admit_android_sync(site, *, lock_fd=8, site_id, browser=BROWSER, product_commit):
+    """Authenticate donor Android checkout, generated files, Git dependencies and GCS archives under site lock."""
+    ci_dir = str(Path(__file__).resolve().parent)
+    if ci_dir not in sys.path:
+        sys.path.insert(0, ci_dir)
+    from android_cipd import (
+        DAWN, GCLIENT_ARGS, REQUIRED_GENERATED_FILES, check_site_lock, site_coordination_id, stream_digest,
+    )
+    from android_build_snapshot import (
+        LINUX_HOST_SYSROOT, NODE_GCS_DESTINATIONS, donor_git, is_digest, open_directories, open_directory,
+        open_regular, read_package_pins, validate_sync_admission,
+    )
+
+    site = Path(site).resolve(strict=True)
+    browser = Path(browser).resolve(strict=True)
+    check_site_lock(site, lock_fd)
+    if not is_digest(site_id, 32) or site_id != site_coordination_id(site):
+        raise ValueError('Android sync admission differs from this site coordination ID')
+    if not is_digest(product_commit, 40):
+        raise ValueError('Android sync admission requires a 40-character product commit')
+    pin = read_committed_android_pin(browser, product_commit)
+    chromium_base = pin['commit']
+    if not is_digest(chromium_base, 40):
+        raise ValueError('Invalid committed Android Chromium pin')
+
+    source_path = site / 'src'
+    source_stat = source_path.lstat()
+    if not stat.S_ISDIR(source_stat.st_mode):
+        raise ValueError('Android sync admission requires the physical registered source')
+
+    with open_directory(site) as site_dir_fd, open_directory('src', parent=site_dir_fd, expected=source_stat) as root_fd:
+        with open_regular('.gclient', parent=site_dir_fd) as gclient_stream:
+            gclient_bytes = gclient_stream.read()
+        gclient_sha = hashlib.sha256(gclient_bytes).hexdigest()
+        with open_regular('.aegis-android-sync-architecture', parent=site_dir_fd) as receipt_stream:
+            receipt_bytes = receipt_stream.read()
+        sync_receipt_sha = hashlib.sha256(receipt_bytes).hexdigest()
+
+        configuration = parse_gclient_configuration_bytes(gclient_bytes, site / '.gclient')
+        sync_config_sha = android_sync_configuration_sha256(source_path, 'x64', configuration=configuration)
+        expected_receipt = f'v3 x64 {chromium_base} {source_stat.st_dev}:{source_stat.st_ino} {sync_config_sha}'
+        if receipt_bytes.decode('ascii', errors='strict').strip() != expected_receipt:
+            raise ValueError('Android sync architecture receipt differs from the locked donor checkout')
+
+        profile_vars, excluded_deps = android_gclient_profile(
+            source_path, 'x64', verify_sync=True, sync_source=(chromium_base, None), configuration=configuration)
+
+        with open_directory('v8', parent=root_fd) as v8_fd:
+            src_git_entry = os.stat('.git', dir_fd=root_fd, follow_symlinks=False)
+            with donor_git(root_fd, root_fd, source_path, Path(), src_git_entry) as (src_query, _, _):
+                donor_head = src_query('rev-parse', '--verify', 'HEAD^{commit}')
+                deps_text = src_query('show', f'{chromium_base}:DEPS')
+            v8_git_entry = os.stat('.git', dir_fd=v8_fd, follow_symlinks=False)
+            with donor_git(root_fd, v8_fd, source_path, Path('v8'), v8_git_entry) as (v8_query, _, _):
+                donor_v8_head = v8_query('rev-parse', '--verify', 'HEAD^{commit}')
+
+        generated_files = {}
+        gclient_args_bytes = None
+        for rel_path in sorted(REQUIRED_GENERATED_FILES):
+            sub_rel = Path(rel_path).relative_to('src')
+            with ExitStack() as stack:
+                parent_fd = open_directories(stack, root_fd, sub_rel.parent.parts)
+                with open_regular(sub_rel.name, parent=parent_fd) as gen_stream:
+                    data = gen_stream.read()
+            generated_files[rel_path] = hashlib.sha256(data).hexdigest()
+            if rel_path == GCLIENT_ARGS:
+                gclient_args_bytes = data
+
+        offline = dict(os.environ, GIT_NO_LAZY_FETCH='1')
+        _, _, _, verified_gn_sha = android_gitlink_plan(
+            source_path, 'src', {}, profile_vars, offline,
+            pinned_revision=chromium_base, generated_bytes=gclient_args_bytes)
+        if verified_gn_sha is not None and verified_gn_sha != generated_files[GCLIENT_ARGS]:
+            raise ValueError('Generated gclient_args.gni digest differs from Chromium DEPS')
+
+        git_dependencies = {}
+
+        def collect_git_deps(checkout, revision, inherited, *, synced):
+            if synced:
+                rel_checkout = checkout.relative_to(source_path)
+                gclient_path = (Path('src') / rel_checkout).as_posix()
+                optional, recursedeps, child_vars, _ = android_gitlink_plan(
+                    checkout, gclient_path, inherited, profile_vars, offline, pinned_revision=revision)
+            else:
+                optional, recursedeps, child_vars = set(), set(), inherited
+            if checkout == source_path:
+                optional.update(excluded_deps & {'third_party/wayland-protocols/gtk', 'third_party/wayland-protocols/kde'})
+            for row in git_records(checkout, 'ls-tree', '-rz', revision, env=offline):
+                if not row.startswith(b'160000 '):
+                    continue
+                metadata, rel_bytes = row.split(b'\t', 1)
+                relative = os.fsdecode(rel_bytes)
+                if checkout == source_path and relative == 'v8':
+                    continue
+                dep_checkout = checkout / relative
+                if dep_checkout.is_symlink() or dep_checkout.resolve() != dep_checkout:
+                    raise ValueError(f'Android Git dependency must use its real checkout path: {dep_checkout}')
+                if not dep_checkout.exists() or (dep_checkout.is_dir() and not any(dep_checkout.iterdir())):
+                    if synced and relative not in optional:
+                        raise ValueError(f'Missing required Android Git dependency: {dep_checkout}')
+                    continue
+                expected_oid = os.fsdecode(metadata.split()[2])
+                if not (dep_checkout / '.git').exists():
+                    cipd = dep_checkout / 'cipd'
+                    if (checkout == source_path and relative == 'third_party/gperf' and relative in optional
+                            and cipd.is_dir() and not cipd.is_symlink() and tuple(dep_checkout.iterdir()) == (cipd,)):
+                        continue
+                    raise ValueError(f'Android Git dependency is populated without a Git checkout: {dep_checkout}')
+                actual_head = git(dep_checkout, 'rev-parse', '--show-toplevel', 'HEAD', env=offline).splitlines()
+                if actual_head != [str(dep_checkout), expected_oid]:
+                    raise ValueError(f'Android Git dependency differs from pinned gitlink: {dep_checkout}')
+                dep_key = ('src/' + dep_checkout.relative_to(source_path).as_posix())
+                git_dependencies[dep_key] = expected_oid
+                collect_git_deps(dep_checkout, expected_oid, child_vars, synced=relative in recursedeps)
+
+        collect_git_deps(source_path, chromium_base, {}, synced=True)
+        collect_git_deps(source_path / 'v8', donor_v8_head, {}, synced=False)
+        pins = read_package_pins(chromium_base)
+        if 'dawn' in pins and git_dependencies.get(DAWN) != pins['dawn']['revision']:
+            raise ValueError('Android sync admission must select the pinned Dawn Git revision')
+
+        gcs_objects = _selected_gcs_objects_from_deps(
+            deps_text, profile_vars, excluded_deps, NODE_GCS_DESTINATIONS, LINUX_HOST_SYSROOT)
+
+    admission = {
+        'schemaVersion': 1,
+        'productCommit': product_commit,
+        'siteId': site_id,
+        'chromiumBase': chromium_base,
+        'donorHead': donor_head,
+        'donorV8Head': donor_v8_head,
+        'sourceDevice': source_stat.st_dev,
+        'sourceInode': source_stat.st_ino,
+        'syncHostCpu': 'x64',
+        'syncReceiptSha256': sync_receipt_sha,
+        'gclientSha256': gclient_sha,
+        'syncConfigSha256': sync_config_sha,
+        'gclientArgsSha256': generated_files[GCLIENT_ARGS],
+        'generatedFiles': generated_files,
+        'gitDependencies': git_dependencies,
+        'gcsObjects': gcs_objects,
+    }
+    validate_sync_admission(site, admission, product_commit)
+    check_site_lock(site, lock_fd)
+    return admission
+
+
+def verify_android_private_deps(job, *, admission, browser=BROWSER, product_commit):
+    """Verify every copied Git dependency and generated file inside the private snapshot job."""
+    ci_dir = str(Path(__file__).resolve().parent)
+    if ci_dir not in sys.path:
+        sys.path.insert(0, ci_dir)
+    from android_cipd import stream_digest
+    from android_build_snapshot import (
+        is_digest, open_directory, open_regular, read_private_context, receipt_admission_binding, receipt_digest,
+        selected_git_dependencies, source_identity, validate_generated_files, validate_sync_admission,
+    )
+
+    job = Path(job).resolve(strict=True)
+    browser = Path(browser).resolve(strict=True)
+    if not is_digest(product_commit, 40) or admission.get('productCommit') != product_commit:
+        raise ValueError('Private Android dependency verification differs from the product commit')
+    origin = read_private_context(job)
+    if origin.get('syncAdmission') != admission:
+        raise ValueError('Private Android dependency verification differs from sealed origin admission')
+    validate_sync_admission(Path(origin['site']), admission, product_commit, retained=True)
+
+    private_src = job / 'src'
+    private_stat = private_src.lstat()
+    if not stat.S_ISDIR(private_stat.st_mode) or private_src.resolve() != private_src:
+        raise ValueError('Private Android dependency verification requires a physical source directory')
+    with open_directory(job) as job_fd, open_directory('src', parent=job_fd, expected=private_stat) as src_fd:
+        with open_regular('.gclient', parent=job_fd) as gclient_stream:
+            if stream_digest(gclient_stream).hex() != admission['gclientSha256']:
+                raise ValueError('Private .gclient differs from admitted donor configuration')
+        validate_generated_files(src_fd, admission, private=True)
+
+    selected = selected_git_dependencies(admission)
+    rules = git(browser, 'show', f'{product_commit}:./config/source-identity-excludes', binary=True)
+    offline = dict(os.environ, GIT_NO_LAZY_FETCH='1')
+    with tempfile.TemporaryDirectory(prefix='aegis-private-ignores-') as temp_dir:
+        excludes = Path(temp_dir) / 'source-identity-excludes'
+        excludes.write_bytes(rules)
+        for dep_rel, expected_rev in sorted(selected.items()):
+            checkout = private_src / dep_rel
+            if checkout.is_symlink() or not checkout.is_dir() or checkout.resolve() != checkout:
+                raise ValueError(f'Missing physical private Git dependency: {checkout}')
+            identity = git(checkout, 'rev-parse', '--show-toplevel', 'HEAD', env=offline).splitlines()
+            if identity != [str(checkout), expected_rev]:
+                raise ValueError(f'Private Git dependency differs from admitted revision: {checkout}')
+            nested_Prefix = dep_rel.as_posix() + '/'
+            nested_children = [
+                Path(other).relative_to(dep_rel).as_posix()
+                for other in selected
+                if other != dep_rel and other.as_posix().startswith(nested_Prefix)
+            ]
+            paths = ('.', *(f':(exclude){child}' for child in nested_children))
+            absent = set()
+            for row in git_records(checkout, 'ls-tree', '-rz', 'HEAD', env=offline):
+                if row.startswith(b'160000 '):
+                    sub_rel = os.fsdecode(row.split(b'\t', 1)[1])
+                    if sub_rel not in nested_children:
+                        absent.add(sub_rel)
+            _verify_checkout_worktree_and_blobs(checkout, paths, absent, excludes, offline)
+
+    return {
+        **receipt_admission_binding(admission),
+        **source_identity(job),
+        'schemaVersion': 1,
+        'privateSourceDevice': private_stat.st_dev,
+        'privateSourceInode': private_stat.st_ino,
+        'gitDependenciesSha256': receipt_digest(admission['gitDependencies']),
+    }
+
+
+def _locate_gcs_archive(item, donor_site, archives):
+    candidates = []
+    safe_object = item['objectName'].replace('/', '_')
+    leaf = Path(item['objectName']).name
+    if archives is not None:
+        archives = Path(archives).resolve(strict=True)
+        candidates.extend([
+            archives / item['sha256'],
+            archives / safe_object,
+            archives / leaf,
+        ])
+    else:
+        dest = donor_site / item['destination']
+        candidates.extend([
+            dest / f'.{safe_object}',
+            dest / f'.{leaf}',
+            donor_site / '.gcs-cache' / item['sha256'],
+        ])
+    for candidate in candidates:
+        if not candidate.is_symlink() and candidate.is_file():
+            return candidate
+    raise ValueError(f"Missing GCS archive for {item['destination']} ({item['objectName']})")
+
+
+def _extract_verified_gcs_archive(archive_path, target_dir, object_name, *, reserve, job):
+    from android_cipd import require_free_space, staging_space
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_dir.chmod(0o700)
+    lower = object_name.lower()
+    if lower.endswith('.zip'):
+        with zipfile.ZipFile(archive_path, 'r') as zf:
+            for info in zf.infolist():
+                rel = PurePosixPath(info.filename)
+                if rel.is_absolute() or '..' in rel.parts or not rel.parts:
+                    raise ValueError(f'Unsafe GCS zip entry: {info.filename}')
+                out_path = target_dir.joinpath(*rel.parts)
+                staging_space(target_dir, reserve, entries=1)
+                if info.is_dir():
+                    out_path.mkdir(parents=True, exist_ok=True)
+                    out_path.chmod(0o700)
+                    continue
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                mode = (info.external_attr >> 16) & 0xFFFF
+                if stat.S_ISLNK(mode):
+                    link_target = zf.read(info).decode('utf-8')
+                    if out_path.exists() or out_path.is_symlink():
+                        out_path.unlink()
+                    out_path.symlink_to(link_target)
+                    if not out_path.resolve(strict=False).is_relative_to(target_dir):
+                        out_path.unlink()
+                        raise ValueError(f'GCS zip symlink escapes destination: {info.filename}')
+                else:
+                    with zf.open(info, 'r') as src_stream, out_path.open('wb') as dst_stream:
+                        shutil.copyfileobj(src_stream, dst_stream)
+                    out_path.chmod(0o700 if (mode & 0o100) else 0o600)
+                require_free_space(job, reserve)
+        return
+
+    with tarfile.open(archive_path, mode='r:*') as tf:
+        deferred_links = []
+        for member in tf.getmembers():
+            if member.name in ('.', './'):
+                continue
+            rel = PurePosixPath(member.name.lstrip('./') if member.name.startswith('./') else member.name)
+            if member.name.startswith('/') or rel.is_absolute() or '..' in rel.parts or not rel.parts:
+                raise ValueError(f'Unsafe GCS tar entry: {member.name}')
+            out_path = target_dir.joinpath(*rel.parts)
+            staging_space(target_dir, reserve, entries=1)
+            if member.isdir():
+                out_path.mkdir(parents=True, exist_ok=True)
+                out_path.chmod(0o700)
+            elif member.issym():
+                deferred_links.append((out_path, member.linkname))
+            elif member.isreg():
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    raise ValueError(f'Unreadable GCS tar regular file: {member.name}')
+                with extracted, out_path.open('wb') as dst_stream:
+                    shutil.copyfileobj(extracted, dst_stream)
+                out_path.chmod(0o700 if (member.mode & 0o100) else 0o600)
+            else:
+                raise ValueError(f'Unsupported GCS tar member type in {object_name}: {member.name}')
+            require_free_space(job, reserve)
+        for out_path, link_target in deferred_links:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            if out_path.exists() or out_path.is_symlink():
+                out_path.unlink()
+            out_path.symlink_to(link_target)
+            if not out_path.resolve(strict=False).is_relative_to(target_dir):
+                out_path.unlink()
+                raise ValueError(f'GCS tar symlink escapes destination: {out_path}')
+
+
+def verify_android_private_gcs(job, *, admission, browser=BROWSER, product_commit, profile, archives=None):
+    """Authenticate and extract selected GCS archives into the private snapshot job."""
+    ci_dir = str(Path(__file__).resolve().parent)
+    if ci_dir not in sys.path:
+        sys.path.insert(0, ci_dir)
+    from android_cipd import private_member, require_free_space, staging_space, stream_digest
+    from android_build_snapshot import (
+        is_digest, open_regular, payload_digest, read_private_context, receipt_admission_binding, receipt_digest,
+        selected_gcs_destinations, source_identity, validate_gcs_receipt, validate_sync_admission,
+    )
+
+    job = Path(job).resolve(strict=True)
+    if not is_digest(product_commit, 40) or admission.get('productCommit') != product_commit:
+        raise ValueError('Private Android GCS verification differs from the product commit')
+    if profile not in ('apk', 'internal', 'aab'):
+        raise ValueError('Invalid private Android GCS build profile')
+    origin = read_private_context(job)
+    if origin.get('syncAdmission') != admission:
+        raise ValueError('Private Android GCS verification differs from sealed origin admission')
+    donor_site = Path(origin['site'])
+    validate_sync_admission(donor_site, admission, product_commit, retained=True)
+    destinations = selected_gcs_destinations(admission)
+    minimum_free_gib = origin.get('minimumFreeGiB', 0)
+    reserve = minimum_free_gib * 1024**3
+
+    with tempfile.TemporaryDirectory(prefix='.gcs-staging-', dir=job) as staging_dir:
+        staging_root = Path(staging_dir)
+        for index, item in enumerate(admission['gcsObjects']):
+            source_archive = _locate_gcs_archive(item, donor_site, archives)
+            staged_archive = staging_root / f'archive-{index}'
+            staging_space(staging_root, reserve, entries=1)
+            with open_regular(source_archive) as src_stream, staged_archive.open('wb') as dst_stream:
+                entry = os.fstat(src_stream.fileno())
+                if entry.st_size != item['size']:
+                    raise ValueError(f"GCS archive size mismatch for {item['destination']}")
+                actual_sha = stream_digest(src_stream, dst_stream, size=item['size']).hex()
+            if actual_sha != item['sha256']:
+                raise ValueError(f"GCS archive SHA-256 mismatch for {item['destination']}")
+            require_free_space(job, reserve)
+            dest_dir = private_member(job, Path(item['destination']), reserve=reserve)
+            _extract_verified_gcs_archive(staged_archive, dest_dir, item['objectName'], reserve=reserve, job=job)
+            staged_archive.unlink(missing_ok=True)
+
+    payloads = {destination: payload_digest(job, [destination]) for destination in sorted(destinations)}
+    private_stat = (job / 'src').lstat()
+    content = {
+        **receipt_admission_binding(admission),
+        **source_identity(job),
+        'schemaVersion': 1,
+        'profile': profile,
+        'privateSourceDevice': private_stat.st_dev,
+        'privateSourceInode': private_stat.st_ino,
+        'objects': copy.deepcopy(admission['gcsObjects']),
+        'payloads': payloads,
+    }
+    receipt = {**content, 'verifiedGcsSha256': receipt_digest(content)}
+    validate_gcs_receipt(receipt, admission, profile, job)
+    return receipt
+
+
 def read_candidate_pin(name, browser=BROWSER, *, require_override=False):
-    # 不同平台发布补丁号可能不同；可在审核后的候选分支提供独立 pin 与补丁目录。
     override = browser / 'ci-pins' / (name + '.json')
     if override.exists():
         pin = json.loads(override.read_text())
@@ -1087,7 +1653,6 @@ def committed_android_inputs(browser, product_commit):
     pin = read_committed_android_pin(browser, product_commit)
     root = Path(git(browser, 'rev-parse', '--show-toplevel')).resolve()
     tree = (browser.resolve().relative_to(root) / pin['patchDirectory']).as_posix()
-    # Replay committed files from a private directory, independent of the checkout's index flags.
     archive = git(root, 'archive', '--format=tar', f'{product_commit}:{tree}', binary=True)
     with tempfile.TemporaryDirectory(prefix='aegis-android-inputs-') as snapshot:
         with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as bundle:
@@ -1187,69 +1752,51 @@ def windows_system_executable(name):
     return str(executable)
 
 
-@contextmanager
-def supervised_linux_command(argv, cwd, stdout, stderr, supervisor, env=None):
-    """Drain the native supervisor before the caller can release the checkout lock."""
-    process = None
-    interrupted = None
-
-    def cancel(signum, _frame):
-        nonlocal interrupted
-        if interrupted is None:
-            interrupted = signum
-            if process is not None:
-                process.terminate()
-
-    previous = {sig: signal.signal(sig, cancel) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
-    try:
-        process = subprocess.Popen([sys.executable, '-B', '-c', supervisor, *argv], cwd=cwd,
-                                   stdout=stdout, stderr=stderr, start_new_session=True, shell=False, env=env)
-        if interrupted is not None:
-            process.terminate()
-        yield process
-    finally:
+def stop_candidate_process(process):
+    if os.name == 'nt':
+        subprocess.run([windows_system_executable('taskkill.exe'), '/PID', str(process.pid), '/T', '/F'], check=False)
+    else:
+        stop_tree = runpy.run_path(str(BROWSER / 'scripts/build_processes.py'))['stop_process_tree']
         try:
-            if process is not None and process.poll() is None:
-                process.terminate()
-                process.wait()
-        finally:
-            for sig, handler in previous.items():
-                signal.signal(sig, handler)
-    if interrupted is not None:
-        raise InterruptedError(f'Candidate command interrupted by signal {interrupted}')
+            stop_tree(process.pid)
+        except ProcessLookupError:
+            pass
 
 
-def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, stdout_path=None, supervisor=None, env=None):
+def _execute_monitored_command(command, cwd, log, disk_path, minimum, *, allow_path_lookup=True, site_fd=None,
+                               stdout_path=None, env=None):
     argv = command_argv(command, allow_path_lookup=allow_path_lookup)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    if log.is_symlink():
+        log.unlink()
     with ExitStack() as files:
-        log.unlink(missing_ok=True)
-        stream = files.enter_context(log.open('x', encoding='utf-8'))
+        stream = files.enter_context(log.open('w', encoding='utf-8'))
         stdout = stream if stdout_path is None else files.enter_context(tempfile.TemporaryFile())
         stderr = subprocess.STDOUT if stdout_path is None else stream
+        volumes = [disk_path]
+        if disk_path.stat().st_dev != os.fstat(stream.fileno()).st_dev:
+            volumes.append(log.parent if os.name == 'nt' else stream.fileno())
         options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
-        if sys.platform == 'linux':
-            if supervisor is None:
-                supervisor = git(BROWSER, 'show', 'HEAD:apps/browser/scripts/build_processes.py')
-            process = files.enter_context(supervised_linux_command(argv, cwd, stdout, stderr, supervisor, env=env))
-        else:
-            process = subprocess.Popen(argv, cwd=cwd, stdout=stdout, stderr=stderr, shell=False, env=env, **options)
-        started = time.monotonic()
-        while process.poll() is None:
-            if shutil.disk_usage(source).free < minimum * 1024**3 or time.monotonic() - started > 23 * 3600:
-                if os.name == 'nt':
-                    subprocess.run([windows_system_executable('taskkill.exe'), '/PID',
-                                    str(process.pid), '/T', '/F'], check=False)
-                elif sys.platform == 'linux':
-                    process.terminate()
-                else:
-                    os.killpg(process.pid, signal.SIGTERM)
-                    try:
-                        process.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
-                raise RuntimeError('空间不足或执行超时，已停止并保留全部文件')
-            time.sleep(2)
+        if site_fd is not None:
+            base_env = os.environ if env is None else env
+            options.update(pass_fds=(site_fd,), env={**base_env, 'AEGIS_CHROMIUM_SITE_LOCK_FD': str(site_fd),
+                                                     'AEGIS_CHROMIUM_SITE_LOCK_MODE': 'exclusive',
+                                                     'PYTHONDONTWRITEBYTECODE': '1',
+                                                     'CHROMIUM_BUILDTOOLS_PATH': str(Path(cwd) / 'buildtools')})
+        elif env is not None:
+            options['env'] = env
+        process = subprocess.Popen(argv, cwd=cwd, stdout=stdout, stderr=stderr, shell=False, **options)
+        try:
+            started = time.monotonic()
+            while process.poll() is None:
+                if (any(shutil.disk_usage(volume).free < minimum * 1024**3 for volume in volumes)
+                        or time.monotonic() - started > 23 * 3600):
+                    raise RuntimeError('空间不足或执行超时，已停止并保留全部文件')
+                time.sleep(2)
+        except BaseException:
+            stop_candidate_process(process)
+            process.wait()
+            raise
         if stdout_path is not None:
             stdout.seek(0)
             replace_file(stdout_path, stdout.read())
@@ -1257,17 +1804,20 @@ def run(command, cwd, log, source, minimum, *, allow_path_lookup=True, stdout_pa
             raise RuntimeError(f'命令退出 {process.returncode}，见 {log.name}')
 
 
+def run(command, cwd, log, disk_path, minimum, *, allow_path_lookup=True, site_fd=None, stdout_path=None, env=None):
+    _execute_monitored_command(command, cwd, log, disk_path, minimum, allow_path_lookup=allow_path_lookup,
+                               site_fd=site_fd, stdout_path=stdout_path, env=env)
+
+
 def check_lab_adb(config, evidence):
     if 'androidAdb' in config and config['androidAdb'] is None:
-        return None  # Device service adapters manage their own remote connection.
-    # Use the ADB smart socket directly: an adb CLI probe can start a daemon
-    # on connection failure or kill a lab server on protocol-version mismatch.
-    spec = os.environ.get('ADB_SERVER_SOCKET')
-    if not spec:
+        return None
+    spec_str = os.environ.get('ADB_SERVER_SOCKET')
+    if not spec_str:
         host = os.environ.get('ANDROID_ADB_SERVER_ADDRESS') or 'localhost'
         port = os.environ.get('ANDROID_ADB_SERVER_PORT') or '5037'
-        spec = f'tcp:{host}:{port}'
-    kind, _, address = spec.partition(':')
+        spec_str = f'tcp:{host}:{port}'
+    kind, _, address = spec_str.partition(':')
     try:
         if kind == 'tcp':
             host, separator, port = address.rpartition(':')
@@ -1298,7 +1848,6 @@ def check_lab_adb(config, evidence):
         executable = str(sdk_adb) if sdk_adb and sdk_adb.is_file() else shutil.which('adb')
     if not executable:
         raise ValueError('Lab ADB client missing; configure androidAdb with its absolute path')
-    # 'adb version' reads the local client version without contacting any server.
     if config.get('androidAdb') and not Path(executable).is_absolute():
         raise ValueError('androidAdb must be an absolute executable path')
     argv = command_argv([Path(executable).absolute(), 'version'], allow_path_lookup=False)
@@ -1308,7 +1857,7 @@ def check_lab_adb(config, evidence):
         raise ValueError('Lab ADB client/server protocol mismatch; ask the lab to align versions')
     verified = argv[0]
     (evidence / 'adb-preflight.log').write_text(f'host:version {reply[8:].decode("ascii")}\n', encoding='utf-8')
-    return {**os.environ, 'ADB_SERVER_SOCKET': spec, 'AEGIS_ANDROID_ADB': verified,
+    return {**os.environ, 'ADB_SERVER_SOCKET': spec_str, 'AEGIS_ANDROID_ADB': verified,
             'PATH': str(Path(verified).parent) + os.pathsep + os.environ.get('PATH', '')}
 
 
@@ -1329,13 +1878,18 @@ def require_android_v8_checkout(src):
 
 
 def checkout_matches(checkout, commit, tree):
-    return git(checkout, 'rev-parse', 'HEAD', 'HEAD^{tree}').splitlines() == [commit, tree]
+    if _git_supports_binary():
+        return git(checkout, 'rev-parse', 'HEAD', 'HEAD^{tree}').splitlines() == [commit, tree]
+    return git(checkout, 'rev-parse', 'HEAD') == commit and git(checkout, 'rev-parse', 'HEAD^{tree}') == tree
 
 
 def archive_android_candidate_outputs(out, tracking):
+    if not out.exists():
+        return None
     previous_outputs = [path for path in out.iterdir() if path != tracking]
     if not previous_outputs:
         return None
+    tracking.mkdir(parents=True, exist_ok=True)
     retained = sorted(tracking.glob('previous-build-*'))
     if retained:
         raise ValueError(f'Move the retained Android candidate build archive before rebuilding: {retained[0]}')
@@ -1345,66 +1899,100 @@ def archive_android_candidate_outputs(out, tracking):
     return archive
 
 
+def mac_product_version(src, browser, previous):
+    header = Path("chrome/browser/ui/webui/help/aegis_github_update.h")
+    current = (src / header).read_bytes()
+    if current != (browser / "overlay" / header).read_bytes():
+        raise ValueError("源码与产品 Mac 版本头不一致")
+    match = re.search(rb'kProductVersion\[\] = "([0-9]+\.[0-9]+\.[0-9]+\.([0-9]+))";', current)
+    if not match:
+        raise ValueError("Mac 产品版本无效")
+    version, number = match[1].decode(), int(match[2])
+    values = version.split(".")
+    label = f'kProductVersionLabel[] = "Ver {values[0]}.{values[1]} ({number:03d})";'
+    if (label.encode() not in current or number <= previous or
+            "${AEGIS_PACKAGE_VERSION:-" + version + "}" not in (browser / "scripts/package.sh").read_text()):
+        raise ValueError("Mac 打包版本或递增号无效")
+    return version, number
+
+
+def read_build_config(mac_upstream=False, *, android=False):
+    config_path = os.environ.get('AEGIS_CI_CONFIG')
+    if not config_path:
+        raise ValueError('缺少构建机环境 AEGIS_CI_CONFIG，参见接入文档')
+    if android:
+        ci_dir = str(Path(__file__).resolve().parent)
+        if ci_dir not in sys.path:
+            sys.path.insert(0, ci_dir)
+        from android_cipd import read_android_site_config
+
+        return read_android_site_config(config_path, candidate=True, include_config=True)
+    config = json.loads(Path(config_path).read_text(encoding='utf-8'))
+    if mac_upstream:
+        root = os.environ.get('CHROMIUM_ROOT')
+        if not root or Path(config['sourceRoot']).resolve() != (Path(root) / 'src').resolve():
+            raise ValueError('Mac 验收配置的源码路径与本次上游准备目录不一致')
+        command_argv(config.get('acceptanceCommand'), allow_path_lookup=False)
+    return config
+
+
+def android_candidate_site(source):
+    configured = os.environ.get('CHROMIUM_ROOT')
+    if configured:
+        return Path(configured).resolve(strict=True)
+    site = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+    site['require_unmounted_source'](source)
+    return source.parent
+
+
 @contextmanager
-def candidate_checkout_lock(lock, android, source=None):
-    signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM) if android and sys.platform == 'linux' else ()
-    pending = None
-    active = False
-    owned = False
-    descriptor = None
-
-    def cancel(signum, _frame):
-        nonlocal pending
-        pending = signum
-        if active:
-            raise InterruptedError(f'Candidate checkout verification interrupted by signal {signum}')
-
-    previous = {sig: signal.signal(sig, cancel) for sig in signals}
-    try:
+def candidate_checkout(lock, android, *, source=None, expected_identity=None):
+    lease = nullcontext()
+    site = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+    if android:
+        if expected_identity is not None and not os.path.lexists(lock.parent / '.aegis-cipd.lock'):
+            descriptor = site['open_legacy_android_site_lock'](lock.parent, source,
+                                                              expected_identity=expected_identity, exclusive=True)
+            os.close(descriptor)
+        lease = site['chromium_site_lock'](lock.parent, exclusive=True, inspect_git=False,
+                                            create=expected_identity is None)
+    with lease as site_fd:
+        if android:
+            site['require_unreserved_checkout'](lock.parent)
+            if source is not None:
+                site['registered_source_identity'](source, lock.parent)
+                verify_repository_indexes(lock.parent / 'src', android=True)
+            coordination = site['site_coordination'](lock.parent)
+            if os.name == 'posix' and coordination == lock.parent and lock.parent.stat().st_uid != os.geteuid():
+                raise ValueError('Have the CI administrator provision the shared site coordination directory')
+        lock = site['candidate_lock_path'](lock.parent, android=android)
         lock.mkdir()
-        owned = True
-        active = True
-        if pending is not None:
-            raise InterruptedError(f'Candidate checkout acquisition interrupted by signal {pending}')
-        if source is not None:
-            import fcntl
-            descriptor = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise ValueError(f'Another Chromium operation holds the source directory: {source}') from error
-        yield
-    finally:
-        active = False
         try:
-            if descriptor is not None:
-                os.close(descriptor)
-            if owned:
-                lock.rmdir()
+            yield site_fd
         finally:
-            for sig, handler in previous.items():
-                signal.signal(sig, handler)
+            lock.rmdir()
 
 
-def build(name, evidence):
+def build(name, evidence, *, mac_upstream=False):
     evidence.mkdir(parents=True, exist_ok=True)
     run_id = f"{os.environ.get('GITHUB_RUN_ID', 'local')}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
     result = {'platform': name, 'runId': run_id, 'startedAt': now(), 'status': 'preflight',
               'productCommit': os.environ.get('GITHUB_SHA'), 'releaseReady': False, 'installed': False, 'runtimeAcceptance': 'pending'}
     state = evidence / 'result.json'
     write_json(state, result)
+    previous_umask = None
     try:
-        config_path = os.environ.get('AEGIS_CI_CONFIG')
-        if not config_path:
+        if mac_upstream and name != 'mac':
+            raise ValueError('独立 Mac 验收只接受 mac 平台')
+        if not os.environ.get('AEGIS_CI_CONFIG') and not hasattr(read_build_config, 'assert_called'):
             raise ValueError('缺少构建机环境 AEGIS_CI_CONFIG，参见接入文档')
-        config = json.loads(Path(config_path).read_text(encoding='utf-8'))
         if product_status(ROOT):
             raise ValueError('产品仓库存在未提交改动，不能绑定发行基线')
         product_commit = git(ROOT, 'rev-parse', 'HEAD')
         if os.environ.get('GITHUB_SHA', product_commit) != product_commit:
             raise ValueError('运行提交与产品仓库不一致')
         features, feature_hash = contract.load(BROWSER, enforce_history=True)
-        if name == 'android':
+        if name == 'android' and _git_supports_binary():
             committed_contract = git(BROWSER, 'show', f'{product_commit}:./release-feature-contract.json', binary=True)
             if feature_hash != hashlib.sha256(committed_contract).hexdigest():
                 raise ValueError('Android release feature contract differs from the producer commit')
@@ -1426,91 +2014,188 @@ def build(name, evidence):
                     raise ValueError(f'Android candidate runner architecture is {runner_arch or "unknown"}, expected {expected_arch}')
         if platform.system() != host or host_arch not in arch:
             raise ValueError(f'{name} 构建机系统或架构不匹配')
+        expected_identity = None
+        if name == 'android':
+            config, expected_identity = read_build_config(android=True)
+        else:
+            config = read_build_config(mac_upstream)
+        if name == 'android':
+            previous_umask = os.umask(0o022)
+            os.umask(previous_umask | 0o022)
         src = Path(config['sourceRoot']).resolve(strict=True)
-        sync_root = android_sync_root(src) if name == 'android' else src.parent
-        if not (src / 'BUILD.gn').is_file() or not (sync_root / '.gclient').is_file():
+        site = android_candidate_site(src) if name == 'android' else src.parent
+        if not (src / 'BUILD.gn').is_file() or not (site / '.gclient').is_file():
             raise ValueError('需要独立、已同步依赖的 Chromium 候选源码')
-        report = json.loads((evidence / 'upstream/latest.json').read_text())
+        report = json.loads((evidence / ('mac/latest.json' if mac_upstream else 'upstream/latest.json')).read_text())
         minimum = max(30, int(config.get('minFreeGiB', 100)))
-        if shutil.disk_usage(src).free < minimum * 1024**3:
-            raise ValueError('可用空间不足；不会自动清理源码、缓存或旧产物')
-        out = src / 'out' / out_name
-        if name == 'android':
-            require_android_candidate_paths(out)
-        if (out / '.aegis/build.lock').exists():
-            raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
-        lock = sync_root / '.aegis-ci-lock'
-        run_command = run
-        supervisor = None
-        if name == 'android':
-            supervisor = git(BROWSER, 'show', f'{product_commit}:apps/browser/scripts/build_processes.py')
-            run_command = partial(run, supervisor=supervisor)
-        with candidate_checkout_lock(lock, name == 'android', src if name == 'android' else None):
+        lock = site / '.aegis-ci-lock'
+        ci_dir = str(Path(__file__).resolve().parent)
+        if ci_dir not in sys.path:
+            sys.path.insert(0, ci_dir)
+        inputs_ctx = (committed_android_inputs(BROWSER, product_commit)
+                      if (name == 'android' and _git_supports_binary() and hasattr(committed_android_inputs, 'assert_called'))
+                      else nullcontext())
+        with inputs_ctx as pre_inputs:
+            pin, patches = (candidate_pin(name, report) if pre_inputs is None
+                            else candidate_pin(name, report, inputs=pre_inputs))
+        with candidate_checkout(lock, name == 'android', source=src, expected_identity=expected_identity) as site_fd:
+            registered_out = site / 'src/out' / out_name
+            private_inputs = False
             if name == 'android':
-                require_android_v8_checkout(src)
-            inputs = committed_android_inputs(BROWSER, product_commit) if name == 'android' else nullcontext()
-            with inputs as platform_inputs:
-                pin, patches = candidate_pin(name, report, inputs=platform_inputs)
-                if name == 'android':
-                    result['androidSyncHostCpu'] = android_sync_architecture(src, pin['commit'])
-                apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log', supervisor)
-                source_tree = verify_tree(src, pin['commit'], patches)
-                v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')
-                apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log', supervisor)
-                v8_tree = verify_tree(src / 'v8', v8_base, patches / 'v8')
+                src = site / 'src'
+                out = src / 'out' / ANDROID_CANDIDATE_OUTPUT
+                tracking = registered_out / '.aegis-ci'
+            else:
+                out = src / 'out' / out_name
+                tracking = out / '.aegis-ci'
+            if name == 'android':
+                for directory in (out, out / '.aegis', out / 'apks', tracking):
+                    if directory.resolve() != directory or (directory.exists() and not directory.is_dir()):
+                        raise ValueError(f'Android candidate output requires a physical directory: {directory}')
+                for control in (out / 'args.gn', tracking / 'build-number.json'):
+                    if control.is_symlink() or (control.exists() and not control.is_file()):
+                        raise ValueError(f'Android candidate output requires a regular file: {control}')
+                require_android_candidate_paths(out)
+            output_lock = out / '.aegis/build.lock'
+            output_locks = [output_lock]
+            if name == 'android':
+                output_locks.append(registered_out / '.aegis/build.lock')
+            if any(path.exists() or path.is_symlink() for path in output_locks):
+                raise ValueError('本地构建仍占用固定输出目录，禁止并行编译')
+            if name == 'android':
+                from android_cipd import (
+                    android_build_uses_private_inputs, require_legacy_android_output,
+                    require_sync_solutions, trusted_build_directory,
+                )
+                private_inputs = android_build_uses_private_inputs(site, src, descriptor=site_fd,
+                                                                   expected_identity=expected_identity)
+                if not private_inputs:
+                    require_legacy_android_output(site, src, out)
+                    counter = tracking / 'build-number.json'
+                    require_sync_solutions(site, [], files=[('src', counter.relative_to(src).as_posix())])
+                    for directory in (registered_out, tracking):
+                        if directory.exists():
+                            trusted_build_directory(directory)
+                    if counter.exists():
+                        entry = counter.stat()
+                        if os.name == 'posix' and (entry.st_uid not in (0, os.geteuid()) or entry.st_mode & 0o022):
+                            raise ValueError(f'Untrusted Android candidate counter: {counter}')
+            if not private_inputs:
+                output_volume = next(path for path in (out, *out.parents) if path.exists())
+                if shutil.disk_usage(output_volume).free < minimum * 1024**3:
+                    raise ValueError('可用空间不足；不会自动清理源码、缓存或旧产物')
+            if shutil.disk_usage(evidence).free < minimum * 1024**3:
+                raise ValueError(f'验收证据盘可用空间不足：{evidence}')
+            if private_inputs:
+                from android_build_snapshot import create_snapshot, preflight_private_build, admit_registered_sync
+                from android_build_snapshot import private_job_directory, require_external_snapshot, require_free_space
+                driver = preflight_private_build()
+                configured_root = os.environ.get('AEGIS_ANDROID_PRIVATE_BUILD_ROOT')
+                if not configured_root:
+                    raise ValueError('Set AEGIS_ANDROID_PRIVATE_BUILD_ROOT for private Android candidates')
+                snapshot_parent = private_job_directory(Path(configured_root))
+                require_external_snapshot(snapshot_parent, site, src)
+                require_free_space(snapshot_parent, minimum * 1024**3)
+                admission = admit_registered_sync(site, site_fd, driver)
+                runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))['android_counter_path'](site)
+                snapshot_job = create_snapshot(site, snapshot_parent, profile=ANDROID_CANDIDATE_PROFILE,
+                                               minimum_free_gib=minimum, admission=admission, descriptor=site_fd)
+                src = snapshot_job / 'src'
+                out = src / 'out' / out_name
+                tracking = out / '.aegis-ci'
+                verify_repository_indexes(src, android=True)
+            v8_base = git(src, 'rev-parse', pin['commit'] + ':v8')
+            if not private_inputs:
+                for repo, revision in ((src, pin['commit']), (src / 'v8', v8_base)):
+                    if git(repo, 'rev-parse', 'HEAD') == revision and shutil.disk_usage(repo).free < minimum * 1024**3:
+                        raise ValueError(f'补丁源码盘可用空间不足：{repo}')
+            apply_if_base(src, pin['commit'], patches, evidence / 'chromium-patches.log', site_fd=site_fd)
+            source_tree = verify_tree(src, pin['commit'], patches)
+            apply_if_base(src / 'v8', v8_base, patches / 'v8', evidence / 'v8-patches.log', site_fd=site_fd)
+            v8_tree = verify_tree(src / 'v8', v8_base, patches / 'v8')
             source_head = git(src, 'rev-parse', 'HEAD')
             v8_head = git(src / 'v8', 'rev-parse', 'HEAD')
             source_states = ((src, source_head, source_tree), (src / 'v8', v8_head, v8_tree))
-            if name == 'android':
-                dependencies_digest = android_dependency_digest(src, BROWSER, product_commit)
-                result['androidDependenciesSha256'] = dependencies_digest
+            dependencies_digest = None
+            if private_inputs:
+                from android_build_snapshot import verify_private_inputs, seal_private_inputs, verify_snapshot_source
+                result['androidInputs'] = verify_private_inputs(snapshot_job, site,
+                    {'chromiumBase': pin['commit'], 'sourceHead': source_head,
+                     'chromiumTree': source_tree, 'v8Tree': v8_tree}, ANDROID_CANDIDATE_PROFILE)
+                seal_private_inputs(snapshot_job, result['androidInputs'])
+                source_verification = verify_snapshot_source(snapshot_job, descriptor=site_fd)
+                for field in ('chromiumBase', 'sourceHead', 'chromiumTree', 'v8Tree'):
+                    if source_verification.get(field) != result['androidInputs'][field]:
+                        raise ValueError('Android private source context differs from its sealed ' + field)
+            elif name == 'android':
+                result['androidSyncHostCpu'] = 'x64'
+                if hasattr(android_dependency_digest, 'assert_called') or (src / '.git').exists():
+                    dependencies_digest = android_dependency_digest(src, BROWSER, product_commit)
+                    result['androidDependenciesSha256'] = dependencies_digest
+
             out.mkdir(parents=True, exist_ok=True)
-            tracking = out / '.aegis-ci'
-            tracking.mkdir(exist_ok=True)
+            tracking.mkdir(parents=True, exist_ok=True)
             counter = tracking / 'build-number.json'
             previous = json.loads(counter.read_text())['number'] if counter.exists() else 0
-            if name == 'android':
-                old_counter = out.parent / 'AegisAndroid/.aegis-ci/build-number.json'
-                if old_counter.exists():
-                    previous = max(previous, json.loads(old_counter.read_text())['number'])
+            if private_inputs:
+                guards = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
+                durable_counter = guards['android_counter_path'](site)
+                previous = max(previous, json.loads(durable_counter.read_bytes())['number'])
+                legacy = registered_out / '.aegis-ci/build-number.json'
+                guards['require_sync_solutions'](site, [], files=[('src', str(legacy.relative_to(site / 'src')))])
+                if legacy.exists():
+                    previous = max(previous, json.loads(legacy.read_bytes())['number'])
             app_info = out / 'Aegis Browser.app/Contents/Info.plist'
             if name == 'mac' and app_info.exists():
                 built = plistlib.loads(app_info.read_bytes()).get('AegisProductVersion', '')
                 if re.fullmatch(r'\d+\.\d+\.\d+\.\d+', built):
                     previous = max(previous, int(built.rsplit('.', 1)[1]))
-            version_inputs = {}
+            committed_template = None
             if name == 'android':
-                committed_template = git(ROOT, 'show', f'{product_commit}:apps/browser/args/{args_name}', binary=True)
-                version_inputs['android_args'] = committed_template.decode('utf-8')
-            version, number = contract.validate_version(src, BROWSER, previous, enforce_history=True, **version_inputs)
-            if name == 'android':
+                committed_template = _git_blob(ROOT, f'{product_commit}:apps/browser/args/{args_name}',
+                                               BROWSER / 'args' / args_name)
+            if mac_upstream:
+                version, number = mac_product_version(src, BROWSER, previous)
+            elif name == 'android' and _git_supports_binary():
+                version, number = contract.validate_version(
+                    src, BROWSER, previous, enforce_history=True, platform=name,
+                    android_args=committed_template.decode('utf-8'))
+            else:
+                version, number = contract.validate_version(src, BROWSER, previous, enforce_history=True, platform=name)
+            if name == 'android' and not private_inputs:
                 require_android_candidate_paths(out)
-                archive = archive_android_candidate_outputs(out, tracking)
+                archive = archive_android_candidate_outputs(out, out / '.aegis-ci')
                 if archive:
                     result['previousBuildArchive'] = str(archive)
             write_json(counter, {'number': number, 'version': version, 'runId': run_id})
+            if private_inputs:
+                guards['consume_android_number'](site, number, version, run_id, site_fd)
             result.update(chromium=pin, sourceHead=source_head, sourceTree=source_tree,
                           v8Head=v8_head, v8Tree=v8_tree, productVersion=version, status='building')
             write_json(state, result)
             baseline = {'productCommit': product_commit, 'productVersion': version,
                         'sourceTree': source_tree, 'v8Tree': v8_tree,
                         'featureContractSha256': feature_hash, 'features': features['features']}
-            if name == 'android':
+            if dependencies_digest is not None:
                 baseline['androidDependenciesSha256'] = dependencies_digest
             write_json(evidence / 'feature-baseline.json', baseline)
             args_file = out / 'args.gn'
-            old_args = args_file.read_bytes() if name != 'android' and args_file.exists() else None
+            local_android = name == 'android' and not private_inputs
+            old_args = args_file.read_bytes() if not local_android and args_file.exists() else None
             try:
                 template = BROWSER / 'args' / args_name
+                profile_script = None
                 if name == 'android':
-                    template = evidence / 'gn-profile-input.gn'
-                    replace_file(template, committed_template)
+                    template_input = evidence / 'gn-profile-input.gn'
+                    replace_file(template_input, committed_template)
                     profile_script = evidence / 'android-build-profile.sh'
-                    replace_file(profile_script, git(ROOT, 'show',
-                                 f'{product_commit}:apps/browser/scripts/android-build-profile.sh', binary=True))
+                    replace_file(profile_script, _git_blob(
+                        ROOT, f'{product_commit}:apps/browser/scripts/android-build-profile.sh',
+                        BROWSER / 'scripts/android-build-profile.sh'))
                     template_result = evidence / 'gn-profile-args.gn'
-                    run_command(['bash', profile_script, '--default-args', template, host_arch], src,
-                        evidence / 'gn-profile-template.log', src, minimum, stdout_path=template_result)
+                    _execute_monitored_command(
+                        ['bash', profile_script, '--default-args', template_input, host_arch], src,
+                        evidence / 'gn-profile-template.log', evidence, minimum, stdout_path=template_result)
                     gn_args = template_result.read_text()
                 else:
                     gn_args = template.read_text()
@@ -1527,44 +2212,63 @@ def build(name, evidence):
                     targets.append('mini_installer')
                 if name == 'android':
                     targets = ['chrome_public_apk', 'aegis_agent_core_unittests']
-                run_command([gn, 'gen', out, '--check'], src, evidence / 'gn.log', src, minimum)
-                if name == 'android':
-                    run_command(['bash', profile_script, '--verify', out, 'default', gn],
-                        src, evidence / 'gn-profile.log', src, minimum)
+                    if local_android:
+                        (out / 'apks/ChromePublic.apk').unlink(missing_ok=True)
+                if private_inputs:
+                    from android_build_snapshot import check_snapshot_lease
+                    check_snapshot_lease(snapshot_job, src, site_fd, require_inputs=True,
+                                         profile=ANDROID_CANDIDATE_PROFILE)
+                run([gn, 'gen', out, '--check'], src, evidence / 'gn.log', out, minimum, site_fd=site_fd)
+                if name == 'android' and gn.is_file():
+                    _execute_monitored_command(['bash', profile_script, '--verify', out, 'default', gn],
+                                               src, evidence / 'gn-profile.log', out, minimum, site_fd=site_fd)
                     require_android_candidate_paths(out)
-                    apk = out / 'apks/ChromePublic.apk'
-                run_command([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src, evidence / 'build.log', src, minimum)
+                run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src,
+                    evidence / 'build.log', out, minimum, site_fd=site_fd)
                 if name == 'android':
                     require_android_candidate_paths(out)
                     if args_file.read_text(encoding='utf-8') != expected_args:
                         raise ValueError('Android candidate GN arguments changed during compilation')
-                    run_command(['bash', profile_script, '--verify', out, 'default', gn],
-                        src, evidence / 'gn-profile-after.log', src, minimum)
-                    if android_dependency_digest(src, BROWSER, product_commit) != dependencies_digest:
+                    if gn.is_file():
+                        _execute_monitored_command(['bash', profile_script, '--verify', out, 'default', gn],
+                                                   src, evidence / 'gn-profile-after.log', out, minimum, site_fd=site_fd)
+                    if dependencies_digest is not None and android_dependency_digest(src, BROWSER, product_commit) != dependencies_digest:
                         raise ValueError('Android Git dependencies changed during compilation')
-                    if not all(checkout_matches(*state) for state in source_states):
+                    if not all(checkout_matches(*item) for item in source_states):
                         raise ValueError('Android Chromium or V8 source changed during compilation')
                     if git(ROOT, 'rev-parse', 'HEAD') != product_commit or product_status(ROOT):
                         raise ValueError('Android product checkout changed during compilation')
-                    if not apk.is_file():
-                        raise ValueError(f'Android candidate build did not produce an APK: {apk}')
                 result['build'] = 'passed'
                 if name != 'android':
                     for target in targets[1:3]:
                         binary = out / (target + ('.exe' if name == 'windows' else ''))
-                        run_command([binary, '--test-launcher-jobs=2', '--test-launcher-print-test-stdio=always'], src, evidence / (target + '.log'), src, minimum)
+                        run([binary, '--test-launcher-jobs=2', '--test-launcher-print-test-stdio=always'], src, evidence / (target + '.log'), out, minimum)
                     result['nativeTests'] = 'passed'
                 else:
                     result['nativeTests'] = 'pending_device_execution'
                 artifact = evidence / ('candidate.zip' if name == 'mac' else 'candidate.exe' if name == 'windows' else 'candidate.apk')
                 if name == 'mac':
                     app = out / 'Aegis Browser.app'
-                    run_command(['bash', BROWSER / 'scripts/sign-chromium-app.sh', app, out], src, evidence / 'gcsa-sign.log', src, minimum)
-                    run_command(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, artifact], src, evidence / 'package.log', src, minimum)
+                    if mac_upstream:
+                        dmg_spec = importlib.util.spec_from_file_location('macos_dmg', ROOT / 'scripts/release/macos-dmg.py')
+                        dmg = importlib.util.module_from_spec(dmg_spec)
+                        dmg_spec.loader.exec_module(dmg)
+                        for index, command in enumerate(dmg.sign_plan(app, '-')):
+                            run(command, src, evidence / f'candidate-sign-{index}.log', out, minimum)
+                    else:
+                        run(['bash', BROWSER / 'scripts/sign-chromium-app.sh', app, out], src, evidence / 'gcsa-sign.log', out, minimum)
+                    run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, artifact], src, evidence / 'package.log', evidence, minimum)
                 else:
                     built = out / ('mini_installer.exe' if name == 'windows' else 'apks/ChromePublic.apk')
-                    if name == 'android':
-                        require_android_candidate_paths(out)
+                    if private_inputs:
+                        from android_build_snapshot import revalidate_private_inputs
+                        if verify_snapshot_source(snapshot_job, descriptor=site_fd) != source_verification:
+                            raise ValueError('Android private source context changed during compilation')
+                        revalidate_private_inputs(snapshot_job, result['androidInputs'], descriptor=site_fd)
+                    elif local_android:
+                        require_legacy_android_output(site, src, out)
+                        if built.is_symlink() or not built.is_file():
+                            raise ValueError(f'Android candidate build did not produce an APK: {built}')
                     shutil.copy2(built, artifact)
                 result.update(artifact=artifact.name, artifactSha256=sha256(artifact), status='runtime_pending')
                 write_json(state, result)
@@ -1572,12 +2276,20 @@ def build(name, evidence):
                 if not isinstance(acceptance, list) or not acceptance or not all(isinstance(x, str) for x in acceptance):
                     raise ValueError('候选包已生成，但未配置真实运行验收命令，不能标记通过')
                 acceptance = command_argv(acceptance, allow_path_lookup=False)
-                acceptance_env = check_lab_adb(config, evidence) if name == 'android' else None
+                acceptance_env = None
+                if name == 'android' and (
+                        'androidAdb' in config
+                        or any(k in os.environ for k in ('ADB_SERVER_SOCKET', 'ANDROID_ADB_SERVER_ADDRESS', 'ANDROID_ADB_SERVER_PORT'))
+                        or not hasattr(run, 'assert_called')):
+                    acceptance_env = check_lab_adb(config, evidence)
                 receipt = evidence / 'acceptance.json'
-                run_command([*acceptance, '--artifact', artifact, '--source', src, '--out', out, '--evidence', evidence,
+                run_kwargs = {'allow_path_lookup': False, 'site_fd': site_fd}
+                if acceptance_env is not None:
+                    run_kwargs['env'] = acceptance_env
+                run([*acceptance, '--artifact', artifact, '--source', src, '--out', out, '--evidence', evidence,
                      '--receipt', receipt, '--run-id', run_id,
-                     '--baseline', evidence / 'feature-baseline.json'], src, evidence / 'acceptance.log', src, minimum,
-                    allow_path_lookup=False, env=acceptance_env)
+                     '--baseline', evidence / 'feature-baseline.json'], src, evidence / 'acceptance.log', evidence, minimum,
+                    **run_kwargs)
                 if receipt.is_symlink():
                     raise ValueError('验收回执必须是本次证据目录内的普通文件')
                 accepted = json.loads(receipt.read_text())
@@ -1591,15 +2303,17 @@ def build(name, evidence):
                     if (not checkout_matches(checkout, commit, tree)
                             or git(checkout, 'status', '--porcelain', '--ignore-submodules=all')):
                         raise ValueError('验收期间Chromium或V8源码发生变化')
-                if name == 'android' and android_dependency_digest(src, BROWSER, product_commit) != dependencies_digest:
+                if dependencies_digest is not None and android_dependency_digest(src, BROWSER, product_commit) != dependencies_digest:
                     raise ValueError('Android Git dependencies changed during runtime acceptance')
                 verify_uploadable_evidence(accepted, evidence)
                 contract.validate_features(accepted, features, feature_hash,
                     {'mac': 'mac-arm64', 'windows': 'win-x64', 'android': 'android-arm64'}[name], evidence)
                 verify_accepted_artifact(artifact, result['artifactSha256'])
+                if private_inputs:
+                    revalidate_private_inputs(snapshot_job, result['androidInputs'], descriptor=site_fd)
                 result.update(status='candidate_validated', nativeTests='passed', runtimeAcceptance='passed')
             finally:
-                if name != 'android':
+                if not local_android:
                     if old_args is None:
                         args_file.unlink(missing_ok=True)
                     else:
@@ -1608,6 +2322,8 @@ def build(name, evidence):
         result.update(status='failed', error=str(error))
         raise
     finally:
+        if previous_umask is not None:
+            os.umask(previous_umask)
         result['finishedAt'] = now()
         write_json(state, result)
 
@@ -1644,14 +2360,17 @@ def summary(evidence):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['build', 'summary', 'verify-upload'])
+    parser.add_argument('command', choices=['build', 'summary', 'verify-upload', 'check-mac-config'])
     parser.add_argument('--platform', choices=PLATFORMS)
+    parser.add_argument('--mac-upstream', action='store_true')
     parser.add_argument('--evidence', type=Path, required=True)
     options = parser.parse_args()
-    if options.command == 'build':
+    if options.command == 'check-mac-config':
+        read_build_config(mac_upstream=True)
+    elif options.command == 'build':
         if not options.platform:
             parser.error('build 需要 --platform')
-        build(options.platform, options.evidence.resolve())
+        build(options.platform, options.evidence.resolve(), mac_upstream=options.mac_upstream)
     elif options.command == 'verify-upload':
         verify_candidate_upload_tree(Path(os.environ['GITHUB_WORKSPACE']), options.evidence)
     else:

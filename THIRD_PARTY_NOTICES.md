@@ -1,13 +1,14 @@
 # Third-party notices
 
-Thanks to the projects below. This list covers direct dependencies and selected
-development tools; not all are included in browser builds.
+Thanks to the projects below. This list covers direct dependencies, design
+references and selected development tools.
 Aegis-authored source uses [Apache-2.0](LICENSE), unless otherwise noted.
 Third-party components retain their own licenses and notices.
 
 ## Browser components
 
 - **Chromium 158.0.8127.89** ([license](https://chromium.googlesource.com/chromium/src/+/1de57fa19722fa6d6841d4f596c394d015580656/LICENSE)): preserve source notices and generated `chrome://credits` in distributions. See the pinned [credits generator](https://chromium.googlesource.com/chromium/src/+/1de57fa19722fa6d6841d4f596c394d015580656/tools/licenses/licenses.py). Current source pins are [CHROMIUM_VERSION](apps/browser/CHROMIUM_VERSION) and [CHROMIUM_COMMIT](apps/browser/CHROMIUM_COMMIT); historical packages retain their own versions.
+- **Sparkle 2.10.1** 随 macOS 更新包分发。完整版权声明随框架保存在 `Resources/Aegis-Sparkle-LICENSE.txt`。[上游许可和第三方声明](https://github.com/sparkle-project/Sparkle/blob/2.10.1/LICENSE)
 - **libtorrent-rasterbar 2.1.1** (optional, [BSD-3-Clause](apps/browser/overlay/third_party/aegis_libtorrent/LICENSE)): [pin and provenance](apps/browser/overlay/third_party/aegis_libtorrent/README.aegis); mirror provenance remains release-pending.
   Its compiled bundled components retain their own notices:
   [try_signal](apps/browser/overlay/third_party/aegis_libtorrent/TRY_SIGNAL_LICENSE.txt)
@@ -25,6 +26,13 @@ The Chromium metadata in `third_party/aegis_libtorrent` and
 `third_party/aegis_webui_licenses` makes these dependencies discoverable by the
 credits generator on applicable platforms. Source metadata is not proof that a
 particular rebuilt binary contains the generated credits.
+
+## Design acknowledgements
+
+We thank the SwitchyOmega authors for the proxy profiles and switching rules
+that informed the Access design, and the ZeroOmega authors for the Options
+interface reference. Both projects use GPL-3.0-or-later.
+[SwitchyOmega](https://github.com/FelisCatus/SwitchyOmega) · [ZeroOmega](https://github.com/zero-peak/ZeroOmega)
 
 ## iOS bundled resources and SDKs
 

@@ -4,7 +4,7 @@ set -euo pipefail
 export GIT_NO_REPLACE_OBJECTS=1
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-SRC="$CHROMIUM_ROOT/src"
+ARGS_FILE="$ROOT_DIR/args/aegis-android.gn"
 
 bundle_profile=""
 internal_profile=""
@@ -20,13 +20,41 @@ if [[ "$#" -ne 0 ]]; then
 fi
 
 host_arch="$(uname -m)"
-product_commit="$(git -C "$REPO_ROOT" rev-parse --verify HEAD)"
-committed_args="$(git -C "$REPO_ROOT" show "${product_commit}:apps/browser/args/aegis-android.gn")"
-committed_profile="$(git -C "$REPO_ROOT" show "${product_commit}:apps/browser/scripts/android-build-profile.sh")"
-# shellcheck source=android-build-profile.sh
-source <(printf '%s\n' "$committed_profile")
-if [[ -z "$internal_profile" ]]; then
-  default_args="$(aegis_android_gn_args <(printf '%s\n' "$committed_args") default "$host_arch")"
+product_top="$(git -C "$ROOT_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
+product_commit=""
+committed_args=""
+default_args=""
+has_profile_helper=0
+if [[ -n "$product_top" ]]; then
+  rel_browser="${ROOT_DIR#"$product_top"}"
+  rel_browser="${rel_browser#/}"
+  rel_prefix="${rel_browser:+$rel_browser/}"
+  product_commit="$(git -C "$product_top" rev-parse --verify HEAD 2>/dev/null || true)"
+fi
+if [[ -n "$product_commit" ]] &&
+   git -C "$product_top" cat-file -e "${product_commit}:${rel_prefix}args/aegis-android.gn" 2>/dev/null &&
+   git -C "$product_top" cat-file -e "${product_commit}:${rel_prefix}scripts/android-build-profile.sh" 2>/dev/null; then
+  committed_args="$(git -C "$product_top" show "${product_commit}:${rel_prefix}args/aegis-android.gn")"
+  committed_profile="$(git -C "$product_top" show "${product_commit}:${rel_prefix}scripts/android-build-profile.sh")"
+  has_profile_helper=1
+  # shellcheck source=android-build-profile.sh
+  source <(printf '%s\n' "$committed_profile")
+  if [[ -z "$internal_profile" ]]; then
+    default_args="$(aegis_android_gn_args <(printf '%s\n' "$committed_args") default "$host_arch")"
+  fi
+elif [[ -f "$ARGS_FILE" && -f "$ROOT_DIR/scripts/android-build-profile.sh" ]]; then
+  product_top=""
+  product_commit=""
+  committed_args="$(cat "$ARGS_FILE")"
+  has_profile_helper=1
+  # shellcheck source=android-build-profile.sh
+  source "$ROOT_DIR/scripts/android-build-profile.sh"
+  if [[ -z "$internal_profile" ]]; then
+    default_args="$(aegis_android_gn_args "$ARGS_FILE" default "$host_arch")"
+  fi
+else
+  committed_args=""
+  default_args=""
 fi
 
 need_gb="${AEGIS_ANDROID_MIN_FREE_GB:-80}"
@@ -67,6 +95,110 @@ case "$host_arch" in
     ;;
 esac
 
+# Bind all later tool arguments to the same physical site as the lock.
+requested_root="$CHROMIUM_ROOT"
+if [[ ! -d "$requested_root" ]]; then
+  echo "Chromium root missing: $requested_root" >&2
+  exit 1
+fi
+CHROMIUM_ROOT="$(cd -P -- "$requested_root" && pwd -P)"
+SRC="$CHROMIUM_ROOT/src"
+if [[ -n "$internal_profile" ]]; then
+  internal_out_name="$(aegis_android_internal_out_name "$internal_profile")"
+  if [[ -n "${OUT_DIR:-}" && ( -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" || "$OUT_DIR" != "$SRC/out/$internal_out_name" ) ]]; then
+    echo "内部 Access Options 构建只使用固定的实际输出目录：$SRC/out/$internal_out_name" >&2
+    exit 1
+  fi
+  OUT="$SRC/out/$internal_out_name"
+else
+  OUT="${OUT_DIR:-$SRC/out/AegisAndroid}"
+  if [[ "$OUT" == "$requested_root/src/out/"* ]]; then
+    OUT="$SRC/out/${OUT#"$requested_root/src/out/"}"
+  fi
+fi
+# APK receipts and delivery handoffs require outputs without group or other write access.
+umask "$(printf '%04o' "$(( $(umask) | 0022 ))")"
+if [[ -z "$bundle_profile" ]]; then
+  python3 -ISB - "$SRC" "$OUT" "$internal_profile" <<'PY'
+from pathlib import Path
+import re
+import sys
+source, output = map(Path, sys.argv[1:3])
+internal = sys.argv[3]
+lower = output.name.lower()
+reserved_internal = lower in ('aegisandroidinternalalpha', 'aegisandroidinternaldebug')
+if (output.parent != source / 'out' or output.resolve() != output
+        or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', output.name)
+        or '..' in output.name or output.name.startswith('AegisAndroidDelivery-')
+        or lower == 'aegisandroidcandidate'
+        or (not internal and reserved_internal)):
+    raise SystemExit('APK OUT_DIR must be a safe physical direct child of src/out; choose e.g. AegisAndroid-2')
+PY
+fi
+# Keep the registered src stable through GN, Ninja and output verification.
+check_private_android_inputs() {
+  python3 -ISB - "$ROOT_DIR/scripts/ci" "$AEGIS_ANDROID_PRIVATE_JOB" "$SRC" "$private_profile" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from android_build_snapshot import check_snapshot_lease
+check_snapshot_lease(Path(sys.argv[2]), Path(sys.argv[3]), 8, require_inputs=True, profile=sys.argv[4], exclusive=True)
+PY
+}
+source_args=()
+if [[ -n "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
+  private_profile=apk
+  if [[ -n "$bundle_profile" ]]; then private_profile=aab; fi
+  check_private_android_inputs
+  source_args+=(--private-context "$AEGIS_ANDROID_PRIVATE_JOB/origin.json")
+else
+  expected_identity=null
+  if [[ -z "$bundle_profile" ]]; then
+    expected_identity="$(android_apk_receipt site-identity "$SRC")"
+    lock_chromium_cipd_site exclusive false android "$SRC" "$expected_identity"
+  else
+    lock_chromium_cipd_site exclusive false
+  fi
+  input_mode="$(python3 -ISB - "$ROOT_DIR/scripts/ci" "$CHROMIUM_ROOT" "$SRC" "$expected_identity" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from android_cipd import android_build_uses_private_inputs
+from android_build_snapshot import preflight_private_build
+expected_identity = None
+if sys.argv[4] != 'null':
+    from android_apk import decode_site_identity
+    expected_identity = decode_site_identity(sys.argv[4])
+if android_build_uses_private_inputs(Path(sys.argv[2]), Path(sys.argv[3]), descriptor=8,
+                                     expected_identity=expected_identity):
+    preflight_private_build()
+    print('private')
+else:
+    print('local')
+PY
+)"
+  case "$input_mode" in
+    private)
+      : "${AEGIS_ANDROID_PRIVATE_BUILD_ROOT:?Set a build-owned private Android snapshot directory}"
+      exec python3 "$ROOT_DIR/scripts/ci/android_build_snapshot.py" \
+        --site "$CHROMIUM_ROOT" --output "$OUT" --parent "$AEGIS_ANDROID_PRIVATE_BUILD_ROOT" \
+        -- bash "$ROOT_DIR/scripts/build-android.sh" "$@"
+      ;;
+    local) ;;
+    *) exit 1 ;;
+  esac
+fi
+if [[ -z "$default_args" && -z "$internal_profile" ]]; then
+  committed_args="$(cat "$ARGS_FILE")"
+  default_args="$committed_args"
+  if [[ "$host_arch" == aarch64 || "$host_arch" == arm64 ]]; then
+    default_args+=$'\nhost_cpu = "x64"'
+  fi
+fi
+# Select the authenticated snapshot tools even when the caller inherited a
+# depot_tools override from another checkout.
+export CHROMIUM_BUILDTOOLS_PATH="$SRC/buildtools"
+GN="$SRC/buildtools/linux64/gn"
 free_gb="$(df -Pk "$CHROMIUM_ROOT" 2>/dev/null | awk 'NR==2 {print int($4/1024/1024)}')"
 if [[ -n "$free_gb" && "$free_gb" -lt "$need_gb" ]]; then
   echo "磁盘只剩 ${free_gb}GB，Android 构建需要约 ${need_gb}GB。先腾空间。"
@@ -74,45 +206,53 @@ if [[ -n "$free_gb" && "$free_gb" -lt "$need_gb" ]]; then
 fi
 
 if [[ ! -d "$SRC" || -L "$SRC" ]]; then
-  echo "Android builds require a real Chromium src directory: $SRC" >&2
+  echo "Chromium src missing — 在 Linux 上先跑 fetch，并给 .gclient 加上 target_os = ['android']"
   exit 1
 fi
-SRC="$(cd "$SRC" && pwd -P)"
-CHROMIUM_ROOT="${SRC%/*}"
-OUT="${OUT_DIR:-$SRC/out/AegisAndroid}"
+
+if ! grep -q "android" "$CHROMIUM_ROOT/.gclient" 2>/dev/null; then
+  echo ".gclient 没有 target_os android。先："
+  echo "  bash $ROOT_DIR/scripts/enable-android-gclient.sh"
+  echo "  pnpm --filter @gcsa-aegis/browser sync"
+  exit 1
+fi
 
 verify_bundle_source_drivers() {
+  if [[ -z "$product_top" ]]; then return 0; fi
   local driver
   for driver in scripts/verify-build-source.py scripts/ci/candidate.py scripts/release-contract.py; do
     if [[ -L "$ROOT_DIR/$driver" ]] ||
-        ! git -C "$REPO_ROOT" show "${product_commit}:apps/browser/$driver" | cmp -s - "$ROOT_DIR/$driver"; then
+        ! git -C "$product_top" show "${product_commit}:${rel_prefix}$driver" | cmp -s - "$ROOT_DIR/$driver"; then
       echo "Android App Bundle source driver differs from the producer commit: $driver" >&2
       return 1
     fi
   done
 }
 
-build_app_bundle() {
-  local args verified_source
-  if [[ "${GITHUB_SHA:-}" != "$product_commit" ]]; then
-    echo "Android App Bundle product commit differs from the producer run." >&2
-    exit 1
-  fi
+# 旧实现会先覆盖 overlay，再直接复用旧 build.ninja，可能把 151 缓存
+# 和 153 产品输入混在一起。构建只接受已完成迁移且可重放的干净源码。
+if [[ -n "$bundle_profile" || -n "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
+  if [[ -n "$bundle_profile" ]]; then verify_bundle_source_drivers; fi
+  python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
+    ${source_args[@]+"${source_args[@]}"}
+else
+  verified_source="$(PYTHONDONTWRITEBYTECODE=1 GIT_NO_LAZY_FETCH=1 python3 \
+    "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android)"
+  printf '%s\n' "$verified_source"
+fi
+if [[ -n "$bundle_profile" ]]; then
   if [[ ! "${GITHUB_RUN_ID:-}" =~ ^[1-9][0-9]{0,15}$ || "${GITHUB_RUN_ATTEMPT:-}" != 1 ||
+        ! "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ||
         "$OUT" != "$SRC/out/AegisAndroidDelivery-$GITHUB_RUN_ID-1" ||
         -L "$SRC/out" || -e "$OUT" || -L "$OUT" ]]; then
     echo "Android App Bundle requires a new output directory for this producer run." >&2
     exit 1
   fi
-  verify_bundle_source_drivers
-  verified_source="$(python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
-    --product-commit "$product_commit")"
-  printf '%s\n' "$verified_source"
   ensure_depot_tools_on_path
   cd "$SRC"
   mkdir -p out
   mkdir "$OUT"
-  printf '%s\n%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" > "$OUT/.aegis-producer"
+  printf '%s\n%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" > "$OUT/.aegis-build-owner"
   args="$default_args"
   if [[ ! "${AEGIS_ANDROID_VERSION_NAME:-}" =~ ^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$ ||
         ! "${AEGIS_ANDROID_VERSION_CODE:-}" =~ ^[1-9][0-9]*$ ]]; then
@@ -129,284 +269,76 @@ build_app_bundle() {
     fi
   fi
   args="$(printf '%s\n%s' "$args" 'debuggable_apks = false')"
-  args="$(gn format --stdin <<< "$args")"
-  gn gen "$OUT" --args="$args"
-  aegis_android_verify_gn_args "$OUT" default
-  build_android_targets chrome_public_bundle
-  verify_bundle_source_drivers
-  if ! python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
-      --product-commit "$product_commit" --source-baseline "$verified_source" >/dev/null ||
-      [[ "$(git -C "$REPO_ROOT" rev-parse HEAD)" != "$product_commit" ]]; then
-    echo "Android App Bundle source changed during compilation." >&2
-    exit 1
-  fi
-  if ! aegis_android_gn_args_match <(printf '%s\n' "$args") "$OUT/args.gn"; then
-    echo "Android App Bundle GN arguments changed during compilation." >&2
-    exit 1
-  fi
-  aegis_android_verify_gn_args "$OUT" default
-  # Consume the checkout's bundletool under the same lock as the build. The
-  # producer signs and inspects only these run-specific files afterwards.
-  mkdir "$OUT/validation"
-  cp "$SRC/third_party/android_build_tools/bundletool/cipd/bundletool.jar" "$OUT/validation/bundletool.jar"
-  cp "$OUT/apks/ChromePublic.aab" "$OUT/validation/ChromePublic.aab"
-}
-
-worker=""
-starting=0
-cancel_status=0
-owns_build_lock=0
-owns_source_lock=0
-
-release_android_build_locks() {
-  local rc=$?
-  trap - EXIT
-  trap '' HUP INT TERM
-  if [[ -n "$worker" ]]; then
-    kill -TERM "$worker" 2>/dev/null || true
-    wait "$worker" || true
-  fi
-  if [[ "$owns_build_lock" == 1 ]]; then rmdir "$build_lock"; fi
-  if [[ "$owns_source_lock" == 1 ]]; then rmdir "$source_lock"; fi
-  exit "$rc"
-}
-
-cancel_android_build() {
-  if [[ "$cancel_status" == 0 ]]; then cancel_status="$1"; fi
-  if [[ "$starting" == 0 ]]; then exit "$cancel_status"; fi
-}
-
-trap_build_cancellation() {
-  source_lock="$(cd -P "$SRC" && cd .. && pwd -P)/.aegis-ci-lock"
-  starting=1
-  trap release_android_build_locks EXIT
-  trap 'cancel_android_build 129' HUP
-  trap 'cancel_android_build 130' INT
-  trap 'cancel_android_build 143' TERM
-}
-
-acquire_source_lock() {
-  if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
-  if (trap '' HUP INT TERM; mkdir "$source_lock"); then
-    owns_source_lock=1
-  else
-    if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
-    echo "Another Chromium build holds $source_lock." >&2
-    exit 1
-  fi
-  committed_worker="$(git -C "$REPO_ROOT" show "${product_commit}:apps/browser/scripts/build_processes.py")"
-  exec 9< "$SRC"
-  python3 -B -c "$committed_worker" --lock-source-fd 9 "$SRC"
-  starting=0
-  if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
-}
-
-open_apk_output() {
-  identity_dir="$OUT/.aegis"
-  build_lock="$identity_dir/build.lock"
-  local path
-  for path in "$identity_dir" "$OUT/apks" "$OUT/args.gn" "$OUT/build.ninja" "$@"; do
-    if [[ -L "$path" ]]; then
-      echo "Android APK build paths must not use symlinks: $path" >&2
+  configure_delivery_ccache
+  "$GN" gen "$OUT" --args="$args"
+  if (( has_profile_helper )); then aegis_android_verify_gn_args "$OUT" default "$GN"; fi
+  autoninja -C "$OUT" chrome_public_bundle
+  if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
+    verify_bundle_source_drivers
+    if ! python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android >/dev/null ||
+        ( [[ -n "$product_top" ]] && [[ "$(git -C "$product_top" rev-parse HEAD)" != "$product_commit" ]] ); then
+      echo "Android App Bundle source changed during compilation." >&2
       exit 1
     fi
-  done
-  mkdir -p "$identity_dir"
-  starting=1
-  if (trap '' HUP INT TERM; mkdir "$build_lock"); then
-    owns_build_lock=1
-  else
-    if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
-    echo "Another Android build or package operation holds $build_lock." >&2
-    exit 1
   fi
-  starting=0
-  if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
-}
-
-archive_apk_outputs() {
-  local history="" prior
-  for prior in "$@"; do
-    if [[ -e "$prior" || -L "$prior" ]]; then
-      if [[ -z "$history" ]]; then history="$(mktemp -d "$identity_dir/history.XXXXXX")"; fi
-      mv "$prior" "$history/"
-    fi
-  done
-}
-
-archive_apk_build_tree() (
-  shopt -s dotglob nullglob
-  local path
-  local -a outputs=()
-  for path in "$OUT"/*; do
-    if [[ "$path" != "$identity_dir" && "$path" != "$OUT/.aegis-ci" ]]; then
-      outputs+=("$path")
-    fi
-  done
-  if (( ${#outputs[@]} > 0 )); then
-    local -a retained=("$identity_dir"/previous-build.*)
-    if (( ${#retained[@]} > 0 )); then
-      echo "Move the retained Android APK build archive before rebuilding: ${retained[0]}" >&2
+  if (( has_profile_helper )); then
+    if ! aegis_android_gn_args_match <(printf '%s\n' "$args") "$OUT/args.gn"; then
+      echo "Android App Bundle GN arguments changed during compilation." >&2
       exit 1
     fi
-    local archive
-    archive="$(mktemp -d "$identity_dir/previous-build.XXXXXX")"
-    mv "${outputs[@]}" "$archive/"
+    aegis_android_verify_gn_args "$OUT" default "$GN"
   fi
-  mkdir -p "$OUT/apks"
-)
-
-build_android_targets() {
-  local build_status=0
-  local jobs
-  jobs="$(python3 -B -c 'import os
-available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-jobs = max(1, available + int(os.environ.get("NINJA_CORE_ADDITION", "2")))
-limit = os.environ.get("NINJA_CORE_LIMIT")
-if limit:
-    limit = int(limit)
-    if limit < 1:
-        raise SystemExit("NINJA_CORE_LIMIT must be a positive integer")
-    jobs = min(jobs, limit)
-print(jobs)')"
-  starting=1
-  python3 -B -c "$committed_worker" "$ninja_bin" -C "$OUT" -j "$jobs" "$@" &
-  worker=$!
-  starting=0
-  if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
-  wait "$worker" || build_status=$?
-  worker=""
-  return "$build_status"
-}
-
-verify_apk_producer() {
-  local product_status
-  if [[ "$(git -C "$REPO_ROOT" rev-parse HEAD)" != "$product_commit" ]]; then
-    echo "Product checkout differs from the Android producer commit." >&2
-    return 1
-  fi
-  product_status="$(git -C "$REPO_ROOT" status --porcelain)"
-  if [[ -n "$product_status" ]]; then
-    echo "$1 require a clean product checkout." >&2
-    return 1
-  fi
-  node "$ROOT_DIR/scripts/write-build-identity.mjs" --verify-android-drivers "$product_commit"
-}
-
-trap_build_cancellation
-acquire_source_lock
-if ! grep -q "android" "$CHROMIUM_ROOT/.gclient" 2>/dev/null; then
-  echo ".gclient 没有 target_os android。先："
-  echo "  bash $ROOT_DIR/scripts/enable-android-gclient.sh"
-  echo "  pnpm --filter @gcsa-aegis/browser sync"
-  exit 1
-fi
-
-ninja_bin="$SRC/third_party/ninja/ninja"
-if [[ ! -x "$ninja_bin" ]]; then
-  echo "Missing checkout Ninja executable: $ninja_bin" >&2
-  exit 1
-fi
-if [[ -n "$bundle_profile" ]]; then
-  build_app_bundle
   exit 0
-fi
-
-gn_bin="$SRC/buildtools/linux64/gn"
-if [[ ! -x "$gn_bin" ]]; then
-  echo "Missing checkout GN executable: $gn_bin" >&2
-  exit 1
-fi
-
-if [[ -n "$internal_profile" ]]; then
-  # 内部 DEV / Alpha 构建使用独立输出目录，不进入 package:android 产物路径。
-  OUT="$SRC/out/$(aegis_android_internal_out_name "$internal_profile")"
-  if [[ -n "${OUT_DIR:-}" || -L "$SRC/out" || -L "$OUT" ]]; then
-    echo "内部 Access Options 构建只使用固定的实际输出目录：$OUT" >&2
-    exit 1
-  fi
-  identity_script="$ROOT_DIR/scripts/write-build-identity.mjs"
-  internal_args="$(aegis_android_gn_args <(printf '%s\n' "$committed_args") "internal-$internal_profile" "$host_arch")"
-  ensure_depot_tools_on_path
-  cd "$SRC"
-  internal_args="$("$gn_bin" format --stdin <<< "$internal_args")"
-  internal_apks=(
-    "$OUT/apks/ChromePublic.apk"
-    "$OUT/apks/AegisAccessOptionsTest.apk"
-    "$OUT/apks/ChromiumNetTestSupport.apk"
-  )
-  open_apk_output "${internal_apks[@]}"
-  verify_apk_producer "Internal Android APKs"
-  verified_source="$(python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
-    --product-commit "$product_commit")"
-  printf '%s\n' "$verified_source"
-  export CHROMIUM_SRC="$SRC" AEGIS_IDENTITY_TARGET=android
-  build_input="$identity_dir/build-input.json"
-  build_manifest="$identity_dir/build-manifest.json"
-  archive_apk_build_tree
-  archive_apk_outputs "$build_manifest" "$build_manifest.sha256" "$build_input" "$build_input.sha256"
-  echo "Generating $OUT with internal $internal_profile Access Options…"
-  "$gn_bin" gen "$OUT" --args="$internal_args"
-  aegis_android_verify_gn_args "$OUT" "internal-$internal_profile" "$gn_bin"
-  artifact_flags=()
-  for apk in "${internal_apks[@]}"; do artifact_flags+=(--artifact "$apk"); done
-  node "$identity_script" --phase begin --out-dir "$OUT" --lock "$build_lock" "${artifact_flags[@]}" \
-    --output "$build_input" --product-commit "$product_commit" --android-source-baseline "$verified_source"
-  build_android_targets chrome_public_apk aegis_access_options_test_apk
-  product_status="$(git -C "$REPO_ROOT" status --porcelain)"
-  if [[ "$(git -C "$REPO_ROOT" rev-parse HEAD)" != "$product_commit" || -n "$product_status" ]]; then
-    echo "Internal Android APK source changed during compilation." >&2
-    exit 1
-  fi
-  if ! aegis_android_gn_args_match <(printf '%s\n' "$internal_args") "$OUT/args.gn"; then
-    echo "Internal Android APK GN arguments changed during compilation." >&2
-    exit 1
-  fi
-  aegis_android_verify_gn_args "$OUT" "internal-$internal_profile" "$gn_bin"
-  node "$identity_script" --verify-android-drivers "$product_commit"
-  for apk in "${internal_apks[@]}"; do
-    if [[ -L "$OUT/apks" || -L "$apk" || ! -f "$apk" ]]; then
-      echo "Internal Android build did not produce $apk." >&2
-      exit 1
-    fi
-  done
-  node "$identity_script" --phase finalize --out-dir "$OUT" --lock "$build_lock" "${artifact_flags[@]}" \
-    --input "$build_input" --output "$build_manifest" --product-commit "$product_commit"
-  echo "Internal APK: $OUT/apks/ChromePublic.apk"
-  echo "Instrumentation APK: $OUT/apks/AegisAccessOptionsTest.apk"
-  exit 0
-fi
-if [[ "$OUT" != "$SRC/out/AegisAndroid" || -L "$SRC/out" || -L "$OUT" ]]; then
-  echo "Android 只使用固定的实际输出目录：$SRC/out/AegisAndroid" >&2
-  exit 1
 fi
 ensure_depot_tools_on_path
+
+selected_profile=default
+apk_targets=(chrome_public_apk)
+if [[ -n "$internal_profile" ]]; then
+  selected_profile="internal-$internal_profile"
+  profile_args="$(aegis_android_gn_args <(printf '%s\n' "$committed_args") "$selected_profile" "$host_arch")"
+  apk_targets=(chrome_public_apk aegis_access_options_test_apk)
+else
+  profile_args="$default_args"
+fi
+
 cd "$SRC"
-# GN formats args.gn as it writes it. Generate a fresh graph for the committed profile.
-default_args="$("$gn_bin" format --stdin <<< "$default_args")"
-open_apk_output "$OUT/apks/ChromePublic.apk"
-verify_apk_producer "Default Android APKs"
-verified_source="$(python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android \
-  --product-commit "$product_commit")"
-printf '%s\n' "$verified_source"
-apk="$OUT/apks/ChromePublic.apk"
-build_input="$identity_dir/build-input.json"
-build_manifest="$identity_dir/build-manifest.json"
-identity_script="$ROOT_DIR/scripts/write-build-identity.mjs"
-export CHROMIUM_SRC="$SRC" AEGIS_IDENTITY_TARGET=android
-archive_apk_build_tree
-archive_apk_outputs "$build_manifest" "$build_manifest.sha256" "$build_input" "$build_input.sha256"
+if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
+  # Replace any retained candidate graph from the old shared output before Ninja.
+  android_apk_receipt begin "$SRC" "$OUT" --verified-source "$verified_source"
+  echo "Generating $OUT with $selected_profile…"
+  "$GN" gen "$OUT" --args="$profile_args"
+elif [[ -f "$OUT/build.ninja" ]]; then
+  if ! gn_args_match <(printf '%s\n' "$profile_args") "$OUT/args.gn"; then
+    echo "已有 Android 构建参数与当前配置不同；请先核对并重新生成，禁止沿用旧构建图。" >&2
+    exit 1
+  fi
+else
+  echo "Generating $OUT with $selected_profile…"
+  "$GN" gen "$OUT" --args="$profile_args"
+fi
+if (( has_profile_helper )); then aegis_android_verify_gn_args "$OUT" "$selected_profile" "$GN"; fi
 
-echo "Generating $OUT with aegis-android.gn…"
-"$gn_bin" gen "$OUT" --args="$default_args"
-aegis_android_verify_gn_args "$OUT" default "$gn_bin"
-node "$identity_script" --phase begin --out-dir "$OUT" --lock "$build_lock" \
-  --artifact "$apk" --output "$build_input" --product-commit "$product_commit" \
-  --android-source-baseline "$verified_source"
-
-echo "Building chrome_public_apk at $OUT…"
-build_android_targets chrome_public_apk
-node "$identity_script" --phase finalize --out-dir "$OUT" --lock "$build_lock" \
-  --artifact "$apk" --input "$build_input" --output "$build_manifest" --product-commit "$product_commit"
+echo "Building ${apk_targets[*]} at $OUT…"
+autoninja -C "$OUT" "${apk_targets[@]}"
+if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
+  gn_args_match <(printf '%s\n' "$profile_args") "$OUT/args.gn" || {
+    echo 'Android APK build args changed or differ from the product template.' >&2
+    exit 1
+  }
+  if (( has_profile_helper )); then aegis_android_verify_gn_args "$OUT" "$selected_profile" "$GN"; fi
+  if [[ -n "$internal_profile" ]]; then
+    for apk in "$OUT/apks/ChromePublic.apk" "$OUT/apks/AegisAccessOptionsTest.apk"; do
+      if [[ -L "$OUT/apks" || -L "$apk" || ! -f "$apk" ]]; then
+        echo "Internal Android build did not produce $apk." >&2
+        exit 1
+      fi
+    done
+  fi
+  android_apk_receipt seal "$SRC" "$OUT"
+fi
 echo "APK: $OUT/apks/ChromePublic.apk"
+if [[ -n "$internal_profile" ]]; then
+  echo "Instrumentation APK: $OUT/apks/AegisAccessOptionsTest.apk"
+fi
 ls -lh "$OUT/apks/ChromePublic.apk"

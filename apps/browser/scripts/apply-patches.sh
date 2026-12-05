@@ -13,6 +13,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 ensure_depot_tools_on_path
 
+lock_registered_checkout_for_change
 SRC="$CHROMIUM_ROOT/src"
 PATCH_DIR="${AEGIS_PATCH_DIR:-$ROOT_DIR/patches}"
 SERIES="${AEGIS_SERIES_FILE:-$PATCH_DIR/series}"
@@ -190,7 +191,14 @@ fi
 
 if [[ "${#v8_patch_names[@]}" -gt 0 ]]; then
   V8_SRC="$SRC/v8"
-  if ! git -C "$V8_SRC" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" <<'PY'
+from pathlib import Path
+from runpy import run_path
+import sys
+site = Path(sys.argv[2]).resolve(strict=True)
+run_path(sys.argv[1])['require_patch_v8'](site, site / 'src/v8')
+PY
+  if ! v8_toplevel="$(git -C "$V8_SRC" rev-parse --show-toplevel 2>/dev/null)" || [[ ! "$v8_toplevel" -ef "$V8_SRC" ]]; then
     echo "V8 checkout missing at $V8_SRC — run fetch first." >&2
     exit 1
   fi

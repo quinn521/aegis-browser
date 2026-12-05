@@ -73,6 +73,8 @@ test('the observational check is separate from quality and always summarizes its
   }
   const android = workflow.jobs.android.steps.find(step => step.name === 'Run Android host, pin and release regressions');
   assert.match(android.run, /python3 -B scripts\/ci\/check-android-platform-inputs\.py/u);
+  assert.match(android.run, /^python3 -B apps\/browser\/scripts\/ci\/android_apk_test\.py$/mu);
+  assert.match(android.run, /node apps\/browser\/scripts\/write-build-identity\.mjs --self-test/u);
   assert.match(android.run, /node --test scripts\/ci\/tests\/android-\*\.test\.mjs/u);
   assert.ok(workflow.jobs.android.steps.some(step => step.run === 'pnpm install --frozen-lockfile --ignore-scripts'));
   const ios = workflow.jobs.ios.steps.find(step => step.name === 'Run iOS release and WebExtension contracts');
@@ -85,6 +87,11 @@ test('the observational check is separate from quality and always summarizes its
   ]) assert.ok(ios.run.includes('scripts/release/' + fixture), fixture);
   assert.match(ios.run, /generate-tracker-rules\.mjs --check/u);
   assert.ok(workflow.jobs.ios.steps.some(step => step.run === 'pnpm install --frozen-lockfile --ignore-scripts'));
+  const macos = workflow.jobs.macos.steps.find(step => step.name === 'Run standalone Access and DMG contracts');
+  for (const fixture of ['test_macos_dmg.py', 'test_macos_dmg_delivery.py', 'test_macos_developer_id.py', 'test_macos_stable.py']) {
+    assert.ok(macos.run.includes('scripts/release/' + fixture), fixture);
+  }
+  assert.match(macos.run, /bash scripts\/release\/macos-access-tests\.sh/u);
   for (const [name, job] of [['linux', workflow.jobs.linux], ['windows', workflow.jobs.windows]]) {
     assert.equal(job.uses, './.github/workflows/other-platform-coverage.yml');
     assert.deepEqual(job.with, {lane: name});
@@ -99,6 +106,81 @@ test('the observational check is separate from quality and always summarizes its
   assert.deepEqual(report.needs, ['shell-coverage', 'powershell-coverage']);
   assert.match(report.steps[0].run, /test "\$LINUX_RESULT" = success && test "\$WINDOWS_RESULT" = skipped/u);
   assert.match(report.steps[0].run, /test "\$WINDOWS_RESULT" = success && test "\$LINUX_RESULT" = skipped/u);
+});
+
+test('Android requires all named root fixtures on disposable Ubuntu and rejects skips', () => {
+  const {jobs: {android}} = YAML.parse(readFileSync('.github/workflows/platform-gate.yml', 'utf8'));
+  const ordinary = android.steps.find(step => step.name === 'Run Android host, pin and release regressions');
+  const privileged = android.steps.find(step => step.name === 'Require Android split-account and locked-output regressions');
+  assert.equal(android['runs-on'], 'ubuntu-24.04');
+  assert.equal(privileged.shell, 'bash');
+  assert.equal(privileged.if, undefined);
+  assert.equal(privileged['continue-on-error'], undefined);
+  assert.doesNotMatch(ordinary.run, /\bsudo\b/u);
+  const archive = privileged.run.match(/git archive "\$GITHUB_SHA" -- ([^\n]+) \|\n\s+sudo \/usr\/bin\/tar -x --no-same-owner/u);
+  assert.ok(archive, 'privileged fixtures must come from the tested commit archive');
+  assert.deepEqual(archive[1].split(' '), [
+    'apps/browser/scripts', 'apps/browser/config/source-identity-excludes',
+    'scripts/release', 'scripts/dev/chromium_access_gtests.py',
+  ]);
+  assert.match(privileged.run, /sudo \/usr\/bin\/install -d -m 0755 -- "\$fixture_root\/home"/u);
+  assert.match(privileged.run, /trap 'sudo \/usr\/bin\/rm -rf -- "\$fixture_root"' EXIT/u);
+  execFileSync('bash', ['-n'], {input: privileged.run});
+  const runner = privileged.run.match(/sudo \/usr\/bin\/unshare --mount --propagation private (\/usr\/bin\/env -i[\s\S]+)$/u)?.[1];
+  assert.ok(runner, 'strict test runner must be executed within the privileged step');
+
+  const root = mkdtempSync(join(tmpdir(), 'platform-gate-root-fixtures-'));
+  try {
+    const ci = join(root, 'apps/browser/scripts/ci');
+    const release = join(root, 'scripts/release');
+    mkdirSync(ci, {recursive: true});
+    mkdirSync(release, {recursive: true});
+    mkdirSync(join(root, 'home'));
+    const cipdModule = join(ci, 'android_cipd_test.py');
+    const cipdClasses = `import os
+from pathlib import Path
+import unittest
+class VerifiedSyncRealUidTests(unittest.TestCase):
+    def test_verified_sync_registered_site_with_real_uids(self):
+        self.assertEqual(Path(os.environ['HOME']).resolve(), Path.cwd() / 'home')
+        self.assertTrue(os.access(os.environ['HOME'], os.R_OK | os.X_OK))
+        self.assertNotIn('AEGIS_PLATFORM_GATE_AMBIENT', os.environ)
+
+class DesktopSiteRealUidTests(unittest.TestCase):
+`;
+    writeFileSync(join(ci, 'android_build_snapshot_test.py'), `import unittest
+class SnapshotTests(unittest.TestCase):
+    def test_coordination_and_counter_work_through_bind_aliases_for_a_separate_builder(self): pass
+    def test_distinct_accounts_cannot_change_verified_private_inputs(self): pass
+    def test_real_node_cli_rejects_missing_provider_forged_seal_and_unheld_fd8(self): pass
+`);
+    writeFileSync(join(release, 'test_android_release_matrix.py'), `import unittest
+class DeliveryCommandMatrix(unittest.TestCase):
+    def test_real_uid_legacy_reservation_refuses_cleanup_then_retries_after_admin_migration(self): pass
+`);
+    const desktopCase = 'test_split_owner_build_apply_and_gtests_keep_the_site_lease';
+    for (const [fixture, expected] of [
+      [`    def ${desktopCase}(self): pass\n`, 0],
+      [`    def ${desktopCase}(self): self.skipTest('required fixture skipped')\n`, 1],
+      [`    @unittest.expectedFailure\n    def ${desktopCase}(self): self.fail()\n`, 1],
+      [`    def test_wrong_name(self): pass\n`, 1],
+    ]) {
+      writeFileSync(cipdModule, cipdClasses + fixture);
+      const result = spawnSync('bash', ['-e', '-c', `
+fixture_root=$1
+python_bin="$(command -v python3)"
+node_bin="$(command -v node)"
+${runner}`, 'fixture', root], {
+        encoding: 'utf8',
+        env: {...process.env, AEGIS_PLATFORM_GATE_AMBIENT: 'discard'},
+      });
+      assert.equal(result.status, expected, result.stderr || result.error?.message);
+      assert.match(result.stderr, /Ran 6 tests/u);
+      if (expected) assert.match(result.stderr, /must run and pass without skips/u);
+    }
+  } finally {
+    rmSync(root, {recursive: true, force: true});
+  }
 });
 
 test('the workflow uses the actual merge parent and fails when the trusted base lacks a gate', () => {

@@ -3,8 +3,13 @@ import SwiftUI
 /// Current product usage comes from the same 3X-UI subscription as webpage routing.
 struct AccessUsagePage: View {
     let isPrivate: Bool
+    @EnvironmentObject private var account: AccessAccountSession
     @EnvironmentObject private var subscription: AccessSubscriptionUsageSession
     @ObservedObject private var alphaNodes: AccessAlphaNodeCatalogue
+    @State private var request: String?
+    @State private var grant = ""
+    @State private var grantSaved = false
+    @State private var grantFailed = false
 
     init(isPrivate: Bool, alphaNodes: AccessAlphaNodeCatalogue = .shared) {
         self.isPrivate = isPrivate
@@ -18,8 +23,32 @@ struct AccessUsagePage: View {
                     Label("私密会话不显示普通账户的额度；请在普通窗口查询。", systemImage: "lock")
                         .accessibilityIdentifier("access-usage-private")
                 }
+            } else if account.supportsTCPRoutes {
+                AccessAccountUsageView(session: account)
             } else {
-                if alphaNodes.isConfigured {
+                if alphaNodes.enrollmentResource != nil, alphaNodes.entries.isEmpty {
+                    Section("设备授权") {
+                        if grantSaved {
+                            Text("授权已保存。请完全退出并重新打开 Aegis。")
+                        } else {
+                            if let request { ShareLink(item: request) { Text("分享本机授权请求") } }
+                            SecureField("本机授权码", text: $grant)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button("启用本机配置") {
+                                do {
+                                    try alphaNodes.acceptDeviceGrant(grant)
+                                    grantSaved = true
+                                    grantFailed = false
+                                } catch { grantFailed = true }
+                                grant = ""
+                            }
+                            .disabled(grant.isEmpty || request == nil)
+                            if grantFailed { Text("请核对本机与当前版本的授权码。") }
+                        }
+                    }
+                    .task { request = try? alphaNodes.enrollmentRequest() }
+                } else if alphaNodes.isConfigured {
                     Section("可用连接") {
                         if alphaNodes.entries.isEmpty {
                             Text("暂不可用")

@@ -12,6 +12,7 @@
 		003A1E0D74A540349A8B3E7C /* icon-512.png in Resources */ = {isa = PBXBuildFile; fileRef = 97D5FD3BB7B355F6A9C3BBC9 /* icon-512.png */; };
 		00AF71D8F7205D0D606D680D /* MainFrameNavigationState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56B8E703726B0F24A8FBB8D2 /* MainFrameNavigationState.swift */; };
 		00E93231AE7435980CB5B5D1 /* AccessEmbeddedRealityDialer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20C10BC131ADACB5AA3380EB /* AccessEmbeddedRealityDialer.swift */; };
+		7D931D0B4C40184A69F2BDDF /* AccessExternalBetaEnvelope.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8DFBCBBD12A687D894C8E0E /* AccessExternalBetaEnvelope.swift */; };
 		03260D511FCB04A738F9D49F /* AccessThreeXUIWebEntry.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8125D6AEB6AD1F1B223D1B9 /* AccessThreeXUIWebEntry.swift */; };
 		03A791AF264E6A386C454D69 /* AccessProxyCapabilityPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5906A1EC91BCEE9FBCFFE63C /* AccessProxyCapabilityPresentationTests.swift */; };
 		046436D9AF085D3C39F114C8 /* AccessHTTPConnectParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 096C8DFA33A5AD5DB6D04746 /* AccessHTTPConnectParser.swift */; };
@@ -333,6 +334,7 @@
 		D4108FECB3D2DED44456BD69 /* RegisteredDomain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F854D004C62FE3098042103 /* RegisteredDomain.swift */; };
 		D52CDAFFC1D391D3D1468A1C /* AccessAccountEntitlement.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECBBBF79C916B9D98ED59ED9 /* AccessAccountEntitlement.swift */; };
 		D5FEAE2F2E083C5543A08A26 /* AccessAccountSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68DF45A378A2A00CBA326CA3 /* AccessAccountSession.swift */; };
+		BB446453C0D24A79A9B48867 /* AccessAccountTCPRoutes.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBCBD32627264C6881726268 /* AccessAccountTCPRoutes.swift */; };
 		D6AC975EF2EB3D8D9213D9CA /* BrowserOperations.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83CFEDCC68D7FED0371E6A7E /* BrowserOperations.swift */; };
 		D785DD6FA16B07C963187150 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 9C803F99BFCEF9620B7B294D /* PrivacyInfo.xcprivacy */; };
 		D7A101D820C862EBB3972680 /* AgentKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0958879001F2F7DF98B0CBEA /* AgentKit.framework */; };
@@ -725,6 +727,7 @@
 		68987EA5CADDABC9488D27A8 /* AccessHostDataStoreRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessHostDataStoreRegistry.swift; sourceTree = "<group>"; };
 		68CA4E473918E734EC9A1E48 /* RecordRecoveryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordRecoveryView.swift; sourceTree = "<group>"; };
 		68DF45A378A2A00CBA326CA3 /* AccessAccountSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessAccountSession.swift; sourceTree = "<group>"; };
+		BBCBD32627264C6881726268 /* AccessAccountTCPRoutes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessAccountTCPRoutes.swift; sourceTree = "<group>"; };
 		68E446701B5F847B61CB3995 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		68F5C2D2136ADB70ABA81C8F /* AccessSiteSessionFault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessSiteSessionFault.swift; sourceTree = "<group>"; };
 		6942E2D2B925D41C3E97A2D9 /* pt */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = pt; path = pt.lproj/InfoPlist.strings; sourceTree = "<group>"; };
@@ -962,6 +965,7 @@
 		F67D261112B4F44C70EECBAD /* ms */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ms; path = ms.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		F70AFBEFC3B264B91789FBC0 /* AccessSiteSessionError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessSiteSessionError.swift; sourceTree = "<group>"; };
 		F7FDA58879685EA0D940C579 /* FirebaseInstallPreferencesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FirebaseInstallPreferencesTests.swift; sourceTree = "<group>"; };
+		F8DFBCBBD12A687D894C8E0E /* AccessExternalBetaEnvelope.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessExternalBetaEnvelope.swift; sourceTree = "<group>"; };
 		F8125D6AEB6AD1F1B223D1B9 /* AccessThreeXUIWebEntry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessThreeXUIWebEntry.swift; sourceTree = "<group>"; };
 		F8689B1B38C23556721AA3C3 /* AccessXrayDigestVerifying.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessXrayDigestVerifying.swift; sourceTree = "<group>"; };
 		F9594C0B3C26733D2849ABD0 /* ReadingLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingLibraryView.swift; sourceTree = "<group>"; };
@@ -1556,6 +1560,7 @@
 			children = (
 				ECBBBF79C916B9D98ED59ED9 /* AccessAccountEntitlement.swift */,
 				68DF45A378A2A00CBA326CA3 /* AccessAccountSession.swift */,
+				BBCBD32627264C6881726268 /* AccessAccountTCPRoutes.swift */,
 				13251A4612ABBF216EAFF447 /* AccessAccountUsagePresentation.swift */,
 				0FFDCC53F63E9D3E369DF57B /* AccessAccountUsageRefreshCoordinator.swift */,
 				C2B79C736ADF82E18868CE1B /* AccessAccountUsageView.swift */,
@@ -1578,6 +1583,7 @@
 				31D41ABAFC3BD71A202D11BC /* AccessTestNodeViews.swift */,
 				5B50A15B5EA6602740DA3945 /* AccessTestNodeEditor.swift */,
 				E1BC3C9EC5D9A8F5CF6FF41A /* AccessTestNode.xcstrings */,
+				F8DFBCBBD12A687D894C8E0E /* AccessExternalBetaEnvelope.swift */,
 				F8125D6AEB6AD1F1B223D1B9 /* AccessThreeXUIWebEntry.swift */,
 				0CE69F147725CCB975EFDA4B /* AccessUsagePage.swift */,
 				A71C6CF9E940DE74ED2C5C5B /* AccessUsageSummaryView.swift */,
@@ -2140,13 +2146,16 @@
 				"$(AEGIS_PRIVATE_TEST_SUBSCRIPTION_FILE)",
 				"$(SRCROOT)/scripts/external_beta_nodes.py",
 				"$(AEGIS_EXTERNAL_BETA_NODES_FILE)",
+				"$(AEGIS_INTERNAL_BETA_ENVELOPE_FILE)",
 			);
 			name = "Select private Beta test nodes";
 			outputFileListPaths = (
 			);
 			outputPaths = (
 				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AegisPrivateBetaTestNodes.json",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AegisExternalBetaNodes.sealed",
 				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AegisExternalBetaNodes.json",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AegisInternalBetaNodes.sealed",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
@@ -2358,6 +2367,7 @@
 			files = (
 				D52CDAFFC1D391D3D1468A1C /* AccessAccountEntitlement.swift in Sources */,
 				D5FEAE2F2E083C5543A08A26 /* AccessAccountSession.swift in Sources */,
+				BB446453C0D24A79A9B48867 /* AccessAccountTCPRoutes.swift in Sources */,
 				99AED4C64DE01AA2DA8A5E9E /* AccessAccountUsagePresentation.swift in Sources */,
 				1E14A30CBEA2E3ED5C9EE6C4 /* AccessAccountUsageRefreshCoordinator.swift in Sources */,
 				977CAEE8B502DAB3E58DD8A0 /* AccessAccountUsageView.swift in Sources */,
@@ -2378,6 +2388,7 @@
 				5605CEDA844AB6D0C7B46FA6 /* AccessSubscriptionUsageView.swift in Sources */,
 				E177F2E434D17AE05D898DF2 /* AccessTestNodeViews.swift in Sources */,
 				E8B84191174402DB083F8AFA /* AccessTestNodeEditor.swift in Sources */,
+				7D931D0B4C40184A69F2BDDF /* AccessExternalBetaEnvelope.swift in Sources */,
 				03260D511FCB04A738F9D49F /* AccessThreeXUIWebEntry.swift in Sources */,
 				5DF6C5DD65244348EE137046 /* AccessUsagePage.swift in Sources */,
 				857C11DBFB6FC8DD89F67A46 /* AccessUsageSummaryView.swift in Sources */,
@@ -2878,6 +2889,7 @@
 				AEGIS_PRIVATE_ALPHA_NODES_FILE = /dev/null;
 				AEGIS_PRIVATE_BETA_NODES_FILE = /dev/null;
 				AEGIS_EXTERNAL_BETA_NODES_FILE = /dev/null;
+				AEGIS_INTERNAL_BETA_ENVELOPE_FILE = /dev/null;
 				AEGIS_PRIVATE_TEST_NODE_FILE = /dev/null;
 				AEGIS_PRIVATE_TEST_SUBSCRIPTION_FILE = /dev/null;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
@@ -3139,6 +3151,7 @@
 				AEGIS_PRIVATE_ALPHA_NODES_FILE = /dev/null;
 				AEGIS_PRIVATE_BETA_NODES_FILE = /dev/null;
 				AEGIS_EXTERNAL_BETA_NODES_FILE = /dev/null;
+				AEGIS_INTERNAL_BETA_ENVELOPE_FILE = /dev/null;
 				AEGIS_PRIVATE_TEST_NODE_FILE = /dev/null;
 				AEGIS_PRIVATE_TEST_SUBSCRIPTION_FILE = /dev/null;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
