@@ -256,7 +256,7 @@ def run_owned_process(argv):
         inherited_fds = []
         for fd_var in ('AEGIS_CHROMIUM_SITE_LOCK_FD', 'BASH_XTRACEFD', 'KCOV_BASH_XTRACEFD'):
             raw_fd = os.environ.get(fd_var, '')
-            if raw_fd.isdigit():
+            if raw_fd.isascii() and raw_fd.isdecimal():
                 fd_num = int(raw_fd)
                 if fd_num > 2 and fd_num not in inherited_fds:
                     try:

@@ -46,7 +46,7 @@ def load(browser, enforce_history=False):
         if any(not filters for filters in selections.values()):
             raise ValueError('功能测试选择不能为空：' + name)
     header = Path(browser) / 'overlay/chrome/common/aegis/features.h'
-    declared = set(re.findall(r'BASE_DECLARE_FEATURE\((\w+)\)', header.read_text()))
+    declared = set(re.findall(r'BASE_DECLARE_FEATURE\((\w+)\)', header.read_text(encoding='utf-8')))
     if not declared or not declared <= ids:
         raise ValueError('新增功能开关尚未纳入发行验收清单：' + ', '.join(sorted(declared - ids)))
     if enforce_history:
@@ -98,7 +98,7 @@ VERSION_HEADER = Path('chrome/browser/ui/webui/help/aegis_github_update.h')
 def android_version_header(browser):
     """仅重放真正编入 Android 的版本头，以支持平台独立递增。"""
     patches = browser / 'patches-android'
-    names = [name.strip() for name in (patches / 'series').read_text().splitlines()
+    names = [name.strip() for name in (patches / 'series').read_text(encoding='utf-8').splitlines()
              if name.strip() and not name.lstrip().startswith('#')]
     if not names or not all(re.fullmatch(r'[0-9]{4,}-[\w.-]+\.patch', name) for name in names):
         raise ValueError('Android 活动补丁名称无效')
@@ -120,7 +120,7 @@ def android_version_header(browser):
         path = Path(scratch) / VERSION_HEADER
         if path.is_symlink() or not path.is_file():
             raise ValueError('Android 活动补丁必须生成普通版本头文件')
-        return path.read_text()
+        return path.read_text(encoding='utf-8')
 
 
 def read_version(text):
@@ -137,16 +137,16 @@ def read_version(text):
 def validate_version(src, browser, previous=0, enforce_history=False, platform='desktop', *, android_args=None):
     """按目标平台验证源码、安装元数据及连续构建号。"""
     browser = Path(browser)
-    desktop = (browser / 'overlay' / VERSION_HEADER).read_text()
+    desktop = (browser / 'overlay' / VERSION_HEADER).read_text(encoding='utf-8')
     android = android_version_header(browser)
     expected = android if platform == 'android' else desktop
-    if (Path(src) / VERSION_HEADER).read_text() != expected:
+    if (Path(src) / VERSION_HEADER).read_text(encoding='utf-8') != expected:
         raise ValueError('源码与对应平台的版本头不一致')
     desktop_version, desktop_number, _ = read_version(desktop)
     android_version, android_number, android_label = read_version(android)
-    package = (browser / 'scripts/package.sh').read_text()
+    package = (browser / 'scripts/package.sh').read_text(encoding='utf-8')
     # Android 已使用独立、连续的 200xxxxxxx 编号，不能由产品主版本乘十亿重算。
-    args = (browser / 'args/aegis-android.gn').read_text() if android_args is None else android_args
+    args = (browser / 'args/aegis-android.gn').read_text(encoding='utf-8') if android_args is None else android_args
     code_match = re.search(r'^android_override_version_code = "(\d+)"$', args, re.M)
     code = int(code_match[1]) if code_match else 0
     if not 1 <= code <= 2100000000:

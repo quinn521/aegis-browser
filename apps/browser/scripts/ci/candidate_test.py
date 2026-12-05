@@ -194,10 +194,15 @@ finally:
             old_temp = counter.with_suffix('.json.tmp')
             old_temp.symlink_to(sentinel)
             ci.write_json(counter, {'number': 2})
-            self.assertEqual(json.loads(counter.read_text()), {'number': 2})
+            self.assertEqual(json.loads(counter.read_text(encoding='utf-8')), {'number': 2})
             self.assertFalse(counter.is_symlink())
             self.assertTrue(old_temp.is_symlink())
-            self.assertEqual(sentinel.read_text(), 'preserve')
+            self.assertEqual(sentinel.read_text(encoding='utf-8'), 'preserve')
+            with patch.dict(ci.os.__dict__):
+                ci.os.__dict__.pop('fchmod', None)
+                self.assertFalse(hasattr(ci.os, 'fchmod'))
+                ci.write_json(counter, {'number': 3})
+            self.assertEqual(json.loads(counter.read_text(encoding='utf-8')), {'number': 3})
 
     def test_android_candidate_preserves_one_previous_build_for_operator_retirement(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -629,6 +634,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 self.assertEqual(apply.call_args.args[0], snapshot / 'src')
                 self.assertFalse((src / 'out/AegisAndroid/.aegis-ci').exists())
 
+    @unittest.skipIf(ci.os.name == 'nt', 'Android candidate build uses POSIX Bash profile helper')
     @patch('android_cipd.android_build_uses_private_inputs', return_value=True)
     def test_android_build_keeps_instrumentation_profile_through_verification(self, _):
         with tempfile.TemporaryDirectory() as directory:
@@ -1006,8 +1012,8 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             log.write_text('validated evidence')
             ci.os.link(log, evidence / 'summary.md')
             ci.summary(evidence)
-            self.assertEqual(log.read_text(), 'validated evidence')
-            self.assertIn('Chromium 候选证据', (evidence / 'summary.md').read_text())
+            self.assertEqual(log.read_text(encoding='utf-8'), 'validated evidence')
+            self.assertIn('Chromium 候选证据', (evidence / 'summary.md').read_text(encoding='utf-8'))
 
     def test_candidate_requires_the_same_regular_artifact_after_acceptance(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2259,7 +2265,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 with self.subTest(security_fields=security_fields):
                     ci.write_json(path / 'upstream/latest.json', {'status': 'checked', **security_fields})
                     ci.summary(path)
-                    summary = (path / 'summary.md').read_text()
+                    summary = (path / 'summary.md').read_text(encoding='utf-8')
                     self.assertEqual(warning in summary, unassessed)
                     self.assertEqual('fixture-CVE' in summary, bool(security_fields.get('unresolvedExploited')))
 
@@ -2268,11 +2274,11 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             path = Path(directory)
             ci.write_json(path / 'result.json', {'platform': 'android', 'status': 'failed', 'runtimeAcceptance': 'pending', 'error': 'device missing'})
             ci.summary(path)
-            self.assertIn('device missing', (path / 'summary.md').read_text())
-            self.assertIn('未执行', (path / 'summary.md').read_text())
+            self.assertIn('device missing', (path / 'summary.md').read_text(encoding='utf-8'))
+            self.assertIn('未执行', (path / 'summary.md').read_text(encoding='utf-8'))
 
     def test_upstream_monitor_avoids_stale_branch_and_evidence_cache_growth(self):
-        workflow = (ci.ROOT / '.github/workflows/chromium-upstream.yml').read_text()
+        workflow = (ci.ROOT / '.github/workflows/chromium-upstream.yml').read_text(encoding='utf-8')
         self.assertIn('branches: [main]', workflow)
         self.assertNotIn('codex/ci/chromium-three-platform', workflow)
         self.assertIn('group: chromium-upstream-monitor\n  cancel-in-progress: false', workflow)
@@ -2427,6 +2433,10 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             node_obj, node_sha, node_size = make_tar('20.0.0/node-linux-x64.tar.gz', 'bin/node', '#!/bin/sh\n')
             _, mod_sha, mod_size = make_zip('hash-named-node-modules', 'pkg/index.js', 'export default 1;\n')
             mod_obj = mod_sha
+            cf_bytes = b'#!/bin/sh\necho clang-format\n'
+            cf_sha = hashlib.sha256(cf_bytes).hexdigest()
+            cf_size = len(cf_bytes)
+            (archives / cf_sha).write_bytes(cf_bytes)
             sysroot = dict(snapshots.LINUX_HOST_SYSROOT)
             sys_sha, sys_size = make_sysroot_tar()
             sysroot.update(objectName=sys_sha, sha256=sys_sha, size=sys_size)
@@ -2478,7 +2488,15 @@ deps = {{
         'condition': 'host_os == "linux"',
         'bucket': 'chromium-clang-format',
         'objects': [
-            {{'object_name': 'cf-hash', 'sha256sum': {'9' * 64!r}, 'size_bytes': 99, 'generation': 17}},
+            {{'object_name': 'cf-hash', 'sha256sum': {cf_sha!r}, 'size_bytes': {cf_size}, 'generation': 17,
+              'output_file': 'clang-format'}},
+        ],
+    }},
+    'src/third_party/subresource-filter-ruleset/data': {{
+        'dep_type': 'gcs',
+        'bucket': 'chromium-ruleset',
+        'objects': [
+            {{'object_name': 'ruleset-hash', 'sha256sum': {'9' * 64!r}, 'size_bytes': 99, 'generation': 18}},
         ],
     }},
     {sysroot['destination']!r}: {{
@@ -2497,9 +2515,15 @@ deps = {{
             (src / 'DEPS').write_text(deps_source)
             (src / 'buildtools/linux64-format').mkdir(parents=True)
             (src / 'buildtools/linux64-format/README.chromium').write_text('tracked format readme\n')
+            (src / 'third_party/ninja').mkdir(parents=True)
+            (src / 'third_party/ninja/README.chromium').write_text('tracked ninja readme\n')
+            (src / 'third_party/subresource-filter-ruleset/data').mkdir(parents=True)
+            (src / 'third_party/subresource-filter-ruleset/data/README').write_text('tracked ruleset readme\n')
             (src / '.gitmodules').write_text(
                 '[submodule "third_party/fixture_dep"]\n\tpath = third_party/fixture_dep\n\turl = https://chromium.googlesource.com/dep.git\n')
-            ci.git(src, 'add', 'DEPS', '.gitmodules', 'buildtools/linux64-format/README.chromium')
+            ci.git(
+                src, 'add', 'DEPS', '.gitmodules', 'buildtools/linux64-format/README.chromium',
+                'third_party/ninja/README.chromium', 'third_party/subresource-filter-ruleset/data/README')
             ci.git(src, 'update-index', '--add', '--cacheinfo', f'160000,{v8_rev},v8')
             ci.git(src, 'update-index', '--add', '--cacheinfo', f'160000,{dep_rev},third_party/fixture_dep')
             ci.git(src, 'commit', '-qm', 'chromium base')
@@ -2541,7 +2565,7 @@ deps = {{
             (archives / mod_sha).unlink()
             donor_cache = site / '.gcs-cache'
             donor_cache.mkdir()
-            for digest in (clang_sha, rt_sha, objdump_sha, rust_sha, node_sha, sys_sha):
+            for digest in (clang_sha, rt_sha, objdump_sha, rust_sha, node_sha, cf_sha, sys_sha):
                 shutil.copy2(archives / digest, donor_cache / digest)
 
             with (lock_file.open('rb') as lease,
@@ -2555,8 +2579,32 @@ deps = {{
                 self.assertEqual(roles[clang_obj], 'clang')
                 self.assertEqual(roles[rt_obj], 'clang-runtime')
                 self.assertEqual(roles[objdump_obj], 'llvm-extra')
-                self.assertNotIn('src/buildtools/linux64-format',
+                self.assertEqual(roles['cf-hash'], 'clang-format')
+                self.assertNotIn('src/third_party/subresource-filter-ruleset/data',
                                  {item['destination'] for item in admission['gcsObjects']})
+
+                # Verify CIPD destination holding tracked README.chromium passes snapshot & CIPD inventory guards
+                donor_ninja = src / 'third_party/ninja'
+                (donor_ninja / 'ninja').write_bytes(b'#!/bin/sh\n')
+                (donor_ninja / 'ninja').chmod(0o755)
+                tracked_ninja = cipd._tracked_cipd_subdir_entries(
+                    src, shutil.which('git'), chromium_base, 'src/third_party/ninja', donor_ninja)
+                self.assertEqual(tracked_ninja, ({'README.chromium'}, set()))
+                (donor_ninja / 'README.chromium').write_text('tampered donor readme\n')
+                self.assertIsNone(cipd._tracked_cipd_subdir_entries(
+                    src, shutil.which('git'), chromium_base, 'src/third_party/ninja', donor_ninja))
+                (donor_ninja / 'README.chromium').write_text('tracked ninja readme\n')
+                (donor_ninja / 'ninja').unlink()
+
+                self.assertTrue(snapshots._destination_holds_only_tracked_source(job, 'src/third_party/ninja'))
+                self.assertTrue(snapshots._destination_holds_only_tracked_source(job, 'src/buildtools/linux64-format'))
+                staged_ninja = root / 'staged-ninja'
+                staged_ninja.mkdir(mode=0o700)
+                (staged_ninja / 'ninja').write_bytes(b'#!/bin/sh\n')
+                (staged_ninja / 'ninja').chmod(0o700)
+                snapshots._merge_staged_tool_directory(staged_ninja, job / 'src/third_party/ninja', reserve=0)
+                self.assertTrue((job / 'src/third_party/ninja/ninja').is_file())
+                self.assertTrue((job / 'src/third_party/ninja/README.chromium').is_file())
 
                 private_stat = (job / 'src').stat()
                 origin = {
@@ -2587,6 +2635,11 @@ deps = {{
                 self.assertTrue((sysroot_dir / 'usr/include/stdio.h').samefile(sysroot_dir / 'usr/include/stdio_alias.h'))
                 self.assertTrue((job / 'src/third_party/node/node_modules/pkg/index.js').is_file())
                 self.assertTrue((job / 'src/third_party/llvm-build/Release+Asserts/bin/llvm-objdump').is_file())
+                clang_format_bin = job / 'src/buildtools/linux64-format/clang-format'
+                self.assertTrue(clang_format_bin.is_file())
+                if ci.os.name != 'nt':
+                    self.assertTrue(bool(clang_format_bin.stat().st_mode & 0o100))
+                self.assertTrue((job / 'src/buildtools/linux64-format/README.chromium').is_file())
 
                 # Re-running private deps check after GCS extraction still succeeds.
                 ci.verify_android_private_deps(

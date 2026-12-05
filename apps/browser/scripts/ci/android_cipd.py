@@ -2074,6 +2074,54 @@ def run_staging_tool(argv, output, reserve):
     require_free_space(parent, reserve)
 
 
+def _tracked_cipd_subdir_entries(source, git, source_head, subdir, directory):
+    if not subdir.startswith('src/') or not (source / '.git').exists():
+        return None
+    rel_prefix = subdir.removeprefix('src/')
+    query = source_query(source, git)
+    raw_tree = query('ls-tree', '-rz', source_head, '--', rel_prefix, raw=True)
+    tracked_files = set()
+    tracked_dirs = set()
+    crlf_query = None
+    for row in (item for item in raw_tree.split(b'\0') if item):
+        meta, rel_bytes = row.split(b'\t', 1)
+        mode, kind, oid = meta.split()
+        full_rel = os.fsdecode(rel_bytes)
+        if kind != b'blob' or not full_rel.startswith(rel_prefix + '/'):
+            return None
+        sub_rel = Path(full_rel).relative_to(rel_prefix).as_posix()
+        disk_path = directory / sub_rel
+        try:
+            st = disk_path.lstat()
+        except OSError:
+            return None
+        expected_blob = query('cat-file', 'blob', oid.decode('ascii'), raw=True)
+        if mode == b'120000':
+            if not stat.S_ISLNK(st.st_mode) or os.fsencode(os.readlink(disk_path)) != expected_blob:
+                return None
+        elif mode in (b'100644', b'100755'):
+            if not stat.S_ISREG(st.st_mode) or bool(st.st_mode & stat.S_IXUSR) != (mode == b'100755'):
+                return None
+            with installed_regular_file(disk_path, st, 'Modified tracked file in CIPD directory') as stream:
+                actual_bytes = stream.read()
+            if actual_bytes != expected_blob:
+                if crlf_query is None:
+                    with committed_git_query(query, source_head) as cq:
+                        expanded = committed_crlf_bytes(cq, full_rel, oid)
+                else:
+                    expanded = None
+                if expanded is None or actual_bytes != expanded:
+                    return None
+        else:
+            return None
+        tracked_files.add(sub_rel)
+        for parent in Path(sub_rel).parents:
+            parent_str = parent.as_posix()
+            if parent_str != '.':
+                tracked_dirs.add(parent_str)
+    return tracked_files, tracked_dirs
+
+
 def verify_installation(source, site, profile, chromium_commit, expected_head, pins, required,
                         archives, git, cipd, staging, *, reserve=None):
     dawn_inputs = (site / DAWN / '.git', site / DAWN / 'DEPS') if 'dawn' in pins else ()
@@ -2139,9 +2187,25 @@ def verify_installation(source, site, profile, chromium_commit, expected_head, p
             # An extra installed directory can resolve an otherwise dangling link.
             installed = snapshots[subdir]
             private_entries = directory_snapshot(private_dir)
-            if (private_entries.keys() != installed.keys() or
-                    any(stat.S_IFMT(entry[2]) != stat.S_IFMT(installed[name][2])
-                        for name, entry in private_entries.items())):
+            inventory_ok = (
+                private_entries.keys() <= installed.keys()
+                and all(stat.S_IFMT(entry[2]) == stat.S_IFMT(installed[name][2])
+                        for name, entry in private_entries.items())
+            )
+            if inventory_ok and private_entries.keys() != installed.keys():
+                tracked = _tracked_cipd_subdir_entries(source, git, source_head, subdir, directory)
+                if tracked is None:
+                    inventory_ok = False
+                else:
+                    tracked_files, tracked_dirs = tracked
+                    extra = installed.keys() - private_entries.keys()
+                    expected_extra = tracked_files | (tracked_dirs - private_entries.keys())
+                    inventory_ok = (
+                        not (tracked_files & private_entries.keys())
+                        and extra == expected_extra
+                        and all(stat.S_ISDIR(installed[d][2]) for d in (tracked_dirs - private_entries.keys()))
+                    )
+            if not inventory_ok:
                 raise ValueError(f'Unexpected installed package inventory: {directory}')
         # Raw CIPD clients can run outside the sync wrapper. Detect changes across the whole scan.
         for subdir, before in snapshots.items():

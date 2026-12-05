@@ -59,8 +59,9 @@ def replace_file(path, content):
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.')
     temporary = Path(name)
     try:
-        os.fchmod(fd, 0o644)
         with os.fdopen(fd, 'wb') as stream:
+            if hasattr(os, 'fchmod'):
+                os.fchmod(stream.fileno(), 0o644)
             stream.write(content)
         temporary.replace(path)
     finally:
@@ -1265,6 +1266,8 @@ def _gcs_role_for_object(destination, object_name, node_destinations, host_sysro
             return role
     if destination == host_sysroot['destination']:
         return host_sysroot['role']
+    if destination == 'src/buildtools/linux64-format':
+        return 'clang-format'
     if destination == 'src/third_party/rust-toolchain':
         return 'rust'
     if destination == 'src/third_party/llvm-build/Release+Asserts':
@@ -1291,6 +1294,7 @@ def _selected_gcs_objects_from_deps(deps_text, profile_vars, excluded_deps, node
     allowed_destinations = {
         'src/third_party/llvm-build/Release+Asserts',
         'src/third_party/rust-toolchain',
+        'src/buildtools/linux64-format',
         *node_destinations.values(),
         host_sysroot['destination'],
     }
@@ -1635,6 +1639,14 @@ class _GcsHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _is_executable_payload(path, item, *, source_mode=0, meta_executable=False):
+    if meta_executable or bool(source_mode & 0o100) or item.get('role') == 'clang-format':
+        return True
+    with path.open('rb') as stream:
+        magic = stream.read(4)
+    return magic == b'\x7fELF' or magic.startswith(b'#!')
+
+
 def _stage_gcs_archive(item, donor_site, archives, staged_archive, *, reserve, job):
     from android_cipd import require_free_space, stream_digest
     from android_build_snapshot import open_directories, open_directory, open_regular
@@ -1644,8 +1656,10 @@ def _stage_gcs_archive(item, donor_site, archives, staged_archive, *, reserve, j
     output_file = _validate_gcs_output_file(item.get('outputFile'))
     expected_size = item['size']
     expected_sha = item['sha256']
+    source_mode = 0
 
     def copy_from_fd(dir_fd, names):
+        nonlocal source_mode
         for name in dict.fromkeys(names):
             try:
                 src_stream = open_regular(name, parent=dir_fd)
@@ -1655,6 +1669,7 @@ def _stage_gcs_archive(item, donor_site, archives, staged_archive, *, reserve, j
                 entry = os.fstat(src_stream.fileno())
                 if entry.st_size != expected_size:
                     raise ValueError(f"GCS archive size mismatch for {item['destination']}")
+                source_mode = entry.st_mode
                 require_free_space(job, reserve, incoming=expected_size)
                 with staged_archive.open('wb') as dst_stream:
                     actual_sha = stream_digest(src_stream, dst_stream, size=expected_size).hex()
@@ -1670,7 +1685,7 @@ def _stage_gcs_archive(item, donor_site, archives, staged_archive, *, reserve, j
         with open_directory(archives_root) as archives_fd:
             if not copy_from_fd(archives_fd, archive_candidates):
                 raise ValueError(f"Missing GCS archive for {item['destination']} ({item['objectName']})")
-        return
+        return _is_executable_payload(staged_archive, item, source_mode=source_mode)
 
     donor_names = (
         *((output_file, f'.{output_file}') if output_file else ()),
@@ -1685,19 +1700,19 @@ def _stage_gcs_archive(item, donor_site, archives, staged_archive, *, reserve, j
         except (FileNotFoundError, ValueError):
             dest_fd = None
         if dest_fd is not None and copy_from_fd(dest_fd, donor_names):
-            return
+            return _is_executable_payload(staged_archive, item, source_mode=source_mode)
         try:
             cache_fd = open_directories(stack, donor_fd, ('.gcs-cache',))
         except (FileNotFoundError, ValueError):
             cache_fd = None
         if cache_fd is not None and copy_from_fd(cache_fd, (expected_sha,)):
-            return
+            return _is_executable_payload(staged_archive, item, source_mode=source_mode)
 
     user_cache = Path.home() / '.cache/aegis-gcs'
     if user_cache.is_dir() and not user_cache.is_symlink():
         with open_directory(user_cache.resolve(strict=True)) as user_cache_fd:
             if copy_from_fd(user_cache_fd, (expected_sha, safe_object)):
-                return
+                return _is_executable_payload(staged_archive, item, source_mode=source_mode)
 
     bucket = urllib.parse.quote(item['bucket'], safe='')
     obj_path = urllib.parse.quote(item['objectName'], safe='/')
@@ -1707,9 +1722,11 @@ def _stage_gcs_archive(item, donor_site, archives, staged_archive, *, reserve, j
         raise ValueError(f'Disallowed GCS download URL: {url}')
     digest = hashlib.sha256()
     written = 0
+    meta_exec = False
     opener = urllib.request.build_opener(_GcsHttpsRedirectHandler())
     # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
     with opener.open(url, timeout=300) as response, staged_archive.open('wb') as dst_stream:  # nosec B310
+        meta_exec = response.headers.get('x-goog-meta-executable') == '1'
         while chunk := response.read(1024 * 1024):
             written += len(chunk)
             if written > expected_size:
@@ -1721,6 +1738,7 @@ def _stage_gcs_archive(item, donor_site, archives, staged_archive, *, reserve, j
         raise ValueError(f"GCS archive size mismatch for {item['destination']}")
     if digest.hexdigest() != expected_sha:
         raise ValueError(f"GCS archive SHA-256 mismatch for {item['destination']}")
+    return _is_executable_payload(staged_archive, item, meta_executable=meta_exec)
 
 
 def _validate_archive_links_in_memory(archive_links, object_name):
@@ -1791,7 +1809,8 @@ def _copy_stream_with_reserve(src_stream, dst_stream, *, job, reserve, require_f
         dst_stream.write(chunk)
 
 
-def _extract_verified_gcs_archive(archive_path, target_dir, object_name, *, reserve, job, output_file=None):
+def _extract_verified_gcs_archive(
+        archive_path, target_dir, object_name, *, reserve, job, output_file=None, executable=False):
     from android_cipd import require_free_space, staging_space
 
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -1920,7 +1939,7 @@ def _extract_verified_gcs_archive(archive_path, target_dir, object_name, *, rese
         with archive_path.open('rb') as src_stream, out_path.open('xb') as dst_stream:
             _copy_stream_with_reserve(
                 src_stream, dst_stream, job=job, reserve=reserve, require_free_space=require_free_space)
-        out_path.chmod(0o600)
+        out_path.chmod(0o700 if executable else 0o600)
         require_free_space(job, reserve)
         return
 
@@ -1957,12 +1976,13 @@ def verify_android_private_gcs(job, *, admission, browser=BROWSER, product_commi
         for index, item in enumerate(admission['gcsObjects']):
             staged_archive = staging_root / f'archive-{index}'
             staging_space(staging_root, reserve, entries=1)
-            _stage_gcs_archive(item, donor_site, archives, staged_archive, reserve=reserve, job=job)
+            is_executable = _stage_gcs_archive(
+                item, donor_site, archives, staged_archive, reserve=reserve, job=job)
             require_free_space(job, reserve)
             dest_dir = private_member(job, Path(item['destination']), reserve=reserve)
             _extract_verified_gcs_archive(
                 staged_archive, dest_dir, item['objectName'],
-                reserve=reserve, job=job, output_file=item.get('outputFile'))
+                reserve=reserve, job=job, output_file=item.get('outputFile'), executable=bool(is_executable))
             staged_archive.unlink(missing_ok=True)
 
     payloads = {destination: payload_digest(job, [destination]) for destination in sorted(destinations)}
@@ -2322,7 +2342,7 @@ def mac_product_version(src, browser, previous):
     values = version.split(".")
     label = f'kProductVersionLabel[] = "Ver {values[0]}.{values[1]} ({number:03d})";'
     if (label.encode() not in current or number <= previous or
-            "${AEGIS_PACKAGE_VERSION:-" + version + "}" not in (browser / "scripts/package.sh").read_text()):
+            "${AEGIS_PACKAGE_VERSION:-" + version + "}" not in (browser / "scripts/package.sh").read_text(encoding='utf-8')):
         raise ValueError("Mac 打包版本或递增号无效")
     return version, number
 
@@ -2460,7 +2480,7 @@ def build(name, evidence, *, mac_upstream=False):
         site = android_candidate_site(src) if name == 'android' else src.parent
         if not (src / 'BUILD.gn').is_file() or not (site / '.gclient').is_file():
             raise ValueError('需要独立、已同步依赖的 Chromium 候选源码')
-        report = json.loads((evidence / ('mac/latest.json' if mac_upstream else 'upstream/latest.json')).read_text())
+        report = json.loads((evidence / ('mac/latest.json' if mac_upstream else 'upstream/latest.json')).read_text(encoding='utf-8'))
         minimum = max(30, int(config.get('minFreeGiB', 100)))
         lock = site / '.aegis-ci-lock'
         ci_dir = str(Path(__file__).resolve().parent)
@@ -2581,7 +2601,7 @@ def build(name, evidence, *, mac_upstream=False):
                 out.mkdir(parents=True, exist_ok=True)
                 tracking.mkdir(parents=True, exist_ok=True)
                 counter = tracking / 'build-number.json'
-                previous = json.loads(counter.read_text())['number'] if counter.exists() else 0
+                previous = json.loads(counter.read_text(encoding='utf-8'))['number'] if counter.exists() else 0
                 if private_inputs:
                     guards = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
                     durable_counter = guards['android_counter_path'](site)
@@ -2642,9 +2662,9 @@ def build(name, evidence, *, mac_upstream=False):
                             ['bash', profile_script, '--default-args', template_input, host_arch], src,
                             evidence / 'gn-profile-template.log', evidence, minimum, stdout_path=template_result,
                             supervisor=supervisor)
-                        gn_args = template_result.read_text()
+                        gn_args = template_result.read_text(encoding='utf-8')
                     else:
-                        gn_args = template.read_text()
+                        gn_args = template.read_text(encoding='utf-8')
                     gn_args = re.sub(r'^use_siso\s*=.*$', '', gn_args, flags=re.M)
                     expected_args = gn_args + '\nuse_siso = false\nv8_enable_memory_corruption_api = false\n'
                     if name == 'android':
@@ -2740,7 +2760,7 @@ def build(name, evidence, *, mac_upstream=False):
                         **run_kwargs)
                     if receipt.is_symlink():
                         raise ValueError('验收回执必须是本次证据目录内的普通文件')
-                    accepted = json.loads(receipt.read_text())
+                    accepted = json.loads(receipt.read_text(encoding='utf-8'))
                     validate_receipt(accepted, result['artifactSha256'], run_id, baseline.get('androidDependenciesSha256'))
                     for key in ('productCommit', 'productVersion', 'sourceTree', 'v8Tree'):
                         if accepted.get(key) != baseline[key]:
@@ -2781,7 +2801,7 @@ def summary(evidence):
     lines = ['# Chromium 候选证据', '']
     upstream = evidence / 'upstream/latest.json'
     if upstream.exists():
-        report = json.loads(upstream.read_text())
+        report = json.loads(upstream.read_text(encoding='utf-8'))
         lines += [f"官方采集：{report.get('status')}；错误：{len(report.get('errors', []))}", '']
         for name, pin in report.get('candidates', {}).items():
             lines.append(f"- {name}：{pin['version']}（{pin['commit']}）")
@@ -2791,7 +2811,7 @@ def summary(evidence):
             lines.append('- 尚未验证安装修复：' + ', '.join(entry['cves']))
     state = evidence / 'result.json'
     if state.exists():
-        result = json.loads(state.read_text())
+        result = json.loads(state.read_text(encoding='utf-8'))
         lines += ['', f"平台：{result['platform']}；阶段：{result['status']}",
                   f"实际运行验收：{result['runtimeAcceptance']}；正式发布：未执行。"]
         if result.get('androidToolchainAttestation') == 'pending':

@@ -449,6 +449,69 @@ def copy_generated_files(root, job, admission, reserve):
             staged.rename(target)
 
 
+def _destination_holds_only_tracked_source(job, rel_path):
+    target = job / rel_path
+    if target.parent.resolve() != target.parent:
+        return False
+    if not os.path.lexists(target):
+        return True
+    rel_posix = Path(rel_path).as_posix()
+    if (not rel_posix.startswith('src/') or target.is_symlink() or not target.is_dir()
+            or target.resolve() != target or not (job / 'src/.git').exists()):
+        return False
+    sub_prefix = rel_posix.removeprefix('src/')
+    raw = snapshot_git(job / 'src', 'ls-tree', '-rz', 'HEAD', '--', sub_prefix)
+    tracked_files = set()
+    tracked_dirs = set()
+    for row in (item for item in raw.split(b'\0') if item):
+        meta, path_bytes = row.split(b'\t', 1)
+        _, kind, _ = meta.split()
+        full_rel = os.fsdecode(path_bytes)
+        if kind != b'blob' or not full_rel.startswith(sub_prefix + '/'):
+            return False
+        sub_rel = Path(full_rel).relative_to(sub_prefix).as_posix()
+        tracked_files.add(sub_rel)
+        for parent in Path(sub_rel).parents:
+            if parent.as_posix() != '.':
+                tracked_dirs.add(parent.as_posix())
+    if not tracked_files:
+        return False
+    actual_files = set()
+    actual_dirs = set()
+    pending = list(target.iterdir())
+    while pending:
+        item = pending.pop()
+        sub_rel = item.relative_to(target).as_posix()
+        st = item.lstat()
+        if stat.S_ISDIR(st.st_mode):
+            actual_dirs.add(sub_rel)
+            pending.extend(item.iterdir())
+        else:
+            actual_files.add(sub_rel)
+    return actual_files == tracked_files and actual_dirs == tracked_dirs
+
+
+def _merge_staged_tool_directory(staged_dir, target_dir, *, reserve):
+    target_dir.chmod(0o700)
+    for child in sorted(staged_dir.iterdir()):
+        dest = target_dir / child.name
+        child_stat = child.lstat()
+        if stat.S_ISDIR(child_stat.st_mode):
+            if os.path.lexists(dest):
+                dest_stat = dest.lstat()
+                if not stat.S_ISDIR(dest_stat.st_mode):
+                    raise ValueError(f'Private CIPD directory collides with tracked source file: {dest}')
+                _merge_staged_tool_directory(child, dest, reserve=reserve)
+            else:
+                staging_space(target_dir, reserve, entries=1)
+                child.rename(dest)
+        else:
+            if os.path.lexists(dest):
+                raise ValueError(f'Private CIPD file collides with tracked source entry: {dest}')
+            staging_space(target_dir, reserve, entries=1)
+            child.rename(dest)
+
+
 def create_snapshot(site, parent, *, profile='apk', minimum_free_gib=80, admission=None, descriptor=8):
     """Return a retained private copy. Callers must verify it before compiling."""
     site = Path(site).resolve(strict=True)
@@ -486,8 +549,7 @@ def create_snapshot(site, parent, *, profile='apk', minimum_free_gib=80, admissi
         copy_source(source, job / 'src', reserve=reserve, lineages=lineages, dependencies=dependencies,
                     source_fd=root, expected_head=donor_head)
         for path in payloads:
-            target = job / path
-            if target.parent.resolve() != target.parent or os.path.lexists(target):
+            if not _destination_holds_only_tracked_source(job, path):
                 raise ValueError(f'Tracked source overlaps a private tool destination: {path}')
         copy_generated_files(root, job, admission, reserve)
         copy_regular('.gclient', job / '.gclient', reserve=reserve, parent=site_fd)
@@ -1650,7 +1712,7 @@ def verify_private_inputs(job, site, verified, profile):
     sealed_tools = {}
     for relative in roots:
         target = job / relative
-        if target.parent.resolve() != target.parent or os.path.lexists(target):
+        if not _destination_holds_only_tracked_source(job, relative):
             raise ValueError(f'Expected an empty private CIPD destination: {target}')
     reference = os.environ.get('AEGIS_ANDROID_CIPD_ARCHIVES')
     client = private_cipd_client()
@@ -1682,9 +1744,15 @@ def verify_private_inputs(job, site, verified, profile):
         for relative in sorted(roots):
             if any(parent in roots for parent in relative.parents):
                 continue
-            target = private_member(job, relative, reserve=reserve)
-            staging_space(target.parent, reserve, entries=1)
-            (tools / relative).rename(target)
+            existing_target = job / relative
+            if os.path.lexists(existing_target):
+                if not _destination_holds_only_tracked_source(job, relative):
+                    raise ValueError(f'Expected an empty private CIPD destination: {existing_target}')
+                _merge_staged_tool_directory(tools / relative, existing_target, reserve=reserve)
+            else:
+                target = private_member(job, relative, reserve=reserve)
+                staging_space(target.parent, reserve, entries=1)
+                (tools / relative).rename(target)
     require_free_space(job, reserve)
     gcs_reference = os.environ.get('AEGIS_ANDROID_GCS_ARCHIVES')
     gcs = driver['verify_android_private_gcs'](job, admission=admission, browser=browser,

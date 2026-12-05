@@ -43,5 +43,42 @@ try:
         raise OSError(error, os.strerror(error))
 finally:
     os.close(site)
+
+git_marker = root / "src/.git/aegis-android-sync-architecture"
+if os.path.lexists(git_marker) and guards["site_registration"](root, android=False) is not None:
+    import tempfile
+    marker_stat = git_marker.lstat()
+    if not stat.S_ISREG(marker_stat.st_mode):
+        raise SystemExit(f"Expected a regular sync architecture record at {git_marker}")
+    record = git_marker.read_text(encoding="ascii")
+    site_marker = root / ".aegis-android-sync-architecture"
+    try:
+        fd, temp_name = tempfile.mkstemp(prefix=".sync-architecture.", dir=root)
+        try:
+            os.fchmod(fd, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = None
+                handle.write(record)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_name, site_marker)
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
+            raise
+    except PermissionError:
+        fd = os.open(site_marker, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            meta = os.fstat(handle.fileno())
+            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                raise SystemExit("Registered Android sync architecture marker must be a single-link regular file")
+            handle.write(record)
+            handle.flush()
+            os.fsync(handle.fileno())
+
 print("Rotated src and retained the previous checkout at src.next")
 PY
