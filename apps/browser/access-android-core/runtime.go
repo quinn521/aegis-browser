@@ -283,7 +283,8 @@ func validEndpoint(fields map[string]json.RawMessage) (string, bool) {
 }
 
 func validDialHost(host string) bool {
-	if host == "" || len(host) > 253 {
+	name := strings.TrimSuffix(host, ".")
+	if host == "" || len(host) > 253 || isReservedXrayDomain(name) {
 		return false
 	}
 	for _, r := range host {
@@ -292,6 +293,12 @@ func validDialHost(host string) bool {
 		}
 	}
 	return true
+}
+
+// Xray VLESS and VMess outbounds rewrite these in-band domains into Mux or
+// reverse-proxy commands instead of dialing a TCP destination.
+func isReservedXrayDomain(name string) bool {
+	return strings.EqualFold(name, "v1.mux.cool") || strings.EqualFold(name, "v1.rvs.cool")
 }
 
 func nonemptyString(raw json.RawMessage) bool {

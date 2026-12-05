@@ -177,11 +177,53 @@ func TestLoopbackReservesRetiredFixedPortAfterOrderlyClose(t *testing.T) {
 	if err := client.CloseWrite(); err != nil {
 		t.Fatal(err)
 	}
-	first.listener.sessions.Wait()
+	waitLoopbackIdle(t, first.listener)
 	assertLoopbackStatus(t, first.revokeLoopback(), statusOK)
 	assertLoopbackStatus(t, next.prepareLoopback(loopbackHTTP, uint16(port)), statusCoreError)
 	assertLoopbackStatus(t, first.close(), statusOK)
 	assertLoopbackStatus(t, next.prepareLoopback(loopbackHTTP, uint16(port)), port)
+}
+
+func waitLoopbackIdle(t *testing.T, listener *loopback) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		listener.mu.Lock()
+		active := len(listener.connections)
+		listener.mu.Unlock()
+		if active == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("listener still held %d active connections", active)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+type failingDialRuntime struct {
+	echoLoopbackRuntime
+}
+
+func (*failingDialRuntime) Dial(string, int) (int64, error) {
+	return 0, errors.New("dial failed")
+}
+
+func TestLoopbackHTTPDialFailureCompletes502WithUnreadBody(t *testing.T) {
+	core := &coreInstance{runtime: &failingDialRuntime{}}
+	t.Cleanup(func() { core.close() })
+	port := core.prepareLoopback(loopbackHTTP, 0)
+	if port <= 0 {
+		t.Fatalf("prepare loopback returned %d", port)
+	}
+	assertLoopbackStatus(t, core.activateLoopback(time.Minute), statusOK)
+	client := dialLoopback(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	writeHTTPFixture(t, client, "POST http://example.test/ HTTP/1.1\r\nHost: example.test\r\nContent-Length: 4\r\n\r\nbody")
+	reader := bufio.NewReader(client)
+	readHTTPFixtureResponse(t, reader, 502)
+	if n, err := reader.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("expected orderly closure after 502, read %d and %v", n, err)
+	}
 }
 
 func TestLoopbackExpiryAndBindFailure(t *testing.T) {
@@ -219,6 +261,8 @@ func TestLoopbackRejectsUnsupportedRequests(t *testing.T) {
 		"HTTP HTTPS scheme":                  {loopbackHTTP, "GET https://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n", "HTTP/1.1 400 "},
 		"HTTP userinfo":                      {loopbackHTTP, "GET http://user@example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n", "HTTP/1.1 400 "},
 		"HTTP empty port":                    {loopbackHTTP, "GET http://example.test:/ HTTP/1.1\r\nHost: example.test\r\n\r\n", "HTTP/1.1 400 "},
+		"HTTP reserved Xray mux target":      {loopbackHTTP, "GET http://v1.mux.cool/ HTTP/1.1\r\nHost: v1.mux.cool\r\n\r\n", "HTTP/1.1 400 "},
+		"HTTP reserved Xray rvs target":      {loopbackHTTP, "GET http://V1.RVS.COOL./ HTTP/1.1\r\nHost: V1.RVS.COOL.\r\n\r\n", "HTTP/1.1 400 "},
 		"HTTP fragment":                      {loopbackHTTP, "GET http://example.test/path#fragment HTTP/1.1\r\nHost: example.test\r\n\r\n", "HTTP/1.1 400 "},
 		"HTTP upgrade":                       {loopbackHTTP, "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\n\r\n", "HTTP/1.1 400 "},
 		"HTTP unknown expectation":           {loopbackHTTP, "POST http://example.test/ HTTP/1.1\r\nHost: example.test\r\nExpect: other\r\n\r\n", "HTTP/1.1 417 "},
@@ -237,13 +281,16 @@ func TestLoopbackRejectsUnsupportedRequests(t *testing.T) {
 		"CONNECT missing Host":   {loopbackHTTP, "CONNECT example.test:443 HTTP/1.1\r\n\r\n", "HTTP/1.1 400 "},
 		"CONNECT invalid Host":   {loopbackHTTP, "CONNECT example.test:443 HTTP/1.1\r\nHost: bad host\r\n\r\n", "HTTP/1.1 400 "},
 		"CONNECT duplicate Host": {loopbackHTTP, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nHost: other.test:443\r\n\r\n", "HTTP/1.1 400 "},
+		"CONNECT reserved Xray mux target": {loopbackHTTP,
+			"CONNECT v1.mux.cool:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n", ""},
 		"HTTP body": {loopbackHTTP,
 			"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1\r\n\r\nx", ""},
 		"oversized HTTP header": {loopbackHTTP, "CONNECT example.test:443 HTTP/1.1\r\nX-Large: " +
 			strings.Repeat("x", maxLoopbackHeader) + "\r\n\r\n", ""},
-		"SOCKS5 authentication": {loopbackSOCKS5, "\x05\x01\x02", "\x05\xff"},
-		"SOCKS5 UDP":            {loopbackSOCKS5, "\x05\x01\x00\x05\x03\x00\x01", "\x05\x00\x05\x07"},
-		"SOCKS5 unknown type":   {loopbackSOCKS5, "\x05\x01\x00\x05\x01\x00\x02", "\x05\x00\x05\x08"},
+		"SOCKS5 authentication":           {loopbackSOCKS5, "\x05\x01\x02", "\x05\xff"},
+		"SOCKS5 UDP":                      {loopbackSOCKS5, "\x05\x01\x00\x05\x03\x00\x01", "\x05\x00\x05\x07"},
+		"SOCKS5 unknown type":             {loopbackSOCKS5, "\x05\x01\x00\x05\x01\x00\x02", "\x05\x00\x05\x08"},
+		"SOCKS5 reserved Xray mux target": {loopbackSOCKS5, "\x05\x01\x00\x05\x01\x00\x03\x0bv1.mux.cool\x01\xbb", "\x05\x00\x05\x01"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			input := bufio.NewReaderSize(strings.NewReader(fixture.request), maxLoopbackHeader)

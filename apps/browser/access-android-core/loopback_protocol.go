@@ -268,7 +268,7 @@ func writeSOCKS5Status(output io.Writer, code byte) error {
 
 func connectTarget(host string, port uint16) (loopbackTarget, bool) {
 	name := strings.TrimSuffix(host, ".")
-	if port == 0 || name == "" || len(name) > 253 {
+	if port == 0 || name == "" || len(name) > 253 || isReservedXrayDomain(name) {
 		return loopbackTarget{}, false
 	}
 	if address, err := netip.ParseAddr(host); err == nil {

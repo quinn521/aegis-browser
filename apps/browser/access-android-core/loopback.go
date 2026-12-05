@@ -253,7 +253,9 @@ func (l *loopback) serve(conn *net.TCPConn) {
 	}
 	stream, err := l.core.dial(request.target.host, int(request.target.port))
 	if err != nil {
-		l.protocol.reply(conn, false)
+		if l.protocol.reply(conn, false) == nil && l.protocol == loopbackHTTP {
+			finishForwardHTTP(conn, false)
+		}
 		return
 	}
 	defer l.core.closeStream(stream)

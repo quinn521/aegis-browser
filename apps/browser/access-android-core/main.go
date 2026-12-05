@@ -156,8 +156,8 @@ func AegisAndroidCoreCloseStream(id C.uint64_t, stream C.int64_t) C.int {
 }
 
 // AegisAndroidCorePrepareLoopback reserves one paused 127.0.0.1 listener on
-// a running core. Zero selects an OS-assigned port. The return is the actual
-// positive port or a negative status.
+// a running core. Zero selects an OS-assigned port; SOCKS5 admits only zero
+// or port 10806. The return is the actual positive port or a negative status.
 //
 //export AegisAndroidCorePrepareLoopback
 func AegisAndroidCorePrepareLoopback(id C.uint64_t, protocol C.int, requestedPort C.uint16_t) C.int {
