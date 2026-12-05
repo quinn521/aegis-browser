@@ -72,7 +72,7 @@ jobs:
     needs: plan
     if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.required), 'android') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -146,6 +146,30 @@ jobs:
                   or not result.wasSuccessful()):
               raise SystemExit("Every required Android root fixture must run and pass without skips")
           PY
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: '1.27.3'
+          cache-dependency-path: apps/browser/access-android-core/go.sum
+      - name: Test Android embedded Access core on Linux
+        working-directory: apps/browser/access-android-core
+        env:
+          GOTOOLCHAIN: local
+        run: go test -mod=readonly -race ./...
+      - name: Link the Android arm64 Access library
+        working-directory: apps/browser/access-android-core
+        env:
+          GOTOOLCHAIN: local
+          GOOS: android
+          GOARCH: arm64
+          CGO_ENABLED: '1'
+        run: |
+          # Match the NDK release pinned by the Android browser's DEPS.
+          ndk_version=30.0.16248370
+          export CC="${ANDROID_HOME:?}/ndk/$ndk_version/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+          if [[ ! -x "$CC" ]]; then
+            sdkmanager --sdk_root="$ANDROID_HOME" --install "ndk;$ndk_version"
+          fi
+          go build -mod=readonly -trimpath -buildmode=c-shared -o "$RUNNER_TEMP/libaegis_android_access_core.so" .
 
   ios:
     needs: plan

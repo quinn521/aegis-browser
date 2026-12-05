@@ -245,6 +245,8 @@ const needsIosCompile = path => sharedIosProductInput(path)
   || (iosArchiveInputs.has(path) && !path.startsWith('scripts/release/test_'))
   || path === '.github/workflows/ios-release-validation.yml';
 const selectsAndroid = path => path.startsWith('apps/browser/patches-android/')
+  || path.startsWith('apps/browser/access-android-core/')
+  || path.startsWith('apps/ios/EmbeddedCore/bridge/')
   || path === 'apps/browser/ci-pins/android.json'
   || path === 'apps/browser/ci-pins/android-cipd-linux-amd64.json'
   || path === 'apps/browser/ci-pins/android-cipd-linux-amd64.versions'

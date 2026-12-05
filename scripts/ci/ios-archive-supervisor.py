@@ -19,6 +19,7 @@ import time
 POLL_INTERVAL = 0.05
 TERM_GRACE = 0.5
 CENSUS_TIMEOUT = 4
+CENSUS_START_ATTEMPTS = 3
 # Escalation may need to find a separate-group helper, signal it, and then
 # observe two empty snapshots. Keep the whole stop within the runner's grace.
 STOP_CONFIRM_TIMEOUT = 6
@@ -289,7 +290,15 @@ def run_stage(command, environment, cancelled, signal_worker):
         raise OSError(errno.EINVAL, "archive stage executable must be absolute")
     # Verify process enumeration is available before starting anything that
     # might leave a helper in a second process group.
-    process_states()
+    for attempt in range(CENSUS_START_ATTEMPTS):
+        try:
+            process_states()
+            break
+        except subprocess.TimeoutExpired:
+            if cancelled():
+                return None
+            if attempt == CENSUS_START_ATTEMPTS - 1:
+                raise
     if cancelled():
         return None
     # Transport configuration can change between fetches. Discard child output
