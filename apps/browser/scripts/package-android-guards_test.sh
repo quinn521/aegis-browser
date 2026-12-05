@@ -578,20 +578,33 @@ import sys
 
 site, scripts, tools, root = map(Path, sys.argv[1:])
 lock = site / '.aegis-cipd.lock'
+xtrace = []
+for variable in ('BASH_XTRACEFD', 'KCOV_BASH_XTRACEFD'):
+    raw_fd = os.environ.get(variable, '')
+    if raw_fd.isdigit():
+        candidate_fd = int(raw_fd)
+        try:
+            os.fstat(candidate_fd)
+        except OSError:
+            continue
+        if candidate_fd not in xtrace:
+            xtrace.append(candidate_fd)
+xtrace = tuple(xtrace)
 env = dict(os.environ, CHROMIUM_ROOT=str(site), DIST_DIR=str(root / 'inherited-dist'),
            PATH=f'{tools}:{os.environ["PATH"]}', AEGIS_ANDROID_MIN_FREE_GB='0')
 with lock.open('rb') as lease:
     fd = lease.fileno()
+    inherited = tuple(dict.fromkeys((fd, *xtrace)))
     env.update(AEGIS_CHROMIUM_SITE_LOCK_FD=str(fd), AEGIS_CHROMIUM_SITE_LOCK_MODE='exclusive')
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    subprocess.run(['bash', scripts / 'package-android.sh'], env=env, pass_fds=(fd,), check=True,
+    subprocess.run(['bash', scripts / 'package-android.sh'], env=env, pass_fds=inherited, check=True,
                    stdout=subprocess.DEVNULL)
     status_env = dict(env, PATH=os.environ['PATH'])
     blocked = subprocess.run(['bash', scripts / 'status.sh', '--android'],
                              env={k: v for k, v in status_env.items() if not k.startswith('AEGIS_CHROMIUM_SITE_LOCK_')},
-                             capture_output=True, text=True)
+                             pass_fds=xtrace, capture_output=True, text=True)
     assert blocked.returncode and 'site read lease unavailable' in blocked.stdout, blocked.stdout + blocked.stderr
-    status = subprocess.run(['bash', scripts / 'status.sh', '--android'], env=status_env, pass_fds=(fd,),
+    status = subprocess.run(['bash', scripts / 'status.sh', '--android'], env=status_env, pass_fds=inherited,
                             capture_output=True, text=True)
     assert status.returncode == 0 and 'Android APK build receipt SHA-256' in status.stdout, status.stdout + status.stderr
     with lock.open('rb') as independent:
@@ -603,7 +616,7 @@ with lock.open('rb') as lease:
             raise AssertionError('package downgraded its inherited exclusive flock')
     fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     env['AEGIS_CHROMIUM_SITE_LOCK_MODE'] = 'shared'
-    build = subprocess.run(['bash', scripts / 'build-android.sh'], env=env, pass_fds=(fd,),
+    build = subprocess.run(['bash', scripts / 'build-android.sh'], env=env, pass_fds=inherited,
                            capture_output=True, text=True)
     assert build.returncode and 'require an exclusive inherited Chromium site lock' in build.stderr, build.stderr
 PY
