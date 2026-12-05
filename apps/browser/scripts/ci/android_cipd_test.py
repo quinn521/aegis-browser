@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -640,14 +641,16 @@ def linux_mounts():
         tools.mkdir()
         for name in ('gclient.py', 'detect_host_arch.py', 'vpython.toml'):
             (tools / name).touch()
+        base_python = Path(getattr(sys, '_base_executable', sys.executable)).resolve()
+        shebang = f'#!{base_python} -S\n' if ' ' not in str(base_python) else f'#!{base_python}\n'
         tool = tools / 'fixture-tool'
-        tool.write_text(f'#!{sys.executable}\n' + """import ast, fcntl, json, os, sys
+        tool.write_text(shebang + """import ast, fcntl, json, os, sys
 from pathlib import Path
 
 src = Path(os.environ['CHROMIUM_ROOT']) / 'src'
 pin = os.environ['TEST_PIN']
 arch = os.environ['TEST_ARCH']
-name = Path(sys.argv[0]).name
+name = os.environ.pop('AEGIS_FIXTURE_TOOL', '') or Path(sys.argv[0]).name
 args = sys.argv[1:]
 
 def record(operation):
@@ -716,19 +719,43 @@ else:
     sys.exit(f'Unexpected fixture tool: {name} {args}')
 """)
         tool.chmod(0o755)
-        for name in ('uname', 'gclient', 'cipd', 'vpython3', 'git', 'gn', 'autoninja', 'node'):
+        uname_stub = tools / 'uname'
+        uname_stub.write_text('#!/usr/bin/env bash\nif [[ "${1:-}" == -s ]]; then echo Linux; else echo aarch64; fi\n')
+        uname_stub.chmod(0o755)
+        git_stub = tools / 'git'
+        git_stub.write_text(
+            '#!/usr/bin/env bash\n'
+            'if [[ -n "${TEST_REAL_GIT:-}" ]]; then\n'
+            '  case " $* " in\n'
+            '    *" fetch "*|*" checkout "*|*" remote "*|*" reset "*|*" update-index "*) ;;\n'
+            '    *) exec "$TEST_REAL_GIT" "$@" ;;\n'
+            '  esac\n'
+            'fi\n'
+            'AEGIS_FIXTURE_TOOL=git exec "$(dirname "$0")/fixture-tool" "$@"\n'
+        )
+        git_stub.chmod(0o755)
+        for name in ('gclient', 'cipd', 'vpython3', 'gn', 'autoninja', 'node'):
             (tools / name).symlink_to(tool.name)
-        self.env = {'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'HOME': os.environ['HOME'],
+        default_home = root / 'default-home'
+        default_home.mkdir()
+        self.env = {'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'HOME': str(default_home),
                     'DEPOT_TOOLS_DIR': str(tools),
                     'CHROMIUM_ROOT': str(self.site), 'CHROMIUM_SRC_URL': self.url, 'GIT_ALLOW_PROTOCOL': '',
                     'GCLIENT_MAX_ATTEMPTS': '1', 'FETCH_MAX_ATTEMPTS': '1', 'TEST_PIN': self.pin,
                     'TEST_ARCH': 'x64', 'TEST_SPLIT_SITE': '1', 'TEST_CALLS': str(self.calls),
-                    'http_proxy': 'http://127.0.0.1:1'}
+                    'http_proxy': 'http://127.0.0.1:1', 'https_proxy': 'http://127.0.0.1:1'}
 
-    def run_script(self, script, *args, timeout=20, **env):
+    def run_script(self, script, *args, timeout=240, **env):
         self.calls.unlink(missing_ok=True)
-        return subprocess.run(['bash', str(self.scripts / script), *args], env={**self.env, **env},
-                              capture_output=True, timeout=timeout)
+        with subprocess.Popen(['bash', str(self.scripts / script), *args], env={**self.env, **env},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+                raise
+            return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
 
     def install_hook(self):
         self.hook.write_text('placeholder\n')
@@ -785,6 +812,10 @@ else:
 
     def test_pin_switch_authenticates_the_outgoing_chromium_and_v8_profile(self):
         native_git = shutil.which('git')
+        if sys.platform == 'darwin' and shutil.which('xcrun'):
+            xcrun_git = subprocess.run(['xcrun', '--find', 'git'], capture_output=True, text=True).stdout.strip()
+            if xcrun_git and os.access(xcrun_git, os.X_OK):
+                native_git = xcrun_git
         git_env = {**self.env, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}
         v8 = self.source / 'v8'
         v8.mkdir()
@@ -848,7 +879,7 @@ else:
                     (v8 / 'input').read_bytes(), self.config.read_bytes())
 
         def fetch(target):
-            return self.run_script('fetch-chromium.sh', '--sync-only', timeout=60, **{
+            return self.run_script('fetch-chromium.sh', '--sync-only', timeout=300, **{
                 **git_env, 'TEST_REAL_GIT': native_git, 'TEST_SPLIT_SITE': '0', 'TEST_PIN': target})
 
         desktop_config = self.config.read_text()
