@@ -17,12 +17,15 @@ final class LocalizationTests: XCTestCase {
         let browserReloadAddedKeys: [String]
         let markdownInputAddedKeys: [String]
         let ocrMarkdownAddedKeys: [String]
+        let websiteAccelerationAddedKeys: [String]
+        let deviceEnrollmentAddedKeys: [String]
         let identicalEnglishAllowlist: [String: [String: Exception]]
 
         var expectedKeyCount: Int {
             let addedKeyGroups = [
                 languageSelectorAddedKeys, paidAccessAddedKeys, addressProxyAddedKeys, subscriptionQuotaAddedKeys,
                 locationPrivacyAddedKeys, browserReloadAddedKeys, markdownInputAddedKeys, ocrMarkdownAddedKeys,
+                websiteAccelerationAddedKeys, deviceEnrollmentAddedKeys,
             ]
             return catalogKeyCount + Set(addedKeyGroups.joined()).count
         }
@@ -82,7 +85,7 @@ final class LocalizationTests: XCTestCase {
             XCTAssertEqual(selectedBundle.localizedString(forKey: key, value: "MISSING", table: nil), value, "\(locale)/\(key)")
         }
         let probes = try fixture("literal-probes", as: [String: [String: String]].self)
-        XCTAssertEqual(probes.count, 7)
+        XCTAssertEqual(probes.count, 8)
         for (key, translations) in probes {
             let literal = try XCTUnwrap(translations[locale])
             XCTAssertEqual(selectedBundle.localizedString(forKey: key, value: "MISSING", table: nil), literal, "\(locale)/\(key)")

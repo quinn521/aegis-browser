@@ -4,12 +4,22 @@
 
 ## 两条工作流
 
-- `.github/workflows/chromium-upstream.yml`：`main` 变更、每天北京时间 09:17（UTC 01:17）及手动触发，运行监控回归，独立核对三平台正式 Stable、公告和源码提交，保存结果。定时 job 只允许规范上游仓库 `gcsagroup/aegis-browser` 执行；Fork 即使默认分支也包含该 workflow，schedule 只会跳过 job，避免重复消耗托管 runner，仍可用手动/PR 入口验证。使用 GitHub 托管 Linux，不读取本机安装状态；云端报告没有本机 App 证据时，不能解除本机漏洞状态。GitHub 定时调度可能延迟，不能承诺严格一小时 SLA。同一监控组只保留最新运行，避免多个 run 并发更新同一份状态；跨 run cache 只保存 `latest.json`、`last-success.json` 和 `state.json`，完整来源与历史证据只进入当次 artifact，避免每小时重复缓存整个证据树。首次切换会兼容恢复旧 `chromium-upstream-*` cache，再立即丢弃其中的 `runs/`、`sources/` 等历史体积数据，仅迁移必要状态，避免丢失 45 天窗口外仍需持续保留的漏洞记录。
+- `.github/workflows/chromium-upstream.yml`：`main` 变更、每天北京时间 09:17（UTC 01:17）及手动触发，运行监控回归，独立核对三平台正式 Stable、公告和源码提交，保存结果。定时 job 只允许规范上游仓库 `gcsagroup/aegis-browser` 执行；Fork 即使默认分支也包含该 workflow，schedule 只会跳过 job，避免重复消耗托管 runner，仍可用手动/PR 入口验证。使用 GitHub 托管 Linux，不读取本机安装状态；云端报告没有本机 App 证据时，不能解除本机漏洞状态。GitHub 定时调度可能延迟，不能承诺严格一小时 SLA。运行按组排队，后来的检查不会打断已在执行的 Mac 验收；跨 run cache 只保存 `latest.json`、`last-success.json` 和 `state.json`，完整来源与历史证据只进入当次 artifact，避免每小时重复缓存整个证据树。首次切换会兼容恢复旧 `chromium-upstream-*` cache，再立即丢弃其中的 `runs/`、`sources/` 等历史体积数据，仅迁移必要状态，避免丢失 45 天窗口外仍需持续保留的漏洞记录。
 - `.github/workflows/chromium-candidate.yml`：在三台专用 runner 尚未验收并显式启用前只允许手动触发，不因候选分支 push 自动消耗 GitHub 托管 runner。前置官方检查通过后，同时执行三个构建任务，一个失败不取消其他平台。每台机器沿用自己的固定源码与输出目录，不重新检出、清理或覆盖其他开发工作区。
 
 候选执行顺序：核对该平台官方版本与候选双 pin → 对干净基线应用完整补丁 → 临时索引复现整个 Chromium/V8 源码树 → 核对已递增且提交的完整产品版本 → GN 检查 → 编译 → 原生测试 → 生成候选包 → 运行机器配置的实际验收程序 → 校验本次产物哈希与验收记录 → 上传日志与产物。
 
-工作流只读仓库，不创建 Release、不合并 PR、不正式签名公证、不替换现用 App。不会绕过源码冲突或测试失败；失败时保留补丁名、Git 现场、日志及旧产物。上游检测不具备自动进行语义适配的能力；新版本仍需生成并修正候选分支，修复提交后构建自动继续。当前未接入自动写代码的代理。
+手动三平台候选工作流只读仓库，其产物供验证使用。不会绕过源码冲突或测试失败；失败时保留补丁名、Git 现场、日志及旧产物。补丁遇到语义冲突时需维护者修订；Mac 自动候选的触发与恢复见下节。
+
+## Mac 上游自动更新
+
+规范仓库 main 的定时检查比较 Mac 官方版本和固定提交，只有正式 Stable 前进才创建升级 PR。各平台读取自己的 pin，Android、Windows 独有的采集故障不影响有效的 Mac 结果。Mac 沿用共享桌面 pin；本流程仅构建、验收、交付 Mac ARM64。
+
+- 在仓库创建仅允许 `main` 部署的环境 `aegis-macos-upstream`。配置环境变量 `AEGIS_MACOS_UPSTREAM_APP_ID` 和环境 Secret `AEGIS_MACOS_UPSTREAM_APP_PRIVATE_KEY`。该 GitHub App 只安装在本仓库，授权 Contents 和 Pull requests 写入，不授予主线规则绕过权限。两个 GitHub 托管的 Ubuntu 控制任务在有新版本时分别申请限本仓库的短期令牌，读取验收证据与状态使用只读工作流令牌。可复用权限、安装范围符合要求的已有 App。无需个人访问令牌。
+- 设置仓库变量 `AEGIS_MACOS_STABLE_RUNNER_LABEL`、`AEGIS_MACOS_STABLE_CHROMIUM_ROOT`、`AEGIS_MACOS_STABLE_DEPOT_TOOLS_DIR` 和 `AEGIS_LINK_PRODUCTION_PORTAL`。首个路径是可信 Mac 上专用于该流水线的**空目录**，第二个是已有 depot_tools。可选 `AEGIS_MACOS_STABLE_SEED_ROOT` 指定现有可信 Chromium 工作区的根，仅复用该仓库的 Git 对象；需要让该种子持续可读。新的工作树、依赖和编译输出仍占用独立空间。候选与正式构建固定使用同一源码及输出目录，并由同一并发组串行执行。runner 应已安装 Chromium 所需的 Xcode、Homebrew Boost 和下文的真实验收程序。runner 服务环境 `AEGIS_CI_CONFIG` 的 `sourceRoot` 应等于上述根目录的 `src`。
+- 机器人先开草稿 PR。相同官方提交复用同一分支；主线前进时核对旧候选内容并快进刷新。新构建号高于主线和现存自动候选。自托管 Mac 核对受保护主线生成的完整 Git 树后才检出候选，依次核对官方 tag、同步 DEPS、重放 Chromium/V8 补丁、编译、运行原生测试和隔离验收。写令牌和发布证书均不传给候选。如果候选含人工改动，控制器会停止提交；可经普通受保护 PR 审核修复，将修正后的补丁纳入主线再继续。
+- 成功收据绑定候选的精确提交。控制器将 PR 转为可审查，在正常的主线检查全部通过后以该 SHA 合并；主线合入事件启动独立 Mac 稳定发行。验证或 GitHub 合并检查失败时，保留草稿或待处理的 PR 及 Actions 记录。同一失败候选不会每天重复构建。故障修复后在 **main** 手动重新运行上游检查，会为下一次真实构建分配新编号。主线检查仍在等待时可复用成功收据，继续正常合并。已合入的提交由下游处理签名和发布。
+- 补丁冲突会保留在专用目录及本轮运行日志中的 `chromiumHead-patches.log` 或 `v8Head-patches.log`。维护者先保存冲突补丁和 Git 现场，再处理冲突并恢复已登记基线；脚本遇到人工改动或未完成的 `git am` 会停止，防止下次运行覆盖现场。
 
 ## PR Review 与 Codacy
 
@@ -44,9 +54,13 @@ Mac 大规格机器公布存储仍为 14 GB，完整 Mac 构建暂沿用现有�
 | --- | --- | --- | --- |
 | Mac ARM64 | `self-hosted`, `macOS`, `ARM64`, `aegis-upstream` | `src/out/AegisRelease` | ad-hoc 签名 App 的 ZIP |
 | Windows x64 | `self-hosted`, `Windows`, `X64`, `aegis-upstream` | `src/out/AegisRelease` | `mini_installer.exe`，非正式签名发行包 |
-| Android ARM64 | `self-hosted`, `Linux`, `X64`, `aegis-upstream` | `src/out/AegisAndroid` | `ChromePublic.apk`，非 Play 发布 |
+| Android ARM64 | `self-hosted`, `Linux`, `ARM64`, `aegis-upstream`, `aegis-android-linux-arm64` | `src/out/AegisAndroidCandidate` | `ChromePublic.apk`，非 Play 发布 |
 
-三台专用机器需预装 Python 3.12+、Git、对应 Chromium 工具链和系统依赖。Android 编译必须使用 Linux x64；实际验收另需连接专用 ARM64 测试设备。Mac 桌面、Windows UI 验收需要可交互的测试会话。不要将允许任意外部 PR 执行代码的通用 runner 用作这里的构建机。
+三台专用机器需预装 Python 3.12+、Git、对应 Chromium 工具链和系统依赖。Android runner 通过 QEMU 执行候选固定的 Linux x86-64 工具链。开发前期用这条 QEMU 路径构建和验收，后期切到原生 x86-64 Linux。三平台候选作业构建默认产品 APK，S1 的内部 Alpha 和专用测试 APK 使用显式构建配置。设备验收在专用 arm64 设备上进行。[Android 构建说明](../apps/browser/docs/android.zh-CN.md)
+
+在原生 x64 专用机准备好独立源码、`AEGIS_CI_CONFIG` 和验收程序后，将仓库变量 `AEGIS_ANDROID_NATIVE_X64_READY` 设为 `true`。在候选手动工作流勾选 `android_native_x64` 后，该次只运行 Android。试编与对应设备验收通过后，将 `AEGIS_ANDROID_CANDIDATE_NATIVE_X64` 设为 `true`，后续三平台候选的 Android 默认使用原生 x64，并同时核对原生 x64 和三平台的就绪变量。清除路由变量可恢复 ARM64 默认路由。fork 的 GitHub-hosted x64 Larger Runner 需要先验证临时机器的依赖准备、存储和制品交接。Play 使用自己的交付配置。[迁移工单](https://github.com/quinn521/aegis-browser/issues/383)
+
+Mac 桌面、Windows UI 验收需要可交互的测试会话。不要将允许任意外部 PR 执行代码的通用 runner 用作这里的构建机。
 
 首次机器准备：在独立候选目录检出该平台官方 Chromium 基线，同步其 DEPS、V8、工具链和项目额外依赖（包括平台需要的 libtorrent/Boost）；不要借用正在编译的目录。脚本会应用项目补丁；已有适配后的源码也可以使用，但必须与本次候选完整补丁树一致。依赖的首次安装和机器注册尚未由此脚本自动完成。
 
@@ -62,6 +76,8 @@ Mac 大规格机器公布存储仍为 14 GB，完整 Mac 构建暂沿用现有�
 ```
 
 Windows 使用相应 Windows 路径，Android 使用 Linux 路径。`minFreeGiB` 不得小于 30；监测低于阈值时中止进程树，保留文件。`.aegis-ci-lock` 位于源码父目录；已有锁时直接停止，只有确认原进程已退出才能由维护者处理遗留锁。源码目录必须由此 runner 独占，不能与本地构建或另一任务同时使用。
+
+Android runner 的配置文件须由 root 或构建账号持有，且仅属主可写。`sourceRoot` 指向站点的物理 `src`，构建在站点锁内核对其身份。同账号站点将候选编译产物写入 `src/out/AegisAndroidCandidate`（本地默认 APK 使用 `AegisAndroid`），构建号继续读写 `src/out/AegisAndroid/.aegis-ci/build-number.json`。
 
 三个 runner 在线且接受对应标签、依赖与验收程序均准备好后，才将仓库变量 `AEGIS_BUILD_RUNNERS_READY` 设为 `true`。变量不存在时工作流前置检查明确失败，不会无限等待不存在的机器。
 
@@ -83,6 +99,8 @@ Windows 使用相应 Windows 路径，Android 使用 Linux 路径。`minFreeGiB`
 
 ## 真实验收接口
 
+共享真机实验室独立维护 ADB 服务。Actions 在设备验收前向已有服务发送只读的 `host:version` 查询。服务离线时验收停止，由实验室恢复服务。runner 与验收脚本应使用相同的 `ADB_SERVER_SOCKET` 和匹配的 ADB 客户端版本。预检比较本机客户端与服务端的协议版本。可在 `androidAdb` 指定客户端绝对路径，也可通过 Android SDK 或 PATH 提供。验收适配器使用 `AEGIS_ANDROID_ADB` 指向的已核对客户端，并沿用预检传入的 `ADB_SERVER_SOCKET`。默认地址为 `localhost:5037`，也可通过 `ANDROID_ADB_SERVER_ADDRESS` 和 `ANDROID_ADB_SERVER_PORT` 指定。验收脚本只连接该服务，服务的启动、停止和版本升级由实验室管理。使用独立远程设备服务的适配器可设置 `"androidAdb": null` 跳过 ADB 探测。
+
 `acceptanceCommand` 是由维护者在专用机器配置的参数数组，不经过 shell，也不接受 PR 文本作为命令。首项必须是专用机器上已存在、可执行的**绝对路径**；执行器禁止对该首项做 PATH 查找，以免本机 PATH 污染把验收替换成其他程序。执行器会追加：
 
 ```text
@@ -90,6 +108,8 @@ Windows 使用相应 Windows 路径，Android 使用 Linux 路径。`minFreeGiB`
 --evidence <本次证据目录> --receipt <acceptance.json> --run-id <本次运行ID>
 --baseline <feature-baseline.json>
 ```
+
+Android 验收程序还须从本次 `--baseline` 读取 `androidDependenciesSha256` 并在 `acceptance.json` 顶层回传。执行器会核对该值，并在设备验收结束后重新核对构建机上的依赖。
 
 该程序必须实际执行平台验收，输出本次产物的记录：
 
@@ -123,9 +143,9 @@ Windows 使用相应 Windows 路径，Android 使用 Linux 路径。`minFreeGiB`
 ## 管理员首次注册操作
 
 1. 用组织所有者或仓库管理员账号打开仓库 `Settings → Actions → Runners → New self-hosted runner`。这是 GitHub 仓库权限，不是要求把所有构建进程以系统管理员运行。
-2. 按机器选择系统与架构：Mac 选 macOS/ARM64，Windows 选 Windows/x64，Android 构建机选 Linux/x64。Android 手机通过 ADB 接入 Linux 构建机，不注册为 runner。
+2. 按机器选择系统与架构：Mac 选 macOS/ARM64，Windows 选 Windows/x64，Android 构建机选 Linux/ARM64。Android 手机通过 ADB 接入 Linux 构建机，不注册为 runner。
 3. 在对应机器的独立 runner 目录，依次执行页面生成的 Download 和 Configure 命令。注册令牌一小时有效，直接在目标机器使用，不提交到仓库或粘贴到讨论中。
-4. runner 名称分别填写 `aegis-mac-arm64`、`aegis-windows-x64`、`aegis-android-linux-x64`；额外标签填写 `aegis-upstream`，保留自动生成的系统和架构标签。工作目录可使用默认 `_work`，不要填写现有 Chromium 源码目录。
+4. runner 名称分别填写 `aegis-mac-arm64`、`aegis-windows-x64`、`aegis-android-linux-arm64`。三台机器均添加 `aegis-upstream` 标签，Android 还要添加 `aegis-android-linux-arm64` 标签。保留 runner 自动生成的系统和架构标签。工作目录可使用默认 `_work`，不要填写现有 Chromium 源码目录。
 5. 首次验证在已登录的测试用户会话启动：Mac/Linux 执行 `./run.sh`，Windows 执行 `./run.cmd`。Windows 桌面 UI 验收先不要选择作为系统服务运行。
 6. 终端显示 `Listening for Jobs`，GitHub 页面显示 `Idle`，表示注册连接成功。记录机器名称及状态，随后由项目维护者配置独立源码、工具链、`AEGIS_CI_CONFIG` 和真实验收程序。注册成功不等于编译环境已经就绪。
 7. 三平台环境验收完成后再设置 `AEGIS_BUILD_RUNNERS_READY=true`；首次注册时不要提前启用。
@@ -150,6 +170,6 @@ Windows 使用相应 Windows 路径，Android 使用 Linux 路径。`minFreeGiB`
 
 正式发行资格文件同样保存顶层`featureContractSha256`，并在每个平台记录相同摘要和该平台全部`featureChecks`。发布预检、准备及公开阶段都会核验；功能清单变化后，旧验收不能复用。源码有任何变化时，产品提交及源码树绑定也要求更新验收。新增功能须提交功能ID、测试入口、实际日志及平台适用说明，升级执行器对比上次已验证基线，补齐回归后再发布。
 
-现有签名身份、仓库写权限、Windows安全阻断解除、Linux x64构建机与Android原签名/设备属于外部条件。应使用真实回读接入；开发证书、临时签名、ARM仿真或runner在线状态都不能代替正式发行资格。
+现有签名身份、仓库写权限、Windows安全阻断解除、Android工具链、原签名与设备属于外部条件。应使用真实回读接入；开发证书、临时签名、ARM仿真或runner在线状态都不能代替正式发行资格。
 
 功能清单的最近两次已提交版本会比较稳定ID和平台范围，自动流程拒绝删除旧行为。公开Release前还要求远端默认分支与本次被测产品提交完全一致；默认分支新增功能或任何提交后，应重新集成和验证，而非发布旧候选覆盖最新功能。

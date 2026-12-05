@@ -1,17 +1,66 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {copyFileSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync, rmSync, chmodSync, symlinkSync} from 'node:fs';
+import {accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join, resolve} from 'node:path';
-import test from 'node:test';
+import {delimiter, join, resolve} from 'node:path';
+import {after, before, test} from 'node:test';
 import YAML from 'yaml';
 import {selectPlatformChecks} from '../check-platform-gate.mjs';
 
+let fastGitDirectory = null;
+let originalModulePath;
+
+function resolveDarwinNativeGit() {
+  try {
+    const found = execFileSync('xcrun', ['--find', 'git'], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']}).trim();
+    if (found && existsSync(found)) {
+      accessSync(found, constants.X_OK);
+      return found;
+    }
+  } catch {
+    // Fall back to standard Xcode / Command Line Tools locations below.
+  }
+  for (const candidate of [
+    '/Applications/Xcode.app/Contents/Developer/usr/bin/git',
+    '/Library/Developer/CommandLineTools/usr/bin/git',
+  ]) {
+    try {
+      if (existsSync(candidate)) {
+        accessSync(candidate, constants.X_OK);
+        return candidate;
+      }
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return null;
+}
+
+before(() => {
+  if (process.platform !== 'darwin') return;
+  const nativeGit = resolveDarwinNativeGit();
+  if (!nativeGit) return;
+  fastGitDirectory = mkdtempSync(join(tmpdir(), 'aegis-fast-git-'));
+  chmodSync(fastGitDirectory, 0o700);
+  symlinkSync(nativeGit, join(fastGitDirectory, 'git'));
+  originalModulePath = process.env.PATH;
+  process.env.PATH = originalModulePath ? `${fastGitDirectory}${delimiter}${originalModulePath}` : fastGitDirectory;
+});
+
+after(() => {
+  if (!fastGitDirectory) return;
+  if (originalModulePath === undefined) delete process.env.PATH;
+  else process.env.PATH = originalModulePath;
+  rmSync(fastGitDirectory, {recursive: true, force: true});
+  fastGitDirectory = null;
+});
+
 const script = resolve('scripts/ci/platform-impact.mjs');
+const androidApk = 'apps/browser/scripts/ci/android_apk.py';
 
 test('Android coverage uses the complete tested diff and the actual PR parents', () => {
   const root = mkdtempSync(join(tmpdir(), 'coverage-impact-'));
-  const git = (...args) => execFileSync('git', args, {cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']}).trim();
+  const git = (...args) => execFileSync('git', ['-c', 'gc.auto=0', ...args], {cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']}).trim();
   const save = (path, text) => {
     mkdirSync(join(root, path, '..'), {recursive: true});
     writeFileSync(join(root, path), text);
@@ -83,6 +132,7 @@ test('Android coverage uses the complete tested diff and the actual PR parents',
       return {changedHead, changedTested};
     };
     exerciseSingleInput('apps/ios/Later.swift', false);
+    exerciseSingleInput(androidApk, true);
     exerciseSingleInput('apps/browser/CHROMIUM_VERSION', true);
     exerciseSingleInput(fdReader, true);
     const {changedHead, changedTested} = exerciseSingleInput(
@@ -216,7 +266,7 @@ const assertTrustedRouteDefaults = run => {
 
 test('platform routing binds real merge parents and rejects hidden product changes', () => {
   const root = mkdtempSync(join(tmpdir(), 'platform-impact-'));
-  const git = (...args) => execFileSync('git', args, {cwd: root, encoding: 'utf8'}).trim();
+  const git = (...args) => execFileSync('git', ['-c', 'gc.auto=0', ...args], {cwd: root, encoding: 'utf8'}).trim();
   const doc = 'docs/plans/access-build-portability/acceptance.md';
   const iosDocs = ['en', 'zh-CN', 'zh-TW'].map(language => `docs/ios-webkit-protection.${language}.md`);
   const macDocs = ['toolbar-bubble', 'bubble-session'].map(topic => `docs/plans/macos-access-${topic}-NOTES.md`);
@@ -316,7 +366,7 @@ test('platform routing binds real merge parents and rejects hidden product chang
 
 test('paths select platforms and commit types select stage depth', () => {
   const root = mkdtempSync(join(tmpdir(), 'platform-route-'));
-  const git = (...args) => execFileSync('git', args, {cwd: root, encoding: 'utf8'}).trim();
+  const git = (...args) => execFileSync('git', ['-c', 'gc.auto=0', ...args], {cwd: root, encoding: 'utf8'}).trim();
   const save = (path, text) => { mkdirSync(join(root, path, '..'), {recursive: true}); writeFileSync(join(root, path), text); };
   const planFor = env => {
     const result = spawnSync(process.execPath, [script], {cwd: root, env: {...process.env, CI_LIGHTWEIGHT_ADMITTED: 'true', GITHUB_OUTPUT: '', ...env}, encoding: 'utf8'});
@@ -326,6 +376,7 @@ test('paths select platforms and commit types select stage depth', () => {
   try {
     git('init', '-b', 'develop'); git('config', 'user.name', 'Routing Test'); git('config', 'user.email', 'routing@example.invalid');
     const commonScript = 'apps/browser/scripts/common.sh';
+    const androidGuides = ['docs/development/android-github-public-releases.md', 'docs/development/android-github-public-releases.zh-CN.md'];
     const iosArchiveTests = ['scripts/release/test_verify_ios_archive.py', 'scripts/release/test_ios_embedded_core.py',
       'scripts/release/test_ios_archive_seal.py',
       'scripts/ci/tests/ios-archive-cancel-isolation.test.mjs', 'scripts/ci/tests/ios-archive-supervisor-fixture.py',
@@ -336,7 +387,8 @@ test('paths select platforms and commit types select stage depth', () => {
     const realWindowsPatch = 'apps/browser/patches/0500-align-product-display-name-and-policy-identity.patch';
     const runScript = 'apps/browser/scripts/run.sh';
     const runTests = 'apps/browser/scripts/run_test.sh';
-    const trackedInputs = [realWindowsPatch, runScript, runTests,
+    const statusScript = 'apps/browser/scripts/status.sh';
+    const trackedInputs = [realWindowsPatch, runScript, runTests, statusScript,
       'apps/browser/CHROMIUM_VERSION', 'apps/browser/scripts/ci/candidate.py',
       'apps/browser/overlay/chrome/browser/ui/webui/help/aegis_github_update.h',
       'apps/ios/scripts/run-simulator-tests.sh', 'scripts/release/cli.rb', 'scripts/release/verify-ios-dsyms.py'];
@@ -344,7 +396,7 @@ test('paths select platforms and commit types select stage depth', () => {
     save('README.md', 'base');
     save('docs/ios-webkit-protection.en.md', 'initial');
     const defaultsPath = 'scripts/ci/fill-platform-route-defaults.mjs';
-    for (const path of [commonScript, ...iosArchiveTests, iosCliTest, aabCertificate, defaultsPath]) save(path, 'initial');
+    for (const path of [commonScript, ...androidGuides, ...iosArchiveTests, iosCliTest, aabCertificate, defaultsPath]) save(path, 'initial');
     git('add', '.'); git('commit', '-m', 'base');
     const before = git('rev-parse', 'HEAD');
     const pr = (mutate, message) => {
@@ -373,8 +425,43 @@ test('paths select platforms and commit types select stage depth', () => {
     assert.deepEqual(route(androidCore), androidRoute);
     const sharedAccessCore = pr(() => save('apps/ios/EmbeddedCore/bridge/bridge.go', 'bridge'), 'fix(access): update shared embedded core');
     assert.deepEqual(route(sharedAccessCore), {...iosRoute, android: true});
-    const sharedSetup = pr(() => save(commonScript, 'updated'), 'fix: repair browser setup');
-    assert.deepEqual(route(sharedSetup), {...androidRoute, macos: true, linux: true});
+    const apk = pr(() => save(androidApk, 'receipt helper'), 'fix: verify APK receipts');
+    assert.deepEqual(route(apk), androidRoute);
+    assert.deepEqual(selectPlatformChecks(apk, apk.tested, apk.rulesSha), ['android']);
+    const mixedApk = pr(() => {
+      save(androidApk, 'receipt helper');
+      save(iosPrepareWorker, 'iOS worker');
+      save('scripts/ci/platform-tests/windows-acceptance.ps1', 'Windows tests');
+    }, 'fix: verify platform inputs');
+    assert.deepEqual(route(mixedApk), {...iosRoute, android: true, windows: true});
+    assert.deepEqual(selectPlatformChecks(mixedApk, mixedApk.tested, apk.rulesSha), ['android', 'ios', 'windows']);
+    for (const guide of androidGuides) {
+      const plan = pr(() => save(guide, 'updated guide'), 'docs: explain Android releases');
+      assert.equal(plan.changes[0].status, 'M', guide);
+      assert.equal(plan.docs, false, guide);
+      assert.deepEqual(route(plan), {...androidRoute, deep: false}, guide);
+    }
+    const guideWithMacos = pr(() => {
+      save(androidGuides[1], 'guide');
+      save('scripts/release/test_macos_stable.py', 'regression');
+    }, 'fix: verify release contracts');
+    assert.deepEqual(route(guideWithMacos), {...androidRoute, macos: true});
+    const unknownGuide = pr(() => save('docs/development/android-github-public-releases-notes.md', 'notes'), 'docs: add release notes');
+    assert.deepEqual(route(unknownGuide), {...androidRoute, android: false, macos: true, deep: false});
+    for (const path of [commonScript, 'apps/browser/scripts/fetch-chromium.sh', 'apps/browser/scripts/fetch-chromium-detached.sh',
+      'apps/browser/scripts/seed-webui-patch.sh', 'apps/browser/scripts/seed-overlay-patch.sh', 'apps/browser/scripts/apply-patches.sh',
+      'apps/browser/scripts/fix-vpython-network.sh', 'apps/browser/scripts/fetch-toolchain_test.sh']) {
+      const sharedSetup = pr(() => save(path, 'updated'), 'fix: repair browser setup');
+      assert.deepEqual(route(sharedSetup), {...androidRoute, macos: true, linux: true}, path);
+    }
+    const pypiProxy = pr(() => save('apps/browser/scripts/local-pypi-proxy.py', 'updated'), 'fix: repair wheel selection');
+    assert.deepEqual(route(pypiProxy), {...androidRoute, macos: true});
+    for (const path of ['apps/browser/scripts/ci/android_cipd.py', 'apps/browser/scripts/ci/android_cipd_test.py']) {
+      const cipd = pr(() => save(path, 'updated'), 'fix: verify installed Android tools');
+      // fetch-chromium.sh and apply-patches.sh load the guard on Darwin too.
+      const guard = path === 'apps/browser/scripts/ci/android_cipd.py';
+      assert.deepEqual(route(cipd), {...androidRoute, windows: true, linux: guard, macos: guard}, path);
+    }
     const sharedSetupWithIos = pr(() => {
       save(commonScript, 'updated');
       save(iosPrepareWorker, 'updated');
@@ -450,6 +537,11 @@ test('paths select platforms and commit types select stage depth', () => {
     for (const file of ['apps/browser/ci-pins/android.json', 'apps/browser/args/aegis-android.gn', 'apps/browser/args/android-delivery-version.json']) {
       assert.equal(pr(() => save(file, 'updated'), 'chore: change Android build input').android, true, file);
     }
+    for (const file of ['apps/browser/ci-pins/android-cipd-linux-amd64.json', 'apps/browser/ci-pins/android-cipd-linux-amd64.versions', 'apps/browser/config/android-cipd-build-inputs.json']) {
+      const impact = pr(() => save(file, 'updated'), 'chore: roll Android CIPD inputs');
+      assert.equal(impact.android, true, file);
+      assert.equal(impact.macos, false, file);
+    }
     const releaseHelper = pr(() => save('fastlane/lib/ios_status.rb', 'changed'), 'docs: tidy iOS release');
     assert.deepEqual(route(releaseHelper), {...iosRoute, deep: false});
     const sharedIos = pr(() => save('packages/core/src/agent/contracts/v1/agent-contract-v1.vectors.json', '{}'), 'chore: change shared vectors');
@@ -495,7 +587,8 @@ test('paths select platforms and commit types select stage depth', () => {
     const desktopVersion = 'apps/browser/CHROMIUM_VERSION';
     const productVersion = 'apps/browser/overlay/chrome/browser/ui/webui/help/aegis_github_update.h';
     for (const file of [desktopVersion, 'apps/browser/scripts/ci/candidate.py',
-      'apps/browser/scripts/ci/candidate_test.py', 'apps/browser/scripts/release-contract.py',
+      'apps/browser/scripts/ci/candidate_test.py', 'apps/browser/scripts/ci/android_build_snapshot.py',
+      'apps/browser/scripts/ci/android_build_snapshot_test.py', 'apps/browser/scripts/release-contract.py',
       'apps/browser/scripts/release-contract_test.py', 'apps/browser/release-feature-contract.json']) {
       assert.deepEqual(route(pr(() => save(file, 'update'), 'fix: update shared candidate input')),
         {...desktopRoute, android: true}, file);
@@ -506,6 +599,8 @@ test('paths select platforms and commit types select stage depth', () => {
       assert.deepEqual(route(pr(() => save(file, '# update'), 'fix: update covered script')),
         {...iosRoute, ios: false, linux: true, macos: true}, file);
     }
+    assert.deepEqual(route(pr(() => save(statusScript, '# update'), 'fix: select retained Android output')),
+      {...androidRoute, linux: true, macos: true}, statusScript);
     const workspaceLock = pr(() => save('pnpm-lock.yaml', 'changed lockfile'), 'fix: refresh lock');
     assert.deepEqual(route(workspaceLock), {...iosRoute, android: true, macos: true, linux: true, deep: false});
     const sharedBot = pr(() => save('scripts/ci/ios-delivery-bot.mjs', 'updated'), 'fix: update bot transport');
@@ -626,20 +721,20 @@ test('iOS archive waits for contracts and keeps failed archives out of distribut
 });
 
 
-test('macOS automatic contracts wait for trusted routing and exclude Draft or manual jobs', () => {
+test('macOS Delivery runs automatic contracts only on routed pushes and keeps manual packaging gated', () => {
   const workflow = YAML.parse(readFileSync('.github/workflows/macos-delivery.yml', 'utf8'));
   const {impact, contracts, admission, package: packaging} = workflow.jobs;
+  assert.match(impact.if, /^\$\{\{ github.repository == 'gcsagroup\/aegis-browser' && /u);
   assert.equal(contracts.needs, 'impact');
   assert.match(contracts.if, /needs.impact.outputs.macos == 'true'/u);
   assert.match(contracts.if, /needs.impact.outputs.integrate == 'true'/u);
   assert.match(contracts.if, /needs.impact.result == 'success'/u);
-  for (const job of [impact, contracts]) {
-    assert.match(job.if, /toJSON\(github.event.pull_request.draft\) == 'false'/u);
-    assert.match(job.if, /github.event_name != 'workflow_dispatch'/u);
-  }
-  assert(workflow.on.pull_request.types.includes('converted_to_draft'));
+  assert.deepEqual(Object.keys(workflow.on).sort(), ['push', 'workflow_dispatch']);
+  assert.deepEqual(workflow.on.push.branches, ['main', 'promote/ios-access-closed-loop-2cd7']);
+  for (const job of [impact, contracts]) assert.match(job.if, /github.event_name == 'push'/u);
+  assert.equal(impact.steps.find(step => step.id === 'impact').env.ROUTE_BASE_SHA, '${{ github.sha }}');
   assert.match(workflow.concurrency.group, /github.sha/u);
-  assert.equal(workflow.concurrency['cancel-in-progress'], "${{ github.event_name == 'pull_request' }}");
+  assert.equal(workflow.concurrency['cancel-in-progress'], false);
   assert.match(admission.if, /workflow_dispatch/u);
   assert.deepEqual(packaging.needs, ['admission', 'access-tests']);
   const run = impact.steps.find(step => step.id === 'impact').run;

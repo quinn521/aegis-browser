@@ -112,7 +112,8 @@ class ReleaseTest < ReleaseFixture
   end
 
   def test_private_beta_inputs_are_opt_in_manual_only_and_scrubbed_before_build
-    keys = %w[AEGIS_IOS_BETA_TEST_NODE_ENABLED AEGIS_IOS_TEST_NODE_BASE64 AEGIS_IOS_TEST_SUBSCRIPTION_BASE64]
+    keys = %w[AEGIS_IOS_BETA_TEST_NODE_ENABLED AEGIS_IOS_TEST_NODE_BASE64 AEGIS_IOS_TEST_SUBSCRIPTION_BASE64
+              AEGIS_IOS_BETA_CATALOGUE_BASE64]
     previous = keys.to_h { |key| [key, ENV[key]] }
     [%w[release manual], %w[alpha manual], %w[beta cloud]].each do |profile, mode|
       keys.each { |key| ENV[key] = key.end_with?('ENABLED') ? 'true' : 'private-fixture' }
@@ -121,9 +122,10 @@ class ReleaseTest < ReleaseFixture
       assert_raises(AegisRelease::Error) { flow.package_ios }
       keys.each { |key| refute ENV.key?(key) }
     end
+    keys.drop(1).each { |key| ENV.delete(key) }
     [false, true].each do |fail_verification|
-      keys.each { |key| ENV[key] = key.end_with?('ENABLED') ? 'true' : 'private-fixture' }
-      req = request(profile: 'beta', signing_mode: 'manual', destination: 'testflight')
+      ENV['AEGIS_IOS_BETA_TEST_NODE_ENABLED'] = 'true'
+      req = request(profile: 'beta', destination: 'testflight', signing_mode: 'manual', run_id: "sealed-#{fail_verification}")
       flow = AegisRelease::Pipeline.new(req, Object.new)
       checks = self
       calls = []
@@ -132,16 +134,13 @@ class ReleaseTest < ReleaseFixture
         calls << args[2]
         private_path = args[args.index('--directory') + 1]
         checks.assert(File.directory?(private_path))
-        checks.refute(args.join.include?('private-fixture'))
-        checks.assert_equal(args[2] == 'stage' ? 2 : 0, env.size)
-        checks.assert_includes(args, '--live-quota') if args[2] == 'verify'
-        raise AegisRelease::Error, 'verification failed' if fail_verification && args[2] == 'verify'
+        checks.assert_empty(env)
+        File.write(File.join(private_path, 'quota-state'), 'verified') if args[2] == 'stage-internal'
+        raise AegisRelease::Error, 'verification failed' if fail_verification && args[2] == 'verify-internal'
       end
       flow.define_singleton_method(:package_ios_impl) do |_|
         keys.each { |key| checks.refute ENV.key?(key) }
-        settings = Shellwords.split(@private_beta_xcargs)
-        checks.assert_equal 2, settings.size
-        checks.assert(settings.all? { |arg| arg.include?(private_path) })
+        checks.assert_equal ["AEGIS_INTERNAL_BETA_ENVELOPE_FILE=#{private_path}/nodes.sealed"], Shellwords.split(@private_beta_xcargs)
         [['fixture.ipa'], {}]
       end
       if fail_verification
@@ -149,13 +148,36 @@ class ReleaseTest < ReleaseFixture
       else
         _paths, details = flow.package_ios
         assert_equal true, details.fetch('privateBetaTestNode')
+        assert_equal true, details.fetch('privateBetaQuota')
+        assert_equal true, details.fetch('privateBetaTestCatalogue')
       end
-      assert_equal %w[stage verify], calls
+      assert_equal %w[stage-internal verify-internal], calls
       refute File.exist?(private_path)
       assert_nil flow.instance_variable_get(:@private_beta_xcargs)
     end
   ensure
     previous&.each { |key, value| value ? ENV[key] = value : ENV.delete(key) }
+  end
+
+  def test_both_upload_verifiers_use_the_receipted_private_beta_audience
+    [true, false].each do |private_beta|
+      req = request(profile: 'beta', destination: 'testflight', run_id: "verify-#{private_beta}")
+      FileUtils.mkdir_p(req.directory)
+      ipa = File.join(req.directory, 'fixture.ipa')
+      File.write(ipa, 'local verifier fixture')
+      details = { 'privateBetaTestNode' => private_beta, 'signingMode' => 'manual',
+                  'appleTeamId' => 'ABCDEFGHIJ', 'certificateSha1' => 'A' * 40, 'provisioningProfiles' => {} }
+      digest = AegisRelease::Receipt.create(req, [ipa], AegisRelease.source(@root), details)
+      flow = AegisRelease::Pipeline.new(req, Object.new)
+      calls = {}
+      flow.define_singleton_method(:preflight_upload) {}
+      flow.define_singleton_method(:run) { |*args| calls[File.basename(args[1])] = args }
+      flow.define_singleton_method(:store) { throw :verified }
+      catch(:verified) { flow.upload(digest) }
+      %w[verify-ipa.py verify-signed-ios.py].each do |verifier|
+        assert_equal private_beta, calls.fetch(verifier).include?('--private-beta')
+      end
+    end
   end
 
   def test_signing_mode_defaults_to_cloud_and_manual_requires_explicit_selection
@@ -598,7 +620,10 @@ class ReleaseTest < ReleaseFixture
     def admit_source!
       true # Unit builder boundary; public package admission has a separate negative test.
     end
-    def run(*_args, **_options)
+    def run(*args, **_options)
+      if args[2] == 'stage-internal'
+        File.write(File.join(args.fetch(args.index('--directory') + 1), 'quota-state'), 'unavailable')
+      end
       true # The separately executed Python suite tests actual IPA parsing.
     end
   end
@@ -632,12 +657,11 @@ class ReleaseTest < ReleaseFixture
       ENV['AEGIS_IOS_PROFILES'] = AegisRelease::IOS_TARGETS.values.to_h { |id| [id, 'fixture'] }.to_json
       if private_beta
         ENV['AEGIS_IOS_BETA_TEST_NODE_ENABLED'] = 'true'
-        ENV['AEGIS_IOS_TEST_NODE_BASE64'] = 'fixture'
-        ENV['AEGIS_IOS_TEST_SUBSCRIPTION_BASE64'] = 'fixture'
       end
       FileUtils.mkdir_p(req.directory)
       _paths, details = fixture_pipeline(req, builder).package_ios
       assert_equal internal_only, details.fetch('testFlightInternalTestingOnly')
+      assert_equal 'unavailable', details.fetch('privateBetaQuotaState') if private_beta
       assert_equal 'ABCDEFGHIJ', details['appleTeamId']
       assert_equal 'A' * 40, details['certificateSha1']
     ensure
@@ -725,6 +749,30 @@ class ReleaseTest < ReleaseFixture
     flow.define_singleton_method(:run) { |*_args, **_options| raise AegisRelease::Error, 'invalid IPA' }
     assert_raises(AegisRelease::Error) { flow.upload(sha) }
     assert_equal false, authenticated
+  end
+
+  def test_direct_private_beta_upload_rechecks_the_allowance_before_authenticating
+    req, original = package('ios', destination: 'testflight', profile: 'beta', signing_mode: 'manual')
+    receipt = AegisRelease::Receipt.verify(req, original)
+    receipt.fetch('details').merge!('privateBetaTestNode' => true, 'privateBetaQuotaState' => 'verified')
+    flow = fixture_pipeline(req, FakeApple.new)
+    checked = false
+    test = self
+    flow.define_singleton_method(:run) do |*args, **options|
+      if args.include?('verify-internal')
+        checked = true
+        test.assert_equal 'verified', args[args.index('--expected-quota') + 1]
+        test.assert options.fetch(:clean_env)
+        test.assert_empty(options.fetch(:env).keys - %w[AEGIS_IOS_BETA_APPROVED_CATALOGUES SSH_AUTH_SOCK])
+        raise AegisRelease::Error, 'account revoked'
+      end
+      true
+    end
+    flow.define_singleton_method(:store) { test.flunk 'store credentials reached before successful verification' }
+    AegisRelease::Receipt.stub(:verify, receipt) do
+      assert_raises(AegisRelease::Error) { flow.upload(original) }
+    end
+    assert checked
   end
 
   def test_uncertain_testflight_outcome_preserves_attempt_and_blocks_blind_retry

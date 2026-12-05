@@ -22,11 +22,11 @@ run_covered_python() {
   fi
 }
 
-run_check '构建源码来源' python3 -B ./scripts/verify-build-source_test.py
+run_covered_python '构建源码来源' ./scripts/verify-build-source_test.py
 run_check 'Access build identity' python3 -B -m unittest discover -s ./overlay/chrome/browser/aegis/access -p 'verify_access_build_identity_test.py'
 run_check 'Windows MIDL 路径' python3 -B ./scripts/midl-dynamic-path_test.py
 run_check '构建容量' python3 -B ./scripts/build_capacity_test.py
-run_check '构建进程' python3 -B ./scripts/build_processes_test.py
+run_covered_python '构建进程' ./scripts/build_processes_test.py
 run_covered_python 'Chromium 上游监测' ./scripts/check-chromium-upstream_test.py
 run_covered_python '发行资产一致性' ./scripts/release-assets_test.py
 run_check '第三方许可资源' python3 -B ../../scripts/licenses/third_party_notices.py check
@@ -58,9 +58,11 @@ run_check 'iOS Access phase-1 evidence pack' node --test ./scripts/ios-access-ph
 run_check 'Access GN wiring' bash ./scripts/aegis-access-gn-wiring_test.sh
 run_check 'macOS Access phase-1 evidence pack' node --test ./scripts/macos-access-phase1-evidence_test.mjs
 run_check 'macOS delivery contracts' python3 -B ../../scripts/release/test_macos_dmg.py
+run_covered_python 'macOS 产品构建号与补丁' ./scripts/bump-mac-product_test.py
+run_covered_python 'macOS 后台更新与渠道隔离' ./scripts/macos_sparkle_test.py
+run_check 'macOS 稳定发布与失败恢复' python3 -B ../../scripts/release/test_macos_stable.py
 run_check 'self-hosted job admission' python3 -B ../../scripts/ci/self_host_job_started_test.py
 run_check 'iOS simulator input evidence' node --test ../ios/scripts/test-simulator-input-evidence.mjs
-run_check 'iOS Access phase-1 evidence pack' node --test ./scripts/ios-access-phase1-evidence_test.mjs
 run_check 'browser status script' bash ./scripts/status_test.sh
 run_check 'toolchain fetch script' bash ./scripts/fetch-toolchain_test.sh
 run_check 'browser run script' bash ./scripts/run_test.sh
@@ -96,4 +98,6 @@ run_check 'fingerprint runtime verifier self-test' node ./scripts/verify-fingerp
 run_check 'miner runtime verifier syntax' node --check ./scripts/verify-miner-runtime.mjs
 run_check 'miner runtime verifier self-test' node ./scripts/verify-miner-runtime.mjs --self-test
 run_check 'multisite runtime verifier syntax' node --check ./scripts/verify-multisite-runtime.mjs
+run_check 'Aegis Link profile sync' node --test ./scripts/aegis-link-sync_test.mjs
+run_check 'Aegis Link package environment' python3 ./scripts/aegis_link_environment_test.py
 run_check 'Access account usage view' node --test ./scripts/access-account-usage_test.mjs
