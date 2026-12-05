@@ -27,15 +27,26 @@ _FAST_GIT_TEMP = None
 _ORIGINAL_MODULE_PATH = None
 
 
+def _resolve_darwin_native_git():
+    try:
+        found = subprocess.check_output(['xcrun', '--find', 'git'], text=True, stderr=subprocess.DEVNULL).strip()
+        if found and Path(found).is_file() and os.access(found, os.X_OK):
+            return found
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for candidate in ('/Applications/Xcode.app/Contents/Developer/usr/bin/git',
+                      '/Library/Developer/CommandLineTools/usr/bin/git'):
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
 def setUpModule():
     global _FAST_GIT_TEMP, _ORIGINAL_MODULE_PATH
     if sys.platform != 'darwin':
         return
-    try:
-        found = subprocess.check_output(['xcrun', '--find', 'git'], text=True, stderr=subprocess.DEVNULL).strip()
-    except (OSError, subprocess.SubprocessError):
-        return
-    if not found or not Path(found).is_file():
+    found = _resolve_darwin_native_git()
+    if not found:
         return
     _FAST_GIT_TEMP = tempfile.TemporaryDirectory(prefix='aegis-fast-git-')
     bin_dir = Path(_FAST_GIT_TEMP.name)
@@ -756,6 +767,21 @@ else:
         uname_stub = tools / 'uname'
         uname_stub.write_text('#!/usr/bin/env bash\nif [[ "${1:-}" == -s ]]; then echo Linux; else echo aarch64; fi\n')
         uname_stub.chmod(0o755)
+        cipd_stub = tools / 'cipd'
+        cipd_stub.write_text(
+            '#!/usr/bin/env bash\n'
+            'if [[ "$#" -eq 2 && "$1" == expand-package-name && "$2" == \'infra/3pp/tools/gperf/${platform}\' ]]; then\n'
+            '  case "${TEST_ARCH:-}" in\n'
+            '    x64) echo infra/3pp/tools/gperf/linux-amd64; exit 0 ;;\n'
+            '    arm64) echo infra/3pp/tools/gperf/linux-arm64; exit 0 ;;\n'
+            '  esac\n'
+            'fi\n'
+            'AEGIS_FIXTURE_TOOL=cipd exec "$(dirname "$0")/fixture-tool" "$@"\n'
+        )
+        cipd_stub.chmod(0o755)
+        node_stub = tools / 'node'
+        node_stub.write_text('#!/usr/bin/env bash\n[[ "${GIT_OPTIONAL_LOCKS:-}" == 0 ]]\n')
+        node_stub.chmod(0o755)
         git_stub = tools / 'git'
         git_stub.write_text(
             '#!/usr/bin/env bash\n'
@@ -764,11 +790,29 @@ else:
             '    *" fetch "*|*" checkout "*|*" remote "*|*" reset "*|*" update-index "*) ;;\n'
             '    *) exec "$TEST_REAL_GIT" "$@" ;;\n'
             '  esac\n'
+            '  AEGIS_FIXTURE_TOOL=git exec "$(dirname "$0")/fixture-tool" "$@"\n'
+            'fi\n'
+            'last="${!#:-}"\n'
+            'case "$last" in\n'
+            '  safe.directory) exit 1 ;;\n'
+            '  --show-toplevel) printf \'%s\\n\' "$CHROMIUM_ROOT/src"; exit 0 ;;\n'
+            '  --absolute-git-dir|--git-common-dir) printf \'%s\\n\' "$CHROMIUM_ROOT/src/.git"; exit 0 ;;\n'
+            'esac\n'
+            'if [[ "$#" -ge 3 && "${*: -3}" == "rev-parse --verify HEAD" ]]; then\n'
+            '  printf \'%s\\n\' "$TEST_PIN"; exit 0\n'
+            'elif [[ "$#" -ge 2 && "${*: -2}" == "show HEAD:DEPS" ]]; then\n'
+            '  cat "$CHROMIUM_ROOT/src/DEPS"; exit 0\n'
+            'elif [[ "$#" -ge 4 && "${*: -4}" == "ls-tree HEAD -- DEPS" ]]; then\n'
+            '  echo "100644 blob fixture DEPS"; exit 0\n'
+            'elif [[ "$*" == "diff --cached --quiet -- DEPS" ]]; then\n'
+            '  exit 0\n'
+            'elif [[ "$#" -ge 5 && "${*: -5}" == "config --no-includes --show-scope --null --list" ]]; then\n'
+            '  exit 0\n'
             'fi\n'
             'AEGIS_FIXTURE_TOOL=git exec "$(dirname "$0")/fixture-tool" "$@"\n'
         )
         git_stub.chmod(0o755)
-        for name in ('gclient', 'cipd', 'vpython3', 'gn', 'autoninja', 'node'):
+        for name in ('gclient', 'vpython3', 'gn', 'autoninja'):
             (tools / name).symlink_to(tool.name)
         default_home = root / 'default-home'
         default_home.mkdir()
@@ -845,11 +889,7 @@ else:
         self.assertEqual(self.marker.read_text(), f'{self.site}\n')
 
     def test_pin_switch_authenticates_the_outgoing_chromium_and_v8_profile(self):
-        native_git = shutil.which('git')
-        if sys.platform == 'darwin' and shutil.which('xcrun'):
-            xcrun_git = subprocess.run(['xcrun', '--find', 'git'], capture_output=True, text=True).stdout.strip()
-            if xcrun_git and os.access(xcrun_git, os.X_OK):
-                native_git = xcrun_git
+        native_git = (_resolve_darwin_native_git() if sys.platform == 'darwin' else None) or shutil.which('git')
         git_env = {**self.env, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}
         v8 = self.source / 'v8'
         v8.mkdir()

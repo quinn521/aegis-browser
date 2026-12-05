@@ -1,18 +1,66 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {copyFileSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync, rmSync, chmodSync, symlinkSync} from 'node:fs';
+import {accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join, resolve} from 'node:path';
-import test from 'node:test';
+import {delimiter, join, resolve} from 'node:path';
+import {after, before, test} from 'node:test';
 import YAML from 'yaml';
 import {selectPlatformChecks} from '../check-platform-gate.mjs';
+
+let fastGitDirectory = null;
+let originalModulePath;
+
+function resolveDarwinNativeGit() {
+  try {
+    const found = execFileSync('xcrun', ['--find', 'git'], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']}).trim();
+    if (found && existsSync(found)) {
+      accessSync(found, constants.X_OK);
+      return found;
+    }
+  } catch {
+    // Fall back to standard Xcode / Command Line Tools locations below.
+  }
+  for (const candidate of [
+    '/Applications/Xcode.app/Contents/Developer/usr/bin/git',
+    '/Library/Developer/CommandLineTools/usr/bin/git',
+  ]) {
+    try {
+      if (existsSync(candidate)) {
+        accessSync(candidate, constants.X_OK);
+        return candidate;
+      }
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return null;
+}
+
+before(() => {
+  if (process.platform !== 'darwin') return;
+  const nativeGit = resolveDarwinNativeGit();
+  if (!nativeGit) return;
+  fastGitDirectory = mkdtempSync(join(tmpdir(), 'aegis-fast-git-'));
+  chmodSync(fastGitDirectory, 0o700);
+  symlinkSync(nativeGit, join(fastGitDirectory, 'git'));
+  originalModulePath = process.env.PATH;
+  process.env.PATH = originalModulePath ? `${fastGitDirectory}${delimiter}${originalModulePath}` : fastGitDirectory;
+});
+
+after(() => {
+  if (!fastGitDirectory) return;
+  if (originalModulePath === undefined) delete process.env.PATH;
+  else process.env.PATH = originalModulePath;
+  rmSync(fastGitDirectory, {recursive: true, force: true});
+  fastGitDirectory = null;
+});
 
 const script = resolve('scripts/ci/platform-impact.mjs');
 const androidApk = 'apps/browser/scripts/ci/android_apk.py';
 
 test('Android coverage uses the complete tested diff and the actual PR parents', () => {
   const root = mkdtempSync(join(tmpdir(), 'coverage-impact-'));
-  const git = (...args) => execFileSync('git', args, {cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']}).trim();
+  const git = (...args) => execFileSync('git', ['-c', 'gc.auto=0', ...args], {cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']}).trim();
   const save = (path, text) => {
     mkdirSync(join(root, path, '..'), {recursive: true});
     writeFileSync(join(root, path), text);
@@ -218,7 +266,7 @@ const assertTrustedRouteDefaults = run => {
 
 test('platform routing binds real merge parents and rejects hidden product changes', () => {
   const root = mkdtempSync(join(tmpdir(), 'platform-impact-'));
-  const git = (...args) => execFileSync('git', args, {cwd: root, encoding: 'utf8'}).trim();
+  const git = (...args) => execFileSync('git', ['-c', 'gc.auto=0', ...args], {cwd: root, encoding: 'utf8'}).trim();
   const doc = 'docs/plans/access-build-portability/acceptance.md';
   const iosDocs = ['en', 'zh-CN', 'zh-TW'].map(language => `docs/ios-webkit-protection.${language}.md`);
   const macDocs = ['toolbar-bubble', 'bubble-session'].map(topic => `docs/plans/macos-access-${topic}-NOTES.md`);
@@ -318,7 +366,7 @@ test('platform routing binds real merge parents and rejects hidden product chang
 
 test('paths select platforms and commit types select stage depth', () => {
   const root = mkdtempSync(join(tmpdir(), 'platform-route-'));
-  const git = (...args) => execFileSync('git', args, {cwd: root, encoding: 'utf8'}).trim();
+  const git = (...args) => execFileSync('git', ['-c', 'gc.auto=0', ...args], {cwd: root, encoding: 'utf8'}).trim();
   const save = (path, text) => { mkdirSync(join(root, path, '..'), {recursive: true}); writeFileSync(join(root, path), text); };
   const planFor = env => {
     const result = spawnSync(process.execPath, [script], {cwd: root, env: {...process.env, CI_LIGHTWEIGHT_ADMITTED: 'true', GITHUB_OUTPUT: '', ...env}, encoding: 'utf8'});
