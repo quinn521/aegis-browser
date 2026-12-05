@@ -69,18 +69,15 @@ def verify_source(source, browser=BROWSER, platform='desktop', product_commit=No
     if source_baseline is not None and platform != 'android':
         raise ValueError('只有 Android 构建可复用本次重放基线')
 
-    single_account_lock = False
     check_android_deps = False
     if platform == 'android':
-        single_account_lock = (
-            not is_private_snapshot
-            and os.path.lexists(source.parent / '.aegis-cipd.lock')
-            and not os.path.lexists(source.parent / '.aegis-android-site.json')
-            and not os.path.lexists(source.parent / '.aegis-android-sync-architecture')
+        has_sync_marker = (
+            os.path.lexists(source.parent / '.aegis-android-sync-architecture')
+            or os.path.lexists(source / '.git/aegis-android-sync-architecture')
         )
         check_android_deps = (
             not is_private_snapshot
-            and (not single_account_lock or _checkout_has_committed_deps(source))
+            and (has_sync_marker or _checkout_has_committed_deps(source))
         )
         if product_commit is not None or _browser_is_git_tracked(browser):
             product_commit = product_commit or git(browser, 'rev-parse', 'HEAD')
@@ -98,10 +95,7 @@ def verify_source(source, browser=BROWSER, platform='desktop', product_commit=No
     with inputs as (pin, patches):
         base = pin['commit']
         if platform == 'android' and check_android_deps:
-            if single_account_lock:
-                sync_host_cpu = 'x64'
-            else:
-                sync_host_cpu = android_sync_architecture(source, base)
+            sync_host_cpu = android_sync_architecture(source, base)
         if source_baseline is None:
             chromium_tree = verify_tree(source, base, patches)
             v8_base = git(source, 'rev-parse', base + ':v8')
@@ -138,8 +132,7 @@ def verify_source(source, browser=BROWSER, platform='desktop', product_commit=No
         system, architecture = producer_host or (host_platform.system(), host_platform.machine())
         result['producerHost'] = {'platform': system.lower(), 'architecture': architecture.lower()}
         result['syncHostCpu'] = sync_host_cpu
-        result['dependenciesSha256'] = android_dependency_digest(
-            source, browser, product_commit, require_sync_marker=not single_account_lock)
+        result['dependenciesSha256'] = android_dependency_digest(source, browser, product_commit)
     if source_baseline is not None:
         if source_baseline != result:
             raise ValueError('Android 源码与本次重放基线不一致')

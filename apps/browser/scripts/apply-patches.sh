@@ -32,7 +32,7 @@ finish_android_patching() {
     wait "$patch_worker" || true
   fi
   if [[ -n "$android_snapshot" ]]; then rm -rf -- "$android_snapshot"; fi
-  rmdir -- "$source_lock"
+  if [[ -n "$source_lock" ]]; then rmdir -- "$source_lock"; fi
   exit "$rc"
 }
 
@@ -86,11 +86,16 @@ print(pin["commit"])')"
   fi
   android_snapshot=""
   # Use the same checkout lock as sync, APK compilation and publication.
+  # On registered split-account sites, coordination is buildUid-owned; the
+  # exclusive FD-8 site lease plus require_unreserved_checkout guard syncUid.
   source_lock="$(python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" <<'PY'
 from pathlib import Path
 from runpy import run_path
 import sys
-print(run_path(sys.argv[1])["candidate_lock_path"](Path(sys.argv[2]), android=True))
+guards = run_path(sys.argv[1])
+site = Path(sys.argv[2]).resolve(strict=True)
+if guards["site_registration"](site, android=True) is None:
+    print(guards["candidate_lock_path"](site, android=True))
 PY
 )"
   cancel_status=0
@@ -99,7 +104,9 @@ PY
   trap 'cancel_android_patching 129' HUP
   trap 'cancel_android_patching 130' INT
   trap 'cancel_android_patching 143' TERM
-  if (trap '' HUP INT TERM; mkdir "$source_lock"); then
+  if [[ -z "$source_lock" ]]; then
+    trap finish_android_patching EXIT
+  elif (trap '' HUP INT TERM; mkdir "$source_lock"); then
     trap finish_android_patching EXIT
   else
     if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
@@ -108,14 +115,18 @@ PY
   fi
   starting=0
   if [[ "$cancel_status" != 0 ]]; then exit "$cancel_status"; fi
-  python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" <<'PY'
+  python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" "$source_lock" <<'PY'
 import os
 from pathlib import Path
 from runpy import run_path
 import sys
 guards = run_path(sys.argv[1])
 site = Path(sys.argv[2]).resolve(strict=True)
+own_lock = Path(sys.argv[3]) if sys.argv[3] else None
 for root in guards["site_reservation_roots"](site, android=True):
+    candidate_lock = root / ".aegis-ci-lock"
+    if own_lock is None and os.path.lexists(candidate_lock):
+        raise SystemExit("Another Chromium candidate operation requires its existing checkout lock")
     with os.scandir(root) as markers:
         for marker in markers:
             if marker.name.startswith(guards["RESERVATION_PREFIX"]):

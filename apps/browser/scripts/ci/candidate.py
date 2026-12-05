@@ -210,7 +210,11 @@ def apply_if_base(src, base, patches, log, *, site_fd=None, supervisor=None):
             argv = [git_executable(), '--no-replace-objects', '-C', str(src), '-c', 'user.name=Aegis CI',
                     '-c', 'user.email=aegis-ci@users.noreply.github.com', 'am', '--3way', str(patches / name)]
             if sys.platform == 'linux' and supervisor is not None:
-                with supervised_linux_command(argv, src, output, subprocess.STDOUT, supervisor, pass_fds=inherited) as process:
+                sup_env = ({**os.environ, 'AEGIS_CHROMIUM_SITE_LOCK_FD': str(site_fd),
+                            'AEGIS_CHROMIUM_SITE_LOCK_MODE': 'exclusive'}
+                           if site_fd is not None else None)
+                with supervised_linux_command(argv, src, output, subprocess.STDOUT, supervisor,
+                                              env=sup_env, pass_fds=inherited) as process:
                     returncode = process.wait()
             else:
                 # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
@@ -396,8 +400,15 @@ def android_sync_record(src, architecture, chromium_pin):
 
 def android_sync_architecture(src, chromium_pin):
     src = src.resolve(strict=True)
-    marker = android_sync_root(src) / '.aegis-android-sync-architecture'
-    recovery = 'Run fetch-chromium.sh --android-sync once to record this checkout and its dependency selection.'
+    site_marker = android_sync_root(src) / '.aegis-android-sync-architecture'
+    git_marker = src / '.git/aegis-android-sync-architecture'
+    marker = site_marker if os.path.lexists(site_marker) else (
+        git_marker if os.path.lexists(git_marker) else site_marker
+    )
+    recovery = (
+        'Run bash apps/browser/scripts/fetch-chromium.sh '
+        '(formerly fetch-chromium.sh --android-sync once) to record this checkout and its dependency selection.'
+    )
     if marker.is_symlink():
         raise ValueError(f'Android sync architecture marker must be a regular file: {marker}')
     if not marker.exists():
@@ -1254,16 +1265,35 @@ def _gcs_role_for_object(destination, object_name, node_destinations, host_sysro
             return role
     if destination == host_sysroot['destination']:
         return host_sysroot['role']
-    if 'rust' in destination:
+    if destination == 'src/third_party/rust-toolchain':
         return 'rust'
-    if 'llvm-build' in destination:
+    if destination == 'src/third_party/llvm-build/Release+Asserts':
         leaf = Path(object_name).name
-        return 'clang' if leaf.startswith('clang-') else 'clang-runtime'
+        if leaf.startswith(('clang-android-runtime', 'clangrt-')):
+            return 'clang-runtime'
+        if leaf.startswith('clang-') and not leaf.startswith(('clang-tidy-', 'clang-format-', 'clangd-')):
+            return 'clang'
+        return 'llvm-extra'
     slug = re.sub(r'[^a-z0-9]+', '-', destination.removeprefix('src/').lower()).strip('-')
     return slug if slug and slug[0].isalpha() else f'gcs-{slug or "object"}'
 
 
+def _validate_gcs_output_file(raw):
+    if raw is None:
+        return None
+    if (not isinstance(raw, str) or not raw or '/' in raw or '\\' in raw
+            or raw in ('.', '..') or any(ch in raw for ch in ('\x00', '\n', '\r'))):
+        raise ValueError(f'Invalid GCS output_file in DEPS: {raw!r}')
+    return raw
+
+
 def _selected_gcs_objects_from_deps(deps_text, profile_vars, excluded_deps, node_destinations, host_sysroot):
+    allowed_destinations = {
+        'src/third_party/llvm-build/Release+Asserts',
+        'src/third_party/rust-toolchain',
+        *node_destinations.values(),
+        host_sysroot['destination'],
+    }
     parsed = ast.parse(deps_text)
     variables = {}
     deps_node = None
@@ -1280,11 +1310,11 @@ def _selected_gcs_objects_from_deps(deps_text, profile_vars, excluded_deps, node
     variables.update(profile_vars)
     evaluate = _make_deps_evaluator(variables)
     objects = []
-    seen_destinations = set()
     if deps_node is not None:
         for key_node, val_node in zip(deps_node.keys, deps_node.values):
             destination = local_gclient_value(key_node)
-            if not isinstance(destination, str) or destination.removeprefix('src/') in excluded_deps:
+            if (not isinstance(destination, str) or destination not in allowed_destinations
+                    or destination.removeprefix('src/') in excluded_deps):
                 continue
             if not isinstance(val_node, ast.Dict):
                 continue
@@ -1301,7 +1331,7 @@ def _selected_gcs_objects_from_deps(deps_text, profile_vars, excluded_deps, node
                     continue
                 object_name = item['object_name']
                 role = _gcs_role_for_object(destination, object_name, node_destinations, host_sysroot)
-                objects.append({
+                record = {
                     'destination': destination,
                     'bucket': bucket,
                     'role': role,
@@ -1309,8 +1339,11 @@ def _selected_gcs_objects_from_deps(deps_text, profile_vars, excluded_deps, node
                     'sha256': item['sha256sum'],
                     'generation': item['generation'],
                     'size': item['size_bytes'],
-                })
-                seen_destinations.add(destination)
+                }
+                output_file = _validate_gcs_output_file(item.get('output_file'))
+                if output_file is not None:
+                    record['outputFile'] = output_file
+                objects.append(record)
     return objects
 
 
@@ -1492,10 +1525,11 @@ def verify_android_private_deps(job, *, admission, browser=BROWSER, product_comm
     ci_dir = str(Path(__file__).resolve().parent)
     if ci_dir not in sys.path:
         sys.path.insert(0, ci_dir)
-    from android_cipd import stream_digest
+    from android_cipd import BUILD_INPUTS, REQUIRED_GENERATED_FILES, stream_digest
     from android_build_snapshot import (
         is_digest, open_directory, open_regular, read_private_context, receipt_admission_binding, receipt_digest,
-        selected_git_dependencies, source_identity, validate_generated_files, validate_sync_admission,
+        selected_gcs_destinations, selected_git_dependencies, source_identity, validate_generated_files,
+        validate_sync_admission,
     )
 
     job = Path(job).resolve(strict=True)
@@ -1518,11 +1552,53 @@ def verify_android_private_deps(job, *, admission, browser=BROWSER, product_comm
         validate_generated_files(src_fd, admission, private=True)
 
     selected = selected_git_dependencies(admission)
+    authenticated_overlays = {
+        'out',
+        *(Path(p).relative_to('src').as_posix() for p in REQUIRED_GENERATED_FILES),
+        *(Path(p).relative_to('src').as_posix() for p in selected_gcs_destinations(admission)),
+        *(Path(p).relative_to('src').as_posix()
+          for p in json.loads(BUILD_INPUTS.read_text(encoding='utf-8'))
+          if p.startswith('src/')),
+    }
     rules = git(browser, 'show', f'{product_commit}:./config/source-identity-excludes', binary=True)
     offline = dict(os.environ, GIT_NO_LAZY_FETCH='1')
     with tempfile.TemporaryDirectory(prefix='aegis-private-ignores-') as temp_dir:
         excludes = Path(temp_dir) / 'source-identity-excludes'
         excludes.write_bytes(rules)
+
+        def verify_private_git_checkout(checkout, checkout_rel, populated_subrepos):
+            overlay_children = set()
+            for item in authenticated_overlays:
+                if not checkout_rel:
+                    if not any(item == sub or item.startswith(sub + '/') for sub in populated_subrepos):
+                        overlay_children.add(item)
+                elif item.startswith(checkout_rel + '/'):
+                    rel_item = Path(item).relative_to(checkout_rel).as_posix()
+                    if not any(rel_item == sub or rel_item.startswith(sub + '/') for sub in populated_subrepos):
+                        overlay_children.add(rel_item)
+            excluded_paths = sorted(set(populated_subrepos) | overlay_children)
+            paths = ('.', *(f':(exclude){child}' for child in excluded_paths))
+            absent = set()
+            for row in git_records(checkout, 'ls-tree', '-rz', 'HEAD', env=offline):
+                if row.startswith(b'160000 '):
+                    sub_rel = os.fsdecode(row.split(b'\t', 1)[1])
+                    if sub_rel not in populated_subrepos:
+                        absent.add(sub_rel)
+            _verify_checkout_worktree_and_blobs(checkout, paths, absent, excludes, offline)
+
+        v8_checkout = private_src / 'v8'
+        if v8_checkout.is_symlink() or not v8_checkout.is_dir() or v8_checkout.resolve() != v8_checkout:
+            raise ValueError(f'Missing physical private V8 checkout: {v8_checkout}')
+        v8_subrepos = [
+            Path(other).relative_to('v8').as_posix()
+            for other in selected
+            if other.as_posix().startswith('v8/')
+        ]
+        src_subrepos = ['v8', *(dep_rel.as_posix() for dep_rel in selected
+                                if not dep_rel.as_posix().startswith('v8/'))]
+        verify_private_git_checkout(private_src, '', src_subrepos)
+        verify_private_git_checkout(v8_checkout, 'v8', v8_subrepos)
+
         for dep_rel, expected_rev in sorted(selected.items()):
             checkout = private_src / dep_rel
             if checkout.is_symlink() or not checkout.is_dir() or checkout.resolve() != checkout:
@@ -1530,20 +1606,13 @@ def verify_android_private_deps(job, *, admission, browser=BROWSER, product_comm
             identity = git(checkout, 'rev-parse', '--show-toplevel', 'HEAD', env=offline).splitlines()
             if identity != [str(checkout), expected_rev]:
                 raise ValueError(f'Private Git dependency differs from admitted revision: {checkout}')
-            nested_Prefix = dep_rel.as_posix() + '/'
+            nested_prefix = dep_rel.as_posix() + '/'
             nested_children = [
                 Path(other).relative_to(dep_rel).as_posix()
                 for other in selected
-                if other != dep_rel and other.as_posix().startswith(nested_Prefix)
+                if other != dep_rel and other.as_posix().startswith(nested_prefix)
             ]
-            paths = ('.', *(f':(exclude){child}' for child in nested_children))
-            absent = set()
-            for row in git_records(checkout, 'ls-tree', '-rz', 'HEAD', env=offline):
-                if row.startswith(b'160000 '):
-                    sub_rel = os.fsdecode(row.split(b'\t', 1)[1])
-                    if sub_rel not in nested_children:
-                        absent.add(sub_rel)
-            _verify_checkout_worktree_and_blobs(checkout, paths, absent, excludes, offline)
+            verify_private_git_checkout(checkout, dep_rel.as_posix(), nested_children)
 
     return {
         **receipt_admission_binding(admission),
@@ -1555,38 +1624,59 @@ def verify_android_private_deps(job, *, admission, browser=BROWSER, product_comm
     }
 
 
+class _GcsHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlsplit(newurl)
+        host = (parsed.hostname or '').lower()
+        if parsed.scheme != 'https' or not (
+            host == 'storage.googleapis.com' or host.endswith('.googleusercontent.com')
+        ):
+            raise ValueError(f'Disallowed GCS redirect target: {newurl}')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _stage_gcs_archive(item, donor_site, archives, staged_archive, *, reserve, job):
     from android_cipd import require_free_space, stream_digest
     from android_build_snapshot import open_directories, open_directory, open_regular
 
     safe_object = item['objectName'].replace('/', '_')
     leaf = Path(item['objectName']).name
+    output_file = _validate_gcs_output_file(item.get('outputFile'))
     expected_size = item['size']
     expected_sha = item['sha256']
 
     def copy_from_fd(dir_fd, names):
-        for name in names:
+        for name in dict.fromkeys(names):
             try:
                 src_stream = open_regular(name, parent=dir_fd)
             except (FileNotFoundError, ValueError):
                 continue
-            with src_stream, staged_archive.open('wb') as dst_stream:
+            with src_stream:
                 entry = os.fstat(src_stream.fileno())
                 if entry.st_size != expected_size:
                     raise ValueError(f"GCS archive size mismatch for {item['destination']}")
-                actual_sha = stream_digest(src_stream, dst_stream, size=expected_size).hex()
+                require_free_space(job, reserve, incoming=expected_size)
+                with staged_archive.open('wb') as dst_stream:
+                    actual_sha = stream_digest(src_stream, dst_stream, size=expected_size).hex()
             if actual_sha != expected_sha:
+                staged_archive.unlink(missing_ok=True)
                 raise ValueError(f"GCS archive SHA-256 mismatch for {item['destination']}")
             return True
         return False
 
+    archive_candidates = (expected_sha, safe_object, leaf, *((output_file,) if output_file else ()))
     if archives is not None:
         archives_root = Path(archives).resolve(strict=True)
         with open_directory(archives_root) as archives_fd:
-            if not copy_from_fd(archives_fd, (expected_sha, safe_object, leaf)):
+            if not copy_from_fd(archives_fd, archive_candidates):
                 raise ValueError(f"Missing GCS archive for {item['destination']} ({item['objectName']})")
         return
 
+    donor_names = (
+        *((output_file, f'.{output_file}') if output_file else ()),
+        f'.{safe_object}',
+        f'.{leaf}',
+    )
     with ExitStack() as stack:
         donor_fd = stack.enter_context(open_directory(donor_site))
         dest_parts = Path(item['destination']).parts
@@ -1594,7 +1684,7 @@ def _stage_gcs_archive(item, donor_site, archives, staged_archive, *, reserve, j
             dest_fd = open_directories(stack, donor_fd, dest_parts)
         except (FileNotFoundError, ValueError):
             dest_fd = None
-        if dest_fd is not None and copy_from_fd(dest_fd, (f'.{safe_object}', f'.{leaf}')):
+        if dest_fd is not None and copy_from_fd(dest_fd, donor_names):
             return
         try:
             cache_fd = open_directories(stack, donor_fd, ('.gcs-cache',))
@@ -1617,8 +1707,9 @@ def _stage_gcs_archive(item, donor_site, archives, staged_archive, *, reserve, j
         raise ValueError(f'Disallowed GCS download URL: {url}')
     digest = hashlib.sha256()
     written = 0
+    opener = urllib.request.build_opener(_GcsHttpsRedirectHandler())
     # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
-    with urllib.request.urlopen(url, timeout=300) as response, staged_archive.open('wb') as dst_stream:  # nosec B310
+    with opener.open(url, timeout=300) as response, staged_archive.open('wb') as dst_stream:  # nosec B310
         while chunk := response.read(1024 * 1024):
             written += len(chunk)
             if written > expected_size:
@@ -1694,16 +1785,22 @@ def _unlink_existing_non_dir(out_path):
         out_path.unlink()
 
 
-def _extract_verified_gcs_archive(archive_path, target_dir, object_name, *, reserve, job):
+def _copy_stream_with_reserve(src_stream, dst_stream, *, job, reserve, require_free_space):
+    while chunk := src_stream.read(1024 * 1024):
+        require_free_space(job, reserve, incoming=len(chunk))
+        dst_stream.write(chunk)
+
+
+def _extract_verified_gcs_archive(archive_path, target_dir, object_name, *, reserve, job, output_file=None):
     from android_cipd import require_free_space, staging_space
 
     target_dir.mkdir(parents=True, exist_ok=True)
     target_dir.chmod(0o700)
-    lower = object_name.lower()
+    output_file = _validate_gcs_output_file(output_file)
     archive_links = {}
     all_destinations = set()
 
-    if lower.endswith('.zip'):
+    if zipfile.is_zipfile(archive_path):
         with zipfile.ZipFile(archive_path, 'r') as zf:
             regular_entries = []
             dir_entries = []
@@ -1732,8 +1829,11 @@ def _extract_verified_gcs_archive(archive_path, target_dir, object_name, *, rese
                 out_path = target_dir.joinpath(*rel.parts)
                 _unlink_existing_non_dir(out_path)
                 staging_space(out_path.parent, reserve, entries=1)
+                if info.file_size > 0:
+                    require_free_space(job, reserve, incoming=min(info.file_size, 1024 * 1024))
                 with zf.open(info, 'r') as src_stream, out_path.open('xb') as dst_stream:
-                    shutil.copyfileobj(src_stream, dst_stream)
+                    _copy_stream_with_reserve(
+                        src_stream, dst_stream, job=job, reserve=reserve, require_free_space=require_free_space)
                 out_path.chmod(0o700 if (mode & 0o100) else 0o600)
                 require_free_space(job, reserve)
             for rel, link_target in archive_links.items():
@@ -1747,66 +1847,84 @@ def _extract_verified_gcs_archive(archive_path, target_dir, object_name, *, rese
                     raise ValueError(f'GCS zip symlink escapes destination: {rel}')
         return
 
-    with tarfile.open(archive_path, mode='r:*') as tf:
-        members = [m for m in tf.getmembers() if m.name not in ('.', './')]
-        extracted_regular = set()
-        hardlinks = []
-        dir_entries = []
-        reg_entries = []
-        for member in members:
-            rel = _normalize_archive_member_path(member.name, 'tar')
-            if member.isdir():
-                dir_entries.append(rel)
-                continue
-            if rel in all_destinations:
-                raise ValueError(f'Duplicate GCS tar entry: {member.name}')
-            all_destinations.add(rel)
-            if member.issym():
-                archive_links[rel] = member.linkname
-            elif member.islnk():
-                target_rel = _normalize_archive_member_path(member.linkname, 'tar hardlink')
-                hardlinks.append((rel, target_rel))
-            elif member.isreg():
-                extracted_regular.add(rel)
-                reg_entries.append((rel, member))
-            else:
-                raise ValueError(f'Unsupported GCS tar member type in {object_name}: {member.name}')
-        if any(parent in archive_links for path in (*dir_entries, *all_destinations) for parent in path.parents):
-            raise ValueError(f'GCS tar archive writes through an archive symlink in {object_name}')
-        for rel, target_rel in hardlinks:
-            if target_rel not in extracted_regular:
-                raise ValueError(f'Unsafe GCS tar hardlink target in {object_name}: {rel} -> {target_rel}')
-        _validate_archive_links_in_memory(archive_links, object_name)
-        for rel in dir_entries:
-            _ensure_private_subdirs(target_dir, rel, archive_links, reserve)
-        for rel, member in reg_entries:
-            _ensure_private_subdirs(target_dir, rel.parent, archive_links, reserve)
-            out_path = target_dir.joinpath(*rel.parts)
-            _unlink_existing_non_dir(out_path)
-            staging_space(out_path.parent, reserve, entries=1)
-            extracted = tf.extractfile(member)
-            if extracted is None:
-                raise ValueError(f'Unreadable GCS tar regular file: {member.name}')
-            with extracted, out_path.open('xb') as dst_stream:
-                shutil.copyfileobj(extracted, dst_stream)
-            out_path.chmod(0o700 if (member.mode & 0o100) else 0o600)
-            require_free_space(job, reserve)
-        for rel, target_rel in hardlinks:
-            _ensure_private_subdirs(target_dir, rel.parent, archive_links, reserve)
-            out_path = target_dir.joinpath(*rel.parts)
-            target_path = target_dir.joinpath(*target_rel.parts)
-            _unlink_existing_non_dir(out_path)
-            staging_space(out_path.parent, reserve, entries=1)
-            os.link(target_path, out_path)
-        for rel, link_target in archive_links.items():
-            _ensure_private_subdirs(target_dir, rel.parent, archive_links, reserve)
-            out_path = target_dir.joinpath(*rel.parts)
-            _unlink_existing_non_dir(out_path)
-            staging_space(out_path.parent, reserve, entries=1)
-            out_path.symlink_to(link_target)
-            if not out_path.resolve(strict=False).is_relative_to(target_dir):
-                out_path.unlink()
-                raise ValueError(f'GCS tar symlink escapes destination: {rel}')
+    if tarfile.is_tarfile(archive_path):
+        with tarfile.open(archive_path, mode='r:*') as tf:
+            members = [m for m in tf.getmembers() if m.name not in ('.', './')]
+            extracted_regular = set()
+            hardlinks = []
+            dir_entries = []
+            reg_entries = []
+            for member in members:
+                rel = _normalize_archive_member_path(member.name, 'tar')
+                if member.isdir():
+                    dir_entries.append(rel)
+                    continue
+                if rel in all_destinations:
+                    raise ValueError(f'Duplicate GCS tar entry: {member.name}')
+                all_destinations.add(rel)
+                if member.issym():
+                    archive_links[rel] = member.linkname
+                elif member.islnk():
+                    target_rel = _normalize_archive_member_path(member.linkname, 'tar hardlink')
+                    hardlinks.append((rel, target_rel))
+                elif member.isreg():
+                    extracted_regular.add(rel)
+                    reg_entries.append((rel, member))
+                else:
+                    raise ValueError(f'Unsupported GCS tar member type in {object_name}: {member.name}')
+            if any(parent in archive_links for path in (*dir_entries, *all_destinations) for parent in path.parents):
+                raise ValueError(f'GCS tar archive writes through an archive symlink in {object_name}')
+            for rel, target_rel in hardlinks:
+                if target_rel not in extracted_regular:
+                    raise ValueError(f'Unsafe GCS tar hardlink target in {object_name}: {rel} -> {target_rel}')
+            _validate_archive_links_in_memory(archive_links, object_name)
+            for rel in dir_entries:
+                _ensure_private_subdirs(target_dir, rel, archive_links, reserve)
+            for rel, member in reg_entries:
+                _ensure_private_subdirs(target_dir, rel.parent, archive_links, reserve)
+                out_path = target_dir.joinpath(*rel.parts)
+                _unlink_existing_non_dir(out_path)
+                staging_space(out_path.parent, reserve, entries=1)
+                if member.size > 0:
+                    require_free_space(job, reserve, incoming=min(member.size, 1024 * 1024))
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    raise ValueError(f'Unreadable GCS tar regular file: {member.name}')
+                with extracted, out_path.open('xb') as dst_stream:
+                    _copy_stream_with_reserve(
+                        extracted, dst_stream, job=job, reserve=reserve, require_free_space=require_free_space)
+                out_path.chmod(0o700 if (member.mode & 0o100) else 0o600)
+                require_free_space(job, reserve)
+            for rel, target_rel in hardlinks:
+                _ensure_private_subdirs(target_dir, rel.parent, archive_links, reserve)
+                out_path = target_dir.joinpath(*rel.parts)
+                target_path = target_dir.joinpath(*target_rel.parts)
+                _unlink_existing_non_dir(out_path)
+                staging_space(out_path.parent, reserve, entries=1)
+                os.link(target_path, out_path)
+            for rel, link_target in archive_links.items():
+                _ensure_private_subdirs(target_dir, rel.parent, archive_links, reserve)
+                out_path = target_dir.joinpath(*rel.parts)
+                _unlink_existing_non_dir(out_path)
+                staging_space(out_path.parent, reserve, entries=1)
+                out_path.symlink_to(link_target)
+                if not out_path.resolve(strict=False).is_relative_to(target_dir):
+                    out_path.unlink()
+                    raise ValueError(f'GCS tar symlink escapes destination: {rel}')
+        return
+
+    if output_file is not None:
+        out_path = target_dir / output_file
+        _unlink_existing_non_dir(out_path)
+        staging_space(target_dir, reserve, entries=1)
+        with archive_path.open('rb') as src_stream, out_path.open('xb') as dst_stream:
+            _copy_stream_with_reserve(
+                src_stream, dst_stream, job=job, reserve=reserve, require_free_space=require_free_space)
+        out_path.chmod(0o600)
+        require_free_space(job, reserve)
+        return
+
+    raise ValueError(f'Unsupported GCS archive format for {object_name}')
 
 
 def verify_android_private_gcs(job, *, admission, browser=BROWSER, product_commit, profile, archives=None):
@@ -1842,7 +1960,9 @@ def verify_android_private_gcs(job, *, admission, browser=BROWSER, product_commi
             _stage_gcs_archive(item, donor_site, archives, staged_archive, reserve=reserve, job=job)
             require_free_space(job, reserve)
             dest_dir = private_member(job, Path(item['destination']), reserve=reserve)
-            _extract_verified_gcs_archive(staged_archive, dest_dir, item['objectName'], reserve=reserve, job=job)
+            _extract_verified_gcs_archive(
+                staged_archive, dest_dir, item['objectName'],
+                reserve=reserve, job=job, output_file=item.get('outputFile'))
             staged_archive.unlink(missing_ok=True)
 
     payloads = {destination: payload_digest(job, [destination]) for destination in sorted(destinations)}
@@ -2006,10 +2126,17 @@ def supervised_linux_command(argv, cwd, stdout, stderr, supervisor, env=None, *,
 
     previous = {sig: signal.signal(sig, cancel) for sig in signals}
     try:
+        popen_kwargs = {}
+        if env is not None:
+            popen_kwargs['env'] = env
+        if pass_fds:
+            popen_kwargs['pass_fds'] = pass_fds
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         process = subprocess.Popen([sys.executable, '-B', '-c', supervisor, *argv], cwd=cwd,  # nosec B603
                                    stdout=stdout, stderr=stderr, start_new_session=True, shell=False,
-                                   env=env, pass_fds=pass_fds)
+                                   **popen_kwargs)
+        if isinstance(getattr(process, 'pid', None), int):
+            process._aegis_supervised = True
         if interrupted is not None:
             process.terminate()
         yield process
@@ -2028,6 +2155,8 @@ def supervised_linux_command(argv, cwd, stdout, stderr, supervisor, env=None, *,
 def stop_candidate_process(process):
     if os.name == 'nt':
         subprocess.run([windows_system_executable('taskkill.exe'), '/PID', str(process.pid), '/T', '/F'], check=False)
+    elif getattr(process, '_aegis_supervised', False) is True:
+        process.terminate()
     else:
         stop_tree = runpy.run_path(str(BROWSER / 'scripts/build_processes.py'))['stop_process_tree']
         try:
@@ -2075,10 +2204,7 @@ def _execute_monitored_command(command, cwd, log, disk_path, minimum, *, allow_p
                     raise RuntimeError('空间不足或执行超时，已停止并保留全部文件')
                 time.sleep(2)
         except BaseException:
-            if sys.platform == 'linux':
-                process.terminate()
-            else:
-                stop_candidate_process(process)
+            stop_candidate_process(process)
             process.wait()
             raise
         if stdout_path is not None:
@@ -2444,10 +2570,12 @@ def build(name, evidence, *, mac_upstream=False):
                             raise ValueError('Android private source context differs from its sealed ' + field)
                 elif name == 'android':
                     result['androidSyncHostCpu'] = 'x64'
-                    has_sync_marker = os.path.lexists(site / '.aegis-android-sync-architecture')
+                    has_sync_marker = (
+                        os.path.lexists(site / '.aegis-android-sync-architecture')
+                        or os.path.lexists(src / '.git/aegis-android-sync-architecture')
+                    )
                     if (src / '.git').exists() or has_sync_marker or (site / '.gclient').stat().st_size > 0:
-                        dependencies_digest = android_dependency_digest(
-                            src, BROWSER, product_commit, require_sync_marker=has_sync_marker)
+                        dependencies_digest = android_dependency_digest(src, BROWSER, product_commit)
                         result['androidDependenciesSha256'] = dependencies_digest
 
                 out.mkdir(parents=True, exist_ok=True)
@@ -2554,7 +2682,7 @@ def build(name, evidence, *, mac_upstream=False):
                                                        src, evidence / 'gn-profile-after.log', out, minimum,
                                                        site_fd=site_fd, supervisor=supervisor)
                         if dependencies_digest is not None and android_dependency_digest(
-                                src, BROWSER, product_commit, require_sync_marker=has_sync_marker) != dependencies_digest:
+                                src, BROWSER, product_commit) != dependencies_digest:
                             raise ValueError('Android Git dependencies changed during compilation')
                         if not all(checkout_matches(*item) for item in source_states):
                             raise ValueError('Android Chromium or V8 source changed during compilation')
@@ -2624,7 +2752,7 @@ def build(name, evidence, *, mac_upstream=False):
                                 or git(checkout, 'status', '--porcelain', '--ignore-submodules=all')):
                             raise ValueError('验收期间Chromium或V8源码发生变化')
                     if dependencies_digest is not None and android_dependency_digest(
-                            src, BROWSER, product_commit, require_sync_marker=has_sync_marker) != dependencies_digest:
+                            src, BROWSER, product_commit) != dependencies_digest:
                         raise ValueError('Android Git dependencies changed during runtime acceptance')
                     verify_uploadable_evidence(accepted, evidence)
                     contract.validate_features(accepted, features, feature_hash,

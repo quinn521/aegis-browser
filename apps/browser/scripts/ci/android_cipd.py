@@ -1959,25 +1959,28 @@ def check_offline_resolutions(record, pins, required, *, complete=False):
         raise ValueError('Offline CIPD tag resolution differs from the pinned instance')
 
 
-def source_git_command(source, git):
+def source_git_command(source, git, *, trust_parent=None):
     git_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
 
     git_env['GIT_NO_LAZY_FETCH'] = '1'
     git_env['GIT_ALLOW_PROTOCOL'] = ''
     git_env['GIT_GRAFT_FILE'] = os.devnull
     git_env['GIT_OPTIONAL_LOCKS'] = '0'
+    trust = scoped_git_trust(source, git, git_env)
+    if len(trust) == 2 and trust_parent is not None and len(scoped_git_trust(trust_parent, git, git_env)) > 2:
+        trust = ['-c', 'safe.directory=', '-c', f'safe.directory={source.as_posix()}']
     # These read-only queries must not run hooks from a reused checkout, even
     # when the caller's other Git configuration is deliberately isolated.
     git_command = [git, '--no-replace-objects', '-c', f'core.hooksPath={os.devnull}',
                    '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false',
-                   *scoped_git_trust(source, git, git_env), '-C', str(source)]
+                   *trust, '-C', str(source)]
     if 'GIT_CONFIG_GLOBAL' in os.environ:
         git_env['GIT_CONFIG_GLOBAL'] = os.devnull
     return git_command, git_env
 
 
-def source_query(source, git):
-    git_command, git_env = source_git_command(source, git)
+def source_query(source, git, *, trust_parent=None):
+    git_command, git_env = source_git_command(source, git, trust_parent=trust_parent)
 
     def query(*args, raw=False):
         if raw:
@@ -2022,7 +2025,7 @@ def checked_source_head(source, git, chromium_commit, pins, required=None):
         dawn_root = source / dawn_relative
         if dawn_root.resolve(strict=True) != dawn_root:
             raise ValueError('Dawn checkout must be a physical directory')
-        dawn_query = source_query(dawn_root, git)
+        dawn_query = source_query(dawn_root, git, trust_parent=source)
         if dawn_query('rev-parse', '--verify', 'HEAD^{commit}') != dawn_revision:
             raise ValueError('Dawn HEAD differs from the pinned Dawn revision')
         check_deps_blob(dawn_root, dawn_query, (dawn_revision,), dawn['depsBlob'], 'Dawn')

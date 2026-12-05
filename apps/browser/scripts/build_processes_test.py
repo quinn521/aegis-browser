@@ -15,6 +15,25 @@ from build_processes import drain_owned_workers, processes, run_owned_process, s
 
 
 class BuildProcessesTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix', 'POSIX inherited file descriptors')
+    def test_run_owned_process_forwards_inherited_site_lock_descriptor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory) / '.aegis-cipd.lock'
+            out_path = Path(directory) / 'fd-stat.txt'
+            lock_path.touch()
+            with lock_path.open('rb') as lock_handle:
+                fd_num = lock_handle.fileno()
+                os.set_inheritable(fd_num, True)
+                probe = (
+                    'import os, sys; from pathlib import Path; '
+                    'st = os.fstat(int(os.environ["AEGIS_CHROMIUM_SITE_LOCK_FD"])); '
+                    'Path(sys.argv[1]).write_text(f"{st.st_ino}\\n")'
+                )
+                with patch.dict(os.environ, {'AEGIS_CHROMIUM_SITE_LOCK_FD': str(fd_num)}):
+                    rc = run_owned_process([sys.executable, '-c', probe, str(out_path)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(int(out_path.read_text().strip()), lock_path.stat().st_ino)
+
     def test_failed_launcher_drains_workers_in_its_session(self):
         self.check_failed_launcher_drains_workers('setpgrp')
 

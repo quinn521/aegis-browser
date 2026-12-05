@@ -671,7 +671,30 @@ PYTHON
   fi
 
   if [[ "$profile" == android && "$config_name" == .gclient ]]; then
-    rm -f -- .aegis-android-sync-architecture
+    python3 -ISB - "$ROOT_DIR/scripts" <<'PYTHON'
+import os
+from pathlib import Path
+import stat
+import sys
+
+scripts = Path(sys.argv[1])
+sys.path.insert(0, str(scripts))
+sys.path.insert(0, str(scripts / 'ci'))
+import android_cipd
+
+site = Path.cwd()
+(site / 'src/.git/aegis-android-sync-architecture').unlink(missing_ok=True)
+site_marker = site / '.aegis-android-sync-architecture'
+if android_cipd.site_registration(site) is None:
+    site_marker.unlink(missing_ok=True)
+elif os.path.lexists(site_marker):
+    entry = site_marker.lstat()
+    if os.access(site, os.W_OK) and entry.st_uid == os.geteuid():
+        site_marker.unlink()
+    elif stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1:
+        fd = os.open(site_marker, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
+        os.close(fd)
+PYTHON
   fi
   run_gclient_with_retries 'gclient sync' sync_checkout
 
@@ -680,6 +703,7 @@ PYTHON
     python3 -ISB - "$ROOT_DIR/scripts" "$tool_arch" "$COMMIT" <<'PYTHON'
 import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 
@@ -689,18 +713,16 @@ sys.path.insert(0, str(scripts / 'ci'))
 import android_cipd
 from ci.candidate import android_sync_record
 
-site = Path.cwd()
-if android_cipd.site_registration(site) is not None:
-    record = android_sync_record(site / 'src', sys.argv[2], sys.argv[3]) + '\n'
-    fd, temp_name = tempfile.mkstemp(prefix='.sync-architecture.', dir=site)
+def atomic_write(parent_dir, target, text):
+    fd, temp_name = tempfile.mkstemp(prefix='.sync-architecture.', dir=parent_dir)
     try:
         os.fchmod(fd, 0o644)
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             fd = None
-            handle.write(record)
+            handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_name, site / '.aegis-android-sync-architecture')
+        os.replace(temp_name, target)
     except BaseException:
         if fd is not None:
             os.close(fd)
@@ -709,6 +731,27 @@ if android_cipd.site_registration(site) is not None:
         except FileNotFoundError:
             pass
         raise
+
+site = Path.cwd()
+record = android_sync_record(site / 'src', sys.argv[2], sys.argv[3]) + '\n'
+git_dir = site / 'src/.git'
+if git_dir.is_dir() and not git_dir.is_symlink():
+    atomic_write(git_dir, git_dir / 'aegis-android-sync-architecture', record)
+site_marker = site / '.aegis-android-sync-architecture'
+if android_cipd.site_registration(site) is not None:
+    try:
+        atomic_write(site, site_marker, record)
+    except PermissionError:
+        fd = os.open(site_marker, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            meta = os.fstat(handle.fileno())
+            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                raise ValueError('Registered Android sync architecture marker must be a single-link regular file')
+            handle.write(record)
+            handle.flush()
+            os.fsync(handle.fileno())
+else:
+    site_marker.unlink(missing_ok=True)
 PYTHON
   fi
   if [[ -z "$requested_chromium_root" ]]; then

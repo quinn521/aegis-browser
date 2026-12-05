@@ -253,9 +253,21 @@ def run_owned_process(argv):
                 resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
             except (OSError, ValueError):
                 pass
+        inherited_fds = []
+        for fd_var in ('AEGIS_CHROMIUM_SITE_LOCK_FD', 'BASH_XTRACEFD', 'KCOV_BASH_XTRACEFD'):
+            raw_fd = os.environ.get(fd_var, '')
+            if raw_fd.isdigit():
+                fd_num = int(raw_fd)
+                if fd_num > 2 and fd_num not in inherited_fds:
+                    try:
+                        os.fstat(fd_num)
+                    except OSError:
+                        continue
+                    inherited_fds.append(fd_num)
+        popen_kwargs = {'pass_fds': tuple(inherited_fds)} if inherited_fds else {}
         # The caller supplies Chromium's pinned build tool and literal argv.
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
-        with subprocess.Popen(argv, start_new_session=True, shell=False) as process:  # nosec B603
+        with subprocess.Popen(argv, start_new_session=True, shell=False, **popen_kwargs) as process:  # nosec B603
             worker_failure = 0
             while not interrupted:
                 try:

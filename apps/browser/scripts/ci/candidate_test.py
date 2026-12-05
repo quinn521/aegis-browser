@@ -2419,10 +2419,14 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 return digest, len(data)
 
             clang_obj, clang_sha, clang_size = make_tar('Linux_x64/clang-llvmorg-fixture.tgz', 'bin/clang', '#!/bin/sh\n')
-            rt_obj, rt_sha, rt_size = make_tar('Linux_x64/clangrt-builtins-fixture.tgz', 'lib/libclang_rt.a', 'rt\n')
+            rt_obj, rt_sha, rt_size = make_tar(
+                'Linux_x64/clang-android-runtime-library-llvmorg-fixture.tgz', 'lib/libclang_rt.a', 'rt\n')
+            objdump_obj, objdump_sha, objdump_size = make_tar(
+                'Linux_x64/llvmobjdump-llvmorg-fixture.tgz', 'bin/llvm-objdump', '#!/bin/sh\n')
             rust_obj, rust_sha, rust_size = make_tar('Linux_x64/rust-toolchain-fixture.tgz', 'bin/rustc', '#!/bin/sh\n')
             node_obj, node_sha, node_size = make_tar('20.0.0/node-linux-x64.tar.gz', 'bin/node', '#!/bin/sh\n')
-            mod_obj, mod_sha, mod_size = make_zip('node_modules.zip', 'pkg/index.js', 'export default 1;\n')
+            _, mod_sha, mod_size = make_zip('hash-named-node-modules', 'pkg/index.js', 'export default 1;\n')
+            mod_obj = mod_sha
             sysroot = dict(snapshots.LINUX_HOST_SYSROOT)
             sys_sha, sys_size = make_sysroot_tar()
             sysroot.update(objectName=sys_sha, sha256=sys_sha, size=sys_size)
@@ -2442,6 +2446,7 @@ deps = {{
         'objects': [
             {{'object_name': {clang_obj!r}, 'sha256sum': {clang_sha!r}, 'size_bytes': {clang_size}, 'generation': 11}},
             {{'object_name': {rt_obj!r}, 'sha256sum': {rt_sha!r}, 'size_bytes': {rt_size}, 'generation': 12}},
+            {{'object_name': {objdump_obj!r}, 'sha256sum': {objdump_sha!r}, 'size_bytes': {objdump_size}, 'generation': 16}},
         ],
     }},
     'src/third_party/rust-toolchain': {{
@@ -2464,7 +2469,16 @@ deps = {{
         'dep_type': 'gcs',
         'bucket': 'chromium-nodejs',
         'objects': [
-            {{'object_name': {mod_obj!r}, 'sha256sum': {mod_sha!r}, 'size_bytes': {mod_size}, 'generation': 15}},
+            {{'object_name': {mod_obj!r}, 'sha256sum': {mod_sha!r}, 'size_bytes': {mod_size}, 'generation': 15,
+              'output_file': 'node_modules.tar.gz'}},
+        ],
+    }},
+    'src/buildtools/linux64-format': {{
+        'dep_type': 'gcs',
+        'condition': 'host_os == "linux"',
+        'bucket': 'chromium-clang-format',
+        'objects': [
+            {{'object_name': 'cf-hash', 'sha256sum': {'9' * 64!r}, 'size_bytes': 99, 'generation': 17}},
         ],
     }},
     {sysroot['destination']!r}: {{
@@ -2481,9 +2495,11 @@ deps = {{
             ci.git(src, 'config', 'user.name', 'Fixture')
             ci.git(src, 'config', 'user.email', 'fixture@example.invalid')
             (src / 'DEPS').write_text(deps_source)
+            (src / 'buildtools/linux64-format').mkdir(parents=True)
+            (src / 'buildtools/linux64-format/README.chromium').write_text('tracked format readme\n')
             (src / '.gitmodules').write_text(
                 '[submodule "third_party/fixture_dep"]\n\tpath = third_party/fixture_dep\n\turl = https://chromium.googlesource.com/dep.git\n')
-            ci.git(src, 'add', 'DEPS', '.gitmodules')
+            ci.git(src, 'add', 'DEPS', '.gitmodules', 'buildtools/linux64-format/README.chromium')
             ci.git(src, 'update-index', '--add', '--cacheinfo', f'160000,{v8_rev},v8')
             ci.git(src, 'update-index', '--add', '--cacheinfo', f'160000,{dep_rev},third_party/fixture_dep')
             ci.git(src, 'commit', '-qm', 'chromium base')
@@ -2497,7 +2513,10 @@ deps = {{
                     target.write_text("# Generated from 'DEPS'\ncheckout_android = true\ncheckout_x64 = true")
                 else:
                     target.write_text(f'generated {gen_rel}\n')
-            (site / '.aegis-android-sync-architecture').write_text(ci.android_sync_record(src, 'x64', chromium_base) + '\n')
+            sync_record_text = ci.android_sync_record(src, 'x64', chromium_base) + '\n'
+            (src / '.git/aegis-android-sync-architecture').write_text(sync_record_text)
+            self.assertEqual(ci.android_sync_architecture(src, chromium_base), 'x64')
+            (site / '.aegis-android-sync-architecture').write_text(sync_record_text)
 
             (browser / 'ci-pins/android.json').write_text(json.dumps({
                 'version': '158.0.8127.92', 'commit': chromium_base, 'patchDirectory': 'patches-android',
@@ -2515,6 +2534,16 @@ deps = {{
                 if not path.is_symlink():
                     path.chmod(0o700 if path.is_dir() or (path.stat().st_mode & 0o100) else 0o600)
 
+            # Stage node_modules via donor output_file path (and other archives via donor .gcs-cache)
+            donor_mod_dir = src / 'third_party/node/node_modules'
+            donor_mod_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(archives / mod_sha, donor_mod_dir / 'node_modules.tar.gz')
+            (archives / mod_sha).unlink()
+            donor_cache = site / '.gcs-cache'
+            donor_cache.mkdir()
+            for digest in (clang_sha, rt_sha, objdump_sha, rust_sha, node_sha, sys_sha):
+                shutil.copy2(archives / digest, donor_cache / digest)
+
             with (lock_file.open('rb') as lease,
                   patch.object(snapshots, 'LINUX_HOST_SYSROOT', sysroot),
                   patch.object(snapshots, 'read_package_pins', return_value={})):
@@ -2522,6 +2551,12 @@ deps = {{
                 admission = ci.admit_android_sync(
                     site, lock_fd=lease.fileno(), site_id='b' * 32, browser=browser, product_commit=product_commit)
                 self.assertEqual(admission['gitDependencies'], {'src/third_party/fixture_dep': dep_rev})
+                roles = {item['objectName']: item['role'] for item in admission['gcsObjects']}
+                self.assertEqual(roles[clang_obj], 'clang')
+                self.assertEqual(roles[rt_obj], 'clang-runtime')
+                self.assertEqual(roles[objdump_obj], 'llvm-extra')
+                self.assertNotIn('src/buildtools/linux64-format',
+                                 {item['destination'] for item in admission['gcsObjects']})
 
                 private_stat = (job / 'src').stat()
                 origin = {
@@ -2545,13 +2580,43 @@ deps = {{
 
                 gcs_receipt = ci.verify_android_private_gcs(
                     job, admission=admission, browser=browser, product_commit=product_commit,
-                    profile='apk', archives=archives)
+                    profile='apk', archives=None)
                 snapshots.validate_gcs_receipt(gcs_receipt, admission, 'apk', job)
                 sysroot_dir = job / sysroot['destination']
                 self.assertTrue((sysroot_dir / '.clang-format').is_file())
                 self.assertTrue((sysroot_dir / 'usr/include/stdio.h').samefile(sysroot_dir / 'usr/include/stdio_alias.h'))
+                self.assertTrue((job / 'src/third_party/node/node_modules/pkg/index.js').is_file())
+                self.assertTrue((job / 'src/third_party/llvm-build/Release+Asserts/bin/llvm-objdump').is_file())
 
-                # Negative check: tampered private dependency file is rejected.
+                # Re-running private deps check after GCS extraction still succeeds.
+                ci.verify_android_private_deps(
+                    job, admission=admission, browser=browser, product_commit=product_commit)
+
+                # Redirect policy rejects HTTP downgrade and untrusted hosts.
+                handler = ci._GcsHttpsRedirectHandler()
+                req = ci.urllib.request.Request('https://storage.googleapis.com/bucket/obj')
+                for bad_url in ('http://storage.googleapis.com/bucket/obj', 'https://evil.example/obj'):
+                    with self.assertRaisesRegex(ValueError, 'Disallowed GCS redirect target'):
+                        handler.redirect_request(req, None, 302, 'Found', {}, bad_url)
+                redirected = handler.redirect_request(
+                    req, None, 302, 'Found', {}, 'https://storage-download.googleusercontent.com/bucket/obj')
+                self.assertIsNotNone(redirected)
+
+                # Negative checks: untracked V8 file, tampered root DEPS, and tampered dependency file are rejected.
+                evil_v8 = job / 'src/v8/evil.h'
+                evil_v8.write_text('// untracked\n')
+                with self.assertRaisesRegex(ValueError, 'Android source or Git dependencies differ'):
+                    ci.verify_android_private_deps(
+                        job, admission=admission, browser=browser, product_commit=product_commit)
+                evil_v8.unlink()
+
+                saved_deps = (job / 'src/DEPS').read_bytes()
+                (job / 'src/DEPS').write_text('# tampered\n')
+                with self.assertRaisesRegex(ValueError, 'differ from the pinned checkout|Android source'):
+                    ci.verify_android_private_deps(
+                        job, admission=admission, browser=browser, product_commit=product_commit)
+                (job / 'src/DEPS').write_bytes(saved_deps)
+
                 (job / 'src/third_party/fixture_dep/dep.txt').write_text('tampered\n')
                 with self.assertRaisesRegex(ValueError, 'differ from the pinned checkout'):
                     ci.verify_android_private_deps(

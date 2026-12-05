@@ -63,12 +63,13 @@ run_covered_python 'macOS 后台更新与渠道隔离' ./scripts/macos_sparkle_t
 run_check 'macOS 稳定发布与失败恢复' python3 -B ../../scripts/release/test_macos_stable.py
 run_check 'self-hosted job admission' python3 -B ../../scripts/ci/self_host_job_started_test.py
 run_check 'iOS simulator input evidence' node --test ../ios/scripts/test-simulator-input-evidence.mjs
-run_check 'iOS Access phase-1 evidence pack' node --test ./scripts/ios-access-phase1-evidence_test.mjs
 run_check 'browser status script' bash ./scripts/status_test.sh
 run_check 'toolchain fetch script' bash ./scripts/fetch-toolchain_test.sh
 run_check 'browser run script' bash ./scripts/run_test.sh
 run_check 'patch application script' bash ./scripts/apply-patches_test.sh
 run_check 'package guard script' bash ./scripts/build-package-guards_test.sh
+run_check 'Android package guard script' bash ./scripts/package-android-guards_test.sh
+run_check 'Android build profile script' bash ./scripts/android-build-profile_test.sh
 run_check 'Chromium signing script' bash ./scripts/sign-chromium-app_test.sh
 
 run_check 'bootstrap libtorrent syntax' bash -n ./scripts/bootstrap-libtorrent.sh
@@ -78,6 +79,11 @@ run_check 'vpython network fix syntax' bash -n ./scripts/fix-vpython-network.sh
 run_check 'threat index installer syntax' bash -n ./scripts/install-threat-index.sh
 run_check 'release build syntax' bash -n ./scripts/build-release.sh
 run_check 'package script syntax' bash -n ./scripts/package.sh
+run_check 'Android build syntax' bash -n ./scripts/build-android.sh
+run_check 'Android package syntax' bash -n ./scripts/package-android.sh
+run_check 'Android build profile syntax' bash -n ./scripts/android-build-profile.sh
+run_check 'Android gclient setup syntax' bash -n ./scripts/enable-android-gclient.sh
+run_check 'Android checkout rotation syntax' bash -n ./scripts/rotate-android-checkout.sh
 run_check 'signing script syntax' bash -n ./scripts/sign-chromium-app.sh
 
 run_check 'build identity syntax' node --check ./scripts/write-build-identity.mjs

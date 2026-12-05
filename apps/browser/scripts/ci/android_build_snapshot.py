@@ -77,7 +77,8 @@ def active_git_executable():
             raise
         target = Path(found).resolve(strict=True)
         metadata = target.stat()
-        if (stat.S_ISREG(metadata.st_mode) and metadata.st_uid in (0, os.geteuid()) and not (metadata.st_mode & 0o022)
+        if (stat.S_ISREG(metadata.st_mode) and metadata.st_uid in {0, os.getuid(), os.geteuid()}
+                and not (metadata.st_mode & 0o022)
                 and any(target.is_relative_to(Path(prefix))
                         for prefix in ('/Applications/Xcode.app/', '/Library/Developer/'))):
             return str(target)
@@ -1818,6 +1819,17 @@ def run_build(site, output, parent, command):
         job = create_snapshot(site, parent, profile=profile,
                               minimum_free_gib=int(os.environ.get('AEGIS_ANDROID_MIN_FREE_GB', '80')),
                               admission=admission)
+        if (isinstance(admission, dict) and isinstance(driver, dict)
+                and admission.get('donorHead') == admission.get('chromiumBase')
+                and 'committed_android_inputs' in driver and 'apply_if_base' in driver):
+            supervisor_path = browser / 'scripts/build_processes.py'
+            supervisor = supervisor_path.read_text(encoding='utf-8') if supervisor_path.is_file() else None
+            with driver['committed_android_inputs'](browser, admission['productCommit']) as (pin, patches):
+                driver['apply_if_base'](job / 'src', pin['commit'], patches,
+                                        job / 'chromium-patches.log', site_fd=8, supervisor=supervisor)
+                v8_base = snapshot_git(job / 'src', 'rev-parse', pin['commit'] + ':v8').decode().strip()
+                driver['apply_if_base'](job / 'src/v8', v8_base, patches / 'v8',
+                                        job / 'v8-patches.log', site_fd=8, supervisor=supervisor)
         private_out = job / 'src/out' / relative
         sys.path.insert(0, str(browser / 'scripts'))
         verifier = runpy.run_path(str(browser / 'scripts/verify-build-source.py'))
