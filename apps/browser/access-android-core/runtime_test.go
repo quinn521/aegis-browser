@@ -286,14 +286,16 @@ func TestReadsOnOneStreamAreSerializedAndCloseInterrupts(t *testing.T) {
 
 func TestValidDialHostRejectsZonesAndWhitespace(t *testing.T) {
 	for _, invalid := range []string{
-		"", "   ", "host name", "host\n", "fe80::1%wlan0", "[fe80::1%25wlan0]\t",
-		"v1.mux.cool", "V1.MUX.COOL.", "v1.rvs.cool", "v1.rvs.cool.", strings.Repeat("a", 254),
+		"", ".", "..", "   ", "host name", "host\n", "fe80::1%wlan0", "[fe80::1%wlan0]", "[fe80::1%25wlan0]\t",
+		"v1.mux.cool", "V1.MUX.COOL.", "v1.rvs.cool", "v1.rvs.cool.",
+		"[v1.mux.cool]", "[V1.RVS.COOL.]", "[node.example]", "[127.0.0.1]", "[]",
+		strings.Repeat("a", 254),
 	} {
 		if validDialHost(invalid) {
 			t.Errorf("expected dial host %q to be rejected", invalid)
 		}
 	}
-	for _, valid := range []string{"127.0.0.1", "::1", "node.example", "2001:db8::1"} {
+	for _, valid := range []string{"127.0.0.1", "::1", "[::1]", "node.example", "2001:db8::1", "[2001:db8::1]"} {
 		if !validDialHost(valid) {
 			t.Errorf("expected dial host %q to be accepted", valid)
 		}

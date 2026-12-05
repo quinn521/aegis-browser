@@ -5,11 +5,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unicode"
 
 	embeddedcore "aegis.browser/ios/embeddedcore"
 )
@@ -283,16 +283,15 @@ func validEndpoint(fields map[string]json.RawMessage) (string, bool) {
 }
 
 func validDialHost(host string) bool {
-	name := strings.TrimSuffix(host, ".")
-	if host == "" || len(host) > 253 || isReservedXrayDomain(name) {
+	if len(host) > 253 {
 		return false
 	}
-	for _, r := range host {
-		if r <= 0x20 || r == 0x7f || r == '%' || unicode.IsSpace(r) || unicode.IsControl(r) {
-			return false
-		}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		address, err := netip.ParseAddr(host[1 : len(host)-1])
+		return err == nil && address.Is6() && address.Zone() == ""
 	}
-	return true
+	_, ok := connectTarget(host, 443)
+	return ok
 }
 
 // Xray VLESS and VMess outbounds rewrite these in-band domains into Mux or
