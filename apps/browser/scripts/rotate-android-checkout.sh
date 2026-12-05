@@ -32,6 +32,46 @@ guards["require_rotation_registrations"](root)
 if not os.path.samestat(os.fstat(8), os.lstat(".aegis-cipd.lock")):
     raise SystemExit("Chromium site lock changed before rotation")
 
+registration = guards["site_registration"](root, android=False)
+record = ""
+next_identity = None
+if registration is not None:
+    import re
+
+    sync_uid = registration["syncUid"]
+    next_fd = os.open("src.next", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        next_stat = os.fstat(next_fd)
+        next_identity = (next_stat.st_dev, next_stat.st_ino, next_stat.st_gid)
+        git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=next_fd)
+        try:
+            try:
+                rec_fd = os.open(
+                    "aegis-android-sync-architecture",
+                    os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
+                    dir_fd=git_fd,
+                )
+            except FileNotFoundError:
+                rec_fd = None
+            if rec_fd is not None:
+                with os.fdopen(rec_fd, "rb") as rec_stream:
+                    rec_stat = os.fstat(rec_stream.fileno())
+                    if (not stat.S_ISREG(rec_stat.st_mode) or rec_stat.st_nlink != 1
+                            or rec_stat.st_uid != sync_uid or rec_stat.st_size > 256):
+                        raise SystemExit("Invalid sync architecture record in incoming src.next/.git")
+                    raw = rec_stream.read(257)
+                if len(raw) > 256:
+                    raise SystemExit("Sync architecture record exceeds maximum length")
+                text = raw.decode("ascii", errors="strict").strip()
+                matched = re.fullmatch(r"v3 x64 [0-9a-f]{40} (\d+):(\d+) [0-9a-f]{64}", text)
+                if not matched or (int(matched.group(1)), int(matched.group(2))) != (next_stat.st_dev, next_stat.st_ino):
+                    raise SystemExit("Incoming src.next/.git sync architecture record does not match checkout inode")
+                record = text + "\n"
+        finally:
+            os.close(git_fd)
+    finally:
+        os.close(next_fd)
+
 # One filesystem operation keeps both names usable even if the caller exits.
 libc = ctypes.CDLL(None, use_errno=True)
 if not hasattr(libc, "renameat2"):
@@ -43,5 +83,60 @@ try:
         raise OSError(error, os.strerror(error))
 finally:
     os.close(site)
+
+if registration is not None:
+    import tempfile
+
+    active_stat = os.lstat("src")
+    if (active_stat.st_dev, active_stat.st_ino) != next_identity[:2]:
+        raise SystemExit("Active src inode changed unexpectedly during rotation")
+    site_marker = root / ".aegis-android-sync-architecture"
+    updated_in_place = False
+    try:
+        m_fd = os.open(site_marker, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        m_fd = None
+    except PermissionError:
+        if os.geteuid() != 0:
+            raise
+        m_fd = None
+    if m_fd is not None:
+        with os.fdopen(m_fd, "w", encoding="ascii") as handle:
+            meta = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1
+                    or meta.st_uid not in (0, sync_uid)):
+                raise SystemExit("Registered Android sync architecture marker must be a single-link regular file")
+            os.ftruncate(handle.fileno(), 0)
+            if os.geteuid() == 0 and meta.st_uid != sync_uid:
+                os.fchown(handle.fileno(), sync_uid, next_identity[2])
+                os.fchmod(handle.fileno(), 0o644)
+            handle.write(record)
+            handle.flush()
+            os.fsync(handle.fileno())
+        updated_in_place = True
+
+    if not updated_in_place and record:
+        fd, temp_name = tempfile.mkstemp(prefix=".sync-architecture.", dir=root)
+        try:
+            os.fchmod(fd, 0o644)
+            if os.geteuid() == 0:
+                os.fchown(fd, sync_uid, next_identity[2])
+            with os.fdopen(fd, "w", encoding="ascii") as handle:
+                fd = None
+                handle.write(record)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_name, site_marker)
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
+            raise
+    elif not updated_in_place:
+        site_marker.unlink(missing_ok=True)
+
 print("Rotated src and retained the previous checkout at src.next")
 PY

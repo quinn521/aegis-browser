@@ -31,7 +31,7 @@ Android remains **No-Go** until a current-source build and device acceptance are
 
 Deployment of these prerequisites belongs to the packaging window. `quinn` remains a trusted administrator. No runner account, site, signing route or service is provisioned by this code change. FORMAL private builds fail before copying, allocating a number or creating a signing spool unless protected split-account coordination and provider admission are available.
 
-The protected site root and its ancestry must be owned by administrator UID 0, distinct from the sync UID. This explicit trust anchor does not infer administrator status from source ownership; quinn retains administrator access and performs provisioning in the packaging window. Use an administrator-owned root without group/other write, or an administrator-owned sticky shared root whose sticky semantics protect administrator/builder-owned entries. Keep `.aegis-cipd.lock` administrator- or builder-owned with its original inode; grant sync the access needed for the existing flock. Create exactly one `.aegis-producer-site-<32 lowercase hex siteId>` directory owned by the unprivileged builder, with sync granted read/traverse only, for example `0755` or `2750` with a shared read group. Group/other write on coordination is rejected. GTest and every candidate use its shared `.aegis-ci-lock`; Android also retains the existing site flock.
+The protected site root and its ancestry must be owned by administrator UID 0, distinct from the sync UID. This explicit trust anchor does not infer administrator status from source ownership; quinn retains administrator access and performs provisioning in the packaging window. Use an administrator-owned root without group/other write, or an administrator-owned sticky shared root whose sticky semantics protect administrator/builder-owned entries. Keep `.aegis-cipd.lock` administrator- or builder-owned with its original inode; grant sync the access needed for the existing flock. On a non-sticky `0755` administrator-owned site root, also pre-create a single-link `0644` `.aegis-android-sync-architecture` file owned by `syncUid` alongside `.gclient` so sync and checkout rotation can update the sync receipt in place. Create exactly one `.aegis-producer-site-<32 lowercase hex siteId>` directory owned by the unprivileged builder, with sync granted read/traverse only, for example `0755` or `2750` with a shared read group. Group/other write on coordination is rejected. GTest and every candidate use its shared `.aegis-ci-lock`; Android also retains the existing site flock.
 
 The administrator must protect `.aegis-android-site.json` against sync modification or replacement: administrator ownership, one regular-file link, no group/other write. Its schema is `schemaVersion: 1`, `siteId`, `syncUid`, `buildUid`, `coordinationInode`, `lockInode`. Record the existing coordination/lock inodes under the exclusive site lease; build UID is nonzero and differs from sync UID. Device numbers are deliberately not pinned, so remounting the original filesystem remains possible. A registered site's missing/replaced registration, coordination or lock fails closed, including through a bind alias. Source metadata cannot register a site or authorize a replacement.
 
@@ -74,33 +74,64 @@ Safe APK names contain only letters, digits, dots, underscores and hyphens, star
 
 ## Supported build environment
 
-Chromium Android clients cannot be built directly on macOS or Windows. This project requires a dedicated Linux checkout using the pinned **x86-64 toolchain** with:
+Chromium Android clients cannot be built directly on macOS or Windows. During S1 development, `aegis-android-linux-arm64` executes the pinned **Linux x86-64 toolchain** through QEMU to target Android `arm64-v8a`; a native x86-64 Linux host uses the same pins and checks ([runner migration](https://github.com/quinn521/aegis-browser/issues/383)). Before switching runners, verify installed Android tool packages against Chromium DEPS on both routes. This project requires a dedicated Linux checkout with:
 
 - at least 200 GB of available disk space;
 - enough memory for a Chromium build;
 - the pinned Chromium base and exact patch inputs; and
 - no reuse of the macOS checkout as an Android build tree.
 
-During development, the `aegis-android-linux-arm64` runner executes the Linux x64 tools through QEMU. A native x64 host can use the same pins and checks; migration to native x64 is optional for this workaround.
+## Build the S1 APKs
 
-## Future build entry point
+Set `CHROMIUM_ROOT` to the dedicated checkout containing `src/` and `.gclient`, enable Android in `.gclient`, and run the sync launcher from the native Linux shell. On an ARM64 runner, set `AEGIS_ANDROID_GCLIENT_RUNNER` to the absolute path of its executable x86-64 QEMU wrapper; native x86-64 Linux can run the commands directly. Use the [tool payload check](#verify-cipd-tool-payloads) to verify installed CIPD tools.
 
-Use the inventory check below to verify the installed tools for the dedicated Android checkout.
-The Android-specific source, build identity and packaging entry points are tracked in fork PR #444.
+```bash
+set -e
+export CHROMIUM_ROOT="${CHROMIUM_ROOT:?Set the dedicated Android checkout path}"
+bash apps/browser/scripts/enable-android-gclient.sh
+bash apps/browser/scripts/fetch-chromium.sh
+src="$CHROMIUM_ROOT/src"
+"$src/third_party/android_toolchain/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
+"$src/third_party/android_build_tools/aapt2/cipd/aapt2" version
+"$src/third_party/jdk/current/bin/java" -version
+```
 
-Expected candidate paths, which **do not currently exist as accepted outputs**, are:
+A missing record, an architecture-only record such as `x64`, or a record from before checkout and dependency selection were bound together requires one new Android sync. Repeat the sync if the checkout, Chromium pin or dependency selection changes. After syncing, apply the pinned Android and V8 patch series. Run the build steps below in the runner's normal shell.
 
-- `$CHROMIUM_ROOT/src/out/AegisAndroid/apks/ChromePublic.apk`
-- `apps/browser/dist/GCSA-aegis.apk`
-- application ID: `com.gcsa.aegis`
-- launcher name: `GCSA-aegis`
+```bash
+set -e
+export CHROMIUM_ROOT="${CHROMIUM_ROOT:?Set the dedicated Android checkout path}"
+bash apps/browser/scripts/apply-patches.sh --android
+export AEGIS_ANDROID_ALLOW_ARM64_HOST=1
+bash apps/browser/scripts/build-android.sh
+bash apps/browser/scripts/build-android.sh --internal-access-options alpha
+bash apps/browser/scripts/status.sh --android
+OUT_DIR="$CHROMIUM_ROOT/src/out/AegisAndroidInternalAlpha" bash apps/browser/scripts/status.sh --android
+```
 
-An AAB path and Play signing identity must be defined and verified before store work.
+`status --android` checks that each output directory matches the Android source lineage and prints the artifact digests.
+For a renamed Linux bind mount, set `CHROMIUM_SRC` to the mount and `CHROMIUM_ROOT` to the producer’s shared gclient root. Sync records the checkout identity there and packaging uses its checkout lock.
+
+Ordinary APK and App Bundle builds keep Access Options disabled. The internal Alpha profile builds its product APK, instrumentation APK and embedded-server support APK. For internal DEV use `bash apps/browser/scripts/build-android.sh --internal-access-options debug`.
+
+For sideloading the default product, `pnpm --filter @gcsa-aegis/browser package:android` writes `apps/browser/dist/GCSA-aegis.apk` (launcher `GCSA-aegis`). The internal profiles use `out/AegisAndroidInternalAlpha` or `out/AegisAndroidInternalDebug`.
+The package step checks the local successful-build manifest and APK digest. Run the default build again if that manifest is missing.
+
+Run the generated Chromium launcher on a dedicated device. It installs `AegisAccessOptionsTest.apk` and `ChromiumNetTestSupport.apk` and stages the test data. The test APK replaces the installed `com.gcsa.aegis` package.
+
+```bash
+"$CHROMIUM_ROOT/src/out/AegisAndroidInternalAlpha/bin/run_aegis_access_options_test_apk" \
+  --device "$ANDROID_SERIAL"
+```
+
+Verify A210-01/02 on physical arm64 hardware using the corresponding product APK and record the device, OS and artifact digest with each result.
+
+For the `android-access-options-admission` receipt, install the exact default APK on an isolated device and open an ordinary HTTP(S) tab. Open the browser menu and confirm standard items such as New tab are visible. Check that the Access Options row and dialog are absent, then retain the menu capture and device log with the APK digest. Record the internal Alpha or DEV instrumentation results separately.
 
 ## Acceptance criteria
 
 1. In a clean Linux checkout using x64 tools, replay the Chromium and V8 series from the independent Android pin, then verify the complete source tree and product version.
-2. Build successfully and create a manifest that binds the repository commit, Chromium commit, both patch-series identities, GN arguments, and APK/AAB SHA-256.
+2. Build successfully and record the repository commit, Android pin, patch-series identities, runner architecture, toolchain versions, GN profile, package ID, version, ABI, and SHA-256 for each APK/AAB.
 3. Verify final package ID, version, launcher name, icons, permissions, native libraries, and signing structure.
 4. 在专用实机保留旧版资料，以原包名和签名安装升级包，核对资料兼容、正常网页、`chrome://aegis`与核心保护。首次安装另用隔离设备验证，不通过卸载旧版规避升级兼容问题。
 5. Verify page capture, document binding, redaction, confirmation, navigation invalidation, and result handling on device.
@@ -109,9 +140,9 @@ An AAB path and Play signing identity must be defined and verified before store 
 
 ## Play Store boundary
 
-After an older producer finishes and its package is recorded, set `AEGIS_ANDROID_RETIRE_SOURCE` to a clean checkout of its original commit when running `retire-producer-output` with the upgraded tool. The run ID, source commit and tree must match the sealed package record.
+Play delivery uses its own AAB workflow ([Android CD tracking](https://github.com/gcsagroup/aegis-browser/issues/276) · [Play Store readiness](./play-store.md)). Validate `0.8.0` on `internal` when CD resumes, and release `1.0.0` on `production` after development; signing, upload, and installation each need their own receipt. After an older producer finishes and its package is recorded, set `AEGIS_ANDROID_RETIRE_SOURCE` to a clean checkout of its original commit when running `retire-producer-output` with the upgraded tool; the run ID, source commit, and tree must match the sealed package record.
 
-See [Play Store readiness](./play-store.md). The project currently has no production upload key, Play Console application, uploaded artifact, or approved Data Safety declaration.
+The project currently has no production upload key, Play Console application, uploaded artifact, or approved Data Safety declaration.
 
 ## Deliberately out of scope
 
@@ -180,7 +211,7 @@ from the sync account.
 
 Keep the lock inode in place between runs. The sync account needs write access to the
 lock and the verifier needs read access. For separate accounts, also authorize the exact
-Chromium checkout path with Git's protected `safe.directory` configuration. For a bind-mounted
+Chromium and V8 checkout paths (`$CHROMIUM_ROOT/src` and `$CHROMIUM_ROOT/src/v8`) with Git's protected `safe.directory` configuration. For a bind-mounted
 solution, pass its mount as `--source` and the original installation root as `--site-root`.
 The verifier checks that the mount and that site's `src` resolve to the same filesystem
 directory and expose the same package trees while it holds the site's lock.

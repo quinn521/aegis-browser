@@ -670,9 +670,122 @@ PYTHON
     prepare_linux_deps "$tool_arch"
   fi
 
+  if [[ "$profile" == android ]]; then
+    python3 -ISB - "$ROOT_DIR/scripts" "$solution_names" "$config_name" <<'PYTHON'
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+
+scripts = Path(sys.argv[1])
+solutions = json.loads(sys.argv[2])
+config_name = sys.argv[3]
+sys.path.insert(0, str(scripts))
+sys.path.insert(0, str(scripts / 'ci'))
+import android_cipd
+
+site = Path.cwd()
+for checkout_name in solutions:
+    (site / checkout_name / '.git/aegis-android-sync-architecture').unlink(missing_ok=True)
+if config_name == '.gclient':
+    site_marker = site / '.aegis-android-sync-architecture'
+    if android_cipd.site_registration(site) is None:
+        site_marker.unlink(missing_ok=True)
+    elif os.path.lexists(site_marker):
+        entry = site_marker.lstat()
+        if os.access(site, os.W_OK) and entry.st_uid == os.geteuid():
+            site_marker.unlink()
+        elif stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1 and entry.st_uid == os.geteuid():
+            fd = os.open(site_marker, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            try:
+                meta = os.fstat(fd)
+                if stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and meta.st_uid == os.geteuid():
+                    os.ftruncate(fd, 0)
+            finally:
+                os.close(fd)
+PYTHON
+  fi
   run_gclient_with_retries 'gclient sync' sync_checkout
 
   require_current_site
+  if [[ "$profile" == android ]]; then
+    python3 -ISB - "$ROOT_DIR/scripts" "$tool_arch" "$COMMIT" "$solution_names" "$config_name" <<'PYTHON'
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+
+scripts = Path(sys.argv[1])
+tool_arch = sys.argv[2]
+commit = sys.argv[3]
+solutions = json.loads(sys.argv[4])
+config_name = sys.argv[5]
+sys.path.insert(0, str(scripts))
+sys.path.insert(0, str(scripts / 'ci'))
+import android_cipd
+
+site = Path.cwd()
+registration = android_cipd.site_registration(site)
+if not (scripts / 'ci/candidate.py').is_file():
+    if registration is not None:
+        raise RuntimeError('Android sync receipt requires scripts/ci/candidate.py')
+    if config_name == '.gclient':
+        (site / '.aegis-android-sync-architecture').unlink(missing_ok=True)
+    raise SystemExit(0)
+
+from ci.candidate import android_sync_configuration_sha256, parse_gclient_configuration_bytes
+
+def atomic_write(parent_dir, target, text):
+    fd, temp_name = tempfile.mkstemp(prefix='.sync-architecture.', dir=parent_dir)
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            fd = None
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, target)
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+        raise
+
+selected_cfg = site / config_name
+cfg = parse_gclient_configuration_bytes(selected_cfg.read_bytes(), selected_cfg)
+checkout_name = 'src' if 'src' in solutions else (solutions[0] if solutions else 'src')
+checkout_path = site / checkout_name
+checkout_stat = checkout_path.stat()
+config_sha = android_sync_configuration_sha256(checkout_path, tool_arch, configuration=cfg)
+record = f'v3 {tool_arch} {commit} {checkout_stat.st_dev}:{checkout_stat.st_ino} {config_sha}\n'
+git_dir = checkout_path / '.git'
+if git_dir.is_dir() and not git_dir.is_symlink():
+    atomic_write(git_dir, git_dir / 'aegis-android-sync-architecture', record)
+if config_name == '.gclient':
+    site_marker = site / '.aegis-android-sync-architecture'
+    if registration is not None:
+        try:
+            atomic_write(site, site_marker, record)
+        except PermissionError:
+            fd = os.open(site_marker, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                meta = os.fstat(handle.fileno())
+                if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_uid != os.geteuid():
+                    raise ValueError('Registered Android sync architecture marker must be a sync-owned single-link regular file')
+                os.ftruncate(handle.fileno(), 0)
+                handle.write(record)
+                handle.flush()
+                os.fsync(handle.fileno())
+    else:
+        site_marker.unlink(missing_ok=True)
+PYTHON
+  fi
   if [[ -z "$requested_chromium_root" ]]; then
     printf '%s\n' "$CHROMIUM_ROOT" > "$MARKER"
   fi

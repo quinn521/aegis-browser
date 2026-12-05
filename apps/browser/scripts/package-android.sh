@@ -162,6 +162,12 @@ case "$OUT" in
     exit 1
     ;;
 esac
+case "$(basename "$OUT" | tr '[:upper:]' '[:lower:]')" in
+  aegisandroidinternalalpha|aegisandroidinternalalpha-*|aegisandroidinternaldebug|aegisandroidinternaldebug-*)
+    echo "Internal Android Access Options outputs cannot be packaged as GCSA-aegis.apk: $OUT" >&2
+    exit 1
+    ;;
+esac
 android_apk_receipt check-output "$SRC" "$OUT"
 APK_DIR="$OUT/apks"
 APK_SRC="$APK_DIR/ChromePublic.apk"

@@ -332,7 +332,7 @@ if output.is_relative_to(requested / 'src/out'):
 source = site / 'src'
 private = private_packaging_required(site, output, parent, descriptor=8)
 if private:
-    identity = resolve_private_identity(site, output, parent)
+    identity = resolve_private_identity(site, output, parent, allowed_profiles=('apk', 'internal'))
     source, output = identity['source'], identity['output']
 elif output.parent != source / 'out' or output.resolve() != output:
     raise ValueError('Android status requires a physical output directly below src/out')
@@ -361,22 +361,79 @@ PYTHON
 }
 
 check_android_output() {
-  local out_dir="$1"
+  local out_dir="${1:-${ANDROID_OUT:-$SRC/out/AegisAndroid}}"
+  local output_kind="${ANDROID_OUTPUT_KIND:-local}"
+  local current_host="${host:-$(uname -s)}"
   local args_template="$ROOT_DIR/args/aegis-android.gn"
   local args_file="$out_dir/args.gn"
   local apk="$out_dir/apks/ChromePublic.apk"
-  local apk_type receipt
+  local apk_type receipt expected_profile=default
+  local product_top rel_browser rel_prefix committed_args="" template_drifted=0
+  local gn_bin="$SRC/buildtools/linux64/gn"
+  local matched=false args_host expected formatted
+
+  # shellcheck source=android-build-profile.sh
+  source "$ROOT_DIR/scripts/android-build-profile.sh"
+  case "$(basename "$out_dir" | tr '[:upper:]' '[:lower:]')" in
+    aegisandroidinternalalpha|aegisandroidinternalalpha-*) expected_profile=internal-alpha ;;
+    aegisandroidinternaldebug|aegisandroidinternaldebug-*) expected_profile=internal-debug ;;
+  esac
+  if [[ "$current_host" == Darwin ]]; then
+    gn_bin="$SRC/buildtools/mac/gn"
+  fi
 
   if [[ ! -d "$out_dir" || -L "$out_dir" || -L "$out_dir/apks" || ! -f "$apk" || -L "$apk" ]]; then
-    if [[ "$ANDROID_OUTPUT_KIND" == private ]]; then
+    if [[ "$output_kind" == private ]]; then
       fail "Android private artifact unavailable: $apk"
     else
       fail "Android artifact unavailable: $apk"
     fi
     return
   fi
-  if [[ ! -f "$args_file" || -L "$args_file" ]] || ! gn_args_match "$args_template" "$args_file"; then
+  if [[ "$expected_profile" != default ]]; then
+    local test_apk="$out_dir/apks/AegisAccessOptionsTest.apk"
+    if [[ ! -f "$test_apk" || -L "$test_apk" ]]; then
+      fail "Android 内部测试 APK 缺失：$test_apk"
+    fi
+  fi
+  product_top="$(git -C "$ROOT_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [[ -n "$product_top" ]]; then
+    rel_prefix="$(git -C "$ROOT_DIR" rev-parse --show-prefix 2>/dev/null || true)"
+    committed_args="$(git -C "$product_top" show "HEAD:${rel_prefix}args/aegis-android.gn" 2>/dev/null || true)"
+  fi
+  if [[ -n "$committed_args" ]]; then
+    if [[ ! -f "$args_template" || -L "$args_template" ]] ||
+       ! cmp -s <(printf '%s\n' "$committed_args") "$args_template"; then
+      template_drifted=1
+      warn "Android GN 工作区模板与已提交版本不同，按提交模板校验产物"
+    fi
+  elif [[ -f "$args_template" && ! -L "$args_template" ]]; then
+    committed_args="$(cat "$args_template")"
+  else
+    fail "Android args.gn 模板缺失：$args_template"
+    return
+  fi
+  if [[ -f "$args_file" && ! -L "$args_file" ]]; then
+    for args_host in x86_64 arm64; do
+      expected="$(aegis_android_gn_args <(printf '%s\n' "$committed_args") "$expected_profile" "$args_host" 2>/dev/null)" || break
+      if aegis_android_gn_args_match <(printf '%s\n' "$expected") "$args_file" ||
+          { [[ -x "$gn_bin" ]] && formatted="$("$gn_bin" format --stdin <<< "$expected" 2>/dev/null)" &&
+            aegis_android_gn_args_match <(printf '%s\n' "$formatted") "$args_file"; }; then
+        matched=true
+        break
+      fi
+    done
+  fi
+  if [[ "$matched" != true ]]; then
     fail "Android args.gn 缺失、不是实体文件或与 aegis-android.gn 不一致"
+  elif [[ -f "$SRC/.gn" && ! -L "$SRC/.gn" ]]; then
+    if [[ "$current_host" != Linux ]]; then
+      warn "Android 生效配置未验证，需要 Linux 上的 GN：$SRC/buildtools/linux64/gn"
+    elif [[ ! -x "$SRC/buildtools/linux64/gn" ]]; then
+      fail "Android APK 生效配置校验需要可执行的 GN：$SRC/buildtools/linux64/gn"
+    elif ! (cd "$SRC" && aegis_android_verify_gn_args "$out_dir" "$expected_profile" "$SRC/buildtools/linux64/gn"); then
+      fail "Android 生效配置未通过构建配置校验"
+    fi
   fi
   if ! apk_type="$(file -b "$apk")"; then
     fail "Android 无法检查产物类型：$apk"
@@ -385,8 +442,10 @@ check_android_output() {
   else
     ok "Android 产物：$apk_type"
   fi
-  check_freshness "Android APK" "$apk" "$args_template"
-  if [[ "$ANDROID_OUTPUT_KIND" == local ]]; then
+  if [[ "$template_drifted" == 0 ]]; then
+    check_freshness "Android APK" "$apk" "$args_template"
+  fi
+  if [[ "$output_kind" == local ]]; then
     if ! receipt="$(android_apk_receipt status "$SRC" "$out_dir" 2>&1)"; then
       fail "Android APK build receipt 校验失败：$receipt"
     elif [[ "$receipt" == historical-unbound ]]; then

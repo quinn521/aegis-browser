@@ -8,9 +8,9 @@
 
 ## 目前證據邊界
 
-Android 建置需要獨立的非特權建置帳號，並設定 `AEGIS_ANDROID_PRIVATE_BUILD_ROOT`，指向註冊 Chromium 站點之外、建置帳號所有且權限為 `0700` 的既存目錄。產品指令碼、depot_tools 和 CIPD 核驗程式應位於建置帳號或受信管理員保護的目錄。複製與核驗期間持有站點鎖，編譯和產物摘要使用保留的私有原始碼及輸出，打包透過建置帳號儲存的記錄定位產物。產品建置需與 #444 的遞迴依賴核驗器一起啟用，工具盤點可獨立執行。舊 runner 啟用產品建置前需要完成帳號隔離。
+Android 受保護站點建置需要獨立的非特權建置帳號，並設定 `AEGIS_ANDROID_PRIVATE_BUILD_ROOT`，指向註冊 Chromium 站點之外、建置帳號所有且權限為 `0700` 的既存目錄。產品指令碼、depot_tools 和 CIPD 核驗程式應位於建置帳號或受信管理員保護的目錄。複製與核驗期間持有站點鎖，編譯和產物摘要使用保留的私有原始碼及輸出，打包透過建置帳號儲存的記錄定位產物。舊 runner 啟用受保護產品建置前需要完成帳號隔離。
 
-- Android 使用正式 Stable `155.0.8059.39`，桌面使用 `155.0.8059.40`。Android 保留獨立的 `ci-pins/android.json` 與 `patches-android/` 輸入。
+- Android 目前的核心版本與提交見 `ci-pins/android.json`，補丁輸入見 `patches-android/`。
 - 預留 application ID 為 `com.gcsa.aegis`；預留不證明已經形成有效套件或 Play 身分。
 - 2026-10-09 原始碼候選為 Ver 2.2 (144)，versionCode `2002000144`，含276個Chromium補丁與3個V8補丁。完整Chromium重放通過，與已驗證桌面原始碼僅有官方 `chrome/VERSION` 差異；共享Agent修復和桌面手勢的平台限制均保留，不會在Android開啟桌面手勢。APK建置、簽章、套件身分及實機驗收仍待完成。
 - 目前沒有綁定身分的 APK 或 AAB。即使存在 `$HOME/Desktop/GCSA-aegis.apk` 之類的歷史檔案，也不能對應到目前原始碼，更不是 RC。
@@ -23,7 +23,7 @@ Android 建置需要獨立的非特權建置帳號，並設定 `AEGIS_ANDROID_PR
 
 這些前提由打包窗口部署，`quinn` 仍是受信管理員。本次程式碼修改不設定 runner 帳號、站點、簽署路由或服務。FORMAL 私有建置必須先通過受保護的分帳號協調與 provider 准入，才允許複製、分配建置編號或建立簽署 spool。
 
-受保護站點根目錄及其祖先須歸管理員 UID 0 所有，並與同步 UID 不同。這是明確的信任錨，不根據原始碼擁有者推定管理員身分；quinn 保留管理員權限，在打包窗口設定這些前提。可用管理員所有且 group/other 不可寫的根目錄，或管理員所有的 sticky 共用根目錄，以 sticky 語義保護管理員及 builder 所有的持久項目。`.aegis-cipd.lock` 須歸管理員或 builder 所有，保留原 inode，並授予 sync 使用既有 flock 所需的存取。只建立一個 `.aegis-producer-site-<32位小寫十六進位 siteId>`，歸非特權 builder 所有；sync 僅有讀取與遍歷權限，例如 `0755` 或配共用唯讀群組的 `2750`。協調目錄的 group/other 寫入權限會被拒絕。GTest 與各平台 candidate 共用其中的 `.aegis-ci-lock`，Android 另保留既有站點 flock。
+受保護站點根目錄及其祖先須歸管理員 UID 0 所有，並與同步 UID 不同。這是明確的信任錨，不根據原始碼擁有者推定管理員身分；quinn 保留管理員權限，在打包窗口設定這些前提。可用管理員所有且 group/other 不可寫的根目錄，或管理員所有的 sticky 共用根目錄，以 sticky 語義保護管理員及 builder 所有的持久項目。`.aegis-cipd.lock` 須歸管理員或 builder 所有，保留原 inode，並授予 sync 使用既有 flock 所需的存取；若站點根目錄為管理員所有且非 sticky 的 `0755`，須在 `.gclient` 旁預先建立歸 `syncUid` 所有的單連結 `0644` `.aegis-android-sync-architecture`，供同步與檢出輪轉原位更新回執；分帳號情境還須在受保護的 Git 設定中將精確的 `$CHROMIUM_ROOT/src` 與 `$CHROMIUM_ROOT/src/v8` 路徑加入 `safe.directory`。只建立一個 `.aegis-producer-site-<32位小寫十六進位 siteId>`，歸非特權 builder 所有；sync 僅有讀取與遍歷權限，例如 `0755` 或配共用唯讀群組的 `2750`。協調目錄的 group/other 寫入權限會被拒絕。GTest 與各平台 candidate 共用其中的 `.aegis-ci-lock`，Android 另保留既有站點 flock。
 
 管理員保護 `.aegis-android-site.json`，防止 sync 修改或替換：管理員所有、單連結一般檔案、group/other 不可寫。欄位為 `schemaVersion: 1`、`siteId`、`syncUid`、`buildUid`、`coordinationInode`、`lockInode`。持獨占站點鎖登記既有協調目錄及鎖 inode；builder UID 非零且不同於 sync。裝置號碼不固化，以允許原檔案系統重新掛載。已註冊站點缺失或替換註冊檔案、協調目錄或鎖時必須拒絕，繫結掛載別名同樣適用，不得退回 legacy。原始碼提供的中繼資料不能註冊站點或授權替換。
 
@@ -66,18 +66,16 @@ OUT_DIR="$CHROMIUM_ROOT/src/out/AegisAndroid-2" pnpm --filter @gcsa-aegis/browse
 
 ## 受支援的建置環境
 
-Chromium Android client 不能直接在 macOS 或 Windows 上建置。本專案需要獨立的 Linux checkout 與固定版本的 **x86-64 工具鏈**，並符合：
+Chromium Android client 不能直接在 macOS 或 Windows 上建置。S1 開發前期，`aegis-android-linux-arm64` runner 透過 QEMU 執行固定的 **Linux x86-64 工具鏈**（目標 ABI 為 `arm64-v8a`），後續切換到原生 x86-64 Linux 主機時沿用相同的版本與驗證（[runner 遷移](https://github.com/quinn521/aegis-browser/issues/383)）。切換前，兩種 runner 都須依 Chromium DEPS 核對已安裝的 Android 工具套件。本專案需要獨立的 Linux checkout，並符合：
 
 - 至少 200 GB 可用磁碟空間；
 - 足夠完成 Chromium 建置的記憶體；
 - 精確固定的 Chromium 基線與補丁輸入；以及
 - 不把現有 macOS checkout 重複用作 Android 建置樹。
 
-開發期間，`aegis-android-linux-arm64` runner 透過 QEMU 執行 Linux x64 工具。後續切換到原生 x64 主機時沿用相同的版本與驗證。
+## 站點維護、輪替與 S1 APK 建置
 
-## 未來建置入口
-
-在已同步的 Android Linux 工作區，依[獨立工具驗證步驟](./android.md#verify-cipd-tool-payloads)核對固定的 CIPD 工具。fork PR #444 負責舊 runner 的同步升級、Chromium 與 V8 補丁重放、Git 相依項目驗證和產品建置回執。
+在已同步的 Android Linux 工作區，依[獨立工具驗證步驟](./android.md#verify-cipd-tool-payloads)核對固定的 CIPD 工具。
 
 共用 runner 輪換原始碼時，站點維護與封裝皆使用相同入口。匯出 `CHROMIUM_ROOT`，在站點中準備獨立 Git 簽出目錄 `src.next`，再執行 `bash apps/browser/scripts/rotate-android-checkout.sh`。它與同步作業共用 `.aegis-cipd.lock` 獨占鎖。同步期間會拒絕輪換。成功後兩個目錄以原子方式交換，原簽出保留在 `src.next`。站點目錄與鎖檔應持續保留。
 
@@ -95,19 +93,55 @@ Actions 發布簽署交接資料前，編譯作業在持鎖期間按執行編號
 
 輸出卷與簽署交接卷各自保存該次執行的標記，runner 重新啟動或重新掛載後仍可核對。若編譯在保留發佈後中斷，還原原始打包掛載設定，將 `GITHUB_RUN_ID` 設為失敗的執行編號，以可讀取 Actions 的帳號執行 `python3 scripts/release/android-delivery.py recover-failed-compile`。指令核對首次執行及其作業，確認編譯失敗且簽名尚未開始後釋放對應保留，保留建置輸出與交接目錄。簽名階段失敗仍須核對套件記錄。
 
-預期候選路徑如下，但它們**目前不是已驗收輸出**：
+```bash
+set -e
+export CHROMIUM_ROOT="${CHROMIUM_ROOT:?Set the dedicated Android checkout path}"
+bash apps/browser/scripts/enable-android-gclient.sh
+bash apps/browser/scripts/fetch-chromium.sh
+src="$CHROMIUM_ROOT/src"
+"$src/third_party/android_toolchain/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
+"$src/third_party/android_build_tools/aapt2/cipd/aapt2" version
+"$src/third_party/jdk/current/bin/java" -version
+```
 
-- `$CHROMIUM_ROOT/src/out/AegisAndroid/apks/ChromePublic.apk`
-- `apps/browser/dist/GCSA-aegis.apk`
-- application ID：`com.gcsa.aegis`
-- 啟動器名稱：`GCSA-aegis`
+舊 runner 只有 `x64` 記錄、缺少記錄或記錄未同時繫結簽出目錄與相依套件選擇時，升級後重新同步一次。更換簽出目錄、升級 Chromium pin 或變更相依套件選擇後也要重新同步。同步後套用固定的 Android 與 V8 補丁序列，再回到 runner 的一般 shell 執行下列建置命令。
 
-進行商店工作前，還必須定義並驗證 AAB 路徑和 Play 簽署身分。
+```bash
+set -e
+export CHROMIUM_ROOT="${CHROMIUM_ROOT:?Set the dedicated Android checkout path}"
+bash apps/browser/scripts/apply-patches.sh --android
+export AEGIS_ANDROID_ALLOW_ARM64_HOST=1
+bash apps/browser/scripts/build-android.sh
+bash apps/browser/scripts/build-android.sh --internal-access-options alpha
+bash apps/browser/scripts/status.sh --android
+OUT_DIR="$CHROMIUM_ROOT/src/out/AegisAndroidInternalAlpha" bash apps/browser/scripts/status.sh --android
+```
+
+`status --android` 會驗證各輸出目錄與 Android 原始碼譜系一致，並核對對應的 APK 產物。
+Linux 容器的繫結掛載改名時，將 `CHROMIUM_SRC` 指向掛載目錄，`CHROMIUM_ROOT` 指向與建置程序共用的 gclient 根目錄。同步會在該根目錄記錄簽出身分，打包時使用同一把鎖。
+
+一般 APK 與 App Bundle 關閉 Access Options。內部 Alpha 設定同時建置產品 APK、專用測試 APK 與測試伺服器支援 APK。內部 DEV 使用 `bash apps/browser/scripts/build-android.sh --internal-access-options debug`。
+
+預設產品用 `pnpm --filter @gcsa-aegis/browser package:android` 產生側載套件 `apps/browser/dist/GCSA-aegis.apk`，啟動器名稱為 `GCSA-aegis`。內部設定使用 `out/AegisAndroidInternalAlpha` 或 `out/AegisAndroidInternalDebug`。
+封裝會核對本機成功建置清單和 APK 摘要。清單缺失時，重新執行預設建置。
+
+APK 建置從空的輸出目錄開始，直接呼叫 Chromium 固定版本的 GN 和 Ninja。舊輸出會封存到同層目錄，建置失敗時會還原舊輸出。
+
+在專用裝置上執行產生的 Chromium launcher。它會安裝 `AegisAccessOptionsTest.apk` 與 `ChromiumNetTestSupport.apk`，並推送測試資料。專用測試 APK 會取代已安裝的 `com.gcsa.aegis`。
+
+```bash
+"$CHROMIUM_ROOT/src/out/AegisAndroidInternalAlpha/bin/run_aegis_access_options_test_apk" \
+  --device "$ANDROID_SERIAL"
+```
+
+隨後用對應的產品 APK 在 arm64 實機驗證 A210-01/02，每份結果都記錄裝置、系統與 APK 摘要。
+
+`android-access-options-admission` 的紀錄使用本次一般 APK。在隔離裝置安裝後開啟一般 HTTP(S) 分頁，開啟瀏覽器選單並確認「新增分頁」等標準選單項目已顯示。核對 Access Options 選單項目與對話框均未顯示，保留選單快照、裝置日誌與 APK 摘要。內部 Alpha 或 DEV 的專用測試結果另行記錄。
 
 ## 驗收條件
 
 1. 在使用 x64 工具鏈的乾淨 Linux 原始碼目錄，從 Android 獨立固定基線精確重放 Chromium 與 V8 補丁序列，核對完整原始碼樹和產品版本。
-2. 建置成功，並由清單綁定根儲存庫 commit、Chromium commit、兩套補丁序列身分、GN 參數和 APK/AAB SHA-256。
+2. 建置成功，並為各 APK/AAB 記錄根儲存庫 commit、Android pin、兩套補丁序列身分、runner 架構、工具鏈版本、GN profile、應用程式 ID、版本、ABI 及 SHA-256。
 3. 驗證最終套件名稱、版本、啟動器名稱、圖示、權限、原生程式庫和簽署結構。
 4. 在專用實機保留舊版資料，以原套件名稱和簽章安裝升級套件，核對資料相容、正常網頁、`chrome://aegis`與核心保護。首次安裝另用隔離裝置驗證，不透過解除安裝舊版規避升級相容問題。
 5. 在實機驗證頁面擷取、文件綁定、去識別化、確認、導覽失效和結果處理。
@@ -116,9 +150,9 @@ Actions 發布簽署交接資料前，編譯作業在持鎖期間按執行編號
 
 ## Play Store 邊界
 
-舊打包作業完成且套件已登記後，用新版工具執行 `retire-producer-output` 時，可將 `AEGIS_ANDROID_RETIRE_SOURCE` 指向原提交的乾淨檢出目錄。作業編號、原始碼提交和樹必須與封存記錄一致。
+Play 交付使用獨立的 AAB 工作流程（[Android CD 工單](https://github.com/gcsagroup/aegis-browser/issues/276) · [Play Store 準備情況](./play-store.zh-TW.md)）。恢復 CD 後以 `0.8.0` 驗證 `internal`，開發結束後以 `1.0.0` 發布到 `production`；簽署、上傳與安裝各自記錄實際結果。舊打包作業完成且套件已登記後，用新版工具執行 `retire-producer-output` 時，可將 `AEGIS_ANDROID_RETIRE_SOURCE` 指向原提交的乾淨檢出目錄；作業編號、原始碼提交和樹必須與封存記錄一致。
 
-請參閱 [Play Store 準備情況](./play-store.zh-TW.md)。專案目前沒有生產 upload key、Play Console 應用程式、已上傳產物或獲准的 Data Safety 聲明。
+專案目前沒有生產 upload key、Play Console 應用程式、已上傳產物或獲准的 Data Safety 聲明。
 
 ## 刻意不做
 

@@ -41,11 +41,12 @@ run_apply() {
   local patch_dir="$2"
   local series_file="$3"
   local base_file="$4"
+  shift 4
   CHROMIUM_ROOT="$chromium_root" \
     AEGIS_PATCH_DIR="$patch_dir" \
     AEGIS_SERIES_FILE="$series_file" \
     AEGIS_COMMIT_FILE="$base_file" \
-    bash "$SCRIPT_UNDER_TEST"
+    bash "$SCRIPT_UNDER_TEST" "$@"
 }
 
 fixture_root="$(mktemp -d "${TMPDIR:-/tmp}/aegis-apply-patches-test.XXXXXX")"
@@ -73,6 +74,23 @@ git -C "$success_src" format-patch --stdout -1 HEAD \
 git -C "$success_src" reset -q --hard "$success_base_sha"
 printf '%s\n' "$success_base_sha" > "$success_base_file"
 printf '%s\n' '0001-fixture.patch' > "$success_series"
+
+for bad in --andriod --unknown ''; do
+  if option_output="$(run_apply "$success_chromium_root" "$success_patch_dir" \
+    "$success_series" "$success_base_file" "$bad" 2>&1)"; then
+    fail "未知选项不能应用桌面补丁"
+  fi
+  assert_contains "$option_output" 'Usage: apply-patches.sh' "未知选项诊断"
+done
+if option_output="$(run_apply "$success_chromium_root" "$success_patch_dir" \
+  "$success_series" "$success_base_file" --android extra 2>&1)"; then
+  fail "Android 补丁命令不能接收额外参数"
+fi
+assert_contains "$option_output" 'Usage: apply-patches.sh' "额外参数诊断"
+assert_eq "$success_base_sha" "$(git -C "$success_src" rev-parse HEAD)" \
+  "无效参数不能移动 HEAD"
+assert_eq '' "$(git -C "$success_src" status --porcelain)" \
+  "无效参数不能修改 checkout"
 
 run_apply "$success_chromium_root" "$success_patch_dir" \
   "$success_series" "$success_base_file" >/dev/null
@@ -250,5 +268,89 @@ assert_eq '' "$(git -C "$nested_src" status --porcelain --ignore-submodules=all)
   "顶层嵌套 fixture 重放后必须干净"
 assert_eq '' "$(git -C "$nested_v8" status --porcelain)" \
   "V8 嵌套 fixture 重放后必须干净"
+
+android_browser="$fixture_root/product/apps/browser"
+mkdir -p "$android_browser/scripts/ci" "$android_browser/ci-pins"
+cp "$SCRIPT_DIR"/{apply-patches.sh,common.sh,build_processes.py} "$android_browser/scripts/"
+cp "$SCRIPT_DIR/ci/android_cipd.py" "$android_browser/scripts/ci/"
+cp -R "$nested_patch_dir" "$android_browser/patches-android"
+printf '{"commit":"%s","patchDirectory":"patches-android"}\n' "$nested_base_sha" > "$android_browser/ci-pins/android.json"
+git init -q "$fixture_root/product"
+configure_repo "$fixture_root/product"
+git -C "$fixture_root/product" add apps
+git -C "$fixture_root/product" commit -qm 'Android producer inputs'
+git -C "$nested_src" reset -q --hard "$nested_base_sha"
+git -C "$nested_v8" reset -q --hard "$nested_v8_base"
+mkdir "$nested_chromium_root/.aegis-ci-lock"
+if android_output="$(CHROMIUM_ROOT="$nested_chromium_root" bash "$android_browser/scripts/apply-patches.sh" --android 2>&1)"; then
+  fail "Android 补丁命令应遵守共享源码锁"
+fi
+assert_contains "$android_output" 'Another Chromium build or sync holds' "Android 补丁源码锁"
+rmdir "$nested_chromium_root/.aegis-ci-lock"
+android_v8_series="$android_browser/patches-android/v8/series"
+mv "$android_v8_series" "$fixture_root/missing-v8-series"
+git -C "$fixture_root/product" commit -qam 'Missing committed series fixture'
+if android_output="$(CHROMIUM_ROOT="$nested_chromium_root" bash "$android_browser/scripts/apply-patches.sh" --android 2>&1)"; then
+  fail "Android 补丁命令接受了缺失的 V8 序列"
+fi
+assert_contains "$android_output" 'requires populated Chromium and V8 series' "Android 补丁检查两套序列"
+assert_eq "$nested_base_sha" "$(git -C "$nested_src" rev-parse HEAD)" "发现序列缺失前不能修改 Chromium"
+mv "$fixture_root/missing-v8-series" "$android_v8_series"
+git -C "$fixture_root/product" add apps
+git -C "$fixture_root/product" commit -qm 'Restore committed V8 series'
+printf 'local patch bytes must not be applied\n' > "$android_browser/patches-android/v8/0001-v8-fixture.patch"
+printf '{}\n' > "$android_browser/ci-pins/android.json"
+missing_chromium="$nested_src/missing-checkout"
+mkdir -p "$missing_chromium/src"
+git clone -q -- "$nested_v8" "$missing_chromium/src/v8"
+printf '\n/missing-checkout/\n' >> "$nested_src/.git/info/exclude"
+if android_output="$(CHROMIUM_ROOT="$missing_chromium" bash "$android_browser/scripts/apply-patches.sh" --android 2>&1)"; then
+  fail "Android 补丁命令使用了父 Chromium 工作区"
+fi
+assert_contains "$android_output" 'real, independent Chromium checkout' "Android Chromium 仓库根目录保护"
+assert_eq "$nested_base_sha" "$(git -C "$nested_src" rev-parse HEAD)" "拒绝借用父仓库前不能修改父 Chromium"
+[[ ! -e "$missing_chromium/.aegis-ci-lock" ]] || fail "拒绝借用父仓库后未释放锁"
+linked_v8="$fixture_root/nested/linked-v8"
+mv "$nested_v8" "$linked_v8"
+ln -s "$linked_v8" "$nested_v8"
+if android_output="$(CHROMIUM_ROOT="$nested_chromium_root" bash "$android_browser/scripts/apply-patches.sh" --android 2>&1)"; then
+  fail "Android 补丁命令接受了链接 V8"
+fi
+assert_contains "$android_output" 'real, independent V8 checkout' "Android V8 路径保护"
+assert_eq "$nested_base_sha" "$(git -C "$nested_src" rev-parse HEAD)" "拒绝链接 V8 前不能修改 Chromium"
+assert_eq "$nested_v8_base" "$(git -C "$linked_v8" rev-parse HEAD)" "拒绝链接 V8 前不能修改目标 V8"
+unlink "$nested_v8"
+mv "$linked_v8" "$nested_v8"
+if [[ "$(uname -s)" == Linux ]]; then
+  hook="$nested_src/.git/hooks/post-applypatch"
+  cat > "$hook" <<'HOOK'
+#!/bin/sh
+(sleep 0.2 && test -d "$CHROMIUM_ROOT/.aegis-ci-lock" && touch "$CHROMIUM_ROOT/hook-finished"; exit 23) </dev/null >/dev/null 2>&1 &
+HOOK
+  chmod +x "$hook"
+  if CHROMIUM_ROOT="$nested_chromium_root" bash "$android_browser/scripts/apply-patches.sh" --android \
+      >"$fixture_root/hook-replay.log" 2>&1; then
+    fail "Android patching ignored a failed hook descendant"
+  fi
+  [[ -f "$nested_chromium_root/hook-finished" ]] || fail "Android patching released the lock before its hook finished"
+  [[ ! -e "$nested_chromium_root/.aegis-ci-lock" ]] || fail "Android patching retained the lock after its hook finished"
+  rm "$hook"
+  git -C "$nested_src" reset -q --hard "$nested_base_sha"
+fi
+for checkout in "$nested_src" "$nested_v8"; do
+  git -C "$checkout" config --unset user.email
+  git -C "$checkout" config --unset user.name
+done
+(
+  cd "$fixture_root/nested"
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 EMAIL= CHROMIUM_ROOT=chromium AEGIS_PATCH_DIR=/should-not-use \
+    bash "$android_browser/scripts/apply-patches.sh" --android >/dev/null
+)
+for checkout in "$nested_src" "$nested_v8"; do
+  assert_eq 'aegis-ci@users.noreply.github.com' "$(git -C "$checkout" show -s --format=%ce)" "Android patch committer"
+done
+assert_eq 'root patched' "$(tr -d '\n' < "$nested_src/root-state.txt")" "Android Chromium 补丁序列"
+assert_eq 'v8 patched' "$(tr -d '\n' < "$nested_v8/v8-state.txt")" "Android V8 补丁序列"
+[[ ! -e "$nested_chromium_root/.aegis-ci-lock" ]] || fail "Android 补丁命令未释放锁"
 
 printf 'PASS: apply-patches.sh fixture\n'

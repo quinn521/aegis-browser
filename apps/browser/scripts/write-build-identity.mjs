@@ -372,6 +372,7 @@ function buildDriverEvidence(platform = 'desktop') {
     'config/source-identity-excludes',
     'scripts/apply-patches.sh',
     ...(platform === 'android' ? [
+      'scripts/android-build-profile.sh',
       'scripts/build-android.sh',
       'scripts/ci/android_build_snapshot.py',
       'scripts/ci/android_cipd.py',
@@ -449,10 +450,37 @@ function collectAndroidSourceSnapshot(chromiumSrc, outDir, selectors, resolveIde
   return {source, build, inputSha256: sha256Buffer(canonical({source, build}))};
 }
 
+function androidProfileForOutput(chromiumSrc, outDir) {
+  const lower = basename(outDir).toLowerCase();
+  if (lower === 'aegisandroidinternalalpha' || lower.startsWith('aegisandroidinternalalpha-')) {
+    return 'internal-alpha';
+  }
+  if (lower === 'aegisandroidinternaldebug' || lower.startsWith('aegisandroidinternaldebug-')) {
+    return 'internal-debug';
+  }
+  return 'default';
+}
+
+function expectedAndroidGnTemplate(chromiumSrc, outDir, argsPath) {
+  const rawTemplate = readFileSync(argsPath, 'utf8');
+  const profile = androidProfileForOutput(chromiumSrc, outDir);
+  const graphArgsPath = join(outDir, 'args.gn');
+  const graphArgs = existsSync(graphArgsPath) ? readFileSync(graphArgsPath, 'utf8') : '';
+  const hasHostOverride = /(?:^|\n)\s*host_cpu\s*=\s*"x64"\s*(?:#.*)?(?:\n|$)/u.test(graphArgs);
+  const hasInternalToggle = /\baegis_android_(?:internal_access_options|access_product_channel)\b/u.test(graphArgs);
+  if (profile === 'default' && !hasHostOverride && !hasInternalToggle) {
+    return rawTemplate;
+  }
+  const hostArch = hasHostOverride ? 'arm64' : 'x86_64';
+  return runWithInput('bash', [
+    join(scriptDir, 'android-build-profile.sh'), '--profile-args', '-', profile, hostArch,
+  ], repoRoot, rawTemplate);
+}
+
 function collectAndroidBuildEvidence(chromiumSrc, outDir, argsPath, gnPath = privateAndroidGnPath(chromiumSrc)) {
   return {
     target: 'chrome_public_apk', outDir: relative(chromiumSrc, outDir).split(sep).join('/'),
-    expectedGnArgsSha256: sha256Buffer(normalizedGnArgs(gnPath, readFileSync(argsPath, 'utf8'))),
+    expectedGnArgsSha256: sha256Buffer(normalizedGnArgs(gnPath, expectedAndroidGnTemplate(chromiumSrc, outDir, argsPath))),
     host: {platform: process.platform, architecture: process.arch, osRelease: osRelease(), node: process.version},
     toolchain: {
       git: run('git', ['--version'], repoRoot),
@@ -1321,8 +1349,8 @@ esac
         assert(doc.source.chromiumBase === pin.commit && doc.source.chromiumVersion === pin.version &&
           doc.source.patches.directory === pin.patchDirectory && !doc.source.overlay,
         'Android identity used desktop inputs');
-        const androidDrivers = ['scripts/build-android.sh', 'scripts/ci/android_build_snapshot.py',
-          'scripts/ci/android_cipd.py'];
+        const androidDrivers = ['scripts/android-build-profile.sh', 'scripts/build-android.sh',
+          'scripts/ci/android_build_snapshot.py', 'scripts/ci/android_cipd.py'];
         const desktopDrivers = buildDriverEvidence();
         const expectedDrivers = desktopDrivers.flatMap(({name}) =>
           name === 'scripts/build-release.sh' ? androidDrivers : [name]);
