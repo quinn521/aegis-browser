@@ -145,14 +145,48 @@ class MacosDmgTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             app, env, report, calls, runner = self.package_fixture(root)
+            def inspect(command):
+                if command[0].endswith('hdiutil'):
+                    staged = root / 'output' / 'stage' / app.name / 'Contents/Resources'
+                    self.assertIn(b'libtorrent-rasterbar', (staged / 'AegisThirdPartyNotices.txt').read_bytes())
+                    self.assertTrue((staged / 'AegisLibtorrentRouteSource.txt').is_file())
+                return runner(command)
+
             with self.fake_verifier(report) as verify:
-                receipt = dmg.package(env, runner=runner)
+                receipt = dmg.package(env, runner=inspect)
             self.assertEqual(receipt['sourceSha'], SHA)
             self.assertEqual(receipt['packagingSourceSha'], 'b' * 40)
             self.assertEqual(receipt['appBuildIdentity'], report)
             self.assertGreaterEqual(verify.call_count, 2)
             self.assertIn(str(app), verify.call_args.args[0])
             self.assertTrue(calls)
+            self.assertFalse((app / 'Contents/Resources/AegisThirdPartyNotices.txt').exists())
+
+    def test_staged_notices_come_from_the_verified_product_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            app, env, report, _, runner = self.package_fixture(root)
+            product = root / 'product'
+            env['MACOS_PRODUCT_CHECKOUT'] = str(product)
+            for relative, content in {
+                'apps/browser/scripts/write-build-identity.mjs': b'product verifier',
+                'apps/browser/MACOS_THIRD_PARTY_NOTICES.txt': b'product notices',
+                'apps/browser/overlay/third_party/aegis_libtorrent/UPSTREAM_ROUTE_H.txt': b'product route source',
+            }.items():
+                path = product / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+
+            def inspect(command):
+                if command[0].endswith('hdiutil'):
+                    staged = root / 'output' / 'stage' / app.name / 'Contents/Resources'
+                    self.assertEqual((staged / 'AegisThirdPartyNotices.txt').read_bytes(), b'product notices')
+                    self.assertEqual((staged / 'AegisLibtorrentRouteSource.txt').read_bytes(), b'product route source')
+                return runner(command)
+
+            with self.fake_verifier(report):
+                dmg.package(env, runner=inspect)
+            self.assertFalse((app / 'Contents/Resources/AegisThirdPartyNotices.txt').exists())
 
     def test_existing_build_lock_rejects_package_before_output_or_signing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -471,20 +505,14 @@ class BuildLifecycleLockTests(unittest.TestCase):
             release = root / 'scripts/release'
             depot = root / 'depot_tools'
             src = root / 'chromium/src'
-            for path in (browser / 'scripts', browser / 'args', release, depot,
+            for path in (browser / 'scripts/ci', browser / 'args', release, depot,
                          src / 'chrome', src / 'build', src / 'buildtools/mac'):
                 path.mkdir(parents=True, exist_ok=True)
-            for relative in ('apps/browser/scripts/build-release.sh',
-                             'scripts/release/macos-rebuild-dmg.sh'):
+            for relative in ('apps/browser/scripts/build-release.sh', 'apps/browser/scripts/common.sh',
+                             'apps/browser/scripts/ci/android_cipd.py', 'scripts/release/macos-rebuild-dmg.sh'):
                 shutil.copyfile(ROOT / relative, root / relative)
             (src / 'chrome/BUILD.gn').touch()
             (browser / 'args/aegis-release.gn').write_text('is_component_build=false\n')
-            (browser / 'scripts/common.sh').write_text('''ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ensure_depot_tools_on_path() { :; }
-configure_delivery_ccache() { :; }
-detect_and_export_proxy() { :; }
-desktop_app_path() { printf '%s/GCSA Aegis.app\\n' "$1"; }
-''')
             (depot / 'check-lock').write_text('''set -euo pipefail
 lock="$FAKE_OUT/.aegis/build.lock"
 [[ -d "$lock" ]] || exit 91
@@ -498,8 +526,8 @@ printf '%s\\n' "$1" >> "$FAKE_PHASE_LOG"
                 depot / 'autoninja': '''#!/bin/bash
 set -euo pipefail
 source "$FAKE_DEPOT/check-lock" compile
-mkdir -p "$FAKE_OUT/GCSA Aegis.app/Contents"
-touch "$FAKE_OUT/GCSA Aegis.app/Contents/Info.plist"
+mkdir -p "$FAKE_OUT/Aegis Browser.app/Contents"
+touch "$FAKE_OUT/Aegis Browser.app/Contents/Info.plist"
 ''',
                 depot / 'node': '''#!/bin/bash
 set -euo pipefail

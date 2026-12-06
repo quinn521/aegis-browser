@@ -359,4 +359,9 @@
 0359-preserve-access-routing-and-platform-coverage.patch
 0360-bump-product-build-345.patch
 0361-bump-product-build-346.patch
-0362-access-align-shared-termination-contract.patch
+0362-open-android-access-options-from-trusted-tab.patch
+0363-revoke-access-options-on-document-replacement.patch
+0364-preserve-access-options-restore-hint.patch
+0365-bind-access-options-editor-to-its-window.patch
+0366-localize-android-access-options-in-chinese.patch
+0367-access-align-shared-termination-contract.patch

@@ -71,14 +71,166 @@ configure_delivery_ccache() {
   fi
 }
 
+android_apk_receipt() {
+  python3 -ISB -c 'from pathlib import Path
+from runpy import run_path
+import sys
+script = Path(sys.argv.pop(1))
+sys.path.insert(0, str(script.parent))
+run_path(str(script), run_name="__main__")' "$ROOT_DIR/scripts/ci/android_apk.py" "$@"
+}
+
+# FD 8 keeps the lease through all child processes using this checkout.
+lock_chromium_cipd_site() {
+  local site_lock="$CHROMIUM_ROOT/.aegis-cipd.lock" mode="${1:-exclusive}" inspect_git="${2:-true}"
+  local scope="${3:-android}" apk_source="${4:-}" apk_identity="${5:-null}" bootstrapped=""
+  if [[ -L "$site_lock" || ( -e "$site_lock" && ! -f "$site_lock" ) ]]; then
+    echo "Invalid Chromium site lock: $site_lock" >&2
+    exit 1
+  fi
+  # A nested configuration helper must keep the caller's existing open-file lock.
+  local inherited="${AEGIS_CHROMIUM_SITE_LOCK_FD:-}" reused=0 held_mode
+  if [[ -n "$inherited" || "$site_lock" -ef /dev/fd/8 ]]; then reused=1; fi
+  if [[ -n "$inherited" && "$inherited" != 8 ]]; then
+    [[ "$inherited" =~ ^([3-9]|[1-9][0-9]+)$ ]] || return 1
+    # Move, rather than duplicate, the lease so closing FD 8 in a long-lived
+    # wheel proxy also closes the proxy's last reference to the site.
+    exec 8<&"$inherited"- || return 1
+    export AEGIS_CHROMIUM_SITE_LOCK_FD=8
+  elif [[ "$inherited" != 8 && ! "$site_lock" -ef /dev/fd/8 ]]; then
+    if [[ ! -f "$site_lock" ]]; then
+      if [[ -n "$apk_source" && "$apk_identity" != null ]]; then
+        local bootstrap_args=()
+        if [[ "$mode" == exclusive ]]; then bootstrap_args+=(--exclusive); fi
+        bootstrapped="$(android_apk_receipt bootstrap-lock "$apk_source" --site-identity "$apk_identity" \
+          ${bootstrap_args[@]+"${bootstrap_args[@]}"})" || return 1
+      elif [[ "$mode" == shared ]]; then
+        echo "Have the sync account provision the Chromium site lock before packaging: $site_lock" >&2
+        return 1
+      else
+        python3 -ISB - "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" "$scope" <<'PYTHON' || return 1
+from pathlib import Path
+from runpy import run_path
+import os
+import sys
+checks = run_path(sys.argv[1])
+descriptor = checks['open_site_lock'](Path(sys.argv[2]), exclusive=True, create=True,
+                                      android=sys.argv[3] not in ('generic', 'desktop-output'))
+os.close(descriptor)
+PYTHON
+      fi
+    fi
+    exec 8< "$site_lock" || return 1
+    if [[ "$mode" == exclusive && -d /proc/self/fd ]]; then
+      # Bash adds O_CREAT for <>. Reopen the pinned inode through procfs so
+      # the sticky site pathname itself is only ever opened without O_CREAT.
+      # Read-only local locks still go through the real flock below.
+      { exec 8<> /proc/self/fd/8; } 2>/dev/null || :
+    fi
+  fi
+  held_mode="$(python3 -ISB - "$site_lock" "$mode" "$reused" "${AEGIS_CHROMIUM_SITE_LOCK_MODE:-}" <<'PYTHON'
+import fcntl
+import os
+import stat
+import sys
+
+entry = os.fstat(8)
+if not stat.S_ISREG(entry.st_mode) or not os.path.samestat(entry, os.lstat(sys.argv[1])):
+    sys.exit(f'Invalid Chromium site lock: {sys.argv[1]}')
+# Reopen without following links and compare the actual descriptor/inode.
+probe = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+try:
+    if not os.path.samestat(entry, os.fstat(probe)):
+        sys.exit('Chromium site lock changed while opening')
+finally:
+    os.close(probe)
+requested, reused, hint = sys.argv[2:]
+mode = requested
+if reused == "1":
+    if sys.platform.startswith("linux"):
+        # fdinfo identifies the lease on this open-file description across exec.
+        with open("/proc/self/fdinfo/8") as info:
+            locks = [line.split()[4] for line in info if line.startswith("lock:") and " FLOCK " in line]
+        if locks not in (["READ"], ["WRITE"]):
+            sys.exit("Inherited Chromium site descriptor has no verifiable flock")
+        mode = "shared" if locks == ["READ"] else "exclusive"
+    else:
+        # Older producer wrappers pass an exclusive lease without a mode.
+        mode = hint or "exclusive"
+    if mode not in ("shared", "exclusive") or (mode == "shared" and requested != "shared"):
+        sys.exit("Source changes require an exclusive inherited Chromium site lock")
+if reused != "1" or not sys.platform.startswith("linux"):
+    try:
+        fcntl.flock(8, (fcntl.LOCK_SH if mode == "shared" else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(f'Another Chromium sync or CIPD verification holds {sys.argv[1]}')
+print(mode)
+PYTHON
+)" || return 1
+  export AEGIS_CHROMIUM_SITE_LOCK_MODE="$held_mode"
+  if [[ -n "$bootstrapped" ]]; then
+    android_apk_receipt verify-bootstrap "$apk_source" --site-identity "$apk_identity" \
+      --lock-inode "$bootstrapped" || return 1
+  fi
+  if [[ "$(uname -s)" == Linux ]]; then
+    local physical_site
+    physical_site="$(cd -P -- "$CHROMIUM_ROOT" && pwd -P)" || return 1
+    python3 -ISB -c 'from pathlib import Path
+from runpy import run_path
+import sys
+guards = run_path(sys.argv[1])
+site = Path(sys.argv[2])
+scope = sys.argv[5]
+guards["check_site_lock"](site, 8, android=scope not in ("generic", "desktop-output"))
+if sys.argv[3] == "exclusive":
+    guards["require_writable_site"](site, inspect_git=sys.argv[4] == "true",
+                                    desktop_output=scope == "desktop-output")
+elif (site / "src").is_dir():
+    guards["require_unmounted_source"](site / "src")' \
+      "$ROOT_DIR/scripts/ci/android_cipd.py" "$physical_site" "$mode" "$inspect_git" "$scope"
+  fi
+}
+
+# Acquire the lease before inspecting reservations, and keep it through the write.
+lock_chromium_checkout_for_change() {
+  local scope="${1:-android}"
+  lock_chromium_cipd_site exclusive true "$scope" || return 1
+  python3 -ISB -c 'from pathlib import Path
+from runpy import run_path
+import sys
+run_path(sys.argv[1])["require_unreserved_checkout"](Path(sys.argv[2]),
+    android=sys.argv[3] not in ("generic", "desktop-output"))' \
+    "$ROOT_DIR/scripts/ci/android_cipd.py" "$CHROMIUM_ROOT" "$scope"
+}
+
+require_unmounted_chromium_source() {
+  python3 -ISB -c 'from pathlib import Path
+from runpy import run_path
+import sys
+run_path(sys.argv[1])["require_unmounted_source"](Path(sys.argv[2]))' \
+    "$ROOT_DIR/scripts/ci/android_cipd.py" "$1"
+}
+
+# The first writer may arrive before sync creates its lock or selects GCLIENT_FILE.
+lock_registered_checkout_for_change() {
+  [[ "$(uname -s)" == Linux && -d "$CHROMIUM_ROOT" ]] || return 0
+  CHROMIUM_ROOT="$(cd -P -- "$CHROMIUM_ROOT" && pwd -P)" || return 1
+  lock_chromium_checkout_for_change "${1:-generic}" || return 1
+  if [[ -L "$CHROMIUM_ROOT/src" ]]; then
+    echo "Set CHROMIUM_ROOT to the physical patch site for a redirected src" >&2
+    return 1
+  fi
+  require_unmounted_chromium_source "$CHROMIUM_ROOT/src"
+}
+
 normalized_gn_args() {
-  awk '
+  LC_ALL=C awk '
     {
       sub(/[[:space:]]*#.*/, "")
       gsub(/[[:space:]]/, "")
       if (length > 0) print
     }
-  ' "$1" | sort
+  ' "$1" | LC_ALL=C sort
 }
 
 gn_args_match() {
@@ -312,9 +464,41 @@ verify_release_manifest_inputs() {
 }
 
 ensure_depot_tools_on_path() {
-  if [[ -d "$DEPOT_TOOLS_DIR" ]]; then
+  if [[ "${1:-}" == --append ]]; then
+    # The Linux sync changes directories for its gclient probe and checkout.
+    # Both PATH and the tool's own depot_tools lookup must stay bound to the caller.
+    local caller entry rest anchored=""
+    caller="$(pwd -P)" || return
+    if [[ "$DEPOT_TOOLS_DIR" != /* ]]; then
+      export DEPOT_TOOLS_DIR="$caller/$DEPOT_TOOLS_DIR"
+    fi
+    if [[ -d "$DEPOT_TOOLS_DIR" ]]; then PATH="$PATH:$DEPOT_TOOLS_DIR"; fi
+    rest="${PATH:-}:"
+    while [[ -n "$rest" ]]; do
+      entry="${rest%%:*}"
+      rest="${rest#*:}"
+      if [[ "$entry" != /* ]]; then entry="$caller/${entry:-.}"; fi
+      anchored="${anchored:+$anchored:}$entry"
+    done
+    export PATH="$anchored"
+  elif [[ -d "$DEPOT_TOOLS_DIR" ]]; then
     export PATH="$DEPOT_TOOLS_DIR:$PATH"
   fi
+}
+
+linux_host_architecture() {
+  local machine
+  machine="$(uname -m)"
+  case "$machine" in
+    x86_64|amd64|x64) printf '%s\n' x86_64 ;;
+    aarch64|arm64) printf '%s\n' aarch64 ;;
+    *) printf 'Unsupported Linux Chromium sync host: %s\n' "$machine" >&2; return 1 ;;
+  esac
+}
+
+write_gclient_host_probe() {
+  printf '%s\n' 'solutions = []' > "$1/.gclient" || return
+  printf '%s\n' "vars = {'aegis_sync_host': Var('host_cpu')}" > "$1/DEPS"
 }
 
 # 默认使用 Chromium 官方上游。镜像只能通过 CHROMIUM_SRC_URL 显式指定；
