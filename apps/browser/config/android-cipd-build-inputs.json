@@ -1,0 +1,96 @@
+{
+  "src/buildtools/linux64": [
+    "gn/gn/linux-amd64"
+  ],
+  "src/buildtools/third_party/mold/cipd": [
+    "chromium/buildtools/third_party/mold/mold"
+  ],
+  "src/third_party/android_build_tools/aapt2/cipd": [
+    "chromium/third_party/android_build_tools/aapt2/linux-amd64"
+  ],
+  "src/third_party/android_build_tools/bazel_tools/cipd": [
+    "chromium/third_party/android_build_tools/bazel_tools/linux-amd64"
+  ],
+  "src/third_party/android_build_tools/bundletool/cipd": [
+    "chromium/third_party/android_build_tools/bundletool"
+  ],
+  "src/third_party/android_build_tools/error_prone/cipd": [
+    "chromium/third_party/android_build_tools/error_prone"
+  ],
+  "src/third_party/android_build_tools/error_prone_javac/cipd": [
+    "chromium/third_party/android_build_tools/error_prone_javac"
+  ],
+  "src/third_party/android_build_tools/lint/cipd": [
+    "chromium/third_party/android_build_tools/lint"
+  ],
+  "src/third_party/android_build_tools/manifest_merger/cipd": [
+    "chromium/third_party/android_build_tools/manifest_merger"
+  ],
+  "src/third_party/android_build_tools/nullaway/cipd": [
+    "chromium/third_party/android_build_tools/nullaway"
+  ],
+  "src/third_party/android_build_tools/protoc/cipd": [
+    "chromium/third_party/android_build_tools/protoc/linux-amd64"
+  ],
+  "src/third_party/android_build_tools/signflinger/cipd": [
+    "chromium/third_party/android_build_tools/signflinger"
+  ],
+  "src/third_party/android_deps/cipd": [
+    "chromium/third_party/android_deps/autorolled"
+  ],
+  "src/third_party/android_sdk/public": [
+    "chromium/third_party/android_sdk/public/build-tools/37.0.0/linux",
+    "chromium/third_party/android_sdk/public/cmdline-tools/linux",
+    "chromium/third_party/android_sdk/public/emulator",
+    "chromium/third_party/android_sdk/public/platform-tools",
+    "chromium/third_party/android_sdk/public/platforms/android-37.2"
+  ],
+  "src/third_party/android_system_sdk/cipd": [
+    "chromium/third_party/android_system_sdk/public"
+  ],
+  "src/third_party/android_toolchain/ndk": [
+    "chromium/third_party/android_toolchain/android_toolchain/linux-amd64"
+  ],
+  "src/third_party/androidx/cipd": [
+    "chromium/third_party/androidx"
+  ],
+  "src/third_party/aosp_dalvik/cipd": [
+    "chromium/third_party/aosp_dalvik/linux-amd64"
+  ],
+  "src/third_party/arcore-android-sdk-client/cipd": [
+    "chromium/third_party/arcore-android-sdk-client"
+  ],
+  "src/third_party/cpython3/host": [
+    "infra/3pp/tools/cpython3/linux-amd64"
+  ],
+  "src/third_party/dawn/tools/golang/linux-amd64": [
+    "infra/3pp/tools/go/linux-amd64"
+  ],
+  "src/third_party/dawn/tools/golang/linux-arm64": [
+    "infra/3pp/tools/go/linux-arm64"
+  ],
+  "src/third_party/gperf/cipd": [
+    "infra/3pp/tools/gperf/linux-amd64"
+  ],
+  "src/third_party/hamcrest/cipd": [
+    "chromium/third_party/hamcrest"
+  ],
+  "src/third_party/jdk/current": [
+    "chromium/third_party/jdk/linux-amd64"
+  ],
+  "src/third_party/kotlinc/current": [
+    "chromium/third_party/kotlinc"
+  ],
+  "src/third_party/ninja": [
+    "infra/3pp/tools/ninja/linux-amd64"
+  ],
+  "src/third_party/r8/cipd": [
+    "chromium/third_party/r8"
+  ],
+  "src/third_party/turbine/cipd": [
+    "chromium/third_party/turbine"
+  ],
+  "src/third_party/typescript/linux-amd64/src": [
+    "chromium/third_party/typescript/linux-amd64"
+  ]
+}
