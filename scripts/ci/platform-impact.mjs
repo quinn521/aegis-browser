@@ -222,6 +222,8 @@ const iosReleaseContracts = new Set([
 ]);
 // Match the top-level Ruby tests discovered by ios-release-validation.yml.
 const iosFastlaneTest = /^fastlane\/tests\/(?!\.)[^/]*_test\.rb$/u;
+const accessNoticeInput = path => path === 'scripts/licenses/third_party_notices.py'
+  || path.startsWith('scripts/licenses/access-core/');
 const selectsIos = path => path.startsWith('apps/ios/')
   || path.startsWith('.github/workflows/ios-')
   || path.startsWith('scripts/ci/ios-')
@@ -229,6 +231,7 @@ const selectsIos = path => path.startsWith('apps/ios/')
   || path.startsWith('scripts/ci/tests/ios-')
   || nodeWorkspaceInputs.has(path)
   || iosArchiveInputs.has(path)
+  || accessNoticeInput(path)
   || iosReleaseContracts.has(path)
   || path === sharedIosTestInput
   || sharedIosProductInput(path)
@@ -239,6 +242,7 @@ const selectsIos = path => path.startsWith('apps/ios/')
   || iosFastlaneTest.test(path)
   || iosReleaseInputs.has(path);
 const needsIosCompile = path => sharedIosProductInput(path)
+  || accessNoticeInput(path)
   || iosArchiveRuntime.has(path)
   || (path.startsWith('apps/ios/') && !path.startsWith('apps/ios/Tests/')
     && !iosSimulatorTools.has(path) && !path.endsWith('.md'))
@@ -285,6 +289,7 @@ const selectsAndroid = path => path.startsWith('apps/browser/patches-android/')
   || path === 'scripts/release/verify-aab.py'
   || path === 'scripts/release/VerifiedAabCertificate.java';
 const selectsMacos = path => path.startsWith('.github/workflows/macos-')
+  || accessNoticeInput(path)
   || desktopPins.has(path)
   || candidateInputs.has(path)
   || path === browserCommonScript

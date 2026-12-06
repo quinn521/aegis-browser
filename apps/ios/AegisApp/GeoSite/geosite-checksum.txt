@@ -1,1 +1,1 @@
-808ec374760fafba52da740abd233cffa5c702ddda8cb3aa46058c16ecc21ebb  geosite.dat
+b4e9c9c0d30a1cf63c837235d8fd573ea8e16f68af4fc4ac70a4664546f8231d  geosite.dat

@@ -472,6 +472,11 @@ test('paths select platforms and commit types select stage depth', () => {
       iosPrepareWorker, '.github/workflows/ios-release-validation.yml']) {
       assert.deepEqual(route(pr(() => save(path, 'updated'), 'fix: protect archive logs')), iosRoute, path);
     }
+    const geositeDelivery = pr(() => save('scripts/ci/ios-verify-delivery-geosite.sh', 'updated'), 'fix: check GeoSite release');
+    assert.deepEqual(route(geositeDelivery), {...iosRoute, deep: false});
+    for (const path of ['scripts/licenses/third_party_notices.py', 'scripts/licenses/access-core/go-runtime.json']) {
+      assert.deepEqual(route(pr(() => save(path, 'updated'), 'fix: verify package notices')), {...iosRoute, macos: true}, path);
+    }
     for (const path of iosArchiveTests) {
       const isWorkflow = path === '.github/workflows/ios-release-validation.yml';
       assert.deepEqual(route(pr(() => save(path, 'updated'), 'test: cover archive input')), {...iosRoute, deep: isWorkflow}, path);

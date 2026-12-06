@@ -53,6 +53,7 @@ struct BrowserSettingsView: View {
     @EnvironmentObject private var settings: BrowserSettings
     @EnvironmentObject private var browser: BrowserSession
     @EnvironmentObject private var hostStores: AccessHostStoreCoordinator
+    @EnvironmentObject private var accessAccount: AccessAccountSession
     @Environment(\.dismiss) private var dismiss
 
     @Environment(\.locale) private var localizationLocale
@@ -81,6 +82,10 @@ struct BrowserSettingsView: View {
                     } label: { Label("流量管理", systemImage: "chart.bar") }
                         .accessibilityIdentifier("access-usage-link")
                     AccessTestNodeOptionsLink(isPrivate: browser.profile.isPrivate)
+                    AccessReadyBetaNodesLink(isPrivate: browser.profile.isPrivate,
+                                             usesAccountTCPRoutes: accessAccount.supportsTCPRoutes)
+                    NavigationLink("日志诊断") { AccessDiagnosticsView() }
+                        .accessibilityIdentifier("access-diagnostics-settings")
                 }
                 Section("隐私保护") {
                     NavigationLink {
@@ -101,8 +106,6 @@ struct BrowserSettingsView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }.padding(.vertical, 5)
                     }.accessibilityIdentifier("aegis-feature-settings")
-                    NavigationLink("服务诊断") { AccessDiagnosticsView() }
-                        .accessibilityIdentifier("access-diagnostics-settings")
                 }
                 Section("外观") {
                     SettingsPicker("主题", selection: $settings.appearance,
@@ -778,7 +781,7 @@ private struct AccessDiagnosticsView: View {
                 if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
             }
         }
-        .localizedNavigationTitle("服务诊断")
+        .localizedNavigationTitle("日志诊断")
         .onChange(of: level) { _, value in
             if value == AccessLogLevel.none.rawValue { AccessDiagnosticLog.shared.disableAndClear(); log = "" }
         }

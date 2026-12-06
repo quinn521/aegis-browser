@@ -149,7 +149,7 @@ struct AegisApp: App {
         let standard = AccessThreeXUIWebEntry.makePublisher(for: subscription, alphaNodes: alphaNodes, retireDocuments: retire)
         let publisher = account.webPublisher(standard: standard, retire: retire)
         let channel = AccessProductChannel.resolve()
-        let alphaAcceleration = alphaNodes.enablesWebsiteAcceleration
+        let alphaAcceleration = alphaNodes.enablesWebsiteAcceleration || alphaNodes.isReadyAlpha
         // Enforce saved service routes even while a protected catalogue awaits its device grant.
         let betaAcceleration = alphaNodes.isBetaCatalogue
         let regionalAcceleration = channel == .dev || (channel == .alpha && alphaAcceleration) || betaAcceleration
