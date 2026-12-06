@@ -709,12 +709,17 @@ class ProtectedValues {
   void AddQueryValue(std::string_view encoded,
                      std::string_view decoded,
                      std::string_view form_decoded) {
-    const auto raw_literal = AddQueryLiteral(encoded);
+    AddQueryLiteral(encoded);
     AddQueryLiteral(decoded);
     const auto form_literal = AddQueryLiteral(form_decoded);
-    std::string_view raw = raw_literal;
-    while (raw.starts_with("%20"))
-      raw.remove_prefix(3);
+    if (form_literal.empty())
+      return;
+    const size_t literal_offset = form_decoded.find(form_literal);
+    if (literal_offset == form_decoded.npos)
+      return;
+    const auto raw_trimmed = TrimEndpointWhitespace(encoded.substr(
+        PrefixBeforeDecodedOffset(encoded, literal_offset).size()));
+    const std::string_view raw = raw_trimmed;
     // The access-log grammar ends its target at the first space.
     const auto raw_token = raw.substr(0, raw.find(' '));
     if (const auto authority = FindRawQueryAuthority(raw_token)) {
@@ -722,8 +727,7 @@ class ProtectedValues {
       return;
     }
 
-    auto target = form_decoded.substr(form_decoded.find(form_literal),
-                                      form_literal.size());
+    auto target = form_decoded.substr(literal_offset, form_literal.size());
     const auto unprefixed = WithoutTargetTransport(target);
     const auto endpoint = WithoutBracketedQueryUserinfo(unprefixed);
     if (endpoint.size() != unprefixed.size()) {
