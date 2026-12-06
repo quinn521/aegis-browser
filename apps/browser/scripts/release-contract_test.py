@@ -42,7 +42,7 @@ class ContractTests(unittest.TestCase):
     @staticmethod
     def write(path, text):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        path.write_text(text, encoding='utf-8')
 
     def save_features(self):
         self.write(self.browser / 'release-feature-contract.json', json.dumps(self.features))
@@ -61,6 +61,15 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(contract.validate_version(self.src, self.browser, 125), ('2.1.0.126', 126))
         with self.assertRaisesRegex(ValueError, '递增'):
             contract.validate_version(self.src, self.browser, 126)
+
+    def test_version_can_validate_the_pinned_android_args_used_by_the_builder(self):
+        path = self.browser / 'args/aegis-android.gn'
+        committed_args = path.read_text()
+        path.write_text(committed_args.replace('2001000126', '0'))
+        self.assertEqual(contract.validate_version(self.src, self.browser, 125, android_args=committed_args),
+                         ('2.1.0.126', 126))
+        with self.assertRaisesRegex(ValueError, '超出发行范围'):
+            contract.validate_version(self.src, self.browser, 125)
 
     def test_repository_package_default_matches_product_version(self):
         # Read the actual product files, not a self-consistent synthetic version.
@@ -144,7 +153,7 @@ class ContractTests(unittest.TestCase):
         for path in (browser / 'overlay').rglob('*test.cc'):
             for fixture, name in re.findall(
                     r'(?:IN_PROC_BROWSER_TEST_F|TEST_F|TEST)\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)',
-                    path.read_text()):
+                    path.read_text(encoding='utf-8')):
                 tests.add(fixture + '.' + name)
         for key in ['reading-library', 'reading-translation', 'pdf-text-notes',
                     'foreground-page-watch', 'kAegisWebsiteEnhancements',
@@ -191,6 +200,21 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'new-function'):
             self.validate(receipt)
 
+    def test_android_receipt_requires_default_access_options_admission(self):
+        browser = Path(__file__).resolve().parents[1]
+        features, sha = contract.load(browser)
+        feature_id = 'android-access-options-admission'
+        admission = next(feature for feature in features['features'] if feature['id'] == feature_id)
+        self.assertEqual(admission['platforms'], ['android-arm64'])
+        entry = self.receipt()['featureChecks']['kAegisEnabled']
+        receipt = {'featureContractSha256': sha, 'featureChecks': {
+            feature['id']: entry for feature in features['features'] if feature['id'] != feature_id}}
+        with self.assertRaisesRegex(ValueError, feature_id):
+            contract.validate_features(receipt, features, sha, 'android-arm64', self.root)
+        contract.validate_features(receipt, features, sha, 'mac-arm64', self.root)
+        receipt['featureChecks'][feature_id] = entry
+        contract.validate_features(receipt, features, sha, 'android-arm64', self.root)
+
     def test_passed_receipt_needs_nonzero_real_log(self):
         good = self.receipt()
         self.validate(good)
@@ -199,7 +223,7 @@ class ContractTests(unittest.TestCase):
             receipt['featureChecks']['kAegisEnabled']['executed'] = count
             with self.assertRaisesRegex(ValueError, '实际执行'):
                 self.validate(receipt)
-        (self.root / 'native.log').write_text('日志已被修改')
+        (self.root / 'native.log').write_text('日志已被修改', encoding='utf-8')
         with self.assertRaisesRegex(ValueError, '摘要不一致'):
             self.validate(good)
 

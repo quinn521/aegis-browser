@@ -11,8 +11,13 @@ if [[ -z "${CHROMIUM_ROOT:-}" ]]; then
   source "$SCRIPT_DIR/common.sh"
 fi
 WHEELHOUSE="${AEGIS_WHEELHOUSE:-$CHROMIUM_ROOT/.aegis-wheels}"
-PYPI_PROXY_LOG="${AEGIS_PYPI_PROXY_LOG:-${CHROMIUM_ROOT}-pypi-proxy.log}"
+PYPI_PROXY_LOG="${AEGIS_PYPI_PROXY_LOG:-$WHEELHOUSE/.pypi-proxy.log}"
 PROXY_PORT="${AEGIS_PYPI_PROXY_PORT:-4173}"
+PROXY_ENDPOINT=""
+if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" && "${AEGIS_PYPI_PROXY_PORT:-0}" == 0 ]]; then
+  PROXY_PORT=0
+  PROXY_ENDPOINT="$WHEELHOUSE/.pypi-proxy-$AEGIS_VPYTHON_WHEEL_ARCH.endpoint"
+fi
 PROXY_URL="http://127.0.0.1:${PROXY_PORT}/simple/"
 mkdir -p "$WHEELHOUSE/simple"
 
@@ -22,8 +27,47 @@ VPYTHON_STORE_ROOTS=(
   "${HOME}/Library/Caches/vpython-root.${vpython_uid}/store"
 )
 
+run_wheel_python() {
+  local runner="${AEGIS_VPYTHON_WHEEL_RUNNER:-}"
+  if [[ -z "$runner" && -n "${AEGIS_ANDROID_GCLIENT_RUNNER:-}" && "$(uname -s)" == Linux ]]; then
+    runner="$AEGIS_ANDROID_GCLIENT_RUNNER"
+  fi
+  if [[ -n "$runner" ]]; then
+    "$runner" "$@"
+  else
+    "$@"
+  fi
+}
+
+is_selected_vpython() {
+  run_wheel_python "$1" -B -c 'import platform, struct, sys
+machine = platform.machine().lower()
+machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+sys.exit(not (sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 11)
+              and struct.calcsize("P") == 8 and machine == sys.argv[1]))
+' "$AEGIS_VPYTHON_WHEEL_ARCH" >/dev/null 2>&1
+}
+
 find_vpython_cpython() {
   local root py
+  if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" ]]; then
+    for root in "${VPYTHON_STORE_ROOTS[@]}"; do
+      [[ -d "$root" ]] || continue
+      while IFS= read -r -d '' py; do
+        if is_selected_vpython "$py"; then
+          printf '%s\n' "$py"
+          return
+        fi
+      done < <(find "$root" \( -path '*/cpython+*/contents/bin/python3' -o -path '*/cpython-*/contents/bin/python3' \) -print0 2>/dev/null)
+    done
+    for py in python3.11 python3; do
+      if is_selected_vpython "$py" && run_wheel_python "$py" -m pip --version >/dev/null 2>&1; then
+        printf '%s\n' "$py"
+        return
+      fi
+    done
+    return 1
+  fi
   for root in "${VPYTHON_STORE_ROOTS[@]}"; do
     [[ -d "$root" ]] || continue
     # CIPD store dirs historically used '+' (cpython+…); newer layouts use '-'.
@@ -37,10 +81,18 @@ find_vpython_cpython() {
 }
 
 pip_platform_args() {
-  if [[ "$(uname -s)" == "Linux" ]]; then
+  # A selected CPython supplies its own platform tags, including under QEMU.
+  if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" ]]; then return 0; fi
+  if [[ "$(uname -s)" == Linux ]]; then
+    local architecture="${AEGIS_VPYTHON_WHEEL_ARCH:-$(uname -m)}"
+    case "$architecture" in
+      aarch64|arm64) architecture=aarch64 ;;
+      x86_64|x64|amd64) architecture=x86_64 ;;
+      *) return 1 ;;
+    esac
     echo --python-version 311 --abi cp311 --abi abi3 \
-      --platform manylinux_2_17_aarch64 --platform manylinux2014_aarch64 \
-      --platform linux_aarch64 --platform any
+      --platform "manylinux_2_17_$architecture" --platform "manylinux2014_$architecture" \
+      --platform "linux_$architecture" --platform any
   else
     echo --python-version 311 --abi cp311 \
       --platform macosx_11_0_arm64 --platform macosx_10_9_universal2 --platform any
@@ -139,18 +191,71 @@ patch_requirements() {
   fi
 }
 
+compatible_wheel_index() {
+  run_wheel_python "$1" -B -c '
+from pathlib import Path
+import sys
+from runpy import run_path
+from pip._vendor.packaging.tags import sys_tags
+from pip._vendor.packaging.utils import parse_wheel_filename
+
+tags = set(sys_tags())
+compatible = run_path(sys.argv[2])["compatible_crcmod_payload"]
+for candidate in sorted(Path(sys.argv[1]).glob("*.whl")):
+    try:
+        name, version, _, wheel_tags = parse_wheel_filename(candidate.name)
+    except ValueError:
+        continue
+    if tags.intersection(wheel_tags) and compatible(candidate, sys.argv[3]):
+        print(f"{name}=={version}\t{candidate}")
+' "${2:-$WHEELHOUSE}" "$SCRIPT_DIR/local-pypi-proxy.py" "$AEGIS_VPYTHON_WHEEL_ARCH"
+}
+
+find_compatible_local_wheel() {
+  local spec="$1" index="$2" name version
+  name="$(printf '%s' "${spec%%==*}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[._-]+/-/g')"
+  version="${spec#*==}"
+  awk -F '\t' -v pin="$name==$version" '$1 == pin { print $2; exit }' <<< "$index"
+}
+
+build_local_wheel() (
+  local py="$1" spec="$2" staging index wheel
+  staging="$(mktemp -d "$WHEELHOUSE/.build-wheel.XXXXXXXX")" || return 1
+  trap 'rm -rf -- "$staging"' EXIT
+  if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" && -z "${CC:-}" ]] &&
+     command -v "${AEGIS_VPYTHON_WHEEL_ARCH}-linux-gnu-gcc" >/dev/null; then
+    export CC="${AEGIS_VPYTHON_WHEEL_ARCH}-linux-gnu-gcc"
+  fi
+  run_wheel_python "$py" -m pip wheel --no-cache-dir --no-deps "$spec" -w "$staging" || return 1
+  if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" ]]; then
+    index="$(compatible_wheel_index "$py" "$staging")" || return 1
+    wheel="$(find_compatible_local_wheel "$spec" "$index")"
+    if [[ ! -f "$wheel" ]]; then
+      echo "Built wheel for $spec does not match $AEGIS_VPYTHON_WHEEL_ARCH; check the target compiler." >&2
+      return 1
+    fi
+    mv -f -- "$wheel" "$WHEELHOUSE/"
+  else
+    mv -f -- "$staging"/*.whl "$WHEELHOUSE/"
+  fi
+)
+
 ensure_local_wheel() {
   local spec="$1"
   local name="${spec%%=*}"
-  local existing
-  existing="$(find "$WHEELHOUSE" -maxdepth 1 -name "${name}-*.whl" -o -name "${name}-*.whl" 2>/dev/null | head -n 1 || true)"
-  # also match PyYAML-style capitalized names
-  if [[ -z "$existing" ]]; then
+  local existing="" py311="" index=""
+  if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" ]]; then
+    if ! py311="$(find_vpython_cpython)"; then
+      echo "Waiting for ${AEGIS_VPYTHON_WHEEL_ARCH} CPython 3.11 before preparing $spec"
+      return 0
+    fi
+    index="$(compatible_wheel_index "$py311" 2>/dev/null || true)"
+    existing="$(find_compatible_local_wheel "$spec" "$index")"
+  else
     existing="$(find "$WHEELHOUSE" -maxdepth 1 -iname "${name}-*.whl" 2>/dev/null | head -n 1 || true)"
   fi
   if [[ -z "$existing" ]]; then
-    local py311
-    py311="$(find_vpython_cpython || true)"
+    if [[ -z "$py311" ]]; then py311="$(find_vpython_cpython || true)"; fi
     # Before the first vpython bootstrap, fall back to system python3 only when
     # it already has pip (Debian slim images often ship python3 without pip).
     if [[ -z "$py311" ]]; then
@@ -166,16 +271,29 @@ ensure_local_wheel() {
       return 0
     fi
     echo "Downloading/building wheel $spec -> $WHEELHOUSE"
-    if ! "$py311" -m pip --version >/dev/null 2>&1; then
-      "$py311" -m ensurepip --upgrade >/dev/null 2>&1 || true
+    if ! run_wheel_python "$py311" -m pip --version >/dev/null 2>&1; then
+      local store managed=false
+      for store in "${VPYTHON_STORE_ROOTS[@]}"; do
+        [[ "$py311" == "$store"/* ]] && managed=true
+      done
+      if [[ "$managed" != true ]]; then
+        echo "Skipping wheel bootstrap: $py311 has no pip." >&2
+        return 0
+      fi
+      run_wheel_python "$py311" -m ensurepip --upgrade >/dev/null 2>&1 || return 1
     fi
     # shellcheck disable=SC2046
-    "$py311" -m pip download --only-binary=:all: $(pip_platform_args) \
+    run_wheel_python "$py311" -m pip download --only-binary=:all: $(pip_platform_args) \
       "$spec" -d "$WHEELHOUSE" 2>/dev/null \
-      || "$py311" -m pip download --only-binary=:all: "$spec" -d "$WHEELHOUSE" 2>/dev/null \
-      || "$py311" -m pip wheel --no-deps "$spec" -w "$WHEELHOUSE" \
+      || run_wheel_python "$py311" -m pip download --only-binary=:all: "$spec" -d "$WHEELHOUSE" 2>/dev/null \
+      || build_local_wheel "$py311" "$spec" \
       || echo "WARNING: wheel build failed for $spec"
-    existing="$(find "$WHEELHOUSE" -maxdepth 1 -iname "${name}-*.whl" 2>/dev/null | head -n 1 || true)"
+    if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" ]]; then
+      index="$(compatible_wheel_index "$py311" 2>/dev/null || true)"
+      existing="$(find_compatible_local_wheel "$spec" "$index")"
+    else
+      existing="$(find "$WHEELHOUSE" -maxdepth 1 -iname "${name}-*.whl" 2>/dev/null | head -n 1 || true)"
+    fi
   fi
   if [[ -n "$existing" ]]; then
     local pkg
@@ -204,7 +322,10 @@ prefetch_requirements_wheels() {
   echo "Prefetching wheels from $req"
   # crcmod 1.7 没有公网 binary；整文件 -r 还会因某个下架 pin 全盘失败。
   # 逐条 --no-deps，已有 wheel 则跳过。
-  local tmp name ver name_us
+  local tmp name ver name_us pin index=""
+  if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" ]]; then
+    index="$(compatible_wheel_index "$py311" 2>/dev/null || true)"
+  fi
   tmp="$(mktemp)"
   grep -vE '^(crcmod)==' "$req" > "$tmp" || true
   while IFS= read -r spec || [[ -n "$spec" ]]; do
@@ -214,7 +335,7 @@ prefetch_requirements_wheels() {
       if grep -Eq "sys_platform[[:space:]]*==[[:space:]]*['\"]darwin['\"]|sys_platform[[:space:]]*==[[:space:]]*['\"]win32['\"]" <<<"$spec"; then
         continue
       fi
-      if [[ "$(uname -m)" == "aarch64" ]] && \
+      if [[ "${AEGIS_VPYTHON_WHEEL_ARCH:-$(uname -m)}" == aarch64 ]] && \
          grep -Eq "platform_machine[[:space:]]*==[[:space:]]*['\"]x86_64['\"]" <<<"$spec"; then
         continue
       fi
@@ -224,14 +345,25 @@ prefetch_requirements_wheels() {
     ver="${spec##*=}"
     ver="${ver%% *}"
     name_us="${name//-/_}"
-    if find "$WHEELHOUSE" \( -iname "${name}-${ver}-*.whl" -o -iname "${name_us}-${ver}-*.whl" \) 2>/dev/null | grep -q .; then
+    if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" ]]; then
+      pin="${spec%%;*}"
+      pin="${pin%%[[:space:]]*}"
+      if [[ "$pin" == *==* && -n "$(find_compatible_local_wheel "$pin" "$index")" ]]; then
+        continue
+      fi
+    elif find "$WHEELHOUSE" \( -iname "${name}-${ver}-*.whl" -o -iname "${name_us}-${ver}-*.whl" \) 2>/dev/null | grep -q .; then
       continue
     fi
     echo "Prefetch $spec"
     # shellcheck disable=SC2046
-    env -u VPYTHON_AR_URL PIP_INDEX_URL="https://pypi.org/simple" PIP_DISABLE_PIP_VERSION_CHECK=1 \
-      "$py311" -m pip download --only-binary=:all: --no-deps $(pip_platform_args) \
-      "$spec" -d "$WHEELHOUSE" || true
+    # pip reuses downloads already in its destination. Keep the initial cache
+    # snapshot for this scan rather than starting x64 Python for every new wheel.
+    (
+      unset VPYTHON_AR_URL
+      export PIP_INDEX_URL="https://pypi.org/simple" PIP_DISABLE_PIP_VERSION_CHECK=1
+      run_wheel_python "$py311" -m pip download --only-binary=:all: --no-deps $(pip_platform_args) \
+        "$spec" -d "$WHEELHOUSE"
+    ) || true
   done < "$tmp"
   rm -f "$tmp"
   # Index ALL wheels per package (do not overwrite with the last file).
@@ -278,35 +410,119 @@ refresh_simple_root_index() {
   } > "$WHEELHOUSE/simple/index.html"
 }
 
-ensure_proxy() {
-  refresh_simple_root_index
-  export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1}"
-  case ",$NO_PROXY," in
-    *,127.0.0.1,*) ;;
-    *) export NO_PROXY="$NO_PROXY,127.0.0.1,localhost" ;;
-  esac
+verify_wheelhouse_proxy() {
+  local headers="$1" expected actual actual_arch
+  [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" ]] || return 0
+  expected="$(python3 -B -c 'import hashlib, os, sys; from pathlib import Path
+print(hashlib.sha256(os.fsencode(Path(sys.argv[1]).resolve())).hexdigest())
+' "$WHEELHOUSE")"
+  actual="$(awk 'tolower($1) == "x-aegis-wheelhouse:" { gsub(/\r/, "", $2); print $2 }' <<< "$headers")"
+  actual_arch="$(awk 'tolower($1) == "x-aegis-wheel-arch:" { gsub(/\r/, "", $2); print $2 }' <<< "$headers")"
+  if [[ "$actual" != "$expected" || "$actual_arch" != "$AEGIS_VPYTHON_WHEEL_ARCH" ]]; then
+    echo "Proxy $PROXY_URL serves a different wheelhouse or architecture. Configure a free PyPI proxy port." >&2
+    return 1
+  fi
+}
 
-  # 脚本更新后需要重启 merge proxy（旧进程会挡住新版本）。
-  if [[ "${AEGIS_RESTART_PYPI_PROXY:-0}" == "1" ]]; then
-    pkill -f 'local-pypi-proxy.py' 2>/dev/null || true
-    sleep 0.3
-  elif curl -fsS --max-time 1 "$PROXY_URL" >/dev/null 2>&1; then
-    echo "aegis-pypi-proxy already up at $PROXY_URL"
-    return 0
+read_proxy_record() {
+  python3 -ISB -c 'from runpy import run_path
+import sys
+read_endpoint = run_path(sys.argv[1])["read_endpoint"]
+try:
+    print(read_endpoint(sys.argv[2], sys.argv[3] == "port"))
+except (OSError, ValueError):
+    sys.exit(1)' "$SCRIPT_DIR/local-pypi-proxy.py" "$1" "$2"
+}
+
+load_proxy_endpoint() {
+  local record port
+  record="$(read_proxy_record "$PROXY_ENDPOINT" port)" || return 1
+  read -r pid port <<< "$record"
+  PROXY_PORT="$port"
+  PROXY_URL="http://127.0.0.1:$port/simple/"
+}
+
+ensure_proxy() {
+  if [[ -z "$PROXY_ENDPOINT" ]] &&
+     [[ ! "$PROXY_PORT" =~ ^[1-9][0-9]{0,4}$ || "$PROXY_PORT" -gt 65535 ]]; then
+    echo "Invalid PyPI proxy port: $PROXY_PORT" >&2
+    return 1
+  fi
+  refresh_simple_root_index
+  local bypass="${no_proxy:-}" address
+  if [[ "$bypass" == '*' || "${NO_PROXY:-}" == '*' ]]; then
+    bypass='*'
+  else
+    if [[ -n "${NO_PROXY:-}" && "$NO_PROXY" != "$bypass" ]]; then
+      bypass="${bypass:+$bypass,}$NO_PROXY"
+    fi
+    for address in localhost 127.0.0.1 ::1; do
+      case ",$bypass," in
+        *",$address,"*) ;;
+        *) bypass="${bypass:+$bypass,}$address" ;;
+      esac
+    done
+  fi
+  export NO_PROXY="$bypass" no_proxy="$bypass"
+
+  local pid="" previous_pid="" command headers expected_arguments
+  local bind_port="$PROXY_PORT"
+  if [[ -n "$PROXY_ENDPOINT" ]]; then
+    bind_port=0
+    load_proxy_endpoint || true
+    if [[ "${AEGIS_RESTART_PYPI_PROXY:-0}" == 1 ]]; then previous_pid="$pid"; fi
+  fi
+  local -a proxy_arguments=(--wheelhouse "$WHEELHOUSE" --port "$bind_port")
+  if [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" ]]; then
+    proxy_arguments+=(--wheel-arch "$AEGIS_VPYTHON_WHEEL_ARCH")
+  fi
+  if [[ "$PROXY_PORT" != 0 ]] &&
+     headers="$(curl -fsS --noproxy 127.0.0.1 --max-time 1 -D - -o /dev/null "$PROXY_URL" 2>/dev/null)"; then
+    if verify_wheelhouse_proxy "$headers"; then
+      if [[ "${AEGIS_RESTART_PYPI_PROXY:-0}" != 1 ]]; then
+        echo "aegis-pypi-proxy already up at $PROXY_URL"
+        return 0
+      fi
+      if [[ -z "$PROXY_ENDPOINT" ]]; then
+        pid="$(read_proxy_record "$WHEELHOUSE/.pypi-proxy-$PROXY_PORT.pid" pid)" || return 1
+      fi
+      if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Cannot restart $PROXY_URL without this wheelhouse's proxy PID." >&2
+        return 1
+      fi
+      command="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+      printf -v expected_arguments ' %s' "${proxy_arguments[@]}"
+      if [[ "$command" != *"/local-pypi-proxy.py$expected_arguments" ]]; then
+        echo "Proxy PID $pid does not match $PROXY_URL and $WHEELHOUSE." >&2
+        return 1
+      fi
+      kill -TERM "$pid" || return 1
+      local attempt
+      for ((attempt = 0; attempt < 30; attempt++)); do
+        if ! curl -fsS --noproxy 127.0.0.1 --max-time 1 "$PROXY_URL" >/dev/null 2>&1; then break; fi
+        sleep 0.2
+      done
+      if [[ "$attempt" == 30 ]]; then
+        echo "Proxy $PROXY_URL did not stop." >&2
+        return 1
+      fi
+    elif [[ -z "$PROXY_ENDPOINT" ]]; then
+      return 1
+    fi
   fi
 
-  echo "Starting aegis-pypi-proxy on $PROXY_URL"
+  echo "Starting aegis-pypi-proxy for $WHEELHOUSE (port $bind_port)"
   nohup env http_proxy="${http_proxy:-}" https_proxy="${https_proxy:-}" \
     HTTP_PROXY="${HTTP_PROXY:-}" HTTPS_PROXY="${HTTPS_PROXY:-}" \
-    NO_PROXY="$NO_PROXY" \
-    python3 "$SCRIPT_DIR/local-pypi-proxy.py" \
-    --wheelhouse "$WHEELHOUSE" \
-    --port "$PROXY_PORT" \
-    >>"$PYPI_PROXY_LOG" 2>&1 &
+    NO_PROXY="$NO_PROXY" no_proxy="$no_proxy" \
+    python3 "$SCRIPT_DIR/local-pypi-proxy.py" "${proxy_arguments[@]}" \
+    9<&- >>"$PYPI_PROXY_LOG" 2>&1 &
   local i=0
   while (( i < 30 )); do
-    if curl -fsS --max-time 1 "$PROXY_URL" >/dev/null 2>&1; then
-      echo "aegis-pypi-proxy ready"
+    if { [[ -z "$PROXY_ENDPOINT" ]] || { load_proxy_endpoint && [[ "$pid" != "$previous_pid" ]]; }; } &&
+       headers="$(curl -fsS --noproxy 127.0.0.1 --max-time 1 -D - -o /dev/null "$PROXY_URL" 2>/dev/null)" &&
+       verify_wheelhouse_proxy "$headers"; then
+      echo "aegis-pypi-proxy ready at $PROXY_URL"
       return 0
     fi
     sleep 0.2
@@ -343,14 +559,23 @@ scan_cached_requirements() {
   fi
 }
 
+prepare_wheels() {
+  scan_cached_requirements
+  ensure_local_wheel 'crcmod==1.7'
+}
+
 main() {
   # Keep loopback off Clash / system proxy.
   export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1}"
 
-  scan_cached_requirements
-
-  ensure_local_wheel 'crcmod==1.7'
-  ensure_proxy || true
+  prepare_wheels
+  if [[ "${AEGIS_USE_PUBLIC_PYPI:-0}" != 1 ]]; then
+    if ensure_proxy; then
+      export VPYTHON_AR_URL="$PROXY_URL"
+    elif [[ -n "${AEGIS_VPYTHON_WHEEL_ARCH:-}" || "${AEGIS_RESTART_PYPI_PROXY:-0}" == 1 ]]; then
+      return 1
+    fi
+  fi
 
   echo "VPYTHON_AR_URL=$VPYTHON_AR_URL"
   echo "NO_PROXY=$NO_PROXY"

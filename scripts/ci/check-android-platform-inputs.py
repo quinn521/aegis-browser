@@ -26,6 +26,11 @@ def main():
         raise ValueError("Invalid Android Chromium version")
     if not re.fullmatch(r"[0-9a-f]{40}", pin["commit"]):
         raise ValueError("Invalid Android Chromium commit")
+    cipd = runpy.run_path("apps/browser/scripts/ci/android_cipd.py")
+    package_pins = cipd["read_package_pins"](pin["commit"])
+    cipd["check_offline_resolutions"](cipd["PINS"].with_suffix(".versions"), package_pins, package_pins["packages"], complete=True)
+    profiles = {profile: sum(map(len, cipd["required_packages"](package_pins, profile).values()))
+                for profile in ("apk", "internal", "aab")}
     patch_names = candidate["series"](patches)
     v8_patch_names = candidate["series"](patches / "v8")
 
@@ -37,7 +42,7 @@ def main():
     })
 
     print(json.dumps(
-        {"androidPin": pin, "patches": len(patch_names), "v8Patches": len(v8_patch_names),
+        {"androidPin": pin, "cipdPackages": profiles, "patches": len(patch_names), "v8Patches": len(v8_patch_names),
          "source": delivery["source_identity"]()},
         ensure_ascii=False,
     ))

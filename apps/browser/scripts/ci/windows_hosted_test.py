@@ -195,10 +195,10 @@ class HostedTrialTest(unittest.TestCase):
         patches.mkdir()
         (patches / 'series').write_text('sample.patch\n')
         (patches / 'sample.patch').write_text(diff)
-        (source / 'unrelated.txt').write_text('保留')
+        (source / 'unrelated.txt').write_text('保留', encoding='utf-8')
         with self.assertRaisesRegex(ValueError, '有改动'):
             hosted.patch_checkout(self.runner, source, base, patches, 'dirty')
-        self.assertEqual((source / 'unrelated.txt').read_text(), '保留')
+        self.assertEqual((source / 'unrelated.txt').read_text(encoding='utf-8'), '保留')
         (source / 'unrelated.txt').unlink()
         tree = hosted.patch_checkout(self.runner, source, base, patches, 'patch')
         self.assertEqual(tree, git('rev-parse', 'HEAD^{tree}'))
@@ -211,7 +211,7 @@ class HostedTrialTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '托管 Windows'):
                 hosted.build(work, evidence)
         self.assertFalse(work.exists())
-        result = json.loads((evidence / 'result.json').read_text())
+        result = json.loads((evidence / 'result.json').read_text(encoding='utf-8'))
         self.assertEqual(result['status'], 'failed')
         self.assertEqual(result['uiAcceptance'], 'pending')
 
@@ -257,7 +257,7 @@ class HostedTrialTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '托管 Windows'):
                 hosted.preflight(work, evidence)
         self.assertFalse(work.exists())
-        self.assertEqual(json.loads((evidence / 'toolchain-result.json').read_text())['status'], 'failed')
+        self.assertEqual(json.loads((evidence / 'toolchain-result.json').read_text(encoding='utf-8'))['status'], 'failed')
 
 
 if __name__ == '__main__':

@@ -640,6 +640,17 @@
         ]
       },
       "additionalChecks": "使用本次真实产物和独立测试资料，串行验证 Views 与 WebUI 地址栏的权限提示创建失败回滚、原提示锁不被其他请求释放、取消后焦点恢复、语音请求及跨窗口切换；Mac 另运行原生窗口隐藏、重新呈现和全屏场景。按各平台实际编译的测试列表核对非零选择并保留失败记录，源码匹配或旧二进制不能替代本次运行。"
+    },
+    {
+      "id": "android-access-options-admission",
+      "name": "Android 普通产物拒绝 Access Options",
+      "platforms": [
+        "android-arm64"
+      ],
+      "sourceRegressionTests": [
+        "apps/browser/scripts/android-build-profile_test.sh"
+      ],
+      "additionalChecks": "在隔离设备安装本次普通 APK，记录 APK SHA-256。打开普通 HTTP(S) 标签及浏览器菜单，确认标准菜单项已出现，同时核对 Access Options 行和对话框均未显示。保存实际菜单快照及设备日志。内部 Alpha 和 DEV 的专用测试 APK 单独记录。"
     }
   ]
 }
