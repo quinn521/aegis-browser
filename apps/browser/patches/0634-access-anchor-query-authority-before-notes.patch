@@ -1,0 +1,120 @@
+From cc8bfc95d86e413c29f47f0086b614d9da4899f0 Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:58:46 +0800
+Subject: [PATCH] fix(access): anchor query authorities before notes and paths
+
+---
+ .../browser/aegis/access/access_core_log.cc   | 48 ++++++++++++-------
+ .../aegis/access/access_core_log_unittest.cc  | 10 ++++
+ 2 files changed, 42 insertions(+), 16 deletions(-)
+
+diff --git a/chrome/browser/aegis/access/access_core_log.cc b/chrome/browser/aegis/access/access_core_log.cc
+index 3a37b3ee3fd7b1254a442ad37cefb811da78c7c7..b93b6128d6f387113fb71ddc2a6d3bbc9df6d339 100644
+--- a/chrome/browser/aegis/access/access_core_log.cc
++++ b/chrome/browser/aegis/access/access_core_log.cc
+@@ -717,14 +717,24 @@ class ProtectedValues {
+         PrefixBeforeDecodedOffset(encoded, offset + decoded_target.size());
+     const auto raw_target =
+         raw_end.substr(PrefixBeforeDecodedOffset(encoded, offset).size());
+-    AddQueryTarget(decoded_target);
+-    AddQueryTarget(raw_target);
+-    if (decoded_target.starts_with('[') ||
+-        raw_target.find_first_of("/?#\\") != raw_target.npos)
+-      return;
+     const auto literal_userinfo = raw_target.rfind('@');
+-    if (literal_userinfo == raw_target.npos)
++    if (decoded_target.starts_with('[')) {
++      // A literal separator after a closed bracket can end escaped userinfo.
++      // A separator inside brackets belongs to the bracketed token.
++      const auto close = decoded_target.find(']');
++      if (close == decoded_target.npos || literal_userinfo == raw_target.npos ||
++          literal_userinfo <
++              PrefixBeforeDecodedOffset(raw_target, close + 1).size()) {
++        return;
++      }
++    } else {
++      AddQueryTarget(decoded_target);
++      AddQueryTarget(raw_target);
++    }
++    if (raw_target.find_first_of("/?#\\") != raw_target.npos ||
++        literal_userinfo == raw_target.npos) {
+       return;
++    }
+     const auto endpoint = base::UnescapeBinaryURLComponent(
+         raw_target.substr(literal_userinfo + 1),
+         base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
+@@ -823,7 +833,7 @@ class ProtectedValues {
+       const auto endpoint = BoundQueryEndpoint(decoded);
+       const auto raw_tail =
+           raw.substr(PrefixBeforeDecodedOffset(raw, boundary).size());
+-      if (!endpoint.empty() &&
++      if (!endpoint.empty() && endpoint.size() == boundary &&
+           (raw_tail.starts_with('+') ||
+            endpoint.find_first_of(".:") != endpoint.npos)) {
+         return endpoint;
+@@ -893,20 +903,26 @@ class ProtectedValues {
+   bool HandleBracketedQueryTarget(std::string_view encoded,
+                                   std::string_view form_decoded,
+                                   std::string_view trimmed) {
+-    auto endpoint = WithoutTargetTransport(trimmed);
++    const auto target = WithoutTargetTransport(trimmed);
++    auto endpoint = target;
+     auto end = BracketedQueryEndpointEnd(endpoint);
+     if (!end) {
+-      const auto userinfo = endpoint.rfind("@[", QueryTokenEnd(endpoint));
+-      if (userinfo == endpoint.npos ||
+-          (endpoint.size() == trimmed.size() &&
+-           HasUriScheme(endpoint.substr(0, userinfo)))) {
+-        return endpoint.starts_with('[');
++      // An established authority ends the search even if a path follows it.
++      const auto boundary = QueryTokenEnd(target);
++      for (auto userinfo = target.find("@["); userinfo < boundary;
++           userinfo = target.find("@[", userinfo + 2)) {
++        if (target.size() == trimmed.size() &&
++            HasUriScheme(target.substr(0, userinfo))) {
++          break;
++        }
++        endpoint = target.substr(userinfo + 1);
++        end = BracketedQueryEndpointEnd(endpoint);
++        if (end)
++          break;
+       }
+-      endpoint.remove_prefix(userinfo + 1);
+-      end = BracketedQueryEndpointEnd(endpoint);
+     }
+     if (!end)
+-      return true;
++      return false;
+     const auto suffix = endpoint.substr(*end);
+     if (!suffix.empty() && QueryTokenEnd(suffix) != 0)
+       return true;
+diff --git a/chrome/browser/aegis/access/access_core_log_unittest.cc b/chrome/browser/aegis/access/access_core_log_unittest.cc
+index 85b97db372e5cb77039e2e0aa7ea4f3dc3c17c6c..c5add1a448770943ae75d95f26283bc73410d4e0 100644
+--- a/chrome/browser/aegis/access/access_core_log_unittest.cc
++++ b/chrome/browser/aegis/access/access_core_log_unittest.cc
+@@ -525,6 +525,12 @@ TEST(AccessCoreLogTest, DerivesHostsFromBoundedQueryAuthorities) {
+       {"https://url-with-note.example:443+contact%40note.example",
+        "url-with-note.example", "note.example"},
+       {"https://intranet+contact%40note.example", "intranet", "note.example"},
++      {"https://user:"
++       "synthetic+pass@url-plus-userinfo.example/path",
++       "url-plus-userinfo.example", "user"},
++      {"https://user.name:"
++       "synthetic+pass@url-dotted-userinfo.example/path",
++       "url-dotted-userinfo.example", "user.name"},
+       {"user@bare-with-note.example:443+contact@note.example",
+        "bare-with-note.example", "note.example"},
+       {"bare-bracket-note.example+contact@[note.example]",
+@@ -538,8 +544,12 @@ TEST(AccessCoreLogTest, DerivesHostsFromBoundedQueryAuthorities) {
+        "encoded-bracket-path.example"},
+       {"user@[bracketed-path.example]:443%2Fcontact@path-note.example", "",
+        "path-note.example"},
++      {"user@[bracketed-path.example]:443%2Fcontact@[path-note.example]", "",
++       "path-note.example"},
+       {"%5Bgroup%5D@[%20bracketed-username.example%20]:443",
+        "bracketed-username.example", "group"},
++      {"%5Bgroup%5D@dns-after-bracketed-userinfo.example:443",
++       "dns-after-bracketed-userinfo.example", "group"},
+       {"account%2Fteam@[%20padded-bare.example%20]:443+contact@[note.example]",
+        "padded-bare.example", "note.example"},
+       {"https:8443", "https", "0.0.32.251"},
