@@ -65,6 +65,46 @@ bool AccessNetworkContextState::EnterRestoring(
   registry_->EnterRestoring();
   return true;
 }
+scoped_refptr<AccessRequestRouteState>
+AccessNetworkContextState::CreateWebSocketRoute(
+    const mojom::AegisAccessWebSocketRoute& route,
+    const GURL& url,
+    int* net_error) {
+  if (!registry_ || !route.binding || !route.binding->owner ||
+      !route.envelope || !route.envelope->generations ||
+      Owner(*route.binding->owner) != *owner_ ||
+      route.binding->incarnation != incarnation_ ||
+      route.envelope->incarnation != incarnation_ ||
+      route.envelope->request_token.empty() ||
+      !route.control.is_valid() ||
+      route.envelope->hop != 0 || route.envelope->target != url ||
+      route.envelope->method != "GET" ||
+      route.binding->attribution ==
+          mojom::AegisAccessAttribution::kPendingNavigation) {
+    return nullptr;
+  }
+  aegis_access::BrowserOwnedRequestMetadata metadata{
+      route.envelope->request_token, *owner_,
+      route.binding->attribution == mojom::AegisAccessAttribution::kDocument
+          ? aegis_access::RequestAttributionKind::kDocument
+          : aegis_access::RequestAttributionKind::kProfileOnly,
+      route.binding->document_token, route.binding->pending_navigation_token,
+      std::nullopt};
+  if (route.binding->top_frame_site) {
+    metadata.top_frame_site = net::SchemefulSite(*route.binding->top_frame_site);
+  }
+  const auto& generations = *route.envelope->generations;
+  AccessRouteRegistry::Expectation expected{
+      incarnation_,
+      {generations.policy_generation, generations.identity_generation,
+       generations.selection_generation, generations.network_epoch,
+       generations.base_proxy_config_generation},
+      route.envelope->registration_id};
+  return AccessRequestRouteState::Create(
+      registry_->GetWeakPtr(), std::move(metadata), url, "GET",
+      std::move(expected), net_error);
+}
+
 bool AccessNetworkContextState::CreateFactory(
     mojom::URLLoaderFactoryParamsPtr params,
     scoped_refptr<ResourceSchedulerClient> scheduler,
