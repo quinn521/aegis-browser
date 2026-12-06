@@ -2,8 +2,6 @@ package main
 
 import (
 	"errors"
-	"runtime"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -35,16 +33,6 @@ func bindLoopbackSocket(fd int, address *unix.SockaddrInet4) error {
 		return err
 	}
 	return disconnectLoopbackSocket(fd)
-}
-
-func disconnectLoopbackSocket(fd int) error {
-	sa := unix.RawSockaddr{Family: unix.AF_UNSPEC}
-	_, _, errno := unix.Syscall(unix.SYS_CONNECT, uintptr(fd), uintptr(unsafe.Pointer(&sa)), unsafe.Sizeof(sa))
-	runtime.KeepAlive(&sa)
-	if errno != 0 {
-		return errno
-	}
-	return nil
 }
 
 func enableLoopbackSocket(fd int) error {

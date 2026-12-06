@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type echoLoopbackRuntime struct {
@@ -191,6 +193,63 @@ func TestLoopbackReservesRetiredFixedPortAfterOrderlyClose(t *testing.T) {
 	readHTTPFixtureResponse(t, reclaimedReader, 200)
 	if n, err := reclaimedReader.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
 		t.Fatalf("expected orderly closure on reclaimed port, read %d and %v", n, err)
+	}
+}
+
+func TestLoopbackReclaimsClientTimeWaitPortExclusively(t *testing.T) {
+	peerListener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerListener.Close()
+
+	clientFD, err := newLoopbackSocket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.SetsockoptInt(clientFD, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		unix.Close(clientFD)
+		t.Fatal(err)
+	}
+	if err := unix.Bind(clientFD, &unix.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		unix.Close(clientFD)
+		t.Fatal(err)
+	}
+	bound, err := unix.Getsockname(clientFD)
+	if err != nil {
+		unix.Close(clientFD)
+		t.Fatal(err)
+	}
+	port := bound.(*unix.SockaddrInet4).Port
+	peerPort := peerListener.Addr().(*net.TCPAddr).Port
+	if err := unix.Connect(clientFD, &unix.SockaddrInet4{Port: peerPort, Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		unix.Close(clientFD)
+		t.Fatal(err)
+	}
+	accepted := acceptLoopbackOrigin(t, peerListener)
+	unix.Close(clientFD)
+	if _, err := io.Copy(io.Discard, accepted); err != nil {
+		t.Fatal(err)
+	}
+	if err := accepted.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	core := &coreInstance{runtime: &echoLoopbackRuntime{}}
+	t.Cleanup(func() { core.close() })
+	assertLoopbackStatus(t, core.prepareLoopback(loopbackHTTP, uint16(port)), port)
+	assertPreparedLoopbackPaused(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+
+	competingFD, err := newLoopbackSocket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(competingFD)
+	if err := unix.SetsockoptInt(competingFD, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Bind(competingFD, &unix.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}}); !errors.Is(err, unix.EADDRINUSE) {
+		t.Fatalf("competing SO_REUSEADDR bind got %v, want EADDRINUSE", err)
 	}
 }
 

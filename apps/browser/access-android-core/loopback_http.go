@@ -22,6 +22,7 @@ const (
 	maxForwardHTTPResponseHead  = 256 << 10
 	loopbackForwardUploadIdle   = 30 * time.Second
 	loopbackForwardExchangeIdle = 2 * time.Minute
+	loopbackForwardOriginDrain  = 10 * time.Second
 	loopbackForwardCloseGrace   = 250 * time.Millisecond
 	maxForwardDiscard           = 256 << 10
 )
@@ -146,8 +147,9 @@ func (l *loopback) forwardHTTP(client *net.TCPConn, inbound loopbackRequest, str
 	finalHead := make(chan struct{})
 	stopUpload := make(chan struct{})
 	uploadDone := make(chan struct{})
+	var draining atomic.Bool
 	upstream := httpForwardStream{
-		l: l, id: stream, stopUpload: stopUpload,
+		l: l, id: stream, stopUpload: stopUpload, draining: &draining,
 		uploadIdle: &uploadIdle, exchangeIdle: &exchangeIdle,
 	}
 	var malformedBody atomic.Bool
@@ -247,10 +249,16 @@ func (l *loopback) forwardHTTP(client *net.TCPConn, inbound loopbackRequest, str
 			uploadIdle.start()
 			<-uploadDone
 			uploadIdle.stop()
-			if body != nil && uploadSucceeded {
-				// Xray can still be forwarding the queued upload. Let the
-				// origin finish its Connection: close exchange within the
-				// existing exchange idle and authorization lease bounds.
+			exchangeIdle.stop()
+			if body != nil && uploadSucceeded && l.acquireOriginDrain() {
+				defer l.releaseOriginDrain()
+				// Xray can still be forwarding the queued upload. Bound post-response
+				// origin drain without refreshing idle timers or starving connection slots.
+				draining.Store(true)
+				drainTimer := time.AfterFunc(min(exchangeLimit, loopbackForwardOriginDrain), func() {
+					l.core.closeStream(stream)
+				})
+				defer drainTimer.Stop()
 				io.CopyN(io.Discard, origin, maxForwardDiscard)
 			}
 		}
@@ -355,6 +363,7 @@ type httpForwardStream struct {
 	l            *loopback
 	id           int64
 	stopUpload   <-chan struct{}
+	draining     *atomic.Bool
 	uploadIdle   *loopbackIdleTimer
 	exchangeIdle *loopbackIdleTimer
 }
@@ -373,7 +382,7 @@ func (upstream httpForwardStream) Read(p []byte) (int, error) {
 	if len(data) == 0 && err == nil {
 		err = io.EOF
 	}
-	if len(data) > 0 {
+	if len(data) > 0 && !upstream.draining.Load() {
 		upstream.exchangeIdle.progress()
 	}
 	return copy(p, data), err

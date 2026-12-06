@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 
 const (
 	maxLoopbackConnections = 128
+	maxForwardOriginDrains = 16
 	loopbackHandshakeLimit = 15 * time.Second
 	loopbackHalfCloseIdle  = 30 * time.Second
 	fixedSOCKS5Port        = 10806
@@ -34,13 +36,14 @@ const (
 // Revoking forwarding keeps the socket leased until the native owner destroys
 // the core after the Network Service registration has been retired.
 type loopback struct {
-	core        *coreInstance
-	protocol    loopbackProtocol
-	reservation *os.File
-	socket      *net.TCPListener
-	done        chan struct{}
-	closing     chan struct{}
-	sessions    sync.WaitGroup
+	core         *coreInstance
+	protocol     loopbackProtocol
+	reservation  *os.File
+	socket       *net.TCPListener
+	done         chan struct{}
+	closing      chan struct{}
+	sessions     sync.WaitGroup
+	originDrains atomic.Int32
 
 	mu          sync.Mutex
 	state       listenerState
@@ -165,6 +168,22 @@ func (l *loopback) allowsForwarding() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.allowedLocked()
+}
+
+func (l *loopback) acquireOriginDrain() bool {
+	for {
+		current := l.originDrains.Load()
+		if current >= maxForwardOriginDrains {
+			return false
+		}
+		if l.originDrains.CompareAndSwap(current, current+1) {
+			return true
+		}
+	}
+}
+
+func (l *loopback) releaseOriginDrain() {
+	l.originDrains.Add(-1)
 }
 
 func (l *loopback) accept() {

@@ -221,6 +221,45 @@ func TestHTTPForwardBoundsOriginDrain(t *testing.T) {
 	assertForwardPipeClosed(t, peer)
 }
 
+func TestHTTPForwardOriginDrainIgnoresTrickleAndCapsSlots(t *testing.T) {
+	t.Run("trailing origin trickle does not extend drain", func(t *testing.T) {
+		client, peer := startTimedHTTPForward(t, 3*time.Second, 300*time.Millisecond)
+		writeHTTPFixture(t, client, "POST http://origin.invalid/accepted HTTP/1.1\r\nHost: origin.invalid\r\nContent-Length: 4\r\n\r\ndata")
+		origin := bufio.NewReader(peer)
+		readHTTPFixtureRequest(t, origin, http.MethodPost, "origin.invalid", "/accepted", "data")
+		writeHTTPFixture(t, peer, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+		response := readHTTPFixtureResponse(t, bufio.NewReader(client), http.StatusOK)
+		assertLoopbackPayload(t, response.Body, "ok")
+
+		started := time.Now()
+		for {
+			time.Sleep(80 * time.Millisecond)
+			if _, err := peer.Write([]byte("x")); err != nil {
+				break
+			}
+			if time.Since(started) > 2*time.Second {
+				t.Fatal("trailing origin trickle extended post-response drain")
+			}
+		}
+	})
+
+	t.Run("concurrent origin drains are capped below listener capacity", func(t *testing.T) {
+		var listener loopback
+		for range maxForwardOriginDrains {
+			if !listener.acquireOriginDrain() {
+				t.Fatal("expected origin drain slot within budget")
+			}
+		}
+		if listener.acquireOriginDrain() {
+			t.Fatal("origin drain budget exceeded maxForwardOriginDrains")
+		}
+		listener.releaseOriginDrain()
+		if !listener.acquireOriginDrain() {
+			t.Fatal("released origin drain slot was not reusable")
+		}
+	})
+}
+
 func TestHTTPForwardKeepsUploadingDuringAnErrorResponse(t *testing.T) {
 	client, peer := startTimedHTTPForward(t, 3*time.Second, 3*time.Second)
 	writeHTTPFixture(t, client, "POST http://origin.invalid/diagnosis HTTP/1.1\r\nHost: origin.invalid\r\nContent-Length: 4\r\n\r\nda")
