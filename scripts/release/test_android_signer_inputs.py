@@ -47,19 +47,19 @@ class SignerInputTests(unittest.TestCase):
 
     def test_only_the_exact_mount_with_the_required_access_is_accepted(self):
         root = Path('/Volumes/CI/handoff')
-        cases = [(0, 'virtiofs ro,nosuid,nodev,noexec\n', True, True),
-                 (0, 'virtiofs rw,nosuid,nodev,noexec\n', True, False),
-                 (0, 'virtiofs ro,nosuid,nodev\n', True, False),
-                 (0, 'ext4 ro,nosuid,nodev,noexec\n', True, False),
+        cases = [(0, 'virtiofs ro,nosuid,nodev,noexec ci-handoff /\n', True, True),
+                 (0, 'virtiofs rw,nosuid,nodev,noexec ci-handoff /\n', True, False),
+                 (0, 'virtiofs ro,nosuid,nodev ci-handoff /\n', True, False),
+                 (0, 'ext4 ro,nosuid,nodev,noexec disk /\n', True, False),
                  (1, '', False, False),
-                 (0, 'virtiofs ro,nosuid,nodev,noexec\n', False, False),
-                 (0, 'virtiofs rw,relatime\n', False, True)]
+                 (0, 'virtiofs ro,nosuid,nodev,noexec ci-handoff /\n', False, False),
+                 (0, 'virtiofs rw,relatime ci-handoff /\n', False, True)]
         for status, output, readonly, allowed in cases:
             with (self.subTest(output=output, readonly=readonly),
                   patch.object(signer.subprocess, 'run',
                                return_value=SimpleNamespace(returncode=status, stdout=output)) as run):
                 if allowed:
-                    signer.require_handoff_mount(root, readonly=readonly)
+                    self.assertEqual(signer.require_handoff_mount(root, readonly=readonly), ['ci-handoff', '/'])
                 else:
                     with self.assertRaisesRegex(ValueError, 'dedicated .*virtiofs mount'):
                         signer.require_handoff_mount(root, readonly=readonly)

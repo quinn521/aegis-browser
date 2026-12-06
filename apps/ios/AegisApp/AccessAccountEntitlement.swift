@@ -162,8 +162,16 @@ struct AccessAccountClient: Sendable {
         return result
     }
 
+    func tcpRoutes(_ credential: AccessAccountCredential, period: String?) async throws -> AccessTCPGrant {
+        let start = ContinuousClock.now
+        let url = endpoint.deletingLastPathComponent().appendingPathComponent("tcp-routes")
+        let data = try await request(credential, url: url, method: "GET", maximumBytes: 2 * 1024 * 1024, accepted: [200])
+        return try JSONDecoder().decode(AccessTCPCatalogue.self, from: data)
+            .validated(account: credential.accountID, period: period, since: start)
+    }
+
     private func request(_ credential: AccessAccountCredential, url: URL, method: String,
-                         body: Data? = nil, accepted: Set<Int>) async throws -> Data {
+                         body: Data? = nil, maximumBytes: Int = 65_536, accepted: Set<Int>) async throws -> Data {
         guard credential.endpoint == endpoint.absoluteString, credential.valid else { throw AccountQueryError.invalid }
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
@@ -184,7 +192,7 @@ struct AccessAccountClient: Sendable {
         guard accepted.contains(response.statusCode) else { throw AccountQueryError.invalid }
         var data = Data()
         for try await byte in stream {
-            guard data.count < 65536 else { throw AccountQueryError.invalid }
+            guard data.count < maximumBytes else { throw AccountQueryError.invalid }
             data.append(byte)
         }
         return data
