@@ -1,4 +1,5 @@
 """验证版本、补丁、平台隔离和产物验收约束。"""
+from functools import partial
 import hashlib
 import importlib.util
 import inspect
@@ -2768,6 +2769,8 @@ class RuntimeAcceptanceTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
+        self.src = self.root / 'src'
+        self.src.mkdir()
         self.artifact = self.root / 'candidate.zip'
         self.artifact.write_bytes(b'package fixture')
         self.result = {'runId': 'local-1', 'artifactSha256': ci.sha256(self.artifact)}
@@ -2783,12 +2786,12 @@ class RuntimeAcceptanceTests(unittest.TestCase):
 
     def invoke(self, **options):
         ci.write_json(self.root / 'feature-baseline.json', self.baseline)
-        return ci.collect_runtime_receipt(self.command, self.artifact, self.root, self.root,
+        return ci.collect_runtime_receipt(self.command, self.artifact, self.src, self.src,
                                           self.root, 0, self.result, self.baseline, self.features, **options)
 
-    def emit(self, argv, *_args, **_kwargs):
+    def emit(self, argv, *_args, log_name='runtime.log', **_kwargs):
         directory = Path(argv[argv.index('--evidence') + 1])
-        log = directory / 'runtime.log'
+        log = directory / log_name
         log.write_text('fixture executed')
         output = {**self.receipt, 'featureChecks': {'example': {
             'file': log.name, 'sha256': ci.sha256(log), 'status': 'passed', 'executed': 1}}}
@@ -2806,6 +2809,26 @@ class RuntimeAcceptanceTests(unittest.TestCase):
                 self.assertEqual(self.root / summary['evidenceFiles'][0], path.parent / 'runtime.log')
                 ci.write_json(self.root / 'acceptance.json', summary)
         self.assertEqual(len(list(self.root.glob('acceptance-*/runtime/acceptance.json'))), 3)
+
+    def test_result_and_summary_names_are_allowed_inside_runtime_evidence(self):
+        for name in ('result.json', 'summary.md'):
+            with self.subTest(name=name):
+                self.receipt['evidenceFiles'] = [name]
+                with patch.object(ci, 'run', side_effect=partial(self.emit, log_name=name)):
+                    accepted = self.invoke()
+                runtime = Path(self.result['runtimeReceipt']['file']).parent
+                expected = (runtime / name).as_posix()
+                self.assertEqual(accepted['evidenceFiles'], [expected])
+                self.assertEqual(accepted['featureChecks']['example']['file'], expected)
+                ci.contract.validate_features(accepted, self.features, 'contract', self.baseline['platform'], self.root)
+
+    def test_runtime_acceptance_monitors_the_source_volume(self):
+        with patch.object(ci, 'run', side_effect=self.emit) as run:
+            self.invoke()
+        _, cwd, log, disk, _ = run.call_args.args
+        self.assertEqual(cwd, self.src)
+        self.assertEqual(disk, self.src)
+        self.assertEqual(log.parent.parent, self.root)
 
     def test_wrapper_exiting_success_without_receipt_preserves_previous_and_fails(self):
         # 以真正的空操作子进程重试相同 runId 和产物，不能读取顶层旧收据。
@@ -2846,8 +2869,8 @@ class RuntimeAcceptanceTests(unittest.TestCase):
         self.assertEqual(accepted['androidDependenciesSha256'], dependency_digest)
 
     def test_runtime_receipt_only_references_uploadable_logs_from_the_current_attempt(self):
-        (self.root / 'old.log').write_text('previous')
-        for relative, error in (('../../old.log', '可见的相对验收日志路径'),
+        (self.root / 'result.json').write_text('workflow result')
+        for relative, error in (('../../result.json', '可见的相对验收日志路径'),
                                 ('.hidden.log', '可见的相对验收日志路径'),
                                 ('acceptance.json', '收据不能作为本次验收日志')):
             with self.subTest(path=relative), patch.object(ci, 'run', side_effect=self.emit):

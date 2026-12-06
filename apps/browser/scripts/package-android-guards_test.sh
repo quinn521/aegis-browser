@@ -351,7 +351,10 @@ mkdir -p "$identity_browser"/{args,ci-pins,config,scripts/ci,patches-android/v8}
 cp "$SCRIPT_DIR"/{aegis-mac-app.mjs,android-build-profile.sh,apply-patches.sh,build-android.sh,common.sh,package-android.sh,patch-lineage.mjs,release-contract.py,status.sh,verify-build-source.py,write-build-identity.mjs} \
   "$identity_browser/scripts/"
 cp "$SCRIPT_DIR"/ci/{android_apk.py,android_build_snapshot.py,android_cipd.py,candidate.py} "$identity_browser/scripts/ci/"
-cp "$SCRIPT_DIR/../args/aegis-android.gn" "$identity_browser/args/"
+# Use fixed fixture metadata so production version bumps do not change this test.
+sed -e 's/^android_override_version_name = .*/android_override_version_name = "Ver 7.5 (346)"/' \
+  -e 's/^android_override_version_code = .*/android_override_version_code = "2007000346"/' \
+  "$SCRIPT_DIR/../args/aegis-android.gn" > "$identity_browser/args/aegis-android.gn"
 cp "$SCRIPT_DIR/../config/source-identity-excludes" "$identity_browser/config/"
 fixture_git() {
   git -c user.name=Fixture -c user.email=fixture@example.invalid -C "$@"
@@ -373,7 +376,13 @@ fixture_git "$identity_src" update-index --add --cacheinfo "160000,$v8_base,v8"
 fixture_git "$identity_src" commit -qm 'Android Chromium pin'
 chromium_base="$(fixture_git "$identity_src" rev-parse HEAD)"
 printf 'chromium patched\n' > "$identity_src/input"
-fixture_git "$identity_src" add input
+version_header=chrome/browser/ui/webui/help/aegis_github_update.h
+mkdir -p "$identity_src/$(dirname "$version_header")"
+cat > "$identity_src/$version_header" <<'VERSION'
+constexpr char kProductVersion[] = "7.5.0.346";
+// Ver 7.5 (346)
+VERSION
+fixture_git "$identity_src" add input "$version_header"
 fixture_git "$identity_src" commit -qm 'Android Chromium patch'
 fixture_git "$identity_src" format-patch -1 --stdout > "$identity_browser/patches-android/0001-fixture.patch"
 printf '0001-fixture.patch\n' > "$identity_browser/patches-android/series"
@@ -396,6 +405,16 @@ if [ "$1" = format ]; then cat; else echo fixture-tool; fi
 TOOL
   chmod 755 "$identity_src/$tool"
 done
+fixture_aapt="$identity_src/third_party/android_build_tools/aapt2/cipd/aapt2"
+mkdir -p "$(dirname "$fixture_aapt")"
+cat > "$fixture_aapt" <<'TOOL'
+#!/usr/bin/env bash
+set -eu
+[[ "$#" == 3 && "$1" == dump && "$2" == badging && -f "$3" ]]
+printf '%s\n' "package: name='com.gcsa.aegis' versionCode='2007000346' versionName='Ver 7.5 (346)'"
+printf "native-code: '%s'\n" "${FIXTURE_APK_ABI:-arm64-v8a}"
+TOOL
+chmod 755 "$fixture_aapt"
 mkdir -p "$identity_out/apks"
 cp "$identity_browser/args/aegis-android.gn" "$identity_out/args.gn"
 printf '# fixture graph\n' > "$identity_out/build.ninja"
@@ -460,6 +479,10 @@ rm "$registration"
 env -u CHROMIUM_ROOT -u CHROMIUM_SRC -u OUT_DIR DIST_DIR="$TEST_ROOT/identity-dist" \
   bash "$identity_browser/scripts/package-android.sh" >/dev/null
 [[ -f "$identity_site/.aegis-cipd.lock" && ! -e "$identity_out/.aegis-apk-build.json" ]]
+expect_failure 'Package accepted the wrong APK ABI' 'ARM64' \
+  env -u CHROMIUM_SRC -u OUT_DIR FIXTURE_APK_ABI=x86_64 CHROMIUM_ROOT="$identity_site" \
+    DIST_DIR="$TEST_ROOT/wrong-abi-dist" bash "$identity_browser/scripts/package-android.sh"
+[[ ! -e "$TEST_ROOT/wrong-abi-dist" ]]
 identity_status > "$TEST_ROOT/historical-status.log"
 grep -F 'historical-unbound' "$TEST_ROOT/historical-status.log"
 [[ ! -e "$identity_receipt" ]]
@@ -497,7 +520,17 @@ assert document['build']['target'] == 'chrome_public_apk'
 assert document['build']['expectedGnArgsMatch']
 assert document['binding']['sourceArtifactBinding'] is False
 assert document['binding']['trustedBuildAttestation'] is False
-assert len(document['artifacts']) == 2 and (directory / (identity.name + '.sha256')).is_file()
+artifacts = document['artifacts']
+assert {apk['name'] for apk in artifacts} == {
+    'GCSA-aegis-7.5.0.346-chromium-158.0.0.92-android-arm64.apk', 'GCSA-aegis.apk',
+}
+assert len(artifacts) == 2 and artifacts[0]['sha256'] == artifacts[1]['sha256']
+for apk in artifacts:
+    assert apk['androidManifest'] == {
+        'applicationId': 'com.gcsa.aegis', 'versionName': 'Ver 7.5 (346)',
+        'versionCode': 2007000346, 'abi': 'arm64-v8a',
+    }
+assert (directory / (identity.name + '.sha256')).is_file()
 PY
 
 # Drive the ordinary build and package CLIs with real Git/pins/receipts and

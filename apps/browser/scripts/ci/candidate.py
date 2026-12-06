@@ -2084,7 +2084,7 @@ def collect_runtime_receipt(command, artifact, src, out, evidence, minimum, resu
     baseline_path = evidence / 'feature-baseline.json'
     run([*command, '--artifact', artifact, '--source', src, '--out', out, '--evidence', runtime,
          '--receipt', receipt, '--run-id', result['runId'], '--baseline', baseline_path],
-        src, attempt / 'acceptance.log', evidence, minimum, allow_path_lookup=False,
+        src, attempt / 'acceptance.log', src, minimum, allow_path_lookup=False,
         site_fd=site_fd, supervisor=supervisor, env=acceptance_env)
     if runtime.resolve() != runtime or receipt.is_symlink() or not receipt.is_file():
         raise ValueError('本次平台验收未生成收据')
@@ -2096,7 +2096,7 @@ def collect_runtime_receipt(command, artifact, src, out, evidence, minimum, resu
     for key in ('productCommit', 'productVersion', 'sourceTree', 'v8Tree'):
         if accepted.get(key) != baseline[key]:
             raise ValueError('验收记录的源码或产品基线不一致：' + key)
-    verify_uploadable_evidence(accepted, runtime)
+    verify_uploadable_evidence(accepted, evidence, runtime=runtime)
     contract.validate_features(accepted, features, baseline['featureContractSha256'], baseline['platform'], runtime)
 
     runtime_relative = runtime.relative_to(evidence)
@@ -2185,8 +2185,12 @@ def verify_candidate_upload_tree(workspace, evidence):
                 raise ValueError(f'Cannot upload a linked or special candidate entry: {entry}')
 
 
-def verify_uploadable_evidence(receipt, evidence):
+def verify_uploadable_evidence(receipt, evidence, *, runtime=None):
+    """验收日志相对于本次运行目录，工作流保留文件位于证据根目录。"""
     root = evidence.resolve()
+    directory = root if runtime is None else runtime.resolve()
+    if not directory.is_relative_to(root):
+        raise ValueError('本次运行目录超出候选证据目录')
     references = list(receipt['evidenceFiles'])
     references.extend(check['file'] for check in receipt.get('featureChecks', {}).values() if 'file' in check)
     for item in references:
@@ -2195,11 +2199,12 @@ def verify_uploadable_evidence(receipt, evidence):
         path = Path(item)
         if path.anchor or PureWindowsPath(item).anchor or any(part.startswith('.') for part in path.parts):
             raise ValueError('候选上传要求可见的相对验收日志路径：' + item)
-        if len(path.parts) == 1 and path.name.casefold() in {'result.json', 'summary.md'}:
+        absolute = directory / path
+        if absolute.parent == root and path.name.casefold() in {'result.json', 'summary.md'}:
             raise ValueError('候选验收日志不能占用工作流保留路径：' + item)
-        absolute = root / path
         resolved = absolute.resolve()
-        if not resolved.is_relative_to(root) or resolved != absolute or not absolute.is_file() or not absolute.stat().st_size:
+        if (not resolved.is_relative_to(directory) or resolved != absolute
+                or not absolute.is_file() or not absolute.stat().st_size):
             raise ValueError('验收日志缺失或超出本次证据目录：' + item)
 
 
