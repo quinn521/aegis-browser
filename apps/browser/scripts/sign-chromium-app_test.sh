@@ -16,6 +16,9 @@ if [[ " $* " == *" --force "* && " $* " == *" --sign $expected_identity "* && \
       "$*" == *"Helper Sibling.app"* ]]; then
   touch "$FAKE_SIBLING_SIGNED"
 fi
+if [[ " $* " == *" --force "* && "${FAKE_MUTATE_XRAY:-0}" == 1 && "$*" == *"/Helpers/xray" ]]; then
+  printf 'signed-bytes' >> "${@: -1}"
+fi
 if [[ " $* " == *" --force "* && "$FAKE_CODESIGN_MODE" == sign_failed ]]; then
   exit 41
 fi
@@ -157,6 +160,55 @@ if rg -q -- '7C33B517942161311A087CE893D2F1CE9B204B44|R3JK7R29AC' "$FAKE_CODESIG
   exit 1
 fi
 unset FAKE_SIGNING_IDENTITY FAKE_SIGNING_TEAM AEGIS_MACOS_LOCAL_SIGNING_IDENTITY AEGIS_MACOS_LOCAL_SIGNING_TEAM
+
+# 包内 Versions/<version>/Helpers/xray 先签名并写入签名后 core-manifest.json，再签 Framework。
+xray_root="$TEST_ROOT/bundled_xray"
+xray_app="$xray_root/Aegis Browser.app"
+xray_ver="$xray_app/Contents/Frameworks/Aegis Browser Framework.framework/Versions/158.0.8127.89"
+mkdir -p "$xray_ver/Helpers" "$xray_ver/Resources"
+ln -s "158.0.8127.89" "$xray_app/Contents/Frameworks/Aegis Browser Framework.framework/Versions/Current"
+: > "$xray_ver/Aegis Browser Framework"
+python3 - "$xray_ver/Helpers/xray" "$xray_root/owned-core-lock.json" <<'PY'
+import hashlib, json
+from pathlib import Path
+import sys
+binary = Path(sys.argv[1])
+lock_out = Path(sys.argv[2])
+payload = b"\xcf\xfa\xed\xfe" + bytes(28) + b"local-dev-xray"
+binary.write_bytes(payload)
+binary.chmod(0o755)
+lock_out.write_text(json.dumps({"schemaVersion": 1, "artifact": {"sha256": hashlib.sha256(payload).hexdigest()}}))
+PY
+cat > "$xray_app/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Aegis Browser</string>
+</dict></plist>
+EOF
+export FAKE_CODESIGN_MODE=sign_then_valid
+export FAKE_CODESIGN_LOG="$xray_root/calls.log"
+export FAKE_CODESIGN_COUNT="$xray_root/count"
+export FAKE_SIBLING_SIGNED="$xray_root/sibling-signed"
+FAKE_MUTATE_XRAY=1 AEGIS_OWNED_CORE_LOCK_FOR_TEST="$xray_root/owned-core-lock.json" \
+  CODESIGN="$FAKE_CODESIGN" bash "$SCRIPT_DIR/sign-chromium-app.sh" "$xray_app" "$xray_root"
+python3 - "$xray_ver" "$xray_root/owned-core-lock.json" "$xray_root/calls.log" <<'PY'
+import hashlib, json
+from pathlib import Path
+import sys
+ver = Path(sys.argv[1])
+lock = json.loads(Path(sys.argv[2]).read_text())
+calls = Path(sys.argv[3]).read_text().splitlines()
+manifest = json.loads((ver / "Resources/AegisAccessCore/core-manifest.json").read_text())
+actual_sha = hashlib.sha256((ver / "Helpers/xray").read_bytes()).hexdigest()
+assert manifest["binaryRelativePath"] == "Helpers/xray"
+assert manifest["binarySha256"] == actual_sha
+assert manifest["sourceArtifactSha256"] == lock["artifact"]["sha256"]
+assert actual_sha != lock["artifact"]["sha256"]
+force_calls = [c for c in calls if " --force " in f" {c} "]
+xray_idx = next(i for i, c in enumerate(force_calls) if c.endswith("/Versions/158.0.8127.89/Helpers/xray"))
+fw_idx = next(i for i, c in enumerate(force_calls) if c.endswith("/Aegis Browser Framework.framework"))
+assert xray_idx < fw_idx, (xray_idx, fw_idx, force_calls)
+PY
 
 for log in "$TEST_ROOT"/*/calls.log; do
   while IFS= read -r call; do

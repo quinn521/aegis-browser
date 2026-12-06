@@ -92,6 +92,83 @@ class MacosDmgTests(unittest.TestCase):
             self.assertFalse(receipt['notarized'])
             self.assertEqual(len(list((root / 'output').iterdir())), 2)
 
+    def test_bundled_helpers_xray_is_signed_and_sealed_before_framework_in_both_modes(self):
+        for notarization_signing in (False, True):
+            with self.subTest(notarization_signing=notarization_signing), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                app, env, report, calls, runner = self.package_fixture(root)
+                src = app.parent.parent.parent
+                for filename in ('app-entitlements.plist', 'helper-renderer-entitlements.plist', 'helper-gpu-entitlements.plist'):
+                    path = src / 'chrome/app' / filename
+                    path.parent.mkdir(exist_ok=True)
+                    path.write_bytes(plistlib.dumps({'com.apple.security.cs.allow-jit': True}))
+                subprocess.run(['git', 'init', '-q', str(src)], check=True)
+                subprocess.run(['git', '-C', str(src), 'add', 'chrome/app'], check=True)
+                subprocess.run(['git', '-C', str(src), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                                'commit', '-qm', 'pinned entitlements'], check=True)
+                report['source']['chromium'] = {
+                    'sha': subprocess.check_output(['git', '-C', str(src), 'rev-parse', 'HEAD'], text=True).strip()
+                }
+                version_dir = app / 'Contents/Frameworks/GCSA Aegis Framework.framework/Versions/158.0.8127.89'
+                (version_dir / 'Helpers').mkdir(parents=True)
+                (version_dir / 'Resources').mkdir(parents=True)
+                (app / 'Contents/Frameworks/GCSA Aegis Framework.framework/Versions/Current').symlink_to('158.0.8127.89')
+                unsigned_xray = b'\xcf\xfa\xed\xfe' + bytes(28) + b'locked-xray-core'
+                source_sha = hashlib.sha256(unsigned_xray).hexdigest()
+                (version_dir / 'Helpers/xray').write_bytes(unsigned_xray)
+
+                real_read = dmg.read_notice_input
+                lock_data = json.loads(real_read(dmg.NOTICE_ROOT, dmg.MAC_CORE_LOCK))
+                lock_data['artifact']['sha256'] = source_sha
+                fixture_lock = json.dumps(lock_data).encode()
+
+                def read_fixture(checkout_root, rel_path):
+                    if rel_path == dmg.MAC_CORE_LOCK:
+                        return fixture_lock
+                    if rel_path == 'scripts/licenses/access-core/go-runtime.json':
+                        inv = json.loads(real_read(checkout_root, rel_path))
+                        inv['macosLockSha256'] = hashlib.sha256(fixture_lock).hexdigest()
+                        return json.dumps(inv).encode()
+                    return real_read(checkout_root, rel_path)
+
+                if notarization_signing:
+                    keychain = root / 'job.keychain-db'
+                    keychain.touch()
+                    env.update(MACOS_SIGNING_MODE='developer-id', MACOS_NOTARIZATION_SIGNING='1',
+                               AEGIS_MACOS_DEVELOPER_ID='Developer ID Application: Example (ABCDE12345)',
+                               AEGIS_MACOS_SIGNING_KEYCHAIN=str(keychain))
+
+                observed = {}
+
+                def sign_mutating_runner(command):
+                    if '--force' in command:
+                        target = Path(command[-1])
+                        if target.name == 'xray':
+                            target.write_bytes(target.read_bytes() + b'-signed-cms')
+                            observed['signed_xray_sha'] = hashlib.sha256(target.read_bytes()).hexdigest()
+                        elif target.name.endswith('.framework'):
+                            manifest_file = target / 'Versions/158.0.8127.89/Resources/AegisAccessCore/core-manifest.json'
+                            self.assertTrue(manifest_file.is_file())
+                            observed['manifest_at_framework_sign'] = json.loads(manifest_file.read_text('utf-8'))
+                    if command[0].endswith('hdiutil'):
+                        staged_app = root / 'output/stage' / app.name
+                        notices_bytes = (staged_app / 'Contents/Resources/AegisThirdPartyNotices.txt').read_bytes()
+                        self.assertIn(b'Patch, source lock and build instructions:', notices_bytes)
+                        final_xray = staged_app / 'Contents/Frameworks/GCSA Aegis Framework.framework/Versions/158.0.8127.89/Helpers/xray'
+                        observed['final_xray_sha'] = hashlib.sha256(final_xray.read_bytes()).hexdigest()
+                    runner(command)
+
+                with patch.object(dmg, 'verify_app_identity', return_value=report), \
+                        patch('third_party_notices.read', side_effect=read_fixture), \
+                        patch.object(dmg, 'read_notice_input', side_effect=read_fixture):
+                    dmg.package(env, sign_mutating_runner)
+
+                self.assertIn('signed_xray_sha', observed)
+                self.assertEqual(observed['signed_xray_sha'], observed['final_xray_sha'])
+                self.assertEqual(observed['manifest_at_framework_sign']['binaryRelativePath'], 'Helpers/xray')
+                self.assertEqual(observed['manifest_at_framework_sign']['binarySha256'], observed['final_xray_sha'])
+                self.assertEqual(observed['manifest_at_framework_sign']['sourceArtifactSha256'], source_sha)
+
     def test_failed_packaging_retains_only_its_own_staging_for_diagnosis(self):
         with tempfile.TemporaryDirectory() as directory:
             app, env, report, _, _ = self.package_fixture(Path(directory).resolve())

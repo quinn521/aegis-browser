@@ -638,3 +638,4 @@
 0638-access-retain-query-url-encoding.patch
 0639-access-classify-url-prefix-after-query-padding.patch
 0640-access-trim-mixed-query-url-padding.patch
+0641-feat-access-macos-in-bundle-helpers-xray.patch

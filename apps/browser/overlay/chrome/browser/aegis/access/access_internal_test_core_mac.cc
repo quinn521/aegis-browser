@@ -3,11 +3,14 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <limits>
+#include <string_view>
+#include <vector>
 
 #include "base/command_line.h"
 #include "base/containers/span.h"
@@ -17,6 +20,7 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/json/json_reader.h"
+#include "base/posix/eintr_wrapper.h"
 #include "base/process/launch.h"
 #include "base/posix/unix_domain_socket.h"
 #include "base/strings/string_number_conversions.h"
@@ -28,6 +32,121 @@
 namespace aegis::access {
 namespace {
 using Status = AccessInternalTestCoreLaunchStatusMac;
+constexpr size_t kMaxManifestBytes = 65536;
+constexpr size_t kMaxExecutableBytes = 128 * 1024 * 1024;
+
+bool IsLowerHexSha256(std::string_view value) {
+  return value.size() == 64 &&
+         std::ranges::all_of(value, [](char ch) {
+           return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+         });
+}
+
+bool IsNonSymlinkEntry(const base::FilePath& path) {
+  struct stat info{};
+  return lstat(path.value().c_str(), &info) == 0 && !S_ISLNK(info.st_mode);
+}
+
+bool ReadRegularNoFollow(const base::FilePath& path,
+                         size_t max_bytes,
+                         bool require_executable,
+                         std::vector<uint8_t>& out) {
+  base::ScopedFD fd(HANDLE_EINTR(
+      open(path.value().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)));
+  if (!fd.is_valid())
+    return false;
+  struct stat info{};
+  if (fstat(fd.get(), &info) != 0 || !S_ISREG(info.st_mode) ||
+      info.st_size <= 0 ||
+      static_cast<uint64_t>(info.st_size) > max_bytes ||
+      (require_executable && (info.st_mode & S_IXUSR) == 0)) {
+    return false;
+  }
+  const size_t expected_size = static_cast<size_t>(info.st_size);
+  out.resize(expected_size);
+  size_t offset = 0;
+  while (offset < expected_size) {
+    const ssize_t read_bytes = HANDLE_EINTR(
+        read(fd.get(), out.data() + offset, expected_size - offset));
+    if (read_bytes <= 0)
+      return false;
+    offset += static_cast<size_t>(read_bytes);
+  }
+  uint8_t extra = 0;
+  return HANDLE_EINTR(read(fd.get(), &extra, 1)) == 0;
+}
+
+bool ResolveExecutableFromManifest(
+    const aegis_access::AccessBuildIdentity& identity,
+    const base::FilePath& manifest_path,
+    const base::DictValue& manifest,
+    base::FilePath& executable) {
+  const auto* binary_path = manifest.FindString("binaryPath");
+  const auto* relative_path = manifest.FindString("binaryRelativePath");
+  if ((binary_path != nullptr) == (relative_path != nullptr))
+    return false;
+  if (const auto* source_pin = manifest.FindString("sourceArtifactSha256")) {
+    if (!IsLowerHexSha256(*source_pin))
+      return false;
+  }
+  if (relative_path) {
+    if (*relative_path != "Helpers/xray" ||
+        manifest_path.BaseName().value() != "core-manifest.json") {
+      return false;
+    }
+    const base::FilePath core_dir = manifest_path.DirName();
+    const base::FilePath resources_dir = core_dir.DirName();
+    const base::FilePath version_dir = resources_dir.DirName();
+    const base::FilePath versions_dir = version_dir.DirName();
+    if (core_dir.BaseName().value() != "AegisAccessCore" ||
+        resources_dir.BaseName().value() != "Resources" ||
+        version_dir.empty() || version_dir.BaseName().value() == "Current" ||
+        versions_dir.BaseName().value() != "Versions") {
+      return false;
+    }
+    const base::FilePath helpers_dir = version_dir.AppendASCII("Helpers");
+    const base::FilePath candidate = helpers_dir.AppendASCII("xray");
+    for (const auto& entry : {versions_dir, version_dir, resources_dir,
+                              core_dir, manifest_path, helpers_dir, candidate}) {
+      if (!IsNonSymlinkEntry(entry))
+        return false;
+    }
+    const base::FilePath canonical_version =
+        base::MakeAbsoluteFilePath(version_dir);
+    const base::FilePath canonical_manifest =
+        base::MakeAbsoluteFilePath(manifest_path);
+    const base::FilePath canonical_candidate =
+        base::MakeAbsoluteFilePath(candidate);
+    if (canonical_version.empty() ||
+        canonical_version.BaseName().value() == "Current" ||
+        canonical_manifest !=
+            canonical_version.AppendASCII("Resources")
+                .AppendASCII("AegisAccessCore")
+                .AppendASCII("core-manifest.json") ||
+        canonical_candidate !=
+            canonical_version.AppendASCII("Helpers").AppendASCII("xray")) {
+      return false;
+    }
+    executable = canonical_candidate;
+    return true;
+  }
+  if (identity.product != aegis_access::AccessProductChannel::kDebug ||
+      binary_path->find('\0') != std::string::npos) {
+    return false;
+  }
+  const base::FilePath candidate = base::FilePath::FromUTF8Unsafe(*binary_path);
+  if (!candidate.IsAbsolute() || candidate.ReferencesParent() ||
+      !IsNonSymlinkEntry(candidate)) {
+    return false;
+  }
+  const base::FilePath canonical_candidate =
+      base::MakeAbsoluteFilePath(candidate);
+  if (canonical_candidate.empty())
+    return false;
+  executable = canonical_candidate;
+  return true;
+}
+
 bool ValidBinding(const AccessInternalTestCoreBindingMac& binding) {
   return base::Uuid::ParseLowercase(binding.profile_id).is_valid() &&
       base::Uuid::ParseLowercase(binding.reference.id).is_valid() &&
@@ -79,10 +198,15 @@ AccessInternalTestCoreLaunchStatusMac LaunchAccessInternalTestCoreMac(
     return Status::kInvalidBinding;
   if (!reference_lease || !reference_lease->Matches(binding.channel,
           binding.vault_scope_hash, binding.reference)) return Status::kSecretUnavailable;
-  std::string manifest_json;
+  std::vector<uint8_t> manifest_bytes;
   if (!manifest_path.IsAbsolute() || manifest_path.ReferencesParent() ||
-      !base::ReadFileToStringWithMaxSize(manifest_path, &manifest_json, 65536))
+      !ReadRegularNoFollow(manifest_path, kMaxManifestBytes,
+                           /*require_executable=*/false, manifest_bytes)) {
     return Status::kInvalidManifest;
+  }
+  const std::string_view manifest_json(
+      reinterpret_cast<const char*>(manifest_bytes.data()),
+      manifest_bytes.size());
   const auto manifest = base::JSONReader::ReadDict(manifest_json, base::JSON_PARSE_RFC);
   if (!manifest || manifest->FindInt("schemaVersion") != 2 ||
       manifest->FindBool("exclusiveLoopbackTcp") != true ||
@@ -96,16 +220,19 @@ AccessInternalTestCoreLaunchStatusMac LaunchAccessInternalTestCoreMac(
       manifest->FindBool(binding.selected_transport == Transport::kSocks5
                             ? "localSocks5NoAuth" : "localHttpNoAuth") != true)
     return Status::kUnsupportedProtocol;
-  const auto* binary_path = manifest->FindString("binaryPath");
   const auto* pin = manifest->FindString("binarySha256");
-  if (!binary_path || binary_path->find('\0') != std::string::npos || !pin || pin->size() != 64)
+  base::FilePath executable;
+  if (!pin || !IsLowerHexSha256(*pin) ||
+      !ResolveExecutableFromManifest(identity, manifest_path, *manifest,
+                                     executable)) {
     return Status::kInvalidManifest;
-  const auto original = base::FilePath::FromUTF8Unsafe(*binary_path);
-  if (!original.IsAbsolute() || original.ReferencesParent()) return Status::kInvalidManifest;
-  std::string binary;
-  if (!base::ReadFileToStringWithMaxSize(original, &binary, 128 * 1024 * 1024) ||
-      binary.empty() || base::HexEncodeLower(crypto::hash::Sha256(base::as_byte_span(binary))) != *pin)
+  }
+  std::vector<uint8_t> binary;
+  if (!ReadRegularNoFollow(executable, kMaxExecutableBytes,
+                           /*require_executable=*/true, binary) ||
+      base::HexEncodeLower(crypto::hash::Sha256(binary)) != *pin) {
     return Status::kInvalidCorePin;
+  }
   AccessTestNodeVaultMac vault(binding.channel, binding.vault_scope_hash);
   const auto node = vault.Read(binding.reference);
   if (!node) return Status::kSecretUnavailable;
@@ -117,12 +244,6 @@ AccessInternalTestCoreLaunchStatusMac LaunchAccessInternalTestCoreMac(
   if (base::TimeTicks::Now() >= deadline) return Status::kDeadlineExceeded;
   if (!directory.CreateUniqueTempDir() || !base::SetPosixFilePermissions(directory.GetPath(), 0700))
     return Status::kStageFailed;
-  const auto executable = directory.GetPath().AppendASCII("xray");
-  {
-    base::File file(executable, base::File::FLAG_CREATE | base::File::FLAG_WRITE);
-    if (!file.IsValid() || !base::SetPosixFilePermissions(executable, 0700) ||
-        !file.WriteAtCurrentPosAndCheck(base::as_byte_span(binary))) return Status::kStageFailed;
-  }
   if (base::TimeTicks::Now() >= deadline) return Status::kDeadlineExceeded;
   base::ScopedFD input, output;
   if (!base::CreatePipe(&input, &output, false) ||

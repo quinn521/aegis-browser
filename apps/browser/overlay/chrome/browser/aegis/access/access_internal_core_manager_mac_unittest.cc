@@ -1,8 +1,10 @@
 // Copyright 2026 GCSA
 #include "chrome/browser/aegis/access/access_local_core_manager.h"
 
+#include <libproc.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <sys/proc_info.h>
 #include <sys/socket.h>
 
 #include <atomic>
@@ -35,22 +37,29 @@ namespace {
 std::atomic_bool block_retirement{false};
 std::atomic<pid_t> retirement_pid{0};
 std::atomic<uint16_t> retirement_port{0};
-struct RetiringExecutable {
+struct RetiringProcessPaths {
   base::Lock lock;
-  base::FilePath path GUARDED_BY(lock);
+  base::FilePath executable GUARDED_BY(lock);
+  base::FilePath working_directory GUARDED_BY(lock);
 };
 
-RetiringExecutable& GetRetiringExecutable() {
-  static base::NoDestructor<RetiringExecutable> executable;
-  return *executable;
+RetiringProcessPaths& GetRetiringProcessPaths() {
+  static base::NoDestructor<RetiringProcessPaths> paths;
+  return *paths;
 }
 
 AccessOwnedChildRetirementMac RetirementFault(const AccessOwnedChildMac& child, uint32_t wait) {
   retirement_pid.store(child.pid());
   {
-    auto& executable = GetRetiringExecutable();
-    base::AutoLock lock(executable.lock);
-    executable.path = base::GetProcessExecutablePath(child.pid());
+    auto& paths = GetRetiringProcessPaths();
+    base::AutoLock lock(paths.lock);
+    paths.executable = base::GetProcessExecutablePath(child.pid());
+    proc_vnodepathinfo vnode{};
+    if (proc_pidinfo(child.pid(), PROC_PIDVNODEPATHINFO, 0, &vnode,
+                     sizeof(vnode)) == static_cast<int>(sizeof(vnode)) &&
+        vnode.pvi_cdir.vip_path[0] != '\0') {
+      paths.working_directory = base::FilePath(vnode.pvi_cdir.vip_path);
+    }
   }
   if (const auto inspected = InspectAccessOwnedListenerMac(child); inspected.proof)
     retirement_port.store(inspected.proof->port);
@@ -307,14 +316,18 @@ TEST_F(AccessInternalCoreManagerMacTest,
       stopped));
   base::ScopedAllowBaseSyncPrimitivesForTesting allow_wait;
   EXPECT_TRUE(stopped->TimedWait(base::Seconds(5)));
-  base::FilePath staged_executable;
+  base::FilePath retired_executable;
+  base::FilePath retired_working_dir;
   {
-    auto& executable = GetRetiringExecutable();
-    base::AutoLock lock(executable.lock);
-    staged_executable = executable.path;
+    auto& paths = GetRetiringProcessPaths();
+    base::AutoLock lock(paths.lock);
+    retired_executable = paths.executable;
+    retired_working_dir = paths.working_directory;
   }
-  ASSERT_EQ(staged_executable.BaseName().value(), "xray");
-  EXPECT_FALSE(base::PathExists(staged_executable.DirName()));
+  ASSERT_EQ(retired_executable.BaseName().value(), "xray");
+  EXPECT_TRUE(base::PathExists(retired_executable));
+  ASSERT_FALSE(retired_working_dir.empty());
+  EXPECT_FALSE(base::PathExists(retired_working_dir));
   EXPECT_TRUE(LoopbackPortHeld(port));
   EXPECT_TRUE(vault_->IsRuntimeReferenced(input_.internal_test_profile->reference));
 }

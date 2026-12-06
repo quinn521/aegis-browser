@@ -410,6 +410,64 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 with self.assertRaisesRegex(ValueError, "no matching license and source record"):
                     notices.install_macos(app, product, verified_product=True)
 
+    def test_framework_helpers_xray_supports_unsigned_and_sealed_signed_states(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp) / "Aegis Browser.app"
+            version_dir = app / "Contents/Frameworks/Aegis Browser Framework.framework/Versions/158.0.8127.89"
+            (version_dir / "Helpers").mkdir(parents=True)
+            (version_dir / "Resources").mkdir(parents=True)
+            (app / "Contents/Frameworks/Aegis Browser Framework.framework/Versions/Current").symlink_to("158.0.8127.89")
+            binary = version_dir / "Helpers/xray"
+            unsigned_bytes = b"\xcf\xfa\xed\xfe" + bytes(28) + b"unsigned-xray-payload"
+            binary.write_bytes(unsigned_bytes)
+            source_sha = hashlib.sha256(unsigned_bytes).hexdigest()
+
+            real_read = notices.read
+            lock_path = f"{notices.MAC_CORE}/owned-core-lock.json"
+            inventory_path = f"{notices.ACCESS}/go-runtime.json"
+            lock = json.loads(real_read(notices.ROOT, lock_path))
+            lock["artifact"]["sha256"] = source_sha
+            fixture_lock = json.dumps(lock).encode()
+
+            def read_fixture(root, path):
+                if path == lock_path:
+                    return fixture_lock
+                if path == inventory_path:
+                    inventory = json.loads(real_read(root, path))
+                    inventory["macosLockSha256"] = hashlib.sha256(fixture_lock).hexdigest()
+                    return json.dumps(inventory).encode()
+                return real_read(root, path)
+
+            # 1. Unsigned locked Helpers/xray succeeds and emits Go/Xray runtime notices.
+            with patch.object(notices, "read", side_effect=read_fixture):
+                notices.install_macos(app)
+            bundled = (app / "Contents/Resources/AegisThirdPartyNotices.txt").read_bytes()
+            self.assertIn(b"Patch, source lock and build instructions:", bundled)
+
+            # 2. Post-sign mutated Helpers/xray without sealed manifest is rejected.
+            signed_bytes = unsigned_bytes + b"-developer-id-signature"
+            binary.write_bytes(signed_bytes)
+            with patch.object(notices, "read", side_effect=read_fixture):
+                with self.assertRaisesRegex(ValueError, "no matching license and source record"):
+                    notices.install_macos(app)
+
+            # 3. Sealing manifest binds post-sign binarySha256 and sourceArtifactSha256.
+            manifest_path = notices.seal_framework_xray_manifest(version_dir, source_sha)
+            manifest = json.loads(manifest_path.read_text("utf-8"))
+            self.assertEqual(manifest["binaryRelativePath"], "Helpers/xray")
+            self.assertEqual(manifest["binarySha256"], hashlib.sha256(signed_bytes).hexdigest())
+            self.assertEqual(manifest["sourceArtifactSha256"], source_sha)
+            with patch.object(notices, "read", side_effect=read_fixture):
+                notices.install_macos(app)
+
+            # 4. Misplaced Helpers/xray outside Versions/<version>/Helpers is rejected.
+            stray = app / "Contents/Helpers/xray"
+            stray.parent.mkdir(parents=True)
+            stray.write_bytes(unsigned_bytes)
+            with patch.object(notices, "read", side_effect=read_fixture):
+                with self.assertRaisesRegex(ValueError, "Invalid bundled macOS Xray path"):
+                    notices.install_macos(app)
+
 
 if __name__ == "__main__":
     unittest.main()

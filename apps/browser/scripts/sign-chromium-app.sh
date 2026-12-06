@@ -54,9 +54,91 @@ fi
 FRAMEWORK_NAME="$APP_EXECUTABLE_NAME Framework"
 SIBLING_HELPER_PREFIX="$APP_EXECUTABLE_NAME Helper"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+has_bundled_xray_entries() {
+  local versions_dir="$APP/Contents/Frameworks/$FRAMEWORK_NAME.framework/Versions"
+  [[ -d "$versions_dir" && ! -L "$versions_dir" ]] || return 1
+  shopt -s nullglob
+  local entry
+  for entry in "$versions_dir"/*; do
+    [[ "$(basename "$entry")" == Current && -L "$entry" ]] && continue
+    if [[ -L "$entry" || -e "$entry/Helpers/xray" || -L "$entry/Helpers/xray" || \
+          -e "$entry/Resources/AegisAccessCore" || -L "$entry/Resources/AegisAccessCore" ]]; then
+      shopt -u nullglob
+      return 0
+    fi
+  done
+  shopt -u nullglob
+  return 1
+}
+
+verify_bundled_xray_helpers() {
+  local mode="$1"
+  has_bundled_xray_entries || return 0
+  python3 - "$APP" "$SCRIPT_DIR/../../../scripts/licenses" "$mode" "${AEGIS_OWNED_CORE_LOCK_FOR_TEST:-}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+app = Path(sys.argv[1])
+licenses_dir = Path(sys.argv[2]).resolve()
+mode = sys.argv[3]
+lock_override = sys.argv[4]
+sys.path.insert(0, str(licenses_dir))
+import third_party_notices as notices
+
+helpers = notices.discover_framework_xray_helpers(app)
+if not helpers:
+    raise SystemExit(0)
+lock_path = Path(lock_override) if lock_override else (notices.ROOT / notices.MAC_CORE_LOCK)
+source_sha = json.loads(lock_path.read_bytes())["artifact"]["sha256"]
+for version_dir, binary, manifest_path in helpers:
+    notices.verify_framework_xray_helper(version_dir, binary, manifest_path, source_sha)
+    if mode == "require-manifest" and not manifest_path.is_file():
+        raise SystemExit("Missing sealed runtime manifest for bundled Helpers/xray")
+PY
+}
+
+seal_bundled_xray_helper() {
+  local ver_dir="$1"
+  python3 - "$ver_dir" "$SCRIPT_DIR/../../../scripts/licenses" "${AEGIS_OWNED_CORE_LOCK_FOR_TEST:-}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+version_dir = Path(sys.argv[1])
+licenses_dir = Path(sys.argv[2]).resolve()
+lock_override = sys.argv[3]
+sys.path.insert(0, str(licenses_dir))
+import third_party_notices as notices
+
+lock_path = Path(lock_override) if lock_override else (notices.ROOT / notices.MAC_CORE_LOCK)
+source_sha = json.loads(lock_path.read_bytes())["artifact"]["sha256"]
+notices.seal_framework_xray_manifest(version_dir, source_sha)
+PY
+}
+
 verify_package() {
   "$CS" --verify --deep --strict --test-requirement "$SIGNING_REQUIREMENT" \
     "$APP" >/dev/null 2>&1 || return 1
+  local versions_dir="$APP/Contents/Frameworks/$FRAMEWORK_NAME.framework/Versions"
+  if [[ -d "$versions_dir" && ! -L "$versions_dir" ]]; then
+    shopt -s nullglob
+    local ver_dir
+    for ver_dir in "$versions_dir"/*; do
+      [[ -L "$ver_dir" || ! -d "$ver_dir" || "$(basename "$ver_dir")" == Current ]] && continue
+      if [[ -f "$ver_dir/Helpers/xray" || -L "$ver_dir/Helpers/xray" ]]; then
+        if ! "$CS" --verify --deep --strict --test-requirement "$SIGNING_REQUIREMENT" \
+            "$ver_dir/Helpers/xray" >/dev/null 2>&1; then
+          shopt -u nullglob
+          return 1
+        fi
+      fi
+    done
+    shopt -u nullglob
+  fi
+  verify_bundled_xray_helpers require-manifest >/dev/null 2>&1 || return 1
   shopt -s nullglob
   local helper
   for helper in "$PARENT"/"$SIBLING_HELPER_PREFIX"*.app; do
@@ -85,6 +167,21 @@ if verify_package; then
     xattr -cr "$APP" 2>/dev/null || true
   fi
   exit 0
+fi
+
+verify_bundled_xray_helpers pre-sign
+
+VERSIONS_DIR="$APP/Contents/Frameworks/$FRAMEWORK_NAME.framework/Versions"
+if [[ -d "$VERSIONS_DIR" && ! -L "$VERSIONS_DIR" ]]; then
+  shopt -s nullglob
+  for ver_dir in "$VERSIONS_DIR"/*; do
+    [[ -L "$ver_dir" || ! -d "$ver_dir" || "$(basename "$ver_dir")" == Current ]] && continue
+    if [[ -f "$ver_dir/Helpers/xray" ]]; then
+      sign_one "$ver_dir/Helpers/xray"
+      seal_bundled_xray_helper "$ver_dir"
+    fi
+  done
+  shopt -u nullglob
 fi
 
 HELPERS="$APP/Contents/Frameworks/$FRAMEWORK_NAME.framework/Versions/Current/Helpers"

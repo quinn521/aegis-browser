@@ -17,7 +17,15 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'licenses'))
-from third_party_notices import install_macos
+from third_party_notices import (
+    MAC_CORE_LOCK,
+    ROOT as NOTICE_ROOT,
+    discover_framework_xray_helpers,
+    install_macos,
+    read as read_notice_input,
+    seal_framework_xray_manifest,
+    verify_framework_xray_helper,
+)
 
 VERSION = re.compile(r'(?:0|[1-9][0-9]{0,9})(?:\.(?:0|[1-9][0-9]{0,9})){1,3}')
 SIGNING_MODES = frozenset({'ad-hoc', 'developer-id'})
@@ -182,6 +190,10 @@ def sign_plan(app, identity, keychain='', notarization_signing=False, entitlemen
     if notarization_signing:
         require(identity != '-' and entitlements and set(entitlements) == {'app', 'renderer', 'gpu'},
                 'Notarization signing requires Developer ID and pinned entitlements')
+    try:
+        xray_helpers = {binary.resolve() for _, binary, _ in discover_framework_xray_helpers(Path(app))}
+    except ValueError as error:
+        raise DeliveryError(str(error)) from error
     for dirpath, dirnames, filenames in os.walk(app, followlinks=False):
         current = Path(dirpath)
         kept = []
@@ -195,6 +207,11 @@ def sign_plan(app, identity, keychain='', notarization_signing=False, entitlemen
         dirnames[:] = kept
         if notarization_signing:
             binaries.extend(current / name for name in filenames if is_macho(current / name))
+        elif xray_helpers:
+            binaries.extend(
+                current / name for name in filenames
+                if is_macho(current / name) and (current / name).resolve() in xray_helpers
+            )
     ordered = sorted(bundles + binaries, key=lambda path: (-len(path.parts), str(path)))
     ordered.append(Path(app))
     commands = []
@@ -217,6 +234,56 @@ def sign_plan(app, identity, keychain='', notarization_signing=False, entitlemen
         require(NOTARIZE_TOOLS.isdisjoint(Path(part).name for part in command), 'Notarization commands are refused')
         require('--deep' not in command, 'Delivery signing does not use codesign --deep')
     return commands
+
+
+def run_sign_commands(app, commands, runner, product_root=None):
+    app = Path(app)
+    try:
+        helpers = discover_framework_xray_helpers(app)
+    except ValueError as error:
+        raise DeliveryError(str(error)) from error
+    by_binary = {}
+    source_sha256 = None
+    if helpers:
+        lock_root = Path(product_root) if product_root and (Path(product_root) / MAC_CORE_LOCK).is_file() else NOTICE_ROOT
+        try:
+            source_sha256 = json.loads(read_notice_input(lock_root, MAC_CORE_LOCK))['artifact']['sha256']
+            for version_dir, binary, manifest_path in helpers:
+                verify_framework_xray_helper(version_dir, binary, manifest_path, source_sha256)
+                by_binary[binary.resolve()] = (version_dir, binary, manifest_path)
+        except (OSError, ValueError, KeyError) as error:
+            raise DeliveryError(str(error)) from error
+    sealed = set()
+    has_force_sign = any('--force' in command for command in commands)
+    for command in commands:
+        if by_binary and '--force' in command:
+            target = Path(command[-1])
+            if target.name.endswith('.framework') and not target.is_symlink() and target.exists():
+                resolved_fw = target.resolve()
+                for resolved_bin, (version_dir, _, _) in by_binary.items():
+                    if os.path.commonpath([str(resolved_fw), str(version_dir.resolve())]) == str(resolved_fw):
+                        require(resolved_bin in sealed,
+                                'Bundled Xray helper must be signed and sealed before its Framework')
+        runner(command)
+        if by_binary and '--force' in command:
+            target = Path(command[-1])
+            if not target.is_symlink() and target.exists():
+                entry = by_binary.get(target.resolve())
+                if entry is not None:
+                    require(target.resolve() not in sealed,
+                            'Bundled Xray helper cannot be signed more than once')
+                    try:
+                        seal_framework_xray_manifest(entry[0], source_sha256)
+                    except (OSError, ValueError) as error:
+                        raise DeliveryError(str(error)) from error
+                    sealed.add(target.resolve())
+    if by_binary and has_force_sign:
+        require(sealed == set(by_binary), 'Every bundled Xray helper must be signed and sealed')
+        for version_dir, binary, manifest_path in helpers:
+            try:
+                verify_framework_xray_helper(version_dir, binary, manifest_path, source_sha256)
+            except (OSError, ValueError) as error:
+                raise DeliveryError(str(error)) from error
 
 
 def dmg_plan(stage, dmg):
@@ -372,9 +439,9 @@ def package_locked(environment, runner, plan):
         f'Signing: {plan["signing_mode"]}\n'
         'Notarization: not performed. Gatekeeper may refuse this disk image.\n')
     with signing_entitlements(app, identity, output, plan['notarization_signing']) as entitlements:
-        for command in sign_plan(staged_app, plan['identity'], plan['keychain'],
-                                 plan['notarization_signing'], entitlements):
-            runner(command)
+        commands = sign_plan(staged_app, plan['identity'], plan['keychain'],
+                             plan['notarization_signing'], entitlements)
+        run_sign_commands(staged_app, commands, runner, product_checkout(environment))
     dmg = output / plan['dmg_name']
     runner(dmg_plan(stage, dmg))
     require(dmg.is_file() and not dmg.is_symlink(), 'DMG was not created')

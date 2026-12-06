@@ -20,6 +20,16 @@ ACCESS = "scripts/licenses/access-core"
 IOS_CORE = "apps/ios/EmbeddedCore"
 MAC_CORE = "apps/browser/access-owned-core"
 MAC_CORE_LOCK = f"{MAC_CORE}/owned-core-lock.json"
+MAC_CORE_HELPER_REL = "Helpers/xray"
+MAC_CORE_MANIFEST_REL = "Resources/AegisAccessCore/core-manifest.json"
+MAC_CORE_REQUIRED_FLAGS = (
+    "exclusiveLoopbackTcp",
+    "parentExitWatch",
+    "parentHeldListenerLease",
+    "systemAllocatedTcpPort",
+    "localHttpNoAuth",
+    "localSocks5NoAuth",
+)
 GPLV3 = "scripts/licenses/geosite/xtls-gpl-3.0.txt"
 GO_COMPANION_LICENSES = {
     "github.com/juju/ratelimit": (
@@ -285,17 +295,165 @@ def verify_ipa(archive, root=ROOT):
             raise ValueError(f"IPA license resource differs from source: {name}")
 
 
+def _is_macho_header(header):
+    if header[:4] in (b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
+                      b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe"):
+        return True
+    byte_order = {
+        b"\xca\xfe\xba\xbe": "big",
+        b"\xbe\xba\xfe\xca": "little",
+        b"\xca\xfe\xba\xbf": "big",
+        b"\xbf\xba\xfe\xca": "little",
+    }.get(header[:4])
+    return bool(byte_order and len(header) == 8 and 1 <= int.from_bytes(header[4:], byte_order) <= 16)
+
+
+def discover_framework_xray_helpers(bundle):
+    contents = bundle / "Contents"
+    if contents.is_symlink() or not contents.is_dir():
+        return []
+    frameworks_dir = contents / "Frameworks"
+    admitted_versions = set()
+    entries = []
+    if frameworks_dir.is_symlink():
+        raise ValueError("Invalid bundled macOS Xray path")
+    if frameworks_dir.is_dir():
+        for framework in sorted(frameworks_dir.iterdir()):
+            if not framework.name.endswith(".framework"):
+                continue
+            if framework.is_symlink() or not framework.is_dir():
+                raise ValueError("Invalid bundled macOS Xray path")
+            versions_dir = framework / "Versions"
+            if versions_dir.is_symlink():
+                raise ValueError("Invalid bundled macOS Xray path")
+            if not versions_dir.is_dir():
+                continue
+            for version_dir in sorted(versions_dir.iterdir()):
+                if version_dir.name == "Current" and version_dir.is_symlink():
+                    continue
+                if version_dir.is_symlink() or not version_dir.is_dir():
+                    raise ValueError("Invalid bundled macOS Xray path")
+                helpers_dir = version_dir / "Helpers"
+                resources_dir = version_dir / "Resources"
+                core_dir = resources_dir / "AegisAccessCore"
+                binary = helpers_dir / "xray"
+                manifest = core_dir / "core-manifest.json"
+                for candidate in (helpers_dir, resources_dir, core_dir, binary, manifest):
+                    if candidate.is_symlink():
+                        raise ValueError("Invalid bundled macOS Xray path")
+                has_core_files = binary.exists() or manifest.exists() or core_dir.exists()
+                if not has_core_files:
+                    continue
+                if not binary.is_file():
+                    raise ValueError("Invalid bundled macOS Xray path")
+                admitted_versions.add(version_dir.resolve())
+                entries.append((version_dir, binary, manifest))
+    # Reject any misplaced Helpers/xray or AegisAccessCore outside an admitted
+    # Framework version directory so packaging cannot omit notices or signing.
+    for dirpath, dirnames, filenames in __import__("os").walk(contents, followlinks=False):
+        current = Path(dirpath)
+        kept = []
+        for name in dirnames:
+            child = current / name
+            if child.is_symlink():
+                if name in ("AegisAccessCore", "AegisAlphaAccess"):
+                    raise ValueError("Invalid bundled macOS Xray path")
+                continue
+            kept.append(name)
+            if name == "AegisAccessCore" and child.parent.parent.resolve() not in admitted_versions:
+                raise ValueError("Invalid bundled macOS Xray path")
+        dirnames[:] = kept
+        for name in filenames:
+            if name == "xray" and current.name == "Helpers":
+                if current.parent.resolve() not in admitted_versions:
+                    raise ValueError("Invalid bundled macOS Xray path")
+    return entries
+
+
+def verify_framework_xray_helper(version_dir, binary, manifest_path, expected_source_sha256):
+    for candidate in (version_dir, version_dir / "Helpers", binary,
+                      version_dir / "Resources", version_dir / "Resources/AegisAccessCore",
+                      manifest_path):
+        if candidate.is_symlink():
+            raise ValueError("Invalid bundled macOS Xray path")
+    if not binary.is_file():
+        raise ValueError("Invalid bundled macOS Xray path")
+    payload = binary.read_bytes()
+    actual_sha256 = hashlib.sha256(payload).hexdigest()
+    if actual_sha256 == expected_source_sha256:
+        if manifest_path.exists():
+            if not manifest_path.is_file():
+                raise ValueError("Invalid bundled macOS Xray path")
+            manifest = json.loads(manifest_path.read_text("utf-8"))
+            if (manifest.get("schemaVersion") != 2 or
+                    manifest.get("binaryRelativePath") != MAC_CORE_HELPER_REL or
+                    "binaryPath" in manifest or
+                    manifest.get("binarySha256") != actual_sha256 or
+                    manifest.get("sourceArtifactSha256", expected_source_sha256) != expected_source_sha256 or
+                    not all(manifest.get(flag) is True for flag in MAC_CORE_REQUIRED_FLAGS)):
+                raise ValueError("Bundled macOS Xray has no matching license and source record")
+        return actual_sha256
+    if not _is_macho_header(payload[:8]) or not manifest_path.is_file():
+        raise ValueError("Bundled macOS Xray has no matching license and source record")
+    manifest = json.loads(manifest_path.read_text("utf-8"))
+    if (manifest.get("schemaVersion") != 2 or
+            manifest.get("binaryRelativePath") != MAC_CORE_HELPER_REL or
+            "binaryPath" in manifest or
+            manifest.get("sourceArtifactSha256") != expected_source_sha256 or
+            manifest.get("binarySha256") != actual_sha256 or
+            not all(manifest.get(flag) is True for flag in MAC_CORE_REQUIRED_FLAGS)):
+        raise ValueError("Bundled macOS Xray has no matching license and source record")
+    return actual_sha256
+
+
+def seal_framework_xray_manifest(version_dir, expected_source_sha256):
+    helpers_dir = version_dir / "Helpers"
+    binary = helpers_dir / "xray"
+    resources_dir = version_dir / "Resources"
+    core_dir = resources_dir / "AegisAccessCore"
+    manifest_path = core_dir / "core-manifest.json"
+    for candidate in (version_dir, helpers_dir, binary, resources_dir, core_dir, manifest_path):
+        if candidate.is_symlink():
+            raise ValueError("Invalid bundled macOS Xray path")
+    if not binary.is_file():
+        raise ValueError("Invalid bundled macOS Xray path")
+    payload = binary.read_bytes()
+    if not _is_macho_header(payload[:8]):
+        raise ValueError("Bundled macOS Xray helper is not a Mach-O executable")
+    signed_sha256 = hashlib.sha256(payload).hexdigest()
+    resources_dir.mkdir(exist_ok=True)
+    core_dir.mkdir(exist_ok=True)
+    manifest = {
+        "schemaVersion": 2,
+        "binaryRelativePath": MAC_CORE_HELPER_REL,
+        "binarySha256": signed_sha256,
+        "sourceArtifactSha256": expected_source_sha256,
+        "exclusiveLoopbackTcp": True,
+        "parentExitWatch": True,
+        "parentHeldListenerLease": True,
+        "systemAllocatedTcpPort": True,
+        "localHttpNoAuth": True,
+        "localSocks5NoAuth": True,
+    }
+    manifest_path.write_bytes((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return manifest_path
+
+
 def bundled_macos_xray(bundle, root):
     assets = list((bundle / "Contents").rglob("AegisAlphaAccess"))
-    if not assets:
+    framework_helpers = discover_framework_xray_helpers(bundle)
+    if not assets and not framework_helpers:
         return False
     lock = json.loads(read(root, MAC_CORE_LOCK))
+    expected_sha256 = lock["artifact"]["sha256"]
     for directory in assets:
         binary = directory / "xray"
         if directory.is_symlink() or binary.is_symlink() or not binary.is_file():
             raise ValueError("Invalid bundled macOS Xray path")
-        if hashlib.sha256(binary.read_bytes()).hexdigest() != lock["artifact"]["sha256"]:
+        if hashlib.sha256(binary.read_bytes()).hexdigest() != expected_sha256:
             raise ValueError("Bundled macOS Xray has no matching license and source record")
+    for version_dir, binary, manifest_path in framework_helpers:
+        verify_framework_xray_helper(version_dir, binary, manifest_path, expected_sha256)
     return True
 
 
