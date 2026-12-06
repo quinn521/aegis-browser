@@ -3,8 +3,8 @@
 - **文档日期**：2026-12-06
 - **设计基线**：
   - iOS Access `1.1.0-beta` 对齐参照：上游主线 `gcsagroup/aegis-browser` `main` @ [`f9f1dc481`](https://github.com/gcsagroup/aegis-browser/commit/f9f1dc481116226312e0bffe217a69997757c72c)（含 iOS `1.1.0-beta` 晋升 `#335`、规则刷新与 Beta 地区检测 `#503`、跨源登录选路保持 `#502`、Alpha 装包即用节点管理 `#333`、共享测试预设 `#331`、运行时许可声明 `#328`、GeoSite `20261203192555` `#327`）；当前 `upstream/main` HEAD [`1ce6a7f4`](https://github.com/gcsagroup/aegis-browser/commit/1ce6a7f41f7189eba3e9864d48b0c9b6af72b478) 在其上叠加 `#336` macOS 网站内容语言，不改变 iOS Access 参照基线
-  - 开发分支基线：`quinn521/aegis-browser` `develop` @ [`4889c42c`](https://github.com/quinn521/aegis-browser/commit/4889c42c79ccaf4de738b9fdacc0d07529434634)（在 [`ec2d67e7`](https://github.com/quinn521/aegis-browser/commit/ec2d67e70802dec476b12583df1bfdcc91eb84f2) 之上含 `#505` 慢网活跃 GeoSite 下载超时修复，以及上游回流 `#504` 与 Android `#444`/`#460`/`#467`/`#486`）
-  - 评审候选参照：[fork PR #469](https://github.com/quinn521/aegis-browser/pull/469) @ [`f13137f3`](https://github.com/quinn521/aegis-browser/commit/f13137f3a96290212efba5c76f74d02abdc4ae4a)（Slice S0 收口至 `4889c42c`，含 Android 补丁顺延 `0367`、`access_core_log.cc` 混合空白 URL 脱敏修复与 `run.sh` `AEGIS_RUN_DIRECT_BINARY=1`）
+  - 开发分支基线：`quinn521/aegis-browser` `develop` @ [`32e9ef1a`](https://github.com/quinn521/aegis-browser/commit/32e9ef1abe7e51cc8a39dee60dd35b0b78bfa3e9)（在 [`4889c42c`](https://github.com/quinn521/aegis-browser/commit/4889c42c79ccaf4de738b9fdacc0d07529434634) 之上经 `#507` 回流 `#336` macOS 网站内容语言 `0613` 与 `#339`/`#505` 慢网活跃 GeoSite 下载修复）
+  - 评审候选参照：[fork PR #469](https://github.com/quinn521/aegis-browser/pull/469)（原审 `f13137f3`；Slice S0 收口至 `develop@32e9ef1a`，桌面补丁顺延为 `0614`–`0640`、Android 补丁顺延为 `0367`，含 `access_core_log.cc` 混合空白 URL 脱敏修复与 `run.sh` `AEGIS_RUN_DIRECT_BINARY=1`）
   - 内核与引擎锁定：Xray `v26.11.9`（commit `676eaf66`，见 [owned-core-lock.json](../../../apps/browser/access-owned-core/owned-core-lock.json)），桌面 Chromium `158.0.8127.89`（见 [CHROMIUM_VERSION](../../../apps/browser/CHROMIUM_VERSION)）
 - **继承规范**：[Access V1.0 冻结规范（修订 6）](spec.zh-CN.md)、[应用级回环入站合同](app-inbound-contract.zh-CN.md)、[macOS 应用级无认证入站 SDD](macos-app-inbound-sdd.zh-CN.md)、[macOS Access Options SDD](macos-access-options-sdd.zh-CN.md)、[macOS 与 iOS 对齐规格](macos-access-ios-parity-sdd.zh-CN.md)
 
@@ -50,7 +50,7 @@ flowchart TD
 
     T0A --> Inherit["继承终端 kTCCServiceDeveloperTool 责任进程豁免"]
     T0B --> AppTCC["Aegis.app 持有本机 Developer Tools TCC 豁免"]
-    T0C --> Harness["test_startup.py + unit_tests + browser_tests"]
+    T0C --> Harness["test_startup.py + Access GTest 套件 + browser_tests"]
 
     Inherit --> CoreOK["保持原始 core-manifest.json binarySha256 零改动启动 Xray"]
     AppTCC --> CoreOK
@@ -64,7 +64,7 @@ flowchart TD
 | --- | --- | --- | --- |
 | **T0-A：终端直接二进制启动（推荐）** | 本地真实浏览器交互、NetLog 抓包、A89 四组协议矩阵（HTTPS + WS + WSS） | 1. 确认宿主机终端（Terminal / iTerm2 / IDE 终端）已在「系统设置 → 隐私与安全性 → 开发者工具」启用。<br>2. 构建并完成本机 `.app` 签名：`bash apps/browser/scripts/sign-chromium-app.sh "$OUT/Aegis.app" "$OUT"`（使用本机固定 GCSA 证书或 `AEGIS_MACOS_LOCAL_ACCEPTANCE=1` 本机开发证书；完全无证书的纯临时开发副本可手动执行 `codesign --force --deep --sign - "$OUT/Aegis.app"`，不改动 `xray`）。<br>3. **绕过 `open -n`**，直接由终端 `exec` 拉起主进程以继承责任进程 TCC 豁免：<br>`"$OUT/Aegis.app/Contents/MacOS/Aegis" --user-data-dir="$TMP_PROFILE" --log-net-log="$TMP_PROFILE/netlog.json" --net-log-capture-mode=Default`<br>4. 在 [run.sh](../../../apps/browser/scripts/run.sh) 增加可选开发开关 `AEGIS_RUN_DIRECT_BINARY=1`：置位时跳过 `open -n` 直接 `exec "$binary" "${run_args[@]}"`，默认未设置（`0`）时仍保持 `open -n` 不变。 | `MAC-2`（开发授权真实浏览器回执） |
 | **T0-B：Launch Services `.app` 本机授权** | 需要验证 Finder / Dock / `open -n` 启动生命周期、窗口激活与退出信号（如 `#141` SIGTERM / Menu Quit） | 1. 通过 [sign-chromium-app.sh](../../../apps/browser/scripts/sign-chromium-app.sh) 使用固定本机开发证书（或本机固定自签证书）签名 `$OUT/Aegis.app`。<br>2. 将该 `$OUT/Aegis.app` 加入本机「开发者工具」列表（重编译重签后若 CDHash 变化则重新刷新一次条目）。<br>3. 正常通过 [run.sh](../../../apps/browser/scripts/run.sh)（`open -n`）启动，保持 `xray` 原始字节与 `core-manifest.json` 不变。 | `MAC-2`（Launch Services 生命周期回执） |
-| **T0-C：无界面核心契约与组件套件** | 本地快速迭代与 CI 自动化门禁 | 1. 独立核心契约验证：`python3 apps/browser/access-owned-core/test_startup.py`（见 [test_startup.py](../../../apps/browser/access-owned-core/test_startup.py)，覆盖 manifest SHA-256、HTTP 204/CONNECT、SOCKS5 无认证 CONNECT、并发隔离与退出清理）。<br>2. 原生真实核心单测：`"$OUT/unit_tests" --gtest_filter="AccessInternalCoreManagerMacTest.*:AccessInternalTestCoreMacTest.*:AccessTestNodeNativeConfigTest.*:AccessCoreLogTest.*:AccessProxyRouteAdapterTest.*" --aegis-owned-core-test-binary="$XRAY_BIN"`。<br>3. 浏览器集成与 WebSocket 选路：`"$OUT/browser_tests" --gtest_filter="*AegisAccess*:*AccessOptions*"`。 | `MAC-1`（自动化单测与浏览器组件回执） |
+| **T0-C：无界面核心契约与组件套件** | 本地快速迭代与 CI 自动化门禁 | 1. 独立核心启动与租约契约：先通过 [prepare.py](../../../apps/browser/access-owned-core/prepare.py) 产出锁定核心，再显式传入绝对路径运行 `python3 apps/browser/access-owned-core/test_startup.py /absolute/path/to/xray`（见 [test_startup.py](../../../apps/browser/access-owned-core/test_startup.py)，验证 [owned-core-lock.json](../../../apps/browser/access-owned-core/owned-core-lock.json) 摘要绑定及 held-open-stdin 拨号器屏蔽与监听租约移交回归）。<br>2. 原生真实核心与入站/隔离单测：运行 `"$OUT/access_local_core_manager_unittests" --aegis-owned-core-test-binary="$XRAY_BIN"` 与 `"$OUT/access_internal_test_core_mac_unittests" --aegis-owned-core-test-binary="$XRAY_BIN"`（覆盖真实核心 `core-manifest.json` 校验、stdin 配置管道、HTTP 204/CONNECT 就绪、故障与退出清理、多实例独立端口及日志脱敏），配合 `"$OUT/access_test_node_native_config_unittests"`、 `"$OUT/access_owned_listener_mac_unittests"`、 `"$OUT/aegis_access_unittests"`（含 `AccessSocks5InboundParserTest.*`、`AccessProxyRouteAdapterTest.*`）及 `"$OUT/access_route_pool_isolation_unittests"` 覆盖 SOCKS5 无认证 CONNECT、类型化配置与并发连接隔离。<br>3. 浏览器集成与 WebSocket 选路：`"$OUT/browser_tests" --gtest_filter="*AegisAccess*:*AccessOptions*"`。 | `MAC-1`（自动化单测与浏览器组件回执） |
 
 ### 2.3 T0 强约束与禁止事项
 
@@ -93,17 +93,17 @@ flowchart LR
 ### 3.1 Slice S0 · Fork PR #469 收口与 A89 四组浏览器验证（对应 `#253`、`#209`）
 
 #### 目标与范围
-完成 [fork PR #469](https://github.com/quinn521/aegis-browser/pull/469)（当前 HEAD `f13137f3`）向 `origin/develop`（`4889c42c`）的变基、消除代码审查发现的日志脱敏边界缺陷，并在 Track T0-A / T0-C 下补齐完整的 A89 四组入出站真实浏览器证据（特别是修复此前 `eb84add6` 候选上网页 WS/WSS 走 `DIRECT` 的遗留缺口）。
+完成 [fork PR #469](https://github.com/quinn521/aegis-browser/pull/469) 与 `origin/develop`（`32e9ef1a`）的合并对齐（保持分支历史不断链）、消除代码审查发现的日志脱敏边界缺陷，并在 Track T0-A / T0-C 下补齐完整的 A89 四组入出站真实浏览器证据（特别是修复此前 `eb84add6` 候选上网页 WS/WSS 走 `DIRECT` 的遗留缺口）。
 
 #### 详细技术契约
-1. **Android 补丁序列重排**：
-   - 将 `apps/browser/patches-android/0362-access-align-shared-termination-contract.patch` 基于最新 [patches-android/series](../../../apps/browser/patches-android/series)（已含 `#444` 的 `0362`–`0366`）顺延重命名为 `0367-access-align-shared-termination-contract.patch`。
-   - 重跑 26 个桌面补丁（`0613`–`0638`）与 Android `0367` 的干净树回放校验，确保与 18 个 overlay 文件零字节差异。
+1. **补丁序列对齐**：
+   - 合并 `origin/develop@32e9ef1a` 后，将桌面补丁顺延为 `0614`–`0640`（位于 `0613-mac-site-content-language.patch` 之后），将 `apps/browser/patches-android/0362-access-align-shared-termination-contract.patch` 基于最新 [patches-android/series](../../../apps/browser/patches-android/series)（已含 `#444` 的 `0362`–`0366`）顺延重命名为 `0367-access-align-shared-termination-contract.patch`。
+   - 重跑 27 个桌面补丁（`0614`–`0640`）与 Android `0367` 的干净树回放校验，确保与 18 个 overlay 文件零字节差异。
 2. **混合编码空白下显式 URL 查询值脱敏修复（P3 边界闭合）**：
    - **问题定位**：在 [access_core_log.cc](../../../apps/browser/overlay/chrome/browser/aegis/access/access_core_log.cc) 的 `ProtectedValues::AddQueryValue` 中，当 DEV `node.json` 查询参数值含编码前导空白（如 `%20`、`+`、`%C2%A0`）紧跟字面量 ASCII 空格再接显式 URL（例如 `%20 https://secret.example/path` 或 `+ https://secret.example/path`）时，`form_decoded` 剥离空白后能命中 `StartsWithExplicitUrlScheme`，但 `raw` 仅剥离了 `%20` 后按 ASCII 空白截断，导致 `raw_token` 变成空串或 `+`，`FindRawQueryAuthority` 返回 `std::nullopt`，`AddBareQueryTarget` 只截取到 `"https:"` 提前返回，漏脱敏 `secret.example`。
-   - **修复契约**：在 `form_decoded` 识别出 `form_literal` 后，先计算 `form_decoded.find(form_literal)` 在原始 `encoded` 中的精确字节偏移（复用 `PrefixBeforeDecodedOffset(encoded, literal_offset)`），从该切片起点调用 `FirstAsciiWhitespaceSeparatedToken` 提取完整的原始编码 URL token，再执行 `FindRawQueryAuthority` 与完整 token 登记。
+   - **修复契约**：在 `form_decoded` 识别出 `form_literal` 后，先计算 `literal_offset = form_decoded.find(form_literal)` 在原始 `encoded` 中的精确字节偏移（复用 `PrefixBeforeDecodedOffset(encoded, literal_offset)`），对该后缀调用 `TrimEndpointWhitespace(...)` 后再以首个 `' '` 切出完整原始编码 URL token，执行 `FindRawQueryAuthority` 与完整 token 登记。
 3. **PR 元数据对齐**：
-   - 更新 PR `#469` 描述中过期的补丁区间（`0613`–`0634` → `0613`–`0638`，Android `0362` → `0367`）与文件计数。
+   - 更新 PR `#469` 描述中过期的补丁区间（桌面 `0614`–`0640`、Android `0367`）与文件计数。
 4. **可选开发脚本增强**：
    - 在 [run.sh](../../../apps/browser/scripts/run.sh) 支持 `AEGIS_RUN_DIRECT_BINARY=1`（见第 2.2 节 T0-A），不改变未设置该变量时的默认 `open -n` 行为。
 
