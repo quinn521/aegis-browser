@@ -1,24 +1,55 @@
 package main
 
-import "golang.org/x/sys/unix"
+import (
+	"errors"
+	"runtime"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
 
 func newLoopbackSocket() (int, error) {
 	// The native browser can fork independently of Go's fork lock.
 	return unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, unix.IPPROTO_TCP)
 }
 
-func holdLoopbackSocket(fd int) error {
-	// Linux permits multiple bind-only sockets with SO_REUSEADDR. Reserve
-	// the address exclusively with listen while dropping all incoming
-	// packets so the kernel cannot queue a preauthorization connection.
-	drop := unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K}
-	filter := unix.SockFprog{Len: 1, Filter: &drop}
-	if err := unix.SetsockoptSockFprog(fd, unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &filter); err != nil {
+func bindLoopbackSocket(fd int, address *unix.SockaddrInet4) error {
+	// Binding without SO_REUSEADDR keeps the port exclusive while TCP_CLOSE
+	// refuses preauthorization handshakes without CAP_NET_ADMIN socket filters.
+	err := unix.Bind(fd, address)
+	if err == nil || address.Port == 0 || !errors.Is(err, unix.EADDRINUSE) {
 		return err
 	}
-	return unix.Listen(fd, unix.SOMAXCONN)
+	// Reclaim a fixed port that only has lingering TIME_WAIT state, clear
+	// fastreuse on its bind buckets, and return the reservation to TCP_CLOSE.
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		return err
+	}
+	if err := unix.Bind(fd, address); err != nil {
+		return err
+	}
+	if err := unix.Listen(fd, 0); err != nil {
+		return err
+	}
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 0); err != nil {
+		return err
+	}
+	return disconnectLoopbackSocket(fd)
+}
+
+func disconnectLoopbackSocket(fd int) error {
+	sa := unix.RawSockaddr{Family: unix.AF_UNSPEC}
+	_, _, errno := unix.Syscall(unix.SYS_CONNECT, uintptr(fd), uintptr(unsafe.Pointer(&sa)), unsafe.Sizeof(sa))
+	runtime.KeepAlive(&sa)
+	if errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 func enableLoopbackSocket(fd int) error {
-	return unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_DETACH_FILTER, 0)
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		return err
+	}
+	return unix.Listen(fd, unix.SOMAXCONN)
 }

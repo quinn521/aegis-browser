@@ -4,7 +4,7 @@ This module exposes the source-pinned Access Go runtime used by iOS through a C 
 
 The browser integration must check the trusted channel and Profile before creating a core. The no-auth loopback ABI accepts HTTP CONNECT, absolute-form `http://` requests, and SOCKS5 CONNECT. It binds only `127.0.0.1` and uses the instance's configured outbound for all forwarded bytes.
 
-1. Start the core and call `AegisAndroidCorePrepareLoopback` with the selected protocol and desired port. Use zero for an OS-assigned port (SOCKS5 admits only zero or port `10806`). The listener returns its actual port and completes no TCP handshake while paused. A client TCP dial may retransmit after activation.
+1. Start the core and call `AegisAndroidCorePrepareLoopback` with the selected protocol and desired port. Use zero for an OS-assigned port (SOCKS5 admits only zero or port `10806`). The listener returns its actual port and rejects connections while paused.
 2. Check the owned upstream and install the exact Network Service registration. Call `AegisAndroidCoreActivateLoopback` with the remaining native authorization lease.
 3. Revoke before removing the registration. Revocation and expiry drain live tunnels and retain the bound port. Destroy the handle after the registration is removed, or when the address has never been published.
 

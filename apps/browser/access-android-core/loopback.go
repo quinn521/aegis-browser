@@ -87,14 +87,8 @@ func reserveLoopbackTCP(port uint16) (*os.File, int, error) {
 			reservation.Close()
 		}
 	}()
-	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
-		return nil, 0, err
-	}
 	address := &unix.SockaddrInet4{Port: int(port), Addr: [4]byte{127, 0, 0, 1}}
-	if err := unix.Bind(fd, address); err != nil {
-		return nil, 0, err
-	}
-	if err := holdLoopbackSocket(fd); err != nil {
+	if err := bindLoopbackSocket(fd, address); err != nil {
 		return nil, 0, err
 	}
 	bound, err := unix.Getsockname(fd)
@@ -144,13 +138,12 @@ func (l *loopback) activate(deadline loopbackDeadline) bool {
 	// A failed activation can leave the reservation listening. Keep the
 	// address owned and unavailable for any further activation attempt.
 	l.state = listenerRevoked
-	socket, err := net.FileListener(l.reservation)
-	if err != nil {
+	if err := enableLoopbackSocket(int(l.reservation.Fd())); err != nil {
 		stop()
 		return false
 	}
-	if err := enableLoopbackSocket(int(l.reservation.Fd())); err != nil {
-		socket.Close()
+	socket, err := net.FileListener(l.reservation)
+	if err != nil {
 		stop()
 		return false
 	}

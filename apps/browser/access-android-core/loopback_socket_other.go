@@ -19,6 +19,11 @@ func newLoopbackSocket() (int, error) {
 	return fd, err
 }
 
-func holdLoopbackSocket(int) error { return nil }
+func bindLoopbackSocket(fd int, address *unix.SockaddrInet4) error {
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		return err
+	}
+	return unix.Bind(fd, address)
+}
 
 func enableLoopbackSocket(fd int) error { return unix.Listen(fd, unix.SOMAXCONN) }

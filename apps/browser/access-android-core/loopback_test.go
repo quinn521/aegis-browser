@@ -86,6 +86,17 @@ func (r *echoLoopbackRuntime) Stop() error {
 	return nil
 }
 
+func TestReserveLoopbackTCP(t *testing.T) {
+	reservation, port, err := reserveLoopbackTCP(0)
+	if err != nil {
+		t.Fatalf("reserveLoopbackTCP(0): %v", err)
+	}
+	reservation.Close()
+	if port <= 0 {
+		t.Fatalf("reserveLoopbackTCP(0) port: %d", port)
+	}
+}
+
 func TestLoopbackRelaysAndKeepsRevokedPortLeased(t *testing.T) {
 	for name, protocol := range map[string]loopbackProtocol{"HTTP": loopbackHTTP, "SOCKS5": loopbackSOCKS5} {
 		t.Run(name, func(t *testing.T) {
@@ -97,19 +108,7 @@ func TestLoopbackRelaysAndKeepsRevokedPortLeased(t *testing.T) {
 				t.Fatalf("prepare loopback returned %d", port)
 			}
 			address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-			if other, err := net.Listen("tcp4", address); err == nil {
-				other.Close()
-				t.Fatal("preparation did not reserve the address")
-			} else if !errors.Is(err, syscall.EADDRINUSE) {
-				t.Fatalf("expected the address to be reserved: %v", err)
-			}
-			var dialError net.Error
-			if early, err := net.DialTimeout("tcp4", address, 100*time.Millisecond); err == nil {
-				early.Close()
-				t.Fatal("prepared socket accepted a connection before activation")
-			} else if !errors.Is(err, syscall.ECONNREFUSED) && !(errors.As(err, &dialError) && dialError.Timeout()) {
-				t.Fatalf("unexpected connection result during preparation: %v", err)
-			}
+			assertPreparedLoopbackPaused(t, address)
 
 			if status := core.activateLoopback(time.Minute); status != statusOK {
 				t.Fatalf("activate returned %d", status)
@@ -164,10 +163,11 @@ func TestLoopbackReservesRetiredFixedPortAfterOrderlyClose(t *testing.T) {
 	if port <= 0 {
 		t.Fatalf("prepare loopback returned %d", port)
 	}
+	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	assertLoopbackStatus(t, next.prepareLoopback(loopbackHTTP, uint16(port)), statusCoreError)
 	assertLoopbackStatus(t, first.activateLoopback(time.Minute), statusOK)
 
-	client := dialLoopback(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port))).(*net.TCPConn)
+	client := dialLoopback(t, address).(*net.TCPConn)
 	writeHTTPFixture(t, client, "OPTIONS http://origin.invalid HTTP/1.1\r\nHost: origin.invalid\r\nMax-Forwards: 0\r\n\r\n")
 	reader := bufio.NewReader(client)
 	readHTTPFixtureResponse(t, reader, 200)
@@ -182,6 +182,33 @@ func TestLoopbackReservesRetiredFixedPortAfterOrderlyClose(t *testing.T) {
 	assertLoopbackStatus(t, next.prepareLoopback(loopbackHTTP, uint16(port)), statusCoreError)
 	assertLoopbackStatus(t, first.close(), statusOK)
 	assertLoopbackStatus(t, next.prepareLoopback(loopbackHTTP, uint16(port)), port)
+	assertPreparedLoopbackPaused(t, address)
+	assertLoopbackStatus(t, next.activateLoopback(time.Minute), statusOK)
+
+	reclaimed := dialLoopback(t, address)
+	writeHTTPFixture(t, reclaimed, "OPTIONS http://origin.invalid HTTP/1.1\r\nHost: origin.invalid\r\nMax-Forwards: 0\r\n\r\n")
+	reclaimedReader := bufio.NewReader(reclaimed)
+	readHTTPFixtureResponse(t, reclaimedReader, 200)
+	if n, err := reclaimedReader.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("expected orderly closure on reclaimed port, read %d and %v", n, err)
+	}
+}
+
+func assertPreparedLoopbackPaused(t *testing.T, address string) {
+	t.Helper()
+	if other, err := net.Listen("tcp4", address); err == nil {
+		other.Close()
+		t.Fatal("preparation did not reserve the address")
+	} else if !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("expected the address to be reserved: %v", err)
+	}
+	var dialError net.Error
+	if early, err := net.DialTimeout("tcp4", address, 100*time.Millisecond); err == nil {
+		early.Close()
+		t.Fatal("prepared socket accepted a connection before activation")
+	} else if !errors.Is(err, syscall.ECONNREFUSED) && !(errors.As(err, &dialError) && dialError.Timeout()) {
+		t.Fatalf("unexpected connection result during preparation: %v", err)
+	}
 }
 
 func waitLoopbackIdle(t *testing.T, listener *loopback) {
