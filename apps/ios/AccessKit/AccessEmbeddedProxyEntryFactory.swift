@@ -17,6 +17,7 @@ public enum AccessEmbeddedProxyEntryFactory {
         lockData: Data? = nil,
         configPath: String? = AccessLocalV2RayConfigLoader.productPath(),
         verifiedCore: (any AccessEmbeddedCoreControlling)? = nil,
+        isolatedCore: Bool = false,
         parameters: (@MainActor () async throws -> AccessRealityVisionParameters)? = nil,
         connectionAllowed: (@MainActor () -> Bool)? = nil,
         retireDocuments: (@MainActor (String, @escaping @MainActor () -> Void) -> Void)? = nil,
@@ -26,7 +27,7 @@ public enum AccessEmbeddedProxyEntryFactory {
             guard let retireDocuments else {
                 return AccessFailClosedProxyEntryPublisher()
             }
-            let core = try validatedCore(lockData: lockData, supplied: verifiedCore, transport: transport)
+            let core = try validatedCore(lockData: lockData, supplied: verifiedCore, transport: transport, isolated: isolatedCore)
             let session: AccessEmbeddedProxyEntrySession
             if let parameters {
                 session = AccessEmbeddedProxyEntrySession(core: core, parameters: parameters, retireDocuments: retireDocuments, transport: transport)
@@ -61,12 +62,12 @@ public enum AccessEmbeddedProxyEntryFactory {
     }
 
     private static func validatedCore(
-        lockData: Data?, supplied: (any AccessEmbeddedCoreControlling)?, transport: AccessInboundTransport
+        lockData: Data?, supplied: (any AccessEmbeddedCoreControlling)?, transport: AccessInboundTransport, isolated: Bool = false
     ) throws -> any AccessEmbeddedCoreControlling {
         guard transport == .http || transport == .socks5 else { throw AccessSiteSessionError.runtimeNotReady }
         let manifest = try AccessEmbeddedCoreManifest.load(from: lockData ?? loadBundledLockData())
         guard manifest.mayLink else { throw AccessSiteSessionError.runtimeNotReady }
-        let core = try supplied ?? AccessGoEmbeddedCore()
+        let core = try supplied ?? AccessGoEmbeddedCore(isolated: isolated)
         guard AccessEmbeddedCoreAdapter(manifest: manifest, verifiedCore: core).mayDial else {
             throw AccessSiteSessionError.runtimeNotReady
         }
@@ -147,7 +148,7 @@ final class AccessEmbeddedProxyEntrySession {
          }) {
         self.core = core
         self.transport = transport
-        self.redactsStartupErrors = false
+        self.redactsStartupErrors = true
         self.loadOutbound = { .realityVision(try AccessRealityVisionOutboundConfigBuilder.build(parameters: await parameters())) }
         self.retireDocuments = retireDocuments
         self.reserveSocket = reserveSocket

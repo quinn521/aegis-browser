@@ -53,6 +53,7 @@ struct BrowserSettingsView: View {
     @EnvironmentObject private var settings: BrowserSettings
     @EnvironmentObject private var browser: BrowserSession
     @EnvironmentObject private var hostStores: AccessHostStoreCoordinator
+    @EnvironmentObject private var accessAccount: AccessAccountSession
     @Environment(\.dismiss) private var dismiss
 
     @Environment(\.locale) private var localizationLocale
@@ -81,7 +82,8 @@ struct BrowserSettingsView: View {
                     } label: { Label("流量管理", systemImage: "chart.bar") }
                         .accessibilityIdentifier("access-usage-link")
                     AccessTestNodeOptionsLink(isPrivate: browser.profile.isPrivate)
-                    AccessReadyBetaNodesLink(isPrivate: browser.profile.isPrivate)
+                    AccessReadyBetaNodesLink(isPrivate: browser.profile.isPrivate,
+                                             usesAccountTCPRoutes: accessAccount.supportsTCPRoutes)
                     NavigationLink("日志诊断") { AccessDiagnosticsView() }
                         .accessibilityIdentifier("access-diagnostics-settings")
                 }
