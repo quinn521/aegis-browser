@@ -32,6 +32,9 @@ if [[ "${AEGIS_MACOS_PACKAGE_AFTER_BUILD:-0}" == 1 && "${MACOS_SIGNING_MODE:-}" 
   export AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT="$distribution_fingerprint"
 fi
 
+lock_registered_checkout_for_change desktop-output
+# The identity checks read Git status without refreshing the source index.
+export GIT_OPTIONAL_LOCKS=0
 ensure_depot_tools_on_path
 detect_and_export_proxy >/dev/null 2>&1 || true
 

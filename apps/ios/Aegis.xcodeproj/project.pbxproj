@@ -344,6 +344,7 @@
 		D4108FECB3D2DED44456BD69 /* RegisteredDomain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F854D004C62FE3098042103 /* RegisteredDomain.swift */; };
 		D52CDAFFC1D391D3D1468A1C /* AccessAccountEntitlement.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECBBBF79C916B9D98ED59ED9 /* AccessAccountEntitlement.swift */; };
 		D5FEAE2F2E083C5543A08A26 /* AccessAccountSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68DF45A378A2A00CBA326CA3 /* AccessAccountSession.swift */; };
+		BB446453C0D24A79A9B48867 /* AccessAccountTCPRoutes.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBCBD32627264C6881726268 /* AccessAccountTCPRoutes.swift */; };
 		D6AC975EF2EB3D8D9213D9CA /* BrowserOperations.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83CFEDCC68D7FED0371E6A7E /* BrowserOperations.swift */; };
 		D785DD6FA16B07C963187150 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 9C803F99BFCEF9620B7B294D /* PrivacyInfo.xcprivacy */; };
 		D7A101D820C862EBB3972680 /* AgentKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0958879001F2F7DF98B0CBEA /* AgentKit.framework */; };
@@ -735,6 +736,7 @@
 		68987EA5CADDABC9488D27A8 /* AccessHostDataStoreRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessHostDataStoreRegistry.swift; sourceTree = "<group>"; };
 		68CA4E473918E734EC9A1E48 /* RecordRecoveryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordRecoveryView.swift; sourceTree = "<group>"; };
 		68DF45A378A2A00CBA326CA3 /* AccessAccountSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessAccountSession.swift; sourceTree = "<group>"; };
+		BBCBD32627264C6881726268 /* AccessAccountTCPRoutes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessAccountTCPRoutes.swift; sourceTree = "<group>"; };
 		68E446701B5F847B61CB3995 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		68F5C2D2136ADB70ABA81C8F /* AccessSiteSessionFault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessSiteSessionFault.swift; sourceTree = "<group>"; };
 		6942E2D2B925D41C3E97A2D9 /* pt */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = pt; path = pt.lproj/InfoPlist.strings; sourceTree = "<group>"; };
@@ -1586,6 +1588,7 @@
 			children = (
 				ECBBBF79C916B9D98ED59ED9 /* AccessAccountEntitlement.swift */,
 				68DF45A378A2A00CBA326CA3 /* AccessAccountSession.swift */,
+				BBCBD32627264C6881726268 /* AccessAccountTCPRoutes.swift */,
 				13251A4612ABBF216EAFF447 /* AccessAccountUsagePresentation.swift */,
 				0FFDCC53F63E9D3E369DF57B /* AccessAccountUsageRefreshCoordinator.swift */,
 				C2B79C736ADF82E18868CE1B /* AccessAccountUsageView.swift */,
@@ -2383,6 +2386,7 @@
 			files = (
 				D52CDAFFC1D391D3D1468A1C /* AccessAccountEntitlement.swift in Sources */,
 				D5FEAE2F2E083C5543A08A26 /* AccessAccountSession.swift in Sources */,
+				BB446453C0D24A79A9B48867 /* AccessAccountTCPRoutes.swift in Sources */,
 				99AED4C64DE01AA2DA8A5E9E /* AccessAccountUsagePresentation.swift in Sources */,
 				1E14A30CBEA2E3ED5C9EE6C4 /* AccessAccountUsageRefreshCoordinator.swift in Sources */,
 				977CAEE8B502DAB3E58DD8A0 /* AccessAccountUsageView.swift in Sources */,

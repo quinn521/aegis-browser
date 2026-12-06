@@ -3,6 +3,7 @@ import SwiftUI
 /// Current product usage comes from the same 3X-UI subscription as webpage routing.
 struct AccessUsagePage: View {
     let isPrivate: Bool
+    @EnvironmentObject private var account: AccessAccountSession
     @EnvironmentObject private var subscription: AccessSubscriptionUsageSession
     @ObservedObject private var alphaNodes: AccessAlphaNodeCatalogue
     @State private var request: String?
@@ -22,6 +23,8 @@ struct AccessUsagePage: View {
                     Label("私密会话不显示普通账户的额度；请在普通窗口查询。", systemImage: "lock")
                         .accessibilityIdentifier("access-usage-private")
                 }
+            } else if account.supportsTCPRoutes {
+                AccessAccountUsageView(session: account)
             } else {
                 if alphaNodes.enrollmentResource != nil, alphaNodes.entries.isEmpty {
                     Section("设备授权") {

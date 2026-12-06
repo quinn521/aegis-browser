@@ -176,7 +176,7 @@ class PullRequestTest(unittest.TestCase):
                 'from pathlib import Path\nimport sys,re\np=Path("apps/browser/scripts/package.sh")\n'
                 'p.write_text(sys.argv[-1])\nh=next(Path("apps/browser/overlay").rglob("*.h"))\n'
                 'h.write_text(re.sub(r"7\\.5\\.0\\.[0-9]+", sys.argv[-1], h.read_text()))\n')
-            (browser / "scripts/package.sh").write_text("旧版")
+            (browser / "scripts/package.sh").write_text("旧版", encoding="utf-8")
             (browser / "patches").mkdir()
             (browser / "patches/series").write_text("0001.patch")
             old = "a" * 40
@@ -228,7 +228,7 @@ class PullRequestTest(unittest.TestCase):
                         head = retried
                     git(repo, "restore", "--source=HEAD", "--staged", "--worktree", "--", ".")
                     git(repo, "checkout", "main")
-                    (repo / "independent").write_text("并行主线变更")
+                    (repo / "independent").write_text("并行主线变更", encoding="utf-8")
                     commit(repo, "推进")
                     git(repo, "push", "origin", "main")
                     pr.ensure_pr(report("1.0.0.2", new))
@@ -237,7 +237,7 @@ class PullRequestTest(unittest.TestCase):
                     self.assertEqual(git(repo, "show", updated + ":independent"), "并行主线变更")
                     git(repo, "merge-base", "--is-ancestor", head, updated)
                     git(repo, "checkout", "-f", "--detach", updated)
-                    (repo / "manual").write_text("人工调整")
+                    (repo / "manual").write_text("人工调整", encoding="utf-8")
                     manual = commit(repo, "保留人工调整")
                     git(repo, "push", "origin", "HEAD:refs/heads/" + branch)
                     git(repo, "checkout", "--detach", "main")

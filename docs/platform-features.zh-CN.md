@@ -65,6 +65,7 @@
 | Windows账户、本地核心与诊断分享 | 未移植 | 源码接入 | 未移植 | 未移植 |
 | Mac内部Access Options | 源码接入 | 未移植 | 未移植 | 未移植 |
 | 桌面地址栏权限与焦点恢复 | 源码接入 | 源码接入 | 未移植 | 未移植 |
+| Android Access Options 渠道准入 | 未移植 | 未移植 | 源码接入 | 未移植 |
 
 ## iOS 范围与依据
 
@@ -521,6 +522,14 @@ iOS 模拟器证据：[docs/audit/site-enhancement-markdown-2026-10-13.zh-CN.md]
 `desktop-omnibox-permission-focus` — 本条目仅覆盖桌面 Views/WebUI 地址栏窗口，不适用于本端；移动端权限和焦点行为须独立验收。
 
 源码：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json) · [apps/browser/patches/0555-complete-aim-permission-dismissal-focus.patch](../apps/browser/patches/0555-complete-aim-permission-dismissal-focus.patch) · [apps/browser/patches/0556-complete-permission-focus-across-voice-and-window-handoff.patch](../apps/browser/patches/0556-complete-permission-focus-across-voice-and-window-handoff.patch)
+
+本项未完成本轮运行验收。
+
+### Android Access Options 渠道准入
+
+`android-access-options-admission` — 此项跟踪 Android 普通 APK 的渠道准入。
+
+源码：[apps/browser/patches-android/0363-open-android-access-options-from-trusted-tab.patch](../apps/browser/patches-android/0363-open-android-access-options-from-trusted-tab.patch)
 
 本项未完成本轮运行验收。
 
