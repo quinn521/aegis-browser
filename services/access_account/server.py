@@ -15,6 +15,7 @@ from .panel import Panel
 _PATH = "/v1/me/entitlement"
 _CREDENTIAL_PATH = "/v1/me/node-credentials"
 _ORDER_PATH = "/v1/me/orders/redeem"
+_CATALOGUES = {"/v1/me/tcp-routes": tcp_routes.catalogue, "/v1/me/awg-routes": tcp_routes.awg_catalogue}
 _BEARER = re.compile(r"Bearer ([A-Za-z0-9_-]{1,256})", re.ASCII | re.IGNORECASE)
 
 
@@ -177,7 +178,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         # BaseHTTPRequestHandler normalizes a leading "//"; require the wire target.
         target = self.requestline.split()[1]
-        if target not in (_PATH, "/v1/me/tcp-routes"):
+        if target != _PATH and target not in _CATALOGUES:
             self._json(404, {"error": "not_found"})
             return
         lengths = self.headers.get_all("Content-Length", [])
@@ -191,7 +192,7 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             snapshot = store.read_current(self.server.database_path, token, self.server.clock_ms,
                                           panel=self.server.panel,
-                                          project=tcp_routes.catalogue if target == "/v1/me/tcp-routes" else None)
+                                          project=_CATALOGUES.get(target))
         except store.Unavailable:
             self._json(503, {"error": "entitlement_unavailable"})
             return
