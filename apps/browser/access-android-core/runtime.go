@@ -5,11 +5,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unicode"
 
 	embeddedcore "aegis.browser/ios/embeddedcore"
 )
@@ -283,15 +283,21 @@ func validEndpoint(fields map[string]json.RawMessage) (string, bool) {
 }
 
 func validDialHost(host string) bool {
-	if host == "" || len(host) > 253 {
+	if len(host) > 253 {
 		return false
 	}
-	for _, r := range host {
-		if r <= 0x20 || r == 0x7f || r == '%' || unicode.IsSpace(r) || unicode.IsControl(r) {
-			return false
-		}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		address, err := netip.ParseAddr(host[1 : len(host)-1])
+		return err == nil && address.Is6() && address.Zone() == ""
 	}
-	return true
+	_, ok := connectTarget(host, 443)
+	return ok
+}
+
+// Xray VLESS and VMess outbounds rewrite these in-band domains into Mux or
+// reverse-proxy commands instead of dialing a TCP destination.
+func isReservedXrayDomain(name string) bool {
+	return strings.EqualFold(name, "v1.mux.cool") || strings.EqualFold(name, "v1.rvs.cool")
 }
 
 func nonemptyString(raw json.RawMessage) bool {
@@ -318,6 +324,7 @@ type coreInstance struct {
 	lifecycle sync.Mutex
 	retired   atomic.Bool
 	runtime   streamRuntime
+	listener  *loopback
 	streamsMu sync.Mutex
 	streams   map[int64]*coreStream
 }
@@ -343,10 +350,18 @@ func (c *coreInstance) close() int {
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
 	c.retired.Store(true)
+	if c.listener != nil {
+		c.listener.revoke()
+	}
 	c.streamsMu.Lock()
 	c.streams = nil
 	c.streamsMu.Unlock()
-	if err := c.runtime.Stop(); err != nil {
+	err := c.runtime.Stop()
+	if c.listener != nil {
+		c.listener.release()
+		c.listener = nil
+	}
+	if err != nil {
 		return statusCoreError
 	}
 	return statusOK
