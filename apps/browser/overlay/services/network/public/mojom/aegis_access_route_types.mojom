@@ -116,6 +116,20 @@ struct AegisAccessRoutedRequest {
   AegisAccessRequestEnvelope envelope;
 };
 
+// The browser owns this pipe until the socket ends or policy cancels it.
+const uint32 kAegisAccessWebSocketListenerAuthFault = 1;
+interface AegisAccessWebSocketControl {
+  Close();
+};
+
+// Browser-supplied identity for one WebSocket handshake. Network Service
+// independently resolves the published route for this owner and document.
+struct AegisAccessWebSocketRoute {
+  AegisAccessFactoryBinding binding;
+  AegisAccessRequestEnvelope envelope;
+  pending_receiver<AegisAccessWebSocketControl> control;
+};
+
 // Receipt of the exact complete snapshot; never contains inbound credentials.
 struct AegisAccessRegistrationAck {
   string proxy_group_id;
