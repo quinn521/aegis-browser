@@ -2,9 +2,9 @@
 
 This module exposes the source-pinned Access Go runtime used by iOS through a C ABI for the Android browser. Each native handle owns one core and its streams. Destroying a handle revokes it before draining its core. The ABI accepts a single outbound from the browser's trusted configuration generator and reports status codes without configuration or credential details.
 
-The browser integration must check the trusted channel and Profile before creating a core. The no-auth loopback ABI accepts HTTP CONNECT, absolute-form `http://` requests, and SOCKS5 CONNECT. It binds only `127.0.0.1` and uses the instance's configured outbound for all forwarded bytes.
+The browser integration must check the trusted channel and Profile before creating a core. The no-auth loopback ABI accepts HTTP CONNECT, absolute-form `http://` requests, and SOCKS5 CONNECT for DEV/Alpha internal test profiles. For managed metered channels where another local app could otherwise connect to `127.0.0.1`, use `AegisAndroidCorePrepareAuthenticatedHTTPLoopback` to require per-session random Basic credentials (realm `"proxy"`, matching Chromium `AccessProxyRoute`) before any upstream dial or forwarding. All listeners bind only `127.0.0.1` and use the instance's configured outbound for all forwarded bytes.
 
-1. Start the core and call `AegisAndroidCorePrepareLoopback` with the selected protocol and desired port. Use zero for an OS-assigned port (SOCKS5 admits only zero or port `10806`). The listener returns its actual port and rejects connections while paused.
+1. Start the core and call `AegisAndroidCorePrepareLoopback` (no-auth DEV/Alpha) or `AegisAndroidCorePrepareAuthenticatedHTTPLoopback` (per-session Basic HTTP CONNECT + HTTP forwarding) with the desired port. Use zero for an OS-assigned port (SOCKS5 admits only zero or port `10806`). The listener returns its actual port and rejects connections while paused.
 2. Check the owned upstream and install the exact Network Service registration. Call `AegisAndroidCoreActivateLoopback` with the remaining native authorization lease.
 3. Revoke before removing the registration. Revocation and expiry drain live tunnels and retain the bound port. Destroy the handle after the registration is removed, or when the address has never been published.
 

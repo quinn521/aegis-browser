@@ -463,11 +463,14 @@ func addLoopbackVia(header http.Header, receivedMinorVersion int) {
 }
 
 func writeLoopbackHTTPStatus(output io.Writer, status int) error {
-	allow := ""
+	extra := ""
 	if status == http.StatusOK || status == http.StatusMethodNotAllowed {
-		allow = "Allow: OPTIONS\r\n"
+		extra = "Allow: OPTIONS\r\n"
+	} else if status == http.StatusProxyAuthRequired {
+		// Matches Chromium AccessProxyRoute's fixed Basic realm ("proxy").
+		extra = "Proxy-Authenticate: Basic realm=\"proxy\"\r\n"
 	}
 	_, err := fmt.Fprintf(output, "HTTP/1.1 %d %s\r\n%sConnection: close\r\nContent-Length: 0\r\n\r\n",
-		status, http.StatusText(status), allow)
+		status, http.StatusText(status), extra)
 	return err
 }
