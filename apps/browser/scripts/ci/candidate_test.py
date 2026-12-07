@@ -2385,7 +2385,6 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
         upgrade = workflow.split('\n  mac-upgrade-pr:', 1)[1].split('\n  mac-upstream-validation:', 1)[0]
         guard = "if: steps.credentials.outputs.ready == 'true' && needs.monitor.outputs.mac_update == 'true'"
         credentials, write_path = upgrade.split(f"      - {guard}", 1)
-        preflight = textwrap.dedent(credentials.split('        run: |\n', 1)[1])
         self.assertNotIn('needs.monitor.outputs.mac_update', credentials)
         self.assertIn("github.repository == 'gcsagroup/aegis-browser'", credentials)
         self.assertIn("github.ref == 'refs/heads/main'", credentials)
@@ -2394,6 +2393,13 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             self.assertIn(guard, write_path.split(step, 1)[0].rsplit('\n      -', 1)[-1])
         self.assertIn("needs.mac-upgrade-pr.outputs.changed == 'true'",
                       workflow.split('\n  mac-upstream-validation:', 1)[1])
+
+    @unittest.skipUnless(os.name == 'posix', 'The Ubuntu workflow credential preflight requires POSIX Bash')
+    def test_upstream_mac_app_credential_preflight(self):
+        workflow = (ci.ROOT / '.github/workflows/chromium-upstream.yml').read_text(encoding='utf-8')
+        credentials = workflow.split('\n  mac-upgrade-pr:', 1)[1].split('\n      - id: credentials\n', 1)[1]
+        script = credentials.split('        run: |\n', 1)[1].split('\n      - ', 1)[0]
+        preflight = textwrap.dedent(script)
         for app_id, has_key, status, output in (
             ('', 'false', 0, 'ready=false\n'),
             ('123', 'false', 1, ''),
@@ -2407,7 +2413,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 result = subprocess.run(['bash', '-e', '-c', preflight], encoding='utf-8', capture_output=True,
                                         env={**os.environ, 'APP_ID': app_id, 'HAS_PRIVATE_KEY': has_key,
                                              'GITHUB_OUTPUT': str(outputs), 'GITHUB_STEP_SUMMARY': str(summary)})
-                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
                 self.assertEqual(outputs.read_text(encoding='utf-8'), output)
                 if output == 'ready=false\n':
                     self.assertIn('Mac 自动更新尚未配置', summary.read_text(encoding='utf-8'))
