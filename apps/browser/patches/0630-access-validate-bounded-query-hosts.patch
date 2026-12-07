@@ -1,0 +1,333 @@
+From 628a0eba8595d4cf2844362b4d6ed45b2fb89299 Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:02:11 +0800
+Subject: [PATCH] Validate and bound query targets before collecting hosts
+
+---
+ .../browser/aegis/access/access_core_log.cc   | 153 ++++++++++--------
+ .../aegis/access/access_core_log_unittest.cc  |  41 +++++
+ 2 files changed, 124 insertions(+), 70 deletions(-)
+
+diff --git a/chrome/browser/aegis/access/access_core_log.cc b/chrome/browser/aegis/access/access_core_log.cc
+index 381cf9f47cc8bb3cca859c84bb7ce1d9da576b6d..2f9e07bc1c0441322ced5ab4c50deb7e265328d1 100644
+--- a/chrome/browser/aegis/access/access_core_log.cc
++++ b/chrome/browser/aegis/access/access_core_log.cc
+@@ -672,13 +672,7 @@ class ProtectedValues {
+       if (const auto authority = ExplicitQueryAuthority(trimmed)) {
+         const size_t offset =
+             decoded.find(trimmed) + (authority->data() - trimmed.data());
+-        const auto raw_authority =
+-            raw.substr(PrefixBeforeDecodedOffset(raw, offset).size());
+-        if (WithoutTargetTransport(trimmed).starts_with("//")) {
+-          return PrefixBeforeDecodedOffset(
+-              raw_authority, authority->find_first_of("/?#\\"));
+-        }
+-        return raw_authority;
++        return raw.substr(PrefixBeforeDecodedOffset(raw, offset).size());
+       }
+     }
+     return std::nullopt;
+@@ -688,7 +682,7 @@ class ProtectedValues {
+                      std::string_view decoded,
+                      std::string_view form_decoded) {
+     const auto raw_literal = AddQueryLiteral(encoded);
+-    const auto decoded_literal = AddQueryLiteral(decoded);
++    AddQueryLiteral(decoded);
+     const auto form_literal = AddQueryLiteral(form_decoded);
+     std::string_view raw = raw_literal;
+     while (raw.starts_with("%20"))
+@@ -707,19 +701,34 @@ class ProtectedValues {
+         form_decoded != decoded && AddBracketedQueryHost(form_decoded, encoded);
+     if (decoded_bracketed || form_bracketed)
+       return;
+-    const auto bare_token = raw_token.substr(0, raw_token.find("%20"));
+-    const auto interpreted =
+-        TrimEndpointWhitespace(base::UnescapeBinaryURLComponent(bare_token));
+-    AddQueryTarget(bare_token, CanDeriveBareEndpoint(interpreted));
+-    const std::string_view decoded_candidates[] = {decoded_literal,
+-                                                   form_literal};
+-    for (auto value : decoded_candidates) {
+-      const auto target = value.substr(0, value.find(' '));
+-      AddQueryTarget(target, CanDeriveBareEndpoint(target));
+-    }
++    AddBareQueryTarget(encoded, form_decoded, form_literal);
++  }
++
++  void AddBareQueryTarget(std::string_view encoded,
++                          std::string_view form_decoded,
++                          std::string_view trimmed) {
++    const auto target = trimmed.substr(0, trimmed.find(' '));
++    if (target.empty() || !CanDeriveBareEndpoint(target))
++      return;
++    const auto offset = form_decoded.find(trimmed);
++    const auto raw_end = PrefixBeforeDecodedOffset(encoded, offset + target.size());
++    const auto raw_target =
++        raw_end.substr(PrefixBeforeDecodedOffset(encoded, offset).size());
++    AddQueryTarget(target);
++    AddQueryTarget(raw_target);
++    if (WithoutTargetTransport(target).starts_with('[') ||
++        raw_target.find_first_of("/?#\\") != raw_target.npos)
++      return;
++    const auto literal_userinfo = raw_target.rfind('@');
++    if (literal_userinfo == raw_target.npos)
++      return;
++    const auto endpoint = base::UnescapeBinaryURLComponent(
++        raw_target.substr(literal_userinfo + 1),
++        base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
++    AddQueryTarget(endpoint);
+   }
+ 
+-  void AddQueryTarget(std::string_view value, bool allow_bare_endpoint) {
++  void AddQueryTarget(std::string_view value) {
+     const auto unprefixed = WithoutTargetTransport(value);
+     // A numeric suffix can be the port of a bare host named tcp or udp.
+     const bool has_transport_prefix =
+@@ -727,34 +736,12 @@ class ProtectedValues {
+         !std::ranges::all_of(unprefixed, base::IsAsciiDigit<char>);
+     if (has_transport_prefix)
+       value = unprefixed;
+-    if (value.empty() || exhausted_)
++    if (value.empty() || exhausted_ ||
++        value.find_first_of(" /?#\\") != value.npos)
+       return;
+     if (AddIpHost(value))
+       return;
+-    const bool relative_authority = value.starts_with("//");
+-    const GURL normalized(relative_authority ? "https:" + std::string(value)
+-                                             : std::string(value));
+-    if (allow_bare_endpoint && value.find_first_of("/?#\\") == value.npos) {
+-      AddBareEndpointHost(value);
+-    }
+-    // A query value can name any URL authority, regardless of the scheme.
+-    if (normalized.has_host())
+-      AddHost(normalized.host());
+-    if (relative_authority) {
+-      value.remove_prefix(2);
+-    } else {
+-      if (!normalized.has_scheme())
+-        return;
+-      const size_t scheme_length = normalized.scheme().size();
+-      if (value.size() < scheme_length ||
+-          !value.substr(scheme_length).starts_with("://")) {
+-        return;
+-      }
+-      value.remove_prefix(scheme_length + 3);
+-    }
+-    // A malformed port or a non-special URL scheme can prevent standard
+-    // host canonicalization. Extract the authority using the log's grammar.
+-    AddAuthorityHost(value.substr(0, value.find_first_of("/?#\\")));
++    AddBareEndpointHost(value);
+   }
+ 
+   static bool CanDeriveBareEndpoint(std::string_view value) {
+@@ -772,6 +759,14 @@ class ProtectedValues {
+                      value.find("%20")});
+   }
+ 
++  static bool IsQueryHost(std::string_view host) {
++    if (host.empty() || host.find_first_of(" /?#\\@[]") != host.npos)
++      return false;
++    if (host.find(':') != host.npos)
++      return ParseQueryIpHost(host).has_value();
++    return GURL("https://" + std::string(host)).is_valid();
++  }
++
+   static std::optional<size_t> BracketedQueryEndpointEnd(
+       std::string_view value) {
+     if (!value.starts_with('['))
+@@ -780,9 +775,7 @@ class ProtectedValues {
+     if (close >= value.find_first_of("/?#\\"))
+       return std::nullopt;
+     const auto host = TrimEndpointWhitespace(value.substr(1, close - 1));
+-    if (host.empty() || host.find_first_of("@[]") != host.npos)
+-      return std::nullopt;
+-    if (host.find(':') != host.npos && !ParseQueryIpHost(host))
++    if (!IsQueryHost(host))
+       return std::nullopt;
+     const auto suffix = value.substr(close + 1);
+     const auto port = suffix.substr(0, QueryEndpointEnd(suffix));
+@@ -806,9 +799,17 @@ class ProtectedValues {
+         final_userinfo != value.npos) {
+       value.remove_prefix(final_userinfo + 1);
+     }
+-    if (value.starts_with('[') && !BracketedQueryEndpointEnd(value))
++    if (value.starts_with('['))
++      return BracketedQueryEndpointEnd(value) ? value : std::string_view();
++    if (ParseQueryIpHost(value))
++      return value;
++    const auto port = value.find(':');
++    const auto host = value.substr(0, port);
++    if (!IsQueryHost(host))
+       return {};
+-    return value;
++    return port == value.npos || ValidOptionalPort(value.substr(port))
++               ? value
++               : host;
+   }
+ 
+   static std::string_view SelectQueryEndpoint(std::string_view raw,
+@@ -817,6 +818,13 @@ class ProtectedValues {
+       return decoded.substr(0, *end);
+ 
+     const auto userinfo = decoded.find('@');
++    if (userinfo == decoded.npos)
++      return BoundQueryEndpoint(decoded);
++    if (QueryEndpointEnd(decoded) < userinfo) {
++      const auto endpoint = BoundQueryEndpoint(decoded);
++      if (endpoint.find_first_of(".:") != endpoint.npos)
++        return endpoint;
++    }
+     if (userinfo < decoded.find_first_of("/?#\\")) {
+       const auto endpoint = BoundQueryEndpoint(decoded.substr(userinfo + 1));
+       if (!endpoint.empty())
+@@ -825,7 +833,7 @@ class ProtectedValues {
+ 
+     // Escaped separators in genuine userinfo can look like a path after
+     // decoding. Consult the literal separator if the decoded span is absent.
+-    const auto literal = raw.find('@');
++    const auto literal = raw.rfind('@');
+     if (literal != raw.npos) {
+       const auto offset =
+           base::UnescapeBinaryURLComponent(raw.substr(0, literal)).size();
+@@ -838,7 +846,13 @@ class ProtectedValues {
+     raw = raw.substr(0, raw.find_first_of("/?#\\"));
+     const auto decoded = base::UnescapeBinaryURLComponent(
+         raw, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
+-    const auto authority = SelectQueryEndpoint(raw, decoded);
++    const auto trimmed = TrimEndpointWhitespace(decoded);
++    if (trimmed.empty())
++      return;
++    const auto start = decoded.find(trimmed);
++    const auto authority = SelectQueryEndpoint(
++        raw.substr(PrefixBeforeDecodedOffset(raw, start).size()),
++        std::string_view(decoded).substr(start, trimmed.size()));
+     if (authority.empty())
+       return;
+     AddAuthorityHost(authority);
+@@ -902,46 +916,48 @@ class ProtectedValues {
+     if (!ValidOptionalPort(suffix.substr(0, space)))
+       return false;
+     const auto host = endpoint.substr(0, close + 1);
+-    if (host.find_first_of("/?#\\") != host.npos)
+-      return false;
+     if (encoded) {
++      if (!BracketedQueryEndpointEnd(host))
++        return false;
+       AddAuthorityHost(host);
+       return true;
+     }
+     const auto decoded_host = base::UnescapeBinaryURLComponent(host);
+     const auto form_host = base::UnescapeBinaryURLComponent(
+         host, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
+-    if (decoded_host.find_first_of("/?#\\") != decoded_host.npos ||
+-        form_host.find_first_of("/?#\\") != form_host.npos) {
++    const bool valid_host = BracketedQueryEndpointEnd(host).has_value();
++    const bool valid_decoded =
++        BracketedQueryEndpointEnd(decoded_host).has_value();
++    const bool valid_form = BracketedQueryEndpointEnd(form_host).has_value();
++    if (!valid_host && !valid_decoded && !valid_form)
+       return false;
+-    }
+-    AddAuthorityHost(host);
+-    if (decoded_host != host)
++    if (valid_host)
++      AddAuthorityHost(host);
++    if (valid_decoded && decoded_host != host)
+       AddAuthorityHost(decoded_host);
+-    if (form_host != decoded_host)
++    if (valid_form && form_host != decoded_host)
+       AddAuthorityHost(form_host);
+     return true;
+   }
+ 
+   void AddBareEndpointHost(std::string_view authority) {
+-    const auto userinfo = authority.rfind('@');
++    const auto userinfo =
++        authority.starts_with('[') ? authority.npos : authority.rfind('@');
+     const auto endpoint = userinfo == authority.npos
+                               ? authority
+                               : authority.substr(userinfo + 1);
+     if (endpoint.starts_with('[')) {
+-      const auto close = endpoint.find(']');
+-      if (close == endpoint.npos ||
+-          !ValidOptionalPort(endpoint.substr(close + 1))) {
++      if (!BracketedQueryEndpointEnd(endpoint))
+         return;
+-      }
+     } else {
+       const auto separator = endpoint.find(':');
+-      if (separator != endpoint.npos &&
+-          !ValidOptionalPort(endpoint.substr(separator))) {
++      if (!IsQueryHost(endpoint.substr(0, separator)) ||
++          (separator != endpoint.npos &&
++           !ValidOptionalPort(endpoint.substr(separator)))) {
+         return;
+       }
+     }
+-    AddAuthorityHost(authority);
++    AddAuthorityHost(endpoint);
+   }
+ 
+   static std::optional<net::IPAddress> ParseQueryIpHost(std::string_view value) {
+@@ -964,9 +980,6 @@ class ProtectedValues {
+   }
+ 
+   void AddAuthorityHost(std::string_view authority) {
+-    const auto userinfo = authority.rfind('@');
+-    if (userinfo != authority.npos)
+-      authority.remove_prefix(userinfo + 1);
+     const GURL as_endpoint("https://" + std::string(authority));
+     if (as_endpoint.has_host())
+       AddHost(as_endpoint.host());
+diff --git a/chrome/browser/aegis/access/access_core_log_unittest.cc b/chrome/browser/aegis/access/access_core_log_unittest.cc
+index 3e100ff688397af4f161a1811876c8452e2efa7c..ad3674ab5de4b01b19ff270fa8917e038d67dbd3 100644
+--- a/chrome/browser/aegis/access/access_core_log_unittest.cc
++++ b/chrome/browser/aegis/access/access_core_log_unittest.cc
+@@ -501,6 +501,47 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
+   EXPECT_EQ(log.Snapshot().find("192.0.2.1"), std::string::npos);
+ }
+ 
++TEST(AccessCoreLogTest, DerivesHostsFromBoundedQueryAuthorities) {
++  struct Case {
++    std::string_view value;
++    std::string_view protected_host;
++    std::string_view unrelated_host;
++  };
++  constexpr Case cases[] = {
++      {"https://team%40%3A443%2Faccount@hostless-prefix.example/path",
++       "hostless-prefix.example", "team"},
++      {"https://%5Bteam%20role%5D%2Faccount@bracket-label.example",
++       "bracket-label.example", "team"},
++      {"https://team@%2Faccount@multiple-delimiter.example/path",
++       "multiple-delimiter.example", "account"},
++      {"%2F%2Fteam%40%2Faccount@network-recovery.example",
++       "network-recovery.example", "account"},
++      {"%2F%2Fnetwork-origin.example%2Fcontact@network-suffix.example",
++       "network-origin.example", "network-suffix.example"},
++      {"account%2Fteam@encoded-port.example:8%34", "encoded-port.example",
++       "account"},
++      {"https://url-with-note.example:443+contact%40note.example",
++       "url-with-note.example", "note.example"},
++      {"user@bare-with-note.example:443+contact@note.example",
++       "bare-with-note.example", "note.example"},
++      {"https://[unicode-trim.example]:443%C2%A0", "unicode-trim.example", "["},
++      {"[memo@opaque-bracket.example:443]", "", "opaque-bracket.example"},
++      {"https:8443", "https", "0.0.32.251"},
++  };
++  for (const auto& test : cases) {
++    SCOPED_TRACE(test.value);
++    base::DictValue outbound;
++    outbound.SetByDottedPath("streamSettings.network", "ws");
++    outbound.SetByDottedPath("streamSettings.wsSettings.path",
++                             "/ws?peer=" + std::string(test.value));
++    std::vector<std::string> values;
++    ASSERT_TRUE(CollectAccessCoreLogProtectedValues(outbound, values));
++    if (!test.protected_host.empty())
++      EXPECT_TRUE(HasDestinationRedactor(values, test.protected_host));
++    EXPECT_FALSE(HasDestinationRedactor(values, test.unrelated_host));
++  }
++}
++
+ TEST(AccessCoreLogTest, SkipsRealityControlsConsumedByXray) {
+   base::DictValue outbound;
+   outbound.SetByDottedPath("streamSettings.security", "reality");

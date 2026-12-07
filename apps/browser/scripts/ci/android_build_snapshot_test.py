@@ -256,7 +256,7 @@ class SnapshotTests(unittest.TestCase):
                      'commit', '--no-gpg-sign', '-qm', subject)
         return snapshot_git(repository, 'rev-parse', 'HEAD').decode().strip()
 
-    def cli_patch_source(self, source, patches, version):
+    def cli_patch_source(self, source, patches, version, *, android_version_header=None):
         v8 = source / 'v8'
         v8.mkdir(parents=True)
         for repository in (source, v8):
@@ -269,6 +269,10 @@ class SnapshotTests(unittest.TestCase):
         (source / '.gitignore').write_text('\n'.join(ignored) + '\n')
         base = self.cli_commit(source, 'base')
         snapshot_git(source, 'tag', version)
+        if android_version_header is not None:
+            header = source / 'chrome/browser/ui/webui/help/aegis_github_update.h'
+            header.parent.mkdir(parents=True)
+            header.write_text(android_version_header, encoding='utf-8')
         for repository, directory, label in ((source, patches, 'Chromium'), (v8, patches / 'v8', 'V8')):
             (repository / 'BUILD.gn').write_text(f'{version} {label} patch\n')
             self.cli_commit(repository, f'{label} patch')
@@ -338,7 +342,12 @@ class SnapshotTests(unittest.TestCase):
             job.mkdir(mode=0o700)
             source = job / 'src'
             version = '158.0.8127.92'
-            base = self.cli_patch_source(source, browser / 'patches-android', version)
+            product_version = '7.5.0.346'
+            version_name = 'Ver 7.5 (346)'
+            version_code = 2007000346
+            base = self.cli_patch_source(
+                source, browser / 'patches-android', version,
+                android_version_header=f'constexpr char kProductVersion[] = "{product_version}";\n// {version_name}\n')
             generated = write_generated_files(job)
             output = site / 'src/out/AegisAndroid-2'
             private_out = source / 'out' / output.name
@@ -350,7 +359,10 @@ class SnapshotTests(unittest.TestCase):
                 archive.writestr('synthetic', 'retained private artifact')
             public_apk.write_bytes(b'stale public artifact')
             args_template = browser / 'args/aegis-android.gn'
-            args_template.write_text('target_os = "android"\ntarget_cpu = "arm64"\n')
+            args_template.write_text(
+                'target_os = "android"\ntarget_cpu = "arm64"\n'
+                f'android_override_version_name = "{version_name}"\n'
+                f'android_override_version_code = "{version_code}"\n', encoding='utf-8')
             args = private_out / 'args.gn'
             shutil.copyfile(args_template, args)
             (private_out / 'build.ninja').write_text('# synthetic retained build graph\n')
@@ -396,6 +408,14 @@ class SnapshotTests(unittest.TestCase):
             tool(gn, 'if [ "$1" = format ]; then exec cat; fi\necho "GN fixture"')
             ninja = source / 'third_party/ninja/ninja'
             tool(ninja, 'echo "Ninja fixture"')
+            aapt = source / 'third_party/android_build_tools/aapt2/cipd/aapt2'
+            tool(aapt, textwrap.dedent(f"""\
+                set -eu
+                [ "$#" -eq 3 ] && [ "$1" = dump ] && [ "$2" = badging ] && [ -f "$3" ] || exit 2
+                cat <<'BADGING'
+                package: name='com.gcsa.aegis' versionCode='{version_code}' versionName='{version_name}'
+                native-code: 'arm64-v8a'
+                BADGING"""))
             compiler = source / 'third_party/llvm-build/Release+Asserts'
             tool(compiler / 'bin/clang', 'echo "Clang fixture"')
             tool(compiler / 'bin/ld.lld', 'echo "LLD fixture"')
@@ -405,7 +425,7 @@ class SnapshotTests(unittest.TestCase):
             (dependency / 'README').write_text('Pinned fixture dependency')
             dependency_head = self.cli_commit(dependency, 'dependency')
             pins, packages = {}, []
-            for name, binary in (('gn', gn), ('ninja', ninja)):
+            for name, binary in (('gn', gn), ('aapt2', aapt), ('ninja', ninja)):
                 destination = binary.parent.relative_to(job).as_posix()
                 package = 'fixture/' + name
                 instance = base64.urlsafe_b64encode(hashlib.sha256(binary.read_bytes()).digest() + b'\x02').decode()
@@ -565,6 +585,23 @@ class SnapshotTests(unittest.TestCase):
                 identity = json.loads(identity_path.read_bytes())
                 self.assertEqual(identity['source']['root']['sha'], product_head)
                 self.assertEqual(identity['source']['privateAndroid']['inputSealSha256'], snapshots.receipt_digest(inputs))
+                named_apk = f'GCSA-aegis-{product_version}-chromium-{version}-android-arm64.apk'
+                self.assertEqual((dest / named_apk).read_bytes(), apk.read_bytes())
+                for entry in identity['artifacts']:
+                    self.assertEqual(entry['androidManifest'], {
+                        'applicationId': 'com.gcsa.aegis', 'versionName': version_name,
+                        'versionCode': version_code, 'abi': 'arm64-v8a',
+                    })
+
+            actual_aapt = aapt.read_bytes()
+            aapt.write_bytes(b'tampered aapt2')
+            try:
+                dest = distribution / 'tampered-aapt-dist'
+                package(previous, dest, 'Private CIPD payload changed')
+                self.assertFalse(dest.exists())
+            finally:
+                aapt.write_bytes(actual_aapt)
+
             package(previous, donor / 'out/new-dist', 'DIST_DIR must not overlap')
             self.assertFalse((donor / 'out/new-dist').exists())
             self.assertEqual(public_apk.read_bytes(), b'stale public artifact')

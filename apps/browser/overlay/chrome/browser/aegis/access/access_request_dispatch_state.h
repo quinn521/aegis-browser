@@ -25,6 +25,7 @@ struct AccessBlockAndCancelResult {
       aegis_access::RequestOwnershipStatus::kInvalidCancellationSelector;
   size_t matched_requests = 0;
   size_t terminated_requests = 0;
+  size_t pending_requests = 0;
 };
 
 struct AccessPolicyBarrierReleaseResult {

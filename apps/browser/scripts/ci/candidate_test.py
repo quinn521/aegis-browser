@@ -1,4 +1,5 @@
 """验证版本、补丁、平台隔离和产物验收约束。"""
+from functools import partial
 import hashlib
 import importlib.util
 import inspect
@@ -248,6 +249,7 @@ finally:
             (wrong_site / '.gclient').touch()
             ci.write_json(evidence / 'upstream/latest.json', {})
             commit, chromium_tree, v8_tree = 'a' * 40, 'b' * 40, 'c' * 40
+            change_artifact = False
 
             def git(repo, *args):
                 if args[0] == 'status':
@@ -265,11 +267,17 @@ finally:
                     (out / 'apks').mkdir()
                     (out / 'apks/ChromePublic.apk').write_bytes(b'candidate fixture')
                 if log.name == 'acceptance.log':
-                    log.write_text('fixture acceptance')
-                    baseline = json.loads((evidence / 'feature-baseline.json').read_bytes())
-                    ci.write_json(evidence / 'acceptance.json', {
+                    runtime = Path(command[command.index('--evidence') + 1])
+                    (runtime / 'device.log').write_text('fixture acceptance')
+                    baseline = json.loads(Path(command[command.index('--baseline') + 1]).read_bytes())
+                    self.assertEqual(baseline['platform'], 'android-arm64')
+                    self.assertEqual(baseline['nativeTargets'], ['chrome_public_apk', 'aegis_agent_core_unittests'])
+                    ci.write_json(Path(command[command.index('--receipt') + 1]), {
                         **baseline, 'runId': 'local-1', 'artifactSha256': ci.sha256(evidence / 'candidate.apk'),
-                        'checks': dict.fromkeys(ci.REQUIRED_CHECKS, 'passed'), 'evidenceFiles': [log.name]})
+                        'checks': dict.fromkeys(ci.REQUIRED_CHECKS, 'passed'),
+                        'evidenceFiles': ['device.log'], 'featureChecks': {}})
+                    if change_artifact:
+                        (evidence / 'candidate.apk').write_bytes(b'changed during acceptance')
 
             with (patch.dict(ci.os.environ, {'CHROMIUM_ROOT': str(site),
                                             'AEGIS_CI_CONFIG': config,
@@ -284,7 +292,7 @@ finally:
                   patch.object(ci, 'candidate_pin', return_value=({'commit': commit}, root)),
                   patch.object(ci, 'verify_repository_indexes'),
                   patch.object(ci, 'apply_if_base') as apply,
-                  patch.object(ci, 'verify_tree', side_effect=[chromium_tree, v8_tree]),
+                  patch.object(ci, 'verify_tree', side_effect=[chromium_tree, v8_tree]) as replay,
                   patch.object(ci, 'run', side_effect=run) as invoke,
                   patch.object(ci.shutil, 'disk_usage', return_value=SimpleNamespace(free=200 * 1024**3))):
                 with (patch.dict(ci.os.environ, {'CHROMIUM_ROOT': str(wrong_site)}),
@@ -347,11 +355,25 @@ finally:
                 result = json.loads((evidence / 'result.json').read_bytes())
                 self.assertEqual(result['status'], 'candidate_validated')
                 self.assertEqual(result['artifactSha256'], ci.sha256(evidence / 'candidate.apk'))
+                raw = evidence / result['runtimeReceipt']['file']
+                self.assertEqual(result['runtimeReceipt']['sha256'], ci.sha256(raw))
+                accepted = json.loads((evidence / 'acceptance.json').read_bytes())
+                self.assertEqual(evidence / accepted['evidenceFiles'][0], raw.parent / 'device.log')
                 self.assertEqual((evidence / 'candidate.apk').read_bytes(), b'candidate fixture')
                 self.assertEqual((formal / 'apks/ChromePublic.apk').read_bytes(), b'formal fixture')
                 self.assertEqual((formal / 'build.ninja').read_text(), 'formal graph')
                 self.assertEqual((formal / 'args.gn').read_text(), 'formal args')
                 self.assertIn('use_siso = false', (out / 'args.gn').read_text())
+
+                change_artifact = True
+                number.return_value = ('1.0.0.9', 9)
+                replay.side_effect = [chromium_tree, v8_tree]
+                with self.assertRaisesRegex(ValueError, '候选产物在验收期间发生变化'):
+                    ci.build('android', evidence)
+                self.assertFalse((evidence / 'acceptance.json').exists())
+                archived, = evidence.glob('acceptance-*/previous-acceptance.json')
+                self.assertEqual(json.loads(archived.read_bytes()), accepted)
+                self.assertEqual(json.loads((evidence / 'result.json').read_bytes())['status'], 'failed')
 
     @unittest.skipUnless(ci.os.name == 'posix', 'Android candidate subprocess environment')
     def test_android_build_tools_preserve_the_private_python_payload(self):
@@ -665,11 +687,16 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     (out / 'apks').mkdir()
                     (out / 'apks/ChromePublic.apk').write_bytes(b'synthetic APK')
                 if log.name == 'acceptance.log':
-                    log.write_text('synthetic acceptance')
-                    baseline = json.loads((evidence / 'feature-baseline.json').read_bytes())
-                    ci.write_json(evidence / 'acceptance.json', {
+                    self.assertEqual(options['site_fd'], 8)
+                    runtime = Path(command[command.index('--evidence') + 1])
+                    (runtime / 'device.log').write_text('synthetic acceptance')
+                    baseline = json.loads(Path(command[command.index('--baseline') + 1]).read_bytes())
+                    self.assertEqual(baseline['platform'], 'android-arm64')
+                    self.assertEqual(baseline['nativeTargets'], ['chrome_public_apk', 'aegis_agent_core_unittests'])
+                    ci.write_json(Path(command[command.index('--receipt') + 1]), {
                         **baseline, 'runId': 'local-1', 'artifactSha256': ci.sha256(evidence / 'candidate.apk'),
-                        'checks': dict.fromkeys(ci.REQUIRED_CHECKS, 'passed'), 'evidenceFiles': [log.name]})
+                        'checks': dict.fromkeys(ci.REQUIRED_CHECKS, 'passed'),
+                        'evidenceFiles': ['device.log'], 'featureChecks': {}})
 
             def git(repo, *args):
                 if args[0] == 'status':
@@ -824,6 +851,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 ci.os.waitpid(int(child_pid.read_text()), ci.os.WNOHANG)
 
     def test_desktop_stages_monitor_the_volume_they_write(self):
+        gesture = next(f for f in ci.contract.load(ci.BROWSER)[0]['features'] if f['id'] == 'MouseGestures')
         for name, upstream in (('mac', False), ('mac', True), ('windows', False)):
             with self.subTest(platform=name, upstream=upstream), tempfile.TemporaryDirectory() as directory:
                 site = Path(directory).resolve()
@@ -839,6 +867,8 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
 
                 def invoke(command, cwd, log, disk_path, minimum, **_):
                     monitored[log.name] = disk_path
+                    if log.name == 'build.log':
+                        self.assertEqual(command[-2:], gesture['nativeTargets'])
                     if log.name == 'package.log':
                         Path(command[-1]).write_bytes(b'fixture')
 
@@ -852,7 +882,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                       patch.object(ci, 'read_build_config', return_value={'sourceRoot': str(src)}),
                       patch.object(ci, 'git', side_effect=git), patch.object(ci, 'apply_if_base'),
                       patch.object(ci, 'verify_tree', return_value='d' * 40),
-                      patch.object(ci.contract, 'load', return_value=({'features': []}, 'digest')),
+                      patch.object(ci.contract, 'load', return_value=({'features': [gesture]}, 'digest')),
                       patch.object(ci, 'candidate_pin', return_value=({'commit': 'a' * 40}, site)),
                       patch.object(ci.platform, 'system', return_value=ci.PLATFORMS[name][1]),
                       patch.object(ci.platform, 'machine', return_value=sorted(ci.PLATFORMS[name][2])[0]),
@@ -860,13 +890,62 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                       patch.object(ci, 'mac_product_version', return_value=('1.0.0.1', 1)),
                       patch.object(ci.shutil, 'disk_usage', side_effect=disk_usage),
                       patch.object(ci, 'run', side_effect=invoke),
+                      patch.object(ci, 'run_gesture_tests', return_value={'executed': 1}) as gestures,
                       self.assertRaisesRegex(ValueError, '未配置真实运行验收命令')):
                     ci.build(name, evidence, mac_upstream=upstream)
+                gestures.assert_called_once_with(gesture, name, src, out, evidence, 100)
+                self.assertEqual(json.loads((evidence / 'result.json').read_bytes())['gestureTests'], {'executed': 1})
                 for target in ('aegis_agent_core_unittests', 'aegis_github_update_unittests'):
                     self.assertEqual(monitored[target + '.log'], out)
                 if name == 'mac':
                     self.assertEqual(monitored['candidate-sign-0.log' if upstream else 'gcsa-sign.log'], out)
                     self.assertEqual(monitored['package.log'], evidence)
+
+    def test_native_targets_follow_platform_and_deduplicate_shared_binaries(self):
+        features = ci.contract.load(ci.BROWSER)[0]['features']
+        mac, win, android = (ci.build_targets(name, features) for name in ('mac', 'windows', 'android'))
+        for desktop in (mac, win):
+            self.assertIn('aegis_gesture_unittests', desktop)
+            self.assertEqual(desktop.count('interactive_ui_tests'), 1)
+        self.assertNotIn('aegis_gesture_unittests', android)
+        self.assertIn('aegis_uninstall_view_unittests', win)
+        self.assertNotIn('aegis_uninstall_view_unittests', mac)
+        self.assertIn('access_internal_test_core_mac_unittests', mac)
+        self.assertNotIn('access_internal_test_core_mac_unittests', win)
+        future = [{'id': 'next', 'platforms': ['android-arm64'], 'nativeTargets': ['new_unittests']}]
+        self.assertIn('new_unittests', ci.build_targets('android', future))
+
+    def test_gesture_summary_requires_all_selected_cases_once(self):
+        case = 'AegisGestureSettingsTest.Practice'
+        for attempts in ([], [{'status': 'SKIPPED'}], [{'status': 'FAILURE'}, {'status': 'SUCCESS'}]):
+            with self.subTest(attempts=attempts), self.assertRaises(ValueError):
+                ci.gesture_cases({'all_tests': [case], 'per_iteration_data': [{case: attempts}]}, ['*'])
+        with self.assertRaisesRegex(ValueError, '执行不完整'):
+            ci.gesture_cases({'all_tests': [case], 'per_iteration_data': [{}]}, ['*'])
+
+    def test_gesture_invocation_needs_fresh_output_and_both_pdf_modes(self):
+        feature = next(f for f in ci.contract.load(ci.BROWSER)[0]['features'] if f['id'] == 'MouseGestures')
+        unit = ['AegisGestureRecognizerTest.Click', 'AegisGestureSettingsTest.Practice']
+        ui = ['AegisGestureBrowserTest.Menu', 'AllPdfModes/AegisGesturePdfTest.Pages/0']
+        def emit(argv, cwd, log, source, minimum):
+            self.assertIn('--test-launcher-jobs=1', argv)
+            self.assertIn('--test-launcher-retry-limit=0', argv)
+            tests = unit if Path(argv[0]).stem == 'aegis_gesture_unittests' else ui
+            path = Path(next(a.split('=', 1)[1] for a in argv if str(a).startswith('--test-launcher-summary-output=')))
+            path.write_text(json.dumps({'all_tests': tests, 'per_iteration_data': [
+                {case: [{'status': 'SUCCESS'}] for case in tests}]}), encoding='utf-8')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(ci, 'run', side_effect=emit):
+                with self.assertRaisesRegex(ValueError, 'GuestView 或 OOPIF'):
+                    ci.run_gesture_tests(feature, 'windows', root, root, root, 0)
+                ui.append('AllPdfModes/AegisGesturePdfTest.Pages/1')
+                verified = ci.run_gesture_tests(feature, 'mac', root, root, root, 0)
+                self.assertEqual(verified['executed'], 5)
+                for row in verified['summaries'].values():
+                    self.assertEqual(row['sha256'], ci.sha256(root / row['file']))
+            with patch.object(ci, 'run'), self.assertRaises(FileNotFoundError):
+                ci.run_gesture_tests(feature, 'mac', root, root, root, 0)
 
     def test_candidate_workflow_routes_to_supported_host_architectures(self):
         workflow = (ci.ROOT / '.github/workflows/chromium-candidate.yml').read_text(encoding='utf-8')
@@ -2233,7 +2312,8 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                         ci.build('android', evidence)
 
                 validate_version.assert_called_once_with(
-                    source, browser, 0, enforce_history=True, platform='android', android_args=template)
+                    source, browser, 0, enforce_history=True, platform='android', android_args=template,
+                    android_patches=browser / 'patches')
                 self.assertEqual((evidence / 'gn-profile-input.gn').read_bytes(), template.encode())
                 self.assertEqual((evidence / verifier.name).read_bytes(), verifier_contents)
                 if (source / 'generated-args.gn').exists():
@@ -2682,6 +2762,121 @@ deps = {{
                 with self.assertRaisesRegex(ValueError, 'differ from the pinned checkout'):
                     ci.verify_android_private_deps(
                         job, admission=admission, browser=browser, product_commit=product_commit)
+
+
+class RuntimeAcceptanceTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.src = self.root / 'src'
+        self.src.mkdir()
+        self.artifact = self.root / 'candidate.zip'
+        self.artifact.write_bytes(b'package fixture')
+        self.result = {'runId': 'local-1', 'artifactSha256': ci.sha256(self.artifact)}
+        self.baseline = {
+            'productCommit': 'product', 'productVersion': '1.0.0.1',
+            'sourceTree': 'chromium', 'v8Tree': 'v8', 'featureContractSha256': 'contract',
+            'platform': 'mac-arm64',
+        }
+        self.features = {'features': [{'id': 'example', 'platforms': list(ci.RELEASE_PLATFORM.values())}]}
+        self.receipt = {**self.baseline, **self.result, 'checks': dict.fromkeys(ci.REQUIRED_CHECKS, 'passed'),
+                        'evidenceFiles': ['runtime.log']}
+        self.command = [sys.executable, str(self.root / 'wrapper.py')]
+
+    def invoke(self, **options):
+        ci.write_json(self.root / 'feature-baseline.json', self.baseline)
+        return ci.collect_runtime_receipt(self.command, self.artifact, self.src, self.src,
+                                          self.root, 0, self.result, self.baseline, self.features, **options)
+
+    def emit(self, argv, *_args, log_name='runtime.log', **_kwargs):
+        directory = Path(argv[argv.index('--evidence') + 1])
+        log = directory / log_name
+        log.write_text('fixture executed')
+        output = {**self.receipt, 'featureChecks': {'example': {
+            'file': log.name, 'sha256': ci.sha256(log), 'status': 'passed', 'executed': 1}}}
+        ci.write_json(Path(argv[argv.index('--receipt') + 1]), output)
+
+    def test_fresh_evidence_and_preserved_raw_receipt_for_each_platform(self):
+        for platform in ci.RELEASE_PLATFORM.values():
+            with self.subTest(platform=platform), patch.object(ci, 'run', side_effect=self.emit):
+                self.baseline['platform'] = platform
+                summary = self.invoke()
+                path = self.root / self.result['runtimeReceipt']['file']
+                self.assertEqual(ci.sha256(path), self.result['runtimeReceipt']['sha256'])
+                self.assertEqual(json.loads(path.read_text())['evidenceFiles'], ['runtime.log'])
+                ci.contract.validate_features(summary, self.features, 'contract', platform, self.root)
+                self.assertEqual(self.root / summary['evidenceFiles'][0], path.parent / 'runtime.log')
+                ci.write_json(self.root / 'acceptance.json', summary)
+        self.assertEqual(len(list(self.root.glob('acceptance-*/runtime/acceptance.json'))), 3)
+
+    def test_result_and_summary_names_are_allowed_inside_runtime_evidence(self):
+        for name in ('result.json', 'summary.md'):
+            with self.subTest(name=name):
+                self.receipt['evidenceFiles'] = [name]
+                with patch.object(ci, 'run', side_effect=partial(self.emit, log_name=name)):
+                    accepted = self.invoke()
+                runtime = Path(self.result['runtimeReceipt']['file']).parent
+                expected = (runtime / name).as_posix()
+                self.assertEqual(accepted['evidenceFiles'], [expected])
+                self.assertEqual(accepted['featureChecks']['example']['file'], expected)
+                ci.contract.validate_features(accepted, self.features, 'contract', self.baseline['platform'], self.root)
+
+    def test_runtime_acceptance_monitors_the_source_volume(self):
+        with patch.object(ci, 'run', side_effect=self.emit) as run:
+            self.invoke()
+        _, cwd, log, disk, _ = run.call_args.args
+        self.assertEqual(cwd, self.src)
+        self.assertEqual(disk, self.src)
+        self.assertEqual(log.parent.parent, self.root)
+
+    def test_wrapper_exiting_success_without_receipt_preserves_previous_and_fails(self):
+        # 以真正的空操作子进程重试相同 runId 和产物，不能读取顶层旧收据。
+        with patch.object(ci, 'run', side_effect=self.emit):
+            previous = self.invoke()
+        ci.write_json(self.root / 'acceptance.json', previous)
+        (self.root / 'wrapper.py').write_text('pass')
+        with self.assertRaisesRegex(ValueError, '未生成收据'):
+            self.invoke()
+        self.assertFalse((self.root / 'acceptance.json').exists())
+        archived, = self.root.glob('acceptance-*/previous-acceptance.json')
+        self.assertEqual(json.loads(archived.read_text()), previous)
+
+    def test_changed_baseline_after_runtime_is_rejected(self):
+        def replace_input(argv, *args, **kwargs):
+            self.emit(argv, *args, **kwargs)
+            (self.root / 'feature-baseline.json').write_text('{}')
+
+        with patch.object(ci, 'run', side_effect=replace_input):
+            with self.assertRaisesRegex(ValueError, '功能基线发生变化'):
+                self.invoke()
+
+    def test_android_receipt_keeps_the_dependencies_digest_and_lab_environment(self):
+        dependency_digest = '1' * 64
+        self.baseline.update(platform='android-arm64', androidDependenciesSha256=dependency_digest)
+        config = {'androidAdb': '/lab/adb'}
+        lab_environment = {'ADB_SERVER_SOCKET': 'tcp:lab:5037'}
+        with (patch.object(ci, 'run', side_effect=self.emit) as run,
+              patch.object(ci, 'check_lab_adb', return_value=lab_environment) as adb):
+            with self.assertRaisesRegex(ValueError, 'androidDependenciesSha256'):
+                self.invoke(android_config=config, site_fd=8, supervisor='committed supervisor')
+            self.receipt['androidDependenciesSha256'] = dependency_digest
+            accepted = self.invoke(android_config=config, site_fd=8, supervisor='committed supervisor')
+        adb.assert_called_with(config, self.root)
+        self.assertEqual(run.call_args.kwargs, {
+            'allow_path_lookup': False, 'site_fd': 8, 'supervisor': 'committed supervisor', 'env': lab_environment,
+        })
+        self.assertEqual(accepted['androidDependenciesSha256'], dependency_digest)
+
+    def test_runtime_receipt_only_references_uploadable_logs_from_the_current_attempt(self):
+        (self.root / 'result.json').write_text('workflow result')
+        for relative, error in (('../../result.json', '可见的相对验收日志路径'),
+                                ('.hidden.log', '可见的相对验收日志路径'),
+                                ('acceptance.json', '收据不能作为本次验收日志')):
+            with self.subTest(path=relative), patch.object(ci, 'run', side_effect=self.emit):
+                self.receipt['evidenceFiles'] = [relative]
+                with self.assertRaisesRegex(ValueError, error):
+                    self.invoke()
 
 
 if __name__ == '__main__':

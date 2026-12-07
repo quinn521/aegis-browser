@@ -1,0 +1,99 @@
+From 9e6487896c07eb7972171b87c664171f78084b4f Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 16:01:50 +0800
+Subject: [PATCH] fix(access): classify the URL prefix after query padding
+
+---
+ .../browser/aegis/access/access_core_log.cc   | 38 +++++++++++++------
+ .../aegis/access/access_core_log_unittest.cc  |  8 ++++
+ 2 files changed, 34 insertions(+), 12 deletions(-)
+
+diff --git a/chrome/browser/aegis/access/access_core_log.cc b/chrome/browser/aegis/access/access_core_log.cc
+index 55763b9079d815d6f1c2b6b96f215b841129519d..d1904c83fd211a3205fc2f250228efc212f79b06 100644
+--- a/chrome/browser/aegis/access/access_core_log.cc
++++ b/chrome/browser/aegis/access/access_core_log.cc
+@@ -660,17 +660,37 @@ class ProtectedValues {
+     return std::nullopt;
+   }
+ 
+-  static std::optional<std::string_view> FindEncodedQueryAuthority(
++  enum class QueryTargetFormat { kBare, kLiteralUrl, kEncodedUrl };
++
++  struct QueryAuthority {
++    std::string_view raw;
++    QueryTargetFormat format;
++  };
++
++  static std::optional<QueryAuthority> FindRawQueryAuthority(
+       std::string_view raw) {
++    if (const auto authority = ExplicitQueryAuthority(raw))
++      return QueryAuthority{*authority, QueryTargetFormat::kLiteralUrl};
+     for (auto rule :
+          {base::UnescapeRule::NORMAL,
+           base::UnescapeRule::REPLACE_PLUS_WITH_SPACE}) {
+       const auto decoded = base::UnescapeBinaryURLComponent(raw, rule);
+       const auto trimmed = TrimEndpointWhitespace(decoded);
+       if (const auto authority = ExplicitQueryAuthority(trimmed)) {
+-        const size_t offset =
+-            decoded.find(trimmed) + (authority->data() - trimmed.data());
+-        return raw.substr(PrefixBeforeDecodedOffset(raw, offset).size());
++        const auto target = WithoutTargetTransport(trimmed);
++        const size_t start =
++            decoded.find(trimmed) + (target.data() - trimmed.data());
++        const auto url_prefix =
++            target.substr(0, authority->data() - target.data());
++        const auto raw_start = PrefixBeforeDecodedOffset(raw, start).size();
++        const auto raw_end =
++            PrefixBeforeDecodedOffset(raw, start + url_prefix.size()).size();
++        // Padding and transport prefixes do not determine URL spelling.
++        const bool literal =
++            raw.substr(raw_start, raw_end - raw_start) == url_prefix;
++        return QueryAuthority{raw.substr(raw_end),
++                              literal ? QueryTargetFormat::kLiteralUrl
++                                      : QueryTargetFormat::kEncodedUrl};
+       }
+     }
+     return std::nullopt;
+@@ -697,12 +717,8 @@ class ProtectedValues {
+       raw.remove_prefix(3);
+     // The access-log grammar ends its target at the first space.
+     const auto raw_token = raw.substr(0, raw.find(' '));
+-    if (const auto authority = ExplicitQueryAuthority(raw_token)) {
+-      AddExplicitQueryHost(*authority, QueryTargetFormat::kLiteralUrl);
+-      return;
+-    }
+-    if (const auto authority = FindEncodedQueryAuthority(raw_token)) {
+-      AddExplicitQueryHost(*authority, QueryTargetFormat::kEncodedUrl);
++    if (const auto authority = FindRawQueryAuthority(raw_token)) {
++      AddExplicitQueryHost(authority->raw, authority->format);
+       return;
+     }
+ 
+@@ -849,8 +865,6 @@ class ProtectedValues {
+     return value;
+   }
+ 
+-  enum class QueryTargetFormat { kBare, kLiteralUrl, kEncodedUrl };
+-
+   static std::string_view SelectQueryEndpoint(std::string_view raw,
+                                              std::string_view decoded,
+                                              QueryTargetFormat format) {
+diff --git a/chrome/browser/aegis/access/access_core_log_unittest.cc b/chrome/browser/aegis/access/access_core_log_unittest.cc
+index 56260b2db76e55b3b19e8233aaf314a4d76d29d9..ec4210c802d1ba0843c74dafbd2bffbda5047d53 100644
+--- a/chrome/browser/aegis/access/access_core_log_unittest.cc
++++ b/chrome/browser/aegis/access/access_core_log_unittest.cc
+@@ -558,6 +558,14 @@ TEST(AccessCoreLogTest, DerivesHostsFromBoundedQueryAuthorities) {
+        "url-slash-space.example", "first.last"},
+       {"https://first.last%2Fteam%20role@url-slash-no-path.example",
+        "url-slash-no-path.example", "first.last"},
++      {"+https://first.last%2Fteam@url-form-padding.example/path",
++       "url-form-padding.example", "first.last"},
++      {"%C2%A0https://first.last%2Fteam@url-unicode-padding.example",
++       "url-unicode-padding.example", "first.last"},
++      {"%20+tcp%3Ahttps://first.last%2Fteam@url-transport-padding.example",
++       "url-transport-padding.example", "first.last"},
++      {"+https%3A%2F%2Fouter-padding.example%2Fcontact@padding-note.example",
++       "outer-padding.example", "padding-note.example"},
+       {"https://%5Bgroup%5D%2Fteam@url-brackets-userinfo.example",
+        "url-brackets-userinfo.example", "group"},
+       {"https://first.last%2Fteam+role@url-slash-plus.example/path",

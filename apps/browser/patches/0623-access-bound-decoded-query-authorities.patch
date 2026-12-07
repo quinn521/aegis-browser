@@ -1,0 +1,107 @@
+From 7fc5911c93f842a587d74a4a7ff0932225dbc2e4 Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 06:56:54 +0800
+Subject: [PATCH] Respect path and form boundaries in query authority redaction
+
+---
+ .../browser/aegis/access/access_core_log.cc   | 35 ++++++++++++++-----
+ .../aegis/access/access_core_log_unittest.cc  |  8 +++++
+ 2 files changed, 35 insertions(+), 8 deletions(-)
+
+diff --git a/chrome/browser/aegis/access/access_core_log.cc b/chrome/browser/aegis/access/access_core_log.cc
+index 4d0c4e5e8d405373a69699cafc955f8c3fe6663f..064fc1cc8c2451e0c38f8af429213d189c799a5d 100644
+--- a/chrome/browser/aegis/access/access_core_log.cc
++++ b/chrome/browser/aegis/access/access_core_log.cc
+@@ -772,9 +772,11 @@ class ProtectedValues {
+     authority = authority.substr(0, whitespace);
+     AddAuthorityHost(authority);
+     if (encoded && !decode_structure) {
+-      const auto endpoint = base::UnescapeBinaryURLComponent(authority);
+-      if (endpoint != authority &&
+-          endpoint.find_first_of("/?#\\@") == endpoint.npos) {
++      const auto decoded_endpoint = base::UnescapeBinaryURLComponent(authority);
++      auto endpoint = std::string_view(decoded_endpoint);
++      endpoint = endpoint.substr(0, endpoint.find_first_of("/?#\\"));
++      if (endpoint != authority && !endpoint.empty() &&
++          endpoint.find('@') == endpoint.npos) {
+         AddAuthorityHost(endpoint);
+       }
+     }
+@@ -815,6 +817,11 @@ class ProtectedValues {
+                             : spelling.substr(0, prefix_length);
+     if (prefix.find_first_of("/?#\\") != prefix.npos)
+       return false;
++    const auto decoded_prefix = spelling.substr(0, prefix_length);
++    if (prefix.find('@') == prefix.npos &&
++        decoded_prefix.find_first_of("/?#\\") != decoded_prefix.npos) {
++      return false;
++    }
+     const auto close = endpoint.find(']');
+     if (close == endpoint.npos)
+       return false;
+@@ -823,12 +830,24 @@ class ProtectedValues {
+     if (!ValidOptionalPort(suffix.substr(0, space)))
+       return false;
+     const auto host = endpoint.substr(0, close + 1);
+-    AddAuthorityHost(host);
+-    if (!encoded) {
+-      const auto decoded_host = base::UnescapeBinaryURLComponent(host);
+-      if (decoded_host != host)
+-        AddAuthorityHost(decoded_host);
++    if (host.find_first_of("/?#\\") != host.npos)
++      return false;
++    if (encoded) {
++      AddAuthorityHost(host);
++      return true;
++    }
++    const auto decoded_host = base::UnescapeBinaryURLComponent(host);
++    const auto form_host = base::UnescapeBinaryURLComponent(
++        host, base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
++    if (decoded_host.find_first_of("/?#\\") != decoded_host.npos ||
++        form_host.find_first_of("/?#\\") != form_host.npos) {
++      return false;
+     }
++    AddAuthorityHost(host);
++    if (decoded_host != host)
++      AddAuthorityHost(decoded_host);
++    if (form_host != decoded_host)
++      AddAuthorityHost(form_host);
+     return true;
+   }
+ 
+diff --git a/chrome/browser/aegis/access/access_core_log_unittest.cc b/chrome/browser/aegis/access/access_core_log_unittest.cc
+index f381ca604a47a9fb0502d4734b2878f2bee88cec..f2a9cd87389fe4e9a1bdcf5073bbd67cc7e3a1d0 100644
+--- a/chrome/browser/aegis/access/access_core_log_unittest.cc
++++ b/chrome/browser/aegis/access/access_core_log_unittest.cc
+@@ -352,11 +352,15 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
+       "&endpoint=protected.example:8443&userinfo=123:pass@private.example"
+       "&dial=tcp:fixture:fixture-pass@dial.example:8443"
+       "&url=https://account%2Fteam@url.example/path"
++      "&encoded-path=https://account@encoded-path.example%2Fpath"
+       "&bare=account%2Fteam@bare.example:8443"
+       "&escaped-dial=tcp%3Aaccount%2Fteam@escaped-dial.example:8443"
+       "&encoded-username=account%253Ateam%40account.example%3A8443"
+       "&network-path=%2F%2Fservice.example%2Fcontact@path-only.example:443"
+       "&padded-path=relative/path@[%20padded-path.example%20]:443"
++      "&encoded-relative=relative%2Fpath%40%5Bencoded-relative.example%5D%3A443"
++      "&bracketed-path=[docs/file]"
++      "&plus-padded=[+plus-padded.example+]:443"
+       "&first-token=first.example:8443%20contact@trailing.example"
+       "&portless=portless.example%20contact@after-portless.example"
+       "&mixed=first.example:8443%20contact@mixed-space.example extra"
+@@ -370,11 +374,15 @@ TEST(AccessCoreLogTest, OpaqueQueryValuesDoNotSupplyDestinationHosts) {
+   EXPECT_FALSE(HasDestinationRedactor(values, "visible.example"));
+   EXPECT_FALSE(HasDestinationRedactor(values, "path-only.example"));
+   EXPECT_FALSE(HasDestinationRedactor(values, "padded-path.example"));
++  EXPECT_FALSE(HasDestinationRedactor(values, "encoded-relative.example"));
++  EXPECT_FALSE(HasDestinationRedactor(values, "docs"));
+   EXPECT_FALSE(HasDestinationRedactor(values, "account"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "protected.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "private.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "dial.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "url.example"));
++  EXPECT_TRUE(HasDestinationRedactor(values, "encoded-path.example"));
++  EXPECT_TRUE(HasDestinationRedactor(values, "plus-padded.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "bare.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "escaped-dial.example"));
+   EXPECT_TRUE(HasDestinationRedactor(values, "account.example"));

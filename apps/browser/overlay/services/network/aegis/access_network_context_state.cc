@@ -1,6 +1,8 @@
 // Copyright 2026 GCSA
 #include "services/network/aegis/access_network_context_state.h"
 #include <vector>
+#include "net/base/isolation_info.h"
+#include "services/network/aegis/access_request_route_state.h"
 #include "base/check.h"
 #include "base/functional/bind.h"
 #include "services/network/public/mojom/network_context.mojom.h"
@@ -65,6 +67,101 @@ bool AccessNetworkContextState::EnterRestoring(
   registry_->EnterRestoring();
   return true;
 }
+scoped_refptr<AccessRequestRouteState> AccessNetworkContextState::CreateWebSocketRoute(
+    const mojom::AegisAccessWebSocketGrant& grant, const GURL& target,
+    const net::IsolationInfo& isolation_info) {
+  if (!registry_ || !owner_ || !grant.binding || !grant.request) return nullptr;
+  const auto& binding = *grant.binding;
+  const auto& request = *grant.request;
+  if (!binding.owner || Owner(*binding.owner) != *owner_ ||
+      binding.attribution != mojom::AegisAccessAttribution::kDocument ||
+      binding.document_token.empty() || !binding.pending_navigation_token.empty() ||
+      !binding.top_frame_site || !isolation_info.top_frame_origin() ||
+      net::SchemefulSite(*isolation_info.top_frame_origin()).GetURL() != *binding.top_frame_site ||
+      binding.incarnation != incarnation_ || request.incarnation != incarnation_ ||
+      request.target != target || !target.SchemeIsWSOrWSS() || request.method != "GET" ||
+      request.hop != 0 || request.request_token.empty() || request.registration_id.empty() ||
+      !request.required_proxy_source || !request.generations) return nullptr;
+  const auto& g = *request.generations;
+  aegis_access::BrowserOwnedRequestMetadata metadata{
+      request.request_token, *owner_, aegis_access::RequestAttributionKind::kDocument,
+      binding.document_token, {}, net::SchemefulSite(*binding.top_frame_site)};
+  auto state = AccessRequestRouteState::Create(
+      registry_->GetWeakPtr(), std::move(metadata), target, request.method,
+      {incarnation_, {g.policy_generation, g.identity_generation, g.selection_generation,
+                      g.network_epoch, g.base_proxy_config_generation},
+       request.registration_id, *request.required_proxy_source});
+  return state && state->uses_fixed_https_route() ? state : nullptr;
+}
+
+scoped_refptr<AccessRequestRouteState>
+AccessNetworkContextState::CreateWebSocketRoute(
+    const mojom::AegisAccessWebSocketRoute& route,
+    const GURL& url,
+    const net::IsolationInfo& isolation_info,
+    int* net_error) {
+  auto set_error = [net_error](int error) {
+    if (net_error) {
+      *net_error = error;
+    }
+  };
+  set_error(net::ERR_BLOCKED_BY_CLIENT);
+  if (!registry_ || !owner_ || !route.binding || !route.binding->owner ||
+      !route.envelope || !route.envelope->generations ||
+      Owner(*route.binding->owner) != *owner_ ||
+      route.binding->incarnation != incarnation_ ||
+      route.envelope->incarnation != incarnation_ ||
+      route.envelope->request_token.empty() ||
+      !route.control.is_valid() ||
+      route.envelope->hop != 0 || route.envelope->target != url ||
+      route.envelope->method != "GET" ||
+      route.binding->attribution ==
+          mojom::AegisAccessAttribution::kPendingNavigation) {
+    return nullptr;
+  }
+  const bool requires_site_proxy =
+      route.envelope->required_proxy_source.has_value();
+  if (requires_site_proxy) {
+    if (route.binding->attribution != mojom::AegisAccessAttribution::kDocument ||
+        route.binding->document_token.empty() ||
+        !route.binding->pending_navigation_token.empty() ||
+        !route.binding->top_frame_site || !isolation_info.top_frame_origin() ||
+        net::SchemefulSite(*isolation_info.top_frame_origin()).GetURL() !=
+            *route.binding->top_frame_site ||
+        !url.SchemeIsWSOrWSS() || route.envelope->registration_id.empty() ||
+        !route.envelope->required_proxy_source->is_valid()) {
+      return nullptr;
+    }
+  }
+  aegis_access::BrowserOwnedRequestMetadata metadata{
+      route.envelope->request_token, *owner_,
+      route.binding->attribution == mojom::AegisAccessAttribution::kDocument
+          ? aegis_access::RequestAttributionKind::kDocument
+          : aegis_access::RequestAttributionKind::kProfileOnly,
+      route.binding->document_token, route.binding->pending_navigation_token,
+      std::nullopt};
+  if (route.binding->top_frame_site) {
+    metadata.top_frame_site = net::SchemefulSite(*route.binding->top_frame_site);
+  }
+  const auto& generations = *route.envelope->generations;
+  AccessRouteRegistry::Expectation expected{
+      incarnation_,
+      {generations.policy_generation, generations.identity_generation,
+       generations.selection_generation, generations.network_epoch,
+       generations.base_proxy_config_generation},
+      route.envelope->registration_id,
+      route.envelope->required_proxy_source.value_or(GURL())};
+  auto state = AccessRequestRouteState::Create(
+      registry_->GetWeakPtr(), std::move(metadata), url, "GET",
+      std::move(expected), net_error);
+  if (requires_site_proxy &&
+      (!state || !state->uses_managed_route() || !state->IsCurrentRouteLive())) {
+    set_error(net::ERR_BLOCKED_BY_CLIENT);
+    return nullptr;
+  }
+  return state;
+}
+
 bool AccessNetworkContextState::CreateFactory(
     mojom::URLLoaderFactoryParamsPtr params,
     scoped_refptr<ResourceSchedulerClient> scheduler,

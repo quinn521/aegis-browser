@@ -123,12 +123,16 @@ source_set("access_core_log") {
     ]
   }
   public_deps = [ "//base" ]
+  deps = [
+    "//net",
+    "//url",
+  ]
   if (is_win) {
     sources += [
       "access_core_log_disk.h",
       "access_core_log_disk_win.cc",
     ]
-    deps = [ ":access_private_files_win" ]
+    deps += [ ":access_private_files_win" ]
   }
 }
 
@@ -895,11 +899,11 @@ test("access_options_store_unittests") {
 source_set("access_test_node_native_config") {
   sources = [ "access_test_node_native_config.cc", "access_test_node_native_config.h" ]
   public_deps = [
+    "//base",
     "//components/aegis_access:access_inbound_preferences",
     "//components/aegis_access:access_test_node",
     "//components/aegis_access:aegis_access",
   ]
-  deps = [ "//base" ]
 }
 
 test("access_test_node_native_config_unittests") {
