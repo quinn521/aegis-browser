@@ -34,11 +34,18 @@ func (p loopbackProtocol) validPort(port uint16) bool {
 }
 
 func (p loopbackProtocol) negotiate(input *bufio.Reader, output io.Writer) (loopbackRequest, bool) {
+	return p.negotiateWithAuth(input, output, nil)
+}
+
+func (p loopbackProtocol) negotiateWithAuth(input *bufio.Reader, output io.Writer, authorize func(textproto.MIMEHeader) bool) (loopbackRequest, bool) {
 	if p == loopbackSOCKS5 {
+		if authorize != nil {
+			return loopbackRequest{}, false
+		}
 		target, ok := readSOCKS5Connect(input, output)
 		return loopbackRequest{target: target}, ok
 	}
-	return readLoopbackHTTP(input, output)
+	return readLoopbackHTTPWithAuth(input, output, authorize)
 }
 
 func (p loopbackProtocol) reply(output io.Writer, connected bool) error {
@@ -58,6 +65,10 @@ func (p loopbackProtocol) reply(output io.Writer, connected bool) error {
 }
 
 func readLoopbackHTTP(input *bufio.Reader, output io.Writer) (loopbackRequest, bool) {
+	return readLoopbackHTTPWithAuth(input, output, nil)
+}
+
+func readLoopbackHTTPWithAuth(input *bufio.Reader, output io.Writer, authorize func(textproto.MIMEHeader) bool) (loopbackRequest, bool) {
 	limit := maxForwardHTTPRequestHead
 	if prefix, err := input.Peek(len("CONNECT ")); err == nil && string(prefix) == "CONNECT " {
 		limit = maxLoopbackHeader
@@ -92,6 +103,10 @@ func readLoopbackHTTP(input *bufio.Reader, output io.Writer) (loopbackRequest, b
 	if hosts := fields.Values("Host"); len(hosts) > 1 || (request.ProtoMinor == 1 && len(hosts) == 0) ||
 		(len(hosts) == 1 && !validHTTPHost(hosts[0])) {
 		writeLoopbackHTTPStatus(output, http.StatusBadRequest)
+		return loopbackRequest{}, false
+	}
+	if authorize != nil && !authorize(fields) {
+		writeLoopbackHTTPStatus(output, http.StatusProxyAuthRequired)
 		return loopbackRequest{}, false
 	}
 	if request.Method == http.MethodConnect {

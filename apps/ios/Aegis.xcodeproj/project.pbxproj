@@ -22,6 +22,7 @@
 		0827CFF5836C1E63049208A1 /* AccessSitePhase1Evidence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 98EC32A29935B59E3FC36DF6 /* AccessSitePhase1Evidence.swift */; };
 		083247805FAA0E8A1E91E650 /* WebsiteEnhancementTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB49E0A8796D0A287F0110AC /* WebsiteEnhancementTests.swift */; };
 		08AB738ECED584ACD8EEFD90 /* AegisPolicyKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = EE4466047F4DE5652792C4C0 /* AegisPolicyKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		0953E9DED181258643A81F78 /* AccessPersistentDomainStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84ECE6C78CA2627C993DCC8C /* AccessPersistentDomainStoreTests.swift */; };
 		098347746D915F47A09BBA28 /* AccessOutboundProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B98D531DE803E5B9336A16DB /* AccessOutboundProfile.swift */; };
 		0A421F28BB9416326ED8C14F /* AegisUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2EE4B19F40D50A254F73400 /* AegisUITests.swift */; };
 		0A5D2417E5C3DD374F22D850 /* MarkdownShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9964165FF742839CF32C32D /* MarkdownShareInbox.swift */; };
@@ -317,6 +318,7 @@
 		C76B7E9E5FD152E87FF00105 /* PhishingScorer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CFC537DE5C315BE798D0C40 /* PhishingScorer.swift */; };
 		C7DD24CEA48B657275D6EDE3 /* WebKitTestWindows.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25DC4FF97239A8336FD50ABC /* WebKitTestWindows.swift */; };
 		C7F29894ACF611B73F67D456 /* LinkSanitizerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA4E50D21E8474FF97F7DAE7 /* LinkSanitizerTests.swift */; };
+		C82B09F1601D12DBE7C77CF0 /* AccessPersistentDomainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F63E84F75A99BA5A9C6E04B /* AccessPersistentDomainStore.swift */; };
 		C830E4C24B4ED81BBA760F93 /* AccessKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 8A17DFAF27700574B0C5F4C4 /* AccessKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		C90FC0B5EEA9A2AEBACA4DA1 /* AegisPolicyKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = EE4466047F4DE5652792C4C0 /* AegisPolicyKit.framework */; };
 		C97391F838CD807B58557C14 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = C5C0AD744FA049B26B540464 /* PrivacyInfo.xcprivacy */; };
@@ -649,6 +651,7 @@
 		2CFC537DE5C315BE798D0C40 /* PhishingScorer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhishingScorer.swift; sourceTree = "<group>"; };
 		2DFF9E368B4B4F0B40EA90FE /* SafariDocumentNavigationIdentityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafariDocumentNavigationIdentityTests.swift; sourceTree = "<group>"; };
 		2EE7B919E8B6217D8E182DE0 /* AccessSitePhase1EvidenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessSitePhase1EvidenceTests.swift; sourceTree = "<group>"; };
+		2F63E84F75A99BA5A9C6E04B /* AccessPersistentDomainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessPersistentDomainStore.swift; sourceTree = "<group>"; };
 		2F854D004C62FE3098042103 /* RegisteredDomain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RegisteredDomain.swift; sourceTree = "<group>"; };
 		305B6EC96A25E9841F83ACF6 /* ms */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ms; path = ms.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		312850823718580735F43C85 /* AccessGeoSiteAdmissionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessGeoSiteAdmissionTests.swift; sourceTree = "<group>"; };
@@ -787,6 +790,7 @@
 		8470FAA734B970628E447CF7 /* AccessEmbeddedCoreManifestTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessEmbeddedCoreManifestTests.swift; sourceTree = "<group>"; };
 		848462AF10B5714544903958 /* AccessProxyCapabilityPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessProxyCapabilityPresentation.swift; sourceTree = "<group>"; };
 		84CBD9B8AD647361AE8003D0 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		84ECE6C78CA2627C993DCC8C /* AccessPersistentDomainStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessPersistentDomainStoreTests.swift; sourceTree = "<group>"; };
 		8505E24B26D61C484EF0E7E8 /* TabSwitcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabSwitcher.swift; sourceTree = "<group>"; };
 		855BC0E736799C26DA7783F1 /* BrowserSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserSession.swift; sourceTree = "<group>"; };
 		8639BBDA3C7A77E352404520 /* AccessProxyRecoveryViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessProxyRecoveryViewTests.swift; sourceTree = "<group>"; };
@@ -1476,6 +1480,7 @@
 				B98D531DE803E5B9336A16DB /* AccessOutboundProfile.swift */,
 				8827DE3A86197F24420757F5 /* AccessOverseasCatalogue.swift */,
 				6C63D3537FCB41D2B181C6C2 /* AccessOwner.swift */,
+				2F63E84F75A99BA5A9C6E04B /* AccessPersistentDomainStore.swift */,
 				808A060A6053052517EBCBBB /* AccessPreparationClock.swift */,
 				01F66DA75881BC714B0E60CE /* AccessProxyConfigurationApplicator.swift */,
 				A8FF3F429429CB37085734A3 /* AccessProxyConfigurationBuilder.swift */,
@@ -1557,6 +1562,7 @@
 				5B5283BBC70FEEE9BFA976ED /* AccessHTTPTunnelBridgeTests.swift */,
 				608CC527CAE02B8D5EE49494 /* AccessLocalV2RayConfigTests.swift */,
 				4A41285AC2D6134F4121E6DE /* AccessOutboundNodeTests.swift */,
+				84ECE6C78CA2627C993DCC8C /* AccessPersistentDomainStoreTests.swift */,
 				93C45B3E4E73A2C7355B6DF1 /* AccessProxyConfigurationApplicatorTests.swift */,
 				E004CFDF2925E94F891A3D8F /* AccessProxyEntryPublisherTests.swift */,
 				B338799C9579F208547F5AC5 /* AccessRealityProbeTests.swift */,
@@ -2500,6 +2506,7 @@
 				F05A2CEFBE9A0B15D2A67D68 /* AccessLocalV2RayConfigTests.swift in Sources */,
 				B5FC7E9D04726219BC07D764 /* AccessNavigationRecoveryTests.swift in Sources */,
 				E127684DCAE648950360BB1E /* AccessOutboundNodeTests.swift in Sources */,
+				0953E9DED181258643A81F78 /* AccessPersistentDomainStoreTests.swift in Sources */,
 				03A791AF264E6A386C454D69 /* AccessProxyCapabilityPresentationTests.swift in Sources */,
 				FE256921A683DF536BE4314D /* AccessProxyConfigurationApplicatorTests.swift in Sources */,
 				F235863B5CFF74F221E0753B /* AccessProxyEntryPublisherTests.swift in Sources */,
@@ -2620,6 +2627,7 @@
 				098347746D915F47A09BBA28 /* AccessOutboundProfile.swift in Sources */,
 				5790653A43C5D48811FFC2D2 /* AccessOverseasCatalogue.swift in Sources */,
 				BB1B674A3EBC8D523FE8AB20 /* AccessOwner.swift in Sources */,
+				C82B09F1601D12DBE7C77CF0 /* AccessPersistentDomainStore.swift in Sources */,
 				724BC6E4E399FB6DF07585F0 /* AccessPreparationClock.swift in Sources */,
 				65E8CC063ED5D50CBABAC05C /* AccessProxyConfigurationApplicator.swift in Sources */,
 				10B937C3229F7B9A7D07E9A4 /* AccessProxyConfigurationBuilder.swift in Sources */,

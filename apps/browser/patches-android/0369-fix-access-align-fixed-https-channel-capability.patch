@@ -1,0 +1,131 @@
+From c378585ce315bf1b924d99977ebe6fd621174519 Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 13:27:32 +0800
+Subject: [PATCH] fix(access): align shared fixed-https channel capability
+ helpers across desktop and Android
+
+---
+ .../aegis_access/access_options_capability.h  | 17 +++++++++
+ .../access_options_capability_test.cc         | 36 +++++++++++++++++--
+ components/aegis_access/access_route_types.h  |  8 +++++
+ 3 files changed, 59 insertions(+), 2 deletions(-)
+
+diff --git a/components/aegis_access/access_options_capability.h b/components/aegis_access/access_options_capability.h
+index 63feca45cbfec960d4cb2fbc342bd31f174a7e08..2f8990620b6088adfd3c10149a5ad449697d389f 100644
+--- a/components/aegis_access/access_options_capability.h
++++ b/components/aegis_access/access_options_capability.h
+@@ -83,5 +83,22 @@ inline bool CanUseAccessOptions(const AccessBuildIdentity& identity,
+   }
+   return false;
+ }
++
++// Fixed remote HTTPS CONNECT proxies (`fixed-https:`) bypass the local Xray
++// core and managed account/entitlement controls. Admit them only on
++// non-official internal DEV/Alpha builds; Beta, Release, official builds, and
++// conflicted build identities must stay fail-closed.
++inline bool CanUseFixedHttpsProxy(const AccessBuildIdentity& identity,
++                                  bool dev_local_node_allowed) {
++  if (identity.conflict || !dev_local_node_allowed ||
++      !ChannelAllowsFixedHttpsProxy(identity.channel)) {
++    return false;
++  }
++  if (identity.product == AccessProductChannel::kBeta ||
++      identity.product == AccessProductChannel::kStable) {
++    return false;
++  }
++  return true;
++}
+ }  // namespace aegis_access
+ #endif
+diff --git a/components/aegis_access/access_options_capability_test.cc b/components/aegis_access/access_options_capability_test.cc
+index dd047c58ddc33170c392ca4e994c1081e428a9e4..6ecd3e400832e4f36d6c2f16f583c02f2d8291a0 100644
+--- a/components/aegis_access/access_options_capability_test.cc
++++ b/components/aegis_access/access_options_capability_test.cc
+@@ -11,7 +11,12 @@ int main() {
+   assert(ParseAccessProductChannel("beta") == AccessProductChannel::kBeta);
+   assert(ParseAccessProductChannel("stable") == AccessProductChannel::kStable);
+   assert(ParseAccessProductChannel("future") == AccessProductChannel::kUnknown);
+-  checks += 5;
++  assert(ChannelAllowsFixedHttpsProxy(ChannelNamespace::kDev));
++  assert(ChannelAllowsFixedHttpsProxy(ChannelNamespace::kAlpha));
++  assert(!ChannelAllowsFixedHttpsProxy(ChannelNamespace::kBeta));
++  assert(!ChannelAllowsFixedHttpsProxy(ChannelNamespace::kRelease));
++  assert(!ChannelAllowsFixedHttpsProxy(ChannelNamespace::kInvalid));
++  checks += 10;
+   for (auto product : {AccessProductChannel::kUnknown, AccessProductChannel::kDebug,
+                        AccessProductChannel::kAlpha, AccessProductChannel::kBeta,
+                        AccessProductChannel::kStable}) {
+@@ -38,6 +43,17 @@ int main() {
+             assert(CanUseAccessOptions(identity, operation) == admitted);
+             ++checks;
+           }
++          for (bool dev_local_allowed : {false, true}) {
++            const bool fixed_https_expected =
++                dev_local_allowed && !identity.conflict &&
++                product != AccessProductChannel::kBeta &&
++                product != AccessProductChannel::kStable &&
++                (identity.channel == ChannelNamespace::kDev ||
++                 identity.channel == ChannelNamespace::kAlpha);
++            assert(CanUseFixedHttpsProxy(identity, dev_local_allowed) ==
++                   fixed_https_expected);
++            ++checks;
++          }
+           if (product == AccessProductChannel::kUnknown) {
+             const auto expected = browser == BrowserReleaseChannel::kUnknown &&
+                 bundled != ChannelNamespace::kInvalid ? bundled : MapBrowserReleaseChannel(browser);
+@@ -55,16 +71,32 @@ int main() {
+   const auto alpha = ResolveAccessBuildIdentity(AccessProductChannel::kAlpha,
+       BrowserReleaseChannel::kUnknown, ChannelNamespace::kInvalid, true);
+   assert(alpha.channel == ChannelNamespace::kAlpha && alpha.internal_options);
++  assert(CanUseFixedHttpsProxy(alpha, /*dev_local_node_allowed=*/true));
++  assert(!CanUseFixedHttpsProxy(alpha, /*dev_local_node_allowed=*/false));
++  const auto unbranded_official_release = ResolveAccessBuildIdentity(
++      AccessProductChannel::kUnknown, BrowserReleaseChannel::kUnknown,
++      ChannelNamespace::kInvalid, false);
++  assert(!CanUseFixedHttpsProxy(unbranded_official_release,
++                                /*dev_local_node_allowed=*/false));
++  assert(CanUseFixedHttpsProxy(unbranded_official_release,
++                               /*dev_local_node_allowed=*/true));
+   const auto beta = ResolveAccessBuildIdentity(AccessProductChannel::kBeta,
+       BrowserReleaseChannel::kUnknown, ChannelNamespace::kAlpha, true);
+   assert(beta.channel == ChannelNamespace::kBeta && !beta.internal_options);
++  assert(!CanUseFixedHttpsProxy(beta, /*dev_local_node_allowed=*/true));
++  const auto bundled_beta = ResolveAccessBuildIdentity(
++      AccessProductChannel::kUnknown, BrowserReleaseChannel::kUnknown,
++      ChannelNamespace::kBeta, false);
++  assert(!CanUseFixedHttpsProxy(bundled_beta, /*dev_local_node_allowed=*/true));
+   const auto conflict = ResolveAccessBuildIdentity(AccessProductChannel::kDebug,
+       BrowserReleaseChannel::kStable, ChannelNamespace::kAlpha, true);
+   assert(conflict.conflict && conflict.channel == ChannelNamespace::kRelease);
++  assert(!CanUseFixedHttpsProxy(conflict, /*dev_local_node_allowed=*/true));
+   auto inconsistent = alpha;
+   inconsistent.channel = ChannelNamespace::kBeta;
+   assert(!CanUseAccessOptions(inconsistent, AccessOptionsOperation::kActivate));
++  assert(!CanUseFixedHttpsProxy(inconsistent, /*dev_local_node_allowed=*/true));
+   assert(!CanUseAccessOptions(alpha, static_cast<AccessOptionsOperation>(999)));
+-  checks += 2;
++  checks += 10;
+   std::cout << "PASS: Access Options capability " << checks + 3 << " checks\n";
+ }
+diff --git a/components/aegis_access/access_route_types.h b/components/aegis_access/access_route_types.h
+index 0e71819e153e8cdc8671bf6e2a4328173df41865..e7c82f2cbad198c48d58915c56cf6c34370d38e8 100644
+--- a/components/aegis_access/access_route_types.h
++++ b/components/aegis_access/access_route_types.h
+@@ -39,6 +39,14 @@ inline bool IsKnownChannel(ChannelNamespace channel) {
+   return false;
+ }
+ 
++// Fixed remote HTTPS CONNECT proxies (`fixed-https:`) bypass the local Xray
++// core and managed account/entitlement path. Only internal DEV/Alpha channels
++// may admit them; Beta, Release, and invalid channels must stay closed.
++inline bool ChannelAllowsFixedHttpsProxy(ChannelNamespace channel) {
++  return channel == ChannelNamespace::kDev ||
++         channel == ChannelNamespace::kAlpha;
++}
++
+ inline bool IsCompleteOwner(const OwnershipKey& owner) {
+   return IsKnownChannel(owner.channel) && !owner.profile_token.empty() &&
+          !owner.storage_partition_token.empty();
+-- 
+2.54.0 (Apple Git-157)
+

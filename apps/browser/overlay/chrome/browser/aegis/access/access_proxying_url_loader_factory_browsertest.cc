@@ -42,6 +42,7 @@
 #include "base/files/scoped_file.h"
 #endif
 #include "chrome/browser/aegis/access/access_browser_request_adapter.h"
+#include "chrome/browser/aegis/access/access_build_channel.h"
 #include "chrome/browser/aegis/access/access_identity_generation_source.h"
 #include "chrome/browser/aegis/access/access_network_context_transport.h"
 #include "chrome/browser/aegis/access/access_private_context_client.h"
@@ -1479,6 +1480,13 @@ class AccessStrictSiteProxyBrowserTest
   static constexpr char kSibling[] = "ordinary.a.test";
   static constexpr char kCdn[] = "b.test";
 
+  void SetUpOnMainThread() override {
+    AccessProxyingURLLoaderFactoryBrowserTest::SetUpOnMainThread();
+    if (!CanUseFixedHttpsProxyForCurrentBuild()) {
+      GTEST_SKIP() << "Fixed HTTPS proxy is restricted to DEV/Alpha builds.";
+    }
+  }
+
   void TearDownOnMainThread() override {
     regular_page_ = nullptr;
     AccessProxyingURLLoaderFactoryBrowserTest::TearDownOnMainThread();
@@ -1557,9 +1565,16 @@ class AccessStrictSiteProxyBrowserTest
     ASSERT_TRUE(bound.Wait());
     const auto& pins =
         profile->GetPrefs()->GetDict(aegis::prefs::kStrictSiteProxyNodes);
-    const std::string* group = pins.FindString(kProtected);
+    const auto* binding = pins.FindDict(kProtected);
+    ASSERT_TRUE(binding);
+    const std::string* group = binding->FindString("group");
     ASSERT_TRUE(group);
     ASSERT_TRUE(group->starts_with("fixed-https:"));
+    EXPECT_EQ(binding->FindInt("contract_version"),
+              static_cast<int>(aegis_access::kCurrentSiteBindingContractVersion));
+    ASSERT_TRUE(binding->FindString("core_id"));
+    EXPECT_EQ(*binding->FindString("core_id"),
+              aegis_access::kDefaultSiteBindingCoreId);
     ASSERT_FALSE(pins.Find(kSibling));
     const auto snapshot =
         AccessServiceCoordinator::Get(profile)->ReadCommittedSnapshot(

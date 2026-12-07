@@ -16,6 +16,7 @@
 #include "base/functional/callback_helpers.h"
 #include "base/uuid.h"
 #include "base/task/sequenced_task_runner.h"
+#include "chrome/browser/aegis/access/access_build_channel.h"
 #include "chrome/browser/aegis/aegis_profile_support.h"
 #include "chrome/browser/profiles/profile.h"
 #include "mojo/public/cpp/bindings/callback_helpers.h"
@@ -423,6 +424,11 @@ bool AccessNetworkContextTransport::RegisterPreparedProxy(
   const auto& g = endpoint.generations;
   using Transport = aegis_access::RegisteredProxyTransport;
   const bool fixed_https = endpoint.transport == Transport::kHttps;
+  if (fixed_https &&
+      (!CanUseFixedHttpsProxyForCurrentBuild() ||
+       !aegis_access::ChannelAllowsFixedHttpsProxy(endpoint.owner.channel))) {
+    return false;
+  }
   if (!OwnsConfiguredPartition(endpoint.owner) || !entry.HasValidAdmission() ||
       endpoint.proxy_group_id.empty() || endpoint.registration_id.empty() ||
       !g.policy_generation || !g.identity_generation || !g.selection_generation ||
@@ -623,6 +629,8 @@ bool AccessNetworkContextTransport::HasAcknowledgedTestListener(
 bool AccessNetworkContextTransport::HasAcknowledgedFixedHttpsProxy(
     const aegis_access::RegisteredProxyEndpoint& endpoint) const {
   if (endpoint.transport != aegis_access::RegisteredProxyTransport::kHttps ||
+      !CanUseFixedHttpsProxyForCurrentBuild() ||
+      !aegis_access::ChannelAllowsFixedHttpsProxy(endpoint.owner.channel) ||
       !OwnsConfiguredPartition(endpoint.owner)) return false;
   const auto& state = partitions_.at(endpoint.owner.storage_partition_token);
   const auto live = state.private_endpoints.find(endpoint.proxy_group_id);

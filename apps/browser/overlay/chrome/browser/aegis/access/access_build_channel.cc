@@ -1,6 +1,8 @@
 // Copyright 2026 GCSA
 #include "chrome/browser/aegis/access/access_build_channel.h"
 
+#include <atomic>
+
 #include "chrome/browser/aegis/access/access_buildflags.h"
 #include "chrome/common/channel_info.h"
 #include "components/aegis_access/browser_request_metadata_seed.h"
@@ -8,6 +10,8 @@
 
 namespace aegis::access {
 namespace {
+std::atomic<int> g_fixed_https_denied_for_testing{0};
+
 aegis_access::BrowserReleaseChannel BrowserReleaseChannel() {
   switch (chrome::GetChannel()) {
     case version_info::Channel::STABLE:
@@ -45,6 +49,25 @@ aegis_access::AccessBuildIdentity AccessBuildIdentityForCurrentBuild() {
 
 bool CanUseAccessOptionsForCurrentBuild(aegis_access::AccessOptionsOperation operation) {
   return aegis_access::CanUseAccessOptions(AccessBuildIdentityForCurrentBuild(), operation);
+}
+
+bool CanUseFixedHttpsProxyForCurrentBuild() {
+  if (g_fixed_https_denied_for_testing.load(std::memory_order_relaxed) > 0) {
+    return false;
+  }
+  return aegis_access::CanUseFixedHttpsProxy(
+      AccessBuildIdentityForCurrentBuild(),
+      BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
+}
+
+ScopedDisallowFixedHttpsProxyForTesting::
+    ScopedDisallowFixedHttpsProxyForTesting() {
+  g_fixed_https_denied_for_testing.fetch_add(1, std::memory_order_relaxed);
+}
+
+ScopedDisallowFixedHttpsProxyForTesting::
+    ~ScopedDisallowFixedHttpsProxyForTesting() {
+  g_fixed_https_denied_for_testing.fetch_sub(1, std::memory_order_relaxed);
 }
 
 aegis_access::ChannelNamespace AccessChannelForCurrentBuild() {

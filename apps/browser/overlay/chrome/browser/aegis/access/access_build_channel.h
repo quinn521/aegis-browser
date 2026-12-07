@@ -11,9 +11,22 @@ namespace aegis::access {
 // Unspecified identities retain the existing Chromium/resource fallback.
 aegis_access::AccessBuildIdentity AccessBuildIdentityForCurrentBuild();
 bool CanUseAccessOptionsForCurrentBuild(aegis_access::AccessOptionsOperation operation);
+bool CanUseFixedHttpsProxyForCurrentBuild();
 aegis_access::ChannelNamespace AccessChannelForCurrentBuild();
 aegis_access::ChannelNamespace BundledAccessTestChannel();
 const char* LocalAccessIdentityChannel(aegis_access::ChannelNamespace channel);
+
+// Test-only RAII guard that forces fixed-https admission closed (deny-only;
+// can never admit fixed-https on Beta/Release/official builds).
+class ScopedDisallowFixedHttpsProxyForTesting {
+ public:
+  ScopedDisallowFixedHttpsProxyForTesting();
+  ScopedDisallowFixedHttpsProxyForTesting(
+      const ScopedDisallowFixedHttpsProxyForTesting&) = delete;
+  ScopedDisallowFixedHttpsProxyForTesting& operator=(
+      const ScopedDisallowFixedHttpsProxyForTesting&) = delete;
+  ~ScopedDisallowFixedHttpsProxyForTesting();
+};
 
 // Match the product channel, including explicit unbranded Alpha/Beta builds.
 // Unrecognized builds keep the production logging baseline.

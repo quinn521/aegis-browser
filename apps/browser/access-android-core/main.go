@@ -168,6 +168,40 @@ func AegisAndroidCorePrepareLoopback(id C.uint64_t, protocol C.int, requestedPor
 	return C.int(instance.prepareLoopback(loopbackProtocol(protocol), uint16(requestedPort)))
 }
 
+// AegisAndroidCorePrepareAuthenticatedHTTPLoopback reserves one paused 127.0.0.1
+// HTTP loopback listener that requires RFC 7617 Basic Proxy-Authorization matching
+// the supplied per-session username and password (fixed realm "proxy") before
+// dialing or forwarding any request. Returns the actual positive port or a negative status.
+//
+//export AegisAndroidCorePrepareAuthenticatedHTTPLoopback
+func AegisAndroidCorePrepareAuthenticatedHTTPLoopback(
+	id C.uint64_t,
+	requestedPort C.uint16_t,
+	username *C.char,
+	usernameLength C.int,
+	password *C.char,
+	passwordLength C.int,
+) C.int {
+	if username == nil || password == nil ||
+		usernameLength <= 0 || usernameLength > maxLoopbackBasicAuthComponent ||
+		passwordLength <= 0 || passwordLength > maxLoopbackBasicAuthComponent {
+		return C.AEGIS_ANDROID_CORE_INVALID_ARGUMENT
+	}
+	userBytes := C.GoBytes(unsafe.Pointer(username), usernameLength)
+	passBytes := C.GoBytes(unsafe.Pointer(password), passwordLength)
+	defer clear(userBytes)
+	defer clear(passBytes)
+	if !utf8.Valid(userBytes) || !utf8.Valid(passBytes) {
+		return C.AEGIS_ANDROID_CORE_INVALID_ARGUMENT
+	}
+	instance := cores.lookup(uint64(id))
+	if instance == nil {
+		return C.AEGIS_ANDROID_CORE_UNAVAILABLE
+	}
+	return C.int(instance.prepareAuthenticatedHTTPLoopback(
+		uint16(requestedPort), string(userBytes), string(passBytes)))
+}
+
 // AegisAndroidCoreActivateLoopback begins accepting tunnels for the remaining
 // native authorization lease. The owner calls it after checking the upstream
 // and installing the exact listener registration.
