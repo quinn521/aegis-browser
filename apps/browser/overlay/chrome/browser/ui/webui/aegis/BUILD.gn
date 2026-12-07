@@ -190,6 +190,7 @@ source_set("aegis") {
     deps += [
       "//chrome/browser/aegis/access:access_build_channel",
       "//chrome/browser/aegis/access:access_options_service",
+      "//chrome/browser/aegis/access:access_website_acceleration_controller",
     ]
     sources += [ "aegis_capture_vision.mm" ]
     frameworks = [ "Vision.framework" ]

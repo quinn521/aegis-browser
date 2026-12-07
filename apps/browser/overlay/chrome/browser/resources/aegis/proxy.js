@@ -1,6 +1,6 @@
 // 代理与额度设置只查询当前会话与套餐（Windows x64 另管理节点）；生命周期随原生设置分区结束。
 import { sendWithPromise } from "chrome://resources/js/cr.js";
-import { proxyPanel, planDetails, quotaDetails } from "./account_proxy.js";
+import { planDetails, proxyPanel, quotaDetails, websiteAccelerationPanel } from "./account_proxy.js";
 
 export function initializeProxy(root, signal) {
   const zh = navigator.language.startsWith("zh");
@@ -23,12 +23,14 @@ export function initializeProxy(root, signal) {
   const show = hasProxyNodes
     ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
     : () => {};
+  const showWebsiteAccel = websiteAccelerationPanel(root, signal, call, zh);
+  const isMacPlatform = Boolean(navigator.platform?.startsWith("Mac"));
   const setSignedOutCopy = (proxyControls) => {
     if (proxyControls === false) {
       el("directTitle").textContent = zh ? "尚未登录 Aegis Link" : "Not signed in to Aegis Link";
       el("directHint").textContent = zh
-        ? "登录后可查看当前账号的套餐状态与流量额度。"
-        : "Sign in to view your account plan status and traffic quota.";
+        ? "登录后可查看套餐状态与流量额度，并使用网站加速服务。"
+        : "Sign in to view your plan status and traffic quota, and use website acceleration.";
     } else {
       el("directTitle").textContent = zh ? "当前使用直连" : "Connected directly";
       el("directHint").textContent = zh
@@ -36,7 +38,7 @@ export function initializeProxy(root, signal) {
         : "You’re signed out. Sign in to see your subscription nodes and choose a proxy mode.";
     }
   };
-  setSignedOutCopy(navigator.platform?.startsWith("Mac") ? false : true);
+  setSignedOutCopy(isMacPlatform ? false : true);
   el("login").textContent = zh ? "登录 Aegis Link" : "Sign in to Aegis Link";
   if (usedLabel) usedLabel.textContent = zh ? "已用流量" : "Used traffic";
   if (remainingLabel) remainingLabel.textContent = zh ? "剩余流量" : "Remaining traffic";
@@ -105,6 +107,7 @@ export function initializeProxy(root, signal) {
       setQuota(undefined, true);
       if (accountActions) accountActions.hidden = proxyControls;
       show(proxyControls ? user : null);
+      showWebsiteAccel(Boolean(user.websiteAcceleration));
       const subscription = await call("subscription", { account });
       if (request !== revision) return;
       const { active, status, details } = planDetails(subscription, zh);
@@ -118,6 +121,7 @@ export function initializeProxy(root, signal) {
         clear();
         summary.hidden = true;
         signedOut.hidden = false;
+        showWebsiteAccel(isMacPlatform);
       } else {
         // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到占位行或节点控件。
         if (!verified) clear();

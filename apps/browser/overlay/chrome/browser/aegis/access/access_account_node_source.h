@@ -73,11 +73,29 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data {
   uint32_t consecutive_probe_failures() const {
     return scheduler_.consecutive_probe_failures();
   }
+  size_t catalog_node_count() const { return scheduler_.catalog_size(); }
+  bool catalog_loading() const {
+    return scheduler_.state() ==
+           aegis_access::AccountNodeSchedulerState::kWaitingForCatalog;
+  }
+  bool catalog_failed() const {
+    return scheduler_.state() ==
+           aegis_access::AccountNodeSchedulerState::kCatalogFailed;
+  }
+  bool is_preparing() const { return preparing_; }
   bool is_ready() const { return core_ready_; }
   const std::string& active_registration_id() const {
     return active_registration_id_;
   }
   uint16_t active_port() const { return active_port_; }
+
+  // Browser-internal loopback endpoint snapshot for partition-wide Global/Auto
+  // CustomProxyConfig construction. Credentials never cross WebUI/prefs.
+  std::optional<AccessLocalCoreReady> CurrentReadyEndpoint() const;
+
+  // Marks whether profile-level Global or Automatic mode requires a live
+  // hidden account node even before per-site requests arrive.
+  void SetContinuousDemand(bool active);
 
   bool HasAcknowledgedEndpoint(
       const aegis_access::OwnershipKey& owner,
@@ -117,6 +135,8 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data {
   void CommitAccountIdentityIfNeeded(const std::string& account_id);
   void FenceAndRetireCurrentCore(bool publish_unavailable);
   void StartPrepareSelectedNode();
+  void LaunchSelectedNodeCore(uint64_t epoch);
+  void OnCoordinatorRestoredForPrepare(uint64_t epoch, bool restored);
   void OnCorePrepared(uint64_t epoch, AccessLocalCoreReady result);
   bool RegisterPreparedEndpoint(const aegis_access::OwnershipKey& owner,
                                 const AccessLocalCoreReady& result);
@@ -146,6 +166,7 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data {
   std::optional<net::AuthCredentials> active_credentials_;
   bool preparing_ = false;
   bool core_ready_ = false;
+  bool continuous_demand_ = false;
   bool health_probe_in_flight_ = false;
 
   base::TimeDelta steady_health_interval_ = base::Seconds(30);

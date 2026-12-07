@@ -348,7 +348,7 @@ void AccessNetworkContextTransport::PublishAccountConfig(PartitionState& state) 
       }, weak_factory_.GetWeakPtr(), revision));
 }
 
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 void AccessNetworkContextTransport::SetSubscriptionConfig(
     network::mojom::CustomProxyConfigPtr config,
     base::OnceCallback<void(bool)> done) {

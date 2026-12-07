@@ -122,6 +122,9 @@ class AccessSiteProxyBubbleController : public base::SupportsUserData::Data {
   void OnTestProfileListenerLost(const OwnershipKey& owner,
                                  const std::string& group,
                                  const std::string& registration_id);
+  // Purges account-bound per-site proxy rules on sign-out, 401/403, cookie
+  // deletion, or account switch without touching manual Test Profiles.
+  void PurgeAccountBoundSiteChoices();
 #endif
   // Called only after Browser-owned policy evaluation selects this local
   // group. Restores its runtime binding without mutating persisted intent.
@@ -249,7 +252,9 @@ class AccessSiteProxyBubbleController : public base::SupportsUserData::Data {
   void OnCommittedAccountCoreVerified(AccessSiteHost host,
                                       uint64_t attempt,
                                       AccessLocalCoreReady result);
+  void DrainPendingAccountSitePurge();
   base::CallbackListSubscription account_node_source_subscription_;
+  std::vector<AccessSiteHost> pending_account_purge_hosts_;
   bool verifying_account_core_ = false;
 #endif
   bool RegisterPreparedCore(const OwnershipKey& owner,

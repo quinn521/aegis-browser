@@ -34,6 +34,9 @@
 #if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
 #include "chrome/browser/ui/webui/aegis/link_account_core.h"
 #endif
+#if BUILDFLAG(IS_MAC)
+#include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
+#endif
 #if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
 #include "chrome/browser/ui/webui/aegis/link_subscription.h"
 #endif
@@ -97,6 +100,19 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
     if (action == "proxy") {
       ResolveJavascriptCallback(callback,
           aegis::link::ProxyAction(profile, user_id_, input));
+      return;
+    }
+#endif
+#if BUILDFLAG(IS_MAC)
+    if (IsQuotaPageAvailable(profile) && action == "websiteAcceleration") {
+      auto* accel =
+          aegis::access::AccessWebsiteAccelerationController::GetOrCreate(
+              profile);
+      if (!accel) {
+        RejectJavascriptCallback(callback, base::Value("unavailable"));
+        return;
+      }
+      ResolveJavascriptCallback(callback, accel->HandleWebUiAction(input));
       return;
     }
 #endif
@@ -435,6 +451,9 @@ void LinkAccountHandler::Received(std::string callback,
       result.Set("proxyControls", true);
 #else
       result.Set("proxyControls", false);
+#endif
+#if BUILDFLAG(IS_MAC)
+      result.Set("websiteAcceleration", true);
 #endif
     }
     result.Set("email", Field(*principal, "email"));
