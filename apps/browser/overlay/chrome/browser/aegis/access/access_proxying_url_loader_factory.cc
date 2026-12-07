@@ -28,6 +28,9 @@
 #include "chrome/browser/aegis/access/access_request_dispatch_state.h"
 #include "chrome/browser/aegis/aegis_profile_support.h"
 #include "chrome/browser/profiles/profile.h"
+#if BUILDFLAG(IS_MAC)
+#include "components/aegis_access/access_account_node_scheduler.h"
+#endif
 #include "components/aegis_access/access_policy_evaluator.h"
 #include "components/aegis_access/published_request_runtime.h"
 #include "content/public/browser/browser_thread.h"
@@ -1087,6 +1090,7 @@ class AccessWebSocketPreparation
     const auto& group = match.effective_proxy_group_id;
     if (disposition == MatchedPolicyDisposition::kProxy &&
         (group == AccessSiteProxyBubbleController::LocalProxyGroup(metadata_.owner) ||
+         group == aegis_access::kAccountManagedProxyGroupId ||
          AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group) ||
          group.starts_with("fixed-https:"))) {
       auto* controller =
@@ -1977,7 +1981,8 @@ std::optional<std::string> AccessProxyingURLLoaderFactory::SelectedLocalCoreGrou
   if (group == AccessSiteProxyBubbleController::LocalProxyGroup(factory_owner_))
     return group;
 #if BUILDFLAG(IS_MAC)
-  if (AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group) ||
+  if (group == aegis_access::kAccountManagedProxyGroupId ||
+      AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group) ||
       group.starts_with("fixed-https:")) {
     return group;
   }

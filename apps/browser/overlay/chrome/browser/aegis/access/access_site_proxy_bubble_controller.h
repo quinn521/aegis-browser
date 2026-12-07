@@ -240,6 +240,17 @@ class AccessSiteProxyBubbleController : public base::SupportsUserData::Data {
   base::OneShotTimer saved_test_profile_publication_timer_;
   bool test_profile_revoker_installed_ = false;
   std::map<AccessSiteHost, std::string> test_profile_sites_;
+  bool UsesManagedAccountNodeSource() const;
+  void ObserveAccountNodeSource();
+  void OnAccountNodeSourceStateChanged(bool purge_account_state);
+  void OnAccountCorePrepared(AccessSiteHost host,
+                             OwnershipKey owner,
+                             AccessLocalCoreReady result);
+  void OnCommittedAccountCoreVerified(AccessSiteHost host,
+                                      uint64_t attempt,
+                                      AccessLocalCoreReady result);
+  base::CallbackListSubscription account_node_source_subscription_;
+  bool verifying_account_core_ = false;
 #endif
   bool RegisterPreparedCore(const OwnershipKey& owner,
                             const AccessLocalCoreReady& result);

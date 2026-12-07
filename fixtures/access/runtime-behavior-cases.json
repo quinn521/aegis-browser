@@ -174,6 +174,32 @@
       "dispatchGate": "require_per_session_basic_http_auth_or_verified_caller_identity",
       "revocationAction": "reject_connection_without_metering_or_egress",
       "expectedOriginReceipt": "zero_origin_receipt_and_zero_metered_usage"
+    },
+    {
+      "id": "RB14-hidden-node-failover",
+      "category": "hidden_node_failover",
+      "channel": "beta",
+      "profileScope": "ordinary",
+      "site": "protected.example.test",
+      "binding": { "contractVersion": 1, "coreId": "xray", "intent": "proxy" },
+      "authorization": "two_consecutive_https_204_failures_or_unexpected_core_exit",
+      "expectedSelection": "advance_to_next_server_ordered_node_after_fence",
+      "dispatchGate": "fence_affected_sites_before_stopping_old_core_until_new_ack",
+      "revocationAction": "retire_unhealthy_core_abort_inflight_writes_without_replay",
+      "expectedOriginReceipt": "zero_direct_and_no_duplicate_write"
+    },
+    {
+      "id": "RB15-catalog-node-revocation-or-rotation",
+      "category": "catalog_node_revocation_or_rotation",
+      "channel": "beta",
+      "profileScope": "ordinary",
+      "site": "protected.example.test",
+      "binding": { "contractVersion": 1, "coreId": "xray", "intent": "proxy" },
+      "authorization": "active_node_removed_or_parameters_rotated_in_catalog",
+      "expectedSelection": "retire_old_core_immediately_and_rebind_or_fail_closed",
+      "dispatchGate": "fence_before_stopping_old_core_never_fallback_to_direct",
+      "revocationAction": "stop_stale_core_immediately_and_advance_selection_generation",
+      "expectedOriginReceipt": "zero_direct_and_zero_stale_node_egress"
     }
   ]
 }

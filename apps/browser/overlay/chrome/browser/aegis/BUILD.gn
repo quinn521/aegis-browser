@@ -345,6 +345,7 @@ source_set("aegis") {
       "aegis_torrent_client.h",
     ]
     deps += [
+      "//chrome/browser/ui/webui/aegis:link_account_core",
       "//services/network/public/mojom",
       "//chrome/services/aegis_torrent/public/mojom",
       "//sandbox/mac:seatbelt_extension",

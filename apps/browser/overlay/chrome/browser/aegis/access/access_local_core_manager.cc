@@ -59,11 +59,14 @@
 #include "chrome/browser/aegis/access/access_local_core_win.h"
 #include "chrome/browser/aegis/access/access_private_files_win.h"
 #else
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "base/files/file_descriptor_watcher_posix.h"
 #include "base/posix/eintr_wrapper.h"
+#include "openssl/mem.h"
 #endif
 #include "chrome/browser/aegis/access/access_core_log_share.h"
 
@@ -151,7 +154,195 @@ std::optional<base::FilePath> ResolveSelectedAccessInternalCoreManifestMac() {
   }
   return ResolveBundledAccessInternalCoreManifestMac();
 }
+
+constexpr size_t kMaxAccountManifestBytesMac = 65536;
+constexpr size_t kMaxAccountExecutableBytesMac = 128 * 1024 * 1024;
+
+bool IsLowerHexSha256Mac(std::string_view value) {
+  return value.size() == 64 &&
+         std::ranges::all_of(value, [](char ch) {
+           return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+         });
+}
+
+bool IsNonSymlinkEntryMac(const base::FilePath& path) {
+  struct stat info{};
+  return lstat(path.value().c_str(), &info) == 0 && !S_ISLNK(info.st_mode);
+}
+
+bool ReadRegularNoFollowMac(const base::FilePath& path,
+                            size_t max_bytes,
+                            bool require_executable,
+                            std::vector<uint8_t>& out) {
+  base::ScopedFD fd(HANDLE_EINTR(
+      open(path.value().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)));
+  if (!fd.is_valid()) {
+    return false;
+  }
+  struct stat info{};
+  if (fstat(fd.get(), &info) != 0 || !S_ISREG(info.st_mode) ||
+      info.st_size <= 0 || static_cast<uint64_t>(info.st_size) > max_bytes ||
+      (require_executable && (info.st_mode & S_IXUSR) == 0)) {
+    return false;
+  }
+  const size_t expected_size = static_cast<size_t>(info.st_size);
+  out.resize(expected_size);
+  size_t offset = 0;
+  while (offset < expected_size) {
+    const ssize_t read_bytes =
+        HANDLE_EINTR(read(fd.get(), out.data() + offset, expected_size - offset));
+    if (read_bytes <= 0) {
+      return false;
+    }
+    offset += static_cast<size_t>(read_bytes);
+  }
+  uint8_t extra = 0;
+  return HANDLE_EINTR(read(fd.get(), &extra, 1)) == 0;
+}
+
+bool ResolveAccountExecutableFromManifestMac(
+    const base::FilePath& manifest_path,
+    const base::DictValue& manifest,
+    base::FilePath& executable) {
+  const auto* binary_path = manifest.FindString("binaryPath");
+  const auto* relative_path = manifest.FindString("binaryRelativePath");
+  if ((binary_path != nullptr) == (relative_path != nullptr)) {
+    return false;
+  }
+  if (const auto* source_pin = manifest.FindString("sourceArtifactSha256")) {
+    if (!IsLowerHexSha256Mac(*source_pin)) {
+      return false;
+    }
+  }
+  if (relative_path) {
+    if (*relative_path != "Helpers/xray" ||
+        manifest_path.BaseName().value() != "core-manifest.json") {
+      return false;
+    }
+    const base::FilePath core_dir = manifest_path.DirName();
+    const base::FilePath resources_dir = core_dir.DirName();
+    const base::FilePath version_dir = resources_dir.DirName();
+    const base::FilePath versions_dir = version_dir.DirName();
+    const base::FilePath framework_dir = versions_dir.DirName();
+    const std::string framework_name = framework_dir.BaseName().value();
+    if (core_dir.BaseName().value() != "AegisAccessCore" ||
+        resources_dir.BaseName().value() != "Resources" ||
+        version_dir.empty() || version_dir.BaseName().value() == "Current" ||
+        versions_dir.BaseName().value() != "Versions" ||
+        framework_name.size() <= kFrameworkExtension.size() ||
+        !framework_name.ends_with(kFrameworkExtension)) {
+      return false;
+    }
+    const base::FilePath helpers_dir = version_dir.AppendASCII("Helpers");
+    const base::FilePath candidate = helpers_dir.AppendASCII("xray");
+    for (const auto& entry : {framework_dir, versions_dir, version_dir,
+                              resources_dir, core_dir, manifest_path,
+                              helpers_dir, candidate}) {
+      if (!IsNonSymlinkEntryMac(entry)) {
+        return false;
+      }
+    }
+    const base::FilePath canonical_version =
+        base::MakeAbsoluteFilePath(version_dir);
+    const base::FilePath canonical_manifest =
+        base::MakeAbsoluteFilePath(manifest_path);
+    const base::FilePath canonical_candidate =
+        base::MakeAbsoluteFilePath(candidate);
+    const base::FilePath canonical_versions = canonical_version.DirName();
+    const std::string canonical_framework_name =
+        canonical_versions.DirName().BaseName().value();
+    if (canonical_version.empty() ||
+        canonical_version.BaseName().value() == "Current" ||
+        canonical_versions.BaseName().value() != "Versions" ||
+        canonical_framework_name.size() <= kFrameworkExtension.size() ||
+        !canonical_framework_name.ends_with(kFrameworkExtension) ||
+        canonical_manifest !=
+            canonical_version.AppendASCII("Resources")
+                .AppendASCII("AegisAccessCore")
+                .AppendASCII("core-manifest.json") ||
+        canonical_candidate !=
+            canonical_version.AppendASCII("Helpers").AppendASCII("xray")) {
+      return false;
+    }
+    executable = canonical_candidate;
+    return true;
+  }
+#if BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED)
+  if (binary_path->find('\0') != std::string::npos) {
+    return false;
+  }
+  const base::FilePath candidate = base::FilePath::FromUTF8Unsafe(*binary_path);
+  if (!candidate.IsAbsolute() || candidate.ReferencesParent() ||
+      !IsNonSymlinkEntryMac(candidate)) {
+    return false;
+  }
+  const base::FilePath canonical_candidate =
+      base::MakeAbsoluteFilePath(candidate);
+  if (canonical_candidate.empty()) {
+    return false;
+  }
+  executable = canonical_candidate;
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool VerifyAndResolveMacAccountCoreExecutable(base::FilePath& executable) {
+  const auto manifest_path = ResolveAccessAccountCoreManifestMac();
+  if (!manifest_path || !manifest_path->IsAbsolute() ||
+      manifest_path->ReferencesParent()) {
+    return false;
+  }
+  std::vector<uint8_t> manifest_bytes;
+  if (!ReadRegularNoFollowMac(*manifest_path, kMaxAccountManifestBytesMac,
+                              /*require_executable=*/false, manifest_bytes)) {
+    return false;
+  }
+  const std::string_view manifest_json(
+      reinterpret_cast<const char*>(manifest_bytes.data()),
+      manifest_bytes.size());
+  const auto manifest =
+      base::JSONReader::ReadDict(manifest_json, base::JSON_PARSE_RFC);
+  if (!manifest || manifest->FindInt("schemaVersion") != 2) {
+    return false;
+  }
+  const auto* pin = manifest->FindString("binarySha256");
+  base::FilePath candidate;
+  if (!pin || !IsLowerHexSha256Mac(*pin) ||
+      !ResolveAccountExecutableFromManifestMac(*manifest_path, *manifest,
+                                               candidate)) {
+    return false;
+  }
+  std::vector<uint8_t> binary_bytes;
+  if (!ReadRegularNoFollowMac(candidate, kMaxAccountExecutableBytesMac,
+                              /*require_executable=*/true, binary_bytes) ||
+      base::HexEncodeLower(crypto::hash::Sha256(binary_bytes)) != *pin) {
+    return false;
+  }
+  executable = std::move(candidate);
+  return true;
+}
 }  // namespace
+
+std::optional<base::FilePath> ResolveAccessAccountCoreManifestMac() {
+  if (!CanUseAccountAccelerationForCurrentBuild()) {
+    return std::nullopt;
+  }
+  const auto* command = base::CommandLine::ForCurrentProcess();
+  if (command->HasSwitch("aegis-access-dev-core-manifest")) {
+#if BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED)
+    const auto manifest =
+        command->GetSwitchValuePath("aegis-access-dev-core-manifest");
+    if (!manifest.empty() && manifest.IsAbsolute() &&
+        !manifest.ReferencesParent()) {
+      return manifest;
+    }
+#endif
+    return std::nullopt;
+  }
+  return ResolveBundledAccessInternalCoreManifestMac();
+}
 
 bool CanResolveAccessInternalTestCoreInput() {
   const auto* command = base::CommandLine::ForCurrentProcess();
@@ -541,9 +732,15 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
         input_.source != AccessLocalCoreSource::kPrivateTestBundle) return false;
     std::string manifest_json;
     std::string node_json;
-    // 订阅仅提供握手参数。路径与 Windows amd64 核心摘要由客户端固定，
-    // 后续沿用私有目录、精确字节校验和退出清理，不启动服务器指定的程序。
+    base::FilePath binary;
+#if BUILDFLAG(IS_MAC)
+    bool mac_account_core_verified = false;
+#endif
+    // 订阅仅提供握手参数。核心路径与摘要校验由客户端固定（Windows 使用安装目录
+    // AegisLink/xray.exe，macOS 使用签名包内 Framework Helpers/xray 原地运行），
+    // 绝不启动服务器指定的程序或把 Helpers/xray 复制出签名包。
     if (!subscription_.empty()) {
+#if BUILDFLAG(IS_WIN)
       base::FilePath root;
       if (!base::PathService::Get(base::DIR_EXE, &root)) return false;
       base::DictValue bundled;
@@ -553,48 +750,69 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
                   "b6ebf3076226c8670af6f37e93508fabe6582744facf4637946fc3b451f5b07e");
       manifest_json = base::WriteJson(bundled).value_or("");
       node_json = subscription_;
+#elif BUILDFLAG(IS_MAC)
+      if (!VerifyAndResolveMacAccountCoreExecutable(binary)) return false;
+      mac_account_core_verified = true;
+      node_json = subscription_;
+#else
+      return false;
+#endif
     } else if (!base::ReadFileToStringWithMaxSize(input_.manifest, &manifest_json, 65536) ||
         !base::ReadFileToStringWithMaxSize(input_.node_config, &node_json, 1024 * 1024))
       return false;
-    auto manifest = base::JSONReader::ReadDict(manifest_json, base::JSON_PARSE_RFC);
     auto node = base::JSONReader::ReadDict(node_json, base::JSON_PARSE_RFC);
-    if (!manifest || !node) return false;
-    base::FilePath binary;
-    if (input_.source == AccessLocalCoreSource::kPrivateTestBundle) {
+    if (!node) return false;
+#if BUILDFLAG(IS_WIN)
+    std::optional<std::vector<uint8_t>> bytes;
+#endif
+    if (
+#if BUILDFLAG(IS_MAC)
+        !mac_account_core_verified
+#else
+        true
+#endif
+    ) {
+      auto manifest = base::JSONReader::ReadDict(manifest_json, base::JSON_PARSE_RFC);
+      if (!manifest) return false;
+      if (input_.source == AccessLocalCoreSource::kPrivateTestBundle) {
 #if BUILDFLAG(AEGIS_PRIVATE_TEST_NODE_ENABLED)
-      const auto* channel = manifest->FindString("channel");
-      const auto* relative = manifest->FindString("binaryRelativePath");
+        const auto* channel = manifest->FindString("channel");
+        const auto* relative = manifest->FindString("binaryRelativePath");
 #if BUILDFLAG(IS_WIN)
-      constexpr char kPrivateExecutable[] = "xray.exe";
+        constexpr char kPrivateExecutable[] = "xray.exe";
 #else
-      constexpr char kPrivateExecutable[] = "xray";
+        constexpr char kPrivateExecutable[] = "xray";
 #endif
-      const auto* node_name = manifest->FindString("nodeConfigRelativePath");
-      const auto* node_pin = manifest->FindString("nodeConfigSha256");
-      if (manifest->FindInt("schemaVersion") != 1 || !channel ||
-          *channel != LocalAccessIdentityChannel(BundledAccessTestChannel()) ||
-          !relative || *relative != kPrivateExecutable || !node_name || *node_name != "node.json" ||
-          input_.node_config != input_.manifest.DirName().AppendASCII("node.json") ||
-          !node_pin || base::HexEncodeLower(crypto::hash::Sha256(base::as_byte_span(node_json))) != *node_pin)
+        const auto* node_name = manifest->FindString("nodeConfigRelativePath");
+        const auto* node_pin = manifest->FindString("nodeConfigSha256");
+        if (manifest->FindInt("schemaVersion") != 1 || !channel ||
+            *channel != LocalAccessIdentityChannel(BundledAccessTestChannel()) ||
+            !relative || *relative != kPrivateExecutable || !node_name || *node_name != "node.json" ||
+            input_.node_config != input_.manifest.DirName().AppendASCII("node.json") ||
+            !node_pin || base::HexEncodeLower(crypto::hash::Sha256(base::as_byte_span(node_json))) != *node_pin)
+          return false;
+        binary = input_.manifest.DirName().AppendASCII(kPrivateExecutable);
+#else
         return false;
-      binary = input_.manifest.DirName().AppendASCII(kPrivateExecutable);
-#else
-      return false;
 #endif
-    } else {
-      const auto* path = manifest->FindString("binaryPath");
-      if (!path) return false;
-      if (path->find('\0') != std::string::npos) return false;
-      binary = base::FilePath::FromUTF8Unsafe(*path);
-    }
-    const auto* pin = manifest->FindString("binarySha256");
-    if (!pin || !binary.IsAbsolute()) return false;
+      } else {
+        const auto* path = manifest->FindString("binaryPath");
+        if (!path) return false;
+        if (path->find('\0') != std::string::npos) return false;
+        binary = base::FilePath::FromUTF8Unsafe(*path);
+      }
+      const auto* pin = manifest->FindString("binarySha256");
+      if (!pin || !binary.IsAbsolute()) return false;
 #if BUILDFLAG(IS_WIN)
-    if (!binary.MatchesExtension(FILE_PATH_LITERAL(".exe"))) return false;
+      if (!binary.MatchesExtension(FILE_PATH_LITERAL(".exe"))) return false;
 #endif
-    auto bytes = base::ReadFileToBytes(binary);
-    if (!bytes || base::HexEncodeLower(crypto::hash::Sha256(*bytes)) != *pin)
-      return false;
+      auto read_bytes = base::ReadFileToBytes(binary);
+      if (!read_bytes || base::HexEncodeLower(crypto::hash::Sha256(*read_bytes)) != *pin)
+        return false;
+#if BUILDFLAG(IS_WIN)
+      bytes = std::move(read_bytes);
+#endif
+    }
     const auto* outbound = SelectedOutbound(*node);
     if (!outbound) return false;
     // The selected outbound is copied privately; no subscription, system
@@ -657,11 +875,24 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
     const auto config_path = directory_.GetPath().AppendASCII("config.json");
     std::string serialized;
     if (!base::JSONWriter::Write(config, &serialized)) return false;
+#if !BUILDFLAG(IS_WIN)
+    base::ScopedClosureRunner cleanse_serialized(base::BindOnce(
+        [](std::string* secret) {
+          if (!secret->empty()) {
+            OPENSSL_cleanse(secret->data(), secret->size());
+          }
+        },
+        &serialized));
+    // Atomically create 0600 with O_NOFOLLOW before writing any secret bytes.
+    base::ScopedFD raw_fd(HANDLE_EINTR(
+        open(config_path.value().c_str(),
+             O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600)));
+    if (!raw_fd.is_valid()) return false;
+    base::File file(std::move(raw_fd));
+#else
     // Create private before writing secret bytes, rather than chmod after.
     base::File file(config_path, base::File::FLAG_CREATE | base::File::FLAG_WRITE);
     if (!file.IsValid()) return false;
-#if BUILDFLAG(IS_MAC)
-    if (!base::SetPosixFilePermissions(config_path, 0600)) return false;
 #endif
     if (!file.WriteAtCurrentPosAndCheck(base::as_byte_span(serialized))) return false;
     file.Close();
@@ -702,6 +933,11 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
     }
     options.fds_to_remap = {{output, STDOUT_FILENO}, {output, STDERR_FILENO}};
     process_ = base::LaunchProcess(command, options);
+#if BUILDFLAG(IS_MAC)
+    if (process_.IsValid()) {
+      owned_child_ = CaptureAccessOwnedChildMac(process_.Pid());
+    }
+#endif
 #endif
     return process_.IsValid();
   }

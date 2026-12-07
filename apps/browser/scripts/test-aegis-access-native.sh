@@ -171,6 +171,15 @@ fi
   -o "$TEST_ROOT/access_link_portal_contract_test"
 "$TEST_ROOT/access_link_portal_contract_test"
 
+# Hidden account node scheduler & failover/revocation state machine (pure C++20).
+"$CXX_BIN" -std=c++20 -Wall -Wextra -Werror -pedantic \
+  -I"$BROWSER_DIR/overlay" \
+  "$COMPONENT_DIR/access_link_portal_contract.cc" \
+  "$COMPONENT_DIR/access_account_node_scheduler.cc" \
+  "$COMPONENT_DIR/access_account_node_scheduler_test.cc" \
+  -o "$TEST_ROOT/access_account_node_scheduler_test"
+"$TEST_ROOT/access_account_node_scheduler_test"
+
 python3 "$BROWSER_DIR/access-cmake/generate_share_link_vectors.py" \
   "$PROJECT_ROOT/fixtures/access/share-links" "$TEST_ROOT/share_link_vectors.inc"
 

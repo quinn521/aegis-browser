@@ -58,6 +58,17 @@ source_set("access_link_portal_contract") {
   ]
 }
 
+source_set("access_account_node_scheduler") {
+  sources = [
+    "access_account_node_scheduler.cc",
+    "access_account_node_scheduler.h",
+  ]
+  public_deps = [
+    ":access_link_portal_contract",
+    ":access_route_types",
+  ]
+}
+
 source_set("access_prepared_listener") {
   sources = [ "access_prepared_listener.cc", "access_prepared_listener.h" ]
   deps = [ "//base" ]
