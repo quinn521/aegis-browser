@@ -1,17 +1,20 @@
 // Copyright 2026 GCSA
 // Profile-owned macOS Website Acceleration controller implementing Manual
-// (default) and Global modes, 3-state per-site overrides ("使用连接服务",
-// "使用原有连接", "清除站点选择"), Private/OTR isolation, mandatory Global
-// bypasses (portal domain, loopback, LAN/RFC1918/CGNAT/ULA), Enterprise Policy
-// precedence, fail-closed Global gating with explicit "切回手动" recovery, and
-// safe GET-only tab reload coordination.
+// (default), Automatic (network-region aware dual-source Community + GCSA
+// routing), and Global modes, 3-state per-site overrides ("使用连接服务",
+// "使用原有连接", "清除站点选择"), Private/OTR isolation, mandatory bypasses,
+// Enterprise Policy precedence, fail-closed gating with explicit "切回手动"
+// recovery, and safe GET-only tab reload coordination.
 #ifndef CHROME_BROWSER_AEGIS_ACCESS_ACCESS_WEBSITE_ACCELERATION_CONTROLLER_H_
 #define CHROME_BROWSER_AEGIS_ACCESS_ACCESS_WEBSITE_ACCELERATION_CONTROLLER_H_
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/callback_list.h"
@@ -19,13 +22,20 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/supports_user_data.h"
+#include "base/time/time.h"
+#include "base/timer/timer.h"
 #include "base/values.h"
 #include "chrome/browser/aegis/access/access_site_intent.h"
+#include "components/aegis_access/access_automatic_rule_engine.h"
 #include "components/aegis_access/access_website_acceleration_mode.h"
 #include "components/prefs/pref_change_registrar.h"
+#include "net/base/network_change_notifier.h"
 #include "url/gurl.h"
 
 class Profile;
+namespace network {
+class SimpleURLLoader;
+}
 
 namespace aegis::access {
 
@@ -41,11 +51,20 @@ struct WebsiteAccelerationSiteSnapshot {
   aegis_access::WebsiteSiteRouteChoice site_choice =
       aegis_access::WebsiteSiteRouteChoice::kFollowMode;
   aegis_access::GlobalModeEvaluation global_evaluation;
+  aegis_access::NetworkRegionSource region_source =
+      aegis_access::NetworkRegionSource::kFollowCurrentNetwork;
+  aegis_access::NetworkRegion effective_region =
+      aegis_access::NetworkRegion::kUnknown;
+  aegis_access::AutomaticHostRouteDecision automatic_site_decision =
+      aegis_access::AutomaticHostRouteDecision::kDirectUnmatched;
+  bool region_checking = false;
   bool enterprise_proxy_managed = false;
   bool mandatory_global_bypass = false;
+  bool automatic_fail_closed = false;
+  bool offer_switch_to_manual = false;
   bool partition_config_acknowledged = true;
   bool skipped_unsafe_reload = false;
-  bool automatic_supported = false;
+  bool automatic_supported = true;
 
   friend bool operator==(const WebsiteAccelerationSiteSnapshot& a,
                          const WebsiteAccelerationSiteSnapshot& b) {
@@ -63,16 +82,27 @@ struct WebsiteAccelerationSiteSnapshot {
            a.global_evaluation.fail_closed == b.global_evaluation.fail_closed &&
            a.global_evaluation.offer_switch_to_manual ==
                b.global_evaluation.offer_switch_to_manual &&
+           a.region_source == b.region_source &&
+           a.effective_region == b.effective_region &&
+           a.automatic_site_decision == b.automatic_site_decision &&
+           a.region_checking == b.region_checking &&
            a.enterprise_proxy_managed == b.enterprise_proxy_managed &&
            a.mandatory_global_bypass == b.mandatory_global_bypass &&
+           a.automatic_fail_closed == b.automatic_fail_closed &&
+           a.offer_switch_to_manual == b.offer_switch_to_manual &&
            a.partition_config_acknowledged == b.partition_config_acknowledged &&
            a.skipped_unsafe_reload == b.skipped_unsafe_reload &&
            a.automatic_supported == b.automatic_supported;
   }
 };
 
-class AccessWebsiteAccelerationController : public base::SupportsUserData::Data {
+class AccessWebsiteAccelerationController
+    : public base::SupportsUserData::Data,
+      public net::NetworkChangeNotifier::NetworkChangeObserver {
  public:
+  using RegionLookupCallback = base::RepeatingCallback<void(
+      base::OnceCallback<void(aegis_access::NetworkRegionDetection)>)>;
+
   // True on DEV/Alpha/Beta macOS builds for supported regular and OTR Profiles.
   static bool IsAdmittedForBubble(Profile* profile);
   static AccessWebsiteAccelerationController* Get(Profile* profile);
@@ -91,14 +121,35 @@ class AccessWebsiteAccelerationController : public base::SupportsUserData::Data 
   bool IsEnterpriseProxyManaged() const;
   bool IsAutomaticModeSupported() const { return automatic_supported_; }
 
-  // Switches regular-profile acceleration mode (Manual or Global in M-A3;
-  // Automatic in M-A4). Rejects non-Manual modes on Private/OTR Profiles.
+  // Switches regular-profile acceleration mode (Manual, Automatic, or Global).
+  // Rejects non-Manual modes on Private/OTR Profiles.
   bool SetMode(aegis_access::WebsiteAccelerationMode mode,
                base::OnceCallback<void(bool)> completion = {});
 
   // Explicit fail-closed recovery action ("切回手动") available even while
   // signed out or when all nodes/quota are unavailable.
   void SwitchToManualMode(base::OnceCallback<void(bool)> completion = {});
+
+  // Network environment ("auto" via ip.gcsa.com / ip.erjinyi.com, or manual
+  // "cn" / "non_cn").
+  aegis_access::NetworkRegionSource ConfiguredRegionSource() const;
+  aegis_access::NetworkRegion EffectiveNetworkRegion() const;
+  bool SetRegionPreference(aegis_access::NetworkRegionSource source,
+                           aegis_access::NetworkRegion manual_region =
+                               aegis_access::NetworkRegion::kUnknown);
+  void RefreshNetworkRegion();
+
+  // Dual rule sources (v1 whole-set Community + GCSA; no per-category or local
+  // file import in v1 Beta).
+  bool IsCommunityRulesEnabled() const;
+  bool IsGcsaRulesEnabled() const;
+  void SetCommunityRulesEnabled(bool enabled);
+  void SetGcsaRulesEnabled(bool enabled);
+  void RefreshCommunityRules();
+  void RefreshGcsaRules();
+  const aegis_access::CommunityGeoSiteSnapshot& ActiveCommunitySnapshot() const {
+    return community_snapshot_;
+  }
 
   // 3-state per-site choice ("使用连接服务", "使用原有连接", "清除站点选择").
   aegis_access::WebsiteSiteRouteChoice GetSiteChoice(
@@ -119,14 +170,26 @@ class AccessWebsiteAccelerationController : public base::SupportsUserData::Data 
   base::DictValue BuildWebUiState() const;
 
   void SetEnterpriseProxyManagedForTesting(std::optional<bool> managed_override);
+  void SetRegionLookupForTesting(RegionLookupCallback callback);
+  bool ApplyCommunityGeoSiteDatabaseForTesting(
+      std::span<const uint8_t> database_bytes,
+      std::string tag,
+      std::string published_at,
+      std::string checksum_text);
 
  private:
   explicit AccessWebsiteAccelerationController(Profile* profile);
 
+  // net::NetworkChangeNotifier::NetworkChangeObserver:
+  void OnNetworkChanged(
+      net::NetworkChangeNotifier::ConnectionType type) override;
+
   void ObserveNodeSourceIfRegular();
+  void OnAccountCatalogOrRulesChanged();
   void OnNodeSourceStateChanged(bool purge_account_state);
   void OnPrefChanged();
   aegis_access::GlobalModeEvaluation EvaluateGlobalState() const;
+  aegis_access::MergedAutomaticRules CompileAutomaticRules() const;
   void ReconcilePartitionRoute(bool reload_tabs_after_ack,
                                base::OnceCallback<void(bool)> completion = {});
   void OnPartitionConfigPublished(uint64_t publication_id,
@@ -138,6 +201,28 @@ class AccessWebsiteAccelerationController : public base::SupportsUserData::Data 
   std::set<std::string> ReadOriginalConnectionSiteSet() const;
   void PurgeAccountSiteOverrides();
 
+  void StartAutomaticRegionLookupIfNeeded(bool force);
+  void OnRegionHttpCompleted(uint64_t attempt, std::optional<std::string> body);
+  void ApplyRegionDetectionResult(uint64_t attempt,
+                                  aegis_access::NetworkRegionDetection result,
+                                  base::TimeDelta backoff);
+  void ExpireAutomaticRegion();
+
+  void RestoreCachedCommunityRules();
+  void PersistCommunityRulesSnapshot(
+      const aegis_access::CommunityGeoSiteSnapshot& snapshot,
+      const std::string& updated_at);
+  void OnGeoSiteReleaseMetadataLoaded(std::optional<std::string> body);
+  void OnGeoSiteChecksumLoaded(std::string tag,
+                               std::string published_at,
+                               std::string db_url,
+                               std::string expected_db_sha256,
+                               std::optional<std::string> checksum_body);
+  void OnGeoSiteDatabaseLoaded(std::string tag,
+                               std::string published_at,
+                               std::string expected_db_sha256,
+                               std::optional<std::string> db_body);
+
   const raw_ptr<Profile> profile_;
   PrefChangeRegistrar pref_registrar_;
   base::CallbackListSubscription node_source_subscription_;
@@ -146,8 +231,25 @@ class AccessWebsiteAccelerationController : public base::SupportsUserData::Data 
   // Ephemeral per-site "使用原有连接" overrides for Private/OTR Profiles only.
   std::set<std::string> otr_original_sites_;
   std::optional<bool> enterprise_managed_for_testing_;
+  RegionLookupCallback region_lookup_for_testing_;
 
-  bool automatic_supported_ = false;
+  aegis_access::CommunityGeoSiteSnapshot community_snapshot_;
+  std::string community_updated_at_;
+  bool community_updating_ = false;
+  bool community_update_failed_ = false;
+  std::unique_ptr<network::SimpleURLLoader> geosite_loader_;
+
+  std::unique_ptr<network::SimpleURLLoader> region_loader_;
+  uint64_t region_lookup_attempt_ = 0;
+  bool region_checking_ = false;
+  aegis_access::NetworkRegion detected_region_ =
+      aegis_access::NetworkRegion::kUnknown;
+  std::string detected_country_code_;
+  base::TimeTicks region_expires_at_;
+  base::TimeTicks region_backoff_until_;
+  base::OneShotTimer region_expiry_timer_;
+
+  bool automatic_supported_ = true;
   bool updating_prefs_internally_ = false;
   bool partition_config_acknowledged_ = true;
   bool has_active_partition_config_ = false;

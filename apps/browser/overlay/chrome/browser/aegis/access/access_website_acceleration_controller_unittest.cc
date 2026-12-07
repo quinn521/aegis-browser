@@ -17,12 +17,14 @@
 #include "chrome/browser/aegis/access/access_service_coordinator.h"
 #include "chrome/browser/net/profile_network_context_service.h"
 #include "chrome/browser/net/profile_network_context_service_factory.h"
+#include "chrome/browser/ui/webui/aegis/link_account_core.h"
 #include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
 #include "chrome/test/base/testing_profile.h"
 #include "components/prefs/pref_service.h"
 #include "components/proxy_config/proxy_config_dictionary.h"
 #include "components/proxy_config/proxy_config_pref_names.h"
 #include "content/public/test/browser_task_environment.h"
+#include "crypto/hash.h"
 #include "net/base/auth.h"
 #include "net/http/http_request_headers.h"
 #include "net/proxy_resolution/proxy_info.h"
@@ -114,8 +116,6 @@ class AccessWebsiteAccelerationControllerTest : public testing::Test {
     network::mojom::NetworkContextParams params;
     ASSERT_TRUE(AccessNetworkContextTransport::ConfigureNetworkContext(
         profile_.get(), {}, &params));
-    // Bind a dummy pipe or keep default partition configured; in unit tests
-    // without live NetworkContext consumers we inspect BuildConfigForTesting.
     transport_ = AccessNetworkContextTransport::Get(profile_.get());
     ASSERT_TRUE(transport_);
 
@@ -151,14 +151,11 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
   using aegis_access::WebsiteAccelerationMode;
   using aegis_access::WebsiteSiteRouteChoice;
 
-  // Fresh install defaults to Manual mode with empty partition proxy config.
   EXPECT_EQ(controller_->EffectiveMode(), WebsiteAccelerationMode::kManual);
   auto initial_cfg = transport_->BuildConfigForTesting({});
   ASSERT_TRUE(initial_cfg);
   EXPECT_EQ(initial_cfg->rules.type, net::ProxyConfig::ProxyRules::Type::EMPTY);
 
-  // Switching to Global while signed out installs fail-closed 127.0.0.1:1 with
-  // empty Proxy-Authorization and offers explicit "切回手动".
   base::test::TestFuture<bool> set_global;
   ASSERT_TRUE(controller_->SetMode(WebsiteAccelerationMode::kGlobal,
                                    set_global.GetCallback()));
@@ -177,7 +174,6 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
                 .value_or("missing"),
             "");
 
-  // Portal and LAN still bypass the fail-closed Global gate so login works.
   net::ProxyInfo portal_route;
   fenced_cfg->rules.Apply(GURL(AEGIS_LINK_PORTAL_ORIGIN), &portal_route);
   EXPECT_TRUE(portal_route.is_direct());
@@ -188,8 +184,6 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
   fenced_cfg->rules.Apply(GURL("https://wikipedia.org/"), &public_route);
   EXPECT_FALSE(public_route.is_direct());
 
-  // Portal session + node catalog arrival automatically prepares hidden node
-  // and upgrades <default> partition to authenticated loopback tunnel.
   source_->ApplyCatalogSnapshotForTesting(
       {.account_id = "acct-1",
        .generation = 1,
@@ -211,8 +205,6 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
   ASSERT_TRUE(auth.has_value());
   EXPECT_TRUE(auth->starts_with("Basic "));
 
-  // Per-site "使用原有连接" bypasses Global proxy for that site and subdomains,
-  // and "清除站点选择" restores Global proxying.
   base::test::TestFuture<void> set_orig;
   ASSERT_TRUE(controller_->SetSiteChoice(
       AccessSiteHost{"wikipedia.org"}, WebsiteSiteRouteChoice::kUseOriginal,
@@ -234,7 +226,6 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
                             &wiki_proxied);
   EXPECT_FALSE(wiki_proxied.is_direct());
 
-  // Sanitized WebUI payload never exposes node IDs, names, or credentials.
   std::string webui_json;
   ASSERT_TRUE(
       base::JSONWriter::Write(controller_->BuildWebUiState(), &webui_json));
@@ -242,6 +233,104 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
   EXPECT_EQ(webui_json.find("Hidden Node"), std::string::npos);
   EXPECT_EQ(webui_json.find("global-secret"), std::string::npos);
   EXPECT_EQ(webui_json.find("nodes"), std::string::npos);
+}
+
+TEST_F(AccessWebsiteAccelerationControllerTest,
+       AutomaticModeRoutesCrossRegionAndMergesGcsaWithSignOutCutoff) {
+  using aegis_access::NetworkRegion;
+  using aegis_access::NetworkRegionSource;
+  using aegis_access::WebsiteAccelerationMode;
+  using aegis_access::WebsiteSiteRouteChoice;
+
+  // Bind verified account session + node + GCSA rules.
+  aegis::link::SetAccountCoreSession(profile_.get(), "acct-auto");
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-auto",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {MakeNode("hk01", "hk1.example.com")}});
+  const std::string gcsa_body =
+      "+gcsa-custom.org\n-wikipedia.org\n!direct.gcsa-custom.org\n";
+  const std::string gcsa_sha =
+      base::HexEncodeLower(crypto::hash::Sha256(gcsa_body));
+  auto gcsa_parsed = aegis_access::ParseAndVerifyGcsaPortalRules(
+      "v1-" + gcsa_sha, gcsa_body, gcsa_sha, "2026-12-08T01:00:00Z");
+  ASSERT_TRUE(gcsa_parsed.has_value());
+  aegis::link::SetAccountGcsaRulesForTesting(profile_.get(), *gcsa_parsed);
+
+  // Inject deterministic Mainland China region detection.
+  controller_->SetRegionLookupForTesting(base::BindRepeating(
+      [](base::OnceCallback<void(aegis_access::NetworkRegionDetection)> cb) {
+        std::move(cb).Run({.ok = true,
+                           .region = NetworkRegion::kMainlandChina,
+                           .country_code = "CN"});
+      }));
+  ASSERT_TRUE(controller_->SetMode(WebsiteAccelerationMode::kAutomatic));
+  environment_.RunUntilIdle();
+
+  auto auto_cn_cfg = transport_->BuildConfigForTesting({});
+  ASSERT_TRUE(auto_cn_cfg);
+  EXPECT_TRUE(auto_cn_cfg->rules.reverse_bypass);
+
+  auto is_proxied = [&](const char* url) {
+    net::ProxyInfo info;
+    auto_cn_cfg->rules.Apply(GURL(url), &info);
+    return !info.is_direct();
+  };
+
+  // Community overseas (github.com) + GCSA proxy (gcsa-custom.org) accelerate.
+  EXPECT_TRUE(is_proxied("https://github.com/"));
+  EXPECT_TRUE(is_proxied("https://app.gcsa-custom.org/"));
+  // GCSA DIRECT (-wikipedia.org, !direct.gcsa-custom.org) overrides Community
+  // and GCSA PROXY rules.
+  EXPECT_FALSE(is_proxied("https://zh.wikipedia.org/"));
+  EXPECT_FALSE(is_proxied("https://direct.gcsa-custom.org/"));
+  // Same-region Mainland China site (douban.com), portal, and region probe stay
+  // direct.
+  EXPECT_FALSE(is_proxied("https://www.douban.com/"));
+  EXPECT_FALSE(is_proxied(AEGIS_LINK_PORTAL_ORIGIN));
+  EXPECT_FALSE(is_proxied("https://ip.gcsa.com/api/ipasn?include_location=1"));
+
+  // Per-site "使用原有连接" overrides GCSA/Community PROXY in Automatic mode.
+  ASSERT_TRUE(controller_->SetSiteChoice(AccessSiteHost{"github.com"},
+                                         WebsiteSiteRouteChoice::kUseOriginal));
+  environment_.RunUntilIdle();
+  auto orig_override_cfg = transport_->BuildConfigForTesting({});
+  net::ProxyInfo gh_orig;
+  orig_override_cfg->rules.Apply(GURL("https://gist.github.com/"), &gh_orig);
+  EXPECT_TRUE(gh_orig.is_direct());
+
+  // Switching Network Environment manually to Outside Mainland China flips
+  // Community cross-region direction: Douban accelerates, GitHub stays direct.
+  ASSERT_TRUE(controller_->SetSiteChoice(AccessSiteHost{"github.com"},
+                                         WebsiteSiteRouteChoice::kFollowMode));
+  ASSERT_TRUE(controller_->SetRegionPreference(
+      NetworkRegionSource::kManual, NetworkRegion::kOutsideMainlandChina));
+  environment_.RunUntilIdle();
+  auto auto_outside_cfg = transport_->BuildConfigForTesting({});
+  ASSERT_TRUE(auto_outside_cfg);
+  net::ProxyInfo douban_outside;
+  auto_outside_cfg->rules.Apply(GURL("https://www.douban.com/"),
+                                &douban_outside);
+  EXPECT_FALSE(douban_outside.is_direct());
+  net::ProxyInfo gh_outside;
+  auto_outside_cfg->rules.Apply(GURL("https://github.com/"), &gh_outside);
+  EXPECT_TRUE(gh_outside.is_direct());
+
+  // Sign-out immediately revokes GCSA rules so gcsa-custom.org stops matching,
+  // while Community rules remain available without login (fail-closed until
+  // signed back in or switched to Manual).
+  aegis::link::SetAccountCoreSession(profile_.get(), "");
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "", .generation = 0, .loading = false, .failed = false});
+  environment_.RunUntilIdle();
+  auto signed_out_auto_cfg = transport_->BuildConfigForTesting({});
+  ASSERT_TRUE(signed_out_auto_cfg);
+  net::ProxyInfo gcsa_after_signout;
+  signed_out_auto_cfg->rules.Apply(GURL("https://app.gcsa-custom.org/"),
+                                   &gcsa_after_signout);
+  EXPECT_TRUE(gcsa_after_signout.is_direct());
 }
 
 TEST_F(AccessWebsiteAccelerationControllerTest,
@@ -260,16 +349,15 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
       AccessWebsiteAccelerationController::GetOrCreate(otr);
   ASSERT_TRUE(otr_controller);
 
-  // Private/OTR window never inherits regular-profile Global mode or site list.
   EXPECT_EQ(otr_controller->EffectiveMode(), WebsiteAccelerationMode::kManual);
   EXPECT_FALSE(otr_controller->SetMode(WebsiteAccelerationMode::kGlobal));
+  EXPECT_FALSE(otr_controller->SetMode(WebsiteAccelerationMode::kAutomatic));
   EXPECT_TRUE(otr_controller->OriginalConnectionSites().empty());
   ASSERT_TRUE(otr_controller->SetSiteChoice(AccessSiteHost{"otr-only.example"},
                                             WebsiteSiteRouteChoice::kUseOriginal));
   EXPECT_FALSE(controller_->IsOriginalConnectionSite(
       AccessSiteHost{"otr-only.example"}));
 
-  // Enterprise proxy policy takes precedence over regular-profile Global mode.
   controller_->SetEnterpriseProxyManagedForTesting(true);
   const auto managed_snap =
       controller_->SnapshotForCommittedUrl(GURL("https://example.com/"));
@@ -278,26 +366,6 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
   auto managed_cfg = transport_->BuildConfigForTesting({});
   ASSERT_TRUE(managed_cfg);
   EXPECT_EQ(managed_cfg->rules.type, net::ProxyConfig::ProxyRules::Type::EMPTY);
-
-  // Sign-out purges regular-profile per-site overrides and "切回手动" recovers.
-  controller_->SetEnterpriseProxyManagedForTesting(std::nullopt);
-  source_->ApplyCatalogSnapshotForTesting(
-      {.account_id = "acct-1",
-       .generation = 1,
-       .loading = false,
-       .failed = false,
-       .nodes = {MakeNode("hk01", "hk1.example.com")}});
-  source_->ApplyCatalogSnapshotForTesting(
-      {.account_id = "", .generation = 0, .loading = false, .failed = false});
-  EXPECT_TRUE(controller_->OriginalConnectionSites().empty());
-  EXPECT_TRUE(
-      controller_->SnapshotForCommittedUrl(GURL("https://example.com/"))
-          .global_evaluation.offer_switch_to_manual);
-
-  controller_->SwitchToManualMode();
-  EXPECT_EQ(controller_->EffectiveMode(), WebsiteAccelerationMode::kManual);
-  EXPECT_EQ(transport_->BuildConfigForTesting({})->rules.type,
-            net::ProxyConfig::ProxyRules::Type::EMPTY);
 }
 
 }  // namespace

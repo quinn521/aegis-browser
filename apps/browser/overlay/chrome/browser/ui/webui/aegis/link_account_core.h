@@ -11,6 +11,7 @@
 #include "base/callback_list.h"
 #include "base/functional/callback_forward.h"
 #include "base/values.h"
+#include "components/aegis_access/access_automatic_rule_engine.h"
 #include "components/aegis_access/access_link_portal_contract.h"
 
 class Profile;
@@ -36,6 +37,16 @@ std::string GetAccountCoreAccount(Profile* profile);
 
 // 仅供原生节点调度器读取当前已校验的服务端顺序节点快照，不暴露给 WebUI。
 AccountCatalogSnapshot GetAccountCatalogSnapshot(Profile* profile);
+
+// 仅供原生自动分流器读取当前已登录账号通过 v1-<sha256> 校验的 GCSA 门户规则集；
+// 未登录、退出或 Cookie 撤销时立即返回 std::nullopt。
+std::optional<aegis_access::GcsaPortalRuleSnapshot>
+GetAccountGcsaRulesSnapshot(Profile* profile);
+bool IsAccountGcsaRulesLoading(Profile* profile);
+void RequestAccountGcsaRulesRefresh(Profile* profile);
+void SetAccountGcsaRulesForTesting(
+    Profile* profile,
+    std::optional<aegis_access::GcsaPortalRuleSnapshot> rules);
 
 // 监听账号切换、退出、Cookie 撤销及节点目录刷新事件（供 M-A2 隐藏调度器订阅）。
 base::CallbackListSubscription AddAccountCatalogObserver(

@@ -34,6 +34,36 @@
 .account-actions { margin-top: 14px; }
 .controls { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 16px; }
 .controls.single-column { grid-template-columns: minmax(0, 1fr); }
+.auto-controls { margin-top: 16px; display: grid; gap: 12px; }
+.region-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+.region-row > label { flex: 1; min-width: 220px; }
+.accel-meta { margin: 0; font-size: 13px; color: var(--settings-muted); }
+.rule-sources { display: grid; gap: 10px; margin-top: 4px; }
+.rule-source-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--settings-soft);
+}
+.rule-toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  min-width: 220px;
+  font-weight: 500;
+}
+.rule-toggle-row > span { flex: 1; min-width: 0; }
+.rule-toggle-row small {
+  display: block;
+  margin-top: 4px;
+  font-weight: 400;
+  color: var(--settings-muted);
+}
 label { display: grid; gap: 8px; min-width: 0; font-weight: 600; }
 .connection { margin-top: 18px; justify-content: space-between; }
 #proxyHint, #proxyState, #accelState, .accel-hint { color: var(--settings-muted); font-size: 13px; }

@@ -200,6 +200,45 @@
       "dispatchGate": "fence_before_stopping_old_core_never_fallback_to_direct",
       "revocationAction": "stop_stale_core_immediately_and_advance_selection_generation",
       "expectedOriginReceipt": "zero_direct_and_zero_stale_node_egress"
+    },
+    {
+      "id": "RB16-automatic-dual-source-direct-wins-over-proxy",
+      "category": "automatic_dual_source_direct_precedence",
+      "channel": "beta",
+      "profileScope": "ordinary",
+      "site": "shared-conflict.example.test",
+      "binding": { "contractVersion": 1, "coreId": "xray", "intent": "direct" },
+      "authorization": "community_proxy_vs_gcsa_direct_both_enabled",
+      "expectedSelection": "direct_rule_overrides_proxy_across_sources",
+      "dispatchGate": "immediate_native",
+      "revocationAction": "none",
+      "expectedOriginReceipt": "direct_egress_only"
+    },
+    {
+      "id": "RB17-automatic-gcsa-signout-cutoff",
+      "category": "automatic_gcsa_signout_cutoff",
+      "channel": "beta",
+      "profileScope": "ordinary",
+      "site": "gcsa-only.example.test",
+      "binding": { "contractVersion": 1, "coreId": "xray", "intent": "direct" },
+      "authorization": "portal_session_revoked_or_signed_out",
+      "expectedSelection": "disable_gcsa_rules_and_retire_account_core",
+      "dispatchGate": "after_account_route_retired_and_partition_ack",
+      "revocationAction": "clear_active_gcsa_rules_stop_core_and_purge_account_stores",
+      "expectedOriginReceipt": "zero_account_proxy_after_signout"
+    },
+    {
+      "id": "RB18-global-unauthenticated-fail-closed",
+      "category": "global_unauthenticated_fail_closed",
+      "channel": "beta",
+      "profileScope": "ordinary",
+      "site": "ordinary.example.test",
+      "binding": { "contractVersion": 1, "coreId": "xray", "intent": "proxy" },
+      "authorization": "missing_subscription",
+      "expectedSelection": "blocked_fail_closed_offer_switch_to_manual",
+      "dispatchGate": "never_open_dispatch_except_portal_region_probe_and_lan_bypasses",
+      "revocationAction": "hold_global_mode_fail_closed_until_authorized_or_manual_switch",
+      "expectedOriginReceipt": "zero_direct_and_zero_proxy"
     }
   ]
 }

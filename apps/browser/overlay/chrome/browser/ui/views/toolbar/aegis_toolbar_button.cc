@@ -812,6 +812,8 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
     using Mode = aegis_access::WebsiteAccelerationMode;
     using Choice = aegis_access::WebsiteSiteRouteChoice;
     using Avail = aegis_access::GlobalModeAvailability;
+    using AutoDecision = aegis_access::AutomaticHostRouteDecision;
+    using NetRegion = aegis_access::NetworkRegion;
     const auto state = accel->SnapshotForCommittedUrl(address_);
     if (state.is_off_the_record) {
       AddLabel(parent,
@@ -819,7 +821,7 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
                     u"Current mode: Manual (independent in private windows)",
                     u"目前模式：手動（私密階段獨立，不繼承全域加速）"));
     } else {
-      const auto mode_label =
+      auto mode_label =
           state.effective_mode == Mode::kGlobal
               ? Copy(u"当前模式：全局", u"Current mode: Global",
                      u"目前模式：全域")
@@ -828,6 +830,18 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
                            u"目前模式：自動")
                     : Copy(u"当前模式：手动", u"Current mode: Manual",
                            u"目前模式：手動");
+      if (state.effective_mode == Mode::kAutomatic) {
+        if (state.region_checking) {
+          mode_label += Copy(u" · 正在检测网络环境", u" · Detecting network",
+                             u" · 正在偵測網路環境");
+        } else if (state.effective_region == NetRegion::kMainlandChina) {
+          mode_label += Copy(u" · 中国大陆", u" · Mainland China",
+                             u" · 中國大陸");
+        } else if (state.effective_region == NetRegion::kOutsideMainlandChina) {
+          mode_label += Copy(u" · 中国大陆以外", u" · Outside Mainland China",
+                             u" · 中國大陸以外");
+        }
+      }
       AddLabel(parent, mode_label);
     }
 
@@ -867,7 +881,20 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
         default:
           break;
       }
-      if (state.global_evaluation.offer_switch_to_manual) {
+      if (state.offer_switch_to_manual) {
+        Button(parent, Copy(u"切回手动", u"Switch to Manual", u"切回手動"),
+               base::BindRepeating(
+                   &AegisPageBubble::SwitchWebsiteAccelerationToManual,
+                   base::Unretained(this)));
+      }
+    } else if (state.effective_mode == Mode::kAutomatic &&
+               state.automatic_fail_closed) {
+      AddLabel(
+          parent,
+          Copy(u"命中规则的网站当前不可用（未回退原连接）· 请检查登录与额度或切回手动",
+               u"Rule-matched sites are blocked (no direct fallback) · Check sign-in/quota or switch to Manual",
+               u"命中規則的網站目前不可用（未回退原連線）· 請檢查登入與額度或切回手動"));
+      if (state.offer_switch_to_manual) {
         Button(parent, Copy(u"切回手动", u"Switch to Manual", u"切回手動"),
                base::BindRepeating(
                    &AegisPageBubble::SwitchWebsiteAccelerationToManual,
@@ -901,6 +928,16 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
           AddLabel(parent, Copy(u"本站选择：使用原有连接",
                                 u"Site choice: Use original connection",
                                 u"本站選擇：使用原有連線"));
+        } else if (state.effective_mode == Mode::kAutomatic) {
+          AddLabel(
+              parent,
+              state.automatic_site_decision == AutoDecision::kProxyRule
+                  ? Copy(u"本站连接：跟随自动模式（命中跨区规则 · 使用连接服务）",
+                         u"This site: Following Auto mode (matched rule · using service)",
+                         u"本站連線：跟隨自動模式（命中跨區規則 · 使用連線服務）")
+                  : Copy(u"本站连接：跟随自动模式（使用原有连接）",
+                         u"This site: Following Auto mode (using original connection)",
+                         u"本站連線：跟隨自動模式（使用原有連線）"));
         } else {
           AddLabel(parent,
                    state.effective_mode == Mode::kGlobal

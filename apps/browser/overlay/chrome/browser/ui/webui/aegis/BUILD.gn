@@ -101,7 +101,10 @@ if (is_mac || (is_win && current_cpu == "x64")) {
       "link_account_core.cc",
       "link_account_core.h",
     ]
-    public_deps = [ "//components/aegis_access:access_link_portal_contract" ]
+    public_deps = [
+      "//components/aegis_access:access_automatic_rule_engine",
+      "//components/aegis_access:access_link_portal_contract",
+    ]
     deps = [
       ":link_configuration",
       "//base",
@@ -109,6 +112,7 @@ if (is_mac || (is_win && current_cpu == "x64")) {
       "//chrome/common/aegis",
       "//components/prefs",
       "//content/public/browser",
+      "//crypto",
       "//mojo/public/cpp/bindings",
       "//net",
       "//services/network/public/cpp",

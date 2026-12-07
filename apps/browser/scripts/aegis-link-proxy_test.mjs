@@ -192,23 +192,39 @@ test("已用与剩余流量常驻展示：门户缺省或不一致时回退占�
   assert.equal(formatQuotaBytes(null), "—");
 });
 
-test("macOS 网站加速面板：屏蔽节点信息，全局失败关闭时提供显式切回手动动作", async (t) => {
+test("macOS 网站加速面板：支持手动/自动/全局、网络环境与社区/GCSA 双来源规则，屏蔽节点信息", async (t) => {
   const fields = new Map(
     [
       "websiteAcceleration",
       "accelMode",
       "accelModeLabel",
+      "accelAutoControls",
+      "accelRegionLabel",
+      "accelRegion",
+      "accelRefreshRegion",
+      "accelRegionStatus",
+      "ruleCommunityTitle",
+      "ruleCommunityMeta",
+      "ruleCommunityEnabled",
+      "ruleCommunityRefresh",
+      "ruleGcsaTitle",
+      "ruleGcsaMeta",
+      "ruleGcsaEnabled",
+      "ruleGcsaRefresh",
       "accelState",
       "accelSwitchManual",
       "accelHint",
-    ].map((id) => [id, { dataset: {}, hidden: id === "websiteAcceleration" }]),
+    ].map((id) => [id, { dataset: {}, hidden: id === "websiteAcceleration" || id === "accelAutoControls" }]),
   );
   const modes = fields.get("accelMode");
-  modes.options = [];
-  modes.replaceChildren = (...options) => {
-    modes.options = options;
-    modes.value = options[0]?.value ?? "";
-  };
+  const regionSelect = fields.get("accelRegion");
+  for (const sel of [modes, regionSelect]) {
+    sel.options = [];
+    sel.replaceChildren = (...options) => {
+      sel.options = options;
+      sel.value = options[0]?.value ?? "";
+    };
+  }
   globalThis.document = { addEventListener() {}, hidden: false };
   globalThis.Option = class {
     constructor(text, value) {
@@ -240,58 +256,82 @@ test("macOS 网站加速面板：屏蔽节点信息，全局失败关闭时提�
   assert.deepEqual(await answer({
     account: "acct-1",
     mode: "manual",
-    automaticSupported: false,
+    automaticSupported: true,
     status: "manual",
     failClosed: false,
     offerSwitchToManual: false,
     skippedUnsafeReload: false,
   }), {});
   assert.equal(fields.get("websiteAcceleration").hidden, false);
+  assert.equal(fields.get("accelAutoControls").hidden, true);
   assert.deepEqual(modes.options.map((o) => o.value), ["manual", "auto", "global"]);
-  assert.equal(modes.options[1].disabled, true);
-  assert.equal(fields.get("accelSwitchManual").hidden, true);
-  assert.match(fields.get("accelState").textContent, /手动模式/);
+  assert.equal(modes.options[1].disabled, false);
 
-  // 切换到全局且已就绪时，不泄露任何节点名称或出口地址。
-  modes.value = "global";
+  // 切换到自动模式：展示网络环境与 社区 / GCSA 双来源规则统计，不暴露任何节点信息或分类/导入控件。
+  modes.value = "auto";
   modes.onchange();
   assert.deepEqual(await answer({
     account: "acct-1",
-    mode: "global",
-    automaticSupported: false,
+    mode: "auto",
+    automaticSupported: true,
     status: "ready",
     failClosed: false,
     offerSwitchToManual: false,
-    skippedUnsafeReload: true,
-  }), { mode: "global" });
-  assert.equal(fields.get("accelState").dataset.state, "ready");
-  assert.match(fields.get("accelState").textContent, /全局加速已就绪/);
-  assert.match(fields.get("accelHint").textContent, /表单或已提交数据/);
+    skippedUnsafeReload: false,
+    regionChoice: "auto",
+    effectiveRegion: "cn",
+    regionChecking: false,
+    communityRules: { enabled: true, count: 4474, version: "20261128011702", updatedAt: "2026-11-28T01:18:08Z" },
+    gcsaRules: { enabled: true, available: true, count: 128, version: "v1-93cffbff", updatedAt: "2026-12-08T01:00:00Z" },
+  }), { mode: "auto" });
+  assert.equal(fields.get("accelAutoControls").hidden, false);
+  assert.match(fields.get("accelRegionStatus").textContent, /中国大陆/);
+  assert.match(fields.get("ruleCommunityMeta").textContent, /4474 条规则/);
+  assert.match(fields.get("ruleGcsaMeta").textContent, /128 条规则/);
+  assert.equal(fields.get("ruleGcsaEnabled").disabled, false);
 
-  // 全局模式下退出登录或无可用节点：失败关闭（不回退直连），并显示「切回手动」按钮。
+  // 手动切换网络环境为中国大陆以外。
+  regionSelect.value = "non_cn";
+  regionSelect.onchange();
+  assert.deepEqual(await answer({
+    account: "acct-1",
+    mode: "auto",
+    automaticSupported: true,
+    status: "ready",
+    regionChoice: "non_cn",
+    effectiveRegion: "non_cn",
+    communityRules: { enabled: true, count: 22, version: "20261128011702" },
+    gcsaRules: { enabled: true, available: true, count: 128, version: "v1-93cffbff" },
+  }), { regionChoice: "non_cn" });
+  assert.match(fields.get("accelRegionStatus").textContent, /中国大陆以外/);
+
+  // 退出登录后：GCSA 规则开关自动禁用并提示需登录，全局/自动失败关闭提供「切回手动」按钮。
+  modes.value = "global";
   modes.onchange();
   await answer({
     account: "",
-    mode: "global",
-    automaticSupported: false,
+    mode: "auto",
+    automaticSupported: true,
     status: "signed_out",
     failClosed: true,
     offerSwitchToManual: true,
-    skippedUnsafeReload: false,
+    regionChoice: "cn",
+    effectiveRegion: "cn",
+    communityRules: { enabled: true, count: 4474, version: "20261128011702" },
+    gcsaRules: { enabled: false, available: false, count: 0 },
   });
-  assert.equal(fields.get("accelState").dataset.state, "error");
-  assert.match(fields.get("accelState").textContent, /未回退直连/);
+  assert.equal(fields.get("ruleGcsaEnabled").disabled, true);
+  assert.match(fields.get("ruleGcsaMeta").textContent, /需先登录/);
   assert.equal(fields.get("accelSwitchManual").hidden, false);
 
   fields.get("accelSwitchManual").onclick();
   assert.deepEqual(await answer({
     account: "",
     mode: "manual",
-    automaticSupported: false,
+    automaticSupported: true,
     status: "manual",
     failClosed: false,
     offerSwitchToManual: false,
-    skippedUnsafeReload: false,
   }), { switchToManual: true });
   assert.equal(modes.value, "manual");
   assert.equal(fields.get("accelSwitchManual").hidden, true);

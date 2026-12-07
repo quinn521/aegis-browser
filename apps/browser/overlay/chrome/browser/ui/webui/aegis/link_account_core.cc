@@ -8,7 +8,10 @@
 #include "base/functional/bind.h"
 #include "base/json/json_reader.h"
 #include "base/memory/raw_ptr.h"
+#include "base/strings/string_number_conversions.h"
+#include "base/strings/stringprintf.h"
 #include "base/supports_user_data.h"
+#include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "build/build_config.h"
 #include "chrome/browser/aegis/access/access_build_channel.h"
@@ -17,6 +20,7 @@
 #include "chrome/common/aegis/link_account.h"
 #include "components/prefs/pref_service.h"
 #include "content/public/browser/storage_partition.h"
+#include "crypto/hash.h"
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "net/base/isolation_info.h"
 #include "net/base/load_flags.h"
@@ -33,6 +37,19 @@ namespace aegis::link {
 namespace {
 
 const char kAccountCoreKey[] = "aegis.link.account_core";
+constexpr char kPortalRuleVersionHeader[] = "X-Aegis-Rules-Version";
+constexpr size_t kMaxPortalRuleBytes = 512 * 1024;
+
+std::string FormatUtcIso8601(base::Time time) {
+  base::Time::Exploded exp{};
+  time.UTCExplode(&exp);
+  if (!exp.HasValidValues()) {
+    return std::string();
+  }
+  return base::StringPrintf("%04d-%02d-%02dT%02d:%02d:%02dZ", exp.year,
+                            exp.month, exp.day_of_month, exp.hour, exp.minute,
+                            exp.second);
+}
 
 std::string Field(const base::DictValue& row, std::string_view key) {
   const auto* value = row.FindString(key);
@@ -78,13 +95,17 @@ class AccountCore final : public base::SupportsUserData::Data,
     timer_.Stop();
     listener_.reset();
     loader_.reset();
+    rule_loader_.reset();
+    pending_rule_version_.clear();
     nodes_.clear();
+    gcsa_rules_.reset();
     failed_ = false;
     account_ = admitted;
     if (account_.empty()) {
       observers_.Notify();
       return;
     }
+    RestoreCachedRulesForSession();
     profile_->GetDefaultStoragePartition()
         ->GetCookieManagerForBrowserProcess()
         ->AddCookieChangeListener(portal_, std::nullopt,
@@ -111,6 +132,27 @@ class AccountCore final : public base::SupportsUserData::Data,
     return observers_.Add(std::move(observer));
   }
 
+  std::optional<aegis_access::GcsaPortalRuleSnapshot> GcsaRules() const {
+    if (account_.empty()) {
+      return std::nullopt;
+    }
+    return gcsa_rules_;
+  }
+
+  bool IsRulesLoading() const { return rule_loader_ != nullptr; }
+
+  void TriggerRefresh() {
+    if (!account_.empty() && !loader_) {
+      Refresh();
+    }
+  }
+
+  void SetGcsaRulesForTesting(
+      std::optional<aegis_access::GcsaPortalRuleSnapshot> rules) {
+    gcsa_rules_ = std::move(rules);
+    observers_.Notify();
+  }
+
  private:
   void RevokeSession() {
     const bool had_account = !account_.empty();
@@ -134,10 +176,11 @@ class AccountCore final : public base::SupportsUserData::Data,
     }
   }
 
-  std::unique_ptr<network::ResourceRequest> BuildCatalogRequest() const {
+  std::unique_ptr<network::ResourceRequest> BuildPortalGetRequest(
+      const char* path) const {
     auto request = std::make_unique<network::ResourceRequest>();
     const auto origin = url::Origin::Create(portal_);
-    request->url = portal_.Resolve("/api/v1/me/browser-proxies");
+    request->url = portal_.Resolve(path);
     request->headers.SetHeader("X-Aegis-Browser-Account", account_);
     request->load_flags = net::LOAD_DISABLE_CACHE;
     request->redirect_mode = network::mojom::RedirectMode::kError;
@@ -148,6 +191,107 @@ class AccountCore final : public base::SupportsUserData::Data,
     request->trusted_params->isolation_info =
         net::IsolationInfo::CreateForInternalRequest(origin);
     return request;
+  }
+
+  std::unique_ptr<network::ResourceRequest> BuildCatalogRequest() const {
+    return BuildPortalGetRequest("/api/v1/me/browser-proxies");
+  }
+
+  void RestoreCachedRulesForSession() {
+    if (account_.empty() || !profile_->GetPrefs() ||
+        !profile_->GetPrefs()->FindPreference(kProxyRuleCache)) {
+      return;
+    }
+    const auto& saved = profile_->GetPrefs()->GetDict(kProxyRuleCache);
+    const auto* origin = saved.FindString("origin");
+    const auto* version = saved.FindString("version");
+    const auto* body = saved.FindString("body");
+    const auto* updated_at = saved.FindString("updated_at");
+    if (!origin || *origin != AEGIS_LINK_PORTAL_ORIGIN || !version || !body) {
+      return;
+    }
+    const std::string digest =
+        base::HexEncodeLower(crypto::hash::Sha256(*body));
+    auto parsed = aegis_access::ParseAndVerifyGcsaPortalRules(
+        *version, *body, digest, updated_at ? *updated_at : std::string());
+    if (parsed) {
+      gcsa_rules_ = std::move(parsed);
+    }
+  }
+
+  void SyncRules(const std::string& version) {
+    if (account_.empty() || !aegis_access::IsValidGcsaRuleVersionHeader(version)) {
+      return;
+    }
+    if (gcsa_rules_ && gcsa_rules_->version == version) {
+      return;
+    }
+    if (rule_loader_ && pending_rule_version_ == version) {
+      return;
+    }
+    rule_loader_.reset();
+    pending_rule_version_ = version;
+    constexpr auto annotation = net::DefineNetworkTrafficAnnotation(
+        "aegis_link_account_core_rules", R"(
+        semantics {
+          sender: "Aegis GCSA browser rules"
+          description: "Downloads digest-verified automatic domain routing rules for the signed-in Aegis Link account."
+          trigger: "Portal catalog advertises a new X-Aegis-Rules-Version while signed in."
+          data: "Account ID and first-party portal session cookie. No browsing history."
+          destination: OTHER
+          destination_other: "Configured Aegis Link portal"
+        }
+        policy {
+          cookies_allowed: YES
+          cookies_store: "Regular profile"
+          setting: "Disable GCSA rules in Website Acceleration settings or sign out."
+          policy_exception_justification: "Signed-in account rule sync."
+        })");
+    rule_loader_ = network::SimpleURLLoader::Create(
+        BuildPortalGetRequest("/api/v1/me/browser-rules"), annotation);
+    rule_loader_->SetTimeoutDuration(base::Seconds(15));
+    rule_loader_->SetAllowHttpErrorResults(true);
+    rule_loader_->DownloadToString(
+        profile_->GetDefaultStoragePartition()
+            ->GetURLLoaderFactoryForBrowserProcess()
+            .get(),
+        base::BindOnce(&AccountCore::RulesReceived, base::Unretained(this)),
+        kMaxPortalRuleBytes);
+    observers_.Notify();
+  }
+
+  void RulesReceived(std::optional<std::string> body) {
+    auto loader = std::move(rule_loader_);
+    const auto* info = loader->ResponseInfo();
+    const int code =
+        info && info->headers ? info->headers->response_code() : 0;
+    if (code == 401 || code == 403) {
+      RevokeSession();
+      return;
+    }
+    if (!account_.empty() && code == 200 && body && info && info->headers &&
+        info->headers->GetNormalizedHeader(kPortalRuleVersionHeader) ==
+            pending_rule_version_) {
+      const std::string digest =
+          base::HexEncodeLower(crypto::hash::Sha256(*body));
+      const std::string stamp = FormatUtcIso8601(base::Time::Now());
+      auto parsed = aegis_access::ParseAndVerifyGcsaPortalRules(
+          pending_rule_version_, *body, digest, stamp);
+      if (parsed) {
+        gcsa_rules_ = std::move(parsed);
+        if (profile_->GetPrefs() &&
+            profile_->GetPrefs()->FindPreference(kProxyRuleCache)) {
+          profile_->GetPrefs()->SetDict(
+              kProxyRuleCache,
+              base::DictValue()
+                  .Set("origin", AEGIS_LINK_PORTAL_ORIGIN)
+                  .Set("version", pending_rule_version_)
+                  .Set("updated_at", stamp)
+                  .Set("body", *body));
+        }
+      }
+    }
+    observers_.Notify();
   }
 
   void Refresh() {
@@ -222,6 +366,13 @@ class AccountCore final : public base::SupportsUserData::Data,
         failed_ = true;
       }
     }
+    if (!nodes_.empty() && info && info->headers) {
+      SyncRules(
+          info->headers->GetNormalizedHeader(kPortalRuleVersionHeader)
+              .value_or(std::string()));
+    } else {
+      rule_loader_.reset();
+    }
     observers_.Notify();
     timer_.Start(FROM_HERE, base::Seconds(60), this, &AccountCore::Refresh);
   }
@@ -231,10 +382,13 @@ class AccountCore final : public base::SupportsUserData::Data,
   std::string account_;
   uint64_t generation_ = 0;
   std::vector<aegis_access::ValidatedPortalProxyNode> nodes_;
+  std::optional<aegis_access::GcsaPortalRuleSnapshot> gcsa_rules_;
+  std::string pending_rule_version_;
   bool failed_ = false;
   base::OneShotTimer timer_;
   mojo::Receiver<network::mojom::CookieChangeListener> listener_{this};
   std::unique_ptr<network::SimpleURLLoader> loader_;
+  std::unique_ptr<network::SimpleURLLoader> rule_loader_;
   base::RepeatingClosureList observers_;
 };
 
@@ -291,6 +445,31 @@ std::string GetAccountCoreAccount(Profile* profile) {
 AccountCatalogSnapshot GetAccountCatalogSnapshot(Profile* profile) {
   const auto* core = Get(profile);
   return core ? core->Snapshot() : AccountCatalogSnapshot{};
+}
+
+std::optional<aegis_access::GcsaPortalRuleSnapshot>
+GetAccountGcsaRulesSnapshot(Profile* profile) {
+  const auto* core = Get(profile);
+  return core ? core->GcsaRules() : std::nullopt;
+}
+
+bool IsAccountGcsaRulesLoading(Profile* profile) {
+  const auto* core = Get(profile);
+  return core && core->IsRulesLoading();
+}
+
+void RequestAccountGcsaRulesRefresh(Profile* profile) {
+  if (auto* core = Get(profile)) {
+    core->TriggerRefresh();
+  }
+}
+
+void SetAccountGcsaRulesForTesting(
+    Profile* profile,
+    std::optional<aegis_access::GcsaPortalRuleSnapshot> rules) {
+  if (auto* core = GetOrCreate(profile)) {
+    core->SetGcsaRulesForTesting(std::move(rules));
+  }
 }
 
 base::CallbackListSubscription AddAccountCatalogObserver(

@@ -41,6 +41,9 @@ class RuntimeBehaviorCasesTests(unittest.TestCase):
             "loopback_caller_auth",
             "hidden_node_failover",
             "catalog_node_revocation_or_rotation",
+            "automatic_dual_source_direct_precedence",
+            "automatic_gcsa_signout_cutoff",
+            "global_unauthenticated_fail_closed",
         }
         self.assertEqual({case["category"] for case in cases}, required_categories)
 
@@ -73,6 +76,7 @@ class RuntimeBehaviorCasesTests(unittest.TestCase):
             "quota_exhausted",
             "unknown_binding_schema",
             "fixed_https_channel_lockdown",
+            "global_unauthenticated_fail_closed",
         ):
             self.assertIn(
                 "zero_direct",
