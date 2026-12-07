@@ -166,3 +166,18 @@ python3 apps/browser/access-owned-core/test_startup.py "$PWD/.artifacts/access-d
 | 自动模式地区检测与社区 / GCSA 双来源合并 | `M-A4` (`0653`, `RB16`) | `/api/ipasn?include_location=1`（`LOAD_BYPASS_PROXY`）归一化地区判定；社区全量 GeoSite 与 GCSA `/api/v1/me/browser-rules`（`X-Aegis-Rules-Version: v1-<sha256>`）并存，直连条目跨来源优先于代理条目 | PASS |
 | 隐藏节点故障切换与写请求不重放 | `M-A2` / `M-A5` (`RB09`, `RB14`, `RB15`) | 默认按服务端顺序选用首节点；连续两次 HTTPS `204` 探测失败或子进程异常退出时，先栅住受影响站点并退役旧核心，按序自动切换至下一节点（`node-1` → `node-2`），在途 `POST` 写请求零自动重放 | PASS |
 | 换号与退出登录即时断流 | `M-A1`–`M-A5` (`RB04`, `RB17`) | 账号切换或 `/api/v1/auth/logout`（`401`/`403`）立即停止 `Helpers/xray` 并释放回环端口、停用 GCSA 门户规则、清理旧账号绑定的站点选择，源站无残留代理流量 | PASS |
+
+## iOS 账号与节点体系（I-A1 至 I-A3）模拟器及真机包验收记录
+
+本节记录 `DEV / Alpha / Beta` 渠道下 iOS 接入 Aegis Link 门户会话（Keychain `ThisDeviceOnly`）、常驻已用/剩余流量额度、隐藏节点调度器、三种网站加速模式（`手动 / 自动 / 全局`）与社区 + GCSA 双来源规则的验收结论（`Release` 渠道保持失败关闭；开放的历史 iOS PR `#491` 与 `#500` 不合入，由本阶段统一替代）。
+
+- **锁定核心与桥接清单**：Xray `v26.11.9`（`AegisEmbeddedCore.xcframework`，源码锁 [embedded-core-lock.json](../../../apps/ios/EmbeddedCore/embedded-core-lock.json)），仅启用 `VLESS + TCP + REALITY + xtls-rprx-vision`，不引入 `sing-box` 或 AmneziaWG。
+- **复现入口**：[AccessAccountNodeSchedulerTests.swift](../../../apps/ios/Tests/AccessKitTests/AccessAccountNodeSchedulerTests.swift) · [AccessLinkPortalIntegrationTests.swift](../../../apps/ios/Tests/AegisTests/AccessLinkPortalIntegrationTests.swift) · [run-simulator-tests.sh](../../../apps/ios/scripts/run-simulator-tests.sh)。
+
+| 验收项 | 覆盖切片 | 实测操作与约束核对 | 结果 |
+| --- | --- | --- | --- |
+| 门户会话、Keychain 与常驻流量额度 | `I-A1` | `AccessLinkPortalKeychain` 采用 `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` 且仅保存门户会话标识（不落盘节点 ID 或节点凭据）；`AccessUsagePage` 常驻展示已用流量与剩余流量（128 位十进制校验，缺省或不一致回退显示「—」），屏蔽 3X-UI 与节点列表 | PASS |
+| 目录白名单与隐藏故障切换调度 | `I-A2` (`RB14`, `RB15`) | `/api/v1/me/browser-proxies` 12 字段白名单整批核验；默认按服务端顺序选用首节点，连续两次 HTTPS `204` 探测失败或核心运行异常时先退役活动 WebKit 文档再按序切至下一节点；目录节点消失或参数轮换立即停用旧代 | PASS |
+| 三种模式与社区 / GCSA 双来源规则 | `I-A2` (`RB16`, `RB18`) | 支持「手动 / 自动 / 全局」；首版 Beta 自动模式采用社区全量 GeoSite 与 GCSA `/api/v1/me/browser-rules`（`v1-<sha256>`）双来源（不含按分类细分与本地导入），直连条目跨来源优先于代理条目；全局模式未登录或无可用节点时保持失败关闭并提供「切回手动」，私密会话独立默认手动 | PASS |
+| 换号 / 退出 / Cookie 删除联动 `#514` 驱逐 | `I-A1`–`I-A3` (`RB04`, `RB17`) | 换号、`/api/v1/auth/logout`、`401`/`403` 或 `HTTPCookieStorage` 会话 Cookie 删除均立即撤销嵌入式核心、停用 GCSA 规则、清理旧账号绑定的站点选择，并调用 `AccessPersistentDomainStoreRegistry.clearAllDataForAccount` 驱逐持久 `WKWebsiteDataStore` | PASS |
+| Simulator WebKit E2E 与 `generic/platform=iOS` 归档校验 | `I-A3` | iPhone 17 Simulator 通过 `AccessAccountNodeSchedulerTests`、`AccessLinkPortalIntegrationTests`、`AccessAccountSessionTests`、`AccessPersistentDomainStoreTests`、`AccessHostWebKitRouteTests`；`generic/platform=iOS` 真机 `arm64` 归档与 `EmbeddedCore` 链接清单校验通过 | PASS |

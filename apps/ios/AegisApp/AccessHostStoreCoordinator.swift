@@ -1,6 +1,7 @@
 import AccessKit
 import AegisPolicyKit
 import BrowserKit
+import Combine
 import Foundation
 import os
 import WebKit
@@ -30,6 +31,8 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     private static let accelerationCategoriesKey = "browser.websiteAcceleration.categories"
     private static let overseasEnabledKey = "browser.websiteAcceleration.overseasEnabled.v1"
     private static let overseasListKey = "browser.websiteAcceleration.overseasHosts.v1"
+    private static let communityRulesEnabledKey = "browser.websiteAcceleration.communityRulesEnabled.v1"
+    private static let gcsaRulesEnabledKey = "browser.websiteAcceleration.gcsaRulesEnabled.v1"
     private let websiteRoutePolicy: AccessWebsiteRoutePolicy
     let geoSiteCache: AccessGeoSiteCache?
     private var geoSiteView: AccessGeoSiteCache.View?
@@ -117,6 +120,10 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     private let geoSiteRemoteSource: AccessGeoSiteRemoteSource?
     private static let geoSiteRetry: [TimeInterval] = [60, 300, 1_800, 21_600]
     @Published private(set) var websiteAccelerationMode: AccessWebsiteAccelerationMode = .manual
+    @Published private(set) var communityRulesEnabled: Bool = true
+    @Published private(set) var gcsaRulesEnabled: Bool = true
+    private weak var linkPortalSession: AccessLinkPortalSession?
+    private var linkPortalCancellable: AnyCancellable?
     @Published private(set) var overseasAccelerationEnabled = false
     @Published private var overseasRules: AccessOverseasRuleList?
     var overseasAccelerationHostCount: Int { overseasRules?.count ?? 0 }
@@ -209,6 +216,12 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 self.overseasRules = overseasRules
             }
             overseasAccelerationEnabled = locationPreferences?.bool(forKey: Self.overseasEnabledKey) ?? false
+        }
+        if let storedCommunity = locationPreferences?.object(forKey: Self.communityRulesEnabledKey) as? Bool {
+            self.communityRulesEnabled = storedCommunity
+        }
+        if let storedGcsa = locationPreferences?.object(forKey: Self.gcsaRulesEnabledKey) as? Bool {
+            self.gcsaRulesEnabled = storedGcsa
         }
         if self.supportsWebsiteAcceleration {
             if locationPreferences?.object(forKey: Self.accelerationCategoriesKey) == nil {
@@ -1002,14 +1015,103 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
 
     var automaticSelected: Bool {
         websiteAccelerationMode == .smart
-            || (websiteSelection?.automaticScope == nil
+            || (websiteAccelerationMode != .global
+                && websiteSelection?.automaticScope == nil
                 && (geoSiteCache == nil ? overseasAccelerationEnabled : overseasSettings.selection.enabled))
+    }
+
+    var globalSelected: Bool {
+        websiteAccelerationMode == .global
+    }
+
+    var usesLinkPortalAcceleration: Bool {
+        linkPortalSession?.isAdmitted == true
+    }
+
+    var isGlobalFailClosed: Bool {
+        guard globalSelected, let linkPortalSession, linkPortalSession.isAdmitted else { return false }
+        return !linkPortalSession.permitsManagedConnection
+    }
+
+    func attachLinkPortalSession(_ portal: AccessLinkPortalSession) {
+        self.linkPortalSession = portal
+        portal.onPurgeAccountSiteState = { [weak self] _ in
+            self?.purgeAccountBoundWebsiteChoices()
+        }
+        linkPortalCancellable = portal.objectWillChange.sink { [weak self] _ in
+            Task { @MainActor in
+                self?.revision &+= 1
+            }
+        }
+    }
+
+    func setCommunityRulesEnabled(_ enabled: Bool, for tab: BrowserTab) {
+        guard offersWebsiteAcceleration(for: tab), communityRulesEnabled != enabled else { return }
+        changeWebsitePolicy(.catalogue) {
+            communityRulesEnabled = enabled
+            locationPreferences?.set(enabled, forKey: Self.communityRulesEnabledKey)
+        }
+    }
+
+    func setGcsaRulesEnabled(_ enabled: Bool, for tab: BrowserTab) {
+        guard offersWebsiteAcceleration(for: tab), gcsaRulesEnabled != enabled else { return }
+        changeWebsitePolicy(.catalogue) {
+            gcsaRulesEnabled = enabled
+            locationPreferences?.set(enabled, forKey: Self.gcsaRulesEnabledKey)
+        }
+    }
+
+    func purgeAccountBoundWebsiteChoices() {
+        let serviceHosts = websiteRouteChoices.compactMap { host, choice in
+            choice == .service ? host : nil
+        }
+        guard !serviceHosts.isEmpty else { return }
+        for host in serviceHosts {
+            changeWebsitePolicy(.exact(host)) {
+                websiteRouteChoices.removeValue(forKey: host)
+                saveSiteChoices()
+            }
+        }
+    }
+
+    func selectGlobal(for tab: BrowserTab) throws {
+        guard offersWebsiteAcceleration(for: tab) else {
+            throw AccessGeoSiteCache.Failure.ineligible
+        }
+        if let cache = geoSiteCache, var selection = cache.selection {
+            if selection.automaticScope == nil {
+                selection.categories = selection.regionalCategoryDraft
+                selection.automaticScope = overseasSettings.hasSavedSelection
+                    ? overseasSettings.selection.mode : .all
+            }
+            selection.mode = .global
+            try cache.setSelection(selection)
+            return
+        }
+        setWebsiteAccelerationMode(.global, for: tab)
+    }
+
+    func switchGlobalBackToManual(for tab: BrowserTab) {
+        if (try? selectManual(for: tab)) == nil {
+            setWebsiteAccelerationMode(.manual, for: tab)
+        }
+    }
+
+    private func isMandatoryPortalOrRegionBypassHost(_ rawHost: String) -> Bool {
+        let lower = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty { return true }
+        if AccessLocalSite.classify(lower) != nil { return true }
+        if AccessAccountDualSourceRuleEvaluator.mandatoryRegionProbeHosts.contains(lower) { return true }
+        if let portalHost = linkPortalSession?.portalHost?.lowercased(), !portalHost.isEmpty, lower == portalHost {
+            return true
+        }
+        return false
     }
 
     func showsManualConnectionPrompt(for tab: BrowserTab) -> Bool {
         guard offersWebsiteAcceleration(for: tab) else { return true }
         guard geoSiteCache == nil || websiteSelection != nil else { return false }
-        return !automaticSelected
+        return !automaticSelected && !globalSelected
     }
 
     func chooseRegion(_ region: AccessGeoSiteCache.Region, for tab: BrowserTab) throws {
@@ -1864,13 +1966,16 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         if let choice = websiteChoice(for: key) {
             return choice == .service ? .service : .original
         }
+        if isMandatoryPortalOrRegionBypassHost(key.host.rawValue) {
+            return .original
+        }
         if let id = tab.activeRecoveryOperationID, let operation = operations[id],
            operation.oneShot, operation.state == .sent, operation.key == key,
            operation.tabID == tab.instanceID.uuidString, tab.authorizesOneShotRequest(to: url),
            authorizationStillValid(operation, tab: tab) { return .service }
         if explicitDirect.contains(key) || intents[key] == .off {
             // Legacy .off still permits an independently authorized recovery group.
-            if accelerationAllowed(for: key), websiteAccelerationMode == .smart {
+            if accelerationAllowed(for: key), (websiteAccelerationMode == .smart || websiteAccelerationMode == .global) {
                 return legacyRouteIntent(tab: tab, key: key) == .on ? .legacy : .original
             }
             return .legacy
@@ -1880,6 +1985,26 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             return .landing(landing)
         }
         guard accelerationAllowed(for: key) else { return .legacy }
+        if websiteAccelerationMode == .global {
+            return .service
+        }
+        if websiteAccelerationMode == .smart, let portal = linkPortalSession, portal.isAdmitted {
+            let activeGcsa = (gcsaRulesEnabled && portal.isSignedIn) ? portal.gcsaRules : nil
+            if activeGcsa?.matchesDirect(key.host.rawValue) == true {
+                return .original
+            }
+            if communityRulesEnabled {
+                let smart = smartMatch(url, useCurrentRegion: useCurrentRegion)
+                if smart == .managed { return .service }
+                let overseas = overseasRoute(url, useCurrentRegion: useCurrentRegion)
+                if overseas.match == .managed { return .overseas(overseas.grant) }
+            }
+            if activeGcsa?.matchesProxy(key.host.rawValue) == true {
+                return .service
+            }
+            if legacyRouteIntent(tab: tab, key: key) == .on { return .legacy }
+            return .original
+        }
         let smart = smartMatch(url, useCurrentRegion: useCurrentRegion)
         if smart == .managed { return .service }
         let overseas = overseasRoute(url, useCurrentRegion: useCurrentRegion)
@@ -2534,8 +2659,18 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         let key = AccessHostStoreKey(scopeID: scopeID, host: host, isPrivate: isPrivate)
         if let choice = websiteChoice(for: key) { return choice == .service }
         if accelerationAllowed(for: key), intents[key] != .off, !explicitDirect.contains(key),
-           let url = URL(string: "https://\(host.rawValue)/"),
-           overseasRoute(url).match != .original || (websiteAccelerationMode == .smart && smartMatch(url) == .managed) { return true }
+           !isMandatoryPortalOrRegionBypassHost(host.rawValue) {
+            if websiteAccelerationMode == .global { return true }
+            if websiteAccelerationMode == .smart,
+               let portal = linkPortalSession, portal.isAdmitted {
+                let activeGcsa = (gcsaRulesEnabled && portal.isSignedIn) ? portal.gcsaRules : nil
+                if activeGcsa?.matchesDirect(host.rawValue) == true { return false }
+                if activeGcsa?.matchesProxy(host.rawValue) == true { return true }
+                if !communityRulesEnabled { return false }
+            }
+            if let url = URL(string: "https://\(host.rawValue)/"),
+               overseasRoute(url).match != .original || (websiteAccelerationMode == .smart && smartMatch(url) == .managed) { return true }
+        }
         if BrowserSession.openTabs().contains(where: {
             $0.browsingScopeID == scopeID && $0.profile.isPrivate == isPrivate &&
                 $0.boundHostName == host.rawValue && $0.proxyLandingParent != nil
@@ -3341,8 +3476,18 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         if protectedSites.contains(key) { return true }
         if let choice = websiteChoice(for: key) { return choice == .service }
         if explicitDirect.contains(key) || intents[key] == .off { return false }
-        if accelerationAllowed(for: key), let url = URL(string: "https://\(key.host.rawValue)/"),
-           overseasRoute(url).match == .managed || (websiteAccelerationMode == .smart && smartMatch(url) == .managed) { return true }
+        if accelerationAllowed(for: key), !isMandatoryPortalOrRegionBypassHost(key.host.rawValue) {
+            if websiteAccelerationMode == .global { return true }
+            if websiteAccelerationMode == .smart,
+               let portal = linkPortalSession, portal.isAdmitted {
+                let activeGcsa = (gcsaRulesEnabled && portal.isSignedIn) ? portal.gcsaRules : nil
+                if activeGcsa?.matchesDirect(key.host.rawValue) == true { return false }
+                if activeGcsa?.matchesProxy(key.host.rawValue) == true { return true }
+                if !communityRulesEnabled { return false }
+            }
+            if let url = URL(string: "https://\(key.host.rawValue)/"),
+               overseasRoute(url).match == .managed || (websiteAccelerationMode == .smart && smartMatch(url) == .managed) { return true }
+        }
         return intents[key] == .on || defaultProtectedHosts.contains(key)
     }
 
@@ -3450,7 +3595,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     private func usesDefaultRoute(_ key: AccessHostStoreKey) -> Bool {
         defaultLocationPrivacy && intents[key] == nil && !explicitDirect.contains(key)
             && AccessLocalSite.classify(key.host.rawValue) == nil
-            && (!accelerationAllowed(for: key) || websiteAccelerationMode != .smart)
+            && (!accelerationAllowed(for: key) || (websiteAccelerationMode != .smart && websiteAccelerationMode != .global))
     }
 
     func canManageRecovery(for tab: BrowserTab, displayedHost: AccessSiteHost?) -> Bool {

@@ -1,0 +1,504 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+/// Channel gate for Aegis Link Account & Website Acceleration in v1 Beta rollout.
+public enum AccessLinkChannelAdmission {
+    public static func canUseAccountAcceleration(in channel: AccessReleaseChannel) -> Bool {
+        switch channel {
+        case .dev, .alpha, .beta:
+            return true
+        case .release, .unknown:
+            return false
+        }
+    }
+}
+
+public enum AccessLinkContractError: Error, Equatable, Sendable {
+    case invalidOrigin
+    case invalidJSON
+    case unauthorized
+    case invalidCatalog
+    case invalidRulesVersion
+    case rulesDigestMismatch
+    case invalidRuleEntry
+}
+
+/// Parsed snapshot of `/api/v1/auth/session`.
+public struct AccessLinkPortalSessionSnapshot: Equatable, Sendable {
+    public let authenticated: Bool
+    public let accountID: String?
+    public let displayName: String?
+
+    public init(authenticated: Bool, accountID: String?, displayName: String? = nil) {
+        self.authenticated = authenticated
+        self.accountID = accountID
+        self.displayName = displayName
+    }
+
+    public static func parse(data: Data) throws -> AccessLinkPortalSessionSnapshot {
+        guard data.count <= 65_536,
+              let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let payload = root["data"] as? [String: Any],
+              let authenticated = payload["authenticated"] as? Bool else {
+            throw AccessLinkContractError.invalidJSON
+        }
+        if !authenticated {
+            return AccessLinkPortalSessionSnapshot(authenticated: false, accountID: nil, displayName: nil)
+        }
+        guard let user = payload["user"] as? [String: Any],
+              let id = user["id"] as? String else {
+            throw AccessLinkContractError.invalidJSON
+        }
+        let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty, trimmedID == id, trimmedID.utf8.count <= 256 else {
+            throw AccessLinkContractError.invalidJSON
+        }
+        let email = (user["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = (user["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let display = (email?.isEmpty == false ? email : nil) ?? (name?.isEmpty == false ? name : nil)
+        return AccessLinkPortalSessionSnapshot(authenticated: true, accountID: trimmedID, displayName: display)
+    }
+}
+
+/// Parsed snapshot of `/api/v1/me/subscription`.
+///
+/// Permanent `已用流量` and `剩余流量` rows validate canonical 128-bit unsigned
+/// decimal strings (`remaining == max(0, quota - used)`). Omitted or inconsistent
+/// fields fall back cleanly to `"—"` without breaking account state or routing.
+public struct AccessLinkSubscriptionSummary: Equatable, Sendable {
+    public enum SubscriptionState: String, Equatable, Sendable {
+        case active
+        case exhausted
+        case expired
+        case notSubscribed = "not_subscribed"
+        case unknown
+    }
+
+    public static let placeholderDisplay = "—"
+
+    public let state: SubscriptionState
+    public let planName: String?
+    public let endAt: String?
+    public let quotaBytes: String?
+    public let usedBytes: String?
+    public let remainingBytes: String?
+    public let usageMeasuredAt: String?
+    public let hasValidTrafficFields: Bool
+
+    public init(
+        state: SubscriptionState,
+        planName: String?,
+        endAt: String?,
+        quotaBytes: String?,
+        usedBytes: String?,
+        remainingBytes: String?,
+        usageMeasuredAt: String?,
+        hasValidTrafficFields: Bool
+    ) {
+        self.state = state
+        self.planName = planName
+        self.endAt = endAt
+        self.quotaBytes = quotaBytes
+        self.usedBytes = usedBytes
+        self.remainingBytes = remainingBytes
+        self.usageMeasuredAt = usageMeasuredAt
+        self.hasValidTrafficFields = hasValidTrafficFields
+    }
+
+    public var usedBytesDisplay: String {
+        guard hasValidTrafficFields, let usedBytes else { return Self.placeholderDisplay }
+        return Self.formatBinaryBytes(usedBytes)
+    }
+
+    public var remainingBytesDisplay: String {
+        guard hasValidTrafficFields, let remainingBytes else { return Self.placeholderDisplay }
+        return Self.formatBinaryBytes(remainingBytes)
+    }
+
+    public var quotaBytesDisplay: String {
+        guard hasValidTrafficFields, let quotaBytes else { return Self.placeholderDisplay }
+        return Self.formatBinaryBytes(quotaBytes)
+    }
+
+    public static func parseCanonicalUInt128(_ raw: Any?) -> UInt128? {
+        guard let text = raw as? String, !text.isEmpty, text.utf8.count <= 39 else { return nil }
+        guard text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        if text.utf8.count > 1 && text.hasPrefix("0") { return nil }
+        guard let value = UInt128(text), String(value) == text else { return nil }
+        return value
+    }
+
+    public static func formatBinaryBytes(_ canonicalDecimal: String) -> String {
+        guard let value = parseCanonicalUInt128(canonicalDecimal) else { return placeholderDisplay }
+        if value < 1_024 {
+            return "\(value) B"
+        }
+        let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB", "ZiB", "YiB"]
+        var unitIndex = 0
+        var divisor: UInt128 = 1
+        while unitIndex < units.count - 1 && value / divisor >= 1_024 {
+            divisor *= 1_024
+            unitIndex += 1
+        }
+        let whole = value / divisor
+        let remainder = value % divisor
+        let fraction = (remainder * 100) / divisor
+        let decimals = fraction < 10 ? "0\(fraction)" : "\(fraction)"
+        return "\(whole).\(decimals) \(units[unitIndex])"
+    }
+
+    public static func parse(data: Data) throws -> AccessLinkSubscriptionSummary {
+        guard data.count <= 65_536,
+              let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let payload = root["data"] as? [String: Any],
+              let rawState = payload["state"] as? String else {
+            throw AccessLinkContractError.invalidJSON
+        }
+        let state = SubscriptionState(rawValue: rawState) ?? .unknown
+        let period = payload["current_period"] as? [String: Any]
+        let planName = (period?["plan_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endAt = (period?["end_at"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let measuredAt = (period?["usage_measured_at"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let period,
+           let quota = parseCanonicalUInt128(period["quota_bytes"]),
+           let used = parseCanonicalUInt128(period["used_bytes"]),
+           let remaining = parseCanonicalUInt128(period["remaining_bytes"]) {
+            let expectedRemaining: UInt128 = quota > used ? (quota - used) : 0
+            if remaining == expectedRemaining {
+                return AccessLinkSubscriptionSummary(
+                    state: state,
+                    planName: planName?.isEmpty == false ? planName : nil,
+                    endAt: endAt?.isEmpty == false ? endAt : nil,
+                    quotaBytes: String(quota),
+                    usedBytes: String(used),
+                    remainingBytes: String(remaining),
+                    usageMeasuredAt: measuredAt?.isEmpty == false ? measuredAt : nil,
+                    hasValidTrafficFields: true
+                )
+            }
+        }
+
+        return AccessLinkSubscriptionSummary(
+            state: state,
+            planName: planName?.isEmpty == false ? planName : nil,
+            endAt: endAt?.isEmpty == false ? endAt : nil,
+            quotaBytes: nil,
+            usedBytes: nil,
+            remainingBytes: nil,
+            usageMeasuredAt: nil,
+            hasValidTrafficFields: false
+        )
+    }
+}
+
+/// Strictly allowlisted managed proxy node from `/api/v1/me/browser-proxies`.
+/// Never exposed to UI or persisted to disk.
+public struct AccessLinkManagedProxyNode: Equatable, Sendable {
+    public let id: String
+    public let parameters: AccessRealityVisionParameters
+
+    public init(id: String, parameters: AccessRealityVisionParameters) {
+        self.id = id
+        self.parameters = parameters
+    }
+}
+
+public enum AccessLinkProxyCatalogParser {
+    private static let allowedKeys: Set<String> = [
+        "id",
+        "host",
+        "port",
+        "protocol",
+        "transport",
+        "security",
+        "flow",
+        "uuid",
+        "server_name",
+        "public_key",
+        "short_id",
+        "fingerprint",
+    ]
+
+    /// Validates the entire catalog batch. Any malformed row, unexpected field,
+    /// disallowed protocol/transport/security/flow, or duplicate `id` rejects the whole batch.
+    public static func parse(data: Data) throws -> [AccessLinkManagedProxyNode] {
+        guard data.count <= 512 * 1024,
+              let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let payload = root["data"] as? [String: Any],
+              let items = payload["items"] as? [Any] else {
+            throw AccessLinkContractError.invalidCatalog
+        }
+        guard items.count <= 128 else {
+            throw AccessLinkContractError.invalidCatalog
+        }
+        var seenIDs = Set<String>()
+        var nodes: [AccessLinkManagedProxyNode] = []
+        nodes.reserveCapacity(items.count)
+
+        for rawItem in items {
+            guard let row = rawItem as? [String: Any],
+                  Set(row.keys).isSubset(of: allowedKeys),
+                  let id = row["id"] as? String,
+                  !id.isEmpty,
+                  id.utf8.count <= 128,
+                  id == id.trimmingCharacters(in: .whitespacesAndNewlines),
+                  seenIDs.insert(id).inserted,
+                  let host = row["host"] as? String,
+                  let portNumber = row["port"] as? NSNumber,
+                  CFGetTypeID(portNumber) != CFBooleanGetTypeID(),
+                  let portInt = Int(exactly: portNumber),
+                  (1...65_535).contains(portInt),
+                  (row["protocol"] as? String) == "vless",
+                  (row["transport"] as? String) == AccessRealityVisionParameters.admittedNetwork,
+                  (row["security"] as? String) == AccessRealityVisionParameters.admittedSecurity,
+                  (row["flow"] as? String) == AccessRealityVisionParameters.admittedFlow,
+                  let uuid = row["uuid"] as? String,
+                  let serverName = row["server_name"] as? String,
+                  let publicKey = row["public_key"] as? String,
+                  let shortID = row["short_id"] as? String else {
+                throw AccessLinkContractError.invalidCatalog
+            }
+            let fingerprint: String
+            if let explicitFP = row["fingerprint"] {
+                guard let fpStr = explicitFP as? String, !fpStr.isEmpty else {
+                    throw AccessLinkContractError.invalidCatalog
+                }
+                fingerprint = fpStr
+            } else {
+                fingerprint = AccessRealityVisionParameters.defaultFingerprint
+            }
+            guard let params = try? AccessRealityVisionParameters(
+                address: host,
+                port: UInt16(portInt),
+                userID: uuid,
+                serverName: serverName,
+                publicKey: publicKey,
+                shortID: shortID,
+                fingerprint: fingerprint
+            ) else {
+                throw AccessLinkContractError.invalidCatalog
+            }
+            nodes.append(AccessLinkManagedProxyNode(id: id, parameters: params))
+        }
+        return nodes
+    }
+}
+
+/// Verified GCSA portal rule set from `/api/v1/me/browser-rules` with
+/// `X-Aegis-Rules-Version: v1-<64 lowercase hex sha256>`.
+public struct AccessGcsaPortalRuleSet: Equatable, Sendable, Codable {
+    public static let maximumBytes = 512 * 1024
+    public static let maximumEntries = 20_000
+
+    public let version: String
+    public let updatedAtISO8601: String
+    public let proxySuffixDomains: Set<String>
+    public let proxyExactHosts: Set<String>
+    public let directSuffixDomains: Set<String>
+    public let directExactHosts: Set<String>
+
+    public var totalEntryCount: Int {
+        proxySuffixDomains.count + proxyExactHosts.count + directSuffixDomains.count + directExactHosts.count
+    }
+
+    public static func parse(
+        data: Data,
+        versionHeader: String?,
+        updatedAtISO8601: String = ISO8601DateFormatter().string(from: Date())
+    ) throws -> AccessGcsaPortalRuleSet {
+        guard data.count <= maximumBytes else {
+            throw AccessLinkContractError.invalidRuleEntry
+        }
+        guard let header = versionHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
+              header.hasPrefix("v1-"),
+              header.utf8.count == 67 else {
+            throw AccessLinkContractError.invalidRulesVersion
+        }
+        let expectedDigest = String(header.dropFirst(3))
+        guard expectedDigest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw AccessLinkContractError.invalidRulesVersion
+        }
+        let actualDigest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard actualDigest == expectedDigest else {
+            throw AccessLinkContractError.rulesDigestMismatch
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw AccessLinkContractError.invalidRuleEntry
+        }
+
+        var proxySuffix = Set<String>()
+        var proxyExact = Set<String>()
+        var directSuffix = Set<String>()
+        var directExact = Set<String>()
+        var count = 0
+
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            guard let prefix = trimmed.first else { continue }
+            let rawHost = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let siteHost = AccessWebsiteRoutePolicy.websiteHost(URL(string: "https://\(rawHost)/") ?? URL(fileURLWithPath: "/")) else {
+                throw AccessLinkContractError.invalidRuleEntry
+            }
+            count += 1
+            guard count <= maximumEntries else {
+                throw AccessLinkContractError.invalidRuleEntry
+            }
+            switch prefix {
+            case "+":
+                proxySuffix.insert(siteHost.rawValue)
+            case "=":
+                proxyExact.insert(siteHost.rawValue)
+            case "-":
+                directSuffix.insert(siteHost.rawValue)
+            case "!":
+                directExact.insert(siteHost.rawValue)
+            default:
+                throw AccessLinkContractError.invalidRuleEntry
+            }
+        }
+
+        return AccessGcsaPortalRuleSet(
+            version: header,
+            updatedAtISO8601: updatedAtISO8601,
+            proxySuffixDomains: proxySuffix,
+            proxyExactHosts: proxyExact,
+            directSuffixDomains: directSuffix,
+            directExactHosts: directExact
+        )
+    }
+
+    public func matchesDirect(_ host: String) -> Bool {
+        let normalized = host.lowercased()
+        if directExactHosts.contains(normalized) { return true }
+        return Self.matchesSuffix(normalized, in: directSuffixDomains)
+    }
+
+    public func matchesProxy(_ host: String) -> Bool {
+        let normalized = host.lowercased()
+        if proxyExactHosts.contains(normalized) { return true }
+        return Self.matchesSuffix(normalized, in: proxySuffixDomains)
+    }
+
+    fileprivate static func matchesSuffix(_ host: String, in suffixes: Set<String>) -> Bool {
+        if suffixes.contains(host) { return true }
+        var remainder = host[...]
+        while let dot = remainder.firstIndex(of: ".") {
+            remainder = remainder[remainder.index(after: dot)...]
+            if suffixes.contains(String(remainder)) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/// Evaluates v1 Beta three-mode (`manual` / `smart` / `global`) routing with
+/// Community + GCSA dual-source automatic rules and strict fail-closed behavior.
+public enum AccessAccountDualSourceDecision: Equatable, Sendable {
+    case direct
+    case proxy
+    case block
+    case failClosedNeedsManualSwitch
+}
+
+public enum AccessAccountDualSourceRuleEvaluator {
+    public static let mandatoryRegionProbeHosts: Set<String> = [
+        "ip.gcsa.com",
+        "ip.erjinyi.com",
+    ]
+
+    public static func evaluate(
+        mode: AccessWebsiteAccelerationMode,
+        isPrivateScope: Bool,
+        host: String,
+        portalHost: String?,
+        isEnterpriseDirect: Bool = false,
+        isExplicitlyBlocked: Bool = false,
+        perSiteChoice: AccessWebsiteRouteChoice?,
+        hasReadyAccountNode: Bool,
+        isAccountSignedIn: Bool,
+        communityRulesEnabled: Bool,
+        communityDirectMatch: Bool,
+        communityCrossRegionProxyMatch: Bool,
+        gcsaRulesEnabled: Bool,
+        gcsaRules: AccessGcsaPortalRuleSet?
+    ) -> AccessAccountDualSourceDecision {
+        let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized.isEmpty { return .direct }
+        if isEnterpriseDirect { return .direct }
+        if isExplicitlyBlocked { return .block }
+
+        if perSiteChoice == .original {
+            return .direct
+        }
+
+        // Portal domain, region-probe endpoints, and loopback/LAN always bypass.
+        if let portal = portalHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !portal.isEmpty,
+           normalized == portal {
+            return .direct
+        }
+        if mandatoryRegionProbeHosts.contains(normalized) || isLoopbackOrLocalNetworkHost(normalized) {
+            return .direct
+        }
+
+        if perSiteChoice == .service {
+            return hasReadyAccountNode ? .proxy : .failClosedNeedsManualSwitch
+        }
+
+        // Private sessions remain independent and default to manual (never inherit regular Global/Automatic).
+        let effectiveMode: AccessWebsiteAccelerationMode = isPrivateScope ? .manual : mode
+        switch effectiveMode {
+        case .manual:
+            return .direct
+        case .global:
+            return hasReadyAccountNode ? .proxy : .failClosedNeedsManualSwitch
+        case .smart:
+            let activeGcsa = (gcsaRulesEnabled && isAccountSignedIn) ? gcsaRules : nil
+            // Precedence: Any enabled source's DIRECT rule overrides any enabled source's PROXY rule.
+            if (communityRulesEnabled && communityDirectMatch)
+                || (activeGcsa?.matchesDirect(normalized) == true) {
+                return .direct
+            }
+            let proxyHit = (communityRulesEnabled && communityCrossRegionProxyMatch)
+                || (activeGcsa?.matchesProxy(normalized) == true)
+            if proxyHit {
+                return hasReadyAccountNode ? .proxy : .failClosedNeedsManualSwitch
+            }
+            return .direct
+        }
+    }
+
+    public static func isLoopbackOrLocalNetworkHost(_ rawHost: String) -> Bool {
+        let host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]."))
+        if host.isEmpty || host == "localhost" || host.hasSuffix(".localhost") { return true }
+        if host.hasSuffix(".local") || host == "home.arpa" || host.hasSuffix(".home.arpa") { return true }
+        var v4 = in_addr()
+        if inet_aton(host, &v4) == 1 {
+            return isLoopbackOrPrivateIPv4(UInt32(bigEndian: v4.s_addr))
+        }
+        var v6 = in6_addr()
+        guard inet_pton(AF_INET6, host, &v6) == 1 else {
+            return !host.contains(".")
+        }
+        return withUnsafeBytes(of: v6) { bytes in
+            if bytes.prefix(15).allSatisfy({ $0 == 0 }), bytes[15] == 1 { return true }
+            if bytes.prefix(10).allSatisfy({ $0 == 0 }), bytes[10] == 255, bytes[11] == 255 {
+                let embeddedV4 = bytes.suffix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+                return isLoopbackOrPrivateIPv4(embeddedV4)
+            }
+            return bytes[0] & 0xfe == 0xfc || (bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80)
+        }
+    }
+
+    private static func isLoopbackOrPrivateIPv4(_ address: UInt32) -> Bool {
+        address >> 24 == 127
+            || address >> 24 == 10
+            || address >> 20 == 0xac1
+            || address >> 16 == 0xc0a8
+            || address >> 16 == 0xa9fe
+    }
+}
