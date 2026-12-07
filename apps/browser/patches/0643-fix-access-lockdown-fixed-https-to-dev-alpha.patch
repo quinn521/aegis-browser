@@ -1,6 +1,6 @@
-From a87a1bd9c8c01f6863bfb0c7e50380e7709d0076 Mon Sep 17 00:00:00 2001
+From 5f3a963afef0b7c487b7bf3811da20c0affaba1b Mon Sep 17 00:00:00 2001
 From: quinn521 <287940781+quinn521@users.noreply.github.com>
-Date: Mon, 7 Dec 2026 13:27:32 +0800
+Date: Mon, 7 Dec 2026 14:40:05 +0800
 Subject: [PATCH] fix(access): restrict fixed-https proxy admission to
  DEV/Alpha and fail-closed on Beta/Release
 
@@ -10,7 +10,7 @@ Subject: [PATCH] fix(access): restrict fixed-https proxy admission to
  .../aegis/access/access_build_channel.h       | 13 +++++
  .../access_network_context_transport.cc       |  8 +++
  .../access_proxying_url_loader_factory.cc     | 10 +++-
- ...proxying_url_loader_factory_browsertest.cc |  4 ++
+ ...proxying_url_loader_factory_browsertest.cc |  8 +++
  .../access_site_proxy_bubble_controller.cc    | 34 +++++++++--
  .../access/access_site_proxy_bubble_model.h   |  2 +
  .../access_site_proxy_product_unittest.cc     | 58 +++++++++++++++++++
@@ -27,7 +27,7 @@ Subject: [PATCH] fix(access): restrict fixed-https proxy admission to
  .../access_private_url_loader_factory.cc      |  5 ++
  .../network/aegis/access_route_registry.cc    | 11 +++-
  services/network/aegis/access_route_wire.cc   | 11 +++-
- 22 files changed, 356 insertions(+), 24 deletions(-)
+ 22 files changed, 360 insertions(+), 24 deletions(-)
 
 diff --git a/chrome/browser/aegis/access/BUILD.gn b/chrome/browser/aegis/access/BUILD.gn
 index c005cb64a293547ff715dbceb664997bdb424a9d..0a2076ca7becabe66c64f1c042a96bc32ac2f353 100644
@@ -201,7 +201,7 @@ index 1a41531fb8b4e07df70b78d6e13399f2c14f126a..9cf98af057268f87b52ef262e842cd06
    const auto source = AccessNavigationRetryTabHelper::RequiredProxySourceForFrame(frame);
    const auto metadata = CaptureProxyFactoryMetadata(profile, frame, std::nullopt);
 diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
-index f28bdca6c7143207fa94ee3eafbb03e37659939b..6ba5a44b603135d7de3ecd36b7b2e7fb1a754ffe 100644
+index f28bdca6c7143207fa94ee3eafbb03e37659939b..741d489b4701ae640fd74d7b9ec6af39ea781daf 100644
 --- a/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
 +++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
 @@ -42,6 +42,7 @@
@@ -212,16 +212,20 @@ index f28bdca6c7143207fa94ee3eafbb03e37659939b..6ba5a44b603135d7de3ecd36b7b2e7fb
  #include "chrome/browser/aegis/access/access_identity_generation_source.h"
  #include "chrome/browser/aegis/access/access_network_context_transport.h"
  #include "chrome/browser/aegis/access/access_private_context_client.h"
-@@ -1549,6 +1550,9 @@ class AccessStrictSiteProxyBrowserTest
-   }
+@@ -1479,6 +1480,13 @@ class AccessStrictSiteProxyBrowserTest
+   static constexpr char kSibling[] = "ordinary.a.test";
+   static constexpr char kCdn[] = "b.test";
  
-   void InstallPin() {
++  void SetUpOnMainThread() override {
++    AccessProxyingURLLoaderFactoryBrowserTest::SetUpOnMainThread();
 +    if (!CanUseFixedHttpsProxyForCurrentBuild()) {
 +      GTEST_SKIP() << "Fixed HTTPS proxy is restricted to DEV/Alpha builds.";
 +    }
-     Profile* profile = browser()->GetProfile();
-     auto* controller = AccessSiteProxyBubbleController::GetOrCreate(profile);
-     base::test::TestFuture<void> bound;
++  }
++
+   void TearDownOnMainThread() override {
+     regular_page_ = nullptr;
+     AccessProxyingURLLoaderFactoryBrowserTest::TearDownOnMainThread();
 diff --git a/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc b/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc
 index ac03f5b4df6767d3070a6692456f2afaa096ec0b..a13ce1eebc118e4bff55a81a668e01640bb3c40c 100644
 --- a/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc

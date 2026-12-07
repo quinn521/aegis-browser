@@ -1480,6 +1480,13 @@ class AccessStrictSiteProxyBrowserTest
   static constexpr char kSibling[] = "ordinary.a.test";
   static constexpr char kCdn[] = "b.test";
 
+  void SetUpOnMainThread() override {
+    AccessProxyingURLLoaderFactoryBrowserTest::SetUpOnMainThread();
+    if (!CanUseFixedHttpsProxyForCurrentBuild()) {
+      GTEST_SKIP() << "Fixed HTTPS proxy is restricted to DEV/Alpha builds.";
+    }
+  }
+
   void TearDownOnMainThread() override {
     regular_page_ = nullptr;
     AccessProxyingURLLoaderFactoryBrowserTest::TearDownOnMainThread();
@@ -1550,9 +1557,6 @@ class AccessStrictSiteProxyBrowserTest
   }
 
   void InstallPin() {
-    if (!CanUseFixedHttpsProxyForCurrentBuild()) {
-      GTEST_SKIP() << "Fixed HTTPS proxy is restricted to DEV/Alpha builds.";
-    }
     Profile* profile = browser()->GetProfile();
     auto* controller = AccessSiteProxyBubbleController::GetOrCreate(profile);
     base::test::TestFuture<void> bound;
