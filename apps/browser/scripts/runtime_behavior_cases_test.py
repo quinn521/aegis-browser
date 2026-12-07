@@ -39,6 +39,8 @@ class RuntimeBehaviorCasesTests(unittest.TestCase):
             "fixed_https_channel_lockdown",
             "fixed_port_serial_switch",
             "loopback_caller_auth",
+            "hidden_node_failover",
+            "catalog_node_revocation_or_rotation",
         }
         self.assertEqual({case["category"] for case in cases}, required_categories)
 

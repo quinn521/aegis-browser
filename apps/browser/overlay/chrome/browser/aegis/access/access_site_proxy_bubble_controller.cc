@@ -31,8 +31,10 @@
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
 #if BUILDFLAG(IS_MAC)
+#include "chrome/browser/aegis/access/access_account_node_source.h"
 #include "chrome/browser/aegis/access/access_options_service.h"
 #include "chrome/common/aegis/pref_names.h"
+#include "components/aegis_access/access_account_node_scheduler.h"
 #include "components/prefs/scoped_user_pref_update.h"
 #include "net/base/net_errors.h"
 #include "net/base/schemeful_site.h"
@@ -564,9 +566,9 @@ void AccessSiteProxyBubbleController::RequestFailedNavigationProxy(
     return;
   }
 #if BUILDFLAG(IS_MAC)
-  if (!ResolveAccessLocalCoreInput()) {
-    // Without the legacy node input, only a site already bound to a manual
-    // Test Profile may retry. Its exact route is checked after restoration.
+  if (!ResolveAccessLocalCoreInput() && !UsesManagedAccountNodeSource()) {
+    // Without the legacy node input or an active portal account session, only a
+    // site already bound to a manual Test Profile may retry.
     const auto website = CanonicalWebsiteHost(*host.host);
     if (!website.host || (!test_profile_sites_.contains(*website.host) &&
                           !HasCommittedTestProfileSite(&*website.host))) {
@@ -586,7 +588,8 @@ base::RepeatingCallback<void(const GURL&, base::OnceCallback<void(bool)>)>
 AccessSiteProxyBubbleController::GetFailedNavigationRetryHandler() {
   bool admitted = ResolveAccessLocalCoreInput().has_value();
 #if BUILDFLAG(IS_MAC)
-  admitted = admitted || HasManualTestProfileRetryBinding();
+  admitted = admitted || HasManualTestProfileRetryBinding() ||
+             UsesManagedAccountNodeSource();
 #endif
   if (!admitted) return {};
   return base::BindRepeating(
@@ -669,9 +672,17 @@ void AccessSiteProxyBubbleController::PrepareLocalCore(const AccessSiteHost& hos
   const auto owner = transport
       ? transport->OwnerForPartition(AccessChannelForCurrentBuild(), base::FilePath())
       : std::nullopt;
+  const bool dev_local_admitted =
+      IsAccessDevAllowBlockPanelAdmitted(chrome::GetChannel()) &&
+      !IsGeneralAccessRuleEditorRegistered(chrome::GetChannel());
+  const bool account_admitted =
+#if BUILDFLAG(IS_MAC)
+      UsesManagedAccountNodeSource();
+#else
+      false;
+#endif
   if (!owner || !transport->OwnsConfiguredPartition(*owner) ||
-      (!IsAccessDevAllowBlockPanelAdmitted(chrome::GetChannel()) ||
-       IsGeneralAccessRuleEditorRegistered(chrome::GetChannel()))) {
+      (!dev_local_admitted && !account_admitted)) {
     FailCorePreparation(host, "The test proxy is unavailable in this build.");
     return;
   }
@@ -707,6 +718,20 @@ void AccessSiteProxyBubbleController::OnProfileRestoredForCore(
     ++state_revision_;
     host_states_[host] = {AccessSiteConnectionState::kReady, {}};
     FinishNavigationPreparation(true);
+    return;
+  }
+  if (UsesManagedAccountNodeSource()) {
+    auto* source = AccessAccountNodeSource::GetOrCreate(profile_);
+    if (!source) {
+      FailCorePreparation(host, "The account proxy source is unavailable.");
+      return;
+    }
+    source->SetCoreLogStore(core_logs_);
+    ObserveAccountNodeSource();
+    source->EnsureReadyForPublication(
+        owner,
+        base::BindOnce(&AccessSiteProxyBubbleController::OnAccountCorePrepared,
+                       weak_factory_.GetWeakPtr(), host, owner));
     return;
   }
 #endif
@@ -1407,14 +1432,21 @@ bool AccessSiteProxyBubbleController::HasAcknowledgedCommittedLegacySite(
       FindCommittedBubbleSite(*committed.value, host, website_context);
   const auto* rule = site && !site->members.empty()
       ? &site->members.front().policy : nullptr;
-  const std::string group = LocalProxyGroup(*owner);
-  if (!rule || rule->owner != *owner || rule->mode != AccessMode::kProxy ||
-      rule->proxy_group_id != group) {
+  if (!rule || rule->owner != *owner || rule->mode != AccessMode::kProxy) {
     return false;
   }
   const auto common = CaptureCommittedPolicy(profile_, *committed.value);
-  return common && transport->HasAcknowledgedLegacyProxy(
-                       *owner, *common, group, core_registration_);
+  if (!common) {
+    return false;
+  }
+  if (rule->proxy_group_id == aegis_access::kAccountManagedProxyGroupId) {
+    auto* source = AccessAccountNodeSource::Get(profile_);
+    return source && source->HasAcknowledgedEndpoint(*owner, *common);
+  }
+  const std::string group = LocalProxyGroup(*owner);
+  return rule->proxy_group_id == group &&
+         transport->HasAcknowledgedLegacyProxy(*owner, *common, group,
+                                               core_registration_);
 }
 
 bool AccessSiteProxyBubbleController::RegisterTestProfileForPublication(
@@ -1656,6 +1688,105 @@ void AccessSiteProxyBubbleController::OnTestProfileListenerLost(
   // from a new listener registration.
   options->RevokeTestNodeProfileAfterNetworkLoss(registration_id);
 }
+
+bool AccessSiteProxyBubbleController::UsesManagedAccountNodeSource() const {
+  return profile_->IsRegularProfile() &&
+         !ResolveAccessLocalCoreInput().has_value() &&
+         AccessAccountNodeSource::HasActiveAccountSession(profile_);
+}
+
+void AccessSiteProxyBubbleController::ObserveAccountNodeSource() {
+  if (account_node_source_subscription_) {
+    return;
+  }
+  if (auto* source = AccessAccountNodeSource::GetOrCreate(profile_)) {
+    account_node_source_subscription_ = source->AddStateObserver(
+        base::BindRepeating(
+            &AccessSiteProxyBubbleController::OnAccountNodeSourceStateChanged,
+            weak_factory_.GetWeakPtr()));
+  }
+}
+
+void AccessSiteProxyBubbleController::OnAccountNodeSourceStateChanged(
+    bool purge_account_state) {
+  auto* source = AccessAccountNodeSource::Get(profile_);
+  const bool ready = source && source->is_ready() &&
+                     AccessAccountNodeSource::HasActiveAccountSession(profile_);
+  for (auto& [host, state] : host_states_) {
+    if (test_profile_sites_.contains(host)) {
+      continue;
+    }
+    if (!ready && intent_store_.Get(host) == AccessSiteIntent::kAllow &&
+        !state.runtime_fault) {
+      state = {
+          .connection = AccessSiteConnectionState::kUnavailable,
+          .failure_reason = purge_account_state
+                                ? "Aegis Link account session changed."
+                                : "Account proxy connection is reconnecting.",
+          .recheck_committed_legacy = !purge_account_state};
+    }
+  }
+  ++state_revision_;
+}
+
+void AccessSiteProxyBubbleController::OnAccountCorePrepared(
+    AccessSiteHost host,
+    OwnershipKey owner,
+    AccessLocalCoreReady result) {
+  if (retry_completion_ && retry_completion_.IsCancelled()) {
+    FailCorePreparation(host, "The failed navigation is no longer current.");
+    return;
+  }
+  if (!result.ready) {
+    FailCorePreparation(host, std::move(result.error));
+    return;
+  }
+  auto* transport = AccessNetworkContextTransport::Get(profile_);
+  const std::string group(aegis_access::kAccountManagedProxyGroupId);
+  if (!transport || !transport->PreparedProxyForGroup(owner, group)) {
+    FailCorePreparation(
+        host, "The account proxy endpoint could not be registered.");
+    return;
+  }
+  verifying_account_core_ = true;
+  BeginEnablePublication(host, {owner, group});
+}
+
+void AccessSiteProxyBubbleController::OnCommittedAccountCoreVerified(
+    AccessSiteHost host,
+    uint64_t attempt,
+    AccessLocalCoreReady result) {
+  if (attempt != committed_verification_attempt_ || verifying_host_ != host) {
+    return;
+  }
+  verifying_host_.reset();
+  verifying_account_core_ = false;
+  if (!result.ready) {
+    FailCorePreparation(host, std::move(result.error));
+    return;
+  }
+  auto* transport = AccessNetworkContextTransport::Get(profile_);
+  const auto owner = transport
+      ? transport->OwnerForPartition(AccessChannelForCurrentBuild(),
+                                     base::FilePath())
+      : std::nullopt;
+  const std::string group(aegis_access::kAccountManagedProxyGroupId);
+  const auto endpoint =
+      owner ? transport->PreparedProxyForGroup(*owner, group) : std::nullopt;
+  if (!owner || !endpoint ||
+      endpoint->registration_id != result.registration_id ||
+      endpoint->port != result.port ||
+      endpoint->generations.network_epoch != transport->network_epoch() ||
+      !transport->HasReadyPrivateContext(*owner)) {
+    FailCorePreparation(
+        host, "The account proxy binding changed during verification.");
+    return;
+  }
+  publication_in_flight_ = false;
+  ++state_revision_;
+  host_states_[host] = {AccessSiteConnectionState::kReady, {}};
+  FinishNavigationPreparation(true);
+}
 #endif
 bool AccessSiteProxyBubbleController::CanViewCoreLogs() const {
   return core_logs_ != nullptr;
@@ -1848,6 +1979,17 @@ void AccessSiteProxyBubbleController::EnsureLocalCoreForRequest(
     const OwnershipKey& owner, const std::string& group,
     base::OnceCallback<void(bool)> completion) {
 #if BUILDFLAG(IS_MAC)
+  if (group == aegis_access::kAccountManagedProxyGroupId) {
+    auto* source = AccessAccountNodeSource::GetOrCreate(profile_);
+    if (!source || !AccessAccountNodeSource::HasActiveAccountSession(profile_)) {
+      std::move(completion).Run(false);
+      return;
+    }
+    source->SetCoreLogStore(core_logs_);
+    ObserveAccountNodeSource();
+    source->EnsureReadyForRequest(owner, std::move(completion));
+    return;
+  }
   if (group.starts_with("fixed-https:")) {
     RestoreFixedHttpsProxy(owner, group, std::move(completion));
     return;
@@ -2296,11 +2438,28 @@ void AccessSiteProxyBubbleController::OnPublicationComplete(
     if (result.status == AccessMutationTransactionStatus::kCommitted) {
       publication_in_flight_ = true;
       verifying_host_ = host;
+#if BUILDFLAG(IS_MAC)
+      if (verifying_account_core_) {
+        if (auto* source = AccessAccountNodeSource::GetOrCreate(profile_)) {
+          source->VerifyActiveCore(base::BindOnce(
+              &AccessSiteProxyBubbleController::OnCommittedAccountCoreVerified,
+              weak_factory_.GetWeakPtr(), host,
+              ++committed_verification_attempt_));
+          return;
+        }
+        verifying_account_core_ = false;
+        FailCorePreparation(host, "The account proxy source is unavailable.");
+        return;
+      }
+#endif
       local_core_->Verify(base::BindOnce(
           &AccessSiteProxyBubbleController::OnCommittedCoreVerified,
           weak_factory_.GetWeakPtr(), host, ++committed_verification_attempt_));
       return;
     }
+#if BUILDFLAG(IS_MAC)
+    verifying_account_core_ = false;
+#endif
     // Preserve the last committed choice; preparation is not a commit.
     host_states_[host].connection = AccessSiteConnectionState::kUnavailable;
     host_states_[host].failure_reason = MutationStatusReadableMessage(result.status);

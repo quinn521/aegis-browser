@@ -767,6 +767,86 @@ TEST_F(AccessLocalCoreFaultTest, SessionEndingInterruptsUnresponsiveOrdinaryStop
 TEST_F(AccessLocalCoreFaultTest, SessionEndingInterruptsUnresponsiveDestruction) {
   CheckUnresponsiveSessionEnding(StopInFlight::kDestruction);
 }
+
+TEST_F(AccessLocalCoreFaultTest,
+       MacAccountSubscriptionResolvesBundledFrameworkHelperInPlaceAndRejectsSymlink) {
+  if (!CanUseAccountAccelerationForCurrentBuild()) {
+    GTEST_SKIP() << "Account acceleration is gated off on Release/Stable builds.";
+  }
+  base::ScopedTempDir bundle_root;
+  ASSERT_TRUE(bundle_root.CreateUniqueTempDir());
+  const auto canonical_root = base::MakeAbsoluteFilePath(bundle_root.GetPath());
+  ASSERT_FALSE(canonical_root.empty());
+  const auto version_dir = canonical_root.AppendASCII("Aegis Browser Framework.framework")
+                               .AppendASCII("Versions")
+                               .AppendASCII("A");
+  const auto helpers_dir = version_dir.AppendASCII("Helpers");
+  const auto resources_dir = version_dir.AppendASCII("Resources");
+  const auto core_dir = resources_dir.AppendASCII("AegisAccessCore");
+  ASSERT_TRUE(base::CreateDirectory(helpers_dir));
+  ASSERT_TRUE(base::CreateDirectory(core_dir));
+
+  const auto staged_helper = helpers_dir.AppendASCII("xray");
+  ASSERT_TRUE(base::CopyFile(binary_, staged_helper));
+  ASSERT_TRUE(base::SetPosixFilePermissions(staged_helper, 0755));
+
+  std::string manifest_json;
+  ASSERT_TRUE(base::JSONWriter::Write(
+      base::DictValue()
+          .Set("schemaVersion", 2)
+          .Set("binaryRelativePath", "Helpers/xray")
+          .Set("binarySha256", pin_)
+          .Set("sourceArtifactSha256", pin_),
+      &manifest_json));
+  ASSERT_TRUE(base::WriteFile(core_dir.AppendASCII("core-manifest.json"),
+                              manifest_json));
+
+  base::ScopedPathOverride assets_override(base::DIR_ASSETS, resources_dir);
+  const auto resolved_manifest = ResolveAccessAccountCoreManifestMac();
+  ASSERT_TRUE(resolved_manifest.has_value());
+  EXPECT_EQ(*resolved_manifest, core_dir.AppendASCII("core-manifest.json"));
+
+  std::string subscription_json;
+  ASSERT_TRUE(base::JSONWriter::Write(
+      base::DictValue().Set(
+          "outbounds",
+          base::ListValue().Append(
+              base::DictValue()
+                  .Set("protocol", "vless")
+                  .Set("tag", "target-unavailable")
+                  .Set("streamSettings",
+                       base::DictValue()
+                           .Set("network", "tcp")
+                           .Set("security", "reality"))
+                  .Set("settings",
+                       base::DictValue().Set("fixtureStateFile",
+                                             state_.value())))),
+      &subscription_json));
+
+  // Launches Helpers/xray in-place from Framework/Versions/A/Helpers/xray,
+  // challenges unauthenticated loopback requests (407), and cleans up temp dir.
+  {
+    AccessLocalCoreManager manager({}, subscription_json);
+    base::test::TestFuture<AccessLocalCoreReady> prepared;
+    manager.Prepare(prepared.GetCallback());
+    ExpectUnavailable(prepared.Get());
+    auto state = State();
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(*state->FindString("phase"), "authenticated-target-unavailable");
+  }
+
+  // Replacing Helpers/xray with a symlink must fail closed without launching.
+  ASSERT_TRUE(base::DeleteFile(state_));
+  ASSERT_TRUE(base::DeleteFile(staged_helper));
+  ASSERT_TRUE(base::CreateSymbolicLink(binary_, staged_helper));
+  {
+    AccessLocalCoreManager symlink_manager({}, subscription_json);
+    base::test::TestFuture<AccessLocalCoreReady> rejected;
+    symlink_manager.Prepare(rejected.GetCallback());
+    ExpectUnavailable(rejected.Get());
+    EXPECT_FALSE(base::PathExists(state_));
+  }
+}
 #endif
 }  // namespace
 }  // namespace aegis::access

@@ -20,6 +20,7 @@
 #include "chrome/browser/aegis/access/access_network_context_transport.h"
 #include "chrome/browser/aegis/aegis_profile_support.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/ui/webui/aegis/link_account_core.h"
 #include "content/public/browser/storage_partition.h"
 #include "services/network/public/mojom/network_context.mojom.h"
 
@@ -206,6 +207,14 @@ class SiteLease final : public base::SupportsUserData::Data {
 }  // namespace
 bool UsesAccountNode(Profile* profile, bool local_node_available) {
   if (!aegis::IsAegisProfileSupported(profile)) return false;
+  // Active Aegis Link portal account acceleration owns regular-profile site
+  // routing through AccessAccountNodeSource + Helpers/xray; never mix with the
+  // legacy AegisAccessAccount.json HTTP CONNECT lease.
+  if (profile->IsRegularProfile() &&
+      aegis::link::IsAccountAccelerationAdmitted(profile) &&
+      !aegis::link::GetAccountCoreAccount(profile).empty()) {
+    return false;
+  }
   auto* lease = static_cast<SiteLease*>(profile->GetUserData(kLeaseKey));
   if (lease && lease->HasSites()) return true;
   // A configured local test node remains available in an unbound private

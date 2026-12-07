@@ -1,0 +1,3031 @@
+From 6274c9f90775ec8e1e03966af058f8c3b9100d40 Mon Sep 17 00:00:00 2001
+From: Aegis Browser <dev@localhost>
+Date: Tue, 8 Dec 2026 03:13:07 +0800
+Subject: [PATCH] feat(access-macos): wire account node source and hidden
+ failover scheduler
+
+---
+ chrome/browser/aegis/BUILD.gn                 |   1 +
+ chrome/browser/aegis/access/BUILD.gn          |  68 +-
+ .../access/access_account_node_source.cc      | 707 ++++++++++++++++++
+ .../aegis/access/access_account_node_source.h | 165 ++++
+ .../access_account_node_source_unittest.cc    | 315 ++++++++
+ .../aegis/access/access_local_core_manager.cc | 304 +++++++-
+ .../aegis/access/access_local_core_manager.h  |   6 +
+ .../access_local_core_manager_unittest.cc     |  80 ++
+ .../aegis/access/access_paid_site_mac.mm      |   9 +
+ .../access_proxying_url_loader_factory.cc     |   7 +-
+ .../access_site_proxy_bubble_controller.cc    | 181 ++++-
+ .../access_site_proxy_bubble_controller.h     |  11 +
+ components/aegis_access/BUILD.gn              |  11 +
+ .../access_account_node_scheduler.cc          | 391 ++++++++++
+ .../access_account_node_scheduler.h           | 149 ++++
+ .../access_account_node_scheduler_test.cc     | 271 +++++++
+ 16 files changed, 2628 insertions(+), 48 deletions(-)
+ create mode 100644 chrome/browser/aegis/access/access_account_node_source.cc
+ create mode 100644 chrome/browser/aegis/access/access_account_node_source.h
+ create mode 100644 chrome/browser/aegis/access/access_account_node_source_unittest.cc
+ create mode 100644 components/aegis_access/access_account_node_scheduler.cc
+ create mode 100644 components/aegis_access/access_account_node_scheduler.h
+ create mode 100644 components/aegis_access/access_account_node_scheduler_test.cc
+
+diff --git a/chrome/browser/aegis/BUILD.gn b/chrome/browser/aegis/BUILD.gn
+index 25fd75c0392b90d72f1c45b21f19df21cdeb22a9..a8442940771f2b3a45d54970e97175818c6daa1d 100644
+--- a/chrome/browser/aegis/BUILD.gn
++++ b/chrome/browser/aegis/BUILD.gn
+@@ -345,6 +345,7 @@ source_set("aegis") {
+       "aegis_torrent_client.h",
+     ]
+     deps += [
++      "//chrome/browser/ui/webui/aegis:link_account_core",
+       "//services/network/public/mojom",
+       "//chrome/services/aegis_torrent/public/mojom",
+       "//sandbox/mac:seatbelt_extension",
+diff --git a/chrome/browser/aegis/access/BUILD.gn b/chrome/browser/aegis/access/BUILD.gn
+index 0a2076ca7becabe66c64f1c042a96bc32ac2f353..badb17c54d62ee837688e68c3909dc605a43800f 100644
+--- a/chrome/browser/aegis/access/BUILD.gn
++++ b/chrome/browser/aegis/access/BUILD.gn
+@@ -173,6 +173,9 @@ source_set("access_local_core_manager") {
+   if (is_mac || is_win) {
+     deps += [ ":access_core_log_archive" ]
+   }
++  if (is_mac) {
++    deps += [ "//third_party/boringssl" ]
++  }
+   if (is_win) {
+     deps += [ ":access_private_files_win" ]
+   }
+@@ -464,6 +467,9 @@ source_set("access_proxying_url_loader_factory") {
+     "//services/network/public/mojom",
+     "//url",
+   ]
++  if (is_mac) {
++    deps += [ "//components/aegis_access:access_account_node_scheduler" ]
++  }
+ }
+ 
+ source_set("access_rule_store") {
+@@ -630,7 +636,9 @@ source_set("access_site_proxy_bubble") {
+   }
+   if (is_mac) {
+     deps += [
++      ":access_account_node_source",
+       ":access_options_service",
++      "//components/aegis_access:access_account_node_scheduler",
+       "//third_party/blink/public/mojom:android_mojo_bindings",
+     ]
+   }
+@@ -712,8 +720,15 @@ test("access_service_coordinator_unittests") {
+     "//testing/gtest",
+   ]
+   if (is_mac) {
+-    sources += [ "//components/aegis_access/access_test_node_test_fixture.h" ]
+-    deps += [ ":access_options_service" ]
++    sources += [
++      "access_account_node_source_unittest.cc",
++      "//components/aegis_access/access_test_node_test_fixture.h",
++    ]
++    deps += [
++      ":access_account_node_source",
++      ":access_identity_generation_source",
++      ":access_options_service",
++    ]
+   }
+   data_deps = [ "//content/shell:pak" ]
+ }
+@@ -993,6 +1008,55 @@ if (is_mac) {
+     ]
+     public_deps = [ "//components/aegis_access:access_test_node" ]
+   }
++
++  source_set("access_account_node_source") {
++    sources = [
++      "access_account_node_source.cc",
++      "access_account_node_source.h",
++    ]
++    public_deps = [
++      ":access_core_log",
++      ":access_local_core_manager",
++      "//base",
++      "//chrome/browser/ui/webui/aegis:link_account_core",
++      "//components/aegis_access:access_account_node_scheduler",
++      "//components/aegis_access:access_route_types",
++      "//net",
++    ]
++    deps = [
++      ":access_build_channel",
++      ":access_identity_generation_source",
++      ":access_network_context_transport",
++      ":access_proxy_selection_generation_source",
++      ":access_published_request_runtime",
++      "//chrome/browser/aegis:profile_support",
++      "//chrome/browser/profiles:profile",
++      "//content/public/browser",
++    ]
++  }
++
++  test("access_account_node_source_unittests") {
++    sources = [ "access_account_node_source_unittest.cc" ]
++    deps = [
++      ":access_account_node_source",
++      ":access_build_channel",
++      ":access_identity_generation_source",
++      ":access_network_context_transport",
++      ":access_proxy_selection_generation_source",
++      ":access_published_request_runtime",
++      ":access_service_coordinator",
++      "//base/test:test_support",
++      "//chrome/browser/net:impl",
++      "//chrome/browser/profiles:test_support",
++      "//chrome/test:test_support",
++      "//chrome/test:test_support_unit",
++      "//components/prefs",
++      "//components/proxy_config",
++      "//content/test:test_support",
++      "//net",
++      "//testing/gtest",
++    ]
++  }
+ }
+ 
+ source_set("access_options_service") {
+diff --git a/chrome/browser/aegis/access/access_account_node_source.cc b/chrome/browser/aegis/access/access_account_node_source.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf9b829a34a4e7f4840d6116783958789bc9316b
+--- /dev/null
++++ b/chrome/browser/aegis/access/access_account_node_source.cc
+@@ -0,0 +1,707 @@
++// Copyright 2026 GCSA
++#include "chrome/browser/aegis/access/access_account_node_source.h"
++
++#include <utility>
++
++#include "base/check.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/strings/string_number_conversions.h"
++#include "chrome/browser/aegis/access/access_build_channel.h"
++#include "chrome/browser/aegis/access/access_identity_generation_source.h"
++#include "chrome/browser/aegis/access/access_network_context_transport.h"
++#include "chrome/browser/aegis/access/access_proxy_selection_generation_source.h"
++#include "chrome/browser/aegis/access/access_published_request_runtime.h"
++#include "chrome/browser/aegis/aegis_profile_support.h"
++#include "chrome/browser/profiles/profile.h"
++#include "content/public/browser/browser_thread.h"
++
++namespace aegis::access {
++namespace {
++
++const void* const kAccessAccountNodeSourceKey = &kAccessAccountNodeSourceKey;
++
++class LocalCoreManagerAdapter final
++    : public AccessAccountNodeSource::CoreAdapter {
++ public:
++  LocalCoreManagerAdapter(scoped_refptr<AccessCoreLogStore> log_store,
++                          const std::string& outbound_json)
++      : manager_(AccessLocalCoreInput{.log_store = std::move(log_store)},
++                 outbound_json) {}
++  ~LocalCoreManagerAdapter() override = default;
++
++  void Prepare(
++      base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
++    manager_.Prepare(std::move(completion));
++  }
++  void Verify(
++      base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
++    manager_.Verify(std::move(completion));
++  }
++  void Stop(base::OnceClosure completion) override {
++    manager_.Stop(std::move(completion));
++  }
++  void SetStoppedCallback(
++      base::RepeatingCallback<void(std::string)> callback) override {
++    manager_.SetStoppedCallback(std::move(callback));
++  }
++
++ private:
++  AccessLocalCoreManager manager_;
++};
++
++std::unique_ptr<AccessAccountNodeSource::CoreAdapter> MakeDefaultCoreAdapter(
++    scoped_refptr<AccessCoreLogStore> log_store,
++    const std::string& outbound_json) {
++  return std::make_unique<LocalCoreManagerAdapter>(std::move(log_store),
++                                                   outbound_json);
++}
++
++}  // namespace
++
++// static
++bool AccessAccountNodeSource::IsAdmittedForProfile(Profile* profile) {
++  return profile && aegis::IsAegisProfileSupported(profile) &&
++         profile->IsRegularProfile() && !profile->IsOffTheRecord() &&
++         CanUseAccountAccelerationForCurrentBuild() &&
++         aegis::link::IsAccountAccelerationAdmitted(profile);
++}
++
++// static
++bool AccessAccountNodeSource::HasActiveAccountSession(Profile* profile) {
++  return IsAdmittedForProfile(profile) &&
++         !aegis::link::GetAccountCoreAccount(profile).empty();
++}
++
++// static
++AccessAccountNodeSource* AccessAccountNodeSource::Get(Profile* profile) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (!profile) {
++    return nullptr;
++  }
++  return static_cast<AccessAccountNodeSource*>(
++      profile->GetUserData(kAccessAccountNodeSourceKey));
++}
++
++// static
++AccessAccountNodeSource* AccessAccountNodeSource::GetOrCreate(
++    Profile* profile) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (!IsAdmittedForProfile(profile)) {
++    return nullptr;
++  }
++  if (auto* existing = Get(profile)) {
++    return existing;
++  }
++  auto instance =
++      std::unique_ptr<AccessAccountNodeSource>(new AccessAccountNodeSource(profile));
++  auto* raw = instance.get();
++  profile->SetUserData(kAccessAccountNodeSourceKey, std::move(instance));
++  return raw;
++}
++
++AccessAccountNodeSource::AccessAccountNodeSource(Profile* profile)
++    : profile_(profile),
++      core_factory_(base::BindRepeating(&MakeDefaultCoreAdapter)) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  catalog_subscription_ = aegis::link::AddAccountCatalogObserver(
++      profile_, base::BindRepeating(&AccessAccountNodeSource::OnCatalogUpdated,
++                                    weak_factory_.GetWeakPtr()));
++  ApplyCatalogSnapshot(aegis::link::GetAccountCatalogSnapshot(profile_));
++}
++
++AccessAccountNodeSource::~AccessAccountNodeSource() {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  FenceAndRetireCurrentCore(/*publish_unavailable=*/false);
++  SettleAllWaiters({.error = "Account proxy source is shutting down."},
++                   /*request_ready=*/false);
++}
++
++void AccessAccountNodeSource::SetCoreLogStore(
++    scoped_refptr<AccessCoreLogStore> log_store) {
++  log_store_ = std::move(log_store);
++}
++
++base::CallbackListSubscription AccessAccountNodeSource::AddStateObserver(
++    base::RepeatingCallback<void(bool purge_account_state)> observer) {
++  return state_observers_.Add(std::move(observer));
++}
++
++bool AccessAccountNodeSource::HasAcknowledgedEndpoint(
++    const aegis_access::OwnershipKey& owner,
++    const aegis_access::GenerationTuple& common) const {
++  if (!core_ready_ || active_registration_id_.empty() || !bound_owner_ ||
++      *bound_owner_ != owner) {
++    return false;
++  }
++  auto* transport = AccessNetworkContextTransport::Get(profile_);
++  return transport && transport->HasAcknowledgedLegacyProxy(
++                          owner, common,
++                          std::string(aegis_access::kAccountManagedProxyGroupId),
++                          active_registration_id_);
++}
++
++void AccessAccountNodeSource::OnCatalogUpdated() {
++  ApplyCatalogSnapshot(aegis::link::GetAccountCatalogSnapshot(profile_));
++}
++
++void AccessAccountNodeSource::ApplyCatalogSnapshot(
++    aegis::link::AccountCatalogSnapshot snapshot) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  const bool had_active_demand =
++      core_ != nullptr || preparing_ || !publication_waiters_.empty() ||
++      !request_waiters_.empty();
++  const auto transition = scheduler_.ApplyCatalog(
++      std::move(snapshot.account_id), snapshot.generation, snapshot.loading,
++      snapshot.failed, std::move(snapshot.nodes));
++  ApplyTransition(transition, had_active_demand);
++}
++
++void AccessAccountNodeSource::ApplyTransition(
++    const aegis_access::AccountNodeScheduleTransition& transition,
++    bool had_active_demand) {
++  using Action = aegis_access::AccountNodeScheduleAction;
++  if (transition.action == Action::kIgnoreStale ||
++      transition.action == Action::kKeepActive) {
++    return;
++  }
++
++  if (transition.fence_before_stop || transition.retire_active_core) {
++    FenceAndRetireCurrentCore(/*publish_unavailable=*/true);
++  }
++
++  CommitAccountIdentityIfNeeded(transition.account_id);
++
++  if (!transition.selected_node.has_value()) {
++    std::string reason = "No authorized account proxy nodes are available.";
++    if (transition.state ==
++        aegis_access::AccountNodeSchedulerState::kSignedOut) {
++      reason = "Aegis Link account session is signed out.";
++    } else if (transition.state ==
++               aegis_access::AccountNodeSchedulerState::kCatalogFailed) {
++      reason = "Account proxy catalog verification failed.";
++    } else if (transition.state ==
++               aegis_access::AccountNodeSchedulerState::kWaitingForCatalog) {
++      // Keep pending callers waiting only while the initial catalog fetch is
++      // actively loading; do not settle them with an error yet.
++      state_observers_.Notify(transition.purge_account_state);
++      return;
++    }
++    SettleAllWaiters({.error = std::move(reason)}, /*request_ready=*/false);
++    state_observers_.Notify(transition.purge_account_state);
++    return;
++  }
++
++  if (transition.purge_account_state) {
++    state_observers_.Notify(/*purge_account_state=*/true);
++  } else {
++    state_observers_.Notify(/*purge_account_state=*/false);
++  }
++
++  if (had_active_demand || !publication_waiters_.empty() ||
++      !request_waiters_.empty()) {
++    StartPrepareSelectedNode();
++  }
++}
++
++void AccessAccountNodeSource::CommitAccountIdentityIfNeeded(
++    const std::string& account_id) {
++  auto* identity = AccessIdentityGenerationSource::GetOrCreate(profile_);
++  if (!identity) {
++    return;
++  }
++  const auto channel = AccessChannelForCurrentBuild();
++  aegis_access::AccessIdentityBinding desired =
++      account_id.empty()
++          ? aegis_access::AccessIdentityBinding{
++                aegis_access::AccessIdentityKind::kSignedOut,
++                {},
++                {},
++                LocalAccessIdentityChannel(channel),
++                "authorized-local-node"}
++          : aegis_access::AccessIdentityBinding{
++                aegis_access::AccessIdentityKind::kAuthenticated,
++                account_id,
++                account_id,
++                LocalAccessIdentityChannel(channel),
++                "aegis-link-portal"};
++  if (identity->binding() == desired) {
++    return;
++  }
++  const auto committed = identity->CommitIdentity(std::move(desired));
++  if (committed.status !=
++      aegis_access::IdentityGenerationCommitStatus::kCommitted) {
++    return;
++  }
++  auto* transport = AccessNetworkContextTransport::Get(profile_);
++  const auto owner =
++      transport ? transport->OwnerForPartition(channel, {}) : std::nullopt;
++  if (owner) {
++    PublishCurrentPolicyIfPresent(*owner, base::DoNothing());
++  }
++}
++
++void AccessAccountNodeSource::FenceAndRetireCurrentCore(
++    bool publish_unavailable) {
++  health_timer_.Stop();
++  preparing_ = false;
++  core_ready_ = false;
++  health_probe_in_flight_ = false;
++
++  auto verify_callbacks = std::move(verify_waiters_);
++  verify_waiters_.clear();
++  for (auto& callback : verify_callbacks) {
++    std::move(callback).Run(
++        {.error = "The active account proxy node was retired."});
++  }
++
++  if (!active_registration_id_.empty() && bound_owner_) {
++    if (auto* transport = AccessNetworkContextTransport::Get(profile_)) {
++      transport->ForgetPreparedProxy(
++          *bound_owner_,
++          std::string(aegis_access::kAccountManagedProxyGroupId),
++          active_registration_id_);
++      if (publish_unavailable) {
++        PublishCurrentPolicyIfPresent(*bound_owner_, base::DoNothing());
++      }
++    }
++  }
++  active_registration_id_.clear();
++  active_port_ = 0;
++  active_credentials_.reset();
++  core_.reset();
++}
++
++void AccessAccountNodeSource::EnsureReadyForPublication(
++    const aegis_access::OwnershipKey& owner,
++    base::OnceCallback<void(AccessLocalCoreReady)> completion) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  auto* transport = AccessNetworkContextTransport::Get(profile_);
++  const auto expected_owner =
++      transport ? transport->OwnerForPartition(AccessChannelForCurrentBuild(),
++                                               {})
++                : std::nullopt;
++  if (!IsAdmittedForProfile(profile_) || !expected_owner ||
++      *expected_owner != owner || !transport->OwnsConfiguredPartition(owner) ||
++      scheduler_.account_id().empty()) {
++    std::move(completion)
++        .Run({.error = "Account acceleration is unavailable for this Profile."});
++    return;
++  }
++  bound_owner_ = owner;
++  CommitAccountIdentityIfNeeded(scheduler_.account_id());
++
++  if (scheduler_.state() ==
++      aegis_access::AccountNodeSchedulerState::kAllNodesUnavailable) {
++    scheduler_.BeginDemandCycle();
++  }
++
++  if (core_ready_ && !active_registration_id_.empty() &&
++      active_credentials_.has_value() && active_port_ != 0) {
++    const auto endpoint = transport->PreparedProxyForGroup(
++        owner, std::string(aegis_access::kAccountManagedProxyGroupId));
++    auto* runtime = AccessPublishedRequestRuntime::Get(profile_);
++    const auto common =
++        runtime ? runtime->CaptureCommonGenerationTupleOnUiThread(owner)
++                : std::nullopt;
++    if (endpoint && common &&
++        endpoint->registration_id == active_registration_id_ &&
++        endpoint->generations.identity_generation ==
++            common->identity_generation &&
++        endpoint->generations.network_epoch == common->network_epoch &&
++        endpoint->generations.base_proxy_config_generation ==
++            common->base_proxy_config_generation) {
++      AccessLocalCoreReady ready;
++      ready.ready = true;
++      ready.port = active_port_;
++      ready.registration_id = active_registration_id_;
++      ready.local_credentials = active_credentials_;
++      ready.transport = aegis_access::RegisteredProxyTransport::kHttp;
++      std::move(completion).Run(std::move(ready));
++      return;
++    }
++    if (RegisterPreparedEndpoint(
++            owner, {.ready = true,
++                    .port = active_port_,
++                    .registration_id = active_registration_id_,
++                    .local_credentials = active_credentials_,
++                    .transport =
++                        aegis_access::RegisteredProxyTransport::kHttp})) {
++      std::move(completion)
++          .Run({.ready = true,
++                .port = active_port_,
++                .registration_id = active_registration_id_,
++                .local_credentials = active_credentials_,
++                .transport = aegis_access::RegisteredProxyTransport::kHttp});
++      return;
++    }
++  }
++
++  if (scheduler_.state() ==
++      aegis_access::AccountNodeSchedulerState::kWaitingForCatalog) {
++    publication_waiters_.push_back(std::move(completion));
++    return;
++  }
++  if (!scheduler_.active_node().has_value()) {
++    std::move(completion)
++        .Run({.error = "No authorized account proxy nodes are available."});
++    return;
++  }
++
++  publication_waiters_.push_back(std::move(completion));
++  if (!preparing_) {
++    StartPrepareSelectedNode();
++  }
++}
++
++void AccessAccountNodeSource::EnsureReadyForRequest(
++    const aegis_access::OwnershipKey& owner,
++    base::OnceCallback<void(bool)> completion) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  auto* transport = AccessNetworkContextTransport::Get(profile_);
++  const auto expected_owner =
++      transport ? transport->OwnerForPartition(AccessChannelForCurrentBuild(),
++                                               {})
++                : std::nullopt;
++  if (!IsAdmittedForProfile(profile_) || !expected_owner ||
++      *expected_owner != owner || !transport->OwnsConfiguredPartition(owner) ||
++      scheduler_.account_id().empty()) {
++    std::move(completion).Run(false);
++    return;
++  }
++  bound_owner_ = owner;
++  CommitAccountIdentityIfNeeded(scheduler_.account_id());
++
++  if (scheduler_.state() ==
++      aegis_access::AccountNodeSchedulerState::kAllNodesUnavailable) {
++    scheduler_.BeginDemandCycle();
++  }
++
++  auto* runtime = AccessPublishedRequestRuntime::Get(profile_);
++  const auto common =
++      runtime ? runtime->CaptureCommonGenerationTupleOnUiThread(owner)
++              : std::nullopt;
++  if (core_ready_ && !active_registration_id_.empty() && common) {
++    const auto endpoint = transport->PreparedProxyForGroup(
++        owner, std::string(aegis_access::kAccountManagedProxyGroupId));
++    if (endpoint && endpoint->registration_id == active_registration_id_ &&
++        endpoint->generations.identity_generation ==
++            common->identity_generation &&
++        endpoint->generations.network_epoch == common->network_epoch &&
++        endpoint->generations.base_proxy_config_generation ==
++            common->base_proxy_config_generation) {
++      std::move(completion).Run(true);
++      return;
++    }
++    if (active_credentials_.has_value() && active_port_ != 0 &&
++        RegisterPreparedEndpoint(
++            owner, {.ready = true,
++                    .port = active_port_,
++                    .registration_id = active_registration_id_,
++                    .local_credentials = active_credentials_,
++                    .transport =
++                        aegis_access::RegisteredProxyTransport::kHttp})) {
++      request_waiters_.push_back(std::move(completion));
++      PublishCurrentPolicyIfPresent(
++          owner,
++          base::BindOnce(&AccessAccountNodeSource::OnRequestPolicyPublished,
++                         weak_factory_.GetWeakPtr(),
++                         scheduler_.schedule_epoch(), owner));
++      return;
++    }
++  }
++
++  if (scheduler_.state() ==
++      aegis_access::AccountNodeSchedulerState::kWaitingForCatalog) {
++    request_waiters_.push_back(std::move(completion));
++    return;
++  }
++  if (!scheduler_.active_node().has_value()) {
++    std::move(completion).Run(false);
++    return;
++  }
++
++  request_waiters_.push_back(std::move(completion));
++  if (!preparing_) {
++    StartPrepareSelectedNode();
++  }
++}
++
++void AccessAccountNodeSource::VerifyActiveCore(
++    base::OnceCallback<void(AccessLocalCoreReady)> completion) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (!core_ || !core_ready_) {
++    std::move(completion)
++        .Run({.error = "The account proxy core is not ready."});
++    return;
++  }
++  verify_waiters_.push_back(std::move(completion));
++  if (!health_probe_in_flight_) {
++    RunHealthProbe();
++  }
++}
++
++void AccessAccountNodeSource::StartPrepareSelectedNode() {
++  if (preparing_ || !scheduler_.active_node().has_value()) {
++    return;
++  }
++  if (!bound_owner_) {
++    if (auto* transport = AccessNetworkContextTransport::Get(profile_)) {
++      bound_owner_ =
++          transport->OwnerForPartition(AccessChannelForCurrentBuild(), {});
++    }
++  }
++  if (!bound_owner_) {
++    SettleAllWaiters({.error = "Missing Access partition owner."},
++                     /*request_ready=*/false);
++    return;
++  }
++  health_timer_.Stop();
++  core_ready_ = false;
++  health_probe_in_flight_ = false;
++  preparing_ = true;
++
++  const uint64_t epoch = scheduler_.schedule_epoch();
++  const std::string outbound_json = scheduler_.active_node()->outbound_json;
++  core_ = core_factory_.Run(log_store_, outbound_json);
++  if (!core_) {
++    preparing_ = false;
++    const auto next = scheduler_.RecordCoreExitOrPrepareFailure(epoch);
++    ApplyTransition(next, /*had_active_demand=*/true);
++    return;
++  }
++  core_->SetStoppedCallback(base::BindRepeating(
++      &AccessAccountNodeSource::OnCoreUnexpectedStopped,
++      weak_factory_.GetWeakPtr(), epoch));
++  core_->Prepare(base::BindOnce(&AccessAccountNodeSource::OnCorePrepared,
++                                weak_factory_.GetWeakPtr(), epoch));
++}
++
++void AccessAccountNodeSource::OnCorePrepared(uint64_t epoch,
++                                             AccessLocalCoreReady result) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (epoch != scheduler_.schedule_epoch()) {
++    return;
++  }
++  preparing_ = false;
++  if (!result.ready || !result.local_credentials.has_value() ||
++      result.port == 0 || result.registration_id.empty() || !bound_owner_ ||
++      !RegisterPreparedEndpoint(*bound_owner_, result)) {
++    const auto next = scheduler_.RecordCoreExitOrPrepareFailure(epoch);
++    ApplyTransition(next, /*had_active_demand=*/true);
++    return;
++  }
++
++  active_registration_id_ = result.registration_id;
++  active_port_ = result.port;
++  active_credentials_ = result.local_credentials;
++  core_ready_ = scheduler_.RecordProbeSuccess(epoch);
++  ScheduleHealthProbe(steady_health_interval_);
++  state_observers_.Notify(/*purge_account_state=*/false);
++
++  auto pub_callbacks = std::move(publication_waiters_);
++  publication_waiters_.clear();
++  for (auto& callback : pub_callbacks) {
++    std::move(callback).Run(result);
++  }
++
++  if (!request_waiters_.empty()) {
++    PublishCurrentPolicyIfPresent(
++        *bound_owner_,
++        base::BindOnce(&AccessAccountNodeSource::OnRequestPolicyPublished,
++                       weak_factory_.GetWeakPtr(), epoch, *bound_owner_));
++  } else {
++    // Also refresh any already-published private policy referencing the group
++    // (for example, after background failover or node rotation).
++    PublishCurrentPolicyIfPresent(*bound_owner_, base::DoNothing());
++  }
++}
++
++bool AccessAccountNodeSource::RegisterPreparedEndpoint(
++    const aegis_access::OwnershipKey& owner,
++    const AccessLocalCoreReady& result) {
++  CommitAccountIdentityIfNeeded(scheduler_.account_id());
++  auto* transport = AccessNetworkContextTransport::Get(profile_);
++  auto* runtime = AccessPublishedRequestRuntime::GetOrCreate(profile_);
++  auto* selections = AccessProxySelectionGenerationSource::GetOrCreate(profile_);
++  if (!transport || !runtime || !selections ||
++      !transport->OwnsConfiguredPartition(owner)) {
++    return false;
++  }
++  // Ensure AccessServiceCoordinator has initialized the profile policy snapshot
++  // if not yet published; if no policy exists yet (before first site commit),
++  // CaptureCommonGenerationTupleOnUiThread may still be nullopt only before
++  // InitializeForProfile completes.
++  const auto common = runtime->CaptureCommonGenerationTupleOnUiThread(owner);
++  if (!common) {
++    return false;
++  }
++  const std::string group(aegis_access::kAccountManagedProxyGroupId);
++  const auto* old = selections->binding_for_group(group);
++  const bool same = old && old->endpoint_id == result.registration_id;
++  const uint64_t next_revision =
++      same ? old->binding_revision : (old ? old->binding_revision + 1 : 1);
++  const auto selected = selections->CommitSelection(
++      {group, result.registration_id,
++       "account-core:" + result.registration_id,
++       "account-epoch:" + base::NumberToString(scheduler_.schedule_epoch()),
++       next_revision});
++  if (selected.status !=
++          aegis_access::ProxySelectionGenerationCommitStatus::kCommitted &&
++      selected.status !=
++          aegis_access::ProxySelectionGenerationCommitStatus::kUnchanged) {
++    return false;
++  }
++  auto generations = *common;
++  generations.selection_generation = selected.generation;
++  return selected.generation != 0 &&
++         transport->RegisterPreparedProxy(
++             {{result.registration_id, group, owner, generations,
++               aegis_access::RegisteredProxyTransport::kHttp, "127.0.0.1",
++               result.port},
++              result.local_credentials});
++}
++
++void AccessAccountNodeSource::PublishCurrentPolicyIfPresent(
++    const aegis_access::OwnershipKey& owner,
++    base::OnceCallback<void(bool)> completion) {
++  auto* transport = AccessNetworkContextTransport::Get(profile_);
++  auto* runtime = AccessPublishedRequestRuntime::Get(profile_);
++  const auto* policy =
++      runtime ? runtime->GetPublishedPolicySnapshot(owner) : nullptr;
++  const auto common =
++      runtime ? runtime->CaptureCommonGenerationTupleOnUiThread(owner)
++              : std::nullopt;
++  if (!transport || !policy || !common) {
++    std::move(completion).Run(false);
++    return;
++  }
++  if (!transport->HasReadyPrivateContext(owner)) {
++    // No attached private NetworkContext yet (e.g. unit test or before first
++    // URLLoaderFactory bind); the registered endpoint will be included when the
++    // terminal binds.
++    transport->PublishPrivatePolicy(*policy, *common, base::DoNothing());
++    std::move(completion).Run(true);
++    return;
++  }
++  transport->PublishPrivatePolicy(*policy, *common, std::move(completion));
++}
++
++void AccessAccountNodeSource::OnRequestPolicyPublished(
++    uint64_t epoch,
++    aegis_access::OwnershipKey owner,
++    bool accepted) {
++  if (epoch != scheduler_.schedule_epoch()) {
++    return;
++  }
++  const bool ready = accepted && core_ready_ && bound_owner_ == owner;
++  auto req_callbacks = std::move(request_waiters_);
++  request_waiters_.clear();
++  for (auto& callback : req_callbacks) {
++    std::move(callback).Run(ready);
++  }
++}
++
++void AccessAccountNodeSource::SettleAllWaiters(
++    AccessLocalCoreReady publication_result,
++    bool request_ready) {
++  auto pub_callbacks = std::move(publication_waiters_);
++  publication_waiters_.clear();
++  for (auto& callback : pub_callbacks) {
++    std::move(callback).Run(publication_result);
++  }
++  auto req_callbacks = std::move(request_waiters_);
++  request_waiters_.clear();
++  for (auto& callback : req_callbacks) {
++    std::move(callback).Run(request_ready);
++  }
++}
++
++void AccessAccountNodeSource::ScheduleHealthProbe(base::TimeDelta delay) {
++  health_timer_.Stop();
++  if (!core_ready_ || !core_) {
++    return;
++  }
++  health_timer_.Start(FROM_HERE, delay,
++                      base::BindOnce(&AccessAccountNodeSource::RunHealthProbe,
++                                     weak_factory_.GetWeakPtr()));
++}
++
++void AccessAccountNodeSource::RunHealthProbe() {
++  if (!core_ || !core_ready_ || health_probe_in_flight_) {
++    return;
++  }
++  health_timer_.Stop();
++  health_probe_in_flight_ = true;
++  const uint64_t epoch = scheduler_.schedule_epoch();
++  core_->Verify(base::BindOnce(&AccessAccountNodeSource::OnHealthProbeCompleted,
++                               weak_factory_.GetWeakPtr(), epoch));
++}
++
++void AccessAccountNodeSource::OnHealthProbeCompleted(
++    uint64_t epoch,
++    AccessLocalCoreReady result) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (epoch != scheduler_.schedule_epoch()) {
++    return;
++  }
++  health_probe_in_flight_ = false;
++
++  auto waiters = std::move(verify_waiters_);
++  verify_waiters_.clear();
++
++  if (result.ready) {
++    scheduler_.RecordProbeSuccess(epoch);
++    for (auto& waiter : waiters) {
++      std::move(waiter).Run(result);
++    }
++    ScheduleHealthProbe(steady_health_interval_);
++    return;
++  }
++
++  for (auto& waiter : waiters) {
++    std::move(waiter).Run(result);
++  }
++
++  const auto next = scheduler_.RecordProbeFailure(epoch);
++  if (next.action ==
++      aegis_access::AccountNodeScheduleAction::kRetryCurrentNode) {
++    ScheduleHealthProbe(retry_health_interval_);
++    return;
++  }
++  ApplyTransition(next, /*had_active_demand=*/true);
++}
++
++void AccessAccountNodeSource::OnCoreUnexpectedStopped(
++    uint64_t epoch,
++    std::string registration_id) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (epoch != scheduler_.schedule_epoch() ||
++      registration_id != active_registration_id_) {
++    return;
++  }
++  const auto next = scheduler_.RecordCoreExitOrPrepareFailure(epoch);
++  ApplyTransition(next, /*had_active_demand=*/true);
++}
++
++void AccessAccountNodeSource::SetCoreFactoryForTesting(CoreFactory factory) {
++  core_factory_ = std::move(factory);
++}
++
++void AccessAccountNodeSource::SetHealthIntervalsForTesting(
++    base::TimeDelta steady_interval,
++    base::TimeDelta retry_interval) {
++  steady_health_interval_ = steady_interval;
++  retry_health_interval_ = retry_interval;
++}
++
++void AccessAccountNodeSource::ApplyCatalogSnapshotForTesting(
++    aegis::link::AccountCatalogSnapshot snapshot) {
++  ApplyCatalogSnapshot(std::move(snapshot));
++}
++
++void AccessAccountNodeSource::TriggerHealthProbeForTesting() {
++  RunHealthProbe();
++}
++
++}  // namespace aegis::access
+diff --git a/chrome/browser/aegis/access/access_account_node_source.h b/chrome/browser/aegis/access/access_account_node_source.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ed24a39fc0adecad4e5dead7e37ac5388830e64
+--- /dev/null
++++ b/chrome/browser/aegis/access/access_account_node_source.h
+@@ -0,0 +1,165 @@
++// Copyright 2026 GCSA
++// Profile-owned macOS account node source bridging headless Aegis Link catalog
++// updates onto the pure C++20 hidden node scheduler, bundled Helpers/xray
++// process manager, and Access generation/private-endpoint runtime.
++#ifndef CHROME_BROWSER_AEGIS_ACCESS_ACCESS_ACCOUNT_NODE_SOURCE_H_
++#define CHROME_BROWSER_AEGIS_ACCESS_ACCESS_ACCOUNT_NODE_SOURCE_H_
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/supports_user_data.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/aegis/access/access_core_log_store.h"
++#include "chrome/browser/aegis/access/access_local_core_manager.h"
++#include "chrome/browser/ui/webui/aegis/link_account_core.h"
++#include "components/aegis_access/access_account_node_scheduler.h"
++#include "components/aegis_access/access_route_types.h"
++#include "net/base/auth.h"
++
++class Profile;
++
++namespace aegis::access {
++
++class AccessAccountNodeSource : public base::SupportsUserData::Data {
++ public:
++  class CoreAdapter {
++   public:
++    virtual ~CoreAdapter() = default;
++    virtual void Prepare(
++        base::OnceCallback<void(AccessLocalCoreReady)> completion) = 0;
++    virtual void Verify(
++        base::OnceCallback<void(AccessLocalCoreReady)> completion) = 0;
++    virtual void Stop(base::OnceClosure completion) = 0;
++    virtual void SetStoppedCallback(
++        base::RepeatingCallback<void(std::string)> callback) = 0;
++  };
++
++  using CoreFactory = base::RepeatingCallback<std::unique_ptr<CoreAdapter>(
++      scoped_refptr<AccessCoreLogStore> log_store,
++      const std::string& outbound_json)>;
++
++  static bool IsAdmittedForProfile(Profile* profile);
++  static bool HasActiveAccountSession(Profile* profile);
++  static AccessAccountNodeSource* Get(Profile* profile);
++  static AccessAccountNodeSource* GetOrCreate(Profile* profile);
++
++  AccessAccountNodeSource(const AccessAccountNodeSource&) = delete;
++  AccessAccountNodeSource& operator=(const AccessAccountNodeSource&) = delete;
++  ~AccessAccountNodeSource() override;
++
++  void SetCoreLogStore(scoped_refptr<AccessCoreLogStore> log_store);
++
++  // Observer argument |purge_account_state| is true when an authenticated
++  // account signed out, suffered 401/403/cookie revocation, or switched to a
++  // different account.
++  base::CallbackListSubscription AddStateObserver(
++      base::RepeatingCallback<void(bool purge_account_state)> observer);
++
++  aegis_access::AccountNodeSchedulerState scheduler_state() const {
++    return scheduler_.state();
++  }
++  uint64_t schedule_epoch() const { return scheduler_.schedule_epoch(); }
++  const std::string& account_id() const { return scheduler_.account_id(); }
++  uint32_t consecutive_probe_failures() const {
++    return scheduler_.consecutive_probe_failures();
++  }
++  bool is_ready() const { return core_ready_; }
++  const std::string& active_registration_id() const {
++    return active_registration_id_;
++  }
++  uint16_t active_port() const { return active_port_; }
++
++  bool HasAcknowledgedEndpoint(
++      const aegis_access::OwnershipKey& owner,
++      const aegis_access::GenerationTuple& common) const;
++
++  // Prepares the active hidden node and registers kAccountManagedProxyGroupId
++  // in AccessNetworkContextTransport for site-policy publication.
++  void EnsureReadyForPublication(
++      const aegis_access::OwnershipKey& owner,
++      base::OnceCallback<void(AccessLocalCoreReady)> completion);
++
++  // Ensures kAccountManagedProxyGroupId is prepared, registered, and published
++  // to the private NetworkContext before dispatching a request or WebSocket.
++  void EnsureReadyForRequest(const aegis_access::OwnershipKey& owner,
++                             base::OnceCallback<void(bool)> completion);
++
++  // Re-verifies the active core with an authenticated HTTPS 204 probe; two
++  // consecutive failures trigger hidden failover to the next server node.
++  void VerifyActiveCore(
++      base::OnceCallback<void(AccessLocalCoreReady)> completion);
++
++  void SetCoreFactoryForTesting(CoreFactory factory);
++  void SetHealthIntervalsForTesting(base::TimeDelta steady_interval,
++                                    base::TimeDelta retry_interval);
++  void ApplyCatalogSnapshotForTesting(
++      aegis::link::AccountCatalogSnapshot snapshot);
++  void TriggerHealthProbeForTesting();
++
++ private:
++  explicit AccessAccountNodeSource(Profile* profile);
++
++  void OnCatalogUpdated();
++  void ApplyCatalogSnapshot(aegis::link::AccountCatalogSnapshot snapshot);
++  void ApplyTransition(
++      const aegis_access::AccountNodeScheduleTransition& transition,
++      bool had_active_demand);
++  void CommitAccountIdentityIfNeeded(const std::string& account_id);
++  void FenceAndRetireCurrentCore(bool publish_unavailable);
++  void StartPrepareSelectedNode();
++  void OnCorePrepared(uint64_t epoch, AccessLocalCoreReady result);
++  bool RegisterPreparedEndpoint(const aegis_access::OwnershipKey& owner,
++                                const AccessLocalCoreReady& result);
++  void PublishCurrentPolicyIfPresent(const aegis_access::OwnershipKey& owner,
++                                     base::OnceCallback<void(bool)> completion);
++  void OnRequestPolicyPublished(uint64_t epoch,
++                                aegis_access::OwnershipKey owner,
++                                bool accepted);
++  void SettleAllWaiters(AccessLocalCoreReady publication_result,
++                        bool request_ready);
++  void ScheduleHealthProbe(base::TimeDelta delay);
++  void RunHealthProbe();
++  void OnHealthProbeCompleted(uint64_t epoch, AccessLocalCoreReady result);
++  void OnCoreUnexpectedStopped(uint64_t epoch, std::string registration_id);
++
++  const raw_ptr<Profile> profile_;
++  scoped_refptr<AccessCoreLogStore> log_store_;
++  CoreFactory core_factory_;
++  base::CallbackListSubscription catalog_subscription_;
++  base::RepeatingCallbackList<void(bool)> state_observers_;
++
++  aegis_access::AccountNodeScheduler scheduler_;
++  std::unique_ptr<CoreAdapter> core_;
++  std::optional<aegis_access::OwnershipKey> bound_owner_;
++  std::string active_registration_id_;
++  uint16_t active_port_ = 0;
++  std::optional<net::AuthCredentials> active_credentials_;
++  bool preparing_ = false;
++  bool core_ready_ = false;
++  bool health_probe_in_flight_ = false;
++
++  base::TimeDelta steady_health_interval_ = base::Seconds(30);
++  base::TimeDelta retry_health_interval_ = base::Seconds(2);
++  base::OneShotTimer health_timer_;
++
++  std::vector<base::OnceCallback<void(AccessLocalCoreReady)>>
++      publication_waiters_;
++  std::vector<base::OnceCallback<void(bool)>> request_waiters_;
++  std::vector<base::OnceCallback<void(AccessLocalCoreReady)>> verify_waiters_;
++
++  base::WeakPtrFactory<AccessAccountNodeSource> weak_factory_{this};
++};
++
++}  // namespace aegis::access
++
++#endif  // CHROME_BROWSER_AEGIS_ACCESS_ACCESS_ACCOUNT_NODE_SOURCE_H_
+diff --git a/chrome/browser/aegis/access/access_account_node_source_unittest.cc b/chrome/browser/aegis/access/access_account_node_source_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..958a13f55bb1f99f6f0a4a2a1723ba8daa35929b
+--- /dev/null
++++ b/chrome/browser/aegis/access/access_account_node_source_unittest.cc
+@@ -0,0 +1,315 @@
++// Copyright 2026 GCSA
++#include "chrome/browser/aegis/access/access_account_node_source.h"
++
++#include <deque>
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/files/scoped_temp_dir.h"
++#include "base/functional/bind.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/test/test_future.h"
++#include "chrome/browser/aegis/access/access_build_channel.h"
++#include "chrome/browser/aegis/access/access_identity_generation_source.h"
++#include "chrome/browser/aegis/access/access_network_context_transport.h"
++#include "chrome/browser/aegis/access/access_proxy_selection_generation_source.h"
++#include "chrome/browser/aegis/access/access_published_request_runtime.h"
++#include "chrome/browser/aegis/access/access_service_coordinator.h"
++#include "chrome/browser/net/profile_network_context_service.h"
++#include "chrome/browser/net/profile_network_context_service_factory.h"
++#include "chrome/test/base/testing_profile.h"
++#include "components/prefs/pref_service.h"
++#include "components/proxy_config/proxy_config_dictionary.h"
++#include "components/proxy_config/proxy_config_pref_names.h"
++#include "content/public/test/browser_task_environment.h"
++#include "net/base/auth.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace aegis::access {
++namespace {
++
++aegis_access::ValidatedPortalProxyNode MakeValidatedNode(
++    const std::string& id,
++    const std::string& host,
++    char key_fill = 'A') {
++  aegis_access::PortalProxyNodeInput raw;
++  raw.id = id;
++  raw.name = "Region " + id + " · VLESS + REALITY + Vision";
++  raw.host = host;
++  raw.port = 443;
++  raw.server_name = "sni.example.com";
++  raw.public_key = std::string(43, key_fill);
++  raw.has_short_id = true;
++  raw.short_id = "0123abcd";
++  raw.uuid = "550e8400-e29b-41d4-a716-446655440000";
++  auto parsed = aegis_access::ValidatePortalProxyNode(raw);
++  CHECK(parsed.has_value());
++  return *parsed;
++}
++
++class FakeAccountCoreAdapter final
++    : public AccessAccountNodeSource::CoreAdapter {
++ public:
++  struct SharedRecord {
++    std::string outbound_json;
++    std::string registration_id;
++    uint16_t port = 0;
++    bool prepare_should_succeed = true;
++    std::deque<bool> verify_outcomes;
++    bool stopped = false;
++    base::RepeatingCallback<void(std::string)> stopped_callback;
++  };
++
++  explicit FakeAccountCoreAdapter(std::shared_ptr<SharedRecord> record)
++      : record_(std::move(record)) {}
++  ~FakeAccountCoreAdapter() override { record_->stopped = true; }
++
++  void Prepare(
++      base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
++    if (!record_->prepare_should_succeed) {
++      std::move(completion)
++          .Run({.ready = false, .error = "Simulated prepare failure."});
++      return;
++    }
++    std::move(completion)
++        .Run({.ready = true,
++              .port = record_->port,
++              .registration_id = record_->registration_id,
++              .local_credentials =
++                  net::AuthCredentials(u"loopback-user", u"loopback-pass"),
++              .transport = aegis_access::RegisteredProxyTransport::kHttp});
++  }
++
++  void Verify(
++      base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
++    bool ok = true;
++    if (!record_->verify_outcomes.empty()) {
++      ok = record_->verify_outcomes.front();
++      record_->verify_outcomes.pop_front();
++    }
++    if (!ok) {
++      std::move(completion)
++          .Run({.ready = false, .error = "Simulated 204 probe failure."});
++      return;
++    }
++    std::move(completion)
++        .Run({.ready = true,
++              .port = record_->port,
++              .registration_id = record_->registration_id,
++              .local_credentials =
++                  net::AuthCredentials(u"loopback-user", u"loopback-pass"),
++              .transport = aegis_access::RegisteredProxyTransport::kHttp});
++  }
++
++  void Stop(base::OnceClosure completion) override {
++    record_->stopped = true;
++    std::move(completion).Run();
++  }
++
++  void SetStoppedCallback(
++      base::RepeatingCallback<void(std::string)> callback) override {
++    record_->stopped_callback = std::move(callback);
++  }
++
++ private:
++  std::shared_ptr<SharedRecord> record_;
++};
++
++class AccessAccountNodeSourceTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    if (!CanUseAccountAccelerationForCurrentBuild()) {
++      GTEST_SKIP() << "Account acceleration is disabled on Release/Stable.";
++    }
++    ASSERT_TRUE(temp_dir_.CreateUniqueTempDir());
++    profile_ =
++        TestingProfile::Builder()
++            .SetPath(temp_dir_.GetPath())
++            .AddTestingFactory(
++                ProfileNetworkContextServiceFactory::GetInstance(),
++                base::BindRepeating([](content::BrowserContext* context)
++                                        -> std::unique_ptr<KeyedService> {
++                  return std::make_unique<ProfileNetworkContextService>(
++                      Profile::FromBrowserContext(context));
++                }))
++            .Build();
++    ASSERT_TRUE(
++        ProfileNetworkContextServiceFactory::GetForContext(profile_.get()));
++    profile_->GetPrefs()->SetDict(proxy_config::prefs::kProxy,
++                                  ProxyConfigDictionary::CreateDirect());
++    environment_.RunUntilIdle();
++
++    network::mojom::NetworkContextParams params;
++    ASSERT_TRUE(AccessNetworkContextTransport::ConfigureNetworkContext(
++        profile_.get(), {}, &params));
++    transport_ = AccessNetworkContextTransport::Get(profile_.get());
++    ASSERT_TRUE(transport_);
++    const auto owner =
++        transport_->OwnerForPartition(AccessChannelForCurrentBuild(), {});
++    ASSERT_TRUE(owner.has_value());
++    owner_ = *owner;
++
++    auto* coordinator = AccessServiceCoordinator::GetOrCreate(profile_.get());
++    ASSERT_TRUE(coordinator);
++    base::test::TestFuture<bool> restored;
++    coordinator->InitializeForProfile(owner_, restored.GetCallback());
++    ASSERT_TRUE(restored.Get());
++
++    source_ = AccessAccountNodeSource::GetOrCreate(profile_.get());
++    ASSERT_TRUE(source_);
++    source_->SetHealthIntervalsForTesting(base::Hours(1), base::Hours(1));
++    source_->SetCoreFactoryForTesting(base::BindRepeating(
++        &AccessAccountNodeSourceTest::CreateCore, base::Unretained(this)));
++  }
++
++  std::unique_ptr<AccessAccountNodeSource::CoreAdapter> CreateCore(
++      scoped_refptr<AccessCoreLogStore>,
++      const std::string& outbound_json) {
++    const uint16_t port = static_cast<uint16_t>(21000 + launched_.size() + 1);
++    auto record = std::make_shared<FakeAccountCoreAdapter::SharedRecord>();
++    record->outbound_json = outbound_json;
++    record->port = port;
++    record->registration_id = "reg-" + base::NumberToString(port);
++    if (!next_prepare_outcomes_.empty()) {
++      record->prepare_should_succeed = next_prepare_outcomes_.front();
++      next_prepare_outcomes_.pop_front();
++    }
++    launched_.push_back(record);
++    return std::make_unique<FakeAccountCoreAdapter>(std::move(record));
++  }
++
++  content::BrowserTaskEnvironment environment_;
++  base::ScopedTempDir temp_dir_;
++  std::unique_ptr<TestingProfile> profile_;
++  raw_ptr<AccessNetworkContextTransport> transport_ = nullptr;
++  raw_ptr<AccessAccountNodeSource> source_ = nullptr;
++  aegis_access::OwnershipKey owner_;
++  std::deque<bool> next_prepare_outcomes_;
++  std::vector<std::shared_ptr<FakeAccountCoreAdapter::SharedRecord>> launched_;
++};
++
++TEST_F(AccessAccountNodeSourceTest,
++       FailsOverAfterTwoProbeFailuresOrCoreExitAndRevokesOnSignOut) {
++  const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
++  const auto n2 = MakeValidatedNode("sg02", "sg2.example.com", 'B');
++  const auto n3 = MakeValidatedNode("jp03", "jp3.example.com", 'C');
++
++  int purge_notifications = 0;
++  auto sub = source_->AddStateObserver(base::BindRepeating(
++      [](int* purges, bool purge) {
++        if (purge) {
++          ++*purges;
++        }
++      },
++      &purge_notifications));
++
++  // Lazy upon catalog arrival: zero Xray processes launched before demand.
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "acct-alpha",
++       .generation = 1,
++       .loading = false,
++       .failed = false,
++       .nodes = {n1, n2, n3}});
++  EXPECT_TRUE(launched_.empty());
++
++  // First demand launches server-ordered first node (hk01) and registers
++  // kAccountManagedProxyGroupId.
++  base::test::TestFuture<AccessLocalCoreReady> first_ready;
++  source_->EnsureReadyForPublication(owner_, first_ready.GetCallback());
++  ASSERT_TRUE(first_ready.Get().ready);
++  ASSERT_EQ(launched_.size(), 1u);
++  EXPECT_EQ(launched_[0]->outbound_json, n1.outbound_json);
++  const auto ep1 = transport_->PreparedProxyForGroup(
++      owner_, std::string(aegis_access::kAccountManagedProxyGroupId));
++  ASSERT_TRUE(ep1.has_value());
++  EXPECT_EQ(ep1->registration_id, launched_[0]->registration_id);
++
++  // 1st probe failure retries current node without restarting core.
++  launched_[0]->verify_outcomes.push_back(false);
++  source_->TriggerHealthProbeForTesting();
++  EXPECT_EQ(launched_.size(), 1u);
++  EXPECT_FALSE(launched_[0]->stopped);
++  EXPECT_EQ(source_->consecutive_probe_failures(), 1u);
++
++  // 2nd consecutive probe failure fences hk01, retires its core, and launches
++  // sg02 in server order with an advanced selection_generation (RB14).
++  launched_[0]->verify_outcomes.push_back(false);
++  source_->TriggerHealthProbeForTesting();
++  ASSERT_EQ(launched_.size(), 2u);
++  EXPECT_TRUE(launched_[0]->stopped);
++  EXPECT_EQ(launched_[1]->outbound_json, n2.outbound_json);
++  const auto ep2 = transport_->PreparedProxyForGroup(
++      owner_, std::string(aegis_access::kAccountManagedProxyGroupId));
++  ASSERT_TRUE(ep2.has_value());
++  EXPECT_EQ(ep2->registration_id, launched_[1]->registration_id);
++  EXPECT_GT(ep2->generations.selection_generation,
++            ep1->generations.selection_generation);
++
++  // Unexpected core exit on sg02 immediately fails over to jp03 (RB14).
++  launched_[1]->stopped_callback.Run(launched_[1]->registration_id);
++  ASSERT_EQ(launched_.size(), 3u);
++  EXPECT_TRUE(launched_[1]->stopped);
++  EXPECT_EQ(launched_[2]->outbound_json, n3.outbound_json);
++
++  // Parameter rotation on jp03 immediately retires old core and launches new
++  // configuration (RB15).
++  const auto n3_rotated = MakeValidatedNode("jp03", "jp3.example.com", 'Z');
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "acct-alpha",
++       .generation = 2,
++       .loading = false,
++       .failed = false,
++       .nodes = {n1, n2, n3_rotated}});
++  ASSERT_EQ(launched_.size(), 4u);
++  EXPECT_TRUE(launched_[2]->stopped);
++  EXPECT_EQ(launched_[3]->outbound_json, n3_rotated.outbound_json);
++
++  // Sign-out / 401 / 403 / cookie deletion immediately revokes endpoint,
++  // advances identity_generation, stops core, and notifies purge (RB04).
++  const uint64_t identity_before =
++      AccessIdentityGenerationSource::Get(profile_.get())->identity_generation();
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "", .generation = 0, .loading = false, .failed = false});
++  EXPECT_TRUE(launched_[3]->stopped);
++  EXPECT_FALSE(source_->is_ready());
++  EXPECT_FALSE(transport_
++                   ->PreparedProxyForGroup(
++                       owner_,
++                       std::string(aegis_access::kAccountManagedProxyGroupId))
++                   .has_value());
++  EXPECT_GT(
++      AccessIdentityGenerationSource::Get(profile_.get())->identity_generation(),
++      identity_before);
++  EXPECT_EQ(purge_notifications, 1);
++}
++
++TEST_F(AccessAccountNodeSourceTest,
++       PrepareFailureAdvancesThroughCatalogAndFailsClosedWhenAllUnavailable) {
++  const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
++  const auto n2 = MakeValidatedNode("sg02", "sg2.example.com", 'B');
++  next_prepare_outcomes_ = {false, false};
++
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "acct-beta",
++       .generation = 1,
++       .loading = false,
++       .failed = false,
++       .nodes = {n1, n2}});
++
++  base::test::TestFuture<bool> ready;
++  source_->EnsureReadyForRequest(owner_, ready.GetCallback());
++  EXPECT_FALSE(ready.Get());
++  EXPECT_EQ(launched_.size(), 2u);
++  EXPECT_EQ(source_->scheduler_state(),
++            aegis_access::AccountNodeSchedulerState::kAllNodesUnavailable);
++  EXPECT_FALSE(transport_
++                   ->PreparedProxyForGroup(
++                       owner_,
++                       std::string(aegis_access::kAccountManagedProxyGroupId))
++                   .has_value());
++}
++
++}  // namespace
++}  // namespace aegis::access
+diff --git a/chrome/browser/aegis/access/access_local_core_manager.cc b/chrome/browser/aegis/access/access_local_core_manager.cc
+index c9c226f3da69edb5db5c66ff47fa4f4c7fa91bbc..4b37a635f658345df83bb79d0234fd636de57ffd 100644
+--- a/chrome/browser/aegis/access/access_local_core_manager.cc
++++ b/chrome/browser/aegis/access/access_local_core_manager.cc
+@@ -59,11 +59,14 @@
+ #include "chrome/browser/aegis/access/access_local_core_win.h"
+ #include "chrome/browser/aegis/access/access_private_files_win.h"
+ #else
++#include <fcntl.h>
+ #include <signal.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
+ #include "base/files/file_descriptor_watcher_posix.h"
+ #include "base/posix/eintr_wrapper.h"
++#include "openssl/mem.h"
+ #endif
+ #include "chrome/browser/aegis/access/access_core_log_share.h"
+ 
+@@ -151,8 +154,196 @@ std::optional<base::FilePath> ResolveSelectedAccessInternalCoreManifestMac() {
+   }
+   return ResolveBundledAccessInternalCoreManifestMac();
+ }
++
++constexpr size_t kMaxAccountManifestBytesMac = 65536;
++constexpr size_t kMaxAccountExecutableBytesMac = 128 * 1024 * 1024;
++
++bool IsLowerHexSha256Mac(std::string_view value) {
++  return value.size() == 64 &&
++         std::ranges::all_of(value, [](char ch) {
++           return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
++         });
++}
++
++bool IsNonSymlinkEntryMac(const base::FilePath& path) {
++  struct stat info{};
++  return lstat(path.value().c_str(), &info) == 0 && !S_ISLNK(info.st_mode);
++}
++
++bool ReadRegularNoFollowMac(const base::FilePath& path,
++                            size_t max_bytes,
++                            bool require_executable,
++                            std::vector<uint8_t>& out) {
++  base::ScopedFD fd(HANDLE_EINTR(
++      open(path.value().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)));
++  if (!fd.is_valid()) {
++    return false;
++  }
++  struct stat info{};
++  if (fstat(fd.get(), &info) != 0 || !S_ISREG(info.st_mode) ||
++      info.st_size <= 0 || static_cast<uint64_t>(info.st_size) > max_bytes ||
++      (require_executable && (info.st_mode & S_IXUSR) == 0)) {
++    return false;
++  }
++  const size_t expected_size = static_cast<size_t>(info.st_size);
++  out.resize(expected_size);
++  size_t offset = 0;
++  while (offset < expected_size) {
++    const ssize_t read_bytes =
++        HANDLE_EINTR(read(fd.get(), out.data() + offset, expected_size - offset));
++    if (read_bytes <= 0) {
++      return false;
++    }
++    offset += static_cast<size_t>(read_bytes);
++  }
++  uint8_t extra = 0;
++  return HANDLE_EINTR(read(fd.get(), &extra, 1)) == 0;
++}
++
++bool ResolveAccountExecutableFromManifestMac(
++    const base::FilePath& manifest_path,
++    const base::DictValue& manifest,
++    base::FilePath& executable) {
++  const auto* binary_path = manifest.FindString("binaryPath");
++  const auto* relative_path = manifest.FindString("binaryRelativePath");
++  if ((binary_path != nullptr) == (relative_path != nullptr)) {
++    return false;
++  }
++  if (const auto* source_pin = manifest.FindString("sourceArtifactSha256")) {
++    if (!IsLowerHexSha256Mac(*source_pin)) {
++      return false;
++    }
++  }
++  if (relative_path) {
++    if (*relative_path != "Helpers/xray" ||
++        manifest_path.BaseName().value() != "core-manifest.json") {
++      return false;
++    }
++    const base::FilePath core_dir = manifest_path.DirName();
++    const base::FilePath resources_dir = core_dir.DirName();
++    const base::FilePath version_dir = resources_dir.DirName();
++    const base::FilePath versions_dir = version_dir.DirName();
++    const base::FilePath framework_dir = versions_dir.DirName();
++    const std::string framework_name = framework_dir.BaseName().value();
++    if (core_dir.BaseName().value() != "AegisAccessCore" ||
++        resources_dir.BaseName().value() != "Resources" ||
++        version_dir.empty() || version_dir.BaseName().value() == "Current" ||
++        versions_dir.BaseName().value() != "Versions" ||
++        framework_name.size() <= kFrameworkExtension.size() ||
++        !framework_name.ends_with(kFrameworkExtension)) {
++      return false;
++    }
++    const base::FilePath helpers_dir = version_dir.AppendASCII("Helpers");
++    const base::FilePath candidate = helpers_dir.AppendASCII("xray");
++    for (const auto& entry : {framework_dir, versions_dir, version_dir,
++                              resources_dir, core_dir, manifest_path,
++                              helpers_dir, candidate}) {
++      if (!IsNonSymlinkEntryMac(entry)) {
++        return false;
++      }
++    }
++    const base::FilePath canonical_version =
++        base::MakeAbsoluteFilePath(version_dir);
++    const base::FilePath canonical_manifest =
++        base::MakeAbsoluteFilePath(manifest_path);
++    const base::FilePath canonical_candidate =
++        base::MakeAbsoluteFilePath(candidate);
++    const base::FilePath canonical_versions = canonical_version.DirName();
++    const std::string canonical_framework_name =
++        canonical_versions.DirName().BaseName().value();
++    if (canonical_version.empty() ||
++        canonical_version.BaseName().value() == "Current" ||
++        canonical_versions.BaseName().value() != "Versions" ||
++        canonical_framework_name.size() <= kFrameworkExtension.size() ||
++        !canonical_framework_name.ends_with(kFrameworkExtension) ||
++        canonical_manifest !=
++            canonical_version.AppendASCII("Resources")
++                .AppendASCII("AegisAccessCore")
++                .AppendASCII("core-manifest.json") ||
++        canonical_candidate !=
++            canonical_version.AppendASCII("Helpers").AppendASCII("xray")) {
++      return false;
++    }
++    executable = canonical_candidate;
++    return true;
++  }
++#if BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED)
++  if (binary_path->find('\0') != std::string::npos) {
++    return false;
++  }
++  const base::FilePath candidate = base::FilePath::FromUTF8Unsafe(*binary_path);
++  if (!candidate.IsAbsolute() || candidate.ReferencesParent() ||
++      !IsNonSymlinkEntryMac(candidate)) {
++    return false;
++  }
++  const base::FilePath canonical_candidate =
++      base::MakeAbsoluteFilePath(candidate);
++  if (canonical_candidate.empty()) {
++    return false;
++  }
++  executable = canonical_candidate;
++  return true;
++#else
++  return false;
++#endif
++}
++
++bool VerifyAndResolveMacAccountCoreExecutable(base::FilePath& executable) {
++  const auto manifest_path = ResolveAccessAccountCoreManifestMac();
++  if (!manifest_path || !manifest_path->IsAbsolute() ||
++      manifest_path->ReferencesParent()) {
++    return false;
++  }
++  std::vector<uint8_t> manifest_bytes;
++  if (!ReadRegularNoFollowMac(*manifest_path, kMaxAccountManifestBytesMac,
++                              /*require_executable=*/false, manifest_bytes)) {
++    return false;
++  }
++  const std::string_view manifest_json(
++      reinterpret_cast<const char*>(manifest_bytes.data()),
++      manifest_bytes.size());
++  const auto manifest =
++      base::JSONReader::ReadDict(manifest_json, base::JSON_PARSE_RFC);
++  if (!manifest || manifest->FindInt("schemaVersion") != 2) {
++    return false;
++  }
++  const auto* pin = manifest->FindString("binarySha256");
++  base::FilePath candidate;
++  if (!pin || !IsLowerHexSha256Mac(*pin) ||
++      !ResolveAccountExecutableFromManifestMac(*manifest_path, *manifest,
++                                               candidate)) {
++    return false;
++  }
++  std::vector<uint8_t> binary_bytes;
++  if (!ReadRegularNoFollowMac(candidate, kMaxAccountExecutableBytesMac,
++                              /*require_executable=*/true, binary_bytes) ||
++      base::HexEncodeLower(crypto::hash::Sha256(binary_bytes)) != *pin) {
++    return false;
++  }
++  executable = std::move(candidate);
++  return true;
++}
+ }  // namespace
+ 
++std::optional<base::FilePath> ResolveAccessAccountCoreManifestMac() {
++  if (!CanUseAccountAccelerationForCurrentBuild()) {
++    return std::nullopt;
++  }
++  const auto* command = base::CommandLine::ForCurrentProcess();
++  if (command->HasSwitch("aegis-access-dev-core-manifest")) {
++#if BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED)
++    const auto manifest =
++        command->GetSwitchValuePath("aegis-access-dev-core-manifest");
++    if (!manifest.empty() && manifest.IsAbsolute() &&
++        !manifest.ReferencesParent()) {
++      return manifest;
++    }
++#endif
++    return std::nullopt;
++  }
++  return ResolveBundledAccessInternalCoreManifestMac();
++}
++
+ bool CanResolveAccessInternalTestCoreInput() {
+   const auto* command = base::CommandLine::ForCurrentProcess();
+   return HasValidInternalCanaryBaseUrl(command) &&
+@@ -541,9 +732,15 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
+         input_.source != AccessLocalCoreSource::kPrivateTestBundle) return false;
+     std::string manifest_json;
+     std::string node_json;
+-    // 订阅仅提供握手参数。路径与 Windows amd64 核心摘要由客户端固定，
+-    // 后续沿用私有目录、精确字节校验和退出清理，不启动服务器指定的程序。
++    base::FilePath binary;
++#if BUILDFLAG(IS_MAC)
++    bool mac_account_core_verified = false;
++#endif
++    // 订阅仅提供握手参数。核心路径与摘要校验由客户端固定（Windows 使用安装目录
++    // AegisLink/xray.exe，macOS 使用签名包内 Framework Helpers/xray 原地运行），
++    // 绝不启动服务器指定的程序或把 Helpers/xray 复制出签名包。
+     if (!subscription_.empty()) {
++#if BUILDFLAG(IS_WIN)
+       base::FilePath root;
+       if (!base::PathService::Get(base::DIR_EXE, &root)) return false;
+       base::DictValue bundled;
+@@ -553,48 +750,69 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
+                   "b6ebf3076226c8670af6f37e93508fabe6582744facf4637946fc3b451f5b07e");
+       manifest_json = base::WriteJson(bundled).value_or("");
+       node_json = subscription_;
++#elif BUILDFLAG(IS_MAC)
++      if (!VerifyAndResolveMacAccountCoreExecutable(binary)) return false;
++      mac_account_core_verified = true;
++      node_json = subscription_;
++#else
++      return false;
++#endif
+     } else if (!base::ReadFileToStringWithMaxSize(input_.manifest, &manifest_json, 65536) ||
+         !base::ReadFileToStringWithMaxSize(input_.node_config, &node_json, 1024 * 1024))
+       return false;
+-    auto manifest = base::JSONReader::ReadDict(manifest_json, base::JSON_PARSE_RFC);
+     auto node = base::JSONReader::ReadDict(node_json, base::JSON_PARSE_RFC);
+-    if (!manifest || !node) return false;
+-    base::FilePath binary;
+-    if (input_.source == AccessLocalCoreSource::kPrivateTestBundle) {
++    if (!node) return false;
++#if BUILDFLAG(IS_WIN)
++    std::optional<std::vector<uint8_t>> bytes;
++#endif
++    if (
++#if BUILDFLAG(IS_MAC)
++        !mac_account_core_verified
++#else
++        true
++#endif
++    ) {
++      auto manifest = base::JSONReader::ReadDict(manifest_json, base::JSON_PARSE_RFC);
++      if (!manifest) return false;
++      if (input_.source == AccessLocalCoreSource::kPrivateTestBundle) {
+ #if BUILDFLAG(AEGIS_PRIVATE_TEST_NODE_ENABLED)
+-      const auto* channel = manifest->FindString("channel");
+-      const auto* relative = manifest->FindString("binaryRelativePath");
++        const auto* channel = manifest->FindString("channel");
++        const auto* relative = manifest->FindString("binaryRelativePath");
+ #if BUILDFLAG(IS_WIN)
+-      constexpr char kPrivateExecutable[] = "xray.exe";
++        constexpr char kPrivateExecutable[] = "xray.exe";
+ #else
+-      constexpr char kPrivateExecutable[] = "xray";
++        constexpr char kPrivateExecutable[] = "xray";
+ #endif
+-      const auto* node_name = manifest->FindString("nodeConfigRelativePath");
+-      const auto* node_pin = manifest->FindString("nodeConfigSha256");
+-      if (manifest->FindInt("schemaVersion") != 1 || !channel ||
+-          *channel != LocalAccessIdentityChannel(BundledAccessTestChannel()) ||
+-          !relative || *relative != kPrivateExecutable || !node_name || *node_name != "node.json" ||
+-          input_.node_config != input_.manifest.DirName().AppendASCII("node.json") ||
+-          !node_pin || base::HexEncodeLower(crypto::hash::Sha256(base::as_byte_span(node_json))) != *node_pin)
+-        return false;
+-      binary = input_.manifest.DirName().AppendASCII(kPrivateExecutable);
++        const auto* node_name = manifest->FindString("nodeConfigRelativePath");
++        const auto* node_pin = manifest->FindString("nodeConfigSha256");
++        if (manifest->FindInt("schemaVersion") != 1 || !channel ||
++            *channel != LocalAccessIdentityChannel(BundledAccessTestChannel()) ||
++            !relative || *relative != kPrivateExecutable || !node_name || *node_name != "node.json" ||
++            input_.node_config != input_.manifest.DirName().AppendASCII("node.json") ||
++            !node_pin || base::HexEncodeLower(crypto::hash::Sha256(base::as_byte_span(node_json))) != *node_pin)
++          return false;
++        binary = input_.manifest.DirName().AppendASCII(kPrivateExecutable);
+ #else
+-      return false;
++        return false;
+ #endif
+-    } else {
+-      const auto* path = manifest->FindString("binaryPath");
+-      if (!path) return false;
+-      if (path->find('\0') != std::string::npos) return false;
+-      binary = base::FilePath::FromUTF8Unsafe(*path);
+-    }
+-    const auto* pin = manifest->FindString("binarySha256");
+-    if (!pin || !binary.IsAbsolute()) return false;
++      } else {
++        const auto* path = manifest->FindString("binaryPath");
++        if (!path) return false;
++        if (path->find('\0') != std::string::npos) return false;
++        binary = base::FilePath::FromUTF8Unsafe(*path);
++      }
++      const auto* pin = manifest->FindString("binarySha256");
++      if (!pin || !binary.IsAbsolute()) return false;
+ #if BUILDFLAG(IS_WIN)
+-    if (!binary.MatchesExtension(FILE_PATH_LITERAL(".exe"))) return false;
++      if (!binary.MatchesExtension(FILE_PATH_LITERAL(".exe"))) return false;
+ #endif
+-    auto bytes = base::ReadFileToBytes(binary);
+-    if (!bytes || base::HexEncodeLower(crypto::hash::Sha256(*bytes)) != *pin)
+-      return false;
++      auto read_bytes = base::ReadFileToBytes(binary);
++      if (!read_bytes || base::HexEncodeLower(crypto::hash::Sha256(*read_bytes)) != *pin)
++        return false;
++#if BUILDFLAG(IS_WIN)
++      bytes = std::move(read_bytes);
++#endif
++    }
+     const auto* outbound = SelectedOutbound(*node);
+     if (!outbound) return false;
+     // The selected outbound is copied privately; no subscription, system
+@@ -657,11 +875,24 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
+     const auto config_path = directory_.GetPath().AppendASCII("config.json");
+     std::string serialized;
+     if (!base::JSONWriter::Write(config, &serialized)) return false;
++#if !BUILDFLAG(IS_WIN)
++    base::ScopedClosureRunner cleanse_serialized(base::BindOnce(
++        [](std::string* secret) {
++          if (!secret->empty()) {
++            OPENSSL_cleanse(secret->data(), secret->size());
++          }
++        },
++        &serialized));
++    // Atomically create 0600 with O_NOFOLLOW before writing any secret bytes.
++    base::ScopedFD raw_fd(HANDLE_EINTR(
++        open(config_path.value().c_str(),
++             O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600)));
++    if (!raw_fd.is_valid()) return false;
++    base::File file(std::move(raw_fd));
++#else
+     // Create private before writing secret bytes, rather than chmod after.
+     base::File file(config_path, base::File::FLAG_CREATE | base::File::FLAG_WRITE);
+     if (!file.IsValid()) return false;
+-#if BUILDFLAG(IS_MAC)
+-    if (!base::SetPosixFilePermissions(config_path, 0600)) return false;
+ #endif
+     if (!file.WriteAtCurrentPosAndCheck(base::as_byte_span(serialized))) return false;
+     file.Close();
+@@ -702,6 +933,11 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
+     }
+     options.fds_to_remap = {{output, STDOUT_FILENO}, {output, STDERR_FILENO}};
+     process_ = base::LaunchProcess(command, options);
++#if BUILDFLAG(IS_MAC)
++    if (process_.IsValid()) {
++      owned_child_ = CaptureAccessOwnedChildMac(process_.Pid());
++    }
++#endif
+ #endif
+     return process_.IsValid();
+   }
+diff --git a/chrome/browser/aegis/access/access_local_core_manager.h b/chrome/browser/aegis/access/access_local_core_manager.h
+index f3634a925b4ddd6c4f249845338e2eed2b45c3be..fa44004fc0409b6ff20c13f262e5adea4177b38f 100644
+--- a/chrome/browser/aegis/access/access_local_core_manager.h
++++ b/chrome/browser/aegis/access/access_local_core_manager.h
+@@ -57,6 +57,12 @@ std::optional<AccessLocalCoreInput> ResolveAccessInternalTestCoreInput(
+ // Same build and launch-option admission as ResolveAccessInternalTestCoreInput,
+ // without generating a canary marker or reading any file.
+ bool CanResolveAccessInternalTestCoreInput();
++// Lexical resolution for portal account acceleration on DEV/Alpha/Beta:
++// selects the packaged Framework AegisAccessCore/core-manifest.json (or
++// --aegis-access-dev-core-manifest on non-official dev/test builds). Fails
++// closed on Release/Stable. Blocking O_NOFOLLOW + SHA-256 verification runs on
++// AccessLocalCoreManager's worker thread.
++std::optional<base::FilePath> ResolveAccessAccountCoreManifestMac();
+ #endif
+ #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+ // Display-only anonymous label. Call on a blocking sequence.
+diff --git a/chrome/browser/aegis/access/access_local_core_manager_unittest.cc b/chrome/browser/aegis/access/access_local_core_manager_unittest.cc
+index 2c255f63357b7075e4f2ef8124c069a241075763..15efa83b3f7f6cf9713d69815856f222b4f98518 100644
+--- a/chrome/browser/aegis/access/access_local_core_manager_unittest.cc
++++ b/chrome/browser/aegis/access/access_local_core_manager_unittest.cc
+@@ -767,6 +767,86 @@ TEST_F(AccessLocalCoreFaultTest, SessionEndingInterruptsUnresponsiveOrdinaryStop
+ TEST_F(AccessLocalCoreFaultTest, SessionEndingInterruptsUnresponsiveDestruction) {
+   CheckUnresponsiveSessionEnding(StopInFlight::kDestruction);
+ }
++
++TEST_F(AccessLocalCoreFaultTest,
++       MacAccountSubscriptionResolvesBundledFrameworkHelperInPlaceAndRejectsSymlink) {
++  if (!CanUseAccountAccelerationForCurrentBuild()) {
++    GTEST_SKIP() << "Account acceleration is gated off on Release/Stable builds.";
++  }
++  base::ScopedTempDir bundle_root;
++  ASSERT_TRUE(bundle_root.CreateUniqueTempDir());
++  const auto canonical_root = base::MakeAbsoluteFilePath(bundle_root.GetPath());
++  ASSERT_FALSE(canonical_root.empty());
++  const auto version_dir = canonical_root.AppendASCII("Aegis Browser Framework.framework")
++                               .AppendASCII("Versions")
++                               .AppendASCII("A");
++  const auto helpers_dir = version_dir.AppendASCII("Helpers");
++  const auto resources_dir = version_dir.AppendASCII("Resources");
++  const auto core_dir = resources_dir.AppendASCII("AegisAccessCore");
++  ASSERT_TRUE(base::CreateDirectory(helpers_dir));
++  ASSERT_TRUE(base::CreateDirectory(core_dir));
++
++  const auto staged_helper = helpers_dir.AppendASCII("xray");
++  ASSERT_TRUE(base::CopyFile(binary_, staged_helper));
++  ASSERT_TRUE(base::SetPosixFilePermissions(staged_helper, 0755));
++
++  std::string manifest_json;
++  ASSERT_TRUE(base::JSONWriter::Write(
++      base::DictValue()
++          .Set("schemaVersion", 2)
++          .Set("binaryRelativePath", "Helpers/xray")
++          .Set("binarySha256", pin_)
++          .Set("sourceArtifactSha256", pin_),
++      &manifest_json));
++  ASSERT_TRUE(base::WriteFile(core_dir.AppendASCII("core-manifest.json"),
++                              manifest_json));
++
++  base::ScopedPathOverride assets_override(base::DIR_ASSETS, resources_dir);
++  const auto resolved_manifest = ResolveAccessAccountCoreManifestMac();
++  ASSERT_TRUE(resolved_manifest.has_value());
++  EXPECT_EQ(*resolved_manifest, core_dir.AppendASCII("core-manifest.json"));
++
++  std::string subscription_json;
++  ASSERT_TRUE(base::JSONWriter::Write(
++      base::DictValue().Set(
++          "outbounds",
++          base::ListValue().Append(
++              base::DictValue()
++                  .Set("protocol", "vless")
++                  .Set("tag", "target-unavailable")
++                  .Set("streamSettings",
++                       base::DictValue()
++                           .Set("network", "tcp")
++                           .Set("security", "reality"))
++                  .Set("settings",
++                       base::DictValue().Set("fixtureStateFile",
++                                             state_.value())))),
++      &subscription_json));
++
++  // Launches Helpers/xray in-place from Framework/Versions/A/Helpers/xray,
++  // challenges unauthenticated loopback requests (407), and cleans up temp dir.
++  {
++    AccessLocalCoreManager manager({}, subscription_json);
++    base::test::TestFuture<AccessLocalCoreReady> prepared;
++    manager.Prepare(prepared.GetCallback());
++    ExpectUnavailable(prepared.Get());
++    auto state = State();
++    ASSERT_TRUE(state.has_value());
++    EXPECT_EQ(*state->FindString("phase"), "authenticated-target-unavailable");
++  }
++
++  // Replacing Helpers/xray with a symlink must fail closed without launching.
++  ASSERT_TRUE(base::DeleteFile(state_));
++  ASSERT_TRUE(base::DeleteFile(staged_helper));
++  ASSERT_TRUE(base::CreateSymbolicLink(binary_, staged_helper));
++  {
++    AccessLocalCoreManager symlink_manager({}, subscription_json);
++    base::test::TestFuture<AccessLocalCoreReady> rejected;
++    symlink_manager.Prepare(rejected.GetCallback());
++    ExpectUnavailable(rejected.Get());
++    EXPECT_FALSE(base::PathExists(state_));
++  }
++}
+ #endif
+ }  // namespace
+ }  // namespace aegis::access
+diff --git a/chrome/browser/aegis/access/access_paid_site_mac.mm b/chrome/browser/aegis/access/access_paid_site_mac.mm
+index 60de94d5d5f56b4528d9b89e9fd57449209c4985..4c11c04f04cd50cb3b7c946db580f571cc1d7e9b 100644
+--- a/chrome/browser/aegis/access/access_paid_site_mac.mm
++++ b/chrome/browser/aegis/access/access_paid_site_mac.mm
+@@ -20,6 +20,7 @@
+ #include "chrome/browser/aegis/access/access_network_context_transport.h"
+ #include "chrome/browser/aegis/aegis_profile_support.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/webui/aegis/link_account_core.h"
+ #include "content/public/browser/storage_partition.h"
+ #include "services/network/public/mojom/network_context.mojom.h"
+ 
+@@ -206,6 +207,14 @@ void Reset() {
+ }  // namespace
+ bool UsesAccountNode(Profile* profile, bool local_node_available) {
+   if (!aegis::IsAegisProfileSupported(profile)) return false;
++  // Active Aegis Link portal account acceleration owns regular-profile site
++  // routing through AccessAccountNodeSource + Helpers/xray; never mix with the
++  // legacy AegisAccessAccount.json HTTP CONNECT lease.
++  if (profile->IsRegularProfile() &&
++      aegis::link::IsAccountAccelerationAdmitted(profile) &&
++      !aegis::link::GetAccountCoreAccount(profile).empty()) {
++    return false;
++  }
+   auto* lease = static_cast<SiteLease*>(profile->GetUserData(kLeaseKey));
+   if (lease && lease->HasSites()) return true;
+   // A configured local test node remains available in an unbound private
+diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
+index 9cf98af057268f87b52ef262e842cd0624324c4d..3849d33570a2aa4f0f63445adc8e2cbcac69002a 100644
+--- a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
++++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
+@@ -28,6 +28,9 @@
+ #include "chrome/browser/aegis/access/access_request_dispatch_state.h"
+ #include "chrome/browser/aegis/aegis_profile_support.h"
+ #include "chrome/browser/profiles/profile.h"
++#if BUILDFLAG(IS_MAC)
++#include "components/aegis_access/access_account_node_scheduler.h"
++#endif
+ #include "components/aegis_access/access_policy_evaluator.h"
+ #include "components/aegis_access/published_request_runtime.h"
+ #include "content/public/browser/browser_thread.h"
+@@ -1087,6 +1090,7 @@ class AccessWebSocketPreparation
+     const auto& group = match.effective_proxy_group_id;
+     if (disposition == MatchedPolicyDisposition::kProxy &&
+         (group == AccessSiteProxyBubbleController::LocalProxyGroup(metadata_.owner) ||
++         group == aegis_access::kAccountManagedProxyGroupId ||
+          AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group) ||
+          group.starts_with("fixed-https:"))) {
+       auto* controller =
+@@ -1977,7 +1981,8 @@ std::optional<std::string> AccessProxyingURLLoaderFactory::SelectedLocalCoreGrou
+   if (group == AccessSiteProxyBubbleController::LocalProxyGroup(factory_owner_))
+     return group;
+ #if BUILDFLAG(IS_MAC)
+-  if (AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group) ||
++  if (group == aegis_access::kAccountManagedProxyGroupId ||
++      AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group) ||
+       group.starts_with("fixed-https:")) {
+     return group;
+   }
+diff --git a/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc b/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc
+index ed448a59ce9097d2c2be1c1d770bf5470ba0e706..81e307d074cc705bbbe2a4415d3792848b34135a 100644
+--- a/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc
++++ b/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc
+@@ -31,8 +31,10 @@
+ #include "content/public/browser/render_widget_host_view.h"
+ #include "content/public/browser/web_contents.h"
+ #if BUILDFLAG(IS_MAC)
++#include "chrome/browser/aegis/access/access_account_node_source.h"
+ #include "chrome/browser/aegis/access/access_options_service.h"
+ #include "chrome/common/aegis/pref_names.h"
++#include "components/aegis_access/access_account_node_scheduler.h"
+ #include "components/prefs/scoped_user_pref_update.h"
+ #include "net/base/net_errors.h"
+ #include "net/base/schemeful_site.h"
+@@ -564,9 +566,9 @@ void AccessSiteProxyBubbleController::RequestFailedNavigationProxy(
+     return;
+   }
+ #if BUILDFLAG(IS_MAC)
+-  if (!ResolveAccessLocalCoreInput()) {
+-    // Without the legacy node input, only a site already bound to a manual
+-    // Test Profile may retry. Its exact route is checked after restoration.
++  if (!ResolveAccessLocalCoreInput() && !UsesManagedAccountNodeSource()) {
++    // Without the legacy node input or an active portal account session, only a
++    // site already bound to a manual Test Profile may retry.
+     const auto website = CanonicalWebsiteHost(*host.host);
+     if (!website.host || (!test_profile_sites_.contains(*website.host) &&
+                           !HasCommittedTestProfileSite(&*website.host))) {
+@@ -586,7 +588,8 @@ base::RepeatingCallback<void(const GURL&, base::OnceCallback<void(bool)>)>
+ AccessSiteProxyBubbleController::GetFailedNavigationRetryHandler() {
+   bool admitted = ResolveAccessLocalCoreInput().has_value();
+ #if BUILDFLAG(IS_MAC)
+-  admitted = admitted || HasManualTestProfileRetryBinding();
++  admitted = admitted || HasManualTestProfileRetryBinding() ||
++             UsesManagedAccountNodeSource();
+ #endif
+   if (!admitted) return {};
+   return base::BindRepeating(
+@@ -669,9 +672,17 @@ void AccessSiteProxyBubbleController::PrepareLocalCore(const AccessSiteHost& hos
+   const auto owner = transport
+       ? transport->OwnerForPartition(AccessChannelForCurrentBuild(), base::FilePath())
+       : std::nullopt;
++  const bool dev_local_admitted =
++      IsAccessDevAllowBlockPanelAdmitted(chrome::GetChannel()) &&
++      !IsGeneralAccessRuleEditorRegistered(chrome::GetChannel());
++  const bool account_admitted =
++#if BUILDFLAG(IS_MAC)
++      UsesManagedAccountNodeSource();
++#else
++      false;
++#endif
+   if (!owner || !transport->OwnsConfiguredPartition(*owner) ||
+-      (!IsAccessDevAllowBlockPanelAdmitted(chrome::GetChannel()) ||
+-       IsGeneralAccessRuleEditorRegistered(chrome::GetChannel()))) {
++      (!dev_local_admitted && !account_admitted)) {
+     FailCorePreparation(host, "The test proxy is unavailable in this build.");
+     return;
+   }
+@@ -709,6 +720,20 @@ void AccessSiteProxyBubbleController::OnProfileRestoredForCore(
+     FinishNavigationPreparation(true);
+     return;
+   }
++  if (UsesManagedAccountNodeSource()) {
++    auto* source = AccessAccountNodeSource::GetOrCreate(profile_);
++    if (!source) {
++      FailCorePreparation(host, "The account proxy source is unavailable.");
++      return;
++    }
++    source->SetCoreLogStore(core_logs_);
++    ObserveAccountNodeSource();
++    source->EnsureReadyForPublication(
++        owner,
++        base::BindOnce(&AccessSiteProxyBubbleController::OnAccountCorePrepared,
++                       weak_factory_.GetWeakPtr(), host, owner));
++    return;
++  }
+ #endif
+   CreateLocalCore();
+   if (!local_core_) {
+@@ -1407,14 +1432,21 @@ bool AccessSiteProxyBubbleController::HasAcknowledgedCommittedLegacySite(
+       FindCommittedBubbleSite(*committed.value, host, website_context);
+   const auto* rule = site && !site->members.empty()
+       ? &site->members.front().policy : nullptr;
+-  const std::string group = LocalProxyGroup(*owner);
+-  if (!rule || rule->owner != *owner || rule->mode != AccessMode::kProxy ||
+-      rule->proxy_group_id != group) {
++  if (!rule || rule->owner != *owner || rule->mode != AccessMode::kProxy) {
+     return false;
+   }
+   const auto common = CaptureCommittedPolicy(profile_, *committed.value);
+-  return common && transport->HasAcknowledgedLegacyProxy(
+-                       *owner, *common, group, core_registration_);
++  if (!common) {
++    return false;
++  }
++  if (rule->proxy_group_id == aegis_access::kAccountManagedProxyGroupId) {
++    auto* source = AccessAccountNodeSource::Get(profile_);
++    return source && source->HasAcknowledgedEndpoint(*owner, *common);
++  }
++  const std::string group = LocalProxyGroup(*owner);
++  return rule->proxy_group_id == group &&
++         transport->HasAcknowledgedLegacyProxy(*owner, *common, group,
++                                               core_registration_);
+ }
+ 
+ bool AccessSiteProxyBubbleController::RegisterTestProfileForPublication(
+@@ -1656,6 +1688,105 @@ void AccessSiteProxyBubbleController::OnTestProfileListenerLost(
+   // from a new listener registration.
+   options->RevokeTestNodeProfileAfterNetworkLoss(registration_id);
+ }
++
++bool AccessSiteProxyBubbleController::UsesManagedAccountNodeSource() const {
++  return profile_->IsRegularProfile() &&
++         !ResolveAccessLocalCoreInput().has_value() &&
++         AccessAccountNodeSource::HasActiveAccountSession(profile_);
++}
++
++void AccessSiteProxyBubbleController::ObserveAccountNodeSource() {
++  if (account_node_source_subscription_) {
++    return;
++  }
++  if (auto* source = AccessAccountNodeSource::GetOrCreate(profile_)) {
++    account_node_source_subscription_ = source->AddStateObserver(
++        base::BindRepeating(
++            &AccessSiteProxyBubbleController::OnAccountNodeSourceStateChanged,
++            weak_factory_.GetWeakPtr()));
++  }
++}
++
++void AccessSiteProxyBubbleController::OnAccountNodeSourceStateChanged(
++    bool purge_account_state) {
++  auto* source = AccessAccountNodeSource::Get(profile_);
++  const bool ready = source && source->is_ready() &&
++                     AccessAccountNodeSource::HasActiveAccountSession(profile_);
++  for (auto& [host, state] : host_states_) {
++    if (test_profile_sites_.contains(host)) {
++      continue;
++    }
++    if (!ready && intent_store_.Get(host) == AccessSiteIntent::kAllow &&
++        !state.runtime_fault) {
++      state = {
++          .connection = AccessSiteConnectionState::kUnavailable,
++          .failure_reason = purge_account_state
++                                ? "Aegis Link account session changed."
++                                : "Account proxy connection is reconnecting.",
++          .recheck_committed_legacy = !purge_account_state};
++    }
++  }
++  ++state_revision_;
++}
++
++void AccessSiteProxyBubbleController::OnAccountCorePrepared(
++    AccessSiteHost host,
++    OwnershipKey owner,
++    AccessLocalCoreReady result) {
++  if (retry_completion_ && retry_completion_.IsCancelled()) {
++    FailCorePreparation(host, "The failed navigation is no longer current.");
++    return;
++  }
++  if (!result.ready) {
++    FailCorePreparation(host, std::move(result.error));
++    return;
++  }
++  auto* transport = AccessNetworkContextTransport::Get(profile_);
++  const std::string group(aegis_access::kAccountManagedProxyGroupId);
++  if (!transport || !transport->PreparedProxyForGroup(owner, group)) {
++    FailCorePreparation(
++        host, "The account proxy endpoint could not be registered.");
++    return;
++  }
++  verifying_account_core_ = true;
++  BeginEnablePublication(host, {owner, group});
++}
++
++void AccessSiteProxyBubbleController::OnCommittedAccountCoreVerified(
++    AccessSiteHost host,
++    uint64_t attempt,
++    AccessLocalCoreReady result) {
++  if (attempt != committed_verification_attempt_ || verifying_host_ != host) {
++    return;
++  }
++  verifying_host_.reset();
++  verifying_account_core_ = false;
++  if (!result.ready) {
++    FailCorePreparation(host, std::move(result.error));
++    return;
++  }
++  auto* transport = AccessNetworkContextTransport::Get(profile_);
++  const auto owner = transport
++      ? transport->OwnerForPartition(AccessChannelForCurrentBuild(),
++                                     base::FilePath())
++      : std::nullopt;
++  const std::string group(aegis_access::kAccountManagedProxyGroupId);
++  const auto endpoint =
++      owner ? transport->PreparedProxyForGroup(*owner, group) : std::nullopt;
++  if (!owner || !endpoint ||
++      endpoint->registration_id != result.registration_id ||
++      endpoint->port != result.port ||
++      endpoint->generations.network_epoch != transport->network_epoch() ||
++      !transport->HasReadyPrivateContext(*owner)) {
++    FailCorePreparation(
++        host, "The account proxy binding changed during verification.");
++    return;
++  }
++  publication_in_flight_ = false;
++  ++state_revision_;
++  host_states_[host] = {AccessSiteConnectionState::kReady, {}};
++  FinishNavigationPreparation(true);
++}
+ #endif
+ bool AccessSiteProxyBubbleController::CanViewCoreLogs() const {
+   return core_logs_ != nullptr;
+@@ -1848,6 +1979,17 @@ void AccessSiteProxyBubbleController::EnsureLocalCoreForRequest(
+     const OwnershipKey& owner, const std::string& group,
+     base::OnceCallback<void(bool)> completion) {
+ #if BUILDFLAG(IS_MAC)
++  if (group == aegis_access::kAccountManagedProxyGroupId) {
++    auto* source = AccessAccountNodeSource::GetOrCreate(profile_);
++    if (!source || !AccessAccountNodeSource::HasActiveAccountSession(profile_)) {
++      std::move(completion).Run(false);
++      return;
++    }
++    source->SetCoreLogStore(core_logs_);
++    ObserveAccountNodeSource();
++    source->EnsureReadyForRequest(owner, std::move(completion));
++    return;
++  }
+   if (group.starts_with("fixed-https:")) {
+     RestoreFixedHttpsProxy(owner, group, std::move(completion));
+     return;
+@@ -2296,11 +2438,28 @@ void AccessSiteProxyBubbleController::OnPublicationComplete(
+     if (result.status == AccessMutationTransactionStatus::kCommitted) {
+       publication_in_flight_ = true;
+       verifying_host_ = host;
++#if BUILDFLAG(IS_MAC)
++      if (verifying_account_core_) {
++        if (auto* source = AccessAccountNodeSource::GetOrCreate(profile_)) {
++          source->VerifyActiveCore(base::BindOnce(
++              &AccessSiteProxyBubbleController::OnCommittedAccountCoreVerified,
++              weak_factory_.GetWeakPtr(), host,
++              ++committed_verification_attempt_));
++          return;
++        }
++        verifying_account_core_ = false;
++        FailCorePreparation(host, "The account proxy source is unavailable.");
++        return;
++      }
++#endif
+       local_core_->Verify(base::BindOnce(
+           &AccessSiteProxyBubbleController::OnCommittedCoreVerified,
+           weak_factory_.GetWeakPtr(), host, ++committed_verification_attempt_));
+       return;
+     }
++#if BUILDFLAG(IS_MAC)
++    verifying_account_core_ = false;
++#endif
+     // Preserve the last committed choice; preparation is not a commit.
+     host_states_[host].connection = AccessSiteConnectionState::kUnavailable;
+     host_states_[host].failure_reason = MutationStatusReadableMessage(result.status);
+diff --git a/chrome/browser/aegis/access/access_site_proxy_bubble_controller.h b/chrome/browser/aegis/access/access_site_proxy_bubble_controller.h
+index 141378c26bd6e4bcd4efd93177a199183ae2b37c..2e6916adc6a40be391b3d852ae4a52d6ea8375e4 100644
+--- a/chrome/browser/aegis/access/access_site_proxy_bubble_controller.h
++++ b/chrome/browser/aegis/access/access_site_proxy_bubble_controller.h
+@@ -240,6 +240,17 @@ class AccessSiteProxyBubbleController : public base::SupportsUserData::Data {
+   base::OneShotTimer saved_test_profile_publication_timer_;
+   bool test_profile_revoker_installed_ = false;
+   std::map<AccessSiteHost, std::string> test_profile_sites_;
++  bool UsesManagedAccountNodeSource() const;
++  void ObserveAccountNodeSource();
++  void OnAccountNodeSourceStateChanged(bool purge_account_state);
++  void OnAccountCorePrepared(AccessSiteHost host,
++                             OwnershipKey owner,
++                             AccessLocalCoreReady result);
++  void OnCommittedAccountCoreVerified(AccessSiteHost host,
++                                      uint64_t attempt,
++                                      AccessLocalCoreReady result);
++  base::CallbackListSubscription account_node_source_subscription_;
++  bool verifying_account_core_ = false;
+ #endif
+   bool RegisterPreparedCore(const OwnershipKey& owner,
+                             const AccessLocalCoreReady& result);
+diff --git a/components/aegis_access/BUILD.gn b/components/aegis_access/BUILD.gn
+index 029e7c116b274b929eb441f987031a9c42a4bafa..64ba515db853d4bc1bea83b34b290f337ba543ca 100644
+--- a/components/aegis_access/BUILD.gn
++++ b/components/aegis_access/BUILD.gn
+@@ -58,6 +58,17 @@ source_set("access_link_portal_contract") {
+   ]
+ }
+ 
++source_set("access_account_node_scheduler") {
++  sources = [
++    "access_account_node_scheduler.cc",
++    "access_account_node_scheduler.h",
++  ]
++  public_deps = [
++    ":access_link_portal_contract",
++    ":access_route_types",
++  ]
++}
++
+ source_set("access_prepared_listener") {
+   sources = [ "access_prepared_listener.cc", "access_prepared_listener.h" ]
+   deps = [ "//base" ]
+diff --git a/components/aegis_access/access_account_node_scheduler.cc b/components/aegis_access/access_account_node_scheduler.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b55b367bae5b9372cf910a9698071dc583c47d0
+--- /dev/null
++++ b/components/aegis_access/access_account_node_scheduler.cc
+@@ -0,0 +1,391 @@
++// Copyright 2026 GCSA
++#include "components/aegis_access/access_account_node_scheduler.h"
++
++#include <limits>
++#include <utility>
++
++namespace aegis_access {
++
++AccountNodeBindingMetadata MakeAccountNodeBindingMetadata() {
++  return AccountNodeBindingMetadata{
++      .source = std::string(kAccountNodeSourceId),
++      .contract_version = kCurrentSiteBindingContractVersion,
++      .core_id = std::string(kDefaultSiteBindingCoreId),
++  };
++}
++
++SiteBindingCompatibility ValidateAccountNodeBindingMetadata(
++    const AccountNodeBindingMetadata& metadata) {
++  if (metadata.source != kAccountNodeSourceId) {
++    return SiteBindingCompatibility::kRequiresRebindUnsupportedVersion;
++  }
++  return EvaluateSiteBindingCompatibility(metadata.contract_version,
++                                          metadata.core_id);
++}
++
++AccountNodeScheduler::AccountNodeScheduler() = default;
++AccountNodeScheduler::~AccountNodeScheduler() = default;
++
++uint64_t AccountNodeScheduler::NextEpoch() {
++  if (schedule_epoch_ < std::numeric_limits<uint64_t>::max()) {
++    ++schedule_epoch_;
++  }
++  return schedule_epoch_;
++}
++
++std::optional<size_t> AccountNodeScheduler::FindNodeIndex(
++    std::string_view node_id) const {
++  for (size_t i = 0; i < nodes_.size(); ++i) {
++    if (nodes_[i].node_id == node_id) {
++      return i;
++    }
++  }
++  return std::nullopt;
++}
++
++AccountNodeScheduleTransition AccountNodeScheduler::ApplyCatalog(
++    std::string account_id,
++    uint64_t catalog_generation,
++    bool loading,
++    bool failed,
++    std::vector<ValidatedPortalProxyNode> nodes) {
++  const bool had_account = !account_id_.empty();
++  const bool had_active_core = active_node_.has_value();
++
++  if (account_id.empty()) {
++    account_id_.clear();
++    catalog_generation_ = 0;
++    has_catalog_generation_ = false;
++    nodes_.clear();
++    active_node_.reset();
++    attempted_in_cycle_.clear();
++    consecutive_probe_failures_ = 0;
++    state_ = AccountNodeSchedulerState::kSignedOut;
++    return AccountNodeScheduleTransition{
++        .action = AccountNodeScheduleAction::kRevokeAndPurgeAccount,
++        .state = state_,
++        .schedule_epoch = NextEpoch(),
++        .account_id = {},
++        .selected_node = std::nullopt,
++        .consecutive_probe_failures = 0,
++        .fence_before_stop = had_account || had_active_core,
++        .retire_active_core = had_active_core,
++        .purge_account_state = had_account,
++        .account_switched = false,
++        .never_replay_writes = true,
++    };
++  }
++
++  const bool account_changed = account_id != account_id_;
++  const bool account_switched = had_account && account_changed;
++  if (!account_changed && has_catalog_generation_ &&
++      catalog_generation < catalog_generation_) {
++    return AccountNodeScheduleTransition{
++        .action = AccountNodeScheduleAction::kIgnoreStale,
++        .state = state_,
++        .schedule_epoch = schedule_epoch_,
++        .account_id = account_id_,
++        .selected_node = active_node_,
++        .consecutive_probe_failures = consecutive_probe_failures_,
++    };
++  }
++
++  if (account_changed) {
++    account_id_ = std::move(account_id);
++    active_node_.reset();
++    nodes_.clear();
++    attempted_in_cycle_.clear();
++    consecutive_probe_failures_ = 0;
++  }
++  catalog_generation_ = catalog_generation;
++  has_catalog_generation_ = true;
++
++  if (failed) {
++    nodes_.clear();
++    active_node_.reset();
++    attempted_in_cycle_.clear();
++    consecutive_probe_failures_ = 0;
++    state_ = AccountNodeSchedulerState::kCatalogFailed;
++    return AccountNodeScheduleTransition{
++        .action = AccountNodeScheduleAction::kFenceUnavailable,
++        .state = state_,
++        .schedule_epoch = NextEpoch(),
++        .account_id = account_id_,
++        .selected_node = std::nullopt,
++        .consecutive_probe_failures = 0,
++        .fence_before_stop = true,
++        .retire_active_core = had_active_core,
++        .purge_account_state = account_switched && had_account,
++        .account_switched = account_switched,
++        .never_replay_writes = true,
++    };
++  }
++
++  if (nodes.empty()) {
++    nodes_.clear();
++    active_node_.reset();
++    attempted_in_cycle_.clear();
++    consecutive_probe_failures_ = 0;
++    if (loading) {
++      state_ = AccountNodeSchedulerState::kWaitingForCatalog;
++      return AccountNodeScheduleTransition{
++          .action = AccountNodeScheduleAction::kRevokeAndWaitCatalog,
++          .state = state_,
++          .schedule_epoch = NextEpoch(),
++          .account_id = account_id_,
++          .selected_node = std::nullopt,
++          .consecutive_probe_failures = 0,
++          .fence_before_stop = had_active_core || (account_switched && had_account),
++          .retire_active_core = had_active_core,
++          .purge_account_state = account_switched && had_account,
++          .account_switched = account_switched,
++          .never_replay_writes = true,
++      };
++    }
++    state_ = AccountNodeSchedulerState::kNoAvailableNodes;
++    return AccountNodeScheduleTransition{
++        .action = AccountNodeScheduleAction::kFenceUnavailable,
++        .state = state_,
++        .schedule_epoch = NextEpoch(),
++        .account_id = account_id_,
++        .selected_node = std::nullopt,
++        .consecutive_probe_failures = 0,
++        .fence_before_stop = true,
++        .retire_active_core = had_active_core,
++        .purge_account_state = account_switched && had_account,
++        .account_switched = account_switched,
++        .never_replay_writes = true,
++    };
++  }
++
++  nodes_ = std::move(nodes);
++
++  if (!account_switched && active_node_.has_value()) {
++    const auto found_index = FindNodeIndex(active_node_->node_id);
++    if (found_index.has_value()) {
++      const auto& updated = nodes_[*found_index];
++      if (updated.outbound_json == active_node_->outbound_json &&
++          updated.host == active_node_->host &&
++          updated.port == active_node_->port) {
++        // Keep active node sticky across server list reorders; refresh display
++        // metadata without restarting core or interrupting streams.
++        active_node_ = updated;
++        return AccountNodeScheduleTransition{
++            .action = AccountNodeScheduleAction::kKeepActive,
++            .state = state_,
++            .schedule_epoch = schedule_epoch_,
++            .account_id = account_id_,
++            .selected_node = active_node_,
++            .consecutive_probe_failures = consecutive_probe_failures_,
++        };
++      }
++      // RB15: Same node_id rotated handshake/address parameters -> immediately
++      // fence & stop old core before launching the updated configuration.
++      active_node_ = updated;
++      attempted_in_cycle_ = {updated.node_id};
++      consecutive_probe_failures_ = 0;
++      state_ = AccountNodeSchedulerState::kSelected;
++      return AccountNodeScheduleTransition{
++          .action = AccountNodeScheduleAction::kRotateActiveNode,
++          .state = state_,
++          .schedule_epoch = NextEpoch(),
++          .account_id = account_id_,
++          .selected_node = active_node_,
++          .consecutive_probe_failures = 0,
++          .fence_before_stop = true,
++          .retire_active_core = true,
++          .purge_account_state = false,
++          .account_switched = false,
++          .never_replay_writes = true,
++      };
++    }
++
++    // RB15: Active node was removed from catalog -> immediately fence & retire
++    // old core, then select the first node in the new server order.
++    active_node_ = nodes_.front();
++    attempted_in_cycle_ = {active_node_->node_id};
++    consecutive_probe_failures_ = 0;
++    state_ = AccountNodeSchedulerState::kSelected;
++    return AccountNodeScheduleTransition{
++        .action = AccountNodeScheduleAction::kReplaceRemovedNode,
++        .state = state_,
++        .schedule_epoch = NextEpoch(),
++        .account_id = account_id_,
++        .selected_node = active_node_,
++        .consecutive_probe_failures = 0,
++        .fence_before_stop = true,
++        .retire_active_core = true,
++        .purge_account_state = false,
++        .account_switched = false,
++        .never_replay_writes = true,
++    };
++  }
++
++  // Initial selection (or new account selection): pick first node in server order.
++  active_node_ = nodes_.front();
++  attempted_in_cycle_ = {active_node_->node_id};
++  consecutive_probe_failures_ = 0;
++  state_ = AccountNodeSchedulerState::kSelected;
++  return AccountNodeScheduleTransition{
++      .action = account_switched
++                    ? AccountNodeScheduleAction::kSwitchAccountAndSelectNode
++                    : AccountNodeScheduleAction::kSelectNode,
++      .state = state_,
++      .schedule_epoch = NextEpoch(),
++      .account_id = account_id_,
++      .selected_node = active_node_,
++      .consecutive_probe_failures = 0,
++      .fence_before_stop = had_active_core || (account_switched && had_account),
++      .retire_active_core = had_active_core,
++      .purge_account_state = account_switched && had_account,
++      .account_switched = account_switched,
++      .never_replay_writes = account_switched || had_active_core,
++  };
++}
++
++bool AccountNodeScheduler::RecordProbeSuccess(uint64_t schedule_epoch) {
++  if (schedule_epoch == 0 || schedule_epoch != schedule_epoch_ ||
++      !active_node_.has_value()) {
++    return false;
++  }
++  consecutive_probe_failures_ = 0;
++  attempted_in_cycle_ = {active_node_->node_id};
++  state_ = AccountNodeSchedulerState::kReady;
++  return true;
++}
++
++AccountNodeScheduleTransition AccountNodeScheduler::RecordProbeFailure(
++    uint64_t schedule_epoch) {
++  if (schedule_epoch == 0 || schedule_epoch != schedule_epoch_ ||
++      !active_node_.has_value()) {
++    return AccountNodeScheduleTransition{
++        .action = AccountNodeScheduleAction::kIgnoreStale,
++        .state = state_,
++        .schedule_epoch = schedule_epoch_,
++        .account_id = account_id_,
++        .selected_node = active_node_,
++        .consecutive_probe_failures = consecutive_probe_failures_,
++    };
++  }
++
++  ++consecutive_probe_failures_;
++  if (consecutive_probe_failures_ < kAccountNodeFailoverProbeFailureThreshold) {
++    return AccountNodeScheduleTransition{
++        .action = AccountNodeScheduleAction::kRetryCurrentNode,
++        .state = state_,
++        .schedule_epoch = schedule_epoch_,
++        .account_id = account_id_,
++        .selected_node = active_node_,
++        .consecutive_probe_failures = consecutive_probe_failures_,
++    };
++  }
++
++  return AdvanceToNextNodeInCycle(
++      AccountNodeScheduleAction::kFailoverToNextNode);
++}
++
++AccountNodeScheduleTransition
++AccountNodeScheduler::RecordCoreExitOrPrepareFailure(uint64_t schedule_epoch) {
++  if (schedule_epoch == 0 || schedule_epoch != schedule_epoch_ ||
++      !active_node_.has_value()) {
++    return AccountNodeScheduleTransition{
++        .action = AccountNodeScheduleAction::kIgnoreStale,
++        .state = state_,
++        .schedule_epoch = schedule_epoch_,
++        .account_id = account_id_,
++        .selected_node = active_node_,
++        .consecutive_probe_failures = consecutive_probe_failures_,
++    };
++  }
++
++  return AdvanceToNextNodeInCycle(
++      AccountNodeScheduleAction::kFailoverToNextNode);
++}
++
++AccountNodeScheduleTransition AccountNodeScheduler::AdvanceToNextNodeInCycle(
++    AccountNodeScheduleAction failover_action) {
++  consecutive_probe_failures_ = 0;
++  if (nodes_.empty() || !active_node_.has_value()) {
++    active_node_.reset();
++    attempted_in_cycle_.clear();
++    state_ = AccountNodeSchedulerState::kNoAvailableNodes;
++    return AccountNodeScheduleTransition{
++        .action = AccountNodeScheduleAction::kFenceUnavailable,
++        .state = state_,
++        .schedule_epoch = NextEpoch(),
++        .account_id = account_id_,
++        .selected_node = std::nullopt,
++        .fence_before_stop = true,
++        .retire_active_core = true,
++        .never_replay_writes = true,
++    };
++  }
++
++  const size_t start_index = FindNodeIndex(active_node_->node_id).value_or(0);
++  for (size_t offset = 1; offset <= nodes_.size(); ++offset) {
++    const auto& candidate = nodes_[(start_index + offset) % nodes_.size()];
++    if (!attempted_in_cycle_.contains(candidate.node_id)) {
++      active_node_ = candidate;
++      attempted_in_cycle_.insert(candidate.node_id);
++      state_ = AccountNodeSchedulerState::kSelected;
++      return AccountNodeScheduleTransition{
++          .action = failover_action,
++          .state = state_,
++          .schedule_epoch = NextEpoch(),
++          .account_id = account_id_,
++          .selected_node = active_node_,
++          .consecutive_probe_failures = 0,
++          .fence_before_stop = true,
++          .retire_active_core = true,
++          .never_replay_writes = true,
++      };
++    }
++  }
++
++  // Every node in the catalog has already been attempted without a healthy
++  // probe in this cycle: fail closed rather than spinning background launches.
++  active_node_.reset();
++  state_ = AccountNodeSchedulerState::kAllNodesUnavailable;
++  return AccountNodeScheduleTransition{
++      .action = AccountNodeScheduleAction::kFenceUnavailable,
++      .state = state_,
++      .schedule_epoch = NextEpoch(),
++      .account_id = account_id_,
++      .selected_node = std::nullopt,
++      .consecutive_probe_failures = 0,
++      .fence_before_stop = true,
++      .retire_active_core = true,
++      .never_replay_writes = true,
++  };
++}
++
++AccountNodeScheduleTransition AccountNodeScheduler::BeginDemandCycle() {
++  if (account_id_.empty() || nodes_.empty() ||
++      state_ != AccountNodeSchedulerState::kAllNodesUnavailable) {
++    return AccountNodeScheduleTransition{
++        .action = AccountNodeScheduleAction::kIgnoreStale,
++        .state = state_,
++        .schedule_epoch = schedule_epoch_,
++        .account_id = account_id_,
++        .selected_node = active_node_,
++        .consecutive_probe_failures = consecutive_probe_failures_,
++    };
++  }
++  active_node_ = nodes_.front();
++  attempted_in_cycle_ = {active_node_->node_id};
++  consecutive_probe_failures_ = 0;
++  state_ = AccountNodeSchedulerState::kSelected;
++  return AccountNodeScheduleTransition{
++      .action = AccountNodeScheduleAction::kSelectNode,
++      .state = state_,
++      .schedule_epoch = NextEpoch(),
++      .account_id = account_id_,
++      .selected_node = active_node_,
++      .consecutive_probe_failures = 0,
++      .fence_before_stop = false,
++      .retire_active_core = false,
++      .never_replay_writes = false,
++  };
++}
++
++}  // namespace aegis_access
+diff --git a/components/aegis_access/access_account_node_scheduler.h b/components/aegis_access/access_account_node_scheduler.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..84f7fff5ffeaf4dcd807ba97dcb3e29823a235c2
+--- /dev/null
++++ b/components/aegis_access/access_account_node_scheduler.h
+@@ -0,0 +1,149 @@
++// Copyright 2026 GCSA
++// Pure C++20 hidden node scheduler for Aegis Link portal-managed browser nodes.
++// User-facing layers never observe node IDs, server names, latencies, or egress
++// addresses; persisted site bindings store only {source: "account",
++// contract_version: 1, core_id: "xray"}.
++#ifndef COMPONENTS_AEGIS_ACCESS_ACCESS_ACCOUNT_NODE_SCHEDULER_H_
++#define COMPONENTS_AEGIS_ACCESS_ACCESS_ACCOUNT_NODE_SCHEDULER_H_
++
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <set>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "components/aegis_access/access_link_portal_contract.h"
++#include "components/aegis_access/access_route_types.h"
++
++namespace aegis_access {
++
++inline constexpr std::string_view kAccountManagedProxyGroupId =
++    "aegis-account-managed-node";
++inline constexpr std::string_view kAccountNodeSourceId = "account";
++inline constexpr uint32_t kAccountNodeFailoverProbeFailureThreshold = 2;
++
++struct AccountNodeBindingMetadata {
++  std::string source = std::string(kAccountNodeSourceId);
++  uint32_t contract_version = kCurrentSiteBindingContractVersion;
++  std::string core_id = std::string(kDefaultSiteBindingCoreId);
++
++  bool operator==(const AccountNodeBindingMetadata&) const = default;
++};
++
++AccountNodeBindingMetadata MakeAccountNodeBindingMetadata();
++
++SiteBindingCompatibility ValidateAccountNodeBindingMetadata(
++    const AccountNodeBindingMetadata& metadata);
++
++enum class AccountNodeSchedulerState {
++  kSignedOut,
++  kWaitingForCatalog,
++  kSelected,
++  kReady,
++  kNoAvailableNodes,
++  kCatalogFailed,
++  kAllNodesUnavailable,
++};
++
++enum class AccountNodeScheduleAction {
++  kIgnoreStale,
++  kKeepActive,
++  kSelectNode,
++  kRotateActiveNode,
++  kReplaceRemovedNode,
++  kRetryCurrentNode,
++  kFailoverToNextNode,
++  kFenceUnavailable,
++  kRevokeAndWaitCatalog,
++  kRevokeAndPurgeAccount,
++  kSwitchAccountAndSelectNode,
++};
++
++struct AccountNodeScheduleTransition {
++  AccountNodeScheduleAction action = AccountNodeScheduleAction::kIgnoreStale;
++  AccountNodeSchedulerState state = AccountNodeSchedulerState::kSignedOut;
++  uint64_t schedule_epoch = 0;
++  std::string account_id;
++  // Internal-only active node configuration for launching Xray v26.11.9.
++  // Must never cross WebUI/prefs/log boundaries.
++  std::optional<ValidatedPortalProxyNode> selected_node;
++  uint32_t consecutive_probe_failures = 0;
++  bool fence_before_stop = false;
++  bool retire_active_core = false;
++  bool purge_account_state = false;
++  bool account_switched = false;
++  bool never_replay_writes = false;
++};
++
++class AccountNodeScheduler {
++ public:
++  AccountNodeScheduler();
++  ~AccountNodeScheduler();
++
++  AccountNodeScheduler(const AccountNodeScheduler&) = delete;
++  AccountNodeScheduler& operator=(const AccountNodeScheduler&) = delete;
++
++  AccountNodeSchedulerState state() const { return state_; }
++  uint64_t schedule_epoch() const { return schedule_epoch_; }
++  const std::string& account_id() const { return account_id_; }
++  uint64_t catalog_generation() const { return catalog_generation_; }
++  uint32_t consecutive_probe_failures() const {
++    return consecutive_probe_failures_;
++  }
++  const std::optional<ValidatedPortalProxyNode>& active_node() const {
++    return active_node_;
++  }
++  size_t catalog_size() const { return nodes_.size(); }
++
++  // Applies a portal catalog snapshot (including sign-out when |account_id| is
++  // empty, account switches, 401/403 revocations, catalog failures, node
++  // removals, and parameter rotations).
++  AccountNodeScheduleTransition ApplyCatalog(
++      std::string account_id,
++      uint64_t catalog_generation,
++      bool loading,
++      bool failed,
++      std::vector<ValidatedPortalProxyNode> nodes);
++
++  // Records a successful authenticated HTTPS 204 probe for |schedule_epoch|.
++  // Returns false and leaves state untouched if |schedule_epoch| is stale.
++  bool RecordProbeSuccess(uint64_t schedule_epoch);
++
++  // Records an HTTPS 204 health-probe failure on an already-prepared node.
++  // Fails over to the next node in server order only after 2 consecutive probe
++  // failures (RB14). Stale epochs return kIgnoreStale (RB08).
++  AccountNodeScheduleTransition RecordProbeFailure(uint64_t schedule_epoch);
++
++  // Records an initial Prepare() failure or unexpected child exit (RB14) for
++  // |schedule_epoch|, immediately fencing and advancing to the next untried
++  // node in server order (or kAllNodesUnavailable once every catalog node has
++  // failed in the current demand cycle).
++  AccountNodeScheduleTransition RecordCoreExitOrPrepareFailure(
++      uint64_t schedule_epoch);
++
++  // Starts a fresh on-demand selection cycle when recovering from
++  // kAllNodesUnavailable on an explicit user navigation or retry.
++  AccountNodeScheduleTransition BeginDemandCycle();
++
++ private:
++  AccountNodeScheduleTransition AdvanceToNextNodeInCycle(
++      AccountNodeScheduleAction failover_action);
++  std::optional<size_t> FindNodeIndex(std::string_view node_id) const;
++  uint64_t NextEpoch();
++
++  AccountNodeSchedulerState state_ = AccountNodeSchedulerState::kSignedOut;
++  uint64_t schedule_epoch_ = 0;
++  std::string account_id_;
++  uint64_t catalog_generation_ = 0;
++  bool has_catalog_generation_ = false;
++  std::vector<ValidatedPortalProxyNode> nodes_;
++  std::optional<ValidatedPortalProxyNode> active_node_;
++  std::set<std::string> attempted_in_cycle_;
++  uint32_t consecutive_probe_failures_ = 0;
++};
++
++}  // namespace aegis_access
++
++#endif  // COMPONENTS_AEGIS_ACCESS_ACCESS_ACCOUNT_NODE_SCHEDULER_H_
+diff --git a/components/aegis_access/access_account_node_scheduler_test.cc b/components/aegis_access/access_account_node_scheduler_test.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..6fec1c192d64daddcf03bdef4e261fe32eda8aef
+--- /dev/null
++++ b/components/aegis_access/access_account_node_scheduler_test.cc
+@@ -0,0 +1,271 @@
++// Copyright 2026 GCSA
++#include "components/aegis_access/access_account_node_scheduler.h"
++
++#include <cstdlib>
++#include <iostream>
++#include <string>
++#include <vector>
++
++namespace {
++
++void Require(bool condition, const char* message) {
++  if (!condition) {
++    std::cerr << "FAIL: " << message << "\n";
++    std::exit(1);
++  }
++}
++
++aegis_access::ValidatedPortalProxyNode MakeNode(
++    const std::string& id,
++    const std::string& host,
++    uint16_t port = 443,
++    const std::string& key_char = "A") {
++  aegis_access::PortalProxyNodeInput raw;
++  raw.id = id;
++  raw.name = "Node " + id + " · VLESS + REALITY + Vision";
++  raw.host = host;
++  raw.port = port;
++  raw.server_name = "sni.example.com";
++  raw.public_key = std::string(43, key_char[0]);
++  raw.has_short_id = true;
++  raw.short_id = "0123abcd";
++  raw.uuid = "550e8400-e29b-41d4-a716-446655440000";
++  const auto validated = aegis_access::ValidatePortalProxyNode(raw);
++  Require(validated.has_value(), "synthetic test node must validate");
++  return *validated;
++}
++
++void TestBindingMetadataContract() {
++  const auto valid = aegis_access::MakeAccountNodeBindingMetadata();
++  Require(valid.source == "account", "source must be 'account'");
++  Require(valid.contract_version == 1u, "contract_version must be 1");
++  Require(valid.core_id == "xray", "core_id must be 'xray'");
++  Require(aegis_access::ValidateAccountNodeBindingMetadata(valid) ==
++              aegis_access::SiteBindingCompatibility::kCompatible,
++          "default account binding metadata must be compatible");
++
++  auto wrong_core = valid;
++  wrong_core.core_id = "sing-box";
++  Require(
++      aegis_access::ValidateAccountNodeBindingMetadata(wrong_core) ==
++          aegis_access::SiteBindingCompatibility::kRequiresRebindUnsupportedCore,
++      "sing-box must fail closed");
++
++  auto wrong_version = valid;
++  wrong_version.contract_version = 2u;
++  Require(aegis_access::ValidateAccountNodeBindingMetadata(wrong_version) ==
++              aegis_access::SiteBindingCompatibility::
++                  kRequiresRebindUnsupportedVersion,
++          "unknown contract_version must fail closed");
++
++  auto wrong_source = valid;
++  wrong_source.source = "node:hk01";
++  Require(aegis_access::ValidateAccountNodeBindingMetadata(wrong_source) ==
++              aegis_access::SiteBindingCompatibility::
++                  kRequiresRebindUnsupportedVersion,
++          "persisting node ID in source must fail closed");
++}
++
++void TestStickyServerOrderSelectionAndReorder() {
++  aegis_access::AccountNodeScheduler scheduler;
++  const auto n1 = MakeNode("hk01", "hk1.example.com");
++  const auto n2 = MakeNode("sg02", "sg2.example.com");
++  const auto n3 = MakeNode("jp03", "jp3.example.com");
++
++  const auto initial =
++      scheduler.ApplyCatalog("acct-1", 1, /*loading=*/false, /*failed=*/false,
++                             {n1, n2, n3});
++  Require(initial.action == aegis_access::AccountNodeScheduleAction::kSelectNode,
++          "initial catalog must select first node in server order");
++  Require(initial.selected_node.has_value() &&
++              initial.selected_node->node_id == "@node:hk01",
++          "first node in server order must be selected");
++  Require(scheduler.RecordProbeSuccess(initial.schedule_epoch),
++          "probe success for current epoch must mark ready");
++  Require(scheduler.state() == aegis_access::AccountNodeSchedulerState::kReady,
++          "scheduler state must be kReady");
++
++  // Reordering the server catalog without changing hk01's parameters must keep
++  // hk01 sticky without restarting Xray.
++  const auto reordered =
++      scheduler.ApplyCatalog("acct-1", 2, /*loading=*/false, /*failed=*/false,
++                             {n2, n1, n3});
++  Require(
++      reordered.action == aegis_access::AccountNodeScheduleAction::kKeepActive,
++      "catalog reorder must keep active node sticky");
++  Require(reordered.schedule_epoch == initial.schedule_epoch,
++          "sticky reorder must not advance schedule_epoch");
++  Require(!reordered.retire_active_core, "sticky reorder must not retire core");
++  Require(scheduler.active_node()->node_id == "@node:hk01",
++          "active node must remain hk01");
++
++  // Stale catalog generation must be ignored (RB08).
++  const auto stale =
++      scheduler.ApplyCatalog("acct-1", 1, /*loading=*/false, /*failed=*/false,
++                             {n3});
++  Require(stale.action == aegis_access::AccountNodeScheduleAction::kIgnoreStale,
++          "older catalog generation must be ignored");
++  Require(scheduler.active_node()->node_id == "@node:hk01",
++          "stale catalog must not replace active node");
++}
++
++void TestTwoProbeFailuresAndCoreExitFailover() {
++  aegis_access::AccountNodeScheduler scheduler;
++  const auto n1 = MakeNode("hk01", "hk1.example.com");
++  const auto n2 = MakeNode("sg02", "sg2.example.com");
++  const auto n3 = MakeNode("jp03", "jp3.example.com");
++
++  const auto initial =
++      scheduler.ApplyCatalog("acct-1", 1, false, false, {n1, n2, n3});
++  const uint64_t epoch1 = initial.schedule_epoch;
++  Require(scheduler.RecordProbeSuccess(epoch1), "epoch1 ready");
++
++  // 1st probe failure must keep current node and retry once.
++  const auto fail1 = scheduler.RecordProbeFailure(epoch1);
++  Require(fail1.action ==
++              aegis_access::AccountNodeScheduleAction::kRetryCurrentNode,
++          "single 204 failure must retry current node");
++  Require(fail1.consecutive_probe_failures == 1u,
++          "consecutive failure counter must be 1");
++  Require(scheduler.active_node()->node_id == "@node:hk01",
++          "single failure must not thrash nodes");
++
++  // Stale epoch failure must be ignored.
++  const auto stale_fail = scheduler.RecordProbeFailure(epoch1 + 99);
++  Require(stale_fail.action ==
++              aegis_access::AccountNodeScheduleAction::kIgnoreStale,
++          "unknown epoch failure must be ignored");
++
++  // 2nd consecutive probe failure must fence and fail over to sg02 in server order (RB14).
++  const auto fail2 = scheduler.RecordProbeFailure(epoch1);
++  Require(fail2.action ==
++              aegis_access::AccountNodeScheduleAction::kFailoverToNextNode,
++          "2nd consecutive 204 failure must fail over");
++  Require(fail2.fence_before_stop && fail2.retire_active_core &&
++              fail2.never_replay_writes,
++          "failover must fence, retire old core, and forbid write replay");
++  Require(fail2.schedule_epoch > epoch1, "failover must advance epoch");
++  Require(fail2.selected_node.has_value() &&
++              fail2.selected_node->node_id == "@node:sg02",
++          "failover must select next node in server order (sg02)");
++
++  // Late probe success from old epoch1 must be discarded (RB08).
++  Require(!scheduler.RecordProbeSuccess(epoch1),
++          "late probe success from retired epoch must be rejected");
++
++  // Unexpected core exit on sg02 immediately fails over to jp03 (RB14).
++  const uint64_t epoch2 = fail2.schedule_epoch;
++  Require(scheduler.RecordProbeSuccess(epoch2), "sg02 ready");
++  const auto crashed = scheduler.RecordCoreExitOrPrepareFailure(epoch2);
++  Require(crashed.action ==
++              aegis_access::AccountNodeScheduleAction::kFailoverToNextNode,
++          "unexpected core exit must fail over immediately");
++  Require(crashed.selected_node.has_value() &&
++              crashed.selected_node->node_id == "@node:jp03",
++          "core exit must advance to jp03");
++
++  // Once sg02 crashed and both remaining nodes (jp03, hk01) also fail without a
++  // healthy probe, scheduler bounds the cycle to kAllNodesUnavailable instead
++  // of immediately re-launching the crashed sg02 in an infinite loop.
++  const auto f_hk =
++      scheduler.RecordCoreExitOrPrepareFailure(crashed.schedule_epoch);
++  Require(f_hk.selected_node && f_hk.selected_node->node_id == "@node:hk01",
++          "wrap-around tries hk01 once in current cycle");
++  const auto exhausted =
++      scheduler.RecordCoreExitOrPrepareFailure(f_hk.schedule_epoch);
++  Require(exhausted.action ==
++              aegis_access::AccountNodeScheduleAction::kFenceUnavailable,
++          "all nodes failing in one cycle must fail closed");
++  Require(exhausted.state ==
++              aegis_access::AccountNodeSchedulerState::kAllNodesUnavailable,
++          "state must be kAllNodesUnavailable");
++
++  // User-initiated retry starts a fresh demand cycle from first server node.
++  const auto retry = scheduler.BeginDemandCycle();
++  Require(retry.action == aegis_access::AccountNodeScheduleAction::kSelectNode,
++          "BeginDemandCycle must restart from first server node");
++  Require(retry.selected_node && retry.selected_node->node_id == "@node:hk01",
++          "demand cycle must select hk01");
++}
++
++void TestNodeRemovalParameterRotationAndAccountRevocation() {
++  aegis_access::AccountNodeScheduler scheduler;
++  const auto n1 = MakeNode("hk01", "hk1.example.com", 443, "A");
++  const auto n2 = MakeNode("sg02", "sg2.example.com", 443, "B");
++
++  const auto initial =
++      scheduler.ApplyCatalog("acct-1", 1, false, false, {n1, n2});
++  Require(scheduler.RecordProbeSuccess(initial.schedule_epoch), "n1 ready");
++
++  // RB15: Same node ID rotates public key -> immediately retire old core & reselect.
++  const auto n1_rotated = MakeNode("hk01", "hk1.example.com", 443, "C");
++  const auto rotated =
++      scheduler.ApplyCatalog("acct-1", 2, false, false, {n1_rotated, n2});
++  Require(rotated.action ==
++              aegis_access::AccountNodeScheduleAction::kRotateActiveNode,
++          "parameter rotation on active node must rotate core immediately");
++  Require(rotated.fence_before_stop && rotated.retire_active_core,
++          "rotation must fence and retire old core");
++  Require(rotated.selected_node &&
++              rotated.selected_node->outbound_json == n1_rotated.outbound_json,
++          "rotated outbound_json must be selected");
++
++  // RB15: Active node removed from catalog -> immediately retire & pick first remaining.
++  const auto removed =
++      scheduler.ApplyCatalog("acct-1", 3, false, false, {n2});
++  Require(removed.action ==
++              aegis_access::AccountNodeScheduleAction::kReplaceRemovedNode,
++          "removed active node must be replaced immediately");
++  Require(removed.fence_before_stop && removed.retire_active_core,
++          "removal must fence and retire old core");
++  Require(removed.selected_node &&
++              removed.selected_node->node_id == "@node:sg02",
++          "replacement must select first node in server order");
++
++  // RB04: Account switch purges previous account state and selects new account's first node.
++  const auto n_acct2 = MakeNode("us01", "us1.example.com");
++  const auto switched =
++      scheduler.ApplyCatalog("acct-2", 1, false, false, {n_acct2});
++  Require(
++      switched.action ==
++          aegis_access::AccountNodeScheduleAction::kSwitchAccountAndSelectNode,
++      "account switch must revoke old account and select new node");
++  Require(switched.account_switched && switched.purge_account_state &&
++              switched.fence_before_stop && switched.retire_active_core,
++          "account switch must purge old account state and fence/retire old core");
++  Require(switched.selected_node &&
++              switched.selected_node->node_id == "@node:us01",
++          "new account's first node must be selected");
++
++  // Catalog failure fails closed without leaking to direct.
++  const auto bad_catalog =
++      scheduler.ApplyCatalog("acct-2", 2, false, /*failed=*/true, {});
++  Require(bad_catalog.action ==
++              aegis_access::AccountNodeScheduleAction::kFenceUnavailable,
++          "catalog failure must fence unavailable");
++  Require(!scheduler.active_node().has_value(),
++          "catalog failure must clear active node");
++
++  // Sign-out / 401 / 403 / cookie deletion revokes and purges immediately.
++  const auto signed_out =
++      scheduler.ApplyCatalog("", 0, false, false, {});
++  Require(signed_out.action ==
++              aegis_access::AccountNodeScheduleAction::kRevokeAndPurgeAccount,
++          "sign-out must revoke and purge account");
++  Require(signed_out.purge_account_state && signed_out.fence_before_stop,
++          "sign-out must fence and purge account state");
++  Require(
++      scheduler.state() == aegis_access::AccountNodeSchedulerState::kSignedOut,
++      "state must be kSignedOut");
++}
++
++}  // namespace
++
++int main() {
++  TestBindingMetadataContract();
++  TestStickyServerOrderSelectionAndReorder();
++  TestTwoProbeFailuresAndCoreExitFailover();
++  TestNodeRemovalParameterRotationAndAccountRevocation();
++  std::cout << "PASS access_account_node_scheduler_test\n";
++  return 0;
++}
+-- 
+2.54.0 (Apple Git-157)
+
