@@ -12,6 +12,7 @@ namespace aegis::access {
 aegis_access::AccessBuildIdentity AccessBuildIdentityForCurrentBuild();
 bool CanUseAccessOptionsForCurrentBuild(aegis_access::AccessOptionsOperation operation);
 bool CanUseFixedHttpsProxyForCurrentBuild();
+bool CanUseAccountAccelerationForCurrentBuild();
 aegis_access::ChannelNamespace AccessChannelForCurrentBuild();
 aegis_access::ChannelNamespace BundledAccessTestChannel();
 const char* LocalAccessIdentityChannel(aegis_access::ChannelNamespace channel);

@@ -60,6 +60,12 @@ bool CanUseFixedHttpsProxyForCurrentBuild() {
       BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
 }
 
+bool CanUseAccountAccelerationForCurrentBuild() {
+  return aegis_access::CanUseAccountAccelerationInBeta(
+      AccessBuildIdentityForCurrentBuild(),
+      BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
+}
+
 ScopedDisallowFixedHttpsProxyForTesting::
     ScopedDisallowFixedHttpsProxyForTesting() {
   g_fixed_https_denied_for_testing.fetch_add(1, std::memory_order_relaxed);

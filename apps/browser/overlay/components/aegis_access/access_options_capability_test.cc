@@ -64,6 +64,18 @@ int main() {
             assert(CanUseFixedHttpsProxy(identity, dev_local_allowed) ==
                    fixed_https_expected);
             ++checks;
+            const bool beta_rollout_expected =
+                !identity.conflict &&
+                product != AccessProductChannel::kStable &&
+                (identity.channel == ChannelNamespace::kAlpha ||
+                 identity.channel == ChannelNamespace::kBeta ||
+                 (identity.channel == ChannelNamespace::kDev &&
+                  (product == AccessProductChannel::kDebug ||
+                   dev_local_allowed)));
+            assert(CanUseAccountAccelerationInBeta(identity,
+                                                   dev_local_allowed) ==
+                   beta_rollout_expected);
+            ++checks;
           }
           if (product == AccessProductChannel::kUnknown) {
             const auto expected = browser == BrowserReleaseChannel::kUnknown &&

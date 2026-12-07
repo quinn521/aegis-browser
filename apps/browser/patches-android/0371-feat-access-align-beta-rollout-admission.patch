@@ -1,0 +1,69 @@
+From 5ec2031d9feee2567109316ff403c7148513ddb8 Mon Sep 17 00:00:00 2001
+From: Aegis Browser <dev@localhost>
+Date: Tue, 8 Dec 2026 02:21:08 +0800
+Subject: [PATCH] feat(access): align shared Beta rollout channel admission
+
+---
+ .../aegis_access/access_options_capability.h  | 23 +++++++++++++++++++
+ .../access_options_capability_test.cc         | 12 ++++++++++
+ 2 files changed, 35 insertions(+)
+
+diff --git a/components/aegis_access/access_options_capability.h b/components/aegis_access/access_options_capability.h
+index 2f8990620b6088adfd3c10149a5ad449697d389f..84aba9b0674b3c9ed95cb7264ed85a3230b572e5 100644
+--- a/components/aegis_access/access_options_capability.h
++++ b/components/aegis_access/access_options_capability.h
+@@ -100,5 +100,28 @@ inline bool CanUseFixedHttpsProxy(const AccessBuildIdentity& identity,
+   }
+   return true;
+ }
++
++// v1 Account & Website Acceleration rollout is gated to DEV, Alpha, and Beta
++// channels for testing; Stable/Release builds (including unbranded official
++// Release builds where dev_local_node_allowed is false) and conflicted build
++// identities fail closed.
++inline bool CanUseAccountAccelerationInBeta(const AccessBuildIdentity& identity,
++                                            bool dev_local_node_allowed) {
++  if (identity.conflict ||
++      identity.product == AccessProductChannel::kStable ||
++      identity.channel == ChannelNamespace::kRelease ||
++      identity.channel == ChannelNamespace::kInvalid) {
++    return false;
++  }
++  if (identity.channel == ChannelNamespace::kAlpha ||
++      identity.channel == ChannelNamespace::kBeta) {
++    return true;
++  }
++  if (identity.channel == ChannelNamespace::kDev) {
++    return identity.product == AccessProductChannel::kDebug ||
++           dev_local_node_allowed;
++  }
++  return false;
++}
+ }  // namespace aegis_access
+ #endif
+diff --git a/components/aegis_access/access_options_capability_test.cc b/components/aegis_access/access_options_capability_test.cc
+index 415bc791404e78fbc5603298d3fabc53d113b1e7..a0dc2685f6f7bac9e26f240688ec231f80eea8a1 100644
+--- a/components/aegis_access/access_options_capability_test.cc
++++ b/components/aegis_access/access_options_capability_test.cc
+@@ -64,6 +64,18 @@ int main() {
+             assert(CanUseFixedHttpsProxy(identity, dev_local_allowed) ==
+                    fixed_https_expected);
+             ++checks;
++            const bool beta_rollout_expected =
++                !identity.conflict &&
++                product != AccessProductChannel::kStable &&
++                (identity.channel == ChannelNamespace::kAlpha ||
++                 identity.channel == ChannelNamespace::kBeta ||
++                 (identity.channel == ChannelNamespace::kDev &&
++                  (product == AccessProductChannel::kDebug ||
++                   dev_local_allowed)));
++            assert(CanUseAccountAccelerationInBeta(identity,
++                                                   dev_local_allowed) ==
++                   beta_rollout_expected);
++            ++checks;
+           }
+           if (product == AccessProductChannel::kUnknown) {
+             const auto expected = browser == BrowserReleaseChannel::kUnknown &&
+-- 
+2.54.0 (Apple Git-157)
+

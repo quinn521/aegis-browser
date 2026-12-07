@@ -11,8 +11,10 @@
 namespace network {
 class SimpleURLLoader;
 }
+class Profile;
 class LinkAccountHandler : public content::WebUIMessageHandler {
  public:
+  static bool IsQuotaPageAvailable(Profile* profile);
   LinkAccountHandler();
   ~LinkAccountHandler() override;
   void RegisterMessages() override;

@@ -119,3 +119,48 @@ export function planDetails(summary, zh) {
   if (summary.state === "no_period") status = zh ? "暂无有效订阅" : "No active subscription";
   return { active: false, status, details: "" };
 }
+
+const MAX_UINT128 = (1n << 128n) - 1n;
+
+export function formatQuotaBytes(raw) {
+  if (typeof raw !== "string" || !/^(0|[1-9]\d{0,38})$/.test(raw)) return "—";
+  const bytes = BigInt(raw);
+  if (bytes > MAX_UINT128) return "—";
+  let divisor = 1n;
+  let unit = "B";
+  for (const nextUnit of ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]) {
+    if (bytes / divisor < 1024n) break;
+    divisor *= 1024n;
+    unit = nextUnit;
+  }
+  if (unit === "B") return `${raw} B`;
+  const fraction = ((bytes % divisor) * 100n / divisor).toString().padStart(2, "0");
+  return `${bytes / divisor}.${fraction} ${unit}`;
+}
+
+// 门户尚未补齐流量字段或一致性校验不通过时，已用与剩余流量常驻显示「—」。
+export function quotaDetails(summary) {
+  const empty = { used: "—", remaining: "—", quota: "—" };
+  if (!summary || typeof summary !== "object") return empty;
+  const { quotaBytes, usedBytes, remainingBytes } = summary;
+  if (typeof quotaBytes !== "string" || typeof usedBytes !== "string" ||
+      typeof remainingBytes !== "string" ||
+      !/^(0|[1-9]\d{0,38})$/.test(quotaBytes) ||
+      !/^(0|[1-9]\d{0,38})$/.test(usedBytes) ||
+      !/^(0|[1-9]\d{0,38})$/.test(remainingBytes)) {
+    return empty;
+  }
+  const quota = BigInt(quotaBytes);
+  const used = BigInt(usedBytes);
+  const remaining = BigInt(remainingBytes);
+  if (quota > MAX_UINT128 || used > MAX_UINT128 || remaining > MAX_UINT128) {
+    return empty;
+  }
+  const expected = quota > used ? quota - used : 0n;
+  if (remaining !== expected) return empty;
+  return {
+    used: formatQuotaBytes(usedBytes),
+    remaining: formatQuotaBytes(remainingBytes),
+    quota: formatQuotaBytes(quotaBytes),
+  };
+}

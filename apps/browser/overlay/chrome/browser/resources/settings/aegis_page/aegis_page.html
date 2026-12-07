@@ -135,6 +135,13 @@
           <span id="planStatus" role="status"></span>
         </div>
         <p id="plan" role="status"></p>
+        <dl class="quota-grid" id="quotaRows" hidden>
+          <div class="quota-item"><dt id="usedLabel"></dt><dd id="usedValue">—</dd></div>
+          <div class="quota-item"><dt id="remainingLabel"></dt><dd id="remainingValue">—</dd></div>
+        </dl>
+        <div class="account-actions" id="accountActions" hidden>
+          <a href="chrome://aegis/account.html" class="settings-action" id="manageAccount" target="_blank" rel="noopener"></a>
+        </div>
       </section>
       <section id="proxies" hidden>
         <!-- 原生 select 负责键盘、读屏和弹层关闭；模式和节点始终独立选择。 -->

@@ -1,0 +1,1481 @@
+From 684697ac50ffa427756c51663dcb6bd913cab33a Mon Sep 17 00:00:00 2001
+From: Aegis Browser <dev@localhost>
+Date: Tue, 8 Dec 2026 02:17:52 +0800
+Subject: [PATCH] feat(access-macos): extract headless link account core and
+ display subscription quota
+
+---
+ .../aegis/access/access_build_channel.cc      |   6 +
+ .../aegis/access/access_build_channel.h       |   1 +
+ .../browser/resources/aegis/account_proxy.js  |  45 +++
+ chrome/browser/resources/aegis/proxy.css      |  13 +
+ chrome/browser/resources/aegis/proxy.js       |  57 ++-
+ .../settings/aegis_page/aegis_page.html       |   7 +
+ chrome/browser/ui/webui/aegis/BUILD.gn        |  35 +-
+ .../ui/webui/aegis/link_account_core.cc       | 326 ++++++++++++++++++
+ .../ui/webui/aegis/link_account_core.h        |  51 +++
+ .../ui/webui/aegis/link_account_handler.cc    |  80 +++--
+ .../ui/webui/aegis/link_account_handler.h     |   2 +
+ chrome/browser/ui/webui/aegis/link_session.cc |  12 +-
+ .../browser/ui/webui/settings/settings_ui.cc  |  12 +-
+ components/aegis_access/BUILD.gn              |   7 +
+ .../access_link_portal_contract.cc            | 224 ++++++++++++
+ .../access_link_portal_contract.h             |  72 ++++
+ .../access_link_portal_contract_test.cc       | 143 ++++++++
+ .../aegis_access/access_options_capability.h  |  23 ++
+ .../access_options_capability_test.cc         |  12 +
+ 19 files changed, 1092 insertions(+), 36 deletions(-)
+ create mode 100644 chrome/browser/ui/webui/aegis/link_account_core.cc
+ create mode 100644 chrome/browser/ui/webui/aegis/link_account_core.h
+ create mode 100644 components/aegis_access/access_link_portal_contract.cc
+ create mode 100644 components/aegis_access/access_link_portal_contract.h
+ create mode 100644 components/aegis_access/access_link_portal_contract_test.cc
+
+diff --git a/chrome/browser/aegis/access/access_build_channel.cc b/chrome/browser/aegis/access/access_build_channel.cc
+index 8016692135cdec511739d8b5b1e61f3c05eea343..8686a37e053273ba686ce5fa78fdbb50455dd01d 100644
+--- a/chrome/browser/aegis/access/access_build_channel.cc
++++ b/chrome/browser/aegis/access/access_build_channel.cc
+@@ -60,6 +60,12 @@ bool CanUseFixedHttpsProxyForCurrentBuild() {
+       BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
+ }
+ 
++bool CanUseAccountAccelerationForCurrentBuild() {
++  return aegis_access::CanUseAccountAccelerationInBeta(
++      AccessBuildIdentityForCurrentBuild(),
++      BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
++}
++
+ ScopedDisallowFixedHttpsProxyForTesting::
+     ScopedDisallowFixedHttpsProxyForTesting() {
+   g_fixed_https_denied_for_testing.fetch_add(1, std::memory_order_relaxed);
+diff --git a/chrome/browser/aegis/access/access_build_channel.h b/chrome/browser/aegis/access/access_build_channel.h
+index 2c91885f016da76df54322c91122bb450436b521..41428e7edcca9f34a88f801e0ebc8873ea6bfaad 100644
+--- a/chrome/browser/aegis/access/access_build_channel.h
++++ b/chrome/browser/aegis/access/access_build_channel.h
+@@ -12,6 +12,7 @@ namespace aegis::access {
+ aegis_access::AccessBuildIdentity AccessBuildIdentityForCurrentBuild();
+ bool CanUseAccessOptionsForCurrentBuild(aegis_access::AccessOptionsOperation operation);
+ bool CanUseFixedHttpsProxyForCurrentBuild();
++bool CanUseAccountAccelerationForCurrentBuild();
+ aegis_access::ChannelNamespace AccessChannelForCurrentBuild();
+ aegis_access::ChannelNamespace BundledAccessTestChannel();
+ const char* LocalAccessIdentityChannel(aegis_access::ChannelNamespace channel);
+diff --git a/chrome/browser/resources/aegis/account_proxy.js b/chrome/browser/resources/aegis/account_proxy.js
+index 563ee6c2c207948330cd2b6d75de2a597c27e8cc..745fe5ddf206ff19afe8acf9a71fd6db40ea16d9 100644
+--- a/chrome/browser/resources/aegis/account_proxy.js
++++ b/chrome/browser/resources/aegis/account_proxy.js
+@@ -119,3 +119,48 @@ export function planDetails(summary, zh) {
+   if (summary.state === "no_period") status = zh ? "暂无有效订阅" : "No active subscription";
+   return { active: false, status, details: "" };
+ }
++
++const MAX_UINT128 = (1n << 128n) - 1n;
++
++export function formatQuotaBytes(raw) {
++  if (typeof raw !== "string" || !/^(0|[1-9]\d{0,38})$/.test(raw)) return "—";
++  const bytes = BigInt(raw);
++  if (bytes > MAX_UINT128) return "—";
++  let divisor = 1n;
++  let unit = "B";
++  for (const nextUnit of ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]) {
++    if (bytes / divisor < 1024n) break;
++    divisor *= 1024n;
++    unit = nextUnit;
++  }
++  if (unit === "B") return `${raw} B`;
++  const fraction = ((bytes % divisor) * 100n / divisor).toString().padStart(2, "0");
++  return `${bytes / divisor}.${fraction} ${unit}`;
++}
++
++// 门户尚未补齐流量字段或一致性校验不通过时，已用与剩余流量常驻显示「—」。
++export function quotaDetails(summary) {
++  const empty = { used: "—", remaining: "—", quota: "—" };
++  if (!summary || typeof summary !== "object") return empty;
++  const { quotaBytes, usedBytes, remainingBytes } = summary;
++  if (typeof quotaBytes !== "string" || typeof usedBytes !== "string" ||
++      typeof remainingBytes !== "string" ||
++      !/^(0|[1-9]\d{0,38})$/.test(quotaBytes) ||
++      !/^(0|[1-9]\d{0,38})$/.test(usedBytes) ||
++      !/^(0|[1-9]\d{0,38})$/.test(remainingBytes)) {
++    return empty;
++  }
++  const quota = BigInt(quotaBytes);
++  const used = BigInt(usedBytes);
++  const remaining = BigInt(remainingBytes);
++  if (quota > MAX_UINT128 || used > MAX_UINT128 || remaining > MAX_UINT128) {
++    return empty;
++  }
++  const expected = quota > used ? quota - used : 0n;
++  if (remaining !== expected) return empty;
++  return {
++    used: formatQuotaBytes(usedBytes),
++    remaining: formatQuotaBytes(remainingBytes),
++    quota: formatQuotaBytes(quotaBytes),
++  };
++}
+diff --git a/chrome/browser/resources/aegis/proxy.css b/chrome/browser/resources/aegis/proxy.css
+index a4bb97fb8928d909723b4dd48fe2738bf006ad10..b6e6a075abc0595a290139f5ebcce4cef3cf88bf 100644
+--- a/chrome/browser/resources/aegis/proxy.css
++++ b/chrome/browser/resources/aegis/proxy.css
+@@ -19,6 +19,19 @@
+   color: light-dark(#087154,#7ae0bb);
+ }
+ #plan { margin-top: 8px; color: var(--settings-muted); }
++.quota-grid {
++  display: grid;
++  grid-template-columns: repeat(2, minmax(0, 1fr));
++  gap: 12px 16px;
++  margin: 14px 0 0;
++  padding: 12px 14px;
++  border-radius: 10px;
++  background: var(--settings-soft);
++}
++.quota-item { margin: 0; }
++.quota-item dt { font-size: 12px; color: var(--settings-muted); }
++.quota-item dd { margin: 4px 0 0; font-size: 15px; font-weight: 600; }
++.account-actions { margin-top: 14px; }
+ .controls { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 16px; }
+ label { display: grid; gap: 8px; min-width: 0; font-weight: 600; }
+ .connection { margin-top: 18px; justify-content: space-between; }
+diff --git a/chrome/browser/resources/aegis/proxy.js b/chrome/browser/resources/aegis/proxy.js
+index 941330e8adb9e82d84e74da8ad5092160c170eae..495b8dbffc815f4c3030c02fd85c284d9a49a70b 100644
+--- a/chrome/browser/resources/aegis/proxy.js
++++ b/chrome/browser/resources/aegis/proxy.js
+@@ -1,6 +1,6 @@
+-// 代理设置只查询当前会话、套餐和节点；生命周期随原生设置分区结束。
++// 代理与额度设置只查询当前会话与套餐（Windows x64 另管理节点）；生命周期随原生设置分区结束。
+ import { sendWithPromise } from "chrome://resources/js/cr.js";
+-import { proxyPanel, planDetails } from "./account_proxy.js";
++import { proxyPanel, planDetails, quotaDetails } from "./account_proxy.js";
+ 
+ export function initializeProxy(root, signal) {
+   const zh = navigator.language.startsWith("zh");
+@@ -11,12 +11,38 @@ export function initializeProxy(root, signal) {
+   const planStatus = el("planStatus");
+   const signedOut = el("signedOut");
+   const summary = el("summary");
++  const quotaRows = el("quotaRows");
++  const usedLabel = el("usedLabel");
++  const usedValue = el("usedValue");
++  const remainingLabel = el("remainingLabel");
++  const remainingValue = el("remainingValue");
++  const accountActions = el("accountActions");
++  const manageAccount = el("manageAccount");
+   const checking = zh ? "正在确认登录状态…" : "Checking sign-in status…";
+-  const show = proxyPanel(root, signal, call, zh, () => recheckSession(2000));
+-  el("directTitle").textContent = zh ? "当前使用直连" : "Connected directly";
+-  el("directHint").textContent = zh ? "尚未登录。登录后可查看订阅节点，选择代理模式。" :
+-      "You’re signed out. Sign in to see your subscription nodes and choose a proxy mode.";
++  const hasProxyNodes = Boolean(el("proxyMode") && el("proxyNodes"));
++  const show = hasProxyNodes
++    ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
++    : () => {};
++  const setSignedOutCopy = (proxyControls) => {
++    if (proxyControls === false) {
++      el("directTitle").textContent = zh ? "尚未登录 Aegis Link" : "Not signed in to Aegis Link";
++      el("directHint").textContent = zh
++        ? "登录后可查看当前账号的套餐状态与流量额度。"
++        : "Sign in to view your account plan status and traffic quota.";
++    } else {
++      el("directTitle").textContent = zh ? "当前使用直连" : "Connected directly";
++      el("directHint").textContent = zh
++        ? "尚未登录。登录后可查看订阅节点，选择代理模式。"
++        : "You’re signed out. Sign in to see your subscription nodes and choose a proxy mode.";
++    }
++  };
++  setSignedOutCopy(navigator.platform?.startsWith("Mac") ? false : true);
+   el("login").textContent = zh ? "登录 Aegis Link" : "Sign in to Aegis Link";
++  if (usedLabel) usedLabel.textContent = zh ? "已用流量" : "Used traffic";
++  if (remainingLabel) remainingLabel.textContent = zh ? "剩余流量" : "Remaining traffic";
++  if (manageAccount) {
++    manageAccount.textContent = zh ? "账号管理与退出登录" : "Manage account and sign out";
++  }
+ 
+   let account;
+   let pending = false;
+@@ -24,6 +50,13 @@ export function initializeProxy(root, signal) {
+   let revision = 0;
+   let timer;
+ 
++  function setQuota(details = { used: "—", remaining: "—" }, visible = false) {
++    if (!quotaRows) return;
++    quotaRows.hidden = !visible;
++    if (usedValue) usedValue.textContent = details.used;
++    if (remainingValue) remainingValue.textContent = details.remaining;
++  }
++
+   function clear() {
+     account = undefined;
+     identity.textContent = "";
+@@ -31,6 +64,8 @@ export function initializeProxy(root, signal) {
+     plan.textContent = "";
+     signedOut.hidden = true;
+     summary.hidden = false;
++    setQuota(undefined, false);
++    if (accountActions) accountActions.hidden = true;
+     show(null);
+   }
+ 
+@@ -64,14 +99,19 @@ export function initializeProxy(root, signal) {
+       if (user.id !== account) clear();
+       verified = true;
+       account = user.id;
++      const proxyControls = user.proxyControls !== false;
++      setSignedOutCopy(proxyControls);
+       identity.textContent = user.email;
+-      show(user);
++      setQuota(undefined, true);
++      if (accountActions) accountActions.hidden = proxyControls;
++      show(proxyControls ? user : null);
+       const subscription = await call("subscription", { account });
+       if (request !== revision) return;
+       const { active, status, details } = planDetails(subscription, zh);
+       planStatus.dataset.active = String(active);
+       planStatus.textContent = status;
+       plan.textContent = details;
++      setQuota(quotaDetails(subscription), true);
+     } catch (error) {
+       if (request !== revision) return;
+       if (error === "signin") {
+@@ -79,8 +119,9 @@ export function initializeProxy(root, signal) {
+         summary.hidden = true;
+         signedOut.hidden = false;
+       } else {
+-        // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到节点控件。
++        // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到占位行或节点控件。
+         if (!verified) clear();
++        else setQuota(undefined, true);
+         planStatus.textContent = "";
+         plan.textContent = verified
+           ? (zh ? "暂时无法读取套餐，稍后会自动重试。" : "Subscription unavailable. Retrying shortly.")
+diff --git a/chrome/browser/resources/settings/aegis_page/aegis_page.html b/chrome/browser/resources/settings/aegis_page/aegis_page.html
+index f12cbc522ce97c0a92a282c57dedd90a153751f2..5d2d5f9dffac2d0184b187f041f5d301f0905a4c 100644
+--- a/chrome/browser/resources/settings/aegis_page/aegis_page.html
++++ b/chrome/browser/resources/settings/aegis_page/aegis_page.html
+@@ -135,6 +135,13 @@
+           <span id="planStatus" role="status"></span>
+         </div>
+         <p id="plan" role="status"></p>
++        <dl class="quota-grid" id="quotaRows" hidden>
++          <div class="quota-item"><dt id="usedLabel"></dt><dd id="usedValue">—</dd></div>
++          <div class="quota-item"><dt id="remainingLabel"></dt><dd id="remainingValue">—</dd></div>
++        </dl>
++        <div class="account-actions" id="accountActions" hidden>
++          <a href="chrome://aegis/account.html" class="settings-action" id="manageAccount" target="_blank" rel="noopener"></a>
++        </div>
+       </section>
+       <section id="proxies" hidden>
+         <!-- 原生 select 负责键盘、读屏和弹层关闭；模式和节点始终独立选择。 -->
+diff --git a/chrome/browser/ui/webui/aegis/BUILD.gn b/chrome/browser/ui/webui/aegis/BUILD.gn
+index 62db1b5ad819a495d98849318d0dc905d852b4ec..40698dac40e91ee417838dd1c5623338423244e5 100644
+--- a/chrome/browser/ui/webui/aegis/BUILD.gn
++++ b/chrome/browser/ui/webui/aegis/BUILD.gn
+@@ -47,10 +47,13 @@ if (!is_android) {
+       "//services/network/public/mojom",
+       "//url",
+     ]
+-    # Windows 的订阅绑定和头像使用同一份已验证的身份。
++    # 桌面端的订阅与节点目录绑定和头像使用同一份已验证的身份。
+     if (is_win && current_cpu == "x64") {
+       deps += [ ":link_subscription" ]
+     }
++    if (is_mac || (is_win && current_cpu == "x64")) {
++      deps += [ ":link_account_core" ]
++    }
+   }
+ 
+   source_set("link_first_run_choice") {
+@@ -91,6 +94,33 @@ if (!is_android) {
+   }
+ }
+ 
++# 无 UI 的门户账号会话栅栏、额度摘要校验与节点目录白名单核验核心。
++if (is_mac || (is_win && current_cpu == "x64")) {
++  source_set("link_account_core") {
++    sources = [
++      "link_account_core.cc",
++      "link_account_core.h",
++    ]
++    public_deps = [ "//components/aegis_access:access_link_portal_contract" ]
++    deps = [
++      ":link_configuration",
++      "//base",
++      "//chrome/browser/profiles:profile",
++      "//chrome/common/aegis",
++      "//components/prefs",
++      "//content/public/browser",
++      "//mojo/public/cpp/bindings",
++      "//net",
++      "//services/network/public/cpp",
++      "//services/network/public/mojom",
++      "//url",
++    ]
++    if (is_mac) {
++      deps += [ "//chrome/browser/aegis/access:access_build_channel" ]
++    }
++  }
++}
++
+ # 工具栏与代理页共享订阅服务，两者之间没有 UI 依赖。
+ if (is_win && current_cpu == "x64") {
+   source_set("link_subscription") {
+@@ -167,6 +197,9 @@ source_set("aegis") {
+   if (is_win && current_cpu == "x64") {
+     deps += [ ":link_subscription" ]
+   }
++  if (is_mac || (is_win && current_cpu == "x64")) {
++    deps += [ ":link_account_core" ]
++  }
+   if (!is_android) {
+     sources += [
+       "link_account_handler.cc",
+diff --git a/chrome/browser/ui/webui/aegis/link_account_core.cc b/chrome/browser/ui/webui/aegis/link_account_core.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..756ac6ca9360f22391cdf7929e38497e0028e515
+--- /dev/null
++++ b/chrome/browser/ui/webui/aegis/link_account_core.cc
+@@ -0,0 +1,326 @@
++// Copyright 2026 GCSA
++#include "chrome/browser/ui/webui/aegis/link_account_core.h"
++
++#include <memory>
++#include <optional>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/memory/raw_ptr.h"
++#include "base/supports_user_data.h"
++#include "base/timer/timer.h"
++#include "build/build_config.h"
++#include "chrome/browser/aegis/access/access_build_channel.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
++#include "chrome/common/aegis/link_account.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/storage_partition.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++#include "net/base/isolation_info.h"
++#include "net/base/load_flags.h"
++#include "net/cookies/cookie_change_dispatcher.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/mojom/cookie_manager.mojom.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace aegis::link {
++namespace {
++
++const char kAccountCoreKey[] = "aegis.link.account_core";
++
++std::string Field(const base::DictValue& row, std::string_view key) {
++  const auto* value = row.FindString(key);
++  return value ? *value : std::string();
++}
++
++std::optional<std::string_view> OptionalField(const base::DictValue& row,
++                                              std::string_view key) {
++  const auto* value = row.FindString(key);
++  if (!value) {
++    return std::nullopt;
++  }
++  return std::string_view(*value);
++}
++
++aegis_access::PortalProxyNodeInput ToNodeInput(const base::DictValue& row) {
++  const auto* short_id = row.FindString("short_id");
++  return aegis_access::PortalProxyNodeInput{
++      .id = Field(row, "id"),
++      .name = Field(row, "name"),
++      .host = Field(row, "host"),
++      .port = row.FindInt("port").value_or(0),
++      .server_name = Field(row, "server_name"),
++      .public_key = Field(row, "public_key"),
++      .has_short_id = short_id != nullptr,
++      .short_id = short_id ? *short_id : std::string(),
++      .uuid = Field(row, "uuid"),
++  };
++}
++
++class AccountCore final : public base::SupportsUserData::Data,
++                          public network::mojom::CookieChangeListener {
++ public:
++  explicit AccountCore(Profile* profile) : profile_(profile) {}
++
++  void Bind(const std::string& account) {
++    const std::string admitted =
++        IsAccountAccelerationAdmitted(profile_) ? account : std::string();
++    if (account_ == admitted) {
++      return;
++    }
++    ++generation_;
++    timer_.Stop();
++    listener_.reset();
++    loader_.reset();
++    nodes_.clear();
++    failed_ = false;
++    account_ = admitted;
++    if (account_.empty()) {
++      observers_.Notify();
++      return;
++    }
++    profile_->GetDefaultStoragePartition()
++        ->GetCookieManagerForBrowserProcess()
++        ->AddCookieChangeListener(portal_, std::nullopt,
++                                  listener_.BindNewPipeAndPassRemote());
++    listener_.set_disconnect_handler(
++        base::BindOnce(&AccountCore::RevokeSession, base::Unretained(this)));
++    Refresh();
++    observers_.Notify();
++  }
++
++  const std::string& account() const { return account_; }
++
++  AccountCatalogSnapshot Snapshot() const {
++    return AccountCatalogSnapshot{
++        .account_id = account_,
++        .generation = generation_,
++        .loading = loader_ != nullptr,
++        .failed = failed_,
++        .nodes = nodes_,
++    };
++  }
++
++  base::CallbackListSubscription AddObserver(base::RepeatingClosure observer) {
++    return observers_.Add(std::move(observer));
++  }
++
++ private:
++  void RevokeSession() {
++    const bool had_account = !account_.empty();
++    Bind(std::string());
++    if (had_account && profile_->GetPrefs()) {
++      profile_->GetPrefs()->ClearPref(kEmail);
++      profile_->GetPrefs()->ClearPref(kDisplayName);
++    }
++  }
++
++  void OnCookieChange(const net::CookieChangeInfo& change) override {
++    using Cause = net::CookieChangeCause;
++    if (change.cause == Cause::OVERWRITE ||
++        change.cause == Cause::INSERTED_NO_CHANGE_OVERWRITE ||
++        change.cause == Cause::INSERTED_NO_VALUE_CHANGE_OVERWRITE) {
++      return;
++    }
++    if (change.cookie.Name() == "aegis_dev_user" ||
++        change.cookie.Name() == "__Host-aegis_user") {
++      RevokeSession();
++    }
++  }
++
++  std::unique_ptr<network::ResourceRequest> BuildCatalogRequest() const {
++    auto request = std::make_unique<network::ResourceRequest>();
++    const auto origin = url::Origin::Create(portal_);
++    request->url = portal_.Resolve("/api/v1/me/browser-proxies");
++    request->headers.SetHeader("X-Aegis-Browser-Account", account_);
++    request->load_flags = net::LOAD_DISABLE_CACHE;
++    request->redirect_mode = network::mojom::RedirectMode::kError;
++    request->credentials_mode = network::mojom::CredentialsMode::kInclude;
++    request->request_initiator = origin;
++    request->site_for_cookies = net::SiteForCookies::FromOrigin(origin);
++    request->trusted_params.emplace();
++    request->trusted_params->isolation_info =
++        net::IsolationInfo::CreateForInternalRequest(origin);
++    return request;
++  }
++
++  void Refresh() {
++    timer_.Stop();
++    if (account_.empty()) {
++      return;
++    }
++    constexpr auto annotation = net::DefineNetworkTrafficAnnotation(
++        "aegis_link_account_core_catalog", R"(
++        semantics {
++          sender: "Aegis account node catalog"
++          description: "Fetches validated proxy endpoints for the signed-in Aegis Link account."
++          trigger: "While signed in to Aegis Link on an admitted build."
++          data: "Account ID and first-party portal session cookie."
++          destination: OTHER
++          destination_other: "Configured Aegis Link portal"
++        }
++        policy {
++          cookies_allowed: YES
++          cookies_store: "Regular profile"
++          setting: "Sign out of Aegis Link to stop."
++          policy_exception_justification: "Signed-in account entitlement check."
++        })");
++    loader_ =
++        network::SimpleURLLoader::Create(BuildCatalogRequest(), annotation);
++    loader_->SetTimeoutDuration(base::Seconds(10));
++    loader_->SetAllowHttpErrorResults(true);
++    loader_->DownloadToString(
++        profile_->GetDefaultStoragePartition()
++            ->GetURLLoaderFactoryForBrowserProcess()
++            .get(),
++        base::BindOnce(&AccountCore::Received, base::Unretained(this)),
++        512 * 1024);
++  }
++
++  void Received(std::optional<std::string> body) {
++    auto loader = std::move(loader_);
++    const auto* info = loader->ResponseInfo();
++    const int code =
++        info && info->headers ? info->headers->response_code() : 0;
++    if (code == 401 || code == 403) {
++      RevokeSession();
++      return;
++    }
++    const auto root =
++        code == 200 && body
++            ? base::JSONReader::ReadDict(*body, base::JSON_PARSE_RFC)
++            : std::nullopt;
++    const auto* list = root ? root->FindList("data") : nullptr;
++    nodes_.clear();
++    failed_ = !list;
++    if (list) {
++      std::vector<aegis_access::PortalProxyNodeInput> inputs;
++      inputs.reserve(list->size());
++      bool all_dicts = true;
++      for (const auto& item : *list) {
++        const auto* row = item.GetIfDict();
++        if (!row) {
++          all_dicts = false;
++          break;
++        }
++        inputs.push_back(ToNodeInput(*row));
++      }
++      if (all_dicts) {
++        auto parsed = aegis_access::ValidatePortalProxyCatalog(inputs);
++        if (parsed) {
++          nodes_ = std::move(*parsed);
++        } else {
++          failed_ = true;
++        }
++      } else {
++        failed_ = true;
++      }
++    }
++    observers_.Notify();
++    timer_.Start(FROM_HERE, base::Seconds(60), this, &AccountCore::Refresh);
++  }
++
++  raw_ptr<Profile> profile_;
++  const GURL portal_{AEGIS_LINK_PORTAL_ORIGIN};
++  std::string account_;
++  uint64_t generation_ = 0;
++  std::vector<aegis_access::ValidatedPortalProxyNode> nodes_;
++  bool failed_ = false;
++  base::OneShotTimer timer_;
++  mojo::Receiver<network::mojom::CookieChangeListener> listener_{this};
++  std::unique_ptr<network::SimpleURLLoader> loader_;
++  base::RepeatingClosureList observers_;
++};
++
++AccountCore* Get(Profile* profile) {
++  if (!profile) {
++    return nullptr;
++  }
++  return static_cast<AccountCore*>(profile->GetUserData(kAccountCoreKey));
++}
++
++AccountCore* GetOrCreate(Profile* profile) {
++  if (!profile || !profile->IsRegularProfile() || profile->IsOffTheRecord()) {
++    return nullptr;
++  }
++  if (!Get(profile)) {
++    profile->SetUserData(kAccountCoreKey,
++                         std::make_unique<AccountCore>(profile));
++  }
++  return Get(profile);
++}
++
++}  // namespace
++
++bool IsAccountAccelerationAdmitted(Profile* profile) {
++  if (!profile || !profile->IsRegularProfile() || profile->IsOffTheRecord()) {
++    return false;
++  }
++#if BUILDFLAG(IS_MAC)
++  return aegis::access::CanUseAccountAccelerationForCurrentBuild();
++#elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
++  return true;
++#else
++  return false;
++#endif
++}
++
++void SetAccountCoreSession(Profile* profile, const std::string& account) {
++  if (!profile || !profile->IsRegularProfile() || profile->IsOffTheRecord()) {
++    return;
++  }
++  if (!Get(profile) && account.empty()) {
++    return;
++  }
++  if (auto* core = GetOrCreate(profile)) {
++    core->Bind(account);
++  }
++}
++
++std::string GetAccountCoreAccount(Profile* profile) {
++  const auto* core = Get(profile);
++  return core ? core->account() : std::string();
++}
++
++AccountCatalogSnapshot GetAccountCatalogSnapshot(Profile* profile) {
++  const auto* core = Get(profile);
++  return core ? core->Snapshot() : AccountCatalogSnapshot{};
++}
++
++base::CallbackListSubscription AddAccountCatalogObserver(
++    Profile* profile,
++    base::RepeatingClosure observer) {
++  auto* core = GetOrCreate(profile);
++  return core ? core->AddObserver(std::move(observer))
++              : base::CallbackListSubscription();
++}
++
++base::DictValue BuildPortalSubscriptionSummary(const base::DictValue& data) {
++  base::DictValue summary;
++  summary.Set("state", Field(data, "state"));
++  if (const auto* period = data.FindDict("current_period")) {
++    summary.Set("plan", Field(*period, "plan_name"));
++    summary.Set("end", Field(*period, "end_at"));
++    if (const auto usage = aegis_access::ValidatePortalSubscriptionUsage(
++            OptionalField(*period, "quota_bytes"),
++            OptionalField(*period, "used_bytes"),
++            OptionalField(*period, "remaining_bytes"),
++            OptionalField(*period, "usage_measured_at"))) {
++      summary.Set("quotaBytes", usage->quota_bytes);
++      summary.Set("usedBytes", usage->used_bytes);
++      summary.Set("remainingBytes", usage->remaining_bytes);
++      if (!usage->usage_measured_at.empty()) {
++        summary.Set("usageMeasuredAt", usage->usage_measured_at);
++      }
++    }
++  }
++  return summary;
++}
++
++}  // namespace aegis::link
+diff --git a/chrome/browser/ui/webui/aegis/link_account_core.h b/chrome/browser/ui/webui/aegis/link_account_core.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f941f537a82988af6de8202ca420f371508212a
+--- /dev/null
++++ b/chrome/browser/ui/webui/aegis/link_account_core.h
+@@ -0,0 +1,51 @@
++// Copyright 2026 GCSA
++// 无 UI 的门户会话、额度摘要与订阅节点目录核验核心。
++// 节点配置与凭据仅留存在浏览器进程内，绝不跨越 WebUI 边界向前端公开。
++#ifndef CHROME_BROWSER_UI_WEBUI_AEGIS_LINK_ACCOUNT_CORE_H_
++#define CHROME_BROWSER_UI_WEBUI_AEGIS_LINK_ACCOUNT_CORE_H_
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/functional/callback_forward.h"
++#include "base/values.h"
++#include "components/aegis_access/access_link_portal_contract.h"
++
++class Profile;
++
++namespace aegis::link {
++
++struct AccountCatalogSnapshot {
++  std::string account_id;
++  uint64_t generation = 0;
++  bool loading = false;
++  bool failed = false;
++  std::vector<aegis_access::ValidatedPortalProxyNode> nodes;
++};
++
++// 当前构建与普通 Profile 是否允许启用账号额度与托管节点源（限定 DEV/Alpha/Beta）。
++bool IsAccountAccelerationAdmitted(Profile* profile);
++
++// 仅接受门户 /api/v1/auth/session 核验通过的账号 ID；空串或渠道不满足时立即撤销。
++void SetAccountCoreSession(Profile* profile, const std::string& account);
++
++// 返回当前普通 Profile 已绑定的核验账号 ID（未登录或已撤销时为空串）。
++std::string GetAccountCoreAccount(Profile* profile);
++
++// 仅供原生节点调度器读取当前已校验的服务端顺序节点快照，不暴露给 WebUI。
++AccountCatalogSnapshot GetAccountCatalogSnapshot(Profile* profile);
++
++// 监听账号切换、退出、Cookie 撤销及节点目录刷新事件（供 M-A2 隐藏调度器订阅）。
++base::CallbackListSubscription AddAccountCatalogObserver(
++    Profile* profile,
++    base::RepeatingClosure observer);
++
++// 从门户 /api/v1/me/subscription 的 data 字段提取只读套餐状态、到期时间与
++// 经一致性校验的十进制流量计数（缺失或不一致时省略流量字段，前端显示「—」）。
++base::DictValue BuildPortalSubscriptionSummary(const base::DictValue& data);
++
++}  // namespace aegis::link
++
++#endif  // CHROME_BROWSER_UI_WEBUI_AEGIS_LINK_ACCOUNT_CORE_H_
+diff --git a/chrome/browser/ui/webui/aegis/link_account_handler.cc b/chrome/browser/ui/webui/aegis/link_account_handler.cc
+index eb46e934b4bbdf22ef2db5dbdc15f32978028afe..a80489b83ed4838fb3e06bf657c8efa598e77384 100644
+--- a/chrome/browser/ui/webui/aegis/link_account_handler.cc
++++ b/chrome/browser/ui/webui/aegis/link_account_handler.cc
+@@ -31,6 +31,9 @@
+ #include "services/network/public/cpp/simple_url_loader.h"
+ #include "services/network/public/mojom/url_response_head.mojom.h"
+ #include "url/origin.h"
++#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
++#include "chrome/browser/ui/webui/aegis/link_account_core.h"
++#endif
+ #if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+ #include "chrome/browser/ui/webui/aegis/link_subscription.h"
+ #endif
+@@ -47,6 +50,16 @@ std::string Field(const base::DictValue& dict, std::string_view key) {
+ 
+ }  // namespace
+ 
++// static
++bool LinkAccountHandler::IsQuotaPageAvailable(Profile* profile) {
++#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
++  return aegis::link::IsAccountAccelerationAdmitted(profile);
++#else
++  (void)profile;
++  return false;
++#endif
++}
++
+ LinkAccountHandler::LinkAccountHandler() = default;
+ LinkAccountHandler::~LinkAccountHandler() = default;
+ void LinkAccountHandler::RegisterMessages() {
+@@ -78,7 +91,7 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
+   const auto& callback = args[0];
+   const auto& action = args[1].GetString();
+   const auto& input = args[2].GetDict();
+-  // 仅精确的代理设置路由可查询会话、套餐和节点；设置中心的其他路由不取得账号权限。
++  // 仅精确的代理/额度设置路由可查询会话与套餐；macOS 屏蔽前端节点列表与手动切节点。
+   if (page == GURL(aegis::link::kProxyPage)) {
+ #if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+     if (action == "proxy") {
+@@ -86,11 +99,34 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
+           aegis::link::ProxyAction(profile, user_id_, input));
+       return;
+     }
+-    if (!request_ && action == "session") {
+-      Fetch(callback.GetString(), action, "/api/v1/auth/session", input);
+-      return;
++#endif
++#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
++    if (IsQuotaPageAvailable(profile)) {
++      if (!request_ && action == "session") {
++        Fetch(callback.GetString(), action, "/api/v1/auth/session", input);
++        return;
++      }
++      if (!request_ && action == "subscription" && !user_id_.empty() &&
++          Field(input, "account") == user_id_) {
++        Fetch(callback.GetString(), action, "/api/v1/me/subscription", input);
++        return;
++      }
+     }
+-    if (!request_ && action == "subscription" && !user_id_.empty() &&
++#endif
++    RejectJavascriptCallback(callback, base::Value("unavailable"));
++    return;
++  }
++  if (action == "proxy") {
++    RejectJavascriptCallback(callback, base::Value("unavailable"));
++    return;
++  }
++  if (action == "subscription") {
++#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
++    const auto& committed = contents->GetLastCommittedURL();
++    if (IsQuotaPageAvailable(profile) && !request_ &&
++        page == GURL(aegis::link::kPage) &&
++        committed != GURL(aegis::link::kBackgroundPage) &&
++        !aegis::link::FirstRunChoice::From(contents) && !user_id_.empty() &&
+         Field(input, "account") == user_id_) {
+       Fetch(callback.GetString(), action, "/api/v1/me/subscription", input);
+       return;
+@@ -99,10 +135,6 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
+     RejectJavascriptCallback(callback, base::Value("unavailable"));
+     return;
+   }
+-  if (action == "proxy" || action == "subscription") {
+-    RejectJavascriptCallback(callback, base::Value("unavailable"));
+-    return;
+-  }
+   if (action == "finishAutoSync") {
+     ResolveJavascriptCallback(callback, base::Value(true));
+     aegis::link::FinishBackgroundSync(profile, contents);
+@@ -362,21 +394,22 @@ void LinkAccountHandler::Received(std::string callback,
+     RejectJavascriptCallback(id, base::Value("network"));
+     return;
+   }
+-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
++#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
+   if (action == "subscription") {
+-    // 换号或删除 Cookie 后不再显示旧套餐。前端只接收状态、套餐名和到期时间。
+-    const auto session = aegis::link::ProxyMenuState(Profile::FromWebUI(web_ui()), GURL());
+-    if (user_id_.empty() || Field(session, "account") != user_id_) {
++    // 换号或删除 Cookie 后不再显示旧套餐。前端只接收套餐状态、到期时间与经校验的流量计数。
++#if BUILDFLAG(IS_MAC)
++    const std::string active_account =
++        aegis::link::GetAccountCoreAccount(profile);
++#else
++    const auto session = aegis::link::ProxyMenuState(profile, GURL());
++    const std::string active_account = Field(session, "account");
++#endif
++    if (user_id_.empty() || active_account != user_id_) {
+       RejectJavascriptCallback(id, base::Value("signin"));
+       return;
+     }
+-    base::DictValue summary;
+-    summary.Set("state", Field(*data, "state"));
+-    if (const auto* period = data->FindDict("current_period")) {
+-      summary.Set("plan", Field(*period, "plan_name"));
+-      summary.Set("end", Field(*period, "end_at"));
+-    }
+-    ResolveJavascriptCallback(id, summary);
++    ResolveJavascriptCallback(
++        id, aegis::link::BuildPortalSubscriptionSummary(*data));
+     return;
+   }
+ #endif
+@@ -397,6 +430,13 @@ void LinkAccountHandler::Received(std::string callback,
+       result.Set("signoutLabel", base::UTF16ToUTF8(aegis::link::SignoutDialog::Label()));
+     if (page == GURL(aegis::link::kSignoutPage))
+       result.Set("expectedEpoch", aegis::link::SignoutDialog::ExpectedEpoch(web_ui()->GetWebContents()));
++    if (page == GURL(aegis::link::kProxyPage)) {
++#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
++      result.Set("proxyControls", true);
++#else
++      result.Set("proxyControls", false);
++#endif
++    }
+     result.Set("email", Field(*principal, "email"));
+     result.Set("origin", url::Origin::Create(Portal()).Serialize());
+     ResolveJavascriptCallback(id, result);
+diff --git a/chrome/browser/ui/webui/aegis/link_account_handler.h b/chrome/browser/ui/webui/aegis/link_account_handler.h
+index 8458951f4a75f9550433d92e594dfc6bee5b1c88..cd9a9fc884225d24f8649016c6ef11b6d367ce36 100644
+--- a/chrome/browser/ui/webui/aegis/link_account_handler.h
++++ b/chrome/browser/ui/webui/aegis/link_account_handler.h
+@@ -11,8 +11,10 @@
+ namespace network {
+ class SimpleURLLoader;
+ }
++class Profile;
+ class LinkAccountHandler : public content::WebUIMessageHandler {
+  public:
++  static bool IsQuotaPageAvailable(Profile* profile);
+   LinkAccountHandler();
+   ~LinkAccountHandler() override;
+   void RegisterMessages() override;
+diff --git a/chrome/browser/ui/webui/aegis/link_session.cc b/chrome/browser/ui/webui/aegis/link_session.cc
+index 797117e3d64e0d49de1d4ce78d18b8a15bef199b..b5f5218d1bd374f7d52913078fd0071a0d82b2ee 100644
+--- a/chrome/browser/ui/webui/aegis/link_session.cc
++++ b/chrome/browser/ui/webui/aegis/link_session.cc
+@@ -17,7 +17,9 @@
+ #include "net/base/load_flags.h"
+ #include "services/network/public/cpp/resource_request.h"
+ #include "url/origin.h"
+-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/webui/aegis/link_account_core.h"
++#elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+ #include "chrome/browser/ui/webui/aegis/link_subscription.h"
+ #endif
+ 
+@@ -55,14 +57,18 @@ bool AcceptSession(Profile* profile, const base::DictValue& data) {
+   const auto* name = principal->FindString("display_name");
+   profile->GetPrefs()->SetString(kEmail, *email);
+   profile->GetPrefs()->SetString(kDisplayName, name ? *name : "");
+-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
++#if BUILDFLAG(IS_MAC)
++  SetAccountCoreSession(profile, *id);
++#elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+   SetProxyAccount(profile, *id);
+ #endif
+   return true;
+ }
+ 
+ void ClearSession(Profile* profile) {
+-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
++#if BUILDFLAG(IS_MAC)
++  SetAccountCoreSession(profile, "");
++#elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+   SetProxyAccount(profile, "");
+ #endif
+   profile->GetPrefs()->ClearPref(kEmail);
+diff --git a/chrome/browser/ui/webui/settings/settings_ui.cc b/chrome/browser/ui/webui/settings/settings_ui.cc
+index 88b4c8513c36a6ec4876b974dbb93f77d83f7c00..f74686f92340eb1ce0671e4bf1c99757018f549b 100644
+--- a/chrome/browser/ui/webui/settings/settings_ui.cc
++++ b/chrome/browser/ui/webui/settings/settings_ui.cc
+@@ -22,7 +22,7 @@
+ #include "base/values.h"
+ #include "build/branding_buildflags.h"
+ #include "build/build_config.h"
+-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
++#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
+ #include "chrome/browser/ui/webui/aegis/link_account_handler.h"
+ #endif
+ #include "chrome/browser/browser_features.h"
+@@ -303,9 +303,9 @@ SettingsUI::SettingsUI(content::WebUI* web_ui)
+   html_source->AddString("aegisAiDescription", chinese ? (traditional ? "助手、摘要、共用連線與模型池" : "助手、摘要、共用连接与模型池") : "Assistant, summaries, shared connection and model pool");
+   html_source->AddString("aegisDownloadsDescription", chinese ? (traditional ? "並行下載策略與種子新任務預設值" : "并行下载策略与种子新任务默认值") : "Parallel download policy and torrent task defaults");
+   html_source->AddString("aegisToolsDescription", chinese ? (traditional ? "本機 AI 工具連線、權限與連線狀態" : "本机 AI 工具连接、权限与连接状态") : "Local AI tool access, permissions and connection status");
+-  // 代理功能由 Windows x64 的本地订阅服务提供；普通设置搜索不发起账号请求。
+-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+-  const bool proxy_available = profile->IsRegularProfile() && !profile->IsOffTheRecord();
++  // Windows x64 提供本地订阅代理页；macOS (DEV/Alpha/Beta) 提供只读账号与额度视图（屏蔽节点调度）。
++#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
++  const bool proxy_available = LinkAccountHandler::IsQuotaPageAvailable(profile);
+   html_source->AddBoolean("aegisProxyAvailable", proxy_available);
+   if (proxy_available)
+     web_ui->AddMessageHandler(std::make_unique<LinkAccountHandler>());
+@@ -313,7 +313,11 @@ SettingsUI::SettingsUI(content::WebUI* web_ui)
+   html_source->AddBoolean("aegisProxyAvailable", false);
+ #endif
+   html_source->AddString("aegisScriptsTitle", chinese ? (traditional ? "使用者腳本管理員" : "用户脚本管理器") : "User script manager");
++#if BUILDFLAG(IS_MAC)
++  html_source->AddString("aegisProxyTitle", chinese ? (traditional ? "帳號與額度" : "账号与额度") : "Account and quota");
++#else
+   html_source->AddString("aegisProxyTitle", chinese ? (traditional ? "代理設定" : "代理设置") : "Proxy settings");
++#endif
+   html_source->AddString("aegisEnhancementsTitle", chinese ? (traditional ? "網站增強與腳本" : "网站增强与脚本") : "Website enhancements and scripts");
+   html_source->AddString("aegisReadingTitle", chinese ? (traditional ? "閱讀與 Markdown" : "阅读与 Markdown") : "Reading and Markdown");
+   html_source->AddString("aegisGesturesTitle", chinese ? (traditional ? "滑鼠手勢" : "鼠标手势") : "Mouse gestures");
+diff --git a/components/aegis_access/BUILD.gn b/components/aegis_access/BUILD.gn
+index 9ae7ce0ed90a9d7ce92998ac2bdae963480231e1..029e7c116b274b929eb441f987031a9c42a4bafa 100644
+--- a/components/aegis_access/BUILD.gn
++++ b/components/aegis_access/BUILD.gn
+@@ -51,6 +51,13 @@ source_set("access_inbound_preferences") {
+   ]
+ }
+ 
++source_set("access_link_portal_contract") {
++  sources = [
++    "access_link_portal_contract.cc",
++    "access_link_portal_contract.h",
++  ]
++}
++
+ source_set("access_prepared_listener") {
+   sources = [ "access_prepared_listener.cc", "access_prepared_listener.h" ]
+   deps = [ "//base" ]
+diff --git a/components/aegis_access/access_link_portal_contract.cc b/components/aegis_access/access_link_portal_contract.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..513270566b46f58c7304ce6b2ac459a9d001954c
+--- /dev/null
++++ b/components/aegis_access/access_link_portal_contract.cc
+@@ -0,0 +1,224 @@
++// Copyright 2026 GCSA
++#include "components/aegis_access/access_link_portal_contract.h"
++
++#include <algorithm>
++#include <set>
++
++namespace aegis_access {
++namespace {
++
++constexpr size_t kMaxDecimalDigits = 39;  // Full 128-bit unsigned range.
++constexpr size_t kMaxNodeIdLength = 13;
++constexpr size_t kMaxNodeNameLength = 512;
++constexpr size_t kMaxHostLength = 253;
++constexpr size_t kRealityPublicKeyLength = 43;
++constexpr size_t kMaxShortIdLength = 16;
++constexpr size_t kMaxMeasuredAtLength = 64;
++constexpr std::string_view kVisionSuffix = " · VLESS + REALITY + Vision";
++
++constexpr bool IsAsciiAlpha(char ch) {
++  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
++}
++
++constexpr bool IsAsciiDigit(char ch) {
++  return ch >= '0' && ch <= '9';
++}
++
++constexpr bool IsAsciiAlphaNum(char ch) {
++  return IsAsciiAlpha(ch) || IsAsciiDigit(ch);
++}
++
++constexpr bool IsAsciiHex(char ch) {
++  return IsAsciiDigit(ch) || (ch >= 'a' && ch <= 'f') ||
++         (ch >= 'A' && ch <= 'F');
++}
++
++bool IsCanonicalUnsignedDecimal(std::string_view value) {
++  if (value.empty() || value.size() > kMaxDecimalDigits) {
++    return false;
++  }
++  if (value.size() > 1 && value.front() == '0') {
++    return false;
++  }
++  return std::ranges::all_of(value, IsAsciiDigit);
++}
++
++int CompareCanonicalDecimals(std::string_view lhs, std::string_view rhs) {
++  if (lhs.size() != rhs.size()) {
++    return lhs.size() < rhs.size() ? -1 : 1;
++  }
++  if (lhs == rhs) {
++    return 0;
++  }
++  return lhs < rhs ? -1 : 1;
++}
++
++// Assumes lhs > rhs and both are canonical unsigned decimal strings.
++std::string SubtractCanonicalDecimals(std::string_view lhs,
++                                      std::string_view rhs) {
++  std::string reversed;
++  reversed.reserve(lhs.size());
++  int borrow = 0;
++  for (size_t idx = 0; idx < lhs.size(); ++idx) {
++    const int lhs_digit = lhs[lhs.size() - 1 - idx] - '0';
++    const int rhs_digit =
++        idx < rhs.size() ? (rhs[rhs.size() - 1 - idx] - '0') : 0;
++    int diff = lhs_digit - rhs_digit - borrow;
++    if (diff < 0) {
++      diff += 10;
++      borrow = 1;
++    } else {
++      borrow = 0;
++    }
++    reversed.push_back(static_cast<char>('0' + diff));
++  }
++  while (reversed.size() > 1 && reversed.back() == '0') {
++    reversed.pop_back();
++  }
++  std::ranges::reverse(reversed);
++  return reversed;
++}
++
++bool IsValidSafeDisplayName(std::string_view name) {
++  if (name.empty() || name.size() > kMaxNodeNameLength) {
++    return false;
++  }
++  return std::ranges::all_of(name, [](unsigned char ch) {
++    return ch >= 0x20 && ch != 0x7F;
++  });
++}
++
++bool IsValidHostChars(std::string_view host, bool allow_colon) {
++  if (host.empty() || host.size() > kMaxHostLength) {
++    return false;
++  }
++  return std::ranges::all_of(host, [allow_colon](char ch) {
++    return IsAsciiAlphaNum(ch) || ch == '.' || ch == '-' ||
++           (allow_colon && ch == ':');
++  });
++}
++
++bool IsValidRfcUuid(std::string_view value) {
++  if (value.size() != 36) {
++    return false;
++  }
++  for (size_t i = 0; i < value.size(); ++i) {
++    if (i == 8 || i == 13 || i == 18 || i == 23) {
++      if (value[i] != '-') {
++        return false;
++      }
++    } else if (!IsAsciiHex(value[i])) {
++      return false;
++    }
++  }
++  return true;
++}
++
++}  // namespace
++
++std::optional<PortalSubscriptionUsage> ValidatePortalSubscriptionUsage(
++    std::optional<std::string_view> quota_bytes,
++    std::optional<std::string_view> used_bytes,
++    std::optional<std::string_view> remaining_bytes,
++    std::optional<std::string_view> usage_measured_at) {
++  if (!quota_bytes || !used_bytes || !remaining_bytes ||
++      !IsCanonicalUnsignedDecimal(*quota_bytes) ||
++      !IsCanonicalUnsignedDecimal(*used_bytes) ||
++      !IsCanonicalUnsignedDecimal(*remaining_bytes)) {
++    return std::nullopt;
++  }
++
++  const std::string expected_remaining =
++      CompareCanonicalDecimals(*quota_bytes, *used_bytes) > 0
++          ? SubtractCanonicalDecimals(*quota_bytes, *used_bytes)
++          : std::string("0");
++  if (*remaining_bytes != expected_remaining) {
++    return std::nullopt;
++  }
++
++  std::string measured;
++  if (usage_measured_at && !usage_measured_at->empty()) {
++    if (usage_measured_at->size() > kMaxMeasuredAtLength ||
++        !std::ranges::all_of(*usage_measured_at, [](unsigned char ch) {
++          return ch >= 0x21 && ch <= 0x7E;
++        })) {
++      return std::nullopt;
++    }
++    measured.assign(*usage_measured_at);
++  }
++
++  return PortalSubscriptionUsage{
++      .quota_bytes = std::string(*quota_bytes),
++      .used_bytes = std::string(*used_bytes),
++      .remaining_bytes = std::string(*remaining_bytes),
++      .usage_measured_at = std::move(measured),
++  };
++}
++
++std::optional<ValidatedPortalProxyNode> ValidatePortalProxyNode(
++    const PortalProxyNodeInput& input) {
++  if (input.id.empty() || input.id.size() > kMaxNodeIdLength ||
++      !std::ranges::all_of(input.id, IsAsciiAlphaNum) ||
++      !IsValidSafeDisplayName(input.name) ||
++      !IsValidHostChars(input.host, /*allow_colon=*/true) ||
++      !IsValidHostChars(input.server_name, /*allow_colon=*/false) ||
++      input.public_key.size() != kRealityPublicKeyLength ||
++      !std::ranges::all_of(input.public_key,
++                           [](char ch) {
++                             return IsAsciiAlphaNum(ch) || ch == '-' ||
++                                    ch == '_';
++                           }) ||
++      !input.has_short_id || input.short_id.size() > kMaxShortIdLength ||
++      (input.short_id.size() % 2) != 0 ||
++      !std::ranges::all_of(input.short_id, IsAsciiHex) ||
++      !IsValidRfcUuid(input.uuid) || input.port <= 0 || input.port > 65535) {
++    return std::nullopt;
++  }
++
++  std::string display_name = input.name;
++  if (display_name.ends_with(kVisionSuffix) &&
++      display_name.size() > kVisionSuffix.size()) {
++    display_name.resize(display_name.size() - kVisionSuffix.size());
++  }
++
++  // Every serialized string field (host, port, uuid, public_key, server_name,
++  // short_id) is strictly restricted to [A-Za-z0-9._:-], preventing any JSON
++  // syntax, path, or multi-outbound injection.
++  std::string outbound_json =
++      "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"vnext\":[{"
++      "\"address\":\"" +
++      input.host + "\",\"port\":" + std::to_string(input.port) +
++      ",\"users\":[{\"encryption\":\"none\",\"flow\":\"xtls-rprx-vision\","
++      "\"id\":\"" +
++      input.uuid +
++      "\"}]}]},\"streamSettings\":{\"network\":\"tcp\",\"realitySettings\":{"
++      "\"fingerprint\":\"chrome\",\"publicKey\":\"" +
++      input.public_key + "\",\"serverName\":\"" + input.server_name +
++      "\",\"shortId\":\"" + input.short_id +
++      "\"},\"security\":\"reality\"}}]}";
++
++  return ValidatedPortalProxyNode{
++      .node_id = "@node:" + input.id,
++      .display_name = std::move(display_name),
++      .host = input.host,
++      .port = static_cast<uint16_t>(input.port),
++      .outbound_json = std::move(outbound_json),
++  };
++}
++
++std::optional<std::vector<ValidatedPortalProxyNode>> ValidatePortalProxyCatalog(
++    const std::vector<PortalProxyNodeInput>& rows) {
++  std::vector<ValidatedPortalProxyNode> validated;
++  validated.reserve(rows.size());
++  std::set<std::string> seen_ids;
++  for (const auto& row : rows) {
++    auto node = ValidatePortalProxyNode(row);
++    if (!node || !seen_ids.insert(node->node_id).second) {
++      return std::nullopt;
++    }
++    validated.push_back(std::move(*node));
++  }
++  return validated;
++}
++
++}  // namespace aegis_access
+diff --git a/components/aegis_access/access_link_portal_contract.h b/components/aegis_access/access_link_portal_contract.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..89046cff07e1d80ebbfa6dbfc3bf6e23d700d73e
+--- /dev/null
++++ b/components/aegis_access/access_link_portal_contract.h
+@@ -0,0 +1,72 @@
++// Copyright 2026 GCSA
++#ifndef COMPONENTS_AEGIS_ACCESS_ACCESS_LINK_PORTAL_CONTRACT_H_
++#define COMPONENTS_AEGIS_ACCESS_ACCESS_LINK_PORTAL_CONTRACT_H_
++
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace aegis_access {
++
++// Canonical read-only byte counters returned by /api/v1/me/subscription.
++// Byte values are canonical non-negative decimal strings (may exceed 2^53)
++// satisfying remaining_bytes == max(0, quota_bytes - used_bytes).
++struct PortalSubscriptionUsage {
++  std::string quota_bytes;
++  std::string used_bytes;
++  std::string remaining_bytes;
++  std::string usage_measured_at;
++
++  bool operator==(const PortalSubscriptionUsage&) const = default;
++};
++
++struct PortalProxyNodeInput {
++  std::string id;
++  std::string name;
++  std::string host;
++  int port = 0;
++  std::string server_name;
++  std::string public_key;
++  bool has_short_id = false;
++  std::string short_id;
++  std::string uuid;
++};
++
++struct ValidatedPortalProxyNode {
++  std::string node_id;        // "@node:" + id
++  std::string display_name;   // display label without protocol suffix
++  std::string host;
++  uint16_t port = 0;
++  std::string outbound_json;  // locked Xray v26.11.9 VLESS REALITY Vision JSON
++
++  bool operator==(const ValidatedPortalProxyNode&) const = default;
++};
++
++// Validates optional byte-counter fields on /api/v1/me/subscription.
++// Returns std::nullopt when any required byte field is absent, malformed, or
++// inconsistent with remaining == max(0, quota - used), so callers omit the
++// whole usage group and render "—" without affecting plan metadata or routing.
++std::optional<PortalSubscriptionUsage> ValidatePortalSubscriptionUsage(
++    std::optional<std::string_view> quota_bytes,
++    std::optional<std::string_view> used_bytes,
++    std::optional<std::string_view> remaining_bytes,
++    std::optional<std::string_view> usage_measured_at = std::nullopt);
++
++// Validates a single node row from /api/v1/me/browser-proxies against the
++// strict field allowlist and builds a single-outbound Xray v26.11.9 VLESS TCP
++// REALITY Vision configuration. Never accepts raw JSON configs, executable
++// paths, or routing rules from the server.
++std::optional<ValidatedPortalProxyNode> ValidatePortalProxyNode(
++    const PortalProxyNodeInput& input);
++
++// Validates an entire /api/v1/me/browser-proxies node catalog in server order.
++// Rejects the entire catalog (returns std::nullopt) if any row fails validation
++// or if duplicate node IDs appear.
++std::optional<std::vector<ValidatedPortalProxyNode>> ValidatePortalProxyCatalog(
++    const std::vector<PortalProxyNodeInput>& rows);
++
++}  // namespace aegis_access
++
++#endif  // COMPONENTS_AEGIS_ACCESS_ACCESS_LINK_PORTAL_CONTRACT_H_
+diff --git a/components/aegis_access/access_link_portal_contract_test.cc b/components/aegis_access/access_link_portal_contract_test.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..0dd6e5a034d900521664a5a95d35e794f3dd7de6
+--- /dev/null
++++ b/components/aegis_access/access_link_portal_contract_test.cc
+@@ -0,0 +1,143 @@
++// Copyright 2026 GCSA
++#include "components/aegis_access/access_link_portal_contract.h"
++
++#include <cstdlib>
++#include <iostream>
++#include <string>
++
++namespace {
++
++int g_failures = 0;
++
++void Expect(bool condition, const char* message) {
++  if (!condition) {
++    ++g_failures;
++    std::cerr << "FAIL: " << message << '\n';
++  }
++}
++
++aegis_access::PortalProxyNodeInput ValidNodeSample() {
++  return aegis_access::PortalProxyNodeInput{
++      .id = "hk01",
++      .name = "Hong Kong 01 · VLESS + REALITY + Vision",
++      .host = "edge-hk01.example.net",
++      .port = 443,
++      .server_name = "sni.example.net",
++      .public_key = "0123456789abcdefghijklmnopqrstuvwxyzABCDE_-",
++      .has_short_id = true,
++      .short_id = "0a1b2c3d",
++      .uuid = "550e8400-e29b-41d4-a716-446655440000",
++  };
++}
++
++void TestSubscriptionUsageValidation() {
++  // Exact 64-bit / > 2^53 arithmetic.
++  const auto valid = aegis_access::ValidatePortalSubscriptionUsage(
++      "9007199254741037", "9007199254740997", "40", "2026-12-08T01:30:00Z");
++  Expect(valid.has_value(), "valid large decimal counters must succeed");
++  if (valid) {
++    Expect(valid->quota_bytes == "9007199254741037", "quota preserved");
++    Expect(valid->used_bytes == "9007199254740997", "used preserved");
++    Expect(valid->remaining_bytes == "40", "remaining preserved");
++    Expect(valid->usage_measured_at == "2026-12-08T01:30:00Z",
++           "measured timestamp preserved");
++  }
++
++  // Overage clamps remaining to "0".
++  const auto exhausted = aegis_access::ValidatePortalSubscriptionUsage(
++      "107374182400", "107374182999", "0");
++  Expect(exhausted.has_value(), "exhausted overage with remaining 0 succeeds");
++
++  // Missing, non-canonical, or inconsistent remaining must fail closed (omitted).
++  Expect(!aegis_access::ValidatePortalSubscriptionUsage(
++              std::nullopt, "0", "0")
++              .has_value(),
++         "missing quota rejected");
++  Expect(!aegis_access::ValidatePortalSubscriptionUsage(
++              "100", "20", "79")
++              .has_value(),
++         "inconsistent remaining rejected");
++  Expect(!aegis_access::ValidatePortalSubscriptionUsage(
++              "0100", "20", "80")
++              .has_value(),
++         "leading zero rejected");
++  Expect(!aegis_access::ValidatePortalSubscriptionUsage(
++              "100", "-1", "101")
++              .has_value(),
++         "negative number rejected");
++  Expect(!aegis_access::ValidatePortalSubscriptionUsage(
++              "100", "20", "80", "2026-12-08\nmalicious")
++              .has_value(),
++         "control char in measured timestamp rejected");
++}
++
++void TestNodeAndCatalogValidation() {
++  const auto base = ValidNodeSample();
++  const auto parsed = aegis_access::ValidatePortalProxyNode(base);
++  Expect(parsed.has_value(), "valid node sample must parse");
++  if (parsed) {
++    Expect(parsed->node_id == "@node:hk01", "prefixed node_id");
++    Expect(parsed->display_name == "Hong Kong 01",
++           "strips VLESS + REALITY + Vision suffix");
++    Expect(parsed->outbound_json.find("\"protocol\":\"vless\"") !=
++               std::string::npos,
++           "produces vless outbound");
++    Expect(parsed->outbound_json.find("\"flow\":\"xtls-rprx-vision\"") !=
++               std::string::npos,
++           "produces xtls-rprx-vision flow");
++    Expect(parsed->outbound_json.find("Hong Kong") == std::string::npos,
++           "display name never enters Xray config JSON");
++  }
++
++  // Injection / malformed field tests.
++  auto bad_host = base;
++  bad_host.host = "edge.example.net\",\"inbounds\":[{}]";
++  Expect(!aegis_access::ValidatePortalProxyNode(bad_host).has_value(),
++         "JSON injection in host rejected");
++
++  auto bad_id = base;
++  bad_id.id = "../etc";
++  Expect(!aegis_access::ValidatePortalProxyNode(bad_id).has_value(),
++         "non-alphanumeric id rejected");
++
++  auto bad_sid = base;
++  bad_sid.short_id = "abc";  // odd hex length
++  Expect(!aegis_access::ValidatePortalProxyNode(bad_sid).has_value(),
++         "odd short_id rejected");
++
++  auto missing_sid = base;
++  missing_sid.has_short_id = false;
++  Expect(!aegis_access::ValidatePortalProxyNode(missing_sid).has_value(),
++         "missing short_id field rejected");
++
++  auto second = base;
++  second.id = "sg02";
++  second.name = "Singapore 02";
++  second.host = "2001:db8::1";
++  const auto catalog =
++      aegis_access::ValidatePortalProxyCatalog({base, second});
++  Expect(catalog.has_value() && catalog->size() == 2,
++         "ordered valid catalog succeeds");
++  if (catalog) {
++    Expect((*catalog)[0].node_id == "@node:hk01" &&
++               (*catalog)[1].node_id == "@node:sg02",
++           "preserves server order");
++  }
++
++  // Duplicate ID or one bad row must reject the entire catalog!
++  Expect(!aegis_access::ValidatePortalProxyCatalog({base, base}).has_value(),
++         "duplicate node id rejects entire catalog");
++  Expect(!aegis_access::ValidatePortalProxyCatalog({base, bad_host}).has_value(),
++         "any invalid row rejects entire catalog");
++  const auto empty_catalog = aegis_access::ValidatePortalProxyCatalog({});
++  Expect(empty_catalog.has_value() && empty_catalog->empty(),
++         "empty catalog is valid (no active nodes)");
++}
++
++}  // namespace
++
++int main() {
++  TestSubscriptionUsageValidation();
++  TestNodeAndCatalogValidation();
++  return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
++}
+diff --git a/components/aegis_access/access_options_capability.h b/components/aegis_access/access_options_capability.h
+index 2f8990620b6088adfd3c10149a5ad449697d389f..84aba9b0674b3c9ed95cb7264ed85a3230b572e5 100644
+--- a/components/aegis_access/access_options_capability.h
++++ b/components/aegis_access/access_options_capability.h
+@@ -100,5 +100,28 @@ inline bool CanUseFixedHttpsProxy(const AccessBuildIdentity& identity,
+   }
+   return true;
+ }
++
++// v1 Account & Website Acceleration rollout is gated to DEV, Alpha, and Beta
++// channels for testing; Stable/Release builds (including unbranded official
++// Release builds where dev_local_node_allowed is false) and conflicted build
++// identities fail closed.
++inline bool CanUseAccountAccelerationInBeta(const AccessBuildIdentity& identity,
++                                            bool dev_local_node_allowed) {
++  if (identity.conflict ||
++      identity.product == AccessProductChannel::kStable ||
++      identity.channel == ChannelNamespace::kRelease ||
++      identity.channel == ChannelNamespace::kInvalid) {
++    return false;
++  }
++  if (identity.channel == ChannelNamespace::kAlpha ||
++      identity.channel == ChannelNamespace::kBeta) {
++    return true;
++  }
++  if (identity.channel == ChannelNamespace::kDev) {
++    return identity.product == AccessProductChannel::kDebug ||
++           dev_local_node_allowed;
++  }
++  return false;
++}
+ }  // namespace aegis_access
+ #endif
+diff --git a/components/aegis_access/access_options_capability_test.cc b/components/aegis_access/access_options_capability_test.cc
+index 415bc791404e78fbc5603298d3fabc53d113b1e7..a0dc2685f6f7bac9e26f240688ec231f80eea8a1 100644
+--- a/components/aegis_access/access_options_capability_test.cc
++++ b/components/aegis_access/access_options_capability_test.cc
+@@ -64,6 +64,18 @@ int main() {
+             assert(CanUseFixedHttpsProxy(identity, dev_local_allowed) ==
+                    fixed_https_expected);
+             ++checks;
++            const bool beta_rollout_expected =
++                !identity.conflict &&
++                product != AccessProductChannel::kStable &&
++                (identity.channel == ChannelNamespace::kAlpha ||
++                 identity.channel == ChannelNamespace::kBeta ||
++                 (identity.channel == ChannelNamespace::kDev &&
++                  (product == AccessProductChannel::kDebug ||
++                   dev_local_allowed)));
++            assert(CanUseAccountAccelerationInBeta(identity,
++                                                   dev_local_allowed) ==
++                   beta_rollout_expected);
++            ++checks;
+           }
+           if (product == AccessProductChannel::kUnknown) {
+             const auto expected = browser == BrowserReleaseChannel::kUnknown &&
+-- 
+2.54.0 (Apple Git-157)
+

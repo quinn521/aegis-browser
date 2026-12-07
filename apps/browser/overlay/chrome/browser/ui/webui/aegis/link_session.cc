@@ -17,7 +17,9 @@
 #include "net/base/load_flags.h"
 #include "services/network/public/cpp/resource_request.h"
 #include "url/origin.h"
-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+#if BUILDFLAG(IS_MAC)
+#include "chrome/browser/ui/webui/aegis/link_account_core.h"
+#elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
 #include "chrome/browser/ui/webui/aegis/link_subscription.h"
 #endif
 
@@ -55,14 +57,18 @@ bool AcceptSession(Profile* profile, const base::DictValue& data) {
   const auto* name = principal->FindString("display_name");
   profile->GetPrefs()->SetString(kEmail, *email);
   profile->GetPrefs()->SetString(kDisplayName, name ? *name : "");
-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+#if BUILDFLAG(IS_MAC)
+  SetAccountCoreSession(profile, *id);
+#elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
   SetProxyAccount(profile, *id);
 #endif
   return true;
 }
 
 void ClearSession(Profile* profile) {
-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+#if BUILDFLAG(IS_MAC)
+  SetAccountCoreSession(profile, "");
+#elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
   SetProxyAccount(profile, "");
 #endif
   profile->GetPrefs()->ClearPref(kEmail);

@@ -647,3 +647,4 @@
 0647-feat-access-macos-in-bundle-helpers-xray.patch
 0648-fix-access-lockdown-fixed-https-to-dev-alpha.patch
 0649-feat-access-persist-site-binding-contract-and-core-id.patch
+0650-feat-access-macos-headless-link-account-quota.patch

@@ -47,9 +47,12 @@ if (!is_android) {
       "//services/network/public/mojom",
       "//url",
     ]
-    # Windows 的订阅绑定和头像使用同一份已验证的身份。
+    # 桌面端的订阅与节点目录绑定和头像使用同一份已验证的身份。
     if (is_win && current_cpu == "x64") {
       deps += [ ":link_subscription" ]
+    }
+    if (is_mac || (is_win && current_cpu == "x64")) {
+      deps += [ ":link_account_core" ]
     }
   }
 
@@ -88,6 +91,33 @@ if (!is_android) {
       "--portal=$aegis_link_portal",
       "--output=" + rebase_path(outputs[0], root_build_dir),
     ]
+  }
+}
+
+# 无 UI 的门户账号会话栅栏、额度摘要校验与节点目录白名单核验核心。
+if (is_mac || (is_win && current_cpu == "x64")) {
+  source_set("link_account_core") {
+    sources = [
+      "link_account_core.cc",
+      "link_account_core.h",
+    ]
+    public_deps = [ "//components/aegis_access:access_link_portal_contract" ]
+    deps = [
+      ":link_configuration",
+      "//base",
+      "//chrome/browser/profiles:profile",
+      "//chrome/common/aegis",
+      "//components/prefs",
+      "//content/public/browser",
+      "//mojo/public/cpp/bindings",
+      "//net",
+      "//services/network/public/cpp",
+      "//services/network/public/mojom",
+      "//url",
+    ]
+    if (is_mac) {
+      deps += [ "//chrome/browser/aegis/access:access_build_channel" ]
+    }
   }
 }
 
@@ -166,6 +196,9 @@ source_set("aegis") {
   }
   if (is_win && current_cpu == "x64") {
     deps += [ ":link_subscription" ]
+  }
+  if (is_mac || (is_win && current_cpu == "x64")) {
+    deps += [ ":link_account_core" ]
   }
   if (!is_android) {
     sources += [
