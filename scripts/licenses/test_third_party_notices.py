@@ -624,9 +624,12 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             with patch.object(notices, "read", side_effect=read_fixture), \
                     patch.object(notices, "verify_framework_xray_codesign", side_effect=fake_codesign):
                 notices.main(["install-macos", "--allow-signed-xray", str(app)])
-            self.assertEqual(len(captured), 1)
+                notices.main(["install-macos", str(app), "--allow-signed-xray"])
+            self.assertEqual(len(captured), 2)
             self.assertEqual(captured[0][:2], (version_dir.resolve(), binary.resolve()))
+            self.assertEqual(captured[1][:2], (version_dir.resolve(), binary.resolve()))
             self.assertIsNone(captured[0][2])
+            self.assertIsNone(captured[1][2])
 
             # With explicit local identity + team, CLI constructs anchored Apple requirement.
             captured.clear()

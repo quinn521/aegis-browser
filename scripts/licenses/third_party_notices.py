@@ -696,7 +696,7 @@ def main(argv=None):
                         help="40-hex leaf certificate SHA-1 fingerprint for --allow-signed-xray")
     parser.add_argument("--signing-team", default=None,
                         help="10-character Apple Team ID for --allow-signed-xray")
-    args = parser.parse_args(argv)
+    args = parser.parse_intermixed_args(argv)
     if args.operation != "install-macos" and (
         args.allow_signed_xray or args.signing_identity is not None or args.signing_team is not None
     ):
