@@ -1067,6 +1067,10 @@ class AccessWebSocketPreparation
       return;
     }
 
+    const auto is_valid_strict_group = [](const std::string& group) {
+      return group.starts_with("fixed-https:") ||
+             AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
+    };
     const auto match =
         MatchPagePolicy(profile_.get(), *canonical.context, *policy,
                         required_source);
@@ -1074,7 +1078,7 @@ class AccessWebSocketPreparation
     if (disposition == MatchedPolicyDisposition::kBlock ||
         (!required_source.is_empty() &&
          (disposition != MatchedPolicyDisposition::kProxy ||
-          !match.effective_proxy_group_id.starts_with("fixed-https:")))) {
+          !is_valid_strict_group(match.effective_proxy_group_id)))) {
       Finish(net::ERR_BLOCKED_BY_CLIENT);
       return;
     }
@@ -1163,6 +1167,10 @@ class AccessWebSocketPreparation
       return;
     }
 
+    const auto is_valid_strict_group = [](const std::string& group) {
+      return group.starts_with("fixed-https:") ||
+             AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
+    };
     const auto match =
         MatchPagePolicy(profile_.get(), *canonical.context, *policy,
                         required_source);
@@ -1170,7 +1178,7 @@ class AccessWebSocketPreparation
     if (disposition == MatchedPolicyDisposition::kBlock ||
         (!required_source.is_empty() &&
          (disposition != MatchedPolicyDisposition::kProxy ||
-          !match.effective_proxy_group_id.starts_with("fixed-https:")))) {
+          !is_valid_strict_group(match.effective_proxy_group_id)))) {
       Finish(net::ERR_BLOCKED_BY_CLIENT);
       return;
     }

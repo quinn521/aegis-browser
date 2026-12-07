@@ -72,7 +72,7 @@ index a87cfba6abd82abf06978f6beaec5e94c802b9cc..2e172c2d5dbb7794d2c15936258e9dbf
    EXPECT_TRUE(HasDestinationRedactor(values, "192.0.2.1"));
  
 diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
-index 3153abb6526099d444d64dd464b78f2ec3cd8006..8e7794e7ce4341e7933bd2160c7ef3c9bd1cbf6d 100644
+index 8607f20b4d60c5de60f01177f863205518685932..a4d4e7e05e6463b7e357e64bdf9844e022d21589 100644
 --- a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
 +++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
 @@ -353,28 +353,24 @@ class PendingDocumentFactory : public content::WebContentsObserver {
@@ -242,7 +242,7 @@ index 3153abb6526099d444d64dd464b78f2ec3cd8006..8e7794e7ce4341e7933bd2160c7ef3c9
      hsts_deadline_.Stop();
      if (!CanDispatch()) {
        Finish(net::ERR_NETWORK_CHANGED);
-@@ -1046,7 +1067,8 @@ class AccessWebSocketPreparation
+@@ -1050,7 +1071,8 @@ class AccessWebSocketPreparation
        controller->EnsureLocalCoreForRequest(
            metadata_.owner, group,
            base::BindOnce(&AccessWebSocketPreparation::OnCoreReady,
@@ -252,7 +252,7 @@ index 3153abb6526099d444d64dd464b78f2ec3cd8006..8e7794e7ce4341e7933bd2160c7ef3c9
        return;
      }
      PublishPolicy(policy->policy_generation);
-@@ -1082,7 +1104,7 @@ class AccessWebSocketPreparation
+@@ -1086,7 +1108,7 @@ class AccessWebSocketPreparation
      transport->PublishPrivatePolicy(
          *policy, *common,
          base::BindOnce(&AccessWebSocketPreparation::OnPolicyAcknowledged,
@@ -261,7 +261,7 @@ index 3153abb6526099d444d64dd464b78f2ec3cd8006..8e7794e7ce4341e7933bd2160c7ef3c9
    }
  
    void OnPolicyAcknowledged(const aegis_access::GenerationTuple& expected,
-@@ -1237,22 +1259,59 @@ class AccessWebSocketPreparation
+@@ -1245,22 +1267,59 @@ class AccessWebSocketPreparation
  
    void Finish(int error,
                network::mojom::AegisAccessWebSocketRoutePtr route = nullptr) {
@@ -325,7 +325,7 @@ index 3153abb6526099d444d64dd464b78f2ec3cd8006..8e7794e7ce4341e7933bd2160c7ef3c9
  }  // namespace
  
  // static
-@@ -1260,6 +1319,7 @@ void AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
+@@ -1268,6 +1327,7 @@ void AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
      content::RenderProcessHost& process,
      content::RenderFrameHost* creator_frame,
      const GURL& url,
@@ -333,7 +333,7 @@ index 3153abb6526099d444d64dd464b78f2ec3cd8006..8e7794e7ce4341e7933bd2160c7ef3c9
      SocketRouteCallback callback) {
    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
    auto* profile = Profile::FromBrowserContext(process.GetBrowserContext());
-@@ -1293,19 +1353,27 @@ void AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
+@@ -1301,19 +1361,27 @@ void AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
        partition_metadata.metadata = std::move(metadata);
      document = creator_frame->GetWeakDocumentPtr();
    }

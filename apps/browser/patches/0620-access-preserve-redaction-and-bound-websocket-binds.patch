@@ -96,7 +96,7 @@ index 2e172c2d5dbb7794d2c15936258e9dbf9eff7a06..6fcff9df537c22cc4e0e860c17915c9a
          "tcp:[2001:db8::7]:443", "private.example:443", "tcp:192.0.2.1:443",
          "tcp:[::ffff:c000:202]:443", "target-secret.example:443",
 diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
-index 8e7794e7ce4341e7933bd2160c7ef3c9bd1cbf6d..bb1e148971a11e95d9a56515d58664d29782acae 100644
+index a4d4e7e05e6463b7e357e64bdf9844e022d21589..1a41531fb8b4e07df70b78d6e13399f2c14f126a 100644
 --- a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
 +++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
 @@ -371,6 +371,21 @@ class BrowserContextData : public base::SupportsUserData::Data {
@@ -154,7 +154,7 @@ index 8e7794e7ce4341e7933bd2160c7ef3c9bd1cbf6d..bb1e148971a11e95d9a56515d58664d2
      auto* process = CurrentProcess();
      if (!context || !process || !CanDispatch()) {
        Finish(net::ERR_NETWORK_CHANGED);
-@@ -1289,7 +1314,6 @@ bool BrowserContextData::ReserveWebSocketPreparation(
+@@ -1297,7 +1322,6 @@ bool BrowserContextData::ReserveWebSocketPreparation(
      Profile* profile,
      scoped_refptr<AccessWebSocketPreparation> preparation) {
    auto& pending = GetOrCreate(profile)->pending_websocket_preparations_;

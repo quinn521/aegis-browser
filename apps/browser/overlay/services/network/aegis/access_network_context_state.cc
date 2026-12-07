@@ -154,7 +154,8 @@ AccessNetworkContextState::CreateWebSocketRoute(
   auto state = AccessRequestRouteState::Create(
       registry_->GetWeakPtr(), std::move(metadata), url, "GET",
       std::move(expected), net_error);
-  if (requires_site_proxy && (!state || !state->uses_fixed_https_route())) {
+  if (requires_site_proxy &&
+      (!state || !state->uses_managed_route() || !state->IsCurrentRouteLive())) {
     set_error(net::ERR_BLOCKED_BY_CLIENT);
     return nullptr;
   }
