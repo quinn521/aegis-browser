@@ -657,10 +657,10 @@ index 959c9aa2e215efad7b55e0b417860d72e27f6b2d..ce49c541e8784a654180fd0af8851684
  }  // namespace
  }  // namespace aegis::access
 diff --git a/chrome/browser/aegis/access/access_local_core_manager.cc b/chrome/browser/aegis/access/access_local_core_manager.cc
-index df866055c937b095469cd006c45aba72a227bb76..1b0fdda5a68b7078c30726c3d79c6c7eb89f90d1 100644
+index 56968b2ce42378152d939f078eb5c0e1208207d7..c9c226f3da69edb5db5c66ff47fa4f4c7fa91bbc 100644
 --- a/chrome/browser/aegis/access/access_local_core_manager.cc
 +++ b/chrome/browser/aegis/access/access_local_core_manager.cc
-@@ -5,6 +5,7 @@
+@@ -6,6 +6,7 @@
  #include <array>
  #include <atomic>
  #include <cerrno>
@@ -668,7 +668,7 @@ index df866055c937b095469cd006c45aba72a227bb76..1b0fdda5a68b7078c30726c3d79c6c7e
  #include <vector>
  
  #include "base/barrier_closure.h"
-@@ -87,40 +88,92 @@ std::optional<AccessLocalCoreInput> ResolveAccessLocalCoreInput() {
+@@ -89,40 +90,92 @@ std::optional<AccessLocalCoreInput> ResolveAccessLocalCoreInput() {
  #endif
  }
  #if BUILDFLAG(IS_MAC)
