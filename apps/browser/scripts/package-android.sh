@@ -15,8 +15,8 @@ umask "$(printf '%04o' "$(( $(umask) | 0022 ))")"
 
 SRC="${CHROMIUM_SRC:-$CHROMIUM_ROOT/src}"
 requested_src="$SRC"
-VERSION="$(python3 -ISB -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT_DIR/ci-pins/android.json")"
-APP_VERSION="${AEGIS_PACKAGE_VERSION:-0.1.0}"
+versions="$(python3 -ISB "$ROOT_DIR/scripts/verify-build-source.py" --android-package-inputs versions)"
+read -r VERSION APP_VERSION <<< "$versions"
 DIST_ROOT="${DIST_DIR:-$ROOT_DIR/dist}"
 
 safe_path_component() {
@@ -24,8 +24,13 @@ safe_path_component() {
   [[ "$value" =~ ^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]] && \
     [[ "$value" != *..* ]]
 }
-if ! safe_path_component "$VERSION" || ! safe_path_component "$APP_VERSION"; then
+if ! safe_path_component "$VERSION" || ! safe_path_component "$APP_VERSION" || \
+   ! safe_path_component "${AEGIS_PACKAGE_VERSION:-$APP_VERSION}"; then
   echo "Unsafe Android package version path component." >&2
+  exit 1
+fi
+if [[ "${AEGIS_PACKAGE_VERSION:-$APP_VERSION}" != "$APP_VERSION" ]]; then
+  echo "指定的打包版本与 Android 实际产品版本不一致。" >&2
   exit 1
 fi
 if [[ ! -d "$SRC" || -L "$SRC" ]]; then

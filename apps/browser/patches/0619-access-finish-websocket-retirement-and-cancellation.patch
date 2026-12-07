@@ -4,17 +4,17 @@ Date: Wed, 2 Dec 2026 06:17:47 +0800
 Subject: [PATCH] Retire protected WebSockets before releasing Access routes
 
 ---
- .../browser/aegis/access/access_core_log.cc   |  19 +--
- .../aegis/access/access_core_log_unittest.cc  |   3 +
- .../access_proxying_url_loader_factory.cc     | 150 +++++++++++++-----
- .../access_proxying_url_loader_factory.h      |   4 +
- ...proxying_url_loader_factory_browsertest.cc |  25 +++
- .../browser/chrome_content_browser_client.cc  |   5 +-
- .../browser/chrome_content_browser_client.h   |   1 +
- .../websockets/websocket_connector_impl.cc    |   3 +-
- .../public/browser/content_browser_client.cc  |   1 +
- .../public/browser/content_browser_client.h   |   1 +
- services/network/network_context.cc           |   3 +
+ chrome/browser/aegis/access/access_core_log.cc     |  19 +--
+ .../aegis/access/access_core_log_unittest.cc       |   3 +
+ .../access/access_proxying_url_loader_factory.cc   | 150 +++++++++++++++------
+ .../access/access_proxying_url_loader_factory.h    |   4 +
+ ...cess_proxying_url_loader_factory_browsertest.cc |  25 ++++
+ chrome/browser/chrome_content_browser_client.cc    |   5 +-
+ chrome/browser/chrome_content_browser_client.h     |   1 +
+ .../browser/websockets/websocket_connector_impl.cc |   3 +-
+ content/public/browser/content_browser_client.cc   |   1 +
+ content/public/browser/content_browser_client.h    |   1 +
+ services/network/network_context.cc                |   3 +
  11 files changed, 162 insertions(+), 53 deletions(-)
 
 diff --git a/chrome/browser/aegis/access/access_core_log.cc b/chrome/browser/aegis/access/access_core_log.cc
@@ -72,10 +72,10 @@ index a87cfba6abd82abf06978f6beaec5e94c802b9cc..2e172c2d5dbb7794d2c15936258e9dbf
    EXPECT_TRUE(HasDestinationRedactor(values, "192.0.2.1"));
  
 diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
-index fa29516b4f6abf45056d998e9bfe27aba329d886..24595f20d87618332e82baa795d42f5dd3f341b2 100644
+index 8607f20b4d60c5de60f01177f863205518685932..a4d4e7e05e6463b7e357e64bdf9844e022d21589 100644
 --- a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
 +++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
-@@ -338,28 +338,24 @@ class PendingDocumentFactory : public content::WebContentsObserver {
+@@ -353,28 +353,24 @@ class PendingDocumentFactory : public content::WebContentsObserver {
    CompletionCallback on_complete_;
  };
  
@@ -116,7 +116,7 @@ index fa29516b4f6abf45056d998e9bfe27aba329d886..24595f20d87618332e82baa795d42f5d
    static void RequestWebSocketClose(
        Profile* profile,
        const std::string& id,
-@@ -444,7 +440,7 @@ class BrowserContextData : public base::SupportsUserData::Data {
+@@ -465,7 +461,7 @@ class BrowserContextData : public base::SupportsUserData::Data {
    }
  
   private:
@@ -125,7 +125,7 @@ index fa29516b4f6abf45056d998e9bfe27aba329d886..24595f20d87618332e82baa795d42f5d
    static BrowserContextData* GetOrCreate(Profile* profile) {
      auto* self = static_cast<BrowserContextData*>(profile->GetUserData(kBrowserContextDataKey));
      if (!self) {
-@@ -605,7 +601,9 @@ class BrowserContextData : public base::SupportsUserData::Data {
+@@ -629,7 +625,9 @@ class BrowserContextData : public base::SupportsUserData::Data {
    std::map<uint64_t, std::unique_ptr<PendingDocumentFactory>> pending_documents_;
    uint64_t next_pending_id_ = 0;
  #if BUILDFLAG(IS_MAC)
@@ -136,7 +136,7 @@ index fa29516b4f6abf45056d998e9bfe27aba329d886..24595f20d87618332e82baa795d42f5d
    std::map<std::string, mojo::Remote<network::mojom::AegisAccessWebSocketControl>>
        pending_websocket_closures_;
  #endif
-@@ -846,18 +844,34 @@ class AccessWebSocketPreparation
+@@ -886,18 +884,34 @@ class AccessWebSocketPreparation
        content::ChildProcessId process_id,
        std::optional<content::WeakDocumentPtr> document,
        aegis_access::BrowserOwnedRequestMetadata metadata,
@@ -173,7 +173,7 @@ index fa29516b4f6abf45056d998e9bfe27aba329d886..24595f20d87618332e82baa795d42f5d
      auto* coordinator = AccessServiceCoordinator::GetOrCreate(profile_.get());
      if (!coordinator) {
        Finish(net::ERR_NETWORK_CHANGED);
-@@ -866,13 +880,23 @@ class AccessWebSocketPreparation
+@@ -906,13 +920,23 @@ class AccessWebSocketPreparation
      coordinator->InitializeForProfile(
          metadata_.owner,
          base::BindOnce(&AccessWebSocketPreparation::OnPolicyRestored,
@@ -198,7 +198,7 @@ index fa29516b4f6abf45056d998e9bfe27aba329d886..24595f20d87618332e82baa795d42f5d
    content::RenderProcessHost* CurrentProcess() const {
      auto* process = content::RenderProcessHost::FromID(process_id_);
      if (!profile_ || !process || process->GetBrowserContext() != profile_.get())
-@@ -901,8 +925,8 @@ class AccessWebSocketPreparation
+@@ -948,8 +972,8 @@ class AccessWebSocketPreparation
    bool CanDispatch() const {
      auto* coordinator =
          profile_ ? AccessServiceCoordinator::Get(profile_.get()) : nullptr;
@@ -209,7 +209,7 @@ index fa29516b4f6abf45056d998e9bfe27aba329d886..24595f20d87618332e82baa795d42f5d
    }
  
    void OnPolicyRestored(bool restored) {
-@@ -916,7 +940,7 @@ class AccessWebSocketPreparation
+@@ -963,7 +987,7 @@ class AccessWebSocketPreparation
      transport->BindPrivateContext(
          metadata_.owner, process->GetStoragePartition()->GetNetworkContext(),
          base::BindOnce(&AccessWebSocketPreparation::OnContextBound,
@@ -218,7 +218,7 @@ index fa29516b4f6abf45056d998e9bfe27aba329d886..24595f20d87618332e82baa795d42f5d
    }
  
    void OnContextBound(std::shared_ptr<AccessPrivateContextClient> context) {
-@@ -934,21 +958,18 @@ class AccessWebSocketPreparation
+@@ -981,21 +1005,18 @@ class AccessWebSocketPreparation
      hsts_deadline_.Start(
          FROM_HERE, base::Seconds(5),
          base::BindOnce(&AccessWebSocketPreparation::OnHstsLookupTimeout,
@@ -242,7 +242,7 @@ index fa29516b4f6abf45056d998e9bfe27aba329d886..24595f20d87618332e82baa795d42f5d
      hsts_deadline_.Stop();
      if (!CanDispatch()) {
        Finish(net::ERR_NETWORK_CHANGED);
-@@ -991,7 +1012,8 @@ class AccessWebSocketPreparation
+@@ -1050,7 +1071,8 @@ class AccessWebSocketPreparation
        controller->EnsureLocalCoreForRequest(
            metadata_.owner, group,
            base::BindOnce(&AccessWebSocketPreparation::OnCoreReady,
@@ -252,7 +252,7 @@ index fa29516b4f6abf45056d998e9bfe27aba329d886..24595f20d87618332e82baa795d42f5d
        return;
      }
      PublishPolicy(policy->policy_generation);
-@@ -1027,7 +1049,7 @@ class AccessWebSocketPreparation
+@@ -1086,7 +1108,7 @@ class AccessWebSocketPreparation
      transport->PublishPrivatePolicy(
          *policy, *common,
          base::BindOnce(&AccessWebSocketPreparation::OnPolicyAcknowledged,
@@ -261,7 +261,7 @@ index fa29516b4f6abf45056d998e9bfe27aba329d886..24595f20d87618332e82baa795d42f5d
    }
  
    void OnPolicyAcknowledged(const aegis_access::GenerationTuple& expected,
-@@ -1170,22 +1192,59 @@ class AccessWebSocketPreparation
+@@ -1245,22 +1267,59 @@ class AccessWebSocketPreparation
  
    void Finish(int error,
                network::mojom::AegisAccessWebSocketRoutePtr route = nullptr) {
@@ -325,7 +325,7 @@ index fa29516b4f6abf45056d998e9bfe27aba329d886..24595f20d87618332e82baa795d42f5d
  }  // namespace
  
  // static
-@@ -1193,6 +1252,7 @@ void AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
+@@ -1268,6 +1327,7 @@ void AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
      content::RenderProcessHost& process,
      content::RenderFrameHost* creator_frame,
      const GURL& url,
@@ -333,7 +333,7 @@ index fa29516b4f6abf45056d998e9bfe27aba329d886..24595f20d87618332e82baa795d42f5d
      SocketRouteCallback callback) {
    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
    auto* profile = Profile::FromBrowserContext(process.GetBrowserContext());
-@@ -1226,19 +1286,27 @@ void AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
+@@ -1301,19 +1361,27 @@ void AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
        partition_metadata.metadata = std::move(metadata);
      document = creator_frame->GetWeakDocumentPtr();
    }
@@ -368,7 +368,7 @@ index fa29516b4f6abf45056d998e9bfe27aba329d886..24595f20d87618332e82baa795d42f5d
  void AccessProxyingURLLoaderFactory::MaybeProxyDocumentSubresource(
      Profile* profile,
 diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory.h b/chrome/browser/aegis/access/access_proxying_url_loader_factory.h
-index 83ea68cbbd2124e284abff5a43119da72f85987f..f70b5565da2dc250b462506ccd7488a8c4df92f5 100644
+index fd60ad548162cdef95acd6896ef53ba06542bb23..a1273f12db9f6083ed8863e6d32fc70e52b0e12b 100644
 --- a/chrome/browser/aegis/access/access_proxying_url_loader_factory.h
 +++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory.h
 @@ -3,6 +3,7 @@
@@ -387,7 +387,7 @@ index 83ea68cbbd2124e284abff5a43119da72f85987f..f70b5565da2dc250b462506ccd7488a8
  #include "services/network/public/cpp/url_loader_factory_builder.h"
  #include "services/network/public/mojom/url_loader_factory.mojom.h"
  #include "services/network/public/mojom/aegis_access_route.mojom.h"
-@@ -91,8 +93,10 @@ class AccessProxyingURLLoaderFactory : public network::mojom::URLLoaderFactory {
+@@ -106,8 +108,10 @@ class AccessProxyingURLLoaderFactory : public network::mojom::URLLoaderFactory {
        content::RenderProcessHost& process,
        content::RenderFrameHost* creator_frame,
        const GURL& url,
@@ -399,10 +399,10 @@ index 83ea68cbbd2124e284abff5a43119da72f85987f..f70b5565da2dc250b462506ccd7488a8
  
    static void MaybeProxyDocumentSubresource(
 diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
-index 96ff4fa9744767819e3dece59a1ab5f31cca41c6..87d616ede5ed30e78afda574899868b2dd4fe9e5 100644
+index f4c29ce3e299c883cc9c3d23be1b5891f7558542..f28bdca6c7143207fa94ee3eafbb03e37659939b 100644
 --- a/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
 +++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
-@@ -2807,6 +2807,31 @@ IN_PROC_BROWSER_TEST_F(AccessProxyingURLLoaderFactoryBrowserTest,
+@@ -3206,6 +3206,31 @@ IN_PROC_BROWSER_TEST_F(AccessProxyingURLLoaderFactoryBrowserTest,
  }
  
  #if BUILDFLAG(IS_MAC)
@@ -435,10 +435,10 @@ index 96ff4fa9744767819e3dece59a1ab5f31cca41c6..87d616ede5ed30e78afda574899868b2
                         UnavailableWebSocketProxyCannotFallBackToNative) {
    const GURL url = WebSocketTarget();
 diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
-index 20b8f1eaedcdf9c238eabf3e06844a7c80ed10e0..e3124dc929ef400e5e2257fd185aa356718fcbe6 100644
+index 4906b55ad857026dfa2e8fa563cef4b85f8c8cd1..3ae93a5f85451d33badea42fb4842e69560b6e94 100644
 --- a/chrome/browser/chrome_content_browser_client.cc
 +++ b/chrome/browser/chrome_content_browser_client.cc
-@@ -7322,13 +7322,14 @@ void ChromeContentBrowserClient::PrepareWebSocketAccessRoute(
+@@ -7369,13 +7369,14 @@ void ChromeContentBrowserClient::PrepareWebSocketAccessRoute(
      content::RenderProcessHost& process,
      content::RenderFrameHost* creator_frame,
      const GURL& url,
@@ -456,10 +456,10 @@ index 20b8f1eaedcdf9c238eabf3e06844a7c80ed10e0..e3124dc929ef400e5e2257fd185aa356
  }
  
 diff --git a/chrome/browser/chrome_content_browser_client.h b/chrome/browser/chrome_content_browser_client.h
-index f359692f4afc255503b48df0c1a427089889a131..2c51f1c7ce98a77a56bfbd4d1b3f88c0d799e9ad 100644
+index 4fd1999ec416b170942ceebcb64000d8805d4528..067988f729b7a98b16a6eee854da3bc3730324f7 100644
 --- a/chrome/browser/chrome_content_browser_client.h
 +++ b/chrome/browser/chrome_content_browser_client.h
-@@ -758,6 +758,7 @@ class ChromeContentBrowserClient : public content::ContentBrowserClient {
+@@ -758,6 +758,7 @@
        content::RenderProcessHost& process,
        content::RenderFrameHost* creator_frame,
        const GURL& url,
@@ -468,22 +468,22 @@ index f359692f4afc255503b48df0c1a427089889a131..2c51f1c7ce98a77a56bfbd4d1b3f88c0
    void CreateWebSocket(
        content::RenderFrameHost* frame,
 diff --git a/content/browser/websockets/websocket_connector_impl.cc b/content/browser/websockets/websocket_connector_impl.cc
-index c4f827a70beed60e2a9dfd1045fe719b824c1757..12d08a7622aee7d026cc0caff08f8a53a2aa45e2 100644
+index 5e027e86f017e9821ceb704cbeb6b4cd5a89d991..536ee67e72e702c101688c785ff7055d9cb628b3 100644
 --- a/content/browser/websockets/websocket_connector_impl.cc
 +++ b/content/browser/websockets/websocket_connector_impl.cc
-@@ -219,8 +219,9 @@ void WebSocketConnectorImpl::ConnectCalledByContentBrowserClient(
-         network::mojom::HttpHeader::New(it.name(), it.value()));
+@@ -248,8 +248,9 @@ namespace content {
    }
+ #endif
  
 +  const auto handshake_pipe = handshake_client.Pipe().get();
    GetContentClient()->browser()->PrepareWebSocketAccessRoute(
 -      *process, creator_frame, url,
 +      *process, creator_frame, url, handshake_pipe,
        base::BindOnce(
-           &WebSocketConnectorImpl::DispatchPreparedWebSocket, requested_protocols,
-           storage_access_api_status, isolation_info, frame_id, weak_document,
+           &WebSocketConnectorImpl::DispatchPreparedWebSocket,
+           requested_protocols, storage_access_api_status, isolation_info,
 diff --git a/content/public/browser/content_browser_client.cc b/content/public/browser/content_browser_client.cc
-index 8ee75ac455c767b69d2d8d58903a1040c116c1ab..1d8ec0aa3d3bd44e5d054ab7d53a5a3952a526b2 100644
+index d7323b1ce532dfe193841630f29b00b16e870217..c920bb47a360d5360aaefdb67e88be1c4c5f0b3a 100644
 --- a/content/public/browser/content_browser_client.cc
 +++ b/content/public/browser/content_browser_client.cc
 @@ -1166,6 +1166,7 @@ void ContentBrowserClient::PrepareWebSocketAccessRoute(
@@ -495,10 +495,10 @@ index 8ee75ac455c767b69d2d8d58903a1040c116c1ab..1d8ec0aa3d3bd44e5d054ab7d53a5a39
    std::move(callback).Run(net::OK, nullptr);
  }
 diff --git a/content/public/browser/content_browser_client.h b/content/public/browser/content_browser_client.h
-index 2ed5ca2b86278606b104354236cf82a9aa0fea2b..430ce8b3ab199e11f5f1764de103830bb115ec99 100644
+index 9b328b7b7dfea067e58b283171bf234985a07508..8e22f10639fc31bf5c2f6a03965a98fd194c6b40 100644
 --- a/content/public/browser/content_browser_client.h
 +++ b/content/public/browser/content_browser_client.h
-@@ -2098,6 +2098,7 @@ class CONTENT_EXPORT ContentBrowserClient {
+@@ -2098,6 +2098,7 @@ class URLLoaderClient;
        RenderProcessHost& process,
        RenderFrameHost* creator_frame,
        const GURL& url,
@@ -507,10 +507,10 @@ index 2ed5ca2b86278606b104354236cf82a9aa0fea2b..430ce8b3ab199e11f5f1764de103830b
  
    using WebSocketFactory = base::OnceCallback<void(
 diff --git a/services/network/network_context.cc b/services/network/network_context.cc
-index 1788227938af3238af6bf2bd3f5055c645c73420..3b08b00260fc720b25760a64a67613b35a1e9909 100644
+index 47af0791fac076f5867af0208936d44000cc8366..2079bd277238c7b0f2a64c3243081a1eab9a43d2 100644
 --- a/services/network/network_context.cc
 +++ b/services/network/network_context.cc
-@@ -995,6 +995,9 @@ void NetworkContext::CreateNetLogEntriesForActiveWebSockets(
+@@ -996,6 +996,9 @@
  
  NetworkContext::~NetworkContext() {
    is_destructing_ = true;
@@ -520,3 +520,5 @@ index 1788227938af3238af6bf2bd3f5055c645c73420..3b08b00260fc720b25760a64a67613b3
    aegis_access_state_.reset();
    for (const auto& observer : aegis_access_lifetime_remotes_) {
      observer->OnContextRetired();
+-- 
+2.50.1

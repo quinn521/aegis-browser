@@ -98,16 +98,22 @@ bool ResolveExecutableFromManifest(
     const base::FilePath resources_dir = core_dir.DirName();
     const base::FilePath version_dir = resources_dir.DirName();
     const base::FilePath versions_dir = version_dir.DirName();
+    const base::FilePath framework_dir = versions_dir.DirName();
+    const std::string framework_name = framework_dir.BaseName().value();
+    constexpr std::string_view kFrameworkExtension = ".framework";
     if (core_dir.BaseName().value() != "AegisAccessCore" ||
         resources_dir.BaseName().value() != "Resources" ||
         version_dir.empty() || version_dir.BaseName().value() == "Current" ||
-        versions_dir.BaseName().value() != "Versions") {
+        versions_dir.BaseName().value() != "Versions" ||
+        framework_name.size() <= kFrameworkExtension.size() ||
+        !framework_name.ends_with(kFrameworkExtension)) {
       return false;
     }
     const base::FilePath helpers_dir = version_dir.AppendASCII("Helpers");
     const base::FilePath candidate = helpers_dir.AppendASCII("xray");
-    for (const auto& entry : {versions_dir, version_dir, resources_dir,
-                              core_dir, manifest_path, helpers_dir, candidate}) {
+    for (const auto& entry : {framework_dir, versions_dir, version_dir,
+                              resources_dir, core_dir, manifest_path,
+                              helpers_dir, candidate}) {
       if (!IsNonSymlinkEntry(entry))
         return false;
     }
@@ -117,8 +123,14 @@ bool ResolveExecutableFromManifest(
         base::MakeAbsoluteFilePath(manifest_path);
     const base::FilePath canonical_candidate =
         base::MakeAbsoluteFilePath(candidate);
+    const base::FilePath canonical_versions = canonical_version.DirName();
+    const std::string canonical_framework_name =
+        canonical_versions.DirName().BaseName().value();
     if (canonical_version.empty() ||
         canonical_version.BaseName().value() == "Current" ||
+        canonical_versions.BaseName().value() != "Versions" ||
+        canonical_framework_name.size() <= kFrameworkExtension.size() ||
+        !canonical_framework_name.ends_with(kFrameworkExtension) ||
         canonical_manifest !=
             canonical_version.AppendASCII("Resources")
                 .AppendASCII("AegisAccessCore")

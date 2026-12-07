@@ -8,6 +8,7 @@ import platform
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -92,6 +93,20 @@ class MacosDmgTests(unittest.TestCase):
             self.assertFalse(receipt['notarized'])
             self.assertEqual(len(list((root / 'output').iterdir())), 2)
 
+    @staticmethod
+    def build_signed_macho64(body=b'signed-xray-body'):
+        code_dir = struct.pack('>II', 0xfade0c02, 16) + b'CD012345'
+        superblob_len = 12 + 8 + len(code_dir)
+        superblob = (
+            struct.pack('>III', 0xfade0cc0, superblob_len, 1)
+            + struct.pack('>II', 0, 20)
+            + code_dir
+        )
+        dataoff = 32 + 16 + len(body)
+        header = struct.pack('<IIIIIIII', 0xfeedfacf, 0x0100000c, 0, 2, 1, 16, 0, 0)
+        lc_sig = struct.pack('<IIII', 0x1d, 16, dataoff, len(superblob))
+        return header + lc_sig + body + superblob
+
     def test_bundled_helpers_xray_is_signed_and_sealed_before_framework_in_both_modes(self):
         for notarization_signing in (False, True):
             with self.subTest(notarization_signing=notarization_signing), tempfile.TemporaryDirectory() as directory:
@@ -144,7 +159,7 @@ class MacosDmgTests(unittest.TestCase):
                     if '--force' in command:
                         target = Path(command[-1])
                         if target.name == 'xray':
-                            target.write_bytes(target.read_bytes() + b'-signed-cms')
+                            target.write_bytes(self.build_signed_macho64(b'locked-xray-core-signed-cms'))
                             observed['signed_xray_sha'] = hashlib.sha256(target.read_bytes()).hexdigest()
                         elif target.name.endswith('.framework'):
                             manifest_file = target / 'Versions/158.0.8127.89/Resources/AegisAccessCore/core-manifest.json'
@@ -168,6 +183,58 @@ class MacosDmgTests(unittest.TestCase):
                 self.assertEqual(observed['manifest_at_framework_sign']['binaryRelativePath'], 'Helpers/xray')
                 self.assertEqual(observed['manifest_at_framework_sign']['binarySha256'], observed['final_xray_sha'])
                 self.assertEqual(observed['manifest_at_framework_sign']['sourceArtifactSha256'], source_sha)
+
+    def test_unrelated_macho_with_handwritten_manifest_is_rejected_before_signing(self):
+        for kind, payload in (
+            ('unsigned-magic', b'\xcf\xfa\xed\xfe' + bytes(28) + b'unrelated-unsigned-xray'),
+            ('unauthenticated-signed', self.build_signed_macho64(b'unrelated-adhoc-xray')),
+        ):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                app, env, report, calls, runner = self.package_fixture(root)
+                version_dir = app / 'Contents/Frameworks/GCSA Aegis Framework.framework/Versions/158.0.8127.89'
+                (version_dir / 'Helpers').mkdir(parents=True)
+                (version_dir / 'Resources/AegisAccessCore').mkdir(parents=True)
+                (app / 'Contents/Frameworks/GCSA Aegis Framework.framework/Versions/Current').symlink_to('158.0.8127.89')
+                locked_sha = hashlib.sha256(b'real-locked-xray').hexdigest()
+                (version_dir / 'Helpers/xray').write_bytes(payload)
+                (version_dir / 'Resources/AegisAccessCore/core-manifest.json').write_text(json.dumps({
+                    'schemaVersion': 2,
+                    'binaryRelativePath': 'Helpers/xray',
+                    'binarySha256': hashlib.sha256(payload).hexdigest(),
+                    'sourceArtifactSha256': locked_sha,
+                    'exclusiveLoopbackTcp': True,
+                    'parentExitWatch': True,
+                    'parentHeldListenerLease': True,
+                    'systemAllocatedTcpPort': True,
+                    'localHttpNoAuth': True,
+                    'localSocks5NoAuth': True,
+                }), encoding='utf-8')
+
+                real_read = dmg.read_notice_input
+                lock_data = json.loads(real_read(dmg.NOTICE_ROOT, dmg.MAC_CORE_LOCK))
+                lock_data['artifact']['sha256'] = locked_sha
+                fixture_lock = json.dumps(lock_data).encode()
+
+                def read_fixture(checkout_root, rel_path):
+                    if rel_path == dmg.MAC_CORE_LOCK:
+                        return fixture_lock
+                    if rel_path == 'scripts/licenses/access-core/go-runtime.json':
+                        inv = json.loads(real_read(checkout_root, rel_path))
+                        inv['macosLockSha256'] = hashlib.sha256(fixture_lock).hexdigest()
+                        return json.dumps(inv).encode()
+                    return real_read(checkout_root, rel_path)
+
+                with patch.object(dmg, 'verify_app_identity', return_value=report), \
+                        patch('third_party_notices.read', side_effect=read_fixture), \
+                        patch.object(dmg, 'read_notice_input', side_effect=read_fixture):
+                    with self.assertRaises(ValueError):
+                        dmg.package(env, runner)
+                    self.assertEqual(calls, [])
+                    commands = dmg.sign_plan(app, '-')
+                    with self.assertRaises(dmg.DeliveryError):
+                        dmg.run_sign_commands(app, commands, runner)
+                    self.assertEqual(calls, [])
 
     def test_failed_packaging_retains_only_its_own_staging_for_diagnosis(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -286,16 +353,23 @@ class MacosDmgTests(unittest.TestCase):
             helper.mkdir(parents=True)
             keychain = root / 'developer-id.keychain-db'
             keychain.touch()
+            fingerprint = 'C' * 40
             env.update(MACOS_SIGNING_MODE='developer-id',
                        AEGIS_MACOS_DEVELOPER_ID='Developer ID Application: Example (ABCDE12345)',
-                       AEGIS_MACOS_SIGNING_KEYCHAIN=str(keychain))
+                       AEGIS_MACOS_SIGNING_KEYCHAIN=str(keychain), AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT=fingerprint)
             with self.fake_verifier(report):
-                dmg.package(env, runner=runner)
+                receipt = dmg.package(env, runner=runner)
+            self.assertEqual(receipt['signingCertificateSha1'], fingerprint)
             signing = [call for call in calls if '--sign' in call]
             self.assertEqual(len(signing), 2)
             for call in signing:
                 self.assertIn('--keychain', call)
+                self.assertEqual(call[call.index('--sign') + 1], fingerprint)
                 self.assertEqual(call[call.index('--keychain') + 1], str(keychain))
+            final_check = next(call for call in calls if '--test-requirement' in call)
+            requirement = final_check[final_check.index('--test-requirement') + 1]
+            self.assertIn(f'certificate leaf = H"{fingerprint}"', requirement)
+            self.assertIn('certificate leaf[subject.CN] = "Developer ID Application: Example (ABCDE12345)"', requirement)
 
     def test_developer_id_without_verified_keychain_cannot_sign(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -575,7 +649,7 @@ console.log(JSON.stringify({verified:true, localCandidate:true, source:{root:{sh
 
 
 class BuildLifecycleLockTests(unittest.TestCase):
-    def exercise_rebuild(self, package_status, ad_hoc_cd=False):
+    def exercise_rebuild(self, package_status, ad_hoc_cd=False, developer_id=False, stable_input=False):
         with tempfile.TemporaryDirectory(prefix='aegis-dmg-lock-') as directory:
             root = Path(directory).resolve()
             browser = root / 'apps/browser'
@@ -642,10 +716,30 @@ exit "$FAKE_PACKAGE_STATUS"
                 'FAKE_PHASE_LOG': str(log),
                 'FAKE_PACKAGE_STATUS': str(package_status),
             }
+            if developer_id:
+                shutil.copyfile(ROOT / 'scripts/release/macos-developer-id.py', release / 'macos-developer-id.py')
+                fingerprint = 'A' * 40
+                public_name = 'Developer ID Application: GCSA (R3JK7R29AC)'
+                keychain = root / 'job.keychain-db'
+                keychain.touch()
+                env.update(MACOS_SIGNING_MODE='developer-id', AEGIS_MACOS_SIGNING_KEYCHAIN=str(keychain),
+                           AEGIS_MACOS_DEVELOPER_ID=public_name)
+                security = depot / 'security'
+                security.write_text(f'#!/bin/bash\n[[ "$5" == "{keychain}" ]] || exit 90\n'
+                                    f"echo '  1) {fingerprint} \"{public_name}\"'\n")
+                security.chmod(0o700)
+                signer = browser / 'scripts/sign-chromium-app.sh'
+                signer.write_text(signer.read_text() + f'[[ "$3" == "{fingerprint}" ]] || exit 93\n')
+            command = ['/bin/bash', str(release / 'macos-rebuild-dmg.sh'), '0.8.0', 'arm64']
+            if ad_hoc_cd:
+                command.append('--ad-hoc-cd')
+            if stable_input:
+                command = ['/bin/bash', str(browser / 'scripts/build-release.sh'), '--stable-input']
+                env.update(GITHUB_REPOSITORY='gcsagroup/aegis-browser', GITHUB_REF='refs/heads/main',
+                           GITHUB_REF_PROTECTED='true', MACOS_SIGNING_MODE='developer-id')
             try:
                 result = subprocess.run(
-                    ['/bin/bash', str(release / 'macos-rebuild-dmg.sh'), '0.8.0', 'arm64']
-                    + (['--ad-hoc-cd'] if ad_hoc_cd else []),
+                    command,
                     env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     timeout=20,
                 )
@@ -656,9 +750,12 @@ exit "$FAKE_PACKAGE_STATUS"
                           f'{package_status}; completed lock checks: {completed}\n{output}')
             self.assertEqual(result.returncode, package_status, result.stdout)
             phases = ['gn', 'begin', 'compile']
-            if platform.system() == 'Darwin' and not ad_hoc_cd:
+            if platform.system() == 'Darwin' and not (ad_hoc_cd or stable_input):
                 phases.append('sign')
-            self.assertEqual(log.read_text().splitlines(), phases + ['finalize', 'package'])
+            phases.append('finalize')
+            if not stable_input:
+                phases.append('package')
+            self.assertEqual(log.read_text().splitlines(), phases)
             self.assertFalse((out / '.aegis/build.lock').exists())
 
     def test_rebuild_keeps_one_exclusive_lock_from_gn_through_package(self):
@@ -674,6 +771,13 @@ exit "$FAKE_PACKAGE_STATUS"
     @unittest.skipUnless(platform.system() == 'Darwin', 'macOS fixed signing only')
     def test_ad_hoc_cd_packages_without_the_fixed_certificate(self):
         self.exercise_rebuild(0, ad_hoc_cd=True)
+
+    def test_stable_input_build_needs_no_signing_material(self):
+        self.exercise_rebuild(0, stable_input=True)
+
+    @unittest.skipUnless(platform.system() == 'Darwin', 'macOS signing only')
+    def test_developer_id_rebuild_passes_verified_fingerprint_before_package(self):
+        self.exercise_rebuild(0, developer_id=True)
 
     def test_failed_package_releases_the_original_build_lock(self):
         with tempfile.TemporaryDirectory(prefix='aegis-dmg-ambient-') as directory:

@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <string_view>
 #include <vector>
 
 #include "base/barrier_closure.h"
@@ -88,29 +89,42 @@ std::optional<AccessLocalCoreInput> ResolveAccessLocalCoreInput() {
 }
 #if BUILDFLAG(IS_MAC)
 namespace {
+constexpr std::string_view kFrameworkExtension = ".framework";
+
+bool HasValidInternalCanaryBaseUrl(const base::CommandLine* command) {
+  const GURL canary(
+      command->GetSwitchValueASCII("aegis-access-dev-canary-base-url"));
+  return canary.is_valid() && canary.SchemeIs("https") && canary.has_host() &&
+         !canary.has_username() && !canary.has_password() &&
+         !canary.has_ref() && !canary.has_query() &&
+         canary.spec().size() <= 1900;
+}
+
+// Pure lexical path resolution safe on BrowserThread::UI (no blocking disk
+// I/O). Canonicalization, symlink rejection, manifest parsing, and SHA-256
+// pinning execute on AccessLocalCoreManager's blocking worker thread inside
+// LaunchAccessInternalTestCoreMac.
 std::optional<base::FilePath> ResolveBundledAccessInternalCoreManifestMac() {
   base::FilePath assets;
   if (!base::PathService::Get(base::DIR_ASSETS, &assets))
     return std::nullopt;
-  const base::FilePath canonical_assets = base::MakeAbsoluteFilePath(assets);
-  if (canonical_assets.empty() ||
-      canonical_assets.BaseName().value() != "Resources") {
+  assets = assets.StripTrailingSeparators();
+  if (assets.empty() || !assets.IsAbsolute() || assets.ReferencesParent() ||
+      assets.BaseName().value() != "Resources") {
     return std::nullopt;
   }
-  const base::FilePath version_dir = canonical_assets.DirName();
+  const base::FilePath version_dir = assets.DirName();
+  const base::FilePath versions_dir = version_dir.DirName();
+  const base::FilePath framework_dir = versions_dir.DirName();
+  const std::string framework_name = framework_dir.BaseName().value();
   if (version_dir.empty() || version_dir.BaseName().value() == "Current" ||
-      version_dir.DirName().BaseName().value() != "Versions" ||
-      base::IsLink(version_dir.DirName()) || base::IsLink(version_dir) ||
-      base::IsLink(canonical_assets)) {
+      versions_dir.BaseName().value() != "Versions" ||
+      framework_name.size() <= kFrameworkExtension.size() ||
+      !framework_name.ends_with(kFrameworkExtension)) {
     return std::nullopt;
   }
-  const base::FilePath core_dir = canonical_assets.AppendASCII("AegisAccessCore");
-  const base::FilePath manifest = core_dir.AppendASCII("core-manifest.json");
-  if (base::IsLink(core_dir) || base::IsLink(manifest) ||
-      !base::PathExists(manifest)) {
-    return std::nullopt;
-  }
-  return manifest;
+  return assets.AppendASCII("AegisAccessCore")
+      .AppendASCII("core-manifest.json");
 }
 
 std::optional<base::FilePath> ResolveSelectedAccessInternalCoreManifestMac() {
@@ -139,21 +153,19 @@ std::optional<base::FilePath> ResolveSelectedAccessInternalCoreManifestMac() {
 
 bool CanResolveAccessInternalTestCoreInput() {
   const auto* command = base::CommandLine::ForCurrentProcess();
-  const GURL canary(
-      command->GetSwitchValueASCII("aegis-access-dev-canary-base-url"));
-  return ResolveSelectedAccessInternalCoreManifestMac().has_value() &&
-         canary.is_valid() && canary.SchemeIs("https") && canary.has_host() &&
-         !canary.has_username() && !canary.has_password() &&
-         !canary.has_ref() && !canary.has_query() &&
-         canary.spec().size() <= 1900;
+  return HasValidInternalCanaryBaseUrl(command) &&
+         ResolveSelectedAccessInternalCoreManifestMac().has_value();
 }
 std::optional<AccessLocalCoreInput> ResolveAccessInternalTestCoreInput(
     AccessInternalTestCoreBindingMac binding) {
-  if (!CanResolveAccessInternalTestCoreInput()) return std::nullopt;
-  const auto manifest = ResolveSelectedAccessInternalCoreManifestMac();
-  if (!manifest) return std::nullopt;
   const auto* command = base::CommandLine::ForCurrentProcess();
-  const GURL canary(command->GetSwitchValueASCII("aegis-access-dev-canary-base-url"));
+  if (!HasValidInternalCanaryBaseUrl(command))
+    return std::nullopt;
+  const auto manifest = ResolveSelectedAccessInternalCoreManifestMac();
+  if (!manifest)
+    return std::nullopt;
+  const GURL canary(
+      command->GetSwitchValueASCII("aegis-access-dev-canary-base-url"));
   binding.canary_marker = base::Uuid::GenerateRandomV4().AsLowercaseString();
   std::erase(binding.canary_marker, '-');
   binding.canary_url = net::AppendQueryParameter(canary, "nonce", binding.canary_marker);

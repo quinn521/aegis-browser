@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -201,7 +202,17 @@ class StableChannelTests(unittest.TestCase):
                 if Path(args[0]).name == 'codesign' and '--force' in args:
                     target = Path(args[-1])
                     if target.name == 'xray':
-                        target.write_bytes(target.read_bytes() + b'-devid-sig')
+                        body = b'stable-xray-core-devid-sig'
+                        code_dir = struct.pack('>II', 0xfade0c02, 16) + b'CD012345'
+                        superblob_len = 12 + 8 + len(code_dir)
+                        superblob = (
+                            struct.pack('>III', 0xfade0cc0, superblob_len, 1)
+                            + struct.pack('>II', 0, 20)
+                            + code_dir
+                        )
+                        header = struct.pack('<IIIIIIII', 0xfeedfacf, 0x0100000c, 0, 2, 1, 16, 0, 0)
+                        lc_sig = struct.pack('<IIII', 0x1d, 16, 48 + len(body), len(superblob))
+                        target.write_bytes(header + lc_sig + body + superblob)
                         observed['signed_sha'] = hashlib.sha256(target.read_bytes()).hexdigest()
                     elif target.name.endswith('.framework'):
                         manifest_path = target / 'Versions/158.0.8127.89/Resources/AegisAccessCore/core-manifest.json'
@@ -219,6 +230,46 @@ class StableChannelTests(unittest.TestCase):
                 self.assertEqual(observed['manifest']['binaryRelativePath'], 'Helpers/xray')
                 self.assertEqual(observed['manifest']['binarySha256'], observed['signed_sha'])
                 self.assertEqual(observed['manifest']['sourceArtifactSha256'], source_sha)
+
+            # Replacing unsigned Helpers/xray with an unrelated Mach-O and hand-written manifest fails before signing.
+            forged = b'\xcf\xfa\xed\xfe' + bytes(28) + b'forged-stable-xray'
+            codesign_calls = []
+
+            def forged_command(*args):
+                if args[:4] == ('git', '-C', pkg.ROOT, 'rev-parse'):
+                    return SOURCE
+                if args[:4] == ('git', '-C', pkg.ROOT, 'status'):
+                    return ''
+                if args[:4] == ('ditto', '-x', '-k', archive):
+                    staged = Path(args[4]) / 'Aegis Browser.app'
+                    ver = staged / 'Contents/Frameworks/Aegis Browser Framework.framework/Versions/158.0.8127.89'
+                    (ver / 'Helpers').mkdir(parents=True)
+                    (ver / 'Resources/AegisAccessCore').mkdir(parents=True)
+                    (staged / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+                    (ver / 'Helpers/xray').write_bytes(forged)
+                    (ver / 'Resources/AegisAccessCore/core-manifest.json').write_text(json.dumps({
+                        'schemaVersion': 2,
+                        'binaryRelativePath': 'Helpers/xray',
+                        'binarySha256': hashlib.sha256(forged).hexdigest(),
+                        'sourceArtifactSha256': source_sha,
+                        'exclusiveLoopbackTcp': True,
+                        'parentExitWatch': True,
+                        'parentHeldListenerLease': True,
+                        'systemAllocatedTcpPort': True,
+                        'localHttpNoAuth': True,
+                        'localSocks5NoAuth': True,
+                    }), encoding='utf-8')
+                if Path(args[0]).name == 'codesign':
+                    codesign_calls.append(args)
+                return ''
+
+            with (patch.dict(os.environ, env), patch.object(pkg, 'check_inputs', return_value=archive),
+                  patch.object(pkg, 'run', side_effect=forged_command), patch.object(pkg.sparkle, 'embed'),
+                  patch.object(pkg, 'notarize'), patch('third_party_notices.read', side_effect=read_fixture),
+                  patch.object(pkg.packager, 'read_notice_input', side_effect=read_fixture)):
+                with self.assertRaisesRegex(ValueError, 'no matching license and source record'):
+                    pkg.stage_package(root, root / 'output-forged', root, public_key, VERSION)
+                self.assertEqual(codesign_calls, [])
 
     @patch.object(pub, 'accepted_metadata', side_effect=lambda *_: acceptance_record())
     def test_publish_then_resume_interrupted_channel_without_resigning(self, accepted):
@@ -311,6 +362,40 @@ class StableChannelTests(unittest.TestCase):
                     self.assertEqual(state.writes, before)
                     self.assertEqual(state.latest['id'], 99)
 
+    def test_stage_plans_build_or_reuses_an_untagged_validated_archive_without_publishing(self):
+        state = Repository()
+        run = {'id': 19, 'head_sha': SOURCE, 'head_branch': 'main', 'path': '.github/workflows/macos-stable.yml',
+               'event': 'workflow_dispatch', 'head_repository': {'full_name': pub.REPO}}
+        archive = {'id': 85, 'name': 'macos-validated-stable-19-1', 'digest': 'sha256:' + 'a' * 64,
+                   'expired': False, 'created_at': '2026-11-30T01:08:00Z'}
+        archives = [archive]
+        runs = []
+        def read(endpoint, method='GET', body=None, optional=False):
+            self.assertEqual(method, 'GET')
+            if endpoint.startswith('actions/workflows/'):
+                return {'workflow_runs': runs}
+            if endpoint.startswith('actions/runs/19/artifacts'):
+                return {'artifacts': archives}
+            if endpoint.startswith(('actions/runs/19/attempts/', 'actions/runs/19/jobs?')):
+                return {'jobs': [{'name': 'acceptance', 'head_sha': SOURCE, 'conclusion': 'success',
+                                  'labels': ['macos-15'], 'started_at': '2026-11-30T01:00:00Z',
+                                  'completed_at': '2026-11-30T01:10:00Z'}]}
+            return state.api(endpoint, method, body, optional)
+        with patch.object(pub, 'api', read), patch.object(pub, 'command', state.command):
+            self.assertEqual(pub.plan_release(VERSION, SOURCE, stage_only=True), {'mode': 'build', 'source': SOURCE})
+            runs.append(run)
+            for stage_only in (True, False):
+                self.assertEqual(pub.plan_release(VERSION, SOURCE, stage_only=stage_only),
+                                 {'mode': 'reuse', 'source': SOURCE, 'signed_run': 19, 'signed_artifact': 85})
+            archive['expired'] = True
+            with self.assertRaisesRegex(ValueError, '缺少可核实'):
+                pub.plan_release(VERSION, SOURCE, stage_only=True)
+            archives.clear()
+            run['status'] = 'completed'
+            with self.assertRaisesRegex(ValueError, '缺少可核实'):
+                pub.plan_release(VERSION, SOURCE, stage_only=True)
+        self.assertEqual(state.writes, 0)
+
     def test_retry_finds_only_the_hosted_acceptance_job_and_its_validated_archive(self):
         head = 'b' * 40
         signed_job = {'name': 'acceptance', 'head_sha': SOURCE, 'conclusion': 'success', 'labels': ['macos-15'],
@@ -381,6 +466,39 @@ class StableChannelTests(unittest.TestCase):
                     pub.verify_public_channel(feed, files, lambda url, timeout: io.BytesIO(next(responses)),
                                               lambda _: None)
 
+    def test_multiplatform_channel_preserves_latest_and_checks_anonymous_release_page(self):
+        feed = pkg.appcast(VERSION, '9000.3.49', DMG, 3, base64.b64encode(bytes(64)).decode())
+        payloads = {DMG: b'dmg', 'windows.exe': b'win', 'android.apk': b'apk', 'appcast.xml': feed}
+        files = {name: (len(data), hashlib.sha256(data).hexdigest()) for name, data in payloads.items()}
+        base = f'https://github.com/{pub.REPO}/releases'
+        state = Repository()
+        release = {'id': 19, 'tag_name': TAG, 'draft': False, 'prerelease': False, 'assets': []}
+        for aid, (name, (size, digest)) in enumerate(files.items(), 1):
+            state.bytes[aid] = payloads[name]
+            release['assets'].append({'id': aid, 'name': name, 'state': 'uploaded', 'size': size,
+                'digest': 'sha256:' + digest, 'browser_download_url': f'{base}/download/{TAG}/{name}'})
+        with patch.object(pub, 'api', state.api), patch.object(pub, 'command', state.command):
+            with self.assertRaisesRegex(ValueError, 'latest'):
+                pub.sync_release_channel(release, files, VERSION, SOURCE)
+            self.assertEqual(state.writes, 0)
+            state.latest = release
+            pub.sync_release_channel(release, files, VERSION, SOURCE)
+            self.assertEqual(pub.read_channel()[1], feed)
+            writes = state.writes
+            pub.sync_release_channel(release, files, VERSION, SOURCE)
+            self.assertEqual(state.writes, writes)
+        urls = []
+        def fetch(url, timeout):
+            urls.append(url)
+            response = io.BytesIO(feed if url.endswith('.xml') else json.dumps(release).encode())
+            response.status = 200
+            response.geturl = lambda: url
+            return response
+        pub.verify_public_channel(feed, files, fetch, lambda _: None, release_id=19)
+        self.assertEqual(urls[-1], f'{base}/tag/{TAG}')
+        with self.assertRaisesRegex(ValueError, '公开更新源'):
+            pub.verify_public_channel(feed, files, fetch, lambda _: None, release_id=20)
+
     def test_rejects_product_and_independent_sparkle_downgrades(self):
         for old in ('7.7.0.350', '7.5.0.375'):
             with self.assertRaisesRegex(ValueError, '回退'):
@@ -440,10 +558,13 @@ print(key.rawRepresentation.base64EncodedString())
 print(key.publicKey.rawRepresentation.base64EncodedString())
 """
             seed, public = pkg.run('/usr/bin/swift', '-', input_data=key_script).splitlines()
-            with patch.dict(os.environ, {'AEGIS_SPARKLE_PRIVATE_KEY': seed}):
+            with patch.dict(os.environ, {'AEGIS_SPARKLE_PRIVATE_KEY': seed, 'GITHUB_SHA': SOURCE}):
                 pkg.seal(image, distribution, public, VERSION, pkg.sparkle.bundle_version(VERSION))
                 self.assertNotIn('AEGIS_SPARKLE_PRIVATE_KEY', os.environ)
             feed = root / 'appcast.xml'
+            self.assertEqual(json.loads((root / 'sparkle-seal.json').read_text()),
+                             {'schema': 'aegis-sparkle-seal-v1', 'source': SOURCE, 'version': VERSION,
+                              'dmgSha256': pkg.hash_file(image), 'appcastSha256': pkg.hash_file(feed)})
             self.assertEqual(pub.parse_feed(feed.read_bytes()), (VERSION, DMG, image.stat().st_size))
             # 对封存后的字节独立执行官方验签，随后修改 XML 必须被同一签名器拒绝。
             signer = pkg.sparkle.copy_verified_signer(distribution, root)

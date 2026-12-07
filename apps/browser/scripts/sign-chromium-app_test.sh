@@ -16,8 +16,30 @@ if [[ " $* " == *" --force "* && " $* " == *" --sign $expected_identity "* && \
       "$*" == *"Helper Sibling.app"* ]]; then
   touch "$FAKE_SIBLING_SIGNED"
 fi
-if [[ " $* " == *" --force "* && "${FAKE_MUTATE_XRAY:-0}" == 1 && "$*" == *"/Helpers/xray" ]]; then
-  printf 'signed-bytes' >> "${@: -1}"
+mutate_xray() {
+  python3 - "$1" "$FAKE_CODESIGN_LOG" <<'PY'
+import hashlib, struct, sys
+from pathlib import Path
+target = Path(sys.argv[1])
+seq = len(Path(sys.argv[2]).read_text().splitlines()) if Path(sys.argv[2]).exists() else 0
+body = f"signed-xray-pass-{seq}".encode("utf-8")
+code_dir = struct.pack(">II", 0xfade0c02, 16) + b"CD012345"
+superblob_len = 12 + 8 + len(code_dir)
+superblob = struct.pack(">III", 0xfade0cc0, superblob_len, 1) + struct.pack(">II", 0, 20) + code_dir
+header = struct.pack("<IIIIIIII", 0xfeedfacf, 0x0100000c, 0, 2, 1, 16, 0, 0)
+lc_sig = struct.pack("<IIII", 0x1d, 16, 48 + len(body), len(superblob))
+target.write_bytes(header + lc_sig + body + superblob)
+PY
+}
+if [[ " $* " == *" --force "* && "${FAKE_MUTATE_XRAY:-0}" == 1 ]]; then
+  target="${@: -1}"
+  if [[ "$target" == *"/Helpers/xray" && -f "$target" ]]; then
+    mutate_xray "$target"
+  elif [[ " $* " == *" --deep "* && -d "$target" ]]; then
+    while IFS= read -r nested_xray; do
+      mutate_xray "$nested_xray"
+    done < <(find "$target" -type f -path '*/Helpers/xray')
+  fi
 fi
 if [[ " $* " == *" --force "* && "$FAKE_CODESIGN_MODE" == sign_failed ]]; then
   exit 41
@@ -77,6 +99,36 @@ run_case() {
   CODESIGN="$FAKE_CODESIGN" bash "$SCRIPT_DIR/sign-chromium-app.sh" \
     "$app" "$case_root"
 }
+
+# 正式构建的辅助程序和主 App 都必须使用作业私钥，并核对 Developer ID 用途。
+(
+  release_root="$TEST_ROOT/developer-id"
+  app="$(make_app "$release_root")"
+  mkdir -p "$release_root/Chromium Helper Sibling.app"
+  export FAKE_SIGNING_IDENTITY=0123456789012345678901234567890123456789 FAKE_SIGNING_TEAM=R3JK7R29AC
+  export AEGIS_MACOS_PACKAGE_AFTER_BUILD=1 MACOS_SIGNING_MODE=developer-id
+  export AEGIS_MACOS_DEVELOPER_ID='Developer ID Application: GCSA (R3JK7R29AC)'
+  export AEGIS_MACOS_SIGNING_KEYCHAIN="$release_root/job.keychain-db"
+  export FAKE_CODESIGN_MODE=sibling_sign_then_valid FAKE_CODESIGN_LOG="$release_root/calls"
+  export FAKE_CODESIGN_COUNT="$release_root/count" FAKE_SIBLING_SIGNED="$release_root/sibling"
+  touch "$AEGIS_MACOS_SIGNING_KEYCHAIN"
+  if CODESIGN="$FAKE_CODESIGN" bash "$SCRIPT_DIR/sign-chromium-app.sh" "$app" "$release_root"; then
+    echo "缺少正式指纹时签名入口仍然运行" >&2
+    exit 1
+  fi
+  [[ ! -e "$FAKE_CODESIGN_LOG" ]]
+  CODESIGN="$FAKE_CODESIGN" bash "$SCRIPT_DIR/sign-chromium-app.sh" "$app" "$release_root" "$FAKE_SIGNING_IDENTITY"
+  rg -q -- "--force --sign $FAKE_SIGNING_IDENTITY --keychain .+Chromium.app$" "$FAKE_CODESIGN_LOG"
+  if rg -q -- '--force .*--deep' "$FAKE_CODESIGN_LOG"; then
+    echo "正式签名调用不应使用 --deep" >&2
+    exit 1
+  fi
+  if rg -- '--force' "$FAKE_CODESIGN_LOG" | rg -v -- "--keychain $AEGIS_MACOS_SIGNING_KEYCHAIN "; then
+    echo "有签名调用未使用本次作业钥匙串" >&2
+    exit 1
+  fi
+  rg -Fq 'certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$FAKE_CODESIGN_LOG"
+)
 
 run_case already
 if rg -q -- '--force' "$TEST_ROOT/already/calls.log"; then
@@ -161,22 +213,29 @@ if rg -q -- '7C33B517942161311A087CE893D2F1CE9B204B44|R3JK7R29AC' "$FAKE_CODESIG
 fi
 unset FAKE_SIGNING_IDENTITY FAKE_SIGNING_TEAM AEGIS_MACOS_LOCAL_SIGNING_IDENTITY AEGIS_MACOS_LOCAL_SIGNING_TEAM
 
-# 包内 Versions/<version>/Helpers/xray 先签名并写入签名后 core-manifest.json，再签 Framework。
+# 包内 Versions/<version>/Helpers/xray 先签名并写入签名后 core-manifest.json，再由内向外签嵌套代码与外层 App（无 --deep）。
 xray_root="$TEST_ROOT/bundled_xray"
 xray_app="$xray_root/Aegis Browser.app"
 xray_ver="$xray_app/Contents/Frameworks/Aegis Browser Framework.framework/Versions/158.0.8127.89"
-mkdir -p "$xray_ver/Helpers" "$xray_ver/Resources"
+mkdir -p "$xray_ver/Helpers/Aegis Browser Helper.app/Contents/MacOS" "$xray_ver/Libraries" "$xray_ver/Resources"
 ln -s "158.0.8127.89" "$xray_app/Contents/Frameworks/Aegis Browser Framework.framework/Versions/Current"
 : > "$xray_ver/Aegis Browser Framework"
-python3 - "$xray_ver/Helpers/xray" "$xray_root/owned-core-lock.json" <<'PY'
+python3 - "$xray_ver/Helpers/xray" "$xray_ver/Libraries/libfake.dylib" \
+  "$xray_ver/Helpers/Aegis Browser Helper.app/Contents/MacOS/Aegis Browser Helper" \
+  "$xray_root/owned-core-lock.json" <<'PY'
 import hashlib, json
 from pathlib import Path
 import sys
 binary = Path(sys.argv[1])
-lock_out = Path(sys.argv[2])
+dylib = Path(sys.argv[2])
+helper_exe = Path(sys.argv[3])
+lock_out = Path(sys.argv[4])
 payload = b"\xcf\xfa\xed\xfe" + bytes(28) + b"local-dev-xray"
 binary.write_bytes(payload)
 binary.chmod(0o755)
+dylib.write_bytes(b"\xcf\xfa\xed\xfe" + bytes(28) + b"fake-dylib")
+helper_exe.write_bytes(b"\xcf\xfa\xed\xfe" + bytes(28) + b"fake-helper")
+helper_exe.chmod(0o755)
 lock_out.write_text(json.dumps({"schemaVersion": 1, "artifact": {"sha256": hashlib.sha256(payload).hexdigest()}}))
 PY
 cat > "$xray_app/Contents/Info.plist" <<'EOF'
@@ -205,10 +264,79 @@ assert manifest["binarySha256"] == actual_sha
 assert manifest["sourceArtifactSha256"] == lock["artifact"]["sha256"]
 assert actual_sha != lock["artifact"]["sha256"]
 force_calls = [c for c in calls if " --force " in f" {c} "]
-xray_idx = next(i for i, c in enumerate(force_calls) if c.endswith("/Versions/158.0.8127.89/Helpers/xray"))
+xray_calls = [i for i, c in enumerate(force_calls) if c.endswith("/Versions/158.0.8127.89/Helpers/xray")]
+assert len(xray_calls) == 1, force_calls
+xray_idx = xray_calls[0]
+dylib_idx = next(i for i, c in enumerate(force_calls) if c.endswith("/Libraries/libfake.dylib"))
+helper_app_idx = next(i for i, c in enumerate(force_calls) if c.endswith("/Helpers/Aegis Browser Helper.app"))
 fw_idx = next(i for i, c in enumerate(force_calls) if c.endswith("/Aegis Browser Framework.framework"))
-assert xray_idx < fw_idx, (xray_idx, fw_idx, force_calls)
+app_idx = next(i for i, c in enumerate(force_calls) if c.endswith("/Aegis Browser.app"))
+assert xray_idx < fw_idx < app_idx, (xray_idx, fw_idx, app_idx, force_calls)
+assert dylib_idx < fw_idx and helper_app_idx < fw_idx, (dylib_idx, helper_app_idx, fw_idx, force_calls)
+assert all(" --deep " not in f" {c} " for c in force_calls), force_calls
 PY
+
+# 未认证的替换 Mach-O 即使带手写匹配 manifest，也必须在签名前被拒绝，不得触发 codesign --force。
+for forged_mode in unsigned_forged signed_forged; do
+  forged_root="$TEST_ROOT/$forged_mode"
+  forged_app="$forged_root/Aegis Browser.app"
+  forged_ver="$forged_app/Contents/Frameworks/Aegis Browser Framework.framework/Versions/158.0.8127.89"
+  mkdir -p "$forged_ver/Helpers" "$forged_ver/Resources/AegisAccessCore"
+  ln -s "158.0.8127.89" "$forged_app/Contents/Frameworks/Aegis Browser Framework.framework/Versions/Current"
+  : > "$forged_ver/Aegis Browser Framework"
+  python3 - "$forged_mode" "$forged_ver/Helpers/xray" \
+    "$forged_ver/Resources/AegisAccessCore/core-manifest.json" \
+    "$forged_root/owned-core-lock.json" <<'PY'
+import hashlib, json, struct, sys
+from pathlib import Path
+mode = sys.argv[1]
+binary = Path(sys.argv[2])
+manifest_path = Path(sys.argv[3])
+lock_out = Path(sys.argv[4])
+locked_sha = hashlib.sha256(b"real-locked-xray-artifact").hexdigest()
+if mode == "unsigned_forged":
+    payload = b"\xcf\xfa\xed\xfe" + bytes(28) + b"unrelated-unsigned-payload"
+else:
+    body = b"unrelated-signed-payload"
+    code_dir = struct.pack(">II", 0xfade0c02, 16) + b"CD012345"
+    sb = struct.pack(">III", 0xfade0cc0, 20 + len(code_dir), 1) + struct.pack(">II", 0, 20) + code_dir
+    payload = struct.pack("<IIIIIIII", 0xfeedfacf, 0x0100000c, 0, 2, 1, 16, 0, 0) + struct.pack("<IIII", 0x1d, 16, 48 + len(body), len(sb)) + body + sb
+binary.write_bytes(payload)
+binary.chmod(0o755)
+lock_out.write_text(json.dumps({"schemaVersion": 1, "artifact": {"sha256": locked_sha}}))
+manifest_path.write_text(json.dumps({
+    "schemaVersion": 2,
+    "binaryRelativePath": "Helpers/xray",
+    "binarySha256": hashlib.sha256(payload).hexdigest(),
+    "sourceArtifactSha256": locked_sha,
+    "exclusiveLoopbackTcp": True,
+    "parentExitWatch": True,
+    "parentHeldListenerLease": True,
+    "systemAllocatedTcpPort": True,
+    "localHttpNoAuth": True,
+    "localSocks5NoAuth": True,
+}))
+PY
+  cat > "$forged_app/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Aegis Browser</string>
+</dict></plist>
+EOF
+  export FAKE_CODESIGN_MODE=never_valid
+  export FAKE_CODESIGN_LOG="$forged_root/calls.log"
+  export FAKE_CODESIGN_COUNT="$forged_root/count"
+  export FAKE_SIBLING_SIGNED="$forged_root/sibling-signed"
+  if AEGIS_OWNED_CORE_LOCK_FOR_TEST="$forged_root/owned-core-lock.json" \
+      CODESIGN="$FAKE_CODESIGN" bash "$SCRIPT_DIR/sign-chromium-app.sh" "$forged_app" "$forged_root" >/dev/null 2>&1; then
+    echo "未认证替换负载 $forged_mode 未被签名前拒绝" >&2
+    exit 1
+  fi
+  if [[ -f "$FAKE_CODESIGN_LOG" ]] && rg -q -- '--force' "$FAKE_CODESIGN_LOG"; then
+    echo "未认证替换负载 $forged_mode 触发了 --force 签名" >&2
+    exit 1
+  fi
+done
 
 for log in "$TEST_ROOT"/*/calls.log; do
   while IFS= read -r call; do
@@ -216,6 +344,12 @@ for log in "$TEST_ROOT"/*/calls.log; do
       echo "不得回退到临时签名" >&2
       exit 1
     }
+    if [[ " $call " == *" --force "* ]]; then
+      [[ " $call " != *" --deep "* ]] || {
+        echo "签名调用不得使用 --deep: $call" >&2
+        exit 1
+      }
+    fi
     if [[ " $call " == *" --verify "* ]]; then
       [[ " $call " == *" --deep "* && " $call " == *" --strict "* ]] || {
         echo "verify call missing --deep/--strict: $call" >&2

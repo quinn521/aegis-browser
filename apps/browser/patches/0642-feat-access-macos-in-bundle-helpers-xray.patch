@@ -1,22 +1,22 @@
-From f1cb7955edb92eb69bc5bb2a440c7efcbf9edee9 Mon Sep 17 00:00:00 2001
+From 16d377ffaa316a6468930dbbe23c86b71f5f3137 Mon Sep 17 00:00:00 2001
 From: quinn521 <287940781+quinn521@users.noreply.github.com>
-Date: Mon, 7 Dec 2026 06:54:38 +0800
+Date: Mon, 7 Dec 2026 12:15:47 +0800
 Subject: [PATCH] feat(access-macos): launch bundled Helpers/xray in place
- without temp copy
+ without UI-thread blocking I/O
 
 ---
- ...cess_internal_core_manager_mac_unittest.cc |  41 ++--
- .../access/access_internal_test_core_mac.cc   | 151 ++++++++++++--
+ ...cess_internal_core_manager_mac_unittest.cc | 111 +++++++--
+ .../access/access_internal_test_core_mac.cc   | 163 +++++++++++--
  .../access/access_internal_test_core_mac.h    |   4 +-
- .../access_internal_test_core_mac_unittest.cc | 185 +++++++++++++++++-
- .../aegis/access/access_local_core_manager.cc |  77 ++++++--
- 5 files changed, 407 insertions(+), 51 deletions(-)
+ .../access_internal_test_core_mac_unittest.cc | 215 +++++++++++++++++-
+ .../aegis/access/access_local_core_manager.cc |  95 ++++++--
+ 5 files changed, 534 insertions(+), 54 deletions(-)
 
 diff --git a/chrome/browser/aegis/access/access_internal_core_manager_mac_unittest.cc b/chrome/browser/aegis/access/access_internal_core_manager_mac_unittest.cc
-index 5daf02a858c91a966d68d29a4d7f01631aaace77..6f50b495818edc6019a3537308483ce8d98fb8e2 100644
+index 5daf02a858c91a966d68d29a4d7f01631aaace77..93d9bcc82d1ccb437020159e42d69ef0fa3ad25e 100644
 --- a/chrome/browser/aegis/access/access_internal_core_manager_mac_unittest.cc
 +++ b/chrome/browser/aegis/access/access_internal_core_manager_mac_unittest.cc
-@@ -1,8 +1,10 @@
+@@ -1,13 +1,17 @@
  // Copyright 2026 GCSA
  #include "chrome/browser/aegis/access/access_local_core_manager.h"
  
@@ -25,9 +25,25 @@ index 5daf02a858c91a966d68d29a4d7f01631aaace77..6f50b495818edc6019a3537308483ce8
  #include <signal.h>
 +#include <sys/proc_info.h>
  #include <sys/socket.h>
++#include <unistd.h>
  
  #include <atomic>
-@@ -35,22 +37,29 @@ namespace {
+ #include <cerrno>
+ 
++#include "base/base_paths.h"
+ #include "base/command_line.h"
+ #include "base/files/file_util.h"
+ #include "base/files/scoped_file.h"
+@@ -19,6 +23,8 @@
+ #include "base/synchronization/waitable_event.h"
+ #include "base/task/execution_fence.h"
+ #include "base/task/thread_pool/thread_pool_instance.h"
++#include "base/test/scoped_command_line.h"
++#include "base/test/scoped_path_override.h"
+ #include "base/test/scoped_run_loop_timeout.h"
+ #include "base/test/task_environment.h"
+ #include "base/test/test_future.h"
+@@ -35,22 +41,29 @@ namespace {
  std::atomic_bool block_retirement{false};
  std::atomic<pid_t> retirement_pid{0};
  std::atomic<uint16_t> retirement_port{0};
@@ -65,7 +81,7 @@ index 5daf02a858c91a966d68d29a4d7f01631aaace77..6f50b495818edc6019a3537308483ce8
    }
    if (const auto inspected = InspectAccessOwnedListenerMac(child); inspected.proof)
      retirement_port.store(inspected.proof->port);
-@@ -307,14 +316,18 @@ TEST_F(AccessInternalCoreManagerMacTest,
+@@ -307,14 +320,18 @@ TEST_F(AccessInternalCoreManagerMacTest,
        stopped));
    base::ScopedAllowBaseSyncPrimitivesForTesting allow_wait;
    EXPECT_TRUE(stopped->TimedWait(base::Seconds(5)));
@@ -90,8 +106,80 @@ index 5daf02a858c91a966d68d29a4d7f01631aaace77..6f50b495818edc6019a3537308483ce8
    EXPECT_TRUE(LoopbackPortHeld(port));
    EXPECT_TRUE(vault_->IsRuntimeReferenced(input_.internal_test_profile->reference));
  }
+@@ -359,5 +376,71 @@ TEST_F(AccessInternalCoreManagerMacTest,
+   EXPECT_EQ(errno, ESRCH);
+   EXPECT_TRUE(LoopbackPortHeld(port));
+ }
++
++TEST(AccessInternalCoreInputMacTest,
++     BundledManifestResolutionDoesNotBlockOnUiThread) {
++  if (!CanUseAccessOptionsForCurrentBuild(
++          aegis_access::AccessOptionsOperation::kActivate)) {
++    GTEST_SKIP() << "This build rejects internal test activation";
++  }
++  base::ScopedTempDir temp;
++  ASSERT_TRUE(temp.CreateUniqueTempDir());
++  const base::FilePath canonical_root =
++      base::MakeAbsoluteFilePath(temp.GetPath());
++  ASSERT_FALSE(canonical_root.empty());
++  const base::FilePath versions_dir =
++      canonical_root.AppendASCII("Aegis Browser Framework.framework")
++          .AppendASCII("Versions");
++  const base::FilePath version_resources =
++      versions_dir.AppendASCII("158.0.8127.89").AppendASCII("Resources");
++  const base::FilePath current_resources =
++      versions_dir.AppendASCII("Current").AppendASCII("Resources");
++  const base::FilePath non_framework_resources =
++      canonical_root.AppendASCII("NotAFramework")
++          .AppendASCII("Versions")
++          .AppendASCII("1.0")
++          .AppendASCII("Resources");
++  ASSERT_TRUE(base::CreateDirectory(version_resources));
++  ASSERT_TRUE(base::CreateDirectory(non_framework_resources));
++  ASSERT_EQ(symlink("158.0.8127.89",
++                    versions_dir.AppendASCII("Current").value().c_str()),
++            0);
++
++  base::test::ScopedCommandLine command;
++  auto* line = command.GetProcessCommandLine();
++  line->RemoveSwitch("aegis-access-dev-core-manifest");
++  line->AppendSwitchASCII("aegis-access-dev-canary-base-url",
++                          "https://canary.example/probe");
++
++  // Versioned Framework Resources resolves lexically without touching disk.
++  {
++    base::ScopedPathOverride assets(base::DIR_ASSETS, version_resources,
++                                    /*is_absolute=*/true, /*create=*/false);
++    base::ScopedDisallowBlocking disallow_ui_io;
++    EXPECT_TRUE(CanResolveAccessInternalTestCoreInput());
++    const auto input = ResolveAccessInternalTestCoreInput({});
++    ASSERT_TRUE(input);
++    EXPECT_EQ(input->source, AccessLocalCoreSource::kInternalTestProfile);
++    EXPECT_EQ(input->manifest,
++              version_resources.AppendASCII("AegisAccessCore")
++                  .AppendASCII("core-manifest.json"));
++  }
++
++  // Versions/Current alias and non-.framework layouts are rejected without I/O.
++  {
++    base::ScopedPathOverride assets(base::DIR_ASSETS, current_resources,
++                                    /*is_absolute=*/true, /*create=*/false);
++    base::ScopedDisallowBlocking disallow_ui_io;
++    EXPECT_FALSE(CanResolveAccessInternalTestCoreInput());
++    EXPECT_FALSE(ResolveAccessInternalTestCoreInput({}));
++  }
++  {
++    base::ScopedPathOverride assets(base::DIR_ASSETS, non_framework_resources,
++                                    /*is_absolute=*/true, /*create=*/false);
++    base::ScopedDisallowBlocking disallow_ui_io;
++    EXPECT_FALSE(CanResolveAccessInternalTestCoreInput());
++    EXPECT_FALSE(ResolveAccessInternalTestCoreInput({}));
++  }
++}
+ }  // namespace
+ }  // namespace aegis::access
 diff --git a/chrome/browser/aegis/access/access_internal_test_core_mac.cc b/chrome/browser/aegis/access/access_internal_test_core_mac.cc
-index 937c4483859d11500e984a51f4a5e1f724af498a..b5a2342372397ca7961d85a9a8ea05b461179cf2 100644
+index 937c4483859d11500e984a51f4a5e1f724af498a..a9a27e91e17ef4f2811219ad715e22face452a04 100644
 --- a/chrome/browser/aegis/access/access_internal_test_core_mac.cc
 +++ b/chrome/browser/aegis/access/access_internal_test_core_mac.cc
 @@ -3,11 +3,14 @@
@@ -117,7 +205,7 @@ index 937c4483859d11500e984a51f4a5e1f724af498a..b5a2342372397ca7961d85a9a8ea05b4
  #include "base/process/launch.h"
  #include "base/posix/unix_domain_socket.h"
  #include "base/strings/string_number_conversions.h"
-@@ -28,6 +32,121 @@
+@@ -28,6 +32,133 @@
  namespace aegis::access {
  namespace {
  using Status = AccessInternalTestCoreLaunchStatusMac;
@@ -187,16 +275,22 @@ index 937c4483859d11500e984a51f4a5e1f724af498a..b5a2342372397ca7961d85a9a8ea05b4
 +    const base::FilePath resources_dir = core_dir.DirName();
 +    const base::FilePath version_dir = resources_dir.DirName();
 +    const base::FilePath versions_dir = version_dir.DirName();
++    const base::FilePath framework_dir = versions_dir.DirName();
++    const std::string framework_name = framework_dir.BaseName().value();
++    constexpr std::string_view kFrameworkExtension = ".framework";
 +    if (core_dir.BaseName().value() != "AegisAccessCore" ||
 +        resources_dir.BaseName().value() != "Resources" ||
 +        version_dir.empty() || version_dir.BaseName().value() == "Current" ||
-+        versions_dir.BaseName().value() != "Versions") {
++        versions_dir.BaseName().value() != "Versions" ||
++        framework_name.size() <= kFrameworkExtension.size() ||
++        !framework_name.ends_with(kFrameworkExtension)) {
 +      return false;
 +    }
 +    const base::FilePath helpers_dir = version_dir.AppendASCII("Helpers");
 +    const base::FilePath candidate = helpers_dir.AppendASCII("xray");
-+    for (const auto& entry : {versions_dir, version_dir, resources_dir,
-+                              core_dir, manifest_path, helpers_dir, candidate}) {
++    for (const auto& entry : {framework_dir, versions_dir, version_dir,
++                              resources_dir, core_dir, manifest_path,
++                              helpers_dir, candidate}) {
 +      if (!IsNonSymlinkEntry(entry))
 +        return false;
 +    }
@@ -206,8 +300,14 @@ index 937c4483859d11500e984a51f4a5e1f724af498a..b5a2342372397ca7961d85a9a8ea05b4
 +        base::MakeAbsoluteFilePath(manifest_path);
 +    const base::FilePath canonical_candidate =
 +        base::MakeAbsoluteFilePath(candidate);
++    const base::FilePath canonical_versions = canonical_version.DirName();
++    const std::string canonical_framework_name =
++        canonical_versions.DirName().BaseName().value();
 +    if (canonical_version.empty() ||
 +        canonical_version.BaseName().value() == "Current" ||
++        canonical_versions.BaseName().value() != "Versions" ||
++        canonical_framework_name.size() <= kFrameworkExtension.size() ||
++        !canonical_framework_name.ends_with(kFrameworkExtension) ||
 +        canonical_manifest !=
 +            canonical_version.AppendASCII("Resources")
 +                .AppendASCII("AegisAccessCore")
@@ -239,7 +339,7 @@ index 937c4483859d11500e984a51f4a5e1f724af498a..b5a2342372397ca7961d85a9a8ea05b4
  bool ValidBinding(const AccessInternalTestCoreBindingMac& binding) {
    return base::Uuid::ParseLowercase(binding.profile_id).is_valid() &&
        base::Uuid::ParseLowercase(binding.reference.id).is_valid() &&
-@@ -79,10 +198,15 @@ AccessInternalTestCoreLaunchStatusMac LaunchAccessInternalTestCoreMac(
+@@ -79,10 +210,15 @@ AccessInternalTestCoreLaunchStatusMac LaunchAccessInternalTestCoreMac(
      return Status::kInvalidBinding;
    if (!reference_lease || !reference_lease->Matches(binding.channel,
            binding.vault_scope_hash, binding.reference)) return Status::kSecretUnavailable;
@@ -257,7 +357,7 @@ index 937c4483859d11500e984a51f4a5e1f724af498a..b5a2342372397ca7961d85a9a8ea05b4
    const auto manifest = base::JSONReader::ReadDict(manifest_json, base::JSON_PARSE_RFC);
    if (!manifest || manifest->FindInt("schemaVersion") != 2 ||
        manifest->FindBool("exclusiveLoopbackTcp") != true ||
-@@ -96,16 +220,19 @@ AccessInternalTestCoreLaunchStatusMac LaunchAccessInternalTestCoreMac(
+@@ -96,16 +232,19 @@ AccessInternalTestCoreLaunchStatusMac LaunchAccessInternalTestCoreMac(
        manifest->FindBool(binding.selected_transport == Transport::kSocks5
                              ? "localSocks5NoAuth" : "localHttpNoAuth") != true)
      return Status::kUnsupportedProtocol;
@@ -284,7 +384,7 @@ index 937c4483859d11500e984a51f4a5e1f724af498a..b5a2342372397ca7961d85a9a8ea05b4
    AccessTestNodeVaultMac vault(binding.channel, binding.vault_scope_hash);
    const auto node = vault.Read(binding.reference);
    if (!node) return Status::kSecretUnavailable;
-@@ -117,12 +244,6 @@ AccessInternalTestCoreLaunchStatusMac LaunchAccessInternalTestCoreMac(
+@@ -117,12 +256,6 @@ AccessInternalTestCoreLaunchStatusMac LaunchAccessInternalTestCoreMac(
    if (base::TimeTicks::Now() >= deadline) return Status::kDeadlineExceeded;
    if (!directory.CreateUniqueTempDir() || !base::SetPosixFilePermissions(directory.GetPath(), 0700))
      return Status::kStageFailed;
@@ -313,7 +413,7 @@ index 83a8585edb6dd7111661a3543602f930f1bdee05..99713da8f7e27cd703021ae7b7a20df1
  // helper validates that exact scope/reference and never creates or renews a
  // runtime authorization. Keep the lease until confirmed retirement.
 diff --git a/chrome/browser/aegis/access/access_internal_test_core_mac_unittest.cc b/chrome/browser/aegis/access/access_internal_test_core_mac_unittest.cc
-index 959c9aa2e215efad7b55e0b417860d72e27f6b2d..7c64104bd6184169b369dbcc6a0cc53744351562 100644
+index 959c9aa2e215efad7b55e0b417860d72e27f6b2d..ce49c541e8784a654180fd0af8851684896cfe61 100644
 --- a/chrome/browser/aegis/access/access_internal_test_core_mac_unittest.cc
 +++ b/chrome/browser/aegis/access/access_internal_test_core_mac_unittest.cc
 @@ -2,11 +2,13 @@
@@ -344,7 +444,7 @@ index 959c9aa2e215efad7b55e0b417860d72e27f6b2d..7c64104bd6184169b369dbcc6a0cc537
    }
    const auto deadline = base::TimeTicks::Now() + base::Seconds(5);
    auto one = InspectAccessOwnedListenerMac(*first.child), two = InspectAccessOwnedListenerMac(*second.child);
-@@ -176,5 +179,181 @@ TEST(AccessInternalTestCoreMacTest, PinnedCoreLoadsNativeKeychainConfigViaPipeAn
+@@ -176,5 +179,211 @@ TEST(AccessInternalTestCoreMacTest, PinnedCoreLoadsNativeKeychainConfigViaPipeAn
    EXPECT_FALSE(AccessOwnedListenerStillMatchesMac(*first.child, *one.proof));
    EXPECT_TRUE(AccessOwnedListenerStillMatchesMac(*second.child, *two.proof));
  }
@@ -458,6 +558,36 @@ index 959c9aa2e215efad7b55e0b417860d72e27f6b2d..7c64104bd6184169b369dbcc6a0cc537
 +                  state.listener_channel),
 +              Status::kInvalidManifest);
 +  }
++
++  // Symlinked .framework directory must also be rejected.
++  const base::FilePath real_framework =
++      temp.GetPath().AppendASCII("Aegis Browser Framework.framework");
++  const base::FilePath symlink_framework =
++      temp.GetPath().AppendASCII("Alias Framework.framework");
++  ASSERT_EQ(symlink(real_framework.value().c_str(),
++                    symlink_framework.value().c_str()),
++            0);
++  ASSERT_EQ(unlink(helper.value().c_str()), 0);
++  ASSERT_TRUE(base::Move(outside, helper));
++  {
++    OwnedLaunch state;
++    state.lease = AccessTestNodeVaultMac::ReserveRuntimeReference(
++        alpha_binding.channel, alpha_binding.vault_scope_hash,
++        alpha_binding.reference);
++    ASSERT_TRUE(state.lease);
++    const base::FilePath alias_manifest =
++        symlink_framework.AppendASCII("Versions")
++            .AppendASCII("158.0.8127.89")
++            .AppendASCII("Resources")
++            .AppendASCII("AegisAccessCore")
++            .AppendASCII("core-manifest.json");
++    EXPECT_EQ(LaunchAccessInternalTestCoreMac(
++                  alpha_identity, alias_manifest, alpha_binding,
++                  base::TimeTicks::Now() + base::Seconds(5), state.directory,
++                  state.process, state.child, state.lease,
++                  state.listener_channel),
++              Status::kInvalidManifest);
++  }
 +}
 +
 +TEST(AccessInternalTestCoreMacTest,
@@ -527,38 +657,71 @@ index 959c9aa2e215efad7b55e0b417860d72e27f6b2d..7c64104bd6184169b369dbcc6a0cc537
  }  // namespace
  }  // namespace aegis::access
 diff --git a/chrome/browser/aegis/access/access_local_core_manager.cc b/chrome/browser/aegis/access/access_local_core_manager.cc
-index df866055c937b095469cd006c45aba72a227bb76..463dbb4035f76bf8a79ae5e7f9e08d534937ba60 100644
+index df866055c937b095469cd006c45aba72a227bb76..1b0fdda5a68b7078c30726c3d79c6c7eb89f90d1 100644
 --- a/chrome/browser/aegis/access/access_local_core_manager.cc
 +++ b/chrome/browser/aegis/access/access_local_core_manager.cc
-@@ -87,40 +87,81 @@ std::optional<AccessLocalCoreInput> ResolveAccessLocalCoreInput() {
+@@ -5,6 +5,7 @@
+ #include <array>
+ #include <atomic>
+ #include <cerrno>
++#include <string_view>
+ #include <vector>
+ 
+ #include "base/barrier_closure.h"
+@@ -87,40 +88,92 @@ std::optional<AccessLocalCoreInput> ResolveAccessLocalCoreInput() {
  #endif
  }
  #if BUILDFLAG(IS_MAC)
 -bool CanResolveAccessInternalTestCoreInput() {
+-#if BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED)
+-  if (!CanUseAccessOptionsForCurrentBuild(aegis_access::AccessOptionsOperation::kActivate) ||
+-      AccessBuildIdentityForCurrentBuild().product != aegis_access::AccessProductChannel::kDebug)
+-    return false;
+-  const auto* command = base::CommandLine::ForCurrentProcess();
+-  const auto manifest = command->GetSwitchValuePath("aegis-access-dev-core-manifest");
+-  const GURL canary(command->GetSwitchValueASCII("aegis-access-dev-canary-base-url"));
+-  return manifest.IsAbsolute() && !manifest.ReferencesParent() && canary.is_valid() &&
+-         canary.SchemeIs("https") && canary.has_host() && !canary.has_username() &&
+-         !canary.has_password() && !canary.has_ref() && !canary.has_query() &&
 +namespace {
++constexpr std::string_view kFrameworkExtension = ".framework";
++
++bool HasValidInternalCanaryBaseUrl(const base::CommandLine* command) {
++  const GURL canary(
++      command->GetSwitchValueASCII("aegis-access-dev-canary-base-url"));
++  return canary.is_valid() && canary.SchemeIs("https") && canary.has_host() &&
++         !canary.has_username() && !canary.has_password() &&
++         !canary.has_ref() && !canary.has_query() &&
+          canary.spec().size() <= 1900;
+-#else
+-  return false;
++}
++
++// Pure lexical path resolution safe on BrowserThread::UI (no blocking disk
++// I/O). Canonicalization, symlink rejection, manifest parsing, and SHA-256
++// pinning execute on AccessLocalCoreManager's blocking worker thread inside
++// LaunchAccessInternalTestCoreMac.
 +std::optional<base::FilePath> ResolveBundledAccessInternalCoreManifestMac() {
 +  base::FilePath assets;
 +  if (!base::PathService::Get(base::DIR_ASSETS, &assets))
 +    return std::nullopt;
-+  const base::FilePath canonical_assets = base::MakeAbsoluteFilePath(assets);
-+  if (canonical_assets.empty() ||
-+      canonical_assets.BaseName().value() != "Resources") {
++  assets = assets.StripTrailingSeparators();
++  if (assets.empty() || !assets.IsAbsolute() || assets.ReferencesParent() ||
++      assets.BaseName().value() != "Resources") {
 +    return std::nullopt;
 +  }
-+  const base::FilePath version_dir = canonical_assets.DirName();
++  const base::FilePath version_dir = assets.DirName();
++  const base::FilePath versions_dir = version_dir.DirName();
++  const base::FilePath framework_dir = versions_dir.DirName();
++  const std::string framework_name = framework_dir.BaseName().value();
 +  if (version_dir.empty() || version_dir.BaseName().value() == "Current" ||
-+      version_dir.DirName().BaseName().value() != "Versions" ||
-+      base::IsLink(version_dir.DirName()) || base::IsLink(version_dir) ||
-+      base::IsLink(canonical_assets)) {
++      versions_dir.BaseName().value() != "Versions" ||
++      framework_name.size() <= kFrameworkExtension.size() ||
++      !framework_name.ends_with(kFrameworkExtension)) {
 +    return std::nullopt;
 +  }
-+  const base::FilePath core_dir = canonical_assets.AppendASCII("AegisAccessCore");
-+  const base::FilePath manifest = core_dir.AppendASCII("core-manifest.json");
-+  if (base::IsLink(core_dir) || base::IsLink(manifest) ||
-+      !base::PathExists(manifest)) {
-+    return std::nullopt;
-+  }
-+  return manifest;
++  return assets.AppendASCII("AegisAccessCore")
++      .AppendASCII("core-manifest.json");
 +}
 +
 +std::optional<base::FilePath> ResolveSelectedAccessInternalCoreManifestMac() {
@@ -569,10 +732,7 @@ index df866055c937b095469cd006c45aba72a227bb76..463dbb4035f76bf8a79ae5e7f9e08d53
 +  }
 +  const auto* command = base::CommandLine::ForCurrentProcess();
 +  if (command->HasSwitch("aegis-access-dev-core-manifest")) {
- #if BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED)
--  if (!CanUseAccessOptionsForCurrentBuild(aegis_access::AccessOptionsOperation::kActivate) ||
--      AccessBuildIdentityForCurrentBuild().product != aegis_access::AccessProductChannel::kDebug)
--    return false;
++#if BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED)
 +    if (identity.product != aegis_access::AccessProductChannel::kDebug)
 +      return std::nullopt;
 +    const auto manifest =
@@ -581,7 +741,7 @@ index df866055c937b095469cd006c45aba72a227bb76..463dbb4035f76bf8a79ae5e7f9e08d53
 +        !manifest.ReferencesParent()) {
 +      return manifest;
 +    }
-+#endif
+ #endif
 +    return std::nullopt;
 +  }
 +  return ResolveBundledAccessInternalCoreManifestMac();
@@ -589,32 +749,24 @@ index df866055c937b095469cd006c45aba72a227bb76..463dbb4035f76bf8a79ae5e7f9e08d53
 +}  // namespace
 +
 +bool CanResolveAccessInternalTestCoreInput() {
-   const auto* command = base::CommandLine::ForCurrentProcess();
--  const auto manifest = command->GetSwitchValuePath("aegis-access-dev-core-manifest");
--  const GURL canary(command->GetSwitchValueASCII("aegis-access-dev-canary-base-url"));
--  return manifest.IsAbsolute() && !manifest.ReferencesParent() && canary.is_valid() &&
--         canary.SchemeIs("https") && canary.has_host() && !canary.has_username() &&
--         !canary.has_password() && !canary.has_ref() && !canary.has_query() &&
-+  const GURL canary(
-+      command->GetSwitchValueASCII("aegis-access-dev-canary-base-url"));
-+  return ResolveSelectedAccessInternalCoreManifestMac().has_value() &&
-+         canary.is_valid() && canary.SchemeIs("https") && canary.has_host() &&
-+         !canary.has_username() && !canary.has_password() &&
-+         !canary.has_ref() && !canary.has_query() &&
-          canary.spec().size() <= 1900;
--#else
--  return false;
--#endif
++  const auto* command = base::CommandLine::ForCurrentProcess();
++  return HasValidInternalCanaryBaseUrl(command) &&
++         ResolveSelectedAccessInternalCoreManifestMac().has_value();
  }
  std::optional<AccessLocalCoreInput> ResolveAccessInternalTestCoreInput(
      AccessInternalTestCoreBindingMac binding) {
 -#if BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED)
-   if (!CanResolveAccessInternalTestCoreInput()) return std::nullopt;
-+  const auto manifest = ResolveSelectedAccessInternalCoreManifestMac();
-+  if (!manifest) return std::nullopt;
+-  if (!CanResolveAccessInternalTestCoreInput()) return std::nullopt;
    const auto* command = base::CommandLine::ForCurrentProcess();
 -  const auto manifest = command->GetSwitchValuePath("aegis-access-dev-core-manifest");
-   const GURL canary(command->GetSwitchValueASCII("aegis-access-dev-canary-base-url"));
+-  const GURL canary(command->GetSwitchValueASCII("aegis-access-dev-canary-base-url"));
++  if (!HasValidInternalCanaryBaseUrl(command))
++    return std::nullopt;
++  const auto manifest = ResolveSelectedAccessInternalCoreManifestMac();
++  if (!manifest)
++    return std::nullopt;
++  const GURL canary(
++      command->GetSwitchValueASCII("aegis-access-dev-canary-base-url"));
    binding.canary_marker = base::Uuid::GenerateRandomV4().AsLowercaseString();
    std::erase(binding.canary_marker, '-');
    binding.canary_url = net::AppendQueryParameter(canary, "nonce", binding.canary_marker);

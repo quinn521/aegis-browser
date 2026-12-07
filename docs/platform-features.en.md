@@ -31,6 +31,8 @@ Source: supported by source or the product contract. Partial: defined difference
 | Network access rules and permissions | Source | Source | Source | Partial |
 | Profile and restart compatibility | Source | Source | Source | Partial |
 | Updates, integrity and recovery | Source | Source | Source | System |
+| Mac manual and Sparkle updates | Source | Not ported | Not ported | System |
+| Aegis Link desktop accounts and profile sync | Source | Source | Not ported | Not ported |
 | Desktop mouse gestures | Source | Source | Not ported | Not ported |
 | Search, home page and startup | Source | Source | Source | Source |
 | Page display and site permissions | Source | Source | Source | Partial |
@@ -248,6 +250,22 @@ iOS Simulator evidence：[docs/audit/ios-portable-features-2026-10-11.zh-CN.md](
 `release-update` — Installation and updates depend on iOS distribution eligibility; no desktop-style updater.
 
 Source：[apps/ios/AegisApp/Info.plist](../apps/ios/AegisApp/Info.plist)
+
+Runtime acceptance not completed for this item in this work。
+
+### Mac manual and Sparkle updates
+
+`macos-sparkle-update` — iOS installation and updates follow the system distribution flow.
+
+Source：[apps/ios/AegisApp/Info.plist](../apps/ios/AegisApp/Info.plist) · [apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+Runtime acceptance not completed for this item in this work。
+
+### Aegis Link desktop accounts and profile sync
+
+`aegis-link-desktop-sync` — The current Aegis Link account and profile sync release scope covers Mac and Windows.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
 
 Runtime acceptance not completed for this item in this work。
 
@@ -511,7 +529,7 @@ Runtime acceptance not completed for this item in this work。
 
 `android-access-options-admission` — This entry tracks channel admission for the standard Android APK.
 
-Source：[apps/browser/patches-android/0362-open-android-access-options-from-trusted-tab.patch](../apps/browser/patches-android/0362-open-android-access-options-from-trusted-tab.patch)
+Source：[apps/browser/patches-android/0363-open-android-access-options-from-trusted-tab.patch](../apps/browser/patches-android/0363-open-android-access-options-from-trusted-tab.patch)
 
 Runtime acceptance not completed for this item in this work。
 

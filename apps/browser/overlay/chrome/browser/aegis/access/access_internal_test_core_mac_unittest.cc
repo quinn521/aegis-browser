@@ -289,6 +289,36 @@ TEST(AccessInternalTestCoreMacTest,
                   state.listener_channel),
               Status::kInvalidManifest);
   }
+
+  // Symlinked .framework directory must also be rejected.
+  const base::FilePath real_framework =
+      temp.GetPath().AppendASCII("Aegis Browser Framework.framework");
+  const base::FilePath symlink_framework =
+      temp.GetPath().AppendASCII("Alias Framework.framework");
+  ASSERT_EQ(symlink(real_framework.value().c_str(),
+                    symlink_framework.value().c_str()),
+            0);
+  ASSERT_EQ(unlink(helper.value().c_str()), 0);
+  ASSERT_TRUE(base::Move(outside, helper));
+  {
+    OwnedLaunch state;
+    state.lease = AccessTestNodeVaultMac::ReserveRuntimeReference(
+        alpha_binding.channel, alpha_binding.vault_scope_hash,
+        alpha_binding.reference);
+    ASSERT_TRUE(state.lease);
+    const base::FilePath alias_manifest =
+        symlink_framework.AppendASCII("Versions")
+            .AppendASCII("158.0.8127.89")
+            .AppendASCII("Resources")
+            .AppendASCII("AegisAccessCore")
+            .AppendASCII("core-manifest.json");
+    EXPECT_EQ(LaunchAccessInternalTestCoreMac(
+                  alpha_identity, alias_manifest, alpha_binding,
+                  base::TimeTicks::Now() + base::Seconds(5), state.directory,
+                  state.process, state.child, state.lease,
+                  state.listener_channel),
+              Status::kInvalidManifest);
+  }
 }
 
 TEST(AccessInternalTestCoreMacTest,

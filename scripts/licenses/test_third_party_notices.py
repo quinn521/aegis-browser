@@ -4,7 +4,9 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -410,7 +412,23 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 with self.assertRaisesRegex(ValueError, "no matching license and source record"):
                     notices.install_macos(app, product, verified_product=True)
 
-    def test_framework_helpers_xray_supports_unsigned_and_sealed_signed_states(self):
+    def _build_signed_macho64(self, body=b"fixture-xray-code"):
+        # Minimal valid 64-bit little-endian Mach-O containing one LC_CODE_SIGNATURE
+        # pointing to a valid CSMAGIC_EMBEDDED_SIGNATURE + CSMAGIC_CODEDIRECTORY SuperBlob.
+        code_dir = struct.pack(">II", notices.CSMAGIC_CODEDIRECTORY, 16) + b"CD012345"
+        superblob_len = 12 + 8 + len(code_dir)
+        superblob = (
+            struct.pack(">III", notices.CSMAGIC_EMBEDDED_SIGNATURE, superblob_len, 1)
+            + struct.pack(">II", 0, 20)
+            + code_dir
+        )
+        # Header (32 bytes) + 1 load command (LC_CODE_SIGNATURE, 16 bytes) + body + superblob
+        dataoff = 32 + 16 + len(body)
+        header = struct.pack("<IIIIIIII", 0xfeedfacf, 0x0100000c, 0, 2, 1, 16, 0, 0)
+        lc_sig = struct.pack("<IIII", notices.MACHO_LC_CODE_SIGNATURE, 16, dataoff, len(superblob))
+        return header + lc_sig + body + superblob
+
+    def test_framework_helpers_xray_supports_unsigned_and_authenticated_signed_states(self):
         with tempfile.TemporaryDirectory() as temp:
             app = Path(temp) / "Aegis Browser.app"
             version_dir = app / "Contents/Frameworks/Aegis Browser Framework.framework/Versions/158.0.8127.89"
@@ -444,29 +462,124 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             bundled = (app / "Contents/Resources/AegisThirdPartyNotices.txt").read_bytes()
             self.assertIn(b"Patch, source lock and build instructions:", bundled)
 
-            # 2. Post-sign mutated Helpers/xray without sealed manifest is rejected.
-            signed_bytes = unsigned_bytes + b"-developer-id-signature"
-            binary.write_bytes(signed_bytes)
+            # 2. Unsigned/magic-only replacement cannot be sealed or accepted, even with a hand-written manifest.
+            forged_unsigned = b"\xcf\xfa\xed\xfe" + bytes(28) + b"unrelated-unsigned-payload"
+            binary.write_bytes(forged_unsigned)
+            with self.assertRaisesRegex(ValueError, "signed Mach-O"):
+                notices.seal_framework_xray_manifest(version_dir, source_sha)
+            manifest_path = version_dir / "Resources/AegisAccessCore/core-manifest.json"
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            manifest_path.write_text(json.dumps({
+                "schemaVersion": 2,
+                "binaryRelativePath": "Helpers/xray",
+                "binarySha256": hashlib.sha256(forged_unsigned).hexdigest(),
+                "sourceArtifactSha256": source_sha,
+                **{flag: True for flag in notices.MAC_CORE_REQUIRED_FLAGS},
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "no matching license and source record"):
+                notices.verify_framework_xray_helper(version_dir, binary, manifest_path, source_sha, allow_signed=False)
+            with self.assertRaisesRegex(ValueError, "no matching license and source record"):
+                notices.verify_framework_xray_helper(
+                    version_dir, binary, manifest_path, source_sha,
+                    allow_signed=True, signed_provenance_verifier=lambda _v, _b: None,
+                )
             with patch.object(notices, "read", side_effect=read_fixture):
                 with self.assertRaisesRegex(ValueError, "no matching license and source record"):
                     notices.install_macos(app)
+                with self.assertRaisesRegex(ValueError, "no matching license and source record"):
+                    notices.install_macos(app, allow_signed_xray=True, signed_provenance_verifier=lambda _v, _b: None)
 
-            # 3. Sealing manifest binds post-sign binarySha256 and sourceArtifactSha256.
+            # 3. Signed Mach-O without a sealed manifest is rejected even with provenance verifier.
+            manifest_path.unlink()
+            signed_bytes = self._build_signed_macho64(b"signed-xray-body")
+            binary.write_bytes(signed_bytes)
+            with patch.object(notices, "read", side_effect=read_fixture):
+                with self.assertRaisesRegex(ValueError, "no matching license and source record"):
+                    notices.install_macos(app, allow_signed_xray=True, signed_provenance_verifier=lambda _v, _b: None)
+
+            # 4. Sealing manifest binds post-sign binarySha256 and sourceArtifactSha256,
+            #    but still rejects pre-sign mode and unauthenticated default codesign check.
             manifest_path = notices.seal_framework_xray_manifest(version_dir, source_sha)
             manifest = json.loads(manifest_path.read_text("utf-8"))
             self.assertEqual(manifest["binaryRelativePath"], "Helpers/xray")
             self.assertEqual(manifest["binarySha256"], hashlib.sha256(signed_bytes).hexdigest())
             self.assertEqual(manifest["sourceArtifactSha256"], source_sha)
+            with self.assertRaisesRegex(ValueError, "no matching license and source record"):
+                notices.verify_framework_xray_helper(version_dir, binary, manifest_path, source_sha, allow_signed=False)
             with patch.object(notices, "read", side_effect=read_fixture):
-                notices.install_macos(app)
+                with self.assertRaisesRegex(ValueError, "no matching license and source record"):
+                    notices.install_macos(app)
+                # Default codesign provenance rejects unauthenticated signed Mach-O payload.
+                with self.assertRaisesRegex(ValueError, "no authenticated signing provenance"):
+                    notices.install_macos(app, allow_signed_xray=True)
 
-            # 4. Misplaced Helpers/xray outside Versions/<version>/Helpers is rejected.
+            # 5. Authenticated signed Mach-O + sealed manifest succeeds when provenance verifies.
+            provenance_calls = []
+            with patch.object(notices, "read", side_effect=read_fixture):
+                notices.install_macos(
+                    app,
+                    allow_signed_xray=True,
+                    signed_provenance_verifier=lambda vd, b: provenance_calls.append((vd, b)),
+                )
+            self.assertEqual(provenance_calls, [(version_dir.resolve(), binary.resolve())])
+
+            # 6. verify_framework_xray_codesign checks both Helpers/xray and enclosing .framework.
+            with patch.object(notices.subprocess, "run") as mock_run:
+                mock_run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
+                notices.verify_framework_xray_codesign(version_dir, binary, codesign_bin=str(binary))
+                self.assertEqual(mock_run.call_count, 2)
+                verified_targets = [call.args[0][-1] for call in mock_run.call_args_list]
+                self.assertEqual(verified_targets, [str(binary), str(version_dir.parent.parent)])
+            with patch.object(notices.subprocess, "run") as mock_run:
+                mock_run.side_effect = [
+                    subprocess.CompletedProcess([], 0, b"", b""),
+                    subprocess.CompletedProcess([], 1, b"", b"sealed resource modified"),
+                ]
+                with self.assertRaisesRegex(ValueError, "no authenticated signing provenance"):
+                    notices.verify_framework_xray_codesign(version_dir, binary, codesign_bin=str(binary))
+
+            # 7. Misplaced Helpers/xray outside Versions/<version>/Helpers is rejected.
             stray = app / "Contents/Helpers/xray"
             stray.parent.mkdir(parents=True)
             stray.write_bytes(unsigned_bytes)
             with patch.object(notices, "read", side_effect=read_fixture):
                 with self.assertRaisesRegex(ValueError, "Invalid bundled macOS Xray path"):
                     notices.install_macos(app)
+
+    @unittest.skipUnless(
+        sys.platform == "darwin" and Path("/usr/bin/codesign").is_file() and Path("/usr/bin/true").is_file(),
+        "Real macOS codesign provenance check requires macOS",
+    )
+    def test_real_adhoc_signed_unrelated_macho_is_rejected_with_handwritten_manifest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp) / "Aegis Browser.app"
+            version_dir = app / "Contents/Frameworks/Aegis Browser Framework.framework/Versions/158.0.8127.89"
+            (version_dir / "Helpers").mkdir(parents=True)
+            (version_dir / "Resources/AegisAccessCore").mkdir(parents=True)
+            binary = version_dir / "Helpers/xray"
+            shutil.copyfile("/usr/bin/true", binary)
+            binary.chmod(0o755)
+            subprocess.run(
+                ["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", str(binary)],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            payload = binary.read_bytes()
+            self.assertTrue(notices.has_macho_code_signature(payload))
+            locked_sha = hashlib.sha256(b"real-locked-xray-artifact").hexdigest()
+            manifest_path = version_dir / "Resources/AegisAccessCore/core-manifest.json"
+            manifest_path.write_text(json.dumps({
+                "schemaVersion": 2,
+                "binaryRelativePath": "Helpers/xray",
+                "binarySha256": hashlib.sha256(payload).hexdigest(),
+                "sourceArtifactSha256": locked_sha,
+                **{flag: True for flag in notices.MAC_CORE_REQUIRED_FLAGS},
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "no matching license and source record"):
+                notices.verify_framework_xray_helper(version_dir, binary, manifest_path, locked_sha, allow_signed=False)
+            with self.assertRaisesRegex(ValueError, "no authenticated signing provenance"):
+                notices.verify_framework_xray_helper(version_dir, binary, manifest_path, locked_sha, allow_signed=True)
 
 
 if __name__ == "__main__":

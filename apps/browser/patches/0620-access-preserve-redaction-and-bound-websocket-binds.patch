@@ -5,9 +5,9 @@ Subject: [PATCH] Preserve structured log authorities and charge outstanding
  WebSocket context binds
 
 ---
- .../browser/aegis/access/access_core_log.cc   | 38 ++++++++++++++++---
- .../aegis/access/access_core_log_unittest.cc  |  7 +++-
- .../access_proxying_url_loader_factory.cc     | 30 +++++++++++++--
+ chrome/browser/aegis/access/access_core_log.cc     | 38 +++++++++++++++++++---
+ .../aegis/access/access_core_log_unittest.cc       |  7 +++-
+ .../access/access_proxying_url_loader_factory.cc   | 30 +++++++++++++++--
  3 files changed, 66 insertions(+), 9 deletions(-)
 
 diff --git a/chrome/browser/aegis/access/access_core_log.cc b/chrome/browser/aegis/access/access_core_log.cc
@@ -96,10 +96,10 @@ index 2e172c2d5dbb7794d2c15936258e9dbf9eff7a06..6fcff9df537c22cc4e0e860c17915c9a
          "tcp:[2001:db8::7]:443", "private.example:443", "tcp:192.0.2.1:443",
          "tcp:[::ffff:c000:202]:443", "target-secret.example:443",
 diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
-index 24595f20d87618332e82baa795d42f5dd3f341b2..5d359f9d6e6a188eaee8db280e1ff2738b617a05 100644
+index a4d4e7e05e6463b7e357e64bdf9844e022d21589..1a41531fb8b4e07df70b78d6e13399f2c14f126a 100644
 --- a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
 +++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
-@@ -356,6 +356,21 @@ class BrowserContextData : public base::SupportsUserData::Data {
+@@ -371,6 +371,21 @@ class BrowserContextData : public base::SupportsUserData::Data {
        Profile* profile,
        const AccessWebSocketPreparation* preparation);
    static size_t PendingWebSocketPreparationsForTesting(Profile* profile);
@@ -121,7 +121,7 @@ index 24595f20d87618332e82baa795d42f5dd3f341b2..5d359f9d6e6a188eaee8db280e1ff273
    static void RequestWebSocketClose(
        Profile* profile,
        const std::string& id,
-@@ -601,6 +616,8 @@ class BrowserContextData : public base::SupportsUserData::Data {
+@@ -625,6 +640,8 @@ class BrowserContextData : public base::SupportsUserData::Data {
    std::map<uint64_t, std::unique_ptr<PendingDocumentFactory>> pending_documents_;
    uint64_t next_pending_id_ = 0;
  #if BUILDFLAG(IS_MAC)
@@ -130,7 +130,7 @@ index 24595f20d87618332e82baa795d42f5dd3f341b2..5d359f9d6e6a188eaee8db280e1ff273
    std::map<const AccessWebSocketPreparation*,
             scoped_refptr<AccessWebSocketPreparation>>
        pending_websocket_preparations_;
-@@ -937,13 +954,21 @@ class AccessWebSocketPreparation
+@@ -984,13 +1001,21 @@ class AccessWebSocketPreparation
        Finish(net::ERR_NETWORK_CHANGED);
        return;
      }
@@ -154,7 +154,7 @@ index 24595f20d87618332e82baa795d42f5dd3f341b2..5d359f9d6e6a188eaee8db280e1ff273
      auto* process = CurrentProcess();
      if (!context || !process || !CanDispatch()) {
        Finish(net::ERR_NETWORK_CHANGED);
-@@ -1222,7 +1247,6 @@ bool BrowserContextData::ReserveWebSocketPreparation(
+@@ -1297,7 +1322,6 @@ bool BrowserContextData::ReserveWebSocketPreparation(
      Profile* profile,
      scoped_refptr<AccessWebSocketPreparation> preparation) {
    auto& pending = GetOrCreate(profile)->pending_websocket_preparations_;
@@ -162,3 +162,5 @@ index 24595f20d87618332e82baa795d42f5dd3f341b2..5d359f9d6e6a188eaee8db280e1ff273
    if (pending.size() >= kMaxPendingWebSocketPreparations)
      return false;
    const auto* key = preparation.get();
+-- 
+2.50.1

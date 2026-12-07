@@ -6,6 +6,7 @@ from configparser import ConfigParser
 from contextlib import ExitStack, contextmanager, nullcontext
 import copy
 import datetime as dt
+import fnmatch
 from functools import partial
 import hashlib
 import importlib.util
@@ -41,6 +42,7 @@ PLATFORMS = {
     'android': ('Android', 'Linux', {'aarch64', 'arm64', 'amd64', 'x86_64'}, 'aegis-android.gn', 'AegisAndroid'),
 }
 REQUIRED_CHECKS = {'native_tests', 'browser_smoke', 'actor_permissions', 'v8_security_regressions'}
+RELEASE_PLATFORM = {'mac': 'mac-arm64', 'windows': 'win-x64', 'android': 'android-arm64'}
 # The candidate builds both the product APK and the native test APK.
 ANDROID_CANDIDATE_PROFILE = 'internal'
 ANDROID_CANDIDATE_OUTPUT = 'AegisAndroidCandidate'
@@ -2060,8 +2062,107 @@ def validate_receipt(receipt, artifact_hash, run_id, android_dependencies=None):
     checks = receipt.get('checks', {})
     if any(checks.get(key) != 'passed' for key in REQUIRED_CHECKS):
         raise ValueError('原生、浏览器运行、Actor 或漏洞回归尚未全部通过')
-    if not receipt.get('evidenceFiles'):
+    if not isinstance(receipt.get('evidenceFiles'), list) or not receipt['evidenceFiles']:
         raise ValueError('验收记录缺少实际日志文件')
+
+
+def collect_runtime_receipt(command, artifact, src, out, evidence, minimum, result, baseline, features, *,
+                            site_fd=None, supervisor=None, android_config=None):
+    """保留每次真实验收的原始收据和日志，仅向顶层汇总已核验的相对路径。"""
+    if not isinstance(command, list) or not command or not all(isinstance(x, str) for x in command):
+        raise ValueError('候选包已生成，但未配置真实运行验收命令，不能标记通过')
+    command = command_argv(command, allow_path_lookup=False)
+    evidence = evidence.resolve()
+    acceptance_env = check_lab_adb(android_config, evidence) if android_config is not None else None
+    attempt = Path(tempfile.mkdtemp(prefix='acceptance-', dir=evidence))
+    runtime = attempt / 'runtime'
+    runtime.mkdir()
+    previous = evidence / 'acceptance.json'
+    if previous.exists():
+        previous.replace(attempt / 'previous-acceptance.json')
+    receipt = runtime / 'acceptance.json'
+    baseline_path = evidence / 'feature-baseline.json'
+    run([*command, '--artifact', artifact, '--source', src, '--out', out, '--evidence', runtime,
+         '--receipt', receipt, '--run-id', result['runId'], '--baseline', baseline_path],
+        src, attempt / 'acceptance.log', src, minimum, allow_path_lookup=False,
+        site_fd=site_fd, supervisor=supervisor, env=acceptance_env)
+    if runtime.resolve() != runtime or receipt.is_symlink() or not receipt.is_file():
+        raise ValueError('本次平台验收未生成收据')
+    if json.loads(baseline_path.read_bytes()) != baseline:
+        raise ValueError('验收期间功能基线发生变化')
+    raw_receipt = receipt.read_bytes()
+    accepted = json.loads(raw_receipt)
+    validate_receipt(accepted, result['artifactSha256'], result['runId'], baseline.get('androidDependenciesSha256'))
+    for key in ('productCommit', 'productVersion', 'sourceTree', 'v8Tree'):
+        if accepted.get(key) != baseline[key]:
+            raise ValueError('验收记录的源码或产品基线不一致：' + key)
+    verify_uploadable_evidence(accepted, evidence, runtime=runtime)
+    contract.validate_features(accepted, features, baseline['featureContractSha256'], baseline['platform'], runtime)
+
+    runtime_relative = runtime.relative_to(evidence)
+
+    def evidence_file(relative):
+        if (runtime / relative).samefile(receipt):
+            raise ValueError('验收收据不能作为本次验收日志')
+        return (runtime_relative / relative).as_posix()
+
+    accepted['evidenceFiles'] = [evidence_file(item) for item in accepted['evidenceFiles']]
+    for check in accepted['featureChecks'].values():
+        if 'file' in check:
+            check['file'] = evidence_file(check['file'])
+    result['runtimeReceipt'] = {'file': receipt.relative_to(evidence).as_posix(),
+                                'sha256': hashlib.sha256(raw_receipt).hexdigest()}
+    return accepted
+
+
+def build_targets(name, features):
+    targets = (['chrome_public_apk', 'aegis_agent_core_unittests'] if name == 'android' else
+               ['chrome', 'aegis_agent_core_unittests', 'aegis_github_update_unittests'])
+    if name == 'windows':
+        targets.append('mini_installer')
+    for feature in features:
+        if RELEASE_PLATFORM[name] in feature['platforms']:
+            targets.extend(feature.get('nativeTargets', []))
+    return list(dict.fromkeys(targets))
+
+
+def gesture_cases(summary, filters):
+    """按测试程序列出的用例核对实际执行，任何遗漏、跳过或重试都保留为失败。"""
+    def selected(name):
+        return any(fnmatch.fnmatchcase(name, pattern) for pattern in filters)
+    expected = {name for name in summary['all_tests'] if selected(name)}
+    iterations = summary['per_iteration_data']
+    if not expected or len(iterations) != 1 or {n for n in iterations[0] if selected(n)} != expected:
+        raise ValueError('手势测试清单为空或实际执行不完整')
+    for name in expected:
+        attempts = iterations[0][name]
+        if len(attempts) != 1 or attempts[0].get('status') != 'SUCCESS':
+            raise ValueError('手势用例失败、跳过或发生重试：' + name)
+    return expected
+
+
+def run_gesture_tests(feature, name, src, out, evidence, minimum):
+    filters = feature['testFilters']
+    directory = Path(tempfile.mkdtemp(prefix='gestures-', dir=evidence))
+    cases = set()
+    summaries = {}
+    for target in feature['nativeTargets']:
+        binary = out / (target + ('.exe' if name == 'windows' else ''))
+        path = directory / (target + '.json')
+        run([binary, '--gtest_filter=' + ':'.join(filters), '--no-proxy-server',
+             '--test-launcher-jobs=1', '--test-launcher-retry-limit=0',
+             '--test-launcher-summary-output=' + str(path)], src, directory / (target + '.log'), out, minimum)
+        cases.update(gesture_cases(json.loads(path.read_text(encoding='utf-8')), filters))
+        summaries[target] = {'file': path.relative_to(evidence).as_posix(), 'sha256': sha256(path)}
+    if any(not any(fnmatch.fnmatchcase(n, pattern) for n in cases) for pattern in filters):
+        raise ValueError('手势功能清单中的测试过滤器未命中')
+    pdf = {n for n in cases if fnmatch.fnmatchcase(n, '*AegisGesturePdfTest.*')}
+    for prefix in {n.rpartition('/')[0] for n in pdf}:
+        if not {prefix + '/0', prefix + '/1'} <= pdf:
+            raise ValueError('PDF 手势缺少 GuestView 或 OOPIF 模式')
+    if not pdf:
+        raise ValueError('缺少 PDF 手势用例')
+    return {'executed': len(cases), 'cases': sorted(cases), 'summaries': summaries}
 
 
 def verify_candidate_upload_tree(workspace, evidence):
@@ -2084,19 +2185,26 @@ def verify_candidate_upload_tree(workspace, evidence):
                 raise ValueError(f'Cannot upload a linked or special candidate entry: {entry}')
 
 
-def verify_uploadable_evidence(receipt, evidence):
+def verify_uploadable_evidence(receipt, evidence, *, runtime=None):
+    """验收日志相对于本次运行目录，工作流保留文件位于证据根目录。"""
     root = evidence.resolve()
+    directory = root if runtime is None else runtime.resolve()
+    if not directory.is_relative_to(root):
+        raise ValueError('本次运行目录超出候选证据目录')
     references = list(receipt['evidenceFiles'])
     references.extend(check['file'] for check in receipt.get('featureChecks', {}).values() if 'file' in check)
     for item in references:
+        if not isinstance(item, str) or not item:
+            raise ValueError('候选上传要求可见的相对验收日志路径')
         path = Path(item)
         if path.anchor or PureWindowsPath(item).anchor or any(part.startswith('.') for part in path.parts):
             raise ValueError('候选上传要求可见的相对验收日志路径：' + item)
-        if len(path.parts) == 1 and path.name.casefold() in {'result.json', 'summary.md'}:
+        absolute = directory / path
+        if absolute.parent == root and path.name.casefold() in {'result.json', 'summary.md'}:
             raise ValueError('候选验收日志不能占用工作流保留路径：' + item)
-        absolute = root / path
         resolved = absolute.resolve()
-        if not resolved.is_relative_to(root) or resolved != absolute or not absolute.is_file() or not absolute.stat().st_size:
+        if (not resolved.is_relative_to(directory) or resolved != absolute
+                or not absolute.is_file() or not absolute.stat().st_size):
             raise ValueError('验收日志缺失或超出本次证据目录：' + item)
 
 
@@ -2629,7 +2737,7 @@ def build(name, evidence, *, mac_upstream=False):
                 elif name == 'android' and _git_supports_binary():
                     version, number = contract.validate_version(
                         src, BROWSER, previous, enforce_history=True, platform=name,
-                        android_args=committed_template.decode('utf-8'))
+                        android_args=committed_template.decode('utf-8'), android_patches=patches)
                 else:
                     version, number = contract.validate_version(src, BROWSER, previous, enforce_history=True, platform=name)
                 if name == 'android' and not private_inputs:
@@ -2644,7 +2752,8 @@ def build(name, evidence, *, mac_upstream=False):
                               v8Head=v8_head, v8Tree=v8_tree, productVersion=version, status='building')
                 write_json(state, result)
                 baseline = {'productCommit': product_commit, 'productVersion': version,
-                            'sourceTree': source_tree, 'v8Tree': v8_tree,
+                            'sourceTree': source_tree, 'v8Tree': v8_tree, 'platform': RELEASE_PLATFORM[name],
+                            'nativeTargets': build_targets(name, features['features']),
                             'featureContractSha256': feature_hash, 'features': features['features']}
                 if dependencies_digest is not None:
                     baseline['androidDependenciesSha256'] = dependencies_digest
@@ -2678,13 +2787,9 @@ def build(name, evidence, *, mac_upstream=False):
                         args_file.write_text(expected_args, encoding='utf-8')
                     gn = src / 'buildtools' / {'mac': 'mac', 'windows': 'win', 'android': 'linux64'}[name] / ('gn.exe' if name == 'windows' else 'gn')
                     ninja = src / 'third_party/ninja' / ('ninja.exe' if name == 'windows' else 'ninja')
-                    targets = ['chrome', 'aegis_agent_core_unittests', 'aegis_github_update_unittests']
-                    if name == 'windows':
-                        targets.append('mini_installer')
-                    if name == 'android':
-                        targets = ['chrome_public_apk', 'aegis_agent_core_unittests']
-                        if local_android:
-                            (out / 'apks/ChromePublic.apk').unlink(missing_ok=True)
+                    targets = baseline['nativeTargets']
+                    if local_android:
+                        (out / 'apks/ChromePublic.apk').unlink(missing_ok=True)
                     if private_inputs:
                         from android_build_snapshot import check_snapshot_lease
                         check_snapshot_lease(snapshot_job, src, site_fd, require_inputs=True,
@@ -2719,6 +2824,8 @@ def build(name, evidence, *, mac_upstream=False):
                             binary = out / (target + ('.exe' if name == 'windows' else ''))
                             run([binary, '--test-launcher-jobs=2', '--test-launcher-print-test-stdio=always'], src,
                                 evidence / (target + '.log'), out, minimum)
+                        gesture = next(feature for feature in baseline['features'] if feature['id'] == 'MouseGestures')
+                        result['gestureTests'] = run_gesture_tests(gesture, name, src, out, evidence, minimum)
                         result['nativeTests'] = 'passed'
                     else:
                         result['nativeTests'] = 'pending_device_execution'
@@ -2748,28 +2855,9 @@ def build(name, evidence, *, mac_upstream=False):
                         shutil.copy2(built, artifact)
                     result.update(artifact=artifact.name, artifactSha256=sha256(artifact), status='runtime_pending')
                     write_json(state, result)
-                    acceptance = config.get('acceptanceCommand')
-                    if not isinstance(acceptance, list) or not acceptance or not all(isinstance(x, str) for x in acceptance):
-                        raise ValueError('候选包已生成，但未配置真实运行验收命令，不能标记通过')
-                    acceptance = command_argv(acceptance, allow_path_lookup=False)
-                    acceptance_env = None
-                    if name == 'android':
-                        acceptance_env = check_lab_adb(config, evidence)
-                    receipt = evidence / 'acceptance.json'
-                    run_kwargs = {'allow_path_lookup': False, 'site_fd': site_fd, 'supervisor': supervisor}
-                    if acceptance_env is not None:
-                        run_kwargs['env'] = acceptance_env
-                    run([*acceptance, '--artifact', artifact, '--source', src, '--out', out, '--evidence', evidence,
-                         '--receipt', receipt, '--run-id', run_id,
-                         '--baseline', evidence / 'feature-baseline.json'], src, evidence / 'acceptance.log', evidence, minimum,
-                        **run_kwargs)
-                    if receipt.is_symlink():
-                        raise ValueError('验收回执必须是本次证据目录内的普通文件')
-                    accepted = json.loads(receipt.read_text(encoding='utf-8'))
-                    validate_receipt(accepted, result['artifactSha256'], run_id, baseline.get('androidDependenciesSha256'))
-                    for key in ('productCommit', 'productVersion', 'sourceTree', 'v8Tree'):
-                        if accepted.get(key) != baseline[key]:
-                            raise ValueError('验收记录的源码或产品基线不一致：' + key)
+                    accepted = collect_runtime_receipt(
+                        config.get('acceptanceCommand'), artifact, src, out, evidence, minimum, result, baseline,
+                        features, site_fd=site_fd, supervisor=supervisor, android_config=config if name == 'android' else None)
                     if git(ROOT, 'rev-parse', 'HEAD') != product_commit or product_status(ROOT):
                         raise ValueError('验收期间产品提交或文件发生变化')
                     for checkout, commit, tree in source_states:
@@ -2779,12 +2867,10 @@ def build(name, evidence, *, mac_upstream=False):
                     if dependencies_digest is not None and android_dependency_digest(
                             src, BROWSER, product_commit) != dependencies_digest:
                         raise ValueError('Android Git dependencies changed during runtime acceptance')
-                    verify_uploadable_evidence(accepted, evidence)
-                    contract.validate_features(accepted, features, feature_hash,
-                        {'mac': 'mac-arm64', 'windows': 'win-x64', 'android': 'android-arm64'}[name], evidence)
-                    verify_accepted_artifact(artifact, result['artifactSha256'])
                     if private_inputs:
                         revalidate_private_inputs(snapshot_job, result['androidInputs'], descriptor=site_fd)
+                    verify_accepted_artifact(artifact, result['artifactSha256'])
+                    write_json(evidence / 'acceptance.json', accepted)
                     result.update(status='candidate_validated', nativeTests='passed', runtimeAcceptance='passed')
                 finally:
                     if not local_android:
