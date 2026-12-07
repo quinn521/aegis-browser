@@ -59,10 +59,14 @@ TEST(AccessRouteWireTest, FixedHttpsBindsExactPeerWithoutLocalCredentials) {
   wire->rules.front()->proxy_group_id = *group;
   endpoint->proxy_group_id = *group;
   auto decoded = DecodeAccessRouteSnapshot(*wire);
+#if defined(OFFICIAL_BUILD)
+  EXPECT_FALSE(decoded);
+#else
   ASSERT_TRUE(decoded);
   ASSERT_TRUE(decoded->snapshot.routes.at(*group)->proxy_chain().First().is_https());
   EXPECT_FALSE(net::AccessProxyRouteAllowsLegacyAuthentication(
       *decoded->snapshot.routes.at(*group)));
+#endif
 
   endpoint->canonical_host = "other.example";
   EXPECT_FALSE(DecodeAccessRouteSnapshot(*wire));

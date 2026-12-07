@@ -1,33 +1,38 @@
-From 5f3a963afef0b7c487b7bf3811da20c0affaba1b Mon Sep 17 00:00:00 2001
-From: quinn521 <287940781+quinn521@users.noreply.github.com>
-Date: Mon, 7 Dec 2026 14:40:05 +0800
-Subject: [PATCH] fix(access): restrict fixed-https proxy admission to
- DEV/Alpha and fail-closed on Beta/Release
+From 919218517144a3d05f28c6662d6c07d854c6a510 Mon Sep 17 00:00:00 2001
+From: Aegis Patch Builder <patch-builder@aegis.local>
+Date: Mon, 7 Dec 2026 14:46:20 +0800
+Subject: [PATCH] fix(access): lock down fixed-https proxy path to DEV/Alpha
+ builds
 
+Restrict fixed-https: proxy creation, restoration, route registration,
+and Network Service execution to non-official DEV/Alpha builds while
+preserving fail-closed semantics for persisted strict-site pins.
 ---
  chrome/browser/aegis/access/BUILD.gn          |  2 +
- .../aegis/access/access_build_channel.cc      | 23 ++++++++
- .../aegis/access/access_build_channel.h       | 13 +++++
+ .../aegis/access/access_build_channel.cc      | 23 +++++++
+ .../aegis/access/access_build_channel.h       | 13 ++++
  .../access_network_context_transport.cc       |  8 +++
  .../access_proxying_url_loader_factory.cc     | 10 +++-
  ...proxying_url_loader_factory_browsertest.cc |  8 +++
  .../access_site_proxy_bubble_controller.cc    | 34 +++++++++--
  .../access/access_site_proxy_bubble_model.h   |  2 +
- .../access_site_proxy_product_unittest.cc     | 58 +++++++++++++++++++
- .../ui/views/toolbar/aegis_toolbar_button.cc  | 29 +++++++---
+ .../access_site_proxy_product_unittest.cc     | 58 ++++++++++++++++++
+ .../ui/views/toolbar/aegis_toolbar_button.cc  | 29 ++++++---
+ .../access_network_context_state_unittest.cc  | 60 +++++++++++++++----
  .../access_network_route_registry_unittest.cc | 31 ++++++++++
  .../aegis_access/access_options_capability.h  | 17 ++++++
- .../access_options_capability_test.cc         | 36 +++++++++++-
+ .../access_options_capability_test.cc         | 36 ++++++++++-
  .../access_proxy_route_adapter.cc             |  7 ++-
  .../access_proxy_route_context_unittest.cc    | 24 ++++++++
+ .../access_proxy_tunnel_context_unittest.cc   |  4 ++
  components/aegis_access/access_route_types.h  |  8 +++
- .../access_route_wire_unittest.cc             | 29 ++++++++++
+ .../access_route_wire_unittest.cc             | 33 ++++++++++
  net/http/access_proxy_route.cc                | 10 +++-
  .../aegis/access_network_context_state.cc     |  8 ++-
  .../access_private_url_loader_factory.cc      |  5 ++
  .../network/aegis/access_route_registry.cc    | 11 +++-
  services/network/aegis/access_route_wire.cc   | 11 +++-
- 22 files changed, 360 insertions(+), 24 deletions(-)
+ 24 files changed, 418 insertions(+), 34 deletions(-)
 
 diff --git a/chrome/browser/aegis/access/BUILD.gn b/chrome/browser/aegis/access/BUILD.gn
 index c005cb64a293547ff715dbceb664997bdb424a9d..0a2076ca7becabe66c64f1c042a96bc32ac2f353 100644
@@ -473,6 +478,143 @@ index 8b56b3f752df73f8e1a62c90455f8dbd07fe073b..f4e5ee753461293ae319316b429f6a38
      const auto host = aegis::access::ResolveTrustedNavigationHost(address_).host;
      auto* controller = AccessBubble();
      if (!host || !controller) return;
+diff --git a/components/aegis_access/access_network_context_state_unittest.cc b/components/aegis_access/access_network_context_state_unittest.cc
+index 414c523875f216adcbc6d5c7a6decc638b119e96..cb873b5d83b7677dca3f70490a81c7cc973fd529 100644
+--- a/components/aegis_access/access_network_context_state_unittest.cc
++++ b/components/aegis_access/access_network_context_state_unittest.cc
+@@ -207,6 +207,28 @@ TEST_F(AccessNetworkContextStateTest, WebSocketGrantBindsDocumentNodeAndRevocati
+   other_rule->rule_id = "strict-site:other.page.test:https";
+   other_rule->destination_host = "other.page.test";
+   snapshot->rules.push_back(std::move(other_rule));
++#if defined(OFFICIAL_BUILD)
++  EXPECT_FALSE(owner_->Install(*snapshot));
++  const GURL target("wss://chat.test/ws");
++  const auto page = url::Origin::Create(GURL("https://secure.page.test"));
++  const auto isolation = net::IsolationInfo::CreateForInternalRequest(page);
++  auto grant = mojom::AegisAccessWebSocketGrant::New();
++  grant->binding = mojom::AegisAccessFactoryBinding::New();
++  grant->binding->owner = snapshot->owner.Clone();
++  grant->binding->incarnation = snapshot->incarnation;
++  grant->binding->attribution = mojom::AegisAccessAttribution::kDocument;
++  grant->binding->document_token = "trusted-document";
++  grant->binding->top_frame_site = net::SchemefulSite(page).GetURL();
++  grant->request = mojom::AegisAccessRequestEnvelope::New();
++  grant->request->target = target;
++  grant->request->method = "GET";
++  grant->request->request_token = "socket1";
++  grant->request->incarnation = snapshot->incarnation;
++  grant->request->required_proxy_source = page.GetURL();
++  grant->request->registration_id = endpoint.registration_id;
++  grant->request->generations = mojom::AegisAccessGenerations::New(2, 1, 1, 1, 1);
++  EXPECT_FALSE(owner_->CreateWebSocketRoute(*grant, target, isolation));
++#else
+   ASSERT_TRUE(owner_->Install(*snapshot));
+ 
+   const GURL target("wss://chat.test/ws");
+@@ -278,6 +300,7 @@ TEST_F(AccessNetworkContextStateTest, WebSocketGrantBindsDocumentNodeAndRevocati
+   EXPECT_EQ(other_revoked, 1);
+   EXPECT_FALSE(second->BeginSend(target, "GET", false).route);
+   EXPECT_FALSE(owner_->CreateWebSocketRoute(*grant, target, isolation));
++#endif
+ }
+ 
+ TEST_F(AccessNetworkContextStateTest, WebSocketRouteEnforcesStrictSiteProxyAndRevocation) {
+@@ -310,7 +333,17 @@ TEST_F(AccessNetworkContextStateTest, WebSocketRouteEnforcesStrictSiteProxyAndRe
+   test_profile_rule->destination_host = "local.page.test";
+   test_profile_rule->proxy_group_id = "internal-test-profile:strict-node";
+   snapshot->rules.push_back(std::move(test_profile_rule));
++  const std::string fixed_registration_id = endpoint.registration_id;
++#if defined(OFFICIAL_BUILD)
++  EXPECT_FALSE(owner_->Install(*snapshot));
++  // Removing the disallowed fixed-https entry leaves the strict loopback route
++  // installable and enforceable on official builds.
++  snapshot->endpoints.erase(snapshot->endpoints.begin());
++  snapshot->rules.erase(snapshot->rules.begin());
++  ASSERT_TRUE(owner_->Install(*snapshot));
++#else
+   ASSERT_TRUE(owner_->Install(*snapshot));
++#endif
+ 
+   const GURL target("wss://chat.test/ws");
+   const auto page = url::Origin::Create(GURL("https://secure.page.test"));
+@@ -343,7 +376,8 @@ TEST_F(AccessNetworkContextStateTest, WebSocketRouteEnforcesStrictSiteProxyAndRe
+   };
+ 
+   int net_error = net::OK;
+-  auto valid_route = make_route(page, endpoint.registration_id);
++#if !defined(OFFICIAL_BUILD)
++  auto valid_route = make_route(page, fixed_registration_id);
+   auto state = owner_->CreateWebSocketRoute(*valid_route, target, isolation, &net_error);
+   ASSERT_TRUE(state);
+   EXPECT_EQ(net_error, net::OK);
+@@ -351,6 +385,7 @@ TEST_F(AccessNetworkContextStateTest, WebSocketRouteEnforcesStrictSiteProxyAndRe
+   EXPECT_TRUE(state->requires_site_proxy());
+   EXPECT_TRUE(state->IsCurrentRouteLive());
+   ASSERT_TRUE(state->BeginSend(target, "GET", false).route);
++#endif
+ 
+   // Strict test-profile site bindings must also route WebSockets when ready.
+   const auto local_page = url::Origin::Create(GURL("https://local.page.test"));
+@@ -369,14 +404,14 @@ TEST_F(AccessNetworkContextStateTest, WebSocketRouteEnforcesStrictSiteProxyAndRe
+ 
+   // Reject cross-group registration substitution on a strict test-profile site.
+   net_error = net::OK;
+-  auto wrong_reg = make_route(local_page, endpoint.registration_id);
++  auto wrong_reg = make_route(local_page, fixed_registration_id);
+   EXPECT_FALSE(owner_->CreateWebSocketRoute(
+       *wrong_reg, target, local_isolation, &net_error));
+   EXPECT_EQ(net_error, net::ERR_BLOCKED_BY_CLIENT);
+ 
+   // Reject mismatched isolation top_frame_origin.
+   net_error = net::OK;
+-  auto mismatch_route = make_route(page, endpoint.registration_id);
++  auto mismatch_route = make_route(local_page, "test-profile-registration");
+   EXPECT_FALSE(owner_->CreateWebSocketRoute(
+       *mismatch_route, target,
+       net::IsolationInfo::CreateForInternalRequest(
+@@ -386,23 +421,24 @@ TEST_F(AccessNetworkContextStateTest, WebSocketRouteEnforcesStrictSiteProxyAndRe
+ 
+   // Reject missing control receiver and empty registration_id for strict sites.
+   net_error = net::OK;
+-  auto no_control = make_route(page, endpoint.registration_id, /*with_control=*/false);
+-  EXPECT_FALSE(owner_->CreateWebSocketRoute(*no_control, target, isolation, &net_error));
++  auto no_control = make_route(local_page, "test-profile-registration", /*with_control=*/false);
++  EXPECT_FALSE(owner_->CreateWebSocketRoute(*no_control, target, local_isolation, &net_error));
+   EXPECT_EQ(net_error, net::ERR_BLOCKED_BY_CLIENT);
+ 
+   net_error = net::OK;
+-  auto empty_reg = make_route(page, "");
+-  EXPECT_FALSE(owner_->CreateWebSocketRoute(*empty_reg, target, isolation, &net_error));
++  auto empty_reg = make_route(local_page, "");
++  EXPECT_FALSE(owner_->CreateWebSocketRoute(*empty_reg, target, local_isolation, &net_error));
+   EXPECT_EQ(net_error, net::ERR_BLOCKED_BY_CLIENT);
+ 
++  int test_profile_revoked = 0;
++  auto test_profile_subscription = test_profile_state->ObserveRegistrationRevocation(
++      base::BindRepeating([](int* count) { ++*count; }, &test_profile_revoked));
++#if !defined(OFFICIAL_BUILD)
+   // Revoking the fixed-HTTPS strict rule marks only that route non-live while
+   // keeping the strict test-profile route live until restoration.
+   int revoked = 0;
+   auto subscription = state->ObserveRegistrationRevocation(
+       base::BindRepeating([](int* count) { ++*count; }, &revoked));
+-  int test_profile_revoked = 0;
+-  auto test_profile_subscription = test_profile_state->ObserveRegistrationRevocation(
+-      base::BindRepeating([](int* count) { ++*count; }, &test_profile_revoked));
+   snapshot->rules.erase(snapshot->rules.begin());
+   ++snapshot->sequence;
+   ++snapshot->common_generations->policy_generation;
+@@ -412,6 +448,10 @@ TEST_F(AccessNetworkContextStateTest, WebSocketRouteEnforcesStrictSiteProxyAndRe
+   environment_.RunUntilIdle();
+   EXPECT_EQ(revoked, 1);
+   EXPECT_EQ(test_profile_revoked, 0);
++#else
++  EXPECT_FALSE(owner_->CreateWebSocketRoute(*make_route(page, fixed_registration_id),
++                                            target, isolation, &net_error));
++#endif
+ 
+   ASSERT_TRUE(owner_->EnterRestoring(key_, snapshot->incarnation));
+   environment_.RunUntilIdle();
 diff --git a/components/aegis_access/access_network_route_registry_unittest.cc b/components/aegis_access/access_network_route_registry_unittest.cc
 index c38f41bde0cac3f142d1d29398d603117f42279e..0f4bbb9d7ae28282b5d5bc06faa35b81c4c4592c 100644
 --- a/components/aegis_access/access_network_route_registry_unittest.cc
@@ -664,6 +806,26 @@ index 685e59c27c6b27975da6393cec0778547b3ea27d..2c9f2ab53689c6f86e23d0f5c96ab448
  TEST(AccessProxyRouteContextTest, AcceptsOnlyCompleteLoopbackProxyValues) {
    for (auto scheme : {net::ProxyServer::SCHEME_HTTP,
                        net::ProxyServer::SCHEME_SOCKS5}) {
+diff --git a/components/aegis_access/access_proxy_tunnel_context_unittest.cc b/components/aegis_access/access_proxy_tunnel_context_unittest.cc
+index 79c4cf45fb5b5af72a3cd576fdbed484768937e2..93870fab535efed2c5c9a0c0237b24abe0701b07 100644
+--- a/components/aegis_access/access_proxy_tunnel_context_unittest.cc
++++ b/components/aegis_access/access_proxy_tunnel_context_unittest.cc
+@@ -58,11 +58,15 @@ TEST(AccessProxyTunnelContextTest, FixedHttpsTunnelAuthenticatesTheRegisteredPee
+   auto proxy = net::ProxyChain::FromSchemeHostAndPort(
+       net::ProxyServer::SCHEME_HTTPS, "node.test", 8443);
+   auto route = net::AccessProxyRoute::Create(key, proxy);
++#if defined(OFFICIAL_BUILD)
++  EXPECT_FALSE(route);
++#else
+   ASSERT_TRUE(route);
+   auto params = Tunnel(route, proxy);
+   ASSERT_TRUE(params->is_over_ssl());
+   EXPECT_EQ(params->ssl_params()->host_and_port(), proxy.First().host_port_pair());
+   EXPECT_CHECK_DEATH(Tunnel(route, proxy, net::HostPortPair("wrong.test", 8443)));
++#endif
+ }
+ 
+ TEST(AccessProxyTunnelContextTest, TunnelRetainsOriginalRoute) {
 diff --git a/components/aegis_access/access_route_types.h b/components/aegis_access/access_route_types.h
 index 0e71819e153e8cdc8671bf6e2a4328173df41865..e7c82f2cbad198c48d58915c56cf6c34370d38e8 100644
 --- a/components/aegis_access/access_route_types.h
@@ -684,10 +846,25 @@ index 0e71819e153e8cdc8671bf6e2a4328173df41865..e7c82f2cbad198c48d58915c56cf6c34
    return IsKnownChannel(owner.channel) && !owner.profile_token.empty() &&
           !owner.storage_partition_token.empty();
 diff --git a/components/aegis_access/access_route_wire_unittest.cc b/components/aegis_access/access_route_wire_unittest.cc
-index 006d0792b4498e96e14f2a35554d9aa480c9bde0..acc1cca131daaea1fd889c0775c1e8fb8e0f5d03 100644
+index 006d0792b4498e96e14f2a35554d9aa480c9bde0..117776a32c5b0bb6f1dc2fb290adc26388c77483 100644
 --- a/components/aegis_access/access_route_wire_unittest.cc
 +++ b/components/aegis_access/access_route_wire_unittest.cc
-@@ -76,6 +76,35 @@ TEST(AccessRouteWireTest, FixedHttpsBindsExactPeerWithoutLocalCredentials) {
+@@ -59,10 +59,14 @@ TEST(AccessRouteWireTest, FixedHttpsBindsExactPeerWithoutLocalCredentials) {
+   wire->rules.front()->proxy_group_id = *group;
+   endpoint->proxy_group_id = *group;
+   auto decoded = DecodeAccessRouteSnapshot(*wire);
++#if defined(OFFICIAL_BUILD)
++  EXPECT_FALSE(decoded);
++#else
+   ASSERT_TRUE(decoded);
+   ASSERT_TRUE(decoded->snapshot.routes.at(*group)->proxy_chain().First().is_https());
+   EXPECT_FALSE(net::AccessProxyRouteAllowsLegacyAuthentication(
+       *decoded->snapshot.routes.at(*group)));
++#endif
+ 
+   endpoint->canonical_host = "other.example";
+   EXPECT_FALSE(DecodeAccessRouteSnapshot(*wire));
+@@ -76,6 +80,35 @@ TEST(AccessRouteWireTest, FixedHttpsBindsExactPeerWithoutLocalCredentials) {
    EXPECT_FALSE(DecodeAccessRouteSnapshot(*wire));
  }
  
