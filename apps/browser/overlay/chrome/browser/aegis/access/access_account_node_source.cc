@@ -12,6 +12,7 @@
 #include "chrome/browser/aegis/access/access_network_context_transport.h"
 #include "chrome/browser/aegis/access/access_proxy_selection_generation_source.h"
 #include "chrome/browser/aegis/access/access_published_request_runtime.h"
+#include "chrome/browser/aegis/access/access_service_coordinator.h"
 #include "chrome/browser/aegis/aegis_profile_support.h"
 #include "chrome/browser/profiles/profile.h"
 #include "content/public/browser/browser_thread.h"
@@ -127,6 +128,37 @@ base::CallbackListSubscription AccessAccountNodeSource::AddStateObserver(
   return state_observers_.Add(std::move(observer));
 }
 
+std::optional<AccessLocalCoreReady>
+AccessAccountNodeSource::CurrentReadyEndpoint() const {
+  if (!core_ready_ || active_port_ == 0 || active_registration_id_.empty() ||
+      !active_credentials_.has_value()) {
+    return std::nullopt;
+  }
+  AccessLocalCoreReady ready;
+  ready.ready = true;
+  ready.port = active_port_;
+  ready.registration_id = active_registration_id_;
+  ready.local_credentials = active_credentials_;
+  ready.transport = aegis_access::RegisteredProxyTransport::kHttp;
+  return ready;
+}
+
+void AccessAccountNodeSource::SetContinuousDemand(bool active) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  continuous_demand_ = active;
+  if (!continuous_demand_ || !IsAdmittedForProfile(profile_) ||
+      scheduler_.account_id().empty()) {
+    return;
+  }
+  if (scheduler_.state() ==
+      aegis_access::AccountNodeSchedulerState::kAllNodesUnavailable) {
+    scheduler_.BeginDemandCycle();
+  }
+  if (!core_ready_ && !preparing_ && scheduler_.active_node().has_value()) {
+    StartPrepareSelectedNode();
+  }
+}
+
 bool AccessAccountNodeSource::HasAcknowledgedEndpoint(
     const aegis_access::OwnershipKey& owner,
     const aegis_access::GenerationTuple& common) const {
@@ -149,8 +181,8 @@ void AccessAccountNodeSource::ApplyCatalogSnapshot(
     aegis::link::AccountCatalogSnapshot snapshot) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   const bool had_active_demand =
-      core_ != nullptr || preparing_ || !publication_waiters_.empty() ||
-      !request_waiters_.empty();
+      continuous_demand_ || core_ != nullptr || preparing_ ||
+      !publication_waiters_.empty() || !request_waiters_.empty();
   const auto transition = scheduler_.ApplyCatalog(
       std::move(snapshot.account_id), snapshot.generation, snapshot.loading,
       snapshot.failed, std::move(snapshot.nodes));
@@ -198,8 +230,8 @@ void AccessAccountNodeSource::ApplyTransition(
     state_observers_.Notify(/*purge_account_state=*/false);
   }
 
-  if (had_active_demand || !publication_waiters_.empty() ||
-      !request_waiters_.empty()) {
+  if (continuous_demand_ || had_active_demand ||
+      !publication_waiters_.empty() || !request_waiters_.empty()) {
     StartPrepareSelectedNode();
   }
 }
@@ -462,6 +494,43 @@ void AccessAccountNodeSource::StartPrepareSelectedNode() {
   preparing_ = true;
 
   const uint64_t epoch = scheduler_.schedule_epoch();
+  auto* runtime = AccessPublishedRequestRuntime::GetOrCreate(profile_);
+  if (!runtime ||
+      !runtime->CaptureCommonGenerationTupleOnUiThread(*bound_owner_)) {
+    auto* coordinator = AccessServiceCoordinator::GetOrCreate(profile_);
+    if (!coordinator) {
+      preparing_ = false;
+      SettleAllWaiters({.error = "Access service coordinator is unavailable."},
+                       /*request_ready=*/false);
+      return;
+    }
+    coordinator->InitializeForProfile(
+        *bound_owner_,
+        base::BindOnce(&AccessAccountNodeSource::OnCoordinatorRestoredForPrepare,
+                       weak_factory_.GetWeakPtr(), epoch));
+    return;
+  }
+  LaunchSelectedNodeCore(epoch);
+}
+
+void AccessAccountNodeSource::OnCoordinatorRestoredForPrepare(
+    uint64_t epoch,
+    bool restored) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (epoch != scheduler_.schedule_epoch() || !preparing_) {
+    return;
+  }
+  if (!restored || !scheduler_.active_node().has_value()) {
+    preparing_ = false;
+    SettleAllWaiters({.error = "Access rule startup restoration failed."},
+                     /*request_ready=*/false);
+    state_observers_.Notify(/*purge_account_state=*/false);
+    return;
+  }
+  LaunchSelectedNodeCore(epoch);
+}
+
+void AccessAccountNodeSource::LaunchSelectedNodeCore(uint64_t epoch) {
   const std::string outbound_json = scheduler_.active_node()->outbound_json;
   core_ = core_factory_.Run(log_store_, outbound_json);
   if (!core_) {

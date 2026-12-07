@@ -180,6 +180,14 @@ fi
   -o "$TEST_ROOT/access_account_node_scheduler_test"
 "$TEST_ROOT/access_account_node_scheduler_test"
 
+# Website acceleration modes (Manual/Auto/Global), OTR isolation, and mandatory bypasses.
+"$CXX_BIN" -std=c++20 -Wall -Wextra -Werror -pedantic \
+  -I"$BROWSER_DIR/overlay" \
+  "$COMPONENT_DIR/access_website_acceleration_mode.cc" \
+  "$COMPONENT_DIR/access_website_acceleration_mode_test.cc" \
+  -o "$TEST_ROOT/access_website_acceleration_mode_test"
+"$TEST_ROOT/access_website_acceleration_mode_test"
+
 python3 "$BROWSER_DIR/access-cmake/generate_share_link_vectors.py" \
   "$PROJECT_ROOT/fixtures/access/share-links" "$TEST_ROOT/share_link_vectors.inc"
 

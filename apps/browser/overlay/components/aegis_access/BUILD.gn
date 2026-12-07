@@ -69,6 +69,13 @@ source_set("access_account_node_scheduler") {
   ]
 }
 
+source_set("access_website_acceleration_mode") {
+  sources = [
+    "access_website_acceleration_mode.cc",
+    "access_website_acceleration_mode.h",
+  ]
+}
+
 source_set("access_prepared_listener") {
   sources = [ "access_prepared_listener.cc", "access_prepared_listener.h" ]
   deps = [ "//base" ]

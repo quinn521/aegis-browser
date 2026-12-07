@@ -1726,7 +1726,54 @@ void AccessSiteProxyBubbleController::OnAccountNodeSourceStateChanged(
           .recheck_committed_legacy = !purge_account_state};
     }
   }
+  if (purge_account_state && !ResolveAccessLocalCoreInput().has_value()) {
+    PurgeAccountBoundSiteChoices();
+  }
   ++state_revision_;
+}
+
+void AccessSiteProxyBubbleController::PurgeAccountBoundSiteChoices() {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!profile_->IsRegularProfile() ||
+      ResolveAccessLocalCoreInput().has_value()) {
+    return;
+  }
+  for (const auto& [host, intent] : intent_store_.All()) {
+    if (intent != AccessSiteIntent::kAllow ||
+        test_profile_sites_.contains(host)) {
+      continue;
+    }
+    if (StrictSiteProxyGroupForUrl(profile_,
+                                   GURL("https://" + host.value + "/"))
+            .has_value()) {
+      continue;
+    }
+    if (!std::ranges::contains(pending_account_purge_hosts_, host)) {
+      pending_account_purge_hosts_.push_back(host);
+    }
+  }
+  ++state_revision_;
+  DrainPendingAccountSitePurge();
+}
+
+void AccessSiteProxyBubbleController::DrainPendingAccountSitePurge() {
+  if (publication_in_flight_ || pending_account_purge_hosts_.empty()) {
+    return;
+  }
+  while (!pending_account_purge_hosts_.empty()) {
+    const AccessSiteHost next = pending_account_purge_hosts_.front();
+    pending_account_purge_hosts_.erase(pending_account_purge_hosts_.begin());
+    if (intent_store_.Get(next) != AccessSiteIntent::kAllow ||
+        test_profile_sites_.contains(next)) {
+      continue;
+    }
+    RequestHostProxySession(
+        next, /*enabled=*/false,
+        base::BindOnce(
+            &AccessSiteProxyBubbleController::DrainPendingAccountSitePurge,
+            weak_factory_.GetWeakPtr()));
+    return;
+  }
 }
 
 void AccessSiteProxyBubbleController::OnAccountCorePrepared(
@@ -2477,6 +2524,11 @@ void AccessSiteProxyBubbleController::OnPublicationComplete(
   }
   (void)host;
   if (!restoring_core_) FinishCoreRequests(false);
+#if BUILDFLAG(IS_MAC)
+  if (!pending_account_purge_hosts_.empty()) {
+    DrainPendingAccountSitePurge();
+  }
+#endif
 }
 
 }  // namespace aegis::access

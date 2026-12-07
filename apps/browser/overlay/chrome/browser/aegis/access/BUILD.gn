@@ -722,12 +722,15 @@ test("access_service_coordinator_unittests") {
   if (is_mac) {
     sources += [
       "access_account_node_source_unittest.cc",
+      "access_website_acceleration_controller_unittest.cc",
       "//components/aegis_access/access_test_node_test_fixture.h",
     ]
     deps += [
       ":access_account_node_source",
       ":access_identity_generation_source",
       ":access_options_service",
+      ":access_website_acceleration_controller",
+      "//chrome/browser/ui/webui/aegis:link_configuration",
     ]
   }
   data_deps = [ "//content/shell:pak" ]
@@ -1029,9 +1032,44 @@ if (is_mac) {
       ":access_network_context_transport",
       ":access_proxy_selection_generation_source",
       ":access_published_request_runtime",
+      ":access_service_coordinator",
       "//chrome/browser/aegis:profile_support",
       "//chrome/browser/profiles:profile",
       "//content/public/browser",
+    ]
+  }
+
+  source_set("access_website_acceleration_controller") {
+    sources = [
+      "access_website_acceleration_controller.cc",
+      "access_website_acceleration_controller.h",
+    ]
+    public_deps = [
+      ":access_site_intent",
+      "//base",
+      "//components/aegis_access:access_website_acceleration_mode",
+      "//components/prefs",
+      "//url",
+    ]
+    deps = [
+      ":access_account_node_source",
+      ":access_build_channel",
+      ":access_network_context_transport",
+      ":access_site_proxy_bubble",
+      ":access_site_proxy_bubble_model",
+      "//chrome/browser/aegis:profile_support",
+      "//chrome/browser/profiles:profile",
+      "//chrome/browser/ui/browser_window",
+      "//chrome/browser/ui/tabs:tab_strip",
+      "//chrome/browser/ui/webui/aegis:link_account_core",
+      "//chrome/browser/ui/webui/aegis:link_configuration",
+      "//chrome/common/aegis",
+      "//components/download/public/common:public",
+      "//components/performance_manager",
+      "//components/proxy_config",
+      "//content/public/browser",
+      "//net",
+      "//services/network/public/mojom",
     ]
   }
 

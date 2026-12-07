@@ -6,6 +6,7 @@ import {
   planDetails,
   proxyPanel,
   quotaDetails,
+  websiteAccelerationPanel,
 } from "../overlay/chrome/browser/resources/aegis/account_proxy.js";
 
 test("节点与模式独立写入，失去订阅和换号会移除旧节点", async (t) => {
@@ -189,4 +190,109 @@ test("已用与剩余流量常驻展示：门户缺省或不一致时回退占�
   }
   assert.equal(formatQuotaBytes("0"), "0 B");
   assert.equal(formatQuotaBytes(null), "—");
+});
+
+test("macOS 网站加速面板：屏蔽节点信息，全局失败关闭时提供显式切回手动动作", async (t) => {
+  const fields = new Map(
+    [
+      "websiteAcceleration",
+      "accelMode",
+      "accelModeLabel",
+      "accelState",
+      "accelSwitchManual",
+      "accelHint",
+    ].map((id) => [id, { dataset: {}, hidden: id === "websiteAcceleration" }]),
+  );
+  const modes = fields.get("accelMode");
+  modes.options = [];
+  modes.replaceChildren = (...options) => {
+    modes.options = options;
+    modes.value = options[0]?.value ?? "";
+  };
+  globalThis.document = { addEventListener() {}, hidden: false };
+  globalThis.Option = class {
+    constructor(text, value) {
+      Object.assign(this, { text, value, disabled: false });
+    }
+  };
+  const requests = [];
+  const root = { querySelector: (selector) => fields.get(selector.slice(1)) };
+  const lifecycle = new AbortController();
+  const panel = websiteAccelerationPanel(root, lifecycle.signal, (method, input) => {
+    assert.equal(method, "websiteAcceleration");
+    const { promise, resolve } = Promise.withResolvers();
+    requests.push({ input, resolve });
+    return promise;
+  }, true);
+  t.after(() => {
+    lifecycle.abort();
+    delete globalThis.document;
+    delete globalThis.Option;
+  });
+  const answer = async (data) => {
+    const { input, resolve } = requests.shift();
+    resolve(data);
+    await Promise.resolve();
+    return input;
+  };
+
+  panel(true);
+  assert.deepEqual(await answer({
+    account: "acct-1",
+    mode: "manual",
+    automaticSupported: false,
+    status: "manual",
+    failClosed: false,
+    offerSwitchToManual: false,
+    skippedUnsafeReload: false,
+  }), {});
+  assert.equal(fields.get("websiteAcceleration").hidden, false);
+  assert.deepEqual(modes.options.map((o) => o.value), ["manual", "auto", "global"]);
+  assert.equal(modes.options[1].disabled, true);
+  assert.equal(fields.get("accelSwitchManual").hidden, true);
+  assert.match(fields.get("accelState").textContent, /手动模式/);
+
+  // 切换到全局且已就绪时，不泄露任何节点名称或出口地址。
+  modes.value = "global";
+  modes.onchange();
+  assert.deepEqual(await answer({
+    account: "acct-1",
+    mode: "global",
+    automaticSupported: false,
+    status: "ready",
+    failClosed: false,
+    offerSwitchToManual: false,
+    skippedUnsafeReload: true,
+  }), { mode: "global" });
+  assert.equal(fields.get("accelState").dataset.state, "ready");
+  assert.match(fields.get("accelState").textContent, /全局加速已就绪/);
+  assert.match(fields.get("accelHint").textContent, /表单或已提交数据/);
+
+  // 全局模式下退出登录或无可用节点：失败关闭（不回退直连），并显示「切回手动」按钮。
+  modes.onchange();
+  await answer({
+    account: "",
+    mode: "global",
+    automaticSupported: false,
+    status: "signed_out",
+    failClosed: true,
+    offerSwitchToManual: true,
+    skippedUnsafeReload: false,
+  });
+  assert.equal(fields.get("accelState").dataset.state, "error");
+  assert.match(fields.get("accelState").textContent, /未回退直连/);
+  assert.equal(fields.get("accelSwitchManual").hidden, false);
+
+  fields.get("accelSwitchManual").onclick();
+  assert.deepEqual(await answer({
+    account: "",
+    mode: "manual",
+    automaticSupported: false,
+    status: "manual",
+    failClosed: false,
+    offerSwitchToManual: false,
+    skippedUnsafeReload: false,
+  }), { switchToManual: true });
+  assert.equal(modes.value, "manual");
+  assert.equal(fields.get("accelSwitchManual").hidden, true);
 });

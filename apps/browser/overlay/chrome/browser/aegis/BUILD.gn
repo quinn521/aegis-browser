@@ -336,6 +336,9 @@ source_set("aegis") {
   }
   if (is_mac) {
     frameworks = [ "AppKit.framework", "Foundation.framework" ]
+    public_deps += [
+      "//chrome/browser/aegis/access:access_website_acceleration_controller",
+    ]
     sources += [
       "access/access_account_mac.h",
       "access/access_account_mac.mm",

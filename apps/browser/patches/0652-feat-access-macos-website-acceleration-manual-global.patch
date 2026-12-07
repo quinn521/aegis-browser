@@ -1,0 +1,3032 @@
+From 458828adb959154cd2a3c3187a8ef685bfb9bb38 Mon Sep 17 00:00:00 2001
+From: Aegis Browser <dev@localhost>
+Date: Tue, 8 Dec 2026 04:49:05 +0800
+Subject: [PATCH] feat(access-macos): add website acceleration manual and
+ global modes
+
+---
+ chrome/browser/aegis/BUILD.gn                 |   3 +
+ chrome/browser/aegis/access/BUILD.gn          |  38 +
+ .../access/access_account_node_source.cc      |  77 +-
+ .../aegis/access/access_account_node_source.h |  21 +
+ .../access_network_context_transport.cc       |   2 +-
+ .../access/access_network_context_transport.h |   2 +-
+ .../access_site_proxy_bubble_controller.cc    |  52 ++
+ .../access_site_proxy_bubble_controller.h     |   5 +
+ .../access_website_acceleration_controller.cc | 837 ++++++++++++++++++
+ .../access_website_acceleration_controller.h  | 163 ++++
+ ...ebsite_acceleration_controller_unittest.cc | 304 +++++++
+ chrome/browser/aegis/aegis_prefs.cc           |   2 +
+ chrome/browser/aegis/aegis_service.cc         |   6 +
+ .../browser/resources/aegis/account_proxy.js  | 134 +++
+ chrome/browser/resources/aegis/proxy.css      |  14 +-
+ chrome/browser/resources/aegis/proxy.js       |  12 +-
+ .../settings/aegis_page/aegis_page.html       |  15 +
+ .../ui/views/toolbar/aegis_toolbar_button.cc  | 225 +++++
+ chrome/browser/ui/webui/aegis/BUILD.gn        |   1 +
+ .../ui/webui/aegis/link_account_handler.cc    |  19 +
+ .../browser/ui/webui/settings/settings_ui.cc  |   5 +-
+ chrome/common/aegis/pref_names.h              |   4 +
+ components/aegis_access/BUILD.gn              |   7 +
+ .../access_website_acceleration_mode.cc       | 319 +++++++
+ .../access_website_acceleration_mode.h        |  86 ++
+ .../access_website_acceleration_mode_test.cc  | 173 ++++
+ 26 files changed, 2509 insertions(+), 17 deletions(-)
+ create mode 100644 chrome/browser/aegis/access/access_website_acceleration_controller.cc
+ create mode 100644 chrome/browser/aegis/access/access_website_acceleration_controller.h
+ create mode 100644 chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
+ create mode 100644 components/aegis_access/access_website_acceleration_mode.cc
+ create mode 100644 components/aegis_access/access_website_acceleration_mode.h
+ create mode 100644 components/aegis_access/access_website_acceleration_mode_test.cc
+
+diff --git a/chrome/browser/aegis/BUILD.gn b/chrome/browser/aegis/BUILD.gn
+index a8442940771f2b3a45d54970e97175818c6daa1d..d2713e1ebaa6ee39fe9fddcb88421c03a592ff9c 100644
+--- a/chrome/browser/aegis/BUILD.gn
++++ b/chrome/browser/aegis/BUILD.gn
+@@ -336,6 +336,9 @@ source_set("aegis") {
+   }
+   if (is_mac) {
+     frameworks = [ "AppKit.framework", "Foundation.framework" ]
++    public_deps += [
++      "//chrome/browser/aegis/access:access_website_acceleration_controller",
++    ]
+     sources += [
+       "access/access_account_mac.h",
+       "access/access_account_mac.mm",
+diff --git a/chrome/browser/aegis/access/BUILD.gn b/chrome/browser/aegis/access/BUILD.gn
+index badb17c54d62ee837688e68c3909dc605a43800f..2ae07fb2ae5e8ff5f2a90c790843b575fc7d8c7c 100644
+--- a/chrome/browser/aegis/access/BUILD.gn
++++ b/chrome/browser/aegis/access/BUILD.gn
+@@ -722,12 +722,15 @@ test("access_service_coordinator_unittests") {
+   if (is_mac) {
+     sources += [
+       "access_account_node_source_unittest.cc",
++      "access_website_acceleration_controller_unittest.cc",
+       "//components/aegis_access/access_test_node_test_fixture.h",
+     ]
+     deps += [
+       ":access_account_node_source",
+       ":access_identity_generation_source",
+       ":access_options_service",
++      ":access_website_acceleration_controller",
++      "//chrome/browser/ui/webui/aegis:link_configuration",
+     ]
+   }
+   data_deps = [ "//content/shell:pak" ]
+@@ -1029,12 +1032,47 @@ if (is_mac) {
+       ":access_network_context_transport",
+       ":access_proxy_selection_generation_source",
+       ":access_published_request_runtime",
++      ":access_service_coordinator",
+       "//chrome/browser/aegis:profile_support",
+       "//chrome/browser/profiles:profile",
+       "//content/public/browser",
+     ]
+   }
+ 
++  source_set("access_website_acceleration_controller") {
++    sources = [
++      "access_website_acceleration_controller.cc",
++      "access_website_acceleration_controller.h",
++    ]
++    public_deps = [
++      ":access_site_intent",
++      "//base",
++      "//components/aegis_access:access_website_acceleration_mode",
++      "//components/prefs",
++      "//url",
++    ]
++    deps = [
++      ":access_account_node_source",
++      ":access_build_channel",
++      ":access_network_context_transport",
++      ":access_site_proxy_bubble",
++      ":access_site_proxy_bubble_model",
++      "//chrome/browser/aegis:profile_support",
++      "//chrome/browser/profiles:profile",
++      "//chrome/browser/ui/browser_window",
++      "//chrome/browser/ui/tabs:tab_strip",
++      "//chrome/browser/ui/webui/aegis:link_account_core",
++      "//chrome/browser/ui/webui/aegis:link_configuration",
++      "//chrome/common/aegis",
++      "//components/download/public/common:public",
++      "//components/performance_manager",
++      "//components/proxy_config",
++      "//content/public/browser",
++      "//net",
++      "//services/network/public/mojom",
++    ]
++  }
++
+   test("access_account_node_source_unittests") {
+     sources = [ "access_account_node_source_unittest.cc" ]
+     deps = [
+diff --git a/chrome/browser/aegis/access/access_account_node_source.cc b/chrome/browser/aegis/access/access_account_node_source.cc
+index bf9b829a34a4e7f4840d6116783958789bc9316b..594c4630bcfc96555643c4914273d8e38d9872e8 100644
+--- a/chrome/browser/aegis/access/access_account_node_source.cc
++++ b/chrome/browser/aegis/access/access_account_node_source.cc
+@@ -12,6 +12,7 @@
+ #include "chrome/browser/aegis/access/access_network_context_transport.h"
+ #include "chrome/browser/aegis/access/access_proxy_selection_generation_source.h"
+ #include "chrome/browser/aegis/access/access_published_request_runtime.h"
++#include "chrome/browser/aegis/access/access_service_coordinator.h"
+ #include "chrome/browser/aegis/aegis_profile_support.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "content/public/browser/browser_thread.h"
+@@ -127,6 +128,37 @@ base::CallbackListSubscription AccessAccountNodeSource::AddStateObserver(
+   return state_observers_.Add(std::move(observer));
+ }
+ 
++std::optional<AccessLocalCoreReady>
++AccessAccountNodeSource::CurrentReadyEndpoint() const {
++  if (!core_ready_ || active_port_ == 0 || active_registration_id_.empty() ||
++      !active_credentials_.has_value()) {
++    return std::nullopt;
++  }
++  AccessLocalCoreReady ready;
++  ready.ready = true;
++  ready.port = active_port_;
++  ready.registration_id = active_registration_id_;
++  ready.local_credentials = active_credentials_;
++  ready.transport = aegis_access::RegisteredProxyTransport::kHttp;
++  return ready;
++}
++
++void AccessAccountNodeSource::SetContinuousDemand(bool active) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  continuous_demand_ = active;
++  if (!continuous_demand_ || !IsAdmittedForProfile(profile_) ||
++      scheduler_.account_id().empty()) {
++    return;
++  }
++  if (scheduler_.state() ==
++      aegis_access::AccountNodeSchedulerState::kAllNodesUnavailable) {
++    scheduler_.BeginDemandCycle();
++  }
++  if (!core_ready_ && !preparing_ && scheduler_.active_node().has_value()) {
++    StartPrepareSelectedNode();
++  }
++}
++
+ bool AccessAccountNodeSource::HasAcknowledgedEndpoint(
+     const aegis_access::OwnershipKey& owner,
+     const aegis_access::GenerationTuple& common) const {
+@@ -149,8 +181,8 @@ void AccessAccountNodeSource::ApplyCatalogSnapshot(
+     aegis::link::AccountCatalogSnapshot snapshot) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   const bool had_active_demand =
+-      core_ != nullptr || preparing_ || !publication_waiters_.empty() ||
+-      !request_waiters_.empty();
++      continuous_demand_ || core_ != nullptr || preparing_ ||
++      !publication_waiters_.empty() || !request_waiters_.empty();
+   const auto transition = scheduler_.ApplyCatalog(
+       std::move(snapshot.account_id), snapshot.generation, snapshot.loading,
+       snapshot.failed, std::move(snapshot.nodes));
+@@ -198,8 +230,8 @@ void AccessAccountNodeSource::ApplyTransition(
+     state_observers_.Notify(/*purge_account_state=*/false);
+   }
+ 
+-  if (had_active_demand || !publication_waiters_.empty() ||
+-      !request_waiters_.empty()) {
++  if (continuous_demand_ || had_active_demand ||
++      !publication_waiters_.empty() || !request_waiters_.empty()) {
+     StartPrepareSelectedNode();
+   }
+ }
+@@ -462,6 +494,43 @@ void AccessAccountNodeSource::StartPrepareSelectedNode() {
+   preparing_ = true;
+ 
+   const uint64_t epoch = scheduler_.schedule_epoch();
++  auto* runtime = AccessPublishedRequestRuntime::GetOrCreate(profile_);
++  if (!runtime ||
++      !runtime->CaptureCommonGenerationTupleOnUiThread(*bound_owner_)) {
++    auto* coordinator = AccessServiceCoordinator::GetOrCreate(profile_);
++    if (!coordinator) {
++      preparing_ = false;
++      SettleAllWaiters({.error = "Access service coordinator is unavailable."},
++                       /*request_ready=*/false);
++      return;
++    }
++    coordinator->InitializeForProfile(
++        *bound_owner_,
++        base::BindOnce(&AccessAccountNodeSource::OnCoordinatorRestoredForPrepare,
++                       weak_factory_.GetWeakPtr(), epoch));
++    return;
++  }
++  LaunchSelectedNodeCore(epoch);
++}
++
++void AccessAccountNodeSource::OnCoordinatorRestoredForPrepare(
++    uint64_t epoch,
++    bool restored) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (epoch != scheduler_.schedule_epoch() || !preparing_) {
++    return;
++  }
++  if (!restored || !scheduler_.active_node().has_value()) {
++    preparing_ = false;
++    SettleAllWaiters({.error = "Access rule startup restoration failed."},
++                     /*request_ready=*/false);
++    state_observers_.Notify(/*purge_account_state=*/false);
++    return;
++  }
++  LaunchSelectedNodeCore(epoch);
++}
++
++void AccessAccountNodeSource::LaunchSelectedNodeCore(uint64_t epoch) {
+   const std::string outbound_json = scheduler_.active_node()->outbound_json;
+   core_ = core_factory_.Run(log_store_, outbound_json);
+   if (!core_) {
+diff --git a/chrome/browser/aegis/access/access_account_node_source.h b/chrome/browser/aegis/access/access_account_node_source.h
+index 0ed24a39fc0adecad4e5dead7e37ac5388830e64..7f5d723ef03c76390ad8f70dcf0f773b6e7ea674 100644
+--- a/chrome/browser/aegis/access/access_account_node_source.h
++++ b/chrome/browser/aegis/access/access_account_node_source.h
+@@ -73,12 +73,30 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data {
+   uint32_t consecutive_probe_failures() const {
+     return scheduler_.consecutive_probe_failures();
+   }
++  size_t catalog_node_count() const { return scheduler_.catalog_size(); }
++  bool catalog_loading() const {
++    return scheduler_.state() ==
++           aegis_access::AccountNodeSchedulerState::kWaitingForCatalog;
++  }
++  bool catalog_failed() const {
++    return scheduler_.state() ==
++           aegis_access::AccountNodeSchedulerState::kCatalogFailed;
++  }
++  bool is_preparing() const { return preparing_; }
+   bool is_ready() const { return core_ready_; }
+   const std::string& active_registration_id() const {
+     return active_registration_id_;
+   }
+   uint16_t active_port() const { return active_port_; }
+ 
++  // Browser-internal loopback endpoint snapshot for partition-wide Global/Auto
++  // CustomProxyConfig construction. Credentials never cross WebUI/prefs.
++  std::optional<AccessLocalCoreReady> CurrentReadyEndpoint() const;
++
++  // Marks whether profile-level Global or Automatic mode requires a live
++  // hidden account node even before per-site requests arrive.
++  void SetContinuousDemand(bool active);
++
+   bool HasAcknowledgedEndpoint(
+       const aegis_access::OwnershipKey& owner,
+       const aegis_access::GenerationTuple& common) const;
+@@ -117,6 +135,8 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data {
+   void CommitAccountIdentityIfNeeded(const std::string& account_id);
+   void FenceAndRetireCurrentCore(bool publish_unavailable);
+   void StartPrepareSelectedNode();
++  void LaunchSelectedNodeCore(uint64_t epoch);
++  void OnCoordinatorRestoredForPrepare(uint64_t epoch, bool restored);
+   void OnCorePrepared(uint64_t epoch, AccessLocalCoreReady result);
+   bool RegisterPreparedEndpoint(const aegis_access::OwnershipKey& owner,
+                                 const AccessLocalCoreReady& result);
+@@ -146,6 +166,7 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data {
+   std::optional<net::AuthCredentials> active_credentials_;
+   bool preparing_ = false;
+   bool core_ready_ = false;
++  bool continuous_demand_ = false;
+   bool health_probe_in_flight_ = false;
+ 
+   base::TimeDelta steady_health_interval_ = base::Seconds(30);
+diff --git a/chrome/browser/aegis/access/access_network_context_transport.cc b/chrome/browser/aegis/access/access_network_context_transport.cc
+index f0ba5536d756388b4f86f04528bd55fe7e145286..072e9752d0d337230d61a30b276ebbf58698f5b2 100644
+--- a/chrome/browser/aegis/access/access_network_context_transport.cc
++++ b/chrome/browser/aegis/access/access_network_context_transport.cc
+@@ -348,7 +348,7 @@ void AccessNetworkContextTransport::PublishAccountConfig(PartitionState& state)
+       }, weak_factory_.GetWeakPtr(), revision));
+ }
+ 
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+ void AccessNetworkContextTransport::SetSubscriptionConfig(
+     network::mojom::CustomProxyConfigPtr config,
+     base::OnceCallback<void(bool)> done) {
+diff --git a/chrome/browser/aegis/access/access_network_context_transport.h b/chrome/browser/aegis/access/access_network_context_transport.h
+index 0c39f3dd8c136bd9f4a391e0d6b1a0c801b4c3df..a3cf3721017bb5a091ac35fd9f62c131fe61b3c3 100644
+--- a/chrome/browser/aegis/access/access_network_context_transport.h
++++ b/chrome/browser/aegis/access/access_network_context_transport.h
+@@ -85,7 +85,7 @@ class AccessNetworkContextTransport
+       const base::FilePath& relative_partition_path,
+       network::mojom::NetworkContextParams* network_context_params);
+ 
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+   // 仅发布到所属普通 Profile 的默认分区，所有已连接客户端确认后回调。
+   // 空配置撤销订阅隧道，网络服务重建时也不能复用旧凭证。
+   void SetSubscriptionConfig(network::mojom::CustomProxyConfigPtr config,
+diff --git a/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc b/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc
+index 81e307d074cc705bbbe2a4415d3792848b34135a..55650c7b6e033b91717f31d4ab91b47296abc8b6 100644
+--- a/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc
++++ b/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc
+@@ -1726,7 +1726,54 @@ void AccessSiteProxyBubbleController::OnAccountNodeSourceStateChanged(
+           .recheck_committed_legacy = !purge_account_state};
+     }
+   }
++  if (purge_account_state && !ResolveAccessLocalCoreInput().has_value()) {
++    PurgeAccountBoundSiteChoices();
++  }
++  ++state_revision_;
++}
++
++void AccessSiteProxyBubbleController::PurgeAccountBoundSiteChoices() {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (!profile_->IsRegularProfile() ||
++      ResolveAccessLocalCoreInput().has_value()) {
++    return;
++  }
++  for (const auto& [host, intent] : intent_store_.All()) {
++    if (intent != AccessSiteIntent::kAllow ||
++        test_profile_sites_.contains(host)) {
++      continue;
++    }
++    if (StrictSiteProxyGroupForUrl(profile_,
++                                   GURL("https://" + host.value + "/"))
++            .has_value()) {
++      continue;
++    }
++    if (!std::ranges::contains(pending_account_purge_hosts_, host)) {
++      pending_account_purge_hosts_.push_back(host);
++    }
++  }
+   ++state_revision_;
++  DrainPendingAccountSitePurge();
++}
++
++void AccessSiteProxyBubbleController::DrainPendingAccountSitePurge() {
++  if (publication_in_flight_ || pending_account_purge_hosts_.empty()) {
++    return;
++  }
++  while (!pending_account_purge_hosts_.empty()) {
++    const AccessSiteHost next = pending_account_purge_hosts_.front();
++    pending_account_purge_hosts_.erase(pending_account_purge_hosts_.begin());
++    if (intent_store_.Get(next) != AccessSiteIntent::kAllow ||
++        test_profile_sites_.contains(next)) {
++      continue;
++    }
++    RequestHostProxySession(
++        next, /*enabled=*/false,
++        base::BindOnce(
++            &AccessSiteProxyBubbleController::DrainPendingAccountSitePurge,
++            weak_factory_.GetWeakPtr()));
++    return;
++  }
+ }
+ 
+ void AccessSiteProxyBubbleController::OnAccountCorePrepared(
+@@ -2477,6 +2524,11 @@ void AccessSiteProxyBubbleController::OnPublicationComplete(
+   }
+   (void)host;
+   if (!restoring_core_) FinishCoreRequests(false);
++#if BUILDFLAG(IS_MAC)
++  if (!pending_account_purge_hosts_.empty()) {
++    DrainPendingAccountSitePurge();
++  }
++#endif
+ }
+ 
+ }  // namespace aegis::access
+diff --git a/chrome/browser/aegis/access/access_site_proxy_bubble_controller.h b/chrome/browser/aegis/access/access_site_proxy_bubble_controller.h
+index 2e6916adc6a40be391b3d852ae4a52d6ea8375e4..f4c311a9d19271bbd90271ea9dd343f181acc94a 100644
+--- a/chrome/browser/aegis/access/access_site_proxy_bubble_controller.h
++++ b/chrome/browser/aegis/access/access_site_proxy_bubble_controller.h
+@@ -122,6 +122,9 @@ class AccessSiteProxyBubbleController : public base::SupportsUserData::Data {
+   void OnTestProfileListenerLost(const OwnershipKey& owner,
+                                  const std::string& group,
+                                  const std::string& registration_id);
++  // Purges account-bound per-site proxy rules on sign-out, 401/403, cookie
++  // deletion, or account switch without touching manual Test Profiles.
++  void PurgeAccountBoundSiteChoices();
+ #endif
+   // Called only after Browser-owned policy evaluation selects this local
+   // group. Restores its runtime binding without mutating persisted intent.
+@@ -249,7 +252,9 @@ class AccessSiteProxyBubbleController : public base::SupportsUserData::Data {
+   void OnCommittedAccountCoreVerified(AccessSiteHost host,
+                                       uint64_t attempt,
+                                       AccessLocalCoreReady result);
++  void DrainPendingAccountSitePurge();
+   base::CallbackListSubscription account_node_source_subscription_;
++  std::vector<AccessSiteHost> pending_account_purge_hosts_;
+   bool verifying_account_core_ = false;
+ #endif
+   bool RegisterPreparedCore(const OwnershipKey& owner,
+diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.cc b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd3033f2639200422724d498915bda85991878a4
+--- /dev/null
++++ b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
+@@ -0,0 +1,837 @@
++// Copyright 2026 GCSA
++#include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/auto_reset.h"
++#include "base/base64.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/aegis/access/access_account_node_source.h"
++#include "chrome/browser/aegis/access/access_build_channel.h"
++#include "chrome/browser/aegis/access/access_network_context_transport.h"
++#include "chrome/browser/aegis/access/access_site_proxy_bubble_controller.h"
++#include "chrome/browser/aegis/access/access_site_proxy_bubble_model.h"
++#include "chrome/browser/aegis/aegis_profile_support.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/webui/aegis/link_account_core.h"
++#include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
++#include "chrome/common/aegis/pref_names.h"
++#include "components/download/public/common/download_item.h"
++#include "components/performance_manager/public/decorators/page_live_state_decorator.h"
++#include "components/performance_manager/public/graph/page_node.h"
++#include "components/performance_manager/public/performance_manager.h"
++#include "components/prefs/pref_service.h"
++#include "components/proxy_config/proxy_config_pref_names.h"
++#include "content/public/browser/browser_thread.h"
++#include "content/public/browser/download_manager.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_entry.h"
++#include "content/public/browser/web_contents.h"
++#include "net/base/proxy_server.h"
++#include "net/base/schemeful_site.h"
++#include "net/http/http_request_headers.h"
++#include "net/proxy_resolution/proxy_config.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++
++namespace aegis::access {
++namespace {
++
++const void* const kAccessWebsiteAccelerationControllerKey =
++    &kAccessWebsiteAccelerationControllerKey;
++
++std::string PortalCanonicalHost() {
++  const GURL portal(AEGIS_LINK_PORTAL_ORIGIN);
++  if (!portal.is_valid() || !portal.has_host()) {
++    return std::string();
++  }
++  const GURL site = net::SchemefulSite(portal).GetURL();
++  return site.has_host() ? std::string(site.host())
++                         : std::string(portal.host());
++}
++
++void AddBypassDomainAndSubdomains(net::ProxyHostMatchingRules& rules,
++                                  const std::string& host) {
++  if (host.empty()) {
++    return;
++  }
++  rules.AddAegisExactSite(host);
++  rules.AddRuleFromString("*." + host);
++  rules.AddRuleFromString("*." + host + ".");
++}
++
++network::mojom::CustomProxyConfigPtr BuildGlobalCustomProxyConfig(
++    const AccessLocalCoreReady* ready_endpoint,
++    const std::set<std::string>& original_connection_sites) {
++  auto config = network::mojom::CustomProxyConfig::New();
++  const uint16_t port =
++      (ready_endpoint && ready_endpoint->ready &&
++       ready_endpoint->local_credentials.has_value() &&
++       ready_endpoint->port != 0)
++          ? ready_endpoint->port
++          : 1;
++
++  net::ProxyConfig::ProxyRules rules;
++  rules.type = net::ProxyConfig::ProxyRules::Type::PROXY_LIST;
++  rules.single_proxies.SetSingleProxyServer(
++      net::ProxyServer::FromSchemeHostAndPort(net::ProxyServer::SCHEME_HTTP,
++                                              "127.0.0.1", port));
++  rules.reverse_bypass = false;
++
++  // Mandatory Global bypasses: Aegis Link portal, single-label intranet hosts,
++  // private/CGNAT/ULA ranges (loopback & link-local are bypassed by Chromium
++  // automatically because <-loopback> is never added), and mDNS/LAN suffixes.
++  const std::string portal_host = PortalCanonicalHost();
++  if (!portal_host.empty()) {
++    AddBypassDomainAndSubdomains(rules.bypass_rules, portal_host);
++  }
++  const GURL exact_portal(AEGIS_LINK_PORTAL_ORIGIN);
++  if (exact_portal.is_valid() && exact_portal.has_host() &&
++      exact_portal.host() != portal_host) {
++    AddBypassDomainAndSubdomains(rules.bypass_rules,
++                                 std::string(exact_portal.host()));
++  }
++  for (const char* suffix : {"local", "lan", "home.arpa", "internal"}) {
++    AddBypassDomainAndSubdomains(rules.bypass_rules, suffix);
++  }
++  for (const char* pattern :
++       {"<local>", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
++        "100.64.0.0/10", "fc00::/7"}) {
++    rules.bypass_rules.AddRuleFromString(pattern);
++  }
++
++  // Per-site "使用原有连接" overrides bypass Global mode across the site and
++  // its subdomains.
++  for (const std::string& site : original_connection_sites) {
++    AddBypassDomainAndSubdomains(rules.bypass_rules, site);
++  }
++
++  config->rules = std::move(rules);
++  // Keep should_override_existing_config false so Enterprise Policy or explicit
++  // managed proxy configurations retain precedence.
++  config->should_override_existing_config = false;
++  config->allow_non_idempotent_methods = true;
++
++  // Empty Proxy-Authorization marks an unready/revoked tunnel so
++  // NetworkServiceProxyDelegate fails non-bypassed traffic closed without
++  // sending CONNECT or falling back to DIRECT.
++  std::string auth;
++  if (ready_endpoint && ready_endpoint->ready &&
++      ready_endpoint->local_credentials.has_value() &&
++      ready_endpoint->port != 0) {
++    const auto& creds = *ready_endpoint->local_credentials;
++    auth = "Basic " + base::Base64Encode(base::UTF16ToUTF8(
++                          creds.username() + u":" + creds.password()));
++  }
++  config->connect_tunnel_headers.SetHeader(
++      net::HttpRequestHeaders::kProxyAuthorization, auth);
++  return config;
++}
++
++std::string GlobalAvailabilityToWebUiStatus(
++    const aegis_access::GlobalModeEvaluation& eval,
++    bool partition_acknowledged) {
++  using Mode = aegis_access::WebsiteAccelerationMode;
++  using Avail = aegis_access::GlobalModeAvailability;
++  if (eval.effective_mode == Mode::kManual) {
++    return "manual";
++  }
++  switch (eval.availability) {
++    case Avail::kNotGlobal:
++      return "manual";
++    case Avail::kManagedByEnterprisePolicy:
++      return "enterprise_managed";
++    case Avail::kSignedOut:
++      return "signed_out";
++    case Avail::kNoNodesOrQuotaExhausted:
++      return "no_nodes";
++    case Avail::kServiceUnavailable:
++      return "unavailable";
++    case Avail::kConnecting:
++      return "connecting";
++    case Avail::kReady:
++      return partition_acknowledged ? "ready" : "connecting";
++  }
++  return "unavailable";
++}
++
++bool HasActiveDownloadForTab(Profile* profile, const GURL& url) {
++  if (!profile || !url.is_valid()) {
++    return false;
++  }
++  auto* manager = profile->GetDownloadManager();
++  if (!manager) {
++    return false;
++  }
++  content::DownloadManager::DownloadVector downloads;
++  manager->GetAllDownloads(&downloads);
++  manager->GetUninitializedActiveDownloadsIfAny(&downloads);
++  for (const auto& item : downloads) {
++    if (item->GetState() != download::DownloadItem::IN_PROGRESS) {
++      continue;
++    }
++    if (item->GetTabUrl().host() == url.host()) {
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace
++
++// static
++bool AccessWebsiteAccelerationController::IsAdmittedForBubble(
++    Profile* profile) {
++  if (!profile || !aegis::IsAegisProfileSupported(profile) ||
++      !CanUseAccountAccelerationForCurrentBuild()) {
++    return false;
++  }
++  if (profile->IsOffTheRecord()) {
++    return aegis::link::IsAccountAccelerationAdmitted(
++        profile->GetOriginalProfile());
++  }
++  return aegis::link::IsAccountAccelerationAdmitted(profile);
++}
++
++// static
++AccessWebsiteAccelerationController* AccessWebsiteAccelerationController::Get(
++    Profile* profile) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (!profile) {
++    return nullptr;
++  }
++  return static_cast<AccessWebsiteAccelerationController*>(
++      profile->GetUserData(kAccessWebsiteAccelerationControllerKey));
++}
++
++// static
++AccessWebsiteAccelerationController*
++AccessWebsiteAccelerationController::GetOrCreate(Profile* profile) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (!IsAdmittedForBubble(profile)) {
++    return nullptr;
++  }
++  if (auto* existing = Get(profile)) {
++    return existing;
++  }
++  auto controller = std::unique_ptr<AccessWebsiteAccelerationController>(
++      new AccessWebsiteAccelerationController(profile));
++  auto* raw = controller.get();
++  profile->SetUserData(kAccessWebsiteAccelerationControllerKey,
++                       std::move(controller));
++  return raw;
++}
++
++AccessWebsiteAccelerationController::AccessWebsiteAccelerationController(
++    Profile* profile)
++    : profile_(profile) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (!profile_->IsOffTheRecord()) {
++    if (auto* prefs = profile_->GetPrefs()) {
++      pref_registrar_.Init(prefs);
++      if (prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)) {
++        pref_registrar_.Add(
++            aegis::prefs::kWebsiteAccelerationMode,
++            base::BindRepeating(
++                &AccessWebsiteAccelerationController::OnPrefChanged,
++                weak_factory_.GetWeakPtr()));
++      }
++      if (prefs->FindPreference(
++              aegis::prefs::kWebsiteOriginalConnectionSites)) {
++        pref_registrar_.Add(
++            aegis::prefs::kWebsiteOriginalConnectionSites,
++            base::BindRepeating(
++                &AccessWebsiteAccelerationController::OnPrefChanged,
++                weak_factory_.GetWeakPtr()));
++      }
++      if (prefs->FindPreference(proxy_config::prefs::kProxy)) {
++        pref_registrar_.Add(
++            proxy_config::prefs::kProxy,
++            base::BindRepeating(
++                &AccessWebsiteAccelerationController::OnPrefChanged,
++                weak_factory_.GetWeakPtr()));
++      }
++    }
++    catalog_subscription_ = aegis::link::AddAccountCatalogObserver(
++        profile_,
++        base::BindRepeating(
++            &AccessWebsiteAccelerationController::ObserveNodeSourceIfRegular,
++            weak_factory_.GetWeakPtr()));
++    ObserveNodeSourceIfRegular();
++    ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
++  }
++}
++
++AccessWebsiteAccelerationController::~AccessWebsiteAccelerationController() {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++}
++
++void AccessWebsiteAccelerationController::ObserveNodeSourceIfRegular() {
++  if (profile_->IsOffTheRecord()) {
++    return;
++  }
++  if (auto* source = AccessAccountNodeSource::GetOrCreate(profile_)) {
++    if (auto* bubble = AccessSiteProxyBubbleController::GetOrCreate(profile_)) {
++      source->SetCoreLogStore(bubble->core_logs());
++    }
++    if (!node_source_subscription_) {
++      node_source_subscription_ = source->AddStateObserver(base::BindRepeating(
++          &AccessWebsiteAccelerationController::OnNodeSourceStateChanged,
++          weak_factory_.GetWeakPtr()));
++    }
++  }
++}
++
++void AccessWebsiteAccelerationController::OnNodeSourceStateChanged(
++    bool purge_account_state) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (purge_account_state) {
++    PurgeAccountSiteOverrides();
++  }
++  ++state_revision_;
++  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
++}
++
++void AccessWebsiteAccelerationController::OnPrefChanged() {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (updating_prefs_internally_) {
++    return;
++  }
++  ++state_revision_;
++  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
++}
++
++aegis_access::WebsiteAccelerationMode
++AccessWebsiteAccelerationController::ConfiguredMode() const {
++  if (profile_->IsOffTheRecord()) {
++    return aegis_access::WebsiteAccelerationMode::kManual;
++  }
++  const auto* prefs = profile_->GetPrefs();
++  if (!prefs ||
++      !prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)) {
++    return aegis_access::WebsiteAccelerationMode::kManual;
++  }
++  const auto parsed = aegis_access::ParseWebsiteAccelerationMode(
++      prefs->GetString(aegis::prefs::kWebsiteAccelerationMode));
++  if (!parsed) {
++    return aegis_access::WebsiteAccelerationMode::kManual;
++  }
++  if (*parsed == aegis_access::WebsiteAccelerationMode::kAutomatic &&
++      !automatic_supported_) {
++    return aegis_access::WebsiteAccelerationMode::kManual;
++  }
++  return *parsed;
++}
++
++aegis_access::WebsiteAccelerationMode
++AccessWebsiteAccelerationController::EffectiveMode() const {
++  return aegis_access::EffectiveWebsiteAccelerationMode(
++      ConfiguredMode(), profile_->IsOffTheRecord(),
++      IsAdmittedForBubble(profile_) && !profile_->IsOffTheRecord());
++}
++
++bool AccessWebsiteAccelerationController::IsEnterpriseProxyManaged() const {
++  if (enterprise_managed_for_testing_.has_value()) {
++    return *enterprise_managed_for_testing_;
++  }
++  const auto* prefs = profile_->GetPrefs();
++  if (!prefs) {
++    return false;
++  }
++  const auto* pref = prefs->FindPreference(proxy_config::prefs::kProxy);
++  return pref && pref->IsManaged();
++}
++
++aegis_access::GlobalModeEvaluation
++AccessWebsiteAccelerationController::EvaluateGlobalState() const {
++  const bool admitted =
++      IsAdmittedForBubble(profile_) && !profile_->IsOffTheRecord();
++  const auto configured = ConfiguredMode();
++  if (profile_->IsOffTheRecord() || !admitted) {
++    return aegis_access::EvaluateWebsiteGlobalMode(
++        configured, profile_->IsOffTheRecord(), admitted,
++        /*enterprise_proxy_managed=*/false, /*signed_in=*/false,
++        /*catalog_loading=*/false, /*catalog_has_nodes=*/false,
++        /*core_preparing=*/false, /*core_ready=*/false,
++        /*catalog_failed=*/false);
++  }
++  auto* source = AccessAccountNodeSource::Get(profile_);
++  const std::string link_account = aegis::link::GetAccountCoreAccount(profile_);
++  const std::string source_account = source ? source->account_id() : "";
++  const bool signed_in = !link_account.empty() || !source_account.empty();
++  const auto catalog = aegis::link::GetAccountCatalogSnapshot(profile_);
++  const bool catalog_loading =
++      (source && source->catalog_loading()) ||
++      (!link_account.empty() && catalog.loading);
++  const bool catalog_failed =
++      (source && source->catalog_failed()) ||
++      (!link_account.empty() && catalog.failed);
++  const bool catalog_has_nodes =
++      (source && source->catalog_node_count() > 0) || !catalog.nodes.empty();
++  const bool core_preparing = source && source->is_preparing();
++  const bool core_ready =
++      source && source->is_ready() && source->CurrentReadyEndpoint().has_value();
++
++  return aegis_access::EvaluateWebsiteGlobalMode(
++      configured, /*is_off_the_record=*/false, admitted,
++      IsEnterpriseProxyManaged(), signed_in, catalog_loading, catalog_has_nodes,
++      core_preparing, core_ready, catalog_failed);
++}
++
++bool AccessWebsiteAccelerationController::SetMode(
++    aegis_access::WebsiteAccelerationMode mode,
++    base::OnceCallback<void(bool)> completion) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (profile_->IsOffTheRecord() || !IsAdmittedForBubble(profile_)) {
++    if (mode != aegis_access::WebsiteAccelerationMode::kManual) {
++      if (completion) {
++        std::move(completion).Run(false);
++      }
++      return false;
++    }
++    if (completion) {
++      std::move(completion).Run(true);
++    }
++    return true;
++  }
++  if (mode == aegis_access::WebsiteAccelerationMode::kAutomatic &&
++      !automatic_supported_) {
++    if (completion) {
++      std::move(completion).Run(false);
++    }
++    return false;
++  }
++  auto* prefs = profile_->GetPrefs();
++  if (!prefs ||
++      !prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)) {
++    if (completion) {
++      std::move(completion).Run(false);
++    }
++    return false;
++  }
++  const auto previous = ConfiguredMode();
++  skipped_unsafe_reload_ = false;
++  if (previous == mode) {
++    ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false,
++                            std::move(completion));
++    return true;
++  }
++  {
++    base::AutoReset<bool> guard(&updating_prefs_internally_, true);
++    prefs->SetString(
++        aegis::prefs::kWebsiteAccelerationMode,
++        std::string(aegis_access::WebsiteAccelerationModeToString(mode)));
++  }
++  ++state_revision_;
++  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true,
++                          std::move(completion));
++  return true;
++}
++
++void AccessWebsiteAccelerationController::SwitchToManualMode(
++    base::OnceCallback<void(bool)> completion) {
++  SetMode(aegis_access::WebsiteAccelerationMode::kManual,
++          std::move(completion));
++}
++
++std::set<std::string>
++AccessWebsiteAccelerationController::ReadOriginalConnectionSiteSet() const {
++  if (profile_->IsOffTheRecord()) {
++    return otr_original_sites_;
++  }
++  std::set<std::string> sites;
++  const auto* prefs = profile_->GetPrefs();
++  if (!prefs ||
++      !prefs->FindPreference(aegis::prefs::kWebsiteOriginalConnectionSites)) {
++    return sites;
++  }
++  for (const auto& item :
++       prefs->GetList(aegis::prefs::kWebsiteOriginalConnectionSites)) {
++    if (!item.is_string()) {
++      continue;
++    }
++    const auto host = MakeAccessSiteHost(item.GetString());
++    const auto website =
++        host.host ? CanonicalWebsiteHost(*host.host).host : std::nullopt;
++    if (website) {
++      sites.insert(website->value);
++    }
++  }
++  return sites;
++}
++
++void AccessWebsiteAccelerationController::SaveRegularOriginalConnectionSites(
++    const std::set<std::string>& sites) {
++  if (profile_->IsOffTheRecord()) {
++    return;
++  }
++  auto* prefs = profile_->GetPrefs();
++  if (!prefs ||
++      !prefs->FindPreference(aegis::prefs::kWebsiteOriginalConnectionSites)) {
++    return;
++  }
++  base::ListValue list;
++  for (const std::string& site : sites) {
++    list.Append(site);
++  }
++  base::AutoReset<bool> guard(&updating_prefs_internally_, true);
++  prefs->SetList(aegis::prefs::kWebsiteOriginalConnectionSites,
++                 std::move(list));
++}
++
++std::vector<std::string>
++AccessWebsiteAccelerationController::OriginalConnectionSites() const {
++  const auto set = ReadOriginalConnectionSiteSet();
++  return std::vector<std::string>(set.begin(), set.end());
++}
++
++bool AccessWebsiteAccelerationController::IsOriginalConnectionSite(
++    const AccessSiteHost& requested_host) const {
++  const auto website = CanonicalWebsiteHost(requested_host);
++  if (!website.host) {
++    return false;
++  }
++  return ReadOriginalConnectionSiteSet().contains(website.host->value);
++}
++
++aegis_access::WebsiteSiteRouteChoice
++AccessWebsiteAccelerationController::GetSiteChoice(
++    const AccessSiteHost& requested_host) const {
++  const auto website = CanonicalWebsiteHost(requested_host);
++  if (!website.host) {
++    return aegis_access::WebsiteSiteRouteChoice::kFollowMode;
++  }
++  if (ReadOriginalConnectionSiteSet().contains(website.host->value)) {
++    return aegis_access::WebsiteSiteRouteChoice::kUseOriginal;
++  }
++  if (const auto* bubble = AccessSiteProxyBubbleController::Get(profile_)) {
++    if (bubble->intent_store().Get(*website.host) == AccessSiteIntent::kAllow) {
++      return aegis_access::WebsiteSiteRouteChoice::kUseService;
++    }
++  }
++  return aegis_access::WebsiteSiteRouteChoice::kFollowMode;
++}
++
++bool AccessWebsiteAccelerationController::SetSiteChoice(
++    const AccessSiteHost& requested_host,
++    aegis_access::WebsiteSiteRouteChoice choice,
++    base::OnceClosure on_settled) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  const auto website = CanonicalWebsiteHost(requested_host);
++  if (!website.host) {
++    return false;
++  }
++  const AccessSiteHost host = *website.host;
++
++  // Never allow routing the Aegis Link portal domain or loopback/LAN addresses
++  // through the proxy service, preserving portal login/revocation reachability.
++  if (choice == aegis_access::WebsiteSiteRouteChoice::kUseService &&
++      aegis_access::IsGlobalModeMandatoryBypassHost(host.value,
++                                                    PortalCanonicalHost())) {
++    return false;
++  }
++
++  auto* bubble = AccessSiteProxyBubbleController::GetOrCreate(profile_);
++  if (!bubble) {
++    return false;
++  }
++
++  auto sites = ReadOriginalConnectionSiteSet();
++  const bool was_original = sites.contains(host.value);
++  const bool was_service =
++      bubble->intent_store().Get(host) == AccessSiteIntent::kAllow;
++
++  if (choice == aegis_access::WebsiteSiteRouteChoice::kUseService) {
++    if (was_original) {
++      sites.erase(host.value);
++      if (profile_->IsOffTheRecord()) {
++        otr_original_sites_ = std::move(sites);
++      } else {
++        SaveRegularOriginalConnectionSites(sites);
++      }
++      ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
++    }
++    ++state_revision_;
++    return bubble->RequestHostProxySession(host, /*enabled=*/true,
++                                           std::move(on_settled));
++  }
++
++  if (choice == aegis_access::WebsiteSiteRouteChoice::kUseOriginal) {
++    sites.insert(host.value);
++  } else {
++    sites.erase(host.value);
++  }
++
++  if (profile_->IsOffTheRecord()) {
++    otr_original_sites_ = std::move(sites);
++  } else {
++    SaveRegularOriginalConnectionSites(sites);
++  }
++  ++state_revision_;
++
++  // Coordinate per-site rule store disable and Global partition bypass update.
++  if (was_service) {
++    if (!profile_->IsOffTheRecord() &&
++        EffectiveMode() == aegis_access::WebsiteAccelerationMode::kGlobal) {
++      ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
++    }
++    return bubble->RequestHostProxySession(host, /*enabled=*/false,
++                                           std::move(on_settled));
++  }
++
++  if (!profile_->IsOffTheRecord() &&
++      EffectiveMode() == aegis_access::WebsiteAccelerationMode::kGlobal) {
++    ReconcilePartitionRoute(
++        /*reload_tabs_after_ack=*/false,
++        base::BindOnce(
++            [](base::OnceClosure done, bool accepted) {
++              if (accepted && done) {
++                std::move(done).Run();
++              }
++            },
++            std::move(on_settled)));
++    return true;
++  }
++
++  if (on_settled) {
++    std::move(on_settled).Run();
++  }
++  return true;
++}
++
++void AccessWebsiteAccelerationController::PurgeAccountSiteOverrides() {
++  if (profile_->IsOffTheRecord()) {
++    otr_original_sites_.clear();
++  } else {
++    SaveRegularOriginalConnectionSites({});
++    if (auto* bubble = AccessSiteProxyBubbleController::Get(profile_)) {
++      bubble->PurgeAccountBoundSiteChoices();
++    }
++  }
++  ++state_revision_;
++}
++
++void AccessWebsiteAccelerationController::ReconcilePartitionRoute(
++    bool reload_tabs_after_ack,
++    base::OnceCallback<void(bool)> completion) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (profile_->IsOffTheRecord()) {
++    if (completion) {
++      std::move(completion).Run(true);
++    }
++    return;
++  }
++
++  ObserveNodeSourceIfRegular();
++  auto* source = AccessAccountNodeSource::GetOrCreate(profile_);
++  const auto eval = EvaluateGlobalState();
++  if (source) {
++    source->SetContinuousDemand(
++        eval.effective_mode == aegis_access::WebsiteAccelerationMode::kGlobal &&
++        eval.availability !=
++            aegis_access::GlobalModeAvailability::kManagedByEnterprisePolicy);
++  }
++
++  auto* transport = AccessNetworkContextTransport::GetOrCreate(profile_);
++  if (!transport) {
++    partition_config_acknowledged_ = false;
++    if (completion) {
++      std::move(completion).Run(false);
++    }
++    return;
++  }
++
++  if (!eval.install_partition_config) {
++    if (!has_active_partition_config_ && !reload_tabs_after_ack) {
++      partition_config_acknowledged_ = true;
++      if (completion) {
++        std::move(completion).Run(true);
++      }
++      return;
++    }
++    has_active_partition_config_ = false;
++    partition_config_acknowledged_ = false;
++    const uint64_t pub_id = ++partition_publication_id_;
++    transport->SetSubscriptionConfig(
++        nullptr,
++        base::BindOnce(
++            &AccessWebsiteAccelerationController::OnPartitionConfigPublished,
++            weak_factory_.GetWeakPtr(), pub_id, reload_tabs_after_ack,
++            std::move(completion)));
++    return;
++  }
++
++  const auto endpoint =
++      (source && eval.availability == aegis_access::GlobalModeAvailability::kReady)
++          ? source->CurrentReadyEndpoint()
++          : std::nullopt;
++  auto config = BuildGlobalCustomProxyConfig(
++      endpoint ? &*endpoint : nullptr, ReadOriginalConnectionSiteSet());
++
++  has_active_partition_config_ = true;
++  partition_config_acknowledged_ = false;
++  const uint64_t pub_id = ++partition_publication_id_;
++  transport->SetSubscriptionConfig(
++      std::move(config),
++      base::BindOnce(
++          &AccessWebsiteAccelerationController::OnPartitionConfigPublished,
++          weak_factory_.GetWeakPtr(), pub_id, reload_tabs_after_ack,
++          std::move(completion)));
++}
++
++void AccessWebsiteAccelerationController::OnPartitionConfigPublished(
++    uint64_t publication_id,
++    bool reload_tabs_after_ack,
++    base::OnceCallback<void(bool)> completion,
++    bool accepted) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (publication_id == partition_publication_id_) {
++    partition_config_acknowledged_ = accepted;
++    ++state_revision_;
++    if (accepted && reload_tabs_after_ack) {
++      ReloadSafeTabsAfterModeChange();
++    }
++  }
++  if (completion) {
++    std::move(completion).Run(accepted);
++  }
++}
++
++void AccessWebsiteAccelerationController::ReloadSafeTabsAfterModeChange() {
++  bool skipped_unsafe = false;
++  const std::string portal_host = PortalCanonicalHost();
++  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++      [&](BrowserWindowInterface* window) {
++        if (!window || window->GetProfile() != profile_) {
++          return true;
++        }
++        auto* strip = window->GetTabStripModel();
++        if (!strip) {
++          return true;
++        }
++        for (int i = 0; i < strip->count(); ++i) {
++          auto* tab = strip->GetWebContentsAt(i);
++          if (!tab) {
++            continue;
++          }
++          auto& history = tab->GetController();
++          const auto* entry = history.GetLastCommittedEntry();
++          if (!entry || !entry->GetURL().SchemeIsHTTPOrHTTPS()) {
++            continue;
++          }
++          if (aegis_access::IsGlobalModeMandatoryBypassHost(
++                  entry->GetURL().host(), portal_host)) {
++            continue;
++          }
++          const auto host = ResolveTrustedNavigationHost(entry->GetURL()).host;
++          if (host && IsOriginalConnectionSite(*host)) {
++            continue;
++          }
++          using Media = performance_manager::PageLiveStateDecorator;
++          const auto page =
++              performance_manager::PerformanceManager::
++                  GetPrimaryPageNodeForWebContents(tab);
++          if (history.GetPendingEntry() ||
++              tab->HasUncommittedNavigationInPrimaryMainFrame() ||
++              entry->GetHasPostData() || (page && page->HadUserEdits()) ||
++              tab->NeedToFireBeforeUnload() || Media::IsCapturingVideo(tab) ||
++              Media::IsCapturingAudio(tab) || Media::IsBeingMirrored(tab) ||
++              Media::IsCapturingWindow(tab) || Media::IsCapturingDisplay(tab) ||
++              HasActiveDownloadForTab(profile_, entry->GetURL())) {
++            if (entry->GetHasPostData() || (page && page->HadUserEdits()) ||
++                tab->NeedToFireBeforeUnload()) {
++              skipped_unsafe = true;
++            }
++            continue;
++          }
++          history.Reload(content::ReloadType::NORMAL,
++                         /*check_for_repost=*/true);
++        }
++        return true;
++      });
++  if (skipped_unsafe != skipped_unsafe_reload_) {
++    skipped_unsafe_reload_ = skipped_unsafe;
++    ++state_revision_;
++  }
++}
++
++WebsiteAccelerationSiteSnapshot
++AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
++    const GURL& committed_url) const {
++  WebsiteAccelerationSiteSnapshot snap;
++  snap.admitted = IsAdmittedForBubble(profile_);
++  snap.is_off_the_record = profile_->IsOffTheRecord();
++  snap.configured_mode = ConfiguredMode();
++  snap.effective_mode = EffectiveMode();
++  snap.global_evaluation = EvaluateGlobalState();
++  snap.enterprise_proxy_managed = IsEnterpriseProxyManaged();
++  snap.partition_config_acknowledged = partition_config_acknowledged_;
++  snap.skipped_unsafe_reload = skipped_unsafe_reload_;
++  snap.automatic_supported = automatic_supported_;
++
++  const auto resolved = ResolveTrustedNavigationHost(committed_url);
++  const auto website =
++      resolved.host ? CanonicalWebsiteHost(*resolved.host).host : std::nullopt;
++  if (website) {
++    snap.has_trusted_site = true;
++    snap.website_host = *website;
++    snap.site_choice = GetSiteChoice(*website);
++    snap.mandatory_global_bypass =
++        aegis_access::IsGlobalModeMandatoryBypassHost(
++            committed_url.host(), PortalCanonicalHost()) ||
++        aegis_access::IsGlobalModeMandatoryBypassHost(website->value,
++                                                      PortalCanonicalHost());
++  }
++  return snap;
++}
++
++base::DictValue AccessWebsiteAccelerationController::HandleWebUiAction(
++    const base::DictValue& input) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (!profile_->IsRegularProfile() || profile_->IsOffTheRecord() ||
++      !IsAdmittedForBubble(profile_)) {
++    return base::DictValue();
++  }
++  if (input.FindBool("switchToManual").value_or(false)) {
++    SwitchToManualMode();
++    return BuildWebUiState();
++  }
++  if (const std::string* mode_raw = input.FindString("mode")) {
++    if (const auto parsed =
++            aegis_access::ParseWebsiteAccelerationMode(*mode_raw)) {
++      SetMode(*parsed);
++    }
++  }
++  return BuildWebUiState();
++}
++
++base::DictValue AccessWebsiteAccelerationController::BuildWebUiState() const {
++  const auto eval = EvaluateGlobalState();
++  const std::string status =
++      GlobalAvailabilityToWebUiStatus(eval, partition_config_acknowledged_);
++  return base::DictValue()
++      .Set("account", aegis::link::GetAccountCoreAccount(profile_))
++      .Set("mode", std::string(aegis_access::WebsiteAccelerationModeToString(
++                       eval.effective_mode)))
++      .Set("automaticSupported", automatic_supported_)
++      .Set("status", status)
++      .Set("failClosed", eval.fail_closed)
++      .Set("offerSwitchToManual", eval.offer_switch_to_manual)
++      .Set("skippedUnsafeReload", skipped_unsafe_reload_)
++      .Set("originalSiteCount",
++           static_cast<int>(ReadOriginalConnectionSiteSet().size()));
++}
++
++void AccessWebsiteAccelerationController::
++    SetEnterpriseProxyManagedForTesting(std::optional<bool> managed_override) {
++  enterprise_managed_for_testing_ = managed_override;
++  ++state_revision_;
++  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
++}
++
++}  // namespace aegis::access
+diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.h b/chrome/browser/aegis/access/access_website_acceleration_controller.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bdd618e87b1dc0ce7d36754bc1b2d859a420acc8
+--- /dev/null
++++ b/chrome/browser/aegis/access/access_website_acceleration_controller.h
+@@ -0,0 +1,163 @@
++// Copyright 2026 GCSA
++// Profile-owned macOS Website Acceleration controller implementing Manual
++// (default) and Global modes, 3-state per-site overrides ("使用连接服务",
++// "使用原有连接", "清除站点选择"), Private/OTR isolation, mandatory Global
++// bypasses (portal domain, loopback, LAN/RFC1918/CGNAT/ULA), Enterprise Policy
++// precedence, fail-closed Global gating with explicit "切回手动" recovery, and
++// safe GET-only tab reload coordination.
++#ifndef CHROME_BROWSER_AEGIS_ACCESS_ACCESS_WEBSITE_ACCELERATION_CONTROLLER_H_
++#define CHROME_BROWSER_AEGIS_ACCESS_ACCESS_WEBSITE_ACCELERATION_CONTROLLER_H_
++
++#include <cstdint>
++#include <optional>
++#include <set>
++#include <string>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/supports_user_data.h"
++#include "base/values.h"
++#include "chrome/browser/aegis/access/access_site_intent.h"
++#include "components/aegis_access/access_website_acceleration_mode.h"
++#include "components/prefs/pref_change_registrar.h"
++#include "url/gurl.h"
++
++class Profile;
++
++namespace aegis::access {
++
++struct WebsiteAccelerationSiteSnapshot {
++  bool admitted = false;
++  bool is_off_the_record = false;
++  bool has_trusted_site = false;
++  AccessSiteHost website_host;
++  aegis_access::WebsiteAccelerationMode configured_mode =
++      aegis_access::WebsiteAccelerationMode::kManual;
++  aegis_access::WebsiteAccelerationMode effective_mode =
++      aegis_access::WebsiteAccelerationMode::kManual;
++  aegis_access::WebsiteSiteRouteChoice site_choice =
++      aegis_access::WebsiteSiteRouteChoice::kFollowMode;
++  aegis_access::GlobalModeEvaluation global_evaluation;
++  bool enterprise_proxy_managed = false;
++  bool mandatory_global_bypass = false;
++  bool partition_config_acknowledged = true;
++  bool skipped_unsafe_reload = false;
++  bool automatic_supported = false;
++
++  friend bool operator==(const WebsiteAccelerationSiteSnapshot& a,
++                         const WebsiteAccelerationSiteSnapshot& b) {
++    return a.admitted == b.admitted &&
++           a.is_off_the_record == b.is_off_the_record &&
++           a.has_trusted_site == b.has_trusted_site &&
++           a.website_host == b.website_host &&
++           a.configured_mode == b.configured_mode &&
++           a.effective_mode == b.effective_mode &&
++           a.site_choice == b.site_choice &&
++           a.global_evaluation.effective_mode ==
++               b.global_evaluation.effective_mode &&
++           a.global_evaluation.availability ==
++               b.global_evaluation.availability &&
++           a.global_evaluation.fail_closed == b.global_evaluation.fail_closed &&
++           a.global_evaluation.offer_switch_to_manual ==
++               b.global_evaluation.offer_switch_to_manual &&
++           a.enterprise_proxy_managed == b.enterprise_proxy_managed &&
++           a.mandatory_global_bypass == b.mandatory_global_bypass &&
++           a.partition_config_acknowledged == b.partition_config_acknowledged &&
++           a.skipped_unsafe_reload == b.skipped_unsafe_reload &&
++           a.automatic_supported == b.automatic_supported;
++  }
++};
++
++class AccessWebsiteAccelerationController : public base::SupportsUserData::Data {
++ public:
++  // True on DEV/Alpha/Beta macOS builds for supported regular and OTR Profiles.
++  static bool IsAdmittedForBubble(Profile* profile);
++  static AccessWebsiteAccelerationController* Get(Profile* profile);
++  static AccessWebsiteAccelerationController* GetOrCreate(Profile* profile);
++
++  AccessWebsiteAccelerationController(
++      const AccessWebsiteAccelerationController&) = delete;
++  AccessWebsiteAccelerationController& operator=(
++      const AccessWebsiteAccelerationController&) = delete;
++  ~AccessWebsiteAccelerationController() override;
++
++  uint64_t state_revision() const { return state_revision_; }
++
++  aegis_access::WebsiteAccelerationMode ConfiguredMode() const;
++  aegis_access::WebsiteAccelerationMode EffectiveMode() const;
++  bool IsEnterpriseProxyManaged() const;
++  bool IsAutomaticModeSupported() const { return automatic_supported_; }
++
++  // Switches regular-profile acceleration mode (Manual or Global in M-A3;
++  // Automatic in M-A4). Rejects non-Manual modes on Private/OTR Profiles.
++  bool SetMode(aegis_access::WebsiteAccelerationMode mode,
++               base::OnceCallback<void(bool)> completion = {});
++
++  // Explicit fail-closed recovery action ("切回手动") available even while
++  // signed out or when all nodes/quota are unavailable.
++  void SwitchToManualMode(base::OnceCallback<void(bool)> completion = {});
++
++  // 3-state per-site choice ("使用连接服务", "使用原有连接", "清除站点选择").
++  aegis_access::WebsiteSiteRouteChoice GetSiteChoice(
++      const AccessSiteHost& host) const;
++  bool SetSiteChoice(const AccessSiteHost& requested_host,
++                     aegis_access::WebsiteSiteRouteChoice choice,
++                     base::OnceClosure on_settled = {});
++
++  std::vector<std::string> OriginalConnectionSites() const;
++  bool IsOriginalConnectionSite(const AccessSiteHost& host) const;
++
++  WebsiteAccelerationSiteSnapshot SnapshotForCommittedUrl(
++      const GURL& committed_url) const;
++
++  // Sanitized WebUI RPC handler for chrome://settings/aegisProxy. Never exposes
++  // node IDs, node names, latencies, egress addresses, or credentials.
++  base::DictValue HandleWebUiAction(const base::DictValue& input);
++  base::DictValue BuildWebUiState() const;
++
++  void SetEnterpriseProxyManagedForTesting(std::optional<bool> managed_override);
++
++ private:
++  explicit AccessWebsiteAccelerationController(Profile* profile);
++
++  void ObserveNodeSourceIfRegular();
++  void OnNodeSourceStateChanged(bool purge_account_state);
++  void OnPrefChanged();
++  aegis_access::GlobalModeEvaluation EvaluateGlobalState() const;
++  void ReconcilePartitionRoute(bool reload_tabs_after_ack,
++                               base::OnceCallback<void(bool)> completion = {});
++  void OnPartitionConfigPublished(uint64_t publication_id,
++                                  bool reload_tabs_after_ack,
++                                  base::OnceCallback<void(bool)> completion,
++                                  bool accepted);
++  void ReloadSafeTabsAfterModeChange();
++  void SaveRegularOriginalConnectionSites(const std::set<std::string>& sites);
++  std::set<std::string> ReadOriginalConnectionSiteSet() const;
++  void PurgeAccountSiteOverrides();
++
++  const raw_ptr<Profile> profile_;
++  PrefChangeRegistrar pref_registrar_;
++  base::CallbackListSubscription node_source_subscription_;
++  base::CallbackListSubscription catalog_subscription_;
++
++  // Ephemeral per-site "使用原有连接" overrides for Private/OTR Profiles only.
++  std::set<std::string> otr_original_sites_;
++  std::optional<bool> enterprise_managed_for_testing_;
++
++  bool automatic_supported_ = false;
++  bool updating_prefs_internally_ = false;
++  bool partition_config_acknowledged_ = true;
++  bool has_active_partition_config_ = false;
++  bool skipped_unsafe_reload_ = false;
++  uint64_t partition_publication_id_ = 0;
++  uint64_t state_revision_ = 0;
++
++  base::WeakPtrFactory<AccessWebsiteAccelerationController> weak_factory_{this};
++};
++
++}  // namespace aegis::access
++
++#endif  // CHROME_BROWSER_AEGIS_ACCESS_ACCESS_WEBSITE_ACCELERATION_CONTROLLER_H_
+diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..33aae185e3f07a7644f0aec223eb423aa84e3773
+--- /dev/null
++++ b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
+@@ -0,0 +1,304 @@
++// Copyright 2026 GCSA
++#include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
++
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/files/scoped_temp_dir.h"
++#include "base/functional/bind.h"
++#include "base/json/json_writer.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/test/test_future.h"
++#include "chrome/browser/aegis/access/access_account_node_source.h"
++#include "chrome/browser/aegis/access/access_build_channel.h"
++#include "chrome/browser/aegis/access/access_network_context_transport.h"
++#include "chrome/browser/aegis/access/access_service_coordinator.h"
++#include "chrome/browser/net/profile_network_context_service.h"
++#include "chrome/browser/net/profile_network_context_service_factory.h"
++#include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
++#include "chrome/test/base/testing_profile.h"
++#include "components/prefs/pref_service.h"
++#include "components/proxy_config/proxy_config_dictionary.h"
++#include "components/proxy_config/proxy_config_pref_names.h"
++#include "content/public/test/browser_task_environment.h"
++#include "net/base/auth.h"
++#include "net/http/http_request_headers.h"
++#include "net/proxy_resolution/proxy_info.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace aegis::access {
++namespace {
++
++aegis_access::ValidatedPortalProxyNode MakeNode(const std::string& id,
++                                                const std::string& host,
++                                                char key_fill = 'A') {
++  aegis_access::PortalProxyNodeInput raw;
++  raw.id = id;
++  raw.name = "Hidden Node " + id;
++  raw.host = host;
++  raw.port = 443;
++  raw.server_name = "sni.example.com";
++  raw.public_key = std::string(43, key_fill);
++  raw.has_short_id = true;
++  raw.short_id = "0123abcd";
++  raw.uuid = "550e8400-e29b-41d4-a716-446655440000";
++  auto parsed = aegis_access::ValidatePortalProxyNode(raw);
++  CHECK(parsed.has_value());
++  return *parsed;
++}
++
++class FakeGlobalCoreAdapter final
++    : public AccessAccountNodeSource::CoreAdapter {
++ public:
++  explicit FakeGlobalCoreAdapter(uint16_t port) : port_(port) {}
++  ~FakeGlobalCoreAdapter() override = default;
++
++  void Prepare(
++      base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
++    std::move(completion)
++        .Run({.ready = true,
++              .port = port_,
++              .registration_id = "reg-" + base::NumberToString(port_),
++              .local_credentials =
++                  net::AuthCredentials(u"global-user", u"global-secret"),
++              .transport = aegis_access::RegisteredProxyTransport::kHttp});
++  }
++
++  void Verify(
++      base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
++    Prepare(std::move(completion));
++  }
++
++  void Stop(base::OnceClosure completion) override {
++    std::move(completion).Run();
++  }
++
++  void SetStoppedCallback(
++      base::RepeatingCallback<void(std::string)> callback) override {
++    stopped_ = std::move(callback);
++  }
++
++ private:
++  uint16_t port_ = 0;
++  base::RepeatingCallback<void(std::string)> stopped_;
++};
++
++class AccessWebsiteAccelerationControllerTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    if (!CanUseAccountAccelerationForCurrentBuild()) {
++      GTEST_SKIP() << "Account acceleration is disabled on Release/Stable.";
++    }
++    ASSERT_TRUE(temp_dir_.CreateUniqueTempDir());
++    profile_ =
++        TestingProfile::Builder()
++            .SetPath(temp_dir_.GetPath())
++            .AddTestingFactory(
++                ProfileNetworkContextServiceFactory::GetInstance(),
++                base::BindRepeating([](content::BrowserContext* context)
++                                        -> std::unique_ptr<KeyedService> {
++                  return std::make_unique<ProfileNetworkContextService>(
++                      Profile::FromBrowserContext(context));
++                }))
++            .Build();
++    ASSERT_TRUE(
++        ProfileNetworkContextServiceFactory::GetForContext(profile_.get()));
++    profile_->GetPrefs()->SetDict(proxy_config::prefs::kProxy,
++                                  ProxyConfigDictionary::CreateDirect());
++    environment_.RunUntilIdle();
++
++    network::mojom::NetworkContextParams params;
++    ASSERT_TRUE(AccessNetworkContextTransport::ConfigureNetworkContext(
++        profile_.get(), {}, &params));
++    // Bind a dummy pipe or keep default partition configured; in unit tests
++    // without live NetworkContext consumers we inspect BuildConfigForTesting.
++    transport_ = AccessNetworkContextTransport::Get(profile_.get());
++    ASSERT_TRUE(transport_);
++
++    source_ = AccessAccountNodeSource::GetOrCreate(profile_.get());
++    ASSERT_TRUE(source_);
++    source_->SetHealthIntervalsForTesting(base::Hours(1), base::Hours(1));
++    source_->SetCoreFactoryForTesting(base::BindRepeating(
++        [](uint16_t* counter, scoped_refptr<AccessCoreLogStore>,
++           const std::string&)
++            -> std::unique_ptr<AccessAccountNodeSource::CoreAdapter> {
++          const uint16_t port = ++(*counter);
++          return std::make_unique<FakeGlobalCoreAdapter>(port);
++        },
++        &next_port_));
++
++    controller_ =
++        AccessWebsiteAccelerationController::GetOrCreate(profile_.get());
++    ASSERT_TRUE(controller_);
++  }
++
++  content::BrowserTaskEnvironment environment_;
++  base::ScopedTempDir temp_dir_;
++  std::unique_ptr<TestingProfile> profile_;
++  raw_ptr<AccessNetworkContextTransport> transport_ = nullptr;
++  raw_ptr<AccessAccountNodeSource> source_ = nullptr;
++  raw_ptr<AccessWebsiteAccelerationController> controller_ = nullptr;
++  uint16_t next_port_ = 23000;
++};
++
++TEST_F(AccessWebsiteAccelerationControllerTest,
++       GlobalModeFailsClosedWhileSignedOutAndActivatesWithBypassesOnSignIn) {
++  using aegis_access::GlobalModeAvailability;
++  using aegis_access::WebsiteAccelerationMode;
++  using aegis_access::WebsiteSiteRouteChoice;
++
++  // Fresh install defaults to Manual mode with empty partition proxy config.
++  EXPECT_EQ(controller_->EffectiveMode(), WebsiteAccelerationMode::kManual);
++  auto initial_cfg = transport_->BuildConfigForTesting({});
++  ASSERT_TRUE(initial_cfg);
++  EXPECT_EQ(initial_cfg->rules.type, net::ProxyConfig::ProxyRules::Type::EMPTY);
++
++  // Switching to Global while signed out installs fail-closed 127.0.0.1:1 with
++  // empty Proxy-Authorization and offers explicit "切回手动".
++  base::test::TestFuture<bool> set_global;
++  ASSERT_TRUE(controller_->SetMode(WebsiteAccelerationMode::kGlobal,
++                                   set_global.GetCallback()));
++  EXPECT_TRUE(set_global.Get());
++  auto signed_out_snap =
++      controller_->SnapshotForCommittedUrl(GURL("https://wikipedia.org/"));
++  EXPECT_EQ(signed_out_snap.global_evaluation.availability,
++            GlobalModeAvailability::kSignedOut);
++  EXPECT_TRUE(signed_out_snap.global_evaluation.fail_closed);
++  EXPECT_TRUE(signed_out_snap.global_evaluation.offer_switch_to_manual);
++
++  auto fenced_cfg = transport_->BuildConfigForTesting({});
++  ASSERT_TRUE(fenced_cfg);
++  EXPECT_EQ(fenced_cfg->connect_tunnel_headers
++                .GetHeader(net::HttpRequestHeaders::kProxyAuthorization)
++                .value_or("missing"),
++            "");
++
++  // Portal and LAN still bypass the fail-closed Global gate so login works.
++  net::ProxyInfo portal_route;
++  fenced_cfg->rules.Apply(GURL(AEGIS_LINK_PORTAL_ORIGIN), &portal_route);
++  EXPECT_TRUE(portal_route.is_direct());
++  net::ProxyInfo lan_route;
++  fenced_cfg->rules.Apply(GURL("http://192.168.1.10/"), &lan_route);
++  EXPECT_TRUE(lan_route.is_direct());
++  net::ProxyInfo public_route;
++  fenced_cfg->rules.Apply(GURL("https://wikipedia.org/"), &public_route);
++  EXPECT_FALSE(public_route.is_direct());
++
++  // Portal session + node catalog arrival automatically prepares hidden node
++  // and upgrades <default> partition to authenticated loopback tunnel.
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "acct-1",
++       .generation = 1,
++       .loading = false,
++       .failed = false,
++       .nodes = {MakeNode("hk01", "hk1.example.com")}});
++  environment_.RunUntilIdle();
++
++  auto ready_snap =
++      controller_->SnapshotForCommittedUrl(GURL("https://wikipedia.org/"));
++  EXPECT_EQ(ready_snap.global_evaluation.availability,
++            GlobalModeAvailability::kReady);
++  EXPECT_FALSE(ready_snap.global_evaluation.fail_closed);
++
++  auto live_cfg = transport_->BuildConfigForTesting({});
++  ASSERT_TRUE(live_cfg);
++  const auto auth = live_cfg->connect_tunnel_headers.GetHeader(
++      net::HttpRequestHeaders::kProxyAuthorization);
++  ASSERT_TRUE(auth.has_value());
++  EXPECT_TRUE(auth->starts_with("Basic "));
++
++  // Per-site "使用原有连接" bypasses Global proxy for that site and subdomains,
++  // and "清除站点选择" restores Global proxying.
++  base::test::TestFuture<void> set_orig;
++  ASSERT_TRUE(controller_->SetSiteChoice(
++      AccessSiteHost{"wikipedia.org"}, WebsiteSiteRouteChoice::kUseOriginal,
++      set_orig.GetCallback()));
++  ASSERT_TRUE(set_orig.Wait());
++  auto orig_cfg = transport_->BuildConfigForTesting({});
++  net::ProxyInfo wiki_orig;
++  orig_cfg->rules.Apply(GURL("https://zh.wikipedia.org/wiki/Test"), &wiki_orig);
++  EXPECT_TRUE(wiki_orig.is_direct());
++
++  base::test::TestFuture<void> clear_orig;
++  ASSERT_TRUE(controller_->SetSiteChoice(
++      AccessSiteHost{"wikipedia.org"}, WebsiteSiteRouteChoice::kFollowMode,
++      clear_orig.GetCallback()));
++  ASSERT_TRUE(clear_orig.Wait());
++  auto restored_cfg = transport_->BuildConfigForTesting({});
++  net::ProxyInfo wiki_proxied;
++  restored_cfg->rules.Apply(GURL("https://zh.wikipedia.org/wiki/Test"),
++                            &wiki_proxied);
++  EXPECT_FALSE(wiki_proxied.is_direct());
++
++  // Sanitized WebUI payload never exposes node IDs, names, or credentials.
++  std::string webui_json;
++  ASSERT_TRUE(
++      base::JSONWriter::Write(controller_->BuildWebUiState(), &webui_json));
++  EXPECT_EQ(webui_json.find("hk01"), std::string::npos);
++  EXPECT_EQ(webui_json.find("Hidden Node"), std::string::npos);
++  EXPECT_EQ(webui_json.find("global-secret"), std::string::npos);
++  EXPECT_EQ(webui_json.find("nodes"), std::string::npos);
++}
++
++TEST_F(AccessWebsiteAccelerationControllerTest,
++       PrivateProfileStaysIndependentManualAndEnterprisePolicyOverridesGlobal) {
++  using aegis_access::GlobalModeAvailability;
++  using aegis_access::WebsiteAccelerationMode;
++  using aegis_access::WebsiteSiteRouteChoice;
++
++  ASSERT_TRUE(controller_->SetMode(WebsiteAccelerationMode::kGlobal));
++  ASSERT_TRUE(controller_->SetSiteChoice(AccessSiteHost{"regular-only.example"},
++                                         WebsiteSiteRouteChoice::kUseOriginal));
++
++  Profile* otr = profile_->GetPrimaryOTRProfile(/*create_if_needed=*/true);
++  ASSERT_TRUE(otr);
++  auto* otr_controller =
++      AccessWebsiteAccelerationController::GetOrCreate(otr);
++  ASSERT_TRUE(otr_controller);
++
++  // Private/OTR window never inherits regular-profile Global mode or site list.
++  EXPECT_EQ(otr_controller->EffectiveMode(), WebsiteAccelerationMode::kManual);
++  EXPECT_FALSE(otr_controller->SetMode(WebsiteAccelerationMode::kGlobal));
++  EXPECT_TRUE(otr_controller->OriginalConnectionSites().empty());
++  ASSERT_TRUE(otr_controller->SetSiteChoice(AccessSiteHost{"otr-only.example"},
++                                            WebsiteSiteRouteChoice::kUseOriginal));
++  EXPECT_FALSE(controller_->IsOriginalConnectionSite(
++      AccessSiteHost{"otr-only.example"}));
++
++  // Enterprise proxy policy takes precedence over regular-profile Global mode.
++  controller_->SetEnterpriseProxyManagedForTesting(true);
++  const auto managed_snap =
++      controller_->SnapshotForCommittedUrl(GURL("https://example.com/"));
++  EXPECT_EQ(managed_snap.global_evaluation.availability,
++            GlobalModeAvailability::kManagedByEnterprisePolicy);
++  auto managed_cfg = transport_->BuildConfigForTesting({});
++  ASSERT_TRUE(managed_cfg);
++  EXPECT_EQ(managed_cfg->rules.type, net::ProxyConfig::ProxyRules::Type::EMPTY);
++
++  // Sign-out purges regular-profile per-site overrides and "切回手动" recovers.
++  controller_->SetEnterpriseProxyManagedForTesting(std::nullopt);
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "acct-1",
++       .generation = 1,
++       .loading = false,
++       .failed = false,
++       .nodes = {MakeNode("hk01", "hk1.example.com")}});
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "", .generation = 0, .loading = false, .failed = false});
++  EXPECT_TRUE(controller_->OriginalConnectionSites().empty());
++  EXPECT_TRUE(
++      controller_->SnapshotForCommittedUrl(GURL("https://example.com/"))
++          .global_evaluation.offer_switch_to_manual);
++
++  controller_->SwitchToManualMode();
++  EXPECT_EQ(controller_->EffectiveMode(), WebsiteAccelerationMode::kManual);
++  EXPECT_EQ(transport_->BuildConfigForTesting({})->rules.type,
++            net::ProxyConfig::ProxyRules::Type::EMPTY);
++}
++
++}  // namespace
++}  // namespace aegis::access
+diff --git a/chrome/browser/aegis/aegis_prefs.cc b/chrome/browser/aegis/aegis_prefs.cc
+index c222e283ade89aef1a4b1c0cc7736e3ae384670a..a000180c4b3ebcde46961462c79e66f11aec7d16 100644
+--- a/chrome/browser/aegis/aegis_prefs.cc
++++ b/chrome/browser/aegis/aegis_prefs.cc
+@@ -31,6 +31,8 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
+   registry->RegisterStringPref(kAccessPrivateCoreLogLevel, core_log_level);
+   registry->RegisterDictionaryPref(prefs::kStrictSiteProxyNodes);
+   registry->RegisterDictionaryPref(prefs::kStrictHttpsProxyEndpoints);
++  registry->RegisterStringPref(prefs::kWebsiteAccelerationMode, "manual");
++  registry->RegisterListPref(prefs::kWebsiteOriginalConnectionSites);
+   registry->RegisterDictionaryPref(kMouseGesturesPref,
+                                    GestureSettings::Defaults().ToValue());
+   registry->RegisterBooleanPref(prefs::kTrackerBlockingEnabled, true);
+diff --git a/chrome/browser/aegis/aegis_service.cc b/chrome/browser/aegis/aegis_service.cc
+index 9854864c81a303941997198d53fa8c672777689d..153ae8b6171c1b4f56cde9205d7ececc163388a0 100644
+--- a/chrome/browser/aegis/aegis_service.cc
++++ b/chrome/browser/aegis/aegis_service.cc
+@@ -31,6 +31,7 @@
+ #include "chrome/browser/aegis/agent/aegis_agent_service.h"
+ #include "chrome/browser/aegis/agent/aegis_agent_service_factory.h"
+ #if BUILDFLAG(IS_MAC)
++#include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
+ #include "chrome/browser/aegis/aegis_torrent_client.h"
+ #endif
+ #include "chrome/browser/aegis/filter_list_updater.h"
+@@ -494,6 +495,11 @@ AegisService::AegisService(Profile* profile)
+ #endif
+ #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+   InitializeAccessAccountRefresh();
++#endif
++#if BUILDFLAG(IS_MAC)
++  if (!profile->IsOffTheRecord()) {
++    access::AccessWebsiteAccelerationController::GetOrCreate(profile);
++  }
+ #endif
+   LOG(INFO) << "GCSA-aegis initialized for profile"
+             << (IsTrackerBlockingEnabled() ? " (tracker blocking on)"
+diff --git a/chrome/browser/resources/aegis/account_proxy.js b/chrome/browser/resources/aegis/account_proxy.js
+index 745fe5ddf206ff19afe8acf9a71fd6db40ea16d9..b9fdb407cddc7cdb6d45b406bf18bd0ad6fcca2a 100644
+--- a/chrome/browser/resources/aegis/account_proxy.js
++++ b/chrome/browser/resources/aegis/account_proxy.js
+@@ -100,6 +100,140 @@ export function proxyPanel(root, signal, call, zh, invalidated) {
+   };
+ }
+ 
++// macOS 网站加速面板严格屏蔽节点名称、节点选择、延迟测速与出口地址，只读写模式与失败关闭恢复动作。
++export function websiteAccelerationPanel(root, signal, call, zh) {
++  const el = (id) => root.querySelector("#" + id);
++  const panel = el("websiteAcceleration");
++  const modes = el("accelMode");
++  const modeLabel = el("accelModeLabel");
++  const status = el("accelState");
++  const switchManual = el("accelSwitchManual");
++  const hint = el("accelHint");
++  if (!panel || !modes || !modeLabel || !status || !switchManual || !hint) {
++    return () => {};
++  }
++  const t = (cn, en) => (zh ? cn : en);
++  const manualOption = new Option(t("手动（默认）", "Manual (default)"), "manual");
++  const autoOption = new Option(t("自动", "Auto"), "auto");
++  const globalOption = new Option(t("全局", "Global"), "global");
++  modes.replaceChildren(manualOption, autoOption, globalOption);
++  modeLabel.textContent = t("网站加速模式", "Website acceleration mode");
++  switchManual.textContent = t("切回手动", "Switch to Manual");
++
++  let timer;
++  let sequence = 0;
++  let panelEnabled = false;
++
++  function paint(state) {
++    const mode = state.mode === "global" || state.mode === "auto" ? state.mode : "manual";
++    const autoSupported = Boolean(state.automaticSupported);
++    autoOption.disabled = !autoSupported;
++    autoOption.text = autoSupported
++      ? t("自动", "Auto")
++      : t("自动（即将就绪）", "Auto (coming soon)");
++    modes.disabled = state.status === "enterprise_managed";
++    if (modes.value !== mode) modes.value = mode;
++    switchManual.hidden = !state.offerSwitchToManual;
++
++    if (state.skippedUnsafeReload) {
++      hint.textContent = t(
++        "含表单或已提交数据的标签页未自动重新加载，请确认后手动刷新。",
++        "Tabs with forms or submitted data were not reloaded automatically. Reload them manually when ready.",
++      );
++    } else {
++      hint.textContent = t(
++        "可在地址栏盾牌将单个网站设为“使用连接服务”或“使用原有连接”；门户与本地网络地址保持直连。",
++        "Use the toolbar shield to set individual sites to Use service or Use original connection. Portal and local network addresses always connect directly.",
++      );
++    }
++
++    if (state.status === "enterprise_managed") {
++      delete status.dataset.state;
++      return t(
++        "当前受企业代理策略管理 · 网站加速不会覆盖管理员配置",
++        "Managed by enterprise proxy policy · Website acceleration will not override administrator settings",
++      );
++    }
++    if (state.status === "signed_out") {
++      status.dataset.state = "error";
++      return t(
++        "全局模式已阻断普通连接（未回退直连）· 请登录 Aegis Link 或切回手动",
++        "Global mode is blocking regular connections (no direct fallback) · Sign in to Aegis Link or switch to Manual",
++      );
++    }
++    if (state.status === "no_nodes") {
++      status.dataset.state = "error";
++      return t(
++        "全局模式已阻断普通连接（未回退直连）· 当前账号暂无可用额度或服务，请续期或切回手动",
++        "Global mode is blocking regular connections (no direct fallback) · No active quota or service is available. Renew or switch to Manual",
++      );
++    }
++    if (state.status === "unavailable") {
++      status.dataset.state = "error";
++      return t(
++        "连接服务暂时不可用（未回退直连）· 正在自动恢复，也可切回手动",
++        "Connection service is temporarily unavailable (no direct fallback) · Recovering automatically, or switch to Manual",
++      );
++    }
++    if (state.status === "connecting") {
++      status.dataset.state = "connecting";
++      return t("正在准备连接服务…", "Preparing connection service…");
++    }
++    if (state.status === "ready") {
++      status.dataset.state = "ready";
++      return mode === "global"
++        ? t("全局加速已就绪 · 服务自动维护连接", "Global acceleration ready · Connection managed automatically")
++        : t("自动加速已就绪 · 按规则智能分流", "Automatic acceleration ready · Routing by rules");
++    }
++    delete status.dataset.state;
++    return t(
++      "手动模式 · 默认使用原有连接，可在地址栏盾牌按站点开启连接服务",
++      "Manual mode · Uses original connection by default; enable service per site from the toolbar shield",
++    );
++  }
++
++  async function update(change = {}) {
++    clearTimeout(timer);
++    const seq = ++sequence;
++    if (!panelEnabled || document.hidden) return;
++    try {
++      const state = await call("websiteAcceleration", change);
++      if (seq !== sequence) return;
++      if (!state || typeof state.mode !== "string") throw Error();
++      panel.hidden = false;
++      const text = paint(state);
++      if (status.textContent !== text) status.textContent = text;
++      timer = setTimeout(update, state.status === "connecting" ? 350 : 2500);
++    } catch {
++      if (seq !== sequence) return;
++      status.dataset.state = "error";
++      status.textContent = t(
++        "暂时无法读取网站加速状态，稍后会自动重试。",
++        "Website acceleration status is unavailable. Retrying shortly.",
++      );
++      timer = setTimeout(update, 5000);
++    }
++  }
++
++  signal.addEventListener("abort", () => {
++    sequence++;
++    clearTimeout(timer);
++  }, { once: true });
++  document.addEventListener("visibilitychange", () => update(), { signal });
++  modes.onchange = () => update({ mode: modes.value });
++  switchManual.onclick = () => update({ switchToManual: true });
++  return (enabled) => {
++    panelEnabled = Boolean(enabled);
++    if (!panelEnabled) {
++      clearTimeout(timer);
++      panel.hidden = true;
++      return;
++    }
++    panel.hidden = false;
++    void update();
++  };
++}
++
+ // 节点列表为空不等于套餐失效，套餐名和到期时间以门户返回的当前周期为准。
+ export function planDetails(summary, zh) {
+   if (summary.plan) {
+diff --git a/chrome/browser/resources/aegis/proxy.css b/chrome/browser/resources/aegis/proxy.css
+index b6e6a075abc0595a290139f5ebcce4cef3cf88bf..76600d7f4e4ac0d72207ea853edcd8480d4de414 100644
+--- a/chrome/browser/resources/aegis/proxy.css
++++ b/chrome/browser/resources/aegis/proxy.css
+@@ -1,5 +1,5 @@
+ /* 连接状态属于代理页；页头、卡片、下拉框和登录操作使用共享设置组件。 */
+-[hidden], #plan:empty, #planStatus:empty, #proxyState:empty { display: none; }
++[hidden], #plan:empty, #planStatus:empty, #proxyState:empty, #accelState:empty { display: none; }
+ .proxy-card > section { padding: 0; margin: 0; border: 0; background: transparent; }
+ /* 仅在相邻的可见分组间留白，隐藏的访客区不占首行空间。 */
+ .proxy-card > section:not([hidden]) + section:not([hidden]) { margin-top: 16px; }
+@@ -33,16 +33,18 @@
+ .quota-item dd { margin: 4px 0 0; font-size: 15px; font-weight: 600; }
+ .account-actions { margin-top: 14px; }
+ .controls { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 16px; }
++.controls.single-column { grid-template-columns: minmax(0, 1fr); }
+ label { display: grid; gap: 8px; min-width: 0; font-weight: 600; }
+ .connection { margin-top: 18px; justify-content: space-between; }
+-#proxyHint, #proxyState { color: var(--settings-muted); font-size: 13px; }
+-#proxyState[data-state="ready"] {
++#proxyHint, #proxyState, #accelState, .accel-hint { color: var(--settings-muted); font-size: 13px; }
++.accel-hint { margin: 10px 0 0; }
++#proxyState[data-state="ready"], #accelState[data-state="ready"] {
+   color: light-dark(#087154,#7ae0bb);
+   overflow: hidden;
+   white-space: nowrap;
+   text-overflow: ellipsis;
+ }
+-#proxyState::before {
++#proxyState::before, #accelState::before {
+   content: "";
+   display: inline-block;
+   margin-inline-end: 9px;
+@@ -52,8 +54,8 @@ label { display: grid; gap: 8px; min-width: 0; font-weight: 600; }
+   border-radius: 50%;
+   background: currentColor;
+ }
+-#proxyState[data-state="connecting"] { color: var(--settings-accent); }
+-#proxyState[data-state="error"] { color: light-dark(#b33130,#ffb1aa); }
++#proxyState[data-state="connecting"], #accelState[data-state="connecting"] { color: var(--settings-accent); }
++#proxyState[data-state="error"], #accelState[data-state="error"] { color: light-dark(#b33130,#ffb1aa); }
+ @media (max-width: 470px) {
+   .controls { grid-template-columns: minmax(0, 1fr); }
+ }
+diff --git a/chrome/browser/resources/aegis/proxy.js b/chrome/browser/resources/aegis/proxy.js
+index 495b8dbffc815f4c3030c02fd85c284d9a49a70b..9dca0d53e33c2b818f30204a9dc53e609736776d 100644
+--- a/chrome/browser/resources/aegis/proxy.js
++++ b/chrome/browser/resources/aegis/proxy.js
+@@ -1,6 +1,6 @@
+ // 代理与额度设置只查询当前会话与套餐（Windows x64 另管理节点）；生命周期随原生设置分区结束。
+ import { sendWithPromise } from "chrome://resources/js/cr.js";
+-import { proxyPanel, planDetails, quotaDetails } from "./account_proxy.js";
++import { planDetails, proxyPanel, quotaDetails, websiteAccelerationPanel } from "./account_proxy.js";
+ 
+ export function initializeProxy(root, signal) {
+   const zh = navigator.language.startsWith("zh");
+@@ -23,12 +23,14 @@ export function initializeProxy(root, signal) {
+   const show = hasProxyNodes
+     ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
+     : () => {};
++  const showWebsiteAccel = websiteAccelerationPanel(root, signal, call, zh);
++  const isMacPlatform = Boolean(navigator.platform?.startsWith("Mac"));
+   const setSignedOutCopy = (proxyControls) => {
+     if (proxyControls === false) {
+       el("directTitle").textContent = zh ? "尚未登录 Aegis Link" : "Not signed in to Aegis Link";
+       el("directHint").textContent = zh
+-        ? "登录后可查看当前账号的套餐状态与流量额度。"
+-        : "Sign in to view your account plan status and traffic quota.";
++        ? "登录后可查看套餐状态与流量额度，并使用网站加速服务。"
++        : "Sign in to view your plan status and traffic quota, and use website acceleration.";
+     } else {
+       el("directTitle").textContent = zh ? "当前使用直连" : "Connected directly";
+       el("directHint").textContent = zh
+@@ -36,7 +38,7 @@ export function initializeProxy(root, signal) {
+         : "You’re signed out. Sign in to see your subscription nodes and choose a proxy mode.";
+     }
+   };
+-  setSignedOutCopy(navigator.platform?.startsWith("Mac") ? false : true);
++  setSignedOutCopy(isMacPlatform ? false : true);
+   el("login").textContent = zh ? "登录 Aegis Link" : "Sign in to Aegis Link";
+   if (usedLabel) usedLabel.textContent = zh ? "已用流量" : "Used traffic";
+   if (remainingLabel) remainingLabel.textContent = zh ? "剩余流量" : "Remaining traffic";
+@@ -105,6 +107,7 @@ export function initializeProxy(root, signal) {
+       setQuota(undefined, true);
+       if (accountActions) accountActions.hidden = proxyControls;
+       show(proxyControls ? user : null);
++      showWebsiteAccel(Boolean(user.websiteAcceleration));
+       const subscription = await call("subscription", { account });
+       if (request !== revision) return;
+       const { active, status, details } = planDetails(subscription, zh);
+@@ -118,6 +121,7 @@ export function initializeProxy(root, signal) {
+         clear();
+         summary.hidden = true;
+         signedOut.hidden = false;
++        showWebsiteAccel(isMacPlatform);
+       } else {
+         // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到占位行或节点控件。
+         if (!verified) clear();
+diff --git a/chrome/browser/resources/settings/aegis_page/aegis_page.html b/chrome/browser/resources/settings/aegis_page/aegis_page.html
+index 5d2d5f9dffac2d0184b187f041f5d301f0905a4c..d554193d9e51bd0348f3815ab8604e959068f70d 100644
+--- a/chrome/browser/resources/settings/aegis_page/aegis_page.html
++++ b/chrome/browser/resources/settings/aegis_page/aegis_page.html
+@@ -162,6 +162,21 @@
+           <p id="proxyHint" hidden></p>
+         </div>
+       </section>
++      <if expr="is_macosx">
++      <section id="websiteAcceleration" class="website-accel" hidden>
++        <div class="controls single-column">
++          <label>
++            <span id="accelModeLabel"></span>
++            <select class="aegis-select" id="accelMode"></select>
++          </label>
++        </div>
++        <div class="connection">
++          <p id="accelState" role="status"></p>
++          <button type="button" class="settings-action" id="accelSwitchManual" hidden></button>
++        </div>
++        <p id="accelHint" class="accel-hint"></p>
++      </section>
++      </if>
+     </div>
+   </div>
+ </template>
+diff --git a/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc b/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc
+index c8f02c4974841fa7fe9f1912c9be3bbe59a701c3..9de0c3c463b29dd636b7c6811033953a80e19272 100644
+--- a/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc
++++ b/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc
+@@ -44,7 +44,9 @@
+ #include "base/memory/ref_counted.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "chrome/browser/aegis/access/access_build_channel.h"  // nogncheck
++#include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/common/aegis/link_account.h"
+ #include "components/download/public/common/download_item.h"
+ #include "components/performance_manager/public/decorators/page_live_state_decorator.h"
+ #include "components/performance_manager/public/graph/page_node.h"
+@@ -609,6 +611,19 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
+       Build();
+       return;
+     }
++#endif
++#if BUILDFLAG(IS_MAC)
++    auto* accel = aegis::access::AccessWebsiteAccelerationController::Get(
++        browser_->GetProfile());
++    const uint64_t accel_revision = accel ? accel->state_revision() : 0;
++    const auto accel_snapshot =
++        accel ? std::make_optional(accel->SnapshotForCommittedUrl(address_))
++              : std::nullopt;
++    if (accel_revision != accel_revision_ ||
++        accel_snapshot != accel_snapshot_) {
++      Build();
++      return;
++    }
+ #endif
+     if (revision != revision_ || snapshot != snapshot_ ||
+         access_revision != access_revision_ || access_snapshot != access_snapshot_) Build();
+@@ -744,6 +759,195 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
+       GetWidget()->Close();
+     }
+   }
++  void OpenWebsiteAccelerationSettings() {
++    if (!Valid() || !browser_->GetProfile()->IsRegularProfile() ||
++        browser_->GetProfile()->IsOffTheRecord()) {
++      return;
++    }
++    source_->OpenURL(
++        content::OpenURLParams(GURL(aegis::link::kProxyPage),
++                               content::Referrer(),
++                               WindowOpenDisposition::kNewForegroundTab,
++                               ui::PAGE_TRANSITION_LINK, false),
++        {});
++    if (GetWidget()) {
++      GetWidget()->Close();
++    }
++  }
++  void SwitchWebsiteAccelerationToManual() {
++    if (!Valid()) {
++      return;
++    }
++    if (auto* accel =
++            aegis::access::AccessWebsiteAccelerationController::GetOrCreate(
++                browser_->GetProfile())) {
++      accel->SwitchToManualMode();
++      RefreshSoon();
++    }
++  }
++  void ApplyWebsiteSiteChoice(aegis_access::WebsiteSiteRouteChoice choice) {
++    if (!Valid()) {
++      return;
++    }
++    auto* accel =
++        aegis::access::AccessWebsiteAccelerationController::GetOrCreate(
++            browser_->GetProfile());
++    const auto host =
++        aegis::access::ResolveTrustedNavigationHost(address_).host;
++    if (!accel || !host) {
++      return;
++    }
++    accel->SetSiteChoice(*host, choice, CaptureSiteProxyReload());
++    RefreshSoon();
++  }
++  bool AppendWebsiteAccelerationSection(
++      views::View* parent,
++      const aegis::access::AccessSiteProxyBubbleSnapshot& snap) {
++    auto* accel =
++        aegis::access::AccessWebsiteAccelerationController::GetOrCreate(
++            browser_->GetProfile());
++    if (!accel || aegis::access::ResolveAccessLocalCoreInput().has_value()) {
++      return false;
++    }
++    using Mode = aegis_access::WebsiteAccelerationMode;
++    using Choice = aegis_access::WebsiteSiteRouteChoice;
++    using Avail = aegis_access::GlobalModeAvailability;
++    const auto state = accel->SnapshotForCommittedUrl(address_);
++    if (state.is_off_the_record) {
++      AddLabel(parent,
++               Copy(u"当前模式：手动（私密会话独立，不继承全局加速）",
++                    u"Current mode: Manual (independent in private windows)",
++                    u"目前模式：手動（私密階段獨立，不繼承全域加速）"));
++    } else {
++      const auto mode_label =
++          state.effective_mode == Mode::kGlobal
++              ? Copy(u"当前模式：全局", u"Current mode: Global",
++                     u"目前模式：全域")
++              : state.effective_mode == Mode::kAutomatic
++                    ? Copy(u"当前模式：自动", u"Current mode: Auto",
++                           u"目前模式：自動")
++                    : Copy(u"当前模式：手动", u"Current mode: Manual",
++                           u"目前模式：手動");
++      AddLabel(parent, mode_label);
++    }
++
++    if (state.enterprise_proxy_managed) {
++      AddLabel(parent,
++               Copy(u"当前受企业代理策略管理，网站加速不会覆盖管理员配置。",
++                    u"Managed by enterprise proxy policy. Website acceleration does not override administrator settings.",
++                    u"目前受企業代理策略管理，網站加速不會覆蓋管理員設定。"));
++    } else if (state.effective_mode == Mode::kGlobal) {
++      switch (state.global_evaluation.availability) {
++        case Avail::kSignedOut:
++          AddLabel(parent,
++                   Copy(u"服务不可用（未回退原连接）· 尚未登录 Aegis Link",
++                        u"Service unavailable (no direct fallback) · Not signed in to Aegis Link",
++                        u"服務不可用（未回退原連線）· 尚未登入 Aegis Link"));
++          break;
++        case Avail::kNoNodesOrQuotaExhausted:
++          AddLabel(parent,
++                   Copy(u"服务不可用（未回退原连接）· 当前账号暂无可用额度或服务",
++                        u"Service unavailable (no direct fallback) · No active quota or service",
++                        u"服務不可用（未回退原連線）· 目前帳號暫無可用額度或服務"));
++          break;
++        case Avail::kServiceUnavailable:
++          AddLabel(parent,
++                   Copy(u"服务暂时不可用（未回退原连接）· 正在自动恢复",
++                        u"Service temporarily unavailable (no direct fallback) · Recovering automatically",
++                        u"服務暫時不可用（未回退原連線）· 正在自動恢復"));
++          break;
++        case Avail::kConnecting:
++          AddLabel(parent, Copy(u"正在准备连接服务…",
++                                u"Preparing connection service…",
++                                u"正在準備連線服務…"));
++          break;
++        case Avail::kReady:
++          AddLabel(parent, Copy(u"服务已就绪", u"Service ready", u"服務已就緒"));
++          break;
++        default:
++          break;
++      }
++      if (state.global_evaluation.offer_switch_to_manual) {
++        Button(parent, Copy(u"切回手动", u"Switch to Manual", u"切回手動"),
++               base::BindRepeating(
++                   &AegisPageBubble::SwitchWebsiteAccelerationToManual,
++                   base::Unretained(this)));
++      }
++    }
++
++    if (state.skipped_unsafe_reload) {
++      AddLabel(parent,
++               Copy(u"含表单或已提交数据的标签页未自动重新加载，请确认后手动刷新。",
++                    u"Tabs with forms or submitted data were not reloaded automatically.",
++                    u"含表單或已送出資料的分頁未自動重新載入，請確認後手動重新整理。"));
++    }
++
++    if (state.has_trusted_site) {
++      if (state.mandatory_global_bypass) {
++        AddLabel(parent,
++                 Copy(u"本站连接：使用原有连接（门户与本地网络地址固定直连）",
++                      u"This site: Using original connection (portal and local network addresses always connect directly)",
++                      u"本站連線：使用原有連線（門戶與本機網路位址固定直連）"));
++      } else {
++        if (state.site_choice == Choice::kUseService) {
++          AddLabel(parent, Copy(u"本站选择：使用连接服务",
++                                u"Site choice: Use connection service",
++                                u"本站選擇：使用連線服務"));
++          AddLabel(parent, ConnectionStatusCopy(snap.connection_status));
++          if (!snap.failure_reason.empty()) {
++            AddLabel(parent, base::UTF8ToUTF16(snap.failure_reason));
++          }
++        } else if (state.site_choice == Choice::kUseOriginal) {
++          AddLabel(parent, Copy(u"本站选择：使用原有连接",
++                                u"Site choice: Use original connection",
++                                u"本站選擇：使用原有連線"));
++        } else {
++          AddLabel(parent,
++                   state.effective_mode == Mode::kGlobal
++                       ? Copy(u"本站连接：跟随全局模式（使用连接服务）",
++                              u"This site: Following Global mode (using service)",
++                              u"本站連線：跟隨全域模式（使用連線服務）")
++                       : Copy(u"本站连接：跟随手动模式（使用原有连接）",
++                              u"This site: Following Manual mode (using original connection)",
++                              u"本站連線：跟隨手動模式（使用原有連線）"));
++        }
++
++        if (state.site_choice != Choice::kUseService) {
++          Button(parent,
++                 Copy(u"使用连接服务", u"Use connection service",
++                      u"使用連線服務"),
++                 base::BindRepeating(
++                     &AegisPageBubble::ApplyWebsiteSiteChoice,
++                     base::Unretained(this), Choice::kUseService));
++        }
++        if (state.site_choice != Choice::kUseOriginal) {
++          Button(parent,
++                 Copy(u"使用原有连接", u"Use original connection",
++                      u"使用原有連線"),
++                 base::BindRepeating(
++                     &AegisPageBubble::ApplyWebsiteSiteChoice,
++                     base::Unretained(this), Choice::kUseOriginal));
++        }
++        if (state.site_choice != Choice::kFollowMode) {
++          Button(parent,
++                 Copy(u"清除站点选择", u"Clear site choice", u"清除網站選擇"),
++                 base::BindRepeating(
++                     &AegisPageBubble::ApplyWebsiteSiteChoice,
++                     base::Unretained(this), Choice::kFollowMode));
++        }
++      }
++    }
++
++    if (!state.is_off_the_record) {
++      Button(parent,
++             Copy(u"账号与网站加速设置", u"Account & website acceleration",
++                  u"帳號與網站加速設定"),
++             base::BindRepeating(
++                 &AegisPageBubble::OpenWebsiteAccelerationSettings,
++                 base::Unretained(this)));
++    }
++    return true;
++  }
+   void UsePreparedTestProfile() {
+     if (!Valid()) return;
+     auto* controller = AccessBubble();
+@@ -1495,8 +1699,13 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
+   }
+ #endif
+   void AppendSiteProxySection(views::View* parent) {
++#if BUILDFLAG(IS_MAC)
++    AddLabel(parent, Copy(u"网站加速", u"Website acceleration", u"網站加速"),
++             views::style::CONTEXT_DIALOG_TITLE);
++#else
+     AddLabel(parent, Copy(u"本站代理", u"Site proxy", u"本站代理"),
+              views::style::CONTEXT_DIALOG_TITLE);
++#endif
+ #if BUILDFLAG(IS_MAC)
+     if (browser_->GetProfile()->IsRegularProfile() &&
+         aegis::access::CanUseAccessOptionsForCurrentBuild(
+@@ -1515,6 +1724,11 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
+     }
+     const auto snap = controller->SnapshotForCommittedUrl(address_);
+     if (!snap.has_trusted_site) {
++#if BUILDFLAG(IS_MAC)
++      if (AppendWebsiteAccelerationSection(parent, snap)) {
++        return;
++      }
++#endif
+       AddLabel(parent, IntentStatusCopy(snap.intent_status));
+       AddLabel(parent, ConnectionStatusCopy(snap.connection_status));
+       return;
+@@ -1543,6 +1757,9 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
+              base::BindRepeating(&AegisPageBubble::UsePreparedTestProfile,
+                                  base::Unretained(this)));
+     }
++    if (AppendWebsiteAccelerationSection(parent, snap)) {
++      return;
++    }
+ #endif
+     bool toggle_on = snap.toggle_on;
+ #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+@@ -1763,6 +1980,12 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
+     quota_freshness_ = nullptr;
+ #endif
+ #if BUILDFLAG(IS_MAC)
++    auto* accel = aegis::access::AccessWebsiteAccelerationController::Get(
++        browser_->GetProfile());
++    accel_revision_ = accel ? accel->state_revision() : 0;
++    accel_snapshot_ =
++        accel ? std::make_optional(accel->SnapshotForCommittedUrl(address_))
++              : std::nullopt;
+     if (strict_endpoint_field_) {
+       strict_endpoint_draft_ = std::u16string(strict_endpoint_field_->GetText());
+       strict_endpoint_field_ = nullptr;
+@@ -2123,6 +2346,8 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
+   uint64_t access_revision_ = 0;
+   std::optional<aegis::access::AccessSiteProxyBubbleSnapshot> access_snapshot_;
+ #if BUILDFLAG(IS_MAC)
++  uint64_t accel_revision_ = 0;
++  std::optional<aegis::access::WebsiteAccelerationSiteSnapshot> accel_snapshot_;
+   raw_ptr<views::Textfield> strict_endpoint_field_ = nullptr;
+   std::optional<std::u16string> strict_endpoint_draft_;
+   std::u16string strict_notice_;
+diff --git a/chrome/browser/ui/webui/aegis/BUILD.gn b/chrome/browser/ui/webui/aegis/BUILD.gn
+index 40698dac40e91ee417838dd1c5623338423244e5..fb110a0ce149729b4227652c0bb36a609b18c0b2 100644
+--- a/chrome/browser/ui/webui/aegis/BUILD.gn
++++ b/chrome/browser/ui/webui/aegis/BUILD.gn
+@@ -190,6 +190,7 @@ source_set("aegis") {
+     deps += [
+       "//chrome/browser/aegis/access:access_build_channel",
+       "//chrome/browser/aegis/access:access_options_service",
++      "//chrome/browser/aegis/access:access_website_acceleration_controller",
+     ]
+     sources += [ "aegis_capture_vision.mm" ]
+     frameworks = [ "Vision.framework" ]
+diff --git a/chrome/browser/ui/webui/aegis/link_account_handler.cc b/chrome/browser/ui/webui/aegis/link_account_handler.cc
+index a80489b83ed4838fb3e06bf657c8efa598e77384..1d19341572dda2d20ed595dea2daea483605d7b3 100644
+--- a/chrome/browser/ui/webui/aegis/link_account_handler.cc
++++ b/chrome/browser/ui/webui/aegis/link_account_handler.cc
+@@ -34,6 +34,9 @@
+ #if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
+ #include "chrome/browser/ui/webui/aegis/link_account_core.h"
+ #endif
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
++#endif
+ #if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+ #include "chrome/browser/ui/webui/aegis/link_subscription.h"
+ #endif
+@@ -100,6 +103,19 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
+       return;
+     }
+ #endif
++#if BUILDFLAG(IS_MAC)
++    if (IsQuotaPageAvailable(profile) && action == "websiteAcceleration") {
++      auto* accel =
++          aegis::access::AccessWebsiteAccelerationController::GetOrCreate(
++              profile);
++      if (!accel) {
++        RejectJavascriptCallback(callback, base::Value("unavailable"));
++        return;
++      }
++      ResolveJavascriptCallback(callback, accel->HandleWebUiAction(input));
++      return;
++    }
++#endif
+ #if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
+     if (IsQuotaPageAvailable(profile)) {
+       if (!request_ && action == "session") {
+@@ -435,6 +451,9 @@ void LinkAccountHandler::Received(std::string callback,
+       result.Set("proxyControls", true);
+ #else
+       result.Set("proxyControls", false);
++#endif
++#if BUILDFLAG(IS_MAC)
++      result.Set("websiteAcceleration", true);
+ #endif
+     }
+     result.Set("email", Field(*principal, "email"));
+diff --git a/chrome/browser/ui/webui/settings/settings_ui.cc b/chrome/browser/ui/webui/settings/settings_ui.cc
+index f74686f92340eb1ce0671e4bf1c99757018f549b..ca79f77fbb8a3c5178783a16ebb3decbfe711fce 100644
+--- a/chrome/browser/ui/webui/settings/settings_ui.cc
++++ b/chrome/browser/ui/webui/settings/settings_ui.cc
+@@ -314,7 +314,10 @@ SettingsUI::SettingsUI(content::WebUI* web_ui)
+ #endif
+   html_source->AddString("aegisScriptsTitle", chinese ? (traditional ? "使用者腳本管理員" : "用户脚本管理器") : "User script manager");
+ #if BUILDFLAG(IS_MAC)
+-  html_source->AddString("aegisProxyTitle", chinese ? (traditional ? "帳號與額度" : "账号与额度") : "Account and quota");
++  html_source->AddString(
++      "aegisProxyTitle",
++      chinese ? (traditional ? "帳號與網站加速" : "账号与网站加速")
++              : "Account and website acceleration");
+ #else
+   html_source->AddString("aegisProxyTitle", chinese ? (traditional ? "代理設定" : "代理设置") : "Proxy settings");
+ #endif
+diff --git a/chrome/common/aegis/pref_names.h b/chrome/common/aegis/pref_names.h
+index ff4cde40aed28d46f27e66e93c331c41596238cb..dec0fb9f4b670095fbcaed73165e974dd6d74221 100644
+--- a/chrome/common/aegis/pref_names.h
++++ b/chrome/common/aegis/pref_names.h
+@@ -8,6 +8,10 @@ namespace aegis::prefs {
+ 
+ inline constexpr char kStrictSiteProxyNodes[] = "aegis.access.strict_site_proxy_nodes";
+ inline constexpr char kStrictHttpsProxyEndpoints[] = "aegis.access.strict_https_proxy_endpoints";
++inline constexpr char kWebsiteAccelerationMode[] =
++    "aegis.access.website_acceleration_mode";
++inline constexpr char kWebsiteOriginalConnectionSites[] =
++    "aegis.access.website_original_connection_sites";
+ 
+ // Profile prefs for chrome://aegis module toggles.
+ inline constexpr char kTrackerBlockingEnabled[] =
+diff --git a/components/aegis_access/BUILD.gn b/components/aegis_access/BUILD.gn
+index 64ba515db853d4bc1bea83b34b290f337ba543ca..d5b69776b687234cfbb230b76c1aa93baf450711 100644
+--- a/components/aegis_access/BUILD.gn
++++ b/components/aegis_access/BUILD.gn
+@@ -69,6 +69,13 @@ source_set("access_account_node_scheduler") {
+   ]
+ }
+ 
++source_set("access_website_acceleration_mode") {
++  sources = [
++    "access_website_acceleration_mode.cc",
++    "access_website_acceleration_mode.h",
++  ]
++}
++
+ source_set("access_prepared_listener") {
+   sources = [ "access_prepared_listener.cc", "access_prepared_listener.h" ]
+   deps = [ "//base" ]
+diff --git a/components/aegis_access/access_website_acceleration_mode.cc b/components/aegis_access/access_website_acceleration_mode.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed2fa9e087c8a2e4c8a1feaf5002a8ce4212be1c
+--- /dev/null
++++ b/components/aegis_access/access_website_acceleration_mode.cc
+@@ -0,0 +1,319 @@
++// Copyright 2026 GCSA
++#include "components/aegis_access/access_website_acceleration_mode.h"
++
++#include <array>
++#include <cstdint>
++
++namespace aegis_access {
++namespace {
++
++std::string StripTrailingDotsAndLower(std::string_view input) {
++  while (!input.empty() && input.back() == '.') {
++    input.remove_suffix(1);
++  }
++  std::string out;
++  out.reserve(input.size());
++  for (unsigned char ch : input) {
++    if (ch >= 'A' && ch <= 'Z') {
++      out.push_back(static_cast<char>(ch - 'A' + 'a'));
++    } else {
++      out.push_back(static_cast<char>(ch));
++    }
++  }
++  return out;
++}
++
++bool DomainMatchesOrSubdomain(std::string_view host, std::string_view domain) {
++  if (host.empty() || domain.empty()) {
++    return false;
++  }
++  if (host == domain) {
++    return true;
++  }
++  return host.size() > domain.size() && host.ends_with(domain) &&
++         host[host.size() - domain.size() - 1] == '.';
++}
++
++bool ParseIpv4Octets(std::string_view host, std::array<uint8_t, 4>* octets) {
++  size_t pos = 0;
++  for (size_t i = 0; i < 4; ++i) {
++    if (pos >= host.size()) {
++      return false;
++    }
++    const size_t dot =
++        (i < 3) ? host.find('.', pos) : std::string_view::npos;
++    if ((i < 3 && dot == std::string_view::npos) ||
++        (i == 3 && host.find('.', pos) != std::string_view::npos)) {
++      return false;
++    }
++    const std::string_view part =
++        (i < 3) ? host.substr(pos, dot - pos) : host.substr(pos);
++    if (part.empty() || part.size() > 3 ||
++        (part.size() > 1 && part.front() == '0')) {
++      return false;
++    }
++    uint32_t value = 0;
++    for (unsigned char ch : part) {
++      if (ch < '0' || ch > '9') {
++        return false;
++      }
++      value = value * 10 + static_cast<uint32_t>(ch - '0');
++    }
++    if (value > 255) {
++      return false;
++    }
++    (*octets)[i] = static_cast<uint8_t>(value);
++    pos = (i < 3) ? (dot + 1) : host.size();
++  }
++  return true;
++}
++
++bool IsPrivateOrLoopbackIpv4(std::string_view host) {
++  std::array<uint8_t, 4> ip{};
++  if (!ParseIpv4Octets(host, &ip)) {
++    return false;
++  }
++  // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
++  if (ip[0] == 0 || ip[0] == 10 || ip[0] == 127) {
++    return true;
++  }
++  // 100.64.0.0/10 (Carrier-Grade NAT)
++  if (ip[0] == 100 && (ip[1] & 0xC0) == 64) {
++    return true;
++  }
++  // 169.254.0.0/16 (Link-local)
++  if (ip[0] == 169 && ip[1] == 254) {
++    return true;
++  }
++  // 172.16.0.0/12
++  if (ip[0] == 172 && (ip[1] >= 16 && ip[1] <= 31)) {
++    return true;
++  }
++  // 192.168.0.0/16
++  if (ip[0] == 192 && ip[1] == 168) {
++    return true;
++  }
++  return false;
++}
++
++int HexDigitValue(char ch) {
++  if (ch >= '0' && ch <= '9') {
++    return ch - '0';
++  }
++  if (ch >= 'a' && ch <= 'f') {
++    return 10 + (ch - 'a');
++  }
++  return -1;
++}
++
++bool IsPrivateOrLoopbackIpv6(std::string_view host) {
++  if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
++    host.remove_prefix(1);
++    host.remove_suffix(1);
++  }
++  if (host.find(':') == std::string_view::npos) {
++    return false;
++  }
++  if (host == "::1" || host == "::") {
++    return true;
++  }
++  // IPv4-mapped loopback/private ::ffff:a.b.c.d
++  if (host.starts_with("::ffff:")) {
++    return IsPrivateOrLoopbackIpv4(host.substr(7));
++  }
++  // Unique Local (fc00::/7) and Link-Local (fe80::/10)
++  const size_t colon = host.find(':');
++  if (colon == 0 || colon > 4) {
++    return false;
++  }
++  uint16_t first_hextet = 0;
++  for (size_t i = 0; i < colon; ++i) {
++    const int d = HexDigitValue(host[i]);
++    if (d < 0) {
++      return false;
++    }
++    first_hextet = static_cast<uint16_t>((first_hextet << 4) | d);
++  }
++  return (first_hextet & 0xFE00) == 0xFC00 ||
++         (first_hextet & 0xFFC0) == 0xFE80;
++}
++
++}  // namespace
++
++std::optional<WebsiteAccelerationMode> ParseWebsiteAccelerationMode(
++    std::string_view raw) {
++  if (raw == "manual") {
++    return WebsiteAccelerationMode::kManual;
++  }
++  if (raw == "auto") {
++    return WebsiteAccelerationMode::kAutomatic;
++  }
++  if (raw == "global") {
++    return WebsiteAccelerationMode::kGlobal;
++  }
++  return std::nullopt;
++}
++
++std::string_view WebsiteAccelerationModeToString(WebsiteAccelerationMode mode) {
++  switch (mode) {
++    case WebsiteAccelerationMode::kManual:
++      return "manual";
++    case WebsiteAccelerationMode::kAutomatic:
++      return "auto";
++    case WebsiteAccelerationMode::kGlobal:
++      return "global";
++  }
++  return "manual";
++}
++
++std::optional<WebsiteSiteRouteChoice> ParseWebsiteSiteRouteChoice(
++    std::string_view raw) {
++  if (raw.empty() || raw == "follow") {
++    return WebsiteSiteRouteChoice::kFollowMode;
++  }
++  if (raw == "service") {
++    return WebsiteSiteRouteChoice::kUseService;
++  }
++  if (raw == "original") {
++    return WebsiteSiteRouteChoice::kUseOriginal;
++  }
++  return std::nullopt;
++}
++
++std::string_view WebsiteSiteRouteChoiceToString(WebsiteSiteRouteChoice choice) {
++  switch (choice) {
++    case WebsiteSiteRouteChoice::kFollowMode:
++      return "follow";
++    case WebsiteSiteRouteChoice::kUseService:
++      return "service";
++    case WebsiteSiteRouteChoice::kUseOriginal:
++      return "original";
++  }
++  return "follow";
++}
++
++WebsiteAccelerationMode EffectiveWebsiteAccelerationMode(
++    WebsiteAccelerationMode configured_mode,
++    bool is_off_the_record,
++    bool account_acceleration_admitted) {
++  if (is_off_the_record || !account_acceleration_admitted) {
++    return WebsiteAccelerationMode::kManual;
++  }
++  return configured_mode;
++}
++
++GlobalModeEvaluation EvaluateWebsiteGlobalMode(
++    WebsiteAccelerationMode configured_mode,
++    bool is_off_the_record,
++    bool account_acceleration_admitted,
++    bool enterprise_proxy_managed,
++    bool signed_in,
++    bool catalog_loading,
++    bool catalog_has_nodes,
++    bool core_preparing,
++    bool core_ready,
++    bool catalog_failed) {
++  const auto effective = EffectiveWebsiteAccelerationMode(
++      configured_mode, is_off_the_record, account_acceleration_admitted);
++  if (effective != WebsiteAccelerationMode::kGlobal) {
++    return GlobalModeEvaluation{
++        .effective_mode = effective,
++        .availability = GlobalModeAvailability::kNotGlobal,
++        .fail_closed = false,
++        .offer_switch_to_manual = false,
++        .install_partition_config = false,
++    };
++  }
++  if (enterprise_proxy_managed) {
++    return GlobalModeEvaluation{
++        .effective_mode = WebsiteAccelerationMode::kGlobal,
++        .availability = GlobalModeAvailability::kManagedByEnterprisePolicy,
++        .fail_closed = false,
++        .offer_switch_to_manual = false,
++        .install_partition_config = false,
++    };
++  }
++  if (!signed_in) {
++    return GlobalModeEvaluation{
++        .effective_mode = WebsiteAccelerationMode::kGlobal,
++        .availability = GlobalModeAvailability::kSignedOut,
++        .fail_closed = true,
++        .offer_switch_to_manual = true,
++        .install_partition_config = true,
++    };
++  }
++  if (core_ready && catalog_has_nodes) {
++    return GlobalModeEvaluation{
++        .effective_mode = WebsiteAccelerationMode::kGlobal,
++        .availability = GlobalModeAvailability::kReady,
++        .fail_closed = false,
++        .offer_switch_to_manual = false,
++        .install_partition_config = true,
++    };
++  }
++  if (catalog_loading || (catalog_has_nodes && core_preparing)) {
++    return GlobalModeEvaluation{
++        .effective_mode = WebsiteAccelerationMode::kGlobal,
++        .availability = GlobalModeAvailability::kConnecting,
++        .fail_closed = true,
++        .offer_switch_to_manual = false,
++        .install_partition_config = true,
++    };
++  }
++  if (catalog_failed) {
++    return GlobalModeEvaluation{
++        .effective_mode = WebsiteAccelerationMode::kGlobal,
++        .availability = GlobalModeAvailability::kServiceUnavailable,
++        .fail_closed = true,
++        .offer_switch_to_manual = true,
++        .install_partition_config = true,
++    };
++  }
++  if (!catalog_has_nodes) {
++    return GlobalModeEvaluation{
++        .effective_mode = WebsiteAccelerationMode::kGlobal,
++        .availability = GlobalModeAvailability::kNoNodesOrQuotaExhausted,
++        .fail_closed = true,
++        .offer_switch_to_manual = true,
++        .install_partition_config = true,
++    };
++  }
++  return GlobalModeEvaluation{
++      .effective_mode = WebsiteAccelerationMode::kGlobal,
++      .availability = GlobalModeAvailability::kServiceUnavailable,
++      .fail_closed = true,
++      .offer_switch_to_manual = true,
++      .install_partition_config = true,
++  };
++}
++
++bool IsGlobalModeMandatoryBypassHost(std::string_view canonical_host,
++                                     std::string_view portal_host) {
++  const std::string host = StripTrailingDotsAndLower(canonical_host);
++  if (host.empty()) {
++    return false;
++  }
++  const std::string portal = StripTrailingDotsAndLower(portal_host);
++  if (!portal.empty() && DomainMatchesOrSubdomain(host, portal)) {
++    return true;
++  }
++  if (host == "localhost" || DomainMatchesOrSubdomain(host, "localhost")) {
++    return true;
++  }
++  if (IsPrivateOrLoopbackIpv4(host) || IsPrivateOrLoopbackIpv6(host)) {
++    return true;
++  }
++  // Single-label intranet hostnames (<local>)
++  if (host.find('.') == std::string::npos &&
++      host.find(':') == std::string::npos) {
++    return true;
++  }
++  for (std::string_view suffix : {"local", "lan", "home.arpa", "internal"}) {
++    if (DomainMatchesOrSubdomain(host, suffix)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace aegis_access
+diff --git a/components/aegis_access/access_website_acceleration_mode.h b/components/aegis_access/access_website_acceleration_mode.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1267f12b47e6640a15b4b3418c9a13932ccce83
+--- /dev/null
++++ b/components/aegis_access/access_website_acceleration_mode.h
+@@ -0,0 +1,86 @@
++// Copyright 2026 GCSA
++// Pure C++20 contract for macOS/iOS Website Acceleration modes (Manual,
++// Automatic, Global), per-site 3-state overrides, Private/OTR isolation,
++// mandatory Global bypass classification, and fail-closed Global availability.
++#ifndef COMPONENTS_AEGIS_ACCESS_ACCESS_WEBSITE_ACCELERATION_MODE_H_
++#define COMPONENTS_AEGIS_ACCESS_ACCESS_WEBSITE_ACCELERATION_MODE_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace aegis_access {
++
++enum class WebsiteAccelerationMode {
++  kManual,     // Default on fresh install and always in Private/OTR windows.
++  kAutomatic,  // Smart cross-region rule routing (Community + GCSA sources).
++  kGlobal,     // Regular-profile partition proxy with mandatory bypasses.
++};
++
++enum class WebsiteSiteRouteChoice {
++  kFollowMode,   // No per-site override ("清除站点选择" / follow current mode).
++  kUseService,   // Explicit per-site proxy ("使用连接服务").
++  kUseOriginal,  // Explicit per-site native direct ("使用原有连接").
++};
++
++enum class GlobalModeAvailability {
++  kNotGlobal,
++  kReady,
++  kConnecting,
++  kSignedOut,
++  kNoNodesOrQuotaExhausted,
++  kServiceUnavailable,
++  kManagedByEnterprisePolicy,
++};
++
++struct GlobalModeEvaluation {
++  WebsiteAccelerationMode effective_mode = WebsiteAccelerationMode::kManual;
++  GlobalModeAvailability availability = GlobalModeAvailability::kNotGlobal;
++  // True when Global mode is active and must block non-bypassed traffic rather
++  // than silently leaking over native direct.
++  bool fail_closed = false;
++  // True when UI/error surfaces must offer explicit "切回手动" recovery.
++  bool offer_switch_to_manual = false;
++  // True when regular-profile default partition must install CustomProxyConfig
++  // (either live Basic-auth loopback endpoint or empty-auth fail-closed gate).
++  bool install_partition_config = false;
++};
++
++std::optional<WebsiteAccelerationMode> ParseWebsiteAccelerationMode(
++    std::string_view raw);
++std::string_view WebsiteAccelerationModeToString(WebsiteAccelerationMode mode);
++
++std::optional<WebsiteSiteRouteChoice> ParseWebsiteSiteRouteChoice(
++    std::string_view raw);
++std::string_view WebsiteSiteRouteChoiceToString(WebsiteSiteRouteChoice choice);
++
++// Resolves effective mode: Private/OTR profiles and builds outside the Beta
++// rollout gate always resolve to kManual without mutating regular prefs.
++WebsiteAccelerationMode EffectiveWebsiteAccelerationMode(
++    WebsiteAccelerationMode configured_mode,
++    bool is_off_the_record,
++    bool account_acceleration_admitted);
++
++// Evaluates Global mode availability and fail-closed partition-config posture.
++GlobalModeEvaluation EvaluateWebsiteGlobalMode(
++    WebsiteAccelerationMode configured_mode,
++    bool is_off_the_record,
++    bool account_acceleration_admitted,
++    bool enterprise_proxy_managed,
++    bool signed_in,
++    bool catalog_loading,
++    bool catalog_has_nodes,
++    bool core_preparing,
++    bool core_ready,
++    bool catalog_failed = false);
++
++// Returns true for hosts that must ALWAYS bypass Global mode proxy routing:
++// - The configured Aegis Link portal domain and its subdomains
++// - Loopback, link-local, RFC1918, CGNAT (100.64/10), and IPv6 ULA/loopback IPs
++// - Single-label intranet hostnames and .local/.lan/.home.arpa/.internal domains
++bool IsGlobalModeMandatoryBypassHost(std::string_view canonical_host,
++                                     std::string_view portal_host);
++
++}  // namespace aegis_access
++
++#endif  // COMPONENTS_AEGIS_ACCESS_ACCESS_WEBSITE_ACCELERATION_MODE_H_
+diff --git a/components/aegis_access/access_website_acceleration_mode_test.cc b/components/aegis_access/access_website_acceleration_mode_test.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..75cf97fcd6385e900edc9070c7947b5551152646
+--- /dev/null
++++ b/components/aegis_access/access_website_acceleration_mode_test.cc
+@@ -0,0 +1,173 @@
++// Copyright 2026 GCSA
++#include "components/aegis_access/access_website_acceleration_mode.h"
++
++#include <cstdlib>
++#include <iostream>
++
++namespace {
++
++void Require(bool condition, const char* message) {
++  if (!condition) {
++    std::cerr << "FAIL: " << message << "\n";
++    std::exit(1);
++  }
++}
++
++void TestModeParsingAndPrivateIsolation() {
++  using aegis_access::EffectiveWebsiteAccelerationMode;
++  using aegis_access::ParseWebsiteAccelerationMode;
++  using aegis_access::ParseWebsiteSiteRouteChoice;
++  using aegis_access::WebsiteAccelerationMode;
++  using aegis_access::WebsiteAccelerationModeToString;
++  using aegis_access::WebsiteSiteRouteChoice;
++  using aegis_access::WebsiteSiteRouteChoiceToString;
++
++  Require(ParseWebsiteAccelerationMode("manual") ==
++              WebsiteAccelerationMode::kManual,
++          "manual must parse");
++  Require(ParseWebsiteAccelerationMode("auto") ==
++              WebsiteAccelerationMode::kAutomatic,
++          "auto must parse");
++  Require(ParseWebsiteAccelerationMode("global") ==
++              WebsiteAccelerationMode::kGlobal,
++          "global must parse");
++  Require(!ParseWebsiteAccelerationMode("direct").has_value(),
++          "legacy direct string must not parse as website mode");
++  Require(WebsiteAccelerationModeToString(WebsiteAccelerationMode::kGlobal) ==
++              "global",
++          "global serialize");
++
++  Require(ParseWebsiteSiteRouteChoice("follow") ==
++              WebsiteSiteRouteChoice::kFollowMode,
++          "follow choice must parse");
++  Require(ParseWebsiteSiteRouteChoice("service") ==
++              WebsiteSiteRouteChoice::kUseService,
++          "service choice must parse");
++  Require(ParseWebsiteSiteRouteChoice("original") ==
++              WebsiteSiteRouteChoice::kUseOriginal,
++          "original choice must parse");
++  Require(!ParseWebsiteSiteRouteChoice("node:1").has_value(),
++          "node selector must be rejected as site route choice");
++  Require(WebsiteSiteRouteChoiceToString(WebsiteSiteRouteChoice::kUseOriginal) ==
++              "original",
++          "original serialize");
++
++  // Private/OTR windows never inherit regular-profile Global or Automatic mode.
++  Require(EffectiveWebsiteAccelerationMode(WebsiteAccelerationMode::kGlobal,
++                                           /*is_off_the_record=*/true,
++                                           /*account_acceleration_admitted=*/true) ==
++              WebsiteAccelerationMode::kManual,
++          "OTR window must stay independent in Manual mode");
++  // Release builds outside Beta admission fail closed to Manual.
++  Require(EffectiveWebsiteAccelerationMode(WebsiteAccelerationMode::kGlobal,
++                                           /*is_off_the_record=*/false,
++                                           /*account_acceleration_admitted=*/false) ==
++              WebsiteAccelerationMode::kManual,
++          "unadmitted build must resolve to Manual");
++}
++
++void TestGlobalFailClosedAndEnterprisePrecedence() {
++  using aegis_access::EvaluateWebsiteGlobalMode;
++  using aegis_access::GlobalModeAvailability;
++  using aegis_access::WebsiteAccelerationMode;
++
++  // Signed-out in Global mode fails closed and offers explicit "切回手动".
++  const auto signed_out = EvaluateWebsiteGlobalMode(
++      WebsiteAccelerationMode::kGlobal, /*is_off_the_record=*/false,
++      /*account_acceleration_admitted=*/true,
++      /*enterprise_proxy_managed=*/false, /*signed_in=*/false,
++      /*catalog_loading=*/false, /*catalog_has_nodes=*/false,
++      /*core_preparing=*/false, /*core_ready=*/false);
++  Require(signed_out.availability == GlobalModeAvailability::kSignedOut,
++          "signed-out global must report kSignedOut");
++  Require(signed_out.fail_closed && signed_out.offer_switch_to_manual &&
++              signed_out.install_partition_config,
++          "signed-out global must fail closed with partition gate and offer manual switch");
++
++  // Quota exhausted / empty catalog fails closed and offers "切回手动".
++  const auto exhausted = EvaluateWebsiteGlobalMode(
++      WebsiteAccelerationMode::kGlobal, false, true, false, /*signed_in=*/true,
++      /*catalog_loading=*/false, /*catalog_has_nodes=*/false,
++      /*core_preparing=*/false, /*core_ready=*/false);
++  Require(exhausted.availability ==
++              GlobalModeAvailability::kNoNodesOrQuotaExhausted,
++          "empty catalog must report kNoNodesOrQuotaExhausted");
++  Require(exhausted.fail_closed && exhausted.offer_switch_to_manual &&
++              exhausted.install_partition_config,
++          "exhausted global must fail closed and offer manual switch");
++
++  // Enterprise proxy policy takes precedence over Global mode.
++  const auto enterprise = EvaluateWebsiteGlobalMode(
++      WebsiteAccelerationMode::kGlobal, false, true,
++      /*enterprise_proxy_managed=*/true, /*signed_in=*/true, false, true, false,
++      true);
++  Require(enterprise.availability ==
++              GlobalModeAvailability::kManagedByEnterprisePolicy,
++          "enterprise policy must override global mode");
++  Require(!enterprise.install_partition_config && !enterprise.fail_closed,
++          "enterprise policy must not be overwritten by partition config");
++
++  // Transient catalog verification/network failure reports ServiceUnavailable
++  // (fail-closed) rather than falsely claiming quota exhaustion.
++  const auto catalog_error = EvaluateWebsiteGlobalMode(
++      WebsiteAccelerationMode::kGlobal, false, true, false, /*signed_in=*/true,
++      /*catalog_loading=*/false, /*catalog_has_nodes=*/false,
++      /*core_preparing=*/false, /*core_ready=*/false,
++      /*catalog_failed=*/true);
++  Require(catalog_error.availability ==
++              GlobalModeAvailability::kServiceUnavailable,
++          "catalog fetch failure must report kServiceUnavailable");
++  Require(catalog_error.fail_closed && catalog_error.offer_switch_to_manual &&
++              catalog_error.install_partition_config,
++          "catalog fetch failure must remain fail-closed");
++
++  // Healthy Global mode is ready and does not show fail-closed fallback button.
++  const auto ready = EvaluateWebsiteGlobalMode(
++      WebsiteAccelerationMode::kGlobal, false, true, false, true, false, true,
++      false, /*core_ready=*/true);
++  Require(ready.availability == GlobalModeAvailability::kReady,
++          "healthy global mode must report kReady");
++  Require(!ready.fail_closed && !ready.offer_switch_to_manual &&
++              ready.install_partition_config,
++          "healthy global mode installs live partition config");
++}
++
++void TestMandatoryGlobalBypasses() {
++  using aegis_access::IsGlobalModeMandatoryBypassHost;
++  constexpr std::string_view kPortal = "link.gcsa.com";
++
++  Require(IsGlobalModeMandatoryBypassHost("link.gcsa.com", kPortal),
++          "portal domain must bypass global proxy");
++  Require(IsGlobalModeMandatoryBypassHost("auth.link.gcsa.com", kPortal),
++          "portal subdomain must bypass global proxy");
++  Require(!IsGlobalModeMandatoryBypassHost("evil-link.gcsa.com", kPortal),
++          "lookalike prefix domain must NOT bypass global proxy");
++  Require(!IsGlobalModeMandatoryBypassHost("example.com", kPortal),
++          "ordinary public domain must use global proxy");
++
++  for (const char* local_host :
++       {"localhost", "api.localhost", "127.0.0.1", "127.1.2.3", "10.0.0.1",
++        "172.16.0.1", "172.31.255.254", "192.168.1.1", "100.64.10.2",
++        "169.254.1.2", "[::1]", "[fc00::1]", "[fd12:3456::1]", "[fe80::1]",
++        "intranet", "nas.local", "router.lan", "printer.home.arpa",
++        "corp.internal"}) {
++    Require(IsGlobalModeMandatoryBypassHost(local_host, kPortal),
++            local_host);
++  }
++  for (const char* public_host :
++       {"8.8.8.8", "172.32.0.1", "100.128.0.1", "192.169.1.1",
++        "[2001:4860:4860::8888]", "wikipedia.org"}) {
++    Require(!IsGlobalModeMandatoryBypassHost(public_host, kPortal),
++            public_host);
++  }
++}
++
++}  // namespace
++
++int main() {
++  TestModeParsingAndPrivateIsolation();
++  TestGlobalFailClosedAndEnterprisePrecedence();
++  TestMandatoryGlobalBypasses();
++  std::cout << "PASS access_website_acceleration_mode_test\n";
++  return 0;
++}
+-- 
+2.54.0 (Apple Git-157)
+

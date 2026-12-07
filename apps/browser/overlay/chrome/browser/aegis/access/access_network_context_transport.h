@@ -85,7 +85,7 @@ class AccessNetworkContextTransport
       const base::FilePath& relative_partition_path,
       network::mojom::NetworkContextParams* network_context_params);
 
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   // 仅发布到所属普通 Profile 的默认分区，所有已连接客户端确认后回调。
   // 空配置撤销订阅隧道，网络服务重建时也不能复用旧凭证。
   void SetSubscriptionConfig(network::mojom::CustomProxyConfigPtr config,

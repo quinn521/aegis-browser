@@ -31,6 +31,8 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
   registry->RegisterStringPref(kAccessPrivateCoreLogLevel, core_log_level);
   registry->RegisterDictionaryPref(prefs::kStrictSiteProxyNodes);
   registry->RegisterDictionaryPref(prefs::kStrictHttpsProxyEndpoints);
+  registry->RegisterStringPref(prefs::kWebsiteAccelerationMode, "manual");
+  registry->RegisterListPref(prefs::kWebsiteOriginalConnectionSites);
   registry->RegisterDictionaryPref(kMouseGesturesPref,
                                    GestureSettings::Defaults().ToValue());
   registry->RegisterBooleanPref(prefs::kTrackerBlockingEnabled, true);

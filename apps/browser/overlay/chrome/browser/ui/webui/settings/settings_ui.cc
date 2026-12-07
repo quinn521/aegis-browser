@@ -314,7 +314,10 @@ SettingsUI::SettingsUI(content::WebUI* web_ui)
 #endif
   html_source->AddString("aegisScriptsTitle", chinese ? (traditional ? "使用者腳本管理員" : "用户脚本管理器") : "User script manager");
 #if BUILDFLAG(IS_MAC)
-  html_source->AddString("aegisProxyTitle", chinese ? (traditional ? "帳號與額度" : "账号与额度") : "Account and quota");
+  html_source->AddString(
+      "aegisProxyTitle",
+      chinese ? (traditional ? "帳號與網站加速" : "账号与网站加速")
+              : "Account and website acceleration");
 #else
   html_source->AddString("aegisProxyTitle", chinese ? (traditional ? "代理設定" : "代理设置") : "Proxy settings");
 #endif

@@ -8,6 +8,10 @@ namespace aegis::prefs {
 
 inline constexpr char kStrictSiteProxyNodes[] = "aegis.access.strict_site_proxy_nodes";
 inline constexpr char kStrictHttpsProxyEndpoints[] = "aegis.access.strict_https_proxy_endpoints";
+inline constexpr char kWebsiteAccelerationMode[] =
+    "aegis.access.website_acceleration_mode";
+inline constexpr char kWebsiteOriginalConnectionSites[] =
+    "aegis.access.website_original_connection_sites";
 
 // Profile prefs for chrome://aegis module toggles.
 inline constexpr char kTrackerBlockingEnabled[] =

@@ -162,6 +162,21 @@
           <p id="proxyHint" hidden></p>
         </div>
       </section>
+      <if expr="is_macosx">
+      <section id="websiteAcceleration" class="website-accel" hidden>
+        <div class="controls single-column">
+          <label>
+            <span id="accelModeLabel"></span>
+            <select class="aegis-select" id="accelMode"></select>
+          </label>
+        </div>
+        <div class="connection">
+          <p id="accelState" role="status"></p>
+          <button type="button" class="settings-action" id="accelSwitchManual" hidden></button>
+        </div>
+        <p id="accelHint" class="accel-hint"></p>
+      </section>
+      </if>
     </div>
   </div>
 </template>
