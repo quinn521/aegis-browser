@@ -38,13 +38,13 @@ public struct AccessGeoSiteCatalogue: Equatable, Sendable {
         self.groups = groups
     }
 
-    // Standard geosite.dat from XTLS/Xray-rules-dat release 20261203192555
-    // (468237915), GeoSite source 71449413dd268821143695c5bf3720545f392e63.
+    // Standard geosite.dat from XTLS/Xray-rules-dat release 20261207000619
+    // (471650039), GeoSite source 71449413dd268821143695c5bf3720545f392e63.
     // The three complete groups are signed with the app and have no expiry.
     public static let bundled = Self(
-        tag: "20261203192555",
-        publishedAt: "2026-12-03T19:27:16Z",
-        rawSHA256: "b4e9c9c0d30a1cf63c837235d8fd573ea8e16f68af4fc4ac70a4664546f8231d",
+        tag: "20261207000619",
+        publishedAt: "2026-12-07T00:07:31Z",
+        rawSHA256: "2ba5389a054870a69c80014381669ba5f490c4b2c87b9abd77a10e8303ae3464",
         groups: originalConsentGroups.merging([
             .debian: domainGroup(
                 typedSHA256: "06c514bb68567fdf422969927719a7e6c19442509cb2c69eb43cb02efbc83aeb",
