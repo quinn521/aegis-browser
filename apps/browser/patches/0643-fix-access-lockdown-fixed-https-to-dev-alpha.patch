@@ -1,0 +1,842 @@
+From a87a1bd9c8c01f6863bfb0c7e50380e7709d0076 Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 13:27:32 +0800
+Subject: [PATCH] fix(access): restrict fixed-https proxy admission to
+ DEV/Alpha and fail-closed on Beta/Release
+
+---
+ chrome/browser/aegis/access/BUILD.gn          |  2 +
+ .../aegis/access/access_build_channel.cc      | 23 ++++++++
+ .../aegis/access/access_build_channel.h       | 13 +++++
+ .../access_network_context_transport.cc       |  8 +++
+ .../access_proxying_url_loader_factory.cc     | 10 +++-
+ ...proxying_url_loader_factory_browsertest.cc |  4 ++
+ .../access_site_proxy_bubble_controller.cc    | 34 +++++++++--
+ .../access/access_site_proxy_bubble_model.h   |  2 +
+ .../access_site_proxy_product_unittest.cc     | 58 +++++++++++++++++++
+ .../ui/views/toolbar/aegis_toolbar_button.cc  | 29 +++++++---
+ .../access_network_route_registry_unittest.cc | 31 ++++++++++
+ .../aegis_access/access_options_capability.h  | 17 ++++++
+ .../access_options_capability_test.cc         | 36 +++++++++++-
+ .../access_proxy_route_adapter.cc             |  7 ++-
+ .../access_proxy_route_context_unittest.cc    | 24 ++++++++
+ components/aegis_access/access_route_types.h  |  8 +++
+ .../access_route_wire_unittest.cc             | 29 ++++++++++
+ net/http/access_proxy_route.cc                | 10 +++-
+ .../aegis/access_network_context_state.cc     |  8 ++-
+ .../access_private_url_loader_factory.cc      |  5 ++
+ .../network/aegis/access_route_registry.cc    | 11 +++-
+ services/network/aegis/access_route_wire.cc   | 11 +++-
+ 22 files changed, 356 insertions(+), 24 deletions(-)
+
+diff --git a/chrome/browser/aegis/access/BUILD.gn b/chrome/browser/aegis/access/BUILD.gn
+index c005cb64a293547ff715dbceb664997bdb424a9d..0a2076ca7becabe66c64f1c042a96bc32ac2f353 100644
+--- a/chrome/browser/aegis/access/BUILD.gn
++++ b/chrome/browser/aegis/access/BUILD.gn
+@@ -406,6 +406,7 @@ source_set("access_network_context_transport") {
+     "//content/public/browser",
+   ]
+   deps = [
++    ":access_build_channel",
+     "//base",
+     "//chrome/browser/aegis:profile_support",
+     "//chrome/browser/profiles:profile",
+@@ -442,6 +443,7 @@ source_set("access_proxying_url_loader_factory") {
+   ]
+   deps = [
+     ":access_browser_request_adapter",
++    ":access_build_channel",
+     ":access_navigation_retry_tab_helper",
+     ":access_network_context_transport",
+     ":access_private_context_client",
+diff --git a/chrome/browser/aegis/access/access_build_channel.cc b/chrome/browser/aegis/access/access_build_channel.cc
+index d361d01fc5d101c26554897c7a284c4aa6efb9ac..8016692135cdec511739d8b5b1e61f3c05eea343 100644
+--- a/chrome/browser/aegis/access/access_build_channel.cc
++++ b/chrome/browser/aegis/access/access_build_channel.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2026 GCSA
+ #include "chrome/browser/aegis/access/access_build_channel.h"
+ 
++#include <atomic>
++
+ #include "chrome/browser/aegis/access/access_buildflags.h"
+ #include "chrome/common/channel_info.h"
+ #include "components/aegis_access/browser_request_metadata_seed.h"
+@@ -8,6 +10,8 @@
+ 
+ namespace aegis::access {
+ namespace {
++std::atomic<int> g_fixed_https_denied_for_testing{0};
++
+ aegis_access::BrowserReleaseChannel BrowserReleaseChannel() {
+   switch (chrome::GetChannel()) {
+     case version_info::Channel::STABLE:
+@@ -47,6 +51,25 @@ bool CanUseAccessOptionsForCurrentBuild(aegis_access::AccessOptionsOperation ope
+   return aegis_access::CanUseAccessOptions(AccessBuildIdentityForCurrentBuild(), operation);
+ }
+ 
++bool CanUseFixedHttpsProxyForCurrentBuild() {
++  if (g_fixed_https_denied_for_testing.load(std::memory_order_relaxed) > 0) {
++    return false;
++  }
++  return aegis_access::CanUseFixedHttpsProxy(
++      AccessBuildIdentityForCurrentBuild(),
++      BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
++}
++
++ScopedDisallowFixedHttpsProxyForTesting::
++    ScopedDisallowFixedHttpsProxyForTesting() {
++  g_fixed_https_denied_for_testing.fetch_add(1, std::memory_order_relaxed);
++}
++
++ScopedDisallowFixedHttpsProxyForTesting::
++    ~ScopedDisallowFixedHttpsProxyForTesting() {
++  g_fixed_https_denied_for_testing.fetch_sub(1, std::memory_order_relaxed);
++}
++
+ aegis_access::ChannelNamespace AccessChannelForCurrentBuild() {
+   return AccessBuildIdentityForCurrentBuild().channel;
+ }
+diff --git a/chrome/browser/aegis/access/access_build_channel.h b/chrome/browser/aegis/access/access_build_channel.h
+index 6e4922f3b4a5414a275f9e131895aab1550ff067..2c91885f016da76df54322c91122bb450436b521 100644
+--- a/chrome/browser/aegis/access/access_build_channel.h
++++ b/chrome/browser/aegis/access/access_build_channel.h
+@@ -11,10 +11,23 @@ namespace aegis::access {
+ // Unspecified identities retain the existing Chromium/resource fallback.
+ aegis_access::AccessBuildIdentity AccessBuildIdentityForCurrentBuild();
+ bool CanUseAccessOptionsForCurrentBuild(aegis_access::AccessOptionsOperation operation);
++bool CanUseFixedHttpsProxyForCurrentBuild();
+ aegis_access::ChannelNamespace AccessChannelForCurrentBuild();
+ aegis_access::ChannelNamespace BundledAccessTestChannel();
+ const char* LocalAccessIdentityChannel(aegis_access::ChannelNamespace channel);
+ 
++// Test-only RAII guard that forces fixed-https admission closed (deny-only;
++// can never admit fixed-https on Beta/Release/official builds).
++class ScopedDisallowFixedHttpsProxyForTesting {
++ public:
++  ScopedDisallowFixedHttpsProxyForTesting();
++  ScopedDisallowFixedHttpsProxyForTesting(
++      const ScopedDisallowFixedHttpsProxyForTesting&) = delete;
++  ScopedDisallowFixedHttpsProxyForTesting& operator=(
++      const ScopedDisallowFixedHttpsProxyForTesting&) = delete;
++  ~ScopedDisallowFixedHttpsProxyForTesting();
++};
++
+ // Match the product channel, including explicit unbranded Alpha/Beta builds.
+ // Unrecognized builds keep the production logging baseline.
+ constexpr std::string_view DefaultCoreLogLevelForBuild(
+diff --git a/chrome/browser/aegis/access/access_network_context_transport.cc b/chrome/browser/aegis/access/access_network_context_transport.cc
+index f0dcc3253ad0dd42269dd71ab2d3935d0f693bd5..67b4aecfd2940239d02cb4269086acad69782fb2 100644
+--- a/chrome/browser/aegis/access/access_network_context_transport.cc
++++ b/chrome/browser/aegis/access/access_network_context_transport.cc
+@@ -16,6 +16,7 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/uuid.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/aegis/access/access_build_channel.h"
+ #include "chrome/browser/aegis/aegis_profile_support.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
+@@ -423,6 +424,11 @@ bool AccessNetworkContextTransport::RegisterPreparedProxy(
+   const auto& g = endpoint.generations;
+   using Transport = aegis_access::RegisteredProxyTransport;
+   const bool fixed_https = endpoint.transport == Transport::kHttps;
++  if (fixed_https &&
++      (!CanUseFixedHttpsProxyForCurrentBuild() ||
++       !aegis_access::ChannelAllowsFixedHttpsProxy(endpoint.owner.channel))) {
++    return false;
++  }
+   if (!OwnsConfiguredPartition(endpoint.owner) || !entry.HasValidAdmission() ||
+       endpoint.proxy_group_id.empty() || endpoint.registration_id.empty() ||
+       !g.policy_generation || !g.identity_generation || !g.selection_generation ||
+@@ -623,6 +629,8 @@ bool AccessNetworkContextTransport::HasAcknowledgedTestListener(
+ bool AccessNetworkContextTransport::HasAcknowledgedFixedHttpsProxy(
+     const aegis_access::RegisteredProxyEndpoint& endpoint) const {
+   if (endpoint.transport != aegis_access::RegisteredProxyTransport::kHttps ||
++      !CanUseFixedHttpsProxyForCurrentBuild() ||
++      !aegis_access::ChannelAllowsFixedHttpsProxy(endpoint.owner.channel) ||
+       !OwnsConfiguredPartition(endpoint.owner)) return false;
+   const auto& state = partitions_.at(endpoint.owner.storage_partition_token);
+   const auto live = state.private_endpoints.find(endpoint.proxy_group_id);
+diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
+index 1a41531fb8b4e07df70b78d6e13399f2c14f126a..9cf98af057268f87b52ef262e842cd0624324c4d 100644
+--- a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
++++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
+@@ -19,6 +19,7 @@
+ #include "base/supports_user_data.h"
+ #include "base/timer/timer.h"
+ #include "chrome/browser/aegis/access/access_browser_request_adapter.h"
++#include "chrome/browser/aegis/access/access_build_channel.h"
+ #include "chrome/browser/aegis/access/access_navigation_retry_tab_helper.h"
+ #include "chrome/browser/aegis/access/access_site_proxy_bubble_controller.h"
+ #include "chrome/browser/aegis/access/access_service_coordinator.h"
+@@ -1068,7 +1069,8 @@ class AccessWebSocketPreparation
+     }
+ 
+     const auto is_valid_strict_group = [](const std::string& group) {
+-      return group.starts_with("fixed-https:") ||
++      return (group.starts_with("fixed-https:") &&
++              CanUseFixedHttpsProxyForCurrentBuild()) ||
+              AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
+     };
+     const auto match =
+@@ -1168,7 +1170,8 @@ class AccessWebSocketPreparation
+     }
+ 
+     const auto is_valid_strict_group = [](const std::string& group) {
+-      return group.starts_with("fixed-https:") ||
++      return (group.starts_with("fixed-https:") &&
++              CanUseFixedHttpsProxyForCurrentBuild()) ||
+              AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
+     };
+     const auto match =
+@@ -1548,7 +1551,8 @@ bool AccessProxyingURLLoaderFactory::CanOfferProxyRetry(
+ network::mojom::AegisAccessWebSocketGrantPtr
+ AccessProxyingURLLoaderFactory::GrantRequiredDocumentConnection(
+     content::RenderFrameHost* frame, const GURL& target) {
+-  if (!frame || !frame->GetPage().IsPrimary()) return nullptr;
++  if (!CanUseFixedHttpsProxyForCurrentBuild() ||
++      !frame || !frame->GetPage().IsPrimary()) return nullptr;
+   auto* profile = Profile::FromBrowserContext(frame->GetBrowserContext());
+   const auto source = AccessNavigationRetryTabHelper::RequiredProxySourceForFrame(frame);
+   const auto metadata = CaptureProxyFactoryMetadata(profile, frame, std::nullopt);
+diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
+index f28bdca6c7143207fa94ee3eafbb03e37659939b..6ba5a44b603135d7de3ecd36b7b2e7fb1a754ffe 100644
+--- a/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
++++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
+@@ -42,6 +42,7 @@
+ #include "base/files/scoped_file.h"
+ #endif
+ #include "chrome/browser/aegis/access/access_browser_request_adapter.h"
++#include "chrome/browser/aegis/access/access_build_channel.h"
+ #include "chrome/browser/aegis/access/access_identity_generation_source.h"
+ #include "chrome/browser/aegis/access/access_network_context_transport.h"
+ #include "chrome/browser/aegis/access/access_private_context_client.h"
+@@ -1549,6 +1550,9 @@ class AccessStrictSiteProxyBrowserTest
+   }
+ 
+   void InstallPin() {
++    if (!CanUseFixedHttpsProxyForCurrentBuild()) {
++      GTEST_SKIP() << "Fixed HTTPS proxy is restricted to DEV/Alpha builds.";
++    }
+     Profile* profile = browser()->GetProfile();
+     auto* controller = AccessSiteProxyBubbleController::GetOrCreate(profile);
+     base::test::TestFuture<void> bound;
+diff --git a/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc b/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc
+index ac03f5b4df6767d3070a6692456f2afaa096ec0b..a13ce1eebc118e4bff55a81a668e01640bb3c40c 100644
+--- a/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc
++++ b/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc
+@@ -387,10 +387,18 @@ AccessSiteProxyBubbleController::SnapshotForCommittedUrl(
+                                    : state.failure_reason);
+ #if BUILDFLAG(IS_MAC)
+   if (host.host && profile_->IsRegularProfile()) {
++    snapshot.fixed_https_admitted = CanUseFixedHttpsProxyForCurrentBuild();
+     snapshot.strict_group = StrictSiteProxyGroupForUrl(profile_, committed_url);
+     if (snapshot.strict_group) {
+-      snapshot.strict_binding_ready = IsStrictBindingReady(*host.host, *snapshot.strict_group);
+-      snapshot.strict_last_proxy_error = unavailable_fixed_groups_.contains(*snapshot.strict_group);
++      snapshot.strict_requires_rebind =
++          snapshot.strict_group->starts_with("fixed-https:") &&
++          !snapshot.fixed_https_admitted;
++      snapshot.strict_binding_ready =
++          !snapshot.strict_requires_rebind &&
++          IsStrictBindingReady(*host.host, *snapshot.strict_group);
++      snapshot.strict_last_proxy_error =
++          !snapshot.strict_requires_rebind &&
++          unavailable_fixed_groups_.contains(*snapshot.strict_group);
+     } else {
+       snapshot.selectable_strict_group = SelectableStrictProxyGroup();
+     }
+@@ -729,6 +737,10 @@ bool AccessSiteProxyBubbleController::IsStrictBindingReady(
+   const auto common = owner ? CaptureTestProfilePolicy(*owner, group) : std::nullopt;
+   if (!policy || !common) return false;
+   if (group.starts_with("fixed-https:")) {
++    if (!CanUseFixedHttpsProxyForCurrentBuild() ||
++        !aegis_access::ChannelAllowsFixedHttpsProxy(owner->channel)) {
++      return false;
++    }
+     const auto endpoint = transport->PreparedProxyForGroup(*owner, group);
+     if (!endpoint || !transport->HasAcknowledgedFixedHttpsProxy(*endpoint) ||
+         unavailable_fixed_groups_.contains(group)) return false;
+@@ -801,6 +813,7 @@ void AccessSiteProxyBubbleController::FlushStrictPinAndInitialize(
+ 
+ std::optional<GURL> AccessSiteProxyBubbleController::SavedFixedHttpsProxy(
+     const std::string& group) const {
++  if (!CanUseFixedHttpsProxyForCurrentBuild()) return std::nullopt;
+   const auto* saved = profile_->GetPrefs()->GetDict(aegis::prefs::kStrictHttpsProxyEndpoints)
+                           .FindString(group);
+   if (!saved) return std::nullopt;
+@@ -812,6 +825,7 @@ std::optional<GURL> AccessSiteProxyBubbleController::SavedFixedHttpsProxy(
+ bool AccessSiteProxyBubbleController::SetFixedHttpsProxyForSite(
+     const AccessSiteHost& host, const GURL& endpoint, base::OnceClosure on_bound) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (!CanUseFixedHttpsProxyForCurrentBuild()) return false;
+   const auto group = FixedGroupForEndpoint(endpoint);
+   if (!group || !profile_->IsRegularProfile() || publication_in_flight_ ||
+       !MakeAccessSiteHost(host.value).host) return false;
+@@ -819,7 +833,8 @@ bool AccessSiteProxyBubbleController::SetFixedHttpsProxyForSite(
+   auto* coordinator = AccessServiceCoordinator::GetOrCreate(profile_);
+   const auto owner = transport
+       ? transport->OwnerForPartition(AccessChannelForCurrentBuild(), {}) : std::nullopt;
+-  if (!owner || !coordinator || !transport->OwnsConfiguredPartition(*owner)) return false;
++  if (!owner || !aegis_access::ChannelAllowsFixedHttpsProxy(owner->channel) ||
++      !coordinator || !transport->OwnsConfiguredPartition(*owner)) return false;
+   {
+     ScopedDictPrefUpdate endpoints(profile_->GetPrefs(), aegis::prefs::kStrictHttpsProxyEndpoints);
+     endpoints->Set(*group, endpoint.spec());
+@@ -840,6 +855,10 @@ std::optional<aegis_access::RegisteredProxyEndpoint>
+ AccessSiteProxyBubbleController::RegisterFixedHttpsProxy(
+     const OwnershipKey& owner, const std::string& group,
+     const aegis_access::GenerationTuple& common) {
++  if (!CanUseFixedHttpsProxyForCurrentBuild() ||
++      !aegis_access::ChannelAllowsFixedHttpsProxy(owner.channel)) {
++    return std::nullopt;
++  }
+   const auto url = SavedFixedHttpsProxy(group);
+   auto* transport = AccessNetworkContextTransport::Get(profile_);
+   auto* selections = AccessProxySelectionGenerationSource::GetOrCreate(profile_);
+@@ -904,6 +923,12 @@ void AccessSiteProxyBubbleController::PublishFixedHttpsSite(
+ void AccessSiteProxyBubbleController::RestoreFixedHttpsProxy(
+     const OwnershipKey& owner, const std::string& group,
+     base::OnceCallback<void(bool)> completion) {
++  if (!CanUseFixedHttpsProxyForCurrentBuild() ||
++      !aegis_access::ChannelAllowsFixedHttpsProxy(owner.channel)) {
++    // Keep any persisted strict-site pin fail-closed instead of clearing it.
++    std::move(completion).Run(false);
++    return;
++  }
+   const auto common = CaptureTestProfilePolicy(owner, group);
+   auto* transport = AccessNetworkContextTransport::Get(profile_);
+   auto* runtime = AccessPublishedRequestRuntime::Get(profile_);
+@@ -936,7 +961,8 @@ void AccessSiteProxyBubbleController::RestoreFixedHttpsProxy(
+ 
+ void AccessSiteProxyBubbleController::ObserveFixedHttpsProxyResult(
+     const std::string& group, int error) {
+-  if (!group.starts_with("fixed-https:")) return;
++  if (!CanUseFixedHttpsProxyForCurrentBuild() ||
++      !group.starts_with("fixed-https:")) return;
+   if (error == net::OK) {
+     if (unavailable_fixed_groups_.erase(group)) ++state_revision_;
+   } else if (error == net::ERR_PROXY_CONNECTION_FAILED ||
+diff --git a/chrome/browser/aegis/access/access_site_proxy_bubble_model.h b/chrome/browser/aegis/access/access_site_proxy_bubble_model.h
+index 5670fcd5b6d32c59be10974f6aa976cdbb4d8948..40c1c371479406fe70341194865ee327b71b5406 100644
+--- a/chrome/browser/aegis/access/access_site_proxy_bubble_model.h
++++ b/chrome/browser/aegis/access/access_site_proxy_bubble_model.h
+@@ -56,6 +56,8 @@ struct AccessSiteProxyBubbleSnapshot {
+   std::string failure_reason;
+   std::optional<std::string> strict_group;
+   std::optional<std::string> selectable_strict_group;
++  bool fixed_https_admitted = false;
++  bool strict_requires_rebind = false;
+   bool strict_binding_ready = false;
+   bool strict_last_proxy_error = false;
+ 
+diff --git a/chrome/browser/aegis/access/access_site_proxy_product_unittest.cc b/chrome/browser/aegis/access/access_site_proxy_product_unittest.cc
+index bd376c046d4c3de7b482ba97f2ed181f9207164a..6b55cc0b3bd08a350fd168b9a68ee9185c14e871 100644
+--- a/chrome/browser/aegis/access/access_site_proxy_product_unittest.cc
++++ b/chrome/browser/aegis/access/access_site_proxy_product_unittest.cc
+@@ -601,6 +601,9 @@ TEST_F(AccessFixedHttpsSiteProductTest, RequiresExplicitHttpsServerWithoutCreden
+ }
+ 
+ TEST_F(AccessFixedHttpsSiteProductTest, SavesExactHostAndKeepsPinAfterProxyFault) {
++  if (!CanUseFixedHttpsProxyForCurrentBuild()) {
++    GTEST_SKIP() << "Requires an admitted DEV/Alpha build.";
++  }
+   const AccessSiteHost host{"app.example.com"};
+   const GURL site("https://app.example.com/");
+   const GURL endpoint("https://node.example:8443/");
+@@ -621,6 +624,61 @@ TEST_F(AccessFixedHttpsSiteProductTest, SavesExactHostAndKeepsPinAfterProxyFault
+   EXPECT_FALSE(StrictSiteProxyGroupForUrl(profile_.get(), site));
+ }
+ 
++TEST_F(AccessFixedHttpsSiteProductTest,
++       BlocksFixedHttpsCreationAndFailsClosedForLegacyPinWhenDisallowed) {
++  if (!CanUseFixedHttpsProxyForCurrentBuild()) {
++    GTEST_SKIP() << "Requires an admitted DEV/Alpha build to seed the legacy pin.";
++  }
++  const AccessSiteHost host{"app.example.com"};
++  const AccessSiteHost other{"other.example.com"};
++  const GURL site("https://app.example.com/");
++  const GURL endpoint("https://node.example:8443/");
++  base::test::TestFuture<void> bound;
++  ASSERT_TRUE(bubble_->SetFixedHttpsProxyForSite(host, endpoint, bound.GetCallback()));
++  ASSERT_TRUE(bound.Wait());
++  const auto group = StrictSiteProxyGroupForUrl(profile_.get(), site);
++  ASSERT_TRUE(group);
++  ASSERT_TRUE(bubble_->SnapshotForCommittedUrl(site).fixed_https_admitted);
++  ASSERT_TRUE(bubble_->SnapshotForCommittedUrl(site).strict_binding_ready);
++
++  {
++    ScopedDisallowFixedHttpsProxyForTesting denied;
++    // Beta/Release must refuse creating new fixed-https pins or endpoints.
++    EXPECT_FALSE(bubble_->SetFixedHttpsProxyForSite(other, endpoint, {}));
++    EXPECT_FALSE(StrictSiteProxyGroupForUrl(profile_.get(), GURL("https://other.example.com/")));
++    EXPECT_FALSE(bubble_->SavedFixedHttpsProxy(*group));
++
++    // Any legacy fixed-https pin stays intact and fail-closed (never falls back to direct).
++    EXPECT_EQ(StrictSiteProxyGroupForUrl(profile_.get(), site), group);
++    const auto snap = bubble_->SnapshotForCommittedUrl(site);
++    EXPECT_FALSE(snap.fixed_https_admitted);
++    EXPECT_EQ(snap.strict_group, group);
++    EXPECT_TRUE(snap.strict_requires_rebind);
++    EXPECT_FALSE(snap.strict_binding_ready);
++    EXPECT_FALSE(snap.strict_last_proxy_error);
++
++    base::test::TestFuture<bool> restored;
++    bubble_->EnsureLocalCoreForRequest(owner_, *group, restored.GetCallback());
++    ASSERT_TRUE(restored.Wait());
++    EXPECT_FALSE(restored.Get());
++
++    auto* runtime = AccessPublishedRequestRuntime::Get(profile_.get());
++    ASSERT_TRUE(runtime);
++    const auto common = runtime->CaptureCommonGenerationTupleOnUiThread(owner_);
++    ASSERT_TRUE(common);
++    auto generations = *common;
++    generations.selection_generation = 99;
++    aegis_access::RegisteredProxyEndpoint rejected{
++        "fixed-disallowed-reg", *group, owner_, generations,
++        aegis_access::RegisteredProxyTransport::kHttps, "node.example", 8443};
++    EXPECT_FALSE(transport_->RegisterPreparedProxy({rejected, std::nullopt, std::nullopt}));
++
++    // User can still explicitly unbind the legacy pin.
++    EXPECT_TRUE(bubble_->SetStrictSiteProxy(host, std::nullopt, {}));
++    EXPECT_FALSE(StrictSiteProxyGroupForUrl(profile_.get(), site));
++  }
++}
++
+ class SavedProfileTestVault final : public AccessTestNodeVaultMac::Backend {
+  public:
+   using Rows = std::map<std::pair<std::string, std::string>, std::string>;
+diff --git a/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc b/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc
+index 8b56b3f752df73f8e1a62c90455f8dbd07fe073b..f4e5ee753461293ae319316b429f6a38577b9ce8 100644
+--- a/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc
++++ b/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc
+@@ -605,20 +605,27 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
+       const aegis::access::AccessSiteProxyBubbleSnapshot& snap) {
+     if (!browser_->GetProfile()->IsRegularProfile()) return;
+     const bool enabled = snap.strict_group.has_value();
++    const bool allow_fixed_https = snap.fixed_https_admitted;
++    if (!enabled && !snap.selectable_strict_group && !allow_fixed_https) return;
+     const auto label = Copy(u"指定 HTTPS 代理", u"Set dedicated HTTPS proxy", u"指定 HTTPS 代理");
+     Toggle(parent, Copy(u"此站必须使用指定代理", u"Require the selected proxy for this site",
+                         u"此站必須使用指定代理"), enabled,
+-           enabled || snap.selectable_strict_group
++           enabled || snap.selectable_strict_group || !allow_fixed_https
+                ? base::BindRepeating(&AegisPageBubble::ToggleStrictSiteProxy,
+-                                     base::Unretained(this), snap.selectable_strict_group)
++                                     base::Unretained(this),
++                                     enabled ? std::nullopt : snap.selectable_strict_group)
+                : base::BindRepeating(&AegisPageBubble::Expand, base::Unretained(this),
+                                      "strict-endpoint"));
+-    Button(parent, label, base::BindRepeating(&AegisPageBubble::Expand,
+-           base::Unretained(this), "strict-endpoint"));
++    if (allow_fixed_https) {
++      Button(parent, label, base::BindRepeating(&AegisPageBubble::Expand,
++             base::Unretained(this), "strict-endpoint"));
++    }
+     if (!strict_notice_.empty()) AddLabel(parent, strict_notice_);
+     const auto& group = enabled ? snap.strict_group : snap.selectable_strict_group;
+-    const auto fixed = group ? AccessBubble()->SavedFixedHttpsProxy(*group) : std::nullopt;
+-    if (expanded_.contains("strict-endpoint")) {
++    const auto fixed = allow_fixed_https && group
++                           ? AccessBubble()->SavedFixedHttpsProxy(*group)
++                           : std::nullopt;
++    if (allow_fixed_https && expanded_.contains("strict-endpoint")) {
+       auto field = std::make_unique<views::Textfield>();
+       const auto title = Copy(u"HTTPS 代理地址", u"HTTPS proxy address", u"HTTPS 代理位址");
+       field->GetViewAccessibility().SetName(title);
+@@ -644,7 +651,12 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
+                            base::UTF8ToUTF16(id));
+     }
+     if (enabled) {
+-      if (snap.strict_last_proxy_error) {
++      if (snap.strict_requires_rebind) {
++        AddLabel(parent, Copy(
++            u"此站点曾绑定仅限开发渠道的固定 HTTPS 代理，当前版本已停用。为防直连泄漏，本站请求已阻止；请关闭此开关或改用本渠道代理。",
++            u"This site was bound to a dev-only fixed HTTPS proxy that is disabled in this channel. Site requests remain blocked until you turn this off or rebind.",
++            u"此網站曾綁定僅限開發渠道的固定 HTTPS 代理，目前版本已停用。為防直連洩漏，本站請求已阻止；請關閉此開關或改用本渠道代理。"));
++      } else if (snap.strict_last_proxy_error) {
+         AddLabel(parent, Copy(u"上次经指定节点连接失败，请求已阻止。",
+                               u"The last connection through this node failed. The request was blocked.",
+                               u"上次經指定節點連線失敗，請求已阻止。"));
+@@ -661,7 +673,8 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
+   }
+ 
+   void SaveFixedHttpsProxy() {
+-    if (!Valid() || !strict_endpoint_field_) return;
++    if (!Valid() || !strict_endpoint_field_ ||
++        !aegis::access::CanUseFixedHttpsProxyForCurrentBuild()) return;
+     const auto host = aegis::access::ResolveTrustedNavigationHost(address_).host;
+     auto* controller = AccessBubble();
+     if (!host || !controller) return;
+diff --git a/components/aegis_access/access_network_route_registry_unittest.cc b/components/aegis_access/access_network_route_registry_unittest.cc
+index c38f41bde0cac3f142d1d29398d603117f42279e..0f4bbb9d7ae28282b5d5bc06faa35b81c4c4592c 100644
+--- a/components/aegis_access/access_network_route_registry_unittest.cc
++++ b/components/aegis_access/access_network_route_registry_unittest.cc
+@@ -441,5 +441,36 @@ TEST(AccessNetworkRouteRegistryTest, SameAddressWithNewInstanceRequiresNewRegist
+   EXPECT_NE(current->isolation_key(), old->isolation_key());
+   EXPECT_NE(current->proxy_auth_cache(), old->proxy_auth_cache());
+ }
++TEST(AccessNetworkRouteRegistryTest, FixedHttpsRouteInstallEnforcesInternalChannelAdmission) {
++  const auto group = net::FixedHttpsProxyGroup("node.example", 8443);
++  ASSERT_TRUE(group);
++  const auto chain = net::ProxyChain(net::ProxyServer::FromSchemeHostAndPort(
++      net::ProxyServer::SCHEME_HTTPS, "node.example", 8443));
++  for (auto channel : {ChannelNamespace::kBeta, ChannelNamespace::kRelease}) {
++    OwnershipKey owner{channel, "profile", "partition"};
++    net::AccessRouteIsolationKey key{static_cast<uint8_t>(channel), "profile",
++                                     "partition", *group, "fixed-reg",
++                                     "incarnation", 7, 3, 8, 4, 5};
++    EXPECT_FALSE(net::AccessProxyRoute::Create(key, chain));
++    // Even a DEV-channel route object must be rejected by a Beta/Release registry.
++    key.channel = static_cast<uint8_t>(ChannelNamespace::kDev);
++    auto dev_route = net::AccessProxyRoute::Create(key, chain);
++#if defined(OFFICIAL_BUILD)
++    EXPECT_FALSE(dev_route);
++#else
++    ASSERT_TRUE(dev_route);
++    AccessRouteRegistry registry(owner, "incarnation");
++    AccessPolicyRule rule{"https://a.test", owner, PolicyScope::kSite,
++                          "https://a.test", "cdn.test", false,
++                          {RequestScheme::kHttps},
++                          {PortScope::kAllBrowserPermitted, {}},
++                          AccessMode::kProxy, *group,
++                          ProtectionOverride::kNone, 1, 1};
++    AccessRouteRegistry::Snapshot snapshot{
++        {owner, 7, {rule}}, Common(), {{*group, dev_route}}, {}, {}};
++    EXPECT_FALSE(registry.Install(1, std::move(snapshot)));
++#endif
++  }
++}
+ }  // namespace
+ }  // namespace network
+diff --git a/components/aegis_access/access_options_capability.h b/components/aegis_access/access_options_capability.h
+index 63feca45cbfec960d4cb2fbc342bd31f174a7e08..2f8990620b6088adfd3c10149a5ad449697d389f 100644
+--- a/components/aegis_access/access_options_capability.h
++++ b/components/aegis_access/access_options_capability.h
+@@ -83,5 +83,22 @@ inline bool CanUseAccessOptions(const AccessBuildIdentity& identity,
+   }
+   return false;
+ }
++
++// Fixed remote HTTPS CONNECT proxies (`fixed-https:`) bypass the local Xray
++// core and managed account/entitlement controls. Admit them only on
++// non-official internal DEV/Alpha builds; Beta, Release, official builds, and
++// conflicted build identities must stay fail-closed.
++inline bool CanUseFixedHttpsProxy(const AccessBuildIdentity& identity,
++                                  bool dev_local_node_allowed) {
++  if (identity.conflict || !dev_local_node_allowed ||
++      !ChannelAllowsFixedHttpsProxy(identity.channel)) {
++    return false;
++  }
++  if (identity.product == AccessProductChannel::kBeta ||
++      identity.product == AccessProductChannel::kStable) {
++    return false;
++  }
++  return true;
++}
+ }  // namespace aegis_access
+ #endif
+diff --git a/components/aegis_access/access_options_capability_test.cc b/components/aegis_access/access_options_capability_test.cc
+index dd047c58ddc33170c392ca4e994c1081e428a9e4..6ecd3e400832e4f36d6c2f16f583c02f2d8291a0 100644
+--- a/components/aegis_access/access_options_capability_test.cc
++++ b/components/aegis_access/access_options_capability_test.cc
+@@ -11,7 +11,12 @@ int main() {
+   assert(ParseAccessProductChannel("beta") == AccessProductChannel::kBeta);
+   assert(ParseAccessProductChannel("stable") == AccessProductChannel::kStable);
+   assert(ParseAccessProductChannel("future") == AccessProductChannel::kUnknown);
+-  checks += 5;
++  assert(ChannelAllowsFixedHttpsProxy(ChannelNamespace::kDev));
++  assert(ChannelAllowsFixedHttpsProxy(ChannelNamespace::kAlpha));
++  assert(!ChannelAllowsFixedHttpsProxy(ChannelNamespace::kBeta));
++  assert(!ChannelAllowsFixedHttpsProxy(ChannelNamespace::kRelease));
++  assert(!ChannelAllowsFixedHttpsProxy(ChannelNamespace::kInvalid));
++  checks += 10;
+   for (auto product : {AccessProductChannel::kUnknown, AccessProductChannel::kDebug,
+                        AccessProductChannel::kAlpha, AccessProductChannel::kBeta,
+                        AccessProductChannel::kStable}) {
+@@ -38,6 +43,17 @@ int main() {
+             assert(CanUseAccessOptions(identity, operation) == admitted);
+             ++checks;
+           }
++          for (bool dev_local_allowed : {false, true}) {
++            const bool fixed_https_expected =
++                dev_local_allowed && !identity.conflict &&
++                product != AccessProductChannel::kBeta &&
++                product != AccessProductChannel::kStable &&
++                (identity.channel == ChannelNamespace::kDev ||
++                 identity.channel == ChannelNamespace::kAlpha);
++            assert(CanUseFixedHttpsProxy(identity, dev_local_allowed) ==
++                   fixed_https_expected);
++            ++checks;
++          }
+           if (product == AccessProductChannel::kUnknown) {
+             const auto expected = browser == BrowserReleaseChannel::kUnknown &&
+                 bundled != ChannelNamespace::kInvalid ? bundled : MapBrowserReleaseChannel(browser);
+@@ -55,16 +71,32 @@ int main() {
+   const auto alpha = ResolveAccessBuildIdentity(AccessProductChannel::kAlpha,
+       BrowserReleaseChannel::kUnknown, ChannelNamespace::kInvalid, true);
+   assert(alpha.channel == ChannelNamespace::kAlpha && alpha.internal_options);
++  assert(CanUseFixedHttpsProxy(alpha, /*dev_local_node_allowed=*/true));
++  assert(!CanUseFixedHttpsProxy(alpha, /*dev_local_node_allowed=*/false));
++  const auto unbranded_official_release = ResolveAccessBuildIdentity(
++      AccessProductChannel::kUnknown, BrowserReleaseChannel::kUnknown,
++      ChannelNamespace::kInvalid, false);
++  assert(!CanUseFixedHttpsProxy(unbranded_official_release,
++                                /*dev_local_node_allowed=*/false));
++  assert(CanUseFixedHttpsProxy(unbranded_official_release,
++                               /*dev_local_node_allowed=*/true));
+   const auto beta = ResolveAccessBuildIdentity(AccessProductChannel::kBeta,
+       BrowserReleaseChannel::kUnknown, ChannelNamespace::kAlpha, true);
+   assert(beta.channel == ChannelNamespace::kBeta && !beta.internal_options);
++  assert(!CanUseFixedHttpsProxy(beta, /*dev_local_node_allowed=*/true));
++  const auto bundled_beta = ResolveAccessBuildIdentity(
++      AccessProductChannel::kUnknown, BrowserReleaseChannel::kUnknown,
++      ChannelNamespace::kBeta, false);
++  assert(!CanUseFixedHttpsProxy(bundled_beta, /*dev_local_node_allowed=*/true));
+   const auto conflict = ResolveAccessBuildIdentity(AccessProductChannel::kDebug,
+       BrowserReleaseChannel::kStable, ChannelNamespace::kAlpha, true);
+   assert(conflict.conflict && conflict.channel == ChannelNamespace::kRelease);
++  assert(!CanUseFixedHttpsProxy(conflict, /*dev_local_node_allowed=*/true));
+   auto inconsistent = alpha;
+   inconsistent.channel = ChannelNamespace::kBeta;
+   assert(!CanUseAccessOptions(inconsistent, AccessOptionsOperation::kActivate));
++  assert(!CanUseFixedHttpsProxy(inconsistent, /*dev_local_node_allowed=*/true));
+   assert(!CanUseAccessOptions(alpha, static_cast<AccessOptionsOperation>(999)));
+-  checks += 2;
++  checks += 10;
+   std::cout << "PASS: Access Options capability " << checks + 3 << " checks\n";
+ }
+diff --git a/components/aegis_access/access_proxy_route_adapter.cc b/components/aegis_access/access_proxy_route_adapter.cc
+index 5e35294c3886df317f8cb57c7f851262c1f95e27..6c4a59bd4484262c07c7ba32b9f065dfe1f71245 100644
+--- a/components/aegis_access/access_proxy_route_adapter.cc
++++ b/components/aegis_access/access_proxy_route_adapter.cc
+@@ -111,7 +111,12 @@ std::optional<net::ProxyServer> BuildRegisteredProxyServer(
+ 
+ bool RegisteredProxyEndpoint::HasValidProxyAddress() const {
+   if (transport == RegisteredProxyTransport::kHttps) {
+-    return net::FixedHttpsProxyGroup(host, port) == proxy_group_id;
++#if defined(OFFICIAL_BUILD)
++    return false;
++#else
++    return ChannelAllowsFixedHttpsProxy(owner.channel) &&
++           net::FixedHttpsProxyGroup(host, port) == proxy_group_id;
++#endif
+   }
+   return !proxy_group_id.starts_with("fixed-https:") && port &&
+          IsNumericLoopback(host) &&
+diff --git a/components/aegis_access/access_proxy_route_context_unittest.cc b/components/aegis_access/access_proxy_route_context_unittest.cc
+index 685e59c27c6b27975da6393cec0778547b3ea27d..2c9f2ab53689c6f86e23d0f5c96ab4486871eeb2 100644
+--- a/components/aegis_access/access_proxy_route_context_unittest.cc
++++ b/components/aegis_access/access_proxy_route_context_unittest.cc
+@@ -59,6 +59,30 @@ TEST(AccessProxyRouteContextTest, FixedTlsGroupUsesCanonicalPeerAndPort) {
+   EXPECT_FALSE(net::FixedHttpsProxyGroup("node.test", 0));
+ }
+ 
++TEST(AccessProxyRouteContextTest, FixedTlsRouteRejectsBetaAndReleaseChannels) {
++  auto group = net::FixedHttpsProxyGroup("node.test", 8443);
++  ASSERT_TRUE(group);
++  const auto chain = net::ProxyChain::FromSchemeHostAndPort(
++      net::ProxyServer::SCHEME_HTTPS, "node.test", 8443);
++  for (uint8_t channel : {uint8_t{2}, uint8_t{3}}) {
++    auto key = RouteKey();
++    key.channel = channel;
++    key.group = *group;
++    EXPECT_FALSE(net::AccessProxyRoute::Create(key, chain));
++  }
++  for (uint8_t channel : {uint8_t{0}, uint8_t{1}}) {
++    auto key = RouteKey();
++    key.channel = channel;
++    key.group = *group;
++    auto route = net::AccessProxyRoute::Create(key, chain);
++#if defined(OFFICIAL_BUILD)
++    EXPECT_FALSE(route);
++#else
++    EXPECT_TRUE(route);
++#endif
++  }
++}
++
+ TEST(AccessProxyRouteContextTest, AcceptsOnlyCompleteLoopbackProxyValues) {
+   for (auto scheme : {net::ProxyServer::SCHEME_HTTP,
+                       net::ProxyServer::SCHEME_SOCKS5}) {
+diff --git a/components/aegis_access/access_route_types.h b/components/aegis_access/access_route_types.h
+index 0e71819e153e8cdc8671bf6e2a4328173df41865..e7c82f2cbad198c48d58915c56cf6c34370d38e8 100644
+--- a/components/aegis_access/access_route_types.h
++++ b/components/aegis_access/access_route_types.h
+@@ -39,6 +39,14 @@ inline bool IsKnownChannel(ChannelNamespace channel) {
+   return false;
+ }
+ 
++// Fixed remote HTTPS CONNECT proxies (`fixed-https:`) bypass the local Xray
++// core and managed account/entitlement path. Only internal DEV/Alpha channels
++// may admit them; Beta, Release, and invalid channels must stay closed.
++inline bool ChannelAllowsFixedHttpsProxy(ChannelNamespace channel) {
++  return channel == ChannelNamespace::kDev ||
++         channel == ChannelNamespace::kAlpha;
++}
++
+ inline bool IsCompleteOwner(const OwnershipKey& owner) {
+   return IsKnownChannel(owner.channel) && !owner.profile_token.empty() &&
+          !owner.storage_partition_token.empty();
+diff --git a/components/aegis_access/access_route_wire_unittest.cc b/components/aegis_access/access_route_wire_unittest.cc
+index 006d0792b4498e96e14f2a35554d9aa480c9bde0..acc1cca131daaea1fd889c0775c1e8fb8e0f5d03 100644
+--- a/components/aegis_access/access_route_wire_unittest.cc
++++ b/components/aegis_access/access_route_wire_unittest.cc
+@@ -76,6 +76,35 @@ TEST(AccessRouteWireTest, FixedHttpsBindsExactPeerWithoutLocalCredentials) {
+   EXPECT_FALSE(DecodeAccessRouteSnapshot(*wire));
+ }
+ 
++TEST(AccessRouteWireTest, FixedHttpsRejectedOnBetaAndReleaseChannels) {
++  auto wire = WireSnapshot();
++  auto& endpoint = wire->endpoints.front();
++  endpoint->transport = mojom::AegisAccessProxyTransport::kHttps;
++  endpoint->canonical_host = "node.example";
++  endpoint->port = 8443;
++  endpoint->credentials.reset();
++  auto group = net::FixedHttpsProxyGroup(endpoint->canonical_host, endpoint->port);
++  ASSERT_TRUE(group);
++  wire->rules.front()->proxy_group_id = *group;
++  endpoint->proxy_group_id = *group;
++
++  for (auto channel : {mojom::AegisAccessChannel::kBeta,
++                       mojom::AegisAccessChannel::kRelease}) {
++    wire->owner->channel = channel;
++    EXPECT_FALSE(DecodeAccessRouteSnapshot(*wire));
++  }
++  for (auto channel : {mojom::AegisAccessChannel::kDev,
++                       mojom::AegisAccessChannel::kAlpha}) {
++    wire->owner->channel = channel;
++    auto decoded = DecodeAccessRouteSnapshot(*wire);
++#if defined(OFFICIAL_BUILD)
++    EXPECT_FALSE(decoded);
++#else
++    EXPECT_TRUE(decoded);
++#endif
++  }
++}
++
+ TEST(AccessRouteWireTest, ExplicitNoAuthHttpAndSocksKeepTheirActualSingleChain) {
+   for (const auto transport : {mojom::AegisAccessProxyTransport::kHttp,
+                                mojom::AegisAccessProxyTransport::kSocks5}) {
+diff --git a/net/http/access_proxy_route.cc b/net/http/access_proxy_route.cc
+index 29617c7c41359d9468b8d87d91c3b524ec288608..04c9e71543d739b7d42f10f01073d549124a1932 100644
+--- a/net/http/access_proxy_route.cc
++++ b/net/http/access_proxy_route.cc
+@@ -47,9 +47,17 @@ scoped_refptr<AccessProxyRoute> AccessProxyRoute::Create(
+   }
+   const auto& endpoint = proxy.host_port_pair();
+   if (proxy.is_https()) {
+-    if (FixedHttpsProxyGroup(endpoint.host(), endpoint.port()) != isolation_key.group) {
++#if defined(OFFICIAL_BUILD)
++    return nullptr;
++#else
++    // Channels 0 (kDev) and 1 (kAlpha) only; Beta (2) and Release (3) must
++    // never admit fixed remote HTTPS proxy routes.
++    if (isolation_key.channel > 1 ||
++        FixedHttpsProxyGroup(endpoint.host(), endpoint.port()) !=
++            isolation_key.group) {
+       return nullptr;
+     }
++#endif
+   } else {
+     IPAddress address;
+     if (isolation_key.group.starts_with("fixed-https:") || !endpoint.port() ||
+diff --git a/services/network/aegis/access_network_context_state.cc b/services/network/aegis/access_network_context_state.cc
+index 8b415fe2cf5cc769b16a8c1250158e0b7e11fea1..ddb237e0d9fad57c6c3b461c86945a2fbc620bbe 100644
+--- a/services/network/aegis/access_network_context_state.cc
++++ b/services/network/aegis/access_network_context_state.cc
+@@ -70,7 +70,12 @@ bool AccessNetworkContextState::EnterRestoring(
+ scoped_refptr<AccessRequestRouteState> AccessNetworkContextState::CreateWebSocketRoute(
+     const mojom::AegisAccessWebSocketGrant& grant, const GURL& target,
+     const net::IsolationInfo& isolation_info) {
+-  if (!registry_ || !owner_ || !grant.binding || !grant.request) return nullptr;
++#if defined(OFFICIAL_BUILD)
++  return nullptr;
++#else
++  if (!registry_ || !owner_ ||
++      !aegis_access::ChannelAllowsFixedHttpsProxy(owner_->channel) ||
++      !grant.binding || !grant.request) return nullptr;
+   const auto& binding = *grant.binding;
+   const auto& request = *grant.request;
+   if (!binding.owner || Owner(*binding.owner) != *owner_ ||
+@@ -92,6 +97,7 @@ scoped_refptr<AccessRequestRouteState> AccessNetworkContextState::CreateWebSocke
+                       g.network_epoch, g.base_proxy_config_generation},
+        request.registration_id, *request.required_proxy_source});
+   return state && state->uses_fixed_https_route() ? state : nullptr;
++#endif
+ }
+ 
+ scoped_refptr<AccessRequestRouteState>
+diff --git a/services/network/aegis/access_private_url_loader_factory.cc b/services/network/aegis/access_private_url_loader_factory.cc
+index 0c2a3f3d358ec864eb8a206a99274dbb7080a538..9c4342bcea0d117835cae3a3f0d7786502613306 100644
+--- a/services/network/aegis/access_private_url_loader_factory.cc
++++ b/services/network/aegis/access_private_url_loader_factory.cc
+@@ -215,7 +215,11 @@ void AccessPrivateURLLoaderFactory::CreateLoaderAndStartWithRoute(
+ void AccessPrivateURLLoaderFactory::PreconnectNavigation(
+     mojom::AegisAccessRequestEnvelopePtr request,
+     const net::NetworkAnonymizationKey& key) {
++#if defined(OFFICIAL_BUILD)
++  return;
++#else
+   if (!request || !request->generations || !request->required_proxy_source ||
++      !aegis_access::ChannelAllowsFixedHttpsProxy(binding_.owner.channel) ||
+       !request->target.SchemeIsHTTPOrHTTPS() || request->method != "GET" ||
+       request->hop != 0 || request->registration_id.empty() ||
+       request->request_token.empty() || request->incarnation != incarnation_ ||
+@@ -240,6 +244,7 @@ void AccessPrivateURLLoaderFactory::PreconnectNavigation(
+       1, request->target, mojom::CredentialsMode::kInclude, key,
+       GetNoOpNetworkRestrictionsId(), net::MutableNetworkTrafficAnnotationTag(),
+       std::nullopt, mojo::NullRemote(), std::move(decision.route));
++#endif
+ }
+ 
+ void AccessPrivateURLLoaderFactory::Clone(
+diff --git a/services/network/aegis/access_route_registry.cc b/services/network/aegis/access_route_registry.cc
+index 2de4e7169b163767e8968f13f97eb2296a6878f7..023cdf2c5441491576133f43631d2422144bbe9f 100644
+--- a/services/network/aegis/access_route_registry.cc
++++ b/services/network/aegis/access_route_registry.cc
+@@ -96,8 +96,15 @@ bool AccessRouteRegistry::Install(uint64_t sequence, Snapshot snapshot) {
+     const auto binding = ListenerBinding(snapshot, group);
+     const auto credentials = LocalCredentials(route);
+     const auto& proxy = route->proxy_chain().GetProxyServer(0);
+-    const bool fixed_https = proxy.is_https() && !binding && !credentials &&
+-        net::FixedHttpsProxyGroup(proxy.host_port_pair().host(), proxy.host_port_pair().port()) == group;
++    const bool fixed_https =
++#if defined(OFFICIAL_BUILD)
++        false;
++#else
++        aegis_access::ChannelAllowsFixedHttpsProxy(owner_.channel) &&
++        proxy.is_https() && !binding && !credentials &&
++        net::FixedHttpsProxyGroup(proxy.host_port_pair().host(),
++                                  proxy.host_port_pair().port()) == group;
++#endif
+     const bool no_auth = !proxy.is_https() && binding &&
+         aegis_access::IsValidAccessPreparedListenerBinding(*binding) && !credentials;
+     const bool legacy_http = !binding && route->proxy_chain().GetProxyServer(0).is_http() &&
+diff --git a/services/network/aegis/access_route_wire.cc b/services/network/aegis/access_route_wire.cc
+index 8db70240240392c5f91ffc64e474ca597a6e3036..296ea6a19d6b612d1341dcbd145f0f42020fdbf1 100644
+--- a/services/network/aegis/access_route_wire.cc
++++ b/services/network/aegis/access_route_wire.cc
+@@ -88,9 +88,16 @@ std::optional<DecodedAccessRouteSnapshot> DecodeAccessRouteSnapshot(
+     const bool fixed_https = endpoint->transport == mojom::AegisAccessProxyTransport::kHttps;
+     if (!endpoint->port) return std::nullopt;
+     if (fixed_https) {
+-      if (endpoint->credentials || endpoint->listener_binding ||
++#if defined(OFFICIAL_BUILD)
++      return std::nullopt;
++#else
++      if (!aegis_access::ChannelAllowsFixedHttpsProxy(owner.channel) ||
++          endpoint->credentials || endpoint->listener_binding ||
+           net::FixedHttpsProxyGroup(endpoint->canonical_host, endpoint->port) !=
+-              endpoint->proxy_group_id) return std::nullopt;
++              endpoint->proxy_group_id) {
++        return std::nullopt;
++      }
++#endif
+     } else if (!address.AssignFromIPLiteral(endpoint->canonical_host) ||
+                !address.IsLoopback() || address.ToString() != endpoint->canonical_host) {
+       return std::nullopt;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -406,6 +406,7 @@ source_set("access_network_context_transport") {
     "//content/public/browser",
   ]
   deps = [
+    ":access_build_channel",
     "//base",
     "//chrome/browser/aegis:profile_support",
     "//chrome/browser/profiles:profile",
@@ -442,6 +443,7 @@ source_set("access_proxying_url_loader_factory") {
   ]
   deps = [
     ":access_browser_request_adapter",
+    ":access_build_channel",
     ":access_navigation_retry_tab_helper",
     ":access_network_context_transport",
     ":access_private_context_client",

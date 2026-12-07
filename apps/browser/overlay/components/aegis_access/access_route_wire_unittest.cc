@@ -76,6 +76,35 @@ TEST(AccessRouteWireTest, FixedHttpsBindsExactPeerWithoutLocalCredentials) {
   EXPECT_FALSE(DecodeAccessRouteSnapshot(*wire));
 }
 
+TEST(AccessRouteWireTest, FixedHttpsRejectedOnBetaAndReleaseChannels) {
+  auto wire = WireSnapshot();
+  auto& endpoint = wire->endpoints.front();
+  endpoint->transport = mojom::AegisAccessProxyTransport::kHttps;
+  endpoint->canonical_host = "node.example";
+  endpoint->port = 8443;
+  endpoint->credentials.reset();
+  auto group = net::FixedHttpsProxyGroup(endpoint->canonical_host, endpoint->port);
+  ASSERT_TRUE(group);
+  wire->rules.front()->proxy_group_id = *group;
+  endpoint->proxy_group_id = *group;
+
+  for (auto channel : {mojom::AegisAccessChannel::kBeta,
+                       mojom::AegisAccessChannel::kRelease}) {
+    wire->owner->channel = channel;
+    EXPECT_FALSE(DecodeAccessRouteSnapshot(*wire));
+  }
+  for (auto channel : {mojom::AegisAccessChannel::kDev,
+                       mojom::AegisAccessChannel::kAlpha}) {
+    wire->owner->channel = channel;
+    auto decoded = DecodeAccessRouteSnapshot(*wire);
+#if defined(OFFICIAL_BUILD)
+    EXPECT_FALSE(decoded);
+#else
+    EXPECT_TRUE(decoded);
+#endif
+  }
+}
+
 TEST(AccessRouteWireTest, ExplicitNoAuthHttpAndSocksKeepTheirActualSingleChain) {
   for (const auto transport : {mojom::AegisAccessProxyTransport::kHttp,
                                mojom::AegisAccessProxyTransport::kSocks5}) {

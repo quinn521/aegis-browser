@@ -42,6 +42,7 @@
 #include "base/files/scoped_file.h"
 #endif
 #include "chrome/browser/aegis/access/access_browser_request_adapter.h"
+#include "chrome/browser/aegis/access/access_build_channel.h"
 #include "chrome/browser/aegis/access/access_identity_generation_source.h"
 #include "chrome/browser/aegis/access/access_network_context_transport.h"
 #include "chrome/browser/aegis/access/access_private_context_client.h"
@@ -1549,6 +1550,9 @@ class AccessStrictSiteProxyBrowserTest
   }
 
   void InstallPin() {
+    if (!CanUseFixedHttpsProxyForCurrentBuild()) {
+      GTEST_SKIP() << "Fixed HTTPS proxy is restricted to DEV/Alpha builds.";
+    }
     Profile* profile = browser()->GetProfile();
     auto* controller = AccessSiteProxyBubbleController::GetOrCreate(profile);
     base::test::TestFuture<void> bound;
