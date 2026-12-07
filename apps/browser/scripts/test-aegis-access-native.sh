@@ -188,6 +188,16 @@ fi
   -o "$TEST_ROOT/access_website_acceleration_mode_test"
 "$TEST_ROOT/access_website_acceleration_mode_test"
 
+# Automatic mode network-region contract, bundled GeoSite, and dual-source merger.
+"$CXX_BIN" -std=c++20 -Wall -Wextra -Werror -pedantic \
+  -I"$BROWSER_DIR/overlay" \
+  "$COMPONENT_DIR/access_website_acceleration_mode.cc" \
+  "$COMPONENT_DIR/access_automatic_geosite_bundled.cc" \
+  "$COMPONENT_DIR/access_automatic_rule_engine.cc" \
+  "$COMPONENT_DIR/access_automatic_rule_engine_test.cc" \
+  -o "$TEST_ROOT/access_automatic_rule_engine_test"
+"$TEST_ROOT/access_automatic_rule_engine_test"
+
 python3 "$BROWSER_DIR/access-cmake/generate_share_link_vectors.py" \
   "$PROJECT_ROOT/fixtures/access/share-links" "$TEST_ROOT/share_link_vectors.inc"
 

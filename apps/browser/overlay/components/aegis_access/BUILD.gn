@@ -76,6 +76,15 @@ source_set("access_website_acceleration_mode") {
   ]
 }
 
+source_set("access_automatic_rule_engine") {
+  sources = [
+    "access_automatic_geosite_bundled.cc",
+    "access_automatic_rule_engine.cc",
+    "access_automatic_rule_engine.h",
+  ]
+  public_deps = [ ":access_website_acceleration_mode" ]
+}
+
 source_set("access_prepared_listener") {
   sources = [ "access_prepared_listener.cc", "access_prepared_listener.h" ]
   deps = [ "//base" ]

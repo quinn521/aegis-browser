@@ -100,12 +100,25 @@ export function proxyPanel(root, signal, call, zh, invalidated) {
   };
 }
 
-// macOS 网站加速面板严格屏蔽节点名称、节点选择、延迟测速与出口地址，只读写模式与失败关闭恢复动作。
+// macOS 网站加速面板严格屏蔽节点名称、节点选择、延迟测速与出口地址，只读写模式、网络环境、双来源规则与失败关闭恢复动作。
 export function websiteAccelerationPanel(root, signal, call, zh) {
   const el = (id) => root.querySelector("#" + id);
   const panel = el("websiteAcceleration");
   const modes = el("accelMode");
   const modeLabel = el("accelModeLabel");
+  const autoControls = el("accelAutoControls");
+  const regionLabel = el("accelRegionLabel");
+  const regionSelect = el("accelRegion");
+  const refreshRegion = el("accelRefreshRegion");
+  const regionStatus = el("accelRegionStatus");
+  const communityTitle = el("ruleCommunityTitle");
+  const communityMeta = el("ruleCommunityMeta");
+  const communityToggle = el("ruleCommunityEnabled");
+  const communityRefresh = el("ruleCommunityRefresh");
+  const gcsaTitle = el("ruleGcsaTitle");
+  const gcsaMeta = el("ruleGcsaMeta");
+  const gcsaToggle = el("ruleGcsaEnabled");
+  const gcsaRefresh = el("ruleGcsaRefresh");
   const status = el("accelState");
   const switchManual = el("accelSwitchManual");
   const hint = el("accelHint");
@@ -119,14 +132,103 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
   modes.replaceChildren(manualOption, autoOption, globalOption);
   modeLabel.textContent = t("网站加速模式", "Website acceleration mode");
   switchManual.textContent = t("切回手动", "Switch to Manual");
+  if (regionLabel && regionSelect) {
+    regionLabel.textContent = t("网络环境", "Network environment");
+    regionSelect.replaceChildren(
+      new Option(t("跟随当前网络（推荐）", "Follow current network (Recommended)"), "auto"),
+      new Option(t("中国大陆", "Mainland China"), "cn"),
+      new Option(t("中国大陆以外", "Outside Mainland China"), "non_cn"),
+    );
+  }
+  if (refreshRegion) refreshRegion.textContent = t("重新检测", "Re-detect");
+  if (communityTitle) communityTitle.textContent = t("社区规则（GeoSite 全量跨区）", "Community rules (GeoSite cross-region)");
+  if (communityRefresh) communityRefresh.textContent = t("检查更新", "Check update");
+  if (gcsaTitle) gcsaTitle.textContent = t("GCSA 门户规则", "GCSA portal rules");
+  if (gcsaRefresh) gcsaRefresh.textContent = t("同步规则", "Sync rules");
 
   let timer;
   let sequence = 0;
   let panelEnabled = false;
 
+  function regionName(region) {
+    if (region === "cn") return t("中国大陆", "Mainland China");
+    if (region === "non_cn") return t("中国大陆以外", "Outside Mainland China");
+    return t("尚未确认", "Unconfirmed");
+  }
+
+  function paintAutoControls(state, mode) {
+    if (!autoControls) return;
+    autoControls.hidden = mode !== "auto";
+    if (mode !== "auto") return;
+    const regionChoice = ["auto", "cn", "non_cn"].includes(state.regionChoice)
+      ? state.regionChoice
+      : "auto";
+    if (regionSelect && regionSelect.value !== regionChoice) {
+      regionSelect.value = regionChoice;
+    }
+    if (refreshRegion) {
+      refreshRegion.hidden = regionChoice !== "auto";
+      refreshRegion.disabled = Boolean(state.regionChecking);
+    }
+    if (regionStatus) {
+      if (regionChoice === "auto") {
+        regionStatus.textContent = state.regionChecking
+          ? t("正在检测当前网络环境…", "Detecting current network environment…")
+          : state.effectiveRegion === "cn" || state.effectiveRegion === "non_cn"
+            ? t(`当前生效：${regionName(state.effectiveRegion)} · 跨区命中规则时加速，同区保持直连`,
+                `Active region: ${regionName(state.effectiveRegion)} · Cross-region hits accelerate, same-region connects directly`)
+            : t("未能自动确认网络环境，可点击“重新检测”或手动选择地区。",
+                "Could not detect network region automatically. Click Re-detect or choose a region manually.");
+      } else {
+        regionStatus.textContent = t(
+          `手动指定：${regionName(state.effectiveRegion)} · 跨区命中规则时加速，同区保持直连`,
+          `Manual region: ${regionName(state.effectiveRegion)} · Cross-region hits accelerate, same-region connects directly`,
+        );
+      }
+    }
+    const comm = state.communityRules || {};
+    if (communityToggle) communityToggle.checked = comm.enabled !== false;
+    if (communityRefresh) communityRefresh.disabled = Boolean(comm.updating);
+    if (communityMeta) {
+      const parts = [
+        typeof comm.count === "number" ? t(`${comm.count} 条规则`, `${comm.count} rules`) : "",
+        comm.version ? t(`版本 ${comm.version}`, `v${comm.version}`) : "",
+        comm.updatedAt ? comm.updatedAt : "",
+        comm.updating ? t("正在更新…", "Updating…") : "",
+        comm.updateFailed ? t("更新失败，已保留当前快照", "Update failed; keeping verified snapshot") : "",
+      ].filter(Boolean);
+      communityMeta.textContent = parts.join(" · ");
+    }
+    const gcsa = state.gcsaRules || {};
+    const gcsaAvailable = Boolean(gcsa.available);
+    if (gcsaToggle) {
+      gcsaToggle.disabled = !gcsaAvailable;
+      gcsaToggle.checked = gcsaAvailable && Boolean(gcsa.enabled);
+    }
+    if (gcsaRefresh) {
+      gcsaRefresh.hidden = !gcsaAvailable;
+      gcsaRefresh.disabled = Boolean(gcsa.loading);
+    }
+    if (gcsaMeta) {
+      if (!gcsaAvailable) {
+        gcsaMeta.textContent = t("需先登录 Aegis Link · 退出登录后自动停用", "Requires Aegis Link sign-in · Disabled when signed out");
+      } else {
+        const parts = [
+          typeof gcsa.count === "number" && gcsa.count > 0
+            ? t(`${gcsa.count} 条规则`, `${gcsa.count} rules`)
+            : t("等待门户下发规则", "Awaiting portal rule snapshot"),
+          gcsa.version ? gcsa.version : "",
+          gcsa.updatedAt ? gcsa.updatedAt : "",
+          gcsa.loading ? t("正在同步…", "Syncing…") : "",
+        ].filter(Boolean);
+        gcsaMeta.textContent = parts.join(" · ");
+      }
+    }
+  }
+
   function paint(state) {
     const mode = state.mode === "global" || state.mode === "auto" ? state.mode : "manual";
-    const autoSupported = Boolean(state.automaticSupported);
+    const autoSupported = state.automaticSupported !== false;
     autoOption.disabled = !autoSupported;
     autoOption.text = autoSupported
       ? t("自动", "Auto")
@@ -134,6 +236,7 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
     modes.disabled = state.status === "enterprise_managed";
     if (modes.value !== mode) modes.value = mode;
     switchManual.hidden = !state.offerSwitchToManual;
+    paintAutoControls(state, mode);
 
     if (state.skippedUnsafeReload) {
       hint.textContent = t(
@@ -154,19 +257,47 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
         "Managed by enterprise proxy policy · Website acceleration will not override administrator settings",
       );
     }
+    if (state.status === "region_checking") {
+      status.dataset.state = "connecting";
+      return t("正在检测网络环境以应用跨区规则…", "Detecting network environment for cross-region rules…");
+    }
+    if (state.status === "region_unknown") {
+      delete status.dataset.state;
+      return t(
+        "尚未确认网络环境 · 请重新检测或手动选择中国大陆 / 中国大陆以外",
+        "Network environment unconfirmed · Re-detect or choose Mainland China / Outside Mainland China manually",
+      );
+    }
+    if (state.status === "no_rules") {
+      delete status.dataset.state;
+      return t(
+        "未启用有效分流规则 · 当前使用原有连接",
+        "No automatic rule sources enabled · Using original connection",
+      );
+    }
     if (state.status === "signed_out") {
       status.dataset.state = "error";
-      return t(
-        "全局模式已阻断普通连接（未回退直连）· 请登录 Aegis Link 或切回手动",
-        "Global mode is blocking regular connections (no direct fallback) · Sign in to Aegis Link or switch to Manual",
-      );
+      return mode === "auto"
+        ? t(
+            "命中规则的网站已暂停连接（未回退直连），未命中网站保持直连 · 请登录 Aegis Link 或切回手动",
+            "Matched sites are blocked without direct fallback while unmatched sites connect directly · Sign in to Aegis Link or switch to Manual",
+          )
+        : t(
+            "全局模式已阻断普通连接（未回退直连）· 请登录 Aegis Link 或切回手动",
+            "Global mode is blocking regular connections (no direct fallback) · Sign in to Aegis Link or switch to Manual",
+          );
     }
     if (state.status === "no_nodes") {
       status.dataset.state = "error";
-      return t(
-        "全局模式已阻断普通连接（未回退直连）· 当前账号暂无可用额度或服务，请续期或切回手动",
-        "Global mode is blocking regular connections (no direct fallback) · No active quota or service is available. Renew or switch to Manual",
-      );
+      return mode === "auto"
+        ? t(
+            "命中规则的网站已暂停连接（未回退直连）· 当前账号暂无可用额度或服务，请续期或切回手动",
+            "Matched sites are blocked (no direct fallback) · No active quota or service. Renew or switch to Manual",
+          )
+        : t(
+            "全局模式已阻断普通连接（未回退直连）· 当前账号暂无可用额度或服务，请续期或切回手动",
+            "Global mode is blocking regular connections (no direct fallback) · No active quota or service is available. Renew or switch to Manual",
+          );
     }
     if (state.status === "unavailable") {
       status.dataset.state = "error";
@@ -183,7 +314,7 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
       status.dataset.state = "ready";
       return mode === "global"
         ? t("全局加速已就绪 · 服务自动维护连接", "Global acceleration ready · Connection managed automatically")
-        : t("自动加速已就绪 · 按规则智能分流", "Automatic acceleration ready · Routing by rules");
+        : t("自动加速已就绪 · 按跨区与双来源规则智能分流", "Automatic acceleration ready · Routing by cross-region and dual rule sources");
     }
     delete status.dataset.state;
     return t(
@@ -203,7 +334,9 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
       panel.hidden = false;
       const text = paint(state);
       if (status.textContent !== text) status.textContent = text;
-      timer = setTimeout(update, state.status === "connecting" ? 350 : 2500);
+      const fast = state.status === "connecting" || state.status === "region_checking" ||
+        state.communityRules?.updating || state.gcsaRules?.loading;
+      timer = setTimeout(update, fast ? 350 : 2500);
     } catch {
       if (seq !== sequence) return;
       status.dataset.state = "error";
@@ -222,6 +355,12 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
   document.addEventListener("visibilitychange", () => update(), { signal });
   modes.onchange = () => update({ mode: modes.value });
   switchManual.onclick = () => update({ switchToManual: true });
+  if (regionSelect) regionSelect.onchange = () => update({ regionChoice: regionSelect.value });
+  if (refreshRegion) refreshRegion.onclick = () => update({ refreshRegion: true });
+  if (communityToggle) communityToggle.onchange = () => update({ communityEnabled: communityToggle.checked });
+  if (communityRefresh) communityRefresh.onclick = () => update({ refreshCommunityRules: true });
+  if (gcsaToggle) gcsaToggle.onchange = () => update({ gcsaEnabled: gcsaToggle.checked });
+  if (gcsaRefresh) gcsaRefresh.onclick = () => update({ refreshGcsaRules: true });
   return (enabled) => {
     panelEnabled = Boolean(enabled);
     if (!panelEnabled) {

@@ -33,6 +33,14 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
   registry->RegisterDictionaryPref(prefs::kStrictHttpsProxyEndpoints);
   registry->RegisterStringPref(prefs::kWebsiteAccelerationMode, "manual");
   registry->RegisterListPref(prefs::kWebsiteOriginalConnectionSites);
+  registry->RegisterStringPref(prefs::kWebsiteAccelerationRegionSource, "auto");
+  registry->RegisterStringPref(prefs::kWebsiteAccelerationManualRegion, "");
+  registry->RegisterBooleanPref(
+      prefs::kWebsiteAccelerationCommunityRulesEnabled, true);
+  registry->RegisterBooleanPref(prefs::kWebsiteAccelerationGcsaRulesEnabled,
+                                true);
+  registry->RegisterDictionaryPref(
+      prefs::kWebsiteAccelerationCommunityRulesCache);
   registry->RegisterDictionaryPref(kMouseGesturesPref,
                                    GestureSettings::Defaults().ToValue());
   registry->RegisterBooleanPref(prefs::kTrackerBlockingEnabled, true);

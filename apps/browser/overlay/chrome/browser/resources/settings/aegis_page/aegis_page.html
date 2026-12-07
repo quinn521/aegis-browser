@@ -170,6 +170,38 @@
             <select class="aegis-select" id="accelMode"></select>
           </label>
         </div>
+        <div id="accelAutoControls" class="auto-controls" hidden>
+          <div class="region-row">
+            <label>
+              <span id="accelRegionLabel"></span>
+              <select class="aegis-select" id="accelRegion"></select>
+            </label>
+            <button type="button" class="settings-action" id="accelRefreshRegion"></button>
+          </div>
+          <p id="accelRegionStatus" class="accel-meta" role="status"></p>
+          <div class="rule-sources">
+            <div class="rule-source-card">
+              <label class="rule-toggle-row">
+                <span>
+                  <strong id="ruleCommunityTitle"></strong>
+                  <small id="ruleCommunityMeta"></small>
+                </span>
+                <input type="checkbox" id="ruleCommunityEnabled" />
+              </label>
+              <button type="button" class="settings-action" id="ruleCommunityRefresh"></button>
+            </div>
+            <div class="rule-source-card">
+              <label class="rule-toggle-row">
+                <span>
+                  <strong id="ruleGcsaTitle"></strong>
+                  <small id="ruleGcsaMeta"></small>
+                </span>
+                <input type="checkbox" id="ruleGcsaEnabled" />
+              </label>
+              <button type="button" class="settings-action" id="ruleGcsaRefresh"></button>
+            </div>
+          </div>
+        </div>
         <div class="connection">
           <p id="accelState" role="status"></p>
           <button type="button" class="settings-action" id="accelSwitchManual" hidden></button>
