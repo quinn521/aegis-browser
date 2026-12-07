@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import struct
 import subprocess  # nosec B404 - fixed /usr/bin/codesign verification with argument list.
 import sys
@@ -428,6 +429,17 @@ def _validate_framework_xray_manifest(
         raise ValueError("Bundled macOS Xray has no matching license and source record")
 
 
+def build_signing_requirement(identity, team):
+    if not isinstance(identity, str) or not re.fullmatch(r"[0-9A-Fa-f]{40}", identity):
+        raise ValueError("Invalid signing identity fingerprint")
+    if not isinstance(team, str) or not re.fullmatch(r"[A-Z0-9]{10}", team):
+        raise ValueError("Invalid signing team identifier")
+    return (
+        f'=anchor apple generic and certificate leaf = H"{identity.upper()}" '
+        f'and certificate leaf[subject.OU] = "{team}"'
+    )
+
+
 def verify_framework_xray_codesign(
     version_dir,
     binary,
@@ -674,11 +686,25 @@ def install_macos(
     source_output.write_bytes(read(root, "apps/browser/overlay/third_party/aegis_libtorrent/UPSTREAM_ROUTE_H.txt"))
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=["generate", "check", "install-macos", "verify-ipa"])
     parser.add_argument("artifact", type=Path, nargs="?")
-    args = parser.parse_args()
+    parser.add_argument("--allow-signed-xray", action="store_true",
+                        help="Accept a previously signed Helpers/xray after codesign provenance verification")
+    parser.add_argument("--signing-identity", default=None,
+                        help="40-hex leaf certificate SHA-1 fingerprint for --allow-signed-xray")
+    parser.add_argument("--signing-team", default=None,
+                        help="10-character Apple Team ID for --allow-signed-xray")
+    args = parser.parse_args(argv)
+    if args.operation != "install-macos" and (
+        args.allow_signed_xray or args.signing_identity is not None or args.signing_team is not None
+    ):
+        parser.error("Signed Xray options are only valid with install-macos")
+    if (args.signing_identity is None) != (args.signing_team is None):
+        parser.error("--signing-identity and --signing-team must be provided together")
+    if args.signing_identity is not None and not args.allow_signed_xray:
+        parser.error("--signing-identity and --signing-team require --allow-signed-xray")
     if args.operation == "generate":
         for platform, path in [("ios", IOS_OUTPUT), ("macos", MAC_OUTPUT)]:
             (ROOT / path).write_bytes(render(platform))
@@ -687,7 +713,17 @@ def main():
     elif args.artifact is None:
         parser.error("artifact is required")
     elif args.operation == "install-macos":
-        install_macos(args.artifact)
+        verifier = None
+        if args.allow_signed_xray and args.signing_identity is not None:
+            requirement = build_signing_requirement(args.signing_identity, args.signing_team)
+            verifier = lambda version_dir, binary: verify_framework_xray_codesign(
+                version_dir, binary, (requirement,)
+            )
+        install_macos(
+            args.artifact,
+            allow_signed_xray=args.allow_signed_xray,
+            signed_provenance_verifier=verifier,
+        )
     else:
         with zipfile.ZipFile(args.artifact) as archive:
             verify_ipa(archive)

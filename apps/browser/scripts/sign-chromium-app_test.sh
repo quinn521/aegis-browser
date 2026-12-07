@@ -64,6 +64,17 @@ if [[ " $* " == *" --verify "* ]]; then
         exit 1
       fi
       ;;
+    resign_presigned_xray)
+      # Simulate package.sh modifying outer Info.plist/notices while Helpers/xray
+      # and its Framework remain validly signed before re-signing.
+      if [[ "$*" == *"/Helpers/xray" || "$*" == *"Framework.framework" ]]; then
+        exit 0
+      elif [[ "$count" -gt 1 ]]; then
+        exit 0
+      else
+        exit 1
+      fi
+      ;;
     sibling_invalid)
       if [[ "$*" == *"Helper Sibling.app"* ]]; then exit 1; else exit 0; fi
       ;;
@@ -274,6 +285,38 @@ app_idx = next(i for i, c in enumerate(force_calls) if c.endswith("/Aegis Browse
 assert xray_idx < fw_idx < app_idx, (xray_idx, fw_idx, app_idx, force_calls)
 assert dylib_idx < fw_idx and helper_app_idx < fw_idx, (dylib_idx, helper_app_idx, fw_idx, force_calls)
 assert all(" --deep " not in f" {c} " for c in force_calls), force_calls
+PY
+
+# 模拟 package.sh 场景：外层 App 因写入 Info.plist/许可需重签，但 Helpers/xray 与 Framework
+# 已有受信任固定证书签名，sign-chromium-app.sh 应放行复签并更新 core-manifest.json。
+resign_root="$TEST_ROOT/resign_presigned_xray"
+mkdir -p "$resign_root"
+cp -R "$xray_app" "$resign_root/Aegis Browser.app"
+resign_app="$resign_root/Aegis Browser.app"
+resign_ver="$resign_app/Contents/Frameworks/Aegis Browser Framework.framework/Versions/158.0.8127.89"
+prev_sha="$(shasum -a 256 "$resign_ver/Helpers/xray" | awk '{print $1}')"
+export FAKE_CODESIGN_MODE=resign_presigned_xray
+export FAKE_CODESIGN_LOG="$resign_root/calls.log"
+export FAKE_CODESIGN_COUNT="$resign_root/count"
+export FAKE_SIBLING_SIGNED="$resign_root/sibling-signed"
+FAKE_MUTATE_XRAY=1 AEGIS_OWNED_CORE_LOCK_FOR_TEST="$xray_root/owned-core-lock.json" \
+  CODESIGN="$FAKE_CODESIGN" bash "$SCRIPT_DIR/sign-chromium-app.sh" "$resign_app" "$resign_root"
+python3 - "$resign_ver" "$xray_root/owned-core-lock.json" "$prev_sha" "$resign_root/calls.log" <<'PY'
+import hashlib, json
+from pathlib import Path
+import sys
+ver = Path(sys.argv[1])
+lock = json.loads(Path(sys.argv[2]).read_text())
+prev_sha = sys.argv[3]
+calls = Path(sys.argv[4]).read_text().splitlines()
+manifest = json.loads((ver / "Resources/AegisAccessCore/core-manifest.json").read_text())
+actual_sha = hashlib.sha256((ver / "Helpers/xray").read_bytes()).hexdigest()
+assert actual_sha != prev_sha
+assert manifest["binarySha256"] == actual_sha
+assert manifest["sourceArtifactSha256"] == lock["artifact"]["sha256"]
+verify_calls = [c for c in calls if " --verify " in f" {c} "]
+assert any(c.endswith("/Versions/158.0.8127.89/Helpers/xray") for c in verify_calls), verify_calls
+assert any(c.endswith("/Aegis Browser Framework.framework") for c in verify_calls), verify_calls
 PY
 
 # 未认证的替换 Mach-O 即使带手写匹配 manifest，也必须在签名前被拒绝，不得触发 codesign --force。

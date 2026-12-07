@@ -117,9 +117,21 @@ if not helpers:
 lock_path = Path(lock_override) if lock_override else (notices.ROOT / notices.MAC_CORE_LOCK)
 source_sha = json.loads(lock_path.read_bytes())["artifact"]["sha256"]
 if mode == "pre-sign":
+    def pre_sign_verifier(version_dir, binary):
+        requirements = (signing_requirement,)
+        if signing_requirement != notices.MAC_CORE_DEFAULT_BUILD_REQUIREMENT:
+            requirements = (signing_requirement, notices.MAC_CORE_DEFAULT_BUILD_REQUIREMENT)
+        notices.verify_framework_xray_codesign(
+            version_dir, binary, requirements, codesign_bin=cs_bin
+        )
     for version_dir, binary, manifest_path in helpers:
         notices.verify_framework_xray_helper(
-            version_dir, binary, manifest_path, source_sha, allow_signed=False
+            version_dir,
+            binary,
+            manifest_path,
+            source_sha,
+            allow_signed=True,
+            signed_provenance_verifier=pre_sign_verifier,
         )
 elif mode == "require-manifest":
     def verifier(version_dir, binary):

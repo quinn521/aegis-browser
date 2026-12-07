@@ -581,6 +581,83 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             with self.assertRaisesRegex(ValueError, "no authenticated signing provenance"):
                 notices.verify_framework_xray_helper(version_dir, binary, manifest_path, locked_sha, allow_signed=True)
 
+    def test_install_macos_cli_requires_opt_in_and_authenticates_signed_xray(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp) / "Aegis Browser.app"
+            version_dir = app / "Contents/Frameworks/Aegis Browser Framework.framework/Versions/158.0.8127.89"
+            (version_dir / "Helpers").mkdir(parents=True)
+            (version_dir / "Resources").mkdir(parents=True)
+            binary = version_dir / "Helpers/xray"
+            unsigned_bytes = b"\xcf\xfa\xed\xfe" + bytes(28) + b"cli-unsigned-xray"
+            source_sha = hashlib.sha256(unsigned_bytes).hexdigest()
+            signed_bytes = self._build_signed_macho64(b"cli-signed-xray")
+            binary.write_bytes(signed_bytes)
+            notices.seal_framework_xray_manifest(version_dir, source_sha)
+
+            real_read = notices.read
+            lock_path = f"{notices.MAC_CORE}/owned-core-lock.json"
+            inventory_path = f"{notices.ACCESS}/go-runtime.json"
+            lock = json.loads(real_read(notices.ROOT, lock_path))
+            lock["artifact"]["sha256"] = source_sha
+            fixture_lock = json.dumps(lock).encode()
+
+            def read_fixture(root, path):
+                if path == lock_path:
+                    return fixture_lock
+                if path == inventory_path:
+                    inventory = json.loads(real_read(root, path))
+                    inventory["macosLockSha256"] = hashlib.sha256(fixture_lock).hexdigest()
+                    return json.dumps(inventory).encode()
+                return real_read(root, path)
+
+            # Without --allow-signed-xray, CLI stays fail-closed on a signed helper.
+            with patch.object(notices, "read", side_effect=read_fixture):
+                with self.assertRaisesRegex(ValueError, "no matching license and source record"):
+                    notices.main(["install-macos", str(app)])
+
+            # With --allow-signed-xray, CLI authenticates using default build requirement.
+            captured = []
+
+            def fake_codesign(vd, b, requirements=None, **_kwargs):
+                captured.append((vd, b, requirements))
+
+            with patch.object(notices, "read", side_effect=read_fixture), \
+                    patch.object(notices, "verify_framework_xray_codesign", side_effect=fake_codesign):
+                notices.main(["install-macos", "--allow-signed-xray", str(app)])
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0][:2], (version_dir.resolve(), binary.resolve()))
+            self.assertIsNone(captured[0][2])
+
+            # With explicit local identity + team, CLI constructs anchored Apple requirement.
+            captured.clear()
+            identity = "a" * 40
+            team = "LOCALDEV01"
+            with patch.object(notices, "read", side_effect=read_fixture), \
+                    patch.object(notices, "verify_framework_xray_codesign", side_effect=fake_codesign):
+                notices.main([
+                    "install-macos", "--allow-signed-xray",
+                    "--signing-identity", identity, "--signing-team", team,
+                    str(app),
+                ])
+            self.assertEqual(
+                captured[0][2],
+                (f'=anchor apple generic and certificate leaf = H"{"A" * 40}" '
+                 f'and certificate leaf[subject.OU] = "{team}"',),
+            )
+
+            # Invalid CLI flag combinations and malformed signing parameters are rejected.
+            for bad_argv in (
+                ["check", "--allow-signed-xray"],
+                ["install-macos", "--signing-identity", identity, "--signing-team", team, str(app)],
+                ["install-macos", "--allow-signed-xray", "--signing-identity", identity, str(app)],
+            ):
+                with self.subTest(argv=bad_argv), self.assertRaises(SystemExit):
+                    notices.main(bad_argv)
+            with self.assertRaisesRegex(ValueError, "signing identity"):
+                notices.build_signing_requirement("not-hex", team)
+            with self.assertRaisesRegex(ValueError, "signing team"):
+                notices.build_signing_requirement(identity, "bad-team")
+
 
 if __name__ == "__main__":
     unittest.main()
