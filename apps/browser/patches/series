@@ -641,3 +641,4 @@
 0641-access-trim-mixed-query-url-padding.patch
 0642-feat-access-macos-in-bundle-helpers-xray.patch
 0643-fix-access-lockdown-fixed-https-to-dev-alpha.patch
+0644-feat-access-persist-site-binding-contract-and-core-id.patch

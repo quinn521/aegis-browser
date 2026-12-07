@@ -1,0 +1,160 @@
+From 0768aa874a4baf95a1e28770a4ea69b97c29aad7 Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 14:00:36 +0800
+Subject: [PATCH] feat(access): align shared site binding contract_version and
+ core_id across desktop and Android
+
+---
+ .../access_options_capability_test.cc         | 13 +++++-
+ .../access_route_planner_contract_test.h      | 41 +++++++++++++++++++
+ components/aegis_access/access_route_types.h  | 26 ++++++++++++
+ .../aegis_access/site_proxy_rule_group.cc     |  3 +-
+ .../aegis_access/site_proxy_rule_group.h      |  2 +
+ 5 files changed, 83 insertions(+), 2 deletions(-)
+
+diff --git a/components/aegis_access/access_options_capability_test.cc b/components/aegis_access/access_options_capability_test.cc
+index 6ecd3e400832e4f36d6c2f16f583c02f2d8291a0..415bc791404e78fbc5603298d3fabc53d113b1e7 100644
+--- a/components/aegis_access/access_options_capability_test.cc
++++ b/components/aegis_access/access_options_capability_test.cc
+@@ -16,7 +16,18 @@ int main() {
+   assert(!ChannelAllowsFixedHttpsProxy(ChannelNamespace::kBeta));
+   assert(!ChannelAllowsFixedHttpsProxy(ChannelNamespace::kRelease));
+   assert(!ChannelAllowsFixedHttpsProxy(ChannelNamespace::kInvalid));
+-  checks += 10;
++  assert(EvaluateSiteBindingCompatibility(kCurrentSiteBindingContractVersion,
++                                          kDefaultSiteBindingCoreId) ==
++         SiteBindingCompatibility::kCompatible);
++  assert(EvaluateSiteBindingCompatibility(0, "xray") ==
++         SiteBindingCompatibility::kRequiresRebindUnsupportedVersion);
++  assert(EvaluateSiteBindingCompatibility(2, "xray") ==
++         SiteBindingCompatibility::kRequiresRebindUnsupportedVersion);
++  assert(EvaluateSiteBindingCompatibility(1, "sing-box") ==
++         SiteBindingCompatibility::kRequiresRebindUnsupportedCore);
++  assert(EvaluateSiteBindingCompatibility(1, "") ==
++         SiteBindingCompatibility::kRequiresRebindUnsupportedCore);
++  checks += 15;
+   for (auto product : {AccessProductChannel::kUnknown, AccessProductChannel::kDebug,
+                        AccessProductChannel::kAlpha, AccessProductChannel::kBeta,
+                        AccessProductChannel::kStable}) {
+diff --git a/components/aegis_access/access_route_planner_contract_test.h b/components/aegis_access/access_route_planner_contract_test.h
+index 0ec34d7a49f2eeb1041041f61e5164f2b9fd9747..6cba8cae575ed6d957b92bb6110cd5139d149508 100644
+--- a/components/aegis_access/access_route_planner_contract_test.h
++++ b/components/aegis_access/access_route_planner_contract_test.h
+@@ -264,6 +264,47 @@ inline void RunSiteProxyRuleGroupContractTests(
+                 ValidMembers(AccessMode::kDirect),
+                 GroupValidationError::kInvalidGroup);
+ 
++  group = ValidGroup();
++  group.contract_version = 0;
++  ExpectUnknown(observer, "zero binding contract version", group,
++                ValidMembers(AccessMode::kProxy),
++                GroupValidationError::kInvalidGroup);
++
++  group = ValidGroup();
++  group.core_id.clear();
++  ExpectUnknown(observer, "empty binding core id", group,
++                ValidMembers(AccessMode::kProxy),
++                GroupValidationError::kInvalidGroup);
++
++  // Structural validation preserves future contract_version / core_id so
++  // storage can keep protection intent fail-closed; compatibility evaluation
++  // explicitly flags them as requiring rebind instead of falling back to Xray.
++  group = ValidGroup();
++  group.contract_version = 2;
++  ExpectGroup(observer, "future contract version structurally preserved",
++              TestOwner(), &group, ValidMembers(AccessMode::kProxy),
++              GroupPresence::kPresent, GroupSelection::kEnabled,
++              GroupValidationError::kNone);
++  observer.Expect(
++      EvaluateSiteBindingCompatibility(group.contract_version, group.core_id) ==
++          SiteBindingCompatibility::kRequiresRebindUnsupportedVersion,
++      "future contract version requires rebind");
++
++  group = ValidGroup();
++  group.core_id = "sing-box";
++  ExpectGroup(observer, "unknown core id structurally preserved", TestOwner(),
++              &group, ValidMembers(AccessMode::kProxy), GroupPresence::kPresent,
++              GroupSelection::kEnabled, GroupValidationError::kNone);
++  observer.Expect(
++      EvaluateSiteBindingCompatibility(group.contract_version, group.core_id) ==
++          SiteBindingCompatibility::kRequiresRebindUnsupportedCore,
++      "unknown core id requires rebind");
++  observer.Expect(
++      EvaluateSiteBindingCompatibility(kCurrentSiteBindingContractVersion,
++                                       kDefaultSiteBindingCoreId) ==
++          SiteBindingCompatibility::kCompatible,
++      "v1 xray binding compatible");
++
+   group = ValidGroup();
+   OwnershipKey other_owner = TestOwner();
+   other_owner.profile_token = "profile-other.example";
+diff --git a/components/aegis_access/access_route_types.h b/components/aegis_access/access_route_types.h
+index e7c82f2cbad198c48d58915c56cf6c34370d38e8..d702236c86819587af3082c46243c88461fac2b7 100644
+--- a/components/aegis_access/access_route_types.h
++++ b/components/aegis_access/access_route_types.h
+@@ -6,9 +6,35 @@
+ #include <cstdint>
+ #include <optional>
+ #include <string>
++#include <string_view>
+ 
+ namespace aegis_access {
+ 
++// First-wave site binding contract identity. Every persisted site binding
++// records its contract version and core id ("xray"). Unknown versions or core
++// ids stay fail-closed ("requires rebind") rather than falling back to Xray
++// or direct connections.
++inline constexpr uint32_t kCurrentSiteBindingContractVersion = 1;
++inline constexpr std::string_view kDefaultSiteBindingCoreId = "xray";
++
++enum class SiteBindingCompatibility {
++  kCompatible,
++  kRequiresRebindUnsupportedVersion,
++  kRequiresRebindUnsupportedCore,
++};
++
++inline SiteBindingCompatibility EvaluateSiteBindingCompatibility(
++    uint32_t contract_version,
++    std::string_view core_id) {
++  if (contract_version != kCurrentSiteBindingContractVersion) {
++    return SiteBindingCompatibility::kRequiresRebindUnsupportedVersion;
++  }
++  if (core_id != kDefaultSiteBindingCoreId) {
++    return SiteBindingCompatibility::kRequiresRebindUnsupportedCore;
++  }
++  return SiteBindingCompatibility::kCompatible;
++}
++
+ enum class ChannelNamespace {
+   kDev,
+   kAlpha,
+diff --git a/components/aegis_access/site_proxy_rule_group.cc b/components/aegis_access/site_proxy_rule_group.cc
+index dc2c0577c6a062262185686ec5e7a92eedb55e82..e3761db05681113320b1af533f2579811d9df893 100644
+--- a/components/aegis_access/site_proxy_rule_group.cc
++++ b/components/aegis_access/site_proxy_rule_group.cc
+@@ -58,7 +58,8 @@ GroupValidation ValidateSiteProxyRuleGroup(
+       !IsCompleteOwner(group->owner) || group->http_top_level_site.empty() ||
+       group->https_top_level_site.empty() ||
+       group->http_top_level_site == group->https_top_level_site ||
+-      group->revision == 0 || group->last_operation_sequence == 0) {
++      group->revision == 0 || group->last_operation_sequence == 0 ||
++      group->contract_version == 0 || group->core_id.empty()) {
+     return Unknown(GroupValidationError::kInvalidGroup);
+   }
+   if (!IsCompleteOwner(expected_owner) || group->owner != expected_owner) {
+diff --git a/components/aegis_access/site_proxy_rule_group.h b/components/aegis_access/site_proxy_rule_group.h
+index e7bf2e828f84fafab5d67a33ed92622cdc418d24..d0fe360580448b7c73f118e7df1d182c949f3e8a 100644
+--- a/components/aegis_access/site_proxy_rule_group.h
++++ b/components/aegis_access/site_proxy_rule_group.h
+@@ -36,6 +36,8 @@ struct SiteProxyRuleGroup {
+   uint64_t revision = 0;
+   uint64_t last_operation_sequence = 0;
+   bool website_context = false;
++  uint32_t contract_version = kCurrentSiteBindingContractVersion;
++  std::string core_id = std::string(kDefaultSiteBindingCoreId);
+ 
+   friend bool operator==(const SiteProxyRuleGroup&,
+                          const SiteProxyRuleGroup&) = default;
+-- 
+2.54.0 (Apple Git-157)
+

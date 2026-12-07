@@ -1565,9 +1565,16 @@ class AccessStrictSiteProxyBrowserTest
     ASSERT_TRUE(bound.Wait());
     const auto& pins =
         profile->GetPrefs()->GetDict(aegis::prefs::kStrictSiteProxyNodes);
-    const std::string* group = pins.FindString(kProtected);
+    const auto* binding = pins.FindDict(kProtected);
+    ASSERT_TRUE(binding);
+    const std::string* group = binding->FindString("group");
     ASSERT_TRUE(group);
     ASSERT_TRUE(group->starts_with("fixed-https:"));
+    EXPECT_EQ(binding->FindInt("contract_version"),
+              static_cast<int>(aegis_access::kCurrentSiteBindingContractVersion));
+    ASSERT_TRUE(binding->FindString("core_id"));
+    EXPECT_EQ(*binding->FindString("core_id"),
+              aegis_access::kDefaultSiteBindingCoreId);
     ASSERT_FALSE(pins.Find(kSibling));
     const auto snapshot =
         AccessServiceCoordinator::Get(profile)->ReadCommittedSnapshot(

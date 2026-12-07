@@ -62,8 +62,11 @@
 #include "base/test/simple_test_tick_clock.h"
 #include "base/test/task_environment.h"
 #include "base/uuid.h"
+#include "base/values.h"
 #include "chrome/browser/aegis/access/access_options_service.h"
+#include "chrome/common/aegis/pref_names.h"
 #include "components/aegis_access/access_test_node_test_fixture.h"
+#include "components/prefs/scoped_user_pref_update.h"
 #endif
 
 namespace aegis::access {
@@ -677,6 +680,69 @@ TEST_F(AccessFixedHttpsSiteProductTest,
     EXPECT_TRUE(bubble_->SetStrictSiteProxy(host, std::nullopt, {}));
     EXPECT_FALSE(StrictSiteProxyGroupForUrl(profile_.get(), site));
   }
+}
+
+TEST_F(AccessFixedHttpsSiteProductTest,
+       StrictSitePinPersistsContractMetadataAndFailsClosedOnIncompatibleBinding) {
+  const AccessSiteHost host{"app.example.com"};
+  const GURL site("https://app.example.com/");
+
+  // Legacy plain string pins remain readable as v1/xray.
+  {
+    ScopedDictPrefUpdate pins(profile_->GetPrefs(),
+                              aegis::prefs::kStrictSiteProxyNodes);
+    pins->Set(host.value, "internal-test-profile:legacy-node");
+  }
+  EXPECT_EQ(StrictSiteProxyGroupForUrl(profile_.get(), site),
+            "internal-test-profile:legacy-node");
+
+  // Explicit v1/xray binding dict resolves cleanly.
+  {
+    ScopedDictPrefUpdate pins(profile_->GetPrefs(),
+                              aegis::prefs::kStrictSiteProxyNodes);
+    pins->Set(host.value,
+              base::DictValue()
+                  .Set("group", "internal-test-profile:v1-node")
+                  .Set("contract_version", 1)
+                  .Set("core_id", "xray"));
+  }
+  EXPECT_EQ(StrictSiteProxyGroupForUrl(profile_.get(), site),
+            "internal-test-profile:v1-node");
+  EXPECT_FALSE(bubble_->SnapshotForCommittedUrl(site).strict_requires_rebind);
+
+  // Unknown contract_version fails closed and marks rebind required.
+  {
+    ScopedDictPrefUpdate pins(profile_->GetPrefs(),
+                              aegis::prefs::kStrictSiteProxyNodes);
+    pins->Set(host.value,
+              base::DictValue()
+                  .Set("group", "internal-test-profile:v2-node")
+                  .Set("contract_version", 2)
+                  .Set("core_id", "xray"));
+  }
+  EXPECT_EQ(StrictSiteProxyGroupForUrl(profile_.get(), site),
+            "invalid-strict-site-binding");
+  EXPECT_TRUE(bubble_->SnapshotForCommittedUrl(site).strict_requires_rebind);
+  EXPECT_FALSE(bubble_->SnapshotForCommittedUrl(site).strict_binding_ready);
+
+  // Unknown core_id (e.g. future non-xray core) fails closed and never falls back to xray.
+  {
+    ScopedDictPrefUpdate pins(profile_->GetPrefs(),
+                              aegis::prefs::kStrictSiteProxyNodes);
+    pins->Set(host.value,
+              base::DictValue()
+                  .Set("group", "internal-test-profile:future-core")
+                  .Set("contract_version", 1)
+                  .Set("core_id", "sing-box"));
+  }
+  EXPECT_EQ(StrictSiteProxyGroupForUrl(profile_.get(), site),
+            "invalid-strict-site-binding");
+  EXPECT_TRUE(bubble_->SnapshotForCommittedUrl(site).strict_requires_rebind);
+  EXPECT_FALSE(bubble_->SnapshotForCommittedUrl(site).strict_binding_ready);
+
+  // Explicit user unbind clears the incompatible pin cleanly.
+  EXPECT_TRUE(bubble_->SetStrictSiteProxy(host, std::nullopt, {}));
+  EXPECT_FALSE(StrictSiteProxyGroupForUrl(profile_.get(), site));
 }
 
 class SavedProfileTestVault final : public AccessTestNodeVaultMac::Backend {

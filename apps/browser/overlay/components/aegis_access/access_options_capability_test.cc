@@ -16,7 +16,18 @@ int main() {
   assert(!ChannelAllowsFixedHttpsProxy(ChannelNamespace::kBeta));
   assert(!ChannelAllowsFixedHttpsProxy(ChannelNamespace::kRelease));
   assert(!ChannelAllowsFixedHttpsProxy(ChannelNamespace::kInvalid));
-  checks += 10;
+  assert(EvaluateSiteBindingCompatibility(kCurrentSiteBindingContractVersion,
+                                          kDefaultSiteBindingCoreId) ==
+         SiteBindingCompatibility::kCompatible);
+  assert(EvaluateSiteBindingCompatibility(0, "xray") ==
+         SiteBindingCompatibility::kRequiresRebindUnsupportedVersion);
+  assert(EvaluateSiteBindingCompatibility(2, "xray") ==
+         SiteBindingCompatibility::kRequiresRebindUnsupportedVersion);
+  assert(EvaluateSiteBindingCompatibility(1, "sing-box") ==
+         SiteBindingCompatibility::kRequiresRebindUnsupportedCore);
+  assert(EvaluateSiteBindingCompatibility(1, "") ==
+         SiteBindingCompatibility::kRequiresRebindUnsupportedCore);
+  checks += 15;
   for (auto product : {AccessProductChannel::kUnknown, AccessProductChannel::kDebug,
                        AccessProductChannel::kAlpha, AccessProductChannel::kBeta,
                        AccessProductChannel::kStable}) {
