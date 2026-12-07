@@ -131,7 +131,7 @@ index 6e4922f3b4a5414a275f9e131895aab1550ff067..2c91885f016da76df54322c91122bb45
  // Unrecognized builds keep the production logging baseline.
  constexpr std::string_view DefaultCoreLogLevelForBuild(
 diff --git a/chrome/browser/aegis/access/access_network_context_transport.cc b/chrome/browser/aegis/access/access_network_context_transport.cc
-index f0dcc3253ad0dd42269dd71ab2d3935d0f693bd5..67b4aecfd2940239d02cb4269086acad69782fb2 100644
+index 578347a1378b088ae6ca3290f6800e5c5afaac1e..f0ba5536d756388b4f86f04528bd55fe7e145286 100644
 --- a/chrome/browser/aegis/access/access_network_context_transport.cc
 +++ b/chrome/browser/aegis/access/access_network_context_transport.cc
 @@ -16,6 +16,7 @@
@@ -142,7 +142,7 @@ index f0dcc3253ad0dd42269dd71ab2d3935d0f693bd5..67b4aecfd2940239d02cb4269086acad
  #include "chrome/browser/aegis/aegis_profile_support.h"
  #include "chrome/browser/profiles/profile.h"
  #include "mojo/public/cpp/bindings/callback_helpers.h"
-@@ -423,6 +424,11 @@ bool AccessNetworkContextTransport::RegisterPreparedProxy(
+@@ -436,6 +437,11 @@ bool AccessNetworkContextTransport::RegisterPreparedProxy(
    const auto& g = endpoint.generations;
    using Transport = aegis_access::RegisteredProxyTransport;
    const bool fixed_https = endpoint.transport == Transport::kHttps;
@@ -154,7 +154,7 @@ index f0dcc3253ad0dd42269dd71ab2d3935d0f693bd5..67b4aecfd2940239d02cb4269086acad
    if (!OwnsConfiguredPartition(endpoint.owner) || !entry.HasValidAdmission() ||
        endpoint.proxy_group_id.empty() || endpoint.registration_id.empty() ||
        !g.policy_generation || !g.identity_generation || !g.selection_generation ||
-@@ -623,6 +629,8 @@ bool AccessNetworkContextTransport::HasAcknowledgedTestListener(
+@@ -636,6 +642,8 @@ bool AccessNetworkContextTransport::HasAcknowledgedTestListener(
  bool AccessNetworkContextTransport::HasAcknowledgedFixedHttpsProxy(
      const aegis_access::RegisteredProxyEndpoint& endpoint) const {
    if (endpoint.transport != aegis_access::RegisteredProxyTransport::kHttps ||
@@ -417,10 +417,10 @@ index bd376c046d4c3de7b482ba97f2ed181f9207164a..6b55cc0b3bd08a350fd168b9a68ee918
   public:
    using Rows = std::map<std::pair<std::string, std::string>, std::string>;
 diff --git a/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc b/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc
-index 8b56b3f752df73f8e1a62c90455f8dbd07fe073b..f4e5ee753461293ae319316b429f6a38577b9ce8 100644
+index 4862e3efd7a271e39fd28b121b8ce3f76dd6e481..c8f02c4974841fa7fe9f1912c9be3bbe59a701c3 100644
 --- a/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc
 +++ b/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc
-@@ -605,20 +605,27 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
+@@ -799,20 +799,27 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
        const aegis::access::AccessSiteProxyBubbleSnapshot& snap) {
      if (!browser_->GetProfile()->IsRegularProfile()) return;
      const bool enabled = snap.strict_group.has_value();
@@ -454,7 +454,7 @@ index 8b56b3f752df73f8e1a62c90455f8dbd07fe073b..f4e5ee753461293ae319316b429f6a38
        auto field = std::make_unique<views::Textfield>();
        const auto title = Copy(u"HTTPS 代理地址", u"HTTPS proxy address", u"HTTPS 代理位址");
        field->GetViewAccessibility().SetName(title);
-@@ -644,7 +651,12 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
+@@ -838,7 +845,12 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
                             base::UTF8ToUTF16(id));
      }
      if (enabled) {
@@ -468,7 +468,7 @@ index 8b56b3f752df73f8e1a62c90455f8dbd07fe073b..f4e5ee753461293ae319316b429f6a38
          AddLabel(parent, Copy(u"上次经指定节点连接失败，请求已阻止。",
                                u"The last connection through this node failed. The request was blocked.",
                                u"上次經指定節點連線失敗，請求已阻止。"));
-@@ -661,7 +673,8 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
+@@ -855,7 +867,8 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
    }
  
    void SaveFixedHttpsProxy() {

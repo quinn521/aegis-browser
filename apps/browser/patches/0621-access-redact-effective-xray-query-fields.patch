@@ -1381,10 +1381,10 @@ index 43d2fd56c1a509cda0afe643c7ba1688e1adc85f..731c4ffe3a4f310c21ec04566f6375dc
    CoreLogFramer framer;
    std::vector<std::string> accepted;
 diff --git a/chrome/browser/aegis/access/access_local_core_manager.cc b/chrome/browser/aegis/access/access_local_core_manager.cc
-index 6655c13711d57270e4e29e7af578a7f4104acbdf..df866055c937b095469cd006c45aba72a227bb76 100644
+index 090ac60e4474bc3c5c3587e56bc68746cea3c058..56968b2ce42378152d939f078eb5c0e1208207d7 100644
 --- a/chrome/browser/aegis/access/access_local_core_manager.cc
 +++ b/chrome/browser/aegis/access/access_local_core_manager.cc
-@@ -194,37 +194,6 @@ constexpr auto kInternalCanaryAnnotation = net::DefineNetworkTrafficAnnotation(
+@@ -197,37 +197,6 @@ constexpr auto kInternalCanaryAnnotation = net::DefineNetworkTrafficAnnotation(
          policy_exception_justification: "Explicit internal test Profile validation."
        })");
  std::string Token() { return base::Uuid::GenerateRandomV4().AsLowercaseString(); }
@@ -1422,7 +1422,7 @@ index 6655c13711d57270e4e29e7af578a7f4104acbdf..df866055c937b095469cd006c45aba72
  }  // namespace
  
  class AccessLocalCoreManager::ShutdownHandle
-@@ -568,10 +537,8 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
+@@ -617,10 +586,8 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
      std::string level = "none";
      protected_values_ = {user, password, registration_,
                           base::ToLowerASCII(base::Base64Encode(user + ":" + password))};
