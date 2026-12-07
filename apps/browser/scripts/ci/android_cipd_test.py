@@ -3623,14 +3623,15 @@ exec "$REAL_PYTHON" "$@"''',
     def test_fetch_prepares_proxy_under_lock_without_leasing_it_to_proxy(self):
         import fcntl
 
-        scripts = self.job / 'browser/scripts'
+        scripts = self.job / 'apps/browser/scripts'
         scripts.mkdir(parents=True)
         source_scripts = Path(cipd.__file__).resolve().parents[1]
         for script in ('fetch-chromium.sh', 'fetch-chromium-detached.sh', 'common.sh',
-                       'rotate-android-checkout.sh', 'build-android.sh', 'package-android.sh'):
+                       'rotate-android-checkout.sh', 'build-android.sh', 'package-android.sh',
+                       'release-contract.py', 'verify-build-source.py'):
             shutil.copy(source_scripts / script, scripts / script)
         (scripts / 'ci').mkdir()
-        for module in ('android_apk.py', 'android_cipd.py', 'gclient_sync.py'):
+        for module in ('android_apk.py', 'android_cipd.py', 'candidate.py', 'gclient_sync.py'):
             shutil.copy(source_scripts / 'ci' / module, scripts / 'ci')
         with self.deps.open('a') as stream:
             stream.write('\n# infra/3pp/tools/gperf/${{platform}}\n')
@@ -3961,9 +3962,27 @@ PYTHON"""),
                 subprocess.run(['git', '-C', str(mirror), 'tag', android_version], check=True)
                 pins = product / 'ci-pins/android.json'
                 pins.parent.mkdir()
-                pins.write_text(json.dumps({'commit': android_commit, 'version': android_version}))
+                pins.write_text(json.dumps({'commit': android_commit, 'version': android_version,
+                                            'patchDirectory': 'patches-android'}))
+                (product / 'args').mkdir()
+                (product / 'args/aegis-android.gn').write_text(
+                    'android_override_version_name = "Ver 7.5 (346)"\n'
+                    'android_override_version_code = "2007000346"\n', encoding='utf-8')
+                android_patches = product / 'patches-android'
+                android_patches.mkdir()
+                (android_patches / 'series').write_text('0001-fixture-version.patch\n', encoding='utf-8')
+                (android_patches / '0001-fixture-version.patch').write_text(
+                    'diff --git a/chrome/browser/ui/webui/help/aegis_github_update.h '
+                    'b/chrome/browser/ui/webui/help/aegis_github_update.h\n'
+                    'new file mode 100644\n'
+                    '--- /dev/null\n'
+                    '+++ b/chrome/browser/ui/webui/help/aegis_github_update.h\n'
+                    '@@ -0,0 +1,2 @@\n'
+                    '+constexpr char kProductVersion[] = "7.5.0.346";\n'
+                    '+// Ver 7.5 (346)\n', encoding='utf-8')
                 subprocess.run(['git', 'init', '-q', str(product)], check=True)
-                subprocess.run(['git', '-C', str(product), 'add', 'ci-pins/android.json'], check=True)
+                subprocess.run(['git', '-C', str(product), 'add', 'ci-pins/android.json',
+                                'args/aegis-android.gn', 'patches-android'], check=True)
                 subprocess.run([*git_identity, '-C', str(product), 'commit', '-qm', 'Pin Android'], check=True)
                 pins.write_text('{}')
                 cold = self.job / 'cold-android'

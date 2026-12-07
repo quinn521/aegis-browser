@@ -280,6 +280,120 @@ TEST_F(AccessNetworkContextStateTest, WebSocketGrantBindsDocumentNodeAndRevocati
   EXPECT_FALSE(owner_->CreateWebSocketRoute(*grant, target, isolation));
 }
 
+TEST_F(AccessNetworkContextStateTest, WebSocketRouteEnforcesStrictFixedHttpsAndRevocation) {
+  auto snapshot = Snapshot();
+  snapshot->sequence = 2;
+  snapshot->common_generations->policy_generation = 2;
+  auto& endpoint = *snapshot->endpoints.front();
+  endpoint.transport = mojom::AegisAccessProxyTransport::kHttps;
+  endpoint.proxy_group_id = net::FixedHttpsProxyGroup("127.0.0.1", endpoint.port).value();
+  endpoint.registration_id = "fixed-registration";
+  endpoint.listener_binding.reset();
+  auto http_endpoint = mojom::AegisAccessProxyEndpoint::New();
+  http_endpoint->proxy_group_id = "local-http-group";
+  http_endpoint->registration_id = "local-http-registration";
+  http_endpoint->selection_generation = 1;
+  http_endpoint->canonical_host = "127.0.0.1";
+  http_endpoint->port = server_.port();
+  http_endpoint->transport = mojom::AegisAccessProxyTransport::kHttp;
+  http_endpoint->credentials = net::AuthCredentials(u"local-user", u"local-secret");
+  snapshot->endpoints.push_back(std::move(http_endpoint));
+  auto& rule = *snapshot->rules.front();
+  rule.rule_id = "strict-site:secure.page.test:https";
+  rule.destination_host = "secure.page.test";
+  rule.top_level_site = "https://page.test";
+  rule.scope = mojom::AegisAccessRuleScope::kSite;
+  rule.schemes = {mojom::AegisAccessScheme::kWss};
+  rule.proxy_group_id = endpoint.proxy_group_id;
+  auto non_fixed_rule = rule.Clone();
+  non_fixed_rule->rule_id = "strict-site:local.page.test:https";
+  non_fixed_rule->destination_host = "local.page.test";
+  non_fixed_rule->proxy_group_id = "local-http-group";
+  snapshot->rules.push_back(std::move(non_fixed_rule));
+  ASSERT_TRUE(owner_->Install(*snapshot));
+
+  const GURL target("wss://chat.test/ws");
+  const auto page = url::Origin::Create(GURL("https://secure.page.test"));
+  const auto isolation = net::IsolationInfo::CreateForInternalRequest(page);
+  std::vector<mojo::PendingRemote<mojom::AegisAccessWebSocketControl>> controls;
+  auto make_route = [&](const url::Origin& source_origin,
+                        const std::string& registration_id,
+                        bool with_control = true) {
+    auto route = mojom::AegisAccessWebSocketRoute::New();
+    route->binding = mojom::AegisAccessFactoryBinding::New();
+    route->binding->owner = snapshot->owner.Clone();
+    route->binding->incarnation = snapshot->incarnation;
+    route->binding->attribution = mojom::AegisAccessAttribution::kDocument;
+    route->binding->document_token = "trusted-document";
+    route->binding->top_frame_site = net::SchemefulSite(source_origin).GetURL();
+    route->envelope = mojom::AegisAccessRequestEnvelope::New();
+    route->envelope->target = target;
+    route->envelope->method = "GET";
+    route->envelope->request_token = "strict-route-socket";
+    route->envelope->incarnation = snapshot->incarnation;
+    route->envelope->required_proxy_source = source_origin.GetURL();
+    route->envelope->registration_id = registration_id;
+    route->envelope->generations = mojom::AegisAccessGenerations::New(2, 1, 1, 1, 1);
+    if (with_control) {
+      mojo::PendingRemote<mojom::AegisAccessWebSocketControl> control_remote;
+      route->control = control_remote.InitWithNewPipeAndPassReceiver();
+      controls.push_back(std::move(control_remote));
+    }
+    return route;
+  };
+
+  int net_error = net::OK;
+  auto valid_route = make_route(page, endpoint.registration_id);
+  auto state = owner_->CreateWebSocketRoute(*valid_route, target, isolation, &net_error);
+  ASSERT_TRUE(state);
+  EXPECT_EQ(net_error, net::OK);
+  EXPECT_TRUE(state->uses_fixed_https_route());
+  EXPECT_TRUE(state->requires_site_proxy());
+  ASSERT_TRUE(state->BeginSend(target, "GET", false).route);
+
+  // Reject mismatched isolation top_frame_origin.
+  net_error = net::OK;
+  auto mismatch_route = make_route(page, endpoint.registration_id);
+  EXPECT_FALSE(owner_->CreateWebSocketRoute(
+      *mismatch_route, target,
+      net::IsolationInfo::CreateForInternalRequest(
+          url::Origin::Create(GURL("https://another.test"))),
+      &net_error));
+  EXPECT_EQ(net_error, net::ERR_BLOCKED_BY_CLIENT);
+
+  // Reject missing control receiver and empty registration_id for strict sites.
+  net_error = net::OK;
+  auto no_control = make_route(page, endpoint.registration_id, /*with_control=*/false);
+  EXPECT_FALSE(owner_->CreateWebSocketRoute(*no_control, target, isolation, &net_error));
+  EXPECT_EQ(net_error, net::ERR_BLOCKED_BY_CLIENT);
+
+  net_error = net::OK;
+  auto empty_reg = make_route(page, "");
+  EXPECT_FALSE(owner_->CreateWebSocketRoute(*empty_reg, target, isolation, &net_error));
+  EXPECT_EQ(net_error, net::ERR_BLOCKED_BY_CLIENT);
+
+  // Reject a non-fixed-https proxy group when required_proxy_source is set.
+  const auto local_page = url::Origin::Create(GURL("https://local.page.test"));
+  net_error = net::OK;
+  auto non_fixed = make_route(local_page, "local-http-registration");
+  EXPECT_FALSE(owner_->CreateWebSocketRoute(
+      *non_fixed, target,
+      net::IsolationInfo::CreateForInternalRequest(local_page), &net_error));
+  EXPECT_EQ(net_error, net::ERR_BLOCKED_BY_CLIENT);
+
+  // Revoking the strict rule immediately marks the route non-live and notifies observers.
+  int revoked = 0;
+  auto subscription = state->ObserveRegistrationRevocation(
+      base::BindRepeating([](int* count) { ++*count; }, &revoked));
+  snapshot->rules.erase(snapshot->rules.begin());
+  ++snapshot->sequence;
+  ++snapshot->common_generations->policy_generation;
+  ASSERT_TRUE(owner_->Install(*snapshot));
+  EXPECT_FALSE(state->IsCurrentRouteLive());
+  environment_.RunUntilIdle();
+  EXPECT_EQ(revoked, 1);
+}
+
 #if BUILDFLAG(ENABLE_REPORTING)
 TEST_F(AccessNetworkContextStateTest, DisablesOnlyReportsFromProtectedDocument) {
   const auto strict_source = base::UnguessableToken::Create();
