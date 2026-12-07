@@ -22,7 +22,7 @@
 #include "base/values.h"
 #include "build/branding_buildflags.h"
 #include "build/build_config.h"
-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
 #include "chrome/browser/ui/webui/aegis/link_account_handler.h"
 #endif
 #include "chrome/browser/browser_features.h"
@@ -303,9 +303,9 @@ SettingsUI::SettingsUI(content::WebUI* web_ui)
   html_source->AddString("aegisAiDescription", chinese ? (traditional ? "助手、摘要、共用連線與模型池" : "助手、摘要、共用连接与模型池") : "Assistant, summaries, shared connection and model pool");
   html_source->AddString("aegisDownloadsDescription", chinese ? (traditional ? "並行下載策略與種子新任務預設值" : "并行下载策略与种子新任务默认值") : "Parallel download policy and torrent task defaults");
   html_source->AddString("aegisToolsDescription", chinese ? (traditional ? "本機 AI 工具連線、權限與連線狀態" : "本机 AI 工具连接、权限与连接状态") : "Local AI tool access, permissions and connection status");
-  // 代理功能由 Windows x64 的本地订阅服务提供；普通设置搜索不发起账号请求。
-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
-  const bool proxy_available = profile->IsRegularProfile() && !profile->IsOffTheRecord();
+  // Windows x64 提供本地订阅代理页；macOS (DEV/Alpha/Beta) 提供只读账号与额度视图（屏蔽节点调度）。
+#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
+  const bool proxy_available = LinkAccountHandler::IsQuotaPageAvailable(profile);
   html_source->AddBoolean("aegisProxyAvailable", proxy_available);
   if (proxy_available)
     web_ui->AddMessageHandler(std::make_unique<LinkAccountHandler>());
@@ -313,7 +313,11 @@ SettingsUI::SettingsUI(content::WebUI* web_ui)
   html_source->AddBoolean("aegisProxyAvailable", false);
 #endif
   html_source->AddString("aegisScriptsTitle", chinese ? (traditional ? "使用者腳本管理員" : "用户脚本管理器") : "User script manager");
+#if BUILDFLAG(IS_MAC)
+  html_source->AddString("aegisProxyTitle", chinese ? (traditional ? "帳號與額度" : "账号与额度") : "Account and quota");
+#else
   html_source->AddString("aegisProxyTitle", chinese ? (traditional ? "代理設定" : "代理设置") : "Proxy settings");
+#endif
   html_source->AddString("aegisEnhancementsTitle", chinese ? (traditional ? "網站增強與腳本" : "网站增强与脚本") : "Website enhancements and scripts");
   html_source->AddString("aegisReadingTitle", chinese ? (traditional ? "閱讀與 Markdown" : "阅读与 Markdown") : "Reading and Markdown");
   html_source->AddString("aegisGesturesTitle", chinese ? (traditional ? "滑鼠手勢" : "鼠标手势") : "Mouse gestures");

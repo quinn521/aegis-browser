@@ -1,7 +1,12 @@
 // 代理页只选择普通资料的模式，不能创建网站规则或把旧会话结果带给新用户。
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { planDetails, proxyPanel } from "../overlay/chrome/browser/resources/aegis/account_proxy.js";
+import {
+  formatQuotaBytes,
+  planDetails,
+  proxyPanel,
+  quotaDetails,
+} from "../overlay/chrome/browser/resources/aegis/account_proxy.js";
 
 test("节点与模式独立写入，失去订阅和换号会移除旧节点", async (t) => {
   const fields = new Map(
@@ -123,4 +128,65 @@ test("独立显示当前套餐和节点可用性", () => {
     active: false, status: "订阅已到期", details: "",
   });
   assert.equal(planDetails({ state: "no_period" }, true).status, "暂无有效订阅");
+});
+
+test("已用与剩余流量常驻展示：门户缺省或不一致时回退占位符，大整数精确换算", () => {
+  assert.deepEqual(quotaDetails({ state: "active", plan: "Pro" }), {
+    used: "—",
+    remaining: "—",
+    quota: "—",
+  });
+  assert.deepEqual(
+    quotaDetails({
+      quotaBytes: "107374182400",
+      usedBytes: "1073741824",
+      remainingBytes: "106300440576",
+    }),
+    {
+      used: "1.00 GiB",
+      remaining: "99.00 GiB",
+      quota: "100.00 GiB",
+    },
+  );
+  // 超出 Number.MAX_SAFE_INTEGER 的精确十进制计数。
+  assert.deepEqual(
+    quotaDetails({
+      quotaBytes: "9007199254741037",
+      usedBytes: "9007199254740997",
+      remainingBytes: "40",
+    }),
+    {
+      used: "8.00 PiB",
+      remaining: "40 B",
+      quota: "8.00 PiB",
+    },
+  );
+  // 超额耗尽时剩余为 0。
+  assert.deepEqual(
+    quotaDetails({
+      quotaBytes: "1024",
+      usedBytes: "2048",
+      remainingBytes: "0",
+    }),
+    {
+      used: "2.00 KiB",
+      remaining: "0 B",
+      quota: "1.00 KiB",
+    },
+  );
+  // remaining != max(0, quota - used) 或非规范十进制一律整组丢弃显示「—」。
+  for (const invalid of [
+    { quotaBytes: "100", usedBytes: "20", remainingBytes: "79" },
+    { quotaBytes: "0100", usedBytes: "20", remainingBytes: "80" },
+    { quotaBytes: "100", usedBytes: "-1", remainingBytes: "101" },
+    { quotaBytes: "100", usedBytes: "20" },
+  ]) {
+    assert.deepEqual(quotaDetails(invalid), {
+      used: "—",
+      remaining: "—",
+      quota: "—",
+    });
+  }
+  assert.equal(formatQuotaBytes("0"), "0 B");
+  assert.equal(formatQuotaBytes(null), "—");
 });

@@ -1,0 +1,326 @@
+// Copyright 2026 GCSA
+#include "chrome/browser/ui/webui/aegis/link_account_core.h"
+
+#include <memory>
+#include <optional>
+#include <utility>
+
+#include "base/functional/bind.h"
+#include "base/json/json_reader.h"
+#include "base/memory/raw_ptr.h"
+#include "base/supports_user_data.h"
+#include "base/timer/timer.h"
+#include "build/build_config.h"
+#include "chrome/browser/aegis/access/access_build_channel.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
+#include "chrome/common/aegis/link_account.h"
+#include "components/prefs/pref_service.h"
+#include "content/public/browser/storage_partition.h"
+#include "mojo/public/cpp/bindings/receiver.h"
+#include "net/base/isolation_info.h"
+#include "net/base/load_flags.h"
+#include "net/cookies/cookie_change_dispatcher.h"
+#include "net/traffic_annotation/network_traffic_annotation.h"
+#include "services/network/public/cpp/resource_request.h"
+#include "services/network/public/cpp/simple_url_loader.h"
+#include "services/network/public/mojom/cookie_manager.mojom.h"
+#include "services/network/public/mojom/url_response_head.mojom.h"
+#include "url/gurl.h"
+#include "url/origin.h"
+
+namespace aegis::link {
+namespace {
+
+const char kAccountCoreKey[] = "aegis.link.account_core";
+
+std::string Field(const base::DictValue& row, std::string_view key) {
+  const auto* value = row.FindString(key);
+  return value ? *value : std::string();
+}
+
+std::optional<std::string_view> OptionalField(const base::DictValue& row,
+                                              std::string_view key) {
+  const auto* value = row.FindString(key);
+  if (!value) {
+    return std::nullopt;
+  }
+  return std::string_view(*value);
+}
+
+aegis_access::PortalProxyNodeInput ToNodeInput(const base::DictValue& row) {
+  const auto* short_id = row.FindString("short_id");
+  return aegis_access::PortalProxyNodeInput{
+      .id = Field(row, "id"),
+      .name = Field(row, "name"),
+      .host = Field(row, "host"),
+      .port = row.FindInt("port").value_or(0),
+      .server_name = Field(row, "server_name"),
+      .public_key = Field(row, "public_key"),
+      .has_short_id = short_id != nullptr,
+      .short_id = short_id ? *short_id : std::string(),
+      .uuid = Field(row, "uuid"),
+  };
+}
+
+class AccountCore final : public base::SupportsUserData::Data,
+                          public network::mojom::CookieChangeListener {
+ public:
+  explicit AccountCore(Profile* profile) : profile_(profile) {}
+
+  void Bind(const std::string& account) {
+    const std::string admitted =
+        IsAccountAccelerationAdmitted(profile_) ? account : std::string();
+    if (account_ == admitted) {
+      return;
+    }
+    ++generation_;
+    timer_.Stop();
+    listener_.reset();
+    loader_.reset();
+    nodes_.clear();
+    failed_ = false;
+    account_ = admitted;
+    if (account_.empty()) {
+      observers_.Notify();
+      return;
+    }
+    profile_->GetDefaultStoragePartition()
+        ->GetCookieManagerForBrowserProcess()
+        ->AddCookieChangeListener(portal_, std::nullopt,
+                                  listener_.BindNewPipeAndPassRemote());
+    listener_.set_disconnect_handler(
+        base::BindOnce(&AccountCore::RevokeSession, base::Unretained(this)));
+    Refresh();
+    observers_.Notify();
+  }
+
+  const std::string& account() const { return account_; }
+
+  AccountCatalogSnapshot Snapshot() const {
+    return AccountCatalogSnapshot{
+        .account_id = account_,
+        .generation = generation_,
+        .loading = loader_ != nullptr,
+        .failed = failed_,
+        .nodes = nodes_,
+    };
+  }
+
+  base::CallbackListSubscription AddObserver(base::RepeatingClosure observer) {
+    return observers_.Add(std::move(observer));
+  }
+
+ private:
+  void RevokeSession() {
+    const bool had_account = !account_.empty();
+    Bind(std::string());
+    if (had_account && profile_->GetPrefs()) {
+      profile_->GetPrefs()->ClearPref(kEmail);
+      profile_->GetPrefs()->ClearPref(kDisplayName);
+    }
+  }
+
+  void OnCookieChange(const net::CookieChangeInfo& change) override {
+    using Cause = net::CookieChangeCause;
+    if (change.cause == Cause::OVERWRITE ||
+        change.cause == Cause::INSERTED_NO_CHANGE_OVERWRITE ||
+        change.cause == Cause::INSERTED_NO_VALUE_CHANGE_OVERWRITE) {
+      return;
+    }
+    if (change.cookie.Name() == "aegis_dev_user" ||
+        change.cookie.Name() == "__Host-aegis_user") {
+      RevokeSession();
+    }
+  }
+
+  std::unique_ptr<network::ResourceRequest> BuildCatalogRequest() const {
+    auto request = std::make_unique<network::ResourceRequest>();
+    const auto origin = url::Origin::Create(portal_);
+    request->url = portal_.Resolve("/api/v1/me/browser-proxies");
+    request->headers.SetHeader("X-Aegis-Browser-Account", account_);
+    request->load_flags = net::LOAD_DISABLE_CACHE;
+    request->redirect_mode = network::mojom::RedirectMode::kError;
+    request->credentials_mode = network::mojom::CredentialsMode::kInclude;
+    request->request_initiator = origin;
+    request->site_for_cookies = net::SiteForCookies::FromOrigin(origin);
+    request->trusted_params.emplace();
+    request->trusted_params->isolation_info =
+        net::IsolationInfo::CreateForInternalRequest(origin);
+    return request;
+  }
+
+  void Refresh() {
+    timer_.Stop();
+    if (account_.empty()) {
+      return;
+    }
+    constexpr auto annotation = net::DefineNetworkTrafficAnnotation(
+        "aegis_link_account_core_catalog", R"(
+        semantics {
+          sender: "Aegis account node catalog"
+          description: "Fetches validated proxy endpoints for the signed-in Aegis Link account."
+          trigger: "While signed in to Aegis Link on an admitted build."
+          data: "Account ID and first-party portal session cookie."
+          destination: OTHER
+          destination_other: "Configured Aegis Link portal"
+        }
+        policy {
+          cookies_allowed: YES
+          cookies_store: "Regular profile"
+          setting: "Sign out of Aegis Link to stop."
+          policy_exception_justification: "Signed-in account entitlement check."
+        })");
+    loader_ =
+        network::SimpleURLLoader::Create(BuildCatalogRequest(), annotation);
+    loader_->SetTimeoutDuration(base::Seconds(10));
+    loader_->SetAllowHttpErrorResults(true);
+    loader_->DownloadToString(
+        profile_->GetDefaultStoragePartition()
+            ->GetURLLoaderFactoryForBrowserProcess()
+            .get(),
+        base::BindOnce(&AccountCore::Received, base::Unretained(this)),
+        512 * 1024);
+  }
+
+  void Received(std::optional<std::string> body) {
+    auto loader = std::move(loader_);
+    const auto* info = loader->ResponseInfo();
+    const int code =
+        info && info->headers ? info->headers->response_code() : 0;
+    if (code == 401 || code == 403) {
+      RevokeSession();
+      return;
+    }
+    const auto root =
+        code == 200 && body
+            ? base::JSONReader::ReadDict(*body, base::JSON_PARSE_RFC)
+            : std::nullopt;
+    const auto* list = root ? root->FindList("data") : nullptr;
+    nodes_.clear();
+    failed_ = !list;
+    if (list) {
+      std::vector<aegis_access::PortalProxyNodeInput> inputs;
+      inputs.reserve(list->size());
+      bool all_dicts = true;
+      for (const auto& item : *list) {
+        const auto* row = item.GetIfDict();
+        if (!row) {
+          all_dicts = false;
+          break;
+        }
+        inputs.push_back(ToNodeInput(*row));
+      }
+      if (all_dicts) {
+        auto parsed = aegis_access::ValidatePortalProxyCatalog(inputs);
+        if (parsed) {
+          nodes_ = std::move(*parsed);
+        } else {
+          failed_ = true;
+        }
+      } else {
+        failed_ = true;
+      }
+    }
+    observers_.Notify();
+    timer_.Start(FROM_HERE, base::Seconds(60), this, &AccountCore::Refresh);
+  }
+
+  raw_ptr<Profile> profile_;
+  const GURL portal_{AEGIS_LINK_PORTAL_ORIGIN};
+  std::string account_;
+  uint64_t generation_ = 0;
+  std::vector<aegis_access::ValidatedPortalProxyNode> nodes_;
+  bool failed_ = false;
+  base::OneShotTimer timer_;
+  mojo::Receiver<network::mojom::CookieChangeListener> listener_{this};
+  std::unique_ptr<network::SimpleURLLoader> loader_;
+  base::RepeatingClosureList observers_;
+};
+
+AccountCore* Get(Profile* profile) {
+  if (!profile) {
+    return nullptr;
+  }
+  return static_cast<AccountCore*>(profile->GetUserData(kAccountCoreKey));
+}
+
+AccountCore* GetOrCreate(Profile* profile) {
+  if (!profile || !profile->IsRegularProfile() || profile->IsOffTheRecord()) {
+    return nullptr;
+  }
+  if (!Get(profile)) {
+    profile->SetUserData(kAccountCoreKey,
+                         std::make_unique<AccountCore>(profile));
+  }
+  return Get(profile);
+}
+
+}  // namespace
+
+bool IsAccountAccelerationAdmitted(Profile* profile) {
+  if (!profile || !profile->IsRegularProfile() || profile->IsOffTheRecord()) {
+    return false;
+  }
+#if BUILDFLAG(IS_MAC)
+  return aegis::access::CanUseAccountAccelerationForCurrentBuild();
+#elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+  return true;
+#else
+  return false;
+#endif
+}
+
+void SetAccountCoreSession(Profile* profile, const std::string& account) {
+  if (!profile || !profile->IsRegularProfile() || profile->IsOffTheRecord()) {
+    return;
+  }
+  if (!Get(profile) && account.empty()) {
+    return;
+  }
+  if (auto* core = GetOrCreate(profile)) {
+    core->Bind(account);
+  }
+}
+
+std::string GetAccountCoreAccount(Profile* profile) {
+  const auto* core = Get(profile);
+  return core ? core->account() : std::string();
+}
+
+AccountCatalogSnapshot GetAccountCatalogSnapshot(Profile* profile) {
+  const auto* core = Get(profile);
+  return core ? core->Snapshot() : AccountCatalogSnapshot{};
+}
+
+base::CallbackListSubscription AddAccountCatalogObserver(
+    Profile* profile,
+    base::RepeatingClosure observer) {
+  auto* core = GetOrCreate(profile);
+  return core ? core->AddObserver(std::move(observer))
+              : base::CallbackListSubscription();
+}
+
+base::DictValue BuildPortalSubscriptionSummary(const base::DictValue& data) {
+  base::DictValue summary;
+  summary.Set("state", Field(data, "state"));
+  if (const auto* period = data.FindDict("current_period")) {
+    summary.Set("plan", Field(*period, "plan_name"));
+    summary.Set("end", Field(*period, "end_at"));
+    if (const auto usage = aegis_access::ValidatePortalSubscriptionUsage(
+            OptionalField(*period, "quota_bytes"),
+            OptionalField(*period, "used_bytes"),
+            OptionalField(*period, "remaining_bytes"),
+            OptionalField(*period, "usage_measured_at"))) {
+      summary.Set("quotaBytes", usage->quota_bytes);
+      summary.Set("usedBytes", usage->used_bytes);
+      summary.Set("remainingBytes", usage->remaining_bytes);
+      if (!usage->usage_measured_at.empty()) {
+        summary.Set("usageMeasuredAt", usage->usage_measured_at);
+      }
+    }
+  }
+  return summary;
+}
+
+}  // namespace aegis::link

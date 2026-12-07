@@ -31,6 +31,9 @@
 #include "services/network/public/cpp/simple_url_loader.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "url/origin.h"
+#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
+#include "chrome/browser/ui/webui/aegis/link_account_core.h"
+#endif
 #if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
 #include "chrome/browser/ui/webui/aegis/link_subscription.h"
 #endif
@@ -46,6 +49,16 @@ std::string Field(const base::DictValue& dict, std::string_view key) {
 }
 
 }  // namespace
+
+// static
+bool LinkAccountHandler::IsQuotaPageAvailable(Profile* profile) {
+#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
+  return aegis::link::IsAccountAccelerationAdmitted(profile);
+#else
+  (void)profile;
+  return false;
+#endif
+}
 
 LinkAccountHandler::LinkAccountHandler() = default;
 LinkAccountHandler::~LinkAccountHandler() = default;
@@ -78,7 +91,7 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
   const auto& callback = args[0];
   const auto& action = args[1].GetString();
   const auto& input = args[2].GetDict();
-  // 仅精确的代理设置路由可查询会话、套餐和节点；设置中心的其他路由不取得账号权限。
+  // 仅精确的代理/额度设置路由可查询会话与套餐；macOS 屏蔽前端节点列表与手动切节点。
   if (page == GURL(aegis::link::kProxyPage)) {
 #if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
     if (action == "proxy") {
@@ -86,20 +99,39 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
           aegis::link::ProxyAction(profile, user_id_, input));
       return;
     }
-    if (!request_ && action == "session") {
-      Fetch(callback.GetString(), action, "/api/v1/auth/session", input);
-      return;
-    }
-    if (!request_ && action == "subscription" && !user_id_.empty() &&
-        Field(input, "account") == user_id_) {
-      Fetch(callback.GetString(), action, "/api/v1/me/subscription", input);
-      return;
+#endif
+#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
+    if (IsQuotaPageAvailable(profile)) {
+      if (!request_ && action == "session") {
+        Fetch(callback.GetString(), action, "/api/v1/auth/session", input);
+        return;
+      }
+      if (!request_ && action == "subscription" && !user_id_.empty() &&
+          Field(input, "account") == user_id_) {
+        Fetch(callback.GetString(), action, "/api/v1/me/subscription", input);
+        return;
+      }
     }
 #endif
     RejectJavascriptCallback(callback, base::Value("unavailable"));
     return;
   }
-  if (action == "proxy" || action == "subscription") {
+  if (action == "proxy") {
+    RejectJavascriptCallback(callback, base::Value("unavailable"));
+    return;
+  }
+  if (action == "subscription") {
+#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
+    const auto& committed = contents->GetLastCommittedURL();
+    if (IsQuotaPageAvailable(profile) && !request_ &&
+        page == GURL(aegis::link::kPage) &&
+        committed != GURL(aegis::link::kBackgroundPage) &&
+        !aegis::link::FirstRunChoice::From(contents) && !user_id_.empty() &&
+        Field(input, "account") == user_id_) {
+      Fetch(callback.GetString(), action, "/api/v1/me/subscription", input);
+      return;
+    }
+#endif
     RejectJavascriptCallback(callback, base::Value("unavailable"));
     return;
   }
@@ -362,21 +394,22 @@ void LinkAccountHandler::Received(std::string callback,
     RejectJavascriptCallback(id, base::Value("network"));
     return;
   }
-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
   if (action == "subscription") {
-    // 换号或删除 Cookie 后不再显示旧套餐。前端只接收状态、套餐名和到期时间。
-    const auto session = aegis::link::ProxyMenuState(Profile::FromWebUI(web_ui()), GURL());
-    if (user_id_.empty() || Field(session, "account") != user_id_) {
+    // 换号或删除 Cookie 后不再显示旧套餐。前端只接收套餐状态、到期时间与经校验的流量计数。
+#if BUILDFLAG(IS_MAC)
+    const std::string active_account =
+        aegis::link::GetAccountCoreAccount(profile);
+#else
+    const auto session = aegis::link::ProxyMenuState(profile, GURL());
+    const std::string active_account = Field(session, "account");
+#endif
+    if (user_id_.empty() || active_account != user_id_) {
       RejectJavascriptCallback(id, base::Value("signin"));
       return;
     }
-    base::DictValue summary;
-    summary.Set("state", Field(*data, "state"));
-    if (const auto* period = data->FindDict("current_period")) {
-      summary.Set("plan", Field(*period, "plan_name"));
-      summary.Set("end", Field(*period, "end_at"));
-    }
-    ResolveJavascriptCallback(id, summary);
+    ResolveJavascriptCallback(
+        id, aegis::link::BuildPortalSubscriptionSummary(*data));
     return;
   }
 #endif
@@ -397,6 +430,13 @@ void LinkAccountHandler::Received(std::string callback,
       result.Set("signoutLabel", base::UTF16ToUTF8(aegis::link::SignoutDialog::Label()));
     if (page == GURL(aegis::link::kSignoutPage))
       result.Set("expectedEpoch", aegis::link::SignoutDialog::ExpectedEpoch(web_ui()->GetWebContents()));
+    if (page == GURL(aegis::link::kProxyPage)) {
+#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+      result.Set("proxyControls", true);
+#else
+      result.Set("proxyControls", false);
+#endif
+    }
     result.Set("email", Field(*principal, "email"));
     result.Set("origin", url::Origin::Create(Portal()).Serialize());
     ResolveJavascriptCallback(id, result);

@@ -1,6 +1,6 @@
-// 代理设置只查询当前会话、套餐和节点；生命周期随原生设置分区结束。
+// 代理与额度设置只查询当前会话与套餐（Windows x64 另管理节点）；生命周期随原生设置分区结束。
 import { sendWithPromise } from "chrome://resources/js/cr.js";
-import { proxyPanel, planDetails } from "./account_proxy.js";
+import { proxyPanel, planDetails, quotaDetails } from "./account_proxy.js";
 
 export function initializeProxy(root, signal) {
   const zh = navigator.language.startsWith("zh");
@@ -11,18 +11,51 @@ export function initializeProxy(root, signal) {
   const planStatus = el("planStatus");
   const signedOut = el("signedOut");
   const summary = el("summary");
+  const quotaRows = el("quotaRows");
+  const usedLabel = el("usedLabel");
+  const usedValue = el("usedValue");
+  const remainingLabel = el("remainingLabel");
+  const remainingValue = el("remainingValue");
+  const accountActions = el("accountActions");
+  const manageAccount = el("manageAccount");
   const checking = zh ? "正在确认登录状态…" : "Checking sign-in status…";
-  const show = proxyPanel(root, signal, call, zh, () => recheckSession(2000));
-  el("directTitle").textContent = zh ? "当前使用直连" : "Connected directly";
-  el("directHint").textContent = zh ? "尚未登录。登录后可查看订阅节点，选择代理模式。" :
-      "You’re signed out. Sign in to see your subscription nodes and choose a proxy mode.";
+  const hasProxyNodes = Boolean(el("proxyMode") && el("proxyNodes"));
+  const show = hasProxyNodes
+    ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
+    : () => {};
+  const setSignedOutCopy = (proxyControls) => {
+    if (proxyControls === false) {
+      el("directTitle").textContent = zh ? "尚未登录 Aegis Link" : "Not signed in to Aegis Link";
+      el("directHint").textContent = zh
+        ? "登录后可查看当前账号的套餐状态与流量额度。"
+        : "Sign in to view your account plan status and traffic quota.";
+    } else {
+      el("directTitle").textContent = zh ? "当前使用直连" : "Connected directly";
+      el("directHint").textContent = zh
+        ? "尚未登录。登录后可查看订阅节点，选择代理模式。"
+        : "You’re signed out. Sign in to see your subscription nodes and choose a proxy mode.";
+    }
+  };
+  setSignedOutCopy(navigator.platform?.startsWith("Mac") ? false : true);
   el("login").textContent = zh ? "登录 Aegis Link" : "Sign in to Aegis Link";
+  if (usedLabel) usedLabel.textContent = zh ? "已用流量" : "Used traffic";
+  if (remainingLabel) remainingLabel.textContent = zh ? "剩余流量" : "Remaining traffic";
+  if (manageAccount) {
+    manageAccount.textContent = zh ? "账号管理与退出登录" : "Manage account and sign out";
+  }
 
   let account;
   let pending = false;
   let queued = false;
   let revision = 0;
   let timer;
+
+  function setQuota(details = { used: "—", remaining: "—" }, visible = false) {
+    if (!quotaRows) return;
+    quotaRows.hidden = !visible;
+    if (usedValue) usedValue.textContent = details.used;
+    if (remainingValue) remainingValue.textContent = details.remaining;
+  }
 
   function clear() {
     account = undefined;
@@ -31,6 +64,8 @@ export function initializeProxy(root, signal) {
     plan.textContent = "";
     signedOut.hidden = true;
     summary.hidden = false;
+    setQuota(undefined, false);
+    if (accountActions) accountActions.hidden = true;
     show(null);
   }
 
@@ -64,14 +99,19 @@ export function initializeProxy(root, signal) {
       if (user.id !== account) clear();
       verified = true;
       account = user.id;
+      const proxyControls = user.proxyControls !== false;
+      setSignedOutCopy(proxyControls);
       identity.textContent = user.email;
-      show(user);
+      setQuota(undefined, true);
+      if (accountActions) accountActions.hidden = proxyControls;
+      show(proxyControls ? user : null);
       const subscription = await call("subscription", { account });
       if (request !== revision) return;
       const { active, status, details } = planDetails(subscription, zh);
       planStatus.dataset.active = String(active);
       planStatus.textContent = status;
       plan.textContent = details;
+      setQuota(quotaDetails(subscription), true);
     } catch (error) {
       if (request !== revision) return;
       if (error === "signin") {
@@ -79,8 +119,9 @@ export function initializeProxy(root, signal) {
         summary.hidden = true;
         signedOut.hidden = false;
       } else {
-        // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到节点控件。
+        // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到占位行或节点控件。
         if (!verified) clear();
+        else setQuota(undefined, true);
         planStatus.textContent = "";
         plan.textContent = verified
           ? (zh ? "暂时无法读取套餐，稍后会自动重试。" : "Subscription unavailable. Retrying shortly.")

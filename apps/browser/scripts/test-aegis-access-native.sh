@@ -163,6 +163,14 @@ fi
   -o "$TEST_ROOT/access_options_capability_test"
 "$TEST_ROOT/access_options_capability_test"
 
+# Portal subscription quota & node catalog allowlist contract (pure C++20).
+"$CXX_BIN" -std=c++20 -Wall -Wextra -Werror -pedantic \
+  -I"$BROWSER_DIR/overlay" \
+  "$COMPONENT_DIR/access_link_portal_contract.cc" \
+  "$COMPONENT_DIR/access_link_portal_contract_test.cc" \
+  -o "$TEST_ROOT/access_link_portal_contract_test"
+"$TEST_ROOT/access_link_portal_contract_test"
+
 python3 "$BROWSER_DIR/access-cmake/generate_share_link_vectors.py" \
   "$PROJECT_ROOT/fixtures/access/share-links" "$TEST_ROOT/share_link_vectors.inc"
 

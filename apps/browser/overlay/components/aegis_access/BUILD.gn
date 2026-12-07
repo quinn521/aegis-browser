@@ -51,6 +51,13 @@ source_set("access_inbound_preferences") {
   ]
 }
 
+source_set("access_link_portal_contract") {
+  sources = [
+    "access_link_portal_contract.cc",
+    "access_link_portal_contract.h",
+  ]
+}
+
 source_set("access_prepared_listener") {
   sources = [ "access_prepared_listener.cc", "access_prepared_listener.h" ]
   deps = [ "//base" ]

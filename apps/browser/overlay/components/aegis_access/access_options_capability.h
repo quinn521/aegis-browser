@@ -100,5 +100,28 @@ inline bool CanUseFixedHttpsProxy(const AccessBuildIdentity& identity,
   }
   return true;
 }
+
+// v1 Account & Website Acceleration rollout is gated to DEV, Alpha, and Beta
+// channels for testing; Stable/Release builds (including unbranded official
+// Release builds where dev_local_node_allowed is false) and conflicted build
+// identities fail closed.
+inline bool CanUseAccountAccelerationInBeta(const AccessBuildIdentity& identity,
+                                            bool dev_local_node_allowed) {
+  if (identity.conflict ||
+      identity.product == AccessProductChannel::kStable ||
+      identity.channel == ChannelNamespace::kRelease ||
+      identity.channel == ChannelNamespace::kInvalid) {
+    return false;
+  }
+  if (identity.channel == ChannelNamespace::kAlpha ||
+      identity.channel == ChannelNamespace::kBeta) {
+    return true;
+  }
+  if (identity.channel == ChannelNamespace::kDev) {
+    return identity.product == AccessProductChannel::kDebug ||
+           dev_local_node_allowed;
+  }
+  return false;
+}
 }  // namespace aegis_access
 #endif
