@@ -19,6 +19,7 @@
 #include "base/supports_user_data.h"
 #include "base/timer/timer.h"
 #include "chrome/browser/aegis/access/access_browser_request_adapter.h"
+#include "chrome/browser/aegis/access/access_build_channel.h"
 #include "chrome/browser/aegis/access/access_navigation_retry_tab_helper.h"
 #include "chrome/browser/aegis/access/access_site_proxy_bubble_controller.h"
 #include "chrome/browser/aegis/access/access_service_coordinator.h"
@@ -1068,7 +1069,8 @@ class AccessWebSocketPreparation
     }
 
     const auto is_valid_strict_group = [](const std::string& group) {
-      return group.starts_with("fixed-https:") ||
+      return (group.starts_with("fixed-https:") &&
+              CanUseFixedHttpsProxyForCurrentBuild()) ||
              AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
     };
     const auto match =
@@ -1168,7 +1170,8 @@ class AccessWebSocketPreparation
     }
 
     const auto is_valid_strict_group = [](const std::string& group) {
-      return group.starts_with("fixed-https:") ||
+      return (group.starts_with("fixed-https:") &&
+              CanUseFixedHttpsProxyForCurrentBuild()) ||
              AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
     };
     const auto match =
@@ -1548,7 +1551,8 @@ bool AccessProxyingURLLoaderFactory::CanOfferProxyRetry(
 network::mojom::AegisAccessWebSocketGrantPtr
 AccessProxyingURLLoaderFactory::GrantRequiredDocumentConnection(
     content::RenderFrameHost* frame, const GURL& target) {
-  if (!frame || !frame->GetPage().IsPrimary()) return nullptr;
+  if (!CanUseFixedHttpsProxyForCurrentBuild() ||
+      !frame || !frame->GetPage().IsPrimary()) return nullptr;
   auto* profile = Profile::FromBrowserContext(frame->GetBrowserContext());
   const auto source = AccessNavigationRetryTabHelper::RequiredProxySourceForFrame(frame);
   const auto metadata = CaptureProxyFactoryMetadata(profile, frame, std::nullopt);

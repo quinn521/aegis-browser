@@ -39,6 +39,14 @@ inline bool IsKnownChannel(ChannelNamespace channel) {
   return false;
 }
 
+// Fixed remote HTTPS CONNECT proxies (`fixed-https:`) bypass the local Xray
+// core and managed account/entitlement path. Only internal DEV/Alpha channels
+// may admit them; Beta, Release, and invalid channels must stay closed.
+inline bool ChannelAllowsFixedHttpsProxy(ChannelNamespace channel) {
+  return channel == ChannelNamespace::kDev ||
+         channel == ChannelNamespace::kAlpha;
+}
+
 inline bool IsCompleteOwner(const OwnershipKey& owner) {
   return IsKnownChannel(owner.channel) && !owner.profile_token.empty() &&
          !owner.storage_partition_token.empty();
