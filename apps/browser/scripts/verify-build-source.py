@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform as host_platform
+import re
 import sys
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -12,9 +13,31 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from ci.candidate import (
-    BROWSER, android_dependency_digest, android_sync_architecture, committed_android_inputs, git,
-    read_committed_android_pin, verify_repository_indexes, verify_tree,
+    BROWSER, android_dependency_digest, android_sync_architecture, committed_android_inputs, contract, git,
+    read_candidate_pin, read_committed_android_pin, verify_repository_indexes, verify_tree,
 )
+
+
+def android_package_inputs(browser=BROWSER, *, product_commit=None):
+    """打包名称和身份记录共同使用 Android 的实际补丁序列与独立 pin。"""
+    browser = Path(browser).resolve(strict=True)
+    if product_commit is None:
+        inputs = _file_android_inputs(browser)
+        android_args = None
+    else:
+        if not re.fullmatch(r'[0-9a-f]{40}', product_commit):
+            raise ValueError('Android 产品提交无效')
+        inputs = committed_android_inputs(browser, product_commit)
+        android_args = git(browser, 'show', f'{product_commit}:./args/aegis-android.gn', binary=True).decode('utf-8')
+    with inputs as (pin, patches):
+        if (not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){3}', pin['version'])
+                or not re.fullmatch(r'[0-9a-f]{40}', pin['commit'])):
+            raise ValueError('Android 的 Chromium 版本或提交无效')
+        header = contract.android_version_header(browser, patches)
+        version, _, label, code = contract.android_install_version(browser, header, android_args=android_args)
+    return {'chromiumVersion': pin['version'], 'chromiumBase': pin['commit'],
+            'patchDirectory': pin['patchDirectory'], 'productVersion': version,
+            'versionName': label, 'versionCode': code}
 
 
 def _browser_is_git_tracked(browser):
@@ -26,11 +49,11 @@ def _browser_is_git_tracked(browser):
 
 
 def _file_android_inputs(browser):
-    pin = json.loads((browser / 'ci-pins/android.json').read_text())
-    patch_dir = (browser / pin['patchDirectory']).resolve(strict=True)
-    if not patch_dir.is_relative_to(browser):
-        raise ValueError(f'Android 补丁目录必须位于 {browser} 内：{patch_dir}')
-    return nullcontext((pin, patch_dir))
+    pin, patches = read_candidate_pin('android', browser, require_override=True)
+    patches = patches.resolve(strict=True)
+    if not patches.is_dir() or not patches.is_relative_to(browser) or patches == browser:
+        raise ValueError(f'Android 补丁目录必须位于 {browser} 内：{patches}')
+    return nullcontext(({**pin, 'patchDirectory': patches.relative_to(browser).as_posix()}, patches))
 
 
 def _checkout_has_committed_deps(source):
@@ -144,7 +167,11 @@ def verify_source(source, browser=BROWSER, platform='desktop', product_commit=No
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--source', type=Path, required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument('--source', type=Path)
+    action.add_argument('--android-package-inputs', choices=['json', 'versions'],
+                        help='读取独立 Android 打包输入。versions 依次输出内核与产品版本')
+    action.add_argument('--desktop-identity-inputs', action='store_true', help='读取桌面共享内核版本及补丁目录')
     parser.add_argument('--platform', choices=['desktop', 'android'], default='desktop')
     parser.add_argument('--product-commit')
     parser.add_argument('--source-baseline', type=json.loads,
@@ -153,11 +180,22 @@ if __name__ == '__main__':
     parser.add_argument('--private-context', type=Path)
     args = parser.parse_args()
     try:
-        context = json.loads(args.private_context.read_bytes()) if args.private_context is not None else None
-        print(json.dumps(verify_source(args.source, platform=args.platform,
-                                       product_commit=args.product_commit, source_baseline=args.source_baseline,
-                                       producer_host=args.producer_host, private_context=context),
-                         ensure_ascii=False, indent=2))
+        if args.android_package_inputs:
+            inputs = android_package_inputs(product_commit=args.product_commit)
+            if args.android_package_inputs == 'versions':
+                print(inputs['chromiumVersion'], inputs['productVersion'])
+            else:
+                print(json.dumps(inputs, ensure_ascii=False))
+        elif args.desktop_identity_inputs:
+            print(json.dumps({'chromiumBase': (BROWSER / 'CHROMIUM_COMMIT').read_text().strip(),
+                              'chromiumVersion': (BROWSER / 'CHROMIUM_VERSION').read_text().strip(),
+                              'patchDirectory': 'patches'}))
+        else:
+            context = json.loads(args.private_context.read_bytes()) if args.private_context is not None else None
+            print(json.dumps(verify_source(args.source, platform=args.platform,
+                                           product_commit=args.product_commit, source_baseline=args.source_baseline,
+                                           producer_host=args.producer_host, private_context=context),
+                             ensure_ascii=False, indent=2))
     except Exception as error:
         print('构建前源码核对未通过：' + str(error), file=sys.stderr)
         sys.exit(1)

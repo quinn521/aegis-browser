@@ -4,48 +4,49 @@ Date: Mon, 30 Nov 2026 07:46:15 +0800
 Subject: [PATCH] Route protected macOS WebSocket handshakes through Access
 
 ---
- .../access_proxying_url_loader_factory.cc     | 482 ++++++++++++++++++
- .../access_proxying_url_loader_factory.h      |  12 +-
- ...proxying_url_loader_factory_browsertest.cc | 200 +++++++-
- .../access/access_request_dispatch_state.cc   |  17 +-
- .../access/access_request_dispatch_state.h    |   1 +
- .../browser/chrome_content_browser_client.cc  |  15 +
- .../browser/chrome_content_browser_client.h   |   5 +
- ...twork_context_configuration_browsertest.cc |   4 +-
- chrome/browser/net/websocket_browsertest.cc   |   4 +-
- .../request_ownership_registry.cc             | 126 +++--
- .../aegis_access/request_ownership_registry.h |  14 +
- .../tls_websocket_client_unittest.cc          |   4 +-
- .../private_ai/websocket_client_unittest.cc   |   4 +-
- .../streaming_websocket_client.cc             |   4 +-
- .../streaming_websocket_client_unittest.cc    |   4 +-
- .../websockets/websocket_connector_impl.cc    |  96 +++-
- .../websockets/websocket_connector_impl.h     |  26 +
- .../public/browser/content_browser_client.cc  |  10 +
- .../public/browser/content_browser_client.h   |  12 +
- device/fido/cable/fido_tunnel_device.cc       |   7 +-
- device/fido/cable/v2_authenticator.cc         |   4 +-
- device/fido/cable/v2_discovery_unittest.cc    |   4 +-
- device/fido/cable/v2_test_util.cc             |   9 +-
- .../fido/enclave/enclave_websocket_client.cc  |   4 +-
- net/url_request/url_request.cc                |  12 +-
- net/url_request/url_request.h                 |   7 +
- net/url_request/url_request_http_job.cc       |  13 +
- .../aegis/access_network_context_state.cc     |  40 ++
- .../aegis/access_network_context_state.h      |   4 +
- services/network/network_context.cc           |  30 +-
- services/network/network_context.h            |   3 +-
- .../mojom/aegis_access_route_types.mojom      |  14 +
- .../public/mojom/network_context.mojom        |   3 +-
- services/network/test/test_network_context.h  |   3 +-
- services/network/websocket.cc                 |  76 ++-
- services/network/websocket.h                  |  24 +-
- services/network/websocket_factory.cc         |   8 +-
- services/network/websocket_factory.h          |   8 +-
- 38 files changed, 1205 insertions(+), 108 deletions(-)
+ .../access/access_proxying_url_loader_factory.cc   | 517 +++++++++++++++++++++
+ .../access/access_proxying_url_loader_factory.h    |  12 +-
+ ...cess_proxying_url_loader_factory_browsertest.cc | 197 +++++++-
+ .../aegis/access/access_request_dispatch_state.cc  |  17 +-
+ .../aegis/access/access_request_dispatch_state.h   |   1 +
+ chrome/browser/chrome_content_browser_client.cc    |  15 +
+ chrome/browser/chrome_content_browser_client.h     |   5 +
+ .../network_context_configuration_browsertest.cc   |   3 +-
+ chrome/browser/net/websocket_browsertest.cc        |   3 +-
+ .../access_network_context_state_unittest.cc       | 139 ++++++
+ .../aegis_access/request_ownership_registry.cc     | 126 ++---
+ .../aegis_access/request_ownership_registry.h      |  14 +
+ .../private_ai/tls_websocket_client_unittest.cc    |   2 +-
+ components/private_ai/websocket_client_unittest.cc |   2 +-
+ .../streaming_client/streaming_websocket_client.cc |   3 +-
+ .../streaming_websocket_client_unittest.cc         |   2 +-
+ .../browser/websockets/websocket_connector_impl.cc | 143 ++++--
+ .../browser/websockets/websocket_connector_impl.h  |  26 ++
+ content/public/browser/content_browser_client.cc   |  10 +
+ content/public/browser/content_browser_client.h    |  12 +
+ device/fido/cable/fido_tunnel_device.cc            |   6 +-
+ device/fido/cable/v2_authenticator.cc              |   3 +-
+ device/fido/cable/v2_discovery_unittest.cc         |   2 +-
+ device/fido/cable/v2_test_util.cc                  |   8 +-
+ device/fido/enclave/enclave_websocket_client.cc    |   3 +-
+ net/url_request/url_request.cc                     |  12 +-
+ net/url_request/url_request.h                      |   7 +
+ net/url_request/url_request_http_job.cc            |  13 +
+ .../network/aegis/access_network_context_state.cc  |  68 +++
+ .../network/aegis/access_network_context_state.h   |   5 +
+ services/network/network_context.cc                |  39 +-
+ services/network/network_context.h                 |   2 +-
+ .../public/mojom/aegis_access_route_types.mojom    |  14 +
+ .../network/public/mojom/network_context.mojom     |   2 +-
+ services/network/test/test_network_context.h       |   2 +-
+ services/network/websocket.cc                      |  98 +++-
+ services/network/websocket.h                       |  26 +-
+ services/network/websocket_factory.cc              |   7 +-
+ services/network/websocket_factory.h               |   7 +-
+ 39 files changed, 1422 insertions(+), 151 deletions(-)
 
 diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
-index b5daa375dee8ceacf521db939f6bb5974d220deb..fa29516b4f6abf45056d998e9bfe27aba329d886 100644
+index 88d216c425ba1c386ed8560f059ee06d600a792f..8607f20b4d60c5de60f01177f863205518685932 100644
 --- a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
 +++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
 @@ -11,10 +11,13 @@
@@ -78,7 +79,7 @@ index b5daa375dee8ceacf521db939f6bb5974d220deb..fa29516b4f6abf45056d998e9bfe27ab
  
  namespace aegis::access {
  namespace {
-@@ -339,6 +344,43 @@ class BrowserContextData : public base::SupportsUserData::Data {
+@@ -354,6 +359,43 @@ class BrowserContextData : public base::SupportsUserData::Data {
    BrowserContextData& operator=(const BrowserContextData&) = delete;
    ~BrowserContextData() override = default;
  
@@ -122,7 +123,7 @@ index b5daa375dee8ceacf521db939f6bb5974d220deb..fa29516b4f6abf45056d998e9bfe27ab
    static void StartProxying(Profile* profile,
        content::FrameTreeNodeId frame_tree_node_id,
        std::optional<int64_t> navigation_id,
-@@ -562,6 +604,11 @@ class BrowserContextData : public base::SupportsUserData::Data {
+@@ -586,6 +628,11 @@ class BrowserContextData : public base::SupportsUserData::Data {
    std::set<std::unique_ptr<AccessProxyingURLLoaderFactory>, base::UniquePtrComparator> proxies_;
    std::map<uint64_t, std::unique_ptr<PendingDocumentFactory>> pending_documents_;
    uint64_t next_pending_id_ = 0;
@@ -134,7 +135,7 @@ index b5daa375dee8ceacf521db939f6bb5974d220deb..fa29516b4f6abf45056d998e9bfe27ab
    base::WeakPtrFactory<BrowserContextData> weak_factory_{this};
  };
  
-@@ -757,6 +804,441 @@ void AccessProxyingURLLoaderFactory::BindPrivateFactoryForTesting(
+@@ -797,6 +844,476 @@ void AccessProxyingURLLoaderFactory::BindPrivateFactoryForTesting(
  }
  #endif
  
@@ -232,6 +233,13 @@ index b5daa375dee8ceacf521db939f6bb5974d220deb..fa29516b4f6abf45056d998e9bfe27ab
 +               aegis_access::RequestAttributionKind::kDocument;
 +  }
 +
++  GURL RequiredSource() const {
++    auto* frame = document_ ? document_->AsRenderFrameHostIfValid() : nullptr;
++    if (!frame || !frame->GetPage().IsPrimary())
++      return {};
++    return AccessNavigationRetryTabHelper::RequiredProxySourceForFrame(frame);
++  }
++
 +  bool CanDispatch() const {
 +    auto* coordinator =
 +        profile_ ? AccessServiceCoordinator::Get(profile_.get()) : nullptr;
@@ -299,23 +307,35 @@ index b5daa375dee8ceacf521db939f6bb5974d220deb..fa29516b4f6abf45056d998e9bfe27ab
 +                             : nullptr;
 +    const auto canonical =
 +        aegis_access::CanonicalizeBrowserOwnedRequest(metadata_, url_);
++    const GURL required_source = RequiredSource();
 +    if (!policy || !canonical.context ||
-+        (IsUnattributedDocument() && !policy->rules.empty())) {
++        (IsUnattributedDocument() &&
++         (!policy->rules.empty() || !required_source.is_empty())) ||
++        (!required_source.is_empty() && !metadata_.top_frame_site)) {
 +      Finish(net::ERR_BLOCKED_BY_CLIENT);
 +      return;
 +    }
 +
++    const auto is_valid_strict_group = [](const std::string& group) {
++      return group.starts_with("fixed-https:") ||
++             AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
++    };
 +    const auto match =
-+        aegis_access::EvaluateAccessPolicy(*canonical.context, *policy);
++        MatchPagePolicy(profile_.get(), *canonical.context, *policy,
++                        required_source);
 +    const auto disposition = ClassifyPolicyMatch(match);
-+    if (disposition == MatchedPolicyDisposition::kBlock) {
++    if (disposition == MatchedPolicyDisposition::kBlock ||
++        (!required_source.is_empty() &&
++         (disposition != MatchedPolicyDisposition::kProxy ||
++          !is_valid_strict_group(match.effective_proxy_group_id)))) {
 +      Finish(net::ERR_BLOCKED_BY_CLIENT);
 +      return;
 +    }
 +    const auto& group = match.effective_proxy_group_id;
 +    if (disposition == MatchedPolicyDisposition::kProxy &&
 +        (group == AccessSiteProxyBubbleController::LocalProxyGroup(metadata_.owner) ||
-+         AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group))) {
++         AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group) ||
++         group.starts_with("fixed-https:"))) {
 +      auto* controller =
 +          AccessSiteProxyBubbleController::GetOrCreate(profile_.get());
 +      if (!controller) {
@@ -388,11 +408,25 @@ index b5daa375dee8ceacf521db939f6bb5974d220deb..fa29516b4f6abf45056d998e9bfe27ab
 +      Finish(net::ERR_NETWORK_CHANGED);
 +      return;
 +    }
++    const GURL required_source = RequiredSource();
++    if (!required_source.is_empty() &&
++        (IsUnattributedDocument() || !metadata_.top_frame_site)) {
++      Finish(net::ERR_BLOCKED_BY_CLIENT);
++      return;
++    }
 +
++    const auto is_valid_strict_group = [](const std::string& group) {
++      return group.starts_with("fixed-https:") ||
++             AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
++    };
 +    const auto match =
-+        aegis_access::EvaluateAccessPolicy(*canonical.context, *policy);
++        MatchPagePolicy(profile_.get(), *canonical.context, *policy,
++                        required_source);
 +    const auto disposition = ClassifyPolicyMatch(match);
-+    if (disposition == MatchedPolicyDisposition::kBlock) {
++    if (disposition == MatchedPolicyDisposition::kBlock ||
++        (!required_source.is_empty() &&
++         (disposition != MatchedPolicyDisposition::kProxy ||
++          !is_valid_strict_group(match.effective_proxy_group_id)))) {
 +      Finish(net::ERR_BLOCKED_BY_CLIENT);
 +      return;
 +    }
@@ -467,6 +501,8 @@ index b5daa375dee8ceacf521db939f6bb5974d220deb..fa29516b4f6abf45056d998e9bfe27ab
 +        generation.selection_generation, generation.network_epoch,
 +        generation.base_proxy_config_generation);
 +    envelope->registration_id = std::move(registration);
++    if (!required_source.is_empty())
++      envelope->required_proxy_source = required_source;
 +    Finish(net::OK, network::mojom::AegisAccessWebSocketRoute::New(
 +                        std::move(binding), std::move(envelope),
 +                        std::move(receiver)));
@@ -577,18 +613,18 @@ index b5daa375dee8ceacf521db939f6bb5974d220deb..fa29516b4f6abf45056d998e9bfe27ab
  void AccessProxyingURLLoaderFactory::MaybeProxyDocumentSubresource(
      Profile* profile,
 diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory.h b/chrome/browser/aegis/access/access_proxying_url_loader_factory.h
-index fa96dd930da37aeb331c4f99ae42a7ab514b1535..83ea68cbbd2124e284abff5a43119da72f85987f 100644
+index d32d25bd22bf625347ebc01a668db325bb2f27d8..fd60ad548162cdef95acd6896ef53ba06542bb23 100644
 --- a/chrome/browser/aegis/access/access_proxying_url_loader_factory.h
 +++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory.h
-@@ -29,6 +29,7 @@ class Profile;
- 
+@@ -32,6 +32,7 @@ namespace net { class NetworkAnonymizationKey; class SchemefulSite; }
  namespace content {
+ class BrowserContext;
  class RenderFrameHost;
 +class RenderProcessHost;
  class StoragePartition;
  class WebContents;
  }
-@@ -50,7 +51,7 @@ class AccessProxyingURLTrackedRequest;
+@@ -53,7 +54,7 @@ class AccessProxyingURLTrackedRequest;
  // remain bound to one stable logical request identity. Search/browser-process
  // prefetch outside LoadingPredictor, explicit ServiceWorker update-check,
  // preconnect,
@@ -597,7 +633,7 @@ index fa96dd930da37aeb331c4f99ae42a7ab514b1535..83ea68cbbd2124e284abff5a43119da7
  // Each request is re-evaluated from its browser-owned attribution source and the
  // latest published Access state
  // before it may reach the target Network Service factory.
-@@ -85,6 +86,15 @@ class AccessProxyingURLLoaderFactory : public network::mojom::URLLoaderFactory {
+@@ -100,6 +101,15 @@ class AccessProxyingURLLoaderFactory : public network::mojom::URLLoaderFactory {
        const AccessProxyingURLLoaderFactory&) = delete;
    ~AccessProxyingURLLoaderFactory() override;
  
@@ -614,44 +650,34 @@ index fa96dd930da37aeb331c4f99ae42a7ab514b1535..83ea68cbbd2124e284abff5a43119da7
        Profile* profile,
        content::RenderFrameHost* frame,
 diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
-index af4e6091a473b98c3ba2e6fa78a17eb4fddf961a..96ff4fa9744767819e3dece59a1ab5f31cca41c6 100644
+index 244534691ddffe24223f5f2cebe40d884ae82d1b..f4c29ce3e299c883cc9c3d23be1b5891f7558542 100644
 --- a/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
 +++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
-@@ -2,6 +2,7 @@
- 
- #include "chrome/browser/aegis/access/access_proxying_url_loader_factory.h"
- 
-+#include <array>
- #include <atomic>
- #include <cstdint>
- #include <limits>
-@@ -29,6 +30,7 @@
- #include "base/test/scoped_run_loop_timeout.h"
+@@ -33,6 +33,7 @@
  #include "base/test/test_future.h"
+ #include "base/time/default_tick_clock.h"
  #include "base/time/time.h"
 +#include "build/build_config.h"
  #include "build/chromeos_buildflags.h"
- #include "chrome/browser/aegis/access/access_browser_request_adapter.h"
- #include "chrome/browser/aegis/access/access_identity_generation_source.h"
-@@ -74,6 +76,8 @@
+ #if BUILDFLAG(IS_MAC)
+ #include <arpa/inet.h>
+@@ -90,6 +91,7 @@
  #include "mojo/public/cpp/bindings/receiver_set.h"
  #include "mojo/public/cpp/bindings/remote.h"
  #include "net/base/auth.h"
 +#include "net/base/features.h"
-+#include "net/base/host_port_pair.h"
+ #include "net/base/host_port_pair.h"
  #include "net/base/load_flags.h"
  #include "net/base/net_errors.h"
- #include "net/dns/mock_host_resolver.h"
-@@ -83,6 +87,8 @@
+@@ -101,6 +103,7 @@
  #include "net/test/embedded_test_server/embedded_test_server.h"
  #include "net/test/embedded_test_server/http_request.h"
  #include "net/test/embedded_test_server/http_response.h"
 +#include "net/test/embedded_test_server/install_default_websocket_handlers.h"
-+
+ #include "services/network/public/cpp/network_switches.h"
  #include "services/network/public/cpp/resource_request.h"
  #include "services/network/public/cpp/simple_url_loader.h"
- #include "services/network/public/cpp/wrapper_shared_url_loader_factory.h"
-@@ -96,6 +102,7 @@
+@@ -115,6 +118,7 @@
  #include "services/network/test/test_url_loader_factory.h"
  #include "testing/gtest/include/gtest/gtest.h"
  #include "url/gurl.h"
@@ -659,7 +685,7 @@ index af4e6091a473b98c3ba2e6fa78a17eb4fddf961a..96ff4fa9744767819e3dece59a1ab5f3
  #include "url/origin.h"
  
  namespace aegis::access {
-@@ -621,6 +628,7 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
+@@ -642,6 +646,7 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
      proxy_server_.RegisterRequestHandler(base::BindRepeating(
          &ProxyReply, base::Unretained(&proxy_requests_),
          base::Unretained(&target_origin_)));
@@ -667,7 +693,7 @@ index af4e6091a473b98c3ba2e6fa78a17eb4fddf961a..96ff4fa9744767819e3dece59a1ab5f3
      ASSERT_TRUE(target_origin_.Start());
      ASSERT_TRUE(proxy_server_.Start());
      ASSERT_TRUE(embedded_test_server()->Start());
-@@ -763,6 +771,35 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
+@@ -784,6 +789,35 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
  
    bool FetchTarget() { return Fetch(target_url()); }
  
@@ -703,7 +729,7 @@ index af4e6091a473b98c3ba2e6fa78a17eb4fddf961a..96ff4fa9744767819e3dece59a1ab5f3
    int FetchWithFactory(network::mojom::URLLoaderFactory* factory,
                         const GURL& url,
                         const GURL& initiator_url) {
-@@ -1175,7 +1212,8 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
+@@ -1196,7 +1230,8 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
    void PublishCommittedRule(const std::string& destination_host,
                              aegis_access::AccessMode mode,
                              uint64_t publication_sequence = 1,
@@ -713,7 +739,7 @@ index af4e6091a473b98c3ba2e6fa78a17eb4fddf961a..96ff4fa9744767819e3dece59a1ab5f3
      const uint64_t policy_generation =
          bootstrap_policy_generation_ + publication_sequence;
      StoredPolicySnapshot snapshot;
-@@ -1183,6 +1221,7 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
+@@ -1204,6 +1239,7 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
      snapshot.policy_generation = policy_generation;
      snapshot.independent_rules.push_back(MakeProfileRule(
          "rule-browser-test", *owner_, destination_host, mode, policy_generation));
@@ -721,7 +747,7 @@ index af4e6091a473b98c3ba2e6fa78a17eb4fddf961a..96ff4fa9744767819e3dece59a1ab5f3
      if (rejected_host) {
        snapshot.independent_rules.push_back(MakeProfileRule(
            "rule-browser-redirect-reject", *owner_, rejected_host,
-@@ -1205,11 +1244,12 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
+@@ -1226,11 +1262,12 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
    }
  
    void PublishSelectedProxyEndpoint(
@@ -736,7 +762,7 @@ index af4e6091a473b98c3ba2e6fa78a17eb4fddf961a..96ff4fa9744767819e3dece59a1ab5f3
      EXPECT_TRUE(transport_->RegisterPreparedProxy(
          {endpoint, net::AuthCredentials(u"browser-test", u"local-fixture")}));
    }
-@@ -2766,6 +2806,160 @@ IN_PROC_BROWSER_TEST_F(AccessProxyingURLLoaderFactoryBrowserTest,
+@@ -3168,6 +3205,160 @@ IN_PROC_BROWSER_TEST_F(AccessProxyingURLLoaderFactoryBrowserTest,
    EXPECT_EQ(origin_requests_.load(std::memory_order_relaxed), origin_before);
  }
  
@@ -964,10 +990,10 @@ index 92d61fee37900aab0fd269cfbe571d0c6c0ade51..132d36c5985a671b610b7dd5f1189177
  
  struct AccessPolicyBarrierReleaseResult {
 diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
-index 567f629ad3a15a9d4c33c4af24ab2a862378cc84..20b8f1eaedcdf9c238eabf3e06844a7c80ed10e0 100644
+index d962b0d13b1648f3a770a4e03ea156c41f6a8fab..4906b55ad857026dfa2e8fa563cef4b85f8c8cd1 100644
 --- a/chrome/browser/chrome_content_browser_client.cc
 +++ b/chrome/browser/chrome_content_browser_client.cc
-@@ -430,6 +430,7 @@
+@@ -431,6 +431,7 @@
  #include "mojo/public/cpp/bindings/remote.h"
  #include "net/base/data_url.h"
  #include "net/base/features.h"
@@ -975,7 +1001,7 @@ index 567f629ad3a15a9d4c33c4af24ab2a862378cc84..20b8f1eaedcdf9c238eabf3e06844a7c
  #include "net/base/url_util.h"
  #include "net/cookies/cookie_setting_override.h"
  #include "net/cookies/site_for_cookies.h"
-@@ -7317,6 +7318,20 @@ ChromeContentBrowserClient::GetWebSocketOptions(
+@@ -7364,6 +7365,20 @@ ChromeContentBrowserClient::ChromeContentBrowserClient() {
    return options;
  }
  
@@ -997,10 +1023,10 @@ index 567f629ad3a15a9d4c33c4af24ab2a862378cc84..20b8f1eaedcdf9c238eabf3e06844a7c
      content::RenderFrameHost* frame,
      WebSocketFactory factory,
 diff --git a/chrome/browser/chrome_content_browser_client.h b/chrome/browser/chrome_content_browser_client.h
-index 735d9e5c34654c27acfd89a93d49b32e04116723..f359692f4afc255503b48df0c1a427089889a131 100644
+index 63e1c9134b025d97298b69f0cccae21a19d42c5a..4fd1999ec416b170942ceebcb64000d8805d4528 100644
 --- a/chrome/browser/chrome_content_browser_client.h
 +++ b/chrome/browser/chrome_content_browser_client.h
-@@ -754,6 +754,11 @@ class ChromeContentBrowserClient : public content::ContentBrowserClient {
+@@ -754,6 +754,11 @@
                                        const GURL& url) override;
    content::ContentBrowserClient::WebSocketOptions GetWebSocketOptions(
        content::RenderFrameHost* frame) override;
@@ -1013,49 +1039,183 @@ index 735d9e5c34654c27acfd89a93d49b32e04116723..f359692f4afc255503b48df0c1a42708
        content::RenderFrameHost* frame,
        WebSocketFactory factory,
 diff --git a/chrome/browser/net/network_context_configuration_browsertest.cc b/chrome/browser/net/network_context_configuration_browsertest.cc
-index ef347650ddab4050c12e9bcf5be024e3cab9841f..aa97a01d7d4fbfe892b65853c43e5504a452573f 100644
+index b6e53962a099a53ec431b65155df302c391ddfcf..ece5394ae80db1643a2e6cb00adae0ef17c6b511 100644
 --- a/chrome/browser/net/network_context_configuration_browsertest.cc
 +++ b/chrome/browser/net/network_context_configuration_browsertest.cc
-@@ -96,6 +96,7 @@
- #include "services/network/public/cpp/network_connection_tracker.h"
- #include "services/network/public/cpp/resource_request.h"
- #include "services/network/public/cpp/simple_url_loader.h"
-+#include "services/network/public/mojom/aegis_access_route_types.mojom.h"
- #include "services/network/public/mojom/cookie_manager.mojom.h"
- #include "services/network/public/mojom/host_resolver.mojom.h"
- #include "services/network/public/mojom/network_service.mojom.h"
-@@ -2064,7 +2065,8 @@ class NetworkContextConfigurationProxySettingsBrowserTest
+@@ -2065,7 +2065,8 @@
            /*network_restrictions_id=*/
            network::GetTestNetworkRestrictionsId(),
            /*target_address_space=*/network::mojom::IPAddressSpace::kUnknown,
--          /*target_network=*/std::nullopt);
+-          /*target_network=*/std::nullopt, /*required_proxy=*/nullptr);
 +          /*target_network=*/std::nullopt,
 +          /*access_route=*/nullptr);
        waiters.emplace_back(std::move(client));
      }
      expected_connections_run_loop.Run();
 diff --git a/chrome/browser/net/websocket_browsertest.cc b/chrome/browser/net/websocket_browsertest.cc
-index f38ffa2786b874af1b500dbd8250cf8df6117094..47d3e2bf859f9e16a5ad1b618105913a61f99bb4 100644
+index a50e594de2c1f31c31ca70c8f4c244cbb522e408..273843d5b1e9d84938af825ea9608828128a1028 100644
 --- a/chrome/browser/net/websocket_browsertest.cc
 +++ b/chrome/browser/net/websocket_browsertest.cc
-@@ -70,6 +70,7 @@
- #include "services/network/public/cpp/features.h"
- #include "services/network/public/cpp/ip_address_space_overrides_test_utils.h"
- #include "services/network/public/cpp/network_switches.h"
-+#include "services/network/public/mojom/aegis_access_route_types.mojom.h"
- #include "services/network/public/mojom/ip_address_space.mojom.h"
- #include "services/network/public/mojom/network_context.mojom.h"
- #include "services/network/public/mojom/websocket.mojom.h"
-@@ -188,7 +189,8 @@ class WebSocketBrowserTest : public InProcessBrowserTest {
+@@ -189,7 +189,8 @@
          /*throttling_profile_id=*/std::nullopt,
          /*network_restrictions_id=*/network::GetTestNetworkRestrictionsId(),
          /*target_address_space=*/network::mojom::IPAddressSpace::kUnknown,
--        /*target_network=*/std::nullopt);
+-        /*target_network=*/std::nullopt, /*required_proxy=*/nullptr);
 +        /*target_network=*/std::nullopt,
 +        /*access_route=*/nullptr);
    }
  
    void SetBlockThirdPartyCookies(bool blocked) {
+diff --git a/components/aegis_access/access_network_context_state_unittest.cc b/components/aegis_access/access_network_context_state_unittest.cc
+index 45f09694459a46967825f950b12bce3b18a859a4..414c523875f216adcbc6d5c7a6decc638b119e96 100644
+--- a/components/aegis_access/access_network_context_state_unittest.cc
++++ b/components/aegis_access/access_network_context_state_unittest.cc
+@@ -280,6 +280,145 @@ TEST_F(AccessNetworkContextStateTest, WebSocketGrantBindsDocumentNodeAndRevocati
+   EXPECT_FALSE(owner_->CreateWebSocketRoute(*grant, target, isolation));
+ }
+ 
++TEST_F(AccessNetworkContextStateTest, WebSocketRouteEnforcesStrictSiteProxyAndRevocation) {
++  auto snapshot = Snapshot();
++  snapshot->sequence = 2;
++  snapshot->common_generations->policy_generation = 2;
++  auto& endpoint = *snapshot->endpoints.front();
++  endpoint.transport = mojom::AegisAccessProxyTransport::kHttps;
++  endpoint.proxy_group_id = net::FixedHttpsProxyGroup("127.0.0.1", endpoint.port).value();
++  endpoint.registration_id = "fixed-registration";
++  endpoint.listener_binding.reset();
++  auto test_profile_endpoint = mojom::AegisAccessProxyEndpoint::New();
++  test_profile_endpoint->proxy_group_id = "internal-test-profile:strict-node";
++  test_profile_endpoint->registration_id = "test-profile-registration";
++  test_profile_endpoint->selection_generation = 1;
++  test_profile_endpoint->canonical_host = "127.0.0.1";
++  test_profile_endpoint->port = server_.port();
++  test_profile_endpoint->transport = mojom::AegisAccessProxyTransport::kHttp;
++  test_profile_endpoint->credentials = net::AuthCredentials(u"local-user", u"local-secret");
++  snapshot->endpoints.push_back(std::move(test_profile_endpoint));
++  auto& rule = *snapshot->rules.front();
++  rule.rule_id = "strict-site:secure.page.test:https";
++  rule.destination_host = "secure.page.test";
++  rule.top_level_site = "https://page.test";
++  rule.scope = mojom::AegisAccessRuleScope::kSite;
++  rule.schemes = {mojom::AegisAccessScheme::kWss};
++  rule.proxy_group_id = endpoint.proxy_group_id;
++  auto test_profile_rule = rule.Clone();
++  test_profile_rule->rule_id = "strict-site:local.page.test:https";
++  test_profile_rule->destination_host = "local.page.test";
++  test_profile_rule->proxy_group_id = "internal-test-profile:strict-node";
++  snapshot->rules.push_back(std::move(test_profile_rule));
++  ASSERT_TRUE(owner_->Install(*snapshot));
++
++  const GURL target("wss://chat.test/ws");
++  const auto page = url::Origin::Create(GURL("https://secure.page.test"));
++  const auto isolation = net::IsolationInfo::CreateForInternalRequest(page);
++  std::vector<mojo::PendingRemote<mojom::AegisAccessWebSocketControl>> controls;
++  auto make_route = [&](const url::Origin& source_origin,
++                        const std::string& registration_id,
++                        bool with_control = true) {
++    auto route = mojom::AegisAccessWebSocketRoute::New();
++    route->binding = mojom::AegisAccessFactoryBinding::New();
++    route->binding->owner = snapshot->owner.Clone();
++    route->binding->incarnation = snapshot->incarnation;
++    route->binding->attribution = mojom::AegisAccessAttribution::kDocument;
++    route->binding->document_token = "trusted-document";
++    route->binding->top_frame_site = net::SchemefulSite(source_origin).GetURL();
++    route->envelope = mojom::AegisAccessRequestEnvelope::New();
++    route->envelope->target = target;
++    route->envelope->method = "GET";
++    route->envelope->request_token = "strict-route-socket";
++    route->envelope->incarnation = snapshot->incarnation;
++    route->envelope->required_proxy_source = source_origin.GetURL();
++    route->envelope->registration_id = registration_id;
++    route->envelope->generations = mojom::AegisAccessGenerations::New(2, 1, 1, 1, 1);
++    if (with_control) {
++      mojo::PendingRemote<mojom::AegisAccessWebSocketControl> control_remote;
++      route->control = control_remote.InitWithNewPipeAndPassReceiver();
++      controls.push_back(std::move(control_remote));
++    }
++    return route;
++  };
++
++  int net_error = net::OK;
++  auto valid_route = make_route(page, endpoint.registration_id);
++  auto state = owner_->CreateWebSocketRoute(*valid_route, target, isolation, &net_error);
++  ASSERT_TRUE(state);
++  EXPECT_EQ(net_error, net::OK);
++  EXPECT_TRUE(state->uses_fixed_https_route());
++  EXPECT_TRUE(state->requires_site_proxy());
++  EXPECT_TRUE(state->IsCurrentRouteLive());
++  ASSERT_TRUE(state->BeginSend(target, "GET", false).route);
++
++  // Strict test-profile site bindings must also route WebSockets when ready.
++  const auto local_page = url::Origin::Create(GURL("https://local.page.test"));
++  const auto local_isolation = net::IsolationInfo::CreateForInternalRequest(local_page);
++  net_error = net::OK;
++  auto test_profile_route = make_route(local_page, "test-profile-registration");
++  auto test_profile_state = owner_->CreateWebSocketRoute(
++      *test_profile_route, target, local_isolation, &net_error);
++  ASSERT_TRUE(test_profile_state);
++  EXPECT_EQ(net_error, net::OK);
++  EXPECT_FALSE(test_profile_state->uses_fixed_https_route());
++  EXPECT_TRUE(test_profile_state->uses_managed_route());
++  EXPECT_TRUE(test_profile_state->requires_site_proxy());
++  EXPECT_TRUE(test_profile_state->IsCurrentRouteLive());
++  ASSERT_TRUE(test_profile_state->BeginSend(target, "GET", false).route);
++
++  // Reject cross-group registration substitution on a strict test-profile site.
++  net_error = net::OK;
++  auto wrong_reg = make_route(local_page, endpoint.registration_id);
++  EXPECT_FALSE(owner_->CreateWebSocketRoute(
++      *wrong_reg, target, local_isolation, &net_error));
++  EXPECT_EQ(net_error, net::ERR_BLOCKED_BY_CLIENT);
++
++  // Reject mismatched isolation top_frame_origin.
++  net_error = net::OK;
++  auto mismatch_route = make_route(page, endpoint.registration_id);
++  EXPECT_FALSE(owner_->CreateWebSocketRoute(
++      *mismatch_route, target,
++      net::IsolationInfo::CreateForInternalRequest(
++          url::Origin::Create(GURL("https://another.test"))),
++      &net_error));
++  EXPECT_EQ(net_error, net::ERR_BLOCKED_BY_CLIENT);
++
++  // Reject missing control receiver and empty registration_id for strict sites.
++  net_error = net::OK;
++  auto no_control = make_route(page, endpoint.registration_id, /*with_control=*/false);
++  EXPECT_FALSE(owner_->CreateWebSocketRoute(*no_control, target, isolation, &net_error));
++  EXPECT_EQ(net_error, net::ERR_BLOCKED_BY_CLIENT);
++
++  net_error = net::OK;
++  auto empty_reg = make_route(page, "");
++  EXPECT_FALSE(owner_->CreateWebSocketRoute(*empty_reg, target, isolation, &net_error));
++  EXPECT_EQ(net_error, net::ERR_BLOCKED_BY_CLIENT);
++
++  // Revoking the fixed-HTTPS strict rule marks only that route non-live while
++  // keeping the strict test-profile route live until restoration.
++  int revoked = 0;
++  auto subscription = state->ObserveRegistrationRevocation(
++      base::BindRepeating([](int* count) { ++*count; }, &revoked));
++  int test_profile_revoked = 0;
++  auto test_profile_subscription = test_profile_state->ObserveRegistrationRevocation(
++      base::BindRepeating([](int* count) { ++*count; }, &test_profile_revoked));
++  snapshot->rules.erase(snapshot->rules.begin());
++  ++snapshot->sequence;
++  ++snapshot->common_generations->policy_generation;
++  ASSERT_TRUE(owner_->Install(*snapshot));
++  EXPECT_FALSE(state->IsCurrentRouteLive());
++  EXPECT_TRUE(test_profile_state->IsCurrentRouteLive());
++  environment_.RunUntilIdle();
++  EXPECT_EQ(revoked, 1);
++  EXPECT_EQ(test_profile_revoked, 0);
++
++  ASSERT_TRUE(owner_->EnterRestoring(key_, snapshot->incarnation));
++  environment_.RunUntilIdle();
++  EXPECT_EQ(test_profile_revoked, 1);
++  EXPECT_FALSE(test_profile_state->IsCurrentRouteLive());
++}
++
+ #if BUILDFLAG(ENABLE_REPORTING)
+ TEST_F(AccessNetworkContextStateTest, DisablesOnlyReportsFromProtectedDocument) {
+   const auto strict_source = base::UnguessableToken::Create();
 diff --git a/components/aegis_access/request_ownership_registry.cc b/components/aegis_access/request_ownership_registry.cc
 index 9abc3517be8b66ca0801674dd9e639ef1718cb4b..7c4b014fe0b07b1461431dde24ae80799ebe2748 100644
 --- a/components/aegis_access/request_ownership_registry.cc
@@ -1280,144 +1440,101 @@ index 49f1b106d0f9902ab429d5947248261e65d35e30..10b60409401569f31d2da43be9a88ffb
    RequestOwnershipStatus FindAndValidateEntry(
        const std::string& request_id,
 diff --git a/components/private_ai/tls_websocket_client_unittest.cc b/components/private_ai/tls_websocket_client_unittest.cc
-index 008089a57d0ef4cc59a1728ef5be08fb0d3e98a9..f20579b8d0c1ba06361b664fba196c50dcc2fc32 100644
+index b2e956a5c9fa3ad8bd9b00cbd17c66ff285e6d5b..28f62a4264fe54eef9543d3fea875f8d267ff93d 100644
 --- a/components/private_ai/tls_websocket_client_unittest.cc
 +++ b/components/private_ai/tls_websocket_client_unittest.cc
-@@ -26,6 +26,7 @@
- #include "mojo/public/cpp/system/data_pipe.h"
- #include "net/base/net_errors.h"
- #include "services/network/public/cpp/network_context_getter.h"
-+#include "services/network/public/mojom/aegis_access_route_types.mojom.h"
- #include "services/network/public/mojom/network_context.mojom.h"
- #include "services/network/public/mojom/websocket.mojom.h"
- #include "services/network/test/test_network_context.h"
-@@ -58,7 +59,8 @@ class MockNetworkContext : public network::TestNetworkContext {
-       const std::optional<base::UnguessableToken>& throttling_profile_id,
+@@ -60,7 +60,7 @@
        const base::UnguessableToken& network_restrictions_id,
        network::mojom::IPAddressSpace target_address_space,
--      std::optional<int64_t> target_network) override {
-+      std::optional<int64_t> target_network,
+       std::optional<int64_t> target_network,
+-      network::mojom::AegisAccessWebSocketGrantPtr required_proxy) override {
 +      network::mojom::AegisAccessWebSocketRoutePtr access_route) override {
      create_called_ = true;
      pending_handshake_client_ = std::move(handshake_client);
    }
 diff --git a/components/private_ai/websocket_client_unittest.cc b/components/private_ai/websocket_client_unittest.cc
-index 79baa8d118b4d0c6ee9eb90b59b455dbac845da0..f878f01d6f588586f0d589a9eb15ff17172c49a5 100644
+index e3cfe2d11065dabe6f75d72c7ad62547512291f5..5d46210aac8ffe8d8260cbe93146c63269c2affc 100644
 --- a/components/private_ai/websocket_client_unittest.cc
 +++ b/components/private_ai/websocket_client_unittest.cc
-@@ -21,6 +21,7 @@
- #include "mojo/public/cpp/system/data_pipe.h"
- #include "net/base/net_errors.h"
- #include "services/network/public/cpp/network_context_getter.h"
-+#include "services/network/public/mojom/aegis_access_route_types.mojom.h"
- #include "services/network/public/mojom/network_context.mojom.h"
- #include "services/network/public/mojom/websocket.mojom.h"
- #include "services/network/test/test_network_context.h"
-@@ -55,7 +56,8 @@ class MockNetworkContext : public network::TestNetworkContext {
-       const std::optional<base::UnguessableToken>& throttling_profile_id,
+@@ -57,7 +57,7 @@
        const base::UnguessableToken& network_restrictions_id,
        network::mojom::IPAddressSpace target_address_space,
--      std::optional<int64_t> target_network) override {
-+      std::optional<int64_t> target_network,
+       std::optional<int64_t> target_network,
+-      network::mojom::AegisAccessWebSocketGrantPtr required_proxy) override {
 +      network::mojom::AegisAccessWebSocketRoutePtr access_route) override {
      create_called_ = true;
      pending_handshake_client_ = std::move(handshake_client);
      additional_headers_ = std::move(additional_headers);
 diff --git a/components/streaming_client/streaming_websocket_client.cc b/components/streaming_client/streaming_websocket_client.cc
-index 9418a8260309a96bddbae14c65148ce831a34e64..b0e95dafbf17cefe6e2e4f112d8a2e3f6d2c1cf1 100644
+index 89d24954ee38c919db02dbf02a6374ea97c9c935..d7c9ec014eb5ba8134bf11773849b5a16b5cc214 100644
 --- a/components/streaming_client/streaming_websocket_client.cc
 +++ b/components/streaming_client/streaming_websocket_client.cc
-@@ -20,6 +20,7 @@
- #include "net/traffic_annotation/network_traffic_annotation.h"
- #include "services/network/public/cpp/constants.h"
- #include "services/network/public/mojom/ip_address_space.mojom.h"
-+#include "services/network/public/mojom/aegis_access_route_types.mojom.h"
- #include "services/network/public/mojom/network_context.mojom.h"
- #include "url/gurl.h"
- #include "url/origin.h"
-@@ -142,7 +143,8 @@ void StreamingWebSocketClient::Connect() {
+@@ -143,7 +143,8 @@
        // any page/frame, so no Connection Allowlist restrictions should apply.
        network::GetNoOpNetworkRestrictionsId(),
        /*target_address_space=*/network::mojom::IPAddressSpace::kUnknown,
--      /*target_network=*/std::nullopt);
+-      /*target_network=*/std::nullopt, /*required_proxy=*/nullptr);
 +      /*target_network=*/std::nullopt,
 +      /*access_route=*/nullptr);
  }
  
  void StreamingWebSocketClient::WriteToDataPipe(
 diff --git a/components/streaming_client/streaming_websocket_client_unittest.cc b/components/streaming_client/streaming_websocket_client_unittest.cc
-index b39db94103ff623e487e4a61113be4532f0342de..e2f1f842f8af5c13cb6078373dae1394f23e54a1 100644
+index 33e5aa04699c920fea84085343bb2b1a1c752b3a..2819eb8b59a93d3ef7384c935d6fc6ea81b812ac 100644
 --- a/components/streaming_client/streaming_websocket_client_unittest.cc
 +++ b/components/streaming_client/streaming_websocket_client_unittest.cc
-@@ -24,6 +24,7 @@
- #include "net/base/net_errors.h"
- #include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
- #include "services/network/public/mojom/ip_address_space.mojom.h"
-+#include "services/network/public/mojom/aegis_access_route_types.mojom.h"
- #include "services/network/public/mojom/network_context.mojom.h"
- #include "services/network/public/mojom/websocket.mojom.h"
- #include "services/network/test/test_network_context.h"
-@@ -57,7 +58,8 @@ class MockNetworkContext : public network::TestNetworkContext {
-       const std::optional<base::UnguessableToken>& throttling_profile_id,
+@@ -59,7 +59,7 @@
        const base::UnguessableToken& network_restrictions_id,
        network::mojom::IPAddressSpace target_address_space,
--      std::optional<int64_t> target_network) override {
-+      std::optional<int64_t> target_network,
+       std::optional<int64_t> target_network,
+-      network::mojom::AegisAccessWebSocketGrantPtr required_proxy) override {
 +      network::mojom::AegisAccessWebSocketRoutePtr access_route) override {
      create_called = true;
      pending_handshake_client = std::move(handshake_client);
      additional_headers_ = std::move(additional_headers);
 diff --git a/content/browser/websockets/websocket_connector_impl.cc b/content/browser/websockets/websocket_connector_impl.cc
-index 1aea1830549881cac420c57248f57df4ceb6c88e..c4f827a70beed60e2a9dfd1045fe719b824c1757 100644
+index eeb8468ac139b320aea9794d948cc1fa1ee3504a..5e027e86f017e9821ceb704cbeb6b4cd5a89d991 100644
 --- a/content/browser/websockets/websocket_connector_impl.cc
 +++ b/content/browser/websockets/websocket_connector_impl.cc
-@@ -28,6 +28,7 @@
- #include "net/storage_access_api/status.h"
- #include "services/network/public/cpp/features.h"
- #include "services/network/public/cpp/websocket_utils.h"
-+#include "services/network/public/mojom/aegis_access_route_types.mojom.h"
- #include "url/gurl.h"
- 
- namespace content {
-@@ -143,7 +144,7 @@ void WebSocketConnectorImpl::Connect(
- 
-   content::ContentBrowserClient::WebSocketFactory factory = base::BindOnce(
-       ConnectCalledByContentBrowserClient, requested_protocols,
--      storage_access_api_status_, isolation_info_, frame_id_,
-+      storage_access_api_status_, isolation_info_, frame_id_, weak_document_,
-       devtools_worker_token_, origin_, client_security_state_->Clone(),
-       options.options, std::move(throttling_profile_id),
-       network_restrictions_id_, target_address_space, target_network);
-@@ -178,6 +179,7 @@ void WebSocketConnectorImpl::ConnectCalledByContentBrowserClient(
-     net::StorageAccessApiStatus storage_access_api_status,
-     const net::IsolationInfo& isolation_info,
-     const content::GlobalRenderFrameHostId& frame_id,
-+    const WeakDocumentPtr& weak_document,
-     std::optional<base::UnguessableToken> devtools_worker_token,
-     const url::Origin& origin,
-     network::mojom::ClientSecurityStatePtr client_security_state,
-@@ -200,6 +202,11 @@ void WebSocketConnectorImpl::ConnectCalledByContentBrowserClient(
-   if (!process) {
-     return;
-   }
-+  // Extension interception can complete after the creator navigates away.
-+  RenderFrameHost* creator_frame = weak_document.AsRenderFrameHostIfValid();
-+  if (frame_id.frame_routing_id != IPC::mojom::kRoutingIdNone && !creator_frame) {
-+    return;
-+  }
- 
-   net::HttpRequestHeaders extra_headers;
-   devtools_instrumentation::ApplyExtraHeadersForWebSocket(
-@@ -212,39 +219,90 @@ void WebSocketConnectorImpl::ConnectCalledByContentBrowserClient(
+@@ -224,58 +224,139 @@ namespace content {
          network::mojom::HttpHeader::New(it.name(), it.value()));
    }
  
+-  network::mojom::AegisAccessWebSocketGrantPtr required_proxy;
++  // Extension interception can complete after the creator navigates away.
++  RenderFrameHost* creator_frame =
++      initiating_document.AsRenderFrameHostIfValid();
++  if (frame_id.frame_routing_id != IPC::mojom::kRoutingIdNone &&
++      !creator_frame) {
++    return;
++  }
+ #if BUILDFLAG(IS_MAC)
+-  // 扩展可以异步返回。原文档离开后不能借新页面的身份重开旧握手。
+-  auto* frame = initiating_document.AsRenderFrameHostIfValid();
+-  if (frame_id.frame_routing_id != IPC::mojom::kRoutingIdNone && !frame)
++  const auto& top = isolation_info.top_frame_origin();
++  const auto& site = isolation_info.network_isolation_key().GetTopFrameSite();
++  const bool require_site_proxy =
++      required_proxy_at_start ||
++      content::MustBlockUnproxiedTransport(
++          process->GetBrowserContext(), creator_frame,
++          top ? top->GetURL() : GURL(), !top && site ? &*site : nullptr);
++  if (require_site_proxy && !creator_frame) {
++    mojo::Remote<network::mojom::WebSocketHandshakeClient>(
++        std::move(handshake_client))
++        ->OnFailure("Site requires its designated proxy",
++                    net::ERR_BLOCKED_BY_CLIENT, -1);
+     return;
++  }
++#endif
++
 +  GetContentClient()->browser()->PrepareWebSocketAccessRoute(
 +      *process, creator_frame, url,
 +      base::BindOnce(
-+          &WebSocketConnectorImpl::DispatchPreparedWebSocket, requested_protocols,
-+          storage_access_api_status, isolation_info, frame_id, weak_document,
-+          origin, std::move(client_security_state), options, throttling_profile_id,
++          &WebSocketConnectorImpl::DispatchPreparedWebSocket,
++          requested_protocols, storage_access_api_status, isolation_info,
++          frame_id, initiating_document, required_proxy_at_start, origin,
++          std::move(client_security_state), options, throttling_profile_id,
 +          network_restrictions_id, target_address_space, target_network, url,
 +          std::move(additional_headers), std::move(handshake_client),
 +          std::move(auth_handler), std::move(trusted_header_client)));
@@ -1428,7 +1545,8 @@ index 1aea1830549881cac420c57248f57df4ceb6c88e..c4f827a70beed60e2a9dfd1045fe719b
 +    net::StorageAccessApiStatus storage_access_api_status,
 +    const net::IsolationInfo& isolation_info,
 +    const content::GlobalRenderFrameHostId& frame_id,
-+    const WeakDocumentPtr& weak_document,
++    WeakDocumentPtr initiating_document,
++    bool required_proxy_at_start,
 +    const url::Origin& origin,
 +    network::mojom::ClientSecurityStatePtr client_security_state,
 +    uint32_t options,
@@ -1446,9 +1564,11 @@ index 1aea1830549881cac420c57248f57df4ceb6c88e..c4f827a70beed60e2a9dfd1045fe719b
 +  CHECK(BrowserThread::CurrentlyOn(BrowserThread::UI),
 +        base::NotFatalUntil::M159);
 +  RenderProcessHost* process = RenderProcessHost::FromID(frame_id.child_id);
++  RenderFrameHost* creator_frame =
++      initiating_document.AsRenderFrameHostIfValid();
 +  if (!process ||
 +      (frame_id.frame_routing_id != IPC::mojom::kRoutingIdNone &&
-+       !weak_document.AsRenderFrameHostIfValid())) {
++       !creator_frame)) {
 +    return;
 +  }
 +
@@ -1459,6 +1579,35 @@ index 1aea1830549881cac420c57248f57df4ceb6c88e..c4f827a70beed60e2a9dfd1045fe719b
 +                    route_error, -1);
 +    return;
 +  }
++
++#if BUILDFLAG(IS_MAC)
+   const auto& top = isolation_info.top_frame_origin();
+   const auto& site = isolation_info.network_isolation_key().GetTopFrameSite();
+-  if (required_proxy_at_start || content::MustBlockUnproxiedTransport(
+-          process->GetBrowserContext(), frame,
+-          top ? top->GetURL() : GURL(), !top && site ? &*site : nullptr)) {
+-    required_proxy = content::GetAegisWebSocketGrant(frame, url);
+-    if (!required_proxy) {
+-      mojo::Remote<network::mojom::WebSocketHandshakeClient>(std::move(handshake_client))
+-          ->OnFailure("Site requires its designated proxy", net::ERR_BLOCKED_BY_CLIENT, -1);
+-      return;
+-    }
++  const bool require_site_proxy =
++      required_proxy_at_start ||
++      content::MustBlockUnproxiedTransport(
++          process->GetBrowserContext(), creator_frame,
++          top ? top->GetURL() : GURL(), !top && site ? &*site : nullptr);
++  if (require_site_proxy &&
++      (!access_route || !access_route->envelope ||
++       !access_route->envelope->required_proxy_source ||
++       access_route->envelope->registration_id.empty())) {
++    mojo::Remote<network::mojom::WebSocketHandshakeClient>(
++        std::move(handshake_client))
++        ->OnFailure("Site requires its designated proxy",
++                    net::ERR_BLOCKED_BY_CLIENT, -1);
++    return;
+   }
+ #endif
 +
    content::StoragePartition* storage_partition = process->GetStoragePartition();
  #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
@@ -1495,7 +1644,8 @@ index 1aea1830549881cac420c57248f57df4ceb6c88e..c4f827a70beed60e2a9dfd1045fe719b
 +          ? static_cast<StoragePartitionImpl*>(storage_partition)
 +                ->CreateURLLoaderNetworkObserverForServiceOrSharedWorker(
 +                    ToOriginatingProcessId(frame_id.child_id), origin)
-+          : storage_partition->CreateURLLoaderNetworkObserverForFrame(frame_id);
++          : storage_partition->CreateURLLoaderNetworkObserverForFrame(
++                frame_id);
  
    storage_partition->GetNetworkContext()->CreateWebSocket(
        url, requested_protocols, storage_access_api_status, isolation_info,
@@ -1511,14 +1661,14 @@ index 1aea1830549881cac420c57248f57df4ceb6c88e..c4f827a70beed60e2a9dfd1045fe719b
 +      throttling_profile_id, network_restrictions_id, target_address_space,
        target_network == net::handles::kInvalidNetworkHandle
            ? std::nullopt
--          : std::make_optional(target_network));
+-          : std::make_optional(target_network), std::move(required_proxy));
 +          : std::make_optional(target_network),
 +      std::move(access_route));
  }
  
  }  // namespace content
 diff --git a/content/browser/websockets/websocket_connector_impl.h b/content/browser/websockets/websocket_connector_impl.h
-index 96bd51aaa9d8e731f4e72a822fe32c502cd2eed4..c7c077c40e85a5c1352870c4c2c8b0ba8c0fda0d 100644
+index 0f0aa3473301d035b080a7647c7a52a7bde3d51c..be668853166d9f97060c816c069d8a27544a7b17 100644
 --- a/content/browser/websockets/websocket_connector_impl.h
 +++ b/content/browser/websockets/websocket_connector_impl.h
 @@ -25,6 +25,10 @@
@@ -1532,15 +1682,7 @@ index 96bd51aaa9d8e731f4e72a822fe32c502cd2eed4..c7c077c40e85a5c1352870c4c2c8b0ba
  namespace content {
  
  class WebSocketConnectorImpl final : public blink::mojom::WebSocketConnector {
-@@ -64,6 +68,7 @@ class WebSocketConnectorImpl final : public blink::mojom::WebSocketConnector {
-       net::StorageAccessApiStatus storage_access_api_status,
-       const net::IsolationInfo& isolation_info,
-       const content::GlobalRenderFrameHostId& frame_id,
-+      const WeakDocumentPtr& weak_document,
-       std::optional<base::UnguessableToken> devtools_worker_token,
-       const url::Origin& origin,
-       network::mojom::ClientSecurityStatePtr client_security_state,
-@@ -81,6 +86,27 @@ class WebSocketConnectorImpl final : public blink::mojom::WebSocketConnector {
+@@ -82,6 +86,28 @@ class WebSocketConnectorImpl final : public blink::mojom::WebSocketConnector {
        mojo::PendingRemote<network::mojom::TrustedHeaderClient>
            trusted_header_client);
  
@@ -1549,7 +1691,8 @@ index 96bd51aaa9d8e731f4e72a822fe32c502cd2eed4..c7c077c40e85a5c1352870c4c2c8b0ba
 +      net::StorageAccessApiStatus storage_access_api_status,
 +      const net::IsolationInfo& isolation_info,
 +      const content::GlobalRenderFrameHostId& frame_id,
-+      const WeakDocumentPtr& weak_document,
++      WeakDocumentPtr initiating_document,
++      bool required_proxy_at_start,
 +      const url::Origin& origin,
 +      network::mojom::ClientSecurityStatePtr client_security_state,
 +      uint32_t options,
@@ -1569,7 +1712,7 @@ index 96bd51aaa9d8e731f4e72a822fe32c502cd2eed4..c7c077c40e85a5c1352870c4c2c8b0ba
    const WeakDocumentPtr weak_document_;
    const url::Origin origin_;
 diff --git a/content/public/browser/content_browser_client.cc b/content/public/browser/content_browser_client.cc
-index 53fa92736af79848915057f06299c126c246b6c4..8ee75ac455c767b69d2d8d58903a1040c116c1ab 100644
+index c8858da02f3b75ebccb6c10a1b0232751ab2872b..d7323b1ce532dfe193841630f29b00b16e870217 100644
 --- a/content/public/browser/content_browser_client.cc
 +++ b/content/public/browser/content_browser_client.cc
 @@ -70,6 +70,7 @@
@@ -1588,7 +1731,7 @@ index 53fa92736af79848915057f06299c126c246b6c4..8ee75ac455c767b69d2d8d58903a1040
  #include "services/network/public/mojom/network_context.mojom.h"
  #include "services/network/public/mojom/network_service.mojom.h"
  #include "services/network/public/mojom/web_transport.mojom.h"
-@@ -1160,6 +1162,14 @@ ContentBrowserClient::GetWebSocketOptions(RenderFrameHost* frame) {
+@@ -1160,6 +1162,14 @@
    return options;
  }
  
@@ -1604,10 +1747,10 @@ index 53fa92736af79848915057f06299c126c246b6c4..8ee75ac455c767b69d2d8d58903a1040
      RenderFrameHost* frame,
      WebSocketFactory factory,
 diff --git a/content/public/browser/content_browser_client.h b/content/public/browser/content_browser_client.h
-index 8c39e6df713acf0099255e4db986f6e710c7016b..2ed5ca2b86278606b104354236cf82a9aa0fea2b 100644
+index 6295167a6c2c0ef2355e965d31e508b905136633..9b328b7b7dfea067e58b283171bf234985a07508 100644
 --- a/content/public/browser/content_browser_client.h
 +++ b/content/public/browser/content_browser_client.h
-@@ -173,6 +173,7 @@ namespace network {
+@@ -173,6 +173,7 @@
  class SharedURLLoaderFactory;
  class URLLoaderFactoryBuilder;
  namespace mojom {
@@ -1615,7 +1758,7 @@ index 8c39e6df713acf0099255e4db986f6e710c7016b..2ed5ca2b86278606b104354236cf82a9
  class TrustedHeaderClient;
  class URLLoader;
  class URLLoaderClient;
-@@ -2088,6 +2089,17 @@ class CONTENT_EXPORT ContentBrowserClient {
+@@ -2088,6 +2089,17 @@ class URLLoaderClient;
    // Returns the WebSocket creation options.
    virtual WebSocketOptions GetWebSocketOptions(RenderFrameHost* frame);
  
@@ -1634,142 +1777,108 @@ index 8c39e6df713acf0099255e4db986f6e710c7016b..2ed5ca2b86278606b104354236cf82a9
        const GURL& /* url */,
        std::vector<network::mojom::HttpHeaderPtr> /* additional_headers */,
 diff --git a/device/fido/cable/fido_tunnel_device.cc b/device/fido/cable/fido_tunnel_device.cc
-index ae12f5f06ba87731e32bb91c7ea68a9bfc4ef7fa..72147b9dc992f38066d4572d1c4465745c10eb8f 100644
+index cf99edf7dd4ef542240dc0e36bfc38f8c4569707..93935d54cd0c0a0c761b66005431b3ab82537313 100644
 --- a/device/fido/cable/fido_tunnel_device.cc
 +++ b/device/fido/cable/fido_tunnel_device.cc
-@@ -27,6 +27,7 @@
- #include "net/storage_access_api/status.h"
- #include "net/traffic_annotation/network_traffic_annotation.h"
- #include "services/network/public/cpp/constants.h"
-+#include "services/network/public/mojom/aegis_access_route_types.mojom.h"
- #include "services/network/public/mojom/client_security_state.mojom.h"
- #include "services/network/public/mojom/network_context.mojom.h"
- #include "third_party/boringssl/src/include/openssl/aes.h"
-@@ -170,7 +171,8 @@ FidoTunnelDevice::FidoTunnelDevice(
+@@ -171,7 +171,8 @@
        // It does not belong to any webpage, so we bypass connection allowlists.
        /*network_restrictions_id=*/network::GetNoOpNetworkRestrictionsId(),
        /*target_address_space=*/network::mojom::IPAddressSpace::kUnknown,
--      /*target_network=*/std::nullopt);
+-      /*target_network=*/std::nullopt, /*required_proxy=*/nullptr);
 +      /*target_network=*/std::nullopt,
 +      /*access_route=*/nullptr);
  }
  
  FidoTunnelDevice::FidoTunnelDevice(
-@@ -233,7 +235,8 @@ FidoTunnelDevice::FidoTunnelDevice(
+@@ -234,7 +235,8 @@ FidoTunnelDevice::FidoTunnelDevice(
        // It does not belong to any webpage, so we bypass connection allowlists.
        /*network_restrictions_id=*/network::GetNoOpNetworkRestrictionsId(),
        /*target_address_space=*/network::mojom::IPAddressSpace::kUnknown,
--      /*target_network=*/std::nullopt);
+-      /*target_network=*/std::nullopt, /*required_proxy=*/nullptr);
 +      /*target_network=*/std::nullopt,
 +      /*access_route=*/nullptr);
  }
  
  FidoTunnelDevice::~FidoTunnelDevice() {
 diff --git a/device/fido/cable/v2_authenticator.cc b/device/fido/cable/v2_authenticator.cc
-index 833800052c3ce1b9cb59502b4e25f8706a02c6bc..4eb6063e3c900eff88a2036a737c261376b139cd 100644
+index c69824969be6472b5a7e130f03429ec4b04c4ec5..4561710f30443f6b91e0ee59f5704f43ee9cbcef 100644
 --- a/device/fido/cable/v2_authenticator.cc
 +++ b/device/fido/cable/v2_authenticator.cc
-@@ -36,6 +36,7 @@
- #include "net/storage_access_api/status.h"
- #include "net/traffic_annotation/network_traffic_annotation.h"
- #include "services/network/public/cpp/constants.h"
-+#include "services/network/public/mojom/aegis_access_route_types.mojom.h"
- #include "services/network/public/mojom/client_security_state.mojom.h"
- #include "services/network/public/mojom/network_context.mojom.h"
- #include "third_party/boringssl/src/include/openssl/aes.h"
-@@ -251,7 +252,8 @@ class TunnelTransport : public Transport {
+@@ -252,7 +252,8 @@
          // allowlists.
          /*network_restrictions_id=*/network::GetNoOpNetworkRestrictionsId(),
          /*target_address_space=*/network::mojom::IPAddressSpace::kUnknown,
--        /*target_network=*/std::nullopt);
+-        /*target_network=*/std::nullopt, /*required_proxy=*/nullptr);
 +        /*target_network=*/std::nullopt,
 +        /*access_route=*/nullptr);
      FIDO_LOG(DEBUG) << "Creating WebSocket to " << target_.spec();
    }
  
 diff --git a/device/fido/cable/v2_discovery_unittest.cc b/device/fido/cable/v2_discovery_unittest.cc
-index 8ff7ef5dc35795b91559d4d604d9d9f098c529f7..a0ebd388061d2b4180d891332fe7d3f5b917fbcb 100644
+index abf1f603f251a87a44c7af8f561a7ad91690744b..5d42f2c9a24b7e3cb3c0bba812dd3526951a09df 100644
 --- a/device/fido/cable/v2_discovery_unittest.cc
 +++ b/device/fido/cable/v2_discovery_unittest.cc
-@@ -24,6 +24,7 @@
- #include "device/fido/fido_authenticator.h"
- #include "device/fido/mock_fido_discovery_observer.h"
- #include "device/fido/public/fido_constants.h"
-+#include "services/network/public/mojom/aegis_access_route_types.mojom.h"
- #include "services/network/public/mojom/network_context.mojom.h"
- #include "services/network/test/test_network_context.h"
- #include "testing/gmock/include/gmock/gmock.h"
-@@ -73,7 +74,8 @@ class MockTunnelServer : public network::TestNetworkContext {
-       const std::optional<base::UnguessableToken>& throttling_profile_id,
+@@ -75,7 +75,7 @@
        const base::UnguessableToken& network_restrictions_id,
        network::mojom::IPAddressSpace target_address_space,
--      std::optional<int64_t> target_network) override {
-+      std::optional<int64_t> target_network,
+       std::optional<int64_t> target_network,
+-      network::mojom::AegisAccessWebSocketGrantPtr required_proxy) override {
 +      network::mojom::AegisAccessWebSocketRoutePtr access_route) override {
      create_called_ = true;
    }
  
 diff --git a/device/fido/cable/v2_test_util.cc b/device/fido/cable/v2_test_util.cc
-index dd40b759ef23f90094f409f5761a1fd65b6fc153..82f236d40bf678746612c4dca63ae4c2a1c2e25e 100644
+index 8941b9dde332f06a15e3ccc482fde09ca752cfd5..096069074edc22a23c54018b12cc0039e5d8a715 100644
 --- a/device/fido/cable/v2_test_util.cc
 +++ b/device/fido/cable/v2_test_util.cc
-@@ -84,7 +84,8 @@ class TestNetworkContext : public network::TestNetworkContext {
-       const std::optional<base::UnguessableToken>& throttling_profile_id,
+@@ -86,7 +86,7 @@
        const base::UnguessableToken& network_restrictions_id,
        network::mojom::IPAddressSpace target_address_space,
--      std::optional<int64_t> target_network) override {
-+      std::optional<int64_t> target_network,
+       std::optional<int64_t> target_network,
+-      network::mojom::AegisAccessWebSocketGrantPtr required_proxy) override {
 +      network::mojom::AegisAccessWebSocketRoutePtr access_route) override {
      CHECK(url.has_path());
  
      std::string_view path = url.path();
-@@ -538,7 +539,8 @@ class LateLinkingDevice : public authenticator::Transaction {
+@@ -540,7 +540,8 @@
          // allowlists.
          /*network_restrictions_id=*/network::GetNoOpNetworkRestrictionsId(),
          /*target_address_space=*/network::mojom::IPAddressSpace::kUnknown,
--        /*target_network=*/std::nullopt);
+-        /*target_network=*/std::nullopt, /*required_proxy=*/nullptr);
 +        /*target_network=*/std::nullopt,
 +        /*access_route=*/nullptr);
    }
  
   private:
-@@ -764,7 +766,8 @@ class HandshakeErrorDevice : public authenticator::Transaction {
+@@ -766,7 +767,8 @@
          // allowlists.
          /*network_restrictions_id=*/network::GetNoOpNetworkRestrictionsId(),
          /*target_address_space=*/network::mojom::IPAddressSpace::kUnknown,
--        /*target_network=*/std::nullopt);
+-        /*target_network=*/std::nullopt, /*required_proxy=*/nullptr);
 +        /*target_network=*/std::nullopt,
 +        /*access_route=*/nullptr);
    }
  
   private:
 diff --git a/device/fido/enclave/enclave_websocket_client.cc b/device/fido/enclave/enclave_websocket_client.cc
-index b1c02511fe59207584361d9012ed930816207dba..edaed7423f28b6c29b9840856115c9a80f327108 100644
+index e695e5ecb199f8318c1044d706a3a7e064a90889..ecf41a99795416ca9e4e47edfaaf77911c8e7e34 100644
 --- a/device/fido/enclave/enclave_websocket_client.cc
 +++ b/device/fido/enclave/enclave_websocket_client.cc
-@@ -17,6 +17,7 @@
- #include "net/storage_access_api/status.h"
- #include "net/traffic_annotation/network_traffic_annotation.h"
- #include "services/network/public/cpp/constants.h"
-+#include "services/network/public/mojom/aegis_access_route_types.mojom.h"
- #include "services/network/public/mojom/client_security_state.mojom.h"
- #include "services/network/public/mojom/network_context.mojom.h"
- 
-@@ -158,7 +159,8 @@ void EnclaveWebSocketClient::Connect() {
+@@ -159,7 +159,8 @@
        // It does not belong to any webpage, so we bypass connection allowlists.
        network::GetNoOpNetworkRestrictionsId(),
        /*target_address_space=*/network::mojom::IPAddressSpace::kUnknown,
--      /*target_network=*/std::nullopt);
+-      /*target_network=*/std::nullopt, /*required_proxy=*/nullptr);
 +      /*target_network=*/std::nullopt,
 +      /*access_route=*/nullptr);
  }
  
  void EnclaveWebSocketClient::InternalWrite(base::span<const uint8_t> data) {
 diff --git a/net/url_request/url_request.cc b/net/url_request/url_request.cc
-index c57864b19f099ea2c9414627bdd1e09250b64fe7..1728521783d52ffc31b2c02930c6dd4dc1d0abb9 100644
+index 9a3a888deb72ed3a49e9d439635f65e9f857f7ac..c53b535d75bbf12e4bd9cb03ada2509822849a7b 100644
 --- a/net/url_request/url_request.cc
 +++ b/net/url_request/url_request.cc
-@@ -487,6 +487,12 @@ void URLRequest::SetAccessProxyRoute(scoped_refptr<AccessProxyRoute> route) {
+@@ -487,6 +487,12 @@
    access_route_requires_confirmation_ = false;
  }
  
@@ -1782,7 +1891,7 @@ index c57864b19f099ea2c9414627bdd1e09250b64fe7..1728521783d52ffc31b2c02930c6dd4d
  void URLRequest::SetLoadFlags(int flags) {
    if ((load_flags() & LOAD_IGNORE_LIMITS) != (flags & LOAD_IGNORE_LIMITS)) {
      DCHECK(!job_.get());
-@@ -918,7 +924,11 @@ void URLRequest::ReceivedRedirect(RedirectInfo redirect_info) {
+@@ -918,7 +924,11 @@ void URLRequest::SetLoadFlags(int flags) {
    DCHECK_EQ(OK, status_);
    is_redirecting_ = true;
    if (access_proxy_route_) {
@@ -1796,10 +1905,10 @@ index c57864b19f099ea2c9414627bdd1e09250b64fe7..1728521783d52ffc31b2c02930c6dd4d
    OnCallToDelegate(NetLogEventType::URL_REQUEST_DELEGATE_RECEIVED_REDIRECT);
  
 diff --git a/net/url_request/url_request.h b/net/url_request/url_request.h
-index ef3c0a3508614d4780570d7d8da218738addb84f..0453d6bd6212b20597107d4b9dd48b611d136493 100644
+index 859db04a2971e4b367785427ab9f56ddec4548a0..21719296a770a6e2c1ffe03d5907d02b50ff1e3f 100644
 --- a/net/url_request/url_request.h
 +++ b/net/url_request/url_request.h
-@@ -669,6 +669,12 @@ class NET_EXPORT URLRequest : public base::SupportsUserData {
+@@ -669,6 +669,12 @@
    // fields. Null is an explicit native decision. Reconfirm each managed redirect
    // before it can start another HTTP job, even when the route stays unchanged.
    void SetAccessProxyRoute(scoped_refptr<AccessProxyRoute> route);
@@ -1812,7 +1921,7 @@ index ef3c0a3508614d4780570d7d8da218738addb84f..0453d6bd6212b20597107d4b9dd48b61
    const scoped_refptr<AccessProxyRoute>& access_proxy_route() const {
      return access_proxy_route_;
    }
-@@ -1214,6 +1220,7 @@ class NET_EXPORT URLRequest : public base::SupportsUserData {
+@@ -1214,6 +1220,7 @@
    bool is_pending_ = false;
  
    scoped_refptr<AccessProxyRoute> access_proxy_route_;
@@ -1821,10 +1930,10 @@ index ef3c0a3508614d4780570d7d8da218738addb84f..0453d6bd6212b20597107d4b9dd48b61
  
    // Indicates if the request is in the process of redirecting to a new
 diff --git a/net/url_request/url_request_http_job.cc b/net/url_request/url_request_http_job.cc
-index 2287c220650038886a2d3a3680bdd0a753efd799..81e5cfa74f9a948336f314ed3c27b06e1d0efef1 100644
+index 1ad11badf994769ee5f4bb9d63912ebb8cf6d755..1ef5ea07be02303167fa3d78dd41d8cfe90ad4f0 100644
 --- a/net/url_request/url_request_http_job.cc
 +++ b/net/url_request/url_request_http_job.cc
-@@ -362,6 +362,19 @@ std::unique_ptr<URLRequestJob> URLRequestHttpJob::Create(URLRequest* request) {
+@@ -362,6 +362,19 @@
          request->net_log());
    }
  
@@ -1845,19 +1954,26 @@ index 2287c220650038886a2d3a3680bdd0a753efd799..81e5cfa74f9a948336f314ed3c27b06e
    // https and wss requests.
    if (!url.SchemeIsCryptographic()) {
 diff --git a/services/network/aegis/access_network_context_state.cc b/services/network/aegis/access_network_context_state.cc
-index 2d880acf8ad2b11778bed66ac008a9207e4743bd..6bc5de521d6f54eabbcda950cd49194c08b1a9c2 100644
+index 680af150d5072af54d3ee14554f235c303c0a9d3..8b415fe2cf5cc769b16a8c1250158e0b7e11fea1 100644
 --- a/services/network/aegis/access_network_context_state.cc
 +++ b/services/network/aegis/access_network_context_state.cc
-@@ -65,6 +65,46 @@ bool AccessNetworkContextState::EnterRestoring(
-   registry_->EnterRestoring();
-   return true;
+@@ -94,6 +94,74 @@ scoped_refptr<AccessRequestRouteState> AccessNetworkContextState::CreateWebSocke
+   return state && state->uses_fixed_https_route() ? state : nullptr;
  }
+ 
 +scoped_refptr<AccessRequestRouteState>
 +AccessNetworkContextState::CreateWebSocketRoute(
 +    const mojom::AegisAccessWebSocketRoute& route,
 +    const GURL& url,
++    const net::IsolationInfo& isolation_info,
 +    int* net_error) {
-+  if (!registry_ || !route.binding || !route.binding->owner ||
++  auto set_error = [net_error](int error) {
++    if (net_error) {
++      *net_error = error;
++    }
++  };
++  set_error(net::ERR_BLOCKED_BY_CLIENT);
++  if (!registry_ || !owner_ || !route.binding || !route.binding->owner ||
 +      !route.envelope || !route.envelope->generations ||
 +      Owner(*route.binding->owner) != *owner_ ||
 +      route.binding->incarnation != incarnation_ ||
@@ -1869,6 +1985,20 @@ index 2d880acf8ad2b11778bed66ac008a9207e4743bd..6bc5de521d6f54eabbcda950cd49194c
 +      route.binding->attribution ==
 +          mojom::AegisAccessAttribution::kPendingNavigation) {
 +    return nullptr;
++  }
++  const bool requires_site_proxy =
++      route.envelope->required_proxy_source.has_value();
++  if (requires_site_proxy) {
++    if (route.binding->attribution != mojom::AegisAccessAttribution::kDocument ||
++        route.binding->document_token.empty() ||
++        !route.binding->pending_navigation_token.empty() ||
++        !route.binding->top_frame_site || !isolation_info.top_frame_origin() ||
++        net::SchemefulSite(*isolation_info.top_frame_origin()).GetURL() !=
++            *route.binding->top_frame_site ||
++        !url.SchemeIsWSOrWSS() || route.envelope->registration_id.empty() ||
++        !route.envelope->required_proxy_source->is_valid()) {
++      return nullptr;
++    }
 +  }
 +  aegis_access::BrowserOwnedRequestMetadata metadata{
 +      route.envelope->request_token, *owner_,
@@ -1886,42 +2016,58 @@ index 2d880acf8ad2b11778bed66ac008a9207e4743bd..6bc5de521d6f54eabbcda950cd49194c
 +      {generations.policy_generation, generations.identity_generation,
 +       generations.selection_generation, generations.network_epoch,
 +       generations.base_proxy_config_generation},
-+      route.envelope->registration_id};
-+  return AccessRequestRouteState::Create(
++      route.envelope->registration_id,
++      route.envelope->required_proxy_source.value_or(GURL())};
++  auto state = AccessRequestRouteState::Create(
 +      registry_->GetWeakPtr(), std::move(metadata), url, "GET",
 +      std::move(expected), net_error);
++  if (requires_site_proxy &&
++      (!state || !state->uses_managed_route() || !state->IsCurrentRouteLive())) {
++    set_error(net::ERR_BLOCKED_BY_CLIENT);
++    return nullptr;
++  }
++  return state;
 +}
 +
  bool AccessNetworkContextState::CreateFactory(
      mojom::URLLoaderFactoryParamsPtr params,
      scoped_refptr<ResourceSchedulerClient> scheduler,
 diff --git a/services/network/aegis/access_network_context_state.h b/services/network/aegis/access_network_context_state.h
-index 86bc4f2223bf885b2163767446d0d4dba53c8f19..c5d7c3c2ac8ccc2b8ad89983ac0c85e534c7a2c1 100644
+index e39791b19ed148562d3c2656b4036cba4460d01c..96df34123fcb52cb8b7fd7873dbb71bac2553403 100644
 --- a/services/network/aegis/access_network_context_state.h
 +++ b/services/network/aegis/access_network_context_state.h
-@@ -22,6 +22,10 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) AccessNetworkContextState {
-   bool Install(const mojom::AegisAccessSnapshot& snapshot);
-   bool EnterRestoring(const aegis_access::OwnershipKey& owner,
-                       std::string_view incarnation);
+@@ -25,6 +25,11 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) AccessNetworkContextState {
+   scoped_refptr<AccessRequestRouteState> CreateWebSocketRoute(
+       const mojom::AegisAccessWebSocketGrant& grant, const GURL& target,
+       const net::IsolationInfo& isolation_info);
 +  scoped_refptr<AccessRequestRouteState> CreateWebSocketRoute(
 +      const mojom::AegisAccessWebSocketRoute& route,
 +      const GURL& url,
++      const net::IsolationInfo& isolation_info,
 +      int* net_error);
    bool CreateFactory(mojom::URLLoaderFactoryParamsPtr params,
        scoped_refptr<ResourceSchedulerClient> scheduler,
        mojom::AegisAccessFactoryBindingPtr binding,
 diff --git a/services/network/network_context.cc b/services/network/network_context.cc
-index e13838fddd8760beed0183e2345eccee2176515e..1788227938af3238af6bf2bd3f5055c645c73420 100644
+index 65796817c5f95b5ae450c6870ac4377ceb8dfb60..47af0791fac076f5867af0208936d44000cc8366 100644
 --- a/services/network/network_context.cc
 +++ b/services/network/network_context.cc
-@@ -2307,8 +2307,33 @@ void NetworkContext::CreateWebSocket(
-     const std::optional<base::UnguessableToken>& throttling_profile_id,
+@@ -2321,22 +2321,36 @@ void NetworkContext::SendReportsForSource(
      const base::UnguessableToken& network_restrictions_id,
      mojom::IPAddressSpace target_address_space,
--    std::optional<int64_t> target_network) {
-+    std::optional<int64_t> target_network,
+     std::optional<int64_t> target_network,
+-    mojom::AegisAccessWebSocketGrantPtr required_proxy) {
 +    mojom::AegisAccessWebSocketRoutePtr access_route) {
  #if BUILDFLAG(ENABLE_WEBSOCKETS)
+-  if (!websocket_factory_) {
+-    websocket_factory_ = std::make_unique<WebSocketFactory>(this);
+-  }
+-
+-  scoped_refptr<AccessRequestRouteState> route;
+-  if (required_proxy) {
+-    if (aegis_access_state_) route = aegis_access_state_->CreateWebSocketRoute(
+-        *required_proxy, url, isolation_info);
+-    if (!route) {
 +  scoped_refptr<AccessRequestRouteState> route_state;
 +  mojo::PendingReceiver<mojom::AegisAccessWebSocketControl> access_control;
 +  GURL effective_url = url;
@@ -1937,47 +2083,51 @@ index e13838fddd8760beed0183e2345eccee2176515e..1788227938af3238af6bf2bd3f5055c6
 +    int net_error = net::ERR_BLOCKED_BY_CLIENT;
 +    if (aegis_access_state_) {
 +      route_state = aegis_access_state_->CreateWebSocketRoute(
-+          *access_route, effective_url, &net_error);
++          *access_route, effective_url, isolation_info, &net_error);
 +    }
 +    if (!route_state) {
-+      mojo::Remote<mojom::WebSocketHandshakeClient>(std::move(handshake_client))
+       mojo::Remote<mojom::WebSocketHandshakeClient>(std::move(handshake_client))
+-          ->OnFailure("Designated proxy is unavailable", net::ERR_BLOCKED_BY_CLIENT, -1);
 +          ->OnFailure("Access route is unavailable", net_error, -1);
-+      return;
-+    }
+       return;
+     }
 +    access_control = std::move(access_route->control);
-+  }
-   if (!websocket_factory_) {
-     websocket_factory_ = std::make_unique<WebSocketFactory>(this);
    }
-@@ -2323,7 +2348,8 @@ void NetworkContext::CreateWebSocket(
++  if (!websocket_factory_) {
++    websocket_factory_ = std::make_unique<WebSocketFactory>(this);
++  }
++
+   DCHECK(process_id);
+ 
+   websocket_factory_->CreateWebSocket(
+@@ -2347,7 +2361,8 @@ void NetworkContext::SendReportsForSource(
        std::move(handshake_client), std::move(url_loader_network_observer),
        std::move(auth_handler), std::move(header_client), throttling_profile_id,
        network_restrictions_id, target_address_space,
--      target_network.value_or(net::handles::kInvalidNetworkHandle));
+-      target_network.value_or(net::handles::kInvalidNetworkHandle), std::move(route));
 +      target_network.value_or(net::handles::kInvalidNetworkHandle),
 +      route_state.get(), effective_url, std::move(access_control));
  #endif  // BUILDFLAG(ENABLE_WEBSOCKETS)
  }
  
 diff --git a/services/network/network_context.h b/services/network/network_context.h
-index 454035b1a7b600515b7fad11fae0a5b54f2eb786..41399bd51df237eb824998b4c85b25fe81acd5b7 100644
+index e34ba6de458a8e0e30c7111a764787bcb4f4618e..9446f108f9754f6abce3a906613a27199cb7390a 100644
 --- a/services/network/network_context.h
 +++ b/services/network/network_context.h
-@@ -468,7 +468,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
-       const std::optional<base::UnguessableToken>& throttling_profile_id,
+@@ -470,7 +470,7 @@ class IsolationInfo;
        const base::UnguessableToken& network_restrictions_id,
        mojom::IPAddressSpace target_address_space,
--      std::optional<int64_t> target_network) override;
-+      std::optional<int64_t> target_network,
+       std::optional<int64_t> target_network,
+-      mojom::AegisAccessWebSocketGrantPtr required_proxy) override;
 +      mojom::AegisAccessWebSocketRoutePtr access_route) override;
    void CreateWebTransport(
        const GURL& url,
        const url::Origin& origin,
 diff --git a/services/network/public/mojom/aegis_access_route_types.mojom b/services/network/public/mojom/aegis_access_route_types.mojom
-index 5593c284e08f7e4433420711279fa78e2dd55644..91d190007cb2fd8068b1c298185ecac45a3c40ae 100644
+index 17fda39fdc01285853619ec11560ccda980536d1..0537b4d2f25502ae843ac8c78bbfdeffd096814c 100644
 --- a/services/network/public/mojom/aegis_access_route_types.mojom
 +++ b/services/network/public/mojom/aegis_access_route_types.mojom
-@@ -116,6 +116,20 @@ struct AegisAccessRoutedRequest {
+@@ -124,6 +124,20 @@ struct AegisAccessRoutedRequest {
    AegisAccessRequestEnvelope envelope;
  };
  
@@ -1999,38 +2149,36 @@ index 5593c284e08f7e4433420711279fa78e2dd55644..91d190007cb2fd8068b1c298185ecac4
  struct AegisAccessRegistrationAck {
    string proxy_group_id;
 diff --git a/services/network/public/mojom/network_context.mojom b/services/network/public/mojom/network_context.mojom
-index 898000ad06dbc0d5c8a502bbc921a816a3f54c43..36489a2a32f822df57798572c4acca638093d152 100644
+index 1c57f14fc33520ebdaa45139dbb667bf16f90d9e..ee52a1b519f90ef22eecd90d64e5b2f5b8c01c95 100644
 --- a/services/network/public/mojom/network_context.mojom
 +++ b/services/network/public/mojom/network_context.mojom
-@@ -1669,7 +1669,8 @@ interface NetworkContext {
-       mojo_base.mojom.UnguessableToken? throttling_profile_id,
+@@ -1673,7 +1673,7 @@
        mojo_base.mojom.UnguessableToken network_restrictions_id,
        IPAddressSpace target_address_space,
--      int64? target_network);
-+      int64? target_network,
+       int64? target_network,
+-      AegisAccessWebSocketGrant? required_proxy);
 +      AegisAccessWebSocketRoute? access_route);
  
    // Creates a WebTransport connection to |url|. |origin| is used for the
    // client indication - see
 diff --git a/services/network/test/test_network_context.h b/services/network/test/test_network_context.h
-index 250ad040246ea04b7399e03cc6903e12e70efe56..3601ca1d6108370b791a742e18a943e70f3841e8 100644
+index b36a5e39f97a44c5df10022a8045ab312c7bc4c7..21a01ac738fecb48f2c31db1c513c5bc3c938fcf 100644
 --- a/services/network/test/test_network_context.h
 +++ b/services/network/test/test_network_context.h
-@@ -235,7 +235,8 @@ class TestNetworkContext : public mojom::NetworkContext {
-       const std::optional<base::UnguessableToken>& throttling_profile_id,
+@@ -238,7 +238,7 @@
        const base::UnguessableToken& network_restrictions_id,
        mojom::IPAddressSpace target_address_space,
--      std::optional<int64_t> target_network) override {}
-+      std::optional<int64_t> target_network,
+       std::optional<int64_t> target_network,
+-      mojom::AegisAccessWebSocketGrantPtr required_proxy) override {}
 +      mojom::AegisAccessWebSocketRoutePtr access_route) override {}
    void CreateWebTransport(
        const GURL& url,
        const url::Origin& origin,
 diff --git a/services/network/websocket.cc b/services/network/websocket.cc
-index 09a816c3759a53bdcf3d989df86d836ee8c0f503..40f121d4641cce2a3f82485b21c1bfef7cfcd9ad 100644
+index b19594f4b5a2ec06130c7eb2f60c5b5af37e0fa0..dfb63f03932eec63651d1ea28c17e196235e826f 100644
 --- a/services/network/websocket.cc
 +++ b/services/network/websocket.cc
-@@ -32,6 +32,7 @@
+@@ -33,6 +33,7 @@
  #include "net/base/net_errors.h"
  #include "net/base/network_handle.h"
  #include "net/cookies/static_cookie_policy.h"
@@ -2038,26 +2186,26 @@ index 09a816c3759a53bdcf3d989df86d836ee8c0f503..40f121d4641cce2a3f82485b21c1bfef
  #include "net/http/http_request_headers.h"
  #include "net/http/http_response_headers.h"
  #include "net/http/http_util.h"
-@@ -47,6 +48,7 @@
- #include "net/websockets/websocket_frame.h"  // for WebSocketFrameHeader::OpCode
- #include "net/websockets/websocket_handshake_request_info.h"
- #include "net/websockets/websocket_handshake_response_info.h"
-+#include "services/network/aegis/access_request_route_state.h"
- #include "services/network/local_network_access_checker.h"
- #include "services/network/public/cpp/features.h"
- #include "services/network/public/cpp/ip_address_space_util.h"
-@@ -200,6 +202,10 @@ WebSocket::WebSocketEventHandler::~WebSocketEventHandler() {
+@@ -201,10 +202,14 @@
  
  void WebSocket::WebSocketEventHandler::OnCreateURLRequest(
      net::URLRequest* url_request) {
+-  if (impl_->required_proxy_state_) {
+-    CHECK(impl_->required_proxy_route_);
+-    url_request->SetLoadFlags(url_request->load_flags() | net::LOAD_DISABLE_WEB_REPORTING);
+-    url_request->SetAccessProxyRoute(impl_->required_proxy_route_);
 +  if (impl_->access_route_state_) {
++    if (impl_->access_route_state_->requires_site_proxy()) {
++      CHECK(impl_->access_proxy_route_);
++      url_request->SetLoadFlags(url_request->load_flags() |
++                                net::LOAD_DISABLE_WEB_REPORTING);
++    }
 +    url_request->SetAccessWebSocketTarget(impl_->access_target_);
 +    url_request->SetAccessProxyRoute(impl_->access_proxy_route_);
-+  }
+   }
    url_request->SetUserData(WebSocket::kUserDataKey,
                             std::make_unique<UnownedPointer>(impl_));
-   impl_->net_log_source_id_ = url_request->net_log().source().id;
-@@ -459,6 +465,16 @@ void WebSocket::WebSocketEventHandler::OnFailChannel(
+@@ -465,6 +470,16 @@ void WebSocket::WebSocketEventHandler::OnCreateURLRequest(
             << " error=" << net_error
             << " response_code=" << response_code.value_or(-1);
  
@@ -2074,7 +2222,7 @@ index 09a816c3759a53bdcf3d989df86d836ee8c0f503..40f121d4641cce2a3f82485b21c1bfef
    // OnAddChannelResponse may have already reset |impl_->handshake_client_| if
    // the failure happened after a successful connection.
    if (impl_->handshake_client_.is_bound()) {
-@@ -468,7 +484,7 @@ void WebSocket::WebSocketEventHandler::OnFailChannel(
+@@ -474,7 +489,7 @@ void WebSocket::WebSocketEventHandler::OnCreateURLRequest(
      impl_->handshake_client_.reset();
    }
    impl_->client_.ResetWithReason(0, message);
@@ -2083,28 +2231,29 @@ index 09a816c3759a53bdcf3d989df86d836ee8c0f503..40f121d4641cce2a3f82485b21c1bfef
  }
  
  void WebSocket::WebSocketEventHandler::OnStartOpeningHandshake(
-@@ -536,6 +552,8 @@ int WebSocket::WebSocketEventHandler::OnAuthRequired(
+@@ -542,7 +557,9 @@ void WebSocket::WebSocketEventHandler::OnStartOpeningHandshake(
      std::optional<net::AuthCredentials>* credentials) {
    DVLOG(3) << "WebSocketEventHandler::OnAuthRequired"
             << reinterpret_cast<void*>(this);
+-  if (!impl_->auth_handler_ || (impl_->required_proxy_state_ && auth_info.is_proxy)) {
 +  if (auth_info.is_proxy && impl_->access_proxy_route_)
 +    return net::ERR_UNEXPECTED_PROXY_AUTH;
-   if (!impl_->auth_handler_) {
++  if (!impl_->auth_handler_) {
      *credentials = std::nullopt;
      return net::OK;
-@@ -579,7 +597,10 @@ WebSocket::WebSocket(
-     base::TimeDelta delay,
+   }
+@@ -586,7 +603,9 @@ void WebSocket::WebSocketEventHandler::OnStartOpeningHandshake(
      const std::optional<base::UnguessableToken>& throttling_profile_id,
      mojom::IPAddressSpace required_ip_address_space,
--    net::handles::NetworkHandle target_network)
-+    net::handles::NetworkHandle target_network,
+     net::handles::NetworkHandle target_network,
+-    scoped_refptr<AccessRequestRouteState> required_route)
 +    AccessRequestRouteState* access_route,
 +    const GURL& access_target,
 +    mojo::PendingReceiver<mojom::AegisAccessWebSocketControl> access_control)
      : factory_(factory),
        url_loader_network_observer_(std::move(url_loader_network_observer)),
        handshake_client_(std::move(handshake_client)),
-@@ -590,6 +611,8 @@ WebSocket::WebSocket(
+@@ -597,13 +616,14 @@ void WebSocket::WebSocketEventHandler::OnStartOpeningHandshake(
        delay_(delay),
        options_(options),
        traffic_annotation_(traffic_annotation),
@@ -2113,17 +2262,27 @@ index 09a816c3759a53bdcf3d989df86d836ee8c0f503..40f121d4641cce2a3f82485b21c1bfef
        origin_(std::move(origin)),
        client_security_state_(std::move(client_security_state)),
        required_ip_address_space_(required_ip_address_space),
-@@ -621,7 +644,16 @@ WebSocket::WebSocket(
+       isolation_info_(isolation_info),
+       target_network_(target_network),
+       has_raw_headers_access_(has_raw_headers_access),
+-      required_proxy_state_(std::move(required_route)),
+       writable_watcher_(FROM_HERE,
+                         mojo::SimpleWatcher::ArmingPolicy::MANUAL,
+                         base::SingleThreadTaskRunner::GetCurrentDefault()),
+@@ -629,11 +649,16 @@ void WebSocket::WebSocketEventHandler::OnStartOpeningHandshake(
    handshake_client_.set_disconnect_handler(base::BindOnce(
        &WebSocket::OnConnectionError, base::Unretained(this), FROM_HERE));
  
--  if (delay_.is_positive()) {
+-  if (required_proxy_state_) {
+-    proxy_revocation_ = required_proxy_state_->ObserveRegistrationRevocation(
+-        base::BindRepeating(&WebSocket::OnConnectionError, weak_ptr_factory_.GetWeakPtr(), FROM_HERE));
 +  if (access_control.is_valid()) {
 +    access_control_.Bind(std::move(access_control));
 +    access_control_.set_disconnect_handler(
 +        base::BindOnce(&WebSocket::FailAccessRoute, weak_ptr_factory_.GetWeakPtr(),
 +                       net::ERR_BLOCKED_BY_CLIENT));
-+  }
+   }
+-  if (required_proxy_state_ || delay_.is_positive()) {
 +
 +  // A protected handshake may fail on revalidation. Run it only
 +  // after the factory has inserted the WebSocket and can remove it.
@@ -2131,7 +2290,7 @@ index 09a816c3759a53bdcf3d989df86d836ee8c0f503..40f121d4641cce2a3f82485b21c1bfef
      base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
          FROM_HERE,
          base::BindOnce(&WebSocket::AddChannel, weak_ptr_factory_.GetWeakPtr(),
-@@ -639,6 +671,7 @@ WebSocket::~WebSocket() {
+@@ -651,6 +676,7 @@ void WebSocket::WebSocketEventHandler::OnStartOpeningHandshake(
      StartClosingHandshake(static_cast<uint16_t>(net::kWebSocketErrorGoingAway),
                            "");
    }
@@ -2139,17 +2298,27 @@ index 09a816c3759a53bdcf3d989df86d836ee8c0f503..40f121d4641cce2a3f82485b21c1bfef
  }
  
  // static
-@@ -770,6 +803,23 @@ void WebSocket::AddChannel(
+@@ -781,14 +807,25 @@ void WebSocket::WebSocketEventHandler::OnStartOpeningHandshake(
+            << static_cast<int>(storage_access_api_status);
  
    DCHECK(!channel_);
- 
+-  if (required_proxy_state_) {
+-    const auto resolved = required_proxy_state_->BeginSend(socket_url, "GET", false);
+-    if (resolved.net_error != net::OK || !resolved.route) {
+-      handshake_client_->OnFailure("Designated proxy is unavailable", net::ERR_BLOCKED_BY_CLIENT, -1);
+-      Reset();
++
 +  if (access_route_state_) {
 +    auto decision = access_route_state_->BeginSend(
 +        access_target_, "GET", /*is_internal_preflight=*/false);
-+    if (decision.net_error != net::OK) {
-+      FailAccessRoute(decision.net_error);
-+      return;
-+    }
++    if (decision.net_error != net::OK ||
++        (access_route_state_->requires_site_proxy() && !decision.route)) {
++      FailAccessRoute(decision.net_error != net::OK
++                          ? decision.net_error
++                          : net::ERR_BLOCKED_BY_CLIENT);
+       return;
+     }
+-    required_proxy_route_ = resolved.route;
 +    access_proxy_route_ = std::move(decision.route);
 +    if (access_proxy_route_) {
 +      access_route_revocation_ =
@@ -2158,12 +2327,22 @@ index 09a816c3759a53bdcf3d989df86d836ee8c0f503..40f121d4641cce2a3f82485b21c1bfef
 +                                  weak_ptr_factory_.GetWeakPtr(),
 +                                  net::ERR_PROXY_CONNECTION_FAILED));
 +    }
-+  }
-+
+   }
+ 
    std::unique_ptr<net::WebSocketEventInterface> event_interface(
-       new WebSocketEventHandler(this));
-   channel_ = std::make_unique<net::WebSocketChannel>(
-@@ -1091,15 +1141,31 @@ void WebSocket::OnHeadersReceivedComplete(
+@@ -920,8 +957,9 @@ void WebSocket::WebSocketEventHandler::OnStartOpeningHandshake(
+ }
+ 
+ void WebSocket::ReadAndSendFromDataPipe(InterruptionReason resume_reason) {
+-  if (required_proxy_state_ && !required_proxy_state_->IsCurrentRouteLive()) {
+-    OnConnectionError(FROM_HERE);
++  if (access_route_state_ && access_route_state_->requires_site_proxy() &&
++      !access_route_state_->IsCurrentRouteLive()) {
++    FailAccessRoute(net::ERR_PROXY_CONNECTION_FAILED);
+     return;
+   }
+   if (outgoing_frames_interrupted_ != resume_reason &&
+@@ -1116,15 +1154,31 @@ void WebSocket::ReadAndSendFromDataPipe(InterruptionReason resume_reason) {
    std::move(callback).Run(result);
  }
  
@@ -2198,7 +2377,7 @@ index 09a816c3759a53bdcf3d989df86d836ee8c0f503..40f121d4641cce2a3f82485b21c1bfef
    // deletes |this|.
    factory_->Remove(this);
 diff --git a/services/network/websocket.h b/services/network/websocket.h
-index 707d8837d3ff3138cc4170053546c16b8eb8578c..d9703fc72f437d7b1bfbd6f4fa9bbe61d5a992c1 100644
+index c92032eb5915f44db01921c09c7a06bc9224cfb6..bf713211267e06d33adda17785f8af4d445bfdc4 100644
 --- a/services/network/websocket.h
 +++ b/services/network/websocket.h
 @@ -13,6 +13,7 @@
@@ -2217,7 +2396,7 @@ index 707d8837d3ff3138cc4170053546c16b8eb8578c..d9703fc72f437d7b1bfbd6f4fa9bbe61
  #include "services/network/public/mojom/client_security_state.mojom.h"
  #include "services/network/public/mojom/ip_address_space.mojom.h"
  #include "services/network/public/mojom/network_context.mojom.h"
-@@ -45,6 +47,7 @@ class Location;
+@@ -46,6 +48,7 @@
  }  // namespace base
  
  namespace net {
@@ -2225,11 +2404,7 @@ index 707d8837d3ff3138cc4170053546c16b8eb8578c..d9703fc72f437d7b1bfbd6f4fa9bbe61
  class IOBuffer;
  class IsolationInfo;
  class SSLInfo;
-@@ -53,10 +56,13 @@ class WebSocketChannel;
- 
- namespace network {
- 
-+class AccessRequestRouteState;
+@@ -57,7 +60,9 @@ namespace network {
  class WebSocketFactory;
  
  // Host of net::WebSocketChannel.
@@ -2240,12 +2415,11 @@ index 707d8837d3ff3138cc4170053546c16b8eb8578c..d9703fc72f437d7b1bfbd6f4fa9bbe61
   public:
    using HasRawHeadersAccess =
        base::StrongAlias<class HasRawHeadersAccessTag, bool>;
-@@ -83,7 +89,11 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebSocket : public mojom::WebSocket {
-       base::TimeDelta delay,
+@@ -85,7 +90,10 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebSocket : public mojom::WebSocket {
        const std::optional<base::UnguessableToken>& throttling_profile_id,
        mojom::IPAddressSpace required_ip_address_space,
--      net::handles::NetworkHandle target_network);
-+      net::handles::NetworkHandle target_network,
+       net::handles::NetworkHandle target_network,
+-      scoped_refptr<AccessRequestRouteState> required_route = nullptr);
 +      AccessRequestRouteState* access_route = nullptr,
 +      const GURL& access_target = GURL(),
 +      mojo::PendingReceiver<mojom::AegisAccessWebSocketControl>
@@ -2253,7 +2427,7 @@ index 707d8837d3ff3138cc4170053546c16b8eb8578c..d9703fc72f437d7b1bfbd6f4fa9bbe61
  
    WebSocket(const WebSocket&) = delete;
    WebSocket& operator=(const WebSocket&) = delete;
-@@ -191,7 +201,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebSocket : public mojom::WebSocket {
+@@ -193,7 +201,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebSocket : public mojom::WebSocket {
  
    // Disconnect the WebSocket and mojo pipes and tell WebSocketFactory to delete
    // `this`. Will not work correctly if called during construction.
@@ -2264,7 +2438,7 @@ index 707d8837d3ff3138cc4170053546c16b8eb8578c..d9703fc72f437d7b1bfbd6f4fa9bbe61
  
    enum class InterruptionReason {
      // Not interrupted or not resuming after interruptions (but processing a
-@@ -244,6 +256,12 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebSocket : public mojom::WebSocket {
+@@ -246,6 +256,12 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebSocket : public mojom::WebSocket {
  
    const net::NetworkTrafficAnnotationTag traffic_annotation_;
  
@@ -2277,37 +2451,47 @@ index 707d8837d3ff3138cc4170053546c16b8eb8578c..d9703fc72f437d7b1bfbd6f4fa9bbe61
    // The web origin to use for the WebSocket.
    const url::Origin origin_;
  
+@@ -265,10 +281,6 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebSocket : public mojom::WebSocket {
+ 
+   bool handshake_succeeded_ = false;
+   const HasRawHeadersAccess has_raw_headers_access_;
+-  scoped_refptr<AccessRequestRouteState> required_proxy_state_;
+-  scoped_refptr<net::AccessProxyRoute> required_proxy_route_;
+-  base::CallbackListSubscription proxy_revocation_;
+-
+ 
+   InterruptionReason incoming_frames_interrupted_ = InterruptionReason::kNone;
+   InterruptionReason outgoing_frames_interrupted_ = InterruptionReason::kNone;
 diff --git a/services/network/websocket_factory.cc b/services/network/websocket_factory.cc
-index ef4e8320bcc6f9aeb33c0752a86165eab8d90a05..c44e1ba7e8049e26086b7dc41af9b455c154fda0 100644
+index 476e1765d2c98fc143cc9af8074ac710af632b5f..d05d3c1ccfb356137e95c983c9901bcb8d201eef 100644
 --- a/services/network/websocket_factory.cc
 +++ b/services/network/websocket_factory.cc
-@@ -52,7 +52,10 @@ void WebSocketFactory::CreateWebSocket(
-     const std::optional<base::UnguessableToken>& throttling_profile_id,
+@@ -53,7 +53,9 @@
      const base::UnguessableToken& network_restrictions_id,
      mojom::IPAddressSpace target_address_space,
--    net::handles::NetworkHandle target_network) {
-+    net::handles::NetworkHandle target_network,
+     net::handles::NetworkHandle target_network,
+-    scoped_refptr<AccessRequestRouteState> required_route) {
 +    AccessRequestRouteState* access_route,
 +    const GURL& access_target,
 +    mojo::PendingReceiver<mojom::AegisAccessWebSocketControl> access_control) {
    if (auto error = VerifyWebSocketConnectParameters(url, requested_protocols,
                                                      isolation_info)) {
      mojo::ReportBadMessage(*error);
-@@ -98,7 +101,8 @@ void WebSocketFactory::CreateWebSocket(
+@@ -99,7 +101,8 @@
        std::move(auth_handler), std::move(header_client),
        throttler_.IssuePendingConnectionTracker(process_id),
        throttler_.CalculateDelay(process_id), throttling_profile_id,
--      target_address_space, target_network));
+-      target_address_space, target_network, std::move(required_route)));
 +      target_address_space, target_network, access_route, access_target,
 +      std::move(access_control)));
  }
  
  net::URLRequestContext* WebSocketFactory::GetURLRequestContext() {
 diff --git a/services/network/websocket_factory.h b/services/network/websocket_factory.h
-index 87b3135c525165d04f183cf7a16f521704fc3567..03f611166890aba0e039df6a80d000506269aab3 100644
+index 39dce9f45d5757641729a40e231b4b0d9adb8443..77ebf6e80c58ac4e453b55cf7b1f20d0690c9346 100644
 --- a/services/network/websocket_factory.h
 +++ b/services/network/websocket_factory.h
-@@ -37,6 +37,8 @@ class Origin;
+@@ -37,6 +37,8 @@
  
  namespace network {
  
@@ -2316,12 +2500,11 @@ index 87b3135c525165d04f183cf7a16f521704fc3567..03f611166890aba0e039df6a80d00050
  class NetworkContext;
  class WebSocket;
  
-@@ -68,7 +70,11 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebSocketFactory final {
-       const std::optional<base::UnguessableToken>& throttling_profile_id,
+@@ -69,7 +71,10 @@ class WebSocket;
        const base::UnguessableToken& network_restrictions_id,
        mojom::IPAddressSpace target_address_space,
--      net::handles::NetworkHandle target_network);
-+      net::handles::NetworkHandle target_network,
+       net::handles::NetworkHandle target_network,
+-      scoped_refptr<AccessRequestRouteState> required_route = nullptr);
 +      AccessRequestRouteState* access_route = nullptr,
 +      const GURL& access_target = GURL(),
 +      mojo::PendingReceiver<mojom::AegisAccessWebSocketControl>
@@ -2329,3 +2512,5 @@ index 87b3135c525165d04f183cf7a16f521704fc3567..03f611166890aba0e039df6a80d00050
  
    // Returns a URLRequestContext associated with this factory.
    net::URLRequestContext* GetURLRequestContext();
+-- 
+2.50.1

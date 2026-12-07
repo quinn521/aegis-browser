@@ -99,6 +99,8 @@ Android runner 的配置文件须由 root 或构建账号持有，且仅属主�
 
 ## 真实验收接口
 
+候选会按平台编译功能清单声明的 `nativeTargets`，并把目标列表写入 `feature-baseline.json`。Mac 和 Windows 会串行运行手势单元测试及原生交互测试，分别核对 GuestView 和 OOPIF 两种 PDF 模式。每次调用保留独立的 Chromium 测试摘要。`result.json` 中的 `gestureTests` 记录用例、摘要路径和 SHA-256。平台包装器仍须启动本次产物，完成其余功能和权限验收。
+
 共享真机实验室独立维护 ADB 服务。Actions 在设备验收前向已有服务发送只读的 `host:version` 查询。服务离线时验收停止，由实验室恢复服务。runner 与验收脚本应使用相同的 `ADB_SERVER_SOCKET` 和匹配的 ADB 客户端版本。预检比较本机客户端与服务端的协议版本。可在 `androidAdb` 指定客户端绝对路径，也可通过 Android SDK 或 PATH 提供。验收适配器使用 `AEGIS_ANDROID_ADB` 指向的已核对客户端，并沿用预检传入的 `ADB_SERVER_SOCKET`。默认地址为 `localhost:5037`，也可通过 `ANDROID_ADB_SERVER_ADDRESS` 和 `ANDROID_ADB_SERVER_PORT` 指定。验收脚本只连接该服务，服务的启动、停止和版本升级由实验室管理。使用独立远程设备服务的适配器可设置 `"androidAdb": null` 跳过 ADB 探测。
 
 `acceptanceCommand` 是由维护者在专用机器配置的参数数组，不经过 shell，也不接受 PR 文本作为命令。首项必须是专用机器上已存在、可执行的**绝对路径**；执行器禁止对该首项做 PATH 查找，以免本机 PATH 污染把验收替换成其他程序。执行器会追加：
@@ -108,6 +110,8 @@ Android runner 的配置文件须由 root 或构建账号持有，且仅属主�
 --evidence <本次证据目录> --receipt <acceptance.json> --run-id <本次运行ID>
 --baseline <feature-baseline.json>
 ```
+
+每次调用都会得到新的证据目录。包装器从 `--baseline` 指定的文件读取基线，在 `--evidence` 下写实际日志，并把相对日志路径写入 `--receipt`。执行器在包装器返回后复核安装包和基线，保留原始收据，并在 `result.json` 的 `runtimeReceipt` 中记录其路径和摘要。顶层 `acceptance.json` 使用相对整个证据目录的日志路径。
 
 Android 验收程序还须从本次 `--baseline` 读取 `androidDependenciesSha256` 并在 `acceptance.json` 顶层回传。执行器会核对该值，并在设备验收结束后重新核对构建机上的依赖。
 
