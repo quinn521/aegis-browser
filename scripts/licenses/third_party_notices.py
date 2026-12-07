@@ -7,7 +7,11 @@ a complete SBOM, a linker inventory, or a release-qualification decision.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
+import re
+import struct
+import subprocess  # nosec B404 - fixed /usr/bin/codesign verification with argument list.
 import sys
 import zipfile
 
@@ -20,6 +24,25 @@ ACCESS = "scripts/licenses/access-core"
 IOS_CORE = "apps/ios/EmbeddedCore"
 MAC_CORE = "apps/browser/access-owned-core"
 MAC_CORE_LOCK = f"{MAC_CORE}/owned-core-lock.json"
+MAC_CORE_HELPER_REL = "Helpers/xray"
+MAC_CORE_MANIFEST_REL = "Resources/AegisAccessCore/core-manifest.json"
+MAC_CORE_BUILD_CERT_SHA1 = "7C33B517942161311A087CE893D2F1CE9B204B44"
+MAC_CORE_BUILD_TEAM_ID = "R3JK7R29AC"
+MAC_CORE_DEFAULT_BUILD_REQUIREMENT = (
+    f'=anchor apple generic and certificate leaf = H"{MAC_CORE_BUILD_CERT_SHA1}" '
+    f'and certificate leaf[subject.OU] = "{MAC_CORE_BUILD_TEAM_ID}"'
+)
+MACHO_LC_CODE_SIGNATURE = 0x1d
+CSMAGIC_EMBEDDED_SIGNATURE = 0xfade0cc0
+CSMAGIC_CODEDIRECTORY = 0xfade0c02
+MAC_CORE_REQUIRED_FLAGS = (
+    "exclusiveLoopbackTcp",
+    "parentExitWatch",
+    "parentHeldListenerLease",
+    "systemAllocatedTcpPort",
+    "localHttpNoAuth",
+    "localSocks5NoAuth",
+)
 GPLV3 = "scripts/licenses/geosite/xtls-gpl-3.0.txt"
 GO_COMPANION_LICENSES = {
     "github.com/juju/ratelimit": (
@@ -285,21 +308,348 @@ def verify_ipa(archive, root=ROOT):
             raise ValueError(f"IPA license resource differs from source: {name}")
 
 
-def bundled_macos_xray(bundle, root):
+def _is_macho_header(header):
+    if header[:4] in (b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
+                      b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe"):
+        return True
+    byte_order = {
+        b"\xca\xfe\xba\xbe": "big",
+        b"\xbe\xba\xfe\xca": "little",
+        b"\xca\xfe\xba\xbf": "big",
+        b"\xbf\xba\xfe\xca": "little",
+    }.get(header[:4])
+    return bool(byte_order and len(header) == 8 and 1 <= int.from_bytes(header[4:], byte_order) <= 16)
+
+
+def _has_macho_slice_code_signature(data, offset=0, size=None):
+    if size is None:
+        size = len(data) - offset
+    if size < 28 or offset < 0 or offset + size > len(data):
+        return False
+    magic = data[offset:offset + 4]
+    if magic == b"\xcf\xfa\xed\xfe":
+        endian, header_size = "<", 32
+    elif magic == b"\xfe\xed\xfa\xcf":
+        endian, header_size = ">", 32
+    elif magic == b"\xce\xfa\xed\xfe":
+        endian, header_size = "<", 28
+    elif magic == b"\xfe\xed\xfa\xce":
+        endian, header_size = ">", 28
+    else:
+        return False
+    if size < header_size:
+        return False
+    ncmds, sizeofcmds = struct.unpack_from(endian + "II", data, offset + 16)
+    cmds_end = offset + header_size + sizeofcmds
+    if cmds_end > offset + size:
+        return False
+    pos = offset + header_size
+    sig_loc = None
+    for _ in range(ncmds):
+        if pos + 8 > cmds_end:
+            return False
+        cmd, cmdsize = struct.unpack_from(endian + "II", data, pos)
+        if cmdsize < 8 or pos + cmdsize > cmds_end:
+            return False
+        if cmd == MACHO_LC_CODE_SIGNATURE:
+            if cmdsize != 16 or sig_loc is not None:
+                return False
+            dataoff, datasize = struct.unpack_from(endian + "II", data, pos + 8)
+            sig_loc = (dataoff, datasize)
+        pos += cmdsize
+    if sig_loc is None:
+        return False
+    dataoff, datasize = sig_loc
+    if dataoff < header_size + sizeofcmds or datasize < 12 or dataoff + datasize > size:
+        return False
+    sb_start = offset + dataoff
+    sb_magic, sb_len, sb_count = struct.unpack_from(">III", data, sb_start)
+    if sb_magic != CSMAGIC_EMBEDDED_SIGNATURE or sb_len < 12 or sb_len > datasize:
+        return False
+    if sb_count == 0 or 12 + sb_count * 8 > sb_len:
+        return False
+    has_code_directory = False
+    for index in range(sb_count):
+        slot_type, blob_off = struct.unpack_from(">II", data, sb_start + 12 + index * 8)
+        if blob_off < 12 + sb_count * 8 or blob_off + 8 > sb_len:
+            return False
+        if slot_type == 0:
+            cd_magic, cd_len = struct.unpack_from(">II", data, sb_start + blob_off)
+            if cd_magic != CSMAGIC_CODEDIRECTORY or cd_len < 8 or blob_off + cd_len > sb_len:
+                return False
+            has_code_directory = True
+    return has_code_directory
+
+
+def has_macho_code_signature(data):
+    if len(data) < 8:
+        return False
+    magic = data[:4]
+    if magic in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+                 b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"):
+        is_64 = magic in (b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")
+        endian = ">" if magic in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf") else "<"
+        nfat = struct.unpack_from(endian + "I", data, 4)[0]
+        if not 1 <= nfat <= 16:
+            return False
+        arch_size = 32 if is_64 else 20
+        if 8 + nfat * arch_size > len(data):
+            return False
+        for index in range(nfat):
+            base = 8 + index * arch_size
+            if is_64:
+                slice_off, slice_size = struct.unpack_from(endian + "QQ", data, base + 8)
+            else:
+                slice_off, slice_size = struct.unpack_from(endian + "II", data, base + 8)
+            if not _has_macho_slice_code_signature(data, slice_off, slice_size):
+                return False
+        return True
+    return _has_macho_slice_code_signature(data)
+
+
+def _validate_framework_xray_manifest(
+    manifest_path,
+    actual_sha256,
+    expected_source_sha256,
+    *,
+    require_source_field=True,
+):
+    manifest = json.loads(manifest_path.read_text("utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("Bundled macOS Xray has no matching license and source record")
+    source_value = (manifest.get("sourceArtifactSha256")
+                    if require_source_field
+                    else manifest.get("sourceArtifactSha256", expected_source_sha256))
+    if (manifest.get("schemaVersion") != 2 or
+            manifest.get("binaryRelativePath") != MAC_CORE_HELPER_REL or
+            "binaryPath" in manifest or
+            manifest.get("binarySha256") != actual_sha256 or
+            source_value != expected_source_sha256 or
+            not all(manifest.get(flag) is True for flag in MAC_CORE_REQUIRED_FLAGS)):
+        raise ValueError("Bundled macOS Xray has no matching license and source record")
+
+
+def build_signing_requirement(identity, team):
+    if not isinstance(identity, str) or not re.fullmatch(r"[0-9A-Fa-f]{40}", identity):
+        raise ValueError("Invalid signing identity fingerprint")
+    if not isinstance(team, str) or not re.fullmatch(r"[A-Z0-9]{10}", team):
+        raise ValueError("Invalid signing team identifier")
+    return (
+        f'=anchor apple generic and certificate leaf = H"{identity.upper()}" '
+        f'and certificate leaf[subject.OU] = "{team}"'
+    )
+
+
+def verify_framework_xray_codesign(
+    version_dir,
+    binary,
+    requirements=None,
+    *,
+    codesign_bin="/usr/bin/codesign",
+):
+    if not requirements:
+        requirements = (MAC_CORE_DEFAULT_BUILD_REQUIREMENT,)
+    codesign_path = Path(codesign_bin)
+    if not codesign_path.is_absolute() or not codesign_path.is_file():
+        raise ValueError("Bundled macOS Xray has no authenticated signing provenance")
+    versions_dir = version_dir.parent
+    framework_dir = versions_dir.parent
+    if (versions_dir.name != "Versions" or versions_dir.is_symlink() or
+            not framework_dir.name.endswith(".framework") or
+            framework_dir.is_symlink() or not framework_dir.is_dir()):
+        raise ValueError("Invalid bundled macOS Xray path")
+    for requirement in requirements:
+        if not isinstance(requirement, str) or not requirement:
+            continue
+        ok = True
+        for target in (binary, framework_dir):
+            # Fixed codesign verification with explicit argument arrays; shell disabled.
+            # nosemgrep: dangerous-subprocess-use-audit, dangerous-subprocess-use-tainted-env-args
+            result = subprocess.run(  # nosec B603
+                [str(codesign_path), "--verify", "--deep", "--strict",
+                 "--test-requirement", requirement, str(target)],
+                shell=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+            )
+            if result.returncode != 0:
+                ok = False
+                break
+        if ok:
+            return
+    raise ValueError("Bundled macOS Xray has no authenticated signing provenance")
+
+
+def discover_framework_xray_helpers(bundle):
+    contents = bundle / "Contents"
+    if contents.is_symlink() or not contents.is_dir():
+        return []
+    frameworks_dir = contents / "Frameworks"
+    admitted_versions = set()
+    entries = []
+    if frameworks_dir.is_symlink():
+        raise ValueError("Invalid bundled macOS Xray path")
+    if frameworks_dir.is_dir():
+        for framework in sorted(frameworks_dir.iterdir()):
+            if not framework.name.endswith(".framework"):
+                continue
+            if framework.is_symlink() or not framework.is_dir():
+                raise ValueError("Invalid bundled macOS Xray path")
+            versions_dir = framework / "Versions"
+            if versions_dir.is_symlink():
+                raise ValueError("Invalid bundled macOS Xray path")
+            if not versions_dir.is_dir():
+                continue
+            for version_dir in sorted(versions_dir.iterdir()):
+                if version_dir.name == "Current" and version_dir.is_symlink():
+                    continue
+                if version_dir.is_symlink() or not version_dir.is_dir():
+                    raise ValueError("Invalid bundled macOS Xray path")
+                helpers_dir = version_dir / "Helpers"
+                resources_dir = version_dir / "Resources"
+                core_dir = resources_dir / "AegisAccessCore"
+                binary = helpers_dir / "xray"
+                manifest = core_dir / "core-manifest.json"
+                for candidate in (helpers_dir, resources_dir, core_dir, binary, manifest):
+                    if candidate.is_symlink():
+                        raise ValueError("Invalid bundled macOS Xray path")
+                has_core_files = binary.exists() or manifest.exists() or core_dir.exists()
+                if not has_core_files:
+                    continue
+                if not binary.is_file():
+                    raise ValueError("Invalid bundled macOS Xray path")
+                admitted_versions.add(version_dir.resolve())
+                entries.append((version_dir, binary, manifest))
+    # Reject any misplaced Helpers/xray or AegisAccessCore outside an admitted
+    # Framework version directory so packaging cannot omit notices or signing.
+    for dirpath, dirnames, filenames in os.walk(contents, followlinks=False):
+        current = Path(dirpath)
+        kept = []
+        for name in dirnames:
+            child = current / name
+            if child.is_symlink():
+                if name in ("AegisAccessCore", "AegisAlphaAccess"):
+                    raise ValueError("Invalid bundled macOS Xray path")
+                continue
+            kept.append(name)
+            if name == "AegisAccessCore" and child.parent.parent.resolve() not in admitted_versions:
+                raise ValueError("Invalid bundled macOS Xray path")
+        dirnames[:] = kept
+        for name in filenames:
+            if name == "xray" and current.name == "Helpers":
+                if current.parent.resolve() not in admitted_versions:
+                    raise ValueError("Invalid bundled macOS Xray path")
+    return entries
+
+
+def verify_framework_xray_helper(
+    version_dir,
+    binary,
+    manifest_path,
+    expected_source_sha256,
+    *,
+    allow_signed=False,
+    require_manifest=False,
+    signed_provenance_verifier=None,
+):
+    for candidate in (version_dir, version_dir / "Helpers", binary,
+                      version_dir / "Resources", version_dir / "Resources/AegisAccessCore",
+                      manifest_path):
+        if candidate.is_symlink():
+            raise ValueError("Invalid bundled macOS Xray path")
+    if not binary.is_file():
+        raise ValueError("Invalid bundled macOS Xray path")
+    payload = binary.read_bytes()
+    actual_sha256 = hashlib.sha256(payload).hexdigest()
+    if actual_sha256 == expected_source_sha256:
+        if manifest_path.exists():
+            if not manifest_path.is_file():
+                raise ValueError("Invalid bundled macOS Xray path")
+            _validate_framework_xray_manifest(
+                manifest_path, actual_sha256, expected_source_sha256, require_source_field=False
+            )
+        elif require_manifest:
+            raise ValueError("Missing sealed runtime manifest for bundled Helpers/xray")
+        return actual_sha256
+    if not allow_signed:
+        raise ValueError("Bundled macOS Xray has no matching license and source record")
+    if not has_macho_code_signature(payload) or not manifest_path.is_file():
+        raise ValueError("Bundled macOS Xray has no matching license and source record")
+    _validate_framework_xray_manifest(
+        manifest_path, actual_sha256, expected_source_sha256, require_source_field=True
+    )
+    verifier = signed_provenance_verifier or verify_framework_xray_codesign
+    verifier(version_dir, binary)
+    return actual_sha256
+
+
+def seal_framework_xray_manifest(version_dir, expected_source_sha256):
+    helpers_dir = version_dir / "Helpers"
+    binary = helpers_dir / "xray"
+    resources_dir = version_dir / "Resources"
+    core_dir = resources_dir / "AegisAccessCore"
+    manifest_path = core_dir / "core-manifest.json"
+    for candidate in (version_dir, helpers_dir, binary, resources_dir, core_dir, manifest_path):
+        if candidate.is_symlink():
+            raise ValueError("Invalid bundled macOS Xray path")
+    if not binary.is_file():
+        raise ValueError("Invalid bundled macOS Xray path")
+    payload = binary.read_bytes()
+    if not has_macho_code_signature(payload):
+        raise ValueError("Bundled macOS Xray helper is not a signed Mach-O executable")
+    signed_sha256 = hashlib.sha256(payload).hexdigest()
+    resources_dir.mkdir(exist_ok=True)
+    core_dir.mkdir(exist_ok=True)
+    manifest = {
+        "schemaVersion": 2,
+        "binaryRelativePath": MAC_CORE_HELPER_REL,
+        "binarySha256": signed_sha256,
+        "sourceArtifactSha256": expected_source_sha256,
+        "exclusiveLoopbackTcp": True,
+        "parentExitWatch": True,
+        "parentHeldListenerLease": True,
+        "systemAllocatedTcpPort": True,
+        "localHttpNoAuth": True,
+        "localSocks5NoAuth": True,
+    }
+    manifest_path.write_bytes((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return manifest_path
+
+
+def bundled_macos_xray(bundle, root, *, allow_signed=False, signed_provenance_verifier=None):
     assets = list((bundle / "Contents").rglob("AegisAlphaAccess"))
-    if not assets:
+    framework_helpers = discover_framework_xray_helpers(bundle)
+    if not assets and not framework_helpers:
         return False
     lock = json.loads(read(root, MAC_CORE_LOCK))
+    expected_sha256 = lock["artifact"]["sha256"]
     for directory in assets:
         binary = directory / "xray"
         if directory.is_symlink() or binary.is_symlink() or not binary.is_file():
             raise ValueError("Invalid bundled macOS Xray path")
-        if hashlib.sha256(binary.read_bytes()).hexdigest() != lock["artifact"]["sha256"]:
+        if hashlib.sha256(binary.read_bytes()).hexdigest() != expected_sha256:
             raise ValueError("Bundled macOS Xray has no matching license and source record")
+    for version_dir, binary, manifest_path in framework_helpers:
+        verify_framework_xray_helper(
+            version_dir,
+            binary,
+            manifest_path,
+            expected_sha256,
+            allow_signed=allow_signed,
+            signed_provenance_verifier=signed_provenance_verifier,
+        )
     return True
 
 
-def install_macos(bundle, root=ROOT, *, verified_product=False):
+def install_macos(
+    bundle,
+    root=ROOT,
+    *,
+    verified_product=False,
+    allow_signed_xray=False,
+    signed_provenance_verifier=None,
+):
     if bundle.is_symlink():
         raise ValueError("Symlink in staged macOS application path")
     # macOS temporary directories may have the system /var -> /private/var alias.
@@ -313,7 +663,12 @@ def install_macos(bundle, root=ROOT, *, verified_product=False):
             raise ValueError(f"Symlink in bundle notice path: {path}")
     if not bundle.is_dir():
         raise ValueError("Missing staged macOS application")
-    has_xray = bundled_macos_xray(bundle, root)
+    has_xray = bundled_macos_xray(
+        bundle,
+        root,
+        allow_signed=allow_signed_xray,
+        signed_provenance_verifier=signed_provenance_verifier,
+    )
     base = read(root, MAC_OUTPUT)
     if not verified_product and render("macos", root) != base:
         raise ValueError("Stale generated macOS notices at the product revision")
@@ -331,11 +686,25 @@ def install_macos(bundle, root=ROOT, *, verified_product=False):
     source_output.write_bytes(read(root, "apps/browser/overlay/third_party/aegis_libtorrent/UPSTREAM_ROUTE_H.txt"))
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=["generate", "check", "install-macos", "verify-ipa"])
     parser.add_argument("artifact", type=Path, nargs="?")
-    args = parser.parse_args()
+    parser.add_argument("--allow-signed-xray", action="store_true",
+                        help="Accept a previously signed Helpers/xray after codesign provenance verification")
+    parser.add_argument("--signing-identity", default=None,
+                        help="40-hex leaf certificate SHA-1 fingerprint for --allow-signed-xray")
+    parser.add_argument("--signing-team", default=None,
+                        help="10-character Apple Team ID for --allow-signed-xray")
+    args = parser.parse_intermixed_args(argv)
+    if args.operation != "install-macos" and (
+        args.allow_signed_xray or args.signing_identity is not None or args.signing_team is not None
+    ):
+        parser.error("Signed Xray options are only valid with install-macos")
+    if (args.signing_identity is None) != (args.signing_team is None):
+        parser.error("--signing-identity and --signing-team must be provided together")
+    if args.signing_identity is not None and not args.allow_signed_xray:
+        parser.error("--signing-identity and --signing-team require --allow-signed-xray")
     if args.operation == "generate":
         for platform, path in [("ios", IOS_OUTPUT), ("macos", MAC_OUTPUT)]:
             (ROOT / path).write_bytes(render(platform))
@@ -344,7 +713,17 @@ def main():
     elif args.artifact is None:
         parser.error("artifact is required")
     elif args.operation == "install-macos":
-        install_macos(args.artifact)
+        verifier = None
+        if args.allow_signed_xray and args.signing_identity is not None:
+            requirement = build_signing_requirement(args.signing_identity, args.signing_team)
+            verifier = lambda version_dir, binary: verify_framework_xray_codesign(
+                version_dir, binary, (requirement,)
+            )
+        install_macos(
+            args.artifact,
+            allow_signed_xray=args.allow_signed_xray,
+            signed_provenance_verifier=verifier,
+        )
     else:
         with zipfile.ZipFile(args.artifact) as archive:
             verify_ipa(archive)

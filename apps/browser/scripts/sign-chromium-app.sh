@@ -73,9 +73,184 @@ fi
 FRAMEWORK_NAME="$APP_EXECUTABLE_NAME Framework"
 SIBLING_HELPER_PREFIX="$APP_EXECUTABLE_NAME Helper"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+has_bundled_xray_entries() {
+  local versions_dir="$APP/Contents/Frameworks/$FRAMEWORK_NAME.framework/Versions"
+  [[ -d "$versions_dir" && ! -L "$versions_dir" ]] || return 1
+  shopt -s nullglob
+  local entry
+  for entry in "$versions_dir"/*; do
+    [[ "$(basename "$entry")" == Current && -L "$entry" ]] && continue
+    if [[ -L "$entry" || -e "$entry/Helpers/xray" || -L "$entry/Helpers/xray" || \
+          -e "$entry/Resources/AegisAccessCore" || -L "$entry/Resources/AegisAccessCore" ]]; then
+      shopt -u nullglob
+      return 0
+    fi
+  done
+  shopt -u nullglob
+  return 1
+}
+
+verify_bundled_xray_helpers() {
+  local mode="$1"
+  has_bundled_xray_entries || return 0
+  python3 - "$APP" "$SCRIPT_DIR/../../../scripts/licenses" "$mode" \
+    "${AEGIS_OWNED_CORE_LOCK_FOR_TEST:-}" "$CS" "$SIGNING_REQUIREMENT" <<'PY'
+import json
+import os
+from pathlib import Path
+import sys
+
+app = Path(sys.argv[1])
+licenses_dir = Path(sys.argv[2]).resolve()
+mode = sys.argv[3]
+lock_override = sys.argv[4]
+cs_bin = os.path.abspath(sys.argv[5])
+signing_requirement = sys.argv[6]
+sys.path.insert(0, str(licenses_dir))
+import third_party_notices as notices
+
+helpers = notices.discover_framework_xray_helpers(app)
+if not helpers:
+    raise SystemExit(0)
+lock_path = Path(lock_override) if lock_override else (notices.ROOT / notices.MAC_CORE_LOCK)
+source_sha = json.loads(lock_path.read_bytes())["artifact"]["sha256"]
+if mode == "pre-sign":
+    def pre_sign_verifier(version_dir, binary):
+        requirements = (signing_requirement,)
+        if signing_requirement != notices.MAC_CORE_DEFAULT_BUILD_REQUIREMENT:
+            requirements = (signing_requirement, notices.MAC_CORE_DEFAULT_BUILD_REQUIREMENT)
+        notices.verify_framework_xray_codesign(
+            version_dir, binary, requirements, codesign_bin=cs_bin
+        )
+    for version_dir, binary, manifest_path in helpers:
+        notices.verify_framework_xray_helper(
+            version_dir,
+            binary,
+            manifest_path,
+            source_sha,
+            allow_signed=True,
+            signed_provenance_verifier=pre_sign_verifier,
+        )
+elif mode == "require-manifest":
+    def verifier(version_dir, binary):
+        notices.verify_framework_xray_codesign(
+            version_dir, binary, (signing_requirement,), codesign_bin=cs_bin
+        )
+    for version_dir, binary, manifest_path in helpers:
+        notices.verify_framework_xray_helper(
+            version_dir,
+            binary,
+            manifest_path,
+            source_sha,
+            allow_signed=True,
+            require_manifest=True,
+            signed_provenance_verifier=verifier,
+        )
+else:
+    raise SystemExit(f"Unsupported helper verification mode: {mode}")
+PY
+}
+
+list_nested_sign_targets() {
+  python3 - "$APP" "$FRAMEWORK_NAME" "$APP_EXECUTABLE_NAME" "$SCRIPT_DIR/../../../scripts/licenses" <<'PY'
+import os
+from pathlib import Path
+import sys
+
+app = Path(sys.argv[1])
+framework_name = sys.argv[2]
+app_exe_name = sys.argv[3]
+licenses_dir = Path(sys.argv[4]).resolve()
+sys.path.insert(0, str(licenses_dir))
+import third_party_notices as notices
+
+bundle_suffixes = (".app", ".framework", ".xpc", ".appex", ".plugin")
+known_helpers = {"chrome_crashpad_handler", "app_mode_loader", "web_app_shortcut_copier"}
+excluded = {app.resolve()}
+app_exe = app / "Contents" / "MacOS" / app_exe_name
+if app_exe.exists() and not app_exe.is_symlink():
+    excluded.add(app_exe.resolve())
+frame_dir = app / "Contents" / "Frameworks" / f"{framework_name}.framework"
+if frame_dir.exists() and not frame_dir.is_symlink():
+    excluded.add(frame_dir.resolve())
+frame_bin = frame_dir / "Versions" / "Current" / framework_name
+if frame_bin.exists():
+    excluded.add(frame_bin.resolve())
+for _, binary, _ in notices.discover_framework_xray_helpers(app):
+    excluded.add(binary.resolve())
+
+targets = []
+for dirpath, dirnames, filenames in os.walk(app, followlinks=False):
+    current = Path(dirpath)
+    kept = []
+    for name in dirnames:
+        path = current / name
+        if path.is_symlink():
+            continue
+        kept.append(name)
+        if name.endswith(bundle_suffixes) and path.resolve() not in excluded:
+            targets.append(path)
+    dirnames[:] = kept
+    for name in filenames:
+        path = current / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        if path.resolve() in excluded:
+            continue
+        with path.open("rb") as handle:
+            header = handle.read(8)
+        if notices._is_macho_header(header) or (
+            current.name == "Helpers" and name in known_helpers and os.access(path, os.X_OK)
+        ):
+            targets.append(path)
+
+targets.sort(key=lambda path: (-len(path.parts), str(path)))
+for target in targets:
+    sys.stdout.buffer.write(str(target).encode("utf-8") + b"\0")
+PY
+}
+
+seal_bundled_xray_helper() {
+  local ver_dir="$1"
+  python3 - "$ver_dir" "$SCRIPT_DIR/../../../scripts/licenses" "${AEGIS_OWNED_CORE_LOCK_FOR_TEST:-}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+version_dir = Path(sys.argv[1])
+licenses_dir = Path(sys.argv[2]).resolve()
+lock_override = sys.argv[3]
+sys.path.insert(0, str(licenses_dir))
+import third_party_notices as notices
+
+lock_path = Path(lock_override) if lock_override else (notices.ROOT / notices.MAC_CORE_LOCK)
+source_sha = json.loads(lock_path.read_bytes())["artifact"]["sha256"]
+notices.seal_framework_xray_manifest(version_dir, source_sha)
+PY
+}
+
 verify_package() {
   "$CS" --verify --deep --strict --test-requirement "$SIGNING_REQUIREMENT" \
     "$APP" || return 1
+  local versions_dir="$APP/Contents/Frameworks/$FRAMEWORK_NAME.framework/Versions"
+  if [[ -d "$versions_dir" && ! -L "$versions_dir" ]]; then
+    shopt -s nullglob
+    local ver_dir
+    for ver_dir in "$versions_dir"/*; do
+      [[ -L "$ver_dir" || ! -d "$ver_dir" || "$(basename "$ver_dir")" == Current ]] && continue
+      if [[ -f "$ver_dir/Helpers/xray" || -L "$ver_dir/Helpers/xray" ]]; then
+        if ! "$CS" --verify --deep --strict --test-requirement "$SIGNING_REQUIREMENT" \
+            "$ver_dir/Helpers/xray"; then
+          shopt -u nullglob
+          return 1
+        fi
+      fi
+    done
+    shopt -u nullglob
+  fi
+  verify_bundled_xray_helpers require-manifest || return 1
   shopt -s nullglob
   local helper
   for helper in "$PARENT"/"$SIBLING_HELPER_PREFIX"*.app; do
@@ -111,19 +286,24 @@ if verify_package >/dev/null 2>&1; then
   exit 0
 fi
 
-HELPERS="$APP/Contents/Frameworks/$FRAMEWORK_NAME.framework/Versions/Current/Helpers"
-if [[ -d "$HELPERS" ]]; then
+verify_bundled_xray_helpers pre-sign
+
+VERSIONS_DIR="$APP/Contents/Frameworks/$FRAMEWORK_NAME.framework/Versions"
+if [[ -d "$VERSIONS_DIR" && ! -L "$VERSIONS_DIR" ]]; then
   shopt -s nullglob
-  for h in "$HELPERS"/*.app; do
-    sign_one "$h"
-  done
-  # crashpad / other Mach-O helpers
-  for bin in "$HELPERS"/chrome_crashpad_handler "$HELPERS"/app_mode_loader \
-             "$HELPERS"/web_app_shortcut_copier; do
-    [[ -x "$bin" ]] && sign_one "$bin"
+  for ver_dir in "$VERSIONS_DIR"/*; do
+    [[ -L "$ver_dir" || ! -d "$ver_dir" || "$(basename "$ver_dir")" == Current ]] && continue
+    if [[ -f "$ver_dir/Helpers/xray" ]]; then
+      sign_one "$ver_dir/Helpers/xray"
+      seal_bundled_xray_helper "$ver_dir"
+    fi
   done
   shopt -u nullglob
 fi
+
+while IFS= read -r -d '' target; do
+  sign_one "$target"
+done < <(list_nested_sign_targets)
 
 FRAME_BIN="$APP/Contents/Frameworks/$FRAMEWORK_NAME.framework/Versions/Current/$FRAMEWORK_NAME"
 [[ -f "$FRAME_BIN" ]] && sign_one "$FRAME_BIN"
@@ -136,7 +316,8 @@ for h in "$PARENT"/"$SIBLING_HELPER_PREFIX"*.app; do
 done
 shopt -u nullglob
 
-sign_one "$APP" --deep
+# 外层 App 不使用 --deep，避免重签已封存摘要的 Helpers/xray 并破坏其清单。
+sign_one "$APP"
 
 if ! verify_package; then
   echo "${SIGNING_LABEL}签名后校验失败：$APP" >&2

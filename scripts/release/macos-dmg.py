@@ -17,7 +17,17 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'licenses'))
-from third_party_notices import install_macos
+from third_party_notices import (
+    MAC_CORE_DEFAULT_BUILD_REQUIREMENT,
+    MAC_CORE_LOCK,
+    ROOT as NOTICE_ROOT,
+    discover_framework_xray_helpers,
+    install_macos,
+    read as read_notice_input,
+    seal_framework_xray_manifest,
+    verify_framework_xray_codesign,
+    verify_framework_xray_helper,
+)
 
 VERSION = re.compile(r'(?:0|[1-9][0-9]{0,9})(?:\.(?:0|[1-9][0-9]{0,9})){1,3}')
 SIGNING_MODES = frozenset({'ad-hoc', 'developer-id'})
@@ -185,6 +195,10 @@ def sign_plan(app, identity, keychain='', notarization_signing=False, entitlemen
     if notarization_signing:
         require(identity != '-' and entitlements and set(entitlements) == {'app', 'renderer', 'gpu'},
                 'Notarization signing requires Developer ID and pinned entitlements')
+    try:
+        xray_helpers = {binary.resolve() for _, binary, _ in discover_framework_xray_helpers(Path(app))}
+    except ValueError as error:
+        raise DeliveryError(str(error)) from error
     for dirpath, dirnames, filenames in os.walk(app, followlinks=False):
         current = Path(dirpath)
         kept = []
@@ -198,6 +212,11 @@ def sign_plan(app, identity, keychain='', notarization_signing=False, entitlemen
         dirnames[:] = kept
         if notarization_signing:
             binaries.extend(current / name for name in filenames if is_macho(current / name))
+        elif xray_helpers:
+            binaries.extend(
+                current / name for name in filenames
+                if is_macho(current / name) and (current / name).resolve() in xray_helpers
+            )
     ordered = sorted(bundles + binaries, key=lambda path: (-len(path.parts), str(path)))
     ordered.append(Path(app))
     commands = []
@@ -225,6 +244,108 @@ def sign_plan(app, identity, keychain='', notarization_signing=False, entitlemen
         require(NOTARIZE_TOOLS.isdisjoint(Path(part).name for part in command), 'Notarization commands are refused')
         require('--deep' not in command, 'Delivery signing does not use codesign --deep')
     return commands
+
+
+def xray_provenance_verifier(plan, fingerprint=None):
+    requirements = [MAC_CORE_DEFAULT_BUILD_REQUIREMENT]
+    if plan['signing_mode'] == 'developer-id':
+        identity = plan['identity']
+        if fingerprint:
+            require(re.fullmatch(r'[0-9a-fA-F]{40}', fingerprint),
+                    '需要已核验的 Developer ID 证书指纹')
+            requirements.append(
+                f'=anchor apple generic and certificate leaf = H"{fingerprint}" '
+                f'and certificate leaf[subject.CN] = {json.dumps(identity, ensure_ascii=False)} '
+                'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+            )
+        else:
+            requirements.append(
+                '=anchor apple generic '
+                f'and certificate leaf[subject.CN] = {json.dumps(identity, ensure_ascii=False)} '
+                'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+            )
+    trusted = tuple(requirements)
+    return lambda version_dir, binary: verify_framework_xray_codesign(version_dir, binary, trusted)
+
+
+def run_sign_commands(
+    app,
+    commands,
+    runner,
+    product_root=None,
+    *,
+    allow_presigned=False,
+    signed_provenance_verifier=None,
+):
+    app = Path(app)
+    try:
+        helpers = discover_framework_xray_helpers(app)
+    except ValueError as error:
+        raise DeliveryError(str(error)) from error
+    by_binary = {}
+    source_sha256 = None
+    if helpers:
+        lock_root = Path(product_root) if product_root and (Path(product_root) / MAC_CORE_LOCK).is_file() else NOTICE_ROOT
+        try:
+            source_sha256 = json.loads(read_notice_input(lock_root, MAC_CORE_LOCK))['artifact']['sha256']
+            for version_dir, binary, manifest_path in helpers:
+                verify_framework_xray_helper(
+                    version_dir,
+                    binary,
+                    manifest_path,
+                    source_sha256,
+                    allow_signed=allow_presigned,
+                    signed_provenance_verifier=signed_provenance_verifier,
+                )
+                by_binary[binary.resolve()] = (version_dir, binary, manifest_path)
+        except (OSError, ValueError, KeyError) as error:
+            raise DeliveryError(str(error)) from error
+    sealed_digests = {}
+    has_force_sign = any('--force' in command for command in commands)
+    for command in commands:
+        if by_binary and '--force' in command:
+            target = Path(command[-1])
+            if target.name.endswith('.framework') and not target.is_symlink() and target.exists():
+                resolved_fw = target.resolve()
+                for resolved_bin, (version_dir, _, _) in by_binary.items():
+                    if os.path.commonpath([str(resolved_fw), str(version_dir.resolve())]) == str(resolved_fw):
+                        require(resolved_bin in sealed_digests,
+                                'Bundled Xray helper must be signed and sealed before its Framework')
+        runner(command)
+        if by_binary and '--force' in command:
+            target = Path(command[-1])
+            if not target.is_symlink() and target.exists():
+                resolved_target = target.resolve()
+                entry = by_binary.get(resolved_target)
+                if entry is not None:
+                    require(resolved_target not in sealed_digests,
+                            'Bundled Xray helper cannot be signed more than once')
+                    try:
+                        seal_framework_xray_manifest(entry[0], source_sha256)
+                        sealed_digests[resolved_target] = hashlib.sha256(entry[1].read_bytes()).hexdigest()
+                    except (OSError, ValueError) as error:
+                        raise DeliveryError(str(error)) from error
+    if by_binary and has_force_sign:
+        require(set(sealed_digests) == set(by_binary), 'Every bundled Xray helper must be signed and sealed')
+        for version_dir, binary, manifest_path in helpers:
+            expected_sealed = sealed_digests[binary.resolve()]
+
+            def verify_sealed_in_run(_version_dir, candidate, expected=expected_sealed):
+                if hashlib.sha256(candidate.read_bytes()).hexdigest() != expected:
+                    raise ValueError('Bundled macOS Xray changed after sealing its manifest')
+
+            try:
+                verify_framework_xray_helper(
+                    version_dir,
+                    binary,
+                    manifest_path,
+                    source_sha256,
+                    allow_signed=True,
+                    require_manifest=True,
+                    signed_provenance_verifier=verify_sealed_in_run,
+                )
+            except (OSError, ValueError) as error:
+                raise DeliveryError(str(error)) from error
 
 
 def dmg_plan(stage, dmg):
@@ -368,7 +489,10 @@ def package_locked(environment, runner, plan):
         _run(['/bin/cp', '-cRpP', str(app), str(staged_app)])
     else:
         shutil.copytree(app, staged_app, symlinks=True)
-    install_macos(staged_app, product_checkout(environment), verified_product=True)
+    fingerprint = environment.get('AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT') if plan['signing_mode'] == 'developer-id' else None
+    provenance_verifier = xray_provenance_verifier(plan, fingerprint)
+    install_macos(staged_app, product_checkout(environment), verified_product=True,
+                  allow_signed_xray=True, signed_provenance_verifier=provenance_verifier)
     # Recheck after staging so the app and its notices come from the verified
     # product revision even when the packaging checkout is separate.
     require(verify_app_identity(app, environment) == identity,
@@ -379,11 +503,11 @@ def package_locked(environment, runner, plan):
         f'Version: {plan["version"]}\n'
         f'Signing: {plan["signing_mode"]}\n'
         'Notarization: not performed. Gatekeeper may refuse this disk image.\n')
-    fingerprint = environment.get('AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT') if plan['signing_mode'] == 'developer-id' else None
     with signing_entitlements(app, identity, output, plan['notarization_signing']) as entitlements:
-        for command in sign_plan(staged_app, plan['identity'], plan['keychain'],
-                                 plan['notarization_signing'], entitlements, fingerprint):
-            runner(command)
+        commands = sign_plan(staged_app, plan['identity'], plan['keychain'],
+                             plan['notarization_signing'], entitlements, fingerprint)
+        run_sign_commands(staged_app, commands, runner, product_checkout(environment),
+                          allow_presigned=True, signed_provenance_verifier=provenance_verifier)
     dmg = output / plan['dmg_name']
     runner(dmg_plan(stage, dmg))
     require(dmg.is_file() and not dmg.is_symlink(), 'DMG was not created')

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -153,6 +154,122 @@ class StableChannelTests(unittest.TestCase):
                         pkg.stage_package(root, root / label, root, public_key, VERSION)
                     self.assertFalse((root / label).exists())
                 sign.assert_called_once()
+
+    def test_stable_package_seals_helpers_xray_manifest_before_signing_framework(self):
+        public_key = base64.b64encode(bytes(32)).decode()
+        info = {'AegisProductVersion': VERSION, 'CFBundleVersion': pkg.sparkle.bundle_version(VERSION),
+                'SUPublicEDKey': public_key, 'SURequireSignedFeed': True, 'SUVerifyUpdateBeforeExtraction': True}
+        unsigned_xray = b'\xcf\xfa\xed\xfe' + bytes(28) + b'stable-xray-core'
+        source_sha = hashlib.sha256(unsigned_xray).hexdigest()
+        real_read = pkg.packager.read_notice_input
+        lock_data = json.loads(real_read(pkg.ROOT, pkg.packager.MAC_CORE_LOCK))
+        lock_data['artifact']['sha256'] = source_sha
+        fixture_lock = json.dumps(lock_data).encode()
+
+        def read_fixture(checkout_root, rel_path):
+            if rel_path == pkg.packager.MAC_CORE_LOCK:
+                return fixture_lock
+            if rel_path == 'scripts/licenses/access-core/go-runtime.json':
+                inv = json.loads(real_read(checkout_root, rel_path))
+                inv['macosLockSha256'] = hashlib.sha256(fixture_lock).hexdigest()
+                return json.dumps(inv).encode()
+            return real_read(checkout_root, rel_path)
+
+        observed = {}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            archive = root / 'unsigned.zip'
+            keychain = root / 'signing.keychain-db'
+            keychain.touch()
+            for role in ('app', 'renderer', 'gpu'):
+                (root / f'{role}.plist').write_bytes(plistlib.dumps({'com.apple.security.cs.allow-jit': True}))
+            env = {'GITHUB_SHA': SOURCE, 'AEGIS_APPLE_TEAM_ID': 'A' * 10,
+                   'AEGIS_MACOS_DEVELOPER_ID': 'Developer ID Application: Fixture (' + 'A' * 10 + ')',
+                   'AEGIS_MACOS_SIGNING_KEYCHAIN': str(keychain)}
+
+            def command(*args):
+                if args[:4] == ('git', '-C', pkg.ROOT, 'rev-parse'):
+                    return SOURCE
+                if args[:4] == ('git', '-C', pkg.ROOT, 'status'):
+                    return ''
+                if args[:4] == ('ditto', '-x', '-k', archive):
+                    staged = Path(args[4]) / 'Aegis Browser.app'
+                    ver = staged / 'Contents/Frameworks/Aegis Browser Framework.framework/Versions/158.0.8127.89'
+                    (ver / 'Helpers').mkdir(parents=True)
+                    (ver / 'Resources').mkdir(parents=True)
+                    (staged / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+                    (ver / 'Helpers/xray').write_bytes(unsigned_xray)
+                if Path(args[0]).name == 'codesign' and '--force' in args:
+                    target = Path(args[-1])
+                    if target.name == 'xray':
+                        body = b'stable-xray-core-devid-sig'
+                        code_dir = struct.pack('>II', 0xfade0c02, 16) + b'CD012345'
+                        superblob_len = 12 + 8 + len(code_dir)
+                        superblob = (
+                            struct.pack('>III', 0xfade0cc0, superblob_len, 1)
+                            + struct.pack('>II', 0, 20)
+                            + code_dir
+                        )
+                        header = struct.pack('<IIIIIIII', 0xfeedfacf, 0x0100000c, 0, 2, 1, 16, 0, 0)
+                        lc_sig = struct.pack('<IIII', 0x1d, 16, 48 + len(body), len(superblob))
+                        target.write_bytes(header + lc_sig + body + superblob)
+                        observed['signed_sha'] = hashlib.sha256(target.read_bytes()).hexdigest()
+                    elif target.name.endswith('.framework'):
+                        manifest_path = target / 'Versions/158.0.8127.89/Resources/AegisAccessCore/core-manifest.json'
+                        observed['manifest'] = json.loads(manifest_path.read_text('utf-8'))
+                if Path(args[0]).name == 'hdiutil':
+                    Path(args[-1]).write_bytes(b'dmg')
+                return ''
+
+            with (patch.dict(os.environ, env), patch.object(pkg, 'check_inputs', return_value=archive),
+                  patch.object(pkg, 'run', side_effect=command), patch.object(pkg.sparkle, 'embed'),
+                  patch.object(pkg, 'notarize'), patch('third_party_notices.read', side_effect=read_fixture),
+                  patch.object(pkg.packager, 'read_notice_input', side_effect=read_fixture)):
+                dmg_out, _ = pkg.stage_package(root, root / 'output', root, public_key, VERSION)
+                self.assertEqual(dmg_out.read_bytes(), b'dmg')
+                self.assertEqual(observed['manifest']['binaryRelativePath'], 'Helpers/xray')
+                self.assertEqual(observed['manifest']['binarySha256'], observed['signed_sha'])
+                self.assertEqual(observed['manifest']['sourceArtifactSha256'], source_sha)
+
+            # Replacing unsigned Helpers/xray with an unrelated Mach-O and hand-written manifest fails before signing.
+            forged = b'\xcf\xfa\xed\xfe' + bytes(28) + b'forged-stable-xray'
+            codesign_calls = []
+
+            def forged_command(*args):
+                if args[:4] == ('git', '-C', pkg.ROOT, 'rev-parse'):
+                    return SOURCE
+                if args[:4] == ('git', '-C', pkg.ROOT, 'status'):
+                    return ''
+                if args[:4] == ('ditto', '-x', '-k', archive):
+                    staged = Path(args[4]) / 'Aegis Browser.app'
+                    ver = staged / 'Contents/Frameworks/Aegis Browser Framework.framework/Versions/158.0.8127.89'
+                    (ver / 'Helpers').mkdir(parents=True)
+                    (ver / 'Resources/AegisAccessCore').mkdir(parents=True)
+                    (staged / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+                    (ver / 'Helpers/xray').write_bytes(forged)
+                    (ver / 'Resources/AegisAccessCore/core-manifest.json').write_text(json.dumps({
+                        'schemaVersion': 2,
+                        'binaryRelativePath': 'Helpers/xray',
+                        'binarySha256': hashlib.sha256(forged).hexdigest(),
+                        'sourceArtifactSha256': source_sha,
+                        'exclusiveLoopbackTcp': True,
+                        'parentExitWatch': True,
+                        'parentHeldListenerLease': True,
+                        'systemAllocatedTcpPort': True,
+                        'localHttpNoAuth': True,
+                        'localSocks5NoAuth': True,
+                    }), encoding='utf-8')
+                if Path(args[0]).name == 'codesign':
+                    codesign_calls.append(args)
+                return ''
+
+            with (patch.dict(os.environ, env), patch.object(pkg, 'check_inputs', return_value=archive),
+                  patch.object(pkg, 'run', side_effect=forged_command), patch.object(pkg.sparkle, 'embed'),
+                  patch.object(pkg, 'notarize'), patch('third_party_notices.read', side_effect=read_fixture),
+                  patch.object(pkg.packager, 'read_notice_input', side_effect=read_fixture)):
+                with self.assertRaisesRegex(ValueError, 'no matching license and source record'):
+                    pkg.stage_package(root, root / 'output-forged', root, public_key, VERSION)
+                self.assertEqual(codesign_calls, [])
 
     @patch.object(pub, 'accepted_metadata', side_effect=lambda *_: acceptance_record())
     def test_publish_then_resume_interrupted_channel_without_resigning(self, accepted):

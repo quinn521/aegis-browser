@@ -1,13 +1,17 @@
 // Copyright 2026 GCSA
 #include "chrome/browser/aegis/access/access_local_core_manager.h"
 
+#include <libproc.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <sys/proc_info.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
 
+#include "base/base_paths.h"
 #include "base/command_line.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_file.h"
@@ -19,6 +23,8 @@
 #include "base/synchronization/waitable_event.h"
 #include "base/task/execution_fence.h"
 #include "base/task/thread_pool/thread_pool_instance.h"
+#include "base/test/scoped_command_line.h"
+#include "base/test/scoped_path_override.h"
 #include "base/test/scoped_run_loop_timeout.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
@@ -35,22 +41,29 @@ namespace {
 std::atomic_bool block_retirement{false};
 std::atomic<pid_t> retirement_pid{0};
 std::atomic<uint16_t> retirement_port{0};
-struct RetiringExecutable {
+struct RetiringProcessPaths {
   base::Lock lock;
-  base::FilePath path GUARDED_BY(lock);
+  base::FilePath executable GUARDED_BY(lock);
+  base::FilePath working_directory GUARDED_BY(lock);
 };
 
-RetiringExecutable& GetRetiringExecutable() {
-  static base::NoDestructor<RetiringExecutable> executable;
-  return *executable;
+RetiringProcessPaths& GetRetiringProcessPaths() {
+  static base::NoDestructor<RetiringProcessPaths> paths;
+  return *paths;
 }
 
 AccessOwnedChildRetirementMac RetirementFault(const AccessOwnedChildMac& child, uint32_t wait) {
   retirement_pid.store(child.pid());
   {
-    auto& executable = GetRetiringExecutable();
-    base::AutoLock lock(executable.lock);
-    executable.path = base::GetProcessExecutablePath(child.pid());
+    auto& paths = GetRetiringProcessPaths();
+    base::AutoLock lock(paths.lock);
+    paths.executable = base::GetProcessExecutablePath(child.pid());
+    proc_vnodepathinfo vnode{};
+    if (proc_pidinfo(child.pid(), PROC_PIDVNODEPATHINFO, 0, &vnode,
+                     sizeof(vnode)) == static_cast<int>(sizeof(vnode)) &&
+        vnode.pvi_cdir.vip_path[0] != '\0') {
+      paths.working_directory = base::FilePath(vnode.pvi_cdir.vip_path);
+    }
   }
   if (const auto inspected = InspectAccessOwnedListenerMac(child); inspected.proof)
     retirement_port.store(inspected.proof->port);
@@ -307,14 +320,18 @@ TEST_F(AccessInternalCoreManagerMacTest,
       stopped));
   base::ScopedAllowBaseSyncPrimitivesForTesting allow_wait;
   EXPECT_TRUE(stopped->TimedWait(base::Seconds(5)));
-  base::FilePath staged_executable;
+  base::FilePath retired_executable;
+  base::FilePath retired_working_dir;
   {
-    auto& executable = GetRetiringExecutable();
-    base::AutoLock lock(executable.lock);
-    staged_executable = executable.path;
+    auto& paths = GetRetiringProcessPaths();
+    base::AutoLock lock(paths.lock);
+    retired_executable = paths.executable;
+    retired_working_dir = paths.working_directory;
   }
-  ASSERT_EQ(staged_executable.BaseName().value(), "xray");
-  EXPECT_FALSE(base::PathExists(staged_executable.DirName()));
+  ASSERT_EQ(retired_executable.BaseName().value(), "xray");
+  EXPECT_TRUE(base::PathExists(retired_executable));
+  ASSERT_FALSE(retired_working_dir.empty());
+  EXPECT_FALSE(base::PathExists(retired_working_dir));
   EXPECT_TRUE(LoopbackPortHeld(port));
   EXPECT_TRUE(vault_->IsRuntimeReferenced(input_.internal_test_profile->reference));
 }
@@ -358,6 +375,72 @@ TEST_F(AccessInternalCoreManagerMacTest,
   EXPECT_EQ(kill(pid, 0), -1);
   EXPECT_EQ(errno, ESRCH);
   EXPECT_TRUE(LoopbackPortHeld(port));
+}
+
+TEST(AccessInternalCoreInputMacTest,
+     BundledManifestResolutionDoesNotBlockOnUiThread) {
+  if (!CanUseAccessOptionsForCurrentBuild(
+          aegis_access::AccessOptionsOperation::kActivate)) {
+    GTEST_SKIP() << "This build rejects internal test activation";
+  }
+  base::ScopedTempDir temp;
+  ASSERT_TRUE(temp.CreateUniqueTempDir());
+  const base::FilePath canonical_root =
+      base::MakeAbsoluteFilePath(temp.GetPath());
+  ASSERT_FALSE(canonical_root.empty());
+  const base::FilePath versions_dir =
+      canonical_root.AppendASCII("Aegis Browser Framework.framework")
+          .AppendASCII("Versions");
+  const base::FilePath version_resources =
+      versions_dir.AppendASCII("158.0.8127.89").AppendASCII("Resources");
+  const base::FilePath current_resources =
+      versions_dir.AppendASCII("Current").AppendASCII("Resources");
+  const base::FilePath non_framework_resources =
+      canonical_root.AppendASCII("NotAFramework")
+          .AppendASCII("Versions")
+          .AppendASCII("1.0")
+          .AppendASCII("Resources");
+  ASSERT_TRUE(base::CreateDirectory(version_resources));
+  ASSERT_TRUE(base::CreateDirectory(non_framework_resources));
+  ASSERT_EQ(symlink("158.0.8127.89",
+                    versions_dir.AppendASCII("Current").value().c_str()),
+            0);
+
+  base::test::ScopedCommandLine command;
+  auto* line = command.GetProcessCommandLine();
+  line->RemoveSwitch("aegis-access-dev-core-manifest");
+  line->AppendSwitchASCII("aegis-access-dev-canary-base-url",
+                          "https://canary.example/probe");
+
+  // Versioned Framework Resources resolves lexically without touching disk.
+  {
+    base::ScopedPathOverride assets(base::DIR_ASSETS, version_resources,
+                                    /*is_absolute=*/true, /*create=*/false);
+    base::ScopedDisallowBlocking disallow_ui_io;
+    EXPECT_TRUE(CanResolveAccessInternalTestCoreInput());
+    const auto input = ResolveAccessInternalTestCoreInput({});
+    ASSERT_TRUE(input);
+    EXPECT_EQ(input->source, AccessLocalCoreSource::kInternalTestProfile);
+    EXPECT_EQ(input->manifest,
+              version_resources.AppendASCII("AegisAccessCore")
+                  .AppendASCII("core-manifest.json"));
+  }
+
+  // Versions/Current alias and non-.framework layouts are rejected without I/O.
+  {
+    base::ScopedPathOverride assets(base::DIR_ASSETS, current_resources,
+                                    /*is_absolute=*/true, /*create=*/false);
+    base::ScopedDisallowBlocking disallow_ui_io;
+    EXPECT_FALSE(CanResolveAccessInternalTestCoreInput());
+    EXPECT_FALSE(ResolveAccessInternalTestCoreInput({}));
+  }
+  {
+    base::ScopedPathOverride assets(base::DIR_ASSETS, non_framework_resources,
+                                    /*is_absolute=*/true, /*create=*/false);
+    base::ScopedDisallowBlocking disallow_ui_io;
+    EXPECT_FALSE(CanResolveAccessInternalTestCoreInput());
+    EXPECT_FALSE(ResolveAccessInternalTestCoreInput({}));
+  }
 }
 }  // namespace
 }  // namespace aegis::access
