@@ -16,6 +16,7 @@
 规范仓库 main 的定时检查比较 Mac 官方版本和固定提交，只有正式 Stable 前进才创建升级 PR。各平台读取自己的 pin，Android、Windows 独有的采集故障不影响有效的 Mac 结果。Mac 沿用共享桌面 pin；本流程仅构建、验收、交付 Mac ARM64。
 
 - 在仓库创建仅允许 `main` 部署的环境 `aegis-macos-upstream`。配置环境变量 `AEGIS_MACOS_UPSTREAM_APP_ID` 和环境 Secret `AEGIS_MACOS_UPSTREAM_APP_PRIVATE_KEY`。该 GitHub App 只安装在本仓库，授权 Contents 和 Pull requests 写入，不授予主线规则绕过权限。两个 GitHub 托管的 Ubuntu 控制任务在有新版本时分别申请限本仓库的短期令牌，读取验收证据与状态使用只读工作流令牌。可复用权限、安装范围符合要求的已有 App。无需个人访问令牌。
+- 规范仓库 `main` 每次核查都报告 Mac 自动更新的凭据缺失。两项都缺失时，保留三平台核查证据并在作业摘要标明 Mac 自动更新尚未配置。只配置一项或 App ID 格式错误时，Mac 更新任务报错。只有凭据已配置且 Mac 有新版本时才申请令牌并进入升级 PR、候选验收和合并流程。恢复自动更新前先核对 App 的安装范围和权限。
 - 设置仓库变量 `AEGIS_MACOS_STABLE_RUNNER_LABEL`、`AEGIS_MACOS_STABLE_CHROMIUM_ROOT`、`AEGIS_MACOS_STABLE_DEPOT_TOOLS_DIR` 和 `AEGIS_LINK_PRODUCTION_PORTAL`。首个路径是可信 Mac 上专用于该流水线的**空目录**，第二个是已有 depot_tools。可选 `AEGIS_MACOS_STABLE_SEED_ROOT` 指定现有可信 Chromium 工作区的根，仅复用该仓库的 Git 对象；需要让该种子持续可读。新的工作树、依赖和编译输出仍占用独立空间。候选与正式构建固定使用同一源码及输出目录，并由同一并发组串行执行。runner 应已安装 Chromium 所需的 Xcode、Homebrew Boost 和下文的真实验收程序。runner 服务环境 `AEGIS_CI_CONFIG` 的 `sourceRoot` 应等于上述根目录的 `src`。
 - 机器人先开草稿 PR。相同官方提交复用同一分支；主线前进时核对旧候选内容并快进刷新。新构建号高于主线和现存自动候选。自托管 Mac 核对受保护主线生成的完整 Git 树后才检出候选，依次核对官方 tag、同步 DEPS、重放 Chromium/V8 补丁、编译、运行原生测试和隔离验收。写令牌和发布证书均不传给候选。如果候选含人工改动，控制器会停止提交；可经普通受保护 PR 审核修复，将修正后的补丁纳入主线再继续。
 - 成功收据绑定候选的精确提交。控制器将 PR 转为可审查，在正常的主线检查全部通过后以该 SHA 合并；主线合入事件启动独立 Mac 稳定发行。验证或 GitHub 合并检查失败时，保留草稿或待处理的 PR 及 Actions 记录。同一失败候选不会每天重复构建。故障修复后在 **main** 手动重新运行上游检查，会为下一次真实构建分配新编号。主线检查仍在等待时可复用成功收据，继续正常合并。已合入的提交由下游处理签名和发布。
