@@ -148,3 +148,21 @@ python3 apps/browser/access-owned-core/test_startup.py "$PWD/.artifacts/access-d
 2. **按依赖交付。** Mac 先取得 SG01 单条开发回执，再补同候选四组合、故障与包内原地执行。共享实例快切在基础链路稳定后独立验证。后续发行候选执行 #277。移动端可并行准备共用用例，按 iOS、Android 分别取得真机回执。首轮各平台只交付锁定版 Xray；sing-box 待后续提案取得许可结论后另行排期。[iOS 入口](ios-app-inbound-sdd.zh-CN.md) · [macOS 验收](https://github.com/gcsagroup/aegis-browser/issues/209) · [Android 验收](https://github.com/gcsagroup/aegis-browser/issues/210)
 3. **按平台、渠道和组合放行。** A89 基线为 HTTP／SOCKS5 入站分别搭配 VLESS REALITY/Vision、VLESS WS/TLS 出站，共四组。每组在同一候选记录受保护标记经指定出口收件、独立原连接对照收件、强制保护失效后原连接新增收件为零，并检查上传、下载、网页 WS/WSS 和撤销。其他协议及 HTTP/3 如有产品声明，各取相应证据。候选还应覆盖 iOS 旧 DataStore 退役、Mac 默认 Gatekeeper、Android 进程回收与 Wi-Fi／蜂窝切换。Beta／Release 另验同一订阅授权、真实计量与截止。记录源码与制品身份、系统和实际路由，脱敏保存；只对已通过的组合开放。[冻结验收矩阵](spec.zh-CN.md) · [Android 恢复验收](https://github.com/gcsagroup/aegis-browser/issues/262)
 4. **出现回归时按能力撤回。** 停止发布受影响平台、渠道、入站和出站组合的新登记。涉及错误出口或授权失效时立即封锁并退役活动连接；只有重新核验通过才能恢复。回退到旧客户端前验证它能识别现有保护意图；无法读取新规则库的版本不得承接该 Profile 的受保护流量。[迁移和回滚合同](app-inbound-contract.zh-CN.md)
+
+## macOS 账号与节点体系（M-A1 至 M-A5）开发及回环验收记录
+
+本节记录 `DEV / Alpha / Beta` 渠道下 macOS 接入 Aegis Link 门户账号、常驻流量额度、隐藏节点调度器与「手动 / 自动 / 全局」网站加速三种模式的首版回环与包内签名验收结论（`Release` 渠道保持默认失败关闭；首版自动模式采用社区 GeoSite 与 GCSA 门户全量双来源，暂不开放按分类细分与本地自定义规则导入）。
+
+- **锁定核心与包内路径**：Xray `v26.11.9`（源码提交 `676eaf66f8f05d4d558ee7a74b4736623d3feeb9`，开发构建 Mach-O SHA-256 `d703c48a16598859db13e05f5d2cc42ee579669c8f05703f6b955064134bab56`），位于 `<Product> Framework.framework/Versions/<version>/Helpers/xray`，随包清单 `Resources/AegisAccessCore/core-manifest.json`（`schemaVersion: 2`）。
+- **复现入口**：[macos_account_node_loopback_test.py](../../../apps/browser/scripts/macos_account_node_loopback_test.py) · [runtime-behavior-cases.json](../../../fixtures/access/runtime-behavior-cases.json) · [test-aegis-access-native.sh](../../../apps/browser/scripts/test-aegis-access-native.sh)。
+
+| 验收项 | 覆盖切片 | 实测操作与约束核对 | 结果 |
+| --- | --- | --- | --- |
+| 门户会话与常驻流量额度 | `M-A1` (`0650`) | `/api/v1/auth/session` 登录态核验、Cookie 变更即时撤销；`/api/v1/me/subscription` 常驻展示已用流量与剩余流量，按 128 位无符号十进制字符串核验 `remaining == max(0, quota - used)`，缺省或不一致时回退显示「—」 | PASS |
+| 包内 `Helpers/xray` 原地启动与签名清单 | `M-A2` / `M-A5` (`0651`) | 拒绝符号链接（`O_NOFOLLOW`），核对 `core-manifest.json` 与 `third_party_notices` 包内发现及签名后 `binarySha256`、`codesign --verify --strict`；临时目录 `0700`，`config.json` 以 `0600` 写入并在监听就绪后立即 `unlink` | PASS |
+| 本机回环调用方 Basic 认证隔离 | `M-A2` (`RB13`) | 同机无凭据外部进程向回环 HTTP CONNECT 端口发起探测返回 `407 Proxy Authentication Required`，受控源站零收件；每会话随机凭据通过 `X25519MLKEM768` VLESS-TCP-REALITY-Vision 隧道正常收件 | PASS |
+| 手动模式与本站三态选择 | `M-A3` (`0652`) | 新装默认手动直连；本站切换「使用连接服务 / 使用原有连接 / 清除站点选择」及失败页「加速重试」先栅住后确认，UI 与持久化零节点 ID、节点名、延迟及凭据暴露 | PASS |
+| 全局模式、必选绕行与未授权失败关闭 | `M-A3` (`RB18`) | 普通窗口整分区走连接服务，保留企业策略、`BLOCK`、本站「使用原有连接」、门户域名、地区探测域名（`ip.gcsa.com` / `ip.erjinyi.com`）与本机/局域网绕行；未登录或无可用节点时保持失败关闭（零直连旁路）并提供「切回手动」；私密窗口独立默认手动 | PASS |
+| 自动模式地区检测与社区 / GCSA 双来源合并 | `M-A4` (`0653`, `RB16`) | `/api/ipasn?include_location=1`（`LOAD_BYPASS_PROXY`）归一化地区判定；社区全量 GeoSite 与 GCSA `/api/v1/me/browser-rules`（`X-Aegis-Rules-Version: v1-<sha256>`）并存，直连条目跨来源优先于代理条目 | PASS |
+| 隐藏节点故障切换与写请求不重放 | `M-A2` / `M-A5` (`RB09`, `RB14`, `RB15`) | 默认按服务端顺序选用首节点；连续两次 HTTPS `204` 探测失败或子进程异常退出时，先栅住受影响站点并退役旧核心，按序自动切换至下一节点（`node-1` → `node-2`），在途 `POST` 写请求零自动重放 | PASS |
+| 换号与退出登录即时断流 | `M-A1`–`M-A5` (`RB04`, `RB17`) | 账号切换或 `/api/v1/auth/logout`（`401`/`403`）立即停止 `Helpers/xray` 并释放回环端口、停用 GCSA 门户规则、清理旧账号绑定的站点选择，源站无残留代理流量 | PASS |

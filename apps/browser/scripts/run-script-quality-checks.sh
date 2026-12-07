@@ -103,5 +103,8 @@ run_check '跨站存储隔离验收自测' node ./scripts/verify-storage-partiti
 run_check '网站内容语言验收自测' node ./scripts/verify-site-language-runtime.mjs --self-test
 run_check '网页电池隐私验收自测' node ./scripts/verify-web-battery-runtime.mjs --self-test
 run_check 'Aegis Link profile sync' node --test ./scripts/aegis-link-sync_test.mjs
+run_check 'Aegis Link proxy and macOS acceleration UI' node --test ./scripts/aegis-link-proxy_test.mjs
 run_check 'Aegis Link package environment' python3 ./scripts/aegis_link_environment_test.py
 run_check 'Access account usage view' node --test ./scripts/access-account-usage_test.mjs
+run_check '跨端运行行为与绑定合同' python3 -B ./scripts/runtime_behavior_cases_test.py
+run_check 'macOS 账号节点全链路回环与包清单合同' python3 -B ./scripts/macos_account_node_loopback_test.py
