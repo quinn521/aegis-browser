@@ -2,14 +2,19 @@ package main
 
 import (
 	"bufio"
+	"crypto/subtle"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net"
+	"net/textproto"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -20,8 +25,9 @@ const (
 	loopbackHandshakeLimit = 15 * time.Second
 	loopbackHalfCloseIdle  = 30 * time.Second
 	fixedSOCKS5Port        = 10806
-	minAcceptBackoff       = 5 * time.Millisecond
-	maxAcceptBackoff       = time.Second
+	minAcceptBackoff              = 5 * time.Millisecond
+	maxAcceptBackoff              = time.Second
+	maxLoopbackBasicAuthComponent = 256
 )
 
 type listenerState uint8
@@ -45,15 +51,54 @@ type loopback struct {
 	sessions     sync.WaitGroup
 	originDrains atomic.Int32
 
-	mu          sync.Mutex
-	state       listenerState
-	connections map[*net.TCPConn]int64
-	deadline    loopbackDeadline
-	stopExpiry  func()
+	mu           sync.Mutex
+	state        listenerState
+	connections  map[*net.TCPConn]int64
+	deadline     loopbackDeadline
+	stopExpiry   func()
+	requiresAuth bool
+	basicAuth    []byte
+}
+
+func encodeLoopbackBasicAuth(username, password string) ([]byte, bool) {
+	if len(username) == 0 || len(username) > maxLoopbackBasicAuthComponent ||
+		len(password) == 0 || len(password) > maxLoopbackBasicAuthComponent ||
+		!utf8.ValidString(username) || !utf8.ValidString(password) {
+		return nil, false
+	}
+	for i := 0; i < len(username); i++ {
+		if username[i] < 0x20 || username[i] == 0x7f || username[i] == ':' {
+			return nil, false
+		}
+	}
+	for i := 0; i < len(password); i++ {
+		if password[i] < 0x20 || password[i] == 0x7f {
+			return nil, false
+		}
+	}
+	combined := make([]byte, 0, len(username)+1+len(password))
+	combined = append(combined, username...)
+	combined = append(combined, ':')
+	combined = append(combined, password...)
+	return combined, true
 }
 
 func (c *coreInstance) prepareLoopback(protocol loopbackProtocol, requested uint16) int {
-	if !protocol.validPort(requested) {
+	return c.prepareLoopbackWithAuth(protocol, requested, nil)
+}
+
+func (c *coreInstance) prepareAuthenticatedHTTPLoopback(requested uint16, username, password string) int {
+	creds, ok := encodeLoopbackBasicAuth(username, password)
+	if !ok {
+		return statusInvalid
+	}
+	port := c.prepareLoopbackWithAuth(loopbackHTTP, requested, creds)
+	clear(creds)
+	return port
+}
+
+func (c *coreInstance) prepareLoopbackWithAuth(protocol loopbackProtocol, requested uint16, basicAuth []byte) int {
+	if !protocol.validPort(requested) || (len(basicAuth) > 0 && protocol != loopbackHTTP) {
 		return statusInvalid
 	}
 	c.lifecycle.Lock()
@@ -69,12 +114,47 @@ func (c *coreInstance) prepareLoopback(protocol loopbackProtocol, requested uint
 		reservation.Close()
 		return statusCoreError
 	}
+	var authCopy []byte
+	if len(basicAuth) > 0 {
+		authCopy = append([]byte(nil), basicAuth...)
+	}
 	c.listener = &loopback{
 		core: c, protocol: protocol, reservation: reservation,
 		done: make(chan struct{}), closing: make(chan struct{}),
-		connections: make(map[*net.TCPConn]int64),
+		connections:  make(map[*net.TCPConn]int64),
+		requiresAuth: len(authCopy) > 0,
+		basicAuth:    authCopy,
 	}
 	return port
+}
+
+func (l *loopback) authorizeHTTP(fields textproto.MIMEHeader) bool {
+	values := fields.Values("Proxy-Authorization")
+	if len(values) != 1 {
+		return false
+	}
+	raw := strings.Trim(values[0], " \t")
+	space := strings.IndexAny(raw, " \t")
+	if space <= 0 {
+		return false
+	}
+	scheme := raw[:space]
+	if !strings.EqualFold(scheme, "Basic") {
+		return false
+	}
+	token := strings.TrimLeft(raw[space+1:], " \t")
+	if len(token) == 0 || strings.ContainsAny(token, " \t\r\n") {
+		return false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(token)
+	if err != nil {
+		return false
+	}
+	defer clear(decoded)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.allowedLocked() && l.requiresAuth && len(l.basicAuth) > 0 &&
+		subtle.ConstantTimeCompare(decoded, l.basicAuth) == 1
 }
 
 // Hold the address before authorization without admitting client connections.
@@ -232,6 +312,12 @@ func nextAcceptBackoff(err error, previous time.Duration) time.Duration {
 }
 
 func (l *loopback) release() {
+	l.mu.Lock()
+	if len(l.basicAuth) > 0 {
+		clear(l.basicAuth)
+		l.basicAuth = nil
+	}
+	l.mu.Unlock()
 	if l.reservation != nil {
 		l.reservation.Close()
 		return
@@ -253,7 +339,11 @@ func (l *loopback) serve(conn *net.TCPConn) {
 		return
 	}
 	input := bufio.NewReaderSize(conn, maxLoopbackHeader)
-	request, accepted := l.protocol.negotiate(input, conn)
+	var authorize func(textproto.MIMEHeader) bool
+	if l.requiresAuth {
+		authorize = l.authorizeHTTP
+	}
+	request, accepted := l.protocol.negotiateWithAuth(input, conn, authorize)
 	if !accepted {
 		if l.protocol == loopbackHTTP {
 			finishForwardHTTP(conn, false)
@@ -428,6 +518,10 @@ func (d *loopbackIdleTimer) stop() {
 func (l *loopback) revoke() {
 	l.mu.Lock()
 	l.state = listenerRevoked
+	if len(l.basicAuth) > 0 {
+		clear(l.basicAuth)
+		l.basicAuth = nil
+	}
 	if l.stopExpiry != nil {
 		l.stopExpiry()
 		l.stopExpiry = nil
