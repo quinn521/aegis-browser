@@ -42,6 +42,7 @@
 #include "base/files/scoped_file.h"
 #endif
 #include "chrome/browser/aegis/access/access_browser_request_adapter.h"
+#include "chrome/browser/aegis/access/access_build_channel.h"
 #include "chrome/browser/aegis/access/access_identity_generation_source.h"
 #include "chrome/browser/aegis/access/access_network_context_transport.h"
 #include "chrome/browser/aegis/access/access_private_context_client.h"
@@ -1478,6 +1479,13 @@ class AccessStrictSiteProxyBrowserTest
   static constexpr char kProtected[] = "secure.a.test";
   static constexpr char kSibling[] = "ordinary.a.test";
   static constexpr char kCdn[] = "b.test";
+
+  void SetUpOnMainThread() override {
+    AccessProxyingURLLoaderFactoryBrowserTest::SetUpOnMainThread();
+    if (!CanUseFixedHttpsProxyForCurrentBuild()) {
+      GTEST_SKIP() << "Fixed HTTPS proxy is restricted to DEV/Alpha builds.";
+    }
+  }
 
   void TearDownOnMainThread() override {
     regular_page_ = nullptr;

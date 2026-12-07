@@ -441,5 +441,36 @@ TEST(AccessNetworkRouteRegistryTest, SameAddressWithNewInstanceRequiresNewRegist
   EXPECT_NE(current->isolation_key(), old->isolation_key());
   EXPECT_NE(current->proxy_auth_cache(), old->proxy_auth_cache());
 }
+TEST(AccessNetworkRouteRegistryTest, FixedHttpsRouteInstallEnforcesInternalChannelAdmission) {
+  const auto group = net::FixedHttpsProxyGroup("node.example", 8443);
+  ASSERT_TRUE(group);
+  const auto chain = net::ProxyChain(net::ProxyServer::FromSchemeHostAndPort(
+      net::ProxyServer::SCHEME_HTTPS, "node.example", 8443));
+  for (auto channel : {ChannelNamespace::kBeta, ChannelNamespace::kRelease}) {
+    OwnershipKey owner{channel, "profile", "partition"};
+    net::AccessRouteIsolationKey key{static_cast<uint8_t>(channel), "profile",
+                                     "partition", *group, "fixed-reg",
+                                     "incarnation", 7, 3, 8, 4, 5};
+    EXPECT_FALSE(net::AccessProxyRoute::Create(key, chain));
+    // Even a DEV-channel route object must be rejected by a Beta/Release registry.
+    key.channel = static_cast<uint8_t>(ChannelNamespace::kDev);
+    auto dev_route = net::AccessProxyRoute::Create(key, chain);
+#if defined(OFFICIAL_BUILD)
+    EXPECT_FALSE(dev_route);
+#else
+    ASSERT_TRUE(dev_route);
+    AccessRouteRegistry registry(owner, "incarnation");
+    AccessPolicyRule rule{"https://a.test", owner, PolicyScope::kSite,
+                          "https://a.test", "cdn.test", false,
+                          {RequestScheme::kHttps},
+                          {PortScope::kAllBrowserPermitted, {}},
+                          AccessMode::kProxy, *group,
+                          ProtectionOverride::kNone, 1, 1};
+    AccessRouteRegistry::Snapshot snapshot{
+        {owner, 7, {rule}}, Common(), {{*group, dev_route}}, {}, {}};
+    EXPECT_FALSE(registry.Install(1, std::move(snapshot)));
+#endif
+  }
+}
 }  // namespace
 }  // namespace network

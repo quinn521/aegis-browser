@@ -387,10 +387,18 @@ AccessSiteProxyBubbleController::SnapshotForCommittedUrl(
                                    : state.failure_reason);
 #if BUILDFLAG(IS_MAC)
   if (host.host && profile_->IsRegularProfile()) {
+    snapshot.fixed_https_admitted = CanUseFixedHttpsProxyForCurrentBuild();
     snapshot.strict_group = StrictSiteProxyGroupForUrl(profile_, committed_url);
     if (snapshot.strict_group) {
-      snapshot.strict_binding_ready = IsStrictBindingReady(*host.host, *snapshot.strict_group);
-      snapshot.strict_last_proxy_error = unavailable_fixed_groups_.contains(*snapshot.strict_group);
+      snapshot.strict_requires_rebind =
+          snapshot.strict_group->starts_with("fixed-https:") &&
+          !snapshot.fixed_https_admitted;
+      snapshot.strict_binding_ready =
+          !snapshot.strict_requires_rebind &&
+          IsStrictBindingReady(*host.host, *snapshot.strict_group);
+      snapshot.strict_last_proxy_error =
+          !snapshot.strict_requires_rebind &&
+          unavailable_fixed_groups_.contains(*snapshot.strict_group);
     } else {
       snapshot.selectable_strict_group = SelectableStrictProxyGroup();
     }
@@ -729,6 +737,10 @@ bool AccessSiteProxyBubbleController::IsStrictBindingReady(
   const auto common = owner ? CaptureTestProfilePolicy(*owner, group) : std::nullopt;
   if (!policy || !common) return false;
   if (group.starts_with("fixed-https:")) {
+    if (!CanUseFixedHttpsProxyForCurrentBuild() ||
+        !aegis_access::ChannelAllowsFixedHttpsProxy(owner->channel)) {
+      return false;
+    }
     const auto endpoint = transport->PreparedProxyForGroup(*owner, group);
     if (!endpoint || !transport->HasAcknowledgedFixedHttpsProxy(*endpoint) ||
         unavailable_fixed_groups_.contains(group)) return false;
@@ -801,6 +813,7 @@ void AccessSiteProxyBubbleController::FlushStrictPinAndInitialize(
 
 std::optional<GURL> AccessSiteProxyBubbleController::SavedFixedHttpsProxy(
     const std::string& group) const {
+  if (!CanUseFixedHttpsProxyForCurrentBuild()) return std::nullopt;
   const auto* saved = profile_->GetPrefs()->GetDict(aegis::prefs::kStrictHttpsProxyEndpoints)
                           .FindString(group);
   if (!saved) return std::nullopt;
@@ -812,6 +825,7 @@ std::optional<GURL> AccessSiteProxyBubbleController::SavedFixedHttpsProxy(
 bool AccessSiteProxyBubbleController::SetFixedHttpsProxyForSite(
     const AccessSiteHost& host, const GURL& endpoint, base::OnceClosure on_bound) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!CanUseFixedHttpsProxyForCurrentBuild()) return false;
   const auto group = FixedGroupForEndpoint(endpoint);
   if (!group || !profile_->IsRegularProfile() || publication_in_flight_ ||
       !MakeAccessSiteHost(host.value).host) return false;
@@ -819,7 +833,8 @@ bool AccessSiteProxyBubbleController::SetFixedHttpsProxyForSite(
   auto* coordinator = AccessServiceCoordinator::GetOrCreate(profile_);
   const auto owner = transport
       ? transport->OwnerForPartition(AccessChannelForCurrentBuild(), {}) : std::nullopt;
-  if (!owner || !coordinator || !transport->OwnsConfiguredPartition(*owner)) return false;
+  if (!owner || !aegis_access::ChannelAllowsFixedHttpsProxy(owner->channel) ||
+      !coordinator || !transport->OwnsConfiguredPartition(*owner)) return false;
   {
     ScopedDictPrefUpdate endpoints(profile_->GetPrefs(), aegis::prefs::kStrictHttpsProxyEndpoints);
     endpoints->Set(*group, endpoint.spec());
@@ -840,6 +855,10 @@ std::optional<aegis_access::RegisteredProxyEndpoint>
 AccessSiteProxyBubbleController::RegisterFixedHttpsProxy(
     const OwnershipKey& owner, const std::string& group,
     const aegis_access::GenerationTuple& common) {
+  if (!CanUseFixedHttpsProxyForCurrentBuild() ||
+      !aegis_access::ChannelAllowsFixedHttpsProxy(owner.channel)) {
+    return std::nullopt;
+  }
   const auto url = SavedFixedHttpsProxy(group);
   auto* transport = AccessNetworkContextTransport::Get(profile_);
   auto* selections = AccessProxySelectionGenerationSource::GetOrCreate(profile_);
@@ -904,6 +923,12 @@ void AccessSiteProxyBubbleController::PublishFixedHttpsSite(
 void AccessSiteProxyBubbleController::RestoreFixedHttpsProxy(
     const OwnershipKey& owner, const std::string& group,
     base::OnceCallback<void(bool)> completion) {
+  if (!CanUseFixedHttpsProxyForCurrentBuild() ||
+      !aegis_access::ChannelAllowsFixedHttpsProxy(owner.channel)) {
+    // Keep any persisted strict-site pin fail-closed instead of clearing it.
+    std::move(completion).Run(false);
+    return;
+  }
   const auto common = CaptureTestProfilePolicy(owner, group);
   auto* transport = AccessNetworkContextTransport::Get(profile_);
   auto* runtime = AccessPublishedRequestRuntime::Get(profile_);
@@ -936,7 +961,8 @@ void AccessSiteProxyBubbleController::RestoreFixedHttpsProxy(
 
 void AccessSiteProxyBubbleController::ObserveFixedHttpsProxyResult(
     const std::string& group, int error) {
-  if (!group.starts_with("fixed-https:")) return;
+  if (!CanUseFixedHttpsProxyForCurrentBuild() ||
+      !group.starts_with("fixed-https:")) return;
   if (error == net::OK) {
     if (unavailable_fixed_groups_.erase(group)) ++state_revision_;
   } else if (error == net::ERR_PROXY_CONNECTION_FAILED ||

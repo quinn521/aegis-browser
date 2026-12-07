@@ -366,3 +366,4 @@
 0366-bind-access-options-editor-to-its-window.patch
 0367-localize-android-access-options-in-chinese.patch
 0368-access-align-shared-termination-contract.patch
+0369-fix-access-align-fixed-https-channel-capability.patch

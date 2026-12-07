@@ -83,5 +83,22 @@ inline bool CanUseAccessOptions(const AccessBuildIdentity& identity,
   }
   return false;
 }
+
+// Fixed remote HTTPS CONNECT proxies (`fixed-https:`) bypass the local Xray
+// core and managed account/entitlement controls. Admit them only on
+// non-official internal DEV/Alpha builds; Beta, Release, official builds, and
+// conflicted build identities must stay fail-closed.
+inline bool CanUseFixedHttpsProxy(const AccessBuildIdentity& identity,
+                                  bool dev_local_node_allowed) {
+  if (identity.conflict || !dev_local_node_allowed ||
+      !ChannelAllowsFixedHttpsProxy(identity.channel)) {
+    return false;
+  }
+  if (identity.product == AccessProductChannel::kBeta ||
+      identity.product == AccessProductChannel::kStable) {
+    return false;
+  }
+  return true;
+}
 }  // namespace aegis_access
 #endif

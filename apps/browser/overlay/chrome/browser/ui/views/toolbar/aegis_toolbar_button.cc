@@ -605,20 +605,27 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
       const aegis::access::AccessSiteProxyBubbleSnapshot& snap) {
     if (!browser_->GetProfile()->IsRegularProfile()) return;
     const bool enabled = snap.strict_group.has_value();
+    const bool allow_fixed_https = snap.fixed_https_admitted;
+    if (!enabled && !snap.selectable_strict_group && !allow_fixed_https) return;
     const auto label = Copy(u"指定 HTTPS 代理", u"Set dedicated HTTPS proxy", u"指定 HTTPS 代理");
     Toggle(parent, Copy(u"此站必须使用指定代理", u"Require the selected proxy for this site",
                         u"此站必須使用指定代理"), enabled,
-           enabled || snap.selectable_strict_group
+           enabled || snap.selectable_strict_group || !allow_fixed_https
                ? base::BindRepeating(&AegisPageBubble::ToggleStrictSiteProxy,
-                                     base::Unretained(this), snap.selectable_strict_group)
+                                     base::Unretained(this),
+                                     enabled ? std::nullopt : snap.selectable_strict_group)
                : base::BindRepeating(&AegisPageBubble::Expand, base::Unretained(this),
                                      "strict-endpoint"));
-    Button(parent, label, base::BindRepeating(&AegisPageBubble::Expand,
-           base::Unretained(this), "strict-endpoint"));
+    if (allow_fixed_https) {
+      Button(parent, label, base::BindRepeating(&AegisPageBubble::Expand,
+             base::Unretained(this), "strict-endpoint"));
+    }
     if (!strict_notice_.empty()) AddLabel(parent, strict_notice_);
     const auto& group = enabled ? snap.strict_group : snap.selectable_strict_group;
-    const auto fixed = group ? AccessBubble()->SavedFixedHttpsProxy(*group) : std::nullopt;
-    if (expanded_.contains("strict-endpoint")) {
+    const auto fixed = allow_fixed_https && group
+                           ? AccessBubble()->SavedFixedHttpsProxy(*group)
+                           : std::nullopt;
+    if (allow_fixed_https && expanded_.contains("strict-endpoint")) {
       auto field = std::make_unique<views::Textfield>();
       const auto title = Copy(u"HTTPS 代理地址", u"HTTPS proxy address", u"HTTPS 代理位址");
       field->GetViewAccessibility().SetName(title);
@@ -644,7 +651,12 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
                            base::UTF8ToUTF16(id));
     }
     if (enabled) {
-      if (snap.strict_last_proxy_error) {
+      if (snap.strict_requires_rebind) {
+        AddLabel(parent, Copy(
+            u"此站点曾绑定仅限开发渠道的固定 HTTPS 代理，当前版本已停用。为防直连泄漏，本站请求已阻止；请关闭此开关或改用本渠道代理。",
+            u"This site was bound to a dev-only fixed HTTPS proxy that is disabled in this channel. Site requests remain blocked until you turn this off or rebind.",
+            u"此網站曾綁定僅限開發渠道的固定 HTTPS 代理，目前版本已停用。為防直連洩漏，本站請求已阻止；請關閉此開關或改用本渠道代理。"));
+      } else if (snap.strict_last_proxy_error) {
         AddLabel(parent, Copy(u"上次经指定节点连接失败，请求已阻止。",
                               u"The last connection through this node failed. The request was blocked.",
                               u"上次經指定節點連線失敗，請求已阻止。"));
@@ -661,7 +673,8 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
   }
 
   void SaveFixedHttpsProxy() {
-    if (!Valid() || !strict_endpoint_field_) return;
+    if (!Valid() || !strict_endpoint_field_ ||
+        !aegis::access::CanUseFixedHttpsProxyForCurrentBuild()) return;
     const auto host = aegis::access::ResolveTrustedNavigationHost(address_).host;
     auto* controller = AccessBubble();
     if (!host || !controller) return;
