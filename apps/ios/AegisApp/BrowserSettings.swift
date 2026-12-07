@@ -159,6 +159,7 @@ struct BrowserSettingsView: View {
 
 private struct WebsiteAccelerationSettingsView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessLinkPortalSession) private var linkPortal
     @EnvironmentObject private var browser: BrowserSession
     @EnvironmentObject private var hostStores: AccessHostStoreCoordinator
     @ObservedObject var tab: BrowserTab
@@ -195,26 +196,46 @@ private struct WebsiteAccelerationSettingsView: View {
         Form {
             if canEdit {
                 Section {
-                    choiceButton("手动", selected: !hostStores.automaticSelected) {
+                    choiceButton("手动", selected: !hostStores.automaticSelected && !hostStores.globalSelected) {
                         do {
                             try hostStores.selectManual(for: tab)
                             modeSaveFailed = false
-                        } catch { modeSaveFailed = true }
-                    }
-                    .accessibilityIdentifier("website-acceleration-manual")
-                    NavigationLink {
-                        RegionalAccelerationSettingsView(tab: tab)
-                    } label: {
-                        HStack {
-                            Text("自动")
-                            Spacer()
-                            if hostStores.automaticSelected { Image(systemName: "checkmark").accessibilityHidden(true) }
+                        } catch {
+                            hostStores.setWebsiteAccelerationMode(.manual, for: tab)
+                            modeSaveFailed = false
                         }
                     }
-                    .accessibilityAddTraits(hostStores.automaticSelected ? .isSelected : [])
-                    .accessibilityIdentifier("website-acceleration-automatic")
+                    .accessibilityIdentifier("website-acceleration-manual")
+                    if let portal = linkPortal, portal.isAdmitted {
+                        choiceButton("自动", selected: hostStores.automaticSelected) {
+                            hostStores.setWebsiteAccelerationMode(.smart, for: tab)
+                            modeSaveFailed = false
+                        }
+                        .accessibilityIdentifier("website-acceleration-automatic")
+                    } else {
+                        NavigationLink {
+                            RegionalAccelerationSettingsView(tab: tab)
+                        } label: {
+                            HStack {
+                                Text("自动")
+                                Spacer()
+                                if hostStores.automaticSelected { Image(systemName: "checkmark").accessibilityHidden(true) }
+                            }
+                        }
+                        .accessibilityAddTraits(hostStores.automaticSelected ? .isSelected : [])
+                        .accessibilityIdentifier("website-acceleration-automatic")
+                    }
+                    choiceButton("全局", selected: hostStores.globalSelected) {
+                        do {
+                            try hostStores.selectGlobal(for: tab)
+                            modeSaveFailed = false
+                        } catch { modeSaveFailed = true }
+                    }
+                    .accessibilityIdentifier("website-acceleration-global")
                 } footer: {
-                    if !hostStores.automaticSelected {
+                    if hostStores.globalSelected {
+                        Text("普通窗口除门户、本机/局域网及显式原连接站点外，全部使用连接服务；私密窗口保持独立默认手动。")
+                    } else if !hostStores.automaticSelected {
                         Text("默认使用原有连接。加载失败时可选择加速重试。")
                     } else if hostStores.websiteSelection?.needsManualRegion == true {
                         Text("请设置网络环境以应用地区规则。")
@@ -226,6 +247,33 @@ private struct WebsiteAccelerationSettingsView: View {
                     if modeSaveFailed || hostStores.geoSiteStatus == .unsaved {
                         Text("设置未保存，请重试。")
                     }
+                }
+                if hostStores.isGlobalFailClosed {
+                    Section {
+                        Text("全局模式下当前未登录、流量耗尽或无可用连接服务，请求已安全阻断（不会静默回退原连接）。")
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("website-acceleration-global-fail-closed")
+                        Button("切回手动") {
+                            hostStores.switchGlobalBackToManual(for: tab)
+                        }
+                        .accessibilityIdentifier("website-acceleration-switch-to-manual")
+                    }
+                }
+                if let portal = linkPortal, portal.isAdmitted, hostStores.automaticSelected {
+                    AccessLinkDualRuleSourcesSection(
+                        portal: portal,
+                        communityEnabled: Binding(
+                            get: { hostStores.communityRulesEnabled },
+                            set: { hostStores.setCommunityRulesEnabled($0, for: tab) }
+                        ),
+                        gcsaEnabled: Binding(
+                            get: { hostStores.gcsaRulesEnabled },
+                            set: { hostStores.setGcsaRulesEnabled($0, for: tab) }
+                        ),
+                        communityVersion: AccessGeoSiteCatalogue.bundled.tag,
+                        communityUpdatedAt: AccessGeoSiteCatalogue.bundled.publishedAt,
+                        communityEntryCount: hostStores.overseasAccelerationHostCount > 0 ? hostStores.overseasAccelerationHostCount : 4_372
+                    )
                 }
                 if hostStores.geoSiteCache != nil { ruleUpdateSection }
                 if let host = hostStores.websiteAccelerationHost(for: tab) {

@@ -64,6 +64,7 @@ struct AegisApp: App {
     @StateObject private var downloads: DownloadManager
     @StateObject private var assistantTasks: AssistantTaskStore
     @StateObject private var accountSession: AccessAccountSession
+    @StateObject private var linkPortalSession: AccessLinkPortalSession
     @StateObject private var subscriptionUsage: AccessSubscriptionUsageSession
     @StateObject private var readingLibrary: ReadingLibrary
     @StateObject private var accessSiteProxyRegistry: AccessSiteProxyStoreRegistry
@@ -147,11 +148,21 @@ struct AegisApp: App {
             }
         }
         let standard = AccessThreeXUIWebEntry.makePublisher(for: subscription, alphaNodes: alphaNodes, retireDocuments: retire)
-        let publisher = account.webPublisher(standard: standard, retire: retire)
+        let basePublisher = account.webPublisher(standard: standard, retire: retire)
         let channel = AccessProductChannel.resolve()
+        let persistentDomainStores = AccessPersistentDomainStoreRegistry(
+            storage: UserDefaultsAccessPersistentStoreCatalogStorage(defaults: defaults)
+        )
+        let linkPortal = AccessLinkPortalSession.product(
+            channel: channel,
+            defaults: defaults,
+            persistentDomainStores: persistentDomainStores
+        )
+        _linkPortalSession = StateObject(wrappedValue: linkPortal)
+        let publisher = linkPortal.makeWebPublisher(fallback: basePublisher, retire: retire)
         let alphaAcceleration = alphaNodes.enablesWebsiteAcceleration || alphaNodes.isReadyAlpha
         // Enforce saved service routes even while a protected catalogue awaits its device grant.
-        let betaAcceleration = alphaNodes.isBetaCatalogue
+        let betaAcceleration = alphaNodes.isBetaCatalogue || linkPortal.isAdmitted
         let regionalAcceleration = channel == .dev || (channel == .alpha && alphaAcceleration) || betaAcceleration
         let geoSiteCache = regionalAcceleration ? Self.makeGeoSiteCache(isUITest: isTest) : nil
 #if DEBUG && targetEnvironment(simulator)
@@ -165,7 +176,7 @@ struct AegisApp: App {
             channel: channel,
             alphaWebsiteAcceleration: alphaAcceleration,
             privateBetaWebsiteAcceleration: betaAcceleration,
-            accountWebsiteRoutes: account.supportsTCPRoutes,
+            accountWebsiteRoutes: account.supportsTCPRoutes || linkPortal.isAdmitted,
             locationPreferences: defaults,
             geoSiteCache: geoSiteCache,
             geoSiteTransport: refreshGeoSite ? AccessGeoSiteUpdateTransport() : nil,
@@ -194,6 +205,7 @@ struct AegisApp: App {
             registry: hostRegistry
         )
         retirementOwner = hostStores
+        hostStores.attachLinkPortalSession(linkPortal)
         registry.hostRouting = hostStores
         hostStores.startForegroundSweep()
         _accessSiteProxyRegistry = StateObject(wrappedValue: registry)
@@ -267,6 +279,7 @@ struct AegisApp: App {
             .environmentObject(assistantTasks)
             .environmentObject(readingLibrary)
             .environmentObject(accountSession)
+            .environment(\.accessLinkPortalSession, linkPortalSession)
             .environmentObject(subscriptionUsage)
             .environmentObject(accessSiteProxyRegistry)
             .environmentObject(hostStores)
