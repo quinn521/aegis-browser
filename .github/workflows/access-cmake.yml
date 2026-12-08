@@ -37,7 +37,8 @@ jobs:
   cmake-macos-arm64:
     name: cmake-macos-arm64
     if: ${{ (github.event_name != 'pull_request' || toJSON(github.event.pull_request.draft) == 'false') && (github.repository != 'quinn521/aegis-browser' || github.event_name == 'workflow_dispatch' || github.base_ref == 'develop' || (github.event_name == 'push' && github.ref == 'refs/heads/develop')) }}
-    runs-on: macos-15
+    runs-on: >-
+      ${{ vars.AEGIS_SELF_HOSTED_TEST_REPOSITORY != '' && github.repository == vars.AEGIS_SELF_HOSTED_TEST_REPOSITORY && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS", "ARM64", "aegis-test"]') || 'macos-15' }}
     timeout-minutes: 15
     steps:
       - name: Check out tested source
@@ -46,21 +47,59 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
       - name: Install Python
+        if: ${{ runner.environment != 'self-hosted' }}
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: 3.11.9
+      - name: Verify preinstalled Python on self-hosted runner
+        if: ${{ runner.environment == 'self-hosted' }}
+        run: python3 -c 'import sys; assert sys.version_info[:3] == (3, 11, 9), sys.version; print(sys.version)'
       - name: Ensure CMake and Ninja are installed
+        timeout-minutes: 5
+        shell: bash
         run: |
-          if ! command -v cmake >/dev/null 2>&1; then
-            brew install cmake
+          set -euo pipefail
+          : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
+          : "${GITHUB_PATH:?GITHUB_PATH is required}"
+          for candidate in /opt/homebrew/bin /usr/local/bin; do
+            if [[ -d "$candidate" ]]; then
+              export PATH="$candidate:$PATH"
+              printf '%s\n' "$candidate" >> "$GITHUB_PATH"
+            fi
+          done
+          source scripts/ci/curl-direct-then-proxy.sh
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ctest >/dev/null 2>&1; then
+            cmake_ver="3.31.6"
+            cmake_name="cmake-${cmake_ver}-macos-universal"
+            cmake_archive="${RUNNER_TEMP}/${cmake_name}.tar.gz"
+            cmake_sha256="330b9514f5112e5ed4fb08b8b05803b776fd9b539a6ae12927d14dcc0ee2ba8d"
+            curl_ci_download "$cmake_archive" "https://github.com/Kitware/CMake/releases/download/v${cmake_ver}/${cmake_name}.tar.gz"
+            printf '%s  %s\n' "$cmake_sha256" "$cmake_archive" | shasum -a 256 --check --status
+            tar -xzf "$cmake_archive" -C "$RUNNER_TEMP"
+            cmake_bin="${RUNNER_TEMP}/${cmake_name}/CMake.app/Contents/bin"
+            "$cmake_bin/cmake" --version
+            printf '%s\n' "$cmake_bin" >> "$GITHUB_PATH"
           fi
           if ! command -v ninja >/dev/null 2>&1; then
-            brew install ninja
+            ninja_ver="1.12.1"
+            ninja_archive="${RUNNER_TEMP}/ninja-mac.zip"
+            ninja_sha256="89a287444b5b3e98f88a945afa50ce937b8ffd1dcc59c555ad9b1baf855298c9"
+            curl_ci_download "$ninja_archive" "https://github.com/ninja-build/ninja/releases/download/v${ninja_ver}/ninja-mac.zip"
+            printf '%s  %s\n' "$ninja_sha256" "$ninja_archive" | shasum -a 256 --check --status
+            ninja_bin="${RUNNER_TEMP}/ninja-bin"
+            mkdir -p "$ninja_bin"
+            unzip -q -o "$ninja_archive" -d "$ninja_bin"
+            chmod +x "$ninja_bin/ninja"
+            "$ninja_bin/ninja" --version
+            printf '%s\n' "$ninja_bin" >> "$GITHUB_PATH"
           fi
       - name: Configure, build, and run CTest on macOS arm64
         working-directory: apps/browser/access-cmake
+        shell: bash
         run: |
           set -euo pipefail
+          rm -rf out/macos-arm64
+          trap 'rm -rf out/macos-arm64' EXIT
           cmake --version
           ninja --version
           python3 --version
@@ -107,7 +146,8 @@ jobs:
               access_link_portal_contract_test \
               access_account_node_scheduler_test \
               access_website_acceleration_mode_test \
-              access_automatic_rule_engine_test
+              access_automatic_rule_engine_test \
+              access_android_loopback_lease_test
             do
               file "out/$preset/$bin"
             done
