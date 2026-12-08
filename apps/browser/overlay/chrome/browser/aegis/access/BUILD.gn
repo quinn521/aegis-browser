@@ -107,6 +107,12 @@ source_set("access_build_channel") {
   if (is_mac) {
     deps += [ ":verify_access_build_identity" ]
   }
+  if (is_android) {
+    deps += [
+      "//base",
+      "//chrome/browser/android:aegis_access_options_buildflags",
+    ]
+  }
 }
 
 source_set("access_core_log") {

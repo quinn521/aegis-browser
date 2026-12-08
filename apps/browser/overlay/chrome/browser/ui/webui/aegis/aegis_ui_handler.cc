@@ -38,6 +38,7 @@
 #include "chrome/browser/download/download_prefs.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/webui/aegis/aegis_capture_handler.h"
+#include "chrome/browser/ui/webui/aegis/link_account_handler.h"
 #include "chrome/browser/tab_list/tab_list_interface.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
@@ -572,6 +573,9 @@ base::DictValue AegisUIHandler::BuildStatus() {
   status.Set("policyWorkerError", "");
   status.Set("privacyAi", service && service->IsPrivacyAiEnabled());
   status.Set("isAndroid", BUILDFLAG(IS_ANDROID));
+  status.Set("accountQuotaAvailable",
+             BUILDFLAG(IS_ANDROID) && supported_profile &&
+                 LinkAccountHandler::IsQuotaPageAvailable(profile));
   const bool browser_agent_available =
       supported_profile &&
       base::FeatureList::IsEnabled(aegis::features::kAegisAgent);

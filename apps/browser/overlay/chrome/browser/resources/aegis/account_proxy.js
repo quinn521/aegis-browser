@@ -633,3 +633,256 @@ export function quotaDetails(summary) {
     quota: formatQuotaBytes(quotaBytes),
   };
 }
+
+// 统一驱动桌面代理/额度分区与 Android 原生设置「账号与额度」卡片：
+// 常驻展示已用流量与剩余流量（缺失或不一致回退「—」），非 Windows x64 绝不暴露任何节点控件。
+export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN") {
+  const lang = typeof language === "string" && language ? language : "zh-CN";
+  const zh = lang.startsWith("zh");
+  const isTraditional = /^zh-(?:TW|HK|Hant)/i.test(lang);
+  const text = (cn, en, tw = cn) => (!zh ? en : isTraditional ? tw : cn);
+  const el = (id) => root.querySelector("#" + id);
+  const identity = el("identity");
+  const plan = el("plan");
+  const planStatus = el("planStatus");
+  const signedOut = el("signedOut");
+  const summary = el("summary");
+  const quotaRows = el("quotaRows");
+  const usedLabel = el("usedLabel");
+  const usedValue = el("usedValue");
+  const remainingLabel = el("remainingLabel");
+  const remainingValue = el("remainingValue");
+  const accountActions = el("accountActions");
+  const manageAccount = el("manageAccount");
+  const signOut = el("signOut");
+  const login = el("login");
+  const checking = text(
+    "正在确认登录状态…",
+    "Checking sign-in status…",
+    "正在確認登入狀態…",
+  );
+  const hasProxyNodes = Boolean(el("proxyMode") && el("proxyNodes"));
+  const hasWebsiteAccelPanel = Boolean(el("websiteAcceleration"));
+  const isMacPlatform = Boolean(globalThis.navigator?.platform?.startsWith("Mac"));
+  const signedOutWebsiteAccel = hasWebsiteAccelPanel && isMacPlatform;
+  const show = hasProxyNodes
+    ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
+    : () => {};
+  const showWebsiteAccel = websiteAccelerationPanel(root, signal, call, zh);
+
+  const setSignedOutCopy = (proxyControls) => {
+    if (proxyControls === false) {
+      el("directTitle").textContent = text(
+        "尚未登录 Aegis Link",
+        "Not signed in to Aegis Link",
+        "尚未登入 Aegis Link",
+      );
+      el("directHint").textContent = hasWebsiteAccelPanel
+        ? text(
+            "登录后可查看套餐状态与流量额度，并使用网站加速服务。",
+            "Sign in to view your plan status and traffic quota, and use website acceleration.",
+            "登入後可檢視方案狀態與流量額度，並使用網站加速服務。",
+          )
+        : text(
+            "登录后可查看当前账号的套餐状态与流量额度。",
+            "Sign in to view your account plan status and traffic quota.",
+            "登入後可檢視目前帳號的方案狀態與流量額度。",
+          );
+    } else {
+      el("directTitle").textContent = text(
+        "当前使用直连",
+        "Connected directly",
+        "目前使用直連",
+      );
+      el("directHint").textContent = text(
+        "尚未登录。登录后可查看订阅节点，选择代理模式。",
+        "You’re signed out. Sign in to see your subscription nodes and choose a proxy mode.",
+        "尚未登入。登入後可檢視訂閱節點，選擇代理模式。",
+      );
+    }
+  };
+  setSignedOutCopy(hasProxyNodes && !isMacPlatform);
+  if (login) {
+    login.textContent = text(
+      "登录 Aegis Link",
+      "Sign in to Aegis Link",
+      "登入 Aegis Link",
+    );
+    if (login.tagName === "BUTTON") {
+      login.onclick = () => {
+        void call("login", {}).catch(() => {});
+      };
+    }
+  }
+  if (usedLabel) {
+    usedLabel.textContent = text("已用流量", "Used traffic", "已用流量");
+  }
+  if (remainingLabel) {
+    remainingLabel.textContent = text(
+      "剩余流量",
+      "Remaining traffic",
+      "剩餘流量",
+    );
+  }
+  if (manageAccount) {
+    manageAccount.textContent = text(
+      "账号管理与退出登录",
+      "Manage account and sign out",
+      "帳號管理與登出",
+    );
+  }
+  if (signOut) {
+    signOut.textContent = text("退出登录", "Sign out", "登出");
+  }
+
+  let account;
+  let pending = false;
+  let queued = false;
+  let revision = 0;
+  let timer;
+
+  function setQuota(details = { used: "—", remaining: "—" }, visible = false) {
+    if (!quotaRows) return;
+    quotaRows.hidden = !visible;
+    if (usedValue) usedValue.textContent = details.used;
+    if (remainingValue) remainingValue.textContent = details.remaining;
+  }
+
+  function clear() {
+    account = undefined;
+    identity.textContent = "";
+    planStatus.textContent = "";
+    delete planStatus.dataset.active;
+    plan.textContent = "";
+    signedOut.hidden = true;
+    summary.hidden = false;
+    setQuota(undefined, false);
+    if (accountActions) accountActions.hidden = true;
+    show(null);
+  }
+
+  function schedule(delay) {
+    clearTimeout(timer);
+    if (!signal.aborted && !document.hidden) timer = setTimeout(refresh, delay);
+  }
+
+  // 标签失焦隐藏或节点服务报告换号时，先撤下旧资料，使晚到的回执失效。
+  function recheckSession(delay) {
+    revision++;
+    clear();
+    plan.textContent = checking;
+    schedule(delay);
+  }
+
+  if (signOut) {
+    signOut.onclick = async () => {
+      if (!account || signOut.disabled) return;
+      const targetAccount = account;
+      signOut.disabled = true;
+      try {
+        await call("logout", { account: targetAccount });
+        if (signal.aborted) return;
+        revision++;
+        clearTimeout(timer);
+        clear();
+        summary.hidden = true;
+        signedOut.hidden = false;
+        showWebsiteAccel(signedOutWebsiteAccel);
+      } catch (error) {
+        if (signal.aborted) return;
+        if (error === "signin") {
+          revision++;
+          clearTimeout(timer);
+          clear();
+          summary.hidden = true;
+          signedOut.hidden = false;
+          showWebsiteAccel(signedOutWebsiteAccel);
+        } else {
+          plan.textContent = text(
+            "退出登录失败，请检查网络后重试。",
+            "Sign-out failed. Check your connection and retry.",
+            "登出失敗，請檢查網路後重試。",
+          );
+        }
+      } finally {
+        signOut.disabled = false;
+      }
+    };
+  }
+
+  // 原生会话和套餐读取共用一个请求槽；切回标签时合并待执行的核验。
+  async function refresh() {
+    if (signal.aborted || document.hidden) return;
+    if (pending) {
+      queued = true;
+      return;
+    }
+    pending = true;
+    const request = revision;
+    let delay = 60000;
+    let verified = false;
+    try {
+      const user = await call("session");
+      if (request !== revision) return;
+      if (user.id !== account) clear();
+      verified = true;
+      account = user.id;
+      const proxyControls = user.proxyControls !== false;
+      setSignedOutCopy(proxyControls);
+      identity.textContent = user.email;
+      setQuota(undefined, true);
+      if (accountActions) accountActions.hidden = proxyControls;
+      show(proxyControls ? user : null);
+      showWebsiteAccel(Boolean(user.websiteAcceleration));
+      const subscription = await call("subscription", { account });
+      if (request !== revision) return;
+      const { active, status, details } = planDetails(subscription, zh);
+      planStatus.dataset.active = String(active);
+      planStatus.textContent = status;
+      plan.textContent = details;
+      setQuota(quotaDetails(subscription), true);
+    } catch (error) {
+      if (request !== revision) return;
+      if (error === "signin") {
+        clear();
+        summary.hidden = true;
+        signedOut.hidden = false;
+        showWebsiteAccel(signedOutWebsiteAccel);
+      } else {
+        // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到占位行或节点控件。
+        if (!verified) clear();
+        else setQuota(undefined, true);
+        planStatus.textContent = "";
+        plan.textContent = verified
+          ? text(
+              "暂时无法读取套餐，稍后会自动重试。",
+              "Subscription unavailable. Retrying shortly.",
+              "暫時無法讀取方案，稍後會自動重試。",
+            )
+          : text(
+              "暂时无法确认登录状态，稍后会自动重试。",
+              "Cannot verify sign-in. Retrying shortly.",
+              "暫時無法確認登入狀態，稍後會自動重試。",
+            );
+        delay = 10000;
+      }
+    } finally {
+      pending = false;
+      if (queued) {
+        queued = false;
+        schedule(0);
+      } else if (request === revision) {
+        schedule(delay);
+      }
+    }
+  }
+
+  // 切走原生设置分区时文档仍可见，必须像关闭标签页一样撤销回包和定时器。
+  signal.addEventListener("abort", () => {
+    revision++;
+    clearTimeout(timer);
+  }, {once: true});
+  document.addEventListener("visibilitychange", () => recheckSession(0), {signal});
+  plan.textContent = checking;
+  void refresh();
+}

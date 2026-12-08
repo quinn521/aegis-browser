@@ -416,7 +416,7 @@ bool IsAccountAccelerationAdmitted(Profile* profile) {
   if (!profile || !profile->IsRegularProfile() || profile->IsOffTheRecord()) {
     return false;
   }
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
   return aegis::access::CanUseAccountAccelerationForCurrentBuild();
 #elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
   return true;
