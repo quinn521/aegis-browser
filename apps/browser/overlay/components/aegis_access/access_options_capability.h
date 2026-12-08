@@ -123,5 +123,22 @@ inline bool CanUseAccountAccelerationInBeta(const AccessBuildIdentity& identity,
   }
   return false;
 }
+
+// Automatic-mode per-category Community selection and local custom .txt rule
+// import are restricted strictly to DEV and Alpha builds; Beta and
+// Stable/Release builds fail closed (hiding UI and ignoring stored settings).
+inline bool CanUseAutomaticCategoriesAndCustomRules(
+    const AccessBuildIdentity& identity,
+    bool dev_local_node_allowed) {
+  if (!CanUseAccountAccelerationInBeta(identity, dev_local_node_allowed)) {
+    return false;
+  }
+  if (identity.channel == ChannelNamespace::kBeta ||
+      identity.product == AccessProductChannel::kBeta) {
+    return false;
+  }
+  return identity.channel == ChannelNamespace::kDev ||
+         identity.channel == ChannelNamespace::kAlpha;
+}
 }  // namespace aegis_access
 #endif

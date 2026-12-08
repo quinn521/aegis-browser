@@ -41,6 +41,28 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
                                 true);
   registry->RegisterDictionaryPref(
       prefs::kWebsiteAccelerationCommunityRulesCache);
+  registry->RegisterStringPref(prefs::kWebsiteAccelerationCommunityScope,
+                               "all");
+  {
+    base::ListValue default_overseas;
+    for (const char* id : {"VIDEO", "AI", "WEB", "SOCIAL", "NEWS", "DEV",
+                           "REFERENCE", "CLOUD"}) {
+      default_overseas.Append(id);
+    }
+    registry->RegisterListPref(prefs::kWebsiteAccelerationOverseasCategories,
+                               std::move(default_overseas));
+  }
+  {
+    base::ListValue default_mainland;
+    for (const char* id : {"DOUBAN", "MEITUAN"}) {
+      default_mainland.Append(id);
+    }
+    registry->RegisterListPref(prefs::kWebsiteAccelerationMainlandCategories,
+                               std::move(default_mainland));
+  }
+  registry->RegisterBooleanPref(prefs::kWebsiteAccelerationCustomRulesEnabled,
+                                false);
+  registry->RegisterDictionaryPref(prefs::kWebsiteAccelerationCustomRulesLocal);
   registry->RegisterDictionaryPref(kMouseGesturesPref,
                                    GestureSettings::Defaults().ToValue());
   registry->RegisterBooleanPref(prefs::kTrackerBlockingEnabled, true);

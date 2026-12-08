@@ -76,6 +76,16 @@ int main() {
                                                    dev_local_allowed) ==
                    beta_rollout_expected);
             ++checks;
+            const bool dev_alpha_extensions_expected =
+                beta_rollout_expected &&
+                product != AccessProductChannel::kBeta &&
+                identity.channel != ChannelNamespace::kBeta &&
+                (identity.channel == ChannelNamespace::kDev ||
+                 identity.channel == ChannelNamespace::kAlpha);
+            assert(CanUseAutomaticCategoriesAndCustomRules(identity,
+                                                           dev_local_allowed) ==
+                   dev_alpha_extensions_expected);
+            ++checks;
           }
           if (product == AccessProductChannel::kUnknown) {
             const auto expected = browser == BrowserReleaseChannel::kUnknown &&

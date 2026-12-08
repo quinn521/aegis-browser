@@ -1,0 +1,2817 @@
+From 63fe915b71e36fed7401f34f771ed7f6fbbc9324 Mon Sep 17 00:00:00 2001
+From: Aegis Browser <dev@localhost>
+Date: Tue, 8 Dec 2026 11:19:01 +0800
+Subject: [PATCH] feat(access-macos): gate automatic categories and custom rule
+ import to DEV/Alpha
+
+---
+ .../aegis/access/access_build_channel.cc      |   6 +
+ .../aegis/access/access_build_channel.h       |   1 +
+ .../access_website_acceleration_controller.cc | 506 ++++++++++-
+ .../access_website_acceleration_controller.h  |  37 +-
+ ...ebsite_acceleration_controller_unittest.cc | 116 +++
+ chrome/browser/aegis/aegis_prefs.cc           |  22 +
+ .../browser/resources/aegis/account_proxy.js  | 200 ++++-
+ chrome/browser/resources/aegis/proxy.css      |  44 +
+ .../settings/aegis_page/aegis_page.html       |  59 +-
+ chrome/common/aegis/pref_names.h              |  10 +
+ .../access_automatic_geosite_bundled.cc       |   1 +
+ .../access_automatic_rule_engine.cc           | 821 ++++++++++++++----
+ .../access_automatic_rule_engine.h            | 151 +++-
+ .../access_automatic_rule_engine_test.cc      | 177 ++++
+ .../aegis_access/access_options_capability.h  |  17 +
+ .../access_options_capability_test.cc         |  10 +
+ 16 files changed, 1972 insertions(+), 206 deletions(-)
+
+diff --git a/chrome/browser/aegis/access/access_build_channel.cc b/chrome/browser/aegis/access/access_build_channel.cc
+index 8686a37e053273ba686ce5fa78fdbb50455dd01d..4ba7c5d36d94cbcf071e424fb7ae87ae2b9c5402 100644
+--- a/chrome/browser/aegis/access/access_build_channel.cc
++++ b/chrome/browser/aegis/access/access_build_channel.cc
+@@ -66,6 +66,12 @@ bool CanUseAccountAccelerationForCurrentBuild() {
+       BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
+ }
+ 
++bool CanUseAutomaticCategoriesAndCustomRulesForCurrentBuild() {
++  return aegis_access::CanUseAutomaticCategoriesAndCustomRules(
++      AccessBuildIdentityForCurrentBuild(),
++      BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
++}
++
+ ScopedDisallowFixedHttpsProxyForTesting::
+     ScopedDisallowFixedHttpsProxyForTesting() {
+   g_fixed_https_denied_for_testing.fetch_add(1, std::memory_order_relaxed);
+diff --git a/chrome/browser/aegis/access/access_build_channel.h b/chrome/browser/aegis/access/access_build_channel.h
+index 41428e7edcca9f34a88f801e0ebc8873ea6bfaad..c2ce8165b716f80b72ee1a083db280a42bf3dae2 100644
+--- a/chrome/browser/aegis/access/access_build_channel.h
++++ b/chrome/browser/aegis/access/access_build_channel.h
+@@ -13,6 +13,7 @@ aegis_access::AccessBuildIdentity AccessBuildIdentityForCurrentBuild();
+ bool CanUseAccessOptionsForCurrentBuild(aegis_access::AccessOptionsOperation operation);
+ bool CanUseFixedHttpsProxyForCurrentBuild();
+ bool CanUseAccountAccelerationForCurrentBuild();
++bool CanUseAutomaticCategoriesAndCustomRulesForCurrentBuild();
+ aegis_access::ChannelNamespace AccessChannelForCurrentBuild();
+ aegis_access::ChannelNamespace BundledAccessTestChannel();
+ const char* LocalAccessIdentityChannel(aegis_access::ChannelNamespace channel);
+diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.cc b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
+index 1aba803266e576885014d72a63ea971884ef29f4..a8c8b1cf5096c448a68477a07719904e80deb0ed 100644
+--- a/chrome/browser/aegis/access/access_website_acceleration_controller.cc
++++ b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
+@@ -168,13 +168,15 @@ network::mojom::CustomProxyConfigPtr BuildGlobalCustomProxyConfig(
+ 
+ network::mojom::CustomProxyConfigPtr BuildAutomaticCustomProxyConfig(
+     const AccessLocalCoreReady* ready_endpoint,
+-    const std::string& link_v1_rule) {
+-  if (link_v1_rule.empty()) {
++    const std::vector<std::string>& link_v1_rules) {
++  if (link_v1_rules.empty()) {
+     return nullptr;
+   }
+   net::ProxyHostMatchingRules matching;
+-  if (!matching.AddRuleFromString(link_v1_rule)) {
+-    return nullptr;
++  for (const std::string& rule : link_v1_rules) {
++    if (!matching.AddRuleFromString(rule)) {
++      return nullptr;
++    }
+   }
+ 
+   auto config = network::mojom::CustomProxyConfig::New();
+@@ -302,6 +304,7 @@ AccessWebsiteAccelerationController::AccessWebsiteAccelerationController(
+   net::NetworkChangeNotifier::AddNetworkChangeObserver(this);
+   if (!profile_->IsOffTheRecord()) {
+     RestoreCachedCommunityRules();
++    RestoreLocalCustomRules();
+     if (auto* prefs = profile_->GetPrefs()) {
+       pref_registrar_.Init(prefs);
+       for (const char* pref_name : {
+@@ -311,6 +314,10 @@ AccessWebsiteAccelerationController::AccessWebsiteAccelerationController(
+                aegis::prefs::kWebsiteAccelerationManualRegion,
+                aegis::prefs::kWebsiteAccelerationCommunityRulesEnabled,
+                aegis::prefs::kWebsiteAccelerationGcsaRulesEnabled,
++               aegis::prefs::kWebsiteAccelerationCommunityScope,
++               aegis::prefs::kWebsiteAccelerationOverseasCategories,
++               aegis::prefs::kWebsiteAccelerationMainlandCategories,
++               aegis::prefs::kWebsiteAccelerationCustomRulesEnabled,
+                proxy_config::prefs::kProxy,
+            }) {
+         if (prefs->FindPreference(pref_name)) {
+@@ -574,6 +581,248 @@ void AccessWebsiteAccelerationController::RefreshGcsaRules() {
+   aegis::link::RequestAccountGcsaRulesRefresh(profile_);
+ }
+ 
++bool AccessWebsiteAccelerationController::IsDevAlphaExtensionsAdmitted() const {
++  if (profile_->IsOffTheRecord() || !IsAdmittedForBubble(profile_)) {
++    return false;
++  }
++  if (dev_alpha_extensions_for_testing_.has_value()) {
++    return *dev_alpha_extensions_for_testing_;
++  }
++  return CanUseAutomaticCategoriesAndCustomRulesForCurrentBuild();
++}
++
++aegis_access::CommunityRuleScope
++AccessWebsiteAccelerationController::ConfiguredCommunityScope() const {
++  if (!IsDevAlphaExtensionsAdmitted()) {
++    return aegis_access::CommunityRuleScope::kAll;
++  }
++  const auto* prefs = profile_->GetPrefs();
++  if (!prefs ||
++      !prefs->FindPreference(aegis::prefs::kWebsiteAccelerationCommunityScope)) {
++    return aegis_access::CommunityRuleScope::kAll;
++  }
++  return aegis_access::ParseCommunityRuleScope(
++             prefs->GetString(aegis::prefs::kWebsiteAccelerationCommunityScope))
++      .value_or(aegis_access::CommunityRuleScope::kAll);
++}
++
++bool AccessWebsiteAccelerationController::SetCommunityScope(
++    aegis_access::CommunityRuleScope scope) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (!IsDevAlphaExtensionsAdmitted()) {
++    return false;
++  }
++  auto* prefs = profile_->GetPrefs();
++  if (!prefs ||
++      !prefs->FindPreference(aegis::prefs::kWebsiteAccelerationCommunityScope)) {
++    return false;
++  }
++  {
++    base::AutoReset<bool> guard(&updating_prefs_internally_, true);
++    prefs->SetString(
++        aegis::prefs::kWebsiteAccelerationCommunityScope,
++        std::string(aegis_access::CommunityRuleScopeToString(scope)));
++  }
++  ++state_revision_;
++  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true);
++  return true;
++}
++
++std::set<aegis_access::OverseasCategory>
++AccessWebsiteAccelerationController::SelectedOverseasCategories() const {
++  std::set<aegis_access::OverseasCategory> out;
++  if (!IsDevAlphaExtensionsAdmitted()) {
++    return out;
++  }
++  const auto* prefs = profile_->GetPrefs();
++  if (!prefs || !prefs->FindPreference(
++                    aegis::prefs::kWebsiteAccelerationOverseasCategories)) {
++    for (auto cat : aegis_access::AllOverseasCategories()) {
++      out.insert(cat);
++    }
++    return out;
++  }
++  for (const auto& v :
++       prefs->GetList(aegis::prefs::kWebsiteAccelerationOverseasCategories)) {
++    if (v.is_string()) {
++      if (const auto parsed =
++              aegis_access::ParseOverseasCategory(v.GetString())) {
++        out.insert(*parsed);
++      }
++    }
++  }
++  return out;
++}
++
++bool AccessWebsiteAccelerationController::SetSelectedOverseasCategories(
++    const std::set<aegis_access::OverseasCategory>& categories) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (!IsDevAlphaExtensionsAdmitted()) {
++    return false;
++  }
++  auto* prefs = profile_->GetPrefs();
++  if (!prefs || !prefs->FindPreference(
++                    aegis::prefs::kWebsiteAccelerationOverseasCategories)) {
++    return false;
++  }
++  base::ListValue list;
++  for (auto cat : categories) {
++    list.Append(std::string(aegis_access::OverseasCategoryToString(cat)));
++  }
++  {
++    base::AutoReset<bool> guard(&updating_prefs_internally_, true);
++    prefs->SetList(aegis::prefs::kWebsiteAccelerationOverseasCategories,
++                   std::move(list));
++  }
++  ++state_revision_;
++  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true);
++  return true;
++}
++
++std::set<aegis_access::MainlandCategory>
++AccessWebsiteAccelerationController::SelectedMainlandCategories() const {
++  std::set<aegis_access::MainlandCategory> out;
++  if (!IsDevAlphaExtensionsAdmitted()) {
++    return out;
++  }
++  const auto* prefs = profile_->GetPrefs();
++  if (!prefs || !prefs->FindPreference(
++                    aegis::prefs::kWebsiteAccelerationMainlandCategories)) {
++    for (auto cat : aegis_access::AllMainlandCategories()) {
++      out.insert(cat);
++    }
++    return out;
++  }
++  for (const auto& v :
++       prefs->GetList(aegis::prefs::kWebsiteAccelerationMainlandCategories)) {
++    if (v.is_string()) {
++      if (const auto parsed =
++              aegis_access::ParseMainlandCategory(v.GetString())) {
++        out.insert(*parsed);
++      }
++    }
++  }
++  return out;
++}
++
++bool AccessWebsiteAccelerationController::SetSelectedMainlandCategories(
++    const std::set<aegis_access::MainlandCategory>& categories) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (!IsDevAlphaExtensionsAdmitted()) {
++    return false;
++  }
++  auto* prefs = profile_->GetPrefs();
++  if (!prefs || !prefs->FindPreference(
++                    aegis::prefs::kWebsiteAccelerationMainlandCategories)) {
++    return false;
++  }
++  base::ListValue list;
++  for (auto cat : categories) {
++    list.Append(std::string(aegis_access::MainlandCategoryToString(cat)));
++  }
++  {
++    base::AutoReset<bool> guard(&updating_prefs_internally_, true);
++    prefs->SetList(aegis::prefs::kWebsiteAccelerationMainlandCategories,
++                   std::move(list));
++  }
++  ++state_revision_;
++  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true);
++  return true;
++}
++
++bool AccessWebsiteAccelerationController::IsCustomRulesEnabled() const {
++  if (!IsDevAlphaExtensionsAdmitted() || !custom_rules_snapshot_.has_value()) {
++    return false;
++  }
++  const auto* prefs = profile_->GetPrefs();
++  return prefs &&
++         prefs->FindPreference(
++             aegis::prefs::kWebsiteAccelerationCustomRulesEnabled) &&
++         prefs->GetBoolean(
++             aegis::prefs::kWebsiteAccelerationCustomRulesEnabled);
++}
++
++bool AccessWebsiteAccelerationController::SetCustomRulesEnabled(bool enabled) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (!IsDevAlphaExtensionsAdmitted() || !custom_rules_snapshot_.has_value()) {
++    return false;
++  }
++  auto* prefs = profile_->GetPrefs();
++  if (!prefs || !prefs->FindPreference(
++                    aegis::prefs::kWebsiteAccelerationCustomRulesEnabled)) {
++    return false;
++  }
++  {
++    base::AutoReset<bool> guard(&updating_prefs_internally_, true);
++    prefs->SetBoolean(aegis::prefs::kWebsiteAccelerationCustomRulesEnabled,
++                      enabled);
++  }
++  ++state_revision_;
++  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true);
++  return true;
++}
++
++aegis_access::CustomRulesParseResult
++AccessWebsiteAccelerationController::ImportCustomLocalRules(
++    std::string_view raw_text,
++    std::string file_name) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  aegis_access::CustomRulesParseResult rejected;
++  if (!IsDevAlphaExtensionsAdmitted()) {
++    rejected.error = aegis_access::CustomRulesParseError::kInvalidSyntaxOrDomain;
++    return rejected;
++  }
++  auto parsed = aegis_access::ParseCustomLocalRules(
++      raw_text, &IsRegistrableAutomaticDomain, std::move(file_name),
++      FormatUtcIso8601Now());
++  if (!parsed.ok) {
++    last_custom_import_error_ = parsed.error;
++    last_custom_import_error_line_ = parsed.error_line;
++    ++state_revision_;
++    return parsed;
++  }
++  last_custom_import_error_ = aegis_access::CustomRulesParseError::kNone;
++  last_custom_import_error_line_ = 0;
++  custom_rules_snapshot_ = parsed.snapshot;
++  PersistLocalCustomRules(*custom_rules_snapshot_);
++  if (auto* prefs = profile_->GetPrefs();
++      prefs && prefs->FindPreference(
++                   aegis::prefs::kWebsiteAccelerationCustomRulesEnabled)) {
++    base::AutoReset<bool> guard(&updating_prefs_internally_, true);
++    prefs->SetBoolean(aegis::prefs::kWebsiteAccelerationCustomRulesEnabled,
++                      true);
++  }
++  ++state_revision_;
++  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true);
++  return parsed;
++}
++
++bool AccessWebsiteAccelerationController::ClearCustomLocalRules() {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (!IsDevAlphaExtensionsAdmitted()) {
++    return false;
++  }
++  custom_rules_snapshot_.reset();
++  last_custom_import_error_ = aegis_access::CustomRulesParseError::kNone;
++  last_custom_import_error_line_ = 0;
++  if (auto* prefs = profile_->GetPrefs()) {
++    base::AutoReset<bool> guard(&updating_prefs_internally_, true);
++    if (prefs->FindPreference(
++            aegis::prefs::kWebsiteAccelerationCustomRulesLocal)) {
++      prefs->SetDict(aegis::prefs::kWebsiteAccelerationCustomRulesLocal,
++                     base::DictValue());
++    }
++    if (prefs->FindPreference(
++            aegis::prefs::kWebsiteAccelerationCustomRulesEnabled)) {
++      prefs->SetBoolean(aegis::prefs::kWebsiteAccelerationCustomRulesEnabled,
++                        false);
++    }
++  }
++  ++state_revision_;
++  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true);
++  return true;
++}
++
+ void AccessWebsiteAccelerationController::StartAutomaticRegionLookupIfNeeded(
+     bool force) {
+   if (profile_->IsOffTheRecord() || !IsAdmittedForBubble(profile_)) {
+@@ -768,11 +1017,76 @@ void AccessWebsiteAccelerationController::RestoreCachedCommunityRules() {
+       candidate.overseas_to_mainland.proxy_domains.empty()) {
+     return;
+   }
++  aegis_access::PopulateDefaultCategoryProjections(&candidate);
+   community_snapshot_ = std::move(candidate);
+   community_updated_at_ =
+       (updated_at && !updated_at->empty()) ? *updated_at : *published_at;
+ }
+ 
++void AccessWebsiteAccelerationController::RestoreLocalCustomRules() {
++  const auto* prefs = profile_->GetPrefs();
++  if (!prefs ||
++      !prefs->FindPreference(
++          aegis::prefs::kWebsiteAccelerationCustomRulesLocal)) {
++    return;
++  }
++  const auto& dict =
++      prefs->GetDict(aegis::prefs::kWebsiteAccelerationCustomRulesLocal);
++  const std::string* version = dict.FindString("version");
++  if (!version || version->empty()) {
++    return;
++  }
++  aegis_access::CustomImportedRuleSnapshot snap;
++  snap.version = *version;
++  if (const std::string* fn = dict.FindString("file_name")) {
++    snap.file_name = *fn;
++  }
++  if (const std::string* ua = dict.FindString("updated_at")) {
++    snap.updated_at = *ua;
++  }
++  if (!ReadValidatedStringList(dict.FindList("proxy_domains"),
++                               &snap.rules.proxy_domains) ||
++      !ReadValidatedStringList(dict.FindList("exact_proxy_hosts"),
++                               &snap.rules.exact_proxy_hosts) ||
++      !ReadValidatedStringList(dict.FindList("direct_domains"),
++                               &snap.rules.direct_domains) ||
++      !ReadValidatedStringList(dict.FindList("exact_direct_hosts"),
++                               &snap.rules.exact_direct_hosts)) {
++    return;
++  }
++  const size_t total = snap.rules.TotalEntryCount();
++  if (total == 0 || total > aegis_access::kMaxCustomImportedRuleEntries) {
++    return;
++  }
++  custom_rules_snapshot_ = std::move(snap);
++}
++
++void AccessWebsiteAccelerationController::PersistLocalCustomRules(
++    const aegis_access::CustomImportedRuleSnapshot& snapshot) {
++  if (profile_->IsOffTheRecord()) {
++    return;
++  }
++  auto* prefs = profile_->GetPrefs();
++  if (!prefs ||
++      !prefs->FindPreference(
++          aegis::prefs::kWebsiteAccelerationCustomRulesLocal)) {
++    return;
++  }
++  base::AutoReset<bool> guard(&updating_prefs_internally_, true);
++  prefs->SetDict(
++      aegis::prefs::kWebsiteAccelerationCustomRulesLocal,
++      base::DictValue()
++          .Set("version", snapshot.version)
++          .Set("file_name", snapshot.file_name)
++          .Set("updated_at", snapshot.updated_at)
++          .Set("proxy_domains", ToListValue(snapshot.rules.proxy_domains))
++          .Set("exact_proxy_hosts",
++               ToListValue(snapshot.rules.exact_proxy_hosts))
++          .Set("direct_domains", ToListValue(snapshot.rules.direct_domains))
++          .Set("exact_direct_hosts",
++               ToListValue(snapshot.rules.exact_direct_hosts)));
++}
++
+ void AccessWebsiteAccelerationController::PersistCommunityRulesSnapshot(
+     const aegis_access::CommunityGeoSiteSnapshot& snapshot,
+     const std::string& updated_at) {
+@@ -1029,6 +1343,13 @@ bool AccessWebsiteAccelerationController::
+   filter_registrable(&decoded->mainland_to_overseas.exact_direct_hosts);
+   filter_registrable(&decoded->overseas_to_mainland.proxy_domains);
+   filter_registrable(&decoded->overseas_to_mainland.exact_proxy_hosts);
++  for (auto& [cat, hosts] : decoded->overseas_category_hosts) {
++    filter_registrable(&hosts);
++  }
++  for (auto& [cat, domains] : decoded->mainland_category_domains) {
++    filter_registrable(&domains);
++  }
++  aegis_access::PopulateDefaultCategoryProjections(&*decoded);
+   if (decoded->mainland_to_overseas.proxy_domains.empty() ||
+       decoded->overseas_to_mainland.proxy_domains.empty()) {
+     return false;
+@@ -1086,11 +1407,23 @@ AccessWebsiteAccelerationController::CompileAutomaticRules() const {
+       !aegis::link::GetAccountCoreAccount(profile_).empty() ||
+       (source && !source->account_id().empty());
+   const auto gcsa = aegis::link::GetAccountGcsaRulesSnapshot(profile_);
++
++  aegis_access::AutomaticDevAlphaRuleExtensions extensions;
++  extensions.admitted = IsDevAlphaExtensionsAdmitted();
++  if (extensions.admitted) {
++    extensions.community_scope = ConfiguredCommunityScope();
++    extensions.overseas_categories = SelectedOverseasCategories();
++    extensions.mainland_categories = SelectedMainlandCategories();
++    extensions.custom_rules_enabled = IsCustomRulesEnabled();
++    extensions.custom_snapshot =
++        custom_rules_snapshot_ ? &*custom_rules_snapshot_ : nullptr;
++  }
++
+   return aegis_access::MergeAutomaticRuleSources(
+       EffectiveNetworkRegion(), IsCommunityRulesEnabled(), community_snapshot_,
+       IsGcsaRulesEnabled(), signed_in, gcsa ? &*gcsa : nullptr,
+       ReadOriginalConnectionSiteSet(), PortalCanonicalHost(),
+-      &IsRegistrableAutomaticDomain);
++      &IsRegistrableAutomaticDomain, extensions);
+ }
+ 
+ bool AccessWebsiteAccelerationController::SetMode(
+@@ -1364,13 +1697,13 @@ void AccessWebsiteAccelerationController::ReconcilePartitionRoute(
+   } else if (!enterprise_managed &&
+              effective == aegis_access::WebsiteAccelerationMode::kAutomatic) {
+     const auto compiled = CompileAutomaticRules();
+-    if (!compiled.link_v1_serialized_rule.empty()) {
++    if (compiled.HasActiveProxyRules()) {
+       demand_node = true;
+       const auto endpoint =
+           (source && source->is_ready()) ? source->CurrentReadyEndpoint()
+                                          : std::nullopt;
+       desired_config = BuildAutomaticCustomProxyConfig(
+-          endpoint ? &*endpoint : nullptr, compiled.link_v1_serialized_rule);
++          endpoint ? &*endpoint : nullptr, compiled.link_v1_serialized_rules);
+     }
+   }
+ 
+@@ -1510,8 +1843,7 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
+ 
+   if (snap.effective_mode ==
+           aegis_access::WebsiteAccelerationMode::kAutomatic &&
+-      !snap.enterprise_proxy_managed &&
+-      !compiled.link_v1_serialized_rule.empty()) {
++      !snap.enterprise_proxy_managed && compiled.HasActiveProxyRules()) {
+     const auto* source = AccessAccountNodeSource::Get(profile_);
+     const bool signed_in =
+         !aegis::link::GetAccountCoreAccount(profile_).empty() ||
+@@ -1599,6 +1931,50 @@ base::DictValue AccessWebsiteAccelerationController::HandleWebUiAction(
+   if (input.FindBool("refreshGcsaRules").value_or(false)) {
+     RefreshGcsaRules();
+   }
++  if (IsDevAlphaExtensionsAdmitted()) {
++    if (const std::string* scope_raw = input.FindString("communityScope")) {
++      if (const auto parsed =
++              aegis_access::ParseCommunityRuleScope(*scope_raw)) {
++        SetCommunityScope(*parsed);
++      }
++    }
++    if (const auto* ov_list = input.FindList("overseasCategories")) {
++      std::set<aegis_access::OverseasCategory> cats;
++      for (const auto& item : *ov_list) {
++        if (item.is_string()) {
++          if (const auto parsed =
++                  aegis_access::ParseOverseasCategory(item.GetString())) {
++            cats.insert(*parsed);
++          }
++        }
++      }
++      SetSelectedOverseasCategories(cats);
++    }
++    if (const auto* cn_list = input.FindList("mainlandCategories")) {
++      std::set<aegis_access::MainlandCategory> cats;
++      for (const auto& item : *cn_list) {
++        if (item.is_string()) {
++          if (const auto parsed =
++                  aegis_access::ParseMainlandCategory(item.GetString())) {
++            cats.insert(*parsed);
++          }
++        }
++      }
++      SetSelectedMainlandCategories(cats);
++    }
++    if (const auto custom_enabled = input.FindBool("customRulesEnabled")) {
++      SetCustomRulesEnabled(*custom_enabled);
++    }
++    if (const auto* import_dict = input.FindDict("importCustomRules")) {
++      const std::string* content = import_dict->FindString("content");
++      const std::string* file_name = import_dict->FindString("fileName");
++      ImportCustomLocalRules(content ? *content : std::string_view(),
++                             file_name ? *file_name : std::string());
++    }
++    if (input.FindBool("clearCustomRules").value_or(false)) {
++      ClearCustomLocalRules();
++    }
++  }
+   return BuildWebUiState();
+ }
+ 
+@@ -1656,7 +2032,7 @@ base::DictValue AccessWebsiteAccelerationController::BuildWebUiState() const {
+   } else if (effective == Mode::kAutomatic) {
+     const auto compiled = CompileAutomaticRules();
+     const auto eff_region = EffectiveNetworkRegion();
+-    if (compiled.link_v1_serialized_rule.empty()) {
++    if (!compiled.HasActiveProxyRules()) {
+       if (IsCommunityRulesEnabled() &&
+           eff_region == aegis_access::NetworkRegion::kUnknown) {
+         status = region_checking_ ? "region_checking" : "region_unknown";
+@@ -1695,15 +2071,40 @@ base::DictValue AccessWebsiteAccelerationController::BuildWebUiState() const {
+       (gcsa && gcsa->version.size() >= 11) ? gcsa->version.substr(0, 11)
+                                            : std::string();
+ 
++  const bool dev_alpha_admitted = IsDevAlphaExtensionsAdmitted();
++  const auto comm_scope =
++      dev_alpha_admitted ? ConfiguredCommunityScope()
++                         : aegis_access::CommunityRuleScope::kAll;
++  const auto ov_cats =
++      dev_alpha_admitted ? SelectedOverseasCategories()
++                         : std::set<aegis_access::OverseasCategory>{};
++  const auto cn_cats =
++      dev_alpha_admitted ? SelectedMainlandCategories()
++                         : std::set<aegis_access::MainlandCategory>{};
++
+   base::DictValue community_dict;
+   community_dict.Set("enabled", IsCommunityRulesEnabled());
+-  community_dict.Set(
+-      "count",
+-      static_cast<int>(community_snapshot_.EntryCountForRegion(eff_region)));
++  community_dict.Set("count",
++                     static_cast<int>(community_snapshot_.ScopedEntryCountForRegion(
++                         eff_region, comm_scope, ov_cats, cn_cats)));
+   community_dict.Set("version", community_snapshot_.tag);
+   community_dict.Set("updatedAt", community_updated_at_);
+   community_dict.Set("updating", community_updating_);
+   community_dict.Set("updateFailed", community_update_failed_);
++  if (dev_alpha_admitted) {
++    community_dict.Set(
++        "scope", std::string(aegis_access::CommunityRuleScopeToString(comm_scope)));
++    base::ListValue ov_list;
++    for (auto cat : ov_cats) {
++      ov_list.Append(std::string(aegis_access::OverseasCategoryToString(cat)));
++    }
++    base::ListValue cn_list;
++    for (auto cat : cn_cats) {
++      cn_list.Append(std::string(aegis_access::MainlandCategoryToString(cat)));
++    }
++    community_dict.Set("overseasCategories", std::move(ov_list));
++    community_dict.Set("mainlandCategories", std::move(cn_list));
++  }
+ 
+   base::DictValue gcsa_dict;
+   gcsa_dict.Set("enabled", signed_in && IsGcsaRulesEnabled());
+@@ -1717,24 +2118,67 @@ base::DictValue AccessWebsiteAccelerationController::BuildWebUiState() const {
+   gcsa_dict.Set("loading",
+                 signed_in && aegis::link::IsAccountGcsaRulesLoading(profile_));
+ 
+-  return base::DictValue()
+-      .Set("account", account_id)
+-      .Set("mode",
+-           std::string(aegis_access::WebsiteAccelerationModeToString(effective)))
+-      .Set("automaticSupported", automatic_supported_)
+-      .Set("status", status)
+-      .Set("failClosed", fail_closed)
+-      .Set("offerSwitchToManual", offer_switch_manual)
+-      .Set("skippedUnsafeReload", skipped_unsafe_reload_)
+-      .Set("originalSiteCount",
+-           static_cast<int>(ReadOriginalConnectionSiteSet().size()))
+-      .Set("regionChoice", region_choice)
+-      .Set("effectiveRegion",
+-           std::string(aegis_access::NetworkRegionToString(eff_region)))
+-      .Set("regionChecking", region_checking_)
+-      .Set("countryCode", detected_country_code_)
+-      .Set("communityRules", std::move(community_dict))
+-      .Set("gcsaRules", std::move(gcsa_dict));
++  auto out = base::DictValue()
++                 .Set("account", account_id)
++                 .Set("mode",
++                      std::string(aegis_access::WebsiteAccelerationModeToString(
++                          effective)))
++                 .Set("automaticSupported", automatic_supported_)
++                 .Set("devAlphaExtensions", dev_alpha_admitted)
++                 .Set("status", status)
++                 .Set("failClosed", fail_closed)
++                 .Set("offerSwitchToManual", offer_switch_manual)
++                 .Set("skippedUnsafeReload", skipped_unsafe_reload_)
++                 .Set("originalSiteCount",
++                      static_cast<int>(ReadOriginalConnectionSiteSet().size()))
++                 .Set("regionChoice", region_choice)
++                 .Set("effectiveRegion",
++                      std::string(
++                          aegis_access::NetworkRegionToString(eff_region)))
++                 .Set("regionChecking", region_checking_)
++                 .Set("countryCode", detected_country_code_)
++                 .Set("communityRules", std::move(community_dict))
++                 .Set("gcsaRules", std::move(gcsa_dict));
++
++  if (dev_alpha_admitted) {
++    base::DictValue custom_dict;
++    custom_dict.Set("available", true);
++    custom_dict.Set("hasSnapshot", custom_rules_snapshot_.has_value());
++    custom_dict.Set("enabled",
++                    custom_rules_snapshot_.has_value() && IsCustomRulesEnabled());
++    custom_dict.Set(
++        "count",
++        custom_rules_snapshot_
++            ? static_cast<int>(custom_rules_snapshot_->rules.TotalEntryCount())
++            : 0);
++    custom_dict.Set("fileName", custom_rules_snapshot_
++                                    ? custom_rules_snapshot_->file_name
++                                    : std::string());
++    custom_dict.Set("version", custom_rules_snapshot_
++                                   ? custom_rules_snapshot_->version
++                                   : std::string());
++    custom_dict.Set("updatedAt", custom_rules_snapshot_
++                                     ? custom_rules_snapshot_->updated_at
++                                     : std::string());
++    custom_dict.Set(
++        "errorCode",
++        last_custom_import_error_ != aegis_access::CustomRulesParseError::kNone
++            ? std::string(aegis_access::CustomRulesParseErrorToString(
++                  last_custom_import_error_))
++            : std::string());
++    custom_dict.Set("errorLine",
++                    static_cast<int>(last_custom_import_error_line_));
++    out.Set("customRules", std::move(custom_dict));
++  }
++  return out;
++}
++
++void AccessWebsiteAccelerationController::
++    SetDevAlphaExtensionsAllowedForTesting(
++        std::optional<bool> allowed_override) {
++  dev_alpha_extensions_for_testing_ = allowed_override;
++  ++state_revision_;
++  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
+ }
+ 
+ void AccessWebsiteAccelerationController::
+diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.h b/chrome/browser/aegis/access/access_website_acceleration_controller.h
+index b4317abebfb17b91954407b30c393223207ead7d..0f03dea1130d59e924843dd807470c66f1e87341 100644
+--- a/chrome/browser/aegis/access/access_website_acceleration_controller.h
++++ b/chrome/browser/aegis/access/access_website_acceleration_controller.h
+@@ -139,8 +139,9 @@ class AccessWebsiteAccelerationController
+                                aegis_access::NetworkRegion::kUnknown);
+   void RefreshNetworkRegion();
+ 
+-  // Dual rule sources (v1 whole-set Community + GCSA; no per-category or local
+-  // file import in v1 Beta).
++  // Rule sources (Community + GCSA on DEV/Alpha/Beta; per-category Community
++  // scope and local custom .txt rule import strictly on DEV/Alpha only).
++  bool IsDevAlphaExtensionsAdmitted() const;
+   bool IsCommunityRulesEnabled() const;
+   bool IsGcsaRulesEnabled() const;
+   void SetCommunityRulesEnabled(bool enabled);
+@@ -151,6 +152,26 @@ class AccessWebsiteAccelerationController
+     return community_snapshot_;
+   }
+ 
++  aegis_access::CommunityRuleScope ConfiguredCommunityScope() const;
++  bool SetCommunityScope(aegis_access::CommunityRuleScope scope);
++  std::set<aegis_access::OverseasCategory> SelectedOverseasCategories() const;
++  bool SetSelectedOverseasCategories(
++      const std::set<aegis_access::OverseasCategory>& categories);
++  std::set<aegis_access::MainlandCategory> SelectedMainlandCategories() const;
++  bool SetSelectedMainlandCategories(
++      const std::set<aegis_access::MainlandCategory>& categories);
++
++  bool IsCustomRulesEnabled() const;
++  bool SetCustomRulesEnabled(bool enabled);
++  aegis_access::CustomRulesParseResult ImportCustomLocalRules(
++      std::string_view raw_text,
++      std::string file_name);
++  bool ClearCustomLocalRules();
++  const std::optional<aegis_access::CustomImportedRuleSnapshot>&
++  ActiveCustomRulesSnapshot() const {
++    return custom_rules_snapshot_;
++  }
++
+   // 3-state per-site choice ("使用连接服务", "使用原有连接", "清除站点选择").
+   aegis_access::WebsiteSiteRouteChoice GetSiteChoice(
+       const AccessSiteHost& host) const;
+@@ -170,6 +191,8 @@ class AccessWebsiteAccelerationController
+   base::DictValue BuildWebUiState() const;
+ 
+   void SetEnterpriseProxyManagedForTesting(std::optional<bool> managed_override);
++  void SetDevAlphaExtensionsAllowedForTesting(
++      std::optional<bool> allowed_override);
+   void SetRegionLookupForTesting(RegionLookupCallback callback);
+   bool ApplyCommunityGeoSiteDatabaseForTesting(
+       std::span<const uint8_t> database_bytes,
+@@ -209,6 +232,9 @@ class AccessWebsiteAccelerationController
+   void ExpireAutomaticRegion();
+ 
+   void RestoreCachedCommunityRules();
++  void RestoreLocalCustomRules();
++  void PersistLocalCustomRules(
++      const aegis_access::CustomImportedRuleSnapshot& snapshot);
+   void PersistCommunityRulesSnapshot(
+       const aegis_access::CommunityGeoSiteSnapshot& snapshot,
+       const std::string& updated_at);
+@@ -231,6 +257,7 @@ class AccessWebsiteAccelerationController
+   // Ephemeral per-site "使用原有连接" overrides for Private/OTR Profiles only.
+   std::set<std::string> otr_original_sites_;
+   std::optional<bool> enterprise_managed_for_testing_;
++  std::optional<bool> dev_alpha_extensions_for_testing_;
+   RegionLookupCallback region_lookup_for_testing_;
+ 
+   aegis_access::CommunityGeoSiteSnapshot community_snapshot_;
+@@ -239,6 +266,12 @@ class AccessWebsiteAccelerationController
+   bool community_update_failed_ = false;
+   std::unique_ptr<network::SimpleURLLoader> geosite_loader_;
+ 
++  std::optional<aegis_access::CustomImportedRuleSnapshot>
++      custom_rules_snapshot_;
++  aegis_access::CustomRulesParseError last_custom_import_error_ =
++      aegis_access::CustomRulesParseError::kNone;
++  size_t last_custom_import_error_line_ = 0;
++
+   std::unique_ptr<network::SimpleURLLoader> region_loader_;
+   uint64_t region_lookup_attempt_ = 0;
+   bool region_checking_ = false;
+diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
+index e6d8c31ad288b2c0913013a205d7358265c68d0f..b7b25cc1babb719337ca9ec9dd50e9a93816f039 100644
+--- a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
++++ b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
+@@ -368,5 +368,121 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
+   EXPECT_EQ(managed_cfg->rules.type, net::ProxyConfig::ProxyRules::Type::EMPTY);
+ }
+ 
++TEST_F(
++    AccessWebsiteAccelerationControllerTest,
++    DevAlphaCategoriesAndCustomImportEnforceTenLayerPrecedenceAndBetaFailsClosed) {
++  using aegis_access::CommunityRuleScope;
++  using aegis_access::NetworkRegion;
++  using aegis_access::NetworkRegionSource;
++  using aegis_access::OverseasCategory;
++  using aegis_access::WebsiteAccelerationMode;
++  using aegis_access::WebsiteSiteRouteChoice;
++
++  controller_->SetDevAlphaExtensionsAllowedForTesting(true);
++  aegis::link::SetAccountCoreSession(profile_.get(), "acct-dev");
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "acct-dev",
++       .generation = 1,
++       .loading = false,
++       .failed = false,
++       .nodes = {MakeNode("hk01", "hk1.example.com")}});
++
++  // GCSA rules have -wikipedia.org (Layer 8 DIRECT) and +gcsa-custom.org (Layer 9 PROXY).
++  const std::string gcsa_body = "+gcsa-custom.org\n-wikipedia.org\n";
++  const std::string gcsa_sha =
++      base::HexEncodeLower(crypto::hash::Sha256(gcsa_body));
++  auto gcsa_parsed = aegis_access::ParseAndVerifyGcsaPortalRules(
++      "v1-" + gcsa_sha, gcsa_body, gcsa_sha, "2026-12-08T01:00:00Z");
++  ASSERT_TRUE(gcsa_parsed.has_value());
++  aegis::link::SetAccountGcsaRulesForTesting(profile_.get(), *gcsa_parsed);
++
++  ASSERT_TRUE(controller_->SetRegionPreference(NetworkRegionSource::kManual,
++                                               NetworkRegion::kMainlandChina));
++  ASSERT_TRUE(controller_->SetMode(WebsiteAccelerationMode::kAutomatic));
++
++  // Narrow Community scope to AI + DEV only on DEV/Alpha.
++  ASSERT_TRUE(controller_->SetCommunityScope(CommunityRuleScope::kCategories));
++  ASSERT_TRUE(controller_->SetSelectedOverseasCategories(
++      {OverseasCategory::kAi, OverseasCategory::kDevelopment}));
++
++  // Valid custom .txt import:
++  // +wikipedia.org & =dl.google.com (Layer 7 PROXY overriding Layer 8 DIRECT)
++  // -github.com (Layer 7 DIRECT overriding Community DEV category PROXY)
++  const auto imported = controller_->ImportCustomLocalRules(
++      "# Custom DEV/Alpha rules\n"
++      "+wikipedia.org\n"
++      "=dl.google.com\n"
++      "-github.com\n",
++      "/tmp/private/dev-rules.txt");
++  ASSERT_TRUE(imported.ok);
++
++  // Subsequent malformed batch must be rejected whole-batch without corrupting
++  // the active imported snapshot.
++  const auto bad_import = controller_->ImportCustomLocalRules(
++      "+valid-line.org\nmissing-prefix.org\n", "broken.txt");
++  EXPECT_FALSE(bad_import.ok);
++  EXPECT_EQ(bad_import.error_line, 2u);
++  ASSERT_TRUE(controller_->ActiveCustomRulesSnapshot().has_value());
++  EXPECT_EQ(controller_->ActiveCustomRulesSnapshot()->file_name,
++            "dev-rules.txt");
++
++  // Per-site "使用原有连接" (Layer 3) on en.wikipedia.org.
++  ASSERT_TRUE(controller_->SetSiteChoice(AccessSiteHost{"en.wikipedia.org"},
++                                         WebsiteSiteRouteChoice::kUseOriginal));
++  environment_.RunUntilIdle();
++
++  auto dev_cfg = transport_->BuildConfigForTesting({});
++  ASSERT_TRUE(dev_cfg);
++  auto is_proxied = [](const network::mojom::CustomProxyConfigPtr& cfg,
++                       const char* url) {
++    net::ProxyInfo info;
++    cfg->rules.Apply(GURL(url), &info);
++    return !info.is_direct();
++  };
++
++  // Selected AI category (chatgpt.com) accelerates; unselected NEWS
++  // (www.nytimes.com) stays direct.
++  EXPECT_TRUE(is_proxied(dev_cfg, "https://chatgpt.com/"));
++  EXPECT_FALSE(is_proxied(dev_cfg, "https://www.nytimes.com/"));
++  // Layer 7 Custom DIRECT (-github.com) overrides selected DEV category.
++  EXPECT_FALSE(is_proxied(dev_cfg, "https://github.com/"));
++  // Layer 7 Custom PROXY (+wikipedia.org, =dl.google.com) overrides Layer 8
++  // GCSA DIRECT (-wikipedia.org) and Community exclusion (-dl.google.com)!
++  EXPECT_TRUE(is_proxied(dev_cfg, "https://zh.wikipedia.org/"));
++  EXPECT_TRUE(is_proxied(dev_cfg, "https://dl.google.com/"));
++  // Layer 3 Per-site original (en.wikipedia.org) and Layer 4 mandatory bypasses
++  // override Layer 7 Custom PROXY!
++  EXPECT_FALSE(is_proxied(dev_cfg, "https://en.wikipedia.org/"));
++  EXPECT_FALSE(is_proxied(dev_cfg, AEGIS_LINK_PORTAL_ORIGIN));
++  EXPECT_FALSE(
++      is_proxied(dev_cfg, "https://ip.erjinyi.com/api/ipasn?include_location=1"));
++
++  // Simulate Beta channel (dev_alpha_extensions = false):
++  // - WebUI state hides devAlphaExtensions, customRules, and category scope
++  // - WebUI mutations to categories/import are ignored
++  // - Routing ignores persisted category narrowing & custom rules (whole-set
++  //   Community accelerates www.nytimes.com, and GCSA -wikipedia.org wins!).
++  controller_->SetDevAlphaExtensionsAllowedForTesting(false);
++  environment_.RunUntilIdle();
++
++  const auto beta_webui = controller_->BuildWebUiState();
++  EXPECT_FALSE(beta_webui.FindBool("devAlphaExtensions").value_or(true));
++  EXPECT_EQ(beta_webui.FindDict("customRules"), nullptr);
++  const auto* beta_comm = beta_webui.FindDict("communityRules");
++  ASSERT_NE(beta_comm, nullptr);
++  EXPECT_EQ(beta_comm->FindString("scope"), nullptr);
++
++  EXPECT_FALSE(controller_->SetCommunityScope(CommunityRuleScope::kCategories));
++  EXPECT_FALSE(
++      controller_->ImportCustomLocalRules("+beta-blocked.org\n", "b.txt").ok);
++
++  auto beta_cfg = transport_->BuildConfigForTesting({});
++  ASSERT_TRUE(beta_cfg);
++  EXPECT_TRUE(is_proxied(beta_cfg, "https://www.nytimes.com/"));
++  EXPECT_TRUE(is_proxied(beta_cfg, "https://github.com/"));
++  EXPECT_FALSE(is_proxied(beta_cfg, "https://zh.wikipedia.org/"));
++  EXPECT_FALSE(is_proxied(beta_cfg, "https://dl.google.com/"));
++}
++
+ }  // namespace
+ }  // namespace aegis::access
+diff --git a/chrome/browser/aegis/aegis_prefs.cc b/chrome/browser/aegis/aegis_prefs.cc
+index ab6d3476107a6ffd92a5f844eeb699211dc10353..4c94a49b53042c8f366da30dafb3da99c7a24420 100644
+--- a/chrome/browser/aegis/aegis_prefs.cc
++++ b/chrome/browser/aegis/aegis_prefs.cc
+@@ -41,6 +41,28 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
+                                 true);
+   registry->RegisterDictionaryPref(
+       prefs::kWebsiteAccelerationCommunityRulesCache);
++  registry->RegisterStringPref(prefs::kWebsiteAccelerationCommunityScope,
++                               "all");
++  {
++    base::ListValue default_overseas;
++    for (const char* id : {"VIDEO", "AI", "WEB", "SOCIAL", "NEWS", "DEV",
++                           "REFERENCE", "CLOUD"}) {
++      default_overseas.Append(id);
++    }
++    registry->RegisterListPref(prefs::kWebsiteAccelerationOverseasCategories,
++                               std::move(default_overseas));
++  }
++  {
++    base::ListValue default_mainland;
++    for (const char* id : {"DOUBAN", "MEITUAN"}) {
++      default_mainland.Append(id);
++    }
++    registry->RegisterListPref(prefs::kWebsiteAccelerationMainlandCategories,
++                               std::move(default_mainland));
++  }
++  registry->RegisterBooleanPref(prefs::kWebsiteAccelerationCustomRulesEnabled,
++                                false);
++  registry->RegisterDictionaryPref(prefs::kWebsiteAccelerationCustomRulesLocal);
+   registry->RegisterDictionaryPref(kMouseGesturesPref,
+                                    GestureSettings::Defaults().ToValue());
+   registry->RegisterBooleanPref(prefs::kTrackerBlockingEnabled, true);
+diff --git a/chrome/browser/resources/aegis/account_proxy.js b/chrome/browser/resources/aegis/account_proxy.js
+index 68fd92134159391d40f19d800de653245f6265b6..c98144be4fc29710701293d0a6f39262558d4cf1 100644
+--- a/chrome/browser/resources/aegis/account_proxy.js
++++ b/chrome/browser/resources/aegis/account_proxy.js
+@@ -100,7 +100,23 @@ export function proxyPanel(root, signal, call, zh, invalidated) {
+   };
+ }
+ 
+-// macOS 网站加速面板严格屏蔽节点名称、节点选择、延迟测速与出口地址，只读写模式、网络环境、双来源规则与失败关闭恢复动作。
++// macOS 网站加速面板严格屏蔽节点名称、节点选择、延迟测速与出口地址，只读写模式、网络环境、分流规则（Beta 双来源；DEV/Alpha 额外开放按分类与本地 .txt 导入）与失败关闭恢复动作。
++const OVERSEAS_CATEGORIES = [
++  ["VIDEO", "视频与直播", "Video & Streaming"],
++  ["AI", "AI 工具", "AI Tools"],
++  ["WEB", "网页与搜索", "Web & Search"],
++  ["SOCIAL", "社交与通讯", "Social & Messaging"],
++  ["NEWS", "新闻资讯", "News"],
++  ["DEV", "开发与代码", "Development"],
++  ["REFERENCE", "百科与学术", "Reference & Research"],
++  ["CLOUD", "办公与网盘", "Productivity & Cloud"],
++];
++const MAINLAND_CATEGORIES = [
++  ["DOUBAN", "豆瓣", "Douban"],
++  ["MEITUAN", "美团", "Meituan"],
++];
++const MAX_CUSTOM_RULE_FILE_BYTES = 256 * 1024;
++
+ export function websiteAccelerationPanel(root, signal, call, zh) {
+   const el = (id) => root.querySelector("#" + id);
+   const panel = el("websiteAcceleration");
+@@ -115,10 +131,23 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+   const communityMeta = el("ruleCommunityMeta");
+   const communityToggle = el("ruleCommunityEnabled");
+   const communityRefresh = el("ruleCommunityRefresh");
++  const communityScopeBox = el("ruleCommunityScopeBox");
++  const communityScopeLabel = el("ruleCommunityScopeLabel");
++  const communityScopeSelect = el("ruleCommunityScope");
++  const overseasCategoriesBox = el("ruleOverseasCategories");
++  const mainlandCategoriesBox = el("ruleMainlandCategories");
+   const gcsaTitle = el("ruleGcsaTitle");
+   const gcsaMeta = el("ruleGcsaMeta");
+   const gcsaToggle = el("ruleGcsaEnabled");
+   const gcsaRefresh = el("ruleGcsaRefresh");
++  const customCard = el("ruleCustomCard");
++  const customTitle = el("ruleCustomTitle");
++  const customMeta = el("ruleCustomMeta");
++  const customToggle = el("ruleCustomEnabled");
++  const customImportText = el("ruleCustomImportText");
++  const customFile = el("ruleCustomFile");
++  const customClear = el("ruleCustomClear");
++  const customError = el("ruleCustomError");
+   const status = el("accelState");
+   const switchManual = el("accelSwitchManual");
+   const hint = el("accelHint");
+@@ -143,12 +172,31 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+   if (refreshRegion) refreshRegion.textContent = t("重新检测", "Re-detect");
+   if (communityTitle) communityTitle.textContent = t("社区规则（GeoSite 全量跨区）", "Community rules (GeoSite cross-region)");
+   if (communityRefresh) communityRefresh.textContent = t("检查更新", "Check update");
++  if (communityScopeLabel && communityScopeSelect) {
++    communityScopeLabel.textContent = t("社区加速范围", "Community scope");
++    communityScopeSelect.replaceChildren(
++      new Option(t("全量跨区规则", "All cross-region rules"), "all"),
++      new Option(t("按分类选择", "By category"), "categories"),
++    );
++  }
++  for (const [id, cn, en] of OVERSEAS_CATEGORIES) {
++    const labelEl = el("catLabelOverseas" + id);
++    if (labelEl) labelEl.textContent = t(cn, en);
++  }
++  for (const [id, cn, en] of MAINLAND_CATEGORIES) {
++    const labelEl = el("catLabelMainland" + id);
++    if (labelEl) labelEl.textContent = t(cn, en);
++  }
+   if (gcsaTitle) gcsaTitle.textContent = t("GCSA 门户规则", "GCSA portal rules");
+   if (gcsaRefresh) gcsaRefresh.textContent = t("同步规则", "Sync rules");
++  if (customTitle) customTitle.textContent = t("自己导入（本地 .txt 规则）", "Custom import (Local .txt rules)");
++  if (customImportText) customImportText.textContent = t("导入 .txt", "Import .txt");
++  if (customClear) customClear.textContent = t("清除", "Clear");
+ 
+   let timer;
+   let sequence = 0;
+   let panelEnabled = false;
++  let localFileError = "";
+ 
+   function regionName(region) {
+     if (region === "cn") return t("中国大陆", "Mainland China");
+@@ -156,10 +204,37 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+     return t("尚未确认", "Unconfirmed");
+   }
+ 
++  function formatCustomError(code, line) {
++    const where = line > 0 ? t(`（第 ${line} 行）`, ` (line ${line})`) : "";
++    if (code === "too_large") {
++      return t("导入失败：文件大小超过 256 KiB 上限，整批未生效。", "Import failed: file exceeds 256 KiB limit; batch rejected.");
++    }
++    if (code === "too_many_entries") {
++      return t(`导入失败${where}：有效规则超过 2048 条上限，整批未生效。`, `Import failed${where}: exceeds 2048-rule limit; batch rejected.`);
++    }
++    if (code === "duplicate_entry") {
++      return t(`导入失败${where}：存在重复规则条目，整批未生效。`, `Import failed${where}: duplicate rule entry; batch rejected.`);
++    }
++    if (code === "empty") {
++      return t("导入失败：未找到有效规则行（仅含空白或 # 注释），整批未生效。", "Import failed: no active rule lines found; batch rejected.");
++    }
++    if (code === "invalid_char") {
++      return t(`导入失败${where}：包含非法控制字符或分隔符，整批未生效。`, `Import failed${where}: invalid characters; batch rejected.`);
++    }
++    if (code) {
++      return t(
++        `导入失败${where}：语法或域名不合法（需为 +域名 / =精确代理 / -域名 / !精确直连），整批未生效。`,
++        `Import failed${where}: invalid syntax or domain (+domain / =exact / -domain / !exact); whole batch rejected.`,
++      );
++    }
++    return "";
++  }
++
+   function paintAutoControls(state, mode) {
+     if (!autoControls) return;
+     autoControls.hidden = mode !== "auto";
+     if (mode !== "auto") return;
++    const devAlpha = state.devAlphaExtensions === true;
+     const regionChoice = ["auto", "cn", "non_cn"].includes(state.regionChoice)
+       ? state.regionChoice
+       : "auto";
+@@ -187,7 +262,14 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+       }
+     }
+     const comm = state.communityRules || {};
+-    if (communityToggle) communityToggle.checked = comm.enabled !== false;
++    const commEnabled = comm.enabled !== false;
++    const commScope = devAlpha && comm.scope === "categories" ? "categories" : "all";
++    if (communityTitle) {
++      communityTitle.textContent = devAlpha && commScope === "categories"
++        ? t("社区规则（GeoSite 按分类）", "Community rules (GeoSite by category)")
++        : t("社区规则（GeoSite 全量跨区）", "Community rules (GeoSite cross-region)");
++    }
++    if (communityToggle) communityToggle.checked = commEnabled;
+     if (communityRefresh) communityRefresh.disabled = Boolean(comm.updating);
+     if (communityMeta) {
+       const parts = [
+@@ -199,6 +281,35 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+       ].filter(Boolean);
+       communityMeta.textContent = parts.join(" · ");
+     }
++    if (communityScopeBox) {
++      communityScopeBox.hidden = !devAlpha || !commEnabled;
++      if (devAlpha && commEnabled) {
++        if (communityScopeSelect && communityScopeSelect.value !== commScope) {
++          communityScopeSelect.value = commScope;
++        }
++        const ovSet = new Set(Array.isArray(comm.overseasCategories) ? comm.overseasCategories : []);
++        const cnSet = new Set(Array.isArray(comm.mainlandCategories) ? comm.mainlandCategories : []);
++        for (const [id] of OVERSEAS_CATEGORIES) {
++          const box = el("catOverseas" + id);
++          if (box) box.checked = ovSet.has(id);
++        }
++        for (const [id] of MAINLAND_CATEGORIES) {
++          const box = el("catMainland" + id);
++          if (box) box.checked = cnSet.has(id);
++        }
++        const showCats = commScope === "categories";
++        if (overseasCategoriesBox) {
++          overseasCategoriesBox.hidden = !showCats || state.effectiveRegion === "non_cn";
++        }
++        if (mainlandCategoriesBox) {
++          mainlandCategoriesBox.hidden = !showCats || state.effectiveRegion === "cn";
++        }
++      } else {
++        if (overseasCategoriesBox) overseasCategoriesBox.hidden = true;
++        if (mainlandCategoriesBox) mainlandCategoriesBox.hidden = true;
++      }
++    }
++
+     const gcsa = state.gcsaRules || {};
+     const gcsaAvailable = Boolean(gcsa.available);
+     if (gcsaToggle) {
+@@ -224,6 +335,43 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+         gcsaMeta.textContent = parts.join(" · ");
+       }
+     }
++
++    if (customCard) {
++      customCard.hidden = !devAlpha;
++      if (devAlpha) {
++        const custom = state.customRules || {};
++        const hasSnap = Boolean(custom.hasSnapshot);
++        if (customToggle) {
++          customToggle.disabled = !hasSnap;
++          customToggle.checked = hasSnap && Boolean(custom.enabled);
++        }
++        if (customClear) {
++          customClear.hidden = !hasSnap;
++        }
++        if (customMeta) {
++          if (!hasSnap) {
++            customMeta.textContent = t(
++              "支持 +域名 / =精确代理 / -域名 / !精确直连（# 注释，最多 2048 条）· 仅存本机不上传，优先级高于社区与 GCSA",
++              "Supports +domain / =exact / -domain / !exact (# comments, max 2048) · Stored locally only, overrides Community & GCSA",
++            );
++          } else {
++            const parts = [
++              typeof custom.count === "number" ? t(`${custom.count} 条规则`, `${custom.count} rules`) : "",
++              custom.fileName ? custom.fileName : "",
++              custom.version ? custom.version : "",
++              custom.updatedAt ? custom.updatedAt : "",
++              t("仅存本机", "Local only"),
++            ].filter(Boolean);
++            customMeta.textContent = parts.join(" · ");
++          }
++        }
++        if (customError) {
++          const errText = localFileError || formatCustomError(custom.errorCode, Number(custom.errorLine) || 0);
++          customError.hidden = !errText;
++          customError.textContent = errText;
++        }
++      }
++    }
+   }
+ 
+   function paint(state) {
+@@ -359,8 +507,56 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+   if (refreshRegion) refreshRegion.onclick = () => update({ refreshRegion: true });
+   if (communityToggle) communityToggle.onchange = () => update({ communityEnabled: communityToggle.checked });
+   if (communityRefresh) communityRefresh.onclick = () => update({ refreshCommunityRules: true });
++  if (communityScopeSelect) {
++    communityScopeSelect.onchange = () => update({ communityScope: communityScopeSelect.value });
++  }
++  const collectCategories = (defs, prefix) => {
++    const selected = [];
++    for (const [id] of defs) {
++      const box = el(prefix + id);
++      if (box?.checked) selected.push(id);
++    }
++    return selected;
++  };
++  for (const [id] of OVERSEAS_CATEGORIES) {
++    const box = el("catOverseas" + id);
++    if (box) {
++      box.onchange = () => update({ overseasCategories: collectCategories(OVERSEAS_CATEGORIES, "catOverseas") });
++    }
++  }
++  for (const [id] of MAINLAND_CATEGORIES) {
++    const box = el("catMainland" + id);
++    if (box) {
++      box.onchange = () => update({ mainlandCategories: collectCategories(MAINLAND_CATEGORIES, "catMainland") });
++    }
++  }
+   if (gcsaToggle) gcsaToggle.onchange = () => update({ gcsaEnabled: gcsaToggle.checked });
+   if (gcsaRefresh) gcsaRefresh.onclick = () => update({ refreshGcsaRules: true });
++  if (customToggle) customToggle.onchange = () => update({ customRulesEnabled: customToggle.checked });
++  if (customClear) {
++    customClear.onclick = () => {
++      localFileError = "";
++      void update({ clearCustomRules: true });
++    };
++  }
++  if (customFile) {
++    customFile.onchange = async () => {
++      const file = customFile.files?.[0];
++      customFile.value = "";
++      if (!file) return;
++      if (file.size > MAX_CUSTOM_RULE_FILE_BYTES) {
++        localFileError = formatCustomError("too_large", 0);
++        if (customError) {
++          customError.hidden = false;
++          customError.textContent = localFileError;
++        }
++        return;
++      }
++      localFileError = "";
++      const content = await file.text();
++      await update({ importCustomRules: { fileName: file.name, content } });
++    };
++  }
+   return (enabled) => {
+     panelEnabled = Boolean(enabled);
+     if (!panelEnabled) {
+diff --git a/chrome/browser/resources/aegis/proxy.css b/chrome/browser/resources/aegis/proxy.css
+index 6f8e275cbc1137bc91f100fa99045bb1ff6f1611..bbd524f89a7afa2bdac5d4226f7a8b8bf574eaef 100644
+--- a/chrome/browser/resources/aegis/proxy.css
++++ b/chrome/browser/resources/aegis/proxy.css
+@@ -49,6 +49,50 @@
+   border-radius: 10px;
+   background: var(--settings-soft);
+ }
++.rule-source-card.stacked {
++  display: grid;
++  align-items: stretch;
++  justify-content: stretch;
++  gap: 12px;
++}
++.rule-card-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 10px 16px;
++}
++.rule-scope-box {
++  display: grid;
++  gap: 10px;
++  padding-top: 10px;
++  border-top: 1px solid light-dark(rgba(0,0,0,0.08), rgba(255,255,255,0.1));
++}
++.rule-scope-select { font-size: 13px; }
++.rule-category-grid {
++  display: grid;
++  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
++  gap: 8px 12px;
++}
++.rule-cat-item {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  font-size: 13px;
++  font-weight: 400;
++}
++.rule-custom-actions {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 8px;
++}
++.file-action { cursor: pointer; display: inline-flex; align-items: center; }
++.rule-error {
++  margin: 0;
++  font-size: 12px;
++  color: light-dark(#b33130, #ffb1aa);
++}
+ .rule-toggle-row {
+   display: flex;
+   align-items: center;
+diff --git a/chrome/browser/resources/settings/aegis_page/aegis_page.html b/chrome/browser/resources/settings/aegis_page/aegis_page.html
+index 0d3d27c999e7a22f5e82a7ad18dcfd2714db4b32..b3f725f835297b747550d2322374b5154799c94c 100644
+--- a/chrome/browser/resources/settings/aegis_page/aegis_page.html
++++ b/chrome/browser/resources/settings/aegis_page/aegis_page.html
+@@ -180,15 +180,37 @@
+           </div>
+           <p id="accelRegionStatus" class="accel-meta" role="status"></p>
+           <div class="rule-sources">
+-            <div class="rule-source-card">
+-              <label class="rule-toggle-row">
+-                <span>
+-                  <strong id="ruleCommunityTitle"></strong>
+-                  <small id="ruleCommunityMeta"></small>
+-                </span>
+-                <input type="checkbox" id="ruleCommunityEnabled" />
+-              </label>
+-              <button type="button" class="settings-action" id="ruleCommunityRefresh"></button>
++            <div class="rule-source-card stacked">
++              <div class="rule-card-head">
++                <label class="rule-toggle-row">
++                  <span>
++                    <strong id="ruleCommunityTitle"></strong>
++                    <small id="ruleCommunityMeta"></small>
++                  </span>
++                  <input type="checkbox" id="ruleCommunityEnabled" />
++                </label>
++                <button type="button" class="settings-action" id="ruleCommunityRefresh"></button>
++              </div>
++              <div id="ruleCommunityScopeBox" class="rule-scope-box" hidden>
++                <label class="rule-scope-select">
++                  <span id="ruleCommunityScopeLabel"></span>
++                  <select class="aegis-select" id="ruleCommunityScope"></select>
++                </label>
++                <div id="ruleOverseasCategories" class="rule-category-grid" hidden>
++                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasVIDEO" /><span id="catLabelOverseasVIDEO"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasAI" /><span id="catLabelOverseasAI"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasWEB" /><span id="catLabelOverseasWEB"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasSOCIAL" /><span id="catLabelOverseasSOCIAL"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasNEWS" /><span id="catLabelOverseasNEWS"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasDEV" /><span id="catLabelOverseasDEV"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasREFERENCE" /><span id="catLabelOverseasREFERENCE"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasCLOUD" /><span id="catLabelOverseasCLOUD"></span></label>
++                </div>
++                <div id="ruleMainlandCategories" class="rule-category-grid" hidden>
++                  <label class="rule-cat-item"><input type="checkbox" id="catMainlandDOUBAN" /><span id="catLabelMainlandDOUBAN"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" id="catMainlandMEITUAN" /><span id="catLabelMainlandMEITUAN"></span></label>
++                </div>
++              </div>
+             </div>
+             <div class="rule-source-card">
+               <label class="rule-toggle-row">
+@@ -200,6 +222,25 @@
+               </label>
+               <button type="button" class="settings-action" id="ruleGcsaRefresh"></button>
+             </div>
++            <div id="ruleCustomCard" class="rule-source-card stacked" hidden>
++              <div class="rule-card-head">
++                <label class="rule-toggle-row">
++                  <span>
++                    <strong id="ruleCustomTitle"></strong>
++                    <small id="ruleCustomMeta"></small>
++                  </span>
++                  <input type="checkbox" id="ruleCustomEnabled" />
++                </label>
++                <div class="rule-custom-actions">
++                  <label class="settings-action file-action" id="ruleCustomImportLabel">
++                    <span id="ruleCustomImportText"></span>
++                    <input type="file" id="ruleCustomFile" accept=".txt,text/plain" hidden />
++                  </label>
++                  <button type="button" class="settings-action" id="ruleCustomClear" hidden></button>
++                </div>
++              </div>
++              <small id="ruleCustomError" class="rule-error" role="alert" hidden></small>
++            </div>
+           </div>
+         </div>
+         <div class="connection">
+diff --git a/chrome/common/aegis/pref_names.h b/chrome/common/aegis/pref_names.h
+index c642ed724b901676383b000a40c3021f889a59a3..87b532cad61db282002cde6ee74b176046625505 100644
+--- a/chrome/common/aegis/pref_names.h
++++ b/chrome/common/aegis/pref_names.h
+@@ -22,6 +22,16 @@ inline constexpr char kWebsiteAccelerationGcsaRulesEnabled[] =
+     "aegis.access.website_acceleration_gcsa_rules_enabled";
+ inline constexpr char kWebsiteAccelerationCommunityRulesCache[] =
+     "aegis.access.website_acceleration_community_rules_cache";
++inline constexpr char kWebsiteAccelerationCommunityScope[] =
++    "aegis.access.website_acceleration_community_scope";
++inline constexpr char kWebsiteAccelerationOverseasCategories[] =
++    "aegis.access.website_acceleration_overseas_categories";
++inline constexpr char kWebsiteAccelerationMainlandCategories[] =
++    "aegis.access.website_acceleration_mainland_categories";
++inline constexpr char kWebsiteAccelerationCustomRulesEnabled[] =
++    "aegis.access.website_acceleration_custom_rules_enabled";
++inline constexpr char kWebsiteAccelerationCustomRulesLocal[] =
++    "aegis.access.website_acceleration_custom_rules_local";
+ 
+ // Profile prefs for chrome://aegis module toggles.
+ inline constexpr char kTrackerBlockingEnabled[] =
+diff --git a/components/aegis_access/access_automatic_geosite_bundled.cc b/components/aegis_access/access_automatic_geosite_bundled.cc
+index ae665e53ed1646b472ce6ed25d122d1d5c1d74d7..f7047cbc9af8db3e9c250ae2a2a965cc8d99416f 100644
+--- a/components/aegis_access/access_automatic_geosite_bundled.cc
++++ b/components/aegis_access/access_automatic_geosite_bundled.cc
+@@ -914,6 +914,7 @@ CommunityGeoSiteSnapshot MakeBundledSnapshot() {
+   snap.overseas_to_mainland.proxy_domains.assign(
+       std::begin(kBundledMainlandProxyDomains),
+       std::end(kBundledMainlandProxyDomains));
++  PopulateDefaultCategoryProjections(&snap);
+   return snap;
+ }
+ 
+diff --git a/components/aegis_access/access_automatic_rule_engine.cc b/components/aegis_access/access_automatic_rule_engine.cc
+index 76c2a1f1762d7f46c81a0bc51b7672371d344662..64e392b32e2a6c981beb5da70a6980c5cfe35bba 100644
+--- a/components/aegis_access/access_automatic_rule_engine.cc
++++ b/components/aegis_access/access_automatic_rule_engine.cc
+@@ -46,55 +46,158 @@ constexpr std::array<std::string_view, 249> kValidIsoTerritoryCodes = {
+ };
+ 
+ struct OverseasProjection {
++  OverseasCategory category;
+   std::string_view host;
+   std::string_view source;
+ };
+ 
+-constexpr std::array<OverseasProjection, 42> kOverseasProjections = {{
+-    {"www.youtube.com", "YOUTUBE"},
+-    {"www.netflix.com", "NETFLIX"},
+-    {"vimeo.com", "VIMEO"},
+-    {"www.twitch.tv", "TWITCH"},
+-    {"m.youtube.com", "YOUTUBE"},
+-    {"m.twitch.tv", "TWITCH"},
+-    {"chatgpt.com", "OPENAI"},
+-    {"openai.com", "OPENAI"},
+-    {"www.anthropic.com", "ANTHROPIC"},
+-    {"claude.ai", "ANTHROPIC"},
+-    {"gemini.google.com", "GOOGLE-GEMINI"},
+-    {"www.perplexity.ai", "PERPLEXITY"},
+-    {"www.google.com", "GOOGLE"},
+-    {"www.google.com.hk", "GOOGLE"},
+-    {"duckduckgo.com", "DUCKDUCKGO"},
+-    {"search.yahoo.com", "YAHOO"},
+-    {"x.com", "TWITTER"},
+-    {"www.instagram.com", "INSTAGRAM"},
+-    {"t.me", "TELEGRAM"},
+-    {"telegram.org", "TELEGRAM"},
+-    {"web.telegram.org", "TELEGRAM"},
+-    {"discord.com", "DISCORD"},
+-    {"www.bbc.com", "BBC"},
+-    {"www.nytimes.com", "NYTIMES"},
+-    {"www.reuters.com", "REUTERS"},
+-    {"www.dw.com", "DW"},
+-    {"github.com", "GITHUB"},
+-    {"gist.github.com", "GITHUB"},
+-    {"raw.githubusercontent.com", "GITHUB"},
+-    {"github.githubassets.com", "GITHUB"},
+-    {"avatars.githubusercontent.com", "GITHUB"},
+-    {"hub.docker.com", "DOCKER"},
+-    {"zh.wikipedia.org", "WIKIMEDIA"},
+-    {"www.wikipedia.org", "WIKIMEDIA"},
+-    {"en.wikipedia.org", "WIKIMEDIA"},
+-    {"scholar.google.com", "GOOGLE-SCHOLAR"},
+-    {"archive.org", "ARCHIVE"},
+-    {"drive.google.com", "GOOGLE"},
+-    {"docs.google.com", "GOOGLE"},
+-    {"accounts.google.com", "GOOGLE"},
+-    {"www.dropbox.com", "DROPBOX"},
+-    {"onedrive.live.com", "MICROSOFT"},
++constexpr std::array<OverseasProjection, 43> kOverseasProjections = {{
++    {OverseasCategory::kVideo, "www.youtube.com", "YOUTUBE"},
++    {OverseasCategory::kVideo, "www.netflix.com", "NETFLIX"},
++    {OverseasCategory::kVideo, "vimeo.com", "VIMEO"},
++    {OverseasCategory::kVideo, "www.twitch.tv", "TWITCH"},
++    {OverseasCategory::kVideo, "m.youtube.com", "YOUTUBE"},
++    {OverseasCategory::kVideo, "accounts.google.com", "GOOGLE"},
++    {OverseasCategory::kVideo, "m.twitch.tv", "TWITCH"},
++    {OverseasCategory::kAi, "chatgpt.com", "OPENAI"},
++    {OverseasCategory::kAi, "openai.com", "OPENAI"},
++    {OverseasCategory::kAi, "www.anthropic.com", "ANTHROPIC"},
++    {OverseasCategory::kAi, "claude.ai", "ANTHROPIC"},
++    {OverseasCategory::kAi, "gemini.google.com", "GOOGLE-GEMINI"},
++    {OverseasCategory::kAi, "www.perplexity.ai", "PERPLEXITY"},
++    {OverseasCategory::kWeb, "www.google.com", "GOOGLE"},
++    {OverseasCategory::kWeb, "www.google.com.hk", "GOOGLE"},
++    {OverseasCategory::kWeb, "duckduckgo.com", "DUCKDUCKGO"},
++    {OverseasCategory::kWeb, "search.yahoo.com", "YAHOO"},
++    {OverseasCategory::kSocial, "x.com", "TWITTER"},
++    {OverseasCategory::kSocial, "www.instagram.com", "INSTAGRAM"},
++    {OverseasCategory::kSocial, "t.me", "TELEGRAM"},
++    {OverseasCategory::kSocial, "telegram.org", "TELEGRAM"},
++    {OverseasCategory::kSocial, "web.telegram.org", "TELEGRAM"},
++    {OverseasCategory::kSocial, "discord.com", "DISCORD"},
++    {OverseasCategory::kNews, "www.bbc.com", "BBC"},
++    {OverseasCategory::kNews, "www.nytimes.com", "NYTIMES"},
++    {OverseasCategory::kNews, "www.reuters.com", "REUTERS"},
++    {OverseasCategory::kNews, "www.dw.com", "DW"},
++    {OverseasCategory::kDevelopment, "github.com", "GITHUB"},
++    {OverseasCategory::kDevelopment, "gist.github.com", "GITHUB"},
++    {OverseasCategory::kDevelopment, "raw.githubusercontent.com", "GITHUB"},
++    {OverseasCategory::kDevelopment, "github.githubassets.com", "GITHUB"},
++    {OverseasCategory::kDevelopment, "avatars.githubusercontent.com", "GITHUB"},
++    {OverseasCategory::kDevelopment, "hub.docker.com", "DOCKER"},
++    {OverseasCategory::kReference, "zh.wikipedia.org", "WIKIMEDIA"},
++    {OverseasCategory::kReference, "www.wikipedia.org", "WIKIMEDIA"},
++    {OverseasCategory::kReference, "en.wikipedia.org", "WIKIMEDIA"},
++    {OverseasCategory::kReference, "scholar.google.com", "GOOGLE-SCHOLAR"},
++    {OverseasCategory::kReference, "archive.org", "ARCHIVE"},
++    {OverseasCategory::kCloud, "drive.google.com", "GOOGLE"},
++    {OverseasCategory::kCloud, "docs.google.com", "GOOGLE"},
++    {OverseasCategory::kCloud, "accounts.google.com", "GOOGLE"},
++    {OverseasCategory::kCloud, "www.dropbox.com", "DROPBOX"},
++    {OverseasCategory::kCloud, "onedrive.live.com", "MICROSOFT"},
+ }};
+ 
++constexpr std::array<std::string_view, 3> kDefaultDoubanDomains = {
++    "douban.com",
++    "douban.fm",
++    "doubanio.com",
++};
++
++bool MatchesDomainOrExactInSortedVectors(
++    std::string_view host,
++    const std::vector<std::string>& domains,
++    const std::vector<std::string>& exact_hosts) {
++  if (std::binary_search(exact_hosts.begin(), exact_hosts.end(), host)) {
++    return true;
++  }
++  std::string_view suffix = host;
++  while (!suffix.empty()) {
++    if (std::binary_search(domains.begin(), domains.end(), suffix)) {
++      return true;
++    }
++    const size_t dot = suffix.find('.');
++    if (dot == std::string_view::npos) {
++      break;
++    }
++    suffix.remove_prefix(dot + 1);
++  }
++  return false;
++}
++
++std::string SanitizeLocalFileName(std::string_view raw) {
++  const size_t slash = raw.find_last_of("/\\");
++  if (slash != std::string_view::npos) {
++    raw.remove_prefix(slash + 1);
++  }
++  std::string clean;
++  clean.reserve(std::min<size_t>(raw.size(), 128));
++  for (unsigned char ch : raw) {
++    if (ch < 0x20 || ch == 0x7f) {
++      continue;
++    }
++    clean.push_back(static_cast<char>(ch));
++    if (clean.size() >= 128) {
++      break;
++    }
++  }
++  return clean;
++}
++
++uint64_t Fnv1a64(std::string_view text) {
++  uint64_t hash = 14695981039346656037ULL;
++  for (unsigned char ch : text) {
++    hash ^= ch;
++    hash *= 1099511628211ULL;
++  }
++  return hash;
++}
++
++std::string FormatHex64Short(uint64_t val) {
++  constexpr char kHex[] = "0123456789abcdef";
++  std::string out(8, '0');
++  for (int i = 7; i >= 0; --i) {
++    out[static_cast<size_t>(i)] = kHex[val & 0x0f];
++    val >>= 4;
++  }
++  return out;
++}
++
++std::string SerializeLinkV1Tier(const AutomaticRuleSet& tier,
++                                const std::string& effective_portal) {
++  if (tier.proxy_domains.empty() && tier.exact_proxy_hosts.empty()) {
++    return std::string();
++  }
++  std::vector<std::string> entries;
++  entries.reserve(tier.TotalEntryCount());
++  for (const auto& h : tier.exact_direct_hosts) {
++    entries.push_back("!" + h);
++  }
++  for (const auto& h : tier.proxy_domains) {
++    entries.push_back("+" + h);
++  }
++  for (const auto& h : tier.direct_domains) {
++    entries.push_back("-" + h);
++  }
++  for (const auto& h : tier.exact_proxy_hosts) {
++    entries.push_back("=" + h);
++  }
++  std::sort(entries.begin(), entries.end());
++  entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
++  if (entries.size() > kMaxLinkV1Entries) {
++    entries.resize(kMaxLinkV1Entries);
++  }
++  std::string serialized = "<aegis-link-v1:" + effective_portal + "|";
++  for (const auto& entry : entries) {
++    if (serialized.size() + entry.size() + 2 > kMaxLinkV1Bytes) {
++      break;
++    }
++    serialized += entry;
++    serialized.push_back('|');
++  }
++  serialized.push_back('>');
++  return serialized;
++}
++
+ std::string NormalizeHost(std::string_view raw) {
+   while (!raw.empty() && raw.back() == '.') {
+     raw.remove_suffix(1);
+@@ -661,6 +764,97 @@ std::string_view NetworkRegionToString(NetworkRegion region) {
+   return "unknown";
+ }
+ 
++std::optional<CommunityRuleScope> ParseCommunityRuleScope(
++    std::string_view raw) {
++  if (raw == "all") {
++    return CommunityRuleScope::kAll;
++  }
++  if (raw == "categories") {
++    return CommunityRuleScope::kCategories;
++  }
++  return std::nullopt;
++}
++
++std::string_view CommunityRuleScopeToString(CommunityRuleScope scope) {
++  switch (scope) {
++    case CommunityRuleScope::kAll:
++      return "all";
++    case CommunityRuleScope::kCategories:
++      return "categories";
++  }
++  return "all";
++}
++
++std::optional<OverseasCategory> ParseOverseasCategory(std::string_view raw) {
++  if (raw == "VIDEO") return OverseasCategory::kVideo;
++  if (raw == "AI") return OverseasCategory::kAi;
++  if (raw == "WEB") return OverseasCategory::kWeb;
++  if (raw == "SOCIAL") return OverseasCategory::kSocial;
++  if (raw == "NEWS") return OverseasCategory::kNews;
++  if (raw == "DEV") return OverseasCategory::kDevelopment;
++  if (raw == "REFERENCE") return OverseasCategory::kReference;
++  if (raw == "CLOUD") return OverseasCategory::kCloud;
++  return std::nullopt;
++}
++
++std::string_view OverseasCategoryToString(OverseasCategory category) {
++  switch (category) {
++    case OverseasCategory::kVideo:
++      return "VIDEO";
++    case OverseasCategory::kAi:
++      return "AI";
++    case OverseasCategory::kWeb:
++      return "WEB";
++    case OverseasCategory::kSocial:
++      return "SOCIAL";
++    case OverseasCategory::kNews:
++      return "NEWS";
++    case OverseasCategory::kDevelopment:
++      return "DEV";
++    case OverseasCategory::kReference:
++      return "REFERENCE";
++    case OverseasCategory::kCloud:
++      return "CLOUD";
++  }
++  return "VIDEO";
++}
++
++const std::vector<OverseasCategory>& AllOverseasCategories() {
++  static const std::vector<OverseasCategory>* const kAll =
++      new std::vector<OverseasCategory>{
++          OverseasCategory::kVideo,     OverseasCategory::kAi,
++          OverseasCategory::kWeb,       OverseasCategory::kSocial,
++          OverseasCategory::kNews,      OverseasCategory::kDevelopment,
++          OverseasCategory::kReference, OverseasCategory::kCloud,
++      };
++  return *kAll;
++}
++
++std::optional<MainlandCategory> ParseMainlandCategory(std::string_view raw) {
++  if (raw == "DOUBAN") return MainlandCategory::kDouban;
++  if (raw == "MEITUAN") return MainlandCategory::kMeituan;
++  return std::nullopt;
++}
++
++std::string_view MainlandCategoryToString(MainlandCategory category) {
++  switch (category) {
++    case MainlandCategory::kDouban:
++      return "DOUBAN";
++    case MainlandCategory::kMeituan:
++      return "MEITUAN";
++  }
++  return "DOUBAN";
++}
++
++const std::vector<MainlandCategory>& AllMainlandCategories() {
++  static const std::vector<MainlandCategory>* const kAll =
++      new std::vector<MainlandCategory>{
++          MainlandCategory::kDouban,
++          MainlandCategory::kMeituan,
++      };
++  return *kAll;
++}
++
+ std::string_view NetworkRegionEndpointHost(bool is_dev_or_alpha) {
+   return is_dev_or_alpha ? "ip.erjinyi.com" : "ip.gcsa.com";
+ }
+@@ -850,6 +1044,81 @@ size_t CommunityGeoSiteSnapshot::EntryCountForRegion(
+   return 0;
+ }
+ 
++size_t CommunityGeoSiteSnapshot::ScopedEntryCountForRegion(
++    NetworkRegion region,
++    CommunityRuleScope scope,
++    const std::set<OverseasCategory>& overseas_categories,
++    const std::set<MainlandCategory>& mainland_categories) const {
++  if (scope == CommunityRuleScope::kAll) {
++    return EntryCountForRegion(region);
++  }
++  auto count_overseas = [&]() {
++    std::set<std::string> hosts;
++    for (OverseasCategory cat : overseas_categories) {
++      const auto it = overseas_category_hosts.find(cat);
++      if (it != overseas_category_hosts.end()) {
++        hosts.insert(it->second.begin(), it->second.end());
++      }
++    }
++    return hosts.size() + mainland_to_overseas.direct_domains.size() +
++           mainland_to_overseas.exact_direct_hosts.size();
++  };
++  auto count_mainland = [&]() {
++    std::set<std::string> domains;
++    for (MainlandCategory cat : mainland_categories) {
++      const auto it = mainland_category_domains.find(cat);
++      if (it != mainland_category_domains.end()) {
++        domains.insert(it->second.begin(), it->second.end());
++      }
++    }
++    return domains.size();
++  };
++  switch (region) {
++    case NetworkRegion::kMainlandChina:
++      return count_overseas();
++    case NetworkRegion::kOutsideMainlandChina:
++      return count_mainland();
++    case NetworkRegion::kUnknown:
++      return count_overseas() + count_mainland();
++  }
++  return 0;
++}
++
++void PopulateDefaultCategoryProjections(CommunityGeoSiteSnapshot* snapshot) {
++  if (!snapshot) {
++    return;
++  }
++  if (snapshot->overseas_category_hosts.empty()) {
++    std::map<OverseasCategory, std::set<std::string>> by_cat;
++    for (const auto& proj : kOverseasProjections) {
++      if (MatchesDomainOrExactInSortedVectors(
++              proj.host, snapshot->mainland_to_overseas.proxy_domains,
++              snapshot->mainland_to_overseas.exact_proxy_hosts) &&
++          !MatchesDomainOrExactInSortedVectors(
++              proj.host, snapshot->mainland_to_overseas.direct_domains,
++              snapshot->mainland_to_overseas.exact_direct_hosts)) {
++        by_cat[proj.category].emplace(proj.host);
++      }
++    }
++    for (auto& [cat, hosts] : by_cat) {
++      snapshot->overseas_category_hosts[cat].assign(hosts.begin(), hosts.end());
++    }
++  }
++  if (snapshot->mainland_category_domains.empty()) {
++    std::set<std::string_view> douban_set(kDefaultDoubanDomains.begin(),
++                                          kDefaultDoubanDomains.end());
++    for (const std::string& dom : snapshot->overseas_to_mainland.proxy_domains) {
++      if (douban_set.contains(dom)) {
++        snapshot->mainland_category_domains[MainlandCategory::kDouban].push_back(
++            dom);
++      } else {
++        snapshot->mainland_category_domains[MainlandCategory::kMeituan]
++            .push_back(dom);
++      }
++    }
++  }
++}
++
+ bool IsValidGeoSiteReleaseSuccessor(std::string_view candidate_tag,
+                                     std::string_view high_water_tag) {
+   if (!IsValidUtcTag14(candidate_tag)) {
+@@ -928,9 +1197,9 @@ std::optional<CommunityGeoSiteSnapshot> DecodeOfficialGeoSiteDatabase(
+     return std::nullopt;
+   }
+ 
+-  std::map<std::string, std::vector<std::string>> projections_by_source;
++  std::map<std::string, std::vector<OverseasProjection>> projections_by_source;
+   for (const auto& item : kOverseasProjections) {
+-    projections_by_source[std::string(item.source)].emplace_back(item.host);
++    projections_by_source[std::string(item.source)].push_back(item);
+   }
+ 
+   ProtoWireReader root(database_bytes, 0, database_bytes.size());
+@@ -941,7 +1210,9 @@ std::optional<CommunityGeoSiteSnapshot> DecodeOfficialGeoSiteDatabase(
+   std::vector<RawGeoRule> positive_rows;
+   std::vector<RawGeoRule> exclusion_rows;
+   std::vector<RawGeoRule> domestic_rows;
++  std::map<MainlandCategory, std::set<std::string>> mainland_by_cat;
+   std::set<std::string> proven_projections;
++  std::map<OverseasCategory, std::set<std::string>> proven_by_category;
+ 
+   while (!root.Done()) {
+     const auto field = root.Next(&budget);
+@@ -1000,10 +1271,16 @@ std::optional<CommunityGeoSiteSnapshot> DecodeOfficialGeoSiteDatabase(
+                           &group_rows)) {
+         return std::nullopt;
+       }
++      const MainlandCategory cat = upper == "DOUBAN"
++                                       ? MainlandCategory::kDouban
++                                       : MainlandCategory::kMeituan;
+       for (auto& r : group_rows) {
+         if (r.kind != 2 && r.kind != 3) {
+           return std::nullopt;
+         }
++        if (IsSyntacticallyValidAutomaticRuleDomain(r.value)) {
++          mainland_by_cat[cat].insert(r.value);
++        }
+         domestic_rows.push_back(std::move(r));
+       }
+       continue;
+@@ -1020,12 +1297,13 @@ std::optional<CommunityGeoSiteSnapshot> DecodeOfficialGeoSiteDatabase(
+         if (rule.has_opaque_attr || (rule.kind != 2 && rule.kind != 3)) {
+           continue;
+         }
+-        for (const std::string& cand : proj_it->second) {
+-          if (cand == rule.value ||
+-              (rule.kind == 2 && cand.size() > rule.value.size() &&
+-               cand.ends_with(rule.value) &&
+-               cand[cand.size() - rule.value.size() - 1] == '.')) {
+-            proven_projections.insert(cand);
++        for (const OverseasProjection& cand : proj_it->second) {
++          if (cand.host == rule.value ||
++              (rule.kind == 2 && cand.host.size() > rule.value.size() &&
++               cand.host.ends_with(rule.value) &&
++               cand.host[cand.host.size() - rule.value.size() - 1] == '.')) {
++            proven_projections.emplace(cand.host);
++            proven_by_category[cand.category].emplace(cand.host);
+           }
+         }
+       }
+@@ -1110,6 +1388,29 @@ std::optional<CommunityGeoSiteSnapshot> DecodeOfficialGeoSiteDatabase(
+                                                      cn_dom.end());
+   snapshot.overseas_to_mainland.exact_proxy_hosts.assign(cn_full.begin(),
+                                                          cn_full.end());
++
++  for (const auto& [cat, hosts] : proven_by_category) {
++    std::vector<std::string> admitted_hosts;
++    for (const std::string& host : hosts) {
++      if (IsSyntacticallyValidAutomaticRuleDomain(host) &&
++          !keyword_excluded(host) &&
++          MatchesDomainOrExactInSortedVectors(
++              host, snapshot.mainland_to_overseas.proxy_domains,
++              snapshot.mainland_to_overseas.exact_proxy_hosts) &&
++          !MatchesDomainOrExactInSortedVectors(
++              host, snapshot.mainland_to_overseas.direct_domains,
++              snapshot.mainland_to_overseas.exact_direct_hosts)) {
++        admitted_hosts.push_back(host);
++      }
++    }
++    if (!admitted_hosts.empty()) {
++      snapshot.overseas_category_hosts[cat] = std::move(admitted_hosts);
++    }
++  }
++  for (const auto& [cat, domains] : mainland_by_cat) {
++    snapshot.mainland_category_domains[cat].assign(domains.begin(),
++                                                   domains.end());
++  }
+   return snapshot;
+ }
+ 
+@@ -1185,6 +1486,159 @@ std::optional<GcsaPortalRuleSnapshot> ParseAndVerifyGcsaPortalRules(
+   return snapshot;
+ }
+ 
++std::string_view CustomRulesParseErrorToString(CustomRulesParseError error) {
++  switch (error) {
++    case CustomRulesParseError::kNone:
++      return "none";
++    case CustomRulesParseError::kEmpty:
++      return "empty";
++    case CustomRulesParseError::kTooLarge:
++      return "too_large";
++    case CustomRulesParseError::kTooManyEntries:
++      return "too_many_entries";
++    case CustomRulesParseError::kInvalidEncodingOrChar:
++      return "invalid_char";
++    case CustomRulesParseError::kInvalidSyntaxOrDomain:
++      return "invalid_syntax_or_domain";
++    case CustomRulesParseError::kDuplicateEntry:
++      return "duplicate_entry";
++  }
++  return "invalid_syntax_or_domain";
++}
++
++CustomRulesParseResult ParseCustomLocalRules(
++    std::string_view raw_text,
++    AutomaticDomainValidator domain_validator,
++    std::string file_name,
++    std::string updated_at) {
++  CustomRulesParseResult res;
++  if (raw_text.size() > kMaxCustomImportedRuleBytes) {
++    res.error = CustomRulesParseError::kTooLarge;
++    return res;
++  }
++  if (raw_text.empty()) {
++    res.error = CustomRulesParseError::kEmpty;
++    return res;
++  }
++  if (raw_text.starts_with("\xEF\xBB\xBF")) {
++    raw_text.remove_prefix(3);
++  }
++  for (unsigned char ch : raw_text) {
++    if (ch == 0 || (ch < 0x20 && ch != '\n' && ch != '\r' && ch != '\t') ||
++        ch == 0x7f) {
++      res.error = CustomRulesParseError::kInvalidEncodingOrChar;
++      return res;
++    }
++  }
++
++  CustomImportedRuleSnapshot snap;
++  snap.file_name = SanitizeLocalFileName(file_name);
++  snap.updated_at = std::move(updated_at);
++  snap.version = "local-" + FormatHex64Short(Fnv1a64(raw_text));
++
++  std::set<std::string> seen_entries;
++  size_t pos = 0;
++  size_t line_no = 0;
++  size_t entry_count = 0;
++  while (pos <= raw_text.size()) {
++    const size_t nl = raw_text.find('\n', pos);
++    std::string_view line = (nl == std::string_view::npos)
++                                ? raw_text.substr(pos)
++                                : raw_text.substr(pos, nl - pos);
++    ++line_no;
++    if (!line.empty() && line.back() == '\r') {
++      line.remove_suffix(1);
++    }
++    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
++      line.remove_prefix(1);
++    }
++    while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) {
++      line.remove_suffix(1);
++    }
++
++    if (!line.empty() && line.front() != '#') {
++      if (line.find('|') != std::string_view::npos) {
++        res.error = CustomRulesParseError::kInvalidEncodingOrChar;
++        res.error_line = line_no;
++        return res;
++      }
++      if (line.size() < 2) {
++        res.error = CustomRulesParseError::kInvalidSyntaxOrDomain;
++        res.error_line = line_no;
++        return res;
++      }
++      const char prefix = line.front();
++      if (prefix != '+' && prefix != '=' && prefix != '-' && prefix != '!') {
++        res.error = CustomRulesParseError::kInvalidSyntaxOrDomain;
++        res.error_line = line_no;
++        return res;
++      }
++      std::string host;
++      host.reserve(line.size() - 1);
++      for (unsigned char ch : line.substr(1)) {
++        if (ch >= 'A' && ch <= 'Z') {
++          host.push_back(static_cast<char>(ch - 'A' + 'a'));
++        } else {
++          host.push_back(static_cast<char>(ch));
++        }
++      }
++      if (!IsSyntacticallyValidAutomaticRuleDomain(host) ||
++          (domain_validator && !domain_validator(host))) {
++        res.error = CustomRulesParseError::kInvalidSyntaxOrDomain;
++        res.error_line = line_no;
++        return res;
++      }
++      if (++entry_count > kMaxCustomImportedRuleEntries) {
++        res.error = CustomRulesParseError::kTooManyEntries;
++        res.error_line = line_no;
++        return res;
++      }
++      std::string normalized_entry;
++      normalized_entry.reserve(host.size() + 1);
++      normalized_entry.push_back(prefix);
++      normalized_entry += host;
++      if (!seen_entries.insert(std::move(normalized_entry)).second) {
++        res.error = CustomRulesParseError::kDuplicateEntry;
++        res.error_line = line_no;
++        return res;
++      }
++      switch (prefix) {
++        case '+':
++          snap.rules.proxy_domains.push_back(std::move(host));
++          break;
++        case '=':
++          snap.rules.exact_proxy_hosts.push_back(std::move(host));
++          break;
++        case '-':
++          snap.rules.direct_domains.push_back(std::move(host));
++          break;
++        case '!':
++          snap.rules.exact_direct_hosts.push_back(std::move(host));
++          break;
++      }
++    }
++
++    if (nl == std::string_view::npos) {
++      break;
++    }
++    pos = nl + 1;
++  }
++
++  if (entry_count == 0) {
++    res.error = CustomRulesParseError::kEmpty;
++    return res;
++  }
++  std::sort(snap.rules.proxy_domains.begin(), snap.rules.proxy_domains.end());
++  std::sort(snap.rules.exact_proxy_hosts.begin(),
++            snap.rules.exact_proxy_hosts.end());
++  std::sort(snap.rules.direct_domains.begin(), snap.rules.direct_domains.end());
++  std::sort(snap.rules.exact_direct_hosts.begin(),
++            snap.rules.exact_direct_hosts.end());
++  res.ok = true;
++  res.snapshot = std::move(snap);
++  return res;
++}
++
+ MergedAutomaticRules MergeAutomaticRuleSources(
+     NetworkRegion effective_region,
+     bool community_enabled,
+@@ -1194,7 +1648,8 @@ MergedAutomaticRules MergeAutomaticRuleSources(
+     const GcsaPortalRuleSnapshot* gcsa_snapshot,
+     const std::set<std::string>& original_connection_sites,
+     std::string_view portal_host,
+-    AutomaticDomainValidator domain_validator) {
++    AutomaticDomainValidator domain_validator,
++    const AutomaticDevAlphaRuleExtensions& extensions) {
+   auto valid = [&](std::string_view candidate) {
+     if (!IsSyntacticallyValidAutomaticRuleDomain(candidate)) {
+       return false;
+@@ -1202,32 +1657,48 @@ MergedAutomaticRules MergeAutomaticRuleSources(
+     return !domain_validator || domain_validator(candidate);
+   };
+ 
+-  MergedAutomaticRules out;
+-  std::set<std::string> proxy_dom, exact_proxy, direct_dom, exact_direct;
++  // Hard channel gate: on Beta/Release (extensions.admitted == false),
++  // per-category narrowing and custom local rules are unconditionally ignored.
++  const CommunityRuleScope effective_scope =
++      extensions.admitted ? extensions.community_scope
++                          : CommunityRuleScope::kAll;
++  const bool use_custom_rules = extensions.admitted &&
++                                extensions.custom_rules_enabled &&
++                                extensions.custom_snapshot != nullptr;
+ 
+-  auto absorb = [&](const AutomaticRuleSet& set, size_t* counter) {
++  MergedAutomaticRules out;
++  std::set<std::string> base_proxy_dom, base_exact_proxy, base_direct_dom,
++      base_exact_direct;
++  std::set<std::string> custom_proxy_dom, custom_exact_proxy, custom_direct_dom,
++      custom_exact_direct;
++
++  auto absorb_into = [&](const AutomaticRuleSet& set,
++                         std::set<std::string>* p_dom,
++                         std::set<std::string>* p_exact,
++                         std::set<std::string>* d_dom,
++                         std::set<std::string>* d_exact, size_t* counter) {
+     size_t added = 0;
+     for (const auto& h : set.proxy_domains) {
+       if (valid(h)) {
+-        proxy_dom.insert(h);
++        p_dom->insert(h);
+         ++added;
+       }
+     }
+     for (const auto& h : set.exact_proxy_hosts) {
+       if (valid(h)) {
+-        exact_proxy.insert(h);
++        p_exact->insert(h);
+         ++added;
+       }
+     }
+     for (const auto& h : set.direct_domains) {
+       if (valid(h)) {
+-        direct_dom.insert(h);
++        d_dom->insert(h);
+         ++added;
+       }
+     }
+     for (const auto& h : set.exact_direct_hosts) {
+       if (valid(h)) {
+-        exact_direct.insert(h);
++        d_exact->insert(h);
+         ++added;
+       }
+     }
+@@ -1238,85 +1709,146 @@ MergedAutomaticRules MergeAutomaticRuleSources(
+ 
+   if (community_enabled) {
+     if (effective_region == NetworkRegion::kMainlandChina) {
+-      absorb(community_snapshot.mainland_to_overseas,
+-             &out.active_community_entries);
++      if (effective_scope == CommunityRuleScope::kAll) {
++        absorb_into(community_snapshot.mainland_to_overseas, &base_proxy_dom,
++                    &base_exact_proxy, &base_direct_dom, &base_exact_direct,
++                    &out.active_community_entries);
++      } else {
++        // Per-category narrows ONLY Community proxy entries; Community direct
++        // exclusions remain active.
++        for (OverseasCategory cat : extensions.overseas_categories) {
++          const auto it = community_snapshot.overseas_category_hosts.find(cat);
++          if (it != community_snapshot.overseas_category_hosts.end()) {
++            for (const std::string& h : it->second) {
++              if (valid(h) && base_exact_proxy.insert(h).second) {
++                ++out.active_community_entries;
++              }
++            }
++          }
++        }
++        for (const std::string& h :
++             community_snapshot.mainland_to_overseas.direct_domains) {
++          if (valid(h) && base_direct_dom.insert(h).second) {
++            ++out.active_community_entries;
++          }
++        }
++        for (const std::string& h :
++             community_snapshot.mainland_to_overseas.exact_direct_hosts) {
++          if (valid(h) && base_exact_direct.insert(h).second) {
++            ++out.active_community_entries;
++          }
++        }
++      }
+     } else if (effective_region == NetworkRegion::kOutsideMainlandChina) {
+-      absorb(community_snapshot.overseas_to_mainland,
+-             &out.active_community_entries);
++      if (effective_scope == CommunityRuleScope::kAll) {
++        absorb_into(community_snapshot.overseas_to_mainland, &base_proxy_dom,
++                    &base_exact_proxy, &base_direct_dom, &base_exact_direct,
++                    &out.active_community_entries);
++      } else {
++        for (MainlandCategory cat : extensions.mainland_categories) {
++          const auto it =
++              community_snapshot.mainland_category_domains.find(cat);
++          if (it != community_snapshot.mainland_category_domains.end()) {
++            for (const std::string& h : it->second) {
++              if (valid(h) && base_proxy_dom.insert(h).second) {
++                ++out.active_community_entries;
++              }
++            }
++          }
++        }
++      }
+     }
+   }
+ 
+   // GCSA portal rules strictly require an authenticated portal session;
+   // sign-out immediately excludes them even if the toggle pref remains true.
+   if (gcsa_enabled && signed_in && gcsa_snapshot) {
+-    absorb(gcsa_snapshot->rules, &out.active_gcsa_entries);
+-  }
+-
+-  // Mandatory direct endpoints for local network region detection so region
+-  // probes never measure the proxy egress IP.
+-  for (std::string_view region_probe : {"ip.gcsa.com", "ip.erjinyi.com"}) {
+-    if (valid(region_probe)) {
+-      direct_dom.emplace(region_probe);
+-    }
+-  }
+-
+-  // Per-site "使用原有连接" overrides outrank every automatic proxy rule.
+-  for (const std::string& raw_site : original_connection_sites) {
+-    const std::string normalized = NormalizeHost(raw_site);
+-    if (valid(normalized)) {
+-      direct_dom.insert(normalized);
+-      exact_direct.insert(normalized);
+-    }
+-  }
+-
+-  out.merged.proxy_domains.assign(proxy_dom.begin(), proxy_dom.end());
+-  out.merged.exact_proxy_hosts.assign(exact_proxy.begin(), exact_proxy.end());
+-  out.merged.direct_domains.assign(direct_dom.begin(), direct_dom.end());
+-  out.merged.exact_direct_hosts.assign(exact_direct.begin(),
+-                                       exact_direct.end());
+-
+-  if (out.merged.proxy_domains.empty() &&
+-      out.merged.exact_proxy_hosts.empty()) {
+-    return out;
+-  }
++    absorb_into(gcsa_snapshot->rules, &base_proxy_dom, &base_exact_proxy,
++                &base_direct_dom, &base_exact_direct, &out.active_gcsa_entries);
++  }
++
++  if (use_custom_rules) {
++    absorb_into(extensions.custom_snapshot->rules, &custom_proxy_dom,
++                &custom_exact_proxy, &custom_direct_dom, &custom_exact_direct,
++                &out.active_custom_entries);
++    // Layer 7 Custom DIRECT also suppresses Layer 9 Base (Community/GCSA) PROXY.
++    base_direct_dom.insert(custom_direct_dom.begin(), custom_direct_dom.end());
++    base_exact_direct.insert(custom_exact_direct.begin(),
++                             custom_exact_direct.end());
++  }
++
++  // Mandatory direct endpoints for local network region detection + per-site
++  // "使用原有连接" overrides apply to BOTH base and custom tiers.
++  auto add_mandatory_and_original_direct =
++      [&](std::set<std::string>* d_dom, std::set<std::string>* d_exact) {
++        for (std::string_view region_probe :
++             {"ip.gcsa.com", "ip.erjinyi.com"}) {
++          if (valid(region_probe)) {
++            d_dom->emplace(region_probe);
++          }
++        }
++        for (const std::string& raw_site : original_connection_sites) {
++          const std::string normalized = NormalizeHost(raw_site);
++          if (valid(normalized)) {
++            d_dom->insert(normalized);
++            d_exact->insert(normalized);
++          }
++        }
++      };
++
++  add_mandatory_and_original_direct(&base_direct_dom, &base_exact_direct);
++  if (use_custom_rules) {
++    add_mandatory_and_original_direct(&custom_direct_dom, &custom_exact_direct);
++  }
++
++  out.base_tier.proxy_domains.assign(base_proxy_dom.begin(),
++                                     base_proxy_dom.end());
++  out.base_tier.exact_proxy_hosts.assign(base_exact_proxy.begin(),
++                                         base_exact_proxy.end());
++  out.base_tier.direct_domains.assign(base_direct_dom.begin(),
++                                      base_direct_dom.end());
++  out.base_tier.exact_direct_hosts.assign(base_exact_direct.begin(),
++                                          base_exact_direct.end());
++
++  out.custom_tier.proxy_domains.assign(custom_proxy_dom.begin(),
++                                       custom_proxy_dom.end());
++  out.custom_tier.exact_proxy_hosts.assign(custom_exact_proxy.begin(),
++                                           custom_exact_proxy.end());
++  out.custom_tier.direct_domains.assign(custom_direct_dom.begin(),
++                                        custom_direct_dom.end());
++  out.custom_tier.exact_direct_hosts.assign(custom_exact_direct.begin(),
++                                            custom_exact_direct.end());
++
++  // Combined union summary for diagnostics/tests.
++  std::set<std::string> union_p_dom = base_proxy_dom;
++  union_p_dom.insert(custom_proxy_dom.begin(), custom_proxy_dom.end());
++  std::set<std::string> union_p_exact = base_exact_proxy;
++  union_p_exact.insert(custom_exact_proxy.begin(), custom_exact_proxy.end());
++  out.merged.proxy_domains.assign(union_p_dom.begin(), union_p_dom.end());
++  out.merged.exact_proxy_hosts.assign(union_p_exact.begin(),
++                                      union_p_exact.end());
++  out.merged.direct_domains = out.base_tier.direct_domains;
++  out.merged.exact_direct_hosts = out.base_tier.exact_direct_hosts;
+ 
+   const std::string clean_portal = NormalizeHost(portal_host);
+   const std::string effective_portal =
+       clean_portal.empty() ? "localhost" : clean_portal;
+ 
+-  // LinkDomainRule::Parse requires global lexicographic order across entries:
+-  // '!' (0x21) < '+' (0x2B) < '-' (0x2D) < '=' (0x3D).
+-  std::vector<std::string> entries;
+-  entries.reserve(out.merged.TotalEntryCount());
+-  for (const auto& h : out.merged.exact_direct_hosts) {
+-    entries.push_back("!" + h);
+-  }
+-  for (const auto& h : out.merged.proxy_domains) {
+-    entries.push_back("+" + h);
+-  }
+-  for (const auto& h : out.merged.direct_domains) {
+-    entries.push_back("-" + h);
+-  }
+-  for (const auto& h : out.merged.exact_proxy_hosts) {
+-    entries.push_back("=" + h);
+-  }
+-  std::sort(entries.begin(), entries.end());
+-  entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
++  std::string serialized_base =
++      SerializeLinkV1Tier(out.base_tier, effective_portal);
++  std::string serialized_custom =
++      use_custom_rules ? SerializeLinkV1Tier(out.custom_tier, effective_portal)
++                       : std::string();
+ 
+-  if (entries.size() > kMaxLinkV1Entries) {
+-    entries.resize(kMaxLinkV1Entries);
++  if (!serialized_base.empty()) {
++    out.link_v1_serialized_rules.push_back(std::move(serialized_base));
+   }
+-
+-  std::string serialized = "<aegis-link-v1:" + effective_portal + "|";
+-  for (const auto& entry : entries) {
+-    if (serialized.size() + entry.size() + 2 > kMaxLinkV1Bytes) {
+-      break;
+-    }
+-    serialized += entry;
+-    serialized.push_back('|');
++  if (!serialized_custom.empty()) {
++    out.link_v1_serialized_rules.push_back(std::move(serialized_custom));
++  }
++  if (!out.link_v1_serialized_rules.empty()) {
++    out.link_v1_serialized_rule = out.link_v1_serialized_rules.front();
+   }
+-  serialized.push_back('>');
+-  out.link_v1_serialized_rule = std::move(serialized);
+   return out;
+ }
+ 
+@@ -1343,33 +1875,32 @@ AutomaticHostRouteDecision EvaluateAutomaticHostRoute(
+     }
+   }
+ 
+-  if (std::binary_search(compiled.merged.exact_direct_hosts.begin(),
+-                         compiled.merged.exact_direct_hosts.end(), host)) {
++  // Layer 7 (DEV/Alpha Custom Import): Custom DIRECT > Custom PROXY, and
++  // Custom PROXY overrides Layer 8 Community/GCSA DIRECT.
++  if (MatchesDomainOrExactInSortedVectors(
++          host, compiled.custom_tier.direct_domains,
++          compiled.custom_tier.exact_direct_hosts)) {
+     return AutomaticHostRouteDecision::kDirectRule;
+   }
++  if (MatchesDomainOrExactInSortedVectors(
++          host, compiled.custom_tier.proxy_domains,
++          compiled.custom_tier.exact_proxy_hosts)) {
++    return AutomaticHostRouteDecision::kProxyRule;
++  }
+ 
+-  bool proxy_match =
+-      std::binary_search(compiled.merged.exact_proxy_hosts.begin(),
+-                         compiled.merged.exact_proxy_hosts.end(), host);
+-  std::string_view suffix = host;
+-  while (!suffix.empty()) {
+-    if (std::binary_search(compiled.merged.direct_domains.begin(),
+-                           compiled.merged.direct_domains.end(), suffix)) {
+-      return AutomaticHostRouteDecision::kDirectRule;
+-    }
+-    proxy_match =
+-        proxy_match ||
+-        std::binary_search(compiled.merged.proxy_domains.begin(),
+-                           compiled.merged.proxy_domains.end(), suffix);
+-    const size_t dot = suffix.find('.');
+-    if (dot == std::string_view::npos) {
+-      break;
+-    }
+-    suffix.remove_prefix(dot + 1);
++  // Layer 8 & 9 (Community / GCSA): DIRECT > PROXY.
++  if (MatchesDomainOrExactInSortedVectors(
++          host, compiled.base_tier.direct_domains,
++          compiled.base_tier.exact_direct_hosts)) {
++    return AutomaticHostRouteDecision::kDirectRule;
++  }
++  if (MatchesDomainOrExactInSortedVectors(
++          host, compiled.base_tier.proxy_domains,
++          compiled.base_tier.exact_proxy_hosts)) {
++    return AutomaticHostRouteDecision::kProxyRule;
+   }
+ 
+-  return proxy_match ? AutomaticHostRouteDecision::kProxyRule
+-                     : AutomaticHostRouteDecision::kDirectUnmatched;
++  return AutomaticHostRouteDecision::kDirectUnmatched;
+ }
+ 
+ }  // namespace aegis_access
+diff --git a/components/aegis_access/access_automatic_rule_engine.h b/components/aegis_access/access_automatic_rule_engine.h
+index 4d7ad7aa375f9b9f30de84d88af99993417438c5..c74529d4592bd7d689c80a5181bb277e6a9ef6f5 100644
+--- a/components/aegis_access/access_automatic_rule_engine.h
++++ b/components/aegis_access/access_automatic_rule_engine.h
+@@ -2,18 +2,24 @@
+ // Pure C++20 Automatic Website Acceleration rule & network-region engine:
+ // - Network region environment ("auto" via ip.gcsa.com / ip.erjinyi.com, or
+ //   manual "cn" / "non_cn") matching iOS AccessNetworkRegionLookup 1-to-1
+-// - Community whole-set GeoSite source (bundled 20261128011702 snapshot +
+-//   zero-dependency protobuf wire decoder for signed XTLS/Xray-rules-dat updates)
++// - Community GeoSite source (bundled 20261128011702 snapshot + zero-dependency
++//   protobuf wire decoder for signed XTLS/Xray-rules-dat updates; whole-set on
++//   Beta, whole-set or per-category on DEV/Alpha matching iOS 8 overseas +
++//   2 Mainland categories)
+ // - GCSA portal /api/v1/me/browser-rules v1-<sha256> whole-batch verifier
+-// - Dual-source merger enforcing:
+-//   Mandatory bypass (portal/LAN/region-probe) > Per-site choice >
+-//   Any enabled source DIRECT > Any enabled source PROXY > Native direct
++// - Local custom .txt rule importer (DEV/Alpha only, max 2048 entries, whole-
++//   batch validation, stored locally only)
++// - Tiered merger enforcing 10-layer priority:
++//   Per-site original > Mandatory bypass (portal/LAN/region-probe) >
++//   DEV/Alpha Custom Import (DIRECT > PROXY) >
++//   Community/GCSA DIRECT > Community/GCSA PROXY > Native direct
+ #ifndef COMPONENTS_AEGIS_ACCESS_ACCESS_AUTOMATIC_RULE_ENGINE_H_
+ #define COMPONENTS_AEGIS_ACCESS_ACCESS_AUTOMATIC_RULE_ENGINE_H_
+ 
+ #include <cstddef>
+ #include <cstdint>
+ #include <functional>
++#include <map>
+ #include <optional>
+ #include <set>
+ #include <span>
+@@ -23,6 +29,9 @@
+ 
+ namespace aegis_access {
+ 
++inline constexpr size_t kMaxCustomImportedRuleEntries = 2048;
++inline constexpr size_t kMaxCustomImportedRuleBytes = 256 * 1024;
++
+ enum class NetworkRegionSource {
+   kFollowCurrentNetwork,  // "auto": ip.gcsa.com (ip.erjinyi.com on DEV/Alpha)
+   kManual,                // "manual": user explicitly picked cn / non_cn
+@@ -34,6 +43,27 @@ enum class NetworkRegion {
+   kOutsideMainlandChina,  // "non_cn" (中国大陆以外 -> accelerate Mainland China)
+ };
+ 
++enum class CommunityRuleScope {
++  kAll,         // "all" (mandatory on Beta; default on DEV/Alpha)
++  kCategories,  // "categories" (DEV/Alpha only)
++};
++
++enum class OverseasCategory {
++  kVideo,        // "VIDEO"
++  kAi,           // "AI"
++  kWeb,          // "WEB"
++  kSocial,       // "SOCIAL"
++  kNews,         // "NEWS"
++  kDevelopment,  // "DEV"
++  kReference,    // "REFERENCE"
++  kCloud,        // "CLOUD"
++};
++
++enum class MainlandCategory {
++  kDouban,   // "DOUBAN"
++  kMeituan,  // "MEITUAN"
++};
++
+ struct NetworkRegionDetection {
+   bool ok = false;
+   NetworkRegion region = NetworkRegion::kUnknown;
+@@ -47,6 +77,17 @@ std::string_view NetworkRegionSourceToString(NetworkRegionSource source);
+ std::optional<NetworkRegion> ParseNetworkRegion(std::string_view raw);
+ std::string_view NetworkRegionToString(NetworkRegion region);
+ 
++std::optional<CommunityRuleScope> ParseCommunityRuleScope(std::string_view raw);
++std::string_view CommunityRuleScopeToString(CommunityRuleScope scope);
++
++std::optional<OverseasCategory> ParseOverseasCategory(std::string_view raw);
++std::string_view OverseasCategoryToString(OverseasCategory category);
++const std::vector<OverseasCategory>& AllOverseasCategories();
++
++std::optional<MainlandCategory> ParseMainlandCategory(std::string_view raw);
++std::string_view MainlandCategoryToString(MainlandCategory category);
++const std::vector<MainlandCategory>& AllMainlandCategories();
++
+ // Returns "ip.erjinyi.com" on DEV/Alpha and "ip.gcsa.com" on Beta.
+ std::string_view NetworkRegionEndpointHost(bool is_dev_or_alpha);
+ 
+@@ -71,12 +112,22 @@ struct CommunityGeoSiteSnapshot {
+   std::string tag;
+   std::string published_at;
+   std::string raw_sha256;
+-  // Cross-region rules when effective region is Mainland China ("cn").
++  // Whole-set cross-region rules when effective region is Mainland China ("cn").
+   AutomaticRuleSet mainland_to_overseas;
+-  // Cross-region rules when effective region is Outside Mainland ("non_cn").
++  // Whole-set cross-region rules when effective region is Outside Mainland ("non_cn").
+   AutomaticRuleSet overseas_to_mainland;
++  // Per-category proven exact overseas hosts (DEV/Alpha scope == kCategories).
++  std::map<OverseasCategory, std::vector<std::string>> overseas_category_hosts;
++  // Per-category Mainland suffix domains (DEV/Alpha scope == kCategories).
++  std::map<MainlandCategory, std::vector<std::string>>
++      mainland_category_domains;
+ 
+   size_t EntryCountForRegion(NetworkRegion region) const;
++  size_t ScopedEntryCountForRegion(
++      NetworkRegion region,
++      CommunityRuleScope scope,
++      const std::set<OverseasCategory>& overseas_categories,
++      const std::set<MainlandCategory>& mainland_categories) const;
+   size_t TotalAdmittedEntryCount() const {
+     return mainland_to_overseas.TotalEntryCount() +
+            overseas_to_mainland.TotalEntryCount();
+@@ -87,6 +138,10 @@ struct CommunityGeoSiteSnapshot {
+ // published 2026-11-28T01:18:08Z, sha256 ff32ecaf...).
+ const CommunityGeoSiteSnapshot& BundledCommunityGeoSiteSnapshot();
+ 
++// Populates overseas_category_hosts and mainland_category_domains from a
++// snapshot's admitted whole-set inventories when restoring legacy caches.
++void PopulateDefaultCategoryProjections(CommunityGeoSiteSnapshot* snapshot);
++
+ // Validates a 14-digit UTC GeoSite release tag (YYYYMMDDHHMMSS) and enforces
+ // monotonic non-rollback progression against |high_water_tag|.
+ bool IsValidGeoSiteReleaseSuccessor(std::string_view candidate_tag,
+@@ -97,7 +152,7 @@ bool ValidateGeoSiteChecksumFile(std::string_view checksum_text,
+                                  std::string_view expected_database_sha256);
+ 
+ // Decodes an official Xray geosite.dat protobuf binary into a verified
+-// whole-set CommunityGeoSiteSnapshot without external protobuf dependencies.
++// CommunityGeoSiteSnapshot without external protobuf dependencies.
+ std::optional<CommunityGeoSiteSnapshot> DecodeOfficialGeoSiteDatabase(
+     std::span<const uint8_t> database_bytes,
+     std::string tag,
+@@ -121,6 +176,48 @@ std::optional<GcsaPortalRuleSnapshot> ParseAndVerifyGcsaPortalRules(
+     std::string_view body_sha256_hex,
+     std::string updated_at = {});
+ 
++using AutomaticDomainValidator = std::function<bool(std::string_view)>;
++
++bool IsSyntacticallyValidAutomaticRuleDomain(std::string_view host);
++
++enum class CustomRulesParseError {
++  kNone,
++  kEmpty,
++  kTooLarge,
++  kTooManyEntries,
++  kInvalidEncodingOrChar,
++  kInvalidSyntaxOrDomain,
++  kDuplicateEntry,
++};
++
++std::string_view CustomRulesParseErrorToString(CustomRulesParseError error);
++
++struct CustomImportedRuleSnapshot {
++  std::string version;
++  std::string file_name;
++  std::string updated_at;
++  AutomaticRuleSet rules;
++};
++
++struct CustomRulesParseResult {
++  bool ok = false;
++  CustomRulesParseError error = CustomRulesParseError::kNone;
++  size_t error_line = 0;
++  CustomImportedRuleSnapshot snapshot;
++};
++
++// Whole-batch parser for DEV/Alpha local .txt custom rule import:
++// - Supports blank lines and '#' comment lines
++// - Rule rows use GCSA syntax (+domain, =exact, -domain, !exact)
++// - Max 2048 rule entries (kMaxCustomImportedRuleEntries)
++// - Any malformed row, non-registrable/reserved domain, duplicate entry, or
++//   overflow rejects the ENTIRE batch and reports 1-based |error_line|.
++CustomRulesParseResult ParseCustomLocalRules(
++    std::string_view raw_text,
++    AutomaticDomainValidator domain_validator = {},
++    std::string file_name = {},
++    std::string updated_at = {});
++
+ enum class AutomaticHostRouteDecision {
+   kDirectMandatoryBypass,
+   kDirectPerSiteOriginal,
+@@ -129,21 +226,40 @@ enum class AutomaticHostRouteDecision {
+   kDirectUnmatched,
+ };
+ 
++struct AutomaticDevAlphaRuleExtensions {
++  bool admitted = false;
++  CommunityRuleScope community_scope = CommunityRuleScope::kAll;
++  std::set<OverseasCategory> overseas_categories;
++  std::set<MainlandCategory> mainland_categories;
++  bool custom_rules_enabled = false;
++  const CustomImportedRuleSnapshot* custom_snapshot = nullptr;
++};
++
+ struct MergedAutomaticRules {
+-  // Empty when zero positive proxy rules are active (all traffic stays direct).
++  // Primary serialized <aegis-link-v1:...> rule (empty when zero proxy rules
++  // are active across all enabled tiers).
+   std::string link_v1_serialized_rule;
++  // Ordered <aegis-link-v1:...> tiers for net::ProxyHostMatchingRules
++  // (0, 1, or 2 entries: base Community/GCSA tier + higher-priority DEV/Alpha
++  // custom tier whose proxy entries can override base-tier direct entries).
++  std::vector<std::string> link_v1_serialized_rules;
+   AutomaticRuleSet merged;
++  AutomaticRuleSet base_tier;
++  AutomaticRuleSet custom_tier;
+   size_t active_community_entries = 0;
+   size_t active_gcsa_entries = 0;
+-};
++  size_t active_custom_entries = 0;
+ 
+-using AutomaticDomainValidator = std::function<bool(std::string_view)>;
+-
+-bool IsSyntacticallyValidAutomaticRuleDomain(std::string_view host);
++  bool HasActiveProxyRules() const {
++    return !link_v1_serialized_rules.empty();
++  }
++};
+ 
+-// Merges Community + GCSA sources with per-site "使用原有连接" overrides and
+-// mandatory direct hosts (portal, ip.gcsa.com, ip.erjinyi.com).
+-// Note: |gcsa_snapshot| is unconditionally ignored when |signed_in| is false.
++// Merges Community + GCSA + (DEV/Alpha-only) Custom Imported rules with
++// per-site "使用原有连接" overrides and mandatory direct hosts.
++// - |gcsa_snapshot| is unconditionally ignored when |signed_in| is false.
++// - |extensions| (per-category narrowing and custom local rules) are
++//   unconditionally ignored when |extensions.admitted| is false (Beta/Release).
+ MergedAutomaticRules MergeAutomaticRuleSources(
+     NetworkRegion effective_region,
+     bool community_enabled,
+@@ -153,7 +269,8 @@ MergedAutomaticRules MergeAutomaticRuleSources(
+     const GcsaPortalRuleSnapshot* gcsa_snapshot,
+     const std::set<std::string>& original_connection_sites,
+     std::string_view portal_host,
+-    AutomaticDomainValidator domain_validator = {});
++    AutomaticDomainValidator domain_validator = {},
++    const AutomaticDevAlphaRuleExtensions& extensions = {});
+ 
+ AutomaticHostRouteDecision EvaluateAutomaticHostRoute(
+     std::string_view host,
+diff --git a/components/aegis_access/access_automatic_rule_engine_test.cc b/components/aegis_access/access_automatic_rule_engine_test.cc
+index 2cfeab5feda8157c5bc15b84419fa8f263bdd221..0f424774b4a30df95834f1fc7695228fb703703c 100644
+--- a/components/aegis_access/access_automatic_rule_engine_test.cc
++++ b/components/aegis_access/access_automatic_rule_engine_test.cc
+@@ -265,6 +265,182 @@ void TestGeoSiteProtobufWireDecoderAndMonotonicReleaseGuard() {
+   Require(decoded->overseas_to_mainland.proxy_domains.size() == 1 &&
+               decoded->overseas_to_mainland.proxy_domains[0] == "douban.com",
+           "decoded DOUBAN domain must match");
++  Require(decoded->mainland_category_domains
++                  .at(aegis_access::MainlandCategory::kDouban)
++                  .size() == 1,
++          "decoded DOUBAN category projection must match");
++}
++
++void TestDevAlphaCategoriesCustomImportAndBetaFailClosedGate() {
++  using aegis_access::AllMainlandCategories;
++  using aegis_access::AllOverseasCategories;
++  using aegis_access::AutomaticDevAlphaRuleExtensions;
++  using aegis_access::AutomaticHostRouteDecision;
++  using aegis_access::BundledCommunityGeoSiteSnapshot;
++  using aegis_access::CommunityRuleScope;
++  using aegis_access::CustomRulesParseError;
++  using aegis_access::EvaluateAutomaticHostRoute;
++  using aegis_access::MainlandCategory;
++  using aegis_access::MergeAutomaticRuleSources;
++  using aegis_access::NetworkRegion;
++  using aegis_access::OverseasCategory;
++  using aegis_access::ParseAndVerifyGcsaPortalRules;
++  using aegis_access::ParseCustomLocalRules;
++
++  const auto& bundled = BundledCommunityGeoSiteSnapshot();
++  Require(bundled.overseas_category_hosts.size() ==
++              AllOverseasCategories().size(),
++          "all 8 overseas categories must be populated in bundled snapshot");
++  Require(bundled.mainland_category_domains.size() ==
++              AllMainlandCategories().size(),
++          "both DOUBAN and MEITUAN Mainland categories must be populated");
++
++  // 1) Custom local .txt parser: comments/CRLF/uppercase allowed, malformed or
++  //    >2048 rows reject ENTIRE batch with exact 1-based line number.
++  const auto bad_line = ParseCustomLocalRules(
++      "# local comment\r\n+custom-ok.org\r\ninvalid-without-prefix.com\r\n");
++  Require(!bad_line.ok &&
++              bad_line.error == CustomRulesParseError::kInvalidSyntaxOrDomain &&
++              bad_line.error_line == 3,
++          "any malformed row must reject whole custom import batch at line 3");
++
++  const auto dup_line =
++      ParseCustomLocalRules("+dup.example.org\n+DUP.example.org\n");
++  Require(!dup_line.ok &&
++              dup_line.error == CustomRulesParseError::kDuplicateEntry &&
++              dup_line.error_line == 2,
++          "duplicate custom rule entry must reject whole batch");
++
++  std::string overflow_txt;
++  for (size_t i = 0; i < 2049; ++i) {
++    overflow_txt += "+host-" + std::to_string(i) + ".custom-limit.org\n";
++  }
++  const auto too_many = ParseCustomLocalRules(overflow_txt);
++  Require(!too_many.ok &&
++              too_many.error == CustomRulesParseError::kTooManyEntries &&
++              too_many.error_line == 2049,
++          ">2048 custom rules must reject whole batch");
++
++  const auto valid_custom = ParseCustomLocalRules(
++      "# DEV/Alpha custom local rules\n"
++      "+wikipedia.org\n"
++      "=dl.google.com\n"
++      "-github.com\n"
++      "!raw.githubusercontent.com\n",
++      {}, "/Users/alice/Desktop/my-rules.txt", "2026-12-08T03:00:00Z");
++  Require(valid_custom.ok && valid_custom.snapshot.file_name == "my-rules.txt" &&
++              valid_custom.snapshot.rules.TotalEntryCount() == 4,
++          "valid custom rules must parse and strip local directory path");
++
++  // GCSA rules have -wikipedia.org (Layer 8 DIRECT) and +gcsa-net.org (Layer 9 PROXY).
++  const std::string gcsa_body = "+gcsa-net.org\n-wikipedia.org\n";
++  const std::string gcsa_sha =
++      "4ee74713ca3bf4a8d28ca8b45463ca4c05c4fc5c4ca7c4f24b7561ee73307c33";
++  // Compute or use custom validator-independent GCSA fixture from previous test:
++  const std::string gcsa_fixture_body =
++      "+gcsa-only.org\n-wikipedia.org\n=exact.gcsa.net\n!api.gcsa-only.org\n";
++  const std::string gcsa_fixture_sha =
++      "93cffbfff3bbfea212682e2193928e04b8909130a15d8f34e4fa421f01ef24d7";
++  (void)gcsa_body;
++  (void)gcsa_sha;
++  const auto gcsa = ParseAndVerifyGcsaPortalRules(
++      "v1-" + gcsa_fixture_sha, gcsa_fixture_body, gcsa_fixture_sha);
++  Require(gcsa.has_value(), "GCSA fixture must parse");
++
++  // 2) On DEV/Alpha (admitted = true):
++  //    - Community narrowed to AI + DEV categories only (so ChatGPT & GitHub
++  //      are in Community category scope, whereas NYTimes / YouTube are NOT)
++  //    - Layer 7 Custom DIRECT (-github.com) overrides Community DEV PROXY
++  //    - Layer 7 Custom PROXY (+wikipedia.org, =dl.google.com) overrides Layer 8
++  //      GCSA DIRECT (-wikipedia.org) and Community GFWLIST-CN-EXCLUDE
++  //      (-dl.google.com)!
++  //    - Layer 3 Per-site "使用原有连接" (en.wikipedia.org) overrides Layer 7
++  //      Custom PROXY (+wikipedia.org)!
++  AutomaticDevAlphaRuleExtensions dev_alpha_ext;
++  dev_alpha_ext.admitted = true;
++  dev_alpha_ext.community_scope = CommunityRuleScope::kCategories;
++  dev_alpha_ext.overseas_categories = {OverseasCategory::kAi,
++                                       OverseasCategory::kDevelopment};
++  dev_alpha_ext.mainland_categories = {MainlandCategory::kDouban};
++  dev_alpha_ext.custom_rules_enabled = true;
++  dev_alpha_ext.custom_snapshot = &valid_custom.snapshot;
++
++  const std::set<std::string> orig_sites = {"en.wikipedia.org"};
++  const auto dev_cn = MergeAutomaticRuleSources(
++      NetworkRegion::kMainlandChina, /*community_enabled=*/true, bundled,
++      /*gcsa_enabled=*/true, /*signed_in=*/true, &*gcsa, orig_sites,
++      "link.gcsa.com", {}, dev_alpha_ext);
++  Require(dev_cn.link_v1_serialized_rules.size() == 2,
++          "DEV/Alpha with base + custom proxy rules must emit 2 link-v1 tiers");
++  // Selected category AI (chatgpt.com) accelerates; unselected NEWS (www.nytimes.com)
++  // and whole-set non-projected domain (bbc.co.uk) stay direct!
++  Require(EvaluateAutomaticHostRoute("chatgpt.com", "link.gcsa.com", orig_sites,
++                                     dev_cn) ==
++              AutomaticHostRouteDecision::kProxyRule,
++          "selected AI category host chatgpt.com must accelerate");
++  Require(EvaluateAutomaticHostRoute("www.nytimes.com", "link.gcsa.com",
++                                     orig_sites, dev_cn) ==
++              AutomaticHostRouteDecision::kDirectUnmatched,
++          "unselected NEWS category host www.nytimes.com must stay direct");
++  Require(EvaluateAutomaticHostRoute("bbc.co.uk", "link.gcsa.com", orig_sites,
++                                     dev_cn) ==
++              AutomaticHostRouteDecision::kDirectUnmatched,
++          "non-projected whole-set domain must stay direct in category scope");
++  // Layer 7 Custom DIRECT (-github.com) overrides selected DEV category!
++  Require(EvaluateAutomaticHostRoute("github.com", "link.gcsa.com", orig_sites,
++                                     dev_cn) ==
++              AutomaticHostRouteDecision::kDirectRule,
++          "Layer 7 custom DIRECT (-github.com) must override Community DEV");
++  // Layer 7 Custom PROXY (+wikipedia.org, =dl.google.com) overrides Layer 8
++  // GCSA DIRECT (-wikipedia.org) and Community DIRECT (-dl.google.com)!
++  Require(EvaluateAutomaticHostRoute("zh.wikipedia.org", "link.gcsa.com",
++                                     orig_sites, dev_cn) ==
++              AutomaticHostRouteDecision::kProxyRule,
++          "Layer 7 custom PROXY (+wikipedia.org) must override GCSA DIRECT");
++  Require(EvaluateAutomaticHostRoute("dl.google.com", "link.gcsa.com",
++                                     orig_sites, dev_cn) ==
++              AutomaticHostRouteDecision::kProxyRule,
++          "Layer 7 custom exact PROXY (=dl.google.com) must override Community exclusion");
++  // Layer 3 Per-site "使用原有连接" overrides Layer 7 Custom PROXY!
++  Require(EvaluateAutomaticHostRoute("en.wikipedia.org", "link.gcsa.com",
++                                     orig_sites, dev_cn) ==
++              AutomaticHostRouteDecision::kDirectPerSiteOriginal,
++          "Layer 3 per-site original must override Layer 7 custom PROXY");
++
++  // Outside Mainland China with Mainland category = DOUBAN only:
++  // douban.com accelerates, meituan.com stays direct.
++  const auto dev_non_cn = MergeAutomaticRuleSources(
++      NetworkRegion::kOutsideMainlandChina, /*community_enabled=*/true, bundled,
++      /*gcsa_enabled=*/false, /*signed_in=*/false, nullptr, {}, "link.gcsa.com",
++      {}, dev_alpha_ext);
++  Require(EvaluateAutomaticHostRoute("www.douban.com", "link.gcsa.com", {},
++                                     dev_non_cn) ==
++              AutomaticHostRouteDecision::kProxyRule,
++          "selected DOUBAN Mainland category must accelerate outside CN");
++  Require(EvaluateAutomaticHostRoute("meituan.com", "link.gcsa.com", {},
++                                     dev_non_cn) ==
++              AutomaticHostRouteDecision::kDirectUnmatched,
++          "unselected MEITUAN Mainland category must stay direct outside CN");
++
++  // 3) On Beta/Release (admitted = false): stored category scope and custom
++  //    imported rules MUST be completely ignored!
++  AutomaticDevAlphaRuleExtensions beta_ext = dev_alpha_ext;
++  beta_ext.admitted = false;
++  const auto beta_cn = MergeAutomaticRuleSources(
++      NetworkRegion::kMainlandChina, /*community_enabled=*/true, bundled,
++      /*gcsa_enabled=*/true, /*signed_in=*/true, &*gcsa, {}, "link.gcsa.com",
++      {}, beta_ext);
++  Require(beta_cn.active_custom_entries == 0 &&
++              beta_cn.link_v1_serialized_rules.size() == 1,
++          "Beta must ignore custom rules and emit single whole-set tier");
++  Require(EvaluateAutomaticHostRoute("www.nytimes.com", "link.gcsa.com", {},
++                                     beta_cn) ==
++              AutomaticHostRouteDecision::kProxyRule,
++          "Beta must ignore category narrowing and use whole-set Community");
++  Require(EvaluateAutomaticHostRoute("zh.wikipedia.org", "link.gcsa.com", {},
++                                     beta_cn) ==
++              AutomaticHostRouteDecision::kDirectRule,
++          "Beta must ignore custom +wikipedia.org so GCSA -wikipedia.org wins");
+ }
+ 
+ }  // namespace
+@@ -274,6 +450,7 @@ int main() {
+   TestBundledGeoSiteAndCrossRegionRouting();
+   TestDualSourcePrecedenceAndGcsaDigestAndSignOutGate();
+   TestGeoSiteProtobufWireDecoderAndMonotonicReleaseGuard();
++  TestDevAlphaCategoriesCustomImportAndBetaFailClosedGate();
+   std::cout << "PASS access_automatic_rule_engine_test\n";
+   return 0;
+ }
+diff --git a/components/aegis_access/access_options_capability.h b/components/aegis_access/access_options_capability.h
+index 84aba9b0674b3c9ed95cb7264ed85a3230b572e5..921b121466f1670c2b5dde906604279227932a19 100644
+--- a/components/aegis_access/access_options_capability.h
++++ b/components/aegis_access/access_options_capability.h
+@@ -123,5 +123,22 @@ inline bool CanUseAccountAccelerationInBeta(const AccessBuildIdentity& identity,
+   }
+   return false;
+ }
++
++// Automatic-mode per-category Community selection and local custom .txt rule
++// import are restricted strictly to DEV and Alpha builds; Beta and
++// Stable/Release builds fail closed (hiding UI and ignoring stored settings).
++inline bool CanUseAutomaticCategoriesAndCustomRules(
++    const AccessBuildIdentity& identity,
++    bool dev_local_node_allowed) {
++  if (!CanUseAccountAccelerationInBeta(identity, dev_local_node_allowed)) {
++    return false;
++  }
++  if (identity.channel == ChannelNamespace::kBeta ||
++      identity.product == AccessProductChannel::kBeta) {
++    return false;
++  }
++  return identity.channel == ChannelNamespace::kDev ||
++         identity.channel == ChannelNamespace::kAlpha;
++}
+ }  // namespace aegis_access
+ #endif
+diff --git a/components/aegis_access/access_options_capability_test.cc b/components/aegis_access/access_options_capability_test.cc
+index a0dc2685f6f7bac9e26f240688ec231f80eea8a1..b248eb76a3c3aae21c5875cac38c42324f3307a2 100644
+--- a/components/aegis_access/access_options_capability_test.cc
++++ b/components/aegis_access/access_options_capability_test.cc
+@@ -76,6 +76,16 @@ int main() {
+                                                    dev_local_allowed) ==
+                    beta_rollout_expected);
+             ++checks;
++            const bool dev_alpha_extensions_expected =
++                beta_rollout_expected &&
++                product != AccessProductChannel::kBeta &&
++                identity.channel != ChannelNamespace::kBeta &&
++                (identity.channel == ChannelNamespace::kDev ||
++                 identity.channel == ChannelNamespace::kAlpha);
++            assert(CanUseAutomaticCategoriesAndCustomRules(identity,
++                                                           dev_local_allowed) ==
++                   dev_alpha_extensions_expected);
++            ++checks;
+           }
+           if (product == AccessProductChannel::kUnknown) {
+             const auto expected = browser == BrowserReleaseChannel::kUnknown &&
+-- 
+2.54.0 (Apple Git-157)
+

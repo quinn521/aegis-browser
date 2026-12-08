@@ -1,0 +1,62 @@
+From 7c9d281551ace5b53c7bbe00894214839ad5eb41 Mon Sep 17 00:00:00 2001
+From: Aegis Browser <dev@localhost>
+Date: Tue, 8 Dec 2026 11:19:01 +0800
+Subject: [PATCH] feat(access): align DEV/Alpha automatic rule extensions
+ channel capability
+
+---
+ .../aegis_access/access_options_capability.h    | 17 +++++++++++++++++
+ .../access_options_capability_test.cc           | 10 ++++++++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/components/aegis_access/access_options_capability.h b/components/aegis_access/access_options_capability.h
+index 84aba9b0674b3c9ed95cb7264ed85a3230b572e5..921b121466f1670c2b5dde906604279227932a19 100644
+--- a/components/aegis_access/access_options_capability.h
++++ b/components/aegis_access/access_options_capability.h
+@@ -123,5 +123,22 @@ inline bool CanUseAccountAccelerationInBeta(const AccessBuildIdentity& identity,
+   }
+   return false;
+ }
++
++// Automatic-mode per-category Community selection and local custom .txt rule
++// import are restricted strictly to DEV and Alpha builds; Beta and
++// Stable/Release builds fail closed (hiding UI and ignoring stored settings).
++inline bool CanUseAutomaticCategoriesAndCustomRules(
++    const AccessBuildIdentity& identity,
++    bool dev_local_node_allowed) {
++  if (!CanUseAccountAccelerationInBeta(identity, dev_local_node_allowed)) {
++    return false;
++  }
++  if (identity.channel == ChannelNamespace::kBeta ||
++      identity.product == AccessProductChannel::kBeta) {
++    return false;
++  }
++  return identity.channel == ChannelNamespace::kDev ||
++         identity.channel == ChannelNamespace::kAlpha;
++}
+ }  // namespace aegis_access
+ #endif
+diff --git a/components/aegis_access/access_options_capability_test.cc b/components/aegis_access/access_options_capability_test.cc
+index a0dc2685f6f7bac9e26f240688ec231f80eea8a1..b248eb76a3c3aae21c5875cac38c42324f3307a2 100644
+--- a/components/aegis_access/access_options_capability_test.cc
++++ b/components/aegis_access/access_options_capability_test.cc
+@@ -76,6 +76,16 @@ int main() {
+                                                    dev_local_allowed) ==
+                    beta_rollout_expected);
+             ++checks;
++            const bool dev_alpha_extensions_expected =
++                beta_rollout_expected &&
++                product != AccessProductChannel::kBeta &&
++                identity.channel != ChannelNamespace::kBeta &&
++                (identity.channel == ChannelNamespace::kDev ||
++                 identity.channel == ChannelNamespace::kAlpha);
++            assert(CanUseAutomaticCategoriesAndCustomRules(identity,
++                                                           dev_local_allowed) ==
++                   dev_alpha_extensions_expected);
++            ++checks;
+           }
+           if (product == AccessProductChannel::kUnknown) {
+             const auto expected = browser == BrowserReleaseChannel::kUnknown &&
+-- 
+2.54.0 (Apple Git-157)
+

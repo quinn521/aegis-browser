@@ -180,15 +180,37 @@
           </div>
           <p id="accelRegionStatus" class="accel-meta" role="status"></p>
           <div class="rule-sources">
-            <div class="rule-source-card">
-              <label class="rule-toggle-row">
-                <span>
-                  <strong id="ruleCommunityTitle"></strong>
-                  <small id="ruleCommunityMeta"></small>
-                </span>
-                <input type="checkbox" id="ruleCommunityEnabled" />
-              </label>
-              <button type="button" class="settings-action" id="ruleCommunityRefresh"></button>
+            <div class="rule-source-card stacked">
+              <div class="rule-card-head">
+                <label class="rule-toggle-row">
+                  <span>
+                    <strong id="ruleCommunityTitle"></strong>
+                    <small id="ruleCommunityMeta"></small>
+                  </span>
+                  <input type="checkbox" id="ruleCommunityEnabled" />
+                </label>
+                <button type="button" class="settings-action" id="ruleCommunityRefresh"></button>
+              </div>
+              <div id="ruleCommunityScopeBox" class="rule-scope-box" hidden>
+                <label class="rule-scope-select">
+                  <span id="ruleCommunityScopeLabel"></span>
+                  <select class="aegis-select" id="ruleCommunityScope"></select>
+                </label>
+                <div id="ruleOverseasCategories" class="rule-category-grid" hidden>
+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasVIDEO" /><span id="catLabelOverseasVIDEO"></span></label>
+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasAI" /><span id="catLabelOverseasAI"></span></label>
+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasWEB" /><span id="catLabelOverseasWEB"></span></label>
+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasSOCIAL" /><span id="catLabelOverseasSOCIAL"></span></label>
+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasNEWS" /><span id="catLabelOverseasNEWS"></span></label>
+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasDEV" /><span id="catLabelOverseasDEV"></span></label>
+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasREFERENCE" /><span id="catLabelOverseasREFERENCE"></span></label>
+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasCLOUD" /><span id="catLabelOverseasCLOUD"></span></label>
+                </div>
+                <div id="ruleMainlandCategories" class="rule-category-grid" hidden>
+                  <label class="rule-cat-item"><input type="checkbox" id="catMainlandDOUBAN" /><span id="catLabelMainlandDOUBAN"></span></label>
+                  <label class="rule-cat-item"><input type="checkbox" id="catMainlandMEITUAN" /><span id="catLabelMainlandMEITUAN"></span></label>
+                </div>
+              </div>
             </div>
             <div class="rule-source-card">
               <label class="rule-toggle-row">
@@ -199,6 +221,25 @@
                 <input type="checkbox" id="ruleGcsaEnabled" />
               </label>
               <button type="button" class="settings-action" id="ruleGcsaRefresh"></button>
+            </div>
+            <div id="ruleCustomCard" class="rule-source-card stacked" hidden>
+              <div class="rule-card-head">
+                <label class="rule-toggle-row">
+                  <span>
+                    <strong id="ruleCustomTitle"></strong>
+                    <small id="ruleCustomMeta"></small>
+                  </span>
+                  <input type="checkbox" id="ruleCustomEnabled" />
+                </label>
+                <div class="rule-custom-actions">
+                  <label class="settings-action file-action" id="ruleCustomImportLabel">
+                    <span id="ruleCustomImportText"></span>
+                    <input type="file" id="ruleCustomFile" accept=".txt,text/plain" hidden />
+                  </label>
+                  <button type="button" class="settings-action" id="ruleCustomClear" hidden></button>
+                </div>
+              </div>
+              <small id="ruleCustomError" class="rule-error" role="alert" hidden></small>
             </div>
           </div>
         </div>

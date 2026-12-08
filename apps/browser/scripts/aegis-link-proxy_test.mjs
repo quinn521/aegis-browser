@@ -336,3 +336,281 @@ test("macOS 网站加速面板：支持手动/自动/全局、网络环境与社
   assert.equal(modes.value, "manual");
   assert.equal(fields.get("accelSwitchManual").hidden, true);
 });
+
+test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 隐藏并禁用", async (t) => {
+  const overseasIds = ["VIDEO", "AI", "WEB", "SOCIAL", "NEWS", "DEV", "REFERENCE", "CLOUD"];
+  const mainlandIds = ["DOUBAN", "MEITUAN"];
+  const ids = [
+    "websiteAcceleration",
+    "accelMode",
+    "accelModeLabel",
+    "accelAutoControls",
+    "accelRegionLabel",
+    "accelRegion",
+    "accelRefreshRegion",
+    "accelRegionStatus",
+    "ruleCommunityTitle",
+    "ruleCommunityMeta",
+    "ruleCommunityEnabled",
+    "ruleCommunityRefresh",
+    "ruleCommunityScopeBox",
+    "ruleCommunityScopeLabel",
+    "ruleCommunityScope",
+    "ruleOverseasCategories",
+    "ruleMainlandCategories",
+    "ruleGcsaTitle",
+    "ruleGcsaMeta",
+    "ruleGcsaEnabled",
+    "ruleGcsaRefresh",
+    "ruleCustomCard",
+    "ruleCustomTitle",
+    "ruleCustomMeta",
+    "ruleCustomEnabled",
+    "ruleCustomImportText",
+    "ruleCustomFile",
+    "ruleCustomClear",
+    "ruleCustomError",
+    "accelState",
+    "accelSwitchManual",
+    "accelHint",
+    ...overseasIds.flatMap((id) => ["catOverseas" + id, "catLabelOverseas" + id]),
+    ...mainlandIds.flatMap((id) => ["catMainland" + id, "catLabelMainland" + id]),
+  ];
+  const fields = new Map(ids.map((id) => [id, { dataset: {}, hidden: false }]));
+  for (const selId of ["accelMode", "accelRegion", "ruleCommunityScope"]) {
+    const sel = fields.get(selId);
+    sel.options = [];
+    sel.replaceChildren = (...options) => {
+      sel.options = options;
+      sel.value = options[0]?.value ?? "";
+    };
+  }
+  globalThis.document = { addEventListener() {}, hidden: false };
+  globalThis.Option = class {
+    constructor(text, value) {
+      Object.assign(this, { text, value, disabled: false });
+    }
+  };
+  const requests = [];
+  const root = { querySelector: (selector) => fields.get(selector.slice(1)) };
+  const lifecycle = new AbortController();
+  const panel = websiteAccelerationPanel(root, lifecycle.signal, (method, input) => {
+    assert.equal(method, "websiteAcceleration");
+    const { promise, resolve } = Promise.withResolvers();
+    requests.push({ input, resolve });
+    return promise;
+  }, true);
+  t.after(() => {
+    lifecycle.abort();
+    delete globalThis.document;
+    delete globalThis.Option;
+  });
+  const answer = async (data) => {
+    const { input, resolve } = requests.shift();
+    resolve(data);
+    await Promise.resolve();
+    return input;
+  };
+
+  // 1) Beta 渠道 (devAlphaExtensions: false)：隐藏按分类与本地导入卡片。
+  panel(true);
+  await answer({
+    account: "acct-beta",
+    mode: "auto",
+    automaticSupported: true,
+    devAlphaExtensions: false,
+    status: "ready",
+    regionChoice: "cn",
+    effectiveRegion: "cn",
+    communityRules: { enabled: true, count: 4474, version: "20261128011702" },
+    gcsaRules: { enabled: true, available: true, count: 64, version: "v1-93cffbff" },
+  });
+  assert.equal(fields.get("ruleCommunityScopeBox").hidden, true);
+  assert.equal(fields.get("ruleCustomCard").hidden, true);
+  assert.equal(fields.get("ruleOverseasCategories").hidden, true);
+  assert.equal(fields.get("ruleMainlandCategories").hidden, true);
+
+  // 2) DEV/Alpha 渠道 (devAlphaExtensions: true)：展示按分类与本地导入控件。
+  const scopeSelect = fields.get("ruleCommunityScope");
+  scopeSelect.value = "categories";
+  scopeSelect.onchange();
+  assert.deepEqual(await answer({
+    account: "acct-dev",
+    mode: "auto",
+    automaticSupported: true,
+    devAlphaExtensions: true,
+    status: "ready",
+    regionChoice: "cn",
+    effectiveRegion: "cn",
+    communityRules: {
+      enabled: true,
+      scope: "categories",
+      overseasCategories: ["AI", "DEV"],
+      mainlandCategories: ["DOUBAN"],
+      count: 44,
+      version: "20261128011702",
+    },
+    gcsaRules: { enabled: true, available: true, count: 64, version: "v1-93cffbff" },
+    customRules: { available: true, hasSnapshot: false, enabled: false, count: 0, errorCode: "", errorLine: 0 },
+  }), { communityScope: "categories" });
+  assert.equal(fields.get("ruleCommunityScopeBox").hidden, false);
+  assert.equal(fields.get("ruleOverseasCategories").hidden, false);
+  assert.equal(fields.get("ruleMainlandCategories").hidden, true);
+  assert.equal(fields.get("catOverseasAI").checked, true);
+  assert.equal(fields.get("catOverseasNEWS").checked, false);
+  assert.equal(fields.get("ruleCustomCard").hidden, false);
+  assert.equal(fields.get("ruleCustomEnabled").disabled, true);
+  assert.match(fields.get("ruleCustomMeta").textContent, /仅存本机不上传/);
+
+  // 勾选海外分类 NEWS，以及大陆以外方向下切换大陆分类 MEITUAN。
+  fields.get("catOverseasNEWS").checked = true;
+  fields.get("catOverseasNEWS").onchange();
+  assert.deepEqual(await answer({
+    account: "acct-dev",
+    mode: "auto",
+    automaticSupported: true,
+    devAlphaExtensions: true,
+    status: "ready",
+    regionChoice: "non_cn",
+    effectiveRegion: "non_cn",
+    communityRules: {
+      enabled: true,
+      scope: "categories",
+      overseasCategories: ["AI", "NEWS", "DEV"],
+      mainlandCategories: ["DOUBAN"],
+      count: 3,
+      version: "20261128011702",
+    },
+    gcsaRules: { enabled: false, available: true, count: 0 },
+    customRules: { available: true, hasSnapshot: false, enabled: false, count: 0 },
+  }), { overseasCategories: ["AI", "NEWS", "DEV"] });
+  assert.equal(fields.get("ruleOverseasCategories").hidden, true);
+  assert.equal(fields.get("ruleMainlandCategories").hidden, false);
+
+  fields.get("catMainlandMEITUAN").checked = true;
+  fields.get("catMainlandMEITUAN").onchange();
+  assert.deepEqual(await answer({
+    account: "acct-dev",
+    mode: "auto",
+    automaticSupported: true,
+    devAlphaExtensions: true,
+    status: "ready",
+    regionChoice: "non_cn",
+    effectiveRegion: "non_cn",
+    communityRules: {
+      enabled: true,
+      scope: "categories",
+      overseasCategories: ["AI", "NEWS", "DEV"],
+      mainlandCategories: ["DOUBAN", "MEITUAN"],
+      count: 22,
+    },
+    gcsaRules: { enabled: false, available: true, count: 0 },
+    customRules: { available: true, hasSnapshot: false, enabled: false, count: 0 },
+  }), { mainlandCategories: ["DOUBAN", "MEITUAN"] });
+
+  // 3) 本地 .txt 文件导入：超大文件前端即拦截，整批错误精确显示行号，合法导入与清除闭环。
+  const customFile = fields.get("ruleCustomFile");
+  customFile.files = [{ name: "huge.txt", size: 300 * 1024, async text() { return ""; } }];
+  await customFile.onchange();
+  assert.equal(requests.length, 0);
+  assert.equal(fields.get("ruleCustomError").hidden, false);
+  assert.match(fields.get("ruleCustomError").textContent, /256 KiB/);
+
+  for (const [code, line, pattern] of [
+    ["too_many_entries", 2049, /2048/],
+    ["duplicate_entry", 4, /第 4 行.*重复/],
+    ["empty", 0, /未找到有效规则行/],
+    ["invalid_char", 2, /第 2 行.*非法/],
+    ["invalid_syntax_or_domain", 3, /第 3 行.*语法或域名/],
+  ]) {
+    customFile.files = [{ name: "bad.txt", size: 32, async text() { return "bad"; } }];
+    const p = customFile.onchange();
+    await Promise.resolve();
+    await answer({
+      account: "acct-dev",
+      mode: "auto",
+      automaticSupported: true,
+      devAlphaExtensions: true,
+      status: "ready",
+      regionChoice: "cn",
+      effectiveRegion: "cn",
+      communityRules: { enabled: true, scope: "all", count: 4474 },
+      gcsaRules: { enabled: false, available: true, count: 0 },
+      customRules: { available: true, hasSnapshot: false, enabled: false, count: 0, errorCode: code, errorLine: line },
+    });
+    await p;
+    assert.equal(fields.get("ruleCustomError").hidden, false);
+    assert.match(fields.get("ruleCustomError").textContent, pattern);
+  }
+
+  customFile.files = [{
+    name: "my-rules.txt",
+    size: 48,
+    async text() { return "# comment\n+wikipedia.org\n-github.com\n"; },
+  }];
+  const importPromise = customFile.onchange();
+  await Promise.resolve();
+  assert.deepEqual(await answer({
+    account: "acct-dev",
+    mode: "auto",
+    automaticSupported: true,
+    devAlphaExtensions: true,
+    status: "ready",
+    regionChoice: "cn",
+    effectiveRegion: "cn",
+    communityRules: { enabled: true, scope: "all", count: 4474 },
+    gcsaRules: { enabled: false, available: true, count: 0 },
+    customRules: {
+      available: true,
+      hasSnapshot: true,
+      enabled: true,
+      count: 2,
+      fileName: "my-rules.txt",
+      version: "local-a1b2c3d4",
+      updatedAt: "2026-12-08T03:00:00Z",
+      errorCode: "",
+      errorLine: 0,
+    },
+  }), {
+    importCustomRules: {
+      fileName: "my-rules.txt",
+      content: "# comment\n+wikipedia.org\n-github.com\n",
+    },
+  });
+  await importPromise;
+  assert.equal(fields.get("ruleCustomError").hidden, true);
+  assert.equal(fields.get("ruleCustomEnabled").disabled, false);
+  assert.equal(fields.get("ruleCustomEnabled").checked, true);
+  assert.equal(fields.get("ruleCustomClear").hidden, false);
+  assert.match(fields.get("ruleCustomMeta").textContent, /2 条规则 · my-rules\.txt/);
+
+  fields.get("ruleCustomEnabled").checked = false;
+  fields.get("ruleCustomEnabled").onchange();
+  assert.deepEqual(await answer({
+    account: "acct-dev",
+    mode: "auto",
+    automaticSupported: true,
+    devAlphaExtensions: true,
+    status: "ready",
+    regionChoice: "cn",
+    effectiveRegion: "cn",
+    communityRules: { enabled: true, scope: "all", count: 4474 },
+    gcsaRules: { enabled: false, available: true, count: 0 },
+    customRules: { available: true, hasSnapshot: true, enabled: false, count: 2, fileName: "my-rules.txt" },
+  }), { customRulesEnabled: false });
+
+  fields.get("ruleCustomClear").onclick();
+  assert.deepEqual(await answer({
+    account: "acct-dev",
+    mode: "auto",
+    automaticSupported: true,
+    devAlphaExtensions: true,
+    status: "ready",
+    regionChoice: "cn",
+    effectiveRegion: "cn",
+    communityRules: { enabled: true, scope: "all", count: 4474 },
+    gcsaRules: { enabled: false, available: true, count: 0 },
+    customRules: { available: true, hasSnapshot: false, enabled: false, count: 0 },
+  }), { clearCustomRules: true });
+  assert.equal(fields.get("ruleCustomClear").hidden, true);
+});

@@ -168,13 +168,15 @@ network::mojom::CustomProxyConfigPtr BuildGlobalCustomProxyConfig(
 
 network::mojom::CustomProxyConfigPtr BuildAutomaticCustomProxyConfig(
     const AccessLocalCoreReady* ready_endpoint,
-    const std::string& link_v1_rule) {
-  if (link_v1_rule.empty()) {
+    const std::vector<std::string>& link_v1_rules) {
+  if (link_v1_rules.empty()) {
     return nullptr;
   }
   net::ProxyHostMatchingRules matching;
-  if (!matching.AddRuleFromString(link_v1_rule)) {
-    return nullptr;
+  for (const std::string& rule : link_v1_rules) {
+    if (!matching.AddRuleFromString(rule)) {
+      return nullptr;
+    }
   }
 
   auto config = network::mojom::CustomProxyConfig::New();
@@ -302,6 +304,7 @@ AccessWebsiteAccelerationController::AccessWebsiteAccelerationController(
   net::NetworkChangeNotifier::AddNetworkChangeObserver(this);
   if (!profile_->IsOffTheRecord()) {
     RestoreCachedCommunityRules();
+    RestoreLocalCustomRules();
     if (auto* prefs = profile_->GetPrefs()) {
       pref_registrar_.Init(prefs);
       for (const char* pref_name : {
@@ -311,6 +314,10 @@ AccessWebsiteAccelerationController::AccessWebsiteAccelerationController(
                aegis::prefs::kWebsiteAccelerationManualRegion,
                aegis::prefs::kWebsiteAccelerationCommunityRulesEnabled,
                aegis::prefs::kWebsiteAccelerationGcsaRulesEnabled,
+               aegis::prefs::kWebsiteAccelerationCommunityScope,
+               aegis::prefs::kWebsiteAccelerationOverseasCategories,
+               aegis::prefs::kWebsiteAccelerationMainlandCategories,
+               aegis::prefs::kWebsiteAccelerationCustomRulesEnabled,
                proxy_config::prefs::kProxy,
            }) {
         if (prefs->FindPreference(pref_name)) {
@@ -574,6 +581,248 @@ void AccessWebsiteAccelerationController::RefreshGcsaRules() {
   aegis::link::RequestAccountGcsaRulesRefresh(profile_);
 }
 
+bool AccessWebsiteAccelerationController::IsDevAlphaExtensionsAdmitted() const {
+  if (profile_->IsOffTheRecord() || !IsAdmittedForBubble(profile_)) {
+    return false;
+  }
+  if (dev_alpha_extensions_for_testing_.has_value()) {
+    return *dev_alpha_extensions_for_testing_;
+  }
+  return CanUseAutomaticCategoriesAndCustomRulesForCurrentBuild();
+}
+
+aegis_access::CommunityRuleScope
+AccessWebsiteAccelerationController::ConfiguredCommunityScope() const {
+  if (!IsDevAlphaExtensionsAdmitted()) {
+    return aegis_access::CommunityRuleScope::kAll;
+  }
+  const auto* prefs = profile_->GetPrefs();
+  if (!prefs ||
+      !prefs->FindPreference(aegis::prefs::kWebsiteAccelerationCommunityScope)) {
+    return aegis_access::CommunityRuleScope::kAll;
+  }
+  return aegis_access::ParseCommunityRuleScope(
+             prefs->GetString(aegis::prefs::kWebsiteAccelerationCommunityScope))
+      .value_or(aegis_access::CommunityRuleScope::kAll);
+}
+
+bool AccessWebsiteAccelerationController::SetCommunityScope(
+    aegis_access::CommunityRuleScope scope) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!IsDevAlphaExtensionsAdmitted()) {
+    return false;
+  }
+  auto* prefs = profile_->GetPrefs();
+  if (!prefs ||
+      !prefs->FindPreference(aegis::prefs::kWebsiteAccelerationCommunityScope)) {
+    return false;
+  }
+  {
+    base::AutoReset<bool> guard(&updating_prefs_internally_, true);
+    prefs->SetString(
+        aegis::prefs::kWebsiteAccelerationCommunityScope,
+        std::string(aegis_access::CommunityRuleScopeToString(scope)));
+  }
+  ++state_revision_;
+  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true);
+  return true;
+}
+
+std::set<aegis_access::OverseasCategory>
+AccessWebsiteAccelerationController::SelectedOverseasCategories() const {
+  std::set<aegis_access::OverseasCategory> out;
+  if (!IsDevAlphaExtensionsAdmitted()) {
+    return out;
+  }
+  const auto* prefs = profile_->GetPrefs();
+  if (!prefs || !prefs->FindPreference(
+                    aegis::prefs::kWebsiteAccelerationOverseasCategories)) {
+    for (auto cat : aegis_access::AllOverseasCategories()) {
+      out.insert(cat);
+    }
+    return out;
+  }
+  for (const auto& v :
+       prefs->GetList(aegis::prefs::kWebsiteAccelerationOverseasCategories)) {
+    if (v.is_string()) {
+      if (const auto parsed =
+              aegis_access::ParseOverseasCategory(v.GetString())) {
+        out.insert(*parsed);
+      }
+    }
+  }
+  return out;
+}
+
+bool AccessWebsiteAccelerationController::SetSelectedOverseasCategories(
+    const std::set<aegis_access::OverseasCategory>& categories) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!IsDevAlphaExtensionsAdmitted()) {
+    return false;
+  }
+  auto* prefs = profile_->GetPrefs();
+  if (!prefs || !prefs->FindPreference(
+                    aegis::prefs::kWebsiteAccelerationOverseasCategories)) {
+    return false;
+  }
+  base::ListValue list;
+  for (auto cat : categories) {
+    list.Append(std::string(aegis_access::OverseasCategoryToString(cat)));
+  }
+  {
+    base::AutoReset<bool> guard(&updating_prefs_internally_, true);
+    prefs->SetList(aegis::prefs::kWebsiteAccelerationOverseasCategories,
+                   std::move(list));
+  }
+  ++state_revision_;
+  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true);
+  return true;
+}
+
+std::set<aegis_access::MainlandCategory>
+AccessWebsiteAccelerationController::SelectedMainlandCategories() const {
+  std::set<aegis_access::MainlandCategory> out;
+  if (!IsDevAlphaExtensionsAdmitted()) {
+    return out;
+  }
+  const auto* prefs = profile_->GetPrefs();
+  if (!prefs || !prefs->FindPreference(
+                    aegis::prefs::kWebsiteAccelerationMainlandCategories)) {
+    for (auto cat : aegis_access::AllMainlandCategories()) {
+      out.insert(cat);
+    }
+    return out;
+  }
+  for (const auto& v :
+       prefs->GetList(aegis::prefs::kWebsiteAccelerationMainlandCategories)) {
+    if (v.is_string()) {
+      if (const auto parsed =
+              aegis_access::ParseMainlandCategory(v.GetString())) {
+        out.insert(*parsed);
+      }
+    }
+  }
+  return out;
+}
+
+bool AccessWebsiteAccelerationController::SetSelectedMainlandCategories(
+    const std::set<aegis_access::MainlandCategory>& categories) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!IsDevAlphaExtensionsAdmitted()) {
+    return false;
+  }
+  auto* prefs = profile_->GetPrefs();
+  if (!prefs || !prefs->FindPreference(
+                    aegis::prefs::kWebsiteAccelerationMainlandCategories)) {
+    return false;
+  }
+  base::ListValue list;
+  for (auto cat : categories) {
+    list.Append(std::string(aegis_access::MainlandCategoryToString(cat)));
+  }
+  {
+    base::AutoReset<bool> guard(&updating_prefs_internally_, true);
+    prefs->SetList(aegis::prefs::kWebsiteAccelerationMainlandCategories,
+                   std::move(list));
+  }
+  ++state_revision_;
+  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true);
+  return true;
+}
+
+bool AccessWebsiteAccelerationController::IsCustomRulesEnabled() const {
+  if (!IsDevAlphaExtensionsAdmitted() || !custom_rules_snapshot_.has_value()) {
+    return false;
+  }
+  const auto* prefs = profile_->GetPrefs();
+  return prefs &&
+         prefs->FindPreference(
+             aegis::prefs::kWebsiteAccelerationCustomRulesEnabled) &&
+         prefs->GetBoolean(
+             aegis::prefs::kWebsiteAccelerationCustomRulesEnabled);
+}
+
+bool AccessWebsiteAccelerationController::SetCustomRulesEnabled(bool enabled) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!IsDevAlphaExtensionsAdmitted() || !custom_rules_snapshot_.has_value()) {
+    return false;
+  }
+  auto* prefs = profile_->GetPrefs();
+  if (!prefs || !prefs->FindPreference(
+                    aegis::prefs::kWebsiteAccelerationCustomRulesEnabled)) {
+    return false;
+  }
+  {
+    base::AutoReset<bool> guard(&updating_prefs_internally_, true);
+    prefs->SetBoolean(aegis::prefs::kWebsiteAccelerationCustomRulesEnabled,
+                      enabled);
+  }
+  ++state_revision_;
+  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true);
+  return true;
+}
+
+aegis_access::CustomRulesParseResult
+AccessWebsiteAccelerationController::ImportCustomLocalRules(
+    std::string_view raw_text,
+    std::string file_name) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  aegis_access::CustomRulesParseResult rejected;
+  if (!IsDevAlphaExtensionsAdmitted()) {
+    rejected.error = aegis_access::CustomRulesParseError::kInvalidSyntaxOrDomain;
+    return rejected;
+  }
+  auto parsed = aegis_access::ParseCustomLocalRules(
+      raw_text, &IsRegistrableAutomaticDomain, std::move(file_name),
+      FormatUtcIso8601Now());
+  if (!parsed.ok) {
+    last_custom_import_error_ = parsed.error;
+    last_custom_import_error_line_ = parsed.error_line;
+    ++state_revision_;
+    return parsed;
+  }
+  last_custom_import_error_ = aegis_access::CustomRulesParseError::kNone;
+  last_custom_import_error_line_ = 0;
+  custom_rules_snapshot_ = parsed.snapshot;
+  PersistLocalCustomRules(*custom_rules_snapshot_);
+  if (auto* prefs = profile_->GetPrefs();
+      prefs && prefs->FindPreference(
+                   aegis::prefs::kWebsiteAccelerationCustomRulesEnabled)) {
+    base::AutoReset<bool> guard(&updating_prefs_internally_, true);
+    prefs->SetBoolean(aegis::prefs::kWebsiteAccelerationCustomRulesEnabled,
+                      true);
+  }
+  ++state_revision_;
+  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true);
+  return parsed;
+}
+
+bool AccessWebsiteAccelerationController::ClearCustomLocalRules() {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!IsDevAlphaExtensionsAdmitted()) {
+    return false;
+  }
+  custom_rules_snapshot_.reset();
+  last_custom_import_error_ = aegis_access::CustomRulesParseError::kNone;
+  last_custom_import_error_line_ = 0;
+  if (auto* prefs = profile_->GetPrefs()) {
+    base::AutoReset<bool> guard(&updating_prefs_internally_, true);
+    if (prefs->FindPreference(
+            aegis::prefs::kWebsiteAccelerationCustomRulesLocal)) {
+      prefs->SetDict(aegis::prefs::kWebsiteAccelerationCustomRulesLocal,
+                     base::DictValue());
+    }
+    if (prefs->FindPreference(
+            aegis::prefs::kWebsiteAccelerationCustomRulesEnabled)) {
+      prefs->SetBoolean(aegis::prefs::kWebsiteAccelerationCustomRulesEnabled,
+                        false);
+    }
+  }
+  ++state_revision_;
+  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true);
+  return true;
+}
+
 void AccessWebsiteAccelerationController::StartAutomaticRegionLookupIfNeeded(
     bool force) {
   if (profile_->IsOffTheRecord() || !IsAdmittedForBubble(profile_)) {
@@ -768,9 +1017,74 @@ void AccessWebsiteAccelerationController::RestoreCachedCommunityRules() {
       candidate.overseas_to_mainland.proxy_domains.empty()) {
     return;
   }
+  aegis_access::PopulateDefaultCategoryProjections(&candidate);
   community_snapshot_ = std::move(candidate);
   community_updated_at_ =
       (updated_at && !updated_at->empty()) ? *updated_at : *published_at;
+}
+
+void AccessWebsiteAccelerationController::RestoreLocalCustomRules() {
+  const auto* prefs = profile_->GetPrefs();
+  if (!prefs ||
+      !prefs->FindPreference(
+          aegis::prefs::kWebsiteAccelerationCustomRulesLocal)) {
+    return;
+  }
+  const auto& dict =
+      prefs->GetDict(aegis::prefs::kWebsiteAccelerationCustomRulesLocal);
+  const std::string* version = dict.FindString("version");
+  if (!version || version->empty()) {
+    return;
+  }
+  aegis_access::CustomImportedRuleSnapshot snap;
+  snap.version = *version;
+  if (const std::string* fn = dict.FindString("file_name")) {
+    snap.file_name = *fn;
+  }
+  if (const std::string* ua = dict.FindString("updated_at")) {
+    snap.updated_at = *ua;
+  }
+  if (!ReadValidatedStringList(dict.FindList("proxy_domains"),
+                               &snap.rules.proxy_domains) ||
+      !ReadValidatedStringList(dict.FindList("exact_proxy_hosts"),
+                               &snap.rules.exact_proxy_hosts) ||
+      !ReadValidatedStringList(dict.FindList("direct_domains"),
+                               &snap.rules.direct_domains) ||
+      !ReadValidatedStringList(dict.FindList("exact_direct_hosts"),
+                               &snap.rules.exact_direct_hosts)) {
+    return;
+  }
+  const size_t total = snap.rules.TotalEntryCount();
+  if (total == 0 || total > aegis_access::kMaxCustomImportedRuleEntries) {
+    return;
+  }
+  custom_rules_snapshot_ = std::move(snap);
+}
+
+void AccessWebsiteAccelerationController::PersistLocalCustomRules(
+    const aegis_access::CustomImportedRuleSnapshot& snapshot) {
+  if (profile_->IsOffTheRecord()) {
+    return;
+  }
+  auto* prefs = profile_->GetPrefs();
+  if (!prefs ||
+      !prefs->FindPreference(
+          aegis::prefs::kWebsiteAccelerationCustomRulesLocal)) {
+    return;
+  }
+  base::AutoReset<bool> guard(&updating_prefs_internally_, true);
+  prefs->SetDict(
+      aegis::prefs::kWebsiteAccelerationCustomRulesLocal,
+      base::DictValue()
+          .Set("version", snapshot.version)
+          .Set("file_name", snapshot.file_name)
+          .Set("updated_at", snapshot.updated_at)
+          .Set("proxy_domains", ToListValue(snapshot.rules.proxy_domains))
+          .Set("exact_proxy_hosts",
+               ToListValue(snapshot.rules.exact_proxy_hosts))
+          .Set("direct_domains", ToListValue(snapshot.rules.direct_domains))
+          .Set("exact_direct_hosts",
+               ToListValue(snapshot.rules.exact_direct_hosts)));
 }
 
 void AccessWebsiteAccelerationController::PersistCommunityRulesSnapshot(
@@ -1029,6 +1343,13 @@ bool AccessWebsiteAccelerationController::
   filter_registrable(&decoded->mainland_to_overseas.exact_direct_hosts);
   filter_registrable(&decoded->overseas_to_mainland.proxy_domains);
   filter_registrable(&decoded->overseas_to_mainland.exact_proxy_hosts);
+  for (auto& [cat, hosts] : decoded->overseas_category_hosts) {
+    filter_registrable(&hosts);
+  }
+  for (auto& [cat, domains] : decoded->mainland_category_domains) {
+    filter_registrable(&domains);
+  }
+  aegis_access::PopulateDefaultCategoryProjections(&*decoded);
   if (decoded->mainland_to_overseas.proxy_domains.empty() ||
       decoded->overseas_to_mainland.proxy_domains.empty()) {
     return false;
@@ -1086,11 +1407,23 @@ AccessWebsiteAccelerationController::CompileAutomaticRules() const {
       !aegis::link::GetAccountCoreAccount(profile_).empty() ||
       (source && !source->account_id().empty());
   const auto gcsa = aegis::link::GetAccountGcsaRulesSnapshot(profile_);
+
+  aegis_access::AutomaticDevAlphaRuleExtensions extensions;
+  extensions.admitted = IsDevAlphaExtensionsAdmitted();
+  if (extensions.admitted) {
+    extensions.community_scope = ConfiguredCommunityScope();
+    extensions.overseas_categories = SelectedOverseasCategories();
+    extensions.mainland_categories = SelectedMainlandCategories();
+    extensions.custom_rules_enabled = IsCustomRulesEnabled();
+    extensions.custom_snapshot =
+        custom_rules_snapshot_ ? &*custom_rules_snapshot_ : nullptr;
+  }
+
   return aegis_access::MergeAutomaticRuleSources(
       EffectiveNetworkRegion(), IsCommunityRulesEnabled(), community_snapshot_,
       IsGcsaRulesEnabled(), signed_in, gcsa ? &*gcsa : nullptr,
       ReadOriginalConnectionSiteSet(), PortalCanonicalHost(),
-      &IsRegistrableAutomaticDomain);
+      &IsRegistrableAutomaticDomain, extensions);
 }
 
 bool AccessWebsiteAccelerationController::SetMode(
@@ -1364,13 +1697,13 @@ void AccessWebsiteAccelerationController::ReconcilePartitionRoute(
   } else if (!enterprise_managed &&
              effective == aegis_access::WebsiteAccelerationMode::kAutomatic) {
     const auto compiled = CompileAutomaticRules();
-    if (!compiled.link_v1_serialized_rule.empty()) {
+    if (compiled.HasActiveProxyRules()) {
       demand_node = true;
       const auto endpoint =
           (source && source->is_ready()) ? source->CurrentReadyEndpoint()
                                          : std::nullopt;
       desired_config = BuildAutomaticCustomProxyConfig(
-          endpoint ? &*endpoint : nullptr, compiled.link_v1_serialized_rule);
+          endpoint ? &*endpoint : nullptr, compiled.link_v1_serialized_rules);
     }
   }
 
@@ -1510,8 +1843,7 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
 
   if (snap.effective_mode ==
           aegis_access::WebsiteAccelerationMode::kAutomatic &&
-      !snap.enterprise_proxy_managed &&
-      !compiled.link_v1_serialized_rule.empty()) {
+      !snap.enterprise_proxy_managed && compiled.HasActiveProxyRules()) {
     const auto* source = AccessAccountNodeSource::Get(profile_);
     const bool signed_in =
         !aegis::link::GetAccountCoreAccount(profile_).empty() ||
@@ -1599,6 +1931,50 @@ base::DictValue AccessWebsiteAccelerationController::HandleWebUiAction(
   if (input.FindBool("refreshGcsaRules").value_or(false)) {
     RefreshGcsaRules();
   }
+  if (IsDevAlphaExtensionsAdmitted()) {
+    if (const std::string* scope_raw = input.FindString("communityScope")) {
+      if (const auto parsed =
+              aegis_access::ParseCommunityRuleScope(*scope_raw)) {
+        SetCommunityScope(*parsed);
+      }
+    }
+    if (const auto* ov_list = input.FindList("overseasCategories")) {
+      std::set<aegis_access::OverseasCategory> cats;
+      for (const auto& item : *ov_list) {
+        if (item.is_string()) {
+          if (const auto parsed =
+                  aegis_access::ParseOverseasCategory(item.GetString())) {
+            cats.insert(*parsed);
+          }
+        }
+      }
+      SetSelectedOverseasCategories(cats);
+    }
+    if (const auto* cn_list = input.FindList("mainlandCategories")) {
+      std::set<aegis_access::MainlandCategory> cats;
+      for (const auto& item : *cn_list) {
+        if (item.is_string()) {
+          if (const auto parsed =
+                  aegis_access::ParseMainlandCategory(item.GetString())) {
+            cats.insert(*parsed);
+          }
+        }
+      }
+      SetSelectedMainlandCategories(cats);
+    }
+    if (const auto custom_enabled = input.FindBool("customRulesEnabled")) {
+      SetCustomRulesEnabled(*custom_enabled);
+    }
+    if (const auto* import_dict = input.FindDict("importCustomRules")) {
+      const std::string* content = import_dict->FindString("content");
+      const std::string* file_name = import_dict->FindString("fileName");
+      ImportCustomLocalRules(content ? *content : std::string_view(),
+                             file_name ? *file_name : std::string());
+    }
+    if (input.FindBool("clearCustomRules").value_or(false)) {
+      ClearCustomLocalRules();
+    }
+  }
   return BuildWebUiState();
 }
 
@@ -1656,7 +2032,7 @@ base::DictValue AccessWebsiteAccelerationController::BuildWebUiState() const {
   } else if (effective == Mode::kAutomatic) {
     const auto compiled = CompileAutomaticRules();
     const auto eff_region = EffectiveNetworkRegion();
-    if (compiled.link_v1_serialized_rule.empty()) {
+    if (!compiled.HasActiveProxyRules()) {
       if (IsCommunityRulesEnabled() &&
           eff_region == aegis_access::NetworkRegion::kUnknown) {
         status = region_checking_ ? "region_checking" : "region_unknown";
@@ -1695,15 +2071,40 @@ base::DictValue AccessWebsiteAccelerationController::BuildWebUiState() const {
       (gcsa && gcsa->version.size() >= 11) ? gcsa->version.substr(0, 11)
                                            : std::string();
 
+  const bool dev_alpha_admitted = IsDevAlphaExtensionsAdmitted();
+  const auto comm_scope =
+      dev_alpha_admitted ? ConfiguredCommunityScope()
+                         : aegis_access::CommunityRuleScope::kAll;
+  const auto ov_cats =
+      dev_alpha_admitted ? SelectedOverseasCategories()
+                         : std::set<aegis_access::OverseasCategory>{};
+  const auto cn_cats =
+      dev_alpha_admitted ? SelectedMainlandCategories()
+                         : std::set<aegis_access::MainlandCategory>{};
+
   base::DictValue community_dict;
   community_dict.Set("enabled", IsCommunityRulesEnabled());
-  community_dict.Set(
-      "count",
-      static_cast<int>(community_snapshot_.EntryCountForRegion(eff_region)));
+  community_dict.Set("count",
+                     static_cast<int>(community_snapshot_.ScopedEntryCountForRegion(
+                         eff_region, comm_scope, ov_cats, cn_cats)));
   community_dict.Set("version", community_snapshot_.tag);
   community_dict.Set("updatedAt", community_updated_at_);
   community_dict.Set("updating", community_updating_);
   community_dict.Set("updateFailed", community_update_failed_);
+  if (dev_alpha_admitted) {
+    community_dict.Set(
+        "scope", std::string(aegis_access::CommunityRuleScopeToString(comm_scope)));
+    base::ListValue ov_list;
+    for (auto cat : ov_cats) {
+      ov_list.Append(std::string(aegis_access::OverseasCategoryToString(cat)));
+    }
+    base::ListValue cn_list;
+    for (auto cat : cn_cats) {
+      cn_list.Append(std::string(aegis_access::MainlandCategoryToString(cat)));
+    }
+    community_dict.Set("overseasCategories", std::move(ov_list));
+    community_dict.Set("mainlandCategories", std::move(cn_list));
+  }
 
   base::DictValue gcsa_dict;
   gcsa_dict.Set("enabled", signed_in && IsGcsaRulesEnabled());
@@ -1717,24 +2118,67 @@ base::DictValue AccessWebsiteAccelerationController::BuildWebUiState() const {
   gcsa_dict.Set("loading",
                 signed_in && aegis::link::IsAccountGcsaRulesLoading(profile_));
 
-  return base::DictValue()
-      .Set("account", account_id)
-      .Set("mode",
-           std::string(aegis_access::WebsiteAccelerationModeToString(effective)))
-      .Set("automaticSupported", automatic_supported_)
-      .Set("status", status)
-      .Set("failClosed", fail_closed)
-      .Set("offerSwitchToManual", offer_switch_manual)
-      .Set("skippedUnsafeReload", skipped_unsafe_reload_)
-      .Set("originalSiteCount",
-           static_cast<int>(ReadOriginalConnectionSiteSet().size()))
-      .Set("regionChoice", region_choice)
-      .Set("effectiveRegion",
-           std::string(aegis_access::NetworkRegionToString(eff_region)))
-      .Set("regionChecking", region_checking_)
-      .Set("countryCode", detected_country_code_)
-      .Set("communityRules", std::move(community_dict))
-      .Set("gcsaRules", std::move(gcsa_dict));
+  auto out = base::DictValue()
+                 .Set("account", account_id)
+                 .Set("mode",
+                      std::string(aegis_access::WebsiteAccelerationModeToString(
+                          effective)))
+                 .Set("automaticSupported", automatic_supported_)
+                 .Set("devAlphaExtensions", dev_alpha_admitted)
+                 .Set("status", status)
+                 .Set("failClosed", fail_closed)
+                 .Set("offerSwitchToManual", offer_switch_manual)
+                 .Set("skippedUnsafeReload", skipped_unsafe_reload_)
+                 .Set("originalSiteCount",
+                      static_cast<int>(ReadOriginalConnectionSiteSet().size()))
+                 .Set("regionChoice", region_choice)
+                 .Set("effectiveRegion",
+                      std::string(
+                          aegis_access::NetworkRegionToString(eff_region)))
+                 .Set("regionChecking", region_checking_)
+                 .Set("countryCode", detected_country_code_)
+                 .Set("communityRules", std::move(community_dict))
+                 .Set("gcsaRules", std::move(gcsa_dict));
+
+  if (dev_alpha_admitted) {
+    base::DictValue custom_dict;
+    custom_dict.Set("available", true);
+    custom_dict.Set("hasSnapshot", custom_rules_snapshot_.has_value());
+    custom_dict.Set("enabled",
+                    custom_rules_snapshot_.has_value() && IsCustomRulesEnabled());
+    custom_dict.Set(
+        "count",
+        custom_rules_snapshot_
+            ? static_cast<int>(custom_rules_snapshot_->rules.TotalEntryCount())
+            : 0);
+    custom_dict.Set("fileName", custom_rules_snapshot_
+                                    ? custom_rules_snapshot_->file_name
+                                    : std::string());
+    custom_dict.Set("version", custom_rules_snapshot_
+                                   ? custom_rules_snapshot_->version
+                                   : std::string());
+    custom_dict.Set("updatedAt", custom_rules_snapshot_
+                                     ? custom_rules_snapshot_->updated_at
+                                     : std::string());
+    custom_dict.Set(
+        "errorCode",
+        last_custom_import_error_ != aegis_access::CustomRulesParseError::kNone
+            ? std::string(aegis_access::CustomRulesParseErrorToString(
+                  last_custom_import_error_))
+            : std::string());
+    custom_dict.Set("errorLine",
+                    static_cast<int>(last_custom_import_error_line_));
+    out.Set("customRules", std::move(custom_dict));
+  }
+  return out;
+}
+
+void AccessWebsiteAccelerationController::
+    SetDevAlphaExtensionsAllowedForTesting(
+        std::optional<bool> allowed_override) {
+  dev_alpha_extensions_for_testing_ = allowed_override;
+  ++state_revision_;
+  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
 }
 
 void AccessWebsiteAccelerationController::
