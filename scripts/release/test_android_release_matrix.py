@@ -137,8 +137,19 @@ class PlanMatrix(unittest.TestCase):
         self.assertEqual(receipt.decode(encoded)['version'], '0.8.0')
         self.assertEqual(full('Upload', 'Auto', encoded, '{}')['track'], 'internal')
         self.assertEqual(receipt.require_version_code('0.8.0', '2007000345'), 2007000345)
+        self.assertEqual(receipt.require_version_code('8.0.0.17', '2008000017'), 2008000017)
+        self.assertEqual(receipt.resolve_version_code('8.0.0.17', ''), '2008000017')
+        self.assertEqual(receipt.resolve_version_code('7.2.0.339', '2007000339'), '2007000339')
         with self.assertRaises(ValueError):
             receipt.require_version_code('0.8.0.1', '2')
+        with self.assertRaises(ValueError):
+            receipt.require_version_code('8.0.0.17', '2008000018')
+        with self.assertRaises(ValueError):
+            receipt.require_version_code('8.0.0.0', '2000000000')
+        with self.assertRaises(ValueError):
+            receipt.require_version_code('100.0.0.1', '2100000001')
+        with self.assertRaises(ValueError):
+            receipt.resolve_version_code('0.8.0', '')
 
     def test_both_released_coordinates_bind_version_code(self):
         for version, build in ((VERSION, BUILD), OLDER):
@@ -375,7 +386,7 @@ class ArchiveAndRecordMatrix(unittest.TestCase):
             records.Records(api, 1, archive.APPLICATION_ID)
         key = records.allocation(archive.APPLICATION_ID, VERSION, BUILD)
         self.assertEqual(key, records.allocation(archive.APPLICATION_ID, '7.3.0.339', BUILD))
-        self.assertNotEqual(key, records.allocation(archive.APPLICATION_ID, VERSION, '2008000339'))
+        self.assertNotEqual(key, records.allocation(archive.APPLICATION_ID, '8.0.0.339', '2008000339'))
         payload = {'version': VERSION, 'build': BUILD}
         store.create('package', key, payload)
         with self.assertRaises(ValueError):
@@ -1533,6 +1544,14 @@ class DeliveryCommandMatrix(unittest.TestCase):
             metadata.write_text(json.dumps({'versionName': '0.8.0.1', 'versionCode': '1'}))
             with mock.patch.object(delivery, 'git_output', side_effect=['', SHA, TREE]):
                 with self.assertRaisesRegex(ValueError, 'three components'):
+                    delivery.source_identity(root)
+            metadata.write_text(json.dumps({'versionName': '8.0.0', 'build': '17'}))
+            with mock.patch.object(delivery, 'git_output', side_effect=['', SHA, TREE]):
+                self.assertEqual(delivery.source_identity(root),
+                                 {'sha': SHA, 'tree': TREE, 'version': '8.0.0.17', 'build': '2008000017'})
+            metadata.write_text(json.dumps({'versionName': '8.0.0', 'build': '17', 'versionCode': '2008000017'}))
+            with mock.patch.object(delivery, 'git_output', side_effect=['', SHA, TREE]):
+                with self.assertRaisesRegex(ValueError, 'incomplete'):
                     delivery.source_identity(root)
 
     def test_bundle_shell_drivers_must_match_the_committed_checkout(self):

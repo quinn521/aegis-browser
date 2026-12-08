@@ -51,7 +51,7 @@ async function checkPackageCandidate({sha, plan, authorization, authorizationCon
       environment.GITHUB_WORKFLOW_SHA !== sha || authorization?.authorized !== true ||
       authorization.workflowPath !== SIMPLE_WORKFLOW || (!recording && authorization.attempt !== 1) ||
       (principalCount !== 1 && !(recording && principalCount === 2)) || !['alpha', 'beta', 'release'].includes(plan.profile) ||
-      !validAndroidCoordinate(plan.version, plan.build) || plan.version.split('.').length !== 3) {
+      !validAndroidCoordinate(plan.version, plan.build) || ![3, 4].includes(plan.version.split('.').length)) {
     throw new Error('Pinned Android source is only allowed for an authorized Simple Package dispatch');
   }
   const commit = await read('/git/commits/' + sha);

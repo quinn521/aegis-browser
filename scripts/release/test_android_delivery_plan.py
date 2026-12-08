@@ -33,6 +33,13 @@ class PlanTests(unittest.TestCase):
         older = self.simple(version='6.1.0.266', build='2006000266', operation='仅打包 / Package')
         self.assertEqual(older['destination'], 'artifacts')
         self.assertEqual(receipt.require_version_code('6.1.0.266', '2006000266'), 2006000266)
+        derived = self.simple(version='8.0.0.17', build='')
+        self.assertEqual((derived['version'], derived['build']), ('8.0.0.17', '2008000017'))
+        self.assertEqual(self.simple(version='8.0.0.17', build='2008000017')['build'], '2008000017')
+        bare = plan.normalize('workflow_dispatch', 'refs/heads/main',
+                              {'operation': '仅打包 / Package', 'product': 'Alpha', 'target': '8.0.0.17',
+                               'advanced': '{}'}, mode='full', source_sha=SHA)
+        self.assertEqual((bare['version'], bare['build']), ('8.0.0.17', '2008000017'))
 
     def test_operator_vm_requires_pinned_simple_alpha_package(self):
         inputs = dict(operation='Package', version='0.8.0', build='1', expected_source_sha=SHA,
@@ -46,6 +53,10 @@ class PlanTests(unittest.TestCase):
     def test_rejections(self):
         with self.assertRaises(ValueError):
             self.simple(operation='打包并上传 / Package and upload', product='Release', build='2007000340')
+        with self.assertRaises(ValueError):
+            self.simple(version='8.0.0.17', build='2008000018')
+        with self.assertRaises(ValueError):
+            self.simple(version='0.8.0', build='')
         with self.assertRaises(ValueError):
             plan.normalize('workflow_dispatch', 'refs/heads/main',
                            {'operation': '仅打包 / Package', 'product': '自动 / Auto', 'target': '7.2.0.339(2007000339)',

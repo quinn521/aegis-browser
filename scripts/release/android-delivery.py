@@ -66,17 +66,32 @@ def verify_bundle_shell_drivers(root, product_commit):
                 f'Android App Bundle source driver differs from the producer commit: {relative}')
 
 
+def committed_android_coordinate(metadata):
+    require(isinstance(metadata, dict), 'Committed Android version metadata is incomplete')
+    keys = set(metadata)
+    if keys == {'versionName', 'versionCode'}:
+        version, code = metadata['versionName'], metadata['versionCode']
+        require(isinstance(version, str) and isinstance(code, str),
+                'Committed Android version metadata is incomplete')
+        require(len(version.split('.')) == 3, 'Android versionName must have three components')
+        receipt.require_version_code(version, code)
+        return version, code
+    require(keys == {'versionName', 'build'}, 'Committed Android version metadata is incomplete')
+    prefix, build_number = metadata['versionName'], metadata['build']
+    require(isinstance(prefix, str) and isinstance(build_number, str),
+            'Committed Android version metadata is incomplete')
+    require(len(prefix.split('.')) == 3, 'Android versionName must have three components')
+    version = prefix + '.' + build_number
+    return version, receipt.resolve_version_code(version, '')
+
+
 def source_identity(root=ROOT):
     require(git_output('-C', str(root), 'status', '--porcelain', '--untracked-files=all') == '',
             'Android packaging requires a clean committed source')
     sha = git_output('-C', str(root), 'rev-parse', 'HEAD')
     tree = git_output('-C', str(root), 'rev-parse', 'HEAD^{tree}')
     metadata = json.loads((root / 'apps/browser/args/android-delivery-version.json').read_text())
-    require(isinstance(metadata, dict) and set(metadata) == {'versionName', 'versionCode'},
-            'Committed Android version metadata is incomplete')
-    version, code = metadata['versionName'], metadata['versionCode']
-    receipt.require_version_code(version, code)
-    require(len(version.split('.')) == 3, 'Android versionName must have three components')
+    version, code = committed_android_coordinate(metadata)
     if (root / '.git').exists():
         verify_bundle_shell_drivers(root, sha)
     return {'sha': sha, 'tree': tree, 'version': version, 'build': code}

@@ -23,14 +23,37 @@ function positiveInteger(value) {
   requireValue(typeof value === 'string' && /^[1-9][0-9]{0,15}$/u.test(value) && Number.isSafeInteger(Number(value)), 'Invalid Actions run/attempt identity');
   return Number(value);
 }
-export function validAndroidCoordinate(version, build) {
-  if (typeof version !== 'string' || typeof build !== 'string') return false;
+function androidVersionParts(version) {
+  if (typeof version !== 'string') return null;
   const parts = version.split('.');
-  if (![3, 4].includes(parts.length) || !parts.every(part => /^(?:0|[1-9][0-9]{0,9})$/u.test(part) && Number(part) <= 2147483647)) return false;
-  if (!/^[1-9][0-9]{0,9}$/u.test(build)) return false;
+  if (![3, 4].includes(parts.length) || !parts.every(part => /^(?:0|[1-9][0-9]{0,9})$/u.test(part) && Number(part) <= 2147483647)) return null;
+  return parts;
+}
+
+export function derivedAndroidVersionCode(version) {
+  const parts = androidVersionParts(version);
+  if (!parts || parts.length !== 4) return null;
+  const major = Number(parts[0]);
+  const buildNumber = Number(parts[3]);
+  if (major > 99 || buildNumber < 1 || buildNumber > 9999) return null;
+  return 2000000000 + major * 1000000 + buildNumber;
+}
+
+export function validAndroidCoordinate(version, build) {
+  const parts = androidVersionParts(version);
+  if (!parts || typeof build !== 'string' || !/^[1-9][0-9]{0,9}$/u.test(build)) return false;
   const code = Number(build);
-  if (!Number.isSafeInteger(code) || code > 2100000000) return false;
-  return parts.length === 3 || (Number(parts[3]) < 10000 && code % 10000 === Number(parts[3]));
+  if (!Number.isSafeInteger(code) || code < 1 || code > 2100000000) return false;
+  return parts.length === 3 || code === derivedAndroidVersionCode(version);
+}
+
+export function resolveAndroidVersionCode(version, build = '') {
+  if (typeof build !== 'string') return null;
+  if (build === '') {
+    const derived = derivedAndroidVersionCode(version);
+    return derived === null ? null : String(derived);
+  }
+  return validAndroidCoordinate(version, build) ? build : null;
 }
 async function readGithub(path, token) {
   const response = await globalThis.fetch('https://api.github.com'+path, {method: 'GET', redirect: 'error', signal: globalThis.AbortSignal.timeout(30000),

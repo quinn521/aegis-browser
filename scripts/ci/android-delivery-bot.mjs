@@ -2,7 +2,7 @@ import {writeFileSync} from 'node:fs';
 import {sign} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {requireGreenQuality} from './promotion-quality.mjs';
-import {validAndroidCoordinate} from './android-operator.mjs';
+import {resolveAndroidVersionCode} from './android-operator.mjs';
 
 const REPOSITORY = 'gcsagroup/aegis-browser';
 const REPOSITORY_ID = 1348409663;
@@ -75,9 +75,10 @@ function requestInputs(environment) {
   requireValue(value && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).every(key => ['operation', 'version', 'build', 'product'].includes(key)) &&
     Object.values(value).every(item => typeof item === 'string'), 'Unknown Bot inputs');
-  const {operation = 'Status', version, build, product = 'Alpha'} = value;
+  const {operation = 'Status', version, product = 'Alpha'} = value;
+  const build = resolveAndroidVersionCode(version, Object.hasOwn(value, 'build') ? value.build : '');
   requireValue(OPERATIONS.includes(operation) && ['Alpha', 'Beta', 'Release'].includes(product) &&
-    validAndroidCoordinate(version, build), 'Invalid Bot operation or package coordinate');
+    build !== null, 'Invalid Bot operation or package coordinate');
   if (['Preview GitHub release', 'Publish prerelease', 'Promote to stable'].includes(operation)) {
     requireValue(product === 'Release', 'GitHub release accepts only the Release product');
   }

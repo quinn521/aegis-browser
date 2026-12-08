@@ -71,6 +71,8 @@ def blank():
 
 
 def identity_from_target(target):
+    if isinstance(target, str) and '(' not in target and target.count('.') == 3:
+        return target, receipt.resolve_version_code(target, '')
     match = re.fullmatch(r'([0-9.]+)\(([1-9][0-9]{0,9})\)', target or '')
     require(match is not None, 'Enter version(versionCode), for example 7.2.0.339(2007000339)')
     version, build = match.groups()
@@ -124,8 +126,8 @@ def _simple(inputs):
     operation = canonical(inputs.get('operation') or 'status', SIMPLE_OPERATIONS)
     profile = canonical(inputs.get('product') or 'alpha', PRODUCTS)
     require(profile != 'auto', 'Choose Alpha, Beta, or Release')
-    version, build = inputs.get('version', ''), inputs.get('build', '')
-    receipt.require_version_code(version, build)
+    version = inputs.get('version', '')
+    build = receipt.resolve_version_code(version, inputs.get('build', ''))
     values = blank()
     if operation in QUERY:
         values.update(operation=QUERY[operation], profile=profile, version=version, build=build,

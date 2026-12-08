@@ -22,7 +22,7 @@ on:
           - Release · 通用 / Universal
         default: 自动 / Auto
       target:
-        description: "完整交付凭据 / Complete receipt（打包可填版本 / version for package）"
+        description: "完整交付凭据，或版本(版本代码)；四段版本可只填版本 / Receipt, or version(versionCode). A four-part version may omit the code."
         type: string
         required: true
       advanced:

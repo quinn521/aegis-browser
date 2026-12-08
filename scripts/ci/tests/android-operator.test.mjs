@@ -33,6 +33,16 @@ test('a current Admin can admit Android delivery on main', async () => {
   assert.equal(validAndroidCoordinate('7.2.0.339', '2007000339'), true);
   assert.equal(validAndroidCoordinate('6.1.0.266', '2006000266'), true);
   assert.equal(validAndroidCoordinate('7.2.0.339', '2007000340'), false);
+  assert.equal(validAndroidCoordinate('8.0.0.17', '2008000017'), true);
+  assert.equal(validAndroidCoordinate('8.0.0.17', '2008000018'), false);
+  assert.equal(validAndroidCoordinate('8.0.0.0', '2000000000'), false);
+  assert.equal(validAndroidCoordinate('100.0.0.1', '2100000001'), false);
+  assert.equal(validAndroidCoordinate('8.0.0.17', ''), false);
+  const {resolveAndroidVersionCode} = await load();
+  assert.equal(resolveAndroidVersionCode('8.0.0.17', ''), '2008000017');
+  assert.equal(resolveAndroidVersionCode('8.0.0.17'), '2008000017');
+  assert.equal(resolveAndroidVersionCode('0.8.0', ''), null);
+  assert.equal(resolveAndroidVersionCode('0.8.0', '1'), '1');
   const result = await requireAndroidAdministrator({environment, api: fixture().api});
   assert.equal(result.authorized, true);
   assert.deepEqual(result.principals.map(user => user.id), [7]);

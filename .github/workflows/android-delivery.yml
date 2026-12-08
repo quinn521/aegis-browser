@@ -19,13 +19,14 @@ on:
           - 发布核对 / Release Wait
         default: 查询状态 / Status
       version:
-        description: "版本 / Version（例如 / e.g. 0.8.0）"
+        description: "版本 / Version（三段需填版本代码，四段可省略 / 3-part needs a versionCode; 4-part may omit it, e.g. 0.8.0 or 8.0.0.17）"
         type: string
         required: true
       build:
-        description: "版本代码 / Version code（例如 / e.g. 1）"
+        description: "版本代码 / Version code（四段版本可留空，按 2000000000+主版本*1000000+构建号 推导 / optional for a four-part version）"
         type: string
-        required: true
+        required: false
+        default: ""
       product:
         description: "打包产物 / Package product（查询时忽略 / ignored for Status and Wait）"
         type: choice

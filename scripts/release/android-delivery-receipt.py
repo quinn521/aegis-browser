@@ -12,23 +12,45 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def version_build_number(version):
+def version_parts(version):
     require(isinstance(version, str) and VERSION.fullmatch(version) is not None, 'Invalid Android product version')
     parts = [int(part) for part in version.split('.')]
     require(all(part <= 2147483647 for part in parts), 'Android product version is outside the supported range')
-    if len(parts) == 4:
-        require(parts[3] < 10000, 'Android product version is outside the supported range')
-        return parts[3]
-    return None
+    return parts
+
+
+def mapped_version_code(version):
+    parts = version_parts(version)
+    if len(parts) != 4:
+        return None
+    major, _minor, _patch, build_number = parts
+    require(major <= 99 and 1 <= build_number <= 9999, 'Android product version is outside the supported range')
+    return 2000000000 + major * 1000000 + build_number
+
+
+def version_build_number(version):
+    if len(version_parts(version)) != 4:
+        return None
+    return mapped_version_code(version) % 10000
 
 
 def require_version_code(version, build):
     require(isinstance(build, str) and CODE.fullmatch(build) is not None, 'Invalid Android versionCode')
     code = int(build)
-    legacy_build = version_build_number(version)
-    require(1 <= code <= MAX_CODE and (legacy_build is None or code % 10000 == legacy_build),
-            'versionCode must stay in range and match any legacy product build number')
+    mapped = mapped_version_code(version)
+    if mapped is None:
+        require(1 <= code <= MAX_CODE, 'versionCode must stay in range and match any legacy product build number')
+    else:
+        require(code == mapped, 'versionCode must stay in range and match any legacy product build number')
     return code
+
+
+def resolve_version_code(version, build):
+    if build:
+        return str(require_version_code(version, build))
+    mapped = mapped_version_code(version)
+    require(mapped is not None, 'A three-part Android version requires an explicit versionCode')
+    return str(mapped)
 
 
 def decode(value):

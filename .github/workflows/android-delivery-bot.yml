@@ -10,12 +10,13 @@ on:
         default: Status
       version:
         type: string
-        description: Product version, for example 0.8.0
+        description: Product version. A four-part version such as 8.0.0.17 may omit the versionCode; a three-part version such as 0.8.0 still requires it.
         required: true
       build:
         type: string
-        description: Exact versionCode, for example 1
-        required: true
+        description: Exact versionCode. Leave empty for a four-part version; it is derived as 2000000000 + major*1000000 + build.
+        required: false
+        default: ""
       product:
         type: choice
         description: Product profile

@@ -225,6 +225,14 @@ test('a pinned Package continues after a protected main fast-forward', async () 
   const admitted = await androidReleasePreflight(sha, {...options, packagePhase: 'admission'});
   assert.deepEqual(admitted.candidate.source, {sha, tree});
   assert.deepEqual(admitted.candidate.checks, checks);
+  const fourPlan = JSON.stringify({operation: 'package', profile: 'alpha', version: '8.0.0.17', build: '2008000017',
+    destination: 'artifacts', package_source_sha: sha});
+  const four = await androidReleasePreflight(sha, {...options, packagePhase: 'admission',
+    environment: {...environment, ANDROID_DELIVERY_PLAN: fourPlan}});
+  assert.equal(four.candidate.version, '8.0.0.17');
+  assert.equal(four.candidate.build, '2008000017');
+  await assert.rejects(androidReleasePreflight(sha, {...options, packagePhase: 'admission',
+    environment: {...environment, ANDROID_DELIVERY_PLAN: fourPlan.replace('2008000017', '2008000018')}}), /only/iu);
   const signing = {...options, packagePhase: 'signing', environment: {...environment,
     AEGIS_ANDROID_PACKAGE_ADMISSION: JSON.stringify(admitted.candidate)}};
   tip = successor;

@@ -52,6 +52,19 @@ test('package and upload waits for the sealed package and the Play draft', async
   assert.equal(f.requests[1].body.inputs.operation, '等待状态 / Wait');
 });
 
+test('a four-part version derives its versionCode when build is omitted', async () => {
+  const {driveDelivery} = await load();
+  const f = fixture();
+  const value = await driveDelivery({...f, environment: {...environment, BOT_INPUTS: JSON.stringify({
+    operation: 'Status', version: '8.0.0.17', product: 'Alpha'})}});
+  assert.equal(value.build, '2008000017');
+  assert.equal(f.requests[0].body.inputs.build, '2008000017');
+  await assert.rejects(driveDelivery({...fixture(), environment: {...environment, BOT_INPUTS: JSON.stringify({
+    operation: 'Status', version: '0.8.0', build: '', product: 'Alpha'})}}));
+  await assert.rejects(driveDelivery({...fixture(), environment: {...environment, BOT_INPUTS: JSON.stringify({
+    operation: 'Status', version: '8.0.0.17', build: '2008000018', product: 'Alpha'})}}));
+});
+
 test('package and upload requires both successful sealing and receipt registration before Wait', async () => {
   const {driveDelivery} = await load();
   for (const present of ['delivery / package', 'delivery / record']) {
