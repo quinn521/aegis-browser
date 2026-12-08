@@ -653,3 +653,4 @@
 0653-feat-access-macos-automatic-mode-dual-rules.patch
 0654-feat-access-macos-dev-alpha-categories-and-custom-rules.patch
 0655-fix-access-macos-enforce-layer4-bypass-in-bubble-session.patch
+0656-build-access-unify-cmake-manifest-macos-android.patch
