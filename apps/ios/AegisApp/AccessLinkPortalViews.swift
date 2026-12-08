@@ -1,5 +1,7 @@
 import AccessKit
+import BrowserKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 private struct AccessLinkPortalSessionEnvironmentKey: EnvironmentKey {
     static let defaultValue: AccessLinkPortalSession? = nil
@@ -113,21 +115,58 @@ struct AccessLinkPortalUsageView: View {
     }
 }
 
-/// Simplified v1 Beta automatic rule sources section (Community whole-set + GCSA portal rules).
-/// Excludes per-category breakdown and custom local rule import in v1 Beta.
+/// Automatic rule sources section:
+/// - `DEV / Alpha / Beta`: Community GeoSite + GCSA portal rules.
+/// - `DEV / Alpha` ONLY (`portal.supportsCategoriesAndCustomRuleImport`): per-category Community scope
+///   (8 overseas + 2 Mainland categories) and local `.txt` custom rule import (max 2048 entries, whole-batch
+///   validation, stored locally only, outranking Community & GCSA). Completely hidden on `Beta / Release`.
 struct AccessLinkDualRuleSourcesSection: View {
     @ObservedObject var portal: AccessLinkPortalSession
+    @ObservedObject var hostStores: AccessHostStoreCoordinator
+    @ObservedObject var tab: BrowserTab
     @Binding var communityEnabled: Bool
     @Binding var gcsaEnabled: Bool
     let communityVersion: String
     let communityUpdatedAt: String
     let communityEntryCount: Int
     @State private var refreshingGcsa = false
+    @State private var showingCustomImporter = false
+
+    private var devAlphaExtensionsEnabled: Bool {
+        portal.supportsCategoriesAndCustomRuleImport && hostStores.supportsCategoriesAndCustomRuleImport
+    }
 
     var body: some View {
         Section {
-            Toggle("社区规则（全量跨地区）", isOn: $communityEnabled)
+            Toggle(devAlphaExtensionsEnabled ? "社区规则" : "社区规则（全量跨地区）", isOn: $communityEnabled)
                 .accessibilityIdentifier("website-acceleration-source-community")
+            if devAlphaExtensionsEnabled && communityEnabled {
+                Picker("社区加速范围", selection: Binding(
+                    get: { hostStores.communityRuleScope },
+                    set: { hostStores.setCommunityRuleScope($0, for: tab) }
+                )) {
+                    Text("全量跨地区").tag(AccessOverseasSelection.Mode.all)
+                    Text("按分类").tag(AccessOverseasSelection.Mode.categories)
+                }
+                .accessibilityIdentifier("website-acceleration-community-scope")
+
+                if hostStores.communityRuleScope == .categories {
+                    ForEach(AccessOverseasCategory.allCases, id: \.self) { category in
+                        Toggle(Self.overseasCategoryTitle(category), isOn: Binding(
+                            get: { hostStores.selectedOverseasCategories.contains(category) },
+                            set: { hostStores.setOverseasCategory(category, enabled: $0, for: tab) }
+                        ))
+                        .accessibilityIdentifier("website-acceleration-overseas-cat-" + category.rawValue)
+                    }
+                    ForEach([AccessGeoSiteCategory.douban, AccessGeoSiteCategory.meituan], id: \.self) { category in
+                        Toggle(Self.mainlandCategoryTitle(category), isOn: Binding(
+                            get: { hostStores.selectedMainlandCategories.contains(category) },
+                            set: { hostStores.setMainlandCategory(category, enabled: $0, for: tab) }
+                        ))
+                        .accessibilityIdentifier("website-acceleration-mainland-cat-" + category.rawValue)
+                    }
+                }
+            }
             LabeledContent("社区版本", value: communityVersion)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -181,7 +220,107 @@ struct AccessLinkDualRuleSourcesSection: View {
         } header: {
             Text("规则来源 · GCSA")
         } footer: {
-            Text("任一已启用来源的直连条目优先于代理条目；门户域名始终直连。")
+            Text("任一已启用社区/GCSA 来源的直连条目优先于代理条目；门户域名始终直连。")
+        }
+
+        if devAlphaExtensionsEnabled {
+            Section {
+                Toggle("启用本地导入规则", isOn: Binding(
+                    get: { hostStores.customRulesEnabled && hostStores.customRules != nil },
+                    set: { hostStores.setCustomRulesEnabled($0, for: tab) }
+                ))
+                .disabled(hostStores.customRules == nil)
+                .accessibilityIdentifier("website-acceleration-source-custom")
+
+                if let custom = hostStores.customRules {
+                    LabeledContent("导入文件", value: custom.fileName.isEmpty ? "本地规则" : custom.fileName)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    LabeledContent("本地版本", value: custom.version)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    LabeledContent("导入时间", value: custom.updatedAtISO8601 ?? "—")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    LabeledContent("有效条目数", value: "\(custom.totalEntryCount) / \(AccessCustomLocalRuleSet.maximumEntries)")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                Button("导入本地 .txt 规则") {
+                    showingCustomImporter = true
+                }
+                .accessibilityIdentifier("website-acceleration-import-custom")
+
+                if hostStores.customRules != nil {
+                    Button("清除已导入规则", role: .destructive) {
+                        hostStores.clearCustomRules(for: tab)
+                    }
+                    .accessibilityIdentifier("website-acceleration-clear-custom")
+                }
+
+                if let errorText = hostStores.customRulesImportError, !errorText.isEmpty {
+                    Text(errorText)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("website-acceleration-custom-error")
+                }
+            } header: {
+                Text("规则来源 · 自己导入（DEV / Alpha）")
+            } footer: {
+                Text("支持 +域名 / =精确代理 / -域名 / !精确直连（# 注释，上限 2048 条，任一行非法整批拒绝）；仅保存在本机不上传，优先级高于社区与 GCSA。")
+            }
+            .fileImporter(
+                isPresented: $showingCustomImporter,
+                allowedContentTypes: [.plainText, .text],
+                allowsMultipleSelection: false
+            ) { result in
+                handleImportedFile(result)
+            }
+        }
+    }
+
+    private func handleImportedFile(_ result: Result<[URL], any Error>) {
+        guard case .success(let urls) = result, let url = urls.first else {
+            return
+        }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+        }
+        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else {
+            hostStores.recordCustomRulesFileError("导入失败：无法读取所选本地文件。")
+            return
+        }
+        if data.count > AccessCustomLocalRuleSet.maximumBytes {
+            hostStores.recordCustomRulesFileError("导入失败：文件超过 256 KiB 上限，整批未生效。")
+            return
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            hostStores.recordCustomRulesFileError("导入失败：文件不是有效的 UTF-8 文本，整批未生效。")
+            return
+        }
+        _ = hostStores.importCustomRules(text: text, fileName: url.lastPathComponent, for: tab)
+    }
+
+    private static func overseasCategoryTitle(_ category: AccessOverseasCategory) -> LocalizedStringKey {
+        switch category {
+        case .video: "视频与直播"
+        case .ai: "AI 工具"
+        case .web: "网页与搜索"
+        case .social: "社交与通讯"
+        case .news: "新闻资讯"
+        case .development: "开发与代码"
+        case .reference: "百科与学术"
+        case .cloud: "办公与网盘"
+        }
+    }
+
+    private static func mainlandCategoryTitle(_ category: AccessGeoSiteCategory) -> LocalizedStringKey {
+        switch category {
+        case .debian: "Debian"
+        case .douban: "豆瓣"
+        case .meituan: "美团"
         }
     }
 }

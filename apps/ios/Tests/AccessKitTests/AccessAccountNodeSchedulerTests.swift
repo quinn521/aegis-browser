@@ -26,6 +26,139 @@ final class AccessAccountNodeSchedulerTests: XCTestCase {
         XCTAssertTrue(AccessLinkChannelAdmission.canUseAccountAcceleration(in: .beta))
         XCTAssertFalse(AccessLinkChannelAdmission.canUseAccountAcceleration(in: .release))
         XCTAssertFalse(AccessLinkChannelAdmission.canUseAccountAcceleration(in: .unknown))
+
+        // Per-category scope & custom local .txt rule import: DEV/Alpha ONLY!
+        XCTAssertTrue(AccessLinkChannelAdmission.canUseCategoriesAndCustomRuleImport(in: .dev))
+        XCTAssertTrue(AccessLinkChannelAdmission.canUseCategoriesAndCustomRuleImport(in: .alpha))
+        XCTAssertFalse(AccessLinkChannelAdmission.canUseCategoriesAndCustomRuleImport(in: .beta))
+        XCTAssertFalse(AccessLinkChannelAdmission.canUseCategoriesAndCustomRuleImport(in: .release))
+        XCTAssertFalse(AccessLinkChannelAdmission.canUseCategoriesAndCustomRuleImport(in: .unknown))
+    }
+
+    func testCustomLocalRuleImportWholeBatchValidationAndTenLayerPrecedence() throws {
+        // Malformed row rejects whole batch with exact 1-based line number.
+        XCTAssertThrowsError(
+            try AccessCustomLocalRuleSet.parse(text: "# comment\n+github.com\nmissing-prefix.org\n")
+        ) { error in
+            XCTAssertEqual(error as? AccessCustomLocalRuleSet.ParseError, .invalidSyntaxOrDomain(line: 3))
+        }
+
+        // Duplicate row rejects whole batch.
+        XCTAssertThrowsError(
+            try AccessCustomLocalRuleSet.parse(text: "+dup.example.com\n+DUP.example.com\n")
+        ) { error in
+            XCTAssertEqual(error as? AccessCustomLocalRuleSet.ParseError, .duplicateEntry(line: 2))
+        }
+
+        // >2048 rows rejects whole batch.
+        let overflow = (0..<2_049).map { "+host\($0).example.com" }.joined(separator: "\n")
+        XCTAssertThrowsError(try AccessCustomLocalRuleSet.parse(text: overflow)) { error in
+            XCTAssertEqual(error as? AccessCustomLocalRuleSet.ParseError, .tooManyEntries(line: 2_049))
+        }
+
+        let custom = try AccessCustomLocalRuleSet.parse(
+            text: """
+            # Local DEV/Alpha rules
+            +google.com
+            =dl.google.com
+            -github.com
+            !internal.google.com
+            """,
+            fileName: "/private/var/mobile/Documents/my-rules.txt",
+            updatedAtISO8601: "2026-12-08T03:00:00Z"
+        )
+        XCTAssertEqual(custom.fileName, "my-rules.txt")
+        XCTAssertEqual(custom.totalEntryCount, 4)
+
+        let gcsaBody = Data("+gcsa-proxy.example.com\n-google.com\n".utf8)
+        let gcsaDigest = SHA256.hash(data: gcsaBody).map { String(format: "%02x", $0) }.joined()
+        let gcsa = try AccessGcsaPortalRuleSet.parse(data: gcsaBody, versionHeader: "v1-\(gcsaDigest)")
+
+        // On DEV/Alpha:
+        // - Layer 7 Custom PROXY (+google.com) overrides Layer 8 GCSA DIRECT (-google.com)!
+        XCTAssertEqual(
+            AccessAccountDualSourceRuleEvaluator.evaluate(
+                mode: .smart,
+                isPrivateScope: false,
+                host: "www.google.com",
+                portalHost: "link.gcsa.com",
+                perSiteChoice: nil,
+                hasReadyAccountNode: true,
+                isAccountSignedIn: true,
+                communityRulesEnabled: true,
+                communityDirectMatch: true,
+                communityCrossRegionProxyMatch: false,
+                gcsaRulesEnabled: true,
+                gcsaRules: gcsa,
+                channel: .alpha,
+                customRulesEnabled: true,
+                customRules: custom
+            ),
+            .proxy
+        )
+        // - Within Layer 7, Custom DIRECT (!internal.google.com) beats Custom PROXY (+google.com)!
+        XCTAssertEqual(
+            AccessAccountDualSourceRuleEvaluator.evaluate(
+                mode: .smart,
+                isPrivateScope: false,
+                host: "internal.google.com",
+                portalHost: "link.gcsa.com",
+                perSiteChoice: nil,
+                hasReadyAccountNode: true,
+                isAccountSignedIn: true,
+                communityRulesEnabled: true,
+                communityDirectMatch: false,
+                communityCrossRegionProxyMatch: true,
+                gcsaRulesEnabled: true,
+                gcsaRules: gcsa,
+                channel: .dev,
+                customRulesEnabled: true,
+                customRules: custom
+            ),
+            .direct
+        )
+        // - Layer 3 Per-site .original and Layer 4 mandatory bypass beat Layer 7 Custom PROXY!
+        XCTAssertEqual(
+            AccessAccountDualSourceRuleEvaluator.evaluate(
+                mode: .smart,
+                isPrivateScope: false,
+                host: "www.google.com",
+                portalHost: "link.gcsa.com",
+                perSiteChoice: .original,
+                hasReadyAccountNode: true,
+                isAccountSignedIn: true,
+                communityRulesEnabled: true,
+                communityDirectMatch: false,
+                communityCrossRegionProxyMatch: false,
+                gcsaRulesEnabled: true,
+                gcsaRules: gcsa,
+                channel: .alpha,
+                customRulesEnabled: true,
+                customRules: custom
+            ),
+            .direct
+        )
+        // - On Beta: Layer 7 custom rules are unconditionally ignored, so GCSA -google.com wins!
+        XCTAssertEqual(
+            AccessAccountDualSourceRuleEvaluator.evaluate(
+                mode: .smart,
+                isPrivateScope: false,
+                host: "www.google.com",
+                portalHost: "link.gcsa.com",
+                perSiteChoice: nil,
+                hasReadyAccountNode: true,
+                isAccountSignedIn: true,
+                communityRulesEnabled: true,
+                communityDirectMatch: false,
+                communityCrossRegionProxyMatch: true,
+                gcsaRulesEnabled: true,
+                gcsaRules: gcsa,
+                channel: .beta,
+                customRulesEnabled: true,
+                customRules: custom
+            ),
+            .direct
+        )
     }
 
     func testSubscriptionSummaryValidates128BitQuotaAndFallsBackToDash() throws {

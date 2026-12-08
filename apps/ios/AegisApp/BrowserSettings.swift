@@ -262,6 +262,8 @@ private struct WebsiteAccelerationSettingsView: View {
                 if let portal = linkPortal, portal.isAdmitted, hostStores.automaticSelected {
                     AccessLinkDualRuleSourcesSection(
                         portal: portal,
+                        hostStores: hostStores,
+                        tab: tab,
                         communityEnabled: Binding(
                             get: { hostStores.communityRulesEnabled },
                             set: { hostStores.setCommunityRulesEnabled($0, for: tab) }
@@ -272,7 +274,7 @@ private struct WebsiteAccelerationSettingsView: View {
                         ),
                         communityVersion: AccessGeoSiteCatalogue.bundled.tag,
                         communityUpdatedAt: AccessGeoSiteCatalogue.bundled.publishedAt,
-                        communityEntryCount: hostStores.overseasAccelerationHostCount > 0 ? hostStores.overseasAccelerationHostCount : 4_372
+                        communityEntryCount: hostStores.activeCommunityDisplayEntryCount
                     )
                 }
                 if hostStores.geoSiteCache != nil { ruleUpdateSection }

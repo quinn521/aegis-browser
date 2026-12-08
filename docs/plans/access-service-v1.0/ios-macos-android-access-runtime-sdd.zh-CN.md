@@ -171,7 +171,7 @@ python3 apps/browser/access-owned-core/test_startup.py "$PWD/.artifacts/access-d
 
 ## iOS 账号与节点体系（I-A1 至 I-A3）模拟器及真机包验收记录
 
-本节记录 `DEV / Alpha / Beta` 渠道下 iOS 接入 Aegis Link 门户会话（Keychain `ThisDeviceOnly`）、常驻已用/剩余流量额度、隐藏节点调度器、三种网站加速模式（`手动 / 自动 / 全局`）与社区 + GCSA 双来源规则的验收结论（`Release` 渠道保持失败关闭；开放的历史 iOS PR `#491` 与 `#500` 不合入，由本阶段统一替代）。
+本节记录 `DEV / Alpha / Beta` 渠道下 iOS 接入 Aegis Link 门户会话（Keychain `ThisDeviceOnly`）、常驻已用/剩余流量额度、隐藏节点调度器、三种网站加速模式（`手动 / 自动 / 全局`）与分层规则体系的验收结论（`Release` 渠道保持失败关闭；`Beta` 渠道自动模式固定采用社区全量 GeoSite 与 GCSA 双来源，隐藏并忽略按分类与本地导入；`DEV / Alpha` 渠道额外开放社区「按分类」范围与本机 `.txt` 自定义规则导入，与 macOS 共用统一十层规则优先级；开放的历史 iOS PR `#491` 与 `#500` 不合入，由本阶段统一替代）。
 
 - **锁定核心与桥接清单**：Xray `v26.11.9`（`AegisEmbeddedCore.xcframework`，源码锁 [embedded-core-lock.json](../../../apps/ios/EmbeddedCore/embedded-core-lock.json)），仅启用 `VLESS + TCP + REALITY + xtls-rprx-vision`，不引入 `sing-box` 或 AmneziaWG。
 - **复现入口**：[AccessAccountNodeSchedulerTests.swift](../../../apps/ios/Tests/AccessKitTests/AccessAccountNodeSchedulerTests.swift) · [AccessLinkPortalIntegrationTests.swift](../../../apps/ios/Tests/AegisTests/AccessLinkPortalIntegrationTests.swift) · [run-simulator-tests.sh](../../../apps/ios/scripts/run-simulator-tests.sh)。

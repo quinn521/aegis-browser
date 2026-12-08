@@ -33,6 +33,11 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     private static let overseasListKey = "browser.websiteAcceleration.overseasHosts.v1"
     private static let communityRulesEnabledKey = "browser.websiteAcceleration.communityRulesEnabled.v1"
     private static let gcsaRulesEnabledKey = "browser.websiteAcceleration.gcsaRulesEnabled.v1"
+    private static let communityRuleScopeKey = "browser.websiteAcceleration.communityRuleScope.v1"
+    private static let selectedOverseasCategoriesKey = "browser.websiteAcceleration.selectedOverseasCategories.v1"
+    private static let selectedMainlandCategoriesKey = "browser.websiteAcceleration.selectedMainlandCategories.v1"
+    private static let customRulesEnabledKey = "browser.websiteAcceleration.customRulesEnabled.v1"
+    private static let customRulesPayloadKey = "browser.websiteAcceleration.customRulesLocal.v1"
     private let websiteRoutePolicy: AccessWebsiteRoutePolicy
     let geoSiteCache: AccessGeoSiteCache?
     private var geoSiteView: AccessGeoSiteCache.View?
@@ -122,6 +127,13 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     @Published private(set) var websiteAccelerationMode: AccessWebsiteAccelerationMode = .manual
     @Published private(set) var communityRulesEnabled: Bool = true
     @Published private(set) var gcsaRulesEnabled: Bool = true
+    @Published private(set) var communityRuleScope: AccessOverseasSelection.Mode = .all
+    @Published private(set) var selectedOverseasCategories: Set<AccessOverseasCategory> = Set(AccessOverseasCategory.allCases)
+    @Published private(set) var selectedMainlandCategories: Set<AccessGeoSiteCategory> = AccessGeoSiteCache.Selection.mainlandCategories
+    @Published private(set) var customRulesEnabled: Bool = false
+    @Published private(set) var customRules: AccessCustomLocalRuleSet?
+    @Published private(set) var customRulesImportError: String?
+    @Published private(set) var portalManualRegionOverride: AccessGeoSiteCache.Region?
     private weak var linkPortalSession: AccessLinkPortalSession?
     private var linkPortalCancellable: AnyCancellable?
     @Published private(set) var overseasAccelerationEnabled = false
@@ -222,6 +234,30 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         }
         if let storedGcsa = locationPreferences?.object(forKey: Self.gcsaRulesEnabledKey) as? Bool {
             self.gcsaRulesEnabled = storedGcsa
+        }
+        if let rawScope = locationPreferences?.string(forKey: Self.communityRuleScopeKey),
+           let parsedScope = AccessOverseasSelection.Mode(rawValue: rawScope) {
+            self.communityRuleScope = parsedScope
+        }
+        if let rawOverseas = locationPreferences?.stringArray(forKey: Self.selectedOverseasCategoriesKey) {
+            self.selectedOverseasCategories = Set(rawOverseas.compactMap(AccessOverseasCategory.init(rawValue:)))
+        }
+        if let rawMainland = locationPreferences?.stringArray(forKey: Self.selectedMainlandCategoriesKey) {
+            self.selectedMainlandCategories = Set(rawMainland.compactMap(AccessGeoSiteCategory.init(rawValue:)))
+                .intersection(AccessGeoSiteCache.Selection.mainlandCategories)
+        }
+        if let storedCustomDict = locationPreferences?.dictionary(forKey: Self.customRulesPayloadKey),
+           let storedText = storedCustomDict["text"] as? String {
+            let storedFile = (storedCustomDict["fileName"] as? String) ?? ""
+            let storedUpdated = storedCustomDict["updatedAt"] as? String
+            if let parsedCustom = try? AccessCustomLocalRuleSet.parse(
+                text: storedText,
+                fileName: storedFile,
+                updatedAtISO8601: storedUpdated
+            ) {
+                self.customRules = parsedCustom
+                self.customRulesEnabled = locationPreferences?.bool(forKey: Self.customRulesEnabledKey) ?? false
+            }
         }
         if self.supportsWebsiteAcceleration {
             if locationPreferences?.object(forKey: Self.accelerationCategoriesKey) == nil {
@@ -1061,6 +1097,282 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         }
     }
 
+    var supportsCategoriesAndCustomRuleImport: Bool {
+        AccessLinkChannelAdmission.canUseCategoriesAndCustomRuleImport(in: releaseChannel)
+    }
+
+    var activeCommunityDisplayEntryCount: Int {
+        if supportsCategoriesAndCustomRuleImport, communityRuleScope == .categories {
+            let region = effectivePortalAutomaticRegion(useCurrentRegion: false)
+            if region == .outsideMainland {
+                return selectedMainlandCategories.reduce(0) { sum, cat in
+                    sum + (AccessGeoSiteCatalogue.bundled.groups[cat]?.rules.count ?? 0)
+                }
+            }
+            let projected = AccessOverseasCategory.allCases
+                .filter { selectedOverseasCategories.contains($0) }
+            var count = 0
+            for cat in projected {
+                switch cat {
+                case .video: count += 7
+                case .ai: count += 6
+                case .web: count += 4
+                case .social: count += 6
+                case .news: count += 4
+                case .development: count += 6
+                case .reference: count += 5
+                case .cloud: count += 5
+                }
+            }
+            return count
+        }
+        return overseasAccelerationHostCount > 0 ? overseasAccelerationHostCount : 4_372
+    }
+
+    func setPortalManualRegionOverride(_ region: AccessGeoSiteCache.Region?) {
+        portalManualRegionOverride = region
+        revision &+= 1
+    }
+
+    func setCommunityRuleScope(_ scope: AccessOverseasSelection.Mode, for tab: BrowserTab) {
+        guard supportsCategoriesAndCustomRuleImport, offersWebsiteAcceleration(for: tab),
+              communityRuleScope != scope else { return }
+        changeWebsitePolicy(.catalogue) {
+            communityRuleScope = scope
+            locationPreferences?.set(scope.rawValue, forKey: Self.communityRuleScopeKey)
+        }
+    }
+
+    func setOverseasCategory(_ category: AccessOverseasCategory, enabled: Bool, for tab: BrowserTab) {
+        guard supportsCategoriesAndCustomRuleImport, offersWebsiteAcceleration(for: tab) else { return }
+        var updated = selectedOverseasCategories
+        if enabled {
+            updated.insert(category)
+        } else {
+            updated.remove(category)
+        }
+        guard updated != selectedOverseasCategories else { return }
+        changeWebsitePolicy(.catalogue) {
+            selectedOverseasCategories = updated
+            locationPreferences?.set(updated.map(\.rawValue).sorted(), forKey: Self.selectedOverseasCategoriesKey)
+        }
+    }
+
+    func setMainlandCategory(_ category: AccessGeoSiteCategory, enabled: Bool, for tab: BrowserTab) {
+        guard supportsCategoriesAndCustomRuleImport, offersWebsiteAcceleration(for: tab),
+              AccessGeoSiteCache.Selection.mainlandCategories.contains(category) else { return }
+        var updated = selectedMainlandCategories
+        if enabled {
+            updated.insert(category)
+        } else {
+            updated.remove(category)
+        }
+        guard updated != selectedMainlandCategories else { return }
+        changeWebsitePolicy(.catalogue) {
+            selectedMainlandCategories = updated
+            locationPreferences?.set(updated.map(\.rawValue).sorted(), forKey: Self.selectedMainlandCategoriesKey)
+        }
+    }
+
+    func setCustomRulesEnabled(_ enabled: Bool, for tab: BrowserTab) {
+        guard supportsCategoriesAndCustomRuleImport, offersWebsiteAcceleration(for: tab),
+              customRules != nil, customRulesEnabled != enabled else { return }
+        changeWebsitePolicy(.catalogue) {
+            customRulesEnabled = enabled
+            locationPreferences?.set(enabled, forKey: Self.customRulesEnabledKey)
+        }
+    }
+
+    @discardableResult
+    func importCustomRules(text: String, fileName: String, for tab: BrowserTab) -> Bool {
+        guard supportsCategoriesAndCustomRuleImport, offersWebsiteAcceleration(for: tab) else {
+            return false
+        }
+        let nowISO = ISO8601DateFormatter().string(from: Date())
+        do {
+            let parsed = try AccessCustomLocalRuleSet.parse(
+                text: text,
+                fileName: fileName,
+                updatedAtISO8601: nowISO
+            )
+            changeWebsitePolicy(.catalogue) {
+                customRules = parsed
+                customRulesEnabled = true
+                customRulesImportError = nil
+                locationPreferences?.set(
+                    [
+                        "fileName": parsed.fileName,
+                        "updatedAt": nowISO,
+                        "text": text,
+                    ],
+                    forKey: Self.customRulesPayloadKey
+                )
+                locationPreferences?.set(true, forKey: Self.customRulesEnabledKey)
+            }
+            return true
+        } catch let error as AccessCustomLocalRuleSet.ParseError {
+            customRulesImportError = Self.describeCustomRulesParseError(error)
+            revision &+= 1
+            return false
+        } catch {
+            customRulesImportError = "导入失败：规则格式不合法，整批未生效。"
+            revision &+= 1
+            return false
+        }
+    }
+
+    func clearCustomRules(for tab: BrowserTab) {
+        guard supportsCategoriesAndCustomRuleImport, offersWebsiteAcceleration(for: tab) else { return }
+        changeWebsitePolicy(.catalogue) {
+            customRules = nil
+            customRulesEnabled = false
+            customRulesImportError = nil
+            locationPreferences?.removeObject(forKey: Self.customRulesPayloadKey)
+            locationPreferences?.set(false, forKey: Self.customRulesEnabledKey)
+        }
+    }
+
+    func recordCustomRulesFileError(_ message: String) {
+        guard supportsCategoriesAndCustomRuleImport else { return }
+        customRulesImportError = message
+        revision &+= 1
+    }
+
+    private static func describeCustomRulesParseError(_ error: AccessCustomLocalRuleSet.ParseError) -> String {
+        switch error {
+        case .empty:
+            return "导入失败：未找到有效规则行（仅含空白或 # 注释），整批未生效。"
+        case .tooLarge:
+            return "导入失败：文件超过 256 KiB 上限，整批未生效。"
+        case .tooManyEntries(let line):
+            return "导入失败（第 \(line) 行）：有效规则超过 2048 条上限，整批未生效。"
+        case .invalidCharacters(let line):
+            return "导入失败（第 \(line) 行）：包含非法控制字符或分隔符，整批未生效。"
+        case .invalidSyntaxOrDomain(let line):
+            return "导入失败（第 \(line) 行）：语法或域名不合法（需为 +域名 / =精确代理 / -域名 / !精确直连），整批未生效。"
+        case .duplicateEntry(let line):
+            return "导入失败（第 \(line) 行）：存在重复规则条目，整批未生效。"
+        }
+    }
+
+    private func effectivePortalAutomaticRegion(useCurrentRegion: Bool) -> AccessGeoSiteCache.Region {
+        if let override = portalManualRegionOverride {
+            return override
+        }
+        if let resolved = routingRegion(useCurrent: useCurrentRegion) {
+            return resolved
+        }
+        return .mainland
+    }
+
+    private func evaluatePortalAutomaticRoute(
+        tab: BrowserTab,
+        url: URL,
+        key: AccessHostStoreKey,
+        portal: AccessLinkPortalSession,
+        useCurrentRegion: Bool
+    ) -> WebsiteRoute {
+        let host = key.host.rawValue.lowercased()
+        // Layer 7 (DEV/Alpha only; Beta/Release unconditionally ignore customRules):
+        if supportsCategoriesAndCustomRuleImport, customRulesEnabled, let activeCustom = customRules {
+            if activeCustom.matchesDirect(host) {
+                return .original
+            }
+            if activeCustom.matchesProxy(host) {
+                return .service
+            }
+        }
+
+        // Layer 8: Community / GCSA DIRECT entries outrank Layer 9 PROXY entries.
+        let activeGcsa = (gcsaRulesEnabled && portal.isSignedIn) ? portal.gcsaRules : nil
+        if activeGcsa?.matchesDirect(host) == true {
+            return .original
+        }
+
+        // Layer 9: Community (scoped to categories ONLY on DEV/Alpha; forced whole-set on Beta) + GCSA PROXY.
+        if communityRulesEnabled {
+            let effectiveScope: AccessOverseasSelection.Mode =
+                supportsCategoriesAndCustomRuleImport ? communityRuleScope : .all
+            if effectiveScope == .categories {
+                let region = effectivePortalAutomaticRegion(useCurrentRegion: useCurrentRegion)
+                if region == .outsideMainland {
+                    let hitMainland = selectedMainlandCategories.contains { cat in
+                        AccessGeoSiteCatalogue.bundled.groups[cat]?.rules.contains(where: { $0.matches(host) }) == true
+                    }
+                    if hitMainland { return .service }
+                } else if AccessOverseasCatalogue.mayProject(host, in: Array(selectedOverseasCategories)) {
+                    return .service
+                }
+            } else {
+                if geoSiteCache != nil {
+                    let smart = smartMatch(url, useCurrentRegion: useCurrentRegion)
+                    if smart == .managed { return .service }
+                    let overseas = overseasRoute(url, useCurrentRegion: useCurrentRegion)
+                    if overseas.match == .managed { return .overseas(overseas.grant) }
+                } else {
+                    let region = effectivePortalAutomaticRegion(useCurrentRegion: useCurrentRegion)
+                    if region == .outsideMainland {
+                        let hitAllMainland = AccessGeoSiteCache.Selection.mainlandCategories.contains { cat in
+                            AccessGeoSiteCatalogue.bundled.groups[cat]?.rules.contains(where: { $0.matches(host) }) == true
+                        }
+                        if hitAllMainland { return .service }
+                    } else {
+                        let overseas = overseasRoute(url, useCurrentRegion: useCurrentRegion)
+                        if overseas.match == .managed { return .overseas(overseas.grant) }
+                        if AccessOverseasCatalogue.mayProject(host, in: AccessOverseasCategory.allCases) {
+                            return .service
+                        }
+                    }
+                }
+            }
+        }
+
+        if activeGcsa?.matchesProxy(host) == true {
+            return .service
+        }
+        if legacyRouteIntent(tab: tab, key: key) == .on {
+            return .legacy
+        }
+        return .original
+    }
+
+    private func portalAutomaticMatchesProxy(host rawHost: String, portal: AccessLinkPortalSession) -> Bool {
+        let host = rawHost.lowercased()
+        if supportsCategoriesAndCustomRuleImport, customRulesEnabled, let activeCustom = customRules {
+            if activeCustom.matchesDirect(host) { return false }
+            if activeCustom.matchesProxy(host) { return true }
+        }
+        let activeGcsa = (gcsaRulesEnabled && portal.isSignedIn) ? portal.gcsaRules : nil
+        if activeGcsa?.matchesDirect(host) == true { return false }
+        if activeGcsa?.matchesProxy(host) == true { return true }
+        guard communityRulesEnabled else { return false }
+        let effectiveScope: AccessOverseasSelection.Mode =
+            supportsCategoriesAndCustomRuleImport ? communityRuleScope : .all
+        if effectiveScope == .categories {
+            let region = effectivePortalAutomaticRegion(useCurrentRegion: false)
+            if region == .outsideMainland {
+                return selectedMainlandCategories.contains { cat in
+                    AccessGeoSiteCatalogue.bundled.groups[cat]?.rules.contains(where: { $0.matches(host) }) == true
+                }
+            }
+            return AccessOverseasCatalogue.mayProject(host, in: Array(selectedOverseasCategories))
+        }
+        if let url = URL(string: "https://\(host)/") {
+            if geoSiteCache != nil {
+                return overseasRoute(url).match == .managed || smartMatch(url) == .managed
+            }
+            let region = effectivePortalAutomaticRegion(useCurrentRegion: false)
+            if region == .outsideMainland {
+                return AccessGeoSiteCache.Selection.mainlandCategories.contains { cat in
+                    AccessGeoSiteCatalogue.bundled.groups[cat]?.rules.contains(where: { $0.matches(host) }) == true
+                }
+            }
+            if overseasRoute(url).match == .managed { return true }
+            return AccessOverseasCatalogue.mayProject(host, in: AccessOverseasCategory.allCases)
+        }
+        return false
+    }
+
     func purgeAccountBoundWebsiteChoices() {
         let serviceHosts = websiteRouteChoices.compactMap { host, choice in
             choice == .service ? host : nil
@@ -1102,7 +1414,8 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         if lower.isEmpty { return true }
         if AccessLocalSite.classify(lower) != nil { return true }
         if AccessAccountDualSourceRuleEvaluator.mandatoryRegionProbeHosts.contains(lower) { return true }
-        if let portalHost = linkPortalSession?.portalHost?.lowercased(), !portalHost.isEmpty, lower == portalHost {
+        if let portalHost = linkPortalSession?.portalHost?.lowercased(), !portalHost.isEmpty,
+           (lower == portalHost || lower.hasSuffix("." + portalHost)) {
             return true
         }
         return false
@@ -1963,11 +2276,14 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                               useCurrentRegion: Bool = false) -> WebsiteRoute {
         guard hasValidRouteOwner(for: tab) else { return .original }
         if protectedSites.contains(key) { return BrowserTab.supportsSiteLocationPrivacy ? .service : .indeterminate }
-        if let choice = websiteChoice(for: key) {
-            return choice == .service ? .service : .original
+        if websiteChoice(for: key) == .original {
+            return .original
         }
         if isMandatoryPortalOrRegionBypassHost(key.host.rawValue) {
             return .original
+        }
+        if websiteChoice(for: key) == .service {
+            return .service
         }
         if let id = tab.activeRecoveryOperationID, let operation = operations[id],
            operation.oneShot, operation.state == .sent, operation.key == key,
@@ -1989,21 +2305,13 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             return .service
         }
         if websiteAccelerationMode == .smart, let portal = linkPortalSession, portal.isAdmitted {
-            let activeGcsa = (gcsaRulesEnabled && portal.isSignedIn) ? portal.gcsaRules : nil
-            if activeGcsa?.matchesDirect(key.host.rawValue) == true {
-                return .original
-            }
-            if communityRulesEnabled {
-                let smart = smartMatch(url, useCurrentRegion: useCurrentRegion)
-                if smart == .managed { return .service }
-                let overseas = overseasRoute(url, useCurrentRegion: useCurrentRegion)
-                if overseas.match == .managed { return .overseas(overseas.grant) }
-            }
-            if activeGcsa?.matchesProxy(key.host.rawValue) == true {
-                return .service
-            }
-            if legacyRouteIntent(tab: tab, key: key) == .on { return .legacy }
-            return .original
+            return evaluatePortalAutomaticRoute(
+                tab: tab,
+                url: url,
+                key: key,
+                portal: portal,
+                useCurrentRegion: useCurrentRegion
+            )
         }
         let smart = smartMatch(url, useCurrentRegion: useCurrentRegion)
         if smart == .managed { return .service }
@@ -2657,19 +2965,20 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         isPrivate: Bool
     ) -> Bool {
         let key = AccessHostStoreKey(scopeID: scopeID, host: host, isPrivate: isPrivate)
-        if let choice = websiteChoice(for: key) { return choice == .service }
-        if accelerationAllowed(for: key), intents[key] != .off, !explicitDirect.contains(key),
-           !isMandatoryPortalOrRegionBypassHost(host.rawValue) {
+        if websiteChoice(for: key) == .original { return false }
+        if isMandatoryPortalOrRegionBypassHost(host.rawValue) { return false }
+        if websiteChoice(for: key) == .service { return true }
+        if accelerationAllowed(for: key), intents[key] != .off, !explicitDirect.contains(key) {
             if websiteAccelerationMode == .global { return true }
             if websiteAccelerationMode == .smart,
                let portal = linkPortalSession, portal.isAdmitted {
-                let activeGcsa = (gcsaRulesEnabled && portal.isSignedIn) ? portal.gcsaRules : nil
-                if activeGcsa?.matchesDirect(host.rawValue) == true { return false }
-                if activeGcsa?.matchesProxy(host.rawValue) == true { return true }
-                if !communityRulesEnabled { return false }
+                if portalAutomaticMatchesProxy(host: host.rawValue, portal: portal) {
+                    return true
+                }
+            } else if let url = URL(string: "https://\(host.rawValue)/"),
+                      overseasRoute(url).match != .original || (websiteAccelerationMode == .smart && smartMatch(url) == .managed) {
+                return true
             }
-            if let url = URL(string: "https://\(host.rawValue)/"),
-               overseasRoute(url).match != .original || (websiteAccelerationMode == .smart && smartMatch(url) == .managed) { return true }
         }
         if BrowserSession.openTabs().contains(where: {
             $0.browsingScopeID == scopeID && $0.profile.isPrivate == isPrivate &&
@@ -3474,19 +3783,21 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
 
     private func hasIndependentRoute(_ key: AccessHostStoreKey) -> Bool {
         if protectedSites.contains(key) { return true }
-        if let choice = websiteChoice(for: key) { return choice == .service }
+        if websiteChoice(for: key) == .original { return false }
+        if isMandatoryPortalOrRegionBypassHost(key.host.rawValue) { return false }
+        if websiteChoice(for: key) == .service { return true }
         if explicitDirect.contains(key) || intents[key] == .off { return false }
-        if accelerationAllowed(for: key), !isMandatoryPortalOrRegionBypassHost(key.host.rawValue) {
+        if accelerationAllowed(for: key) {
             if websiteAccelerationMode == .global { return true }
             if websiteAccelerationMode == .smart,
                let portal = linkPortalSession, portal.isAdmitted {
-                let activeGcsa = (gcsaRulesEnabled && portal.isSignedIn) ? portal.gcsaRules : nil
-                if activeGcsa?.matchesDirect(key.host.rawValue) == true { return false }
-                if activeGcsa?.matchesProxy(key.host.rawValue) == true { return true }
-                if !communityRulesEnabled { return false }
+                if portalAutomaticMatchesProxy(host: key.host.rawValue, portal: portal) {
+                    return true
+                }
+            } else if let url = URL(string: "https://\(key.host.rawValue)/"),
+                      overseasRoute(url).match == .managed || (websiteAccelerationMode == .smart && smartMatch(url) == .managed) {
+                return true
             }
-            if let url = URL(string: "https://\(key.host.rawValue)/"),
-               overseasRoute(url).match == .managed || (websiteAccelerationMode == .smart && smartMatch(url) == .managed) { return true }
         }
         return intents[key] == .on || defaultProtectedHosts.contains(key)
     }

@@ -248,6 +248,10 @@ final class AccessLinkPortalSession: ObservableObject {
         AccessLinkChannelAdmission.canUseAccountAcceleration(in: channel) && client != nil
     }
 
+    var supportsCategoriesAndCustomRuleImport: Bool {
+        isAdmitted && AccessLinkChannelAdmission.canUseCategoriesAndCustomRuleImport(in: channel)
+    }
+
     var isSignedIn: Bool {
         if case .ready = state { return true }
         return false
