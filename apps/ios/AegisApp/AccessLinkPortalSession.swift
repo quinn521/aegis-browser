@@ -7,14 +7,46 @@ struct AccessLinkPortalCredential: Codable, Equatable, Sendable {
     let accountID: String
     let sessionToken: String
     let portalOrigin: String
+    let cookieName: String
+
+    init(
+        accountID: String,
+        sessionToken: String,
+        portalOrigin: String,
+        cookieName: String = "aegis_session"
+    ) {
+        self.accountID = accountID
+        self.sessionToken = sessionToken
+        self.portalOrigin = portalOrigin
+        self.cookieName = cookieName
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case accountID
+        case sessionToken
+        case portalOrigin
+        case cookieName
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        accountID = try container.decode(String.self, forKey: .accountID)
+        sessionToken = try container.decode(String.self, forKey: .sessionToken)
+        portalOrigin = try container.decode(String.self, forKey: .portalOrigin)
+        cookieName = try container.decodeIfPresent(String.self, forKey: .cookieName) ?? "aegis_session"
+    }
 
     var isValid: Bool {
         let trimmedAccount = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedAccount.isEmpty, trimmedAccount == accountID, accountID.utf8.count <= 256 else {
             return false
         }
-        guard (1...512).contains(sessionToken.utf8.count),
-              sessionToken.utf8.allSatisfy({ (33...126).contains($0) }) else {
+        guard (1...4096).contains(sessionToken.utf8.count),
+              sessionToken.utf8.allSatisfy({ (33...126).contains($0) && $0 != 59 }) else {
+            return false
+        }
+        guard (1...128).contains(cookieName.utf8.count),
+              cookieName.utf8.allSatisfy({ (33...126).contains($0) && $0 != 59 && $0 != 61 }) else {
             return false
         }
         return !portalOrigin.isEmpty
@@ -122,13 +154,41 @@ struct AccessLinkPortalClient: Sendable {
 
     var canonicalOrigin: String { baseURL.absoluteString }
 
+    var defaultCookieName: String {
+        baseURL.scheme?.lowercased() == "https" ? "__Host-aegis_user" : "aegis_dev_user"
+    }
+
+    var loginEntryURL: URL {
+        URL(string: "/login/browser#aegis-native", relativeTo: baseURL)!.absoluteURL
+    }
+
+    func fetchSession(cookieName: String, cookieValue: String) async throws -> AccessLinkPortalSessionSnapshot {
+        let (data, _) = try await performRaw(
+            cookieName: cookieName,
+            cookieValue: cookieValue,
+            accountID: nil,
+            path: "/api/v1/auth/session",
+            method: "GET",
+            accept: "application/json",
+            csrfToken: nil
+        )
+        return try AccessLinkPortalSessionSnapshot.parse(data: data)
+    }
+
     func fetchSession(_ credential: AccessLinkPortalCredential) async throws -> AccessLinkPortalSessionSnapshot {
         let (data, _) = try await perform(credential, path: "/api/v1/auth/session", method: "GET", accept: "application/json")
         return try AccessLinkPortalSessionSnapshot.parse(data: data)
     }
 
-    func logout(_ credential: AccessLinkPortalCredential) async throws {
-        _ = try await perform(credential, path: "/api/v1/auth/logout", method: "POST", accept: "application/json")
+    func logout(_ credential: AccessLinkPortalCredential, csrfToken: String? = nil) async throws {
+        _ = try await perform(
+            credential,
+            path: "/api/v1/auth/logout",
+            method: "POST",
+            accept: "application/json",
+            csrfToken: csrfToken,
+            body: Data("{}".utf8)
+        )
     }
 
     func fetchSubscription(_ credential: AccessLinkPortalCredential) async throws -> AccessLinkSubscriptionSummary {
@@ -136,15 +196,24 @@ struct AccessLinkPortalClient: Sendable {
         return try AccessLinkSubscriptionSummary.parse(data: data)
     }
 
-    func fetchBrowserProxies(_ credential: AccessLinkPortalCredential) async throws -> [AccessLinkManagedProxyNode] {
-        let (data, _) = try await perform(
+    func fetchBrowserProxiesWithHeaders(
+        _ credential: AccessLinkPortalCredential
+    ) async throws -> (nodes: [AccessLinkManagedProxyNode], rulesVersionHeader: String?) {
+        let (data, response) = try await perform(
             credential,
             path: "/api/v1/me/browser-proxies",
             method: "GET",
             accept: "application/json",
             maximumBytes: 512 * 1024
         )
-        return try AccessLinkProxyCatalogParser.parse(data: data)
+        let nodes = try AccessLinkProxyCatalogParser.parse(data: data)
+        let versionHeader = response.value(forHTTPHeaderField: "X-Aegis-Rules-Version")
+        return (nodes, versionHeader)
+    }
+
+    func fetchBrowserProxies(_ credential: AccessLinkPortalCredential) async throws -> [AccessLinkManagedProxyNode] {
+        let (nodes, _) = try await fetchBrowserProxiesWithHeaders(credential)
+        return nodes
     }
 
     func fetchBrowserRules(_ credential: AccessLinkPortalCredential) async throws -> AccessGcsaPortalRuleSet {
@@ -164,9 +233,41 @@ struct AccessLinkPortalClient: Sendable {
         path: String,
         method: String,
         accept: String,
-        maximumBytes: Int = 65_536
+        maximumBytes: Int = 65_536,
+        csrfToken: String? = nil,
+        body: Data? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         guard credential.isValid, credential.portalOrigin == canonicalOrigin else {
+            throw AccessLinkContractError.unauthorized
+        }
+        return try await performRaw(
+            cookieName: credential.cookieName,
+            cookieValue: credential.sessionToken,
+            accountID: credential.accountID,
+            path: path,
+            method: method,
+            accept: accept,
+            maximumBytes: maximumBytes,
+            csrfToken: csrfToken,
+            body: body
+        )
+    }
+
+    private func performRaw(
+        cookieName: String,
+        cookieValue: String,
+        accountID: String?,
+        path: String,
+        method: String,
+        accept: String,
+        maximumBytes: Int = 65_536,
+        csrfToken: String?,
+        body: Data? = nil
+    ) async throws -> (Data, HTTPURLResponse) {
+        guard (1...128).contains(cookieName.utf8.count),
+              cookieName.utf8.allSatisfy({ (33...126).contains($0) && $0 != 59 && $0 != 61 }),
+              (1...4096).contains(cookieValue.utf8.count),
+              cookieValue.utf8.allSatisfy({ (33...126).contains($0) && $0 != 59 }) else {
             throw AccessLinkContractError.unauthorized
         }
         guard let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else {
@@ -186,8 +287,23 @@ struct AccessLinkPortalClient: Sendable {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
         request.httpMethod = method
         request.setValue(accept, forHTTPHeaderField: "Accept")
-        request.setValue("Bearer \(credential.sessionToken)", forHTTPHeaderField: "Authorization")
-        request.setValue("aegis_session=\(credential.sessionToken)", forHTTPHeaderField: "Cookie")
+        request.setValue("\(cookieName)=\(cookieValue)", forHTTPHeaderField: "Cookie")
+        if cookieName == "aegis_session" {
+            request.setValue("Bearer \(cookieValue)", forHTTPHeaderField: "Authorization")
+        }
+        if let accountID, !accountID.isEmpty, path != "/api/v1/auth/session" {
+            request.setValue(accountID, forHTTPHeaderField: "X-Aegis-Browser-Account")
+        }
+        if method != "GET" {
+            request.setValue(canonicalOrigin, forHTTPHeaderField: "Origin")
+            if let csrf = csrfToken?.trimmingCharacters(in: .whitespacesAndNewlines), !csrf.isEmpty {
+                request.setValue(csrf, forHTTPHeaderField: "X-CSRF-Token")
+            }
+            if let body {
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = body
+            }
+        }
 
         let (bytes, rawResponse) = try await session.bytes(for: request)
         guard let response = rawResponse as? HTTPURLResponse, response.url == url else {
@@ -241,11 +357,32 @@ final class AccessLinkPortalSession: ObservableObject {
     private var catalogGeneration: UInt64 = 0
     private var inFlightTask: Task<Void, Never>?
     private var activeCredential: AccessLinkPortalCredential?
+    private var cachedCsrfToken: String?
     private var cookieCancellable: AnyCancellable?
     private var onRouteInvalidated: (() -> Void)?
 
+    var isChannelAdmitted: Bool {
+        AccessLinkChannelAdmission.canUseAccountAcceleration(in: channel)
+    }
+
+    var isPortalConfigured: Bool {
+        client != nil
+    }
+
     var isAdmitted: Bool {
-        AccessLinkChannelAdmission.canUseAccountAcceleration(in: channel) && client != nil
+        isChannelAdmitted && isPortalConfigured
+    }
+
+    var loginEntryURL: URL? {
+        client?.loginEntryURL
+    }
+
+    var portalCookieNames: [String] {
+        var names = ["__Host-aegis_user", "aegis_dev_user"]
+        if let preferred = client?.defaultCookieName, !names.contains(preferred) {
+            names.insert(preferred, at: 0)
+        }
+        return names
     }
 
     var supportsCategoriesAndCustomRuleImport: Bool {
@@ -267,13 +404,7 @@ final class AccessLinkPortalSession: ObservableObject {
     }
 
     var permitsManagedConnection: Bool {
-        guard isAdmitted, isSignedIn, scheduler.state == .ready, scheduler.activeNode != nil else {
-            return false
-        }
-        if let summary = subscriptionSummary {
-            return summary.state == .active
-        }
-        return false
+        isAdmitted && isSignedIn && scheduler.state == .ready && scheduler.activeNode != nil
     }
 
     init(
@@ -294,14 +425,16 @@ final class AccessLinkPortalSession: ObservableObject {
         self.state = (admitted && client != nil) ? .signedOut : .disabledByChannel
 
         if let cookieStorage, let host = self.client?.portalHost {
+            let watchedNames = Set(["__Host-aegis_user", "aegis_dev_user", sessionCookieName])
             cookieCancellable = NotificationCenter.default
                 .publisher(for: .NSHTTPCookieManagerCookiesChanged, object: cookieStorage)
                 .receive(on: RunLoop.main)
                 .sink { [weak self, weak cookieStorage] _ in
-                    guard let self, let cookieStorage, self.activeCredential != nil else { return }
+                    guard let self, let cookieStorage, let active = self.activeCredential else { return }
+                    let expectedNames = watchedNames.union([active.cookieName])
                     let hasPortalCookie = (cookieStorage.cookies ?? []).contains { cookie in
                         let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-                        return cookie.name == sessionCookieName && (host == domain || host.hasSuffix(".\(domain)"))
+                        return expectedNames.contains(cookie.name) && (host == domain || host.hasSuffix(".\(domain)"))
                     }
                     if !hasPortalCookie {
                         Task { @MainActor in
@@ -344,19 +477,63 @@ final class AccessLinkPortalSession: ObservableObject {
             return session
         }
         #endif
-        let rawOrigin = (bundle.object(forInfoDictionaryKey: "AegisLinkPortalOrigin") as? String) ?? ""
+        let infoOrigin = (bundle.object(forInfoDictionaryKey: "AegisLinkPortalOrigin") as? String) ?? ""
+        #if DEBUG
+        let rawOrigin = (environment["AEGIS_LINK_PORTAL_ORIGIN"]?.isEmpty == false)
+            ? environment["AEGIS_LINK_PORTAL_ORIGIN"]!
+            : infoOrigin
+        let portalClient = try? AccessLinkPortalClient(origin: rawOrigin, allowSimulatorLoopback: true)
+        #else
+        let rawOrigin = infoOrigin
         let portalClient = try? AccessLinkPortalClient(origin: rawOrigin)
-        return AccessLinkPortalSession(
+        #endif
+        let session = AccessLinkPortalSession(
             channel: channel,
             client: portalClient,
             keychain: keychain,
             defaults: defaults,
             persistentDomainStores: persistentDomainStores
         )
+        session.restoreStoredSessionIfPresent()
+        return session
+    }
+
+    func restoreStoredSessionIfPresent() {
+        guard isAdmitted, activeCredential == nil, (try? keychain.read()) != nil else { return }
+        _ = refresh()
+    }
+
+    func completeInteractiveSignIn(cookieName: String, cookieValue: String) async -> Bool {
+        guard isAdmitted, let client else {
+            state = .disabledByChannel
+            return false
+        }
+        let trimmedName = cookieName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedValue = cookieValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, !trimmedValue.isEmpty else {
+            return false
+        }
+        do {
+            let sessionSnap = try await client.fetchSession(cookieName: trimmedName, cookieValue: trimmedValue)
+            guard sessionSnap.authenticated, let accountID = sessionSnap.accountID else {
+                return false
+            }
+            cachedCsrfToken = sessionSnap.csrfToken
+            if let task = bindSession(accountID: accountID, sessionToken: trimmedValue, cookieName: trimmedName) {
+                await task.value
+            }
+            return isSignedIn
+        } catch {
+            return false
+        }
     }
 
     @discardableResult
-    func bindSession(accountID: String, sessionToken: String) -> Task<Void, Never>? {
+    func bindSession(
+        accountID: String,
+        sessionToken: String,
+        cookieName: String? = nil
+    ) -> Task<Void, Never>? {
         guard isAdmitted, let client else {
             state = .disabledByChannel
             return nil
@@ -364,7 +541,8 @@ final class AccessLinkPortalSession: ObservableObject {
         let next = AccessLinkPortalCredential(
             accountID: accountID,
             sessionToken: sessionToken,
-            portalOrigin: client.canonicalOrigin
+            portalOrigin: client.canonicalOrigin,
+            cookieName: cookieName ?? "aegis_session"
         )
         guard next.isValid else {
             Task { await signOut(remoteLogout: false) }
@@ -385,11 +563,13 @@ final class AccessLinkPortalSession: ObservableObject {
 
     func signOut(remoteLogout: Bool = true) async {
         let previousCredential = activeCredential ?? (try? keychain.read())
+        let previousCsrf = cachedCsrfToken
         requestEpoch = UUID()
         inFlightTask?.cancel()
         inFlightTask = nil
         isRefreshing = false
         activeCredential = nil
+        cachedCsrfToken = nil
         subscriptionSummary = nil
         gcsaRules = nil
         try? keychain.save(nil)
@@ -418,7 +598,11 @@ final class AccessLinkPortalSession: ObservableObject {
         }
 
         if remoteLogout, let client, let previousCredential {
-            try? await client.logout(previousCredential)
+            var csrf = previousCsrf
+            if csrf == nil {
+                csrf = (try? await client.fetchSession(previousCredential))?.csrfToken
+            }
+            try? await client.logout(previousCredential, csrfToken: csrf)
         }
     }
 
@@ -486,29 +670,55 @@ final class AccessLinkPortalSession: ObservableObject {
                     await self.signOut(remoteLogout: false)
                     return
                 }
-
-                let subSnap = try await client.fetchSubscription(credential)
-                guard self.requestEpoch == epoch, self.matchesStoredCredential(credential) else { return }
+                self.cachedCsrfToken = sessionSnap.csrfToken
 
                 var fetchedNodes: [AccessLinkManagedProxyNode] = []
+                var advertisedRulesVersion: String?
                 var catalogFailed = false
-                if subSnap.state == .active {
+                do {
+                    let catalogResult = try await client.fetchBrowserProxiesWithHeaders(credential)
+                    fetchedNodes = catalogResult.nodes
+                    advertisedRulesVersion = catalogResult.rulesVersionHeader
+                } catch AccessLinkContractError.unauthorized {
+                    throw AccessLinkContractError.unauthorized
+                } catch {
+                    catalogFailed = true
+                }
+                guard self.requestEpoch == epoch, self.matchesStoredCredential(credential) else { return }
+
+                // Subscription quota summary is informational ("—" fallback on missing or non-auth errors)
+                // and must not block managed catalog authorization.
+                var subSnap: AccessLinkSubscriptionSummary? = nil
+                do {
+                    subSnap = try await client.fetchSubscription(credential)
+                } catch AccessLinkContractError.unauthorized {
+                    throw AccessLinkContractError.unauthorized
+                } catch {
+                    subSnap = nil
+                }
+                guard self.requestEpoch == epoch, self.matchesStoredCredential(credential) else { return }
+
+                let shouldFetchRules: Bool = {
+                    if let version = advertisedRulesVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !version.isEmpty {
+                        return self.gcsaRules?.version != version
+                    }
+                    return self.gcsaRules == nil
+                }()
+                if shouldFetchRules {
                     do {
-                        fetchedNodes = try await client.fetchBrowserProxies(credential)
+                        let fetchedRules = try await client.fetchBrowserRules(credential)
+                        if self.requestEpoch == epoch, self.matchesStoredCredential(credential) {
+                            self.gcsaRules = fetchedRules
+                            self.saveCachedGcsaRules(fetchedRules, for: credential)
+                        }
                     } catch AccessLinkContractError.unauthorized {
                         throw AccessLinkContractError.unauthorized
                     } catch {
-                        catalogFailed = true
+                        // Non-auth rule fetch error preserves cached/existing rules.
                     }
                 }
                 guard self.requestEpoch == epoch, self.matchesStoredCredential(credential) else { return }
-
-                if let fetchedRules = try? await client.fetchBrowserRules(credential),
-                   self.requestEpoch == epoch,
-                   self.matchesStoredCredential(credential) {
-                    self.gcsaRules = fetchedRules
-                    self.saveCachedGcsaRules(fetchedRules, for: credential)
-                }
 
                 self.subscriptionSummary = subSnap
                 self.state = .ready(accountID: credential.accountID, displayName: sessionSnap.displayName)
@@ -583,7 +793,7 @@ final class AccessLinkPortalSession: ObservableObject {
     }
 
     func selectActiveNodeParametersForDemand() throws -> AccessRealityVisionParameters {
-        guard isAdmitted, isSignedIn, subscriptionSummary?.state == .active else {
+        guard isAdmitted, isSignedIn else {
             throw AccessSiteSessionError.nodeUnavailable
         }
         if scheduler.state == .allNodesUnavailable {

@@ -2,6 +2,7 @@ import AccessKit
 import BrowserKit
 import SwiftUI
 import UniformTypeIdentifiers
+import WebKit
 
 private struct AccessLinkPortalSessionEnvironmentKey: EnvironmentKey {
     static let defaultValue: AccessLinkPortalSession? = nil
@@ -14,19 +15,269 @@ extension EnvironmentValues {
     }
 }
 
+/// Interactive native login sheet for Aegis Link portal (`/login/browser#aegis-native`).
+/// Uses an isolated non-persistent `WKWebsiteDataStore` so browser cookies never leak out
+/// and only the verified session cookie is sealed into Keychain (`ThisDeviceOnly`).
+struct AccessLinkPortalLoginSheet: View {
+    @ObservedObject var portal: AccessLinkPortalSession
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var verificationNonce = 0
+    @State private var verifying = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if let message = errorMessage {
+                    HStack {
+                        Text(message)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color(.secondarySystemBackground))
+                }
+                if let entryURL = portal.loginEntryURL {
+                    PortalLoginWebView(
+                        entryURL: entryURL,
+                        portalHost: portal.portalHost ?? "",
+                        cookieNames: portal.portalCookieNames,
+                        verificationNonce: verificationNonce,
+                        onBeginVerification: {
+                            verifying = true
+                            errorMessage = nil
+                        },
+                        onCapturedCookie: { name, value in
+                            let ok = await portal.completeInteractiveSignIn(
+                                cookieName: name,
+                                cookieValue: value
+                            )
+                            verifying = false
+                            if ok {
+                                dismiss()
+                            } else {
+                                errorMessage = "未能确认登录状态，请完成登录后再试。"
+                            }
+                            return ok
+                        },
+                        onMissingCookie: {
+                            verifying = false
+                            errorMessage = "未检测到已登录会话，请在页面完成登录。"
+                        }
+                    )
+                } else {
+                    ContentUnavailableView(
+                        "未配置 Aegis Link 门户地址",
+                        systemImage: "exclamationmark.triangle"
+                    )
+                }
+            }
+            .navigationTitle("登录 Aegis Link")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        verificationNonce &+= 1
+                    } label: {
+                        if verifying {
+                            ProgressView()
+                        } else {
+                            Text("已完成登录")
+                        }
+                    }
+                    .disabled(verifying || portal.loginEntryURL == nil)
+                    .accessibilityIdentifier("access-link-verify-login")
+                }
+            }
+        }
+    }
+}
+
+private struct PortalLoginWebView: UIViewRepresentable {
+    let entryURL: URL
+    let portalHost: String
+    let cookieNames: [String]
+    let verificationNonce: Int
+    let onBeginVerification: @MainActor () -> Void
+    let onCapturedCookie: @MainActor (String, String) async -> Bool
+    let onMissingCookie: @MainActor () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        context.coordinator.observeURL(of: webView)
+        context.coordinator.lastNonce = verificationNonce
+        webView.load(URLRequest(url: entryURL))
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        context.coordinator.parent = self
+        if context.coordinator.lastNonce != verificationNonce {
+            context.coordinator.lastNonce = verificationNonce
+            context.coordinator.verifyStoredCookies(in: webView)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.teardown(webView: uiView)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var parent: PortalLoginWebView
+        var lastNonce = 0
+        private var handlingCompletion = false
+        private var urlObservation: NSKeyValueObservation?
+
+        init(parent: PortalLoginWebView) {
+            self.parent = parent
+        }
+
+        func observeURL(of webView: WKWebView) {
+            urlObservation?.invalidate()
+            urlObservation = webView.observe(\.url, options: [.new]) { [weak self, weak webView] _, _ in
+                Task { @MainActor [weak self, weak webView] in
+                    guard let self, let webView,
+                          let current = webView.url,
+                          self.isLoginSuccessURL(current) else {
+                        return
+                    }
+                    self.verifyStoredCookies(in: webView)
+                }
+            }
+        }
+
+        func teardown(webView: WKWebView) {
+            urlObservation?.invalidate()
+            urlObservation = nil
+            webView.navigationDelegate = nil
+            webView.stopLoading()
+            webView.configuration.websiteDataStore.removeData(
+                ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                modifiedSince: .distantPast
+            ) {}
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let target = navigationAction.request.url else {
+                decisionHandler(.cancel)
+                return
+            }
+            if navigationAction.targetFrame == nil || navigationAction.targetFrame?.isMainFrame == true {
+                guard isSameOrigin(target, as: parent.entryURL) else {
+                    decisionHandler(.cancel)
+                    return
+                }
+                if navigationAction.targetFrame == nil {
+                    webView.load(navigationAction.request)
+                    decisionHandler(.cancel)
+                    return
+                }
+                decisionHandler(.allow)
+                return
+            }
+            let scheme = target.scheme?.lowercased() ?? ""
+            if target.absoluteString == "about:blank" || scheme == "https" {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard let current = webView.url,
+                  isLoginSuccessURL(current) else {
+                return
+            }
+            verifyStoredCookies(in: webView)
+        }
+
+        func verifyStoredCookies(in webView: WKWebView) {
+            guard !handlingCompletion else { return }
+            handlingCompletion = true
+            parent.onBeginVerification()
+            let store = webView.configuration.websiteDataStore
+            let portalHost = parent.portalHost.lowercased()
+            let candidateNames = parent.cookieNames
+            store.httpCookieStore.getAllCookies { [weak self] cookies in
+                let matched: HTTPCookie? = candidateNames.lazy.compactMap { wanted in
+                    cookies.first { cookie in
+                        let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                        let hostMatch = portalHost == domain || portalHost.hasSuffix("." + domain)
+                        return hostMatch && cookie.name == wanted && !cookie.value.isEmpty
+                    }
+                }.first
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer { self.handlingCompletion = false }
+                    if let matched {
+                        let ok = await self.parent.onCapturedCookie(matched.name, matched.value)
+                        if ok {
+                            await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+                        }
+                    } else {
+                        self.parent.onMissingCookie()
+                    }
+                }
+            }
+        }
+
+        private func isSameOrigin(_ lhs: URL, as rhs: URL) -> Bool {
+            lhs.scheme?.lowercased() == rhs.scheme?.lowercased() &&
+            lhs.host?.lowercased() == rhs.host?.lowercased() &&
+            lhs.port == rhs.port
+        }
+
+        private func isLoginSuccessURL(_ url: URL) -> Bool {
+            guard isSameOrigin(url, as: parent.entryURL) else { return false }
+            let path = url.path
+            let fragment = url.fragment ?? ""
+            if path == "/account" { return true }
+            if (path == "/login/browser/success" || path == "/login/browser/registered") && fragment == "aegis-complete" {
+                return true
+            }
+            return false
+        }
+    }
+}
+
 /// Read-only Aegis Link account & permanent quota summary card for `AccessUsagePage`.
 /// Shields all node IDs, node names, latencies, and egress details from the user.
 struct AccessLinkPortalUsageView: View {
     @ObservedObject var portal: AccessLinkPortalSession
     @Environment(\.scenePhase) private var scenePhase
+    @State private var showingLoginSheet = false
 
     var body: some View {
         Section("账号与额度") {
             switch portal.state {
             case .disabledByChannel:
-                Text("当前版本未开放账号加速测试。")
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("access-link-usage-disabled")
+                if portal.isChannelAdmitted && !portal.isPortalConfigured {
+                    Text("当前构建未配置 Aegis Link 门户地址。")
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("access-link-usage-unconfigured")
+                } else {
+                    Text("当前版本未开放账号加速测试。")
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("access-link-usage-disabled")
+                }
             case .signedOut:
                 ContentUnavailableView {
                     Label("尚未登录 Aegis Link 账号", systemImage: "person.crop.circle")
@@ -34,6 +285,12 @@ struct AccessLinkPortalUsageView: View {
                     Text("登录后可获取网站加速授权与流量额度。")
                 }
                 .accessibilityIdentifier("access-link-usage-signed-out")
+                if portal.isPortalConfigured {
+                    Button("登录 Aegis Link") {
+                        showingLoginSheet = true
+                    }
+                    .accessibilityIdentifier("access-link-sign-in")
+                }
                 LabeledContent("已用流量", value: AccessLinkSubscriptionSummary.placeholderDisplay)
                     .accessibilityIdentifier("access-link-usage-used")
                 LabeledContent("剩余流量", value: AccessLinkSubscriptionSummary.placeholderDisplay)
@@ -53,6 +310,12 @@ struct AccessLinkPortalUsageView: View {
                 Text("账号服务暂时不可用，请稍后重试。")
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("access-link-usage-unavailable")
+                if portal.isPortalConfigured && portal.currentAccountID == nil {
+                    Button("登录 Aegis Link") {
+                        showingLoginSheet = true
+                    }
+                    .accessibilityIdentifier("access-link-sign-in")
+                }
                 LabeledContent("已用流量", value: portal.subscriptionSummary?.usedBytesDisplay ?? AccessLinkSubscriptionSummary.placeholderDisplay)
                     .accessibilityIdentifier("access-link-usage-used")
                 LabeledContent("剩余流量", value: portal.subscriptionSummary?.remainingBytesDisplay ?? AccessLinkSubscriptionSummary.placeholderDisplay)
@@ -96,6 +359,9 @@ struct AccessLinkPortalUsageView: View {
                 }
                 .accessibilityIdentifier("access-link-signout")
             }
+        }
+        .sheet(isPresented: $showingLoginSheet) {
+            AccessLinkPortalLoginSheet(portal: portal)
         }
     }
 
