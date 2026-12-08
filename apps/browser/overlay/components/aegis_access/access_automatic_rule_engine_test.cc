@@ -558,6 +558,78 @@ void TestDevAlphaCategoriesCustomImportAndBetaFailClosedGate() {
                                      beta_cn) ==
               AutomaticHostRouteDecision::kDirectRule,
           "Beta must ignore custom +wikipedia.org so GCSA -wikipedia.org wins");
+
+  // 4) Exercise ScopedEntryCountForRegion (all 3 regions + exact-host branch)
+  //    and enum/error helper round-trips so standalone LCOV stays consistent.
+  Require(bundled.EntryCountForRegion(NetworkRegion::kMainlandChina) > 0 &&
+              bundled.EntryCountForRegion(
+                  NetworkRegion::kOutsideMainlandChina) > 0 &&
+              bundled.EntryCountForRegion(NetworkRegion::kUnknown) ==
+                  bundled.TotalAdmittedEntryCount(),
+          "region entry counts must reflect admitted sets");
+  Require(bundled.ScopedEntryCountForRegion(
+              NetworkRegion::kMainlandChina, CommunityRuleScope::kAll,
+              dev_alpha_ext.overseas_categories,
+              dev_alpha_ext.mainland_categories) ==
+              bundled.EntryCountForRegion(NetworkRegion::kMainlandChina),
+          "kAll scope must match whole-set region entry count");
+
+  aegis_access::CommunityGeoSiteSnapshot scoped_snapshot = bundled;
+  scoped_snapshot.mainland_category_exact_hosts[MainlandCategory::kDouban]
+      .push_back("exact-douban.org");
+  const size_t scoped_cn = scoped_snapshot.ScopedEntryCountForRegion(
+      NetworkRegion::kMainlandChina, CommunityRuleScope::kCategories,
+      dev_alpha_ext.overseas_categories, dev_alpha_ext.mainland_categories);
+  const size_t scoped_non_cn = scoped_snapshot.ScopedEntryCountForRegion(
+      NetworkRegion::kOutsideMainlandChina, CommunityRuleScope::kCategories,
+      dev_alpha_ext.overseas_categories, dev_alpha_ext.mainland_categories);
+  const size_t scoped_unknown = scoped_snapshot.ScopedEntryCountForRegion(
+      NetworkRegion::kUnknown, CommunityRuleScope::kCategories,
+      dev_alpha_ext.overseas_categories, dev_alpha_ext.mainland_categories);
+  Require(scoped_cn > 0 && scoped_non_cn > 0 &&
+              scoped_unknown == scoped_cn + scoped_non_cn,
+          "scoped counts must cover overseas/mainland/unknown and exact hosts");
+
+  using aegis_access::CommunityRuleScopeToString;
+  using aegis_access::CustomRulesParseErrorToString;
+  using aegis_access::NetworkRegionSource;
+  using aegis_access::NetworkRegionSourceToString;
+  using aegis_access::NetworkRegionToString;
+  using aegis_access::OverseasCategoryToString;
+  using aegis_access::ParseCommunityRuleScope;
+  using aegis_access::ParseNetworkRegion;
+  using aegis_access::ParseNetworkRegionSource;
+  Require(ParseNetworkRegionSource(NetworkRegionSourceToString(
+              NetworkRegionSource::kFollowCurrentNetwork)) ==
+              NetworkRegionSource::kFollowCurrentNetwork &&
+          ParseNetworkRegionSource(
+              NetworkRegionSourceToString(NetworkRegionSource::kManual)) ==
+              NetworkRegionSource::kManual &&
+          !ParseNetworkRegionSource("bad").has_value(),
+          "network region source enum round-trip");
+  Require(ParseNetworkRegion(
+              NetworkRegionToString(NetworkRegion::kMainlandChina)) ==
+              NetworkRegion::kMainlandChina &&
+          ParseNetworkRegion(
+              NetworkRegionToString(NetworkRegion::kOutsideMainlandChina)) ==
+              NetworkRegion::kOutsideMainlandChina &&
+          ParseNetworkRegion(NetworkRegionToString(NetworkRegion::kUnknown)) ==
+              NetworkRegion::kUnknown &&
+          !ParseNetworkRegion("bad").has_value(),
+          "network region enum round-trip");
+  Require(ParseCommunityRuleScope(
+              CommunityRuleScopeToString(CommunityRuleScope::kAll)) ==
+              CommunityRuleScope::kAll &&
+          ParseCommunityRuleScope(
+              CommunityRuleScopeToString(CommunityRuleScope::kCategories)) ==
+              CommunityRuleScope::kCategories &&
+          !ParseCommunityRuleScope("bad").has_value(),
+          "community rule scope enum round-trip");
+  Require(!OverseasCategoryToString(OverseasCategory::kAi).empty() &&
+              CustomRulesParseErrorToString(
+                  CustomRulesParseError::kInvalidSyntaxOrDomain) ==
+                  "invalid_syntax_or_domain",
+          "category and custom rule error string conversions");
 }
 
 }  // namespace

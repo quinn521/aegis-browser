@@ -52,17 +52,11 @@ source_set("access_inbound_preferences") {
 }
 
 source_set("access_link_portal_contract") {
-  sources = [
-    "access_link_portal_contract.cc",
-    "access_link_portal_contract.h",
-  ]
+  sources = access_core_sources.access_link_portal_contract
 }
 
 source_set("access_account_node_scheduler") {
-  sources = [
-    "access_account_node_scheduler.cc",
-    "access_account_node_scheduler.h",
-  ]
+  sources = access_core_sources.access_account_node_scheduler
   public_deps = [
     ":access_link_portal_contract",
     ":access_route_types",
@@ -70,18 +64,11 @@ source_set("access_account_node_scheduler") {
 }
 
 source_set("access_website_acceleration_mode") {
-  sources = [
-    "access_website_acceleration_mode.cc",
-    "access_website_acceleration_mode.h",
-  ]
+  sources = access_core_sources.access_website_acceleration_mode
 }
 
 source_set("access_automatic_rule_engine") {
-  sources = [
-    "access_automatic_geosite_bundled.cc",
-    "access_automatic_rule_engine.cc",
-    "access_automatic_rule_engine.h",
-  ]
+  sources = access_core_sources.access_automatic_rule_engine
   public_deps = [ ":access_website_acceleration_mode" ]
 }
 
