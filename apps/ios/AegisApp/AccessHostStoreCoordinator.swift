@@ -1432,7 +1432,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 }
                 return hitMainland ? .service : .original
             }
-            return Self.bundledOverseasCatalogue?.excludes(host) == false
+            return Self.bundledOverseasCatalogue?.excludes(host) != true
                 && AccessOverseasCatalogue.mayProject(host, in: Array(selectedOverseasCategories))
                 ? .service : .original
         }
@@ -1444,7 +1444,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         }
         let overseas = overseasRoute(url, useCurrentRegion: useCurrentRegion)
         if overseas.match == .managed { return .overseas(overseas.grant) }
-        return Self.bundledOverseasCatalogue?.excludes(host) == false
+        return Self.bundledOverseasCatalogue?.excludes(host) != true
             && AccessOverseasCatalogue.mayProject(host, in: AccessOverseasCategory.allCases)
             ? .service : .original
     }

@@ -654,7 +654,10 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         addTeardownBlock { try? portalKeychain.save(nil) }
         let portal = AccessLinkPortalSession(
             channel: .alpha,
-            client: try AccessLinkPortalClient(origin: "http://127.0.0.1:\(server.port)"),
+            client: try AccessLinkPortalClient(
+                origin: "http://127.0.0.1:\(server.port)",
+                allowSimulatorLoopback: true
+            ),
             keychain: portalKeychain,
             defaults: defaults
         )
