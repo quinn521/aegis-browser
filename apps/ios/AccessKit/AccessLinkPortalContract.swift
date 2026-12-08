@@ -449,11 +449,6 @@ public struct AccessCustomLocalRuleSet: Equatable, Sendable {
         if text.isEmpty {
             throw ParseError.empty
         }
-        for byte in text.utf8 {
-            if byte == 0 || (byte < 0x20 && byte != 0x0A && byte != 0x0D && byte != 0x09) || byte == 0x7F {
-                throw ParseError.invalidCharacters(line: 1)
-            }
-        }
 
         var proxySuffix = Set<String>()
         var proxyExact = Set<String>()
@@ -462,12 +457,17 @@ public struct AccessCustomLocalRuleSet: Equatable, Sendable {
         var seenEntries = Set<String>()
         var entryCount = 0
 
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let normalizedText = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalizedText.split(separator: "\n", omittingEmptySubsequences: false)
         for (idx, rawSlice) in lines.enumerated() {
             let lineNumber = idx + 1
-            var line = String(rawSlice)
-            if line.hasSuffix("\r") {
-                line.removeLast()
+            let line = String(rawSlice)
+            for byte in line.utf8 {
+                if byte == 0 || (byte < 0x20 && byte != 0x09) || byte == 0x7F {
+                    throw ParseError.invalidCharacters(line: lineNumber)
+                }
             }
             let trimmed = line.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
             if trimmed.isEmpty || trimmed.hasPrefix("#") {

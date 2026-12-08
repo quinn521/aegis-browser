@@ -50,6 +50,26 @@ final class AccessAccountNodeSchedulerTests: XCTestCase {
             XCTAssertEqual(error as? AccessCustomLocalRuleSet.ParseError, .duplicateEntry(line: 2))
         }
 
+        // CRLF line endings must split properly, preserve comments/blank lines, and report 1-based line numbers.
+        let crlfParsed = try AccessCustomLocalRuleSet.parse(
+            text: "# comment\r\n+github.com\r\n\r\n-google.com\r\n",
+            fileName: "crlf-rules.txt",
+            updatedAtISO8601: "2026-12-08T03:00:00Z"
+        )
+        XCTAssertEqual(crlfParsed.totalEntryCount, 2)
+        XCTAssertTrue(crlfParsed.matchesProxy("gist.github.com"))
+        XCTAssertTrue(crlfParsed.matchesDirect("www.google.com"))
+        XCTAssertThrowsError(
+            try AccessCustomLocalRuleSet.parse(text: "# comment\r\n+github.com\r\nmissing-prefix.org\r\n")
+        ) { error in
+            XCTAssertEqual(error as? AccessCustomLocalRuleSet.ParseError, .invalidSyntaxOrDomain(line: 3))
+        }
+        XCTAssertThrowsError(
+            try AccessCustomLocalRuleSet.parse(text: "+github.com\r\n+bad\u{0007}host.org\r\n")
+        ) { error in
+            XCTAssertEqual(error as? AccessCustomLocalRuleSet.ParseError, .invalidCharacters(line: 2))
+        }
+
         // >2048 rows rejects whole batch.
         let overflow = (0..<2_049).map { "+host\($0).example.com" }.joined(separator: "\n")
         XCTAssertThrowsError(try AccessCustomLocalRuleSet.parse(text: overflow)) { error in

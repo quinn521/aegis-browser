@@ -1103,10 +1103,25 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
 
     var activeCommunityDisplayEntryCount: Int {
         if supportsCategoriesAndCustomRuleImport, communityRuleScope == .categories {
-            let region = effectivePortalAutomaticRegion(useCurrentRegion: false)
+            let view = geoSiteCache.flatMap { websitePolicyView(using: $0) } ?? geoSiteView
+            let region = activePortalRegion(view: view, useCurrentRegion: false)
             if region == .outsideMainland {
+                if let view {
+                    return selectedMainlandCategories.reduce(0) { sum, cat in
+                        if case .available(let group, _)? = view.groups[cat] {
+                            return sum + group.rules.count
+                        }
+                        return sum
+                    }
+                }
                 return selectedMainlandCategories.reduce(0) { sum, cat in
                     sum + (AccessGeoSiteCatalogue.bundled.groups[cat]?.rules.count ?? 0)
+                }
+            }
+            if let view {
+                guard view.overseas.selection.enabled, !view.overseas.remotelyPaused else { return 0 }
+                return selectedOverseasCategories.reduce(0) { sum, cat in
+                    sum + (view.overseas.projectedHosts[cat]?.count ?? 0)
                 }
             }
             let projected = AccessOverseasCategory.allCases
@@ -1255,14 +1270,183 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         }
     }
 
-    private func effectivePortalAutomaticRegion(useCurrentRegion: Bool) -> AccessGeoSiteCache.Region {
+    private func activePortalRegion(
+        view: AccessGeoSiteCache.View?,
+        useCurrentRegion: Bool
+    ) -> AccessGeoSiteCache.Region {
         if let override = portalManualRegionOverride {
             return override
+        }
+        if let selection = view?.selection {
+            if selection.usesAutomaticRegion {
+                return routingRegion(useCurrent: useCurrentRegion) ?? .mainland
+            }
+            if let manualRegion = selection.region {
+                return manualRegion
+            }
         }
         if let resolved = routingRegion(useCurrent: useCurrentRegion) {
             return resolved
         }
         return .mainland
+    }
+
+    private static let bundledOverseasCatalogue: AccessOverseasCatalogue? =
+        (try? AccessOverseasCacheSnapshot.bundled())?.catalogue
+
+    private func portalCommunityExcludesHost(_ rawHost: String, useCurrentRegion: Bool) -> Bool {
+        let host = rawHost.lowercased()
+        if let cache = geoSiteCache, let view = websitePolicyView(using: cache) {
+            let automaticRegion = routingRegion(useCurrent: useCurrentRegion)
+            guard portalManualRegionOverride != nil || view.selection?.hasUnknownRegion(automaticRegion: automaticRegion) != true else {
+                return false
+            }
+            let region = activePortalRegion(view: view, useCurrentRegion: useCurrentRegion)
+            guard region == .mainland, !view.overseas.remotelyPaused else { return false }
+            if let policy = view.overseas.policy {
+                return policy.excludes(host)
+            }
+            if let ceiling = view.overseas.ceiling {
+                return ceiling.catalogue.excludes(host)
+            }
+            if let held = view.overseas.verifiedScopeWhileHeld {
+                return held.catalogue.excludes(host)
+            }
+            if !view.overseas.hasSavedSelection {
+                return Self.bundledOverseasCatalogue?.excludes(host) == true
+            }
+            return false
+        }
+        let region = activePortalRegion(view: nil, useCurrentRegion: useCurrentRegion)
+        guard region == .mainland else { return false }
+        return Self.bundledOverseasCatalogue?.excludes(host) == true
+    }
+
+    private func evaluatePortalCommunityRoute(
+        url: URL,
+        host: String,
+        effectiveScope: AccessOverseasSelection.Mode,
+        useCurrentRegion: Bool
+    ) -> WebsiteRoute {
+        if let cache = geoSiteCache {
+            guard let view = websitePolicyView(using: cache) else {
+                return .indeterminate
+            }
+            if effectiveScope == .categories {
+                let automaticRegion = routingRegion(useCurrent: useCurrentRegion)
+                if portalManualRegionOverride == nil,
+                   view.selection?.hasUnknownRegion(automaticRegion: automaticRegion) == true {
+                    if let eligibleHost = AccessOverseasCatalogue.eligibleHost(url),
+                       view.overseas.match(url) == .indeterminate,
+                       selectedOverseasCategories.contains(where: {
+                           !view.overseas.projectedHosts.isEmpty
+                               ? view.overseas.projectedHosts[$0]?.contains(eligibleHost) == true
+                               : AccessOverseasCatalogue.mayProject(eligibleHost, in: [$0])
+                       }) {
+                        return .indeterminate
+                    }
+                    if !selectedMainlandCategories.isEmpty {
+                        if view.status != .ready {
+                            return .indeterminate
+                        }
+                        let mainlandHold = selectedMainlandCategories.contains { category in
+                            switch view.groups[category] {
+                            case .expired(let group, _):
+                                return group?.rules.contains(where: { $0.matches(host) }) != false
+                            case .unavailable, nil:
+                                return true
+                            case .available, .withdrawn:
+                                return false
+                            }
+                        }
+                        if mainlandHold {
+                            return .indeterminate
+                        }
+                    }
+                    return .original
+                }
+                let region = activePortalRegion(view: view, useCurrentRegion: useCurrentRegion)
+                if region == .outsideMainland {
+                    guard !selectedMainlandCategories.isEmpty else { return .original }
+                    guard view.status == .ready else { return .indeterminate }
+                    var unresolved = false
+                    for category in selectedMainlandCategories {
+                        switch view.groups[category] {
+                        case .available(let group, _):
+                            if group.rules.contains(where: { $0.matches(host) }) {
+                                return .service
+                            }
+                        case .expired(let group, _):
+                            if group?.rules.contains(where: { $0.matches(host) }) != false {
+                                unresolved = true
+                            }
+                        case .withdrawn:
+                            break
+                        case .unavailable, nil:
+                            unresolved = true
+                        }
+                    }
+                    return unresolved ? .indeterminate : .original
+                }
+                let overseas = view.overseas
+                guard overseas.selection.enabled, !overseas.remotelyPaused,
+                      let eligibleHost = AccessOverseasCatalogue.eligibleHost(url) else {
+                    return .original
+                }
+                let matchesSelectedCategory: Bool = {
+                    if !overseas.projectedHosts.isEmpty {
+                        return selectedOverseasCategories.contains {
+                            overseas.projectedHosts[$0]?.contains(eligibleHost) == true
+                        }
+                    }
+                    return AccessOverseasCatalogue.mayProject(eligibleHost, in: Array(selectedOverseasCategories))
+                }()
+                switch overseas.match(url) {
+                case .original:
+                    return .original
+                case .indeterminate:
+                    return matchesSelectedCategory ? .indeterminate : .original
+                case .managed:
+                    guard !overseas.projectedHosts.isEmpty else { return .original }
+                    let matched = Set(selectedOverseasCategories.filter {
+                        overseas.projectedHosts[$0]?.contains(eligibleHost) == true
+                    })
+                    guard !matched.isEmpty else { return .original }
+                    guard let version = overseas.activeTag else { return .indeterminate }
+                    return .overseas(.categories(matched, release: version))
+                }
+            }
+            let smart = smartMatch(url, useCurrentRegion: useCurrentRegion)
+            if smart == .managed { return .service }
+            let overseas = overseasRoute(url, useCurrentRegion: useCurrentRegion)
+            if overseas.match == .managed { return .overseas(overseas.grant) }
+            if smart == .indeterminate || overseas.match == .indeterminate { return .indeterminate }
+            return .original
+        }
+
+        let region = activePortalRegion(view: nil, useCurrentRegion: useCurrentRegion)
+        if effectiveScope == .categories {
+            if region == .outsideMainland {
+                let hitMainland = selectedMainlandCategories.contains { cat in
+                    AccessGeoSiteCatalogue.bundled.groups[cat]?.rules.contains(where: { $0.matches(host) }) == true
+                }
+                return hitMainland ? .service : .original
+            }
+            return Self.bundledOverseasCatalogue?.excludes(host) == false
+                && AccessOverseasCatalogue.mayProject(host, in: Array(selectedOverseasCategories))
+                ? .service : .original
+        }
+        if region == .outsideMainland {
+            let hitAllMainland = AccessGeoSiteCache.Selection.mainlandCategories.contains { cat in
+                AccessGeoSiteCatalogue.bundled.groups[cat]?.rules.contains(where: { $0.matches(host) }) == true
+            }
+            return hitAllMainland ? .service : .original
+        }
+        let overseas = overseasRoute(url, useCurrentRegion: useCurrentRegion)
+        if overseas.match == .managed { return .overseas(overseas.grant) }
+        return Self.bundledOverseasCatalogue?.excludes(host) == false
+            && AccessOverseasCatalogue.mayProject(host, in: AccessOverseasCategory.allCases)
+            ? .service : .original
     }
 
     private func evaluatePortalAutomaticRoute(
@@ -1288,47 +1472,31 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         if activeGcsa?.matchesDirect(host) == true {
             return .original
         }
+        if communityRulesEnabled && portalCommunityExcludesHost(host, useCurrentRegion: useCurrentRegion) {
+            return .original
+        }
 
         // Layer 9: Community (scoped to categories ONLY on DEV/Alpha; forced whole-set on Beta) + GCSA PROXY.
+        var communityRoute: WebsiteRoute = .original
         if communityRulesEnabled {
             let effectiveScope: AccessOverseasSelection.Mode =
                 supportsCategoriesAndCustomRuleImport ? communityRuleScope : .all
-            if effectiveScope == .categories {
-                let region = effectivePortalAutomaticRegion(useCurrentRegion: useCurrentRegion)
-                if region == .outsideMainland {
-                    let hitMainland = selectedMainlandCategories.contains { cat in
-                        AccessGeoSiteCatalogue.bundled.groups[cat]?.rules.contains(where: { $0.matches(host) }) == true
-                    }
-                    if hitMainland { return .service }
-                } else if AccessOverseasCatalogue.mayProject(host, in: Array(selectedOverseasCategories)) {
-                    return .service
-                }
-            } else {
-                if geoSiteCache != nil {
-                    let smart = smartMatch(url, useCurrentRegion: useCurrentRegion)
-                    if smart == .managed { return .service }
-                    let overseas = overseasRoute(url, useCurrentRegion: useCurrentRegion)
-                    if overseas.match == .managed { return .overseas(overseas.grant) }
-                } else {
-                    let region = effectivePortalAutomaticRegion(useCurrentRegion: useCurrentRegion)
-                    if region == .outsideMainland {
-                        let hitAllMainland = AccessGeoSiteCache.Selection.mainlandCategories.contains { cat in
-                            AccessGeoSiteCatalogue.bundled.groups[cat]?.rules.contains(where: { $0.matches(host) }) == true
-                        }
-                        if hitAllMainland { return .service }
-                    } else {
-                        let overseas = overseasRoute(url, useCurrentRegion: useCurrentRegion)
-                        if overseas.match == .managed { return .overseas(overseas.grant) }
-                        if AccessOverseasCatalogue.mayProject(host, in: AccessOverseasCategory.allCases) {
-                            return .service
-                        }
-                    }
-                }
+            communityRoute = evaluatePortalCommunityRoute(
+                url: url,
+                host: host,
+                effectiveScope: effectiveScope,
+                useCurrentRegion: useCurrentRegion
+            )
+            if communityRoute.isExactHostService {
+                return communityRoute
             }
         }
 
         if activeGcsa?.matchesProxy(host) == true {
             return .service
+        }
+        if communityRoute == .indeterminate {
+            return .indeterminate
         }
         if legacyRouteIntent(tab: tab, key: key) == .on {
             return .legacy
@@ -1344,33 +1512,22 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         }
         let activeGcsa = (gcsaRulesEnabled && portal.isSignedIn) ? portal.gcsaRules : nil
         if activeGcsa?.matchesDirect(host) == true { return false }
-        if activeGcsa?.matchesProxy(host) == true { return true }
-        guard communityRulesEnabled else { return false }
-        let effectiveScope: AccessOverseasSelection.Mode =
-            supportsCategoriesAndCustomRuleImport ? communityRuleScope : .all
-        if effectiveScope == .categories {
-            let region = effectivePortalAutomaticRegion(useCurrentRegion: false)
-            if region == .outsideMainland {
-                return selectedMainlandCategories.contains { cat in
-                    AccessGeoSiteCatalogue.bundled.groups[cat]?.rules.contains(where: { $0.matches(host) }) == true
-                }
-            }
-            return AccessOverseasCatalogue.mayProject(host, in: Array(selectedOverseasCategories))
+        if communityRulesEnabled && portalCommunityExcludesHost(host, useCurrentRegion: false) {
+            return false
         }
-        if let url = URL(string: "https://\(host)/") {
-            if geoSiteCache != nil {
-                return overseasRoute(url).match == .managed || smartMatch(url) == .managed
+        if communityRulesEnabled, let url = URL(string: "https://\(host)/") {
+            let effectiveScope: AccessOverseasSelection.Mode =
+                supportsCategoriesAndCustomRuleImport ? communityRuleScope : .all
+            if evaluatePortalCommunityRoute(
+                url: url,
+                host: host,
+                effectiveScope: effectiveScope,
+                useCurrentRegion: false
+            ).isExactHostService {
+                return true
             }
-            let region = effectivePortalAutomaticRegion(useCurrentRegion: false)
-            if region == .outsideMainland {
-                return AccessGeoSiteCache.Selection.mainlandCategories.contains { cat in
-                    AccessGeoSiteCatalogue.bundled.groups[cat]?.rules.contains(where: { $0.matches(host) }) == true
-                }
-            }
-            if overseasRoute(url).match == .managed { return true }
-            return AccessOverseasCatalogue.mayProject(host, in: AccessOverseasCategory.allCases)
         }
-        return false
+        return activeGcsa?.matchesProxy(host) == true
     }
 
     func purgeAccountBoundWebsiteChoices() {

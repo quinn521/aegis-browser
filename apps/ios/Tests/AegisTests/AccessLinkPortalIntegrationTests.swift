@@ -17,13 +17,14 @@ private final class LoopbackPortalServer: @unchecked Sendable {
     var accountID = "acct_alpha"
     var includeQuotaFields = true
     var logoutCount = 0
+    var rulesText = "+gcsa-accel.example.com\n-google.com\n"
 
     static let pubKey1 = "tZiRpLg1fhJRvGi18Y1XUKfF2SV3nxEDIEtGWRLb4FQ"
     static let uuid1 = "550e8400-e29b-41d4-a716-446655440001"
     static let uuid2 = "550e8400-e29b-41d4-a716-446655440002"
-    static let rulesText = "+gcsa-accel.example.com\n-google.com\n"
+    private static let defaultRulesText = "+gcsa-accel.example.com\n-google.com\n"
     static let rulesVersion: String = {
-        let digest = SHA256.hash(data: Data(rulesText.utf8)).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: Data(defaultRulesText.utf8)).map { String(format: "%02x", $0) }.joined()
         return "v1-\(digest)"
     }()
 
@@ -77,6 +78,7 @@ private final class LoopbackPortalServer: @unchecked Sendable {
         let isAuth = authenticated
         let currentAccount = accountID
         let withQuota = includeQuotaFields
+        let activeRulesText = rulesText
         if method == "POST" && path == "/api/v1/auth/logout" {
             authenticated = false
             logoutCount += 1
@@ -125,11 +127,12 @@ private final class LoopbackPortalServer: @unchecked Sendable {
                 """
             )
         case "/api/v1/me/browser-rules":
-            let body = Data(Self.rulesText.utf8)
+            let body = Data(activeRulesText.utf8)
+            let digest = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
             let head = [
                 "HTTP/1.1 200 OK",
                 "Content-Type: text/plain; charset=utf-8",
-                "X-Aegis-Rules-Version: \(Self.rulesVersion)",
+                "X-Aegis-Rules-Version: v1-\(digest)",
                 "Content-Length: \(body.count)",
                 "Connection: close",
                 "",
@@ -591,5 +594,153 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         XCTAssertTrue(betaCoordinator.requiresProxyPreparation(tab: betaTab, url: nytimesURL))
         XCTAssertTrue(betaCoordinator.requiresProxyPreparation(tab: betaTab, url: githubURL))
         XCTAssertFalse(betaCoordinator.requiresProxyPreparation(tab: betaTab, url: googleURL))
+    }
+
+    func testCacheBackedCategoryRoutingHonorsManualRegionExclusionsPauseAndWithdrawnGroups() async throws {
+        let storageDir = FileManager.default.temporaryDirectory.appendingPathComponent("portal-geosite-" + UUID().uuidString)
+        let serviceName = "aegis.portal.geosite." + UUID().uuidString
+        let storage = AccessGeoSiteStorage(directory: storageDir, service: serviceName)
+        defer {
+            SecItemDelete([
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: serviceName,
+            ] as CFDictionary)
+            try? FileManager.default.removeItem(at: storageDir)
+        }
+
+        let now = AccessGeoSiteTestVector.now
+        let cache = AccessGeoSiteCache(
+            storage: storage,
+            time: .init(wall: { now }, uptime: { 1_000_000 })
+        )
+        await cache.restore(migrating: .init(mode: .smart, categories: [.debian, .douban, .meituan], automaticScope: .all, regionSource: .automatic))
+        XCTAssertEqual(cache.status, .ready)
+
+        // Admit an overseas release where www.nytimes.com (NEWS) is excluded by GFWLIST-CN-EXCLUDE
+        // while chatgpt.com (OPENAI -> AI) and github.com (GITHUB -> DEV) remain admitted.
+        // Withdraw MEITUAN (empty group in new release) while retaining DOUBAN.
+        let database = AccessGeoSiteTestVector.group("DEBIAN", rules: [AccessGeoSiteTestVector.rule(2, "debian.org")])
+            + AccessGeoSiteTestVector.group("DOUBAN", rules: [AccessGeoSiteTestVector.rule(2, "douban.com")])
+            + AccessGeoSiteTestVector.group("MEITUAN", rules: [])
+            + AccessGeoSiteTestVector.group("GFWLIST-CN", rules: [
+                AccessGeoSiteTestVector.rule(2, "chatgpt.com"),
+                AccessGeoSiteTestVector.rule(2, "github.com"),
+                AccessGeoSiteTestVector.rule(2, "nytimes.com"),
+            ])
+            + AccessGeoSiteTestVector.group("GFWLIST-CN-EXCLUDE", rules: [
+                AccessGeoSiteTestVector.rule(3, "www.nytimes.com"),
+            ])
+            + AccessGeoSiteTestVector.group("OPENAI", rules: [AccessGeoSiteTestVector.rule(2, "chatgpt.com")])
+            + AccessGeoSiteTestVector.group("GITHUB", rules: [AccessGeoSiteTestVector.rule(2, "github.com")])
+            + AccessGeoSiteTestVector.group("NYTIMES", rules: [AccessGeoSiteTestVector.rule(2, "www.nytimes.com")])
+        let release = try AccessGeoSiteTestVector.release(database, newer: true)
+        let candidate = try AccessGeoSiteAdmission.admit(
+            metadata: release.metadata,
+            database: database,
+            checksum: release.checksum,
+            now: now,
+            includeOverseas: true
+        )
+
+        let server = try LoopbackPortalServer()
+        defer { server.stop() }
+        server.rulesText = "+nytimes.com\n"
+
+        let suite = "test.link.cache." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let portalKeychain = AccessLinkPortalKeychain(service: "test.link.cache.portal." + UUID().uuidString)
+        addTeardownBlock { try? portalKeychain.save(nil) }
+        let portal = AccessLinkPortalSession(
+            channel: .alpha,
+            client: try AccessLinkPortalClient(origin: "http://127.0.0.1:\(server.port)"),
+            keychain: portalKeychain,
+            defaults: defaults
+        )
+        let resolver = AccessNetworkRegionResolver(
+            lookup: { AccessNetworkRegionLookup.Detection(region: .mainland, countryCode: "CN") },
+            monitorNetwork: false
+        )
+        let coordinator = AccessHostStoreCoordinator(
+            channel: .alpha,
+            accountWebsiteRoutes: true,
+            locationPreferences: defaults,
+            geoSiteCache: cache,
+            networkRegion: resolver
+        )
+        coordinator.attachLinkPortalSession(portal)
+
+        let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: coordinator)
+        defer { browser.closeWindow() }
+        browser.setWindowForeground(true)
+        coordinator.setGeoSiteForeground(window: browser.standardProfileID, eligible: true)
+        let tab = try XCTUnwrap(browser.activeTab)
+        coordinator.setWebsiteAccelerationMode(.smart, for: tab)
+
+        try cache.requestOverseasPreview()
+        let context = try XCTUnwrap(cache.updateContext())
+        try await cache.apply(candidate, using: context)
+        let approval = try await cache.overseasConfirmation(for: AccessOverseasSelection(enabled: true, mode: .all))
+        try await cache.confirmOverseas(approval) { true }
+
+        // Select manual Mainland China first, enable category mode with AI + NEWS + DOUBAN + MEITUAN.
+        let editToMainland = try coordinator.beginRegionEdit(for: browser)
+        try coordinator.commitRegionEdit(editToMainland, source: .manual, region: .mainland, for: browser)
+        coordinator.setCommunityRuleScope(.categories, for: tab)
+        for cat in AccessOverseasCategory.allCases {
+            coordinator.setOverseasCategory(cat, enabled: cat == .ai || cat == .news, for: tab)
+        }
+        coordinator.setMainlandCategory(.douban, enabled: true, for: tab)
+        coordinator.setMainlandCategory(.meituan, enabled: true, for: tab)
+
+        let chatgptURL = try XCTUnwrap(URL(string: "https://chatgpt.com/"))
+        let nytimesURL = try XCTUnwrap(URL(string: "https://www.nytimes.com/"))
+        let doubanURL = try XCTUnwrap(URL(string: "https://www.douban.com/"))
+        let meituanURL = try XCTUnwrap(URL(string: "https://www.meituan.com/"))
+
+        // 1. Excluded host (www.nytimes.com in GFWLIST-CN-EXCLUDE) MUST stay original even when NEWS is selected,
+        //    AND even if GCSA supplies a Layer 9 proxy rule (+nytimes.com) unless Layer 7 Custom rule overrides it.
+        XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: chatgptURL))
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: nytimesURL))
+        let bind = try XCTUnwrap(portal.bindSession(accountID: "acct_alpha", sessionToken: "tok_alpha"))
+        await bind.value
+        XCTAssertEqual(portal.gcsaRules?.totalEntryCount, 1)
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: nytimesURL))
+        XCTAssertTrue(
+            coordinator.importCustomRules(
+                text: "=www.nytimes.com\n",
+                fileName: "override.txt",
+                for: tab
+            )
+        )
+        XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: nytimesURL))
+        coordinator.clearCustomRules(for: tab)
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: nytimesURL))
+
+        // 2. Remote overseas pause disables overseas category routing immediately.
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pausePayload = try JSONSerialization.data(withJSONObject: [
+            "schema": 1,
+            "version": 1,
+            "issuedAt": now.timeIntervalSince1970,
+            "expiresAt": now.addingTimeInterval(3600).timeIntervalSince1970,
+            "overseasPaused": true,
+            "blockedTags": [],
+        ])
+        let pauseEnvelope = try JSONSerialization.data(withJSONObject: [
+            "payload": pausePayload.base64EncodedString(),
+            "signature": signingKey.signature(for: pausePayload).base64EncodedString(),
+        ])
+        try cache.acceptRemotePolicy(AccessGeoSiteRemotePolicy.verify(pauseEnvelope, key: signingKey.publicKey, now: now))
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: chatgptURL))
+
+        // 3. Persisted manual region = .outsideMainland routes active Mainland DOUBAN group,
+        //    while withdrawn MEITUAN group stays original (not projected from bundled catalogue).
+        let editToOutside = try coordinator.beginRegionEdit(for: browser)
+        try coordinator.commitRegionEdit(editToOutside, source: .manual, region: .outsideMainland, for: browser)
+        XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: doubanURL))
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: meituanURL))
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: chatgptURL))
     }
 }
