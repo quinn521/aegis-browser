@@ -33,12 +33,12 @@ Conclusion: a four-part number cannot be written as-is into either key. It must 
 
 ### 3.1 Mapping
 
-| Location | Value | Example (`1.2.0.173`) |
+| Location | Value | Example (`1.1.0.201`) |
 | --- | --- | --- |
-| `MARKETING_VERSION` → `CFBundleShortVersionString` | `A.B.C` | `1.2.0` |
-| `CURRENT_PROJECT_VERSION` → `CFBundleVersion` | `N` (single integer) | `173` |
-| Candidate tag (proposed, see `docs/plans/ios-tag-delivery/SDD.zh-CN.md`) | `candidate/ios/vA.B.C.N-<alpha\|beta\|release>` | `candidate/ios/v1.2.0.173-beta` |
-| Public tag (existing, created by the GitHub Release workflow) | `ios/<version>-<beta\|release>.<build>` | `ios/1.2.0-release.173` |
+| `MARKETING_VERSION` → `CFBundleShortVersionString` | `A.B.C` | `1.1.0` |
+| `CURRENT_PROJECT_VERSION` → `CFBundleVersion` | `N` (single integer) | `201` |
+| Candidate tag (proposed, see `docs/plans/ios-tag-delivery/SDD.zh-CN.md`) | `candidate/ios/vA.B.C.N-<alpha\|beta\|release>` | `candidate/ios/v1.1.0.201-beta` |
+| Public tag (existing, created by the GitHub Release workflow) | `ios/<version>-<beta\|release>.<build>` | `ios/1.1.0-release.201` |
 
 ### 3.2 Source of truth and checks
 
@@ -49,9 +49,9 @@ Conclusion: a four-part number cannot be written as-is into either key. It must 
 
 ### 3.3 Required change first
 
-`apps/ios/project.yml` currently has `MARKETING_VERSION: "1.2"` and `CURRENT_PROJECT_VERSION: 172`. The two-part `1.2` does not match `A.B.C`, so change it to `"1.2.0"` in a separate PR first. The first `N` after migration must be greater than `172` and every historical build.
+On main, `apps/ios/project.yml` currently has `MARKETING_VERSION: "1.2"` and `CURRENT_PROJECT_VERSION: 172`. 1.1.0 is in internal TestFlight testing and has not been submitted for review, so main stays on 1.1: change `MARKETING_VERSION` to `"1.1.0"` in a separate PR first. The first `N` after migration must be greater than `200` (the largest 1.1.0 build in run history), `172`, and the largest build in App Store Connect; verify the App Store Connect maximum with a read-only Status run first.
 
-Comparisons pad to three parts (`allocation()` in `product_delivery.py` already normalizes this way), so `1.2` and `1.2.0` share one allocation key. New values always use three parts.
+Comparisons pad to three parts (`allocation()` in `product_delivery.py` already normalizes this way), so `1.1` and `1.1.0` share one allocation key. New values always use three parts.
 
 ## 4. macOS
 

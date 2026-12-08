@@ -33,12 +33,12 @@
 
 ### 3.1 映射
 
-| 位置 | 值 | 示例（`1.2.0.173`） |
+| 位置 | 值 | 示例（`1.1.0.201`） |
 | --- | --- | --- |
-| `MARKETING_VERSION` → `CFBundleShortVersionString` | `A.B.C` | `1.2.0` |
-| `CURRENT_PROJECT_VERSION` → `CFBundleVersion` | `N`（单个整数） | `173` |
-| 候选 tag（拟议，见 `docs/plans/ios-tag-delivery/SDD.zh-CN.md`） | `candidate/ios/vA.B.C.N-<alpha\|beta\|release>` | `candidate/ios/v1.2.0.173-beta` |
-| 公开 tag（现有，由 GitHub Release 工作流生成） | `ios/<version>-<beta\|release>.<build>` | `ios/1.2.0-release.173` |
+| `MARKETING_VERSION` → `CFBundleShortVersionString` | `A.B.C` | `1.1.0` |
+| `CURRENT_PROJECT_VERSION` → `CFBundleVersion` | `N`（单个整数） | `201` |
+| 候选 tag（拟议，见 `docs/plans/ios-tag-delivery/SDD.zh-CN.md`） | `candidate/ios/vA.B.C.N-<alpha\|beta\|release>` | `candidate/ios/v1.1.0.201-beta` |
+| 公开 tag（现有，由 GitHub Release 工作流生成） | `ios/<version>-<beta\|release>.<build>` | `ios/1.1.0-release.201` |
 
 ### 3.2 真源与校验
 
@@ -49,9 +49,9 @@
 
 ### 3.3 需要先做的调整
 
-`apps/ios/project.yml` 目前是 `MARKETING_VERSION: "1.2"`、`CURRENT_PROJECT_VERSION: 172`。两段的 `1.2` 不符合 `A.B.C`，需要先单独提一个 PR 改为 `"1.2.0"`。迁移后的第一个 `N` 必须大于 `172` 和所有历史 build。
+main 上的 `apps/ios/project.yml` 目前是 `MARKETING_VERSION: "1.2"`、`CURRENT_PROJECT_VERSION: 172`。1.1.0 正在 TestFlight 内测，尚未送审，所以 main 继续承载 1.1：先单独提一个 PR，把 `MARKETING_VERSION` 改为 `"1.1.0"`。迁移后的第一个 `N` 必须大于 `200`（run 历史中 1.1.0 的最大 build）、`172` 和 App Store Connect 上的最大 build；后者先用只读 Status 核实。
 
-比较时按补零到三段处理（`product_delivery.py` 中 `allocation()` 已经这样规范化），所以 `1.2` 和 `1.2.0` 对应同一个占用键；但新写法统一使用三段。
+比较时按补零到三段处理（`product_delivery.py` 中 `allocation()` 已经这样规范化），所以 `1.1` 和 `1.1.0` 对应同一个占用键；但新写法统一使用三段。
 
 ## 4. macOS
 
