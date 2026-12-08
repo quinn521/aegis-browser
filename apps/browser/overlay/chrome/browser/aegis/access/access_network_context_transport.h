@@ -405,6 +405,9 @@ class AccessNetworkContextTransport
   base::RepeatingCallbackList<void(bool)> default_context_observers_;
   base::RepeatingClosureList network_epoch_observers_;
   std::map<std::string, PartitionState> partitions_;
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
+  bool pending_android_account_fence_ = false;
+#endif
   base::WeakPtrFactory<AccessNetworkContextTransport> weak_factory_{this};
 };
 

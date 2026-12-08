@@ -423,12 +423,18 @@ source_set("access_network_context_transport") {
     "//chrome/common/aegis",
     "//components/aegis_access",
     "//components/aegis_access:access_android_loopback_lease",
+    "//components/aegis_access:access_automatic_rule_engine",
+    "//components/aegis_access:access_website_acceleration_mode",
     "//components/prefs",
     "//mojo/public/cpp/bindings",
     "//net",
+    "//net/base:registry_controlled_domains",
     "//services/network/public/mojom",
     "//url",
   ]
+  if (is_mac || is_android || (is_win && current_cpu == "x64")) {
+    deps += [ "//chrome/browser/ui/webui/aegis:link_account_core" ]
+  }
 }
 
 source_set("access_request_dispatch_state") {
@@ -1116,14 +1122,13 @@ if (is_mac || is_android) {
       ":access_proxy_selection_generation_source",
       "//chrome/browser/aegis:profile_support",
       "//chrome/browser/profiles:profile",
+      "//chrome/common/aegis",
+      "//components/prefs",
       "//content/public/browser",
+      "//third_party/boringssl",
     ]
     if (is_android) {
       public_deps += [ ":access_android_core_manager" ]
-      deps += [
-        "//chrome/common/aegis",
-        "//components/prefs",
-      ]
     } else {
       public_deps += [
         ":access_core_log",

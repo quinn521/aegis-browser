@@ -15,11 +15,13 @@
 #include "base/no_destructor.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/synchronization/lock.h"
 #include "base/task/bind_post_task.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/thread_pool.h"
+#include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/uuid.h"
 #include "build/build_config.h"
@@ -28,6 +30,7 @@
 #include "net/base/load_flags.h"
 #include "net/base/net_errors.h"
 #include "net/base/network_handle.h"
+#include "net/http/http_auth_scheme.h"
 #include "net/proxy_resolution/proxy_config.h"
 #include "net/proxy_resolution/proxy_config_service_fixed.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
@@ -42,6 +45,9 @@
 
 #if BUILDFLAG(IS_ANDROID)
 #include <dlfcn.h>
+#endif
+#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)
+#include <time.h>
 #endif
 
 namespace aegis::access {
@@ -260,12 +266,30 @@ bool RunDirectCoreCanarySync(AegisAndroidCoreApi api, uint64_t core_id) {
     }
     total += static_cast<size_t>(n);
     const std::string_view view(response.data(), total);
-    if (view.find('\n') != std::string_view::npos) {
-      return view.starts_with("HTTP/1.1 204") ||
-             view.starts_with("HTTP/1.0 204");
+    const size_t eol = view.find('\n');
+    if (eol != std::string_view::npos) {
+      const std::string_view status_line = view.substr(0, eol);
+      const auto matches_204 = [](std::string_view line,
+                                  std::string_view prefix) {
+        return line.starts_with(prefix) &&
+               (line.size() == prefix.size() || line[prefix.size()] == ' ' ||
+                line[prefix.size()] == '\r');
+      };
+      return matches_204(status_line, "HTTP/1.1 204") ||
+             matches_204(status_line, "HTTP/1.0 204");
     }
   }
   return false;
+}
+
+base::TimeDelta SystemBootTimeElapsed() {
+#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)
+  struct timespec ts{};
+  if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+    return base::Seconds(ts.tv_sec) + base::Nanoseconds(ts.tv_nsec);
+  }
+#endif
+  return base::Time::Now() - base::Time::UnixEpoch();
 }
 
 std::string RandomTokenNoColon() {
@@ -277,6 +301,16 @@ void CleanseAndClear(std::string& secret) {
     OPENSSL_cleanse(secret.data(), secret.size());
     secret.clear();
   }
+}
+
+void CleanseAndResetCredentials(
+    std::optional<net::AuthCredentials>& credentials) {
+  if (!credentials.has_value()) {
+    return;
+  }
+  *credentials = net::AuthCredentials();
+  OPENSSL_cleanse(&*credentials, sizeof(*credentials));
+  credentials.reset();
 }
 
 }  // namespace
@@ -401,6 +435,8 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
       return;
     }
     activated_ = true;
+    loopback_expiry_boottime_ =
+        SystemBootTimeElapsed() + base::Milliseconds(clamped_ms);
     health_.Start(FROM_HERE, base::Seconds(1),
                   base::BindRepeating(&Worker::CheckCoreRunning,
                                       base::Unretained(this)));
@@ -409,7 +445,9 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
 
   void Verify(base::OnceCallback<void(AccessAndroidLoopbackReady)> completion) {
     if (core_id_ == 0 || !api_ || revoked_ || !activated_ || port_ == 0 ||
-        !credentials_.has_value() || api_->is_running(core_id_) != 1) {
+        !credentials_.has_value() || api_->is_running(core_id_) != 1 ||
+        (!loopback_expiry_boottime_.is_zero() &&
+         SystemBootTimeElapsed() >= loopback_expiry_boottime_)) {
       std::move(completion).Run(
           {.error = "Android loopback core is not active."});
       return;
@@ -476,7 +514,8 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
     }
     revoked_ = true;
     activated_ = false;
-    credentials_.reset();
+    loopback_expiry_boottime_ = base::TimeDelta();
+    CleanseAndResetCredentials(credentials_);
     if (prepare_completion_) {
       std::move(prepare_completion_)
           .Run({.error = "Android loopback preparation was revoked."});
@@ -550,7 +589,11 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
   }
 
   void CheckCoreRunning() {
-    if (core_id_ != 0 && api_ && !revoked_ && api_->is_running(core_id_) == 1) {
+    const bool lease_active =
+        loopback_expiry_boottime_.is_zero() ||
+        SystemBootTimeElapsed() < loopback_expiry_boottime_;
+    if (core_id_ != 0 && api_ && !revoked_ && lease_active &&
+        api_->is_running(core_id_) == 1) {
       return;
     }
     const std::string reg = registration_id_;
@@ -584,7 +627,8 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
     api_ = nullptr;
     port_ = 0;
     registration_id_.clear();
-    credentials_.reset();
+    CleanseAndResetCredentials(credentials_);
+    loopback_expiry_boottime_ = base::TimeDelta();
     revoked_ = false;
     activated_ = false;
     authenticated_ = false;
@@ -595,6 +639,9 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
   void OnAuthRequired(net::URLRequest* request,
                       const net::AuthChallengeInfo& challenge) override {
     if (!credentials_.has_value() || !challenge.is_proxy ||
+        !base::EqualsCaseInsensitiveASCII(challenge.scheme,
+                                          net::kBasicAuthScheme) ||
+        challenge.realm != "proxy" ||
         challenge.challenger.host() != "127.0.0.1" ||
         challenge.challenger.port() != port_ || ++auth_attempts_ > 1) {
       FinishVerify(false, "Android loopback authentication failed.");
@@ -654,6 +701,7 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
   uint16_t port_ = 0;
   std::string registration_id_;
   std::optional<net::AuthCredentials> credentials_;
+  base::TimeDelta loopback_expiry_boottime_;
   bool revoked_ = false;
   bool activated_ = false;
   bool authenticated_ = false;

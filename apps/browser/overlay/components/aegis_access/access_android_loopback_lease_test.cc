@@ -160,6 +160,20 @@ void TestStaleEpochDriftRefusesActivationAndUnexposedRevoke() {
           "when no NetworkContext holds port, core may destroy immediately");
   Require(controller.MarkDestroyed(), "MarkDestroyed must succeed");
 
+  AndroidLoopbackLeaseController unattached;
+  Require(unattached.BeginPausedReservation(res, "user-unattached",
+                                            "pass-unattached"),
+          "unattached paused reservation must succeed");
+  Require(!unattached.RecordNetworkServiceRegistered(
+              10, 20, 30, 40, /*network_context_attached=*/false),
+          "unattached NetworkContext must refuse Stage 2->3 transition even "
+          "when epochs match");
+  Require(unattached.stage() == AndroidLoopbackLeaseStage::kRevokedHoldingPort,
+          "unattached registration must transition to kRevokedHoldingPort");
+  Require(unattached.CanDestroyCore(),
+          "unattached registration may destroy core immediately");
+  Require(unattached.MarkDestroyed(), "unattached destroy must succeed");
+
   AndroidLoopbackLeaseController unexposed;
   Require(unexposed.BeginPausedReservation(res, "user-3", "pass-3"),
           "second paused reservation must succeed");

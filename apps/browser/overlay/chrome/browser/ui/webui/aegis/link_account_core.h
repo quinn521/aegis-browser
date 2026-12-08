@@ -23,6 +23,10 @@ struct AccountCatalogSnapshot {
   uint64_t generation = 0;
   bool loading = false;
   bool failed = false;
+  // True when an explicit sign-out, cookie deletion, or 401/403/invalid
+  // /api/v1/auth/session response confirmed there is no authorized session.
+  // False on initial cold start while session verification has not settled.
+  bool session_revoked = false;
   std::vector<aegis_access::ValidatedPortalProxyNode> nodes;
 };
 

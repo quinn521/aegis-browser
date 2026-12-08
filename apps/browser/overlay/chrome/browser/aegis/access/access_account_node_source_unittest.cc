@@ -25,6 +25,7 @@
 #include "chrome/browser/net/profile_network_context_service.h"
 #include "chrome/browser/net/profile_network_context_service_factory.h"
 #include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
+#include "chrome/common/aegis/link_account.h"
 #include "chrome/common/aegis/pref_names.h"
 #include "chrome/test/base/testing_profile.h"
 #include "components/prefs/pref_service.h"
@@ -808,6 +809,339 @@ TEST_F(AccessAccountNodeSourceTest,
                            net::ProxyRetryInfoMap(), &route);
   ASSERT_FALSE(route.is_direct());
   EXPECT_EQ(route.proxy_chain().First().GetPort(), staged_launched_[0]->port);
+}
+
+TEST_F(AccessAccountNodeSourceTest,
+       StaleNetworkAckAcrossSameEpochRestartDoesNotPrematurelyActivateNewCore) {
+  profile_->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                  "global");
+  source_->SetCoreFactoryForTesting(base::BindRepeating(
+      &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
+  ManualAckCustomProxyConfigClient client(
+      std::move(context_params_.custom_proxy_config_client_receiver));
+
+  const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
+  const auto n2 = MakeValidatedNode("sg02", "sg2.example.com", 'B');
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-race",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {n1, n2}});
+
+  base::test::TestFuture<bool> ready;
+  source_->EnsureReadyForRequest(owner_, ready.GetCallback());
+  environment_.RunUntilIdle();
+
+  // Core #1 prepared and sent registration config update #1, awaiting ACK.
+  ASSERT_EQ(staged_launched_.size(), 1u);
+  const uint64_t epoch_before = source_->schedule_epoch();
+  ASSERT_EQ(client.updates.size(), 1u);
+  EXPECT_FALSE(staged_launched_[0]->activated);
+
+  // Trigger a network change while preparing_ is true: retires core #1 (update
+  // #2 fail-closed fence) and starts core #2 for the SAME node under the SAME
+  // schedule_epoch (update #3 registration for core #2).
+  net::NetworkChangeNotifier::NotifyObserversOfNetworkChangeForTests(
+      net::NetworkChangeNotifier::CONNECTION_4G);
+  environment_.RunUntilIdle();
+
+  EXPECT_EQ(source_->schedule_epoch(), epoch_before);
+  ASSERT_EQ(staged_launched_.size(), 2u);
+  EXPECT_TRUE(staged_launched_[0]->revoked_forwarding);
+  EXPECT_FALSE(staged_launched_[1]->activated);
+  ASSERT_EQ(client.updates.size(), 3u);
+
+  // Stale ACK #1 (core #1's registration) arrives while core #2 is paused!
+  // Core #2 MUST NOT activate early or inherit core #1's port/credentials.
+  client.FlushNextAck();
+  environment_.RunUntilIdle();
+  EXPECT_FALSE(staged_launched_[1]->activated);
+  EXPECT_FALSE(source_->is_ready());
+  EXPECT_EQ(source_->active_port(), staged_launched_[1]->port);
+
+  // ACK #2 (core #1's fence/removal) destroys retiring core #1 without touching
+  // core #2.
+  client.FlushNextAck();
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(staged_launched_[0]->stopped);
+  EXPECT_FALSE(staged_launched_[1]->activated);
+  EXPECT_FALSE(source_->is_ready());
+
+  // ACK #3 (core #2's own registration) finally activates core #2.
+  client.FlushNextAck();
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(staged_launched_[1]->activated);
+  EXPECT_TRUE(source_->is_ready());
+  EXPECT_EQ(source_->active_port(), staged_launched_[1]->port);
+  EXPECT_TRUE(ready.Get());
+}
+
+TEST_F(AccessAccountNodeSourceTest,
+       SuspendBootTimeAdvancePastLeaseRenewsSameNodeOnResumeWithoutFailover) {
+  profile_->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                  "global");
+  base::TimeDelta simulated_boottime = base::Hours(1);
+  source_->SetBootTimeClockForTesting(base::BindRepeating(
+      [](base::TimeDelta* now) { return *now; }, &simulated_boottime));
+  source_->SetLoopbackLeaseForTesting(base::Hours(6));
+  source_->SetCoreFactoryForTesting(base::BindRepeating(
+      &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
+
+  auto delegate = std::make_unique<network::NetworkServiceProxyDelegate>(
+      std::move(context_params_.initial_custom_proxy_config),
+      std::move(context_params_.custom_proxy_config_client_receiver),
+      mojo::PendingRemote<network::mojom::CustomProxyConnectionObserver>());
+
+  const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
+  const auto n2 = MakeValidatedNode("sg02", "sg2.example.com", 'B');
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-doze",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {n1, n2}});
+
+  base::test::TestFuture<bool> ready;
+  source_->EnsureReadyForRequest(owner_, ready.GetCallback());
+  EXPECT_TRUE(ready.Get());
+  ASSERT_EQ(staged_launched_.size(), 1u);
+  const uint16_t old_port = staged_launched_[0]->port;
+
+  // Simulate 7h of Android Doze/suspend where CLOCK_BOOTTIME advanced past the
+  // 6h Go loopback deadline while CLOCK_MONOTONIC (OneShotTimer) stood still.
+  simulated_boottime += base::Hours(7);
+  EXPECT_FALSE(source_->CurrentReadyEndpoint().has_value());
+
+  source_->TriggerSuspendResumeForTesting();
+  environment_.RunUntilIdle();
+
+  ASSERT_EQ(staged_launched_.size(), 2u);
+  EXPECT_TRUE(staged_launched_[0]->revoked_forwarding);
+  EXPECT_TRUE(staged_launched_[0]->stopped);
+  // Renewed the same server-ordered node (hk01) rather than failing over to n2.
+  EXPECT_EQ(staged_launched_[1]->outbound_json, n1.outbound_json);
+  EXPECT_TRUE(staged_launched_[1]->activated);
+  EXPECT_TRUE(source_->is_ready());
+  EXPECT_NE(source_->active_port(), old_port);
+
+  net::ProxyInfo route;
+  route.UseDirect();
+  delegate->OnResolveProxy(GURL("https://target.example/"),
+                           net::NetworkAnonymizationKey(), "GET",
+                           net::ProxyRetryInfoMap(), &route);
+  ASSERT_FALSE(route.is_direct());
+  EXPECT_EQ(route.proxy_chain().First().GetPort(), staged_launched_[1]->port);
+}
+
+TEST_F(
+    AccessAccountNodeSourceTest,
+    PreConfigureFenceDoesNotPrematurelyOwnPartitionOrActivateBeforeContextAttaches) {
+  base::ScopedTempDir early_dir;
+  ASSERT_TRUE(early_dir.CreateUniqueTempDir());
+  auto early_profile =
+      TestingProfile::Builder()
+          .SetPath(early_dir.GetPath())
+          .AddTestingFactory(
+              ProfileNetworkContextServiceFactory::GetInstance(),
+              base::BindRepeating([](content::BrowserContext* context)
+                                      -> std::unique_ptr<KeyedService> {
+                return std::make_unique<ProfileNetworkContextService>(
+                    Profile::FromBrowserContext(context));
+              }))
+          .Build();
+  early_profile->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                       "global");
+
+  auto* early_transport =
+      AccessNetworkContextTransport::GetOrCreate(early_profile.get());
+  ASSERT_TRUE(early_transport);
+  early_transport->EnsureAndroidAccountFenceIfNeeded();
+
+  const auto early_owner =
+      early_transport->OwnerForPartition(AccessChannelForCurrentBuild(), {});
+  ASSERT_TRUE(early_owner.has_value());
+  EXPECT_FALSE(early_transport->OwnsConfiguredPartition(*early_owner));
+  EXPECT_FALSE(early_transport->HasDefaultPartitionClients());
+
+  auto* early_source = AccessAccountNodeSource::GetOrCreate(early_profile.get());
+  ASSERT_TRUE(early_source);
+  early_source->SetHealthIntervalsForTesting(base::Hours(1), base::Hours(1));
+  early_source->SetCoreFactoryForTesting(base::BindRepeating(
+      &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
+  early_source->SetContinuousDemand(true);
+
+  const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
+  early_source->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-early",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {n1}});
+  environment_.RunUntilIdle();
+
+  // Must NOT launch or activate before ConfigureNetworkContext attaches a
+  // NetworkContext client, and must NOT burn n1 into kAllNodesUnavailable.
+  EXPECT_TRUE(staged_launched_.empty());
+  EXPECT_FALSE(early_source->is_ready());
+  EXPECT_NE(early_source->scheduler_state(),
+            aegis_access::AccountNodeSchedulerState::kAllNodesUnavailable);
+
+  network::mojom::NetworkContextParams early_params;
+  ASSERT_TRUE(AccessNetworkContextTransport::ConfigureNetworkContext(
+      early_profile.get(), {}, &early_params));
+  EXPECT_TRUE(early_transport->OwnsConfiguredPartition(*early_owner));
+  auto early_delegate = std::make_unique<network::NetworkServiceProxyDelegate>(
+      std::move(early_params.initial_custom_proxy_config),
+      std::move(early_params.custom_proxy_config_client_receiver),
+      mojo::PendingRemote<network::mojom::CustomProxyConnectionObserver>());
+  environment_.RunUntilIdle();
+
+  ASSERT_EQ(staged_launched_.size(), 1u);
+  EXPECT_TRUE(staged_launched_[0]->activated);
+  EXPECT_TRUE(early_source->is_ready());
+}
+
+TEST_F(
+    AccessAccountNodeSourceTest,
+    ColdStartRevokedSessionPurgesCachedPrefsLiftsManualFenceAndKeepsGlobalFailClosed) {
+  base::ScopedTempDir cold_dir;
+  ASSERT_TRUE(cold_dir.CreateUniqueTempDir());
+  auto cold_profile =
+      TestingProfile::Builder()
+          .SetPath(cold_dir.GetPath())
+          .AddTestingFactory(
+              ProfileNetworkContextServiceFactory::GetInstance(),
+              base::BindRepeating([](content::BrowserContext* context)
+                                      -> std::unique_ptr<KeyedService> {
+                return std::make_unique<ProfileNetworkContextService>(
+                    Profile::FromBrowserContext(context));
+              }))
+          .Build();
+  auto* prefs = cold_profile->GetPrefs();
+  prefs->SetString(aegis::link::kEmail, "stale@example.com");
+  prefs->SetString(aegis::link::kDisplayName, "Stale User");
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "manual");
+  {
+    base::ListValue sites;
+    sites.Append("target.example");
+    prefs->SetList(aegis::prefs::kWebsiteAcceleratedSites, std::move(sites));
+  }
+
+  auto* cold_transport =
+      AccessNetworkContextTransport::GetOrCreate(cold_profile.get());
+  ASSERT_TRUE(cold_transport);
+  cold_transport->EnsureAndroidAccountFenceIfNeeded();
+
+  network::mojom::NetworkContextParams cold_params;
+  ASSERT_TRUE(AccessNetworkContextTransport::ConfigureNetworkContext(
+      cold_profile.get(), {}, &cold_params));
+  auto cold_delegate = std::make_unique<network::NetworkServiceProxyDelegate>(
+      std::move(cold_params.initial_custom_proxy_config),
+      std::move(cold_params.custom_proxy_config_client_receiver),
+      mojo::PendingRemote<network::mojom::CustomProxyConnectionObserver>());
+
+  auto* cold_source = AccessAccountNodeSource::GetOrCreate(cold_profile.get());
+  ASSERT_TRUE(cold_source);
+  cold_source->SetContinuousDemand(true);
+  environment_.RunUntilIdle();
+
+  // While startup session check is still unresolved, manual accelerated site
+  // remains fenced to 127.0.0.1:1.
+  net::ProxyInfo initial_route;
+  initial_route.UseDirect();
+  cold_delegate->OnResolveProxy(GURL("https://target.example/"),
+                                net::NetworkAnonymizationKey(), "GET",
+                                net::ProxyRetryInfoMap(), &initial_route);
+  ASSERT_FALSE(initial_route.is_direct());
+  EXPECT_EQ(initial_route.proxy_chain().First().GetPort(), 1u);
+
+  // Cold-start 401/403 session revocation (while account_id was never bound):
+  // clears stale kEmail/kDisplayName, purges single-site list, and lifts the
+  // manual-mode fence back to native DIRECT.
+  aegis::link::SetAccountCoreSession(cold_profile.get(), std::string());
+  environment_.RunUntilIdle();
+
+  EXPECT_TRUE(prefs->GetString(aegis::link::kEmail).empty());
+  EXPECT_TRUE(prefs->GetString(aegis::link::kDisplayName).empty());
+  EXPECT_TRUE(
+      aegis::link::GetAccountCatalogSnapshot(cold_profile.get()).session_revoked);
+  EXPECT_TRUE(
+      prefs->GetList(aegis::prefs::kWebsiteAcceleratedSites).empty());
+  net::ProxyInfo lifted_route;
+  lifted_route.UseDirect();
+  cold_delegate->OnResolveProxy(GURL("https://target.example/"),
+                                net::NetworkAnonymizationKey(), "GET",
+                                net::ProxyRetryInfoMap(), &lifted_route);
+  EXPECT_TRUE(lifted_route.is_direct());
+
+  // In Global mode, sign-out/revocation must NOT silently downgrade to DIRECT.
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "global");
+  cold_source->ApplyCatalogSnapshotForTesting(
+      {.account_id = "",
+       .generation = 2,
+       .loading = false,
+       .failed = false,
+       .session_revoked = true});
+  environment_.RunUntilIdle();
+
+  EXPECT_EQ(prefs->GetString(aegis::prefs::kWebsiteAccelerationMode), "global");
+  net::ProxyInfo global_fenced;
+  global_fenced.UseDirect();
+  cold_delegate->OnResolveProxy(GURL("https://target.example/"),
+                                net::NetworkAnonymizationKey(), "GET",
+                                net::ProxyRetryInfoMap(), &global_fenced);
+  ASSERT_FALSE(global_fenced.is_direct());
+  EXPECT_EQ(global_fenced.proxy_chain().First().GetPort(), 1u);
+}
+
+TEST_F(AccessAccountNodeSourceTest,
+       AutomaticModeUsesLinkRulesAndNeverFallsBackToGlobalProxy) {
+  auto* prefs = profile_->GetPrefs();
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "automatic");
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationRegionSource, "auto");
+
+  // Unknown region + no GCSA rules: zero active proxy rules -> DIRECT (Layer 10),
+  // never falling through to Global proxy.
+  EXPECT_FALSE(
+      AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
+          profile_.get()));
+  EXPECT_FALSE(AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
+      profile_.get(), 24001, "Basic dXNlcjpwYXNz"));
+
+  // Manual Mainland China region activates Community overseas proxy rules while
+  // keeping domestic / unmatched domains on DIRECT.
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationRegionSource, "manual");
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationManualRegion,
+                   "mainland_china");
+  EXPECT_TRUE(
+      AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
+          profile_.get()));
+  auto config = AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
+      profile_.get(), 24001, "Basic dXNlcjpwYXNz");
+  ASSERT_TRUE(config);
+  EXPECT_TRUE(config->rules.reverse_bypass);
+
+  mojo::PendingRemote<network::mojom::CustomProxyConfigClient> unused_client;
+  auto receiver = unused_client.InitWithNewPipeAndPassReceiver();
+  auto delegate = std::make_unique<network::NetworkServiceProxyDelegate>(
+      std::move(config), std::move(receiver),
+      mojo::PendingRemote<network::mojom::CustomProxyConnectionObserver>());
+
+  net::ProxyInfo domestic_route;
+  domestic_route.UseDirect();
+  delegate->OnResolveProxy(GURL("https://unmatched-domestic.example.cn/"),
+                           net::NetworkAnonymizationKey(), "GET",
+                           net::ProxyRetryInfoMap(), &domestic_route);
+  EXPECT_TRUE(domestic_route.is_direct());
+
+  net::ProxyInfo overseas_route;
+  overseas_route.UseDirect();
+  delegate->OnResolveProxy(GURL("https://www.google.com/"),
+                           net::NetworkAnonymizationKey(), "GET",
+                           net::ProxyRetryInfoMap(), &overseas_route);
+  ASSERT_FALSE(overseas_route.is_direct());
+  EXPECT_EQ(overseas_route.proxy_chain().First().GetPort(), 24001u);
 }
 
 }  // namespace

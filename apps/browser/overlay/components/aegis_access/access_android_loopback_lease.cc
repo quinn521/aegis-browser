@@ -46,6 +46,14 @@ std::string EncodeBase64(std::string_view input) {
   return out;
 }
 
+void SecureZeroString(std::string& secret) {
+  volatile char* p = secret.data();
+  for (size_t i = 0; i < secret.size(); ++i) {
+    p[i] = 0;
+  }
+  secret.clear();
+}
+
 }  // namespace
 
 bool IsValidLoopbackBasicCredentialComponent(std::string_view value,
@@ -83,7 +91,11 @@ std::optional<std::string> FormatLoopbackBasicAuthorizationHeader(
   combined.append(username);
   combined.push_back(':');
   combined.append(password);
-  return std::string("Basic ") + EncodeBase64(combined);
+  std::string encoded = EncodeBase64(combined);
+  SecureZeroString(combined);
+  std::string header = "Basic " + encoded;
+  SecureZeroString(encoded);
+  return header;
 }
 
 AndroidLoopbackLeaseController::AndroidLoopbackLeaseController() = default;
@@ -117,7 +129,8 @@ bool AndroidLoopbackLeaseController::RecordNetworkServiceRegistered(
     return false;
   }
   network_service_holds_port_ = network_context_attached;
-  if (current_schedule_epoch != reservation_->schedule_epoch ||
+  if (!network_context_attached ||
+      current_schedule_epoch != reservation_->schedule_epoch ||
       current_identity_generation != reservation_->identity_generation ||
       current_selection_generation != reservation_->selection_generation ||
       current_network_epoch != reservation_->network_epoch) {

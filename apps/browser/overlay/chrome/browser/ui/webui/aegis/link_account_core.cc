@@ -24,6 +24,7 @@
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "net/base/isolation_info.h"
 #include "net/base/load_flags.h"
+#include "net/base/network_change_notifier.h"
 #include "net/cookies/cookie_change_dispatcher.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "services/network/public/cpp/resource_request.h"
@@ -39,6 +40,8 @@ namespace {
 const char kAccountCoreKey[] = "aegis.link.account_core";
 constexpr char kPortalRuleVersionHeader[] = "X-Aegis-Rules-Version";
 constexpr size_t kMaxPortalRuleBytes = 512 * 1024;
+constexpr uint32_t kMaxSessionRetryAttempts = 5;
+constexpr base::TimeDelta kInitialSessionRetryDelay = base::Seconds(5);
 
 std::string FormatUtcIso8601(base::Time time) {
   base::Time::Exploded exp{};
@@ -80,20 +83,40 @@ aegis_access::PortalProxyNodeInput ToNodeInput(const base::DictValue& row) {
   };
 }
 
-class AccountCore final : public base::SupportsUserData::Data,
-                          public network::mojom::CookieChangeListener {
+class AccountCore final
+    : public base::SupportsUserData::Data,
+      public network::mojom::CookieChangeListener,
+      public net::NetworkChangeNotifier::NetworkChangeObserver {
  public:
-  explicit AccountCore(Profile* profile) : profile_(profile) {}
+  explicit AccountCore(Profile* profile) : profile_(profile) {
+    net::NetworkChangeNotifier::AddNetworkChangeObserver(this);
+  }
+
+  ~AccountCore() override {
+    net::NetworkChangeNotifier::RemoveNetworkChangeObserver(this);
+  }
 
   void Bind(const std::string& account) {
     const std::string admitted =
         IsAccountAccelerationAdmitted(profile_) ? account : std::string();
+    session_verification_pending_ = false;
+    session_retry_attempts_ = 0;
+    session_retry_timer_.Stop();
+    const bool revoking = admitted.empty();
+    if (revoking) {
+      session_loader_.reset();
+      ClearCachedAccountIdentityPrefs();
+    }
     if (account_ == admitted) {
+      if (revoking && !session_revoked_) {
+        session_revoked_ = true;
+        ++generation_;
+        observers_.Notify();
+      }
       return;
     }
     ++generation_;
     timer_.Stop();
-    session_retry_timer_.Stop();
     listener_.reset();
     session_loader_.reset();
     loader_.reset();
@@ -103,6 +126,7 @@ class AccountCore final : public base::SupportsUserData::Data,
     gcsa_rules_.reset();
     failed_ = false;
     account_ = admitted;
+    session_revoked_ = account_.empty();
     if (account_.empty()) {
       observers_.Notify();
       return;
@@ -126,6 +150,7 @@ class AccountCore final : public base::SupportsUserData::Data,
         .generation = generation_,
         .loading = loader_ != nullptr,
         .failed = failed_,
+        .session_revoked = session_revoked_,
         .nodes = nodes_,
     };
   }
@@ -147,6 +172,7 @@ class AccountCore final : public base::SupportsUserData::Data,
     if (!account_.empty() && !loader_) {
       Refresh();
     } else if (account_.empty() && !session_loader_) {
+      session_retry_attempts_ = 0;
       RefreshSession();
     }
   }
@@ -156,6 +182,7 @@ class AccountCore final : public base::SupportsUserData::Data,
     if (!IsAccountAccelerationAdmitted(profile_) || session_loader_) {
       return;
     }
+    session_verification_pending_ = true;
     constexpr auto annotation = net::DefineNetworkTrafficAnnotation(
         "aegis_link_account_core_session_restore", R"(
         semantics {
@@ -193,14 +220,30 @@ class AccountCore final : public base::SupportsUserData::Data,
   }
 
  private:
-  void RevokeSession() {
-    const bool had_account = !account_.empty();
-    Bind(std::string());
-    if (had_account && profile_->GetPrefs()) {
-      profile_->GetPrefs()->ClearPref(kEmail);
-      profile_->GetPrefs()->ClearPref(kDisplayName);
+  void OnNetworkChanged(
+      net::NetworkChangeNotifier::ConnectionType type) override {
+    if (type != net::NetworkChangeNotifier::CONNECTION_NONE &&
+        session_verification_pending_ && account_.empty() &&
+        !session_loader_) {
+      session_retry_attempts_ = 0;
+      RefreshSession();
     }
   }
+
+  void ClearCachedAccountIdentityPrefs() {
+    auto* prefs = profile_->GetPrefs();
+    if (!prefs) {
+      return;
+    }
+    if (prefs->FindPreference(kEmail)) {
+      prefs->ClearPref(kEmail);
+    }
+    if (prefs->FindPreference(kDisplayName)) {
+      prefs->ClearPref(kDisplayName);
+    }
+  }
+
+  void RevokeSession() { Bind(std::string()); }
 
   void OnCookieChange(const net::CookieChangeInfo& change) override {
     using Cause = net::CookieChangeCause;
@@ -448,9 +491,15 @@ class AccountCore final : public base::SupportsUserData::Data,
       return;
     }
     // Transient startup/network failure before session verification completes:
-    // retry shortly while keeping the startup fail-closed fence engaged.
-    if (account_.empty() && IsAccountAccelerationAdmitted(profile_)) {
-      session_retry_timer_.Start(FROM_HERE, base::Seconds(5), this,
+    // retry with bounded exponential backoff while keeping the startup
+    // fail-closed fence engaged; OnNetworkChanged resumes immediately once
+    // connectivity returns.
+    if (account_.empty() && IsAccountAccelerationAdmitted(profile_) &&
+        session_retry_attempts_ < kMaxSessionRetryAttempts) {
+      const base::TimeDelta delay =
+          kInitialSessionRetryDelay * (1u << session_retry_attempts_);
+      ++session_retry_attempts_;
+      session_retry_timer_.Start(FROM_HERE, delay, this,
                                  &AccountCore::RefreshSession);
     }
   }
@@ -463,6 +512,9 @@ class AccountCore final : public base::SupportsUserData::Data,
   std::optional<aegis_access::GcsaPortalRuleSnapshot> gcsa_rules_;
   std::string pending_rule_version_;
   bool failed_ = false;
+  bool session_revoked_ = false;
+  bool session_verification_pending_ = false;
+  uint32_t session_retry_attempts_ = 0;
   base::OneShotTimer timer_;
   base::OneShotTimer session_retry_timer_;
   mojo::Receiver<network::mojom::CookieChangeListener> listener_{this};
