@@ -1,14 +1,26 @@
+import AegisPolicyKit
 import CryptoKit
 import Darwin
 import Foundation
 
-/// Channel gate for Aegis Link Account & Website Acceleration in v1 Beta rollout.
+/// Channel gate for Aegis Link Account & Website Acceleration.
 public enum AccessLinkChannelAdmission {
     public static func canUseAccountAcceleration(in channel: AccessReleaseChannel) -> Bool {
         switch channel {
         case .dev, .alpha, .beta:
             return true
         case .release, .unknown:
+            return false
+        }
+    }
+
+    /// Per-category Community scope and local custom `.txt` rule import are
+    /// restricted strictly to `DEV / Alpha`; `Beta / Release` fail closed.
+    public static func canUseCategoriesAndCustomRuleImport(in channel: AccessReleaseChannel) -> Bool {
+        switch channel {
+        case .dev, .alpha:
+            return true
+        case .beta, .release, .unknown:
             return false
         }
     }
@@ -395,8 +407,157 @@ public struct AccessGcsaPortalRuleSet: Equatable, Sendable, Codable {
     }
 }
 
-/// Evaluates v1 Beta three-mode (`manual` / `smart` / `global`) routing with
-/// Community + GCSA dual-source automatic rules and strict fail-closed behavior.
+/// Whole-batch verified local `.txt` custom rule snapshot (`DEV / Alpha` only).
+/// Stored locally on device and never uploaded to Aegis Link portal.
+public struct AccessCustomLocalRuleSet: Equatable, Sendable {
+    public static let maximumEntries = 2_048
+    public static let maximumBytes = 256 * 1024
+
+    public enum ParseError: Error, Equatable, Sendable {
+        case empty
+        case tooLarge
+        case tooManyEntries(line: Int)
+        case invalidCharacters(line: Int)
+        case invalidSyntaxOrDomain(line: Int)
+        case duplicateEntry(line: Int)
+    }
+
+    public let version: String
+    public let fileName: String
+    public let updatedAtISO8601: String?
+    public let proxySuffixDomains: Set<String>
+    public let proxyExactHosts: Set<String>
+    public let directSuffixDomains: Set<String>
+    public let directExactHosts: Set<String>
+
+    public var totalEntryCount: Int {
+        proxySuffixDomains.count + proxyExactHosts.count + directSuffixDomains.count + directExactHosts.count
+    }
+
+    public static func parse(
+        text rawText: String,
+        fileName rawFileName: String = "",
+        updatedAtISO8601: String? = nil
+    ) throws -> AccessCustomLocalRuleSet {
+        guard rawText.utf8.count <= maximumBytes else {
+            throw ParseError.tooLarge
+        }
+        var text = rawText
+        if text.hasPrefix("\u{FEFF}") {
+            text.removeFirst()
+        }
+        if text.isEmpty {
+            throw ParseError.empty
+        }
+
+        var proxySuffix = Set<String>()
+        var proxyExact = Set<String>()
+        var directSuffix = Set<String>()
+        var directExact = Set<String>()
+        var seenEntries = Set<String>()
+        var entryCount = 0
+
+        let normalizedText = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalizedText.split(separator: "\n", omittingEmptySubsequences: false)
+        for (idx, rawSlice) in lines.enumerated() {
+            let lineNumber = idx + 1
+            let line = String(rawSlice)
+            for byte in line.utf8 {
+                if byte == 0 || (byte < 0x20 && byte != 0x09) || byte == 0x7F {
+                    throw ParseError.invalidCharacters(line: lineNumber)
+                }
+            }
+            let trimmed = line.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+            if trimmed.isEmpty || trimmed.hasPrefix("#") {
+                continue
+            }
+            if trimmed.contains("|") {
+                throw ParseError.invalidCharacters(line: lineNumber)
+            }
+            guard trimmed.count >= 2, let prefix = trimmed.first,
+                  prefix == "+" || prefix == "=" || prefix == "-" || prefix == "!" else {
+                throw ParseError.invalidSyntaxOrDomain(line: lineNumber)
+            }
+            let hostCandidate = String(trimmed.dropFirst()).lowercased()
+            guard hostCandidate.utf8.allSatisfy({
+                ($0 >= 97 && $0 <= 122) || ($0 >= 48 && $0 <= 57) || $0 == 46 || $0 == 45
+            }),
+                  let url = URL(string: "https://\(hostCandidate)/"),
+                  let siteHost = AccessWebsiteRoutePolicy.websiteHost(url),
+                  siteHost.rawValue == hostCandidate,
+                  RegisteredDomain.allowsGeoSiteHost(
+                      siteHost.rawValue,
+                      includingDescendants: prefix == "+" || prefix == "-"
+                  ) else {
+                throw ParseError.invalidSyntaxOrDomain(line: lineNumber)
+            }
+
+            entryCount += 1
+            guard entryCount <= maximumEntries else {
+                throw ParseError.tooManyEntries(line: lineNumber)
+            }
+            let normalizedEntry = "\(prefix)\(siteHost.rawValue)"
+            guard seenEntries.insert(normalizedEntry).inserted else {
+                throw ParseError.duplicateEntry(line: lineNumber)
+            }
+
+            switch prefix {
+            case "+":
+                proxySuffix.insert(siteHost.rawValue)
+            case "=":
+                proxyExact.insert(siteHost.rawValue)
+            case "-":
+                directSuffix.insert(siteHost.rawValue)
+            case "!":
+                directExact.insert(siteHost.rawValue)
+            default:
+                throw ParseError.invalidSyntaxOrDomain(line: lineNumber)
+            }
+        }
+
+        guard entryCount > 0 else {
+            throw ParseError.empty
+        }
+
+        let digestPrefix = SHA256.hash(data: Data(text.utf8))
+            .prefix(4)
+            .map { String(format: "%02x", $0) }
+            .joined()
+        return AccessCustomLocalRuleSet(
+            version: "local-\(digestPrefix)",
+            fileName: sanitizeFileName(rawFileName),
+            updatedAtISO8601: updatedAtISO8601,
+            proxySuffixDomains: proxySuffix,
+            proxyExactHosts: proxyExact,
+            directSuffixDomains: directSuffix,
+            directExactHosts: directExact
+        )
+    }
+
+    public func matchesDirect(_ host: String) -> Bool {
+        let normalized = host.lowercased()
+        if directExactHosts.contains(normalized) { return true }
+        return AccessGcsaPortalRuleSet.matchesSuffix(normalized, in: directSuffixDomains)
+    }
+
+    public func matchesProxy(_ host: String) -> Bool {
+        let normalized = host.lowercased()
+        if proxyExactHosts.contains(normalized) { return true }
+        return AccessGcsaPortalRuleSet.matchesSuffix(normalized, in: proxySuffixDomains)
+    }
+
+    private static func sanitizeFileName(_ raw: String) -> String {
+        let base = (raw as NSString).lastPathComponent
+        let filtered = base.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F }
+        return String(String.UnicodeScalarView(filtered).prefix(128))
+    }
+}
+
+/// Evaluates three-mode (`manual` / `smart` / `global`) routing with unified
+/// 10-layer priority across Community, GCSA, and (`DEV / Alpha`-only) Custom
+/// Local Imported rules.
 public enum AccessAccountDualSourceDecision: Equatable, Sendable {
     case direct
     case proxy
@@ -424,7 +585,10 @@ public enum AccessAccountDualSourceRuleEvaluator {
         communityDirectMatch: Bool,
         communityCrossRegionProxyMatch: Bool,
         gcsaRulesEnabled: Bool,
-        gcsaRules: AccessGcsaPortalRuleSet?
+        gcsaRules: AccessGcsaPortalRuleSet?,
+        channel: AccessReleaseChannel = .beta,
+        customRulesEnabled: Bool = false,
+        customRules: AccessCustomLocalRuleSet? = nil
     ) -> AccessAccountDualSourceDecision {
         let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if normalized.isEmpty { return .direct }
@@ -435,16 +599,18 @@ public enum AccessAccountDualSourceRuleEvaluator {
             return .direct
         }
 
-        // Portal domain, region-probe endpoints, and loopback/LAN always bypass.
+        // Layer 4: Portal domain, region-probe endpoints, and loopback/LAN always bypass
+        // (even if perSiteChoice == .service).
         if let portal = portalHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !portal.isEmpty,
-           normalized == portal {
+           (normalized == portal || normalized.hasSuffix("." + portal)) {
             return .direct
         }
         if mandatoryRegionProbeHosts.contains(normalized) || isLoopbackOrLocalNetworkHost(normalized) {
             return .direct
         }
 
+        // Layer 5: Per-site "使用连接服务" / one-shot retry.
         if perSiteChoice == .service {
             return hasReadyAccountNode ? .proxy : .failClosedNeedsManualSwitch
         }
@@ -457,17 +623,32 @@ public enum AccessAccountDualSourceRuleEvaluator {
         case .global:
             return hasReadyAccountNode ? .proxy : .failClosedNeedsManualSwitch
         case .smart:
+            // Layer 7 (DEV/Alpha only): Custom local .txt rules outrank Community & GCSA.
+            // Within Layer 7, DIRECT beats PROXY, and Layer 7 PROXY overrides Layer 8 DIRECT.
+            if AccessLinkChannelAdmission.canUseCategoriesAndCustomRuleImport(in: channel),
+               customRulesEnabled,
+               let activeCustom = customRules {
+                if activeCustom.matchesDirect(normalized) {
+                    return .direct
+                }
+                if activeCustom.matchesProxy(normalized) {
+                    return hasReadyAccountNode ? .proxy : .failClosedNeedsManualSwitch
+                }
+            }
+
             let activeGcsa = (gcsaRulesEnabled && isAccountSignedIn) ? gcsaRules : nil
-            // Precedence: Any enabled source's DIRECT rule overrides any enabled source's PROXY rule.
+            // Layer 8: Community / GCSA DIRECT entries outrank Layer 9 Community / GCSA PROXY entries.
             if (communityRulesEnabled && communityDirectMatch)
                 || (activeGcsa?.matchesDirect(normalized) == true) {
                 return .direct
             }
+            // Layer 9: Community / GCSA PROXY entries.
             let proxyHit = (communityRulesEnabled && communityCrossRegionProxyMatch)
                 || (activeGcsa?.matchesProxy(normalized) == true)
             if proxyHit {
                 return hasReadyAccountNode ? .proxy : .failClosedNeedsManualSwitch
             }
+            // Layer 10: Unmatched -> native direct.
             return .direct
         }
     }

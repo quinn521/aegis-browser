@@ -17,13 +17,14 @@ private final class LoopbackPortalServer: @unchecked Sendable {
     var accountID = "acct_alpha"
     var includeQuotaFields = true
     var logoutCount = 0
+    var rulesText = "+gcsa-accel.example.com\n-google.com\n"
 
     static let pubKey1 = "tZiRpLg1fhJRvGi18Y1XUKfF2SV3nxEDIEtGWRLb4FQ"
     static let uuid1 = "550e8400-e29b-41d4-a716-446655440001"
     static let uuid2 = "550e8400-e29b-41d4-a716-446655440002"
-    static let rulesText = "+gcsa-accel.example.com\n-google.com\n"
+    private static let defaultRulesText = "+gcsa-accel.example.com\n-google.com\n"
     static let rulesVersion: String = {
-        let digest = SHA256.hash(data: Data(rulesText.utf8)).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: Data(defaultRulesText.utf8)).map { String(format: "%02x", $0) }.joined()
         return "v1-\(digest)"
     }()
 
@@ -77,6 +78,7 @@ private final class LoopbackPortalServer: @unchecked Sendable {
         let isAuth = authenticated
         let currentAccount = accountID
         let withQuota = includeQuotaFields
+        let activeRulesText = rulesText
         if method == "POST" && path == "/api/v1/auth/logout" {
             authenticated = false
             logoutCount += 1
@@ -125,11 +127,12 @@ private final class LoopbackPortalServer: @unchecked Sendable {
                 """
             )
         case "/api/v1/me/browser-rules":
-            let body = Data(Self.rulesText.utf8)
+            let body = Data(activeRulesText.utf8)
+            let digest = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
             let head = [
                 "HTTP/1.1 200 OK",
                 "Content-Type: text/plain; charset=utf-8",
-                "X-Aegis-Rules-Version: \(Self.rulesVersion)",
+                "X-Aegis-Rules-Version: v1-\(digest)",
                 "Content-Length: \(body.count)",
                 "Connection: close",
                 "",
@@ -402,5 +405,362 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         // 4. Sign-out immediately disables GCSA rules in Automatic mode.
         await portal.signOut(remoteLogout: true)
         XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: gcsaProxyURL))
+    }
+
+    func testDevAlphaCategoriesAndCustomImportPrecedenceWhileBetaIgnoresBoth() async throws {
+        let server = try LoopbackPortalServer()
+        addTeardownBlock { server.stop() }
+
+        let client = try AccessLinkPortalClient(
+            origin: "http://127.0.0.1:\(server.port)",
+            allowSimulatorLoopback: true
+        )
+        let keychain = AccessLinkPortalKeychain(service: "test.link.devalpha." + UUID().uuidString)
+        addTeardownBlock { try? keychain.save(nil) }
+
+        let suite = "test.link.devalpha.defaults." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+
+        let publisher = AccessProxyEntryPublisher { generation, _ in
+            .init(
+                endpoint: .init(
+                    identity: "portal-managed-entry",
+                    generation: generation,
+                    loopbackHost: "127.0.0.1",
+                    port: 18_889,
+                    state: .ready
+                ),
+                listenerReady: true,
+                runtimeHealthy: true,
+                bridgeInstalled: true
+            )
+        }
+
+        // 1. Alpha channel admits categories + custom local .txt import.
+        let alphaPortal = AccessLinkPortalSession(
+            channel: .alpha,
+            client: client,
+            keychain: keychain,
+            defaults: defaults
+        )
+        XCTAssertTrue(alphaPortal.supportsCategoriesAndCustomRuleImport)
+
+        let alphaCoordinator = AccessHostStoreCoordinator(
+            publisher: publisher,
+            channel: .alpha,
+            accountWebsiteRoutes: true,
+            locationPreferences: defaults,
+            websiteRoutePolicy: AccessWebsiteRoutePolicy()
+        )
+        alphaCoordinator.attachLinkPortalSession(alphaPortal)
+
+        let alphaBrowser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: alphaCoordinator)
+        defer { alphaBrowser.closeWindow() }
+        let alphaTab = try XCTUnwrap(alphaBrowser.activeTab)
+
+        let bindAlpha = try XCTUnwrap(alphaPortal.bindSession(accountID: "acct_alpha", sessionToken: "tok_alpha"))
+        await bindAlpha.value
+        alphaCoordinator.setWebsiteAccelerationMode(.smart, for: alphaTab)
+
+        // Narrow Community scope to AI + DEV only on Alpha:
+        alphaCoordinator.setCommunityRuleScope(.categories, for: alphaTab)
+        for cat in AccessOverseasCategory.allCases {
+            alphaCoordinator.setOverseasCategory(cat, enabled: cat == .ai || cat == .development, for: alphaTab)
+        }
+
+        let chatgptURL = try XCTUnwrap(URL(string: "https://chatgpt.com/"))
+        let nytimesURL = try XCTUnwrap(URL(string: "https://www.nytimes.com/"))
+        let githubURL = try XCTUnwrap(URL(string: "https://github.com/"))
+        let googleURL = try XCTUnwrap(URL(string: "https://www.google.com/"))
+
+        XCTAssertTrue(alphaCoordinator.requiresProxyPreparation(tab: alphaTab, url: chatgptURL))
+        XCTAssertFalse(alphaCoordinator.requiresProxyPreparation(tab: alphaTab, url: nytimesURL))
+        XCTAssertTrue(alphaCoordinator.requiresProxyPreparation(tab: alphaTab, url: githubURL))
+
+        // Import local .txt custom rules:
+        // +google.com (Layer 7 PROXY overrides Layer 8 GCSA -google.com!)
+        // -github.com (Layer 7 DIRECT overrides Community DEV category!)
+        XCTAssertTrue(
+            alphaCoordinator.importCustomRules(
+                text: "# Alpha custom rules\n+google.com\n-github.com\n",
+                fileName: "/tmp/local-rules.txt",
+                for: alphaTab
+            )
+        )
+        XCTAssertEqual(alphaCoordinator.customRules?.fileName, "local-rules.txt")
+        XCTAssertTrue(alphaCoordinator.requiresProxyPreparation(tab: alphaTab, url: googleURL))
+        XCTAssertFalse(alphaCoordinator.requiresProxyPreparation(tab: alphaTab, url: githubURL))
+
+        // Invalid subsequent batch is rejected whole-batch without corrupting existing customRules.
+        XCTAssertFalse(
+            alphaCoordinator.importCustomRules(
+                text: "+valid.example.com\nmalformed-line\n",
+                fileName: "bad.txt",
+                for: alphaTab
+            )
+        )
+        XCTAssertNotNil(alphaCoordinator.customRulesImportError)
+        XCTAssertEqual(alphaCoordinator.customRules?.fileName, "local-rules.txt")
+        XCTAssertTrue(alphaCoordinator.requiresProxyPreparation(tab: alphaTab, url: googleURL))
+
+        // Layer 3 Per-site "使用原有连接" overrides Layer 7 Custom PROXY (+google.com).
+        // Per-site choices are only editable for a displayed page, so seed the persisted
+        // site choice and load a fresh Alpha coordinator over the same local preferences.
+        let siteChoicesKey = "browser.websiteAcceleration.siteChoices.v1"
+        let savedSiteChoices = defaults.dictionary(forKey: siteChoicesKey)
+        var seededSiteChoices = savedSiteChoices ?? [:]
+        seededSiteChoices["www.google.com"] = AccessWebsiteRouteChoice.original.rawValue
+        seededSiteChoices["ip.gcsa.com"] = AccessWebsiteRouteChoice.service.rawValue
+        defaults.set(seededSiteChoices, forKey: siteChoicesKey)
+        do {
+            let layer3Portal = AccessLinkPortalSession(
+                channel: .alpha,
+                client: client,
+                keychain: keychain,
+                defaults: defaults
+            )
+            let layer3Coordinator = AccessHostStoreCoordinator(
+                publisher: publisher,
+                channel: .alpha,
+                accountWebsiteRoutes: true,
+                locationPreferences: defaults,
+                websiteRoutePolicy: AccessWebsiteRoutePolicy()
+            )
+            layer3Coordinator.attachLinkPortalSession(layer3Portal)
+            let layer3Browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: layer3Coordinator)
+            defer { layer3Browser.closeWindow() }
+            let layer3Tab = try XCTUnwrap(layer3Browser.activeTab)
+            let bindLayer3 = try XCTUnwrap(layer3Portal.bindSession(accountID: "acct_alpha", sessionToken: "tok_alpha"))
+            await bindLayer3.value
+            layer3Coordinator.setWebsiteAccelerationMode(.smart, for: layer3Tab)
+            XCTAssertEqual(layer3Coordinator.customRules?.fileName, "local-rules.txt")
+            XCTAssertFalse(layer3Coordinator.requiresProxyPreparation(tab: layer3Tab, url: googleURL))
+            XCTAssertTrue(layer3Coordinator.requiresProxyPreparation(tab: layer3Tab, url: chatgptURL))
+            // Layer 4 mandatory bypass overrides a persisted Layer 5 per-site .service choice.
+            XCTAssertFalse(layer3Coordinator.requiresProxyPreparation(
+                tab: layer3Tab,
+                url: try XCTUnwrap(URL(string: "https://ip.gcsa.com/"))
+            ))
+        }
+        if let savedSiteChoices {
+            defaults.set(savedSiteChoices, forKey: siteChoicesKey)
+        } else {
+            defaults.removeObject(forKey: siteChoicesKey)
+        }
+        XCTAssertTrue(alphaCoordinator.requiresProxyPreparation(tab: alphaTab, url: googleURL))
+
+        // Layer 4 mandatory bypass (portal / ip.gcsa.com) overrides Layer 5 Per-site .service.
+        alphaCoordinator.setWebsiteRouteChoice(.service, for: alphaTab, displayedHost: try AccessSiteHost("ip.gcsa.com"))
+        XCTAssertFalse(alphaCoordinator.requiresProxyPreparation(tab: alphaTab, url: try XCTUnwrap(URL(string: "https://ip.gcsa.com/"))))
+
+        // Outside Mainland China with Mainland category = DOUBAN only:
+        alphaCoordinator.setPortalManualRegionOverride(.outsideMainland)
+        alphaCoordinator.setMainlandCategory(.meituan, enabled: false, for: alphaTab)
+        XCTAssertTrue(alphaCoordinator.requiresProxyPreparation(tab: alphaTab, url: try XCTUnwrap(URL(string: "https://www.douban.com/"))))
+        XCTAssertFalse(alphaCoordinator.requiresProxyPreparation(tab: alphaTab, url: try XCTUnwrap(URL(string: "https://meituan.com/"))))
+        alphaCoordinator.setPortalManualRegionOverride(nil)
+
+        // 2. Beta channel sharing the EXACT SAME persisted UserDefaults (with saved categories + customRules):
+        //    Beta must deny supportsCategoriesAndCustomRuleImport, reject category/import mutations,
+        //    force whole-set Community (so nytimes.com & github.com accelerate), and ignore custom +google.com
+        //    (so GCSA -google.com wins as direct)!
+        let betaPortal = AccessLinkPortalSession(
+            channel: .beta,
+            client: client,
+            keychain: keychain,
+            defaults: defaults
+        )
+        XCTAssertFalse(betaPortal.supportsCategoriesAndCustomRuleImport)
+
+        let betaCoordinator = AccessHostStoreCoordinator(
+            publisher: publisher,
+            channel: .beta,
+            accountWebsiteRoutes: true,
+            locationPreferences: defaults,
+            websiteRoutePolicy: AccessWebsiteRoutePolicy()
+        )
+        betaCoordinator.attachLinkPortalSession(betaPortal)
+
+        let betaBrowser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: betaCoordinator)
+        defer { betaBrowser.closeWindow() }
+        let betaTab = try XCTUnwrap(betaBrowser.activeTab)
+
+        let bindBeta = try XCTUnwrap(betaPortal.bindSession(accountID: "acct_alpha", sessionToken: "tok_alpha"))
+        await bindBeta.value
+        betaCoordinator.setWebsiteAccelerationMode(.smart, for: betaTab)
+
+        XCTAssertFalse(betaCoordinator.importCustomRules(text: "+beta-denied.example.com\n", fileName: "b.txt", for: betaTab))
+        XCTAssertTrue(betaCoordinator.requiresProxyPreparation(tab: betaTab, url: nytimesURL))
+        XCTAssertTrue(betaCoordinator.requiresProxyPreparation(tab: betaTab, url: githubURL))
+        XCTAssertFalse(betaCoordinator.requiresProxyPreparation(tab: betaTab, url: googleURL))
+    }
+
+    func testCacheBackedCategoryRoutingHonorsManualRegionExclusionsPauseAndWithdrawnGroups() async throws {
+        let storageDir = FileManager.default.temporaryDirectory.appendingPathComponent("portal-geosite-" + UUID().uuidString)
+        let serviceName = "aegis.portal.geosite." + UUID().uuidString
+        let storage = AccessGeoSiteStorage(directory: storageDir, service: serviceName)
+        defer {
+            SecItemDelete([
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: serviceName,
+            ] as CFDictionary)
+            try? FileManager.default.removeItem(at: storageDir)
+        }
+
+        let now = AccessGeoSiteTestVector.now
+        let cache = AccessGeoSiteCache(
+            storage: storage,
+            time: .init(wall: { now }, uptime: { 1_000_000 })
+        )
+        await cache.restore(migrating: .init(mode: .smart, categories: [.debian, .douban, .meituan], automaticScope: .all, regionSource: .automatic))
+        XCTAssertEqual(cache.status, .ready)
+
+        // Admit an overseas release where www.nytimes.com (NEWS) is excluded by GFWLIST-CN-EXCLUDE
+        // while chatgpt.com (OPENAI -> AI) and github.com (GITHUB -> DEV) remain admitted.
+        // Withdraw MEITUAN (empty group in new release) while retaining DOUBAN.
+        let database = AccessGeoSiteTestVector.group("DEBIAN", rules: [AccessGeoSiteTestVector.rule(2, "debian.org")])
+            + AccessGeoSiteTestVector.group("DOUBAN", rules: [AccessGeoSiteTestVector.rule(2, "douban.com")])
+            + AccessGeoSiteTestVector.group("MEITUAN", rules: [])
+            + AccessGeoSiteTestVector.group("GFWLIST-CN", rules: [
+                AccessGeoSiteTestVector.rule(2, "chatgpt.com"),
+                AccessGeoSiteTestVector.rule(2, "github.com"),
+                AccessGeoSiteTestVector.rule(2, "nytimes.com"),
+            ])
+            + AccessGeoSiteTestVector.group("GFWLIST-CN-EXCLUDE", rules: [
+                AccessGeoSiteTestVector.rule(3, "www.nytimes.com"),
+            ])
+            + AccessGeoSiteTestVector.group("OPENAI", rules: [AccessGeoSiteTestVector.rule(2, "chatgpt.com")])
+            + AccessGeoSiteTestVector.group("GITHUB", rules: [AccessGeoSiteTestVector.rule(2, "github.com")])
+            + AccessGeoSiteTestVector.group("NYTIMES", rules: [AccessGeoSiteTestVector.rule(2, "www.nytimes.com")])
+        let release = try AccessGeoSiteTestVector.release(database, newer: true)
+        let candidate = try AccessGeoSiteAdmission.admit(
+            metadata: release.metadata,
+            database: database,
+            checksum: release.checksum,
+            now: now,
+            includeOverseas: true
+        )
+
+        let server = try LoopbackPortalServer()
+        defer { server.stop() }
+        server.rulesText = "+nytimes.com\n"
+
+        let suite = "test.link.cache." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let portalKeychain = AccessLinkPortalKeychain(service: "test.link.cache.portal." + UUID().uuidString)
+        addTeardownBlock { try? portalKeychain.save(nil) }
+        let portal = AccessLinkPortalSession(
+            channel: .alpha,
+            client: try AccessLinkPortalClient(
+                origin: "http://127.0.0.1:\(server.port)",
+                allowSimulatorLoopback: true
+            ),
+            keychain: portalKeychain,
+            defaults: defaults
+        )
+        let resolver = AccessNetworkRegionResolver(
+            lookup: { AccessNetworkRegionLookup.Detection(region: .mainland, countryCode: "CN") },
+            monitorNetwork: false
+        )
+        let coordinator = AccessHostStoreCoordinator(
+            channel: .alpha,
+            accountWebsiteRoutes: true,
+            locationPreferences: defaults,
+            geoSiteCache: cache,
+            networkRegion: resolver
+        )
+        coordinator.attachLinkPortalSession(portal)
+
+        let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: coordinator)
+        defer { browser.closeWindow() }
+        browser.setWindowForeground(true)
+        coordinator.setGeoSiteForeground(window: browser.standardProfileID, eligible: true)
+        let tab = try XCTUnwrap(browser.activeTab)
+        coordinator.setWebsiteAccelerationMode(.smart, for: tab)
+
+        try cache.requestOverseasPreview()
+        let context = try XCTUnwrap(cache.updateContext())
+        try await cache.apply(candidate, using: context)
+        let approval = try await cache.overseasConfirmation(for: AccessOverseasSelection(enabled: true, mode: .all))
+        try await cache.confirmOverseas(approval) { true }
+
+        // Select manual Mainland China first, enable category mode with AI + NEWS + DOUBAN + MEITUAN.
+        let editToMainland = try coordinator.beginRegionEdit(for: browser)
+        try coordinator.commitRegionEdit(editToMainland, source: .manual, region: .mainland, for: browser)
+        coordinator.setCommunityRuleScope(.categories, for: tab)
+        for cat in AccessOverseasCategory.allCases {
+            coordinator.setOverseasCategory(cat, enabled: cat == .ai || cat == .news, for: tab)
+        }
+        coordinator.setMainlandCategory(.douban, enabled: true, for: tab)
+        coordinator.setMainlandCategory(.meituan, enabled: true, for: tab)
+
+        let chatgptURL = try XCTUnwrap(URL(string: "https://chatgpt.com/"))
+        let nytimesURL = try XCTUnwrap(URL(string: "https://www.nytimes.com/"))
+        let doubanURL = try XCTUnwrap(URL(string: "https://www.douban.com/"))
+        let meituanURL = try XCTUnwrap(URL(string: "https://www.meituan.com/"))
+
+        // 1. Excluded host (www.nytimes.com in GFWLIST-CN-EXCLUDE) MUST stay original even when NEWS is selected,
+        //    AND even if GCSA supplies a Layer 9 proxy rule (+nytimes.com) unless Layer 7 Custom rule overrides it.
+        XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: chatgptURL))
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: nytimesURL))
+        let bind = try XCTUnwrap(portal.bindSession(accountID: "acct_alpha", sessionToken: "tok_alpha"))
+        await bind.value
+        XCTAssertEqual(portal.gcsaRules?.totalEntryCount, 1)
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: nytimesURL))
+        XCTAssertTrue(
+            coordinator.importCustomRules(
+                text: "=www.nytimes.com\n",
+                fileName: "override.txt",
+                for: tab
+            )
+        )
+        XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: nytimesURL))
+        coordinator.clearCustomRules(for: tab)
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: nytimesURL))
+
+        // 2. Remote overseas pause disables overseas category routing immediately.
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pausePayload = try JSONSerialization.data(withJSONObject: [
+            "schema": 1,
+            "version": 1,
+            "issuedAt": now.timeIntervalSince1970,
+            "expiresAt": now.addingTimeInterval(3600).timeIntervalSince1970,
+            "overseasPaused": true,
+            "blockedTags": [],
+        ])
+        let pauseEnvelope = try JSONSerialization.data(withJSONObject: [
+            "payload": pausePayload.base64EncodedString(),
+            "signature": signingKey.signature(for: pausePayload).base64EncodedString(),
+        ])
+        try cache.acceptRemotePolicy(AccessGeoSiteRemotePolicy.verify(pauseEnvelope, key: signingKey.publicKey, now: now))
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: chatgptURL))
+
+        // 3. Persisted manual region = .outsideMainland routes active Mainland DOUBAN group,
+        //    while withdrawn MEITUAN group stays original (not projected from bundled catalogue).
+        let editToOutside = try coordinator.beginRegionEdit(for: browser)
+        try coordinator.commitRegionEdit(editToOutside, source: .manual, region: .outsideMainland, for: browser)
+        XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: doubanURL))
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: meituanURL))
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: chatgptURL))
+
+        // 4. Saved mainlandEnabled == false in cache selection must prevent category mode from
+        //    re-enabling Mainland categories, and an independent recovery route must survive holds.
+        var disabledMainland = try XCTUnwrap(cache.selection)
+        disabledMainland.mainlandEnabled = false
+        try cache.setSelection(disabledMainland)
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: doubanURL))
+
+        // Re-enable Mainland with unknown automatic region (hold -> .indeterminate) and verify
+        // an independent recovery intent still allows main-frame navigation.
+        var autoMainland = try XCTUnwrap(cache.selection)
+        autoMainland.mainlandEnabled = true
+        autoMainland.regionSource = .automatic
+        try cache.setSelection(autoMainland)
+        let recoveryHost = try AccessSiteHost("recovery.example.com")
+        coordinator.setProxyEnabled(true, host: recoveryHost, scopeID: tab.browsingScopeID, isPrivate: false)
+        XCTAssertTrue(coordinator.canSendMainFrame(tab: tab, url: try XCTUnwrap(URL(string: "https://recovery.example.com/"))))
     }
 }
