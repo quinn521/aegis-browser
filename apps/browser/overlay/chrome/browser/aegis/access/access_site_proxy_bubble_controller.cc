@@ -33,8 +33,10 @@
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/aegis/access/access_account_node_source.h"
 #include "chrome/browser/aegis/access/access_options_service.h"
+#include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
 #include "chrome/common/aegis/pref_names.h"
 #include "components/aegis_access/access_account_node_scheduler.h"
+#include "components/aegis_access/access_website_acceleration_mode.h"
 #include "components/prefs/scoped_user_pref_update.h"
 #include "net/base/net_errors.h"
 #include "net/base/schemeful_site.h"
@@ -124,6 +126,19 @@ const StoredSiteGroup* FindCommittedBubbleSite(
     return site;
   }
   return FindCommittedBubbleSite(committed, host, false);
+}
+
+bool IsMandatoryDirectBypassHostMac(std::string_view host) {
+  std::string portal_host;
+  const GURL portal(AEGIS_LINK_PORTAL_ORIGIN);
+  if (portal.is_valid() && portal.has_host()) {
+    const GURL site = net::SchemefulSite(portal).GetURL();
+    portal_host = site.has_host() ? std::string(site.host())
+                                  : std::string(portal.host());
+  }
+  return aegis_access::IsGlobalModeMandatoryBypassHost(host, portal_host) ||
+         aegis_access::IsGlobalModeMandatoryBypassHost(host, "ip.gcsa.com") ||
+         aegis_access::IsGlobalModeMandatoryBypassHost(host, "ip.erjinyi.com");
 }
 
 std::optional<aegis_access::GenerationTuple> CaptureCommittedPolicy(
@@ -501,6 +516,11 @@ bool AccessSiteProxyBubbleController::RequestHostProxySession(
   const auto host = *website.host;
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (enabled) {
+#if BUILDFLAG(IS_MAC)
+    if (IsMandatoryDirectBypassHostMac(host.value)) {
+      return false;
+    }
+#endif
     auto* transport = AccessNetworkContextTransport::Get(profile_);
     if (transport && std::ranges::any_of(transport->AccountSites(), [&](const auto& paid) {
           return CanonicalWebsiteHost(AccessSiteHost{paid}).host == host;
