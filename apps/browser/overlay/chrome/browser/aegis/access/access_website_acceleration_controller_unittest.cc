@@ -368,5 +368,121 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
   EXPECT_EQ(managed_cfg->rules.type, net::ProxyConfig::ProxyRules::Type::EMPTY);
 }
 
+TEST_F(
+    AccessWebsiteAccelerationControllerTest,
+    DevAlphaCategoriesAndCustomImportEnforceTenLayerPrecedenceAndBetaFailsClosed) {
+  using aegis_access::CommunityRuleScope;
+  using aegis_access::NetworkRegion;
+  using aegis_access::NetworkRegionSource;
+  using aegis_access::OverseasCategory;
+  using aegis_access::WebsiteAccelerationMode;
+  using aegis_access::WebsiteSiteRouteChoice;
+
+  controller_->SetDevAlphaExtensionsAllowedForTesting(true);
+  aegis::link::SetAccountCoreSession(profile_.get(), "acct-dev");
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-dev",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {MakeNode("hk01", "hk1.example.com")}});
+
+  // GCSA rules have -wikipedia.org (Layer 8 DIRECT) and +gcsa-custom.org (Layer 9 PROXY).
+  const std::string gcsa_body = "+gcsa-custom.org\n-wikipedia.org\n";
+  const std::string gcsa_sha =
+      base::HexEncodeLower(crypto::hash::Sha256(gcsa_body));
+  auto gcsa_parsed = aegis_access::ParseAndVerifyGcsaPortalRules(
+      "v1-" + gcsa_sha, gcsa_body, gcsa_sha, "2026-12-08T01:00:00Z");
+  ASSERT_TRUE(gcsa_parsed.has_value());
+  aegis::link::SetAccountGcsaRulesForTesting(profile_.get(), *gcsa_parsed);
+
+  ASSERT_TRUE(controller_->SetRegionPreference(NetworkRegionSource::kManual,
+                                               NetworkRegion::kMainlandChina));
+  ASSERT_TRUE(controller_->SetMode(WebsiteAccelerationMode::kAutomatic));
+
+  // Narrow Community scope to AI + DEV only on DEV/Alpha.
+  ASSERT_TRUE(controller_->SetCommunityScope(CommunityRuleScope::kCategories));
+  ASSERT_TRUE(controller_->SetSelectedOverseasCategories(
+      {OverseasCategory::kAi, OverseasCategory::kDevelopment}));
+
+  // Valid custom .txt import:
+  // +wikipedia.org & =dl.google.com (Layer 7 PROXY overriding Layer 8 DIRECT)
+  // -github.com (Layer 7 DIRECT overriding Community DEV category PROXY)
+  const auto imported = controller_->ImportCustomLocalRules(
+      "# Custom DEV/Alpha rules\n"
+      "+wikipedia.org\n"
+      "=dl.google.com\n"
+      "-github.com\n",
+      "/tmp/private/dev-rules.txt");
+  ASSERT_TRUE(imported.ok);
+
+  // Subsequent malformed batch must be rejected whole-batch without corrupting
+  // the active imported snapshot.
+  const auto bad_import = controller_->ImportCustomLocalRules(
+      "+valid-line.org\nmissing-prefix.org\n", "broken.txt");
+  EXPECT_FALSE(bad_import.ok);
+  EXPECT_EQ(bad_import.error_line, 2u);
+  ASSERT_TRUE(controller_->ActiveCustomRulesSnapshot().has_value());
+  EXPECT_EQ(controller_->ActiveCustomRulesSnapshot()->file_name,
+            "dev-rules.txt");
+
+  // Per-site "使用原有连接" (Layer 3) on en.wikipedia.org.
+  ASSERT_TRUE(controller_->SetSiteChoice(AccessSiteHost{"en.wikipedia.org"},
+                                         WebsiteSiteRouteChoice::kUseOriginal));
+  environment_.RunUntilIdle();
+
+  auto dev_cfg = transport_->BuildConfigForTesting({});
+  ASSERT_TRUE(dev_cfg);
+  auto is_proxied = [](const network::mojom::CustomProxyConfigPtr& cfg,
+                       const char* url) {
+    net::ProxyInfo info;
+    cfg->rules.Apply(GURL(url), &info);
+    return !info.is_direct();
+  };
+
+  // Selected AI category (chatgpt.com) accelerates; unselected NEWS
+  // (www.nytimes.com) stays direct.
+  EXPECT_TRUE(is_proxied(dev_cfg, "https://chatgpt.com/"));
+  EXPECT_FALSE(is_proxied(dev_cfg, "https://www.nytimes.com/"));
+  // Layer 7 Custom DIRECT (-github.com) overrides selected DEV category.
+  EXPECT_FALSE(is_proxied(dev_cfg, "https://github.com/"));
+  // Layer 7 Custom PROXY (+wikipedia.org, =dl.google.com) overrides Layer 8
+  // GCSA DIRECT (-wikipedia.org) and Community exclusion (-dl.google.com)!
+  EXPECT_TRUE(is_proxied(dev_cfg, "https://zh.wikipedia.org/"));
+  EXPECT_TRUE(is_proxied(dev_cfg, "https://dl.google.com/"));
+  // Layer 3 Per-site original (en.wikipedia.org) and Layer 4 mandatory bypasses
+  // override Layer 7 Custom PROXY!
+  EXPECT_FALSE(is_proxied(dev_cfg, "https://en.wikipedia.org/"));
+  EXPECT_FALSE(is_proxied(dev_cfg, AEGIS_LINK_PORTAL_ORIGIN));
+  EXPECT_FALSE(
+      is_proxied(dev_cfg, "https://ip.erjinyi.com/api/ipasn?include_location=1"));
+
+  // Simulate Beta channel (dev_alpha_extensions = false):
+  // - WebUI state hides devAlphaExtensions, customRules, and category scope
+  // - WebUI mutations to categories/import are ignored
+  // - Routing ignores persisted category narrowing & custom rules (whole-set
+  //   Community accelerates www.nytimes.com, and GCSA -wikipedia.org wins!).
+  controller_->SetDevAlphaExtensionsAllowedForTesting(false);
+  environment_.RunUntilIdle();
+
+  const auto beta_webui = controller_->BuildWebUiState();
+  EXPECT_FALSE(beta_webui.FindBool("devAlphaExtensions").value_or(true));
+  EXPECT_EQ(beta_webui.FindDict("customRules"), nullptr);
+  const auto* beta_comm = beta_webui.FindDict("communityRules");
+  ASSERT_NE(beta_comm, nullptr);
+  EXPECT_EQ(beta_comm->FindString("scope"), nullptr);
+
+  EXPECT_FALSE(controller_->SetCommunityScope(CommunityRuleScope::kCategories));
+  EXPECT_FALSE(
+      controller_->ImportCustomLocalRules("+beta-blocked.org\n", "b.txt").ok);
+
+  auto beta_cfg = transport_->BuildConfigForTesting({});
+  ASSERT_TRUE(beta_cfg);
+  EXPECT_TRUE(is_proxied(beta_cfg, "https://www.nytimes.com/"));
+  EXPECT_TRUE(is_proxied(beta_cfg, "https://github.com/"));
+  EXPECT_FALSE(is_proxied(beta_cfg, "https://zh.wikipedia.org/"));
+  EXPECT_FALSE(is_proxied(beta_cfg, "https://dl.google.com/"));
+}
+
 }  // namespace
 }  // namespace aegis::access

@@ -46,54 +46,157 @@ constexpr std::array<std::string_view, 249> kValidIsoTerritoryCodes = {
 };
 
 struct OverseasProjection {
+  OverseasCategory category;
   std::string_view host;
   std::string_view source;
 };
 
-constexpr std::array<OverseasProjection, 42> kOverseasProjections = {{
-    {"www.youtube.com", "YOUTUBE"},
-    {"www.netflix.com", "NETFLIX"},
-    {"vimeo.com", "VIMEO"},
-    {"www.twitch.tv", "TWITCH"},
-    {"m.youtube.com", "YOUTUBE"},
-    {"m.twitch.tv", "TWITCH"},
-    {"chatgpt.com", "OPENAI"},
-    {"openai.com", "OPENAI"},
-    {"www.anthropic.com", "ANTHROPIC"},
-    {"claude.ai", "ANTHROPIC"},
-    {"gemini.google.com", "GOOGLE-GEMINI"},
-    {"www.perplexity.ai", "PERPLEXITY"},
-    {"www.google.com", "GOOGLE"},
-    {"www.google.com.hk", "GOOGLE"},
-    {"duckduckgo.com", "DUCKDUCKGO"},
-    {"search.yahoo.com", "YAHOO"},
-    {"x.com", "TWITTER"},
-    {"www.instagram.com", "INSTAGRAM"},
-    {"t.me", "TELEGRAM"},
-    {"telegram.org", "TELEGRAM"},
-    {"web.telegram.org", "TELEGRAM"},
-    {"discord.com", "DISCORD"},
-    {"www.bbc.com", "BBC"},
-    {"www.nytimes.com", "NYTIMES"},
-    {"www.reuters.com", "REUTERS"},
-    {"www.dw.com", "DW"},
-    {"github.com", "GITHUB"},
-    {"gist.github.com", "GITHUB"},
-    {"raw.githubusercontent.com", "GITHUB"},
-    {"github.githubassets.com", "GITHUB"},
-    {"avatars.githubusercontent.com", "GITHUB"},
-    {"hub.docker.com", "DOCKER"},
-    {"zh.wikipedia.org", "WIKIMEDIA"},
-    {"www.wikipedia.org", "WIKIMEDIA"},
-    {"en.wikipedia.org", "WIKIMEDIA"},
-    {"scholar.google.com", "GOOGLE-SCHOLAR"},
-    {"archive.org", "ARCHIVE"},
-    {"drive.google.com", "GOOGLE"},
-    {"docs.google.com", "GOOGLE"},
-    {"accounts.google.com", "GOOGLE"},
-    {"www.dropbox.com", "DROPBOX"},
-    {"onedrive.live.com", "MICROSOFT"},
+constexpr std::array<OverseasProjection, 43> kOverseasProjections = {{
+    {OverseasCategory::kVideo, "www.youtube.com", "YOUTUBE"},
+    {OverseasCategory::kVideo, "www.netflix.com", "NETFLIX"},
+    {OverseasCategory::kVideo, "vimeo.com", "VIMEO"},
+    {OverseasCategory::kVideo, "www.twitch.tv", "TWITCH"},
+    {OverseasCategory::kVideo, "m.youtube.com", "YOUTUBE"},
+    {OverseasCategory::kVideo, "accounts.google.com", "GOOGLE"},
+    {OverseasCategory::kVideo, "m.twitch.tv", "TWITCH"},
+    {OverseasCategory::kAi, "chatgpt.com", "OPENAI"},
+    {OverseasCategory::kAi, "openai.com", "OPENAI"},
+    {OverseasCategory::kAi, "www.anthropic.com", "ANTHROPIC"},
+    {OverseasCategory::kAi, "claude.ai", "ANTHROPIC"},
+    {OverseasCategory::kAi, "gemini.google.com", "GOOGLE-GEMINI"},
+    {OverseasCategory::kAi, "www.perplexity.ai", "PERPLEXITY"},
+    {OverseasCategory::kWeb, "www.google.com", "GOOGLE"},
+    {OverseasCategory::kWeb, "www.google.com.hk", "GOOGLE"},
+    {OverseasCategory::kWeb, "duckduckgo.com", "DUCKDUCKGO"},
+    {OverseasCategory::kWeb, "search.yahoo.com", "YAHOO"},
+    {OverseasCategory::kSocial, "x.com", "TWITTER"},
+    {OverseasCategory::kSocial, "www.instagram.com", "INSTAGRAM"},
+    {OverseasCategory::kSocial, "t.me", "TELEGRAM"},
+    {OverseasCategory::kSocial, "telegram.org", "TELEGRAM"},
+    {OverseasCategory::kSocial, "web.telegram.org", "TELEGRAM"},
+    {OverseasCategory::kSocial, "discord.com", "DISCORD"},
+    {OverseasCategory::kNews, "www.bbc.com", "BBC"},
+    {OverseasCategory::kNews, "www.nytimes.com", "NYTIMES"},
+    {OverseasCategory::kNews, "www.reuters.com", "REUTERS"},
+    {OverseasCategory::kNews, "www.dw.com", "DW"},
+    {OverseasCategory::kDevelopment, "github.com", "GITHUB"},
+    {OverseasCategory::kDevelopment, "gist.github.com", "GITHUB"},
+    {OverseasCategory::kDevelopment, "raw.githubusercontent.com", "GITHUB"},
+    {OverseasCategory::kDevelopment, "github.githubassets.com", "GITHUB"},
+    {OverseasCategory::kDevelopment, "avatars.githubusercontent.com", "GITHUB"},
+    {OverseasCategory::kDevelopment, "hub.docker.com", "DOCKER"},
+    {OverseasCategory::kReference, "zh.wikipedia.org", "WIKIMEDIA"},
+    {OverseasCategory::kReference, "www.wikipedia.org", "WIKIMEDIA"},
+    {OverseasCategory::kReference, "en.wikipedia.org", "WIKIMEDIA"},
+    {OverseasCategory::kReference, "scholar.google.com", "GOOGLE-SCHOLAR"},
+    {OverseasCategory::kReference, "archive.org", "ARCHIVE"},
+    {OverseasCategory::kCloud, "drive.google.com", "GOOGLE"},
+    {OverseasCategory::kCloud, "docs.google.com", "GOOGLE"},
+    {OverseasCategory::kCloud, "accounts.google.com", "GOOGLE"},
+    {OverseasCategory::kCloud, "www.dropbox.com", "DROPBOX"},
+    {OverseasCategory::kCloud, "onedrive.live.com", "MICROSOFT"},
 }};
+
+constexpr std::array<std::string_view, 3> kDefaultDoubanDomains = {
+    "douban.com",
+    "douban.fm",
+    "doubanio.com",
+};
+
+bool MatchesDomainOrExactInSortedVectors(
+    std::string_view host,
+    const std::vector<std::string>& domains,
+    const std::vector<std::string>& exact_hosts) {
+  if (std::binary_search(exact_hosts.begin(), exact_hosts.end(), host)) {
+    return true;
+  }
+  std::string_view suffix = host;
+  while (!suffix.empty()) {
+    if (std::binary_search(domains.begin(), domains.end(), suffix)) {
+      return true;
+    }
+    const size_t dot = suffix.find('.');
+    if (dot == std::string_view::npos) {
+      break;
+    }
+    suffix.remove_prefix(dot + 1);
+  }
+  return false;
+}
+
+std::string SanitizeLocalFileName(std::string_view raw) {
+  const size_t slash = raw.find_last_of("/\\");
+  if (slash != std::string_view::npos) {
+    raw.remove_prefix(slash + 1);
+  }
+  std::string clean;
+  clean.reserve(std::min<size_t>(raw.size(), 128));
+  for (unsigned char ch : raw) {
+    if (ch < 0x20 || ch == 0x7f) {
+      continue;
+    }
+    clean.push_back(static_cast<char>(ch));
+    if (clean.size() >= 128) {
+      break;
+    }
+  }
+  return clean;
+}
+
+uint64_t Fnv1a64(std::string_view text) {
+  uint64_t hash = 14695981039346656037ULL;
+  for (unsigned char ch : text) {
+    hash ^= ch;
+    hash *= 1099511628211ULL;
+  }
+  return hash;
+}
+
+std::string FormatHex64Short(uint64_t val) {
+  constexpr char kHex[] = "0123456789abcdef";
+  std::string out(8, '0');
+  for (int i = 7; i >= 0; --i) {
+    out[static_cast<size_t>(i)] = kHex[val & 0x0f];
+    val >>= 4;
+  }
+  return out;
+}
+
+std::string SerializeLinkV1Tier(const AutomaticRuleSet& tier,
+                                const std::string& effective_portal) {
+  if (tier.proxy_domains.empty() && tier.exact_proxy_hosts.empty()) {
+    return std::string();
+  }
+  std::vector<std::string> entries;
+  entries.reserve(tier.TotalEntryCount());
+  for (const auto& h : tier.exact_direct_hosts) {
+    entries.push_back("!" + h);
+  }
+  for (const auto& h : tier.proxy_domains) {
+    entries.push_back("+" + h);
+  }
+  for (const auto& h : tier.direct_domains) {
+    entries.push_back("-" + h);
+  }
+  for (const auto& h : tier.exact_proxy_hosts) {
+    entries.push_back("=" + h);
+  }
+  std::sort(entries.begin(), entries.end());
+  entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
+  if (entries.size() > kMaxLinkV1Entries) {
+    entries.resize(kMaxLinkV1Entries);
+  }
+  std::string serialized = "<aegis-link-v1:" + effective_portal + "|";
+  for (const auto& entry : entries) {
+    if (serialized.size() + entry.size() + 2 > kMaxLinkV1Bytes) {
+      break;
+    }
+    serialized += entry;
+    serialized.push_back('|');
+  }
+  serialized.push_back('>');
+  return serialized;
+}
 
 std::string NormalizeHost(std::string_view raw) {
   while (!raw.empty() && raw.back() == '.') {
@@ -661,6 +764,97 @@ std::string_view NetworkRegionToString(NetworkRegion region) {
   return "unknown";
 }
 
+std::optional<CommunityRuleScope> ParseCommunityRuleScope(
+    std::string_view raw) {
+  if (raw == "all") {
+    return CommunityRuleScope::kAll;
+  }
+  if (raw == "categories") {
+    return CommunityRuleScope::kCategories;
+  }
+  return std::nullopt;
+}
+
+std::string_view CommunityRuleScopeToString(CommunityRuleScope scope) {
+  switch (scope) {
+    case CommunityRuleScope::kAll:
+      return "all";
+    case CommunityRuleScope::kCategories:
+      return "categories";
+  }
+  return "all";
+}
+
+std::optional<OverseasCategory> ParseOverseasCategory(std::string_view raw) {
+  if (raw == "VIDEO") return OverseasCategory::kVideo;
+  if (raw == "AI") return OverseasCategory::kAi;
+  if (raw == "WEB") return OverseasCategory::kWeb;
+  if (raw == "SOCIAL") return OverseasCategory::kSocial;
+  if (raw == "NEWS") return OverseasCategory::kNews;
+  if (raw == "DEV") return OverseasCategory::kDevelopment;
+  if (raw == "REFERENCE") return OverseasCategory::kReference;
+  if (raw == "CLOUD") return OverseasCategory::kCloud;
+  return std::nullopt;
+}
+
+std::string_view OverseasCategoryToString(OverseasCategory category) {
+  switch (category) {
+    case OverseasCategory::kVideo:
+      return "VIDEO";
+    case OverseasCategory::kAi:
+      return "AI";
+    case OverseasCategory::kWeb:
+      return "WEB";
+    case OverseasCategory::kSocial:
+      return "SOCIAL";
+    case OverseasCategory::kNews:
+      return "NEWS";
+    case OverseasCategory::kDevelopment:
+      return "DEV";
+    case OverseasCategory::kReference:
+      return "REFERENCE";
+    case OverseasCategory::kCloud:
+      return "CLOUD";
+  }
+  return "VIDEO";
+}
+
+const std::vector<OverseasCategory>& AllOverseasCategories() {
+  static const std::vector<OverseasCategory>* const kAll =
+      new std::vector<OverseasCategory>{
+          OverseasCategory::kVideo,     OverseasCategory::kAi,
+          OverseasCategory::kWeb,       OverseasCategory::kSocial,
+          OverseasCategory::kNews,      OverseasCategory::kDevelopment,
+          OverseasCategory::kReference, OverseasCategory::kCloud,
+      };
+  return *kAll;
+}
+
+std::optional<MainlandCategory> ParseMainlandCategory(std::string_view raw) {
+  if (raw == "DOUBAN") return MainlandCategory::kDouban;
+  if (raw == "MEITUAN") return MainlandCategory::kMeituan;
+  return std::nullopt;
+}
+
+std::string_view MainlandCategoryToString(MainlandCategory category) {
+  switch (category) {
+    case MainlandCategory::kDouban:
+      return "DOUBAN";
+    case MainlandCategory::kMeituan:
+      return "MEITUAN";
+  }
+  return "DOUBAN";
+}
+
+const std::vector<MainlandCategory>& AllMainlandCategories() {
+  static const std::vector<MainlandCategory>* const kAll =
+      new std::vector<MainlandCategory>{
+          MainlandCategory::kDouban,
+          MainlandCategory::kMeituan,
+      };
+  return *kAll;
+}
+
 std::string_view NetworkRegionEndpointHost(bool is_dev_or_alpha) {
   return is_dev_or_alpha ? "ip.erjinyi.com" : "ip.gcsa.com";
 }
@@ -850,6 +1044,200 @@ size_t CommunityGeoSiteSnapshot::EntryCountForRegion(
   return 0;
 }
 
+size_t CommunityGeoSiteSnapshot::ScopedEntryCountForRegion(
+    NetworkRegion region,
+    CommunityRuleScope scope,
+    const std::set<OverseasCategory>& overseas_categories,
+    const std::set<MainlandCategory>& mainland_categories) const {
+  if (scope == CommunityRuleScope::kAll) {
+    return EntryCountForRegion(region);
+  }
+  auto count_overseas = [&]() {
+    std::set<std::string> hosts;
+    for (OverseasCategory cat : overseas_categories) {
+      const auto it = overseas_category_hosts.find(cat);
+      if (it != overseas_category_hosts.end()) {
+        hosts.insert(it->second.begin(), it->second.end());
+      }
+    }
+    return hosts.size() + mainland_to_overseas.direct_domains.size() +
+           mainland_to_overseas.exact_direct_hosts.size();
+  };
+  auto count_mainland = [&]() {
+    std::set<std::string> domains;
+    std::set<std::string> exact_hosts;
+    for (MainlandCategory cat : mainland_categories) {
+      const auto it = mainland_category_domains.find(cat);
+      if (it != mainland_category_domains.end()) {
+        domains.insert(it->second.begin(), it->second.end());
+      }
+      const auto exact_it = mainland_category_exact_hosts.find(cat);
+      if (exact_it != mainland_category_exact_hosts.end()) {
+        exact_hosts.insert(exact_it->second.begin(), exact_it->second.end());
+      }
+    }
+    return domains.size() + exact_hosts.size();
+  };
+  switch (region) {
+    case NetworkRegion::kMainlandChina:
+      return count_overseas();
+    case NetworkRegion::kOutsideMainlandChina:
+      return count_mainland();
+    case NetworkRegion::kUnknown:
+      return count_overseas() + count_mainland();
+  }
+  return 0;
+}
+
+void PopulateDefaultCategoryProjections(CommunityGeoSiteSnapshot* snapshot) {
+  if (!snapshot) {
+    return;
+  }
+  if (snapshot->overseas_category_hosts.empty()) {
+    std::map<OverseasCategory, std::set<std::string>> by_cat;
+    for (const auto& proj : kOverseasProjections) {
+      if (MatchesDomainOrExactInSortedVectors(
+              proj.host, snapshot->mainland_to_overseas.proxy_domains,
+              snapshot->mainland_to_overseas.exact_proxy_hosts) &&
+          !MatchesDomainOrExactInSortedVectors(
+              proj.host, snapshot->mainland_to_overseas.direct_domains,
+              snapshot->mainland_to_overseas.exact_direct_hosts)) {
+        by_cat[proj.category].emplace(proj.host);
+      }
+    }
+    for (auto& [cat, hosts] : by_cat) {
+      snapshot->overseas_category_hosts[cat].assign(hosts.begin(), hosts.end());
+    }
+  }
+  if (snapshot->mainland_category_domains.empty() &&
+      snapshot->mainland_category_exact_hosts.empty()) {
+    // Legacy inference only: caches written before category membership was
+    // persisted cannot know the decoded group of each entry.
+    auto infer = [](std::string_view host) {
+      for (std::string_view douban : kDefaultDoubanDomains) {
+        if (host == douban ||
+            (host.size() > douban.size() && host.ends_with(douban) &&
+             host[host.size() - douban.size() - 1] == '.')) {
+          return MainlandCategory::kDouban;
+        }
+      }
+      return MainlandCategory::kMeituan;
+    };
+    for (const std::string& dom : snapshot->overseas_to_mainland.proxy_domains) {
+      snapshot->mainland_category_domains[infer(dom)].push_back(dom);
+    }
+    for (const std::string& host :
+         snapshot->overseas_to_mainland.exact_proxy_hosts) {
+      snapshot->mainland_category_exact_hosts[infer(host)].push_back(host);
+    }
+  }
+}
+
+std::vector<std::string> SerializeCategoryMembership(
+    const CommunityGeoSiteSnapshot& snapshot) {
+  std::set<std::string> out;
+  for (const auto& [cat, hosts] : snapshot.overseas_category_hosts) {
+    for (const std::string& host : hosts) {
+      out.insert(std::string("ov:")
+                     .append(OverseasCategoryToString(cat))
+                     .append(":exact:")
+                     .append(host));
+    }
+  }
+  for (const auto& [cat, domains] : snapshot.mainland_category_domains) {
+    for (const std::string& dom : domains) {
+      out.insert(std::string("cn:")
+                     .append(MainlandCategoryToString(cat))
+                     .append(":suffix:")
+                     .append(dom));
+    }
+  }
+  for (const auto& [cat, hosts] : snapshot.mainland_category_exact_hosts) {
+    for (const std::string& host : hosts) {
+      out.insert(std::string("cn:")
+                     .append(MainlandCategoryToString(cat))
+                     .append(":exact:")
+                     .append(host));
+    }
+  }
+  return std::vector<std::string>(out.begin(), out.end());
+}
+
+bool RestoreCategoryMembership(const std::vector<std::string>& entries,
+                               CommunityGeoSiteSnapshot* snapshot) {
+  if (!snapshot || entries.empty()) {
+    return false;
+  }
+  std::map<OverseasCategory, std::set<std::string>> overseas;
+  std::map<MainlandCategory, std::set<std::string>> mainland_suffix;
+  std::map<MainlandCategory, std::set<std::string>> mainland_exact;
+  for (const std::string& entry : entries) {
+    const size_t first = entry.find(':');
+    const size_t second =
+        first == std::string::npos ? first : entry.find(':', first + 1);
+    const size_t third =
+        second == std::string::npos ? second : entry.find(':', second + 1);
+    if (third == std::string::npos) {
+      return false;
+    }
+    const std::string_view view(entry);
+    const std::string_view scope = view.substr(0, first);
+    const std::string_view category = view.substr(first + 1, second - first - 1);
+    const std::string_view kind = view.substr(second + 1, third - second - 1);
+    const std::string host(view.substr(third + 1));
+    if (!IsSyntacticallyValidAutomaticRuleDomain(host)) {
+      return false;
+    }
+    if (scope == "ov") {
+      const auto cat = ParseOverseasCategory(category);
+      if (!cat || kind != "exact" ||
+          !MatchesDomainOrExactInSortedVectors(
+              host, snapshot->mainland_to_overseas.proxy_domains,
+              snapshot->mainland_to_overseas.exact_proxy_hosts) ||
+          MatchesDomainOrExactInSortedVectors(
+              host, snapshot->mainland_to_overseas.direct_domains,
+              snapshot->mainland_to_overseas.exact_direct_hosts)) {
+        return false;
+      }
+      overseas[*cat].insert(host);
+    } else if (scope == "cn") {
+      const auto cat = ParseMainlandCategory(category);
+      if (!cat) {
+        return false;
+      }
+      const auto& whole_set = snapshot->overseas_to_mainland;
+      if (kind == "suffix" &&
+          std::binary_search(whole_set.proxy_domains.begin(),
+                             whole_set.proxy_domains.end(), host)) {
+        mainland_suffix[*cat].insert(host);
+      } else if (kind == "exact" &&
+                 std::binary_search(whole_set.exact_proxy_hosts.begin(),
+                                    whole_set.exact_proxy_hosts.end(), host)) {
+        mainland_exact[*cat].insert(host);
+      } else {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  snapshot->overseas_category_hosts.clear();
+  snapshot->mainland_category_domains.clear();
+  snapshot->mainland_category_exact_hosts.clear();
+  for (const auto& [cat, hosts] : overseas) {
+    snapshot->overseas_category_hosts[cat].assign(hosts.begin(), hosts.end());
+  }
+  for (const auto& [cat, domains] : mainland_suffix) {
+    snapshot->mainland_category_domains[cat].assign(domains.begin(),
+                                                    domains.end());
+  }
+  for (const auto& [cat, hosts] : mainland_exact) {
+    snapshot->mainland_category_exact_hosts[cat].assign(hosts.begin(),
+                                                        hosts.end());
+  }
+  return true;
+}
+
 bool IsValidGeoSiteReleaseSuccessor(std::string_view candidate_tag,
                                     std::string_view high_water_tag) {
   if (!IsValidUtcTag14(candidate_tag)) {
@@ -928,9 +1316,9 @@ std::optional<CommunityGeoSiteSnapshot> DecodeOfficialGeoSiteDatabase(
     return std::nullopt;
   }
 
-  std::map<std::string, std::vector<std::string>> projections_by_source;
+  std::map<std::string, std::vector<OverseasProjection>> projections_by_source;
   for (const auto& item : kOverseasProjections) {
-    projections_by_source[std::string(item.source)].emplace_back(item.host);
+    projections_by_source[std::string(item.source)].push_back(item);
   }
 
   ProtoWireReader root(database_bytes, 0, database_bytes.size());
@@ -941,7 +1329,10 @@ std::optional<CommunityGeoSiteSnapshot> DecodeOfficialGeoSiteDatabase(
   std::vector<RawGeoRule> positive_rows;
   std::vector<RawGeoRule> exclusion_rows;
   std::vector<RawGeoRule> domestic_rows;
+  std::map<MainlandCategory, std::set<std::string>> mainland_by_cat;
+  std::map<MainlandCategory, std::set<std::string>> mainland_exact_by_cat;
   std::set<std::string> proven_projections;
+  std::map<OverseasCategory, std::set<std::string>> proven_by_category;
 
   while (!root.Done()) {
     const auto field = root.Next(&budget);
@@ -1000,9 +1391,18 @@ std::optional<CommunityGeoSiteSnapshot> DecodeOfficialGeoSiteDatabase(
                           &group_rows)) {
         return std::nullopt;
       }
+      const MainlandCategory cat = upper == "DOUBAN"
+                                       ? MainlandCategory::kDouban
+                                       : MainlandCategory::kMeituan;
       for (auto& r : group_rows) {
         if (r.kind != 2 && r.kind != 3) {
           return std::nullopt;
+        }
+        if (IsSyntacticallyValidAutomaticRuleDomain(r.value)) {
+          // Preserve the GeoSite match type: kind-2 is a suffix domain,
+          // kind-3 an exact host that must not cover subdomains.
+          (r.kind == 2 ? mainland_by_cat : mainland_exact_by_cat)[cat].insert(
+              r.value);
         }
         domestic_rows.push_back(std::move(r));
       }
@@ -1020,12 +1420,13 @@ std::optional<CommunityGeoSiteSnapshot> DecodeOfficialGeoSiteDatabase(
         if (rule.has_opaque_attr || (rule.kind != 2 && rule.kind != 3)) {
           continue;
         }
-        for (const std::string& cand : proj_it->second) {
-          if (cand == rule.value ||
-              (rule.kind == 2 && cand.size() > rule.value.size() &&
-               cand.ends_with(rule.value) &&
-               cand[cand.size() - rule.value.size() - 1] == '.')) {
-            proven_projections.insert(cand);
+        for (const OverseasProjection& cand : proj_it->second) {
+          if (cand.host == rule.value ||
+              (rule.kind == 2 && cand.host.size() > rule.value.size() &&
+               cand.host.ends_with(rule.value) &&
+               cand.host[cand.host.size() - rule.value.size() - 1] == '.')) {
+            proven_projections.emplace(cand.host);
+            proven_by_category[cand.category].emplace(cand.host);
           }
         }
       }
@@ -1110,6 +1511,33 @@ std::optional<CommunityGeoSiteSnapshot> DecodeOfficialGeoSiteDatabase(
                                                      cn_dom.end());
   snapshot.overseas_to_mainland.exact_proxy_hosts.assign(cn_full.begin(),
                                                          cn_full.end());
+
+  for (const auto& [cat, hosts] : proven_by_category) {
+    std::vector<std::string> admitted_hosts;
+    for (const std::string& host : hosts) {
+      if (IsSyntacticallyValidAutomaticRuleDomain(host) &&
+          !keyword_excluded(host) &&
+          MatchesDomainOrExactInSortedVectors(
+              host, snapshot.mainland_to_overseas.proxy_domains,
+              snapshot.mainland_to_overseas.exact_proxy_hosts) &&
+          !MatchesDomainOrExactInSortedVectors(
+              host, snapshot.mainland_to_overseas.direct_domains,
+              snapshot.mainland_to_overseas.exact_direct_hosts)) {
+        admitted_hosts.push_back(host);
+      }
+    }
+    if (!admitted_hosts.empty()) {
+      snapshot.overseas_category_hosts[cat] = std::move(admitted_hosts);
+    }
+  }
+  for (const auto& [cat, domains] : mainland_by_cat) {
+    snapshot.mainland_category_domains[cat].assign(domains.begin(),
+                                                   domains.end());
+  }
+  for (const auto& [cat, hosts] : mainland_exact_by_cat) {
+    snapshot.mainland_category_exact_hosts[cat].assign(hosts.begin(),
+                                                       hosts.end());
+  }
   return snapshot;
 }
 
@@ -1185,6 +1613,159 @@ std::optional<GcsaPortalRuleSnapshot> ParseAndVerifyGcsaPortalRules(
   return snapshot;
 }
 
+std::string_view CustomRulesParseErrorToString(CustomRulesParseError error) {
+  switch (error) {
+    case CustomRulesParseError::kNone:
+      return "none";
+    case CustomRulesParseError::kEmpty:
+      return "empty";
+    case CustomRulesParseError::kTooLarge:
+      return "too_large";
+    case CustomRulesParseError::kTooManyEntries:
+      return "too_many_entries";
+    case CustomRulesParseError::kInvalidEncodingOrChar:
+      return "invalid_char";
+    case CustomRulesParseError::kInvalidSyntaxOrDomain:
+      return "invalid_syntax_or_domain";
+    case CustomRulesParseError::kDuplicateEntry:
+      return "duplicate_entry";
+  }
+  return "invalid_syntax_or_domain";
+}
+
+CustomRulesParseResult ParseCustomLocalRules(
+    std::string_view raw_text,
+    AutomaticDomainValidator domain_validator,
+    std::string file_name,
+    std::string updated_at) {
+  CustomRulesParseResult res;
+  if (raw_text.size() > kMaxCustomImportedRuleBytes) {
+    res.error = CustomRulesParseError::kTooLarge;
+    return res;
+  }
+  if (raw_text.empty()) {
+    res.error = CustomRulesParseError::kEmpty;
+    return res;
+  }
+  if (raw_text.starts_with("\xEF\xBB\xBF")) {
+    raw_text.remove_prefix(3);
+  }
+  for (unsigned char ch : raw_text) {
+    if (ch == 0 || (ch < 0x20 && ch != '\n' && ch != '\r' && ch != '\t') ||
+        ch == 0x7f) {
+      res.error = CustomRulesParseError::kInvalidEncodingOrChar;
+      return res;
+    }
+  }
+
+  CustomImportedRuleSnapshot snap;
+  snap.file_name = SanitizeLocalFileName(file_name);
+  snap.updated_at = std::move(updated_at);
+  snap.version = "local-" + FormatHex64Short(Fnv1a64(raw_text));
+
+  std::set<std::string> seen_entries;
+  size_t pos = 0;
+  size_t line_no = 0;
+  size_t entry_count = 0;
+  while (pos <= raw_text.size()) {
+    const size_t nl = raw_text.find('\n', pos);
+    std::string_view line = (nl == std::string_view::npos)
+                                ? raw_text.substr(pos)
+                                : raw_text.substr(pos, nl - pos);
+    ++line_no;
+    if (!line.empty() && line.back() == '\r') {
+      line.remove_suffix(1);
+    }
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+      line.remove_prefix(1);
+    }
+    while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) {
+      line.remove_suffix(1);
+    }
+
+    if (!line.empty() && line.front() != '#') {
+      if (line.find('|') != std::string_view::npos) {
+        res.error = CustomRulesParseError::kInvalidEncodingOrChar;
+        res.error_line = line_no;
+        return res;
+      }
+      if (line.size() < 2) {
+        res.error = CustomRulesParseError::kInvalidSyntaxOrDomain;
+        res.error_line = line_no;
+        return res;
+      }
+      const char prefix = line.front();
+      if (prefix != '+' && prefix != '=' && prefix != '-' && prefix != '!') {
+        res.error = CustomRulesParseError::kInvalidSyntaxOrDomain;
+        res.error_line = line_no;
+        return res;
+      }
+      std::string host;
+      host.reserve(line.size() - 1);
+      for (unsigned char ch : line.substr(1)) {
+        if (ch >= 'A' && ch <= 'Z') {
+          host.push_back(static_cast<char>(ch - 'A' + 'a'));
+        } else {
+          host.push_back(static_cast<char>(ch));
+        }
+      }
+      if (!IsSyntacticallyValidAutomaticRuleDomain(host) ||
+          (domain_validator && !domain_validator(host))) {
+        res.error = CustomRulesParseError::kInvalidSyntaxOrDomain;
+        res.error_line = line_no;
+        return res;
+      }
+      if (++entry_count > kMaxCustomImportedRuleEntries) {
+        res.error = CustomRulesParseError::kTooManyEntries;
+        res.error_line = line_no;
+        return res;
+      }
+      std::string normalized_entry;
+      normalized_entry.reserve(host.size() + 1);
+      normalized_entry.push_back(prefix);
+      normalized_entry += host;
+      if (!seen_entries.insert(std::move(normalized_entry)).second) {
+        res.error = CustomRulesParseError::kDuplicateEntry;
+        res.error_line = line_no;
+        return res;
+      }
+      switch (prefix) {
+        case '+':
+          snap.rules.proxy_domains.push_back(std::move(host));
+          break;
+        case '=':
+          snap.rules.exact_proxy_hosts.push_back(std::move(host));
+          break;
+        case '-':
+          snap.rules.direct_domains.push_back(std::move(host));
+          break;
+        case '!':
+          snap.rules.exact_direct_hosts.push_back(std::move(host));
+          break;
+      }
+    }
+
+    if (nl == std::string_view::npos) {
+      break;
+    }
+    pos = nl + 1;
+  }
+
+  if (entry_count == 0) {
+    res.error = CustomRulesParseError::kEmpty;
+    return res;
+  }
+  std::sort(snap.rules.proxy_domains.begin(), snap.rules.proxy_domains.end());
+  std::sort(snap.rules.exact_proxy_hosts.begin(),
+            snap.rules.exact_proxy_hosts.end());
+  std::sort(snap.rules.direct_domains.begin(), snap.rules.direct_domains.end());
+  std::sort(snap.rules.exact_direct_hosts.begin(),
+            snap.rules.exact_direct_hosts.end());
+  res.ok = true;
+  res.snapshot = std::move(snap);
+  return res;
+}
+
 MergedAutomaticRules MergeAutomaticRuleSources(
     NetworkRegion effective_region,
     bool community_enabled,
@@ -1194,7 +1775,8 @@ MergedAutomaticRules MergeAutomaticRuleSources(
     const GcsaPortalRuleSnapshot* gcsa_snapshot,
     const std::set<std::string>& original_connection_sites,
     std::string_view portal_host,
-    AutomaticDomainValidator domain_validator) {
+    AutomaticDomainValidator domain_validator,
+    const AutomaticDevAlphaRuleExtensions& extensions) {
   auto valid = [&](std::string_view candidate) {
     if (!IsSyntacticallyValidAutomaticRuleDomain(candidate)) {
       return false;
@@ -1202,32 +1784,48 @@ MergedAutomaticRules MergeAutomaticRuleSources(
     return !domain_validator || domain_validator(candidate);
   };
 
-  MergedAutomaticRules out;
-  std::set<std::string> proxy_dom, exact_proxy, direct_dom, exact_direct;
+  // Hard channel gate: on Beta/Release (extensions.admitted == false),
+  // per-category narrowing and custom local rules are unconditionally ignored.
+  const CommunityRuleScope effective_scope =
+      extensions.admitted ? extensions.community_scope
+                          : CommunityRuleScope::kAll;
+  const bool use_custom_rules = extensions.admitted &&
+                                extensions.custom_rules_enabled &&
+                                extensions.custom_snapshot != nullptr;
 
-  auto absorb = [&](const AutomaticRuleSet& set, size_t* counter) {
+  MergedAutomaticRules out;
+  std::set<std::string> base_proxy_dom, base_exact_proxy, base_direct_dom,
+      base_exact_direct;
+  std::set<std::string> custom_proxy_dom, custom_exact_proxy, custom_direct_dom,
+      custom_exact_direct;
+
+  auto absorb_into = [&](const AutomaticRuleSet& set,
+                         std::set<std::string>* p_dom,
+                         std::set<std::string>* p_exact,
+                         std::set<std::string>* d_dom,
+                         std::set<std::string>* d_exact, size_t* counter) {
     size_t added = 0;
     for (const auto& h : set.proxy_domains) {
       if (valid(h)) {
-        proxy_dom.insert(h);
+        p_dom->insert(h);
         ++added;
       }
     }
     for (const auto& h : set.exact_proxy_hosts) {
       if (valid(h)) {
-        exact_proxy.insert(h);
+        p_exact->insert(h);
         ++added;
       }
     }
     for (const auto& h : set.direct_domains) {
       if (valid(h)) {
-        direct_dom.insert(h);
+        d_dom->insert(h);
         ++added;
       }
     }
     for (const auto& h : set.exact_direct_hosts) {
       if (valid(h)) {
-        exact_direct.insert(h);
+        d_exact->insert(h);
         ++added;
       }
     }
@@ -1238,85 +1836,156 @@ MergedAutomaticRules MergeAutomaticRuleSources(
 
   if (community_enabled) {
     if (effective_region == NetworkRegion::kMainlandChina) {
-      absorb(community_snapshot.mainland_to_overseas,
-             &out.active_community_entries);
+      if (effective_scope == CommunityRuleScope::kAll) {
+        absorb_into(community_snapshot.mainland_to_overseas, &base_proxy_dom,
+                    &base_exact_proxy, &base_direct_dom, &base_exact_direct,
+                    &out.active_community_entries);
+      } else {
+        // Per-category narrows ONLY Community proxy entries; Community direct
+        // exclusions remain active.
+        for (OverseasCategory cat : extensions.overseas_categories) {
+          const auto it = community_snapshot.overseas_category_hosts.find(cat);
+          if (it != community_snapshot.overseas_category_hosts.end()) {
+            for (const std::string& h : it->second) {
+              if (valid(h) && base_exact_proxy.insert(h).second) {
+                ++out.active_community_entries;
+              }
+            }
+          }
+        }
+        for (const std::string& h :
+             community_snapshot.mainland_to_overseas.direct_domains) {
+          if (valid(h) && base_direct_dom.insert(h).second) {
+            ++out.active_community_entries;
+          }
+        }
+        for (const std::string& h :
+             community_snapshot.mainland_to_overseas.exact_direct_hosts) {
+          if (valid(h) && base_exact_direct.insert(h).second) {
+            ++out.active_community_entries;
+          }
+        }
+      }
     } else if (effective_region == NetworkRegion::kOutsideMainlandChina) {
-      absorb(community_snapshot.overseas_to_mainland,
-             &out.active_community_entries);
+      if (effective_scope == CommunityRuleScope::kAll) {
+        absorb_into(community_snapshot.overseas_to_mainland, &base_proxy_dom,
+                    &base_exact_proxy, &base_direct_dom, &base_exact_direct,
+                    &out.active_community_entries);
+      } else {
+        for (MainlandCategory cat : extensions.mainland_categories) {
+          const auto it =
+              community_snapshot.mainland_category_domains.find(cat);
+          if (it != community_snapshot.mainland_category_domains.end()) {
+            for (const std::string& h : it->second) {
+              if (valid(h) && base_proxy_dom.insert(h).second) {
+                ++out.active_community_entries;
+              }
+            }
+          }
+          const auto exact_it =
+              community_snapshot.mainland_category_exact_hosts.find(cat);
+          if (exact_it !=
+              community_snapshot.mainland_category_exact_hosts.end()) {
+            for (const std::string& h : exact_it->second) {
+              if (valid(h) && base_exact_proxy.insert(h).second) {
+                ++out.active_community_entries;
+              }
+            }
+          }
+        }
+      }
     }
   }
 
   // GCSA portal rules strictly require an authenticated portal session;
   // sign-out immediately excludes them even if the toggle pref remains true.
   if (gcsa_enabled && signed_in && gcsa_snapshot) {
-    absorb(gcsa_snapshot->rules, &out.active_gcsa_entries);
+    absorb_into(gcsa_snapshot->rules, &base_proxy_dom, &base_exact_proxy,
+                &base_direct_dom, &base_exact_direct, &out.active_gcsa_entries);
   }
 
-  // Mandatory direct endpoints for local network region detection so region
-  // probes never measure the proxy egress IP.
-  for (std::string_view region_probe : {"ip.gcsa.com", "ip.erjinyi.com"}) {
-    if (valid(region_probe)) {
-      direct_dom.emplace(region_probe);
-    }
+  if (use_custom_rules) {
+    absorb_into(extensions.custom_snapshot->rules, &custom_proxy_dom,
+                &custom_exact_proxy, &custom_direct_dom, &custom_exact_direct,
+                &out.active_custom_entries);
+    // Layer 7 Custom DIRECT also suppresses Layer 9 Base (Community/GCSA) PROXY.
+    base_direct_dom.insert(custom_direct_dom.begin(), custom_direct_dom.end());
+    base_exact_direct.insert(custom_exact_direct.begin(),
+                             custom_exact_direct.end());
   }
 
-  // Per-site "使用原有连接" overrides outrank every automatic proxy rule.
-  for (const std::string& raw_site : original_connection_sites) {
-    const std::string normalized = NormalizeHost(raw_site);
-    if (valid(normalized)) {
-      direct_dom.insert(normalized);
-      exact_direct.insert(normalized);
-    }
+  // Mandatory direct endpoints for local network region detection + per-site
+  // "使用原有连接" overrides apply to BOTH base and custom tiers.
+  auto add_mandatory_and_original_direct =
+      [&](std::set<std::string>* d_dom, std::set<std::string>* d_exact) {
+        for (std::string_view region_probe :
+             {"ip.gcsa.com", "ip.erjinyi.com"}) {
+          if (valid(region_probe)) {
+            d_dom->emplace(region_probe);
+          }
+        }
+        for (const std::string& raw_site : original_connection_sites) {
+          const std::string normalized = NormalizeHost(raw_site);
+          if (valid(normalized)) {
+            d_dom->insert(normalized);
+            d_exact->insert(normalized);
+          }
+        }
+      };
+
+  add_mandatory_and_original_direct(&base_direct_dom, &base_exact_direct);
+  if (use_custom_rules) {
+    add_mandatory_and_original_direct(&custom_direct_dom, &custom_exact_direct);
   }
 
-  out.merged.proxy_domains.assign(proxy_dom.begin(), proxy_dom.end());
-  out.merged.exact_proxy_hosts.assign(exact_proxy.begin(), exact_proxy.end());
-  out.merged.direct_domains.assign(direct_dom.begin(), direct_dom.end());
-  out.merged.exact_direct_hosts.assign(exact_direct.begin(),
-                                       exact_direct.end());
+  out.base_tier.proxy_domains.assign(base_proxy_dom.begin(),
+                                     base_proxy_dom.end());
+  out.base_tier.exact_proxy_hosts.assign(base_exact_proxy.begin(),
+                                         base_exact_proxy.end());
+  out.base_tier.direct_domains.assign(base_direct_dom.begin(),
+                                      base_direct_dom.end());
+  out.base_tier.exact_direct_hosts.assign(base_exact_direct.begin(),
+                                          base_exact_direct.end());
 
-  if (out.merged.proxy_domains.empty() &&
-      out.merged.exact_proxy_hosts.empty()) {
-    return out;
-  }
+  out.custom_tier.proxy_domains.assign(custom_proxy_dom.begin(),
+                                       custom_proxy_dom.end());
+  out.custom_tier.exact_proxy_hosts.assign(custom_exact_proxy.begin(),
+                                           custom_exact_proxy.end());
+  out.custom_tier.direct_domains.assign(custom_direct_dom.begin(),
+                                        custom_direct_dom.end());
+  out.custom_tier.exact_direct_hosts.assign(custom_exact_direct.begin(),
+                                            custom_exact_direct.end());
+
+  // Combined union summary for diagnostics/tests.
+  std::set<std::string> union_p_dom = base_proxy_dom;
+  union_p_dom.insert(custom_proxy_dom.begin(), custom_proxy_dom.end());
+  std::set<std::string> union_p_exact = base_exact_proxy;
+  union_p_exact.insert(custom_exact_proxy.begin(), custom_exact_proxy.end());
+  out.merged.proxy_domains.assign(union_p_dom.begin(), union_p_dom.end());
+  out.merged.exact_proxy_hosts.assign(union_p_exact.begin(),
+                                      union_p_exact.end());
+  out.merged.direct_domains = out.base_tier.direct_domains;
+  out.merged.exact_direct_hosts = out.base_tier.exact_direct_hosts;
 
   const std::string clean_portal = NormalizeHost(portal_host);
   const std::string effective_portal =
       clean_portal.empty() ? "localhost" : clean_portal;
 
-  // LinkDomainRule::Parse requires global lexicographic order across entries:
-  // '!' (0x21) < '+' (0x2B) < '-' (0x2D) < '=' (0x3D).
-  std::vector<std::string> entries;
-  entries.reserve(out.merged.TotalEntryCount());
-  for (const auto& h : out.merged.exact_direct_hosts) {
-    entries.push_back("!" + h);
-  }
-  for (const auto& h : out.merged.proxy_domains) {
-    entries.push_back("+" + h);
-  }
-  for (const auto& h : out.merged.direct_domains) {
-    entries.push_back("-" + h);
-  }
-  for (const auto& h : out.merged.exact_proxy_hosts) {
-    entries.push_back("=" + h);
-  }
-  std::sort(entries.begin(), entries.end());
-  entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
+  std::string serialized_base =
+      SerializeLinkV1Tier(out.base_tier, effective_portal);
+  std::string serialized_custom =
+      use_custom_rules ? SerializeLinkV1Tier(out.custom_tier, effective_portal)
+                       : std::string();
 
-  if (entries.size() > kMaxLinkV1Entries) {
-    entries.resize(kMaxLinkV1Entries);
+  if (!serialized_base.empty()) {
+    out.link_v1_serialized_rules.push_back(std::move(serialized_base));
   }
-
-  std::string serialized = "<aegis-link-v1:" + effective_portal + "|";
-  for (const auto& entry : entries) {
-    if (serialized.size() + entry.size() + 2 > kMaxLinkV1Bytes) {
-      break;
-    }
-    serialized += entry;
-    serialized.push_back('|');
+  if (!serialized_custom.empty()) {
+    out.link_v1_serialized_rules.push_back(std::move(serialized_custom));
   }
-  serialized.push_back('>');
-  out.link_v1_serialized_rule = std::move(serialized);
+  if (!out.link_v1_serialized_rules.empty()) {
+    out.link_v1_serialized_rule = out.link_v1_serialized_rules.front();
+  }
   return out;
 }
 
@@ -1343,33 +2012,32 @@ AutomaticHostRouteDecision EvaluateAutomaticHostRoute(
     }
   }
 
-  if (std::binary_search(compiled.merged.exact_direct_hosts.begin(),
-                         compiled.merged.exact_direct_hosts.end(), host)) {
+  // Layer 7 (DEV/Alpha Custom Import): Custom DIRECT > Custom PROXY, and
+  // Custom PROXY overrides Layer 8 Community/GCSA DIRECT.
+  if (MatchesDomainOrExactInSortedVectors(
+          host, compiled.custom_tier.direct_domains,
+          compiled.custom_tier.exact_direct_hosts)) {
     return AutomaticHostRouteDecision::kDirectRule;
   }
-
-  bool proxy_match =
-      std::binary_search(compiled.merged.exact_proxy_hosts.begin(),
-                         compiled.merged.exact_proxy_hosts.end(), host);
-  std::string_view suffix = host;
-  while (!suffix.empty()) {
-    if (std::binary_search(compiled.merged.direct_domains.begin(),
-                           compiled.merged.direct_domains.end(), suffix)) {
-      return AutomaticHostRouteDecision::kDirectRule;
-    }
-    proxy_match =
-        proxy_match ||
-        std::binary_search(compiled.merged.proxy_domains.begin(),
-                           compiled.merged.proxy_domains.end(), suffix);
-    const size_t dot = suffix.find('.');
-    if (dot == std::string_view::npos) {
-      break;
-    }
-    suffix.remove_prefix(dot + 1);
+  if (MatchesDomainOrExactInSortedVectors(
+          host, compiled.custom_tier.proxy_domains,
+          compiled.custom_tier.exact_proxy_hosts)) {
+    return AutomaticHostRouteDecision::kProxyRule;
   }
 
-  return proxy_match ? AutomaticHostRouteDecision::kProxyRule
-                     : AutomaticHostRouteDecision::kDirectUnmatched;
+  // Layer 8 & 9 (Community / GCSA): DIRECT > PROXY.
+  if (MatchesDomainOrExactInSortedVectors(
+          host, compiled.base_tier.direct_domains,
+          compiled.base_tier.exact_direct_hosts)) {
+    return AutomaticHostRouteDecision::kDirectRule;
+  }
+  if (MatchesDomainOrExactInSortedVectors(
+          host, compiled.base_tier.proxy_domains,
+          compiled.base_tier.exact_proxy_hosts)) {
+    return AutomaticHostRouteDecision::kProxyRule;
+  }
+
+  return AutomaticHostRouteDecision::kDirectUnmatched;
 }
 
 }  // namespace aegis_access

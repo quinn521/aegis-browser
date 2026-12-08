@@ -44,6 +44,8 @@ class RuntimeBehaviorCasesTests(unittest.TestCase):
             "automatic_dual_source_direct_precedence",
             "automatic_gcsa_signout_cutoff",
             "global_unauthenticated_fail_closed",
+            "dev_alpha_categories_and_custom_import_precedence",
+            "beta_channel_categories_and_custom_import_lockdown",
         }
         self.assertEqual({case["category"] for case in cases}, required_categories)
 

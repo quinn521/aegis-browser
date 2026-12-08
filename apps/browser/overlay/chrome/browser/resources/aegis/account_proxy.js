@@ -100,7 +100,23 @@ export function proxyPanel(root, signal, call, zh, invalidated) {
   };
 }
 
-// macOS 网站加速面板严格屏蔽节点名称、节点选择、延迟测速与出口地址，只读写模式、网络环境、双来源规则与失败关闭恢复动作。
+// macOS 网站加速面板严格屏蔽节点名称、节点选择、延迟测速与出口地址，只读写模式、网络环境、分流规则（Beta 双来源；DEV/Alpha 额外开放按分类与本地 .txt 导入）与失败关闭恢复动作。
+const OVERSEAS_CATEGORIES = [
+  ["VIDEO", "视频与直播", "Video & Streaming"],
+  ["AI", "AI 工具", "AI Tools"],
+  ["WEB", "网页与搜索", "Web & Search"],
+  ["SOCIAL", "社交与通讯", "Social & Messaging"],
+  ["NEWS", "新闻资讯", "News"],
+  ["DEV", "开发与代码", "Development"],
+  ["REFERENCE", "百科与学术", "Reference & Research"],
+  ["CLOUD", "办公与网盘", "Productivity & Cloud"],
+];
+const MAINLAND_CATEGORIES = [
+  ["DOUBAN", "豆瓣", "Douban"],
+  ["MEITUAN", "美团", "Meituan"],
+];
+const MAX_CUSTOM_RULE_FILE_BYTES = 256 * 1024;
+
 export function websiteAccelerationPanel(root, signal, call, zh) {
   const el = (id) => root.querySelector("#" + id);
   const panel = el("websiteAcceleration");
@@ -115,10 +131,23 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
   const communityMeta = el("ruleCommunityMeta");
   const communityToggle = el("ruleCommunityEnabled");
   const communityRefresh = el("ruleCommunityRefresh");
+  const communityScopeBox = el("ruleCommunityScopeBox");
+  const communityScopeLabel = el("ruleCommunityScopeLabel");
+  const communityScopeSelect = el("ruleCommunityScope");
+  const overseasCategoriesBox = el("ruleOverseasCategories");
+  const mainlandCategoriesBox = el("ruleMainlandCategories");
   const gcsaTitle = el("ruleGcsaTitle");
   const gcsaMeta = el("ruleGcsaMeta");
   const gcsaToggle = el("ruleGcsaEnabled");
   const gcsaRefresh = el("ruleGcsaRefresh");
+  const customCard = el("ruleCustomCard");
+  const customTitle = el("ruleCustomTitle");
+  const customMeta = el("ruleCustomMeta");
+  const customToggle = el("ruleCustomEnabled");
+  const customImportText = el("ruleCustomImportText");
+  const customFile = el("ruleCustomFile");
+  const customClear = el("ruleCustomClear");
+  const customError = el("ruleCustomError");
   const status = el("accelState");
   const switchManual = el("accelSwitchManual");
   const hint = el("accelHint");
@@ -143,12 +172,31 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
   if (refreshRegion) refreshRegion.textContent = t("重新检测", "Re-detect");
   if (communityTitle) communityTitle.textContent = t("社区规则（GeoSite 全量跨区）", "Community rules (GeoSite cross-region)");
   if (communityRefresh) communityRefresh.textContent = t("检查更新", "Check update");
+  if (communityScopeLabel && communityScopeSelect) {
+    communityScopeLabel.textContent = t("社区加速范围", "Community scope");
+    communityScopeSelect.replaceChildren(
+      new Option(t("全量跨区规则", "All cross-region rules"), "all"),
+      new Option(t("按分类选择", "By category"), "categories"),
+    );
+  }
+  for (const [id, cn, en] of OVERSEAS_CATEGORIES) {
+    const labelEl = el("catLabelOverseas" + id);
+    if (labelEl) labelEl.textContent = t(cn, en);
+  }
+  for (const [id, cn, en] of MAINLAND_CATEGORIES) {
+    const labelEl = el("catLabelMainland" + id);
+    if (labelEl) labelEl.textContent = t(cn, en);
+  }
   if (gcsaTitle) gcsaTitle.textContent = t("GCSA 门户规则", "GCSA portal rules");
   if (gcsaRefresh) gcsaRefresh.textContent = t("同步规则", "Sync rules");
+  if (customTitle) customTitle.textContent = t("自己导入（本地 .txt 规则）", "Custom import (Local .txt rules)");
+  if (customImportText) customImportText.textContent = t("导入 .txt", "Import .txt");
+  if (customClear) customClear.textContent = t("清除", "Clear");
 
   let timer;
   let sequence = 0;
   let panelEnabled = false;
+  let localFileError = "";
 
   function regionName(region) {
     if (region === "cn") return t("中国大陆", "Mainland China");
@@ -156,10 +204,37 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
     return t("尚未确认", "Unconfirmed");
   }
 
+  function formatCustomError(code, line) {
+    const where = line > 0 ? t(`（第 ${line} 行）`, ` (line ${line})`) : "";
+    if (code === "too_large") {
+      return t("导入失败：文件大小超过 256 KiB 上限，整批未生效。", "Import failed: file exceeds 256 KiB limit; batch rejected.");
+    }
+    if (code === "too_many_entries") {
+      return t(`导入失败${where}：有效规则超过 2048 条上限，整批未生效。`, `Import failed${where}: exceeds 2048-rule limit; batch rejected.`);
+    }
+    if (code === "duplicate_entry") {
+      return t(`导入失败${where}：存在重复规则条目，整批未生效。`, `Import failed${where}: duplicate rule entry; batch rejected.`);
+    }
+    if (code === "empty") {
+      return t("导入失败：未找到有效规则行（仅含空白或 # 注释），整批未生效。", "Import failed: no active rule lines found; batch rejected.");
+    }
+    if (code === "invalid_char") {
+      return t(`导入失败${where}：包含非法控制字符或分隔符，整批未生效。`, `Import failed${where}: invalid characters; batch rejected.`);
+    }
+    if (code) {
+      return t(
+        `导入失败${where}：语法或域名不合法（需为 +域名 / =精确代理 / -域名 / !精确直连），整批未生效。`,
+        `Import failed${where}: invalid syntax or domain (+domain / =exact / -domain / !exact); whole batch rejected.`,
+      );
+    }
+    return "";
+  }
+
   function paintAutoControls(state, mode) {
     if (!autoControls) return;
     autoControls.hidden = mode !== "auto";
     if (mode !== "auto") return;
+    const devAlpha = state.devAlphaExtensions === true;
     const regionChoice = ["auto", "cn", "non_cn"].includes(state.regionChoice)
       ? state.regionChoice
       : "auto";
@@ -187,7 +262,14 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
       }
     }
     const comm = state.communityRules || {};
-    if (communityToggle) communityToggle.checked = comm.enabled !== false;
+    const commEnabled = comm.enabled !== false;
+    const commScope = devAlpha && comm.scope === "categories" ? "categories" : "all";
+    if (communityTitle) {
+      communityTitle.textContent = devAlpha && commScope === "categories"
+        ? t("社区规则（GeoSite 按分类）", "Community rules (GeoSite by category)")
+        : t("社区规则（GeoSite 全量跨区）", "Community rules (GeoSite cross-region)");
+    }
+    if (communityToggle) communityToggle.checked = commEnabled;
     if (communityRefresh) communityRefresh.disabled = Boolean(comm.updating);
     if (communityMeta) {
       const parts = [
@@ -199,6 +281,35 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
       ].filter(Boolean);
       communityMeta.textContent = parts.join(" · ");
     }
+    if (communityScopeBox) {
+      communityScopeBox.hidden = !devAlpha || !commEnabled;
+      if (devAlpha && commEnabled) {
+        if (communityScopeSelect && communityScopeSelect.value !== commScope) {
+          communityScopeSelect.value = commScope;
+        }
+        const ovSet = new Set(Array.isArray(comm.overseasCategories) ? comm.overseasCategories : []);
+        const cnSet = new Set(Array.isArray(comm.mainlandCategories) ? comm.mainlandCategories : []);
+        for (const [id] of OVERSEAS_CATEGORIES) {
+          const box = el("catOverseas" + id);
+          if (box) box.checked = ovSet.has(id);
+        }
+        for (const [id] of MAINLAND_CATEGORIES) {
+          const box = el("catMainland" + id);
+          if (box) box.checked = cnSet.has(id);
+        }
+        const showCats = commScope === "categories";
+        if (overseasCategoriesBox) {
+          overseasCategoriesBox.hidden = !showCats || state.effectiveRegion === "non_cn";
+        }
+        if (mainlandCategoriesBox) {
+          mainlandCategoriesBox.hidden = !showCats || state.effectiveRegion === "cn";
+        }
+      } else {
+        if (overseasCategoriesBox) overseasCategoriesBox.hidden = true;
+        if (mainlandCategoriesBox) mainlandCategoriesBox.hidden = true;
+      }
+    }
+
     const gcsa = state.gcsaRules || {};
     const gcsaAvailable = Boolean(gcsa.available);
     if (gcsaToggle) {
@@ -222,6 +333,43 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
           gcsa.loading ? t("正在同步…", "Syncing…") : "",
         ].filter(Boolean);
         gcsaMeta.textContent = parts.join(" · ");
+      }
+    }
+
+    if (customCard) {
+      customCard.hidden = !devAlpha;
+      if (devAlpha) {
+        const custom = state.customRules || {};
+        const hasSnap = Boolean(custom.hasSnapshot);
+        if (customToggle) {
+          customToggle.disabled = !hasSnap;
+          customToggle.checked = hasSnap && Boolean(custom.enabled);
+        }
+        if (customClear) {
+          customClear.hidden = !hasSnap;
+        }
+        if (customMeta) {
+          if (!hasSnap) {
+            customMeta.textContent = t(
+              "支持 +域名 / =精确代理 / -域名 / !精确直连（# 注释，最多 2048 条）· 仅存本机不上传，优先级高于社区与 GCSA",
+              "Supports +domain / =exact / -domain / !exact (# comments, max 2048) · Stored locally only, overrides Community & GCSA",
+            );
+          } else {
+            const parts = [
+              typeof custom.count === "number" ? t(`${custom.count} 条规则`, `${custom.count} rules`) : "",
+              custom.fileName ? custom.fileName : "",
+              custom.version ? custom.version : "",
+              custom.updatedAt ? custom.updatedAt : "",
+              t("仅存本机", "Local only"),
+            ].filter(Boolean);
+            customMeta.textContent = parts.join(" · ");
+          }
+        }
+        if (customError) {
+          const errText = localFileError || formatCustomError(custom.errorCode, Number(custom.errorLine) || 0);
+          customError.hidden = !errText;
+          customError.textContent = errText;
+        }
       }
     }
   }
@@ -359,8 +507,56 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
   if (refreshRegion) refreshRegion.onclick = () => update({ refreshRegion: true });
   if (communityToggle) communityToggle.onchange = () => update({ communityEnabled: communityToggle.checked });
   if (communityRefresh) communityRefresh.onclick = () => update({ refreshCommunityRules: true });
+  if (communityScopeSelect) {
+    communityScopeSelect.onchange = () => update({ communityScope: communityScopeSelect.value });
+  }
+  const collectCategories = (defs, prefix) => {
+    const selected = [];
+    for (const [id] of defs) {
+      const box = el(prefix + id);
+      if (box?.checked) selected.push(id);
+    }
+    return selected;
+  };
+  for (const [id] of OVERSEAS_CATEGORIES) {
+    const box = el("catOverseas" + id);
+    if (box) {
+      box.onchange = () => update({ overseasCategories: collectCategories(OVERSEAS_CATEGORIES, "catOverseas") });
+    }
+  }
+  for (const [id] of MAINLAND_CATEGORIES) {
+    const box = el("catMainland" + id);
+    if (box) {
+      box.onchange = () => update({ mainlandCategories: collectCategories(MAINLAND_CATEGORIES, "catMainland") });
+    }
+  }
   if (gcsaToggle) gcsaToggle.onchange = () => update({ gcsaEnabled: gcsaToggle.checked });
   if (gcsaRefresh) gcsaRefresh.onclick = () => update({ refreshGcsaRules: true });
+  if (customToggle) customToggle.onchange = () => update({ customRulesEnabled: customToggle.checked });
+  if (customClear) {
+    customClear.onclick = () => {
+      localFileError = "";
+      void update({ clearCustomRules: true });
+    };
+  }
+  if (customFile) {
+    customFile.onchange = async () => {
+      const file = customFile.files?.[0];
+      customFile.value = "";
+      if (!file) return;
+      if (file.size > MAX_CUSTOM_RULE_FILE_BYTES) {
+        localFileError = formatCustomError("too_large", 0);
+        if (customError) {
+          customError.hidden = false;
+          customError.textContent = localFileError;
+        }
+        return;
+      }
+      localFileError = "";
+      const content = await file.text();
+      await update({ importCustomRules: { fileName: file.name, content } });
+    };
+  }
   return (enabled) => {
     panelEnabled = Boolean(enabled);
     if (!panelEnabled) {

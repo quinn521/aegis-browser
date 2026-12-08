@@ -139,8 +139,9 @@ class AccessWebsiteAccelerationController
                                aegis_access::NetworkRegion::kUnknown);
   void RefreshNetworkRegion();
 
-  // Dual rule sources (v1 whole-set Community + GCSA; no per-category or local
-  // file import in v1 Beta).
+  // Rule sources (Community + GCSA on DEV/Alpha/Beta; per-category Community
+  // scope and local custom .txt rule import strictly on DEV/Alpha only).
+  bool IsDevAlphaExtensionsAdmitted() const;
   bool IsCommunityRulesEnabled() const;
   bool IsGcsaRulesEnabled() const;
   void SetCommunityRulesEnabled(bool enabled);
@@ -149,6 +150,26 @@ class AccessWebsiteAccelerationController
   void RefreshGcsaRules();
   const aegis_access::CommunityGeoSiteSnapshot& ActiveCommunitySnapshot() const {
     return community_snapshot_;
+  }
+
+  aegis_access::CommunityRuleScope ConfiguredCommunityScope() const;
+  bool SetCommunityScope(aegis_access::CommunityRuleScope scope);
+  std::set<aegis_access::OverseasCategory> SelectedOverseasCategories() const;
+  bool SetSelectedOverseasCategories(
+      const std::set<aegis_access::OverseasCategory>& categories);
+  std::set<aegis_access::MainlandCategory> SelectedMainlandCategories() const;
+  bool SetSelectedMainlandCategories(
+      const std::set<aegis_access::MainlandCategory>& categories);
+
+  bool IsCustomRulesEnabled() const;
+  bool SetCustomRulesEnabled(bool enabled);
+  aegis_access::CustomRulesParseResult ImportCustomLocalRules(
+      std::string_view raw_text,
+      std::string file_name);
+  bool ClearCustomLocalRules();
+  const std::optional<aegis_access::CustomImportedRuleSnapshot>&
+  ActiveCustomRulesSnapshot() const {
+    return custom_rules_snapshot_;
   }
 
   // 3-state per-site choice ("使用连接服务", "使用原有连接", "清除站点选择").
@@ -170,6 +191,8 @@ class AccessWebsiteAccelerationController
   base::DictValue BuildWebUiState() const;
 
   void SetEnterpriseProxyManagedForTesting(std::optional<bool> managed_override);
+  void SetDevAlphaExtensionsAllowedForTesting(
+      std::optional<bool> allowed_override);
   void SetRegionLookupForTesting(RegionLookupCallback callback);
   bool ApplyCommunityGeoSiteDatabaseForTesting(
       std::span<const uint8_t> database_bytes,
@@ -209,6 +232,9 @@ class AccessWebsiteAccelerationController
   void ExpireAutomaticRegion();
 
   void RestoreCachedCommunityRules();
+  void RestoreLocalCustomRules();
+  void PersistLocalCustomRules(
+      const aegis_access::CustomImportedRuleSnapshot& snapshot);
   void PersistCommunityRulesSnapshot(
       const aegis_access::CommunityGeoSiteSnapshot& snapshot,
       const std::string& updated_at);
@@ -231,6 +257,7 @@ class AccessWebsiteAccelerationController
   // Ephemeral per-site "使用原有连接" overrides for Private/OTR Profiles only.
   std::set<std::string> otr_original_sites_;
   std::optional<bool> enterprise_managed_for_testing_;
+  std::optional<bool> dev_alpha_extensions_for_testing_;
   RegionLookupCallback region_lookup_for_testing_;
 
   aegis_access::CommunityGeoSiteSnapshot community_snapshot_;
@@ -238,6 +265,12 @@ class AccessWebsiteAccelerationController
   bool community_updating_ = false;
   bool community_update_failed_ = false;
   std::unique_ptr<network::SimpleURLLoader> geosite_loader_;
+
+  std::optional<aegis_access::CustomImportedRuleSnapshot>
+      custom_rules_snapshot_;
+  aegis_access::CustomRulesParseError last_custom_import_error_ =
+      aegis_access::CustomRulesParseError::kNone;
+  size_t last_custom_import_error_line_ = 0;
 
   std::unique_ptr<network::SimpleURLLoader> region_loader_;
   uint64_t region_lookup_attempt_ = 0;

@@ -66,6 +66,12 @@ bool CanUseAccountAccelerationForCurrentBuild() {
       BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
 }
 
+bool CanUseAutomaticCategoriesAndCustomRulesForCurrentBuild() {
+  return aegis_access::CanUseAutomaticCategoriesAndCustomRules(
+      AccessBuildIdentityForCurrentBuild(),
+      BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
+}
+
 ScopedDisallowFixedHttpsProxyForTesting::
     ScopedDisallowFixedHttpsProxyForTesting() {
   g_fixed_https_denied_for_testing.fetch_add(1, std::memory_order_relaxed);

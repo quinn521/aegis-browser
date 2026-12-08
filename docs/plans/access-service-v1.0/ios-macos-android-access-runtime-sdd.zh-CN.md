@@ -151,7 +151,9 @@ python3 apps/browser/access-owned-core/test_startup.py "$PWD/.artifacts/access-d
 
 ## macOS 账号与节点体系（M-A1 至 M-A5）开发及回环验收记录
 
-本节记录 `DEV / Alpha / Beta` 渠道下 macOS 接入 Aegis Link 门户账号、常驻流量额度、隐藏节点调度器与「手动 / 自动 / 全局」网站加速三种模式的首版回环与包内签名验收结论（`Release` 渠道保持默认失败关闭；首版自动模式采用社区 GeoSite 与 GCSA 门户全量双来源，暂不开放按分类细分与本地自定义规则导入）。
+本节记录 `DEV / Alpha / Beta` 渠道下 macOS 接入 Aegis Link 门户账号、常驻流量额度、隐藏节点调度器与「手动 / 自动 / 全局」网站加速三种模式的回环与包内签名验收结论（`Release` 渠道保持默认失败关闭；`Beta` 渠道自动模式固定采用社区全量 GeoSite 与 GCSA 门户双来源，隐藏并忽略按分类与本地导入；`DEV / Alpha` 渠道额外开放社区「按分类」范围选择与本机 `.txt` 自定义规则导入，最多 2048 条、整批校验、仅存本机不上传）。
+
+- **统一十层规则优先级（macOS / iOS 一致，高 → 低）**：`1. 企业代理策略 > 2. 显式 BLOCK > 3. 本站「使用原有连接」 > 4. 强制直连（门户域名、ip.gcsa.com / ip.erjinyi.com、本机/局域网地址） > 5. 本站「使用连接服务」/ 失败页「加速重试」 > 6. 模式默认（手动原连接 / 全局连接服务 / 自动进入第 7–10 层） > 7. 自己导入（仅 DEV/Alpha：层内直连 > 代理，代理可覆盖第 8 层直连） > 8. 社区 / GCSA 直连条目 > 9. 社区 / GCSA 代理条目 > 10. 未命中原连接`。
 
 - **锁定核心与包内路径**：Xray `v26.11.9`（源码提交 `676eaf66f8f05d4d558ee7a74b4736623d3feeb9`，开发构建 Mach-O SHA-256 `d703c48a16598859db13e05f5d2cc42ee579669c8f05703f6b955064134bab56`），位于 `<Product> Framework.framework/Versions/<version>/Helpers/xray`，随包清单 `Resources/AegisAccessCore/core-manifest.json`（`schemaVersion: 2`）。
 - **复现入口**：[macos_account_node_loopback_test.py](../../../apps/browser/scripts/macos_account_node_loopback_test.py) · [runtime-behavior-cases.json](../../../fixtures/access/runtime-behavior-cases.json) · [test-aegis-access-native.sh](../../../apps/browser/scripts/test-aegis-access-native.sh)。

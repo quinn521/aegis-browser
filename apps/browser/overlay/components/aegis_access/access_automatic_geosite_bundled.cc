@@ -914,6 +914,7 @@ CommunityGeoSiteSnapshot MakeBundledSnapshot() {
   snap.overseas_to_mainland.proxy_domains.assign(
       std::begin(kBundledMainlandProxyDomains),
       std::end(kBundledMainlandProxyDomains));
+  PopulateDefaultCategoryProjections(&snap);
   return snap;
 }
 

@@ -49,6 +49,50 @@
   border-radius: 10px;
   background: var(--settings-soft);
 }
+.rule-source-card.stacked {
+  display: grid;
+  align-items: stretch;
+  justify-content: stretch;
+  gap: 12px;
+}
+.rule-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+.rule-scope-box {
+  display: grid;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid light-dark(rgba(0,0,0,0.08), rgba(255,255,255,0.1));
+}
+.rule-scope-select { font-size: 13px; }
+.rule-category-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  gap: 8px 12px;
+}
+.rule-cat-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 400;
+}
+.rule-custom-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.file-action { cursor: pointer; display: inline-flex; align-items: center; }
+.rule-error {
+  margin: 0;
+  font-size: 12px;
+  color: light-dark(#b33130, #ffb1aa);
+}
 .rule-toggle-row {
   display: flex;
   align-items: center;

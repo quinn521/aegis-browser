@@ -22,6 +22,16 @@ inline constexpr char kWebsiteAccelerationGcsaRulesEnabled[] =
     "aegis.access.website_acceleration_gcsa_rules_enabled";
 inline constexpr char kWebsiteAccelerationCommunityRulesCache[] =
     "aegis.access.website_acceleration_community_rules_cache";
+inline constexpr char kWebsiteAccelerationCommunityScope[] =
+    "aegis.access.website_acceleration_community_scope";
+inline constexpr char kWebsiteAccelerationOverseasCategories[] =
+    "aegis.access.website_acceleration_overseas_categories";
+inline constexpr char kWebsiteAccelerationMainlandCategories[] =
+    "aegis.access.website_acceleration_mainland_categories";
+inline constexpr char kWebsiteAccelerationCustomRulesEnabled[] =
+    "aegis.access.website_acceleration_custom_rules_enabled";
+inline constexpr char kWebsiteAccelerationCustomRulesLocal[] =
+    "aegis.access.website_acceleration_custom_rules_local";
 
 // Profile prefs for chrome://aegis module toggles.
 inline constexpr char kTrackerBlockingEnabled[] =
