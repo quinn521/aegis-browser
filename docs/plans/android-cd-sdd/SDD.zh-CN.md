@@ -82,10 +82,15 @@
 
 ### D5 版本号自动分配（G5）
 
-- `versionName` 仍由 PR 修改 `apps/browser/args/android-delivery-version.json`。文件中的 `versionCode` 改为下限，字段更名为 `versionCodeFloor`，读取端兼容旧字段一个版本周期。
-- Bot 与自动候选的 `build` 允许取值 `auto`：`next = max(下限, android-delivery-v2 中已登记的最大值, Play 全部轨道与 bundles 中的最大值) + 1`，上限仍为 2100000000。分配即原子创建一次性占用记录，失败运行消耗的号码不再复用，留空号是预期行为。
-- 准入规则相应调整：versionName 仍须与提交内一致；versionCode 改由占用记录绑定，编译时注入，签名后清单核验不变。历史四段式凭据的末四位规则只对旧凭据生效。
-- **对账**：每日只读 `reconcile` 作业比较登记库与 Play：Play 有而登记库无、登记库有占用但超过 96 小时仍无回执的情况都会触发通知（D6），只报告，不自动修复。
+- **版本格式**：`versionName` 改为严格四段 `M.m.p.B`，例如 `8.0.0.17`。前三段是产品版本，与 macOS 对齐，由 PR 修改；第四段 `B` 是 Android 构建号，全局单调递增、自动分配，与 macOS 构建号各自计数。同一个四段号在两个平台上指不同构建，公开说明与 Release 标题须注明平台。
+- **versionCode 映射**：沿用既有规则 `versionCode = 2000000000 + M × 1000000 + B`，例如 `8.0.0.17` → `2008000017`、`Ver 7.5 (346)` → `2007000346`。约束 `M ≤ 99`、`1 ≤ B ≤ 9999`，上限仍为 2100000000；现有 `require_version_code` 的末四位校验无需修改。`B` 超过 9000 时发通知（D6），提前评审号段扩展。
+- **版本文件**：`apps/browser/args/android-delivery-version.json` 改为 `{"version":"8.0.0","buildFloor":"N"}`，只保存前三段和构建号下限。读取端兼容旧的 `versionName` / `versionCode` 字段一个版本周期。
+- **分配**：Bot 与自动候选的 `build` 允许取值 `auto`：`B = max(buildFloor, android-delivery-v2 中已登记的最大 B, android/* tag 中的最大 B) + 1`。算出的 versionCode 还须大于登记库与 Play 全部轨道、bundles 中的最大值，否则拒绝并通知。分配即原子创建一次性占用记录，失败运行消耗的号码不再复用，留空号是预期行为。
+- **主版本只增不减**：versionCode 先比较 `M`。在比已用最大主版本更旧的主版本上发热修会让 versionCode 变小，被 Play 拒绝，因此准入直接拒绝这类请求。
+- **准入**：versionName 前三段须与提交内一致；第四段与 versionCode 由占用记录绑定，编译时注入，签名后清单核验不变。末四位规则此后对所有新凭据生效；已签发的三段式凭据（如 `0.8.0` / `1`）在有效期内仍被接受。
+- **tag 与 Release**：保持 `android/<versionName>-release.<versionCode>`，例如 `android/8.0.0.17-release.2008000017`，仍受 `refs/tags/android/*` ruleset 保护。Android 不创建 `v*` tag，Release 永不设为 Latest：macOS 旧客户端 348 与 Sparkle 只从仓库 Latest 读取严格四段 `v` tag，Android 占用 Latest 会打断 macOS 更新。
+- **首个构建号**：P1 实施前只读查询 Play 上 `com.gcsa.aegis` 已占用的 versionCode，据此确定首个 `M` 与 `buildFloor`。
+- **对账**：每日只读 `reconcile` 作业比较登记库与 Play：Play 有而登记库无、登记库有占用但超过 96 小时仍无回执、构建号回退或重复，都会触发通知（D6），只报告，不自动修复。
 
 ### D6 运维闭环（G6）
 
@@ -119,7 +124,7 @@
 | 阶段 | 内容 | 退出条件 |
 | --- | --- | --- |
 | P0 | D7 文档修正；删除遗留 `push` 触发与 `contracts`（D1 末项） | 合同测试仍由 PR 门禁覆盖 |
-| P1 | D2 #444 切换；D5 自动分配与对账 | 两次同 SHA 构建 `build-inputs` 一致；`auto` 号段在演练中连续且不复用 |
+| P1 | D2 #444 切换；D5 四段版本、构建号自动分配与对账 | 两次同 SHA 构建 `build-inputs` 一致；演练中构建号单调递增且不复用，versionCode 与四段号映射一致 |
 | P2 | D3 真机门禁，完成 #210 S1 | 一次真实 Alpha 候选附带完整 `device-gate` 回执 |
 | P3 | D1 夜间自动 Alpha；D6 通知与 `reconcile` | 连续 7 天自动候选无人工干预，失败均生成去重 issue |
 | P4 | D4 放量与 vitals；D6 暂停 / 恢复 | 演练一次 Beta 放量并人工暂停、恢复；Release 至少完成 1% 档并按门禁推进 |
@@ -138,10 +143,11 @@
 - **以 PR 合并者作为自动准入依据**：不新增人工步骤，责任仍落到管理员。代价是 `main` 的合并权限成为安全边界，需与分支保护一起评审。
 - **允许自动暂停**：暂停只缩小受众，风险低于继续放量；恢复仍需审批。
 - **冒烟使用上传密钥签名的 APK**：可在上传前发现问题，代价是签名与用户实际安装的包不同。Play 分发后的复测留作后续。
+- **Android 构建号单独计数，不与 macOS 共用**：两个平台的发布节奏互不阻塞，Android 构建号不受 macOS 已用到 362 的约束。代价是同一个四段号在两个平台上指不同构建，跨平台对照需带上平台名。
 
 ## 迁移与回滚
 
-新能力分别由 `AEGIS_ANDROID_CD_ENABLED`、`AEGIS_ANDROID_DEVICE_GATE_ENABLED`、`AEGIS_ANDROID_VITALS_GATE_ENABLED` 开关控制。关闭任一开关，即回到对应的手动流程，已登记的记录与回执保持有效。`versionCodeFloor` 兼容旧字段，回滚 D5 时把当前最大已用号码加一写回 `versionCode`。
+新能力分别由 `AEGIS_ANDROID_CD_ENABLED`、`AEGIS_ANDROID_DEVICE_GATE_ENABLED`、`AEGIS_ANDROID_VITALS_GATE_ENABLED` 开关控制。关闭任一开关，即回到对应的手动流程，已登记的记录与回执保持有效。版本文件兼容旧字段；回滚 D5 时停用 `auto`，把当前最大已用构建号加一作为下一次手填的第四段，versionCode 仍按同一映射计算。
 
 ## 待评审
 
@@ -149,6 +155,7 @@
 2. D4 的比例、观察期、500 用户样本与 1.2 倍相对阈值。
 3. 自动暂停是否需要额外的人工确认。
 4. 首版设备数量与机型。
+5. Android 构建号单独计数后，公开说明与 Release 标题的平台标注方式；首个 `M` 与 `buildFloor` 待 Play 只读核对后确定。
 
 ## 当前变更范围
 
