@@ -1,23 +1,62 @@
-# Aegis iOS 手动签名交付恢复 SDD · 首版
+# Aegis iOS 手动签名交付恢复 SDD
 
-基线上游 `main` commit `128388f25a4d30576d28888ff6b2d811fd267f87`，tree `1f6f6580bc5755e61970ab1cbab08d059ad228d4`。首版覆盖 Alpha、Beta、Release 的受保护手动签名 TestFlight 交付。仅限内测的包使用 **Alpha**。Beta 与 Release 使用 Apple 的 `APP_STORE_ELIGIBLE` 受众，外测分发、提审、GitHub 发布各自继续使用原有入口和准入。
+基线为 2026-12-08 核对的 `origin/main`，commit `8a28e6eb313707d051b6cacd1e1ad4a27564e038`，tree `9c37a142b2995cae0832b43645bd6a4cfb5eb0f4`。本文描述上游 `gcsagroup/aegis-browser` 的手动签名 TestFlight 交付。外测分发、正式送审和公开发布各有独立入口与授权。参见 [iOS CD 总览](../../development/ios-cd.zh-CN.md)。
 
 ## 操作与版本
 
-在上游 `main` 从 **Package and upload / manual** 开始，选择 Alpha、Beta 或 Release。中断后在 Simple 选择 **恢复交付**，输入版本、整数 build、首次占号的 GitHub run ID。产品、受众、目录种类和签名机从原占号记录核对。重复查看 Apple 状态仍可使用 **Status / Wait**。
+在上游 main 选择 **Package and upload / manual**。占号后的交付中断时，新开一次 **Simple → 恢复交付**，输入版本、整数 build 和首次占号的 GitHub run ID。产品、受众、包型与签名机从原占号记录读回。每次尝试记录 UTC、GitHub run/attempt、源码 SHA/tree、签名身份、归档设置及适用的输入摘要。同一应用、平台、版本和整数 build 共用一个占号键。UTC 和 run/attempt 区分尝试，三份 bundle 及 IPA 文件名保留正式 build，例如 `Aegis-alpha-1.1.0-39-ios.ipa`。[Apple 构建识别说明](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)
 
-每次尝试记录 UTC、GitHub run/attempt、源码 SHA/tree、构建受众和适用的输入摘要。占号按应用、平台、版本和整数 build 共用同一键。三份 bundle 的版本、IPA 文件名始终使用正式整数，例如 `Aegis-alpha-1.1.0-39-ios.ipa`。UTC 和执行身份只用于按次归档及回执。[Apple 构建识别说明](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)
+新包默认使用 cloud。只有上游 main 的 manual **Package and upload** 登记手动恢复所需的原签名机、证书和 profile 身份及本地封存证据。`delivery-recovery` 和复用其环境的 `private-alpha-recovery` 固定 `RELEASE_SIGNING_MODE: manual`；恢复入口还会核对原占号的 schema 和 run ID。cloud 包不进入此手动恢复入口。cloud 交付中断后，先核对原回执与 Apple 状态。已有上传意向时只读对账。若原 cloud IPA 已封存且能证明尚未开始上传，原源码、工件、Apple 状态及防重传检查通过后，可凭原交付回执走 **Full → Upload** 上传同一份 IPA。只有决定改用 manual 重新打包时，才选未占用的 build 和新 run ID。[工作流](../../../.github/workflows/ios-delivery.yml) · [计划与占号解析](../../../scripts/release/ios-delivery-plan.py) · [签名与回退](../../development/ios-release.zh-CN.md)
+
+### 准入的产品与包型
+
+| 产品 | 恢复包型 | 原签名机与输入 |
+| --- | --- | --- |
+| Alpha | `standard` | 共享签名 Mac，标准内测包 |
+| Alpha | `private-alpha` | 专用签名 Mac，核验受保护订阅节点与实时额度 |
+| Alpha | `private-alpha-presets` | 与 Beta 共用签名 Mac，核验批准的预置目录摘要，包内不得保留订阅额度描述 |
+| Beta | `standard` | 共享签名 Mac，标准 Beta |
+| Beta | `external-beta` | 共享签名 Mac，复核原外测目录密文、批准摘要与签名 |
+| Release | `standard` | 共享签名 Mac，导出验证排除测试预置 |
+
+以上为矩阵的 `ADMITTED_MANUAL_PAIRS`。Alpha 仅限内测，Apple 受众为 `INTERNAL_ONLY`。Beta 与 Release 均为 `APP_STORE_ELIGIBLE`，产品身份以原占号和 manifest 为准。预置 Alpha 的路由与 Release 的排除检查见 `d935ffac`、`fdc9b29f`。[计划与路由](../../../scripts/release/ios-delivery-plan.py) · [IPA 验证](../../../scripts/release/verify-ipa.py)
 
 ## 恢复判定
 
-| 已查明的状态 | 处理 |
+先读唯一上传意向、结果及 Apple 精确版本/build 的 build 与上传清单。补封、续传和重建都要求当前源码的 SHA 和 tree 与原占号记录一致。若 main 已变化，但已有上传意向或 Apple 已占用该号，仍可从通过当前准入的 main 只读对账。
+
+| 证据 | 处理 |
 | --- | --- |
-| Apple 的精确 build 与原上传关联，IPA SHA-256 匹配且 Apple 已报告有效和可用 | 返回原交付与 Apple 状态。处理状态与内测可用性分别报告。 |
-| 有 `upload-start`，或 Apple 已有同号 build/upload | 只读对账。Apple 暂时无记录时做限时查询。Apple 报告失败后用新号交付修复版。 |
-| 原签名包存在，上传从未开始 | 在原机重验原 producer、IPA/dSYM/manifest、签名、受众和适用输入。Apple 同号空闲后原子写唯一上传意向，再发送原 IPA。 |
-| 原归档已终止，无原包或半写导出，GitHub 作业清单能证明未上传，Apple 同号空闲 | 以同一源码与同一输入竞争一次同号重建。原任务迟到时重新核对所有者。 |
-| 有完整原包，封存回执缺失 | 重验原包后补记封存。证据不完整时保留现场。 |
+| 已有上传意向或结果，或 Apple 未能证实同号为空 | 只读对账。已有意向但暂时看不到上传时最多查询 120 秒。超时、读取不完整、仅有预留、来源冲突均不得重传。 |
+| 原归档已终止，作业清单证明从未上传，Apple 同号空闲，原包已封存 | 复验原 producer、IPA、dSYM、manifest、签名、受众及输入后续传原包。普通包额外要求原打包和封存作业成功，且不可变 Actions 工件 ID、摘要和有效期均匹配。 |
+| 原尝试留有导出痕迹，封存不完整 | 尝试恢复封存。仅完整、验证通过的原包可以继续；半写 IPA、矛盾或缺失的证据留在原机。 |
+| 原归档失败或中断，GitHub 完整清单证明未上传，无封存或导出痕迹，Apple 同号空闲 | 允许竞争一次同号重建。重新验证同一源码、归档设置、签名及输入，并检查 GeoSite 时效。若发现原作业迟到的导出，停止并保留两次尝试。 |
 
-原签名 Mac 按 `VERSION/BUILD/UTC-runID-ATTEMPT/package/` 保存原包。续跑按占号记录里的 runner 名和机器专属标签调度，进入作业后核对本机身份。Private Alpha 保留在原专用签名机，重新核对受保护的节点和实时额度。Beta 外测保留原密文批准和验签。普通包上传前还需核对原生产与封存作业及有效的不可变 Actions 工件。缺失时保留原签名 IPA 并阻止上传。重新归档仍需通过 GeoSite 时效检查，原包续传与对账不受该检查约束。后续 GitHub 发布还需成功上传及独立 Apple 状态证据。
+Apple 对账先把 build ID 与对应的 upload 关联，再核对原上传意向和唯一匹配的 IPA 文件回执。在 Apple 提供文件名、大小或多个摘要时，已提供的值均须相符。Apple 提供 SHA-256 时对照封存摘要。若 altool 只有 MD5，须在原签名机找到正式文件名和大小一致的 IPA，在同一次读取中验证其封存 SHA-256 并计算 MD5，再与 Apple 比对。MD5 仅用于关联该回执。只有来源吻合、Apple 报告 `VALID`、未过期、受众匹配且内测状态可用，才报告 `testflight_build_available`。有悬而未决的上传意向且失败记录无法归属时保持结果未知；确认为本次失败后改用新 build。见 `fe085896`、`1ae21cfa`。[Apple 清单读取](../../../fastlane/lib/ios_lifecycle.rb) · [本地 IPA 核对](../../../scripts/release/ios-action.py) · [对账状态机](../../../scripts/release/ios_manual_delivery.py)
 
-归档失败、并发抢占、已签原包续传、丢回执只读对账都用隔离夹具验证。历史 (34)/(37)/(38) 用于离线回放。真实签名机及 Apple TestFlight 由另行批准的新测试号验收。
+## 原机与最终发送
+
+原签名机在 `~/.local/share/aegis-ios-manual-delivery/VERSION/BUILD/UTC-runID-ATTEMPT/package/` 保留原包。中断时归档暂存区的导出痕迹也用于判定。首次归档绑定 team、证书指纹、三份 profile 名称的摘要，以及 runner 名称和本地主机标记。恢复按占号记录及机器专属标签调度，并复核实际 runner 和主机身份。原机离线时等待原机，身份、签名或证据不符时阻止同号写入并保留现场。`ios-runner.py` 在 Admin 校验后直接拒绝启动；不得换机、手工注册同标签 runner 或迁移原包绕过绑定。**Status / Wait** 仍可独立查询 Apple。见 `6bbf1b61`、`f4e8f2e7`。[原机校验](../../../scripts/release/ios_manual_delivery.py) · [启动入口](../../../scripts/release/ios-runner.py)
+
+发送前核对相同版本/build 的并发及历史运行。只有证实恢复请求排在当前写入者之后，或证明被拒绝的尝试在上传前已停止，才可排除冲突。状态不明的尝试继续阻塞。见 `2384e2f3`。[运行与作业核对](../../../scripts/release/ios-action.py)
+
+上传器在作业私有临时目录内创建保留正式文件名的只读 IPA 副本，并按封存 SHA-256 校验。快照固定后，再读 Apple 占用状态和当前准入，创建并读回唯一上传意向。在调用 altool 的最终发送边界，重验当前运行、授权与来源、原机身份、迟到的导出证据以及原文件和快照身份。只有全部通过才发送该快照，成功结果也以实际上传的快照核对。此阶段中断后按意向只读对账。见 `70804f9f`、`349b0744`、`f887a858`、`9373f379`、`e9a2f309`、`72b9c449`、`fc7067e2`。[发送顺序](../../../fastlane/lib/stores.rb) · [意向与快照验证](../../../scripts/release/ios-durable.py)
+
+## 验证与验收
+
+以下为[离线矩阵](../../../scripts/release/test_ios_release_matrix.py)的测试方法。历史 (34)/(37)/(38) 仅供离线回放。
+
+| 验证项 | 方法 |
+| --- | --- |
+| Simple 操作、产品、签名模式、私有包与分支组合 | `test_simple_dispatch_full_cartesian_product` |
+| 原机绑定与专属标签 | `test_runner_affinity_cartesian_matrix` |
+| 候选 Tag 固定版本/build，遍历三种产品，验证私有 Draft 目标、默认 cloud 及 cloud/manual 注释，拒绝手动覆盖和 Full 入口 | `test_candidate_tag_push_cartesian_matrix` |
+| Full 操作、打包入口和回执；已登记手动包拒绝 Full Upload | `test_full_operation_product_entrypoint_and_receipt_cartesian_product`、`test_enrolled_manual_package_blocks_full_upload_and_requires_recover_delivery` |
+| 产品与恢复包型 | `test_profile_and_recovery_kind_cartesian_product` |
+| 六种组合的重建、补封、续传与对账 | `test_recovery_route_state_machine_across_all_admitted_kinds` |
+| Apple 回执关联、SHA-256/MD5 和不确定结果 | `test_apple_reconciliation_outcome_cartesian_matrix` |
+| 标准包、订阅额度与预置核验 | `test_manual_preflight_quota_vs_preset_and_standard_matrix` |
+| GitHub Release 证据、预发布与正式提升、同 run 或恢复后的不同上传 run | `test_github_release_evidence_cartesian_matrix`、`test_github_release_prerelease_then_promote_stable_and_preview_only_guard`、`test_extract_package_same_run_vs_recovered_separate_upload` |
+| Bot 控制器准入 | `test_bot_controller_admission_cartesian_matrix` |
+
+真实签名机与 TestFlight 验收需另行批准并分配未占用的测试号，分别记录原包、上传回执和 Apple 状态。外测分发、正式送审与公开发布仍须分别授权。

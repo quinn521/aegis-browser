@@ -1,5 +1,7 @@
 # iOS release operations
 
+See the [iOS CD overview](ios-cd.md) for the path from merge to publication and the [recovery SDD (Simplified Chinese)](../plans/ios-delivery-recovery-sdd/SDD.zh-CN.md) for same-build recovery.
+
 One package has one immutable profile. Alpha is exported with native TestFlight internal testing only and must read back as `INTERNAL_ONLY`. Beta can use internal or external testing, but cannot enter production destinations or formal review. Release supports all destinations through explicit stages. Package, upload, processing, compliance, metadata, distribution and review are separate operations. No upload automatically requests review or releases publicly.
 
 ## Cloud default and explicit manual fallback
@@ -13,9 +15,7 @@ importing a Distribution P12.
 Select `manual` explicitly for the existing Distribution key/profile flow:
 `--signing-mode manual` in the CLI, `signing_mode:manual` in Fastlane, or
 **Signing mode → manual** in Actions. Local packaging uses this explicit
-fallback. A cloud failure stops that attempt; selecting manual is a separate
-operator action with an unused build and a new run ID. Read prior receipts and
-store state before an upload retry.
+fallback. If a cloud delivery stops, inspect its receipts and Apple status. An existing upload intent permits read-only reconciliation. If the original cloud IPA is sealed and the records prove upload never started, use **Full → Upload** with the original delivery receipt after source, artifact, Apple state and replay checks pass. Choose an unused build and a new run ID only when repackaging with manual signing.
 
 Status/Wait and existing-package stages use retained package identity and
 signing evidence. Legacy manual receipts retain their certificate/profile
@@ -76,20 +76,22 @@ Status distinguishes build absence/processing/failure/VALID, buildUploads errors
 
 ## Actions and candidate tags
 
-The manual entrypoints **iOS Delivery · Simple** and **iOS Delivery · Full** share one reusable backend. Full explicitly forwards the ASC and signing secret names; the called jobs retain `aegis-ios-store` and `aegis-ios-signing`, whose environment values override caller values. See [GitHub’s environment-secret rule](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow). Both require the original operator and rerunner to be current effective repository Admins. Signing, Apple credentials and private Draft permissions remain in their existing protected environments. Local CLI commands retain their existing interface.
+The manual entrypoints **iOS Delivery · Simple** and **iOS Delivery · Full** share one reusable backend. Full explicitly forwards the ASC and signing secret names; the called jobs retain `aegis-ios-store` and `aegis-ios-signing`, whose environment values override caller values. See [GitHub’s environment-secret rule](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow). Direct human dispatch requires the original operator and rerunner to be current repository Admins. The Bot uses its separately admitted App identity. Signing, Apple credentials and private Draft permissions remain in their existing protected environments. Local CLI commands retain their existing interface.
 
-See the [bilingual Actions operator guide](ios-delivery-actions.md) for the English form labels and required inputs.
+See the [bilingual Actions operator guide](ios-delivery-actions.md) for the form labels and required inputs.
 
-Simple has operation, version, build, product and signing mode. Cloud is the signing default for new packages. Select **Package**, **Package and upload**, **Status**, or **Wait**. Enter a version such as `1.0.0` and build such as `35`; product and signing mode are ignored for Status/Wait.
+In Simple, enter a version such as `1.0.0` and an integer build such as `35`. Select the product and signing mode for a new package (cloud by default). Status and either Wait use the version and build. Recovery also requires the original allocation run ID.
 
 - Package creates a new IPA/dSYM/manifest without uploading.
-- Package and upload first checks that Apple has no matching build or upload, then uploads the same newly signed package. It never distributes, submits for review, or publicly releases. Producer digest and exact run/attempt are passed directly between protected jobs; original package and uploaded-state artifacts are retained separately. Rerunning this combined operation is rejected; reconcile unknown outcomes before choosing a new build.
+- Package and upload checks Apple for a matching build or upload, then uploads the same newly signed package. Only a new manual **Package and upload** eligible for enrollment can proceed to packaging after an inconclusive Apple precheck. Transfer still requires a fresh empty inventory. During recovery, an inconclusive read permits only read-only reconciliation. It never distributes, submits for review, or publicly releases. Protected jobs pass the producer digest and exact run/attempt. Standard deliveries retain the original package and upload state as separate Actions artifacts. Private Alpha keeps the package on the signing Mac. External Beta retains a separate receipt artifact containing delivery evidence, without the IPA. Rerunning this combined operation is rejected; reconcile unknown outcomes before choosing a new build.
+- **恢复交付** (Recover delivery) is the literal form option on upstream main for an interrupted, enrolled manual **Package and upload**. Supply the version, build and original allocation run ID. The original signing Mac determines whether to repair the seal, resume the original IPA, rebuild or reconcile. An existing upload intent permits read-only reconciliation.
 - Status directly queries the exact Apple version/build using a GET-only client. It requires no receipt, old artifact, package profile or historical source checkout. Missing builds return `NOT_FOUND`; there is no latest-build fallback. Audience cannot distinguish Beta from Release, and the query implementation SHA is not binary provenance.
 - Wait is also read-only and bounded to 30 minutes. Missing uploads, rejection, expired builds and timeout stop without reuploading. A timeout remains a failed run, with the last observed Apple state retained in the Summary and status artifact; use Status or Wait to query the same build again.
+- **Release Wait** is available only in Simple on upstream main. It waits read-only for up to 30 minutes and writes a minimized Apple receipt for GitHub Release on success, hashing the build ID and omitting raw upload and tester group records. Failure or timeout produces no release receipt.
 
-Full adds explicit private Draft, existing-package Upload, receipt-bound Wait, Metadata, Compliance and internal/external Distribution. Use version/build for packaging, Draft or read-only queries. For existing-package store stages paste the complete **Delivery receipt** from the latest successful run Summary, keep Product on Auto, and supply existing groups or reviewed stage JSON only where needed. Version/build alone never authorizes a mutation.
+Full adds explicit private Draft, existing-package Upload, receipt-bound Wait, Metadata, Compliance and internal/external Distribution. Use version/build for packaging, Draft or read-only queries. For a sealed package whose later stage failed, use the original package **Delivery receipt** after the package and seal jobs succeeded. For other existing-package store stages paste the complete **Delivery receipt** from the latest successful run Summary, keep Product on Auto, and supply existing groups or reviewed stage JSON only where needed. Version/build alone never authorizes a mutation.
 
-The original `aegis-ios-v1` receipt remains valid. A completed upload within its original package run emits `aegis-ios-v2:...:uploaded` to preserve completed-upload state when producer and state run IDs coincide. Both retain immutable profile/version/build, original producer, exact state attempt and independently pinned manifest digest. Receipts grant no permission; repository Admin, producer success, source/tree, artifact and journal/replay checks remain independent. Wait for the whole run to succeed before using a receipt.
+The original `aegis-ios-v1` receipt remains valid. A completed upload within its original package run emits `aegis-ios-v2:...:uploaded` to preserve completed-upload state when producer and state run IDs coincide. Both retain immutable profile/version/build, original producer, exact state attempt and independently pinned manifest digest. Receipts grant no permission; repository Admin, producer success, source/tree, artifact and journal/replay checks remain independent. Later-stage receipts and legacy unsealed package receipts require a successful source run.
 
 Alpha is internal-only; Beta allows internal/external testing and blocks formal App Store submission; Release requires explicit stages. External distribution requests Beta Review and needs separate authorization. Neither workflow offers formal submission or public publishing. Candidate tags still only create packages and private Drafts.
 

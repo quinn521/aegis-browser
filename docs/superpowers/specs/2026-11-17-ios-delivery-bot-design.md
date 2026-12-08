@@ -1,5 +1,8 @@
 # iOS delivery Bot
 
+The November design below records the original delivery authorization. The
+[December amendment](#github-release-amendment-2026-12-08) describes the current public GitHub Release route.
+
 ## Intent and authorization
 
 The maintainer authorized the proposed dedicated GitHub App integration and a
@@ -63,3 +66,37 @@ Run the repository gates and a fresh read-only independent review before code
 handoff. Installation and protected-environment approvals are separate live gates.
 The Beta is accepted only after source-bound package/upload evidence and Apple's
 VALID state for the exact version/build; upload alone is insufficient.
+
+## GitHub Release amendment (2026-12-08)
+
+A human repository Admin starts the Bot controller on the first attempt on
+canonical main and selects the **Release** product. The three operations below
+require the iOS delivery and GitHub Release switches to be enabled, a pinned
+GitHub App identity and passing quality on the exact main SHA.
+
+| Controller option | Release child operation | Result |
+| --- | --- | --- |
+| **Preview GitHub release** | `Preview` | Verify the package, completed upload and Apple status, then report the plan read-only. Release 1.1.0 (8) is preview-only. |
+| **Publish prerelease** | `Publish prerelease` | After a successful preview, the publisher verifies the plan and assets and publishes a public prerelease. This route skips the stable Environment approval. |
+| **Promote to stable** | `Promote stable` | Promote the existing public prerelease in place, preserving its tag and assets. A current, allowlisted Admin reviewer must approve the exact plan digest in `aegis-ios-github-production`. |
+
+For each operation the controller dispatches **Release Wait** in Simple. It
+waits for the exact status run and its `status-query` job to succeed, rechecks
+the main tip, then dispatches the release child with `status_run_id`,
+`approved_source_sha`, version/build and the originating controller and Admin
+identities. The child verifies the successful parent, the sealed dispatch
+receipt for its own run ID and inputs, and the original and triggering Admins'
+current grants. Both child actors must be the pinned App on attempt one. Its
+installation token dispatches the work. The publishing job uses its own
+`GITHUB_TOKEN` with `contents: write` for release mutations.
+[Controller](../../../scripts/ci/ios-delivery-bot.mjs) · [Identity checks](../../../scripts/ci/ios-operator.mjs) · [Release workflow](../../../.github/workflows/ios-github-release.yml)
+
+### Acceptance
+
+Verify that the exact Release Wait artifact reports a fresh, unexpired
+`VALID` build and that the independent original package and completed upload
+records match the requested Release. Exercise rejection of a Bot-started
+controller, a human-started release child, mismatched dispatch receipts and
+stale Apple evidence. Check prerelease publication and promotion in place,
+including rejection of an unapproved or changed promotion plan.
+[Identity tests](../../../scripts/ci/tests/ios-operator.test.mjs) · [Release tests](../../../scripts/release/test_ios_github_release.py) · [Publication operations](../../development/ios-github-public-releases.md)

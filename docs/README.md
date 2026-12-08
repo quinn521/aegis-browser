@@ -1,5 +1,6 @@
 # Documentation
 
+- [iOS continuous delivery](development/ios-cd.md)
 - [iOS release operations](development/ios-release.md)
 
 - [iOS WebKit fingerprinting, security hardening, phishing and mining protection plan (Simplified Chinese)](plans/ios-webkit-protection-2026-10-11.zh-CN.md)
