@@ -1,6 +1,6 @@
-From 5f18d77672b5b5bda9216d82f9dd7944575d7b84 Mon Sep 17 00:00:00 2001
+From ecefbf7595117d8428e8e23c7340aeed5a88e1ba Mon Sep 17 00:00:00 2001
 From: Aegis Browser <dev@localhost>
-Date: Tue, 8 Dec 2026 17:16:25 +0800
+Date: Tue, 8 Dec 2026 18:14:41 +0800
 Subject: [PATCH] feat(access-android): wire headless link account core and
  128-bit quota card
 
@@ -13,7 +13,7 @@ Subject: [PATCH] feat(access-android): wire headless link account core and
  .../android/aegis_access_options_identity.h   |  51 +-
  .../aegis_access_options_identity_unittest.cc |  37 +
  chrome/browser/resources/aegis/BUILD.gn       |  20 +-
- .../browser/resources/aegis/account_proxy.js  | 886 ++++++++++++++++++
+ .../browser/resources/aegis/account_proxy.js  | 888 ++++++++++++++++++
  chrome/browser/resources/aegis/aegis.css      |  70 ++
  chrome/browser/resources/aegis/aegis.html     |  23 +
  chrome/browser/resources/aegis/aegis.ts       |  16 +
@@ -33,7 +33,7 @@ Subject: [PATCH] feat(access-android): wire headless link account core and
  chrome/browser/ui/webui/aegis/link_session.h  |  29 +
  chrome/common/aegis/BUILD.gn                  |   1 +
  chrome/common/aegis/link_account.h            |  29 +
- 28 files changed, 3052 insertions(+), 6 deletions(-)
+ 28 files changed, 3054 insertions(+), 6 deletions(-)
  create mode 100644 chrome/browser/aegis/access/access_build_channel.cc
  create mode 100644 chrome/browser/aegis/access/access_build_channel.h
  create mode 100644 chrome/browser/aegis/access/alpha_access.gni
@@ -526,10 +526,10 @@ index 682cc82489c95ddc31eaf482fc755978b900c11a..f44582824d83c6c7a796a7b5b9f82317
      "aegis.css",
 diff --git a/chrome/browser/resources/aegis/account_proxy.js b/chrome/browser/resources/aegis/account_proxy.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..b73767926d6ae4a7c90cf3a0a4b3e94a64722e80
+index 0000000000000000000000000000000000000000..263069dc2a1ef70375a8ab63eef7db4378a1b265
 --- /dev/null
 +++ b/chrome/browser/resources/aegis/account_proxy.js
-@@ -0,0 +1,886 @@
+@@ -0,0 +1,888 @@
 +// 独立代理页只交换模式、节点 ID 和公开状态，凭证与分流由普通 Profile 独占。
 +export function proxyPanel(root, signal, call, zh, invalidated) {
 +  const el = (id) => root.querySelector("#" + id);
@@ -1195,6 +1195,8 @@ index 0000000000000000000000000000000000000000..b73767926d6ae4a7c90cf3a0a4b3e94a
 +  );
 +  const hasProxyNodes = Boolean(el("proxyMode") && el("proxyNodes"));
 +  const hasWebsiteAccelPanel = Boolean(el("websiteAcceleration"));
++  const isMacPlatform = Boolean(globalThis.navigator?.platform?.startsWith("Mac"));
++  const signedOutWebsiteAccel = hasWebsiteAccelPanel && isMacPlatform;
 +  const show = hasProxyNodes
 +    ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
 +    : () => {};
@@ -1231,7 +1233,7 @@ index 0000000000000000000000000000000000000000..b73767926d6ae4a7c90cf3a0a4b3e94a
 +      );
 +    }
 +  };
-+  setSignedOutCopy(hasProxyNodes);
++  setSignedOutCopy(hasProxyNodes && !isMacPlatform);
 +  if (login) {
 +    login.textContent = text(
 +      "登录 Aegis Link",
@@ -1317,7 +1319,7 @@ index 0000000000000000000000000000000000000000..b73767926d6ae4a7c90cf3a0a4b3e94a
 +        clear();
 +        summary.hidden = true;
 +        signedOut.hidden = false;
-+        showWebsiteAccel(hasWebsiteAccelPanel);
++        showWebsiteAccel(signedOutWebsiteAccel);
 +      } catch (error) {
 +        if (signal.aborted) return;
 +        if (error === "signin") {
@@ -1326,7 +1328,7 @@ index 0000000000000000000000000000000000000000..b73767926d6ae4a7c90cf3a0a4b3e94a
 +          clear();
 +          summary.hidden = true;
 +          signedOut.hidden = false;
-+          showWebsiteAccel(hasWebsiteAccelPanel);
++          showWebsiteAccel(signedOutWebsiteAccel);
 +        } else {
 +          plan.textContent = text(
 +            "退出登录失败，请检查网络后重试。",
@@ -1377,7 +1379,7 @@ index 0000000000000000000000000000000000000000..b73767926d6ae4a7c90cf3a0a4b3e94a
 +        clear();
 +        summary.hidden = true;
 +        signedOut.hidden = false;
-+        showWebsiteAccel(hasWebsiteAccelPanel);
++        showWebsiteAccel(signedOutWebsiteAccel);
 +      } else {
 +        // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到占位行或节点控件。
 +        if (!verified) clear();

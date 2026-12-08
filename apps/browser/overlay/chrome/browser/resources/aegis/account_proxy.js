@@ -663,6 +663,8 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
   );
   const hasProxyNodes = Boolean(el("proxyMode") && el("proxyNodes"));
   const hasWebsiteAccelPanel = Boolean(el("websiteAcceleration"));
+  const isMacPlatform = Boolean(globalThis.navigator?.platform?.startsWith("Mac"));
+  const signedOutWebsiteAccel = hasWebsiteAccelPanel && isMacPlatform;
   const show = hasProxyNodes
     ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
     : () => {};
@@ -699,7 +701,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
       );
     }
   };
-  setSignedOutCopy(hasProxyNodes);
+  setSignedOutCopy(hasProxyNodes && !isMacPlatform);
   if (login) {
     login.textContent = text(
       "登录 Aegis Link",
@@ -785,7 +787,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
         clear();
         summary.hidden = true;
         signedOut.hidden = false;
-        showWebsiteAccel(hasWebsiteAccelPanel);
+        showWebsiteAccel(signedOutWebsiteAccel);
       } catch (error) {
         if (signal.aborted) return;
         if (error === "signin") {
@@ -794,7 +796,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
           clear();
           summary.hidden = true;
           signedOut.hidden = false;
-          showWebsiteAccel(hasWebsiteAccelPanel);
+          showWebsiteAccel(signedOutWebsiteAccel);
         } else {
           plan.textContent = text(
             "退出登录失败，请检查网络后重试。",
@@ -845,7 +847,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
         clear();
         summary.hidden = true;
         signedOut.hidden = false;
-        showWebsiteAccel(hasWebsiteAccelPanel);
+        showWebsiteAccel(signedOutWebsiteAccel);
       } else {
         // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到占位行或节点控件。
         if (!verified) clear();

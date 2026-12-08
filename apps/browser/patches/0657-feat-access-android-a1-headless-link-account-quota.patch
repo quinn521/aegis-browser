@@ -1,13 +1,13 @@
-From d6f993097f1f00109173f1d7562ad85f43c4c4d4 Mon Sep 17 00:00:00 2001
+From 30b43de03c7c8209b90f92a5a949077898c113f4 Mon Sep 17 00:00:00 2001
 From: Aegis Browser <dev@localhost>
-Date: Tue, 8 Dec 2026 17:16:14 +0800
+Date: Tue, 8 Dec 2026 18:14:40 +0800
 Subject: [PATCH] feat(access-android): enable headless link account core and
  mobile quota card
 
 ---
  chrome/browser/aegis/access/BUILD.gn          |   6 +
  .../aegis/access/access_build_channel.cc      |  33 +++
- .../browser/resources/aegis/account_proxy.js  | 251 ++++++++++++++++++
+ .../browser/resources/aegis/account_proxy.js  | 253 ++++++++++++++++++
  chrome/browser/resources/aegis/aegis.css      |  70 +++++
  chrome/browser/resources/aegis/aegis.html     |  23 ++
  chrome/browser/resources/aegis/aegis.ts       |  16 ++
@@ -22,7 +22,7 @@ Subject: [PATCH] feat(access-android): enable headless link account core and
  .../ui/webui/aegis/link_browser_login.cc      |  11 +-
  chrome/browser/ui/webui/aegis/link_session.cc |  26 +-
  chrome/common/aegis/link_account.h            |   2 +
- 17 files changed, 624 insertions(+), 236 deletions(-)
+ 17 files changed, 626 insertions(+), 236 deletions(-)
 
 diff --git a/chrome/browser/aegis/access/BUILD.gn b/chrome/browser/aegis/access/BUILD.gn
 index 0d28d98ab14b39a0390203c37c4ba3c48bb5b346..658697a668bef4754180abd7f493c37a1c7adbbf 100644
@@ -122,10 +122,10 @@ index 4ba7c5d36d94cbcf071e424fb7ae87ae2b9c5402..824956fbc71af42d3e3a8df089595b69
  
  bool CanUseAutomaticCategoriesAndCustomRulesForCurrentBuild() {
 diff --git a/chrome/browser/resources/aegis/account_proxy.js b/chrome/browser/resources/aegis/account_proxy.js
-index c98144be4fc29710701293d0a6f39262558d4cf1..b73767926d6ae4a7c90cf3a0a4b3e94a64722e80 100644
+index c98144be4fc29710701293d0a6f39262558d4cf1..263069dc2a1ef70375a8ab63eef7db4378a1b265 100644
 --- a/chrome/browser/resources/aegis/account_proxy.js
 +++ b/chrome/browser/resources/aegis/account_proxy.js
-@@ -633,3 +633,254 @@ export function quotaDetails(summary) {
+@@ -633,3 +633,256 @@ export function quotaDetails(summary) {
      quota: formatQuotaBytes(quotaBytes),
    };
  }
@@ -159,6 +159,8 @@ index c98144be4fc29710701293d0a6f39262558d4cf1..b73767926d6ae4a7c90cf3a0a4b3e94a
 +  );
 +  const hasProxyNodes = Boolean(el("proxyMode") && el("proxyNodes"));
 +  const hasWebsiteAccelPanel = Boolean(el("websiteAcceleration"));
++  const isMacPlatform = Boolean(globalThis.navigator?.platform?.startsWith("Mac"));
++  const signedOutWebsiteAccel = hasWebsiteAccelPanel && isMacPlatform;
 +  const show = hasProxyNodes
 +    ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
 +    : () => {};
@@ -195,7 +197,7 @@ index c98144be4fc29710701293d0a6f39262558d4cf1..b73767926d6ae4a7c90cf3a0a4b3e94a
 +      );
 +    }
 +  };
-+  setSignedOutCopy(hasProxyNodes);
++  setSignedOutCopy(hasProxyNodes && !isMacPlatform);
 +  if (login) {
 +    login.textContent = text(
 +      "登录 Aegis Link",
@@ -281,7 +283,7 @@ index c98144be4fc29710701293d0a6f39262558d4cf1..b73767926d6ae4a7c90cf3a0a4b3e94a
 +        clear();
 +        summary.hidden = true;
 +        signedOut.hidden = false;
-+        showWebsiteAccel(hasWebsiteAccelPanel);
++        showWebsiteAccel(signedOutWebsiteAccel);
 +      } catch (error) {
 +        if (signal.aborted) return;
 +        if (error === "signin") {
@@ -290,7 +292,7 @@ index c98144be4fc29710701293d0a6f39262558d4cf1..b73767926d6ae4a7c90cf3a0a4b3e94a
 +          clear();
 +          summary.hidden = true;
 +          signedOut.hidden = false;
-+          showWebsiteAccel(hasWebsiteAccelPanel);
++          showWebsiteAccel(signedOutWebsiteAccel);
 +        } else {
 +          plan.textContent = text(
 +            "退出登录失败，请检查网络后重试。",
@@ -341,7 +343,7 @@ index c98144be4fc29710701293d0a6f39262558d4cf1..b73767926d6ae4a7c90cf3a0a4b3e94a
 +        clear();
 +        summary.hidden = true;
 +        signedOut.hidden = false;
-+        showWebsiteAccel(hasWebsiteAccelPanel);
++        showWebsiteAccel(signedOutWebsiteAccel);
 +      } else {
 +        // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到占位行或节点控件。
 +        if (!verified) clear();
