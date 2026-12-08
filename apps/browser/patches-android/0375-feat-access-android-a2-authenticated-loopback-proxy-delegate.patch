@@ -1,14 +1,34 @@
-From 0375000000000000000000000000000000000375 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Aegis Authors <noreply@gcsa.com>
-Date: Tue, 8 Dec 2026 19:30:00 +0800
-Subject: [PATCH] feat(access-android): port authenticated loopback proxy delegate rules
+Date: Wed, 9 Dec 2026 02:19:04 +0800
+Subject: [PATCH] feat(access-android): port authenticated loopback proxy
+ delegate and link rules
 
 ---
+ net/base/proxy_chain.h                        |   6 +
+ .../proxy_host_matching_rules.cc              | 148 ++++++++++++++++++
+ .../proxy_host_matching_rules.h               |   4 +
+ .../proxy_host_matching_rules_unittest.cc     |  34 ++++
+ .../network/network_service_proxy_delegate.cc |  89 ++++++++++-
+ .../network/network_service_proxy_delegate.h  |  16 +-
+ ...network_service_proxy_delegate_unittest.cc |  76 +++++++++
+ 7 files changed, 369 insertions(+), 4 deletions(-)
+
 diff --git a/net/base/proxy_chain.h b/net/base/proxy_chain.h
-index 3f3d20a68fb7bdf4f071a5f8889a16f5a756fda7..6c65779998a6f106fbc03fa404033b8a3fc7a54f 100644
+index 3f3d20a68fb7bdf4f071a5f8889a16f5a756fda7..b02bc3a77dcb694958b103eb23e6a3194fcdfbb0 100644
 --- a/net/base/proxy_chain.h
 +++ b/net/base/proxy_chain.h
-@@ -198,6 +198,9 @@ class NET_EXPORT ProxyChain {
+@@ -173,6 +173,9 @@ class NET_EXPORT ProxyChain {
+   // for QUIC proxy chains and is not currently supported for multi-proxy
+   // chains.
+   bool is_get_to_proxy_allowed() const {
++    // 订阅核心仅在 CONNECT 隧道上接收认证，明文 HTTP 也必须先建隧道。
++    if (is_aegis_account_node() && is_single_proxy() && First().is_http())
++      return false;
+     return is_single_proxy() && (First().is_http() || First().is_https());
+   }
+ 
+@@ -198,6 +201,9 @@ class NET_EXPORT ProxyChain {
    }
    int ip_protection_chain_id() const { return ip_protection_chain_id_; }
  
@@ -19,10 +39,24 @@ index 3f3d20a68fb7bdf4f071a5f8889a16f5a756fda7..6c65779998a6f106fbc03fa404033b8a
  
    friend bool operator==(const ProxyChain&, const ProxyChain&) = default;
 diff --git a/net/proxy_resolution/proxy_host_matching_rules.cc b/net/proxy_resolution/proxy_host_matching_rules.cc
-index 569a1f231eeaede9ad4fc3bc0895b520c09a5ea5..edb360f489812b47adf837145d354a81fd7c96b9 100644
+index 569a1f231eeaede9ad4fc3bc0895b520c09a5ea5..17cf050d4dabdc17a28df392a976012e93f50b77 100644
 --- a/net/proxy_resolution/proxy_host_matching_rules.cc
 +++ b/net/proxy_resolution/proxy_host_matching_rules.cc
-@@ -70,6 +70,29 @@ bool IsIPv4MappedLoopback(const GURL& url) {
+@@ -4,9 +4,13 @@
+ 
+ #include "net/proxy_resolution/proxy_host_matching_rules.h"
+ 
++#include <algorithm>
++#include <vector>
++
+ #include "base/strings/string_tokenizer.h"
+ #include "base/strings/string_util.h"
+ #include "build/build_config.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+ #include "net/base/url_util.h"
+ #include "url/gurl.h"
+ 
+@@ -70,6 +74,137 @@ bool IsIPv4MappedLoopback(const GURL& url) {
    return ip_address.bytes()[12] == 127;
  }
  
@@ -49,13 +83,124 @@ index 569a1f231eeaede9ad4fc3bc0895b520c09a5ea5..edb360f489812b47adf837145d354a81
 +  const std::string host_;
 +};
 +
++// 自动模式用一个可经 Mojo 往返的规则保存整份快照。按动作分成有序数组，
++// 查找次数仅与主机名的标签数有关，不逐请求扫描几千条通配符。
++constexpr std::string_view kLinkPrefix = "<aegis-link-v1:";
++class LinkDomainRule final : public SchemeHostPortMatcherRule {
++ public:
++  // 门户由浏览器构造；其后的动作与域名必须整批通过校验。
++  static std::unique_ptr<LinkDomainRule> Parse(std::string_view raw) {
++    if (!raw.ends_with('>') || raw.size() > 513 * 1024)
++      return nullptr;
++    auto result = std::make_unique<LinkDomainRule>();
++    result->serialized_ = raw;
++    raw.remove_prefix(kLinkPrefix.size());
++    raw.remove_suffix(1);
++    auto sep = raw.find('|');
++    if (sep == raw.npos || !sep || sep > 253)
++      return nullptr;
++    result->portal_ = raw.substr(0, sep);
++    raw.remove_prefix(sep + 1);
++    std::string_view previous;
++    size_t count = 0;
++    while (!raw.empty()) {
++      sep = raw.find('|');
++      if (sep == raw.npos || ++count > 20000)
++        return nullptr;
++      auto entry = raw.substr(0, sep);
++      raw.remove_prefix(sep + 1);
++      if (entry <= previous || !ValidHost(entry.substr(1)))
++        return nullptr;
++      previous = entry;
++      switch (entry.front()) {
++        case '+':
++          result->proxy_.emplace_back(entry.substr(1));
++          break;
++        case '=':
++          result->exact_proxy_.emplace_back(entry.substr(1));
++          break;
++        case '-':
++          result->direct_.emplace_back(entry.substr(1));
++          break;
++        case '!':
++          result->exact_direct_.emplace_back(entry.substr(1));
++          break;
++        default:
++          return nullptr;
++      }
++    }
++    if (result->proxy_.empty() && result->exact_proxy_.empty())
++      return nullptr;
++    return result;
++  }
++
++  // reverse_bypass 下只有 kInclude 走代理。直连例外优先于所有代理规则，
++  // 门户及其子域无条件豁免，保证节点故障时仍能登录或撤回授权。
++  SchemeHostPortMatcherResult Evaluate(const GURL& url) const override {
++    using Result = SchemeHostPortMatcherResult;
++    std::string_view host =
++        base::TrimString(url.host(), ".", base::TRIM_TRAILING);
++    if (url.HostIsIPAddress() || host.size() > 253 ||
++        std::binary_search(exact_direct_.begin(), exact_direct_.end(), host))
++      return Result::kNoMatch;
++    bool match =
++        std::binary_search(exact_proxy_.begin(), exact_proxy_.end(), host);
++    while (!host.empty()) {
++      if (host == portal_ ||
++          std::binary_search(direct_.begin(), direct_.end(), host))
++        return Result::kNoMatch;
++      match = match || std::binary_search(proxy_.begin(), proxy_.end(), host);
++      auto dot = host.find('.');
++      if (dot == host.npos)
++        break;
++      host.remove_prefix(dot + 1);
++    }
++    return match ? Result::kInclude : Result::kNoMatch;
++  }
++
++  std::string ToString() const override { return serialized_; }
++
++ private:
++  // 不允许上游注入 Chromium 规则语法、IP、公共后缀或保留的本地域名。
++  static bool ValidHost(std::string_view host) {
++    if (host.size() > 253 || host.find('.') == host.npos ||
++        !base::ContainsOnlyChars(host,
++                                 "abcdefghijklmnopqrstuvwxyz0123456789.-") ||
++        registry_controlled_domains::GetDomainAndRegistry(
++            host, registry_controlled_domains::EXCLUDE_PRIVATE_REGISTRIES)
++            .empty())
++      return false;
++    while (true) {
++      auto dot = host.find('.');
++      auto part = host.substr(0, dot);
++      if (part.empty() || part.size() > 63 || part.front() == '-' ||
++          part.back() == '-')
++        return false;
++      if (dot == host.npos)
++        break;
++      host.remove_prefix(dot + 1);
++    }
++    return host.find_first_of("0123456789") == host.npos &&
++           host != "localhost" && host != "local" && host != "internal" &&
++           host != "lan" && host != "arpa" && host != "test" &&
++           host != "invalid" && host != "example" && host != "onion";
++  }
++
++  std::string serialized_;
++  std::string portal_;
++  std::vector<std::string> proxy_, direct_, exact_proxy_, exact_direct_;
++};
++
  class BypassSimpleHostnamesRule : public SchemeHostPortMatcherRule {
   public:
    BypassSimpleHostnamesRule() = default;
-@@ -119,6 +142,12 @@ std::unique_ptr<SchemeHostPortMatcherRule> ParseRule(
+@@ -119,6 +254,15 @@ std::unique_ptr<SchemeHostPortMatcherRule> ParseRule(
      return std::make_unique<SubtractImplicitBypassesRule>();
    }
  
++  if (raw.starts_with(kLinkPrefix))
++    return LinkDomainRule::Parse(raw);
++
 +  if (raw.starts_with(kAegisExactSitePrefix)) {
 +    raw.remove_prefix(kAegisExactSitePrefix.size());
 +    if (!raw.ends_with('>') || raw.size() <= 1) return nullptr;
@@ -65,7 +210,7 @@ index 569a1f231eeaede9ad4fc3bc0895b520c09a5ea5..edb360f489812b47adf837145d354a81
    return SchemeHostPortMatcherRule::FromUntrimmedRawString(raw_untrimmed);
  }
  
-@@ -215,6 +244,10 @@ bool ProxyHostMatchingRules::AddRuleFromString(std::string_view raw_untrimmed) {
+@@ -215,6 +359,10 @@ bool ProxyHostMatchingRules::AddRuleFromString(std::string_view raw_untrimmed) {
    return false;
  }
  
@@ -91,8 +236,53 @@ index 50ae59619c21bafa5ef120d972b05ecfc60fd311..3b3f114f42ee83033dbd0d47991daa31
    // Appends rules that "cancels out" the implicit bypass rules. See
    // GetRulesToSubtractImplicit() for details.
    void AddRulesToSubtractImplicit();
+diff --git a/net/proxy_resolution/proxy_host_matching_rules_unittest.cc b/net/proxy_resolution/proxy_host_matching_rules_unittest.cc
+index 1a4e1c46499c905db7dc56a438d3443c2614e37d..f13158cec063497639447570bc342182e83cbc1e 100644
+--- a/net/proxy_resolution/proxy_host_matching_rules_unittest.cc
++++ b/net/proxy_resolution/proxy_host_matching_rules_unittest.cc
+@@ -20,6 +20,40 @@
+ 
+ namespace net {
+ 
++// 经过 Mojo 等价的字符串往返后，直连例外、门户和标签边界仍必须生效。
++TEST(ProxyHostMatchingRulesTest, LinkAutomaticSnapshot) {
++  ProxyHostMatchingRules rules;
++  ASSERT_TRUE(rules.AddRuleFromString(
++      "<aegis-link-v1:link.site.com|!img.site.com|+site.com|"
++      "-dl.site.com|=exact.net|>"));
++  ProxyHostMatchingRules copy(rules);
++  const auto proxied = [&copy](const char* url) {
++    return !copy.Matches(GURL(url), true);
++  };
++  EXPECT_TRUE(proxied("https://site.com./"));
++  EXPECT_TRUE(proxied("https://foo.img.site.com/"));
++  EXPECT_TRUE(proxied("https://exact.net/"));
++  EXPECT_FALSE(proxied("https://child.exact.net/"));
++  EXPECT_FALSE(proxied("https://img.site.com/"));
++  EXPECT_FALSE(proxied("https://x.dl.site.com/"));
++  EXPECT_FALSE(proxied("https://login.link.site.com/"));
++  EXPECT_FALSE(proxied("https://notsite.com/"));
++  EXPECT_FALSE(proxied("https://site.com.other.net/"));
++  EXPECT_FALSE(proxied("http://192.168.1.1/"));
++}
++
++// 无效条目不能变成部分更新，尤其不能用公共后缀或通配符代理整个互联网。
++TEST(ProxyHostMatchingRulesTest, RejectInvalidLinkSnapshot) {
++  ProxyHostMatchingRules rules;
++  for (const char* invalid :
++       {"", "+*|", "+co.uk|", "+127.0.0.1|", "+router.local|", "+a.com|+a.com|",
++        "+a.com|+b.com/path|", "+a.com", "-a.com|"}) {
++    EXPECT_FALSE(rules.AddRuleFromString(
++        std::string("<aegis-link-v1:localhost|") + invalid + ">"));
++  }
++  EXPECT_TRUE(rules.rules().empty());
++}
++
+ namespace {
+ 
+ // Calls |rules.Matches()| for each name in |hosts| (for various URL schemes),
 diff --git a/services/network/network_service_proxy_delegate.cc b/services/network/network_service_proxy_delegate.cc
-index 1b0db936c8705879f37c19a5813cd3e16b2527b6..dfb3fd1a6ce7bd9d9ca2aa105ddf29adce79c06e 100644
+index 1b0db936c8705879f37c19a5813cd3e16b2527b6..1a54107382e57bad359cd39358eb8e46847ed0cf 100644
 --- a/services/network/network_service_proxy_delegate.cc
 +++ b/services/network/network_service_proxy_delegate.cc
 @@ -4,10 +4,14 @@
@@ -110,7 +300,20 @@ index 1b0db936c8705879f37c19a5813cd3e16b2527b6..dfb3fd1a6ce7bd9d9ca2aa105ddf29ad
  #include "base/types/expected.h"
  #include "net/base/completion_once_callback.h"
  #include "net/base/features.h"
-@@ -108,8 +112,9 @@ NetworkServiceProxyDelegate::NetworkServiceProxyDelegate(
+@@ -26,6 +30,12 @@
+ namespace network {
+ namespace {
+ 
++// 账号授权只可用于 TLS 节点或已准备的数字回环端口，绝不发给远端 HTTP 代理。
++bool IsAccountTransport(const net::ProxyServer& proxy) {
++  return proxy.is_https() ||
++         (proxy.is_http() && proxy.host_port_pair().host() == "127.0.0.1");
++}
++
+ bool ApplyProxyConfigToProxyInfo(const net::ProxyConfig::ProxyRules& rules,
+                                  const net::ProxyRetryInfoMap& proxy_retry_info,
+                                  const GURL& url,
+@@ -108,8 +118,9 @@ NetworkServiceProxyDelegate::NetworkServiceProxyDelegate(
      mojom::CustomProxyConfigPtr initial_config,
      mojo::PendingReceiver<mojom::CustomProxyConfigClient>
          config_client_receiver,
@@ -122,7 +325,7 @@ index 1b0db936c8705879f37c19a5813cd3e16b2527b6..dfb3fd1a6ce7bd9d9ca2aa105ddf29ad
        receiver_(this, std::move(config_client_receiver)) {
    // Make sure there is always a valid proxy config so we don't need to null
    // check it.
-@@ -129,6 +134,17 @@ NetworkServiceProxyDelegate::NetworkServiceProxyDelegate(
+@@ -129,6 +140,18 @@ NetworkServiceProxyDelegate::NetworkServiceProxyDelegate(
  
  NetworkServiceProxyDelegate::~NetworkServiceProxyDelegate() = default;
  
@@ -133,14 +336,15 @@ index 1b0db936c8705879f37c19a5813cd3e16b2527b6..dfb3fd1a6ce7bd9d9ca2aa105ddf29ad
 +  net::ProxyInfo route;
 +  config.rules.Apply(url, &route);
 +  if (route.is_empty() || !route.proxy_chain().is_single_proxy() ||
-+      !route.proxy_chain().First().is_https()) return std::nullopt;
++      !IsAccountTransport(route.proxy_chain().First()))
++    return std::nullopt;
 +  return route.proxy_chain().First();
 +}
 +
  void NetworkServiceProxyDelegate::OnResolveProxy(
      const GURL& url,
      const net::NetworkAnonymizationKey& network_anonymization_key,
-@@ -143,7 +159,26 @@ void NetworkServiceProxyDelegate::OnResolveProxy(
+@@ -143,7 +166,30 @@ void NetworkServiceProxyDelegate::OnResolveProxy(
    if (ApplyProxyConfigToProxyInfo(proxy_config_->rules, proxy_retry_info, url,
                                    &proxy_info)) {
      DCHECK(!proxy_info.is_empty() && !proxy_info.is_direct());
@@ -151,9 +355,13 @@ index 1b0db936c8705879f37c19a5813cd3e16b2527b6..dfb3fd1a6ce7bd9d9ca2aa105ddf29ad
 +    if (proxy_config_->connect_tunnel_headers.HasHeader(
 +            net::HttpRequestHeaders::kProxyAuthorization) &&
 +        proxy_info.proxy_chain().is_single_proxy() &&
-+        proxy_info.proxy_chain().First().is_https()) {
++        IsAccountTransport(proxy_info.proxy_chain().First())) {
 +      std::string site(base::TrimString(url.host(), ".", base::TRIM_TRAILING));
 +      const auto& proxy = proxy_info.proxy_chain().First();
++      // 整个 Profile 共享一个订阅出口。按端口和认证代次隔离连接池，
++      // 避免把浏览过的所有主机累积在内存中。TLS 站点租约仍逐站隔离。
++      if (proxy.is_http())
++        site.clear();
 +      auto found = account_tunnels_.find(site);
 +      if (found == account_tunnels_.end() || found->second.proxy != proxy) {
 +        // Reserve INT_MIN as a permanently unauthorized chain on exhaustion.
@@ -168,24 +376,33 @@ index 1b0db936c8705879f37c19a5813cd3e16b2527b6..dfb3fd1a6ce7bd9d9ca2aa105ddf29ad
    }
  }
  
-@@ -166,6 +201,16 @@ NetworkServiceProxyDelegate::OnBeforeTunnelRequest(
+@@ -166,6 +212,25 @@ NetworkServiceProxyDelegate::OnBeforeTunnelRequest(
    if (IsInProxyConfig(proxy_chain)) {
      MergeRequestHeaders(&extra_headers, proxy_config_->connect_tunnel_headers);
    }
-+  if (!proxy_chain.is_single_proxy() || !proxy_chain.First().is_https() ||
++  if (!proxy_chain.is_single_proxy() ||
++      !IsAccountTransport(proxy_chain.First()) ||
 +      !proxy_chain.is_aegis_account_node() ||
 +      proxy_chain.opaque_data() == std::numeric_limits<int>::min() ||
-+      !std::ranges::any_of(account_tunnels_, [&](const auto& entry) {
-+        return proxy_chain.opaque_data() == entry.second.id &&
-+               proxy_chain.First() == entry.second.proxy;
-+      }) ||
++      !std::ranges::any_of(account_tunnels_,
++                           [&](const auto& entry) {
++                             return proxy_chain.opaque_data() ==
++                                        entry.second.id &&
++                                    proxy_chain.First() == entry.second.proxy;
++                           }) ||
 +      extra_headers.GetHeader(net::HttpRequestHeaders::kProxyAuthorization)
-+          .value_or("").empty())
++          .value_or("")
++          .empty())
 +    extra_headers.RemoveHeader(net::HttpRequestHeaders::kProxyAuthorization);
++  // 被撤销的本地隧道或等待核心的占位连接不能发送任何请求。
++  if (proxy_chain.is_aegis_account_node() && proxy_chain.First().is_http() &&
++      !extra_headers.HasHeader(net::HttpRequestHeaders::kProxyAuthorization)) {
++    return base::unexpected(net::ERR_PROXY_CONNECTION_FAILED);
++  }
    return extra_headers;
  }
  
-@@ -193,7 +238,23 @@ void NetworkServiceProxyDelegate::OnCustomProxyConfigUpdated(
+@@ -193,7 +258,25 @@ void NetworkServiceProxyDelegate::OnCustomProxyConfigUpdated(
      mojom::CustomProxyConfigPtr proxy_config,
      OnCustomProxyConfigUpdatedCallback callback) {
    DCHECK(IsValidCustomProxyConfig(*proxy_config));
@@ -200,6 +417,8 @@ index 1b0db936c8705879f37c19a5813cd3e16b2527b6..dfb3fd1a6ce7bd9d9ca2aa105ddf29ad
 +      // Paid rules select canonical hosts on both HTTP and HTTPS. Retain
 +      // their pool IDs only while this exact site still selects its TLS node.
 +      std::erase_if(account_tunnels_, [&](const auto& entry) {
++        if (entry.first.empty())
++          return !RulesContainsProxy(proxy_config_->rules, entry.second.proxy);
 +        return AccountProxyForUrl(*proxy_config_, GURL("https://" + entry.first + "/")) !=
 +               entry.second.proxy;
 +      });
@@ -349,5 +568,3 @@ index b9567323881c927e652c1c1fa88112321f595465..bc1301aa71e7a75be786eacb089ab2cc
  TEST_F(NetworkServiceProxyDelegateTest, AddsHeadersToTunnelRequest) {
    auto config = mojom::CustomProxyConfig::New();
    config->rules.ParseFromString("https://proxy");
--- 
-2.47.1

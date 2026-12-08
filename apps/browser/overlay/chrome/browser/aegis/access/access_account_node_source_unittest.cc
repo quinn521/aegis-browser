@@ -12,6 +12,7 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/test_future.h"
+#include "base/types/expected.h"
 #include "build/build_config.h"
 #include "chrome/browser/aegis/access/access_build_channel.h"
 #include "chrome/browser/aegis/access/access_identity_generation_source.h"
@@ -228,6 +229,12 @@ class AccessAccountNodeSourceTest : public testing::Test {
           PendingUpdate{std::move(proxy_config), std::move(callback)});
     }
 
+    void OnAegisAccessPolicyPublished(
+        network::mojom::AegisAccessPolicyPublicationMetadataPtr,
+        OnAegisAccessPolicyPublishedCallback callback) override {
+      std::move(callback).Run(true);
+    }
+
     void FlushNextAck() {
       ASSERT_FALSE(updates.empty());
       auto next = std::move(updates.front());
@@ -239,6 +246,7 @@ class AccessAccountNodeSourceTest : public testing::Test {
     mojo::Receiver<network::mojom::CustomProxyConfigClient> receiver_;
   };
 
+ public:
   std::unique_ptr<AccessAccountNodeSource::CoreAdapter> CreateCore(
       scoped_refptr<AccessCoreLogStore>,
       const std::string& outbound_json) {
@@ -271,6 +279,8 @@ class AccessAccountNodeSourceTest : public testing::Test {
     staged_launched_.push_back(record);
     return std::make_unique<FakeStagedAndroidCoreAdapter>(std::move(record));
   }
+
+ protected:
 
   void SetUp() override {
     if (!CanUseAccountAccelerationForCurrentBuild()) {
@@ -481,7 +491,7 @@ TEST_F(AccessAccountNodeSourceTest,
   EXPECT_FALSE(staged_launched_[0]->activated);
   EXPECT_FALSE(source_->is_ready());
   EXPECT_EQ(source_->loopback_lease_stage_for_testing(),
-            aegis_access::AndroidLoopbackLeaseStage::kPausedReserved);
+            aegis_access::AndroidLoopbackLeaseStage::kPausedReservation);
   ASSERT_EQ(client.updates.size(), 1u);
   const auto auth_header =
       client.updates.front().config->connect_tunnel_headers.GetHeader(
@@ -559,7 +569,8 @@ TEST_F(AccessAccountNodeSourceTest,
             staged_launched_[0]->port);
   const auto tunnel1 = delegate1->OnBeforeTunnelRequest(
       resolved1.proxy_chain(), 0,
-      base::BindOnce([](const net::HttpRequestHeaders&) {}));
+      base::BindOnce(
+          [](base::expected<net::HttpRequestHeaders, net::Error>) {}));
   ASSERT_TRUE(tunnel1.has_value());
   EXPECT_EQ(tunnel1->GetHeader(net::HttpRequestHeaders::kProxyAuthorization),
             *old_header);
@@ -592,16 +603,26 @@ TEST_F(AccessAccountNodeSourceTest,
     EXPECT_EQ(target_route.proxy_chain().First().GetPort(), 1u);
     const auto tunnel = delegate2->OnBeforeTunnelRequest(
         target_route.proxy_chain(), 0,
-        base::BindOnce([](const net::HttpRequestHeaders&) {}));
+        base::BindOnce(
+            [](base::expected<net::HttpRequestHeaders, net::Error>) {}));
     ASSERT_FALSE(tunnel.has_value());
     EXPECT_EQ(tunnel.error(), net::ERR_PROXY_CONNECTION_FAILED);
 
     net::ProxyInfo portal_route;
-    portal_route.UseNamedProxy("http://native.example:3128");
+    portal_route.UseDirect();
     delegate2->OnResolveProxy(GURL(AEGIS_LINK_PORTAL_ORIGIN),
                               net::NetworkAnonymizationKey(), "GET",
                               net::ProxyRetryInfoMap(), &portal_route);
     EXPECT_TRUE(portal_route.is_direct());
+
+    net::ProxyInfo enterprise_route;
+    enterprise_route.UseNamedProxy("http://enterprise.example:3128");
+    delegate2->OnResolveProxy(GURL("https://target.example/"),
+                              net::NetworkAnonymizationKey(), "GET",
+                              net::ProxyRetryInfoMap(), &enterprise_route);
+    ASSERT_FALSE(enterprise_route.is_direct());
+    EXPECT_EQ(enterprise_route.proxy_chain().First().GetHost(),
+              "enterprise.example");
   };
 
   check_fenced_replacement();
@@ -637,7 +658,8 @@ TEST_F(AccessAccountNodeSourceTest,
             staged_launched_[1]->port);
   const auto tunnel2 = delegate2->OnBeforeTunnelRequest(
       resolved2.proxy_chain(), 0,
-      base::BindOnce([](const net::HttpRequestHeaders&) {}));
+      base::BindOnce(
+          [](base::expected<net::HttpRequestHeaders, net::Error>) {}));
   ASSERT_TRUE(tunnel2.has_value());
   EXPECT_EQ(tunnel2->GetHeader(net::HttpRequestHeaders::kProxyAuthorization),
             *new_header);
@@ -693,16 +715,26 @@ TEST_F(AccessAccountNodeSourceTest,
   EXPECT_EQ(blocked_route.proxy_chain().First().GetPort(), 1u);
   const auto blocked_tunnel = cold_delegate->OnBeforeTunnelRequest(
       blocked_route.proxy_chain(), 0,
-      base::BindOnce([](const net::HttpRequestHeaders&) {}));
+      base::BindOnce(
+          [](base::expected<net::HttpRequestHeaders, net::Error>) {}));
   ASSERT_FALSE(blocked_tunnel.has_value());
   EXPECT_EQ(blocked_tunnel.error(), net::ERR_PROXY_CONNECTION_FAILED);
 
   net::ProxyInfo portal_route;
-  portal_route.UseNamedProxy("http://native.example:3128");
+  portal_route.UseDirect();
   cold_delegate->OnResolveProxy(GURL(AEGIS_LINK_PORTAL_ORIGIN),
                                 net::NetworkAnonymizationKey(), "GET",
                                 net::ProxyRetryInfoMap(), &portal_route);
   EXPECT_TRUE(portal_route.is_direct());
+
+  net::ProxyInfo enterprise_route;
+  enterprise_route.UseNamedProxy("http://enterprise.example:3128");
+  cold_delegate->OnResolveProxy(GURL("https://target.example/"),
+                                net::NetworkAnonymizationKey(), "GET",
+                                net::ProxyRetryInfoMap(), &enterprise_route);
+  ASSERT_FALSE(enterprise_route.is_direct());
+  EXPECT_EQ(enterprise_route.proxy_chain().First().GetHost(),
+            "enterprise.example");
 
   // Catalog recovery lifts the fence into an active authenticated loopback.
   const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
@@ -726,7 +758,8 @@ TEST_F(AccessAccountNodeSourceTest,
             staged_launched_[0]->port);
   const auto live_tunnel = cold_delegate->OnBeforeTunnelRequest(
       live_route.proxy_chain(), 0,
-      base::BindOnce([](const net::HttpRequestHeaders&) {}));
+      base::BindOnce(
+          [](base::expected<net::HttpRequestHeaders, net::Error>) {}));
   ASSERT_TRUE(live_tunnel.has_value());
   EXPECT_TRUE(
       live_tunnel->HasHeader(net::HttpRequestHeaders::kProxyAuthorization));

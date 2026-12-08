@@ -200,6 +200,10 @@ TEST_F(AccessAndroidCoreManagerTest,
   manager.Verify(verified.GetCallback());
   EXPECT_TRUE(verified.Get().ready);
 
+  base::test::TestFuture<AccessAndroidLoopbackReady> verified_again;
+  manager.Verify(verified_again.GetCallback());
+  EXPECT_TRUE(verified_again.Get().ready);
+
   base::test::TestFuture<void> revoked;
   manager.RevokeForwarding(revoked.GetCallback());
   EXPECT_TRUE(revoked.Wait());

@@ -11,6 +11,7 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/no_destructor.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/string_number_conversions.h"
@@ -26,7 +27,7 @@
 #include "components/aegis_access/access_android_loopback_lease.h"
 #include "net/base/load_flags.h"
 #include "net/base/net_errors.h"
-#include "net/handles/network_handle.h"
+#include "net/base/network_handle.h"
 #include "net/proxy_resolution/proxy_config.h"
 #include "net/proxy_resolution/proxy_config_service_fixed.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
@@ -34,6 +35,7 @@
 #include "net/url_request/url_request_context.h"
 #include "net/url_request/url_request_context_builder.h"
 #include "openssl/bio.h"
+#include "openssl/err.h"
 #include "openssl/mem.h"
 #include "openssl/ssl.h"
 #include "url/gurl.h"
@@ -69,7 +71,8 @@ constexpr auto kCanaryAnnotation = net::DefineNetworkTrafficAnnotation(
 
 struct ApiRegistry {
   base::Lock lock;
-  const AegisAndroidCoreApi* override_for_testing GUARDED_BY(lock) = nullptr;
+  raw_ptr<const AegisAndroidCoreApi> override_for_testing GUARDED_BY(lock) =
+      nullptr;
 };
 
 ApiRegistry& GetApiRegistry() {
@@ -79,7 +82,7 @@ ApiRegistry& GetApiRegistry() {
 
 #if BUILDFLAG(IS_ANDROID)
 const AegisAndroidCoreApi* LoadProductionAndroidCoreApi() {
-  static base::NoDestructor<AegisAndroidCoreApi> api([] {
+  static const AegisAndroidCoreApi api = [] {
     AegisAndroidCoreApi loaded;
     void* handle = dlopen("libaegis_android_access_core.so", RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
@@ -112,8 +115,8 @@ const AegisAndroidCoreApi* LoadProductionAndroidCoreApi() {
     loaded.destroy = reinterpret_cast<int (*)(uint64_t)>(
         dlsym(handle, "AegisAndroidCoreDestroy"));
     return loaded;
-  }());
-  return api->IsComplete() ? api.get() : nullptr;
+  }();
+  return api.IsComplete() ? &api : nullptr;
 }
 #endif
 
@@ -133,6 +136,8 @@ const AegisAndroidCoreApi* ResolveAndroidCoreApi() {
 #endif
 }
 
+constexpr int kMaxAndroidCoreTransfer = 64 * 1024;
+
 struct CoreBioStream {
   AegisAndroidCoreApi api;
   uint64_t core_id = 0;
@@ -147,12 +152,13 @@ int CoreBioWrite(BIO* bio, const char* data, int len) {
   if (len == 0) {
     return 0;
   }
+  const int chunk = std::min(len, kMaxAndroidCoreTransfer);
   const int rc =
-      stream->api.write(stream->core_id, stream->stream_id, data, len);
+      stream->api.write(stream->core_id, stream->stream_id, data, chunk);
   if (rc != 0) {
     return -1;
   }
-  return len;
+  return chunk;
 }
 
 int CoreBioRead(BIO* bio, char* data, int len) {
@@ -163,8 +169,9 @@ int CoreBioRead(BIO* bio, char* data, int len) {
   if (len == 0) {
     return 0;
   }
+  const int chunk = std::min(len, kMaxAndroidCoreTransfer);
   const int rc =
-      stream->api.read(stream->core_id, stream->stream_id, data, len);
+      stream->api.read(stream->core_id, stream->stream_id, data, chunk);
   return rc < 0 ? -1 : rc;
 }
 
@@ -207,15 +214,16 @@ bool RunDirectCoreCanarySync(AegisAndroidCoreApi api, uint64_t core_id) {
                                 "/system/etc/security/cacerts");
 #endif
   SSL_CTX_set_default_verify_paths(ctx.get());
+  ERR_clear_error();
   SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
 
+  CoreBioStream bio_state{api, core_id, stream_id};
   bssl::UniquePtr<SSL> ssl(SSL_new(ctx.get()));
   if (!ssl || SSL_set_tlsext_host_name(ssl.get(), kCanaryHost) != 1 ||
       SSL_set1_host(ssl.get(), kCanaryHost) != 1) {
     return false;
   }
 
-  CoreBioStream bio_state{api, core_id, stream_id};
   bssl::UniquePtr<BIO> bio(BIO_new(GetCoreBioMethod()));
   if (!bio) {
     return false;
@@ -371,12 +379,11 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
                    base::BindOnce(&Worker::OnUpstreamCheckTimeout,
                                   weak_factory_.GetWeakPtr(), generation_));
     base::ThreadPool::PostTaskAndReplyWithResult(
-        FROM_HERE, {base::MayBlock(), base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+        FROM_HERE,
+        {base::MayBlock(), base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
         base::BindOnce(&RunDirectCoreCanarySync, *api_, core_id_),
-        base::BindPostTask(
-            base::SequencedTaskRunner::GetCurrentDefault(),
-            base::BindOnce(&Worker::OnAsyncUpstreamCheckFinished,
-                           weak_factory_.GetWeakPtr(), generation_)));
+        base::BindOnce(&Worker::OnAsyncUpstreamCheckFinished,
+                       weak_factory_.GetWeakPtr(), generation_));
   }
 
   void Activate(base::TimeDelta remaining_lease,
@@ -429,7 +436,11 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
     }
 
     verify_completion_ = std::move(completion);
-    if (!context_) {
+    // Reset the probe URLRequestContext on every Verify() so cached proxy
+    // HttpAuthCache entries cannot bypass the 407 -> Basic auth check.
+    request_.reset();
+    context_.reset();
+    {
       net::ProxyConfig proxy;
       proxy.proxy_rules().ParseFromString("http://127.0.0.1:" +
                                           base::NumberToString(port_));

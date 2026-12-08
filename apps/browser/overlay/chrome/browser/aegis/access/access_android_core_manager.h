@@ -14,10 +14,11 @@
 #include <string>
 
 #include "base/functional/callback.h"
+#include "base/memory/raw_ptr.h"
 #include "base/threading/sequence_bound.h"
 #include "base/threading/thread.h"
 #include "base/time/time.h"
-#include "components/aegis_access/access_route_types.h"
+#include "components/aegis_access/access_proxy_route_adapter.h"
 #include "net/base/auth.h"
 
 namespace aegis::access {
@@ -65,7 +66,7 @@ class ScopedAndroidCoreApiForTesting {
       const ScopedAndroidCoreApiForTesting&) = delete;
 
  private:
-  const AegisAndroidCoreApi* previous_ = nullptr;
+  raw_ptr<const AegisAndroidCoreApi> previous_ = nullptr;
 };
 
 struct AccessAndroidLoopbackReady {

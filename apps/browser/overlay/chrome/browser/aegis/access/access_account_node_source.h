@@ -218,6 +218,7 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data {
   bool preparing_ = false;
   bool core_ready_ = false;
   bool continuous_demand_ = false;
+  bool rebind_demand_pending_ = false;
   bool health_probe_in_flight_ = false;
   bool destroying_ = false;
 

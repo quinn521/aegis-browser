@@ -1,19 +1,19 @@
-From 53cf976e79bbf6c6b307684cd077a340884e9ccc Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Aegis Authors <noreply@gcsa.com>
-Date: Tue, 8 Dec 2026 19:25:44 +0800
-Subject: [PATCH] feat(access-android): add A-2 account node source and
+Date: Wed, 9 Dec 2026 02:18:53 +0800
+Subject: [PATCH] feat(access-android): add A-2 managed account node source and
  authenticated loopback
 
 ---
  chrome/browser/aegis/BUILD.gn                 |   6 +-
  chrome/browser/aegis/access/BUILD.gn          | 118 ++-
- .../access/access_account_node_source.cc      | 624 +++++++++++++--
- .../aegis/access/access_account_node_source.h |  58 +-
- .../access_account_node_source_unittest.cc    | 502 +++++++++++-
- .../access/access_android_core_manager.cc     | 731 ++++++++++++++++++
- .../access/access_android_core_manager.h      | 132 ++++
- .../access_android_core_manager_unittest.cc   | 245 ++++++
- .../access_network_context_transport.cc       | 352 ++++++++-
+ .../access/access_account_node_source.cc      | 639 +++++++++++++--
+ .../aegis/access/access_account_node_source.h |  59 +-
+ .../access_account_node_source_unittest.cc    | 535 ++++++++++++-
+ .../access/access_android_core_manager.cc     | 742 ++++++++++++++++++
+ .../access/access_android_core_manager.h      | 133 ++++
+ .../access_android_core_manager_unittest.cc   | 249 ++++++
+ .../access_network_context_transport.cc       | 362 ++++++++-
  .../access/access_network_context_transport.h |  39 +-
  chrome/browser/aegis/aegis_prefs.cc           |   1 +
  chrome/browser/aegis/aegis_service.cc         |   6 +
@@ -25,7 +25,7 @@ Subject: [PATCH] feat(access-android): add A-2 account node source and
  .../access_android_loopback_lease.h           | 139 ++++
  .../access_android_loopback_lease_test.cc     | 223 ++++++
  components/aegis_access/access_sources.json   |  11 +
- 20 files changed, 3353 insertions(+), 138 deletions(-)
+ 20 files changed, 3428 insertions(+), 138 deletions(-)
  create mode 100644 chrome/browser/aegis/access/access_android_core_manager.cc
  create mode 100644 chrome/browser/aegis/access/access_android_core_manager.h
  create mode 100644 chrome/browser/aegis/access/access_android_core_manager_unittest.cc
@@ -220,7 +220,7 @@ index 658697a668bef4754180abd7f493c37a1c7adbbf..50c6f7735a06767e0d04ff80693245ea
  }
  
 diff --git a/chrome/browser/aegis/access/access_account_node_source.cc b/chrome/browser/aegis/access/access_account_node_source.cc
-index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd084c71c015 100644
+index 594c4630bcfc96555643c4914273d8e38d9872e8..5e70217b02a7b8d71451adfb09d55e66815670dc 100644
 --- a/chrome/browser/aegis/access/access_account_node_source.cc
 +++ b/chrome/browser/aegis/access/access_account_node_source.cc
 @@ -1,18 +1,26 @@
@@ -404,7 +404,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
    FenceAndRetireCurrentCore(/*publish_unavailable=*/false);
    SettleAllWaiters({.error = "Account proxy source is shutting down."},
                     /*request_ready=*/false);
-@@ -167,16 +273,97 @@ bool AccessAccountNodeSource::HasAcknowledgedEndpoint(
+@@ -167,16 +273,101 @@ bool AccessAccountNodeSource::HasAcknowledgedEndpoint(
      return false;
    }
    auto* transport = AccessNetworkContextTransport::Get(profile_);
@@ -443,15 +443,19 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
 +    const bool had_active_or_waiters =
 +        core_ != nullptr || preparing_ || !publication_waiters_.empty() ||
 +        !request_waiters_.empty();
++    if (had_active_or_waiters) {
++      rebind_demand_pending_ = true;
++    }
 +    // Never reuse old loopback credentials or ports across a NetworkService
 +    // disconnect/restart. Immediately revoke & retire the active core.
 +    FenceAndRetireCurrentCore(/*publish_unavailable=*/true);
 +    state_observers_.Notify(/*purge_account_state=*/false);
 +    auto* transport = AccessNetworkContextTransport::Get(profile_);
-+    if ((continuous_demand_ || had_active_or_waiters) &&
++    if ((continuous_demand_ || rebind_demand_pending_) &&
 +        transport && transport->HasDefaultPartitionClients() &&
 +        !scheduler_.account_id().empty() &&
 +        scheduler_.active_node().has_value() && !preparing_ && !core_ready_) {
++      rebind_demand_pending_ = false;
 +      StartPrepareSelectedNode();
 +    }
 +    return;
@@ -462,8 +466,8 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
 +    bound_owner_ =
 +        transport->OwnerForPartition(AccessChannelForCurrentBuild(), {});
 +  }
-+  if ((continuous_demand_ || !publication_waiters_.empty() ||
-+       !request_waiters_.empty()) &&
++  if ((continuous_demand_ || rebind_demand_pending_ ||
++       !publication_waiters_.empty() || !request_waiters_.empty()) &&
 +      !scheduler_.account_id().empty() &&
 +      scheduler_.active_node().has_value() && !preparing_ && !core_ready_) {
 +    StartPrepareSelectedNode();
@@ -506,22 +510,31 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
  void AccessAccountNodeSource::ApplyCatalogSnapshot(
      aegis::link::AccountCatalogSnapshot snapshot) {
    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-@@ -198,8 +385,31 @@ void AccessAccountNodeSource::ApplyTransition(
+@@ -198,8 +389,41 @@ void AccessAccountNodeSource::ApplyTransition(
      return;
    }
  
 +  const bool is_signed_out =
 +      transition.state == aegis_access::AccountNodeSchedulerState::kSignedOut;
++  if (transition.purge_account_state) {
++    rebind_demand_pending_ = false;
++  }
 +#if BUILDFLAG(IS_ANDROID)
-+  if (transition.purge_account_state && !transition.account_switched) {
-+    continuous_demand_ = false;
++  if (transition.purge_account_state) {
 +    if (auto* prefs = profile_->GetPrefs()) {
-+      if (prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)) {
-+        prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "manual");
-+      }
 +      if (prefs->FindPreference(aegis::prefs::kWebsiteAcceleratedSites)) {
 +        prefs->ClearPref(aegis::prefs::kWebsiteAcceleratedSites);
 +      }
++      if (prefs->FindPreference(aegis::prefs::kWebsiteOriginalConnectionSites)) {
++        prefs->ClearPref(aegis::prefs::kWebsiteOriginalConnectionSites);
++      }
++      if (!transition.account_switched &&
++          prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)) {
++        prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "manual");
++      }
++    }
++    if (!transition.account_switched) {
++      continuous_demand_ = false;
 +    }
 +  }
 +#endif
@@ -533,13 +546,14 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
 +  } else if (is_signed_out) {
 +#if BUILDFLAG(IS_ANDROID)
 +    if (auto* transport = AccessNetworkContextTransport::Get(profile_)) {
-+      transport->SetSubscriptionConfig(nullptr, base::DoNothing());
++      transport->ClearOrFenceAccountLoopbackWithAck(
++          /*publish_unavailable=*/false, base::DoNothing());
 +    }
 +#endif
    }
  
    CommitAccountIdentityIfNeeded(transition.account_id);
-@@ -224,11 +434,7 @@ void AccessAccountNodeSource::ApplyTransition(
+@@ -224,11 +448,7 @@ void AccessAccountNodeSource::ApplyTransition(
      return;
    }
  
@@ -552,7 +566,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
  
    if (continuous_demand_ || had_active_demand ||
        !publication_waiters_.empty() || !request_waiters_.empty()) {
-@@ -274,7 +480,9 @@ void AccessAccountNodeSource::CommitAccountIdentityIfNeeded(
+@@ -274,7 +494,9 @@ void AccessAccountNodeSource::CommitAccountIdentityIfNeeded(
  }
  
  void AccessAccountNodeSource::FenceAndRetireCurrentCore(
@@ -563,7 +577,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
    health_timer_.Stop();
    preparing_ = false;
    core_ready_ = false;
-@@ -287,21 +495,94 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
+@@ -287,21 +509,94 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
          {.error = "The active account proxy node was retired."});
    }
  
@@ -669,7 +683,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
  }
  
  void AccessAccountNodeSource::EnsureReadyForPublication(
-@@ -332,6 +613,34 @@ void AccessAccountNodeSource::EnsureReadyForPublication(
+@@ -332,6 +627,34 @@ void AccessAccountNodeSource::EnsureReadyForPublication(
        active_credentials_.has_value() && active_port_ != 0) {
      const auto endpoint = transport->PreparedProxyForGroup(
          owner, std::string(aegis_access::kAccountManagedProxyGroupId));
@@ -704,7 +718,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
      auto* runtime = AccessPublishedRequestRuntime::Get(profile_);
      const auto common =
          runtime ? runtime->CaptureCommonGenerationTupleOnUiThread(owner)
-@@ -353,12 +662,12 @@ void AccessAccountNodeSource::EnsureReadyForPublication(
+@@ -353,12 +676,12 @@ void AccessAccountNodeSource::EnsureReadyForPublication(
        return;
      }
      if (RegisterPreparedEndpoint(
@@ -723,7 +737,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
        std::move(completion)
            .Run({.ready = true,
                  .port = active_port_,
-@@ -367,6 +676,7 @@ void AccessAccountNodeSource::EnsureReadyForPublication(
+@@ -367,6 +690,7 @@ void AccessAccountNodeSource::EnsureReadyForPublication(
                  .transport = aegis_access::RegisteredProxyTransport::kHttp});
        return;
      }
@@ -731,7 +745,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
    }
  
    if (scheduler_.state() ==
-@@ -409,6 +719,17 @@ void AccessAccountNodeSource::EnsureReadyForRequest(
+@@ -409,6 +733,17 @@ void AccessAccountNodeSource::EnsureReadyForRequest(
      scheduler_.BeginDemandCycle();
    }
  
@@ -749,7 +763,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
    auto* runtime = AccessPublishedRequestRuntime::Get(profile_);
    const auto common =
        runtime ? runtime->CaptureCommonGenerationTupleOnUiThread(owner)
-@@ -427,12 +748,12 @@ void AccessAccountNodeSource::EnsureReadyForRequest(
+@@ -427,12 +762,12 @@ void AccessAccountNodeSource::EnsureReadyForRequest(
      }
      if (active_credentials_.has_value() && active_port_ != 0 &&
          RegisterPreparedEndpoint(
@@ -768,7 +782,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
        request_waiters_.push_back(std::move(completion));
        PublishCurrentPolicyIfPresent(
            owner,
-@@ -442,6 +763,7 @@ void AccessAccountNodeSource::EnsureReadyForRequest(
+@@ -442,6 +777,7 @@ void AccessAccountNodeSource::EnsureReadyForRequest(
        return;
      }
    }
@@ -776,7 +790,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
  
    if (scheduler_.state() ==
        aegis_access::AccountNodeSchedulerState::kWaitingForCatalog) {
-@@ -477,23 +799,30 @@ void AccessAccountNodeSource::StartPrepareSelectedNode() {
+@@ -477,23 +813,31 @@ void AccessAccountNodeSource::StartPrepareSelectedNode() {
    if (preparing_ || !scheduler_.active_node().has_value()) {
      return;
    }
@@ -801,6 +815,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
 +    return;
 +  }
 +#endif
++  rebind_demand_pending_ = false;
 +  lease_renewal_timer_.Stop();
    health_timer_.Stop();
    core_ready_ = false;
@@ -812,7 +827,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
    auto* runtime = AccessPublishedRequestRuntime::GetOrCreate(profile_);
    if (!runtime ||
        !runtime->CaptureCommonGenerationTupleOnUiThread(*bound_owner_)) {
-@@ -510,12 +839,12 @@ void AccessAccountNodeSource::StartPrepareSelectedNode() {
+@@ -510,12 +854,12 @@ void AccessAccountNodeSource::StartPrepareSelectedNode() {
                         weak_factory_.GetWeakPtr(), epoch));
      return;
    }
@@ -828,7 +843,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
    if (epoch != scheduler_.schedule_epoch() || !preparing_) {
      return;
-@@ -531,6 +860,15 @@ void AccessAccountNodeSource::OnCoordinatorRestoredForPrepare(
+@@ -531,6 +875,15 @@ void AccessAccountNodeSource::OnCoordinatorRestoredForPrepare(
  }
  
  void AccessAccountNodeSource::LaunchSelectedNodeCore(uint64_t epoch) {
@@ -844,7 +859,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
    const std::string outbound_json = scheduler_.active_node()->outbound_json;
    core_ = core_factory_.Run(log_store_, outbound_json);
    if (!core_) {
-@@ -539,28 +877,142 @@ void AccessAccountNodeSource::LaunchSelectedNodeCore(uint64_t epoch) {
+@@ -539,28 +892,142 @@ void AccessAccountNodeSource::LaunchSelectedNodeCore(uint64_t epoch) {
      ApplyTransition(next, /*had_active_demand=*/true);
      return;
    }
@@ -994,7 +1009,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
    active_registration_id_ = result.registration_id;
    active_port_ = result.port;
    active_credentials_ = result.local_credentials;
-@@ -574,6 +1026,15 @@ void AccessAccountNodeSource::OnCorePrepared(uint64_t epoch,
+@@ -574,6 +1041,15 @@ void AccessAccountNodeSource::OnCorePrepared(uint64_t epoch,
      std::move(callback).Run(result);
    }
  
@@ -1010,7 +1025,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
    if (!request_waiters_.empty()) {
      PublishCurrentPolicyIfPresent(
          *bound_owner_,
-@@ -586,25 +1047,47 @@ void AccessAccountNodeSource::OnCorePrepared(uint64_t epoch,
+@@ -586,25 +1062,47 @@ void AccessAccountNodeSource::OnCorePrepared(uint64_t epoch,
    }
  }
  
@@ -1034,14 +1049,14 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
 -  if (!transport || !runtime || !selections ||
 -      !transport->OwnsConfiguredPartition(owner)) {
 +  if (!transport || !selections || !transport->OwnsConfiguredPartition(owner)) {
-+    return false;
-+  }
+     return false;
+   }
 +#if BUILDFLAG(IS_ANDROID)
 +  auto* identity = AccessIdentityGenerationSource::GetOrCreate(profile_);
 +  const uint64_t id_gen = identity ? identity->identity_generation() : 0;
 +  if (id_gen == 0 || prep_network_epoch == 0) {
-     return false;
-   }
++    return false;
++  }
 +  aegis_access::GenerationTuple common{1, id_gen, 0, prep_network_epoch, 1};
 +#else
 +  (void)prep_network_epoch;
@@ -1063,7 +1078,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
    const std::string group(aegis_access::kAccountManagedProxyGroupId);
    const auto* old = selections->binding_for_group(group);
    const bool same = old && old->endpoint_id == result.registration_id;
-@@ -621,19 +1104,25 @@ bool AccessAccountNodeSource::RegisterPreparedEndpoint(
+@@ -621,19 +1119,25 @@ bool AccessAccountNodeSource::RegisterPreparedEndpoint(
            aegis_access::ProxySelectionGenerationCommitStatus::kUnchanged) {
      return false;
    }
@@ -1095,7 +1110,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
    auto* transport = AccessNetworkContextTransport::Get(profile_);
    auto* runtime = AccessPublishedRequestRuntime::Get(profile_);
    const auto* policy =
-@@ -654,6 +1143,7 @@ void AccessAccountNodeSource::PublishCurrentPolicyIfPresent(
+@@ -654,6 +1158,7 @@ void AccessAccountNodeSource::PublishCurrentPolicyIfPresent(
      return;
    }
    transport->PublishPrivatePolicy(*policy, *common, std::move(completion));
@@ -1103,7 +1118,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
  }
  
  void AccessAccountNodeSource::OnRequestPolicyPublished(
-@@ -764,6 +1254,16 @@ void AccessAccountNodeSource::SetHealthIntervalsForTesting(
+@@ -764,6 +1269,16 @@ void AccessAccountNodeSource::SetHealthIntervalsForTesting(
    retry_health_interval_ = retry_interval;
  }
  
@@ -1121,7 +1136,7 @@ index 594c4630bcfc96555643c4914273d8e38d9872e8..b1532f7a93a0b54a5fbd5af35bc5bd08
      aegis::link::AccountCatalogSnapshot snapshot) {
    ApplyCatalogSnapshot(std::move(snapshot));
 diff --git a/chrome/browser/aegis/access/access_account_node_source.h b/chrome/browser/aegis/access/access_account_node_source.h
-index 7f5d723ef03c76390ad8f70dcf0f773b6e7ea674..3cc553e7d8dc111ea47886bf29d6fe1230a9ccb9 100644
+index 7f5d723ef03c76390ad8f70dcf0f773b6e7ea674..58bbc61b28d3dd7abdb4ea783a958a42c183be04 100644
 --- a/chrome/browser/aegis/access/access_account_node_source.h
 +++ b/chrome/browser/aegis/access/access_account_node_source.h
 @@ -19,10 +19,17 @@
@@ -1232,7 +1247,7 @@ index 7f5d723ef03c76390ad8f70dcf0f773b6e7ea674..3cc553e7d8dc111ea47886bf29d6fe12
                                  const AccessLocalCoreReady& result);
    void PublishCurrentPolicyIfPresent(const aegis_access::OwnershipKey& owner,
                                       base::OnceCallback<void(bool)> completion);
-@@ -156,22 +203,29 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data {
+@@ -156,22 +203,30 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data {
    scoped_refptr<AccessCoreLogStore> log_store_;
    CoreFactory core_factory_;
    base::CallbackListSubscription catalog_subscription_;
@@ -1251,6 +1266,7 @@ index 7f5d723ef03c76390ad8f70dcf0f773b6e7ea674..3cc553e7d8dc111ea47886bf29d6fe12
    bool preparing_ = false;
    bool core_ready_ = false;
    bool continuous_demand_ = false;
++  bool rebind_demand_pending_ = false;
    bool health_probe_in_flight_ = false;
 +  bool destroying_ = false;
  
@@ -1263,15 +1279,16 @@ index 7f5d723ef03c76390ad8f70dcf0f773b6e7ea674..3cc553e7d8dc111ea47886bf29d6fe12
    std::vector<base::OnceCallback<void(AccessLocalCoreReady)>>
        publication_waiters_;
 diff --git a/chrome/browser/aegis/access/access_account_node_source_unittest.cc b/chrome/browser/aegis/access/access_account_node_source_unittest.cc
-index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..6a7a3db60997358f378b2fdad2943d9349247987 100644
+index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..0f181adc843136d4430f69d60757cf6e2f3b4642 100644
 --- a/chrome/browser/aegis/access/access_account_node_source_unittest.cc
 +++ b/chrome/browser/aegis/access/access_account_node_source_unittest.cc
-@@ -10,22 +10,40 @@
+@@ -10,22 +10,41 @@
  #include "base/files/scoped_temp_dir.h"
  #include "base/functional/bind.h"
  #include "base/strings/string_number_conversions.h"
 +#include "base/strings/utf_string_conversions.h"
  #include "base/test/test_future.h"
++#include "base/types/expected.h"
 +#include "build/build_config.h"
  #include "chrome/browser/aegis/access/access_build_channel.h"
  #include "chrome/browser/aegis/access/access_identity_generation_source.h"
@@ -1307,7 +1324,7 @@ index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..6a7a3db60997358f378b2fdad2943d93
  
  namespace aegis::access {
  namespace {
-@@ -119,10 +137,147 @@ class FakeAccountCoreAdapter final
+@@ -119,10 +138,156 @@ class FakeAccountCoreAdapter final
  
  class AccessAccountNodeSourceTest : public testing::Test {
   protected:
@@ -1402,6 +1419,12 @@ index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..6a7a3db60997358f378b2fdad2943d93
 +          PendingUpdate{std::move(proxy_config), std::move(callback)});
 +    }
 +
++    void OnAegisAccessPolicyPublished(
++        network::mojom::AegisAccessPolicyPublicationMetadataPtr,
++        OnAegisAccessPolicyPublishedCallback callback) override {
++      std::move(callback).Run(true);
++    }
++
 +    void FlushNextAck() {
 +      ASSERT_FALSE(updates.empty());
 +      auto next = std::move(updates.front());
@@ -1413,6 +1436,7 @@ index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..6a7a3db60997358f378b2fdad2943d93
 +    mojo::Receiver<network::mojom::CustomProxyConfigClient> receiver_;
 +  };
 +
++ public:
 +  std::unique_ptr<AccessAccountNodeSource::CoreAdapter> CreateCore(
 +      scoped_refptr<AccessCoreLogStore>,
 +      const std::string& outbound_json) {
@@ -1446,6 +1470,8 @@ index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..6a7a3db60997358f378b2fdad2943d93
 +    return std::make_unique<FakeStagedAndroidCoreAdapter>(std::move(record));
 +  }
 +
++ protected:
++
    void SetUp() override {
      if (!CanUseAccountAccelerationForCurrentBuild()) {
        GTEST_SKIP() << "Account acceleration is disabled on Release/Stable.";
@@ -1455,7 +1481,7 @@ index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..6a7a3db60997358f378b2fdad2943d93
      ASSERT_TRUE(temp_dir_.CreateUniqueTempDir());
      profile_ =
          TestingProfile::Builder()
-@@ -141,9 +296,8 @@ class AccessAccountNodeSourceTest : public testing::Test {
+@@ -141,9 +306,8 @@ class AccessAccountNodeSourceTest : public testing::Test {
                                    ProxyConfigDictionary::CreateDirect());
      environment_.RunUntilIdle();
  
@@ -1466,7 +1492,7 @@ index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..6a7a3db60997358f378b2fdad2943d93
      transport_ = AccessNetworkContextTransport::Get(profile_.get());
      ASSERT_TRUE(transport_);
      const auto owner =
-@@ -151,11 +305,13 @@ class AccessAccountNodeSourceTest : public testing::Test {
+@@ -151,11 +315,13 @@ class AccessAccountNodeSourceTest : public testing::Test {
      ASSERT_TRUE(owner.has_value());
      owner_ = *owner;
  
@@ -1480,7 +1506,7 @@ index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..6a7a3db60997358f378b2fdad2943d93
  
      source_ = AccessAccountNodeSource::GetOrCreate(profile_.get());
      ASSERT_TRUE(source_);
-@@ -164,30 +320,18 @@ class AccessAccountNodeSourceTest : public testing::Test {
+@@ -164,30 +330,18 @@ class AccessAccountNodeSourceTest : public testing::Test {
          &AccessAccountNodeSourceTest::CreateCore, base::Unretained(this)));
    }
  
@@ -1515,7 +1541,7 @@ index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..6a7a3db60997358f378b2fdad2943d93
  };
  
  TEST_F(AccessAccountNodeSourceTest,
-@@ -311,5 +455,327 @@ TEST_F(AccessAccountNodeSourceTest,
+@@ -311,5 +465,350 @@ TEST_F(AccessAccountNodeSourceTest,
                     .has_value());
  }
  
@@ -1545,7 +1571,7 @@ index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..6a7a3db60997358f378b2fdad2943d93
 +  EXPECT_FALSE(staged_launched_[0]->activated);
 +  EXPECT_FALSE(source_->is_ready());
 +  EXPECT_EQ(source_->loopback_lease_stage_for_testing(),
-+            aegis_access::AndroidLoopbackLeaseStage::kPausedReserved);
++            aegis_access::AndroidLoopbackLeaseStage::kPausedReservation);
 +  ASSERT_EQ(client.updates.size(), 1u);
 +  const auto auth_header =
 +      client.updates.front().config->connect_tunnel_headers.GetHeader(
@@ -1623,7 +1649,8 @@ index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..6a7a3db60997358f378b2fdad2943d93
 +            staged_launched_[0]->port);
 +  const auto tunnel1 = delegate1->OnBeforeTunnelRequest(
 +      resolved1.proxy_chain(), 0,
-+      base::BindOnce([](const net::HttpRequestHeaders&) {}));
++      base::BindOnce(
++          [](base::expected<net::HttpRequestHeaders, net::Error>) {}));
 +  ASSERT_TRUE(tunnel1.has_value());
 +  EXPECT_EQ(tunnel1->GetHeader(net::HttpRequestHeaders::kProxyAuthorization),
 +            *old_header);
@@ -1656,16 +1683,26 @@ index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..6a7a3db60997358f378b2fdad2943d93
 +    EXPECT_EQ(target_route.proxy_chain().First().GetPort(), 1u);
 +    const auto tunnel = delegate2->OnBeforeTunnelRequest(
 +        target_route.proxy_chain(), 0,
-+        base::BindOnce([](const net::HttpRequestHeaders&) {}));
++        base::BindOnce(
++            [](base::expected<net::HttpRequestHeaders, net::Error>) {}));
 +    ASSERT_FALSE(tunnel.has_value());
 +    EXPECT_EQ(tunnel.error(), net::ERR_PROXY_CONNECTION_FAILED);
 +
 +    net::ProxyInfo portal_route;
-+    portal_route.UseNamedProxy("http://native.example:3128");
++    portal_route.UseDirect();
 +    delegate2->OnResolveProxy(GURL(AEGIS_LINK_PORTAL_ORIGIN),
 +                              net::NetworkAnonymizationKey(), "GET",
 +                              net::ProxyRetryInfoMap(), &portal_route);
 +    EXPECT_TRUE(portal_route.is_direct());
++
++    net::ProxyInfo enterprise_route;
++    enterprise_route.UseNamedProxy("http://enterprise.example:3128");
++    delegate2->OnResolveProxy(GURL("https://target.example/"),
++                              net::NetworkAnonymizationKey(), "GET",
++                              net::ProxyRetryInfoMap(), &enterprise_route);
++    ASSERT_FALSE(enterprise_route.is_direct());
++    EXPECT_EQ(enterprise_route.proxy_chain().First().GetHost(),
++              "enterprise.example");
 +  };
 +
 +  check_fenced_replacement();
@@ -1701,7 +1738,8 @@ index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..6a7a3db60997358f378b2fdad2943d93
 +            staged_launched_[1]->port);
 +  const auto tunnel2 = delegate2->OnBeforeTunnelRequest(
 +      resolved2.proxy_chain(), 0,
-+      base::BindOnce([](const net::HttpRequestHeaders&) {}));
++      base::BindOnce(
++          [](base::expected<net::HttpRequestHeaders, net::Error>) {}));
 +  ASSERT_TRUE(tunnel2.has_value());
 +  EXPECT_EQ(tunnel2->GetHeader(net::HttpRequestHeaders::kProxyAuthorization),
 +            *new_header);
@@ -1757,16 +1795,26 @@ index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..6a7a3db60997358f378b2fdad2943d93
 +  EXPECT_EQ(blocked_route.proxy_chain().First().GetPort(), 1u);
 +  const auto blocked_tunnel = cold_delegate->OnBeforeTunnelRequest(
 +      blocked_route.proxy_chain(), 0,
-+      base::BindOnce([](const net::HttpRequestHeaders&) {}));
++      base::BindOnce(
++          [](base::expected<net::HttpRequestHeaders, net::Error>) {}));
 +  ASSERT_FALSE(blocked_tunnel.has_value());
 +  EXPECT_EQ(blocked_tunnel.error(), net::ERR_PROXY_CONNECTION_FAILED);
 +
 +  net::ProxyInfo portal_route;
-+  portal_route.UseNamedProxy("http://native.example:3128");
++  portal_route.UseDirect();
 +  cold_delegate->OnResolveProxy(GURL(AEGIS_LINK_PORTAL_ORIGIN),
 +                                net::NetworkAnonymizationKey(), "GET",
 +                                net::ProxyRetryInfoMap(), &portal_route);
 +  EXPECT_TRUE(portal_route.is_direct());
++
++  net::ProxyInfo enterprise_route;
++  enterprise_route.UseNamedProxy("http://enterprise.example:3128");
++  cold_delegate->OnResolveProxy(GURL("https://target.example/"),
++                                net::NetworkAnonymizationKey(), "GET",
++                                net::ProxyRetryInfoMap(), &enterprise_route);
++  ASSERT_FALSE(enterprise_route.is_direct());
++  EXPECT_EQ(enterprise_route.proxy_chain().First().GetHost(),
++            "enterprise.example");
 +
 +  // Catalog recovery lifts the fence into an active authenticated loopback.
 +  const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
@@ -1790,7 +1838,8 @@ index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..6a7a3db60997358f378b2fdad2943d93
 +            staged_launched_[0]->port);
 +  const auto live_tunnel = cold_delegate->OnBeforeTunnelRequest(
 +      live_route.proxy_chain(), 0,
-+      base::BindOnce([](const net::HttpRequestHeaders&) {}));
++      base::BindOnce(
++          [](base::expected<net::HttpRequestHeaders, net::Error>) {}));
 +  ASSERT_TRUE(live_tunnel.has_value());
 +  EXPECT_TRUE(
 +      live_tunnel->HasHeader(net::HttpRequestHeaders::kProxyAuthorization));
@@ -1845,10 +1894,10 @@ index 958a13f55bb1f99f6f0a4a2a1723ba8daa35929b..6a7a3db60997358f378b2fdad2943d93
  }  // namespace aegis::access
 diff --git a/chrome/browser/aegis/access/access_android_core_manager.cc b/chrome/browser/aegis/access/access_android_core_manager.cc
 new file mode 100644
-index 0000000000000000000000000000000000000000..9f8427a25c0c02a75147387149999a71ffc30157
+index 0000000000000000000000000000000000000000..28a9760c7571aa9a03a8026302998657b904a5dd
 --- /dev/null
 +++ b/chrome/browser/aegis/access/access_android_core_manager.cc
-@@ -0,0 +1,731 @@
+@@ -0,0 +1,742 @@
 +// Copyright 2026 GCSA
 +#include "chrome/browser/aegis/access/access_android_core_manager.h"
 +
@@ -1862,6 +1911,7 @@ index 0000000000000000000000000000000000000000..9f8427a25c0c02a75147387149999a71
 +#include "base/functional/bind.h"
 +#include "base/functional/callback_helpers.h"
 +#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
 +#include "base/no_destructor.h"
 +#include "base/numerics/safe_conversions.h"
 +#include "base/strings/string_number_conversions.h"
@@ -1877,7 +1927,7 @@ index 0000000000000000000000000000000000000000..9f8427a25c0c02a75147387149999a71
 +#include "components/aegis_access/access_android_loopback_lease.h"
 +#include "net/base/load_flags.h"
 +#include "net/base/net_errors.h"
-+#include "net/handles/network_handle.h"
++#include "net/base/network_handle.h"
 +#include "net/proxy_resolution/proxy_config.h"
 +#include "net/proxy_resolution/proxy_config_service_fixed.h"
 +#include "net/traffic_annotation/network_traffic_annotation.h"
@@ -1885,6 +1935,7 @@ index 0000000000000000000000000000000000000000..9f8427a25c0c02a75147387149999a71
 +#include "net/url_request/url_request_context.h"
 +#include "net/url_request/url_request_context_builder.h"
 +#include "openssl/bio.h"
++#include "openssl/err.h"
 +#include "openssl/mem.h"
 +#include "openssl/ssl.h"
 +#include "url/gurl.h"
@@ -1920,7 +1971,8 @@ index 0000000000000000000000000000000000000000..9f8427a25c0c02a75147387149999a71
 +
 +struct ApiRegistry {
 +  base::Lock lock;
-+  const AegisAndroidCoreApi* override_for_testing GUARDED_BY(lock) = nullptr;
++  raw_ptr<const AegisAndroidCoreApi> override_for_testing GUARDED_BY(lock) =
++      nullptr;
 +};
 +
 +ApiRegistry& GetApiRegistry() {
@@ -1930,7 +1982,7 @@ index 0000000000000000000000000000000000000000..9f8427a25c0c02a75147387149999a71
 +
 +#if BUILDFLAG(IS_ANDROID)
 +const AegisAndroidCoreApi* LoadProductionAndroidCoreApi() {
-+  static base::NoDestructor<AegisAndroidCoreApi> api([] {
++  static const AegisAndroidCoreApi api = [] {
 +    AegisAndroidCoreApi loaded;
 +    void* handle = dlopen("libaegis_android_access_core.so", RTLD_NOW | RTLD_LOCAL);
 +    if (!handle) {
@@ -1963,8 +2015,8 @@ index 0000000000000000000000000000000000000000..9f8427a25c0c02a75147387149999a71
 +    loaded.destroy = reinterpret_cast<int (*)(uint64_t)>(
 +        dlsym(handle, "AegisAndroidCoreDestroy"));
 +    return loaded;
-+  }());
-+  return api->IsComplete() ? api.get() : nullptr;
++  }();
++  return api.IsComplete() ? &api : nullptr;
 +}
 +#endif
 +
@@ -1984,6 +2036,8 @@ index 0000000000000000000000000000000000000000..9f8427a25c0c02a75147387149999a71
 +#endif
 +}
 +
++constexpr int kMaxAndroidCoreTransfer = 64 * 1024;
++
 +struct CoreBioStream {
 +  AegisAndroidCoreApi api;
 +  uint64_t core_id = 0;
@@ -1998,12 +2052,13 @@ index 0000000000000000000000000000000000000000..9f8427a25c0c02a75147387149999a71
 +  if (len == 0) {
 +    return 0;
 +  }
++  const int chunk = std::min(len, kMaxAndroidCoreTransfer);
 +  const int rc =
-+      stream->api.write(stream->core_id, stream->stream_id, data, len);
++      stream->api.write(stream->core_id, stream->stream_id, data, chunk);
 +  if (rc != 0) {
 +    return -1;
 +  }
-+  return len;
++  return chunk;
 +}
 +
 +int CoreBioRead(BIO* bio, char* data, int len) {
@@ -2014,8 +2069,9 @@ index 0000000000000000000000000000000000000000..9f8427a25c0c02a75147387149999a71
 +  if (len == 0) {
 +    return 0;
 +  }
++  const int chunk = std::min(len, kMaxAndroidCoreTransfer);
 +  const int rc =
-+      stream->api.read(stream->core_id, stream->stream_id, data, len);
++      stream->api.read(stream->core_id, stream->stream_id, data, chunk);
 +  return rc < 0 ? -1 : rc;
 +}
 +
@@ -2058,15 +2114,16 @@ index 0000000000000000000000000000000000000000..9f8427a25c0c02a75147387149999a71
 +                                "/system/etc/security/cacerts");
 +#endif
 +  SSL_CTX_set_default_verify_paths(ctx.get());
++  ERR_clear_error();
 +  SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
 +
++  CoreBioStream bio_state{api, core_id, stream_id};
 +  bssl::UniquePtr<SSL> ssl(SSL_new(ctx.get()));
 +  if (!ssl || SSL_set_tlsext_host_name(ssl.get(), kCanaryHost) != 1 ||
 +      SSL_set1_host(ssl.get(), kCanaryHost) != 1) {
 +    return false;
 +  }
 +
-+  CoreBioStream bio_state{api, core_id, stream_id};
 +  bssl::UniquePtr<BIO> bio(BIO_new(GetCoreBioMethod()));
 +  if (!bio) {
 +    return false;
@@ -2222,12 +2279,11 @@ index 0000000000000000000000000000000000000000..9f8427a25c0c02a75147387149999a71
 +                   base::BindOnce(&Worker::OnUpstreamCheckTimeout,
 +                                  weak_factory_.GetWeakPtr(), generation_));
 +    base::ThreadPool::PostTaskAndReplyWithResult(
-+        FROM_HERE, {base::MayBlock(), base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
++        FROM_HERE,
++        {base::MayBlock(), base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
 +        base::BindOnce(&RunDirectCoreCanarySync, *api_, core_id_),
-+        base::BindPostTask(
-+            base::SequencedTaskRunner::GetCurrentDefault(),
-+            base::BindOnce(&Worker::OnAsyncUpstreamCheckFinished,
-+                           weak_factory_.GetWeakPtr(), generation_)));
++        base::BindOnce(&Worker::OnAsyncUpstreamCheckFinished,
++                       weak_factory_.GetWeakPtr(), generation_));
 +  }
 +
 +  void Activate(base::TimeDelta remaining_lease,
@@ -2280,7 +2336,11 @@ index 0000000000000000000000000000000000000000..9f8427a25c0c02a75147387149999a71
 +    }
 +
 +    verify_completion_ = std::move(completion);
-+    if (!context_) {
++    // Reset the probe URLRequestContext on every Verify() so cached proxy
++    // HttpAuthCache entries cannot bypass the 407 -> Basic auth check.
++    request_.reset();
++    context_.reset();
++    {
 +      net::ProxyConfig proxy;
 +      proxy.proxy_rules().ParseFromString("http://127.0.0.1:" +
 +                                          base::NumberToString(port_));
@@ -2582,10 +2642,10 @@ index 0000000000000000000000000000000000000000..9f8427a25c0c02a75147387149999a71
 +}  // namespace aegis::access
 diff --git a/chrome/browser/aegis/access/access_android_core_manager.h b/chrome/browser/aegis/access/access_android_core_manager.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..3f4d8b6839443ed00b5e59bf6805d69b54af937d
+index 0000000000000000000000000000000000000000..b3903f415bbfd157058f7d19645e4c4b97659f07
 --- /dev/null
 +++ b/chrome/browser/aegis/access/access_android_core_manager.h
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,133 @@
 +// Copyright 2026 GCSA
 +// Browser-owned manager for Android's in-process Xray C ABI
 +// (libaegis_android_access_core.so) enforcing the 4-stage loopback lease:
@@ -2602,10 +2662,11 @@ index 0000000000000000000000000000000000000000..3f4d8b6839443ed00b5e59bf6805d69b
 +#include <string>
 +
 +#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
 +#include "base/threading/sequence_bound.h"
 +#include "base/threading/thread.h"
 +#include "base/time/time.h"
-+#include "components/aegis_access/access_route_types.h"
++#include "components/aegis_access/access_proxy_route_adapter.h"
 +#include "net/base/auth.h"
 +
 +namespace aegis::access {
@@ -2653,7 +2714,7 @@ index 0000000000000000000000000000000000000000..3f4d8b6839443ed00b5e59bf6805d69b
 +      const ScopedAndroidCoreApiForTesting&) = delete;
 +
 + private:
-+  const AegisAndroidCoreApi* previous_ = nullptr;
++  raw_ptr<const AegisAndroidCoreApi> previous_ = nullptr;
 +};
 +
 +struct AccessAndroidLoopbackReady {
@@ -2720,10 +2781,10 @@ index 0000000000000000000000000000000000000000..3f4d8b6839443ed00b5e59bf6805d69b
 +#endif  // CHROME_BROWSER_AEGIS_ACCESS_ACCESS_ANDROID_CORE_MANAGER_H_
 diff --git a/chrome/browser/aegis/access/access_android_core_manager_unittest.cc b/chrome/browser/aegis/access/access_android_core_manager_unittest.cc
 new file mode 100644
-index 0000000000000000000000000000000000000000..d80de965780ca4add2b065e0efb69865fe2eeb47
+index 0000000000000000000000000000000000000000..0226cac091e5a46fa8c700fbe51181e858cc5291
 --- /dev/null
 +++ b/chrome/browser/aegis/access/access_android_core_manager_unittest.cc
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,249 @@
 +// Copyright 2026 GCSA
 +#include "chrome/browser/aegis/access/access_android_core_manager.h"
 +
@@ -2926,6 +2987,10 @@ index 0000000000000000000000000000000000000000..d80de965780ca4add2b065e0efb69865
 +  manager.Verify(verified.GetCallback());
 +  EXPECT_TRUE(verified.Get().ready);
 +
++  base::test::TestFuture<AccessAndroidLoopbackReady> verified_again;
++  manager.Verify(verified_again.GetCallback());
++  EXPECT_TRUE(verified_again.Get().ready);
++
 +  base::test::TestFuture<void> revoked;
 +  manager.RevokeForwarding(revoked.GetCallback());
 +  EXPECT_TRUE(revoked.Wait());
@@ -2970,7 +3035,7 @@ index 0000000000000000000000000000000000000000..d80de965780ca4add2b065e0efb69865
 +}  // namespace
 +}  // namespace aegis::access
 diff --git a/chrome/browser/aegis/access/access_network_context_transport.cc b/chrome/browser/aegis/access/access_network_context_transport.cc
-index 072e9752d0d337230d61a30b276ebbf58698f5b2..8fe64f3f55f405d31b20bf211e885d5ec28a4ed4 100644
+index 072e9752d0d337230d61a30b276ebbf58698f5b2..1672ead027efc1de22c6c7db3738f067bc7e9639 100644
 --- a/chrome/browser/aegis/access/access_network_context_transport.cc
 +++ b/chrome/browser/aegis/access/access_network_context_transport.cc
 @@ -9,18 +9,23 @@
@@ -3138,7 +3203,7 @@ index 072e9752d0d337230d61a30b276ebbf58698f5b2..8fe64f3f55f405d31b20bf211e885d5e
    state.clients.set_disconnect_handler(base::BindRepeating(
        [](base::WeakPtr<AccessNetworkContextTransport> self,
           std::string partition, mojo::RemoteSetElementId) {
-@@ -252,11 +345,30 @@ bool AccessNetworkContextTransport::ConfigureNetworkContext(
+@@ -252,11 +345,29 @@ bool AccessNetworkContextTransport::ConfigureNetworkContext(
          auto found = self->partitions_.find(partition);
          if (found == self->partitions_.end()) return;
          auto& current = found->second;
@@ -3158,8 +3223,7 @@ index 072e9752d0d337230d61a30b276ebbf58698f5b2..8fe64f3f55f405d31b20bf211e885d5e
    if (!state.account_fenced.empty() || !state.account_sites.empty())
      transport->PublishAccountConfig(state);
 +#endif
-+  if (*key == "<default>" &&
-+      (state.clients_generation > 1 || state.account_rebind_required)) {
++  if (*key == "<default>") {
 +    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
 +        FROM_HERE,
 +        base::BindOnce(
@@ -3169,7 +3233,7 @@ index 072e9752d0d337230d61a30b276ebbf58698f5b2..8fe64f3f55f405d31b20bf211e885d5e
  #endif
    return true;
  }
-@@ -311,7 +423,7 @@ bool AccessNetworkContextTransport::PublishProxySelection(
+@@ -311,7 +422,7 @@ bool AccessNetworkContextTransport::PublishProxySelection(
    }
  
    PartitionState& state = partitions_[*key];
@@ -3178,7 +3242,7 @@ index 072e9752d0d337230d61a30b276ebbf58698f5b2..8fe64f3f55f405d31b20bf211e885d5e
    if (state.account_config) return false;
  #endif
    state.endpoint = std::move(candidate.endpoint);
-@@ -320,6 +432,212 @@ bool AccessNetworkContextTransport::PublishProxySelection(
+@@ -320,6 +431,223 @@ bool AccessNetworkContextTransport::PublishProxySelection(
    return true;
  }
  
@@ -3270,7 +3334,6 @@ index 072e9752d0d337230d61a30b276ebbf58698f5b2..8fe64f3f55f405d31b20bf211e885d5e
 +  }
 +  UpdateClientConfigs(state, BuildConfig(state), std::move(done));
 +}
-+#endif
 +
 +// static
 +bool AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
@@ -3291,9 +3354,20 @@ index 072e9752d0d337230d61a30b276ebbf58698f5b2..8fe64f3f55f405d31b20bf211e885d5e
 +      return true;
 +    }
 +  }
-+  if (prefs->FindPreference(aegis::prefs::kWebsiteAcceleratedSites) &&
-+      !prefs->GetList(aegis::prefs::kWebsiteAcceleratedSites).empty()) {
-+    return true;
++  if (prefs->FindPreference(aegis::prefs::kWebsiteAcceleratedSites)) {
++    const std::string portal_host = PortalCanonicalHost();
++    for (const auto& entry :
++         prefs->GetList(aegis::prefs::kWebsiteAcceleratedSites)) {
++      if (!entry.is_string() || !IsCanonicalExactHost(entry.GetString())) {
++        continue;
++      }
++      const std::string& site = entry.GetString();
++      if (!portal_host.empty() &&
++          (site == portal_host || site.ends_with("." + portal_host))) {
++        continue;
++      }
++      return true;
++    }
 +  }
 +  return false;
 +}
@@ -3322,7 +3396,8 @@ index 072e9752d0d337230d61a30b276ebbf58698f5b2..8fe64f3f55f405d31b20bf211e885d5e
 +  config->rules.single_proxies.SetSingleProxyServer(
 +      net::ProxyServer::FromSchemeHostAndPort(net::ProxyServer::SCHEME_HTTP,
 +                                              "127.0.0.1", target_port));
-+  config->should_override_existing_config = true;
++  // Preserve enterprise/administrator proxy policies (Rule Layer 1).
++  config->should_override_existing_config = false;
 +  config->allow_non_idempotent_methods = true;
 +  config->connect_tunnel_headers.SetHeader(
 +      net::HttpRequestHeaders::kProxyAuthorization, auth_header);
@@ -3341,7 +3416,7 @@ index 072e9752d0d337230d61a30b276ebbf58698f5b2..8fe64f3f55f405d31b20bf211e885d5e
 +            (site == portal_host || site.ends_with("." + portal_host))) {
 +          continue;
 +        }
-+        AddBypassDomainAndSubdomains(config->rules.bypass_rules, site);
++        config->rules.bypass_rules.AddAegisExactSite(site);
 +      }
 +    }
 +    return config;
@@ -3391,7 +3466,7 @@ index 072e9752d0d337230d61a30b276ebbf58698f5b2..8fe64f3f55f405d31b20bf211e885d5e
  #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
  const std::vector<std::string>& AccessNetworkContextTransport::AccountSites() const {
    static const base::NoDestructor<std::vector<std::string>> empty;
-@@ -335,6 +653,9 @@ bool AccessNetworkContextTransport::AccountDispatchBlocked(const GURL& url) cons
+@@ -335,6 +663,9 @@ bool AccessNetworkContextTransport::AccountDispatchBlocked(const GURL& url) cons
    return it->second.account_fenced.contains(host);
  }
  
@@ -3401,7 +3476,7 @@ index 072e9752d0d337230d61a30b276ebbf58698f5b2..8fe64f3f55f405d31b20bf211e885d5e
  void AccessNetworkContextTransport::PublishAccountConfig(PartitionState& state) {
    const auto revision = ++state.account_publication;
    if (state.clients.empty()) return;
-@@ -348,19 +669,6 @@ void AccessNetworkContextTransport::PublishAccountConfig(PartitionState& state)
+@@ -348,19 +679,6 @@ void AccessNetworkContextTransport::PublishAccountConfig(PartitionState& state)
        }, weak_factory_.GetWeakPtr(), revision));
  }
  
@@ -3421,7 +3496,7 @@ index 072e9752d0d337230d61a30b276ebbf58698f5b2..8fe64f3f55f405d31b20bf211e885d5e
  bool AccessNetworkContextTransport::SetAccountNodeSites(
      const std::vector<std::string>& sites, const std::string& host, uint16_t port,
      const std::string& authorization) {
-@@ -1442,7 +1750,7 @@ bool AccessNetworkContextTransport::IsEndpointCurrentForPartition(
+@@ -1442,7 +1760,7 @@ bool AccessNetworkContextTransport::IsEndpointCurrentForPartition(
  
  network::mojom::CustomProxyConfigPtr AccessNetworkContextTransport::BuildConfig(
      const PartitionState& state) const {
@@ -4359,6 +4434,3 @@ index 61d7a44028564fe61cb901d9eef5bfcae9117018..c5528957d53efcdb6be9e6cbdf0966e3
      }
    ],
    "test_main": "access_route_planner_native_test.cc",
--- 
-2.54.0 (Apple Git-157)
-

@@ -361,8 +361,7 @@ bool AccessNetworkContextTransport::ConfigureNetworkContext(
   if (!state.account_fenced.empty() || !state.account_sites.empty())
     transport->PublishAccountConfig(state);
 #endif
-  if (*key == "<default>" &&
-      (state.clients_generation > 1 || state.account_rebind_required)) {
+  if (*key == "<default>") {
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE,
         base::BindOnce(
@@ -520,7 +519,6 @@ void AccessNetworkContextTransport::ClearOrFenceAccountLoopbackWithAck(
   }
   UpdateClientConfigs(state, BuildConfig(state), std::move(done));
 }
-#endif
 
 // static
 bool AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
@@ -541,9 +539,20 @@ bool AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
       return true;
     }
   }
-  if (prefs->FindPreference(aegis::prefs::kWebsiteAcceleratedSites) &&
-      !prefs->GetList(aegis::prefs::kWebsiteAcceleratedSites).empty()) {
-    return true;
+  if (prefs->FindPreference(aegis::prefs::kWebsiteAcceleratedSites)) {
+    const std::string portal_host = PortalCanonicalHost();
+    for (const auto& entry :
+         prefs->GetList(aegis::prefs::kWebsiteAcceleratedSites)) {
+      if (!entry.is_string() || !IsCanonicalExactHost(entry.GetString())) {
+        continue;
+      }
+      const std::string& site = entry.GetString();
+      if (!portal_host.empty() &&
+          (site == portal_host || site.ends_with("." + portal_host))) {
+        continue;
+      }
+      return true;
+    }
   }
   return false;
 }
@@ -572,7 +581,8 @@ AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
   config->rules.single_proxies.SetSingleProxyServer(
       net::ProxyServer::FromSchemeHostAndPort(net::ProxyServer::SCHEME_HTTP,
                                               "127.0.0.1", target_port));
-  config->should_override_existing_config = true;
+  // Preserve enterprise/administrator proxy policies (Rule Layer 1).
+  config->should_override_existing_config = false;
   config->allow_non_idempotent_methods = true;
   config->connect_tunnel_headers.SetHeader(
       net::HttpRequestHeaders::kProxyAuthorization, auth_header);
@@ -591,7 +601,7 @@ AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
             (site == portal_host || site.ends_with("." + portal_host))) {
           continue;
         }
-        AddBypassDomainAndSubdomains(config->rules.bypass_rules, site);
+        config->rules.bypass_rules.AddAegisExactSite(site);
       }
     }
     return config;

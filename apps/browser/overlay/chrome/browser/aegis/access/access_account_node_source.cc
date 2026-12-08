@@ -304,15 +304,19 @@ void AccessAccountNodeSource::OnDefaultContextEvent(bool clients_disconnected) {
     const bool had_active_or_waiters =
         core_ != nullptr || preparing_ || !publication_waiters_.empty() ||
         !request_waiters_.empty();
+    if (had_active_or_waiters) {
+      rebind_demand_pending_ = true;
+    }
     // Never reuse old loopback credentials or ports across a NetworkService
     // disconnect/restart. Immediately revoke & retire the active core.
     FenceAndRetireCurrentCore(/*publish_unavailable=*/true);
     state_observers_.Notify(/*purge_account_state=*/false);
     auto* transport = AccessNetworkContextTransport::Get(profile_);
-    if ((continuous_demand_ || had_active_or_waiters) &&
+    if ((continuous_demand_ || rebind_demand_pending_) &&
         transport && transport->HasDefaultPartitionClients() &&
         !scheduler_.account_id().empty() &&
         scheduler_.active_node().has_value() && !preparing_ && !core_ready_) {
+      rebind_demand_pending_ = false;
       StartPrepareSelectedNode();
     }
     return;
@@ -323,8 +327,8 @@ void AccessAccountNodeSource::OnDefaultContextEvent(bool clients_disconnected) {
     bound_owner_ =
         transport->OwnerForPartition(AccessChannelForCurrentBuild(), {});
   }
-  if ((continuous_demand_ || !publication_waiters_.empty() ||
-       !request_waiters_.empty()) &&
+  if ((continuous_demand_ || rebind_demand_pending_ ||
+       !publication_waiters_.empty() || !request_waiters_.empty()) &&
       !scheduler_.account_id().empty() &&
       scheduler_.active_node().has_value() && !preparing_ && !core_ready_) {
     StartPrepareSelectedNode();
@@ -387,16 +391,25 @@ void AccessAccountNodeSource::ApplyTransition(
 
   const bool is_signed_out =
       transition.state == aegis_access::AccountNodeSchedulerState::kSignedOut;
+  if (transition.purge_account_state) {
+    rebind_demand_pending_ = false;
+  }
 #if BUILDFLAG(IS_ANDROID)
-  if (transition.purge_account_state && !transition.account_switched) {
-    continuous_demand_ = false;
+  if (transition.purge_account_state) {
     if (auto* prefs = profile_->GetPrefs()) {
-      if (prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)) {
-        prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "manual");
-      }
       if (prefs->FindPreference(aegis::prefs::kWebsiteAcceleratedSites)) {
         prefs->ClearPref(aegis::prefs::kWebsiteAcceleratedSites);
       }
+      if (prefs->FindPreference(aegis::prefs::kWebsiteOriginalConnectionSites)) {
+        prefs->ClearPref(aegis::prefs::kWebsiteOriginalConnectionSites);
+      }
+      if (!transition.account_switched &&
+          prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)) {
+        prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "manual");
+      }
+    }
+    if (!transition.account_switched) {
+      continuous_demand_ = false;
     }
   }
 #endif
@@ -407,7 +420,8 @@ void AccessAccountNodeSource::ApplyTransition(
   } else if (is_signed_out) {
 #if BUILDFLAG(IS_ANDROID)
     if (auto* transport = AccessNetworkContextTransport::Get(profile_)) {
-      transport->SetSubscriptionConfig(nullptr, base::DoNothing());
+      transport->ClearOrFenceAccountLoopbackWithAck(
+          /*publish_unavailable=*/false, base::DoNothing());
     }
 #endif
   }
@@ -815,6 +829,7 @@ void AccessAccountNodeSource::StartPrepareSelectedNode() {
     return;
   }
 #endif
+  rebind_demand_pending_ = false;
   lease_renewal_timer_.Stop();
   health_timer_.Stop();
   core_ready_ = false;
