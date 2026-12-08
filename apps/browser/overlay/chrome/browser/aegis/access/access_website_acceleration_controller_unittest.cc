@@ -15,6 +15,7 @@
 #include "chrome/browser/aegis/access/access_build_channel.h"
 #include "chrome/browser/aegis/access/access_network_context_transport.h"
 #include "chrome/browser/aegis/access/access_service_coordinator.h"
+#include "chrome/browser/aegis/access/access_site_proxy_bubble_controller.h"
 #include "chrome/browser/net/profile_network_context_service.h"
 #include "chrome/browser/net/profile_network_context_service_factory.h"
 #include "chrome/browser/ui/webui/aegis/link_account_core.h"
@@ -482,6 +483,38 @@ TEST_F(
   EXPECT_TRUE(is_proxied(beta_cfg, "https://github.com/"));
   EXPECT_FALSE(is_proxied(beta_cfg, "https://zh.wikipedia.org/"));
   EXPECT_FALSE(is_proxied(beta_cfg, "https://dl.google.com/"));
+}
+
+TEST_F(AccessWebsiteAccelerationControllerTest,
+       Layer4MandatoryDirectBypassBlocksBubbleAndFailedRetry) {
+  aegis::link::SetAccountSessionForTesting(
+      profile_.get(), "acct_layer4",
+      {MakeNode("node-1", "198.51.100.11")});
+  environment_.RunUntilIdle();
+
+  auto* bubble = AccessSiteProxyBubbleController::GetOrCreate(profile_.get());
+  ASSERT_NE(bubble, nullptr);
+
+  const GURL portal(AEGIS_LINK_PORTAL_ORIGIN);
+  ASSERT_TRUE(portal.is_valid() && portal.has_host());
+  const std::string portal_host = std::string(portal.host());
+  const std::vector<std::string> bypass_hosts = {
+      portal_host,
+      "sub." + portal_host,
+      "ip.gcsa.com",
+      "ip.erjinyi.com",
+  };
+  for (const std::string& raw_host : bypass_hosts) {
+    const auto parsed = MakeAccessSiteHost(raw_host);
+    ASSERT_TRUE(parsed.host.has_value()) << raw_host;
+    EXPECT_FALSE(bubble->RequestHostProxySession(*parsed.host, /*enabled=*/true))
+        << raw_host;
+
+    base::test::TestFuture<bool> retry_done;
+    bubble->RequestFailedNavigationProxy(
+        GURL("https://" + raw_host + "/"), retry_done.GetCallback());
+    EXPECT_FALSE(retry_done.Get()) << raw_host;
+  }
 }
 
 }  // namespace

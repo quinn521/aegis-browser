@@ -638,7 +638,9 @@ source_set("access_site_proxy_bubble") {
     deps += [
       ":access_account_node_source",
       ":access_options_service",
+      "//chrome/browser/ui/webui/aegis:link_configuration",
       "//components/aegis_access:access_account_node_scheduler",
+      "//components/aegis_access:access_website_acceleration_mode",
       "//third_party/blink/public/mojom:android_mojo_bindings",
     ]
   }
