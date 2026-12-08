@@ -10,10 +10,14 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "base/callback_list.h"
 #include "base/files/file_path.h"
+#include "base/memory/raw_ptr.h"
+#include "net/base/auth.h"
 #include "build/build_config.h"
 #include "mojo/public/cpp/bindings/struct_ptr.h"
 #include "base/functional/callback_forward.h"
@@ -85,11 +89,33 @@ class AccessNetworkContextTransport
       const base::FilePath& relative_partition_path,
       network::mojom::NetworkContextParams* network_context_params);
 
-#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
   // 仅发布到所属普通 Profile 的默认分区，所有已连接客户端确认后回调。
   // 空配置撤销订阅隧道，网络服务重建时也不能复用旧凭证。
   void SetSubscriptionConfig(network::mojom::CustomProxyConfigPtr config,
                              base::OnceCallback<void(bool)> done);
+
+  bool HasDefaultPartitionClients() const;
+  base::CallbackListSubscription AddDefaultContextEventObserver(
+      base::RepeatingCallback<void(bool clients_disconnected)> observer);
+  base::CallbackListSubscription AddNetworkEpochChangedObserver(
+      base::RepeatingClosure observer);
+  bool RegisterAccountLoopbackEndpoint(
+      const aegis_access::RegisteredProxyEndpoint& endpoint,
+      const net::AuthCredentials& credentials);
+  void PublishAccountLoopbackRegistrationWithAck(
+      const aegis_access::OwnershipKey& owner,
+      uint16_t port,
+      const std::string& authorization,
+      base::OnceCallback<void(bool)> completion);
+  void ClearOrFenceAccountLoopbackWithAck(bool publish_unavailable,
+                                          base::OnceCallback<void(bool)> done);
+  static bool ProfileHasPersistedAccountProtectionIntent(Profile* profile);
+  static network::mojom::CustomProxyConfigPtr BuildAndroidAccountProxyConfig(
+      Profile* profile,
+      uint16_t port,
+      std::string_view authorization);
+  void EnsureAndroidAccountFenceIfNeeded();
 #endif
 
   // Returns the trusted runtime owner key for the partition. The Profile token
@@ -276,17 +302,18 @@ class AccessNetworkContextTransport
     std::vector<base::OnceCallback<void(bool)>> private_publication_waiters;
     std::optional<aegis_access::RegisteredProxyEndpoint> endpoint;
     std::vector<std::string> exact_hosts;
-#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
     network::mojom::CustomProxyConfigPtr account_config;
     std::vector<std::string> account_sites;
     std::set<std::string> account_fenced;
     uint64_t account_publication = 0;
+    bool account_rebind_required = false;
 #endif
     mojo::RemoteSet<network::mojom::CustomProxyConfigClient> clients;
     uint64_t clients_generation = 0;
   };
 
-  AccessNetworkContextTransport();
+  explicit AccessNetworkContextTransport(Profile* profile);
 
   void OnNetworkChanged(
       net::NetworkChangeNotifier::ConnectionType type) override;
@@ -320,8 +347,9 @@ class AccessNetworkContextTransport
       const aegis_access::PolicyPublicationIdentity& identity,
       const aegis_access::OwnershipKey& owner,
       base::OnceCallback<void(bool)> all_clients_settled);
-#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
   void PublishAccountConfig(PartitionState& state);
+  void NotifyDefaultContextAttachedIfNeeded();
 #endif
   void Broadcast(PartitionState& state);
   void PublishPrivateContext(const aegis_access::OwnershipKey& owner,
@@ -361,6 +389,7 @@ class AccessNetworkContextTransport
   static bool SamePrivatePublication(const PrivatePublication& a,
                                      const PrivatePublication& b);
 
+  raw_ptr<Profile> profile_ = nullptr;
   std::string runtime_profile_token_;
   uint64_t network_epoch_ = 1;
   uint64_t private_install_attempt_ = 0;
@@ -373,6 +402,8 @@ class AccessNetworkContextTransport
   base::RepeatingCallback<std::optional<content::ServiceProcessId>(uint64_t)>
       network_service_lookup_for_testing_;
   TestListenerLostCallback test_listener_lost_;
+  base::RepeatingCallbackList<void(bool)> default_context_observers_;
+  base::RepeatingClosureList network_epoch_observers_;
   std::map<std::string, PartitionState> partitions_;
   base::WeakPtrFactory<AccessNetworkContextTransport> weak_factory_{this};
 };

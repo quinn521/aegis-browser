@@ -372,3 +372,5 @@
 0372-feat-access-align-dev-alpha-rule-extensions.patch
 0373-build-access-sync-shared-core-manifest.patch
 0374-feat-access-android-a1-headless-link-account-quota.patch
+0375-feat-access-android-a2-authenticated-loopback-proxy-delegate.patch
+0376-feat-access-android-a2-account-node-authenticated-loopback.patch

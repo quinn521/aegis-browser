@@ -93,7 +93,9 @@ class AccountCore final : public base::SupportsUserData::Data,
     }
     ++generation_;
     timer_.Stop();
+    session_retry_timer_.Stop();
     listener_.reset();
+    session_loader_.reset();
     loader_.reset();
     rule_loader_.reset();
     pending_rule_version_.clear();
@@ -144,7 +146,44 @@ class AccountCore final : public base::SupportsUserData::Data,
   void TriggerRefresh() {
     if (!account_.empty() && !loader_) {
       Refresh();
+    } else if (account_.empty() && !session_loader_) {
+      RefreshSession();
     }
+  }
+
+  void RefreshSession() {
+    session_retry_timer_.Stop();
+    if (!IsAccountAccelerationAdmitted(profile_) || session_loader_) {
+      return;
+    }
+    constexpr auto annotation = net::DefineNetworkTrafficAnnotation(
+        "aegis_link_account_core_session_restore", R"(
+        semantics {
+          sender: "Aegis account session restore"
+          description: "Validates the persisted first-party portal session after startup or process recycle."
+          trigger: "Profile startup when managed website acceleration protection is enabled."
+          data: "First-party portal session cookie. No browsing history."
+          destination: OTHER
+          destination_other: "Configured Aegis Link portal"
+        }
+        policy {
+          cookies_allowed: YES
+          cookies_store: "Regular profile"
+          setting: "Sign out of Aegis Link or switch Website Acceleration to Manual."
+          policy_exception_justification: "Fail-closed startup verification for persisted acceleration intent."
+        })");
+    auto request = BuildPortalGetRequest("/api/v1/auth/session");
+    request->headers.RemoveHeader("X-Aegis-Browser-Account");
+    session_loader_ =
+        network::SimpleURLLoader::Create(std::move(request), annotation);
+    session_loader_->SetTimeoutDuration(base::Seconds(10));
+    session_loader_->SetAllowHttpErrorResults(true);
+    session_loader_->DownloadToString(
+        profile_->GetDefaultStoragePartition()
+            ->GetURLLoaderFactoryForBrowserProcess()
+            .get(),
+        base::BindOnce(&AccountCore::SessionReceived, base::Unretained(this)),
+        128 * 1024);
   }
 
   void SetGcsaRulesForTesting(
@@ -377,6 +416,45 @@ class AccountCore final : public base::SupportsUserData::Data,
     timer_.Start(FROM_HERE, base::Seconds(60), this, &AccountCore::Refresh);
   }
 
+  void SessionReceived(std::optional<std::string> body) {
+    auto loader = std::move(session_loader_);
+    const auto* info = loader->ResponseInfo();
+    const int code =
+        info && info->headers ? info->headers->response_code() : 0;
+    if (code == 401 || code == 403) {
+      RevokeSession();
+      return;
+    }
+    if (code == 200 && body) {
+      const auto root = base::JSONReader::ReadDict(*body, base::JSON_PARSE_RFC);
+      const auto* data = root ? root->FindDict("data") : nullptr;
+      const auto* principal = data ? data->FindDict("principal") : nullptr;
+      const auto* csrf = data ? data->FindString("csrf_token") : nullptr;
+      const auto* kind = principal ? principal->FindString("kind") : nullptr;
+      const auto* id = principal ? principal->FindString("id") : nullptr;
+      const auto* email = principal ? principal->FindString("email") : nullptr;
+      if (!principal || !kind || *kind != "user" || !id || id->empty() ||
+          !email || email->empty() || !csrf || csrf->empty()) {
+        RevokeSession();
+        return;
+      }
+      if (profile_->GetPrefs()) {
+        const auto* name = principal->FindString("display_name");
+        profile_->GetPrefs()->SetString(kEmail, *email);
+        profile_->GetPrefs()->SetString(kDisplayName,
+                                        name ? *name : std::string());
+      }
+      Bind(*id);
+      return;
+    }
+    // Transient startup/network failure before session verification completes:
+    // retry shortly while keeping the startup fail-closed fence engaged.
+    if (account_.empty() && IsAccountAccelerationAdmitted(profile_)) {
+      session_retry_timer_.Start(FROM_HERE, base::Seconds(5), this,
+                                 &AccountCore::RefreshSession);
+    }
+  }
+
   raw_ptr<Profile> profile_;
   const GURL portal_{AEGIS_LINK_PORTAL_ORIGIN};
   std::string account_;
@@ -386,7 +464,9 @@ class AccountCore final : public base::SupportsUserData::Data,
   std::string pending_rule_version_;
   bool failed_ = false;
   base::OneShotTimer timer_;
+  base::OneShotTimer session_retry_timer_;
   mojo::Receiver<network::mojom::CookieChangeListener> listener_{this};
+  std::unique_ptr<network::SimpleURLLoader> session_loader_;
   std::unique_ptr<network::SimpleURLLoader> loader_;
   std::unique_ptr<network::SimpleURLLoader> rule_loader_;
   base::RepeatingClosureList observers_;
@@ -478,6 +558,15 @@ base::CallbackListSubscription AddAccountCatalogObserver(
   auto* core = GetOrCreate(profile);
   return core ? core->AddObserver(std::move(observer))
               : base::CallbackListSubscription();
+}
+
+void RefreshAccountSession(Profile* profile) {
+  if (!IsAccountAccelerationAdmitted(profile)) {
+    return;
+  }
+  if (auto* core = GetOrCreate(profile)) {
+    core->RefreshSession();
+  }
 }
 
 base::DictValue BuildPortalSubscriptionSummary(const base::DictValue& data) {

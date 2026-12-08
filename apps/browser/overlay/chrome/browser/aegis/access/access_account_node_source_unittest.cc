@@ -10,22 +10,40 @@
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/strings/utf_string_conversions.h"
 #include "base/test/test_future.h"
+#include "build/build_config.h"
 #include "chrome/browser/aegis/access/access_build_channel.h"
 #include "chrome/browser/aegis/access/access_identity_generation_source.h"
 #include "chrome/browser/aegis/access/access_network_context_transport.h"
 #include "chrome/browser/aegis/access/access_proxy_selection_generation_source.h"
+#if !BUILDFLAG(IS_ANDROID)
 #include "chrome/browser/aegis/access/access_published_request_runtime.h"
 #include "chrome/browser/aegis/access/access_service_coordinator.h"
+#endif
 #include "chrome/browser/net/profile_network_context_service.h"
 #include "chrome/browser/net/profile_network_context_service_factory.h"
+#include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
+#include "chrome/common/aegis/pref_names.h"
 #include "chrome/test/base/testing_profile.h"
 #include "components/prefs/pref_service.h"
 #include "components/proxy_config/proxy_config_dictionary.h"
 #include "components/proxy_config/proxy_config_pref_names.h"
 #include "content/public/test/browser_task_environment.h"
+#include "mojo/public/cpp/bindings/pending_remote.h"
+#include "mojo/public/cpp/bindings/receiver.h"
 #include "net/base/auth.h"
+#include "net/base/net_errors.h"
+#include "net/base/network_anonymization_key.h"
+#include "net/base/network_change_notifier.h"
+#include "net/base/proxy_chain.h"
+#include "net/http/http_request_headers.h"
+#include "net/proxy_resolution/proxy_info.h"
+#include "net/proxy_resolution/proxy_retry_info.h"
+#include "services/network/network_service_proxy_delegate.h"
+#include "services/network/public/mojom/network_context.mojom.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "url/gurl.h"
 
 namespace aegis::access {
 namespace {
@@ -119,10 +137,147 @@ class FakeAccountCoreAdapter final
 
 class AccessAccountNodeSourceTest : public testing::Test {
  protected:
+  struct StagedRecord {
+    std::string outbound_json;
+    std::string registration_id;
+    uint16_t port = 0;
+    std::string username;
+    std::string password;
+    bool pause_prepare = false;
+    base::OnceCallback<void(AccessLocalCoreReady)> pending_prepare;
+    bool prepared = false;
+    bool activated = false;
+    bool revoked_forwarding = false;
+    bool stopped = false;
+    int verify_calls = 0;
+  };
+
+  class FakeStagedAndroidCoreAdapter final
+      : public AccessAccountNodeSource::CoreAdapter {
+   public:
+    explicit FakeStagedAndroidCoreAdapter(std::shared_ptr<StagedRecord> record)
+        : record_(std::move(record)) {}
+    ~FakeStagedAndroidCoreAdapter() override { record_->stopped = true; }
+
+    bool RequiresPostRegistrationActivation() const override { return true; }
+
+    void Prepare(
+        base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
+      record_->prepared = true;
+      if (record_->pause_prepare) {
+        record_->pending_prepare = std::move(completion);
+        return;
+      }
+      RunReady(std::move(completion));
+    }
+
+    void RunReady(base::OnceCallback<void(AccessLocalCoreReady)> completion) {
+      std::move(completion).Run(
+          {.ready = true,
+           .port = record_->port,
+           .registration_id = record_->registration_id,
+           .local_credentials = net::AuthCredentials(
+               base::ASCIIToUTF16(record_->username),
+               base::ASCIIToUTF16(record_->password)),
+           .transport = aegis_access::RegisteredProxyTransport::kHttp});
+    }
+
+    void Activate(base::TimeDelta,
+                  base::OnceCallback<void(bool)> completion) override {
+      record_->activated = true;
+      std::move(completion).Run(true);
+    }
+
+    void Verify(
+        base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
+      ++record_->verify_calls;
+      RunReady(std::move(completion));
+    }
+
+    void RevokeForwarding() override { record_->revoked_forwarding = true; }
+
+    void Stop(base::OnceClosure completion) override {
+      record_->stopped = true;
+      std::move(completion).Run();
+    }
+
+    void SetStoppedCallback(
+        base::RepeatingCallback<void(std::string)>) override {}
+
+   private:
+    std::shared_ptr<StagedRecord> record_;
+  };
+
+  class ManualAckCustomProxyConfigClient final
+      : public network::mojom::CustomProxyConfigClient {
+   public:
+    struct PendingUpdate {
+      network::mojom::CustomProxyConfigPtr config;
+      OnCustomProxyConfigUpdatedCallback callback;
+    };
+
+    explicit ManualAckCustomProxyConfigClient(
+        mojo::PendingReceiver<network::mojom::CustomProxyConfigClient>
+            receiver)
+        : receiver_(this, std::move(receiver)) {}
+
+    void OnCustomProxyConfigUpdated(
+        network::mojom::CustomProxyConfigPtr proxy_config,
+        OnCustomProxyConfigUpdatedCallback callback) override {
+      updates.push_back(
+          PendingUpdate{std::move(proxy_config), std::move(callback)});
+    }
+
+    void FlushNextAck() {
+      ASSERT_FALSE(updates.empty());
+      auto next = std::move(updates.front());
+      updates.pop_front();
+      std::move(next.callback).Run();
+    }
+
+    std::deque<PendingUpdate> updates;
+    mojo::Receiver<network::mojom::CustomProxyConfigClient> receiver_;
+  };
+
+  std::unique_ptr<AccessAccountNodeSource::CoreAdapter> CreateCore(
+      scoped_refptr<AccessCoreLogStore>,
+      const std::string& outbound_json) {
+    const uint16_t port = static_cast<uint16_t>(21000 + launched_.size() + 1);
+    auto record = std::make_shared<FakeAccountCoreAdapter::SharedRecord>();
+    record->outbound_json = outbound_json;
+    record->port = port;
+    record->registration_id = "reg-" + base::NumberToString(port);
+    if (!next_prepare_outcomes_.empty()) {
+      record->prepare_should_succeed = next_prepare_outcomes_.front();
+      next_prepare_outcomes_.pop_front();
+    }
+    launched_.push_back(record);
+    return std::make_unique<FakeAccountCoreAdapter>(std::move(record));
+  }
+
+  std::unique_ptr<AccessAccountNodeSource::CoreAdapter> CreateStagedCore(
+      scoped_refptr<AccessCoreLogStore>,
+      const std::string& outbound_json) {
+    const size_t index = staged_launched_.size() + 1;
+    const uint16_t port = static_cast<uint16_t>(22000 + index);
+    auto record = std::make_shared<StagedRecord>();
+    record->outbound_json = outbound_json;
+    record->port = port;
+    record->registration_id = "android-reg-" + base::NumberToString(port);
+    record->username = "user-" + base::NumberToString(index);
+    record->password = "pass-" + base::NumberToString(index);
+    record->pause_prepare = pause_next_staged_prepare_;
+    pause_next_staged_prepare_ = false;
+    staged_launched_.push_back(record);
+    return std::make_unique<FakeStagedAndroidCoreAdapter>(std::move(record));
+  }
+
   void SetUp() override {
     if (!CanUseAccountAccelerationForCurrentBuild()) {
       GTEST_SKIP() << "Account acceleration is disabled on Release/Stable.";
     }
+    network_change_notifier_ =
+        net::NetworkChangeNotifier::CreateMockIfNeeded();
     ASSERT_TRUE(temp_dir_.CreateUniqueTempDir());
     profile_ =
         TestingProfile::Builder()
@@ -141,9 +296,8 @@ class AccessAccountNodeSourceTest : public testing::Test {
                                   ProxyConfigDictionary::CreateDirect());
     environment_.RunUntilIdle();
 
-    network::mojom::NetworkContextParams params;
     ASSERT_TRUE(AccessNetworkContextTransport::ConfigureNetworkContext(
-        profile_.get(), {}, &params));
+        profile_.get(), {}, &context_params_));
     transport_ = AccessNetworkContextTransport::Get(profile_.get());
     ASSERT_TRUE(transport_);
     const auto owner =
@@ -151,11 +305,13 @@ class AccessAccountNodeSourceTest : public testing::Test {
     ASSERT_TRUE(owner.has_value());
     owner_ = *owner;
 
+#if !BUILDFLAG(IS_ANDROID)
     auto* coordinator = AccessServiceCoordinator::GetOrCreate(profile_.get());
     ASSERT_TRUE(coordinator);
     base::test::TestFuture<bool> restored;
     coordinator->InitializeForProfile(owner_, restored.GetCallback());
     ASSERT_TRUE(restored.Get());
+#endif
 
     source_ = AccessAccountNodeSource::GetOrCreate(profile_.get());
     ASSERT_TRUE(source_);
@@ -164,30 +320,18 @@ class AccessAccountNodeSourceTest : public testing::Test {
         &AccessAccountNodeSourceTest::CreateCore, base::Unretained(this)));
   }
 
-  std::unique_ptr<AccessAccountNodeSource::CoreAdapter> CreateCore(
-      scoped_refptr<AccessCoreLogStore>,
-      const std::string& outbound_json) {
-    const uint16_t port = static_cast<uint16_t>(21000 + launched_.size() + 1);
-    auto record = std::make_shared<FakeAccountCoreAdapter::SharedRecord>();
-    record->outbound_json = outbound_json;
-    record->port = port;
-    record->registration_id = "reg-" + base::NumberToString(port);
-    if (!next_prepare_outcomes_.empty()) {
-      record->prepare_should_succeed = next_prepare_outcomes_.front();
-      next_prepare_outcomes_.pop_front();
-    }
-    launched_.push_back(record);
-    return std::make_unique<FakeAccountCoreAdapter>(std::move(record));
-  }
-
   content::BrowserTaskEnvironment environment_;
+  std::unique_ptr<net::NetworkChangeNotifier> network_change_notifier_;
   base::ScopedTempDir temp_dir_;
   std::unique_ptr<TestingProfile> profile_;
+  network::mojom::NetworkContextParams context_params_;
   raw_ptr<AccessNetworkContextTransport> transport_ = nullptr;
   raw_ptr<AccessAccountNodeSource> source_ = nullptr;
   aegis_access::OwnershipKey owner_;
   std::deque<bool> next_prepare_outcomes_;
   std::vector<std::shared_ptr<FakeAccountCoreAdapter::SharedRecord>> launched_;
+  bool pause_next_staged_prepare_ = false;
+  std::vector<std::shared_ptr<StagedRecord>> staged_launched_;
 };
 
 TEST_F(AccessAccountNodeSourceTest,
@@ -309,6 +453,328 @@ TEST_F(AccessAccountNodeSourceTest,
                        owner_,
                        std::string(aegis_access::kAccountManagedProxyGroupId))
                    .has_value());
+}
+
+TEST_F(AccessAccountNodeSourceTest,
+       AndroidFourStageLoopbackActivatesOnlyAfterNetworkAckAndHoldsPortUntilRemovalAck) {
+  profile_->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                  "global");
+  source_->SetCoreFactoryForTesting(base::BindRepeating(
+      &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
+  ManualAckCustomProxyConfigClient client(
+      std::move(context_params_.custom_proxy_config_client_receiver));
+
+  const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-android",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {n1}});
+
+  base::test::TestFuture<bool> ready;
+  source_->EnsureReadyForRequest(owner_, ready.GetCallback());
+  environment_.RunUntilIdle();
+
+  ASSERT_EQ(staged_launched_.size(), 1u);
+  EXPECT_TRUE(staged_launched_[0]->prepared);
+  EXPECT_FALSE(staged_launched_[0]->activated);
+  EXPECT_FALSE(source_->is_ready());
+  EXPECT_EQ(source_->loopback_lease_stage_for_testing(),
+            aegis_access::AndroidLoopbackLeaseStage::kPausedReserved);
+  ASSERT_EQ(client.updates.size(), 1u);
+  const auto auth_header =
+      client.updates.front().config->connect_tunnel_headers.GetHeader(
+          net::HttpRequestHeaders::kProxyAuthorization);
+  ASSERT_TRUE(auth_header.has_value());
+  EXPECT_FALSE(auth_header->empty());
+  ASSERT_EQ(client.updates.front()
+                .config->rules.single_proxies.AllChains()
+                .size(),
+            1u);
+  EXPECT_EQ(client.updates.front()
+                .config->rules.single_proxies.AllChains()[0]
+                .First()
+                .GetPort(),
+            staged_launched_[0]->port);
+
+  // Stage 3: Activate opens only after NetworkService ACKs the config update.
+  client.FlushNextAck();
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(staged_launched_[0]->activated);
+  EXPECT_TRUE(source_->is_ready());
+  EXPECT_EQ(source_->loopback_lease_stage_for_testing(),
+            aegis_access::AndroidLoopbackLeaseStage::kActive);
+  EXPECT_TRUE(ready.Get());
+
+  // Stage 4a/4b: Sign-out revokes forwarding immediately while holding the
+  // bound port until NetworkService ACKs removal of the loopback config.
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "", .generation = 0, .loading = false, .failed = false});
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(staged_launched_[0]->revoked_forwarding);
+  EXPECT_FALSE(staged_launched_[0]->stopped);
+  ASSERT_EQ(client.updates.size(), 1u);
+
+  client.FlushNextAck();
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(staged_launched_[0]->stopped);
+}
+
+TEST_F(AccessAccountNodeSourceTest,
+       NetworkServiceCrashScrubsOldCredentialsFailsClosedAndRotatesFreshLoopback) {
+  profile_->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                  "global");
+  source_->SetCoreFactoryForTesting(base::BindRepeating(
+      &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
+
+  auto delegate1 = std::make_unique<network::NetworkServiceProxyDelegate>(
+      std::move(context_params_.initial_custom_proxy_config),
+      std::move(context_params_.custom_proxy_config_client_receiver),
+      mojo::PendingRemote<network::mojom::CustomProxyConnectionObserver>());
+
+  const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-crash",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {n1}});
+
+  base::test::TestFuture<bool> ready1;
+  source_->EnsureReadyForRequest(owner_, ready1.GetCallback());
+  EXPECT_TRUE(ready1.Get());
+  ASSERT_EQ(staged_launched_.size(), 1u);
+  const auto old_header = aegis_access::FormatLoopbackBasicAuthorizationHeader(
+      staged_launched_[0]->username, staged_launched_[0]->password);
+  ASSERT_TRUE(old_header.has_value());
+
+  net::ProxyInfo resolved1;
+  resolved1.UseDirect();
+  delegate1->OnResolveProxy(GURL("https://target.example/"),
+                            net::NetworkAnonymizationKey(), "GET",
+                            net::ProxyRetryInfoMap(), &resolved1);
+  ASSERT_FALSE(resolved1.is_direct());
+  EXPECT_EQ(resolved1.proxy_chain().First().GetPort(),
+            staged_launched_[0]->port);
+  const auto tunnel1 = delegate1->OnBeforeTunnelRequest(
+      resolved1.proxy_chain(), 0,
+      base::BindOnce([](const net::HttpRequestHeaders&) {}));
+  ASSERT_TRUE(tunnel1.has_value());
+  EXPECT_EQ(tunnel1->GetHeader(net::HttpRequestHeaders::kProxyAuthorization),
+            *old_header);
+
+  // Simulate NetworkService crash: destroy delegate1 and disconnect its pipe.
+  delegate1.reset();
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(staged_launched_[0]->revoked_forwarding);
+  EXPECT_TRUE(staged_launched_[0]->stopped);
+  EXPECT_FALSE(source_->is_ready());
+
+  // Rebind replacement NetworkContext while core #2 Prepare is still in flight.
+  pause_next_staged_prepare_ = true;
+  network::mojom::NetworkContextParams replacement_params;
+  ASSERT_TRUE(AccessNetworkContextTransport::ConfigureNetworkContext(
+      profile_.get(), {}, &replacement_params));
+  auto delegate2 = std::make_unique<network::NetworkServiceProxyDelegate>(
+      std::move(replacement_params.initial_custom_proxy_config),
+      std::move(replacement_params.custom_proxy_config_client_receiver),
+      mojo::PendingRemote<network::mojom::CustomProxyConnectionObserver>());
+
+  auto check_fenced_replacement = [&]() {
+    net::ProxyInfo target_route;
+    target_route.UseDirect();
+    delegate2->OnResolveProxy(GURL("https://target.example/"),
+                              net::NetworkAnonymizationKey(), "GET",
+                              net::ProxyRetryInfoMap(), &target_route);
+    ASSERT_FALSE(target_route.is_direct());
+    EXPECT_EQ(target_route.proxy_chain().First().GetHost(), "127.0.0.1");
+    EXPECT_EQ(target_route.proxy_chain().First().GetPort(), 1u);
+    const auto tunnel = delegate2->OnBeforeTunnelRequest(
+        target_route.proxy_chain(), 0,
+        base::BindOnce([](const net::HttpRequestHeaders&) {}));
+    ASSERT_FALSE(tunnel.has_value());
+    EXPECT_EQ(tunnel.error(), net::ERR_PROXY_CONNECTION_FAILED);
+
+    net::ProxyInfo portal_route;
+    portal_route.UseNamedProxy("http://native.example:3128");
+    delegate2->OnResolveProxy(GURL(AEGIS_LINK_PORTAL_ORIGIN),
+                              net::NetworkAnonymizationKey(), "GET",
+                              net::ProxyRetryInfoMap(), &portal_route);
+    EXPECT_TRUE(portal_route.is_direct());
+  };
+
+  check_fenced_replacement();
+  environment_.RunUntilIdle();
+  ASSERT_EQ(staged_launched_.size(), 2u);
+  ASSERT_TRUE(staged_launched_[1]->pending_prepare);
+  check_fenced_replacement();
+
+  // Finish core #2 prepare -> replacement delegate receives rotated credentials.
+  std::move(staged_launched_[1]->pending_prepare)
+      .Run({.ready = true,
+            .port = staged_launched_[1]->port,
+            .registration_id = staged_launched_[1]->registration_id,
+            .local_credentials = net::AuthCredentials(
+                base::ASCIIToUTF16(staged_launched_[1]->username),
+                base::ASCIIToUTF16(staged_launched_[1]->password)),
+            .transport = aegis_access::RegisteredProxyTransport::kHttp});
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(source_->is_ready());
+
+  const auto new_header = aegis_access::FormatLoopbackBasicAuthorizationHeader(
+      staged_launched_[1]->username, staged_launched_[1]->password);
+  ASSERT_TRUE(new_header.has_value());
+  EXPECT_NE(*new_header, *old_header);
+
+  net::ProxyInfo resolved2;
+  resolved2.UseDirect();
+  delegate2->OnResolveProxy(GURL("https://target.example/"),
+                            net::NetworkAnonymizationKey(), "GET",
+                            net::ProxyRetryInfoMap(), &resolved2);
+  ASSERT_FALSE(resolved2.is_direct());
+  EXPECT_EQ(resolved2.proxy_chain().First().GetPort(),
+            staged_launched_[1]->port);
+  const auto tunnel2 = delegate2->OnBeforeTunnelRequest(
+      resolved2.proxy_chain(), 0,
+      base::BindOnce([](const net::HttpRequestHeaders&) {}));
+  ASSERT_TRUE(tunnel2.has_value());
+  EXPECT_EQ(tunnel2->GetHeader(net::HttpRequestHeaders::kProxyAuthorization),
+            *new_header);
+}
+
+TEST_F(AccessAccountNodeSourceTest,
+       ColdStartProcessRecycleFencesFirstPacketUntilCatalogAndLoopbackActivate) {
+  base::ScopedTempDir cold_dir;
+  ASSERT_TRUE(cold_dir.CreateUniqueTempDir());
+  auto cold_profile =
+      TestingProfile::Builder()
+          .SetPath(cold_dir.GetPath())
+          .AddTestingFactory(
+              ProfileNetworkContextServiceFactory::GetInstance(),
+              base::BindRepeating([](content::BrowserContext* context)
+                                      -> std::unique_ptr<KeyedService> {
+                return std::make_unique<ProfileNetworkContextService>(
+                    Profile::FromBrowserContext(context));
+              }))
+          .Build();
+  cold_profile->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                      "global");
+
+  auto* cold_transport =
+      AccessNetworkContextTransport::GetOrCreate(cold_profile.get());
+  ASSERT_TRUE(cold_transport);
+  cold_transport->EnsureAndroidAccountFenceIfNeeded();
+
+  network::mojom::NetworkContextParams cold_params;
+  ASSERT_TRUE(AccessNetworkContextTransport::ConfigureNetworkContext(
+      cold_profile.get(), {}, &cold_params));
+  auto cold_delegate = std::make_unique<network::NetworkServiceProxyDelegate>(
+      std::move(cold_params.initial_custom_proxy_config),
+      std::move(cold_params.custom_proxy_config_client_receiver),
+      mojo::PendingRemote<network::mojom::CustomProxyConnectionObserver>());
+
+  auto* cold_source = AccessAccountNodeSource::GetOrCreate(cold_profile.get());
+  ASSERT_TRUE(cold_source);
+  cold_source->SetHealthIntervalsForTesting(base::Hours(1), base::Hours(1));
+  cold_source->SetCoreFactoryForTesting(base::BindRepeating(
+      &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
+  cold_source->SetContinuousDemand(true);
+
+  // First packet after cold start (before catalog/session refresh completes)
+  // fails closed to 127.0.0.1:1 while portal URL resolves DIRECT.
+  net::ProxyInfo blocked_route;
+  blocked_route.UseDirect();
+  cold_delegate->OnResolveProxy(GURL("https://target.example/"),
+                                net::NetworkAnonymizationKey(), "GET",
+                                net::ProxyRetryInfoMap(), &blocked_route);
+  ASSERT_FALSE(blocked_route.is_direct());
+  EXPECT_EQ(blocked_route.proxy_chain().First().GetHost(), "127.0.0.1");
+  EXPECT_EQ(blocked_route.proxy_chain().First().GetPort(), 1u);
+  const auto blocked_tunnel = cold_delegate->OnBeforeTunnelRequest(
+      blocked_route.proxy_chain(), 0,
+      base::BindOnce([](const net::HttpRequestHeaders&) {}));
+  ASSERT_FALSE(blocked_tunnel.has_value());
+  EXPECT_EQ(blocked_tunnel.error(), net::ERR_PROXY_CONNECTION_FAILED);
+
+  net::ProxyInfo portal_route;
+  portal_route.UseNamedProxy("http://native.example:3128");
+  cold_delegate->OnResolveProxy(GURL(AEGIS_LINK_PORTAL_ORIGIN),
+                                net::NetworkAnonymizationKey(), "GET",
+                                net::ProxyRetryInfoMap(), &portal_route);
+  EXPECT_TRUE(portal_route.is_direct());
+
+  // Catalog recovery lifts the fence into an active authenticated loopback.
+  const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
+  cold_source->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-cold",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {n1}});
+  environment_.RunUntilIdle();
+
+  ASSERT_EQ(staged_launched_.size(), 1u);
+  EXPECT_TRUE(cold_source->is_ready());
+  net::ProxyInfo live_route;
+  live_route.UseDirect();
+  cold_delegate->OnResolveProxy(GURL("https://target.example/"),
+                                net::NetworkAnonymizationKey(), "GET",
+                                net::ProxyRetryInfoMap(), &live_route);
+  ASSERT_FALSE(live_route.is_direct());
+  EXPECT_EQ(live_route.proxy_chain().First().GetPort(),
+            staged_launched_[0]->port);
+  const auto live_tunnel = cold_delegate->OnBeforeTunnelRequest(
+      live_route.proxy_chain(), 0,
+      base::BindOnce([](const net::HttpRequestHeaders&) {}));
+  ASSERT_TRUE(live_tunnel.has_value());
+  EXPECT_TRUE(
+      live_tunnel->HasHeader(net::HttpRequestHeaders::kProxyAuthorization));
+}
+
+TEST_F(AccessAccountNodeSourceTest,
+       NetworkChangeAdvancesEpochAndReverifiesActiveCoreWithoutDirectLeak) {
+  profile_->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                  "global");
+  source_->SetCoreFactoryForTesting(base::BindRepeating(
+      &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
+  auto delegate = std::make_unique<network::NetworkServiceProxyDelegate>(
+      std::move(context_params_.initial_custom_proxy_config),
+      std::move(context_params_.custom_proxy_config_client_receiver),
+      mojo::PendingRemote<network::mojom::CustomProxyConnectionObserver>());
+
+  const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-net",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {n1}});
+  base::test::TestFuture<bool> ready;
+  source_->EnsureReadyForRequest(owner_, ready.GetCallback());
+  EXPECT_TRUE(ready.Get());
+  ASSERT_EQ(staged_launched_.size(), 1u);
+
+  const uint64_t epoch_before = transport_->network_epoch();
+  const int verify_before = staged_launched_[0]->verify_calls;
+  net::NetworkChangeNotifier::NotifyObserversOfNetworkChangeForTests(
+      net::NetworkChangeNotifier::CONNECTION_WIFI);
+  environment_.RunUntilIdle();
+
+  EXPECT_EQ(transport_->network_epoch(), epoch_before + 1);
+  EXPECT_EQ(staged_launched_[0]->verify_calls, verify_before + 1);
+  const auto endpoint = transport_->PreparedProxyForGroup(
+      owner_, std::string(aegis_access::kAccountManagedProxyGroupId));
+  ASSERT_TRUE(endpoint.has_value());
+  EXPECT_EQ(endpoint->generations.network_epoch, epoch_before + 1);
+
+  net::ProxyInfo route;
+  route.UseDirect();
+  delegate->OnResolveProxy(GURL("https://target.example/"),
+                           net::NetworkAnonymizationKey(), "GET",
+                           net::ProxyRetryInfoMap(), &route);
+  ASSERT_FALSE(route.is_direct());
+  EXPECT_EQ(route.proxy_chain().First().GetPort(), staged_launched_[0]->port);
 }
 
 }  // namespace

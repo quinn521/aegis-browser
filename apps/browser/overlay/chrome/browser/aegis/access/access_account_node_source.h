@@ -19,10 +19,17 @@
 #include "base/supports_user_data.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
+#include "build/build_config.h"
+#if BUILDFLAG(IS_ANDROID)
+#include "base/memory/ref_counted.h"
+#include "chrome/browser/aegis/access/access_android_core_manager.h"
+#else
 #include "chrome/browser/aegis/access/access_core_log_store.h"
 #include "chrome/browser/aegis/access/access_local_core_manager.h"
+#endif
 #include "chrome/browser/ui/webui/aegis/link_account_core.h"
 #include "components/aegis_access/access_account_node_scheduler.h"
+#include "components/aegis_access/access_android_loopback_lease.h"
 #include "components/aegis_access/access_route_types.h"
 #include "net/base/auth.h"
 
@@ -30,15 +37,30 @@ class Profile;
 
 namespace aegis::access {
 
+#if BUILDFLAG(IS_ANDROID)
+class AccessCoreLogStore
+    : public base::RefCountedThreadSafe<AccessCoreLogStore> {
+ private:
+  friend class base::RefCountedThreadSafe<AccessCoreLogStore>;
+  ~AccessCoreLogStore() = default;
+};
+
+using AccessLocalCoreReady = AccessAndroidLoopbackReady;
+#endif
+
 class AccessAccountNodeSource : public base::SupportsUserData::Data {
  public:
   class CoreAdapter {
    public:
     virtual ~CoreAdapter() = default;
+    virtual bool RequiresPostRegistrationActivation() const;
     virtual void Prepare(
         base::OnceCallback<void(AccessLocalCoreReady)> completion) = 0;
+    virtual void Activate(base::TimeDelta remaining_lease,
+                          base::OnceCallback<void(bool)> completion);
     virtual void Verify(
         base::OnceCallback<void(AccessLocalCoreReady)> completion) = 0;
+    virtual void RevokeForwarding();
     virtual void Stop(base::OnceClosure completion) = 0;
     virtual void SetStoppedCallback(
         base::RepeatingCallback<void(std::string)> callback) = 0;
@@ -50,6 +72,7 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data {
 
   static bool IsAdmittedForProfile(Profile* profile);
   static bool HasActiveAccountSession(Profile* profile);
+  static void RestoreAfterProcessStartup(Profile* profile);
   static AccessAccountNodeSource* Get(Profile* profile);
   static AccessAccountNodeSource* GetOrCreate(Profile* profile);
 
@@ -120,6 +143,9 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data {
   void SetCoreFactoryForTesting(CoreFactory factory);
   void SetHealthIntervalsForTesting(base::TimeDelta steady_interval,
                                     base::TimeDelta retry_interval);
+  void SetLoopbackLeaseForTesting(base::TimeDelta lease);
+  aegis_access::AndroidLoopbackLeaseStage
+  loopback_lease_stage_for_testing() const;
   void ApplyCatalogSnapshotForTesting(
       aegis::link::AccountCatalogSnapshot snapshot);
   void TriggerHealthProbeForTesting();
@@ -128,17 +154,38 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data {
   explicit AccessAccountNodeSource(Profile* profile);
 
   void OnCatalogUpdated();
+  void OnDefaultContextEvent(bool clients_disconnected);
+  void OnNetworkEpochChanged();
   void ApplyCatalogSnapshot(aegis::link::AccountCatalogSnapshot snapshot);
   void ApplyTransition(
       const aegis_access::AccountNodeScheduleTransition& transition,
       bool had_active_demand);
   void CommitAccountIdentityIfNeeded(const std::string& account_id);
-  void FenceAndRetireCurrentCore(bool publish_unavailable);
+  void FenceAndRetireCurrentCore(bool publish_unavailable,
+                                 bool clear_loopback_subscription = false);
+  static void DestroyRetiringCoreAfterRemovalAck(
+      std::unique_ptr<CoreAdapter> retiring,
+      std::unique_ptr<aegis_access::AndroidLoopbackLeaseController> lease,
+      bool acked);
   void StartPrepareSelectedNode();
   void LaunchSelectedNodeCore(uint64_t epoch);
   void OnCoordinatorRestoredForPrepare(uint64_t epoch, bool restored);
-  void OnCorePrepared(uint64_t epoch, AccessLocalCoreReady result);
+  void OnCorePrepared(uint64_t epoch,
+                      uint64_t prep_network_epoch,
+                      AccessLocalCoreReady result);
+  void OnLoopbackRegisteredWithNetworkService(uint64_t epoch,
+                                              uint64_t prep_network_epoch,
+                                              AccessLocalCoreReady result,
+                                              bool network_context_attached,
+                                              bool accepted);
+  void OnCoreActivated(uint64_t epoch,
+                       uint64_t prep_network_epoch,
+                       AccessLocalCoreReady result,
+                       bool activated);
+  void CompleteCoreReady(uint64_t epoch, AccessLocalCoreReady result);
+  void OnLeaseRenewalDue();
   bool RegisterPreparedEndpoint(const aegis_access::OwnershipKey& owner,
+                                uint64_t prep_network_epoch,
                                 const AccessLocalCoreReady& result);
   void PublishCurrentPolicyIfPresent(const aegis_access::OwnershipKey& owner,
                                      base::OnceCallback<void(bool)> completion);
@@ -156,22 +203,29 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data {
   scoped_refptr<AccessCoreLogStore> log_store_;
   CoreFactory core_factory_;
   base::CallbackListSubscription catalog_subscription_;
+  base::CallbackListSubscription context_event_subscription_;
+  base::CallbackListSubscription network_epoch_subscription_;
   base::RepeatingCallbackList<void(bool)> state_observers_;
 
   aegis_access::AccountNodeScheduler scheduler_;
   std::unique_ptr<CoreAdapter> core_;
+  std::unique_ptr<aegis_access::AndroidLoopbackLeaseController> lease_controller_;
   std::optional<aegis_access::OwnershipKey> bound_owner_;
   std::string active_registration_id_;
   uint16_t active_port_ = 0;
   std::optional<net::AuthCredentials> active_credentials_;
+  uint64_t active_selection_generation_ = 0;
   bool preparing_ = false;
   bool core_ready_ = false;
   bool continuous_demand_ = false;
   bool health_probe_in_flight_ = false;
+  bool destroying_ = false;
 
   base::TimeDelta steady_health_interval_ = base::Seconds(30);
   base::TimeDelta retry_health_interval_ = base::Seconds(2);
+  base::TimeDelta loopback_lease_duration_ = base::Hours(6);
   base::OneShotTimer health_timer_;
+  base::OneShotTimer lease_renewal_timer_;
 
   std::vector<base::OnceCallback<void(AccessLocalCoreReady)>>
       publication_waiters_;
