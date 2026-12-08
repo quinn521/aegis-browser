@@ -448,4 +448,62 @@ final class AccessAccountNodeSchedulerTests: XCTestCase {
             .direct
         )
     }
+
+    func testLivePortalPrincipalSessionAndDirectArrayCatalogContract() throws {
+        // 1. Live Windows/macOS /api/v1/auth/session schema: { data: { principal, csrf_token } }
+        let liveSessionJSON = """
+        {
+          "data": {
+            "principal": {
+              "kind": "user",
+              "id": "usr_live_1",
+              "email": "live@gcsa.test",
+              "display_name": "Live Tester"
+            },
+            "csrf_token": "csrf_abc_123"
+          }
+        }
+        """
+        let snap = try AccessLinkPortalSessionSnapshot.parse(data: Data(liveSessionJSON.utf8))
+        XCTAssertTrue(snap.authenticated)
+        XCTAssertEqual(snap.accountID, "usr_live_1")
+        XCTAssertEqual(snap.displayName, "Live Tester")
+        XCTAssertEqual(snap.csrfToken, "csrf_abc_123")
+
+        let nullPrincipal = try AccessLinkPortalSessionSnapshot.parse(data: Data(#"{"data":{"principal":null}}"#.utf8))
+        XCTAssertFalse(nullPrincipal.authenticated)
+        XCTAssertNil(nullPrincipal.accountID)
+
+        // 2. Live /api/v1/me/browser-proxies schema: top-level array under "data",
+        //    includes "name" (stripped/unexposed), allows omitted protocol/transport/security/flow,
+        //    and empty short_id "".
+        let liveRow: [String: Any] = [
+            "id": "sg01",
+            "name": "SG01 · VLESS + REALITY + Vision",
+            "host": "198.51.100.77",
+            "port": 443,
+            "server_name": "reality.example.com",
+            "public_key": Self.samplePublicKey,
+            "short_id": "",
+            "uuid": Self.sampleUUID1,
+        ]
+        let catalogData = try JSONSerialization.data(withJSONObject: ["data": [liveRow]])
+        let catalog = try AccessLinkProxyCatalogParser.parse(data: catalogData)
+        XCTAssertEqual(catalog.count, 1)
+        XCTAssertEqual(catalog[0].id, "sg01")
+        XCTAssertEqual(catalog[0].parameters.shortID, "")
+
+        // Reject odd-length short_id or control chars in name.
+        var badShortID = liveRow
+        badShortID["short_id"] = "abc"
+        XCTAssertThrowsError(try AccessLinkProxyCatalogParser.parse(
+            data: try JSONSerialization.data(withJSONObject: ["data": [badShortID]])
+        ))
+
+        var badName = liveRow
+        badName["name"] = "bad\u{07}name"
+        XCTAssertThrowsError(try AccessLinkProxyCatalogParser.parse(
+            data: try JSONSerialization.data(withJSONObject: ["data": [badName]])
+        ))
+    }
 }

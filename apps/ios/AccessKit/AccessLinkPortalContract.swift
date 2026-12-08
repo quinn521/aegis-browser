@@ -41,22 +41,73 @@ public struct AccessLinkPortalSessionSnapshot: Equatable, Sendable {
     public let authenticated: Bool
     public let accountID: String?
     public let displayName: String?
+    public let csrfToken: String?
 
-    public init(authenticated: Bool, accountID: String?, displayName: String? = nil) {
+    public init(
+        authenticated: Bool,
+        accountID: String?,
+        displayName: String? = nil,
+        csrfToken: String? = nil
+    ) {
         self.authenticated = authenticated
         self.accountID = accountID
         self.displayName = displayName
+        self.csrfToken = csrfToken
     }
 
     public static func parse(data: Data) throws -> AccessLinkPortalSessionSnapshot {
         guard data.count <= 65_536,
-              let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
-              let payload = root["data"] as? [String: Any],
-              let authenticated = payload["authenticated"] as? Bool else {
+              let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            throw AccessLinkContractError.invalidJSON
+        }
+        if root["data"] is NSNull {
+            return AccessLinkPortalSessionSnapshot(authenticated: false, accountID: nil)
+        }
+        guard let payload = root["data"] as? [String: Any] else {
+            throw AccessLinkContractError.invalidJSON
+        }
+
+        // Canonical live Windows/macOS portal schema:
+        // { "data": { "principal": { "kind": "user", "id": "...", "email": "...", "display_name": "..." }, "csrf_token": "..." } }
+        if payload["authenticated"] == nil {
+            guard let principalAny = payload["principal"] else {
+                return AccessLinkPortalSessionSnapshot(authenticated: false, accountID: nil)
+            }
+            if principalAny is NSNull {
+                return AccessLinkPortalSessionSnapshot(authenticated: false, accountID: nil)
+            }
+            guard let principal = principalAny as? [String: Any],
+                  (principal["kind"] as? String) == "user",
+                  let id = principal["id"] as? String else {
+                throw AccessLinkContractError.invalidJSON
+            }
+            let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedID.isEmpty, trimmedID == id, trimmedID.utf8.count <= 256 else {
+                throw AccessLinkContractError.invalidJSON
+            }
+            let email = (principal["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let email, !email.isEmpty else {
+                throw AccessLinkContractError.invalidJSON
+            }
+            let displayName = (principal["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let display = (displayName?.isEmpty == false ? displayName : nil) ?? email
+            let rawCsrf = (payload["csrf_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let csrf = (rawCsrf?.isEmpty == false) ? rawCsrf : nil
+            return AccessLinkPortalSessionSnapshot(
+                authenticated: true,
+                accountID: trimmedID,
+                displayName: display,
+                csrfToken: csrf
+            )
+        }
+
+        // Loopback fixture compatibility schema:
+        // { "data": { "authenticated": true, "user": { "id": "...", "email": "...", "name": "..." } } }
+        guard let authenticated = payload["authenticated"] as? Bool else {
             throw AccessLinkContractError.invalidJSON
         }
         if !authenticated {
-            return AccessLinkPortalSessionSnapshot(authenticated: false, accountID: nil, displayName: nil)
+            return AccessLinkPortalSessionSnapshot(authenticated: false, accountID: nil)
         }
         guard let user = payload["user"] as? [String: Any],
               let id = user["id"] as? String else {
@@ -69,7 +120,14 @@ public struct AccessLinkPortalSessionSnapshot: Equatable, Sendable {
         let email = (user["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = (user["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let display = (email?.isEmpty == false ? email : nil) ?? (name?.isEmpty == false ? name : nil)
-        return AccessLinkPortalSessionSnapshot(authenticated: true, accountID: trimmedID, displayName: display)
+        let rawCsrf = (payload["csrf_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let csrf = (rawCsrf?.isEmpty == false) ? rawCsrf : nil
+        return AccessLinkPortalSessionSnapshot(
+            authenticated: true,
+            accountID: trimmedID,
+            displayName: display,
+            csrfToken: csrf
+        )
     }
 }
 
@@ -220,6 +278,7 @@ public struct AccessLinkManagedProxyNode: Equatable, Sendable {
 public enum AccessLinkProxyCatalogParser {
     private static let allowedKeys: Set<String> = [
         "id",
+        "name",
         "host",
         "port",
         "protocol",
@@ -233,13 +292,24 @@ public enum AccessLinkProxyCatalogParser {
         "fingerprint",
     ]
 
+    private static let publicKeyChars = CharacterSet(
+        charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+    )
+
     /// Validates the entire catalog batch. Any malformed row, unexpected field,
     /// disallowed protocol/transport/security/flow, or duplicate `id` rejects the whole batch.
     public static func parse(data: Data) throws -> [AccessLinkManagedProxyNode] {
         guard data.count <= 512 * 1024,
-              let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
-              let payload = root["data"] as? [String: Any],
-              let items = payload["items"] as? [Any] else {
+              let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            throw AccessLinkContractError.invalidCatalog
+        }
+        let items: [Any]
+        if let directItems = root["data"] as? [Any] {
+            items = directItems
+        } else if let payload = root["data"] as? [String: Any],
+                  let nestedItems = payload["items"] as? [Any] {
+            items = nestedItems
+        } else {
             throw AccessLinkContractError.invalidCatalog
         }
         guard items.count <= 128 else {
@@ -262,15 +332,44 @@ public enum AccessLinkProxyCatalogParser {
                   CFGetTypeID(portNumber) != CFBooleanGetTypeID(),
                   let portInt = Int(exactly: portNumber),
                   (1...65_535).contains(portInt),
-                  (row["protocol"] as? String) == "vless",
-                  (row["transport"] as? String) == AccessRealityVisionParameters.admittedNetwork,
-                  (row["security"] as? String) == AccessRealityVisionParameters.admittedSecurity,
-                  (row["flow"] as? String) == AccessRealityVisionParameters.admittedFlow,
                   let uuid = row["uuid"] as? String,
                   let serverName = row["server_name"] as? String,
                   let publicKey = row["public_key"] as? String,
-                  let shortID = row["short_id"] as? String else {
+                  publicKey.utf8.count == 43,
+                  publicKey.unicodeScalars.allSatisfy({ publicKeyChars.contains($0) }),
+                  let shortID = row["short_id"] as? String,
+                  shortID.utf8.count <= 16,
+                  shortID.utf8.count % 2 == 0,
+                  shortID.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }) else {
                 throw AccessLinkContractError.invalidCatalog
+            }
+            if let rawName = row["name"] {
+                guard let name = rawName as? String,
+                      !name.isEmpty,
+                      name.utf8.count <= 512,
+                      name.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F }) else {
+                    throw AccessLinkContractError.invalidCatalog
+                }
+            }
+            if let proto = row["protocol"] {
+                guard (proto as? String) == "vless" else {
+                    throw AccessLinkContractError.invalidCatalog
+                }
+            }
+            if let transport = row["transport"] {
+                guard (transport as? String) == AccessRealityVisionParameters.admittedNetwork else {
+                    throw AccessLinkContractError.invalidCatalog
+                }
+            }
+            if let security = row["security"] {
+                guard (security as? String) == AccessRealityVisionParameters.admittedSecurity else {
+                    throw AccessLinkContractError.invalidCatalog
+                }
+            }
+            if let flow = row["flow"] {
+                guard (flow as? String) == AccessRealityVisionParameters.admittedFlow else {
+                    throw AccessLinkContractError.invalidCatalog
+                }
             }
             let fingerprint: String
             if let explicitFP = row["fingerprint"] {

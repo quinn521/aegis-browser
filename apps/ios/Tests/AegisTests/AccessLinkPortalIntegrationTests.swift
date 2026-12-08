@@ -763,4 +763,198 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         coordinator.setProxyEnabled(true, host: recoveryHost, scopeID: tab.browsingScopeID, isPrivate: false)
         XCTAssertTrue(coordinator.canSendMainFrame(tab: tab, url: try XCTUnwrap(URL(string: "https://recovery.example.com/"))))
     }
+
+    func testLivePortalWireContractInteractiveCookieSignInSoftSubscriptionAndCsrfLogout() async throws {
+        let server = try LiveProtocolPortalServer()
+        defer { server.stop() }
+
+        let client = try AccessLinkPortalClient(
+            origin: "http://127.0.0.1:\(server.port)",
+            allowSimulatorLoopback: true
+        )
+        let keychain = AccessLinkPortalKeychain(service: "test.live.portal." + UUID().uuidString)
+        addTeardownBlock { try? keychain.save(nil) }
+
+        let suite = "test.live.portal.defaults." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let session = AccessLinkPortalSession(
+            channel: .beta,
+            client: client,
+            keychain: keychain,
+            defaults: defaults
+        )
+
+        let signedIn = await session.completeInteractiveSignIn(
+            cookieName: "aegis_dev_user",
+            cookieValue: "live_cookie_tok"
+        )
+        XCTAssertTrue(signedIn)
+        XCTAssertTrue(session.isSignedIn)
+        // Subscription returned 500, yet node catalog succeeded and permits routing per Section 5.1.
+        XCTAssertNil(session.subscriptionSummary)
+        XCTAssertTrue(session.permitsManagedConnection)
+        XCTAssertEqual(try session.selectActiveNodeParametersForDemand().address, "198.51.100.31")
+        XCTAssertEqual(session.gcsaRules?.totalEntryCount, 1)
+        XCTAssertTrue(server.sawProxyAccountHeader)
+        XCTAssertFalse(server.sawBearerOnLiveCookie)
+
+        await session.signOut(remoteLogout: true)
+        XCTAssertEqual(session.state, .signedOut)
+        XCTAssertTrue(server.verifiedCsrfLogout)
+    }
+}
+
+private final class LiveProtocolPortalServer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "test.aegis.ios.live-portal-wire")
+    private(set) var port: UInt16 = 0
+    private(set) var sawProxyAccountHeader = false
+    private(set) var sawBearerOnLiveCookie = false
+    private(set) var verifiedCsrfLogout = false
+
+    private static let rulesBody = "+live-portal-rule.example.com\n"
+    private static let rulesVersion: String = {
+        let digest = SHA256.hash(data: Data(rulesBody.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "v1-\(digest)"
+    }()
+
+    init() throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: params)
+        self.listener = listener
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { ready.signal() }
+        }
+        listener.newConnectionHandler = { [weak self] conn in
+            self?.handle(conn)
+        }
+        listener.start(queue: queue)
+        guard ready.wait(timeout: .now() + 5) == .success, let bound = listener.port?.rawValue, bound != 0 else {
+            throw NSError(domain: "LiveProtocolPortalServer", code: 1)
+        }
+        self.port = bound
+    }
+
+    func stop() {
+        listener.cancel()
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        receiveHTTPRequest(on: conn, buffer: Data())
+    }
+
+    private func receiveHTTPRequest(on conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, _ in
+            guard let self else {
+                conn.cancel()
+                return
+            }
+            var accumulated = buffer
+            if let data {
+                accumulated.append(data)
+            }
+            let separator = Data("\r\n\r\n".utf8)
+            if let range = accumulated.range(of: separator) {
+                let headerData = accumulated[..<range.lowerBound]
+                let bodyData = accumulated[range.upperBound...]
+                let headerString = String(data: headerData, encoding: .utf8) ?? ""
+                let headerLines = headerString.components(separatedBy: "\r\n")
+                let reqLine = (headerLines.first ?? "").split(separator: " ")
+                let method = reqLine.count > 0 ? String(reqLine[0]) : "GET"
+                let path = reqLine.count > 1 ? String(reqLine[1]) : "/"
+                var headers: [String: String] = [:]
+                for line in headerLines.dropFirst() {
+                    if let colon = line.firstIndex(of: ":") {
+                        let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                        let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                        headers[k] = v
+                    }
+                }
+                let expectedLength = headers["content-length"].flatMap(Int.init) ?? 0
+                if bodyData.count >= expectedLength || isComplete {
+                    let bodySlice = bodyData.prefix(expectedLength)
+                    let body = String(data: Data(bodySlice), encoding: .utf8) ?? ""
+                    let resp = self.respond(method: method, path: path, headers: headers, body: body)
+                    conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
+                    return
+                }
+            }
+            if isComplete {
+                conn.cancel()
+                return
+            }
+            self.receiveHTTPRequest(on: conn, buffer: accumulated)
+        }
+    }
+
+    private func respond(method: String, path: String, headers: [String: String], body: String) -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        if headers["authorization"] != nil {
+            sawBearerOnLiveCookie = true
+        }
+        guard headers["cookie"] == "aegis_dev_user=live_cookie_tok" else {
+            return makeHTTP(status: 401, contentType: "application/json", extraHeaders: [], body: #"{"error":"unauthorized"}"#)
+        }
+        if method == "GET" && path == "/api/v1/auth/session" {
+            return makeHTTP(
+                status: 200,
+                contentType: "application/json",
+                extraHeaders: [],
+                body: #"{"data":{"principal":{"kind":"user","id":"acct_live","email":"live@gcsa.test","display_name":"Live User"},"csrf_token":"csrf_live_999"}}"#
+            )
+        }
+        if method == "GET" && path == "/api/v1/me/browser-proxies" {
+            if headers["x-aegis-browser-account"] == "acct_live" {
+                sawProxyAccountHeader = true
+            }
+            let bodyJSON = """
+            {"data":[{"id":"live1","name":"US01 · VLESS + REALITY + Vision","host":"198.51.100.31","port":443,"server_name":"reality.example.com","public_key":"\(LoopbackPortalServer.pubKey1)","short_id":"","uuid":"\(LoopbackPortalServer.uuid1)"}]}
+            """
+            return makeHTTP(
+                status: 200,
+                contentType: "application/json",
+                extraHeaders: ["X-Aegis-Rules-Version: \(Self.rulesVersion)"],
+                body: bodyJSON
+            )
+        }
+        if method == "GET" && path == "/api/v1/me/subscription" {
+            return makeHTTP(status: 500, contentType: "application/json", extraHeaders: [], body: #"{"error":"unavailable"}"#)
+        }
+        if method == "GET" && path == "/api/v1/me/browser-rules" {
+            return makeHTTP(
+                status: 200,
+                contentType: "text/plain; charset=utf-8",
+                extraHeaders: ["X-Aegis-Rules-Version: \(Self.rulesVersion)"],
+                body: Self.rulesBody
+            )
+        }
+        if method == "POST" && path == "/api/v1/auth/logout" {
+            if headers["x-csrf-token"] == "csrf_live_999",
+               headers["x-aegis-browser-account"] == "acct_live",
+               headers["origin"] == "http://127.0.0.1:\(port)",
+               body == "{}" {
+                verifiedCsrfLogout = true
+            }
+            return makeHTTP(status: 200, contentType: "application/json", extraHeaders: [], body: #"{"data":{"logged_out":true}}"#)
+        }
+        return makeHTTP(status: 404, contentType: "application/json", extraHeaders: [], body: #"{"error":"not_found"}"#)
+    }
+
+    private func makeHTTP(status: Int, contentType: String, extraHeaders: [String], body: String) -> Data {
+        let payload = Data(body.utf8)
+        let headerBlock = ([
+            "HTTP/1.1 \(status) OK",
+            "Content-Type: \(contentType)",
+            "Content-Length: \(payload.count)",
+            "Connection: close",
+        ] + extraHeaders).joined(separator: "\r\n") + "\r\n\r\n"
+        return Data(headerBlock.utf8) + payload
+    }
 }
