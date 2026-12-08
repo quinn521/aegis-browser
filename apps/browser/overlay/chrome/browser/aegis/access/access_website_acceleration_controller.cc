@@ -1017,6 +1017,38 @@ void AccessWebsiteAccelerationController::RestoreCachedCommunityRules() {
       candidate.overseas_to_mainland.proxy_domains.empty()) {
     return;
   }
+  // Lists added after the first cache schema are optional for legacy caches,
+  // but a present list must validate completely.
+  if (const base::ListValue* cn_exact = dict.FindList("cn_exact_proxy");
+      cn_exact && !ReadValidatedStringList(
+                      cn_exact,
+                      &candidate.overseas_to_mainland.exact_proxy_hosts)) {
+    return;
+  }
+  if (const base::ListValue* ov_exact_direct = dict.FindList("ov_exact_direct");
+      ov_exact_direct &&
+      !ReadValidatedStringList(
+          ov_exact_direct, &candidate.mainland_to_overseas.exact_direct_hosts)) {
+    return;
+  }
+  // Restore the decoded category membership. Only legacy caches without it
+  // fall back to inference in PopulateDefaultCategoryProjections().
+  if (const base::ListValue* membership = dict.FindList("category_membership")) {
+    std::vector<std::string> entries;
+    entries.reserve(membership->size());
+    for (const auto& v : *membership) {
+      if (!v.is_string() || !IsRegistrableAutomaticDomain(
+                                v.GetString().substr(
+                                    v.GetString().rfind(':') + 1))) {
+        return;
+      }
+      entries.push_back(v.GetString());
+    }
+    if (!entries.empty() &&
+        !aegis_access::RestoreCategoryMembership(entries, &candidate)) {
+      return;
+    }
+  }
   aegis_access::PopulateDefaultCategoryProjections(&candidate);
   community_snapshot_ = std::move(candidate);
   community_updated_at_ =
@@ -1114,7 +1146,14 @@ void AccessWebsiteAccelerationController::PersistCommunityRulesSnapshot(
           .Set("ov_direct_domains",
                ToListValue(snapshot.mainland_to_overseas.direct_domains))
           .Set("cn_proxy_domains",
-               ToListValue(snapshot.overseas_to_mainland.proxy_domains)));
+               ToListValue(snapshot.overseas_to_mainland.proxy_domains))
+          .Set("cn_exact_proxy",
+               ToListValue(snapshot.overseas_to_mainland.exact_proxy_hosts))
+          .Set("ov_exact_direct",
+               ToListValue(snapshot.mainland_to_overseas.exact_direct_hosts))
+          .Set("category_membership",
+               ToListValue(
+                   aegis_access::SerializeCategoryMembership(snapshot))));
 }
 
 void AccessWebsiteAccelerationController::RefreshCommunityRules() {
@@ -1348,6 +1387,9 @@ bool AccessWebsiteAccelerationController::
   }
   for (auto& [cat, domains] : decoded->mainland_category_domains) {
     filter_registrable(&domains);
+  }
+  for (auto& [cat, hosts] : decoded->mainland_category_exact_hosts) {
+    filter_registrable(&hosts);
   }
   aegis_access::PopulateDefaultCategoryProjections(&*decoded);
   if (decoded->mainland_to_overseas.proxy_domains.empty() ||

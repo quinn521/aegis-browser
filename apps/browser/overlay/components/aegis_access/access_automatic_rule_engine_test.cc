@@ -1,6 +1,7 @@
 // Copyright 2026 GCSA
 #include "components/aegis_access/access_automatic_rule_engine.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -271,6 +272,122 @@ void TestGeoSiteProtobufWireDecoderAndMonotonicReleaseGuard() {
           "decoded DOUBAN category projection must match");
 }
 
+void TestMainlandCategoryExactHostsAndPersistedMembership() {
+  using aegis_access::AutomaticDevAlphaRuleExtensions;
+  using aegis_access::AutomaticHostRouteDecision;
+  using aegis_access::CommunityGeoSiteSnapshot;
+  using aegis_access::CommunityRuleScope;
+  using aegis_access::DecodeOfficialGeoSiteDatabase;
+  using aegis_access::EvaluateAutomaticHostRoute;
+  using aegis_access::MainlandCategory;
+  using aegis_access::MergeAutomaticRuleSources;
+  using aegis_access::NetworkRegion;
+  using aegis_access::PopulateDefaultCategoryProjections;
+  using aegis_access::RestoreCategoryMembership;
+  using aegis_access::SerializeCategoryMembership;
+
+  const std::string sha =
+      "ff32ecaf4a8c1d010fe89e1228fdd77f5f4d8e540ee0160b853cb13d6c2423a2";
+  std::vector<uint8_t> db;
+  AppendLengthDelimited(&db, 1,
+                        EncodeGeoGroup("GFWLIST-CN", {{2, "wikipedia.org"}}));
+  AppendLengthDelimited(
+      &db, 1, EncodeGeoGroup("GFWLIST-CN-EXCLUDE", {{2, "cdn.ampproject.org"}}));
+  AppendLengthDelimited(
+      &db, 1,
+      EncodeGeoGroup("DOUBAN", {{2, "douban.com"},
+                                {2, "new-douban.org"},
+                                {3, "exact-douban.org"}}));
+  AppendLengthDelimited(&db, 1,
+                        EncodeGeoGroup("MEITUAN", {{2, "meituan.com"}}));
+  const auto decoded = DecodeOfficialGeoSiteDatabase(
+      db, "20261201010101", "2026-12-01T01:02:00Z", sha);
+  Require(decoded.has_value(), "synthetic DOUBAN/MEITUAN database must decode");
+  const auto& douban_exact =
+      decoded->mainland_category_exact_hosts.at(MainlandCategory::kDouban);
+  const auto& douban_suffix =
+      decoded->mainland_category_domains.at(MainlandCategory::kDouban);
+  Require(douban_exact.size() == 1 && douban_exact[0] == "exact-douban.org",
+          "kind-3 DOUBAN row must stay an exact category host");
+  Require(std::find(douban_suffix.begin(), douban_suffix.end(),
+                    "exact-douban.org") == douban_suffix.end(),
+          "kind-3 DOUBAN row must not be widened into a suffix domain");
+
+  // Category scope must not proxy subdomains that whole-set leaves direct.
+  AutomaticDevAlphaRuleExtensions whole_ext;
+  whole_ext.admitted = true;
+  AutomaticDevAlphaRuleExtensions douban_ext = whole_ext;
+  douban_ext.community_scope = CommunityRuleScope::kCategories;
+  douban_ext.mainland_categories = {MainlandCategory::kDouban};
+  for (const auto* ext : {&whole_ext, &douban_ext}) {
+    const auto merged = MergeAutomaticRuleSources(
+        NetworkRegion::kOutsideMainlandChina, /*community_enabled=*/true,
+        *decoded, /*gcsa_enabled=*/false, /*signed_in=*/false, nullptr, {},
+        "link.gcsa.com", {}, *ext);
+    Require(EvaluateAutomaticHostRoute("exact-douban.org", "link.gcsa.com", {},
+                                       merged) ==
+                AutomaticHostRouteDecision::kProxyRule,
+            "exact DOUBAN host must accelerate in whole-set and category scope");
+    Require(EvaluateAutomaticHostRoute("sub.exact-douban.org", "link.gcsa.com",
+                                       {}, merged) ==
+                AutomaticHostRouteDecision::kDirectUnmatched,
+            "subdomain of an exact DOUBAN host must stay direct in every scope");
+  }
+
+  // Persisted membership survives restart without re-guessing categories.
+  const std::vector<std::string> membership =
+      SerializeCategoryMembership(*decoded);
+  CommunityGeoSiteSnapshot restored = *decoded;
+  restored.overseas_category_hosts.clear();
+  restored.mainland_category_domains.clear();
+  restored.mainland_category_exact_hosts.clear();
+  Require(RestoreCategoryMembership(membership, &restored),
+          "serialized category membership must restore");
+  Require(restored.mainland_category_domains ==
+                  decoded->mainland_category_domains &&
+              restored.mainland_category_exact_hosts ==
+                  decoded->mainland_category_exact_hosts &&
+              restored.overseas_category_hosts ==
+                  decoded->overseas_category_hosts,
+          "restored category membership must equal decoded membership");
+
+  // Legacy inference (no persisted membership) would misfile the new DOUBAN
+  // domain as MEITUAN; persisted membership must not.
+  CommunityGeoSiteSnapshot legacy = restored;
+  legacy.overseas_category_hosts.clear();
+  legacy.mainland_category_domains.clear();
+  legacy.mainland_category_exact_hosts.clear();
+  PopulateDefaultCategoryProjections(&legacy);
+  const auto& legacy_meituan =
+      legacy.mainland_category_domains.at(MainlandCategory::kMeituan);
+  Require(std::find(legacy_meituan.begin(), legacy_meituan.end(),
+                    "new-douban.org") != legacy_meituan.end(),
+          "legacy inference is limited to the built-in DOUBAN domains");
+  const auto& restored_douban =
+      restored.mainland_category_domains.at(MainlandCategory::kDouban);
+  Require(std::find(restored_douban.begin(), restored_douban.end(),
+                    "new-douban.org") != restored_douban.end(),
+          "persisted membership must keep new-douban.org in DOUBAN");
+
+  // Tampered or mismatched entries reject the whole restore untouched.
+  CommunityGeoSiteSnapshot tampered = restored;
+  for (const std::string& bad :
+       {std::string("cn:DOUBAN:suffix:evil-widen.org"),
+        std::string("cn:DOUBAN:suffix:exact-douban.org"),
+        std::string("cn:UNKNOWN:suffix:douban.com"),
+        std::string("ov:AI:suffix:wikipedia.org"), std::string("malformed")}) {
+    std::vector<std::string> entries = membership;
+    entries.push_back(bad);
+    Require(!RestoreCategoryMembership(entries, &tampered),
+            "tampered category membership entry must reject restore");
+    Require(tampered.mainland_category_domains ==
+                restored.mainland_category_domains,
+            "rejected restore must leave category maps untouched");
+  }
+  Require(!RestoreCategoryMembership({}, &tampered),
+          "empty membership must fall back to legacy inference");
+}
+
 void TestDevAlphaCategoriesCustomImportAndBetaFailClosedGate() {
   using aegis_access::AllMainlandCategories;
   using aegis_access::AllOverseasCategories;
@@ -450,6 +567,7 @@ int main() {
   TestBundledGeoSiteAndCrossRegionRouting();
   TestDualSourcePrecedenceAndGcsaDigestAndSignOutGate();
   TestGeoSiteProtobufWireDecoderAndMonotonicReleaseGuard();
+  TestMainlandCategoryExactHostsAndPersistedMembership();
   TestDevAlphaCategoriesCustomImportAndBetaFailClosedGate();
   std::cout << "PASS access_automatic_rule_engine_test\n";
   return 0;

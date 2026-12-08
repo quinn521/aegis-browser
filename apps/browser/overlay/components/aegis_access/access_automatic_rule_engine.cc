@@ -1065,13 +1065,18 @@ size_t CommunityGeoSiteSnapshot::ScopedEntryCountForRegion(
   };
   auto count_mainland = [&]() {
     std::set<std::string> domains;
+    std::set<std::string> exact_hosts;
     for (MainlandCategory cat : mainland_categories) {
       const auto it = mainland_category_domains.find(cat);
       if (it != mainland_category_domains.end()) {
         domains.insert(it->second.begin(), it->second.end());
       }
+      const auto exact_it = mainland_category_exact_hosts.find(cat);
+      if (exact_it != mainland_category_exact_hosts.end()) {
+        exact_hosts.insert(exact_it->second.begin(), exact_it->second.end());
+      }
     }
-    return domains.size();
+    return domains.size() + exact_hosts.size();
   };
   switch (region) {
     case NetworkRegion::kMainlandChina:
@@ -1104,19 +1109,133 @@ void PopulateDefaultCategoryProjections(CommunityGeoSiteSnapshot* snapshot) {
       snapshot->overseas_category_hosts[cat].assign(hosts.begin(), hosts.end());
     }
   }
-  if (snapshot->mainland_category_domains.empty()) {
-    std::set<std::string_view> douban_set(kDefaultDoubanDomains.begin(),
-                                          kDefaultDoubanDomains.end());
-    for (const std::string& dom : snapshot->overseas_to_mainland.proxy_domains) {
-      if (douban_set.contains(dom)) {
-        snapshot->mainland_category_domains[MainlandCategory::kDouban].push_back(
-            dom);
-      } else {
-        snapshot->mainland_category_domains[MainlandCategory::kMeituan]
-            .push_back(dom);
+  if (snapshot->mainland_category_domains.empty() &&
+      snapshot->mainland_category_exact_hosts.empty()) {
+    // Legacy inference only: caches written before category membership was
+    // persisted cannot know the decoded group of each entry.
+    auto infer = [](std::string_view host) {
+      for (std::string_view douban : kDefaultDoubanDomains) {
+        if (host == douban ||
+            (host.size() > douban.size() && host.ends_with(douban) &&
+             host[host.size() - douban.size() - 1] == '.')) {
+          return MainlandCategory::kDouban;
+        }
       }
+      return MainlandCategory::kMeituan;
+    };
+    for (const std::string& dom : snapshot->overseas_to_mainland.proxy_domains) {
+      snapshot->mainland_category_domains[infer(dom)].push_back(dom);
+    }
+    for (const std::string& host :
+         snapshot->overseas_to_mainland.exact_proxy_hosts) {
+      snapshot->mainland_category_exact_hosts[infer(host)].push_back(host);
     }
   }
+}
+
+std::vector<std::string> SerializeCategoryMembership(
+    const CommunityGeoSiteSnapshot& snapshot) {
+  std::set<std::string> out;
+  for (const auto& [cat, hosts] : snapshot.overseas_category_hosts) {
+    for (const std::string& host : hosts) {
+      out.insert(std::string("ov:")
+                     .append(OverseasCategoryToString(cat))
+                     .append(":exact:")
+                     .append(host));
+    }
+  }
+  for (const auto& [cat, domains] : snapshot.mainland_category_domains) {
+    for (const std::string& dom : domains) {
+      out.insert(std::string("cn:")
+                     .append(MainlandCategoryToString(cat))
+                     .append(":suffix:")
+                     .append(dom));
+    }
+  }
+  for (const auto& [cat, hosts] : snapshot.mainland_category_exact_hosts) {
+    for (const std::string& host : hosts) {
+      out.insert(std::string("cn:")
+                     .append(MainlandCategoryToString(cat))
+                     .append(":exact:")
+                     .append(host));
+    }
+  }
+  return std::vector<std::string>(out.begin(), out.end());
+}
+
+bool RestoreCategoryMembership(const std::vector<std::string>& entries,
+                               CommunityGeoSiteSnapshot* snapshot) {
+  if (!snapshot || entries.empty()) {
+    return false;
+  }
+  std::map<OverseasCategory, std::set<std::string>> overseas;
+  std::map<MainlandCategory, std::set<std::string>> mainland_suffix;
+  std::map<MainlandCategory, std::set<std::string>> mainland_exact;
+  for (const std::string& entry : entries) {
+    const size_t first = entry.find(':');
+    const size_t second =
+        first == std::string::npos ? first : entry.find(':', first + 1);
+    const size_t third =
+        second == std::string::npos ? second : entry.find(':', second + 1);
+    if (third == std::string::npos) {
+      return false;
+    }
+    const std::string_view view(entry);
+    const std::string_view scope = view.substr(0, first);
+    const std::string_view category = view.substr(first + 1, second - first - 1);
+    const std::string_view kind = view.substr(second + 1, third - second - 1);
+    const std::string host(view.substr(third + 1));
+    if (!IsSyntacticallyValidAutomaticRuleDomain(host)) {
+      return false;
+    }
+    if (scope == "ov") {
+      const auto cat = ParseOverseasCategory(category);
+      if (!cat || kind != "exact" ||
+          !MatchesDomainOrExactInSortedVectors(
+              host, snapshot->mainland_to_overseas.proxy_domains,
+              snapshot->mainland_to_overseas.exact_proxy_hosts) ||
+          MatchesDomainOrExactInSortedVectors(
+              host, snapshot->mainland_to_overseas.direct_domains,
+              snapshot->mainland_to_overseas.exact_direct_hosts)) {
+        return false;
+      }
+      overseas[*cat].insert(host);
+    } else if (scope == "cn") {
+      const auto cat = ParseMainlandCategory(category);
+      if (!cat) {
+        return false;
+      }
+      const auto& whole_set = snapshot->overseas_to_mainland;
+      if (kind == "suffix" &&
+          std::binary_search(whole_set.proxy_domains.begin(),
+                             whole_set.proxy_domains.end(), host)) {
+        mainland_suffix[*cat].insert(host);
+      } else if (kind == "exact" &&
+                 std::binary_search(whole_set.exact_proxy_hosts.begin(),
+                                    whole_set.exact_proxy_hosts.end(), host)) {
+        mainland_exact[*cat].insert(host);
+      } else {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  snapshot->overseas_category_hosts.clear();
+  snapshot->mainland_category_domains.clear();
+  snapshot->mainland_category_exact_hosts.clear();
+  for (const auto& [cat, hosts] : overseas) {
+    snapshot->overseas_category_hosts[cat].assign(hosts.begin(), hosts.end());
+  }
+  for (const auto& [cat, domains] : mainland_suffix) {
+    snapshot->mainland_category_domains[cat].assign(domains.begin(),
+                                                    domains.end());
+  }
+  for (const auto& [cat, hosts] : mainland_exact) {
+    snapshot->mainland_category_exact_hosts[cat].assign(hosts.begin(),
+                                                        hosts.end());
+  }
+  return true;
 }
 
 bool IsValidGeoSiteReleaseSuccessor(std::string_view candidate_tag,
@@ -1211,6 +1330,7 @@ std::optional<CommunityGeoSiteSnapshot> DecodeOfficialGeoSiteDatabase(
   std::vector<RawGeoRule> exclusion_rows;
   std::vector<RawGeoRule> domestic_rows;
   std::map<MainlandCategory, std::set<std::string>> mainland_by_cat;
+  std::map<MainlandCategory, std::set<std::string>> mainland_exact_by_cat;
   std::set<std::string> proven_projections;
   std::map<OverseasCategory, std::set<std::string>> proven_by_category;
 
@@ -1279,7 +1399,10 @@ std::optional<CommunityGeoSiteSnapshot> DecodeOfficialGeoSiteDatabase(
           return std::nullopt;
         }
         if (IsSyntacticallyValidAutomaticRuleDomain(r.value)) {
-          mainland_by_cat[cat].insert(r.value);
+          // Preserve the GeoSite match type: kind-2 is a suffix domain,
+          // kind-3 an exact host that must not cover subdomains.
+          (r.kind == 2 ? mainland_by_cat : mainland_exact_by_cat)[cat].insert(
+              r.value);
         }
         domestic_rows.push_back(std::move(r));
       }
@@ -1410,6 +1533,10 @@ std::optional<CommunityGeoSiteSnapshot> DecodeOfficialGeoSiteDatabase(
   for (const auto& [cat, domains] : mainland_by_cat) {
     snapshot.mainland_category_domains[cat].assign(domains.begin(),
                                                    domains.end());
+  }
+  for (const auto& [cat, hosts] : mainland_exact_by_cat) {
+    snapshot.mainland_category_exact_hosts[cat].assign(hosts.begin(),
+                                                       hosts.end());
   }
   return snapshot;
 }
@@ -1751,6 +1878,16 @@ MergedAutomaticRules MergeAutomaticRuleSources(
           if (it != community_snapshot.mainland_category_domains.end()) {
             for (const std::string& h : it->second) {
               if (valid(h) && base_proxy_dom.insert(h).second) {
+                ++out.active_community_entries;
+              }
+            }
+          }
+          const auto exact_it =
+              community_snapshot.mainland_category_exact_hosts.find(cat);
+          if (exact_it !=
+              community_snapshot.mainland_category_exact_hosts.end()) {
+            for (const std::string& h : exact_it->second) {
+              if (valid(h) && base_exact_proxy.insert(h).second) {
                 ++out.active_community_entries;
               }
             }

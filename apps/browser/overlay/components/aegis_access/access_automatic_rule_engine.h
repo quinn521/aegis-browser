@@ -121,6 +121,10 @@ struct CommunityGeoSiteSnapshot {
   // Per-category Mainland suffix domains (DEV/Alpha scope == kCategories).
   std::map<MainlandCategory, std::vector<std::string>>
       mainland_category_domains;
+  // Per-category Mainland exact hosts (GeoSite kind-3 rows). These keep their
+  // exact-host semantics and are never widened into suffix rules.
+  std::map<MainlandCategory, std::vector<std::string>>
+      mainland_category_exact_hosts;
 
   size_t EntryCountForRegion(NetworkRegion region) const;
   size_t ScopedEntryCountForRegion(
@@ -138,9 +142,26 @@ struct CommunityGeoSiteSnapshot {
 // published 2026-11-28T01:18:08Z, sha256 ff32ecaf...).
 const CommunityGeoSiteSnapshot& BundledCommunityGeoSiteSnapshot();
 
-// Populates overseas_category_hosts and mainland_category_domains from a
-// snapshot's admitted whole-set inventories when restoring legacy caches.
+// Populates overseas_category_hosts and the Mainland category maps from a
+// snapshot's admitted whole-set inventories when restoring legacy caches that
+// predate persisted category membership. Maps that are already populated are
+// left untouched.
 void PopulateDefaultCategoryProjections(CommunityGeoSiteSnapshot* snapshot);
+
+// Serializes decoded category membership for the local rule cache as
+// "ov:<CATEGORY>:exact:<host>", "cn:<CATEGORY>:suffix:<domain>" and
+// "cn:<CATEGORY>:exact:<host>" entries (sorted, de-duplicated).
+std::vector<std::string> SerializeCategoryMembership(
+    const CommunityGeoSiteSnapshot& snapshot);
+
+// Restores membership written by SerializeCategoryMembership(). Every entry
+// must be well formed and admitted by |snapshot|'s whole-set inventories
+// (Mainland suffix/exact entries must be present in overseas_to_mainland with
+// the same match type; overseas hosts must be admitted proxy hosts). On any
+// violation, or when |entries| is empty, the category maps are left untouched
+// and false is returned.
+bool RestoreCategoryMembership(const std::vector<std::string>& entries,
+                               CommunityGeoSiteSnapshot* snapshot);
 
 // Validates a 14-digit UTC GeoSite release tag (YYYYMMDDHHMMSS) and enforces
 // monotonic non-rollback progression against |high_water_tag|.
