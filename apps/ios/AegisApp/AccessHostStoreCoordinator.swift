@@ -1107,7 +1107,12 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             let region = activePortalRegion(view: view, useCurrentRegion: false)
             if region == .outsideMainland {
                 if let view {
-                    return selectedMainlandCategories.reduce(0) { sum, cat in
+                    let savedMainlandScope: Set<AccessGeoSiteCategory> = view.selection.map { selection in
+                        selection.automaticScope == nil
+                            ? selection.categories.intersection(AccessGeoSiteCache.Selection.mainlandCategories)
+                            : selection.selectedMainlandCategories
+                    } ?? AccessGeoSiteCache.Selection.mainlandCategories
+                    return selectedMainlandCategories.intersection(savedMainlandScope).reduce(0) { sum, cat in
                         if case .available(let group, _)? = view.groups[cat] {
                             return sum + group.rules.count
                         }
@@ -1333,6 +1338,12 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 return .indeterminate
             }
             if effectiveScope == .categories {
+                let savedMainlandScope: Set<AccessGeoSiteCategory> = view.selection.map { selection in
+                    selection.automaticScope == nil
+                        ? selection.categories.intersection(AccessGeoSiteCache.Selection.mainlandCategories)
+                        : selection.selectedMainlandCategories
+                } ?? AccessGeoSiteCache.Selection.mainlandCategories
+                let allowedMainlandCategories = selectedMainlandCategories.intersection(savedMainlandScope)
                 let automaticRegion = routingRegion(useCurrent: useCurrentRegion)
                 if portalManualRegionOverride == nil,
                    view.selection?.hasUnknownRegion(automaticRegion: automaticRegion) == true {
@@ -1345,11 +1356,11 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                        }) {
                         return .indeterminate
                     }
-                    if !selectedMainlandCategories.isEmpty {
+                    if !allowedMainlandCategories.isEmpty {
                         if view.status != .ready {
                             return .indeterminate
                         }
-                        let mainlandHold = selectedMainlandCategories.contains { category in
+                        let mainlandHold = allowedMainlandCategories.contains { category in
                             switch view.groups[category] {
                             case .expired(let group, _):
                                 return group?.rules.contains(where: { $0.matches(host) }) != false
@@ -1367,10 +1378,10 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 }
                 let region = activePortalRegion(view: view, useCurrentRegion: useCurrentRegion)
                 if region == .outsideMainland {
-                    guard !selectedMainlandCategories.isEmpty else { return .original }
+                    guard !allowedMainlandCategories.isEmpty else { return .original }
                     guard view.status == .ready else { return .indeterminate }
                     var unresolved = false
-                    for category in selectedMainlandCategories {
+                    for category in allowedMainlandCategories {
                         switch view.groups[category] {
                         case .available(let group, _):
                             if group.rules.contains(where: { $0.matches(host) }) {
@@ -1495,11 +1506,11 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         if activeGcsa?.matchesProxy(host) == true {
             return .service
         }
-        if communityRoute == .indeterminate {
-            return .indeterminate
-        }
         if legacyRouteIntent(tab: tab, key: key) == .on {
             return .legacy
+        }
+        if communityRoute == .indeterminate {
+            return .indeterminate
         }
         return .original
     }

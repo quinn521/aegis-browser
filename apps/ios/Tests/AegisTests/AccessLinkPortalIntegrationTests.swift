@@ -745,5 +745,22 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: doubanURL))
         XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: meituanURL))
         XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: chatgptURL))
+
+        // 4. Saved mainlandEnabled == false in cache selection must prevent category mode from
+        //    re-enabling Mainland categories, and an independent recovery route must survive holds.
+        var disabledMainland = try XCTUnwrap(cache.selection)
+        disabledMainland.mainlandEnabled = false
+        try cache.setSelection(disabledMainland)
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: doubanURL))
+
+        // Re-enable Mainland with unknown automatic region (hold -> .indeterminate) and verify
+        // an independent recovery intent still allows main-frame navigation.
+        var autoMainland = try XCTUnwrap(cache.selection)
+        autoMainland.mainlandEnabled = true
+        autoMainland.regionSource = .automatic
+        try cache.setSelection(autoMainland)
+        let recoveryHost = try AccessSiteHost("recovery.example.com")
+        coordinator.setProxyEnabled(true, host: recoveryHost, scopeID: tab.browsingScopeID, isPrivate: false)
+        XCTAssertTrue(coordinator.canSendMainFrame(tab: tab, url: try XCTUnwrap(URL(string: "https://recovery.example.com/"))))
     }
 }
