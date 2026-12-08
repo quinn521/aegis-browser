@@ -3,6 +3,12 @@
 
 #include <atomic>
 
+#include "build/build_config.h"
+#if BUILDFLAG(IS_ANDROID)
+#include "base/android/apk_info.h"  // nogncheck
+#include "chrome/browser/android/aegis_access_options_buildflags.h"  // nogncheck
+#include "chrome/browser/android/aegis_access_options_identity.h"  // nogncheck
+#endif
 #include "chrome/browser/aegis/access/access_buildflags.h"
 #include "chrome/common/channel_info.h"
 #include "components/aegis_access/browser_request_metadata_seed.h"
@@ -12,6 +18,7 @@ namespace aegis::access {
 namespace {
 std::atomic<int> g_fixed_https_denied_for_testing{0};
 
+#if !BUILDFLAG(IS_ANDROID)
 aegis_access::BrowserReleaseChannel BrowserReleaseChannel() {
   switch (chrome::GetChannel()) {
     case version_info::Channel::STABLE:
@@ -27,6 +34,17 @@ aegis_access::BrowserReleaseChannel BrowserReleaseChannel() {
   }
   return aegis_access::BrowserReleaseChannel::kInvalid;
 }
+#endif
+
+#if BUILDFLAG(IS_ANDROID)
+std::string_view AndroidDeclaredProductChannel() {
+  std::string_view declared = BUILDFLAG(AEGIS_ANDROID_ACCESS_PRODUCT_CHANNEL);
+  if (declared == "unknown") {
+    declared = BUILDFLAG(AEGIS_ACCESS_PRODUCT_CHANNEL);
+  }
+  return declared;
+}
+#endif
 }  // namespace
 
 aegis_access::ChannelNamespace BundledAccessTestChannel() {
@@ -40,11 +58,17 @@ aegis_access::ChannelNamespace BundledAccessTestChannel() {
 }
 
 aegis_access::AccessBuildIdentity AccessBuildIdentityForCurrentBuild() {
+#if BUILDFLAG(IS_ANDROID)
+  return ResolveAndroidAccessBuildIdentity(
+      AndroidDeclaredProductChannel(),
+      BUILDFLAG(AEGIS_ANDROID_INTERNAL_ACCESS_OPTIONS), chrome::GetChannel());
+#else
   const auto declared = aegis_access::ParseAccessProductChannel(
       BUILDFLAG(AEGIS_ACCESS_PRODUCT_CHANNEL));
   return aegis_access::ResolveAccessBuildIdentity(
       declared, BrowserReleaseChannel(), BundledAccessTestChannel(),
       BUILDFLAG(AEGIS_ACCESS_INTERNAL_OPTIONS));
+#endif
 }
 
 bool CanUseAccessOptionsForCurrentBuild(aegis_access::AccessOptionsOperation operation) {
@@ -61,9 +85,18 @@ bool CanUseFixedHttpsProxyForCurrentBuild() {
 }
 
 bool CanUseAccountAccelerationForCurrentBuild() {
+#if BUILDFLAG(IS_ANDROID)
+  return CanUseAndroidAccountAcceleration(
+      base::android::apk_info::package_name(),
+      base::android::apk_info::host_package_name(),
+      AndroidDeclaredProductChannel(),
+      BUILDFLAG(AEGIS_ANDROID_INTERNAL_ACCESS_OPTIONS), chrome::GetChannel(),
+      BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
+#else
   return aegis_access::CanUseAccountAccelerationInBeta(
       AccessBuildIdentityForCurrentBuild(),
       BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
+#endif
 }
 
 bool CanUseAutomaticCategoriesAndCustomRulesForCurrentBuild() {

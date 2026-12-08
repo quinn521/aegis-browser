@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   formatQuotaBytes,
+  initializeAccountQuotaCard,
   planDetails,
   proxyPanel,
   quotaDetails,
@@ -613,4 +614,131 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
     customRules: { available: true, hasSnapshot: false, enabled: false, count: 0 },
   }), { clearCustomRules: true });
   assert.equal(fields.get("ruleCustomClear").hidden, true);
+});
+
+test("Android A-1 账号与额度卡片：常驻 128-bit 已用/剩余流量（缺失回退 —）、原生登录与退出、零节点暴露", async (t) => {
+  const ids = [
+    "signedOut",
+    "directTitle",
+    "directHint",
+    "login",
+    "summary",
+    "identity",
+    "planStatus",
+    "plan",
+    "quotaRows",
+    "usedLabel",
+    "usedValue",
+    "remainingLabel",
+    "remainingValue",
+    "accountActions",
+    "signOut",
+  ];
+  const fields = new Map(
+    ids.map((id) => [
+      id,
+      {
+        dataset: {},
+        hidden: id === "signedOut" || id === "quotaRows" || id === "accountActions",
+        disabled: false,
+        tagName: id === "login" || id === "signOut" ? "BUTTON" : "DIV",
+        textContent: id === "usedValue" || id === "remainingValue" ? "—" : "",
+      },
+    ]),
+  );
+  globalThis.document = { addEventListener() {}, hidden: false };
+  const requests = [];
+  const root = { querySelector: (selector) => fields.get(selector.slice(1)) ?? null };
+  const lifecycle = new AbortController();
+  t.after(() => {
+    lifecycle.abort();
+    delete globalThis.document;
+  });
+
+  initializeAccountQuotaCard(root, lifecycle.signal, (action, input = {}) => {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    requests.push({ action, input, resolve, reject });
+    return promise;
+  }, "zh-CN");
+
+  // 初始无节点控件：文案绝不提及“订阅节点”。
+  assert.equal(fields.get("directTitle").textContent, "尚未登录 Aegis Link");
+  assert.doesNotMatch(fields.get("directHint").textContent, /节点/);
+  assert.equal(fields.get("usedLabel").textContent, "已用流量");
+  assert.equal(fields.get("remainingLabel").textContent, "剩余流量");
+  assert.equal(fields.get("signOut").textContent, "退出登录");
+
+  // 1) 未登录（401 -> signin）：展示登录入口，点击按钮发起原生 login。
+  assert.equal(requests[0].action, "session");
+  requests.shift().reject("signin");
+  await Promise.resolve();
+  assert.equal(fields.get("signedOut").hidden, false);
+  assert.equal(fields.get("summary").hidden, true);
+  assert.equal(fields.get("quotaRows").hidden, true);
+
+  fields.get("login").onclick();
+  assert.equal(requests[0].action, "login");
+  requests.shift().resolve(true);
+  await Promise.resolve();
+
+  // 2) 重新核验登录成功：套餐返回前流量两行即常驻显示「—」，返回有效 128-bit 计数后精确格式化。
+  globalThis.document.hidden = false;
+  // 模拟页面重新可见触发重验：改用新实例直接覆盖已登录与缺字段回退。
+  const signedInLifecycle = new AbortController();
+  t.after(() => signedInLifecycle.abort());
+  initializeAccountQuotaCard(root, signedInLifecycle.signal, (action, input = {}) => {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    requests.push({ action, input, resolve, reject });
+    return promise;
+  }, "zh-CN");
+
+  assert.equal(requests[0].action, "session");
+  requests.shift().resolve({
+    id: "user-android-1",
+    email: "user@example.com",
+    origin: "https://link.gcsa.com",
+    proxyControls: false,
+  });
+  await Promise.resolve();
+  assert.equal(fields.get("identity").textContent, "user@example.com");
+  assert.equal(fields.get("quotaRows").hidden, false);
+  assert.equal(fields.get("usedValue").textContent, "—");
+  assert.equal(fields.get("remainingValue").textContent, "—");
+  assert.equal(fields.get("accountActions").hidden, false);
+
+  assert.equal(requests[0].action, "subscription");
+  assert.deepEqual(requests[0].input, { account: "user-android-1" });
+  requests.shift().resolve({
+    state: "active",
+    plan: "Aegis Pro",
+    end: "2026-12-31T00:00:00Z",
+    quotaBytes: "340282366920938463463374607431768211455",
+    usedBytes: "1073741824",
+    remainingBytes: "340282366920938463463374607430694469631",
+  });
+  await Promise.resolve();
+  assert.equal(fields.get("planStatus").textContent, "订阅有效");
+  assert.equal(fields.get("planStatus").dataset.active, "true");
+  assert.equal(fields.get("usedValue").textContent, "1.00 GiB");
+  assert.notEqual(fields.get("remainingValue").textContent, "—");
+
+  // 3) 退出登录暂时断网时保留已核验状态并提示重试；随后退出成功立即撤销展示并切回未登录。
+  const firstSignOut = fields.get("signOut").onclick();
+  assert.equal(fields.get("signOut").disabled, true);
+  assert.equal(requests[0].action, "logout");
+  assert.deepEqual(requests[0].input, { account: "user-android-1" });
+  requests.shift().reject("network");
+  await firstSignOut;
+  assert.equal(fields.get("signOut").disabled, false);
+  assert.equal(fields.get("signedOut").hidden, true);
+  assert.match(fields.get("plan").textContent, /退出登录失败/);
+
+  const secondSignOut = fields.get("signOut").onclick();
+  assert.equal(requests[0].action, "logout");
+  requests.shift().resolve(true);
+  await secondSignOut;
+  assert.equal(fields.get("signedOut").hidden, false);
+  assert.equal(fields.get("summary").hidden, true);
+  assert.equal(fields.get("quotaRows").hidden, true);
+  assert.equal(fields.get("identity").textContent, "");
 });

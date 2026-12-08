@@ -1,0 +1,1387 @@
+From 30b43de03c7c8209b90f92a5a949077898c113f4 Mon Sep 17 00:00:00 2001
+From: Aegis Browser <dev@localhost>
+Date: Tue, 8 Dec 2026 18:14:40 +0800
+Subject: [PATCH] feat(access-android): enable headless link account core and
+ mobile quota card
+
+---
+ chrome/browser/aegis/access/BUILD.gn          |   6 +
+ .../aegis/access/access_build_channel.cc      |  33 +++
+ .../browser/resources/aegis/account_proxy.js  | 253 ++++++++++++++++++
+ chrome/browser/resources/aegis/aegis.css      |  70 +++++
+ chrome/browser/resources/aegis/aegis.html     |  23 ++
+ chrome/browser/resources/aegis/aegis.ts       |  16 ++
+ .../resources/aegis/mobile_settings.ts        |  23 +-
+ chrome/browser/resources/aegis/proxy.js       | 157 +----------
+ chrome/browser/ui/webui/aegis/BUILD.gn        | 103 +++----
+ chrome/browser/ui/webui/aegis/aegis_ui.cc     |   4 +-
+ .../ui/webui/aegis/aegis_ui_handler.cc        |   4 +
+ .../ui/webui/aegis/link_account_core.cc       |   2 +-
+ .../ui/webui/aegis/link_account_handler.cc    | 121 +++++++--
+ .../ui/webui/aegis/link_account_handler.h     |   8 +-
+ .../ui/webui/aegis/link_browser_login.cc      |  11 +-
+ chrome/browser/ui/webui/aegis/link_session.cc |  26 +-
+ chrome/common/aegis/link_account.h            |   2 +
+ 17 files changed, 626 insertions(+), 236 deletions(-)
+
+diff --git a/chrome/browser/aegis/access/BUILD.gn b/chrome/browser/aegis/access/BUILD.gn
+index 0d28d98ab14b39a0390203c37c4ba3c48bb5b346..658697a668bef4754180abd7f493c37a1c7adbbf 100644
+--- a/chrome/browser/aegis/access/BUILD.gn
++++ b/chrome/browser/aegis/access/BUILD.gn
+@@ -107,6 +107,12 @@ source_set("access_build_channel") {
+   if (is_mac) {
+     deps += [ ":verify_access_build_identity" ]
+   }
++  if (is_android) {
++    deps += [
++      "//base",
++      "//chrome/browser/android:aegis_access_options_buildflags",
++    ]
++  }
+ }
+ 
+ source_set("access_core_log") {
+diff --git a/chrome/browser/aegis/access/access_build_channel.cc b/chrome/browser/aegis/access/access_build_channel.cc
+index 4ba7c5d36d94cbcf071e424fb7ae87ae2b9c5402..824956fbc71af42d3e3a8df089595b69f4ceccd1 100644
+--- a/chrome/browser/aegis/access/access_build_channel.cc
++++ b/chrome/browser/aegis/access/access_build_channel.cc
+@@ -3,6 +3,12 @@
+ 
+ #include <atomic>
+ 
++#include "build/build_config.h"
++#if BUILDFLAG(IS_ANDROID)
++#include "base/android/apk_info.h"  // nogncheck
++#include "chrome/browser/android/aegis_access_options_buildflags.h"  // nogncheck
++#include "chrome/browser/android/aegis_access_options_identity.h"  // nogncheck
++#endif
+ #include "chrome/browser/aegis/access/access_buildflags.h"
+ #include "chrome/common/channel_info.h"
+ #include "components/aegis_access/browser_request_metadata_seed.h"
+@@ -12,6 +18,7 @@ namespace aegis::access {
+ namespace {
+ std::atomic<int> g_fixed_https_denied_for_testing{0};
+ 
++#if !BUILDFLAG(IS_ANDROID)
+ aegis_access::BrowserReleaseChannel BrowserReleaseChannel() {
+   switch (chrome::GetChannel()) {
+     case version_info::Channel::STABLE:
+@@ -27,6 +34,17 @@ aegis_access::BrowserReleaseChannel BrowserReleaseChannel() {
+   }
+   return aegis_access::BrowserReleaseChannel::kInvalid;
+ }
++#endif
++
++#if BUILDFLAG(IS_ANDROID)
++std::string_view AndroidDeclaredProductChannel() {
++  std::string_view declared = BUILDFLAG(AEGIS_ANDROID_ACCESS_PRODUCT_CHANNEL);
++  if (declared == "unknown") {
++    declared = BUILDFLAG(AEGIS_ACCESS_PRODUCT_CHANNEL);
++  }
++  return declared;
++}
++#endif
+ }  // namespace
+ 
+ aegis_access::ChannelNamespace BundledAccessTestChannel() {
+@@ -40,11 +58,17 @@ aegis_access::ChannelNamespace BundledAccessTestChannel() {
+ }
+ 
+ aegis_access::AccessBuildIdentity AccessBuildIdentityForCurrentBuild() {
++#if BUILDFLAG(IS_ANDROID)
++  return ResolveAndroidAccessBuildIdentity(
++      AndroidDeclaredProductChannel(),
++      BUILDFLAG(AEGIS_ANDROID_INTERNAL_ACCESS_OPTIONS), chrome::GetChannel());
++#else
+   const auto declared = aegis_access::ParseAccessProductChannel(
+       BUILDFLAG(AEGIS_ACCESS_PRODUCT_CHANNEL));
+   return aegis_access::ResolveAccessBuildIdentity(
+       declared, BrowserReleaseChannel(), BundledAccessTestChannel(),
+       BUILDFLAG(AEGIS_ACCESS_INTERNAL_OPTIONS));
++#endif
+ }
+ 
+ bool CanUseAccessOptionsForCurrentBuild(aegis_access::AccessOptionsOperation operation) {
+@@ -61,9 +85,18 @@ bool CanUseFixedHttpsProxyForCurrentBuild() {
+ }
+ 
+ bool CanUseAccountAccelerationForCurrentBuild() {
++#if BUILDFLAG(IS_ANDROID)
++  return CanUseAndroidAccountAcceleration(
++      base::android::apk_info::package_name(),
++      base::android::apk_info::host_package_name(),
++      AndroidDeclaredProductChannel(),
++      BUILDFLAG(AEGIS_ANDROID_INTERNAL_ACCESS_OPTIONS), chrome::GetChannel(),
++      BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
++#else
+   return aegis_access::CanUseAccountAccelerationInBeta(
+       AccessBuildIdentityForCurrentBuild(),
+       BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
++#endif
+ }
+ 
+ bool CanUseAutomaticCategoriesAndCustomRulesForCurrentBuild() {
+diff --git a/chrome/browser/resources/aegis/account_proxy.js b/chrome/browser/resources/aegis/account_proxy.js
+index c98144be4fc29710701293d0a6f39262558d4cf1..263069dc2a1ef70375a8ab63eef7db4378a1b265 100644
+--- a/chrome/browser/resources/aegis/account_proxy.js
++++ b/chrome/browser/resources/aegis/account_proxy.js
+@@ -633,3 +633,256 @@ export function quotaDetails(summary) {
+     quota: formatQuotaBytes(quotaBytes),
+   };
+ }
++
++// 统一驱动桌面代理/额度分区与 Android 原生设置「账号与额度」卡片：
++// 常驻展示已用流量与剩余流量（缺失或不一致回退「—」），非 Windows x64 绝不暴露任何节点控件。
++export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN") {
++  const lang = typeof language === "string" && language ? language : "zh-CN";
++  const zh = lang.startsWith("zh");
++  const isTraditional = /^zh-(?:TW|HK|Hant)/i.test(lang);
++  const text = (cn, en, tw = cn) => (!zh ? en : isTraditional ? tw : cn);
++  const el = (id) => root.querySelector("#" + id);
++  const identity = el("identity");
++  const plan = el("plan");
++  const planStatus = el("planStatus");
++  const signedOut = el("signedOut");
++  const summary = el("summary");
++  const quotaRows = el("quotaRows");
++  const usedLabel = el("usedLabel");
++  const usedValue = el("usedValue");
++  const remainingLabel = el("remainingLabel");
++  const remainingValue = el("remainingValue");
++  const accountActions = el("accountActions");
++  const manageAccount = el("manageAccount");
++  const signOut = el("signOut");
++  const login = el("login");
++  const checking = text(
++    "正在确认登录状态…",
++    "Checking sign-in status…",
++    "正在確認登入狀態…",
++  );
++  const hasProxyNodes = Boolean(el("proxyMode") && el("proxyNodes"));
++  const hasWebsiteAccelPanel = Boolean(el("websiteAcceleration"));
++  const isMacPlatform = Boolean(globalThis.navigator?.platform?.startsWith("Mac"));
++  const signedOutWebsiteAccel = hasWebsiteAccelPanel && isMacPlatform;
++  const show = hasProxyNodes
++    ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
++    : () => {};
++  const showWebsiteAccel = websiteAccelerationPanel(root, signal, call, zh);
++
++  const setSignedOutCopy = (proxyControls) => {
++    if (proxyControls === false) {
++      el("directTitle").textContent = text(
++        "尚未登录 Aegis Link",
++        "Not signed in to Aegis Link",
++        "尚未登入 Aegis Link",
++      );
++      el("directHint").textContent = hasWebsiteAccelPanel
++        ? text(
++            "登录后可查看套餐状态与流量额度，并使用网站加速服务。",
++            "Sign in to view your plan status and traffic quota, and use website acceleration.",
++            "登入後可檢視方案狀態與流量額度，並使用網站加速服務。",
++          )
++        : text(
++            "登录后可查看当前账号的套餐状态与流量额度。",
++            "Sign in to view your account plan status and traffic quota.",
++            "登入後可檢視目前帳號的方案狀態與流量額度。",
++          );
++    } else {
++      el("directTitle").textContent = text(
++        "当前使用直连",
++        "Connected directly",
++        "目前使用直連",
++      );
++      el("directHint").textContent = text(
++        "尚未登录。登录后可查看订阅节点，选择代理模式。",
++        "You’re signed out. Sign in to see your subscription nodes and choose a proxy mode.",
++        "尚未登入。登入後可檢視訂閱節點，選擇代理模式。",
++      );
++    }
++  };
++  setSignedOutCopy(hasProxyNodes && !isMacPlatform);
++  if (login) {
++    login.textContent = text(
++      "登录 Aegis Link",
++      "Sign in to Aegis Link",
++      "登入 Aegis Link",
++    );
++    if (login.tagName === "BUTTON") {
++      login.onclick = () => {
++        void call("login", {}).catch(() => {});
++      };
++    }
++  }
++  if (usedLabel) {
++    usedLabel.textContent = text("已用流量", "Used traffic", "已用流量");
++  }
++  if (remainingLabel) {
++    remainingLabel.textContent = text(
++      "剩余流量",
++      "Remaining traffic",
++      "剩餘流量",
++    );
++  }
++  if (manageAccount) {
++    manageAccount.textContent = text(
++      "账号管理与退出登录",
++      "Manage account and sign out",
++      "帳號管理與登出",
++    );
++  }
++  if (signOut) {
++    signOut.textContent = text("退出登录", "Sign out", "登出");
++  }
++
++  let account;
++  let pending = false;
++  let queued = false;
++  let revision = 0;
++  let timer;
++
++  function setQuota(details = { used: "—", remaining: "—" }, visible = false) {
++    if (!quotaRows) return;
++    quotaRows.hidden = !visible;
++    if (usedValue) usedValue.textContent = details.used;
++    if (remainingValue) remainingValue.textContent = details.remaining;
++  }
++
++  function clear() {
++    account = undefined;
++    identity.textContent = "";
++    planStatus.textContent = "";
++    delete planStatus.dataset.active;
++    plan.textContent = "";
++    signedOut.hidden = true;
++    summary.hidden = false;
++    setQuota(undefined, false);
++    if (accountActions) accountActions.hidden = true;
++    show(null);
++  }
++
++  function schedule(delay) {
++    clearTimeout(timer);
++    if (!signal.aborted && !document.hidden) timer = setTimeout(refresh, delay);
++  }
++
++  // 标签失焦隐藏或节点服务报告换号时，先撤下旧资料，使晚到的回执失效。
++  function recheckSession(delay) {
++    revision++;
++    clear();
++    plan.textContent = checking;
++    schedule(delay);
++  }
++
++  if (signOut) {
++    signOut.onclick = async () => {
++      if (!account || signOut.disabled) return;
++      const targetAccount = account;
++      signOut.disabled = true;
++      try {
++        await call("logout", { account: targetAccount });
++        if (signal.aborted) return;
++        revision++;
++        clearTimeout(timer);
++        clear();
++        summary.hidden = true;
++        signedOut.hidden = false;
++        showWebsiteAccel(signedOutWebsiteAccel);
++      } catch (error) {
++        if (signal.aborted) return;
++        if (error === "signin") {
++          revision++;
++          clearTimeout(timer);
++          clear();
++          summary.hidden = true;
++          signedOut.hidden = false;
++          showWebsiteAccel(signedOutWebsiteAccel);
++        } else {
++          plan.textContent = text(
++            "退出登录失败，请检查网络后重试。",
++            "Sign-out failed. Check your connection and retry.",
++            "登出失敗，請檢查網路後重試。",
++          );
++        }
++      } finally {
++        signOut.disabled = false;
++      }
++    };
++  }
++
++  // 原生会话和套餐读取共用一个请求槽；切回标签时合并待执行的核验。
++  async function refresh() {
++    if (signal.aborted || document.hidden) return;
++    if (pending) {
++      queued = true;
++      return;
++    }
++    pending = true;
++    const request = revision;
++    let delay = 60000;
++    let verified = false;
++    try {
++      const user = await call("session");
++      if (request !== revision) return;
++      if (user.id !== account) clear();
++      verified = true;
++      account = user.id;
++      const proxyControls = user.proxyControls !== false;
++      setSignedOutCopy(proxyControls);
++      identity.textContent = user.email;
++      setQuota(undefined, true);
++      if (accountActions) accountActions.hidden = proxyControls;
++      show(proxyControls ? user : null);
++      showWebsiteAccel(Boolean(user.websiteAcceleration));
++      const subscription = await call("subscription", { account });
++      if (request !== revision) return;
++      const { active, status, details } = planDetails(subscription, zh);
++      planStatus.dataset.active = String(active);
++      planStatus.textContent = status;
++      plan.textContent = details;
++      setQuota(quotaDetails(subscription), true);
++    } catch (error) {
++      if (request !== revision) return;
++      if (error === "signin") {
++        clear();
++        summary.hidden = true;
++        signedOut.hidden = false;
++        showWebsiteAccel(signedOutWebsiteAccel);
++      } else {
++        // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到占位行或节点控件。
++        if (!verified) clear();
++        else setQuota(undefined, true);
++        planStatus.textContent = "";
++        plan.textContent = verified
++          ? text(
++              "暂时无法读取套餐，稍后会自动重试。",
++              "Subscription unavailable. Retrying shortly.",
++              "暫時無法讀取方案，稍後會自動重試。",
++            )
++          : text(
++              "暂时无法确认登录状态，稍后会自动重试。",
++              "Cannot verify sign-in. Retrying shortly.",
++              "暫時無法確認登入狀態，稍後會自動重試。",
++            );
++        delay = 10000;
++      }
++    } finally {
++      pending = false;
++      if (queued) {
++        queued = false;
++        schedule(0);
++      } else if (request === revision) {
++        schedule(delay);
++      }
++    }
++  }
++
++  // 切走原生设置分区时文档仍可见，必须像关闭标签页一样撤销回包和定时器。
++  signal.addEventListener("abort", () => {
++    revision++;
++    clearTimeout(timer);
++  }, {once: true});
++  document.addEventListener("visibilitychange", () => recheckSession(0), {signal});
++  plan.textContent = checking;
++  void refresh();
++}
+diff --git a/chrome/browser/resources/aegis/aegis.css b/chrome/browser/resources/aegis/aegis.css
+index c96900fd5ea601a995bd048475faa1e813a8c059..f206b91bf98d3e26fb427ee858d954c962d97baf 100644
+--- a/chrome/browser/resources/aegis/aegis.css
++++ b/chrome/browser/resources/aegis/aegis.css
+@@ -1091,3 +1091,73 @@ body[data-workspace] .workspace-links a {
+   color: var(--settings-accent);
+   text-decoration: none;
+ }
++
++.account-quota #plan:empty,
++.account-quota #planStatus:empty {
++  display: none;
++}
++
++.account-quota h2 {
++  margin: 0;
++  font-size: 1.05rem;
++  font-weight: 600;
++  overflow-wrap: anywhere;
++}
++
++.account-quota #directHint {
++  margin: 6px 0 16px;
++}
++
++.account-quota .account-row {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 8px 12px;
++}
++
++.account-quota #planStatus {
++  padding: 3px 10px;
++  border-radius: 99px;
++  border: 1px solid var(--line);
++  color: var(--muted);
++  font-size: .82rem;
++}
++
++.account-quota #planStatus[data-active='true'] {
++  border-color: transparent;
++  background: light-dark(#e6f6ef, #1b443b);
++  color: light-dark(#087154, #7ae0bb);
++}
++
++.account-quota #plan {
++  margin: 8px 0 0;
++}
++
++.account-quota .quota-grid {
++  display: grid;
++  grid-template-columns: repeat(2, minmax(0, 1fr));
++  gap: 12px 16px;
++  margin: 14px 0 0;
++  padding: 12px 14px;
++  border: 1px solid var(--line);
++  border-radius: 10px;
++}
++
++.account-quota .quota-item {
++  margin: 0;
++}
++
++.account-quota .quota-item dt {
++  font-size: .8rem;
++  color: var(--muted);
++}
++
++.account-quota .quota-item dd {
++  margin: 4px 0 0;
++  font-size: 1rem;
++  font-weight: 600;
++}
++
++.account-quota .account-actions {
++  margin-top: 14px;
++}
+diff --git a/chrome/browser/resources/aegis/aegis.html b/chrome/browser/resources/aegis/aegis.html
+index 5ec93b15640b9a39cb900b70cf10e3df440d0934..4657a4e0a4f99d087785d92fa821bf8a13b08a76 100644
+--- a/chrome/browser/resources/aegis/aegis.html
++++ b/chrome/browser/resources/aegis/aegis.html
+@@ -26,6 +26,29 @@
+         <div><h1>$i18n{title}</h1>
+           <p class="subtitle">$i18n{subtitle}</p></div>
+       </header>
++      <section id="account-quota-settings" class="account-quota" hidden>
++        <div id="signedOut" aria-labelledby="directTitle" hidden>
++          <h2 id="directTitle"></h2>
++          <p class="meta" id="directHint"></p>
++          <div class="actions">
++            <button class="primary" id="login" type="button"></button>
++          </div>
++        </div>
++        <div id="summary">
++          <div class="account-row">
++            <h2 id="identity"></h2>
++            <span id="planStatus" role="status"></span>
++          </div>
++          <p class="meta" id="plan" role="status"></p>
++          <dl class="quota-grid" id="quotaRows" hidden>
++            <div class="quota-item"><dt id="usedLabel"></dt><dd id="usedValue">—</dd></div>
++            <div class="quota-item"><dt id="remainingLabel"></dt><dd id="remainingValue">—</dd></div>
++          </dl>
++          <div class="actions account-actions" id="accountActions" hidden>
++            <button id="signOut" type="button"></button>
++          </div>
++        </div>
++      </section>
+       <section class="overview" aria-labelledby="overview-title">
+         <div class="health">
+           <span class="health-dot" id="health-dot" aria-hidden="true"></span>
+diff --git a/chrome/browser/resources/aegis/aegis.ts b/chrome/browser/resources/aegis/aegis.ts
+index 126cfbfd84d77f185bb1763ee05f4ef47d2fb498..4c0ebf4ef70a56fb24a8d40f2aca365088a59cae 100644
+--- a/chrome/browser/resources/aegis/aegis.ts
++++ b/chrome/browser/resources/aegis/aegis.ts
+@@ -68,6 +68,7 @@ interface AegisStatus {
+   modelApiKeyConfigured?: boolean;
+   modelCredentialState?: string;
+   isAndroid?: boolean;
++  accountQuotaAvailable?: boolean;
+   torrentSupported?: boolean;
+   torrentDisclosureAcknowledged?: boolean;
+   torrentTaskId?: string;
+@@ -1618,9 +1619,24 @@ async function init() {
+       withRendererPolicyWorkerStatus(await requestSettings('getStatus'));
+   applyStatus(status);
+   if (status.isAndroid) {
++    let accountLifecycle: AbortController|null = null;
+     initializeMobileSettings(async section => {
+       const result: AegisStatus = await sendWithPromise('openBrowserAgent', section);
+       if (result.ok === false) throw new Error(result.error || 'unavailable');
++    }, {
++      accountQuotaAvailable: Boolean(status.accountQuotaAvailable),
++      onAccountActiveChange: active => {
++        accountLifecycle?.abort();
++        accountLifecycle = null;
++        if (!active) return;
++        const lifecycle = new AbortController();
++        accountLifecycle = lifecycle;
++        void import('/' + 'proxy.js').then((proxy: {initializeProxy: (root: HTMLElement, signal: AbortSignal) => void}) => {
++          if (!lifecycle.signal.aborted) {
++            proxy.initializeProxy(getRequiredElement('account-quota-settings'), lifecycle.signal);
++          }
++        }).catch((error) => { console.error(error); });
++      },
+     });
+     void initializeImageOcrSettings().catch((error) => { console.error(error); });
+   }
+diff --git a/chrome/browser/resources/aegis/mobile_settings.ts b/chrome/browser/resources/aegis/mobile_settings.ts
+index 82cdfa951ada47e575eb101c936d98b3db438de2..8fc5a9204eb113909b2b64d0f68193c0867febe7 100644
+--- a/chrome/browser/resources/aegis/mobile_settings.ts
++++ b/chrome/browser/resources/aegis/mobile_settings.ts
+@@ -1,7 +1,13 @@
+ // Copyright 2026 GCSA
+ // 移动端复用现有控件与配置，只调整入口和分组。
++export interface MobileSettingsOptions {
++  accountQuotaAvailable?: boolean;
++  onAccountActiveChange?: (active: boolean) => void;
++}
++
+ export function initializeMobileSettings(
+-    openAgent: (section: string) => Promise<unknown>) {
++    openAgent: (section: string) => Promise<unknown>,
++    options: MobileSettingsOptions = {}) {
+   const main = document.querySelector<HTMLElement>('main');
+   if (!main) throw Error('缺少移动设置主区域');
+   if (main.classList.contains('mobile-settings')) return;
+@@ -9,7 +15,16 @@ export function initializeMobileSettings(
+   const text = (zh: string, en: string, tw: string) =>
+       !language.startsWith('zh') ? en : /^zh-(?:TW|HK|Hant)/i.test(language) ? tw : zh;
+   const title = text('Aegis 设置', 'Aegis settings', 'Aegis 設定');
++  const accountSection = main.querySelector<HTMLElement>('#account-quota-settings');
++  const accountAvailable = Boolean(options.accountQuotaAvailable && accountSection);
++  if (accountSection) accountSection.hidden = !accountAvailable;
+   const groups = [
++    ...(accountAvailable ? [{
++      id: 'account',
++      title: text('账号与额度', 'Account and quota', '帳號與額度'),
++      hint: text('Aegis Link 套餐状态与已用/剩余流量', 'Aegis Link plan status and used/remaining traffic', 'Aegis Link 方案狀態與已用/剩餘流量'),
++      selectors: '#account-quota-settings',
++    }] : []),
+     {id: 'privacy', title: text('隐私与防护', 'Privacy and protection', '隱私與防護'),
+       hint: text('跟踪拦截、广告过滤与网站防护', 'Trackers, filters and website protection', '追蹤攔截、廣告過濾與網站防護'),
+       selectors: '.overview, .activity, .modules, .diagnostics, .filters'},
+@@ -96,6 +111,7 @@ export function initializeMobileSettings(
+   main.classList.add('mobile-settings');
+   document.body.classList.add('mobile-settings-shell');
+   main.querySelector<HTMLElement>(':scope > .note')?.setAttribute('hidden', '');
++  let accountActive = false;
+   const render = (focus: boolean) => {
+     const fragment = location.hash.slice(1);
+     const legacy = new Map([['overview-title', 'privacy'], ['activity-log', 'privacy'], ['fp-probe', 'privacy'], ['privacy-result', 'ai']]);
+@@ -108,6 +124,11 @@ export function initializeMobileSettings(
+         '按功能分类管理浏览器设置。', 'Manage browser settings by category.', '依功能分類管理瀏覽器設定。');
+     document.title = heading.textContent;
+     for (const [key, page] of pages) page.hidden = key !== group?.id;
++    const nextAccountActive = accountAvailable && group?.id === 'account';
++    if (nextAccountActive !== accountActive) {
++      accountActive = nextAccountActive;
++      options.onAccountActiveChange?.(accountActive);
++    }
+     if (focus) {
+       window.scrollTo(0, 0);
+       heading.focus({preventScroll: true});
+diff --git a/chrome/browser/resources/aegis/proxy.js b/chrome/browser/resources/aegis/proxy.js
+index 9dca0d53e33c2b818f30204a9dc53e609736776d..bb456f4841ac070536194e22233c0ac3751979b1 100644
+--- a/chrome/browser/resources/aegis/proxy.js
++++ b/chrome/browser/resources/aegis/proxy.js
+@@ -1,156 +1,15 @@
+ // 代理与额度设置只查询当前会话与套餐（Windows x64 另管理节点）；生命周期随原生设置分区结束。
+ import { sendWithPromise } from "chrome://resources/js/cr.js";
+-import { planDetails, proxyPanel, quotaDetails, websiteAccelerationPanel } from "./account_proxy.js";
++import { initializeAccountQuotaCard } from "./account_proxy.js";
+ 
+ export function initializeProxy(root, signal) {
+-  const zh = navigator.language.startsWith("zh");
+-  const el = (id) => root.querySelector("#" + id);
+-  const call = (action, input = {}) => sendWithPromise("aegisLinkAccount", action, input);
+-  const identity = el("identity");
+-  const plan = el("plan");
+-  const planStatus = el("planStatus");
+-  const signedOut = el("signedOut");
+-  const summary = el("summary");
+-  const quotaRows = el("quotaRows");
+-  const usedLabel = el("usedLabel");
+-  const usedValue = el("usedValue");
+-  const remainingLabel = el("remainingLabel");
+-  const remainingValue = el("remainingValue");
+-  const accountActions = el("accountActions");
+-  const manageAccount = el("manageAccount");
+-  const checking = zh ? "正在确认登录状态…" : "Checking sign-in status…";
+-  const hasProxyNodes = Boolean(el("proxyMode") && el("proxyNodes"));
+-  const show = hasProxyNodes
+-    ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
+-    : () => {};
+-  const showWebsiteAccel = websiteAccelerationPanel(root, signal, call, zh);
+-  const isMacPlatform = Boolean(navigator.platform?.startsWith("Mac"));
+-  const setSignedOutCopy = (proxyControls) => {
+-    if (proxyControls === false) {
+-      el("directTitle").textContent = zh ? "尚未登录 Aegis Link" : "Not signed in to Aegis Link";
+-      el("directHint").textContent = zh
+-        ? "登录后可查看套餐状态与流量额度，并使用网站加速服务。"
+-        : "Sign in to view your plan status and traffic quota, and use website acceleration.";
+-    } else {
+-      el("directTitle").textContent = zh ? "当前使用直连" : "Connected directly";
+-      el("directHint").textContent = zh
+-        ? "尚未登录。登录后可查看订阅节点，选择代理模式。"
+-        : "You’re signed out. Sign in to see your subscription nodes and choose a proxy mode.";
+-    }
+-  };
+-  setSignedOutCopy(isMacPlatform ? false : true);
+-  el("login").textContent = zh ? "登录 Aegis Link" : "Sign in to Aegis Link";
+-  if (usedLabel) usedLabel.textContent = zh ? "已用流量" : "Used traffic";
+-  if (remainingLabel) remainingLabel.textContent = zh ? "剩余流量" : "Remaining traffic";
+-  if (manageAccount) {
+-    manageAccount.textContent = zh ? "账号管理与退出登录" : "Manage account and sign out";
+-  }
+-
+-  let account;
+-  let pending = false;
+-  let queued = false;
+-  let revision = 0;
+-  let timer;
+-
+-  function setQuota(details = { used: "—", remaining: "—" }, visible = false) {
+-    if (!quotaRows) return;
+-    quotaRows.hidden = !visible;
+-    if (usedValue) usedValue.textContent = details.used;
+-    if (remainingValue) remainingValue.textContent = details.remaining;
+-  }
+-
+-  function clear() {
+-    account = undefined;
+-    identity.textContent = "";
+-    planStatus.textContent = "";
+-    plan.textContent = "";
+-    signedOut.hidden = true;
+-    summary.hidden = false;
+-    setQuota(undefined, false);
+-    if (accountActions) accountActions.hidden = true;
+-    show(null);
+-  }
+-
+-  function schedule(delay) {
+-    clearTimeout(timer);
+-    if (!signal.aborted && !document.hidden) timer = setTimeout(refresh, delay);
+-  }
+-
+-  // 标签失焦隐藏或节点服务报告换号时，先撤下旧资料，使晚到的回执失效。
+-  function recheckSession(delay) {
+-    revision++;
+-    clear();
+-    plan.textContent = checking;
+-    schedule(delay);
+-  }
+-
+-  // 原生会话和套餐读取共用一个请求槽；切回标签时合并待执行的核验。
+-  async function refresh() {
+-    if (signal.aborted || document.hidden) return;
+-    if (pending) {
+-      queued = true;
+-      return;
+-    }
+-    pending = true;
+-    const request = revision;
+-    let delay = 60000;
+-    let verified = false;
+-    try {
+-      const user = await call("session");
+-      if (request !== revision) return;
+-      if (user.id !== account) clear();
+-      verified = true;
+-      account = user.id;
+-      const proxyControls = user.proxyControls !== false;
+-      setSignedOutCopy(proxyControls);
+-      identity.textContent = user.email;
+-      setQuota(undefined, true);
+-      if (accountActions) accountActions.hidden = proxyControls;
+-      show(proxyControls ? user : null);
+-      showWebsiteAccel(Boolean(user.websiteAcceleration));
+-      const subscription = await call("subscription", { account });
+-      if (request !== revision) return;
+-      const { active, status, details } = planDetails(subscription, zh);
+-      planStatus.dataset.active = String(active);
+-      planStatus.textContent = status;
+-      plan.textContent = details;
+-      setQuota(quotaDetails(subscription), true);
+-    } catch (error) {
+-      if (request !== revision) return;
+-      if (error === "signin") {
+-        clear();
+-        summary.hidden = true;
+-        signedOut.hidden = false;
+-        showWebsiteAccel(isMacPlatform);
+-      } else {
+-        // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到占位行或节点控件。
+-        if (!verified) clear();
+-        else setQuota(undefined, true);
+-        planStatus.textContent = "";
+-        plan.textContent = verified
+-          ? (zh ? "暂时无法读取套餐，稍后会自动重试。" : "Subscription unavailable. Retrying shortly.")
+-          : (zh ? "暂时无法确认登录状态，稍后会自动重试。" : "Cannot verify sign-in. Retrying shortly.");
+-        delay = 10000;
+-      }
+-    } finally {
+-      pending = false;
+-      if (queued) {
+-        queued = false;
+-        schedule(0);
+-      } else if (request === revision) {
+-        schedule(delay);
+-      }
+-    }
+-  }
+-
+-  // 切走原生设置分区时文档仍可见，必须像关闭标签页一样撤销回包和定时器。
+-  signal.addEventListener("abort", () => {
+-    revision++;
+-    clearTimeout(timer);
+-  }, {once: true});
+-  document.addEventListener("visibilitychange", () => recheckSession(0), {signal});
+-  plan.textContent = checking;
+-  void refresh();
++  const lang = document.documentElement.lang || navigator.language || "zh-CN";
++  initializeAccountQuotaCard(
++    root,
++    signal,
++    (action, input = {}) => sendWithPromise("aegisLinkAccount", action, input),
++    lang,
++  );
+ }
+ 
+ if (location.origin === "chrome://aegis" && location.pathname === "/proxy.html") {
+diff --git a/chrome/browser/ui/webui/aegis/BUILD.gn b/chrome/browser/ui/webui/aegis/BUILD.gn
+index 85239ed37f28bc2026a8734c8d7326cd3ffb0238..092dcb2768d8304fd2a50782d8bd24a4be3da9bf 100644
+--- a/chrome/browser/ui/webui/aegis/BUILD.gn
++++ b/chrome/browser/ui/webui/aegis/BUILD.gn
+@@ -9,6 +9,53 @@ declare_args() {
+   aegis_link_portal = ""
+ }
+ 
++# 显式生成依赖保证切换环境后重新编译账号网络客户端。
++action("link_configuration") {
++  script = "link_environment.py"
++  outputs = [ "$target_gen_dir/link_portal_origin.h" ]
++  args = [
++    "--environment=$aegis_link_environment",
++    "--portal=$aegis_link_portal",
++    "--output=" + rebase_path(outputs[0], root_build_dir),
++  ]
++}
++
++source_set("link_browser_login") {
++  sources = [
++    "link_browser_login.cc",
++    "link_browser_login.h",
++    "link_session.cc",
++    "link_session.h",
++  ]
++  deps = [
++    ":link_configuration",
++    "//base",
++    "//chrome/browser/profiles:profile",
++    "//chrome/common",
++    "//chrome/common/aegis",
++    "//components/prefs",
++    "//content/public/browser",
++    "//net",
++    "//services/network/public/cpp",
++    "//services/network/public/mojom",
++    "//ui/base",
++    "//url",
++  ]
++  if (!is_android) {
++    deps += [
++      ":link_background_sync",
++      ":link_first_run_choice",
++    ]
++  }
++  # 桌面端与 Android 的订阅、额度与节点目录绑定使用同一份门户核验身份。
++  if (is_win && current_cpu == "x64") {
++    deps += [ ":link_subscription" ]
++  }
++  if (is_mac || is_android || (is_win && current_cpu == "x64")) {
++    deps += [ ":link_account_core" ]
++  }
++}
++
+ if (!is_android) {
+   source_set("link_background_sync") {
+     sources = [
+@@ -25,37 +72,6 @@ if (!is_android) {
+     ]
+   }
+ 
+-  source_set("link_browser_login") {
+-    sources = [
+-      "link_browser_login.cc",
+-      "link_browser_login.h",
+-      "link_session.cc",
+-      "link_session.h",
+-    ]
+-    deps = [
+-      ":link_background_sync",
+-      ":link_configuration",
+-      ":link_first_run_choice",
+-      "//base",
+-      "//chrome/browser/profiles:profile",
+-      "//chrome/common",
+-      "//chrome/common/aegis",
+-      "//components/prefs",
+-      "//content/public/browser",
+-      "//net",
+-      "//services/network/public/cpp",
+-      "//services/network/public/mojom",
+-      "//url",
+-    ]
+-    # 桌面端的订阅与节点目录绑定和头像使用同一份已验证的身份。
+-    if (is_win && current_cpu == "x64") {
+-      deps += [ ":link_subscription" ]
+-    }
+-    if (is_mac || (is_win && current_cpu == "x64")) {
+-      deps += [ ":link_account_core" ]
+-    }
+-  }
+-
+   source_set("link_first_run_choice") {
+     sources = [
+       "link_first_run_choice.cc",
+@@ -81,21 +97,10 @@ if (!is_android) {
+       "//url",
+     ]
+   }
+-
+-  # 显式生成依赖保证切换环境后重新编译账号网络客户端。
+-  action("link_configuration") {
+-    script = "link_environment.py"
+-    outputs = [ "$target_gen_dir/link_portal_origin.h" ]
+-    args = [
+-      "--environment=$aegis_link_environment",
+-      "--portal=$aegis_link_portal",
+-      "--output=" + rebase_path(outputs[0], root_build_dir),
+-    ]
+-  }
+ }
+ 
+ # 无 UI 的门户账号会话栅栏、额度摘要校验与节点目录白名单核验核心。
+-if (is_mac || (is_win && current_cpu == "x64")) {
++if (is_mac || is_android || (is_win && current_cpu == "x64")) {
+   source_set("link_account_core") {
+     sources = [
+       "link_account_core.cc",
+@@ -119,7 +124,7 @@ if (is_mac || (is_win && current_cpu == "x64")) {
+       "//services/network/public/mojom",
+       "//url",
+     ]
+-    if (is_mac) {
++    if (is_mac || is_android) {
+       deps += [ "//chrome/browser/aegis/access:access_build_channel" ]
+     }
+   }
+@@ -166,8 +171,12 @@ source_set("aegis") {
+     "aegis_ui.h",
+     "aegis_ui_handler.cc",
+     "aegis_ui_handler.h",
++    "link_account_handler.cc",
++    "link_account_handler.h",
+   ]
+   deps = [
++    ":link_browser_login",
++    ":link_configuration",
+     "//base",
+     "//chrome/browser/aegis",
+     "//chrome/browser/aegis:agent_core",
+@@ -202,13 +211,11 @@ source_set("aegis") {
+   if (is_win && current_cpu == "x64") {
+     deps += [ ":link_subscription" ]
+   }
+-  if (is_mac || (is_win && current_cpu == "x64")) {
++  if (is_mac || is_android || (is_win && current_cpu == "x64")) {
+     deps += [ ":link_account_core" ]
+   }
+   if (!is_android) {
+     sources += [
+-      "link_account_handler.cc",
+-      "link_account_handler.h",
+       "link_collections.h",
+       "link_history.cc",
+       "link_history.h",
+@@ -221,8 +228,6 @@ source_set("aegis") {
+     ]
+     deps += [
+       ":link_background_sync",
+-      ":link_browser_login",
+-      ":link_configuration",
+       ":link_first_run_choice",
+       ":link_signout_dialog",
+       "//chrome/browser/autofill",
+diff --git a/chrome/browser/ui/webui/aegis/aegis_ui.cc b/chrome/browser/ui/webui/aegis/aegis_ui.cc
+index eb92798c57b59da8e8b7a4a03ca5df4bcce56351..8b014947d1f5e28213a921cddb985dbdf4f7dedd 100644
+--- a/chrome/browser/ui/webui/aegis/aegis_ui.cc
++++ b/chrome/browser/ui/webui/aegis/aegis_ui.cc
+@@ -24,9 +24,7 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/webui/aegis/aegis_capture_handler.h"
+ #include "chrome/browser/ui/webui/aegis/aegis_ui_handler.h"
+-#if !BUILDFLAG(IS_ANDROID)
+ #include "chrome/browser/ui/webui/aegis/link_account_handler.h"
+-#endif
+ #include "chrome/common/webui_url_constants.h"
+ #include "chrome/grit/aegis_resources.h"
+ #include "chrome/grit/aegis_resources_map.h"
+@@ -722,8 +720,8 @@ AegisUI::AegisUI(content::WebUI* web_ui) : content::WebUIController(web_ui) {
+ 
+   webui::SetupWebUIDataSource(source, kAegisResources, IDR_AEGIS_AEGIS_HTML);
+   web_ui->AddMessageHandler(std::make_unique<AegisUIHandler>());
+-#if !BUILDFLAG(IS_ANDROID)
+   web_ui->AddMessageHandler(std::make_unique<LinkAccountHandler>());
++#if !BUILDFLAG(IS_ANDROID)
+   web_ui->AddMessageHandler(std::make_unique<AegisGestureHandler>());
+   web_ui->AddMessageHandler(std::make_unique<AegisEnhancementHandler>());
+   web_ui->AddRequestableScheme("chrome-untrusted");
+diff --git a/chrome/browser/ui/webui/aegis/aegis_ui_handler.cc b/chrome/browser/ui/webui/aegis/aegis_ui_handler.cc
+index 26705cf2e9423d46ffe421b464b8167d4722dcd4..d9dc66a4851b5f9891692e9bb88d264a8ed21c1d 100644
+--- a/chrome/browser/ui/webui/aegis/aegis_ui_handler.cc
++++ b/chrome/browser/ui/webui/aegis/aegis_ui_handler.cc
+@@ -38,6 +38,7 @@
+ #include "chrome/browser/download/download_prefs.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/webui/aegis/aegis_capture_handler.h"
++#include "chrome/browser/ui/webui/aegis/link_account_handler.h"
+ #include "chrome/browser/tab_list/tab_list_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
+@@ -572,6 +573,9 @@ base::DictValue AegisUIHandler::BuildStatus() {
+   status.Set("policyWorkerError", "");
+   status.Set("privacyAi", service && service->IsPrivacyAiEnabled());
+   status.Set("isAndroid", BUILDFLAG(IS_ANDROID));
++  status.Set("accountQuotaAvailable",
++             BUILDFLAG(IS_ANDROID) && supported_profile &&
++                 LinkAccountHandler::IsQuotaPageAvailable(profile));
+   const bool browser_agent_available =
+       supported_profile &&
+       base::FeatureList::IsEnabled(aegis::features::kAegisAgent);
+diff --git a/chrome/browser/ui/webui/aegis/link_account_core.cc b/chrome/browser/ui/webui/aegis/link_account_core.cc
+index ad1365df6106a4aba3f1be25886a0a98b5afdf68..b7a85a5eeaa00046251f3b9c1afff8105c618bfb 100644
+--- a/chrome/browser/ui/webui/aegis/link_account_core.cc
++++ b/chrome/browser/ui/webui/aegis/link_account_core.cc
+@@ -416,7 +416,7 @@ bool IsAccountAccelerationAdmitted(Profile* profile) {
+   if (!profile || !profile->IsRegularProfile() || profile->IsOffTheRecord()) {
+     return false;
+   }
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
+   return aegis::access::CanUseAccountAccelerationForCurrentBuild();
+ #elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+   return true;
+diff --git a/chrome/browser/ui/webui/aegis/link_account_handler.cc b/chrome/browser/ui/webui/aegis/link_account_handler.cc
+index 1d19341572dda2d20ed595dea2daea483605d7b3..eb70ec3bd97a1b58fdf870eb53cfcba53ddb6f0b 100644
+--- a/chrome/browser/ui/webui/aegis/link_account_handler.cc
++++ b/chrome/browser/ui/webui/aegis/link_account_handler.cc
+@@ -6,21 +6,24 @@
+ #include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
+ #include "base/strings/utf_string_conversions.h"
+-#include "chrome/browser/history/history_service_factory.h"
++#include "build/build_config.h"
+ #include "chrome/browser/profiles/profile.h"
+-#include "chrome/browser/ui/webui/aegis/link_background_sync.h"
+ #include "chrome/browser/ui/webui/aegis/link_browser_login.h"
+-#include "chrome/browser/ui/webui/aegis/link_collections.h"
+-#include "chrome/browser/ui/webui/aegis/link_first_run_choice.h"
+-#include "chrome/browser/ui/webui/aegis/link_history.h"
+ #include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
+-#include "chrome/browser/ui/webui/aegis/link_profile_data.h"
+ #include "chrome/browser/ui/webui/aegis/link_session.h"
+-#include "chrome/browser/ui/webui/aegis/link_signout_dialog.h"
+-#include "chrome/browser/ui/webui/aegis/link_signout_extensions.h"
++#if !BUILDFLAG(IS_ANDROID)
++#include "chrome/browser/history/history_service_factory.h"  // nogncheck
++#include "chrome/browser/ui/webui/aegis/link_background_sync.h"  // nogncheck
++#include "chrome/browser/ui/webui/aegis/link_collections.h"  // nogncheck
++#include "chrome/browser/ui/webui/aegis/link_first_run_choice.h"  // nogncheck
++#include "chrome/browser/ui/webui/aegis/link_history.h"  // nogncheck
++#include "chrome/browser/ui/webui/aegis/link_profile_data.h"  // nogncheck
++#include "chrome/browser/ui/webui/aegis/link_signout_dialog.h"  // nogncheck
++#include "chrome/browser/ui/webui/aegis/link_signout_extensions.h"  // nogncheck
++#include "components/history/core/browser/history_service.h"  // nogncheck
++#include "components/history/core/common/pref_names.h"  // nogncheck
++#endif
+ #include "chrome/common/aegis/link_account.h"
+-#include "components/history/core/browser/history_service.h"
+-#include "components/history/core/common/pref_names.h"
+ #include "components/prefs/pref_service.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/storage_partition.h"
+@@ -30,15 +33,17 @@
+ #include "services/network/public/cpp/resource_request.h"
+ #include "services/network/public/cpp/simple_url_loader.h"
+ #include "services/network/public/mojom/url_response_head.mojom.h"
++#include "url/gurl.h"
+ #include "url/origin.h"
+-#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
+-#include "chrome/browser/ui/webui/aegis/link_account_core.h"
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID) || \
++    (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
++#include "chrome/browser/ui/webui/aegis/link_account_core.h"  // nogncheck
+ #endif
+ #if BUILDFLAG(IS_MAC)
+-#include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
++#include "chrome/browser/aegis/access/access_website_acceleration_controller.h"  // nogncheck
+ #endif
+ #if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+-#include "chrome/browser/ui/webui/aegis/link_subscription.h"
++#include "chrome/browser/ui/webui/aegis/link_subscription.h"  // nogncheck
+ #endif
+ 
+ namespace {
+@@ -55,7 +60,8 @@ std::string Field(const base::DictValue& dict, std::string_view key) {
+ 
+ // static
+ bool LinkAccountHandler::IsQuotaPageAvailable(Profile* profile) {
+-#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID) || \
++    (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
+   return aegis::link::IsAccountAccelerationAdmitted(profile);
+ #else
+   (void)profile;
+@@ -72,7 +78,9 @@ void LinkAccountHandler::RegisterMessages() {
+ }
+ void LinkAccountHandler::OnJavascriptDisallowed() {
+   weak_.InvalidateWeakPtrs();
++#if !BUILDFLAG(IS_ANDROID)
+   history_tasks_.TryCancelAll();
++#endif
+   request_.reset();
+   csrf_.clear();
+   user_id_.clear();
+@@ -82,14 +90,53 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
+   Profile* profile = Profile::FromWebUI(web_ui());
+   const auto page = contents->GetLastCommittedURL().GetWithoutRef();
+   if (!profile->IsRegularProfile() || profile->IsOffTheRecord() ||
+-      (page != GURL(aegis::link::kPage) &&
+-       page != GURL(aegis::link::kProxyPage) &&
+-       page != GURL(aegis::link::kPortalProfilePage) &&
+-       page != GURL(aegis::link::kSignoutPage)) ||
+       args.size() != 3 || !args[0].is_string() || !args[1].is_string() ||
+       !args[2].is_dict()) {
+     return;
+   }
++#if BUILDFLAG(IS_ANDROID)
++  if (page != GURL(aegis::link::kAndroidSettingsPage)) {
++    return;
++  }
++  AllowJavascript();
++  const auto& callback = args[0];
++  const auto& action = args[1].GetString();
++  const auto& input = args[2].GetDict();
++  if (!IsQuotaPageAvailable(profile)) {
++    RejectJavascriptCallback(callback, base::Value("unavailable"));
++    return;
++  }
++  if (action == "login") {
++    ResolveJavascriptCallback(callback, base::Value(true));
++    aegis::link::BeginBrowserLogin(contents);
++    return;
++  }
++  if (request_) {
++    RejectJavascriptCallback(callback, base::Value("busy"));
++    return;
++  }
++  if (action == "session") {
++    Fetch(callback.GetString(), action, "/api/v1/auth/session", input);
++    return;
++  }
++  if (action == "subscription" && !user_id_.empty() &&
++      Field(input, "account") == user_id_) {
++    Fetch(callback.GetString(), action, "/api/v1/me/subscription", input);
++    return;
++  }
++  if (action == "logout" && !user_id_.empty() && !csrf_.empty() &&
++      Field(input, "account") == user_id_) {
++    Fetch(callback.GetString(), action, "/api/v1/auth/logout", input);
++    return;
++  }
++  RejectJavascriptCallback(callback, base::Value("unavailable"));
++#else
++  if (page != GURL(aegis::link::kPage) &&
++      page != GURL(aegis::link::kProxyPage) &&
++      page != GURL(aegis::link::kPortalProfilePage) &&
++      page != GURL(aegis::link::kSignoutPage)) {
++    return;
++  }
+   AllowJavascript();
+   const auto& callback = args[0];
+   const auto& action = args[1].GetString();
+@@ -289,8 +336,10 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
+   } else {
+     RejectJavascriptCallback(callback, base::Value("invalid"));
+   }
++#endif
+ }
+ 
++#if !BUILDFLAG(IS_ANDROID)
+ void LinkAccountHandler::HistoryReady(std::string callback,
+                                       std::string account,
+                                       base::DictValue input,
+@@ -309,6 +358,7 @@ void LinkAccountHandler::HistoryReady(std::string callback,
+   else
+     RejectJavascriptCallback(id, base::Value(result.error()));
+ }
++#endif
+ 
+ void LinkAccountHandler::Fetch(std::string callback,
+                                std::string action,
+@@ -369,6 +419,16 @@ void LinkAccountHandler::Received(std::string callback,
+   auto loader = std::move(request_);
+   // 设置侧栏切换分区不会销毁 WebUI。离开代理路由后丢弃迟到的会话资料。
+   const auto page = web_ui()->GetWebContents()->GetLastCommittedURL().GetWithoutRef();
++  auto* profile = Profile::FromWebUI(web_ui());
++#if BUILDFLAG(IS_ANDROID)
++  if (page != GURL(aegis::link::kAndroidSettingsPage) ||
++      !IsQuotaPageAvailable(profile)) {
++    user_id_.clear();
++    csrf_.clear();
++    RejectJavascriptCallback(base::Value(callback), base::Value("unavailable"));
++    return;
++  }
++#else
+   if (page.SchemeIs("chrome") && page.host() == "settings" &&
+       page != GURL(aegis::link::kProxyPage)) {
+     user_id_.clear();
+@@ -376,9 +436,9 @@ void LinkAccountHandler::Received(std::string callback,
+     RejectJavascriptCallback(base::Value(callback), base::Value("unavailable"));
+     return;
+   }
++#endif
+   const auto* info = loader->ResponseInfo();
+   const int status = info && info->headers ? info->headers->response_code() : 0;
+-  auto* profile = Profile::FromWebUI(web_ui());
+   const base::Value id(callback);
+   const bool signed_out = action == "logout" && status == 200;
+   if (action == "logout" && !signed_out && status != 401) {
+@@ -387,8 +447,12 @@ void LinkAccountHandler::Received(std::string callback,
+     return;
+   }
+   if (status == 401 || status == 403 || signed_out) {
++#if BUILDFLAG(IS_ANDROID)
++    const bool cleaned = true;
++#else
+     const bool cleaned = !signed_out || aegis::link::FinishSignoutExtensions(
+         web_ui()->GetWebContents(), user_id_);
++#endif
+     user_id_.clear();
+     csrf_.clear();
+     aegis::link::ClearSession(profile);
+@@ -410,10 +474,11 @@ void LinkAccountHandler::Received(std::string callback,
+     RejectJavascriptCallback(id, base::Value("network"));
+     return;
+   }
+-#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID) || \
++    (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
+   if (action == "subscription") {
+     // 换号或删除 Cookie 后不再显示旧套餐。前端只接收套餐状态、到期时间与经校验的流量计数。
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
+     const std::string active_account =
+         aegis::link::GetAccountCoreAccount(profile);
+ #else
+@@ -442,6 +507,9 @@ void LinkAccountHandler::Received(std::string callback,
+     csrf_ = Field(*data, "csrf_token");
+     base::DictValue result;
+     result.Set("id", user_id_);
++#if BUILDFLAG(IS_ANDROID)
++    result.Set("proxyControls", false);
++#else
+     if (page == GURL(aegis::link::kPage))
+       result.Set("signoutLabel", base::UTF16ToUTF8(aegis::link::SignoutDialog::Label()));
+     if (page == GURL(aegis::link::kSignoutPage))
+@@ -456,15 +524,22 @@ void LinkAccountHandler::Received(std::string callback,
+       result.Set("websiteAcceleration", true);
+ #endif
+     }
++#endif
+     result.Set("email", Field(*principal, "email"));
+     result.Set("origin", url::Origin::Create(Portal()).Serialize());
+     ResolveJavascriptCallback(id, result);
+-    // 会话和 CSRF 由门户验证成功后，首启窗口才能恢复启动请求。
++    // 会话和 CSRF 由门户验证成功后，首启窗口或原生恢复入口才能恢复请求。
+     auto* contents = web_ui()->GetWebContents();
++#if BUILDFLAG(IS_ANDROID)
++    if (aegis::link::TakeCompletedBrowserLogin(contents)) {
++      aegis::link::FinishBrowserLogin(contents);
++    }
++#else
+     if (aegis::link::FirstRunChoice::From(contents) ||
+         aegis::link::TakeCompletedBrowserLogin(contents)) {
+       aegis::link::FinishBrowserLogin(contents);
+     }
++#endif
+     return;
+   }
+   ResolveJavascriptCallback(id, *data);
+diff --git a/chrome/browser/ui/webui/aegis/link_account_handler.h b/chrome/browser/ui/webui/aegis/link_account_handler.h
+index cd9a9fc884225d24f8649016c6ef11b6d367ce36..19217856913b3c2bc0ea900fffe533a49793f7b6 100644
+--- a/chrome/browser/ui/webui/aegis/link_account_handler.h
++++ b/chrome/browser/ui/webui/aegis/link_account_handler.h
+@@ -5,8 +5,12 @@
+ #include <optional>
+ #include <string>
+ #include "base/memory/weak_ptr.h"
++#include "base/values.h"
++#include "build/build_config.h"
++#if !BUILDFLAG(IS_ANDROID)
+ #include "base/task/cancelable_task_tracker.h"
+-#include "components/history/core/browser/history_types.h"
++#include "components/history/core/browser/history_types.h"  // nogncheck
++#endif
+ #include "content/public/browser/web_ui_message_handler.h"
+ namespace network {
+ class SimpleURLLoader;
+@@ -22,12 +26,14 @@ class LinkAccountHandler : public content::WebUIMessageHandler {
+  private:
+   void OnJavascriptDisallowed() override;
+   void Dispatch(const base::ListValue& args);
++#if !BUILDFLAG(IS_ANDROID)
+   // 查询返回时再次检查当前账号；离开可信页面后撤销未完成的历史读取。
+   void HistoryReady(std::string callback,
+                     std::string account,
+                     base::DictValue input,
+                     history::QueryResults rows);
+   base::CancelableTaskTracker history_tasks_;
++#endif
+   void Fetch(std::string callback,
+              std::string action,
+              std::string path,
+diff --git a/chrome/browser/ui/webui/aegis/link_browser_login.cc b/chrome/browser/ui/webui/aegis/link_browser_login.cc
+index 0d8dff554a2d409965523a672f03a34c71c46909..752ee626a2909dae58919ee379d0d1c07d83431c 100644
+--- a/chrome/browser/ui/webui/aegis/link_browser_login.cc
++++ b/chrome/browser/ui/webui/aegis/link_browser_login.cc
+@@ -5,6 +5,7 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/json/json_reader.h"
++#include "build/build_config.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
+ #include "chrome/browser/ui/webui/aegis/link_session.h"
+@@ -65,7 +66,8 @@ class LoginReturn : public content::WebContentsObserver,
+         url::Origin::Create(url) == url::Origin::Create(Portal()) &&
+         (url.path() == kLoginPath || url.path().starts_with("/login/browser/"));
+     if (!login_page && url != Portal().Resolve("/account") &&
+-        url.GetWithoutRef() != GURL(aegis::link::kPage)) {
++        url.GetWithoutRef() != GURL(aegis::link::kPage) &&
++        url.GetWithoutRef() != GURL(aegis::link::kAndroidSettingsPage)) {
+       submitted_here_ = false;
+       completed_ = false;
+     }
+@@ -136,7 +138,12 @@ class LoginReturn : public content::WebContentsObserver,
+     if (code == 401 || code == 403 || data)
+       aegis::link::ClearSession(profile);
+     completed_ = true;
+-    tab->GetController().LoadURL(GURL(aegis::link::kPage), content::Referrer(),
++#if BUILDFLAG(IS_ANDROID)
++    const GURL recovery_url(aegis::link::kAndroidAccountPage);
++#else
++    const GURL recovery_url(aegis::link::kPage);
++#endif
++    tab->GetController().LoadURL(recovery_url, content::Referrer(),
+                                  ui::PAGE_TRANSITION_AUTO_BOOKMARK, {});
+   }
+ 
+diff --git a/chrome/browser/ui/webui/aegis/link_session.cc b/chrome/browser/ui/webui/aegis/link_session.cc
+index b5f5218d1bd374f7d52913078fd0071a0d82b2ee..6dff5b11c904f75d7910fe30146aaf4deabe9a3b 100644
+--- a/chrome/browser/ui/webui/aegis/link_session.cc
++++ b/chrome/browser/ui/webui/aegis/link_session.cc
+@@ -5,8 +5,10 @@
+ #include "base/values.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/profiles/profile.h"
+-#include "chrome/browser/ui/webui/aegis/link_background_sync.h"
+-#include "chrome/browser/ui/webui/aegis/link_first_run_choice.h"
++#if !BUILDFLAG(IS_ANDROID)
++#include "chrome/browser/ui/webui/aegis/link_background_sync.h"  // nogncheck
++#include "chrome/browser/ui/webui/aegis/link_first_run_choice.h"  // nogncheck
++#endif
+ #include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
+ #include "chrome/common/aegis/link_account.h"
+ #include "chrome/common/webui_url_constants.h"
+@@ -16,11 +18,13 @@
+ #include "net/base/isolation_info.h"
+ #include "net/base/load_flags.h"
+ #include "services/network/public/cpp/resource_request.h"
++#include "ui/base/page_transition_types.h"
++#include "url/gurl.h"
+ #include "url/origin.h"
+-#if BUILDFLAG(IS_MAC)
+-#include "chrome/browser/ui/webui/aegis/link_account_core.h"
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
++#include "chrome/browser/ui/webui/aegis/link_account_core.h"  // nogncheck
+ #elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+-#include "chrome/browser/ui/webui/aegis/link_subscription.h"
++#include "chrome/browser/ui/webui/aegis/link_subscription.h"  // nogncheck
+ #endif
+ 
+ namespace aegis::link {
+@@ -57,7 +61,7 @@ bool AcceptSession(Profile* profile, const base::DictValue& data) {
+   const auto* name = principal->FindString("display_name");
+   profile->GetPrefs()->SetString(kEmail, *email);
+   profile->GetPrefs()->SetString(kDisplayName, name ? *name : "");
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
+   SetAccountCoreSession(profile, *id);
+ #elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+   SetProxyAccount(profile, *id);
+@@ -66,7 +70,7 @@ bool AcceptSession(Profile* profile, const base::DictValue& data) {
+ }
+ 
+ void ClearSession(Profile* profile) {
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
+   SetAccountCoreSession(profile, "");
+ #elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+   SetProxyAccount(profile, "");
+@@ -76,6 +80,13 @@ void ClearSession(Profile* profile) {
+ }
+ 
+ void FinishBrowserLogin(content::WebContents* contents) {
++#if BUILDFLAG(IS_ANDROID)
++  content::NavigationController::LoadURLParams target(
++      GURL(kAndroidAccountPage));
++  target.should_replace_current_entry = true;
++  target.transition_type = ui::PAGE_TRANSITION_AUTO_TOPLEVEL;
++  contents->GetController().LoadURLWithParams(target);
++#else
+   // 同账号再次登录时邮箱偏好不变，仍需显式恢复同步。
+   RequestBackgroundSync(
+       Profile::FromBrowserContext(contents->GetBrowserContext()));
+@@ -88,5 +99,6 @@ void FinishBrowserLogin(content::WebContents* contents) {
+   target.should_replace_current_entry = true;
+   target.transition_type = ui::PAGE_TRANSITION_AUTO_TOPLEVEL;
+   contents->GetController().LoadURLWithParams(target);
++#endif
+ }
+ }  // namespace aegis::link
+diff --git a/chrome/common/aegis/link_account.h b/chrome/common/aegis/link_account.h
+index 3c6793c30d1959609afbbb8b788207bb8b9795cd..43f65dc42abe3d2c59c2ffcb77ac0e51fcb388a8 100644
+--- a/chrome/common/aegis/link_account.h
++++ b/chrome/common/aegis/link_account.h
+@@ -5,6 +5,8 @@ namespace aegis::link {
+ inline constexpr char kDeferredStartup[] = "aegis-deferred-first-run";
+ // 独立代理页面不载入同步脚本，原生消息按完整路径隔离。
+ inline constexpr char kProxyPage[] = "chrome://settings/aegisProxy";
++inline constexpr char kAndroidSettingsPage[] = "chrome://aegis/";
++inline constexpr char kAndroidAccountPage[] = "chrome://aegis/#account";
+ inline constexpr char kPage[] = "chrome://aegis/account.html";
+ inline constexpr char kBackgroundPage[] = "chrome://aegis/account.html#autosync";
+ inline constexpr char kSigninPage[] = "chrome://aegis/account.html#signin";
+-- 
+2.54.0 (Apple Git-157)
+
