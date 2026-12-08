@@ -2,6 +2,7 @@
 
 - [iOS continuous delivery](development/ios-cd.md)
 - [iOS release operations](development/ios-release.md)
+- [Apple four-part version mapping (iOS / macOS)](development/apple-four-part-versioning.md)
 
 - [iOS WebKit fingerprinting, security hardening, phishing and mining protection plan (Simplified Chinese)](plans/ios-webkit-protection-2026-10-11.zh-CN.md)
 - [iOS Ver 4.0 portable features：User guide](ios-portable-features.en.md)

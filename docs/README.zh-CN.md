@@ -2,6 +2,7 @@
 
 - [iOS 持续交付总览](development/ios-cd.zh-CN.md)
 - [iOS 打包、TestFlight 与上游迁移](development/ios-release.zh-CN.md)
+- [Apple 平台四段版本号映射（iOS / macOS）](development/apple-four-part-versioning.zh-CN.md)
 
 - [本地 Markdown 首次打开修复与验收](audit/markdown-first-open-2026-10-14.zh-CN.md)
 - [Windows 构建最新结果与超时修复](audit/windows-actions-2026-10-13.zh-CN.md)

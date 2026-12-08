@@ -1,0 +1,255 @@
+# iOS Tag 触发交付 SDD
+
+- 状态：草案 v0.2，第 11 节开放问题已于 2026-12-08 全部按推荐拍板
+- 日期：2026-12-08
+- 基线：`feat/ios-cd-docs` `2ee91877`（draft PR #531）
+- 模型说明：按 AGENTS.md，设计应由 `gpt-6.2-astra` / `high` 完成。该模型额度到 "Dec 12th, 2026 8:29 PM"（未注明时区）前不可用，用户指定改用当前会话模型完成设计与 review。
+
+## 1. 目标与非目标
+
+目标：仓库 Admin 推送一个 tag 后，按 tag 中的通道（alpha / beta / release）和四段版本号，自动完成打包、签名、上传 TestFlight、等待 Apple 处理，以及该通道的默认分发，中间不需要再手动 dispatch。
+
+非目标：
+
+- 自动提交 App Store 审核或自动公开上架。
+- 自动创建 GitHub 公开 Release（仍走 `ios-github-release.yml` 和 Bot controller）。
+- 修改 `docs/plans/ios-delivery-recovery-sdd/SDD.zh-CN.md` 的恢复语义；本设计只接入它。
+- macOS 和 Android 交付。
+
+## 2. 已核实的现状
+
+| 项 | 现状 | 位置 |
+| --- | --- | --- |
+| tag 触发 | `push.tags: candidate/ios/*` 只做 `package`，`destination=github-draft`，不上传 | `.github/workflows/ios-delivery.yml:92-94`，`scripts/release/ios-delivery-plan.py:170-182` |
+| tag 语法 | `candidate/ios/<1-3 段版本>-<alpha\|beta\|release>.<build>`，push 时不接受任何手工参数 | `ios-delivery-plan.py:173` |
+| 签名方式 | 默认 `cloud` + `development` 归档；注解 tag 可用 `aegis-ios-signing-v1` 指定 `manual` / `cloud`，且 `sourceSha` 必须等于 tag 指向的提交 | `ios-delivery-plan.py:269-292` |
+| 推送者授权 | push 事件只在 `ios-delivery.yml` 且 ref 以 `refs/tags/candidate/ios/` 开头时放行，actor 和 triggering actor 都要实时 Admin | `scripts/ci/ios-operator.mjs:246-272` |
+| 源码门禁 | tag 提交必须恰好等于一条准入发布线（`main`、`releases/ios/1.0`）的 tip，且同 SHA 质量检查已通过 | `scripts/ci/ios-release-preflight.mjs`，`scripts/ci/ios-release-lines.json` |
+| tag 规则集 | `iOS candidate tags require repository Admin`（26197476）：`refs/tags/candidate/ios/**/*` 的 creation/update/deletion 只有 Admin 角色可 bypass（`bypass_mode: always`） | GitHub ruleset |
+| 公开 tag | `ios/<version>-<beta\|release>.<build>` 由 GitHub Release 工作流生成，规则集 27531534 使其不可变 | `scripts/release/ios-github-release.py:346` |
+| 版本来源 | fastlane 用 xcargs 传入 `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION`，`apps/ios/project.yml`（当前 `1.2` / `172`）只是默认值 | `fastlane/lib/release.rb:117-118,398` |
+| 占用键 | `sha256([application, 'IOS', 补零到三段的 version, build])` | `scripts/release/product_delivery.py:15-22` |
+| 重跑 | `package-upload` 与 `recover-delivery` 只允许 attempt 1 | `ios-delivery-plan.py:306` |
+| 可恢复 | 只有 `package-upload` + `manual` + `refs/heads/main` 的 dispatch 标记为可恢复 | `ios-delivery-plan.py:159-163` |
+| 原机绑定 | 可恢复的运行在 runner 标签里追加原签名 runner 名对应的标签，恢复时使用记录里的原 runner；实际 runner 与主机身份由原机校验复核 | `ios-delivery-plan.py` `signing_runner()`，`scripts/release/ios_manual_delivery.py` |
+| 签名 runner 启动器 | 直接报错："Signing runner launcher is disabled until fail-closed pre-execution isolation is implemented" | `scripts/release/ios-runner.py:152` |
+| 已有 tag | `ios/1.0.0-release.38`、`ios/1.0.2-release.18`、`ios/1.0.3-release.20`、`candidate/ios/1.0.1-release.20` | upstream |
+
+结论：现在只有“tag → 私有 Draft”是自动的，上传 TestFlight 需要 Admin 手动 dispatch Simple、Full 或 Bot。
+
+## 3. 版本与 tag 语法
+
+### 3.1 Apple 约束
+
+- `CFBundleShortVersionString`：必须是三段整数，例如 `10.14.1`。
+- `CFBundleVersion`：一到三段整数；写更多段时系统会忽略多出的部分。
+
+因此四段号不能直接写进任一字段。
+
+### 3.2 四段号映射
+
+四段号 `A.B.C.N`：
+
+- `MARKETING_VERSION = A.B.C`（总是三段，不再使用 `1.2` 这种两段写法）
+- `CURRENT_PROJECT_VERSION = N`（单个整数，全局递增，含义同 macOS stable 的第四段）
+
+占用键不变：`allocation(app, A.B.C, N)`。
+
+iOS 与 macOS 的完整映射对照见 [Apple 平台四段版本号映射](../../development/apple-four-part-versioning.zh-CN.md)。
+
+### 3.3 tag 格式
+
+```text
+candidate/ios/vA.B.C.N-alpha
+candidate/ios/vA.B.C.N-beta
+candidate/ios/vA.B.C.N-release
+```
+
+解析正则（不允许前导零，保证一个占用键只对应一个 tag 字符串）：
+
+```text
+^refs/tags/candidate/ios/v(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.([1-9][0-9]{0,9})-(alpha|beta|release)$
+```
+
+选择 `candidate/ios/` 命名空间的理由：
+
+- 现有 `push.tags: candidate/ios/*` 已经匹配（tag 中没有额外的 `/`），不用新增触发器。
+- Admin-only 规则集 26197476 和 operator 的 push 放行条件已覆盖这个前缀，不扩大特权面。
+- `ios/` 是 GitHub Release 生成的公开不可变 tag，人工 tag 不能和它混用。
+
+示例：`candidate/ios/v1.2.0.173-alpha`、`candidate/ios/v1.2.0.174-beta`、`candidate/ios/v1.2.0.175-release`。
+
+### 3.4 真源
+
+- 版本和 build 以 tag 为准，fastlane 继续用 xcargs 覆盖。
+- `apps/ios/project.yml` 的 `MARKETING_VERSION` 补零后必须等于 `A.B.C`，否则拒绝。这样在仓库里升 marketing 版本仍要走 PR，tag 不能凭空造版本。
+- `CURRENT_PROJECT_VERSION` 不做校验，只作本地构建默认值；否则每次发版都要先提交一次 build 号。
+
+### 3.5 N 全局递增
+
+- 新增记录类型 `build-high-water`，按 application 保存已占用的最大 N，用现有 Records 存储做 compare-and-swap 更新。
+- 准入时要求 `N > max(high-water, 所有历史 iOS tag 的 build, App Store Connect 上该 App 的最大 build)`。三者取最大值是为了兼容迁移前的旧数据。
+- 迁移后的第一个 N 必须大于 172（project.yml 当前值）及以上历史值。
+- 所有门禁通过后才写入占用（claim），被拒绝的 tag 不消耗 N。
+- 查询 ASC 最大 build 需要 ASC API key。现有 admission 跑在 `ubuntu-24.04` 且没有 Environment secret，所以这一步要放进一个使用 `aegis-ios-store` 的独立 job，在写占用之前执行。
+- Records 是否支持 compare-and-swap 尚未核实。如果不支持，就依靠 `ios-delivery-<repo>` 串行并发组保证同一时刻只有一个写入者，并在写入后回读校验。
+
+### 3.6 拒绝规则
+
+| 情况 | 处理 |
+| --- | --- |
+| 不符合 3.3 正则，或有前导零 | 拒绝，不占用 |
+| 开关变量里未启用该通道 | 拒绝，不占用 |
+| `A.B.C` 和 project.yml 不一致 | 拒绝，不占用 |
+| `N` ≤ 全局最大值 | 拒绝（回退或重复） |
+| 同一占用键已有记录（例如删 tag 后重推） | 拒绝；按第 8 节恢复或换新 N |
+| release 通道的 `A.B.C` 低于已公开 release 的最高版本 | 拒绝 |
+| tag 指向的提交不满足第 5 节源码门禁 | 拒绝，不占用 |
+| 同一提交打多个通道 tag | 允许，但每个 tag 要有自己的 N |
+
+同一 IPA 不能跨通道晋级：打包时已经把 `AEGIS_FIREBASE_CHANNEL` / `AEGIS_ACCESS_RELEASE_CHANNEL` 写进产物（`release.rb:399`），所以 beta 和 release 都必须单独打包。
+
+## 4. 各通道做到哪一步
+
+| 通道 | profile | 自动完成 | 仍需人工 | 原因 |
+| --- | --- | --- | --- | --- |
+| alpha | alpha | 打包 → 签名 → 上传（`testFlightInternalTestingOnly=true`）→ Wait → 分发到 `vars.AEGIS_IOS_TAG_ALPHA_GROUPS` 内部组 | 无 | 内部测试不需要 Apple Beta 审核 |
+| beta | beta | 打包 → 签名 → 上传 → Wait → 分发到内部组 | 外部组分发需要 Environment `aegis-ios-tag-beta-external` 审批；审批后自动提交 Beta App Review | 外部测试需要 Apple 审核，且现有模型要求单独授权 |
+| release | release | 打包 → 签名 → 上传 → Wait → 分发到内部组，输出交付回执 | 提交 App Store 审核、公开上架、GitHub Release | 生产发布必须单独授权；v1 不自动提审 |
+
+说明：
+
+- beta 通道 v1 只做 `standard` 类型。带密封外部节点的 `external-beta`（手动签名、私有输入）继续走手动 dispatch，见开放问题 4。
+- private Alpha（`yes` / `presets`）依赖专用 runner 和私有输入，不接入 tag 触发。
+
+## 5. 门禁顺序
+
+admission 按顺序执行，任何一步失败都不写占用：
+
+1. **推送权限**：规则集 26197476 保证只有 Admin 能创建 tag。
+2. **operator**：`ios-operator.mjs --context delivery` 校验 push actor 为实时 Admin（现有逻辑）。
+3. **开关**：`AEGIS_IOS_RELEASE_ENABLED=true`，且新变量 `AEGIS_IOS_TAG_DELIVERY_CHANNELS`（逗号列表，如 `alpha` 或 `alpha,beta,release`）包含该通道。未设置时新语法一律拒绝，可分阶段启用。
+4. **tag 对象**：读取 `git/ref/tags/<tag>`；轻量 tag 必须直接指向 `GITHUB_SHA`；注解 tag 沿用 `aegis-ios-signing-v1` 规则。
+5. **源码**：提交必须恰好等于一条准入发布线 tip（现有规则）。
+6. **等待同 SHA 质量**：参照 macOS stable，轮询同 SHA 的 CI 和 Secret Scanning，最多 60 分钟；超时即失败。现有 preflight 只检查一次，需要加等待。
+7. **GeoSite**：`ios-verify-delivery-geosite.sh`（现有）。
+8. **版本与 N**：第 3.4–3.6 节全部校验通过后，原子写入占用和 high-water。
+9. **Environment**：上传 job 使用 `aegis-ios-store`；beta 外部分发和 release 后续步骤各自使用带 reviewers 的 Environment。
+10. **并发与重跑**：沿用 `ios-delivery-<repo>` 串行组，`cancel-in-progress: false`，多个 tag 排队执行；`package-upload` 只允许 attempt 1。
+
+## 6. 签名与上传
+
+- **默认签名**：无注解的 tag 走 `cloud`：在自托管 Mac 上用 `development` 身份归档，再用 Distribution 导出（现有链路）。注解可以指定 `manual`。
+- **runner 可用性**：签名 runner 的启动器默认关闭，Mac 离线时 job 会一直排队。v1 给归档 job 设超时（建议 120 分钟），超时按第 8 节处理；运维文档写明“推 tag 前确认签名 Mac 在线”。是否改用托管 runner 见开放问题 5。
+- **上传**：沿用现有 altool 上传，以及恢复 SDD 中的 SHA-256 / MD5 对账。
+- **可恢复范围**：现在只有 `refs/heads/main` 的 dispatch 可恢复。改为同时接受 push 事件，条件是源码属于 `main` 线，并沿用 `signing_runner()` 的原签名 Mac 标签绑定，恢复时不换机。
+- **cloud 签名不可恢复**：现有 `eligible` 还要求 `signing_mode == 'manual'`，而 tag 默认走 `cloud`。照现状实现，默认 tag 交付中断后只能作废 N 重打。已决定把恢复 SDD 扩展到 cloud 路径（开放问题 9），具体规则另行设计并修订恢复 SDD。
+- **幂等**：先写占用再导出，上传前写上传意向；同一 tag 不能重跑，只能用 `恢复交付` 带原 run ID 处理。
+
+## 7. 与现有入口的关系
+
+| 入口 | 处理 |
+| --- | --- |
+| 旧语法 `candidate/ios/<ver>-<profile>.<build>` | 迁移期保留，仍只进私有 Draft；新语法稳定后拒绝 |
+| Simple / Full | 保留，作为 Status、Wait、恢复、Metadata、Compliance、Distribute 的手工工具；手动 Package and upload 也保留，但受同一 high-water 约束 |
+| Bot | 保留；Package and upload 标为次选入口 |
+| GitHub Release | 不变；release tag 的 Wait run 可作为它的 `status_run_id` 输入 |
+| Release Validation `cloud-poc` | 不变 |
+
+迁移步骤：
+
+1. 把 `project.yml` 的 `MARKETING_VERSION` 改成三段 `1.2.0`（单独 PR）。
+2. 实现新语法解析、high-water 记录、质量等待和通道分发，开关默认关闭。
+3. 写入初始 high-water：取历史 tag、ASC 和 project.yml 中的最大 build。
+4. 设置 `AEGIS_IOS_TAG_DELIVERY_CHANNELS=alpha`，打一次 alpha tag 验证。
+5. 依次启用 beta、release。
+6. 稳定后拒绝旧语法，并更新三语 `ios-cd` 和 `ios-release` 文档。
+
+## 8. 失败与恢复
+
+| 失败位置 | 留下的状态 | 处理 |
+| --- | --- | --- |
+| admission 任一门禁 | 无占用 | 修正后删除并重推同一 tag，或改用新 tag |
+| 质量等待超时 | 无占用 | CI 通过后删除并重推同一 tag |
+| runner 离线超时 / 归档失败 | 有占用，无导出 | 该 N 作废，用新 N 打 tag |
+| 导出后、上传前中断 | 有密封 IPA，无上传意向 | 按恢复 SDD：Full → Upload，使用原回执 |
+| 上传中断 | 有上传意向 | `恢复交付`：只读对账 |
+| Apple 处理失败或 Wait 超时 | 已上传 | Simple / Full 的 Status、Wait |
+| 分发失败 | 已处理 | Full 的 Distribute，使用回执 |
+
+## 9. 审计
+
+- 每次 tag 交付写入 Records 类型 `tag-delivery`，以 tag 为键。字段：tag、tag 对象 SHA、推送者 ID 与 login、源码 SHA 与 tree、通道、`A.B.C`、N、占用键、IPA 的 SHA-256 和 MD5、ASC build ID、分发组、run ID 与 attempt。
+- run summary 输出同样的字段。
+- high-water 每次变更都记录旧值、新值和 run ID。
+
+## 10. 测试矩阵
+
+`test_ios_release_matrix` 现有 13 个用例必须继续通过。新增：
+
+1. 三个通道的合法 tag 解析出正确的 profile、`A.B.C`、N。
+2. 前导零、三段号、五段号、缺通道后缀、大写后缀被拒绝。
+3. 旧语法在迁移期仍只产生 `github-draft`。
+4. 开关未包含该通道时拒绝。
+5. `A.B.C` 与 project.yml 不一致时拒绝；两段 `1.2` 补零后等于 `1.2.0`。
+6. N 等于或小于 high-water 时拒绝。
+7. N 小于历史 tag 或 ASC 最大 build 时拒绝。
+8. 占用键已存在（删 tag 后重推）时拒绝。
+9. 被拒绝的 tag 不写占用、不改 high-water。
+10. release 版本低于已公开 release 时拒绝。
+11. 非 Admin 推送者被 operator 拒绝。
+12. tag 指向非准入线 tip 时拒绝。
+13. 质量未完成时等待，超时失败且不占用。
+14. push 事件的 `package-upload` 重跑被拒绝。
+15. 来自 `main` 的 push `package-upload` 标记为可恢复，并绑定原签名 Mac。
+16. alpha 不能分发到外部组。
+17. beta 外部分发在 Environment 未批准时不执行。
+18. 注解 tag 指定 `manual` 时走手动签名，`sourceSha` 不一致时拒绝。
+
+## 11. 开放问题（已拍板）
+
+2026-12-08 用户决定：9 项全部采用推荐选项。
+
+| # | 决定 |
+| --- | --- |
+| 1 | tag 格式 `candidate/ios/vA.B.C.N-<channel>`，复用现有触发器和规则集 |
+| 2 | N 在 iOS 内全局递增 |
+| 3 | 只校验 `project.yml` 的 `MARKETING_VERSION` |
+| 4 | beta 上传后自动进内部组；外部组分发需 Environment 审批 |
+| 5 | 继续在自托管 Mac 签名，恢复时绑定原机 |
+| 6 | 源码门禁保持“等于准入线 tip” |
+| 7 | release v1 只上传到内部 TestFlight |
+| 8 | 规则集保持 Admin `always` bypass |
+| 9 | 把恢复 SDD 扩展到 cloud 签名路径（后续单独设计） |
+
+以下保留原始选项，供追溯。
+
+1. **tag 格式**：`candidate/ios/vA.B.C.N-<channel>`（推荐，复用现有触发器和规则集），还是新建 `release/ios/...` 命名空间（名字更直观，但要新增触发器、规则集和 operator 放行）。
+2. **N 的范围**：全局递增（推荐，和 macOS 一致，也满足 Apple 每个版本内 build 递增的要求），还是只在每个 `A.B.C` 内递增。
+3. **project.yml 校验**：只校验 `MARKETING_VERSION`（推荐），还是两者都校验（每次发版都要先提交），或者都不校验（tag 完全决定版本）。
+4. **beta 外部分发**：上传后自动进内部组，外部组需 Environment 审批（推荐）；还是 beta tag 直接提交外部 Beta 审核；或者 beta 只做内部组。
+5. **签名位置**：保留自托管 Mac + 原机绑定（推荐，复用恢复 SDD），还是参照 macOS stable 改到托管 runner 签名（需要把证书和 profile 放进 Environment secret，并重写恢复规则）。
+6. **源码门禁**：保留“等于准入线 tip”（推荐，最严格；main 在 tag 和 admission 之间前进时会失败，需要换新 tag），还是放宽为“准入线 tip 的祖先且同 SHA 质量通过”。
+7. **release 后续**：v1 只上传到内部 TestFlight（推荐），还是 Wait 后自动生成 GitHub Release Preview。
+8. **规则集 bypass**：保持 Admin `always`（推荐，便于删除错误 tag，靠占用记录防止重复交付），还是禁止所有人更新和删除。
+9. **cloud 签名的恢复**：把恢复 SDD 扩展到 cloud 路径（推荐，否则默认 tag 交付中断只能作废 N），还是 tag 默认改用 `manual`（复用现有恢复，但依赖原签名 Mac 和私有导出），还是接受 cloud 中断就作废 N。
+
+## 12. 外部来源
+
+- Apple，CFBundleVersion：https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundleversion
+- Apple，CFBundleShortVersionString：https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundleshortversionstring
+- DuckDuckGo `ios_alpha.yml`（push main 自动 match 签名并上传内部 TestFlight 组）：https://github.com/duckduckgo/apple-browsers/blob/main/.github/workflows/ios_alpha.yml
+- DuckDuckGo `ios_promote_testflight.yml`（手动从 TestFlight 推到 App Store）：https://github.com/duckduckgo/apple-browsers/blob/main/.github/workflows/ios_promote_testflight.yml
+- Bitwarden `_version.yml`（build = `GITHUB_RUN_NUMBER` + base）：https://github.com/bitwarden/ios/blob/main/.github/workflows/_version.yml
+- Element X `ci_scripts/ci_post_xcodebuild.sh`（Xcode Cloud 签名上传）：https://github.com/element-hq/element-x-ios/blob/main/ci_scripts/ci_post_xcodebuild.sh
+
+本次未核实：Apple TestFlight Beta 审核的具体触发规则、ASC 是否要求跨版本 build 递增、规则集 27531534 的匹配范围。实现前需要核实。
+
+## 13. Review 记录
+
+- 第 1 轮（当前会话模型，用户指定替代 `gpt-6.2-astra` / `high`；与作者是同一会话，不算独立 review）：
+  - 已修：`ios-runner.py:152` 的含义写错（它是启动器禁用，不是拒绝换机）；两处行号偏差。
+  - 已补：ASC 最大 build 查询需要 store Environment；Records CAS 未核实；cloud 默认签名不在现有可恢复范围内（开放问题 9）。
+  - 遗留：源码门禁在质量等待期间 main 前进会失败，取决于开放问题 6。
+- 待做：astra 额度恢复后做一次独立 review。
+- 2026-12-08：第 11 节 9 项按推荐拍板；新增四段版本号映射文档的英文版和繁体版，并加入 `docs/README*` 索引。
