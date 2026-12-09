@@ -89,7 +89,7 @@ receipt for its own run ID and inputs, and the original and triggering Admins'
 current grants. Both child actors must be the pinned App on attempt one. Its
 installation token dispatches the work. The publishing job uses its own
 `GITHUB_TOKEN` with `contents: write` for release mutations.
-[Controller](../../../scripts/ci/ios-delivery-bot.mjs) · [Identity checks](../../../scripts/ci/ios-operator.mjs) · [Release workflow](../../../.github/workflows/ios-github-release.yml)
+[Controller](../../scripts/ci/ios-delivery-bot.mjs) · [Identity checks](../../scripts/ci/ios-operator.mjs) · [Release workflow](../../.github/workflows/ios-github-release.yml)
 
 ### Acceptance
 
@@ -99,4 +99,4 @@ records match the requested Release. Exercise rejection of a Bot-started
 controller, a human-started release child, mismatched dispatch receipts and
 stale Apple evidence. Check prerelease publication and promotion in place,
 including rejection of an unapproved or changed promotion plan.
-[Identity tests](../../../scripts/ci/tests/ios-operator.test.mjs) · [Release tests](../../../scripts/release/test_ios_github_release.py) · [Publication operations](../../development/ios-github-public-releases.md)
+[Identity tests](../../scripts/ci/tests/ios-operator.test.mjs) · [Release tests](../../scripts/release/test_ios_github_release.py) · [Publication operations](../development/ios-github-public-releases.md)
