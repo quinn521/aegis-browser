@@ -33,6 +33,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
   registry->RegisterDictionaryPref(prefs::kStrictHttpsProxyEndpoints);
   registry->RegisterStringPref(prefs::kWebsiteAccelerationMode, "manual");
   registry->RegisterListPref(prefs::kWebsiteOriginalConnectionSites);
+  registry->RegisterListPref(prefs::kWebsiteAcceleratedSites);
   registry->RegisterStringPref(prefs::kWebsiteAccelerationRegionSource, "auto");
   registry->RegisterStringPref(prefs::kWebsiteAccelerationManualRegion, "");
   registry->RegisterBooleanPref(

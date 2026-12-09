@@ -72,6 +72,10 @@ source_set("access_automatic_rule_engine") {
   public_deps = [ ":access_website_acceleration_mode" ]
 }
 
+source_set("access_android_loopback_lease") {
+  sources = access_core_sources.access_android_loopback_lease
+}
+
 source_set("access_prepared_listener") {
   sources = [ "access_prepared_listener.cc", "access_prepared_listener.h" ]
   deps = [ "//base" ]

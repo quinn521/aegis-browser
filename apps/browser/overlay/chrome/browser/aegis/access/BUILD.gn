@@ -419,12 +419,23 @@ source_set("access_network_context_transport") {
     "//base",
     "//chrome/browser/aegis:profile_support",
     "//chrome/browser/profiles:profile",
+    "//chrome/browser/ui/webui/aegis:link_configuration",
+    "//chrome/common/aegis",
     "//components/aegis_access",
+    "//components/aegis_access:access_android_loopback_lease",
+    "//components/aegis_access:access_automatic_rule_engine",
+    "//components/aegis_access:access_website_acceleration_mode",
+    "//components/prefs",
+    "//components/proxy_config",
     "//mojo/public/cpp/bindings",
     "//net",
+    "//net/base:registry_controlled_domains",
     "//services/network/public/mojom",
     "//url",
   ]
+  if (is_mac || is_android || (is_win && current_cpu == "x64")) {
+    deps += [ "//chrome/browser/ui/webui/aegis:link_account_core" ]
+  }
 }
 
 source_set("access_request_dispatch_state") {
@@ -739,6 +750,8 @@ test("access_service_coordinator_unittests") {
       ":access_options_service",
       ":access_website_acceleration_controller",
       "//chrome/browser/ui/webui/aegis:link_configuration",
+      "//mojo/public/cpp/bindings",
+      "//services/network:network_service",
     ]
   }
   data_deps = [ "//content/shell:pak" ]
@@ -1020,33 +1033,6 @@ if (is_mac) {
     public_deps = [ "//components/aegis_access:access_test_node" ]
   }
 
-  source_set("access_account_node_source") {
-    sources = [
-      "access_account_node_source.cc",
-      "access_account_node_source.h",
-    ]
-    public_deps = [
-      ":access_core_log",
-      ":access_local_core_manager",
-      "//base",
-      "//chrome/browser/ui/webui/aegis:link_account_core",
-      "//components/aegis_access:access_account_node_scheduler",
-      "//components/aegis_access:access_route_types",
-      "//net",
-    ]
-    deps = [
-      ":access_build_channel",
-      ":access_identity_generation_source",
-      ":access_network_context_transport",
-      ":access_proxy_selection_generation_source",
-      ":access_published_request_runtime",
-      ":access_service_coordinator",
-      "//chrome/browser/aegis:profile_support",
-      "//chrome/browser/profiles:profile",
-      "//content/public/browser",
-    ]
-  }
-
   source_set("access_website_acceleration_controller") {
     sources = [
       "access_website_acceleration_controller.cc",
@@ -1084,6 +1070,77 @@ if (is_mac) {
       "//services/network/public/mojom",
     ]
   }
+}
+
+if (is_mac || is_android) {
+  source_set("access_android_core_manager") {
+    sources = [
+      "access_android_core_manager.cc",
+      "access_android_core_manager.h",
+    ]
+    public_deps = [
+      "//base",
+      "//components/aegis_access",
+      "//net",
+    ]
+    deps = [
+      ":access_build_channel",
+      "//components/aegis_access:access_android_loopback_lease",
+      "//third_party/boringssl",
+      "//url",
+    ]
+  }
+
+  test("access_android_core_manager_unittests") {
+    sources = [ "access_android_core_manager_unittest.cc" ]
+    deps = [
+      ":access_android_core_manager",
+      ":access_build_channel",
+      "//base",
+      "//base/test:run_all_unittests",
+      "//base/test:test_support",
+      "//testing/gtest",
+    ]
+  }
+
+  source_set("access_account_node_source") {
+    sources = [
+      "access_account_node_source.cc",
+      "access_account_node_source.h",
+    ]
+    public_deps = [
+      "//base",
+      "//chrome/browser/ui/webui/aegis:link_account_core",
+      "//components/aegis_access:access_account_node_scheduler",
+      "//components/aegis_access:access_android_loopback_lease",
+      "//components/aegis_access:access_route_types",
+      "//net",
+    ]
+    deps = [
+      ":access_build_channel",
+      ":access_identity_generation_source",
+      ":access_network_context_transport",
+      ":access_proxy_selection_generation_source",
+      "//chrome/browser/aegis:profile_support",
+      "//chrome/browser/profiles:profile",
+      "//chrome/common/aegis",
+      "//components/prefs",
+      "//content/public/browser",
+      "//third_party/boringssl",
+    ]
+    if (is_android) {
+      public_deps += [ ":access_android_core_manager" ]
+    } else {
+      public_deps += [
+        ":access_core_log",
+        ":access_local_core_manager",
+      ]
+      deps += [
+        ":access_published_request_runtime",
+        ":access_service_coordinator",
+      ]
+    }
+  }
 
   test("access_account_node_source_unittests") {
     sources = [ "access_account_node_source_unittest.cc" ]
@@ -1093,19 +1150,29 @@ if (is_mac) {
       ":access_identity_generation_source",
       ":access_network_context_transport",
       ":access_proxy_selection_generation_source",
-      ":access_published_request_runtime",
-      ":access_service_coordinator",
       "//base/test:test_support",
       "//chrome/browser/net:impl",
       "//chrome/browser/profiles:test_support",
+      "//chrome/browser/ui/webui/aegis:link_configuration",
+      "//chrome/common/aegis",
       "//chrome/test:test_support",
       "//chrome/test:test_support_unit",
       "//components/prefs",
       "//components/proxy_config",
+      "//components/sync_preferences:test_support",
       "//content/test:test_support",
+      "//mojo/public/cpp/bindings",
       "//net",
+      "//services/network:network_service",
+      "//services/network/public/mojom",
       "//testing/gtest",
     ]
+    if (!is_android) {
+      deps += [
+        ":access_published_request_runtime",
+        ":access_service_coordinator",
+      ]
+    }
   }
 }
 

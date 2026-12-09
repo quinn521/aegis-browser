@@ -354,8 +354,17 @@ func (c *coreInstance) close() int {
 		c.listener.revoke()
 	}
 	c.streamsMu.Lock()
+	streamIDs := make([]int64, 0, len(c.streams))
+	for id := range c.streams {
+		streamIDs = append(streamIDs, id)
+	}
 	c.streams = nil
 	c.streamsMu.Unlock()
+	for _, id := range streamIDs {
+		// Interrupt any in-flight Read/Write before stopping the runtime so
+		// callers waiting on MayBlock threads cannot hang after destroy().
+		c.runtime.CloseStream(id)
+	}
 	err := c.runtime.Stop()
 	if c.listener != nil {
 		c.listener.release()

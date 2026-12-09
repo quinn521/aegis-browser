@@ -1,0 +1,935 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aegis Authors <noreply@gcsa.com>
+Date: Wed, 9 Dec 2026 02:19:04 +0800
+Subject: [PATCH] feat(access-android): port authenticated loopback proxy
+ delegate and link rules
+
+---
+ net/base/proxy_chain.h                        |   6 +
+ .../http_stream_factory_job_controller.cc     |  13 ++
+ .../proxy_host_matching_rules.cc              | 148 ++++++++++++++++++
+ .../proxy_host_matching_rules.h               |   4 +
+ .../proxy_host_matching_rules_unittest.cc     |  34 ++++
+ net/socket/connect_job_params_factory.cc      |   6 +-
+ net/socket/ssl_client_socket_impl.cc          |   8 +-
+ services/network/network_context.cc           |  42 ++++-
+ .../network/network_service_proxy_delegate.cc |  89 ++++++++++-
+ .../network/network_service_proxy_delegate.h  |  16 +-
+ ...network_service_proxy_delegate_unittest.cc |  76 +++++++++
+ services/network/url_loader.cc                |   5 +
+ services/network/url_loader.h                 |   3 +
+ services/network/web_transport.h              |   1 +
+ services/network/web_transport_unittest.cc    |  88 ++++++++++-
+ services/network/websocket.h                  |   1 +
+ services/network/websocket_factory.cc         |   7 +
+ services/network/websocket_factory.h          |   2 +
+ 18 files changed, 539 insertions(+), 10 deletions(-)
+
+diff --git a/net/base/proxy_chain.h b/net/base/proxy_chain.h
+index 3f3d20a68fb7bdf4f071a5f8889a16f5a756fda7..b02bc3a77dcb694958b103eb23e6a3194fcdfbb0 100644
+--- a/net/base/proxy_chain.h
++++ b/net/base/proxy_chain.h
+@@ -173,6 +173,9 @@ class NET_EXPORT ProxyChain {
+   // for QUIC proxy chains and is not currently supported for multi-proxy
+   // chains.
+   bool is_get_to_proxy_allowed() const {
++    // 订阅核心仅在 CONNECT 隧道上接收认证，明文 HTTP 也必须先建隧道。
++    if (is_aegis_account_node() && is_single_proxy() && First().is_http())
++      return false;
+     return is_single_proxy() && (First().is_http() || First().is_https());
+   }
+ 
+@@ -198,6 +201,9 @@ class NET_EXPORT ProxyChain {
+   }
+   int ip_protection_chain_id() const { return ip_protection_chain_id_; }
+ 
++  // A negative opaque id is reserved for a credentialed account-node route.
++  bool is_aegis_account_node() const { return opaque_data_.value_or(0) < 0; }
++
+   std::optional<int> opaque_data() const { return opaque_data_; }
+ 
+   friend bool operator==(const ProxyChain&, const ProxyChain&) = default;
+diff --git a/net/http/http_stream_factory_job_controller.cc b/net/http/http_stream_factory_job_controller.cc
+index 90159800b2d90681197d351f857a1b4a6f09ea4c..e5868b6fa57e7b3c44a68ba8f0c2b07bea053a0b 100644
+--- a/net/http/http_stream_factory_job_controller.cc
++++ b/net/http/http_stream_factory_job_controller.cc
+@@ -840,6 +840,19 @@ int HttpStreamFactory::JobController::DoResolveProxy() {
+ 
+   next_state_ = STATE_RESOLVE_PROXY_COMPLETE;
+ 
++  if ((request_info_.load_flags & LOAD_BYPASS_PROXY) &&
++      session_->context().proxy_delegate) {
++    // A bypass request skips normal proxy resolution, which must never
++    // supersede a selected account route.
++    ProxyInfo required;
++    required.UseDirect();
++    session_->context().proxy_delegate->OnResolveProxy(
++        request_info_.url, request_info_.network_anonymization_key,
++        request_info_.method, {}, &required);
++    if (!required.is_empty() && required.proxy_chain().is_aegis_account_node())
++      return ERR_BLOCKED_BY_CLIENT;
++  }
++
+   if (request_info_.load_flags & LOAD_BYPASS_PROXY) {
+     proxy_info_.UseDirect();
+     return OK;
+diff --git a/net/proxy_resolution/proxy_host_matching_rules.cc b/net/proxy_resolution/proxy_host_matching_rules.cc
+index 569a1f231eeaede9ad4fc3bc0895b520c09a5ea5..17cf050d4dabdc17a28df392a976012e93f50b77 100644
+--- a/net/proxy_resolution/proxy_host_matching_rules.cc
++++ b/net/proxy_resolution/proxy_host_matching_rules.cc
+@@ -4,9 +4,13 @@
+ 
+ #include "net/proxy_resolution/proxy_host_matching_rules.h"
+ 
++#include <algorithm>
++#include <vector>
++
+ #include "base/strings/string_tokenizer.h"
+ #include "base/strings/string_util.h"
+ #include "build/build_config.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+ #include "net/base/url_util.h"
+ #include "url/gurl.h"
+ 
+@@ -70,6 +74,137 @@ bool IsIPv4MappedLoopback(const GURL& url) {
+   return ip_address.bytes()[12] == 127;
+ }
+ 
++// Proxy rules are copied across Mojo by serializing each rule to a string.
++constexpr std::string_view kAegisExactSitePrefix = "<aegis-exact-site:";
++
++class AegisExactSiteRule final : public SchemeHostPortMatcherRule {
++ public:
++  explicit AegisExactSiteRule(std::string_view host) : host_(host) {}
++
++  SchemeHostPortMatcherResult Evaluate(const GURL& url) const override {
++    // GURL has already applied URL host canonicalization, including IDNA.
++    // The toolbar additionally strips trailing dots from the committed host.
++    return base::TrimString(url.host(), ".", base::TRIM_TRAILING) == host_
++               ? SchemeHostPortMatcherResult::kInclude
++               : SchemeHostPortMatcherResult::kNoMatch;
++  }
++
++  std::string ToString() const override {
++    return std::string(kAegisExactSitePrefix) + host_ + ">";
++  }
++
++ private:
++  const std::string host_;
++};
++
++// 自动模式用一个可经 Mojo 往返的规则保存整份快照。按动作分成有序数组，
++// 查找次数仅与主机名的标签数有关，不逐请求扫描几千条通配符。
++constexpr std::string_view kLinkPrefix = "<aegis-link-v1:";
++class LinkDomainRule final : public SchemeHostPortMatcherRule {
++ public:
++  // 门户由浏览器构造；其后的动作与域名必须整批通过校验。
++  static std::unique_ptr<LinkDomainRule> Parse(std::string_view raw) {
++    if (!raw.ends_with('>') || raw.size() > 513 * 1024)
++      return nullptr;
++    auto result = std::make_unique<LinkDomainRule>();
++    result->serialized_ = raw;
++    raw.remove_prefix(kLinkPrefix.size());
++    raw.remove_suffix(1);
++    auto sep = raw.find('|');
++    if (sep == raw.npos || !sep || sep > 253)
++      return nullptr;
++    result->portal_ = raw.substr(0, sep);
++    raw.remove_prefix(sep + 1);
++    std::string_view previous;
++    size_t count = 0;
++    while (!raw.empty()) {
++      sep = raw.find('|');
++      if (sep == raw.npos || ++count > 20000)
++        return nullptr;
++      auto entry = raw.substr(0, sep);
++      raw.remove_prefix(sep + 1);
++      if (entry <= previous || !ValidHost(entry.substr(1)))
++        return nullptr;
++      previous = entry;
++      switch (entry.front()) {
++        case '+':
++          result->proxy_.emplace_back(entry.substr(1));
++          break;
++        case '=':
++          result->exact_proxy_.emplace_back(entry.substr(1));
++          break;
++        case '-':
++          result->direct_.emplace_back(entry.substr(1));
++          break;
++        case '!':
++          result->exact_direct_.emplace_back(entry.substr(1));
++          break;
++        default:
++          return nullptr;
++      }
++    }
++    if (result->proxy_.empty() && result->exact_proxy_.empty())
++      return nullptr;
++    return result;
++  }
++
++  // reverse_bypass 下只有 kInclude 走代理。直连例外优先于所有代理规则，
++  // 门户及其子域无条件豁免，保证节点故障时仍能登录或撤回授权。
++  SchemeHostPortMatcherResult Evaluate(const GURL& url) const override {
++    using Result = SchemeHostPortMatcherResult;
++    std::string_view host =
++        base::TrimString(url.host(), ".", base::TRIM_TRAILING);
++    if (url.HostIsIPAddress() || host.size() > 253 ||
++        std::binary_search(exact_direct_.begin(), exact_direct_.end(), host))
++      return Result::kNoMatch;
++    bool match =
++        std::binary_search(exact_proxy_.begin(), exact_proxy_.end(), host);
++    while (!host.empty()) {
++      if (host == portal_ ||
++          std::binary_search(direct_.begin(), direct_.end(), host))
++        return Result::kNoMatch;
++      match = match || std::binary_search(proxy_.begin(), proxy_.end(), host);
++      auto dot = host.find('.');
++      if (dot == host.npos)
++        break;
++      host.remove_prefix(dot + 1);
++    }
++    return match ? Result::kInclude : Result::kNoMatch;
++  }
++
++  std::string ToString() const override { return serialized_; }
++
++ private:
++  // 不允许上游注入 Chromium 规则语法、IP、公共后缀或保留的本地域名。
++  static bool ValidHost(std::string_view host) {
++    if (host.size() > 253 || host.find('.') == host.npos ||
++        !base::ContainsOnlyChars(host,
++                                 "abcdefghijklmnopqrstuvwxyz0123456789.-") ||
++        registry_controlled_domains::GetDomainAndRegistry(
++            host, registry_controlled_domains::EXCLUDE_PRIVATE_REGISTRIES)
++            .empty())
++      return false;
++    while (true) {
++      auto dot = host.find('.');
++      auto part = host.substr(0, dot);
++      if (part.empty() || part.size() > 63 || part.front() == '-' ||
++          part.back() == '-')
++        return false;
++      if (dot == host.npos)
++        break;
++      host.remove_prefix(dot + 1);
++    }
++    return host.find_first_of("0123456789") == host.npos &&
++           host != "localhost" && host != "local" && host != "internal" &&
++           host != "lan" && host != "arpa" && host != "test" &&
++           host != "invalid" && host != "example" && host != "onion";
++  }
++
++  std::string serialized_;
++  std::string portal_;
++  std::vector<std::string> proxy_, direct_, exact_proxy_, exact_direct_;
++};
++
+ class BypassSimpleHostnamesRule : public SchemeHostPortMatcherRule {
+  public:
+   BypassSimpleHostnamesRule() = default;
+@@ -119,6 +254,15 @@ std::unique_ptr<SchemeHostPortMatcherRule> ParseRule(
+     return std::make_unique<SubtractImplicitBypassesRule>();
+   }
+ 
++  if (raw.starts_with(kLinkPrefix))
++    return LinkDomainRule::Parse(raw);
++
++  if (raw.starts_with(kAegisExactSitePrefix)) {
++    raw.remove_prefix(kAegisExactSitePrefix.size());
++    if (!raw.ends_with('>') || raw.size() <= 1) return nullptr;
++    raw.remove_suffix(1);
++    return std::make_unique<AegisExactSiteRule>(raw);
++  }
+   return SchemeHostPortMatcherRule::FromUntrimmedRawString(raw_untrimmed);
+ }
+ 
+@@ -215,6 +359,10 @@ bool ProxyHostMatchingRules::AddRuleFromString(std::string_view raw_untrimmed) {
+   return false;
+ }
+ 
++void ProxyHostMatchingRules::AddAegisExactSite(std::string_view canonical_host) {
++  matcher_.AddAsLastRule(std::make_unique<AegisExactSiteRule>(canonical_host));
++}
++
+ void ProxyHostMatchingRules::AddRulesToSubtractImplicit() {
+   matcher_.AddAsLastRule(std::make_unique<SubtractImplicitBypassesRule>());
+ }
+diff --git a/net/proxy_resolution/proxy_host_matching_rules.h b/net/proxy_resolution/proxy_host_matching_rules.h
+index 50ae59619c21bafa5ef120d972b05ecfc60fd311..3b3f114f42ee83033dbd0d47991daa3125a60ba3 100644
+--- a/net/proxy_resolution/proxy_host_matching_rules.h
++++ b/net/proxy_resolution/proxy_host_matching_rules.h
+@@ -88,6 +88,10 @@ class NET_EXPORT ProxyHostMatchingRules {
+   // For the supported format of bypass rules see //net/docs/proxy.md.
+   bool AddRuleFromString(std::string_view raw);
+ 
++  // Matches exactly the canonical host used by the account-site selector,
++  // including navigation URLs whose DNS names end in root dots.
++  void AddAegisExactSite(std::string_view canonical_host);
++
+   // Appends rules that "cancels out" the implicit bypass rules. See
+   // GetRulesToSubtractImplicit() for details.
+   void AddRulesToSubtractImplicit();
+diff --git a/net/proxy_resolution/proxy_host_matching_rules_unittest.cc b/net/proxy_resolution/proxy_host_matching_rules_unittest.cc
+index 1a4e1c46499c905db7dc56a438d3443c2614e37d..f13158cec063497639447570bc342182e83cbc1e 100644
+--- a/net/proxy_resolution/proxy_host_matching_rules_unittest.cc
++++ b/net/proxy_resolution/proxy_host_matching_rules_unittest.cc
+@@ -20,6 +20,40 @@
+ 
+ namespace net {
+ 
++// 经过 Mojo 等价的字符串往返后，直连例外、门户和标签边界仍必须生效。
++TEST(ProxyHostMatchingRulesTest, LinkAutomaticSnapshot) {
++  ProxyHostMatchingRules rules;
++  ASSERT_TRUE(rules.AddRuleFromString(
++      "<aegis-link-v1:link.site.com|!img.site.com|+site.com|"
++      "-dl.site.com|=exact.net|>"));
++  ProxyHostMatchingRules copy(rules);
++  const auto proxied = [&copy](const char* url) {
++    return !copy.Matches(GURL(url), true);
++  };
++  EXPECT_TRUE(proxied("https://site.com./"));
++  EXPECT_TRUE(proxied("https://foo.img.site.com/"));
++  EXPECT_TRUE(proxied("https://exact.net/"));
++  EXPECT_FALSE(proxied("https://child.exact.net/"));
++  EXPECT_FALSE(proxied("https://img.site.com/"));
++  EXPECT_FALSE(proxied("https://x.dl.site.com/"));
++  EXPECT_FALSE(proxied("https://login.link.site.com/"));
++  EXPECT_FALSE(proxied("https://notsite.com/"));
++  EXPECT_FALSE(proxied("https://site.com.other.net/"));
++  EXPECT_FALSE(proxied("http://192.168.1.1/"));
++}
++
++// 无效条目不能变成部分更新，尤其不能用公共后缀或通配符代理整个互联网。
++TEST(ProxyHostMatchingRulesTest, RejectInvalidLinkSnapshot) {
++  ProxyHostMatchingRules rules;
++  for (const char* invalid :
++       {"", "+*|", "+co.uk|", "+127.0.0.1|", "+router.local|", "+a.com|+a.com|",
++        "+a.com|+b.com/path|", "+a.com", "-a.com|"}) {
++    EXPECT_FALSE(rules.AddRuleFromString(
++        std::string("<aegis-link-v1:localhost|") + invalid + ">"));
++  }
++  EXPECT_TRUE(rules.rules().empty());
++}
++
+ namespace {
+ 
+ // Calls |rules.Matches()| for each name in |hosts| (for various URL schemes),
+diff --git a/net/socket/connect_job_params_factory.cc b/net/socket/connect_job_params_factory.cc
+index 83ba68d5f9e22af5339a1dff1c073c38846f5470..caf4ce12879dc87bb6c6fba021dc466b9bd86e08 100644
+--- a/net/socket/connect_job_params_factory.cc
++++ b/net/socket/connect_job_params_factory.cc
+@@ -198,8 +198,10 @@ ConnectJobParams CreateProxyParams(
+     ConfigureAlpn(url::SchemeHostPort(url::kHttpsScheme,
+                                       proxy_server.host_port_pair().host(),
+                                       proxy_server.host_port_pair().port()),
+-                  // Always enable ALPN for proxies.
+-                  ConnectJobFactory::AlpnMode::kHttpAll,
++                  // The account node speaks HTTP/1.1 CONNECT. Keep its private
++                  // authorization out of separate multiplexed session logs.
++                  proxy_chain.is_aegis_account_node() ? ConnectJobFactory::AlpnMode::kHttp11Only
++                                                     : ConnectJobFactory::AlpnMode::kHttpAll,
+                   network_anonymization_key, *common_connect_job_params,
+                   proxy_server_ssl_config,
+                   /*renego_allowed=*/false);
+diff --git a/net/socket/ssl_client_socket_impl.cc b/net/socket/ssl_client_socket_impl.cc
+index 84c03f84e7bd267379cebe3e1c4d1b1befbecd1b..b483b5b931bb4689da718e87b38060ebab30a193 100644
+--- a/net/socket/ssl_client_socket_impl.cc
++++ b/net/socket/ssl_client_socket_impl.cc
+@@ -299,7 +299,13 @@ SSLClientSocketImpl::SSLClientSocketImpl(
+       host_and_port_(host_and_port),
+       ssl_config_(ssl_config),
+       signature_result_(kSSLClientSocketNoPendingResult),
+-      net_log_(stream_socket_->NetLog()) {
++      // The outer TLS layer sees the cleartext CONNECT and Basic header.
++      // Its HTTP proxy socket inherits this non-recording source, even for
++      // explicit raw-byte capture. The underlying TCP socket sees ciphertext.
++      net_log_(ssl_config.session_usage == SessionUsage::kProxy &&
++                       ssl_config.proxy_chain.is_aegis_account_node()
++                   ? NetLogWithSource()
++                   : stream_socket_->NetLog()) {
+   CHECK(context_);
+ }
+ 
+diff --git a/services/network/network_context.cc b/services/network/network_context.cc
+index 68d93ae1a6be2dc681d0ff51f7a3946dbb6d8269..e2440ca77dd006ac350f90e0ef9357c17f7cca42 100644
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -116,6 +116,7 @@
+ #include "net/traffic_annotation/network_traffic_annotation.h"
+ #include "net/url_request/static_http_user_agent_settings.h"
+ #include "net/url_request/url_request.h"
++#include "net/proxy_resolution/proxy_info.h"
+ #include "net/url_request/url_request_context.h"
+ #include "net/url_request/url_request_context_builder.h"
+ #include "services/network/brokered_client_socket_factory.h"
+@@ -2250,6 +2251,18 @@ void NetworkContext::CreateWebTransport(
+         net::WebTransportError(net::ERR_NETWORK_ACCESS_REVOKED));
+     return;
+   }
++  // HTTP/3 WebTransport cannot use the account's CONNECT node. Check the
++  // live exact-site configuration at admission as well as on config changes.
++  if (auto* delegate = url_request_context()->proxy_delegate()) {
++    net::ProxyInfo selection;
++    selection.UseDirect();
++    delegate->OnResolveProxy(url, key, "CONNECT", {}, &selection);
++    if (!selection.is_empty() && selection.proxy_chain().is_aegis_account_node()) {
++      mojo::Remote<mojom::WebTransportHandshakeClient>(std::move(pending_handshake_client))
++          ->OnHandshakeFailed(net::WebTransportError(net::ERR_BLOCKED_BY_CLIENT));
++      return;
++    }
++  }
+   web_transports_.insert(std::make_unique<WebTransport>(
+       url, origin, key, fingerprints, application_protocols, congestion_control,
+       anticipated_concurrent_incoming_unidirectional_streams,
+@@ -2978,7 +2991,34 @@ URLRequestContextOwner NetworkContext::MakeURLRequestContext(
+     builder.set_proxy_delegate(std::make_unique<NetworkServiceProxyDelegate>(
+         std::move(params_->initial_custom_proxy_config),
+         std::move(params_->custom_proxy_config_client_receiver),
+-        std::move(params_->custom_proxy_connection_observer_remote)));
++        std::move(params_->custom_proxy_connection_observer_remote),
++        base::BindRepeating([](NetworkContext* context, const mojom::CustomProxyConfig& before,
++                               const mojom::CustomProxyConfig& after) {
++          const bool credentials_changed =
++              before.connect_tunnel_headers.GetHeader(net::HttpRequestHeaders::kProxyAuthorization) !=
++              after.connect_tunnel_headers.GetHeader(net::HttpRequestHeaders::kProxyAuthorization);
++          auto changed = [&](const GURL& url) {
++            auto old_proxy = NetworkServiceProxyDelegate::AccountProxyForUrl(before, url);
++            auto new_proxy = NetworkServiceProxyDelegate::AccountProxyForUrl(after, url);
++            return old_proxy != new_proxy || (credentials_changed && new_proxy.has_value());
++          };
++          std::vector<base::OnceClosure> aborts;
++          if (!context->url_request_context()) return;
++          for (const auto& req : *context->url_request_context()->url_requests()) {
++            if (auto* loader = URLLoader::ForRequest(*req); loader && changed(req->url()))
++              aborts.push_back(loader->AbortAccountRoute());
++          }
++          // WebTransport has its own QUIC client and can be waiting for DNS
++          // or local-network permission after its one-time proxy check.
++          // Destroy pending and established clients before the config ACK.
++          std::erase_if(context->web_transports_, [&](const auto& transport) {
++            return changed(transport->url());
++          });
++          for (auto& abort : aborts) std::move(abort).Run();
++#if BUILDFLAG(ENABLE_WEBSOCKETS)
++          if (context->websocket_factory_) context->websocket_factory_->AbortAccountRoutes(changed);
++#endif
++        }, base::Unretained(this))));
+   }
+ 
+   net::NetLog* net_log = nullptr;
+diff --git a/services/network/network_service_proxy_delegate.cc b/services/network/network_service_proxy_delegate.cc
+index 1b0db936c8705879f37c19a5813cd3e16b2527b6..1a54107382e57bad359cd39358eb8e46847ed0cf 100644
+--- a/services/network/network_service_proxy_delegate.cc
++++ b/services/network/network_service_proxy_delegate.cc
+@@ -4,10 +4,14 @@
+ 
+ #include "services/network/network_service_proxy_delegate.h"
+ 
++#include <algorithm>
++#include <limits>
++
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/strings/strcat.h"
++#include "base/strings/string_util.h"
+ #include "base/types/expected.h"
+ #include "net/base/completion_once_callback.h"
+ #include "net/base/features.h"
+@@ -26,6 +30,12 @@
+ namespace network {
+ namespace {
+ 
++// 账号授权只可用于 TLS 节点或已准备的数字回环端口，绝不发给远端 HTTP 代理。
++bool IsAccountTransport(const net::ProxyServer& proxy) {
++  return proxy.is_https() ||
++         (proxy.is_http() && proxy.host_port_pair().host() == "127.0.0.1");
++}
++
+ bool ApplyProxyConfigToProxyInfo(const net::ProxyConfig::ProxyRules& rules,
+                                  const net::ProxyRetryInfoMap& proxy_retry_info,
+                                  const GURL& url,
+@@ -108,8 +118,9 @@ NetworkServiceProxyDelegate::NetworkServiceProxyDelegate(
+     mojom::CustomProxyConfigPtr initial_config,
+     mojo::PendingReceiver<mojom::CustomProxyConfigClient>
+         config_client_receiver,
+-    mojo::PendingRemote<mojom::CustomProxyConnectionObserver> observer_remote)
+-    : proxy_config_(std::move(initial_config)),
++    mojo::PendingRemote<mojom::CustomProxyConnectionObserver> observer_remote, AccountRouteChange route_change)
++    : account_route_change_(std::move(route_change)),
++      proxy_config_(std::move(initial_config)),
+       receiver_(this, std::move(config_client_receiver)) {
+   // Make sure there is always a valid proxy config so we don't need to null
+   // check it.
+@@ -129,6 +140,18 @@ NetworkServiceProxyDelegate::NetworkServiceProxyDelegate(
+ 
+ NetworkServiceProxyDelegate::~NetworkServiceProxyDelegate() = default;
+ 
++std::optional<net::ProxyServer> NetworkServiceProxyDelegate::AccountProxyForUrl(
++    const mojom::CustomProxyConfig& config, const GURL& url) {
++  if (!config.connect_tunnel_headers.HasHeader(net::HttpRequestHeaders::kProxyAuthorization))
++    return std::nullopt;
++  net::ProxyInfo route;
++  config.rules.Apply(url, &route);
++  if (route.is_empty() || !route.proxy_chain().is_single_proxy() ||
++      !IsAccountTransport(route.proxy_chain().First()))
++    return std::nullopt;
++  return route.proxy_chain().First();
++}
++
+ void NetworkServiceProxyDelegate::OnResolveProxy(
+     const GURL& url,
+     const net::NetworkAnonymizationKey& network_anonymization_key,
+@@ -143,7 +166,30 @@ void NetworkServiceProxyDelegate::OnResolveProxy(
+   if (ApplyProxyConfigToProxyInfo(proxy_config_->rules, proxy_retry_info, url,
+                                   &proxy_info)) {
+     DCHECK(!proxy_info.is_empty() && !proxy_info.is_direct());
+-    result->OverrideProxyList(proxy_info.proxy_list());
++    // Mark the selected route inside this NetworkContext. A native proxy at
++    // the same address, or a chain resolved under an older account, must never
++    // inherit the paid node's CONNECT authorization or reuse its socket pool.
++    if (proxy_config_->connect_tunnel_headers.HasHeader(
++            net::HttpRequestHeaders::kProxyAuthorization) &&
++        proxy_info.proxy_chain().is_single_proxy() &&
++        IsAccountTransport(proxy_info.proxy_chain().First())) {
++      std::string site(base::TrimString(url.host(), ".", base::TRIM_TRAILING));
++      const auto& proxy = proxy_info.proxy_chain().First();
++      // 整个 Profile 共享一个订阅出口。按端口和认证代次隔离连接池，
++      // 避免把浏览过的所有主机累积在内存中。TLS 站点租约仍逐站隔离。
++      if (proxy.is_http())
++        site.clear();
++      auto found = account_tunnels_.find(site);
++      if (found == account_tunnels_.end() || found->second.proxy != proxy) {
++        // Reserve INT_MIN as a permanently unauthorized chain on exhaustion.
++        const int id = last_account_tunnel_id_ == std::numeric_limits<int>::max()
++            ? std::numeric_limits<int>::min() : -(++last_account_tunnel_id_);
++        found = account_tunnels_.insert_or_assign(site, AccountTunnel{id, proxy}).first;
++      }
++      result->UseProxyChain(net::ProxyChain::WithOpaqueData({proxy}, found->second.id));
++    } else {
++      result->OverrideProxyList(proxy_info.proxy_list());
++    }
+   }
+ }
+ 
+@@ -166,6 +212,25 @@ NetworkServiceProxyDelegate::OnBeforeTunnelRequest(
+   if (IsInProxyConfig(proxy_chain)) {
+     MergeRequestHeaders(&extra_headers, proxy_config_->connect_tunnel_headers);
+   }
++  if (!proxy_chain.is_single_proxy() ||
++      !IsAccountTransport(proxy_chain.First()) ||
++      !proxy_chain.is_aegis_account_node() ||
++      proxy_chain.opaque_data() == std::numeric_limits<int>::min() ||
++      !std::ranges::any_of(account_tunnels_,
++                           [&](const auto& entry) {
++                             return proxy_chain.opaque_data() ==
++                                        entry.second.id &&
++                                    proxy_chain.First() == entry.second.proxy;
++                           }) ||
++      extra_headers.GetHeader(net::HttpRequestHeaders::kProxyAuthorization)
++          .value_or("")
++          .empty())
++    extra_headers.RemoveHeader(net::HttpRequestHeaders::kProxyAuthorization);
++  // 被撤销的本地隧道或等待核心的占位连接不能发送任何请求。
++  if (proxy_chain.is_aegis_account_node() && proxy_chain.First().is_http() &&
++      !extra_headers.HasHeader(net::HttpRequestHeaders::kProxyAuthorization)) {
++    return base::unexpected(net::ERR_PROXY_CONNECTION_FAILED);
++  }
+   return extra_headers;
+ }
+ 
+@@ -193,7 +258,25 @@ void NetworkServiceProxyDelegate::OnCustomProxyConfigUpdated(
+     mojom::CustomProxyConfigPtr proxy_config,
+     OnCustomProxyConfigUpdatedCallback callback) {
+   DCHECK(IsValidCustomProxyConfig(*proxy_config));
++  auto previous = std::move(proxy_config_);
+   proxy_config_ = std::move(proxy_config);
++  if (previous->connect_tunnel_headers.HasHeader(net::HttpRequestHeaders::kProxyAuthorization) ||
++      proxy_config_->connect_tunnel_headers.HasHeader(net::HttpRequestHeaders::kProxyAuthorization)) {
++    if (previous->connect_tunnel_headers.GetHeader(net::HttpRequestHeaders::kProxyAuthorization) !=
++        proxy_config_->connect_tunnel_headers.GetHeader(net::HttpRequestHeaders::kProxyAuthorization)) {
++      account_tunnels_.clear();
++    } else {
++      // Paid rules select canonical hosts on both HTTP and HTTPS. Retain
++      // their pool IDs only while this exact site still selects its TLS node.
++      std::erase_if(account_tunnels_, [&](const auto& entry) {
++        if (entry.first.empty())
++          return !RulesContainsProxy(proxy_config_->rules, entry.second.proxy);
++        return AccountProxyForUrl(*proxy_config_, GURL("https://" + entry.first + "/")) !=
++               entry.second.proxy;
++      });
++    }
++    if (account_route_change_) account_route_change_.Run(*previous, *proxy_config_);
++  }
+   std::move(callback).Run();
+ }
+ 
+diff --git a/services/network/network_service_proxy_delegate.h b/services/network/network_service_proxy_delegate.h
+index 39b4f143180050ef9fb749e4577325e2acc06de3..5350ce1d83465a8f46bc599defe838884b40eefb 100644
+--- a/services/network/network_service_proxy_delegate.h
++++ b/services/network/network_service_proxy_delegate.h
+@@ -7,6 +7,7 @@
+ 
+ #include <cstdint>
+ #include <map>
++#include <optional>
+ #include <string>
+ 
+ #include "base/component_export.h"
+@@ -34,12 +35,14 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkServiceProxyDelegate
+     : public net::ProxyDelegate,
+       public mojom::CustomProxyConfigClient {
+  public:
++  using AccountRouteChange = base::RepeatingCallback<void(
++      const mojom::CustomProxyConfig&, const mojom::CustomProxyConfig&)>;
+   NetworkServiceProxyDelegate(
+       mojom::CustomProxyConfigPtr initial_config,
+       mojo::PendingReceiver<mojom::CustomProxyConfigClient>
+           config_client_receiver,
+       mojo::PendingRemote<mojom::CustomProxyConnectionObserver>
+-          observer_remote);
++          observer_remote, AccountRouteChange route_change = {});
+ 
+   NetworkServiceProxyDelegate(const NetworkServiceProxyDelegate&) = delete;
+   NetworkServiceProxyDelegate& operator=(const NetworkServiceProxyDelegate&) =
+@@ -47,6 +50,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkServiceProxyDelegate
+ 
+   ~NetworkServiceProxyDelegate() override;
+ 
++  static std::optional<net::ProxyServer> AccountProxyForUrl(
++      const mojom::CustomProxyConfig& config, const GURL& url);
++
+   // net::ProxyDelegate implementation:
+   void OnResolveProxy(
+       const GURL& url,
+@@ -93,6 +99,14 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkServiceProxyDelegate
+   mojom::AegisAccessPolicyPublicationMetadataPtr aegis_policy_publication_;
+   std::map<std::string, uint64_t>
+       aegis_selection_generation_by_proxy_group_;
++  const AccountRouteChange account_route_change_;
++  struct AccountTunnel {
++    int id;
++    net::ProxyServer proxy;
++  };
++  // IDs are never recycled, including when a host is deselected/reselected.
++  std::map<std::string, AccountTunnel> account_tunnels_;
++  int last_account_tunnel_id_ = 0;
+   mojom::CustomProxyConfigPtr proxy_config_;
+   mojo::Receiver<mojom::CustomProxyConfigClient> receiver_;
+   mojo::Remote<mojom::CustomProxyConnectionObserver> observer_;
+diff --git a/services/network/network_service_proxy_delegate_unittest.cc b/services/network/network_service_proxy_delegate_unittest.cc
+index b9567323881c927e652c1c1fa88112321f595465..bc1301aa71e7a75be786eacb089ab2cc16753aa7 100644
+--- a/services/network/network_service_proxy_delegate_unittest.cc
++++ b/services/network/network_service_proxy_delegate_unittest.cc
+@@ -257,6 +257,82 @@ void DoNotCallCallback(
+   NOTREACHED();
+ }
+ 
++TEST_F(NetworkServiceProxyDelegateTest, AccountTunnelRequiresSelectedTlsChainAndCurrentLease) {
++  auto config = mojom::CustomProxyConfig::New();
++  config->rules.ParseFromString("https://proxy");
++  config->connect_tunnel_headers.SetHeader("Proxy-Authorization", "Basic fixture");
++  auto next = config->Clone();
++  auto delegate = CreateDelegate(std::move(config));
++  net::ProxyInfo selected;
++  selected.UseDirect();
++  delegate->OnResolveProxy(GURL(kHttpsUrl), net::NetworkAnonymizationKey(),
++                           "GET", net::ProxyRetryInfoMap(), &selected);
++  auto auth = [&](const net::ProxyChain& chain) {
++    return delegate->OnBeforeTunnelRequest(chain, 0, base::BindOnce(DoNotCallCallback))
++        .value().HasHeader("Proxy-Authorization");
++  };
++  EXPECT_TRUE(auth(selected.proxy_chain()));
++  EXPECT_FALSE(auth(net::ProxyChain(net::PacResultElementToProxyServer("HTTPS proxy"))));
++  EXPECT_FALSE(auth(net::ProxyChain(net::PacResultElementToProxyServer("PROXY proxy:443"))));
++  next->connect_tunnel_headers.SetHeader("Proxy-Authorization", "");
++  SetConfig(std::move(next));
++  EXPECT_FALSE(auth(selected.proxy_chain()));
++  selected.UseDirect();
++  delegate->OnResolveProxy(GURL(kHttpsUrl), net::NetworkAnonymizationKey(),
++                           "GET", {}, &selected);
++  EXPECT_TRUE(selected.proxy_chain().is_aegis_account_node());
++  EXPECT_FALSE(auth(selected.proxy_chain()));
++}
++
++TEST_F(NetworkServiceProxyDelegateTest, PendingAccountTunnelTracksItsSelectedSiteAndLease) {
++  auto config = [](std::initializer_list<const char*> sites, const char* credential = "lease-1",
++                   const char* proxy = "https://node.test") {
++    auto c = mojom::CustomProxyConfig::New();
++    c->rules.ParseFromString(proxy);
++    for (const char* site : sites) c->rules.bypass_rules.AddAegisExactSite(site);
++    c->rules.reverse_bypass = true;
++    c->connect_tunnel_headers.SetHeader(net::HttpRequestHeaders::kProxyAuthorization, credential);
++    return c;
++  };
++  auto delegate = CreateDelegate(config({"a.example"}));
++  auto resolve = [&](const char* target) {
++    net::ProxyInfo route;
++    route.UseDirect();
++    delegate->OnResolveProxy(GURL(target), {}, "GET", {}, &route);
++    return route.proxy_chain();
++  };
++  auto header = [&](const net::ProxyChain& chain) {
++    return delegate->OnBeforeTunnelRequest(chain, 0, base::BindOnce(DoNotCallCallback))
++        .value().GetHeader(net::HttpRequestHeaders::kProxyAuthorization);
++  };
++  // Hold the resolved chain across config ACKs before invoking the next
++  // stage, which constructs the CONNECT request after proxy TLS setup.
++  const auto a = resolve("https://a.example./");
++  SetConfig(config({"a.example"}));
++  EXPECT_EQ(header(a), "lease-1");
++  SetConfig(config({"a.example", "b.example"}));
++  const auto b = resolve("https://b.example/");
++  EXPECT_NE(a, b);
++  EXPECT_EQ(a, resolve("https://a.example/"));
++  EXPECT_EQ(header(a), "lease-1");
++  SetConfig(config({"a.example"}));
++  EXPECT_FALSE(header(b));
++  EXPECT_EQ(header(a), "lease-1");
++  SetConfig(config({"a.example", "b.example"}));
++  EXPECT_FALSE(header(b));
++  EXPECT_NE(b, resolve("https://b.example/"));
++  SetConfig(config({"a.example", "b.example"}, "lease-2"));
++  EXPECT_FALSE(header(a));
++  const auto renewed = resolve("https://a.example/");
++  EXPECT_EQ(header(renewed), "lease-2");
++  SetConfig(config({"a.example", "b.example"}, "lease-2", "https://node2.test"));
++  EXPECT_FALSE(header(renewed));
++  const auto moved = resolve("https://a.example/");
++  EXPECT_EQ(header(moved), "lease-2");
++  SetConfig(config({}));
++  EXPECT_FALSE(header(moved));
++}
++
+ TEST_F(NetworkServiceProxyDelegateTest, AddsHeadersToTunnelRequest) {
+   auto config = mojom::CustomProxyConfig::New();
+   config->rules.ParseFromString("https://proxy");
+diff --git a/services/network/url_loader.cc b/services/network/url_loader.cc
+index 8cff0e93d7b9cd615e67cdf5c428075ae8f30051..395fb61bf946a2b038bca7f1eba1337b1401f417 100644
+--- a/services/network/url_loader.cc
++++ b/services/network/url_loader.cc
+@@ -1958,6 +1958,11 @@ void URLLoader::ContinueWithoutCertificate() {
+   url_request_->ContinueWithCertificate(nullptr, nullptr);
+ }
+ 
++base::OnceClosure URLLoader::AbortAccountRoute() {
++  return base::BindOnce(&URLLoader::NotifyCompleted, weak_ptr_factory_.GetWeakPtr(),
++                        net::ERR_ABORTED);
++}
++
+ void URLLoader::CancelRequest() {
+   client_cert_responder_receiver_.reset();
+   url_request_->CancelWithError(net::ERR_SSL_CLIENT_AUTH_CERT_NEEDED);
+diff --git a/services/network/url_loader.h b/services/network/url_loader.h
+index bf23e0501ab27d51e00c6f30b917088d86e7f6af..e2dfed872d35b21055b47263d90ee40edadd43c5 100644
+--- a/services/network/url_loader.h
++++ b/services/network/url_loader.h
+@@ -296,6 +296,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) URLLoader
+   }
+ 
+   // Gets the URLLoader associated with this request.
++  // Capturing a weak callback allows cancellation after the request inventory
++  // has been collected, even if one completion destroys another loader.
++  base::OnceClosure AbortAccountRoute();
+   static URLLoader* ForRequest(const net::URLRequest& request);
+ 
+   static const void* const kUserDataKey;
+diff --git a/services/network/web_transport.h b/services/network/web_transport.h
+index 13b5d0a7dab158403ad0ea6ada1d911c823ae6c8..c4dc34f10e6b10f77bed954dfcf61c3e4dd69f82 100644
+--- a/services/network/web_transport.h
++++ b/services/network/web_transport.h
+@@ -79,6 +79,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebTransport final
+           url_loader_network_observer,
+       mojom::ClientSecurityStatePtr client_security_state);
+   ~WebTransport() override;
++  const GURL& url() const { return url_; }
+ 
+   // mojom::WebTransport implementation:
+   void SendDatagram(base::span<const uint8_t> data,
+diff --git a/services/network/web_transport_unittest.cc b/services/network/web_transport_unittest.cc
+index d772fc73dc6fe86416c38712e3eebd6ac908beb7..b8c5ab64a8f0e8f69e8913c0a065a32fe79d6bf7 100644
+--- a/services/network/web_transport_unittest.cc
++++ b/services/network/web_transport_unittest.cc
+@@ -520,7 +520,8 @@ class WebTransportTest : public testing::TestWithParam<std::string_view> {
+   WebTransportTest()
+       : WebTransportTest(
+             quic::test::crypto_test_utils::ProofSourceForTesting()) {}
+-  explicit WebTransportTest(std::unique_ptr<quic::ProofSource> proof_source)
++  explicit WebTransportTest(std::unique_ptr<quic::ProofSource> proof_source,
++                            bool account_config = false)
+       : version_(GetTestVersion()),
+         origin_(url::Origin::Create(GURL("https://example.org/"))),
+         task_environment_(base::test::TaskEnvironment::MainThreadType::IO),
+@@ -528,12 +529,19 @@ class WebTransportTest : public testing::TestWithParam<std::string_view> {
+         network_context_remote_(mojo::NullRemote()) {
+     auto host_resolver = std::make_unique<net::MockHostResolver>();
+     host_resolver->rules()->AddRule("test.example.com", "127.0.0.1");
++    auto params = CreateNetworkContextParams();
++    if (account_config) {
++      host_resolver->rules()->AddRule("test.example.com.", "127.0.0.1");
++      host_resolver->rules()->AddRule("other.example.com", "127.0.0.1");
++      params->initial_custom_proxy_config = mojom::CustomProxyConfig::New();
++      params->custom_proxy_config_client_receiver = account_config_.BindNewPipeAndPassReceiver();
++    }
+     network_service_->set_host_resolver_factory_for_testing(
+         std::make_unique<HostResolverFactory>(std::move(host_resolver)));
+     network_context_ = NetworkContext::CreateForTesting(
+         network_service_.get(),
+         network_context_remote_.BindNewPipeAndPassReceiver(),
+-        CreateNetworkContextParams(),
++        std::move(params),
+         base::BindOnce([](net::URLRequestContextBuilder* builder) {
+           auto cert_verifier = std::make_unique<net::MockCertVerifier>();
+           cert_verifier->set_default_result(net::OK);
+@@ -643,6 +651,19 @@ class WebTransportTest : public testing::TestWithParam<std::string_view> {
+         {"https://test.example.com:", base::NumberToString(port), suffix}));
+   }
+ 
++  void InstallAccountBlock() {
++    auto config = mojom::CustomProxyConfig::New();
++    config->rules.ParseFromString("https://blocked.invalid:443");
++    config->rules.bypass_rules.AddAegisExactSite("test.example.com");
++    config->rules.reverse_bypass = true;
++    config->should_override_existing_config = true;
++    config->allow_non_idempotent_methods = true;
++    config->connect_tunnel_headers.SetHeader(net::HttpRequestHeaders::kProxyAuthorization, "");
++    base::test::TestFuture<void> ack;
++    account_config_->OnCustomProxyConfigUpdated(std::move(config), ack.GetCallback());
++    ASSERT_TRUE(ack.Wait());
++  }
++
+   const url::Origin& origin() const { return origin_; }
+   const NetworkContext& network_context() const { return *network_context_; }
+   NetworkContext& mutable_network_context() { return *network_context_; }
+@@ -699,6 +720,7 @@ class WebTransportTest : public testing::TestWithParam<std::string_view> {
+   net::RecordingNetLogObserver net_log_observer_;
+ 
+   std::unique_ptr<NetworkContext> network_context_;
++  mojo::Remote<mojom::CustomProxyConfigClient> account_config_;
+ 
+   quic::test::QuicTestBackend backend_;
+   std::unique_ptr<net::QuicSimpleServer> http_server_;
+@@ -804,6 +826,68 @@ class LNAPermissionURLLoaderNetworkObserver
+   bool lna_permission_granted = false;
+ };
+ 
++class AccountWebTransportTest : public WebTransportTest {
++ public:
++  AccountWebTransportTest()
++      : WebTransportTest(quic::test::crypto_test_utils::ProofSourceForTesting(), true) {}
++};
++
++TEST_F(AccountWebTransportTest, ConfigAckDropsOnlySelectedPendingAndLiveQuicSessions) {
++  base::test::ScopedFeatureList features(features::kLocalNetworkAccessChecksWebTransport);
++  class HeldPermission : public TestURLLoaderNetworkObserver {
++   public:
++    void OnLocalNetworkAccessPermissionRequired(mojom::TransportType,
++        mojom::IPAddressSpace, OnLocalNetworkAccessPermissionRequiredCallback reply) override {
++      pending.SetValue(std::move(reply));
++    }
++    base::test::TestFuture<OnLocalNetworkAccessPermissionRequiredCallback> pending;
++  } permission;
++  GURL active = GetURL("/echo");
++  GURL::Replacements host;
++  host.SetHostStr("other.example.com");
++  GURL other = active.ReplaceComponents(host);
++  host.SetHostStr("test.example.com.");
++  GURL dotted = active.ReplaceComponents(host);
++  auto connect = [&](const GURL& url) {
++    base::test::TestFuture<void> ready;
++    mojo::PendingRemote<mojom::WebTransportHandshakeClient> remote;
++    TestHandshakeClient client(remote.InitWithNewPipeAndPassReceiver(), ready.GetCallback());
++    CreateWebTransport(url, origin(), std::move(remote));
++    EXPECT_TRUE(ready.Wait());
++    EXPECT_TRUE(client.has_seen_connection_establishment());
++    return mojo::Remote<mojom::WebTransport>(client.PassTransport());
++  };
++  auto selected_session = connect(active);
++  auto other_session = connect(other);
++  ASSERT_TRUE(selected_session && other_session);
++  base::test::TestFuture<void> pending_done;
++  mojo::PendingRemote<mojom::WebTransportHandshakeClient> remote;
++  TestHandshakeClient pending(remote.InitWithNewPipeAndPassReceiver(), pending_done.GetCallback());
++  CreateWebTransport(dotted, origin(), net::NetworkAnonymizationKey(), {}, {},
++      std::move(remote), permission.Bind(), ClientSecurityStateBuilder().WithIsSecureContext(true)
++          .WithLocalNetworkAccessRequestPolicy(mojom::LocalNetworkAccessRequestPolicy::kPermissionBlock)
++          .WithIPAddressSpace(mojom::IPAddressSpace::kPublic).Build());
++  auto grant = permission.pending.Take();
++  ASSERT_EQ(3u, network_context().NumOpenWebTransports());
++  InstallAccountBlock();
++  EXPECT_EQ(1u, network_context().NumOpenWebTransports());
++  std::move(grant).Run(mojom::LocalNetworkAccessResult::kGranted);
++  ASSERT_TRUE(pending_done.Wait());
++  EXPECT_FALSE(pending.has_seen_connection_establishment());
++  selected_session.FlushForTesting();
++  EXPECT_FALSE(selected_session.is_connected());
++  base::test::TestFuture<mojom::WebTransportStatsPtr> stats;
++  other_session->GetStats(stats.GetCallback());
++  EXPECT_TRUE(stats.Get());
++  base::test::TestFuture<void> denied;
++  mojo::PendingRemote<mojom::WebTransportHandshakeClient> late;
++  TestHandshakeClient late_client(late.InitWithNewPipeAndPassReceiver(), denied.GetCallback());
++  CreateWebTransport(active, origin(), std::move(late));
++  ASSERT_TRUE(denied.Wait());
++  EXPECT_TRUE(late_client.has_seen_handshake_failure());
++  EXPECT_EQ(1u, network_context().NumOpenWebTransports());
++}
++
+ TEST_F(WebTransportTest, ConnectLNAPermissionDenied) {
+   base::test::ScopedFeatureList scoped_features(
+       features::kLocalNetworkAccessChecksWebTransport);
+diff --git a/services/network/websocket.h b/services/network/websocket.h
+index 9f43433df0dde8b84ab9a24e1acf591210cf722d..707d8837d3ff3138cc4170053546c16b8eb8578c 100644
+--- a/services/network/websocket.h
++++ b/services/network/websocket.h
+@@ -99,6 +99,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebSocket : public mojom::WebSocket {
+   // Whether to allow sending/setting cookies during WebSocket handshakes for
+   // |url|. This decision is based on the |options_| and |origin_| this
+   // WebSocket was created with.
++  const GURL& account_route_url() const { return url_; }
+   bool AllowCookies(const GURL& url) const;
+ 
+   // These methods are called by the network delegate to forward these events to
+diff --git a/services/network/websocket_factory.cc b/services/network/websocket_factory.cc
+index 87bfb101e8339f4812c7e6a69e9cd0dddc5cfdc3..ef4e8320bcc6f9aeb33c0752a86165eab8d90a05 100644
+--- a/services/network/websocket_factory.cc
++++ b/services/network/websocket_factory.cc
+@@ -105,6 +105,13 @@ net::URLRequestContext* WebSocketFactory::GetURLRequestContext() {
+   return context_->url_request_context();
+ }
+ 
++void WebSocketFactory::AbortAccountRoutes(base::FunctionRef<bool(const GURL&)> matches) {
++  for (auto it = connections_.begin(); it != connections_.end();) {
++    if (matches((*it)->account_route_url())) it = connections_.erase(it);
++    else ++it;
++  }
++}
++
+ void WebSocketFactory::Remove(WebSocket* impl) {
+   auto it = connections_.find(impl);
+   if (it == connections_.end()) {
+diff --git a/services/network/websocket_factory.h b/services/network/websocket_factory.h
+index 406cef12a1716586a0117d5bf70cd5fc99ce9c44..87b3135c525165d04f183cf7a16f521704fc3567 100644
+--- a/services/network/websocket_factory.h
++++ b/services/network/websocket_factory.h
+@@ -8,6 +8,7 @@
+ #include <set>
+ #include <vector>
+ 
++#include "base/functional/function_ref.h"
+ #include "base/component_export.h"
+ #include "base/containers/unique_ptr_adapters.h"
+ #include "base/functional/callback_forward.h"
+@@ -74,6 +75,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebSocketFactory final {
+ 
+   // Removes and deletes |impl|.
+   void Remove(WebSocket* impl);
++  void AbortAccountRoutes(base::FunctionRef<bool(const GURL&)> matches);
+ 
+   // Creates synthetic WEBSOCKET_ALIVE NetLog entries for pre-existing
+   // WebSocket connections. Called when NetLog capture starts to provide
+-- 
+2.54.0 (Apple Git-157)
+

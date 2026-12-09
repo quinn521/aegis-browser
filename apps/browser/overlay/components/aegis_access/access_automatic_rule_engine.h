@@ -27,6 +27,13 @@
 #include <string_view>
 #include <vector>
 
+#if __has_include("base/memory/raw_ptr_exclusion.h")
+#include "base/memory/raw_ptr_exclusion.h"
+#define AEGIS_ACCESS_RAW_PTR_EXCLUSION RAW_PTR_EXCLUSION
+#else
+#define AEGIS_ACCESS_RAW_PTR_EXCLUSION
+#endif
+
 namespace aegis_access {
 
 inline constexpr size_t kMaxCustomImportedRuleEntries = 2048;
@@ -253,7 +260,8 @@ struct AutomaticDevAlphaRuleExtensions {
   std::set<OverseasCategory> overseas_categories;
   std::set<MainlandCategory> mainland_categories;
   bool custom_rules_enabled = false;
-  const CustomImportedRuleSnapshot* custom_snapshot = nullptr;
+  AEGIS_ACCESS_RAW_PTR_EXCLUSION const CustomImportedRuleSnapshot*
+      custom_snapshot = nullptr;
 };
 
 struct MergedAutomaticRules {
