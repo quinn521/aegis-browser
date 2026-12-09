@@ -110,6 +110,7 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
   }
   bool is_preparing() const { return preparing_; }
   bool is_ready() const { return core_ready_; }
+  bool in_transition() const { return in_transition_; }
   const std::string& active_registration_id() const {
     return active_registration_id_;
   }
@@ -122,6 +123,21 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
   // Marks whether profile-level Global or Automatic mode requires a live
   // hidden account node even before per-site requests arrive.
   void SetContinuousDemand(bool active);
+
+#if BUILDFLAG(IS_ANDROID)
+  // Reconciles Android regular-profile website acceleration mode and per-site
+  // preferences against the active authenticated loopback registration or
+  // fail-closed fence, invoking |completion| once the Network Service ACKs
+  // the updated CustomProxyConfig.
+  void ReconcileAndroidSiteAndModeConfig(
+      bool enterprise_proxy_managed = false,
+      base::OnceCallback<void(bool)> completion = {});
+
+  // Ensures the Android authenticated loopback core is prepared, registered
+  // with the latest profile preferences, and activated before completing
+  // failed-navigation accelerated retry.
+  void EnsureAndroidAccountRouteReady(base::OnceCallback<void(bool)> completion);
+#endif
 
   bool HasAcknowledgedEndpoint(
       const aegis_access::OwnershipKey& owner,
@@ -188,7 +204,8 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
 
   void CommitAccountIdentityIfNeeded(const std::string& account_id);
   void FenceAndRetireCurrentCore(bool publish_unavailable,
-                                 bool clear_loopback_subscription = false);
+                                 bool clear_loopback_subscription = false,
+                                 base::OnceCallback<void(bool)> on_ack = {});
   void CancelPendingSeamlessRenewal();
   void DrainRetainedRetiringCores();
   void OnRetainedCoresRemovalAck(bool acked);
@@ -197,6 +214,7 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
       std::unique_ptr<CoreAdapter> retiring,
       std::unique_ptr<aegis_access::AndroidLoopbackLeaseController> lease,
       bool fence_loopback,
+      base::OnceCallback<void(bool)> on_ack,
       bool acked);
   void StartPrepareSelectedNode();
   void StartSeamlessLeaseRenewal();
@@ -232,6 +250,10 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
                        uint64_t prep_network_epoch,
                        AccessLocalCoreReady result,
                        bool activated);
+#if BUILDFLAG(IS_ANDROID)
+  void OnAndroidRouteReadyForPublish(base::OnceCallback<void(bool)> completion,
+                                     bool ready);
+#endif
   void CompleteCoreReady(uint64_t epoch,
                          uint64_t attempt_id,
                          AccessLocalCoreReady result);
@@ -290,6 +312,8 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
   bool continuous_demand_ = false;
   bool rebind_demand_pending_ = false;
   bool health_probe_in_flight_ = false;
+  bool in_transition_ = false;
+  bool android_config_republish_pending_ = false;
   bool destroying_ = false;
 
   base::TimeDelta steady_health_interval_ = base::Seconds(30);
@@ -304,6 +328,7 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
       publication_waiters_;
   std::vector<base::OnceCallback<void(bool)>> request_waiters_;
   std::vector<base::OnceCallback<void(AccessLocalCoreReady)>> verify_waiters_;
+  std::vector<base::OnceCallback<void(bool)>> android_republish_waiters_;
 
   base::WeakPtrFactory<AccessAccountNodeSource> weak_factory_{this};
 };

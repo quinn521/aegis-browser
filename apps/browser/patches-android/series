@@ -374,3 +374,5 @@
 0374-feat-access-android-a1-headless-link-account-quota.patch
 0375-feat-access-android-a2-authenticated-loopback-proxy-delegate.patch
 0376-feat-access-android-a2-account-node-authenticated-loopback.patch
+0377-feat-access-android-a3-isolation-and-error-retry.patch
+0378-feat-access-android-a3-site-controls-and-page-info.patch

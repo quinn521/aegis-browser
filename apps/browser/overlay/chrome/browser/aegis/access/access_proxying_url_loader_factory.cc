@@ -26,6 +26,10 @@
 #include "chrome/browser/aegis/access/access_network_context_transport.h"
 #include "chrome/browser/aegis/access/access_published_request_runtime.h"
 #include "chrome/browser/aegis/access/access_request_dispatch_state.h"
+#if BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
+#include "chrome/browser/android/tab_android.h"
+#endif
 #include "chrome/browser/aegis/aegis_profile_support.h"
 #include "chrome/browser/profiles/profile.h"
 #if BUILDFLAG(IS_MAC)
@@ -1681,12 +1685,35 @@ void AccessProxyingURLLoaderFactory::MaybeProxyNavigation(
           << " frame=" << !!frame
           << " primary_main=" << (frame && frame->IsInPrimaryMainFrame());
   if (frame && frame->IsInPrimaryMainFrame() && navigation_id > 0) {
-    AccessNavigationRetryTabHelper::ObservePendingNavigation(
-        content::WebContents::FromRenderFrameHost(frame), navigation_id);
-    auto* helper = AccessNavigationRetryTabHelper::FromWebContents(
-        content::WebContents::FromRenderFrameHost(frame));
-    if (auto* controller = AccessSiteProxyBubbleController::GetOrCreate(profile)) {
-      helper->SetProxyRetryHandler(controller->GetFailedNavigationRetryHandler());
+    content::WebContents* contents =
+        content::WebContents::FromRenderFrameHost(frame);
+    AccessNavigationRetryTabHelper::ObservePendingNavigation(contents,
+                                                             navigation_id);
+    if (auto* helper =
+            AccessNavigationRetryTabHelper::FromWebContents(contents)) {
+#if BUILDFLAG(IS_ANDROID)
+      TabAndroid* tab =
+          contents ? TabAndroid::FromWebContents(contents) : nullptr;
+      const bool is_custom_tab = tab && tab->IsCustomTab();
+      if (!is_custom_tab && profile && !profile->IsOffTheRecord() &&
+          profile->IsRegularProfile()) {
+        if (auto* controller =
+                AccessWebsiteAccelerationController::GetOrCreate(profile)) {
+          helper->SetProxyRetryHandler(
+              controller->GetFailedNavigationRetryHandler());
+        } else {
+          helper->SetProxyRetryHandler({});
+        }
+      } else {
+        helper->SetProxyRetryHandler({});
+      }
+#else
+      if (auto* controller =
+              AccessSiteProxyBubbleController::GetOrCreate(profile)) {
+        helper->SetProxyRetryHandler(
+            controller->GetFailedNavigationRetryHandler());
+      }
+#endif
     }
   }
 

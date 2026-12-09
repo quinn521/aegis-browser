@@ -2206,4 +2206,26 @@
 <translation id="2010249988484453277">此设备上的 Google 密码服务不可用</translation>
 <translation id="2958045851801017868">Google 密码服务不可用</translation>
 <translation id="5354352846738712842">Google 密码管理工具需要兼容的 Google Play 服务和浏览器支持，当前版本无法使用该服务。</translation>
+<translation id="6370898402037674208">网站加速</translation>
+<translation id="5437574778362155146">无痕模式已隔离（不启用账号服务）</translation>
+<translation id="172572478267296548">全局模式不可用（等待切回手动）</translation>
+<translation id="5961597087281180056">由企业代理策略优先托管</translation>
+<translation id="1398109224713288460">强制保持原有连接</translation>
+<translation id="6007471512958022166">正在使用连接服务</translation>
+<translation id="1333707704960562558">使用原有连接</translation>
+<translation id="6471720747075658378">全局加速已生效</translation>
+<translation id="5501429360548648465">登录 Aegis 账号后可启用</translation>
+<translation id="2767630016964320119">无痕标签页始终与常规配置的网站加速保持隔离，不会使用账号连接服务，也不会修改您的加速设置。</translation>
+<translation id="8677283413876726390">全局模式当前不可用。为避免静默直连，网站访问已暂停；请重新登录、恢复服务或切回手动模式。</translation>
+<translation id="9059512902887059530">当前设备存在企业代理策略托管，企业代理优先级高于网站加速，单站点选择暂不可修改。</translation>
+<translation id="6459918401022261774">该地址属于本地网络、账号门户或必免代理范围，始终使用原有连接。</translation>
+<translation id="7118273513652146193">当前站点连接方式</translation>
+<translation id="4223288007684861060">使用连接服务</translation>
+<translation id="7283523117482181739">使用原有连接</translation>
+<translation id="8083553096027973207">清除站点选择（跟随当前模式）</translation>
+<translation id="2868569248511715606">切回手动模式</translation>
+<translation id="2119423645639239688">打开账号与网站加速设置</translation>
+<translation id="6298271872824427128">当前模式：手动</translation>
+<translation id="7081254918499154195">当前模式：全局</translation>
+<translation id="8678754806175109419">请先在设置中登录 Aegis Link 账号，再为当前站点启用连接服务。</translation>
 </translationbundle>

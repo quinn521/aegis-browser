@@ -208,6 +208,12 @@ source_set("aegis") {
     sources += [ "aegis_capture_vision.mm" ]
     frameworks = [ "Vision.framework" ]
   }
+  if (is_android) {
+    deps += [
+      "//chrome/browser/aegis/access:access_build_channel",
+      "//chrome/browser/aegis/access:access_website_acceleration_controller",
+    ]
+  }
   if (is_win && current_cpu == "x64") {
     deps += [ ":link_subscription" ]
   }

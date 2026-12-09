@@ -375,8 +375,10 @@ void AddBypassDomainAndSubdomains(net::ProxyHostMatchingRules& rules,
     return;
   }
   rules.AddAegisExactSite(host);
-  rules.AddRuleFromString("*." + host);
-  rules.AddRuleFromString("*." + host + ".");
+  if (!GURL("https://" + host).HostIsIPAddress()) {
+    rules.AddRuleFromString("*." + host);
+    rules.AddRuleFromString("*." + host + ".");
+  }
 }
 #endif
 
@@ -994,7 +996,7 @@ AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
     }
     config->rules.reverse_bypass = true;
     for (const std::string& site : manual_sites) {
-      config->rules.bypass_rules.AddAegisExactSite(site);
+      AddBypassDomainAndSubdomains(config->rules.bypass_rules, site);
     }
     return config;
   }
@@ -1013,7 +1015,7 @@ AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
     }
     // Layer 5 per-site service choices override Layer 8 automatic direct rules.
     for (const std::string& site : manual_sites) {
-      config->rules.bypass_rules.AddAegisExactSite(site);
+      AddBypassDomainAndSubdomains(config->rules.bypass_rules, site);
     }
     return config;
   }

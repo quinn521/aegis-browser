@@ -1716,6 +1716,82 @@ TEST_F(AccessAccountNodeSourceTest,
        .session_revoked = true});
   EXPECT_EQ(prefs->GetList(aegis::prefs::kWebsiteAcceleratedSites).size(), 1u);
 }
+#else  // BUILDFLAG(IS_ANDROID)
+
+TEST_F(AccessAccountNodeSourceTest,
+       AndroidReconcileMatchesSubdomainsAndRepublishesAfterStage3bActivation) {
+  auto* prefs = profile_->GetPrefs();
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "manual");
+  {
+    base::ListValue sites;
+    sites.Append("example.com");
+    prefs->SetList(aegis::prefs::kWebsiteAcceleratedSites, std::move(sites));
+  }
+
+  source_->SetCoreFactoryForTesting(base::BindRepeating(
+      &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
+  ManualAckCustomProxyConfigClient client(
+      std::move(context_params_.custom_proxy_config_client_receiver));
+
+  const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-android-reconcile",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {n1}});
+
+  base::test::TestFuture<bool> ready;
+  source_->EnsureAndroidAccountRouteReady(ready.GetCallback());
+  environment_.RunUntilIdle();
+
+  // Stage 3a published the activating port; core is awaiting registration ACK.
+  ASSERT_EQ(staged_launched_.size(), 1u);
+  ASSERT_EQ(client.updates.size(), 1u);
+  EXPECT_FALSE(staged_launched_[0]->activated);
+
+  // Verify subdomain matching on the published manual reverse-bypass config.
+  net::ProxyInfo sub_route;
+  client.updates.front().config->rules.Apply(GURL("https://www.example.com/"),
+                                             &sub_route);
+  EXPECT_FALSE(sub_route.is_direct());
+  net::ProxyInfo other_route;
+  client.updates.front().config->rules.Apply(GURL("https://other.org/"),
+                                             &other_route);
+  EXPECT_TRUE(other_route.is_direct());
+
+  // While Stage 3b is still in flight, add a second site and trigger reconcile.
+  // Must defer republish without fencing over the activating port.
+  {
+    base::ListValue sites;
+    sites.Append("example.com");
+    sites.Append("second.org");
+    prefs->SetList(aegis::prefs::kWebsiteAcceleratedSites, std::move(sites));
+  }
+  base::test::TestFuture<bool> reconcile_done;
+  source_->ReconcileAndroidSiteAndModeConfig(
+      /*enterprise_proxy_managed=*/false, reconcile_done.GetCallback());
+  environment_.RunUntilIdle();
+  EXPECT_EQ(client.updates.size(), 1u);
+  EXPECT_FALSE(reconcile_done.IsReady());
+
+  // Flushing Stage 3a ACK activates the core and immediately triggers the
+  // deferred republish with both sites.
+  client.FlushNextAck();
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(ready.Get());
+  EXPECT_TRUE(staged_launched_[0]->activated);
+  ASSERT_EQ(client.updates.size(), 1u);
+
+  net::ProxyInfo second_route;
+  client.updates.front().config->rules.Apply(GURL("https://app.second.org/"),
+                                             &second_route);
+  EXPECT_FALSE(second_route.is_direct());
+
+  client.FlushNextAck();
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(reconcile_done.Get());
+}
 #endif
 
 }  // namespace

@@ -487,6 +487,12 @@ source_set("access_proxying_url_loader_factory") {
   if (is_mac) {
     deps += [ "//components/aegis_access:access_account_node_scheduler" ]
   }
+  if (is_android) {
+    deps += [
+      ":access_website_acceleration_controller",
+      "//chrome/browser/android:tabs_public",
+    ]
+  }
 }
 
 source_set("access_rule_store") {
@@ -1032,7 +1038,9 @@ if (is_mac) {
     ]
     public_deps = [ "//components/aegis_access:access_test_node" ]
   }
+}
 
+if (is_mac || is_android) {
   source_set("access_website_acceleration_controller") {
     sources = [
       "access_website_acceleration_controller.cc",
@@ -1051,12 +1059,9 @@ if (is_mac) {
       ":access_account_node_source",
       ":access_build_channel",
       ":access_network_context_transport",
-      ":access_site_proxy_bubble",
       ":access_site_proxy_bubble_model",
       "//chrome/browser/aegis:profile_support",
       "//chrome/browser/profiles:profile",
-      "//chrome/browser/ui/browser_window",
-      "//chrome/browser/ui/tabs:tab_strip",
       "//chrome/browser/ui/webui/aegis:link_account_core",
       "//chrome/browser/ui/webui/aegis:link_configuration",
       "//chrome/common/aegis",
@@ -1069,10 +1074,19 @@ if (is_mac) {
       "//services/network/public/cpp",
       "//services/network/public/mojom",
     ]
+    if (is_android) {
+      deps += [
+        "//chrome/browser/android:tabs_public",
+        "//chrome/browser/ui/android/tab_model",
+      ]
+    } else {
+      deps += [
+        ":access_site_proxy_bubble",
+        "//chrome/browser/ui/browser_window",
+        "//chrome/browser/ui/tabs:tab_strip",
+      ]
+    }
   }
-}
-
-if (is_mac || is_android) {
   source_set("access_android_core_manager") {
     sources = [
       "access_android_core_manager.cc",
@@ -1171,6 +1185,34 @@ if (is_mac || is_android) {
       deps += [
         ":access_published_request_runtime",
         ":access_service_coordinator",
+      ]
+    }
+  }
+
+  if (is_android) {
+    test("access_website_acceleration_controller_unittests") {
+      sources = [ "access_website_acceleration_controller_unittest.cc" ]
+      deps = [
+        ":access_account_node_source",
+        ":access_build_channel",
+        ":access_network_context_transport",
+        ":access_website_acceleration_controller",
+        "//base/test:test_support",
+        "//chrome/browser/net:impl",
+        "//chrome/browser/profiles:test_support",
+        "//chrome/browser/ui/webui/aegis:link_configuration",
+        "//chrome/common/aegis",
+        "//chrome/test:test_support",
+        "//chrome/test:test_support_unit",
+        "//components/prefs",
+        "//components/proxy_config",
+        "//components/sync_preferences:test_support",
+        "//content/test:test_support",
+        "//mojo/public/cpp/bindings",
+        "//net",
+        "//services/network:network_service",
+        "//services/network/public/mojom",
+        "//testing/gtest",
       ]
     }
   }
