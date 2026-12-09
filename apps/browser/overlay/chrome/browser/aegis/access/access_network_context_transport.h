@@ -96,6 +96,7 @@ class AccessNetworkContextTransport
                              base::OnceCallback<void(bool)> done);
 
   bool HasDefaultPartitionClients() const;
+  bool HasRetiringClients() const;
   base::CallbackListSubscription AddDefaultContextEventObserver(
       base::RepeatingCallback<void(bool clients_disconnected)> observer);
   base::CallbackListSubscription AddNetworkEpochChangedObserver(

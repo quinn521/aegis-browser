@@ -724,6 +724,10 @@ bool AccessNetworkContextTransport::HasDefaultPartitionClients() const {
   return it != partitions_.end() && !it->second.clients->empty();
 }
 
+bool AccessNetworkContextTransport::HasRetiringClients() const {
+  return !retiring_client_sets_.empty();
+}
+
 base::CallbackListSubscription
 AccessNetworkContextTransport::AddDefaultContextEventObserver(
     base::RepeatingCallback<void(bool clients_disconnected)> observer) {
@@ -786,7 +790,15 @@ void AccessNetworkContextTransport::ScheduleDropRetiringClientSet(
 }
 
 void AccessNetworkContextTransport::DropRetiringClientSet(uint64_t set_id) {
-  retiring_client_sets_.erase(set_id);
+  if (retiring_client_sets_.erase(set_id) == 0) {
+    return;
+  }
+  if (retiring_client_sets_.empty()) {
+    const auto it = partitions_.find("<default>");
+    if (it == partitions_.end() || it->second.clients->empty()) {
+      default_context_observers_.Notify(/*clients_disconnected=*/true);
+    }
+  }
 }
 
 bool AccessNetworkContextTransport::RegisterAccountLoopbackEndpoint(

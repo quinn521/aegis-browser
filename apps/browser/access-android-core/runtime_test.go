@@ -301,3 +301,63 @@ func TestValidDialHostRejectsZonesAndWhitespace(t *testing.T) {
 		}
 	}
 }
+
+type orderTrackingBlockingRuntime struct {
+	blockingReadRuntime
+	mu     sync.Mutex
+	events []string
+}
+
+func (r *orderTrackingBlockingRuntime) CloseStream(id int64) {
+	r.mu.Lock()
+	r.events = append(r.events, "close_stream")
+	r.mu.Unlock()
+	r.blockingReadRuntime.CloseStream(id)
+}
+
+func (r *orderTrackingBlockingRuntime) Stop() error {
+	r.mu.Lock()
+	r.events = append(r.events, "stop")
+	r.mu.Unlock()
+	return nil
+}
+
+func TestCoreCloseClosesInFlightStreamsBeforeStop(t *testing.T) {
+	runtime := &orderTrackingBlockingRuntime{
+		blockingReadRuntime: blockingReadRuntime{
+			entered: make(chan struct{}, 1),
+			closed:  make(chan struct{}),
+		},
+	}
+	instance := &coreInstance{runtime: runtime}
+	stream, err := instance.dial("127.0.0.1", 443)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readFinished := make(chan error, 1)
+	go func() {
+		_, err := instance.read(stream, 64)
+		readFinished <- err
+	}()
+	select {
+	case <-runtime.entered:
+	case <-time.After(time.Second):
+		t.Fatal("blocked read never entered runtime")
+	}
+	if status := instance.close(); status != statusOK {
+		t.Fatalf("close() returned %d, want %d", status, statusOK)
+	}
+	select {
+	case err := <-readFinished:
+		if err != errStream {
+			t.Fatalf("read returned %v, want %v", err, errStream)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("coreInstance.close() did not interrupt blocked read")
+	}
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	if len(runtime.events) < 2 || runtime.events[0] != "close_stream" || runtime.events[1] != "stop" {
+		t.Fatalf("events = %v, want [close_stream stop]", runtime.events)
+	}
+}

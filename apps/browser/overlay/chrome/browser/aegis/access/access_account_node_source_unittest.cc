@@ -1474,6 +1474,161 @@ TEST_F(AccessAccountNodeSourceTest,
 }
 
 TEST_F(AccessAccountNodeSourceTest,
+       SeamlessPreExpiryLeaseRenewalPreparesStandbyAndCutsOverWithoutFence) {
+  profile_->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                  "global");
+  base::TimeDelta simulated_boottime = base::Hours(1);
+  source_->SetBootTimeClockForTesting(base::BindRepeating(
+      [](base::TimeDelta* now) { return *now; }, &simulated_boottime));
+  source_->SetLoopbackLeaseForTesting(base::Hours(6));
+  source_->SetCoreFactoryForTesting(base::BindRepeating(
+      &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
+  ManualAckCustomProxyConfigClient client(
+      std::move(context_params_.custom_proxy_config_client_receiver));
+
+  const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-seamless-renew",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {n1}});
+
+  base::test::TestFuture<bool> ready;
+  source_->EnsureReadyForRequest(owner_, ready.GetCallback());
+  environment_.RunUntilIdle();
+  ASSERT_EQ(staged_launched_.size(), 1u);
+  ASSERT_EQ(client.updates.size(), 1u);
+  client.FlushNextAck();
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(ready.Get());
+  EXPECT_TRUE(staged_launched_[0]->activated);
+  EXPECT_TRUE(client.updates.empty());
+
+  // Advance to 5h35m (past proactive 5h30m renewal, before 6h hard expiry) and
+  // pause standby Prepare so we verify zero 127.0.0.1:1 fence during Prepare.
+  simulated_boottime += base::Hours(5) + base::Minutes(35);
+  pause_next_staged_prepare_ = true;
+  source_->TriggerLeaseRenewalForTesting();
+  environment_.RunUntilIdle();
+
+  ASSERT_EQ(staged_launched_.size(), 2u);
+  ASSERT_TRUE(staged_launched_[1]->pending_prepare);
+  EXPECT_FALSE(staged_launched_[0]->revoked_forwarding);
+  EXPECT_FALSE(staged_launched_[0]->stopped);
+  EXPECT_TRUE(source_->is_ready());
+  EXPECT_EQ(source_->active_port(), staged_launched_[0]->port);
+  EXPECT_TRUE(client.updates.empty());
+
+  // Finish standby Prepare -> NetworkService receives one atomic cutover update
+  // pointing directly to core #2's port with rotated credentials (no fence).
+  std::move(staged_launched_[1]->pending_prepare)
+      .Run({.ready = true,
+            .port = staged_launched_[1]->port,
+            .registration_id = staged_launched_[1]->registration_id,
+            .local_credentials = net::AuthCredentials(
+                base::ASCIIToUTF16(staged_launched_[1]->username),
+                base::ASCIIToUTF16(staged_launched_[1]->password)),
+            .transport = aegis_access::RegisteredProxyTransport::kHttp});
+  environment_.RunUntilIdle();
+
+  ASSERT_EQ(client.updates.size(), 1u);
+  ASSERT_EQ(client.updates.front()
+                .config->rules.single_proxies.AllChains()
+                .size(),
+            1u);
+  EXPECT_EQ(client.updates.front()
+                .config->rules.single_proxies.AllChains()[0]
+                .First()
+                .GetPort(),
+            staged_launched_[1]->port);
+  EXPECT_FALSE(staged_launched_[1]->activated);
+  EXPECT_FALSE(staged_launched_[0]->stopped);
+
+  // Single cutover ACK retires old core #1 and immediately activates core #2.
+  client.FlushNextAck();
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(staged_launched_[0]->revoked_forwarding);
+  EXPECT_TRUE(staged_launched_[0]->stopped);
+  EXPECT_TRUE(staged_launched_[1]->activated);
+  EXPECT_TRUE(source_->is_ready());
+  EXPECT_EQ(source_->active_port(), staged_launched_[1]->port);
+}
+
+TEST_F(
+    AccessAccountNodeSourceTest,
+    FalseRemovalAckWithLiveContextRetainsPortUntilRemainingContextAcksOrDisconnects) {
+  auto* prefs = profile_->GetPrefs();
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "manual");
+  {
+    base::ListValue sites;
+    sites.Append("target.example");
+    prefs->SetList(aegis::prefs::kWebsiteAcceleratedSites, std::move(sites));
+  }
+  source_->SetCoreFactoryForTesting(base::BindRepeating(
+      &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
+
+  auto client1 = std::make_unique<ManualAckCustomProxyConfigClient>(
+      std::move(context_params_.custom_proxy_config_client_receiver));
+  network::mojom::NetworkContextParams second_params;
+  ASSERT_TRUE(AccessNetworkContextTransport::ConfigureNetworkContext(
+      profile_.get(), {}, &second_params));
+  auto client2 = std::make_unique<ManualAckCustomProxyConfigClient>(
+      std::move(second_params.custom_proxy_config_client_receiver));
+
+  const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-false-ack",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {n1}});
+
+  base::test::TestFuture<bool> ready;
+  source_->EnsureReadyForRequest(owner_, ready.GetCallback());
+  environment_.RunUntilIdle();
+  ASSERT_EQ(staged_launched_.size(), 1u);
+  ASSERT_EQ(client1->updates.size(), 1u);
+  ASSERT_EQ(client2->updates.size(), 1u);
+  client1->FlushNextAck();
+  client2->FlushNextAck();
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(ready.Get());
+  EXPECT_TRUE(staged_launched_[0]->activated);
+
+  // Sign-out sends removal updates to both attached clients.
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "",
+       .generation = 2,
+       .loading = false,
+       .failed = false,
+       .session_revoked = true});
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(staged_launched_[0]->revoked_forwarding);
+  EXPECT_FALSE(staged_launched_[0]->stopped);
+  ASSERT_EQ(client1->updates.size(), 1u);
+  ASSERT_EQ(client2->updates.size(), 1u);
+
+  // Drop client1 without ACKing, then flush client2 -> removal barrier settles
+  // with acked==false while client2 is still live. Core #1 MUST NOT Stop() yet;
+  // it stays parked until client2 ACKs the follow-up removal update.
+  client1.reset();
+  environment_.RunUntilIdle();
+  client2->FlushNextAck();
+  environment_.RunUntilIdle();
+
+  EXPECT_FALSE(staged_launched_[0]->stopped);
+  EXPECT_EQ(source_->retained_retiring_core_count_for_testing(), 1u);
+  ASSERT_EQ(client2->updates.size(), 1u);
+
+  // Once the remaining live context ACKs removal, parked core #1 stops cleanly.
+  client2->FlushNextAck();
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(staged_launched_[0]->stopped);
+  EXPECT_EQ(source_->retained_retiring_core_count_for_testing(), 0u);
+}
+
+TEST_F(AccessAccountNodeSourceTest,
        StagedLoopbackPublishesEmptyReverseBypassConfigWhenNoSitesConfigured) {
   auto* prefs = profile_->GetPrefs();
   prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "manual");

@@ -266,11 +266,23 @@ AccessAccountNodeSource::AccessAccountNodeSource(Profile* profile)
   ApplyCatalogSnapshot(aegis::link::GetAccountCatalogSnapshot(profile_));
 }
 
+AccessAccountNodeSource::RetiringCoreEntry::RetiringCoreEntry(
+    std::unique_ptr<CoreAdapter> core,
+    std::unique_ptr<aegis_access::AndroidLoopbackLeaseController> lease)
+    : core(std::move(core)), lease(std::move(lease)) {}
+AccessAccountNodeSource::RetiringCoreEntry::RetiringCoreEntry(
+    RetiringCoreEntry&&) = default;
+AccessAccountNodeSource::RetiringCoreEntry&
+AccessAccountNodeSource::RetiringCoreEntry::operator=(RetiringCoreEntry&&) =
+    default;
+AccessAccountNodeSource::RetiringCoreEntry::~RetiringCoreEntry() = default;
+
 AccessAccountNodeSource::~AccessAccountNodeSource() {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   destroying_ = true;
   base::PowerMonitor::GetInstance()->RemovePowerSuspendObserver(this);
   FenceAndRetireCurrentCore(/*publish_unavailable=*/false);
+  DrainRetainedRetiringCores();
   SettleAllWaiters({.error = "Account proxy source is shutting down."},
                    /*request_ready=*/false);
 }
@@ -392,6 +404,11 @@ void AccessAccountNodeSource::OnDefaultContextEvent(bool clients_disconnected) {
     // replacement NetworkContext will kick off re-preparation via the posted
     // NotifyDefaultContextAttachedIfNeeded event.
     FenceAndRetireCurrentCore(/*publish_unavailable=*/true);
+    auto* transport = AccessNetworkContextTransport::Get(profile_);
+    if (!transport || (!transport->HasDefaultPartitionClients() &&
+                       !transport->HasRetiringClients())) {
+      DrainRetainedRetiringCores();
+    }
     state_observers_.Notify(/*purge_account_state=*/false);
     return;
   }
@@ -642,6 +659,7 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
     bool publish_unavailable,
     bool clear_loopback_subscription) {
   ++core_attempt_id_;
+  CancelPendingSeamlessRenewal();
   lease_renewal_timer_.Stop();
   health_timer_.Stop();
   lease_renewal_boottime_deadline_ = base::TimeDelta();
@@ -713,7 +731,8 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
           fence_loopback,
           base::BindOnce(
               &AccessAccountNodeSource::DestroyRetiringCoreAfterRemovalAck,
-              std::move(retiring), std::move(retiring_lease)));
+              weak_factory_.GetWeakPtr(), std::move(retiring),
+              std::move(retiring_lease), fence_loopback));
       return;
     }
     if (!destroying_ && transport) {
@@ -735,11 +754,99 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
   }
 }
 
+void AccessAccountNodeSource::CancelPendingSeamlessRenewal() {
+  ++renewal_attempt_id_;
+  const bool was_published = renewal_published_to_network_;
+  renewal_published_to_network_ = false;
+  std::unique_ptr<CoreAdapter> standby = std::move(renewal_core_);
+  std::unique_ptr<aegis_access::AndroidLoopbackLeaseController> standby_lease =
+      std::move(renewal_lease_controller_);
+  if (!standby) {
+    return;
+  }
+  standby->SetStoppedCallback(base::DoNothing());
+  standby->RevokeForwarding();
+  auto* transport =
+      destroying_ ? nullptr : AccessNetworkContextTransport::Get(profile_);
+  const bool live_contexts_remain =
+      transport && (transport->HasDefaultPartitionClients() ||
+                    transport->HasRetiringClients());
+  if (was_published && !destroying_ && live_contexts_remain) {
+    if (standby_lease) {
+      standby_lease->BeginRevocation(/*network_holds_port=*/true);
+    }
+    retained_retiring_cores_.emplace_back(std::move(standby),
+                                          std::move(standby_lease));
+    return;
+  }
+  if (standby_lease) {
+    standby_lease->BeginRevocation(/*network_holds_port=*/false);
+    standby_lease->ConfirmNetworkServicePortRemoved();
+    standby_lease->MarkDestroyed();
+  }
+  CoreAdapter* raw = standby.get();
+  raw->Stop(
+      base::BindOnce([](std::unique_ptr<CoreAdapter>) {}, std::move(standby)));
+}
+
+void AccessAccountNodeSource::DrainRetainedRetiringCores() {
+  auto parked = std::move(retained_retiring_cores_);
+  retained_retiring_cores_.clear();
+  for (auto& entry : parked) {
+    if (entry.lease) {
+      entry.lease->ConfirmNetworkServicePortRemoved();
+      entry.lease->MarkDestroyed();
+    }
+    if (entry.core) {
+      CoreAdapter* raw = entry.core.get();
+      raw->Stop(base::BindOnce([](std::unique_ptr<CoreAdapter>) {},
+                               std::move(entry.core)));
+    }
+  }
+}
+
+void AccessAccountNodeSource::OnRetainedCoresRemovalAck(bool acked) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  retained_removal_retry_in_flight_ = false;
+  auto* transport =
+      destroying_ ? nullptr : AccessNetworkContextTransport::Get(profile_);
+  const bool live_contexts_remain =
+      transport && (transport->HasDefaultPartitionClients() ||
+                    transport->HasRetiringClients());
+  if (acked || destroying_ || !live_contexts_remain) {
+    DrainRetainedRetiringCores();
+  }
+}
+
 // static
 void AccessAccountNodeSource::DestroyRetiringCoreAfterRemovalAck(
+    base::WeakPtr<AccessAccountNodeSource> self,
     std::unique_ptr<CoreAdapter> retiring,
     std::unique_ptr<aegis_access::AndroidLoopbackLeaseController> lease,
-    bool) {
+    bool fence_loopback,
+    bool acked) {
+  auto* transport = (self && !self->destroying_)
+                        ? AccessNetworkContextTransport::Get(self->profile_)
+                        : nullptr;
+  const bool live_contexts_remain =
+      transport && (transport->HasDefaultPartitionClients() ||
+                    transport->HasRetiringClients());
+  if (!acked && self && !self->destroying_ && live_contexts_remain) {
+    // Do not release the bound 127.0.0.1:<port> socket when removal ACK failed
+    // while live NetworkContexts may still hold the port; keep the revoked core
+    // parked until a subsequent config update ACKs or all contexts disconnect.
+    self->retained_retiring_cores_.emplace_back(std::move(retiring),
+                                                std::move(lease));
+    if (transport->HasDefaultPartitionClients() && !self->preparing_ &&
+        !self->core_ready_ && !self->retained_removal_retry_in_flight_) {
+      self->retained_removal_retry_in_flight_ = true;
+      transport->ClearOrFenceAccountLoopbackWithAck(
+          fence_loopback,
+          base::BindOnce(&AccessAccountNodeSource::OnRetainedCoresRemovalAck,
+                         self));
+    }
+    return;
+  }
   if (lease) {
     lease->ConfirmNetworkServicePortRemoved();
     lease->MarkDestroyed();
@@ -748,6 +855,9 @@ void AccessAccountNodeSource::DestroyRetiringCoreAfterRemovalAck(
     CoreAdapter* raw = retiring.get();
     raw->Stop(base::BindOnce([](std::unique_ptr<CoreAdapter>) {},
                              std::move(retiring)));
+  }
+  if (self && (acked || self->destroying_ || !live_contexts_remain)) {
+    self->DrainRetainedRetiringCores();
   }
 }
 
@@ -1200,6 +1310,9 @@ void AccessAccountNodeSource::OnLoopbackRegisteredWithNetworkService(
     ApplyTransition(next, /*had_active_demand=*/true);
     return;
   }
+  // Every live default NetworkContext just ACKed replacing any prior port with
+  // this core's port, so any previously parked retiring cores can safely stop.
+  DrainRetainedRetiringCores();
   core_->Activate(
       loopback_lease_duration_,
       base::BindOnce(&AccessAccountNodeSource::OnCoreActivated,
@@ -1301,17 +1414,244 @@ void AccessAccountNodeSource::CompleteCoreReady(uint64_t epoch,
 
 void AccessAccountNodeSource::OnLeaseRenewalDue() {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!core_ready_ || !scheduler_.active_node().has_value()) {
+  if (!core_ready_ || !core_ || !scheduler_.active_node().has_value()) {
+    return;
+  }
+  const bool hard_expired =
+      !lease_expiry_boottime_deadline_.is_zero() &&
+      CurrentBootTime() >= lease_expiry_boottime_deadline_;
+  if (!hard_expired && core_->RequiresPostRegistrationActivation()) {
+    StartSeamlessLeaseRenewal();
+    return;
+  }
+  RenewActiveNodeAfterHardExpiry();
+}
+
+void AccessAccountNodeSource::RenewActiveNodeAfterHardExpiry() {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!scheduler_.active_node().has_value()) {
     return;
   }
   FenceAndRetireCurrentCore(/*publish_unavailable=*/true);
   StartPrepareSelectedNode();
 }
 
+void AccessAccountNodeSource::StartSeamlessLeaseRenewal() {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (destroying_ || !core_ready_ || !core_ ||
+      !core_->RequiresPostRegistrationActivation() ||
+      !scheduler_.active_node().has_value() || renewal_core_ || preparing_) {
+    return;
+  }
+  auto* transport = AccessNetworkContextTransport::Get(profile_);
+  if (!bound_owner_ || !transport ||
+      !transport->OwnsConfiguredPartition(*bound_owner_) ||
+      !transport->HasDefaultPartitionClients()) {
+    return;
+  }
+  const uint64_t epoch = scheduler_.schedule_epoch();
+  const uint64_t active_attempt_id = core_attempt_id_;
+  const uint64_t renewal_id = ++renewal_attempt_id_;
+  const uint64_t prep_network_epoch = transport->network_epoch();
+  renewal_published_to_network_ = false;
+  renewal_core_ =
+      core_factory_.Run(log_store_, scheduler_.active_node()->outbound_json);
+  if (!renewal_core_ || !renewal_core_->RequiresPostRegistrationActivation()) {
+    CancelPendingSeamlessRenewal();
+    return;
+  }
+  // Prepare the standby core in the background while the active core keeps
+  // serving traffic without fencing to 127.0.0.1:1.
+  renewal_core_->Prepare(base::BindOnce(
+      &AccessAccountNodeSource::OnRenewalCorePrepared,
+      weak_factory_.GetWeakPtr(), epoch, active_attempt_id, renewal_id,
+      prep_network_epoch));
+}
+
+void AccessAccountNodeSource::OnRenewalCorePrepared(
+    uint64_t epoch,
+    uint64_t active_attempt_id,
+    uint64_t renewal_id,
+    uint64_t prep_network_epoch,
+    AccessLocalCoreReady result) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (destroying_ || epoch != scheduler_.schedule_epoch() ||
+      active_attempt_id != core_attempt_id_ ||
+      renewal_id != renewal_attempt_id_ || !renewal_core_ || !core_ ||
+      !core_ready_) {
+    result.local_credentials.reset();
+    return;
+  }
+  auto* transport = AccessNetworkContextTransport::Get(profile_);
+  uint64_t renewal_selection_generation = 0;
+  const bool can_register =
+      result.ready && result.local_credentials.has_value() &&
+      result.port > 1 && !result.registration_id.empty() && bound_owner_ &&
+      transport && transport->network_epoch() == prep_network_epoch &&
+      transport->HasDefaultPartitionClients() &&
+      RegisterPreparedEndpoint(*bound_owner_, prep_network_epoch, result,
+                               &renewal_selection_generation);
+  if (!can_register) {
+    result.local_credentials.reset();
+    CancelPendingSeamlessRenewal();
+    if (!lease_expiry_boottime_deadline_.is_zero() &&
+        CurrentBootTime() >= lease_expiry_boottime_deadline_) {
+      RenewActiveNodeAfterHardExpiry();
+    } else if (core_ready_) {
+      lease_renewal_timer_.Start(
+          FROM_HERE, retry_health_interval_,
+          base::BindOnce(&AccessAccountNodeSource::OnLeaseRenewalDue,
+                         weak_factory_.GetWeakPtr()));
+    }
+    return;
+  }
+
+  auto* identity = AccessIdentityGenerationSource::Get(profile_);
+  const uint64_t id_gen = identity ? identity->identity_generation() : 1;
+  auto lease = std::make_unique<aegis_access::AndroidLoopbackLeaseController>();
+  std::string user = base::UTF16ToUTF8(result.local_credentials->username());
+  std::string pass = base::UTF16ToUTF8(result.local_credentials->password());
+  const bool reserved = lease->BeginPausedReservation(
+      {.registration_id = result.registration_id,
+       .port = result.port,
+       .schedule_epoch = epoch,
+       .identity_generation = id_gen,
+       .selection_generation = renewal_selection_generation,
+       .network_epoch = prep_network_epoch},
+      user, pass);
+  CleanseSecretString(user);
+  CleanseSecretString(pass);
+  if (!reserved) {
+    result.local_credentials.reset();
+    CancelPendingSeamlessRenewal();
+    if (const auto current = CurrentReadyEndpoint(); current && bound_owner_) {
+      RegisterPreparedEndpoint(*bound_owner_, transport->network_epoch(),
+                               *current);
+    }
+    if (!lease_expiry_boottime_deadline_.is_zero() &&
+        CurrentBootTime() >= lease_expiry_boottime_deadline_) {
+      RenewActiveNodeAfterHardExpiry();
+    }
+    return;
+  }
+  renewal_lease_controller_ = std::move(lease);
+  renewal_published_to_network_ = true;
+
+  std::string auth_header =
+      FormatAuthorizationHeader(*result.local_credentials);
+  const auto gcsa = aegis::link::GetAccountGcsaRulesSnapshot(profile_);
+  last_published_gcsa_rules_version_ = gcsa ? gcsa->version : std::string();
+  const bool attached = transport->HasDefaultPartitionClients();
+  const uint16_t port = result.port;
+  // Single atomic NetworkService cutover from old port -> standby port.
+  transport->PublishAccountLoopbackRegistrationWithAck(
+      *bound_owner_, port, auth_header,
+      base::BindOnce(&AccessAccountNodeSource::OnRenewalLoopbackRegistered,
+                     weak_factory_.GetWeakPtr(), epoch, active_attempt_id,
+                     renewal_id, prep_network_epoch,
+                     renewal_selection_generation, std::move(result),
+                     attached));
+  CleanseSecretString(auth_header);
+}
+
+void AccessAccountNodeSource::OnRenewalLoopbackRegistered(
+    uint64_t epoch,
+    uint64_t active_attempt_id,
+    uint64_t renewal_id,
+    uint64_t prep_network_epoch,
+    uint64_t renewal_selection_generation,
+    AccessLocalCoreReady result,
+    bool network_context_attached,
+    bool accepted) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (destroying_ || epoch != scheduler_.schedule_epoch() ||
+      active_attempt_id != core_attempt_id_ ||
+      renewal_id != renewal_attempt_id_ || !renewal_core_ ||
+      !renewal_lease_controller_) {
+    result.local_credentials.reset();
+    return;
+  }
+  auto* transport = AccessNetworkContextTransport::Get(profile_);
+  auto* identity = AccessIdentityGenerationSource::Get(profile_);
+  const uint64_t id_gen = identity ? identity->identity_generation() : 1;
+  const uint64_t net_epoch = transport ? transport->network_epoch() : 0;
+  const bool attached_now =
+      network_context_attached &&
+      (transport && transport->HasDefaultPartitionClients());
+  if (!attached_now) {
+    result.local_credentials.reset();
+    rebind_demand_pending_ = true;
+    FenceAndRetireCurrentCore(/*publish_unavailable=*/true);
+    return;
+  }
+  const bool registered =
+      accepted &&
+      renewal_lease_controller_->RecordNetworkServiceRegistered(
+          epoch, id_gen, renewal_selection_generation, net_epoch, attached_now);
+  if (!registered || net_epoch != prep_network_epoch) {
+    result.local_credentials.reset();
+    // Cutover did not cleanly ACK; fall back safely to hard fail-closed renewal
+    // (which fences NetworkService and parks the standby core until removal).
+    RenewActiveNodeAfterHardExpiry();
+    return;
+  }
+
+  // NetworkService has ACKed switching from the old port to the standby core's
+  // port. Promote the standby core, activate it immediately, and retire the
+  // old core without any 127.0.0.1:1 fence outage.
+  DrainRetainedRetiringCores();
+  std::unique_ptr<CoreAdapter> old_core = std::move(core_);
+  std::unique_ptr<aegis_access::AndroidLoopbackLeaseController> old_lease =
+      std::move(lease_controller_);
+
+  const uint64_t new_attempt_id = ++core_attempt_id_;
+  health_timer_.Stop();
+  health_probe_in_flight_ = false;
+  lease_renewal_timer_.Stop();
+  core_ready_ = false;
+  preparing_ = true;
+
+  core_ = std::move(renewal_core_);
+  lease_controller_ = std::move(renewal_lease_controller_);
+  renewal_published_to_network_ = false;
+  active_registration_id_ = result.registration_id;
+  active_port_ = result.port;
+  active_selection_generation_ = renewal_selection_generation;
+  CleanseSecretU16String(active_username_);
+  CleanseSecretU16String(active_password_);
+  if (result.local_credentials.has_value()) {
+    active_username_ = result.local_credentials->username();
+    active_password_ = result.local_credentials->password();
+  }
+  core_->SetStoppedCallback(base::BindRepeating(
+      &AccessAccountNodeSource::OnCoreUnexpectedStopped,
+      weak_factory_.GetWeakPtr(), epoch, new_attempt_id));
+
+  if (old_core) {
+    old_core->SetStoppedCallback(base::DoNothing());
+    old_core->RevokeForwarding();
+    if (old_lease) {
+      old_lease->BeginRevocation(/*network_holds_port=*/true);
+      old_lease->ConfirmNetworkServicePortRemoved();
+      old_lease->MarkDestroyed();
+    }
+    CoreAdapter* raw_old = old_core.get();
+    raw_old->Stop(base::BindOnce([](std::unique_ptr<CoreAdapter>) {},
+                                 std::move(old_core)));
+  }
+
+  core_->Activate(
+      loopback_lease_duration_,
+      base::BindOnce(&AccessAccountNodeSource::OnCoreActivated,
+                     weak_factory_.GetWeakPtr(), epoch, new_attempt_id,
+                     prep_network_epoch, std::move(result)));
+}
+
 bool AccessAccountNodeSource::RegisterPreparedEndpoint(
     const aegis_access::OwnershipKey& owner,
     uint64_t prep_network_epoch,
-    const AccessLocalCoreReady& result) {
+    const AccessLocalCoreReady& result,
+    uint64_t* out_selection_generation) {
   CommitAccountIdentityIfNeeded(scheduler_.account_id());
   auto* transport = AccessNetworkContextTransport::Get(profile_);
   auto* selections = AccessProxySelectionGenerationSource::GetOrCreate(profile_);
@@ -1358,7 +1698,11 @@ bool AccessAccountNodeSource::RegisterPreparedEndpoint(
   }
   auto generations = common;
   generations.selection_generation = selected.generation;
-  active_selection_generation_ = selected.generation;
+  if (out_selection_generation) {
+    *out_selection_generation = selected.generation;
+  } else {
+    active_selection_generation_ = selected.generation;
+  }
   return selected.generation != 0 &&
          result.local_credentials.has_value() &&
          transport->RegisterAccountLoopbackEndpoint(
@@ -1510,10 +1854,10 @@ void AccessAccountNodeSource::OnCoreUnexpectedStopped(
   }
   if (!lease_renewal_boottime_deadline_.is_zero() &&
       CurrentBootTime() >= lease_renewal_boottime_deadline_) {
-    // CLOCK_BOOTTIME lease elapsed (for example across Android Doze/suspend):
-    // renew the same selected node with fresh credentials instead of penalizing
-    // it as an upstream node failure.
-    OnLeaseRenewalDue();
+    // CLOCK_BOOTTIME lease elapsed (for example across Android Doze/suspend)
+    // and the active core already stopped: renew the same selected node with
+    // fresh credentials instead of penalizing it as an upstream node failure.
+    RenewActiveNodeAfterHardExpiry();
     return;
   }
   const auto next = scheduler_.RecordCoreExitOrPrepareFailure(epoch);
@@ -1556,6 +1900,15 @@ void AccessAccountNodeSource::TriggerHealthProbeForTesting() {
 
 void AccessAccountNodeSource::TriggerSuspendResumeForTesting() {
   OnResume();
+}
+
+void AccessAccountNodeSource::TriggerLeaseRenewalForTesting() {
+  OnLeaseRenewalDue();
+}
+
+size_t AccessAccountNodeSource::retained_retiring_core_count_for_testing()
+    const {
+  return retained_retiring_cores_.size();
 }
 
 }  // namespace aegis::access

@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string_view>
 #include <utility>
 
@@ -148,11 +150,12 @@ struct CoreBioStream {
   AegisAndroidCoreApi api;
   uint64_t core_id = 0;
   int64_t stream_id = 0;
+  base::TimeTicks deadline;
 };
 
 int CoreBioWrite(BIO* bio, const char* data, int len) {
   auto* stream = static_cast<CoreBioStream*>(BIO_get_data(bio));
-  if (!stream || len < 0) {
+  if (!stream || len < 0 || base::TimeTicks::Now() >= stream->deadline) {
     return -1;
   }
   if (len == 0) {
@@ -169,7 +172,7 @@ int CoreBioWrite(BIO* bio, const char* data, int len) {
 
 int CoreBioRead(BIO* bio, char* data, int len) {
   auto* stream = static_cast<CoreBioStream*>(BIO_get_data(bio));
-  if (!stream || len < 0) {
+  if (!stream || len < 0 || base::TimeTicks::Now() >= stream->deadline) {
     return -1;
   }
   if (len == 0) {
@@ -196,18 +199,43 @@ const BIO_METHOD* GetCoreBioMethod() {
   return method;
 }
 
-bool RunDirectCoreCanarySync(AegisAndroidCoreApi api, uint64_t core_id) {
+bool RunDirectCoreCanarySync(AegisAndroidCoreApi api,
+                             uint64_t core_id,
+                             base::TimeDelta timeout) {
+  const base::TimeTicks deadline = base::TimeTicks::Now() + timeout;
   const int64_t stream_id =
       api.dial(core_id, kCanaryHost, static_cast<int>(sizeof(kCanaryHost) - 1),
                kCanaryPort);
   if (stream_id <= 0) {
     return false;
   }
+  const auto probe_done = std::make_shared<std::atomic<bool>>(false);
   base::ScopedClosureRunner close_stream(base::BindOnce(
-      [](AegisAndroidCoreApi a, uint64_t cid, int64_t sid) {
+      [](AegisAndroidCoreApi a, uint64_t cid, int64_t sid,
+         std::shared_ptr<std::atomic<bool>> done) {
+        done->store(true, std::memory_order_release);
         a.close_stream(cid, sid);
       },
-      api, core_id, stream_id));
+      api, core_id, stream_id, probe_done));
+  const base::TimeDelta remaining =
+      std::max(base::TimeDelta(), deadline - base::TimeTicks::Now());
+  if (remaining.is_zero()) {
+    return false;
+  }
+  // Enforce a hard deadline on blocking TLS handshake / SSL_read calls by
+  // closing the Go stream if the probe has not finished in time.
+  base::ThreadPool::PostDelayedTask(
+      FROM_HERE,
+      {base::MayBlock(), base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+      base::BindOnce(
+          [](AegisAndroidCoreApi a, uint64_t cid, int64_t sid,
+             std::shared_ptr<std::atomic<bool>> done) {
+            if (!done->load(std::memory_order_acquire)) {
+              a.close_stream(cid, sid);
+            }
+          },
+          api, core_id, stream_id, probe_done),
+      remaining);
 
   bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_method()));
   if (!ctx) {
@@ -223,7 +251,7 @@ bool RunDirectCoreCanarySync(AegisAndroidCoreApi api, uint64_t core_id) {
   ERR_clear_error();
   SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
 
-  CoreBioStream bio_state{api, core_id, stream_id};
+  CoreBioStream bio_state{api, core_id, stream_id, deadline};
   bssl::UniquePtr<SSL> ssl(SSL_new(ctx.get()));
   if (!ssl || SSL_set_tlsext_host_name(ssl.get(), kCanaryHost) != 1 ||
       SSL_set1_host(ssl.get(), kCanaryHost) != 1) {
@@ -417,7 +445,8 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
     base::ThreadPool::PostTaskAndReplyWithResult(
         FROM_HERE,
         {base::MayBlock(), base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
-        base::BindOnce(&RunDirectCoreCanarySync, *api_, core_id_),
+        base::BindOnce(&RunDirectCoreCanarySync, *api_, core_id_,
+                       kProbeTimeout),
         base::BindOnce(&Worker::OnAsyncUpstreamCheckFinished,
                        weak_factory_.GetWeakPtr(), generation_));
   }

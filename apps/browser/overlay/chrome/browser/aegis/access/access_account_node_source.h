@@ -154,6 +154,8 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
       aegis::link::AccountCatalogSnapshot snapshot);
   void TriggerHealthProbeForTesting();
   void TriggerSuspendResumeForTesting();
+  void TriggerLeaseRenewalForTesting();
+  size_t retained_retiring_core_count_for_testing() const;
 
  private:
   explicit AccessAccountNodeSource(Profile* profile);
@@ -172,14 +174,45 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
       bool had_active_demand,
       bool explicit_session_revoked = false);
   void ReconcileAndroidAutomaticRulesIfNeeded();
+  struct RetiringCoreEntry {
+    RetiringCoreEntry(
+        std::unique_ptr<CoreAdapter> core,
+        std::unique_ptr<aegis_access::AndroidLoopbackLeaseController> lease);
+    RetiringCoreEntry(RetiringCoreEntry&&);
+    RetiringCoreEntry& operator=(RetiringCoreEntry&&);
+    ~RetiringCoreEntry();
+
+    std::unique_ptr<CoreAdapter> core;
+    std::unique_ptr<aegis_access::AndroidLoopbackLeaseController> lease;
+  };
+
   void CommitAccountIdentityIfNeeded(const std::string& account_id);
   void FenceAndRetireCurrentCore(bool publish_unavailable,
                                  bool clear_loopback_subscription = false);
+  void CancelPendingSeamlessRenewal();
+  void DrainRetainedRetiringCores();
+  void OnRetainedCoresRemovalAck(bool acked);
   static void DestroyRetiringCoreAfterRemovalAck(
+      base::WeakPtr<AccessAccountNodeSource> self,
       std::unique_ptr<CoreAdapter> retiring,
       std::unique_ptr<aegis_access::AndroidLoopbackLeaseController> lease,
+      bool fence_loopback,
       bool acked);
   void StartPrepareSelectedNode();
+  void StartSeamlessLeaseRenewal();
+  void OnRenewalCorePrepared(uint64_t epoch,
+                             uint64_t active_attempt_id,
+                             uint64_t renewal_id,
+                             uint64_t prep_network_epoch,
+                             AccessLocalCoreReady result);
+  void OnRenewalLoopbackRegistered(uint64_t epoch,
+                                   uint64_t active_attempt_id,
+                                   uint64_t renewal_id,
+                                   uint64_t prep_network_epoch,
+                                   uint64_t renewal_selection_generation,
+                                   AccessLocalCoreReady result,
+                                   bool network_context_attached,
+                                   bool accepted);
   void LaunchSelectedNodeCore(uint64_t epoch, uint64_t attempt_id);
   void OnCoordinatorRestoredForPrepare(uint64_t epoch,
                                        uint64_t attempt_id,
@@ -203,9 +236,11 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
                          uint64_t attempt_id,
                          AccessLocalCoreReady result);
   void OnLeaseRenewalDue();
+  void RenewActiveNodeAfterHardExpiry();
   bool RegisterPreparedEndpoint(const aegis_access::OwnershipKey& owner,
                                 uint64_t prep_network_epoch,
-                                const AccessLocalCoreReady& result);
+                                const AccessLocalCoreReady& result,
+                                uint64_t* out_selection_generation = nullptr);
   void PublishCurrentPolicyIfPresent(const aegis_access::OwnershipKey& owner,
                                      base::OnceCallback<void(bool)> completion);
   void OnRequestPolicyPublished(uint64_t epoch,
@@ -235,6 +270,13 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
   aegis_access::AccountNodeScheduler scheduler_;
   std::unique_ptr<CoreAdapter> core_;
   std::unique_ptr<aegis_access::AndroidLoopbackLeaseController> lease_controller_;
+  std::unique_ptr<CoreAdapter> renewal_core_;
+  std::unique_ptr<aegis_access::AndroidLoopbackLeaseController>
+      renewal_lease_controller_;
+  uint64_t renewal_attempt_id_ = 0;
+  bool renewal_published_to_network_ = false;
+  std::vector<RetiringCoreEntry> retained_retiring_cores_;
+  bool retained_removal_retry_in_flight_ = false;
   std::optional<aegis_access::OwnershipKey> bound_owner_;
   std::string active_registration_id_;
   std::string last_published_gcsa_rules_version_;
