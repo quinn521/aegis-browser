@@ -12,6 +12,8 @@ inline constexpr char kWebsiteAccelerationMode[] =
     "aegis.access.website_acceleration_mode";
 inline constexpr char kWebsiteOriginalConnectionSites[] =
     "aegis.access.website_original_connection_sites";
+inline constexpr char kWebsiteAcceleratedSites[] =
+    "aegis.access.website_accelerated_sites";
 inline constexpr char kWebsiteAccelerationRegionSource[] =
     "aegis.access.website_acceleration_region_source";
 inline constexpr char kWebsiteAccelerationManualRegion[] =

@@ -23,6 +23,10 @@ struct AccountCatalogSnapshot {
   uint64_t generation = 0;
   bool loading = false;
   bool failed = false;
+  // True when an explicit sign-out, cookie deletion, or 401/403/invalid
+  // /api/v1/auth/session response confirmed there is no authorized session.
+  // False on initial cold start while session verification has not settled.
+  bool session_revoked = false;
   std::vector<aegis_access::ValidatedPortalProxyNode> nodes;
 };
 
@@ -52,6 +56,10 @@ void SetAccountGcsaRulesForTesting(
 base::CallbackListSubscription AddAccountCatalogObserver(
     Profile* profile,
     base::RepeatingClosure observer);
+
+// 浏览器冷启动恢复时静默向固定门户核验第一方会话；有效则绑定账号并拉取目录，
+// 401/403 或未登录则撤销本地账号态。
+void RefreshAccountSession(Profile* profile);
 
 // 从门户 /api/v1/me/subscription 的 data 字段提取只读套餐状态、到期时间与
 // 经一致性校验的十进制流量计数（缺失或不一致时省略流量字段，前端显示「—」）。
