@@ -303,14 +303,11 @@ void CleanseAndClear(std::string& secret) {
   }
 }
 
-void CleanseAndResetCredentials(
-    std::optional<net::AuthCredentials>& credentials) {
-  if (!credentials.has_value()) {
-    return;
+void CleanseAndClearU16(std::u16string& secret) {
+  if (!secret.empty()) {
+    OPENSSL_cleanse(secret.data(), secret.size() * sizeof(char16_t));
+    secret.clear();
   }
-  *credentials = net::AuthCredentials();
-  OPENSSL_cleanse(&*credentials, sizeof(*credentials));
-  credentials.reset();
 }
 
 }  // namespace
@@ -395,7 +392,10 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
     api_ = api;
     port_ = static_cast<uint16_t>(bound_port);
     registration_id_ = RandomTokenNoColon();
-    credentials_.emplace(base::UTF8ToUTF16(user), base::UTF8ToUTF16(pass));
+    CleanseAndClearU16(username_);
+    CleanseAndClearU16(password_);
+    username_ = base::UTF8ToUTF16(user);
+    password_ = base::UTF8ToUTF16(pass);
     CleanseAndClear(user);
     CleanseAndClear(pass);
     revoked_ = false;
@@ -444,8 +444,9 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
   }
 
   void Verify(base::OnceCallback<void(AccessAndroidLoopbackReady)> completion) {
+    const auto creds = CurrentCredentials();
     if (core_id_ == 0 || !api_ || revoked_ || !activated_ || port_ == 0 ||
-        !credentials_.has_value() || api_->is_running(core_id_) != 1 ||
+        !creds.has_value() || api_->is_running(core_id_) != 1 ||
         (!loopback_expiry_boottime_.is_zero() &&
          SystemBootTimeElapsed() >= loopback_expiry_boottime_)) {
       std::move(completion).Run(
@@ -458,13 +459,13 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
       return;
     }
     if (loopback_probe_for_testing_) {
-      const bool ok = loopback_probe_for_testing_.Run(port_, *credentials_);
+      const bool ok = loopback_probe_for_testing_.Run(port_, *creds);
       AccessAndroidLoopbackReady res;
       res.ready = ok && api_->is_running(core_id_) == 1 && !revoked_;
       if (res.ready) {
         res.port = port_;
         res.registration_id = registration_id_;
-        res.local_credentials = credentials_;
+        res.local_credentials = creds;
         res.transport = aegis_access::RegisteredProxyTransport::kHttp;
       } else {
         res.error = "Android loopback 204 probe failed.";
@@ -515,7 +516,8 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
     revoked_ = true;
     activated_ = false;
     loopback_expiry_boottime_ = base::TimeDelta();
-    CleanseAndResetCredentials(credentials_);
+    CleanseAndClearU16(username_);
+    CleanseAndClearU16(password_);
     if (prepare_completion_) {
       std::move(prepare_completion_)
           .Run({.error = "Android loopback preparation was revoked."});
@@ -583,7 +585,7 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
         .ready = true,
         .port = port_,
         .registration_id = registration_id_,
-        .local_credentials = credentials_,
+        .local_credentials = CurrentCredentials(),
         .transport = aegis_access::RegisteredProxyTransport::kHttp,
     });
   }
@@ -627,7 +629,8 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
     api_ = nullptr;
     port_ = 0;
     registration_id_.clear();
-    CleanseAndResetCredentials(credentials_);
+    CleanseAndClearU16(username_);
+    CleanseAndClearU16(password_);
     loopback_expiry_boottime_ = base::TimeDelta();
     revoked_ = false;
     activated_ = false;
@@ -638,7 +641,8 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
   // net::URLRequest::Delegate:
   void OnAuthRequired(net::URLRequest* request,
                       const net::AuthChallengeInfo& challenge) override {
-    if (!credentials_.has_value() || !challenge.is_proxy ||
+    const auto creds = CurrentCredentials();
+    if (!creds.has_value() || !challenge.is_proxy ||
         !base::EqualsCaseInsensitiveASCII(challenge.scheme,
                                           net::kBasicAuthScheme) ||
         challenge.realm != "proxy" ||
@@ -648,7 +652,7 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
       return;
     }
     authenticated_ = true;
-    request->SetAuth(*credentials_);
+    request->SetAuth(*creds);
   }
 
   void OnReceivedRedirect(net::URLRequest*,
@@ -684,7 +688,7 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
     if (healthy) {
       result.port = port_;
       result.registration_id = registration_id_;
-      result.local_credentials = credentials_;
+      result.local_credentials = CurrentCredentials();
       result.transport = aegis_access::RegisteredProxyTransport::kHttp;
     } else {
       result.error = std::move(error);
@@ -694,13 +698,21 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
     }
   }
 
+  std::optional<net::AuthCredentials> CurrentCredentials() const {
+    if (username_.empty() || password_.empty()) {
+      return std::nullopt;
+    }
+    return net::AuthCredentials(username_, password_);
+  }
+
   const std::string outbound_json_;
   raw_ptr<const AegisAndroidCoreApi> api_ = nullptr;
   uint64_t core_id_ = 0;
   uint64_t generation_ = 0;
   uint16_t port_ = 0;
   std::string registration_id_;
-  std::optional<net::AuthCredentials> credentials_;
+  std::u16string username_;
+  std::u16string password_;
   base::TimeDelta loopback_expiry_boottime_;
   bool revoked_ = false;
   bool activated_ = false;

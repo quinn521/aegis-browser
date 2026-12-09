@@ -23,6 +23,7 @@
 #include "chrome/browser/ui/webui/aegis/link_account_core.h"
 #endif
 #include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
+#include "chrome/common/aegis/link_account.h"
 #include "chrome/common/aegis/pref_names.h"
 #include "components/aegis_access/access_android_loopback_lease.h"
 #include "components/aegis_access/access_automatic_rule_engine.h"
@@ -204,6 +205,18 @@ std::set<std::string> ReadOriginalConnectionSitesFromPrefs(
   return out;
 }
 
+bool MatchesSiteOrSubdomain(std::string_view host,
+                            const std::set<std::string>& domains) {
+  for (const std::string& domain : domains) {
+    if (host == domain ||
+        (host.size() > domain.size() + 1 && host.ends_with(domain) &&
+         host[host.size() - domain.size() - 1] == '.')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 std::vector<std::string> ReadManualAcceleratedSitesFromPrefs(
     const PrefService* prefs,
     const std::set<std::string>& original_sites,
@@ -220,9 +233,9 @@ std::vector<std::string> ReadManualAcceleratedSitesFromPrefs(
       continue;
     }
     const std::string& site = entry.GetString();
-    // Layer 3 (per-site original connection) and Layer 4 (portal / region /
-    // local / LAN mandatory direct) always override Layer 5 per-site service.
-    if (original_sites.contains(site) ||
+    // Layer 3 (per-site original connection, including subdomains) and Layer 4
+    // (portal / region / local / LAN mandatory direct) always override Layer 5.
+    if (MatchesSiteOrSubdomain(site, original_sites) ||
         IsMandatoryDirectHost(site, portal_host)) {
       continue;
     }
@@ -430,6 +443,16 @@ void AccessNetworkContextTransport::OnServiceProcessCrashed(
 
 void AccessNetworkContextTransport::OnNetworkServiceExited(
     content::ServiceProcessId service_process) {
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
+  if (android_account_config_managed_) {
+    auto found = partitions_.find("<default>");
+    if (found != partitions_.end() && found->second.account_config) {
+      ScrubLoopbackConfigToFailClosed(found->second.account_config.get());
+      found->second.account_rebind_required = true;
+      default_context_observers_.Notify(/*clients_disconnected=*/true);
+    }
+  }
+#endif
   for (auto& [partition, state] : partitions_) {
     const auto retired = std::erase_if(
         state.disconnected_private_contexts, [&](const auto& item) {
@@ -496,7 +519,28 @@ bool AccessNetworkContextTransport::ConfigureNetworkContext(
 
   PartitionState& state = transport->partitions_[*key];
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
+  bool evicted_superseded_clients = false;
   if (*key == "<default>") {
+    if (transport->android_account_config_managed_ &&
+        state.clients_generation > 0 && state.account_config) {
+      // Never hand a previous NetworkContext's loopback port or credentials to
+      // a replacement NetworkContext even if ConfigureNetworkContext races
+      // ahead of the old Mojo pipe disconnect handler.
+      ScrubLoopbackConfigToFailClosed(state.account_config.get());
+      state.account_rebind_required = true;
+      if (!state.clients.empty()) {
+        // Fence and evict superseded default-partition clients from the
+        // previous NetworkContext so their late Mojo EOF cannot abort or kill
+        // the replacement context's rotated loopback registration.
+        const auto fenced = transport->BuildConfig(state);
+        for (auto& old_client : state.clients) {
+          old_client->OnCustomProxyConfigUpdated(fenced->Clone(),
+                                                 base::DoNothing());
+        }
+        state.clients.Clear();
+        evicted_superseded_clients = true;
+      }
+    }
     const bool apply_startup_fence =
         transport->pending_android_account_fence_ ||
 #if BUILDFLAG(IS_ANDROID)
@@ -514,6 +558,15 @@ bool AccessNetworkContextTransport::ConfigureNetworkContext(
 #endif
   network_context_params->initial_custom_proxy_config =
       transport->BuildConfig(state);
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
+  if (evicted_superseded_clients) {
+    // Retire any core bound to the superseded NetworkContext before attaching
+    // the replacement client; the posted NotifyDefaultContextAttachedIfNeeded
+    // below will launch a fresh core with rotated port and credentials.
+    transport->default_context_observers_.Notify(
+        /*clients_disconnected=*/true);
+  }
+#endif
   mojo::PendingRemote<network::mojom::CustomProxyConfigClient> client;
   network_context_params->custom_proxy_config_client_receiver =
       client.InitWithNewPipeAndPassReceiver();
@@ -530,7 +583,7 @@ bool AccessNetworkContextTransport::ConfigureNetworkContext(
         auto found = self->partitions_.find(partition);
         if (found == self->partitions_.end()) return;
         auto& current = found->second;
-        if (partition == "<default>") {
+        if (partition == "<default>" && self->android_account_config_managed_) {
           if (current.account_config) {
             ScrubLoopbackConfigToFailClosed(current.account_config.get());
             current.account_rebind_required = true;
@@ -623,6 +676,9 @@ bool AccessNetworkContextTransport::PublishProxySelection(
 void AccessNetworkContextTransport::SetSubscriptionConfig(
     network::mojom::CustomProxyConfigPtr config,
     base::OnceCallback<void(bool)> done) {
+#if !BUILDFLAG(IS_ANDROID)
+  android_account_config_managed_ = false;
+#endif
   auto& state = partitions_["<default>"];
   ++state.account_publication;
   state.account_sites.clear();
@@ -675,12 +731,29 @@ void AccessNetworkContextTransport::PublishAccountLoopbackRegistrationWithAck(
     std::move(completion).Run(false);
     return;
   }
+  android_account_config_managed_ = true;
   if (ProfileHasPersistedAccountProtectionIntent(profile_)) {
     state.account_config =
         BuildAndroidAccountProxyConfig(profile_, port, authorization);
   } else if (state.account_config) {
     UpdateLoopbackConfigEndpoint(state.account_config.get(), port,
                                  authorization);
+  } else {
+    // Register the authenticated loopback endpoint with reverse_bypass=true and
+    // zero matched sites (all URLs stay DIRECT until a site rule is added),
+    // ensuring NetworkService explicitly ACKs the port/credentials before
+    // Stage 3 ActivateLoopback opens the listener.
+    auto config = network::mojom::CustomProxyConfig::New();
+    config->rules.type = net::ProxyConfig::ProxyRules::Type::PROXY_LIST;
+    config->rules.single_proxies.SetSingleProxyServer(
+        net::ProxyServer::FromSchemeHostAndPort(net::ProxyServer::SCHEME_HTTP,
+                                                "127.0.0.1", port));
+    config->rules.reverse_bypass = true;
+    config->should_override_existing_config = false;
+    config->allow_non_idempotent_methods = true;
+    config->connect_tunnel_headers.SetHeader(
+        net::HttpRequestHeaders::kProxyAuthorization, authorization);
+    state.account_config = std::move(config);
   }
   state.account_rebind_required = false;
   ++state.account_publication;
@@ -690,6 +763,10 @@ void AccessNetworkContextTransport::PublishAccountLoopbackRegistrationWithAck(
 void AccessNetworkContextTransport::ClearOrFenceAccountLoopbackWithAck(
     bool publish_unavailable,
     base::OnceCallback<void(bool)> done) {
+  if (!android_account_config_managed_) {
+    std::move(done).Run(true);
+    return;
+  }
   pending_android_account_fence_ =
       publish_unavailable && ProfileHasPersistedAccountProtectionIntent(profile_);
   const auto it = partitions_.find("<default>");
@@ -714,6 +791,36 @@ void AccessNetworkContextTransport::ClearOrFenceAccountLoopbackWithAck(
     return;
   }
   UpdateClientConfigs(state, BuildConfig(state), std::move(done));
+}
+
+// static
+bool AccessNetworkContextTransport::ProfileNeedsStartupAccountSessionRestore(
+    Profile* profile) {
+  if (!profile || !aegis::IsAegisProfileSupported(profile) ||
+      !profile->IsRegularProfile() || profile->IsOffTheRecord() ||
+      !CanUseAccountAccelerationForCurrentBuild()) {
+    return false;
+  }
+  if (ProfileHasPersistedAccountProtectionIntent(profile)) {
+    return true;
+  }
+  const auto* prefs = profile->GetPrefs();
+  if (!prefs) {
+    return false;
+  }
+  if (prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)) {
+    const auto mode = aegis_access::ParseWebsiteAccelerationMode(
+        prefs->GetString(aegis::prefs::kWebsiteAccelerationMode));
+    if (mode == aegis_access::WebsiteAccelerationMode::kAutomatic ||
+        mode == aegis_access::WebsiteAccelerationMode::kGlobal) {
+      return true;
+    }
+  }
+  if (prefs->FindPreference(aegis::link::kEmail) &&
+      !prefs->GetString(aegis::link::kEmail).empty()) {
+    return true;
+  }
+  return false;
 }
 
 // static
@@ -845,7 +952,12 @@ AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
   return config;
 }
 
+bool AccessNetworkContextTransport::IsAndroidAccountConfigManaged() const {
+  return android_account_config_managed_;
+}
+
 void AccessNetworkContextTransport::EnsureAndroidAccountFenceIfNeeded() {
+  android_account_config_managed_ = true;
   if (!ProfileHasPersistedAccountProtectionIntent(profile_)) {
     return;
   }

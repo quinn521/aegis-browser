@@ -110,11 +110,13 @@ class AccessNetworkContextTransport
       base::OnceCallback<void(bool)> completion);
   void ClearOrFenceAccountLoopbackWithAck(bool publish_unavailable,
                                           base::OnceCallback<void(bool)> done);
+  static bool ProfileNeedsStartupAccountSessionRestore(Profile* profile);
   static bool ProfileHasPersistedAccountProtectionIntent(Profile* profile);
   static network::mojom::CustomProxyConfigPtr BuildAndroidAccountProxyConfig(
       Profile* profile,
       uint16_t port,
       std::string_view authorization);
+  bool IsAndroidAccountConfigManaged() const;
   void EnsureAndroidAccountFenceIfNeeded();
 #endif
 
@@ -407,6 +409,12 @@ class AccessNetworkContextTransport
   std::map<std::string, PartitionState> partitions_;
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
   bool pending_android_account_fence_ = false;
+  bool android_account_config_managed_ =
+#if BUILDFLAG(IS_ANDROID)
+      true;
+#else
+      false;
+#endif
 #endif
   base::WeakPtrFactory<AccessNetworkContextTransport> weak_factory_{this};
 };

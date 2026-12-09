@@ -237,7 +237,8 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
   std::optional<aegis_access::OwnershipKey> bound_owner_;
   std::string active_registration_id_;
   uint16_t active_port_ = 0;
-  std::optional<net::AuthCredentials> active_credentials_;
+  std::u16string active_username_;
+  std::u16string active_password_;
   uint64_t active_selection_generation_ = 0;
   uint64_t core_attempt_id_ = 0;
   bool preparing_ = false;

@@ -471,24 +471,30 @@ class AccountCore final
     if (code == 200 && body) {
       const auto root = base::JSONReader::ReadDict(*body, base::JSON_PARSE_RFC);
       const auto* data = root ? root->FindDict("data") : nullptr;
-      const auto* principal = data ? data->FindDict("principal") : nullptr;
-      const auto* csrf = data ? data->FindString("csrf_token") : nullptr;
-      const auto* kind = principal ? principal->FindString("kind") : nullptr;
-      const auto* id = principal ? principal->FindString("id") : nullptr;
-      const auto* email = principal ? principal->FindString("email") : nullptr;
-      if (!principal || !kind || *kind != "user" || !id || id->empty() ||
-          !email || email->empty() || !csrf || csrf->empty()) {
-        RevokeSession();
+      if (root && data) {
+        const auto* principal = data->FindDict("principal");
+        const auto* csrf = data->FindString("csrf_token");
+        const auto* kind = principal ? principal->FindString("kind") : nullptr;
+        const auto* id = principal ? principal->FindString("id") : nullptr;
+        const auto* email =
+            principal ? principal->FindString("email") : nullptr;
+        if (!principal || !kind || *kind != "user" || !id || id->empty() ||
+            !email || email->empty() || !csrf || csrf->empty()) {
+          RevokeSession();
+          return;
+        }
+        if (profile_->GetPrefs()) {
+          const auto* name = principal->FindString("display_name");
+          profile_->GetPrefs()->SetString(kEmail, *email);
+          profile_->GetPrefs()->SetString(kDisplayName,
+                                          name ? *name : std::string());
+        }
+        Bind(*id);
         return;
       }
-      if (profile_->GetPrefs()) {
-        const auto* name = principal->FindString("display_name");
-        profile_->GetPrefs()->SetString(kEmail, *email);
-        profile_->GetPrefs()->SetString(kDisplayName,
-                                        name ? *name : std::string());
-      }
-      Bind(*id);
-      return;
+      // Malformed / non-JSON 200 (for example, a captive portal HTML page):
+      // do not permanently revoke cached account state or lift the fail-closed
+      // startup fence; fall through to bounded retry.
     }
     // Transient startup/network failure before session verification completes:
     // retry with bounded exponential backoff while keeping the startup

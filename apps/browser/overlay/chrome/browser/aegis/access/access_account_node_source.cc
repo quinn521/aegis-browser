@@ -42,14 +42,11 @@ void CleanseSecretString(std::string& secret) {
   }
 }
 
-void CleanseAndResetCredentials(
-    std::optional<net::AuthCredentials>& credentials) {
-  if (!credentials.has_value()) {
-    return;
+void CleanseSecretU16String(std::u16string& secret) {
+  if (!secret.empty()) {
+    OPENSSL_cleanse(secret.data(), secret.size() * sizeof(char16_t));
+    secret.clear();
   }
-  *credentials = net::AuthCredentials();
-  OPENSSL_cleanse(&*credentials, sizeof(*credentials));
-  credentials.reset();
 }
 
 base::TimeDelta DefaultBootTimeElapsed() {
@@ -192,15 +189,22 @@ bool AccessAccountNodeSource::HasActiveAccountSession(Profile* profile) {
 void AccessAccountNodeSource::RestoreAfterProcessStartup(Profile* profile) {
 #if BUILDFLAG(IS_ANDROID)
   if (!IsAdmittedForProfile(profile) ||
-      !AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
+      !AccessNetworkContextTransport::ProfileNeedsStartupAccountSessionRestore(
           profile)) {
     return;
   }
+  const bool has_protection_intent =
+      AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
+          profile);
   if (auto* transport = AccessNetworkContextTransport::GetOrCreate(profile)) {
-    transport->EnsureAndroidAccountFenceIfNeeded();
+    if (has_protection_intent) {
+      transport->EnsureAndroidAccountFenceIfNeeded();
+    }
   }
   if (auto* source = GetOrCreate(profile)) {
-    source->SetContinuousDemand(true);
+    if (has_protection_intent) {
+      source->SetContinuousDemand(true);
+    }
   }
   aegis::link::RefreshAccountSession(profile);
 #else
@@ -309,7 +313,7 @@ base::CallbackListSubscription AccessAccountNodeSource::AddStateObserver(
 std::optional<AccessLocalCoreReady>
 AccessAccountNodeSource::CurrentReadyEndpoint() const {
   if (!core_ready_ || active_port_ == 0 || active_registration_id_.empty() ||
-      !active_credentials_.has_value()) {
+      active_username_.empty() || active_password_.empty()) {
     return std::nullopt;
   }
   if (!lease_expiry_boottime_deadline_.is_zero() &&
@@ -320,7 +324,7 @@ AccessAccountNodeSource::CurrentReadyEndpoint() const {
   ready.ready = true;
   ready.port = active_port_;
   ready.registration_id = active_registration_id_;
-  ready.local_credentials = active_credentials_;
+  ready.local_credentials.emplace(active_username_, active_password_);
   ready.transport = aegis_access::RegisteredProxyTransport::kHttp;
   return ready;
 }
@@ -472,14 +476,20 @@ void AccessAccountNodeSource::ApplyTransition(
       transition.state == aegis_access::AccountNodeSchedulerState::kSignedOut;
   const bool purge_account_state =
       transition.purge_account_state || explicit_session_revoked;
+  auto* transport = AccessNetworkContextTransport::Get(profile_);
+  const bool android_managed =
+      transport && transport->IsAndroidAccountConfigManaged();
   if (purge_account_state) {
     rebind_demand_pending_ = false;
-    if (auto* prefs = profile_->GetPrefs()) {
-      if (prefs->FindPreference(aegis::prefs::kWebsiteAcceleratedSites)) {
-        prefs->ClearPref(aegis::prefs::kWebsiteAcceleratedSites);
-      }
-      if (prefs->FindPreference(aegis::prefs::kWebsiteOriginalConnectionSites)) {
-        prefs->ClearPref(aegis::prefs::kWebsiteOriginalConnectionSites);
+    if (android_managed) {
+      if (auto* prefs = profile_->GetPrefs()) {
+        if (prefs->FindPreference(aegis::prefs::kWebsiteAcceleratedSites)) {
+          prefs->ClearPref(aegis::prefs::kWebsiteAcceleratedSites);
+        }
+        if (prefs->FindPreference(
+                aegis::prefs::kWebsiteOriginalConnectionSites)) {
+          prefs->ClearPref(aegis::prefs::kWebsiteOriginalConnectionSites);
+        }
       }
     }
 #if BUILDFLAG(IS_ANDROID)
@@ -490,6 +500,13 @@ void AccessAccountNodeSource::ApplyTransition(
     }
 #endif
   }
+#if BUILDFLAG(IS_ANDROID)
+  if (!is_signed_out &&
+      AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
+          profile_)) {
+    continuous_demand_ = true;
+  }
+#endif
 
   const bool keep_fail_closed_fence =
       !is_signed_out ||
@@ -499,14 +516,13 @@ void AccessAccountNodeSource::ApplyTransition(
     FenceAndRetireCurrentCore(
         /*publish_unavailable=*/keep_fail_closed_fence,
         /*clear_loopback_subscription=*/!keep_fail_closed_fence);
-  } else if (is_signed_out && purge_account_state) {
-    // Only reconcile or lift the startup fence after an explicit sign-out or
-    // verified 401/403/invalid session revocation — never on the initial
-    // cold-start empty snapshot while /api/v1/auth/session is still pending.
-    if (auto* transport = AccessNetworkContextTransport::Get(profile_)) {
-      transport->ClearOrFenceAccountLoopbackWithAck(
-          /*publish_unavailable=*/keep_fail_closed_fence, base::DoNothing());
-    }
+  } else if (android_managed && is_signed_out && purge_account_state) {
+    // Only reconcile or lift the Android startup fence after an explicit
+    // sign-out or verified 401/403/invalid session revocation — never on the
+    // initial cold-start empty snapshot while /api/v1/auth/session is pending,
+    // and never overriding macOS AccessWebsiteAccelerationController ownership.
+    transport->ClearOrFenceAccountLoopbackWithAck(
+        /*publish_unavailable=*/keep_fail_closed_fence, base::DoNothing());
   }
 
   CommitAccountIdentityIfNeeded(transition.account_id);
@@ -605,7 +621,8 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
   }
   active_registration_id_.clear();
   active_port_ = 0;
-  CleanseAndResetCredentials(active_credentials_);
+  CleanseSecretU16String(active_username_);
+  CleanseSecretU16String(active_password_);
   active_selection_generation_ = 0;
 
   const bool fence_loopback =
@@ -712,9 +729,12 @@ void AccessAccountNodeSource::EnsureReadyForPublication(
   ReconcileLeaseAfterSuspendOrClockAdvance();
 
   if (core_ready_ && !active_registration_id_.empty() &&
-      active_credentials_.has_value() && active_port_ != 0) {
+      !active_username_.empty() && !active_password_.empty() &&
+      active_port_ != 0) {
     const auto endpoint = transport->PreparedProxyForGroup(
         owner, std::string(aegis_access::kAccountManagedProxyGroupId));
+    const net::AuthCredentials current_creds(active_username_,
+                                             active_password_);
 #if BUILDFLAG(IS_ANDROID)
     if (endpoint && endpoint->registration_id == active_registration_id_ &&
         endpoint->generations.network_epoch == transport->network_epoch()) {
@@ -722,7 +742,7 @@ void AccessAccountNodeSource::EnsureReadyForPublication(
       ready.ready = true;
       ready.port = active_port_;
       ready.registration_id = active_registration_id_;
-      ready.local_credentials = active_credentials_;
+      ready.local_credentials = current_creds;
       ready.transport = aegis_access::RegisteredProxyTransport::kHttp;
       std::move(completion).Run(std::move(ready));
       return;
@@ -732,13 +752,13 @@ void AccessAccountNodeSource::EnsureReadyForPublication(
             {.ready = true,
              .port = active_port_,
              .registration_id = active_registration_id_,
-             .local_credentials = active_credentials_,
+             .local_credentials = current_creds,
              .transport = aegis_access::RegisteredProxyTransport::kHttp})) {
       std::move(completion)
           .Run({.ready = true,
                 .port = active_port_,
                 .registration_id = active_registration_id_,
-                .local_credentials = active_credentials_,
+                .local_credentials = current_creds,
                 .transport = aegis_access::RegisteredProxyTransport::kHttp});
       return;
     }
@@ -758,7 +778,7 @@ void AccessAccountNodeSource::EnsureReadyForPublication(
       ready.ready = true;
       ready.port = active_port_;
       ready.registration_id = active_registration_id_;
-      ready.local_credentials = active_credentials_;
+      ready.local_credentials = current_creds;
       ready.transport = aegis_access::RegisteredProxyTransport::kHttp;
       std::move(completion).Run(std::move(ready));
       return;
@@ -768,13 +788,13 @@ void AccessAccountNodeSource::EnsureReadyForPublication(
             {.ready = true,
              .port = active_port_,
              .registration_id = active_registration_id_,
-             .local_credentials = active_credentials_,
+             .local_credentials = current_creds,
              .transport = aegis_access::RegisteredProxyTransport::kHttp})) {
       std::move(completion)
           .Run({.ready = true,
                 .port = active_port_,
                 .registration_id = active_registration_id_,
-                .local_credentials = active_credentials_,
+                .local_credentials = current_creds,
                 .transport = aegis_access::RegisteredProxyTransport::kHttp});
       return;
     }
@@ -850,13 +870,15 @@ void AccessAccountNodeSource::EnsureReadyForRequest(
       std::move(completion).Run(true);
       return;
     }
-    if (active_credentials_.has_value() && active_port_ != 0 &&
+    if (!active_username_.empty() && !active_password_.empty() &&
+        active_port_ != 0 &&
         RegisterPreparedEndpoint(
             owner, transport->network_epoch(),
             {.ready = true,
              .port = active_port_,
              .registration_id = active_registration_id_,
-             .local_credentials = active_credentials_,
+             .local_credentials =
+                 net::AuthCredentials(active_username_, active_password_),
              .transport = aegis_access::RegisteredProxyTransport::kHttp})) {
       request_waiters_.push_back(std::move(completion));
       PublishCurrentPolicyIfPresent(
@@ -913,13 +935,19 @@ void AccessAccountNodeSource::StartPrepareSelectedNode() {
                      /*request_ready=*/false);
     return;
   }
-  if (!transport || !transport->OwnsConfiguredPartition(*bound_owner_) ||
-      !transport->HasDefaultPartitionClients()) {
-    // Wait until ConfigureNetworkContext creates and attaches the default
-    // StoragePartition before allocating or activating a loopback core.
+  if (!transport || !transport->OwnsConfiguredPartition(*bound_owner_)) {
+    // Wait until ConfigureNetworkContext creates the default StoragePartition.
     rebind_demand_pending_ = true;
     return;
   }
+#if BUILDFLAG(IS_ANDROID)
+  if (!transport->HasDefaultPartitionClients()) {
+    // Wait until the default StoragePartition attaches a live NetworkContext
+    // client before allocating or activating a loopback core.
+    rebind_demand_pending_ = true;
+    return;
+  }
+#endif
   rebind_demand_pending_ = false;
   lease_renewal_timer_.Stop();
   health_timer_.Stop();
@@ -990,6 +1018,13 @@ void AccessAccountNodeSource::LaunchSelectedNodeCore(uint64_t epoch,
     ApplyTransition(next, /*had_active_demand=*/true);
     return;
   }
+  if (core_->RequiresPostRegistrationActivation() &&
+      (!transport || !transport->HasDefaultPartitionClients())) {
+    core_.reset();
+    preparing_ = false;
+    rebind_demand_pending_ = true;
+    return;
+  }
   core_->SetStoppedCallback(base::BindRepeating(
       &AccessAccountNodeSource::OnCoreUnexpectedStopped,
       weak_factory_.GetWeakPtr(), epoch, attempt_id));
@@ -1005,7 +1040,7 @@ void AccessAccountNodeSource::OnCorePrepared(uint64_t epoch,
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   if (epoch != scheduler_.schedule_epoch() || attempt_id != core_attempt_id_ ||
       !preparing_ || !core_) {
-    CleanseAndResetCredentials(result.local_credentials);
+    result.local_credentials.reset();
     return;
   }
   auto* transport = AccessNetworkContextTransport::Get(profile_);
@@ -1013,7 +1048,7 @@ void AccessAccountNodeSource::OnCorePrepared(uint64_t epoch,
       result.port == 0 || result.registration_id.empty() || !bound_owner_ ||
       !transport || transport->network_epoch() != prep_network_epoch ||
       !RegisterPreparedEndpoint(*bound_owner_, prep_network_epoch, result)) {
-    CleanseAndResetCredentials(result.local_credentials);
+    result.local_credentials.reset();
     FenceAndRetireCurrentCore(/*publish_unavailable=*/true);
     const auto next = scheduler_.RecordCoreExitOrPrepareFailure(epoch);
     ApplyTransition(next, /*had_active_demand=*/true);
@@ -1042,7 +1077,7 @@ void AccessAccountNodeSource::OnCorePrepared(uint64_t epoch,
   CleanseSecretString(user);
   CleanseSecretString(pass);
   if (!reserved) {
-    CleanseAndResetCredentials(result.local_credentials);
+    result.local_credentials.reset();
     FenceAndRetireCurrentCore(/*publish_unavailable=*/true);
     const auto next = scheduler_.RecordCoreExitOrPrepareFailure(epoch);
     ApplyTransition(next, /*had_active_demand=*/true);
@@ -1051,7 +1086,10 @@ void AccessAccountNodeSource::OnCorePrepared(uint64_t epoch,
   lease_controller_ = std::move(lease);
   active_registration_id_ = result.registration_id;
   active_port_ = result.port;
-  active_credentials_ = result.local_credentials;
+  CleanseSecretU16String(active_username_);
+  CleanseSecretU16String(active_password_);
+  active_username_ = result.local_credentials->username();
+  active_password_ = result.local_credentials->password();
 
   std::string auth_header =
       FormatAuthorizationHeader(*result.local_credentials);
@@ -1076,7 +1114,7 @@ void AccessAccountNodeSource::OnLoopbackRegisteredWithNetworkService(
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   if (destroying_ || epoch != scheduler_.schedule_epoch() ||
       attempt_id != core_attempt_id_ || !core_ || !lease_controller_) {
-    CleanseAndResetCredentials(result.local_credentials);
+    result.local_credentials.reset();
     return;
   }
   auto* transport = AccessNetworkContextTransport::Get(profile_);
@@ -1086,12 +1124,21 @@ void AccessAccountNodeSource::OnLoopbackRegisteredWithNetworkService(
   const bool attached_now =
       network_context_attached &&
       (transport && transport->HasDefaultPartitionClients());
+  if (!attached_now) {
+    // The local NetworkContext detached before ACKing registration; defer
+    // rebind until the replacement context attaches rather than penalizing the
+    // upstream proxy node.
+    result.local_credentials.reset();
+    rebind_demand_pending_ = true;
+    FenceAndRetireCurrentCore(/*publish_unavailable=*/true);
+    return;
+  }
   const bool registered =
       accepted &&
       lease_controller_->RecordNetworkServiceRegistered(
           epoch, id_gen, active_selection_generation_, net_epoch, attached_now);
   if (!registered || net_epoch != prep_network_epoch) {
-    CleanseAndResetCredentials(result.local_credentials);
+    result.local_credentials.reset();
     FenceAndRetireCurrentCore(/*publish_unavailable=*/true);
     const auto next = scheduler_.RecordCoreExitOrPrepareFailure(epoch);
     ApplyTransition(next, /*had_active_demand=*/true);
@@ -1112,7 +1159,7 @@ void AccessAccountNodeSource::OnCoreActivated(uint64_t epoch,
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   if (destroying_ || epoch != scheduler_.schedule_epoch() ||
       attempt_id != core_attempt_id_ || !core_ || !lease_controller_) {
-    CleanseAndResetCredentials(result.local_credentials);
+    result.local_credentials.reset();
     return;
   }
   auto* transport = AccessNetworkContextTransport::Get(profile_);
@@ -1122,7 +1169,7 @@ void AccessAccountNodeSource::OnCoreActivated(uint64_t epoch,
   if (!activated || !transport ||
       transport->network_epoch() != prep_network_epoch ||
       !lease_controller_->CompleteActivation(clamped_ms)) {
-    CleanseAndResetCredentials(result.local_credentials);
+    result.local_credentials.reset();
     FenceAndRetireCurrentCore(/*publish_unavailable=*/true);
     const auto next = scheduler_.RecordCoreExitOrPrepareFailure(epoch);
     ApplyTransition(next, /*had_active_demand=*/true);
@@ -1146,7 +1193,12 @@ void AccessAccountNodeSource::CompleteCoreReady(uint64_t epoch,
                                                 AccessLocalCoreReady result) {
   active_registration_id_ = result.registration_id;
   active_port_ = result.port;
-  active_credentials_ = result.local_credentials;
+  CleanseSecretU16String(active_username_);
+  CleanseSecretU16String(active_password_);
+  if (result.local_credentials.has_value()) {
+    active_username_ = result.local_credentials->username();
+    active_password_ = result.local_credentials->password();
+  }
   core_ready_ = scheduler_.RecordProbeSuccess(epoch);
   ScheduleHealthProbe(steady_health_interval_);
   state_observers_.Notify(/*purge_account_state=*/false);
@@ -1340,7 +1392,7 @@ void AccessAccountNodeSource::OnHealthProbeCompleted(
     AccessLocalCoreReady result) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   if (epoch != scheduler_.schedule_epoch() || attempt_id != core_attempt_id_) {
-    CleanseAndResetCredentials(result.local_credentials);
+    result.local_credentials.reset();
     return;
   }
   health_probe_in_flight_ = false;
