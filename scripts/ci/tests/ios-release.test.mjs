@@ -862,3 +862,39 @@ test('Development signing verification has its own dispatch and retains no remot
   const serialized = JSON.stringify(workflow);
   assert.doesNotMatch(serialized, /upload-artifact|download-artifact|setup-go|secrets\.|ASC_|P12|testflight|fastlane|allowProvisioningUpdates/iu);
 });
+
+test('four-part candidate tags are admitted and quality can wait or time out without being skipped', async () => {
+  const {iosReleasePreflight, pollExactQuality, exactDeliveryTag} = await import('../ios-release-preflight.mjs');
+  assert.equal(exactDeliveryTag('candidate/ios/v1.2.0.201-alpha'), true);
+  assert.equal(exactDeliveryTag('candidate/ios/v01.2.0.201-alpha'), false);
+  const tag = 'candidate/ios/v1.2.0.201-alpha';
+  const admitted = await iosReleasePreflight(sha, {
+    authorize: async () => true,
+    environment: {...environment, GITHUB_EVENT_NAME: 'push', GITHUB_REF: `refs/tags/${tag}`, RELEASE_TAG: tag, RELEASE_DESTINATION: 'testflight'},
+    api: apiFixture(), quality: async () => true,
+  });
+  assert.equal(admitted.line, 'main');
+  let reads = 0;
+  let clock = 0;
+  const timedOut = await pollExactQuality(async () => { reads += 1; return false; }, {
+    timeoutMs: 60, intervalMs: 30, now: () => clock, sleep: async milliseconds => { clock += milliseconds; },
+  });
+  assert.equal(timedOut, false);
+  assert.equal(reads >= 2, true);
+  const workflow = parse(readFileSync('.github/workflows/ios-delivery.yml', 'utf8'));
+  assert.equal(workflow.jobs['tag-quality']['timeout-minutes'], 65);
+  assert.equal(workflow.jobs['tag-asc-max'].environment, 'aegis-ios-store');
+  assert.equal(workflow.jobs['tag-claim'].permissions.contents, 'write');
+  assert.equal(workflow.jobs['ios-archive']['timeout-minutes'], 120);
+  assert(workflow.jobs['ios-archive'].needs.includes('tag-claim'));
+  assert.equal(workflow.jobs['tag-distribute'].env.RELEASE_DESTINATION, 'testflight-internal');
+  assert.equal(workflow.jobs['tag-beta-external'].environment, 'aegis-ios-tag-beta-external');
+  const {qualityBranchNames, releaseLines} = await import('../ios-release-lines.mjs');
+  const extra = releaseLines(() => JSON.stringify({lines: [
+    {name: 'main', ref: 'refs/heads/main'},
+    {name: 'releases/ios/9.9', ref: 'refs/heads/releases/ios/9.9'},
+  ]}));
+  const pushed = parse(readFileSync('.github/workflows/quality.yml', 'utf8')).on.push.branches.slice().sort();
+  assert.deepEqual(pushed, qualityBranchNames().slice().sort());
+  assert.notDeepEqual(pushed, qualityBranchNames(extra).slice().sort());
+});

@@ -89,6 +89,19 @@ module AegisRelease
       evidence
     end
 
+    def maximum_build
+      apps = @api.collection('apps', 'filter[bundleId]' => APP_ID).fetch('data')
+      AegisRelease.require!(apps.size == 1 && apps.first.dig('attributes', 'bundleId') == APP_ID,
+                            'Unique ASC application required for the exact bundle ID')
+      rows = @api.collection('builds', 'filter[app]' => apps.first.fetch('id'), 'fields[builds]' => 'version').fetch('data')
+      numbers = rows.map do |row|
+        version = row.dig('attributes', 'version')
+        AegisRelease.require!(version.is_a?(String) && /\A(?:0|[1-9][0-9]{0,9})\z/.match?(version), 'ASC build version is not an integer')
+        version.to_i
+      end
+      numbers.max || 0
+    end
+
     def call
       remote = apple_store.status
       { 'platform' => 'ios', 'applicationId' => APP_ID, 'version' => @identity.version, 'build' => @identity.build,

@@ -6,6 +6,21 @@ import {releaseLines} from './ios-release-lines.mjs';
 
 export {releaseLines};
 
+export function exactDeliveryTag(tag) {
+  return typeof tag === 'string' && tag.length <= 100 &&
+    /^candidate\/ios\/v(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.([1-9][0-9]{0,9})-(alpha|beta|release)$/u.test(tag);
+}
+
+export async function pollExactQuality(read, {timeoutMs = 60 * 60 * 1000, intervalMs = 30 * 1000, now = Date.now, sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))} = {}) {
+  const start = now();
+  for (;;) {
+    if (await read()) return true;
+    const elapsed = now() - start;
+    if (elapsed >= timeoutMs) return false;
+    await sleep(Math.min(intervalMs, timeoutMs - elapsed));
+  }
+}
+
 export const IOS_REPOSITORY = 'gcsagroup/aegis-browser';
 export const IOS_REPOSITORY_ID = '1348409663';
 function exactCandidateTag(tag) {
@@ -33,16 +48,21 @@ export async function iosReleasePreflight(sha, {environment = process.env, api =
   const repository = environment.GITHUB_REPOSITORY || IOS_REPOSITORY;
   if (repository !== IOS_REPOSITORY) throw new Error('Privileged iOS delivery requires canonical upstream');
   await authorize({environment, context: authorizationContext});
-  const candidate = environment.GITHUB_EVENT_NAME === 'push' && environment.GITHUB_REF === `refs/tags/${environment.RELEASE_TAG}` && environment.RELEASE_DESTINATION === 'github-draft';
+  const tagPush = environment.GITHUB_EVENT_NAME === 'push' && environment.GITHUB_REF === `refs/tags/${environment.RELEASE_TAG}`;
+  const draftCandidate = tagPush && environment.RELEASE_DESTINATION === 'github-draft';
+  const deliveryCandidate = tagPush && environment.RELEASE_DESTINATION === 'testflight' && exactDeliveryTag(environment.RELEASE_TAG);
+  const candidate = draftCandidate || deliveryCandidate;
   const dispatchLine = lines.find(line => line.ref === environment.GITHUB_REF);
   if (environment.GITHUB_ACTIONS === 'true' && (environment.GITHUB_SHA !== sha || (!candidate && environment.GITHUB_EVENT_NAME !== 'workflow_dispatch'))) {
     throw new Error('iOS release requires exact-source dispatch or candidate tag');
   }
   const repo = await api(repository, '', {token});
   const assertTag = async () => {
-    if (environment.RELEASE_DESTINATION !== 'github-draft') return;
     const tag = environment.RELEASE_TAG;
-    if (!exactCandidateTag(tag)) throw new Error('Exact iOS candidate tag required');
+    if (environment.RELEASE_DESTINATION === 'testflight' && tagPush) {
+      if (!exactDeliveryTag(tag)) throw new Error('Exact iOS candidate tag required');
+    } else if (environment.RELEASE_DESTINATION !== 'github-draft') return;
+    else if (!exactCandidateTag(tag)) throw new Error('Exact iOS candidate tag required');
     const tagged = await api(repository, `/commits/${encodeURIComponent(tag)}`, {token});
     if (tagged?.sha !== sha) throw new Error('Candidate tag changed or points to another source');
   };
@@ -64,7 +84,14 @@ export async function iosReleasePreflight(sha, {environment = process.env, api =
   };
   const line = await assertLine();
   await assertTag();
-  if (!await quality(repository, line.name, sha, token, api)) throw new Error('Latest exact-source upstream quality has not passed');
+  if (environment.AEGIS_IOS_SKIP_QUALITY === 'true') {
+    if (environment.AEGIS_IOS_QUALITY_WAIT === 'true') throw new Error('Quality cannot be both skipped and waited');
+  } else {
+    const ready = environment.AEGIS_IOS_QUALITY_WAIT === 'true'
+      ? await pollExactQuality(() => quality(repository, line.name, sha, token, api))
+      : await quality(repository, line.name, sha, token, api);
+    if (!ready) throw new Error(environment.AEGIS_IOS_QUALITY_WAIT === 'true' ? 'Exact-source quality wait timed out' : 'Latest exact-source upstream quality has not passed');
+  }
   if (environment.RELEASE_REQUIRE_ACTIVE_UPLOAD === 'true') {
     const runId = environment.GITHUB_RUN_ID;
     if (!/^[1-9][0-9]{0,19}$/u.test(runId ?? '') || environment.GITHUB_ACTIONS !== 'true') {

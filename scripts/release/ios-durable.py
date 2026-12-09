@@ -181,9 +181,15 @@ def main(*, action=None):
         return
     store = records()
     if args.operation == 'export-start':
-        store.create('export-start', key(args.version, args.build),
-                     dict(source=source(), profile=args.profile, run_id=os.environ.get('GITHUB_RUN_ID'),
-                          attempt=os.environ.get('GITHUB_RUN_ATTEMPT')))
+        payload = dict(source=source(), profile=args.profile, run_id=os.environ.get('GITHUB_RUN_ID'),
+                       attempt=os.environ.get('GITHUB_RUN_ATTEMPT'))
+        budget = key(args.version, args.build)
+        existing = store.read('export-start', budget)
+        if existing is not None:
+            if existing != payload:
+                raise ValueError('Allocation already recorded; reconcile instead of replaying')
+            return
+        store.create('export-start', budget, payload)
         return
     manifest = json.loads((args.directory / 'ios-manifest.json').read_text())
     budget = key(manifest['version'], manifest['build'])

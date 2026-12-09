@@ -6,7 +6,7 @@
 
 在上游 main 选择 **Package and upload / manual**。占号后的交付中断时，新开一次 **Simple → 恢复交付**，输入版本、整数 build 和首次占号的 GitHub run ID。产品、受众、包型与签名机从原占号记录读回。每次尝试记录 UTC、GitHub run/attempt、源码 SHA/tree、签名身份、归档设置及适用的输入摘要。同一应用、平台、版本和整数 build 共用一个占号键。UTC 和 run/attempt 区分尝试，三份 bundle 及 IPA 文件名保留正式 build，例如 `Aegis-alpha-1.1.0-39-ios.ipa`。[Apple 构建识别说明](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)
 
-新包默认使用 cloud。只有上游 main 的 manual **Package and upload** 登记手动恢复所需的原签名机、证书和 profile 身份及本地封存证据。`delivery-recovery` 和复用其环境的 `private-alpha-recovery` 固定 `RELEASE_SIGNING_MODE: manual`；恢复入口还会核对原占号的 schema 和 run ID。cloud 包不进入此手动恢复入口。cloud 交付中断后，先核对原回执与 Apple 状态。已有上传意向时只读对账。若原 cloud IPA 已封存且能证明尚未开始上传，原源码、工件、Apple 状态及防重传检查通过后，可凭原交付回执走 **Full → Upload** 上传同一份 IPA。只有决定改用 manual 重新打包时，才选未占用的 build 和新 run ID。[工作流](../../../.github/workflows/ios-delivery.yml) · [计划与占号解析](../../../scripts/release/ios-delivery-plan.py) · [签名与回退](../../development/ios-release.zh-CN.md)
+新包默认使用 cloud。只有上游 main 的 manual **Package and upload** 登记手动恢复所需的原签名机、证书和 profile 身份及本地封存证据。`delivery-recovery` 和复用其环境的 `private-alpha-recovery` 固定 `RELEASE_SIGNING_MODE: manual`；恢复入口还会核对原占号的 schema 和 run ID。cloud 包不进入此手动恢复入口。cloud 交付中断后，先核对原回执与 Apple 状态。已有上传意向时只读对账。若原 cloud IPA 已封存且能证明尚未开始上传，原源码、工件、Apple 状态及防重传检查通过后，可凭原交付回执走 **Full → Upload** 上传同一份 IPA。只有决定改用 manual 重新打包时，才选未占用的 build 和新 run ID。Tag 触发的 cloud 路径按状态 C0–C4 恢复，见 [iOS Tag 触发交付 SDD §8.1](../ios-tag-delivery/SDD.zh-CN.md)。[工作流](../../../.github/workflows/ios-delivery.yml) · [计划与占号解析](../../../scripts/release/ios-delivery-plan.py) · [签名与回退](../../development/ios-release.zh-CN.md)
 
 ### 准入的产品与包型
 

@@ -13,12 +13,15 @@ from product_delivery import GitHub, Records, allocation
 spec = importlib.util.spec_from_file_location('ios_delivery_receipt', Path(__file__).with_name('ios-delivery-receipt.py'))
 receipt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(receipt)
+tag_spec = importlib.util.spec_from_file_location('ios_tag_delivery', Path(__file__).with_name('ios-tag-delivery.py'))
+tag_delivery = importlib.util.module_from_spec(tag_spec)
+tag_spec.loader.exec_module(tag_delivery)
 
 STAGE_INPUTS = {'operation', 'product', 'version', 'source', 'groups', 'stage_input'}
 FIELDS = {'operation', 'profile', 'version', 'build', 'destination', 'tag', 'package_run_id',
           'upload_run_id', 'source_attempt', 'manifest_sha256', 'groups', 'stage_input', 'signing_mode',
           'archive_signing', 'package_entrypoint', 'private_alpha', 'alpha_presets', 'private_beta', 'external_beta',
-          'recoverable', 'recovery_kind', 'original_run_id'}
+          'recoverable', 'recovery_kind', 'original_run_id', 'tag_delivery', 'tag_groups', 'recovery_route'}
 ARCHIVE_SIGNING = {'development', 'ad-hoc', 'unsigned'}
 
 
@@ -52,7 +55,7 @@ def reject_constant(_value):
     raise ValueError('Non-finite Full JSON is not allowed')
 
 
-def normalize(event, ref, inputs, mode='simple', source_sha=None):
+def normalize(event, ref, inputs, mode='simple', source_sha=None, tag_env=None):
     allowed = {'operation', 'product', 'version', 'build', 'signing_mode', 'archive_signing', 'private_beta', 'approved_source_sha'}
     if mode == 'simple':
         allowed.update({'private_alpha', 'original_run_id'})
@@ -67,7 +70,7 @@ def normalize(event, ref, inputs, mode='simple', source_sha=None):
                 'Approved source differs from this workflow source')
     if event == 'push':
         require(mode == 'simple', 'Only the canonical entrypoint accepts candidate tags')
-        return _normalize_stage(event, ref, inputs)
+        return _normalize_stage(event, ref, inputs, tag_env)
     require_admitted_dispatch(event, ref)
     release_wait = inputs.get('operation') == 'Release Wait'
     require(not release_wait or (mode == 'simple' and ref == 'refs/heads/main'),
@@ -164,16 +167,23 @@ def normalize(event, ref, inputs, mode='simple', source_sha=None):
     return values
 
 
-def _normalize_stage(event, ref, inputs):
+def _normalize_stage(event, ref, inputs, tag_env=None):
     require(isinstance(inputs, dict) and not inputs.keys()-STAGE_INPUTS and all(isinstance(v, str) for v in inputs.values()), 'Unknown or invalid stage inputs')
     values = {key: inputs.get(key, '') for key in FIELDS}
     if event == 'push':
         require(not inputs, 'Tag delivery cannot accept manual overrides')
-        require(isinstance(ref, str) and len(ref) < 130, 'Invalid candidate tag')
-        match = re.fullmatch(r'refs/tags/(candidate/ios/([0-9]{1,10}\.[0-9]{1,10}(?:\.[0-9]{1,10})?)-(alpha|beta|release)\.([1-9][0-9]{0,9}))', ref)
-        require(match is not None, 'Invalid exact iOS candidate tag')
-        tag, version, profile, build = match.groups()
-        values.update(operation='package', profile=profile, version=version, build=build, destination='github-draft', tag=tag)
+        parsed = tag_delivery.parse_candidate(ref)
+        if parsed['kind'] == 'new':
+            environment = os.environ if tag_env is None else tag_env
+            project = (Path(__file__).resolve().parents[2] / 'apps/ios/project.yml').read_text()
+            decision = tag_delivery.admit_push(parsed, environment, project)
+            values.update(operation='package-upload', profile=parsed['channel'], version=parsed['version'],
+                          build=parsed['build'], destination='testflight', tag=parsed['tag'],
+                          tag_delivery='true', tag_groups=decision['groups'])
+        else:
+            values.update(operation='package', profile=parsed['channel'], version=parsed['version'],
+                          build=parsed['build'], destination='github-draft', tag=parsed['tag'],
+                          tag_delivery='false')
         values['signing_mode'] = 'cloud'
         values['archive_signing'] = 'development'
         values['package_entrypoint'] = 'actions'
@@ -235,6 +245,10 @@ def _normalize_stage(event, ref, inputs):
 def resolve_recovery(values, store):
     key = allocation(store.application, values['version'], values['build'])
     record = store.read('export-start', key) or {}
+    if not record.get('schema'):
+        require(tag_delivery.attach_cloud_recovery(values, store, store.application),
+                'Original run did not reserve this version/build in the manual recovery workflow')
+        return
     kind, profile = record.get('kind'), record.get('profile')
     require(record.get('schema') == recovery.SCHEMA and record.get('run_id') == values['original_run_id']
             and (record.get('version'), record.get('build')) == (values['version'], values['build'])

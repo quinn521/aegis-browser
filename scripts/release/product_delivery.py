@@ -26,12 +26,12 @@ class GitHub:
     def __init__(self, repository):
         self.repository = repository
 
-    def request(self, path, payload=None, missing=False):
+    def request(self, path, payload=None, missing=False, method=None):
         args = ['gh', 'api', '-H', 'Accept: application/vnd.github+json',
                 'repos/' + self.repository + ('/' + path if path else '')]
         body = None
         if payload is not None:
-            args += ['--method', 'POST', '--input', '-']
+            args += ['--method', method or 'POST', '--input', '-']
             body = canonical(payload)
         result = subprocess.run(args, input=body, text=True, capture_output=True, timeout=60)
         if result.returncode:
@@ -54,7 +54,7 @@ class Records:
             raise ValueError('Delivery repository identity differs')
 
     def path(self, kind, key):
-        if kind not in {'export-start', 'package', 'upload-start', 'upload-result', 'archive-recovery', 'manual-sealed'} or not re.fullmatch(r'[0-9a-f]{64}', key):
+        if kind not in {'export-start', 'package', 'upload-start', 'upload-result', 'archive-recovery', 'manual-sealed', 'tag-delivery', 'build-high-water'} or not re.fullmatch(r'[0-9a-f]{64}', key):
             raise ValueError('Invalid delivery record path')
         return 'heads/ios-delivery/' + kind + '/' + key
 
@@ -93,6 +93,23 @@ class Records:
         if before_ref is not None:
             before_ref()
         self.api.request('git/refs', dict(ref='refs/' + self.path(kind, key), sha=commit['sha']))
+        if self.read(kind, key) != payload:
+            raise ValueError('Unknown record readback; no side effect is authorized')
+        return payload
+
+    def replace(self, kind, key, payload, expected):
+        """Compare-and-swap one existing record. A mismatch or a lost readback authorizes nothing."""
+        if self.read(kind, key) != expected:
+            raise ValueError('Delivery record changed; reconcile')
+        value = dict(schema=SCHEMA, repository_id=self.repository_id, application=self.application,
+                     kind=kind, allocation=key, payload=payload)
+        message = canonical(value)
+        if len(message.encode()) > 256 * 1024:
+            raise ValueError('Delivery record exceeds size limit')
+        commit = self.api.request('git/commits', dict(message=message, tree=EMPTY_TREE, parents=[]))
+        if not re.fullmatch(r'[0-9a-f]{40}', commit.get('sha', '')):
+            raise ValueError('Unknown record creation outcome')
+        self.api.request('git/refs/' + self.path(kind, key), {'sha': commit['sha']}, method='PATCH')
         if self.read(kind, key) != payload:
             raise ValueError('Unknown record readback; no side effect is authorized')
         return payload
