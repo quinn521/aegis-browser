@@ -28,7 +28,7 @@ Subject: [PATCH] feat(access-android): add A-3 site controls, WebUI
  20 files changed, 1518 insertions(+), 88 deletions(-)
 
 diff --git a/chrome/browser/aegis/BUILD.gn b/chrome/browser/aegis/BUILD.gn
-index 1d7bbde..ef01ee4 100644
+index 1d7bbde29f32890fb9dea0d0e9ce23bba84c6a98..ef01ee4978664665d605a923b0ea5ea9a2247bb3 100644
 --- a/chrome/browser/aegis/BUILD.gn
 +++ b/chrome/browser/aegis/BUILD.gn
 @@ -304,9 +304,12 @@ source_set("aegis") {
@@ -54,7 +54,7 @@ index 1d7bbde..ef01ee4 100644
      ]
      sources += [
 diff --git a/chrome/browser/aegis/access/BUILD.gn b/chrome/browser/aegis/access/BUILD.gn
-index 57ebc56..2937b31 100644
+index 57ebc5622ae6bf54c912edd3dac9ad4627e3181c..2937b31f13f6f5544f4a7870b7e5b7e65ef238a6 100644
 --- a/chrome/browser/aegis/access/BUILD.gn
 +++ b/chrome/browser/aegis/access/BUILD.gn
 @@ -487,6 +487,12 @@ source_set("access_proxying_url_loader_factory") {
@@ -152,7 +152,7 @@ index 57ebc56..2937b31 100644
  
  source_set("access_options_service") {
 diff --git a/chrome/browser/aegis/access/access_account_node_source.cc b/chrome/browser/aegis/access/access_account_node_source.cc
-index 9c4944a..737ba96 100644
+index 9c4944a9ecb1abfc6a4847480aad9dcb938149c0..737ba96c3140058a4858da752556cd0aa9203dec 100644
 --- a/chrome/browser/aegis/access/access_account_node_source.cc
 +++ b/chrome/browser/aegis/access/access_account_node_source.cc
 @@ -5,6 +5,7 @@
@@ -452,7 +452,7 @@ index 9c4944a..737ba96 100644
  
  void AccessAccountNodeSource::ScheduleHealthProbe(base::TimeDelta delay) {
 diff --git a/chrome/browser/aegis/access/access_account_node_source.h b/chrome/browser/aegis/access/access_account_node_source.h
-index 865ee5f..65ea807 100644
+index 865ee5f6db2a666173acb3d7c4b4a36aa26b7ef8..65ea80745c7bcfadabcbd70a3d2f262779804181 100644
 --- a/chrome/browser/aegis/access/access_account_node_source.h
 +++ b/chrome/browser/aegis/access/access_account_node_source.h
 @@ -110,6 +110,7 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
@@ -521,7 +521,7 @@ index 865ee5f..65ea807 100644
    base::WeakPtrFactory<AccessAccountNodeSource> weak_factory_{this};
  };
 diff --git a/chrome/browser/aegis/access/access_account_node_source_unittest.cc b/chrome/browser/aegis/access/access_account_node_source_unittest.cc
-index d5a1efa..4e56b45 100644
+index d5a1efa3c1059a0ad5971a8dcf1403dc50367b2a..4e56b45f633f7b08c027205e8e792b34f0c40c02 100644
 --- a/chrome/browser/aegis/access/access_account_node_source_unittest.cc
 +++ b/chrome/browser/aegis/access/access_account_node_source_unittest.cc
 @@ -1716,6 +1716,85 @@ TEST_F(AccessAccountNodeSourceTest,
@@ -611,7 +611,7 @@ index d5a1efa..4e56b45 100644
  
  }  // namespace
 diff --git a/chrome/browser/aegis/access/access_network_context_transport.cc b/chrome/browser/aegis/access/access_network_context_transport.cc
-index 4db24c9..db36ca0 100644
+index 4db24c9d38db4c13e4aff84c31fc3bcaa9c4b4c7..db36ca0626747904766e8d16394b8ef143f5e9cf 100644
 --- a/chrome/browser/aegis/access/access_network_context_transport.cc
 +++ b/chrome/browser/aegis/access/access_network_context_transport.cc
 @@ -375,8 +375,10 @@ void AddBypassDomainAndSubdomains(net::ProxyHostMatchingRules& rules,
@@ -646,7 +646,7 @@ index 4db24c9..db36ca0 100644
      return config;
    }
 diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
-index 3849d33..e8bef2f 100644
+index 3849d33570a2aa4f0f63445adc8e2cbcac69002a..e8bef2f81eda74aad9ecb0a797a76fb6007ddc42 100644
 --- a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
 +++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
 @@ -26,6 +26,10 @@
@@ -703,7 +703,7 @@ index 3849d33..e8bef2f 100644
    }
  
 diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.cc b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
-index b267211..f8d1de4 100644
+index b26721133125f828917d790178dff2305729407c..f8d1de4a535608d3ba864ab29018717b1425cc43 100644
 --- a/chrome/browser/aegis/access/access_website_acceleration_controller.cc
 +++ b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
 @@ -13,16 +13,27 @@
@@ -1574,7 +1574,7 @@ index b267211..f8d1de4 100644
    return snap;
  }
 diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.h b/chrome/browser/aegis/access/access_website_acceleration_controller.h
-index 0f03dea..66b6123 100644
+index 0f03dea1130d59e924843dd807470c66f1e87341..66b61236de24fba987b1bb12073b1b7ff34e7d91 100644
 --- a/chrome/browser/aegis/access/access_website_acceleration_controller.h
 +++ b/chrome/browser/aegis/access/access_website_acceleration_controller.h
 @@ -25,6 +25,7 @@
@@ -1664,7 +1664,7 @@ index 0f03dea..66b6123 100644
    base::WeakPtrFactory<AccessWebsiteAccelerationController> weak_factory_{this};
  };
 diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
-index 44c4c7e..6102420 100644
+index 44c4c7e3b9eaf9f3827322e5c0555c19c69f69c9..6102420f06940874a89119767afd3d54febaf69c 100644
 --- a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
 +++ b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
 @@ -11,21 +11,26 @@
@@ -2130,7 +2130,7 @@ index 44c4c7e..6102420 100644
  }  // namespace
  }  // namespace aegis::access
 diff --git a/chrome/browser/aegis/aegis_service.cc b/chrome/browser/aegis/aegis_service.cc
-index 1576af7..7f517aa 100644
+index 1576af71316b1f4888a8caabf0335d2ad0654980..7f517aad45aa3660eb027de56a8d8f3b2fee02a4 100644
 --- a/chrome/browser/aegis/aegis_service.cc
 +++ b/chrome/browser/aegis/aegis_service.cc
 @@ -35,6 +35,7 @@
@@ -2150,7 +2150,7 @@ index 1576af7..7f517aa 100644
    }
  #endif
 diff --git a/chrome/browser/resources/aegis/account_proxy.js b/chrome/browser/resources/aegis/account_proxy.js
-index 263069d..67f4b13 100644
+index 263069dc2a1ef70375a8ab63eef7db4378a1b265..67f4b130d6982eb738dea9fbb4f44cc96c679391 100644
 --- a/chrome/browser/resources/aegis/account_proxy.js
 +++ b/chrome/browser/resources/aegis/account_proxy.js
 @@ -664,7 +664,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
@@ -2181,7 +2181,7 @@ index 263069d..67f4b13 100644
    void refresh();
  }
 diff --git a/chrome/browser/resources/aegis/aegis.css b/chrome/browser/resources/aegis/aegis.css
-index f206b91..ac69483 100644
+index f206b91bf98d3e26fb427ee858d954c962d97baf..ac69483704f2676cb66f22db5828b6435d6fc294 100644
 --- a/chrome/browser/resources/aegis/aegis.css
 +++ b/chrome/browser/resources/aegis/aegis.css
 @@ -1161,3 +1161,51 @@ body[data-workspace] .workspace-links a {
@@ -2237,7 +2237,7 @@ index f206b91..ac69483 100644
 +  margin: 10px 0 0;
 +}
 diff --git a/chrome/browser/resources/aegis/aegis.html b/chrome/browser/resources/aegis/aegis.html
-index 4657a4e..8e101f6 100644
+index 4657a4e0a4f99d087785d92fa821bf8a13b08a76..8e101f644559972a0abeaa5839be91339586e3b9 100644
 --- a/chrome/browser/resources/aegis/aegis.html
 +++ b/chrome/browser/resources/aegis/aegis.html
 @@ -48,6 +48,17 @@
@@ -2259,7 +2259,7 @@ index 4657a4e..8e101f6 100644
        <section class="overview" aria-labelledby="overview-title">
          <div class="health">
 diff --git a/chrome/browser/resources/aegis/mobile_settings.ts b/chrome/browser/resources/aegis/mobile_settings.ts
-index 8fc5a92..8bcd26f 100644
+index 8fc5a9204eb113909b2b64d0f68193c0867febe7..8bcd26fc548997cfa85d76b7425f4b0f595b9bb0 100644
 --- a/chrome/browser/resources/aegis/mobile_settings.ts
 +++ b/chrome/browser/resources/aegis/mobile_settings.ts
 @@ -21,8 +21,8 @@ export function initializeMobileSettings(
@@ -2274,7 +2274,7 @@ index 8fc5a92..8bcd26f 100644
      }] : []),
      {id: 'privacy', title: text('隐私与防护', 'Privacy and protection', '隱私與防護'),
 diff --git a/chrome/browser/ui/android/strings/android_chrome_strings.grd b/chrome/browser/ui/android/strings/android_chrome_strings.grd
-index 24fdad3..a26d250 100644
+index 24fdad3c7df6bcd118543cb8d03443651b61d7f8..a26d250f62449e27ae0841925ef9fb2b27a11934 100644
 --- a/chrome/browser/ui/android/strings/android_chrome_strings.grd
 +++ b/chrome/browser/ui/android/strings/android_chrome_strings.grd
 @@ -4584,6 +4584,72 @@ To change this setting, <ph name="BEGIN_LINK">BEGIN_LINK</ph>delete the Chrome d
@@ -2351,7 +2351,7 @@ index 24fdad3..a26d250 100644
          Customize new tab page
        </message>
 diff --git a/chrome/browser/ui/android/strings/translations/android_chrome_strings_zh-CN.xtb b/chrome/browser/ui/android/strings/translations/android_chrome_strings_zh-CN.xtb
-index ca8ab1f..c9a88ea 100644
+index ca8ab1f9f59cfb3111060bcec42000cedeb55928..c9a88ea57438667f226c6ceca2d7659ef325103f 100644
 --- a/chrome/browser/ui/android/strings/translations/android_chrome_strings_zh-CN.xtb
 +++ b/chrome/browser/ui/android/strings/translations/android_chrome_strings_zh-CN.xtb
 @@ -2206,4 +2206,26 @@
@@ -2382,7 +2382,7 @@ index ca8ab1f..c9a88ea 100644
 +<translation id="8678754806175109419">请先在设置中登录 Aegis Link 账号，再为当前站点启用连接服务。</translation>
  </translationbundle>
 diff --git a/chrome/browser/ui/android/strings/translations/android_chrome_strings_zh-TW.xtb b/chrome/browser/ui/android/strings/translations/android_chrome_strings_zh-TW.xtb
-index 2a67865..8c41ebc 100644
+index 2a678652d315b714fae0df791c2c301489925f50..8c41ebc3815597db181ad7b04e8ba35f49df09ce 100644
 --- a/chrome/browser/ui/android/strings/translations/android_chrome_strings_zh-TW.xtb
 +++ b/chrome/browser/ui/android/strings/translations/android_chrome_strings_zh-TW.xtb
 @@ -2208,4 +2208,26 @@
@@ -2413,7 +2413,7 @@ index 2a67865..8c41ebc 100644
 +<translation id="8678754806175109419">請先在設定中登入 Aegis Link 帳號，再為目前網站啟用連線服務。</translation>
  </translationbundle>
 diff --git a/chrome/browser/ui/webui/aegis/BUILD.gn b/chrome/browser/ui/webui/aegis/BUILD.gn
-index 092dcb2..e143aa7 100644
+index 092dcb2768d8304fd2a50782d8bd24a4be3da9bf..e143aa758eee3c6ef7234722a8b907e549530500 100644
 --- a/chrome/browser/ui/webui/aegis/BUILD.gn
 +++ b/chrome/browser/ui/webui/aegis/BUILD.gn
 @@ -208,6 +208,12 @@ source_set("aegis") {
@@ -2430,7 +2430,7 @@ index 092dcb2..e143aa7 100644
      deps += [ ":link_subscription" ]
    }
 diff --git a/chrome/browser/ui/webui/aegis/link_account_handler.cc b/chrome/browser/ui/webui/aegis/link_account_handler.cc
-index eb70ec3..0f0e9c0 100644
+index eb70ec3bd97a1b58fdf870eb53cfcba53ddb6f0b..0f0e9c00aafea26099c78198e86b662252b243db 100644
 --- a/chrome/browser/ui/webui/aegis/link_account_handler.cc
 +++ b/chrome/browser/ui/webui/aegis/link_account_handler.cc
 @@ -39,7 +39,7 @@
