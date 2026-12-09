@@ -1,4 +1,4 @@
-From eb0453259962256df4341ec22d9b7d7e5a142856 Mon Sep 17 00:00:00 2001
+From b46255318da16326fa1d8c7faaecca5a0d2645b6 Mon Sep 17 00:00:00 2001
 From: Aegis Authors <noreply@gcsa.com>
 Date: Wed, 9 Dec 2026 19:27:55 +0800
 Subject: [PATCH] feat(access-android): add A-3 manual/global controls, Page
@@ -7239,7 +7239,7 @@ index 20a0aa326fbec400704f347696dc2b46850ac73c..604cb08eb78bc2e5a25cb152f053e72a
 +  margin: 10px 0 0;
 +}
 diff --git a/chrome/browser/resources/aegis/aegis.html b/chrome/browser/resources/aegis/aegis.html
-index d2737c7ce28feef9d19301cfc3935774706ef3c4..5815814e90a84a8f5f4315efca30371ca336b0fe 100644
+index d2737c7ce28feef9d19301cfc3935774706ef3c4..11049e9261824be93c89504852b51238940440a9 100644
 --- a/chrome/browser/resources/aegis/aegis.html
 +++ b/chrome/browser/resources/aegis/aegis.html
 @@ -35,6 +35,17 @@
@@ -7249,7 +7249,7 @@ index d2737c7ce28feef9d19301cfc3935774706ef3c4..5815814e90a84a8f5f4315efca30371c
 +        <div id="websiteAcceleration" class="accel-panel" hidden>
 +          <div class="accel-field">
 +            <label for="accelMode" id="accelModeLabel"></label>
-+            <select id="accelMode"></select>
++            <select class="aegis-select" id="accelMode"></select>
 +          </div>
 +          <p class="meta accel-state" id="accelState" role="status"></p>
 +          <div class="actions accel-actions">
