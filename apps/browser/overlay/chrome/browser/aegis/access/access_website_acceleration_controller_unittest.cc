@@ -696,16 +696,13 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
   const base::DictValue result = controller_->HandleWebUiAction(switch_req);
   environment_.RunUntilIdle();
   EXPECT_EQ(controller_->EffectiveMode(), WebsiteAccelerationMode::kManual);
-  EXPECT_EQ(result.FindString("effectiveMode")
-                ? *result.FindString("effectiveMode")
-                : "",
+  EXPECT_EQ(result.FindString("mode") ? *result.FindString("mode") : "",
             "manual");
   EXPECT_FALSE(
       controller_->SnapshotForCommittedUrl(GURL("https://wikipedia.org/"))
           .global_evaluation.fail_closed);
-  EXPECT_TRUE(proxy_config_client_->last_config()->rules.reverse_bypass);
-  EXPECT_TRUE(
-      proxy_config_client_->last_config()->rules.bypass_rules.rules().empty());
+  EXPECT_EQ(proxy_config_client_->last_config()->rules.type,
+            net::ProxyConfig::ProxyRules::Type::EMPTY);
 }
 
 TEST_F(AccessWebsiteAccelerationControllerTest,
@@ -822,6 +819,90 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
   EXPECT_FALSE(retry_fail.Get());
   EXPECT_FALSE(
       controller_->IsAcceleratedSite(AccessSiteHost{"rollback-site.org"}));
+}
+
+TEST_F(AccessWebsiteAccelerationControllerTest,
+       AndroidSetSiteChoiceWaitsForLiveActivationBeforeReloadCallback) {
+  using aegis_access::WebsiteSiteRouteChoice;
+
+  class DeferredActivationCore final
+      : public AccessAccountNodeSource::CoreAdapter {
+   public:
+    explicit DeferredActivationCore(
+        base::OnceCallback<void(bool)>* activate_cb_out)
+        : activate_cb_out_(activate_cb_out) {}
+    ~DeferredActivationCore() override = default;
+
+    bool RequiresPostRegistrationActivation() const override { return true; }
+
+    void Prepare(
+        base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
+      std::move(completion)
+          .Run({.ready = true,
+                .port = 23999,
+                .registration_id = "reg-deferred-23999",
+                .local_credentials =
+                    net::AuthCredentials(u"deferred-user", u"deferred-secret"),
+                .transport = aegis_access::RegisteredProxyTransport::kHttp});
+    }
+
+    void Activate(base::TimeDelta,
+                  base::OnceCallback<void(bool)> completion) override {
+      *activate_cb_out_ = std::move(completion);
+    }
+
+    void Verify(
+        base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
+      Prepare(std::move(completion));
+    }
+
+    void Stop(base::OnceClosure completion) override {
+      std::move(completion).Run();
+    }
+
+    void SetStoppedCallback(
+        base::RepeatingCallback<void(std::string)>) override {}
+
+   private:
+    raw_ptr<base::OnceCallback<void(bool)>> activate_cb_out_;
+  };
+
+  base::OnceCallback<void(bool)> pending_activate;
+  source_->SetCoreFactoryForTesting(base::BindRepeating(
+      [](base::OnceCallback<void(bool)>* out, scoped_refptr<AccessCoreLogStore>,
+         const std::string&)
+          -> std::unique_ptr<AccessAccountNodeSource::CoreAdapter> {
+        return std::make_unique<DeferredActivationCore>(out);
+      },
+      &pending_activate));
+
+  aegis::link::SetAccountCoreSession(profile_.get(), "acct-deferred");
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-deferred",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {MakeNode("hk01", "hk1.example.com")}});
+  environment_.RunUntilIdle();
+
+  // First per-site acceleration must NOT invoke reload callback on the
+  // 127.0.0.1:1 fail-closed fence ACK while core activation is still pending.
+  bool reloaded = false;
+  ASSERT_TRUE(controller_->SetSiteChoice(
+      AccessSiteHost{"first-site.example"},
+      WebsiteSiteRouteChoice::kUseService,
+      base::BindOnce([](bool* flag) { *flag = true; }, &reloaded)));
+  environment_.RunUntilIdle();
+  EXPECT_FALSE(reloaded);
+  ASSERT_TRUE(pending_activate);
+
+  // Once Stage 3b activation finishes, reload callback fires and status is ready.
+  std::move(pending_activate).Run(true);
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(reloaded);
+  const auto snap =
+      controller_->SnapshotForCommittedUrl(GURL("https://first-site.example/"));
+  EXPECT_EQ(snap.account_service_status, "ready");
 }
 #endif  // !BUILDFLAG(IS_ANDROID)
 

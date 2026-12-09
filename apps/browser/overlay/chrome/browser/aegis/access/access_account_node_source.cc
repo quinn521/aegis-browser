@@ -455,28 +455,25 @@ void AccessAccountNodeSource::EnsureAndroidAccountRouteReady(
       transport
           ? transport->OwnerForPartition(AccessChannelForCurrentBuild(), {})
           : std::nullopt;
-  if (!IsAdmittedForProfile(profile_) || scheduler_.account_id().empty() ||
-      !transport || !owner || !transport->OwnsConfiguredPartition(*owner)) {
+  if (destroying_ || !IsAdmittedForProfile(profile_) ||
+      scheduler_.account_id().empty() || !transport || !owner ||
+      !transport->OwnsConfiguredPartition(*owner)) {
     std::move(completion).Run(false);
     return;
   }
   continuous_demand_ = true;
-  EnsureReadyForRequest(
-      *owner,
-      base::BindOnce(&AccessAccountNodeSource::OnAndroidRouteReadyForPublish,
-                     weak_factory_.GetWeakPtr(), std::move(completion)));
-}
-
-void AccessAccountNodeSource::OnAndroidRouteReadyForPublish(
-    base::OnceCallback<void(bool)> completion,
-    bool ready) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!ready || destroying_) {
-    std::move(completion).Run(false);
+  ReconcileLeaseAfterSuspendOrClockAdvance();
+  if (CurrentReadyEndpoint().has_value()) {
+    ReconcileAndroidSiteAndModeConfig(/*enterprise_proxy_managed=*/false,
+                                      std::move(completion));
     return;
   }
-  ReconcileAndroidSiteAndModeConfig(/*enterprise_proxy_managed=*/false,
-                                    std::move(completion));
+  if (preparing_ && lease_controller_) {
+    android_config_republish_pending_ = true;
+    android_republish_waiters_.push_back(std::move(completion));
+    return;
+  }
+  EnsureReadyForRequest(*owner, std::move(completion));
 }
 #endif
 
@@ -1549,6 +1546,10 @@ void AccessAccountNodeSource::CompleteCoreReady(uint64_t epoch,
       android_config_republish_pending_ = false;
       auto republish_callbacks = std::move(android_republish_waiters_);
       android_republish_waiters_.clear();
+      for (auto& cb : request_waiters_) {
+        republish_callbacks.push_back(std::move(cb));
+      }
+      request_waiters_.clear();
       ReconcileAndroidSiteAndModeConfig(
           /*enterprise_proxy_managed=*/false,
           base::BindOnce(
@@ -1559,6 +1560,7 @@ void AccessAccountNodeSource::CompleteCoreReady(uint64_t epoch,
                 }
               },
               std::move(republish_callbacks)));
+      return;
     }
 #endif
     auto req_callbacks = std::move(request_waiters_);

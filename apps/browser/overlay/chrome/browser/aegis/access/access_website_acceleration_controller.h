@@ -314,6 +314,10 @@ class AccessWebsiteAccelerationController
 #endif
   bool updating_prefs_internally_ = false;
   bool partition_config_acknowledged_ = true;
+#if BUILDFLAG(IS_ANDROID)
+  bool partition_reconcile_in_flight_ = false;
+  bool pending_global_ready_reload_ = false;
+#endif
   bool has_active_partition_config_ = false;
   bool skipped_unsafe_reload_ = false;
   uint64_t partition_publication_id_ = 0;

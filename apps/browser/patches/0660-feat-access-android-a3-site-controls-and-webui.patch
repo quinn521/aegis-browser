@@ -1,4 +1,4 @@
-From aa4df1bd43767e63932f57d67170f4de12f6aad4 Mon Sep 17 00:00:00 2001
+From 27bbd9a57553f4da6a6a162f03668d590901cb4d Mon Sep 17 00:00:00 2001
 From: Aegis Authors <noreply@gcsa.com>
 Date: Wed, 9 Dec 2026 19:27:54 +0800
 Subject: [PATCH] feat(access-android): add A-3 site controls, WebUI
@@ -7,28 +7,28 @@ Subject: [PATCH] feat(access-android): add A-3 site controls, WebUI
 ---
  chrome/browser/aegis/BUILD.gn                 |   6 +-
  chrome/browser/aegis/access/BUILD.gn          |  54 +-
- .../access/access_account_node_source.cc      | 195 ++++++-
- .../aegis/access/access_account_node_source.h |  27 +-
- .../access_account_node_source_unittest.cc    |  76 +++
+ .../access/access_account_node_source.cc      | 197 +++++-
+ .../aegis/access/access_account_node_source.h |  23 +-
+ .../access_account_node_source_unittest.cc    |  79 +++
  .../access_network_context_transport.cc       |  10 +-
  .../access_proxying_url_loader_factory.cc     |  39 +-
- .../access_website_acceleration_controller.cc | 495 ++++++++++++++++--
- .../access_website_acceleration_controller.h  |  32 +-
- ...ebsite_acceleration_controller_unittest.cc | 314 ++++++++++-
+ .../access_website_acceleration_controller.cc | 567 ++++++++++++++++--
+ .../access_website_acceleration_controller.h  |  36 +-
+ ...ebsite_acceleration_controller_unittest.cc | 395 +++++++++++-
  chrome/browser/aegis/aegis_service.cc         |   2 +
- .../browser/resources/aegis/account_proxy.js  |   2 +-
+ .../browser/resources/aegis/account_proxy.js  |   5 +-
  chrome/browser/resources/aegis/aegis.css      |  48 ++
  chrome/browser/resources/aegis/aegis.html     |  11 +
  .../resources/aegis/mobile_settings.ts        |   4 +-
- .../strings/android_chrome_strings.grd        |  66 +++
+ .../strings/android_chrome_strings.grd        |  66 ++
  .../android_chrome_strings_zh-CN.xtb          |  22 +
  .../android_chrome_strings_zh-TW.xtb          |  22 +
  chrome/browser/ui/webui/aegis/BUILD.gn        |   6 +
  .../ui/webui/aegis/link_account_handler.cc    |  14 +-
- 20 files changed, 1358 insertions(+), 87 deletions(-)
+ 20 files changed, 1518 insertions(+), 88 deletions(-)
 
 diff --git a/chrome/browser/aegis/BUILD.gn b/chrome/browser/aegis/BUILD.gn
-index 1d7bbde29f32890fb9dea0d0e9ce23bba84c6a98..ef01ee4978664665d605a923b0ea5ea9a2247bb3 100644
+index 1d7bbde..ef01ee4 100644
 --- a/chrome/browser/aegis/BUILD.gn
 +++ b/chrome/browser/aegis/BUILD.gn
 @@ -304,9 +304,12 @@ source_set("aegis") {
@@ -54,7 +54,7 @@ index 1d7bbde29f32890fb9dea0d0e9ce23bba84c6a98..ef01ee4978664665d605a923b0ea5ea9
      ]
      sources += [
 diff --git a/chrome/browser/aegis/access/BUILD.gn b/chrome/browser/aegis/access/BUILD.gn
-index 57ebc5622ae6bf54c912edd3dac9ad4627e3181c..2937b31f13f6f5544f4a7870b7e5b7e65ef238a6 100644
+index 57ebc56..2937b31 100644
 --- a/chrome/browser/aegis/access/BUILD.gn
 +++ b/chrome/browser/aegis/access/BUILD.gn
 @@ -487,6 +487,12 @@ source_set("access_proxying_url_loader_factory") {
@@ -152,7 +152,7 @@ index 57ebc5622ae6bf54c912edd3dac9ad4627e3181c..2937b31f13f6f5544f4a7870b7e5b7e6
  
  source_set("access_options_service") {
 diff --git a/chrome/browser/aegis/access/access_account_node_source.cc b/chrome/browser/aegis/access/access_account_node_source.cc
-index 9c4944a9ecb1abfc6a4847480aad9dcb938149c0..9f3bb125325121357bf3926f1d25539be84a4225 100644
+index 9c4944a..737ba96 100644
 --- a/chrome/browser/aegis/access/access_account_node_source.cc
 +++ b/chrome/browser/aegis/access/access_account_node_source.cc
 @@ -5,6 +5,7 @@
@@ -163,7 +163,7 @@ index 9c4944a9ecb1abfc6a4847480aad9dcb938149c0..9f3bb125325121357bf3926f1d25539b
  #include "base/check.h"
  #include "base/functional/bind.h"
  #include "base/functional/callback_helpers.h"
-@@ -357,6 +358,128 @@ void AccessAccountNodeSource::SetContinuousDemand(bool active) {
+@@ -357,6 +358,125 @@ void AccessAccountNodeSource::SetContinuousDemand(bool active) {
    }
  }
  
@@ -264,35 +264,32 @@ index 9c4944a9ecb1abfc6a4847480aad9dcb938149c0..9f3bb125325121357bf3926f1d25539b
 +      transport
 +          ? transport->OwnerForPartition(AccessChannelForCurrentBuild(), {})
 +          : std::nullopt;
-+  if (!IsAdmittedForProfile(profile_) || scheduler_.account_id().empty() ||
-+      !transport || !owner || !transport->OwnsConfiguredPartition(*owner)) {
++  if (destroying_ || !IsAdmittedForProfile(profile_) ||
++      scheduler_.account_id().empty() || !transport || !owner ||
++      !transport->OwnsConfiguredPartition(*owner)) {
 +    std::move(completion).Run(false);
 +    return;
 +  }
 +  continuous_demand_ = true;
-+  EnsureReadyForRequest(
-+      *owner,
-+      base::BindOnce(&AccessAccountNodeSource::OnAndroidRouteReadyForPublish,
-+                     weak_factory_.GetWeakPtr(), std::move(completion)));
-+}
-+
-+void AccessAccountNodeSource::OnAndroidRouteReadyForPublish(
-+    base::OnceCallback<void(bool)> completion,
-+    bool ready) {
-+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-+  if (!ready || destroying_) {
-+    std::move(completion).Run(false);
++  ReconcileLeaseAfterSuspendOrClockAdvance();
++  if (CurrentReadyEndpoint().has_value()) {
++    ReconcileAndroidSiteAndModeConfig(/*enterprise_proxy_managed=*/false,
++                                      std::move(completion));
 +    return;
 +  }
-+  ReconcileAndroidSiteAndModeConfig(/*enterprise_proxy_managed=*/false,
-+                                    std::move(completion));
++  if (preparing_ && lease_controller_) {
++    android_config_republish_pending_ = true;
++    android_republish_waiters_.push_back(std::move(completion));
++    return;
++  }
++  EnsureReadyForRequest(*owner, std::move(completion));
 +}
 +#endif
 +
  bool AccessAccountNodeSource::HasAcknowledgedEndpoint(
      const aegis_access::OwnershipKey& owner,
      const aegis_access::GenerationTuple& common) const {
-@@ -490,6 +613,7 @@ void AccessAccountNodeSource::ApplyTransition(
+@@ -490,6 +610,7 @@ void AccessAccountNodeSource::ApplyTransition(
      const aegis_access::AccountNodeScheduleTransition& transition,
      bool had_active_demand,
      bool explicit_session_revoked) {
@@ -300,7 +297,7 @@ index 9c4944a9ecb1abfc6a4847480aad9dcb938149c0..9f3bb125325121357bf3926f1d25539b
    using Action = aegis_access::AccountNodeScheduleAction;
    if (transition.action == Action::kIgnoreStale ||
        transition.action == Action::kKeepActive) {
-@@ -657,7 +781,8 @@ void AccessAccountNodeSource::CommitAccountIdentityIfNeeded(
+@@ -657,7 +778,8 @@ void AccessAccountNodeSource::CommitAccountIdentityIfNeeded(
  
  void AccessAccountNodeSource::FenceAndRetireCurrentCore(
      bool publish_unavailable,
@@ -310,7 +307,7 @@ index 9c4944a9ecb1abfc6a4847480aad9dcb938149c0..9f3bb125325121357bf3926f1d25539b
    ++core_attempt_id_;
    CancelPendingSeamlessRenewal();
    lease_renewal_timer_.Stop();
-@@ -667,6 +792,12 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
+@@ -667,6 +789,12 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
    preparing_ = false;
    core_ready_ = false;
    health_probe_in_flight_ = false;
@@ -323,7 +320,7 @@ index 9c4944a9ecb1abfc6a4847480aad9dcb938149c0..9f3bb125325121357bf3926f1d25539b
  
    auto verify_callbacks = std::move(verify_waiters_);
    verify_waiters_.clear();
-@@ -700,14 +831,25 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
+@@ -700,14 +828,25 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
    if (!retiring) {
      if (transport && clear_loopback_subscription) {
  #if BUILDFLAG(IS_ANDROID)
@@ -352,7 +349,7 @@ index 9c4944a9ecb1abfc6a4847480aad9dcb938149c0..9f3bb125325121357bf3926f1d25539b
      return;
    }
  
-@@ -732,12 +874,14 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
+@@ -732,12 +871,14 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
            base::BindOnce(
                &AccessAccountNodeSource::DestroyRetiringCoreAfterRemovalAck,
                weak_factory_.GetWeakPtr(), std::move(retiring),
@@ -370,7 +367,7 @@ index 9c4944a9ecb1abfc6a4847480aad9dcb938149c0..9f3bb125325121357bf3926f1d25539b
      }
      if (retiring_lease) {
        retiring_lease->ConfirmNetworkServicePortRemoved();
-@@ -750,7 +894,12 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
+@@ -750,7 +891,12 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
    }
  
    if (publish_unavailable && transport && bound_owner_) {
@@ -384,7 +381,7 @@ index 9c4944a9ecb1abfc6a4847480aad9dcb938149c0..9f3bb125325121357bf3926f1d25539b
    }
  }
  
-@@ -824,6 +973,7 @@ void AccessAccountNodeSource::DestroyRetiringCoreAfterRemovalAck(
+@@ -824,6 +970,7 @@ void AccessAccountNodeSource::DestroyRetiringCoreAfterRemovalAck(
      std::unique_ptr<CoreAdapter> retiring,
      std::unique_ptr<aegis_access::AndroidLoopbackLeaseController> lease,
      bool fence_loopback,
@@ -392,7 +389,7 @@ index 9c4944a9ecb1abfc6a4847480aad9dcb938149c0..9f3bb125325121357bf3926f1d25539b
      bool acked) {
    auto* transport = (self && !self->destroying_)
                          ? AccessNetworkContextTransport::Get(self->profile_)
-@@ -845,6 +995,9 @@ void AccessAccountNodeSource::DestroyRetiringCoreAfterRemovalAck(
+@@ -845,6 +992,9 @@ void AccessAccountNodeSource::DestroyRetiringCoreAfterRemovalAck(
            base::BindOnce(&AccessAccountNodeSource::OnRetainedCoresRemovalAck,
                           self));
      }
@@ -402,7 +399,7 @@ index 9c4944a9ecb1abfc6a4847480aad9dcb938149c0..9f3bb125325121357bf3926f1d25539b
      return;
    }
    if (lease) {
-@@ -859,6 +1012,9 @@ void AccessAccountNodeSource::DestroyRetiringCoreAfterRemovalAck(
+@@ -859,6 +1009,9 @@ void AccessAccountNodeSource::DestroyRetiringCoreAfterRemovalAck(
    if (self && (acked || self->destroying_ || !live_contexts_remain)) {
      self->DrainRetainedRetiringCores();
    }
@@ -412,7 +409,7 @@ index 9c4944a9ecb1abfc6a4847480aad9dcb938149c0..9f3bb125325121357bf3926f1d25539b
  }
  
  void AccessAccountNodeSource::EnsureReadyForPublication(
-@@ -1388,6 +1544,23 @@ void AccessAccountNodeSource::CompleteCoreReady(uint64_t epoch,
+@@ -1388,6 +1541,28 @@ void AccessAccountNodeSource::CompleteCoreReady(uint64_t epoch,
    }
  
    if (core_ && core_->RequiresPostRegistrationActivation()) {
@@ -421,6 +418,10 @@ index 9c4944a9ecb1abfc6a4847480aad9dcb938149c0..9f3bb125325121357bf3926f1d25539b
 +      android_config_republish_pending_ = false;
 +      auto republish_callbacks = std::move(android_republish_waiters_);
 +      android_republish_waiters_.clear();
++      for (auto& cb : request_waiters_) {
++        republish_callbacks.push_back(std::move(cb));
++      }
++      request_waiters_.clear();
 +      ReconcileAndroidSiteAndModeConfig(
 +          /*enterprise_proxy_managed=*/false,
 +          base::BindOnce(
@@ -431,12 +432,13 @@ index 9c4944a9ecb1abfc6a4847480aad9dcb938149c0..9f3bb125325121357bf3926f1d25539b
 +                }
 +              },
 +              std::move(republish_callbacks)));
++      return;
 +    }
 +#endif
      auto req_callbacks = std::move(request_waiters_);
      request_waiters_.clear();
      for (auto& callback : req_callbacks) {
-@@ -1771,6 +1944,12 @@ void AccessAccountNodeSource::SettleAllWaiters(
+@@ -1771,6 +1946,12 @@ void AccessAccountNodeSource::SettleAllWaiters(
    for (auto& callback : req_callbacks) {
      std::move(callback).Run(request_ready);
    }
@@ -450,7 +452,7 @@ index 9c4944a9ecb1abfc6a4847480aad9dcb938149c0..9f3bb125325121357bf3926f1d25539b
  
  void AccessAccountNodeSource::ScheduleHealthProbe(base::TimeDelta delay) {
 diff --git a/chrome/browser/aegis/access/access_account_node_source.h b/chrome/browser/aegis/access/access_account_node_source.h
-index 865ee5f6db2a666173acb3d7c4b4a36aa26b7ef8..bc6b236fb0e79af749103dcbb9c6350a36352ebd 100644
+index 865ee5f..65ea807 100644
 --- a/chrome/browser/aegis/access/access_account_node_source.h
 +++ b/chrome/browser/aegis/access/access_account_node_source.h
 @@ -110,6 +110,7 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
@@ -501,18 +503,7 @@ index 865ee5f6db2a666173acb3d7c4b4a36aa26b7ef8..bc6b236fb0e79af749103dcbb9c6350a
        bool acked);
    void StartPrepareSelectedNode();
    void StartSeamlessLeaseRenewal();
-@@ -232,6 +250,10 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
-                        uint64_t prep_network_epoch,
-                        AccessLocalCoreReady result,
-                        bool activated);
-+#if BUILDFLAG(IS_ANDROID)
-+  void OnAndroidRouteReadyForPublish(base::OnceCallback<void(bool)> completion,
-+                                     bool ready);
-+#endif
-   void CompleteCoreReady(uint64_t epoch,
-                          uint64_t attempt_id,
-                          AccessLocalCoreReady result);
-@@ -290,6 +312,8 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
+@@ -290,6 +308,8 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
    bool continuous_demand_ = false;
    bool rebind_demand_pending_ = false;
    bool health_probe_in_flight_ = false;
@@ -521,7 +512,7 @@ index 865ee5f6db2a666173acb3d7c4b4a36aa26b7ef8..bc6b236fb0e79af749103dcbb9c6350a
    bool destroying_ = false;
  
    base::TimeDelta steady_health_interval_ = base::Seconds(30);
-@@ -304,6 +328,7 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
+@@ -304,6 +324,7 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
        publication_waiters_;
    std::vector<base::OnceCallback<void(bool)>> request_waiters_;
    std::vector<base::OnceCallback<void(AccessLocalCoreReady)>> verify_waiters_;
@@ -530,10 +521,10 @@ index 865ee5f6db2a666173acb3d7c4b4a36aa26b7ef8..bc6b236fb0e79af749103dcbb9c6350a
    base::WeakPtrFactory<AccessAccountNodeSource> weak_factory_{this};
  };
 diff --git a/chrome/browser/aegis/access/access_account_node_source_unittest.cc b/chrome/browser/aegis/access/access_account_node_source_unittest.cc
-index d5a1efa3c1059a0ad5971a8dcf1403dc50367b2a..d4cdd45381fdd50d1e0424a3f99d223ec67f2d43 100644
+index d5a1efa..4e56b45 100644
 --- a/chrome/browser/aegis/access/access_account_node_source_unittest.cc
 +++ b/chrome/browser/aegis/access/access_account_node_source_unittest.cc
-@@ -1716,6 +1716,82 @@ TEST_F(AccessAccountNodeSourceTest,
+@@ -1716,6 +1716,85 @@ TEST_F(AccessAccountNodeSourceTest,
         .session_revoked = true});
    EXPECT_EQ(prefs->GetList(aegis::prefs::kWebsiteAcceleratedSites).size(), 1u);
  }
@@ -596,12 +587,14 @@ index d5a1efa3c1059a0ad5971a8dcf1403dc50367b2a..d4cdd45381fdd50d1e0424a3f99d223e
 +  EXPECT_EQ(client.updates.size(), 1u);
 +  EXPECT_FALSE(reconcile_done.IsReady());
 +
-+  // Flushing Stage 3a ACK activates the core and immediately triggers the
-+  // deferred republish with both sites.
++  // Flushing Stage 3a ACK activates the core and immediately triggers a single
++  // deferred republish containing both sites, keeping both `ready` and
++  // `reconcile_done` waiting until that merged republish is ACKed.
 +  client.FlushNextAck();
 +  environment_.RunUntilIdle();
-+  EXPECT_TRUE(ready.Get());
 +  EXPECT_TRUE(staged_launched_[0]->activated);
++  EXPECT_FALSE(ready.IsReady());
++  EXPECT_FALSE(reconcile_done.IsReady());
 +  ASSERT_EQ(client.updates.size(), 1u);
 +
 +  net::ProxyInfo second_route;
@@ -611,13 +604,14 @@ index d5a1efa3c1059a0ad5971a8dcf1403dc50367b2a..d4cdd45381fdd50d1e0424a3f99d223e
 +
 +  client.FlushNextAck();
 +  environment_.RunUntilIdle();
++  EXPECT_TRUE(ready.Get());
 +  EXPECT_TRUE(reconcile_done.Get());
 +}
  #endif
  
  }  // namespace
 diff --git a/chrome/browser/aegis/access/access_network_context_transport.cc b/chrome/browser/aegis/access/access_network_context_transport.cc
-index 4db24c9d38db4c13e4aff84c31fc3bcaa9c4b4c7..db36ca0626747904766e8d16394b8ef143f5e9cf 100644
+index 4db24c9..db36ca0 100644
 --- a/chrome/browser/aegis/access/access_network_context_transport.cc
 +++ b/chrome/browser/aegis/access/access_network_context_transport.cc
 @@ -375,8 +375,10 @@ void AddBypassDomainAndSubdomains(net::ProxyHostMatchingRules& rules,
@@ -652,7 +646,7 @@ index 4db24c9d38db4c13e4aff84c31fc3bcaa9c4b4c7..db36ca0626747904766e8d16394b8ef1
      return config;
    }
 diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
-index 3849d33570a2aa4f0f63445adc8e2cbcac69002a..e8bef2f81eda74aad9ecb0a797a76fb6007ddc42 100644
+index 3849d33..e8bef2f 100644
 --- a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
 +++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
 @@ -26,6 +26,10 @@
@@ -709,7 +703,7 @@ index 3849d33570a2aa4f0f63445adc8e2cbcac69002a..e8bef2f81eda74aad9ecb0a797a76fb6
    }
  
 diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.cc b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
-index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844d97809a9 100644
+index b267211..f8d1de4 100644
 --- a/chrome/browser/aegis/access/access_website_acceleration_controller.cc
 +++ b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
 @@ -13,16 +13,27 @@
@@ -870,18 +864,39 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
  }
  
  void AccessWebsiteAccelerationController::OnNodeSourceStateChanged(
-@@ -393,7 +451,10 @@ void AccessWebsiteAccelerationController::OnNodeSourceStateChanged(
+@@ -391,9 +449,31 @@ void AccessWebsiteAccelerationController::OnNodeSourceStateChanged(
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   if (purge_account_state) {
      PurgeAccountSiteOverrides();
++#if BUILDFLAG(IS_ANDROID)
++    pending_global_ready_reload_ = false;
++#endif
++  }
++#if BUILDFLAG(IS_ANDROID)
++  const auto* source = AccessAccountNodeSource::Get(profile_);
++  const bool android_core_ready =
++      source && source->is_ready() && source->CurrentReadyEndpoint().has_value();
++  if (android_core_ready && !partition_reconcile_in_flight_ &&
++      !partition_config_acknowledged_) {
++    partition_config_acknowledged_ = true;
    }
++#endif
    ++state_revision_;
 +  NotifyStateObservers();
-+#if !BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID)
++  if (pending_global_ready_reload_ && android_core_ready &&
++      !partition_reconcile_in_flight_ && !IsEnterpriseProxyManaged() &&
++      EffectiveMode() == aegis_access::WebsiteAccelerationMode::kGlobal) {
++    pending_global_ready_reload_ = false;
++    ReloadSafeTabsAfterModeChange();
++  }
++#else
    ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
 +#endif
  }
  
  void AccessWebsiteAccelerationController::OnPrefChanged() {
-@@ -401,8 +462,19 @@ void AccessWebsiteAccelerationController::OnPrefChanged() {
+@@ -401,8 +481,19 @@ void AccessWebsiteAccelerationController::OnPrefChanged() {
    if (updating_prefs_internally_) {
      return;
    }
@@ -901,7 +916,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
    ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
  }
  
-@@ -423,9 +495,14 @@ AccessWebsiteAccelerationController::ConfiguredMode() const {
+@@ -423,9 +514,14 @@ AccessWebsiteAccelerationController::ConfiguredMode() const {
  
  aegis_access::WebsiteAccelerationMode
  AccessWebsiteAccelerationController::EffectiveMode() const {
@@ -917,7 +932,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
  }
  
  bool AccessWebsiteAccelerationController::IsEnterpriseProxyManaged() const {
-@@ -890,7 +967,7 @@ void AccessWebsiteAccelerationController::StartAutomaticRegionLookupIfNeeded(
+@@ -890,7 +986,7 @@ void AccessWebsiteAccelerationController::StartAutomaticRegionLookupIfNeeded(
          trigger: "Enabling Automatic Website Acceleration with 'Follow current network' or clicking Re-detect."
          data: "Direct HTTPS GET without cookies, account identifiers, or browsing history."
          destination: OTHER
@@ -926,7 +941,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
        }
        policy {
          cookies_allowed: NO
-@@ -1484,6 +1561,13 @@ bool AccessWebsiteAccelerationController::SetMode(
+@@ -1484,6 +1580,13 @@ bool AccessWebsiteAccelerationController::SetMode(
      }
      return true;
    }
@@ -940,7 +955,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
    auto* prefs = profile_->GetPrefs();
    if (!prefs ||
        !prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)) {
-@@ -1495,7 +1579,9 @@ bool AccessWebsiteAccelerationController::SetMode(
+@@ -1495,7 +1598,9 @@ bool AccessWebsiteAccelerationController::SetMode(
    const auto previous = ConfiguredMode();
    skipped_unsafe_reload_ = false;
    if (previous == mode) {
@@ -950,18 +965,30 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
      ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false,
                              std::move(completion));
      return true;
-@@ -1507,7 +1593,10 @@ bool AccessWebsiteAccelerationController::SetMode(
+@@ -1507,9 +1612,22 @@ bool AccessWebsiteAccelerationController::SetMode(
          std::string(aegis_access::WebsiteAccelerationModeToString(mode)));
    }
    ++state_revision_;
 +  NotifyStateObservers();
-+#if !BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID)
++  const auto* source = AccessAccountNodeSource::Get(profile_);
++  const bool reload_on_ack =
++      mode != aegis_access::WebsiteAccelerationMode::kGlobal ||
++      (source && source->is_ready() &&
++       source->CurrentReadyEndpoint().has_value());
++  pending_global_ready_reload_ =
++      mode == aegis_access::WebsiteAccelerationMode::kGlobal && !reload_on_ack;
++  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/reload_on_ack,
++                          std::move(completion));
++#else
    StartAutomaticRegionLookupIfNeeded(/*force=*/false);
-+#endif
    ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true,
                            std::move(completion));
++#endif
    return true;
-@@ -1522,7 +1611,11 @@ void AccessWebsiteAccelerationController::SwitchToManualMode(
+ }
+ 
+@@ -1522,7 +1640,11 @@ void AccessWebsiteAccelerationController::SwitchToManualMode(
  std::set<std::string>
  AccessWebsiteAccelerationController::ReadOriginalConnectionSiteSet() const {
    if (profile_->IsOffTheRecord()) {
@@ -973,7 +1000,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
    }
    std::set<std::string> sites;
    const auto* prefs = profile_->GetPrefs();
-@@ -1564,6 +1657,149 @@ void AccessWebsiteAccelerationController::SaveRegularOriginalConnectionSites(
+@@ -1564,6 +1686,149 @@ void AccessWebsiteAccelerationController::SaveRegularOriginalConnectionSites(
                   std::move(list));
  }
  
@@ -1123,7 +1150,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
  std::vector<std::string>
  AccessWebsiteAccelerationController::OriginalConnectionSites() const {
    const auto set = ReadOriginalConnectionSiteSet();
-@@ -1582,6 +1818,11 @@ bool AccessWebsiteAccelerationController::IsOriginalConnectionSite(
+@@ -1582,6 +1847,11 @@ bool AccessWebsiteAccelerationController::IsOriginalConnectionSite(
  aegis_access::WebsiteSiteRouteChoice
  AccessWebsiteAccelerationController::GetSiteChoice(
      const AccessSiteHost& requested_host) const {
@@ -1135,7 +1162,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
    const auto website = CanonicalWebsiteHost(requested_host);
    if (!website.host) {
      return aegis_access::WebsiteSiteRouteChoice::kFollowMode;
-@@ -1589,11 +1830,17 @@ AccessWebsiteAccelerationController::GetSiteChoice(
+@@ -1589,11 +1859,17 @@ AccessWebsiteAccelerationController::GetSiteChoice(
    if (ReadOriginalConnectionSiteSet().contains(website.host->value)) {
      return aegis_access::WebsiteSiteRouteChoice::kUseOriginal;
    }
@@ -1153,7 +1180,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
    return aegis_access::WebsiteSiteRouteChoice::kFollowMode;
  }
  
-@@ -1609,15 +1856,57 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
+@@ -1609,15 +1885,80 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
    const AccessSiteHost host = *website.host;
  
    if (choice == aegis_access::WebsiteSiteRouteChoice::kUseService &&
@@ -1203,6 +1230,29 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
 +  }
 +  ++state_revision_;
 +  NotifyStateObservers();
++  const bool needs_live_route =
++      choice == aegis_access::WebsiteSiteRouteChoice::kUseService ||
++      (choice == aegis_access::WebsiteSiteRouteChoice::kFollowMode &&
++       EffectiveMode() == aegis_access::WebsiteAccelerationMode::kGlobal);
++  auto* source = AccessAccountNodeSource::GetOrCreate(profile_);
++  if (needs_live_route && source &&
++      (!source->is_ready() || !source->CurrentReadyEndpoint().has_value())) {
++    // Install the fail-closed fence and kick off core startup immediately, but
++    // wait until the live activated loopback port + NetworkService ACK finish
++    // before invoking `on_settled` (tab reload) so the tab does not reload
++    // straight into the 127.0.0.1:1 fence.
++    ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
++    if (on_settled) {
++      source->EnsureAndroidAccountRouteReady(base::BindOnce(
++          [](base::OnceClosure done, bool ready) {
++            if (ready && done) {
++              std::move(done).Run();
++            }
++          },
++          std::move(on_settled)));
++    }
++    return true;
++  }
 +  ReconcilePartitionRoute(
 +      /*reload_tabs_after_ack=*/false,
 +      base::BindOnce(
@@ -1217,7 +1267,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
    auto* bubble = AccessSiteProxyBubbleController::GetOrCreate(profile_);
    if (!bubble) {
      return false;
-@@ -1642,6 +1931,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
+@@ -1642,6 +1983,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
        ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
      }
      ++state_revision_;
@@ -1225,7 +1275,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
      return bubble->RequestHostProxySession(host, /*enabled=*/true,
                                             std::move(on_settled));
    }
-@@ -1658,6 +1948,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
+@@ -1658,6 +2000,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
      SaveRegularOriginalConnectionSites(sites);
    }
    ++state_revision_;
@@ -1233,7 +1283,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
  
    if (was_service) {
      if (partition_managed) {
-@@ -1684,6 +1975,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
+@@ -1684,6 +2027,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
      std::move(on_settled).Run();
    }
    return true;
@@ -1241,7 +1291,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
  }
  
  void AccessWebsiteAccelerationController::PurgeAccountSiteOverrides() {
-@@ -1691,11 +1983,16 @@ void AccessWebsiteAccelerationController::PurgeAccountSiteOverrides() {
+@@ -1691,11 +2035,16 @@ void AccessWebsiteAccelerationController::PurgeAccountSiteOverrides() {
      otr_original_sites_.clear();
    } else {
      SaveRegularOriginalConnectionSites({});
@@ -1258,12 +1308,13 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
  }
  
  void AccessWebsiteAccelerationController::ReconcilePartitionRoute(
-@@ -1711,6 +2008,30 @@ void AccessWebsiteAccelerationController::ReconcilePartitionRoute(
+@@ -1711,6 +2060,32 @@ void AccessWebsiteAccelerationController::ReconcilePartitionRoute(
  
    ObserveNodeSourceIfRegular();
    auto* source = AccessAccountNodeSource::GetOrCreate(profile_);
 +#if BUILDFLAG(IS_ANDROID)
 +  if (!source) {
++    partition_reconcile_in_flight_ = false;
 +    partition_config_acknowledged_ = false;
 +    if (completion) {
 +      std::move(completion).Run(false);
@@ -1276,6 +1327,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
 +      AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
 +          profile_);
 +  has_active_partition_config_ = has_intent;
++  partition_reconcile_in_flight_ = true;
 +  partition_config_acknowledged_ = false;
 +  const uint64_t pub_id = ++partition_publication_id_;
 +  source->ReconcileAndroidSiteAndModeConfig(
@@ -1289,7 +1341,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
    auto* transport = AccessNetworkContextTransport::GetOrCreate(profile_);
    if (!transport) {
      partition_config_acknowledged_ = false;
-@@ -1782,6 +2103,7 @@ void AccessWebsiteAccelerationController::ReconcilePartitionRoute(
+@@ -1782,6 +2157,7 @@ void AccessWebsiteAccelerationController::ReconcilePartitionRoute(
            &AccessWebsiteAccelerationController::OnPartitionConfigPublished,
            weak_factory_.GetWeakPtr(), pub_id, reload_tabs_after_ack,
            std::move(completion)));
@@ -1297,15 +1349,35 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
  }
  
  void AccessWebsiteAccelerationController::OnPartitionConfigPublished(
-@@ -1793,6 +2115,7 @@ void AccessWebsiteAccelerationController::OnPartitionConfigPublished(
+@@ -1791,9 +2167,26 @@ void AccessWebsiteAccelerationController::OnPartitionConfigPublished(
+     bool accepted) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
    if (publication_id == partition_publication_id_) {
++#if BUILDFLAG(IS_ANDROID)
++    partition_reconcile_in_flight_ = false;
++#endif
      partition_config_acknowledged_ = accepted;
      ++state_revision_;
+-    if (accepted && reload_tabs_after_ack) {
 +    NotifyStateObservers();
-     if (accepted && reload_tabs_after_ack) {
++    bool should_reload = accepted && reload_tabs_after_ack;
++#if BUILDFLAG(IS_ANDROID)
++    if (accepted && pending_global_ready_reload_ &&
++        !IsEnterpriseProxyManaged() &&
++        EffectiveMode() == aegis_access::WebsiteAccelerationMode::kGlobal) {
++      const auto* source = AccessAccountNodeSource::Get(profile_);
++      if (source && source->is_ready() &&
++          source->CurrentReadyEndpoint().has_value()) {
++        pending_global_ready_reload_ = false;
++        should_reload = true;
++      }
++    }
++#endif
++    if (should_reload) {
        ReloadSafeTabsAfterModeChange();
      }
-@@ -1804,7 +2127,60 @@ void AccessWebsiteAccelerationController::OnPartitionConfigPublished(
+   }
+@@ -1804,7 +2197,60 @@ void AccessWebsiteAccelerationController::OnPartitionConfigPublished(
  
  void AccessWebsiteAccelerationController::ReloadSafeTabsAfterModeChange() {
    bool skipped_unsafe = false;
@@ -1367,7 +1439,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
    ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
        [&](BrowserWindowInterface* window) {
          if (!window || window->GetProfile() != profile_) {
-@@ -1815,48 +2191,15 @@ void AccessWebsiteAccelerationController::ReloadSafeTabsAfterModeChange() {
+@@ -1815,48 +2261,15 @@ void AccessWebsiteAccelerationController::ReloadSafeTabsAfterModeChange() {
            return true;
          }
          for (int i = 0; i < strip->count(); ++i) {
@@ -1419,7 +1491,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
    }
  }
  
-@@ -1878,6 +2221,46 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
+@@ -1878,6 +2291,46 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
    snap.automatic_supported = automatic_supported_;
    snap.offer_switch_to_manual = snap.global_evaluation.offer_switch_to_manual;
  
@@ -1466,7 +1538,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
    const auto compiled =
        (snap.effective_mode == aegis_access::WebsiteAccelerationMode::kAutomatic)
            ? CompileAutomaticRules()
-@@ -1911,20 +2294,26 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
+@@ -1911,20 +2364,26 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
      snap.website_host = *website;
      snap.site_choice = GetSiteChoice(*website);
      snap.mandatory_global_bypass =
@@ -1502,7 +1574,7 @@ index b26721133125f828917d790178dff2305729407c..24c123d1f2aa06ebcbb9d91a0455b844
    return snap;
  }
 diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.h b/chrome/browser/aegis/access/access_website_acceleration_controller.h
-index 0f03dea1130d59e924843dd807470c66f1e87341..7e5f47969789d4ec70c1bac4e18e0e4b72a7291a 100644
+index 0f03dea..66b6123 100644
 --- a/chrome/browser/aegis/access/access_website_acceleration_controller.h
 +++ b/chrome/browser/aegis/access/access_website_acceleration_controller.h
 @@ -25,6 +25,7 @@
@@ -1568,7 +1640,7 @@ index 0f03dea1130d59e924843dd807470c66f1e87341..7e5f47969789d4ec70c1bac4e18e0e4b
  
    void StartAutomaticRegionLookupIfNeeded(bool force);
    void OnRegionHttpCompleted(uint64_t attempt, std::optional<std::string> body);
-@@ -282,13 +307,18 @@ class AccessWebsiteAccelerationController
+@@ -282,13 +307,22 @@ class AccessWebsiteAccelerationController
    base::TimeTicks region_backoff_until_;
    base::OneShotTimer region_expiry_timer_;
  
@@ -1579,6 +1651,10 @@ index 0f03dea1130d59e924843dd807470c66f1e87341..7e5f47969789d4ec70c1bac4e18e0e4b
 +#endif
    bool updating_prefs_internally_ = false;
    bool partition_config_acknowledged_ = true;
++#if BUILDFLAG(IS_ANDROID)
++  bool partition_reconcile_in_flight_ = false;
++  bool pending_global_ready_reload_ = false;
++#endif
    bool has_active_partition_config_ = false;
    bool skipped_unsafe_reload_ = false;
    uint64_t partition_publication_id_ = 0;
@@ -1588,7 +1664,7 @@ index 0f03dea1130d59e924843dd807470c66f1e87341..7e5f47969789d4ec70c1bac4e18e0e4b
    base::WeakPtrFactory<AccessWebsiteAccelerationController> weak_factory_{this};
  };
 diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
-index 44c4c7e3b9eaf9f3827322e5c0555c19c69f69c9..6222bd2e712992e8b7c44999a8f62017c4e03917 100644
+index 44c4c7e..6102420 100644
 --- a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
 +++ b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
 @@ -11,21 +11,26 @@
@@ -1719,7 +1795,7 @@ index 44c4c7e3b9eaf9f3827322e5c0555c19c69f69c9..6222bd2e712992e8b7c44999a8f62017
    environment_.RunUntilIdle();
  
    auto* bubble = AccessSiteProxyBubbleController::GetOrCreate(profile_.get());
-@@ -516,6 +578,252 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
+@@ -516,6 +578,333 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
      EXPECT_FALSE(retry_done.Get()) << raw_host;
    }
  }
@@ -1841,16 +1917,13 @@ index 44c4c7e3b9eaf9f3827322e5c0555c19c69f69c9..6222bd2e712992e8b7c44999a8f62017
 +  const base::DictValue result = controller_->HandleWebUiAction(switch_req);
 +  environment_.RunUntilIdle();
 +  EXPECT_EQ(controller_->EffectiveMode(), WebsiteAccelerationMode::kManual);
-+  EXPECT_EQ(result.FindString("effectiveMode")
-+                ? *result.FindString("effectiveMode")
-+                : "",
++  EXPECT_EQ(result.FindString("mode") ? *result.FindString("mode") : "",
 +            "manual");
 +  EXPECT_FALSE(
 +      controller_->SnapshotForCommittedUrl(GURL("https://wikipedia.org/"))
 +          .global_evaluation.fail_closed);
-+  EXPECT_TRUE(proxy_config_client_->last_config()->rules.reverse_bypass);
-+  EXPECT_TRUE(
-+      proxy_config_client_->last_config()->rules.bypass_rules.rules().empty());
++  EXPECT_EQ(proxy_config_client_->last_config()->rules.type,
++            net::ProxyConfig::ProxyRules::Type::EMPTY);
 +}
 +
 +TEST_F(AccessWebsiteAccelerationControllerTest,
@@ -1968,12 +2041,96 @@ index 44c4c7e3b9eaf9f3827322e5c0555c19c69f69c9..6222bd2e712992e8b7c44999a8f62017
 +  EXPECT_FALSE(
 +      controller_->IsAcceleratedSite(AccessSiteHost{"rollback-site.org"}));
 +}
++
++TEST_F(AccessWebsiteAccelerationControllerTest,
++       AndroidSetSiteChoiceWaitsForLiveActivationBeforeReloadCallback) {
++  using aegis_access::WebsiteSiteRouteChoice;
++
++  class DeferredActivationCore final
++      : public AccessAccountNodeSource::CoreAdapter {
++   public:
++    explicit DeferredActivationCore(
++        base::OnceCallback<void(bool)>* activate_cb_out)
++        : activate_cb_out_(activate_cb_out) {}
++    ~DeferredActivationCore() override = default;
++
++    bool RequiresPostRegistrationActivation() const override { return true; }
++
++    void Prepare(
++        base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
++      std::move(completion)
++          .Run({.ready = true,
++                .port = 23999,
++                .registration_id = "reg-deferred-23999",
++                .local_credentials =
++                    net::AuthCredentials(u"deferred-user", u"deferred-secret"),
++                .transport = aegis_access::RegisteredProxyTransport::kHttp});
++    }
++
++    void Activate(base::TimeDelta,
++                  base::OnceCallback<void(bool)> completion) override {
++      *activate_cb_out_ = std::move(completion);
++    }
++
++    void Verify(
++        base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
++      Prepare(std::move(completion));
++    }
++
++    void Stop(base::OnceClosure completion) override {
++      std::move(completion).Run();
++    }
++
++    void SetStoppedCallback(
++        base::RepeatingCallback<void(std::string)>) override {}
++
++   private:
++    raw_ptr<base::OnceCallback<void(bool)>> activate_cb_out_;
++  };
++
++  base::OnceCallback<void(bool)> pending_activate;
++  source_->SetCoreFactoryForTesting(base::BindRepeating(
++      [](base::OnceCallback<void(bool)>* out, scoped_refptr<AccessCoreLogStore>,
++         const std::string&)
++          -> std::unique_ptr<AccessAccountNodeSource::CoreAdapter> {
++        return std::make_unique<DeferredActivationCore>(out);
++      },
++      &pending_activate));
++
++  aegis::link::SetAccountCoreSession(profile_.get(), "acct-deferred");
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "acct-deferred",
++       .generation = 1,
++       .loading = false,
++       .failed = false,
++       .nodes = {MakeNode("hk01", "hk1.example.com")}});
++  environment_.RunUntilIdle();
++
++  // First per-site acceleration must NOT invoke reload callback on the
++  // 127.0.0.1:1 fail-closed fence ACK while core activation is still pending.
++  bool reloaded = false;
++  ASSERT_TRUE(controller_->SetSiteChoice(
++      AccessSiteHost{"first-site.example"},
++      WebsiteSiteRouteChoice::kUseService,
++      base::BindOnce([](bool* flag) { *flag = true; }, &reloaded)));
++  environment_.RunUntilIdle();
++  EXPECT_FALSE(reloaded);
++  ASSERT_TRUE(pending_activate);
++
++  // Once Stage 3b activation finishes, reload callback fires and status is ready.
++  std::move(pending_activate).Run(true);
++  environment_.RunUntilIdle();
++  EXPECT_TRUE(reloaded);
++  const auto snap =
++      controller_->SnapshotForCommittedUrl(GURL("https://first-site.example/"));
++  EXPECT_EQ(snap.account_service_status, "ready");
++}
 +#endif  // !BUILDFLAG(IS_ANDROID)
  
  }  // namespace
  }  // namespace aegis::access
 diff --git a/chrome/browser/aegis/aegis_service.cc b/chrome/browser/aegis/aegis_service.cc
-index 1576af71316b1f4888a8caabf0335d2ad0654980..7f517aad45aa3660eb027de56a8d8f3b2fee02a4 100644
+index 1576af7..7f517aa 100644
 --- a/chrome/browser/aegis/aegis_service.cc
 +++ b/chrome/browser/aegis/aegis_service.cc
 @@ -35,6 +35,7 @@
@@ -1993,7 +2150,7 @@ index 1576af71316b1f4888a8caabf0335d2ad0654980..7f517aad45aa3660eb027de56a8d8f3b
    }
  #endif
 diff --git a/chrome/browser/resources/aegis/account_proxy.js b/chrome/browser/resources/aegis/account_proxy.js
-index 263069dc2a1ef70375a8ab63eef7db4378a1b265..70b909c6cbdcbd6571fcc020105326e8c3c8f12e 100644
+index 263069d..67f4b13 100644
 --- a/chrome/browser/resources/aegis/account_proxy.js
 +++ b/chrome/browser/resources/aegis/account_proxy.js
 @@ -664,7 +664,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
@@ -2005,8 +2162,26 @@ index 263069dc2a1ef70375a8ab63eef7db4378a1b265..70b909c6cbdcbd6571fcc020105326e8
    const show = hasProxyNodes
      ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
      : () => {};
+@@ -850,8 +850,10 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
+         showWebsiteAccel(signedOutWebsiteAccel);
+       } else {
+         // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到占位行或节点控件。
++        // 网站加速模式依赖本地控制器状态，断网或门户不可达时仍需显示面板以便用户切回手动。
+         if (!verified) clear();
+         else setQuota(undefined, true);
++        showWebsiteAccel(signedOutWebsiteAccel);
+         planStatus.textContent = "";
+         plan.textContent = verified
+           ? text(
+@@ -884,5 +886,6 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
+   }, {once: true});
+   document.addEventListener("visibilitychange", () => recheckSession(0), {signal});
+   plan.textContent = checking;
++  if (signedOutWebsiteAccel) showWebsiteAccel(true);
+   void refresh();
+ }
 diff --git a/chrome/browser/resources/aegis/aegis.css b/chrome/browser/resources/aegis/aegis.css
-index f206b91bf98d3e26fb427ee858d954c962d97baf..ac69483704f2676cb66f22db5828b6435d6fc294 100644
+index f206b91..ac69483 100644
 --- a/chrome/browser/resources/aegis/aegis.css
 +++ b/chrome/browser/resources/aegis/aegis.css
 @@ -1161,3 +1161,51 @@ body[data-workspace] .workspace-links a {
@@ -2062,7 +2237,7 @@ index f206b91bf98d3e26fb427ee858d954c962d97baf..ac69483704f2676cb66f22db5828b643
 +  margin: 10px 0 0;
 +}
 diff --git a/chrome/browser/resources/aegis/aegis.html b/chrome/browser/resources/aegis/aegis.html
-index 4657a4e0a4f99d087785d92fa821bf8a13b08a76..8e101f644559972a0abeaa5839be91339586e3b9 100644
+index 4657a4e..8e101f6 100644
 --- a/chrome/browser/resources/aegis/aegis.html
 +++ b/chrome/browser/resources/aegis/aegis.html
 @@ -48,6 +48,17 @@
@@ -2084,7 +2259,7 @@ index 4657a4e0a4f99d087785d92fa821bf8a13b08a76..8e101f644559972a0abeaa5839be9133
        <section class="overview" aria-labelledby="overview-title">
          <div class="health">
 diff --git a/chrome/browser/resources/aegis/mobile_settings.ts b/chrome/browser/resources/aegis/mobile_settings.ts
-index 8fc5a9204eb113909b2b64d0f68193c0867febe7..8bcd26fc548997cfa85d76b7425f4b0f595b9bb0 100644
+index 8fc5a92..8bcd26f 100644
 --- a/chrome/browser/resources/aegis/mobile_settings.ts
 +++ b/chrome/browser/resources/aegis/mobile_settings.ts
 @@ -21,8 +21,8 @@ export function initializeMobileSettings(
@@ -2099,7 +2274,7 @@ index 8fc5a9204eb113909b2b64d0f68193c0867febe7..8bcd26fc548997cfa85d76b7425f4b0f
      }] : []),
      {id: 'privacy', title: text('隐私与防护', 'Privacy and protection', '隱私與防護'),
 diff --git a/chrome/browser/ui/android/strings/android_chrome_strings.grd b/chrome/browser/ui/android/strings/android_chrome_strings.grd
-index 24fdad3c7df6bcd118543cb8d03443651b61d7f8..a26d250f62449e27ae0841925ef9fb2b27a11934 100644
+index 24fdad3..a26d250 100644
 --- a/chrome/browser/ui/android/strings/android_chrome_strings.grd
 +++ b/chrome/browser/ui/android/strings/android_chrome_strings.grd
 @@ -4584,6 +4584,72 @@ To change this setting, <ph name="BEGIN_LINK">BEGIN_LINK</ph>delete the Chrome d
@@ -2176,7 +2351,7 @@ index 24fdad3c7df6bcd118543cb8d03443651b61d7f8..a26d250f62449e27ae0841925ef9fb2b
          Customize new tab page
        </message>
 diff --git a/chrome/browser/ui/android/strings/translations/android_chrome_strings_zh-CN.xtb b/chrome/browser/ui/android/strings/translations/android_chrome_strings_zh-CN.xtb
-index ca8ab1f9f59cfb3111060bcec42000cedeb55928..c9a88ea57438667f226c6ceca2d7659ef325103f 100644
+index ca8ab1f..c9a88ea 100644
 --- a/chrome/browser/ui/android/strings/translations/android_chrome_strings_zh-CN.xtb
 +++ b/chrome/browser/ui/android/strings/translations/android_chrome_strings_zh-CN.xtb
 @@ -2206,4 +2206,26 @@
@@ -2207,7 +2382,7 @@ index ca8ab1f9f59cfb3111060bcec42000cedeb55928..c9a88ea57438667f226c6ceca2d7659e
 +<translation id="8678754806175109419">请先在设置中登录 Aegis Link 账号，再为当前站点启用连接服务。</translation>
  </translationbundle>
 diff --git a/chrome/browser/ui/android/strings/translations/android_chrome_strings_zh-TW.xtb b/chrome/browser/ui/android/strings/translations/android_chrome_strings_zh-TW.xtb
-index 2a678652d315b714fae0df791c2c301489925f50..8c41ebc3815597db181ad7b04e8ba35f49df09ce 100644
+index 2a67865..8c41ebc 100644
 --- a/chrome/browser/ui/android/strings/translations/android_chrome_strings_zh-TW.xtb
 +++ b/chrome/browser/ui/android/strings/translations/android_chrome_strings_zh-TW.xtb
 @@ -2208,4 +2208,26 @@
@@ -2238,7 +2413,7 @@ index 2a678652d315b714fae0df791c2c301489925f50..8c41ebc3815597db181ad7b04e8ba35f
 +<translation id="8678754806175109419">請先在設定中登入 Aegis Link 帳號，再為目前網站啟用連線服務。</translation>
  </translationbundle>
 diff --git a/chrome/browser/ui/webui/aegis/BUILD.gn b/chrome/browser/ui/webui/aegis/BUILD.gn
-index 092dcb2768d8304fd2a50782d8bd24a4be3da9bf..e143aa758eee3c6ef7234722a8b907e549530500 100644
+index 092dcb2..e143aa7 100644
 --- a/chrome/browser/ui/webui/aegis/BUILD.gn
 +++ b/chrome/browser/ui/webui/aegis/BUILD.gn
 @@ -208,6 +208,12 @@ source_set("aegis") {
@@ -2255,7 +2430,7 @@ index 092dcb2768d8304fd2a50782d8bd24a4be3da9bf..e143aa758eee3c6ef7234722a8b907e5
      deps += [ ":link_subscription" ]
    }
 diff --git a/chrome/browser/ui/webui/aegis/link_account_handler.cc b/chrome/browser/ui/webui/aegis/link_account_handler.cc
-index eb70ec3bd97a1b58fdf870eb53cfcba53ddb6f0b..0f0e9c00aafea26099c78198e86b662252b243db 100644
+index eb70ec3..0f0e9c0 100644
 --- a/chrome/browser/ui/webui/aegis/link_account_handler.cc
 +++ b/chrome/browser/ui/webui/aegis/link_account_handler.cc
 @@ -39,7 +39,7 @@
@@ -2293,6 +2468,3 @@ index eb70ec3bd97a1b58fdf870eb53cfcba53ddb6f0b..0f0e9c00aafea26099c78198e86b6622
  #else
      if (page == GURL(aegis::link::kPage))
        result.Set("signoutLabel", base::UTF16ToUTF8(aegis::link::SignoutDialog::Label()));
--- 
-2.54.0 (Apple Git-157)
-

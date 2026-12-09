@@ -250,10 +250,6 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
                        uint64_t prep_network_epoch,
                        AccessLocalCoreReady result,
                        bool activated);
-#if BUILDFLAG(IS_ANDROID)
-  void OnAndroidRouteReadyForPublish(base::OnceCallback<void(bool)> completion,
-                                     bool ready);
-#endif
   void CompleteCoreReady(uint64_t epoch,
                          uint64_t attempt_id,
                          AccessLocalCoreReady result);

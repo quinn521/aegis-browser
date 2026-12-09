@@ -1775,12 +1775,14 @@ TEST_F(AccessAccountNodeSourceTest,
   EXPECT_EQ(client.updates.size(), 1u);
   EXPECT_FALSE(reconcile_done.IsReady());
 
-  // Flushing Stage 3a ACK activates the core and immediately triggers the
-  // deferred republish with both sites.
+  // Flushing Stage 3a ACK activates the core and immediately triggers a single
+  // deferred republish containing both sites, keeping both `ready` and
+  // `reconcile_done` waiting until that merged republish is ACKed.
   client.FlushNextAck();
   environment_.RunUntilIdle();
-  EXPECT_TRUE(ready.Get());
   EXPECT_TRUE(staged_launched_[0]->activated);
+  EXPECT_FALSE(ready.IsReady());
+  EXPECT_FALSE(reconcile_done.IsReady());
   ASSERT_EQ(client.updates.size(), 1u);
 
   net::ProxyInfo second_route;
@@ -1790,6 +1792,7 @@ TEST_F(AccessAccountNodeSourceTest,
 
   client.FlushNextAck();
   environment_.RunUntilIdle();
+  EXPECT_TRUE(ready.Get());
   EXPECT_TRUE(reconcile_done.Get());
 }
 #endif

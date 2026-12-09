@@ -449,10 +449,29 @@ void AccessWebsiteAccelerationController::OnNodeSourceStateChanged(
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   if (purge_account_state) {
     PurgeAccountSiteOverrides();
+#if BUILDFLAG(IS_ANDROID)
+    pending_global_ready_reload_ = false;
+#endif
   }
+#if BUILDFLAG(IS_ANDROID)
+  const auto* source = AccessAccountNodeSource::Get(profile_);
+  const bool android_core_ready =
+      source && source->is_ready() && source->CurrentReadyEndpoint().has_value();
+  if (android_core_ready && !partition_reconcile_in_flight_ &&
+      !partition_config_acknowledged_) {
+    partition_config_acknowledged_ = true;
+  }
+#endif
   ++state_revision_;
   NotifyStateObservers();
-#if !BUILDFLAG(IS_ANDROID)
+#if BUILDFLAG(IS_ANDROID)
+  if (pending_global_ready_reload_ && android_core_ready &&
+      !partition_reconcile_in_flight_ && !IsEnterpriseProxyManaged() &&
+      EffectiveMode() == aegis_access::WebsiteAccelerationMode::kGlobal) {
+    pending_global_ready_reload_ = false;
+    ReloadSafeTabsAfterModeChange();
+  }
+#else
   ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
 #endif
 }
@@ -1594,11 +1613,21 @@ bool AccessWebsiteAccelerationController::SetMode(
   }
   ++state_revision_;
   NotifyStateObservers();
-#if !BUILDFLAG(IS_ANDROID)
+#if BUILDFLAG(IS_ANDROID)
+  const auto* source = AccessAccountNodeSource::Get(profile_);
+  const bool reload_on_ack =
+      mode != aegis_access::WebsiteAccelerationMode::kGlobal ||
+      (source && source->is_ready() &&
+       source->CurrentReadyEndpoint().has_value());
+  pending_global_ready_reload_ =
+      mode == aegis_access::WebsiteAccelerationMode::kGlobal && !reload_on_ack;
+  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/reload_on_ack,
+                          std::move(completion));
+#else
   StartAutomaticRegionLookupIfNeeded(/*force=*/false);
-#endif
   ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true,
                           std::move(completion));
+#endif
   return true;
 }
 
@@ -1896,6 +1925,29 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
   }
   ++state_revision_;
   NotifyStateObservers();
+  const bool needs_live_route =
+      choice == aegis_access::WebsiteSiteRouteChoice::kUseService ||
+      (choice == aegis_access::WebsiteSiteRouteChoice::kFollowMode &&
+       EffectiveMode() == aegis_access::WebsiteAccelerationMode::kGlobal);
+  auto* source = AccessAccountNodeSource::GetOrCreate(profile_);
+  if (needs_live_route && source &&
+      (!source->is_ready() || !source->CurrentReadyEndpoint().has_value())) {
+    // Install the fail-closed fence and kick off core startup immediately, but
+    // wait until the live activated loopback port + NetworkService ACK finish
+    // before invoking `on_settled` (tab reload) so the tab does not reload
+    // straight into the 127.0.0.1:1 fence.
+    ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
+    if (on_settled) {
+      source->EnsureAndroidAccountRouteReady(base::BindOnce(
+          [](base::OnceClosure done, bool ready) {
+            if (ready && done) {
+              std::move(done).Run();
+            }
+          },
+          std::move(on_settled)));
+    }
+    return true;
+  }
   ReconcilePartitionRoute(
       /*reload_tabs_after_ack=*/false,
       base::BindOnce(
@@ -2010,6 +2062,7 @@ void AccessWebsiteAccelerationController::ReconcilePartitionRoute(
   auto* source = AccessAccountNodeSource::GetOrCreate(profile_);
 #if BUILDFLAG(IS_ANDROID)
   if (!source) {
+    partition_reconcile_in_flight_ = false;
     partition_config_acknowledged_ = false;
     if (completion) {
       std::move(completion).Run(false);
@@ -2022,6 +2075,7 @@ void AccessWebsiteAccelerationController::ReconcilePartitionRoute(
       AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
           profile_);
   has_active_partition_config_ = has_intent;
+  partition_reconcile_in_flight_ = true;
   partition_config_acknowledged_ = false;
   const uint64_t pub_id = ++partition_publication_id_;
   source->ReconcileAndroidSiteAndModeConfig(
@@ -2113,10 +2167,26 @@ void AccessWebsiteAccelerationController::OnPartitionConfigPublished(
     bool accepted) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   if (publication_id == partition_publication_id_) {
+#if BUILDFLAG(IS_ANDROID)
+    partition_reconcile_in_flight_ = false;
+#endif
     partition_config_acknowledged_ = accepted;
     ++state_revision_;
     NotifyStateObservers();
-    if (accepted && reload_tabs_after_ack) {
+    bool should_reload = accepted && reload_tabs_after_ack;
+#if BUILDFLAG(IS_ANDROID)
+    if (accepted && pending_global_ready_reload_ &&
+        !IsEnterpriseProxyManaged() &&
+        EffectiveMode() == aegis_access::WebsiteAccelerationMode::kGlobal) {
+      const auto* source = AccessAccountNodeSource::Get(profile_);
+      if (source && source->is_ready() &&
+          source->CurrentReadyEndpoint().has_value()) {
+        pending_global_ready_reload_ = false;
+        should_reload = true;
+      }
+    }
+#endif
+    if (should_reload) {
       ReloadSafeTabsAfterModeChange();
     }
   }

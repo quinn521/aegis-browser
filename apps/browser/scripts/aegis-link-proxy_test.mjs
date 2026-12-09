@@ -742,3 +742,133 @@ test("Android A-1 账号与额度卡片：常驻 128-bit 已用/剩余流量（�
   assert.equal(fields.get("quotaRows").hidden, true);
   assert.equal(fields.get("identity").textContent, "");
 });
+
+test("Android 网站加速面板在门户断网/不可达时仍立即展示并允许切回手动", async (t) => {
+  const ids = [
+    "signedOut",
+    "directTitle",
+    "directHint",
+    "login",
+    "summary",
+    "identity",
+    "planStatus",
+    "plan",
+    "quotaRows",
+    "usedLabel",
+    "usedValue",
+    "remainingLabel",
+    "remainingValue",
+    "accountActions",
+    "signOut",
+    "websiteAcceleration",
+    "accelMode",
+    "accelModeLabel",
+    "accelState",
+    "accelSwitchManual",
+    "accelHint",
+  ];
+  const fields = new Map(
+    ids.map((id) => [
+      id,
+      {
+        dataset: {},
+        hidden:
+          id === "signedOut" ||
+          id === "quotaRows" ||
+          id === "accountActions" ||
+          id === "websiteAcceleration" ||
+          id === "accelSwitchManual",
+        disabled: false,
+        tagName:
+          id === "login" || id === "signOut" || id === "accelSwitchManual"
+            ? "BUTTON"
+            : id === "accelMode"
+              ? "SELECT"
+              : "DIV",
+        textContent: "",
+        value: "",
+        options: [],
+        replaceChildren(...items) {
+          this.options = items;
+        },
+      },
+    ]),
+  );
+  globalThis.Option = function Option(text, value) {
+    this.text = text;
+    this.value = value;
+    this.disabled = false;
+  };
+  globalThis.document = { addEventListener() {}, hidden: false };
+  const requests = [];
+  const root = { querySelector: (selector) => fields.get(selector.slice(1)) ?? null };
+  const lifecycle = new AbortController();
+  t.after(() => {
+    lifecycle.abort();
+    delete globalThis.document;
+    delete globalThis.Option;
+  });
+
+  initializeAccountQuotaCard(
+    root,
+    lifecycle.signal,
+    (action, input = {}) => {
+      const { promise, resolve, reject } = Promise.withResolvers();
+      requests.push({ action, input, resolve, reject });
+      return promise;
+    },
+    "zh-CN",
+  );
+
+  // 初始化即拉取本地网站加速状态，无需等待门户 session 返回。
+  const accelReq = requests.find((r) => r.action === "websiteAcceleration");
+  const sessionReq = requests.find((r) => r.action === "session");
+  assert.ok(accelReq);
+  assert.ok(sessionReq);
+  assert.equal(fields.get("websiteAcceleration").hidden, false);
+
+  accelReq.resolve({
+    mode: "global",
+    automaticSupported: false,
+    status: "unavailable",
+    failClosed: true,
+    offerSwitchToManual: true,
+    skippedUnsafeReload: false,
+  });
+  await Promise.resolve();
+  assert.equal(fields.get("accelSwitchManual").hidden, false);
+
+  // 模拟门户网络不可达（非 signin）：面板与“切回手动”按钮必须保持可见。
+  sessionReq.reject("network");
+  await Promise.resolve();
+  assert.equal(fields.get("websiteAcceleration").hidden, false);
+
+  // 刷新后再次拉取本地状态并点击“切回手动”。
+  const postErrReq = requests.filter((r) => r.action === "websiteAcceleration").at(-1);
+  postErrReq.resolve({
+    mode: "global",
+    automaticSupported: false,
+    status: "unavailable",
+    failClosed: true,
+    offerSwitchToManual: true,
+    skippedUnsafeReload: false,
+  });
+  await Promise.resolve();
+  assert.equal(fields.get("accelSwitchManual").hidden, false);
+
+  fields.get("accelSwitchManual").onclick();
+  const switchReq = requests.at(-1);
+  assert.equal(switchReq.action, "websiteAcceleration");
+  assert.deepEqual(switchReq.input, { switchToManual: true });
+  switchReq.resolve({
+    mode: "manual",
+    automaticSupported: false,
+    status: "manual",
+    failClosed: false,
+    offerSwitchToManual: false,
+    skippedUnsafeReload: false,
+  });
+  await Promise.resolve();
+  assert.equal(fields.get("accelMode").value, "manual");
+  assert.equal(fields.get("accelSwitchManual").hidden, true);
+});

@@ -1,4 +1,4 @@
-From 7d06e35850fc8c3f090cd54411c4960311391411 Mon Sep 17 00:00:00 2001
+From 269f5119de01b00e6bc399012cba8e52bf75a9cc Mon Sep 17 00:00:00 2001
 From: Aegis Authors <noreply@gcsa.com>
 Date: Wed, 9 Dec 2026 19:27:55 +0800
 Subject: [PATCH] feat(access-android): isolate CCT/downloads/prefetch and add
@@ -6,9 +6,9 @@ Subject: [PATCH] feat(access-android): isolate CCT/downloads/prefetch and add
 
 ---
  .../customtabs/detached_resource_request.cc   |   1 +
- .../browser/chrome_content_browser_client.cc  | 122 ++++++++++++++++++
+ .../browser/chrome_content_browser_client.cc  | 126 ++++++++++++++++++
  chrome/browser/net/BUILD.gn                   |   8 ++
- chrome/browser/net/net_error_tab_helper.cc    |  79 ++++++++++++
+ chrome/browser/net/net_error_tab_helper.cc    |  79 +++++++++++
  chrome/browser/net/net_error_tab_helper.h     |   3 +
  chrome/browser/predictors/prefetch_manager.cc |   4 +
  .../common/net/net_error_page_support.mojom   |   5 +
@@ -43,10 +43,10 @@ Subject: [PATCH] feat(access-android): isolate CCT/downloads/prefetch and add
  services/network/websocket.cc                 |   3 +
  services/network/websocket.h                  |   3 +
  services/network/websocket_factory.cc         |   8 +-
- 38 files changed, 747 insertions(+), 15 deletions(-)
+ 38 files changed, 751 insertions(+), 15 deletions(-)
 
 diff --git a/chrome/browser/android/customtabs/detached_resource_request.cc b/chrome/browser/android/customtabs/detached_resource_request.cc
-index b8a23422fa49c592ca0661992c403f78421ddc1d..7c0ec9a2cc49e44a25ac05e297dce3cf59b175dc 100644
+index b8a2342..7c0ec9a 100644
 --- a/chrome/browser/android/customtabs/detached_resource_request.cc
 +++ b/chrome/browser/android/customtabs/detached_resource_request.cc
 @@ -119,6 +119,7 @@ DetachedResourceRequest::DetachedResourceRequest(
@@ -58,7 +58,7 @@ index b8a23422fa49c592ca0661992c403f78421ddc1d..7c0ec9a2cc49e44a25ac05e297dce3cf
        net::IsolationInfo::RequestType::kOther, site_for_referrer_origin,
        site_for_referrer_origin,
 diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
-index b50bd5319afbd68a5187d23f08cae369bab8cfb0..bbf9fc19f720e51b76fad752877b13ca9fb2139a 100644
+index b50bd53..2525296 100644
 --- a/chrome/browser/chrome_content_browser_client.cc
 +++ b/chrome/browser/chrome_content_browser_client.cc
 @@ -187,6 +187,10 @@
@@ -95,11 +95,15 @@ index b50bd5319afbd68a5187d23f08cae369bab8cfb0..bbf9fc19f720e51b76fad752877b13ca
  std::unique_ptr<content::BrowserMainParts>
  ChromeContentBrowserClient::CreateBrowserMainParts(bool is_integration_test) {
    return ChromeBrowserMainParts::Create(
-@@ -7138,6 +7158,15 @@ void ChromeContentBrowserClient::WillCreateURLLoaderFactory(
+@@ -7138,6 +7158,19 @@ void ChromeContentBrowserClient::WillCreateURLLoaderFactory(
    MaybeSetTargetNetwork(GetBoundNetworkFromRenderFrameHost(frame),
                          factory_builder, is_for_network_service);
  
 +#if BUILDFLAG(IS_ANDROID)
++  // Exclude browser-trusted Downloads, Prefetch, and Custom Tab frame/worker
++  // factories from the regular profile's Aegis account proxy loopback.
++  // Note: origin-scoped ServiceWorkers (frame == nullptr) are shared across
++  // regular tabs and Custom Tabs within the regular profile by Chromium design.
 +  if (is_for_network_service &&
 +      (type == URLLoaderFactoryType::kDownload ||
 +       type == URLLoaderFactoryType::kPrefetch ||
@@ -111,7 +115,7 @@ index b50bd5319afbd68a5187d23f08cae369bab8cfb0..bbf9fc19f720e51b76fad752877b13ca
    // The proxying factory only sets kURLLoadOptionUseHeaderClient on matching
    // requests, so it does nothing without a header client. Site token headers
    // are only injected for top-level document navigations (not subresources or
-@@ -7307,6 +7336,12 @@ ChromeContentBrowserClient::GetWebSocketOptions(
+@@ -7307,6 +7340,12 @@ ChromeContentBrowserClient::GetWebSocketOptions(
    options.options = network::mojom::kWebSocketOptionNone;
  
    if (frame) {
@@ -124,7 +128,7 @@ index b50bd5319afbd68a5187d23f08cae369bab8cfb0..bbf9fc19f720e51b76fad752877b13ca
      enterprise_custom_headers::MaybeCreateWebSocketHeaderClient(
          frame->GetBrowserContext(), &options.header_client);
    }
-@@ -9170,6 +9205,93 @@ ChromeContentBrowserClient::GetAlternativeErrorPageOverrideInfo(
+@@ -9170,6 +9209,93 @@ ChromeContentBrowserClient::GetAlternativeErrorPageOverrideInfo(
    }
  #endif
  
@@ -219,7 +223,7 @@ index b50bd5319afbd68a5187d23f08cae369bab8cfb0..bbf9fc19f720e51b76fad752877b13ca
  }
  
 diff --git a/chrome/browser/net/BUILD.gn b/chrome/browser/net/BUILD.gn
-index 98d725e2ee57998513273d88bf9ea22632dd8043..7e10d3333adab77ba9372cb19dbdd88c088e6058 100644
+index 98d725e..7e10d33 100644
 --- a/chrome/browser/net/BUILD.gn
 +++ b/chrome/browser/net/BUILD.gn
 @@ -183,6 +183,7 @@ source_set("impl") {
@@ -247,7 +251,7 @@ index 98d725e2ee57998513273d88bf9ea22632dd8043..7e10d3333adab77ba9372cb19dbdd88c
        "//components/tabs:public",
      ]
 diff --git a/chrome/browser/net/net_error_tab_helper.cc b/chrome/browser/net/net_error_tab_helper.cc
-index a9c12087ccb75b0adca98f3570ab9b763d3fc079..7ad204a35c3bbe1d3c76e82abcdb6d168f63e0ec 100644
+index a9c1208..7ad204a 100644
 --- a/chrome/browser/net/net_error_tab_helper.cc
 +++ b/chrome/browser/net/net_error_tab_helper.cc
 @@ -4,6 +4,14 @@
@@ -344,7 +348,7 @@ index a9c12087ccb75b0adca98f3570ab9b763d3fc079..7ad204a35c3bbe1d3c76e82abcdb6d16
  void NetErrorTabHelper::DownloadPageLater() {
    // Makes sure that this is coming from an error page.
 diff --git a/chrome/browser/net/net_error_tab_helper.h b/chrome/browser/net/net_error_tab_helper.h
-index 7d13029d548d21408e5e0ca36d9a7d0c8cbdf2a7..97c3254d45fc1aabc63886523a7c3ece5637434e 100644
+index 7d13029..97c3254 100644
 --- a/chrome/browser/net/net_error_tab_helper.h
 +++ b/chrome/browser/net/net_error_tab_helper.h
 @@ -98,6 +98,9 @@ class NetErrorTabHelper : public content::WebContentsObserver,
@@ -358,7 +362,7 @@ index 7d13029d548d21408e5e0ca36d9a7d0c8cbdf2a7..97c3254d45fc1aabc63886523a7c3ece
    void DownloadPageLater() override;
    void SetIsShowingDownloadButtonInErrorPage(
 diff --git a/chrome/browser/predictors/prefetch_manager.cc b/chrome/browser/predictors/prefetch_manager.cc
-index 5d9ee3c39aa3a5f95b8d821e20044bd324edc46e..759dcf16683ce46d71452cc811a74947d2f886c6 100644
+index 5d9ee3c..759dcf1 100644
 --- a/chrome/browser/predictors/prefetch_manager.cc
 +++ b/chrome/browser/predictors/prefetch_manager.cc
 @@ -12,6 +12,7 @@
@@ -380,7 +384,7 @@ index 5d9ee3c39aa3a5f95b8d821e20044bd324edc46e..759dcf16683ce46d71452cc811a74947
        net::IsolationInfo::RequestType::kOther, top_frame_origin, frame_origin,
        net::SiteForCookies::FromUrl(info.url));
 diff --git a/chrome/common/net/net_error_page_support.mojom b/chrome/common/net/net_error_page_support.mojom
-index 10654147aa0e308e81e3ebc3470d8da28b16f241..592c14ace6534454e779e4470e2c2394c0176fcb 100644
+index 1065414..592c14a 100644
 --- a/chrome/common/net/net_error_page_support.mojom
 +++ b/chrome/common/net/net_error_page_support.mojom
 @@ -7,6 +7,11 @@ module chrome.mojom;
@@ -396,7 +400,7 @@ index 10654147aa0e308e81e3ebc3470d8da28b16f241..592c14ace6534454e779e4470e2c2394
    [EnableIf=enable_offline_pages]
    DownloadPageLater();
 diff --git a/chrome/renderer/net/net_error_helper.cc b/chrome/renderer/net/net_error_helper.cc
-index 247c4b3090286c572a38ca87ed0bed2909e8be42..415fff27754b28960cc064ae7c68aee39cd1cb6d 100644
+index 247c4b3..415fff2 100644
 --- a/chrome/renderer/net/net_error_helper.cc
 +++ b/chrome/renderer/net/net_error_helper.cc
 @@ -74,6 +74,94 @@ using error_page::LocalizedError;
@@ -549,7 +553,7 @@ index 247c4b3090286c572a38ca87ed0bed2909e8be42..415fff27754b28960cc064ae7c68aee3
  
    std::string js = "if (window.updateForDnsProbe) "
 diff --git a/chrome/renderer/net/net_error_helper.h b/chrome/renderer/net/net_error_helper.h
-index 49b9b32d7b908d0ae5058624be0c67056fdad92d..eec62d5d489205fb5f0f5bfb2d44590239268995 100644
+index 49b9b32..eec62d5 100644
 --- a/chrome/renderer/net/net_error_helper.h
 +++ b/chrome/renderer/net/net_error_helper.h
 @@ -52,6 +52,8 @@ class NetErrorHelper
@@ -571,7 +575,7 @@ index 49b9b32d7b908d0ae5058624be0c67056fdad92d..eec62d5d489205fb5f0f5bfb2d445902
  };
  
 diff --git a/chrome/renderer/net/net_error_helper_core.cc b/chrome/renderer/net/net_error_helper_core.cc
-index 3a173c4b3a13b46282c592bd56096070532f0a69..d946519f8b5e924604f78d91a25c820215ffbe7d 100644
+index 3a173c4..d946519 100644
 --- a/chrome/renderer/net/net_error_helper_core.cc
 +++ b/chrome/renderer/net/net_error_helper_core.cc
 @@ -203,8 +203,16 @@ void NetErrorHelperCore::PrepareErrorPageForMainFrame(
@@ -594,7 +598,7 @@ index 3a173c4b3a13b46282c592bd56096070532f0a69..d946519f8b5e924604f78d91a25c8202
      // means that if a DNS error page is committed but has not yet finished
      // loading, a DNS probe status scheduled to be sent to it may be thrown
 diff --git a/chrome/renderer/net/net_error_page_controller.cc b/chrome/renderer/net/net_error_page_controller.cc
-index a9ae539d7e6af15ff48c047514fdb219f4cc16e5..c027c1bee80ee8e4e1be03e07a0f2a50411bcbc2 100644
+index a9ae539..c027c1b 100644
 --- a/chrome/renderer/net/net_error_page_controller.cc
 +++ b/chrome/renderer/net/net_error_page_controller.cc
 @@ -52,6 +52,20 @@ bool NetErrorPageController::ReloadButtonClick() {
@@ -630,7 +634,7 @@ index a9ae539d7e6af15ff48c047514fdb219f4cc16e5..c027c1bee80ee8e4e1be03e07a0f2a50
            "detailsButtonClick")
        .SetMethod<&NetErrorPageController::DiagnoseErrorsButtonClick>(
 diff --git a/chrome/renderer/net/net_error_page_controller.h b/chrome/renderer/net/net_error_page_controller.h
-index 95beca0b0723640f62474c1229c864404c9d907e..a4337adba92d3e46d9c50fa62477511d1b9a880b 100644
+index 95beca0..a4337ad 100644
 --- a/chrome/renderer/net/net_error_page_controller.h
 +++ b/chrome/renderer/net/net_error_page_controller.h
 @@ -31,6 +31,8 @@ class NetErrorPageController : public gin::Wrappable<NetErrorPageController> {
@@ -652,7 +656,7 @@ index 95beca0b0723640f62474c1229c864404c9d907e..a4337adba92d3e46d9c50fa62477511d
    // Execute a "Details" button click.
    bool DetailsButtonClick();
 diff --git a/components/download/internal/common/download_utils.cc b/components/download/internal/common/download_utils.cc
-index 320e2eadf7bd1f31caa843564d03b11a9aaed4f7..6dc8bf70c6b5178a9e854d5fa524d739d08c7ade 100644
+index 320e2ea..6dc8bf7 100644
 --- a/components/download/internal/common/download_utils.cc
 +++ b/components/download/internal/common/download_utils.cc
 @@ -456,6 +456,9 @@ std::unique_ptr<network::ResourceRequest> CreateResourceRequest(
@@ -666,7 +670,7 @@ index 320e2eadf7bd1f31caa843564d03b11a9aaed4f7..6dc8bf70c6b5178a9e854d5fa524d739
  
    // TODO(crbug.com/382291442): Remove feature guarding once launched.
 diff --git a/components/error_page/common/localized_error.h b/components/error_page/common/localized_error.h
-index 7c1d346b6ccaf65a1028eab36cf4a0518b878635..c08dfeb05524682e2189a31a081ee021780a1f76 100644
+index 7c1d346..c08dfeb 100644
 --- a/components/error_page/common/localized_error.h
 +++ b/components/error_page/common/localized_error.h
 @@ -16,6 +16,16 @@ namespace error_page {
@@ -687,7 +691,7 @@ index 7c1d346b6ccaf65a1028eab36cf4a0518b878635..c08dfeb05524682e2189a31a081ee021
  // suggestion in the error page where appropriate.
  static constexpr const char kIsPortalStateKey[] = "is_portal_state";
 diff --git a/components/neterror/resources/neterror.ts b/components/neterror/resources/neterror.ts
-index c638ccd028a6f78901ec398f6d759aea033eecc6..83e8151d71d8ac273978b058af800f82de2506b5 100644
+index c638ccd..83e8151 100644
 --- a/components/neterror/resources/neterror.ts
 +++ b/components/neterror/resources/neterror.ts
 @@ -21,6 +21,8 @@ declare global {
@@ -813,7 +817,7 @@ index c638ccd028a6f78901ec398f6d759aea033eecc6..83e8151d71d8ac273978b058af800f82
              <button id="reload-button"
                  class="blue-button text-button"
 diff --git a/content/browser/download/download_manager_impl.cc b/content/browser/download/download_manager_impl.cc
-index 6465a372e9598a2c4db03c1a261a658521f8ae29..31d4513808695e99d8ba67e4f4b14047e4c5c2c7 100644
+index 6465a37..31d4513 100644
 --- a/content/browser/download/download_manager_impl.cc
 +++ b/content/browser/download/download_manager_impl.cc
 @@ -421,6 +421,13 @@ CreatePendingSharedURLLoaderFactory(StoragePartitionImpl* storage_partition,
@@ -831,7 +835,7 @@ index 6465a372e9598a2c4db03c1a261a658521f8ae29..31d4513808695e99d8ba67e4f4b14047
      network::mojom::URLLoaderFactoryParamsPtr params =
          storage_partition->CreateURLLoaderFactoryParams();
 diff --git a/content/browser/preloading/prefetch/prefetch_url_loader_factory_utils.cc b/content/browser/preloading/prefetch/prefetch_url_loader_factory_utils.cc
-index 2d60d442f38b8b2163b77011cf2d0da7208ae3a4..4c727a3cb32aa87a0894dbc568000852ad361548 100644
+index 2d60d44..4c727a3 100644
 --- a/content/browser/preloading/prefetch/prefetch_url_loader_factory_utils.cc
 +++ b/content/browser/preloading/prefetch/prefetch_url_loader_factory_utils.cc
 @@ -5,6 +5,7 @@
@@ -853,7 +857,7 @@ index 2d60d442f38b8b2163b77011cf2d0da7208ae3a4..4c727a3cb32aa87a0894dbc568000852
  }
  
 diff --git a/net/http/http_request_info.h b/net/http/http_request_info.h
-index 7291af84ddbf1495260df69cfcfdb23949a12ad7..82c5894794f1f18f4b5b523c8b1403ec0f828fc3 100644
+index 7291af8..82c5894 100644
 --- a/net/http/http_request_info.h
 +++ b/net/http/http_request_info.h
 @@ -135,6 +135,11 @@ struct NET_EXPORT HttpRequestInfo {
@@ -869,7 +873,7 @@ index 7291af84ddbf1495260df69cfcfdb23949a12ad7..82c5894794f1f18f4b5b523c8b1403ec
    // yet. Once fully implemented, to prevent this from being unset, consider
    // changing it to an optional and CHECK that it is set prior to use (see
 diff --git a/net/http/http_stream_factory.cc b/net/http/http_stream_factory.cc
-index 9d407183aa0db015ee873188622d54b9cd01c4b0..86ed40f915e24266414f65823b9e994565a4340b 100644
+index 9d40718..86ed40f 100644
 --- a/net/http/http_stream_factory.cc
 +++ b/net/http/http_stream_factory.cc
 @@ -107,7 +107,9 @@ HttpStreamFactory::StreamRequestInfo::StreamRequestInfo(
@@ -884,7 +888,7 @@ index 9d407183aa0db015ee873188622d54b9cd01c4b0..86ed40f915e24266414f65823b9e9945
  HttpStreamFactory::StreamRequestInfo::StreamRequestInfo(
      const StreamRequestInfo& other) = default;
 diff --git a/net/http/http_stream_factory.h b/net/http/http_stream_factory.h
-index 3f70b0242367a5795bfe031364354e2e9ced6d2b..167593bb7fb6e72ac8229b1000c11830e35a85a9 100644
+index 3f70b02..167593b 100644
 --- a/net/http/http_stream_factory.h
 +++ b/net/http/http_stream_factory.h
 @@ -107,6 +107,7 @@ class NET_EXPORT HttpStreamFactory {
@@ -896,7 +900,7 @@ index 3f70b0242367a5795bfe031364354e2e9ced6d2b..167593bb7fb6e72ac8229b1000c11830
  
    // Calculates an appropriate SPDY session key for the given parameters.
 diff --git a/net/http/http_stream_factory_job_controller.cc b/net/http/http_stream_factory_job_controller.cc
-index e5868b6fa57e7b3c44a68ba8f0c2b07bea053a0b..99e2cd933fdd13555cd5f8e45f26bf22188502aa 100644
+index e5868b6..99e2cd9 100644
 --- a/net/http/http_stream_factory_job_controller.cc
 +++ b/net/http/http_stream_factory_job_controller.cc
 @@ -840,7 +840,8 @@ int HttpStreamFactory::JobController::DoResolveProxy() {
@@ -924,7 +928,7 @@ index e5868b6fa57e7b3c44a68ba8f0c2b07bea053a0b..99e2cd933fdd13555cd5f8e45f26bf22
    int supported_proxies = ProxyServer::SCHEME_HTTP | ProxyServer::SCHEME_HTTPS |
                            ProxyServer::SCHEME_SOCKS4 |
 diff --git a/net/http/http_stream_factory_job_controller_unittest.cc b/net/http/http_stream_factory_job_controller_unittest.cc
-index de43639fd3dcf730c728a3bbf96d5b6928d0b7ff..a71278f49e5e389382c2028b1fa11fb6e944844f 100644
+index de43639..a71278f 100644
 --- a/net/http/http_stream_factory_job_controller_unittest.cc
 +++ b/net/http/http_stream_factory_job_controller_unittest.cc
 @@ -2512,6 +2512,125 @@ TEST_F(JobControllerReconsiderProxyAfterErrorTest,
@@ -1054,7 +1058,7 @@ index de43639fd3dcf730c728a3bbf96d5b6928d0b7ff..a71278f49e5e389382c2028b1fa11fb6
      // These largely correspond to the list of errors in
      // CanFalloverToNextProxy() which can occur with an HTTPS proxy.
 diff --git a/net/url_request/url_request.h b/net/url_request/url_request.h
-index 28a4aac68151c9c08d576c237648841bfb5e55ec..f5d095b810e00a0c80528b12214b807d0491ef58 100644
+index 28a4aac..f5d095b 100644
 --- a/net/url_request/url_request.h
 +++ b/net/url_request/url_request.h
 @@ -458,6 +458,13 @@ class NET_EXPORT URLRequest : public base::SupportsUserData {
@@ -1080,7 +1084,7 @@ index 28a4aac68151c9c08d576c237648841bfb5e55ec..f5d095b810e00a0c80528b12214b807d
  
    CookieAccessResultList maybe_sent_cookies_;
 diff --git a/net/url_request/url_request_http_job.cc b/net/url_request/url_request_http_job.cc
-index c909310d202002b724941bd4e2b4fede56b69d45..e1a157d487f62597f0346bb7763034021ad93cdc 100644
+index c909310..e1a157d 100644
 --- a/net/url_request/url_request_http_job.cc
 +++ b/net/url_request/url_request_http_job.cc
 @@ -454,6 +454,8 @@ void URLRequestHttpJob::Start() {
@@ -1093,7 +1097,7 @@ index c909310d202002b724941bd4e2b4fede56b69d45..e1a157d487f62597f0346bb776303402
  
    // Privacy mode could still be disabled in SetCookieHeaderAndStart if we are
 diff --git a/services/network/network_context.cc b/services/network/network_context.cc
-index e2440ca77dd006ac350f90e0ef9357c17f7cca42..f3299cea3c3fef9f21662a57aad370e309099c1e 100644
+index e2440ca..f3299ce 100644
 --- a/services/network/network_context.cc
 +++ b/services/network/network_context.cc
 @@ -611,6 +611,9 @@ mojom::URLLoaderFactoryParamsPtr CreateURLLoaderFactoryParamsForPrefetch() {
@@ -1115,7 +1119,7 @@ index e2440ca77dd006ac350f90e0ef9357c17f7cca42..f3299cea3c3fef9f21662a57aad370e3
                aborts.push_back(loader->AbortAccountRoute());
            }
 diff --git a/services/network/public/cpp/resource_request.cc b/services/network/public/cpp/resource_request.cc
-index bcc324b65625127564d1d69a0989aedbe94e9ea4..7fe7ee42a7c9a5e44bf3481f0cced4a52c376c8a 100644
+index bcc324b..7fe7ee4 100644
 --- a/services/network/public/cpp/resource_request.cc
 +++ b/services/network/public/cpp/resource_request.cc
 @@ -203,6 +203,7 @@ ResourceRequest::TrustedParams& ResourceRequest::TrustedParams::operator=(
@@ -1135,7 +1139,7 @@ index bcc324b65625127564d1d69a0989aedbe94e9ea4..7fe7ee42a7c9a5e44bf3481f0cced4a5
           client_security_state == other.client_security_state &&
           // `response_body_stream` holds a `mojo::ScopedDataPipeProducerHandle`
 diff --git a/services/network/public/cpp/resource_request.h b/services/network/public/cpp/resource_request.h
-index 045121cc67fceb72cae493fff74197437a246896..c3635968558e07a48767f72eccb2a8c660c9ed53 100644
+index 045121c..c363596 100644
 --- a/services/network/public/cpp/resource_request.h
 +++ b/services/network/public/cpp/resource_request.h
 @@ -116,6 +116,7 @@ struct COMPONENT_EXPORT(NETWORK_CPP_BASE) ResourceRequest {
@@ -1147,7 +1151,7 @@ index 045121cc67fceb72cae493fff74197437a246896..c3635968558e07a48767f72eccb2a8c6
      mojo::PendingRemote<mojom::CookieAccessObserver> cookie_observer;
      mojo::PendingRemote<mojom::TrustTokenAccessObserver> trust_token_observer;
 diff --git a/services/network/public/cpp/url_loader_factory_builder.cc b/services/network/public/cpp/url_loader_factory_builder.cc
-index adc9e8893e1b25296db3dc65844c314ad56b0718..a2fa2eae20db5829be851f92574c8abcf4edeb69 100644
+index adc9e88..a2fa2ea 100644
 --- a/services/network/public/cpp/url_loader_factory_builder.cc
 +++ b/services/network/public/cpp/url_loader_factory_builder.cc
 @@ -46,8 +46,13 @@ void URLLoaderFactoryBuilder::SetTargetNetwork(
@@ -1206,7 +1210,7 @@ index adc9e8893e1b25296db3dc65844c314ad56b0718..a2fa2eae20db5829be851f92574c8abc
                                             std::move(factory_param));
  }
 diff --git a/services/network/public/cpp/url_loader_factory_builder.h b/services/network/public/cpp/url_loader_factory_builder.h
-index f0e41b291984b1a92f194e3dec1a453062ede9b9..20009a6acc782bafe2f7a4c1cd04e20a59ccd6b8 100644
+index f0e41b2..20009a6 100644
 --- a/services/network/public/cpp/url_loader_factory_builder.h
 +++ b/services/network/public/cpp/url_loader_factory_builder.h
 @@ -72,6 +72,7 @@ class COMPONENT_EXPORT(NETWORK_CPP) URLLoaderFactoryBuilder final {
@@ -1255,7 +1259,7 @@ index f0e41b291984b1a92f194e3dec1a453062ede9b9..20009a6acc782bafe2f7a4c1cd04e20a
    size_t num_interceptors_ = 0;
  };
 diff --git a/services/network/public/cpp/url_loader_factory_builder_unittest.cc b/services/network/public/cpp/url_loader_factory_builder_unittest.cc
-index 18f4609056d26ee4e49c87012004f4cfadcf750d..4b531288b7363eb78efac293c2652444c78bc675 100644
+index 18f4609..4b53128 100644
 --- a/services/network/public/cpp/url_loader_factory_builder_unittest.cc
 +++ b/services/network/public/cpp/url_loader_factory_builder_unittest.cc
 @@ -161,15 +161,21 @@ class LoggingNetworkContext final : public TestNetworkContext {
@@ -1324,7 +1328,7 @@ index 18f4609056d26ee4e49c87012004f4cfadcf750d..4b531288b7363eb78efac293c2652444
  }  // namespace
  }  // namespace network
 diff --git a/services/network/public/cpp/url_request_mojom_traits.cc b/services/network/public/cpp/url_request_mojom_traits.cc
-index 11f781fb9d8b687db88922cbccb9cc4a4ba53df3..b7114a01fdee049a8f24e0f12f97e70c9534d1e2 100644
+index 11f781f..b7114a0 100644
 --- a/services/network/public/cpp/url_request_mojom_traits.cc
 +++ b/services/network/public/cpp/url_request_mojom_traits.cc
 @@ -67,6 +67,7 @@ bool StructTraits<network::mojom::TrustedUrlRequestParamsDataView,
@@ -1336,7 +1340,7 @@ index 11f781fb9d8b687db88922cbccb9cc4a4ba53df3..b7114a01fdee049a8f24e0f12f97e70c
      return false;
    }
 diff --git a/services/network/public/cpp/url_request_mojom_traits.h b/services/network/public/cpp/url_request_mojom_traits.h
-index f9569880651968224c0425a9938c517ad19f69c0..68146e625db6531faa538b93a1cd5a3683e1fcdb 100644
+index f956988..68146e6 100644
 --- a/services/network/public/cpp/url_request_mojom_traits.h
 +++ b/services/network/public/cpp/url_request_mojom_traits.h
 @@ -107,6 +107,10 @@ struct COMPONENT_EXPORT(NETWORK_CPP_BASE)
@@ -1351,7 +1355,7 @@ index f9569880651968224c0425a9938c517ad19f69c0..68146e625db6531faa538b93a1cd5a36
        network::ResourceRequest::TrustedParams::EnabledClientHints>&
    enabled_client_hints(
 diff --git a/services/network/public/mojom/network_context.mojom b/services/network/public/mojom/network_context.mojom
-index b8be21cebc570e3e5b66e0c9a3694b971dec066f..8b5796037da4301111a9e82d9519cbc682f8be50 100644
+index b8be21c..8b57960 100644
 --- a/services/network/public/mojom/network_context.mojom
 +++ b/services/network/public/mojom/network_context.mojom
 @@ -118,6 +118,10 @@ const uint32 kWebSocketOptionBlockThirdPartyCookies = 2;
@@ -1377,7 +1381,7 @@ index b8be21cebc570e3e5b66e0c9a3694b971dec066f..8b5796037da4301111a9e82d9519cbc6
  
  struct IdAndAllowlistedPatterns {
 diff --git a/services/network/public/mojom/url_request.mojom b/services/network/public/mojom/url_request.mojom
-index 6885d6fb6ad69b5e5bcb090fe2910260e88a8e55..21224c54707ac5d04b621eb5833f2ffc625c6eef 100644
+index 6885d6f..21224c5 100644
 --- a/services/network/public/mojom/url_request.mojom
 +++ b/services/network/public/mojom/url_request.mojom
 @@ -111,6 +111,10 @@ struct TrustedUrlRequestParams {
@@ -1392,7 +1396,7 @@ index 6885d6fb6ad69b5e5bcb090fe2910260e88a8e55..21224c54707ac5d04b621eb5833f2ffc
    // when it receives the AcceptCHFrame.
    EnabledClientHints? enabled_client_hints;
 diff --git a/services/network/url_loader.cc b/services/network/url_loader.cc
-index 395fb61bf946a2b038bca7f1eba1337b1401f417..917523cf4f154df2956b2d8b12aced7a7b06692d 100644
+index 395fb61..917523c 100644
 --- a/services/network/url_loader.cc
 +++ b/services/network/url_loader.cc
 @@ -533,6 +533,11 @@ URLLoader::URLLoader(
@@ -1408,7 +1412,7 @@ index 395fb61bf946a2b038bca7f1eba1337b1401f417..917523cf4f154df2956b2d8b12aced7a
      DCHECK(!url_request_->isolation_info().IsEmpty());
    }
 diff --git a/services/network/websocket.cc b/services/network/websocket.cc
-index 09a816c3759a53bdcf3d989df86d836ee8c0f503..e67e3b6ebb5f8c33f41affd0f56472a76391c749 100644
+index 09a816c..e67e3b6 100644
 --- a/services/network/websocket.cc
 +++ b/services/network/websocket.cc
 @@ -202,6 +202,9 @@ void WebSocket::WebSocketEventHandler::OnCreateURLRequest(
@@ -1422,7 +1426,7 @@ index 09a816c3759a53bdcf3d989df86d836ee8c0f503..e67e3b6ebb5f8c33f41affd0f56472a7
    if (impl_->throttling_profile_id_) {
      impl_->frame_interceptor_ = std::make_unique<WebSocketInterceptor>(
 diff --git a/services/network/websocket.h b/services/network/websocket.h
-index 707d8837d3ff3138cc4170053546c16b8eb8578c..04c54c5fe53bacf2799e97c10ee4783f706b9901 100644
+index 707d883..04c54c5 100644
 --- a/services/network/websocket.h
 +++ b/services/network/websocket.h
 @@ -100,6 +100,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebSocket : public mojom::WebSocket {
@@ -1436,7 +1440,7 @@ index 707d8837d3ff3138cc4170053546c16b8eb8578c..04c54c5fe53bacf2799e97c10ee4783f
  
    // These methods are called by the network delegate to forward these events to
 diff --git a/services/network/websocket_factory.cc b/services/network/websocket_factory.cc
-index ef4e8320bcc6f9aeb33c0752a86165eab8d90a05..2d9a1670a6f47b292abc39c359e9e3b88e327ef9 100644
+index ef4e832..2d9a167 100644
 --- a/services/network/websocket_factory.cc
 +++ b/services/network/websocket_factory.cc
 @@ -107,8 +107,12 @@ net::URLRequestContext* WebSocketFactory::GetURLRequestContext() {
@@ -1454,6 +1458,3 @@ index ef4e8320bcc6f9aeb33c0752a86165eab8d90a05..2d9a1670a6f47b292abc39c359e9e3b8
    }
  }
  
--- 
-2.54.0 (Apple Git-157)
-
