@@ -236,8 +236,10 @@ bool RunDirectCoreCanarySync(AegisAndroidCoreApi api, uint64_t core_id) {
   }
   BIO_set_data(bio.get(), &bio_state);
   BIO_set_init(bio.get(), 1);
-  // SSL_set_bio takes ownership of |bio|.
-  SSL_set_bio(ssl.get(), bio.get(), bio.release());
+  // SSL_set_bio takes ownership of |bio|. Release into a local before passing
+  // both rbio and wbio so C++ argument evaluation order cannot pass nullptr.
+  BIO* raw_bio = bio.release();
+  SSL_set_bio(ssl.get(), raw_bio, raw_bio);
 
   if (SSL_connect(ssl.get()) != 1) {
     return false;
@@ -599,7 +601,11 @@ class AccessAndroidCoreManager::Worker : public net::URLRequest::Delegate {
       return;
     }
     const std::string reg = registration_id_;
-    CleanupCore();
+    // Stage 4a: Immediately wipe credentials, drain active tunnels, and stop
+    // polling while retaining core_id_ and its bound 127.0.0.1:<port> socket
+    // until AccessAccountNodeSource confirms NetworkService removed the
+    // loopback config and calls Stop()/destroy() (Stage 4b).
+    RevokeForwarding(base::DoNothing());
     if (stopped_callback_ && !reg.empty()) {
       stopped_callback_.Run(reg);
     }

@@ -309,9 +309,11 @@ class AccessNetworkContextTransport
     std::vector<std::string> account_sites;
     std::set<std::string> account_fenced;
     uint64_t account_publication = 0;
-    bool account_rebind_required = false;
 #endif
-    mojo::RemoteSet<network::mojom::CustomProxyConfigClient> clients;
+    using CustomProxyClientSet =
+        mojo::RemoteSet<network::mojom::CustomProxyConfigClient>;
+    std::unique_ptr<CustomProxyClientSet> clients =
+        std::make_unique<CustomProxyClientSet>();
     uint64_t clients_generation = 0;
   };
 
@@ -352,6 +354,13 @@ class AccessNetworkContextTransport
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
   void PublishAccountConfig(PartitionState& state);
   void NotifyDefaultContextAttachedIfNeeded();
+  void RetireSupersededClients(
+      std::unique_ptr<PartitionState::CustomProxyClientSet> superseded,
+      network::mojom::CustomProxyConfigPtr fenced_config);
+  void OnRetiringClientDisconnected(uint64_t set_id,
+                                    mojo::RemoteSetElementId id);
+  void ScheduleDropRetiringClientSet(uint64_t set_id);
+  void DropRetiringClientSet(uint64_t set_id);
 #endif
   void Broadcast(PartitionState& state);
   void PublishPrivateContext(const aegis_access::OwnershipKey& owner,
@@ -415,6 +424,9 @@ class AccessNetworkContextTransport
 #else
       false;
 #endif
+  uint64_t next_retiring_client_set_id_ = 0;
+  std::map<uint64_t, std::unique_ptr<PartitionState::CustomProxyClientSet>>
+      retiring_client_sets_;
 #endif
   base::WeakPtrFactory<AccessNetworkContextTransport> weak_factory_{this};
 };

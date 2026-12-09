@@ -74,7 +74,7 @@ std::string FormatAuthorizationHeader(const net::AuthCredentials& creds) {
       aegis_access::FormatLoopbackBasicAuthorizationHeader(user, pass);
   CleanseSecretString(user);
   CleanseSecretString(pass);
-  return header.value_or(std::string());
+  return header ? std::move(*header) : std::string();
 }
 
 #if BUILDFLAG(IS_ANDROID)
@@ -388,17 +388,11 @@ void AccessAccountNodeSource::OnDefaultContextEvent(bool clients_disconnected) {
       rebind_demand_pending_ = true;
     }
     // Never reuse old loopback credentials or ports across a NetworkService
-    // disconnect/restart. Immediately revoke & retire the active core.
+    // disconnect/restart. Immediately revoke & retire the active core; any
+    // replacement NetworkContext will kick off re-preparation via the posted
+    // NotifyDefaultContextAttachedIfNeeded event.
     FenceAndRetireCurrentCore(/*publish_unavailable=*/true);
     state_observers_.Notify(/*purge_account_state=*/false);
-    auto* transport = AccessNetworkContextTransport::Get(profile_);
-    if ((continuous_demand_ || rebind_demand_pending_) &&
-        transport && transport->HasDefaultPartitionClients() &&
-        !scheduler_.account_id().empty() &&
-        scheduler_.active_node().has_value() && !preparing_ && !core_ready_) {
-      rebind_demand_pending_ = false;
-      StartPrepareSelectedNode();
-    }
     return;
   }
   // Replacement or newly attached NetworkContext: re-prepare when demand exists.
@@ -424,6 +418,18 @@ void AccessAccountNodeSource::OnNetworkEpochChanged() {
     if ((continuous_demand_ || had_waiters) &&
         !scheduler_.account_id().empty() &&
         scheduler_.active_node().has_value()) {
+      StartPrepareSelectedNode();
+    }
+    return;
+  }
+  if (!core_ready_ && !core_ &&
+      scheduler_.state() ==
+          aegis_access::AccountNodeSchedulerState::kAllNodesUnavailable &&
+      !scheduler_.account_id().empty() &&
+      (continuous_demand_ || rebind_demand_pending_ ||
+       !publication_waiters_.empty() || !request_waiters_.empty())) {
+    scheduler_.BeginDemandCycle();
+    if (scheduler_.active_node().has_value()) {
       StartPrepareSelectedNode();
     }
     return;
@@ -460,6 +466,7 @@ void AccessAccountNodeSource::ApplyCatalogSnapshot(
       std::move(snapshot.account_id), snapshot.generation, snapshot.loading,
       snapshot.failed, std::move(snapshot.nodes));
   ApplyTransition(transition, had_active_demand, explicit_session_revoked);
+  ReconcileAndroidAutomaticRulesIfNeeded();
 }
 
 void AccessAccountNodeSource::ApplyTransition(
@@ -481,6 +488,7 @@ void AccessAccountNodeSource::ApplyTransition(
       transport && transport->IsAndroidAccountConfigManaged();
   if (purge_account_state) {
     rebind_demand_pending_ = false;
+    last_published_gcsa_rules_version_.clear();
     if (android_managed) {
       if (auto* prefs = profile_->GetPrefs()) {
         if (prefs->FindPreference(aegis::prefs::kWebsiteAcceleratedSites)) {
@@ -555,6 +563,44 @@ void AccessAccountNodeSource::ApplyTransition(
   }
 }
 
+void AccessAccountNodeSource::ReconcileAndroidAutomaticRulesIfNeeded() {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  auto* transport = AccessNetworkContextTransport::Get(profile_);
+  if (!transport || !transport->IsAndroidAccountConfigManaged() ||
+      scheduler_.account_id().empty()) {
+    return;
+  }
+  const auto gcsa = aegis::link::GetAccountGcsaRulesSnapshot(profile_);
+  const std::string gcsa_version = gcsa ? gcsa->version : std::string();
+  const bool has_intent =
+      AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
+          profile_);
+  if (has_intent) {
+    continuous_demand_ = true;
+    if (!core_ready_) {
+      // Ensure fail-closed fence is active whenever protection intent activates
+      // (including cached GCSA rules restored during kWaitingForCatalog).
+      transport->EnsureAndroidAccountFenceIfNeeded();
+    }
+    if (!core_ready_ && !preparing_ && scheduler_.active_node().has_value()) {
+      StartPrepareSelectedNode();
+      return;
+    }
+  }
+  if (core_ready_ && bound_owner_ && active_port_ > 1 &&
+      !active_username_.empty() && !active_password_.empty() &&
+      gcsa_version != last_published_gcsa_rules_version_) {
+    std::string auth_header = FormatAuthorizationHeader(
+        net::AuthCredentials(active_username_, active_password_));
+    if (!auth_header.empty()) {
+      last_published_gcsa_rules_version_ = gcsa_version;
+      transport->PublishAccountLoopbackRegistrationWithAck(
+          *bound_owner_, active_port_, auth_header, base::DoNothing());
+      CleanseSecretString(auth_header);
+    }
+  }
+}
+
 void AccessAccountNodeSource::CommitAccountIdentityIfNeeded(
     const std::string& account_id) {
   auto* identity = AccessIdentityGenerationSource::GetOrCreate(profile_);
@@ -620,6 +666,9 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
         active_registration_id_);
   }
   active_registration_id_.clear();
+  if (clear_loopback_subscription) {
+    last_published_gcsa_rules_version_.clear();
+  }
   active_port_ = 0;
   CleanseSecretU16String(active_username_);
   CleanseSecretU16String(active_password_);
@@ -948,6 +997,11 @@ void AccessAccountNodeSource::StartPrepareSelectedNode() {
     return;
   }
 #endif
+  if (core_ || lease_controller_ || !active_registration_id_.empty()) {
+    // Never overwrite a live core without revoking forwarding and waiting for
+    // NetworkService removal ACK (Stage 4a/4b).
+    FenceAndRetireCurrentCore(/*publish_unavailable=*/true);
+  }
   rebind_demand_pending_ = false;
   lease_renewal_timer_.Stop();
   health_timer_.Stop();
@@ -1093,6 +1147,8 @@ void AccessAccountNodeSource::OnCorePrepared(uint64_t epoch,
 
   std::string auth_header =
       FormatAuthorizationHeader(*result.local_credentials);
+  const auto gcsa = aegis::link::GetAccountGcsaRulesSnapshot(profile_);
+  last_published_gcsa_rules_version_ = gcsa ? gcsa->version : std::string();
   const bool attached = transport->HasDefaultPartitionClients();
   const uint16_t port = result.port;
   transport->PublishAccountLoopbackRegistrationWithAck(
@@ -1191,6 +1247,7 @@ void AccessAccountNodeSource::OnCoreActivated(uint64_t epoch,
 void AccessAccountNodeSource::CompleteCoreReady(uint64_t epoch,
                                                 uint64_t attempt_id,
                                                 AccessLocalCoreReady result) {
+  const auto weak_self = weak_factory_.GetWeakPtr();
   active_registration_id_ = result.registration_id;
   active_port_ = result.port;
   CleanseSecretU16String(active_username_);
@@ -1202,11 +1259,19 @@ void AccessAccountNodeSource::CompleteCoreReady(uint64_t epoch,
   core_ready_ = scheduler_.RecordProbeSuccess(epoch);
   ScheduleHealthProbe(steady_health_interval_);
   state_observers_.Notify(/*purge_account_state=*/false);
+  if (!weak_self || destroying_ || epoch != scheduler_.schedule_epoch() ||
+      attempt_id != core_attempt_id_) {
+    return;
+  }
 
   auto pub_callbacks = std::move(publication_waiters_);
   publication_waiters_.clear();
   for (auto& callback : pub_callbacks) {
     std::move(callback).Run(result);
+  }
+  if (!weak_self || destroying_ || epoch != scheduler_.schedule_epoch() ||
+      attempt_id != core_attempt_id_) {
+    return;
   }
 
   if (core_ && core_->RequiresPostRegistrationActivation()) {
@@ -1218,6 +1283,9 @@ void AccessAccountNodeSource::CompleteCoreReady(uint64_t epoch,
     return;
   }
 
+  if (!bound_owner_) {
+    return;
+  }
   if (!request_waiters_.empty()) {
     PublishCurrentPolicyIfPresent(
         *bound_owner_,
@@ -1397,6 +1465,7 @@ void AccessAccountNodeSource::OnHealthProbeCompleted(
   }
   health_probe_in_flight_ = false;
 
+  const auto weak_self = weak_factory_.GetWeakPtr();
   auto waiters = std::move(verify_waiters_);
   verify_waiters_.clear();
 
@@ -1405,12 +1474,20 @@ void AccessAccountNodeSource::OnHealthProbeCompleted(
     for (auto& waiter : waiters) {
       std::move(waiter).Run(result);
     }
+    if (!weak_self || destroying_ || epoch != scheduler_.schedule_epoch() ||
+        attempt_id != core_attempt_id_) {
+      return;
+    }
     ScheduleHealthProbe(steady_health_interval_);
     return;
   }
 
   for (auto& waiter : waiters) {
     std::move(waiter).Run(result);
+  }
+  if (!weak_self || destroying_ || epoch != scheduler_.schedule_epoch() ||
+      attempt_id != core_attempt_id_) {
+    return;
   }
 
   const auto next = scheduler_.RecordProbeFailure(epoch);

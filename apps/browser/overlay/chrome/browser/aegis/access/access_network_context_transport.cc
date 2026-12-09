@@ -13,6 +13,7 @@
 #include "base/functional/callback_helpers.h"
 #include "base/no_destructor.h"
 #include "base/process/process_handle.h"
+#include "base/strings/string_util.h"
 #include "base/task/bind_post_task.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/uuid.h"
@@ -29,6 +30,7 @@
 #include "components/aegis_access/access_automatic_rule_engine.h"
 #include "components/aegis_access/access_website_acceleration_mode.h"
 #include "components/prefs/pref_service.h"
+#include "components/proxy_config/proxy_config_pref_names.h"
 #include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "net/base/proxy_server.h"
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
@@ -128,32 +130,51 @@ void ScrubLoopbackConfigToFailClosed(
   }
 }
 
-bool UpdateLoopbackConfigEndpoint(network::mojom::CustomProxyConfig* config,
-                                  uint16_t port,
-                                  const std::string& authorization) {
-  if (!config || port <= 1 || authorization.empty()) {
+network::mojom::CustomProxyConfigPtr MakeEmptyReverseBypassLoopbackConfig(
+    uint16_t port,
+    std::string_view authorization) {
+  auto config = network::mojom::CustomProxyConfig::New();
+  config->rules.type = net::ProxyConfig::ProxyRules::Type::PROXY_LIST;
+  config->rules.single_proxies.SetSingleProxyServer(
+      net::ProxyServer::FromSchemeHostAndPort(net::ProxyServer::SCHEME_HTTP,
+                                              "127.0.0.1", port));
+  config->rules.reverse_bypass = true;
+  config->should_override_existing_config = false;
+  config->allow_non_idempotent_methods = true;
+  config->connect_tunnel_headers.SetHeader(
+      net::HttpRequestHeaders::kProxyAuthorization, std::string(authorization));
+  return config;
+}
+
+bool IsEnterpriseProxyManaged(const PrefService* prefs) {
+  if (!prefs) {
     return false;
   }
-  const net::ProxyServer endpoint = net::ProxyServer::FromSchemeHostAndPort(
-      net::ProxyServer::SCHEME_HTTP, "127.0.0.1", port);
-  bool updated = false;
-  if (HasLoopbackProxyServer(config->rules.single_proxies)) {
-    config->rules.single_proxies.SetSingleProxyServer(endpoint);
-    updated = true;
+  const auto* pref = prefs->FindPreference(proxy_config::prefs::kProxy);
+  return pref && pref->IsManaged();
+}
+
+std::optional<std::string> CanonicalizeSiteHost(std::string_view raw) {
+  std::string_view trimmed = base::TrimWhitespaceASCII(raw, base::TRIM_ALL);
+  while (!trimmed.empty() && trimmed.back() == '.') {
+    trimmed.remove_suffix(1);
   }
-  if (HasLoopbackProxyServer(config->rules.proxies_for_http)) {
-    config->rules.proxies_for_http.SetSingleProxyServer(endpoint);
-    updated = true;
+  if (trimmed.empty() ||
+      trimmed.find_first_of("/?#@\\ \t\r\n") != std::string_view::npos) {
+    return std::nullopt;
   }
-  if (HasLoopbackProxyServer(config->rules.proxies_for_https)) {
-    config->rules.proxies_for_https.SetSingleProxyServer(endpoint);
-    updated = true;
+  const GURL url("https://" + std::string(trimmed) + "/");
+  if (!url.is_valid() || !url.has_host() || url.has_port() ||
+      url.has_username() || url.has_password() || url.path() != "/") {
+    return std::nullopt;
   }
-  if (updated) {
-    config->connect_tunnel_headers.SetHeader(
-        net::HttpRequestHeaders::kProxyAuthorization, authorization);
+  std::string canonical(url.host());
+  while (!canonical.empty() && canonical.back() == '.') {
+    canonical.pop_back();
   }
-  return updated;
+  return IsCanonicalExactHost(canonical)
+             ? std::optional<std::string>(std::move(canonical))
+             : std::nullopt;
 }
 
 std::string PortalCanonicalHost() {
@@ -198,8 +219,11 @@ std::set<std::string> ReadOriginalConnectionSitesFromPrefs(
   }
   for (const auto& entry :
        prefs->GetList(aegis::prefs::kWebsiteOriginalConnectionSites)) {
-    if (entry.is_string() && IsCanonicalExactHost(entry.GetString())) {
-      out.insert(entry.GetString());
+    if (!entry.is_string()) {
+      continue;
+    }
+    if (auto canonical = CanonicalizeSiteHost(entry.GetString())) {
+      out.insert(std::move(*canonical));
     }
   }
   return out;
@@ -229,18 +253,21 @@ std::vector<std::string> ReadManualAcceleratedSitesFromPrefs(
   std::set<std::string> seen;
   for (const auto& entry :
        prefs->GetList(aegis::prefs::kWebsiteAcceleratedSites)) {
-    if (!entry.is_string() || !IsCanonicalExactHost(entry.GetString())) {
+    if (!entry.is_string()) {
       continue;
     }
-    const std::string& site = entry.GetString();
+    auto canonical = CanonicalizeSiteHost(entry.GetString());
+    if (!canonical) {
+      continue;
+    }
     // Layer 3 (per-site original connection, including subdomains) and Layer 4
     // (portal / region / local / LAN mandatory direct) always override Layer 5.
-    if (MatchesSiteOrSubdomain(site, original_sites) ||
-        IsMandatoryDirectHost(site, portal_host)) {
+    if (MatchesSiteOrSubdomain(*canonical, original_sites) ||
+        IsMandatoryDirectHost(*canonical, portal_host)) {
       continue;
     }
-    if (seen.insert(site).second) {
-      out.push_back(site);
+    if (seen.insert(*canonical).second) {
+      out.push_back(std::move(*canonical));
     }
   }
   return out;
@@ -443,16 +470,6 @@ void AccessNetworkContextTransport::OnServiceProcessCrashed(
 
 void AccessNetworkContextTransport::OnNetworkServiceExited(
     content::ServiceProcessId service_process) {
-#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
-  if (android_account_config_managed_) {
-    auto found = partitions_.find("<default>");
-    if (found != partitions_.end() && found->second.account_config) {
-      ScrubLoopbackConfigToFailClosed(found->second.account_config.get());
-      found->second.account_rebind_required = true;
-      default_context_observers_.Notify(/*clients_disconnected=*/true);
-    }
-  }
-#endif
   for (auto& [partition, state] : partitions_) {
     const auto retired = std::erase_if(
         state.disconnected_private_contexts, [&](const auto& item) {
@@ -517,30 +534,40 @@ bool AccessNetworkContextTransport::ConfigureNetworkContext(
     return false;
   }
 
-  PartitionState& state = transport->partitions_[*key];
+  PartitionState& initial_state = transport->partitions_[*key];
+  if (initial_state.clients_generation ==
+      std::numeric_limits<uint64_t>::max()) {
+    return false;
+  }
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
-  bool evicted_superseded_clients = false;
   if (*key == "<default>") {
     if (transport->android_account_config_managed_ &&
-        state.clients_generation > 0 && state.account_config) {
+        initial_state.clients_generation > 0 && initial_state.account_config) {
       // Never hand a previous NetworkContext's loopback port or credentials to
       // a replacement NetworkContext even if ConfigureNetworkContext races
       // ahead of the old Mojo pipe disconnect handler.
-      ScrubLoopbackConfigToFailClosed(state.account_config.get());
-      state.account_rebind_required = true;
-      if (!state.clients.empty()) {
-        // Fence and evict superseded default-partition clients from the
-        // previous NetworkContext so their late Mojo EOF cannot abort or kill
-        // the replacement context's rotated loopback registration.
-        const auto fenced = transport->BuildConfig(state);
-        for (auto& old_client : state.clients) {
-          old_client->OnCustomProxyConfigUpdated(fenced->Clone(),
-                                                 base::DoNothing());
+      ScrubLoopbackConfigToFailClosed(initial_state.account_config.get());
+      if (!initial_state.clients->empty()) {
+        // Retire the previous core while old clients are still attached so
+        // Stage 4b holds the bound loopback port until every superseded client
+        // ACKs the fail-closed fence or disconnects, then move those superseded
+        // clients out of state.clients so their late EOF cannot kill the
+        // replacement NetworkContext's rotated core.
+        const auto weak_transport = transport->weak_factory_.GetWeakPtr();
+        transport->default_context_observers_.Notify(
+            /*clients_disconnected=*/true);
+        if (!weak_transport) {
+          return false;
         }
-        state.clients.Clear();
-        evicted_superseded_clients = true;
+        PartitionState& after_notify = transport->partitions_[*key];
+        auto superseded = std::move(after_notify.clients);
+        after_notify.clients =
+            std::make_unique<PartitionState::CustomProxyClientSet>();
+        transport->RetireSupersededClients(
+            std::move(superseded), transport->BuildConfig(after_notify));
       }
     }
+    PartitionState& post_retire = transport->partitions_[*key];
     const bool apply_startup_fence =
         transport->pending_android_account_fence_ ||
 #if BUILDFLAG(IS_ANDROID)
@@ -549,24 +576,16 @@ bool AccessNetworkContextTransport::ConfigureNetworkContext(
         false;
 #endif
     transport->pending_android_account_fence_ = false;
-    if (!state.account_config && apply_startup_fence &&
+    if (!post_retire.account_config && apply_startup_fence &&
         ProfileHasPersistedAccountProtectionIntent(profile)) {
-      state.account_config = BuildAndroidAccountProxyConfig(
+      post_retire.account_config = BuildAndroidAccountProxyConfig(
           profile, /*port=*/1, /*authorization=*/"");
     }
   }
 #endif
+  PartitionState& state = transport->partitions_[*key];
   network_context_params->initial_custom_proxy_config =
       transport->BuildConfig(state);
-#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
-  if (evicted_superseded_clients) {
-    // Retire any core bound to the superseded NetworkContext before attaching
-    // the replacement client; the posted NotifyDefaultContextAttachedIfNeeded
-    // below will launch a fresh core with rotated port and credentials.
-    transport->default_context_observers_.Notify(
-        /*clients_disconnected=*/true);
-  }
-#endif
   mojo::PendingRemote<network::mojom::CustomProxyConfigClient> client;
   network_context_params->custom_proxy_config_client_receiver =
       client.InitWithNewPipeAndPassReceiver();
@@ -574,9 +593,9 @@ bool AccessNetworkContextTransport::ConfigureNetworkContext(
     return false;
   }
   ++state.clients_generation;
-  state.clients.Add(std::move(client));
+  state.clients->Add(std::move(client));
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
-  state.clients.set_disconnect_handler(base::BindRepeating(
+  state.clients->set_disconnect_handler(base::BindRepeating(
       [](base::WeakPtr<AccessNetworkContextTransport> self,
          std::string partition, mojo::RemoteSetElementId) {
         if (!self) return;
@@ -586,13 +605,26 @@ bool AccessNetworkContextTransport::ConfigureNetworkContext(
         if (partition == "<default>" && self->android_account_config_managed_) {
           if (current.account_config) {
             ScrubLoopbackConfigToFailClosed(current.account_config.get());
-            current.account_rebind_required = true;
           }
           self->default_context_observers_.Notify(/*clients_disconnected=*/true);
+          if (!self) return;
+          found = self->partitions_.find(partition);
+          if (found != self->partitions_.end() &&
+              !found->second.clients->empty()) {
+            base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+                FROM_HERE,
+                base::BindOnce(&AccessNetworkContextTransport::
+                                   NotifyDefaultContextAttachedIfNeeded,
+                               self->weak_factory_.GetWeakPtr()));
+          }
         }
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
-        if (!current.account_fenced.empty() || !current.account_sites.empty())
-          self->PublishAccountConfig(current);
+        found = self->partitions_.find(partition);
+        if (found != self->partitions_.end() &&
+            (!found->second.account_fenced.empty() ||
+             !found->second.account_sites.empty())) {
+          self->PublishAccountConfig(found->second);
+        }
 #endif
       }, transport->weak_factory_.GetWeakPtr(), *key));
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
@@ -683,14 +715,13 @@ void AccessNetworkContextTransport::SetSubscriptionConfig(
   ++state.account_publication;
   state.account_sites.clear();
   state.account_fenced.clear();
-  state.account_rebind_required = false;
   state.account_config = std::move(config);
   UpdateClientConfigs(state, BuildConfig(state), std::move(done));
 }
 
 bool AccessNetworkContextTransport::HasDefaultPartitionClients() const {
   const auto it = partitions_.find("<default>");
-  return it != partitions_.end() && !it->second.clients.empty();
+  return it != partitions_.end() && !it->second.clients->empty();
 }
 
 base::CallbackListSubscription
@@ -707,6 +738,55 @@ AccessNetworkContextTransport::AddNetworkEpochChangedObserver(
 
 void AccessNetworkContextTransport::NotifyDefaultContextAttachedIfNeeded() {
   default_context_observers_.Notify(/*clients_disconnected=*/false);
+}
+
+void AccessNetworkContextTransport::RetireSupersededClients(
+    std::unique_ptr<PartitionState::CustomProxyClientSet> superseded,
+    network::mojom::CustomProxyConfigPtr fenced_config) {
+  if (!superseded || superseded->empty()) {
+    return;
+  }
+  const uint64_t set_id = ++next_retiring_client_set_id_;
+  PartitionState::CustomProxyClientSet* raw = superseded.get();
+  retiring_client_sets_.emplace(set_id, std::move(superseded));
+  raw->set_disconnect_handler(base::BindRepeating(
+      &AccessNetworkContextTransport::OnRetiringClientDisconnected,
+      weak_factory_.GetWeakPtr(), set_id));
+  base::RepeatingClosure barrier = base::BarrierClosure(
+      raw->size(),
+      base::BindOnce(
+          &AccessNetworkContextTransport::ScheduleDropRetiringClientSet,
+          weak_factory_.GetWeakPtr(), set_id));
+  for (auto& old_client : *raw) {
+    auto settled = mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+        base::BindOnce([](base::RepeatingClosure done) { done.Run(); },
+                       barrier));
+    old_client->OnCustomProxyConfigUpdated(
+        fenced_config ? fenced_config->Clone()
+                      : network::mojom::CustomProxyConfig::New(),
+        std::move(settled));
+  }
+}
+
+void AccessNetworkContextTransport::OnRetiringClientDisconnected(
+    uint64_t set_id,
+    mojo::RemoteSetElementId) {
+  auto it = retiring_client_sets_.find(set_id);
+  if (it != retiring_client_sets_.end() && it->second->empty()) {
+    ScheduleDropRetiringClientSet(set_id);
+  }
+}
+
+void AccessNetworkContextTransport::ScheduleDropRetiringClientSet(
+    uint64_t set_id) {
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&AccessNetworkContextTransport::DropRetiringClientSet,
+                     weak_factory_.GetWeakPtr(), set_id));
+}
+
+void AccessNetworkContextTransport::DropRetiringClientSet(uint64_t set_id) {
+  retiring_client_sets_.erase(set_id);
 }
 
 bool AccessNetworkContextTransport::RegisterAccountLoopbackEndpoint(
@@ -727,35 +807,27 @@ void AccessNetworkContextTransport::PublishAccountLoopbackRegistrationWithAck(
     return;
   }
   auto& state = partitions_.at("<default>");
-  if (state.clients.empty()) {
+  if (state.clients->empty()) {
     std::move(completion).Run(false);
     return;
   }
   android_account_config_managed_ = true;
+  network::mojom::CustomProxyConfigPtr next_config;
   if (ProfileHasPersistedAccountProtectionIntent(profile_)) {
-    state.account_config =
+    next_config =
         BuildAndroidAccountProxyConfig(profile_, port, authorization);
-  } else if (state.account_config) {
-    UpdateLoopbackConfigEndpoint(state.account_config.get(), port,
-                                 authorization);
+    if (!next_config) {
+      // Never silently fail open to DIRECT when protection intent is active.
+      std::move(completion).Run(false);
+      return;
+    }
   } else {
     // Register the authenticated loopback endpoint with reverse_bypass=true and
     // zero matched sites (all URLs stay DIRECT until a site rule is added),
-    // ensuring NetworkService explicitly ACKs the port/credentials before
-    // Stage 3 ActivateLoopback opens the listener.
-    auto config = network::mojom::CustomProxyConfig::New();
-    config->rules.type = net::ProxyConfig::ProxyRules::Type::PROXY_LIST;
-    config->rules.single_proxies.SetSingleProxyServer(
-        net::ProxyServer::FromSchemeHostAndPort(net::ProxyServer::SCHEME_HTTP,
-                                                "127.0.0.1", port));
-    config->rules.reverse_bypass = true;
-    config->should_override_existing_config = false;
-    config->allow_non_idempotent_methods = true;
-    config->connect_tunnel_headers.SetHeader(
-        net::HttpRequestHeaders::kProxyAuthorization, authorization);
-    state.account_config = std::move(config);
+    // always replacing any stale prior rules rather than mutating them.
+    next_config = MakeEmptyReverseBypassLoopbackConfig(port, authorization);
   }
-  state.account_rebind_required = false;
+  state.account_config = std::move(next_config);
   ++state.account_publication;
   UpdateClientConfigs(state, BuildConfig(state), std::move(completion));
 }
@@ -767,26 +839,35 @@ void AccessNetworkContextTransport::ClearOrFenceAccountLoopbackWithAck(
     std::move(done).Run(true);
     return;
   }
-  pending_android_account_fence_ =
+  const bool keep_fence =
       publish_unavailable && ProfileHasPersistedAccountProtectionIntent(profile_);
   const auto it = partitions_.find("<default>");
-  if (it == partitions_.end()) {
+  if (it == partitions_.end() || it->second.clients_generation == 0) {
+    pending_android_account_fence_ = keep_fence;
     std::move(done).Run(true);
     return;
   }
+  pending_android_account_fence_ = false;
   auto& state = it->second;
   ++state.account_publication;
-  if (publish_unavailable &&
-      ProfileHasPersistedAccountProtectionIntent(profile_)) {
-    state.account_config =
-        BuildAndroidAccountProxyConfig(profile_, /*port=*/1, "");
+  if (keep_fence) {
+    auto fenced = BuildAndroidAccountProxyConfig(profile_, /*port=*/1, "");
+    if (fenced) {
+      state.account_config = std::move(fenced);
+    } else if (state.account_config) {
+      ScrubLoopbackConfigToFailClosed(state.account_config.get());
+    } else {
+      // Fail closed rather than silently resetting to DIRECT.
+      state.account_config =
+          MakeEmptyReverseBypassLoopbackConfig(/*port=*/1, "");
+      state.account_config->rules.reverse_bypass = false;
+    }
   } else {
     state.account_config.reset();
     state.account_sites.clear();
     state.account_fenced.clear();
-    state.account_rebind_required = false;
   }
-  if (state.clients.empty()) {
+  if (state.clients->empty()) {
     std::move(done).Run(true);
     return;
   }
@@ -832,7 +913,7 @@ bool AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
     return false;
   }
   const auto* prefs = profile->GetPrefs();
-  if (!prefs) {
+  if (!prefs || IsEnterpriseProxyManaged(prefs)) {
     return false;
   }
   const auto mode =
@@ -972,9 +1053,10 @@ void AccessNetworkContextTransport::EnsureAndroidAccountFenceIfNeeded() {
   if (state.account_config) {
     return;
   }
+  ++state.account_publication;
   state.account_config =
       BuildAndroidAccountProxyConfig(profile_, /*port=*/1, "");
-  if (!state.clients.empty()) {
+  if (!state.clients->empty()) {
     UpdateClientConfigs(state, BuildConfig(state), base::DoNothing());
   }
 }
@@ -1000,7 +1082,7 @@ bool AccessNetworkContextTransport::AccountDispatchBlocked(const GURL& url) cons
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 void AccessNetworkContextTransport::PublishAccountConfig(PartitionState& state) {
   const auto revision = ++state.account_publication;
-  if (state.clients.empty()) return;
+  if (state.clients->empty()) return;
   auto config = BuildConfig(state);
   if (!config) return;
   UpdateClientConfigs(state, config, base::BindOnce(
@@ -1826,7 +1908,7 @@ AccessNetworkContextTransport::RepublishCurrentConfigWithAck(
     return fail(AccessNetworkConfigAckStatus::kMissingPartition);
   }
   PartitionState& state = it->second;
-  if (state.clients.empty()) {
+  if (state.clients->empty()) {
     return fail(AccessNetworkConfigAckStatus::kNoClients);
   }
   network::mojom::CustomProxyConfigPtr config = BuildConfig(state);
@@ -1834,7 +1916,7 @@ AccessNetworkContextTransport::RepublishCurrentConfigWithAck(
     return fail(AccessNetworkConfigAckStatus::kBuildFailed);
   }
 
-  const size_t required_acks = state.clients.size();
+  const size_t required_acks = state.clients->size();
   UpdateClientConfigs(state, config, std::move(all_clients_settled));
   return {AccessNetworkConfigAckStatus::kStarted, required_acks};
 }
@@ -1862,14 +1944,14 @@ AccessNetworkContextTransport::PublishPolicyCandidateWithAck(
     return fail(AccessNetworkConfigAckStatus::kMissingPartition);
   }
   PartitionState& state = it->second;
-  if (state.clients.empty()) {
+  if (state.clients->empty()) {
     return fail(AccessNetworkConfigAckStatus::kNoClients);
   }
   if (!SelectionMatchesIdentity(state, identity)) {
     return fail(AccessNetworkConfigAckStatus::kInvalidPublication);
   }
 
-  const size_t required_acks = state.clients.size();
+  const size_t required_acks = state.clients->size();
   PublishPolicyCandidateToClients(state, identity, owner,
                                   std::move(all_clients_settled));
   return {AccessNetworkConfigAckStatus::kStarted, required_acks};
@@ -1947,7 +2029,7 @@ bool AccessNetworkContextTransport::PublicationStillCurrent(
       partitions_.find(identity.selector.owner.storage_partition_token);
   return it != partitions_.end() &&
          it->second.clients_generation == clients_generation &&
-         it->second.clients.size() == client_count &&
+         it->second.clients->size() == client_count &&
          SelectionMatchesIdentity(it->second, identity);
 }
 
@@ -1969,7 +2051,7 @@ void AccessNetworkContextTransport::PublishPolicyCandidateToClients(
 
   auto all_succeeded = std::make_shared<bool>(true);
   base::RepeatingClosure barrier = base::BarrierClosure(
-      state.clients.size(),
+      state.clients->size(),
       base::BindOnce(
           [](base::WeakPtr<AccessNetworkContextTransport> transport,
              aegis_access::PolicyPublicationIdentity identity,
@@ -1982,9 +2064,9 @@ void AccessNetworkContextTransport::PublishPolicyCandidateToClients(
             std::move(completion).Run(*succeeded && current);
           },
           weak_factory_.GetWeakPtr(), identity, state.clients_generation,
-          state.clients.size(), all_succeeded, std::move(all_clients_settled)));
+          state.clients->size(), all_succeeded, std::move(all_clients_settled)));
 
-  for (auto& client : state.clients) {
+  for (auto& client : *state.clients) {
     base::OnceCallback<void(bool)> result =
         mojo::WrapCallbackWithDefaultInvokeIfNotRun(
             base::BindOnce(
@@ -2005,7 +2087,7 @@ void AccessNetworkContextTransport::UpdateClientConfigs(
     base::OnceCallback<void(bool)> all_clients_settled) {
   auto all_succeeded = std::make_shared<bool>(true);
   base::RepeatingClosure barrier = base::BarrierClosure(
-      state.clients.size(),
+      state.clients->size(),
       base::BindOnce(
           [](std::shared_ptr<bool> succeeded,
              base::OnceCallback<void(bool)> completion) {
@@ -2013,7 +2095,7 @@ void AccessNetworkContextTransport::UpdateClientConfigs(
           },
           all_succeeded, std::move(all_clients_settled)));
 
-  for (auto& client : state.clients) {
+  for (auto& client : *state.clients) {
     base::OnceCallback<void(bool)> result =
         mojo::WrapCallbackWithDefaultInvokeIfNotRun(
             base::BindOnce(
@@ -2056,7 +2138,7 @@ void AccessNetworkContextTransport::FlushClientsForTesting(
   }
   auto it = partitions_.find(*key);
   if (it != partitions_.end()) {
-    it->second.clients.FlushForTesting();
+    it->second.clients->FlushForTesting();
   }
 }
 
@@ -2134,7 +2216,7 @@ void AccessNetworkContextTransport::Broadcast(PartitionState& state) {
   if (!config) {
     return;
   }
-  for (auto& client : state.clients) {
+  for (auto& client : *state.clients) {
     client->OnCustomProxyConfigUpdated(config->Clone(), base::DoNothing());
   }
 }

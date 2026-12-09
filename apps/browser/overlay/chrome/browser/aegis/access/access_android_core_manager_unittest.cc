@@ -245,5 +245,53 @@ TEST_F(AccessAndroidCoreManagerTest,
                                 "revoke_loopback", "destroy"}));
 }
 
+TEST_F(AccessAndroidCoreManagerTest,
+       UnexpectedCoreExitRevokesCredentialsWhileHoldingPortUntilStop) {
+  ScopedAndroidCoreApiForTesting scoped_api(&kFakeApi);
+  AccessAndroidCoreManager manager(R"({"outbounds":[{"protocol":"vless"}]})");
+  manager.SetUpstreamProbeForTesting(
+      base::BindRepeating([](const AegisAndroidCoreApi&, uint64_t) {
+        return true;
+      }));
+
+  base::test::TestFuture<std::string> stopped_notification;
+  manager.SetStoppedCallback(stopped_notification.GetRepeatingCallback());
+
+  base::test::TestFuture<AccessAndroidLoopbackReady> prepared;
+  manager.Prepare(prepared.GetCallback());
+  const auto ready = prepared.Get();
+  ASSERT_TRUE(ready.ready);
+
+  base::test::TestFuture<bool> activated;
+  manager.Activate(base::Minutes(5), activated.GetCallback());
+  EXPECT_TRUE(activated.Get());
+
+  // Simulate unexpected Xray core exit while NetworkService still holds the
+  // loopback route: CheckCoreRunning() must revoke credentials immediately
+  // while retaining the bound 127.0.0.1:<port> socket until Stop() runs.
+  {
+    base::AutoLock guard(State().lock);
+    State().running = false;
+  }
+
+  EXPECT_EQ(stopped_notification.Get(), ready.registration_id);
+  {
+    base::AutoLock guard(State().lock);
+    EXPECT_TRUE(State().port_held);
+    EXPECT_TRUE(State().last_user.empty());
+    EXPECT_TRUE(State().last_pass.empty());
+    EXPECT_EQ(State().events.back(), "revoke_loopback");
+  }
+
+  base::test::TestFuture<void> stopped;
+  manager.Stop(stopped.GetCallback());
+  EXPECT_TRUE(stopped.Wait());
+  {
+    base::AutoLock guard(State().lock);
+    EXPECT_FALSE(State().port_held);
+    EXPECT_EQ(State().events.back(), "destroy");
+  }
+}
+
 }  // namespace
 }  // namespace aegis::access

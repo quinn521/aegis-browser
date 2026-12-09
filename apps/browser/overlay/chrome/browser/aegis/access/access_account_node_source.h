@@ -171,6 +171,7 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
       const aegis_access::AccountNodeScheduleTransition& transition,
       bool had_active_demand,
       bool explicit_session_revoked = false);
+  void ReconcileAndroidAutomaticRulesIfNeeded();
   void CommitAccountIdentityIfNeeded(const std::string& account_id);
   void FenceAndRetireCurrentCore(bool publish_unavailable,
                                  bool clear_loopback_subscription = false);
@@ -236,6 +237,7 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
   std::unique_ptr<aegis_access::AndroidLoopbackLeaseController> lease_controller_;
   std::optional<aegis_access::OwnershipKey> bound_owner_;
   std::string active_registration_id_;
+  std::string last_published_gcsa_rules_version_;
   uint16_t active_port_ = 0;
   std::u16string active_username_;
   std::u16string active_password_;

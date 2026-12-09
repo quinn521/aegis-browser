@@ -1,6 +1,7 @@
 // Copyright 2026 GCSA
 #include "chrome/browser/ui/webui/aegis/link_account_core.h"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -42,6 +43,9 @@ constexpr char kPortalRuleVersionHeader[] = "X-Aegis-Rules-Version";
 constexpr size_t kMaxPortalRuleBytes = 512 * 1024;
 constexpr uint32_t kMaxSessionRetryAttempts = 5;
 constexpr base::TimeDelta kInitialSessionRetryDelay = base::Seconds(5);
+constexpr uint32_t kMaxCookieListenerRebindExponent = 6;
+constexpr base::TimeDelta kInitialCookieListenerRebindDelay =
+    base::Milliseconds(100);
 
 std::string FormatUtcIso8601(base::Time time) {
   base::Time::Exploded exp{};
@@ -102,6 +106,8 @@ class AccountCore final
     session_verification_pending_ = false;
     session_retry_attempts_ = 0;
     session_retry_timer_.Stop();
+    cookie_listener_rebind_attempts_ = 0;
+    cookie_rebind_timer_.Stop();
     const bool revoking = admitted.empty();
     if (revoking) {
       session_loader_.reset();
@@ -132,12 +138,7 @@ class AccountCore final
       return;
     }
     RestoreCachedRulesForSession();
-    profile_->GetDefaultStoragePartition()
-        ->GetCookieManagerForBrowserProcess()
-        ->AddCookieChangeListener(portal_, std::nullopt,
-                                  listener_.BindNewPipeAndPassRemote());
-    listener_.set_disconnect_handler(
-        base::BindOnce(&AccountCore::RevokeSession, base::Unretained(this)));
+    BindCookieChangeListener();
     Refresh();
     observers_.Notify();
   }
@@ -223,11 +224,51 @@ class AccountCore final
   void OnNetworkChanged(
       net::NetworkChangeNotifier::ConnectionType type) override {
     if (type != net::NetworkChangeNotifier::CONNECTION_NONE &&
-        session_verification_pending_ && account_.empty() &&
-        !session_loader_) {
+        session_verification_pending_ && !session_loader_) {
       session_retry_attempts_ = 0;
       RefreshSession();
     }
+  }
+
+  void BindCookieChangeListener() {
+    listener_.reset();
+    if (account_.empty() || !profile_ ||
+        !profile_->GetDefaultStoragePartition()) {
+      return;
+    }
+    profile_->GetDefaultStoragePartition()
+        ->GetCookieManagerForBrowserProcess()
+        ->AddCookieChangeListener(portal_, std::nullopt,
+                                  listener_.BindNewPipeAndPassRemote());
+    listener_.set_disconnect_handler(base::BindOnce(
+        &AccountCore::OnCookieListenerDisconnected, base::Unretained(this)));
+  }
+
+  void OnCookieListenerDisconnected() {
+    listener_.reset();
+    if (account_.empty() || !IsAccountAccelerationAdmitted(profile_)) {
+      return;
+    }
+    // NetworkService crash/restart drops CookieChangeListener without meaning
+    // the user signed out. Defer re-attachment onto the replacement
+    // CookieManager and re-verify the first-party portal session (which
+    // revokes only on explicit 401/403 or invalid session response).
+    const uint32_t shift = std::min(cookie_listener_rebind_attempts_,
+                                    kMaxCookieListenerRebindExponent);
+    const base::TimeDelta delay =
+        kInitialCookieListenerRebindDelay * (1u << shift);
+    ++cookie_listener_rebind_attempts_;
+    cookie_rebind_timer_.Start(FROM_HERE, delay, this,
+                               &AccountCore::RebindCookieListenerAndVerify);
+  }
+
+  void RebindCookieListenerAndVerify() {
+    if (account_.empty() || !IsAccountAccelerationAdmitted(profile_)) {
+      return;
+    }
+    BindCookieChangeListener();
+    session_retry_attempts_ = 0;
+    RefreshSession();
   }
 
   void ClearCachedAccountIdentityPrefs() {
@@ -246,6 +287,7 @@ class AccountCore final
   void RevokeSession() { Bind(std::string()); }
 
   void OnCookieChange(const net::CookieChangeInfo& change) override {
+    cookie_listener_rebind_attempts_ = 0;
     using Cause = net::CookieChangeCause;
     if (change.cause == Cause::OVERWRITE ||
         change.cause == Cause::INSERTED_NO_CHANGE_OVERWRITE ||
@@ -483,11 +525,14 @@ class AccountCore final
           RevokeSession();
           return;
         }
-        if (profile_->GetPrefs()) {
+        if (auto* prefs = profile_->GetPrefs()) {
           const auto* name = principal->FindString("display_name");
-          profile_->GetPrefs()->SetString(kEmail, *email);
-          profile_->GetPrefs()->SetString(kDisplayName,
-                                          name ? *name : std::string());
+          if (prefs->FindPreference(kEmail)) {
+            prefs->SetString(kEmail, *email);
+          }
+          if (prefs->FindPreference(kDisplayName)) {
+            prefs->SetString(kDisplayName, name ? *name : std::string());
+          }
         }
         Bind(*id);
         return;
@@ -500,7 +545,8 @@ class AccountCore final
     // retry with bounded exponential backoff while keeping the startup
     // fail-closed fence engaged; OnNetworkChanged resumes immediately once
     // connectivity returns.
-    if (account_.empty() && IsAccountAccelerationAdmitted(profile_) &&
+    if (session_verification_pending_ &&
+        IsAccountAccelerationAdmitted(profile_) &&
         session_retry_attempts_ < kMaxSessionRetryAttempts) {
       const base::TimeDelta delay =
           kInitialSessionRetryDelay * (1u << session_retry_attempts_);
@@ -521,8 +567,10 @@ class AccountCore final
   bool session_revoked_ = false;
   bool session_verification_pending_ = false;
   uint32_t session_retry_attempts_ = 0;
+  uint32_t cookie_listener_rebind_attempts_ = 0;
   base::OneShotTimer timer_;
   base::OneShotTimer session_retry_timer_;
+  base::OneShotTimer cookie_rebind_timer_;
   mojo::Receiver<network::mojom::CookieChangeListener> listener_{this};
   std::unique_ptr<network::SimpleURLLoader> session_loader_;
   std::unique_ptr<network::SimpleURLLoader> loader_;

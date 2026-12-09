@@ -31,6 +31,7 @@
 #include "components/prefs/pref_service.h"
 #include "components/proxy_config/proxy_config_dictionary.h"
 #include "components/proxy_config/proxy_config_pref_names.h"
+#include "components/sync_preferences/testing_pref_service_syncable.h"
 #include "content/public/test/browser_task_environment.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/receiver.h"
@@ -1098,7 +1099,7 @@ TEST_F(
 TEST_F(AccessAccountNodeSourceTest,
        AutomaticModeUsesLinkRulesAndNeverFallsBackToGlobalProxy) {
   auto* prefs = profile_->GetPrefs();
-  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "automatic");
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "auto");
   prefs->SetString(aegis::prefs::kWebsiteAccelerationRegionSource, "auto");
 
   // Unknown region + no GCSA rules: zero active proxy rules -> DIRECT (Layer 10),
@@ -1109,11 +1110,10 @@ TEST_F(AccessAccountNodeSourceTest,
   EXPECT_FALSE(AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
       profile_.get(), 24001, "Basic dXNlcjpwYXNz"));
 
-  // Manual Mainland China region activates Community overseas proxy rules while
-  // keeping domestic / unmatched domains on DIRECT.
+  // Manual Mainland China region ("cn") activates Community overseas proxy
+  // rules while keeping domestic / unmatched domains on DIRECT.
   prefs->SetString(aegis::prefs::kWebsiteAccelerationRegionSource, "manual");
-  prefs->SetString(aegis::prefs::kWebsiteAccelerationManualRegion,
-                   "mainland_china");
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationManualRegion, "cn");
   EXPECT_TRUE(
       AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
           profile_.get()));
@@ -1192,20 +1192,43 @@ TEST_F(AccessAccountNodeSourceTest,
                 .First()
                 .GetPort(),
             1u);
-  EXPECT_FALSE(replacement_params.initial_custom_proxy_config
-                   ->connect_tunnel_headers.HasHeader(
-                       net::HttpRequestHeaders::kProxyAuthorization));
+  // Fail-closed placeholder sets an empty Proxy-Authorization header so
+  // NetworkServiceProxyDelegate marks the chain as an Aegis account node and
+  // rejects tunnels with ERR_PROXY_CONNECTION_FAILED without leaking old creds.
+  EXPECT_EQ(replacement_params.initial_custom_proxy_config
+                ->connect_tunnel_headers.GetHeader(
+                    net::HttpRequestHeaders::kProxyAuthorization),
+            std::optional<std::string>(""));
+  // Stage 4a/4b: Forwarding is revoked immediately, while the bound loopback
+  // port stays held until the superseded NetworkContext ACKs or disconnects.
   EXPECT_TRUE(staged_launched_[0]->revoked_forwarding);
-  EXPECT_TRUE(staged_launched_[0]->stopped);
+  EXPECT_FALSE(staged_launched_[0]->stopped);
 
   auto delegate2 = std::make_unique<network::NetworkServiceProxyDelegate>(
       std::move(replacement_params.initial_custom_proxy_config),
       std::move(replacement_params.custom_proxy_config_client_receiver),
       mojo::PendingRemote<network::mojom::CustomProxyConnectionObserver>());
-  // Late teardown of the crashed NetworkContext must not abort or kill core #2.
+  {
+    net::ProxyInfo fenced_route;
+    fenced_route.UseDirect();
+    delegate2->OnResolveProxy(GURL("https://target.example/"),
+                              net::NetworkAnonymizationKey(), "GET",
+                              net::ProxyRetryInfoMap(), &fenced_route);
+    ASSERT_FALSE(fenced_route.is_direct());
+    EXPECT_EQ(fenced_route.proxy_chain().First().GetPort(), 1u);
+    const auto fenced_tunnel = delegate2->OnBeforeTunnelRequest(
+        fenced_route.proxy_chain(), 0,
+        base::BindOnce(
+            [](base::expected<net::HttpRequestHeaders, net::Error>) {}));
+    ASSERT_FALSE(fenced_tunnel.has_value());
+    EXPECT_EQ(fenced_tunnel.error(), net::ERR_PROXY_CONNECTION_FAILED);
+  }
+  // Late teardown of the crashed NetworkContext releases core #1's held port
+  // and must not abort or kill core #2.
   delegate1.reset();
   environment_.RunUntilIdle();
 
+  EXPECT_TRUE(staged_launched_[0]->stopped);
   ASSERT_EQ(staged_launched_.size(), 2u);
   EXPECT_EQ(staged_launched_[1]->outbound_json, n1.outbound_json);
   EXPECT_TRUE(staged_launched_[1]->activated);
@@ -1237,12 +1260,12 @@ TEST_F(AccessAccountNodeSourceTest,
 TEST_F(AccessAccountNodeSourceTest,
        StartupRestoreAdmitsAutomaticDefaultRegionAndPersistedEmailWithoutEarlyFence) {
   auto* prefs = profile_->GetPrefs();
-  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "automatic");
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "auto");
   prefs->SetString(aegis::prefs::kWebsiteAccelerationRegionSource, "auto");
   prefs->ClearPref(aegis::link::kEmail);
 
-  // Automatic mode under default region_source=="auto" must trigger cold-start
-  // session restore without engaging a premature startup fail-closed fence.
+  // Automatic mode ("auto") under default region_source=="auto" must trigger
+  // cold-start session restore without engaging a premature fail-closed fence.
   EXPECT_FALSE(
       AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
           profile_.get()));
@@ -1272,20 +1295,20 @@ TEST_F(AccessAccountNodeSourceTest,
 }
 
 TEST_F(AccessAccountNodeSourceTest,
-       ManualModeOriginalConnectionSitesExcludeSubdomains) {
+       ManualModeOriginalConnectionSitesExcludeSubdomainsAndCanonicalizeHosts) {
   auto* prefs = profile_->GetPrefs();
   prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "manual");
   {
     base::ListValue accelerated;
     accelerated.Append("sub.example.com");
     accelerated.Append("deep.sub.example.com");
-    accelerated.Append("other.example.com");
+    accelerated.Append("OTHER.EXAMPLE.ORG.");
     prefs->SetList(aegis::prefs::kWebsiteAcceleratedSites,
                    std::move(accelerated));
   }
   {
     base::ListValue original;
-    original.Append("example.com");
+    original.Append("EXAMPLE.COM.");
     prefs->SetList(aegis::prefs::kWebsiteOriginalConnectionSites,
                    std::move(original));
   }
@@ -1311,11 +1334,143 @@ TEST_F(AccessAccountNodeSourceTest,
 
   net::ProxyInfo proxied;
   proxied.UseDirect();
-  delegate->OnResolveProxy(GURL("https://other.example.com/"),
+  delegate->OnResolveProxy(GURL("https://other.example.org/"),
                            net::NetworkAnonymizationKey(), "GET",
                            net::ProxyRetryInfoMap(), &proxied);
   ASSERT_FALSE(proxied.is_direct());
   EXPECT_EQ(proxied.proxy_chain().First().GetPort(), 24001u);
+}
+
+TEST_F(AccessAccountNodeSourceTest,
+       EnterpriseManagedDirectPolicySuppressesAndroidAccountProxyConfigAndFence) {
+  auto* prefs = profile_->GetPrefs();
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "global");
+  EXPECT_TRUE(
+      AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
+          profile_.get()));
+
+  // Rule Layer 1: Managed enterprise ProxyMode=direct must disable all Aegis
+  // account proxy configs and fail-closed fences.
+  profile_->GetTestingPrefService()->SetManagedPref(
+      proxy_config::prefs::kProxy,
+      base::Value(ProxyConfigDictionary::CreateDirect()));
+  EXPECT_FALSE(
+      AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
+          profile_.get()));
+  EXPECT_FALSE(AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
+      profile_.get(), 24001, "Basic dXNlcjpwYXNz"));
+}
+
+TEST_F(AccessAccountNodeSourceTest,
+       AutomaticModeGcsaRulesArrivingAfterCatalogStartsCoreAndUpdatesLiveConfig) {
+  auto* prefs = profile_->GetPrefs();
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "auto");
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationRegionSource, "auto");
+  transport_->EnsureAndroidAccountFenceIfNeeded();
+  source_->SetCoreFactoryForTesting(base::BindRepeating(
+      &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
+
+  auto delegate = std::make_unique<network::NetworkServiceProxyDelegate>(
+      std::move(context_params_.initial_custom_proxy_config),
+      std::move(context_params_.custom_proxy_config_client_receiver),
+      mojo::PendingRemote<network::mojom::CustomProxyConnectionObserver>());
+
+  aegis::link::SetAccountCoreSession(profile_.get(), "acct-auto-gcsa");
+  const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-auto-gcsa",
+       .generation = 2,
+       .loading = false,
+       .failed = false,
+       .nodes = {n1}});
+  environment_.RunUntilIdle();
+
+  // Before GCSA rules arrive, unknown region has zero active proxy rules.
+  EXPECT_TRUE(staged_launched_.empty());
+
+  // When GCSA rules arrive after the catalog, AccountCore notifies observers
+  // and AccessAccountNodeSource must activate continuous demand & launch core.
+  aegis_access::GcsaPortalRuleSnapshot rules_v1;
+  rules_v1.version = "v1-" + std::string(64, 'a');
+  rules_v1.rules.proxy_domains = {"only-v1.example.com"};
+  aegis::link::SetAccountGcsaRulesForTesting(profile_.get(), rules_v1);
+  environment_.RunUntilIdle();
+
+  ASSERT_EQ(staged_launched_.size(), 1u);
+  EXPECT_TRUE(staged_launched_[0]->activated);
+  EXPECT_TRUE(source_->is_ready());
+
+  net::ProxyInfo v1_route;
+  v1_route.UseDirect();
+  delegate->OnResolveProxy(GURL("https://only-v1.example.com/"),
+                           net::NetworkAnonymizationKey(), "GET",
+                           net::ProxyRetryInfoMap(), &v1_route);
+  ASSERT_FALSE(v1_route.is_direct());
+  EXPECT_EQ(v1_route.proxy_chain().First().GetPort(), staged_launched_[0]->port);
+
+  // Live GCSA rule update must republish CustomProxyConfig in place without
+  // restarting the active core.
+  aegis_access::GcsaPortalRuleSnapshot rules_v2;
+  rules_v2.version = "v1-" + std::string(64, 'b');
+  rules_v2.rules.proxy_domains = {"only-v2.example.org"};
+  aegis::link::SetAccountGcsaRulesForTesting(profile_.get(), rules_v2);
+  environment_.RunUntilIdle();
+
+  EXPECT_EQ(staged_launched_.size(), 1u);
+  net::ProxyInfo old_route;
+  old_route.UseDirect();
+  delegate->OnResolveProxy(GURL("https://only-v1.example.com/"),
+                           net::NetworkAnonymizationKey(), "GET",
+                           net::ProxyRetryInfoMap(), &old_route);
+  EXPECT_TRUE(old_route.is_direct());
+
+  net::ProxyInfo v2_route;
+  v2_route.UseDirect();
+  delegate->OnResolveProxy(GURL("https://only-v2.example.org/"),
+                           net::NetworkAnonymizationKey(), "GET",
+                           net::ProxyRetryInfoMap(), &v2_route);
+  ASSERT_FALSE(v2_route.is_direct());
+  EXPECT_EQ(v2_route.proxy_chain().First().GetPort(), staged_launched_[0]->port);
+}
+
+TEST_F(AccessAccountNodeSourceTest,
+       PublishLoopbackWhenIntentClearedReplacesStaleRulesWithEmptyReverseBypass) {
+  auto* prefs = profile_->GetPrefs();
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "global");
+  auto delegate = std::make_unique<network::NetworkServiceProxyDelegate>(
+      std::move(context_params_.initial_custom_proxy_config),
+      std::move(context_params_.custom_proxy_config_client_receiver),
+      mojo::PendingRemote<network::mojom::CustomProxyConnectionObserver>());
+
+  base::test::TestFuture<bool> pub1;
+  transport_->PublishAccountLoopbackRegistrationWithAck(
+      owner_, 24001, "Basic dXNlcjpwYXNz", pub1.GetCallback());
+  EXPECT_TRUE(pub1.Get());
+
+  net::ProxyInfo global_route;
+  global_route.UseDirect();
+  delegate->OnResolveProxy(GURL("https://target.example/"),
+                           net::NetworkAnonymizationKey(), "GET",
+                           net::ProxyRetryInfoMap(), &global_route);
+  ASSERT_FALSE(global_route.is_direct());
+  EXPECT_EQ(global_route.proxy_chain().First().GetPort(), 24001u);
+
+  // Switch back to manual with zero sites: re-publishing loopback registration
+  // must replace the stale Global rules with an empty reverse_bypass config so
+  // unmatched URLs resolve DIRECT instead of resurrecting deleted Global rules.
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "manual");
+  prefs->ClearPref(aegis::prefs::kWebsiteAcceleratedSites);
+  base::test::TestFuture<bool> pub2;
+  transport_->PublishAccountLoopbackRegistrationWithAck(
+      owner_, 24002, "Basic dXNlcjpwYXNz", pub2.GetCallback());
+  EXPECT_TRUE(pub2.Get());
+
+  net::ProxyInfo cleared_route;
+  cleared_route.UseDirect();
+  delegate->OnResolveProxy(GURL("https://target.example/"),
+                           net::NetworkAnonymizationKey(), "GET",
+                           net::ProxyRetryInfoMap(), &cleared_route);
+  EXPECT_TRUE(cleared_route.is_direct());
 }
 
 TEST_F(AccessAccountNodeSourceTest,
