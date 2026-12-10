@@ -268,8 +268,52 @@ final class AccessAccountNodeSchedulerTests: XCTestCase {
         let goodData = try JSONSerialization.data(withJSONObject: ["data": ["items": [validRow1, validRow2]]])
         let parsed = try AccessLinkProxyCatalogParser.parse(data: goodData)
         XCTAssertEqual(parsed.map(\.id), ["node-1", "node-2"])
-        XCTAssertEqual(parsed[0].parameters.port, 443)
-        XCTAssertEqual(parsed[1].parameters.port, 8443)
+        XCTAssertEqual(parsed[0].outboundNode.endpoint.port, 443)
+        XCTAssertEqual(parsed[1].outboundNode.endpoint.port, 8443)
+
+        // Multi-protocol v2 catalog: VLESS REALITY Vision + Hysteria2 + VLESS XHTTP TLS,
+        // skipping clean non-Xray rows (anytls / tuic) without rejecting the catalog!
+        let hy2Row: [String: Any] = [
+            "id": "hy2-1",
+            "name": "US HY2 · Hysteria2",
+            "host": "hy2.example.com",
+            "port": 8443,
+            "protocol": "hysteria2",
+            "server_name": "hy2.example.com",
+            "auth": "hy2-secret-pass",
+            "up_mbps": 50,
+            "down_mbps": 200,
+        ]
+        let xhttpRow: [String: Any] = [
+            "id": "us-xhttp-cf",
+            "name": "US-XHTTP-CF · VLESS + XHTTP",
+            "host": "cf.example.com",
+            "port": 443,
+            "protocol": "vless",
+            "transport": "xhttp",
+            "security": "tls",
+            "uuid": Self.sampleUUID1,
+            "server_name": "cf.example.com",
+            "path": "/xhttp-cf",
+            "xhttp_mode": "auto",
+        ]
+        let anytlsRow: [String: Any] = [
+            "id": "anytls-1",
+            "name": "US AnyTLS",
+            "protocol": "anytls",
+        ]
+        let tuicRow: [String: Any] = [
+            "id": "tuic-1",
+            "name": "US TUIC",
+            "protocol": "tuic",
+        ]
+        let mixedData = try JSONSerialization.data(
+            withJSONObject: ["data": [validRow1, anytlsRow, hy2Row, tuicRow, xhttpRow]]
+        )
+        let mixedParsed = try AccessLinkProxyCatalogParser.parse(data: mixedData)
+        XCTAssertEqual(mixedParsed.map(\.id), ["node-1", "hy2-1", "us-xhttp-cf"])
+        XCTAssertEqual(mixedParsed.map(\.tier), [.primaryDirect, .udpBoost, .cdnFallback])
+        XCTAssertEqual(mixedParsed.map(\.protocolKind), [.vlessRealityVision, .hysteria2, .vlessXhttpTls])
 
         // Duplicate ID rejects entire batch.
         let dupData = try JSONSerialization.data(withJSONObject: ["data": ["items": [validRow1, validRow1]]])
@@ -281,11 +325,107 @@ final class AccessAccountNodeSchedulerTests: XCTestCase {
         let injectedData = try JSONSerialization.data(withJSONObject: ["data": ["items": [validRow1, injectedRow]]])
         XCTAssertThrowsError(try AccessLinkProxyCatalogParser.parse(data: injectedData))
 
-        // Non-admitted protocol rejects entire batch.
+        // allow_insecure: true rejects entire batch.
+        var insecureHy2 = hy2Row
+        insecureHy2["allow_insecure"] = true
+        let insecureData = try JSONSerialization.data(withJSONObject: ["data": [validRow1, insecureHy2]])
+        XCTAssertThrowsError(try AccessLinkProxyCatalogParser.parse(data: insecureData))
+
+        // Path traversal on XHTTP rejects entire batch.
+        var badPathXhttp = xhttpRow
+        badPathXhttp["path"] = "/ok/../escape"
+        let badPathData = try JSONSerialization.data(withJSONObject: ["data": [validRow1, badPathXhttp]])
+        XCTAssertThrowsError(try AccessLinkProxyCatalogParser.parse(data: badPathData))
+
+        // Malformed protocol token rejects entire batch.
         var badProtoRow = validRow2
-        badProtoRow["protocol"] = "trojan"
+        badProtoRow["protocol"] = "bad!proto"
         let badProtoData = try JSONSerialization.data(withJSONObject: ["data": ["items": [validRow1, badProtoRow]]])
         XCTAssertThrowsError(try AccessLinkProxyCatalogParser.parse(data: badProtoData))
+    }
+
+    func testTieredSchedulerCongestionUdpThrottleAndCdnFallback() throws {
+        let v1 = try makeNode(id: "vless-1", port: 443, uuid: Self.sampleUUID1)
+        let v2 = try makeNode(id: "vless-2", port: 8443, uuid: Self.sampleUUID2)
+        let hy = try AccessLinkManagedProxyNode.hysteria2(
+            id: "hy-1",
+            address: "hy2.example.com",
+            port: 8443,
+            serverName: "hy2.example.com",
+            auth: "hy2-pass"
+        )
+        let cf = try AccessLinkManagedProxyNode.vlessXhttpTls(
+            id: "us-xhttp-cf",
+            address: "cf.example.com",
+            port: 443,
+            userID: Self.sampleUUID1,
+            serverName: "cf.example.com",
+            path: "/xhttp"
+        )
+
+        var scheduler = AccessAccountNodeScheduler()
+        // Even if HY2/CF appear earlier in server order, Tier 1 VLESS REALITY is selected first.
+        let initT = scheduler.applyCatalog(accountID: "acct-tiered", generation: 1, loading: false, failed: false, nodes: [hy, cf, v1, v2])
+        XCTAssertEqual(initT.action, .selectNode)
+        XCTAssertEqual(initT.selectedNode?.id, "vless-1")
+
+        // Peak congestion (2 consecutive >= 500ms probes) promotes to Hysteria2.
+        XCTAssertEqual(scheduler.recordProbeSuccess(latencyMs: 600).action, .keepActive)
+        let promo = scheduler.recordProbeSuccess(latencyMs: 650)
+        XCTAssertEqual(promo.action, .promoteToUdpBoost)
+        XCTAssertEqual(promo.selectedNode?.id, "hy-1")
+        XCTAssertTrue(promo.fenceBeforeStop && promo.retireActiveCore)
+
+        // Slower probe on Hysteria2 detects local UDP throttling and returns to Tier 1.
+        let throttled = scheduler.recordProbeSuccess(latencyMs: 800)
+        XCTAssertEqual(throttled.action, .fallbackFromUdpThrottle)
+        XCTAssertTrue(scheduler.udpThrottledInCurrentNetwork)
+        XCTAssertEqual(throttled.selectedNode?.id, "vless-1")
+
+        // Video demand in the same UDP-throttled network must not flap back to Hysteria2.
+        scheduler.recordHighBandwidthVideoDemand()
+        XCTAssertEqual(scheduler.recordProbeSuccess(latencyMs: 700).action, .keepActive)
+
+        // Network change resets UDP throttling -> video demand + 300ms probe promotes to Hysteria2,
+        // and faster 110ms probe keeps Hysteria2 sticky!
+        XCTAssertEqual(scheduler.handleNetworkChanged().action, .keepActive)
+        XCTAssertFalse(scheduler.udpThrottledInCurrentNetwork)
+        scheduler.recordHighBandwidthVideoDemand()
+        let videoPromo = scheduler.recordProbeSuccess(latencyMs: 300)
+        XCTAssertEqual(videoPromo.action, .promoteToUdpBoost)
+        XCTAssertEqual(scheduler.recordProbeSuccess(latencyMs: 110).action, .keepActive)
+        XCTAssertEqual(scheduler.activeNode?.id, "hy-1")
+
+        // Exhaust all direct nodes (hy-1 -> vless-1 -> vless-2) -> fall back to Tier 3 US-XHTTP-CF!
+        XCTAssertEqual(scheduler.recordCoreUnexpectedExit().selectedNode?.id, "vless-1")
+        XCTAssertEqual(scheduler.recordCoreUnexpectedExit().selectedNode?.id, "vless-2")
+        let cdn = scheduler.recordCoreUnexpectedExit()
+        XCTAssertEqual(cdn.action, .fallbackToCdn)
+        XCTAssertEqual(cdn.selectedNode?.id, "us-xhttp-cf")
+
+        // 5 steady healthy CDN probes trigger periodic recovery back to Tier 1.
+        for _ in 0..<(AccessAccountNodeScheduler.cdnRecoveryProbeThreshold - 1) {
+            XCTAssertEqual(scheduler.recordProbeSuccess(latencyMs: 180).action, .keepActive)
+        }
+        let recover = scheduler.recordProbeSuccess(latencyMs: 180)
+        XCTAssertEqual(recover.action, .recoverToPrimaryDirect)
+        XCTAssertEqual(recover.selectedNode?.id, "vless-1")
+
+        // Failed direct recovery returns directly to US-XHTTP-CF.
+        _ = scheduler.recordCoreUnexpectedExit() // vless-2
+        let backToCdn = scheduler.recordCoreUnexpectedExit()
+        XCTAssertEqual(backToCdn.action, .fallbackToCdn)
+        XCTAssertEqual(backToCdn.selectedNode?.id, "us-xhttp-cf")
+
+        // Network change on CDN triggers immediate recovery to Tier 1.
+        let netRecover = scheduler.handleNetworkChanged()
+        XCTAssertEqual(netRecover.action, .recoverToPrimaryDirect)
+        XCTAssertEqual(netRecover.selectedNode?.id, "vless-1")
+
+        // Video host classification helper.
+        XCTAssertTrue(AccessAccountNodeScheduler.isHighBandwidthVideoHost("www.youtube.com"))
+        XCTAssertTrue(AccessAccountNodeScheduler.isHighBandwidthVideoHost("bilibili.com"))
+        XCTAssertFalse(AccessAccountNodeScheduler.isHighBandwidthVideoHost("notyoutube.com"))
     }
 
     func testHiddenNodeSchedulerServerOrderStickyReorderAndFailover() throws {
@@ -518,7 +658,7 @@ final class AccessAccountNodeSchedulerTests: XCTestCase {
         let catalog = try AccessLinkProxyCatalogParser.parse(data: catalogData)
         XCTAssertEqual(catalog.count, 1)
         XCTAssertEqual(catalog[0].id, "sg01")
-        XCTAssertEqual(catalog[0].parameters.shortID, "")
+        XCTAssertEqual(catalog[0].realityParameters?.shortID, "")
 
         // Reject odd-length short_id or control chars in name.
         var badShortID = liveRow

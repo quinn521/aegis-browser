@@ -12,6 +12,7 @@ enum AccessOutboundConfigRegistry {
 
     private static let realityTag = AccessRealityVisionOutboundConfig.outboundTag
     private static let webSocketTag = "internal_vless_ws_tls"
+    private static let xhttpTLSTag = "managed_vless_xhttp_tls"
     private static let tcpTLSTag = "internal_vless_tcp_tls_vision"
     private static let grpcRealityTag = "internal_vless_grpc_reality"
     // Written out so the validator cannot follow a change to the generator constant.
@@ -66,6 +67,34 @@ enum AccessOutboundConfigRegistry {
             diagnosticSecrets: { node in
                 guard case .vlessWebSocketTLS(let params) = node else { throw invalidProfile }
                 return .init(credentials: [params.userID], queryValues: querySecrets(in: params.path))
+            }
+        ),
+        .vlessXhttpTls: Entry(
+            outbound: vlessRule(tag: xhttpTLSTag, vision: false, stream: .object([
+                "network": .literal("xhttp"),
+                "security": .literal("tls"),
+                "tlsSettings": .object([
+                    "serverName": .string, "useSystemCA": .trueBoolean,
+                ], optional: [
+                    "fingerprint": .string,
+                ]),
+                "xhttpSettings": .object([
+                    "host": .string,
+                    "path": .string,
+                    "mode": .oneOf(["auto", "packet-up", "stream-up", "stream-one"]),
+                ]),
+            ])),
+            generate: { node in
+                guard case .vlessXHTTPTLS(let params) = node else { throw invalidProfile }
+                let tls = verifiedTLSSettings(serverName: params.serverName, fingerprint: params.fingerprint)
+                return try vlessOutbound(for: node, tag: xhttpTLSTag, stream: [
+                    "network": "xhttp", "security": "tls", "tlsSettings": tls,
+                    "xhttpSettings": ["host": params.requestHost, "path": params.path, "mode": params.mode],
+                ])
+            },
+            diagnosticSecrets: { node in
+                guard case .vlessXHTTPTLS(let params) = node else { throw invalidProfile }
+                return .init(credentials: params.diagnosticSecrets, queryValues: querySecrets(in: params.path))
             }
         ),
         .vlessRawTls: Entry(
