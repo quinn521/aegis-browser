@@ -1,6 +1,7 @@
 import AccessKit
 import Combine
 import Foundation
+import Network
 import Security
 
 struct AccessLinkPortalCredential: Codable, Equatable, Sendable {
@@ -359,6 +360,8 @@ final class AccessLinkPortalSession: ObservableObject {
     private var activeCredential: AccessLinkPortalCredential?
     private var cachedCsrfToken: String?
     private var cookieCancellable: AnyCancellable?
+    private let networkMonitor: NWPathMonitor?
+    private var lastNetworkPath: NWPath?
     private var onRouteInvalidated: (() -> Void)?
 
     var isChannelAdmitted: Bool {
@@ -414,7 +417,8 @@ final class AccessLinkPortalSession: ObservableObject {
         defaults: UserDefaults? = nil,
         persistentDomainStores: AccessPersistentDomainStoreRegistry? = nil,
         cookieStorage: HTTPCookieStorage? = nil,
-        sessionCookieName: String = "aegis_session"
+        sessionCookieName: String = "aegis_session",
+        monitorNetwork: Bool = false
     ) {
         self.channel = channel
         let admitted = AccessLinkChannelAdmission.canUseAccountAcceleration(in: channel)
@@ -423,6 +427,22 @@ final class AccessLinkPortalSession: ObservableObject {
         self.defaults = defaults
         self.persistentDomainStores = persistentDomainStores
         self.state = (admitted && client != nil) ? .signedOut : .disabledByChannel
+        self.networkMonitor = (admitted && monitorNetwork) ? NWPathMonitor() : nil
+
+        if let networkMonitor = self.networkMonitor {
+            networkMonitor.pathUpdateHandler = { [weak self] path in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let previous = self.lastNetworkPath, previous != path {
+                        self.lastNetworkPath = path
+                        self.handleNetworkChanged()
+                    } else if self.lastNetworkPath == nil {
+                        self.lastNetworkPath = path
+                    }
+                }
+            }
+            networkMonitor.start(queue: DispatchQueue(label: "aegis.link-portal.network-path"))
+        }
 
         if let cookieStorage, let host = self.client?.portalHost {
             let watchedNames = Set(["__Host-aegis_user", "aegis_dev_user", sessionCookieName])
@@ -443,6 +463,10 @@ final class AccessLinkPortalSession: ObservableObject {
                     }
                 }
         }
+    }
+
+    deinit {
+        networkMonitor?.cancel()
     }
 
     static func product(
@@ -492,7 +516,8 @@ final class AccessLinkPortalSession: ObservableObject {
             client: portalClient,
             keychain: keychain,
             defaults: defaults,
-            persistentDomainStores: persistentDomainStores
+            persistentDomainStores: persistentDomainStores,
+            monitorNetwork: true
         )
         session.restoreStoredSessionIfPresent()
         return session
@@ -771,11 +796,15 @@ final class AccessLinkPortalSession: ObservableObject {
         }
     }
 
-    /// Records the outcome of a background HTTPS `204` health probe.
-    /// Two consecutive failures fence active WebKit documents and advance to the next node in server order.
-    func recordHealthProbeResult(statusCode: Int?) {
+    /// Records the outcome of a background HTTPS `204` health probe (with optional RTT ms).
+    /// Supports congestion-triggered Hysteria2 trial, local UDP throttling fallback,
+    /// two-failure direct failover, and Tier 3 CDN fallback/recovery.
+    func recordHealthProbeResult(statusCode: Int?, latencyMs: UInt32? = nil) {
         if statusCode == 204 {
-            scheduler.recordProbeSuccess()
+            let transition = scheduler.recordProbeSuccess(latencyMs: latencyMs)
+            if transition.fenceBeforeStop || transition.retireActiveCore {
+                onRouteInvalidated?()
+            }
             return
         }
         let transition = scheduler.recordProbeFailure()
@@ -784,7 +813,22 @@ final class AccessLinkPortalSession: ObservableObject {
         }
     }
 
-    /// Records an unexpected embedded core exit/fault and immediately advances to the next node in server order.
+    /// Signals that an accelerated navigation matched high-bandwidth video traffic,
+    /// lowering the Tier 1 -> Tier 2 Hysteria2 congestion threshold when UDP is unthrottled.
+    func recordHighBandwidthVideoDemand() {
+        scheduler.recordHighBandwidthVideoDemand()
+    }
+
+    /// Resets per-network UDP throttling cooldown on OS network changes and triggers
+    /// fenced Tier 1 recovery when currently running on Tier 3 CDN fallback.
+    func handleNetworkChanged() {
+        let transition = scheduler.handleNetworkChanged()
+        if transition.fenceBeforeStop || transition.retireActiveCore {
+            onRouteInvalidated?()
+        }
+    }
+
+    /// Records an unexpected embedded core exit/fault and immediately advances in tier order.
     func recordCoreRuntimeFault() {
         let transition = scheduler.recordCoreUnexpectedExit()
         if transition.fenceBeforeStop || transition.retireActiveCore {
@@ -792,7 +836,7 @@ final class AccessLinkPortalSession: ObservableObject {
         }
     }
 
-    func selectActiveNodeParametersForDemand() throws -> AccessRealityVisionParameters {
+    func selectActiveOutboundNodeForDemand() throws -> AccessOutboundNode {
         guard isAdmitted, isSignedIn else {
             throw AccessSiteSessionError.nodeUnavailable
         }
@@ -802,7 +846,14 @@ final class AccessLinkPortalSession: ObservableObject {
         guard scheduler.state == .ready, let selected = scheduler.activeNode else {
             throw AccessSiteSessionError.nodeUnavailable
         }
-        return selected.parameters
+        return selected.outboundNode
+    }
+
+    func selectActiveNodeParametersForDemand() throws -> AccessRealityVisionParameters {
+        guard case .realityVision(let params) = try selectActiveOutboundNodeForDemand() else {
+            throw AccessSiteSessionError.nodeUnavailable
+        }
+        return params
     }
 
     func makeWebPublisher(
@@ -817,9 +868,9 @@ final class AccessLinkPortalSession: ObservableObject {
             configPath: nil,
             verifiedCore: verifiedCore,
             isolatedCore: true,
-            parameters: { [weak self] in
+            outboundNode: { [weak self] in
                 guard let self else { throw AccessSiteSessionError.nodeUnavailable }
-                return try self.selectActiveNodeParametersForDemand()
+                return try self.selectActiveOutboundNodeForDemand()
             },
             connectionAllowed: { [weak self] in
                 self?.permitsManagedConnection == true

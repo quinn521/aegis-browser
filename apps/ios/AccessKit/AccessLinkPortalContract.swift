@@ -274,15 +274,98 @@ public struct AccessLinkSubscriptionSummary: Equatable, Sendable {
     }
 }
 
+/// Admitted outbound protocols compiled into locked Xray v26.11.9 (676eaf66).
+public enum AccessLinkProxyProtocol: String, Equatable, Sendable {
+    case vlessRealityVision
+    case hysteria2
+    case vlessXhttpTls
+}
+
+/// Hidden scheduling tier assigned to each admitted managed node.
+public enum AccessLinkNodeTier: String, Equatable, Sendable {
+    case primaryDirect
+    case udpBoost
+    case cdnFallback
+}
+
 /// Strictly allowlisted managed proxy node from `/api/v1/me/browser-proxies`.
 /// Never exposed to UI or persisted to disk.
 public struct AccessLinkManagedProxyNode: Equatable, Sendable {
     public let id: String
-    public let parameters: AccessRealityVisionParameters
+    public let protocolKind: AccessLinkProxyProtocol
+    public let tier: AccessLinkNodeTier
+    public let outboundNode: AccessOutboundNode
 
-    public init(id: String, parameters: AccessRealityVisionParameters) {
+    public var realityParameters: AccessRealityVisionParameters? {
+        if case .realityVision(let params) = outboundNode { return params }
+        return nil
+    }
+
+    public init(
+        id: String,
+        parameters: AccessRealityVisionParameters,
+        tier: AccessLinkNodeTier = .primaryDirect
+    ) {
         self.id = id
-        self.parameters = parameters
+        self.protocolKind = .vlessRealityVision
+        self.tier = tier
+        self.outboundNode = .realityVision(parameters)
+    }
+
+    public init(
+        id: String,
+        protocolKind: AccessLinkProxyProtocol,
+        tier: AccessLinkNodeTier,
+        outboundNode: AccessOutboundNode
+    ) {
+        self.id = id
+        self.protocolKind = protocolKind
+        self.tier = tier
+        self.outboundNode = outboundNode
+    }
+
+    public static func hysteria2(
+        id: String,
+        address: String,
+        port: UInt16,
+        serverName: String,
+        auth: String,
+        upMbps: Int = 0,
+        downMbps: Int = 0,
+        tier: AccessLinkNodeTier = .udpBoost
+    ) throws -> Self {
+        let params = try AccessAdditionalTLSParameters(
+            endpoint: .init(address: address, port: port),
+            security: .tls(serverName: serverName, fingerprint: "", alpn: "h3"),
+            transport: .hysteria(upMbps: upMbps, downMbps: downMbps),
+            credentials: .hysteria2(password: auth)
+        )
+        return Self(id: id, protocolKind: .hysteria2, tier: tier, outboundNode: .additionalTLS(params))
+    }
+
+    public static func vlessXhttpTls(
+        id: String,
+        address: String,
+        port: UInt16,
+        userID: String,
+        serverName: String,
+        requestHost: String? = nil,
+        path: String,
+        mode: String = "auto",
+        fingerprint: String = "chrome",
+        tier: AccessLinkNodeTier = .cdnFallback
+    ) throws -> Self {
+        let params = try AccessVLESSXHTTPTLSParameters(
+            address: address,
+            port: port,
+            userID: userID,
+            serverName: serverName,
+            requestHost: requestHost ?? serverName,
+            path: path,
+            mode: mode,
+            fingerprint: fingerprint
+        )
+        return Self(id: id, protocolKind: .vlessXhttpTls, tier: tier, outboundNode: .vlessXHTTPTLS(params))
     }
 }
 
@@ -296,19 +379,64 @@ public enum AccessLinkProxyCatalogParser {
         "transport",
         "security",
         "flow",
+        "role",
         "uuid",
         "server_name",
         "public_key",
         "short_id",
         "fingerprint",
+        "auth",
+        "password",
+        "path",
+        "xhttp_path",
+        "xhttp_host",
+        "http_host",
+        "xhttp_mode",
+        "mode",
+        "up_mbps",
+        "down_mbps",
+        "allow_insecure",
+        "allowInsecure",
     ]
 
     private static let publicKeyChars = CharacterSet(
         charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
     )
 
-    /// Validates the entire catalog batch. Any malformed row, unexpected field,
-    /// disallowed protocol/transport/security/flow, or duplicate `id` rejects the whole batch.
+    private static func isValidProtocolToken(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= 32 else { return false }
+        return value.utf8.allSatisfy { b in
+            (97...122).contains(b) || (48...57).contains(b) || b == 95 || b == 45
+        }
+    }
+
+    private static func parseRole(_ raw: Any?, defaultTier: AccessLinkNodeTier) throws -> AccessLinkNodeTier {
+        guard let raw else { return defaultTier }
+        guard let str = raw as? String else { throw AccessLinkContractError.invalidCatalog }
+        if str.isEmpty { return defaultTier }
+        switch str.lowercased() {
+        case "primary", "direct": return .primaryDirect
+        case "udp_boost", "udp": return .udpBoost
+        case "cdn_fallback", "cdn": return .cdnFallback
+        default: throw AccessLinkContractError.invalidCatalog
+        }
+    }
+
+    private static func parseOptionalNonNegativeInt(_ raw: Any?, max: Int) throws -> Int {
+        guard let raw else { return 0 }
+        guard let num = raw as? NSNumber,
+              CFGetTypeID(num) != CFBooleanGetTypeID(),
+              let val = Int(exactly: num),
+              (0...max).contains(val) else {
+            throw AccessLinkContractError.invalidCatalog
+        }
+        return val
+    }
+
+    /// Validates the entire catalog batch. Clean rows advertising protocols not
+    /// compiled into locked Xray v26.11.9 (e.g. `anytls`, `tuic`) are skipped
+    /// per row. Any unexpected key, malformed row, `allow_insecure: true`, or
+    /// duplicate `id` rejects the whole batch.
     public static func parse(data: Data) throws -> [AccessLinkManagedProxyNode] {
         guard data.count <= 512 * 1024,
               let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
@@ -337,22 +465,13 @@ public enum AccessLinkProxyCatalogParser {
                   !id.isEmpty,
                   id.utf8.count <= 128,
                   id == id.trimmingCharacters(in: .whitespacesAndNewlines),
-                  seenIDs.insert(id).inserted,
-                  let host = row["host"] as? String,
-                  let portNumber = row["port"] as? NSNumber,
-                  CFGetTypeID(portNumber) != CFBooleanGetTypeID(),
-                  let portInt = Int(exactly: portNumber),
-                  (1...65_535).contains(portInt),
-                  let uuid = row["uuid"] as? String,
-                  let serverName = row["server_name"] as? String,
-                  let publicKey = row["public_key"] as? String,
-                  publicKey.utf8.count == 43,
-                  publicKey.unicodeScalars.allSatisfy({ publicKeyChars.contains($0) }),
-                  let shortID = row["short_id"] as? String,
-                  shortID.utf8.count <= 16,
-                  shortID.utf8.count % 2 == 0,
-                  shortID.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }) else {
+                  seenIDs.insert(id).inserted else {
                 throw AccessLinkContractError.invalidCatalog
+            }
+            if let rawInsecure = row["allow_insecure"] ?? row["allowInsecure"] {
+                guard let boolVal = rawInsecure as? Bool, !boolVal else {
+                    throw AccessLinkContractError.invalidCatalog
+                }
             }
             if let rawName = row["name"] {
                 guard let name = rawName as? String,
@@ -362,25 +481,153 @@ public enum AccessLinkProxyCatalogParser {
                     throw AccessLinkContractError.invalidCatalog
                 }
             }
-            if let proto = row["protocol"] {
-                guard (proto as? String) == "vless" else {
+
+            let proto: String
+            if let rawProto = row["protocol"] {
+                guard let protoStr = rawProto as? String else {
                     throw AccessLinkContractError.invalidCatalog
                 }
+                proto = protoStr.lowercased()
+            } else {
+                proto = ""
             }
-            if let transport = row["transport"] {
-                guard (transport as? String) == AccessRealityVisionParameters.admittedNetwork else {
+
+            // Skip clean rows for non-Xray protocols (e.g. anytls, tuic).
+            if !proto.isEmpty && proto != "vless" && proto != "hysteria2" && proto != "hysteria" {
+                guard isValidProtocolToken(proto) else {
                     throw AccessLinkContractError.invalidCatalog
                 }
+                continue
             }
-            if let security = row["security"] {
-                guard (security as? String) == AccessRealityVisionParameters.admittedSecurity else {
+
+            let transport: String
+            if let rawTransport = row["transport"] {
+                guard let transportStr = rawTransport as? String else {
                     throw AccessLinkContractError.invalidCatalog
                 }
+                transport = transportStr.lowercased()
+            } else {
+                transport = ""
             }
-            if let flow = row["flow"] {
-                guard (flow as? String) == AccessRealityVisionParameters.admittedFlow else {
+
+            let security: String
+            if let rawSecurity = row["security"] {
+                guard let securityStr = rawSecurity as? String else {
                     throw AccessLinkContractError.invalidCatalog
                 }
+                security = securityStr.lowercased()
+            } else {
+                security = ""
+            }
+
+            let flow: String
+            if let rawFlow = row["flow"] {
+                guard let flowStr = rawFlow as? String else {
+                    throw AccessLinkContractError.invalidCatalog
+                }
+                flow = flowStr.lowercased()
+            } else {
+                flow = ""
+            }
+
+            guard let host = row["host"] as? String,
+                  let portNumber = row["port"] as? NSNumber,
+                  CFGetTypeID(portNumber) != CFBooleanGetTypeID(),
+                  let portInt = Int(exactly: portNumber),
+                  (1...65_535).contains(portInt),
+                  let serverName = row["server_name"] as? String else {
+                throw AccessLinkContractError.invalidCatalog
+            }
+
+            // Case 1: Hysteria2 (Tier 2 default UDP boost).
+            if proto == "hysteria2" || proto == "hysteria" {
+                guard (transport.isEmpty || transport == "hysteria" || transport == "udp"),
+                      (security.isEmpty || security == "tls"),
+                      flow.isEmpty,
+                      let auth = (row["auth"] as? String) ?? (row["password"] as? String),
+                      !auth.isEmpty, auth.utf8.count <= 256 else {
+                    throw AccessLinkContractError.invalidCatalog
+                }
+                let upMbps = try parseOptionalNonNegativeInt(row["up_mbps"], max: 10_000)
+                let downMbps = try parseOptionalNonNegativeInt(row["down_mbps"], max: 10_000)
+                guard (upMbps == 0) == (downMbps == 0) else {
+                    throw AccessLinkContractError.invalidCatalog
+                }
+                let tier = try parseRole(row["role"], defaultTier: .udpBoost)
+                guard let node = try? AccessLinkManagedProxyNode.hysteria2(
+                    id: id,
+                    address: host,
+                    port: UInt16(portInt),
+                    serverName: serverName,
+                    auth: auth,
+                    upMbps: upMbps,
+                    downMbps: downMbps,
+                    tier: tier
+                ) else {
+                    throw AccessLinkContractError.invalidCatalog
+                }
+                nodes.append(node)
+                continue
+            }
+
+            // Case 2: VLESS + XHTTP + TLS (Tier 3 default CDN fallback).
+            if transport == "xhttp" || transport == "splithttp" {
+                guard (security.isEmpty || security == "tls"),
+                      flow.isEmpty,
+                      let uuid = row["uuid"] as? String,
+                      let path = (row["xhttp_path"] as? String) ?? (row["path"] as? String) else {
+                    throw AccessLinkContractError.invalidCatalog
+                }
+                let xhttpHost = (row["xhttp_host"] as? String) ?? (row["http_host"] as? String) ?? serverName
+                let xhttpMode = (row["xhttp_mode"] as? String) ?? (row["mode"] as? String) ?? "auto"
+                let fingerprint: String
+                if let explicitFP = row["fingerprint"] {
+                    guard let fpStr = explicitFP as? String, !fpStr.isEmpty else {
+                        throw AccessLinkContractError.invalidCatalog
+                    }
+                    fingerprint = fpStr
+                } else {
+                    fingerprint = AccessRealityVisionParameters.defaultFingerprint
+                }
+                let tier = try parseRole(row["role"], defaultTier: .cdnFallback)
+                guard let node = try? AccessLinkManagedProxyNode.vlessXhttpTls(
+                    id: id,
+                    address: host,
+                    port: UInt16(portInt),
+                    userID: uuid,
+                    serverName: serverName,
+                    requestHost: xhttpHost,
+                    path: path,
+                    mode: xhttpMode,
+                    fingerprint: fingerprint,
+                    tier: tier
+                ) else {
+                    throw AccessLinkContractError.invalidCatalog
+                }
+                nodes.append(node)
+                continue
+            }
+
+            // Unsupported clean VLESS transport -> skip row.
+            if !transport.isEmpty && transport != AccessRealityVisionParameters.admittedNetwork {
+                guard isValidProtocolToken(transport) else {
+                    throw AccessLinkContractError.invalidCatalog
+                }
+                continue
+            }
+
+            // Case 3: VLESS + TCP + REALITY + Vision (Tier 1 default primary direct).
+            guard (security.isEmpty || security == AccessRealityVisionParameters.admittedSecurity),
+                  (flow.isEmpty || flow == AccessRealityVisionParameters.admittedFlow),
+                  let uuid = row["uuid"] as? String,
+                  let publicKey = row["public_key"] as? String,
+                  publicKey.utf8.count == 43,
+                  publicKey.unicodeScalars.allSatisfy({ publicKeyChars.contains($0) }),
+                  let shortID = row["short_id"] as? String,
+                  shortID.utf8.count <= 16,
+                  shortID.utf8.count % 2 == 0,
+                  shortID.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }) else {
+                throw AccessLinkContractError.invalidCatalog
             }
             let fingerprint: String
             if let explicitFP = row["fingerprint"] {
@@ -391,6 +638,7 @@ public enum AccessLinkProxyCatalogParser {
             } else {
                 fingerprint = AccessRealityVisionParameters.defaultFingerprint
             }
+            let tier = try parseRole(row["role"], defaultTier: .primaryDirect)
             guard let params = try? AccessRealityVisionParameters(
                 address: host,
                 port: UInt16(portInt),
@@ -402,7 +650,7 @@ public enum AccessLinkProxyCatalogParser {
             ) else {
                 throw AccessLinkContractError.invalidCatalog
             }
-            nodes.append(AccessLinkManagedProxyNode(id: id, parameters: params))
+            nodes.append(AccessLinkManagedProxyNode(id: id, parameters: params, tier: tier))
         }
         return nodes
     }

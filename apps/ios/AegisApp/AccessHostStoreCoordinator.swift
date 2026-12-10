@@ -740,6 +740,9 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     private func networkRegionChanged(_ event: AccessNetworkRegionResolver.Change) {
+        if event == .invalidated {
+            linkPortalSession?.handleNetworkChanged()
+        }
         if event == .resolved || event == .lookupFailed {
             clearPausedRegionLookups()
             explicitRegionWindows.removeAll()
@@ -2775,8 +2778,12 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         let key = AccessHostStoreKey(scopeID: tab.browsingScopeID, host: host, isPrivate: tab.profile.isPrivate)
         switch websiteRoute(tab: tab, url: url, key: key) {
         case .service, .overseas, .landing:
-            return tab.boundHostName == host.rawValue && readyWebsiteEndpoint(for: key) != nil
+            let canSend = tab.boundHostName == host.rawValue && readyWebsiteEndpoint(for: key) != nil
                 && registry.isBound(tab.instanceID.uuidString, to: key)
+            if canSend, AccessAccountNodeScheduler.isHighBandwidthVideoHost(host.rawValue) {
+                linkPortalSession?.recordHighBandwidthVideoDemand()
+            }
+            return canSend
         case .indeterminate:
             return false
         case .original, .legacy:
@@ -2789,6 +2796,9 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         guard let url = request.url, let host = Self.httpHost(url) else { return false }
         let key = AccessHostStoreKey(scopeID: tab.browsingScopeID, host: host, isPrivate: tab.profile.isPrivate)
         guard let preparation = routePreparation(tab: tab, url: url, key: key) else { return false }
+        if AccessAccountNodeScheduler.isHighBandwidthVideoHost(host.rawValue) {
+            linkPortalSession?.recordHighBandwidthVideoDemand()
+        }
         let optional = preparation == .legacyOptional
         // Website and optional holds keep the previous document until store
         // alignment. Required legacy holds retire it before preparation.

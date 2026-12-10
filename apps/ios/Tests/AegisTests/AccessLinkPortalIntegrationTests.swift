@@ -1,4 +1,4 @@
-import AccessKit
+@testable import AccessKit
 import CryptoKit
 import Foundation
 import Network
@@ -16,6 +16,7 @@ private final class LoopbackPortalServer: @unchecked Sendable {
     var authenticated = true
     var accountID = "acct_alpha"
     var includeQuotaFields = true
+    var includeTieredMultiProtocolNodes = false
     var logoutCount = 0
     var rulesText = "+gcsa-accel.example.com\n-google.com\n"
 
@@ -78,6 +79,7 @@ private final class LoopbackPortalServer: @unchecked Sendable {
         let isAuth = authenticated
         let currentAccount = accountID
         let withQuota = includeQuotaFields
+        let useTieredNodes = includeTieredMultiProtocolNodes
         let activeRulesText = rulesText
         if method == "POST" && path == "/api/v1/auth/logout" {
             authenticated = false
@@ -117,6 +119,19 @@ private final class LoopbackPortalServer: @unchecked Sendable {
                 body: #"{"data":{"state":"active","current_period":{"plan_name":"Aegis Beta Pro"}}}"#
             )
         case "/api/v1/me/browser-proxies":
+            if useTieredNodes {
+                return jsonResponse(
+                    status: 200,
+                    body: """
+                    {"data":{"items":[
+                      {"id":"direct-1","host":"198.51.100.11","port":443,"protocol":"vless","transport":"tcp","security":"reality","flow":"xtls-rprx-vision","uuid":"\(Self.uuid1)","server_name":"reality.example.com","public_key":"\(Self.pubKey1)","short_id":"01020304","fingerprint":"chrome"},
+                      {"id":"skip-anytls","host":"198.51.100.15","port":443,"protocol":"anytls","password":"ignored-password"},
+                      {"id":"boost-hy2","host":"hy2.example.com","port":8443,"protocol":"hysteria2","transport":"hysteria","security":"tls","password":"hy2-password","server_name":"hy2.example.com","up_mbps":50,"down_mbps":200},
+                      {"id":"us-xhttp-cf","host":"cf.example.com","port":443,"protocol":"vless","transport":"xhttp","security":"tls","uuid":"\(Self.uuid2)","server_name":"cf.example.com","xhttp_path":"/xhttp","xhttp_host":"cf.example.com","xhttp_mode":"auto","fingerprint":"chrome"}
+                    ]}}
+                    """
+                )
+            }
             return jsonResponse(
                 status: 200,
                 body: """
@@ -319,6 +334,70 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertEqual(cookieSession.state, .signedOut)
         XCTAssertFalse(cookieSession.permitsManagedConnection)
+    }
+
+    func testLoopbackPortalMultiProtocolTieredSchedulingAndNetworkRecovery() async throws {
+        let server = try LoopbackPortalServer()
+        server.includeTieredMultiProtocolNodes = true
+        addTeardownBlock { server.stop() }
+
+        let client = try AccessLinkPortalClient(
+            origin: "http://127.0.0.1:\(server.port)",
+            allowSimulatorLoopback: true
+        )
+        let keychain = AccessLinkPortalKeychain(service: "test.link.tiered." + UUID().uuidString)
+        addTeardownBlock { try? keychain.save(nil) }
+
+        let suiteName = "test.link.tiered.defaults." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+
+        let session = AccessLinkPortalSession(
+            channel: .beta,
+            client: client,
+            keychain: keychain,
+            defaults: defaults
+        )
+        let bindTask = try XCTUnwrap(session.bindSession(accountID: "acct_alpha", sessionToken: "tok_tiered"))
+        await bindTask.value
+
+        // 1. Daily default stays on Tier 1 VLESS REALITY Vision; unsupported anytls row skipped cleanly.
+        guard case .realityVision(let initial) = try session.selectActiveOutboundNodeForDemand() else {
+            return XCTFail("Expected Tier 1 VLESS REALITY Vision daily default")
+        }
+        XCTAssertEqual(initial.address, "198.51.100.11")
+
+        // 2. HD video demand + >=250ms probe promotes to Tier 2 Hysteria2.
+        session.recordHighBandwidthVideoDemand()
+        session.recordHealthProbeResult(statusCode: 204, latencyMs: 320)
+        guard case .additionalTLS(let boosted) = try session.selectActiveOutboundNodeForDemand() else {
+            return XCTFail("Expected Tier 2 Hysteria2 boost")
+        }
+        XCTAssertEqual(boosted.profileKey, .hysteria2)
+        XCTAssertEqual(boosted.endpoint.address, "hy2.example.com")
+
+        // 3. Local UDP throttling (slower than Tier 1 baseline) falls back cleanly to Tier 1 without flapping.
+        session.recordHealthProbeResult(statusCode: 204, latencyMs: 410)
+        guard case .realityVision(let backToPrimary) = try session.selectActiveOutboundNodeForDemand() else {
+            return XCTFail("Expected fallback to Tier 1 after UDP throttle detection")
+        }
+        XCTAssertEqual(backToPrimary.address, "198.51.100.11")
+
+        // 4. Direct outages (2 consecutive failures) fall back straight to Tier 3 US-XHTTP-CF (skipping throttled UDP).
+        session.recordHealthProbeResult(statusCode: 502)
+        session.recordHealthProbeResult(statusCode: 502)
+        guard case .vlessXHTTPTLS(let cdnNode) = try session.selectActiveOutboundNodeForDemand() else {
+            return XCTFail("Expected Tier 3 VLESS XHTTP TLS fallback")
+        }
+        XCTAssertEqual(cdnNode.address, "cf.example.com")
+        XCTAssertEqual(cdnNode.path, "/xhttp")
+
+        // 5. Network change clears UDP throttle and recovers back to Tier 1.
+        session.handleNetworkChanged()
+        guard case .realityVision(let recovered) = try session.selectActiveOutboundNodeForDemand() else {
+            return XCTFail("Expected recovery to Tier 1 after network change")
+        }
+        XCTAssertEqual(recovered.address, "198.51.100.11")
     }
 
     func testCoordinatorGlobalAndDualSourceAutomaticRoutingWithPortalSession() async throws {
