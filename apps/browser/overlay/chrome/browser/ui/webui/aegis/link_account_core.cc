@@ -74,6 +74,17 @@ std::optional<std::string_view> OptionalField(const base::DictValue& row,
 
 aegis_access::PortalProxyNodeInput ToNodeInput(const base::DictValue& row) {
   const auto* short_id = row.FindString("short_id");
+  const std::string auth = row.FindString("auth") ? Field(row, "auth")
+                                                  : Field(row, "password");
+  const std::string xhttp_host = row.FindString("xhttp_host")
+                                     ? Field(row, "xhttp_host")
+                                     : Field(row, "http_host");
+  const std::string xhttp_mode = row.FindString("xhttp_mode")
+                                     ? Field(row, "xhttp_mode")
+                                     : Field(row, "mode");
+  const bool allow_insecure =
+      row.FindBool("allow_insecure").value_or(false) ||
+      row.FindBool("allowInsecure").value_or(false);
   return aegis_access::PortalProxyNodeInput{
       .id = Field(row, "id"),
       .name = Field(row, "name"),
@@ -84,6 +95,19 @@ aegis_access::PortalProxyNodeInput ToNodeInput(const base::DictValue& row) {
       .has_short_id = short_id != nullptr,
       .short_id = short_id ? *short_id : std::string(),
       .uuid = Field(row, "uuid"),
+      .protocol = Field(row, "protocol"),
+      .transport = Field(row, "transport"),
+      .security = Field(row, "security"),
+      .flow = Field(row, "flow"),
+      .role = Field(row, "role"),
+      .fingerprint = Field(row, "fingerprint"),
+      .auth = auth,
+      .path = Field(row, "path"),
+      .xhttp_host = xhttp_host,
+      .xhttp_mode = xhttp_mode,
+      .up_mbps = row.FindInt("up_mbps").value_or(0),
+      .down_mbps = row.FindInt("down_mbps").value_or(0),
+      .allow_insecure = allow_insecure,
   };
 }
 

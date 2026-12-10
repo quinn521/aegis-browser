@@ -134,10 +134,118 @@ void TestNodeAndCatalogValidation() {
          "empty catalog is valid (no active nodes)");
 }
 
+void TestMultiProtocolAndUnsupportedSkipValidation() {
+  // 1. VLESS + REALITY + Vision (Tier 1 default).
+  auto vless = ValidNodeSample();
+  vless.id = "us-reality-01";
+  vless.protocol = "vless";
+  vless.transport = "tcp";
+  vless.security = "reality";
+  vless.flow = "xtls-rprx-vision";
+
+  // 2. Hysteria2 (Tier 2 default UDP boost) with Brutal params.
+  aegis_access::PortalProxyNodeInput hy2;
+  hy2.id = "us-hy2-01";
+  hy2.name = "US HY2 · Hysteria2";
+  hy2.host = "hy2.example.net";
+  hy2.port = 8443;
+  hy2.server_name = "hy2.example.net";
+  hy2.protocol = "hysteria2";
+  hy2.auth = "pass-1234";
+  hy2.up_mbps = 50;
+  hy2.down_mbps = 200;
+
+  // 3. VLESS + XHTTP + TLS (Tier 3 default CDN fallback, e.g. US-XHTTP-CF).
+  aegis_access::PortalProxyNodeInput xhttp;
+  xhttp.id = "us-xhttp-cf";
+  xhttp.name = "US-XHTTP-CF · VLESS + XHTTP";
+  xhttp.host = "cf.example.net";
+  xhttp.port = 443;
+  xhttp.server_name = "cf.example.net";
+  xhttp.uuid = "550e8400-e29b-41d4-a716-446655440000";
+  xhttp.protocol = "vless";
+  xhttp.transport = "xhttp";
+  xhttp.security = "tls";
+  xhttp.path = "/xhttp-cf";
+  xhttp.xhttp_mode = "auto";
+
+  // 4. Clean rows for non-Xray protocols (anytls, tuic) must be skipped per row
+  //    without rejecting valid Xray rows.
+  aegis_access::PortalProxyNodeInput anytls;
+  anytls.id = "us-anytls-01";
+  anytls.name = "US AnyTLS";
+  anytls.protocol = "anytls";
+
+  aegis_access::PortalProxyNodeInput tuic;
+  tuic.id = "us-tuic-01";
+  tuic.name = "US TUIC";
+  tuic.protocol = "tuic";
+
+  const auto mixed = aegis_access::ValidatePortalProxyCatalog(
+      {vless, anytls, hy2, tuic, xhttp});
+  Expect(mixed.has_value() && mixed->size() == 3,
+         "mixed catalog skips anytls/tuic and keeps all 3 Xray protocols");
+  if (mixed && mixed->size() == 3) {
+    Expect((*mixed)[0].protocol ==
+                   aegis_access::PortalProxyProtocol::kVlessRealityVision &&
+               (*mixed)[0].tier == aegis_access::PortalNodeTier::kPrimaryDirect,
+           "VLESS REALITY Vision defaults to Tier 1 primary direct");
+    Expect((*mixed)[1].protocol ==
+                   aegis_access::PortalProxyProtocol::kHysteria2 &&
+               (*mixed)[1].tier == aegis_access::PortalNodeTier::kUdpBoost,
+           "Hysteria2 defaults to Tier 2 UDP boost");
+    Expect((*mixed)[1].outbound_json.find("\"protocol\":\"hysteria\"") !=
+                   std::string::npos &&
+               (*mixed)[1].outbound_json.find("\"allowInsecure\":false") !=
+                   std::string::npos &&
+               (*mixed)[1].outbound_json.find("\"brutalDown\":\"200mbps\"") !=
+                   std::string::npos,
+           "Hysteria2 emits valid Xray v26.11.9 JSON with strict TLS");
+    Expect((*mixed)[2].protocol ==
+                   aegis_access::PortalProxyProtocol::kVlessXhttpTls &&
+               (*mixed)[2].tier == aegis_access::PortalNodeTier::kCdnFallback,
+           "VLESS XHTTP TLS defaults to Tier 3 CDN fallback");
+    Expect((*mixed)[2].outbound_json.find("\"network\":\"xhttp\"") !=
+                   std::string::npos &&
+               (*mixed)[2].outbound_json.find("\"path\":\"/xhttp-cf\"") !=
+                   std::string::npos &&
+               (*mixed)[2].outbound_json.find("\"allowInsecure\":false") !=
+                   std::string::npos,
+           "VLESS XHTTP emits valid Xray v26.11.9 JSON with strict TLS");
+  }
+
+  // Security rejections: allow_insecure, path traversal, bad protocol token,
+  // and malformed supported rows still reject the entire catalog!
+  auto insecure_hy2 = hy2;
+  insecure_hy2.allow_insecure = true;
+  Expect(!aegis_access::ValidatePortalProxyCatalog({vless, insecure_hy2})
+              .has_value(),
+         "allow_insecure=true must reject entire catalog");
+
+  auto bad_xhttp_path = xhttp;
+  bad_xhttp_path.path = "/ok/../escape";
+  Expect(!aegis_access::ValidatePortalProxyCatalog({vless, bad_xhttp_path})
+              .has_value(),
+         "XHTTP path traversal must reject entire catalog");
+
+  auto bad_proto_injection = anytls;
+  bad_proto_injection.protocol = "anytls\",\"evil\":1";
+  Expect(!aegis_access::ValidatePortalProxyCatalog({vless, bad_proto_injection})
+              .has_value(),
+         "malformed protocol token must reject entire catalog");
+
+  auto duplicate_skipped_id = anytls;
+  duplicate_skipped_id.id = vless.id;
+  Expect(!aegis_access::ValidatePortalProxyCatalog({vless, duplicate_skipped_id})
+              .has_value(),
+         "duplicate node id across skipped/valid rows must reject catalog");
+}
+
 }  // namespace
 
 int main() {
   TestSubscriptionUsageValidation();
   TestNodeAndCatalogValidation();
+  TestMultiProtocolAndUnsupportedSkipValidation();
   return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -245,6 +245,7 @@ AccessAccountNodeSource::AccessAccountNodeSource(Profile* profile)
       boot_time_clock_(base::BindRepeating(&DefaultBootTimeElapsed)) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   base::PowerMonitor::GetInstance()->AddPowerSuspendObserver(this);
+  net::NetworkChangeNotifier::AddNetworkChangeObserver(this);
   if (auto* transport = AccessNetworkContextTransport::GetOrCreate(profile_)) {
 #if BUILDFLAG(IS_ANDROID)
     if (AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
@@ -280,6 +281,7 @@ AccessAccountNodeSource::RetiringCoreEntry::~RetiringCoreEntry() = default;
 AccessAccountNodeSource::~AccessAccountNodeSource() {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   destroying_ = true;
+  net::NetworkChangeNotifier::RemoveNetworkChangeObserver(this);
   base::PowerMonitor::GetInstance()->RemovePowerSuspendObserver(this);
   FenceAndRetireCurrentCore(/*publish_unavailable=*/false);
   DrainRetainedRetiringCores();
@@ -290,6 +292,24 @@ AccessAccountNodeSource::~AccessAccountNodeSource() {
 void AccessAccountNodeSource::OnResume() {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   ReconcileLeaseAfterSuspendOrClockAdvance();
+}
+
+void AccessAccountNodeSource::OnNetworkChanged(
+    net::NetworkChangeNotifier::ConnectionType type) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (type == net::NetworkChangeNotifier::CONNECTION_NONE) {
+    return;
+  }
+  const auto transition = scheduler_.OnNetworkChanged();
+  if (transition.action ==
+      aegis_access::AccountNodeScheduleAction::kRecoverToPrimaryDirect) {
+    ApplyTransition(transition, /*had_active_demand=*/true);
+  }
+}
+
+void AccessAccountNodeSource::NotifyHighBandwidthVideoDemand() {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  scheduler_.RecordHighBandwidthVideoDemand();
 }
 
 base::TimeDelta AccessAccountNodeSource::CurrentBootTime() const {
@@ -1792,6 +1812,7 @@ void AccessAccountNodeSource::RunHealthProbe() {
   }
   health_timer_.Stop();
   health_probe_in_flight_ = true;
+  health_probe_started_at_ = base::TimeTicks::Now();
   const uint64_t epoch = scheduler_.schedule_epoch();
   const uint64_t attempt_id = core_attempt_id_;
   core_->Verify(base::BindOnce(&AccessAccountNodeSource::OnHealthProbeCompleted,
@@ -1814,12 +1835,30 @@ void AccessAccountNodeSource::OnHealthProbeCompleted(
   verify_waiters_.clear();
 
   if (result.ready) {
-    scheduler_.RecordProbeSuccess(epoch);
+    uint32_t latency_ms = 0;
+    if (probe_latency_override_for_testing_.has_value()) {
+      latency_ms = *probe_latency_override_for_testing_;
+    } else if (!health_probe_started_at_.is_null()) {
+      const int64_t elapsed_ms =
+          (base::TimeTicks::Now() - health_probe_started_at_).InMilliseconds();
+      latency_ms = static_cast<uint32_t>(
+          std::clamp<int64_t>(elapsed_ms, 0,
+                              std::numeric_limits<uint32_t>::max()));
+    }
+    const auto next =
+        scheduler_.RecordProbeSuccessWithLatency(epoch, latency_ms);
     for (auto& waiter : waiters) {
       std::move(waiter).Run(result);
     }
-    if (!weak_self || destroying_ || epoch != scheduler_.schedule_epoch() ||
-        attempt_id != core_attempt_id_) {
+    if (!weak_self || destroying_ || attempt_id != core_attempt_id_) {
+      return;
+    }
+    if (next.action != aegis_access::AccountNodeScheduleAction::kKeepActive &&
+        next.action != aegis_access::AccountNodeScheduleAction::kIgnoreStale) {
+      ApplyTransition(next, /*had_active_demand=*/true);
+      return;
+    }
+    if (epoch != scheduler_.schedule_epoch()) {
       return;
     }
     ScheduleHealthProbe(steady_health_interval_);
@@ -1881,6 +1920,11 @@ void AccessAccountNodeSource::SetLoopbackLeaseForTesting(base::TimeDelta lease) 
 
 void AccessAccountNodeSource::SetBootTimeClockForTesting(BootTimeClock clock) {
   boot_time_clock_ = std::move(clock);
+}
+
+void AccessAccountNodeSource::SetProbeLatencyOverrideForTesting(
+    std::optional<uint32_t> latency_ms) {
+  probe_latency_override_for_testing_ = latency_ms;
 }
 
 aegis_access::AndroidLoopbackLeaseStage
