@@ -375,7 +375,18 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
   }
 
   function paint(state) {
-    const mode = state.mode === "global" || state.mode === "auto" ? state.mode : "manual";
+    const globalAdmitted = state.globalModeAdmitted !== false &&
+      (state.globalModeAdmitted === true || state.devAlphaExtensions !== false);
+    const expectedOptions = globalAdmitted
+      ? [manualOption, autoOption, globalOption]
+      : [manualOption, autoOption];
+    if (modes.options.length !== expectedOptions.length ||
+        modes.options.some((opt, idx) => opt !== expectedOptions[idx])) {
+      modes.replaceChildren(...expectedOptions);
+    }
+    const mode = (state.mode === "global" && globalAdmitted) || state.mode === "auto"
+      ? state.mode
+      : "manual";
     const autoSupported = state.automaticSupported !== false;
     autoOption.disabled = !autoSupported;
     autoOption.text = autoSupported

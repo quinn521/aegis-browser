@@ -1,0 +1,596 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aegis Authors <noreply@gcsa.com>
+Date: Thu, 10 Dec 2026 12:40:05 +0800
+Subject: [PATCH] fix(access): gate global mode to dev/alpha and fix aegis.css
+ stylelint
+
+---
+ .../aegis/access/access_build_channel.cc      |   7 +
+ .../aegis/access/access_build_channel.h       |   1 +
+ .../access_website_acceleration_controller.cc |  28 +++-
+ .../access_website_acceleration_controller.h  |   3 +-
+ ...ebsite_acceleration_controller_unittest.cc |   3 +
+ .../browser/resources/aegis/account_proxy.js  |  13 +-
+ chrome/browser/resources/aegis/aegis.css      | 120 ++++++++++++------
+ .../aegis_access/access_options_capability.h  |  10 ++
+ .../access_options_capability_test.cc         |   4 +-
+ .../access_website_acceleration_mode.cc       |  13 +-
+ .../access_website_acceleration_mode.h        |   9 +-
+ .../access_website_acceleration_mode_test.cc  |  24 ++++
+ 12 files changed, 182 insertions(+), 53 deletions(-)
+
+diff --git a/chrome/browser/aegis/access/access_build_channel.cc b/chrome/browser/aegis/access/access_build_channel.cc
+index 824956fbc71af42d3e3a8df089595b69f4ceccd1..98412534ea77a43e66eb82e9450175bca327f8b2 100644
+--- a/chrome/browser/aegis/access/access_build_channel.cc
++++ b/chrome/browser/aegis/access/access_build_channel.cc
+@@ -105,6 +105,13 @@ bool CanUseAutomaticCategoriesAndCustomRulesForCurrentBuild() {
+       BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
+ }
+ 
++bool CanUseGlobalAccelerationModeForCurrentBuild() {
++  return CanUseAccountAccelerationForCurrentBuild() &&
++         aegis_access::CanUseGlobalAccelerationMode(
++             AccessBuildIdentityForCurrentBuild(),
++             BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
++}
++
+ ScopedDisallowFixedHttpsProxyForTesting::
+     ScopedDisallowFixedHttpsProxyForTesting() {
+   g_fixed_https_denied_for_testing.fetch_add(1, std::memory_order_relaxed);
+diff --git a/chrome/browser/aegis/access/access_build_channel.h b/chrome/browser/aegis/access/access_build_channel.h
+index c2ce8165b716f80b72ee1a083db280a42bf3dae2..9f6168bc7f63cb702966e06d7f373db12c97db0d 100644
+--- a/chrome/browser/aegis/access/access_build_channel.h
++++ b/chrome/browser/aegis/access/access_build_channel.h
+@@ -14,6 +14,7 @@ bool CanUseAccessOptionsForCurrentBuild(aegis_access::AccessOptionsOperation ope
+ bool CanUseFixedHttpsProxyForCurrentBuild();
+ bool CanUseAccountAccelerationForCurrentBuild();
+ bool CanUseAutomaticCategoriesAndCustomRulesForCurrentBuild();
++bool CanUseGlobalAccelerationModeForCurrentBuild();
+ aegis_access::ChannelNamespace AccessChannelForCurrentBuild();
+ aegis_access::ChannelNamespace BundledAccessTestChannel();
+ const char* LocalAccessIdentityChannel(aegis_access::ChannelNamespace channel);
+diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.cc b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
+index b26721133125f828917d790178dff2305729407c..946cee9650d412cd2b23d1b4a92ec0e68f9c9690 100644
+--- a/chrome/browser/aegis/access/access_website_acceleration_controller.cc
++++ b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
+@@ -425,7 +425,8 @@ aegis_access::WebsiteAccelerationMode
+ AccessWebsiteAccelerationController::EffectiveMode() const {
+   return aegis_access::EffectiveWebsiteAccelerationMode(
+       ConfiguredMode(), profile_->IsOffTheRecord(),
+-      IsAdmittedForBubble(profile_) && !profile_->IsOffTheRecord());
++      IsAdmittedForBubble(profile_) && !profile_->IsOffTheRecord(),
++      IsGlobalModeAdmitted());
+ }
+ 
+ bool AccessWebsiteAccelerationController::IsEnterpriseProxyManaged() const {
+@@ -591,6 +592,16 @@ bool AccessWebsiteAccelerationController::IsDevAlphaExtensionsAdmitted() const {
+   return CanUseAutomaticCategoriesAndCustomRulesForCurrentBuild();
+ }
+ 
++bool AccessWebsiteAccelerationController::IsGlobalModeAdmitted() const {
++  if (profile_->IsOffTheRecord() || !IsAdmittedForBubble(profile_)) {
++    return false;
++  }
++  if (dev_alpha_extensions_for_testing_.has_value()) {
++    return *dev_alpha_extensions_for_testing_;
++  }
++  return CanUseGlobalAccelerationModeForCurrentBuild();
++}
++
+ aegis_access::CommunityRuleScope
+ AccessWebsiteAccelerationController::ConfiguredCommunityScope() const {
+   if (!IsDevAlphaExtensionsAdmitted()) {
+@@ -1410,14 +1421,15 @@ aegis_access::GlobalModeEvaluation
+ AccessWebsiteAccelerationController::EvaluateGlobalState() const {
+   const bool admitted =
+       IsAdmittedForBubble(profile_) && !profile_->IsOffTheRecord();
++  const bool global_admitted = IsGlobalModeAdmitted();
+   const auto configured = ConfiguredMode();
+-  if (profile_->IsOffTheRecord() || !admitted) {
++  if (profile_->IsOffTheRecord() || !admitted || !global_admitted) {
+     return aegis_access::EvaluateWebsiteGlobalMode(
+         configured, profile_->IsOffTheRecord(), admitted,
+         /*enterprise_proxy_managed=*/false, /*signed_in=*/false,
+         /*catalog_loading=*/false, /*catalog_has_nodes=*/false,
+         /*core_preparing=*/false, /*core_ready=*/false,
+-        /*catalog_failed=*/false);
++        /*catalog_failed=*/false, global_admitted);
+   }
+   auto* source = AccessAccountNodeSource::Get(profile_);
+   const std::string link_account = aegis::link::GetAccountCoreAccount(profile_);
+@@ -1439,7 +1451,7 @@ AccessWebsiteAccelerationController::EvaluateGlobalState() const {
+   return aegis_access::EvaluateWebsiteGlobalMode(
+       configured, /*is_off_the_record=*/false, admitted,
+       IsEnterpriseProxyManaged(), signed_in, catalog_loading, catalog_has_nodes,
+-      core_preparing, core_ready, catalog_failed);
++      core_preparing, core_ready, catalog_failed, global_admitted);
+ }
+ 
+ aegis_access::MergedAutomaticRules
+@@ -1484,6 +1496,13 @@ bool AccessWebsiteAccelerationController::SetMode(
+     }
+     return true;
+   }
++  if (mode == aegis_access::WebsiteAccelerationMode::kGlobal &&
++      !IsGlobalModeAdmitted()) {
++    if (completion) {
++      std::move(completion).Run(false);
++    }
++    return false;
++  }
+   auto* prefs = profile_->GetPrefs();
+   if (!prefs ||
+       !prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)) {
+@@ -2167,6 +2186,7 @@ base::DictValue AccessWebsiteAccelerationController::BuildWebUiState() const {
+                           effective)))
+                  .Set("automaticSupported", automatic_supported_)
+                  .Set("devAlphaExtensions", dev_alpha_admitted)
++                 .Set("globalModeAdmitted", IsGlobalModeAdmitted())
+                  .Set("status", status)
+                  .Set("failClosed", fail_closed)
+                  .Set("offerSwitchToManual", offer_switch_manual)
+diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.h b/chrome/browser/aegis/access/access_website_acceleration_controller.h
+index 0f03dea1130d59e924843dd807470c66f1e87341..e8d2185f5c3e2fe328955af314e5c275a3dd6159 100644
+--- a/chrome/browser/aegis/access/access_website_acceleration_controller.h
++++ b/chrome/browser/aegis/access/access_website_acceleration_controller.h
+@@ -140,8 +140,9 @@ class AccessWebsiteAccelerationController
+   void RefreshNetworkRegion();
+ 
+   // Rule sources (Community + GCSA on DEV/Alpha/Beta; per-category Community
+-  // scope and local custom .txt rule import strictly on DEV/Alpha only).
++  // scope, local custom .txt rule import, and Global mode strictly on DEV/Alpha only).
+   bool IsDevAlphaExtensionsAdmitted() const;
++  bool IsGlobalModeAdmitted() const;
+   bool IsCommunityRulesEnabled() const;
+   bool IsGcsaRulesEnabled() const;
+   void SetCommunityRulesEnabled(bool enabled);
+diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
+index 44c4c7e3b9eaf9f3827322e5c0555c19c69f69c9..f63091975e66ae1ea77c9e89a393e8c19670354e 100644
+--- a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
++++ b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
+@@ -468,6 +468,7 @@ TEST_F(
+ 
+   const auto beta_webui = controller_->BuildWebUiState();
+   EXPECT_FALSE(beta_webui.FindBool("devAlphaExtensions").value_or(true));
++  EXPECT_FALSE(beta_webui.FindBool("globalModeAdmitted").value_or(true));
+   EXPECT_EQ(beta_webui.FindDict("customRules"), nullptr);
+   const auto* beta_comm = beta_webui.FindDict("communityRules");
+   ASSERT_NE(beta_comm, nullptr);
+@@ -476,6 +477,8 @@ TEST_F(
+   EXPECT_FALSE(controller_->SetCommunityScope(CommunityRuleScope::kCategories));
+   EXPECT_FALSE(
+       controller_->ImportCustomLocalRules("+beta-blocked.org\n", "b.txt").ok);
++  EXPECT_FALSE(controller_->SetMode(WebsiteAccelerationMode::kGlobal));
++  EXPECT_NE(controller_->EffectiveMode(), WebsiteAccelerationMode::kGlobal);
+ 
+   auto beta_cfg = transport_->BuildConfigForTesting({});
+   ASSERT_TRUE(beta_cfg);
+diff --git a/chrome/browser/resources/aegis/account_proxy.js b/chrome/browser/resources/aegis/account_proxy.js
+index 263069dc2a1ef70375a8ab63eef7db4378a1b265..60f8707e7c9da9cfa1f0d9a7be237c3d0f9d4eca 100644
+--- a/chrome/browser/resources/aegis/account_proxy.js
++++ b/chrome/browser/resources/aegis/account_proxy.js
+@@ -375,7 +375,18 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+   }
+ 
+   function paint(state) {
+-    const mode = state.mode === "global" || state.mode === "auto" ? state.mode : "manual";
++    const globalAdmitted = state.globalModeAdmitted !== false &&
++      (state.globalModeAdmitted === true || state.devAlphaExtensions !== false);
++    const expectedOptions = globalAdmitted
++      ? [manualOption, autoOption, globalOption]
++      : [manualOption, autoOption];
++    if (modes.options.length !== expectedOptions.length ||
++        modes.options.some((opt, idx) => opt !== expectedOptions[idx])) {
++      modes.replaceChildren(...expectedOptions);
++    }
++    const mode = (state.mode === "global" && globalAdmitted) || state.mode === "auto"
++      ? state.mode
++      : "manual";
+     const autoSupported = state.automaticSupported !== false;
+     autoOption.disabled = !autoSupported;
+     autoOption.text = autoSupported
+diff --git a/chrome/browser/resources/aegis/aegis.css b/chrome/browser/resources/aegis/aegis.css
+index f206b91bf98d3e26fb427ee858d954c962d97baf..1172c9611b004edc3c61865491be38c7611c04d3 100644
+--- a/chrome/browser/resources/aegis/aegis.css
++++ b/chrome/browser/resources/aegis/aegis.css
+@@ -631,7 +631,7 @@ body[data-settings] {
+ 
+ body[data-settings] .page {
+   display: grid;
+-  gap: 24px;
++  gap: 16px;
+   grid-template-columns: minmax(0, 1fr);
+   max-width: none;
+   padding: 0;
+@@ -660,6 +660,7 @@ body[data-settings='tools'] .page > .ai-control:not([hidden]) {
+ }
+ 
+ #image-ocr-endpoint { display: block; }
++
+ #image-ocr-mode,
+ #image-ocr-endpoint {
+   box-sizing: border-box;
+@@ -756,18 +757,10 @@ body[data-workspace] {
+   --muted: light-dark(#5f6368, #bdc1c6);
+   --line: light-dark(#dadce0, #45474b);
+   --accent: light-dark(#185abc, #a8c7fa);
+-  background: light-dark(#f8f9fa, #17181b);
++  background: var(--settings-bg, light-dark(#f8f9fa, #17181b));
+   font: 14px/1.55 system-ui, sans-serif;
+ }
+ 
+-body[data-workspace] .page {
+-  display: grid;
+-  grid-template-columns: minmax(0, 1fr);
+-  gap: 24px;
+-  max-width: 1048px;
+-  padding: 24px;
+-}
+-
+ body[data-workspace] .page > section {
+   margin: 0;
+   padding: 20px;
+@@ -824,7 +817,8 @@ body[data-workspace='protection'] {
+     gap: 18px;
+     padding-block: 12px 40px;
+   }
+-  .workspace-links, #enhancement-navigation:not([hidden]) {
++  .workspace-links,
++ #enhancement-navigation:not([hidden]) {
+     display: flex;
+     flex-wrap: wrap;
+     align-items: center;
+@@ -845,14 +839,16 @@ body[data-workspace='protection'] {
+     font-weight: 550;
+     text-decoration: none;
+   }
+-  .workspace-links a:hover { color: var(--accent); background: var(--settings-soft); }
++  .workspace-links a:hover { color: var(--accent);
++ background: var(--settings-soft); }
+   summary::after {
+     content: '';
+     width: 7px;
+     height: 7px;
++    margin-inline-start: auto;
+     border: solid currentColor;
+     border-width: 0 1.5px 1.5px 0;
+-    transform: rotate(135deg);
++    transform: rotate(45deg);
+   }
+ 
+   .page > section {
+@@ -860,7 +856,6 @@ body[data-workspace='protection'] {
+     padding: 22px var(--inset);
+     box-shadow: 0 3px 12px rgb(22 48 65 / 4%);
+   }
+-  .page > .overview { padding: 0; overflow: hidden; }
+   .health {
+     position: relative;
+     isolation: isolate;
+@@ -881,8 +876,12 @@ body[data-workspace='protection'] {
+       url('product_logo.svg') center / auto 92% no-repeat,
+       repeating-radial-gradient(circle at center, transparent 0 24px, #80dfdf24 25px, transparent 26px 39px);
+   }
+-  .health h2 { color: #c7e0e8; font-size: 13px; letter-spacing: .04em; }
+-  .health-state { margin-top: 4px; font-size: clamp(20px, 3vw, 27px); line-height: 1.4; }
++  .health h2 { color: #c7e0e8;
++ font-size: 13px;
++ letter-spacing: .04em; }
++  .health-state { margin-top: 4px;
++ font-size: clamp(20px, 3vw, 27px);
++ line-height: 1.4; }
+   .health-dot {
+     width: 9px;
+     height: 9px;
+@@ -900,18 +899,28 @@ body[data-workspace='protection'] {
+     padding: 22px var(--inset) 18px;
+     gap: 0;
+   }
+-  .metric { padding: 0; gap: 4px; border-radius: 0; background: transparent; }
+-  .metric + .metric { padding-inline-start: var(--inset); border-inline-start: 1px solid var(--line); }
++  .metric { padding: 0;
++ gap: 4px;
++ border-radius: 0;
++ background: transparent; }
++  .metric + .metric { padding-inline-start: var(--inset);
++ border-inline-start: 1px solid var(--line); }
+   .metric-value {
+     color: var(--fg);
+     font: 650 clamp(24px, 3.5vw, 32px)/1.15 system-ui, sans-serif;
+     font-variant-numeric: tabular-nums;
+   }
+-  .metric-label, .scope-note { color: var(--muted); font-size: 13px; }
+-  .scope-note { margin: 0; padding: 11px var(--inset); }
+-
+-  .activity h2 { margin: 0; font-size: 20px; }
+-  .activity > .meta, .diagnostics .meta { margin: 6px 0 16px; line-height: 1.65; }
++  .metric-label,
++ .scope-note { color: var(--muted);
++ font-size: 13px; }
++  .scope-note { margin: 0;
++ padding: 11px var(--inset); }
++
++  .activity h2 { margin: 0;
++ font-size: 20px; }
++  .activity > .meta,
++ .diagnostics .meta { margin: 6px 0 16px;
++ line-height: 1.65; }
+   .log { border: 0; }
+   .log li {
+     display: grid;
+@@ -923,7 +932,8 @@ body[data-workspace='protection'] {
+     border-top: 1px solid var(--line);
+   }
+   .log li:last-child { padding-bottom: 2px; }
+-  .kind, .event-repeat {
++  .kind,
++ .event-repeat {
+     justify-self: start;
+     margin: 0;
+     padding: 3px 10px;
+@@ -933,27 +943,46 @@ body[data-workspace='protection'] {
+     color: var(--muted);
+     background: var(--soft);
+   }
+-  .kind[data-kind='block'], .kind[data-kind='phish'] {
++  .kind[data-kind='block'],
++ .kind[data-kind='phish'] {
+     background: light-dark(#e8f2fa, #213f53);
+     color: light-dark(#175b83, #acd9f8);
+   }
+-  .kind[data-kind='cookie'], .kind[data-kind='bounce'] {
++  .kind[data-kind='cookie'],
++ .kind[data-kind='bounce'] {
+     background: light-dark(#f2edf9, #392e48);
+     color: light-dark(#6b438d, #d8b9f0);
+   }
+   .event-target { font-weight: 600; }
+-  .event-reason { color: var(--muted); font-size: 13px; }
+-  .event-repeat { grid-column: 4; justify-self: end; font-variant-numeric: tabular-nums; }
+-  #activity-empty { margin-bottom: 0; padding: 16px; border-radius: 8px; background: var(--soft); }
++  .event-reason { color: var(--muted);
++ font-size: 13px; }
++  .event-repeat { grid-column: 4;
++ justify-self: end;
++ font-variant-numeric: tabular-nums; }
++  #activity-empty { margin-bottom: 0;
++ padding: 16px;
++ border-radius: 8px;
++ background: var(--soft); }
+ 
+   .page > .diagnostics { padding-block: 6px; }
+-  summary { display: flex; align-items: center; gap: 12px; min-height: 52px; font-weight: 650; font-size: 16px; }
+-  summary::before { content: '</>' / ''; color: var(--accent); font: 600 15px/1 monospace; }
+-  summary::after { margin-inline-start: auto; transform: rotate(45deg); }
++  summary { display: flex;
++ align-items: center;
++ gap: 12px;
++ min-height: 52px;
++ font-weight: 650;
++ font-size: 16px; }
++  summary::before { content: '</>' / '';
++ color: var(--accent);
++ font: 600 15px/1 monospace; }
+   details[open] > summary::after { transform: rotate(225deg); }
+   summary:hover { color: var(--accent); }
+-  .probe { border: 0; gap: 12px; }
+-  #fp-probe { border-color: transparent; border-radius: 8px; background: var(--soft); color: var(--accent); font-weight: 600; }
++  .probe { border: 0;
++ gap: 12px; }
++  #fp-probe { border-color: transparent;
++ border-radius: 8px;
++ background: var(--soft);
++ color: var(--accent);
++ font-weight: 600; }
+   #fp-probe:hover { border-color: currentColor; }
+   #fp-result { margin: 0; }
+   #fp-result:empty { display: none; }
+@@ -963,7 +992,8 @@ body[data-workspace='protection'] {
+     h1 { margin-top: 16px; }
+     .metric + .metric { padding-inline-start: 10px; }
+     .metric { padding-inline-end: 5px; }
+-    .log li { grid-template-columns: 4.6rem minmax(0, 1fr) auto; gap: 2px 8px; }
++    .log li { grid-template-columns: 4.6rem minmax(0, 1fr) auto;
++ gap: 2px 8px; }
+     .event-reason { grid-column: 2; }
+     .event-repeat { grid-area: 1 / 3; }
+   }
+@@ -971,7 +1001,8 @@ body[data-workspace='protection'] {
+     .health { border-bottom: 1px solid CanvasText; }
+     .health::after { display: none; }
+     .health-dot { border: 1px solid CanvasText; }
+-    .kind, #fp-probe { border: 1px solid ButtonText; }
++    .kind,
++ #fp-probe { border: 1px solid ButtonText; }
+   }
+ }
+ 
+@@ -1060,21 +1091,24 @@ body.mobile-settings-shell {
+ }
+ 
+ /* 嵌入页由外层提供页头，独立工作区复用相同的内容宽度与卡片边界。 */
+-body[data-workspace], body[data-settings] {
++body[data-workspace],
++body[data-settings] {
+   --bg: var(--settings-paper);
+   --fg: var(--settings-text);
+   --muted: var(--settings-muted);
+   --accent: var(--settings-accent);
+   --line: var(--settings-border);
+ }
+-body[data-workspace] { background: var(--settings-bg); }
++
+ body[data-workspace] .page {
++  display: grid;
++  grid-template-columns: minmax(0, 1fr);
+   box-sizing: content-box;
+   max-width: var(--settings-width);
+   gap: 16px;
+   padding: 32px var(--settings-pad);
+ }
+-body[data-settings] .page { gap: 16px; }
++
+ body[data-settings] .page > section,
+ body[data-workspace] .page > section:not(.reading-workspace) {
+   border: 1px solid var(--settings-border);
+@@ -1083,8 +1117,14 @@ body[data-workspace] .page > section:not(.reading-workspace) {
+   background: var(--settings-paper);
+   box-shadow: none;
+ }
+-body[data-workspace='protection'] .page > .overview { padding: 0; }
++
++body[data-workspace='protection'] .page > .overview {
++  padding: 0;
++  overflow: hidden;
++}
++
+ body[data-workspace] .settings-page-heading { margin: 0; }
++
+ body[data-workspace] .workspace-links a {
+   border-radius: 8px;
+   padding-inline: 8px;
+diff --git a/components/aegis_access/access_options_capability.h b/components/aegis_access/access_options_capability.h
+index 921b121466f1670c2b5dde906604279227932a19..12a9c92a8d8018147cbf410eccda337cc79f0498 100644
+--- a/components/aegis_access/access_options_capability.h
++++ b/components/aegis_access/access_options_capability.h
+@@ -140,5 +140,15 @@ inline bool CanUseAutomaticCategoriesAndCustomRules(
+   return identity.channel == ChannelNamespace::kDev ||
+          identity.channel == ChannelNamespace::kAlpha;
+ }
++
++// Global ("全部使用代理") acceleration mode is restricted strictly to DEV and
++// Alpha builds across macOS, iOS, and Android; Beta and Stable/Release builds
++// hide the entry and unconditionally fall back to Manual mode.
++inline bool CanUseGlobalAccelerationMode(
++    const AccessBuildIdentity& identity,
++    bool dev_local_node_allowed) {
++  return CanUseAutomaticCategoriesAndCustomRules(identity,
++                                                 dev_local_node_allowed);
++}
+ }  // namespace aegis_access
+ #endif
+diff --git a/components/aegis_access/access_options_capability_test.cc b/components/aegis_access/access_options_capability_test.cc
+index b248eb76a3c3aae21c5875cac38c42324f3307a2..03931d02859fc57dca17382d6e08c2ebb8bed2f4 100644
+--- a/components/aegis_access/access_options_capability_test.cc
++++ b/components/aegis_access/access_options_capability_test.cc
+@@ -85,7 +85,9 @@ int main() {
+             assert(CanUseAutomaticCategoriesAndCustomRules(identity,
+                                                            dev_local_allowed) ==
+                    dev_alpha_extensions_expected);
+-            ++checks;
++            assert(CanUseGlobalAccelerationMode(identity, dev_local_allowed) ==
++                   dev_alpha_extensions_expected);
++            checks += 2;
+           }
+           if (product == AccessProductChannel::kUnknown) {
+             const auto expected = browser == BrowserReleaseChannel::kUnknown &&
+diff --git a/components/aegis_access/access_website_acceleration_mode.cc b/components/aegis_access/access_website_acceleration_mode.cc
+index ed2fa9e087c8a2e4c8a1feaf5002a8ce4212be1c..1d62d3326cb3b33071d18c833eaec96b973e1003 100644
+--- a/components/aegis_access/access_website_acceleration_mode.cc
++++ b/components/aegis_access/access_website_acceleration_mode.cc
+@@ -195,10 +195,15 @@ std::string_view WebsiteSiteRouteChoiceToString(WebsiteSiteRouteChoice choice) {
+ WebsiteAccelerationMode EffectiveWebsiteAccelerationMode(
+     WebsiteAccelerationMode configured_mode,
+     bool is_off_the_record,
+-    bool account_acceleration_admitted) {
++    bool account_acceleration_admitted,
++    bool global_mode_admitted) {
+   if (is_off_the_record || !account_acceleration_admitted) {
+     return WebsiteAccelerationMode::kManual;
+   }
++  if (configured_mode == WebsiteAccelerationMode::kGlobal &&
++      !global_mode_admitted) {
++    return WebsiteAccelerationMode::kManual;
++  }
+   return configured_mode;
+ }
+ 
+@@ -212,9 +217,11 @@ GlobalModeEvaluation EvaluateWebsiteGlobalMode(
+     bool catalog_has_nodes,
+     bool core_preparing,
+     bool core_ready,
+-    bool catalog_failed) {
++    bool catalog_failed,
++    bool global_mode_admitted) {
+   const auto effective = EffectiveWebsiteAccelerationMode(
+-      configured_mode, is_off_the_record, account_acceleration_admitted);
++      configured_mode, is_off_the_record, account_acceleration_admitted,
++      global_mode_admitted);
+   if (effective != WebsiteAccelerationMode::kGlobal) {
+     return GlobalModeEvaluation{
+         .effective_mode = effective,
+diff --git a/components/aegis_access/access_website_acceleration_mode.h b/components/aegis_access/access_website_acceleration_mode.h
+index a1267f12b47e6640a15b4b3418c9a13932ccce83..f6ed2929698f14c4e14c31eb6687d788e7889ce1 100644
+--- a/components/aegis_access/access_website_acceleration_mode.h
++++ b/components/aegis_access/access_website_acceleration_mode.h
+@@ -55,11 +55,13 @@ std::optional<WebsiteSiteRouteChoice> ParseWebsiteSiteRouteChoice(
+ std::string_view WebsiteSiteRouteChoiceToString(WebsiteSiteRouteChoice choice);
+ 
+ // Resolves effective mode: Private/OTR profiles and builds outside the Beta
+-// rollout gate always resolve to kManual without mutating regular prefs.
++// rollout gate always resolve to kManual without mutating regular prefs;
++// Global mode additionally requires `global_mode_admitted` (DEV / Alpha only).
+ WebsiteAccelerationMode EffectiveWebsiteAccelerationMode(
+     WebsiteAccelerationMode configured_mode,
+     bool is_off_the_record,
+-    bool account_acceleration_admitted);
++    bool account_acceleration_admitted,
++    bool global_mode_admitted = true);
+ 
+ // Evaluates Global mode availability and fail-closed partition-config posture.
+ GlobalModeEvaluation EvaluateWebsiteGlobalMode(
+@@ -72,7 +74,8 @@ GlobalModeEvaluation EvaluateWebsiteGlobalMode(
+     bool catalog_has_nodes,
+     bool core_preparing,
+     bool core_ready,
+-    bool catalog_failed = false);
++    bool catalog_failed = false,
++    bool global_mode_admitted = true);
+ 
+ // Returns true for hosts that must ALWAYS bypass Global mode proxy routing:
+ // - The configured Aegis Link portal domain and its subdomains
+diff --git a/components/aegis_access/access_website_acceleration_mode_test.cc b/components/aegis_access/access_website_acceleration_mode_test.cc
+index 75cf97fcd6385e900edc9070c7947b5551152646..14ca693ce5b262a66999c566bb1d6ed13463b76c 100644
+--- a/components/aegis_access/access_website_acceleration_mode_test.cc
++++ b/components/aegis_access/access_website_acceleration_mode_test.cc
+@@ -64,6 +64,20 @@ void TestModeParsingAndPrivateIsolation() {
+                                            /*account_acceleration_admitted=*/false) ==
+               WebsiteAccelerationMode::kManual,
+           "unadmitted build must resolve to Manual");
++  // Beta builds (global_mode_admitted = false) unconditionally downgrade stored
++  // Global mode to Manual while keeping Automatic mode admitted.
++  Require(EffectiveWebsiteAccelerationMode(WebsiteAccelerationMode::kGlobal,
++                                           /*is_off_the_record=*/false,
++                                           /*account_acceleration_admitted=*/true,
++                                           /*global_mode_admitted=*/false) ==
++              WebsiteAccelerationMode::kManual,
++          "Beta build must downgrade stored Global mode to Manual");
++  Require(EffectiveWebsiteAccelerationMode(WebsiteAccelerationMode::kAutomatic,
++                                           /*is_off_the_record=*/false,
++                                           /*account_acceleration_admitted=*/true,
++                                           /*global_mode_admitted=*/false) ==
++              WebsiteAccelerationMode::kAutomatic,
++          "Beta build must keep Automatic mode admitted");
+ }
+ 
+ void TestGlobalFailClosedAndEnterprisePrecedence() {
+@@ -130,6 +144,16 @@ void TestGlobalFailClosedAndEnterprisePrecedence() {
+   Require(!ready.fail_closed && !ready.offer_switch_to_manual &&
+               ready.install_partition_config,
+           "healthy global mode installs live partition config");
++
++  // Beta build ignores stored Global mode completely (not fail-closed, no partition config).
++  const auto beta_global = EvaluateWebsiteGlobalMode(
++      WebsiteAccelerationMode::kGlobal, false, true, false, true, false, true,
++      false, /*core_ready=*/true, /*catalog_failed=*/false,
++      /*global_mode_admitted=*/false);
++  Require(beta_global.effective_mode == WebsiteAccelerationMode::kManual &&
++              beta_global.availability == GlobalModeAvailability::kNotGlobal &&
++              !beta_global.fail_closed && !beta_global.install_partition_config,
++          "Beta build must downgrade Global evaluation to kNotGlobal/kManual");
+ }
+ 
+ void TestMandatoryGlobalBypasses() {
+-- 
+2.54.0 (Apple Git-157)
+

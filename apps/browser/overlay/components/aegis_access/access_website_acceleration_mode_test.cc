@@ -64,6 +64,20 @@ void TestModeParsingAndPrivateIsolation() {
                                            /*account_acceleration_admitted=*/false) ==
               WebsiteAccelerationMode::kManual,
           "unadmitted build must resolve to Manual");
+  // Beta builds (global_mode_admitted = false) unconditionally downgrade stored
+  // Global mode to Manual while keeping Automatic mode admitted.
+  Require(EffectiveWebsiteAccelerationMode(WebsiteAccelerationMode::kGlobal,
+                                           /*is_off_the_record=*/false,
+                                           /*account_acceleration_admitted=*/true,
+                                           /*global_mode_admitted=*/false) ==
+              WebsiteAccelerationMode::kManual,
+          "Beta build must downgrade stored Global mode to Manual");
+  Require(EffectiveWebsiteAccelerationMode(WebsiteAccelerationMode::kAutomatic,
+                                           /*is_off_the_record=*/false,
+                                           /*account_acceleration_admitted=*/true,
+                                           /*global_mode_admitted=*/false) ==
+              WebsiteAccelerationMode::kAutomatic,
+          "Beta build must keep Automatic mode admitted");
 }
 
 void TestGlobalFailClosedAndEnterprisePrecedence() {
@@ -130,6 +144,16 @@ void TestGlobalFailClosedAndEnterprisePrecedence() {
   Require(!ready.fail_closed && !ready.offer_switch_to_manual &&
               ready.install_partition_config,
           "healthy global mode installs live partition config");
+
+  // Beta build ignores stored Global mode completely (not fail-closed, no partition config).
+  const auto beta_global = EvaluateWebsiteGlobalMode(
+      WebsiteAccelerationMode::kGlobal, false, true, false, true, false, true,
+      false, /*core_ready=*/true, /*catalog_failed=*/false,
+      /*global_mode_admitted=*/false);
+  Require(beta_global.effective_mode == WebsiteAccelerationMode::kManual &&
+              beta_global.availability == GlobalModeAvailability::kNotGlobal &&
+              !beta_global.fail_closed && !beta_global.install_partition_config,
+          "Beta build must downgrade Global evaluation to kNotGlobal/kManual");
 }
 
 void TestMandatoryGlobalBypasses() {

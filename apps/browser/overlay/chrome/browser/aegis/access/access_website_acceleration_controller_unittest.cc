@@ -468,6 +468,7 @@ TEST_F(
 
   const auto beta_webui = controller_->BuildWebUiState();
   EXPECT_FALSE(beta_webui.FindBool("devAlphaExtensions").value_or(true));
+  EXPECT_FALSE(beta_webui.FindBool("globalModeAdmitted").value_or(true));
   EXPECT_EQ(beta_webui.FindDict("customRules"), nullptr);
   const auto* beta_comm = beta_webui.FindDict("communityRules");
   ASSERT_NE(beta_comm, nullptr);
@@ -476,6 +477,8 @@ TEST_F(
   EXPECT_FALSE(controller_->SetCommunityScope(CommunityRuleScope::kCategories));
   EXPECT_FALSE(
       controller_->ImportCustomLocalRules("+beta-blocked.org\n", "b.txt").ok);
+  EXPECT_FALSE(controller_->SetMode(WebsiteAccelerationMode::kGlobal));
+  EXPECT_NE(controller_->EffectiveMode(), WebsiteAccelerationMode::kGlobal);
 
   auto beta_cfg = transport_->BuildConfigForTesting({});
   ASSERT_TRUE(beta_cfg);

@@ -425,7 +425,8 @@ aegis_access::WebsiteAccelerationMode
 AccessWebsiteAccelerationController::EffectiveMode() const {
   return aegis_access::EffectiveWebsiteAccelerationMode(
       ConfiguredMode(), profile_->IsOffTheRecord(),
-      IsAdmittedForBubble(profile_) && !profile_->IsOffTheRecord());
+      IsAdmittedForBubble(profile_) && !profile_->IsOffTheRecord(),
+      IsGlobalModeAdmitted());
 }
 
 bool AccessWebsiteAccelerationController::IsEnterpriseProxyManaged() const {
@@ -589,6 +590,16 @@ bool AccessWebsiteAccelerationController::IsDevAlphaExtensionsAdmitted() const {
     return *dev_alpha_extensions_for_testing_;
   }
   return CanUseAutomaticCategoriesAndCustomRulesForCurrentBuild();
+}
+
+bool AccessWebsiteAccelerationController::IsGlobalModeAdmitted() const {
+  if (profile_->IsOffTheRecord() || !IsAdmittedForBubble(profile_)) {
+    return false;
+  }
+  if (dev_alpha_extensions_for_testing_.has_value()) {
+    return *dev_alpha_extensions_for_testing_;
+  }
+  return CanUseGlobalAccelerationModeForCurrentBuild();
 }
 
 aegis_access::CommunityRuleScope
@@ -1410,14 +1421,15 @@ aegis_access::GlobalModeEvaluation
 AccessWebsiteAccelerationController::EvaluateGlobalState() const {
   const bool admitted =
       IsAdmittedForBubble(profile_) && !profile_->IsOffTheRecord();
+  const bool global_admitted = IsGlobalModeAdmitted();
   const auto configured = ConfiguredMode();
-  if (profile_->IsOffTheRecord() || !admitted) {
+  if (profile_->IsOffTheRecord() || !admitted || !global_admitted) {
     return aegis_access::EvaluateWebsiteGlobalMode(
         configured, profile_->IsOffTheRecord(), admitted,
         /*enterprise_proxy_managed=*/false, /*signed_in=*/false,
         /*catalog_loading=*/false, /*catalog_has_nodes=*/false,
         /*core_preparing=*/false, /*core_ready=*/false,
-        /*catalog_failed=*/false);
+        /*catalog_failed=*/false, global_admitted);
   }
   auto* source = AccessAccountNodeSource::Get(profile_);
   const std::string link_account = aegis::link::GetAccountCoreAccount(profile_);
@@ -1439,7 +1451,7 @@ AccessWebsiteAccelerationController::EvaluateGlobalState() const {
   return aegis_access::EvaluateWebsiteGlobalMode(
       configured, /*is_off_the_record=*/false, admitted,
       IsEnterpriseProxyManaged(), signed_in, catalog_loading, catalog_has_nodes,
-      core_preparing, core_ready, catalog_failed);
+      core_preparing, core_ready, catalog_failed, global_admitted);
 }
 
 aegis_access::MergedAutomaticRules
@@ -1483,6 +1495,13 @@ bool AccessWebsiteAccelerationController::SetMode(
       std::move(completion).Run(true);
     }
     return true;
+  }
+  if (mode == aegis_access::WebsiteAccelerationMode::kGlobal &&
+      !IsGlobalModeAdmitted()) {
+    if (completion) {
+      std::move(completion).Run(false);
+    }
+    return false;
   }
   auto* prefs = profile_->GetPrefs();
   if (!prefs ||
@@ -2167,6 +2186,7 @@ base::DictValue AccessWebsiteAccelerationController::BuildWebUiState() const {
                           effective)))
                  .Set("automaticSupported", automatic_supported_)
                  .Set("devAlphaExtensions", dev_alpha_admitted)
+                 .Set("globalModeAdmitted", IsGlobalModeAdmitted())
                  .Set("status", status)
                  .Set("failClosed", fail_closed)
                  .Set("offerSwitchToManual", offer_switch_manual)
