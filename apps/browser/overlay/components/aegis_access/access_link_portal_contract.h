@@ -99,6 +99,17 @@ std::optional<PortalSubscriptionUsage> ValidatePortalSubscriptionUsage(
     std::optional<std::string_view> remaining_bytes,
     std::optional<std::string_view> usage_measured_at = std::nullopt);
 
+// Validates live portal directional counters (total_bytes, up_bytes,
+// down_bytes) when explicit quota_bytes/used_bytes/remaining_bytes are absent.
+// Computes used = up_bytes + down_bytes and remaining = max(0, total - used)
+// using exact 128-bit unsigned decimal arithmetic.
+std::optional<PortalSubscriptionUsage>
+ValidatePortalSubscriptionUsageFromDirectionalCounters(
+    std::optional<std::string_view> total_bytes,
+    std::optional<std::string_view> up_bytes,
+    std::optional<std::string_view> down_bytes,
+    std::optional<std::string_view> usage_measured_at = std::nullopt);
+
 // Classifies and validates a single node row from /api/v1/me/browser-proxies
 // against the strict allowlist. Returns kUnsupportedProtocolSkipped for clean
 // rows advertising non-Xray protocols (e.g. anytls, tuic), kInvalid for any

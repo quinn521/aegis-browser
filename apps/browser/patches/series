@@ -684,3 +684,6 @@
 0684-fix-windows-installer-build-compatibility.patch
 0685-backflow-desktop-access-account-and-routing.patch
 0686-backflow-webui-capacity-and-build-fixes.patch
+0687-fix-access-live-portal-directional-quota.patch
+0688-fix-macos-rfh-policy-container-before-must-block.patch
+0689-fix-macos-startup-account-session-restore.patch

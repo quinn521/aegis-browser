@@ -371,3 +371,5 @@
 0370-use-chromium-engine-version-on-android.patch
 0371-backflow-android-access-options-and-account.patch
 0372-backflow-webui-capacity-and-build-fixes.patch
+0373-fix-access-live-portal-directional-quota.patch
+0374-fix-macos-startup-account-session-restore.patch

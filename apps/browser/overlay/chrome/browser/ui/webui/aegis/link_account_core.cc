@@ -2,6 +2,8 @@
 #include "chrome/browser/ui/webui/aegis/link_account_core.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -70,6 +72,34 @@ std::optional<std::string_view> OptionalField(const base::DictValue& row,
     return std::nullopt;
   }
   return std::string_view(*value);
+}
+
+std::optional<std::string> OptionalByteCounterField(const base::DictValue& row,
+                                                    std::string_view key) {
+  const base::Value* value = row.Find(key);
+  if (!value) {
+    return std::nullopt;
+  }
+  if (const auto* text = value->GetIfString()) {
+    return *text;
+  }
+  if (const auto int_val = value->GetIfInt()) {
+    if (*int_val < 0) {
+      return std::nullopt;
+    }
+    return base::NumberToString(static_cast<uint64_t>(*int_val));
+  }
+  if (const auto dbl_val = value->GetIfDouble()) {
+    // JSON integers > INT32_MAX decode as double in base::Value; admit exact
+    // non-negative integers within the IEEE-754 53-bit safe range (<= 8 PiB).
+    constexpr double kMaxExactJsonInteger = 9007199254740992.0;  // 2^53
+    if (!std::isfinite(*dbl_val) || *dbl_val < 0.0 ||
+        *dbl_val > kMaxExactJsonInteger || std::trunc(*dbl_val) != *dbl_val) {
+      return std::nullopt;
+    }
+    return base::NumberToString(static_cast<uint64_t>(*dbl_val));
+  }
+  return std::nullopt;
 }
 
 aegis_access::PortalProxyNodeInput ToNodeInput(const base::DictValue& row) {
@@ -708,11 +738,33 @@ base::DictValue BuildPortalSubscriptionSummary(const base::DictValue& data) {
   if (const auto* period = data.FindDict("current_period")) {
     summary.Set("plan", Field(*period, "plan_name"));
     summary.Set("end", Field(*period, "end_at"));
-    if (const auto usage = aegis_access::ValidatePortalSubscriptionUsage(
-            OptionalField(*period, "quota_bytes"),
-            OptionalField(*period, "used_bytes"),
-            OptionalField(*period, "remaining_bytes"),
-            OptionalField(*period, "usage_measured_at"))) {
+    const bool has_explicit_usage = period->contains("quota_bytes") ||
+                                    period->contains("used_bytes") ||
+                                    period->contains("remaining_bytes");
+    std::optional<aegis_access::PortalSubscriptionUsage> usage;
+    if (has_explicit_usage) {
+      const auto quota = OptionalByteCounterField(*period, "quota_bytes");
+      const auto used = OptionalByteCounterField(*period, "used_bytes");
+      const auto remaining =
+          OptionalByteCounterField(*period, "remaining_bytes");
+      usage = aegis_access::ValidatePortalSubscriptionUsage(
+          quota ? std::optional<std::string_view>(*quota) : std::nullopt,
+          used ? std::optional<std::string_view>(*used) : std::nullopt,
+          remaining ? std::optional<std::string_view>(*remaining)
+                    : std::nullopt,
+          OptionalField(*period, "usage_measured_at"));
+    } else {
+      const auto total = OptionalByteCounterField(*period, "total_bytes");
+      const auto up = OptionalByteCounterField(*period, "up_bytes");
+      const auto down = OptionalByteCounterField(*period, "down_bytes");
+      usage =
+          aegis_access::ValidatePortalSubscriptionUsageFromDirectionalCounters(
+              total ? std::optional<std::string_view>(*total) : std::nullopt,
+              up ? std::optional<std::string_view>(*up) : std::nullopt,
+              down ? std::optional<std::string_view>(*down) : std::nullopt,
+              OptionalField(*period, "usage_measured_at"));
+    }
+    if (usage) {
       summary.Set("quotaBytes", usage->quota_bytes);
       summary.Set("usedBytes", usage->used_bytes);
       summary.Set("remainingBytes", usage->remaining_bytes);

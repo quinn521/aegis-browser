@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aegis Authors <noreply@gcsa.com>
+Date: Thu, 10 Dec 2026 23:00:00 +0800
+Subject: [PATCH] fix(access): set RFH PolicyContainerHost before MustBlockUnproxiedTransport
+
+RenderFrameHostImpl::TakeNewDocumentPropertiesFromNavigation calls
+MustBlockUnproxiedTransport(), which queries
+GetPendingIsolationInfoForSubresources() -> BuildClientSecurityState().
+In Chromium 158, BuildClientSecurityState() DCHECKs that an active RFH
+already has a non-null policy_container_host_. Move
+SetPolicyContainerHost() before the MustBlockUnproxiedTransport() check
+so active document commits always have their policy container initialized.
+---
+diff --git a/content/browser/renderer_host/render_frame_host_impl.cc b/content/browser/renderer_host/render_frame_host_impl.cc
+index 776cfed3d20c73d19de431ec1675500918968e65..baf9eb2cc154900be789777b47603ea2933a7ce5 100644
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -17389,6 +17389,18 @@ void RenderFrameHostImpl::TakeNewDocumentPropertiesFromNavigation(
+   reporting_endpoints_.clear();
+   CHECK(navigation_request);
+ 
++  // We move the PolicyContainerHost of |navigation_request| into the
++  // RenderFrameHost unless this is the initial, "fake" navigation to
++  // about:blank (because otherwise we would overwrite the PolicyContainerHost
++  // of the new document, inherited at RenderFrameHost creation time, with an
++  // empty PolicyContainerHost). Do this before calling
++  // MustBlockUnproxiedTransport(), which queries
++  // GetPendingIsolationInfoForSubresources() -> BuildClientSecurityState() and
++  // requires |policy_container_host_| to be populated on an active RFH.
++  SetPolicyContainerHost(navigation_request->TakePolicyContainerHost(),
++                         navigation_request->initiator_state_token_to_commit(),
++                         /*bypass_lifecycle_checks=*/false);
++
+   // Reporting API: If a Reporting-Endpoints header was received with this
+   // document over secure connection, send it to the network service to
+   // configure the endpoints in the reporting cache.
+@@ -17410,15 +17422,6 @@ void RenderFrameHostImpl::TakeNewDocumentPropertiesFromNavigation(
+         GetReportingSource(), origin, isolation_info_, endpoints);
+   }
+ 
+-  // We move the PolicyContainerHost of |navigation_request| into the
+-  // RenderFrameHost unless this is the initial, "fake" navigation to
+-  // about:blank (because otherwise we would overwrite the PolicyContainerHost
+-  // of the new document, inherited at RenderFrameHost creation time, with an
+-  // empty PolicyContainerHost).
+-  SetPolicyContainerHost(navigation_request->TakePolicyContainerHost(),
+-                         navigation_request->initiator_state_token_to_commit(),
+-                         /*bypass_lifecycle_checks=*/false);
+-
+   if (navigation_request->response()) {
+     last_response_head_ = navigation_request->response()->Clone();
+   }
