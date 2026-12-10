@@ -435,10 +435,14 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
             ] as CFDictionary)
             try? FileManager.default.removeItem(at: storageDir)
         }
-        let now = AccessGeoSiteTestVector.now
+        final class MutableClock: @unchecked Sendable {
+            var now: Date
+            init(_ now: Date) { self.now = now }
+        }
+        let clock = MutableClock(AccessGeoSiteTestVector.now)
         let cache = AccessGeoSiteCache(
             storage: storage,
-            time: .init(wall: { now }, uptime: { 1_000_000 })
+            time: .init(wall: { clock.now }, uptime: { 1_000_000 })
         )
         await cache.restore(migrating: .init(categories: [], automaticScope: .all, mainlandEnabled: false, regionSource: .automatic))
         XCTAssertEqual(cache.status, .ready)
@@ -484,10 +488,17 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         let bind = try XCTUnwrap(portal.bindSession(accountID: "acct_alpha", sessionToken: "tok_alpha"))
         await bind.value
         coordinator.setWebsiteAccelerationMode(.smart, for: tab)
+
+        // With unknown automatic region (no manual override and resolver not yet populated),
+        // unrelated ordinary sites must stay navigable instead of being held as .indeterminate.
+        XCTAssertFalse(coordinator.isMainFrameRouteIndeterminate(tab: tab, url: ordinaryURL))
+        XCTAssertTrue(coordinator.canSendMainFrame(tab: tab, url: ordinaryURL))
+
         coordinator.setPortalManualRegionOverride(.outsideMainland)
 
         let doubanURL = try XCTUnwrap(URL(string: "https://www.douban.com/"))
         let chatgptURL = try XCTUnwrap(URL(string: "https://chatgpt.com/"))
+        let debianURL = try XCTUnwrap(URL(string: "https://debian.org/"))
         XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: doubanURL))
         XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: chatgptURL))
 
@@ -495,6 +506,30 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         coordinator.setPortalManualRegionOverride(.mainland)
         XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: chatgptURL))
         XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: doubanURL))
+
+        // Independently selected legacy Debian category stays active in both Mainland and outside-Mainland
+        // regions even while mainlandEnabled == false.
+        var withDebian = try XCTUnwrap(cache.selection)
+        withDebian.mode = .smart
+        withDebian.categories = [.debian]
+        withDebian.mainlandEnabled = false
+        try cache.setSelection(withDebian)
+        XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: debianURL))
+        coordinator.setPortalManualRegionOverride(.outsideMainland)
+        XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: debianURL))
+
+        // Clock rollback on cache must hold projected overseas default routes instead of proxying blindly,
+        // while leaving unrelated ordinary sites navigable.
+        coordinator.setPortalManualRegionOverride(.mainland)
+        var withoutDebian = try XCTUnwrap(cache.selection)
+        withoutDebian.categories = []
+        try cache.setSelection(withoutDebian)
+        clock.now = AccessGeoSiteTestVector.now.addingTimeInterval(-3600)
+        XCTAssertEqual(cache.runtimeStatus, .clockRollback)
+        XCTAssertTrue(coordinator.isMainFrameRouteIndeterminate(tab: tab, url: chatgptURL))
+        XCTAssertFalse(coordinator.canSendMainFrame(tab: tab, url: chatgptURL))
+        XCTAssertFalse(coordinator.isMainFrameRouteIndeterminate(tab: tab, url: ordinaryURL))
+        XCTAssertTrue(coordinator.canSendMainFrame(tab: tab, url: ordinaryURL))
     }
 
     func testDevAlphaCategoriesAndCustomImportPrecedenceWhileBetaIgnoresBoth() async throws {

@@ -1315,14 +1315,17 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             }
             let region = activePortalRegion(view: view, useCurrentRegion: useCurrentRegion)
             guard region == .mainland, !view.overseas.remotelyPaused else { return false }
+            if let pending = view.overseas.pendingPolicy, pending.excludes(host) {
+                return true
+            }
+            if let ceiling = view.overseas.ceiling, ceiling.catalogue.excludes(host) {
+                return true
+            }
+            if let held = view.overseas.verifiedScopeWhileHeld, held.catalogue.excludes(host) {
+                return true
+            }
             if let policy = view.overseas.policy {
                 return policy.excludes(host)
-            }
-            if let ceiling = view.overseas.ceiling {
-                return ceiling.catalogue.excludes(host)
-            }
-            if let held = view.overseas.verifiedScopeWhileHeld {
-                return held.catalogue.excludes(host)
             }
             if !view.overseas.hasSavedSelection {
                 return Self.bundledOverseasCatalogue?.excludes(host) == true
@@ -1332,6 +1335,78 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         let region = activePortalRegion(view: nil, useCurrentRegion: useCurrentRegion)
         guard region == .mainland else { return false }
         return Self.bundledOverseasCatalogue?.excludes(host) == true
+    }
+
+    private func evaluatePortalDefaultMainlandRoute(
+        host: String,
+        view: AccessGeoSiteCache.View,
+        holdOnly: Bool
+    ) -> WebsiteRoute {
+        var potentiallyAffected = false
+        var unresolved = false
+        for category in AccessGeoSiteCache.Selection.mainlandCategories {
+            switch view.groups[category] {
+            case .available(let group, _):
+                if group.rules.contains(where: { $0.matches(host) }) {
+                    if !holdOnly && view.status == .ready {
+                        return .service
+                    }
+                    if view.status != .ready {
+                        potentiallyAffected = true
+                    }
+                }
+            case .expired(let group, _):
+                if group?.rules.contains(where: { $0.matches(host) }) != false {
+                    unresolved = true
+                }
+            case .withdrawn:
+                break
+            case .unavailable, nil:
+                unresolved = true
+            }
+        }
+        if potentiallyAffected || unresolved {
+            return .indeterminate
+        }
+        return .original
+    }
+
+    private func evaluatePortalDefaultOverseasRoute(
+        url: URL,
+        view: AccessGeoSiteCache.View
+    ) -> WebsiteRoute {
+        let overseas = view.overseas
+        guard !overseas.remotelyPaused,
+              let eligibleHost = AccessOverseasCatalogue.eligibleHost(url) else {
+            return .original
+        }
+        let matchesCandidate: Bool = {
+            if let policy = overseas.policy {
+                return policy.matches(url)
+            }
+            return Self.bundledOverseasCatalogue?.excludes(eligibleHost) != true
+                && AccessOverseasCatalogue.mayProject(eligibleHost, in: AccessOverseasCategory.allCases)
+        }()
+        guard matchesCandidate else {
+            return .original
+        }
+        if let held = overseas.verifiedScopeWhileHeld,
+           !held.catalogue.matches(url, scope: held.scope) {
+            return .original
+        }
+        if let pending = overseas.pendingPolicy, !pending.matches(url) {
+            return .indeterminate
+        }
+        if let ceiling = overseas.ceiling, !ceiling.catalogue.matches(url, scope: ceiling.scope) {
+            return .indeterminate
+        }
+        if overseas.policy != nil && !overseas.ready {
+            return .indeterminate
+        }
+        guard view.status == .ready else {
+            return .indeterminate
+        }
+        return .service
     }
 
     private func evaluatePortalCommunityRoute(
@@ -1434,49 +1509,55 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                     return .overseas(.categories(matched, release: version))
                 }
             }
+            // Preserve independently selected undirected legacy scopes (such as .debian)
+            // and configured smartMatch grants/holds across both regions.
+            let smart = smartMatch(url, useCurrentRegion: useCurrentRegion)
+            if smart == .managed {
+                return .service
+            }
             let automaticRegion = routingRegion(useCurrent: useCurrentRegion)
             if portalManualRegionOverride == nil,
                view.selection?.hasUnknownRegion(automaticRegion: automaticRegion) == true {
-                return .indeterminate
+                if smart == .indeterminate {
+                    return .indeterminate
+                }
+                if view.selection?.mainlandEnabled == false,
+                   evaluatePortalDefaultMainlandRoute(host: host, view: view, holdOnly: true) == .indeterminate {
+                    return .indeterminate
+                }
+                if view.overseas.selection.enabled {
+                    if view.overseas.match(url) == .indeterminate {
+                        return .indeterminate
+                    }
+                } else if evaluatePortalDefaultOverseasRoute(url: url, view: view) == .indeterminate {
+                    return .indeterminate
+                }
+                return .original
             }
             let region = activePortalRegion(view: view, useCurrentRegion: useCurrentRegion)
             if region == .outsideMainland {
                 // Full cross-region return-to-Mainland ("国外回流") is available on DEV / Alpha / Beta.
                 if view.selection?.mainlandEnabled == false {
-                    guard view.status == .ready else { return .indeterminate }
-                    var unresolved = false
-                    for category in AccessGeoSiteCache.Selection.mainlandCategories {
-                        switch view.groups[category] {
-                        case .available(let group, _):
-                            if group.rules.contains(where: { $0.matches(host) }) {
-                                return .service
-                            }
-                        case .expired(let group, _):
-                            if group?.rules.contains(where: { $0.matches(host) }) != false {
-                                unresolved = true
-                            }
-                        case .withdrawn:
-                            break
-                        case .unavailable, nil:
-                            unresolved = true
-                        }
+                    let defaultMainland = evaluatePortalDefaultMainlandRoute(host: host, view: view, holdOnly: false)
+                    if defaultMainland != .original {
+                        return defaultMainland
                     }
-                    return unresolved ? .indeterminate : .original
                 }
-                let smart = smartMatch(url, useCurrentRegion: useCurrentRegion)
-                if smart == .managed { return .service }
                 return smart == .indeterminate ? .indeterminate : .original
             }
-            if view.overseas.remotelyPaused { return .original }
+            if view.overseas.remotelyPaused {
+                return smart == .indeterminate ? .indeterminate : .original
+            }
             let overseas = overseasRoute(url, useCurrentRegion: useCurrentRegion)
             if overseas.match == .managed { return .overseas(overseas.grant) }
             if overseas.match == .indeterminate { return .indeterminate }
             if !view.overseas.selection.enabled {
-                return Self.bundledOverseasCatalogue?.excludes(host) != true
-                    && AccessOverseasCatalogue.mayProject(host, in: AccessOverseasCategory.allCases)
-                    ? .service : .original
+                let defaultOverseas = evaluatePortalDefaultOverseasRoute(url: url, view: view)
+                if defaultOverseas != .original {
+                    return defaultOverseas
+                }
             }
-            return .original
+            return smart == .indeterminate ? .indeterminate : .original
         }
 
         let region = activePortalRegion(view: nil, useCurrentRegion: useCurrentRegion)
