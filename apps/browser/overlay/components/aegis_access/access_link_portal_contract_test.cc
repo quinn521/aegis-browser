@@ -17,17 +17,17 @@ void Expect(bool condition, const char* message) {
 }
 
 aegis_access::PortalProxyNodeInput ValidNodeSample() {
-  return aegis_access::PortalProxyNodeInput{
-      .id = "hk01",
-      .name = "Hong Kong 01 · VLESS + REALITY + Vision",
-      .host = "edge-hk01.example.net",
-      .port = 443,
-      .server_name = "sni.example.net",
-      .public_key = "0123456789abcdefghijklmnopqrstuvwxyzABCDE_-",
-      .has_short_id = true,
-      .short_id = "0a1b2c3d",
-      .uuid = "550e8400-e29b-41d4-a716-446655440000",
-  };
+  aegis_access::PortalProxyNodeInput sample;
+  sample.id = "hk01";
+  sample.name = "Hong Kong 01 · VLESS + REALITY + Vision";
+  sample.host = "edge-hk01.example.net";
+  sample.port = 443;
+  sample.server_name = "sni.example.net";
+  sample.public_key = "0123456789abcdefghijklmnopqrstuvwxyzABCDE_-";
+  sample.has_short_id = true;
+  sample.short_id = "0a1b2c3d";
+  sample.uuid = "550e8400-e29b-41d4-a716-446655440000";
+  return sample;
 }
 
 void TestSubscriptionUsageValidation() {

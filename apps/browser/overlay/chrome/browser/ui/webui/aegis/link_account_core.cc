@@ -76,6 +76,9 @@ aegis_access::PortalProxyNodeInput ToNodeInput(const base::DictValue& row) {
   const auto* short_id = row.FindString("short_id");
   const std::string auth = row.FindString("auth") ? Field(row, "auth")
                                                   : Field(row, "password");
+  const std::string path = row.FindString("xhttp_path")
+                               ? Field(row, "xhttp_path")
+                               : Field(row, "path");
   const std::string xhttp_host = row.FindString("xhttp_host")
                                      ? Field(row, "xhttp_host")
                                      : Field(row, "http_host");
@@ -102,7 +105,7 @@ aegis_access::PortalProxyNodeInput ToNodeInput(const base::DictValue& row) {
       .role = Field(row, "role"),
       .fingerprint = Field(row, "fingerprint"),
       .auth = auth,
-      .path = Field(row, "path"),
+      .path = path,
       .xhttp_host = xhttp_host,
       .xhttp_mode = xhttp_mode,
       .up_mbps = row.FindInt("up_mbps").value_or(0),
