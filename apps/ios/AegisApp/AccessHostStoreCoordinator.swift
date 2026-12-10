@@ -841,7 +841,10 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     private func hasRegionDependentScopes(_ view: AccessGeoSiteCache.View) -> Bool {
-        regionalRulesApply(in: .outsideMainland, view: view) || regionalRulesApply(in: .mainland, view: view)
+        if usesLinkPortalAcceleration && websiteAccelerationMode == .smart && communityRulesEnabled {
+            return true
+        }
+        return regionalRulesApply(in: .outsideMainland, view: view) || regionalRulesApply(in: .mainland, view: view)
     }
 
     private func needsNetworkRegionLookup(from origin: BrowserTab? = nil) -> Bool {
@@ -1056,8 +1059,12 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 && (geoSiteCache == nil ? overseasAccelerationEnabled : overseasSettings.selection.enabled))
     }
 
+    var supportsGlobalAccelerationMode: Bool {
+        AccessLinkChannelAdmission.canUseGlobalAccelerationMode(in: releaseChannel)
+    }
+
     var globalSelected: Bool {
-        websiteAccelerationMode == .global
+        supportsGlobalAccelerationMode && websiteAccelerationMode == .global
     }
 
     var usesLinkPortalAcceleration: Bool {
@@ -1427,11 +1434,48 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                     return .overseas(.categories(matched, release: version))
                 }
             }
-            let smart = smartMatch(url, useCurrentRegion: useCurrentRegion)
-            if smart == .managed { return .service }
+            let automaticRegion = routingRegion(useCurrent: useCurrentRegion)
+            if portalManualRegionOverride == nil,
+               view.selection?.hasUnknownRegion(automaticRegion: automaticRegion) == true {
+                return .indeterminate
+            }
+            let region = activePortalRegion(view: view, useCurrentRegion: useCurrentRegion)
+            if region == .outsideMainland {
+                // Full cross-region return-to-Mainland ("国外回流") is available on DEV / Alpha / Beta.
+                if view.selection?.mainlandEnabled == false {
+                    guard view.status == .ready else { return .indeterminate }
+                    var unresolved = false
+                    for category in AccessGeoSiteCache.Selection.mainlandCategories {
+                        switch view.groups[category] {
+                        case .available(let group, _):
+                            if group.rules.contains(where: { $0.matches(host) }) {
+                                return .service
+                            }
+                        case .expired(let group, _):
+                            if group?.rules.contains(where: { $0.matches(host) }) != false {
+                                unresolved = true
+                            }
+                        case .withdrawn:
+                            break
+                        case .unavailable, nil:
+                            unresolved = true
+                        }
+                    }
+                    return unresolved ? .indeterminate : .original
+                }
+                let smart = smartMatch(url, useCurrentRegion: useCurrentRegion)
+                if smart == .managed { return .service }
+                return smart == .indeterminate ? .indeterminate : .original
+            }
+            if view.overseas.remotelyPaused { return .original }
             let overseas = overseasRoute(url, useCurrentRegion: useCurrentRegion)
             if overseas.match == .managed { return .overseas(overseas.grant) }
-            if smart == .indeterminate || overseas.match == .indeterminate { return .indeterminate }
+            if overseas.match == .indeterminate { return .indeterminate }
+            if !view.overseas.selection.enabled {
+                return Self.bundledOverseasCatalogue?.excludes(host) != true
+                    && AccessOverseasCatalogue.mayProject(host, in: AccessOverseasCategory.allCases)
+                    ? .service : .original
+            }
             return .original
         }
 
@@ -1555,7 +1599,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     func selectGlobal(for tab: BrowserTab) throws {
-        guard offersWebsiteAcceleration(for: tab) else {
+        guard supportsGlobalAccelerationMode, offersWebsiteAcceleration(for: tab) else {
             throw AccessGeoSiteCache.Failure.ineligible
         }
         if let cache = geoSiteCache, var selection = cache.selection {
@@ -1966,6 +2010,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     func setWebsiteAccelerationMode(_ mode: AccessWebsiteAccelerationMode, for tab: BrowserTab) {
+        if mode == .global, !supportsGlobalAccelerationMode { return }
         guard offersWebsiteAcceleration(for: tab), websiteAccelerationMode != mode else { return }
         if let geoSiteCache {
             guard var selection = geoSiteCache.selection else { return }
@@ -2459,7 +2504,8 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
            authorizationStillValid(operation, tab: tab) { return .service }
         if explicitDirect.contains(key) || intents[key] == .off {
             // Legacy .off still permits an independently authorized recovery group.
-            if accelerationAllowed(for: key), (websiteAccelerationMode == .smart || websiteAccelerationMode == .global) {
+            if accelerationAllowed(for: key),
+               (websiteAccelerationMode == .smart || (websiteAccelerationMode == .global && supportsGlobalAccelerationMode)) {
                 return legacyRouteIntent(tab: tab, key: key) == .on ? .legacy : .original
             }
             return .legacy
@@ -2469,7 +2515,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             return .landing(landing)
         }
         guard accelerationAllowed(for: key) else { return .legacy }
-        if websiteAccelerationMode == .global {
+        if websiteAccelerationMode == .global, supportsGlobalAccelerationMode {
             return .service
         }
         if websiteAccelerationMode == .smart, let portal = linkPortalSession, portal.isAdmitted {

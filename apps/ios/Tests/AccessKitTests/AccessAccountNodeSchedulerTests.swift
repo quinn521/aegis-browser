@@ -27,12 +27,18 @@ final class AccessAccountNodeSchedulerTests: XCTestCase {
         XCTAssertFalse(AccessLinkChannelAdmission.canUseAccountAcceleration(in: .release))
         XCTAssertFalse(AccessLinkChannelAdmission.canUseAccountAcceleration(in: .unknown))
 
-        // Per-category scope & custom local .txt rule import: DEV/Alpha ONLY!
+        // Per-category scope, local custom `.txt` rule import, and Global mode: DEV/Alpha ONLY!
         XCTAssertTrue(AccessLinkChannelAdmission.canUseCategoriesAndCustomRuleImport(in: .dev))
         XCTAssertTrue(AccessLinkChannelAdmission.canUseCategoriesAndCustomRuleImport(in: .alpha))
         XCTAssertFalse(AccessLinkChannelAdmission.canUseCategoriesAndCustomRuleImport(in: .beta))
         XCTAssertFalse(AccessLinkChannelAdmission.canUseCategoriesAndCustomRuleImport(in: .release))
         XCTAssertFalse(AccessLinkChannelAdmission.canUseCategoriesAndCustomRuleImport(in: .unknown))
+
+        XCTAssertTrue(AccessLinkChannelAdmission.canUseGlobalAccelerationMode(in: .dev))
+        XCTAssertTrue(AccessLinkChannelAdmission.canUseGlobalAccelerationMode(in: .alpha))
+        XCTAssertFalse(AccessLinkChannelAdmission.canUseGlobalAccelerationMode(in: .beta))
+        XCTAssertFalse(AccessLinkChannelAdmission.canUseGlobalAccelerationMode(in: .release))
+        XCTAssertFalse(AccessLinkChannelAdmission.canUseGlobalAccelerationMode(in: .unknown))
     }
 
     func testCustomLocalRuleImportWholeBatchValidationAndTenLayerPrecedence() throws {
@@ -391,8 +397,8 @@ final class AccessAccountNodeSchedulerTests: XCTestCase {
             .direct
         )
 
-        // Global mode fails closed when unauthenticated, while portal & region probes bypass direct,
-        // and private scope stays independent default manual.
+        // Global mode is DEV/Alpha only: fails closed when unauthenticated on Alpha,
+        // while Beta/Release unconditionally ignore Global and fall back to Manual direct.
         XCTAssertEqual(
             AccessAccountDualSourceRuleEvaluator.evaluate(
                 mode: .global,
@@ -406,9 +412,28 @@ final class AccessAccountNodeSchedulerTests: XCTestCase {
                 communityDirectMatch: false,
                 communityCrossRegionProxyMatch: false,
                 gcsaRulesEnabled: false,
-                gcsaRules: nil
+                gcsaRules: nil,
+                channel: .alpha
             ),
             .failClosedNeedsManualSwitch
+        )
+        XCTAssertEqual(
+            AccessAccountDualSourceRuleEvaluator.evaluate(
+                mode: .global,
+                isPrivateScope: false,
+                host: "news.example.com",
+                portalHost: "link.gcsa.com",
+                perSiteChoice: nil,
+                hasReadyAccountNode: true,
+                isAccountSignedIn: true,
+                communityRulesEnabled: true,
+                communityDirectMatch: false,
+                communityCrossRegionProxyMatch: false,
+                gcsaRulesEnabled: false,
+                gcsaRules: nil,
+                channel: .beta
+            ),
+            .direct
         )
         for bypass in ["link.gcsa.com", "ip.gcsa.com", "ip.erjinyi.com", "127.0.0.1", "192.168.1.1"] {
             XCTAssertEqual(
@@ -424,7 +449,8 @@ final class AccessAccountNodeSchedulerTests: XCTestCase {
                     communityDirectMatch: false,
                     communityCrossRegionProxyMatch: false,
                     gcsaRulesEnabled: false,
-                    gcsaRules: nil
+                    gcsaRules: nil,
+                    channel: .alpha
                 ),
                 .direct,
                 bypass
@@ -443,7 +469,8 @@ final class AccessAccountNodeSchedulerTests: XCTestCase {
                 communityDirectMatch: false,
                 communityCrossRegionProxyMatch: false,
                 gcsaRulesEnabled: false,
-                gcsaRules: nil
+                gcsaRules: nil,
+                channel: .alpha
             ),
             .direct
         )

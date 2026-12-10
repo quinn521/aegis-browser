@@ -337,7 +337,7 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
 
         let portal = AccessLinkPortalSession(
-            channel: .beta,
+            channel: .alpha,
             client: client,
             keychain: keychain,
             defaults: defaults
@@ -358,7 +358,7 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         }
         let coordinator = AccessHostStoreCoordinator(
             publisher: publisher,
-            channel: .beta,
+            channel: .alpha,
             accountWebsiteRoutes: true,
             locationPreferences: defaults,
             websiteRoutePolicy: AccessWebsiteRoutePolicy()
@@ -370,12 +370,13 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         let tab = try XCTUnwrap(browser.activeTab)
 
         // 1. Fresh install defaults to Manual mode.
+        XCTAssertTrue(coordinator.supportsGlobalAccelerationMode)
         XCTAssertFalse(coordinator.automaticSelected)
         XCTAssertFalse(coordinator.globalSelected)
         let ordinaryURL = try XCTUnwrap(URL(string: "https://ordinary.example.com/"))
         XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: ordinaryURL))
 
-        // 2. Global mode while signed out is fail-closed (canSendMainFrame == false),
+        // 2. Global mode (DEV/Alpha only) while signed out is fail-closed (canSendMainFrame == false),
         //    while region-probe & loopback hosts bypass direct, and "切回手动" restores Manual.
         try coordinator.selectGlobal(for: tab)
         XCTAssertTrue(coordinator.globalSelected)
@@ -405,6 +406,95 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         // 4. Sign-out immediately disables GCSA rules in Automatic mode.
         await portal.signOut(remoteLogout: true)
         XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: gcsaProxyURL))
+    }
+
+    func testBetaDisablesGlobalModeAndEnablesFreshInstallBidirectionalReturnToMainland() async throws {
+        let server = try LoopbackPortalServer()
+        addTeardownBlock { server.stop() }
+
+        let client = try AccessLinkPortalClient(
+            origin: "http://127.0.0.1:\(server.port)",
+            allowSimulatorLoopback: true
+        )
+        let keychain = AccessLinkPortalKeychain(service: "test.link.beta.return." + UUID().uuidString)
+        addTeardownBlock { try? keychain.save(nil) }
+
+        let suite = "test.link.beta.return.defaults." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        // Simulate pre-existing stored Global mode from an older DEV/Alpha install.
+        defaults.set(AccessWebsiteAccelerationMode.global.rawValue, forKey: "browser.websiteAcceleration.mode.v1")
+
+        let storageDir = FileManager.default.temporaryDirectory.appendingPathComponent("beta-return-geosite-" + UUID().uuidString)
+        let geoService = "aegis.beta.return.geosite." + UUID().uuidString
+        let storage = AccessGeoSiteStorage(directory: storageDir, service: geoService)
+        defer {
+            SecItemDelete([
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: geoService,
+            ] as CFDictionary)
+            try? FileManager.default.removeItem(at: storageDir)
+        }
+        let now = AccessGeoSiteTestVector.now
+        let cache = AccessGeoSiteCache(
+            storage: storage,
+            time: .init(wall: { now }, uptime: { 1_000_000 })
+        )
+        await cache.restore(migrating: .init(categories: [], automaticScope: .all, mainlandEnabled: false, regionSource: .automatic))
+        XCTAssertEqual(cache.status, .ready)
+
+        let portal = AccessLinkPortalSession(
+            channel: .beta,
+            client: client,
+            keychain: keychain,
+            defaults: defaults
+        )
+        let resolver = AccessNetworkRegionResolver(
+            lookup: { AccessNetworkRegionLookup.Detection(region: .outsideMainland, countryCode: "US") },
+            monitorNetwork: false
+        )
+        let coordinator = AccessHostStoreCoordinator(
+            channel: .beta,
+            accountWebsiteRoutes: true,
+            locationPreferences: defaults,
+            geoSiteCache: cache,
+            networkRegion: resolver
+        )
+        coordinator.attachLinkPortalSession(portal)
+
+        let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: coordinator)
+        defer { browser.closeWindow() }
+        browser.setWindowForeground(true)
+        coordinator.setGeoSiteForeground(window: browser.standardProfileID, eligible: true)
+        let tab = try XCTUnwrap(browser.activeTab)
+
+        // 1. Beta hides and rejects Global mode, even if previously persisted in defaults.
+        XCTAssertFalse(coordinator.supportsGlobalAccelerationMode)
+        XCTAssertFalse(coordinator.globalSelected)
+        XCTAssertFalse(coordinator.isGlobalFailClosed)
+        XCTAssertThrowsError(try coordinator.selectGlobal(for: tab))
+        coordinator.setWebsiteAccelerationMode(.global, for: tab)
+        XCTAssertFalse(coordinator.globalSelected)
+        let ordinaryURL = try XCTUnwrap(URL(string: "https://ordinary.example.com/"))
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: ordinaryURL))
+        XCTAssertTrue(coordinator.canSendMainFrame(tab: tab, url: ordinaryURL))
+
+        // 2. Beta Automatic mode supports full bidirectional cross-region routing on fresh install
+        //    (including "国外回流" outsideMainland -> Mainland China sites even with default mainlandEnabled == false).
+        let bind = try XCTUnwrap(portal.bindSession(accountID: "acct_alpha", sessionToken: "tok_alpha"))
+        await bind.value
+        coordinator.setWebsiteAccelerationMode(.smart, for: tab)
+        coordinator.setPortalManualRegionOverride(.outsideMainland)
+
+        let doubanURL = try XCTUnwrap(URL(string: "https://www.douban.com/"))
+        let chatgptURL = try XCTUnwrap(URL(string: "https://chatgpt.com/"))
+        XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: doubanURL))
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: chatgptURL))
+
+        // Switching to Mainland region accelerates overseas sites while keeping Mainland sites original.
+        coordinator.setPortalManualRegionOverride(.mainland)
+        XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: chatgptURL))
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: doubanURL))
     }
 
     func testDevAlphaCategoriesAndCustomImportPrecedenceWhileBetaIgnoresBoth() async throws {

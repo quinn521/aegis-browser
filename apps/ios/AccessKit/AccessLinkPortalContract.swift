@@ -24,6 +24,17 @@ public enum AccessLinkChannelAdmission {
             return false
         }
     }
+
+    /// Global ("全部使用代理") acceleration mode is restricted strictly to `DEV / Alpha`;
+    /// `Beta / Release` hide the entry and unconditionally fall back to Manual mode.
+    public static func canUseGlobalAccelerationMode(in channel: AccessReleaseChannel) -> Bool {
+        switch channel {
+        case .dev, .alpha:
+            return true
+        case .beta, .release, .unknown:
+            return false
+        }
+    }
 }
 
 public enum AccessLinkContractError: Error, Equatable, Sendable {
@@ -720,6 +731,9 @@ public enum AccessAccountDualSourceRuleEvaluator {
         case .manual:
             return .direct
         case .global:
+            guard AccessLinkChannelAdmission.canUseGlobalAccelerationMode(in: channel) else {
+                return .direct
+            }
             return hasReadyAccountNode ? .proxy : .failClosedNeedsManualSwitch
         case .smart:
             // Layer 7 (DEV/Alpha only): Custom local .txt rules outrank Community & GCSA.
