@@ -1,5 +1,7 @@
-import UIKit
 import Combine
+import Network
+import Synchronization
+import UIKit
 import WebKit
 import XCTest
 @testable import Aegis
@@ -273,6 +275,263 @@ final class BrowserWebsiteDataClearingTests: XCTestCase {
         XCTAssertTrue(secondCookies.isEmpty)
         XCTAssertEqual(privateCookies.first { $0.name == "synthetic" }?.value, "retained-private-value")
         XCTAssertTrue(first.consumeRetiredPrivateWebsiteDataStores().isEmpty)
+    }
+}
+
+@MainActor
+final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
+    private let windows = WebKitTestWindows()
+
+    override func tearDown() async throws {
+        windows.close()
+    }
+
+    func testNewTabsAndReboundStoresAllowInlineMediaPlaybackWhileHonoringMediaGesturePreference() throws {
+        let suite = "aegis-media-playback-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let preferences = BrowserPreferences(defaults: defaults)
+        let defaultSession = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), preferences: preferences)
+        defer { defaultSession.closeWindow() }
+        let defaultTab = try XCTUnwrap(defaultSession.activeTab)
+        XCTAssertTrue(defaultTab.webView.configuration.allowsInlineMediaPlayback)
+        XCTAssertEqual(defaultTab.webView.configuration.mediaTypesRequiringUserActionForPlayback, .all)
+
+        defaultTab.rebindWebsiteDataStore(.nonPersistent(), host: "video.example")
+        XCTAssertTrue(defaultTab.webView.configuration.allowsInlineMediaPlayback)
+        XCTAssertEqual(defaultTab.webView.configuration.mediaTypesRequiringUserActionForPlayback, .all)
+
+        var values = preferences.values
+        values.requireMediaGesture = false
+        try preferences.save(values)
+        let autoplaySession = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), preferences: preferences)
+        defer { autoplaySession.closeWindow() }
+        let autoplayTab = try XCTUnwrap(autoplaySession.activeTab)
+        XCTAssertTrue(autoplayTab.webView.configuration.allowsInlineMediaPlayback)
+        XCTAssertEqual(autoplayTab.webView.configuration.mediaTypesRequiringUserActionForPlayback, [])
+    }
+
+    func testBlockedAppRedirectChainPreservesCommittedVideoPageWithoutLoadingError() async throws {
+        let server = try PolicyRedirectLoopbackServer()
+        defer { server.stop() }
+        let port = try await server.waitForPort()
+        let videoURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/video"))
+
+        let suite = "aegis-policy-redirect-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = BrowserPreferences(defaults: defaults)
+        let session = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), preferences: preferences)
+        session.switchProfile(to: .privateMode)
+        defer { session.closeWindow() }
+
+        let tab = try XCTUnwrap(session.activeTab)
+        windows.attach(tab.webView)
+        try await tab.prepareContentRulesForTests()
+
+        tab.load(videoURL)
+        try await waitForMediaPolicyCondition(seconds: 15) { !tab.isLoading && tab.url == videoURL }
+        XCTAssertNil(tab.loadingError)
+        XCTAssertEqual(tab.addressBarURL, videoURL)
+
+        let hopURL = "http://localhost:\(port)/hop"
+        _ = try await tab.webView.callAsyncJavaScript(
+            "location.href = target; return true;",
+            arguments: ["target": hopURL],
+            in: nil,
+            contentWorld: .page
+        )
+
+        try await waitForMediaPolicyCondition(seconds: 15) {
+            tab.lastPolicyIntervention?.kind == .blocked && !tab.isLoading
+        }
+        // Let any trailing WebKitErrorDomain/102 provisional failure callback settle.
+        try await Task.sleep(for: .milliseconds(300))
+
+        XCTAssertEqual(tab.lastPolicyIntervention?.kind, .blocked)
+        XCTAssertTrue(tab.lastPolicyIntervention?.reasonCodes.contains("unsupported_top_level_scheme") == true)
+        XCTAssertNil(tab.loadingError)
+        XCTAssertNil(tab.lastMainFrameFailure)
+        XCTAssertFalse(tab.isLoading)
+        XCTAssertEqual(tab.url, videoURL)
+        XCTAssertEqual(tab.requestedURL, videoURL)
+        XCTAssertEqual(tab.addressBarURL, videoURL)
+
+        let inlineReady = try await tab.webView.callAsyncJavaScript(
+            "return document.querySelector('video')?.hasAttribute('playsinline') === true;",
+            arguments: [:],
+            in: nil,
+            contentWorld: .page
+        ) as? Bool
+        XCTAssertEqual(inlineReady, true)
+
+        let loadsBeforeReload = server.videoRequestCount
+        tab.reload()
+        try await waitForMediaPolicyCondition(seconds: 15) {
+            server.videoRequestCount > loadsBeforeReload && !tab.isLoading
+        }
+        XCTAssertNil(tab.loadingError)
+        XCTAssertEqual(tab.addressBarURL, videoURL)
+    }
+
+    func testDownloadResponseHandoffDoesNotSurfaceFrameLoadInterruptedError() async throws {
+        let server = try PolicyRedirectLoopbackServer()
+        defer { server.stop() }
+        let port = try await server.waitForPort()
+        let videoURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/video"))
+        let downloadURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/clip.bin"))
+
+        let suite = "aegis-download-handoff-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = BrowserPreferences(defaults: defaults)
+        let session = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), preferences: preferences)
+        session.switchProfile(to: .privateMode)
+        defer { session.closeWindow() }
+
+        let tab = try XCTUnwrap(session.activeTab)
+        var handedOffDownloads: [URL] = []
+        tab.onDownload = { handedOffDownloads.append($0) }
+        windows.attach(tab.webView)
+        try await tab.prepareContentRulesForTests()
+
+        tab.load(videoURL)
+        try await waitForMediaPolicyCondition(seconds: 15) { !tab.isLoading && tab.url == videoURL }
+
+        _ = try await tab.webView.callAsyncJavaScript(
+            "location.href = target; return true;",
+            arguments: ["target": downloadURL.absoluteString],
+            in: nil,
+            contentWorld: .page
+        )
+
+        try await waitForMediaPolicyCondition(seconds: 15) {
+            handedOffDownloads.contains(downloadURL) && !tab.isLoading
+        }
+        try await Task.sleep(for: .milliseconds(300))
+
+        XCTAssertEqual(handedOffDownloads, [downloadURL])
+        XCTAssertNil(tab.loadingError)
+        XCTAssertNil(tab.lastMainFrameFailure)
+        XCTAssertEqual(tab.url, videoURL)
+        XCTAssertEqual(tab.requestedURL, videoURL)
+        XCTAssertEqual(tab.addressBarURL, videoURL)
+    }
+
+    func testUnattributedWebKitPolicyInterruptionStillReportsMainFrameFailure() async throws {
+        let suite = "aegis-unattributed-102-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = BrowserPreferences(defaults: defaults)
+        let session = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), preferences: preferences)
+        session.switchProfile(to: .privateMode)
+        defer { session.closeWindow() }
+
+        let tab = try XCTUnwrap(session.activeTab)
+        windows.attach(tab.webView)
+        try await tab.prepareContentRulesForTests()
+
+        let target = URL(string: "https://example.invalid/unattributed-policy")!
+        tab.load(target)
+        try await waitForMediaPolicyCondition(seconds: 5) { tab.currentNavigationForTests != nil }
+        let navigation = try XCTUnwrap(tab.currentNavigationForTests)
+
+        tab.webView(
+            tab.webView,
+            didFailProvisionalNavigation: navigation,
+            withError: NSError(
+                domain: "WebKitErrorDomain",
+                code: 102,
+                userInfo: [NSLocalizedDescriptionKey: "Frame load interrupted"]
+            )
+        )
+
+        XCTAssertNotNil(tab.loadingError)
+        XCTAssertEqual(tab.lastMainFrameFailure?.url, target)
+        XCTAssertFalse(tab.loadingErrorAllowsProxyRetry)
+    }
+}
+
+private final class PolicyRedirectLoopbackServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let connections = Mutex<[NWConnection]>([])
+    private let videoLoads = Mutex<Int>(0)
+    var videoRequestCount: Int { videoLoads.withLock { $0 } }
+
+    init() throws {
+        listener = try NWListener(using: .tcp, on: .any)
+        listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
+        listener.start(queue: DispatchQueue(label: "aegis.tests.policy-redirect"))
+    }
+
+    func waitForPort() async throws -> UInt16 {
+        let deadline = Date().addingTimeInterval(3)
+        while (listener.port?.rawValue ?? 0) == 0, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let port = try XCTUnwrap(listener.port?.rawValue)
+        XCTAssertGreaterThan(port, 0)
+        return port
+    }
+
+    func stop() {
+        listener.cancel()
+        connections.withLock { active in
+            active.forEach { $0.cancel() }
+            active.removeAll()
+        }
+    }
+
+    private func accept(_ connection: NWConnection) {
+        connections.withLock { $0.append(connection) }
+        connection.start(queue: DispatchQueue(label: "aegis.tests.policy-redirect.conn"))
+        receive(connection, buffered: Data())
+    }
+
+    private func receive(_ connection: NWConnection, buffered: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, _ in
+            guard let self, let data, !data.isEmpty else { return }
+            let bytes = buffered + data
+            guard bytes.count < 65_536 else { connection.cancel(); return }
+            let text = String(decoding: bytes, as: UTF8.self)
+            guard let split = text.range(of: "\r\n\r\n") else {
+                self.receive(connection, buffered: bytes)
+                return
+            }
+            let firstLine = text[..<split.lowerBound].components(separatedBy: "\r\n").first ?? ""
+            let parts = firstLine.split(separator: " ")
+            let path = parts.count >= 2 ? String(parts[1]) : "/"
+            let port = self.listener.port?.rawValue ?? 0
+            let response: String
+            switch path {
+            case "/video":
+                self.videoLoads.withLock { $0 += 1 }
+                let body = "<!doctype html><html><head><title>Video</title></head><body><video playsinline webkit-playsinline></video></body></html>"
+                response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            case "/hop":
+                response = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:\(port)/store-redirect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            case "/store-redirect":
+                response = "HTTP/1.1 301 Moved Permanently\r\nLocation: itms-appss://apps.apple.com/us/app/test/id1092031003\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            case "/clip.bin":
+                let body = "binary-payload"
+                response = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"clip.bin\"\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            default:
+                response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            }
+            connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+        }
+    }
+}
+
+@MainActor
+private func waitForMediaPolicyCondition(seconds: Double, _ condition: () -> Bool) async throws {
+    let limit = Date().addingTimeInterval(seconds)
+    while !condition(), Date() < limit { try await Task.sleep(for: .milliseconds(25)) }
+    if !condition() {
+        throw NSError(domain: "AegisMediaPolicyTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Condition timed out"])
     }
 }
 
