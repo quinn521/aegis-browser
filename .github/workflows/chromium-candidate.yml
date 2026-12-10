@@ -2,6 +2,10 @@ name: Chromium 三平台候选构建
 on:
   workflow_dispatch:
     inputs:
+      android_native_x64:
+        description: '仅在已配置的原生 Linux x64 构建机试编 Android 候选'
+        type: boolean
+        default: false
       windows_preflight_only:
         description: '仅在免费 Windows runner 验证，不启动付费机器'
         type: boolean
@@ -19,10 +23,20 @@ concurrency:
   group: aegis-candidate-build
   cancel-in-progress: false
 jobs:
+  reject-conflicting-trials:
+    if: ${{ inputs.android_native_x64 && (inputs.windows_hosted_trial || inputs.windows_preflight_only) }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo '::error::Android x64 和 Windows 试跑选项不能同时启用。'
+          exit 1
   preflight:
     if: ${{ !inputs.windows_hosted_trial && !inputs.windows_preflight_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      android-native-x64: ${{ steps.readiness.outputs.android-native-x64 }}
+      upstream-artifact: ${{ steps.upstream.outputs.artifact }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,76 +47,139 @@ jobs:
       - name: 验证编排脚本
         run: python -m unittest discover -s apps/browser/scripts/ci -p '*_test.py'
       - name: 检查构建机接入状态
+        id: readiness
         env:
+          ANDROID_ONLY: ${{ inputs.android_native_x64 }}
+          ANDROID_NATIVE_X64: ${{ inputs.android_native_x64 || vars.AEGIS_ANDROID_CANDIDATE_NATIVE_X64 == 'true' }}
+          ANDROID_X64_READY: ${{ vars.AEGIS_ANDROID_NATIVE_X64_READY }}
           RUNNERS_READY: ${{ vars.AEGIS_BUILD_RUNNERS_READY }}
         run: |
-          if [ "$RUNNERS_READY" != true ]; then
-            echo '::error::三平台专用构建机尚未确认就绪，请按 docs/github-upstream-ci.zh-CN.md 接入。'
+          if [ "$ANDROID_ONLY" != true ] && [ "$RUNNERS_READY" != true ]; then
+            echo '::error::候选构建机尚未确认就绪，请按 docs/github-upstream-ci.zh-CN.md 接入。'
             exit 1
           fi
+          if [ "$ANDROID_NATIVE_X64" = true ] && [ "$ANDROID_X64_READY" != true ]; then
+            echo '::error::Android 原生 x64 构建机尚未确认就绪，请按 docs/github-upstream-ci.zh-CN.md 接入。'
+            exit 1
+          fi
+          echo "android-native-x64=$ANDROID_NATIVE_X64" >> "$GITHUB_OUTPUT"
       - name: 获取本次官方版本证据
-        run: python apps/browser/scripts/check-chromium-upstream.py --output ci-evidence/upstream
+        id: upstream
+        env:
+          ANDROID_TRIAL: ${{ inputs.android_native_x64 }}
+        run: |
+          echo "artifact=candidate-upstream-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          if [[ "$ANDROID_TRIAL" == true ]]; then
+            python apps/browser/scripts/check-android-candidate-version.py ci-evidence/upstream
+          else
+            python apps/browser/scripts/check-chromium-upstream.py --output ci-evidence/upstream
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: candidate-upstream
+          name: ${{ steps.upstream.outputs.artifact }}
           path: ci-evidence/upstream
           if-no-files-found: error
   build:
     if: ${{ !inputs.windows_hosted_trial && !inputs.windows_preflight_only }}
     needs: preflight
     timeout-minutes: 1440
+    env:
+      CANDIDATE_EVIDENCE_DIR: ci-evidence/candidate-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: mac
-            labels: '["self-hosted", "macOS", "ARM64", "aegis-upstream"]'
-          - platform: windows
-            labels: '["self-hosted", "Windows", "X64", "aegis-upstream"]'
-          - platform: android
-            labels: '["self-hosted", "Linux", "X64", "aegis-upstream"]'
-    runs-on: ${{ fromJSON(matrix.labels) }}
+        platform: ${{ fromJSON(inputs.android_native_x64 && '["android"]' || '["mac","windows","android"]') }}
+    runs-on: >-
+      ${{ fromJSON('{
+          "mac":["self-hosted","macOS","ARM64","aegis-upstream"],
+          "windows":["self-hosted","Windows","X64","aegis-upstream"],
+          "android":["self-hosted","Linux","ARM64","aegis-upstream","aegis-android-linux-arm64"],
+          "android-x64":["self-hosted","Linux","X64","aegis-upstream"]
+          }')[matrix.platform == 'android' && needs.preflight.outputs.android-native-x64 == 'true' &&
+          'android-x64' || matrix.platform] }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
           clean: false
+      - name: 准备本次候选证据目录
+        id: evidence
+        run: |
+          python -c "
+          import os
+          from pathlib import Path
+          path = Path(os.environ['CANDIDATE_EVIDENCE_DIR'])
+          root = Path(os.environ['GITHUB_WORKSPACE']).resolve() / 'ci-evidence'
+          if (path.parent != Path('ci-evidence') or path.resolve() != root / path.name
+                  or path.parent.is_symlink() or path.parent.is_junction() or path.is_symlink() or path.is_junction()):
+              raise SystemExit('candidate evidence parent must be a real directory')
+          path.mkdir(parents=True)
+          "
       - uses: actions/download-artifact@v4
         with:
-          name: candidate-upstream
-          path: ci-evidence/upstream
+          name: ${{ needs.preflight.outputs.upstream-artifact }}
+          path: ${{ env.CANDIDATE_EVIDENCE_DIR }}/upstream
       - name: 核对源码、构建、测试及验收
+        id: candidate
         # 专用机器预装 Python 3.12+；配置由机器环境 AEGIS_CI_CONFIG 指定。
-        run: python apps/browser/scripts/ci/candidate.py build --platform ${{ matrix.platform }} --evidence ci-evidence
+        env:
+          AEGIS_ANDROID_CANDIDATE_HOST_ARCH: ${{ matrix.platform == 'android' && (needs.preflight.outputs.android-native-x64 == 'true' && 'x86_64' || 'aarch64') || '' }}
+        run: python apps/browser/scripts/ci/candidate.py build --platform ${{ matrix.platform }} --evidence "${{ env.CANDIDATE_EVIDENCE_DIR }}"
+      - name: 核对待上传目录及失败日志
+        id: upload_tree
+        if: ${{ always() && steps.evidence.outcome == 'success' }}
+        run: python apps/browser/scripts/ci/candidate.py verify-upload --evidence "${{ env.CANDIDATE_EVIDENCE_DIR }}"
       - name: 记录平台结果
-        if: always()
-        run: python apps/browser/scripts/ci/candidate.py summary --evidence ci-evidence
+        id: summary
+        if: ${{ always() && steps.upload_tree.outcome == 'success' }}
+        run: python apps/browser/scripts/ci/candidate.py summary --evidence "${{ env.CANDIDATE_EVIDENCE_DIR }}"
       - name: 保存产物和失败现场
-        if: always()
+        id: upload
+        if: ${{ always() && steps.upload_tree.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: candidate-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ci-evidence
+          path: ${{ env.CANDIDATE_EVIDENCE_DIR }}
           if-no-files-found: error
           retention-days: 14
+      - name: 释放已上传候选的本地副本
+        if: >-
+          ${{ success() && steps.candidate.outcome == 'success' && steps.summary.outcome == 'success' &&
+          steps.upload.outcome == 'success' && steps.upload.outputs.artifact-id != '' }}
+        run: |
+          python -c "
+          import os
+          import shutil
+          from pathlib import Path
+          path = Path(os.environ['CANDIDATE_EVIDENCE_DIR'])
+          root = Path(os.environ['GITHUB_WORKSPACE']).resolve() / 'ci-evidence'
+          if (path.parent != Path('ci-evidence') or path.resolve() != root / path.name
+                  or path.parent.is_symlink() or path.parent.is_junction() or path.is_symlink() or path.is_junction()):
+              raise SystemExit('candidate evidence path changed before retirement')
+          if any(entry.name.startswith('.') or entry.is_symlink() or entry.is_junction() for entry in path.rglob('*')):
+              print('Excluded diagnostics remain in the local candidate evidence directory.')
+          else:
+              shutil.rmtree(path)
+          "
   summary:
     needs: [preflight, build]
     if: ${{ always() && !inputs.windows_hosted_trial && !inputs.windows_preflight_only }}
     runs-on: ubuntu-latest
     steps:
-      - name: 三平台完成状态
+      - name: 候选完成状态
         env:
           PREFLIGHT: ${{ needs.preflight.result }}
           BUILDS: ${{ needs.build.result }}
+          BUILD_SCOPE: ${{ inputs.android_native_x64 && 'Android 原生 x64' || '三平台' }}
         run: |
-          echo "前置检查：$PREFLIGHT；三平台构建与配置的验收：$BUILDS" >> "$GITHUB_STEP_SUMMARY"
+          echo "前置检查：$PREFLIGHT；$BUILD_SCOPE 构建与配置的验收：$BUILDS" >> "$GITHUB_STEP_SUMMARY"
           echo '安装包、运行验收、漏洞回归和正式发布是独立状态；本流程不发布 Release 或替换用户 App。' >> "$GITHUB_STEP_SUMMARY"
           test "$PREFLIGHT" = success && test "$BUILDS" = success
 
   windows-trial-preflight:
-    if: ${{ (inputs.windows_hosted_trial || inputs.windows_preflight_only) && github.repository == 'gcsagroup/aegis-browser' && github.run_attempt == 1 }}
+    if: ${{ !inputs.android_native_x64 && (inputs.windows_hosted_trial || inputs.windows_preflight_only) && github.repository == 'gcsagroup/aegis-browser' && github.run_attempt == 1 }}
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
@@ -135,7 +212,7 @@ jobs:
 
   windows-hosted-trial:
     needs: windows-trial-preflight
-    if: ${{ inputs.windows_hosted_trial && !inputs.windows_preflight_only && github.repository == 'gcsagroup/aegis-browser' && github.run_attempt == 1 }}
+    if: ${{ !inputs.android_native_x64 && inputs.windows_hosted_trial && !inputs.windows_preflight_only && github.repository == 'gcsagroup/aegis-browser' && github.run_attempt == 1 }}
     runs-on: aegis-windows-32
     timeout-minutes: 240
     steps:

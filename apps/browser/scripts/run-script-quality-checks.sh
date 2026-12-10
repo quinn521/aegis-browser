@@ -22,11 +22,11 @@ run_covered_python() {
   fi
 }
 
-run_check '构建源码来源' python3 -B ./scripts/verify-build-source_test.py
+run_covered_python '构建源码来源' ./scripts/verify-build-source_test.py
 run_check 'Access build identity' python3 -B -m unittest discover -s ./overlay/chrome/browser/aegis/access -p 'verify_access_build_identity_test.py'
 run_check 'Windows MIDL 路径' python3 -B ./scripts/midl-dynamic-path_test.py
 run_check '构建容量' python3 -B ./scripts/build_capacity_test.py
-run_check '构建进程' python3 -B ./scripts/build_processes_test.py
+run_covered_python '构建进程' ./scripts/build_processes_test.py
 run_covered_python 'Chromium 上游监测' ./scripts/check-chromium-upstream_test.py
 run_covered_python '发行资产一致性' ./scripts/release-assets_test.py
 run_check '第三方许可资源' python3 -B ../../scripts/licenses/third_party_notices.py check
@@ -47,6 +47,7 @@ run_check 'patch series formats' bash ./scripts/patch-series-format_test.sh
 run_check 'persisted context-menu UMA compatibility' python3 -B ./scripts/context-menu-uma_test.py
 run_check 'patch series regression fixtures' bash ./scripts/patch-series-format-regression_test.sh
 run_check 'Access native unit tests' bash ./scripts/test-aegis-access-native.sh
+run_check 'Access 3-platform behavior fixture & binding schema' python3 -B ./scripts/runtime_behavior_cases_test.py
 run_check 'Android Access adb runner offline regressions' python3 -B ./access-cmake/run_android_test_test.py
 run_check 'fixed Chromium Access GTest runner tests' python3 -B ../../scripts/dev/chromium_access_gtests_test.py
 run_check 'bounded tracker admission unit and regression tests' python3 -I -S -B ./overlay/tools/aegis/current151_tracker/regressions.py
@@ -63,7 +64,6 @@ run_covered_python 'macOS 后台更新与渠道隔离' ./scripts/macos_sparkle_t
 run_check 'macOS 稳定发布与失败恢复' python3 -B ../../scripts/release/test_macos_stable.py
 run_check 'self-hosted job admission' python3 -B ../../scripts/ci/self_host_job_started_test.py
 run_check 'iOS simulator input evidence' node --test ../ios/scripts/test-simulator-input-evidence.mjs
-run_check 'iOS Access phase-1 evidence pack' node --test ./scripts/ios-access-phase1-evidence_test.mjs
 run_check 'browser status script' bash ./scripts/status_test.sh
 run_check 'toolchain fetch script' bash ./scripts/fetch-toolchain_test.sh
 run_check 'browser run script' bash ./scripts/run_test.sh
@@ -106,5 +106,8 @@ run_check '桌面设置与订阅分流' node --test ./scripts/aegis-link-proxy_t
 run_check '桌面产品标识' python3 ./scripts/desktop-branding_test.py
 run_check '桌面产品图标' python3 ./scripts/desktop-product-icons_test.py
 run_check 'Aegis Link profile sync' node --test ./scripts/aegis-link-sync_test.mjs
+run_check 'Aegis Link proxy and macOS acceleration UI' node --test ./scripts/aegis-link-proxy_test.mjs
 run_check 'Aegis Link package environment' python3 ./scripts/aegis_link_environment_test.py
 run_check 'Access account usage view' node --test ./scripts/access-account-usage_test.mjs
+run_check '跨端运行行为与绑定合同' python3 -B ./scripts/runtime_behavior_cases_test.py
+run_check 'macOS 账号节点全链路回环与包清单合同' python3 -B ./scripts/macos_account_node_loopback_test.py

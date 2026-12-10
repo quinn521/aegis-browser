@@ -5,8 +5,10 @@
 #include "base/values.h"
 #include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/ui/webui/aegis/link_background_sync.h"
-#include "chrome/browser/ui/webui/aegis/link_first_run_choice.h"
+#if !BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/ui/webui/aegis/link_background_sync.h"  // nogncheck
+#include "chrome/browser/ui/webui/aegis/link_first_run_choice.h"  // nogncheck
+#endif
 #include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
 #include "chrome/common/aegis/link_account.h"
 #include "chrome/common/webui_url_constants.h"
@@ -16,9 +18,13 @@
 #include "net/base/isolation_info.h"
 #include "net/base/load_flags.h"
 #include "services/network/public/cpp/resource_request.h"
+#include "ui/base/page_transition_types.h"
+#include "url/gurl.h"
 #include "url/origin.h"
-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
-#include "chrome/browser/ui/webui/aegis/link_subscription.h"
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/ui/webui/aegis/link_account_core.h"  // nogncheck
+#elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+#include "chrome/browser/ui/webui/aegis/link_subscription.h"  // nogncheck
 #endif
 
 namespace aegis::link {
@@ -55,14 +61,18 @@ bool AcceptSession(Profile* profile, const base::DictValue& data) {
   const auto* name = principal->FindString("display_name");
   profile->GetPrefs()->SetString(kEmail, *email);
   profile->GetPrefs()->SetString(kDisplayName, name ? *name : "");
-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
+  SetAccountCoreSession(profile, *id);
+#elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
   SetProxyAccount(profile, *id);
 #endif
   return true;
 }
 
 void ClearSession(Profile* profile) {
-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
+  SetAccountCoreSession(profile, "");
+#elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
   SetProxyAccount(profile, "");
 #endif
   profile->GetPrefs()->ClearPref(kEmail);
@@ -70,6 +80,13 @@ void ClearSession(Profile* profile) {
 }
 
 void FinishBrowserLogin(content::WebContents* contents) {
+#if BUILDFLAG(IS_ANDROID)
+  content::NavigationController::LoadURLParams target(
+      GURL(kAndroidAccountPage));
+  target.should_replace_current_entry = true;
+  target.transition_type = ui::PAGE_TRANSITION_AUTO_TOPLEVEL;
+  contents->GetController().LoadURLWithParams(target);
+#else
   // 同账号再次登录时邮箱偏好不变，仍需显式恢复同步。
   RequestBackgroundSync(
       Profile::FromBrowserContext(contents->GetBrowserContext()));
@@ -82,5 +99,6 @@ void FinishBrowserLogin(content::WebContents* contents) {
   target.should_replace_current_entry = true;
   target.transition_type = ui::PAGE_TRANSITION_AUTO_TOPLEVEL;
   contents->GetController().LoadURLWithParams(target);
+#endif
 }
 }  // namespace aegis::link

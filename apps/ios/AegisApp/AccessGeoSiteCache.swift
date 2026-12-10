@@ -281,7 +281,7 @@ final class AccessGeoSiteCache {
 
         var isValid: Bool {
             if automaticScope == nil { return mainlandEnabled == nil && (regionSource != nil || region == nil) }
-            return regionSource != nil || mode == .manual || region != nil
+            return regionSource != nil || mode != .smart || region != nil
         }
 
         static let mainlandCategories: Set<AccessGeoSiteCategory> = [.douban, .meituan]

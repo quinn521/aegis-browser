@@ -867,6 +867,17 @@
         "scripts/desktop-product-icons_test.py"
       ],
       "additionalChecks": "在实际浏览器从书签和地址栏分别打开新旧内置地址，核对复制显示、查询及片段保留，同时保持原生 WebUI 来源边界。核对本次包的原生和内置页图标。"
+    },
+    {
+      "id": "android-access-options-admission",
+      "name": "Android 普通产物拒绝 Access Options",
+      "platforms": [
+        "android-arm64"
+      ],
+      "sourceRegressionTests": [
+        "apps/browser/scripts/android-build-profile_test.sh"
+      ],
+      "additionalChecks": "在隔离设备安装本次普通 APK，记录 APK SHA-256。打开普通 HTTP(S) 标签及浏览器菜单，确认标准菜单项已出现，同时核对 Access Options 行和对话框均未显示。保存实际菜单快照及设备日志。内部 Alpha 和 DEV 的专用测试 APK 单独记录。"
     }
   ]
 }

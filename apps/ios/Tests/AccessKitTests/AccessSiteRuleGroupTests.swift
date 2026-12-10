@@ -13,9 +13,66 @@ final class AccessSiteRuleGroupTests: XCTestCase {
             generation: 1
         )
         XCTAssertEqual(group.memberHosts, [primary, login])
+        XCTAssertEqual(group.contractVersion, AccessSiteBindingContract.currentVersion)
+        XCTAssertEqual(group.coreID, AccessSiteBindingContract.defaultCoreID)
+        XCTAssertEqual(group.bindingCompatibility, .compatible)
         XCTAssertTrue(group.contains(login))
         XCTAssertFalse(group.contains(try AccessSiteHost("cdn.example.com")))
         XCTAssertEqual(group.hostStoreKeys().count, 2)
+    }
+
+    func testUnknownBindingVersionOrCoreRequiresRebindAndIsNotExecutable() throws {
+        let host = try AccessSiteHost("protected.example")
+        let futureVersion = try AccessSiteRuleGroup(
+            scopeID: "ordinary",
+            isPrivate: false,
+            primaryHost: host,
+            memberHosts: [],
+            generation: 1,
+            channel: .dev,
+            contractVersion: 2,
+            coreID: "xray"
+        )
+        XCTAssertEqual(futureVersion.bindingCompatibility, .requiresRebindUnsupportedVersion)
+        XCTAssertFalse(futureVersion.isExecutable(on: .dev))
+        XCTAssertFalse(futureVersion.isExecutable(on: .release))
+
+        let otherCore = try AccessSiteRuleGroup(
+            scopeID: "ordinary",
+            isPrivate: false,
+            primaryHost: host,
+            memberHosts: [],
+            generation: 1,
+            channel: .dev,
+            contractVersion: 1,
+            coreID: "sing-box"
+        )
+        XCTAssertEqual(otherCore.bindingCompatibility, .requiresRebindUnsupportedCore)
+        XCTAssertFalse(otherCore.isExecutable(on: .dev))
+        XCTAssertFalse(otherCore.isExecutable(on: .release))
+
+        XCTAssertThrowsError(
+            try AccessSiteRuleGroup(
+                scopeID: "ordinary",
+                isPrivate: false,
+                primaryHost: host,
+                memberHosts: [],
+                generation: 1,
+                contractVersion: 0,
+                coreID: "xray"
+            )
+        )
+        XCTAssertThrowsError(
+            try AccessSiteRuleGroup(
+                scopeID: "ordinary",
+                isPrivate: false,
+                primaryHost: host,
+                memberHosts: [],
+                generation: 1,
+                contractVersion: 1,
+                coreID: ""
+            )
+        )
     }
 
     func testRejectsEmptyScopeAndZeroGeneration() throws {

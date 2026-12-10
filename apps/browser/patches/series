@@ -682,3 +682,4 @@
 0682-fix-macos-installed-version-reads-aegis-chromium-key.patch
 0683-use-numeric-collection-revisions.patch
 0684-fix-windows-installer-build-compatibility.patch
+0685-backflow-desktop-access-account-and-routing.patch

@@ -204,7 +204,12 @@
 <template is="dom-if" if="[[isAccountMode_(mode)]]">
 <section id="account-signin" class="settings-card" hidden$="[[!needsSignin_]]">
   <p hidden$="[[!isMode_(mode, 'link')]]">登录后可在设备间同步书签、浏览记录和设置。</p>
+  <if expr="is_macosx">
+  <p hidden$="[[!isMode_(mode, 'proxy')]]">登录后可查看套餐与流量额度，并使用网站加速。</p>
+  </if>
+  <if expr="not is_macosx">
   <p hidden$="[[!isMode_(mode, 'proxy')]]">当前使用直连。登录后可查看订阅节点并选择代理模式。</p>
+  </if>
   <button type="button" class="settings-action primary" on-click="onSigninClick_">登录 Aegis Link</button>
   <span role="alert" hidden$="[[!signinFailed_]]">无法打开登录页，请重试。</span>
 </section>
@@ -287,7 +292,15 @@
           <span id="planStatus" role="status"></span>
         </div>
         <p id="plan" role="status"></p>
+        <dl class="quota-grid" id="quotaRows" hidden>
+          <div class="quota-item"><dt id="usedLabel"></dt><dd id="usedValue">—</dd></div>
+          <div class="quota-item"><dt id="remainingLabel"></dt><dd id="remainingValue">—</dd></div>
+        </dl>
+        <div class="account-actions" id="accountActions" hidden>
+          <a href="/aegisLink" class="settings-action" id="manageAccount"></a>
+        </div>
       </section>
+      <if expr="is_win">
       <section id="proxies" hidden>
         <!-- 原生 select 负责键盘、读屏和弹层关闭；模式和节点始终独立选择。 -->
         <div class="controls">
@@ -307,6 +320,95 @@
           <p id="proxyHint" hidden></p>
         </div>
       </section>
+      </if>
+      <if expr="is_macosx">
+      <section id="websiteAcceleration" class="website-accel" hidden>
+        <div class="controls single-column">
+          <label>
+            <span id="accelModeLabel"></span>
+            <select class="aegis-select" id="accelMode"></select>
+          </label>
+        </div>
+        <div id="accelAutoControls" class="auto-controls" hidden>
+          <div class="region-row">
+            <label>
+              <span id="accelRegionLabel"></span>
+              <select class="aegis-select" id="accelRegion"></select>
+            </label>
+            <button type="button" class="settings-action" id="accelRefreshRegion"></button>
+          </div>
+          <p id="accelRegionStatus" class="accel-meta" role="status"></p>
+          <div class="rule-sources">
+            <div class="rule-source-card stacked">
+              <div class="rule-card-head">
+                <label class="rule-toggle-row">
+                  <span>
+                    <strong id="ruleCommunityTitle"></strong>
+                    <small id="ruleCommunityMeta"></small>
+                  </span>
+                  <input type="checkbox" id="ruleCommunityEnabled" />
+                </label>
+                <button type="button" class="settings-action" id="ruleCommunityRefresh"></button>
+              </div>
+              <div id="ruleCommunityScopeBox" class="rule-scope-box" hidden>
+                <label class="rule-scope-select">
+                  <span id="ruleCommunityScopeLabel"></span>
+                  <select class="aegis-select" id="ruleCommunityScope"></select>
+                </label>
+                <div id="ruleOverseasCategories" class="rule-category-grid" hidden>
+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasVIDEO" /><span id="catLabelOverseasVIDEO"></span></label>
+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasAI" /><span id="catLabelOverseasAI"></span></label>
+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasWEB" /><span id="catLabelOverseasWEB"></span></label>
+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasSOCIAL" /><span id="catLabelOverseasSOCIAL"></span></label>
+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasNEWS" /><span id="catLabelOverseasNEWS"></span></label>
+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasDEV" /><span id="catLabelOverseasDEV"></span></label>
+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasREFERENCE" /><span id="catLabelOverseasREFERENCE"></span></label>
+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasCLOUD" /><span id="catLabelOverseasCLOUD"></span></label>
+                </div>
+                <div id="ruleMainlandCategories" class="rule-category-grid" hidden>
+                  <label class="rule-cat-item"><input type="checkbox" id="catMainlandDOUBAN" /><span id="catLabelMainlandDOUBAN"></span></label>
+                  <label class="rule-cat-item"><input type="checkbox" id="catMainlandMEITUAN" /><span id="catLabelMainlandMEITUAN"></span></label>
+                </div>
+              </div>
+            </div>
+            <div class="rule-source-card">
+              <label class="rule-toggle-row">
+                <span>
+                  <strong id="ruleGcsaTitle"></strong>
+                  <small id="ruleGcsaMeta"></small>
+                </span>
+                <input type="checkbox" id="ruleGcsaEnabled" />
+              </label>
+              <button type="button" class="settings-action" id="ruleGcsaRefresh"></button>
+            </div>
+            <div id="ruleCustomCard" class="rule-source-card stacked" hidden>
+              <div class="rule-card-head">
+                <label class="rule-toggle-row">
+                  <span>
+                    <strong id="ruleCustomTitle"></strong>
+                    <small id="ruleCustomMeta"></small>
+                  </span>
+                  <input type="checkbox" id="ruleCustomEnabled" />
+                </label>
+                <div class="rule-custom-actions">
+                  <label class="settings-action file-action" id="ruleCustomImportLabel">
+                    <span id="ruleCustomImportText"></span>
+                    <input type="file" id="ruleCustomFile" accept=".txt,text/plain" hidden />
+                  </label>
+                  <button type="button" class="settings-action" id="ruleCustomClear" hidden></button>
+                </div>
+              </div>
+              <small id="ruleCustomError" class="rule-error" role="alert" hidden></small>
+            </div>
+          </div>
+        </div>
+        <div class="connection">
+          <p id="accelState" role="status"></p>
+          <button type="button" class="settings-action" id="accelSwitchManual" hidden></button>
+        </div>
+        <p id="accelHint" class="accel-hint"></p>
+      </section>
+      </if>
     </div>
   </div>
 </template>

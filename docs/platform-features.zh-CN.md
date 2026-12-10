@@ -75,6 +75,7 @@
 | Windows 订阅节点、本站分流与登录入口 | 未移植 | 源码接入 | 未移植 | 未移植 |
 | 桌面原生设置、下载入口与返回行为 | 源码接入 | 源码接入 | 未移植 | 未移植 |
 | 桌面内置页地址、图标和产品标识 | 源码接入 | 源码接入 | 未移植 | 未移植 |
+| Android Access Options 渠道准入 | 未移植 | 未移植 | 源码接入 | 未移植 |
 
 ## iOS 范围与依据
 
@@ -611,6 +612,14 @@ iOS 模拟器证据：[docs/audit/site-enhancement-markdown-2026-10-13.zh-CN.md]
 `desktop-internal-address-branding` — 此项合同限定于 macOS / Windows，本端没有登记同一实现。
 
 源码：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+本项未完成本轮运行验收。
+
+### Android Access Options 渠道准入
+
+`android-access-options-admission` — 此项跟踪 Android 普通 APK 的渠道准入。
+
+源码：[apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch](../apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch)
 
 本项未完成本轮运行验收。
 

@@ -5,6 +5,7 @@
 
 #include "base/functional/bind.h"
 #include "base/json/json_reader.h"
+#include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
 #include "chrome/browser/ui/webui/aegis/link_session.h"
@@ -73,7 +74,11 @@ class LoginReturn : public content::WebContentsObserver,
       waiting_ = false;
     if (!login_page && url != Portal().Resolve("/account") &&
         url.GetWithoutRef() != GURL(aegis::link::kPage) &&
+#if BUILDFLAG(IS_ANDROID)
+        url.GetWithoutRef() != GURL(aegis::link::kAndroidSettingsPage)) {
+#else
         url.GetWithoutRef() != GURL(aegis::link::kSettingsPage)) {
+#endif
       submitted_here_ = false;
       completed_ = false;
     }
@@ -144,7 +149,12 @@ class LoginReturn : public content::WebContentsObserver,
     if (code == 401 || code == 403 || data)
       aegis::link::ClearSession(profile);
     completed_ = true;
-    tab->GetController().LoadURL(GURL(aegis::link::kLoginRecoveryPage), content::Referrer(),
+#if BUILDFLAG(IS_ANDROID)
+    const GURL recovery_url(aegis::link::kAndroidAccountPage);
+#else
+    const GURL recovery_url(aegis::link::kLoginRecoveryPage);
+#endif
+    tab->GetController().LoadURL(recovery_url, content::Referrer(),
                                  ui::PAGE_TRANSITION_AUTO_BOOKMARK, {});
   }
 

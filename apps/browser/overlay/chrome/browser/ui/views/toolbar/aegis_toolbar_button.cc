@@ -47,7 +47,9 @@
 #include "base/memory/ref_counted.h"
 #include "base/strings/sys_string_conversions.h"
 #include "chrome/browser/aegis/access/access_build_channel.h"  // nogncheck
+#include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+#include "chrome/common/aegis/link_account.h"
 #include "components/download/public/common/download_item.h"
 #include "components/performance_manager/public/decorators/page_live_state_decorator.h"
 #include "components/performance_manager/public/graph/page_node.h"
@@ -808,6 +810,19 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
       return;
     }
 #endif
+#if BUILDFLAG(IS_MAC)
+    auto* accel = aegis::access::AccessWebsiteAccelerationController::Get(
+        browser_->GetProfile());
+    const uint64_t accel_revision = accel ? accel->state_revision() : 0;
+    const auto accel_snapshot =
+        accel ? std::make_optional(accel->SnapshotForCommittedUrl(address_))
+              : std::nullopt;
+    if (accel_revision != accel_revision_ ||
+        accel_snapshot != accel_snapshot_) {
+      Build();
+      return;
+    }
+#endif
     if (revision != revision_ || snapshot != snapshot_ ||
         access_revision != access_revision_ || access_snapshot != access_snapshot_) Build();
 #endif
@@ -942,6 +957,232 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
       GetWidget()->Close();
     }
   }
+  void OpenWebsiteAccelerationSettings() {
+    if (!Valid() || !browser_->GetProfile()->IsRegularProfile() ||
+        browser_->GetProfile()->IsOffTheRecord()) {
+      return;
+    }
+    source_->OpenURL(
+        content::OpenURLParams(GURL(aegis::link::kProxyPage),
+                               content::Referrer(),
+                               WindowOpenDisposition::kNewForegroundTab,
+                               ui::PAGE_TRANSITION_LINK, false),
+        {});
+    if (GetWidget()) {
+      GetWidget()->Close();
+    }
+  }
+  void SwitchWebsiteAccelerationToManual() {
+    if (!Valid()) {
+      return;
+    }
+    if (auto* accel =
+            aegis::access::AccessWebsiteAccelerationController::GetOrCreate(
+                browser_->GetProfile())) {
+      accel->SwitchToManualMode();
+      RefreshSoon();
+    }
+  }
+  void ApplyWebsiteSiteChoice(aegis_access::WebsiteSiteRouteChoice choice) {
+    if (!Valid()) {
+      return;
+    }
+    auto* accel =
+        aegis::access::AccessWebsiteAccelerationController::GetOrCreate(
+            browser_->GetProfile());
+    const auto host =
+        aegis::access::ResolveTrustedNavigationHost(address_).host;
+    if (!accel || !host) {
+      return;
+    }
+    accel->SetSiteChoice(*host, choice, CaptureSiteProxyReload());
+    RefreshSoon();
+  }
+  bool AppendWebsiteAccelerationSection(
+      views::View* parent,
+      const aegis::access::AccessSiteProxyBubbleSnapshot& snap) {
+    auto* accel =
+        aegis::access::AccessWebsiteAccelerationController::GetOrCreate(
+            browser_->GetProfile());
+    if (!accel || aegis::access::ResolveAccessLocalCoreInput().has_value()) {
+      return false;
+    }
+    using Mode = aegis_access::WebsiteAccelerationMode;
+    using Choice = aegis_access::WebsiteSiteRouteChoice;
+    using Avail = aegis_access::GlobalModeAvailability;
+    using AutoDecision = aegis_access::AutomaticHostRouteDecision;
+    using NetRegion = aegis_access::NetworkRegion;
+    const auto state = accel->SnapshotForCommittedUrl(address_);
+    if (state.is_off_the_record) {
+      AddLabel(parent,
+               Copy(u"当前模式：手动（私密会话独立，不继承全局加速）",
+                    u"Current mode: Manual (independent in private windows)",
+                    u"目前模式：手動（私密階段獨立，不繼承全域加速）"));
+    } else {
+      auto mode_label =
+          state.effective_mode == Mode::kGlobal
+              ? Copy(u"当前模式：全局", u"Current mode: Global",
+                     u"目前模式：全域")
+              : state.effective_mode == Mode::kAutomatic
+                    ? Copy(u"当前模式：自动", u"Current mode: Auto",
+                           u"目前模式：自動")
+                    : Copy(u"当前模式：手动", u"Current mode: Manual",
+                           u"目前模式：手動");
+      if (state.effective_mode == Mode::kAutomatic) {
+        if (state.region_checking) {
+          mode_label += Copy(u" · 正在检测网络环境", u" · Detecting network",
+                             u" · 正在偵測網路環境");
+        } else if (state.effective_region == NetRegion::kMainlandChina) {
+          mode_label += Copy(u" · 中国大陆", u" · Mainland China",
+                             u" · 中國大陸");
+        } else if (state.effective_region == NetRegion::kOutsideMainlandChina) {
+          mode_label += Copy(u" · 中国大陆以外", u" · Outside Mainland China",
+                             u" · 中國大陸以外");
+        }
+      }
+      AddLabel(parent, mode_label);
+    }
+
+    if (state.enterprise_proxy_managed) {
+      AddLabel(parent,
+               Copy(u"当前受企业代理策略管理，网站加速不会覆盖管理员配置。",
+                    u"Managed by enterprise proxy policy. Website acceleration does not override administrator settings.",
+                    u"目前受企業代理策略管理，網站加速不會覆蓋管理員設定。"));
+    } else if (state.effective_mode == Mode::kGlobal) {
+      switch (state.global_evaluation.availability) {
+        case Avail::kSignedOut:
+          AddLabel(parent,
+                   Copy(u"服务不可用（未回退原连接）· 尚未登录 Aegis Link",
+                        u"Service unavailable (no direct fallback) · Not signed in to Aegis Link",
+                        u"服務不可用（未回退原連線）· 尚未登入 Aegis Link"));
+          break;
+        case Avail::kNoNodesOrQuotaExhausted:
+          AddLabel(parent,
+                   Copy(u"服务不可用（未回退原连接）· 当前账号暂无可用额度或服务",
+                        u"Service unavailable (no direct fallback) · No active quota or service",
+                        u"服務不可用（未回退原連線）· 目前帳號暫無可用額度或服務"));
+          break;
+        case Avail::kServiceUnavailable:
+          AddLabel(parent,
+                   Copy(u"服务暂时不可用（未回退原连接）· 正在自动恢复",
+                        u"Service temporarily unavailable (no direct fallback) · Recovering automatically",
+                        u"服務暫時不可用（未回退原連線）· 正在自動恢復"));
+          break;
+        case Avail::kConnecting:
+          AddLabel(parent, Copy(u"正在准备连接服务…",
+                                u"Preparing connection service…",
+                                u"正在準備連線服務…"));
+          break;
+        case Avail::kReady:
+          AddLabel(parent, Copy(u"服务已就绪", u"Service ready", u"服務已就緒"));
+          break;
+        default:
+          break;
+      }
+      if (state.offer_switch_to_manual) {
+        Button(parent, Copy(u"切回手动", u"Switch to Manual", u"切回手動"),
+               base::BindRepeating(
+                   &AegisPageBubble::SwitchWebsiteAccelerationToManual,
+                   base::Unretained(this)));
+      }
+    } else if (state.effective_mode == Mode::kAutomatic &&
+               state.automatic_fail_closed) {
+      AddLabel(
+          parent,
+          Copy(u"命中规则的网站当前不可用（未回退原连接）· 请检查登录与额度或切回手动",
+               u"Rule-matched sites are blocked (no direct fallback) · Check sign-in/quota or switch to Manual",
+               u"命中規則的網站目前不可用（未回退原連線）· 請檢查登入與額度或切回手動"));
+      if (state.offer_switch_to_manual) {
+        Button(parent, Copy(u"切回手动", u"Switch to Manual", u"切回手動"),
+               base::BindRepeating(
+                   &AegisPageBubble::SwitchWebsiteAccelerationToManual,
+                   base::Unretained(this)));
+      }
+    }
+
+    if (state.skipped_unsafe_reload) {
+      AddLabel(parent,
+               Copy(u"含表单或已提交数据的标签页未自动重新加载，请确认后手动刷新。",
+                    u"Tabs with forms or submitted data were not reloaded automatically.",
+                    u"含表單或已送出資料的分頁未自動重新載入，請確認後手動重新整理。"));
+    }
+
+    if (state.has_trusted_site) {
+      if (state.mandatory_global_bypass) {
+        AddLabel(parent,
+                 Copy(u"本站连接：使用原有连接（门户与本地网络地址固定直连）",
+                      u"This site: Using original connection (portal and local network addresses always connect directly)",
+                      u"本站連線：使用原有連線（門戶與本機網路位址固定直連）"));
+      } else {
+        if (state.site_choice == Choice::kUseService) {
+          AddLabel(parent, Copy(u"本站选择：使用连接服务",
+                                u"Site choice: Use connection service",
+                                u"本站選擇：使用連線服務"));
+          AddLabel(parent, ConnectionStatusCopy(snap.connection_status));
+          if (!snap.failure_reason.empty()) {
+            AddLabel(parent, base::UTF8ToUTF16(snap.failure_reason));
+          }
+        } else if (state.site_choice == Choice::kUseOriginal) {
+          AddLabel(parent, Copy(u"本站选择：使用原有连接",
+                                u"Site choice: Use original connection",
+                                u"本站選擇：使用原有連線"));
+        } else if (state.effective_mode == Mode::kAutomatic) {
+          AddLabel(
+              parent,
+              state.automatic_site_decision == AutoDecision::kProxyRule
+                  ? Copy(u"本站连接：跟随自动模式（命中跨区规则 · 使用连接服务）",
+                         u"This site: Following Auto mode (matched rule · using service)",
+                         u"本站連線：跟隨自動模式（命中跨區規則 · 使用連線服務）")
+                  : Copy(u"本站连接：跟随自动模式（使用原有连接）",
+                         u"This site: Following Auto mode (using original connection)",
+                         u"本站連線：跟隨自動模式（使用原有連線）"));
+        } else {
+          AddLabel(parent,
+                   state.effective_mode == Mode::kGlobal
+                       ? Copy(u"本站连接：跟随全局模式（使用连接服务）",
+                              u"This site: Following Global mode (using service)",
+                              u"本站連線：跟隨全域模式（使用連線服務）")
+                       : Copy(u"本站连接：跟随手动模式（使用原有连接）",
+                              u"This site: Following Manual mode (using original connection)",
+                              u"本站連線：跟隨手動模式（使用原有連線）"));
+        }
+
+        if (state.site_choice != Choice::kUseService) {
+          Button(parent,
+                 Copy(u"使用连接服务", u"Use connection service",
+                      u"使用連線服務"),
+                 base::BindRepeating(
+                     &AegisPageBubble::ApplyWebsiteSiteChoice,
+                     base::Unretained(this), Choice::kUseService));
+        }
+        if (state.site_choice != Choice::kUseOriginal) {
+          Button(parent,
+                 Copy(u"使用原有连接", u"Use original connection",
+                      u"使用原有連線"),
+                 base::BindRepeating(
+                     &AegisPageBubble::ApplyWebsiteSiteChoice,
+                     base::Unretained(this), Choice::kUseOriginal));
+        }
+        if (state.site_choice != Choice::kFollowMode) {
+          Button(parent,
+                 Copy(u"清除站点选择", u"Clear site choice", u"清除網站選擇"),
+                 base::BindRepeating(
+                     &AegisPageBubble::ApplyWebsiteSiteChoice,
+                     base::Unretained(this), Choice::kFollowMode));
+        }
+      }
+    }
+
+    if (!state.is_off_the_record) {
+      Button(parent,
+             Copy(u"账号与网站加速设置", u"Account & website acceleration",
+                  u"帳號與網站加速設定"),
+             base::BindRepeating(
+                 &AegisPageBubble::OpenWebsiteAccelerationSettings,
+                 base::Unretained(this)));
+    }
+    return true;
+  }
   void UsePreparedTestProfile() {
     if (!Valid()) return;
     auto* controller = AccessBubble();
@@ -997,20 +1238,27 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
       const aegis::access::AccessSiteProxyBubbleSnapshot& snap) {
     if (!browser_->GetProfile()->IsRegularProfile()) return;
     const bool enabled = snap.strict_group.has_value();
+    const bool allow_fixed_https = snap.fixed_https_admitted;
+    if (!enabled && !snap.selectable_strict_group && !allow_fixed_https) return;
     const auto label = Copy(u"指定 HTTPS 代理", u"Set dedicated HTTPS proxy", u"指定 HTTPS 代理");
     Toggle(parent, Copy(u"此站必须使用指定代理", u"Require the selected proxy for this site",
                         u"此站必須使用指定代理"), enabled,
-           enabled || snap.selectable_strict_group
+           enabled || snap.selectable_strict_group || !allow_fixed_https
                ? base::BindRepeating(&AegisPageBubble::ToggleStrictSiteProxy,
-                                     base::Unretained(this), snap.selectable_strict_group)
+                                     base::Unretained(this),
+                                     enabled ? std::nullopt : snap.selectable_strict_group)
                : base::BindRepeating(&AegisPageBubble::Expand, base::Unretained(this),
                                      "strict-endpoint"));
-    Button(parent, label, base::BindRepeating(&AegisPageBubble::Expand,
-           base::Unretained(this), "strict-endpoint"));
+    if (allow_fixed_https) {
+      Button(parent, label, base::BindRepeating(&AegisPageBubble::Expand,
+             base::Unretained(this), "strict-endpoint"));
+    }
     if (!strict_notice_.empty()) AddLabel(parent, strict_notice_);
     const auto& group = enabled ? snap.strict_group : snap.selectable_strict_group;
-    const auto fixed = group ? AccessBubble()->SavedFixedHttpsProxy(*group) : std::nullopt;
-    if (expanded_.contains("strict-endpoint")) {
+    const auto fixed = allow_fixed_https && group
+                           ? AccessBubble()->SavedFixedHttpsProxy(*group)
+                           : std::nullopt;
+    if (allow_fixed_https && expanded_.contains("strict-endpoint")) {
       auto field = std::make_unique<views::Textfield>();
       const auto title = Copy(u"HTTPS 代理地址", u"HTTPS proxy address", u"HTTPS 代理位址");
       field->GetViewAccessibility().SetName(title);
@@ -1036,7 +1284,12 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
                            base::UTF8ToUTF16(id));
     }
     if (enabled) {
-      if (snap.strict_last_proxy_error) {
+      if (snap.strict_requires_rebind) {
+        AddLabel(parent, Copy(
+            u"此站点曾绑定仅限开发渠道的固定 HTTPS 代理，当前版本已停用。为防直连泄漏，本站请求已阻止；请关闭此开关或改用本渠道代理。",
+            u"This site was bound to a dev-only fixed HTTPS proxy that is disabled in this channel. Site requests remain blocked until you turn this off or rebind.",
+            u"此網站曾綁定僅限開發渠道的固定 HTTPS 代理，目前版本已停用。為防直連洩漏，本站請求已阻止；請關閉此開關或改用本渠道代理。"));
+      } else if (snap.strict_last_proxy_error) {
         AddLabel(parent, Copy(u"上次经指定节点连接失败，请求已阻止。",
                               u"The last connection through this node failed. The request was blocked.",
                               u"上次經指定節點連線失敗，請求已阻止。"));
@@ -1053,7 +1306,8 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
   }
 
   void SaveFixedHttpsProxy() {
-    if (!Valid() || !strict_endpoint_field_) return;
+    if (!Valid() || !strict_endpoint_field_ ||
+        !aegis::access::CanUseFixedHttpsProxyForCurrentBuild()) return;
     const auto host = aegis::access::ResolveTrustedNavigationHost(address_).host;
     auto* controller = AccessBubble();
     if (!host || !controller) return;
@@ -2203,8 +2457,13 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
   }
 #endif
   void AppendSiteProxySection(views::View* parent) {
+#if BUILDFLAG(IS_MAC)
+    AddLabel(parent, Copy(u"网站加速", u"Website acceleration", u"網站加速"),
+             views::style::CONTEXT_DIALOG_TITLE);
+#else
     AddLabel(parent, Copy(u"本站代理", u"Site proxy", u"本站代理"),
              views::style::CONTEXT_DIALOG_TITLE);
+#endif
 #if BUILDFLAG(IS_MAC)
     if (browser_->GetProfile()->IsRegularProfile() &&
         aegis::access::CanUseAccessOptionsForCurrentBuild(
@@ -2223,6 +2482,11 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
     }
     const auto snap = controller->SnapshotForCommittedUrl(address_);
     if (!snap.has_trusted_site) {
+#if BUILDFLAG(IS_MAC)
+      if (AppendWebsiteAccelerationSection(parent, snap)) {
+        return;
+      }
+#endif
       AddLabel(parent, IntentStatusCopy(snap.intent_status));
       AddLabel(parent, ConnectionStatusCopy(snap.connection_status));
       return;
@@ -2250,6 +2514,9 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
                           u"用測試設定保護本站"),
              base::BindRepeating(&AegisPageBubble::UsePreparedTestProfile,
                                  base::Unretained(this)));
+    }
+    if (AppendWebsiteAccelerationSection(parent, snap)) {
+      return;
     }
 #endif
     bool toggle_on = snap.toggle_on;
@@ -2482,6 +2749,12 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
     quota_freshness_ = nullptr;
 #endif
 #if BUILDFLAG(IS_MAC)
+    auto* accel = aegis::access::AccessWebsiteAccelerationController::Get(
+        browser_->GetProfile());
+    accel_revision_ = accel ? accel->state_revision() : 0;
+    accel_snapshot_ =
+        accel ? std::make_optional(accel->SnapshotForCommittedUrl(address_))
+              : std::nullopt;
     if (strict_endpoint_field_) {
       strict_endpoint_draft_ = std::u16string(strict_endpoint_field_->GetText());
       strict_endpoint_field_ = nullptr;
@@ -2841,6 +3114,8 @@ class AegisPageBubble : public LocationBarBubbleDelegateView {
   uint64_t access_revision_ = 0;
   std::optional<aegis::access::AccessSiteProxyBubbleSnapshot> access_snapshot_;
 #if BUILDFLAG(IS_MAC)
+  uint64_t accel_revision_ = 0;
+  std::optional<aegis::access::WebsiteAccelerationSiteSnapshot> accel_snapshot_;
   raw_ptr<views::Textfield> strict_endpoint_field_ = nullptr;
   std::optional<std::u16string> strict_endpoint_draft_;
   std::u16string strict_notice_;

@@ -304,7 +304,11 @@ source_set("aegis") {
       "//ui/message_center/public/cpp",
     ]
   } else {
-    deps += [ "//chrome/android:chrome_jni_headers" ]
+    deps += [
+      "//chrome/android:chrome_jni_headers",
+      "//chrome/browser/aegis/access:access_account_node_source",
+      "//chrome/browser/aegis/access:access_network_context_transport",
+    ]
   }
   if (is_mac || is_win) {
     sources += [
@@ -336,6 +340,9 @@ source_set("aegis") {
   }
   if (is_mac) {
     frameworks = [ "AppKit.framework", "Foundation.framework" ]
+    public_deps += [
+      "//chrome/browser/aegis/access:access_website_acceleration_controller",
+    ]
     sources += [
       "access/access_account_mac.h",
       "access/access_account_mac.mm",
@@ -345,6 +352,7 @@ source_set("aegis") {
       "aegis_torrent_client.h",
     ]
     deps += [
+      "//chrome/browser/ui/webui/aegis:link_account_core",
       "//services/network/public/mojom",
       "//chrome/services/aegis_torrent/public/mojom",
       "//sandbox/mac:seatbelt_extension",

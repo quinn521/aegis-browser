@@ -7,11 +7,22 @@ import VisionKit
 extension AccessTestNodePage: Identifiable {}
 
 struct AccessReadyBetaNodesLink: View {
-    let isPrivate: Bool
-    @ObservedObject private var catalogue = AccessAlphaNodeCatalogue.shared
+    private let isPrivate: Bool
+    private let usesAccountTCPRoutes: Bool
+    @ObservedObject private var catalogue: AccessAlphaNodeCatalogue
+
+    init(isPrivate: Bool, usesAccountTCPRoutes: Bool, catalogue: AccessAlphaNodeCatalogue = .shared) {
+        self.isPrivate = isPrivate
+        self.usesAccountTCPRoutes = usesAccountTCPRoutes
+        self.catalogue = catalogue
+    }
+
+    var showsLink: Bool {
+        !isPrivate && !usesAccountTCPRoutes && catalogue.managesReadyNodes
+    }
 
     var body: some View {
-        if !isPrivate, catalogue.managesReadyNodes {
+        if showsLink {
             NavigationLink {
                 AccessReadyBetaNodesView(catalogue: catalogue)
             } label: {

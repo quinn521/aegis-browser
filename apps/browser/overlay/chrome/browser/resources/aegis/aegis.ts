@@ -68,6 +68,7 @@ interface AegisStatus {
   modelApiKeyConfigured?: boolean;
   modelCredentialState?: string;
   isAndroid?: boolean;
+  accountQuotaAvailable?: boolean;
   torrentSupported?: boolean;
   torrentDisclosureAcknowledged?: boolean;
   torrentTaskId?: string;
@@ -1618,9 +1619,24 @@ async function init() {
       withRendererPolicyWorkerStatus(await requestSettings('getStatus'));
   applyStatus(status);
   if (status.isAndroid) {
+    let accountLifecycle: AbortController|null = null;
     initializeMobileSettings(async section => {
       const result: AegisStatus = await sendWithPromise('openBrowserAgent', section);
       if (result.ok === false) throw new Error(result.error || 'unavailable');
+    }, {
+      accountQuotaAvailable: Boolean(status.accountQuotaAvailable),
+      onAccountActiveChange: active => {
+        accountLifecycle?.abort();
+        accountLifecycle = null;
+        if (!active) return;
+        const lifecycle = new AbortController();
+        accountLifecycle = lifecycle;
+        void import('/' + 'proxy.js').then((proxy: {initializeProxy: (root: HTMLElement, signal: AbortSignal) => void}) => {
+          if (!lifecycle.signal.aborted) {
+            proxy.initializeProxy(getRequiredElement('account-quota-settings'), lifecycle.signal);
+          }
+        }).catch((error) => { console.error(error); });
+      },
     });
     void initializeImageOcrSettings().catch((error) => { console.error(error); });
   }

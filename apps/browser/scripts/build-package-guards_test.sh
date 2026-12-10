@@ -310,6 +310,9 @@ if [[ "$(uname -s)" == Darwin ]]; then
 #!/usr/bin/env bash
 if [[ "${1:-}" == -B && "${2:-}" == */third_party_notices.py && \
       "${3:-}" == install-macos ]]; then
+  if [[ -n "${FAKE_NOTICE_LOG:-}" ]]; then
+    printf '%s\n' "$*" > "$FAKE_NOTICE_LOG"
+  fi
   echo 'FIXTURE_PRE_SIGN_STOP' >&2
   exit 23
 fi
@@ -332,6 +335,7 @@ with open(sys.argv[1], "wb") as stream:
     plistlib.dump(values, stream)
 PYPLIST
     display_dist="$TEST_ROOT/package/display-$display_key"
+    notice_log="$TEST_ROOT/package/notice-$display_key.log"
     expect_failure "package 未到达签名前的显示名检查点" \
       "FIXTURE_PRE_SIGN_STOP" \
       env PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$package_root" \
@@ -339,7 +343,10 @@ PYPLIST
         DIST_DIR="$display_dist" PACKAGE_FORMATS=app FAKE_NODE_MODE=success \
         FAKE_NODE_REACHED="$identity_node_marker" FAKE_NODE_LOG="$identity_node_log" \
         FAKE_DITTO_REACHED="$version_ditto_marker" FAKE_DITTO_MODE=copy \
+        FAKE_NOTICE_LOG="$notice_log" \
         FAKE_REAL_PYTHON="$real_python" bash "$SCRIPT_DIR/package.sh"
+    rg -q -- 'install-macos --allow-signed-xray ' "$notice_log" || \
+      fail "package.sh 未向 third_party_notices.py 传递 --allow-signed-xray"
     python3 - "$package_app/Contents/Info.plist" \
       "$display_dist/GCSA-aegis-1.1.0.3-mac-${cpu}/GCSA-aegis.app/Contents/Info.plist" <<'PYVERIFY'
 import plistlib
@@ -356,6 +363,38 @@ print("PASS: staged display name and unchanged source/install identity")
 PYVERIFY
     [[ ! -e "$package_out/.aegis/build.lock" ]] || fail "显示名用例残留 build lock"
   done
+
+  # Local acceptance mode must validate args.gn and forward identity + team to install-macos.
+  printf '%s\n' 'is_official_build = true' > "$package_out/args.gn"
+  local_acc_dist="$TEST_ROOT/package/local-acc-official"
+  expect_failure "package 允许在 official build 传递本地验收签名身份" \
+    "本机开发证书仅允许用于明确关闭 official build 的本地验收目录" \
+    env PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$package_root" \
+      AEGIS_ALLOW_DIRTY_IDENTITY=1 AEGIS_BUILD_MANIFEST_SHA256="$fixed_sha" \
+      AEGIS_MACOS_LOCAL_ACCEPTANCE=1 \
+      AEGIS_MACOS_LOCAL_SIGNING_IDENTITY="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" \
+      AEGIS_MACOS_LOCAL_SIGNING_TEAM="LOCALDEV01" \
+      DIST_DIR="$local_acc_dist" PACKAGE_FORMATS=app FAKE_NODE_MODE=success \
+      FAKE_NODE_REACHED="$identity_node_marker" FAKE_NODE_LOG="$identity_node_log" \
+      FAKE_DITTO_REACHED="$version_ditto_marker" FAKE_DITTO_MODE=copy \
+      FAKE_REAL_PYTHON="$real_python" bash "$SCRIPT_DIR/package.sh"
+  printf '%s\n' 'is_official_build = false' > "$package_out/args.gn"
+  local_acc_notice_log="$TEST_ROOT/package/local-acc-notice.log"
+  expect_failure "package 本地验收路径未透传签名身份到 third_party_notices.py" \
+    "FIXTURE_PRE_SIGN_STOP" \
+    env PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$package_root" \
+      AEGIS_ALLOW_DIRTY_IDENTITY=1 AEGIS_BUILD_MANIFEST_SHA256="$fixed_sha" \
+      AEGIS_MACOS_LOCAL_ACCEPTANCE=1 \
+      AEGIS_MACOS_LOCAL_SIGNING_IDENTITY="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" \
+      AEGIS_MACOS_LOCAL_SIGNING_TEAM="LOCALDEV01" \
+      DIST_DIR="$TEST_ROOT/package/local-acc-non-official" PACKAGE_FORMATS=app FAKE_NODE_MODE=success \
+      FAKE_NODE_REACHED="$identity_node_marker" FAKE_NODE_LOG="$identity_node_log" \
+      FAKE_DITTO_REACHED="$version_ditto_marker" FAKE_DITTO_MODE=copy \
+      FAKE_NOTICE_LOG="$local_acc_notice_log" \
+      FAKE_REAL_PYTHON="$real_python" bash "$SCRIPT_DIR/package.sh"
+  rg -q -- 'install-macos --allow-signed-xray --signing-identity AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA --signing-team LOCALDEV01 ' "$local_acc_notice_log" || \
+    fail "package.sh 未透传本地验收签名身份和 Team ID"
+  rm -f "$package_out/args.gn"
 fi
 
 printf 'PASS: build/package path guard fixtures\n'

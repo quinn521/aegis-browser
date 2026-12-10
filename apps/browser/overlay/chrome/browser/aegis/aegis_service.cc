@@ -36,7 +36,10 @@
 #include "chrome/browser/aegis/agent/aegis_agent_service.h"
 #include "chrome/browser/aegis/agent/aegis_agent_service_factory.h"
 #if BUILDFLAG(IS_MAC)
+#include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
 #include "chrome/browser/aegis/aegis_torrent_client.h"
+#elif BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/aegis/access/access_account_node_source.h"
 #endif
 #include "chrome/browser/aegis/filter_list_updater.h"
 #include "chrome/browser/aegis/model_provider_client.h"
@@ -499,6 +502,15 @@ AegisService::AegisService(Profile* profile)
 #endif
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   InitializeAccessAccountRefresh();
+#endif
+#if BUILDFLAG(IS_MAC)
+  if (!profile->IsOffTheRecord()) {
+    access::AccessWebsiteAccelerationController::GetOrCreate(profile);
+  }
+#elif BUILDFLAG(IS_ANDROID)
+  if (!profile->IsOffTheRecord()) {
+    access::AccessAccountNodeSource::RestoreAfterProcessStartup(profile);
+  }
 #endif
   LOG(INFO) << "GCSA-aegis initialized for profile"
             << (IsTrackerBlockingEnabled() ? " (tracker blocking on)"

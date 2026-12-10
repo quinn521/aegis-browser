@@ -31,6 +31,39 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
   registry->RegisterStringPref(kAccessPrivateCoreLogLevel, core_log_level);
   registry->RegisterDictionaryPref(prefs::kStrictSiteProxyNodes);
   registry->RegisterDictionaryPref(prefs::kStrictHttpsProxyEndpoints);
+  registry->RegisterStringPref(prefs::kWebsiteAccelerationMode, "manual");
+  registry->RegisterListPref(prefs::kWebsiteOriginalConnectionSites);
+  registry->RegisterListPref(prefs::kWebsiteAcceleratedSites);
+  registry->RegisterStringPref(prefs::kWebsiteAccelerationRegionSource, "auto");
+  registry->RegisterStringPref(prefs::kWebsiteAccelerationManualRegion, "");
+  registry->RegisterBooleanPref(
+      prefs::kWebsiteAccelerationCommunityRulesEnabled, true);
+  registry->RegisterBooleanPref(prefs::kWebsiteAccelerationGcsaRulesEnabled,
+                                true);
+  registry->RegisterDictionaryPref(
+      prefs::kWebsiteAccelerationCommunityRulesCache);
+  registry->RegisterStringPref(prefs::kWebsiteAccelerationCommunityScope,
+                               "all");
+  {
+    base::ListValue default_overseas;
+    for (const char* id : {"VIDEO", "AI", "WEB", "SOCIAL", "NEWS", "DEV",
+                           "REFERENCE", "CLOUD"}) {
+      default_overseas.Append(id);
+    }
+    registry->RegisterListPref(prefs::kWebsiteAccelerationOverseasCategories,
+                               std::move(default_overseas));
+  }
+  {
+    base::ListValue default_mainland;
+    for (const char* id : {"DOUBAN", "MEITUAN"}) {
+      default_mainland.Append(id);
+    }
+    registry->RegisterListPref(prefs::kWebsiteAccelerationMainlandCategories,
+                               std::move(default_mainland));
+  }
+  registry->RegisterBooleanPref(prefs::kWebsiteAccelerationCustomRulesEnabled,
+                                false);
+  registry->RegisterDictionaryPref(prefs::kWebsiteAccelerationCustomRulesLocal);
   registry->RegisterDictionaryPref(kMouseGesturesPref,
                                    GestureSettings::Defaults().ToValue());
   registry->RegisterBooleanPref(prefs::kTrackerBlockingEnabled, true);

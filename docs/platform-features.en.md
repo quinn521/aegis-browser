@@ -75,6 +75,7 @@ Source: supported by source or the product contract. Partial: defined difference
 | Windows subscription nodes, site routing and sign-in | Not ported | Source | Not ported | Not ported |
 | Desktop settings navigation and downloads entry | Source | Source | Not ported | Not ported |
 | Desktop internal addresses, icons and branding | Source | Source | Not ported | Not ported |
+| Android Access Options channel admission | Not ported | Not ported | Source | Not ported |
 
 ## iOS scope and evidence
 
@@ -611,6 +612,14 @@ Runtime acceptance not completed for this item in this work。
 `desktop-internal-address-branding` — This contract is scoped to macOS / Windows and does not register the same implementation here.
 
 Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+Runtime acceptance not completed for this item in this work。
+
+### Android Access Options channel admission
+
+`android-access-options-admission` — This entry tracks channel admission for the standard Android APK.
+
+Source：[apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch](../apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch)
 
 Runtime acceptance not completed for this item in this work。
 
