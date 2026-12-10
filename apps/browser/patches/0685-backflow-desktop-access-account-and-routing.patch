@@ -38,10 +38,10 @@ and platform fixes and integrate the account and tiered node changes.
  .../aegis/access/access_request_dispatch_state.h   |    1 +
  chrome/browser/aegis/access/access_rule_store.cc   |  114 +-
  .../aegis/access/access_rule_store_unittest.cc     |  103 +
- .../access/access_site_proxy_bubble_controller.cc  |  326 ++-
+ .../access/access_site_proxy_bubble_controller.cc  |  320 ++-
  .../access/access_site_proxy_bubble_controller.h   |   16 +
  .../aegis/access/access_site_proxy_bubble_model.h  |    2 +
- .../access/access_site_proxy_product_unittest.cc   |  129 +-
+ .../access/access_site_proxy_product_unittest.cc   |  124 ++
  .../aegis/access/access_strict_site_proxy_mac.cc   |   18 +-
  .../aegis/access/access_strict_site_proxy_mac.h    |    2 +
  .../aegis/access/access_test_node_native_config.cc |   28 +-
@@ -139,7 +139,7 @@ and platform fixes and integrate the account and tiered node changes.
  services/network/websocket.h                       |   26 +-
  services/network/websocket_factory.cc              |    7 +-
  services/network/websocket_factory.h               |    7 +-
- 131 files changed, 25269 insertions(+), 608 deletions(-)
+ 131 files changed, 25264 insertions(+), 602 deletions(-)
 
 diff --git a/chrome/browser/aegis/BUILD.gn b/chrome/browser/aegis/BUILD.gn
 index 34dffd6e6ecfaf5acc62055a122caa6e533091d7..dbc6a61af472432c593321319d4debdac2d03ecc 100644
@@ -12079,7 +12079,7 @@ index 0466e3b93bda1d6a469c471a38804875fcd330e5..bdb8134811728f0a60af88a56f8505ee
  }  // namespace
  }  // namespace aegis::access
 diff --git a/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc b/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc
-index 773714a838c9bafea511f39334c7cc04c562144f..e631fe8b53ac940a2a9989f2997756092413fe3f 100644
+index 773714a838c9bafea511f39334c7cc04c562144f..3d552d1314d311b873ac1acd066a639fd353130e 100644
 --- a/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc
 +++ b/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc
 @@ -15,6 +15,7 @@
@@ -12094,16 +12094,13 @@ index 773714a838c9bafea511f39334c7cc04c562144f..e631fe8b53ac940a2a9989f299775609
  #include "content/public/browser/render_widget_host_view.h"
  #include "content/public/browser/web_contents.h"
  #if BUILDFLAG(IS_MAC)
--// 手动节点配置仅在 macOS 编译，弹窗目标按相同条件依赖该服务。
--#include "chrome/browser/aegis/access/access_options_service.h"  // nogncheck
--#include "chrome/common/aegis/pref_names.h"  // nogncheck: 仅 macOS 的依赖。
 +#include "chrome/browser/aegis/access/access_account_node_source.h"
-+#include "chrome/browser/aegis/access/access_options_service.h"
-+#include "chrome/browser/aegis/access/access_strict_site_proxy_mac.h"
-+#include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
-+#include "chrome/common/aegis/pref_names.h"
-+#include "components/aegis_access/access_account_node_scheduler.h"
-+#include "components/aegis_access/access_website_acceleration_mode.h"
+ // 手动节点配置仅在 macOS 编译，弹窗目标按相同条件依赖该服务。
+ #include "chrome/browser/aegis/access/access_options_service.h"  // nogncheck
++#include "chrome/browser/ui/webui/aegis/link_portal_origin.h"  // nogncheck
+ #include "chrome/common/aegis/pref_names.h"  // nogncheck: 仅 macOS 的依赖。
++#include "components/aegis_access/access_account_node_scheduler.h"  // nogncheck
++#include "components/aegis_access/access_website_acceleration_mode.h"  // nogncheck
  #include "components/prefs/scoped_user_pref_update.h"
  #include "net/base/net_errors.h"
  #include "chrome/browser/aegis/access/access_strict_site_proxy_mac.h"
@@ -12645,26 +12642,24 @@ index 3f364f796284246b4a122c51d075873cc873d3e5..79cc5a6d4bc7f0e0066c733586209b6c
    bool strict_last_proxy_error = false;
  
 diff --git a/chrome/browser/aegis/access/access_site_proxy_product_unittest.cc b/chrome/browser/aegis/access/access_site_proxy_product_unittest.cc
-index fde37229a1fe0cb0038ec9611f7bbcc688c58a86..e828623c3b761401825b7264bdd9cbfbee5a8e84 100644
+index fde37229a1fe0cb0038ec9611f7bbcc688c58a86..12f33424a58725664ce7abc93d7e7b55e51cd5aa 100644
 --- a/chrome/browser/aegis/access/access_site_proxy_product_unittest.cc
 +++ b/chrome/browser/aegis/access/access_site_proxy_product_unittest.cc
-@@ -62,10 +62,12 @@
+@@ -62,10 +62,13 @@
  #include "base/test/simple_test_tick_clock.h"
  #include "base/test/task_environment.h"
  #include "base/uuid.h"
--// 手动节点用例及其服务和测试数据均由 is_mac 分支启用。
--#include "chrome/browser/aegis/access/access_options_service.h"  // nogncheck
 +#include "base/values.h"
-+#include "chrome/browser/aegis/access/access_options_service.h"
+ // 手动节点用例及其服务和测试数据均由 is_mac 分支启用。
+ #include "chrome/browser/aegis/access/access_options_service.h"  // nogncheck
  #include "chrome/browser/aegis/access/access_strict_site_proxy_mac.h"
--#include "components/aegis_access/access_test_node_test_fixture.h"  // nogncheck
-+#include "chrome/common/aegis/pref_names.h"
-+#include "components/aegis_access/access_test_node_test_fixture.h"
++#include "chrome/common/aegis/pref_names.h"  // nogncheck
+ #include "components/aegis_access/access_test_node_test_fixture.h"  // nogncheck
 +#include "components/prefs/scoped_user_pref_update.h"
  #endif
  
  namespace aegis::access {
-@@ -603,6 +605,9 @@ TEST_F(AccessFixedHttpsSiteProductTest, RequiresExplicitHttpsServerWithoutCreden
+@@ -603,6 +606,9 @@ TEST_F(AccessFixedHttpsSiteProductTest, RequiresExplicitHttpsServerWithoutCreden
  }
  
  TEST_F(AccessFixedHttpsSiteProductTest, SavesExactHostAndKeepsPinAfterProxyFault) {
@@ -12674,7 +12669,7 @@ index fde37229a1fe0cb0038ec9611f7bbcc688c58a86..e828623c3b761401825b7264bdd9cbfb
    const AccessSiteHost host{"app.example.com"};
    const GURL site("https://app.example.com/");
    const GURL endpoint("https://node.example:8443/");
-@@ -623,6 +628,124 @@ TEST_F(AccessFixedHttpsSiteProductTest, SavesExactHostAndKeepsPinAfterProxyFault
+@@ -623,6 +629,124 @@ TEST_F(AccessFixedHttpsSiteProductTest, SavesExactHostAndKeepsPinAfterProxyFault
    EXPECT_FALSE(StrictSiteProxyGroupForUrl(profile_.get(), site));
  }
  

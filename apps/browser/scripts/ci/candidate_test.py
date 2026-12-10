@@ -1341,6 +1341,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 ci.git(repo, 'config', 'user.email', 'test@example.invalid')
                 ci.git(repo, 'config', 'core.autocrlf', 'false')
                 ci.git(repo, 'config', 'commit.gpgsign', 'false')
+            ci.git(product, 'commit', '--allow-empty', '-qm', 'common product ancestor')
             (v8 / 'input').write_bytes(b'base\n')
             ci.git(v8, 'add', 'input')
             ci.git(v8, 'commit', '-qm', 'V8 base')
@@ -1359,6 +1360,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 (folder / 'series').write_text('fixture.patch\n')
             ci.git(product, 'add', '.')
             ci.git(product, 'commit', '-qm', 'accepted product inputs')
+            outgoing_product = ci.git(product, 'rev-parse', 'HEAD')
             ci.git(v8, 'commit', '--amend', '-qm', 'alternate replay identity')
             outgoing_v8 = ci.git(v8, 'rev-parse', 'HEAD')
             outgoing_chromium = ci.git(source, 'rev-parse', 'HEAD')
@@ -1401,6 +1403,28 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 with self.assertRaisesRegex(ValueError, 'authenticated outgoing patch series'):
                     ci.verify_sync_v8(source, patches, incoming)
                 product_boundary.unlink()
+
+                incoming_product = ci.git(product, 'rev-parse', 'HEAD')
+                ci.git(product, 'checkout', '-q', '--detach', outgoing_product + '^')
+                ci.git(product, 'checkout', incoming_product, '--', 'apps/browser')
+                ci.git(product, 'commit', '-qm', 'upstream product inputs')
+                upstream_product = ci.git(product, 'rev-parse', 'HEAD')
+                # The accepted product inputs exist on another branch but are not ancestors yet.
+                with self.assertRaisesRegex(ValueError, 'authenticated outgoing patch series'):
+                    ci.verify_sync_v8(source, patches, incoming)
+
+                # Keep the incoming inputs in the backflow and put the accepted inputs on its second parent.
+                ci.git(product, 'merge', '--no-ff', '-s', 'ours', '-qm', 'backflow', outgoing_product)
+                backflow_product = ci.git(product, 'rev-parse', 'HEAD')
+                with self.subTest(product_revision='backflow head'):
+                    ci.verify_sync_v8(source, patches, incoming)
+                ci.git(product, 'checkout', '-q', '--detach', upstream_product)
+                ci.git(product, 'merge', '--no-ff', '-qm', 'GitHub merge of backflow PR', backflow_product)
+                self.assertEqual(ci.git(product, 'rev-parse', 'HEAD^2^2'), outgoing_product)
+                with self.subTest(product_revision='merged backflow PR'):
+                    ci.verify_sync_v8(source, patches, incoming)
+                self.assertEqual(ci.git(source, 'rev-parse', 'HEAD'), outgoing_chromium)
+                self.assertEqual(ci.git(v8, 'rev-parse', 'HEAD'), outgoing_v8)
 
                 (v8 / 'input').write_bytes(b'changed\n')
                 with self.assertRaisesRegex(ValueError, 'local V8 changes'):
