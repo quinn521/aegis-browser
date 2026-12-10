@@ -841,7 +841,10 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     private func hasRegionDependentScopes(_ view: AccessGeoSiteCache.View) -> Bool {
-        regionalRulesApply(in: .outsideMainland, view: view) || regionalRulesApply(in: .mainland, view: view)
+        if usesLinkPortalAcceleration && websiteAccelerationMode == .smart && communityRulesEnabled {
+            return true
+        }
+        return regionalRulesApply(in: .outsideMainland, view: view) || regionalRulesApply(in: .mainland, view: view)
     }
 
     private func needsNetworkRegionLookup(from origin: BrowserTab? = nil) -> Bool {
@@ -1056,8 +1059,12 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 && (geoSiteCache == nil ? overseasAccelerationEnabled : overseasSettings.selection.enabled))
     }
 
+    var supportsGlobalAccelerationMode: Bool {
+        AccessLinkChannelAdmission.canUseGlobalAccelerationMode(in: releaseChannel)
+    }
+
     var globalSelected: Bool {
-        websiteAccelerationMode == .global
+        supportsGlobalAccelerationMode && websiteAccelerationMode == .global
     }
 
     var usesLinkPortalAcceleration: Bool {
@@ -1308,14 +1315,17 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             }
             let region = activePortalRegion(view: view, useCurrentRegion: useCurrentRegion)
             guard region == .mainland, !view.overseas.remotelyPaused else { return false }
+            if let pending = view.overseas.pendingPolicy, pending.excludes(host) {
+                return true
+            }
+            if let ceiling = view.overseas.ceiling, ceiling.catalogue.excludes(host) {
+                return true
+            }
+            if let held = view.overseas.verifiedScopeWhileHeld, held.catalogue.excludes(host) {
+                return true
+            }
             if let policy = view.overseas.policy {
                 return policy.excludes(host)
-            }
-            if let ceiling = view.overseas.ceiling {
-                return ceiling.catalogue.excludes(host)
-            }
-            if let held = view.overseas.verifiedScopeWhileHeld {
-                return held.catalogue.excludes(host)
             }
             if !view.overseas.hasSavedSelection {
                 return Self.bundledOverseasCatalogue?.excludes(host) == true
@@ -1325,6 +1335,78 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         let region = activePortalRegion(view: nil, useCurrentRegion: useCurrentRegion)
         guard region == .mainland else { return false }
         return Self.bundledOverseasCatalogue?.excludes(host) == true
+    }
+
+    private func evaluatePortalDefaultMainlandRoute(
+        host: String,
+        view: AccessGeoSiteCache.View,
+        holdOnly: Bool
+    ) -> WebsiteRoute {
+        var potentiallyAffected = false
+        var unresolved = false
+        for category in AccessGeoSiteCache.Selection.mainlandCategories {
+            switch view.groups[category] {
+            case .available(let group, _):
+                if group.rules.contains(where: { $0.matches(host) }) {
+                    if !holdOnly && view.status == .ready {
+                        return .service
+                    }
+                    if view.status != .ready {
+                        potentiallyAffected = true
+                    }
+                }
+            case .expired(let group, _):
+                if group?.rules.contains(where: { $0.matches(host) }) != false {
+                    unresolved = true
+                }
+            case .withdrawn:
+                break
+            case .unavailable, nil:
+                unresolved = true
+            }
+        }
+        if potentiallyAffected || unresolved {
+            return .indeterminate
+        }
+        return .original
+    }
+
+    private func evaluatePortalDefaultOverseasRoute(
+        url: URL,
+        view: AccessGeoSiteCache.View
+    ) -> WebsiteRoute {
+        let overseas = view.overseas
+        guard !overseas.remotelyPaused,
+              let eligibleHost = AccessOverseasCatalogue.eligibleHost(url) else {
+            return .original
+        }
+        let matchesCandidate: Bool = {
+            if let policy = overseas.policy {
+                return policy.matches(url)
+            }
+            return Self.bundledOverseasCatalogue?.excludes(eligibleHost) != true
+                && AccessOverseasCatalogue.mayProject(eligibleHost, in: AccessOverseasCategory.allCases)
+        }()
+        guard matchesCandidate else {
+            return .original
+        }
+        if let held = overseas.verifiedScopeWhileHeld,
+           !held.catalogue.matches(url, scope: held.scope) {
+            return .original
+        }
+        if let pending = overseas.pendingPolicy, !pending.matches(url) {
+            return .indeterminate
+        }
+        if let ceiling = overseas.ceiling, !ceiling.catalogue.matches(url, scope: ceiling.scope) {
+            return .indeterminate
+        }
+        if overseas.policy != nil && !overseas.ready {
+            return .indeterminate
+        }
+        guard view.status == .ready else {
+            return .indeterminate
+        }
+        return .service
     }
 
     private func evaluatePortalCommunityRoute(
@@ -1427,12 +1509,55 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                     return .overseas(.categories(matched, release: version))
                 }
             }
+            // Preserve independently selected undirected legacy scopes (such as .debian)
+            // and configured smartMatch grants/holds across both regions.
             let smart = smartMatch(url, useCurrentRegion: useCurrentRegion)
-            if smart == .managed { return .service }
+            if smart == .managed {
+                return .service
+            }
+            let automaticRegion = routingRegion(useCurrent: useCurrentRegion)
+            if portalManualRegionOverride == nil,
+               view.selection?.hasUnknownRegion(automaticRegion: automaticRegion) == true {
+                if smart == .indeterminate {
+                    return .indeterminate
+                }
+                if view.selection?.mainlandEnabled == false,
+                   evaluatePortalDefaultMainlandRoute(host: host, view: view, holdOnly: true) == .indeterminate {
+                    return .indeterminate
+                }
+                if view.overseas.selection.enabled {
+                    if view.overseas.match(url) == .indeterminate {
+                        return .indeterminate
+                    }
+                } else if evaluatePortalDefaultOverseasRoute(url: url, view: view) == .indeterminate {
+                    return .indeterminate
+                }
+                return .original
+            }
+            let region = activePortalRegion(view: view, useCurrentRegion: useCurrentRegion)
+            if region == .outsideMainland {
+                // Full cross-region return-to-Mainland ("国外回流") is available on DEV / Alpha / Beta.
+                if view.selection?.mainlandEnabled == false {
+                    let defaultMainland = evaluatePortalDefaultMainlandRoute(host: host, view: view, holdOnly: false)
+                    if defaultMainland != .original {
+                        return defaultMainland
+                    }
+                }
+                return smart == .indeterminate ? .indeterminate : .original
+            }
+            if view.overseas.remotelyPaused {
+                return smart == .indeterminate ? .indeterminate : .original
+            }
             let overseas = overseasRoute(url, useCurrentRegion: useCurrentRegion)
             if overseas.match == .managed { return .overseas(overseas.grant) }
-            if smart == .indeterminate || overseas.match == .indeterminate { return .indeterminate }
-            return .original
+            if overseas.match == .indeterminate { return .indeterminate }
+            if !view.overseas.selection.enabled {
+                let defaultOverseas = evaluatePortalDefaultOverseasRoute(url: url, view: view)
+                if defaultOverseas != .original {
+                    return defaultOverseas
+                }
+            }
+            return smart == .indeterminate ? .indeterminate : .original
         }
 
         let region = activePortalRegion(view: nil, useCurrentRegion: useCurrentRegion)
@@ -1555,7 +1680,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     func selectGlobal(for tab: BrowserTab) throws {
-        guard offersWebsiteAcceleration(for: tab) else {
+        guard supportsGlobalAccelerationMode, offersWebsiteAcceleration(for: tab) else {
             throw AccessGeoSiteCache.Failure.ineligible
         }
         if let cache = geoSiteCache, var selection = cache.selection {
@@ -1966,6 +2091,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     func setWebsiteAccelerationMode(_ mode: AccessWebsiteAccelerationMode, for tab: BrowserTab) {
+        if mode == .global, !supportsGlobalAccelerationMode { return }
         guard offersWebsiteAcceleration(for: tab), websiteAccelerationMode != mode else { return }
         if let geoSiteCache {
             guard var selection = geoSiteCache.selection else { return }
@@ -2459,7 +2585,8 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
            authorizationStillValid(operation, tab: tab) { return .service }
         if explicitDirect.contains(key) || intents[key] == .off {
             // Legacy .off still permits an independently authorized recovery group.
-            if accelerationAllowed(for: key), (websiteAccelerationMode == .smart || websiteAccelerationMode == .global) {
+            if accelerationAllowed(for: key),
+               (websiteAccelerationMode == .smart || (websiteAccelerationMode == .global && supportsGlobalAccelerationMode)) {
                 return legacyRouteIntent(tab: tab, key: key) == .on ? .legacy : .original
             }
             return .legacy
@@ -2469,7 +2596,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             return .landing(landing)
         }
         guard accelerationAllowed(for: key) else { return .legacy }
-        if websiteAccelerationMode == .global {
+        if websiteAccelerationMode == .global, supportsGlobalAccelerationMode {
             return .service
         }
         if websiteAccelerationMode == .smart, let portal = linkPortalSession, portal.isAdmitted {
