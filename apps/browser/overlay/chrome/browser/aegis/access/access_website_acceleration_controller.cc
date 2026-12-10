@@ -901,7 +901,7 @@ void AccessWebsiteAccelerationController::StartAutomaticRegionLookupIfNeeded(
         trigger: "Enabling Automatic Website Acceleration with 'Follow current network' or clicking Re-detect."
         data: "Direct HTTPS GET without cookies, account identifiers, or browsing history."
         destination: OTHER
-        destination_other: "ip.gcsa.com (or ip.erjinyi.com on DEV/Alpha)"
+        destination_other: "ip.gcsa.com or ip.erjinyi.com on DEV/Alpha"
       }
       policy {
         cookies_allowed: NO
