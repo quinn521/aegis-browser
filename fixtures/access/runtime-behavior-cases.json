@@ -230,7 +230,7 @@
     {
       "id": "RB18-global-unauthenticated-fail-closed",
       "category": "global_unauthenticated_fail_closed",
-      "channel": "beta",
+      "channel": "alpha",
       "profileScope": "ordinary",
       "site": "ordinary.example.test",
       "binding": { "contractVersion": 1, "coreId": "xray", "intent": "proxy" },
@@ -260,10 +260,10 @@
       "profileScope": "ordinary",
       "site": "custom-override.example.test",
       "binding": { "contractVersion": 1, "coreId": "xray", "intent": "direct" },
-      "authorization": "beta_build_with_persisted_category_and_custom_rule_prefs",
-      "expectedSelection": "hide_ui_and_ignore_persisted_categories_and_custom_import_enforcing_whole_set_community_and_gcsa",
+      "authorization": "beta_build_with_persisted_global_category_and_custom_rule_prefs",
+      "expectedSelection": "hide_ui_and_ignore_persisted_global_categories_and_custom_import_enforcing_whole_set_community_and_gcsa",
       "dispatchGate": "immediate_native_when_gcsa_or_community_direct",
-      "revocationAction": "reject_category_and_custom_import_mutations_outside_dev_alpha",
+      "revocationAction": "reject_global_category_and_custom_import_mutations_outside_dev_alpha",
       "expectedOriginReceipt": "direct_egress_only"
     }
   ]

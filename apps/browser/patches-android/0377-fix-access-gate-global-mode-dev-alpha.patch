@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aegis Authors <noreply@gcsa.com>
+Date: Thu, 10 Dec 2026 12:40:42 +0800
+Subject: [PATCH] fix(access): gate global mode to dev/alpha
+
+---
+ .../aegis/access/access_build_channel.cc      |  7 ++++++
+ .../aegis/access/access_build_channel.h       |  1 +
+ .../browser/resources/aegis/account_proxy.js  | 13 +++++++++-
+ .../aegis_access/access_options_capability.h  | 10 ++++++++
+ .../access_options_capability_test.cc         |  4 +++-
+ .../access_website_acceleration_mode.cc       | 13 +++++++---
+ .../access_website_acceleration_mode.h        |  9 ++++---
+ .../access_website_acceleration_mode_test.cc  | 24 +++++++++++++++++++
+ 8 files changed, 73 insertions(+), 8 deletions(-)
+
+diff --git a/chrome/browser/aegis/access/access_build_channel.cc b/chrome/browser/aegis/access/access_build_channel.cc
+index 824956fbc71af42d3e3a8df089595b69f4ceccd1..98412534ea77a43e66eb82e9450175bca327f8b2 100644
+--- a/chrome/browser/aegis/access/access_build_channel.cc
++++ b/chrome/browser/aegis/access/access_build_channel.cc
+@@ -105,6 +105,13 @@ bool CanUseAutomaticCategoriesAndCustomRulesForCurrentBuild() {
+       BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
+ }
+ 
++bool CanUseGlobalAccelerationModeForCurrentBuild() {
++  return CanUseAccountAccelerationForCurrentBuild() &&
++         aegis_access::CanUseGlobalAccelerationMode(
++             AccessBuildIdentityForCurrentBuild(),
++             BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED));
++}
++
+ ScopedDisallowFixedHttpsProxyForTesting::
+     ScopedDisallowFixedHttpsProxyForTesting() {
+   g_fixed_https_denied_for_testing.fetch_add(1, std::memory_order_relaxed);
+diff --git a/chrome/browser/aegis/access/access_build_channel.h b/chrome/browser/aegis/access/access_build_channel.h
+index c2ce8165b716f80b72ee1a083db280a42bf3dae2..9f6168bc7f63cb702966e06d7f373db12c97db0d 100644
+--- a/chrome/browser/aegis/access/access_build_channel.h
++++ b/chrome/browser/aegis/access/access_build_channel.h
+@@ -14,6 +14,7 @@ bool CanUseAccessOptionsForCurrentBuild(aegis_access::AccessOptionsOperation ope
+ bool CanUseFixedHttpsProxyForCurrentBuild();
+ bool CanUseAccountAccelerationForCurrentBuild();
+ bool CanUseAutomaticCategoriesAndCustomRulesForCurrentBuild();
++bool CanUseGlobalAccelerationModeForCurrentBuild();
+ aegis_access::ChannelNamespace AccessChannelForCurrentBuild();
+ aegis_access::ChannelNamespace BundledAccessTestChannel();
+ const char* LocalAccessIdentityChannel(aegis_access::ChannelNamespace channel);
+diff --git a/chrome/browser/resources/aegis/account_proxy.js b/chrome/browser/resources/aegis/account_proxy.js
+index 263069dc2a1ef70375a8ab63eef7db4378a1b265..60f8707e7c9da9cfa1f0d9a7be237c3d0f9d4eca 100644
+--- a/chrome/browser/resources/aegis/account_proxy.js
++++ b/chrome/browser/resources/aegis/account_proxy.js
+@@ -375,7 +375,18 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+   }
+ 
+   function paint(state) {
+-    const mode = state.mode === "global" || state.mode === "auto" ? state.mode : "manual";
++    const globalAdmitted = state.globalModeAdmitted !== false &&
++      (state.globalModeAdmitted === true || state.devAlphaExtensions !== false);
++    const expectedOptions = globalAdmitted
++      ? [manualOption, autoOption, globalOption]
++      : [manualOption, autoOption];
++    if (modes.options.length !== expectedOptions.length ||
++        modes.options.some((opt, idx) => opt !== expectedOptions[idx])) {
++      modes.replaceChildren(...expectedOptions);
++    }
++    const mode = (state.mode === "global" && globalAdmitted) || state.mode === "auto"
++      ? state.mode
++      : "manual";
+     const autoSupported = state.automaticSupported !== false;
+     autoOption.disabled = !autoSupported;
+     autoOption.text = autoSupported
+diff --git a/components/aegis_access/access_options_capability.h b/components/aegis_access/access_options_capability.h
+index 921b121466f1670c2b5dde906604279227932a19..12a9c92a8d8018147cbf410eccda337cc79f0498 100644
+--- a/components/aegis_access/access_options_capability.h
++++ b/components/aegis_access/access_options_capability.h
+@@ -140,5 +140,15 @@ inline bool CanUseAutomaticCategoriesAndCustomRules(
+   return identity.channel == ChannelNamespace::kDev ||
+          identity.channel == ChannelNamespace::kAlpha;
+ }
++
++// Global ("全部使用代理") acceleration mode is restricted strictly to DEV and
++// Alpha builds across macOS, iOS, and Android; Beta and Stable/Release builds
++// hide the entry and unconditionally fall back to Manual mode.
++inline bool CanUseGlobalAccelerationMode(
++    const AccessBuildIdentity& identity,
++    bool dev_local_node_allowed) {
++  return CanUseAutomaticCategoriesAndCustomRules(identity,
++                                                 dev_local_node_allowed);
++}
+ }  // namespace aegis_access
+ #endif
+diff --git a/components/aegis_access/access_options_capability_test.cc b/components/aegis_access/access_options_capability_test.cc
+index b248eb76a3c3aae21c5875cac38c42324f3307a2..03931d02859fc57dca17382d6e08c2ebb8bed2f4 100644
+--- a/components/aegis_access/access_options_capability_test.cc
++++ b/components/aegis_access/access_options_capability_test.cc
+@@ -85,7 +85,9 @@ int main() {
+             assert(CanUseAutomaticCategoriesAndCustomRules(identity,
+                                                            dev_local_allowed) ==
+                    dev_alpha_extensions_expected);
+-            ++checks;
++            assert(CanUseGlobalAccelerationMode(identity, dev_local_allowed) ==
++                   dev_alpha_extensions_expected);
++            checks += 2;
+           }
+           if (product == AccessProductChannel::kUnknown) {
+             const auto expected = browser == BrowserReleaseChannel::kUnknown &&
+diff --git a/components/aegis_access/access_website_acceleration_mode.cc b/components/aegis_access/access_website_acceleration_mode.cc
+index ed2fa9e087c8a2e4c8a1feaf5002a8ce4212be1c..1d62d3326cb3b33071d18c833eaec96b973e1003 100644
+--- a/components/aegis_access/access_website_acceleration_mode.cc
++++ b/components/aegis_access/access_website_acceleration_mode.cc
+@@ -195,10 +195,15 @@ std::string_view WebsiteSiteRouteChoiceToString(WebsiteSiteRouteChoice choice) {
+ WebsiteAccelerationMode EffectiveWebsiteAccelerationMode(
+     WebsiteAccelerationMode configured_mode,
+     bool is_off_the_record,
+-    bool account_acceleration_admitted) {
++    bool account_acceleration_admitted,
++    bool global_mode_admitted) {
+   if (is_off_the_record || !account_acceleration_admitted) {
+     return WebsiteAccelerationMode::kManual;
+   }
++  if (configured_mode == WebsiteAccelerationMode::kGlobal &&
++      !global_mode_admitted) {
++    return WebsiteAccelerationMode::kManual;
++  }
+   return configured_mode;
+ }
+ 
+@@ -212,9 +217,11 @@ GlobalModeEvaluation EvaluateWebsiteGlobalMode(
+     bool catalog_has_nodes,
+     bool core_preparing,
+     bool core_ready,
+-    bool catalog_failed) {
++    bool catalog_failed,
++    bool global_mode_admitted) {
+   const auto effective = EffectiveWebsiteAccelerationMode(
+-      configured_mode, is_off_the_record, account_acceleration_admitted);
++      configured_mode, is_off_the_record, account_acceleration_admitted,
++      global_mode_admitted);
+   if (effective != WebsiteAccelerationMode::kGlobal) {
+     return GlobalModeEvaluation{
+         .effective_mode = effective,
+diff --git a/components/aegis_access/access_website_acceleration_mode.h b/components/aegis_access/access_website_acceleration_mode.h
+index a1267f12b47e6640a15b4b3418c9a13932ccce83..f6ed2929698f14c4e14c31eb6687d788e7889ce1 100644
+--- a/components/aegis_access/access_website_acceleration_mode.h
++++ b/components/aegis_access/access_website_acceleration_mode.h
+@@ -55,11 +55,13 @@ std::optional<WebsiteSiteRouteChoice> ParseWebsiteSiteRouteChoice(
+ std::string_view WebsiteSiteRouteChoiceToString(WebsiteSiteRouteChoice choice);
+ 
+ // Resolves effective mode: Private/OTR profiles and builds outside the Beta
+-// rollout gate always resolve to kManual without mutating regular prefs.
++// rollout gate always resolve to kManual without mutating regular prefs;
++// Global mode additionally requires `global_mode_admitted` (DEV / Alpha only).
+ WebsiteAccelerationMode EffectiveWebsiteAccelerationMode(
+     WebsiteAccelerationMode configured_mode,
+     bool is_off_the_record,
+-    bool account_acceleration_admitted);
++    bool account_acceleration_admitted,
++    bool global_mode_admitted = true);
+ 
+ // Evaluates Global mode availability and fail-closed partition-config posture.
+ GlobalModeEvaluation EvaluateWebsiteGlobalMode(
+@@ -72,7 +74,8 @@ GlobalModeEvaluation EvaluateWebsiteGlobalMode(
+     bool catalog_has_nodes,
+     bool core_preparing,
+     bool core_ready,
+-    bool catalog_failed = false);
++    bool catalog_failed = false,
++    bool global_mode_admitted = true);
+ 
+ // Returns true for hosts that must ALWAYS bypass Global mode proxy routing:
+ // - The configured Aegis Link portal domain and its subdomains
+diff --git a/components/aegis_access/access_website_acceleration_mode_test.cc b/components/aegis_access/access_website_acceleration_mode_test.cc
+index 75cf97fcd6385e900edc9070c7947b5551152646..14ca693ce5b262a66999c566bb1d6ed13463b76c 100644
+--- a/components/aegis_access/access_website_acceleration_mode_test.cc
++++ b/components/aegis_access/access_website_acceleration_mode_test.cc
+@@ -64,6 +64,20 @@ void TestModeParsingAndPrivateIsolation() {
+                                            /*account_acceleration_admitted=*/false) ==
+               WebsiteAccelerationMode::kManual,
+           "unadmitted build must resolve to Manual");
++  // Beta builds (global_mode_admitted = false) unconditionally downgrade stored
++  // Global mode to Manual while keeping Automatic mode admitted.
++  Require(EffectiveWebsiteAccelerationMode(WebsiteAccelerationMode::kGlobal,
++                                           /*is_off_the_record=*/false,
++                                           /*account_acceleration_admitted=*/true,
++                                           /*global_mode_admitted=*/false) ==
++              WebsiteAccelerationMode::kManual,
++          "Beta build must downgrade stored Global mode to Manual");
++  Require(EffectiveWebsiteAccelerationMode(WebsiteAccelerationMode::kAutomatic,
++                                           /*is_off_the_record=*/false,
++                                           /*account_acceleration_admitted=*/true,
++                                           /*global_mode_admitted=*/false) ==
++              WebsiteAccelerationMode::kAutomatic,
++          "Beta build must keep Automatic mode admitted");
+ }
+ 
+ void TestGlobalFailClosedAndEnterprisePrecedence() {
+@@ -130,6 +144,16 @@ void TestGlobalFailClosedAndEnterprisePrecedence() {
+   Require(!ready.fail_closed && !ready.offer_switch_to_manual &&
+               ready.install_partition_config,
+           "healthy global mode installs live partition config");
++
++  // Beta build ignores stored Global mode completely (not fail-closed, no partition config).
++  const auto beta_global = EvaluateWebsiteGlobalMode(
++      WebsiteAccelerationMode::kGlobal, false, true, false, true, false, true,
++      false, /*core_ready=*/true, /*catalog_failed=*/false,
++      /*global_mode_admitted=*/false);
++  Require(beta_global.effective_mode == WebsiteAccelerationMode::kManual &&
++              beta_global.availability == GlobalModeAvailability::kNotGlobal &&
++              !beta_global.fail_closed && !beta_global.install_partition_config,
++          "Beta build must downgrade Global evaluation to kNotGlobal/kManual");
+ }
+ 
+ void TestMandatoryGlobalBypasses() {
+-- 
+2.54.0 (Apple Git-157)
+
