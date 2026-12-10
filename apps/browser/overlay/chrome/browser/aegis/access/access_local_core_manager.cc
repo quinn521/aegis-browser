@@ -380,8 +380,26 @@ const base::DictValue* SelectedOutbound(const base::DictValue& node) {
   const auto* protocol = outbound.FindString("protocol");
   const auto* transport = outbound.FindStringByDottedPath("streamSettings.network");
   const auto* security = outbound.FindStringByDottedPath("streamSettings.security");
-  return protocol && *protocol == "vless" && transport && *transport == "tcp" &&
-                 security && *security == "reality" ? &outbound : nullptr;
+  if (!protocol || !transport || !security) {
+    return nullptr;
+  }
+  if (*protocol == "vless" && *transport == "tcp" && *security == "reality") {
+    return &outbound;
+  }
+  const bool tls_insecure =
+      outbound.FindBoolByDottedPath("streamSettings.tlsSettings.allowInsecure")
+          .value_or(false);
+  if (tls_insecure) {
+    return nullptr;
+  }
+  if (*protocol == "hysteria" && *transport == "hysteria" &&
+      *security == "tls") {
+    return &outbound;
+  }
+  if (*protocol == "vless" && *transport == "xhttp" && *security == "tls") {
+    return &outbound;
+  }
+  return nullptr;
 }
 
 }  // namespace

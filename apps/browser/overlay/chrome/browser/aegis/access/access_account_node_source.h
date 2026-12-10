@@ -33,6 +33,7 @@
 #include "components/aegis_access/access_android_loopback_lease.h"
 #include "components/aegis_access/access_route_types.h"
 #include "net/base/auth.h"
+#include "net/base/network_change_notifier.h"
 
 class Profile;
 
@@ -49,8 +50,10 @@ class AccessCoreLogStore
 using AccessLocalCoreReady = AccessAndroidLoopbackReady;
 #endif
 
-class AccessAccountNodeSource : public base::SupportsUserData::Data,
-                                public base::PowerSuspendObserver {
+class AccessAccountNodeSource
+    : public base::SupportsUserData::Data,
+      public base::PowerSuspendObserver,
+      public net::NetworkChangeNotifier::NetworkChangeObserver {
  public:
   using BootTimeClock = base::RepeatingCallback<base::TimeDelta()>;
   class CoreAdapter {
@@ -143,11 +146,26 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
   void VerifyActiveCore(
       base::OnceCallback<void(AccessLocalCoreReady)> completion);
 
+  // Signals that an accelerated navigation matched high-bandwidth video traffic
+  // (e.g. Community VIDEO category), allowing congestion-triggered trial of
+  // Tier 2 Hysteria2 when UDP is not marked throttled in the current network.
+  void NotifyHighBandwidthVideoDemand();
+
   void SetCoreFactoryForTesting(CoreFactory factory);
   void SetHealthIntervalsForTesting(base::TimeDelta steady_interval,
                                     base::TimeDelta retry_interval);
   void SetLoopbackLeaseForTesting(base::TimeDelta lease);
   void SetBootTimeClockForTesting(BootTimeClock clock);
+  void SetProbeLatencyOverrideForTesting(std::optional<uint32_t> latency_ms);
+  bool udp_throttled_in_current_network_for_testing() const {
+    return scheduler_.udp_throttled_in_current_network();
+  }
+  std::optional<aegis_access::PortalNodeTier> active_tier_for_testing() const {
+    return scheduler_.active_node()
+               ? std::optional<aegis_access::PortalNodeTier>(
+                     scheduler_.active_node()->tier)
+               : std::nullopt;
+  }
   aegis_access::AndroidLoopbackLeaseStage
   loopback_lease_stage_for_testing() const;
   void ApplyCatalogSnapshotForTesting(
@@ -162,6 +180,10 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
 
   // base::PowerSuspendObserver:
   void OnResume() override;
+
+  // net::NetworkChangeNotifier::NetworkChangeObserver:
+  void OnNetworkChanged(
+      net::NetworkChangeNotifier::ConnectionType type) override;
 
   base::TimeDelta CurrentBootTime() const;
   bool ReconcileLeaseAfterSuspendOrClockAdvance();
@@ -297,6 +319,8 @@ class AccessAccountNodeSource : public base::SupportsUserData::Data,
   base::TimeDelta loopback_lease_duration_ = base::Hours(6);
   base::TimeDelta lease_renewal_boottime_deadline_;
   base::TimeDelta lease_expiry_boottime_deadline_;
+  base::TimeTicks health_probe_started_at_;
+  std::optional<uint32_t> probe_latency_override_for_testing_;
   base::OneShotTimer health_timer_;
   base::OneShotTimer lease_renewal_timer_;
 
