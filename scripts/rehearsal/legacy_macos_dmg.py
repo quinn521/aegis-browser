@@ -19,7 +19,7 @@ from browser import BrowserError, launch
 from fixture import API_HOST, ASSET_HOST, Fixture, now, serve, sha256
 from package import (
     APP, BUNDLE, CHROMIUM, EXECUTABLE, IMAGE_NAME, OLD_LENGTH, OLD_PRODUCT, OLD_SHA, PRODUCT,
-    RehearsalError, Tools, create_dmg, fetch_old, require, stamp, verify_app,
+    RehearsalError, Tools, create_dmg, fetch_old, payload, require, stamp, verify_app,
 )
 
 ABOUT = "chrome://settings/help"
