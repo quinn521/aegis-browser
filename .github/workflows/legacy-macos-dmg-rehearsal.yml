@@ -1,0 +1,32 @@
+name: Legacy macOS DMG rehearsal
+
+on:
+  push:
+    branches: [feat/macos-legacy-dmg-ci-rehearsal]
+
+permissions:
+  contents: read
+
+jobs:
+  rehearsal:
+    if: github.event.repository.fork == true && github.event.repository.private == false
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Rehearse the legacy download and private replacement
+        id: rehearsal
+        timeout-minutes: 10
+        run: python3 -E -B scripts/rehearsal/legacy_macos_dmg.py
+      - name: Upload receipts and filtered diagnostics
+        if: ${{ always() && steps.rehearsal.outputs.receipts != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: legacy-macos-dmg-rehearsal
+          path: |
+            ${{ steps.rehearsal.outputs.receipts }}/receipt.json
+            ${{ steps.rehearsal.outputs.receipts }}/requests.jsonl
+          if-no-files-found: error
+          retention-days: 3
