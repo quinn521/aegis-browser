@@ -683,3 +683,4 @@
 0683-use-numeric-collection-revisions.patch
 0684-fix-windows-installer-build-compatibility.patch
 0685-backflow-desktop-access-account-and-routing.patch
+0686-backflow-webui-capacity-and-build-fixes.patch

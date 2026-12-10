@@ -370,3 +370,4 @@
 0369-reject-missing-android-package-version.patch
 0370-use-chromium-engine-version-on-android.patch
 0371-backflow-android-access-options-and-account.patch
+0372-backflow-webui-capacity-and-build-fixes.patch
