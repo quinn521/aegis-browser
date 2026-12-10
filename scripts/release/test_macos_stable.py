@@ -109,6 +109,8 @@ class StableChannelTests(unittest.TestCase):
     def test_stable_app_contains_product_notices_before_signing(self):
         public_key = base64.b64encode(bytes(32)).decode()
         info = {'AegisProductVersion': VERSION, 'CFBundleVersion': pkg.sparkle.bundle_version(VERSION),
+                'CFBundleShortVersionString': pkg.sparkle.short_version(VERSION),
+                'AegisChromiumVersion': '158.0.8127.89',
                 'SUPublicEDKey': public_key, 'SURequireSignedFeed': True, 'SUVerifyUpdateBeforeExtraction': True}
         env = {'GITHUB_SHA': SOURCE, 'AEGIS_APPLE_TEAM_ID': 'A' * 10,
                'AEGIS_MACOS_DEVELOPER_ID': 'fixture identity', 'AEGIS_MACOS_SIGNING_KEYCHAIN': 'fixture keychain'}
@@ -155,9 +157,53 @@ class StableChannelTests(unittest.TestCase):
                     self.assertFalse((root / label).exists())
                 sign.assert_called_once()
 
+    def test_ad_hoc_stamps_marketing_version_before_signing(self):
+        info = {'AegisProductVersion': VERSION, 'CFBundleShortVersionString': '158.0.8127.89',
+                'CFBundleVersion': '8127.89'}
+        env = {'GITHUB_SHA': SOURCE, 'AEGIS_MACOS_DEVELOPER_ID': '',
+               'AEGIS_MACOS_DEVELOPER_ID_P12_BASE64': '', 'AEGIS_MACOS_SIGNING_KEYCHAIN': ''}
+
+        def command(*args):
+            if args[:4] == ('git', '-C', pkg.ROOT, 'rev-parse'):
+                return SOURCE
+            if args[:4] == ('git', '-C', pkg.ROOT, 'status'):
+                return ''
+            if args[:4] == ('ditto', '-x', '-k', archive):
+                app_contents = args[4] / 'Aegis Browser.app/Contents'
+                app_contents.mkdir(parents=True)
+                (app_contents / 'Info.plist').write_bytes(plistlib.dumps(info))
+            if Path(args[0]).name == 'hdiutil':
+                Path(args[-1]).write_bytes(b'ad-hoc')
+            return ''
+
+        def sign_plan(app, identity, *_):
+            self.assertEqual(identity, '-')
+            stamped = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
+            self.assertEqual(stamped['CFBundleShortVersionString'], '0.8.0')
+            self.assertEqual(stamped['CFBundleVersion'], pkg.sparkle.bundle_version(VERSION))
+            self.assertEqual(stamped['AegisChromiumVersion'], '158.0.8127.89')
+            self.assertNotIn('SUPublicEDKey', stamped)
+            return []
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / 'unsigned.zip'
+            with (patch.dict(os.environ, env), patch.object(pkg, 'check_inputs', return_value=archive),
+                  patch.object(pkg, 'run', side_effect=command),
+                  patch.object(pkg.packager, 'sign_plan', side_effect=sign_plan)):
+                dmg = pkg.stage_ad_hoc(root, root / 'output', VERSION)
+            self.assertEqual(dmg.read_bytes(), b'ad-hoc')
+            receipt = json.loads((root / 'output/ad-hoc.json').read_text())
+            self.assertEqual(receipt['identity'], '-')
+            self.assertFalse(receipt['developerId'])
+
     def test_stable_package_seals_helpers_xray_manifest_before_signing_framework(self):
         public_key = base64.b64encode(bytes(32)).decode()
+        chromium_version = (Path(pkg.ROOT) / 'apps/browser/CHROMIUM_VERSION').read_text().strip()
+        framework_version = Path('Contents/Frameworks/Aegis Browser Framework.framework/Versions') / chromium_version
         info = {'AegisProductVersion': VERSION, 'CFBundleVersion': pkg.sparkle.bundle_version(VERSION),
+                'CFBundleShortVersionString': pkg.sparkle.short_version(VERSION),
+                pkg.sparkle.CHROMIUM_KEY: chromium_version,
                 'SUPublicEDKey': public_key, 'SURequireSignedFeed': True, 'SUVerifyUpdateBeforeExtraction': True}
         unsigned_xray = b'\xcf\xfa\xed\xfe' + bytes(28) + b'stable-xray-core'
         source_sha = hashlib.sha256(unsigned_xray).hexdigest()
@@ -194,7 +240,7 @@ class StableChannelTests(unittest.TestCase):
                     return ''
                 if args[:4] == ('ditto', '-x', '-k', archive):
                     staged = Path(args[4]) / 'Aegis Browser.app'
-                    ver = staged / 'Contents/Frameworks/Aegis Browser Framework.framework/Versions/158.0.8127.89'
+                    ver = staged / framework_version
                     (ver / 'Helpers').mkdir(parents=True)
                     (ver / 'Resources').mkdir(parents=True)
                     (staged / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
@@ -215,7 +261,7 @@ class StableChannelTests(unittest.TestCase):
                         target.write_bytes(header + lc_sig + body + superblob)
                         observed['signed_sha'] = hashlib.sha256(target.read_bytes()).hexdigest()
                     elif target.name.endswith('.framework'):
-                        manifest_path = target / 'Versions/158.0.8127.89/Resources/AegisAccessCore/core-manifest.json'
+                        manifest_path = target / 'Versions' / chromium_version / 'Resources/AegisAccessCore/core-manifest.json'
                         observed['manifest'] = json.loads(manifest_path.read_text('utf-8'))
                 if Path(args[0]).name == 'hdiutil':
                     Path(args[-1]).write_bytes(b'dmg')
@@ -242,7 +288,7 @@ class StableChannelTests(unittest.TestCase):
                     return ''
                 if args[:4] == ('ditto', '-x', '-k', archive):
                     staged = Path(args[4]) / 'Aegis Browser.app'
-                    ver = staged / 'Contents/Frameworks/Aegis Browser Framework.framework/Versions/158.0.8127.89'
+                    ver = staged / framework_version
                     (ver / 'Helpers').mkdir(parents=True)
                     (ver / 'Resources/AegisAccessCore').mkdir(parents=True)
                     (staged / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))

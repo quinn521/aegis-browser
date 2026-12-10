@@ -65,6 +65,16 @@
 | Windows账户、本地核心与诊断分享 | 未移植 | 源码接入 | 未移植 | 未移植 |
 | Mac内部Access Options | 源码接入 | 未移植 | 未移植 | 未移植 |
 | 桌面地址栏权限与焦点恢复 | 源码接入 | 源码接入 | 未移植 | 未移植 |
+| Mac 站点内容语言与重定向范围 | 源码接入 | 未移植 | 部分 | 部分 |
+| Android 网页信息中的站点内容语言 | 部分 | 未移植 | 源码接入 | 部分 |
+| Mac 精确主机指纹防护例外 | 源码接入 | 未移植 | 未移植 | 未移植 |
+| Mac 跨站存储隔离 | 源码接入 | 未移植 | 未移植 | 未移植 |
+| Mac 网页电池信息保护 | 源码接入 | 未移植 | 未移植 | 未移植 |
+| Mac 严格站点代理与预连接隔离 | 源码接入 | 未移植 | 未移植 | 未移植 |
+| 桌面盾牌风险和站点防护开关 | 源码接入 | 源码接入 | 未移植 | 部分 |
+| Windows 订阅节点、本站分流与登录入口 | 未移植 | 源码接入 | 未移植 | 未移植 |
+| 桌面原生设置、下载入口与返回行为 | 源码接入 | 源码接入 | 未移植 | 未移植 |
+| 桌面内置页地址、图标和产品标识 | 源码接入 | 源码接入 | 未移植 | 未移植 |
 | Android Access Options 渠道准入 | 未移植 | 未移植 | 源码接入 | 未移植 |
 
 ## iOS 范围与依据
@@ -525,11 +535,91 @@ iOS 模拟器证据：[docs/audit/site-enhancement-markdown-2026-10-13.zh-CN.md]
 
 本项未完成本轮运行验收。
 
+### Mac 站点内容语言与重定向范围
+
+`mac-site-content-language` — 本端有独立的网站设置入口，适用范围和验收按该端实现核对。
+
+源码：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json) · [apps/ios/BrowserKit/BrowserPreferences.swift](../apps/ios/BrowserKit/BrowserPreferences.swift)
+
+本项未完成本轮运行验收。
+
+### Android 网页信息中的站点内容语言
+
+`android-site-content-language` — 本端有独立的网站设置入口，适用范围和验收按该端实现核对。
+
+源码：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json) · [apps/ios/BrowserKit/BrowserPreferences.swift](../apps/ios/BrowserKit/BrowserPreferences.swift)
+
+本项未完成本轮运行验收。
+
+### Mac 精确主机指纹防护例外
+
+`mac-site-fingerprint-exceptions` — 此项合同限定于 macOS，本端没有登记同一实现。
+
+源码：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+本项未完成本轮运行验收。
+
+### Mac 跨站存储隔离
+
+`mac-storage-partition` — 此项合同限定于 macOS，本端没有登记同一实现。
+
+源码：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+本项未完成本轮运行验收。
+
+### Mac 网页电池信息保护
+
+`mac-web-battery` — 此项合同限定于 macOS，本端没有登记同一实现。
+
+源码：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+本项未完成本轮运行验收。
+
+### Mac 严格站点代理与预连接隔离
+
+`mac-strict-site-proxy` — 此项合同限定于 macOS，本端没有登记同一实现。
+
+源码：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+本项未完成本轮运行验收。
+
+### 桌面盾牌风险和站点防护开关
+
+`desktop-shield-site-protection` — 本端有独立的网站设置入口，适用范围和验收按该端实现核对。
+
+源码：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json) · [apps/ios/AegisApp/WebsiteEnhancementsView.swift](../apps/ios/AegisApp/WebsiteEnhancementsView.swift)
+
+本项未完成本轮运行验收。
+
+### Windows 订阅节点、本站分流与登录入口
+
+`windows-subscription-route` — 此项合同限定于 Windows，本端没有登记同一实现。
+
+源码：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+本项未完成本轮运行验收。
+
+### 桌面原生设置、下载入口与返回行为
+
+`desktop-settings-navigation` — 此项合同限定于 macOS / Windows，本端没有登记同一实现。
+
+源码：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+本项未完成本轮运行验收。
+
+### 桌面内置页地址、图标和产品标识
+
+`desktop-internal-address-branding` — 此项合同限定于 macOS / Windows，本端没有登记同一实现。
+
+源码：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+本项未完成本轮运行验收。
+
 ### Android Access Options 渠道准入
 
 `android-access-options-admission` — 此项跟踪 Android 普通 APK 的渠道准入。
 
-源码：[apps/browser/patches-android/0363-open-android-access-options-from-trusted-tab.patch](../apps/browser/patches-android/0363-open-android-access-options-from-trusted-tab.patch)
+源码：[apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch](../apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch)
 
 本项未完成本轮运行验收。
 

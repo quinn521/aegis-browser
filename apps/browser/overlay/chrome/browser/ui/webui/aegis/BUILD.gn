@@ -72,6 +72,21 @@ if (!is_android) {
     ]
   }
 
+  # 菜单负责打开标签，登录回执和密码管理继续由独立的登录流程处理。
+  source_set("link_login_tab") {
+    sources = [
+      "link_login_tab.cc",
+      "link_login_tab.h",
+    ]
+    deps = [
+      ":link_browser_login",
+      "//chrome/browser/profiles:profile",
+      "//chrome/browser/ui/browser_window",
+      "//chrome/browser/ui/tabs:tab_strip",
+      "//content/public/browser",
+    ]
+  }
+
   source_set("link_first_run_choice") {
     sources = [
       "link_first_run_choice.cc",
@@ -256,6 +271,8 @@ source_set("aegis") {
       "aegis_gesture_handler.h",
     ]
     deps += [
+      "//services/network/public/cpp",
+      "//net",
       "//chrome/browser/aegis:gesture_core",
       "//chrome/browser/ui/webui/aegis_agent:impl",
       "//components/download/public/common:public",
