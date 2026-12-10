@@ -373,13 +373,13 @@ def interrupt(signum, _frame):
 
 def main():
     require(sys.platform == "darwin" and platform.machine() == "arm64"
-            and platform.mac_ver()[0].split(".")[0] == "15"
+            and platform.mac_ver()[0].split(".")[0] in ("15", "26")
             and os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and os.environ.get("RUNNER_ARCH") == "ARM64"
             and os.environ.get("GITHUB_EVENT_NAME") == "push"
             and os.environ.get("GITHUB_REF") == "refs/heads/feat/macos-legacy-dmg-ci-rehearsal",
-            "Requires the dedicated push workflow on a GitHub-hosted macOS 15 arm64 runner")
+            "Requires the dedicated push workflow on a GitHub-hosted macOS 15 or 26 arm64 runner")
     os.umask(0o077)
     runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     require(runner_temp.is_dir() and runner_temp.stat().st_uid == os.getuid(), "Invalid runner temporary directory")
