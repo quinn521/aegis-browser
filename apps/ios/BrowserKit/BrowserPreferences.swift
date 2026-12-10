@@ -313,6 +313,7 @@ public struct SiteEnvironmentCity: Identifiable, Sendable {
     public func pageScript(host: String) -> String {
         """
         (() => {
+          "use strict";
           const host = \(js(host));
           if (location.hostname !== host) return;
           const tz = \(js(timeZone));
@@ -323,12 +324,14 @@ public struct SiteEnvironmentCity: Identifiable, Sendable {
           define(Navigator.prototype, "language", lang);
           define(Navigator.prototype, "languages", Object.freeze([lang]));
           const OriginalFormat = Intl.DateTimeFormat;
-          const readParts = (date) => {
+          const timeValue = Function.prototype.call.bind(Date.prototype.getTime);
+          const originalToString = Date.prototype.toString;
+          const readParts = (timestamp) => {
             const parts = Object.fromEntries(new OriginalFormat("en-US", {
               timeZone: tz, hourCycle: "h23", weekday: "short",
               year: "numeric", month: "2-digit", day: "2-digit",
               hour: "2-digit", minute: "2-digit", second: "2-digit"
-            }).formatToParts(date).map((part) => [part.type, part.value]));
+            }).formatToParts(timestamp).map((part) => [part.type, part.value]));
             let hour = Number(parts.hour);
             if (hour === 24) hour = 0;
             return {
@@ -336,10 +339,9 @@ public struct SiteEnvironmentCity: Identifiable, Sendable {
               hour, minute: Number(parts.minute), second: Number(parts.second), weekday: parts.weekday
             };
           };
-          const zoneOffset = (date) => {
-            const local = readParts(date);
+          const zoneOffset = (timestamp, local = readParts(timestamp)) => {
             const asUTC = Date.UTC(local.year, local.month, local.day, local.hour, local.minute, local.second);
-            return Math.round((date.getTime() - asUTC) / 60000);
+            return Math.round((timestamp - asUTC) / 60000);
           };
           const wrapped = function(locales, options) {
             const next = Object.assign({}, options);
@@ -352,15 +354,21 @@ public struct SiteEnvironmentCity: Identifiable, Sendable {
           const weekdays = {Sun:0, Mon:1, Tue:2, Wed:3, Thu:4, Fri:5, Sat:6};
           const months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
           const pad = (value) => String(value).padStart(2, "0");
-          Date.prototype.getFullYear = function() { return readParts(this).year; };
-          Date.prototype.getMonth = function() { return readParts(this).month; };
-          Date.prototype.getDate = function() { return readParts(this).day; };
-          Date.prototype.getDay = function() { return weekdays[readParts(this).weekday]; };
-          Date.prototype.getHours = function() { return readParts(this).hour; };
-          Date.prototype.getMinutes = function() { return readParts(this).minute; };
-          Date.prototype.getSeconds = function() { return readParts(this).second; };
-          Date.prototype.getTimezoneOffset = function() { return zoneOffset(this); };
-          const formatInCity = (kind) => function(locales, options) {
+          const localGetter = (read) => function() {
+            const timestamp = timeValue(this);
+            return Number.isNaN(timestamp) ? NaN : read(timestamp);
+          };
+          Date.prototype.getFullYear = localGetter((timestamp) => readParts(timestamp).year);
+          Date.prototype.getMonth = localGetter((timestamp) => readParts(timestamp).month);
+          Date.prototype.getDate = localGetter((timestamp) => readParts(timestamp).day);
+          Date.prototype.getDay = localGetter((timestamp) => weekdays[readParts(timestamp).weekday]);
+          Date.prototype.getHours = localGetter((timestamp) => readParts(timestamp).hour);
+          Date.prototype.getMinutes = localGetter((timestamp) => readParts(timestamp).minute);
+          Date.prototype.getSeconds = localGetter((timestamp) => readParts(timestamp).second);
+          Date.prototype.getTimezoneOffset = localGetter(zoneOffset);
+          const formatInCity = (kind, original) => function(locales, options) {
+            const timestamp = timeValue(this);
+            if (Number.isNaN(timestamp)) return original.call(this, locales, options);
             const next = Object.assign({}, options);
             if (!next.timeZone) next.timeZone = tz;
             const hasFields = next.year || next.month || next.day || next.hour || next.minute
@@ -369,11 +377,11 @@ public struct SiteEnvironmentCity: Identifiable, Sendable {
               if (kind !== "time") next.dateStyle = "short";
               if (kind !== "date") next.timeStyle = "medium";
             }
-            return new OriginalFormat(locales === undefined ? lang : locales, next).format(this);
+            return new OriginalFormat(locales === undefined ? lang : locales, next).format(timestamp);
           };
-          Date.prototype.toLocaleString = formatInCity("both");
-          Date.prototype.toLocaleDateString = formatInCity("date");
-          Date.prototype.toLocaleTimeString = formatInCity("time");
+          Date.prototype.toLocaleString = formatInCity("both", Date.prototype.toLocaleString);
+          Date.prototype.toLocaleDateString = formatInCity("date", Date.prototype.toLocaleDateString);
+          Date.prototype.toLocaleTimeString = formatInCity("time", Date.prototype.toLocaleTimeString);
           const report = (success) => success({
             coords: {latitude: \(latitude), longitude: \(longitude), accuracy: 50,
               altitude: null, altitudeAccuracy: null, heading: null, speed: null},
@@ -408,8 +416,10 @@ public struct SiteEnvironmentCity: Identifiable, Sendable {
           };
           arm(globalThis.Geolocation && Geolocation.prototype);
           Date.prototype.toString = function() {
-            const local = readParts(this);
-            const offset = zoneOffset(this);
+            const timestamp = timeValue(this);
+            if (Number.isNaN(timestamp)) return originalToString.call(this);
+            const local = readParts(timestamp);
+            const offset = zoneOffset(timestamp, local);
             const sign = offset <= 0 ? "+" : "-";
             const absolute = Math.abs(offset);
             return local.weekday + " " + months[local.month] + " " + pad(local.day) + " " + local.year
