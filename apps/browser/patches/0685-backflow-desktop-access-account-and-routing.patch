@@ -17465,7 +17465,7 @@ index defd3a6069ac6852e5f8b6b98a23b905b13d27fe..0f50b16ea3d880335abc0e64d2f81fc4
  
  if (location.origin === "chrome://aegis" && location.pathname === "/proxy.html") {
 diff --git a/chrome/browser/resources/settings/aegis_page/aegis_page.html b/chrome/browser/resources/settings/aegis_page/aegis_page.html
-index 0bba403cd0e9f69b502bfbf7243c76fd58379b3b..2aa5eaef51f3caca5acda303f3ba268e5c089af5 100644
+index 0bba403cd0e9f69b502bfbf7243c76fd58379b3b..4e47768e3b4ec388d687da4945881ba34e763915 100644
 --- a/chrome/browser/resources/settings/aegis_page/aegis_page.html
 +++ b/chrome/browser/resources/settings/aegis_page/aegis_page.html
 @@ -204,7 +204,12 @@
@@ -17527,7 +17527,7 @@ index 0bba403cd0e9f69b502bfbf7243c76fd58379b3b..2aa5eaef51f3caca5acda303f3ba268e
 +                    <strong id="ruleCommunityTitle"></strong>
 +                    <small id="ruleCommunityMeta"></small>
 +                  </span>
-+                  <input type="checkbox" id="ruleCommunityEnabled" />
++                  <input type="checkbox" role="switch" id="ruleCommunityEnabled" />
 +                </label>
 +                <button type="button" class="settings-action" id="ruleCommunityRefresh"></button>
 +              </div>
@@ -17537,18 +17537,18 @@ index 0bba403cd0e9f69b502bfbf7243c76fd58379b3b..2aa5eaef51f3caca5acda303f3ba268e
 +                  <select class="aegis-select" id="ruleCommunityScope"></select>
 +                </label>
 +                <div id="ruleOverseasCategories" class="rule-category-grid" hidden>
-+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasVIDEO" /><span id="catLabelOverseasVIDEO"></span></label>
-+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasAI" /><span id="catLabelOverseasAI"></span></label>
-+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasWEB" /><span id="catLabelOverseasWEB"></span></label>
-+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasSOCIAL" /><span id="catLabelOverseasSOCIAL"></span></label>
-+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasNEWS" /><span id="catLabelOverseasNEWS"></span></label>
-+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasDEV" /><span id="catLabelOverseasDEV"></span></label>
-+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasREFERENCE" /><span id="catLabelOverseasREFERENCE"></span></label>
-+                  <label class="rule-cat-item"><input type="checkbox" id="catOverseasCLOUD" /><span id="catLabelOverseasCLOUD"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" role="switch" id="catOverseasVIDEO" /><span id="catLabelOverseasVIDEO"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" role="switch" id="catOverseasAI" /><span id="catLabelOverseasAI"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" role="switch" id="catOverseasWEB" /><span id="catLabelOverseasWEB"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" role="switch" id="catOverseasSOCIAL" /><span id="catLabelOverseasSOCIAL"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" role="switch" id="catOverseasNEWS" /><span id="catLabelOverseasNEWS"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" role="switch" id="catOverseasDEV" /><span id="catLabelOverseasDEV"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" role="switch" id="catOverseasREFERENCE" /><span id="catLabelOverseasREFERENCE"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" role="switch" id="catOverseasCLOUD" /><span id="catLabelOverseasCLOUD"></span></label>
 +                </div>
 +                <div id="ruleMainlandCategories" class="rule-category-grid" hidden>
-+                  <label class="rule-cat-item"><input type="checkbox" id="catMainlandDOUBAN" /><span id="catLabelMainlandDOUBAN"></span></label>
-+                  <label class="rule-cat-item"><input type="checkbox" id="catMainlandMEITUAN" /><span id="catLabelMainlandMEITUAN"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" role="switch" id="catMainlandDOUBAN" /><span id="catLabelMainlandDOUBAN"></span></label>
++                  <label class="rule-cat-item"><input type="checkbox" role="switch" id="catMainlandMEITUAN" /><span id="catLabelMainlandMEITUAN"></span></label>
 +                </div>
 +              </div>
 +            </div>
@@ -17558,7 +17558,7 @@ index 0bba403cd0e9f69b502bfbf7243c76fd58379b3b..2aa5eaef51f3caca5acda303f3ba268e
 +                  <strong id="ruleGcsaTitle"></strong>
 +                  <small id="ruleGcsaMeta"></small>
 +                </span>
-+                <input type="checkbox" id="ruleGcsaEnabled" />
++                <input type="checkbox" role="switch" id="ruleGcsaEnabled" />
 +              </label>
 +              <button type="button" class="settings-action" id="ruleGcsaRefresh"></button>
 +            </div>
@@ -17569,7 +17569,7 @@ index 0bba403cd0e9f69b502bfbf7243c76fd58379b3b..2aa5eaef51f3caca5acda303f3ba268e
 +                    <strong id="ruleCustomTitle"></strong>
 +                    <small id="ruleCustomMeta"></small>
 +                  </span>
-+                  <input type="checkbox" id="ruleCustomEnabled" />
++                  <input type="checkbox" role="switch" id="ruleCustomEnabled" />
 +                </label>
 +                <div class="rule-custom-actions">
 +                  <label class="settings-action file-action" id="ruleCustomImportLabel">
