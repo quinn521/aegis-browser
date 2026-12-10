@@ -69,6 +69,34 @@ void TestSubscriptionUsageValidation() {
               "100", "20", "80", "2026-12-08\nmalicious")
               .has_value(),
          "control char in measured timestamp rejected");
+
+  // Live portal directional counters (total_bytes, up_bytes, down_bytes).
+  const auto directional =
+      aegis_access::ValidatePortalSubscriptionUsageFromDirectionalCounters(
+          "1073741824000", "0", "0");
+  Expect(directional.has_value(), "live portal directional counters succeed");
+  if (directional) {
+    Expect(directional->quota_bytes == "1073741824000", "total -> quota");
+    Expect(directional->used_bytes == "0", "0+0 -> used 0");
+    Expect(directional->remaining_bytes == "1073741824000",
+           "remaining equals total when unused");
+  }
+  const auto dir_used =
+      aegis_access::ValidatePortalSubscriptionUsageFromDirectionalCounters(
+          "1073741824000", "104857600", "209715200");
+  Expect(dir_used.has_value() && dir_used->used_bytes == "314572800" &&
+             dir_used->remaining_bytes == "1073427251200",
+         "up+down summed and subtracted accurately");
+  const auto dir_overage =
+      aegis_access::ValidatePortalSubscriptionUsageFromDirectionalCounters(
+          "1000", "600", "700");
+  Expect(dir_overage.has_value() && dir_overage->used_bytes == "1300" &&
+             dir_overage->remaining_bytes == "0",
+         "directional overage clamps remaining to 0");
+  Expect(!aegis_access::ValidatePortalSubscriptionUsageFromDirectionalCounters(
+              "1000", "340282366920938463463374607431768211455", "1")
+              .has_value(),
+         "uint128 overflow in up+down rejected");
 }
 
 void TestNodeAndCatalogValidation() {

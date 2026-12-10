@@ -639,6 +639,41 @@ final class AccessAccountNodeSchedulerTests: XCTestCase {
 
         let nullPrincipal = try AccessLinkPortalSessionSnapshot.parse(data: Data(#"{"data":{"principal":null}}"#.utf8))
         XCTAssertFalse(nullPrincipal.authenticated)
+
+        // 1b. Live /api/v1/me/subscription schema: state="ready", total_bytes / up_bytes / down_bytes integers.
+        let liveSubJSON = """
+        {
+          "data": {
+            "state": "ready",
+            "current_period": {
+              "plan_name": "DEMO",
+              "end_at": "2027-01-09T03:18:11.282716Z",
+              "total_bytes": 1073741824000,
+              "up_bytes": 104857600,
+              "down_bytes": 209715200
+            }
+          }
+        }
+        """
+        let liveSub = try AccessLinkSubscriptionSummary.parse(data: Data(liveSubJSON.utf8))
+        XCTAssertEqual(liveSub.state, .active)
+        XCTAssertEqual(liveSub.planName, "DEMO")
+        XCTAssertTrue(liveSub.hasValidTrafficFields)
+        XCTAssertEqual(liveSub.quotaBytes, "1073741824000")
+        XCTAssertEqual(liveSub.usedBytes, "314572800")
+        XCTAssertEqual(liveSub.remainingBytes, "1073427251200")
+        XCTAssertEqual(liveSub.usedBytesDisplay, "300.00 MiB")
+        XCTAssertEqual(liveSub.remainingBytesDisplay, "999.70 GiB")
+
+        let noPeriodJSON = #"{"data":{"state":"no_period"}}"#
+        let noPeriod = try AccessLinkSubscriptionSummary.parse(data: Data(noPeriodJSON.utf8))
+        XCTAssertEqual(noPeriod.state, .notSubscribed)
+        XCTAssertEqual(noPeriod.usedBytesDisplay, "—")
+
+        let invalidDirJSON = #"{"data":{"state":"ready","current_period":{"plan_name":"DEMO","total_bytes":1000,"up_bytes":-1,"down_bytes":0}}}"#
+        let invalidDir = try AccessLinkSubscriptionSummary.parse(data: Data(invalidDirJSON.utf8))
+        XCTAssertFalse(invalidDir.hasValidTrafficFields)
+        XCTAssertEqual(invalidDir.usedBytesDisplay, "—")
         XCTAssertNil(nullPrincipal.accountID)
 
         // 2. Live /api/v1/me/browser-proxies schema: top-level array under "data",
