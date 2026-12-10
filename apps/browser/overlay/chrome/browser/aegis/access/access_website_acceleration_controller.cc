@@ -1944,6 +1944,25 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
           committed_url.host(), PortalCanonicalHost(),
           ReadOriginalConnectionSiteSet(), compiled);
     }
+    const bool accelerated_for_video =
+        !snap.mandatory_global_bypass && !snap.enterprise_proxy_managed &&
+        snap.site_choice !=
+            aegis_access::WebsiteSiteRouteChoice::kUseOriginal &&
+        (snap.site_choice ==
+             aegis_access::WebsiteSiteRouteChoice::kUseService ||
+         snap.effective_mode ==
+             aegis_access::WebsiteAccelerationMode::kGlobal ||
+         (snap.effective_mode ==
+              aegis_access::WebsiteAccelerationMode::kAutomatic &&
+          snap.automatic_site_decision ==
+              aegis_access::AutomaticHostRouteDecision::kProxyRule));
+    if (accelerated_for_video &&
+        aegis_access::IsHighBandwidthVideoHost(committed_url.host())) {
+      if (auto* source = AccessAccountNodeSource::Get(profile_);
+          source && source->is_ready()) {
+        source->NotifyHighBandwidthVideoDemand();
+      }
+    }
   }
   return snap;
 }

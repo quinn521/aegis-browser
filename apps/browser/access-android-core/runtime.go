@@ -134,7 +134,7 @@ func validStreamSettings(raw json.RawMessage) bool {
 	for key, value := range stream {
 		switch key {
 		case "network":
-			if !oneOf(value, "tcp", "ws", "grpc", "httpupgrade", "hysteria") {
+			if !oneOf(value, "tcp", "ws", "grpc", "httpupgrade", "hysteria", "xhttp") {
 				return false
 			}
 		case "security":
@@ -151,6 +151,10 @@ func validStreamSettings(raw json.RawMessage) bool {
 			}
 		case "wsSettings", "httpupgradeSettings":
 			if !hasOnlyFields(value, "host", "path") {
+				return false
+			}
+		case "xhttpSettings":
+			if !hasOnlyFields(value, "host", "path", "mode") {
 				return false
 			}
 		case "grpcSettings":
