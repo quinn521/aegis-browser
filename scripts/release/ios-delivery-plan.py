@@ -175,8 +175,7 @@ def _normalize_stage(event, ref, inputs, tag_env=None):
         parsed = tag_delivery.parse_candidate(ref)
         if parsed['kind'] == 'new':
             environment = os.environ if tag_env is None else tag_env
-            project = (Path(__file__).resolve().parents[2] / 'apps/ios/project.yml').read_text()
-            decision = tag_delivery.admit_push(parsed, environment, project)
+            decision = tag_delivery.admit_push(parsed, environment)
             values.update(operation='package-upload', profile=parsed['channel'], version=parsed['version'],
                           build=parsed['build'], destination='testflight', tag=parsed['tag'],
                           tag_delivery='true', tag_groups=decision['groups'])

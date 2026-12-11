@@ -2,7 +2,9 @@
 import importlib.util
 import json
 from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from product_delivery import Records, allocation
 from test_product_delivery import FakeGitHub
@@ -17,8 +19,6 @@ def load(name, filename):
 
 plan = load('ios_delivery_plan_tag', 'ios-delivery-plan.py')
 tag = plan.tag_delivery
-ROOT = Path(__file__).resolve().parents[2]
-PROJECT = (ROOT / 'apps/ios/project.yml').read_text()
 SHA = 'a' * 40
 TREE = 'b' * 40
 SOURCE = {'sha': SHA, 'tree': TREE}
@@ -40,6 +40,13 @@ def ref(channel, build='201', version='1.2.0'):
 
 
 class TagSyntaxTests(unittest.TestCase):
+    def setUp(self):
+        checkout = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (checkout / 'apps/ios').mkdir(parents=True)
+        (checkout / 'apps/ios/project.yml').write_text(
+            'settings:\n  base:\n    MARKETING_VERSION: "1.1.0"\n    CURRENT_PROJECT_VERSION: 48\n')
+        self.enterContext(patch.object(tag, 'PROJECT_ROOT', checkout))
+
     def test_three_channels_parse_version_and_build(self):
         for channel in ('alpha', 'beta', 'release'):
             parsed = tag.parse_candidate(ref(channel))
@@ -66,17 +73,18 @@ class TagSyntaxTests(unittest.TestCase):
 
     def test_disabled_channel_and_marketing_mismatch_reject_before_occupation(self):
         with self.assertRaisesRegex(ValueError, 'not enabled'):
-            tag.admit_push(tag.parse_candidate(ref('beta')), {'AEGIS_IOS_TAG_DELIVERY_CHANNELS': 'alpha'}, PROJECT)
+            tag.admit_push(tag.parse_candidate(ref('beta')), {'AEGIS_IOS_TAG_DELIVERY_CHANNELS': 'alpha'})
         with self.assertRaisesRegex(ValueError, 'project.yml'):
-            tag.admit_push(tag.parse_candidate(ref('alpha', version='1.1.0')), ENV, PROJECT)
-        self.assertEqual(tag.marketing_version('MARKETING_VERSION: "1.1"\n'), '1.1.0')
+            tag.admit_push(tag.parse_candidate(ref('alpha', build='48', version='1.2.0')), ENV)
+        with self.assertRaisesRegex(ValueError, 'project.yml'):
+            tag.admit_push(tag.parse_candidate(ref('alpha', build='49', version='1.1.0')), ENV)
 
     def test_enabled_tag_becomes_a_testflight_upload(self):
-        normalized = plan.normalize('push', ref('alpha'), {}, tag_env=ENV)
+        normalized = plan.normalize('push', ref('alpha', build='48', version='1.1.0'), {}, tag_env=ENV)
         self.assertEqual(
             (normalized['operation'], normalized['profile'], normalized['version'], normalized['build'],
              normalized['destination'], normalized['tag_delivery'], normalized['tag_groups'], normalized['recoverable']),
-            ('package-upload', 'alpha', '1.2.0', '201', 'testflight', 'true', 'Alpha Internal', ''),
+            ('package-upload', 'alpha', '1.1.0', '48', 'testflight', 'true', 'Alpha Internal', ''),
         )
         with self.assertRaises(ValueError):
             plan.normalize('push', ref('alpha'), {'product': 'Release'}, tag_env=ENV)
@@ -91,21 +99,34 @@ class OccupationTests(unittest.TestCase):
     def setUp(self):
         self.store = Records(FakeGitHub(), 123, '456')
 
-    def claim(self, build='201', version='1.2.0', channel='alpha', line='main', asc=200, historical=172,
-              public=(), lines=None):
+    def refs(self):
+        return [row['ref'] for row in self.store.api.refs.values()]
+
+    def claim(self, build='201', version='1.2.0', channel='alpha', line='main', asc=200, public=(), lines=None, refs=None):
         return tag.claim_build(
             self.store, application='456', version=version, build=build, channel=channel,
             tag=f'candidate/ios/v{version}.{build}-{channel}', source=SOURCE, run_id='9001', attempt='1',
-            asc_max=asc, historical_max=historical, public_refs=list(public), groups='Alpha Internal',
+            asc_max=asc, public_refs=list(public) + (self.refs() if refs is None else refs), groups='Alpha Internal',
             line_name=line, lines=LINES if lines is None else lines,
         )
 
     def test_build_must_exceed_high_water_history_and_asc(self):
         self.claim()
-        for build, asc, historical in (('201', 0, 0), ('199', 200, 0), ('172', 0, 172)):
-            with self.subTest(build=build), self.assertRaisesRegex(ValueError, 'high-water'):
-                self.claim(build=build, asc=asc, historical=historical)
-        self.assertEqual(self.store.read('build-high-water', tag.high_water_key('456'))['n'], '201')
+        with self.assertRaisesRegex(ValueError, 'high-water'):
+            self.claim(build='201', asc=0)
+        with self.assertRaisesRegex(ValueError, 'high-water'):
+            self.claim(build='202', asc=202)
+        with self.assertRaisesRegex(ValueError, 'high-water'):
+            self.claim(build='202', asc=0, public=[ref('beta', build='202')])
+
+    def test_competing_claims_with_stale_refs_cannot_advance_or_export_twice(self):
+        stale = self.refs()
+        self.claim(build='201', refs=stale)
+        before = set(self.store.api.refs)
+        with self.assertRaisesRegex(ValueError, 'already recorded'):
+            self.claim(build='202', refs=stale)
+        self.assertEqual(set(self.store.api.refs), before)
+        self.assertEqual(self.claim(build='202')['highWater']['previous'], '201')
 
     def test_rejection_does_not_write_and_reuse_is_rejected(self):
         before = len(self.store.api.refs)
@@ -123,18 +144,20 @@ class OccupationTests(unittest.TestCase):
             self.claim(channel='release', version='1.2.0', public=['refs/tags/ios/1.3.0-release.20'],
                        lines=[{'name': 'main', 'ref': 'refs/heads/main'}])
 
-    def test_lines_share_one_increasing_build(self):
-        main_only = [{'name': 'main', 'ref': 'refs/heads/main'}]
-        self.claim(build='201', lines=main_only)
-        maintenance = [
-            {'name': 'main', 'ref': 'refs/heads/main'},
-            {'name': 'releases/ios/1.1', 'ref': 'refs/heads/releases/ios/1.1'},
-        ]
-        self.claim(build='202', version='1.1.1', channel='release', line='releases/ios/1.1', lines=maintenance,
-                   asc=0, historical=0)
+    def test_new_version_starts_at_one_and_same_version_keeps_its_counter(self):
+        self.claim()
+        result = self.claim(build='1', version='1.1.1', channel='beta', line='releases/ios/1.1', asc=0)
+        self.assertEqual(result['highWater']['previous'], '0')
+        self.assertEqual(self.claim(build='202')['highWater']['previous'], '201')
         with self.assertRaisesRegex(ValueError, 'high-water'):
-            self.claim(build='202', lines=main_only)
-        self.assertEqual(self.store.read('build-high-water', tag.high_water_key('456'))['n'], '202')
+            self.claim(build='1', version='1.1.1', channel='release', line='releases/ios/1.1', asc=0)
+
+    def test_retirement_preserves_the_claim_and_blocks_recovery(self):
+        first = self.claim()
+        tag.retire(self.store, '456', '1.2.0', '201', 'C1', '9100')
+        self.assertEqual(self.store.read('tag-delivery', first['allocation']), first['tag'])
+        with self.assertRaisesRegex(ValueError, 'Retired'):
+            tag.attach_cloud_recovery(dict(version='1.2.0', build='201'), self.store, '456')
 
     def test_second_recovery_cannot_claim_the_same_upload(self):
         key = allocation('456', '1.2.0', '201')
@@ -210,7 +233,7 @@ class RecoveryTests(unittest.TestCase):
         tag.claim_build(
             store, application='456', version='1.2.0', build='201', channel='alpha',
             tag='candidate/ios/v1.2.0.201-alpha', source=SOURCE, run_id='3701', attempt='1',
-            asc_max=0, historical_max=0, public_refs=[], groups='Alpha Internal', line_name='main',
+            asc_max=0, public_refs=[], groups='Alpha Internal', line_name='main',
             lines=[{'name': 'main', 'ref': 'refs/heads/main'}],
         )
         values = dict.fromkeys(plan.FIELDS, '')
@@ -245,8 +268,13 @@ class HistoricalTagTests(unittest.TestCase):
             'refs/tags/ios/1.0.3-release.38',
             'refs/tags/unrelated',
         ]
-        self.assertEqual(tag.historical_build_max(refs), 201)
+        trigger = refs[1]
+        self.assertEqual(tag.historical_build_max(refs, '1.2.0', trigger), 0)
         self.assertEqual(tag.highest_public_release(refs), (1, 0, 3))
+        refs += ['refs/tags/ios/v1.2.0.48-beta', 'refs/tags/candidate/ios/1.2-alpha.47',
+                 'refs/tags/ios/v1.3.0.1-release']
+        self.assertEqual(tag.historical_build_max(refs, '1.2.0', trigger), 48)
+        self.assertEqual(tag.highest_public_release(refs), (1, 3, 0))
 
 
 if __name__ == '__main__':

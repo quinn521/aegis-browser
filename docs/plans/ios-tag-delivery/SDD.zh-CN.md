@@ -1,6 +1,6 @@
 # iOS Tag 触发交付 SDD
 
-- 状态：草案 v0.4。第 11 节开放问题已于 2026-12-08 全部按推荐拍板；v0.3 新增 §8.1 cloud 签名路径的恢复（开放问题 9）；v0.4 新增 §7.1 维护线（开放问题 10），迁移目标改为 `1.1.0`，§8.1 C2 改为“准入线未前进”窗口（开放问题 11）
+- 状态：草案 v0.5。2026-12-11 更新版本校验和占号规则。第 11 节开放问题已于 2026-12-08 全部按推荐拍板；v0.3 新增 §8.1 cloud 签名路径的恢复（开放问题 9）；v0.4 新增 §7.1 维护线（开放问题 10），迁移目标改为 `1.1.0`，§8.1 C2 改为“准入线未前进”窗口（开放问题 11）
 - 日期：2026-12-08
 - 基线：`feat/ios-cd-docs` `2ee91877`（draft PR #531）
 - 模型说明：按 AGENTS.md，设计应由 `gpt-6.2-astra` / `high` 完成。该模型额度到 "Dec 12th, 2026 8:29 PM"（未注明时区）前不可用，用户指定改用当前会话模型完成设计与 review。
@@ -16,7 +16,7 @@
 - 修改 `docs/plans/ios-delivery-recovery-sdd/SDD.zh-CN.md` 的恢复语义；本设计只接入它。
 - macOS 和 Android 交付。
 
-## 2. 已核实的现状
+## 2. 2026-12-08 的实施基线
 
 | 项 | 现状 | 位置 |
 | --- | --- | --- |
@@ -54,7 +54,7 @@
 四段号 `A.B.C.N`：
 
 - `MARKETING_VERSION = A.B.C`（总是三段，不再使用 `1.1` 这种两段写法）
-- `CURRENT_PROJECT_VERSION = N`（单个整数，全局递增，含义同 macOS stable 的第四段）
+- `CURRENT_PROJECT_VERSION = N`，在每个 `A.B.C` 内递增。
 
 占用键不变：`allocation(app, A.B.C, N)`。
 
@@ -80,22 +80,17 @@ candidate/ios/vA.B.C.N-release
 - Admin-only 规则集 26197476 和 operator 的 push 放行条件已覆盖这个前缀，不扩大特权面。
 - `ios/` 是 GitHub Release 生成的公开不可变 tag，人工 tag 不能和它混用。
 
-示例（假设 ASC 最大 build 不超过 200）：`candidate/ios/v1.1.0.201-alpha`、`candidate/ios/v1.1.0.202-beta`、`candidate/ios/v1.1.0.203-release`。
+示例候选 tag 为 `candidate/ios/v1.1.0.48-alpha`，仅在工程和占用检查通过后才能交付。
 
-### 3.4 真源
+### 3.4 版本来源
 
-- 版本和 build 以 tag 为准，fastlane 继续用 xcargs 覆盖。
-- `apps/ios/project.yml` 的 `MARKETING_VERSION` 补零后必须等于 `A.B.C`，否则拒绝。这样在仓库里升 marketing 版本仍要走 PR，tag 不能凭空造版本。
-- `CURRENT_PROJECT_VERSION` 不做校验，只作本地构建默认值；否则每次发版都要先提交一次 build 号。
+`apps/ios/project.yml` 同时定义 `MARKETING_VERSION` 和 `CURRENT_PROJECT_VERSION`。候选 tag 的版本与 build 都须通过同一个打包身份读取器的校验。主 App 保存完整的 `AegisProductVersion`。上游 #374 的开发坐标为 `1.1.0.48`。历史工程值 `1.2 / 172` 属于开发构建。
 
-### 3.5 N 全局递增
+### 3.5 同一版本内的 build 递增
 
-- 新增记录类型 `build-high-water`，按 application 保存已占用的最大 N，用现有 Records 存储做 compare-and-swap 更新。
-- 准入时要求 `N > max(high-water, 所有历史 iOS tag 的 build, App Store Connect 上该 App 的最大 build)`。三者取最大值是为了兼容迁移前的旧数据。
-- 迁移后的第一个 N 必须大于 200（run 历史中 1.1.0 的最大 build）、172（project.yml 当前值）和 ASC 上该 App 的最大 build。写初始 high-water 前，先用只读 Status 核实 ASC 最大值。
-- 所有门禁通过后才写入占用（claim），被拒绝的 tag 不消耗 N。
-- 查询 ASC 最大 build 需要 ASC API key。现有 admission 跑在 `ubuntu-24.04` 且没有 Environment secret，所以这一步要放进一个使用 `aegis-ios-store` 的独立 job，在写占用之前执行。
-- Records 是否支持 compare-and-swap 尚未核实。如果不支持，就依靠 `ios-delivery-<repo>` 串行并发组保证同一时刻只有一个写入者，并在写入后回读校验。
+每个新的 `A.B.C` 从 1 开始。同一 App、iOS 平台和 `A.B.C` 的所有通道共用 build 序列。准入时读取该版本已登记的最大 build、历史候选和公开 tag、ASC 的 Builds 和 Build Uploads。比较历史 tag 时排除正在触发的 tag；相同坐标的其他 tag 和占用记录仍会阻止重复准入。
+
+`build-high-water` 每次追加一条记录，以同版本的上一已占用 build 为键。并发任务只能有一个成功创建该记录。后续步骤中断时保留占号，供恢复核对。ASC 查询在 `aegis-ios-store` 环境内执行。1.1.0 的截图中可见 build 47；上传 48 前仍须核对待处理上传。
 
 ### 3.6 拒绝规则
 
@@ -103,12 +98,12 @@ candidate/ios/vA.B.C.N-release
 | --- | --- |
 | 不符合 3.3 正则，或有前导零 | 拒绝，不占用 |
 | 开关变量里未启用该通道 | 拒绝，不占用 |
-| `A.B.C` 和 project.yml 不一致 | 拒绝，不占用 |
-| `N` ≤ 全局最大值 | 拒绝（回退或重复） |
+| 版本或 build 与 project.yml 不一致 | 拒绝，不占用 |
+| `N` ≤ 该版本已占用的最大 build | 拒绝重复使用或回退 |
 | 同一占用键已有记录（例如删 tag 后重推） | 拒绝；按第 8 节恢复或换新 N |
 | release 通道的 `A.B.C` 低于已公开 release 的最高版本 | 拒绝 |
 | tag 指向的提交不满足第 5 节源码门禁 | 拒绝，不占用 |
-| 同一提交打多个通道 tag | 允许，但每个 tag 要有自己的 N |
+| 同一提交的同一个 build 用于多个通道 | 首次占用后拒绝重复打包 |
 | 维护线 `releases/ios/A.B` 上的 tag，版本不是 `A.B.x` | 拒绝，不占用（§7.1） |
 | main 上的 tag，`A.B` 等于任一现存维护线 | 拒绝，不占用（§7.1） |
 | 维护线上的 alpha tag | 拒绝，不占用；alpha 只在 main 上打 |
@@ -140,7 +135,7 @@ admission 按顺序执行，任何一步失败都不写占用：
 5. **源码**：提交必须恰好等于一条准入发布线 tip（现有规则），且版本与该线匹配（§7.1）。
 6. **等待同 SHA 质量**：参照 macOS stable，轮询同 SHA 的 CI 和 Secret Scanning，最多 60 分钟；超时即失败。现有 preflight 只检查一次，需要加等待。
 7. **GeoSite**：`ios-verify-delivery-geosite.sh`（现有）。
-8. **版本与 N**：第 3.4–3.6 节全部校验通过后，原子写入占用和 high-water。
+8. **版本与 N**：第 3.4–3.6 节校验通过后，先原子创建该版本的下一条 build 记录，再登记本次打包；逐项回读。
 9. **Environment**：上传 job 使用 `aegis-ios-store`；beta 外部分发和 release 后续步骤各自使用带 reviewers 的 Environment。
 10. **并发与重跑**：沿用 `ios-delivery-<repo>` 串行组，`cancel-in-progress: false`，多个 tag 排队执行；`package-upload` 只允许 attempt 1。
 
@@ -165,9 +160,9 @@ admission 按顺序执行，任何一步失败都不写占用：
 
 迁移步骤：
 
-1. 把 main 上 `project.yml` 的 `MARKETING_VERSION` 从 `"1.2"` 改成三段 `"1.1.0"`（单独 PR）。1.1.0 还没送审，main 继续承载 1.1；`CURRENT_PROJECT_VERSION` 不动。
+1. 通过上游 #374 在源文件中登记三段版本和 build，当前选定 `1.1.0 (48)`。
 2. 实现新语法解析、high-water 记录、质量等待和通道分发，开关默认关闭。
-3. 写入初始 high-water：取历史 tag、ASC 和 project.yml 中的最大 build。
+3. 首次占号前核对同版本的历史 tag、ASC Builds 和 Build Uploads。
 4. 设置 `AEGIS_IOS_TAG_DELIVERY_CHANNELS=alpha`，打一次 alpha tag 验证。
 5. 依次启用 beta、release。
 6. 稳定后拒绝旧语法，并更新三语 `ios-cd` 和 `ios-release` 文档。
@@ -186,7 +181,7 @@ admission 按顺序执行，任何一步失败都不写占用：
   - `project.yml` 一致性检查（§3.4）在每条线上各自生效：维护线上的 `MARKETING_VERSION` 由 backport PR 升到 `A.B.x`。
 - **修复流向**：修复先合进 main，再用 `git cherry-pick -x` 通过 PR 搬到维护线，PR 描述引用 main 上的原 PR。紧急修复可以先落线，但在 main 的下一个 tag 之前，必须用 PR cherry-pick 回 main。v1 靠 review 执行这条规则，admission 不做校验。
 - **不回流**：维护线不 merge 回 main。原因：线专属的版本号每次 merge 都会冲突；线是长期的，且可能同时存在多条；遗忘回流就会漏修；修复应基于最新代码编写。
-- **N 全局共享**：所有线共用同一个 `build-high-water` 和并发组 `ios-delivery-<repo>`，N 跨线单调递增。
+- 同一 `A.B.C` 的占用记录跨通道生效，另一 `A.B.C` 有独立记录。继续使用 `ios-delivery-<repo>` 并发组。
 - **退线**：下一个次版本公开上线后，Admin 用 PR 把旧线从两处清单移除。分支不删除，保留作审计；已有 tag 和 Records 不变。之后该线上的 tag 一律拒绝。
 - **数量**：同时存在的维护线通常不超过两条，一条对应线上版本，一条对应审核中的版本。
 - **现有线**：`releases/ios/1.0` 继续服务 1.0.x，1.1.0 公开上线后退线。
@@ -241,8 +236,8 @@ admission 按顺序执行，任何一步失败都不写占用：
 - **并发与重跑**：使用同一个并发组 `ios-delivery-<repo>`，只允许 attempt 1。
 - **期限**：C2 的窗口是“原运行起 30 天（包工件保留期）”和“原准入线前进之前”中先到的那个，过期一律作废。`tag-delivery` 记录写入 `artifactExpiresAt`，run summary 提示截止时间，并提醒恢复完成前不要合并到该线。
 - **通道后续**：恢复只到上传结果。alpha / beta 的内部分发由 Admin 用 Full 的 Distribute 完成，组取 `tag-delivery` 中记录的值；beta 外部组仍需 Environment 审批；release 不变。v1 不自动续跑分发。
-- **作废记录**：不删除任何 Records，只把 `tag-delivery` 的 `status` 写成 `retired`，并记录原因和判定 run ID。high-water 已经是 N，下一个 tag 自然用 N+1。
-- **Records 类型**：`product_delivery.py` 的类型白名单（第 57 行）目前只有 `export-start`、`package`、`upload-start`、`upload-result`、`archive-recovery`、`manual-sealed`，实现时要加入 `tag-delivery` 和 `build-high-water`。
+- **作废记录**：保留原 `tag-delivery`，在相同占用键追加 `tag-retired`，保存原因和 run ID。该坐标仍占用。
+- **Records 类型**：`tag-delivery`、`build-high-water` 和 `tag-retired` 使用现有的只创建记录存储。
 
 **不在 v1 范围**：用同一 N 重新导出、工件过期后的恢复、private Alpha 和 `external-beta`。
 
@@ -250,7 +245,7 @@ admission 按顺序执行，任何一步失败都不写占用：
 
 ## 9. 审计
 
-- 每次 tag 交付写入 Records 类型 `tag-delivery`，以 tag 为键。字段：tag、tag 对象 SHA、推送者 ID 与 login、源码 SHA 与 tree、通道、签名方式、`A.B.C`、N、占用键、IPA 的 SHA-256 和 MD5、交付回执、包工件 ID / digest / `artifactExpiresAt`、ASC build ID、分发组、run ID 与 attempt、`status`（`delivered` / `recovered` / `retired`）、恢复或作废的 run ID 与原因。
+- 每次 tag 交付写入 Records 类型 `tag-delivery`，使用同一 App、平台、版本及 build 的占用键。审计字段包括 tag、tag 对象 SHA、推送者 ID 与 login、源码 SHA 与 tree、通道、签名方式、`A.B.C`、N、占用键、IPA 的 SHA-256 和 MD5、交付回执、包工件 ID / digest / `artifactExpiresAt`、ASC build ID、分发组、run ID 与 attempt、`status`（`delivered` / `recovered` / `retired`）、恢复或作废的 run ID 与原因。
 - run summary 输出同样的字段。
 - high-water 每次变更都记录旧值、新值和 run ID。
 
@@ -262,9 +257,9 @@ admission 按顺序执行，任何一步失败都不写占用：
 2. 前导零、三段号、五段号、缺通道后缀、大写后缀被拒绝。
 3. 旧语法在迁移期仍只产生 `github-draft`。
 4. 开关未包含该通道时拒绝。
-5. `A.B.C` 与 project.yml 不一致时拒绝；两段 `1.1` 补零后等于 `1.1.0`。
+5. 分别测试版本不匹配和 build 不匹配，两者均在写入占用记录前拒绝。
 6. N 等于或小于 high-water 时拒绝。
-7. N 小于历史 tag 或 ASC 最大 build 时拒绝。
+7. 在同一版本内，N 小于等于其他 tag、ASC Builds 或 Build Uploads 中的最大值时拒绝。
 8. 占用键已存在（删 tag 后重推）时拒绝。
 9. 被拒绝的 tag 不写占用、不改 high-water。
 10. release 版本低于已公开 release 时拒绝。
@@ -284,24 +279,24 @@ admission 按顺序执行，任何一步失败都不写占用：
 24. 原运行为 tag push 时接受恢复；检出 HEAD 不等于原 `sourceSha` 时拒绝。
 25. cloud 恢复不要求原签名 runner 标签；带手动 schema 的占用仍进入 manual 恢复。
 26. 同一占用键的两次恢复并发时，后一次被拒绝。
-27. Records 类型白名单接受 `tag-delivery` 和 `build-high-water`，其他未知类型仍被拒绝。
+27. 验证三种 tag 交付记录只可创建一次，并拒绝未知记录类型。
 28. `releases/ios/1.1` 上的 `v1.1.1.N-release` 被接受；同一条线上的 `v1.2.0.N-release` 被拒绝。
 29. main 上的 tag 落进现存维护线的 `A.B` 时被拒绝。
 30. 维护线上的 alpha tag 被拒绝。
 31. 已移出准入线清单的线，其 tag 被拒绝。
-32. 维护线和 main 交替打 tag 时，N 必须跨线单调递增。
+32. main 和维护线上的不同补丁版本可分别使用 build 1，同一版本在多个通道仍需递增。
 33. cloud C2 在原准入线已前进时判定为 C2x，不上传。
 34. `ios-release-lines.json` 与 `quality.yml` 不一致时 contracts check 失败（现有检查，需覆盖新增线）。
 
 ## 11. 开放问题（已拍板）
 
-2026-12-08 用户决定：9 项全部采用推荐选项。
+以下决定包含 2026-12-11 更新的版本与 build 规则。
 
 | # | 决定 |
 | --- | --- |
 | 1 | tag 格式 `candidate/ios/vA.B.C.N-<channel>`，复用现有触发器和规则集 |
-| 2 | N 在 iOS 内全局递增 |
-| 3 | 只校验 `project.yml` 的 `MARKETING_VERSION` |
+| 2 | N 在每个 iOS `A.B.C` 内递增，新版本从 1 开始 |
+| 3 | 同时校验 `project.yml` 的 `MARKETING_VERSION` 和 `CURRENT_PROJECT_VERSION` |
 | 4 | beta 上传后自动进内部组；外部组分发需 Environment 审批 |
 | 5 | 继续在自托管 Mac 签名，恢复时绑定原机 |
 | 6 | 源码门禁保持“等于准入线 tip” |

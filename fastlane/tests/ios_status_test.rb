@@ -38,6 +38,36 @@ class IosStatusTest < Minitest::Test
     end
   end
 
+  def test_maximum_build_counts_this_ios_train_and_its_pending_uploads
+    app_id = AegisRelease::IOS_ASC_APPLICATION_ID
+    builds = raw_build
+    builds['data'].first['attributes']['version'] = '47'
+    builds['data'] << { 'attributes' => { 'version' => '900' },
+                        'relationships' => { 'preReleaseVersion' => { 'data' => { 'id' => 'mac' } } } }
+    builds['included'] << { 'type' => 'preReleaseVersions', 'id' => 'mac',
+                            'attributes' => { 'platform' => 'MAC_OS', 'version' => '3.2' } }
+    uploads = [%w[3.2 48], %w[2.0 172]].map do |version, build|
+      { 'attributes' => { 'platform' => 'IOS', 'cfBundleShortVersionString' => version, 'cfBundleVersion' => build } }
+    end
+    api = Api.new do |path, query|
+      case path
+      when 'apps' then { 'data' => [{ 'id' => app_id, 'attributes' => { 'bundleId' => AegisRelease::APP_ID } }] }
+      when 'builds'
+        assert_equal app_id, query.fetch('filter[app]')
+        builds
+      when "apps/#{app_id}/buildUploads"
+        assert_equal 'IOS', query.fetch('filter[platform]')
+        { 'data' => uploads }
+      else flunk "Unexpected endpoint #{path}"
+      end
+    end
+    status = ->(version) { AegisRelease::BuildStatus.new(version: version, build: '1', api: api).maximum_build }
+    assert_equal 48, status.call('3.2.0')
+    assert_equal 0, status.call('3.2.1')
+    builds.fetch('included').clear
+    assert_raises(KeyError) { status.call('3.2.0') }
+  end
+
   def test_no_latest_fallback_and_ambiguous_app_or_build_fails
     value = AegisRelease::BuildStatus.new(version: '9.9', build: '69', api: query_api).call
     assert_equal 'NOT_FOUND', value.dig('remote', 'processingState')

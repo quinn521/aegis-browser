@@ -35,7 +35,7 @@ class FakeGitHub:
         self.lock = threading.Lock()
         self.lose_ack = False
 
-    def request(self, path, payload=None, missing=False, method=None):
+    def request(self, path, payload=None, missing=False):
         if path == '':
             return {'id': 123}
         if path.startswith('git/ref/'):
@@ -55,13 +55,6 @@ class FakeGitHub:
                 self.refs[key] = dict(ref=payload['ref'], object={'type': 'commit', 'sha': payload['sha']})
             if self.lose_ack:
                 raise ValueError('lost acknowledgement')
-            return self.refs[key]
-        if method == 'PATCH' and path.startswith('git/refs/'):
-            key = path[len('git/refs/'):]
-            with self.lock:
-                if key not in self.refs:
-                    raise ValueError('missing')
-                self.refs[key]['object']['sha'] = payload['sha']
             return self.refs[key]
         raise AssertionError(path)
 
@@ -158,17 +151,15 @@ class ProductDeliveryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.read('export-start', self.key)
 
-    def test_tag_record_kinds_are_create_only_and_unknown_kinds_stay_rejected(self):
-        for kind in ('tag-delivery', 'build-high-water'):
-            self.store.create(kind, self.key, {'n': '201'})
-            self.assertEqual(self.store.read(kind, self.key), {'n': '201'})
-        with self.assertRaises(ValueError):
-            self.store.create('not-a-kind', self.key, {'n': '1'})
-        current = self.store.read('build-high-water', self.key)
-        self.store.replace('build-high-water', self.key, {'n': '202', 'previous': '201'}, current)
-        self.assertEqual(self.store.read('build-high-water', self.key)['n'], '202')
-        with self.assertRaises(ValueError):
-            self.store.replace('build-high-water', self.key, {'n': '203'}, current)
+    def test_tag_claims_and_retirements_are_create_only(self):
+        for kind, key in (('tag-delivery', self.key), ('build-high-water', self.key + '/0'), ('tag-retired', self.key)):
+            self.store.create(kind, key, {'n': '48'})
+            self.assertEqual(self.store.read(kind, key), {'n': '48'})
+            with self.assertRaises(ValueError):
+                self.store.create(kind, key, {'n': '49'})
+        for kind, key in (('not-a-kind', self.key), ('export-start', self.key + '/1'), ('build-high-water', self.key + '/01')):
+            with self.assertRaises(ValueError):
+                self.store.path(kind, key)
 
 
 if __name__ == '__main__':

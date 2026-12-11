@@ -5,9 +5,10 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 
-from product_delivery import allocation, canonical
+from product_delivery import RECORD_REFS, allocation, canonical
 
 NEW_TAG = re.compile(
     r'^refs/tags/(candidate/ios/v(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.([1-9][0-9]{0,9})-(alpha|beta|release))$'
@@ -16,9 +17,7 @@ OLD_TAG = re.compile(
     r'^refs/tags/(candidate/ios/([0-9]{1,10}\.[0-9]{1,10}(?:\.[0-9]{1,10})?)-(alpha|beta|release)\.([1-9][0-9]{0,9}))$'
 )
 LINE_NAME = re.compile(r'^releases/ios/(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})$')
-PUBLIC_RELEASE = re.compile(
-    r'^refs/tags/ios/(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})-release\.([1-9][0-9]{0,9})$'
-)
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CHANNELS = ('alpha', 'beta', 'release')
 GROUP_ENV = {
     'alpha': 'AEGIS_IOS_TAG_ALPHA_GROUPS',
@@ -65,16 +64,6 @@ def enabled_channels(raw):
     return set(items)
 
 
-def marketing_version(text):
-    require(isinstance(text, str), 'project.yml marketing version is missing')
-    match = re.search(r'(?m)^[ \t]*MARKETING_VERSION:[ \t]*["\']?([^"\'#\n]+)["\']?[ \t]*$', text)
-    require(match is not None, 'project.yml marketing version is missing')
-    raw = match.group(1).strip()
-    require(re.fullmatch(r'[0-9]{1,10}(?:\.[0-9]{1,10}){0,2}', raw) is not None, 'project.yml marketing version is invalid')
-    parts = [str(int(item)) for item in raw.split('.')]
-    return '.'.join(parts + ['0'] * (3 - len(parts)))
-
-
 def groups_for(channel, environment):
     raw = environment.get(GROUP_ENV[channel], '')
     require(isinstance(raw, str), 'Tag delivery groups are invalid')
@@ -85,12 +74,14 @@ def groups_for(channel, environment):
     return ','.join(groups)
 
 
-def admit_push(parsed, environment, project_text):
+def admit_push(parsed, environment):
     require(parsed['kind'] == 'new', 'Old candidate tags stay on the draft path')
     channels = enabled_channels(environment.get('AEGIS_IOS_TAG_DELIVERY_CHANNELS', ''))
     require(parsed['channel'] in channels, 'Tag delivery channel is not enabled')
-    expected = marketing_version(project_text)
-    require(parsed['version'] == expected, 'Tag version differs from project.yml')
+    check = subprocess.run(
+        ['ruby', str(Path(__file__).with_name('ios-project-version.rb')), str(PROJECT_ROOT),
+         parsed['version'], parsed['build']], capture_output=True, text=True, timeout=15)
+    require(check.returncode == 0, 'Tag version and build must match apps/ios/project.yml')
     return {'groups': groups_for(parsed['channel'], environment)}
 
 
@@ -121,13 +112,23 @@ def require_line_version(line_name, version, channel, lines):
 
 
 def version_tuple(version):
-    return tuple(int(item) for item in version.split('.'))
+    parts = tuple(int(item) for item in version.split('.'))
+    return parts if len(parts) == 3 else (*parts, 0)
+
+
+def release_identity(ref):
+    if ref.startswith('refs/tags/ios/'):
+        ref = ref.replace('refs/tags/ios/', 'refs/tags/candidate/ios/', 1)
+    try:
+        return parse_candidate(ref)
+    except ValueError:
+        return None
 
 
 def highest_public_release(refs):
-    found = [version_tuple(f'{match.group(1)}.{match.group(2)}.{match.group(3)}')
-             for ref in refs if (match := PUBLIC_RELEASE.fullmatch(ref))]
-    return max(found) if found else None
+    versions = (version_tuple(parsed['version']) for ref in refs if ref.startswith('refs/tags/ios/')
+                and (parsed := release_identity(ref)) and parsed['channel'] == 'release')
+    return max(versions, default=None)
 
 
 def require_release_progression(channel, version, refs):
@@ -137,21 +138,34 @@ def require_release_progression(channel, version, refs):
     require(floor is None or version_tuple(version) >= floor, 'Release version is below the newest public release')
 
 
-def high_water_key(application):
-    return hashlib.sha256(canonical([application, 'IOS', 'build-high-water']).encode()).hexdigest()
+def high_water_key(application, version):
+    return hashlib.sha256(canonical([application, 'IOS', version, 'build-high-water']).encode()).hexdigest()
+
+
+def previous_claim(store, train, refs):
+    # Each new claim appends to the previous number. Competing jobs must create the same ref.
+    prefix = f'refs/{RECORD_REFS}build-high-water/{train}/'
+    predecessors = [ref[len(prefix):] for ref in refs if ref.startswith(prefix)]
+    if not predecessors:
+        return 0
+    require(all(re.fullmatch(r'0|[1-9][0-9]{0,9}', item) for item in predecessors), 'Invalid high-water ref')
+    latest = max(predecessors, key=int)
+    row = store.read('build-high-water', f'{train}/{latest}')
+    require(row and row.get('previous') == latest and re.fullmatch(r'[1-9][0-9]{0,9}', row.get('n', ''))
+            and int(row['n']) > int(latest), 'Invalid high-water record')
+    return int(row['n'])
 
 
 def claim_build(store, *, application, version, build, channel, tag, source, run_id, attempt,
-                asc_max, historical_max, public_refs, groups, line_name, lines):
+                asc_max, public_refs, groups, line_name, lines):
     """Occupy N only after every supplied gate has passed. A rejection writes nothing."""
     require_line_version(line_name, version, channel, lines)
     require_release_progression(channel, version, public_refs)
     number = int(build)
-    pointer = high_water_key(application)
-    current = store.read('build-high-water', pointer)
-    previous = int(current['n']) if current else 0
-    limit = max(previous, int(historical_max), int(asc_max))
-    require(number > limit, 'Build is not above the high-water')
+    train = high_water_key(application, version)
+    previous = previous_claim(store, train, public_refs)
+    historical = historical_build_max(public_refs, version, 'refs/tags/' + tag)
+    require(number > max(previous, historical, int(asc_max)), 'Build is not above the high-water for this version')
     key = allocation(application, version, build)
     require(store.read('export-start', key) is None, 'Allocation already recorded; reconcile instead of replaying')
     require(store.read('tag-delivery', key) is None, 'Allocation already recorded; reconcile instead of replaying')
@@ -163,15 +177,9 @@ def claim_build(store, *, application, version, build, channel, tag, source, run
         'line': line_name, 'artifactExpiresAt': '',
     }
     water_payload = {'n': str(number), 'previous': str(previous), 'runId': str(run_id)}
+    store.create('build-high-water', f'{train}/{previous}', water_payload)
     store.create('export-start', key, export_payload)
     store.create('tag-delivery', key, tag_payload)
-    if current is None:
-        store.create('build-high-water', pointer, water_payload)
-    else:
-        store.replace('build-high-water', pointer, water_payload, current)
-    require(store.read('export-start', key) == export_payload, 'Unknown record readback; no side effect is authorized')
-    require(store.read('tag-delivery', key) == tag_payload, 'Unknown record readback; no side effect is authorized')
-    require(store.read('build-high-water', pointer) == water_payload, 'Unknown record readback; no side effect is authorized')
     return {'allocation': key, 'export': export_payload, 'tag': tag_payload, 'highWater': water_payload}
 
 
@@ -216,7 +224,8 @@ def attach_cloud_recovery(values, store, application):
     tag = store.read('tag-delivery', key)
     if not tag:
         return False
-    require(tag.get('status') != 'retired', 'Retired tag delivery cannot be recovered')
+    require(tag.get('status') != 'retired' and store.read('tag-retired', key) is None,
+            'Retired tag delivery cannot be recovered')
     require(tag.get('runId') == values.get('original_run_id'), 'Recovery run does not match the tag delivery')
     require(tag.get('version') == values['version'] and tag.get('build') == values['build'],
             'Recovery version differs from the tag delivery')
@@ -231,47 +240,25 @@ def retire(store, application, version, build, reason, run_id):
     key = allocation(application, version, build)
     current = store.read('tag-delivery', key)
     require(current is not None and current.get('status') != 'retired', 'Tag delivery cannot be retired twice')
-    updated = dict(current)
-    updated['status'] = 'retired'
-    updated['retireReason'] = reason
-    updated['retireRunId'] = str(run_id)
-    store.replace('tag-delivery', key, updated, current)
-    require(store.read('tag-delivery', key)['status'] == 'retired', 'Unknown record readback; no side effect is authorized')
-    return updated
-
-
-def _project_text(path):
-    return Path(path).read_text()
+    return store.create('tag-retired', key, {'retireReason': reason, 'retireRunId': str(run_id)})
 
 
 def remote_tag_refs():
-    import subprocess
     result = subprocess.run(
-        ['gh', 'api', '--paginate', 'repos/gcsagroup/aegis-browser/git/matching-refs/tags'],
+        ['gh', 'api', '--paginate', '--jq', '.[].ref', 'repos/gcsagroup/aegis-browser/git/matching-refs/tags'],
         capture_output=True, text=True, timeout=60)
     require(result.returncode == 0 and result.stdout, 'Cannot read existing tags')
-    payload = json.loads(result.stdout)
-    rows = payload if isinstance(payload, list) else [payload]
-    return [row['ref'] for row in rows if isinstance(row, dict) and isinstance(row.get('ref'), str)]
+    return result.stdout.splitlines()
 
 
-def historical_build_max(refs):
-    numbers = []
-    for ref in refs:
-        try:
-            parsed = parse_candidate(ref)
-        except ValueError:
-            parsed = None
-        if parsed is not None:
-            numbers.append(int(parsed['build']))
-        public = PUBLIC_RELEASE.fullmatch(ref)
-        if public:
-            numbers.append(int(public.group(4)))
-    return max(numbers) if numbers else 0
+def historical_build_max(refs, version, triggering_ref):
+    train = version_tuple(version)
+    builds = (int(parsed['build']) for ref in refs if ref != triggering_ref and (parsed := release_identity(ref))
+              and version_tuple(parsed['version']) == train)
+    return max(builds, default=0)
 
 
 def github_json(path):
-    import subprocess
     result = subprocess.run(
         ['gh', 'api', 'repos/gcsagroup/aegis-browser/' + path],
         capture_output=True, text=True, timeout=60)
@@ -324,15 +311,14 @@ def main():
     if command == 'claim':
         from product_delivery import GitHub, Records
         store = Records(GitHub('gcsagroup/aegis-browser'), 1348409663, '6827988433')
-        refs = json.loads(os.environ['IOS_PUBLIC_REFS']) if os.environ.get('IOS_PUBLIC_REFS') else remote_tag_refs()
-        historical = os.environ.get('IOS_HISTORICAL_MAX')
+        refs = remote_tag_refs()
         source = {'sha': os.environ['GITHUB_SHA'], 'tree': os.environ['SOURCE_TREE']}
         lines = json.loads(Path('scripts/ci/ios-release-lines.json').read_text())['lines']
         claim_build(
             store, application='6827988433', version=os.environ['RELEASE_VERSION'], build=os.environ['RELEASE_BUILD'],
             channel=os.environ['RELEASE_PROFILE'], tag=os.environ['RELEASE_TAG'], source=source,
             run_id=os.environ['GITHUB_RUN_ID'], attempt=os.environ['GITHUB_RUN_ATTEMPT'],
-            asc_max=os.environ['ASC_MAX_BUILD'], historical_max=historical if historical is not None else historical_build_max(refs),
+            asc_max=os.environ['ASC_MAX_BUILD'],
             public_refs=refs, groups=os.environ['TAG_GROUPS'], line_name=os.environ['RELEASE_LINE'], lines=lines,
         )
         return
@@ -343,6 +329,7 @@ def main():
         tag = store.read('tag-delivery', key) or {}
         package = store.read('package', key)
         require(tag.get('line') and tag.get('tag'), 'Tag delivery record is missing')
+        require(tag.get('status') != 'retired' and store.read('tag-retired', key) is None, 'Tag delivery is retired')
         line_tip = github_json('git/ref/heads/' + tag['line'])['object']['sha']
         decision = classify_cloud(recovery_state(
             store, '6827988433', os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'],
