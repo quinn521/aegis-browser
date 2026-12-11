@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
@@ -39,8 +40,8 @@ PUBLISH_SECONDS = 25
 PUBLISH_STABLE_SECONDS = 2
 RENDER_SECONDS = 35
 RENDER_HEADING = "Aegis loopback rehearsal"
-RENDER_PIXEL = [23, 79, 146, 255]
-RENDER_RECEIPT_PATH = "/render-receipt"
+RENDER_MAX_DIMENSION = 16384
+RENDER_MAX_RECEIPT_BYTES = 512
 
 
 class PublishedDownload(NamedTuple):
@@ -289,27 +290,36 @@ def verify_download(tools, downloads, fixture, publication: PublishedDownload, e
 def serve_render(evidence):
     nonce = secrets.token_hex(16)
     page_path = f"/render/{nonce}"
-    expected = json.dumps({"nonce": nonce, "heading": RENDER_HEADING, "pixel": RENDER_PIXEL},
-                          separators=(",", ":")).encode("ascii")
+    receipt_path = f"{page_path}/receipt"
+    heading = f"{RENDER_HEADING} {secrets.token_hex(8)}"
     html = f"""<!doctype html><meta charset="utf-8">
-<title></title><h1></h1><canvas width="32" height="32"></canvas>
+<title></title><h1></h1>
 <script nonce="{nonce}">
-addEventListener('load', () => {{
-    const heading = document.querySelector('h1');
-    heading.textContent = {json.dumps(RENDER_HEADING)};
-    document.title = heading.textContent;
-    const context = document.querySelector('canvas').getContext('2d');
-    context.fillStyle = 'rgb(23, 79, 146)';
-    context.fillRect(0, 0, 32, 32);
-    const pixel = Array.from(context.getImageData(8, 8, 1, 1).data);
-    fetch({json.dumps(RENDER_RECEIPT_PATH)}, {{
+const heading = document.querySelector('h1');
+heading.textContent = {json.dumps(heading)};
+document.title = heading.textContent;
+requestAnimationFrame(() => {{
+    const rect = heading.getBoundingClientRect();
+    const style = getComputedStyle(heading);
+    const width = Math.ceil(rect.width);
+    const height = Math.ceil(rect.height);
+    const visible = style.display !== 'none' && style.visibility === 'visible' && Number(style.opacity) > 0;
+    if (!visible || !(width > 0 && width <= {RENDER_MAX_DIMENSION}
+                      && height > 0 && height <= {RENDER_MAX_DIMENSION})) return;
+    fetch({json.dumps(receipt_path)}, {{
         method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error',
         headers: {{'Content-Type': 'application/json'}},
-        body: JSON.stringify({{nonce: {json.dumps(nonce)}, heading: heading.textContent, pixel}}),
+        body: JSON.stringify({{nonce: {json.dumps(nonce)}, heading: heading.textContent, width, height, visible}}),
     }});
-}}, {{once: true}});
+}});
 </script>""".encode("utf-8")
     rendered = threading.Event()
+
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate JSON field")
+        return fields
 
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = 2
@@ -317,51 +327,125 @@ addEventListener('load', () => {{
         def log_message(self, *_args):
             pass
 
-        def matches(self, path):
-            return (self.requestline.split()[1] == path and self.headers.get_all("Host") == [host]
-                    and not any(key in self.headers for key in (
-                        "Authorization", "Proxy-Authorization", "Cookie", "Range", "Transfer-Encoding",
-                    )))
+        def reached(self, path):
+            method = self.command.lower()
+            evidence[f"{method}_requests"] += 1
+            if self.requestline.split()[1] != path:
+                return False
+            evidence[f"{method}_endpoint_requests"] += 1
+            return True
+
+        def allowed_headers(self):
+            return self.headers.get_all("Host") == [host] and not any(key in self.headers for key in (
+                "Authorization", "Proxy-Authorization", "Cookie", "Range", "Transfer-Encoding",
+            ))
 
         def reply(self, status, body=b""):
-            self.send_response(status)
-            self.send_header("Cache-Control", "no-store")
-            if status != 204:
-                self.send_header("Content-Length", str(len(body)))
-            if body:
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Security-Policy",
-                                 f"default-src 'none'; script-src 'nonce-{nonce}'; connect-src 'self'")
-            self.end_headers()
-            if body:
-                self.wfile.write(body)
+            self.close_connection = True
+            try:
+                self.send_response(status)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                if status != 204:
+                    self.send_header("Content-Length", str(len(body)))
+                if body:
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    # Keep the same-origin POST's Origin header while limiting referrers.
+                    self.send_header("Referrer-Policy", "same-origin")
+                    self.send_header("Content-Security-Policy",
+                                     f"default-src 'none'; base-uri 'none'; script-src 'nonce-{nonce}'; "
+                                     "connect-src 'self'")
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+            except OSError:
+                evidence["response_errors"] += 1
+                return False
+            return True
+
+        def reject(self, reason):
+            evidence["rejections"][reason] += 1
+            self.reply(404)
+
+        def send_error(self, code, message=None, explain=None):
+            evidence["rejections"]["http_protocol"] += 1
+            self.reply(code)
 
         def do_GET(self):
-            if (evidence["get_completed"] or not self.matches(page_path)
-                    or self.headers.get_all("Content-Length") not in (None, ["0"])):
-                self.reply(404)
+            if not self.reached(page_path):
+                self.reject("get_path")
                 return
-            self.reply(200, html)
-            evidence["get_completed"] = True
+            if not self.allowed_headers() or self.headers.get_all("Content-Length") not in (None, ["0"]):
+                self.reject("get_headers")
+                return
+            if evidence["get_completed"]:
+                self.reject("get_repeated")
+                return
+            evidence["get_completed"] = self.reply(200, html)
 
         def do_POST(self):
-            if (not evidence["get_completed"] or rendered.is_set() or not self.matches(RENDER_RECEIPT_PATH)
-                    or self.headers.get_all("Origin") != [origin]
-                    or self.headers.get_all("Content-Type") != ["application/json"]
-                    or self.headers.get_all("Content-Length") != [str(len(expected))]
-                    or self.rfile.read(len(expected)) != expected):
-                self.reply(404)
+            if not self.reached(receipt_path):
+                self.reject("post_path")
                 return
-            self.reply(204)
-            evidence["js_receipt"] = {"nonce_matches": True, "heading": RENDER_HEADING, "pixel": RENDER_PIXEL}
-            rendered.set()
+            if not evidence["get_completed"] or rendered.is_set():
+                self.reject("post_out_of_sequence")
+                return
+            if not self.allowed_headers():
+                self.reject("post_headers")
+                return
+            origins = self.headers.get_all("Origin")
+            if origins != [origin]:
+                self.reject("post_origin_missing" if origins is None else "post_origin")
+                return
+            media_types = self.headers.get_all("Content-Type", [])
+            if len(media_types) != 1 or not re.fullmatch(
+                    r'application/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?',
+                    media_types[0].strip(), re.IGNORECASE | re.ASCII):
+                self.reject("post_content_type")
+                return
+            lengths = self.headers.get_all("Content-Length", [])
+            if (len(lengths) != 1 or not re.fullmatch(r"[1-9][0-9]{0,2}", lengths[0])
+                    or int(lengths[0]) > RENDER_MAX_RECEIPT_BYTES):
+                self.reject("post_content_length")
+                return
+            length = int(lengths[0])
+            try:
+                body = self.rfile.read(length)
+            except OSError:
+                self.reject("post_body_read")
+                return
+            if len(body) != length:
+                self.reject("post_body_read")
+                return
+            try:
+                receipt = json.loads(body.decode("utf-8"), object_pairs_hook=unique_fields)
+            except ValueError:
+                self.reject("post_json")
+                return
+            if not isinstance(receipt, dict) or receipt.keys() != {"nonce", "heading", "width", "height", "visible"}:
+                self.reject("post_fields")
+                return
+            if receipt["nonce"] != nonce or receipt["heading"] != heading:
+                self.reject("post_challenge")
+                return
+            if receipt["visible"] is not True or not all(
+                    type(receipt[key]) is int and 0 < receipt[key] <= RENDER_MAX_DIMENSION
+                    for key in ("width", "height")):
+                self.reject("post_layout")
+                return
+            if self.reply(204):
+                del receipt["nonce"]
+                evidence["js_receipt"] = {"nonce_matches": True, **receipt}
+                rendered.set()
 
     # Serial handling records the completed GET before handling the page's POST.
     with socketserver.TCPServer(("127.0.0.1", 0), Handler) as server:
         host = f"127.0.0.1:{server.server_address[1]}"
         origin = f"http://{host}"
         evidence.update(host=host, document_sha256=hashlib.sha256(html).hexdigest(),
-                        get_completed=False, js_receipt=None)
+                        get_requests=0, get_endpoint_requests=0, get_completed=False,
+                        post_requests=0, post_endpoint_requests=0, js_receipt=None,
+                        rejections=Counter(), response_errors=0)
         thread = threading.Thread(target=server.serve_forever, name="render-fixture")
         thread.start()
         try:
@@ -494,10 +578,20 @@ def rehearse(work, receipt):
                     mounted_read_only=True, same_install_path=True, bundle=BUNDLE)
 
     evidence = receipt.stage("回环渲染")
-    verify_loopback(tools, install, evidence)
-    after = read_bookmark(work)
-    evidence["bookmark"] = {"before": before, "after": after, "same_profile": True, "source": "profile/Default/Bookmarks"}
-    require(after == "found", "Old bookmark was missing from the private profile after replacement")
+    bookmark = {"before": before, "after": None, "same_profile": True, "source": "profile/Default/Bookmarks"}
+    evidence["bookmark"] = bookmark
+    render_verified = False
+    try:
+        verify_loopback(tools, install, evidence)
+        render_verified = True
+    finally:
+        try:
+            bookmark["after"] = read_bookmark(work)
+        except Exception:
+            bookmark["after"] = "read_error"
+            if render_verified:
+                raise
+    require(bookmark["after"] == "found", "Old bookmark was missing from the private profile after replacement")
 
 
 class Interrupted(BaseException):
