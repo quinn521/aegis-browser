@@ -65,6 +65,16 @@ Source: supported by source or the product contract. Partial: defined difference
 | Windows account, local core and diagnostic sharing | Not ported | Source | Not ported | Not ported |
 | Mac internal Access Options | Source | Not ported | Not ported | Not ported |
 | Desktop omnibox permission and focus restoration | Source | Source | Not ported | Not ported |
+| macOS per-site language and redirects | Source | Not ported | Partial | Partial |
+| Android Page Info site language | Partial | Not ported | Source | Partial |
+| macOS exact-host fingerprint protection exceptions | Source | Not ported | Not ported | Not ported |
+| macOS cross-site storage isolation | Source | Not ported | Not ported | Not ported |
+| macOS web battery privacy | Source | Not ported | Not ported | Not ported |
+| macOS strict site proxy and preconnect isolation | Source | Not ported | Not ported | Not ported |
+| Desktop shield risk status and site protection control | Source | Source | Not ported | Partial |
+| Windows subscription nodes, site routing and sign-in | Not ported | Source | Not ported | Not ported |
+| Desktop settings navigation and downloads entry | Source | Source | Not ported | Not ported |
+| Desktop internal addresses, icons and branding | Source | Source | Not ported | Not ported |
 | Android Access Options channel admission | Not ported | Not ported | Source | Not ported |
 
 ## iOS scope and evidence
@@ -525,11 +535,91 @@ Source：[apps/browser/release-feature-contract.json](../apps/browser/release-fe
 
 Runtime acceptance not completed for this item in this work。
 
+### macOS per-site language and redirects
+
+`mac-site-content-language` — This platform has a separate site settings path with its own scope and acceptance criteria.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json) · [apps/ios/BrowserKit/BrowserPreferences.swift](../apps/ios/BrowserKit/BrowserPreferences.swift)
+
+Runtime acceptance not completed for this item in this work。
+
+### Android Page Info site language
+
+`android-site-content-language` — This platform has a separate site settings path with its own scope and acceptance criteria.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json) · [apps/ios/BrowserKit/BrowserPreferences.swift](../apps/ios/BrowserKit/BrowserPreferences.swift)
+
+Runtime acceptance not completed for this item in this work。
+
+### macOS exact-host fingerprint protection exceptions
+
+`mac-site-fingerprint-exceptions` — This contract is scoped to macOS and does not register the same implementation here.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+Runtime acceptance not completed for this item in this work。
+
+### macOS cross-site storage isolation
+
+`mac-storage-partition` — This contract is scoped to macOS and does not register the same implementation here.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+Runtime acceptance not completed for this item in this work。
+
+### macOS web battery privacy
+
+`mac-web-battery` — This contract is scoped to macOS and does not register the same implementation here.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+Runtime acceptance not completed for this item in this work。
+
+### macOS strict site proxy and preconnect isolation
+
+`mac-strict-site-proxy` — This contract is scoped to macOS and does not register the same implementation here.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+Runtime acceptance not completed for this item in this work。
+
+### Desktop shield risk status and site protection control
+
+`desktop-shield-site-protection` — This platform has a separate site settings path with its own scope and acceptance criteria.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json) · [apps/ios/AegisApp/WebsiteEnhancementsView.swift](../apps/ios/AegisApp/WebsiteEnhancementsView.swift)
+
+Runtime acceptance not completed for this item in this work。
+
+### Windows subscription nodes, site routing and sign-in
+
+`windows-subscription-route` — This contract is scoped to Windows and does not register the same implementation here.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+Runtime acceptance not completed for this item in this work。
+
+### Desktop settings navigation and downloads entry
+
+`desktop-settings-navigation` — This contract is scoped to macOS / Windows and does not register the same implementation here.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+Runtime acceptance not completed for this item in this work。
+
+### Desktop internal addresses, icons and branding
+
+`desktop-internal-address-branding` — This contract is scoped to macOS / Windows and does not register the same implementation here.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+Runtime acceptance not completed for this item in this work。
+
 ### Android Access Options channel admission
 
 `android-access-options-admission` — This entry tracks channel admission for the standard Android APK.
 
-Source：[apps/browser/patches-android/0363-open-android-access-options-from-trusted-tab.patch](../apps/browser/patches-android/0363-open-android-access-options-from-trusted-tab.patch)
+Source：[apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch](../apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch)
 
 Runtime acceptance not completed for this item in this work。
 

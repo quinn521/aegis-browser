@@ -375,7 +375,18 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
   }
 
   function paint(state) {
-    const mode = state.mode === "global" || state.mode === "auto" ? state.mode : "manual";
+    const globalAdmitted = state.globalModeAdmitted !== false &&
+      (state.globalModeAdmitted === true || state.devAlphaExtensions !== false);
+    const expectedOptions = globalAdmitted
+      ? [manualOption, autoOption, globalOption]
+      : [manualOption, autoOption];
+    if (modes.options.length !== expectedOptions.length ||
+        modes.options.some((opt, idx) => opt !== expectedOptions[idx])) {
+      modes.replaceChildren(...expectedOptions);
+    }
+    const mode = (state.mode === "global" && globalAdmitted) || state.mode === "auto"
+      ? state.mode
+      : "manual";
     const autoSupported = state.automaticSupported !== false;
     autoOption.disabled = !autoSupported;
     autoOption.text = autoSupported
@@ -636,7 +647,7 @@ export function quotaDetails(summary) {
 
 // 统一驱动桌面代理/额度分区与 Android 原生设置「账号与额度」卡片：
 // 常驻展示已用流量与剩余流量（缺失或不一致回退「—」），非 Windows x64 绝不暴露任何节点控件。
-export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN") {
+export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN", setSigninRequired) {
   const lang = typeof language === "string" && language ? language : "zh-CN";
   const zh = lang.startsWith("zh");
   const isTraditional = /^zh-(?:TW|HK|Hant)/i.test(lang);
@@ -646,7 +657,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
   const plan = el("plan");
   const planStatus = el("planStatus");
   const signedOut = el("signedOut");
-  const summary = el("summary");
+  const summary = el("summary") || root.querySelector(".summary");
   const quotaRows = el("quotaRows");
   const usedLabel = el("usedLabel");
   const usedValue = el("usedValue");
@@ -671,6 +682,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
   const showWebsiteAccel = websiteAccelerationPanel(root, signal, call, zh);
 
   const setSignedOutCopy = (proxyControls) => {
+    if (!signedOut) return;
     if (proxyControls === false) {
       el("directTitle").textContent = text(
         "尚未登录 Aegis Link",
@@ -754,11 +766,20 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
     planStatus.textContent = "";
     delete planStatus.dataset.active;
     plan.textContent = "";
-    signedOut.hidden = true;
+    if (signedOut) signedOut.hidden = true;
     summary.hidden = false;
     setQuota(undefined, false);
     if (accountActions) accountActions.hidden = true;
     show(null);
+  }
+
+  function showSignedOut() {
+    clear();
+    setSigninRequired?.(true);
+    root.hidden = Boolean(setSigninRequired && !signedOutWebsiteAccel);
+    summary.hidden = true;
+    if (signedOut) signedOut.hidden = false;
+    showWebsiteAccel(signedOutWebsiteAccel);
   }
 
   function schedule(delay) {
@@ -784,19 +805,13 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
         if (signal.aborted) return;
         revision++;
         clearTimeout(timer);
-        clear();
-        summary.hidden = true;
-        signedOut.hidden = false;
-        showWebsiteAccel(signedOutWebsiteAccel);
+        showSignedOut();
       } catch (error) {
         if (signal.aborted) return;
         if (error === "signin") {
           revision++;
           clearTimeout(timer);
-          clear();
-          summary.hidden = true;
-          signedOut.hidden = false;
-          showWebsiteAccel(signedOutWebsiteAccel);
+          showSignedOut();
         } else {
           plan.textContent = text(
             "退出登录失败，请检查网络后重试。",
@@ -826,6 +841,8 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
       if (request !== revision) return;
       if (user.id !== account) clear();
       verified = true;
+      setSigninRequired?.(false);
+      root.hidden = false;
       account = user.id;
       const proxyControls = user.proxyControls !== false;
       setSignedOutCopy(proxyControls);
@@ -843,12 +860,17 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
       setQuota(quotaDetails(subscription), true);
     } catch (error) {
       if (request !== revision) return;
-      if (error === "signin") {
+      if (error === "signin" && !verified) {
+        showSignedOut();
+      } else if (error === "signin") {
+        // A subscription response can lose its account binding after a valid session.
+        // Confirm the new session before showing the sign-in action.
         clear();
-        summary.hidden = true;
-        signedOut.hidden = false;
-        showWebsiteAccel(signedOutWebsiteAccel);
+        plan.textContent = checking;
+        delay = 10000;
       } else {
+        setSigninRequired?.(false);
+        root.hidden = false;
         // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到占位行或节点控件。
         if (!verified) clear();
         else setQuota(undefined, true);
@@ -884,5 +906,5 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
   }, {once: true});
   document.addEventListener("visibilitychange", () => recheckSession(0), {signal});
   plan.textContent = checking;
-  void refresh();
+  return refresh();
 }

@@ -1,9 +1,9 @@
 {
-  "chromiumCommit": "aa8057651dc34373e52d0a0cefd7904a11b3e130",
-  "depsBlob": "b35a8409181b8861279ee465e6084c459ecc1c45",
+  "chromiumCommit": "03768130ff041b65ae5b9ec12e4f1902756ffb44",
+  "depsBlob": "d4bbab8a0b91458e39dc214f54441e05e87302b8",
   "dawn": {
-    "revision": "6e24542436a3ef58d4a1110f01712da9afbff3e3",
-    "depsBlob": "eb32330c6efe37e17d244dd363fd234d7c5710e7"
+    "revision": "e522a029d42b98403ca6d1979e8c6607ed61b12a",
+    "depsBlob": "3a738283a05d4fdf213e797a9c5240ba77094d26"
   },
   "packages": {
     "src/buildtools/linux64": [

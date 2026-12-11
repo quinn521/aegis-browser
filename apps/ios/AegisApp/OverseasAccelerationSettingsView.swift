@@ -458,7 +458,9 @@ struct RegionalAccelerationSettingsView: View {
                 }
                 Section {
                     scopeChoice(.all, title: "全量")
-                    scopeChoice(.categories, title: "按分类")
+                    if hostStores.supportsCategoriesAndCustomRuleImport {
+                        scopeChoice(.categories, title: "按分类")
+                    }
                 } header: {
                     Text("加速范围")
                 } footer: {

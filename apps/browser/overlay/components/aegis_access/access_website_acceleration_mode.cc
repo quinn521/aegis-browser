@@ -195,8 +195,13 @@ std::string_view WebsiteSiteRouteChoiceToString(WebsiteSiteRouteChoice choice) {
 WebsiteAccelerationMode EffectiveWebsiteAccelerationMode(
     WebsiteAccelerationMode configured_mode,
     bool is_off_the_record,
-    bool account_acceleration_admitted) {
+    bool account_acceleration_admitted,
+    bool global_mode_admitted) {
   if (is_off_the_record || !account_acceleration_admitted) {
+    return WebsiteAccelerationMode::kManual;
+  }
+  if (configured_mode == WebsiteAccelerationMode::kGlobal &&
+      !global_mode_admitted) {
     return WebsiteAccelerationMode::kManual;
   }
   return configured_mode;
@@ -212,9 +217,11 @@ GlobalModeEvaluation EvaluateWebsiteGlobalMode(
     bool catalog_has_nodes,
     bool core_preparing,
     bool core_ready,
-    bool catalog_failed) {
+    bool catalog_failed,
+    bool global_mode_admitted) {
   const auto effective = EffectiveWebsiteAccelerationMode(
-      configured_mode, is_off_the_record, account_acceleration_admitted);
+      configured_mode, is_off_the_record, account_acceleration_admitted,
+      global_mode_admitted);
   if (effective != WebsiteAccelerationMode::kGlobal) {
     return GlobalModeEvaluation{
         .effective_mode = effective,

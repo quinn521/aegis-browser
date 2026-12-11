@@ -413,25 +413,27 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
     return input;
   };
 
-  // 1) Beta 渠道 (devAlphaExtensions: false)：隐藏按分类与本地导入卡片。
+  // 1) Beta 渠道 (devAlphaExtensions: false, globalModeAdmitted: false)：隐藏按分类、全局模式与本地导入卡片。
   panel(true);
   await answer({
     account: "acct-beta",
     mode: "auto",
     automaticSupported: true,
     devAlphaExtensions: false,
+    globalModeAdmitted: false,
     status: "ready",
     regionChoice: "cn",
     effectiveRegion: "cn",
     communityRules: { enabled: true, count: 4474, version: "20261128011702" },
     gcsaRules: { enabled: true, available: true, count: 64, version: "v1-93cffbff" },
   });
+  assert.deepEqual(fields.get("accelMode").options.map((o) => o.value), ["manual", "auto"]);
   assert.equal(fields.get("ruleCommunityScopeBox").hidden, true);
   assert.equal(fields.get("ruleCustomCard").hidden, true);
   assert.equal(fields.get("ruleOverseasCategories").hidden, true);
   assert.equal(fields.get("ruleMainlandCategories").hidden, true);
 
-  // 2) DEV/Alpha 渠道 (devAlphaExtensions: true)：展示按分类与本地导入控件。
+  // 2) DEV/Alpha 渠道 (devAlphaExtensions: true, globalModeAdmitted: true)：展示按分类、全局模式与本地导入控件。
   const scopeSelect = fields.get("ruleCommunityScope");
   scopeSelect.value = "categories";
   scopeSelect.onchange();
@@ -440,6 +442,7 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
     mode: "auto",
     automaticSupported: true,
     devAlphaExtensions: true,
+    globalModeAdmitted: true,
     status: "ready",
     regionChoice: "cn",
     effectiveRegion: "cn",
@@ -454,6 +457,7 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
     gcsaRules: { enabled: true, available: true, count: 64, version: "v1-93cffbff" },
     customRules: { available: true, hasSnapshot: false, enabled: false, count: 0, errorCode: "", errorLine: 0 },
   }), { communityScope: "categories" });
+  assert.deepEqual(fields.get("accelMode").options.map((o) => o.value), ["manual", "auto", "global"]);
   assert.equal(fields.get("ruleCommunityScopeBox").hidden, false);
   assert.equal(fields.get("ruleOverseasCategories").hidden, false);
   assert.equal(fields.get("ruleMainlandCategories").hidden, true);
@@ -741,4 +745,35 @@ test("Android A-1 账号与额度卡片：常驻 128-bit 已用/剩余流量（�
   assert.equal(fields.get("summary").hidden, true);
   assert.equal(fields.get("quotaRows").hidden, true);
   assert.equal(fields.get("identity").textContent, "");
+});
+
+test("native proxy settings use the shell's sign-in action and recheck a stale quota response", async (t) => {
+  const fields = new Map(["summary", "identity", "planStatus", "plan", "quotaRows",
+    "usedValue", "remainingValue"].map(id => [id, {dataset: {}, textContent: ""}]));
+  const root = {
+    hidden: false,
+    querySelector: selector => selector === "#summary" ? null : fields.get(selector.slice(1)) ?? null,
+  };
+  globalThis.document = {addEventListener() {}, hidden: false};
+  const lifecycle = new AbortController();
+  t.after(() => {
+    lifecycle.abort();
+    delete globalThis.document;
+  });
+  const signIn = [];
+  const init = call => initializeAccountQuotaCard(root, lifecycle.signal, call, "en",
+    required => signIn.push(required));
+
+  await init(async () => { throw "signin"; });
+  assert.deepEqual(signIn, [true]);
+  assert.equal(root.hidden, true);
+
+  await init(async action => {
+    if (action === "session") return {id: "account", email: "fixture@example.test", proxyControls: false};
+    assert.equal(action, "subscription");
+    throw "signin";
+  });
+  assert.deepEqual(signIn, [true, false]);
+  assert.equal(root.hidden, false);
+  assert.equal(fields.get("plan").textContent, "Checking sign-in status…");
 });

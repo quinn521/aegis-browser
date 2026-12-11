@@ -14,6 +14,10 @@ public enum AccessAccountNodeScheduleAction: String, Equatable, Sendable {
     case selectNode
     case retireToUnavailable
     case revokeSession
+    case promoteToUdpBoost
+    case fallbackFromUdpThrottle
+    case fallbackToCdn
+    case recoverToPrimaryDirect
 }
 
 public struct AccessAccountNodeScheduleTransition: Equatable, Sendable {
@@ -27,32 +31,69 @@ public struct AccessAccountNodeScheduleTransition: Equatable, Sendable {
     public let purgeAccountState: Bool
 }
 
-/// Hidden server-ordered node scheduler for Aegis Link managed proxies.
+/// Hidden tiered node scheduler for Aegis Link managed proxies (locked Xray v26.11.9).
 ///
 /// Mirrors C++ `aegis_access::AccountNodeScheduler`:
-/// - Whole-catalog replacement keyed by `(accountID, generation)`.
-/// - Defaults to first node in server order; sticky across catalog reorders
-///   while `id` and `AccessRealityVisionParameters` remain identical.
-/// - Fails over to next node in server order after 2 consecutive HTTPS `204`
-///   probe failures or an unexpected core exit, fencing affected documents first.
-/// - Immediately fences & retires active core if active node disappears or
-///   rotates wire parameters.
-/// - Immediately revokes routes, stops core, and flags `purgeAccountState` on
-///   sign-out, 401/403, cookie revocation, or account switch.
+/// - Tier 1 (`primaryDirect`): VLESS + REALITY + Vision — daily default, sticky.
+/// - Tier 2 (`udpBoost`): Hysteria2 — speculative upgrade on HD video or peak
+///   congestion, with local UDP throttling/QoS detection & cooldown fallback to
+///   Tier 1 (reset on OS network changes).
+/// - Tier 3 (`cdnFallback`): VLESS + XHTTP + TLS (e.g. US-XHTTP-CF) — entered
+///   only when all direct nodes fail, with periodic and network-change recovery
+///   back to Tier 1.
 /// - Never exposes node names, node IDs, latencies, or egress addresses to UI,
 ///   and never persists node credentials or selected node ID.
 public struct AccessAccountNodeScheduler: Sendable {
     public static let probeFailureThreshold = 2
+    public static let congestionLatencyThresholdMs: UInt32 = 500
+    public static let videoCongestionLatencyThresholdMs: UInt32 = 250
+    public static let congestionSampleThreshold = 2
+    public static let cdnRecoveryProbeThreshold = 5
 
     public private(set) var state: AccessAccountNodeSchedulerState = .signedOut
     public private(set) var accountID: String = ""
     public private(set) var catalogGeneration: UInt64 = 0
     public private(set) var consecutiveProbeFailures: Int = 0
+    public private(set) var udpThrottledInCurrentNetwork: Bool = false
     private var catalog: [AccessLinkManagedProxyNode] = []
     private var faultedNodeIDs: Set<String> = []
     public private(set) var activeNode: AccessLinkManagedProxyNode?
 
+    // Tiered hidden scheduling state (never persisted or exposed to UI/logs).
+    private var highBandwidthVideoDemand: Bool = false
+    private var consecutiveHighLatencyProbes: Int = 0
+    private var udpBoostTrialPending: Bool = false
+    private var udpTrialBaselineLatencyMs: UInt32?
+    private var udpTrialFallbackPrimaryID: String?
+    private var consecutiveCdnHealthyProbes: Int = 0
+
     public init() {}
+
+    public static func isHighBandwidthVideoHost(_ rawHost: String) -> Bool {
+        var lower = rawHost.lowercased()
+        while lower.hasSuffix(".") { lower.removeLast() }
+        guard !lower.isEmpty else { return false }
+        let videoDomains = [
+            "youtube.com", "youtu.be", "googlevideo.com", "netflix.com",
+            "vimeo.com", "twitch.tv", "disneyplus.com", "hulu.com",
+            "bilibili.com", "iqiyi.com", "youku.com", "v.qq.com",
+        ]
+        return videoDomains.contains { domain in
+            lower == domain || lower.hasSuffix("." + domain)
+        }
+    }
+
+    private mutating func resetPerAccountPolicyState() {
+        faultedNodeIDs.removeAll()
+        consecutiveProbeFailures = 0
+        udpThrottledInCurrentNetwork = false
+        highBandwidthVideoDemand = false
+        consecutiveHighLatencyProbes = 0
+        udpBoostTrialPending = false
+        udpTrialBaselineLatencyMs = nil
+        udpTrialFallbackPrimaryID = nil
+        consecutiveCdnHealthyProbes = 0
+    }
 
     public mutating func applyCatalog(
         accountID nextAccountRaw: String,
@@ -71,10 +112,9 @@ public struct AccessAccountNodeScheduler: Sendable {
             state = .signedOut
             accountID = ""
             catalogGeneration = generation
-            consecutiveProbeFailures = 0
             catalog.removeAll()
-            faultedNodeIDs.removeAll()
             activeNode = nil
+            resetPerAccountPolicyState()
             return AccessAccountNodeScheduleTransition(
                 action: .revokeSession,
                 state: .signedOut,
@@ -107,15 +147,19 @@ public struct AccessAccountNodeScheduler: Sendable {
         catalogGeneration = generation
 
         if switchedAccount {
-            consecutiveProbeFailures = 0
-            faultedNodeIDs.removeAll()
             activeNode = nil
+            resetPerAccountPolicyState()
         }
 
         if failed {
             catalog.removeAll()
             activeNode = nil
             consecutiveProbeFailures = 0
+            consecutiveHighLatencyProbes = 0
+            udpBoostTrialPending = false
+            udpTrialBaselineLatencyMs = nil
+            udpTrialFallbackPrimaryID = nil
+            consecutiveCdnHealthyProbes = 0
             state = .catalogFailed
             return AccessAccountNodeScheduleTransition(
                 action: .retireToUnavailable,
@@ -176,6 +220,11 @@ public struct AccessAccountNodeScheduler: Sendable {
         if nodes.isEmpty {
             activeNode = nil
             consecutiveProbeFailures = 0
+            consecutiveHighLatencyProbes = 0
+            udpBoostTrialPending = false
+            udpTrialBaselineLatencyMs = nil
+            udpTrialFallbackPrimaryID = nil
+            consecutiveCdnHealthyProbes = 0
             state = .allNodesUnavailable
             return AccessAccountNodeScheduleTransition(
                 action: .retireToUnavailable,
@@ -193,7 +242,12 @@ public struct AccessAccountNodeScheduler: Sendable {
         if !switchedAccount,
            let current = previousActive,
            !faultedNodeIDs.contains(current.id),
-           let matching = nodes.first(where: { $0.id == current.id && $0.parameters == current.parameters }) {
+           let matching = nodes.first(where: {
+               $0.id == current.id
+                   && $0.protocolKind == current.protocolKind
+                   && $0.tier == current.tier
+                   && $0.outboundNode == current.outboundNode
+           }) {
             activeNode = matching
             state = .ready
             return AccessAccountNodeScheduleTransition(
@@ -210,7 +264,12 @@ public struct AccessAccountNodeScheduler: Sendable {
 
         // Either initial selection, account switch, active node vanished, or active node rotated parameters.
         consecutiveProbeFailures = 0
-        if let next = firstHealthyCandidate(startingAfterID: previousActive?.id) {
+        consecutiveHighLatencyProbes = 0
+        udpBoostTrialPending = false
+        udpTrialBaselineLatencyMs = nil
+        udpTrialFallbackPrimaryID = nil
+        consecutiveCdnHealthyProbes = 0
+        if let next = initialTieredCandidate() {
             activeNode = next
             state = .ready
             return AccessAccountNodeScheduleTransition(
@@ -240,8 +299,111 @@ public struct AccessAccountNodeScheduler: Sendable {
     }
 
     public mutating func recordProbeSuccess() {
-        guard state == .ready, activeNode != nil else { return }
+        _ = recordProbeSuccess(latencyMs: nil)
+    }
+
+    @discardableResult
+    public mutating func recordProbeSuccess(latencyMs: UInt32?) -> AccessAccountNodeScheduleTransition {
+        guard state == .ready, let current = activeNode else {
+            return AccessAccountNodeScheduleTransition(
+                action: .ignoreStale,
+                state: state,
+                accountID: accountID,
+                previousAccountID: nil,
+                selectedNode: activeNode,
+                fenceBeforeStop: false,
+                retireActiveCore: false,
+                purgeAccountState: false
+            )
+        }
         consecutiveProbeFailures = 0
+
+        // Case A: Evaluate speculative Tier 2 Hysteria2 trial for local UDP throttling.
+        if current.tier == .udpBoost, udpBoostTrialPending, let rtt = latencyMs {
+            udpBoostTrialPending = false
+            let udpNotBetter = udpTrialBaselineLatencyMs.map { rtt >= $0 } ?? false
+            let fallbackID = udpTrialFallbackPrimaryID
+            udpTrialBaselineLatencyMs = nil
+            udpTrialFallbackPrimaryID = nil
+            highBandwidthVideoDemand = false
+            if udpNotBetter {
+                udpThrottledInCurrentNetwork = true
+                if let fallback = fallbackID.flatMap({ id in catalog.first(where: { $0.id == id }) })
+                    ?? firstHealthyInTier(.primaryDirect, startingAfterID: nil) {
+                    faultedNodeIDs.remove(fallback.id)
+                    return transition(to: fallback, action: .fallbackFromUdpThrottle, fenceAndRetire: true)
+                }
+            }
+            return keepActiveTransition(current)
+        }
+
+        // Case B: Running on Tier 1 (VLESS REALITY Vision) — congestion / HD video promotion.
+        if current.tier == .primaryDirect, let rtt = latencyMs {
+            let videoCongested = highBandwidthVideoDemand && rtt >= Self.videoCongestionLatencyThresholdMs
+            if rtt >= Self.congestionLatencyThresholdMs {
+                consecutiveHighLatencyProbes += 1
+            } else {
+                consecutiveHighLatencyProbes = 0
+            }
+            if !udpThrottledInCurrentNetwork,
+               (videoCongested || consecutiveHighLatencyProbes >= Self.congestionSampleThreshold),
+               let udpNode = firstHealthyInTier(.udpBoost, startingAfterID: nil) {
+                udpBoostTrialPending = true
+                udpTrialBaselineLatencyMs = rtt
+                udpTrialFallbackPrimaryID = current.id
+                highBandwidthVideoDemand = false
+                return transition(to: udpNode, action: .promoteToUdpBoost, fenceAndRetire: true)
+            }
+            return keepActiveTransition(current)
+        }
+
+        // Case C: Running on Tier 3 CDN fallback — periodic recovery back to Tier 1.
+        if current.tier == .cdnFallback, latencyMs != nil {
+            consecutiveCdnHealthyProbes += 1
+            if consecutiveCdnHealthyProbes >= Self.cdnRecoveryProbeThreshold {
+                consecutiveCdnHealthyProbes = 0
+                faultedNodeIDs.removeAll()
+                if let primary = firstHealthyInTier(.primaryDirect, startingAfterID: nil) {
+                    return transition(to: primary, action: .recoverToPrimaryDirect, fenceAndRetire: true)
+                }
+            }
+        }
+
+        return keepActiveTransition(current)
+    }
+
+    public mutating func recordHighBandwidthVideoDemand() {
+        guard let current = activeNode, current.tier == .primaryDirect, !udpThrottledInCurrentNetwork else { return }
+        highBandwidthVideoDemand = true
+    }
+
+    @discardableResult
+    public mutating func handleNetworkChanged() -> AccessAccountNodeScheduleTransition {
+        udpThrottledInCurrentNetwork = false
+        highBandwidthVideoDemand = false
+        consecutiveHighLatencyProbes = 0
+        udpBoostTrialPending = false
+        udpTrialBaselineLatencyMs = nil
+        udpTrialFallbackPrimaryID = nil
+        consecutiveCdnHealthyProbes = 0
+
+        if let current = activeNode, current.tier == .cdnFallback {
+            faultedNodeIDs.removeAll()
+            if let primary = firstHealthyInTier(.primaryDirect, startingAfterID: nil) {
+                return transition(to: primary, action: .recoverToPrimaryDirect, fenceAndRetire: true)
+            }
+        }
+
+        return AccessAccountNodeScheduleTransition(
+            action: .keepActive,
+            state: state,
+            accountID: accountID,
+            previousAccountID: nil,
+            selectedNode: activeNode,
+            fenceBeforeStop: false,
+            retireActiveCore: false,
+            purgeAccountState: false
+        )
     }
 
     public mutating func recordProbeFailure() -> AccessAccountNodeScheduleTransition {
@@ -259,16 +421,7 @@ public struct AccessAccountNodeScheduler: Sendable {
         }
         consecutiveProbeFailures += 1
         if consecutiveProbeFailures < Self.probeFailureThreshold {
-            return AccessAccountNodeScheduleTransition(
-                action: .keepActive,
-                state: .ready,
-                accountID: accountID,
-                previousAccountID: nil,
-                selectedNode: current,
-                fenceBeforeStop: false,
-                retireActiveCore: false,
-                purgeAccountState: false
-            )
+            return keepActiveTransition(current)
         }
         return advanceFromFaultedActiveNode(current)
     }
@@ -304,21 +457,28 @@ public struct AccessAccountNodeScheduler: Sendable {
                 purgeAccountState: false
             )
         }
-        if activeNode != nil && state == .ready {
+        if let current = activeNode, state == .ready {
+            return keepActiveTransition(current)
+        }
+        faultedNodeIDs.removeAll()
+        consecutiveProbeFailures = 0
+        consecutiveHighLatencyProbes = 0
+        udpBoostTrialPending = false
+        udpTrialBaselineLatencyMs = nil
+        udpTrialFallbackPrimaryID = nil
+        consecutiveCdnHealthyProbes = 0
+        guard let first = initialTieredCandidate() else {
             return AccessAccountNodeScheduleTransition(
-                action: .keepActive,
-                state: .ready,
+                action: .retireToUnavailable,
+                state: .allNodesUnavailable,
                 accountID: accountID,
                 previousAccountID: nil,
-                selectedNode: activeNode,
+                selectedNode: nil,
                 fenceBeforeStop: false,
                 retireActiveCore: false,
                 purgeAccountState: false
             )
         }
-        faultedNodeIDs.removeAll()
-        consecutiveProbeFailures = 0
-        let first = catalog[0]
         activeNode = first
         state = .ready
         return AccessAccountNodeScheduleTransition(
@@ -333,25 +493,99 @@ public struct AccessAccountNodeScheduler: Sendable {
         )
     }
 
+    private mutating func transition(
+        to next: AccessLinkManagedProxyNode,
+        action: AccessAccountNodeScheduleAction,
+        fenceAndRetire: Bool
+    ) -> AccessAccountNodeScheduleTransition {
+        activeNode = next
+        consecutiveProbeFailures = 0
+        consecutiveHighLatencyProbes = 0
+        if next.tier != .cdnFallback {
+            consecutiveCdnHealthyProbes = 0
+        }
+        state = .ready
+        return AccessAccountNodeScheduleTransition(
+            action: action,
+            state: .ready,
+            accountID: accountID,
+            previousAccountID: nil,
+            selectedNode: next,
+            fenceBeforeStop: fenceAndRetire,
+            retireActiveCore: fenceAndRetire,
+            purgeAccountState: false
+        )
+    }
+
+    private func keepActiveTransition(_ node: AccessLinkManagedProxyNode) -> AccessAccountNodeScheduleTransition {
+        AccessAccountNodeScheduleTransition(
+            action: .keepActive,
+            state: .ready,
+            accountID: accountID,
+            previousAccountID: nil,
+            selectedNode: node,
+            fenceBeforeStop: false,
+            retireActiveCore: false,
+            purgeAccountState: false
+        )
+    }
+
     private mutating func advanceFromFaultedActiveNode(
         _ faulted: AccessLinkManagedProxyNode
     ) -> AccessAccountNodeScheduleTransition {
         faultedNodeIDs.insert(faulted.id)
         consecutiveProbeFailures = 0
-        if let next = firstHealthyCandidate(startingAfterID: faulted.id) {
-            activeNode = next
-            state = .ready
-            return AccessAccountNodeScheduleTransition(
-                action: .selectNode,
-                state: .ready,
-                accountID: accountID,
-                previousAccountID: nil,
-                selectedNode: next,
-                fenceBeforeStop: true,
-                retireActiveCore: true,
-                purgeAccountState: false
-            )
+        consecutiveHighLatencyProbes = 0
+
+        // Speculative Tier 2 trial failed -> try another Tier 2, else mark local UDP throttled & return to Tier 1.
+        if faulted.tier == .udpBoost, udpBoostTrialPending {
+            if let nextUdp = firstHealthyInTier(.udpBoost, startingAfterID: faulted.id) {
+                return transition(to: nextUdp, action: .selectNode, fenceAndRetire: true)
+            }
+            udpThrottledInCurrentNetwork = true
+            udpBoostTrialPending = false
+            udpTrialBaselineLatencyMs = nil
+            let fallbackID = udpTrialFallbackPrimaryID
+            udpTrialFallbackPrimaryID = nil
+            if let fallback = fallbackID.flatMap({ id in catalog.first(where: { $0.id == id }) })
+                ?? firstHealthyInTier(.primaryDirect, startingAfterID: nil) {
+                faultedNodeIDs.remove(fallback.id)
+                return transition(to: fallback, action: .fallbackFromUdpThrottle, fenceAndRetire: true)
+            }
         }
+
+        switch faulted.tier {
+        case .primaryDirect:
+            if let nextPrimary = firstHealthyInTier(.primaryDirect, startingAfterID: faulted.id) {
+                return transition(to: nextPrimary, action: .selectNode, fenceAndRetire: true)
+            }
+            if !udpThrottledInCurrentNetwork,
+               let nextUdp = firstHealthyInTier(.udpBoost, startingAfterID: nil) {
+                return transition(to: nextUdp, action: .selectNode, fenceAndRetire: true)
+            }
+            if let nextCdn = firstHealthyInTier(.cdnFallback, startingAfterID: nil) {
+                consecutiveCdnHealthyProbes = 0
+                return transition(to: nextCdn, action: .fallbackToCdn, fenceAndRetire: true)
+            }
+        case .udpBoost:
+            if let nextUdp = firstHealthyInTier(.udpBoost, startingAfterID: faulted.id) {
+                return transition(to: nextUdp, action: .selectNode, fenceAndRetire: true)
+            }
+            udpThrottledInCurrentNetwork = true
+            if let nextPrimary = firstHealthyInTier(.primaryDirect, startingAfterID: nil) {
+                return transition(to: nextPrimary, action: .fallbackFromUdpThrottle, fenceAndRetire: true)
+            }
+            if let nextCdn = firstHealthyInTier(.cdnFallback, startingAfterID: nil) {
+                consecutiveCdnHealthyProbes = 0
+                return transition(to: nextCdn, action: .fallbackToCdn, fenceAndRetire: true)
+            }
+        case .cdnFallback:
+            if let nextCdn = firstHealthyInTier(.cdnFallback, startingAfterID: faulted.id) {
+                consecutiveCdnHealthyProbes = 0
+                return transition(to: nextCdn, action: .selectNode, fenceAndRetire: true)
+            }
+        }
+
         activeNode = nil
         state = .allNodesUnavailable
         return AccessAccountNodeScheduleTransition(
@@ -366,18 +600,35 @@ public struct AccessAccountNodeScheduler: Sendable {
         )
     }
 
-    private func firstHealthyCandidate(startingAfterID afterID: String?) -> AccessLinkManagedProxyNode? {
+    private func initialTieredCandidate() -> AccessLinkManagedProxyNode? {
+        if let primary = firstHealthyInTier(.primaryDirect, startingAfterID: nil) {
+            return primary
+        }
+        if !udpThrottledInCurrentNetwork,
+           let udp = firstHealthyInTier(.udpBoost, startingAfterID: nil) {
+            return udp
+        }
+        if let cdn = firstHealthyInTier(.cdnFallback, startingAfterID: nil) {
+            return cdn
+        }
+        return firstHealthyInTier(.udpBoost, startingAfterID: nil)
+    }
+
+    private func firstHealthyInTier(
+        _ tier: AccessLinkNodeTier,
+        startingAfterID afterID: String?
+    ) -> AccessLinkManagedProxyNode? {
         guard !catalog.isEmpty else { return nil }
         if let afterID, let idx = catalog.firstIndex(where: { $0.id == afterID }) {
             let count = catalog.count
             for offset in 1...count {
                 let candidate = catalog[(idx + offset) % count]
-                if !faultedNodeIDs.contains(candidate.id) {
+                if candidate.tier == tier && !faultedNodeIDs.contains(candidate.id) {
                     return candidate
                 }
             }
             return nil
         }
-        return catalog.first { !faultedNodeIDs.contains($0.id) }
+        return catalog.first { $0.tier == tier && !faultedNodeIDs.contains($0.id) }
     }
 }

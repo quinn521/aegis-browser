@@ -1283,6 +1283,40 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             self.assertEqual(ci.windows_system_executable('taskkill.exe'),
                              str(taskkill.resolve()))
 
+    def test_pinned_browser_input_bytes_survive_autocrlf_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src, checkout = root / 'export', root / 'checkout'
+            src.mkdir()
+            def git(*args):
+                return ci.git(src, *args)
+            git('init', '-q'); git('config', 'user.name', 'CI test')
+            git('config', 'user.email', 'ci@example.invalid')
+            git('config', 'core.autocrlf', 'false')
+            (src / 'value').write_bytes(b'base\n')
+            git('add', 'value'); git('commit', '-qm', 'base')
+            (src / 'value').write_bytes(b'fixed\n')
+            git('commit', '-qam', 'fix')
+            mail = subprocess.check_output(
+                [ci.git_executable(), '-C', str(src), 'format-patch', '-1', '--stdout'])
+            (src / '.gitattributes').write_bytes((ci.ROOT / '.gitattributes').read_bytes())
+            asset = 'apps/browser/overlay/components/webui/version/resources/aegis_product_logo.svg'
+            inputs = {'apps/browser/patches/fix.patch': mail,
+                      'apps/browser/patches/v8/fix.patch': mail,
+                      asset: (ci.ROOT / asset).read_bytes()}
+            for name, data in inputs.items():
+                destination = src / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(data)
+            git('add', '.gitattributes', *inputs); git('commit', '-qm', 'export pinned browser inputs')
+            # Reproduce the Windows host setting at initial checkout, before any
+            # consumer can normalize or interpret the exported patch stream.
+            subprocess.run([ci.git_executable(), '-c', 'core.autocrlf=true', 'clone',
+                            '-q', str(src), str(checkout)], check=True, shell=False)
+            for name, data in inputs.items():
+                with self.subTest(path=name):
+                    self.assertEqual((checkout / name).read_bytes(), data)
+
     def test_sync_replays_the_outgoing_product_revision_before_accepting_an_incoming_series(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -1307,6 +1341,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 ci.git(repo, 'config', 'user.email', 'test@example.invalid')
                 ci.git(repo, 'config', 'core.autocrlf', 'false')
                 ci.git(repo, 'config', 'commit.gpgsign', 'false')
+            ci.git(product, 'commit', '--allow-empty', '-qm', 'common product ancestor')
             (v8 / 'input').write_bytes(b'base\n')
             ci.git(v8, 'add', 'input')
             ci.git(v8, 'commit', '-qm', 'V8 base')
@@ -1325,6 +1360,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 (folder / 'series').write_text('fixture.patch\n')
             ci.git(product, 'add', '.')
             ci.git(product, 'commit', '-qm', 'accepted product inputs')
+            outgoing_product = ci.git(product, 'rev-parse', 'HEAD')
             ci.git(v8, 'commit', '--amend', '-qm', 'alternate replay identity')
             outgoing_v8 = ci.git(v8, 'rev-parse', 'HEAD')
             outgoing_chromium = ci.git(source, 'rev-parse', 'HEAD')
@@ -1367,6 +1403,28 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 with self.assertRaisesRegex(ValueError, 'authenticated outgoing patch series'):
                     ci.verify_sync_v8(source, patches, incoming)
                 product_boundary.unlink()
+
+                incoming_product = ci.git(product, 'rev-parse', 'HEAD')
+                ci.git(product, 'checkout', '-q', '--detach', outgoing_product + '^')
+                ci.git(product, 'checkout', incoming_product, '--', 'apps/browser')
+                ci.git(product, 'commit', '-qm', 'upstream product inputs')
+                upstream_product = ci.git(product, 'rev-parse', 'HEAD')
+                # The accepted product inputs exist on another branch but are not ancestors yet.
+                with self.assertRaisesRegex(ValueError, 'authenticated outgoing patch series'):
+                    ci.verify_sync_v8(source, patches, incoming)
+
+                # Keep the incoming inputs in the backflow and put the accepted inputs on its second parent.
+                ci.git(product, 'merge', '--no-ff', '-s', 'ours', '-qm', 'backflow', outgoing_product)
+                backflow_product = ci.git(product, 'rev-parse', 'HEAD')
+                with self.subTest(product_revision='backflow head'):
+                    ci.verify_sync_v8(source, patches, incoming)
+                ci.git(product, 'checkout', '-q', '--detach', upstream_product)
+                ci.git(product, 'merge', '--no-ff', '-qm', 'GitHub merge of backflow PR', backflow_product)
+                self.assertEqual(ci.git(product, 'rev-parse', 'HEAD^2^2'), outgoing_product)
+                with self.subTest(product_revision='merged backflow PR'):
+                    ci.verify_sync_v8(source, patches, incoming)
+                self.assertEqual(ci.git(source, 'rev-parse', 'HEAD'), outgoing_chromium)
+                self.assertEqual(ci.git(v8, 'rev-parse', 'HEAD'), outgoing_v8)
 
                 (v8 / 'input').write_bytes(b'changed\n')
                 with self.assertRaisesRegex(ValueError, 'local V8 changes'):
