@@ -4599,6 +4599,12 @@ To change this setting, <ph name="BEGIN_LINK">BEGIN_LINK</ph>delete the Chrome d
       <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_STATUS_MANDATORY_BYPASS" desc="Subtitle in Page Info when the current host is in the mandatory bypass scope.">
         Always uses direct connection
       </message>
+      <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_STATUS_CONNECTING" desc="Page Info subtitle for the current Aegis connection service state.">
+        Connecting to Aegis
+      </message>
+      <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_STATUS_UNAVAILABLE" desc="Page Info subtitle for the current Aegis connection service state.">
+        Aegis connection service unavailable
+      </message>
       <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_STATUS_USING_SERVICE" desc="Subtitle in Page Info when the current site is using the Aegis connection service.">
         Using connection service
       </message>
@@ -4640,6 +4646,9 @@ To change this setting, <ph name="BEGIN_LINK">BEGIN_LINK</ph>delete the Chrome d
       </message>
       <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_OPEN_SETTINGS" desc="Button in Page Info to open the Aegis account and acceleration settings screen.">
         Account and acceleration settings
+      </message>
+      <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_MODE_SUMMARY_AUTO" desc="Page Info label for the active Automatic website acceleration mode.">
+        Automatic mode
       </message>
       <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_MODE_SUMMARY_MANUAL" desc="Summary line showing Manual acceleration mode is active.">
         Current mode: Manual

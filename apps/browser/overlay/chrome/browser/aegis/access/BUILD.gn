@@ -317,6 +317,7 @@ source_set("access_navigation_retry_tab_helper") {
   ]
   deps = [
     "//components/error_page/content/browser",
+    "//components/performance_manager",
     "//ui/base",
   ]
 }

@@ -2228,4 +2228,7 @@
 <translation id="6298271872824427128">当前模式：手动</translation>
 <translation id="7081254918499154195">当前模式：全局</translation>
 <translation id="8678754806175109419">请先在设置中登录 Aegis Link 账号，再为当前站点启用连接服务。</translation>
+<translation id="1965811256417474899">正在连接 Aegis</translation>
+<translation id="3049663448325002448">Aegis 连接服务不可用</translation>
+<translation id="1446730504313358169">自动模式</translation>
 </translationbundle>

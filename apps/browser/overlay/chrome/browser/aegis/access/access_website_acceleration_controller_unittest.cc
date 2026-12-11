@@ -581,13 +581,13 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
 #else  // BUILDFLAG(IS_ANDROID)
 
 TEST_F(AccessWebsiteAccelerationControllerTest,
-       AndroidManualAndGlobalModeWithPerSiteOverridesAndSubdomainMatching) {
+       AndroidManualAndAutomaticModesWithPerSiteOverrides) {
   using aegis_access::WebsiteAccelerationMode;
   using aegis_access::WebsiteSiteRouteChoice;
 
-  EXPECT_FALSE(controller_->IsAutomaticModeSupported());
+  EXPECT_TRUE(controller_->IsAutomaticModeSupported());
   EXPECT_EQ(controller_->EffectiveMode(), WebsiteAccelerationMode::kManual);
-  EXPECT_FALSE(controller_->SetMode(WebsiteAccelerationMode::kAutomatic));
+  EXPECT_FALSE(controller_->SetMode(WebsiteAccelerationMode::kGlobal));
 
   // Signed-out per-site acceleration must be rejected.
   EXPECT_FALSE(controller_->SetSiteChoice(AccessSiteHost{"example.com"},
@@ -632,25 +632,31 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
   EXPECT_TRUE(accel_snap.site_accelerated_effectively);
   EXPECT_EQ(accel_snap.site_choice, WebsiteSiteRouteChoice::kUseService);
 
-  // Switch to Global mode: unrelated host accelerates, while per-site
-  // "使用原有连接" and mandatory bypasses remain direct.
-  base::test::TestFuture<bool> set_global;
-  ASSERT_TRUE(controller_->SetMode(WebsiteAccelerationMode::kGlobal,
-                                   set_global.GetCallback()));
-  EXPECT_TRUE(set_global.Get());
-  EXPECT_EQ(controller_->EffectiveMode(), WebsiteAccelerationMode::kGlobal);
-  EXPECT_TRUE(is_proxied("https://other.org/"));
+  // Automatic uses the detected network to publish Community rules. The
+  // explicit site preference still takes priority over those rules.
+  controller_->SetRegionLookupForTesting(base::BindRepeating(
+      [](base::OnceCallback<void(aegis_access::NetworkRegionDetection)> reply) {
+        std::move(reply).Run({.ok = true,
+                             .region = aegis_access::NetworkRegion::kMainlandChina,
+                             .country_code = "CN"});
+      }));
+  base::test::TestFuture<bool> set_auto;
+  ASSERT_TRUE(controller_->SetMode(WebsiteAccelerationMode::kAutomatic,
+                                   set_auto.GetCallback()));
+  EXPECT_TRUE(set_auto.Get());
+  EXPECT_EQ(controller_->EffectiveMode(), WebsiteAccelerationMode::kAutomatic);
+  EXPECT_TRUE(is_proxied("https://github.com/"));
+  EXPECT_FALSE(is_proxied("https://www.douban.com/"));
   EXPECT_FALSE(is_proxied(AEGIS_LINK_PORTAL_ORIGIN));
-  EXPECT_FALSE(is_proxied("http://192.168.1.10/"));
+  EXPECT_FALSE(is_proxied("https://ip.erjinyi.com/"));
 
   base::test::TestFuture<void> set_orig;
-  ASSERT_TRUE(controller_->SetSiteChoice(AccessSiteHost{"example.com"},
+  ASSERT_TRUE(controller_->SetSiteChoice(AccessSiteHost{"github.com"},
                                          WebsiteSiteRouteChoice::kUseOriginal,
                                          set_orig.GetCallback()));
   ASSERT_TRUE(set_orig.Wait());
-  EXPECT_FALSE(is_proxied("https://example.com/"));
-  EXPECT_FALSE(is_proxied("https://api.example.com/"));
-  EXPECT_TRUE(is_proxied("https://other.org/"));
+  EXPECT_FALSE(is_proxied("https://gist.github.com/"));
+  EXPECT_TRUE(is_proxied("https://api.example.com/"));
 
   // WebUI payload must stay strictly sanitized without node IDs/names/secrets.
   std::string webui_json;
@@ -663,46 +669,20 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
 }
 
 TEST_F(AccessWebsiteAccelerationControllerTest,
-       AndroidGlobalFailClosedBlocksAndSwitchToManualRecovers) {
-  using aegis_access::GlobalModeAvailability;
+       AndroidLegacyGlobalNeverInstallsAPartitionWideProxy) {
   using aegis_access::WebsiteAccelerationMode;
 
-  base::test::TestFuture<bool> set_global;
-  ASSERT_TRUE(controller_->SetMode(WebsiteAccelerationMode::kGlobal,
-                                   set_global.GetCallback()));
-  EXPECT_TRUE(set_global.Get());
-
-  const auto blocked_snap =
-      controller_->SnapshotForCommittedUrl(GURL("https://wikipedia.org/"));
-  EXPECT_EQ(blocked_snap.global_evaluation.availability,
-            GlobalModeAvailability::kSignedOut);
-  EXPECT_TRUE(blocked_snap.global_evaluation.fail_closed);
-  EXPECT_TRUE(blocked_snap.offer_switch_to_manual);
-  ASSERT_TRUE(proxy_config_client_ && proxy_config_client_->last_config());
-  EXPECT_FALSE(proxy_config_client_->last_config()->rules.reverse_bypass);
-
-  net::ProxyInfo public_route;
-  proxy_config_client_->last_config()->rules.Apply(GURL("https://wikipedia.org/"),
-                                                   &public_route);
-  EXPECT_FALSE(public_route.is_direct());
-  net::ProxyInfo portal_route;
-  proxy_config_client_->last_config()->rules.Apply(GURL(AEGIS_LINK_PORTAL_ORIGIN),
-                                                   &portal_route);
-  EXPECT_TRUE(portal_route.is_direct());
-
-  // Explicit "切回手动" via WebUI action lifts the Global fence.
-  base::DictValue switch_req;
-  switch_req.Set("switchToManual", true);
-  const base::DictValue result = controller_->HandleWebUiAction(switch_req);
+  profile_->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                  "global");
   environment_.RunUntilIdle();
   EXPECT_EQ(controller_->EffectiveMode(), WebsiteAccelerationMode::kManual);
-  EXPECT_EQ(result.FindString("mode") ? *result.FindString("mode") : "",
-            "manual");
+  EXPECT_FALSE(controller_->SetMode(WebsiteAccelerationMode::kGlobal));
   EXPECT_FALSE(
-      controller_->SnapshotForCommittedUrl(GURL("https://wikipedia.org/"))
-          .global_evaluation.fail_closed);
-  EXPECT_EQ(proxy_config_client_->last_config()->rules.type,
-            net::ProxyConfig::ProxyRules::Type::EMPTY);
+      AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
+          profile_.get()));
+  const auto state = controller_->BuildWebUiState();
+  EXPECT_FALSE(state.FindBool("globalSupported").value_or(true));
+  EXPECT_TRUE(state.FindBool("automaticSupported").value_or(false));
 }
 
 TEST_F(AccessWebsiteAccelerationControllerTest,
@@ -719,7 +699,7 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
        .nodes = {MakeNode("hk01", "hk1.example.com")}});
   environment_.RunUntilIdle();
 
-  ASSERT_TRUE(controller_->SetMode(WebsiteAccelerationMode::kGlobal));
+  ASSERT_TRUE(controller_->SetMode(WebsiteAccelerationMode::kAutomatic));
   ASSERT_TRUE(controller_->SetSiteChoice(AccessSiteHost{"regular.example"},
                                          WebsiteSiteRouteChoice::kUseOriginal));
   environment_.RunUntilIdle();
@@ -754,7 +734,7 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
   EXPECT_FALSE(otr_snap.global_evaluation.fail_closed);
 
   // Regular profile prefs must be completely unchanged.
-  EXPECT_EQ(controller_->EffectiveMode(), WebsiteAccelerationMode::kGlobal);
+  EXPECT_EQ(controller_->EffectiveMode(), WebsiteAccelerationMode::kAutomatic);
   EXPECT_TRUE(
       controller_->IsOriginalConnectionSite(AccessSiteHost{"regular.example"}));
   EXPECT_FALSE(

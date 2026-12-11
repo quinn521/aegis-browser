@@ -402,6 +402,15 @@ void AccessAccountNodeSource::ReconcileAndroidSiteAndModeConfig(
     bound_owner_ =
         transport->OwnerForPartition(AccessChannelForCurrentBuild(), {});
   }
+  // During renewal the ready endpoint still names the old port until the
+  // standby registration is acknowledged and its core is activated.
+  if (renewal_published_to_network_ || (preparing_ && lease_controller_)) {
+    android_config_republish_pending_ = true;
+    if (completion) {
+      android_republish_waiters_.push_back(std::move(completion));
+    }
+    return;
+  }
   if (const auto ready = CurrentReadyEndpoint();
       ready && ready->port > 1 && ready->local_credentials.has_value() &&
       bound_owner_ && transport->HasDefaultPartitionClients()) {
@@ -416,18 +425,6 @@ void AccessAccountNodeSource::ReconcileAndroidSiteAndModeConfig(
       CleanseSecretString(auth_header);
       return;
     }
-  }
-
-  // If a prepared loopback port has already been sent to NetworkService and is
-  // currently awaiting core_->Activate(), do not overwrite it with 127.0.0.1:1.
-  // Queue a republish right after activation completes so the latest prefs are
-  // published without disrupting the live activation handshake.
-  if (preparing_ && lease_controller_) {
-    android_config_republish_pending_ = true;
-    if (completion) {
-      android_republish_waiters_.push_back(std::move(completion));
-    }
-    return;
   }
 
   transport->ClearOrFenceAccountLoopbackWithAck(
@@ -728,6 +725,9 @@ void AccessAccountNodeSource::ReconcileAndroidAutomaticRulesIfNeeded() {
   if (core_ready_ && bound_owner_ && active_port_ > 1 &&
       !active_username_.empty() && !active_password_.empty() &&
       gcsa_version != last_published_gcsa_rules_version_) {
+#if BUILDFLAG(IS_ANDROID)
+    ReconcileAndroidSiteAndModeConfig(/*enterprise_proxy_managed=*/false, {});
+#else
     std::string auth_header = FormatAuthorizationHeader(
         net::AuthCredentials(active_username_, active_password_));
     if (!auth_header.empty()) {
@@ -736,6 +736,7 @@ void AccessAccountNodeSource::ReconcileAndroidAutomaticRulesIfNeeded() {
           *bound_owner_, active_port_, auth_header, base::DoNothing());
       CleanseSecretString(auth_header);
     }
+#endif
   }
 }
 

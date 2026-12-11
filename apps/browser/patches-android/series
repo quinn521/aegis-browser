@@ -376,3 +376,4 @@
 0376-feat-access-android-a2-account-node-authenticated-loopback.patch
 0377-feat-access-android-a3-isolation-and-error-retry.patch
 0378-feat-access-android-a3-site-controls-and-page-info.patch
+0379-fix-access-a3-review-regressions.patch

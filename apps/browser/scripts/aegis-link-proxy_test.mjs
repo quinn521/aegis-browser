@@ -1,5 +1,6 @@
 // 代理页只选择普通资料的模式，不能创建网站规则或把旧会话结果带给新用户。
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   formatQuotaBytes,
@@ -743,7 +744,12 @@ test("Android A-1 账号与额度卡片：常驻 128-bit 已用/剩余流量（�
   assert.equal(fields.get("identity").textContent, "");
 });
 
-test("Android 网站加速面板在门户断网/不可达时仍立即展示并允许切回手动", async (t) => {
+test("账号门户不可达时仍可切回手动", async (t) => {
+  await t.test("Android 门户不可达", (t) => checkLocalModeRecovery(t, false));
+  await t.test("macOS 退出账号后保留恢复入口", (t) => checkLocalModeRecovery(t, true));
+});
+
+async function checkLocalModeRecovery(t, isMac) {
   const ids = [
     "signedOut",
     "directTitle",
@@ -767,6 +773,16 @@ test("Android 网站加速面板在门户断网/不可达时仍立即展示并�
     "accelSwitchManual",
     "accelHint",
   ];
+  const templateName = isMac
+    ? "settings/aegis_page/aegis_page.html"
+    : "aegis/aegis.html";
+  const template = readFileSync(new URL(
+    "../overlay/chrome/browser/resources/" + templateName,
+    import.meta.url,
+  ), "utf8");
+  for (const [, id] of template.matchAll(/\bid="([^"]+)"/g)) {
+    if (!ids.includes(id)) ids.push(id);
+  }
   const fields = new Map(
     ids.map((id) => [
       id,
@@ -777,7 +793,8 @@ test("Android 网站加速面板在门户断网/不可达时仍立即展示并�
           id === "quotaRows" ||
           id === "accountActions" ||
           id === "websiteAcceleration" ||
-          id === "accelSwitchManual",
+          id === "accelSwitchManual" ||
+          id === "accelAutoControls",
         disabled: false,
         tagName:
           id === "login" || id === "signOut" || id === "accelSwitchManual"
@@ -800,6 +817,11 @@ test("Android 网站加速面板在门户断网/不可达时仍立即展示并�
     this.disabled = false;
   };
   globalThis.document = { addEventListener() {}, hidden: false };
+  const realNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { platform: isMac ? "MacIntel" : "Linux armv8l" },
+  });
   const requests = [];
   const root = { querySelector: (selector) => fields.get(selector.slice(1)) ?? null };
   const lifecycle = new AbortController();
@@ -807,6 +829,11 @@ test("Android 网站加速面板在门户断网/不可达时仍立即展示并�
     lifecycle.abort();
     delete globalThis.document;
     delete globalThis.Option;
+    if (realNavigator) {
+      Object.defineProperty(globalThis, "navigator", realNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
   });
 
   initializeAccountQuotaCard(
@@ -828,26 +855,32 @@ test("Android 网站加速面板在门户断网/不可达时仍立即展示并�
   assert.equal(fields.get("websiteAcceleration").hidden, false);
 
   accelReq.resolve({
-    mode: "global",
-    automaticSupported: false,
+    mode: isMac ? "global" : "auto",
+    globalSupported: isMac,
+    automaticSupported: true,
     status: "unavailable",
     failClosed: true,
     offerSwitchToManual: true,
     skippedUnsafeReload: false,
   });
   await Promise.resolve();
+  assert.deepEqual(
+    fields.get("accelMode").options.map((option) => option.value),
+    isMac ? ["manual", "auto", "global"] : ["manual", "auto"],
+  );
+  assert.equal(fields.get("accelAutoControls").hidden, isMac);
   assert.equal(fields.get("accelSwitchManual").hidden, false);
 
-  // 模拟门户网络不可达（非 signin）：面板与“切回手动”按钮必须保持可见。
-  sessionReq.reject("network");
+  sessionReq.reject(isMac ? "signin" : "network");
   await Promise.resolve();
   assert.equal(fields.get("websiteAcceleration").hidden, false);
 
   // 刷新后再次拉取本地状态并点击“切回手动”。
   const postErrReq = requests.filter((r) => r.action === "websiteAcceleration").at(-1);
   postErrReq.resolve({
-    mode: "global",
-    automaticSupported: false,
+    mode: isMac ? "global" : "auto",
+    globalSupported: isMac,
+    automaticSupported: true,
     status: "unavailable",
     failClosed: true,
     offerSwitchToManual: true,
@@ -862,7 +895,7 @@ test("Android 网站加速面板在门户断网/不可达时仍立即展示并�
   assert.deepEqual(switchReq.input, { switchToManual: true });
   switchReq.resolve({
     mode: "manual",
-    automaticSupported: false,
+    automaticSupported: true,
     status: "manual",
     failClosed: false,
     offerSwitchToManual: false,
@@ -870,5 +903,6 @@ test("Android 网站加速面板在门户断网/不可达时仍立即展示并�
   });
   await Promise.resolve();
   assert.equal(fields.get("accelMode").value, "manual");
+  assert.equal(fields.get("accelAutoControls").hidden, true);
   assert.equal(fields.get("accelSwitchManual").hidden, true);
-});
+}

@@ -331,18 +331,24 @@ AccessWebsiteAccelerationController::AccessWebsiteAccelerationController(
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   net::NetworkChangeNotifier::AddNetworkChangeObserver(this);
   if (!profile_->IsOffTheRecord()) {
-#if !BUILDFLAG(IS_ANDROID)
     RestoreCachedCommunityRules();
     RestoreLocalCustomRules();
-#endif
     if (auto* prefs = profile_->GetPrefs()) {
+#if BUILDFLAG(IS_ANDROID)
+      const auto* mode =
+          prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode);
+      if (mode && !mode->IsManaged() &&
+          prefs->GetString(aegis::prefs::kWebsiteAccelerationMode) == "global") {
+        prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "manual");
+      }
+#endif
       pref_registrar_.Init(prefs);
       for (const char* pref_name : {
                aegis::prefs::kWebsiteAccelerationMode,
                aegis::prefs::kWebsiteOriginalConnectionSites,
 #if BUILDFLAG(IS_ANDROID)
                aegis::prefs::kWebsiteAcceleratedSites,
-#else
+#endif
                aegis::prefs::kWebsiteAccelerationRegionSource,
                aegis::prefs::kWebsiteAccelerationManualRegion,
                aegis::prefs::kWebsiteAccelerationCommunityRulesEnabled,
@@ -351,7 +357,6 @@ AccessWebsiteAccelerationController::AccessWebsiteAccelerationController(
                aegis::prefs::kWebsiteAccelerationOverseasCategories,
                aegis::prefs::kWebsiteAccelerationMainlandCategories,
                aegis::prefs::kWebsiteAccelerationCustomRulesEnabled,
-#endif
                proxy_config::prefs::kProxy,
            }) {
         if (prefs->FindPreference(pref_name)) {
@@ -368,11 +373,19 @@ AccessWebsiteAccelerationController::AccessWebsiteAccelerationController(
         base::BindRepeating(&AccessWebsiteAccelerationController::
                                 OnAccountCatalogOrRulesChanged,
                             weak_factory_.GetWeakPtr()));
+#if BUILDFLAG(IS_ANDROID)
+    if (auto* transport = AccessNetworkContextTransport::GetOrCreate(profile_)) {
+      transport->SetAndroidAutomaticRulesCompiler(base::BindRepeating(
+          [](base::WeakPtr<AccessWebsiteAccelerationController> self) {
+            return self ? self->CompileAutomaticRules()
+                        : aegis_access::MergedAutomaticRules{};
+          },
+          weak_factory_.GetWeakPtr()));
+    }
+#endif
     ObserveNodeSourceIfRegular();
-#if !BUILDFLAG(IS_ANDROID)
     StartAutomaticRegionLookupIfNeeded(/*force=*/false);
     ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
-#endif
   }
 }
 
@@ -396,11 +409,6 @@ void AccessWebsiteAccelerationController::OnNetworkChanged(
   if (profile_->IsOffTheRecord()) {
     return;
   }
-#if BUILDFLAG(IS_ANDROID)
-  ++state_revision_;
-  NotifyStateObservers();
-  return;
-#else
   ++region_lookup_attempt_;
   region_loader_.reset();
   region_checking_ = false;
@@ -411,9 +419,8 @@ void AccessWebsiteAccelerationController::OnNetworkChanged(
   region_backoff_until_ = base::TimeTicks();
   ++state_revision_;
   NotifyStateObservers();
-  StartAutomaticRegionLookupIfNeeded(/*force=*/true);
+  StartAutomaticRegionLookupIfNeeded(/*force=*/!BUILDFLAG(IS_ANDROID));
   ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
-#endif
 }
 
 void AccessWebsiteAccelerationController::ObserveNodeSourceIfRegular() {
@@ -439,9 +446,12 @@ void AccessWebsiteAccelerationController::OnAccountCatalogOrRulesChanged() {
   ObserveNodeSourceIfRegular();
   ++state_revision_;
   NotifyStateObservers();
-#if !BUILDFLAG(IS_ANDROID)
-  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
+#if BUILDFLAG(IS_ANDROID)
+  if (EffectiveMode() != aegis_access::WebsiteAccelerationMode::kAutomatic) {
+    return;
+  }
 #endif
+  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
 }
 
 void AccessWebsiteAccelerationController::OnNodeSourceStateChanged(
@@ -450,7 +460,7 @@ void AccessWebsiteAccelerationController::OnNodeSourceStateChanged(
   if (purge_account_state) {
     PurgeAccountSiteOverrides();
 #if BUILDFLAG(IS_ANDROID)
-    pending_global_ready_reload_ = false;
+    pending_route_ready_reload_ = false;
 #endif
   }
 #if BUILDFLAG(IS_ANDROID)
@@ -465,10 +475,9 @@ void AccessWebsiteAccelerationController::OnNodeSourceStateChanged(
   ++state_revision_;
   NotifyStateObservers();
 #if BUILDFLAG(IS_ANDROID)
-  if (pending_global_ready_reload_ && android_core_ready &&
-      !partition_reconcile_in_flight_ && !IsEnterpriseProxyManaged() &&
-      EffectiveMode() == aegis_access::WebsiteAccelerationMode::kGlobal) {
-    pending_global_ready_reload_ = false;
+  if (pending_route_ready_reload_ && android_core_ready &&
+      !partition_reconcile_in_flight_ && !IsEnterpriseProxyManaged()) {
+    pending_route_ready_reload_ = false;
     ReloadSafeTabsAfterModeChange();
   }
 #else
@@ -491,9 +500,7 @@ void AccessWebsiteAccelerationController::OnPrefChanged() {
 #endif
   ++state_revision_;
   NotifyStateObservers();
-#if !BUILDFLAG(IS_ANDROID)
   StartAutomaticRegionLookupIfNeeded(/*force=*/false);
-#endif
   ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
 }
 
@@ -509,19 +516,19 @@ AccessWebsiteAccelerationController::ConfiguredMode() const {
   }
   const auto parsed = aegis_access::ParseWebsiteAccelerationMode(
       prefs->GetString(aegis::prefs::kWebsiteAccelerationMode));
+#if BUILDFLAG(IS_ANDROID)
+  if (parsed == aegis_access::WebsiteAccelerationMode::kGlobal) {
+    return aegis_access::WebsiteAccelerationMode::kManual;
+  }
+#endif
   return parsed.value_or(aegis_access::WebsiteAccelerationMode::kManual);
 }
 
 aegis_access::WebsiteAccelerationMode
 AccessWebsiteAccelerationController::EffectiveMode() const {
-  auto mode = aegis_access::EffectiveWebsiteAccelerationMode(
+  return aegis_access::EffectiveWebsiteAccelerationMode(
       ConfiguredMode(), profile_->IsOffTheRecord(),
       IsAdmittedForBubble(profile_) && !profile_->IsOffTheRecord());
-  if (!automatic_supported_ &&
-      mode == aegis_access::WebsiteAccelerationMode::kAutomatic) {
-    return aegis_access::WebsiteAccelerationMode::kManual;
-  }
-  return mode;
 }
 
 bool AccessWebsiteAccelerationController::IsEnterpriseProxyManaged() const {
@@ -652,6 +659,9 @@ void AccessWebsiteAccelerationController::SetCommunityRulesEnabled(
                       enabled);
   }
   ++state_revision_;
+#if BUILDFLAG(IS_ANDROID)
+  StartAutomaticRegionLookupIfNeeded(/*force=*/false);
+#endif
   ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true);
 }
 
@@ -1067,6 +1077,9 @@ void AccessWebsiteAccelerationController::ExpireAutomaticRegion() {
   detected_country_code_.clear();
   region_expires_at_ = base::TimeTicks();
   ++state_revision_;
+#if BUILDFLAG(IS_ANDROID)
+  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
+#endif
   if (EffectiveMode() == aegis_access::WebsiteAccelerationMode::kAutomatic &&
       ConfiguredRegionSource() ==
           aegis_access::NetworkRegionSource::kFollowCurrentNetwork) {
@@ -1580,13 +1593,14 @@ bool AccessWebsiteAccelerationController::SetMode(
     }
     return true;
   }
-  if (mode == aegis_access::WebsiteAccelerationMode::kAutomatic &&
-      !automatic_supported_) {
+#if BUILDFLAG(IS_ANDROID)
+  if (mode == aegis_access::WebsiteAccelerationMode::kGlobal) {
     if (completion) {
       std::move(completion).Run(false);
     }
     return false;
   }
+#endif
   auto* prefs = profile_->GetPrefs();
   if (!prefs ||
       !prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)) {
@@ -1598,9 +1612,7 @@ bool AccessWebsiteAccelerationController::SetMode(
   const auto previous = ConfiguredMode();
   skipped_unsafe_reload_ = false;
   if (previous == mode) {
-#if !BUILDFLAG(IS_ANDROID)
     StartAutomaticRegionLookupIfNeeded(/*force=*/false);
-#endif
     ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false,
                             std::move(completion));
     return true;
@@ -1613,21 +1625,9 @@ bool AccessWebsiteAccelerationController::SetMode(
   }
   ++state_revision_;
   NotifyStateObservers();
-#if BUILDFLAG(IS_ANDROID)
-  const auto* source = AccessAccountNodeSource::Get(profile_);
-  const bool reload_on_ack =
-      mode != aegis_access::WebsiteAccelerationMode::kGlobal ||
-      (source && source->is_ready() &&
-       source->CurrentReadyEndpoint().has_value());
-  pending_global_ready_reload_ =
-      mode == aegis_access::WebsiteAccelerationMode::kGlobal && !reload_on_ack;
-  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/reload_on_ack,
-                          std::move(completion));
-#else
   StartAutomaticRegionLookupIfNeeded(/*force=*/false);
   ReconcilePartitionRoute(/*reload_tabs_after_ack=*/true,
                           std::move(completion));
-#endif
   return true;
 }
 
@@ -1771,6 +1771,12 @@ void AccessWebsiteAccelerationController::RequestFailedNavigationProxy(
     std::move(completion).Run(false);
     return;
   }
+  // Only the first retry for this site owns the temporary preference change.
+  const uint64_t retry_id = ++state_revision_;
+  if (!pending_site_retries_.emplace(website->value, retry_id).second) {
+    std::move(completion).Run(false);
+    return;
+  }
   const auto previous_choice = GetSiteChoice(*website);
   auto original_sites = ReadOriginalConnectionSiteSet();
   if (original_sites.erase(website->value) > 0) {
@@ -1780,20 +1786,26 @@ void AccessWebsiteAccelerationController::RequestFailedNavigationProxy(
   if (accelerated_sites.insert(website->value).second) {
     SaveRegularAcceleratedSites(accelerated_sites);
   }
-  ++state_revision_;
   NotifyStateObservers();
   source->EnsureAndroidAccountRouteReady(base::BindOnce(
       &AccessWebsiteAccelerationController::OnFailedNavigationRetrySettled,
-      weak_factory_.GetWeakPtr(), *website, previous_choice,
+      weak_factory_.GetWeakPtr(), *website, retry_id, previous_choice,
       std::move(completion)));
 }
 
 void AccessWebsiteAccelerationController::OnFailedNavigationRetrySettled(
     AccessSiteHost host,
+    uint64_t retry_id,
     aegis_access::WebsiteSiteRouteChoice previous_choice,
     base::OnceCallback<void(bool)> completion,
     bool ready) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  const auto pending = pending_site_retries_.find(host.value);
+  if (pending == pending_site_retries_.end() || pending->second != retry_id) {
+    std::move(completion).Run(false);
+    return;
+  }
+  pending_site_retries_.erase(pending);
   if (ready) {
     ++state_revision_;
     NotifyStateObservers();
@@ -1903,6 +1915,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
       return false;
     }
   }
+  pending_site_retries_.erase(host.value);
   auto original_sites = ReadOriginalConnectionSiteSet();
   auto accelerated_sites = ReadAcceleratedSiteSet();
   bool original_changed = false;
@@ -1928,7 +1941,11 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
   const bool needs_live_route =
       choice == aegis_access::WebsiteSiteRouteChoice::kUseService ||
       (choice == aegis_access::WebsiteSiteRouteChoice::kFollowMode &&
-       EffectiveMode() == aegis_access::WebsiteAccelerationMode::kGlobal);
+       EffectiveMode() == aegis_access::WebsiteAccelerationMode::kAutomatic &&
+       aegis_access::EvaluateAutomaticHostRoute(
+           requested_host.value, PortalCanonicalHost(), original_sites,
+           CompileAutomaticRules()) ==
+           aegis_access::AutomaticHostRouteDecision::kProxyRule);
   auto* source = AccessAccountNodeSource::GetOrCreate(profile_);
   if (needs_live_route && source &&
       (!source->is_ready() || !source->CurrentReadyEndpoint().has_value())) {
@@ -2036,6 +2053,7 @@ void AccessWebsiteAccelerationController::PurgeAccountSiteOverrides() {
   } else {
     SaveRegularOriginalConnectionSites({});
 #if BUILDFLAG(IS_ANDROID)
+      pending_site_retries_.clear();
     SaveRegularAcceleratedSites({});
 #else
     if (auto* bubble = AccessSiteProxyBubbleController::Get(profile_)) {
@@ -2175,15 +2193,13 @@ void AccessWebsiteAccelerationController::OnPartitionConfigPublished(
     NotifyStateObservers();
     bool should_reload = accepted && reload_tabs_after_ack;
 #if BUILDFLAG(IS_ANDROID)
-    if (accepted && pending_global_ready_reload_ &&
-        !IsEnterpriseProxyManaged() &&
-        EffectiveMode() == aegis_access::WebsiteAccelerationMode::kGlobal) {
+    if (accepted && (should_reload || pending_route_ready_reload_)) {
       const auto* source = AccessAccountNodeSource::Get(profile_);
-      if (source && source->is_ready() &&
-          source->CurrentReadyEndpoint().has_value()) {
-        pending_global_ready_reload_ = false;
-        should_reload = true;
-      }
+      pending_route_ready_reload_ =
+          has_active_partition_config_ &&
+          (!source || !source->is_ready() ||
+           !source->CurrentReadyEndpoint().has_value());
+      should_reload = !pending_route_ready_reload_;
     }
 #endif
     if (should_reload) {
@@ -2288,7 +2304,7 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
   snap.enterprise_proxy_managed = IsEnterpriseProxyManaged();
   snap.partition_config_acknowledged = partition_config_acknowledged_;
   snap.skipped_unsafe_reload = skipped_unsafe_reload_;
-  snap.automatic_supported = automatic_supported_;
+  snap.automatic_supported = true;
   snap.offer_switch_to_manual = snap.global_evaluation.offer_switch_to_manual;
 
   if (snap.enterprise_proxy_managed) {
@@ -2624,7 +2640,8 @@ base::DictValue AccessWebsiteAccelerationController::BuildWebUiState() const {
                  .Set("mode",
                       std::string(aegis_access::WebsiteAccelerationModeToString(
                           effective)))
-                 .Set("automaticSupported", automatic_supported_)
+                 .Set("automaticSupported", true)
+                 .Set("globalSupported", !BUILDFLAG(IS_ANDROID))
                  .Set("devAlphaExtensions", dev_alpha_admitted)
                  .Set("status", status)
                  .Set("failClosed", fail_closed)

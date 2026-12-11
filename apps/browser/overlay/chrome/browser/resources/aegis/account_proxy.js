@@ -158,7 +158,8 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
   const manualOption = new Option(t("手动（默认）", "Manual (default)"), "manual");
   const autoOption = new Option(t("自动", "Auto"), "auto");
   const globalOption = new Option(t("全局", "Global"), "global");
-  modes.replaceChildren(manualOption, autoOption, globalOption);
+  let globalSupported = false;
+  modes.replaceChildren(manualOption, autoOption);
   modeLabel.textContent = t("网站加速模式", "Website acceleration mode");
   switchManual.textContent = t("切回手动", "Switch to Manual");
   if (regionLabel && regionSelect) {
@@ -375,7 +376,15 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
   }
 
   function paint(state) {
-    const mode = state.mode === "global" || state.mode === "auto" ? state.mode : "manual";
+    const nextGlobalSupported = state.globalSupported !== false;
+    if (nextGlobalSupported !== globalSupported) {
+      globalSupported = nextGlobalSupported;
+      modes.replaceChildren(...(globalSupported
+        ? [manualOption, autoOption, globalOption]
+        : [manualOption, autoOption]));
+    }
+    const mode = state.mode === "auto" || (state.mode === "global" && globalSupported)
+      ? state.mode : "manual";
     const autoSupported = state.automaticSupported !== false;
     autoOption.disabled = !autoSupported;
     autoOption.text = autoSupported
@@ -664,7 +673,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
   const hasProxyNodes = Boolean(el("proxyMode") && el("proxyNodes"));
   const hasWebsiteAccelPanel = Boolean(el("websiteAcceleration"));
   const isMacPlatform = Boolean(globalThis.navigator?.platform?.startsWith("Mac"));
-  const signedOutWebsiteAccel = hasWebsiteAccelPanel && !hasProxyNodes;
+  const signedOutWebsiteAccel = hasWebsiteAccelPanel && (isMacPlatform || !hasProxyNodes);
   const show = hasProxyNodes
     ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
     : () => {};

@@ -9,6 +9,7 @@
 #define CHROME_BROWSER_AEGIS_ACCESS_ACCESS_WEBSITE_ACCELERATION_CONTROLLER_H_
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -124,7 +125,7 @@ class AccessWebsiteAccelerationController
   aegis_access::WebsiteAccelerationMode ConfiguredMode() const;
   aegis_access::WebsiteAccelerationMode EffectiveMode() const;
   bool IsEnterpriseProxyManaged() const;
-  bool IsAutomaticModeSupported() const { return automatic_supported_; }
+  bool IsAutomaticModeSupported() const { return true; }
 
   // Switches regular-profile acceleration mode (Manual, Automatic, or Global).
   // Rejects non-Manual modes on Private/OTR Profiles.
@@ -242,6 +243,7 @@ class AccessWebsiteAccelerationController
   std::set<std::string> ReadAcceleratedSiteSet() const;
   void OnFailedNavigationRetrySettled(
       AccessSiteHost host,
+      uint64_t retry_id,
       aegis_access::WebsiteSiteRouteChoice previous_choice,
       base::OnceCallback<void(bool)> completion,
       bool ready);
@@ -307,16 +309,12 @@ class AccessWebsiteAccelerationController
   base::TimeTicks region_backoff_until_;
   base::OneShotTimer region_expiry_timer_;
 
-#if BUILDFLAG(IS_ANDROID)
-  bool automatic_supported_ = false;
-#else
-  bool automatic_supported_ = true;
-#endif
   bool updating_prefs_internally_ = false;
   bool partition_config_acknowledged_ = true;
 #if BUILDFLAG(IS_ANDROID)
   bool partition_reconcile_in_flight_ = false;
-  bool pending_global_ready_reload_ = false;
+  bool pending_route_ready_reload_ = false;
+  std::map<std::string, uint64_t> pending_site_retries_;
 #endif
   bool has_active_partition_config_ = false;
   bool skipped_unsafe_reload_ = false;

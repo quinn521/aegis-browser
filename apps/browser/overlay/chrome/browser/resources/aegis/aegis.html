@@ -58,6 +58,26 @@
             <button id="accelSwitchManual" type="button" hidden></button>
           </div>
           <p class="meta accel-hint" id="accelHint"></p>
+          <div id="accelAutoControls" class="auto-controls" hidden>
+            <div class="accel-field">
+              <label for="accelRegion" id="accelRegionLabel"></label>
+              <select class="aegis-select" id="accelRegion"></select>
+            </div>
+            <div class="actions">
+              <button id="accelRefreshRegion" type="button"></button>
+            </div>
+            <p class="meta" id="accelRegionStatus" role="status"></p>
+            <label class="accel-field">
+              <span id="ruleCommunityTitle"></span>
+              <input id="ruleCommunityEnabled" type="checkbox">
+            </label>
+            <p class="meta" id="ruleCommunityMeta"></p>
+            <label class="accel-field">
+              <span id="ruleGcsaTitle"></span>
+              <input id="ruleGcsaEnabled" type="checkbox">
+            </label>
+            <p class="meta" id="ruleGcsaMeta"></p>
+          </div>
         </div>
       </section>
       <section class="overview" aria-labelledby="overview-title">
