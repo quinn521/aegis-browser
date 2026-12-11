@@ -7,7 +7,7 @@ source = AegisRelease.source
 AegisRelease.command('node', File.join(AegisRelease::ROOT, 'scripts/ci/ios-release-preflight.mjs'), '--sha', source.fetch('sha'))
 require 'spaceship'
 mode = ENV.fetch('RELEASE_QUERY_MODE', 'status')
-AegisRelease.require!(%w[status wait release-wait unused manual-precheck manual-recovery].include?(mode), 'Unknown read-only query mode')
+AegisRelease.require!(%w[status wait release-wait unused manual-precheck manual-recovery max-build].include?(mode), 'Unknown read-only query mode')
 begin
   token = Spaceship::ConnectAPI::Token.create(**AegisRelease::BuildStatus.token_options)
   api = AegisRelease::AscApi.new(token: token, read_only: true)
@@ -26,6 +26,11 @@ rescue StandardError
 end
 if mode == 'manual-precheck'
   abort 'Apple already has this build or upload; use Status or Recover delivery.' if occupied
+  exit
+elsif mode == 'max-build'
+  maximum = query.maximum_build
+  File.open(ENV.fetch('GITHUB_OUTPUT'), 'a') { |file| file.puts("max=#{maximum}") }
+  abort "Build is not above the App Store Connect maximum #{maximum}." if ENV.fetch('RELEASE_BUILD').to_i <= maximum
   exit
 elsif mode == 'manual-recovery'
   File.open(ENV.fetch('GITHUB_OUTPUT'), 'a') { |f| f.puts("inventory=#{JSON.generate(inventory)}") }

@@ -1,5 +1,7 @@
 # iOS 打包与 TestFlight
 
+从合并到公开发布的流程见 [iOS CD 总览](ios-cd.zh-CN.md)，同号恢复条件见[恢复 SDD](../plans/ios-delivery-recovery-sdd/SDD.zh-CN.md)。
+
 仓库提供的 `scripts/release/ios-runner.py` 签名 runner 启动入口已禁用。即使已验证 Admin，也会在读取 payload、探测签名密钥、注册或启动 listener 前拒绝；没有绕过开关。队列快照、唯一标签和执行后的身份检查不能保证签名主机隔离。重新启用必须另行实现并审查执行前授权或服务端 workflow 隔离；不得用手动注册的共享或同标签 runner 绕过。本次只禁用该源码入口，未改动任何现存主机、钥匙串或注册；无凭据验证、交付合同和只读查询仍可用。
 
 Alpha 固定仅内测，原生导出开启 `testFlightInternalTestingOnly`，上传后必须读回 `INTERNAL_ONLY`。Beta 可内外测，禁止生产目的地和正式送审。Release 可用于各目的地，每个阶段显式执行。上传不会自动分发、送审或公开发布。
@@ -8,7 +10,7 @@ Alpha 固定仅内测，原生导出开启 `testFlightInternalTestingOnly`，上
 
 CLI、Fastlane、Simple/Full Actions 和 candidate tag 创建的新 iOS 包默认使用 `cloud`。云签名在获准的自托管 macOS runner 上使用 Xcode 27.2（build 27B52，`/Applications/Xcode.app`）和有 cloud-managed Distribution 权限的 ASC key，执行新的 archive→export，不导入分发 P12。
 
-需要回退时显式选择：CLI 使用 `--signing-mode manual`，Fastlane 使用 `signing_mode:manual`，Actions 将 **Signing mode** 选为 **manual**。本机打包使用此显式回退。cloud 失败会停止当前尝试；核对回执和远端状态后，使用未占用 build 与新 run ID 发起 manual 打包，不自动重试上传。
+需要回退时显式选择：CLI 使用 `--signing-mode manual`，Fastlane 使用 `signing_mode:manual`，Actions 将 **Signing mode** 选为 **manual**。本机打包使用此显式回退。cloud 交付中断后，先核对原回执与 Apple 状态。已有上传意向时只读对账。若原 cloud IPA 已封存且能证明尚未开始上传，原源码、工件、Apple 状态及防重传检查通过后，可凭原交付回执走 **Full → Upload** 上传同一份 IPA。只有决定改用 manual 重新打包时，才选未占用的 build 和新 run ID。
 
 签名选择仅用于新包。Status/Wait 及已有包的后续阶段按原有身份和签名收据工作；旧 manual 收据继续校验证书指纹与 profile。manual tag 使用[云签名指南](ios-cloud-signing-poc.md#current-signing-default-and-manual-fallback)中的来源绑定注释。
 
@@ -40,34 +42,36 @@ python3 scripts/release/local-ios-signing.py --team "$AEGIS_APPLE_TEAM_ID" --cer
 
 ## Actions 精简版与完整版
 
-表单英文选项与中英文操作步骤见 [Actions 操作指南](ios-delivery-actions.md)。
+表单选项与中英文操作步骤见 [Actions 操作指南](ios-delivery-actions.md)。
 
 默认 cloud 使用 `AEGIS_APPLE_TEAM_ID` 和受保护的 ASC key：`AEGIS_ASC_KEY_ID`、`AEGIS_ASC_ISSUER_ID`、`AEGIS_ASC_KEY_BASE64`。仅显式选择 manual 时导入分发 P12 和 profiles。
 
 显式选择 `manual` 时，打包作业使用获准的自托管 macOS，在 `aegis-ios-signing` 环境中保留 team、证书指纹和三份 profile 名称变量，并配置五个加密 secrets：`AEGIS_IOS_DISTRIBUTION_P12_BASE64`、`AEGIS_IOS_DISTRIBUTION_P12_PASSWORD`、`AEGIS_IOS_APP_PROFILE_BASE64`、`AEGIS_IOS_SAFARI_PROFILE_BASE64`、`AEGIS_IOS_SHARE_PROFILE_BASE64`。二进制材料使用单行 Base64。导入前校验 profile 与现有 team、目标和证书一致；打包后清理临时钥匙串与 profiles。签名材料不得输出到日志、提交或放入上传凭据环境。
 
-完整版显式传递 ASC 和签名凭据名称，被调用任务的 `aegis-ios-store` 和 `aegis-ios-signing` 环境值优先生效；不使用 `secrets: inherit`。两个手动入口共用一套后端，表单字段与操作使用英文，本地 CLI 保持原接口。所有手动操作（包括查询）仅限当前仓库 Admin；原操作人和重跑人均需校验。签名、Apple、私有 Draft 各自使用原有受保护环境。
+完整版显式传递 ASC 和签名凭据名称，被调用任务的 `aegis-ios-store` 和 `aegis-ios-signing` 环境值优先生效；不使用 `secrets: inherit`。两个手动入口共用一套后端，表单沿用工作流选项原文，本地 CLI 保持原接口。直接人工操作（包括查询）核验当前仓库 Admin 权限，原操作人和重跑人均需校验。Bot 走单独获准的 App 身份。签名、Apple、私有 Draft 各自使用原有受保护环境。
 
 ### 精简版 / Simple
 
-选择 `iOS Delivery · Simple`，填写版本（例如 `1.0.0`）与 build（例如 `35`）。表单包含操作、版本、build、目标产物和签名模式；新包默认 cloud，查询和等待时忽略目标产物与签名模式。
+选择 `iOS Delivery · Simple`，填写版本（例如 `1.0.0`）与 build（例如 `35`）。新包选择目标产品与签名模式，默认 cloud。查询和等待按版本/build 读取 Apple；恢复时另填原占号 run ID。
 
 | 操作 | 结果 |
 |---|---|
 | Package | 新 build 的 IPA、dSYM 和清单，不自动上传 |
-| Package and upload | 先确认 Apple 无该 build/上传，打包并上传同一份新 IPA，不分发、不送审 |
-| Status | 直接按版本/build 查询 Apple；不需要凭据、旧 artifact 或历史源码 |
+| Package and upload | 检查 Apple 占用状态，打包并上传同一份 IPA。只有新发起且符合登记条件的 manual **Package and upload** 才可在 Apple 初查不明确时继续打包；发送前仍须确认同号为空。恢复作业遇到不明确的结果只读对账。 |
+| 恢复交付 | 上游 main 的已占号 manual **Package and upload** 中断时，填写版本/build 和原占号 run ID。在原签名机判定可补封、续传、重建或仅对账；已有上传意向时只读。 |
+| Status | 直接按版本/build 查询 Apple，不需要交付回执、旧 artifact 或历史源码 |
 | Wait | 最多等 30 分钟处理完成；失败、未上传、过期或超时均停止，不重传。超时仍为失败，在 Summary 和状态 artifact 保留最后一次 Apple 状态，可用 Status 或 Wait 再查同一构建 |
+| Release Wait | 仅上游 main 的 Simple 可用。只读等待最多 30 分钟，成功时为 GitHub Release 生成精简 Apple 回执，散列 build ID 并排除原始上传及测试组记录。失败或超时不会生成发布回执。 |
 
 查询不会自动选择最新 build，也不会从 `APP_STORE_ELIGIBLE` 猜测 Beta/Release。报告的 `querySource` 是查询代码来源，不是被查询二进制的源码证明。查不到会明确显示 `NOT_FOUND`。查询使用只允许 GET 的 Apple 客户端。
 
 ### 完整版 / Full
 
-选择 `iOS Delivery · Full`。它通过本地 reusable workflow 调用同一后端，不复制签名/上传实现。版本/build 供打包、草稿、查询、直接等待使用；**已有包上传、带原包记录的等待、说明、合规与分发**填写最新成功运行 Summary 的完整 **Delivery receipt**。目标产物可用 Auto，分发填写既有组名，说明/合规单独填写审核过的阶段 JSON。
+选择 `iOS Delivery · Full`。它通过本地 reusable workflow 调用同一后端，不复制签名/上传实现。版本/build 供打包、草稿、查询、直接等待使用；**已有包上传、带原包记录的等待、说明、合规与分发**填写完整 **Delivery receipt**。原包打包和封存作业成功后，即使后续阶段失败，也可用原包回执复验；其他阶段的状态回执仍须取自成功运行的 Summary。目标产物可用 Auto，分发填写既有组名，说明/合规单独填写审核过的阶段 JSON。
 
 凭据仍固定包型、版本/build、原始 producer、最新状态 run/attempt 与原始清单摘要；不授予权限。旧 `aegis-ios-v1` 凭据继续可用。同一次运行完成新包上传时输出 `aegis-ios-v2:...:uploaded`，用来区分“只有原包”和“同一 run 已上传”；它同样依赖成功 producer、清单和上传记录独立复验。仅版本/build 不能授权上传或其他写操作。
 
-打包并上传的原包 artifact 与后续状态 artifact 分别保留，摘要由成功打包 job 直接传给上传 job。输入不可更改原始来源。运行重试不能重复打包上传；结果未知先读回对账。Package 和候选 Tag 仍只产生包/私有 Draft；仅显式选择 Package and upload 才会上传。
+标准包的原包与上传状态分别作为 Actions 工件保留，摘要由成功打包作业交给上传作业。私有 Alpha 原包保留在原签名 Mac；external Beta 另存只含交付证据的回执工件，不含 IPA。输入不可更改原始来源。运行重试不能重复打包上传；结果未知先读回对账。Package 和候选 Tag 仍只产生包/私有 Draft；新包选 Package and upload 才会在该流程上传，已有包另走获准的 Full Upload。
 
 Alpha 只内测；Beta 可内外测、禁止正式送审；Release 通用但每阶段显式选择。外测分发会发起 Beta Review，仍需要另行授权；表单不提供正式送审或公开发布操作。
 

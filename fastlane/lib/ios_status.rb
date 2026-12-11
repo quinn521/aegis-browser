@@ -89,6 +89,32 @@ module AegisRelease
       evidence
     end
 
+    def maximum_build
+      store = apple_store
+      store.manual_delivery_app!
+      train = store.delivery_version_key(@identity.version)
+      builds = @api.collection('builds', 'filter[app]' => store.app_id, 'include' => 'preReleaseVersion')
+      trains = builds.fetch('included', []).select { |row| row['type'] == 'preReleaseVersions' }
+                    .to_h { |row| [row.fetch('id'), row.fetch('attributes')] }
+      numbers = builds.fetch('data').filter_map do |row|
+        info = trains.fetch(row.dig('relationships', 'preReleaseVersion', 'data', 'id'))
+        next unless info.fetch('platform') == 'IOS' && store.delivery_version_key(info.fetch('version')) == train
+
+        row.fetch('attributes').fetch('version')
+      end
+      uploads = @api.collection("apps/#{store.app_id}/buildUploads", 'filter[platform]' => 'IOS')
+      uploads.fetch('data').each do |row|
+        attrs = row.fetch('attributes')
+        AegisRelease.require!(attrs.fetch('platform') == 'IOS', 'ASC returned a different upload platform')
+        numbers << attrs.fetch('cfBundleVersion') if store.delivery_version_key(attrs.fetch('cfBundleShortVersionString')) == train
+      end
+      numbers.map do |number|
+        AegisRelease.require!(number.is_a?(String) && /\A(?:0|[1-9][0-9]{0,9})\z/.match?(number),
+                              'ASC build version is not an integer')
+        number.to_i
+      end.max || 0
+    end
+
     def call
       remote = apple_store.status
       { 'platform' => 'ios', 'applicationId' => APP_ID, 'version' => @identity.version, 'build' => @identity.build,

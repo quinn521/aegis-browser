@@ -138,6 +138,9 @@ jobs:
       recoverable: ${{ steps.plan.outputs.recoverable }}
       recovery_kind: ${{ steps.plan.outputs.recovery_kind }}
       original_run_id: ${{ steps.plan.outputs.original_run_id }}
+      tag_delivery: ${{ steps.plan.outputs.tag_delivery }}
+      tag_groups: ${{ steps.plan.outputs.tag_groups }}
+      recovery_route: ${{ steps.plan.outputs.recovery_route }}
       private_alpha_runner: ${{ steps.private-alpha-runner.outputs.runner }}
       signing_runner_name: ${{ steps.plan.outputs.signing_runner_name }}
       signing_runner_labels: ${{ steps.plan.outputs.signing_runner_labels }}
@@ -159,6 +162,10 @@ jobs:
           PRIVATE_ALPHA_LABEL: ${{ vars.AEGIS_IOS_PRIVATE_ALPHA_RUNNER_LABEL }}
           SHARED_IOS_RUNNER_NAME: ${{ vars.AEGIS_IOS_MANUAL_SIGNING_RUNNER_NAME }}
           PRIVATE_ALPHA_RUNNER_NAME: ${{ vars.AEGIS_IOS_PRIVATE_ALPHA_RUNNER_NAME }}
+          AEGIS_IOS_TAG_DELIVERY_CHANNELS: ${{ vars.AEGIS_IOS_TAG_DELIVERY_CHANNELS }}
+          AEGIS_IOS_TAG_ALPHA_GROUPS: ${{ vars.AEGIS_IOS_TAG_ALPHA_GROUPS }}
+          AEGIS_IOS_TAG_BETA_GROUPS: ${{ vars.AEGIS_IOS_TAG_BETA_GROUPS }}
+          AEGIS_IOS_TAG_RELEASE_GROUPS: ${{ vars.AEGIS_IOS_TAG_RELEASE_GROUPS }}
         run: python3 scripts/release/ios-delivery-plan.py
       - name: Verify bundled GeoSite release
         if: ${{ steps.plan.outputs.operation == 'package' || steps.plan.outputs.operation == 'package-upload' }}
@@ -246,10 +253,19 @@ jobs:
           RELEASE_BUILD: ${{ steps.plan.outputs.build }}
         run: python3 scripts/release/ios-action.py check-new-upload
       - name: Require current upstream main and successful exact-source quality
-        run: node scripts/ci/ios-release-preflight.mjs --sha "$GITHUB_SHA"
+        run: node scripts/ci/ios-release-preflight.mjs --sha "$GITHUB_SHA" > "$RUNNER_TEMP/ios-admission.json"
         env:
           RELEASE_DESTINATION: ${{ steps.plan.outputs.destination }}
           RELEASE_TAG: ${{ steps.plan.outputs.tag }}
+          AEGIS_IOS_SKIP_QUALITY: ${{ steps.plan.outputs.tag_delivery == 'true' && 'true' || 'false' }}
+      - name: Match the tag version to its admitted release line
+        if: ${{ steps.plan.outputs.tag_delivery == 'true' }}
+        env:
+          IOS_ADMISSION_JSON: ${{ runner.temp }}/ios-admission.json
+          IOS_RELEASE_LINES: scripts/ci/ios-release-lines.json
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+          RELEASE_PROFILE: ${{ steps.plan.outputs.profile }}
+        run: python3 scripts/release/ios-tag-delivery.py admit-line
   archive-settings:
     needs: admission
     if: ${{ needs.admission.outputs.private_alpha == 'false' && needs.admission.outputs.signing_mode == 'cloud' && (needs.admission.outputs.operation == 'package' || needs.admission.outputs.operation == 'package-upload') }}
@@ -284,10 +300,10 @@ jobs:
     name: ios-archive
     outputs:
       manifest_sha256: ${{ steps.archive.outputs.manifest_sha256 }}
-    needs: [admission, check-unused, archive-settings]
-    if: ${{ !cancelled() && needs.admission.result == 'success' && needs.admission.outputs.private_alpha == 'false' && needs.admission.outputs.signing_mode == 'cloud' && (needs.admission.outputs.operation == 'package' || (needs.admission.outputs.operation == 'package-upload' && needs.check-unused.result == 'success')) }}
+    needs: [admission, check-unused, archive-settings, tag-quality, tag-asc-max, tag-claim]
+    if: ${{ !cancelled() && needs.admission.result == 'success' && needs.admission.outputs.private_alpha == 'false' && needs.admission.outputs.signing_mode == 'cloud' && (needs.admission.outputs.operation == 'package' || (needs.admission.outputs.operation == 'package-upload' && needs.check-unused.result == 'success')) && (needs.admission.outputs.tag_delivery != 'true' || (needs.tag-quality.result == 'success' && needs.tag-asc-max.result == 'success' && needs.tag-claim.result == 'success')) }}
     runs-on: [self-hosted, macOS, ARM64, '${{ vars.AEGIS_IOS_RUNNER_LABEL }}']
-    timeout-minutes: 50
+    timeout-minutes: 120
     env:
       RELEASE_PROFILE: ${{ needs.admission.outputs.profile }}
       RELEASE_VERSION: ${{ needs.admission.outputs.version }}
@@ -337,7 +353,7 @@ jobs:
           retention-days: 7
   delivery-recovery:
     needs: admission
-    if: ${{ needs.admission.outputs.operation == 'recover-delivery' && needs.admission.outputs.private_alpha == 'false' }}
+    if: ${{ needs.admission.outputs.operation == 'recover-delivery' && needs.admission.outputs.private_alpha == 'false' && needs.admission.outputs.recovery_kind != 'tag-cloud' }}
     permissions:
       contents: write
       actions: read
@@ -1074,8 +1090,8 @@ jobs:
           retention-days: 30
   check-unused:
     name: check-unused
-    needs: admission
-    if: ${{ needs.admission.outputs.operation == 'package-upload' }}
+    needs: [admission, tag-quality]
+    if: ${{ needs.admission.outputs.operation == 'package-upload' && (needs.admission.outputs.tag_delivery != 'true' || needs.tag-quality.result == 'success') }}
     runs-on: ubuntu-24.04
     environment: aegis-ios-store
     timeout-minutes: 10
@@ -1108,3 +1124,274 @@ jobs:
           path: .artifacts/ios-status/status.json
           if-no-files-found: error
           retention-days: 30
+  tag-quality:
+    name: tag-quality
+    needs: admission
+    if: ${{ needs.admission.outputs.tag_delivery == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    outputs:
+      line: ${{ steps.wait.outputs.line }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_DESTINATION: ${{ needs.admission.outputs.destination }}
+      RELEASE_TAG: ${{ needs.admission.outputs.tag }}
+      AEGIS_IOS_QUALITY_WAIT: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22.23.1
+      - id: wait
+        name: Wait up to 60 minutes for the same source quality
+        run: |
+          node scripts/ci/ios-release-preflight.mjs --sha "$GITHUB_SHA" > "$RUNNER_TEMP/ios-admission.json"
+          python3 -c 'import json,os; print("line="+json.load(open(os.environ["RUNNER_TEMP"]+"/ios-admission.json"))["line"])' >> "$GITHUB_OUTPUT"
+  tag-asc-max:
+    name: tag-asc-max
+    needs: [admission, tag-quality]
+    if: ${{ needs.admission.outputs.tag_delivery == 'true' && needs.tag-quality.result == 'success' }}
+    runs-on: ubuntu-24.04
+    environment: aegis-ios-store
+    timeout-minutes: 15
+    outputs:
+      max: ${{ steps.max.outputs.max }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_VERSION: ${{ needs.admission.outputs.version }}
+      RELEASE_BUILD: ${{ needs.admission.outputs.build }}
+      RELEASE_QUERY_MODE: max-build
+      RELEASE_DESTINATION: ${{ needs.admission.outputs.destination }}
+      RELEASE_TAG: ${{ needs.admission.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22.23.1
+      - name: Ensure Ruby 3.3.6 and gems
+        uses: ./.github/actions/ensure-ios-ruby
+      - name: Recheck Admin and current source before loading ASC credentials
+        run: node scripts/ci/ios-release-preflight.mjs --sha "$GITHUB_SHA"
+      - id: max
+        name: Require the tag build to exceed the App Store Connect maximum
+        env:
+          AEGIS_ASC_KEY_ID: ${{ secrets.AEGIS_ASC_KEY_ID }}
+          AEGIS_ASC_ISSUER_ID: ${{ secrets.AEGIS_ASC_ISSUER_ID }}
+          AEGIS_ASC_KEY_BASE64: ${{ secrets.AEGIS_ASC_KEY_BASE64 }}
+        run: bundle exec ruby scripts/release/ios-status.rb
+  tag-claim:
+    name: tag-claim
+    needs: [admission, tag-quality, tag-asc-max, check-unused]
+    if: ${{ needs.admission.outputs.tag_delivery == 'true' && needs.tag-quality.result == 'success' && needs.tag-asc-max.result == 'success' && needs.check-unused.result == 'success' }}
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_VERSION: ${{ needs.admission.outputs.version }}
+      RELEASE_BUILD: ${{ needs.admission.outputs.build }}
+      RELEASE_PROFILE: ${{ needs.admission.outputs.profile }}
+      RELEASE_TAG: ${{ needs.admission.outputs.tag }}
+      RELEASE_LINE: ${{ needs.tag-quality.outputs.line }}
+      ASC_MAX_BUILD: ${{ needs.tag-asc-max.outputs.max }}
+      TAG_GROUPS: ${{ needs.admission.outputs.tag_groups }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: tree
+        name: Record the exact source tree
+        run: printf 'tree=%s\n' "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - name: Occupy the build only after the tag gates pass
+        env:
+          SOURCE_TREE: ${{ steps.tree.outputs.tree }}
+        run: python3 scripts/release/ios-tag-delivery.py claim
+  tag-wait:
+    name: tag-wait
+    needs: [admission, upload-new]
+    if: ${{ needs.admission.outputs.tag_delivery == 'true' && needs.upload-new.result == 'success' }}
+    runs-on: ubuntu-24.04
+    environment: aegis-ios-store
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_VERSION: ${{ needs.admission.outputs.version }}
+      RELEASE_BUILD: ${{ needs.admission.outputs.build }}
+      RELEASE_QUERY_MODE: wait
+      RELEASE_DESTINATION: ${{ needs.admission.outputs.destination }}
+      RELEASE_TAG: ${{ needs.admission.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22.23.1
+      - name: Ensure Ruby 3.3.6 and gems
+        uses: ./.github/actions/ensure-ios-ruby
+      - name: Recheck Admin and current source before loading ASC credentials
+        run: node scripts/ci/ios-release-preflight.mjs --sha "$GITHUB_SHA"
+      - name: Wait for Apple to process this exact build
+        env:
+          AEGIS_ASC_KEY_ID: ${{ secrets.AEGIS_ASC_KEY_ID }}
+          AEGIS_ASC_ISSUER_ID: ${{ secrets.AEGIS_ASC_ISSUER_ID }}
+          AEGIS_ASC_KEY_BASE64: ${{ secrets.AEGIS_ASC_KEY_BASE64 }}
+        run: bundle exec ruby scripts/release/ios-status.rb
+  tag-distribute:
+    name: tag-distribute
+    needs: [admission, upload-new, tag-wait, ios-package]
+    if: ${{ needs.admission.outputs.tag_delivery == 'true' && needs.upload-new.result == 'success' && needs.tag-wait.result == 'success' }}
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ${{ fromJSON(needs.admission.outputs.signing_runner_labels) }}
+    environment: aegis-ios-store
+    timeout-minutes: 45
+    env:
+      RELEASE_STAGE: distribute
+      RELEASE_DESTINATION: testflight-internal
+      RELEASE_GROUPS: ${{ needs.admission.outputs.tag_groups }}
+      RELEASE_PROFILE: ${{ needs.admission.outputs.profile }}
+      RELEASE_VERSION: ${{ needs.admission.outputs.version }}
+      RELEASE_BUILD: ${{ needs.admission.outputs.build }}
+      RELEASE_TAG: ${{ needs.admission.outputs.tag }}
+      PACKAGE_RUN_ID: ${{ github.run_id }}
+      SOURCE_ATTEMPT: ${{ github.run_attempt }}
+      RELEASE_MANIFEST_SHA256: ${{ needs.ios-package.outputs.manifest_sha256 }}
+      GH_TOKEN: ${{ github.token }}
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22.23.1
+      - name: Ensure Ruby 3.3.6 and gems
+        uses: ./.github/actions/ensure-ios-ruby
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ios-package-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/download
+      - name: Reverify source and restore the sealed package
+        env:
+          IMPORT_KIND: new-upload
+        run: |
+          python3 scripts/release/ios-restore.py
+          node scripts/ci/ios-release-preflight.mjs --sha "$GITHUB_SHA"
+      - name: Distribute to the channel internal groups
+        env:
+          AEGIS_ASC_KEY_ID: ${{ secrets.AEGIS_ASC_KEY_ID }}
+          AEGIS_ASC_ISSUER_ID: ${{ secrets.AEGIS_ASC_ISSUER_ID }}
+          AEGIS_ASC_KEY_BASE64: ${{ secrets.AEGIS_ASC_KEY_BASE64 }}
+        run: python3 scripts/release/ios-action.py stage
+  tag-beta-external:
+    name: tag-beta-external
+    needs: [admission, tag-distribute]
+    if: ${{ needs.admission.outputs.tag_delivery == 'true' && needs.admission.outputs.profile == 'beta' && needs.tag-distribute.result == 'success' }}
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ${{ fromJSON(needs.admission.outputs.signing_runner_labels) }}
+    environment: aegis-ios-tag-beta-external
+    timeout-minutes: 45
+    env:
+      RELEASE_STAGE: distribute
+      RELEASE_DESTINATION: testflight-external
+      RELEASE_GROUPS: ${{ vars.AEGIS_IOS_TAG_BETA_EXTERNAL_GROUPS }}
+      RELEASE_PROFILE: ${{ needs.admission.outputs.profile }}
+      RELEASE_VERSION: ${{ needs.admission.outputs.version }}
+      RELEASE_BUILD: ${{ needs.admission.outputs.build }}
+      GH_TOKEN: ${{ github.token }}
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+    steps:
+      - name: Require an approved external group list
+        env:
+          RELEASE_GROUPS: ${{ vars.AEGIS_IOS_TAG_BETA_EXTERNAL_GROUPS }}
+        run: test -n "$RELEASE_GROUPS"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Submit the external group only after Environment approval
+        run: python3 scripts/release/ios-action.py stage
+  tag-cloud-recovery:
+    name: tag-cloud-recovery
+    needs: admission
+    if: ${{ needs.admission.outputs.operation == 'recover-delivery' && needs.admission.outputs.recovery_kind == 'tag-cloud' }}
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-24.04
+    environment: aegis-ios-store
+    timeout-minutes: 15
+    outputs:
+      route: ${{ steps.recovery.outputs.route }}
+      manifest: ${{ steps.recovery.outputs.manifest }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_VERSION: ${{ needs.admission.outputs.version }}
+      RELEASE_BUILD: ${{ needs.admission.outputs.build }}
+      RELEASE_TAG: ${{ needs.admission.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22.23.1
+      - name: Recheck Admin and current source before classification
+        env:
+          RELEASE_DESTINATION: testflight
+        run: node scripts/ci/ios-release-preflight.mjs --sha "$GITHUB_SHA"
+      - id: recovery
+        name: Classify the cloud tag recovery without uploading
+        run: python3 scripts/release/ios-tag-delivery.py classify
+  tag-cloud-upload:
+    name: tag-cloud-upload
+    needs: [admission, tag-cloud-recovery]
+    if: ${{ needs.tag-cloud-recovery.result == 'success' && needs.tag-cloud-recovery.outputs.route == 'upload' }}
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ${{ fromJSON(needs.admission.outputs.signing_runner_labels) }}
+    environment: aegis-ios-store
+    timeout-minutes: 45
+    env:
+      RELEASE_STAGE: upload
+      RELEASE_DESTINATION: testflight
+      RELEASE_PROFILE: ${{ needs.admission.outputs.profile }}
+      RELEASE_VERSION: ${{ needs.admission.outputs.version }}
+      RELEASE_BUILD: ${{ needs.admission.outputs.build }}
+      RELEASE_TAG: ${{ needs.admission.outputs.tag }}
+      PACKAGE_RUN_ID: ${{ needs.admission.outputs.original_run_id }}
+      SOURCE_ATTEMPT: '1'
+      RELEASE_MANIFEST_SHA256: ${{ needs.tag-cloud-recovery.outputs.manifest }}
+      GH_TOKEN: ${{ github.token }}
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22.23.1
+      - name: Ensure Ruby 3.3.6 and gems
+        uses: ./.github/actions/ensure-ios-ruby
+      - name: Recheck Admin and current source before loading ASC credentials
+        env:
+          RELEASE_DESTINATION: testflight
+        run: node scripts/ci/ios-release-preflight.mjs --sha "$GITHUB_SHA"
+      - name: Import the sealed package and upload the same bytes
+        env:
+          AEGIS_ASC_KEY_ID: ${{ secrets.AEGIS_ASC_KEY_ID }}
+          AEGIS_ASC_ISSUER_ID: ${{ secrets.AEGIS_ASC_ISSUER_ID }}
+          AEGIS_ASC_KEY_BASE64: ${{ secrets.AEGIS_ASC_KEY_BASE64 }}
+        run: |
+          python3 scripts/release/ios-action.py import
+          python3 scripts/release/ios-action.py stage
