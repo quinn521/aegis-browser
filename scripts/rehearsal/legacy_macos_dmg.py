@@ -10,13 +10,14 @@ import re
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import NamedTuple
 
-from browser import BrowserError, DevToolsError, launch
+from browser import BrowserError, _filtered_diagnostics, launch
 from fixture import API_HOST, ASSET_HOST, Fixture, TransferError, now, serve, sha256
 from package import (
     APP, BUNDLE, CHROMIUM, EXECUTABLE, IMAGE_NAME, OLD_LENGTH, OLD_SHA, PRODUCT,
@@ -33,7 +34,6 @@ BAD_OBSERVE_SECONDS = 12
 PUBLISH_SECONDS = 25
 PUBLISH_STABLE_SECONDS = 2
 OFFLINE_SECONDS = 35
-OFFLINE_TARGET_SECONDS = 8
 
 OFFLINE_HTML = """<!doctype html><meta charset="utf-8">
 <title>Aegis offline rehearsal</title><h1>Aegis offline rehearsal</h1>
@@ -43,18 +43,8 @@ const canvas = document.querySelector('canvas');
 const context = canvas.getContext('2d');
 context.fillStyle = 'rgb(23, 79, 146)';
 context.fillRect(0, 0, 32, 32);
+canvas.dataset.pixel = Array.from(context.getImageData(8, 8, 1, 1).data).join(',');
 </script>"""
-OFFLINE_STATE = """(() => {
-  if (document.readyState !== 'complete') return null;
-  const heading = document.querySelector('h1');
-  const context = document.querySelector('canvas')?.getContext('2d');
-  return {
-    url: location.href,
-    heading: heading?.innerText,
-    pixel: context && Array.from(context.getImageData(8, 8, 1, 1).data).join(','),
-    visible: Boolean(heading?.getClientRects().length),
-  };
-})()"""
 
 
 class PublishedDownload(NamedTuple):
@@ -299,52 +289,78 @@ def verify_download(tools, downloads, fixture, publication: PublishedDownload, e
     return saved
 
 
-def offline_attempt(tools, install, url, deadline, evidence):
-    with launch(install / EXECUTABLE, tools.work, tools.env, [url], evidence) as (pipe, process):
-        runtime_version(pipe, evidence, timeout=min(8, deadline - time.monotonic()))
+def offline_stdout(tools, command, evidence, *, timeout):
+    # Regular files keep helper processes that inherit stdout/stderr from delaying the wait.
+    log = tools.work / "offline-browser.log"
+    with tempfile.TemporaryFile(dir=tools.work) as stdout, log.open("wb") as stderr:
+        process = subprocess.Popen(command, cwd=tools.work, env={**tools.env, "MAC_CHROMIUM_TMPDIR": "tmp"},
+                                   stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True)
+        evidence["main_process_pid"] = process.pid
         try:
-            session = pipe.page(url, timeout=min(OFFLINE_TARGET_SECONDS, deadline - time.monotonic()))
-        except BrowserError as exc:
-            require_running(process, "Offline startup")
-            evidence["target_unavailable"] = str(exc)
-            return False
-
-        expected = {"url": url, "heading": "Aegis offline rehearsal", "pixel": "23,79,146,255", "visible": True}
-        render_deadline = min(deadline, time.monotonic() + 12)
-        while (remaining := render_deadline - time.monotonic()) > 0:
-            require_running(process, "Offline render")
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            evidence["timed_out"] = True
+        finally:
             try:
-                state = pipe.read(session, OFFLINE_STATE, timeout=min(4, remaining))
-            except DevToolsError as exc:
-                require_running(process, "Offline render")
-                evidence["target_unavailable"] = str(exc)
-                return False
-            if isinstance(state, dict) and state.get("url") == "chrome-error://chromewebdata/":
-                evidence["target_unavailable"] = "Offline startup resolved to a browser error page"
-                return False
-            if state == expected:
-                evidence.update(startup_url_matched=True,
-                                offline_dom={key: state[key] for key in ("heading", "pixel", "visible")})
-                return True
-            time.sleep(min(FILE_POLL_SECONDS, remaining))
-        raise RehearsalError("Replacement did not render the expected offline DOM and canvas")
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        evidence["group_cleanup_denied"] = True
+                        process.kill()
+                    process.wait(timeout=3)
+            except (PermissionError, subprocess.TimeoutExpired):
+                raise RehearsalError("Offline browser did not exit after private-process cleanup") from None
+            finally:
+                evidence.update(exit_code=process.returncode, log_indicators=_filtered_diagnostics(log))
+        require(not evidence.get("group_cleanup_denied"), "Could not clean up the private offline browser group")
+        stdout.seek(0)
+        return stdout.read().decode("utf-8", errors="replace")
 
 
 def verify_offline(tools, install, evidence):
     html = OFFLINE_HTML.encode("utf-8")
     offline = tools.work / "offline.html"
     offline.write_bytes(html)
-    data_url = "data:text/html;base64," + base64.b64encode(html).decode("ascii")
-    evidence.update(offline_document_sha256=hashlib.sha256(html).hexdigest(), offline_timeout_seconds=OFFLINE_SECONDS)
-    attempts = evidence["attempts"] = []
+    attempt = {"startup_scheme": "file", "mode": "headless", "fixture_mapped": False}
+    evidence.update(offline_document_sha256=hashlib.sha256(html).hexdigest(), offline_timeout_seconds=OFFLINE_SECONDS,
+                    attempts=[attempt])
     deadline = time.monotonic() + OFFLINE_SECONDS
-    for url in (offline.as_uri(), data_url):
-        require(time.monotonic() < deadline, "Offline startup budget expired")
-        attempt = {"startup_scheme": url.split(":", 1)[0]}
-        attempts.append(attempt)
-        if offline_attempt(tools, install, url, deadline, attempt):
-            return
-    raise RehearsalError("Neither offline startup target was accessible through the private DevTools pipe")
+    launcher = (install / EXECUTABLE).resolve(strict=True)
+    require(launcher == install / EXECUTABLE, "Unexpected replacement executable path")
+    command = [
+        launcher, "--headless", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+        "--disable-component-update", "--disable-sync", "--disable-quic", "--disable-gpu", "--disable-breakpad",
+        "--disable-extensions", "--no-proxy-server", "--use-mock-keychain", "--enable-logging=stderr", "--lang=en-US",
+        f"--user-data-dir={tools.work / 'profile'}", "--host-resolver-rules=MAP * ~NOTFOUND",
+    ]
+    version_command = attempt["version_command"] = {}
+    version = offline_stdout(tools, [*command, "--version"], version_command, timeout=8).strip()
+    version_command["chromium_matches"] = bool(
+        version_command["exit_code"] == 0 and not version_command.get("timed_out")
+        and re.search(rf"(?<![.0-9]){re.escape(CHROMIUM)}(?![.0-9])", version)
+    )
+    if version_command["chromium_matches"]:
+        attempt.update(version_source="--version", runtime_product=version,
+                       runtime_chromium_matches=True, runtime_chromium=CHROMIUM)
+    else:
+        attempt["version_source"] = "Browser.getVersion"
+        version_pipe = attempt["version_pipe"] = {}
+        with launch(launcher, tools.work, tools.env, [], version_pipe, headless=True) as (pipe, _):
+            runtime_version(pipe, attempt, timeout=min(8, deadline - time.monotonic()))
+
+    remaining = deadline - time.monotonic()
+    require(remaining > 0, "Offline render budget expired before launch")
+    dom = offline_stdout(tools, [*command, "--dump-dom", offline.as_uri()], attempt, timeout=remaining)
+    require(not attempt.get("timed_out"), "Replacement headless DOM command timed out")
+    require(attempt["exit_code"] == 0, f"Replacement headless DOM command exited {attempt['exit_code']}")
+    heading, pixel = "Aegis offline rehearsal", "23,79,146,255"
+    canvas = re.search(r'<canvas\b[^>]*\sdata-pixel="([^"]*)"[^>]*>', dom)
+    require(f"<h1>{heading}</h1>" in dom and canvas and canvas[1] == pixel,
+            "Replacement headless stdout did not contain the expected offline heading and canvas pixel")
+    attempt["offline_dom"] = {"heading": heading, "pixel": pixel}
 
 
 class Receipt:
@@ -448,7 +464,7 @@ def rehearse(work, receipt):
     evidence.update(downloaded_sha256=digest, mounted_payload_sha256=mounted_payload,
                     mounted_read_only=True, same_install_path=True, bundle=BUNDLE)
 
-    evidence = receipt.stage("Launch the replacement in a window and verify offline DOM rendering")
+    evidence = receipt.stage("Launch the headless replacement and verify offline DOM rendering")
     verify_offline(tools, install, evidence)
     after = read_bookmark(work)
     evidence["bookmark"] = {"before": before, "after": after, "same_profile": True, "source": "profile/Default/Bookmarks"}
