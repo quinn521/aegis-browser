@@ -34,7 +34,12 @@
 #include "net/base/network_change_notifier.h"
 #include "services/network/public/mojom/network_context.mojom-forward.h"
 
+class PrefService;
 class Profile;
+
+namespace aegis_access {
+struct MergedAutomaticRules;
+}
 
 namespace aegis::access {
 
@@ -117,6 +122,8 @@ class AccessNetworkContextTransport
       Profile* profile,
       uint16_t port,
       std::string_view authorization);
+  void SetAndroidAutomaticRulesCompiler(
+      base::RepeatingCallback<aegis_access::MergedAutomaticRules()> compiler);
   bool IsAndroidAccountConfigManaged() const;
   void EnsureAndroidAccountFenceIfNeeded();
 #endif
@@ -418,6 +425,13 @@ class AccessNetworkContextTransport
   base::RepeatingClosureList network_epoch_observers_;
   std::map<std::string, PartitionState> partitions_;
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
+  static aegis_access::MergedAutomaticRules GetAndroidAutomaticRules(
+      Profile* profile,
+      const PrefService& prefs,
+      const std::set<std::string>& original_sites,
+      std::string_view portal_host);
+  base::RepeatingCallback<aegis_access::MergedAutomaticRules()>
+      android_automatic_rules_compiler_;
   bool pending_android_account_fence_ = false;
   bool android_account_config_managed_ =
 #if BUILDFLAG(IS_ANDROID)

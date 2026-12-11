@@ -10,6 +10,8 @@
 #include "base/functional/callback_helpers.h"
 #include "base/logging.h"
 #include "components/error_page/content/browser/net_error_auto_reloader.h"
+#include "components/performance_manager/public/graph/page_node.h"
+#include "components/performance_manager/public/performance_manager.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
 #include "content/public/browser/navigation_handle.h"
@@ -199,6 +201,12 @@ AccessNavigationRetryTabHelper::ReloadableSiteEntry() const {
   if (!committed_safe_get_ || !tab || tab->IsBeingDestroyed() ||
       tab->GetVisibility() != content::Visibility::VISIBLE ||
       tab->HasUncommittedNavigationInPrimaryMainFrame()) {
+    return nullptr;
+  }
+  const auto page =
+      performance_manager::PerformanceManager::GetPrimaryPageNodeForWebContents(
+          tab);
+  if ((page && page->HadUserEdits()) || tab->NeedToFireBeforeUnload()) {
     return nullptr;
   }
   auto& controller = tab->GetController();

@@ -38,7 +38,7 @@
     (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
 #include "chrome/browser/ui/webui/aegis/link_account_core.h"  // nogncheck
 #endif
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
 #include "chrome/browser/aegis/access/access_website_acceleration_controller.h"  // nogncheck
 #endif
 #if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
@@ -122,6 +122,17 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
   }
   if (action == "login") {
     StartLogin(callback);
+    return;
+  }
+  if (action == "websiteAcceleration") {
+    auto* accel =
+        aegis::access::AccessWebsiteAccelerationController::GetOrCreate(
+            profile);
+    if (!accel) {
+      RejectJavascriptCallback(callback, base::Value("unavailable"));
+      return;
+    }
+    ResolveJavascriptCallback(callback, accel->HandleWebUiAction(input));
     return;
   }
   if (request_) {
@@ -546,6 +557,7 @@ void LinkAccountHandler::Received(std::string action,
     result.Set("id", user_id_);
 #if BUILDFLAG(IS_ANDROID)
     result.Set("proxyControls", false);
+    result.Set("websiteAcceleration", true);
 #else
     if (page == GURL(aegis::link::kPage) || page == GURL(aegis::link::kSettingsPage))
       result.Set("signoutLabel", base::UTF16ToUTF8(aegis::link::SignoutDialog::Label()));

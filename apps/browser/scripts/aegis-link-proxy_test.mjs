@@ -1,5 +1,6 @@
 // 代理页只选择普通资料的模式，不能创建网站规则或把旧会话结果带给新用户。
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   formatQuotaBytes,
@@ -746,6 +747,171 @@ test("Android A-1 账号与额度卡片：常驻 128-bit 已用/剩余流量（�
   assert.equal(fields.get("quotaRows").hidden, true);
   assert.equal(fields.get("identity").textContent, "");
 });
+
+test("账号门户不可达时仍可切回手动", async (t) => {
+  await t.test("Android 门户不可达", (t) => checkLocalModeRecovery(t, false));
+  await t.test("macOS 退出账号后保留恢复入口", (t) => checkLocalModeRecovery(t, true));
+});
+
+async function checkLocalModeRecovery(t, isMac) {
+  const ids = [
+    "signedOut",
+    "directTitle",
+    "directHint",
+    "login",
+    "summary",
+    "identity",
+    "planStatus",
+    "plan",
+    "quotaRows",
+    "usedLabel",
+    "usedValue",
+    "remainingLabel",
+    "remainingValue",
+    "accountActions",
+    "signOut",
+    "websiteAcceleration",
+    "accelMode",
+    "accelModeLabel",
+    "accelState",
+    "accelSwitchManual",
+    "accelHint",
+  ];
+  const templateName = isMac
+    ? "settings/aegis_page/aegis_page.html"
+    : "aegis/aegis.html";
+  const template = readFileSync(new URL(
+    "../overlay/chrome/browser/resources/" + templateName,
+    import.meta.url,
+  ), "utf8");
+  for (const [, id] of template.matchAll(/\bid="([^"]+)"/g)) {
+    if (!ids.includes(id)) ids.push(id);
+  }
+  const fields = new Map(
+    ids.map((id) => [
+      id,
+      {
+        dataset: {},
+        hidden:
+          id === "signedOut" ||
+          id === "quotaRows" ||
+          id === "accountActions" ||
+          id === "websiteAcceleration" ||
+          id === "accelSwitchManual" ||
+          id === "accelAutoControls",
+        disabled: false,
+        tagName:
+          id === "login" || id === "signOut" || id === "accelSwitchManual"
+            ? "BUTTON"
+            : id === "accelMode"
+              ? "SELECT"
+              : "DIV",
+        textContent: "",
+        value: "",
+        options: [],
+        replaceChildren(...items) {
+          this.options = items;
+        },
+      },
+    ]),
+  );
+  globalThis.Option = function Option(text, value) {
+    this.text = text;
+    this.value = value;
+    this.disabled = false;
+  };
+  globalThis.document = { addEventListener() {}, hidden: false };
+  const realNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { platform: isMac ? "MacIntel" : "Linux armv8l" },
+  });
+  const requests = [];
+  const root = { querySelector: (selector) => fields.get(selector.slice(1)) ?? null };
+  const lifecycle = new AbortController();
+  t.after(() => {
+    lifecycle.abort();
+    delete globalThis.document;
+    delete globalThis.Option;
+    if (realNavigator) {
+      Object.defineProperty(globalThis, "navigator", realNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
+  });
+
+  initializeAccountQuotaCard(
+    root,
+    lifecycle.signal,
+    (action, input = {}) => {
+      const { promise, resolve, reject } = Promise.withResolvers();
+      requests.push({ action, input, resolve, reject });
+      return promise;
+    },
+    "zh-CN",
+  );
+
+  // 初始化即拉取本地网站加速状态，无需等待门户 session 返回。
+  const accelReq = requests.find((r) => r.action === "websiteAcceleration");
+  const sessionReq = requests.find((r) => r.action === "session");
+  assert.ok(accelReq);
+  assert.ok(sessionReq);
+  assert.equal(fields.get("websiteAcceleration").hidden, false);
+
+  accelReq.resolve({
+    mode: isMac ? "global" : "auto",
+    globalSupported: isMac,
+    globalModeAdmitted: isMac,
+    automaticSupported: true,
+    status: "unavailable",
+    failClosed: true,
+    offerSwitchToManual: true,
+    skippedUnsafeReload: false,
+  });
+  await Promise.resolve();
+  assert.deepEqual(
+    fields.get("accelMode").options.map((option) => option.value),
+    isMac ? ["manual", "auto", "global"] : ["manual", "auto"],
+  );
+  assert.equal(fields.get("accelAutoControls").hidden, isMac);
+  assert.equal(fields.get("accelSwitchManual").hidden, false);
+
+  sessionReq.reject(isMac ? "signin" : "network");
+  await Promise.resolve();
+  assert.equal(fields.get("websiteAcceleration").hidden, false);
+
+  // 刷新后再次拉取本地状态并点击“切回手动”。
+  const postErrReq = requests.filter((r) => r.action === "websiteAcceleration").at(-1);
+  postErrReq.resolve({
+    mode: isMac ? "global" : "auto",
+    globalSupported: isMac,
+    globalModeAdmitted: isMac,
+    automaticSupported: true,
+    status: "unavailable",
+    failClosed: true,
+    offerSwitchToManual: true,
+    skippedUnsafeReload: false,
+  });
+  await Promise.resolve();
+  assert.equal(fields.get("accelSwitchManual").hidden, false);
+
+  fields.get("accelSwitchManual").onclick();
+  const switchReq = requests.at(-1);
+  assert.equal(switchReq.action, "websiteAcceleration");
+  assert.deepEqual(switchReq.input, { switchToManual: true });
+  switchReq.resolve({
+    mode: "manual",
+    automaticSupported: true,
+    status: "manual",
+    failClosed: false,
+    offerSwitchToManual: false,
+    skippedUnsafeReload: false,
+  });
+  await Promise.resolve();
+  assert.equal(fields.get("accelMode").value, "manual");
+  assert.equal(fields.get("accelAutoControls").hidden, true);
+  assert.equal(fields.get("accelSwitchManual").hidden, true);
+}
 
 test("native proxy settings use the shell's sign-in action and recheck a stale quota response", async (t) => {
   const fields = new Map(["summary", "identity", "planStatus", "plan", "quotaRows",

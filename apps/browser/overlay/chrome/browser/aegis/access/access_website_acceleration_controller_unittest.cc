@@ -11,21 +11,26 @@
 #include "base/json/json_writer.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/test/test_future.h"
+#include "build/build_config.h"
 #include "chrome/browser/aegis/access/access_account_node_source.h"
 #include "chrome/browser/aegis/access/access_build_channel.h"
 #include "chrome/browser/aegis/access/access_network_context_transport.h"
 #include "chrome/browser/aegis/access/access_service_coordinator.h"
+#if !BUILDFLAG(IS_ANDROID)
 #include "chrome/browser/aegis/access/access_site_proxy_bubble_controller.h"
+#endif
 #include "chrome/browser/net/profile_network_context_service.h"
 #include "chrome/browser/net/profile_network_context_service_factory.h"
 #include "chrome/browser/ui/webui/aegis/link_account_core.h"
 #include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
+#include "chrome/common/aegis/pref_names.h"
 #include "chrome/test/base/testing_profile.h"
 #include "components/prefs/pref_service.h"
 #include "components/proxy_config/proxy_config_dictionary.h"
 #include "components/proxy_config/proxy_config_pref_names.h"
 #include "content/public/test/browser_task_environment.h"
 #include "crypto/hash.h"
+#include "mojo/public/cpp/bindings/receiver.h"
 #include "net/base/auth.h"
 #include "net/http/http_request_headers.h"
 #include "net/proxy_resolution/proxy_info.h"
@@ -71,6 +76,15 @@ class FakeGlobalCoreAdapter final
               .transport = aegis_access::RegisteredProxyTransport::kHttp});
   }
 
+#if BUILDFLAG(IS_ANDROID)
+  bool RequiresPostRegistrationActivation() const override { return true; }
+
+  void Activate(base::TimeDelta remaining_lease,
+                base::OnceCallback<void(bool)> completion) override {
+    std::move(completion).Run(true);
+  }
+#endif
+
   void Verify(
       base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
     Prepare(std::move(completion));
@@ -89,6 +103,40 @@ class FakeGlobalCoreAdapter final
   uint16_t port_ = 0;
   base::RepeatingCallback<void(std::string)> stopped_;
 };
+
+#if BUILDFLAG(IS_ANDROID)
+class AutoAckCustomProxyConfigClient final
+    : public network::mojom::CustomProxyConfigClient {
+ public:
+  explicit AutoAckCustomProxyConfigClient(
+      mojo::PendingReceiver<network::mojom::CustomProxyConfigClient> receiver)
+      : receiver_(this, std::move(receiver)) {}
+
+  void OnCustomProxyConfigUpdated(
+      network::mojom::CustomProxyConfigPtr proxy_config,
+      OnCustomProxyConfigUpdatedCallback callback) override {
+    last_config_ = std::move(proxy_config);
+    ++update_count_;
+    std::move(callback).Run();
+  }
+
+  void OnAegisAccessPolicyPublished(
+      network::mojom::AegisAccessPolicyPublicationMetadataPtr,
+      OnAegisAccessPolicyPublishedCallback callback) override {
+    std::move(callback).Run(true);
+  }
+
+  const network::mojom::CustomProxyConfigPtr& last_config() const {
+    return last_config_;
+  }
+  size_t update_count() const { return update_count_; }
+
+ private:
+  mojo::Receiver<network::mojom::CustomProxyConfigClient> receiver_;
+  network::mojom::CustomProxyConfigPtr last_config_;
+  size_t update_count_ = 0;
+};
+#endif
 
 class AccessWebsiteAccelerationControllerTest : public testing::Test {
  protected:
@@ -117,6 +165,12 @@ class AccessWebsiteAccelerationControllerTest : public testing::Test {
     network::mojom::NetworkContextParams params;
     ASSERT_TRUE(AccessNetworkContextTransport::ConfigureNetworkContext(
         profile_.get(), {}, &params));
+#if BUILDFLAG(IS_ANDROID)
+    if (params.custom_proxy_config_client_receiver.is_valid()) {
+      proxy_config_client_ = std::make_unique<AutoAckCustomProxyConfigClient>(
+          std::move(params.custom_proxy_config_client_receiver));
+    }
+#endif
     transport_ = AccessNetworkContextTransport::Get(profile_.get());
     ASSERT_TRUE(transport_);
 
@@ -143,9 +197,13 @@ class AccessWebsiteAccelerationControllerTest : public testing::Test {
   raw_ptr<AccessNetworkContextTransport> transport_ = nullptr;
   raw_ptr<AccessAccountNodeSource> source_ = nullptr;
   raw_ptr<AccessWebsiteAccelerationController> controller_ = nullptr;
+#if BUILDFLAG(IS_ANDROID)
+  std::unique_ptr<AutoAckCustomProxyConfigClient> proxy_config_client_;
+#endif
   uint16_t next_port_ = 23000;
 };
 
+#if !BUILDFLAG(IS_ANDROID)
 TEST_F(AccessWebsiteAccelerationControllerTest,
        GlobalModeFailsClosedWhileSignedOutAndActivatesWithBypassesOnSignIn) {
   using aegis_access::GlobalModeAvailability;
@@ -490,9 +548,13 @@ TEST_F(
 
 TEST_F(AccessWebsiteAccelerationControllerTest,
        Layer4MandatoryDirectBypassBlocksBubbleAndFailedRetry) {
-  aegis::link::SetAccountSessionForTesting(
-      profile_.get(), "acct_layer4",
-      {MakeNode("node-1", "198.51.100.11")});
+  aegis::link::SetAccountCoreSession(profile_.get(), "acct_layer4");
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct_layer4",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {MakeNode("node-1", "198.51.100.11")}});
   environment_.RunUntilIdle();
 
   auto* bubble = AccessSiteProxyBubbleController::GetOrCreate(profile_.get());
@@ -519,6 +581,314 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
     EXPECT_FALSE(retry_done.Get()) << raw_host;
   }
 }
+#else  // BUILDFLAG(IS_ANDROID)
+
+TEST_F(AccessWebsiteAccelerationControllerTest,
+       AndroidManualAndAutomaticModesWithPerSiteOverrides) {
+  using aegis_access::WebsiteAccelerationMode;
+  using aegis_access::WebsiteSiteRouteChoice;
+
+  EXPECT_TRUE(controller_->IsAutomaticModeSupported());
+  EXPECT_EQ(controller_->EffectiveMode(), WebsiteAccelerationMode::kManual);
+  EXPECT_FALSE(controller_->SetMode(WebsiteAccelerationMode::kGlobal));
+
+  // Signed-out per-site acceleration must be rejected.
+  EXPECT_FALSE(controller_->SetSiteChoice(AccessSiteHost{"example.com"},
+                                          WebsiteSiteRouteChoice::kUseService));
+  EXPECT_TRUE(controller_->AcceleratedSites().empty());
+
+  // Bind signed-in account session and ready node catalog.
+  aegis::link::SetAccountCoreSession(profile_.get(), "acct-android-1");
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-android-1",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {MakeNode("hk01", "hk1.example.com")}});
+  environment_.RunUntilIdle();
+
+  // Manual mode: selecting "www.example.com" persists canonical "example.com"
+  // and accelerates both root and subdomains while keeping unrelated hosts
+  // direct.
+  base::test::TestFuture<void> set_service;
+  ASSERT_TRUE(controller_->SetSiteChoice(AccessSiteHost{"www.example.com"},
+                                         WebsiteSiteRouteChoice::kUseService,
+                                         set_service.GetCallback()));
+  ASSERT_TRUE(set_service.Wait());
+  EXPECT_EQ(controller_->GetSiteChoice(AccessSiteHost{"example.com"}),
+            WebsiteSiteRouteChoice::kUseService);
+  EXPECT_TRUE(controller_->IsAcceleratedSite(AccessSiteHost{"example.com"}));
+  ASSERT_TRUE(proxy_config_client_ && proxy_config_client_->last_config());
+  EXPECT_TRUE(proxy_config_client_->last_config()->rules.reverse_bypass);
+
+  auto is_proxied = [&](const char* url) {
+    net::ProxyInfo info;
+    proxy_config_client_->last_config()->rules.Apply(GURL(url), &info);
+    return !info.is_direct();
+  };
+  EXPECT_TRUE(is_proxied("https://example.com/"));
+  EXPECT_TRUE(is_proxied("https://api.example.com/v1"));
+  EXPECT_FALSE(is_proxied("https://other.org/"));
+
+  const auto accel_snap =
+      controller_->SnapshotForCommittedUrl(GURL("https://api.example.com/"));
+  EXPECT_TRUE(accel_snap.site_accelerated_effectively);
+  EXPECT_EQ(accel_snap.site_choice, WebsiteSiteRouteChoice::kUseService);
+
+  // Automatic uses the detected network to publish Community rules. The
+  // explicit site preference still takes priority over those rules.
+  controller_->SetRegionLookupForTesting(base::BindRepeating(
+      [](base::OnceCallback<void(aegis_access::NetworkRegionDetection)> reply) {
+        std::move(reply).Run({.ok = true,
+                             .region = aegis_access::NetworkRegion::kMainlandChina,
+                             .country_code = "CN"});
+      }));
+  base::test::TestFuture<bool> set_auto;
+  ASSERT_TRUE(controller_->SetMode(WebsiteAccelerationMode::kAutomatic,
+                                   set_auto.GetCallback()));
+  EXPECT_TRUE(set_auto.Get());
+  EXPECT_EQ(controller_->EffectiveMode(), WebsiteAccelerationMode::kAutomatic);
+  EXPECT_TRUE(is_proxied("https://github.com/"));
+  EXPECT_FALSE(is_proxied("https://www.douban.com/"));
+  EXPECT_FALSE(is_proxied(AEGIS_LINK_PORTAL_ORIGIN));
+  EXPECT_FALSE(is_proxied("https://ip.erjinyi.com/"));
+
+  base::test::TestFuture<void> set_orig;
+  ASSERT_TRUE(controller_->SetSiteChoice(AccessSiteHost{"github.com"},
+                                         WebsiteSiteRouteChoice::kUseOriginal,
+                                         set_orig.GetCallback()));
+  ASSERT_TRUE(set_orig.Wait());
+  EXPECT_FALSE(is_proxied("https://gist.github.com/"));
+  EXPECT_TRUE(is_proxied("https://api.example.com/"));
+
+  // WebUI payload must stay strictly sanitized without node IDs/names/secrets.
+  std::string webui_json;
+  ASSERT_TRUE(
+      base::JSONWriter::Write(controller_->BuildWebUiState(), &webui_json));
+  EXPECT_EQ(webui_json.find("hk01"), std::string::npos);
+  EXPECT_EQ(webui_json.find("Hidden Node"), std::string::npos);
+  EXPECT_EQ(webui_json.find("global-secret"), std::string::npos);
+  EXPECT_EQ(webui_json.find("nodes"), std::string::npos);
+}
+
+TEST_F(AccessWebsiteAccelerationControllerTest,
+       AndroidLegacyGlobalNeverInstallsAPartitionWideProxy) {
+  using aegis_access::WebsiteAccelerationMode;
+
+  profile_->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                  "global");
+  environment_.RunUntilIdle();
+  EXPECT_EQ(controller_->EffectiveMode(), WebsiteAccelerationMode::kManual);
+  EXPECT_FALSE(controller_->SetMode(WebsiteAccelerationMode::kGlobal));
+  EXPECT_FALSE(
+      AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
+          profile_.get()));
+  const auto state = controller_->BuildWebUiState();
+  EXPECT_FALSE(state.FindBool("globalSupported").value_or(true));
+  EXPECT_FALSE(state.FindBool("globalModeAdmitted").value_or(true));
+  EXPECT_TRUE(state.FindBool("automaticSupported").value_or(false));
+}
+
+TEST_F(AccessWebsiteAccelerationControllerTest,
+       AndroidIncognitoIsStrictlyIsolatedAndCannotMutateRegularProfile) {
+  using aegis_access::WebsiteAccelerationMode;
+  using aegis_access::WebsiteSiteRouteChoice;
+
+  aegis::link::SetAccountCoreSession(profile_.get(), "acct-android-otr");
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-android-otr",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {MakeNode("hk01", "hk1.example.com")}});
+  environment_.RunUntilIdle();
+
+  ASSERT_TRUE(controller_->SetMode(WebsiteAccelerationMode::kAutomatic));
+  ASSERT_TRUE(controller_->SetSiteChoice(AccessSiteHost{"regular.example"},
+                                         WebsiteSiteRouteChoice::kUseOriginal));
+  environment_.RunUntilIdle();
+
+  Profile* otr = profile_->GetPrimaryOTRProfile(/*create_if_needed=*/true);
+  ASSERT_TRUE(otr);
+  auto* otr_controller = AccessWebsiteAccelerationController::GetOrCreate(otr);
+  ASSERT_TRUE(otr_controller);
+
+  EXPECT_EQ(otr_controller->EffectiveMode(), WebsiteAccelerationMode::kManual);
+  EXPECT_FALSE(otr_controller->SetMode(WebsiteAccelerationMode::kGlobal));
+  EXPECT_FALSE(otr_controller->SetMode(WebsiteAccelerationMode::kAutomatic));
+  EXPECT_EQ(otr_controller->GetSiteChoice(AccessSiteHost{"regular.example"}),
+            WebsiteSiteRouteChoice::kFollowMode);
+  EXPECT_FALSE(otr_controller->SetSiteChoice(
+      AccessSiteHost{"otr-site.example"}, WebsiteSiteRouteChoice::kUseService));
+  EXPECT_FALSE(otr_controller->SetSiteChoice(
+      AccessSiteHost{"otr-site.example"}, WebsiteSiteRouteChoice::kUseOriginal));
+  EXPECT_FALSE(otr_controller->SetSiteChoice(
+      AccessSiteHost{"regular.example"}, WebsiteSiteRouteChoice::kFollowMode));
+
+  base::test::TestFuture<bool> otr_retry;
+  otr_controller->RequestFailedNavigationProxy(GURL("https://otr-site.example/"),
+                                               otr_retry.GetCallback());
+  EXPECT_FALSE(otr_retry.Get());
+
+  const auto otr_snap =
+      otr_controller->SnapshotForCommittedUrl(GURL("https://regular.example/"));
+  EXPECT_TRUE(otr_snap.is_off_the_record);
+  EXPECT_EQ(otr_snap.account_service_status, "incognito_isolated");
+  EXPECT_FALSE(otr_snap.site_accelerated_effectively);
+  EXPECT_FALSE(otr_snap.global_evaluation.fail_closed);
+
+  // Regular profile prefs must be completely unchanged.
+  EXPECT_EQ(controller_->EffectiveMode(), WebsiteAccelerationMode::kAutomatic);
+  EXPECT_TRUE(
+      controller_->IsOriginalConnectionSite(AccessSiteHost{"regular.example"}));
+  EXPECT_FALSE(
+      controller_->IsAcceleratedSite(AccessSiteHost{"otr-site.example"}));
+  EXPECT_FALSE(
+      controller_->IsOriginalConnectionSite(AccessSiteHost{"otr-site.example"}));
+}
+
+TEST_F(AccessWebsiteAccelerationControllerTest,
+       AndroidFailedNavigationRetryPromotesRollsBackAndRespectsEnterprise) {
+  using aegis_access::WebsiteSiteRouteChoice;
+
+  aegis::link::SetAccountCoreSession(profile_.get(), "acct-retry");
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-retry",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {MakeNode("hk01", "hk1.example.com")}});
+  environment_.RunUntilIdle();
+
+  // Successful failed-navigation retry persists canonical site into
+  // kWebsiteAcceleratedSites.
+  base::test::TestFuture<bool> retry_ok;
+  controller_->RequestFailedNavigationProxy(
+      GURL("https://sub.retry-site.org/article"), retry_ok.GetCallback());
+  EXPECT_TRUE(retry_ok.Get());
+  EXPECT_TRUE(controller_->IsAcceleratedSite(AccessSiteHost{"retry-site.org"}));
+
+  // Mandatory bypass hosts must be rejected without mutating prefs.
+  for (const std::string& url : {std::string(AEGIS_LINK_PORTAL_ORIGIN),
+                                 std::string("https://ip.gcsa.com/"),
+                                 std::string("http://127.0.0.1:8080/")}) {
+    base::test::TestFuture<bool> bypass_retry;
+    controller_->RequestFailedNavigationProxy(GURL(url),
+                                              bypass_retry.GetCallback());
+    EXPECT_FALSE(bypass_retry.Get()) << url;
+  }
+
+  // Enterprise proxy policy precedence disables per-site mutations & retry.
+  controller_->SetEnterpriseProxyManagedForTesting(true);
+  EXPECT_FALSE(controller_->SetSiteChoice(AccessSiteHost{"blocked.org"},
+                                          WebsiteSiteRouteChoice::kUseService));
+  base::test::TestFuture<bool> ent_retry;
+  controller_->RequestFailedNavigationProxy(GURL("https://blocked.org/"),
+                                            ent_retry.GetCallback());
+  EXPECT_FALSE(ent_retry.Get());
+  controller_->SetEnterpriseProxyManagedForTesting(std::nullopt);
+
+  // When no nodes are available, retry fails and rolls back kWebsiteAcceleratedSites.
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-retry",
+       .generation = 2,
+       .loading = false,
+       .failed = false,
+       .nodes = {}});
+  environment_.RunUntilIdle();
+
+  base::test::TestFuture<bool> retry_fail;
+  controller_->RequestFailedNavigationProxy(GURL("https://rollback-site.org/"),
+                                            retry_fail.GetCallback());
+  EXPECT_FALSE(retry_fail.Get());
+  EXPECT_FALSE(
+      controller_->IsAcceleratedSite(AccessSiteHost{"rollback-site.org"}));
+}
+
+TEST_F(AccessWebsiteAccelerationControllerTest,
+       AndroidSetSiteChoiceWaitsForLiveActivationBeforeReloadCallback) {
+  using aegis_access::WebsiteSiteRouteChoice;
+
+  class DeferredActivationCore final
+      : public AccessAccountNodeSource::CoreAdapter {
+   public:
+    explicit DeferredActivationCore(
+        base::OnceCallback<void(bool)>* activate_cb_out)
+        : activate_cb_out_(activate_cb_out) {}
+    ~DeferredActivationCore() override = default;
+
+    bool RequiresPostRegistrationActivation() const override { return true; }
+
+    void Prepare(
+        base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
+      std::move(completion)
+          .Run({.ready = true,
+                .port = 23999,
+                .registration_id = "reg-deferred-23999",
+                .local_credentials =
+                    net::AuthCredentials(u"deferred-user", u"deferred-secret"),
+                .transport = aegis_access::RegisteredProxyTransport::kHttp});
+    }
+
+    void Activate(base::TimeDelta,
+                  base::OnceCallback<void(bool)> completion) override {
+      *activate_cb_out_ = std::move(completion);
+    }
+
+    void Verify(
+        base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
+      Prepare(std::move(completion));
+    }
+
+    void Stop(base::OnceClosure completion) override {
+      std::move(completion).Run();
+    }
+
+    void SetStoppedCallback(
+        base::RepeatingCallback<void(std::string)>) override {}
+
+   private:
+    raw_ptr<base::OnceCallback<void(bool)>> activate_cb_out_;
+  };
+
+  base::OnceCallback<void(bool)> pending_activate;
+  source_->SetCoreFactoryForTesting(base::BindRepeating(
+      [](base::OnceCallback<void(bool)>* out, scoped_refptr<AccessCoreLogStore>,
+         const std::string&)
+          -> std::unique_ptr<AccessAccountNodeSource::CoreAdapter> {
+        return std::make_unique<DeferredActivationCore>(out);
+      },
+      &pending_activate));
+
+  aegis::link::SetAccountCoreSession(profile_.get(), "acct-deferred");
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-deferred",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {MakeNode("hk01", "hk1.example.com")}});
+  environment_.RunUntilIdle();
+
+  // First per-site acceleration must NOT invoke reload callback on the
+  // 127.0.0.1:1 fail-closed fence ACK while core activation is still pending.
+  bool reloaded = false;
+  ASSERT_TRUE(controller_->SetSiteChoice(
+      AccessSiteHost{"first-site.example"},
+      WebsiteSiteRouteChoice::kUseService,
+      base::BindOnce([](bool* flag) { *flag = true; }, &reloaded)));
+  environment_.RunUntilIdle();
+  EXPECT_FALSE(reloaded);
+  ASSERT_TRUE(pending_activate);
+
+  // Once Stage 3b activation finishes, reload callback fires and status is ready.
+  std::move(pending_activate).Run(true);
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(reloaded);
+  const auto snap =
+      controller_->SnapshotForCommittedUrl(GURL("https://first-site.example/"));
+  EXPECT_EQ(snap.account_service_status, "ready");
+}
+#endif  // !BUILDFLAG(IS_ANDROID)
 
 }  // namespace
 }  // namespace aegis::access

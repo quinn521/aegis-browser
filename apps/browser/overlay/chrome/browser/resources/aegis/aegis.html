@@ -48,6 +48,37 @@
             <button id="signOut" type="button"></button>
           </div>
         </div>
+        <div id="websiteAcceleration" class="accel-panel" hidden>
+          <div class="accel-field">
+            <label for="accelMode" id="accelModeLabel"></label>
+            <select class="aegis-select" id="accelMode"></select>
+          </div>
+          <p class="meta accel-state" id="accelState" role="status"></p>
+          <div class="actions accel-actions">
+            <button id="accelSwitchManual" type="button" hidden></button>
+          </div>
+          <p class="meta accel-hint" id="accelHint"></p>
+          <div id="accelAutoControls" class="auto-controls" hidden>
+            <div class="accel-field">
+              <label for="accelRegion" id="accelRegionLabel"></label>
+              <select class="aegis-select" id="accelRegion"></select>
+            </div>
+            <div class="actions">
+              <button id="accelRefreshRegion" type="button"></button>
+            </div>
+            <p class="meta" id="accelRegionStatus" role="status"></p>
+            <label class="accel-field">
+              <span id="ruleCommunityTitle"></span>
+              <input id="ruleCommunityEnabled" type="checkbox" role="switch">
+            </label>
+            <p class="meta" id="ruleCommunityMeta"></p>
+            <label class="accel-field">
+              <span id="ruleGcsaTitle"></span>
+              <input id="ruleGcsaEnabled" type="checkbox" role="switch">
+            </label>
+            <p class="meta" id="ruleGcsaMeta"></p>
+          </div>
+        </div>
       </section>
       <section class="overview" aria-labelledby="overview-title">
         <div class="health">

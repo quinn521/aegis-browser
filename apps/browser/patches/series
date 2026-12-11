@@ -687,3 +687,4 @@
 0687-fix-access-live-portal-directional-quota.patch
 0688-fix-macos-rfh-policy-container-before-must-block.patch
 0689-fix-macos-startup-account-session-restore.patch
+0690-integrate-access-a3-manual-and-automatic.patch

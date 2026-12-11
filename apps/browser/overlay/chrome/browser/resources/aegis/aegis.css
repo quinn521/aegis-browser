@@ -1154,3 +1154,121 @@ body[data-workspace] .workspace-links a {
   color: var(--settings-accent);
   text-decoration: none;
 }
+
+.account-quota #plan:empty,
+.account-quota #planStatus:empty {
+  display: none;
+}
+
+.account-quota h2 {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.account-quota #directHint {
+  margin: 6px 0 16px;
+}
+
+.account-quota .account-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.account-quota #planStatus {
+  padding: 3px 10px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: .82rem;
+}
+
+.account-quota #planStatus[data-active='true'] {
+  border-color: transparent;
+  background: light-dark(#e6f6ef, #1b443b);
+  color: light-dark(#087154, #7ae0bb);
+}
+
+.account-quota #plan {
+  margin: 8px 0 0;
+}
+
+.account-quota .quota-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+  margin: 14px 0 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.account-quota .quota-item {
+  margin: 0;
+}
+
+.account-quota .quota-item dt {
+  font-size: .8rem;
+  color: var(--muted);
+}
+
+.account-quota .quota-item dd {
+  margin: 4px 0 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.account-quota .account-actions {
+  margin-top: 14px;
+}
+
+.account-quota .accel-panel {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.account-quota .accel-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.account-quota .accel-field label {
+  font-size: .88rem;
+  font-weight: 600;
+}
+
+.account-quota .accel-field select {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface, transparent);
+  color: inherit;
+  font: inherit;
+}
+
+.account-quota .accel-state {
+  margin: 10px 0 0;
+}
+
+.account-quota .accel-state[data-state="ready"] {
+  color: var(--ok, #1b7f4b);
+}
+
+.account-quota .accel-state[data-state="error"] {
+  color: var(--danger, #c62828);
+}
+
+.account-quota .accel-actions {
+  margin-top: 10px;
+}
+
+.account-quota .accel-hint {
+  margin: 10px 0 0;
+}

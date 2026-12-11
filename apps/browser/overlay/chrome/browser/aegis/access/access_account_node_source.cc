@@ -5,6 +5,7 @@
 #include <limits>
 #include <utility>
 
+#include "base/auto_reset.h"
 #include "base/check.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
@@ -410,6 +411,122 @@ void AccessAccountNodeSource::SetContinuousDemand(bool active) {
   }
 }
 
+#if BUILDFLAG(IS_ANDROID)
+void AccessAccountNodeSource::ReconcileAndroidSiteAndModeConfig(
+    bool enterprise_proxy_managed,
+    base::OnceCallback<void(bool)> completion) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (destroying_ || in_transition_) {
+    if (completion) {
+      std::move(completion).Run(true);
+    }
+    return;
+  }
+  auto* transport = AccessNetworkContextTransport::GetOrCreate(profile_);
+  if (!transport) {
+    if (completion) {
+      std::move(completion).Run(false);
+    }
+    return;
+  }
+  const bool had_continuous_demand = continuous_demand_;
+  const bool has_intent =
+      !enterprise_proxy_managed &&
+      AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
+          profile_);
+  continuous_demand_ = has_intent;
+
+  if (!has_intent) {
+    if (core_ || lease_controller_ || preparing_ ||
+        !active_registration_id_.empty()) {
+      FenceAndRetireCurrentCore(/*publish_unavailable=*/false,
+                                /*clear_loopback_subscription=*/true,
+                                std::move(completion));
+      return;
+    }
+    transport->ClearOrFenceAccountLoopbackWithAck(
+        /*publish_unavailable=*/false,
+        completion ? std::move(completion) : base::DoNothing());
+    return;
+  }
+
+  ReconcileLeaseAfterSuspendOrClockAdvance();
+  if (!bound_owner_) {
+    bound_owner_ =
+        transport->OwnerForPartition(AccessChannelForCurrentBuild(), {});
+  }
+  // During renewal the ready endpoint still names the old port until the
+  // standby registration is acknowledged and its core is activated.
+  if (renewal_published_to_network_ || (preparing_ && lease_controller_)) {
+    android_config_republish_pending_ = true;
+    if (completion) {
+      android_republish_waiters_.push_back(std::move(completion));
+    }
+    return;
+  }
+  if (const auto ready = CurrentReadyEndpoint();
+      ready && ready->port > 1 && ready->local_credentials.has_value() &&
+      bound_owner_ && transport->HasDefaultPartitionClients()) {
+    std::string auth_header =
+        FormatAuthorizationHeader(*ready->local_credentials);
+    if (!auth_header.empty()) {
+      const auto gcsa = aegis::link::GetAccountGcsaRulesSnapshot(profile_);
+      last_published_gcsa_rules_version_ = gcsa ? gcsa->version : std::string();
+      transport->PublishAccountLoopbackRegistrationWithAck(
+          *bound_owner_, ready->port, auth_header,
+          completion ? std::move(completion) : base::DoNothing());
+      CleanseSecretString(auth_header);
+      return;
+    }
+  }
+
+  transport->ClearOrFenceAccountLoopbackWithAck(
+      /*publish_unavailable=*/true,
+      completion ? std::move(completion) : base::DoNothing());
+
+  if (!preparing_ && !core_ready_ && IsAdmittedForProfile(profile_) &&
+      !scheduler_.account_id().empty()) {
+    if (!had_continuous_demand &&
+        scheduler_.state() ==
+            aegis_access::AccountNodeSchedulerState::kAllNodesUnavailable) {
+      scheduler_.BeginDemandCycle();
+    }
+    if (scheduler_.active_node().has_value()) {
+      StartPrepareSelectedNode();
+    }
+  }
+}
+
+void AccessAccountNodeSource::EnsureAndroidAccountRouteReady(
+    base::OnceCallback<void(bool)> completion) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  auto* transport = AccessNetworkContextTransport::GetOrCreate(profile_);
+  const auto owner =
+      transport
+          ? transport->OwnerForPartition(AccessChannelForCurrentBuild(), {})
+          : std::nullopt;
+  if (destroying_ || !IsAdmittedForProfile(profile_) ||
+      scheduler_.account_id().empty() || !transport || !owner ||
+      !transport->OwnsConfiguredPartition(*owner)) {
+    std::move(completion).Run(false);
+    return;
+  }
+  continuous_demand_ = true;
+  ReconcileLeaseAfterSuspendOrClockAdvance();
+  if (CurrentReadyEndpoint().has_value()) {
+    ReconcileAndroidSiteAndModeConfig(/*enterprise_proxy_managed=*/false,
+                                      std::move(completion));
+    return;
+  }
+  if (preparing_ && lease_controller_) {
+    android_config_republish_pending_ = true;
+    android_republish_waiters_.push_back(std::move(completion));
+    return;
+  }
+  EnsureReadyForRequest(*owner, std::move(completion));
+}
+#endif
+
 bool AccessAccountNodeSource::HasAcknowledgedEndpoint(
     const aegis_access::OwnershipKey& owner,
     const aegis_access::GenerationTuple& common) const {
@@ -543,6 +660,7 @@ void AccessAccountNodeSource::ApplyTransition(
     const aegis_access::AccountNodeScheduleTransition& transition,
     bool had_active_demand,
     bool explicit_session_revoked) {
+  base::AutoReset<bool> transition_guard(&in_transition_, true);
   using Action = aegis_access::AccountNodeScheduleAction;
   if (transition.action == Action::kIgnoreStale ||
       transition.action == Action::kKeepActive) {
@@ -660,6 +778,9 @@ void AccessAccountNodeSource::ReconcileAndroidAutomaticRulesIfNeeded() {
   if (core_ready_ && bound_owner_ && active_port_ > 1 &&
       !active_username_.empty() && !active_password_.empty() &&
       gcsa_version != last_published_gcsa_rules_version_) {
+#if BUILDFLAG(IS_ANDROID)
+    ReconcileAndroidSiteAndModeConfig(/*enterprise_proxy_managed=*/false, {});
+#else
     std::string auth_header = FormatAuthorizationHeader(
         net::AuthCredentials(active_username_, active_password_));
     if (!auth_header.empty()) {
@@ -668,6 +789,7 @@ void AccessAccountNodeSource::ReconcileAndroidAutomaticRulesIfNeeded() {
           *bound_owner_, active_port_, auth_header, base::DoNothing());
       CleanseSecretString(auth_header);
     }
+#endif
   }
 }
 
@@ -710,7 +832,8 @@ void AccessAccountNodeSource::CommitAccountIdentityIfNeeded(
 
 void AccessAccountNodeSource::FenceAndRetireCurrentCore(
     bool publish_unavailable,
-    bool clear_loopback_subscription) {
+    bool clear_loopback_subscription,
+    base::OnceCallback<void(bool)> on_ack) {
   ++core_attempt_id_;
   CancelPendingSeamlessRenewal();
   lease_renewal_timer_.Stop();
@@ -720,6 +843,12 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
   preparing_ = false;
   core_ready_ = false;
   health_probe_in_flight_ = false;
+  android_config_republish_pending_ = false;
+  auto republish_callbacks = std::move(android_republish_waiters_);
+  android_republish_waiters_.clear();
+  for (auto& callback : republish_callbacks) {
+    std::move(callback).Run(false);
+  }
 
   auto verify_callbacks = std::move(verify_waiters_);
   verify_waiters_.clear();
@@ -753,13 +882,24 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
   if (!retiring) {
     if (transport && clear_loopback_subscription) {
 #if BUILDFLAG(IS_ANDROID)
-      transport->ClearOrFenceAccountLoopbackWithAck(false, base::DoNothing());
+      transport->ClearOrFenceAccountLoopbackWithAck(
+          false, on_ack ? std::move(on_ack) : base::DoNothing());
+      return;
 #endif
     } else if (transport && publish_unavailable && bound_owner_) {
-      PublishCurrentPolicyIfPresent(*bound_owner_, base::DoNothing());
 #if BUILDFLAG(IS_ANDROID)
-      transport->ClearOrFenceAccountLoopbackWithAck(true, base::DoNothing());
+      PublishCurrentPolicyIfPresent(*bound_owner_, base::DoNothing());
+      transport->ClearOrFenceAccountLoopbackWithAck(
+          true, on_ack ? std::move(on_ack) : base::DoNothing());
+      return;
+#else
+      PublishCurrentPolicyIfPresent(
+          *bound_owner_, on_ack ? std::move(on_ack) : base::DoNothing());
+      return;
 #endif
+    }
+    if (on_ack) {
+      std::move(on_ack).Run(true);
     }
     return;
   }
@@ -785,12 +925,14 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
           base::BindOnce(
               &AccessAccountNodeSource::DestroyRetiringCoreAfterRemovalAck,
               weak_factory_.GetWeakPtr(), std::move(retiring),
-              std::move(retiring_lease), fence_loopback));
+              std::move(retiring_lease), fence_loopback, std::move(on_ack)));
       return;
     }
     if (!destroying_ && transport) {
-      transport->ClearOrFenceAccountLoopbackWithAck(fence_loopback,
-                                                    base::DoNothing());
+      transport->ClearOrFenceAccountLoopbackWithAck(
+          fence_loopback, on_ack ? std::move(on_ack) : base::DoNothing());
+    } else if (on_ack) {
+      std::move(on_ack).Run(true);
     }
     if (retiring_lease) {
       retiring_lease->ConfirmNetworkServicePortRemoved();
@@ -803,7 +945,12 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
   }
 
   if (publish_unavailable && transport && bound_owner_) {
-    PublishCurrentPolicyIfPresent(*bound_owner_, base::DoNothing());
+    PublishCurrentPolicyIfPresent(
+        *bound_owner_, on_ack ? std::move(on_ack) : base::DoNothing());
+    return;
+  }
+  if (on_ack) {
+    std::move(on_ack).Run(true);
   }
 }
 
@@ -877,6 +1024,7 @@ void AccessAccountNodeSource::DestroyRetiringCoreAfterRemovalAck(
     std::unique_ptr<CoreAdapter> retiring,
     std::unique_ptr<aegis_access::AndroidLoopbackLeaseController> lease,
     bool fence_loopback,
+    base::OnceCallback<void(bool)> on_ack,
     bool acked) {
   auto* transport = (self && !self->destroying_)
                         ? AccessNetworkContextTransport::Get(self->profile_)
@@ -898,6 +1046,9 @@ void AccessAccountNodeSource::DestroyRetiringCoreAfterRemovalAck(
           base::BindOnce(&AccessAccountNodeSource::OnRetainedCoresRemovalAck,
                          self));
     }
+    if (on_ack) {
+      std::move(on_ack).Run(false);
+    }
     return;
   }
   if (lease) {
@@ -911,6 +1062,9 @@ void AccessAccountNodeSource::DestroyRetiringCoreAfterRemovalAck(
   }
   if (self && (acked || self->destroying_ || !live_contexts_remain)) {
     self->DrainRetainedRetiringCores();
+  }
+  if (on_ack) {
+    std::move(on_ack).Run(acked);
   }
 }
 
@@ -1441,6 +1595,28 @@ void AccessAccountNodeSource::CompleteCoreReady(uint64_t epoch,
   }
 
   if (core_ && core_->RequiresPostRegistrationActivation()) {
+#if BUILDFLAG(IS_ANDROID)
+    if (android_config_republish_pending_) {
+      android_config_republish_pending_ = false;
+      auto republish_callbacks = std::move(android_republish_waiters_);
+      android_republish_waiters_.clear();
+      for (auto& cb : request_waiters_) {
+        republish_callbacks.push_back(std::move(cb));
+      }
+      request_waiters_.clear();
+      ReconcileAndroidSiteAndModeConfig(
+          /*enterprise_proxy_managed=*/false,
+          base::BindOnce(
+              [](std::vector<base::OnceCallback<void(bool)>> callbacks,
+                 bool accepted) {
+                for (auto& cb : callbacks) {
+                  std::move(cb).Run(accepted);
+                }
+              },
+              std::move(republish_callbacks)));
+      return;
+    }
+#endif
     auto req_callbacks = std::move(request_waiters_);
     request_waiters_.clear();
     for (auto& callback : req_callbacks) {
@@ -1822,6 +1998,12 @@ void AccessAccountNodeSource::SettleAllWaiters(
   auto req_callbacks = std::move(request_waiters_);
   request_waiters_.clear();
   for (auto& callback : req_callbacks) {
+    std::move(callback).Run(request_ready);
+  }
+  android_config_republish_pending_ = false;
+  auto republish_callbacks = std::move(android_republish_waiters_);
+  android_republish_waiters_.clear();
+  for (auto& callback : republish_callbacks) {
     std::move(callback).Run(request_ready);
   }
 }

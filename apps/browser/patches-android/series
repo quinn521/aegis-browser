@@ -373,3 +373,4 @@
 0372-backflow-webui-capacity-and-build-fixes.patch
 0373-fix-access-live-portal-directional-quota.patch
 0374-fix-macos-startup-account-session-restore.patch
+0375-integrate-access-a3-manual-and-automatic.patch

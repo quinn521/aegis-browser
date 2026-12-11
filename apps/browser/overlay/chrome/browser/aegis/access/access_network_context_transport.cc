@@ -273,6 +273,18 @@ std::vector<std::string> ReadManualAcceleratedSitesFromPrefs(
   return out;
 }
 
+aegis_access::WebsiteAccelerationMode ReadAndroidAccountMode(
+    const PrefService& prefs) {
+  using Mode = aegis_access::WebsiteAccelerationMode;
+  if (prefs.FindPreference(aegis::prefs::kWebsiteAccelerationMode) &&
+      aegis_access::ParseWebsiteAccelerationMode(
+          prefs.GetString(aegis::prefs::kWebsiteAccelerationMode)) ==
+          Mode::kAutomatic) {
+    return Mode::kAutomatic;
+  }
+  return Mode::kManual;
+}
+
 aegis_access::MergedAutomaticRules CompileAndroidAutomaticRulesFromPrefs(
     Profile* profile,
     const PrefService* prefs,
@@ -375,9 +387,28 @@ void AddBypassDomainAndSubdomains(net::ProxyHostMatchingRules& rules,
     return;
   }
   rules.AddAegisExactSite(host);
-  rules.AddRuleFromString("*." + host);
-  rules.AddRuleFromString("*." + host + ".");
+  if (!GURL("https://" + host).HostIsIPAddress()) {
+    rules.AddRuleFromString("*." + host);
+    rules.AddRuleFromString("*." + host + ".");
+  }
 }
+// Append after the proxy rules: the last matching rule wins.
+void AddAndroidDirectSiteExceptions(net::ProxyHostMatchingRules& rules,
+                                    const std::string& portal_host,
+                                    const std::set<std::string>& original_sites) {
+  rules.AddAegisDirectSite(portal_host);
+  const GURL exact_portal(AEGIS_LINK_PORTAL_ORIGIN);
+  if (exact_portal.is_valid() && exact_portal.has_host() &&
+      exact_portal.host() != portal_host) {
+    rules.AddAegisDirectSite(exact_portal.host());
+  }
+  rules.AddAegisDirectSite("ip.gcsa.com");
+  rules.AddAegisDirectSite("ip.erjinyi.com");
+  for (const auto& host : original_sites) {
+    rules.AddAegisDirectSite(host);
+  }
+}
+
 #endif
 
 bool IsCandidateIdentityValid(
@@ -901,13 +932,9 @@ bool AccessNetworkContextTransport::ProfileNeedsStartupAccountSessionRestore(
   if (!prefs) {
     return false;
   }
-  if (prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)) {
-    const auto mode = aegis_access::ParseWebsiteAccelerationMode(
-        prefs->GetString(aegis::prefs::kWebsiteAccelerationMode));
-    if (mode == aegis_access::WebsiteAccelerationMode::kAutomatic ||
-        mode == aegis_access::WebsiteAccelerationMode::kGlobal) {
-      return true;
-    }
+  if (ReadAndroidAccountMode(*prefs) ==
+      aegis_access::WebsiteAccelerationMode::kAutomatic) {
+    return true;
   }
   if (prefs->FindPreference(aegis::link::kEmail) &&
       !prefs->GetString(aegis::link::kEmail).empty()) {
@@ -928,15 +955,7 @@ bool AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
   if (!prefs || IsEnterpriseProxyManaged(prefs)) {
     return false;
   }
-  const auto mode =
-      prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)
-          ? aegis_access::ParseWebsiteAccelerationMode(
-                prefs->GetString(aegis::prefs::kWebsiteAccelerationMode))
-                .value_or(aegis_access::WebsiteAccelerationMode::kManual)
-          : aegis_access::WebsiteAccelerationMode::kManual;
-  if (mode == aegis_access::WebsiteAccelerationMode::kGlobal) {
-    return true;
-  }
+  const auto mode = ReadAndroidAccountMode(*prefs);
   const std::string portal_host = PortalCanonicalHost();
   const auto original_sites = ReadOriginalConnectionSitesFromPrefs(prefs);
   if (!ReadManualAcceleratedSitesFromPrefs(prefs, original_sites, portal_host)
@@ -944,8 +963,7 @@ bool AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
     return true;
   }
   if (mode == aegis_access::WebsiteAccelerationMode::kAutomatic) {
-    return CompileAndroidAutomaticRulesFromPrefs(profile, prefs, original_sites,
-                                                 portal_host)
+    return GetAndroidAutomaticRules(profile, *prefs, original_sites, portal_host)
         .HasActiveProxyRules();
   }
   return false;
@@ -961,12 +979,7 @@ AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
     return nullptr;
   }
   const auto* prefs = profile->GetPrefs();
-  const auto mode =
-      prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)
-          ? aegis_access::ParseWebsiteAccelerationMode(
-                prefs->GetString(aegis::prefs::kWebsiteAccelerationMode))
-                .value_or(aegis_access::WebsiteAccelerationMode::kManual)
-          : aegis_access::WebsiteAccelerationMode::kManual;
+  const auto mode = ReadAndroidAccountMode(*prefs);
   const bool ready_endpoint = port > 1 && !authorization.empty();
   const uint16_t target_port = ready_endpoint ? port : 1;
   const std::string auth_header =
@@ -988,61 +1001,46 @@ AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
   const auto manual_sites =
       ReadManualAcceleratedSitesFromPrefs(prefs, original_sites, portal_host);
 
-  if (mode == aegis_access::WebsiteAccelerationMode::kManual) {
-    if (manual_sites.empty()) {
-      return nullptr;
-    }
-    config->rules.reverse_bypass = true;
-    for (const std::string& site : manual_sites) {
-      config->rules.bypass_rules.AddAegisExactSite(site);
-    }
-    return config;
-  }
-
+  config->rules.reverse_bypass = true;
   if (mode == aegis_access::WebsiteAccelerationMode::kAutomatic) {
-    const auto compiled = CompileAndroidAutomaticRulesFromPrefs(
-        profile, prefs, original_sites, portal_host);
+    const auto compiled =
+        GetAndroidAutomaticRules(profile, *prefs, original_sites, portal_host);
     if (!compiled.HasActiveProxyRules() && manual_sites.empty()) {
       return nullptr;
     }
-    config->rules.reverse_bypass = true;
-    for (const std::string& rule : compiled.link_v1_serialized_rules) {
+    for (const auto& rule : compiled.link_v1_serialized_rules) {
       if (!config->rules.bypass_rules.AddRuleFromString(rule)) {
         return nullptr;
       }
     }
-    // Layer 5 per-site service choices override Layer 8 automatic direct rules.
-    for (const std::string& site : manual_sites) {
-      config->rules.bypass_rules.AddAegisExactSite(site);
-    }
-    return config;
+  } else if (manual_sites.empty()) {
+    return nullptr;
   }
-
-  config->rules.reverse_bypass = false;
-  if (!portal_host.empty()) {
-    AddBypassDomainAndSubdomains(config->rules.bypass_rules, portal_host);
-  }
-  const GURL exact_portal(AEGIS_LINK_PORTAL_ORIGIN);
-  if (exact_portal.is_valid() && exact_portal.has_host() &&
-      exact_portal.host() != portal_host) {
-    AddBypassDomainAndSubdomains(config->rules.bypass_rules,
-                                 std::string(exact_portal.host()));
-  }
-  for (const char* region_host : {"ip.gcsa.com", "ip.erjinyi.com"}) {
-    AddBypassDomainAndSubdomains(config->rules.bypass_rules, region_host);
-  }
-  for (const char* suffix : {"local", "lan", "home.arpa", "internal"}) {
-    AddBypassDomainAndSubdomains(config->rules.bypass_rules, suffix);
-  }
-  for (const char* pattern :
-       {"<local>", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-        "100.64.0.0/10", "fc00::/7"}) {
-    config->rules.bypass_rules.AddRuleFromString(pattern);
-  }
-  for (const std::string& site : original_sites) {
+  for (const auto& site : manual_sites) {
     AddBypassDomainAndSubdomains(config->rules.bypass_rules, site);
   }
+  AddAndroidDirectSiteExceptions(config->rules.bypass_rules, portal_host,
+                                 original_sites);
   return config;
+}
+
+void AccessNetworkContextTransport::SetAndroidAutomaticRulesCompiler(
+    base::RepeatingCallback<aegis_access::MergedAutomaticRules()> compiler) {
+  android_automatic_rules_compiler_ = std::move(compiler);
+}
+
+aegis_access::MergedAutomaticRules
+AccessNetworkContextTransport::GetAndroidAutomaticRules(
+    Profile* profile,
+    const PrefService& prefs,
+    const std::set<std::string>& original_sites,
+    std::string_view portal_host) {
+  const auto* transport = Get(profile);
+  if (transport && transport->android_automatic_rules_compiler_) {
+    return transport->android_automatic_rules_compiler_.Run();
+  }
+  return CompileAndroidAutomaticRulesFromPrefs(profile, &prefs, original_sites,
+                                               portal_host);
 }
 
 bool AccessNetworkContextTransport::IsAndroidAccountConfigManaged() const {
