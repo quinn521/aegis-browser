@@ -1,6 +1,6 @@
 # Aegis Android GitHub public releases
 
-This workflow publishes GitHub tags and Releases from an already uploaded Android Release package. It does not build a new App Bundle. The Admin-gated `Android Delivery · Bot` controller is the entry point.
+This workflow publishes GitHub tags and Releases from an already uploaded Android Release package. It does not build a new App Bundle. Public releases start from the Admin-gated `Android Delivery · Bot` controller. Packaging, upload and status can be dispatched through the Bot or run directly by an Admin in **Android Delivery · Simple / Full**. The follow-up continuous delivery design is in the [Android CD SDD](../plans/android-cd-sdd/SDD.zh-CN.md) (Chinese).
 
 ## Upstream promotion, then live testing
 

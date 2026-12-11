@@ -1,6 +1,6 @@
 # Aegis Android GitHub 公开发布
 
-这套流程从已经上传过的 Android Release 包发布 GitHub tag 与 Release，不会重新打 App Bundle。入口是带管理员门禁的 `Android Delivery · Bot` 控制器。
+这套流程从已经上传过的 Android Release 包发布 GitHub tag 与 Release，不会重新打 App Bundle。公开发布由带管理员门禁的 `Android Delivery · Bot` 控制器发起；打包、上传和状态查询既可经 Bot 派发，也可由管理员直接在 **Android Delivery · Simple / Full** 运行。持续交付的后续设计见 [Android 持续交付 SDD](../plans/android-cd-sdd/SDD.zh-CN.md)。
 
 ## 上游晋升后，再在上游实测
 
@@ -40,7 +40,7 @@ Android 交付与公开发布实现经 fork 分支 PR 进入 `gcsagroup/aegis-br
 
 除非 `AEGIS_ANDROID_RELEASE_ENABLED`，以及公开发布所需的 `AEGIS_ANDROID_GITHUB_RELEASE_ENABLED`，取值恰好为 `true`，否则工作流保持关闭。在 `gcsagroup/aegis-browser` 配好下列门禁之前不要打开。这次源码改动本身不创建 ruleset、Environment、变量、tag 或 Release，也不发布任何包。
 
-1. 按 [`.github/android-public-release-tag-ruleset.json`](../../.github/android-public-release-tag-ruleset.json) 创建生效中的 tag ruleset。旁路只保留 Admin。保护 tag 的 update 与 deletion。创建创建保持开放，以便 job 作用域的 Actions token 能新建 tag。include 为 `refs/tags/android/*`，不覆盖 `candidate/android/*`。
+1. 按 [`.github/android-public-release-tag-ruleset.json`](../../.github/android-public-release-tag-ruleset.json) 创建生效中的 tag ruleset。旁路只保留 Admin。保护 tag 的 update 与 deletion。tag 创建保持开放，以便 job 作用域的 Actions token 能新建 tag。include 为 `refs/tags/android/*`，不覆盖 `candidate/android/*`。
 2. 创建 Environment `aegis-android-github-production`。要求一名或多名命名的 User 审核人；关闭 **Prevent self-review**，以便发起的 Admin 可以批准；关闭 **Allow administrators to bypass configured protection rules**；部署限制在受保护分支。prerelease 发布不进入该 Environment。
 3. 将 `AEGIS_ANDROID_GITHUB_RELEASE_ADMIN_IDS` 设为晋升审核人的逗号分隔数字 ID。当前 Environment 审核人与批准人都必须仍是仓库 Admin，且在该列表中。发起的 Admin 可以是批准人。
 4. 设置 `AEGIS_ANDROID_DELIVERY_BOT` 为固定 App `{actorId, appId, slug}`，以及 `AEGIS_ANDROID_BOT_INSTALLATION_ID` 和密钥 `AEGIS_ANDROID_BOT_PRIVATE_KEY`。安装令牌仅限 Actions write 与 contents read。为控制器创建 Environment `aegis-android-bot`。不要把 GitHub App 权限扩到 dispatch 以外。
