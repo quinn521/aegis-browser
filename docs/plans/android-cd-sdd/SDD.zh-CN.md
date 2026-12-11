@@ -52,7 +52,7 @@
 
 - 删除 `android_build_uses_private_inputs` 的单账号过渡准入，APK、candidate 与 AAB 三条产出路径同时切到 provider（`ANDROID_PRIVATE_INPUTS_API = 2`）。
 - 每次正式构建都要求封存的 `build-inputs` 回执；回执摘要写入包记录和 plan digest。只有 `tool-inventory` 回执不足以构建。
-- 顺序固定为：provider 与同步准入 → 分配构建号与 versionCode（D5）→ 创建 spool → 编译。provider 失败时不消耗构建号。
+- 顺序固定为：provider 与同步准入 → 核对源码版本并登记 versionCode（D5）→ 创建 spool → 编译。provider 失败时不消耗构建号。
 - 验收：同一 SHA 连续两次构建的 `build-inputs` 摘要一致；人为破坏 provider、client 或准入时，各自在分配版本号前失败。
 
 ### D3 真机门禁（G3）
@@ -84,26 +84,21 @@
 - **审批绑定**：推进预览输出 vitals 快照摘要，plan digest 绑定快照、目标比例与 versionCode。批准后重算，摘要一致才写入。
 - **自动暂停**：放量期间每 6 小时用 `HOURLY` 数据评估一次（小时粒度只有原始比率，没有 7 天、28 天加权指标）。小时样本小，只在显著超标时自动暂停：最近 24 小时（UTC 整点对齐）`distinctUsers` 不低于 500，且任一比率超过整体阈值的 2 倍。触发后由独立作业 `halt` 把该版本置为 `halted`（D6）并通知；`vitals` 本身保持只读。`halt` 使用单独的 Environment `aegis-android-halt`，限受保护分支、不设审批，否则自动暂停无法成立。Play 权限无法细到只允许暂停，代码层限定该作业只能把当前 `inProgress` 版本改为 `halted`。恢复需要人工审批。
 
-### D5 版本号自动分配（G5）
+### D5 产品版本与 Play 占用对账（G5）
 
-产品坐标是四段 `A.B.C.N`，拆法与 iOS 相同（`quinn521/aegis-browser#534` 的 Apple 四段版本号映射）：用户可见版本只保留前三段，构建号单独存放。Play 的 `versionName` 对应 iOS 的 `CFBundleShortVersionString`，`versionCode` 对应 `CFBundleVersion`。
+Android 交付读取提交内的 `apps/browser/args/android-delivery-version.json`。上游 #375 定义唯一字段 `productVersion` 和到 Play 的映射。自动候选与人工交付使用同一份输入。Chromium 内核版本独立记录。
 
-| 位置 | 值 | 示例（`1.0.0.173`） |
+| 位置 | 值 | 首个开发坐标 |
 | --- | --- | --- |
-| `versionName` | `A.B.C` | `1.0.0` |
-| `versionCode` | `N` | `173` |
-| 版本文件 | 三段 `versionName`，`versionCode` 为下限 | `1.0.0` / `173` |
-| tag | `android/A.B.C-release.N` | `android/1.0.0-release.173` |
+| 产品版本 | `A.B.C.N` | `0.8.0.1` |
+| Play `versionName` | `A.B.C` | `0.8.0` |
+| Play `versionCode` | `2007000000 + A × 10000000 + B × 100000 + C × 1000 + N` | `2007800001` |
+| 公开 tag | `android/vA.B.C.N-<channel>` | `android/v0.8.0.1-release` |
 
-- **不换算**：新包的 `versionCode` 就是 `N`，不再使用 `2000000000 + M × 1000000 + B`。次版本号和补丁号不编码进 `versionCode`。Play 只按 `versionCode` 比较新旧，所以 `N` 全局单调递增，更换 `A.B.C` 也不归零。各段都不带前导零。
-- **平台独立**：Android 的 `N` 不与 iOS、macOS 共用。iOS 按 `(application, 'IOS', A.B.C, N)` 占用；Android 继续只按 `versionCode` 写入 `android-delivery-v2`。
-- **版本文件**：`apps/browser/args/android-delivery-version.json` 继续使用 `versionName` / `versionCode`。`versionName` 必须是三段，只能经 PR 修改。启用 `auto` 后，文件里的 `versionCode` 表示下限，不是本次构建号；读取端仍接受手填的实际 `versionCode` 一个版本周期。当前文件保持 `0.8.0` / `1`。正式发到 `production` 时 `versionName` 用 `1.0.0`。
-- **分配**：Bot 与自动候选的 `build` 允许取值 `auto`：`N = max(下限, android-delivery-v2 已登记的最大 versionCode, android/* tag 中的最大 N, Play 全部轨道与 bundles 的最大 versionCode) + 1`，且 `1 ≤ N ≤ 2100000000`。分配即原子创建一次性占用记录。失败运行消耗的号码不再复用，留空号是预期行为。
-- **历史凭据**：已签发的四段凭据（如 `7.2.0.339` / `2007000339`）继续按末四位规则校验，只用于旧记录。新包的 `versionName` 必须是三段，拒绝把构建号写进 `versionName`。
-- **准入**：提交内的 `versionName` 必须与派发的 `A.B.C` 一致。`N` 由占用记录绑定，编译时注入 `versionCode`，签名后清单核验不变。
-- **tag 与 Release**：`android/1.0.0-release.173`，仍受 `refs/tags/android/*` ruleset 保护。Android 不创建 `v*` tag，Release 永不设为 Latest：macOS 旧客户端 348 与 Sparkle 只从仓库 Latest 读取严格四段 `v` tag。
-- **首个 N**：P1 实施前只读查询 Play 上 `com.gcsa.aegis` 已占用的 versionCode。若已有 `2007000xxx` 这类号码，首个 `N` 必须大于它们，不能从 1 重新开始。
-- **对账**：每日只读 `reconcile` 作业比较登记库与 Play：Play 有而登记库无、登记库有占用但超过 96 小时仍无回执、`N` 回退或重复，都会触发通知（D6），只报告，不自动修复。
+- 每个平台单独计数。同一 Android `A.B.C` 内依次增加 `N`，新的 `A.B.C` 从 1 开始。范围为 `0 ≤ A ≤ 8`、`0 ≤ B,C ≤ 99`、`1 ≤ N ≤ 999`。
+- 版本变更经 PR 写入唯一来源。Bot 读取已准入提交的版本，核对派发参数，并按计算出的 `versionCode` 原子登记到 `refs/tags/android-delivery-records/`。占用检查也读取历史 `refs/heads/android-delivery-v2/` 记录。已占用时进入已有交付的状态或恢复流程。需要新包时通过下一次版本提交分配新坐标。
+- 上传前只读核对 Play 上该应用的占用情况和递增要求。开发起点 `0.8.0.1` 高于历史 `2007000381`。历史包（例如 `7.2.0.339` / `2007000339`）、旧 tag 与回执继续按原格式读取。仓库 Latest 留给桌面。
+- 每日只读 `reconcile` 比较登记库、Play 及源码版本。发现未知占用、重复或超过 96 小时仍无回执时通知 D6，保留原始记录。
 
 ### D6 运维闭环（G6）
 
@@ -137,7 +132,7 @@
 | 阶段 | 内容 | 退出条件 |
 | --- | --- | --- |
 | P0 | D7 文档修正（本 PR）；删除遗留 `push` 触发与 `contracts`（D1 末项，quinn521/aegis-browser#532） | 合同测试仍由 PR 门禁覆盖（已核对，见 D1） |
-| P1 | D2 #444 切换；D5 三段 `versionName` 与独立 `versionCode` 的自动分配、对账 | 两次同 SHA 构建 `build-inputs` 一致；演练中 `N` 单调递增且不复用，`versionName` 保持三段 |
+| P1 | D2 #444 切换；D5 从产品版本派生 Play 坐标并对账 | 两次同 SHA 构建 `build-inputs` 一致；覆盖同一版本递增、下一补丁从 1 开始和重复占用拒绝，Play 版本名保持三段 |
 | P2 | D3 真机门禁，完成 #210 S1 | 一次真实 Alpha 候选附带完整 `device-gate` 回执 |
 | P3 | D1 夜间自动 Alpha；D6 通知与 `reconcile` | 连续 7 天自动候选无人工干预，失败均生成去重 issue |
 | P4 | D4 放量与 vitals；D6 暂停 / 恢复 | 演练一次 Beta 放量并人工暂停、恢复；Release 至少完成 1% 档并按门禁推进 |
@@ -157,11 +152,10 @@
 - **允许自动暂停**：暂停只缩小受众，风险低于继续放量；恢复仍需审批。
 - **冒烟使用上传密钥签名的 APK**：可在上传前发现问题，代价是签名与用户实际安装的包不同。Play 分发后的复测留作后续。
 - **Release 不经 `beta` 轨道**：沿用现有交付模型，Release 包只以 draft 上传到 `internal`，再显式 submit 到 `production`；Beta 是另一个产品档，在 `beta` 轨道独立放量。production 之前已有 `internal` 验证与 D3 真机关，1% 档承担公开小流量验证。
-- **`versionCode` 直接用 `N`，不把构建号编进 `versionName`**：与 iOS 把 `A.B.C.N` 拆成 `MARKETING_VERSION` 和 `CURRENT_PROJECT_VERSION` 相同，Play 上用户看到的是 `1.0.0`。Android 的 `N` 也不与 iOS、macOS 共用。代价是历史 `2000000000 + M × 1000000 + B` 只留给旧凭据；若 Play 上已有该号段，新的 `N` 必须从最大值之后继续。
 
 ## 迁移与回滚
 
-新能力分别由 `AEGIS_ANDROID_CD_ENABLED`、`AEGIS_ANDROID_DEVICE_GATE_ENABLED`、`AEGIS_ANDROID_VITALS_GATE_ENABLED` 开关控制。关闭任一开关，即回到对应的手动流程，已登记的记录与回执保持有效。版本文件保持三段 `versionName` 加 `versionCode`。回滚 D5 时停用 `auto`，把当前最大已用 `N` 加一写回 `versionCode`。
+新能力分别由 `AEGIS_ANDROID_CD_ENABLED`、`AEGIS_ANDROID_DEVICE_GATE_ENABLED`、`AEGIS_ANDROID_VITALS_GATE_ENABLED` 开关控制。关闭任一开关，即回到对应的手动流程，已登记的记录与回执保持有效。回滚对账作业后，人工交付仍从提交内的 `productVersion` 计算 Play 坐标，并核对已占用的 `versionCode`。
 
 ## 待评审
 
@@ -169,7 +163,7 @@
 2. D4 的比例、观察期与 3 倍延长上限、500 / 100 用户样本、1.2 倍相对阈值与 0.1 个百分点绝对差、自动暂停的 2 倍阈值。
 3. 自动暂停是否需要额外的人工确认；`halt` 写凭据的范围与 `aegis-android-halt` 不设审批是否可接受。
 4. 首版设备数量与机型。
-5. 首个 `N` 待 Play 只读核对后确定。若已占用 `2000000000` 段，新 `versionCode` 从该最大值之后继续，不从 1 开始。
+5. 首次上传前核对 Play 对开发坐标的占用状态，并记录查询结果。
 
 ## 当前变更范围
 
