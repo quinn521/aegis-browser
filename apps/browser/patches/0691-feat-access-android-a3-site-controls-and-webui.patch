@@ -5,24 +5,24 @@ Subject: [PATCH] feat(access-android): add A-3 site controls and WebUI
 ---
  chrome/browser/aegis/BUILD.gn                 |   5 +-
  chrome/browser/aegis/access/BUILD.gn          |  54 +-
- .../access/access_account_node_source.cc      | 200 ++++++-
+ .../access/access_account_node_source.cc      | 200 +++++-
  .../aegis/access/access_account_node_source.h |  23 +-
  .../access_account_node_source_unittest.cc    |  83 +++
- .../access_network_context_transport.cc       | 135 ++++-
+ .../access_network_context_transport.cc       | 135 +++-
  .../access/access_network_context_transport.h |   7 +
  ...cess_network_context_transport_unittest.cc |  94 +++
  .../access_proxying_url_loader_factory.cc     |  39 +-
- .../access_website_acceleration_controller.cc | 563 ++++++++++++++++--
- .../access_website_acceleration_controller.h  |  36 +-
- ...ebsite_acceleration_controller_unittest.cc | 463 +++++++++++++-
+ .../access_website_acceleration_controller.cc | 592 ++++++++++++++++--
+ .../access_website_acceleration_controller.h  |  43 +-
+ ...ebsite_acceleration_controller_unittest.cc | 535 +++++++++++++++-
  chrome/browser/aegis/aegis_service.cc         |   2 +
- .../browser/resources/aegis/account_proxy.js  |   6 +-
+ .../browser/resources/aegis/account_proxy.js  |   5 +-
  chrome/browser/resources/aegis/aegis.css      |  48 ++
  chrome/browser/resources/aegis/aegis.html     |  11 +
  .../resources/aegis/mobile_settings.ts        |   4 +-
  chrome/browser/ui/webui/aegis/BUILD.gn        |   5 +
  .../ui/webui/aegis/link_account_handler.cc    |  16 +-
- 19 files changed, 1695 insertions(+), 99 deletions(-)
+ 19 files changed, 1803 insertions(+), 98 deletions(-)
 
 diff --git a/chrome/browser/aegis/BUILD.gn b/chrome/browser/aegis/BUILD.gn
 index dbc6a61af472432c593321319d4debdac2d03ecc..2644472e981a28f599a2ccfc6d06d03368960aed 100644
@@ -1024,7 +1024,7 @@ index b49d1fa7931927eff368521659511461f282f2d8..e354b9874edd8eea497c11d6b1bf4274
    BrowserContextData::StartProxying(
        profile, frame->GetFrameTreeNodeId(), navigation_id, std::nullopt,
 diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.cc b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
-index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110bb82c960 100644
+index cbe6e0b02773e9cc722e53b89063d76866ade894..b041416239957ba6630543283cb22cc327b0fce4 100644
 --- a/chrome/browser/aegis/access/access_website_acceleration_controller.cc
 +++ b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
 @@ -13,16 +13,27 @@
@@ -1192,7 +1192,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
 +#if BUILDFLAG(IS_ANDROID)
 +    pending_global_ready_reload_ = false;
 +#endif
-+  }
+   }
 +#if BUILDFLAG(IS_ANDROID)
 +  const auto* source = AccessAccountNodeSource::Get(profile_);
 +  const bool android_core_ready =
@@ -1200,7 +1200,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
 +  if (android_core_ready && !partition_reconcile_in_flight_ &&
 +      !partition_config_acknowledged_) {
 +    partition_config_acknowledged_ = true;
-   }
++  }
 +#endif
    ++state_revision_;
 +  NotifyStateObservers();
@@ -1296,7 +1296,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
    }
    std::set<std::string> sites;
    const auto* prefs = profile_->GetPrefs();
-@@ -1583,6 +1700,151 @@ void AccessWebsiteAccelerationController::SaveRegularOriginalConnectionSites(
+@@ -1583,6 +1700,178 @@ void AccessWebsiteAccelerationController::SaveRegularOriginalConnectionSites(
                   std::move(list));
  }
  
@@ -1387,7 +1387,14 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
 +    std::move(completion).Run(false);
 +    return;
 +  }
-+  const auto previous_choice = GetSiteChoice(*website);
++  auto& rollback = pending_retry_rollbacks_[*website];
++  if (rollback.in_flight_count == 0) {
++    rollback.baseline_choice = GetSiteChoice(*website);
++    ++rollback.generation;
++  }
++  ++rollback.in_flight_count;
++  const uint64_t retry_generation = rollback.generation;
++
 +  auto original_sites = ReadOriginalConnectionSiteSet();
 +  if (original_sites.erase(website->value) > 0) {
 +    SaveRegularOriginalConnectionSites(original_sites);
@@ -1400,28 +1407,48 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
 +  NotifyStateObservers();
 +  source->EnsureAndroidAccountRouteReady(base::BindOnce(
 +      &AccessWebsiteAccelerationController::OnFailedNavigationRetrySettled,
-+      weak_factory_.GetWeakPtr(), *website, previous_choice,
++      weak_factory_.GetWeakPtr(), *website, retry_generation,
 +      std::move(completion)));
 +}
 +
 +void AccessWebsiteAccelerationController::OnFailedNavigationRetrySettled(
 +    AccessSiteHost host,
-+    aegis_access::WebsiteSiteRouteChoice previous_choice,
++    uint64_t retry_generation,
 +    base::OnceCallback<void(bool)> completion,
 +    bool ready) {
 +  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  auto it = pending_retry_rollbacks_.find(host);
 +  if (ready) {
++    if (it != pending_retry_rollbacks_.end() &&
++        it->second.generation == retry_generation) {
++      pending_retry_rollbacks_.erase(it);
++    }
 +    ++state_revision_;
 +    NotifyStateObservers();
 +    std::move(completion).Run(true);
 +    return;
 +  }
++  if (it == pending_retry_rollbacks_.end() ||
++      it->second.generation != retry_generation) {
++    ++state_revision_;
++    NotifyStateObservers();
++    std::move(completion).Run(false);
++    return;
++  }
++  if (it->second.in_flight_count > 1) {
++    --it->second.in_flight_count;
++    std::move(completion).Run(false);
++    return;
++  }
++  const auto baseline_choice = it->second.baseline_choice;
++  pending_retry_rollbacks_.erase(it);
++
 +  auto accelerated_sites = ReadAcceleratedSiteSet();
 +  auto original_sites = ReadOriginalConnectionSiteSet();
-+  if (previous_choice == aegis_access::WebsiteSiteRouteChoice::kUseService) {
++  if (baseline_choice == aegis_access::WebsiteSiteRouteChoice::kUseService) {
 +    accelerated_sites.insert(host.value);
 +    original_sites.erase(host.value);
-+  } else if (previous_choice ==
++  } else if (baseline_choice ==
 +             aegis_access::WebsiteSiteRouteChoice::kUseOriginal) {
 +    accelerated_sites.erase(host.value);
 +    original_sites.insert(host.value);
@@ -1448,7 +1475,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
  std::vector<std::string>
  AccessWebsiteAccelerationController::OriginalConnectionSites() const {
    const auto set = ReadOriginalConnectionSiteSet();
-@@ -1601,6 +1863,11 @@ bool AccessWebsiteAccelerationController::IsOriginalConnectionSite(
+@@ -1601,6 +1890,11 @@ bool AccessWebsiteAccelerationController::IsOriginalConnectionSite(
  aegis_access::WebsiteSiteRouteChoice
  AccessWebsiteAccelerationController::GetSiteChoice(
      const AccessSiteHost& requested_host) const {
@@ -1460,7 +1487,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
    const auto website = CanonicalWebsiteHost(requested_host);
    if (!website.host) {
      return aegis_access::WebsiteSiteRouteChoice::kFollowMode;
-@@ -1608,11 +1875,17 @@ AccessWebsiteAccelerationController::GetSiteChoice(
+@@ -1608,11 +1902,17 @@ AccessWebsiteAccelerationController::GetSiteChoice(
    if (ReadOriginalConnectionSiteSet().contains(website.host->value)) {
      return aegis_access::WebsiteSiteRouteChoice::kUseOriginal;
    }
@@ -1478,7 +1505,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
    return aegis_access::WebsiteSiteRouteChoice::kFollowMode;
  }
  
-@@ -1628,15 +1901,80 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
+@@ -1628,15 +1928,82 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
    const AccessSiteHost host = *website.host;
  
    if (choice == aegis_access::WebsiteSiteRouteChoice::kUseService &&
@@ -1506,6 +1533,8 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
 +      return false;
 +    }
 +  }
++  // Explicit user mutation supersedes any pending retry rollback baseline.
++  pending_retry_rollbacks_.erase(host);
 +  auto original_sites = ReadOriginalConnectionSiteSet();
 +  auto accelerated_sites = ReadAcceleratedSiteSet();
 +  bool original_changed = false;
@@ -1565,7 +1594,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
    auto* bubble = AccessSiteProxyBubbleController::GetOrCreate(profile_);
    if (!bubble) {
      return false;
-@@ -1661,6 +1999,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
+@@ -1661,6 +2028,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
        ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
      }
      ++state_revision_;
@@ -1573,7 +1602,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
      return bubble->RequestHostProxySession(host, /*enabled=*/true,
                                             std::move(on_settled));
    }
-@@ -1677,6 +2016,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
+@@ -1677,6 +2045,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
      SaveRegularOriginalConnectionSites(sites);
    }
    ++state_revision_;
@@ -1581,7 +1610,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
  
    if (was_service) {
      if (partition_managed) {
-@@ -1703,6 +2043,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
+@@ -1703,6 +2072,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
      std::move(on_settled).Run();
    }
    return true;
@@ -1589,7 +1618,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
  }
  
  void AccessWebsiteAccelerationController::PurgeAccountSiteOverrides() {
-@@ -1710,11 +2051,16 @@ void AccessWebsiteAccelerationController::PurgeAccountSiteOverrides() {
+@@ -1710,11 +2080,16 @@ void AccessWebsiteAccelerationController::PurgeAccountSiteOverrides() {
      otr_original_sites_.clear();
    } else {
      SaveRegularOriginalConnectionSites({});
@@ -1606,7 +1635,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
  }
  
  void AccessWebsiteAccelerationController::ReconcilePartitionRoute(
-@@ -1730,6 +2076,32 @@ void AccessWebsiteAccelerationController::ReconcilePartitionRoute(
+@@ -1730,6 +2105,32 @@ void AccessWebsiteAccelerationController::ReconcilePartitionRoute(
  
    ObserveNodeSourceIfRegular();
    auto* source = AccessAccountNodeSource::GetOrCreate(profile_);
@@ -1639,7 +1668,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
    auto* transport = AccessNetworkContextTransport::GetOrCreate(profile_);
    if (!transport) {
      partition_config_acknowledged_ = false;
-@@ -1801,6 +2173,7 @@ void AccessWebsiteAccelerationController::ReconcilePartitionRoute(
+@@ -1801,6 +2202,7 @@ void AccessWebsiteAccelerationController::ReconcilePartitionRoute(
            &AccessWebsiteAccelerationController::OnPartitionConfigPublished,
            weak_factory_.GetWeakPtr(), pub_id, reload_tabs_after_ack,
            std::move(completion)));
@@ -1647,7 +1676,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
  }
  
  void AccessWebsiteAccelerationController::OnPartitionConfigPublished(
-@@ -1810,9 +2183,26 @@ void AccessWebsiteAccelerationController::OnPartitionConfigPublished(
+@@ -1810,9 +2212,26 @@ void AccessWebsiteAccelerationController::OnPartitionConfigPublished(
      bool accepted) {
    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
    if (publication_id == partition_publication_id_) {
@@ -1675,7 +1704,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
        ReloadSafeTabsAfterModeChange();
      }
    }
-@@ -1823,7 +2213,60 @@ void AccessWebsiteAccelerationController::OnPartitionConfigPublished(
+@@ -1823,7 +2242,60 @@ void AccessWebsiteAccelerationController::OnPartitionConfigPublished(
  
  void AccessWebsiteAccelerationController::ReloadSafeTabsAfterModeChange() {
    bool skipped_unsafe = false;
@@ -1737,7 +1766,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
    ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
        [&](BrowserWindowInterface* window) {
          if (!window || window->GetProfile() != profile_) {
-@@ -1834,48 +2277,15 @@ void AccessWebsiteAccelerationController::ReloadSafeTabsAfterModeChange() {
+@@ -1834,48 +2306,15 @@ void AccessWebsiteAccelerationController::ReloadSafeTabsAfterModeChange() {
            return true;
          }
          for (int i = 0; i < strip->count(); ++i) {
@@ -1789,7 +1818,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
    }
  }
  
-@@ -1897,6 +2307,46 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
+@@ -1897,6 +2336,46 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
    snap.automatic_supported = automatic_supported_;
    snap.offer_switch_to_manual = snap.global_evaluation.offer_switch_to_manual;
  
@@ -1836,7 +1865,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
    const auto compiled =
        (snap.effective_mode == aegis_access::WebsiteAccelerationMode::kAutomatic)
            ? CompileAutomaticRules()
-@@ -1930,33 +2380,27 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
+@@ -1930,33 +2409,27 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
      snap.website_host = *website;
      snap.site_choice = GetSiteChoice(*website);
      snap.mandatory_global_bypass =
@@ -1877,7 +1906,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
          aegis_access::IsHighBandwidthVideoHost(committed_url.host())) {
        if (auto* source = AccessAccountNodeSource::Get(profile_);
            source && source->is_ready()) {
-@@ -2258,7 +2702,11 @@ void AccessWebsiteAccelerationController::
+@@ -2258,7 +2731,11 @@ void AccessWebsiteAccelerationController::
      SetDevAlphaExtensionsAllowedForTesting(
          std::optional<bool> allowed_override) {
    dev_alpha_extensions_for_testing_ = allowed_override;
@@ -1889,7 +1918,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
    ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
  }
  
-@@ -2266,6 +2714,7 @@ void AccessWebsiteAccelerationController::
+@@ -2266,6 +2743,7 @@ void AccessWebsiteAccelerationController::
      SetEnterpriseProxyManagedForTesting(std::optional<bool> managed_override) {
    enterprise_managed_for_testing_ = managed_override;
    ++state_revision_;
@@ -1898,7 +1927,7 @@ index cbe6e0b02773e9cc722e53b89063d76866ade894..c07f0976fb9469bb55e38c68fbca0110
  }
  
 diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.h b/chrome/browser/aegis/access/access_website_acceleration_controller.h
-index e8d2185f5c3e2fe328955af314e5c275a3dd6159..c814da98fbd6852d05170f4a2bf88c94252f2d81 100644
+index e8d2185f5c3e2fe328955af314e5c275a3dd6159..7f7fbbc1105db9d2e33b466813b573fc97039d7c 100644
 --- a/chrome/browser/aegis/access/access_website_acceleration_controller.h
 +++ b/chrome/browser/aegis/access/access_website_acceleration_controller.h
 @@ -25,6 +25,7 @@
@@ -1955,7 +1984,7 @@ index e8d2185f5c3e2fe328955af314e5c275a3dd6159..c814da98fbd6852d05170f4a2bf88c94
 +  std::set<std::string> ReadAcceleratedSiteSet() const;
 +  void OnFailedNavigationRetrySettled(
 +      AccessSiteHost host,
-+      aegis_access::WebsiteSiteRouteChoice previous_choice,
++      uint64_t retry_generation,
 +      base::OnceCallback<void(bool)> completion,
 +      bool ready);
 +#endif
@@ -1964,7 +1993,7 @@ index e8d2185f5c3e2fe328955af314e5c275a3dd6159..c814da98fbd6852d05170f4a2bf88c94
  
    void StartAutomaticRegionLookupIfNeeded(bool force);
    void OnRegionHttpCompleted(uint64_t attempt, std::optional<std::string> body);
-@@ -283,13 +308,22 @@ class AccessWebsiteAccelerationController
+@@ -283,13 +308,29 @@ class AccessWebsiteAccelerationController
    base::TimeTicks region_backoff_until_;
    base::OneShotTimer region_expiry_timer_;
  
@@ -1976,6 +2005,13 @@ index e8d2185f5c3e2fe328955af314e5c275a3dd6159..c814da98fbd6852d05170f4a2bf88c94
    bool updating_prefs_internally_ = false;
    bool partition_config_acknowledged_ = true;
 +#if BUILDFLAG(IS_ANDROID)
++  struct PendingRetryRollbackState {
++    size_t in_flight_count = 0;
++    aegis_access::WebsiteSiteRouteChoice baseline_choice =
++        aegis_access::WebsiteSiteRouteChoice::kFollowMode;
++    uint64_t generation = 0;
++  };
++  std::map<AccessSiteHost, PendingRetryRollbackState> pending_retry_rollbacks_;
 +  bool partition_reconcile_in_flight_ = false;
 +  bool pending_global_ready_reload_ = false;
 +#endif
@@ -1988,7 +2024,7 @@ index e8d2185f5c3e2fe328955af314e5c275a3dd6159..c814da98fbd6852d05170f4a2bf88c94
    base::WeakPtrFactory<AccessWebsiteAccelerationController> weak_factory_{this};
  };
 diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
-index f63091975e66ae1ea77c9e89a393e8c19670354e..bb2583f62f3f2729d6655cbba6b57d90deceb3c6 100644
+index f63091975e66ae1ea77c9e89a393e8c19670354e..932fcdd79692852194d813c5bb9adc6a9af4245c 100644
 --- a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
 +++ b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
 @@ -11,11 +11,14 @@
@@ -2115,7 +2151,7 @@ index f63091975e66ae1ea77c9e89a393e8c19670354e..bb2583f62f3f2729d6655cbba6b57d90
    environment_.RunUntilIdle();
  
    auto* bubble = AccessSiteProxyBubbleController::GetOrCreate(profile_.get());
-@@ -519,6 +580,402 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
+@@ -519,6 +580,474 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
      EXPECT_FALSE(retry_done.Get()) << raw_host;
    }
  }
@@ -2514,6 +2550,78 @@ index f63091975e66ae1ea77c9e89a393e8c19670354e..bb2583f62f3f2729d6655cbba6b57d90
 +      controller_->SnapshotForCommittedUrl(GURL("https://first-site.example/"));
 +  EXPECT_EQ(snap.account_service_status, "ready");
 +}
++
++TEST_F(AccessWebsiteAccelerationControllerTest,
++       AndroidOverlappingFailedRetriesRollbackToOriginalChoice) {
++  using aegis_access::WebsiteSiteRouteChoice;
++
++  class DeferredFailCore final : public AccessAccountNodeSource::CoreAdapter {
++   public:
++    explicit DeferredFailCore(
++        base::OnceCallback<void(AccessLocalCoreReady)>* prepare_cb_out)
++        : prepare_cb_out_(prepare_cb_out) {}
++    ~DeferredFailCore() override = default;
++
++    void Prepare(
++        base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
++      *prepare_cb_out_ = std::move(completion);
++    }
++
++    void Verify(
++        base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
++      std::move(completion).Run({});
++    }
++
++    void Stop(base::OnceClosure completion) override {
++      std::move(completion).Run();
++    }
++
++    void SetStoppedCallback(
++        base::RepeatingCallback<void(std::string)>) override {}
++
++   private:
++    raw_ptr<base::OnceCallback<void(AccessLocalCoreReady)>> prepare_cb_out_;
++  };
++
++  base::OnceCallback<void(AccessLocalCoreReady)> pending_prepare;
++  source_->SetCoreFactoryForTesting(base::BindRepeating(
++      [](base::OnceCallback<void(AccessLocalCoreReady)>* out,
++         scoped_refptr<AccessCoreLogStore>, const std::string&)
++          -> std::unique_ptr<AccessAccountNodeSource::CoreAdapter> {
++        return std::make_unique<DeferredFailCore>(out);
++      },
++      &pending_prepare));
++
++  aegis::link::SetAccountCoreSession(profile_.get(), "acct-overlap");
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "acct-overlap",
++       .generation = 1,
++       .loading = false,
++       .failed = false,
++       .nodes = {MakeNode("hk01", "hk1.example.com")}});
++  environment_.RunUntilIdle();
++
++  const AccessSiteHost overlap_host{"overlap-site.org"};
++  EXPECT_EQ(controller_->GetSiteChoice(overlap_host),
++            WebsiteSiteRouteChoice::kFollowMode);
++
++  base::test::TestFuture<bool> retry_one;
++  base::test::TestFuture<bool> retry_two;
++  controller_->RequestFailedNavigationProxy(GURL("https://overlap-site.org/a"),
++                                            retry_one.GetCallback());
++  controller_->RequestFailedNavigationProxy(GURL("https://overlap-site.org/b"),
++                                            retry_two.GetCallback());
++  EXPECT_TRUE(controller_->IsAcceleratedSite(overlap_host));
++  ASSERT_TRUE(pending_prepare);
++
++  // Fail core preparation so both overlapping waiters settle cleanly.
++  std::move(pending_prepare).Run({});
++  EXPECT_FALSE(retry_one.Get());
++  EXPECT_FALSE(retry_two.Get());
++  EXPECT_EQ(controller_->GetSiteChoice(overlap_host),
++            WebsiteSiteRouteChoice::kFollowMode);
++  EXPECT_FALSE(controller_->IsAcceleratedSite(overlap_host));
++}
 +#endif  // !BUILDFLAG(IS_ANDROID)
  
  }  // namespace
@@ -2539,20 +2647,19 @@ index cd031e529b83bc126a3fcf6d779cb1903b3f2b2d..8b30b9040388907278e3ea4eb20ec012
    }
  #endif
 diff --git a/chrome/browser/resources/aegis/account_proxy.js b/chrome/browser/resources/aegis/account_proxy.js
-index 4c0625936a915947db9c4f8448a3eb3e4f3e77eb..2c0ccb0dba609c647d7e5f1b70fa2d9196c56c80 100644
+index 4c0625936a915947db9c4f8448a3eb3e4f3e77eb..d9c8e90dac32494685e1f11e860ddf9494fe84f7 100644
 --- a/chrome/browser/resources/aegis/account_proxy.js
 +++ b/chrome/browser/resources/aegis/account_proxy.js
-@@ -674,8 +674,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
-   );
+@@ -675,7 +675,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
    const hasProxyNodes = Boolean(el("proxyMode") && el("proxyNodes"));
    const hasWebsiteAccelPanel = Boolean(el("websiteAcceleration"));
--  const isMacPlatform = Boolean(globalThis.navigator?.platform?.startsWith("Mac"));
+   const isMacPlatform = Boolean(globalThis.navigator?.platform?.startsWith("Mac"));
 -  const signedOutWebsiteAccel = hasWebsiteAccelPanel && isMacPlatform;
 +  const signedOutWebsiteAccel = hasWebsiteAccelPanel && !hasProxyNodes;
    const show = hasProxyNodes
      ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
      : () => {};
-@@ -872,8 +871,10 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
+@@ -872,8 +872,10 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
          setSigninRequired?.(false);
          root.hidden = false;
          // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到占位行或节点控件。
@@ -2563,7 +2670,7 @@ index 4c0625936a915947db9c4f8448a3eb3e4f3e77eb..2c0ccb0dba609c647d7e5f1b70fa2d91
          planStatus.textContent = "";
          plan.textContent = verified
            ? text(
-@@ -906,5 +907,6 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
+@@ -906,5 +908,6 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
    }, {once: true});
    document.addEventListener("visibilitychange", () => recheckSession(0), {signal});
    plan.textContent = checking;

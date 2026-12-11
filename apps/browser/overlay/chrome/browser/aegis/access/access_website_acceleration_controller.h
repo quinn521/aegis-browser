@@ -243,7 +243,7 @@ class AccessWebsiteAccelerationController
   std::set<std::string> ReadAcceleratedSiteSet() const;
   void OnFailedNavigationRetrySettled(
       AccessSiteHost host,
-      aegis_access::WebsiteSiteRouteChoice previous_choice,
+      uint64_t retry_generation,
       base::OnceCallback<void(bool)> completion,
       bool ready);
 #endif
@@ -316,6 +316,13 @@ class AccessWebsiteAccelerationController
   bool updating_prefs_internally_ = false;
   bool partition_config_acknowledged_ = true;
 #if BUILDFLAG(IS_ANDROID)
+  struct PendingRetryRollbackState {
+    size_t in_flight_count = 0;
+    aegis_access::WebsiteSiteRouteChoice baseline_choice =
+        aegis_access::WebsiteSiteRouteChoice::kFollowMode;
+    uint64_t generation = 0;
+  };
+  std::map<AccessSiteHost, PendingRetryRollbackState> pending_retry_rollbacks_;
   bool partition_reconcile_in_flight_ = false;
   bool pending_global_ready_reload_ = false;
 #endif

@@ -1787,7 +1787,14 @@ void AccessWebsiteAccelerationController::RequestFailedNavigationProxy(
     std::move(completion).Run(false);
     return;
   }
-  const auto previous_choice = GetSiteChoice(*website);
+  auto& rollback = pending_retry_rollbacks_[*website];
+  if (rollback.in_flight_count == 0) {
+    rollback.baseline_choice = GetSiteChoice(*website);
+    ++rollback.generation;
+  }
+  ++rollback.in_flight_count;
+  const uint64_t retry_generation = rollback.generation;
+
   auto original_sites = ReadOriginalConnectionSiteSet();
   if (original_sites.erase(website->value) > 0) {
     SaveRegularOriginalConnectionSites(original_sites);
@@ -1800,28 +1807,48 @@ void AccessWebsiteAccelerationController::RequestFailedNavigationProxy(
   NotifyStateObservers();
   source->EnsureAndroidAccountRouteReady(base::BindOnce(
       &AccessWebsiteAccelerationController::OnFailedNavigationRetrySettled,
-      weak_factory_.GetWeakPtr(), *website, previous_choice,
+      weak_factory_.GetWeakPtr(), *website, retry_generation,
       std::move(completion)));
 }
 
 void AccessWebsiteAccelerationController::OnFailedNavigationRetrySettled(
     AccessSiteHost host,
-    aegis_access::WebsiteSiteRouteChoice previous_choice,
+    uint64_t retry_generation,
     base::OnceCallback<void(bool)> completion,
     bool ready) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  auto it = pending_retry_rollbacks_.find(host);
   if (ready) {
+    if (it != pending_retry_rollbacks_.end() &&
+        it->second.generation == retry_generation) {
+      pending_retry_rollbacks_.erase(it);
+    }
     ++state_revision_;
     NotifyStateObservers();
     std::move(completion).Run(true);
     return;
   }
+  if (it == pending_retry_rollbacks_.end() ||
+      it->second.generation != retry_generation) {
+    ++state_revision_;
+    NotifyStateObservers();
+    std::move(completion).Run(false);
+    return;
+  }
+  if (it->second.in_flight_count > 1) {
+    --it->second.in_flight_count;
+    std::move(completion).Run(false);
+    return;
+  }
+  const auto baseline_choice = it->second.baseline_choice;
+  pending_retry_rollbacks_.erase(it);
+
   auto accelerated_sites = ReadAcceleratedSiteSet();
   auto original_sites = ReadOriginalConnectionSiteSet();
-  if (previous_choice == aegis_access::WebsiteSiteRouteChoice::kUseService) {
+  if (baseline_choice == aegis_access::WebsiteSiteRouteChoice::kUseService) {
     accelerated_sites.insert(host.value);
     original_sites.erase(host.value);
-  } else if (previous_choice ==
+  } else if (baseline_choice ==
              aegis_access::WebsiteSiteRouteChoice::kUseOriginal) {
     accelerated_sites.erase(host.value);
     original_sites.insert(host.value);
@@ -1919,6 +1946,8 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
       return false;
     }
   }
+  // Explicit user mutation supersedes any pending retry rollback baseline.
+  pending_retry_rollbacks_.erase(host);
   auto original_sites = ReadOriginalConnectionSiteSet();
   auto accelerated_sites = ReadAcceleratedSiteSet();
   bool original_changed = false;

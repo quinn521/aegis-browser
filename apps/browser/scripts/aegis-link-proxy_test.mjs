@@ -798,6 +798,11 @@ test("Android 设置账号卡片：无 proxyNodes 且会话未返回时立即展
     querySelector: (selector) => fields.get(selector.slice(1)) ?? null,
   };
   globalThis.document = { addEventListener() {}, hidden: false };
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { platform: "Linux armv8l" },
+  });
   globalThis.Option = class {
     constructor(text, value) {
       Object.assign(this, { text, value, disabled: false });
@@ -808,6 +813,11 @@ test("Android 设置账号卡片：无 proxyNodes 且会话未返回时立即展
     lifecycle.abort();
     delete globalThis.document;
     delete globalThis.Option;
+    if (originalNavigator) {
+      Object.defineProperty(globalThis, "navigator", originalNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
   });
 
   initializeAccountQuotaCard(root, lifecycle.signal, (action, input = {}) => {
@@ -884,4 +894,64 @@ test("Android 设置账号卡片：无 proxyNodes 且会话未返回时立即展
   assert.deepEqual(modes.options.map((o) => o.value), ["manual", "auto"]);
   assert.equal(modes.options[1].disabled, true);
   assert.equal(fields.get("accelSwitchManual").hidden, true);
+});
+
+test("Windows proxy settings DOM with proxyNodes initializes signed-out copy without ReferenceError", async (t) => {
+  const makeSelect = () => ({
+    options: [],
+    replaceChildren(...items) {
+      this.options = items;
+      this.value = items[0]?.value ?? "";
+    },
+    add(opt) {
+      this.options.push(opt);
+    },
+    onchange: null,
+    value: "",
+  });
+  const fields = new Map([
+    ["proxyMode", makeSelect()],
+    ["proxyNodes", makeSelect()],
+    ...["proxies", "proxyState", "proxyHint", "proxyModeLabel", "proxyNodeLabel",
+      "signedOut", "directTitle", "directHint", "summary", "identity",
+      "planStatus", "plan", "quotaRows", "usedLabel", "usedValue",
+      "remainingLabel", "remainingValue", "accountActions", "signOut", "login"]
+      .map((id) => [id, { dataset: {}, textContent: "", hidden: false }]),
+  ]);
+  const root = {
+    hidden: false,
+    querySelector: (selector) => fields.get(selector.slice(1)) ?? null,
+  };
+  globalThis.document = { addEventListener() {}, hidden: false };
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { platform: "Win32" },
+  });
+  globalThis.Option = class {
+    constructor(text, value) {
+      Object.assign(this, { text, value, disabled: false });
+    }
+  };
+  const lifecycle = new AbortController();
+  t.after(() => {
+    lifecycle.abort();
+    delete globalThis.document;
+    delete globalThis.Option;
+    if (originalNavigator) {
+      Object.defineProperty(globalThis, "navigator", originalNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
+  });
+
+  const requests = [];
+  initializeAccountQuotaCard(root, lifecycle.signal, (action, input = {}) => {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    requests.push({ action, input, resolve, reject });
+    return promise;
+  }, "en");
+
+  assert.equal(fields.get("directTitle").textContent, "Connected directly");
+  assert.ok(requests.some((r) => r.action === "session"));
 });

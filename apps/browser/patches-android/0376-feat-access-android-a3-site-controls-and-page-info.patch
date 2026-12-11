@@ -11,7 +11,7 @@ Subject: [PATCH] feat(access-android): add A-3 site controls and Page Info UI
  .../PageInfoAegisAccelerationController.java  |  529 ++++
  .../browser/settings/AegisSettings.java       |    6 +-
  chrome/android/junit/BUILD.gn                 |    1 +
- ...foAegisAccelerationControllerUnitTest.java |  410 +++
+ ...foAegisAccelerationControllerUnitTest.java |  454 +++
  chrome/browser/aegis/BUILD.gn                 |    1 +
  chrome/browser/aegis/access/BUILD.gn          |  131 +
  .../access/access_account_node_source.cc      |  200 +-
@@ -30,12 +30,12 @@ Subject: [PATCH] feat(access-android): add A-3 site controls and Page Info UI
  .../browser/aegis/access/access_site_intent.h |  135 +
  .../access/access_site_proxy_bubble_model.cc  |   95 +
  .../access/access_site_proxy_bubble_model.h   |   86 +
- .../access_website_acceleration_controller.cc | 2726 +++++++++++++++++
- .../access_website_acceleration_controller.h  |  333 ++
- ...ebsite_acceleration_controller_unittest.cc |  981 ++++++
+ .../access_website_acceleration_controller.cc | 2755 +++++++++++++++++
+ .../access_website_acceleration_controller.h  |  340 ++
+ ...ebsite_acceleration_controller_unittest.cc | 1053 +++++++
  chrome/browser/aegis/aegis_service.cc         |    2 +
  chrome/browser/page_info/BUILD.gn             |    9 +-
- ..._website_acceleration_page_info_android.cc |  257 ++
+ ..._website_acceleration_page_info_android.cc |  265 ++
  .../browser/resources/aegis/account_proxy.js  |    4 +-
  chrome/browser/resources/aegis/aegis.css      |   48 +
  chrome/browser/resources/aegis/aegis.html     |   11 +
@@ -45,7 +45,7 @@ Subject: [PATCH] feat(access-android): add A-3 site controls and Page Info UI
  .../android_chrome_strings_zh-TW.xtb          |   31 +
  chrome/browser/ui/webui/aegis/BUILD.gn        |    1 +
  .../ui/webui/aegis/link_account_handler.cc    |   17 +-
- 42 files changed, 7548 insertions(+), 28 deletions(-)
+ 42 files changed, 7708 insertions(+), 28 deletions(-)
  create mode 100644 chrome/android/java/res/layout/page_info_aegis_acceleration.xml
  create mode 100644 chrome/android/java/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationController.java
  create mode 100644 chrome/android/junit/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationControllerUnitTest.java
@@ -799,10 +799,10 @@ index b96c847234d43f548fce60b99ce62f8fc62dc781..784e3fb1d8d12caad48bf6c04a4be3ff
        "src/org/chromium/chrome/browser/page_info/PageInfoCookiesSettingsUnitTest.java",
 diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationControllerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationControllerUnitTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..94092d67ce4dee37c0374a43cef96c3303005444
+index 0000000000000000000000000000000000000000..07ce7b7246951c946e18bc50b079fe93f9bf2eae
 --- /dev/null
 +++ b/chrome/android/junit/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationControllerUnitTest.java
-@@ -0,0 +1,410 @@
+@@ -0,0 +1,454 @@
 +// Copyright 2026 GCSA
 +
 +package org.chromium.chrome.browser.page_info;
@@ -1211,6 +1211,50 @@ index 0000000000000000000000000000000000000000..94092d67ce4dee37c0374a43cef96c33
 +        controller.onSubpageRemoved();
 +        controller.destroyForTesting();
 +        verify(mMainController, never()).launchSubpage(mock(PageInfoAegisAccelerationController.class));
++    }
++
++    @Test
++    public void testGlobalExceptionsKeepDirectStatusWithoutBlockedWarning() {
++        State originalInGlobal =
++                makeState(
++                        true,
++                        false,
++                        false,
++                        false,
++                        true,
++                        false,
++                        false,
++                        false,
++                        true,
++                        "direct-site.org",
++                        PageInfoAegisAccelerationController.MODE_GLOBAL,
++                        PageInfoAegisAccelerationController.CHOICE_DIRECT,
++                        PageInfoAegisAccelerationController.SERVICE_STATUS_NO_NODES);
++        assertEquals(
++                mActivity.getString(R.string.aegis_page_info_acceleration_status_original),
++                PageInfoAegisAccelerationController.buildRowSubtitle(
++                        mActivity.getResources(), originalInGlobal));
++
++        State mandatoryBypassInGlobal =
++                makeState(
++                        true,
++                        false,
++                        false,
++                        true,
++                        true,
++                        false,
++                        false,
++                        false,
++                        false,
++                        "ip.gcsa.com",
++                        PageInfoAegisAccelerationController.MODE_GLOBAL,
++                        PageInfoAegisAccelerationController.CHOICE_DEFAULT,
++                        PageInfoAegisAccelerationController.SERVICE_STATUS_NO_NODES);
++        assertEquals(
++                mActivity.getString(
++                        R.string.aegis_page_info_acceleration_status_mandatory_bypass),
++                PageInfoAegisAccelerationController.buildRowSubtitle(
++                        mActivity.getResources(), mandatoryBypassInGlobal));
 +    }
 +}
 diff --git a/chrome/browser/aegis/BUILD.gn b/chrome/browser/aegis/BUILD.gn
@@ -3576,10 +3620,10 @@ index 0000000000000000000000000000000000000000..79cc5a6d4bc7f0e0066c733586209b6c
 +#endif  // CHROME_BROWSER_AEGIS_ACCESS_ACCESS_SITE_PROXY_BUBBLE_MODEL_H_
 diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.cc b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
 new file mode 100644
-index 0000000000000000000000000000000000000000..c07f0976fb9469bb55e38c68fbca0110bb82c960
+index 0000000000000000000000000000000000000000..b041416239957ba6630543283cb22cc327b0fce4
 --- /dev/null
 +++ b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
-@@ -0,0 +1,2726 @@
+@@ -0,0 +1,2755 @@
 +// Copyright 2026 GCSA
 +#include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
 +
@@ -5369,7 +5413,14 @@ index 0000000000000000000000000000000000000000..c07f0976fb9469bb55e38c68fbca0110
 +    std::move(completion).Run(false);
 +    return;
 +  }
-+  const auto previous_choice = GetSiteChoice(*website);
++  auto& rollback = pending_retry_rollbacks_[*website];
++  if (rollback.in_flight_count == 0) {
++    rollback.baseline_choice = GetSiteChoice(*website);
++    ++rollback.generation;
++  }
++  ++rollback.in_flight_count;
++  const uint64_t retry_generation = rollback.generation;
++
 +  auto original_sites = ReadOriginalConnectionSiteSet();
 +  if (original_sites.erase(website->value) > 0) {
 +    SaveRegularOriginalConnectionSites(original_sites);
@@ -5382,28 +5433,48 @@ index 0000000000000000000000000000000000000000..c07f0976fb9469bb55e38c68fbca0110
 +  NotifyStateObservers();
 +  source->EnsureAndroidAccountRouteReady(base::BindOnce(
 +      &AccessWebsiteAccelerationController::OnFailedNavigationRetrySettled,
-+      weak_factory_.GetWeakPtr(), *website, previous_choice,
++      weak_factory_.GetWeakPtr(), *website, retry_generation,
 +      std::move(completion)));
 +}
 +
 +void AccessWebsiteAccelerationController::OnFailedNavigationRetrySettled(
 +    AccessSiteHost host,
-+    aegis_access::WebsiteSiteRouteChoice previous_choice,
++    uint64_t retry_generation,
 +    base::OnceCallback<void(bool)> completion,
 +    bool ready) {
 +  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  auto it = pending_retry_rollbacks_.find(host);
 +  if (ready) {
++    if (it != pending_retry_rollbacks_.end() &&
++        it->second.generation == retry_generation) {
++      pending_retry_rollbacks_.erase(it);
++    }
 +    ++state_revision_;
 +    NotifyStateObservers();
 +    std::move(completion).Run(true);
 +    return;
 +  }
++  if (it == pending_retry_rollbacks_.end() ||
++      it->second.generation != retry_generation) {
++    ++state_revision_;
++    NotifyStateObservers();
++    std::move(completion).Run(false);
++    return;
++  }
++  if (it->second.in_flight_count > 1) {
++    --it->second.in_flight_count;
++    std::move(completion).Run(false);
++    return;
++  }
++  const auto baseline_choice = it->second.baseline_choice;
++  pending_retry_rollbacks_.erase(it);
++
 +  auto accelerated_sites = ReadAcceleratedSiteSet();
 +  auto original_sites = ReadOriginalConnectionSiteSet();
-+  if (previous_choice == aegis_access::WebsiteSiteRouteChoice::kUseService) {
++  if (baseline_choice == aegis_access::WebsiteSiteRouteChoice::kUseService) {
 +    accelerated_sites.insert(host.value);
 +    original_sites.erase(host.value);
-+  } else if (previous_choice ==
++  } else if (baseline_choice ==
 +             aegis_access::WebsiteSiteRouteChoice::kUseOriginal) {
 +    accelerated_sites.erase(host.value);
 +    original_sites.insert(host.value);
@@ -5501,6 +5572,8 @@ index 0000000000000000000000000000000000000000..c07f0976fb9469bb55e38c68fbca0110
 +      return false;
 +    }
 +  }
++  // Explicit user mutation supersedes any pending retry rollback baseline.
++  pending_retry_rollbacks_.erase(host);
 +  auto original_sites = ReadOriginalConnectionSiteSet();
 +  auto accelerated_sites = ReadAcceleratedSiteSet();
 +  bool original_changed = false;
@@ -6308,10 +6381,10 @@ index 0000000000000000000000000000000000000000..c07f0976fb9469bb55e38c68fbca0110
 +}  // namespace aegis::access
 diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.h b/chrome/browser/aegis/access/access_website_acceleration_controller.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..c814da98fbd6852d05170f4a2bf88c94252f2d81
+index 0000000000000000000000000000000000000000..7f7fbbc1105db9d2e33b466813b573fc97039d7c
 --- /dev/null
 +++ b/chrome/browser/aegis/access/access_website_acceleration_controller.h
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,340 @@
 +// Copyright 2026 GCSA
 +// Profile-owned macOS Website Acceleration controller implementing Manual
 +// (default), Automatic (network-region aware dual-source Community + GCSA
@@ -6557,7 +6630,7 @@ index 0000000000000000000000000000000000000000..c814da98fbd6852d05170f4a2bf88c94
 +  std::set<std::string> ReadAcceleratedSiteSet() const;
 +  void OnFailedNavigationRetrySettled(
 +      AccessSiteHost host,
-+      aegis_access::WebsiteSiteRouteChoice previous_choice,
++      uint64_t retry_generation,
 +      base::OnceCallback<void(bool)> completion,
 +      bool ready);
 +#endif
@@ -6630,6 +6703,13 @@ index 0000000000000000000000000000000000000000..c814da98fbd6852d05170f4a2bf88c94
 +  bool updating_prefs_internally_ = false;
 +  bool partition_config_acknowledged_ = true;
 +#if BUILDFLAG(IS_ANDROID)
++  struct PendingRetryRollbackState {
++    size_t in_flight_count = 0;
++    aegis_access::WebsiteSiteRouteChoice baseline_choice =
++        aegis_access::WebsiteSiteRouteChoice::kFollowMode;
++    uint64_t generation = 0;
++  };
++  std::map<AccessSiteHost, PendingRetryRollbackState> pending_retry_rollbacks_;
 +  bool partition_reconcile_in_flight_ = false;
 +  bool pending_global_ready_reload_ = false;
 +#endif
@@ -6647,10 +6727,10 @@ index 0000000000000000000000000000000000000000..c814da98fbd6852d05170f4a2bf88c94
 +#endif  // CHROME_BROWSER_AEGIS_ACCESS_ACCESS_WEBSITE_ACCELERATION_CONTROLLER_H_
 diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
 new file mode 100644
-index 0000000000000000000000000000000000000000..bb2583f62f3f2729d6655cbba6b57d90deceb3c6
+index 0000000000000000000000000000000000000000..932fcdd79692852194d813c5bb9adc6a9af4245c
 --- /dev/null
 +++ b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
-@@ -0,0 +1,981 @@
+@@ -0,0 +1,1053 @@
 +// Copyright 2026 GCSA
 +#include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
 +
@@ -7628,6 +7708,78 @@ index 0000000000000000000000000000000000000000..bb2583f62f3f2729d6655cbba6b57d90
 +      controller_->SnapshotForCommittedUrl(GURL("https://first-site.example/"));
 +  EXPECT_EQ(snap.account_service_status, "ready");
 +}
++
++TEST_F(AccessWebsiteAccelerationControllerTest,
++       AndroidOverlappingFailedRetriesRollbackToOriginalChoice) {
++  using aegis_access::WebsiteSiteRouteChoice;
++
++  class DeferredFailCore final : public AccessAccountNodeSource::CoreAdapter {
++   public:
++    explicit DeferredFailCore(
++        base::OnceCallback<void(AccessLocalCoreReady)>* prepare_cb_out)
++        : prepare_cb_out_(prepare_cb_out) {}
++    ~DeferredFailCore() override = default;
++
++    void Prepare(
++        base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
++      *prepare_cb_out_ = std::move(completion);
++    }
++
++    void Verify(
++        base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
++      std::move(completion).Run({});
++    }
++
++    void Stop(base::OnceClosure completion) override {
++      std::move(completion).Run();
++    }
++
++    void SetStoppedCallback(
++        base::RepeatingCallback<void(std::string)>) override {}
++
++   private:
++    raw_ptr<base::OnceCallback<void(AccessLocalCoreReady)>> prepare_cb_out_;
++  };
++
++  base::OnceCallback<void(AccessLocalCoreReady)> pending_prepare;
++  source_->SetCoreFactoryForTesting(base::BindRepeating(
++      [](base::OnceCallback<void(AccessLocalCoreReady)>* out,
++         scoped_refptr<AccessCoreLogStore>, const std::string&)
++          -> std::unique_ptr<AccessAccountNodeSource::CoreAdapter> {
++        return std::make_unique<DeferredFailCore>(out);
++      },
++      &pending_prepare));
++
++  aegis::link::SetAccountCoreSession(profile_.get(), "acct-overlap");
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "acct-overlap",
++       .generation = 1,
++       .loading = false,
++       .failed = false,
++       .nodes = {MakeNode("hk01", "hk1.example.com")}});
++  environment_.RunUntilIdle();
++
++  const AccessSiteHost overlap_host{"overlap-site.org"};
++  EXPECT_EQ(controller_->GetSiteChoice(overlap_host),
++            WebsiteSiteRouteChoice::kFollowMode);
++
++  base::test::TestFuture<bool> retry_one;
++  base::test::TestFuture<bool> retry_two;
++  controller_->RequestFailedNavigationProxy(GURL("https://overlap-site.org/a"),
++                                            retry_one.GetCallback());
++  controller_->RequestFailedNavigationProxy(GURL("https://overlap-site.org/b"),
++                                            retry_two.GetCallback());
++  EXPECT_TRUE(controller_->IsAcceleratedSite(overlap_host));
++  ASSERT_TRUE(pending_prepare);
++
++  // Fail core preparation so both overlapping waiters settle cleanly.
++  std::move(pending_prepare).Run({});
++  EXPECT_FALSE(retry_one.Get());
++  EXPECT_FALSE(retry_two.Get());
++  EXPECT_EQ(controller_->GetSiteChoice(overlap_host),
++            WebsiteSiteRouteChoice::kFollowMode);
++  EXPECT_FALSE(controller_->IsAcceleratedSite(overlap_host));
++}
 +#endif  // !BUILDFLAG(IS_ANDROID)
 +
 +}  // namespace
@@ -7677,10 +7829,10 @@ index 37a4e2f2ff1a3f08e8b7670456e0eb6570bec23c..3e395e98aafb686977b7cc8098a74874
      sources += [ "web_view_side_panel_throttle.cc" ]
 diff --git a/chrome/browser/page_info/aegis_website_acceleration_page_info_android.cc b/chrome/browser/page_info/aegis_website_acceleration_page_info_android.cc
 new file mode 100644
-index 0000000000000000000000000000000000000000..9d0d4cd902e8d47355c654b57288118b0eb40acb
+index 0000000000000000000000000000000000000000..27fd6b50503f561bc44440ca6ffb687ca4ff6068
 --- /dev/null
 +++ b/chrome/browser/page_info/aegis_website_acceleration_page_info_android.cc
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,265 @@
 +// Copyright 2026 GCSA
 +
 +#include <jni.h>
@@ -7711,7 +7863,7 @@ index 0000000000000000000000000000000000000000..9d0d4cd902e8d47355c654b57288118b
 +      return "proxy";
 +    case aegis_access::WebsiteSiteRouteChoice::kUseOriginal:
 +      return "direct";
-+    case aegis_access::WebsiteSiteRouteChoice::kFollowModeDefault:
++    case aegis_access::WebsiteSiteRouteChoice::kFollowMode:
 +      return "default";
 +  }
 +  return "default";
@@ -7726,7 +7878,7 @@ index 0000000000000000000000000000000000000000..9d0d4cd902e8d47355c654b57288118b
 +    return aegis_access::WebsiteSiteRouteChoice::kUseOriginal;
 +  }
 +  if (raw == "default") {
-+    return aegis_access::WebsiteSiteRouteChoice::kFollowModeDefault;
++    return aegis_access::WebsiteSiteRouteChoice::kFollowMode;
 +  }
 +  return std::nullopt;
 +}
@@ -7858,11 +8010,19 @@ index 0000000000000000000000000000000000000000..9d0d4cd902e8d47355c654b57288118b
 +      snap.has_trusted_site;
 +  const std::string mode_str(
 +      aegis_access::WebsiteAccelerationModeToString(snap.effective_mode));
++  const bool global_site_blocked =
++      snap.effective_mode == aegis_access::WebsiteAccelerationMode::kGlobal &&
++      snap.global_evaluation.fail_closed &&
++      !snap.mandatory_global_bypass &&
++      !snap.enterprise_proxy_managed &&
++      !snap.is_off_the_record &&
++      snap.site_choice != aegis_access::WebsiteSiteRouteChoice::kUseOriginal;
 +  return Java_PageInfoAegisAccelerationController_createState(
 +      env, snap.admitted, snap.is_off_the_record,
 +      snap.enterprise_proxy_managed, snap.mandatory_global_bypass,
 +      snap.has_trusted_site, snap.site_accelerated_effectively,
-+      snap.global_evaluation.fail_closed, snap.offer_switch_to_manual,
++      global_site_blocked,
++      global_site_blocked && snap.offer_switch_to_manual,
 +      can_change_site_choice,
 +      base::android::ConvertUTF8ToJavaString(env, snap.website_host.value),
 +      base::android::ConvertUTF8ToJavaString(env, mode_str),

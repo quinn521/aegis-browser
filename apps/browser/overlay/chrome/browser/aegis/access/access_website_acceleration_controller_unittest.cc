@@ -975,6 +975,78 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
       controller_->SnapshotForCommittedUrl(GURL("https://first-site.example/"));
   EXPECT_EQ(snap.account_service_status, "ready");
 }
+
+TEST_F(AccessWebsiteAccelerationControllerTest,
+       AndroidOverlappingFailedRetriesRollbackToOriginalChoice) {
+  using aegis_access::WebsiteSiteRouteChoice;
+
+  class DeferredFailCore final : public AccessAccountNodeSource::CoreAdapter {
+   public:
+    explicit DeferredFailCore(
+        base::OnceCallback<void(AccessLocalCoreReady)>* prepare_cb_out)
+        : prepare_cb_out_(prepare_cb_out) {}
+    ~DeferredFailCore() override = default;
+
+    void Prepare(
+        base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
+      *prepare_cb_out_ = std::move(completion);
+    }
+
+    void Verify(
+        base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
+      std::move(completion).Run({});
+    }
+
+    void Stop(base::OnceClosure completion) override {
+      std::move(completion).Run();
+    }
+
+    void SetStoppedCallback(
+        base::RepeatingCallback<void(std::string)>) override {}
+
+   private:
+    raw_ptr<base::OnceCallback<void(AccessLocalCoreReady)>> prepare_cb_out_;
+  };
+
+  base::OnceCallback<void(AccessLocalCoreReady)> pending_prepare;
+  source_->SetCoreFactoryForTesting(base::BindRepeating(
+      [](base::OnceCallback<void(AccessLocalCoreReady)>* out,
+         scoped_refptr<AccessCoreLogStore>, const std::string&)
+          -> std::unique_ptr<AccessAccountNodeSource::CoreAdapter> {
+        return std::make_unique<DeferredFailCore>(out);
+      },
+      &pending_prepare));
+
+  aegis::link::SetAccountCoreSession(profile_.get(), "acct-overlap");
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-overlap",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {MakeNode("hk01", "hk1.example.com")}});
+  environment_.RunUntilIdle();
+
+  const AccessSiteHost overlap_host{"overlap-site.org"};
+  EXPECT_EQ(controller_->GetSiteChoice(overlap_host),
+            WebsiteSiteRouteChoice::kFollowMode);
+
+  base::test::TestFuture<bool> retry_one;
+  base::test::TestFuture<bool> retry_two;
+  controller_->RequestFailedNavigationProxy(GURL("https://overlap-site.org/a"),
+                                            retry_one.GetCallback());
+  controller_->RequestFailedNavigationProxy(GURL("https://overlap-site.org/b"),
+                                            retry_two.GetCallback());
+  EXPECT_TRUE(controller_->IsAcceleratedSite(overlap_host));
+  ASSERT_TRUE(pending_prepare);
+
+  // Fail core preparation so both overlapping waiters settle cleanly.
+  std::move(pending_prepare).Run({});
+  EXPECT_FALSE(retry_one.Get());
+  EXPECT_FALSE(retry_two.Get());
+  EXPECT_EQ(controller_->GetSiteChoice(overlap_host),
+            WebsiteSiteRouteChoice::kFollowMode);
+  EXPECT_FALSE(controller_->IsAcceleratedSite(overlap_host));
+}
 #endif  // !BUILDFLAG(IS_ANDROID)
 
 }  // namespace
