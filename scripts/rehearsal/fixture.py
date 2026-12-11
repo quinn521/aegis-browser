@@ -28,6 +28,10 @@ def sha256(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+class TransferError(RuntimeError):
+    pass
+
+
 class Fixture:
     def __init__(self, image, version, digest, journal):
         self.image = image
@@ -43,11 +47,19 @@ class Fixture:
         self.phase = "bad"
         self.journal = journal
         self.requests = []
+        self.started = dict.fromkeys(self.digests, 0)
         self.lock = threading.Condition()
 
     def switch_to_good(self):
         with self.lock:
             self.phase = "good"
+
+    def begin_request(self):
+        with self.lock:
+            phase = self.phase
+            self.started[phase] += 1
+            self.lock.notify_all()
+            return phase
 
     def record(self, request):
         with self.lock:
@@ -56,25 +68,44 @@ class Fixture:
                 stream.write(json.dumps(request) + "\n")
             self.lock.notify_all()
 
-    def check_transfer(self, phase):
-        deadline = time.monotonic() + 5
+    def progress(self, phase):
+        with self.lock:
+            return {
+                "requests_started": self.started[phase],
+                "responses_logged": sum(row["phase"] == phase for row in self.requests),
+            }
+
+    def check_transfer(self, phase: str, *, timeout: float = 0) -> list[dict] | None:
+        advertised = self.digests[phase]
+        expected = {
+            "latest": (API_HOST, API_PATH, len(self.release(advertised))),
+            "asset": (ASSET_HOST, self.asset_path, self.length),
+        }
+        deadline = time.monotonic() + timeout
         with self.lock:
             while True:
                 rows = [row for row in self.requests if row["phase"] == phase]
-                if {"latest", "asset"}.issubset(row["route"] for row in rows):
-                    break
-                if not self.lock.wait(max(0, deadline - time.monotonic())):
-                    break
-        for route in ("latest", "asset"):
-            matching = [row for row in rows if row["route"] == route]
-            if len(matching) != 1 or matching[0]["status"] != 200:
-                raise RuntimeError(f"{phase}: expected exactly one completed {route} request")
-            row = matching[0]
-            if row["sent"] != row["length"]:
-                raise RuntimeError(f"{phase}: incomplete {route} response")
-        if any(row["route"] == "rejected" for row in rows):
-            raise RuntimeError(f"{phase}: fixture rejected an unexpected HTTP request")
-        return rows
+                routes = {row["route"] for row in rows}
+                if "rejected" in routes:
+                    raise TransferError(f"{phase}: fixture rejected an unexpected HTTP request")
+                if self.started[phase] > len(expected) or len(routes) != len(rows):
+                    raise TransferError(f"{phase}: fixture received extra requests")
+                for row in rows:
+                    route = row["route"]
+                    if (row["host"], row["path"], row["length"]) != expected[route] or row["status"] != 200:
+                        raise TransferError(f"{phase}: unexpected {route} response metadata")
+                    if row["sent"] != row["length"]:
+                        raise TransferError(f"{phase}: incomplete {route} response")
+                    if route == "latest" and row["digest_advertised"] != advertised:
+                        raise TransferError(f"{phase}: Latest advertised an unexpected digest")
+                    if route == "asset" and row["sha256_sent"] != self.digests["good"]:
+                        raise TransferError(f"{phase}: fixture sent different DMG bytes")
+                if routes == expected.keys():
+                    return rows
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self.lock.wait(remaining)
 
     def release(self, digest):
         return json.dumps({
@@ -110,8 +141,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def send_error(self, code, message=None, explain=None):
         fixture = self.server.fixture
-        with fixture.lock:
-            phase = fixture.phase
+        phase = fixture.begin_request()
         fixture.record({
             "time": now(), "phase": phase, "route": "rejected", "status": code,
             "length": 0, "sent": 0,
@@ -120,8 +150,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         fixture = self.server.fixture
-        with fixture.lock:
-            phase = fixture.phase
+        phase = fixture.begin_request()
         host = self.headers.get("Host")
         authorized = (
             self.headers.get_all("Host") == [host]
@@ -135,6 +164,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         route = "rejected"
         length = sent = 0
         status = 404
+        asset_hash = None
         try:
             if authorized and (host, self.path) == (API_HOST, API_PATH):
                 route = "latest"
@@ -148,10 +178,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 route = "asset"
                 length = fixture.length
                 status = 200
+                asset_hash = hashlib.sha256()
                 self.reply(status, length, "application/octet-stream")
                 with fixture.image.open("rb") as image:
                     while chunk := image.read(CHUNK):
                         self.wfile.write(chunk)
+                        asset_hash.update(chunk)
                         sent += len(chunk)
             else:
                 self.reply(status, length, "text/plain")
@@ -161,6 +193,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "host": host if route != "rejected" else None,
                 "path": self.path if route != "rejected" else None,
                 "digest_advertised": fixture.digests[phase] if route == "latest" else None,
+                "sha256_sent": asset_hash.hexdigest() if asset_hash is not None else None,
                 "length": length, "sent": sent,
             })
 

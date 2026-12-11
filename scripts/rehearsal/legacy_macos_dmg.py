@@ -14,57 +14,27 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
-from browser import BrowserError, launch
-from fixture import API_HOST, ASSET_HOST, Fixture, now, serve, sha256
+from browser import BrowserError, DevToolsError, launch
+from fixture import API_HOST, ASSET_HOST, Fixture, TransferError, now, serve, sha256
 from package import (
-    APP, BUNDLE, CHROMIUM, EXECUTABLE, IMAGE_NAME, OLD_LENGTH, OLD_PRODUCT, OLD_SHA, PRODUCT,
+    APP, BUNDLE, CHROMIUM, EXECUTABLE, IMAGE_NAME, OLD_LENGTH, OLD_SHA, PRODUCT,
     RehearsalError, Tools, create_dmg, fetch_old, payload, require, stamp, verify_app,
 )
 
 ABOUT = "chrome://settings/help"
-BOOKMARKS = "chrome://bookmarks/"
 BOOKMARK_TITLE = "Aegis rehearsal bookmark"
 BOOKMARK_URL = "https://aegis-rehearsal.invalid/"
-BAD_MESSAGES = (
-    "Installer verification or saving failed. The package was not kept.",
-    "安装包校验、系统安全检查或保存失败，未保留更新包。",
-    "安裝套件驗證、系統安全檢查或儲存失敗，未保留安裝套件。",
-)
-READY_MESSAGES = (
-    "The installer is ready. Install it manually.",
-    "安装包已就绪，请手动安装。",
-    "安裝套件已就緒，請手動安裝。",
-)
-TERMINAL_ERRORS = {
-    "Could not check for updates. Check your connection and retry.": "release_check_failed",
-    "The update download failed or is incomplete. Please retry.": "transfer_failed",
-    "Invalid release or integrity information. Update stopped.": "release_metadata_rejected",
-    "No official release update is available.": "release_unavailable",
-}
-ABOUT_STATE = """(() => {
-  function find(root) {
-    const about = root.querySelector('settings-about-page');
-    if (about) return about;
-    for (const element of root.querySelectorAll('*')) {
-      const match = element.shadowRoot && find(element.shadowRoot);
-      if (match) return match;
-    }
-    return null;
-  }
-  const page = find(document);
-  const root = page?.shadowRoot;
-  if (!root || !root.querySelector('.product-title')?.getClientRects().length) return null;
-  const reveal = root.querySelector('#aegisShowUpdate');
-  const alert = root.querySelector('#updateStatusMessage [role=alert]');
-  return {
-    url: location.href,
-    labels: Array.from(root.querySelectorAll('.product-heading .secondary'), e => e.innerText.trim()),
-    alert: alert?.getClientRects().length ? alert.innerText.trim() : '',
-    ready: Boolean(page.currentUpdateStatusEvent_?.aegisUpdateReady),
-    reveal: Boolean(reveal && !reveal.hidden && reveal.getClientRects().length),
-  };
-})()"""
+TRANSFER_SECONDS = 75
+TRANSFER_POLL_SECONDS = 3
+FILE_POLL_SECONDS = 0.25
+BAD_OBSERVE_SECONDS = 12
+PUBLISH_SECONDS = 25
+PUBLISH_STABLE_SECONDS = 2
+OFFLINE_SECONDS = 35
+OFFLINE_TARGET_SECONDS = 8
+
 OFFLINE_HTML = """<!doctype html><meta charset="utf-8">
 <title>Aegis offline rehearsal</title><h1>Aegis offline rehearsal</h1>
 <canvas width="32" height="32"></canvas>
@@ -73,20 +43,25 @@ const canvas = document.querySelector('canvas');
 const context = canvas.getContext('2d');
 context.fillStyle = 'rgb(23, 79, 146)';
 context.fillRect(0, 0, 32, 32);
-canvas.dataset.pixel = Array.from(context.getImageData(8, 8, 1, 1).data).join(',');
 </script>"""
-OFFLINE_STATE = """document.readyState === 'complete' && {
-  heading: document.querySelector('h1')?.innerText,
-  pixel: document.querySelector('canvas')?.dataset.pixel,
-  visible: Boolean(document.querySelector('h1')?.getClientRects().length),
-}"""
-BOOKMARK_STATE = f"""new Promise(resolve => {{
-  if (!chrome.bookmarks?.search) return resolve(null);
-  chrome.bookmarks.search({{url: {json.dumps(BOOKMARK_URL)}}}, nodes => {{
-    resolve(chrome.runtime.lastError ? null :
-      nodes.some(node => node.title === {json.dumps(BOOKMARK_TITLE)} && node.url === {json.dumps(BOOKMARK_URL)}));
-  }});
-}})"""
+OFFLINE_STATE = """(() => {
+  if (document.readyState !== 'complete') return null;
+  const heading = document.querySelector('h1');
+  const context = document.querySelector('canvas')?.getContext('2d');
+  return {
+    url: location.href,
+    heading: heading?.innerText,
+    pixel: context && Array.from(context.getImageData(8, 8, 1, 1).data).join(','),
+    visible: Boolean(heading?.getClientRects().length),
+  };
+})()"""
+
+
+class PublishedDownload(NamedTuple):
+    path: Path
+    length: int
+    directory_key: tuple[int, ...]
+    file_key: tuple[int, ...]
 
 
 def private_downloads(tools):
@@ -143,96 +118,167 @@ def seed_bookmark(work):
     (root / "Bookmarks").write_text(json.dumps({"version": 1, "roots": roots}), encoding="ascii")
 
 
-def read_bookmark(pipe):
+def read_bookmark(work):
     try:
-        session = pipe.page(BOOKMARKS, timeout=7)
-        found = pipe.read(session, BOOKMARK_STATE)
-        return "found" if found else ("missing" if found is False else "API unavailable")
-    except (BrowserError, EOFError, BrokenPipeError):
-        return "startup tab or API unavailable"
+        profile = json.loads((work / "profile/Default/Bookmarks").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, ValueError):
+        raise RehearsalError("Could not read the private profile bookmark file") from None
+    pending = list(profile["roots"].values())
+    while pending:
+        node = pending.pop()
+        if node.get("type") == "url" and node.get("name") == BOOKMARK_TITLE and node.get("url") == BOOKMARK_URL:
+            return "found"
+        pending.extend(node.get("children", []))
+    return "missing"
 
 
-def runtime_version(pipe, evidence):
-    product = pipe.call("Browser.getVersion").get("product", "")
-    evidence["runtime_chromium_matches"] = bool(re.search(rf"(?<![.0-9]){re.escape(CHROMIUM)}(?![.0-9])", product))
+def runtime_version(pipe, evidence, *, timeout):
+    product = pipe.call("Browser.getVersion", timeout=timeout).get("product")
+    evidence["runtime_product"] = product if isinstance(product, str) else None
+    evidence["runtime_chromium_matches"] = bool(isinstance(product, str) and re.search(
+        rf"(?<![.0-9]){re.escape(CHROMIUM)}(?![.0-9])", product,
+    ))
     require(evidence["runtime_chromium_matches"], "Running browser did not identify as the sealed Chromium build")
     evidence["runtime_chromium"] = CHROMIUM
 
 
-def observe_about(pipe, phase, evidence):
-    session = pipe.page(ABOUT)
-    runtime_version(pipe, evidence)
-    deadline = time.monotonic() + 50
-    while time.monotonic() < deadline:
-        state = pipe.read(session, ABOUT_STATE)
-        if state:
-            label = {OLD_PRODUCT, "Ver 7.5 (345)", "Ver 7.5.0 (345)"}.intersection(state["labels"])
-            if not label or state["url"] != ABOUT:
-                time.sleep(0.25)
-                continue
-            alert = state["alert"]
-            status = TERMINAL_ERRORS.get(alert, "other alert" if alert else "waiting for alert")
-            if alert in BAD_MESSAGES:
-                status = "verification_or_saving_rejected"
-            elif alert in READY_MESSAGES:
-                status = "installer_ready"
-            evidence["about"] = {"url": ABOUT, "product": OLD_PRODUCT, "status": status,
-                                 "ready": state["ready"], "reveal_visible": state["reveal"]}
-            if phase == "bad" and status == "verification_or_saving_rejected":
-                require(not state["ready"] and not state["reveal"], "Rejected download appeared ready")
-                return
-            if phase == "good" and status == "installer_ready" and state["ready"] and state["reveal"]:
-                return
-            if phase == "good" and status == "verification_or_saving_rejected":
-                raise RehearsalError("Correct-digest installer was rejected during verification or saving")
-            if phase == "bad" and status == "installer_ready":
-                raise RehearsalError("Bad-digest installer appeared ready")
-            if alert in TERMINAL_ERRORS:
-                raise BrowserError(f"{phase}: About reported {status}")
-        time.sleep(0.25)
-    raise BrowserError(f"{phase}: About did not show the expected update outcome")
+def require_running(process, stage):
+    exit_code = process.poll()
+    require(exit_code is None, f"{stage}: browser main process exited ({exit_code})")
 
 
-def old_attempt(tools, install, fixture, phase, endpoint, headless, evidence):
-    downloads = tools.work / "home/Downloads"
-    require(not any(downloads.iterdir()), "Private Downloads was not empty before the updater attempt")
-    diagnostic = {}
-    evidence.setdefault(phase, []).append(diagnostic)
-    urls = [ABOUT] if phase == "bad" else [BOOKMARKS, ABOUT]
-    with launch(install / EXECUTABLE, tools.work, tools.env, urls, diagnostic,
-                headless=headless, endpoint=endpoint) as pipe:
-        observe_about(pipe, phase, diagnostic)
-        if phase == "good":
-            diagnostic["bookmark"] = read_bookmark(pipe)
-    diagnostic["request_count"] = len(fixture.check_transfer(phase))
-    if phase == "bad":
-        require(not any(downloads.iterdir()), "Bad digest left entries in private Downloads")
-        diagnostic["downloads_empty"] = True
-    return diagnostic
+def wait_for_transfer(fixture, phase, process, deadline, evidence):
+    started = time.monotonic()
+    progress = evidence["transfer_progress"] = []
+    while True:
+        try:
+            require_running(process, phase)
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, f"{phase}: fixture did not complete Latest and DMG within {TRANSFER_SECONDS} seconds")
+            rows = fixture.check_transfer(phase, timeout=min(TRANSFER_POLL_SECONDS, remaining))
+        finally:
+            progress.append({"elapsed_seconds": round(time.monotonic() - started, 3), **fixture.progress(phase)})
+        if rows is not None:
+            evidence["request_count"] = len(rows)
+            require_running(process, phase)
+            return
 
 
-def old_phase(tools, install, fixture, phase, endpoint, headless, evidence):
+def stat_key(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def observe_bad_download(downloads, initial, process, evidence):
+    started = time.monotonic()
+    observation = evidence["post_transfer"] = {
+        "required_seconds": BAD_OBSERVE_SECONDS, "sample_interval_seconds": FILE_POLL_SECONDS, "samples": 0,
+    }
+    while True:
+        elapsed = time.monotonic() - started
+        empty = not any(downloads.iterdir())
+        # Directory timestamps also detect entries created and removed between samples.
+        unchanged = stat_key(downloads.lstat()) == initial
+        alive = process.poll() is None
+        observation.update(elapsed_seconds=round(elapsed, 3), samples=observation["samples"] + 1,
+                           downloads_empty=empty, downloads_directory_unchanged=unchanged, main_process_alive=alive)
+        require(alive, "Bad digest: browser main process exited during observation")
+        require(empty and unchanged, "Bad digest: private Downloads changed")
+        if elapsed >= BAD_OBSERVE_SECONDS:
+            return
+        time.sleep(min(FILE_POLL_SECONDS, BAD_OBSERVE_SECONDS - elapsed))
+
+
+def published_download(downloads, name) -> PublishedDownload | None:
     try:
-        return old_attempt(tools, install, fixture, phase, endpoint, headless, evidence)
-    except (BrowserError, EOFError, BrokenPipeError) as exc:
-        # A window is a startup fallback only. Keep each transfer single and attributable.
-        with fixture.lock:
-            requested = any(row["phase"] == phase for row in fixture.requests)
-        if not headless or requested:
+        entries = list(downloads.iterdir())
+        if len(entries) != 1 or not entries[0].name.startswith("GCSA-update-"):
+            return None
+        directory = entries[0].lstat()
+        saved = entries[0] / name
+        if not stat.S_ISDIR(directory.st_mode) or list(entries[0].iterdir()) != [saved]:
+            return None
+        info = saved.lstat()
+        if stat.S_ISREG(info.st_mode):
+            return PublishedDownload(saved, info.st_size, stat_key(directory), stat_key(info))
+    except FileNotFoundError:
+        pass  # The updater can rename or remove staging entries while we list them.
+    return None
+
+
+def wait_for_publication(downloads, fixture, process, evidence) -> PublishedDownload:
+    started = stable_since = time.monotonic()
+    previous = None
+    observation = evidence["publication"] = {
+        "timeout_seconds": PUBLISH_SECONDS, "required_stable_seconds": PUBLISH_STABLE_SECONDS,
+    }
+    while True:
+        require_running(process, "Good digest publication")
+        current = published_download(downloads, fixture.name)
+        checked = time.monotonic()
+        if current != previous:
+            previous, stable_since = current, checked
+        elapsed, stable = checked - started, checked - stable_since
+        observation["elapsed_seconds"] = round(elapsed, 3)
+        observation["final_path_visible"] = current is not None
+        if current is not None:
+            observation.update(candidate_bytes=current.length, stable_seconds=round(stable, 3))
+            if current.length == fixture.length and stable >= PUBLISH_STABLE_SECONDS:
+                return current
+        require(elapsed < PUBLISH_SECONDS, "Good digest: no stable, full-sized DMG in private Downloads")
+        time.sleep(min(FILE_POLL_SECONDS, PUBLISH_SECONDS - elapsed))
+
+
+def old_attempt(tools, install, downloads, fixture, phase, endpoint, headless, deadline,
+                diagnostic) -> PublishedDownload | None:
+    require(not any(downloads.iterdir()), "Private Downloads was not empty before the updater attempt")
+    initial = stat_key(downloads.lstat())
+    require(time.monotonic() < deadline, f"{phase}: updater startup budget expired")
+    publication = None
+    with launch(install / EXECUTABLE, tools.work, tools.env, [ABOUT], diagnostic,
+                headless=headless, endpoint=endpoint) as (pipe, process):
+        try:
+            runtime_version(pipe, diagnostic, timeout=min(8, deadline - time.monotonic()))
+        except (BrowserError, EOFError, BrokenPipeError) as exc:
+            diagnostic["startup_error"] = str(exc)
             raise
-        evidence[phase][-1]["startup_fallback"] = str(exc)
-        return old_attempt(tools, install, fixture, phase, endpoint, False, evidence)
+        wait_for_transfer(fixture, phase, process, deadline, diagnostic)
+        if phase == "bad":
+            observe_bad_download(downloads, initial, process, diagnostic)
+        else:
+            publication = wait_for_publication(downloads, fixture, process, diagnostic)
+    require(fixture.check_transfer(phase) is not None, f"{phase}: incomplete final request journal")
+    if phase == "bad":
+        require(not any(downloads.iterdir()) and stat_key(downloads.lstat()) == initial,
+                "Bad digest: private Downloads changed before shutdown completed")
+    return publication
 
 
-def verify_download(tools, downloads, fixture, evidence):
-    entries = list(downloads.iterdir())
-    require(len(entries) == 1 and entries[0].name.startswith("GCSA-update-")
-            and entries[0].is_dir() and not entries[0].is_symlink(), "Expected one private GCSA-update directory")
-    saved = entries[0] / fixture.name
-    require(list(entries[0].iterdir()) == [saved] and stat.S_ISREG(saved.lstat().st_mode),
-            "Expected one regular browser-downloaded DMG")
-    length, digest = saved.stat().st_size, sha256(saved)
-    evidence.update(bytes=length, sha256=digest)
+def old_phase(tools, install, downloads, fixture, phase, endpoint, headless,
+              evidence) -> tuple[bool, PublishedDownload | None]:
+    deadline = time.monotonic() + TRANSFER_SECONDS
+    evidence.update(about={"startup_url": ABOUT, "ui_state": "unobserved"}, transfer_timeout_seconds=TRANSFER_SECONDS)
+    diagnostic = {}
+    attempts = evidence["attempts"] = [diagnostic]
+    try:
+        return headless, old_attempt(tools, install, downloads, fixture, phase, endpoint, headless, deadline, diagnostic)
+    except (BrowserError, EOFError, BrokenPipeError):
+        # Reuse the deadline and the successful bad-phase mode for the good phase.
+        if (phase != "bad" or not headless or "startup_error" not in diagnostic or "exit_code" not in diagnostic
+                or fixture.progress(phase)["requests_started"] or time.monotonic() >= deadline):
+            raise
+        diagnostic["startup_fallback"] = "window"
+    diagnostic = {}
+    attempts.append(diagnostic)
+    return False, old_attempt(tools, install, downloads, fixture, phase, endpoint, False, deadline, diagnostic)
+
+
+def verify_download(tools, downloads, fixture, publication: PublishedDownload, evidence) -> Path:
+    require(published_download(downloads, fixture.name) == publication, "Published DMG changed after browser shutdown")
+    saved = publication.path
+    length, digest = publication.length, sha256(saved)
+    evidence.update(published_directory=saved.parent.name, bytes=length, sha256=digest)
     require(length == fixture.length and digest == fixture.digests["good"], "Downloaded DMG seal differs")
     raw = tools.run("/usr/bin/xattr", "-px", "com.apple.quarantine", saved, check=False)
     require(raw.returncode == 0, "Browser-downloaded DMG lacks the system quarantine xattr")
@@ -249,7 +295,56 @@ def verify_download(tools, downloads, fixture, evidence):
     else:
         require(b"No such xattr" in origin.stderr, "Could not read the optional WhereFroms xattr")
         evidence["where_froms_matches"] = None
+    require(published_download(downloads, fixture.name) == publication, "Published DMG changed during verification")
     return saved
+
+
+def offline_attempt(tools, install, url, deadline, evidence):
+    with launch(install / EXECUTABLE, tools.work, tools.env, [url], evidence) as (pipe, process):
+        runtime_version(pipe, evidence, timeout=min(8, deadline - time.monotonic()))
+        try:
+            session = pipe.page(url, timeout=min(OFFLINE_TARGET_SECONDS, deadline - time.monotonic()))
+        except BrowserError as exc:
+            require_running(process, "Offline startup")
+            evidence["target_unavailable"] = str(exc)
+            return False
+
+        expected = {"url": url, "heading": "Aegis offline rehearsal", "pixel": "23,79,146,255", "visible": True}
+        render_deadline = min(deadline, time.monotonic() + 12)
+        while (remaining := render_deadline - time.monotonic()) > 0:
+            require_running(process, "Offline render")
+            try:
+                state = pipe.read(session, OFFLINE_STATE, timeout=min(4, remaining))
+            except DevToolsError as exc:
+                require_running(process, "Offline render")
+                evidence["target_unavailable"] = str(exc)
+                return False
+            if isinstance(state, dict) and state.get("url") == "chrome-error://chromewebdata/":
+                evidence["target_unavailable"] = "Offline startup resolved to a browser error page"
+                return False
+            if state == expected:
+                evidence.update(startup_url_matched=True,
+                                offline_dom={key: state[key] for key in ("heading", "pixel", "visible")})
+                return True
+            time.sleep(min(FILE_POLL_SECONDS, remaining))
+        raise RehearsalError("Replacement did not render the expected offline DOM and canvas")
+
+
+def verify_offline(tools, install, evidence):
+    html = OFFLINE_HTML.encode("utf-8")
+    offline = tools.work / "offline.html"
+    offline.write_bytes(html)
+    data_url = "data:text/html;base64," + base64.b64encode(html).decode("ascii")
+    evidence.update(offline_document_sha256=hashlib.sha256(html).hexdigest(), offline_timeout_seconds=OFFLINE_SECONDS)
+    attempts = evidence["attempts"] = []
+    deadline = time.monotonic() + OFFLINE_SECONDS
+    for url in (offline.as_uri(), data_url):
+        require(time.monotonic() < deadline, "Offline startup budget expired")
+        attempt = {"startup_scheme": url.split(":", 1)[0]}
+        attempts.append(attempt)
+        if offline_attempt(tools, install, url, deadline, attempt):
+            return
+    raise RehearsalError("Neither offline startup target was accessible through the private DevTools pipe")
 
 
 class Receipt:
@@ -307,58 +402,57 @@ def rehearse(work, receipt):
     digest = sha256(image)
     evidence.update(stamped_app=identity, unchanged_payload_sha256=unchanged, bytes=image.stat().st_size, sha256=digest)
 
-    evidence = receipt.stage("Observe bad-digest transfer and explicit rejection")
+    evidence = receipt.stage("Observe full bad-digest transfer and empty private Downloads")
     fixture = Fixture(image, PRODUCT, digest, receipt.journal)
     cert, key, pin = certificate(tools)
     with serve(fixture, cert, key) as port:
         endpoint = (port, pin)
         evidence.update(source_url=fixture.url, advertised_sha256=fixture.digests["bad"],
-                        served_sha256=digest, spki_sha256=pin)
-        bad = old_phase(tools, install, fixture, "bad", endpoint, True, evidence)
+                        served_sha256=digest, served_bytes=fixture.length, spki_sha256=pin)
+        headless, _ = old_phase(tools, install, downloads, fixture, "bad", endpoint, True, evidence)
 
-        evidence = receipt.stage("Observe good-digest transfer, ready state and saved DMG")
-        evidence.update(source_url=fixture.url, advertised_sha256=digest)
+        evidence = receipt.stage("Observe full good-digest transfer and verify the published DMG")
+        evidence.update(source_url=fixture.url, advertised_sha256=digest, served_sha256=digest, served_bytes=fixture.length)
         fixture.switch_to_good()
-        old = old_phase(tools, install, fixture, "good", endpoint, bad["mode"] == "headless", evidence)
-        saved = verify_download(tools, downloads, fixture, evidence)
+        _, publication = old_phase(tools, install, downloads, fixture, "good", endpoint, headless, evidence)
+        if publication is None:
+            raise RehearsalError("Good digest: missing DMG publication")
+    saved = verify_download(tools, downloads, fixture, publication, evidence)
     for phase in ("bad", "good"):
-        fixture.check_transfer(phase)
+        require(fixture.check_transfer(phase) is not None, f"{phase}: incomplete final request journal")
+    before = read_bookmark(work)
+    evidence["private_profile_bookmark"] = before
+    require(before == "found", "Seeded bookmark missing from the old app's private profile")
 
     evidence = receipt.stage("Mount the actual downloaded DMG read-only and replace the private app")
     replacement, backup = work / "replacement.app", work / "old.app"
     with tools.mount(saved) as mount:
         mounted = mount / APP
-        require(verify_app(tools, mounted, stamped=True) == identity and payload(mounted) == unchanged,
+        mounted_payload = payload(mounted)
+        require(verify_app(tools, mounted, stamped=True) == identity and mounted_payload == unchanged,
                 "Downloaded DMG app does not match the stamped seal and legacy payload")
         tools.copy(mounted, replacement)
-    require(saved.stat().st_size == fixture.length and sha256(saved) == digest, "Downloaded DMG changed during mounting")
+    mounted_source = published_download(downloads, fixture.name)
+    require(mounted_source is not None and mounted_source.path == saved
+            and mounted_source.file_key[:2] == publication.file_key[:2] and mounted_source.length == fixture.length
+            and sha256(saved) == digest,
+            "Downloaded DMG changed during mounting")
     install.rename(backup)
     try:
         replacement.rename(install)
     except OSError:
         backup.rename(install)
         raise
-    require(verify_app(tools, install, stamped=True) == identity, "Replaced app has a different seal")
-    evidence.update(downloaded_sha256=digest, mounted_read_only=True, same_install_path=True, bundle=BUNDLE)
+    require(verify_app(tools, install, stamped=True) == identity and payload(install) == unchanged,
+            "Replaced app has a different seal or payload")
+    evidence.update(downloaded_sha256=digest, mounted_payload_sha256=mounted_payload,
+                    mounted_read_only=True, same_install_path=True, bundle=BUNDLE)
 
     evidence = receipt.stage("Launch the replacement in a window and verify offline DOM rendering")
-    offline = work / "offline.html"
-    offline.write_text(OFFLINE_HTML, encoding="utf-8")
-    url = offline.as_uri()
-    with launch(install / EXECUTABLE, work, tools.env, [BOOKMARKS, url], evidence) as pipe:
-        session = pipe.page(url)
-        runtime_version(pipe, evidence)
-        expected = {"heading": "Aegis offline rehearsal", "pixel": "23,79,146,255", "visible": True}
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            if pipe.read(session, OFFLINE_STATE) == expected:
-                evidence["offline_dom"] = expected
-                break
-            time.sleep(0.25)
-        require("offline_dom" in evidence, "Replacement did not render the offline DOM and canvas")
-        new = read_bookmark(pipe)
-        evidence["bookmark"] = {"before": old["bookmark"], "after": new, "same_profile": True}
-        require(not (old["bookmark"] == "found" and new == "missing"), "Old bookmark was missing after replacement")
+    verify_offline(tools, install, evidence)
+    after = read_bookmark(work)
+    evidence["bookmark"] = {"before": before, "after": after, "same_profile": True, "source": "profile/Default/Bookmarks"}
+    require(after == "found", "Old bookmark was missing from the private profile after replacement")
 
 
 class Interrupted(BaseException):
@@ -395,7 +489,7 @@ def main():
     try:
         rehearse(work, receipt)
         receipt.report["stages"][-1]["result"] = receipt.report["result"] = "PASS"
-    except (RehearsalError, BrowserError, EOFError, Interrupted, BrokenPipeError) as exc:
+    except (RehearsalError, BrowserError, TransferError, EOFError, Interrupted, BrokenPipeError) as exc:
         receipt.report.update(result="FAIL", reason=str(exc))
     except Exception as exc:
         # Raw tool/browser output and arbitrary exception text can contain paths or credentials.

@@ -9,12 +9,17 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 
 from fixture import API_HOST, ASSET_HOST
 
 
 class BrowserError(RuntimeError):
+    pass
+
+
+class DevToolsError(BrowserError):
     pass
 
 
@@ -44,7 +49,8 @@ class Pipe:
         pending = memoryview(json.dumps(request).encode() + b"\0")
         end = time.monotonic() + timeout
         while pending:
-            if not select.select([], [self.writer], [], max(0, end - time.monotonic()))[1]:
+            remaining = end - time.monotonic()
+            if remaining <= 0 or not select.select([], [self.writer], [], remaining)[1]:
                 raise BrowserError(f"{method}: pipe write timed out")
             pending = pending[os.write(self.writer, pending):]
         while True:
@@ -54,10 +60,11 @@ class Pipe:
                 del self.buffer[:boundary + 1]
                 if reply.get("id") == self.sequence:
                     if "error" in reply:
-                        raise BrowserError(f"{method}: DevTools returned an error")
+                        raise DevToolsError(f"{method}: DevTools returned an error")
                     return reply.get("result", {})
                 continue
-            if not select.select([self.reader], [], [], max(0, end - time.monotonic()))[0]:
+            remaining = end - time.monotonic()
+            if remaining <= 0 or not select.select([self.reader], [], [], remaining)[0]:
                 raise BrowserError(f"{method}: pipe read timed out")
             chunk = os.read(self.reader, 65536)
             if not chunk:
@@ -66,21 +73,21 @@ class Pipe:
             if len(self.buffer) > 1024 * 1024:
                 raise BrowserError("DevTools frame exceeded the size limit")
 
-    def page(self, url, timeout=25):
+    def page(self, url, *, timeout):
         end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            for target in self.call("Target.getTargets")["targetInfos"]:
+        while (remaining := end - time.monotonic()) > 0:
+            for target in self.call("Target.getTargets", timeout=min(4, remaining))["targetInfos"]:
                 if target["type"] == "page" and target["url"] == url:
                     return self.call("Target.attachToTarget", {
                         "targetId": target["targetId"], "flatten": True,
-                    })["sessionId"]
-            time.sleep(0.25)
-        raise BrowserError("Expected startup tab was never observed")
+                    }, timeout=min(4, end - time.monotonic()))["sessionId"]
+            time.sleep(max(0, min(0.25, end - time.monotonic())))
+        raise BrowserError("Expected offline startup tab was never observed")
 
-    def read(self, session, expression):
+    def read(self, session, expression, *, timeout=4):
         result = self.call("Runtime.evaluate", {
             "expression": expression, "returnByValue": True, "awaitPromise": True,
-        }, session=session)
+        }, session=session, timeout=timeout)
         if "exceptionDetails" in result:
             raise BrowserError("Startup tab read failed")
         return result["result"].get("value")
@@ -138,7 +145,8 @@ def _filtered_diagnostics(raw):
 
 
 @contextmanager
-def launch(executable, work, env, urls, diagnostics, *, headless=False, endpoint=None):
+def launch(executable, work, env, urls, diagnostics, *, headless=False, endpoint=None
+           ) -> Iterator[tuple[Pipe, subprocess.Popen[bytes]]]:
     rules = "MAP * ~NOTFOUND"
     flags = []
     if endpoint:
@@ -146,6 +154,7 @@ def launch(executable, work, env, urls, diagnostics, *, headless=False, endpoint
         rules = f"MAP {API_HOST} 127.0.0.1:{port}, MAP {ASSET_HOST} 127.0.0.1:{port}, {rules}"
         flags.append(f"--ignore-certificate-errors-spki-list={pin}")
     if headless:
+        # The headless startup argument must be able to open the About URL.
         flags += ["--headless", "--allow-chrome-scheme-url"]
     flags += [
         "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
@@ -181,7 +190,8 @@ def launch(executable, work, env, urls, diagnostics, *, headless=False, endpoint
             os.close(descriptor)
             descriptors.remove(descriptor)
         pipe = Pipe(writer, reader)
-        yield pipe
+        diagnostics["main_process_pid"] = process.pid
+        yield pipe, process
         finished = True
     finally:
         try:
