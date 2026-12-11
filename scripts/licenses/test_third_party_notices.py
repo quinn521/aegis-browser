@@ -662,5 +662,27 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 notices.build_signing_requirement(identity, "bad-team")
 
 
+    def test_macos_media_codec_notices_include_ffmpeg_lgpl_and_openh264_terms(self):
+        mac_generated = notices.render("macos").decode("utf-8")
+        ios_generated = notices.render("ios").decode("utf-8")
+        for expected in (
+            "FFmpeg (Chromium Chrome-branded media configuration) — LGPL-2.1-or-later",
+            "GNU LESSER GENERAL PUBLIC LICENSE",
+            "Version 2.1, February 1999",
+            "reverse engineer this software to the extent required to debug",
+            "Independent JPEG Group (IJG)",
+            "standalone ffmpeg.dll",
+            "OpenH264 (Cisco Systems) — BSD-2-Clause",
+            "Copyright (c) 2013, Cisco Systems",
+            "MPEG-LA",
+            "Source file: scripts/licenses/media/ffmpeg-lgpl-2.1.txt",
+            "Source file: scripts/licenses/media/openh264-LICENSE.txt",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, mac_generated)
+        self.assertNotIn("FFmpeg (Chromium Chrome-branded media configuration)", ios_generated)
+        self.assertNotIn("OpenH264 (Cisco Systems)", ios_generated)
+
+
 if __name__ == "__main__":
     unittest.main()

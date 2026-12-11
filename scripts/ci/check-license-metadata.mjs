@@ -22,7 +22,14 @@ try {
   const notices = readFileSync(resolve(repoRoot, 'THIRD_PARTY_NOTICES.md'), 'utf8');
   const chromiumVersion = readFileSync(resolve(repoRoot, 'apps/browser/CHROMIUM_VERSION'), 'utf8').trim();
   const chromiumCommit = readFileSync(resolve(repoRoot, 'apps/browser/CHROMIUM_COMMIT'), 'utf8').trim();
-  for (const reference of [chromiumVersion, chromiumCommit, 'aegis_libtorrent/LICENSE', 'aegis_libtorrent/README.aegis']) {
+  for (const reference of [
+    chromiumVersion,
+    chromiumCommit,
+    'aegis_libtorrent/LICENSE',
+    'aegis_libtorrent/README.aegis',
+    'scripts/licenses/media/ffmpeg-lgpl-2.1.txt',
+    'scripts/licenses/media/openh264-LICENSE.txt',
+  ]) {
     if (!notices.includes(reference)) fail(`THIRD_PARTY_NOTICES.md is missing ${reference}`);
   }
   const dependencies = packages.map((name) => {

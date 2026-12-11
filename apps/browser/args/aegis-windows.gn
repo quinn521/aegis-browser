@@ -27,6 +27,12 @@ branding_path_component = "gcsa_aegis"
 branding_path_product = "chromium"
 branding_file_path = "//chrome/app/theme/gcsa_aegis/BRANDING"
 
-proprietary_codecs = false
-ffmpeg_branding = "Chromium"
+# Windows 网页播放器通过 HTMLMediaElement 和 MediaSource 探测 H.264/AAC。
+# 同时启用格式支持和对应的 FFmpeg 解码器，保证通过探测的 MP4 流可实际播放。
+# 独立构建 ffmpeg.dll（mini_installer 原生打入版本目录），便于按 LGPL v2.1+ 替换；
+# 因 is_official_build = false，需显式开启 generate_about_credits 以生成真实的 chrome://credits。
+proprietary_codecs = true
+ffmpeg_branding = "Chrome"
+is_component_ffmpeg = true
+generate_about_credits = true
 disable_fieldtrial_testing_config = true

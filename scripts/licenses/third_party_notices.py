@@ -44,6 +44,9 @@ MAC_CORE_REQUIRED_FLAGS = (
     "localSocks5NoAuth",
 )
 GPLV3 = "scripts/licenses/geosite/xtls-gpl-3.0.txt"
+MEDIA_LICENSES = "scripts/licenses/media"
+FFMPEG_LGPL = f"{MEDIA_LICENSES}/ffmpeg-lgpl-2.1.txt"
+OPENH264_LICENSE = f"{MEDIA_LICENSES}/openh264-LICENSE.txt"
 GO_COMPANION_LICENSES = {
     "github.com/juju/ratelimit": (
         "GNU GPL v3 (accompanies the LGPLv3 under section 4(b))", GPLV3),
@@ -199,6 +202,40 @@ def render(platform, root=ROOT, *, bundled_xray=False):
     if platform == "macos":
         sections.append("\nChromium and its bundled dependencies: open chrome://credits in Aegis.\n"
                         "The following notices supplement, and do not replace, Chromium's generated credits.\n")
+        include(
+            "FFmpeg (Chromium Chrome-branded media configuration) — LGPL-2.1-or-later",
+            FFMPEG_LGPL,
+            "Chromium builds FFmpeg with ffmpeg_branding=\"Chrome\" (CONFIG_GPL=0, CONFIG_NONFREE=0,\n"
+            "CONFIG_VERSION3=0) under the GNU Lesser General Public License version 2.1 or later.\n"
+            "Full file-level notices are also embedded in chrome://credits (third_party/ffmpeg/CREDITS.chromium).\n"
+            "Upstream source: https://chromium.googlesource.com/chromium/third_party/ffmpeg.git\n"
+            "Pinned Chromium/FFmpeg DEPS and Aegis build scripts: https://github.com/gcsagroup/aegis-browser\n"
+            "(see apps/browser/CHROMIUM_VERSION, apps/browser/CHROMIUM_COMMIT, apps/browser/args/,\n"
+            "apps/browser/patches/, and apps/browser/scripts/).\n"
+            "Relinking & source availability (LGPL v2.1 Section 6): macOS release builds statically link\n"
+            "FFmpeg into the browser framework (macOS development component builds ship libffmpeg.dylib;\n"
+            "Windows x64 builds ship a standalone ffmpeg.dll). Corresponding FFmpeg, Chromium, and Aegis\n"
+            "source code and build instructions are provided in the repositories above; for at least three\n"
+            "years from distribution, recipients may also request corresponding relinkable source/build\n"
+            "materials via https://github.com/gcsagroup/aegis-browser/issues.\n"
+            "Debugging permission (LGPL v2.1 Section 6): notwithstanding any other terms, you may modify\n"
+            "FFmpeg for your own use and reverse engineer this software to the extent required to debug\n"
+            "such modifications.\n"
+            "IJG acknowledgment: portions of FFmpeg (libavcodec/jfdctfst.c, libavcodec/jfdctint_template.c,\n"
+            "libavcodec/jrevdct.c) are based in part on the work of the Independent JPEG Group (IJG).\n"
+            "Patent notice: FFmpeg's LGPL v2.1+ license does not grant or imply patent licenses for\n"
+            "H.264/AVC, AAC, HEVC/H.265, or other third-party patented media formats.\n\n",
+        )
+        include(
+            "OpenH264 (Cisco Systems) — BSD-2-Clause",
+            OPENH264_LICENSE,
+            "Bundled by Chromium when proprietary_codecs = true (media_use_openh264).\n"
+            "Upstream source: https://github.com/cisco/openh264 · https://www.openh264.org/\n"
+            "Important patent notice (per Chromium third_party/openh264/README.chromium): while the\n"
+            "OpenH264 source code is licensed under BSD-2-Clause, other license(s) may apply to compiled\n"
+            "binaries (e.g. MPEG-LA / Via LA H.264 patents). No patent license is granted or implied.\n"
+            "Host OS hardware media codecs (such as Apple VideoToolbox) remain governed by OS terms.\n\n",
+        )
         include("libtorrent-rasterbar 2.1.1 — BSD-3-Clause — https://www.libtorrent.org/",
                 "apps/browser/overlay/third_party/aegis_libtorrent/LICENSE")
         for title, name in [("libtorrent upstream complete license and component notices", "UPSTREAM_LICENSE.txt"),
