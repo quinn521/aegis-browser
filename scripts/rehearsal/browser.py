@@ -145,9 +145,12 @@ def _filtered_diagnostics(raw):
 
 
 @contextmanager
-def launch(executable, work, env, urls, diagnostics, *, headless=False, endpoint=None
-           ) -> Iterator[tuple[Pipe, subprocess.Popen[bytes]]]:
+def launch(
+    executable, work, env, urls, diagnostics, *, headless=False, endpoint=None, allow_loopback=False,
+) -> Iterator[tuple[Pipe, subprocess.Popen[bytes]]]:
     rules = "MAP * ~NOTFOUND"
+    if allow_loopback:
+        rules = f"EXCLUDE 127.0.0.1, {rules}"
     flags = []
     if endpoint:
         port, pin = endpoint

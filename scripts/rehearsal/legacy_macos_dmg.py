@@ -2,22 +2,26 @@
 
 import base64
 import hashlib
+import http.server
 import json
 import os
 import platform
 import plistlib
 import re
+import secrets
 import shutil
 import signal
+import socketserver
 import stat
-import subprocess
 import sys
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
-from browser import BrowserError, _filtered_diagnostics, launch
+from browser import BrowserError, launch
 from fixture import API_HOST, ASSET_HOST, Fixture, TransferError, now, serve, sha256
 from package import (
     APP, BUNDLE, CHROMIUM, EXECUTABLE, IMAGE_NAME, OLD_LENGTH, OLD_SHA, PRODUCT,
@@ -33,18 +37,10 @@ FILE_POLL_SECONDS = 0.25
 BAD_OBSERVE_SECONDS = 12
 PUBLISH_SECONDS = 25
 PUBLISH_STABLE_SECONDS = 2
-OFFLINE_SECONDS = 35
-
-OFFLINE_HTML = """<!doctype html><meta charset="utf-8">
-<title>Aegis offline rehearsal</title><h1>Aegis offline rehearsal</h1>
-<canvas width="32" height="32"></canvas>
-<script>
-const canvas = document.querySelector('canvas');
-const context = canvas.getContext('2d');
-context.fillStyle = 'rgb(23, 79, 146)';
-context.fillRect(0, 0, 32, 32);
-canvas.dataset.pixel = Array.from(context.getImageData(8, 8, 1, 1).data).join(',');
-</script>"""
+RENDER_SECONDS = 35
+RENDER_HEADING = "Aegis loopback rehearsal"
+RENDER_PIXEL = [23, 79, 146, 255]
+RENDER_RECEIPT_PATH = "/render-receipt"
 
 
 class PublishedDownload(NamedTuple):
@@ -289,78 +285,111 @@ def verify_download(tools, downloads, fixture, publication: PublishedDownload, e
     return saved
 
 
-def offline_stdout(tools, command, evidence, *, timeout):
-    # Regular files keep helper processes that inherit stdout/stderr from delaying the wait.
-    log = tools.work / "offline-browser.log"
-    with tempfile.TemporaryFile(dir=tools.work) as stdout, log.open("wb") as stderr:
-        process = subprocess.Popen(command, cwd=tools.work, env={**tools.env, "MAC_CHROMIUM_TMPDIR": "tmp"},
-                                   stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True)
-        evidence["main_process_pid"] = process.pid
+@contextmanager
+def serve_render(evidence):
+    nonce = secrets.token_hex(16)
+    page_path = f"/render/{nonce}"
+    expected = json.dumps({"nonce": nonce, "heading": RENDER_HEADING, "pixel": RENDER_PIXEL},
+                          separators=(",", ":")).encode("ascii")
+    html = f"""<!doctype html><meta charset="utf-8">
+<title></title><h1></h1><canvas width="32" height="32"></canvas>
+<script nonce="{nonce}">
+addEventListener('load', () => {{
+    const heading = document.querySelector('h1');
+    heading.textContent = {json.dumps(RENDER_HEADING)};
+    document.title = heading.textContent;
+    const context = document.querySelector('canvas').getContext('2d');
+    context.fillStyle = 'rgb(23, 79, 146)';
+    context.fillRect(0, 0, 32, 32);
+    const pixel = Array.from(context.getImageData(8, 8, 1, 1).data);
+    fetch({json.dumps(RENDER_RECEIPT_PATH)}, {{
+        method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{nonce: {json.dumps(nonce)}, heading: heading.textContent, pixel}}),
+    }});
+}}, {{once: true}});
+</script>""".encode("utf-8")
+    rendered = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        timeout = 2
+
+        def log_message(self, *_args):
+            pass
+
+        def matches(self, path):
+            return (self.requestline.split()[1] == path and self.headers.get_all("Host") == [host]
+                    and not any(key in self.headers for key in (
+                        "Authorization", "Proxy-Authorization", "Cookie", "Range", "Transfer-Encoding",
+                    )))
+
+        def reply(self, status, body=b""):
+            self.send_response(status)
+            self.send_header("Cache-Control", "no-store")
+            if status != 204:
+                self.send_header("Content-Length", str(len(body)))
+            if body:
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Security-Policy",
+                                 f"default-src 'none'; script-src 'nonce-{nonce}'; connect-src 'self'")
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def do_GET(self):
+            if (evidence["get_completed"] or not self.matches(page_path)
+                    or self.headers.get_all("Content-Length") not in (None, ["0"])):
+                self.reply(404)
+                return
+            self.reply(200, html)
+            evidence["get_completed"] = True
+
+        def do_POST(self):
+            if (not evidence["get_completed"] or rendered.is_set() or not self.matches(RENDER_RECEIPT_PATH)
+                    or self.headers.get_all("Origin") != [origin]
+                    or self.headers.get_all("Content-Type") != ["application/json"]
+                    or self.headers.get_all("Content-Length") != [str(len(expected))]
+                    or self.rfile.read(len(expected)) != expected):
+                self.reply(404)
+                return
+            self.reply(204)
+            evidence["js_receipt"] = {"nonce_matches": True, "heading": RENDER_HEADING, "pixel": RENDER_PIXEL}
+            rendered.set()
+
+    # Serial handling records the completed GET before handling the page's POST.
+    with socketserver.TCPServer(("127.0.0.1", 0), Handler) as server:
+        host = f"127.0.0.1:{server.server_address[1]}"
+        origin = f"http://{host}"
+        evidence.update(host=host, document_sha256=hashlib.sha256(html).hexdigest(),
+                        get_completed=False, js_receipt=None)
+        thread = threading.Thread(target=server.serve_forever, name="render-fixture")
+        thread.start()
         try:
-            process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            evidence["timed_out"] = True
+            yield origin + page_path, rendered
         finally:
-            try:
-                if process.poll() is None:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    except PermissionError:
-                        evidence["group_cleanup_denied"] = True
-                        process.kill()
-                    process.wait(timeout=3)
-            except (PermissionError, subprocess.TimeoutExpired):
-                raise RehearsalError("Offline browser did not exit after private-process cleanup") from None
-            finally:
-                evidence.update(exit_code=process.returncode, log_indicators=_filtered_diagnostics(log))
-        require(not evidence.get("group_cleanup_denied"), "Could not clean up the private offline browser group")
-        stdout.seek(0)
-        return stdout.read().decode("utf-8", errors="replace")
+            server.shutdown()
+            thread.join()
 
 
-def verify_offline(tools, install, evidence):
-    html = OFFLINE_HTML.encode("utf-8")
-    offline = tools.work / "offline.html"
-    offline.write_bytes(html)
-    attempt = {"startup_scheme": "file", "mode": "headless", "fixture_mapped": False}
-    evidence.update(offline_document_sha256=hashlib.sha256(html).hexdigest(), offline_timeout_seconds=OFFLINE_SECONDS,
-                    attempts=[attempt])
-    deadline = time.monotonic() + OFFLINE_SECONDS
+def verify_loopback(tools, install, evidence):
     launcher = (install / EXECUTABLE).resolve(strict=True)
     require(launcher == install / EXECUTABLE, "Unexpected replacement executable path")
-    command = [
-        launcher, "--headless", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
-        "--disable-component-update", "--disable-sync", "--disable-quic", "--disable-gpu", "--disable-breakpad",
-        "--disable-extensions", "--no-proxy-server", "--use-mock-keychain", "--enable-logging=stderr", "--lang=en-US",
-        f"--user-data-dir={tools.work / 'profile'}", "--host-resolver-rules=MAP * ~NOTFOUND",
-    ]
-    version_command = attempt["version_command"] = {}
-    version = offline_stdout(tools, [*command, "--version"], version_command, timeout=8).strip()
-    version_command["chromium_matches"] = bool(
-        version_command["exit_code"] == 0 and not version_command.get("timed_out")
-        and re.search(rf"(?<![.0-9]){re.escape(CHROMIUM)}(?![.0-9])", version)
-    )
-    if version_command["chromium_matches"]:
-        attempt.update(version_source="--version", runtime_product=version,
-                       runtime_chromium_matches=True, runtime_chromium=CHROMIUM)
-    else:
-        attempt["version_source"] = "Browser.getVersion"
-        version_pipe = attempt["version_pipe"] = {}
-        with launch(launcher, tools.work, tools.env, [], version_pipe, headless=True) as (pipe, _):
+    render = {}
+    attempt = {"startup_scheme": "http", "version_source": "Browser.getVersion", "loopback_render": render}
+    evidence.update(loopback_timeout_seconds=RENDER_SECONDS, attempts=[attempt])
+    with serve_render(render) as (url, rendered):
+        deadline = time.monotonic() + RENDER_SECONDS
+        with launch(launcher, tools.work, tools.env, [url], attempt, headless=True,
+                    allow_loopback=True) as (pipe, process):
             runtime_version(pipe, attempt, timeout=min(8, deadline - time.monotonic()))
-
-    remaining = deadline - time.monotonic()
-    require(remaining > 0, "Offline render budget expired before launch")
-    dom = offline_stdout(tools, [*command, "--dump-dom", offline.as_uri()], attempt, timeout=remaining)
-    require(not attempt.get("timed_out"), "Replacement headless DOM command timed out")
-    require(attempt["exit_code"] == 0, f"Replacement headless DOM command exited {attempt['exit_code']}")
-    heading, pixel = "Aegis offline rehearsal", "23,79,146,255"
-    canvas = re.search(r'<canvas\b[^>]*\sdata-pixel="([^"]*)"[^>]*>', dom)
-    require(f"<h1>{heading}</h1>" in dom and canvas and canvas[1] == pixel,
-            "Replacement headless stdout did not contain the expected offline heading and canvas pixel")
-    attempt["offline_dom"] = {"heading": heading, "pixel": pixel}
+            while True:
+                require_running(process, "Loopback rendering")
+                remaining = deadline - time.monotonic()
+                require(remaining > 0, "Timed out waiting for the loopback GET and JavaScript receipt")
+                if rendered.wait(min(FILE_POLL_SECONDS, remaining)):
+                    break
+            require_running(process, "Loopback rendering")
+            attempt["main_process_alive_after_render"] = True
 
 
 class Receipt:
@@ -464,8 +493,8 @@ def rehearse(work, receipt):
     evidence.update(downloaded_sha256=digest, mounted_payload_sha256=mounted_payload,
                     mounted_read_only=True, same_install_path=True, bundle=BUNDLE)
 
-    evidence = receipt.stage("Launch the headless replacement and verify offline DOM rendering")
-    verify_offline(tools, install, evidence)
+    evidence = receipt.stage("回环渲染")
+    verify_loopback(tools, install, evidence)
     after = read_bookmark(work)
     evidence["bookmark"] = {"before": before, "after": after, "same_profile": True, "source": "profile/Default/Bookmarks"}
     require(after == "found", "Old bookmark was missing from the private profile after replacement")
