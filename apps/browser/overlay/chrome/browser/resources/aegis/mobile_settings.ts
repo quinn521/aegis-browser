@@ -21,8 +21,8 @@ export function initializeMobileSettings(
   const groups = [
     ...(accountAvailable ? [{
       id: 'account',
-      title: text('账号与额度', 'Account and quota', '帳號與額度'),
-      hint: text('Aegis Link 套餐状态与已用/剩余流量', 'Aegis Link plan status and used/remaining traffic', 'Aegis Link 方案狀態與已用/剩餘流量'),
+      title: text('账号与网站加速', 'Account and acceleration', '帳號與網站加速'),
+      hint: text('Aegis Link 套餐额度与网站加速模式', 'Aegis Link plan quota and website acceleration mode', 'Aegis Link 方案額度與網站加速模式'),
       selectors: '#account-quota-settings',
     }] : []),
     {id: 'privacy', title: text('隐私与防护', 'Privacy and protection', '隱私與防護'),

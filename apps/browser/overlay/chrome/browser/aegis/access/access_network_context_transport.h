@@ -119,6 +119,9 @@ class AccessNetworkContextTransport
       std::string_view authorization);
   bool IsAndroidAccountConfigManaged() const;
   void EnsureAndroidAccountFenceIfNeeded();
+  void SetGlobalModeAdmittedForTesting(std::optional<bool> admitted) {
+    global_mode_admitted_for_testing_ = admitted;
+  }
 #endif
 
   // Returns the trusted runtime owner key for the partition. The Profile token
@@ -400,6 +403,9 @@ class AccessNetworkContextTransport
       const aegis_access::OwnershipKey& owner, PartitionState& state);
   static bool SamePrivatePublication(const PrivatePublication& a,
                                      const PrivatePublication& b);
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
+  static bool IsGlobalModeAdmittedForProfile(Profile* profile);
+#endif
 
   raw_ptr<Profile> profile_ = nullptr;
   std::string runtime_profile_token_;
@@ -428,6 +434,7 @@ class AccessNetworkContextTransport
   uint64_t next_retiring_client_set_id_ = 0;
   std::map<uint64_t, std::unique_ptr<PartitionState::CustomProxyClientSet>>
       retiring_client_sets_;
+  std::optional<bool> global_mode_admitted_for_testing_;
 #endif
   base::WeakPtrFactory<AccessNetworkContextTransport> weak_factory_{this};
 };

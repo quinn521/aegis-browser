@@ -375,8 +375,91 @@ void AddBypassDomainAndSubdomains(net::ProxyHostMatchingRules& rules,
     return;
   }
   rules.AddAegisExactSite(host);
-  rules.AddRuleFromString("*." + host);
-  rules.AddRuleFromString("*." + host + ".");
+  if (!GURL("https://" + host).HostIsIPAddress()) {
+    rules.AddRuleFromString("*." + host);
+    rules.AddRuleFromString("*." + host + ".");
+  }
+}
+
+void AddManualSitesWithLinkV1(net::ProxyHostMatchingRules& rules,
+                              const std::vector<std::string>& manual_sites,
+                              const std::set<std::string>& original_sites,
+                              std::string_view portal_host) {
+  if (manual_sites.empty()) {
+    return;
+  }
+  std::set<std::string> direct_domains;
+  for (const std::string& site : original_sites) {
+    if (IsRegistrableAutomaticDomain(site)) {
+      direct_domains.insert(site);
+    }
+  }
+  if (!portal_host.empty() && IsRegistrableAutomaticDomain(portal_host)) {
+    direct_domains.emplace(portal_host);
+  }
+  const GURL exact_portal(AEGIS_LINK_PORTAL_ORIGIN);
+  if (exact_portal.is_valid() && exact_portal.has_host() &&
+      IsRegistrableAutomaticDomain(exact_portal.host())) {
+    direct_domains.emplace(exact_portal.host());
+  }
+  for (const char* region_host : {"ip.gcsa.com", "ip.erjinyi.com"}) {
+    if (IsRegistrableAutomaticDomain(region_host)) {
+      direct_domains.emplace(region_host);
+    }
+  }
+
+  std::vector<std::string> link_proxy_domains;
+  std::vector<std::string> fallback_sites;
+  for (const std::string& site : manual_sites) {
+    if (IsRegistrableAutomaticDomain(site) &&
+        !direct_domains.contains(site)) {
+      link_proxy_domains.push_back(site);
+    } else {
+      fallback_sites.push_back(site);
+    }
+  }
+
+  if (!link_proxy_domains.empty()) {
+    const std::string effective_portal =
+        portal_host.empty() ? std::string("aegis.invalid")
+                            : std::string(portal_host);
+    std::vector<std::string> entries;
+    entries.reserve(direct_domains.size() + link_proxy_domains.size());
+    for (const std::string& direct : direct_domains) {
+      entries.push_back("-" + direct);
+    }
+    for (const std::string& proxied : link_proxy_domains) {
+      entries.push_back("+" + proxied);
+    }
+    std::sort(entries.begin(), entries.end());
+    entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
+
+    // LinkDomainRule caps each rule at 20,000 entries and 513 KiB.
+    static constexpr size_t kMaxLinkEntries = 20000;
+    static constexpr size_t kMaxLinkBytes = 512 * 1024;
+    bool serialized_ok = entries.size() <= kMaxLinkEntries;
+    std::string serialized;
+    if (serialized_ok) {
+      serialized = "<aegis-link-v1:" + effective_portal + "|";
+      for (const std::string& entry : entries) {
+        if (serialized.size() + entry.size() + 2 > kMaxLinkBytes) {
+          serialized_ok = false;
+          break;
+        }
+        serialized += entry;
+        serialized.push_back('|');
+      }
+      serialized.push_back('>');
+    }
+    if (!serialized_ok || !rules.AddRuleFromString(serialized)) {
+      fallback_sites.insert(fallback_sites.end(), link_proxy_domains.begin(),
+                            link_proxy_domains.end());
+    }
+  }
+
+  for (const std::string& site : fallback_sites) {
+    AddBypassDomainAndSubdomains(rules, site);
+  }
 }
 #endif
 
@@ -887,6 +970,18 @@ void AccessNetworkContextTransport::ClearOrFenceAccountLoopbackWithAck(
 }
 
 // static
+bool AccessNetworkContextTransport::IsGlobalModeAdmittedForProfile(
+    Profile* profile) {
+  if (auto* transport =
+          profile ? AccessNetworkContextTransport::Get(profile) : nullptr) {
+    if (transport->global_mode_admitted_for_testing_.has_value()) {
+      return *transport->global_mode_admitted_for_testing_;
+    }
+  }
+  return CanUseGlobalAccelerationModeForCurrentBuild();
+}
+
+// static
 bool AccessNetworkContextTransport::ProfileNeedsStartupAccountSessionRestore(
     Profile* profile) {
   if (!profile || !aegis::IsAegisProfileSupported(profile) ||
@@ -902,11 +997,17 @@ bool AccessNetworkContextTransport::ProfileNeedsStartupAccountSessionRestore(
     return false;
   }
   if (prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)) {
-    const auto mode = aegis_access::ParseWebsiteAccelerationMode(
+    const auto parsed_mode = aegis_access::ParseWebsiteAccelerationMode(
         prefs->GetString(aegis::prefs::kWebsiteAccelerationMode));
-    if (mode == aegis_access::WebsiteAccelerationMode::kAutomatic ||
-        mode == aegis_access::WebsiteAccelerationMode::kGlobal) {
-      return true;
+    if (parsed_mode.has_value()) {
+      const auto effective_mode = aegis_access::EffectiveWebsiteAccelerationMode(
+          *parsed_mode, profile->IsOffTheRecord(),
+          CanUseAccountAccelerationForCurrentBuild(),
+          IsGlobalModeAdmittedForProfile(profile));
+      if (effective_mode == aegis_access::WebsiteAccelerationMode::kAutomatic ||
+          effective_mode == aegis_access::WebsiteAccelerationMode::kGlobal) {
+        return true;
+      }
     }
   }
   if (prefs->FindPreference(aegis::link::kEmail) &&
@@ -928,12 +1029,16 @@ bool AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
   if (!prefs || IsEnterpriseProxyManaged(prefs)) {
     return false;
   }
-  const auto mode =
+  const auto configured_mode =
       prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)
           ? aegis_access::ParseWebsiteAccelerationMode(
                 prefs->GetString(aegis::prefs::kWebsiteAccelerationMode))
                 .value_or(aegis_access::WebsiteAccelerationMode::kManual)
           : aegis_access::WebsiteAccelerationMode::kManual;
+  const auto mode = aegis_access::EffectiveWebsiteAccelerationMode(
+      configured_mode, profile->IsOffTheRecord(),
+      CanUseAccountAccelerationForCurrentBuild(),
+      IsGlobalModeAdmittedForProfile(profile));
   if (mode == aegis_access::WebsiteAccelerationMode::kGlobal) {
     return true;
   }
@@ -961,12 +1066,16 @@ AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
     return nullptr;
   }
   const auto* prefs = profile->GetPrefs();
-  const auto mode =
+  const auto configured_mode =
       prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)
           ? aegis_access::ParseWebsiteAccelerationMode(
                 prefs->GetString(aegis::prefs::kWebsiteAccelerationMode))
                 .value_or(aegis_access::WebsiteAccelerationMode::kManual)
           : aegis_access::WebsiteAccelerationMode::kManual;
+  const auto mode = aegis_access::EffectiveWebsiteAccelerationMode(
+      configured_mode, profile->IsOffTheRecord(),
+      CanUseAccountAccelerationForCurrentBuild(),
+      IsGlobalModeAdmittedForProfile(profile));
   const bool ready_endpoint = port > 1 && !authorization.empty();
   const uint16_t target_port = ready_endpoint ? port : 1;
   const std::string auth_header =
@@ -993,9 +1102,8 @@ AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
       return nullptr;
     }
     config->rules.reverse_bypass = true;
-    for (const std::string& site : manual_sites) {
-      config->rules.bypass_rules.AddAegisExactSite(site);
-    }
+    AddManualSitesWithLinkV1(config->rules.bypass_rules, manual_sites,
+                             original_sites, portal_host);
     return config;
   }
 
@@ -1012,9 +1120,8 @@ AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
       }
     }
     // Layer 5 per-site service choices override Layer 8 automatic direct rules.
-    for (const std::string& site : manual_sites) {
-      config->rules.bypass_rules.AddAegisExactSite(site);
-    }
+    AddManualSitesWithLinkV1(config->rules.bypass_rules, manual_sites,
+                             original_sites, portal_host);
     return config;
   }
 

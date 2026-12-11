@@ -18,10 +18,15 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/supports_user_data.h"
 #include "base/timer/timer.h"
+#include "build/build_config.h"
 #include "chrome/browser/aegis/access/access_browser_request_adapter.h"
 #include "chrome/browser/aegis/access/access_build_channel.h"
 #include "chrome/browser/aegis/access/access_navigation_retry_tab_helper.h"
 #include "chrome/browser/aegis/access/access_site_proxy_bubble_controller.h"
+#if BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
+#include "chrome/browser/android/tab_android.h"
+#endif
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/aegis/access/access_strict_site_proxy_mac.h"
 #endif
@@ -1684,13 +1689,35 @@ void AccessProxyingURLLoaderFactory::MaybeProxyNavigation(
           << " frame=" << !!frame
           << " primary_main=" << (frame && frame->IsInPrimaryMainFrame());
   if (frame && frame->IsInPrimaryMainFrame() && navigation_id > 0) {
-    AccessNavigationRetryTabHelper::ObservePendingNavigation(
-        content::WebContents::FromRenderFrameHost(frame), navigation_id);
-    auto* helper = AccessNavigationRetryTabHelper::FromWebContents(
-        content::WebContents::FromRenderFrameHost(frame));
+    content::WebContents* contents =
+        content::WebContents::FromRenderFrameHost(frame);
+    AccessNavigationRetryTabHelper::ObservePendingNavigation(contents,
+                                                             navigation_id);
+#if BUILDFLAG(IS_ANDROID)
+    if (auto* helper =
+            AccessNavigationRetryTabHelper::FromWebContents(contents)) {
+      TabAndroid* tab =
+          contents ? TabAndroid::FromWebContents(contents) : nullptr;
+      const bool is_custom_tab = tab && tab->IsCustomTab();
+      if (!is_custom_tab && profile && !profile->IsOffTheRecord() &&
+          profile->IsRegularProfile()) {
+        if (auto* controller =
+                AccessWebsiteAccelerationController::GetOrCreate(profile)) {
+          helper->SetProxyRetryHandler(
+              controller->GetFailedNavigationRetryHandler());
+        } else {
+          helper->SetProxyRetryHandler({});
+        }
+      } else {
+        helper->SetProxyRetryHandler({});
+      }
+    }
+#else
+    auto* helper = AccessNavigationRetryTabHelper::FromWebContents(contents);
     if (auto* controller = AccessSiteProxyBubbleController::GetOrCreate(profile)) {
       helper->SetProxyRetryHandler(controller->GetFailedNavigationRetryHandler());
     }
+#endif
   }
 
   std::optional<aegis_access::BrowserOwnedRequestMetadata> metadata =
@@ -1701,8 +1728,12 @@ void AccessProxyingURLLoaderFactory::MaybeProxyNavigation(
     CloseUnattributedFactoryForProtectedPage(frame, factory_builder);
     return;
   }
+#if BUILDFLAG(IS_ANDROID)
+  AccessWebsiteAccelerationController::GetOrCreate(profile);
+#else
   if (auto* controller = AccessSiteProxyBubbleController::GetOrCreate(profile))
     controller->EnsureProfileRestored(metadata->owner);
+#endif
 
   BrowserContextData::StartProxying(
       profile, frame->GetFrameTreeNodeId(), navigation_id, std::nullopt,

@@ -777,3 +777,111 @@ test("native proxy settings use the shell's sign-in action and recheck a stale q
   assert.equal(root.hidden, false);
   assert.equal(fields.get("plan").textContent, "Checking sign-in status…");
 });
+
+test("Android 设置账号卡片：无 proxyNodes 且会话未返回时立即展示网站加速并在 Beta 隐藏全局模式", async (t) => {
+  const fields = new Map([
+    "signedOut", "directTitle", "directHint", "summary", "identity",
+    "planStatus", "plan", "quotaRows", "usedLabel", "usedValue",
+    "remainingLabel", "remainingValue", "accountActions", "signOut", "login",
+    "websiteAcceleration", "accelMode", "accelModeLabel", "accelState",
+    "accelSwitchManual", "accelHint",
+  ].map((id) => [id, { dataset: {}, textContent: "", hidden: id === "websiteAcceleration" }]));
+  const modes = fields.get("accelMode");
+  modes.options = [];
+  modes.replaceChildren = (...options) => {
+    modes.options = options;
+    modes.value = options[0]?.value ?? "";
+  };
+  const requests = [];
+  const root = {
+    hidden: false,
+    querySelector: (selector) => fields.get(selector.slice(1)) ?? null,
+  };
+  globalThis.document = { addEventListener() {}, hidden: false };
+  globalThis.Option = class {
+    constructor(text, value) {
+      Object.assign(this, { text, value, disabled: false });
+    }
+  };
+  const lifecycle = new AbortController();
+  t.after(() => {
+    lifecycle.abort();
+    delete globalThis.document;
+    delete globalThis.Option;
+  });
+
+  initializeAccountQuotaCard(root, lifecycle.signal, (action, input = {}) => {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    requests.push({ action, input, resolve, reject });
+    return promise;
+  }, "zh-CN");
+
+  // 初始化阶段（无 proxyNodes）即刻展示 websiteAcceleration 面板。
+  assert.equal(fields.get("websiteAcceleration").hidden, false);
+  const initialAccel = requests.find((r) => r.action === "websiteAcceleration");
+  assert.ok(initialAccel);
+  requests.splice(requests.indexOf(initialAccel), 1);
+  initialAccel.resolve({
+    account: "",
+    mode: "global",
+    automaticSupported: false,
+    globalModeAdmitted: true,
+    devAlphaExtensions: true,
+    status: "signed_out",
+    failClosed: true,
+    offerSwitchToManual: true,
+    skippedUnsafeReload: false,
+  });
+  await Promise.resolve();
+  assert.deepEqual(modes.options.map((o) => o.value), ["manual", "auto", "global"]);
+  assert.equal(modes.options[1].disabled, true);
+  assert.equal(fields.get("accelSwitchManual").hidden, false);
+
+  // Beta 渠道 globalModeAdmitted=false：隐藏全局选项，保留手动，并禁用未开放的自动选项。
+  const sessionReq = requests.find((r) => r.action === "session");
+  assert.ok(sessionReq);
+  requests.splice(requests.indexOf(sessionReq), 1);
+  sessionReq.reject("network");
+  await Promise.resolve();
+  assert.equal(fields.get("websiteAcceleration").hidden, false);
+
+  // session 失败后 showWebsiteAccel(true) 触发的轮询回包先放行，面板保持可见。
+  const recoveryPoll = requests.find((r) => r.action === "websiteAcceleration");
+  assert.ok(recoveryPoll);
+  requests.splice(requests.indexOf(recoveryPoll), 1);
+  recoveryPoll.resolve({
+    account: "",
+    mode: "global",
+    automaticSupported: false,
+    globalModeAdmitted: true,
+    devAlphaExtensions: true,
+    status: "signed_out",
+    failClosed: true,
+    offerSwitchToManual: true,
+    skippedUnsafeReload: false,
+  });
+  await Promise.resolve();
+  assert.equal(fields.get("accelSwitchManual").hidden, false);
+
+  // 切回 Beta 状态刷新验证隐藏 global。
+  fields.get("accelSwitchManual").onclick();
+  const betaAccel = requests.find((r) => r.action === "websiteAcceleration");
+  assert.ok(betaAccel);
+  assert.deepEqual(betaAccel.input, { switchToManual: true });
+  requests.splice(requests.indexOf(betaAccel), 1);
+  betaAccel.resolve({
+    account: "",
+    mode: "manual",
+    automaticSupported: false,
+    globalModeAdmitted: false,
+    devAlphaExtensions: false,
+    status: "manual",
+    failClosed: false,
+    offerSwitchToManual: false,
+    skippedUnsafeReload: false,
+  });
+  await Promise.resolve();
+  assert.deepEqual(modes.options.map((o) => o.value), ["manual", "auto"]);
+  assert.equal(modes.options[1].disabled, true);
+  assert.equal(fields.get("accelSwitchManual").hidden, true);
+});

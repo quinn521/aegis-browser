@@ -674,8 +674,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
   );
   const hasProxyNodes = Boolean(el("proxyMode") && el("proxyNodes"));
   const hasWebsiteAccelPanel = Boolean(el("websiteAcceleration"));
-  const isMacPlatform = Boolean(globalThis.navigator?.platform?.startsWith("Mac"));
-  const signedOutWebsiteAccel = hasWebsiteAccelPanel && isMacPlatform;
+  const signedOutWebsiteAccel = hasWebsiteAccelPanel && !hasProxyNodes;
   const show = hasProxyNodes
     ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
     : () => {};
@@ -872,8 +871,10 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
         setSigninRequired?.(false);
         root.hidden = false;
         // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到占位行或节点控件。
+        // 网站加速模式依赖本地控制器状态，断网或门户不可达时仍需显示面板以便用户切回手动。
         if (!verified) clear();
         else setQuota(undefined, true);
+        showWebsiteAccel(signedOutWebsiteAccel);
         planStatus.textContent = "";
         plan.textContent = verified
           ? text(
@@ -906,5 +907,6 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
   }, {once: true});
   document.addEventListener("visibilitychange", () => recheckSession(0), {signal});
   plan.textContent = checking;
+  if (signedOutWebsiteAccel) showWebsiteAccel(true);
   return refresh();
 }

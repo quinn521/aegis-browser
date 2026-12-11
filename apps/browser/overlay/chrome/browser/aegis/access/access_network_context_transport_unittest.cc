@@ -11,7 +11,12 @@
 
 #include "base/test/task_environment.h"
 #include "base/time/time.h"
+#include "base/values.h"
+#include "build/build_config.h"
+#include "chrome/browser/aegis/access/access_build_channel.h"
+#include "chrome/common/aegis/pref_names.h"
 #include "chrome/test/base/testing_profile.h"
+#include "components/prefs/pref_service.h"
 #include "content/public/test/browser_task_environment.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "net/base/network_anonymization_key.h"
@@ -790,6 +795,95 @@ TEST_F(AccessNetworkContextTransportTest, RejectsNonCanonicalHostSelection) {
   EXPECT_FALSE(transport_->PublishProxySelection(
       partition, {"127.0.0.1."}, endpoint));
 }
+
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
+TEST_F(AccessNetworkContextTransportTest,
+       AndroidLinkV1ManualRoutingAndBetaGlobalDowngrade) {
+  if (!CanUseAccountAccelerationForCurrentBuild()) {
+    GTEST_SKIP() << "Account acceleration is disabled on Release/Stable.";
+  }
+  auto* prefs = profile_->GetPrefs();
+  ASSERT_TRUE(prefs);
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "global");
+
+  // DEV / Alpha allows persisted Global mode.
+  transport_->SetGlobalModeAdmittedForTesting(true);
+  EXPECT_TRUE(
+      AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
+          profile_.get()));
+  EXPECT_TRUE(
+      AccessNetworkContextTransport::ProfileNeedsStartupAccountSessionRestore(
+          profile_.get()));
+  auto global_cfg = AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
+      profile_.get(), kProxyPort, "Basic dXNlcjpwYXNz");
+  ASSERT_TRUE(global_cfg);
+  EXPECT_FALSE(global_cfg->rules.reverse_bypass);
+
+  // Beta downgrades persisted Global mode to Manual (no sites -> direct/null).
+  transport_->SetGlobalModeAdmittedForTesting(false);
+  EXPECT_FALSE(
+      AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
+          profile_.get()));
+  EXPECT_FALSE(
+      AccessNetworkContextTransport::ProfileNeedsStartupAccountSessionRestore(
+          profile_.get()));
+  EXPECT_FALSE(AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
+      profile_.get(), kProxyPort, "Basic dXNlcjpwYXNz"));
+
+  // With manual sites under Beta + persisted "global", only manual sites +
+  // subdomains match via <aegis-link-v1:...>, while original sites stay direct.
+  {
+    base::ListValue manual_sites;
+    manual_sites.Append("example.com");
+    manual_sites.Append("keep.example");
+    manual_sites.Append("192.0.2.10");
+    prefs->SetList(aegis::prefs::kWebsiteAcceleratedSites,
+                   std::move(manual_sites));
+  }
+  {
+    base::ListValue original_sites;
+    original_sites.Append("sub.example.com");
+    prefs->SetList(aegis::prefs::kWebsiteOriginalConnectionSites,
+                   std::move(original_sites));
+  }
+
+  EXPECT_TRUE(
+      AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
+          profile_.get()));
+  auto downgraded_cfg =
+      AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
+          profile_.get(), kProxyPort, "Basic dXNlcjpwYXNz");
+  ASSERT_TRUE(downgraded_cfg);
+  EXPECT_TRUE(downgraded_cfg->rules.reverse_bypass);
+  EXPECT_NE(downgraded_cfg->rules.bypass_rules.ToString().find("<aegis-link-v1:"),
+            std::string::npos);
+
+  net::ProxyInfo proxied;
+  downgraded_cfg->rules.Apply(GURL("https://www.example.com/"), &proxied);
+  EXPECT_FALSE(proxied.is_direct());
+
+  net::ProxyInfo orig_override;
+  downgraded_cfg->rules.Apply(GURL("https://sub.example.com/"), &orig_override);
+  EXPECT_TRUE(orig_override.is_direct());
+
+  net::ProxyInfo fallback_domain;
+  downgraded_cfg->rules.Apply(GURL("https://www.keep.example/"),
+                              &fallback_domain);
+  EXPECT_FALSE(fallback_domain.is_direct());
+
+  net::ProxyInfo fallback_ip;
+  downgraded_cfg->rules.Apply(GURL("https://192.0.2.10/"), &fallback_ip);
+  EXPECT_FALSE(fallback_ip.is_direct());
+
+  net::ProxyInfo region_probe;
+  downgraded_cfg->rules.Apply(GURL("https://ip.gcsa.com/"), &region_probe);
+  EXPECT_TRUE(region_probe.is_direct());
+
+  net::ProxyInfo unrelated;
+  downgraded_cfg->rules.Apply(GURL("https://other.org/"), &unrelated);
+  EXPECT_TRUE(unrelated.is_direct());
+}
+#endif
 
 }  // namespace
 }  // namespace aegis::access

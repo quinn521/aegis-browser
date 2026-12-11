@@ -25,6 +25,7 @@
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "chrome/browser/aegis/access/access_site_intent.h"
 #include "components/aegis_access/access_automatic_rule_engine.h"
 #include "components/aegis_access/access_website_acceleration_mode.h"
@@ -65,6 +66,8 @@ struct WebsiteAccelerationSiteSnapshot {
   bool partition_config_acknowledged = true;
   bool skipped_unsafe_reload = false;
   bool automatic_supported = true;
+  bool site_accelerated_effectively = false;
+  std::string account_service_status;
 
   friend bool operator==(const WebsiteAccelerationSiteSnapshot& a,
                          const WebsiteAccelerationSiteSnapshot& b) {
@@ -92,7 +95,9 @@ struct WebsiteAccelerationSiteSnapshot {
            a.offer_switch_to_manual == b.offer_switch_to_manual &&
            a.partition_config_acknowledged == b.partition_config_acknowledged &&
            a.skipped_unsafe_reload == b.skipped_unsafe_reload &&
-           a.automatic_supported == b.automatic_supported;
+           a.automatic_supported == b.automatic_supported &&
+           a.site_accelerated_effectively == b.site_accelerated_effectively &&
+           a.account_service_status == b.account_service_status;
   }
 };
 
@@ -182,6 +187,16 @@ class AccessWebsiteAccelerationController
 
   std::vector<std::string> OriginalConnectionSites() const;
   bool IsOriginalConnectionSite(const AccessSiteHost& host) const;
+#if BUILDFLAG(IS_ANDROID)
+  std::vector<std::string> AcceleratedSites() const;
+  bool IsAcceleratedSite(const AccessSiteHost& host) const;
+  void RequestFailedNavigationProxy(const GURL& original_url,
+                                    base::OnceCallback<void(bool)> completion);
+  base::RepeatingCallback<void(const GURL&, base::OnceCallback<void(bool)>)>
+  GetFailedNavigationRetryHandler();
+#endif
+  base::CallbackListSubscription AddStateObserver(
+      base::RepeatingClosure observer);
 
   WebsiteAccelerationSiteSnapshot SnapshotForCommittedUrl(
       const GURL& committed_url) const;
@@ -223,7 +238,17 @@ class AccessWebsiteAccelerationController
   void ReloadSafeTabsAfterModeChange();
   void SaveRegularOriginalConnectionSites(const std::set<std::string>& sites);
   std::set<std::string> ReadOriginalConnectionSiteSet() const;
+#if BUILDFLAG(IS_ANDROID)
+  void SaveRegularAcceleratedSites(const std::set<std::string>& sites);
+  std::set<std::string> ReadAcceleratedSiteSet() const;
+  void OnFailedNavigationRetrySettled(
+      AccessSiteHost host,
+      aegis_access::WebsiteSiteRouteChoice previous_choice,
+      base::OnceCallback<void(bool)> completion,
+      bool ready);
+#endif
   void PurgeAccountSiteOverrides();
+  void NotifyStateObservers();
 
   void StartAutomaticRegionLookupIfNeeded(bool force);
   void OnRegionHttpCompleted(uint64_t attempt, std::optional<std::string> body);
@@ -283,13 +308,22 @@ class AccessWebsiteAccelerationController
   base::TimeTicks region_backoff_until_;
   base::OneShotTimer region_expiry_timer_;
 
+#if BUILDFLAG(IS_ANDROID)
+  bool automatic_supported_ = false;
+#else
   bool automatic_supported_ = true;
+#endif
   bool updating_prefs_internally_ = false;
   bool partition_config_acknowledged_ = true;
+#if BUILDFLAG(IS_ANDROID)
+  bool partition_reconcile_in_flight_ = false;
+  bool pending_global_ready_reload_ = false;
+#endif
   bool has_active_partition_config_ = false;
   bool skipped_unsafe_reload_ = false;
   uint64_t partition_publication_id_ = 0;
   uint64_t state_revision_ = 0;
+  base::RepeatingClosureList state_observers_;
 
   base::WeakPtrFactory<AccessWebsiteAccelerationController> weak_factory_{this};
 };

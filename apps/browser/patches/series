@@ -687,3 +687,5 @@
 0687-fix-access-live-portal-directional-quota.patch
 0688-fix-macos-rfh-policy-container-before-must-block.patch
 0689-fix-macos-startup-account-session-restore.patch
+0690-feat-access-android-a3-isolation-and-error-retry.patch
+0691-feat-access-android-a3-site-controls-and-webui.patch

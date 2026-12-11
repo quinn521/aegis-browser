@@ -304,9 +304,12 @@ source_set("aegis") {
       "//ui/message_center/public/cpp",
     ]
   } else {
+    public_deps += [
+      "//chrome/browser/aegis/access:access_account_node_source",
+      "//chrome/browser/aegis/access:access_website_acceleration_controller",
+    ]
     deps += [
       "//chrome/android:chrome_jni_headers",
-      "//chrome/browser/aegis/access:access_account_node_source",
       "//chrome/browser/aegis/access:access_network_context_transport",
     ]
   }
