@@ -4,23 +4,25 @@
 
 #include "base/functional/bind.h"
 #include "base/json/json_reader.h"
-#include "base/json/json_writer.h"
 #include "base/strings/utf_string_conversions.h"
-#include "chrome/browser/history/history_service_factory.h"
+#include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/ui/webui/aegis/link_background_sync.h"
 #include "chrome/browser/ui/webui/aegis/link_browser_login.h"
-#include "chrome/browser/ui/webui/aegis/link_collections.h"
-#include "chrome/browser/ui/webui/aegis/link_first_run_choice.h"
-#include "chrome/browser/ui/webui/aegis/link_history.h"
 #include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
-#include "chrome/browser/ui/webui/aegis/link_profile_data.h"
 #include "chrome/browser/ui/webui/aegis/link_session.h"
-#include "chrome/browser/ui/webui/aegis/link_signout_dialog.h"
-#include "chrome/browser/ui/webui/aegis/link_signout_extensions.h"
+#if !BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/history/history_service_factory.h"  // nogncheck
+#include "chrome/browser/ui/webui/aegis/link_background_sync.h"  // nogncheck
+#include "chrome/browser/ui/webui/aegis/link_collections.h"  // nogncheck
+#include "chrome/browser/ui/webui/aegis/link_first_run_choice.h"  // nogncheck
+#include "chrome/browser/ui/webui/aegis/link_history.h"  // nogncheck
+#include "chrome/browser/ui/webui/aegis/link_profile_data.h"  // nogncheck
+#include "chrome/browser/ui/webui/aegis/link_signout_dialog.h"  // nogncheck
+#include "chrome/browser/ui/webui/aegis/link_signout_extensions.h"  // nogncheck
+#include "components/history/core/browser/history_service.h"  // nogncheck
+#include "components/history/core/common/pref_names.h"  // nogncheck
+#endif
 #include "chrome/common/aegis/link_account.h"
-#include "components/history/core/browser/history_service.h"
-#include "components/history/core/common/pref_names.h"
 #include "components/prefs/pref_service.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/storage_partition.h"
@@ -30,15 +32,17 @@
 #include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/cpp/simple_url_loader.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
+#include "url/gurl.h"
 #include "url/origin.h"
-#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
-#include "chrome/browser/ui/webui/aegis/link_account_core.h"
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID) || \
+    (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
+#include "chrome/browser/ui/webui/aegis/link_account_core.h"  // nogncheck
 #endif
 #if BUILDFLAG(IS_MAC)
-#include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
+#include "chrome/browser/aegis/access/access_website_acceleration_controller.h"  // nogncheck
 #endif
 #if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
-#include "chrome/browser/ui/webui/aegis/link_subscription.h"
+#include "chrome/browser/ui/webui/aegis/link_subscription.h"  // nogncheck
 #endif
 
 namespace {
@@ -55,7 +59,8 @@ std::string Field(const base::DictValue& dict, std::string_view key) {
 
 // static
 bool LinkAccountHandler::IsQuotaPageAvailable(Profile* profile) {
-#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID) || \
+    (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
   return aegis::link::IsAccountAccelerationAdmitted(profile);
 #else
   (void)profile;
@@ -72,8 +77,12 @@ void LinkAccountHandler::RegisterMessages() {
 }
 void LinkAccountHandler::OnJavascriptDisallowed() {
   weak_.InvalidateWeakPtrs();
+#if !BUILDFLAG(IS_ANDROID)
   history_tasks_.TryCancelAll();
+#endif
   request_.reset();
+  active_page_ = GURL();
+  pending_callback_.clear();
   csrf_.clear();
   user_id_.clear();
 }
@@ -82,20 +91,84 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
   Profile* profile = Profile::FromWebUI(web_ui());
   const auto page = contents->GetLastCommittedURL().GetWithoutRef();
   if (!profile->IsRegularProfile() || profile->IsOffTheRecord() ||
-      (page != GURL(aegis::link::kPage) &&
-       page != GURL(aegis::link::kProxyPage) &&
-       page != GURL(aegis::link::kPortalProfilePage) &&
-       page != GURL(aegis::link::kSignoutPage)) ||
       args.size() != 3 || !args[0].is_string() || !args[1].is_string() ||
       !args[2].is_dict()) {
     return;
   }
+#if BUILDFLAG(IS_ANDROID)
+  if (page != GURL(aegis::link::kAndroidSettingsPage)) {
+    return;
+  }
+#endif
   AllowJavascript();
+  if (active_page_ != page) {
+    // 用户可以在账号和代理之间直接切换。结清旧请求，让新页面立即重新核验会话。
+    if (request_) {
+      request_.reset();
+      RejectJavascriptCallback(base::Value(std::move(pending_callback_)),
+                               base::Value("unavailable"));
+    }
+    user_id_.clear();
+    csrf_.clear();
+    active_page_ = page;
+  }
   const auto& callback = args[0];
   const auto& action = args[1].GetString();
   const auto& input = args[2].GetDict();
-  // 仅精确的代理/额度设置路由可查询会话与套餐；macOS 屏蔽前端节点列表与手动切节点。
+#if BUILDFLAG(IS_ANDROID)
+  if (!IsQuotaPageAvailable(profile)) {
+    RejectJavascriptCallback(callback, base::Value("unavailable"));
+    return;
+  }
+  if (action == "login") {
+    StartLogin(callback);
+    return;
+  }
+  if (request_) {
+    RejectJavascriptCallback(callback, base::Value("busy"));
+    return;
+  }
+  if (action == "session") {
+    Fetch(callback.GetString(), action, "/api/v1/auth/session", input);
+    return;
+  }
+  if (action == "subscription" && !user_id_.empty() &&
+      Field(input, "account") == user_id_) {
+    Fetch(callback.GetString(), action, "/api/v1/me/subscription", input);
+    return;
+  }
+  if (action == "logout" && !user_id_.empty() && !csrf_.empty() &&
+      Field(input, "account") == user_id_) {
+    Fetch(callback.GetString(), action, "/api/v1/auth/logout", input);
+    return;
+  }
+  RejectJavascriptCallback(callback, base::Value("unavailable"));
+#else
+  const bool settings_account = page == GURL(aegis::link::kSettingsPage);
+  if (!settings_account && page != GURL(aegis::link::kPage) &&
+      page != GURL(aegis::link::kProxyPage) &&
+      page != GURL(aegis::link::kPortalProfilePage) &&
+      page != GURL(aegis::link::kSignoutPage)) {
+    RejectJavascriptCallback(callback, base::Value("unavailable"));
+    return;
+  }
+  // 原生设置路由仅承载前台账号表单。后台完成、专用退出窗和门户跳转各有自己的入口。
+  if (settings_account && action != "session" && action != "login" &&
+      action != "requestSync" && action != "openSignout" && action != "key" &&
+      action != "profile" && action != "read" && action != "write") {
+    RejectJavascriptCallback(callback, base::Value("unavailable"));
+    return;
+  }
+  // 代理详情只获得显式登录及代理相关操作权限，设置中心的其他路由不取得账号权限。
   if (page == GURL(aegis::link::kProxyPage)) {
+    if (!IsQuotaPageAvailable(profile)) {
+      RejectJavascriptCallback(callback, base::Value("unavailable"));
+      return;
+    }
+    if (action == "login") {
+      StartLogin(callback);
+      return;
+    }
 #if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
     if (action == "proxy") {
       ResolveJavascriptCallback(callback,
@@ -104,7 +177,7 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
     }
 #endif
 #if BUILDFLAG(IS_MAC)
-    if (IsQuotaPageAvailable(profile) && action == "websiteAcceleration") {
+    if (action == "websiteAcceleration") {
       auto* accel =
           aegis::access::AccessWebsiteAccelerationController::GetOrCreate(
               profile);
@@ -116,19 +189,15 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
       return;
     }
 #endif
-#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
-    if (IsQuotaPageAvailable(profile)) {
-      if (!request_ && action == "session") {
-        Fetch(callback.GetString(), action, "/api/v1/auth/session", input);
-        return;
-      }
-      if (!request_ && action == "subscription" && !user_id_.empty() &&
-          Field(input, "account") == user_id_) {
-        Fetch(callback.GetString(), action, "/api/v1/me/subscription", input);
-        return;
-      }
+    if (!request_ && action == "session") {
+      Fetch(callback.GetString(), action, "/api/v1/auth/session", input);
+      return;
     }
-#endif
+    if (!request_ && action == "subscription" && !user_id_.empty() &&
+        Field(input, "account") == user_id_) {
+      Fetch(callback.GetString(), action, "/api/v1/me/subscription", input);
+      return;
+    }
     RejectJavascriptCallback(callback, base::Value("unavailable"));
     return;
   }
@@ -163,11 +232,13 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
         base::Value(aegis::link::FirstRunChoice::From(contents) != nullptr));
     return;
   }
-  if (action == "login" || action == "skip") {
+  if (action == "login") {
+    StartLogin(callback);
+    return;
+  }
+  if (action == "skip") {
     ResolveJavascriptCallback(callback, base::Value(true));
-    if (action == "login") {
-      aegis::link::BeginBrowserLogin(contents);
-    } else if (auto* decision = aegis::link::FirstRunChoice::From(contents)) {
+    if (auto* decision = aegis::link::FirstRunChoice::From(contents)) {
       decision->Complete();
     }
     return;
@@ -186,7 +257,8 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
     const auto& url = contents->GetLastCommittedURL();
     const auto epoch = Field(input, "epoch");
     // 只有显示当前账号的设置标签可发起，首启页和隐藏的自动同步页都不能打开弹窗。
-    if (page != GURL(aegis::link::kPage) || url == GURL(aegis::link::kBackgroundPage) ||
+    if ((!settings_account && page != GURL(aegis::link::kPage)) ||
+        url == GURL(aegis::link::kBackgroundPage) ||
         aegis::link::FirstRunChoice::From(contents) || user_id_.empty() ||
         Field(input, "account") != user_id_ || epoch.empty()) {
       RejectJavascriptCallback(callback, base::Value("account"));
@@ -271,7 +343,7 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
       history->QueryHistory(
           u"", options,
           base::BindOnce(&LinkAccountHandler::HistoryReady, weak_.GetWeakPtr(),
-                         callback.GetString(), user_id_, input.Clone()),
+                         callback.GetString(), page, user_id_, input.Clone()),
           &history_tasks_);
       return;
     }
@@ -289,13 +361,20 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
   } else {
     RejectJavascriptCallback(callback, base::Value("invalid"));
   }
+#endif
 }
 
+#if !BUILDFLAG(IS_ANDROID)
 void LinkAccountHandler::HistoryReady(std::string callback,
+                                      GURL source_page,
                                       std::string account,
                                       base::DictValue input,
                                       history::QueryResults rows) {
   const base::Value id(callback);
+  if (web_ui()->GetWebContents()->GetLastCommittedURL().GetWithoutRef() != source_page) {
+    RejectJavascriptCallback(id, base::Value("unavailable"));
+    return;
+  }
   // 账号必须仍然有效，查询也必须到达历史起点。不完整的结果不得参与合并或写回。
   if (account != user_id_ || !rows.reached_beginning()) {
     RejectJavascriptCallback(
@@ -309,6 +388,7 @@ void LinkAccountHandler::HistoryReady(std::string callback,
   else
     RejectJavascriptCallback(id, base::Value(result.error()));
 }
+#endif
 
 void LinkAccountHandler::Fetch(std::string callback,
                                std::string action,
@@ -321,13 +401,15 @@ void LinkAccountHandler::Fetch(std::string callback,
     request->headers.SetHeader("X-Aegis-Browser-Account", user_id_);
   }
   if (action == "write") {
-    auto* change = input.FindDict("change");
-    if (!change || csrf_.empty() ||
-        !base::JSONWriter::Write(*change, &payload) ||
-        payload.size() > 3 * 1024 * 1024) {
+    // WebUI 已生成带整数 token 的 JSON。保留原文以免 base::Value 经 double 舍入 int64。
+    // 路径、账号、CSRF 和正文上限仍由原生桥控制，门户严格解码允许的字段。
+    const auto* change = input.FindString("change");
+    if (!change || change->empty() || change->size() > 3 * 1024 * 1024 ||
+        csrf_.empty()) {
       RejectJavascriptCallback(base::Value(callback), base::Value("invalid"));
       return;
     }
+    payload = *change;
     request->method = "PUT";
     request->headers.SetHeader("Origin", origin.Serialize());
     request->headers.SetHeader("X-CSRF-Token", csrf_);
@@ -347,6 +429,7 @@ void LinkAccountHandler::Fetch(std::string callback,
     policy { cookies_allowed: YES cookies_store: "Current regular profile"
       setting: "Select sync categories in Manage sync or sign out to stop."
       policy_exception_justification: "Available to signed-in regular profiles." })");
+  pending_callback_ = std::move(callback);
   request_ = network::SimpleURLLoader::Create(std::move(request), annotation);
   request_->SetTimeoutDuration(base::Seconds(15));
   request_->SetAllowHttpErrorResults(true);
@@ -359,27 +442,36 @@ void LinkAccountHandler::Fetch(std::string callback,
           ->GetURLLoaderFactoryForBrowserProcess()
           .get(),
       base::BindOnce(&LinkAccountHandler::Received, weak_.GetWeakPtr(),
-                     std::move(callback), std::move(action)),
+                     std::move(action)),
       3 * 1024 * 1024);
 }
 
-void LinkAccountHandler::Received(std::string callback,
-                                  std::string action,
+void LinkAccountHandler::StartLogin(const base::Value& callback) {
+  ResolveJavascriptCallback(callback, base::Value(true));
+  aegis::link::BeginBrowserLogin(web_ui()->GetWebContents());
+}
+
+void LinkAccountHandler::Received(std::string action,
                                   std::optional<std::string> body) {
   auto loader = std::move(request_);
-  // 设置侧栏切换分区不会销毁 WebUI。离开代理路由后丢弃迟到的会话资料。
+  const base::Value id(std::move(pending_callback_));
+  // 侧栏切换不一定销毁 WebUI；回包只属于发起它的账号或代理路由。
   const auto page = web_ui()->GetWebContents()->GetLastCommittedURL().GetWithoutRef();
-  if (page.SchemeIs("chrome") && page.host() == "settings" &&
-      page != GURL(aegis::link::kProxyPage)) {
+  auto* profile = Profile::FromWebUI(web_ui());
+  const bool quota_route =
+#if BUILDFLAG(IS_ANDROID)
+      page == GURL(aegis::link::kAndroidSettingsPage);
+#else
+      page == GURL(aegis::link::kProxyPage);
+#endif
+  if (page != active_page_ || (quota_route && !IsQuotaPageAvailable(profile))) {
     user_id_.clear();
     csrf_.clear();
-    RejectJavascriptCallback(base::Value(callback), base::Value("unavailable"));
+    RejectJavascriptCallback(id, base::Value("unavailable"));
     return;
   }
   const auto* info = loader->ResponseInfo();
   const int status = info && info->headers ? info->headers->response_code() : 0;
-  auto* profile = Profile::FromWebUI(web_ui());
-  const base::Value id(callback);
   const bool signed_out = action == "logout" && status == 200;
   if (action == "logout" && !signed_out && status != 401) {
     // 请求被拒绝或断网时保留会话与扩展，允许用户重新核验后重试。
@@ -387,8 +479,12 @@ void LinkAccountHandler::Received(std::string callback,
     return;
   }
   if (status == 401 || status == 403 || signed_out) {
+#if BUILDFLAG(IS_ANDROID)
+    const bool cleaned = true;
+#else
     const bool cleaned = !signed_out || aegis::link::FinishSignoutExtensions(
         web_ui()->GetWebContents(), user_id_);
+#endif
     user_id_.clear();
     csrf_.clear();
     aegis::link::ClearSession(profile);
@@ -402,6 +498,11 @@ void LinkAccountHandler::Received(std::string callback,
     RejectJavascriptCallback(id, base::Value("conflict"));
     return;
   }
+  if ((action == "read" || action == "write") && status == 200 && body) {
+    // 仅集合回执交给 WebUI 从原文解析版本；会话和账号密钥继续由各自分支处理。
+    ResolveJavascriptCallback(id, base::Value(std::move(*body)));
+    return;
+  }
   auto json = body && status == 200
                   ? base::JSONReader::ReadDict(*body, base::JSON_PARSE_RFC)
                   : std::nullopt;
@@ -410,10 +511,11 @@ void LinkAccountHandler::Received(std::string callback,
     RejectJavascriptCallback(id, base::Value("network"));
     return;
   }
-#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID) || \
+    (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
   if (action == "subscription") {
     // 换号或删除 Cookie 后不再显示旧套餐。前端只接收套餐状态、到期时间与经校验的流量计数。
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
     const std::string active_account =
         aegis::link::GetAccountCoreAccount(profile);
 #else
@@ -442,7 +544,10 @@ void LinkAccountHandler::Received(std::string callback,
     csrf_ = Field(*data, "csrf_token");
     base::DictValue result;
     result.Set("id", user_id_);
-    if (page == GURL(aegis::link::kPage))
+#if BUILDFLAG(IS_ANDROID)
+    result.Set("proxyControls", false);
+#else
+    if (page == GURL(aegis::link::kPage) || page == GURL(aegis::link::kSettingsPage))
       result.Set("signoutLabel", base::UTF16ToUTF8(aegis::link::SignoutDialog::Label()));
     if (page == GURL(aegis::link::kSignoutPage))
       result.Set("expectedEpoch", aegis::link::SignoutDialog::ExpectedEpoch(web_ui()->GetWebContents()));
@@ -456,15 +561,22 @@ void LinkAccountHandler::Received(std::string callback,
       result.Set("websiteAcceleration", true);
 #endif
     }
+#endif
     result.Set("email", Field(*principal, "email"));
     result.Set("origin", url::Origin::Create(Portal()).Serialize());
     ResolveJavascriptCallback(id, result);
-    // 会话和 CSRF 由门户验证成功后，首启窗口才能恢复启动请求。
+    // 会话和 CSRF 由门户验证成功后，首启窗口或原生恢复入口才能恢复请求。
     auto* contents = web_ui()->GetWebContents();
+#if BUILDFLAG(IS_ANDROID)
+    if (aegis::link::TakeCompletedBrowserLogin(contents)) {
+      aegis::link::FinishBrowserLogin(contents);
+    }
+#else
     if (aegis::link::FirstRunChoice::From(contents) ||
         aegis::link::TakeCompletedBrowserLogin(contents)) {
       aegis::link::FinishBrowserLogin(contents);
     }
+#endif
     return;
   }
   ResolveJavascriptCallback(id, *data);

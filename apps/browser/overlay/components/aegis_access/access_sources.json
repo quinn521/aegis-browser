@@ -66,6 +66,10 @@
       "access_automatic_geosite_bundled.cc",
       "access_automatic_rule_engine.cc",
       "access_automatic_rule_engine.h"
+    ],
+    "access_android_loopback_lease": [
+      "access_android_loopback_lease.cc",
+      "access_android_loopback_lease.h"
     ]
   },
   "standalone_tests": [
@@ -105,6 +109,13 @@
       "core_modules": [
         "access_website_acceleration_mode",
         "access_automatic_rule_engine"
+      ]
+    },
+    {
+      "name": "access_android_loopback_lease_test",
+      "source": "access_android_loopback_lease_test.cc",
+      "core_modules": [
+        "access_android_loopback_lease"
       ]
     }
   ],

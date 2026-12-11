@@ -44,16 +44,21 @@ func TestProxyConfigRequiresOneProxyOutbound(t *testing.T) {
 
 	tlsStream := `,"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"node.example","useSystemCA":true}}`
 	hysteriaStream := `,"streamSettings":{"network":"hysteria","security":"tls","tlsSettings":{"serverName":"node.example","useSystemCA":true,"alpn":["h3"]},"hysteriaSettings":{"version":2,"auth":"fixture"}}`
-	for protocol, settings := range map[string]string{
-		"vless":    `{"vnext":[{"address":"node.example","port":443,"users":[{"id":"fixture","encryption":"none"}]}]}` + tlsStream,
-		"vmess":    `{"address":"node.example","port":443,"id":"fixture","security":"auto"}` + tlsStream,
-		"trojan":   `{"address":"node.example","port":443,"password":"fixture"}` + tlsStream,
-		"hysteria": `{"address":"node.example","port":443,"version":2}` + hysteriaStream,
+	xhttpStream := `,"streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"cf.example","useSystemCA":true,"fingerprint":"chrome","allowInsecure":false},"xhttpSettings":{"host":"cf.example","path":"/xhttp","mode":"auto"}}`
+	for name, tc := range map[string]struct {
+		protocol string
+		settings string
+	}{
+		"vless":       {"vless", `{"vnext":[{"address":"node.example","port":443,"users":[{"id":"fixture","encryption":"none"}]}]}` + tlsStream},
+		"vless-xhttp": {"vless", `{"vnext":[{"address":"cf.example","port":443,"users":[{"id":"fixture","encryption":"none"}]}]}` + xhttpStream},
+		"vmess":       {"vmess", `{"address":"node.example","port":443,"id":"fixture","security":"auto"}` + tlsStream},
+		"trojan":      {"trojan", `{"address":"node.example","port":443,"password":"fixture"}` + tlsStream},
+		"hysteria":    {"hysteria", `{"address":"node.example","port":443,"version":2}` + hysteriaStream},
 	} {
-		raw := `{"outbounds":[{"protocol":"` + protocol + `","tag":"owned","settings":` + settings + `}]}`
+		raw := `{"outbounds":[{"protocol":"` + tc.protocol + `","tag":"owned","settings":` + tc.settings + `}]}`
 		config, err := proxyConfig([]byte(raw))
 		if err != nil {
-			t.Fatalf("prepare %s: %v", protocol, err)
+			t.Fatalf("prepare %s: %v", name, err)
 		}
 		var result struct {
 			Outbounds []struct {
@@ -65,9 +70,9 @@ func TestProxyConfigRequiresOneProxyOutbound(t *testing.T) {
 		if err := json.Unmarshal(config, &result); err != nil {
 			t.Fatal(err)
 		}
-		if len(result.Outbounds) != 1 || result.Outbounds[0].Protocol != protocol ||
+		if len(result.Outbounds) != 1 || result.Outbounds[0].Protocol != tc.protocol ||
 			result.Log["loglevel"] != "none" || result.Log["access"] != "none" || len(result.Inbounds) != 0 {
-			t.Fatalf("unexpected generated configuration for %s", protocol)
+			t.Fatalf("unexpected generated configuration for %s", name)
 		}
 	}
 }
@@ -299,5 +304,65 @@ func TestValidDialHostRejectsZonesAndWhitespace(t *testing.T) {
 		if !validDialHost(valid) {
 			t.Errorf("expected dial host %q to be accepted", valid)
 		}
+	}
+}
+
+type orderTrackingBlockingRuntime struct {
+	blockingReadRuntime
+	mu     sync.Mutex
+	events []string
+}
+
+func (r *orderTrackingBlockingRuntime) CloseStream(id int64) {
+	r.mu.Lock()
+	r.events = append(r.events, "close_stream")
+	r.mu.Unlock()
+	r.blockingReadRuntime.CloseStream(id)
+}
+
+func (r *orderTrackingBlockingRuntime) Stop() error {
+	r.mu.Lock()
+	r.events = append(r.events, "stop")
+	r.mu.Unlock()
+	return nil
+}
+
+func TestCoreCloseClosesInFlightStreamsBeforeStop(t *testing.T) {
+	runtime := &orderTrackingBlockingRuntime{
+		blockingReadRuntime: blockingReadRuntime{
+			entered: make(chan struct{}, 1),
+			closed:  make(chan struct{}),
+		},
+	}
+	instance := &coreInstance{runtime: runtime}
+	stream, err := instance.dial("127.0.0.1", 443)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readFinished := make(chan error, 1)
+	go func() {
+		_, err := instance.read(stream, 64)
+		readFinished <- err
+	}()
+	select {
+	case <-runtime.entered:
+	case <-time.After(time.Second):
+		t.Fatal("blocked read never entered runtime")
+	}
+	if status := instance.close(); status != statusOK {
+		t.Fatalf("close() returned %d, want %d", status, statusOK)
+	}
+	select {
+	case err := <-readFinished:
+		if err != errStream {
+			t.Fatalf("read returned %v, want %v", err, errStream)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("coreInstance.close() did not interrupt blocked read")
+	}
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	if len(runtime.events) < 2 || runtime.events[0] != "close_stream" || runtime.events[1] != "stop" {
+		t.Fatalf("events = %v, want [close_stream stop]", runtime.events)
 	}
 }

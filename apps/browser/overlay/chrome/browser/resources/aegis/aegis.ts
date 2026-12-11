@@ -68,6 +68,7 @@ interface AegisStatus {
   modelApiKeyConfigured?: boolean;
   modelCredentialState?: string;
   isAndroid?: boolean;
+  accountQuotaAvailable?: boolean;
   torrentSupported?: boolean;
   torrentDisclosureAcknowledged?: boolean;
   torrentTaskId?: string;
@@ -1618,9 +1619,24 @@ async function init() {
       withRendererPolicyWorkerStatus(await requestSettings('getStatus'));
   applyStatus(status);
   if (status.isAndroid) {
+    let accountLifecycle: AbortController|null = null;
     initializeMobileSettings(async section => {
       const result: AegisStatus = await sendWithPromise('openBrowserAgent', section);
       if (result.ok === false) throw new Error(result.error || 'unavailable');
+    }, {
+      accountQuotaAvailable: Boolean(status.accountQuotaAvailable),
+      onAccountActiveChange: active => {
+        accountLifecycle?.abort();
+        accountLifecycle = null;
+        if (!active) return;
+        const lifecycle = new AbortController();
+        accountLifecycle = lifecycle;
+        void import('/' + 'proxy.js').then((proxy: {initializeProxy: (root: HTMLElement, signal: AbortSignal) => void}) => {
+          if (!lifecycle.signal.aborted) {
+            proxy.initializeProxy(getRequiredElement('account-quota-settings'), lifecycle.signal);
+          }
+        }).catch((error) => { console.error(error); });
+      },
     });
     void initializeImageOcrSettings().catch((error) => { console.error(error); });
   }
@@ -1787,12 +1803,6 @@ document.addEventListener('DOMContentLoaded', () => {
       ?.setRequestHandler(requestSettings);
   const main = document.querySelector('main');
   if (!main) throw Error('缺少设置主区域');
-  if (embeddedSettings) {
-    const reportHeight = () => { parent.postMessage({type: 'aegis-settings-height',
-      height: main.getBoundingClientRect().height + 24}, 'chrome://settings'); };
-    new ResizeObserver(reportHeight).observe(main);
-    reportHeight();
-  }
   main.inert = true;
   const loading = document.createElement('section'); loading.setAttribute('role', 'status');
   loading.textContent = settingsText('正在读取配置…', 'Loading settings…', '正在讀取設定…');
@@ -1801,6 +1811,15 @@ document.addEventListener('DOMContentLoaded', () => {
     loading.textContent = settingsText('配置读取失败。请重试后再修改。', 'Settings could not be loaded. Retry before editing.', '設定讀取失敗。請重試後再修改。');
     const retry = document.createElement('button'); retry.type = 'button';
     retry.textContent = settingsText('重试', 'Retry', '重試'); retry.onclick = () => { location.reload(); }; loading.append(retry);
+    if (embeddedSettings) main.remove();
+  }).finally(() => {
+    if (!embeddedSettings) return;
+    // 首次回报包含已保存的控件状态或错误提示；后续只同步正文尺寸。
+    const surface = main.isConnected ? main : loading;
+    const reportHeight = () => parent.postMessage({type: 'aegis-settings-height',
+      height: surface.getBoundingClientRect().height + 24}, 'chrome://settings');
+    new ResizeObserver(reportHeight).observe(surface);
+    reportHeight();
   });
 });
 

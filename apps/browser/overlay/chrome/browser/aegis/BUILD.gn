@@ -304,7 +304,11 @@ source_set("aegis") {
       "//ui/message_center/public/cpp",
     ]
   } else {
-    deps += [ "//chrome/android:chrome_jni_headers" ]
+    deps += [
+      "//chrome/android:chrome_jni_headers",
+      "//chrome/browser/aegis/access:access_account_node_source",
+      "//chrome/browser/aegis/access:access_network_context_transport",
+    ]
   }
   if (is_mac || is_win) {
     sources += [
@@ -620,6 +624,7 @@ test("aegis_browser_unittests") {
       "//chrome/browser/ui:test_support",
       "//chrome/browser/ui/tabs:tab_strip",
       "//chrome/browser/ui/webui/aegis",
+      "//chrome/browser/ui/webui/aegis:link_browser_login",
       "//chrome/browser/ui/webui/aegis_agent",
       "//chrome/browser/ui/webui/aegis_agent:impl",
       "//chrome/common/aegis",

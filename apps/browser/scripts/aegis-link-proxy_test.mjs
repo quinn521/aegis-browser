@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   formatQuotaBytes,
+  initializeAccountQuotaCard,
   planDetails,
   proxyPanel,
   quotaDetails,
@@ -412,25 +413,27 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
     return input;
   };
 
-  // 1) Beta 渠道 (devAlphaExtensions: false)：隐藏按分类与本地导入卡片。
+  // 1) Beta 渠道 (devAlphaExtensions: false, globalModeAdmitted: false)：隐藏按分类、全局模式与本地导入卡片。
   panel(true);
   await answer({
     account: "acct-beta",
     mode: "auto",
     automaticSupported: true,
     devAlphaExtensions: false,
+    globalModeAdmitted: false,
     status: "ready",
     regionChoice: "cn",
     effectiveRegion: "cn",
     communityRules: { enabled: true, count: 4474, version: "20261128011702" },
     gcsaRules: { enabled: true, available: true, count: 64, version: "v1-93cffbff" },
   });
+  assert.deepEqual(fields.get("accelMode").options.map((o) => o.value), ["manual", "auto"]);
   assert.equal(fields.get("ruleCommunityScopeBox").hidden, true);
   assert.equal(fields.get("ruleCustomCard").hidden, true);
   assert.equal(fields.get("ruleOverseasCategories").hidden, true);
   assert.equal(fields.get("ruleMainlandCategories").hidden, true);
 
-  // 2) DEV/Alpha 渠道 (devAlphaExtensions: true)：展示按分类与本地导入控件。
+  // 2) DEV/Alpha 渠道 (devAlphaExtensions: true, globalModeAdmitted: true)：展示按分类、全局模式与本地导入控件。
   const scopeSelect = fields.get("ruleCommunityScope");
   scopeSelect.value = "categories";
   scopeSelect.onchange();
@@ -439,6 +442,7 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
     mode: "auto",
     automaticSupported: true,
     devAlphaExtensions: true,
+    globalModeAdmitted: true,
     status: "ready",
     regionChoice: "cn",
     effectiveRegion: "cn",
@@ -453,6 +457,7 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
     gcsaRules: { enabled: true, available: true, count: 64, version: "v1-93cffbff" },
     customRules: { available: true, hasSnapshot: false, enabled: false, count: 0, errorCode: "", errorLine: 0 },
   }), { communityScope: "categories" });
+  assert.deepEqual(fields.get("accelMode").options.map((o) => o.value), ["manual", "auto", "global"]);
   assert.equal(fields.get("ruleCommunityScopeBox").hidden, false);
   assert.equal(fields.get("ruleOverseasCategories").hidden, false);
   assert.equal(fields.get("ruleMainlandCategories").hidden, true);
@@ -613,4 +618,162 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
     customRules: { available: true, hasSnapshot: false, enabled: false, count: 0 },
   }), { clearCustomRules: true });
   assert.equal(fields.get("ruleCustomClear").hidden, true);
+});
+
+test("Android A-1 账号与额度卡片：常驻 128-bit 已用/剩余流量（缺失回退 —）、原生登录与退出、零节点暴露", async (t) => {
+  const ids = [
+    "signedOut",
+    "directTitle",
+    "directHint",
+    "login",
+    "summary",
+    "identity",
+    "planStatus",
+    "plan",
+    "quotaRows",
+    "usedLabel",
+    "usedValue",
+    "remainingLabel",
+    "remainingValue",
+    "accountActions",
+    "signOut",
+  ];
+  const fields = new Map(
+    ids.map((id) => [
+      id,
+      {
+        dataset: {},
+        hidden: id === "signedOut" || id === "quotaRows" || id === "accountActions",
+        disabled: false,
+        tagName: id === "login" || id === "signOut" ? "BUTTON" : "DIV",
+        textContent: id === "usedValue" || id === "remainingValue" ? "—" : "",
+      },
+    ]),
+  );
+  globalThis.document = { addEventListener() {}, hidden: false };
+  const requests = [];
+  const root = { querySelector: (selector) => fields.get(selector.slice(1)) ?? null };
+  const lifecycle = new AbortController();
+  t.after(() => {
+    lifecycle.abort();
+    delete globalThis.document;
+  });
+
+  initializeAccountQuotaCard(root, lifecycle.signal, (action, input = {}) => {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    requests.push({ action, input, resolve, reject });
+    return promise;
+  }, "zh-CN");
+
+  // 初始无节点控件：文案绝不提及“订阅节点”。
+  assert.equal(fields.get("directTitle").textContent, "尚未登录 Aegis Link");
+  assert.doesNotMatch(fields.get("directHint").textContent, /节点/);
+  assert.equal(fields.get("usedLabel").textContent, "已用流量");
+  assert.equal(fields.get("remainingLabel").textContent, "剩余流量");
+  assert.equal(fields.get("signOut").textContent, "退出登录");
+
+  // 1) 未登录（401 -> signin）：展示登录入口，点击按钮发起原生 login。
+  assert.equal(requests[0].action, "session");
+  requests.shift().reject("signin");
+  await Promise.resolve();
+  assert.equal(fields.get("signedOut").hidden, false);
+  assert.equal(fields.get("summary").hidden, true);
+  assert.equal(fields.get("quotaRows").hidden, true);
+
+  fields.get("login").onclick();
+  assert.equal(requests[0].action, "login");
+  requests.shift().resolve(true);
+  await Promise.resolve();
+
+  // 2) 重新核验登录成功：套餐返回前流量两行即常驻显示「—」，返回有效 128-bit 计数后精确格式化。
+  globalThis.document.hidden = false;
+  // 模拟页面重新可见触发重验：改用新实例直接覆盖已登录与缺字段回退。
+  const signedInLifecycle = new AbortController();
+  t.after(() => signedInLifecycle.abort());
+  initializeAccountQuotaCard(root, signedInLifecycle.signal, (action, input = {}) => {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    requests.push({ action, input, resolve, reject });
+    return promise;
+  }, "zh-CN");
+
+  assert.equal(requests[0].action, "session");
+  requests.shift().resolve({
+    id: "user-android-1",
+    email: "user@example.com",
+    origin: "https://link.gcsa.com",
+    proxyControls: false,
+  });
+  await Promise.resolve();
+  assert.equal(fields.get("identity").textContent, "user@example.com");
+  assert.equal(fields.get("quotaRows").hidden, false);
+  assert.equal(fields.get("usedValue").textContent, "—");
+  assert.equal(fields.get("remainingValue").textContent, "—");
+  assert.equal(fields.get("accountActions").hidden, false);
+
+  assert.equal(requests[0].action, "subscription");
+  assert.deepEqual(requests[0].input, { account: "user-android-1" });
+  requests.shift().resolve({
+    state: "active",
+    plan: "Aegis Pro",
+    end: "2026-12-31T00:00:00Z",
+    quotaBytes: "340282366920938463463374607431768211455",
+    usedBytes: "1073741824",
+    remainingBytes: "340282366920938463463374607430694469631",
+  });
+  await Promise.resolve();
+  assert.equal(fields.get("planStatus").textContent, "订阅有效");
+  assert.equal(fields.get("planStatus").dataset.active, "true");
+  assert.equal(fields.get("usedValue").textContent, "1.00 GiB");
+  assert.notEqual(fields.get("remainingValue").textContent, "—");
+
+  // 3) 退出登录暂时断网时保留已核验状态并提示重试；随后退出成功立即撤销展示并切回未登录。
+  const firstSignOut = fields.get("signOut").onclick();
+  assert.equal(fields.get("signOut").disabled, true);
+  assert.equal(requests[0].action, "logout");
+  assert.deepEqual(requests[0].input, { account: "user-android-1" });
+  requests.shift().reject("network");
+  await firstSignOut;
+  assert.equal(fields.get("signOut").disabled, false);
+  assert.equal(fields.get("signedOut").hidden, true);
+  assert.match(fields.get("plan").textContent, /退出登录失败/);
+
+  const secondSignOut = fields.get("signOut").onclick();
+  assert.equal(requests[0].action, "logout");
+  requests.shift().resolve(true);
+  await secondSignOut;
+  assert.equal(fields.get("signedOut").hidden, false);
+  assert.equal(fields.get("summary").hidden, true);
+  assert.equal(fields.get("quotaRows").hidden, true);
+  assert.equal(fields.get("identity").textContent, "");
+});
+
+test("native proxy settings use the shell's sign-in action and recheck a stale quota response", async (t) => {
+  const fields = new Map(["summary", "identity", "planStatus", "plan", "quotaRows",
+    "usedValue", "remainingValue"].map(id => [id, {dataset: {}, textContent: ""}]));
+  const root = {
+    hidden: false,
+    querySelector: selector => selector === "#summary" ? null : fields.get(selector.slice(1)) ?? null,
+  };
+  globalThis.document = {addEventListener() {}, hidden: false};
+  const lifecycle = new AbortController();
+  t.after(() => {
+    lifecycle.abort();
+    delete globalThis.document;
+  });
+  const signIn = [];
+  const init = call => initializeAccountQuotaCard(root, lifecycle.signal, call, "en",
+    required => signIn.push(required));
+
+  await init(async () => { throw "signin"; });
+  assert.deepEqual(signIn, [true]);
+  assert.equal(root.hidden, true);
+
+  await init(async action => {
+    if (action === "session") return {id: "account", email: "fixture@example.test", proxyControls: false};
+    assert.equal(action, "subscription");
+    throw "signin";
+  });
+  assert.deepEqual(signIn, [true, false]);
+  assert.equal(root.hidden, false);
+  assert.equal(fields.get("plan").textContent, "Checking sign-in status…");
 });

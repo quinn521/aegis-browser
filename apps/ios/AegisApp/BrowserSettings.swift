@@ -225,13 +225,15 @@ private struct WebsiteAccelerationSettingsView: View {
                         .accessibilityAddTraits(hostStores.automaticSelected ? .isSelected : [])
                         .accessibilityIdentifier("website-acceleration-automatic")
                     }
-                    choiceButton("全局", selected: hostStores.globalSelected) {
-                        do {
-                            try hostStores.selectGlobal(for: tab)
-                            modeSaveFailed = false
-                        } catch { modeSaveFailed = true }
+                    if hostStores.supportsGlobalAccelerationMode {
+                        choiceButton("全局", selected: hostStores.globalSelected) {
+                            do {
+                                try hostStores.selectGlobal(for: tab)
+                                modeSaveFailed = false
+                            } catch { modeSaveFailed = true }
+                        }
+                        .accessibilityIdentifier("website-acceleration-global")
                     }
-                    .accessibilityIdentifier("website-acceleration-global")
                 } footer: {
                     if hostStores.globalSelected {
                         Text("普通窗口除门户、本机/局域网及显式原连接站点外，全部使用连接服务；私密窗口保持独立默认手动。")

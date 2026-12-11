@@ -9,6 +9,53 @@ declare_args() {
   aegis_link_portal = ""
 }
 
+# 显式生成依赖保证切换环境后重新编译账号网络客户端。
+action("link_configuration") {
+  script = "link_environment.py"
+  outputs = [ "$target_gen_dir/link_portal_origin.h" ]
+  args = [
+    "--environment=$aegis_link_environment",
+    "--portal=$aegis_link_portal",
+    "--output=" + rebase_path(outputs[0], root_build_dir),
+  ]
+}
+
+source_set("link_browser_login") {
+  sources = [
+    "link_browser_login.cc",
+    "link_browser_login.h",
+    "link_session.cc",
+    "link_session.h",
+  ]
+  deps = [
+    ":link_configuration",
+    "//base",
+    "//chrome/browser/profiles:profile",
+    "//chrome/common",
+    "//chrome/common/aegis",
+    "//components/prefs",
+    "//content/public/browser",
+    "//net",
+    "//services/network/public/cpp",
+    "//services/network/public/mojom",
+    "//ui/base",
+    "//url",
+  ]
+  if (!is_android) {
+    deps += [
+      ":link_background_sync",
+      ":link_first_run_choice",
+    ]
+  }
+  # 桌面端与 Android 的订阅、额度与节点目录绑定使用同一份门户核验身份。
+  if (is_win && current_cpu == "x64") {
+    deps += [ ":link_subscription" ]
+  }
+  if (is_mac || is_android || (is_win && current_cpu == "x64")) {
+    deps += [ ":link_account_core" ]
+  }
+}
+
 if (!is_android) {
   source_set("link_background_sync") {
     sources = [
@@ -25,35 +72,19 @@ if (!is_android) {
     ]
   }
 
-  source_set("link_browser_login") {
+  # 菜单负责打开标签，登录回执和密码管理继续由独立的登录流程处理。
+  source_set("link_login_tab") {
     sources = [
-      "link_browser_login.cc",
-      "link_browser_login.h",
-      "link_session.cc",
-      "link_session.h",
+      "link_login_tab.cc",
+      "link_login_tab.h",
     ]
     deps = [
-      ":link_background_sync",
-      ":link_configuration",
-      ":link_first_run_choice",
-      "//base",
+      ":link_browser_login",
       "//chrome/browser/profiles:profile",
-      "//chrome/common",
-      "//chrome/common/aegis",
-      "//components/prefs",
+      "//chrome/browser/ui/browser_window",
+      "//chrome/browser/ui/tabs:tab_strip",
       "//content/public/browser",
-      "//net",
-      "//services/network/public/cpp",
-      "//services/network/public/mojom",
-      "//url",
     ]
-    # 桌面端的订阅与节点目录绑定和头像使用同一份已验证的身份。
-    if (is_win && current_cpu == "x64") {
-      deps += [ ":link_subscription" ]
-    }
-    if (is_mac || (is_win && current_cpu == "x64")) {
-      deps += [ ":link_account_core" ]
-    }
   }
 
   source_set("link_first_run_choice") {
@@ -81,21 +112,10 @@ if (!is_android) {
       "//url",
     ]
   }
-
-  # 显式生成依赖保证切换环境后重新编译账号网络客户端。
-  action("link_configuration") {
-    script = "link_environment.py"
-    outputs = [ "$target_gen_dir/link_portal_origin.h" ]
-    args = [
-      "--environment=$aegis_link_environment",
-      "--portal=$aegis_link_portal",
-      "--output=" + rebase_path(outputs[0], root_build_dir),
-    ]
-  }
 }
 
 # 无 UI 的门户账号会话栅栏、额度摘要校验与节点目录白名单核验核心。
-if (is_mac || (is_win && current_cpu == "x64")) {
+if (is_mac || is_android || (is_win && current_cpu == "x64")) {
   source_set("link_account_core") {
     sources = [
       "link_account_core.cc",
@@ -119,7 +139,7 @@ if (is_mac || (is_win && current_cpu == "x64")) {
       "//services/network/public/mojom",
       "//url",
     ]
-    if (is_mac) {
+    if (is_mac || is_android) {
       deps += [ "//chrome/browser/aegis/access:access_build_channel" ]
     }
   }
@@ -166,8 +186,12 @@ source_set("aegis") {
     "aegis_ui.h",
     "aegis_ui_handler.cc",
     "aegis_ui_handler.h",
+    "link_account_handler.cc",
+    "link_account_handler.h",
   ]
   deps = [
+    ":link_browser_login",
+    ":link_configuration",
     "//base",
     "//chrome/browser/aegis",
     "//chrome/browser/aegis:agent_core",
@@ -202,13 +226,11 @@ source_set("aegis") {
   if (is_win && current_cpu == "x64") {
     deps += [ ":link_subscription" ]
   }
-  if (is_mac || (is_win && current_cpu == "x64")) {
+  if (is_mac || is_android || (is_win && current_cpu == "x64")) {
     deps += [ ":link_account_core" ]
   }
   if (!is_android) {
     sources += [
-      "link_account_handler.cc",
-      "link_account_handler.h",
       "link_collections.h",
       "link_history.cc",
       "link_history.h",
@@ -221,8 +243,6 @@ source_set("aegis") {
     ]
     deps += [
       ":link_background_sync",
-      ":link_browser_login",
-      ":link_configuration",
       ":link_first_run_choice",
       ":link_signout_dialog",
       "//chrome/browser/autofill",
@@ -251,6 +271,8 @@ source_set("aegis") {
       "aegis_gesture_handler.h",
     ]
     deps += [
+      "//services/network/public/cpp",
+      "//net",
       "//chrome/browser/aegis:gesture_core",
       "//chrome/browser/ui/webui/aegis_agent:impl",
       "//components/download/public/common:public",

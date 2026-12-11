@@ -173,6 +173,7 @@ targets:
         AEGIS_INTERNAL_BETA_ENVELOPE_FILE: /dev/null
         AEGIS_PRIVATE_TEST_SUBSCRIPTION_FILE: /dev/null
         AEGIS_PRIVATE_TEST_NODE_FILE: /dev/null
+        AEGIS_LINK_PORTAL_ORIGIN: ""
         OTHER_LDFLAGS: "$(inherited) -ObjC -lresolv"
         FRAMEWORK_SEARCH_PATHS:
           - $(inherited)

@@ -24,9 +24,7 @@
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/webui/aegis/aegis_capture_handler.h"
 #include "chrome/browser/ui/webui/aegis/aegis_ui_handler.h"
-#if !BUILDFLAG(IS_ANDROID)
 #include "chrome/browser/ui/webui/aegis/link_account_handler.h"
-#endif
 #include "chrome/common/webui_url_constants.h"
 #include "chrome/grit/aegis_resources.h"
 #include "chrome/grit/aegis_resources_map.h"
@@ -140,7 +138,7 @@ struct AegisStrings {
 AegisStrings StringsForLocale(const std::string& locale) {
   if (locale.starts_with("zh-TW") || locale.starts_with("zh-HK")) {
     return {
-        .title = "Aegis Browser",
+        .title = "Aegis",
         .subtitle = "防護中心",
         .overview_title = "防護概覽",
         .overview_blocked = "已攔截請求",
@@ -275,7 +273,7 @@ AegisStrings StringsForLocale(const std::string& locale) {
   }
   if (locale.starts_with("zh")) {
     return {
-        .title = "Aegis Browser",
+        .title = "Aegis",
         .subtitle = "防护中心",
         .overview_title = "防护概览",
         .overview_blocked = "已拦截请求",
@@ -409,7 +407,7 @@ AegisStrings StringsForLocale(const std::string& locale) {
     };
   }
   return {
-      .title = "Aegis Browser",
+      .title = "Aegis",
       .subtitle = "Protection center",
       .overview_title = "Protection overview",
       .overview_blocked = "Requests blocked",
@@ -722,8 +720,8 @@ AegisUI::AegisUI(content::WebUI* web_ui) : content::WebUIController(web_ui) {
 
   webui::SetupWebUIDataSource(source, kAegisResources, IDR_AEGIS_AEGIS_HTML);
   web_ui->AddMessageHandler(std::make_unique<AegisUIHandler>());
-#if !BUILDFLAG(IS_ANDROID)
   web_ui->AddMessageHandler(std::make_unique<LinkAccountHandler>());
+#if !BUILDFLAG(IS_ANDROID)
   web_ui->AddMessageHandler(std::make_unique<AegisGestureHandler>());
   web_ui->AddMessageHandler(std::make_unique<AegisEnhancementHandler>());
   web_ui->AddRequestableScheme("chrome-untrusted");

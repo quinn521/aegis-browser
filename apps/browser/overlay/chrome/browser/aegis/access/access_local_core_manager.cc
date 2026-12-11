@@ -189,8 +189,9 @@ bool ReadRegularNoFollowMac(const base::FilePath& path,
   out.resize(expected_size);
   size_t offset = 0;
   while (offset < expected_size) {
+    base::span<uint8_t> remaining = base::span(out).subspan(offset);
     const ssize_t read_bytes =
-        HANDLE_EINTR(read(fd.get(), out.data() + offset, expected_size - offset));
+        HANDLE_EINTR(read(fd.get(), remaining.data(), remaining.size()));
     if (read_bytes <= 0) {
       return false;
     }
@@ -380,8 +381,26 @@ const base::DictValue* SelectedOutbound(const base::DictValue& node) {
   const auto* protocol = outbound.FindString("protocol");
   const auto* transport = outbound.FindStringByDottedPath("streamSettings.network");
   const auto* security = outbound.FindStringByDottedPath("streamSettings.security");
-  return protocol && *protocol == "vless" && transport && *transport == "tcp" &&
-                 security && *security == "reality" ? &outbound : nullptr;
+  if (!protocol || !transport || !security) {
+    return nullptr;
+  }
+  if (*protocol == "vless" && *transport == "tcp" && *security == "reality") {
+    return &outbound;
+  }
+  const bool tls_insecure =
+      outbound.FindBoolByDottedPath("streamSettings.tlsSettings.allowInsecure")
+          .value_or(false);
+  if (tls_insecure) {
+    return nullptr;
+  }
+  if (*protocol == "hysteria" && *transport == "hysteria" &&
+      *security == "tls") {
+    return &outbound;
+  }
+  if (*protocol == "vless" && *transport == "xhttp" && *security == "tls") {
+    return &outbound;
+  }
+  return nullptr;
 }
 
 }  // namespace
