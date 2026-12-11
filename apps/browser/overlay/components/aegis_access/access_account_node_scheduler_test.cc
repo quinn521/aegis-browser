@@ -259,6 +259,188 @@ void TestNodeRemovalParameterRotationAndAccountRevocation() {
       "state must be kSignedOut");
 }
 
+aegis_access::ValidatedPortalProxyNode MakeHysteria2Node(
+    const std::string& id,
+    const std::string& host) {
+  aegis_access::PortalProxyNodeInput raw;
+  raw.id = id;
+  raw.name = "Node " + id + " · Hysteria2";
+  raw.host = host;
+  raw.port = 8443;
+  raw.server_name = host;
+  raw.protocol = "hysteria2";
+  raw.auth = "hy2-auth-secret";
+  const auto validated = aegis_access::ValidatePortalProxyNode(raw);
+  Require(validated.has_value(), "synthetic hy2 node must validate");
+  return *validated;
+}
+
+aegis_access::ValidatedPortalProxyNode MakeXhttpCdnNode(
+    const std::string& id,
+    const std::string& host) {
+  aegis_access::PortalProxyNodeInput raw;
+  raw.id = id;
+  raw.name = "US-XHTTP-CF · VLESS + XHTTP";
+  raw.host = host;
+  raw.port = 443;
+  raw.server_name = host;
+  raw.uuid = "550e8400-e29b-41d4-a716-446655440000";
+  raw.protocol = "vless";
+  raw.transport = "xhttp";
+  raw.security = "tls";
+  raw.path = "/xhttp";
+  const auto validated = aegis_access::ValidatePortalProxyNode(raw);
+  Require(validated.has_value(), "synthetic xhttp node must validate");
+  return *validated;
+}
+
+void TestTieredCongestionUdpThrottleAndCdnFallback() {
+  aegis_access::AccountNodeScheduler scheduler;
+  const auto v1 = MakeNode("vless01", "v1.example.com");
+  const auto v2 = MakeNode("vless02", "v2.example.com");
+  const auto hy = MakeHysteria2Node("hy01", "hy1.example.com");
+  const auto cf = MakeXhttpCdnNode("us-xhttp-cf", "cf.example.com");
+
+  // Even if server lists HY2 and CF first, Tier 1 (VLESS REALITY Vision) is
+  // always selected first for daily traffic.
+  const auto init =
+      scheduler.ApplyCatalog("acct-tiered", 1, false, false, {hy, cf, v1, v2});
+  Require(init.action == aegis_access::AccountNodeScheduleAction::kSelectNode,
+          "initial selection picks Tier 1");
+  Require(init.selected_node && init.selected_node->node_id == "@node:vless01",
+          "must pick first Tier 1 VLESS REALITY node");
+
+  // Healthy low-latency probe stays on Tier 1.
+  const auto fast =
+      scheduler.RecordProbeSuccessWithLatency(init.schedule_epoch, 90);
+  Require(fast.action == aegis_access::AccountNodeScheduleAction::kKeepActive,
+          "low latency keeps Tier 1 active");
+
+  // Peak congestion (2 consecutive >= 500ms probes) promotes to Tier 2 Hysteria2.
+  const auto slow1 =
+      scheduler.RecordProbeSuccessWithLatency(init.schedule_epoch, 620);
+  Require(slow1.action == aegis_access::AccountNodeScheduleAction::kKeepActive,
+          "single high-latency probe waits for confirmation");
+  const auto slow2 =
+      scheduler.RecordProbeSuccessWithLatency(init.schedule_epoch, 680);
+  Require(slow2.action ==
+              aegis_access::AccountNodeScheduleAction::kPromoteToUdpBoost,
+          "2nd high-latency probe promotes to Hysteria2");
+  Require(slow2.fence_before_stop && slow2.retire_active_core &&
+              slow2.never_replay_writes,
+          "UDP promotion must fence and avoid write replay");
+  Require(slow2.selected_node && slow2.selected_node->node_id == "@node:hy01",
+          "must select Hysteria2 node");
+
+  // Local ISP UDP QoS shaping: Hysteria2 probe is slower (>= 680ms) -> mark
+  // UDP throttled and fall back cleanly to Tier 1 without flapping.
+  const auto udp_slow =
+      scheduler.RecordProbeSuccessWithLatency(slow2.schedule_epoch, 850);
+  Require(
+      udp_slow.action ==
+          aegis_access::AccountNodeScheduleAction::kFallbackFromUdpThrottle,
+      "slower Hysteria2 probe must detect local UDP throttling and fall back");
+  Require(scheduler.udp_throttled_in_current_network(),
+          "scheduler must remember UDP throttling in current network");
+  Require(udp_slow.selected_node &&
+              udp_slow.selected_node->node_id == "@node:vless01",
+          "must return to prior Tier 1 node");
+
+  // Subsequent high-latency probes or HD video demand in the same throttled
+  // network must NOT flap back to Hysteria2.
+  scheduler.RecordHighBandwidthVideoDemand();
+  const auto no_flap =
+      scheduler.RecordProbeSuccessWithLatency(udp_slow.schedule_epoch, 700);
+  Require(no_flap.action == aegis_access::AccountNodeScheduleAction::kKeepActive,
+          "UDP throttled network must not flap back to Hysteria2");
+
+  // Network switch clears UDP throttle flag -> HD video demand + single 300ms
+  // probe promotes to Hysteria2, and faster 120ms probe keeps Hysteria2 sticky!
+  const auto net_chg = scheduler.OnNetworkChanged();
+  Require(net_chg.action == aegis_access::AccountNodeScheduleAction::kKeepActive,
+          "network change while on Tier 1 stays on Tier 1");
+  Require(!scheduler.udp_throttled_in_current_network(),
+          "network change must clear UDP throttle flag");
+  scheduler.RecordHighBandwidthVideoDemand();
+  const auto video_promo =
+      scheduler.RecordProbeSuccessWithLatency(udp_slow.schedule_epoch, 300);
+  Require(video_promo.action ==
+              aegis_access::AccountNodeScheduleAction::kPromoteToUdpBoost,
+          "HD video slow probe promotes to Hysteria2");
+  const auto hy_fast =
+      scheduler.RecordProbeSuccessWithLatency(video_promo.schedule_epoch, 120);
+  Require(hy_fast.action == aegis_access::AccountNodeScheduleAction::kKeepActive,
+          "faster Hysteria2 stays sticky");
+  Require(scheduler.active_node()->node_id == "@node:hy01",
+          "active node remains hy01");
+
+  // Now simulate ALL direct nodes going down: hy01 fails -> tries untried Tier 1
+  // vless01 -> vless02 -> ONLY THEN falls back to Tier 3 US-XHTTP-CF!
+  const auto f_hy =
+      scheduler.RecordCoreExitOrPrepareFailure(video_promo.schedule_epoch);
+  Require(f_hy.selected_node && f_hy.selected_node->node_id == "@node:vless01",
+          "hy01 failure falls back to untried Tier 1 vless01");
+  const auto f_v1 =
+      scheduler.RecordCoreExitOrPrepareFailure(f_hy.schedule_epoch);
+  Require(f_v1.selected_node && f_v1.selected_node->node_id == "@node:vless02",
+          "vless01 failure advances to vless02");
+  const auto f_v2 =
+      scheduler.RecordCoreExitOrPrepareFailure(f_v1.schedule_epoch);
+  Require(f_v2.action ==
+              aegis_access::AccountNodeScheduleAction::kFallbackToCdn,
+          "exhausting all direct nodes must fall back to Tier 3 CDN");
+  Require(f_v2.selected_node &&
+              f_v2.selected_node->node_id == "@node:us-xhttp-cf",
+          "must select US-XHTTP-CF");
+
+  // Periodic recovery after 5 steady healthy CDN probes tries Tier 1 again, and
+  // if Tier 1 is still down it falls right back to US-XHTTP-CF!
+  uint64_t cf_epoch = f_v2.schedule_epoch;
+  for (uint32_t i = 0; i < aegis_access::kAccountNodeCdnRecoveryProbeThreshold - 1;
+       ++i) {
+    const auto steady = scheduler.RecordProbeSuccessWithLatency(cf_epoch, 180);
+    Require(steady.action == aegis_access::AccountNodeScheduleAction::kKeepActive,
+            "steady CDN probes wait until recovery interval");
+  }
+  const auto recover = scheduler.RecordProbeSuccessWithLatency(cf_epoch, 180);
+  Require(recover.action ==
+              aegis_access::AccountNodeScheduleAction::kRecoverToPrimaryDirect,
+          "5th CDN probe attempts recovery back to Tier 1");
+  Require(recover.selected_node &&
+              recover.selected_node->node_id == "@node:vless01",
+          "recovery selects Tier 1 vless01");
+
+  // If direct nodes are still dead, failover returns right back to US-XHTTP-CF.
+  const auto still_dead_1 =
+      scheduler.RecordCoreExitOrPrepareFailure(recover.schedule_epoch);
+  const auto still_dead_2 =
+      scheduler.RecordCoreExitOrPrepareFailure(still_dead_1.schedule_epoch);
+  Require(still_dead_2.action ==
+              aegis_access::AccountNodeScheduleAction::kFallbackToCdn,
+          "failed direct recovery returns to US-XHTTP-CF");
+  Require(still_dead_2.selected_node &&
+              still_dead_2.selected_node->node_id == "@node:us-xhttp-cf",
+          "returns to US-XHTTP-CF");
+
+  // Network change while on CDN also resets UDP throttling and retries Tier 1.
+  const auto net_recover = scheduler.OnNetworkChanged();
+  Require(net_recover.action ==
+              aegis_access::AccountNodeScheduleAction::kRecoverToPrimaryDirect,
+          "network change on CDN triggers direct recovery");
+  Require(!scheduler.udp_throttled_in_current_network(),
+          "network change resets UDP throttle");
+
+  // Video host classification helper (exact + subdomain, rejecting suffix spoof).
+  Require(aegis_access::IsHighBandwidthVideoHost("www.youtube.com"),
+          "www.youtube.com is video");
+  Require(aegis_access::IsHighBandwidthVideoHost("bilibili.com"),
+          "bilibili.com is video");
+  Require(!aegis_access::IsHighBandwidthVideoHost("notyoutube.com"),
+          "suffix spoof must not match video");
+  Require(!aegis_access::IsHighBandwidthVideoHost("example.com"),
+          "ordinary host is not video");
+}
+
 }  // namespace
 
 int main() {
@@ -266,6 +448,7 @@ int main() {
   TestStickyServerOrderSelectionAndReorder();
   TestTwoProbeFailuresAndCoreExitFailover();
   TestNodeRemovalParameterRotationAndAccountRevocation();
+  TestTieredCongestionUdpThrottleAndCdnFallback();
   std::cout << "PASS access_account_node_scheduler_test\n";
   return 0;
 }

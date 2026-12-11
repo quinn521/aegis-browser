@@ -20,7 +20,11 @@ Aegis Browser 1.0.3 已在 App Store 上架，支持 iPhone 和 iPad。本次维
 
 ## 桌面账号与同步
 
-首次启动时，在独立欢迎窗点「登录 Aegis Link」，完成认证后会显示浏览器的新标签页。从头像菜单登录也会在当前标签打开新标签页。如果是点击外部网址启动浏览器，欢迎窗结束后会继续打开该网址。选「暂不登录」可直接开始浏览。
+首次启动时，在独立欢迎窗点「登录 Aegis Link」，完成认证后会显示浏览器的新标签页。如果是点击外部网址启动浏览器，欢迎窗结束后会继续打开该网址。选「暂不登录」可直接开始浏览。
+
+点头像菜单中的「登录 Aegis Browser」会直接打开登录页。未登录时，「Aegis Link」和「代理设置」会显示各自的说明。点详情页内的「登录 Aegis Link」进入登录页，按返回键回到原详情页。
+
+Windows x64 普通窗口的盾牌菜单会在未登录时显示「当前直连」，点「登录 Aegis Link」打开登录标签。登录后，菜单右上角的齿轮可打开代理设置。
 
 登录后点右上角头像可查看账号名称和邮箱。「管理您的 Aegis Link 账号」打开门户的账号概览（`/account`）。头像菜单和账号设置页都提供「在 Aegis Browser 中退出账号」，点击后在当前标签打开同一确认窗口。默认保留本机扩展，有可清理的账号扩展时可查看名单并勾选移除。「您在 Aegis Browser 中的账号」可以选择历史记录、书签、阅读清单、地址、设置、应用、扩展程序和主题。登录后自动同步，开关即时生效。新账号默认开启全部八项，历史记录同步浏览器仍保存的访问，不另设日期或条数限制，不采集打开的标签页。已有开关选择保持不变。换号或重新登录时，归属不明的旧访问留在本机，新访问继续按开关同步。正常同步在后台完成。
 
@@ -74,13 +78,13 @@ mise exec -- pnpm run quality:fast
 
 运行 `.\Start-Aegis.ps1 -CheckOnly` 可预览同步数量并定位编译树中的本地修改冲突。默认使用 4 个编译任务，可通过 `-Jobs` 调整。
 
-在仓库根目录运行以下命令即可启动当前 Windows 预览版。更新预览时，将新版完整解压到 `.artifacts\browser-preview\`。
+在仓库根目录运行以下命令会同步当前工作区的源码、增量编译并打开中文预览。预览和开发入口共用 `out/AegisRelease`，可使用相同的 `-ChromiumRoot`、`-Jobs` 和 `-CheckOnly` 参数。
 
 ```powershell
 .\preview.ps1
 ```
 
-预览沿用独立资料目录 `%LOCALAPPDATA%\AegisBrowserTest\ShieldLinksPreview`。
+预览沿用独立资料目录 `%LOCALAPPDATA%\AegisBrowserTest\ShieldLinksPreview`。运行前请退出正在使用这份资料的旧预览，以免已有进程接管新窗口。要直接打开现成的预览包，可运行 `.\preview.ps1 -BrowserExecutable .\.artifacts\browser-preview\chrome.exe`。
 
 Chromium 基线由 `apps/browser/CHROMIUM_COMMIT` 固定。即使源码版本相同，Visual Studio 工具集更新也会改变编译命令，Ninja 会重新编译受影响的目标。
 
@@ -103,7 +107,7 @@ Windows Access 的本地核心只接收 Windows API 返回的 `SystemRoot`，用
 | 平台 | 阶段 | 状态 |
 | --- | --- | --- |
 | iOS / iPadOS | 已上架维护 | GeoSite 规则恢复与地址栏修复已合入上游 main。[源码变更](https://github.com/gcsagroup/aegis-browser/pull/287) · [美区 App Store](https://apps.apple.com/us/app/gcsa-aegis/id6827988433) · [港区 App Store](https://apps.apple.com/hk/app/gcsa-aegis/id6827988433) |
-| macOS | 发布验收 | Apple Silicon 测试 DMG 0.8.0（构建 1）已发布，采用临时签名。应用内更新已通过本地 Sparkle 更新源验证。正式 Developer ID 签名和公证发行仍待完成。[测试 DMG](https://github.com/gcsagroup/aegis-browser/releases/tag/candidate/macos/0.8.0-ad-hoc.1) · [更新验收](https://github.com/gcsagroup/aegis-browser/pull/309) |
+| macOS | 发布验收 | 三段 Bot 渠道已退役，旧测试包 [0.8.0 ad-hoc.1](https://github.com/gcsagroup/aegis-browser/releases/tag/candidate/macos/0.8.0-ad-hoc.1) 仅保留下载。当前试跑走四段 `macos-stable` 的 `ad-hoc`，不导入 Developer ID。正式签名、公证和 Sparkle 发布仍待完成。[稳定更新](docs/development/macos-stable.zh-CN.md) |
 | Windows | 同事负责 · 原生验收暂停 | 同事负责 Windows 源码移植和原生验收。runner 准入及原生构建、测试、浏览器和安装器验收按既有决定保持暂停。这条线不阻塞 iOS 或 macOS。 |
 | Android | 打包验证 | 交付流程已将 Chromium 编译与签名拆开。Alpha 0.8.0（构建 1）的打包尝试[于 2026 年 12 月 1 日失败](https://github.com/gcsagroup/aegis-browser/actions/runs/46476949318)。12 月 2 日的[重试失败](https://github.com/gcsagroup/aegis-browser/actions/runs/46828744951)，[随后一次尝试被取消](https://github.com/gcsagroup/aegis-browser/actions/runs/46881472053)。截至 12 月 4 日，上游尚未发布此构建的打包产物。 [交付流程变更](https://github.com/gcsagroup/aegis-browser/pull/310) |
 | Linux | 评估 | 已有源码和评估入口。 |

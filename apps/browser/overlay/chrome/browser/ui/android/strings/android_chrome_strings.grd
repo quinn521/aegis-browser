@@ -4590,9 +4590,6 @@ To change this setting, <ph name="BEGIN_LINK">BEGIN_LINK</ph>delete the Chrome d
       <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_STATUS_INCOGNITO" desc="Subtitle in Page Info when Website Acceleration is isolated in Incognito.">
         Off in Incognito (isolated)
       </message>
-      <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_STATUS_GLOBAL_BLOCKED" desc="Subtitle in Page Info when Global acceleration mode is fail-closed because service is unavailable.">
-        Global mode paused (service unavailable)
-      </message>
       <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_STATUS_ENTERPRISE" desc="Subtitle in Page Info when enterprise proxy policy takes precedence.">
         Managed by your organization's proxy
       </message>
@@ -4611,17 +4608,11 @@ To change this setting, <ph name="BEGIN_LINK">BEGIN_LINK</ph>delete the Chrome d
       <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_STATUS_ORIGINAL" desc="Subtitle in Page Info when the current site uses the original connection.">
         Using original connection
       </message>
-      <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_STATUS_GLOBAL_ACTIVE" desc="Subtitle in Page Info when Global acceleration mode is active for the site.">
-        Global acceleration active
-      </message>
       <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_STATUS_SIGNED_OUT" desc="Subtitle in Page Info when the user is signed out of Aegis Link.">
         Sign in to Aegis Link to enable
       </message>
       <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_INCOGNITO_NOTICE" desc="Read-only isolation notice shown in Page Info for Incognito tabs.">
         Incognito tabs never use Aegis Link website acceleration or modify your regular profile's acceleration settings.
-      </message>
-      <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_GLOBAL_BLOCKED_NOTICE" desc="Warning shown in Page Info when Global acceleration mode is fail-closed.">
-        Global acceleration is currently unavailable. Websites remain blocked to protect your mode setting until you sign in, restore service, or switch back to Manual mode.
       </message>
       <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_ENTERPRISE_NOTICE" desc="Notice shown in Page Info when enterprise proxy policy takes precedence.">
         Enterprise proxy policy takes precedence over website acceleration. Per-site choices are temporarily unavailable.
@@ -4641,7 +4632,7 @@ To change this setting, <ph name="BEGIN_LINK">BEGIN_LINK</ph>delete the Chrome d
       <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_CHOICE_FOLLOW_MODE" desc="Per-site radio option to clear the site override and follow the active mode.">
         Follow mode default (clear site choice)
       </message>
-      <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_SWITCH_TO_MANUAL" desc="Button in Page Info to recover from Global fail-closed by switching to Manual mode.">
+      <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_SWITCH_TO_MANUAL" desc="Button in Page Info to recover from an unavailable Automatic route by switching to Manual mode.">
         Switch to Manual mode
       </message>
       <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_OPEN_SETTINGS" desc="Button in Page Info to open the Aegis account and acceleration settings screen.">
@@ -4652,9 +4643,6 @@ To change this setting, <ph name="BEGIN_LINK">BEGIN_LINK</ph>delete the Chrome d
       </message>
       <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_MODE_SUMMARY_MANUAL" desc="Summary line showing Manual acceleration mode is active.">
         Current mode: Manual
-      </message>
-      <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_MODE_SUMMARY_GLOBAL" desc="Summary line showing Global acceleration mode is active.">
-        Current mode: Global
       </message>
       <message name="IDS_AEGIS_PAGE_INFO_ACCELERATION_SIGNED_OUT_HINT" desc="Hint shown in Page Info when the user must sign in before enabling service for a site.">
         Sign in to your Aegis Link account in settings before enabling connection service for sites.

@@ -1820,5 +1820,71 @@ TEST_F(AccessAccountNodeSourceTest,
 }
 #endif
 
+TEST_F(AccessAccountNodeSourceTest,
+       TieredSchedulerPromotesHysteria2DetectsUdpThrottleAndFallsBackToCdn) {
+  aegis_access::PortalProxyNodeInput hy2_raw;
+  hy2_raw.id = "hy01";
+  hy2_raw.name = "US HY2 · Hysteria2";
+  hy2_raw.host = "hy2.example.com";
+  hy2_raw.port = 8443;
+  hy2_raw.server_name = "hy2.example.com";
+  hy2_raw.protocol = "hysteria2";
+  hy2_raw.auth = "hy2-pass";
+  const auto hy2 = aegis_access::ValidatePortalProxyNode(hy2_raw);
+  ASSERT_TRUE(hy2.has_value());
+
+  aegis_access::PortalProxyNodeInput cf_raw;
+  cf_raw.id = "us-xhttp-cf";
+  cf_raw.name = "US-XHTTP-CF · VLESS + XHTTP";
+  cf_raw.host = "cf.example.com";
+  cf_raw.port = 443;
+  cf_raw.server_name = "cf.example.com";
+  cf_raw.uuid = "550e8400-e29b-41d4-a716-446655440000";
+  cf_raw.protocol = "vless";
+  cf_raw.transport = "xhttp";
+  cf_raw.security = "tls";
+  cf_raw.path = "/xhttp";
+  const auto cf = aegis_access::ValidatePortalProxyNode(cf_raw);
+  ASSERT_TRUE(cf.has_value());
+
+  const auto v1 = MakeValidatedNode("vless01", "v1.example.com", 'A');
+
+  source_->ApplyCatalogSnapshotForTesting(
+      {.account_id = "acct-tiered",
+       .generation = 1,
+       .loading = false,
+       .failed = false,
+       .nodes = {*hy2, *cf, v1}});
+
+  base::test::TestFuture<AccessLocalCoreReady> ready;
+  source_->EnsureReadyForPublication(owner_, ready.GetCallback());
+  EXPECT_TRUE(ready.Get().ready);
+  EXPECT_EQ(source_->active_tier_for_testing(),
+            aegis_access::PortalNodeTier::kPrimaryDirect);
+
+  // HD video + slow probe promotes to Tier 2 Hysteria2.
+  source_->NotifyHighBandwidthVideoDemand();
+  source_->SetProbeLatencyOverrideForTesting(320u);
+  source_->TriggerHealthProbeForTesting();
+  environment_.RunUntilIdle();
+  EXPECT_EQ(source_->active_tier_for_testing(),
+            aegis_access::PortalNodeTier::kUdpBoost);
+
+  // Slower probe on Hysteria2 detects local UDP throttling and returns to Tier 1.
+  source_->SetProbeLatencyOverrideForTesting(600u);
+  source_->TriggerHealthProbeForTesting();
+  environment_.RunUntilIdle();
+  EXPECT_TRUE(source_->udp_throttled_in_current_network_for_testing());
+  EXPECT_EQ(source_->active_tier_for_testing(),
+            aegis_access::PortalNodeTier::kPrimaryDirect);
+
+  // Hard failure of Tier 1 while UDP is throttled immediately falls back to Tier 3 CDN.
+  ASSERT_FALSE(launched_.empty());
+  launched_.back()->stopped_callback.Run(launched_.back()->registration_id);
+  environment_.RunUntilIdle();
+  EXPECT_EQ(source_->active_tier_for_testing(),
+            aegis_access::PortalNodeTier::kCdnFallback);
+}
+
 }  // namespace
 }  // namespace aegis::access

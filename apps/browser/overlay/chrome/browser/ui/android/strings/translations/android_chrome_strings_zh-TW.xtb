@@ -2039,7 +2039,7 @@
 <translation id="8856607253650333758">取得說明</translation>
 <translation id="8863714995118816041"><ph name="SITE_NAME" /> 已重獲權限</translation>
 <translation id="8864055848767439877">正在與 <ph name="APP_NAME" /> 共用 <ph name="TAB_NAME" /></translation>
-<translation id="8865415417596392024">你帳戶中的 Chrome 資料</translation>
+<translation id="8865415417596392024">帳戶中的 Chrome 資料</translation>
 <translation id="886968456388055613">依瀏覽者篩選</translation>
 <translation id="8872506776304248286">在應用程式中開啟</translation>
 <translation id="8880275451109933094">雙頁檢視模式</translation>
@@ -2210,15 +2210,12 @@
 <translation id="5354352846738712842">Google 密碼管理工具需要相容的 Google Play 服務和瀏覽器支援，目前版本無法使用該服務。</translation>
 <translation id="6370898402037674208">網站加速</translation>
 <translation id="5437574778362155146">無痕模式已隔離（不啟用帳號服務）</translation>
-<translation id="172572478267296548">全域模式不可用（等待切回手動）</translation>
 <translation id="5961597087281180056">由企業代理原則優先託管</translation>
 <translation id="1398109224713288460">強制維持原有連線</translation>
 <translation id="6007471512958022166">正在使用連線服務</translation>
 <translation id="1333707704960562558">使用原有連線</translation>
-<translation id="6471720747075658378">全域加速已生效</translation>
 <translation id="5501429360548648465">登入 Aegis 帳號後可啟用</translation>
 <translation id="2767630016964320119">無痕分頁始終與一般設定檔的網站加速保持隔離，不會使用帳號連線服務，也不會修改您的加速設定。</translation>
-<translation id="8677283413876726390">全域模式目前不可用。為避免靜默直連，網站存取已暫停；請重新登入、恢復服務或切回手動模式。</translation>
 <translation id="9059512902887059530">目前裝置存在企業代理原則託管，企業代理優先權高於網站加速，單一網站選擇暫不可修改。</translation>
 <translation id="6459918401022261774">該位址屬於本機網路、帳號入口或必免代理範圍，始終使用原有連線。</translation>
 <translation id="7118273513652146193">目前網站連線方式</translation>
@@ -2228,7 +2225,6 @@
 <translation id="2868569248511715606">切回手動模式</translation>
 <translation id="2119423645639239688">開啟帳號與網站加速設定</translation>
 <translation id="6298271872824427128">目前模式：手動</translation>
-<translation id="7081254918499154195">目前模式：全域</translation>
 <translation id="8678754806175109419">請先在設定中登入 Aegis Link 帳號，再為目前網站啟用連線服務。</translation>
 <translation id="1965811256417474899">正在連線至 Aegis</translation>
 <translation id="3049663448325002448">Aegis 連線服務無法使用</translation>

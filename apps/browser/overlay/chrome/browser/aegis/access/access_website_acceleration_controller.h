@@ -146,8 +146,9 @@ class AccessWebsiteAccelerationController
   void RefreshNetworkRegion();
 
   // Rule sources (Community + GCSA on DEV/Alpha/Beta; per-category Community
-  // scope and local custom .txt rule import strictly on DEV/Alpha only).
+  // scope, local custom .txt rule import, and Global mode strictly on DEV/Alpha only).
   bool IsDevAlphaExtensionsAdmitted() const;
+  bool IsGlobalModeAdmitted() const;
   bool IsCommunityRulesEnabled() const;
   bool IsGcsaRulesEnabled() const;
   void SetCommunityRulesEnabled(bool enabled);
