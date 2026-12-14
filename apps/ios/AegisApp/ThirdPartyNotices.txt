@@ -1635,9 +1635,9 @@ GeoSite standard data — sources and licenses
 Source file: scripts/licenses/geosite/xtls-gpl-3.0.txt
 
 The unmodified standard geosite.dat is shipped in the iOS app. It provides the domestic and overseas rule inputs.
-Distribution: https://github.com/XTLS/Xray-rules-dat/releases/tag/20261203192555
-Pinned converter source, included input data, and input download scripts: https://github.com/XTLS/Xray-rules-dat/tree/71449413dd268821143695c5bf3720545f392e63
-Upstream release workflow: https://github.com/XTLS/Xray-rules-dat/blob/20261203192555/.github/workflows/release.yml
+Distribution: https://github.com/XTLS/Xray-rules-dat/releases/tag/20261214073333
+Pinned converter source, included input data, and input download scripts: https://github.com/XTLS/Xray-rules-dat/tree/d3c42a5d3303da901307b6713d348b1ac1491ba5
+Upstream release workflow: https://github.com/XTLS/Xray-rules-dat/blob/20261214073333/.github/workflows/release.yml
 The release identifies the converter revision. It does not include a snapshot of every downloaded rule input.
 The GeoSite tools have their own MIT terms. The data comes from the following sources.
 V2Fly Domain List Community — MIT — https://github.com/v2fly/domain-list-community
@@ -1649,7 +1649,7 @@ Iran sanctioned domains — https://github.com/armanlife/iran-sanctioned-domains
 RunetFreedom domains — https://github.com/runetfreedom/russia-domains-list
 Antifilter.Download community list — https://community.antifilter.download/list/domains.lst
 
-XTLS project license — GPL-3.0 — https://github.com/XTLS/Xray-rules-dat/blob/20261203192555/LICENSE
+XTLS project license — GPL-3.0 — https://github.com/XTLS/Xray-rules-dat/blob/20261214073333/LICENSE
 
                     GNU GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007
@@ -2331,7 +2331,7 @@ Public License instead of this License.  But first, please read
 V2Fly Domain List Community and inherited GeoSite tools — MIT
 Source file: scripts/licenses/access-core/v2fly-domain-list-community.txt
 
-Inherited license: https://github.com/XTLS/Xray-rules-dat/blob/71449413dd268821143695c5bf3720545f392e63/LICENSE-inherited
+Inherited license: https://github.com/XTLS/Xray-rules-dat/blob/d3c42a5d3303da901307b6713d348b1ac1491ba5/LICENSE-inherited
 
 MIT License
 

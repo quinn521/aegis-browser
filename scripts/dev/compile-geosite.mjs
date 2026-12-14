@@ -36,18 +36,18 @@ const DLC = {
 };
 const XTLS = {
   project: 'XTLS/Xray-rules-dat',
-  version: '20261203192555',
-  commit: '71449413dd268821143695c5bf3720545f392e63',
+  version: '20261214073333',
+  commit: 'd3c42a5d3303da901307b6713d348b1ac1491ba5',
   tagCommit: '0f8082e3b11bbe8ee65f26de86cbd2e0d510c983',
   file: 'geosite.dat',
-  bytes: 7_745_377,
-  sha256: 'b4e9c9c0d30a1cf63c837235d8fd573ea8e16f68af4fc4ac70a4664546f8231d',
-  url: 'https://github.com/XTLS/Xray-rules-dat/releases/download/20261203192555/geosite.dat',
-  sourceUrl: 'https://github.com/XTLS/Xray-rules-dat/blob/71449413dd268821143695c5bf3720545f392e63/README.md',
+  bytes: 7_741_382,
+  sha256: '098b716aea56d9c9ac4604a3129db41d1df1a1cdc08592f15d0d3d9ed35fbe89',
+  url: 'https://github.com/XTLS/Xray-rules-dat/releases/download/20261214073333/geosite.dat',
+  sourceUrl: 'https://github.com/XTLS/Xray-rules-dat/blob/d3c42a5d3303da901307b6713d348b1ac1491ba5/README.md',
   license: 'MIT',
   licenseScope: 'Inherited V2Fly data',
   copyright: 'Copyright (c) 2018-2019 V2Ray',
-  licenseUrl: 'https://github.com/XTLS/Xray-rules-dat/blob/71449413dd268821143695c5bf3720545f392e63/LICENSE-inherited',
+  licenseUrl: 'https://github.com/XTLS/Xray-rules-dat/blob/d3c42a5d3303da901307b6713d348b1ac1491ba5/LICENSE-inherited',
 };
 const PSL = {
   project: 'Chromium',
