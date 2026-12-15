@@ -521,6 +521,76 @@ final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
             """, checkExplicitLink: true)
     }
 
+    func testExplicitAppLinkWhileSameHostAnchorIsPendingStillPrompts() async throws {
+        let server = try PolicyRedirectLoopbackServer()
+        defer { server.stop() }
+        let port = try await server.waitForPort()
+        let video = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/video"))
+        let session = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil))
+        session.switchProfile(to: .privateMode)
+        defer { session.closeWindow() }
+        let tab = try XCTUnwrap(session.activeTab)
+        let view = tab.webView
+        windows.attach(view)
+        let window = try XCTUnwrap(view.window)
+        let presenter = UIViewController()
+        window.rootViewController = presenter
+        presenter.view.addSubview(view)
+        try await tab.prepareContentRulesForTests()
+        tab.load(video)
+        try await waitForMediaPolicyCondition(seconds: 15) { !tab.isLoading && tab.url == video }
+
+        // Keep both anchors in the original document. The server never answers /pending.
+        _ = try await view.evaluateJavaScript("""
+            const slow = document.createElement('a')
+            slow.href = '/pending'
+            const direct = document.createElement('a')
+            direct.href = 'itms-appss://apps.apple.com/us/app/test/id1092031003'
+            document.body.append(slow, direct)
+            slow.click()
+            """)
+        try await waitForMediaPolicyCondition(seconds: 10) {
+            server.hasPendingRequest && tab.isLoading && tab.currentNavigationForTests != nil
+        }
+        let navigation = try XCTUnwrap(tab.currentNavigationForTests)
+        let attempt = tab.currentAttemptIDForTests
+        // WebKit can cancel /pending before delivering the external link's policy action.
+        let originalDelegate = view.navigationDelegate
+        let delegate = PendingLinkDelegate(tab: tab, pending: navigation)
+        view.navigationDelegate = delegate
+        defer { view.navigationDelegate = originalDelegate }
+        _ = try await view.evaluateJavaScript("direct.click()")
+        try await waitForMediaPolicyCondition(seconds: 5) {
+            tab.javaScriptDialog != nil || tab.lastPolicyIntervention?.kind == .blocked
+        }
+        XCTAssertNil(tab.lastPolicyIntervention)
+        let dialog = try XCTUnwrap(tab.javaScriptDialog)
+        XCTAssertTrue(dialog.controller.message?.contains("itms-appss:") == true)
+        dialog.cancel()
+        XCTAssertNil(tab.javaScriptDialog)
+        let documentURL = try await view.evaluateJavaScript("document.URL") as? String
+        XCTAssertEqual(documentURL, video.absoluteString)
+        XCTAssertEqual(tab.currentAttemptIDForTests, attempt)
+        XCTAssertTrue(tab.currentNavigationForTests === navigation)
+        XCTAssertTrue(tab.isLoading)
+        XCTAssertNil(tab.lastPolicyIntervention)
+        XCTAssertNil(tab.loadingError)
+        XCTAssertNil(tab.lastMainFrameFailure)
+
+        try await waitForMediaPolicyCondition(seconds: 5) { delegate.cancellation != nil }
+        let cancellation = try XCTUnwrap(delegate.cancellation)
+        view.navigationDelegate = originalDelegate
+        tab.webView(view, didFailProvisionalNavigation: navigation, withError: cancellation)
+        try await waitForMediaPolicyCondition(seconds: 5) { !tab.isLoading && !view.isLoading }
+        XCTAssertNil(tab.currentNavigationForTests)
+        XCTAssertEqual(tab.url, video)
+        let restoredURL = try await view.evaluateJavaScript("document.URL") as? String
+        XCTAssertEqual(restoredURL, video.absoluteString)
+        XCTAssertNil(tab.lastPolicyIntervention)
+        XCTAssertNil(tab.loadingError)
+        XCTAssertNil(tab.lastMainFrameFailure)
+    }
+
     func testProtectedExternalRedirectPreservesDocumentAndHistoryTracking() async throws {
         let server = try PolicyRedirectLoopbackServer()
         defer { server.stop() }
@@ -915,6 +985,42 @@ final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
         XCTAssertNotNil(tab.loadingError)
         XCTAssertEqual(tab.lastMainFrameFailure?.url, target)
         XCTAssertFalse(tab.loadingErrorAllowsProxyRetry)
+    }
+}
+
+@MainActor
+private final class PendingLinkDelegate: NSObject, WKNavigationDelegate {
+    private let tab: BrowserTab
+    private let pending: WKNavigation
+    private(set) var cancellation: Error?
+
+    init(tab: BrowserTab, pending: WKNavigation) {
+        self.tab = tab
+        self.pending = pending
+    }
+
+    func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 preferences: WKWebpagePreferences,
+                 decisionHandler: @escaping @MainActor (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+        tab.webView(view, decidePolicyFor: action, preferences: preferences, decisionHandler: decisionHandler)
+    }
+
+    func webView(_ view: WKWebView, didFailProvisionalNavigation nav: WKNavigation!, withError error: Error) {
+        let failure = error as NSError
+        if nav === pending, failure.domain == NSURLErrorDomain, failure.code == NSURLErrorCancelled,
+           cancellation == nil {
+            cancellation = error
+            return
+        }
+        tab.webView(view, didFailProvisionalNavigation: nav, withError: error)
+    }
+
+    func webView(_ view: WKWebView, didFail nav: WKNavigation!, withError error: Error) {
+        tab.webView(view, didFail: nav, withError: error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ view: WKWebView) {
+        tab.webViewWebContentProcessDidTerminate(view)
     }
 }
 

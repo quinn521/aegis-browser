@@ -201,7 +201,11 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     private var retiringStoreReleases: [@MainActor () -> Void] = []
     private var deferredDocumentNavigationID: String?
     private var policyCancelledNavigationID: String?
-    private var pendingExternalBlock: (navigationID: String, target: URL)?
+    private enum ExternalBlockEvidence {
+        case blocked
+        case tentative(dialogID: UUID?)
+    }
+    private var pendingExternalBlock: (navigationID: String, target: URL, evidence: ExternalBlockEvidence)?
     private var restoreNavigationAwaitingRoute: String?
     private var routePolicyWait: Task<Void, Never>?
     public var isWaitingForRoutePolicy: Bool { routePolicyWait != nil }
@@ -688,13 +692,52 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         navigationState.retireAll()
     }
 
-    // Policy callbacks have no WKNavigation. A queued address can already own
-    // current while pendingNavigation still points to the preceding load.
+    // A queued address can already own current while pendingNavigation still
+    // points to the preceding load.
     private var pendingPolicyOwner: MainFrameAttempt? {
         guard isLoading, let pendingNavigation,
               let owner = navigationState.recorded(for: pendingNavigation),
               isLatestAttempt(owner), committedRequest.map(isLatestAttempt) != true else { return nil }
         return owner
+    }
+
+    private func handleExternalAppAction(_ action: WKNavigationAction, in view: WKWebView, target: URL) {
+        guard action.sourceFrame.isMainFrame, action.targetFrame?.isMainFrame == true,
+              !action.shouldPerformDownload, let owner = pendingPolicyOwner,
+              navigationState.programmaticPolicyNavigationID == nil else {
+            confirmExternalAppHandoff(target, from: view, action: action)
+            return
+        }
+
+        var confirmed = navigationState.hasConfirmedRedirectPolicy(to: target, type: action.navigationType)
+        #if compiler(>=6.4)
+        if #available(iOS 27.0, *), let navigation = action.mainFrameNavigation {
+            guard navigation === pendingNavigation else {
+                // A second link on the surviving document owns its own policy decision.
+                confirmExternalAppHandoff(target, from: view, action: action)
+                return
+            }
+            confirmed = true
+        }
+        #endif
+
+        guard confirmed || owner.acceptsRedirectPolicy(action.navigationType) else {
+            confirmExternalAppHandoff(target, from: view, action: action)
+            return
+        }
+        if !confirmed, action.navigationType == .linkActivated, view !== protectedRealm {
+            // Older WebKit can report both clicks and redirects as linkActivated.
+            // Only a matching interruption can attribute this target to the load.
+            let previous = javaScriptDialog?.id
+            confirmExternalAppHandoff(target, from: view, action: action)
+            let dialogID = javaScriptDialog?.id
+            pendingExternalBlock = (owner.navigationID, target, .tentative(dialogID: dialogID == previous ? nil : dialogID))
+            return
+        }
+
+        if view !== protectedRealm { lastPolicyIntervention = navigationDecision(target) }
+        pendingExternalBlock = (owner.navigationID, target, .blocked)
+        cancelNavigationForPolicy(for: view, target: target)
     }
 
     private func cancelNavigationForPolicy(for webView: WKWebView, target: URL) {
@@ -1873,20 +1916,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         let localOrInternal = ["aegis", "about"].contains(requestURL.scheme ?? "") ||
             (requestURL.scheme == "http" && ["127.0.0.1", "localhost", "[::1]", "::1"].contains(requestURL.host ?? ""))
         if ExternalAppURL.isHandOff(requestURL) {
-            if navigationAction.sourceFrame.isMainFrame,
-               navigationAction.targetFrame?.isMainFrame == true, !navigationAction.shouldPerformDownload,
-               let owner = pendingPolicyOwner, navigationState.programmaticPolicyNavigationID == nil,
-               owner.acceptsRedirectPolicy(navigationAction.navigationType) {
-                // Keep protected redirect targets private while attributing
-                // the interruption exactly as for an ordinary view.
-                if webView !== protectedRealm { lastPolicyIntervention = navigationDecision(requestURL) }
-                // Policy may precede didReceiveServerRedirect. Until WebKit
-                // identifies the interrupted navigation, leave the load intact.
-                pendingExternalBlock = (owner.navigationID, requestURL)
-                cancelNavigationForPolicy(for: webView, target: requestURL)
-            } else {
-                confirmExternalAppHandoff(requestURL, from: webView, action: navigationAction)
-            }
+            handleExternalAppAction(navigationAction, in: webView, target: requestURL)
             finish(.cancel)
             return
         }
@@ -2388,6 +2418,10 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
             let failedString = nsError.userInfo[NSURLErrorFailingURLStringErrorKey] as? String
             if recorded.url == block.target || failedURL == block.target || failedString == block.target.absoluteString {
                 policyCancelledNavigationID = recorded.navigationID
+                if case let .tentative(dialogID) = block.evidence {
+                    if let dialogID, javaScriptDialog?.id == dialogID { cancelJavaScriptDialog() }
+                    if webView !== protectedRealm { lastPolicyIntervention = navigationDecision(block.target) }
+                }
             }
         }
         pendingExternalBlock = nil
