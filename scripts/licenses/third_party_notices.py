@@ -112,38 +112,73 @@ def parse_github_remote_repository(url):
         return None
 
 
-def read_local_origin_repository(checkout_root, *, runner=subprocess.run):
-    """Read remote.origin.url strictly from the checkout's local git config without URL rewrites."""
-    sanitized_env = {
+def _sanitized_git_env():
+    return {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": "/nonexistent",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_TERMINAL_PROMPT": "0",
     }
+
+
+def read_local_origin_repository(checkout_root, *, runner=subprocess.run):
+    """Read remote.origin.url strictly from the checkout's local git config without URL rewrites."""
     try:
         url = runner(
             ["git", "-C", str(checkout_root), "config", "--local", "--get", "remote.origin.url"],
-            capture_output=True, text=True, check=True, timeout=30, env=sanitized_env,
+            capture_output=True, text=True, check=True, timeout=30, env=_sanitized_git_env(),
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return None
     return parse_github_remote_repository(url)
 
 
+def _verify_checkout_state(resolved_checkout, commit_sha, repository, *, require_clean=False, runner=subprocess.run):
+    """Verify HEAD, local remote.origin.url, and optionally clean working tree on resolved_checkout."""
+    sanitized_env = _sanitized_git_env()
+    try:
+        head_sha = runner(
+            ["git", "-C", str(resolved_checkout), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True, timeout=30, env=sanitized_env,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("Failed to read checkout HEAD SHA") from error
+    if head_sha != commit_sha:
+        raise ValueError("Checkout HEAD does not match the verified product commit")
+    if read_local_origin_repository(resolved_checkout, runner=runner) != repository:
+        raise ValueError("Checkout local remote.origin.url does not match the requested repository")
+    if require_clean:
+        try:
+            status = runner(
+                ["git", "-C", str(resolved_checkout), "status", "--porcelain", "--untracked-files=normal"],
+                capture_output=True, text=True, check=True, timeout=30, env=sanitized_env,
+            ).stdout
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError("Failed to inspect checkout working tree status") from error
+        if status.strip():
+            raise ValueError(
+                "Checkout working tree is dirty; cannot emit a clean-commit snapshot URL or written offer"
+            )
+
+
 class VerifiedSourceBinding:
     """Opaque proof of a verified GitHub Actions same-checkout repository and commit."""
 
-    __slots__ = ("repository", "commit", "root")
+    __slots__ = ("repository", "commit", "root", "_runner")
 
-    def __init__(self, repository, commit, root, *, _token=None):
+    def __init__(self, repository, commit, root, *, _token=None, _runner=subprocess.run):
         if _token is not _SOURCE_BINDING_TOKEN:
             raise ValueError(
                 "VerifiedSourceBinding must be created by verify_github_actions_checkout_repository"
             )
-        self.repository = validate_source_repository(repository)
-        self.commit = validate_source_commit(commit)
-        self.root = Path(root).resolve()
+        object.__setattr__(self, "repository", validate_source_repository(repository))
+        object.__setattr__(self, "commit", validate_source_commit(commit))
+        object.__setattr__(self, "root", Path(root).resolve())
+        object.__setattr__(self, "_runner", _runner)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("VerifiedSourceBinding is immutable")
 
 
 def verify_github_actions_checkout_repository(
@@ -182,25 +217,8 @@ def verify_github_actions_checkout_repository(
     resolved_checkout = Path(checkout_root).resolve()
     if expected_root is not None and resolved_checkout != Path(expected_root).resolve():
         raise ValueError("Product checkout differs from the workflow wrapper checkout")
-    sanitized_env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": "/nonexistent",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_TERMINAL_PROMPT": "0",
-    }
-    try:
-        head_sha = runner(
-            ["git", "-C", str(resolved_checkout), "rev-parse", "HEAD"],
-            capture_output=True, text=True, check=True, timeout=30, env=sanitized_env,
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError) as error:
-        raise ValueError("Failed to read checkout HEAD SHA") from error
-    if head_sha != commit_sha:
-        raise ValueError("Checkout HEAD does not match the verified product commit")
-    if read_local_origin_repository(resolved_checkout, runner=runner) != repository:
-        raise ValueError("Checkout local remote.origin.url does not match the requested repository")
-    return VerifiedSourceBinding(repository, commit_sha, resolved_checkout, _token=_SOURCE_BINDING_TOKEN)
+    _verify_checkout_state(resolved_checkout, commit_sha, repository, require_clean=False, runner=runner)
+    return VerifiedSourceBinding(repository, commit_sha, resolved_checkout, _token=_SOURCE_BINDING_TOKEN, _runner=runner)
 
 
 def _tokenize_gn(text):
@@ -311,7 +329,7 @@ def _validate_gn_bool_state(name, value):
 
 def render_macos_provenance(
     *,
-    source_repository=None,
+    source_binding=None,
     source_commit=None,
     source_dirty=False,
     component_build=None,
@@ -319,6 +337,24 @@ def render_macos_provenance(
     official_build=None,
     generate_about_credits=None,
 ):
+    if source_binding is not None and not isinstance(source_binding, VerifiedSourceBinding):
+        raise ValueError("source_binding must be a VerifiedSourceBinding from verify_github_actions_checkout_repository")
+    if not isinstance(source_dirty, bool):
+        raise ValueError("source_dirty must be a boolean")
+    if source_binding is not None:
+        if source_commit is not None and source_binding.commit != source_commit:
+            raise ValueError("source_binding commit does not match source_commit")
+        _verify_checkout_state(
+            source_binding.root,
+            source_binding.commit,
+            source_binding.repository,
+            require_clean=not source_dirty,
+            runner=source_binding._runner,
+        )
+        source_repository = source_binding.repository
+        source_commit = source_binding.commit
+    else:
+        source_repository = None
     lines = [
         "=" * 72,
         PROVENANCE_HEADER_LINE,
@@ -1085,17 +1121,24 @@ def install_macos(
         raise ValueError("source_binding must be a VerifiedSourceBinding from verify_github_actions_checkout_repository")
     if source_commit is not None:
         validate_source_commit(source_commit)
+    if not isinstance(source_dirty, bool):
+        raise ValueError("source_dirty must be a boolean")
     if source_binding is not None:
         if source_commit is not None and source_binding.commit != source_commit:
             raise ValueError("source_binding commit does not match source_commit")
         if source_binding.root != Path(root).resolve():
             raise ValueError("source_binding checkout does not match product root")
+        _verify_checkout_state(
+            source_binding.root,
+            source_binding.commit,
+            source_binding.repository,
+            require_clean=not source_dirty,
+            runner=source_binding._runner,
+        )
         source_repository = source_binding.repository
         source_commit = source_binding.commit
     else:
         source_repository = None
-    if not isinstance(source_dirty, bool):
-        raise ValueError("source_dirty must be a boolean")
     if component_build is not None and not isinstance(component_build, bool):
         raise ValueError("component_build must be a boolean or None")
     for flag_name, flag_value in (
@@ -1164,7 +1207,7 @@ def install_macos(
     if has_provenance:
         separator = b"\n" if contents.endswith(b"\n") else b"\n\n"
         contents += separator + render_macos_provenance(
-            source_repository=source_repository,
+            source_binding=source_binding,
             source_commit=source_commit,
             source_dirty=source_dirty,
             component_build=component_build,
@@ -1252,6 +1295,7 @@ def main(argv=None):
             )
         install_macos(
             args.artifact,
+            ROOT,
             allow_signed_xray=args.allow_signed_xray,
             signed_provenance_verifier=verifier,
             source_binding=source_binding,

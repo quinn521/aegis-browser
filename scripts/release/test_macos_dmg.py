@@ -31,6 +31,8 @@ def make_binding(checkout_root, sha, repo, _env=None, **_kw):
             return subprocess.CompletedProcess(command, 0, sha + '\n', '')
         if 'remote.origin.url' in command:
             return subprocess.CompletedProcess(command, 0, f'https://github.com/{repo}.git\n', '')
+        if 'status' in command:
+            return subprocess.CompletedProcess(command, 0, '', '')
         raise AssertionError(f'Unexpected git command: {command}')
 
     return dmg.verify_github_actions_checkout_repository(

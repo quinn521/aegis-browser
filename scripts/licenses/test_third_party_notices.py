@@ -768,6 +768,8 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 return subprocess.CompletedProcess(command, 0, commit_sha + "\n", "")
             if "remote.origin.url" in command:
                 return subprocess.CompletedProcess(command, 0, f"https://github.com/{repository}.git\n", "")
+            if "status" in command:
+                return subprocess.CompletedProcess(command, 0, "", "")
             raise AssertionError(f"Unexpected git command: {command}")
 
         env = {
@@ -860,6 +862,12 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             # or reused across a mismatched commit or checkout root.
             with self.assertRaisesRegex(ValueError, "verify_github_actions_checkout_repository"):
                 notices.VerifiedSourceBinding("quinn521/aegis-browser", fork_sha, notices.ROOT)
+            with self.assertRaises(AttributeError):
+                binding.repository = "gcsagroup/aegis-browser"
+            with self.assertRaises(TypeError):
+                notices.render_macos_provenance(source_repository="quinn521/aegis-browser", source_commit="0" * 40)
+            with self.assertRaisesRegex(ValueError, "VerifiedSourceBinding"):
+                notices.render_macos_provenance(source_binding="quinn521/aegis-browser", source_commit="0" * 40)
             with self.assertRaisesRegex(ValueError, "VerifiedSourceBinding"):
                 notices.install_macos(dev_app, source_binding="quinn521/aegis-browser")
             with self.assertRaisesRegex(ValueError, "does not match source_commit"):
@@ -999,6 +1007,56 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             }
             with patch.dict(os.environ, rewrite_env):
                 self.assertEqual(notices.read_local_origin_repository(git_repo), "quinn521/aegis-browser")
+
+            # Direct CLI/API calls with a verified binding must reject dirty checkouts or HEAD drift
+            # before emitting a clean-commit snapshot URL or LGPL v2.1 Section 6(c) written offer.
+            tracked = git_repo / "tracked.txt"
+            tracked.write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(git_repo), "add", "tracked.txt"], check=True)
+            subprocess.run(["git", "-C", str(git_repo), "-c", "user.name=T", "-c", "user.email=t@example.invalid",
+                            "commit", "-qm", "v1"], check=True)
+            head1 = subprocess.check_output(["git", "-C", str(git_repo), "rev-parse", "HEAD"], text=True).strip()
+            real_gha_env = {
+                "GITHUB_ACTIONS": "true",
+                "GITHUB_RUN_ID": "99",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_REPOSITORY": "quinn521/aegis-browser",
+                "GITHUB_SHA": head1,
+            }
+            real_binding = notices.verify_github_actions_checkout_repository(
+                git_repo, head1, "quinn521/aegis-browser", real_gha_env, expected_root=git_repo,
+            )
+            clean_prov = notices.render_macos_provenance(source_binding=real_binding)
+            self.assertIn(f"https://github.com/quinn521/aegis-browser/tree/{head1}", clean_prov)
+            self.assertIn("Written offer (LGPL v2.1 Section 6(c)):", clean_prov)
+
+            tracked.write_text("v1-modified\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "dirty"):
+                notices.render_macos_provenance(source_binding=real_binding)
+            dirty_cli_app = root / "AegisDirtyCli.app"
+            dirty_cli_app.mkdir()
+            with self.assertRaisesRegex(ValueError, "dirty"):
+                notices.install_macos(dirty_cli_app, git_repo, source_binding=real_binding)
+            with patch.object(notices, "ROOT", git_repo), patch.dict(os.environ, real_gha_env):
+                with self.assertRaisesRegex(ValueError, "dirty"):
+                    notices.main([
+                        "install-macos",
+                        "--source-repository", "quinn521/aegis-browser",
+                        "--source-commit", head1,
+                        str(dirty_cli_app),
+                    ])
+            self.assertFalse((dirty_cli_app / "Contents/Resources/AegisThirdPartyNotices.txt").exists())
+            dirty_prov = notices.render_macos_provenance(source_binding=real_binding, source_dirty=True)
+            self.assertIn(f"Base product commit: {head1} (dirty working tree)", dirty_prov)
+            self.assertNotIn("Written offer (LGPL v2.1 Section 6(c)):", dirty_prov)
+
+            subprocess.run(["git", "-C", str(git_repo), "add", "tracked.txt"], check=True)
+            subprocess.run(["git", "-C", str(git_repo), "-c", "user.name=T", "-c", "user.email=t@example.invalid",
+                            "commit", "-qm", "v2"], check=True)
+            with self.assertRaisesRegex(ValueError, "Checkout HEAD does not match"):
+                notices.render_macos_provenance(source_binding=real_binding)
+            with self.assertRaisesRegex(ValueError, "Checkout HEAD does not match"):
+                notices.install_macos(dirty_cli_app, git_repo, source_binding=real_binding)
 
 
 if __name__ == "__main__":
