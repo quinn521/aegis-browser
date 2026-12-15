@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import ast
+import base64
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -12,7 +14,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, Mock, patch
 
 import importlib.util
 spec = importlib.util.spec_from_file_location('macos_dmg', Path(__file__).with_name('macos-dmg.py'))
@@ -39,6 +41,172 @@ def environment(**extra):
 
 
 class MacosDmgTests(unittest.TestCase):
+    @unittest.skipUnless(platform.system() == 'Darwin', 'requires macOS lockf')
+    def test_local_media_relative_chromium_root_survives_lock_reentry(self):
+        script = ROOT / 'apps/browser/scripts/build-mac-local-media.sh'
+        with tempfile.TemporaryDirectory() as directory:
+            caller = Path(directory).resolve()
+            checkout = caller / 'physical checkout'
+            src = checkout / 'src'
+            release = src / 'out/AegisRelease'
+            release.mkdir(parents=True)
+            (release / 'args.gn').touch()
+            (caller / 'chromium').symlink_to(checkout)
+            for tool, body in [
+                ('buildtools/mac/gn', 'echo "$CHROMIUM_ROOT"; pwd -P; echo "$1 $2"'),
+                ('third_party/ninja/ninja', 'exit 42'),
+            ]:
+                stub = src / tool
+                stub.parent.mkdir(parents=True)
+                stub.write_text('#!/bin/bash\n' + body + '\n')
+                stub.chmod(0o755)
+            result = subprocess.run(
+                ['/bin/bash', str(script)], cwd=caller, capture_output=True, text=True,
+                env=dict(os.environ, CHROMIUM_ROOT='chromium', DEPOT_TOOLS_DIR=str(caller / 'tools'),
+                         AEGIS_MAC_LOCAL_MEDIA_JOBS='1'),
+            )
+            self.assertEqual(result.returncode, 42, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [str(checkout), str(src), 'gen out/AegisMediaLocal'])
+
+    def test_local_media_uses_ad_hoc_signing_executor(self):
+        script = ROOT / 'apps/browser/scripts/build-mac-local-media.sh'
+        program = script.read_text().split("<<'PY'\n", 1)[1].split('\nPY', 1)[0]
+        code = compile(program, str(script), 'exec')
+        info = {'AegisProductVersion': '1', 'AegisProductVersionLabel': 'Local'}
+        versions = {'product_version': lambda _: ('1', 'Local')}
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory).resolve() / 'out/AegisMediaLocal'
+            source = out / 'Aegis Browser.app'
+            framework = Path('Contents/Frameworks/Aegis.framework/Versions')
+            helper = framework / 'Current/Helpers/xray'
+            manifest = framework / 'Current/Resources/AegisAccessCore/core-manifest.json'
+            (source / framework / '1/Helpers').mkdir(parents=True)
+            (source / framework / '1/Resources/AegisAccessCore').mkdir(parents=True)
+            (source / framework / 'Current').symlink_to('1')
+            (source / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+            (source / helper).write_bytes(b'locked')
+            (source / manifest).write_bytes(b'original')
+            (out / 'keep').touch()
+
+            def sign(app, *args, **kwargs):
+                self.assertEqual(app.parent.parent, out)
+                self.assertEqual(app.name, source.name)
+                self.assertTrue((app / framework / 'Current').is_symlink())
+                for path, expected in ((helper, b'locked'), (manifest, b'original')):
+                    self.assertFalse((app / path).samefile(source / path))
+                    self.assertEqual((app / path).read_bytes(), expected)
+                    (app / path).write_bytes(app.parent.name.encode())
+
+            def build(fail=False):
+                delivery = {key: Mock() for key in ('sign_plan', 'xray_provenance_verifier', 'run_sign_commands')}
+                delivery['run_sign_commands'].side_effect = sign
+                with (patch('sys.argv', ['-', str(source), str(ROOT)]),
+                      patch('runpy.run_path', side_effect=[versions, delivery]),
+                      patch.object(Path, 'read_text', return_value='fixture'),
+                      patch('builtins.print') as publish,
+                      patch.object(subprocess, 'run') as run):
+                    if fail:
+                        run.side_effect = subprocess.CalledProcessError(1, 'codesign')
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            exec(code, {})
+                        publish.assert_not_called()
+                    else:
+                        exec(code, {})
+                app = delivery['run_sign_commands'].call_args.args[0]
+                delivery['sign_plan'].assert_called_once_with(app, '-')
+                delivery['xray_provenance_verifier'].assert_called_once_with({'signing_mode': 'ad-hoc'})
+                delivery['run_sign_commands'].assert_called_once_with(
+                    app, delivery['sign_plan'].return_value, ANY, product_root=ROOT, allow_presigned=True,
+                    signed_provenance_verifier=delivery['xray_provenance_verifier'].return_value)
+                run.assert_called_once_with(
+                    ['/usr/bin/codesign', '--verify', '--deep', '--strict', str(app)], check=True)
+                self.assertEqual((source / helper).read_bytes(), b'locked')
+                self.assertEqual((source / manifest).read_bytes(), b'original')
+                if not fail:
+                    self.assertIn(str(app), str(publish.call_args_list))
+                return app
+
+            first, second = build(), build()
+            self.assertNotEqual(first, second)
+            self.assertFalse(build(fail=True).parent.exists())
+            self.assertEqual(set(out.iterdir()), {source, out / 'keep', first.parent, second.parent})
+            for app in (first, second):
+                for path in (helper, manifest):
+                    self.assertEqual((app / path).read_bytes(), app.parent.name.encode())
+
+    @unittest.skipUnless(platform.system() == 'Darwin', '需要 macOS 系统签名工具')
+    def test_reads_real_codesign_entitlements_as_plist(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / 'fixture'
+            shutil.copyfile('/bin/echo', binary)
+            entitlements = {'com.apple.security.cs.allow-jit': True}
+            plist = root / 'fixture.plist'
+            plist.write_bytes(plistlib.dumps(entitlements))
+            subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--entitlements', str(plist),
+                            str(binary)], check=True, capture_output=True)
+            self.assertEqual(dmg.read_signed_entitlements(binary), entitlements)
+
+    def test_touch_id_profile_is_bound_to_current_company_build(self):
+        team, bundle = 'ABCDE12345', 'app.gcsa.aegis'
+        app_id = f'{team}.{bundle}'
+        group = app_id + '.webauthn'
+        cert = b'test certificate'
+        fingerprint = hashlib.sha1(cert).hexdigest().upper()
+        claims = {'com.apple.application-identifier': app_id, 'com.apple.developer.team-identifier': team,
+                  'keychain-access-groups': [group]}
+        profile = {'Platform': ['OSX'], 'ProvisionsAllDevices': True, 'TeamIdentifier': [team],
+                   'ApplicationIdentifierPrefix': [team], 'DeveloperCertificates': [cert],
+                   'ExpirationDate': datetime.now(timezone.utc) + timedelta(days=1),
+                   'Entitlements': {**claims, 'keychain-access-groups': [team + '.*']}}
+        self.assertEqual(dmg.touch_id_claims(profile, team, bundle, fingerprint), claims)
+        for change in ({'Platform': ['iOS']}, {'ProvisionsAllDevices': False}, {'TeamIdentifier': ['OTHER12345']},
+                       {'DeveloperCertificates': [b'other']}, {'ExpirationDate': datetime(2000, 1, 1)},
+                       {'Entitlements': {**claims, 'keychain-access-groups': [app_id]}}):
+            with self.subTest(change=change), self.assertRaises(dmg.DeliveryError):
+                dmg.touch_id_claims({**profile, **change}, team, bundle, fingerprint)
+        env = {'AEGIS_APPLE_TEAM_ID': team, 'AEGIS_MACOS_DEVELOPER_ID': 'Developer ID Application: Test (' + team + ')',
+               'AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT': fingerprint, 'AEGIS_MACOS_TOUCH_ID_PROFILE_BASE64':
+               base64.b64encode(b'test profile').decode()}
+        with tempfile.TemporaryDirectory() as temporary, patch.object(dmg, 'verified_profile', return_value=profile):
+            root = Path(temporary)
+            app = root / 'Aegis Browser.app'
+            contents = app / 'Contents'
+            binary = contents / 'Frameworks/Aegis Browser Framework.framework/Aegis Browser Framework'
+            binary.parent.mkdir(parents=True)
+            (contents / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable': 'Aegis Browser',
+                                                                 'CFBundleIdentifier': bundle}))
+            binary.write_bytes(b'.app.gcsa.aegis.webauthn\0')
+            with self.assertRaisesRegex(dmg.DeliveryError, '需要重新构建'):
+                with dmg.touch_id_entitlements(app, {}, env, root):
+                    self.fail('编译期团队为空的旧包不应进入签名步骤')
+            destination = contents / 'embedded.provisionprofile'
+            self.assertFalse(destination.exists())
+            binary.write_bytes(group.encode() + b'\0')
+            app_plist = root / 'base.plist'
+            original = {'com.apple.security.device.camera': True}
+            app_plist.write_bytes(plistlib.dumps(original))
+            base = {'app': str(app_plist), 'renderer': 'renderer.plist', 'gpu': 'gpu.plist'}
+            with patch.object(dmg, '_run', return_value=subprocess.CompletedProcess([], 0, plistlib.dumps(claims))):
+                with dmg.touch_id_entitlements(app, base, env, root) as result:
+                    self.assertEqual(plistlib.loads(Path(result['app']).read_bytes()), {**original, **claims})
+                    self.assertEqual(destination.read_bytes(), b'test profile')
+                    self.assertEqual(result['renderer'], base['renderer'])
+                    keychain = root / 'job.keychain-db'
+                    keychain.touch()
+                    commands = dmg.sign_plan(app, env['AEGIS_MACOS_DEVELOPER_ID'], str(keychain),
+                                             False, result, fingerprint)
+                    main = next(command for command in commands if '--sign' in command and command[-1] == str(app))
+                    self.assertEqual(main[main.index('--entitlements') + 1], result['app'])
+                    self.assertEqual(main[main.index('--sign') + 1], fingerprint)
+                    with self.assertRaisesRegex(dmg.DeliveryError, '临时签名'):
+                        dmg.sign_plan(app, '-', entitlements=result)
+            self.assertEqual(plistlib.loads(app_plist.read_bytes()), original)
+            with patch.object(dmg, '_run', return_value=subprocess.CompletedProcess([], 0, plistlib.dumps({}))):
+                with self.assertRaisesRegex(dmg.DeliveryError, '签名后'):
+                    with dmg.touch_id_entitlements(app, base, env, root):
+                        pass
+
     def test_distribution_signing_covers_nested_code_with_pinned_entitlements(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

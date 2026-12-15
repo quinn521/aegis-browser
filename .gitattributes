@@ -51,3 +51,6 @@ apps/ios/scripts/paired-probe/device-trace.patch whitespace=-blank-at-eol,-space
 
 # Preserve the CIPD resolver output used for byte-for-byte offline verification.
 apps/browser/ci-pins/android-cipd-linux-amd64.versions -text
+
+# 文件查看器的上游脚本与许可在所有平台保留原始字节。
+apps/browser/overlay/chrome/browser/resources/aegis/file_viewer/vendor/* -text whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab

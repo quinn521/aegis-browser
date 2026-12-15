@@ -62,23 +62,3 @@ index d854e33cabf4e5bba6b2888aa4eae2e7c8a3682f..e3a2b42694996511c3d277188aaae72c
  #else
    (void)profile;
  #endif
-diff --git a/chrome/browser/aegis/aegis_service.cc b/chrome/browser/aegis/aegis_service.cc
-index 80429f0d834f7246278f6bc01a0cbbc4571cdaa2..cd031e529b83bc126a3fcf6d779cb1903b3f2b2d 100644
---- a/chrome/browser/aegis/aegis_service.cc
-+++ b/chrome/browser/aegis/aegis_service.cc
-@@ -36,6 +36,7 @@
- #include "chrome/browser/aegis/agent/aegis_agent_service.h"
- #include "chrome/browser/aegis/agent/aegis_agent_service_factory.h"
- #if BUILDFLAG(IS_MAC)
-+#include "chrome/browser/aegis/access/access_account_node_source.h"
- #include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
- #include "chrome/browser/aegis/aegis_torrent_client.h"
- #elif BUILDFLAG(IS_ANDROID)
-@@ -506,6 +507,7 @@ AegisService::AegisService(Profile* profile)
- #if BUILDFLAG(IS_MAC)
-   if (!profile->IsOffTheRecord()) {
-     access::AccessWebsiteAccelerationController::GetOrCreate(profile);
-+    access::AccessAccountNodeSource::RestoreAfterProcessStartup(profile);
-   }
- #elif BUILDFLAG(IS_ANDROID)
-   if (!profile->IsOffTheRecord()) {
