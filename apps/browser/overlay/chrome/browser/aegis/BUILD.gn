@@ -95,6 +95,18 @@ source_set("agent_model_transport") {
   ]
 }
 
+source_set("file_preview") {
+  sources = [
+    "file_preview.cc",
+    "file_preview.h",
+  ]
+  public_deps = [
+    "//base",
+    "//content/public/browser",
+    "//url",
+  ]
+}
+
 source_set("profile_support") {
   public = [ "aegis_profile_support.h" ]
   sources = [ "aegis_profile_support.cc" ]
@@ -213,7 +225,20 @@ source_set("aegis") {
     "threat_feed_updater.cc",
     "threat_feed_updater.h",
   ]
+  if (is_mac || is_win) {
+    sources += [
+      "aegis_city_presets.cc",
+      "aegis_city_presets.h",
+    ]
+  }
+  if (is_mac || is_win) {
+    sources += [
+      "file_preview_navigation_throttle.cc",
+      "file_preview_navigation_throttle.h",
+    ]
+  }
   public_deps = [
+    ":file_preview",
     ":download_prefs",
     ":prefs",
     ":profile_support",
@@ -304,12 +329,9 @@ source_set("aegis") {
       "//ui/message_center/public/cpp",
     ]
   } else {
-    public_deps += [
-      "//chrome/browser/aegis/access:access_account_node_source",
-      "//chrome/browser/aegis/access:access_website_acceleration_controller",
-    ]
     deps += [
       "//chrome/android:chrome_jni_headers",
+      "//chrome/browser/aegis/access:access_account_node_source",
       "//chrome/browser/aegis/access:access_network_context_transport",
     ]
   }
@@ -344,7 +366,6 @@ source_set("aegis") {
   if (is_mac) {
     frameworks = [ "AppKit.framework", "Foundation.framework" ]
     public_deps += [
-      "//chrome/browser/aegis/access:access_account_node_source",
       "//chrome/browser/aegis/access:access_website_acceleration_controller",
     ]
     sources += [
@@ -647,7 +668,10 @@ test("aegis_browser_unittests") {
     deps += [ "//chrome/installer/util:strings" ]
   }
   if (is_mac || is_win) {
-    sources += [ "access/access_account_refresh_unittest.cc" ]
+    sources += [
+      "access/access_account_refresh_unittest.cc",
+      "aegis_city_presets_unittest.cc",
+    ]
   }
   if (is_win) {
     sources += [ "access/access_account_win_unittest.cc" ]

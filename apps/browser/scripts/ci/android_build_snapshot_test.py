@@ -50,10 +50,10 @@ def write_generated_files(job):
     return generated
 
 
-def run_build_shell_fixture(script, tools, env, *args):
+def run_build_shell_fixture(script, tools, env, *args, cwd=None):
     # Use fixture stubs and system utilities with a stable locale, without
     # inheriting runner tool wrappers or startup hooks such as BASH_ENV.
-    return subprocess.run(['bash', str(script), *args],
+    return subprocess.run(['bash', str(script), *args], cwd=cwd,
                           env={**env, 'PATH': os.pathsep.join((str(tools), os.defpath)),
                                'LC_ALL': 'C', 'TMPDIR': str(tools.parent)},
                           capture_output=True, encoding='utf-8', errors='backslashreplace')
@@ -237,7 +237,7 @@ class SnapshotTests(unittest.TestCase):
         drivers = Path(__file__).resolve().parents[2]
         for name in ('scripts/status.sh', 'scripts/common.sh', 'scripts/patch-lineage.mjs',
                      'scripts/aegis-mac-app.mjs', 'scripts/android-build-profile.sh',
-                     'scripts/apply-patches.sh', 'scripts/build-android.sh',
+                     'scripts/apply-patches.sh', 'scripts/build-android.sh', 'scripts/build-android-access-core.sh',
                      'scripts/package-android.sh', 'scripts/write-build-identity.mjs', 'scripts/release-contract.py',
                      'scripts/verify-build-source.py',
                      'scripts/ci/android_apk.py', 'scripts/ci/android_build_snapshot.py', 'scripts/ci/android_cipd.py',
@@ -2558,10 +2558,122 @@ class SnapshotTests(unittest.TestCase):
                 preflight.assert_not_called()
                 self.assertEqual(mode.call_count, 2)
 
+    def test_android_access_core_uses_committed_modules_and_retires_only_known_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            product, src, tools = root / 'product', root / 'site/src', root / 'tools'
+            out = src / 'out/Example'
+            stage = out.parent / '.aegis-access-input' / out.name
+            tools.mkdir()
+            src.mkdir(parents=True)
+            scripts = product / 'apps/browser/scripts'
+            (scripts / 'ci').mkdir(parents=True)
+            helper = scripts / 'build-android-access-core.sh'
+            shutil.copyfile(Path(__file__).resolve().parents[1] / helper.name, helper)
+            shutil.copyfile(Path(__file__).with_name('android_cipd.py'), scripts / 'ci/android_cipd.py')
+            inputs = {
+                'apps/browser/access-android-core/go.mod': 'go 1.27.4',
+                'apps/browser/access-android-core/runtime.go': 'core',
+                'apps/ios/EmbeddedCore/bridge/bridge.go': 'bridge$Format:%H$',
+                'scripts/licenses/access-core/license': 'notice',
+                'scripts/licenses/geosite/license': 'geosite',
+                'scripts/licenses/third_party_notices.py':
+                    'from pathlib import Path\nroot = Path(__file__).parent\n'
+                    'print((root / "access-core/license").read_text(), (root / "geosite/license").read_text())',
+            }
+            for name, content in inputs.items():
+                path = product / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+            snapshot_git(product, 'init', '-q')
+            commit = self.cli_commit(product, 'Access inputs')
+            (product / '.git/info').mkdir(exist_ok=True)
+            (product / '.git/info/attributes').write_text(
+                'apps/browser/access-android-core/runtime.go export-ignore\n'
+                'apps/ios/EmbeddedCore/bridge/bridge.go export-subst\n')
+            snapshot_git(product, 'update-index', '--skip-worktree', '--', *inputs)
+            for name in inputs:
+                (product / name).write_text('changed')
+            self.assertFalse(snapshot_git(product, 'status', '--porcelain'))
+            compiler = src / 'third_party/llvm-build/Release+Asserts/bin/clang'
+            compiler.parent.mkdir(parents=True)
+            compiler.touch(mode=0o755)
+            go = tools / 'go'
+            go.write_text('''#!/bin/sh
+set -eu
+if [ "$1" = version ]; then echo '{}'; exit; fi
+test "$GOTOOLCHAIN" = go1.27.4
+while [ "$1" != -o ]; do shift; done
+cat runtime.go ../../ios/EmbeddedCore/bridge/bridge.go > "$2"
+''')
+            go.chmod(0o755)
+
+            def invoke(*options, success=True, relative=None):
+                paths = (src, out) if relative is None else ('.', relative)
+                result = run_build_shell_fixture(helper, tools, {'HOME': str(root)}, *paths, *options, cwd=src)
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+
+            external = root / 'external'
+            external.mkdir()
+            out.parent.mkdir()
+            library = stage / 'libaegis_android_access_core.so'
+            notices = stage / 'AegisAccessNotices.txt'
+            cleanup = ('--product', product, commit, '--cleanup')
+            for redirect in (stage.parent, stage, library, notices):
+                redirect.parent.mkdir(parents=True, exist_ok=True)
+                redirect.symlink_to(external)
+                invoke(success=False)
+                invoke(*cleanup, success=False)
+                invoke("--cleanup", success=False)
+                self.assertTrue(redirect.is_symlink())
+                self.assertFalse(list(external.iterdir()))
+                redirect.unlink()
+            stage.chmod(0o777)
+            invoke(success=False)
+            stage.chmod(0o700)
+            (stage / 'keep').touch()
+            host = 'darwin' if sys.platform == 'darwin' else 'linux'
+            ndk = root / 'full ndk'
+            clang = ndk / f'toolchains/llvm/prebuilt/{host}-x86_64/bin/aarch64-linux-android29-clang'
+            clang.parent.mkdir(parents=True)
+            clang.touch(mode=0o755)
+            invoke('--ndk', ndk)
+            self.assertEqual(library.read_text(), 'corebridge$Format:%H$')
+            self.assertEqual(notices.read_text(), 'notice geosite\n')
+            os.link(library, out / 'copy')
+            invoke('--product', product, commit)
+            os.link(library, out / 'second-copy')
+            invoke(*cleanup)
+            self.assertEqual(list(stage.iterdir()), [stage / 'keep'])
+            self.assertEqual((out / 'second-copy').stat().st_nlink, 1)
+            self.assertEqual((out / 'copy').read_text(), 'corebridge$Format:%H$')
+            (stage / 'keep').unlink()
+            invoke('--product', product, commit)
+            invoke('--cleanup')
+            self.assertFalse(stage.exists())
+            self.assertTrue(stage.parent.is_dir())
+
+            relative = 'out/Example'
+            invoke('--cleanup', relative=relative)
+            self.assertFalse(stage.exists())
+            invoke('--product', product, commit, relative=relative)
+            self.assertEqual(library.read_text(), 'corebridge$Format:%H$')
+            redirect = out.parent / 'redirect'
+            redirect.symlink_to(external)
+            for invalid in ('out/redirect', 'out/redirect/../Example', 'out/../out/Example', '../Example'):
+                with self.subTest(output=invalid):
+                    invoke(relative=invalid, success=False)
+                    invoke('--cleanup', relative=invalid, success=False)
+                    self.assertTrue(library.is_file())
+                    self.assertFalse(list(external.iterdir()))
+            redirect.unlink()
+            invoke('--cleanup', relative=relative)
+            self.assertFalse(stage.exists())
+
     def test_build_script_selects_snapshot_gn_and_configured_depot_tools(self):
         """Exercise shell command selection; validation/Ninja are fixture stubs."""
-        for bundle in (False, True):
-            with self.subTest(bundle=bundle), tempfile.TemporaryDirectory() as directory:
+        for bundle, failure in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(bundle=bundle, failure=failure), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
                 browser, job, tools = root / 'browser', root / 'job', root / 'bin'
                 scripts = browser / 'scripts'
@@ -2570,6 +2682,17 @@ class SnapshotTests(unittest.TestCase):
                 (browser / 'args/aegis-android.gn').write_text('is_debug = false\n')
                 original = Path(__file__).resolve().parents[1] / 'build-android.sh'
                 shutil.copyfile(original, scripts / original.name)
+                (scripts / 'build-android-access-core.sh').write_text('''
+stage="$1/out/.aegis-access-input/${2##*/}"
+if [ "${3:-}" = --cleanup ]; then
+  echo cleanup >> "$FIXTURE_TRACE"
+  unlink "$stage/input"
+else
+  echo core >> "$FIXTURE_TRACE"
+  mkdir -p "$stage" "$2"
+  touch "$stage/input"
+fi
+''')
                 shutil.copyfile(original.with_name('common.sh'), scripts / 'common.sh')
                 (browser / 'CHROMIUM_VERSION').write_text('153.0.0.0\n')
                 depot_tools = root / 'depot tools'
@@ -2584,7 +2707,8 @@ class SnapshotTests(unittest.TestCase):
                 for name, body in {
                         'uname': 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac',
                         'python3': '''case "$1" in
-  -ISB) if [ "$2" = - ] && [ "$#" = 6 ]; then echo inputs >> "$FIXTURE_TRACE"; fi;;
+  -ISB) if [ "$4" = "$FIXTURE_RECEIPT" ]; then echo receipt >> "$FIXTURE_TRACE"; exit 95; fi
+        if [ "$2" = - ] && [ "$#" = 6 ]; then echo inputs >> "$FIXTURE_TRACE"; fi;;
   */verify-build-source.py) echo source >> "$FIXTURE_TRACE";;
 esac''',
                         'autoninja': 'exit 97',
@@ -2595,6 +2719,8 @@ esac''',
                 ninja = depot_tools / 'autoninja'
                 ninja.write_text('''#!/bin/sh
 echo ninja >> "$FIXTURE_TRACE"
+ln "$2/../.aegis-access-input/${2##*/}/input" "$2/copy" || exit 93
+if [ "$FAIL_NINJA" = yes ]; then exit 94; fi
 if [ "$3" = chrome_public_apk ]; then
   mkdir -p "$2/apks"
   touch "$2/apks/ChromePublic.apk"
@@ -2610,13 +2736,17 @@ fi
                            AEGIS_ANDROID_MIN_FREE_GB='0', CHROMIUM_BUILDTOOLS_PATH=str(outside.parent),
                            GN_USED=str(root / 'private-gn-used'), HOSTILE_GN_USED=str(root / 'hostile-gn-used'),
                            FIXTURE_TRACE=str(root / 'trace'),
+                           FIXTURE_RECEIPT=str(scripts / 'ci/android_apk.py'),
                            GITHUB_RUN_ID='41', GITHUB_RUN_ATTEMPT='1', GITHUB_SHA='a' * 40,
                            AEGIS_ANDROID_VERSION_NAME='0.8.0', AEGIS_ANDROID_VERSION_CODE='41')
                 env['OUT_DIR'] = str(job / 'src/out' / ('AegisAndroidDelivery-41-1' if bundle else 'AegisAndroid'))
                 args = ('--app-bundle', 'beta') if bundle else ()
+                env['FAIL_NINJA'] = 'yes' if failure else 'no'
                 result = run_build_shell_fixture(scripts / original.name, tools, env, *args)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual((root / 'trace').read_text().splitlines(), ['inputs', 'source', 'gn', 'ninja'])
+                self.assertEqual(result.returncode, 94 if failure else 0, result.stdout + result.stderr)
+                self.assertEqual((Path(env['OUT_DIR']) / 'copy').stat().st_nlink, 1)
+                steps = ['core', 'gn'] if bundle else ['gn', 'core']
+                self.assertEqual((root / 'trace').read_text().splitlines(), ['inputs', 'source', *steps, 'ninja', 'cleanup'])
                 self.assertEqual((root / 'private-gn-used').read_text().strip(), str(job / 'src/buildtools'))
                 self.assertFalse((root / 'hostile-gn-used').exists())
 
@@ -2629,6 +2759,7 @@ fi
             (browser / 'args').mkdir()
             (browser / 'args/aegis-android.gn').write_text('is_debug = false\n')
             shutil.copyfile(Path(__file__).resolve().parents[1] / 'build-android.sh', scripts / 'build-android.sh')
+            (scripts / 'build-android-access-core.sh').write_text('exit 0\n')
             # Admission/compiler are stubs; the physical output gate uses real Python.
             (scripts / 'verify-build-source.py').write_text('')
             (scripts / 'ci/android_build_snapshot.py').write_text(textwrap.dedent('''

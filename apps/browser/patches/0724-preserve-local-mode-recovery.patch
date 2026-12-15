@@ -1,0 +1,53 @@
+From 879f3e21e039791a40c9825b5a850acf467f85eb Mon Sep 17 00:00:00 2001
+From: Quinn <coderquinn@gmail.com>
+Date: Wed, 16 Dec 2026 00:36:21 +0800
+Subject: [PATCH] Keep local mode recovery available during account checks on
+ macOS
+
+---
+ chrome/browser/resources/aegis/account_proxy.js | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/chrome/browser/resources/aegis/account_proxy.js b/chrome/browser/resources/aegis/account_proxy.js
+index 4c0625936a915947db9c4f8448a3eb3e4f3e77eb..7d68a195d601fcef760663936f2596734b90e875 100644
+--- a/chrome/browser/resources/aegis/account_proxy.js
++++ b/chrome/browser/resources/aegis/account_proxy.js
+@@ -381,7 +381,7 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+       ? [manualOption, autoOption, globalOption]
+       : [manualOption, autoOption];
+     if (modes.options.length !== expectedOptions.length ||
+-        modes.options.some((opt, idx) => opt !== expectedOptions[idx])) {
++        Array.from(modes.options).some((opt, idx) => opt !== expectedOptions[idx])) {
+       modes.replaceChildren(...expectedOptions);
+     }
+     const mode = (state.mode === "global" && globalAdmitted) || state.mode === "auto"
+@@ -866,14 +866,19 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
+         // A subscription response can lose its account binding after a valid session.
+         // Confirm the new session before showing the sign-in action.
+         clear();
++        if (signedOutWebsiteAccel) showWebsiteAccel(true);
+         plan.textContent = checking;
+         delay = 10000;
+       } else {
+         setSigninRequired?.(false);
+         root.hidden = false;
+         // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到占位行或节点控件。
+-        if (!verified) clear();
+-        else setQuota(undefined, true);
++        if (!verified) {
++          clear();
++          if (signedOutWebsiteAccel) showWebsiteAccel(true);
++        } else {
++          setQuota(undefined, true);
++        }
+         planStatus.textContent = "";
+         plan.textContent = verified
+           ? text(
+@@ -906,5 +911,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
+   }, {once: true});
+   document.addEventListener("visibilitychange", () => recheckSession(0), {signal});
+   plan.textContent = checking;
++  // 本地模式恢复不应等待门户确认登录状态。
++  if (signedOutWebsiteAccel) showWebsiteAccel(true);
+   return refresh();
+ }

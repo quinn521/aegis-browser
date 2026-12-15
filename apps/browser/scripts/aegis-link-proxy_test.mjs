@@ -1,6 +1,10 @@
 // 代理页只选择普通资料的模式，不能创建网站规则或把旧会话结果带给新用户。
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import {
   formatQuotaBytes,
@@ -622,49 +626,18 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
 });
 
 test("Android A-1 账号与额度卡片：常驻 128-bit 已用/剩余流量（缺失回退 —）、原生登录与退出、零节点暴露", async (t) => {
-  const ids = [
-    "signedOut",
-    "directTitle",
-    "directHint",
-    "login",
-    "summary",
-    "identity",
-    "planStatus",
-    "plan",
-    "quotaRows",
-    "usedLabel",
-    "usedValue",
-    "remainingLabel",
-    "remainingValue",
-    "accountActions",
-    "signOut",
-  ];
-  const fields = new Map(
-    ids.map((id) => [
-      id,
-      {
-        dataset: {},
-        hidden: id === "signedOut" || id === "quotaRows" || id === "accountActions",
-        disabled: false,
-        tagName: id === "login" || id === "signOut" ? "BUTTON" : "DIV",
-        textContent: id === "usedValue" || id === "remainingValue" ? "—" : "",
-      },
-    ]),
-  );
-  globalThis.document = { addEventListener() {}, hidden: false };
+  const { initialize, html } = await androidResources();
+  const { fields, root, lifecycle } = accountFixture(t, html, "Linux armv8l");
   const requests = [];
-  const root = { querySelector: (selector) => fields.get(selector.slice(1)) ?? null };
-  const lifecycle = new AbortController();
-  t.after(() => {
-    lifecycle.abort();
-    delete globalThis.document;
-  });
-
-  initializeAccountQuotaCard(root, lifecycle.signal, (action, input = {}) => {
+  const call = (action, input = {}) => {
+    if (action === "websiteAcceleration") {
+      return Promise.resolve({ mode: "manual", globalSupported: false });
+    }
     const { promise, resolve, reject } = Promise.withResolvers();
     requests.push({ action, input, resolve, reject });
     return promise;
-  }, "zh-CN");
+  };
+  initialize(root, lifecycle.signal, call, "zh-CN");
 
   // 初始无节点控件：文案绝不提及“订阅节点”。
   assert.equal(fields.get("directTitle").textContent, "尚未登录 Aegis Link");
@@ -687,15 +660,10 @@ test("Android A-1 账号与额度卡片：常驻 128-bit 已用/剩余流量（�
   await Promise.resolve();
 
   // 2) 重新核验登录成功：套餐返回前流量两行即常驻显示「—」，返回有效 128-bit 计数后精确格式化。
-  globalThis.document.hidden = false;
-  // 模拟页面重新可见触发重验：改用新实例直接覆盖已登录与缺字段回退。
+  lifecycle.abort();
   const signedInLifecycle = new AbortController();
   t.after(() => signedInLifecycle.abort());
-  initializeAccountQuotaCard(root, signedInLifecycle.signal, (action, input = {}) => {
-    const { promise, resolve, reject } = Promise.withResolvers();
-    requests.push({ action, input, resolve, reject });
-    return promise;
-  }, "zh-CN");
+  initialize(root, signedInLifecycle.signal, call, "zh-CN");
 
   assert.equal(requests[0].action, "session");
   requests.shift().resolve({
@@ -748,171 +716,6 @@ test("Android A-1 账号与额度卡片：常驻 128-bit 已用/剩余流量（�
   assert.equal(fields.get("identity").textContent, "");
 });
 
-test("账号门户不可达时仍可切回手动", async (t) => {
-  await t.test("Android 门户不可达", (t) => checkLocalModeRecovery(t, false));
-  await t.test("macOS 退出账号后保留恢复入口", (t) => checkLocalModeRecovery(t, true));
-});
-
-async function checkLocalModeRecovery(t, isMac) {
-  const ids = [
-    "signedOut",
-    "directTitle",
-    "directHint",
-    "login",
-    "summary",
-    "identity",
-    "planStatus",
-    "plan",
-    "quotaRows",
-    "usedLabel",
-    "usedValue",
-    "remainingLabel",
-    "remainingValue",
-    "accountActions",
-    "signOut",
-    "websiteAcceleration",
-    "accelMode",
-    "accelModeLabel",
-    "accelState",
-    "accelSwitchManual",
-    "accelHint",
-  ];
-  const templateName = isMac
-    ? "settings/aegis_page/aegis_page.html"
-    : "aegis/aegis.html";
-  const template = readFileSync(new URL(
-    "../overlay/chrome/browser/resources/" + templateName,
-    import.meta.url,
-  ), "utf8");
-  for (const [, id] of template.matchAll(/\bid="([^"]+)"/g)) {
-    if (!ids.includes(id)) ids.push(id);
-  }
-  const fields = new Map(
-    ids.map((id) => [
-      id,
-      {
-        dataset: {},
-        hidden:
-          id === "signedOut" ||
-          id === "quotaRows" ||
-          id === "accountActions" ||
-          id === "websiteAcceleration" ||
-          id === "accelSwitchManual" ||
-          id === "accelAutoControls",
-        disabled: false,
-        tagName:
-          id === "login" || id === "signOut" || id === "accelSwitchManual"
-            ? "BUTTON"
-            : id === "accelMode"
-              ? "SELECT"
-              : "DIV",
-        textContent: "",
-        value: "",
-        options: [],
-        replaceChildren(...items) {
-          this.options = items;
-        },
-      },
-    ]),
-  );
-  globalThis.Option = function Option(text, value) {
-    this.text = text;
-    this.value = value;
-    this.disabled = false;
-  };
-  globalThis.document = { addEventListener() {}, hidden: false };
-  const realNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-  Object.defineProperty(globalThis, "navigator", {
-    configurable: true,
-    value: { platform: isMac ? "MacIntel" : "Linux armv8l" },
-  });
-  const requests = [];
-  const root = { querySelector: (selector) => fields.get(selector.slice(1)) ?? null };
-  const lifecycle = new AbortController();
-  t.after(() => {
-    lifecycle.abort();
-    delete globalThis.document;
-    delete globalThis.Option;
-    if (realNavigator) {
-      Object.defineProperty(globalThis, "navigator", realNavigator);
-    } else {
-      delete globalThis.navigator;
-    }
-  });
-
-  initializeAccountQuotaCard(
-    root,
-    lifecycle.signal,
-    (action, input = {}) => {
-      const { promise, resolve, reject } = Promise.withResolvers();
-      requests.push({ action, input, resolve, reject });
-      return promise;
-    },
-    "zh-CN",
-  );
-
-  // 初始化即拉取本地网站加速状态，无需等待门户 session 返回。
-  const accelReq = requests.find((r) => r.action === "websiteAcceleration");
-  const sessionReq = requests.find((r) => r.action === "session");
-  assert.ok(accelReq);
-  assert.ok(sessionReq);
-  assert.equal(fields.get("websiteAcceleration").hidden, false);
-
-  accelReq.resolve({
-    mode: isMac ? "global" : "auto",
-    globalSupported: isMac,
-    globalModeAdmitted: isMac,
-    automaticSupported: true,
-    status: "unavailable",
-    failClosed: true,
-    offerSwitchToManual: true,
-    skippedUnsafeReload: false,
-  });
-  await Promise.resolve();
-  assert.deepEqual(
-    fields.get("accelMode").options.map((option) => option.value),
-    isMac ? ["manual", "auto", "global"] : ["manual", "auto"],
-  );
-  assert.equal(fields.get("accelAutoControls").hidden, isMac);
-  assert.equal(fields.get("accelSwitchManual").hidden, false);
-
-  sessionReq.reject(isMac ? "signin" : "network");
-  await Promise.resolve();
-  assert.equal(fields.get("websiteAcceleration").hidden, false);
-
-  // 刷新后再次拉取本地状态并点击“切回手动”。
-  const postErrReq = requests.filter((r) => r.action === "websiteAcceleration").at(-1);
-  postErrReq.resolve({
-    mode: isMac ? "global" : "auto",
-    globalSupported: isMac,
-    globalModeAdmitted: isMac,
-    automaticSupported: true,
-    status: "unavailable",
-    failClosed: true,
-    offerSwitchToManual: true,
-    skippedUnsafeReload: false,
-  });
-  await Promise.resolve();
-  assert.equal(fields.get("accelSwitchManual").hidden, false);
-
-  fields.get("accelSwitchManual").onclick();
-  const switchReq = requests.at(-1);
-  assert.equal(switchReq.action, "websiteAcceleration");
-  assert.deepEqual(switchReq.input, { switchToManual: true });
-  switchReq.resolve({
-    mode: "manual",
-    automaticSupported: true,
-    status: "manual",
-    failClosed: false,
-    offerSwitchToManual: false,
-    skippedUnsafeReload: false,
-  });
-  await Promise.resolve();
-  assert.equal(fields.get("accelMode").value, "manual");
-  assert.equal(fields.get("accelAutoControls").hidden, true);
-  assert.equal(fields.get("accelSwitchManual").hidden, true);
-}
-
 test("native proxy settings use the shell's sign-in action and recheck a stale quota response", async (t) => {
   const fields = new Map(["summary", "identity", "planStatus", "plan", "quotaRows",
     "usedValue", "remainingValue"].map(id => [id, {dataset: {}, textContent: ""}]));
@@ -942,4 +745,136 @@ test("native proxy settings use the shell's sign-in action and recheck a stale q
   assert.deepEqual(signIn, [true, false]);
   assert.equal(root.hidden, false);
   assert.equal(fields.get("plan").textContent, "Checking sign-in status…");
+});
+
+let androidSnapshot;
+function androidResources() {
+  return androidSnapshot ??= replayAndroidResources();
+}
+
+async function replayAndroidResources() {
+  const patches = fileURLToPath(new URL("../patches-android/", import.meta.url));
+  const series = readFileSync(join(patches, "series"), "utf8").split(/\r?\n/)
+    .map(line => line.trim()).filter(line => line && !line.startsWith("#"));
+  const files = series.map(name => {
+    assert.match(name, /^[\w-][\w.-]*\.patch$/);
+    return join(patches, name);
+  });
+  const cwd = mkdtempSync(join(tmpdir(), "aegis-webui-"));
+  try {
+    const dir = "chrome/browser/resources/aegis";
+    // 分批传入，避免在 Windows 上超过进程命令行长度限制。
+    for (let i = 0; i < files.length; i += 32) {
+      execFileSync("git", ["apply", "--whitespace=nowarn",
+        "--include=" + dir + "/aegis.html", "--include=" + dir + "/account_proxy.js",
+        "--", ...files.slice(i, i + 32)], { cwd });
+    }
+    const module = await import(pathToFileURL(join(cwd, dir, "account_proxy.js")));
+    return {
+      initialize: module.initializeAccountQuotaCard,
+      html: readFileSync(join(cwd, dir, "aegis.html"), "utf8"),
+    };
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+function accountFixture(t, html, platform) {
+  const fields = new Map();
+  for (const [tag, name, id] of html.matchAll(/<([\w-]+)\b[^>]*?\sid="([^"]+)"[^>]*>/g)) {
+    fields.set(id, {
+      tagName: name.toUpperCase(), dataset: {}, textContent: "", value: "",
+      hidden: /\shidden(?:\s|>)/.test(tag),
+      replaceChildren(...items) {
+        // HTMLOptionsCollection 是类数组，没有 Array.prototype.some。
+        this.options = { ...items, length: items.length };
+        this.value = items[0]?.value ?? "";
+      },
+    });
+  }
+  const summary = html.includes('class="summary"') ? {} : null;
+  const root = { querySelector: selector =>
+    selector === ".summary" ? summary : fields.get(selector.slice(1)) ?? null };
+  const lifecycle = new AbortController();
+  for (const [key, value] of Object.entries({
+    navigator: { platform },
+    document: { hidden: false, addEventListener() {} },
+    Option: class { constructor(text, value) { Object.assign(this, { text, value }); } },
+  })) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, key, previous);
+      else delete globalThis[key];
+    });
+  }
+  t.after(() => lifecycle.abort());
+  return { fields, root, lifecycle };
+}
+
+test("Android 与 macOS 在门户响应前和失败后均可恢复本地模式", async t => {
+  const android = await androidResources();
+  const desktop = readFileSync(new URL(
+    "../overlay/chrome/browser/resources/settings/aegis_page/aegis_page.html",
+    import.meta.url,
+  ), "utf8").split('id="proxy-root"')[1].split("</template>")[0]
+    .replace(/<if expr="is_win">[\s\S]*?<\/if>/g, "");
+  for (const mac of [false, true]) {
+    for (const error of ["signin", "network"]) {
+      await t.test((mac ? "macOS " : "Android ") + error, async t => {
+        const { fields, root, lifecycle } = accountFixture(t,
+          mac ? desktop : android.html, mac ? "MacIntel" : "Linux armv8l");
+        assert.equal(fields.has("proxyNodes"), false);
+        const session = Promise.withResolvers();
+        const changes = [];
+        const state = {
+          mode: mac ? "global" : "auto", globalSupported: mac,
+          globalModeAdmitted: true, automaticSupported: true,
+          status: "unavailable", failClosed: true, offerSwitchToManual: true,
+        };
+        const initialize = mac ? initializeAccountQuotaCard : android.initialize;
+        const signin = [];
+        const ready = initialize(root, lifecycle.signal, async (action, input) => {
+          if (action === "session") return session.promise;
+          changes.push({ action, input });
+          if (input.switchToManual) return { ...state, mode: "manual",
+            status: "manual", failClosed: false, offerSwitchToManual: false };
+          return { ...state, mode: input.mode ?? state.mode };
+        }, "zh-CN", mac ? required => signin.push(required) : undefined);
+        const modes = fields.get("accelMode");
+        const button = fields.get("accelSwitchManual");
+        const options = () => Array.from(modes.options, option => option.value);
+        const expected = mac ? ["manual", "auto", "global"] : ["manual", "auto"];
+        function checkRecovery() {
+          assert.equal(fields.get("websiteAcceleration").hidden, false);
+          assert.deepEqual(options(), expected);
+          assert.equal(modes.value, state.mode);
+          assert.equal(fields.get("accelAutoControls").hidden, mac);
+          assert.equal(button.hidden, false);
+        }
+        await Promise.resolve();
+        checkRecovery();
+        session.reject(error);
+        await ready;
+        assert.equal(root.hidden, false);
+        assert.equal(fields.get("quotaRows").hidden, true);
+        if (mac) assert.deepEqual(signin, [error === "signin"]);
+        else assert.equal(fields.get("signedOut").hidden, error !== "signin");
+        checkRecovery();
+
+        await button.onclick();
+        assert.deepEqual(changes.at(-1), {
+          action: "websiteAcceleration", input: { switchToManual: true },
+        });
+        assert.equal(modes.value, "manual");
+        assert.equal(button.hidden, true);
+        assert.equal(fields.get("accelAutoControls").hidden, true);
+        modes.value = "auto";
+        await modes.onchange();
+        assert.deepEqual(changes.at(-1), { action: "websiteAcceleration", input: { mode: "auto" } });
+        assert.equal(fields.get("accelAutoControls").hidden, false);
+        assert.deepEqual(options(), expected);
+      });
+    }
+  }
 });

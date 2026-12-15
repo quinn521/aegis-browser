@@ -11,7 +11,7 @@ import tempfile
 from android_cipd import (
     android_build_uses_private_inputs, check_site_lock, installed_regular_file,
     open_legacy_android_site_lock, read_android_site_config, require_legacy_android_output,
-    require_sync_solutions, site_lock_mode, stream_digest,
+    require_sync_solutions, retire_android_access_inputs, site_lock_mode, stream_digest,
 )
 
 
@@ -57,8 +57,8 @@ def source_identity(source, verified=None):
     if (Path(git(ROOT, 'rev-parse', '--show-toplevel', env=env)).resolve() != ROOT
             or git(ROOT, 'status', '--porcelain', env=env)):
         raise ValueError('Android APK build receipt requires a clean product checkout')
-    product = {name: git(ROOT, 'rev-parse', ref, env=env)
-               for name, ref in (('commit', 'HEAD'), ('tree', 'HEAD^{tree}'))}
+    commit = git(ROOT, 'rev-parse', 'HEAD', env=env)
+    product = {'commit': commit, 'tree': git(ROOT, 'rev-parse', commit + '^{tree}', env=env)}
     if verified is None:
         verified = verifier['verify_source'](source, platform='android')
     return {'schemaVersion': 1, 'kind': 'aegis-local-apk-build', 'product': product,
@@ -136,6 +136,7 @@ def main():
     parser.add_argument('--lock-inode')
     parser.add_argument('--exclusive', action='store_true')
     parser.add_argument('--verified-source', type=json.loads)
+    parser.add_argument('--product-commit')
     args = parser.parse_args()
     source, output = args.source, args.output
     if args.operation == 'site-identity':
@@ -168,7 +169,13 @@ def main():
             raise ValueError('Android APK compilation requires the exclusive site lock')
     else:
         check_site_lock(source.parent, 8)
-    if args.operation in ('begin', 'seal'):
+    building = args.operation == 'begin'
+    if building:
+        current = source_identity(source, args.verified_source)
+        if not args.product_commit or current['product']['commit'] != args.product_commit:
+            raise ValueError('Android APK product commit does not match the Access core commit')
+        retire_android_access_inputs(source.parent, source, output)
+    if building or args.operation == 'seal':
         verify_output_paths(source, output)
     elif args.operation == 'status':
         if not os.path.lexists(path):
@@ -176,10 +183,8 @@ def main():
             return
         require_apk_output(source, output)
         verify_receipt_paths(source, output)
-    building = args.operation == 'begin'
     state = 'building' if args.operation == 'seal' else 'built'
     if building:
-        current = source_identity(source, args.verified_source)
         (output / 'apks').mkdir(parents=True, exist_ok=True)
     else:
         receipt = read_receipt(path)

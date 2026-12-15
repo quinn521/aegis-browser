@@ -1,0 +1,335 @@
+From f09ab59af2e52b9e87b35a84b56f74a413c266cc Mon Sep 17 00:00:00 2001
+From: Quinn <coderquinn@gmail.com>
+Date: Wed, 16 Dec 2026 00:36:21 +0800
+Subject: [PATCH] Limit Android site choices to one tenant and fence cold
+ retries
+
+---
+ .../access_network_context_transport.cc       |  10 ++
+ .../access_website_acceleration_controller.cc |  58 ++++++--
+ ...ebsite_acceleration_controller_unittest.cc | 125 ++++++++++++++++++
+ 3 files changed, 184 insertions(+), 9 deletions(-)
+
+diff --git a/chrome/browser/aegis/access/access_network_context_transport.cc b/chrome/browser/aegis/access/access_network_context_transport.cc
+index eb06b6b4be117f2b3123fc87d34daab63f434056..dbd302c8c1710704aecf4e61ab699003b345070d 100644
+--- a/chrome/browser/aegis/access/access_network_context_transport.cc
++++ b/chrome/browser/aegis/access/access_network_context_transport.cc
+@@ -150,6 +150,16 @@ std::optional<std::string> CanonicalizeSiteHost(std::string_view raw) {
+   while (!canonical.empty() && canonical.back() == '.') {
+     canonical.pop_back();
+   }
++#if BUILDFLAG(IS_ANDROID)
++  // Both manual routes and direct exceptions can match subdomains.
++  if (!url.HostIsIPAddress() &&
++      net::registry_controlled_domains::GetDomainAndRegistry(
++          canonical,
++          net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES)
++          .empty()) {
++    return std::nullopt;
++  }
++#endif
+   return IsCanonicalExactHost(canonical)
+              ? std::optional<std::string>(std::move(canonical))
+              : std::nullopt;
+diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.cc b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
+index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..9f1c279d5ca88d0f245c6c027af15f0fc1cc7ec1 100644
+--- a/chrome/browser/aegis/access/access_website_acceleration_controller.cc
++++ b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
+@@ -95,6 +95,22 @@ std::string PortalCanonicalHost() {
+                          : std::string(portal.host());
+ }
+ 
++AccessSiteHostResult CanonicalChoiceHost(const AccessSiteHost& host) {
++  auto site = CanonicalWebsiteHost(host);
++#if BUILDFLAG(IS_ANDROID)
++  // SchemefulSite falls back to the host for registry-only names. Such
++  // names cannot own a choice inherited by all their tenants.
++  if (site.host && !GURL("https://" + site.host->value).HostIsIPAddress() &&
++      net::registry_controlled_domains::GetDomainAndRegistry(
++          site.host->value,
++          net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES)
++          .empty()) {
++    return {.status = AccessSiteHostStatus::kNotCanonical};
++  }
++#endif
++  return site;
++}
++
+ bool IsRegistrableAutomaticDomain(std::string_view host) {
+   return aegis_access::IsSyntacticallyValidAutomaticRuleDomain(host) &&
+          !net::registry_controlled_domains::GetDomainAndRegistry(
+@@ -1674,7 +1690,7 @@ AccessWebsiteAccelerationController::ReadOriginalConnectionSiteSet() const {
+     }
+     const auto host = MakeAccessSiteHost(item.GetString());
+     const auto website =
+-        host.host ? CanonicalWebsiteHost(*host.host).host : std::nullopt;
++        host.host ? CanonicalChoiceHost(*host.host).host : std::nullopt;
+     if (website) {
+       sites.insert(website->value);
+     }
+@@ -1720,7 +1736,7 @@ AccessWebsiteAccelerationController::ReadAcceleratedSiteSet() const {
+     }
+     const auto host = MakeAccessSiteHost(item.GetString());
+     const auto website =
+-        host.host ? CanonicalWebsiteHost(*host.host).host : std::nullopt;
++        host.host ? CanonicalChoiceHost(*host.host).host : std::nullopt;
+     if (website) {
+       sites.insert(website->value);
+     }
+@@ -1754,7 +1770,7 @@ AccessWebsiteAccelerationController::AcceleratedSites() const {
+ 
+ bool AccessWebsiteAccelerationController::IsAcceleratedSite(
+     const AccessSiteHost& requested_host) const {
+-  const auto website = CanonicalWebsiteHost(requested_host);
++  const auto website = CanonicalChoiceHost(requested_host);
+   if (!website.host) {
+     return false;
+   }
+@@ -1776,7 +1792,7 @@ void AccessWebsiteAccelerationController::RequestFailedNavigationProxy(
+   }
+   const auto resolved = ResolveTrustedNavigationHost(original_url);
+   const auto website =
+-      resolved.host ? CanonicalWebsiteHost(*resolved.host).host : std::nullopt;
++      resolved.host ? CanonicalChoiceHost(*resolved.host).host : std::nullopt;
+   if (!website || IsMandatoryBypassHost(website->value)) {
+     std::move(completion).Run(false);
+     return;
+@@ -1792,16 +1808,40 @@ void AccessWebsiteAccelerationController::RequestFailedNavigationProxy(
+     std::move(completion).Run(false);
+     return;
+   }
++  const auto weak = weak_factory_.GetWeakPtr();
++  const auto owns_retry = [&] {
++    if (!weak) {
++      return false;
++    }
++    const auto it = pending_site_retries_.find(website->value);
++    return it != pending_site_retries_.end() && it->second == retry_id;
++  };
+   const auto previous_choice = GetSiteChoice(*website);
+   auto original_sites = ReadOriginalConnectionSiteSet();
+   if (original_sites.erase(website->value) > 0) {
+     SaveRegularOriginalConnectionSites(original_sites);
++    if (!owns_retry()) {
++      std::move(completion).Run(false);
++      return;
++    }
+   }
+   auto accelerated_sites = ReadAcceleratedSiteSet();
+   if (accelerated_sites.insert(website->value).second) {
+     SaveRegularAcceleratedSites(accelerated_sites);
+   }
+-  NotifyStateObservers();
++  // Cover sibling tabs during Prepare. Reconciliation defers publication
++  // during activation/renewal. Its fence ACK must never settle the retry.
++  if (owns_retry() && !source->CurrentReadyEndpoint()) {
++    ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
++  }
++  if (owns_retry()) {
++    NotifyStateObservers();
++  }
++  // Both reconciliation and observers may synchronously replace the choice.
++  if (!owns_retry()) {
++    std::move(completion).Run(false);
++    return;
++  }
+   source->EnsureAndroidAccountRouteReady(base::BindOnce(
+       &AccessWebsiteAccelerationController::OnFailedNavigationRetrySettled,
+       weak_factory_.GetWeakPtr(), *website, retry_id, previous_choice,
+@@ -1864,7 +1904,7 @@ AccessWebsiteAccelerationController::OriginalConnectionSites() const {
+ 
+ bool AccessWebsiteAccelerationController::IsOriginalConnectionSite(
+     const AccessSiteHost& requested_host) const {
+-  const auto website = CanonicalWebsiteHost(requested_host);
++  const auto website = CanonicalChoiceHost(requested_host);
+   if (!website.host) {
+     return false;
+   }
+@@ -1879,7 +1919,7 @@ AccessWebsiteAccelerationController::GetSiteChoice(
+     return aegis_access::WebsiteSiteRouteChoice::kFollowMode;
+   }
+ #endif
+-  const auto website = CanonicalWebsiteHost(requested_host);
++  const auto website = CanonicalChoiceHost(requested_host);
+   if (!website.host) {
+     return aegis_access::WebsiteSiteRouteChoice::kFollowMode;
+   }
+@@ -1905,7 +1945,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
+     aegis_access::WebsiteSiteRouteChoice choice,
+     base::OnceClosure on_settled) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+-  const auto website = CanonicalWebsiteHost(requested_host);
++  const auto website = CanonicalChoiceHost(requested_host);
+   if (!website.host) {
+     return false;
+   }
+@@ -2389,7 +2429,7 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
+ 
+   const auto resolved = ResolveTrustedNavigationHost(committed_url);
+   const auto website =
+-      resolved.host ? CanonicalWebsiteHost(*resolved.host).host : std::nullopt;
++      resolved.host ? CanonicalChoiceHost(*resolved.host).host : std::nullopt;
+   if (website) {
+     snap.has_trusted_site = true;
+     snap.website_host = *website;
+diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
+index 57f8dd078ac87056bf37fc642915e44f63cf4e03..3f3cf01fb4c1c911e4cf5540e9932f8a754f2676 100644
+--- a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
++++ b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
+@@ -11,6 +11,7 @@
+ #include "base/json/json_writer.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/test/test_future.h"
++#include "base/values.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/aegis/access/access_account_node_source.h"
+ #include "chrome/browser/aegis/access/access_build_channel.h"
+@@ -63,10 +64,25 @@ class FakeGlobalCoreAdapter final
+     : public AccessAccountNodeSource::CoreAdapter {
+  public:
+   explicit FakeGlobalCoreAdapter(uint16_t port) : port_(port) {}
++#if BUILDFLAG(IS_ANDROID)
++  FakeGlobalCoreAdapter(uint16_t port, base::OnceClosure* resume)
++      : port_(port), resume_(resume) {}
++#endif
+   ~FakeGlobalCoreAdapter() override = default;
+ 
+   void Prepare(
+       base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
++#if BUILDFLAG(IS_ANDROID)
++    if (resume_) {
++      *resume_ = base::BindOnce(
++          [](uint16_t port, base::OnceCallback<void(AccessLocalCoreReady)> cb) {
++            FakeGlobalCoreAdapter(port).Prepare(std::move(cb));
++          },
++          port_, std::move(completion));
++      resume_ = nullptr;
++      return;
++    }
++#endif
+     std::move(completion)
+         .Run({.ready = true,
+               .port = port_,
+@@ -101,6 +117,9 @@ class FakeGlobalCoreAdapter final
+ 
+  private:
+   uint16_t port_ = 0;
++#if BUILDFLAG(IS_ANDROID)
++  raw_ptr<base::OnceClosure> resume_ = nullptr;
++#endif
+   base::RepeatingCallback<void(std::string)> stopped_;
+ };
+ 
+@@ -774,6 +793,112 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
+       controller_->IsOriginalConnectionSite(AccessSiteHost{"otr-site.example"}));
+ }
+ 
++TEST_F(AccessWebsiteAccelerationControllerTest,
++       AndroidRegistrySuffixCannotOwnRoutesOrDirectExceptions) {
++  using Choice = aegis_access::WebsiteSiteRouteChoice;
++  aegis::link::SetAccountCoreSession(profile_.get(), "acct-suffix");
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "acct-suffix",
++       .generation = 1,
++       .loading = false,
++       .failed = false,
++       .nodes = {MakeNode("hk01", "hk1.example.com")}});
++  environment_.RunUntilIdle();
++
++  base::ListValue invalid;
++  for (const std::string suffix : {"co.uk", "github.io"}) {
++    invalid.Append(suffix);
++    EXPECT_FALSE(controller_->SetSiteChoice(AccessSiteHost{suffix},
++                                            Choice::kUseService));
++    EXPECT_FALSE(controller_->SetSiteChoice(AccessSiteHost{suffix},
++                                            Choice::kUseOriginal));
++    base::test::TestFuture<bool> retry;
++    controller_->RequestFailedNavigationProxy(GURL("https://" + suffix + "/"),
++                                               retry.GetCallback());
++    EXPECT_FALSE(retry.Get());
++  }
++  auto* prefs = profile_->GetPrefs();
++  prefs->SetList(aegis::prefs::kWebsiteAcceleratedSites, invalid.Clone());
++  EXPECT_TRUE(controller_->AcceleratedSites().empty());
++  EXPECT_FALSE(AccessNetworkContextTransport::
++                   ProfileHasPersistedAccountProtectionIntent(profile_.get()));
++
++  auto sites = invalid.Clone();
++  sites.Append("one.github.io");
++  sites.Append("one.co.uk");
++  sites.Append("8.8.8.8");
++  prefs->SetList(aegis::prefs::kWebsiteAcceleratedSites, std::move(sites));
++  auto config = AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
++      profile_.get(), 1, "");
++  ASSERT_TRUE(config);
++  auto proxied = [&](const char* url) {
++    net::ProxyInfo route;
++    config->rules.Apply(GURL(url), &route);
++    return !route.is_direct();
++  };
++  EXPECT_TRUE(proxied("https://sub.one.github.io/"));
++  EXPECT_TRUE(proxied("https://one.co.uk/"));
++  EXPECT_FALSE(proxied("https://two.github.io/"));
++  EXPECT_FALSE(proxied("https://two.co.uk/"));
++  EXPECT_TRUE(proxied("https://8.8.8.8/"));
++  EXPECT_FALSE(proxied("https://8.8.4.4/"));
++
++  // Invalid direct exceptions must not suppress valid tenant routes.
++  prefs->SetList(aegis::prefs::kWebsiteOriginalConnectionSites,
++                 std::move(invalid));
++  EXPECT_TRUE(controller_->OriginalConnectionSites().empty());
++  config = AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
++      profile_.get(), 1, "");
++  ASSERT_TRUE(config);
++  EXPECT_TRUE(proxied("https://sub.one.github.io/"));
++  EXPECT_TRUE(proxied("https://one.co.uk/"));
++}
++
++TEST_F(AccessWebsiteAccelerationControllerTest,
++       AndroidRetryFencesSiblingDuringPrepareAndWaitsForLiveRoute) {
++  base::OnceClosure resume;
++  source_->SetCoreFactoryForTesting(base::BindRepeating(
++      [](base::OnceClosure* out, scoped_refptr<AccessCoreLogStore>,
++         const std::string&)
++          -> std::unique_ptr<AccessAccountNodeSource::CoreAdapter> {
++        return std::make_unique<FakeGlobalCoreAdapter>(23998, out);
++      },
++      &resume));
++  aegis::link::SetAccountCoreSession(profile_.get(), "acct-cold");
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "acct-cold",
++       .generation = 1,
++       .loading = false,
++       .failed = false,
++       .nodes = {MakeNode("hk01", "hk1.example.com")}});
++  environment_.RunUntilIdle();
++
++  base::test::TestFuture<bool> retry;
++  controller_->RequestFailedNavigationProxy(GURL("https://www.cold.example/"),
++                                             retry.GetCallback());
++  environment_.RunUntilIdle();
++  ASSERT_TRUE(resume);
++  EXPECT_FALSE(retry.IsReady());
++  auto check_routes = [&](uint16_t port) {
++    ASSERT_TRUE(proxy_config_client_ && proxy_config_client_->last_config());
++    const auto& rules = proxy_config_client_->last_config()->rules;
++    net::ProxyInfo sibling;
++    rules.Apply(GURL("https://api.cold.example/"), &sibling);
++    ASSERT_FALSE(sibling.is_direct());
++    EXPECT_EQ(sibling.proxy_chain().First().GetHost(), "127.0.0.1");
++    EXPECT_EQ(sibling.proxy_chain().First().GetPort(), port);
++    net::ProxyInfo other;
++    rules.Apply(GURL("https://other.example/"), &other);
++    EXPECT_TRUE(other.is_direct());
++  };
++  check_routes(1);
++  std::move(resume).Run();
++  environment_.RunUntilIdle();
++  ASSERT_TRUE(retry.IsReady());
++  EXPECT_TRUE(retry.Get());
++  check_routes(23998);
++}
++
+ TEST_F(AccessWebsiteAccelerationControllerTest,
+        AndroidFailedNavigationRetryPromotesRollsBackAndRespectsEnterprise) {
+   using aegis_access::WebsiteSiteRouteChoice;

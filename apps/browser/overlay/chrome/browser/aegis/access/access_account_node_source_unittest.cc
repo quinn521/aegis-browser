@@ -346,15 +346,6 @@ class AccessAccountNodeSourceTest : public testing::Test {
   std::vector<std::shared_ptr<StagedRecord>> staged_launched_;
 };
 
-#if BUILDFLAG(IS_ANDROID)
-void SelectManualTestSite(Profile* profile) {
-  base::ListValue sites;
-  sites.Append("target.example");
-  profile->GetPrefs()->SetList(aegis::prefs::kWebsiteAcceleratedSites,
-                               std::move(sites));
-}
-#endif
-
 TEST_F(AccessAccountNodeSourceTest,
        FailsOverAfterTwoProbeFailuresOrCoreExitAndRevokesOnSignOut) {
   const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
@@ -478,7 +469,8 @@ TEST_F(AccessAccountNodeSourceTest,
 
 TEST_F(AccessAccountNodeSourceTest,
        AndroidFourStageLoopbackActivatesOnlyAfterNetworkAckAndHoldsPortUntilRemovalAck) {
-  SelectManualTestSite(profile_.get());
+  profile_->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                  "global");
   source_->SetCoreFactoryForTesting(base::BindRepeating(
       &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
   ManualAckCustomProxyConfigClient client(
@@ -543,7 +535,8 @@ TEST_F(AccessAccountNodeSourceTest,
 
 TEST_F(AccessAccountNodeSourceTest,
        NetworkServiceCrashScrubsOldCredentialsFailsClosedAndRotatesFreshLoopback) {
-  SelectManualTestSite(profile_.get());
+  profile_->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                  "global");
   source_->SetCoreFactoryForTesting(base::BindRepeating(
       &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
 
@@ -689,7 +682,8 @@ TEST_F(AccessAccountNodeSourceTest,
                     Profile::FromBrowserContext(context));
               }))
           .Build();
-  SelectManualTestSite(cold_profile.get());
+  cold_profile->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                      "global");
 
   auto* cold_transport =
       AccessNetworkContextTransport::GetOrCreate(cold_profile.get());
@@ -775,7 +769,8 @@ TEST_F(AccessAccountNodeSourceTest,
 
 TEST_F(AccessAccountNodeSourceTest,
        NetworkChangeAdvancesEpochAndReverifiesActiveCoreWithoutDirectLeak) {
-  SelectManualTestSite(profile_.get());
+  profile_->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                  "global");
   source_->SetCoreFactoryForTesting(base::BindRepeating(
       &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
   auto delegate = std::make_unique<network::NetworkServiceProxyDelegate>(
@@ -819,7 +814,8 @@ TEST_F(AccessAccountNodeSourceTest,
 
 TEST_F(AccessAccountNodeSourceTest,
        StaleNetworkAckAcrossSameEpochRestartDoesNotPrematurelyActivateNewCore) {
-  SelectManualTestSite(profile_.get());
+  profile_->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                  "global");
   source_->SetCoreFactoryForTesting(base::BindRepeating(
       &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
   ManualAckCustomProxyConfigClient client(
@@ -884,7 +880,8 @@ TEST_F(AccessAccountNodeSourceTest,
 
 TEST_F(AccessAccountNodeSourceTest,
        SuspendBootTimeAdvancePastLeaseRenewsSameNodeOnResumeWithoutFailover) {
-  SelectManualTestSite(profile_.get());
+  profile_->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                  "global");
   base::TimeDelta simulated_boottime = base::Hours(1);
   source_->SetBootTimeClockForTesting(base::BindRepeating(
       [](base::TimeDelta* now) { return *now; }, &simulated_boottime));
@@ -954,7 +951,8 @@ TEST_F(
                     Profile::FromBrowserContext(context));
               }))
           .Build();
-  SelectManualTestSite(early_profile.get());
+  early_profile->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                       "global");
 
   auto* early_transport =
       AccessNetworkContextTransport::GetOrCreate(early_profile.get());
@@ -1007,7 +1005,7 @@ TEST_F(
 
 TEST_F(
     AccessAccountNodeSourceTest,
-    ColdStartRevocationPurgesSitesAndLegacyGlobalCannotInstallAnAccountProxy) {
+    ColdStartRevokedSessionPurgesCachedPrefsLiftsManualFenceAndKeepsGlobalFailClosed) {
   base::ScopedTempDir cold_dir;
   ASSERT_TRUE(cold_dir.CreateUniqueTempDir());
   auto cold_profile =
@@ -1078,7 +1076,7 @@ TEST_F(
                                 net::ProxyRetryInfoMap(), &lifted_route);
   EXPECT_TRUE(lifted_route.is_direct());
 
-  // A legacy Global preference must not restore partition-wide proxying.
+  // In Global mode, sign-out/revocation must NOT silently downgrade to DIRECT.
   prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "global");
   cold_source->ApplyCatalogSnapshotForTesting(
       {.account_id = "",
@@ -1089,15 +1087,13 @@ TEST_F(
   environment_.RunUntilIdle();
 
   EXPECT_EQ(prefs->GetString(aegis::prefs::kWebsiteAccelerationMode), "global");
-  EXPECT_FALSE(
-      AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
-          cold_profile.get()));
-  net::ProxyInfo legacy_global;
-  legacy_global.UseDirect();
+  net::ProxyInfo global_fenced;
+  global_fenced.UseDirect();
   cold_delegate->OnResolveProxy(GURL("https://target.example/"),
                                 net::NetworkAnonymizationKey(), "GET",
-                                net::ProxyRetryInfoMap(), &legacy_global);
-  EXPECT_TRUE(legacy_global.is_direct());
+                                net::ProxyRetryInfoMap(), &global_fenced);
+  ASSERT_FALSE(global_fenced.is_direct());
+  EXPECT_EQ(global_fenced.proxy_chain().First().GetPort(), 1u);
 }
 
 TEST_F(AccessAccountNodeSourceTest,
@@ -1150,7 +1146,8 @@ TEST_F(AccessAccountNodeSourceTest,
 
 TEST_F(AccessAccountNodeSourceTest,
        ReplacementNetworkContextBeforeOldDisconnectScrubsCredentialsAndRotatesCleanly) {
-  SelectManualTestSite(profile_.get());
+  profile_->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                  "global");
   source_->SetCoreFactoryForTesting(base::BindRepeating(
       &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
 
@@ -1347,7 +1344,7 @@ TEST_F(AccessAccountNodeSourceTest,
 TEST_F(AccessAccountNodeSourceTest,
        EnterpriseManagedDirectPolicySuppressesAndroidAccountProxyConfigAndFence) {
   auto* prefs = profile_->GetPrefs();
-  SelectManualTestSite(profile_.get());
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "global");
   EXPECT_TRUE(
       AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
           profile_.get()));
@@ -1439,7 +1436,7 @@ TEST_F(AccessAccountNodeSourceTest,
 TEST_F(AccessAccountNodeSourceTest,
        PublishLoopbackWhenIntentClearedReplacesStaleRulesWithEmptyReverseBypass) {
   auto* prefs = profile_->GetPrefs();
-  SelectManualTestSite(profile_.get());
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "global");
   auto delegate = std::make_unique<network::NetworkServiceProxyDelegate>(
       std::move(context_params_.initial_custom_proxy_config),
       std::move(context_params_.custom_proxy_config_client_receiver),
@@ -1450,17 +1447,17 @@ TEST_F(AccessAccountNodeSourceTest,
       owner_, 24001, "Basic dXNlcjpwYXNz", pub1.GetCallback());
   EXPECT_TRUE(pub1.Get());
 
-  net::ProxyInfo selected_route;
-  selected_route.UseDirect();
+  net::ProxyInfo global_route;
+  global_route.UseDirect();
   delegate->OnResolveProxy(GURL("https://target.example/"),
                            net::NetworkAnonymizationKey(), "GET",
-                           net::ProxyRetryInfoMap(), &selected_route);
-  ASSERT_FALSE(selected_route.is_direct());
-  EXPECT_EQ(selected_route.proxy_chain().First().GetPort(), 24001u);
+                           net::ProxyRetryInfoMap(), &global_route);
+  ASSERT_FALSE(global_route.is_direct());
+  EXPECT_EQ(global_route.proxy_chain().First().GetPort(), 24001u);
 
   // Switch back to manual with zero sites: re-publishing loopback registration
-  // must replace the stale site rules with an empty reverse_bypass config so
-  // unmatched URLs resolve DIRECT instead of resurrecting deleted site rules.
+  // must replace the stale Global rules with an empty reverse_bypass config so
+  // unmatched URLs resolve DIRECT instead of resurrecting deleted Global rules.
   prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "manual");
   prefs->ClearPref(aegis::prefs::kWebsiteAcceleratedSites);
   base::test::TestFuture<bool> pub2;
@@ -1478,7 +1475,8 @@ TEST_F(AccessAccountNodeSourceTest,
 
 TEST_F(AccessAccountNodeSourceTest,
        SeamlessPreExpiryLeaseRenewalPreparesStandbyAndCutsOverWithoutFence) {
-  SelectManualTestSite(profile_.get());
+  profile_->GetPrefs()->SetString(aegis::prefs::kWebsiteAccelerationMode,
+                                  "global");
   base::TimeDelta simulated_boottime = base::Hours(1);
   source_->SetBootTimeClockForTesting(base::BindRepeating(
       [](base::TimeDelta* now) { return *now; }, &simulated_boottime));
@@ -1547,19 +1545,6 @@ TEST_F(AccessAccountNodeSourceTest,
   EXPECT_FALSE(staged_launched_[1]->activated);
   EXPECT_FALSE(staged_launched_[0]->stopped);
 
-  // A site choice made during cutover must wait for the standby core instead
-  // of republishing the port that the upcoming ACK will retire.
-  base::ListValue changed_sites;
-  changed_sites.Append("second.org");
-  prefs->SetList(aegis::prefs::kWebsiteAcceleratedSites,
-                 std::move(changed_sites));
-  base::test::TestFuture<bool> reconcile_done;
-  source_->ReconcileAndroidSiteAndModeConfig(
-      /*enterprise_proxy_managed=*/false, reconcile_done.GetCallback());
-  environment_.RunUntilIdle();
-  ASSERT_EQ(client.updates.size(), 1u);
-  EXPECT_FALSE(reconcile_done.IsReady());
-
   // Single cutover ACK retires old core #1 and immediately activates core #2.
   client.FlushNextAck();
   environment_.RunUntilIdle();
@@ -1568,14 +1553,6 @@ TEST_F(AccessAccountNodeSourceTest,
   EXPECT_TRUE(staged_launched_[1]->activated);
   EXPECT_TRUE(source_->is_ready());
   EXPECT_EQ(source_->active_port(), staged_launched_[1]->port);
-  ASSERT_EQ(client.updates.size(), 1u);
-  net::ProxyInfo new_site;
-  client.updates.front().config->rules.Apply(GURL("https://second.org/"),
-                                             &new_site);
-  EXPECT_EQ(new_site.proxy_chain().First().GetPort(), staged_launched_[1]->port);
-  EXPECT_FALSE(reconcile_done.IsReady());
-  client.FlushNextAck();
-  EXPECT_TRUE(reconcile_done.Get());
 }
 
 TEST_F(
@@ -1738,85 +1715,6 @@ TEST_F(AccessAccountNodeSourceTest,
        .failed = false,
        .session_revoked = true});
   EXPECT_EQ(prefs->GetList(aegis::prefs::kWebsiteAcceleratedSites).size(), 1u);
-}
-#else  // BUILDFLAG(IS_ANDROID)
-
-TEST_F(AccessAccountNodeSourceTest,
-       AndroidReconcileMatchesSubdomainsAndRepublishesAfterStage3bActivation) {
-  auto* prefs = profile_->GetPrefs();
-  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "manual");
-  {
-    base::ListValue sites;
-    sites.Append("example.com");
-    prefs->SetList(aegis::prefs::kWebsiteAcceleratedSites, std::move(sites));
-  }
-
-  source_->SetCoreFactoryForTesting(base::BindRepeating(
-      &AccessAccountNodeSourceTest::CreateStagedCore, base::Unretained(this)));
-  ManualAckCustomProxyConfigClient client(
-      std::move(context_params_.custom_proxy_config_client_receiver));
-
-  const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');
-  source_->ApplyCatalogSnapshotForTesting(
-      {.account_id = "acct-android-reconcile",
-       .generation = 1,
-       .loading = false,
-       .failed = false,
-       .nodes = {n1}});
-
-  base::test::TestFuture<bool> ready;
-  source_->EnsureAndroidAccountRouteReady(ready.GetCallback());
-  environment_.RunUntilIdle();
-
-  // Stage 3a published the activating port; core is awaiting registration ACK.
-  ASSERT_EQ(staged_launched_.size(), 1u);
-  ASSERT_EQ(client.updates.size(), 1u);
-  EXPECT_FALSE(staged_launched_[0]->activated);
-
-  // Verify subdomain matching on the published manual reverse-bypass config.
-  net::ProxyInfo sub_route;
-  client.updates.front().config->rules.Apply(GURL("https://www.example.com/"),
-                                             &sub_route);
-  EXPECT_FALSE(sub_route.is_direct());
-  net::ProxyInfo other_route;
-  client.updates.front().config->rules.Apply(GURL("https://other.org/"),
-                                             &other_route);
-  EXPECT_TRUE(other_route.is_direct());
-
-  // While Stage 3b is still in flight, add a second site and trigger reconcile.
-  // Must defer republish without fencing over the activating port.
-  {
-    base::ListValue sites;
-    sites.Append("example.com");
-    sites.Append("second.org");
-    prefs->SetList(aegis::prefs::kWebsiteAcceleratedSites, std::move(sites));
-  }
-  base::test::TestFuture<bool> reconcile_done;
-  source_->ReconcileAndroidSiteAndModeConfig(
-      /*enterprise_proxy_managed=*/false, reconcile_done.GetCallback());
-  environment_.RunUntilIdle();
-  EXPECT_EQ(client.updates.size(), 1u);
-  EXPECT_FALSE(reconcile_done.IsReady());
-
-  // Flushing Stage 3a ACK activates the core and immediately triggers a single
-  // deferred republish containing both sites, keeping both `ready` and
-  // `reconcile_done` waiting until that merged republish is ACKed.
-  client.FlushNextAck();
-  environment_.RunUntilIdle();
-  EXPECT_TRUE(staged_launched_[0]->activated);
-  EXPECT_FALSE(ready.IsReady());
-  EXPECT_FALSE(reconcile_done.IsReady());
-  ASSERT_EQ(client.updates.size(), 1u);
-
-  net::ProxyInfo second_route;
-  client.updates.front().config->rules.Apply(GURL("https://app.second.org/"),
-                                             &second_route);
-  EXPECT_FALSE(second_route.is_direct());
-
-  client.FlushNextAck();
-  environment_.RunUntilIdle();
-  EXPECT_TRUE(ready.Get());
-  EXPECT_TRUE(reconcile_done.Get());
 }
 #endif
 

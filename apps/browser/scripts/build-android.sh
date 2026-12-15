@@ -227,10 +227,33 @@ if ! grep -q "android" "$CHROMIUM_ROOT/.gclient" 2>/dev/null; then
   exit 1
 fi
 
+android_access_core() {
+  if [[ -n "$product_commit" ]]; then
+    bash -c "$core_script" build-android-access-core.sh "$SRC" "$OUT" --product "$product_top" "$product_commit" "$@" </dev/null
+  else
+    bash "$ROOT_DIR/scripts/build-android-access-core.sh" "$SRC" "$OUT" "$@"
+  fi
+}
+
+cleanup_access_core() {
+  trap - EXIT
+  if [[ -L "$SRC/out/.aegis-access-input" || -e "$SRC/out/.aegis-access-input" ]]; then
+    android_access_core --cleanup
+  fi
+}
+
+stage_access_core() {
+  if [[ -n "$product_commit" ]]; then
+    core_script="$(git --no-replace-objects -C "$product_top" show "${product_commit}:${rel_prefix}scripts/build-android-access-core.sh")"
+  fi
+  android_access_core
+  trap cleanup_access_core EXIT
+}
+
 verify_bundle_source_drivers() {
   if [[ -z "$product_top" ]]; then return 0; fi
   local driver
-  for driver in scripts/verify-build-source.py scripts/ci/candidate.py scripts/release-contract.py \
+  for driver in scripts/build-android-access-core.sh scripts/verify-build-source.py scripts/ci/candidate.py scripts/release-contract.py \
       scripts/ci/android_build_snapshot.py scripts/ci/android_cipd.py; do
     if [[ -L "$ROOT_DIR/$driver" ]] ||
         ! git -C "$product_top" show "${product_commit}:${rel_prefix}$driver" | cmp -s - "$ROOT_DIR/$driver"; then
@@ -270,7 +293,14 @@ if [[ -n "$bundle_profile" ]]; then
     echo "Android App Bundle requires committed versionName and versionCode." >&2
     exit 1
   fi
+  case "$bundle_profile" in
+    alpha) browser_channel=canary; product_channel=alpha ;;
+    beta) browser_channel=beta; product_channel=beta ;;
+    release) browser_channel=stable; product_channel=stable ;;
+  esac
   args="$(sed -E "s/^android_override_version_name = .*/android_override_version_name = \"$AEGIS_ANDROID_VERSION_NAME\"/;
+    s/^android_channel = .*/android_channel = \"$browser_channel\"/;
+    s/^aegis_android_access_product_channel = .*/aegis_android_access_product_channel = \"$product_channel\"/;
     s/^android_override_version_code = .*/android_override_version_code = \"$AEGIS_ANDROID_VERSION_CODE\"/" <<< "$args")"
   if [[ "$bundle_profile" == release ]]; then
     args="$(sed -E 's/^symbol_level = [0-9]+$/symbol_level = 1/' <<< "$args")"
@@ -280,10 +310,14 @@ if [[ -n "$bundle_profile" ]]; then
     fi
   fi
   args="$(printf '%s\n%s' "$args" 'debuggable_apks = false')"
+  if [[ "$bundle_profile" != release ]]; then
+    stage_access_core
+  fi
   configure_delivery_ccache
   "$GN" gen "$OUT" --args="$args"
-  if (( has_profile_helper )); then aegis_android_verify_gn_args "$OUT" default "$GN"; fi
+  if (( has_profile_helper )); then aegis_android_verify_gn_args "$OUT" "bundle-$bundle_profile" "$GN"; fi
   autoninja -C "$OUT" chrome_public_bundle
+  if [[ "$bundle_profile" != release ]]; then cleanup_access_core; fi
   if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
     verify_bundle_source_drivers
     if ! python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android >/dev/null ||
@@ -297,7 +331,7 @@ if [[ -n "$bundle_profile" ]]; then
       echo "Android App Bundle GN arguments changed during compilation." >&2
       exit 1
     fi
-    aegis_android_verify_gn_args "$OUT" default "$GN"
+    aegis_android_verify_gn_args "$OUT" "bundle-$bundle_profile" "$GN"
   fi
   exit 0
 fi
@@ -324,7 +358,7 @@ apk_args_match() {
 cd "$SRC"
 if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
   # Replace any retained candidate graph from the old shared output before Ninja.
-  android_apk_receipt begin "$SRC" "$OUT" --verified-source "$verified_source"
+  android_apk_receipt begin "$SRC" "$OUT" --product-commit "$product_commit" --verified-source "$verified_source"
   echo "Generating $OUT with $selected_profile…"
   "$GN" gen "$OUT" --args="$profile_args"
 elif [[ -f "$OUT/build.ninja" ]]; then
@@ -338,8 +372,10 @@ else
 fi
 if (( has_profile_helper )); then aegis_android_verify_gn_args "$OUT" "$selected_profile" "$GN"; fi
 
+stage_access_core
 echo "Building ${apk_targets[*]} at $OUT…"
 autoninja -C "$OUT" "${apk_targets[@]}"
+cleanup_access_core
 if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]] || (( has_profile_helper )); then
   apk_args_match <(printf '%s\n' "$profile_args") "$OUT/args.gn" || {
     echo 'Android APK build args changed or differ from the product template.' >&2

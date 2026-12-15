@@ -158,8 +158,7 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
   const manualOption = new Option(t("手动（默认）", "Manual (default)"), "manual");
   const autoOption = new Option(t("自动", "Auto"), "auto");
   const globalOption = new Option(t("全局", "Global"), "global");
-  let globalAdmitted = false;
-  modes.replaceChildren(manualOption, autoOption);
+  modes.replaceChildren(manualOption, autoOption, globalOption);
   modeLabel.textContent = t("网站加速模式", "Website acceleration mode");
   switchManual.textContent = t("切回手动", "Switch to Manual");
   if (regionLabel && regionSelect) {
@@ -376,17 +375,18 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
   }
 
   function paint(state) {
-    const nextGlobalAdmitted = state.globalSupported !== false &&
-      state.globalModeAdmitted !== false &&
+    const globalAdmitted = state.globalModeAdmitted !== false &&
       (state.globalModeAdmitted === true || state.devAlphaExtensions !== false);
-    if (nextGlobalAdmitted !== globalAdmitted) {
-      globalAdmitted = nextGlobalAdmitted;
-      modes.replaceChildren(...(globalAdmitted
-        ? [manualOption, autoOption, globalOption]
-        : [manualOption, autoOption]));
+    const expectedOptions = globalAdmitted
+      ? [manualOption, autoOption, globalOption]
+      : [manualOption, autoOption];
+    if (modes.options.length !== expectedOptions.length ||
+        Array.from(modes.options).some((opt, idx) => opt !== expectedOptions[idx])) {
+      modes.replaceChildren(...expectedOptions);
     }
-    const mode = state.mode === "auto" || (state.mode === "global" && globalAdmitted)
-      ? state.mode : "manual";
+    const mode = (state.mode === "global" && globalAdmitted) || state.mode === "auto"
+      ? state.mode
+      : "manual";
     const autoSupported = state.automaticSupported !== false;
     autoOption.disabled = !autoSupported;
     autoOption.text = autoSupported
@@ -675,7 +675,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
   const hasProxyNodes = Boolean(el("proxyMode") && el("proxyNodes"));
   const hasWebsiteAccelPanel = Boolean(el("websiteAcceleration"));
   const isMacPlatform = Boolean(globalThis.navigator?.platform?.startsWith("Mac"));
-  const signedOutWebsiteAccel = hasWebsiteAccelPanel && (isMacPlatform || !hasProxyNodes);
+  const signedOutWebsiteAccel = hasWebsiteAccelPanel && isMacPlatform;
   const show = hasProxyNodes
     ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
     : () => {};
@@ -866,17 +866,16 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
         // A subscription response can lose its account binding after a valid session.
         // Confirm the new session before showing the sign-in action.
         clear();
-        showWebsiteAccel(signedOutWebsiteAccel);
+        if (signedOutWebsiteAccel) showWebsiteAccel(true);
         plan.textContent = checking;
         delay = 10000;
       } else {
         setSigninRequired?.(false);
         root.hidden = false;
         // 服务不可达与已退出是两种状态。仅已核验的账号可以继续看到占位行或节点控件。
-        // 网站加速模式依赖本地控制器状态，断网或门户不可达时仍需显示面板以便用户切回手动。
         if (!verified) {
           clear();
-          showWebsiteAccel(signedOutWebsiteAccel);
+          if (signedOutWebsiteAccel) showWebsiteAccel(true);
         } else {
           setQuota(undefined, true);
         }
@@ -912,6 +911,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
   }, {once: true});
   document.addEventListener("visibilitychange", () => recheckSession(0), {signal});
   plan.textContent = checking;
+  // 本地模式恢复不应等待门户确认登录状态。
   if (signedOutWebsiteAccel) showWebsiteAccel(true);
   return refresh();
 }

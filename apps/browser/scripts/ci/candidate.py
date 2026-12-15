@@ -2640,11 +2640,12 @@ def build(name, evidence, *, mac_upstream=False):
                 if name == 'android':
                     from android_cipd import (
                         android_build_uses_private_inputs, require_legacy_android_output,
-                        require_sync_solutions, trusted_build_directory,
+                        require_sync_solutions, retire_android_access_inputs, trusted_build_directory,
                     )
                     private_inputs = android_build_uses_private_inputs(site, src, descriptor=site_fd,
                                                                        expected_identity=expected_identity)
                     if not private_inputs:
+                        retire_android_access_inputs(site, src, out)
                         require_legacy_android_output(site, src, out)
                         counter = tracking / 'build-number.json'
                         require_sync_solutions(site, [], files=[('src', counter.relative_to(src).as_posix())])
@@ -2805,8 +2806,20 @@ def build(name, evidence, *, mac_upstream=False):
                                                    src, evidence / 'gn-profile.log', out, minimum,
                                                    site_fd=site_fd, supervisor=supervisor)
                         require_android_candidate_paths(out)
-                    run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src,
-                        evidence / 'build.log', out, minimum, site_fd=site_fd, supervisor=supervisor)
+                    if name == 'android':
+                        core_script = evidence / 'build-android-access-core.sh'
+                        replace_file(core_script, _git_blob(
+                            ROOT, f'{product_commit}:apps/browser/scripts/build-android-access-core.sh',
+                            BROWSER / 'scripts/build-android-access-core.sh'))
+                        core = ['/bin/bash', core_script, src, out, '--product', ROOT, product_commit]
+                        run(core, src, evidence / 'android-access-core.log', out, minimum,
+                            site_fd=site_fd, supervisor=supervisor)
+                    try:
+                        run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src,
+                            evidence / 'build.log', out, minimum, site_fd=site_fd, supervisor=supervisor)
+                    finally:
+                        if name == 'android' and os.path.lexists(out.parent / '.aegis-access-input'):
+                            subprocess.run([*core, '--cleanup'], cwd=src, check=True, stdin=subprocess.DEVNULL)
                     if name == 'android':
                         require_android_candidate_paths(out)
                         if args_file.read_text(encoding='utf-8') != expected_args:

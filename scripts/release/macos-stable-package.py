@@ -200,7 +200,18 @@ def stage_package(inputs, output, distribution, public_key, version):
         run('ditto', '-x', '-k', archive, stage)
         require(plistlib.loads((staged / 'Contents/Info.plist').read_bytes()).get('AegisProductVersion') == version,
                 '包内产品版本不匹配')
-        packager.install_macos(staged, ROOT)
+        source_repository = os.environ.get('GITHUB_REPOSITORY') or REPOSITORY
+        source_binding = packager.verify_product_repository(
+            ROOT, os.environ['GITHUB_SHA'], source_repository, os.environ,
+            allow_unverified=False,
+        )
+        release_args = ROOT / 'apps/browser/args/aegis-release.gn'
+        packager.install_macos(
+            staged, ROOT,
+            source_binding=source_binding,
+            source_commit=os.environ['GITHUB_SHA'],
+            **packager.release_notice_flags(release_args),
+        )
         sparkle.embed(staged, distribution, public_key, None)
         info = plistlib.loads((staged / 'Contents/Info.plist').read_bytes())
         require(info.get('CFBundleVersion') == bundle and
@@ -212,8 +223,10 @@ def stage_package(inputs, output, distribution, public_key, version):
         identity_name = os.environ['AEGIS_MACOS_DEVELOPER_ID']
         keychain = os.environ['AEGIS_MACOS_SIGNING_KEYCHAIN']
         entitlements = {role: str(inputs / f'{role}.plist') for role in ('app', 'renderer', 'gpu')}
-        commands = packager.sign_plan(staged, identity_name, keychain, True, entitlements)
-        packager.run_sign_commands(staged, commands, lambda command: run(*command), ROOT)
+        fingerprint = os.environ.get('AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT')
+        with packager.touch_id_entitlements(staged, entitlements, os.environ, scratch) as signed_entitlements:
+            commands = packager.sign_plan(staged, identity_name, keychain, True, signed_entitlements, fingerprint)
+            packager.run_sign_commands(staged, commands, lambda command: run(*command), ROOT)
         team = os.environ['AEGIS_APPLE_TEAM_ID']
         requirement = f'=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "{team}"'
         run('codesign', '--verify', '--deep', '--strict', '--test-requirement', requirement, staged)
@@ -248,7 +261,18 @@ def stage_ad_hoc(inputs, output, version):
         run('ditto', '-x', '-k', archive, stage)
         require(plistlib.loads((staged / 'Contents/Info.plist').read_bytes()).get('AegisProductVersion') == version,
                 '包内产品版本不匹配')
-        packager.install_macos(staged, ROOT)
+        source_repository = os.environ.get('GITHUB_REPOSITORY') or REPOSITORY
+        source_binding = packager.verify_product_repository(
+            ROOT, os.environ['GITHUB_SHA'], source_repository, os.environ,
+            allow_unverified=False,
+        )
+        release_args = ROOT / 'apps/browser/args/aegis-release.gn'
+        packager.install_macos(
+            staged, ROOT,
+            source_binding=source_binding,
+            source_commit=os.environ['GITHUB_SHA'],
+            **packager.release_notice_flags(release_args),
+        )
         sparkle.stamp_app(staged)
         info = plistlib.loads((staged / 'Contents/Info.plist').read_bytes())
         require(info.get('CFBundleShortVersionString') == sparkle.short_version(version) and
