@@ -209,6 +209,54 @@ class LegacyAndroidSiteTests(unittest.TestCase):
                 self.assertFalse(self.lock.exists())
                 metadata.unlink()
 
+    def test_apk_begin_retires_stale_ninja_input_before_output_check(self):
+        import android_apk
+
+        self.make_output()
+        stage = self.output.parent / '.aegis-access-input' / self.output.name
+        stage.mkdir(parents=True)
+        library = stage / 'libaegis_android_access_core.so'
+        library.write_bytes(b'previous build')
+        copy = self.output / 'copy'
+        os.link(library, copy)
+        with self.assertRaisesRegex(ValueError, 'hardlinks'):
+            android_apk.verify_output_paths(self.source, self.output)
+        argv = ['android_apk.py', 'begin', str(self.source), str(self.output), '--product-commit', 'a' * 40]
+        with (patch.object(sys, 'argv', argv), patch.object(android_apk, 'check_site_lock'),
+              patch.object(android_apk, 'site_lock_mode', return_value='exclusive'),
+              patch.object(android_apk, 'source_identity', return_value={'product': {'commit': 'a' * 40}}) as identity):
+            for expected in ([], ['--product-commit', ''], ['--product-commit', 'b' * 40]):
+                with (self.subTest(expected=expected), patch.object(sys, 'argv', argv[:-2] + expected),
+                      self.assertRaisesRegex(ValueError, 'Access core commit')):
+                    android_apk.main()
+                self.assertTrue(library.exists())
+                self.assertFalse((self.output / android_apk.RECEIPT).exists())
+            identity.reset_mock()
+            android_apk.main()
+            identity.assert_called_once_with(self.source, None)
+        self.assertEqual(android_apk.read_receipt(self.output / android_apk.RECEIPT)['product']['commit'], 'a' * 40)
+        self.assertFalse(stage.exists())
+        self.assertEqual(copy.stat().st_nlink, 1)
+        self.assertEqual(copy.read_bytes(), b'previous build')
+
+    def test_access_input_guard_rejects_mounts_and_foreign_owners(self):
+        stage = self.output.parent / '.aegis-access-input' / self.output.name
+        stage.mkdir(parents=True)
+        library = stage / 'libaegis_android_access_core.so'
+        library.touch()
+
+        def verify():
+            cipd.require_legacy_android_output(self.site, self.source, stage, access_inputs=True)
+
+        verify()
+        for path in (stage.parent, stage, library):
+            with self.subTest(path=path), self.other_owner(path), self.assertRaises(ValueError):
+                verify()
+            with (self.subTest(mount=path), patch.object(cipd.sys, 'platform', 'linux'),
+                  patch.object(cipd, 'linux_mounts', return_value=[(b'0:1', Path('/'), path)]),
+                  patch.object(cipd, 'require_owned_mount'), self.assertRaisesRegex(ValueError, 'Unexpected mount')):
+                verify()
+
     def test_reused_output_validates_graph_and_artifacts(self):
         def verify():
             cipd.require_legacy_android_output(self.site, self.source, self.output)

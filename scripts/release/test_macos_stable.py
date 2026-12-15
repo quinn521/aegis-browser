@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import plistlib
 import struct
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -29,6 +30,36 @@ VERSION = '7.6.0.349'
 SOURCE = 'a' * 40
 TAG = 'v' + VERSION
 DMG = 'GCSA-aegis-7.6.0.349-mac-arm64.dmg'
+
+
+def make_binding(checkout_root, sha, repo, _env=None, **_kw):
+    resolved = Path(checkout_root).resolve()
+
+    def fake_runner(command, **_kwargs):
+        if '--show-toplevel' in command:
+            return subprocess.CompletedProcess(command, 0, str(resolved) + '\n', '')
+        if 'rev-parse' in command:
+            return subprocess.CompletedProcess(command, 0, sha + '\n', '')
+        if 'remote.origin.url' in command:
+            return subprocess.CompletedProcess(command, 0, f'https://github.com/{repo}.git\n', '')
+        if 'status' in command:
+            return subprocess.CompletedProcess(command, 0, '', '')
+        raise AssertionError(f'Unexpected git command: {command}')
+
+    return pkg.packager.verify_github_actions_checkout_repository(
+        resolved,
+        sha,
+        repo,
+        {
+            'GITHUB_ACTIONS': 'true',
+            'GITHUB_RUN_ID': '123',
+            'GITHUB_RUN_ATTEMPT': '1',
+            'GITHUB_REPOSITORY': repo,
+            'GITHUB_SHA': sha,
+        },
+        expected_root=resolved,
+        runner=fake_runner,
+    )
 
 
 def acceptance_record():
@@ -112,7 +143,7 @@ class StableChannelTests(unittest.TestCase):
                 'CFBundleShortVersionString': pkg.sparkle.short_version(VERSION),
                 'AegisChromiumVersion': '158.0.8127.89',
                 'SUPublicEDKey': public_key, 'SURequireSignedFeed': True, 'SUVerifyUpdateBeforeExtraction': True}
-        env = {'GITHUB_SHA': SOURCE, 'AEGIS_APPLE_TEAM_ID': 'A' * 10,
+        env = {'GITHUB_REPOSITORY': pkg.REPOSITORY, 'GITHUB_SHA': SOURCE, 'AEGIS_APPLE_TEAM_ID': 'A' * 10,
                'AEGIS_MACOS_DEVELOPER_ID': 'fixture identity', 'AEGIS_MACOS_SIGNING_KEYCHAIN': 'fixture keychain'}
         checkout_head = SOURCE
         checkout_status = ''
@@ -132,11 +163,18 @@ class StableChannelTests(unittest.TestCase):
 
         def sign_plan(app, *_):
             resources = app / 'Contents/Resources'
-            for staged, original in (
-                ('AegisThirdPartyNotices.txt', 'apps/browser/MACOS_THIRD_PARTY_NOTICES.txt'),
-                ('AegisLibtorrentRouteSource.txt', 'apps/browser/overlay/third_party/aegis_libtorrent/UPSTREAM_ROUTE_H.txt'),
-            ):
-                self.assertEqual((resources / staged).read_bytes(), (pkg.ROOT / original).read_bytes())
+            installed_notices = (resources / 'AegisThirdPartyNotices.txt').read_bytes()
+            base_notices = (pkg.ROOT / 'apps/browser/MACOS_THIRD_PARTY_NOTICES.txt').read_bytes()
+            self.assertTrue(installed_notices.startswith(base_notices))
+            self.assertIn(f'Product repository: {pkg.REPOSITORY}'.encode(), installed_notices)
+            self.assertIn(f'Product commit: {SOURCE}'.encode(), installed_notices)
+            self.assertIn(f'https://github.com/{pkg.REPOSITORY}/tree/{SOURCE}'.encode(), installed_notices)
+            self.assertIn(b'FFmpeg linking mode: non-component build', installed_notices)
+            self.assertIn(b'configured to generate full Chromium third-party credits', installed_notices)
+            self.assertEqual(
+                (resources / 'AegisLibtorrentRouteSource.txt').read_bytes(),
+                (pkg.ROOT / 'apps/browser/overlay/third_party/aegis_libtorrent/UPSTREAM_ROUTE_H.txt').read_bytes(),
+            )
             return []
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -144,8 +182,15 @@ class StableChannelTests(unittest.TestCase):
             archive = root / 'unsigned.zip'
             with (patch.dict(os.environ, env), patch.object(pkg, 'check_inputs', return_value=archive),
                   patch.object(pkg, 'run', side_effect=command), patch.object(pkg.sparkle, 'embed'),
-                  patch.object(pkg, 'notarize'), patch.object(pkg.packager, 'sign_plan', side_effect=sign_plan) as sign):
+                  patch.object(pkg, 'notarize'), patch.object(pkg.packager, 'sign_plan', side_effect=sign_plan) as sign,
+                  patch.object(pkg.packager, 'verify_product_repository', side_effect=make_binding)):
                 dmg, _ = pkg.stage_package(root, root / 'output', root, public_key, VERSION)
+                preset = root / 'apps/browser/args/aegis-release.gn'
+                preset.parent.mkdir(parents=True)
+                preset.write_text((pkg.ROOT / 'apps/browser/args/aegis-release.gn').read_text().replace(
+                    'is_component_build = false', 'is_component_build = !false'))
+                with patch.object(pkg, 'ROOT', root), self.assertRaisesRegex(ValueError, 'is_component_build'):
+                    pkg.stage_package(root, root / 'ambiguous', root, public_key, VERSION)
                 self.assertEqual(dmg.read_bytes(), b'dmg')
                 sign.assert_called_once()
                 for label, checkout_head, checkout_status in (
@@ -190,8 +235,15 @@ class StableChannelTests(unittest.TestCase):
             archive = root / 'unsigned.zip'
             with (patch.dict(os.environ, env), patch.object(pkg, 'check_inputs', return_value=archive),
                   patch.object(pkg, 'run', side_effect=command),
-                  patch.object(pkg.packager, 'sign_plan', side_effect=sign_plan)):
+                  patch.object(pkg.packager, 'sign_plan', side_effect=sign_plan),
+                  patch.object(pkg.packager, 'verify_product_repository', side_effect=make_binding)):
                 dmg = pkg.stage_ad_hoc(root, root / 'output', VERSION)
+                preset = root / 'apps/browser/args/aegis-release.gn'
+                preset.parent.mkdir(parents=True)
+                preset.write_text((pkg.ROOT / 'apps/browser/args/aegis-release.gn').read_text().replace(
+                    'is_component_build = false', 'is_component_build = !false'))
+                with patch.object(pkg, 'ROOT', root), self.assertRaisesRegex(ValueError, 'is_component_build'):
+                    pkg.stage_ad_hoc(root, root / 'ambiguous', VERSION)
             self.assertEqual(dmg.read_bytes(), b'ad-hoc')
             receipt = json.loads((root / 'output/ad-hoc.json').read_text())
             self.assertEqual(receipt['identity'], '-')
@@ -270,7 +322,8 @@ class StableChannelTests(unittest.TestCase):
             with (patch.dict(os.environ, env), patch.object(pkg, 'check_inputs', return_value=archive),
                   patch.object(pkg, 'run', side_effect=command), patch.object(pkg.sparkle, 'embed'),
                   patch.object(pkg, 'notarize'), patch('third_party_notices.read', side_effect=read_fixture),
-                  patch.object(pkg.packager, 'read_notice_input', side_effect=read_fixture)):
+                  patch.object(pkg.packager, 'read_notice_input', side_effect=read_fixture),
+                  patch.object(pkg.packager, 'verify_product_repository', side_effect=make_binding)):
                 dmg_out, _ = pkg.stage_package(root, root / 'output', root, public_key, VERSION)
                 self.assertEqual(dmg_out.read_bytes(), b'dmg')
                 self.assertEqual(observed['manifest']['binaryRelativePath'], 'Helpers/xray')
@@ -312,7 +365,8 @@ class StableChannelTests(unittest.TestCase):
             with (patch.dict(os.environ, env), patch.object(pkg, 'check_inputs', return_value=archive),
                   patch.object(pkg, 'run', side_effect=forged_command), patch.object(pkg.sparkle, 'embed'),
                   patch.object(pkg, 'notarize'), patch('third_party_notices.read', side_effect=read_fixture),
-                  patch.object(pkg.packager, 'read_notice_input', side_effect=read_fixture)):
+                  patch.object(pkg.packager, 'read_notice_input', side_effect=read_fixture),
+                  patch.object(pkg.packager, 'verify_product_repository', side_effect=make_binding)):
                 with self.assertRaisesRegex(ValueError, 'no matching license and source record'):
                     pkg.stage_package(root, root / 'output-forged', root, public_key, VERSION)
                 self.assertEqual(codesign_calls, [])

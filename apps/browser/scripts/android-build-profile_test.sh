@@ -35,11 +35,13 @@ assert_assignment() {
 product_args="$BROWSER_DIR/args/aegis-android.gn"
 production_default="$(aegis_android_gn_args "$product_args" default)"
 [[ "$production_default" == "$(cat "$product_args")" ]] || fail "default 配置改动了产品模板"
-assert_assignment "$production_default" android_channel '"default"'
+assert_assignment "$production_default" android_channel '"dev"'
+assert_assignment "$production_default" aegis_android_access_product_channel '"debug"'
 assert_assignment "$production_default" chrome_public_manifest_package '"com.gcsa.aegis"'
 assert_assignment "$production_default" target_cpu '"arm64"'
 production_alpha="$(aegis_android_gn_args "$product_args" internal-alpha)"
 assert_assignment "$production_alpha" android_channel '"canary"'
+assert_assignment "$production_alpha" aegis_android_access_product_channel '"alpha"'
 
 ARGS_FILE="$TEST_ROOT/base.gn"
 printf '%s\n' 'android_channel = "default"' 'chrome_public_manifest_package = "com.gcsa.aegis"' \
@@ -161,6 +163,7 @@ fixture_out="$fixture_chromium/src/out/AegisAndroid"
 mkdir -p "$fixture/scripts/ci" "$fixture/args" "$fixture_out"
 cp "$SCRIPT_DIR/"{build-android.sh,android-build-profile.sh,build_processes.py,common.sh,release-contract.py,verify-build-source.py} "$fixture/scripts/"
 cp "$SCRIPT_DIR/ci/"{android_apk.py,android_build_snapshot.py,android_cipd.py,candidate.py} "$fixture/scripts/ci/"
+printf '%s\n' 'touch "$2/core-built"' > "$fixture/scripts/build-android-access-core.sh"
 git -C "$fixture_product" init -q
 git -C "$fixture_product" config user.name 'Aegis fixture'
 git -C "$fixture_product" config user.email 'fixture@example.invalid'
@@ -244,7 +247,7 @@ check_default_build_rejects_enabled_args
         ;;
       args)
         [[ "$3" == --list && "$4" == --short && "$5" == --json ]] || return 1
-        local enabled=false product='\"unknown\"' channel='\"default\"' package='\"com.gcsa.aegis\"'
+        local enabled=false product='\"debug\"' channel='\"dev\"' package='\"com.gcsa.aegis\"'
         if grep -Fxq 'import("//internal.gni")' "$2/args.gn"; then
           enabled=true product='\"alpha\"'
         elif grep -Fxq 'aegis_android_internal_access_options = true' "$2/args.gn"; then
@@ -254,7 +257,7 @@ check_default_build_rejects_enabled_args
           package='\"com.gcsa.aegis.internal\"'
         fi
         if [[ "${GN_PROFILE_WRONG_CHANNEL:-}" == 1 ]]; then
-          channel='\"dev\"'
+          channel='\"stable\"'
         fi
         if [[ "${GN_PROFILE_DIAGNOSTICS:-}" == 1 && "${6:-}" != -q ]]; then
           printf '%s\n' 'aegis_android_internal_access_options = false' \
@@ -288,6 +291,7 @@ check_default_build_rejects_enabled_args
   }
   autoninja() {
     [[ "$1" == -C ]] || return 1
+    [[ -f "$2/core-built" ]] || return 1
     touch "$CHROMIUM_ROOT/ninja-invoked"
     cp "$2/build.ninja" "$CHROMIUM_ROOT/ninja-graph"
     cp "$2/args.gn" "$CHROMIUM_ROOT/ninja-args"
@@ -359,7 +363,7 @@ check_default_build_rejects_enabled_args
   check_build_rejects_args "$package_error" --internal-access-options alpha
   cp "$ARGS_FILE" "$fixture/args/aegis-android.gn"
   rm -f "$fixture_out/build.ninja"
-  GN_PROFILE_WRONG_CHANNEL=1 check_build_rejects_args '生效 GN 参数必须包含：android_channel = "default"'
+  GN_PROFILE_WRONG_CHANNEL=1 check_build_rejects_args '生效 GN 参数必须包含：android_channel = "dev"'
   GN_PROFILE_TARGET_CPU=x64 check_build_rejects_args '生效 GN 参数必须包含：target_cpu = "arm64"'
 
   { cat "$ARGS_FILE"; printf '%s\n' 'android_override_version_name += " test version"'; } \

@@ -37,6 +37,7 @@ run_covered_python '候选编排' -m unittest discover -s ./scripts/ci -p "*_tes
 run_covered_python 'terminal receipt unit and regression tests' ./scripts/native_validation/terminal_receipt_test.py
 run_check '进程测量' python3 -B ./scripts/measure-browser-processes_test.py
 run_check 'workspace-paths' node --test ./scripts/workspace-paths_test.mjs
+run_check '各平台 MP4 编解码配置' node --test ./tests/media/codec-profiles.test.mjs
 run_check 'public-link-fixture' node --test ./scripts/public-link-fixture_test.mjs
 run_check 'integration-benchmark-fixtures' node --test ./scripts/integration-benchmark-fixtures_test.mjs
 run_check 'integration-evidence-report' node --test ./scripts/integration-evidence-report_test.mjs
@@ -105,6 +106,7 @@ run_check '网页电池隐私验收自测' node ./scripts/verify-web-battery-run
 run_check '桌面设置与订阅分流' node --test ./scripts/aegis-link-proxy_test.mjs ./scripts/settings-aegis-lifecycle_test.mjs
 run_check '桌面产品标识' python3 ./scripts/desktop-branding_test.py
 run_check '桌面产品图标' python3 ./scripts/desktop-product-icons_test.py
+run_check '发行构建的 chrome://credits 配置' node --test ./tests/media/about-credits-profiles.test.mjs
 run_check 'Aegis Link profile sync' node --test ./scripts/aegis-link-sync_test.mjs
 run_check 'Aegis Link proxy and macOS acceleration UI' node --test ./scripts/aegis-link-proxy_test.mjs
 run_check 'Aegis Link package environment' python3 ./scripts/aegis_link_environment_test.py

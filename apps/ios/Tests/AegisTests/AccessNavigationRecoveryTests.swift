@@ -2269,16 +2269,17 @@ extension AccessNavigationRecoveryTests {
         let parent = try XCTUnwrap(browser.activeTab)
         let window = try await attachPage(parent, at: page)
         defer { window.isHidden = true }
-        let coordinator = AccessHostStoreCoordinator()
-        browser.hostCoordinator = coordinator
-        let destination = try AccessSiteHost("localhost")
-        if ready {
-            coordinator.registry.setEndpoint(readyEndpoint(), scopeID: "ordinary", host: destination, isPrivate: false)
-        }
-        coordinator.setProxyEnabled(true, host: destination, scopeID: "ordinary", isPrivate: false)
         var target = try XCTUnwrap(URLComponents(url: page, resolvingAgainstBaseURL: false))
         target.host = "localhost"; target.path = "/kept"
-        let encoded = try JSONSerialization.data(withJSONObject: [try XCTUnwrap(target.url).absoluteString])
+        let url = try XCTUnwrap(target.url)
+        let coordinator = ProtectedPostRoute(target: url, ready: ready)
+        browser.hostCoordinator = coordinator
+        XCTAssertTrue(coordinator.requiresProxy(tab: parent, url: url))
+        XCTAssertEqual(coordinator.requiresProxyPreparation(tab: parent, url: url), !ready)
+        XCTAssertFalse(coordinator.isMainFrameRouteIndeterminate(tab: parent, url: url))
+        XCTAssertEqual(coordinator.dataStoreForMainFrame(tab: parent, url: url) != nil, ready)
+        XCTAssertEqual(coordinator.wouldSwitchStore(tab: parent, url: url), ready)
+        let encoded = try JSONSerialization.data(withJSONObject: [url.absoluteString])
         let argument = try XCTUnwrap(String(data: encoded, encoding: .utf8))
         _ = try await parent.webView.evaluateJavaScript("const f=document.forms[0]; f.action=(\(argument))[0]; f.target='_blank'; f.requestSubmit(); true")
         await waitUntil { parent.loadingError != nil }
@@ -2526,6 +2527,32 @@ private final class OptionalHistoryPreparation: BrowserHostStoreCoordinating {
     func pendingRecoveryInvalidated(tab: BrowserTab) {}
     func tabClosed(_ tab: BrowserTab) {}
     func ordinaryHostStores() -> [WKWebsiteDataStore] { [] }
+    func endPrivateSession(scopeID: String) {}
+}
+
+@MainActor
+private final class ProtectedPostRoute: BrowserHostStoreCoordinating {
+    let target: URL
+    let store: WKWebsiteDataStore?
+
+    init(target: URL, ready: Bool) {
+        self.target = target
+        store = ready ? WKWebsiteDataStore.nonPersistent() : nil
+    }
+
+    func requiresProxy(tab: BrowserTab, url: URL) -> Bool { url == target }
+    func requiresProxyPreparation(tab: BrowserTab, url: URL) -> Bool { url == target && store == nil }
+    func dataStoreForMainFrame(tab: BrowserTab, url: URL) -> WKWebsiteDataStore? {
+        url == target ? store : nil
+    }
+    func wouldSwitchStore(tab: BrowserTab, url: URL) -> Bool {
+        guard let destination = dataStoreForMainFrame(tab: tab, url: url) else { return false }
+        return destination !== tab.websiteDataStore
+    }
+    func mainFrameFailed(tab: BrowserTab, failure: BrowserMainFrameFailure, error: NSError) {}
+    func pendingRecoveryInvalidated(tab: BrowserTab) {}
+    func tabClosed(_ tab: BrowserTab) {}
+    func ordinaryHostStores() -> [WKWebsiteDataStore] { store.map { [$0] } ?? [] }
     func endPrivateSession(scopeID: String) {}
 }
 
