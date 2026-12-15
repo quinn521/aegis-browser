@@ -70,6 +70,77 @@ final class BrowserPreferenceMergeTests: XCTestCase {
 
 @MainActor
 final class SiteEnvironmentDateTests: XCTestCase {
+    func testSiteDefaultsPreserveNativeLocaleFormattingAndOptionAccess() throws {
+        for zone in ["", "America/New_York"] {
+            let context = try XCTUnwrap(JSContext())
+            let environment = SiteEnvironment(language: "fr", timeZone: zone)
+            assertScript(context, """
+            globalThis.location = {origin: "https://example.test"};
+            globalThis.Navigator = function Navigator() {};
+            const date = new Date("2026-07-01T01:02:03.456Z");
+            const methods = ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"];
+            const outcome = (call) => {
+              try { return call(); } catch (error) { return error.name; }
+            };
+            const snapshot = (locale, zone) => {
+              const reads = [];
+              const inherited = Object.create({
+                get weekday() { reads.push("weekday"); return "long"; },
+                get timeZone() { reads.push("timeZone"); return "UTC"; }
+              });
+              Object.defineProperty(inherited, "unused", {
+                enumerable: true, get() { throw new Error("unrelated getter"); }
+              });
+              Object.freeze(inherited);
+              const frozen = Object.freeze({fractionalSecondDigits: 3, timeZone: zone});
+              const poison = {get timeZone() { throw new Error("early option read"); }};
+              const defaults = zone === undefined ? undefined : {timeZone: zone};
+              return {
+                weekday: date.toLocaleDateString("en-US", {weekday: "long", timeZone: "UTC"}),
+                defaults: methods.map(method => date[method](locale, defaults)),
+                fraction: date.toLocaleTimeString(locale, frozen),
+                inherited: date.toLocaleDateString(locale, inherited),
+                intl: new Intl.DateTimeFormat(locale, inherited).format(date),
+                intlDefaults: new Intl.DateTimeFormat(locale, defaults).format(date),
+                reads,
+                invalidZone: outcome(() => date.toLocaleString(locale, {timeZone: ""})),
+                invalidIntlZone: outcome(() => new Intl.DateTimeFormat(locale, {timeZone: ""})),
+                invalidDates: methods.map(method => new Date(NaN)[method](undefined, poison)),
+                invalidReceivers: methods.map(method =>
+                  outcome(() => Date.prototype[method].call({}, undefined, poison)))
+              };
+            };
+            const expected = snapshot("fr", "\(zone)" || undefined);
+            \(environment.pageScript(origin: "https://example.test"))
+            const actual = snapshot(undefined, undefined);
+            for (const key of Object.keys(expected)) {
+              if (JSON.stringify(actual[key]) !== JSON.stringify(expected[key])) {
+                throw new Error(key + " changed with site zone '\(zone)'");
+              }
+            }
+            true;
+            """)
+        }
+    }
+
+    func testLegacyInvalidLanguageKeepsNativeLocaleAndSiteTimeZone() throws {
+        let context = try XCTUnwrap(JSContext())
+        let environment = SiteEnvironment(language: "de-1996-1996", timeZone: "America/New_York")
+        assertScript(context, """
+        globalThis.location = {origin: "https://example.test"};
+        globalThis.Navigator = function Navigator() {};
+        Navigator.prototype.language = "fr-CA";
+        const nativeLocale = new Intl.DateTimeFormat().resolvedOptions().locale;
+        const date = new Date("2026-07-01T01:02:03Z");
+        \(environment.pageScript(origin: "https://example.test"))
+        const options = new Intl.DateTimeFormat().resolvedOptions();
+        new Navigator().language === "fr-CA" && options.locale === nativeLocale &&
+          options.timeZone === "America/New_York" && date.getHours() === 21 &&
+          ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"].every(method =>
+            date[method]() === date[method](nativeLocale));
+        """)
+    }
+
     func testInvalidDatesAndReceiversMatchNativeMethods() throws {
         let context = try contextWithSiteTimeZone(prelude: """
         const getters = ["getFullYear", "getMonth", "getDate", "getDay", "getHours", "getMinutes",
@@ -135,14 +206,31 @@ final class SiteEnvironmentDateTests: XCTestCase {
         """)
     }
 
+    func testLanguageAloneDoesNotChangeDatesOrApplyToADifferentOrigin() throws {
+        let context = try XCTUnwrap(JSContext())
+        let script = SiteEnvironment(language: "fr").pageScript(origin: "https://example.test")
+        assertScript(context, """
+        globalThis.location = {origin: "https://example.test:8443"};
+        globalThis.Navigator = function Navigator() {};
+        const nativeHours = Date.prototype.getHours;
+        const nativeString = Date.prototype.toString;
+        \(script)
+        if (new Navigator().language !== undefined) throw new Error("Applied to another port");
+        location.origin = "https://example.test";
+        \(script)
+        new Navigator().language === "fr" && Date.prototype.getHours === nativeHours &&
+            Date.prototype.toString === nativeString;
+        """)
+    }
+
     private func contextWithSiteTimeZone(prelude: String) throws -> JSContext {
         let context = try XCTUnwrap(JSContext())
         let city = try XCTUnwrap(SiteEnvironmentCity.find("new_york"))
         assertScript(context, """
-        globalThis.location = {hostname: "example.test"};
+        globalThis.location = {origin: "https://example.test"};
         globalThis.Navigator = function Navigator() {};
         \(prelude)
-        \(city.pageScript(host: "example.test"))
+        \(city.environment.pageScript(origin: "https://example.test"))
         true;
         """)
         return context

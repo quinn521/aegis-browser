@@ -17,6 +17,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 ENHANCEMENTS = "apps/browser/overlay/chrome/browser/resources/aegis/enhancements_shared/vendor"
+FILE_VIEWER = "apps/browser/overlay/chrome/browser/resources/aegis/file_viewer/vendor"
+FILE_VIEWER_NOTICES = ["NOTICE.txt", "Mammoth-LICENSE.txt", "SheetJS-LICENSE.txt"]
 LOCAL_AI = "apps/browser/overlay/chrome/browser/resources/aegis_agent/local_ai"
 RULES = "apps/ios/BrowserKit/Resources"
 SDK = "scripts/licenses/sdk-licenses"
@@ -579,9 +581,21 @@ def access_core_records(root):
     return records
 
 
-def go_runtime_records(root, platform):
+def go_runtime_records(root, platform, build_info=None):
     inventory = json.loads(read(root, f"{ACCESS}/go-runtime.json"))
-    if platform == "ios":
+    if platform == "android":
+        # 从实际链接的 ELF 读取依赖。Go 的 replace 使用替代模块的版本。
+        inventory["goVersion"] = inventory["androidGoVersion"]
+        go_version = build_info["GoVersion"].removeprefix("go")
+        available = {(item["module"], item["version"]): item
+                     for item in inventory["modules"] + inventory["androidModules"]}
+        modules = []
+        for dep in build_info["Deps"]:
+            if dep["Path"] == "aegis.browser/ios/embeddedcore":
+                continue
+            module = dep.get("Replace", dep)
+            modules.append(available[module["Path"], module["Version"]])
+    elif platform == "ios":
         lock = json.loads(read(root, f"{IOS_CORE}/embedded-core-lock.json"))
         go_version = lock["toolchain"]["go"]
         for name in ("go.mod", "go.sum"):
@@ -595,7 +609,8 @@ def go_runtime_records(root, platform):
         go_version = json.loads(raw_lock)["toolchain"]["go"]
     if go_version != inventory["goVersion"]:
         raise ValueError("Go toolchain changed; refresh the Access runtime license inventory")
-    modules = [item for item in inventory["modules"] if platform == "ios" or item["macos"]]
+    if platform != "android":
+        modules = [item for item in inventory["modules"] if platform == "ios" or item["macos"]]
     paths = [item["module"] for item in modules]
     if len(paths) != len(set(paths)) or "github.com/xtls/xray-core" not in paths:
         raise ValueError("Invalid Access runtime license inventory")
@@ -631,7 +646,7 @@ def notice_section(root, title, path, attribution=""):
             + read(root, path).decode("utf-8").rstrip() + "\n")
 
 
-def render_access_runtime(platform, root=ROOT):
+def render_access_runtime(platform, root=ROOT, *, build_info=None):
     sections = ["\nAccess runtime open-source notices\n"]
 
     def append_license(label, path):
@@ -645,7 +660,7 @@ def render_access_runtime(platform, root=ROOT):
         for item in rest:
             append_license(f"Upstream {item['upstreamFile']}", f"{ACCESS}/{item['file']}")
 
-    inventory, modules = go_runtime_records(root, platform)
+    inventory, modules = go_runtime_records(root, platform, build_info)
     xray = next(item for item in access_core_records(root) if item["identity"] == "Xray-core")
     for item in modules:
         title = f"{item['module']} {item['version']}"
@@ -678,6 +693,8 @@ def render(platform, root=ROOT, *, bundled_xray=False):
     include("Web enhancements — component versions and sources", f"{ENHANCEMENTS}/NOTICE.txt")
     for name in JS_LICENSES:
         include(name, f"{ENHANCEMENTS}/{name}")
+    for name in FILE_VIEWER_NOTICES:
+        include(f"离线文件查看器 — {name}", f"{FILE_VIEWER}/{name}")
     if platform == "macos":
         sections.append("\nChromium and its bundled dependencies: open chrome://credits in Aegis.\n"
                         "The following notices supplement, and do not replace, Chromium's generated credits.\n")
@@ -807,6 +824,8 @@ def ipa_members(root=ROOT):
         members[framework + name] = read(root, f"{RULES}/{name}")
     for name in [*JS_LICENSES, "NOTICE.txt"]:
         members[framework + "enhancements_shared/vendor/" + name] = read(root, f"{ENHANCEMENTS}/{name}")
+    for name in [*FILE_VIEWER_NOTICES, "markdown-it-LICENSE", "DOMPurify-LICENSE"]:
+        members["Payload/Aegis.app/file_viewer/vendor/" + name] = read(root, f"{FILE_VIEWER}/{name}")
     members["Payload/Aegis.app/Frameworks/AegisPolicyKit.framework/public_suffix_list.dat"] = read(root, "apps/ios/AegisPolicyKit/Resources/public_suffix_list.dat")
     return members
 
@@ -1277,7 +1296,7 @@ def install_macos(
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=["generate", "check", "install-macos", "verify-ipa"])
+    parser.add_argument("operation", choices=["generate", "check", "install-macos", "verify-ipa", "android-runtime"])
     parser.add_argument("artifact", type=Path, nargs="?")
     parser.add_argument("--allow-signed-xray", action="store_true",
                         help="Accept a previously signed Helpers/xray after codesign provenance verification")
@@ -1317,6 +1336,10 @@ def main(argv=None):
         check_outputs()
     elif args.artifact is None:
         parser.error("artifact is required")
+    elif args.operation == "android-runtime":
+        build_info = json.loads(args.artifact.read_bytes())
+        sys.stdout.write(render_access_runtime("android", build_info=build_info))
+        return
     elif args.operation == "install-macos":
         verifier = None
         if args.allow_signed_xray and args.signing_identity is not None:

@@ -1,0 +1,246 @@
+From da1d474c15331130c336be2fd0662149b26cc9b7 Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:42:13 +0800
+Subject: [PATCH] Preserve plain text routing and download access
+
+---
+ .../browser/aegis/AegisFilePreview.java       | 39 +++++++++++--
+ .../browser/download/DownloadUtils.java       |  2 +
+ .../browser/aegis/AegisFilePreviewTest.java   | 31 +++++++++++
+ .../resources/aegis/file_viewer/viewer.js     | 55 +++++++++++++++----
+ 4 files changed, 109 insertions(+), 18 deletions(-)
+
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/aegis/AegisFilePreview.java b/chrome/android/java/src/org/chromium/chrome/browser/aegis/AegisFilePreview.java
+index 7d63873d642ba78a6a56dee1a607f6e677b957b2..78e6942d5786dc99600ada608c53c27cdfe2e2e9 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/aegis/AegisFilePreview.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/aegis/AegisFilePreview.java
+@@ -125,12 +125,12 @@ public final class AegisFilePreview {
+         };
+     }
+ 
+-    private static boolean isSafeExtensionlessLeaf(String name) {
++    private static boolean isSafeTextLeaf(String name) {
+         if (name.isEmpty() || name.length() > 255 - ".txt".length()) return false;
+         for (int i = 0; i < name.length(); ) {
+             int cp = name.codePointAt(i);
+             int type = Character.getType(cp);
+-            if (cp == '.' || cp == '/' || cp == '\\' || cp == ':' || cp == '%'
++            if (cp == '/' || cp == '\\' || cp == ':' || cp == '%'
+                     || type == Character.CONTROL || type == Character.FORMAT
+                     || type == Character.SURROGATE) {
+                 return false;
+@@ -142,15 +142,42 @@ public final class AegisFilePreview {
+         return true;
+     }
+ 
++    private static boolean hasSafeTextSuffixes(String name, int dot) {
++        if (dot <= 0 || Character.isSpaceChar(name.codePointBefore(dot))
++                || name.indexOf('\u2028') >= 0 || name.indexOf('\u2029') >= 0) {
++            return false;
++        }
++        // 不把隐藏文件、伪装扩展名或可执行内容重新标成文本。
++        for (String suffix : name.substring(dot + 1).split("\\.", -1)) {
++            if (!suffix.matches("[a-zA-Z0-9][a-zA-Z0-9_+-]*")) return false;
++            switch (suffix.toLowerCase(Locale.ROOT)) {
++                case "html", "htm", "xhtml", "xht", "shtml", "mht", "mhtml", "xml", "svg", "svgz",
++                        "hta", "php", "crx", "com", "scr", "dmg", "msix", "xsl", "xslt",
++                        "js", "mjs", "cjs", "wasm", "css", "url", "lnk", "desktop", "sh",
++                        "bat", "cmd", "ps1", "vbs", "exe", "msi", "dll", "so", "dex", "jar",
++                        "apk", "apks", "xapk", "aab", "bin", "zip", "gz", "tar", "rar", "7z",
++                        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "png", "jpg",
++                        "jpeg", "webp", "gif", "bmp", "mp3", "mp4" -> {
++                    return false;
++                }
++                default -> {}
++            }
++        }
++        return true;
++    }
++
+     static @Nullable String previewName(@Nullable String name, @Nullable String externalMime,
+             @Nullable String providerMime) {
+         if (supportsName(name)) return name;
+-        if (!"text/plain".equalsIgnoreCase(externalMime)
+-                || name == null || !isSafeExtensionlessLeaf(name)) {
++        if (!"text/plain".equalsIgnoreCase(externalMime) || name == null || !isSafeTextLeaf(name)) {
+             return null;
+         }
+-        if (providerMime != null && !providerMime.isEmpty()
+-                && !"text/plain".equalsIgnoreCase(providerMime)
++        boolean plainText = "text/plain".equalsIgnoreCase(providerMime);
++        int dot = name.indexOf('.');
++        if (dot >= 0) {
++            // 未识别的扩展名需发送方和提供者同时确认，不能仅凭 Intent 推断。
++            if (!plainText || !hasSafeTextSuffixes(name, dot)) return null;
++        } else if (providerMime != null && !providerMime.isEmpty() && !plainText
+                 && !"application/octet-stream".equalsIgnoreCase(providerMime)
+                 && !"*/*".equals(providerMime) && !"text/*".equalsIgnoreCase(providerMime)) {
+             return null;
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/download/DownloadUtils.java b/chrome/android/java/src/org/chromium/chrome/browser/download/DownloadUtils.java
+index f687b04a74a08b383754a3fe01d097ccb7f621da..557be86235ac8c7a078987f93fb3b015a03af997 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/download/DownloadUtils.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/download/DownloadUtils.java
+@@ -449,6 +449,8 @@ public class DownloadUtils {
+                 && AegisFilePreview.canHandleDownload(req.mFileName, req.mMimeType)
+                 && AegisFilePreview.openDownload(req.mContext, getUriForItem(req.mFilePath),
+                         req.mFileName, req.mMimeType, OtrProfileId.isOffTheRecord(req.mOtrProfileId))) {
++            DownloadManagerService.getDownloadManagerService()
++                    .updateLastAccessTime(req.mDownloadGuid, req.mOtrProfileId);
+             return true;
+         }
+         boolean canOpen = doOpenFile(req);
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/aegis/AegisFilePreviewTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/aegis/AegisFilePreviewTest.java
+index 2529d9c1e925e83b05fb50423eb29172d12bdee3..fa0dd60654c930983d0bbf0a2862e7261a7d6720 100644
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/aegis/AegisFilePreviewTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/aegis/AegisFilePreviewTest.java
+@@ -53,6 +53,37 @@ public class AegisFilePreviewTest {
+         assertEquals(longest + ".txt", AegisFilePreview.previewName(longest, "text/plain", null));
+     }
+ 
++    @Test
++    public void corroboratedPlainTextAllowsOrdinaryUnknownSuffixes() {
++        for (String name : new String[] {"notes.text", "README.rst", "文档 2.TeXt", "config.ini",
++                "release.2026.notes", "local.custom-format", "x".repeat(246) + ".text"}) {
++            assertEquals(name + ".txt",
++                    AegisFilePreview.previewName(name, "TEXT/plain", "text/PLAIN"));
++            assertFalse(AegisFilePreview.canHandleDownload(name, "text/plain"));
++        }
++    }
++
++    @Test
++    public void unknownSuffixRequiresBothPlainTextTypes() {
++        for (String type : new String[] {null, "", "*/*", "text/*", "application/octet-stream",
++                "text/html", "text/markdown", "image/png", "application/pdf", "text/plain.html"}) {
++            assertNull(AegisFilePreview.previewName("notes.text", type, "text/plain"));
++            assertNull(AegisFilePreview.previewName("notes.text", "text/plain", type));
++        }
++    }
++
++    @Test
++    public void rejectsUnsafeOrMisleadingDottedNamesEvenWithMatchingTypes() {
++        for (String name : new String[] {".hidden.text", "a..rst", "a. text", "a .rst", "a.rst.",
++                "a/b.text", "a\\b.text", "a:b.text", "a%2fb.text", "a\nb.text", "a\u202eb.text",
++                "a\u200bb.text", "a\ud800.text", "a.r\u200bst", "a.text ", "a.rst?x=1",
++                "a\u2028b.text", "a\u2029b.text", "a.xht", "a.HTA", "a.crx", "a.scr.rst",
++                "index.HTM", "app.apk", "page.SVG", "script.js", "a.zip", "a.text.exe",
++                "page.html.text", "a.PDF.rst", "a.apk.text", "x".repeat(247) + ".text"}) {
++            assertNull(name, AegisFilePreview.previewName(name, "text/plain", "text/plain"));
++        }
++    }
++
+     @Test
+     public void preservesSupportedNamesAndDownloadPolicy() {
+         for (String name : new String[] {"README.MD", "notes.txt", "report.pdf", "image.png"}) {
+diff --git a/chrome/browser/resources/aegis/file_viewer/viewer.js b/chrome/browser/resources/aegis/file_viewer/viewer.js
+index 63b487747d77f5cb6daca52562fe1d83ae9a360c..4d7e3c8a58fef1ef3c748b34b83593583207cf65 100644
+--- a/chrome/browser/resources/aegis/file_viewer/viewer.js
++++ b/chrome/browser/resources/aegis/file_viewer/viewer.js
+@@ -95,11 +95,18 @@
+     $('page').replaceChildren(sheet.cells.length ? table : element('p', ui.empty));
+     pages(rowPage, Math.max(1, Math.ceil(sheet.rows / rowCount)), colPage, Math.max(1, Math.ceil(sheet.columns / columnCount)));
+   }
++  function textBoundary(page) {
++    const offset = Math.min(result.text.length, page * pageSize);
++    return offset && /[\uDC00-\uDFFF]/.test(result.text.charAt(offset)) ? offset + 1 : offset;
++  }
++  function textPage(index) {
++    const page = Math.floor(index / pageSize);
++    // A low surrogate at the nominal boundary belongs to the preceding page.
++    return index < textBoundary(page) ? page - 1 : page;
++  }
+   function showText() {
+     const text = result.text;
+-    let start = rowPage * pageSize, end = Math.min(text.length, start + pageSize);
+-    if (start && /[\uDC00-\uDFFF]/.test(text.charAt(start))) start++;
+-    if (end < text.length && /[\uDC00-\uDFFF]/.test(text.charAt(end))) end++;
++    const start = textBoundary(rowPage), end = textBoundary(rowPage + 1);
+     const pre = element('pre');
+     if (typeof match === 'number' && match < end && match + lastQuery.length > start) {
+       const markStart = Math.max(start, match);
+@@ -107,7 +114,7 @@
+       pre.append(text.slice(start, markStart), element('mark', text.slice(markStart, markEnd)), text.slice(markEnd, end));
+     } else pre.textContent = text.slice(start, end);
+     $('page').replaceChildren(pre);
+-    pages(rowPage, Math.max(1, Math.ceil(text.length / pageSize)), 0, 1);
++    pages(rowPage, text.length ? textPage(text.length - 1) + 1 : 1, 0, 1);
+   }
+   const allowedTags = ['p', 'div', 'span', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li',
+     'table', 'tbody', 'thead', 'tr', 'td', 'th', 'strong', 'em', 'b', 'i', 'u', 's', 'del', 'sup', 'sub',
+@@ -117,12 +124,15 @@
+         !/^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/=]+$/i.test(attr.attrValue))) attr.keepAttr = false;
+     if (['colspan', 'rowspan'].includes(attr.attrName) && !/^[1-9]\d{0,2}$/.test(attr.attrValue)) attr.keepAttr = false;
+   });
++  function showArticle(fragment) {
++    const article = element('article'); article.append(fragment); $('page').replaceChildren(article);
++    setHidden('pages', true);
++  }
+   function draw() {
+     if (!result) return;
+     if (result.kind === 'sheet') return showGrid();
+     if (plain()) return showText();
+-    const article = element('article'); article.append(result.fragment.cloneNode(true)); $('page').replaceChildren(article);
+-    setHidden('pages', true);
++    showArticle(result.fragment.cloneNode(true));
+   }
+   function receive(value) {
+     stop();
+@@ -200,10 +210,29 @@
+     if (blobWorker) URL.revokeObjectURL(blobWorker);
+     blobWorker = URL.createObjectURL(new Blob([sourceCode], {type: 'text/javascript'}));
+   }
++  function noMatch() {
++    match = null;
++    // Remove only the highlight so the current page and selection stay in place.
++    const hit = $('page').querySelector('mark, td.match');
++    if (hit?.matches('mark')) {
++      const selection = getSelection();
++      const {anchorNode, anchorOffset, focusNode, focusOffset} = selection;
++      const parent = hit.parentNode;
++      const text = hit.firstChild;
++      // Each mark wraps a single text node. Map its two edges to text offsets.
++      const endpoint = (node, offset) => node === hit ? [text, offset ? text.length : 0] : [node, offset];
++      const restore = parent.contains(anchorNode) || parent.contains(focusNode);
++      hit.replaceWith(text);
++      if (restore)
++        selection.setBaseAndExtent(...endpoint(anchorNode, anchorOffset), ...endpoint(focusNode, focusOffset));
++    } else hit?.classList.remove('match');
++    notify(ui.noMatch);
++  }
+   function findNext() {
+     const query = $('query').value;
+-    if (!query || !result) return;
++    if (!result) return;
+     if (query !== lastQuery) { match = null; lastQuery = query; }
++    if (!query) return noMatch();
+     let found = false;
+     if (result.kind === 'sheet') {
+       const cells = sheets().cells;
+@@ -217,10 +246,10 @@
+     } else if (plain()) {
+       let index = result.text.indexOf(query, typeof match === 'number' ? match + 1 : 0);
+       if (index < 0) index = result.text.indexOf(query);
+-      if (index >= 0) { match = index; rowPage = Math.floor(index / pageSize); showText(); found = true; }
++      if (index >= 0) { match = index; rowPage = textPage(index); showText(); found = true; }
+     } else {
+-      draw();
+-      const walker = document.createTreeWalker($('page'), NodeFilter.SHOW_TEXT);
++      const fragment = result.fragment.cloneNode(true);
++      const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_TEXT);
+       let count = 0, first = null, chosen = null;
+       for (let node; (node = walker.nextNode()) && !chosen;) {
+         for (let pos = node.data.indexOf(query); pos >= 0; pos = node.data.indexOf(query, pos + query.length)) {
+@@ -234,10 +263,12 @@
+         const range = document.createRange();
+         range.setStart(hit.node, hit.pos); range.setEnd(hit.node, hit.pos + query.length);
+         range.surroundContents(element('mark')); match = hit.count; found = true;
++        showArticle(fragment);
+       }
+     }
+-    if (found) $('page').querySelector('mark, .match')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
+-    notify(found ? '' : ui.noMatch);
++    if (!found) return noMatch();
++    $('page').querySelector('mark, .match')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
++    notify('');
+   }
+   $('find').onsubmit = event => { event.preventDefault(); findNext(); };
+   $('encoding').onchange = load;

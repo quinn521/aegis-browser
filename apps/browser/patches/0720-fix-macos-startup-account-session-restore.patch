@@ -1,15 +1,15 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Aegis Authors <noreply@gcsa.com>
-Date: Thu, 10 Dec 2026 23:10:00 +0800
-Subject: [PATCH] fix(access): restore macOS persisted account session on process startup
+From 53c5c1e069586d1f1c015cdbaac4c6c8402f8400 Mon Sep 17 00:00:00 2001
+From: Quinn <coderquinn@gmail.com>
+Date: Sat, 12 Dec 2026 19:38:08 +0800
+Subject: [PATCH] Restore macOS Access account sessions on startup
 
-On macOS, AegisService created AccessWebsiteAccelerationController at
-startup without invoking AccessAccountNodeSource::RestoreAfterProcessStartup,
-leaving AccountCore unbound after restart even when the persisted portal
-cookie and Global/Auto/site acceleration intent were present. Enable
-RestoreAfterProcessStartup on macOS so persisted sessions re-verify
-immediately via /api/v1/auth/session while keeping fail-closed fencing.
+Rebase the fork startup restoration on the current desktop service.
+Keep the upstream site geolocation support and the Android startup path.
 ---
+ .../access/access_account_node_source.cc      | 33 +++++++++++++++++++
+ chrome/browser/aegis/aegis_service.cc         |  2 ++
+ 2 files changed, 35 insertions(+)
+
 diff --git a/chrome/browser/aegis/access/access_account_node_source.cc b/chrome/browser/aegis/access/access_account_node_source.cc
 index d854e33cabf4e5bba6b2888aa4eae2e7c8a3682f..e3a2b42694996511c3d277188aaae72ceaa03e14 100644
 --- a/chrome/browser/aegis/access/access_account_node_source.cc
@@ -63,7 +63,7 @@ index d854e33cabf4e5bba6b2888aa4eae2e7c8a3682f..e3a2b42694996511c3d277188aaae72c
    (void)profile;
  #endif
 diff --git a/chrome/browser/aegis/aegis_service.cc b/chrome/browser/aegis/aegis_service.cc
-index 80429f0d834f7246278f6bc01a0cbbc4571cdaa2..cd031e529b83bc126a3fcf6d779cb1903b3f2b2d 100644
+index 0f57162fe0c7f553db419396de3a41d240c4603b..ac8ea968edcfa84e29d7cb34655003bb26c3a015 100644
 --- a/chrome/browser/aegis/aegis_service.cc
 +++ b/chrome/browser/aegis/aegis_service.cc
 @@ -36,6 +36,7 @@
@@ -73,8 +73,8 @@ index 80429f0d834f7246278f6bc01a0cbbc4571cdaa2..cd031e529b83bc126a3fcf6d779cb190
 +#include "chrome/browser/aegis/access/access_account_node_source.h"
  #include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
  #include "chrome/browser/aegis/aegis_torrent_client.h"
- #elif BUILDFLAG(IS_ANDROID)
-@@ -506,6 +507,7 @@ AegisService::AegisService(Profile* profile)
+ #include "content/public/browser/site_geolocation_pin.h"
+@@ -522,6 +523,7 @@ AegisService::AegisService(Profile* profile)
  #if BUILDFLAG(IS_MAC)
    if (!profile->IsOffTheRecord()) {
      access::AccessWebsiteAccelerationController::GetOrCreate(profile);

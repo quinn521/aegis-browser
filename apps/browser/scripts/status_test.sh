@@ -236,8 +236,8 @@ if sys.argv[1:] == ["format", "--stdin"]:
 elif sys.argv[1:2] == ["args"] and Path(".gn").is_file():
     values = {
         "aegis_android_internal_access_options": os.environ.get("TEST_STATUS_INTERNAL", "false"),
-        "aegis_android_access_product_channel": '"unknown"',
-        "android_channel": '"default"',
+        "aegis_android_access_product_channel": '"debug"',
+        "android_channel": '"dev"',
         "chrome_public_manifest_package": '"com.gcsa.aegis"',
         "host_cpu": '"x64"',
         "target_os": '"android"',
