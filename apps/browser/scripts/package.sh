@@ -257,6 +257,35 @@ copy_tree() {
   ditto "$1" "$2"
 }
 
+install_macos_notices() {
+  local app_path="$1"
+  local notice_args=(install-macos --allow-signed-xray)
+  case "${AEGIS_MACOS_LOCAL_ACCEPTANCE:-0}" in
+    0) ;;
+    1)
+      if ! grep -Eq '^is_official_build[[:space:]]*=[[:space:]]*false[[:space:]]*$' "$OUT/args.gn" 2>/dev/null; then
+        echo "本机开发证书仅允许用于明确关闭 official build 的本地验收目录" >&2
+        exit 1
+      fi
+      if [[ ! "${AEGIS_MACOS_LOCAL_SIGNING_IDENTITY:-}" =~ ^[0-9A-Fa-f]{40}$ || \
+            ! "${AEGIS_MACOS_LOCAL_SIGNING_TEAM:-}" =~ ^[A-Z0-9]{10}$ ]]; then
+        echo "本地验收需设置 AEGIS_MACOS_LOCAL_SIGNING_IDENTITY（40 位指纹）和 AEGIS_MACOS_LOCAL_SIGNING_TEAM（10 位 Team ID）" >&2
+        exit 1
+      fi
+      notice_args+=(
+        --signing-identity "$AEGIS_MACOS_LOCAL_SIGNING_IDENTITY"
+        --signing-team "$AEGIS_MACOS_LOCAL_SIGNING_TEAM"
+      )
+      ;;
+    *)
+      echo "AEGIS_MACOS_LOCAL_ACCEPTANCE 仅支持 0 或 1" >&2
+      exit 1
+      ;;
+  esac
+  python3 -B "$REPO_ROOT/scripts/licenses/third_party_notices.py" \
+    "${notice_args[@]}" "$app_path"
+}
+
 if [[ "$component" -eq 1 ]]; then
   # Legacy multi-file package (dev only).
   copy_tree "$SOURCE_APP" "$STAGE/$AEGIS_MAC_APP_BUNDLE_NAME"
@@ -275,7 +304,7 @@ if [[ "$component" -eq 1 ]]; then
   done
   shopt -u nullglob
   APP_PATH="$STAGE/$AEGIS_MAC_APP_BUNDLE_NAME"
-  python3 -B "$REPO_ROOT/scripts/licenses/third_party_notices.py" install-macos "$APP_PATH"
+  install_macos_notices "$APP_PATH"
   bash "$ROOT_DIR/scripts/sign-chromium-app.sh" "$APP_PATH" "$STAGE"
 else
   # Single self-contained app.
@@ -288,7 +317,7 @@ else
       "$APP_PATH/Contents/Info.plist"
   # Keep Aegis-added licenses inside the App so app-only ZIP/DMG copies retain them.
   # This changes only the staged copy and must precede signing.
-  python3 -B "$REPO_ROOT/scripts/licenses/third_party_notices.py" install-macos "$APP_PATH"
+  install_macos_notices "$APP_PATH"
   bash "$ROOT_DIR/scripts/sign-chromium-app.sh" "$APP_PATH" "$STAGE"
 fi
 

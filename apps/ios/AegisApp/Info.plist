@@ -6,8 +6,12 @@
 	<string>$(AEGIS_ACCESS_RELEASE_CHANNEL)</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh-Hans</string>
+	<key>AegisAccessAccountTCPRoutes</key>
+	<string>$(AEGIS_ACCESS_ACCOUNT_TCP_ROUTES)</string>
 	<key>AegisAccountServiceOrigin</key>
 	<string>$(AEGIS_ACCOUNT_SERVICE_ORIGIN)</string>
+	<key>AegisLinkPortalOrigin</key>
+	<string>$(AEGIS_LINK_PORTAL_ORIGIN)</string>
 	<key>AegisFirebaseChannel</key>
 	<string>$(AEGIS_FIREBASE_CHANNEL)</string>
 	<key>AegisAccessInternalOptions</key>

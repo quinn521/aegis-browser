@@ -56,7 +56,9 @@ enum class AccessInternalTestCoreLaunchStatusMac {
 // process cleanup on EVERY result, including a failure after child creation;
 // only confirmed retirement permits releasing its binding or reusing a port.
 // Directory and process must be empty on entry. Secrets cross an anonymous
-// stdin pipe, while only the exact pinned executable is staged on disk.
+// stdin pipe, while the pinned executable runs in-place from the loaded
+// versioned Framework bundle (or an explicit DEV fixture) using an empty
+// private working directory.
 // Reserve the metadata-only reference lease before queuing preparation. The
 // helper validates that exact scope/reference and never creates or renews a
 // runtime authorization. Keep the lease until confirmed retirement.

@@ -338,6 +338,35 @@ class UpstreamTests(unittest.TestCase):
             self.assertEqual((out / "last-success.json").read_bytes(), success)
             self.assertTrue(all("官方备用路径失败" in x["message"] for x in report["errors"]))
 
+    def test_android_candidate_version_collector_records_evidence_and_errors(self):
+        script_path = Path(__file__).with_name("check-android-candidate-version.py")
+        scripts_dir = str(script_path.parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        collector_spec = importlib.util.spec_from_file_location("android_candidate_version", script_path)
+        collector = importlib.util.module_from_spec(collector_spec)
+        collector_spec.loader.exec_module(collector)
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "evidence"
+            with patch.object(collector.upstream, "fetch_json", side_effect=self.fixture_fetch):
+                report = collector.check(out)
+            self.assertEqual(report["status"], "checked")
+            self.assertEqual(report["securityAssessment"], "not-performed")
+            self.assertEqual(report["candidates"]["Android"]["version"], "153.0.8010.36")
+            self.assertIn("AndroidTag", report["sources"])
+            self.assertTrue((out / "latest.json").is_file())
+            self.assertTrue(any((out / "sources").glob("*.json")))
+            bad_out = Path(directory) / "bad-evidence"
+            def wrong_tag(url):
+                if "googlesource" in url:
+                    return {"commit": "b" * 40}
+                return self.fixture_fetch(url)
+            with patch.object(collector.upstream, "fetch_json", side_effect=wrong_tag):
+                failed = collector.check(bad_out)
+            self.assertEqual(failed["status"], "incomplete")
+            self.assertEqual(failed["candidates"], {})
+            self.assertTrue(any(item["source"] == "Android" for item in failed["errors"]))
+
 
 if __name__ == "__main__":
     unittest.main()

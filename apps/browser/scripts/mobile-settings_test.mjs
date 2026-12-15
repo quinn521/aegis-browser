@@ -122,4 +122,34 @@ research.remove();
 legacy.exports.initializeMobileAgentSettings(async () => {}, () => {}, () => {});
 assert.equal(legacy.document.getElementById('reading-minim').closest('details').id, 'reading-research-settings');
 
+// Android Release / 未开放渠道下默认隐藏且不展示 #account 入口（fail-closed）。
+assert.equal(document.getElementById('account-quota-settings').hidden, true);
+visit('account');
+assert.equal(document.querySelector('#mobile-account'), null);
+assert.equal(document.querySelector('.mobile-settings-nav').hidden, false);
+
+// Android DEV / Alpha / Beta 渠道开放「账号与额度」：常驻已用/剩余流量占位「—」，零节点控件暴露。
+const admittedPage = fixture('aegis', 'aegis.html', 'https://settings.test/#account');
+const activeEvents = [];
+admittedPage.exports.initializeMobileSettings(async () => {}, {
+  accountQuotaAvailable: true,
+  onAccountActiveChange: active => activeEvents.push(active),
+});
+assert.deepEqual(
+    [...admittedPage.document.querySelectorAll('.mobile-settings-nav a')].map(link => link.hash),
+    ['#account', ...supported.map(id => '#' + id)]);
+assert.deepEqual(activeEvents, [true]);
+const mobileAccount = admittedPage.document.getElementById('mobile-account');
+assert.ok(mobileAccount && !mobileAccount.hidden);
+assert.equal(admittedPage.document.getElementById('account-quota-settings').parentElement, mobileAccount);
+assert.equal(admittedPage.document.getElementById('account-quota-settings').hidden, false);
+assert.equal(admittedPage.document.getElementById('usedValue').textContent, '—');
+assert.equal(admittedPage.document.getElementById('remainingValue').textContent, '—');
+assert.equal(admittedPage.document.getElementById('proxies'), null);
+assert.equal(admittedPage.document.getElementById('proxyMode'), null);
+assert.equal(admittedPage.document.getElementById('proxyNodes'), null);
+admittedPage.dom.window.history.replaceState(null, '', '#home');
+admittedPage.dom.window.dispatchEvent(new admittedPage.dom.window.HashChangeEvent('hashchange'));
+assert.deepEqual(activeEvents, [true, false]);
+
 console.log('PASS mobile settings: supported categories only, preserved drafts, explicit actions, legacy links and dedicated reading workspace');

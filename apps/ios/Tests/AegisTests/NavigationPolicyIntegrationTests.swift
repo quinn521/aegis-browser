@@ -1,3 +1,4 @@
+import WebKit
 import XCTest
 @testable import BrowserKit
 
@@ -47,6 +48,26 @@ final class NavigationPolicyIntegrationTests: XCTestCase {
         }
         for rawURL in ["javascript:alert(1)", "file:///private/data.txt", "data:text/plain,secret", "https://example.com/path", "gcsa-aegis://open?url=https%3A%2F%2Fexample.com"] {
             XCTAssertFalse(ExternalAppURL.isHandOff(try XCTUnwrap(URL(string: rawURL))), rawURL)
+        }
+    }
+
+    @MainActor
+    func testExternalAppConfirmationRequiresTopLevelLinkActivation() {
+        for type: WKNavigationType in [.other, .formSubmitted, .formResubmitted, .reload, .backForward] {
+            XCTAssertFalse(BrowserTab.canConfirmExternalAppHandoff(
+                navigationType: type, sourceIsMainFrame: true, targetIsMainFrame: true
+            ))
+            XCTAssertFalse(BrowserTab.canConfirmExternalAppHandoff(
+                navigationType: type, sourceIsMainFrame: true, targetIsMainFrame: nil
+            ))
+        }
+        for targetIsMainFrame: Bool? in [true, false, nil] {
+            XCTAssertFalse(BrowserTab.canConfirmExternalAppHandoff(
+                navigationType: .linkActivated, sourceIsMainFrame: false, targetIsMainFrame: targetIsMainFrame
+            ))
+            XCTAssertEqual(BrowserTab.canConfirmExternalAppHandoff(
+                navigationType: .linkActivated, sourceIsMainFrame: true, targetIsMainFrame: targetIsMainFrame
+            ), targetIsMainFrame != false)
         }
     }
 

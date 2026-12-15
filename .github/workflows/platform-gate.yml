@@ -72,7 +72,7 @@ jobs:
     needs: plan
     if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.required), 'android') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -92,13 +92,84 @@ jobs:
       - name: Run Android host, pin and release regressions
         run: |
           node --test apps/browser/scripts/verify-android-agent-target_test.mjs apps/browser/scripts/android-agent-ui_test.mjs
+          node apps/browser/scripts/write-build-identity.mjs --self-test
           bash apps/browser/scripts/package-android-guards_test.sh
+          bash apps/browser/scripts/android-build-profile_test.sh
           bash -n apps/browser/scripts/package-android.sh
+          bash -n apps/browser/scripts/build-android.sh
           python3 -B scripts/ci/check-android-platform-inputs.py
+          python3 -B apps/browser/scripts/ci/android_cipd_test.py
+          python3 -B apps/browser/scripts/ci/android_apk_test.py
+          python3 -B apps/browser/scripts/ci/android_build_snapshot_test.py
+          bash apps/browser/scripts/fetch-toolchain_test.sh
           python3 -B apps/browser/scripts/ci/candidate_test.py
           python3 -B apps/browser/scripts/release-contract_test.py
           python3 -B scripts/ci/run-android-release-tests.py
           node --test scripts/ci/tests/android-*.test.mjs
+      - name: Require Android split-account and locked-output regressions
+        shell: bash
+        run: |
+          # The Node fixture drops to the build UID and authenticates its driver ancestors.
+          # Give it root-owned files from this commit on the disposable hosted runner.
+          fixture_root="$(sudo /usr/bin/mktemp -d /tmp/aegis-android-root.XXXXXX)"
+          trap 'sudo /usr/bin/rm -rf -- "$fixture_root"' EXIT
+          sudo /usr/bin/chmod 0755 "$fixture_root"
+          git archive "$GITHUB_SHA" -- apps/browser/scripts apps/browser/config/source-identity-excludes scripts/release scripts/dev/chromium_access_gtests.py |
+            sudo /usr/bin/tar -x --no-same-owner --no-same-permissions -C "$fixture_root"
+          # common.sh needs HOME even with CHROMIUM_ROOT set. Both fixture UIDs can traverse it.
+          sudo /usr/bin/install -d -m 0755 -- "$fixture_root/home"
+          python_bin="$(command -v python3)"
+          node_bin="$(command -v node)"
+          sudo /usr/bin/unshare --mount --propagation private /usr/bin/env -i \
+            HOME="$fixture_root/home" \
+            PATH="$(dirname "$python_bin"):$(dirname "$node_bin"):/usr/bin:/bin:/usr/sbin:/sbin" \
+            "$python_bin" -IB - "$fixture_root" <<'PY'
+          import os
+          import sys
+          import unittest
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          os.chdir(root)
+          sys.path[:0] = [str(root / "apps/browser/scripts/ci"), str(root / "scripts/release")]
+          required = (
+              "android_cipd_test.VerifiedSyncRealUidTests.test_verified_sync_registered_site_with_real_uids",
+              "android_cipd_test.DesktopSiteRealUidTests.test_split_owner_build_apply_and_gtests_keep_the_site_lease",
+              "android_build_snapshot_test.SnapshotTests.test_coordination_and_counter_work_through_bind_aliases_for_a_separate_builder",
+              "android_build_snapshot_test.SnapshotTests.test_distinct_accounts_cannot_change_verified_private_inputs",
+              "android_build_snapshot_test.SnapshotTests.test_real_node_cli_rejects_missing_provider_forged_seal_and_unheld_fd8",
+              "test_android_release_matrix.DeliveryCommandMatrix.test_real_uid_legacy_reservation_refuses_cleanup_then_retries_after_admin_migration",
+          )
+          suite = unittest.defaultTestLoader.loadTestsFromNames(required)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if (result.testsRun != len(required) or result.skipped or result.expectedFailures
+                  or not result.wasSuccessful()):
+              raise SystemExit("Every required Android root fixture must run and pass without skips")
+          PY
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: '1.27.3'
+          cache-dependency-path: apps/browser/access-android-core/go.sum
+      - name: Test Android embedded Access core on Linux
+        working-directory: apps/browser/access-android-core
+        env:
+          GOTOOLCHAIN: local
+        run: go test -mod=readonly -race ./...
+      - name: Link the Android arm64 Access library
+        working-directory: apps/browser/access-android-core
+        env:
+          GOTOOLCHAIN: local
+          GOOS: android
+          GOARCH: arm64
+          CGO_ENABLED: '1'
+        run: |
+          # Match the NDK release pinned by the Android browser's DEPS.
+          ndk_version=30.0.16248370
+          export CC="${ANDROID_HOME:?}/ndk/$ndk_version/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+          if [[ ! -x "$CC" ]]; then
+            sdkmanager --sdk_root="$ANDROID_HOME" --install "ndk;$ndk_version"
+          fi
+          go build -mod=readonly -trimpath -buildmode=c-shared -o "$RUNNER_TEMP/libaegis_android_access_core.so" .
 
   ios:
     needs: plan

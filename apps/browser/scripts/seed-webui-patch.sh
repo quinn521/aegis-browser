@@ -3,6 +3,7 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
+lock_registered_checkout_for_change
 SRC="$CHROMIUM_ROOT/src"
 OVERLAY="$ROOT_DIR/overlay"
 

@@ -215,7 +215,11 @@ void AccessPrivateURLLoaderFactory::CreateLoaderAndStartWithRoute(
 void AccessPrivateURLLoaderFactory::PreconnectNavigation(
     mojom::AegisAccessRequestEnvelopePtr request,
     const net::NetworkAnonymizationKey& key) {
+#if defined(OFFICIAL_BUILD)
+  return;
+#else
   if (!request || !request->generations || !request->required_proxy_source ||
+      !aegis_access::ChannelAllowsFixedHttpsProxy(binding_.owner.channel) ||
       !request->target.SchemeIsHTTPOrHTTPS() || request->method != "GET" ||
       request->hop != 0 || request->registration_id.empty() ||
       request->request_token.empty() || request->incarnation != incarnation_ ||
@@ -240,6 +244,7 @@ void AccessPrivateURLLoaderFactory::PreconnectNavigation(
       1, request->target, mojom::CredentialsMode::kInclude, key,
       GetNoOpNetworkRestrictionsId(), net::MutableNetworkTrafficAnnotationTag(),
       std::nullopt, mojo::NullRemote(), std::move(decision.route));
+#endif
 }
 
 void AccessPrivateURLLoaderFactory::Clone(

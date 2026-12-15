@@ -77,6 +77,7 @@ Source: supported by source or the product contract. Partial: defined difference
 | Desktop internal addresses, icons and branding | Source | Source | Not ported | Not ported |
 | Per-site city, language and time zone | Source | Source | Source | Partial |
 | Per-site shared location and permissions | Source | Partial | Source | Partial |
+| Android Access Options channel admission | Not ported | Not ported | Source | Not ported |
 
 ## iOS scope and evidence
 
@@ -631,5 +632,13 @@ iOS Simulator evidence：[docs/audit/site-settings-ports-2026-12-10.zh-CN.md](..
 Source：[apps/ios/BrowserKit/BrowserPreferences.swift](../apps/ios/BrowserKit/BrowserPreferences.swift) · [apps/ios/BrowserKit/BrowserSession.swift](../apps/ios/BrowserKit/BrowserSession.swift)
 
 iOS Simulator evidence：[docs/audit/site-settings-ports-2026-12-10.zh-CN.md](../docs/audit/site-settings-ports-2026-12-10.zh-CN.md)
+
+### Android Access Options channel admission
+
+`android-access-options-admission` — This entry tracks channel admission for the standard Android APK.
+
+Source：[apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch](../apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch)
+
+Runtime acceptance not completed for this item in this work。
 
 Maintenance: edit the JSON, run `node scripts/check-platform-features.mjs --write` to generate all three pages, then run `node scripts/check-platform-features.mjs`. A new release-contract feature fails repository checks until every platform has a recorded status and explanation.

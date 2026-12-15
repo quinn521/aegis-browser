@@ -2,11 +2,13 @@
 #include "chrome/browser/aegis/access/access_internal_test_core_mac.h"
 
 #include <signal.h>
+#include <unistd.h>
 
 #include "base/command_line.h"
 #include "base/containers/span.h"
 #include "base/files/file_util.h"
 #include "base/json/json_writer.h"
+#include "base/process/process_handle.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/threading/platform_thread.h"
 #include "base/uuid.h"
@@ -139,9 +141,10 @@ TEST(AccessInternalTestCoreMacTest, PinnedCoreLoadsNativeKeychainConfigViaPipeAn
         state->directory, state->process, state->child, state->lease, state->listener_channel), Status::kLaunched);
     ASSERT_TRUE(state->child);
     EXPECT_FALSE(base::PathExists(state->directory.GetPath().AppendASCII("config.json")));
-    const auto staged = base::ReadFileToBytes(state->directory.GetPath().AppendASCII("xray"));
-    ASSERT_TRUE(staged);
-    EXPECT_EQ(base::HexEncodeLower(crypto::hash::Sha256(*staged)), pin);
+    EXPECT_FALSE(base::PathExists(state->directory.GetPath().AppendASCII("xray")));
+    EXPECT_EQ(base::MakeAbsoluteFilePath(
+                  base::GetProcessExecutablePath(state->child->pid())),
+              base::MakeAbsoluteFilePath(executable));
   }
   const auto deadline = base::TimeTicks::Now() + base::Seconds(5);
   auto one = InspectAccessOwnedListenerMac(*first.child), two = InspectAccessOwnedListenerMac(*second.child);
@@ -175,6 +178,212 @@ TEST(AccessInternalTestCoreMacTest, PinnedCoreLoadsNativeKeychainConfigViaPipeAn
   EXPECT_TRUE(second_vault.IsRuntimeReferenced(second_binding.reference));
   EXPECT_FALSE(AccessOwnedListenerStillMatchesMac(*first.child, *one.proof));
   EXPECT_TRUE(AccessOwnedListenerStillMatchesMac(*second.child, *two.proof));
+}
+
+TEST(AccessInternalTestCoreMacTest,
+     BundledManifestRejectsSymlinkCurrentAliasAndAlphaExternalBinaryPath) {
+  base::ScopedTempDir temp;
+  ASSERT_TRUE(temp.CreateUniqueTempDir());
+  const base::FilePath versions = temp.GetPath()
+                                      .AppendASCII("Aegis Browser Framework.framework")
+                                      .AppendASCII("Versions");
+  const base::FilePath version_dir = versions.AppendASCII("158.0.8127.89");
+  const base::FilePath helpers_dir = version_dir.AppendASCII("Helpers");
+  const base::FilePath core_dir =
+      version_dir.AppendASCII("Resources").AppendASCII("AegisAccessCore");
+  ASSERT_TRUE(base::CreateDirectory(helpers_dir));
+  ASSERT_TRUE(base::CreateDirectory(core_dir));
+  const base::FilePath helper = helpers_dir.AppendASCII("xray");
+  ASSERT_TRUE(base::WriteFile(helper, "#!/bin/sh\nexit 0\n"));
+  ASSERT_TRUE(base::SetPosixFilePermissions(helper, 0755));
+  ASSERT_EQ(symlink("158.0.8127.89",
+                    versions.AppendASCII("Current").value().c_str()),
+            0);
+
+  auto alpha_binding = Binding();
+  alpha_binding.channel = "alpha";
+  const auto alpha_identity = Identity(aegis_access::AccessProductChannel::kAlpha);
+  const base::FilePath manifest_path = core_dir.AppendASCII("core-manifest.json");
+
+  auto write_manifest = [&](base::DictValue dict) {
+    std::string encoded;
+    ASSERT_TRUE(base::JSONWriter::Write(dict, &encoded));
+    ASSERT_TRUE(base::WriteFile(manifest_path, encoded));
+  };
+  auto base_manifest = [&]() {
+    return base::DictValue()
+        .Set("schemaVersion", 2)
+        .Set("binarySha256", std::string(64, '0'))
+        .Set("exclusiveLoopbackTcp", true)
+        .Set("systemAllocatedTcpPort", true)
+        .Set("parentHeldListenerLease", true)
+        .Set("parentExitWatch", true)
+        .Set("localHttpNoAuth", true)
+        .Set("localSocks5NoAuth", true);
+  };
+
+  // Alpha must reject external binaryPath manifests.
+  {
+    OwnedLaunch state;
+    state.lease = AccessTestNodeVaultMac::ReserveRuntimeReference(
+        alpha_binding.channel, alpha_binding.vault_scope_hash,
+        alpha_binding.reference);
+    ASSERT_TRUE(state.lease);
+    auto dict = base_manifest();
+    dict.Set("binaryPath", helper.AsUTF8Unsafe());
+    write_manifest(std::move(dict));
+    EXPECT_EQ(LaunchAccessInternalTestCoreMac(
+                  alpha_identity, manifest_path, alpha_binding,
+                  base::TimeTicks::Now() + base::Seconds(5), state.directory,
+                  state.process, state.child, state.lease,
+                  state.listener_channel),
+              Status::kInvalidManifest);
+  }
+
+  // Versions/Current symlink traversal must be rejected even for a valid relative manifest.
+  {
+    OwnedLaunch state;
+    state.lease = AccessTestNodeVaultMac::ReserveRuntimeReference(
+        alpha_binding.channel, alpha_binding.vault_scope_hash,
+        alpha_binding.reference);
+    ASSERT_TRUE(state.lease);
+    auto dict = base_manifest();
+    dict.Set("binaryRelativePath", "Helpers/xray");
+    dict.Set("sourceArtifactSha256", std::string(64, 'a'));
+    write_manifest(std::move(dict));
+    const base::FilePath current_manifest =
+        versions.AppendASCII("Current")
+            .AppendASCII("Resources")
+            .AppendASCII("AegisAccessCore")
+            .AppendASCII("core-manifest.json");
+    EXPECT_EQ(LaunchAccessInternalTestCoreMac(
+                  alpha_identity, current_manifest, alpha_binding,
+                  base::TimeTicks::Now() + base::Seconds(5), state.directory,
+                  state.process, state.child, state.lease,
+                  state.listener_channel),
+              Status::kInvalidManifest);
+
+    // Real version directory passes manifest layout check and reaches digest check.
+    EXPECT_EQ(LaunchAccessInternalTestCoreMac(
+                  alpha_identity, manifest_path, alpha_binding,
+                  base::TimeTicks::Now() + base::Seconds(5), state.directory,
+                  state.process, state.child, state.lease,
+                  state.listener_channel),
+              Status::kInvalidCorePin);
+  }
+
+  // Symlink helper escaping the version directory must be rejected.
+  const base::FilePath outside = temp.GetPath().AppendASCII("outside-xray");
+  ASSERT_TRUE(base::Move(helper, outside));
+  ASSERT_EQ(symlink(outside.value().c_str(), helper.value().c_str()), 0);
+  {
+    OwnedLaunch state;
+    state.lease = AccessTestNodeVaultMac::ReserveRuntimeReference(
+        alpha_binding.channel, alpha_binding.vault_scope_hash,
+        alpha_binding.reference);
+    ASSERT_TRUE(state.lease);
+    EXPECT_EQ(LaunchAccessInternalTestCoreMac(
+                  alpha_identity, manifest_path, alpha_binding,
+                  base::TimeTicks::Now() + base::Seconds(5), state.directory,
+                  state.process, state.child, state.lease,
+                  state.listener_channel),
+              Status::kInvalidManifest);
+  }
+
+  // Symlinked .framework directory must also be rejected.
+  const base::FilePath real_framework =
+      temp.GetPath().AppendASCII("Aegis Browser Framework.framework");
+  const base::FilePath symlink_framework =
+      temp.GetPath().AppendASCII("Alias Framework.framework");
+  ASSERT_EQ(symlink(real_framework.value().c_str(),
+                    symlink_framework.value().c_str()),
+            0);
+  ASSERT_EQ(unlink(helper.value().c_str()), 0);
+  ASSERT_TRUE(base::Move(outside, helper));
+  {
+    OwnedLaunch state;
+    state.lease = AccessTestNodeVaultMac::ReserveRuntimeReference(
+        alpha_binding.channel, alpha_binding.vault_scope_hash,
+        alpha_binding.reference);
+    ASSERT_TRUE(state.lease);
+    const base::FilePath alias_manifest =
+        symlink_framework.AppendASCII("Versions")
+            .AppendASCII("158.0.8127.89")
+            .AppendASCII("Resources")
+            .AppendASCII("AegisAccessCore")
+            .AppendASCII("core-manifest.json");
+    EXPECT_EQ(LaunchAccessInternalTestCoreMac(
+                  alpha_identity, alias_manifest, alpha_binding,
+                  base::TimeTicks::Now() + base::Seconds(5), state.directory,
+                  state.process, state.child, state.lease,
+                  state.listener_channel),
+              Status::kInvalidManifest);
+  }
+}
+
+TEST(AccessInternalTestCoreMacTest,
+     BundledFrameworkHelperLaunchesInPlaceInAlphaWithoutTempCopy) {
+  const auto executable = base::CommandLine::ForCurrentProcess()->GetSwitchValuePath(
+      "aegis-owned-core-test-binary");
+  if (executable.empty()) GTEST_SKIP() << "Explicit isolated core binary required for integration";
+  const auto bytes = base::ReadFileToBytes(executable);
+  ASSERT_TRUE(bytes);
+  const auto pin = base::HexEncodeLower(crypto::hash::Sha256(*bytes));
+  base::ScopedTempDir bundle;
+  ASSERT_TRUE(bundle.CreateUniqueTempDir());
+  const base::FilePath version_dir = bundle.GetPath()
+                                         .AppendASCII("Aegis Browser Framework.framework")
+                                         .AppendASCII("Versions")
+                                         .AppendASCII("158.0.8127.89");
+  const base::FilePath helper_path = version_dir.AppendASCII("Helpers").AppendASCII("xray");
+  const base::FilePath manifest_path = version_dir.AppendASCII("Resources")
+                                           .AppendASCII("AegisAccessCore")
+                                           .AppendASCII("core-manifest.json");
+  ASSERT_TRUE(base::CreateDirectory(helper_path.DirName()));
+  ASSERT_TRUE(base::CreateDirectory(manifest_path.DirName()));
+  ASSERT_TRUE(base::CopyFile(executable, helper_path));
+  ASSERT_TRUE(base::SetPosixFilePermissions(helper_path, 0755));
+  auto manifest = base::DictValue()
+      .Set("schemaVersion", 2)
+      .Set("binaryRelativePath", "Helpers/xray")
+      .Set("binarySha256", pin)
+      .Set("sourceArtifactSha256", pin)
+      .Set("exclusiveLoopbackTcp", true)
+      .Set("systemAllocatedTcpPort", true)
+      .Set("parentHeldListenerLease", true)
+      .Set("parentExitWatch", true)
+      .Set("localHttpNoAuth", true)
+      .Set("localSocks5NoAuth", true);
+  std::string encoded;
+  ASSERT_TRUE(base::JSONWriter::Write(manifest, &encoded));
+  ASSERT_TRUE(base::WriteFile(manifest_path, encoded));
+
+  auto binding = Binding();
+  binding.channel = "alpha";
+  AccessTestNodeVaultMac vault("alpha", binding.vault_scope_hash);
+  auto node = *aegis_access::ParseAccessTestNodeShare(aegis_access::test::kSyntheticTestNodeShare).node;
+  node.public_key = std::string(43, 'A');
+  node.short_id.clear();
+  node.advertises_x25519_mlkem768 = true;
+  const auto staged_node = vault.Stage(Id(), node);
+  ASSERT_TRUE(staged_node.reference);
+  binding.reference = *staged_node.reference;
+
+  OwnedLaunch state;
+  state.lease = AccessTestNodeVaultMac::ReserveRuntimeReference(
+      binding.channel, binding.vault_scope_hash, binding.reference);
+  ASSERT_TRUE(state.lease);
+  EXPECT_EQ(LaunchAccessInternalTestCoreMac(
+                Identity(aegis_access::AccessProductChannel::kAlpha),
+                manifest_path, binding,
+                base::TimeTicks::Now() + base::Seconds(5), state.directory,
+                state.process, state.child, state.lease, state.listener_channel),
+            Status::kLaunched);
+  ASSERT_TRUE(state.child);
+  EXPECT_FALSE(base::PathExists(state.directory.GetPath().AppendASCII("xray")));
+  EXPECT_EQ(base::MakeAbsoluteFilePath(
+                base::GetProcessExecutablePath(state.child->pid())),
+            base::MakeAbsoluteFilePath(helper_path));
 }
 }  // namespace
 }  // namespace aegis::access

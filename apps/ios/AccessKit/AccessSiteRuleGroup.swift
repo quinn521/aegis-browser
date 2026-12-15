@@ -22,6 +22,17 @@ public enum AccessSiteRuleGroupCapacity {
     }
 }
 
+public enum AccessSiteBindingContract {
+    public static let currentVersion: UInt32 = 1
+    public static let defaultCoreID = "xray"
+}
+
+public enum AccessSiteBindingCompatibility: String, Sendable, Equatable {
+    case compatible
+    case requiresRebindUnsupportedVersion
+    case requiresRebindUnsupportedCore
+}
+
 public struct AccessSiteRuleGroup: Sendable, Equatable, Hashable {
     /// Release / unknown cap. Construct with an explicit channel for DEV/Alpha/Beta.
     public static let maxMemberCount = AccessSiteRuleGroupCapacity.limit(for: .release)
@@ -32,6 +43,8 @@ public struct AccessSiteRuleGroup: Sendable, Equatable, Hashable {
     public let primaryHost: AccessSiteHost
     public let memberHosts: [AccessSiteHost]
     public let generation: UInt64
+    public let contractVersion: UInt32
+    public let coreID: String
 
     public init(
         groupID: UUID = UUID(),
@@ -40,7 +53,9 @@ public struct AccessSiteRuleGroup: Sendable, Equatable, Hashable {
         primaryHost: AccessSiteHost,
         memberHosts: [AccessSiteHost],
         generation: UInt64,
-        channel: AccessReleaseChannel = .release
+        channel: AccessReleaseChannel = .release,
+        contractVersion: UInt32 = AccessSiteBindingContract.currentVersion,
+        coreID: String = AccessSiteBindingContract.defaultCoreID
     ) throws {
         let trimmedScope = scopeID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedScope.isEmpty, trimmedScope == scopeID else {
@@ -48,6 +63,10 @@ public struct AccessSiteRuleGroup: Sendable, Equatable, Hashable {
         }
         guard generation > 0 else {
             throw AccessSiteRuleGroupError.invalidGeneration
+        }
+        let trimmedCore = coreID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard contractVersion > 0, !trimmedCore.isEmpty, trimmedCore == coreID else {
+            throw AccessSiteRuleGroupError.invalidBindingContract
         }
 
         let memberLimit = AccessSiteRuleGroupCapacity.limit(for: channel)
@@ -74,13 +93,28 @@ public struct AccessSiteRuleGroup: Sendable, Equatable, Hashable {
         self.memberHosts = ordered
         self.generation = generation
         self.channel = channel
+        self.contractVersion = contractVersion
+        self.coreID = coreID
     }
 
     public let channel: AccessReleaseChannel
 
-    /// A group saved under a wider channel is not auto-executable after a downgrade.
+    public var bindingCompatibility: AccessSiteBindingCompatibility {
+        if contractVersion != AccessSiteBindingContract.currentVersion {
+            return .requiresRebindUnsupportedVersion
+        }
+        if coreID != AccessSiteBindingContract.defaultCoreID {
+            return .requiresRebindUnsupportedCore
+        }
+        return .compatible
+    }
+
+    /// A group saved under a wider channel or unrecognized binding contract/core
+    /// is not auto-executable; callers must keep site protection blocked until
+    /// explicitly rebound instead of falling back to Xray or direct.
     public func isExecutable(on channel: AccessReleaseChannel) -> Bool {
-        memberHosts.count <= AccessSiteRuleGroupCapacity.limit(for: channel)
+        bindingCompatibility == .compatible
+            && memberHosts.count <= AccessSiteRuleGroupCapacity.limit(for: channel)
     }
 
     /// True when `host` is in the published exact-host set.
@@ -98,6 +132,7 @@ public enum AccessSiteRuleGroupError: Error, Equatable, Sendable {
     case invalidScopeID
     case invalidGeneration
     case tooManyMembers
+    case invalidBindingContract
 }
 
 public enum AccessSiteRulePublishOutcome: Equatable, Sendable {

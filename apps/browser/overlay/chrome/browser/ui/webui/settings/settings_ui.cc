@@ -307,7 +307,7 @@ SettingsUI::SettingsUI(content::WebUI* web_ui)
   html_source->AddString("aegisAiDescription", chinese ? (traditional ? "助手、摘要、共用連線與模型池" : "助手、摘要、共用连接与模型池") : "Assistant, summaries, shared connection and model pool");
   html_source->AddString("aegisDownloadsDescription", chinese ? (traditional ? "並行下載策略與種子新任務預設值" : "并行下载策略与种子新任务默认值") : "Parallel download policy and torrent task defaults");
   html_source->AddString("aegisToolsDescription", chinese ? (traditional ? "本機 AI 工具連線、權限與連線狀態" : "本机 AI 工具连接、权限与连接状态") : "Local AI tool access, permissions and connection status");
-  // 桌面普通资料可管理账号；代理还要求 Windows x64 的本地订阅服务。
+  // 桌面普通资料可管理账号；额度与加速由各平台的渠道准入单独控制。
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
   const bool account_available = profile->IsRegularProfile() && !profile->IsOffTheRecord();
   if (account_available)
@@ -316,18 +316,31 @@ SettingsUI::SettingsUI(content::WebUI* web_ui)
   constexpr bool account_available = false;
 #endif
   html_source->AddBoolean("aegisLinkAvailable", account_available);
-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
-  html_source->AddBoolean("aegisProxyAvailable", account_available);
+#if BUILDFLAG(IS_MAC) || (BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64))
+  html_source->AddBoolean("aegisProxyAvailable",
+                          LinkAccountHandler::IsQuotaPageAvailable(profile));
 #else
   html_source->AddBoolean("aegisProxyAvailable", false);
 #endif
   html_source->AddString("aegisScriptsTitle", chinese ? (traditional ? "使用者腳本管理員" : "用户脚本管理器") : "User script manager");
+#if BUILDFLAG(IS_MAC)
+  html_source->AddString(
+      "aegisProxyTitle",
+      chinese ? (traditional ? "帳號與網站加速" : "账号与网站加速")
+              : "Account and website acceleration");
+  html_source->AddString(
+      "aegisProxyDescription",
+      chinese ? (traditional ? "檢視方案和流量，管理網站加速"
+                             : "查看套餐和流量，管理网站加速")
+              : "View your plan and traffic usage and manage website acceleration");
+#else
   html_source->AddString("aegisProxyTitle", chinese ? (traditional ? "代理設定" : "代理设置") : "Proxy settings");
   html_source->AddString(
       "aegisProxyDescription",
       chinese ? (traditional ? "選擇代理模式和節點，查看連線狀態"
                              : "选择代理模式和节点，查看连接状态")
               : "Choose a proxy mode and node, and check connection status");
+#endif
   html_source->AddString("aegisEnhancementsTitle", chinese ? (traditional ? "網站增強與腳本" : "网站增强与脚本") : "Website enhancements and scripts");
   html_source->AddString("aegisReadingTitle", chinese ? (traditional ? "閱讀與 Markdown" : "阅读与 Markdown") : "Reading and Markdown");
   html_source->AddString("aegisGesturesTitle", chinese ? (traditional ? "滑鼠手勢" : "鼠标手势") : "Mouse gestures");

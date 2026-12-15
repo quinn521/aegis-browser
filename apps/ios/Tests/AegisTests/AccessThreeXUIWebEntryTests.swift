@@ -114,6 +114,34 @@ final class AccessThreeXUIWebEntryTests: XCTestCase {
         }
     }
 
+    func testAccountTCPRoutesHideReadyBetaPickerWhilePrivatePresetStaysActive() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let bytes = try sealedPresets(readyCatalogueData(readyPresetLinks()))
+        let storage = AccessReadyBetaNodeStorage(load: { .init() }, save: { _ in XCTFail("Opening should require no write") })
+        let (nodes, usage) = try packagedCatalogue(bytes, filename: "AegisInternalBetaNodes.sealed", profile: "beta",
+                                                    internalOnly: true, defaults: defaults, storage: storage)
+        let presetPublisher = publisher(for: usage, core: EntryRecordingCore(), alphaNodes: nodes)
+        let account = AccessAccountSession(client: nil, supportsTCPRoutes: true)
+        let webPublisher = account.webPublisher(standard: presetPublisher) { _, finish in finish() }
+        let request = AccessProxyEntryPrepareRequest(operationID: UUID(), deadline: .seconds(5), isPrivate: true)
+        defer { webPublisher.cancel(operationID: request.operationID) }
+        let ready = try await webPublisher.prepare(request)
+        let host = try AccessSiteHost("test.example")
+        let privateKey = AccessHostStoreKey(scopeID: "private", host: host, isPrivate: true)
+        XCTAssertTrue(webPublisher.retain(ready.endpoint, for: privateKey))
+        defer { webPublisher.release(for: privateKey) }
+
+        XCTAssertFalse(AccessReadyBetaNodesLink(isPrivate: false, usesAccountTCPRoutes: account.supportsTCPRoutes,
+                                                catalogue: nodes).showsLink)
+        XCTAssertTrue(AccessReadyBetaNodesLink(isPrivate: false, usesAccountTCPRoutes: false, catalogue: nodes).showsLink)
+        XCTAssertFalse(AccessReadyBetaNodesLink(isPrivate: true, usesAccountTCPRoutes: false, catalogue: nodes).showsLink)
+        let ordinaryKey = AccessHostStoreKey(scopeID: "ordinary", host: host, isPrivate: false)
+        XCTAssertNil(webPublisher.currentEndpoint(for: ordinaryKey))
+        XCTAssertTrue(webPublisher.validateReady(ready))
+        XCTAssertEqual(webPublisher.currentEndpoint(for: privateKey), ready.endpoint)
+    }
+
     func testReadyInternalBetaImportsSupportedNodesAndPersistsBuiltInDeletion() throws {
         let (defaults, suite) = try isolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -846,7 +874,7 @@ final class AccessThreeXUIWebEntryTests: XCTestCase {
         // Deliberately do not supply AccessAccountSession: a fallback to the
         // future account UI would require that environment and fail rendering.
         let host = UIHostingController(rootView: NavigationStack { AccessUsagePage(isPrivate: false) }
-            .environmentObject(usage).environment(\.locale, Locale(identifier: "zh-Hans")))
+            .environmentObject(AccessAccountSession(client: nil)).environmentObject(usage).environment(\.locale, Locale(identifier: "zh-Hans")))
         window.rootViewController = host
         window.makeKeyAndVisible()
         host.view.layoutIfNeeded()

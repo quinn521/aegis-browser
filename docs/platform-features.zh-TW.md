@@ -77,6 +77,7 @@
 | 桌面內建頁面位址、圖示和產品標識 | 原始碼接入 | 原始碼接入 | 未移植 | 未移植 |
 | 本站城市、語言與時區 | 原始碼接入 | 原始碼接入 | 原始碼接入 | 部分 |
 | 本站共享位置與定位權限 | 原始碼接入 | 部分 | 原始碼接入 | 部分 |
+| Android Access Options 渠道准入 | 未移植 | 未移植 | 原始碼接入 | 未移植 |
 
 ## iOS 範圍與依據
 
@@ -631,5 +632,13 @@ iOS 模擬器證據：[docs/audit/site-settings-ports-2026-12-10.zh-CN.md](../do
 原始碼：[apps/ios/BrowserKit/BrowserPreferences.swift](../apps/ios/BrowserKit/BrowserPreferences.swift) · [apps/ios/BrowserKit/BrowserSession.swift](../apps/ios/BrowserKit/BrowserSession.swift)
 
 iOS 模擬器證據：[docs/audit/site-settings-ports-2026-12-10.zh-CN.md](../docs/audit/site-settings-ports-2026-12-10.zh-CN.md)
+
+### Android Access Options 渠道准入
+
+`android-access-options-admission` — 此項追蹤 Android 一般 APK 的渠道准入。
+
+原始碼：[apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch](../apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch)
+
+本項未完成本輪執行驗收。
 
 維護方式：修改 JSON 後執行 `node scripts/check-platform-features.mjs --write` 產生三語頁面，再執行 `node scripts/check-platform-features.mjs` 檢查。現有發行合同新增功能時，缺少任意一端的說明會使儲存庫檢查失敗。

@@ -82,7 +82,7 @@ jobs:
     needs: monitor
     if: >-
       !cancelled() && github.repository == 'gcsagroup/aegis-browser' &&
-      github.ref == 'refs/heads/main' && needs.monitor.outputs.mac_update == 'true'
+      github.ref == 'refs/heads/main'
     environment: aegis-macos-upstream
     permissions:
       contents: read
@@ -97,16 +97,36 @@ jobs:
       number: ${{ steps.plan.outputs.number }}
       verified: ${{ steps.plan.outputs.verified }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - id: credentials
+        name: 核对 Mac 自动更新凭据
+        env:
+          APP_ID: ${{ vars.AEGIS_MACOS_UPSTREAM_APP_ID }}
+          HAS_PRIVATE_KEY: ${{ secrets.AEGIS_MACOS_UPSTREAM_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [[ -z "$APP_ID" && "$HAS_PRIVATE_KEY" == "false" ]]; then
+            message='Mac 自动更新尚未配置 GitHub App。本次只保留版本核查结果，未创建或验收升级 PR。'
+            echo "::warning::$message"
+            printf '%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+          elif [[ ! "$APP_ID" =~ ^[1-9][0-9]*$ || "$HAS_PRIVATE_KEY" != "true" ]]; then
+            echo '::error::请在 aegis-macos-upstream 同时配置有效的 App ID 与私钥。'
+            exit 1
+          else
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.credentials.outputs.ready == 'true' && needs.monitor.outputs.mac_update == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - if: steps.credentials.outputs.ready == 'true' && needs.monitor.outputs.mac_update == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           artifact-ids: ${{ needs.monitor.outputs.report_artifact }}
           merge-multiple: true
           path: ci-evidence
       - name: 创建限本仓库的上游更新令牌
+        if: steps.credentials.outputs.ready == 'true' && needs.monitor.outputs.mac_update == 'true'
         id: app
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
         with:
@@ -115,6 +135,7 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
       - id: plan
+        if: steps.credentials.outputs.ready == 'true' && needs.monitor.outputs.mac_update == 'true'
         name: 生成或复用已核对的升级 PR
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}

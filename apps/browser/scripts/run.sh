@@ -40,6 +40,10 @@ if [[ -d "$APP" ]]; then
   # 开发入口也使用固定 GCSA 证书；只有证书和整包校验均通过才跳过重签。
   bash "$ROOT_DIR/scripts/sign-chromium-app.sh" "$APP" "$OUT"
   printf '启动已验证开发版：%s\n独立 Profile：%s\n' "$binary" "$PROFILE"
+  if [[ "${AEGIS_RUN_DIRECT_BINARY:-0}" == 1 ]]; then
+    # 绕过 Launch Services 启动以避开未公证开发包对运行时 Xray 的 Gatekeeper 来源拦截。
+    exec "$binary" "${run_args[@]}"
+  fi
   open -n "$APP" --args "${run_args[@]}"
 else
   printf '启动已验证开发版：%s\n独立 Profile：%s\n' "$binary" "$PROFILE"

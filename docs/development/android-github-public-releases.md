@@ -47,6 +47,8 @@ The workflows stay disabled unless `AEGIS_ANDROID_RELEASE_ENABLED` and, for GitH
 5. Keep the existing Play environments: `aegis-release-android` for packaging, `aegis-play` for draft upload and status, `aegis-android-distribute`, `aegis-android-submit`, and `aegis-android-draft` for a candidate-tag draft. Runners stay off until `AEGIS_ANDROID_RELEASE_RUNNERS_READY` is exactly `true`.
 6. Set `AEGIS_ANDROID_RELEASE_RUNNER_NAME` to the dedicated build runner's registered name. Assign `aegis-android-host-<runner-name>` to that runner alongside its existing architecture labels. Use lowercase letters, digits, and hyphens, starting with a letter or digit.
 
+Until the production cutover in #444, the trusted single-account compiler uses its existing Chromium checkout for both signing routes. Same-runner Actions packaging and first receipt registration use that checkout's bundletool under the site lease. Registered split-account compiler sites require the full provider before allocating build output or a handoff slot. The private build prerequisites and cutover are documented in the [Android build guide](../../apps/browser/docs/android.md).
+
 ### Operator-signed package-only Alpha
 
 1. Manage the dedicated ARM64 Linux VM with the existing Mac login `quinn`. Protect its disk and launcher from host CI and the compiler. Use the read-only virtiofs handoff described in step 2 below, a private unprivileged guest `quinn` account, and guest-local tools and upload key. Exercise a disposable key first and remove builder access to the real key before signing. The VM requires no GitHub runner registration.
