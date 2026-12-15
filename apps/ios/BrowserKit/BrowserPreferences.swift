@@ -332,7 +332,11 @@ extension SiteEnvironment {
           "use strict";
           if (location.origin !== \(js(origin))) return;
           const tz = \(js(timeZone)) || undefined;
-          const lang = \(js(language)) || undefined;
+          let lang = \(js(language)) || undefined;
+          // Older saved environments may contain an invalid language tag.
+          if (lang) {
+            try { Intl.getCanonicalLocales(lang); } catch (error) { lang = undefined; }
+          }
           const define = (object, name, value) => {
             try { Object.defineProperty(object, name, {configurable: true, get: () => value}); } catch (error) {}
           };

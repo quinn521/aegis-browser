@@ -70,6 +70,24 @@ final class BrowserPreferenceMergeTests: XCTestCase {
 
 @MainActor
 final class SiteEnvironmentDateTests: XCTestCase {
+    func testLegacyInvalidLanguageKeepsNativeLocaleAndSiteTimeZone() throws {
+        let context = try XCTUnwrap(JSContext())
+        let environment = SiteEnvironment(language: "de-1996-1996", timeZone: "America/New_York")
+        assertScript(context, """
+        globalThis.location = {origin: "https://example.test"};
+        globalThis.Navigator = function Navigator() {};
+        Navigator.prototype.language = "fr-CA";
+        const nativeLocale = new Intl.DateTimeFormat().resolvedOptions().locale;
+        const date = new Date("2026-07-01T01:02:03Z");
+        \(environment.pageScript(origin: "https://example.test"))
+        const options = new Intl.DateTimeFormat().resolvedOptions();
+        new Navigator().language === "fr-CA" && options.locale === nativeLocale &&
+          options.timeZone === "America/New_York" && date.getHours() === 21 &&
+          ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"].every(method =>
+            date[method]() === date[method](nativeLocale));
+        """)
+    }
+
     func testInvalidDatesAndReceiversMatchNativeMethods() throws {
         let context = try contextWithSiteTimeZone(prelude: """
         const getters = ["getFullYear", "getMonth", "getDate", "getDay", "getHours", "getMinutes",

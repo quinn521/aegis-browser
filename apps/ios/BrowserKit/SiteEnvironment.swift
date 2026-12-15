@@ -1,4 +1,5 @@
 import Foundation
+import JavaScriptCore
 
 /// 保存到网站的是一份值；编辑、删除模板不能回写已应用的网站。
 public struct SiteEnvironment: Codable, Equatable, Sendable {
@@ -21,9 +22,8 @@ public struct SiteEnvironment: Codable, Equatable, Sendable {
         copy.city = city.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.language = language.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.timeZone = timeZone.trimmingCharacters(in: .whitespacesAndNewlines)
-        let languagePattern = #"^[A-Za-z]{2,8}(-[A-Za-z]{4})?(-([A-Za-z]{2}|[0-9]{3}))?(-([0-9][A-Za-z0-9]{3}|[A-Za-z0-9]{5,8}))*(-[0-9A-WY-Za-wy-z](-[A-Za-z0-9]{2,8})+)*(-[xX](-[A-Za-z0-9]{1,8})+)?$"#
         guard copy.city.count <= 120, copy.language.count <= 128,
-              copy.language.isEmpty || copy.language.range(of: languagePattern, options: .regularExpression) != nil,
+              copy.language.isEmpty || Self.isValidLanguage(copy.language),
               copy.timeZone.isEmpty || TimeZone.knownTimeZoneIdentifiers.contains(copy.timeZone) ||
               (TimeZone(identifier: copy.timeZone) != nil && (copy.timeZone.contains("/") || ["UTC","GMT"].contains(copy.timeZone))),
               (latitude == nil) == (longitude == nil),
@@ -32,6 +32,13 @@ public struct SiteEnvironment: Codable, Equatable, Sendable {
             throw EnvironmentError.invalidValues
         }
         return copy
+    }
+
+    private static func isValidLanguage(_ language: String) -> Bool {
+        guard let context = JSContext(),
+              let intl = context.objectForKeyedSubscript("Intl"),
+              let locales = intl.invokeMethod("getCanonicalLocales", withArguments: [language]) else { return false }
+        return context.exception == nil && locales.isArray
     }
 }
 

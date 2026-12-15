@@ -26,6 +26,24 @@ final class PortableFeatureTests: XCTestCase {
         defaults.removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: folder)
     }
+    func testSiteEnvironmentLanguageValidationOnSave() throws {
+        let prefs = BrowserPreferences(defaults: defaults)
+        let site = try XCTUnwrap(URL(string: "https://example.org"))
+        let longTag = "en-x" + String(repeating: "-abcdefgh", count: 14)
+        for tag in ["enUS", "zhCN", "de-1996-1996", "en_US", "en-u", longTag] {
+            let environment = SiteEnvironment(language: tag)
+            let preset = SiteEnvironmentPreset(name: "Test", region: "亚洲", environment: environment)
+            XCTAssertThrowsError(try prefs.applyEnvironment(environment, to: site), tag)
+            XCTAssertThrowsError(try prefs.storePreset(preset, replacing: false), tag)
+        }
+        XCTAssertNil(prefs.site(for: site).environment)
+        XCTAssertTrue(prefs.environmentPresets.isEmpty)
+        for tag in ["", "zh-Hant-TW", "es-419", "de-1996", "en-US-u-ca-gregory-nu-latn", "fr-x-test"] {
+            try prefs.applyEnvironment(.init(language: " \(tag) ", timeZone: "UTC"), to: site)
+            XCTAssertEqual(prefs.site(for: site).environment?.language, tag)
+        }
+    }
+
     func testSiteEnvironmentPresetSnapshotsSurviveEditingDeletionAndRestart() throws {
         let prefs = BrowserPreferences(defaults: defaults)
         let site = try XCTUnwrap(URL(string: "https://example.org/a"))
