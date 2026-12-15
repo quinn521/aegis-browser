@@ -1545,6 +1545,48 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'three components'):
                     delivery.source_identity(root)
 
+    def test_original_producer_retirement_before_access_core_driver(self):
+        with tempfile.TemporaryDirectory() as temp:
+            site = Path(temp).resolve()
+            root = site / 'product'
+            scripts = root / 'apps/browser/scripts'
+            scripts.mkdir(parents=True)
+            metadata = scripts.parent / 'args/android-delivery-version.json'
+            metadata.parent.mkdir()
+            metadata.write_text(json.dumps({'versionName': '0.8.0', 'versionCode': '1'}))
+            for name in ('build-android.sh', 'android-build-profile.sh', 'common.sh'):
+                (scripts / name).write_text('# original\n')
+
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(root), *args], text=True).strip()
+
+            git('init', '-q')
+            git('add', 'apps')
+            git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                'commit', '--no-gpg-sign', '-qm', 'Pre-core producer')
+            sha = git('rev-parse', 'HEAD')
+            with self.assertRaises(subprocess.CalledProcessError):
+                delivery.source_identity(root)
+            plan = simple('Package', 'Alpha', '0.8.0', '1')
+            record = {**plan, 'origin': {'runId': 41, 'attempt': 1, 'sourceSha': sha,
+                                         'sourceTree': git('rev-parse', 'HEAD^{tree}')}}
+            output = site / 'src/out/AegisAndroidDelivery-41-1'
+            output.mkdir(parents=True)
+            (output / '.aegis-producer').write_text(f'41\n{sha}\n')
+            env = {'GITHUB_RUN_ID': '41', 'GITHUB_SHA': sha, 'CHROMIUM_ROOT': str(site),
+                   'AEGIS_ANDROID_RETIRE_SOURCE': str(root)}
+            with (mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.object(delivery.release, '_store', return_value=mock.Mock(read=lambda *args: record)),
+                  mock.patch.object(delivery, 'require_legacy_signing_route')):
+                git('update-index', '--skip-worktree', 'apps/browser/scripts/common.sh')
+                (scripts / 'common.sh').write_text('# substituted\n')
+                with self.assertRaisesRegex(ValueError, 'producer commit: apps/browser/scripts/common.sh'):
+                    delivery.retire_producer_output(plan)
+                self.assertTrue(output.exists())
+                (scripts / 'common.sh').write_text('# original\n')
+                delivery.retire_producer_output(plan)
+                self.assertFalse(output.exists())
+
     def test_bundle_shell_drivers_must_match_the_committed_checkout(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -1568,6 +1610,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     self.assertEqual(git('status', '--porcelain'), '')
                     with self.assertRaisesRegex(ValueError, f'producer commit: apps/browser/scripts/{driver.name}'):
                         delivery.verify_bundle_shell_drivers(root, sha)
+                    with self.assertRaisesRegex(ValueError, f'producer commit: apps/browser/scripts/{driver.name}'):
+                        delivery.verify_bundle_shell_drivers(root, sha, retiring_original=True)
                     driver.write_text('# committed shell driver\n')
 
     def test_emulated_arm64_bundle_uses_x64_host_tools(self):
@@ -3375,7 +3419,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                       mock.patch.object(delivery.site_locks, 'chromium_site_lock',
                                         wraps=delivery.site_locks.chromium_site_lock) as lock):
                     delivery.retire_producer_output(plan)
-                    delivery.source_identity.assert_called_with(site)
+                    delivery.source_identity.assert_called_with(site, retiring_original=True)
                     lock.assert_called_once_with(site, exclusive=True, wait_seconds=300, create=False, inspect_git=False)
                 delivery.retire_producer_output(plan)
                 self.assertFalse(output.exists() or slot.exists())

@@ -56,29 +56,35 @@ def git_output(*args):
     return subprocess.check_output(['git', '--no-replace-objects', *args], cwd=ROOT, text=True).strip()
 
 
-def verify_bundle_shell_drivers(root, product_commit):
+def verify_bundle_shell_drivers(root, product_commit, *, retiring_original=False):
     for name in ('build-android.sh', 'build-android-access-core.sh', 'android-build-profile.sh', 'common.sh'):
         relative = 'apps/browser/scripts/' + name
         path = root / relative
+        if retiring_original and name == 'build-android-access-core.sh':
+            entry = subprocess.check_output(
+                ['git', '--no-replace-objects', 'ls-tree', '-z', product_commit, '--', relative], cwd=root)
+            if not entry:
+                require(not os.path.lexists(path), f'Unexpected driver in original producer checkout: {relative}')
+                continue
         committed = subprocess.check_output(
             ['git', '--no-replace-objects', 'show', f'{product_commit}:{relative}'], cwd=root)
         require(not path.is_symlink() and path.is_file() and path.read_bytes() == committed,
                 f'Android App Bundle source driver differs from the producer commit: {relative}')
 
 
-def source_identity(root=ROOT):
+def source_identity(root=ROOT, *, retiring_original=False):
     require(git_output('-C', str(root), 'status', '--porcelain', '--untracked-files=all') == '',
             'Android packaging requires a clean committed source')
     sha = git_output('-C', str(root), 'rev-parse', 'HEAD')
-    tree = git_output('-C', str(root), 'rev-parse', 'HEAD^{tree}')
+    tree = git_output('-C', str(root), 'rev-parse', sha + '^{tree}')
     metadata = json.loads((root / 'apps/browser/args/android-delivery-version.json').read_text())
     require(isinstance(metadata, dict) and set(metadata) == {'versionName', 'versionCode'},
             'Committed Android version metadata is incomplete')
     version, code = metadata['versionName'], metadata['versionCode']
     receipt.require_version_code(version, code)
     require(len(version.split('.')) == 3, 'Android versionName must have three components')
-    if (root / '.git').exists():
-        verify_bundle_shell_drivers(root, sha)
+    if retiring_original or (root / '.git').exists():
+        verify_bundle_shell_drivers(root, sha, retiring_original=retiring_original)
     return {'sha': sha, 'tree': tree, 'version': version, 'build': code}
 
 
@@ -673,7 +679,7 @@ def retire_producer_output(plan):
         checkout = Path(producer).resolve(strict=True)
         require(Path(git_output('-C', str(checkout), 'rev-parse', '--show-toplevel')).resolve() == checkout,
                 'Select the root of the original producer checkout')
-        source = source_identity(checkout)
+        source = source_identity(checkout, retiring_original=True)
     else:
         source = source_identity()
     key = records.allocation(archive.APPLICATION_ID, plan['version'], plan['build'])
