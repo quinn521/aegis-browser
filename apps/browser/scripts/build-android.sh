@@ -358,7 +358,7 @@ apk_args_match() {
 cd "$SRC"
 if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
   # Replace any retained candidate graph from the old shared output before Ninja.
-  android_apk_receipt begin "$SRC" "$OUT" --verified-source "$verified_source"
+  android_apk_receipt begin "$SRC" "$OUT" --product-commit "$product_commit" --verified-source "$verified_source"
   echo "Generating $OUT with $selected_profile…"
   "$GN" gen "$OUT" --args="$profile_args"
 elif [[ -f "$OUT/build.ninja" ]]; then

@@ -691,7 +691,25 @@ cp "$identity_out/args.gn" "$TEST_ROOT/bound-args.gn"
 printf '\n# changed args bytes with equivalent GN settings\n' >> "$identity_out/args.gn"
 expect_status_receipt_failure 'does not match the build receipt'
 cp "$TEST_ROOT/bound-args.gn" "$identity_out/args.gn"
-fixture_git "$identity_product" commit --allow-empty -qm 'Different product revision'
+# Advance the clean product checkout after the build selected its staging commit.
+cp "$identity_out/.aegis-apk-build.json" "$TEST_ROOT/before-drift.json"
+cat > "$build_bin/python3" <<'TOOL'
+#!/usr/bin/env bash
+set -eu
+if [[ "$1" == */verify-build-source.py ]]; then
+  "$REAL_PYTHON" "$@"
+  git -C "$DRIFT_PRODUCT" -c user.name=Fixture -c user.email=fixture@example.invalid \
+    commit --no-gpg-sign --allow-empty -qm 'Different product revision'
+  exit 0
+fi
+exec "$REAL_PYTHON" "$@"
+TOOL
+chmod +x "$build_bin/python3"
+DRIFT_PRODUCT="$identity_product" REAL_PYTHON="$REAL_PYTHON" \
+  expect_failure 'Build accepted product drift before staging' 'does not match the Access core commit' identity_build
+unlink "$build_bin/python3"
+cmp "$TEST_ROOT/before-drift.json" "$identity_out/.aegis-apk-build.json"
+cmp "$TEST_ROOT/compiled.apk" "$identity_apk"
 expect_failure 'Package reused a receipt for another product commit' 'product, source or output changed' \
   identity_package "$TEST_ROOT/wrong-product-dist"
 [[ ! -e "$TEST_ROOT/wrong-product-dist" ]]

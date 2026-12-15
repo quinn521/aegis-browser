@@ -2707,7 +2707,8 @@ fi
                 for name, body in {
                         'uname': 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac',
                         'python3': '''case "$1" in
-  -ISB) if [ "$2" = - ] && [ "$#" = 6 ]; then echo inputs >> "$FIXTURE_TRACE"; fi;;
+  -ISB) if [ "$4" = "$FIXTURE_RECEIPT" ]; then echo receipt >> "$FIXTURE_TRACE"; exit 95; fi
+        if [ "$2" = - ] && [ "$#" = 6 ]; then echo inputs >> "$FIXTURE_TRACE"; fi;;
   */verify-build-source.py) echo source >> "$FIXTURE_TRACE";;
 esac''',
                         'autoninja': 'exit 97',
@@ -2735,6 +2736,7 @@ fi
                            AEGIS_ANDROID_MIN_FREE_GB='0', CHROMIUM_BUILDTOOLS_PATH=str(outside.parent),
                            GN_USED=str(root / 'private-gn-used'), HOSTILE_GN_USED=str(root / 'hostile-gn-used'),
                            FIXTURE_TRACE=str(root / 'trace'),
+                           FIXTURE_RECEIPT=str(scripts / 'ci/android_apk.py'),
                            GITHUB_RUN_ID='41', GITHUB_RUN_ATTEMPT='1', GITHUB_SHA='a' * 40,
                            AEGIS_ANDROID_VERSION_NAME='0.8.0', AEGIS_ANDROID_VERSION_CODE='41')
                 env['OUT_DIR'] = str(job / 'src/out' / ('AegisAndroidDelivery-41-1' if bundle else 'AegisAndroid'))

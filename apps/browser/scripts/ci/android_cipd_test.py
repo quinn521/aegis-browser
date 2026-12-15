@@ -221,11 +221,20 @@ class LegacyAndroidSiteTests(unittest.TestCase):
         os.link(library, copy)
         with self.assertRaisesRegex(ValueError, 'hardlinks'):
             android_apk.verify_output_paths(self.source, self.output)
-        argv = ['android_apk.py', 'begin', str(self.source), str(self.output)]
+        argv = ['android_apk.py', 'begin', str(self.source), str(self.output), '--product-commit', 'a' * 40]
         with (patch.object(sys, 'argv', argv), patch.object(android_apk, 'check_site_lock'),
               patch.object(android_apk, 'site_lock_mode', return_value='exclusive'),
-              patch.object(android_apk, 'source_identity', return_value={})):
+              patch.object(android_apk, 'source_identity', return_value={'product': {'commit': 'a' * 40}}) as identity):
+            for expected in ([], ['--product-commit', ''], ['--product-commit', 'b' * 40]):
+                with (self.subTest(expected=expected), patch.object(sys, 'argv', argv[:-2] + expected),
+                      self.assertRaisesRegex(ValueError, 'Access core commit')):
+                    android_apk.main()
+                self.assertTrue(library.exists())
+                self.assertFalse((self.output / android_apk.RECEIPT).exists())
+            identity.reset_mock()
             android_apk.main()
+            identity.assert_called_once_with(self.source, None)
+        self.assertEqual(android_apk.read_receipt(self.output / android_apk.RECEIPT)['product']['commit'], 'a' * 40)
         self.assertFalse(stage.exists())
         self.assertEqual(copy.stat().st_nlink, 1)
         self.assertEqual(copy.read_bytes(), b'previous build')
