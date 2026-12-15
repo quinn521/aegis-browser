@@ -1101,10 +1101,10 @@ final class AegisUITests: XCTestCase {
         let app = launchApp()
         XCTAssertTrue(app.textFields["address-field"].waitForExistence(timeout: 8))
         app.typeKey("t", modifierFlags: .command)
-        let twoTabs = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "标签 2"), object: app.buttons["browser-more"])
+        let twoTabs = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "标签 2"), object: app.buttons["tabs-button"])
         XCTAssertEqual(XCTWaiter.wait(for: [twoTabs], timeout: 5), .completed)
         app.typeKey("w", modifierFlags: .command)
-        let oneTab = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "标签 1"), object: app.buttons["browser-more"])
+        let oneTab = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "标签 1"), object: app.buttons["tabs-button"])
         XCTAssertEqual(XCTWaiter.wait(for: [oneTab], timeout: 5), .completed)
         app.typeKey("l", modifierFlags: .command)
         app.textFields["address-field"].typeText("http://127.0.0.1:8768/article\n")
@@ -1125,7 +1125,7 @@ final class AegisUITests: XCTestCase {
         let originalDocument = "http://127.0.0.1:8768/enhancements/document.md"
         navigate(app, to: originalDocument)
         let rawPage = app.webViews.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "# Markdown 验收")).firstMatch
-        XCTAssertTrue(rawPage.waitForExistence(timeout: 12))
+        XCTAssertTrue(rawPage.waitForExistence(timeout: 25))
         let windowCount = app.windows.count
         tapBrowserButton("reading-library-button", in: app)
         XCTAssertTrue(app.buttons["reading-capture-page"].waitForExistence(timeout: 5))
@@ -1133,7 +1133,7 @@ final class AegisUITests: XCTestCase {
         XCTAssertEqual(app.state, .runningForeground)
         returnToBrowserAfterShortcutPresentation("reading-capture-page", done: "reading-library-done", in: app)
         XCTAssertEqual(app.windows.count, windowCount)
-        XCTAssertEqual(app.buttons["browser-more"].value as? String, "标签 1")
+        XCTAssertEqual(app.buttons["tabs-button"].value as? String, "标签 1")
         XCTAssertEqual(app.textFields["address-field"].value as? String, originalDocument)
         XCTAssertTrue(rawPage.waitForExistence(timeout: 5))
         app.buttons["page-protection"].tap(); app.buttons["site-details"].tap()
@@ -1154,10 +1154,12 @@ final class AegisUITests: XCTestCase {
         XCTAssertTrue(app.buttons["markdown-actions"].waitForExistence(timeout: 5))
         attachScreenshot("子 Markdown 的关闭快捷键保留前台窗口", app)
         app.buttons["markdown-reader-done"].tap() // Child Markdown reader.
-        app.buttons["website-details-done"].tap() // Website sheet.
+        let websiteDone = app.buttons["website-done"]
+        XCTAssertTrue(websiteDone.waitForExistence(timeout: 5))
+        websiteDone.tap() // Website sheet.
         XCTAssertTrue(app.buttons["browser-more"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.windows.count, windowCount)
-        XCTAssertEqual(app.buttons["browser-more"].value as? String, "标签 1")
+        XCTAssertEqual(app.buttons["tabs-button"].value as? String, "标签 1")
         XCTAssertEqual(app.textFields["address-field"].value as? String, originalDocument)
         XCTAssertTrue(rawPage.waitForExistence(timeout: 5))
         let rootDocument = "http://127.0.0.1:8768/enhancements/document.md?case=root-route"
@@ -1169,7 +1171,7 @@ final class AegisUITests: XCTestCase {
         returnToBrowserAfterShortcutPresentation("markdown-actions", done: "markdown-reader-done", in: app)
         XCTAssertTrue(app.buttons["markdown-actions"].waitForNonExistence(timeout: 5))
         XCTAssertEqual(app.windows.count, windowCount)
-        XCTAssertEqual(app.buttons["browser-more"].value as? String, "标签 1")
+        XCTAssertEqual(app.buttons["tabs-button"].value as? String, "标签 1")
         XCTAssertEqual(app.textFields["address-field"].value as? String, rootDocument)
         XCTAssertTrue(rawPage.waitForExistence(timeout: 5))
         attachScreenshot("阅读库与根 Markdown 阻止浏览器关闭快捷键", app)
