@@ -1,17 +1,22 @@
-From f09ab59af2e52b9e87b35a84b56f74a413c266cc Mon Sep 17 00:00:00 2001
+From d9b4a2553f4fef0eae58898990ae5644c788f040 Mon Sep 17 00:00:00 2001
 From: Quinn <coderquinn@gmail.com>
-Date: Wed, 16 Dec 2026 00:36:21 +0800
+Date: Wed, 16 Dec 2026 00:48:48 +0800
 Subject: [PATCH] Limit Android site choices to one tenant and fence cold
  retries
 
 ---
- .../access_network_context_transport.cc       |  10 ++
- .../access_website_acceleration_controller.cc |  58 ++++++--
- ...ebsite_acceleration_controller_unittest.cc | 125 ++++++++++++++++++
- 3 files changed, 184 insertions(+), 9 deletions(-)
+ .../access_network_context_transport.cc       |  38 +++-
+ .../access_website_acceleration_controller.cc |  83 +++++--
+ ...ebsite_acceleration_controller_unittest.cc | 208 ++++++++++++++++++
+ .../browser/chrome_content_browser_client.cc  |   3 +-
+ .../ui/webui/aegis/link_account_core.cc       |  17 +-
+ .../ui/webui/aegis/link_account_core.h        |   3 +
+ .../proxy_host_matching_rules.cc              |  59 +++++
+ .../proxy_host_matching_rules.h               |   6 +
+ 8 files changed, 397 insertions(+), 20 deletions(-)
 
 diff --git a/chrome/browser/aegis/access/access_network_context_transport.cc b/chrome/browser/aegis/access/access_network_context_transport.cc
-index eb06b6b4be117f2b3123fc87d34daab63f434056..dbd302c8c1710704aecf4e61ab699003b345070d 100644
+index eb06b6b4be117f2b3123fc87d34daab63f434056..5f50db7cfc01d830bcd577ffe85fba4c2e4d0c22 100644
 --- a/chrome/browser/aegis/access/access_network_context_transport.cc
 +++ b/chrome/browser/aegis/access/access_network_context_transport.cc
 @@ -150,6 +150,16 @@ std::optional<std::string> CanonicalizeSiteHost(std::string_view raw) {
@@ -31,8 +36,76 @@ index eb06b6b4be117f2b3123fc87d34daab63f434056..dbd302c8c1710704aecf4e61ab699003
    return IsCanonicalExactHost(canonical)
               ? std::optional<std::string>(std::move(canonical))
               : std::nullopt;
+@@ -213,6 +223,15 @@ bool MatchesSiteOrSubdomain(std::string_view host,
+     if (host == domain ||
+         (host.size() > domain.size() + 1 && host.ends_with(domain) &&
+          host[host.size() - domain.size() - 1] == '.')) {
++#if BUILDFLAG(IS_ANDROID)
++      using net::registry_controlled_domains::GetDomainAndRegistry;
++      using net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES;
++      if (host != domain &&
++          GetDomainAndRegistry(host, INCLUDE_PRIVATE_REGISTRIES) !=
++              GetDomainAndRegistry(domain, INCLUDE_PRIVATE_REGISTRIES)) {
++        continue;
++      }
++#endif
+       return true;
+     }
+   }
+@@ -355,10 +374,17 @@ aegis_access::MergedAutomaticRules CompileAndroidAutomaticRulesFromPrefs(
+   return aegis_access::MergeAutomaticRuleSources(
+       effective_region, community_enabled,
+       aegis_access::BundledCommunityGeoSiteSnapshot(), gcsa_enabled, signed_in,
+-      gcsa ? &*gcsa : nullptr, original_sites, portal_host,
++      gcsa ? &*gcsa : nullptr,
++#if BUILDFLAG(IS_ANDROID)
++      // Preferences are applied separately. Catalog domains span registries.
++      {}, portal_host,
++#else
++      original_sites, portal_host,
++#endif
+       &IsRegistrableAutomaticDomain, extensions);
+ }
+ 
++#if !BUILDFLAG(IS_ANDROID)
+ void AddBypassDomainAndSubdomains(net::ProxyHostMatchingRules& rules,
+                                   const std::string& host) {
+   if (host.empty()) {
+@@ -370,6 +396,8 @@ void AddBypassDomainAndSubdomains(net::ProxyHostMatchingRules& rules,
+     rules.AddRuleFromString("*." + host + ".");
+   }
+ }
++#endif
++
+ // Append after the proxy rules: the last matching rule wins.
+ void AddAndroidDirectSiteExceptions(net::ProxyHostMatchingRules& rules,
+                                     const std::string& portal_host,
+@@ -383,7 +411,11 @@ void AddAndroidDirectSiteExceptions(net::ProxyHostMatchingRules& rules,
+   rules.AddAegisDirectSite("ip.gcsa.com");
+   rules.AddAegisDirectSite("ip.erjinyi.com");
+   for (const auto& host : original_sites) {
++#if BUILDFLAG(IS_ANDROID)
++    rules.AddAegisSitePreference(host, /*direct=*/true);
++#else
+     rules.AddAegisDirectSite(host);
++#endif
+   }
+ }
+ 
+@@ -932,7 +964,11 @@ AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
+     return nullptr;
+   }
+   for (const auto& site : manual_sites) {
++#if BUILDFLAG(IS_ANDROID)
++    config->rules.bypass_rules.AddAegisSitePreference(site, /*direct=*/false);
++#else
+     AddBypassDomainAndSubdomains(config->rules.bypass_rules, site);
++#endif
+   }
+   AddAndroidDirectSiteExceptions(config->rules.bypass_rules, portal_host,
+                                  original_sites);
 diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.cc b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
-index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..9f1c279d5ca88d0f245c6c027af15f0fc1cc7ec1 100644
+index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..13043c72efbb1f95a49415f545bcc28cc7c0aade 100644
 --- a/chrome/browser/aegis/access/access_website_acceleration_controller.cc
 +++ b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
 @@ -95,6 +95,22 @@ std::string PortalCanonicalHost() {
@@ -58,7 +131,20 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..9f1c279d5ca88d0f245c6c027af15f0f
  bool IsRegistrableAutomaticDomain(std::string_view host) {
    return aegis_access::IsSyntacticallyValidAutomaticRuleDomain(host) &&
           !net::registry_controlled_domains::GetDomainAndRegistry(
-@@ -1674,7 +1690,7 @@ AccessWebsiteAccelerationController::ReadOriginalConnectionSiteSet() const {
+@@ -1589,7 +1605,12 @@ AccessWebsiteAccelerationController::CompileAutomaticRules() const {
+   return aegis_access::MergeAutomaticRuleSources(
+       EffectiveNetworkRegion(), IsCommunityRulesEnabled(), community_snapshot_,
+       IsGcsaRulesEnabled(), signed_in, gcsa ? &*gcsa : nullptr,
++#if BUILDFLAG(IS_ANDROID)
++      // Preferences are applied separately. Catalog domains span registries.
++      {}, PortalCanonicalHost(),
++#else
+       ReadOriginalConnectionSiteSet(), PortalCanonicalHost(),
++#endif
+       &IsRegistrableAutomaticDomain, extensions);
+ }
+ 
+@@ -1674,7 +1695,7 @@ AccessWebsiteAccelerationController::ReadOriginalConnectionSiteSet() const {
      }
      const auto host = MakeAccessSiteHost(item.GetString());
      const auto website =
@@ -67,7 +153,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..9f1c279d5ca88d0f245c6c027af15f0f
      if (website) {
        sites.insert(website->value);
      }
-@@ -1720,7 +1736,7 @@ AccessWebsiteAccelerationController::ReadAcceleratedSiteSet() const {
+@@ -1720,7 +1741,7 @@ AccessWebsiteAccelerationController::ReadAcceleratedSiteSet() const {
      }
      const auto host = MakeAccessSiteHost(item.GetString());
      const auto website =
@@ -76,7 +162,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..9f1c279d5ca88d0f245c6c027af15f0f
      if (website) {
        sites.insert(website->value);
      }
-@@ -1754,7 +1770,7 @@ AccessWebsiteAccelerationController::AcceleratedSites() const {
+@@ -1754,7 +1775,7 @@ AccessWebsiteAccelerationController::AcceleratedSites() const {
  
  bool AccessWebsiteAccelerationController::IsAcceleratedSite(
      const AccessSiteHost& requested_host) const {
@@ -85,7 +171,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..9f1c279d5ca88d0f245c6c027af15f0f
    if (!website.host) {
      return false;
    }
-@@ -1776,7 +1792,7 @@ void AccessWebsiteAccelerationController::RequestFailedNavigationProxy(
+@@ -1776,7 +1797,7 @@ void AccessWebsiteAccelerationController::RequestFailedNavigationProxy(
    }
    const auto resolved = ResolveTrustedNavigationHost(original_url);
    const auto website =
@@ -94,7 +180,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..9f1c279d5ca88d0f245c6c027af15f0f
    if (!website || IsMandatoryBypassHost(website->value)) {
      std::move(completion).Run(false);
      return;
-@@ -1792,16 +1808,40 @@ void AccessWebsiteAccelerationController::RequestFailedNavigationProxy(
+@@ -1792,16 +1813,40 @@ void AccessWebsiteAccelerationController::RequestFailedNavigationProxy(
      std::move(completion).Run(false);
      return;
    }
@@ -136,7 +222,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..9f1c279d5ca88d0f245c6c027af15f0f
    source->EnsureAndroidAccountRouteReady(base::BindOnce(
        &AccessWebsiteAccelerationController::OnFailedNavigationRetrySettled,
        weak_factory_.GetWeakPtr(), *website, retry_id, previous_choice,
-@@ -1864,7 +1904,7 @@ AccessWebsiteAccelerationController::OriginalConnectionSites() const {
+@@ -1864,7 +1909,7 @@ AccessWebsiteAccelerationController::OriginalConnectionSites() const {
  
  bool AccessWebsiteAccelerationController::IsOriginalConnectionSite(
      const AccessSiteHost& requested_host) const {
@@ -145,7 +231,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..9f1c279d5ca88d0f245c6c027af15f0f
    if (!website.host) {
      return false;
    }
-@@ -1879,7 +1919,7 @@ AccessWebsiteAccelerationController::GetSiteChoice(
+@@ -1879,7 +1924,7 @@ AccessWebsiteAccelerationController::GetSiteChoice(
      return aegis_access::WebsiteSiteRouteChoice::kFollowMode;
    }
  #endif
@@ -154,7 +240,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..9f1c279d5ca88d0f245c6c027af15f0f
    if (!website.host) {
      return aegis_access::WebsiteSiteRouteChoice::kFollowMode;
    }
-@@ -1905,7 +1945,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
+@@ -1905,7 +1950,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
      aegis_access::WebsiteSiteRouteChoice choice,
      base::OnceClosure on_settled) {
    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
@@ -163,17 +249,51 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..9f1c279d5ca88d0f245c6c027af15f0f
    if (!website.host) {
      return false;
    }
-@@ -2389,7 +2429,7 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
- 
-   const auto resolved = ResolveTrustedNavigationHost(committed_url);
+@@ -1958,8 +2003,8 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
+       (choice == aegis_access::WebsiteSiteRouteChoice::kFollowMode &&
+        EffectiveMode() == aegis_access::WebsiteAccelerationMode::kAutomatic &&
+        aegis_access::EvaluateAutomaticHostRoute(
+-           requested_host.value, PortalCanonicalHost(), original_sites,
+-           CompileAutomaticRules()) ==
++           requested_host.value, PortalCanonicalHost(),
++           /*original_connection_sites=*/{}, CompileAutomaticRules()) ==
+            aegis_access::AutomaticHostRouteDecision::kProxyRule);
+   auto* source = AccessAccountNodeSource::GetOrCreate(profile_);
+   if (needs_live_route && source &&
+@@ -2391,9 +2436,12 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
    const auto website =
--      resolved.host ? CanonicalWebsiteHost(*resolved.host).host : std::nullopt;
-+      resolved.host ? CanonicalChoiceHost(*resolved.host).host : std::nullopt;
+       resolved.host ? CanonicalWebsiteHost(*resolved.host).host : std::nullopt;
    if (website) {
-     snap.has_trusted_site = true;
-     snap.website_host = *website;
+-    snap.has_trusted_site = true;
+-    snap.website_host = *website;
+-    snap.site_choice = GetSiteChoice(*website);
++    // Catalog routes and mandatory bypass also apply to registry-only hosts.
++    if (CanonicalChoiceHost(*website).host) {
++      snap.has_trusted_site = true;
++      snap.website_host = *website;
++      snap.site_choice = GetSiteChoice(*website);
++    }
+     snap.mandatory_global_bypass =
+         IsMandatoryBypassHost(committed_url.host()) ||
+         IsMandatoryBypassHost(website->value);
+@@ -2401,7 +2449,14 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
+         aegis_access::WebsiteAccelerationMode::kAutomatic) {
+       snap.automatic_site_decision = aegis_access::EvaluateAutomaticHostRoute(
+           committed_url.host(), PortalCanonicalHost(),
+-          ReadOriginalConnectionSiteSet(), compiled);
++#if BUILDFLAG(IS_ANDROID)
++          snap.site_choice == aegis_access::WebsiteSiteRouteChoice::kUseOriginal
++              ? std::set<std::string>{snap.website_host.value}
++              : std::set<std::string>{},
++#else
++          ReadOriginalConnectionSiteSet(),
++#endif
++          compiled);
+     }
+     snap.site_accelerated_effectively =
+         !snap.is_off_the_record && !snap.enterprise_proxy_managed &&
 diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
-index 57f8dd078ac87056bf37fc642915e44f63cf4e03..3f3cf01fb4c1c911e4cf5540e9932f8a754f2676 100644
+index 57f8dd078ac87056bf37fc642915e44f63cf4e03..04d92643fd3f928cd81ec13fc283878878ccac69 100644
 --- a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
 +++ b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
 @@ -11,6 +11,7 @@
@@ -220,14 +340,14 @@ index 57f8dd078ac87056bf37fc642915e44f63cf4e03..3f3cf01fb4c1c911e4cf5540e9932f8a
    base::RepeatingCallback<void(std::string)> stopped_;
  };
  
-@@ -774,6 +793,112 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
+@@ -774,6 +793,195 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
        controller_->IsOriginalConnectionSite(AccessSiteHost{"otr-site.example"}));
  }
  
 +TEST_F(AccessWebsiteAccelerationControllerTest,
 +       AndroidRegistrySuffixCannotOwnRoutesOrDirectExceptions) {
 +  using Choice = aegis_access::WebsiteSiteRouteChoice;
-+  aegis::link::SetAccountCoreSession(profile_.get(), "acct-suffix");
++  aegis::link::SetAccountCoreSessionForTesting(profile_.get(), "acct-suffix");
 +  source_->ApplyCatalogSnapshotForTesting(
 +      {.account_id = "acct-suffix",
 +       .generation = 1,
@@ -286,6 +406,89 @@ index 57f8dd078ac87056bf37fc642915e44f63cf4e03..3f3cf01fb4c1c911e4cf5540e9932f8a
 +}
 +
 +TEST_F(AccessWebsiteAccelerationControllerTest,
++       AndroidPreferencesStayWithinPrivateRegistryAfterRoundTrip) {
++  aegis::link::SetAccountCoreSessionForTesting(profile_.get(), "acct-nested");
++  auto* prefs = profile_->GetPrefs();
++  auto set_sites = [&](const char* accelerated, const char* direct) {
++    base::ListValue sites;
++    sites.Append(accelerated);
++    prefs->SetList(aegis::prefs::kWebsiteAcceleratedSites, std::move(sites));
++    base::ListValue exceptions;
++    exceptions.Append(direct);
++    prefs->SetList(aegis::prefs::kWebsiteOriginalConnectionSites,
++                   std::move(exceptions));
++  };
++  auto check = [&](bool parent_proxy, bool tenant_proxy, bool other_proxy) {
++    auto config = AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
++        profile_.get(), 1, "");
++    ASSERT_TRUE(config);
++    auto& rules = config->rules.bypass_rules;
++    const std::string serialized = rules.ToString();
++    rules.ParseFromString(serialized);
++    EXPECT_EQ(serialized, rules.ToString());
++    auto proxied = [&](const char* url) {
++      net::ProxyInfo route;
++      config->rules.Apply(GURL(url), &route);
++      return !route.is_direct();
++    };
++    EXPECT_EQ(parent_proxy, proxied("https://www.amazonaws.com./"));
++    EXPECT_EQ(tenant_proxy, proxied("https://sub.tenant.s3.amazonaws.com/"));
++    EXPECT_EQ(other_proxy, proxied("https://other.s3.amazonaws.com/"));
++  };
++  set_sites("amazonaws.com", "s3.amazonaws.com");
++  check(true, false, false);
++  set_sites("tenant.s3.amazonaws.com", "amazonaws.com");
++  check(false, true, false);
++
++  // The catalog still covers the entire domain. A parent preference must
++  // override it only for that site, including after string deserialization.
++  const std::string body = "+amazonaws.com\n";
++  const auto sha = base::HexEncodeLower(crypto::hash::Sha256(body));
++  auto gcsa = aegis_access::ParseAndVerifyGcsaPortalRules(
++      "v1-" + sha, body, sha, "2026-12-08T01:00:00Z");
++  ASSERT_TRUE(gcsa.has_value());
++  aegis::link::SetAccountGcsaRulesForTesting(profile_.get(), *gcsa);
++  prefs->ClearPref(aegis::prefs::kWebsiteAcceleratedSites);
++  ASSERT_TRUE(controller_->SetRegionPreference(
++      aegis_access::NetworkRegionSource::kManual,
++      aegis_access::NetworkRegion::kMainlandChina));
++  ASSERT_TRUE(
++      controller_->SetMode(aegis_access::WebsiteAccelerationMode::kAutomatic));
++  check(false, true, true);
++  const auto tenant = controller_->SnapshotForCommittedUrl(
++      GURL("https://sub.tenant.s3.amazonaws.com/"));
++  EXPECT_EQ(tenant.automatic_site_decision,
++            aegis_access::AutomaticHostRouteDecision::kProxyRule);
++  EXPECT_TRUE(tenant.site_accelerated_effectively);
++  const auto parent =
++      controller_->SnapshotForCommittedUrl(GURL("https://www.amazonaws.com/"));
++  EXPECT_EQ(parent.automatic_site_decision,
++            aegis_access::AutomaticHostRouteDecision::kDirectPerSiteOriginal);
++  EXPECT_FALSE(parent.site_accelerated_effectively);
++}
++
++TEST_F(AccessWebsiteAccelerationControllerTest,
++       AndroidAutomaticStatusIndependentOfChoiceEligibility) {
++  ASSERT_TRUE(controller_->SetRegionPreference(
++      aegis_access::NetworkRegionSource::kManual,
++      aegis_access::NetworkRegion::kMainlandChina));
++  ASSERT_TRUE(
++      controller_->SetMode(aegis_access::WebsiteAccelerationMode::kAutomatic));
++  const auto github =
++      controller_->SnapshotForCommittedUrl(GURL("https://github.io/"));
++  EXPECT_FALSE(github.has_trusted_site);
++  EXPECT_FALSE(github.mandatory_global_bypass);
++  EXPECT_TRUE(github.site_accelerated_effectively);
++  EXPECT_EQ(github.automatic_site_decision,
++            aegis_access::AutomaticHostRouteDecision::kProxyRule);
++  const auto local =
++      controller_->SnapshotForCommittedUrl(GURL("http://intranet/"));
++  EXPECT_FALSE(local.has_trusted_site);
++  EXPECT_TRUE(local.mandatory_global_bypass);
++  EXPECT_FALSE(local.site_accelerated_effectively);
++}
++
++TEST_F(AccessWebsiteAccelerationControllerTest,
 +       AndroidRetryFencesSiblingDuringPrepareAndWaitsForLiveRoute) {
 +  base::OnceClosure resume;
 +  source_->SetCoreFactoryForTesting(base::BindRepeating(
@@ -295,7 +498,7 @@ index 57f8dd078ac87056bf37fc642915e44f63cf4e03..3f3cf01fb4c1c911e4cf5540e9932f8a
 +        return std::make_unique<FakeGlobalCoreAdapter>(23998, out);
 +      },
 +      &resume));
-+  aegis::link::SetAccountCoreSession(profile_.get(), "acct-cold");
++  aegis::link::SetAccountCoreSessionForTesting(profile_.get(), "acct-cold");
 +  source_->ApplyCatalogSnapshotForTesting(
 +      {.account_id = "acct-cold",
 +       .generation = 1,
@@ -333,3 +536,181 @@ index 57f8dd078ac87056bf37fc642915e44f63cf4e03..3f3cf01fb4c1c911e4cf5540e9932f8a
  TEST_F(AccessWebsiteAccelerationControllerTest,
         AndroidFailedNavigationRetryPromotesRollsBackAndRespectsEnterprise) {
    using aegis_access::WebsiteSiteRouteChoice;
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index fb2227e35877b5a460f15da6d910a68cccb8e361..49c4bd5c7ac2be1d778605c2cea6765569342563 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -9244,7 +9244,8 @@ ChromeContentBrowserClient::GetAlternativeErrorPageOverrideInfo(
+           suppress_retry = true;
+         }
+ #if BUILDFLAG(IS_ANDROID)
+-        if (!aegis::access::AccessAccountNodeSource::HasActiveAccountSession(
++        if (!snap.has_trusted_site ||
++            !aegis::access::AccessAccountNodeSource::HasActiveAccountSession(
+                 profile)) {
+           suppress_retry = true;
+         }
+diff --git a/chrome/browser/ui/webui/aegis/link_account_core.cc b/chrome/browser/ui/webui/aegis/link_account_core.cc
+index 3bc39a4fa964308ae979495a60df645080866ebc..5dba578d8d12ad4dee4366293243e80577f36dcd 100644
+--- a/chrome/browser/ui/webui/aegis/link_account_core.cc
++++ b/chrome/browser/ui/webui/aegis/link_account_core.cc
+@@ -157,7 +157,7 @@ class AccountCore final
+     net::NetworkChangeNotifier::RemoveNetworkChangeObserver(this);
+   }
+ 
+-  void Bind(const std::string& account) {
++  void Bind(const std::string& account, bool refresh = true) {
+     const std::string admitted =
+         IsAccountAccelerationAdmitted(profile_) ? account : std::string();
+     session_verification_pending_ = false;
+@@ -194,9 +194,11 @@ class AccountCore final
+       observers_.Notify();
+       return;
+     }
+-    RestoreCachedRulesForSession();
+-    BindCookieChangeListener();
+-    Refresh();
++    if (refresh) {
++      RestoreCachedRulesForSession();
++      BindCookieChangeListener();
++      Refresh();
++    }
+     observers_.Notify();
+   }
+ 
+@@ -680,6 +682,13 @@ void SetAccountCoreSession(Profile* profile, const std::string& account) {
+   }
+ }
+ 
++void SetAccountCoreSessionForTesting(Profile* profile,
++                                     const std::string& account) {
++  if (auto* core = GetOrCreate(profile)) {
++    core->Bind(account, /*refresh=*/false);
++  }
++}
++
+ std::string GetAccountCoreAccount(Profile* profile) {
+   const auto* core = Get(profile);
+   return core ? core->account() : std::string();
+diff --git a/chrome/browser/ui/webui/aegis/link_account_core.h b/chrome/browser/ui/webui/aegis/link_account_core.h
+index ab0a6bfc11879fe3201c268518822aa012731295..52408faa925c25dba516c5093d52e4604888407e 100644
+--- a/chrome/browser/ui/webui/aegis/link_account_core.h
++++ b/chrome/browser/ui/webui/aegis/link_account_core.h
+@@ -36,6 +36,9 @@ bool IsAccountAccelerationAdmitted(Profile* profile);
+ // 仅接受门户 /api/v1/auth/session 核验通过的账号 ID；空串或渠道不满足时立即撤销。
+ void SetAccountCoreSession(Profile* profile, const std::string& account);
+ 
++// Bind a test account without cookie observation or catalog requests.
++void SetAccountCoreSessionForTesting(Profile* profile, const std::string& account);
++
+ // 返回当前普通 Profile 已绑定的核验账号 ID（未登录或已撤销时为空串）。
+ std::string GetAccountCoreAccount(Profile* profile);
+ 
+diff --git a/net/proxy_resolution/proxy_host_matching_rules.cc b/net/proxy_resolution/proxy_host_matching_rules.cc
+index 431b72aeec9e8cdccaa4da821552aaaf5ebbe336..9473e1b48c574322d7a912b7ee3abe18bb401e28 100644
+--- a/net/proxy_resolution/proxy_host_matching_rules.cc
++++ b/net/proxy_resolution/proxy_host_matching_rules.cc
+@@ -110,6 +110,45 @@ class AegisSiteRule final : public SchemeHostPortMatcherRule {
+   const bool direct_tree_;
+ };
+ 
++#if BUILDFLAG(IS_ANDROID)
++constexpr std::string_view kProxyPreference = "<aegis-pref-proxy:";
++constexpr std::string_view kDirectPreference = "<aegis-pref-direct:";
++
++class AegisPreferenceRule final : public SchemeHostPortMatcherRule {
++ public:
++  AegisPreferenceRule(std::string_view host, bool direct)
++      : host_(host),
++        site_(registry_controlled_domains::GetDomainAndRegistry(
++            host, registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES)),
++        direct_(direct) {}
++
++  SchemeHostPortMatcherResult Evaluate(const GURL& url) const override {
++    using Result = SchemeHostPortMatcherResult;
++    const auto host = base::TrimString(url.host(), ".", base::TRIM_TRAILING);
++    if (host != host_ &&
++        (host.size() <= host_.size() || !host.ends_with(host_) ||
++         host[host.size() - host_.size() - 1] != '.' || site_.empty() ||
++         url.HostIsIPAddress() ||
++         registry_controlled_domains::GetDomainAndRegistry(
++             host, registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES) !=
++             site_)) {
++      return Result::kNoMatch;
++    }
++    return direct_ ? Result::kExclude : Result::kInclude;
++  }
++
++  std::string ToString() const override {
++    return std::string(direct_ ? kDirectPreference : kProxyPreference) +
++           host_ + ">";
++  }
++
++ private:
++  const std::string host_;
++  const std::string site_;
++  const bool direct_;
++};
++#endif
++
+ // 自动模式用一个可经 Mojo 往返的规则保存整份快照。按动作分成有序数组，
+ // 查找次数仅与主机名的标签数有关，不逐请求扫描几千条通配符。
+ constexpr std::string_view kLinkPrefix = "<aegis-link-v1:";
+@@ -270,6 +309,19 @@ std::unique_ptr<SchemeHostPortMatcherRule> ParseRule(
+   if (raw.starts_with(kLinkPrefix))
+     return LinkDomainRule::Parse(raw);
+ 
++#if BUILDFLAG(IS_ANDROID)
++  for (auto prefix : {kProxyPreference, kDirectPreference}) {
++    if (raw.starts_with(prefix)) {
++      raw.remove_prefix(prefix.size());
++      if (!raw.ends_with('>') || raw.size() <= 1) {
++        return nullptr;
++      }
++      raw.remove_suffix(1);
++      return std::make_unique<AegisPreferenceRule>(raw,
++                                                   prefix == kDirectPreference);
++    }
++  }
++#endif
+   const bool direct_tree = raw.starts_with(kAegisDirectSitePrefix);
+   if (direct_tree || raw.starts_with(kAegisExactSitePrefix)) {
+     raw.remove_prefix(direct_tree ? kAegisDirectSitePrefix.size()
+@@ -381,6 +433,13 @@ void ProxyHostMatchingRules::AddAegisExactSite(std::string_view canonical_host)
+       std::make_unique<AegisSiteRule>(canonical_host, /*direct_tree=*/false));
+ }
+ 
++#if BUILDFLAG(IS_ANDROID)
++void ProxyHostMatchingRules::AddAegisSitePreference(std::string_view host,
++                                                    bool direct) {
++  matcher_.AddAsLastRule(std::make_unique<AegisPreferenceRule>(host, direct));
++}
++#endif
++
+ void ProxyHostMatchingRules::AddAegisDirectSite(std::string_view canonical_host) {
+   if (!canonical_host.empty()) {
+     matcher_.AddAsLastRule(
+diff --git a/net/proxy_resolution/proxy_host_matching_rules.h b/net/proxy_resolution/proxy_host_matching_rules.h
+index cde37da8007751be5114c8580d57a9b763fa20b6..2bb9bb00ef378d09367f7bc4d56ceefbb73d8656 100644
+--- a/net/proxy_resolution/proxy_host_matching_rules.h
++++ b/net/proxy_resolution/proxy_host_matching_rules.h
+@@ -10,6 +10,7 @@
+ #include <string_view>
+ #include <vector>
+ 
++#include "build/build_config.h"
+ #include "net/base/net_export.h"
+ #include "net/base/scheme_host_port_matcher.h"
+ #include "net/base/scheme_host_port_matcher_rule.h"
+@@ -96,6 +97,11 @@ class NET_EXPORT ProxyHostMatchingRules {
+   // configuration. Append it after the rules that select proxied hosts.
+   void AddAegisDirectSite(std::string_view canonical_host);
+ 
++#if BUILDFLAG(IS_ANDROID)
++  // User preferences inherit only within the same private-aware site.
++  void AddAegisSitePreference(std::string_view host, bool direct);
++#endif
++
+   // Appends rules that "cancels out" the implicit bypass rules. See
+   // GetRulesToSubtractImplicit() for details.
+   void AddRulesToSubtractImplicit();

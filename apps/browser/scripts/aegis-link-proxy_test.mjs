@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 import {
   formatQuotaBytes,
@@ -798,7 +799,7 @@ function accountFixture(t, html, platform) {
   const lifecycle = new AbortController();
   for (const [key, value] of Object.entries({
     navigator: { platform },
-    document: { hidden: false, addEventListener() {} },
+    document: { hidden: false, documentElement: { lang: "zh-CN" }, addEventListener() {} },
     Option: class { constructor(text, value) { Object.assign(this, { text, value }); } },
   })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -812,18 +813,54 @@ function accountFixture(t, html, platform) {
   return { fields, root, lifecycle };
 }
 
+// Load the actual settings lifecycle and desktop bridge with WebUI dependencies injected.
+function desktopSettings() {
+  const read = path => readFileSync(new URL(
+    "../overlay/chrome/browser/resources/" + path, import.meta.url), "utf8");
+  const page = "settings/aegis_page/aegis_page";
+  const html = read(page + ".html");
+  assert.match(html, /<div id="feature-content" inert>[\s\S]*id="proxy-root"/);
+  assert.match(html, /#feature-content\[inert\][^{]*\{\s*visibility: hidden/);
+  const source = read(page + ".ts");
+  const methods = source.slice(source.indexOf("private async prepareContent_"),
+    source.indexOf("private status_(")).replaceAll("await import(", "await load(");
+  const bridge = read("aegis/proxy.js").split("if (location.origin")[0]
+    .replace(/^import .*$/gm, "").replace("export function", "function");
+  const createProxy = new Function("sendWithPromise", "initializeAccountQuotaCard",
+    bridge + "return {initializeProxy};");
+  const Page = new Function("load", "loadTimeData", "globalThis",
+    "return " + stripTypeScriptTypes("class Page { " + methods + " }"));
+  return {
+    html: html.split('id="proxy-root"')[1].split("</template>")[0]
+      .replace(/<if expr="is_win">[\s\S]*?<\/if>/g, ""),
+    initialize(root, signal, call, lang, signin) {
+      const proxy = createProxy((message, action, input) => {
+        assert.equal(message, "aegisLinkAccount");
+        return call(action, input);
+      }, initializeAccountQuotaCard);
+      const Settings = Page(async path => path === "/aegis/proxy.js" ? proxy : {},
+        { getString: () => lang }, { AegisI18n: { setLocale() {}, translate() {}, t: x => x } });
+      const elements = { "proxy-root": root, "feature-content": root.parentElement,
+        "load-retry": {}, "load-message": {} };
+      const settings = new Settings();
+      settings.mode = "proxy";
+      settings.element_ = id => elements[id];
+      settings.checkedRoot_ = () => ({ querySelectorAll: () => [] });
+      settings.translate_ = x => x;
+      Object.defineProperty(settings, "needsSignin_", { set: signin });
+      return settings.prepareContent_(signal);
+    },
+  };
+}
+
 test("Android 与 macOS 在门户响应前和失败后均可恢复本地模式", async t => {
   const android = await androidResources();
-  const desktop = readFileSync(new URL(
-    "../overlay/chrome/browser/resources/settings/aegis_page/aegis_page.html",
-    import.meta.url,
-  ), "utf8").split('id="proxy-root"')[1].split("</template>")[0]
-    .replace(/<if expr="is_win">[\s\S]*?<\/if>/g, "");
+  const desktop = desktopSettings();
   for (const mac of [false, true]) {
     for (const error of ["signin", "network"]) {
       await t.test((mac ? "macOS " : "Android ") + error, async t => {
         const { fields, root, lifecycle } = accountFixture(t,
-          mac ? desktop : android.html, mac ? "MacIntel" : "Linux armv8l");
+          mac ? desktop.html : android.html, mac ? "MacIntel" : "Linux armv8l");
         assert.equal(fields.has("proxyNodes"), false);
         const session = Promise.withResolvers();
         const changes = [];
@@ -832,11 +869,15 @@ test("Android 与 macOS 在门户响应前和失败后均可恢复本地模式",
           globalModeAdmitted: true, automaticSupported: true,
           status: "unavailable", failClosed: true, offerSwitchToManual: true,
         };
-        const initialize = mac ? initializeAccountQuotaCard : android.initialize;
+        const initialize = mac ? desktop.initialize : android.initialize;
+        const local = Promise.withResolvers();
+        root.parentElement = { inert: true };
+        if (mac) fields.get("identity").textContent = "stale";
         const signin = [];
         const ready = initialize(root, lifecycle.signal, async (action, input) => {
           if (action === "session") return session.promise;
           changes.push({ action, input });
+          if (mac && changes.length === 1) return local.promise;
           if (input.switchToManual) return { ...state, mode: "manual",
             status: "manual", failClosed: false, offerSwitchToManual: false };
           return { ...state, mode: input.mode ?? state.mode };
@@ -852,9 +893,30 @@ test("Android 与 macOS 在门户响应前和失败后均可恢复本地模式",
           assert.equal(fields.get("accelAutoControls").hidden, mac);
           assert.equal(button.hidden, false);
         }
-        await Promise.resolve();
+        const tick = () => new Promise(resolve => setImmediate(resolve));
+        await tick();
+        if (mac) {
+          assert.equal(root.parentElement.inert, true);
+          assert.equal(changes.length, 1);
+          local.resolve(state);
+          await tick();
+          assert.equal(root.parentElement.inert, false);
+          assert.equal(fields.get("identity").textContent, "");
+          assert.equal(fields.get("quotaRows").hidden, true);
+          assert.deepEqual(signin, []);
+          checkRecovery();
+          await button.onclick();
+          assert.deepEqual(changes.at(-1), {
+            action: "websiteAcceleration", input: { switchToManual: true },
+          });
+          assert.equal(modes.value, "manual");
+          assert.equal(button.hidden, true);
+          modes.value = state.mode;
+          await modes.onchange();
+        }
         checkRecovery();
         session.reject(error);
+        await tick();
         await ready;
         assert.equal(root.hidden, false);
         assert.equal(fields.get("quotaRows").hidden, true);
@@ -877,4 +939,30 @@ test("Android 与 macOS 在门户响应前和失败后均可恢复本地模式",
       });
     }
   }
+});
+
+test("macOS 离开设置页后本地和门户回包均不能重新显示内容", async t => {
+  const desktop = desktopSettings();
+  const { root, fields, lifecycle } = accountFixture(t, desktop.html, "MacIntel");
+  root.parentElement = { inert: true };
+  const local = Promise.withResolvers();
+  const session = Promise.withResolvers();
+  const calls = [];
+  const signin = [];
+  const ready = desktop.initialize(root, lifecycle.signal, action => {
+    calls.push(action);
+    return action === "session" ? session.promise : local.promise;
+  }, "zh-CN", required => signin.push(required));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls.sort(), ["session", "websiteAcceleration"]);
+  lifecycle.abort();
+  local.resolve({ mode: "global", offerSwitchToManual: true });
+  session.resolve({ id: "old", email: "old@example.test", websiteAcceleration: true });
+  await ready;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(root.parentElement.inert, true);
+  assert.equal(fields.get("identity").textContent, "");
+  assert.equal(fields.get("accelMode").value, "manual");
+  assert.deepEqual(signin, []);
+  assert.equal(calls.length, 2);
 });

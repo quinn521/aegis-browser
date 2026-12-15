@@ -485,7 +485,7 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
   async function update(change = {}) {
     clearTimeout(timer);
     const seq = ++sequence;
-    if (!panelEnabled || document.hidden) return;
+    if (signal.aborted || !panelEnabled || document.hidden) return;
     try {
       const state = await call("websiteAcceleration", change);
       if (seq !== sequence) return;
@@ -571,12 +571,13 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
   return (enabled) => {
     panelEnabled = Boolean(enabled);
     if (!panelEnabled) {
+      sequence++;
       clearTimeout(timer);
       panel.hidden = true;
       return;
     }
     panel.hidden = false;
-    void update();
+    return update();
   };
 }
 
@@ -679,7 +680,14 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
   const show = hasProxyNodes
     ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
     : () => {};
-  const showWebsiteAccel = websiteAccelerationPanel(root, signal, call, zh);
+  const setWebsiteAccel = websiteAccelerationPanel(root, signal, call, zh);
+  let localEnabled = false;
+  function showWebsiteAccel(enabled) {
+    // 门户回包不能用重复读取覆盖仍在进行的本地模式切换。
+    if (signedOutWebsiteAccel && enabled && localEnabled) return;
+    localEnabled = enabled;
+    return setWebsiteAccel(enabled);
+  }
 
   const setSignedOutCopy = (proxyControls) => {
     if (!signedOut) return;
@@ -910,8 +918,16 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
     clearTimeout(timer);
   }, {once: true});
   document.addEventListener("visibilitychange", () => recheckSession(0), {signal});
+  if (signal.aborted) return Promise.resolve();
+  if (signedOutWebsiteAccel) {
+    // 设置页等待首次本地读取后解除 inert。重新进入时先清除上次会话。
+    clear();
+    root.hidden = false;
+    plan.textContent = checking;
+    const localReady = showWebsiteAccel(true);
+    void refresh();
+    return localReady;
+  }
   plan.textContent = checking;
-  // 本地模式恢复不应等待门户确认登录状态。
-  if (signedOutWebsiteAccel) showWebsiteAccel(true);
   return refresh();
 }

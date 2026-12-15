@@ -1,15 +1,15 @@
-From 879f3e21e039791a40c9825b5a850acf467f85eb Mon Sep 17 00:00:00 2001
+From 503eea8434c5fa06c5dc2865866f6637d3c5395d Mon Sep 17 00:00:00 2001
 From: Quinn <coderquinn@gmail.com>
 Date: Wed, 16 Dec 2026 00:36:21 +0800
 Subject: [PATCH] Keep local mode recovery available during account checks on
  macOS
 
 ---
- chrome/browser/resources/aegis/account_proxy.js | 13 ++++++++++---
- 1 file changed, 10 insertions(+), 3 deletions(-)
+ .../browser/resources/aegis/account_proxy.js  | 35 +++++++++++++++----
+ 1 file changed, 29 insertions(+), 6 deletions(-)
 
 diff --git a/chrome/browser/resources/aegis/account_proxy.js b/chrome/browser/resources/aegis/account_proxy.js
-index 4c0625936a915947db9c4f8448a3eb3e4f3e77eb..7d68a195d601fcef760663936f2596734b90e875 100644
+index 4c0625936a915947db9c4f8448a3eb3e4f3e77eb..59170b179855fc1bd8fbe585fdcf15850cf687af 100644
 --- a/chrome/browser/resources/aegis/account_proxy.js
 +++ b/chrome/browser/resources/aegis/account_proxy.js
 @@ -381,7 +381,7 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
@@ -21,7 +21,47 @@ index 4c0625936a915947db9c4f8448a3eb3e4f3e77eb..7d68a195d601fcef760663936f259673
        modes.replaceChildren(...expectedOptions);
      }
      const mode = (state.mode === "global" && globalAdmitted) || state.mode === "auto"
-@@ -866,14 +866,19 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
+@@ -485,7 +485,7 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+   async function update(change = {}) {
+     clearTimeout(timer);
+     const seq = ++sequence;
+-    if (!panelEnabled || document.hidden) return;
++    if (signal.aborted || !panelEnabled || document.hidden) return;
+     try {
+       const state = await call("websiteAcceleration", change);
+       if (seq !== sequence) return;
+@@ -571,12 +571,13 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+   return (enabled) => {
+     panelEnabled = Boolean(enabled);
+     if (!panelEnabled) {
++      sequence++;
+       clearTimeout(timer);
+       panel.hidden = true;
+       return;
+     }
+     panel.hidden = false;
+-    void update();
++    return update();
+   };
+ }
+ 
+@@ -679,7 +680,14 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
+   const show = hasProxyNodes
+     ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
+     : () => {};
+-  const showWebsiteAccel = websiteAccelerationPanel(root, signal, call, zh);
++  const setWebsiteAccel = websiteAccelerationPanel(root, signal, call, zh);
++  let localEnabled = false;
++  function showWebsiteAccel(enabled) {
++    // 门户回包不能用重复读取覆盖仍在进行的本地模式切换。
++    if (signedOutWebsiteAccel && enabled && localEnabled) return;
++    localEnabled = enabled;
++    return setWebsiteAccel(enabled);
++  }
+ 
+   const setSignedOutCopy = (proxyControls) => {
+     if (!signedOut) return;
+@@ -866,14 +874,19 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
          // A subscription response can lose its account binding after a valid session.
          // Confirm the new session before showing the sign-in action.
          clear();
@@ -43,11 +83,20 @@ index 4c0625936a915947db9c4f8448a3eb3e4f3e77eb..7d68a195d601fcef760663936f259673
          planStatus.textContent = "";
          plan.textContent = verified
            ? text(
-@@ -906,5 +911,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
+@@ -905,6 +918,16 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
+     clearTimeout(timer);
    }, {once: true});
    document.addEventListener("visibilitychange", () => recheckSession(0), {signal});
++  if (signal.aborted) return Promise.resolve();
++  if (signedOutWebsiteAccel) {
++    // 设置页等待首次本地读取后解除 inert。重新进入时先清除上次会话。
++    clear();
++    root.hidden = false;
++    plan.textContent = checking;
++    const localReady = showWebsiteAccel(true);
++    void refresh();
++    return localReady;
++  }
    plan.textContent = checking;
-+  // 本地模式恢复不应等待门户确认登录状态。
-+  if (signedOutWebsiteAccel) showWebsiteAccel(true);
    return refresh();
  }
