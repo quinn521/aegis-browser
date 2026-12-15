@@ -488,6 +488,25 @@ final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
         XCTAssertEqual(autoplayTab.webView.configuration.mediaTypesRequiringUserActionForPlayback, [])
     }
 
+    func testSuppliedPopupConfigurationPreservesGesturePolicy() async throws {
+        let session = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil))
+        defer { session.closeWindow() }
+        let tab = try XCTUnwrap(session.activeTab)
+        try await tab.prepareContentRulesForTests()
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = tab.websiteDataStore
+        config.allowsInlineMediaPlayback = false
+        config.mediaTypesRequiringUserActionForPlayback = .audio
+        var request = URLRequest(url: URL(string: "https://video.example/form")!)
+        request.httpMethod = "POST"
+        let open = try XCTUnwrap(tab.onNewWindow)
+        guard case .opened(let child?) = open(config, request, false) else {
+            return XCTFail("Expected WebKit to own the POST popup")
+        }
+        XCTAssertTrue(child.configuration.allowsInlineMediaPlayback)
+        XCTAssertEqual(child.configuration.mediaTypesRequiringUserActionForPlayback, .audio)
+    }
+
     func testBlockedAppRedirectChainPreservesCommittedVideoPageWithoutLoadingError() async throws {
         let server = try PolicyRedirectLoopbackServer()
         defer { server.stop() }
@@ -575,6 +594,7 @@ final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
         tab.load(videoURL)
         try await waitForMediaPolicyCondition(seconds: 15) { !tab.isLoading && tab.url == videoURL }
 
+        let document = try XCTUnwrap(tab.liveCommittedDocumentSequence)
         _ = try await tab.webView.callAsyncJavaScript(
             "location.href = target; return true;",
             arguments: ["target": downloadURL.absoluteString],
@@ -593,6 +613,111 @@ final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
         XCTAssertEqual(tab.url, videoURL)
         XCTAssertEqual(tab.requestedURL, videoURL)
         XCTAssertEqual(tab.addressBarURL, videoURL)
+
+        for (method, path) in [("pushState", "next-video"), ("replaceState", "final-video")] {
+            let address = videoURL.deletingLastPathComponent().appendingPathComponent(path)
+            _ = try await tab.webView.evaluateJavaScript("history.\(method)({}, '', '/\(path)')")
+            try await waitForMediaPolicyCondition(seconds: 5) { tab.addressBarURL == address }
+            XCTAssertEqual(tab.requestedURL, address)
+            XCTAssertEqual(tab.liveCommittedDocumentURL, address)
+            XCTAssertEqual(tab.liveCommittedDocumentSequence, document)
+            XCTAssertNil(tab.websiteRouteControlURL)
+            XCTAssertNil(tab.safeRouteReloadRequest)
+        }
+        let before = server.videoRequestCount
+        tab.reload()
+        try await waitForMediaPolicyCondition(seconds: 15) {
+            server.videoRequestCount > before && !tab.isLoading
+        }
+        XCTAssertEqual(tab.addressBarURL, videoURL.deletingLastPathComponent().appendingPathComponent("final-video"))
+        XCTAssertNil(tab.loadingError)
+    }
+
+    func testLateDownloadResponseCannotCancelDeferredAddress() async throws {
+        let server = try PolicyRedirectLoopbackServer()
+        defer { server.stop() }
+        let port = try await server.waitForPort()
+        let first = URL(string: "http://127.0.0.1:\(port)/pending")!
+        let next = URL(string: "http://127.0.0.1:\(port)/video")!
+        let session = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil))
+        defer { session.closeWindow() }
+        let tab = try XCTUnwrap(session.activeTab)
+        windows.attach(tab.webView)
+        try await tab.prepareContentRulesForTests()
+        tab.onDownload = { _ in }
+        tab.load(first)
+        try await waitForMediaPolicyCondition(seconds: 10) { server.hasPendingRequest }
+        let old = try XCTUnwrap(tab.currentNavigationForTests)
+        tab.loadFromAddressBar(next)
+        let id = tab.currentAttemptIDForTests
+        XCTAssertTrue(tab.currentNavigationForTests === old)
+        tab.handOffDownloadResponse(first, in: tab.webView)
+        XCTAssertEqual(tab.mainFrameRouteTargetURL, next)
+        XCTAssertEqual(tab.addressBarURL, next)
+        tab.webView(tab.webView, didFailProvisionalNavigation: old,
+                    withError: NSError(domain: "WebKitErrorDomain", code: 102))
+        XCTAssertEqual(tab.currentAttemptIDForTests, id)
+        XCTAssertTrue(tab.isLoading)
+        try await waitForMediaPolicyCondition(seconds: 15) {
+            server.videoRequestCount > 0 && !tab.isLoading && tab.addressBarURL == next
+        }
+        XCTAssertNil(tab.loadingError)
+    }
+
+    func testIndependentDownloadKeepsTimeoutRetry() async throws {
+        let server = try PolicyRedirectLoopbackServer()
+        defer { server.stop() }
+        let port = try await server.waitForPort()
+        let video = URL(string: "http://127.0.0.1:\(port)/video")!
+        let pending = URL(string: "http://127.0.0.1:\(port)/pending")!
+        let session = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil))
+        defer { session.closeWindow() }
+        let tab = try XCTUnwrap(session.activeTab)
+        windows.attach(tab.webView)
+        try await tab.prepareContentRulesForTests()
+        var downloads: [URL] = []
+        tab.onDownload = { downloads.append($0) }
+        tab.load(video)
+        try await waitForMediaPolicyCondition(seconds: 15) { !tab.isLoading && tab.url == video }
+        tab.load(pending)
+        try await waitForMediaPolicyCondition(seconds: 10) { server.hasPendingRequest }
+        let nav = try XCTUnwrap(tab.currentNavigationForTests)
+        tab.webView(tab.webView, didFailProvisionalNavigation: nav,
+                    withError: NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut))
+        tab.webView.stopLoading()
+        let failure = try XCTUnwrap(tab.lastMainFrameFailure)
+        XCTAssertTrue(tab.loadingErrorAllowsProxyRetry)
+        _ = try await tab.webView.evaluateJavaScript("""
+            const link = document.createElement('a')
+            link.href = '/clip.bin'
+            link.download = 'clip.bin'
+            document.body.append(link)
+            link.click()
+            """)
+        try await waitForMediaPolicyCondition(seconds: 5) { !downloads.isEmpty }
+        XCTAssertEqual(downloads, [URL(string: "http://127.0.0.1:\(port)/clip.bin")!])
+        XCTAssertEqual(tab.lastMainFrameFailure?.failureID, failure.failureID)
+        XCTAssertTrue(tab.loadingErrorAllowsProxyRetry)
+        XCTAssertEqual(tab.websiteRouteControlURL, pending)
+    }
+
+    func testPolicyCancellationDoesNotMaskRealFailureForSameNavigation() throws {
+        let session = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil))
+        defer { session.closeWindow() }
+        let tab = try XCTUnwrap(session.activeTab)
+        let view = tab.webView
+        view.navigationDelegate = nil
+        let navigation = try XCTUnwrap(view.loadHTMLString("<html></html>", baseURL: nil))
+        let target = URL(string: "https://video.example/clip.bin")!
+        tab.adoptPolicyMainFrameNavigationForTests(url: target)
+        tab.webView(view, didStartProvisionalNavigation: navigation)
+        tab.onDownload = { _ in }
+        tab.handOffDownloadResponse(target, in: view)
+        XCTAssertFalse(tab.isLoading)
+        tab.webView(view, didFailProvisionalNavigation: navigation,
+                    withError: NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut))
+        XCTAssertEqual(tab.lastMainFrameFailure?.url, target)
+        XCTAssertTrue(tab.loadingErrorAllowsProxyRetry)
     }
 
     func testUnattributedWebKitPolicyInterruptionStillReportsMainFrameFailure() async throws {
@@ -608,10 +733,17 @@ final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
         windows.attach(tab.webView)
         try await tab.prepareContentRulesForTests()
 
-        let target = URL(string: "https://example.invalid/unattributed-policy")!
+        let server = try PolicyRedirectLoopbackServer()
+        defer { server.stop() }
+        let port = try await server.waitForPort()
+        let target = URL(string: "http://127.0.0.1:\(port)/pending")!
         tab.load(target)
-        try await waitForMediaPolicyCondition(seconds: 5) { tab.currentNavigationForTests != nil }
+        try await waitForMediaPolicyCondition(seconds: 5) { server.hasPendingRequest }
         let navigation = try XCTUnwrap(tab.currentNavigationForTests)
+        tab.onDownload = { _ in }
+        tab.handOffDownloadResponse(target.deletingLastPathComponent().appendingPathComponent("other.bin"), in: tab.webView)
+        XCTAssertTrue(tab.isLoading)
+        XCTAssertTrue(tab.currentNavigationForTests === navigation)
 
         tab.webView(
             tab.webView,
@@ -632,6 +764,8 @@ final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
 private final class PolicyRedirectLoopbackServer: @unchecked Sendable {
     private let listener: NWListener
     private let connections = Mutex<[NWConnection]>([])
+    private let pending = Mutex<Bool>(false)
+    var hasPendingRequest: Bool { pending.withLock { $0 } }
     private let videoLoads = Mutex<Int>(0)
     var videoRequestCount: Int { videoLoads.withLock { $0 } }
 
@@ -681,7 +815,10 @@ private final class PolicyRedirectLoopbackServer: @unchecked Sendable {
             let port = self.listener.port?.rawValue ?? 0
             let response: String
             switch path {
-            case "/video":
+            case "/pending":
+                self.pending.withLock { $0 = true }
+                return
+            case "/video", "/final-video":
                 self.videoLoads.withLock { $0 += 1 }
                 let body = "<!doctype html><html><head><title>Video</title></head><body><video playsinline webkit-playsinline></video></body></html>"
                 response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
