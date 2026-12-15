@@ -135,14 +135,31 @@ final class SiteEnvironmentDateTests: XCTestCase {
         """)
     }
 
+    func testLanguageAloneDoesNotChangeDatesOrApplyToADifferentOrigin() throws {
+        let context = try XCTUnwrap(JSContext())
+        let script = SiteEnvironment(language: "fr").pageScript(origin: "https://example.test")
+        assertScript(context, """
+        globalThis.location = {origin: "https://example.test:8443"};
+        globalThis.Navigator = function Navigator() {};
+        const nativeHours = Date.prototype.getHours;
+        const nativeString = Date.prototype.toString;
+        \(script)
+        if (new Navigator().language !== undefined) throw new Error("Applied to another port");
+        location.origin = "https://example.test";
+        \(script)
+        new Navigator().language === "fr" && Date.prototype.getHours === nativeHours &&
+            Date.prototype.toString === nativeString;
+        """)
+    }
+
     private func contextWithSiteTimeZone(prelude: String) throws -> JSContext {
         let context = try XCTUnwrap(JSContext())
         let city = try XCTUnwrap(SiteEnvironmentCity.find("new_york"))
         assertScript(context, """
-        globalThis.location = {hostname: "example.test"};
+        globalThis.location = {origin: "https://example.test"};
         globalThis.Navigator = function Navigator() {};
         \(prelude)
-        \(city.pageScript(host: "example.test"))
+        \(city.environment.pageScript(origin: "https://example.test"))
         true;
         """)
         return context

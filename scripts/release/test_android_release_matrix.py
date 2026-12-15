@@ -529,7 +529,9 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                         'exec "$TEST_PYTHON" -B "$@"'),
                     source / 'buildtools/linux64/gn': (
                         'if [[ "$1" == args ]]; then\n'
-                        '  printf \'%s\\n\' \'[{"name":"aegis_android_internal_access_options","default":{"value":"false"}},{"name":"aegis_android_access_product_channel","default":{"value":"\\"alpha\\""}},{"name":"android_channel","default":{"value":"\\"canary\\""}},{"name":"chrome_public_manifest_package","default":{"value":"\\"com.gcsa.aegis\\""}},{"name":"host_cpu","default":{"value":"\\"x64\\""}},{"name":"target_os","default":{"value":"\\"android\\""}},{"name":"target_cpu","default":{"value":"\\"arm64\\""}}]\'\n'
+                        '  product=debug channel=dev\n'
+                        '  if grep -Fxq \'android_channel = "canary"\' "$2/args.gn"; then product=alpha channel=canary; fi\n'
+                        '  printf \'[{"name":"aegis_android_internal_access_options","default":{"value":"false"}},{"name":"aegis_android_access_product_channel","default":{"value":"\\"%s\\""}},{"name":"android_channel","default":{"value":"\\"%s\\""}},{"name":"chrome_public_manifest_package","default":{"value":"\\"com.gcsa.aegis\\""}},{"name":"host_cpu","default":{"value":"\\"x64\\""}},{"name":"target_os","default":{"value":"\\"android\\""}},{"name":"target_cpu","default":{"value":"\\"arm64\\""}}]\' "$product" "$channel"\n'
                         '  exit 0\n'
                         'fi\n'
                         '[[ "$#" == 3 && "$1" == gen && "$3" == --args=* ]]\n'
@@ -1541,7 +1543,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
             root = Path(temp)
             scripts = root / 'apps/browser/scripts'
             scripts.mkdir(parents=True)
-            drivers = [scripts / name for name in ('build-android.sh', 'android-build-profile.sh', 'common.sh')]
+            drivers = [scripts / name for name in ('build-android.sh', 'build-android-access-core.sh', 'android-build-profile.sh', 'common.sh')]
             for driver in drivers:
                 driver.write_text('# committed shell driver\n')
             def git(*args):
@@ -1636,26 +1638,25 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(contents)
                 path.chmod(0o755)
-            effective_args = json.dumps([
-                {'name': 'aegis_android_internal_access_options', 'default': {'value': 'false'}},
-                {'name': 'aegis_android_access_product_channel', 'default': {'value': '"unknown"'}},
-                {'name': 'android_channel', 'default': {'value': '"default"'}},
-                {'name': 'chrome_public_manifest_package', 'default': {'value': '"com.gcsa.aegis"'}},
-                {'name': 'host_cpu', 'default': {'value': '"FIXTURE_HOST_CPU"'}},
-                {'name': 'target_os', 'default': {'value': '"android"'}},
-                {'name': 'target_cpu', 'default': {'value': '"arm64"'}},
-            ])
             for run_id, arch, experimental, allowed, expected, profile, channel, product in (
                     ('41', 'aarch64', 'true', '', True, 'alpha', 'canary', 'alpha'),
                     ('42', 'arm64', 'true', '', True, 'beta', 'beta', 'beta'),
                     ('43', 'x86_64', 'true', '', False, 'release', 'stable', 'stable'),
                     ('44', 'aarch64', '', '1', True, 'alpha', 'canary', 'alpha')):
                 with self.subTest(arch=arch, experimental=experimental, profile=profile):
+                    effective_args = json.dumps([
+                        {'name': 'aegis_android_internal_access_options', 'default': {'value': 'false'}},
+                        {'name': 'aegis_android_access_product_channel', 'default': {'value': f'"{product}"'}},
+                        {'name': 'android_channel', 'default': {'value': f'"{channel}"'}},
+                        {'name': 'chrome_public_manifest_package', 'default': {'value': '"com.gcsa.aegis"'}},
+                        {'name': 'host_cpu', 'default': {'value': '"FIXTURE_HOST_CPU"'}},
+                        {'name': 'target_os', 'default': {'value': '"android"'}},
+                        {'name': 'target_cpu', 'default': {'value': '"arm64"'}},
+                    ])
                     captured = root / f'gn-{run_id}.txt'
                     env = {**os.environ, 'CHROMIUM_ROOT': str(chromium), 'DEPOT_TOOLS_DIR': str(depot),
                            'PATH': str(depot) + os.pathsep + os.environ['PATH'], 'TEST_HOST_ARCH': arch,
-                           'TEST_GN_ARGS': str(captured), 'TEST_GN_EFFECTIVE_ARGS': effective_args.replace('unknown', product).replace(
-                               '\\"default\\"', f'\\"{channel}\\"'),
+                           'TEST_GN_ARGS': str(captured), 'TEST_GN_EFFECTIVE_ARGS': effective_args,
                            'AEGIS_ANDROID_EXPERIMENTAL_ARM64': experimental,
                            'AEGIS_ANDROID_ALLOW_ARM64_HOST': allowed, 'AEGIS_ANDROID_MIN_FREE_GB': '0',
                            'TEST_PYTHON': sys.executable,

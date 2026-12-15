@@ -57,7 +57,7 @@ def git_output(*args):
 
 
 def verify_bundle_shell_drivers(root, product_commit):
-    for name in ('build-android.sh', 'android-build-profile.sh', 'common.sh'):
+    for name in ('build-android.sh', 'build-android-access-core.sh', 'android-build-profile.sh', 'common.sh'):
         relative = 'apps/browser/scripts/' + name
         path = root / relative
         committed = subprocess.check_output(
