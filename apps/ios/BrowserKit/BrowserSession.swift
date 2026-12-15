@@ -1882,9 +1882,10 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
             return
         }
         if ExternalAppURL.isHandOff(requestURL) {
-            if navigationAction.navigationType == .other, navigationAction.sourceFrame.isMainFrame,
+            if navigationAction.sourceFrame.isMainFrame,
                navigationAction.targetFrame?.isMainFrame == true, !navigationAction.shouldPerformDownload,
-               let owner = pendingPolicyOwner, navigationState.programmaticPolicyNavigationID == nil {
+               let owner = pendingPolicyOwner, navigationState.programmaticPolicyNavigationID == nil,
+               owner.acceptsRedirectPolicy(navigationAction.navigationType) {
                 lastPolicyIntervention = navigationDecision(requestURL)
                 // Policy may precede didReceiveServerRedirect. Until WebKit
                 // identifies the interrupted navigation, leave the load intact.
@@ -1988,6 +1989,19 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
             finish(.cancel)
             return
         }
+        func handOffActionDownload() {
+            if webView !== protectedRealm { onDownload?(requestURL) }
+            finish(.cancel)
+        }
+        // The visible page can still initiate its own download after a
+        // different host failed. Its action needs no new document route.
+        if decision.kind == .allow, navigationAction.shouldPerformDownload,
+           navigationAction.sourceFrame.isMainFrame, let committed = liveCommittedRequest,
+           let origin = BrowserPreferences.origin(committed.url),
+           BrowserPreferences.origin(requestURL) == origin {
+            handOffActionDownload()
+            return
+        }
         let hostMismatch = requestedURL.map { Self.routingHost(of: $0) != Self.routingHost(of: requestURL) } ?? false
         if !safeToReplay,
            hostCoordinator?.wouldSwitchStore(tab: self, url: requestURL) == true {
@@ -2075,9 +2089,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         switch decision.kind {
         case .allow:
             if navigationAction.shouldPerformDownload {
-                // This action was never adopted as a document navigation.
-                if webView !== protectedRealm { onDownload?(requestURL) }
-                finish(.cancel)
+                handOffActionDownload()
                 return
             }
             if lastPolicyIntervention?.kind != .sanitized
@@ -2145,13 +2157,25 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         }
     }
 
+    // A policy interruption can advance the epoch without replacing the
+    // document. This exception is for address changes only, never route approval.
+    private func survivingDocument(in view: WKWebView) -> MainFrameAttempt? {
+        guard view === loadedWebView, let committed = liveCommittedRequest else { return nil }
+        if isLatestAttempt(committed) {
+            return committedDocument?.epoch == navigationEpoch ? committed : nil
+        }
+        guard policyCancelledNavigationID == attempt.navigationID, !isLoading,
+              pendingNavigation == nil, loadingErrorPresentation == nil,
+              lastMainFrameFailure == nil, protectionIncident == nil else { return nil }
+        return committed
+    }
+
     private func isPageFragmentNavigation(_ action: WKNavigationAction, in view: WKWebView, to target: URL) -> Bool {
         guard action.navigationType == .other || action.navigationType == .linkActivated,
               action.sourceFrame.isMainFrame, (action.request.httpMethod ?? "GET") == "GET",
               Self.canReplayForRoute(action.request), Self.safeProxyURL(target),
               navigationState.programmaticPolicyNavigationID == nil, pendingAddressNavigation == nil,
-              let committed = liveCommittedRequest, isLatestAttempt(committed),
-              committedDocument?.epoch == navigationEpoch, let liveAddress = view.url,
+              let committed = survivingDocument(in: view), let liveAddress = view.url,
               let origin = BrowserPreferences.origin(committed.url), BrowserPreferences.origin(liveAddress) == origin,
               var source = URLComponents(url: liveAddress, resolvingAgainstBaseURL: false),
               var destination = URLComponents(url: target, resolvingAgainstBaseURL: false),
@@ -2339,7 +2363,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         retireUnboundAttempt(navigationID: recorded.navigationID)
         let interrupted = nsError.domain == "WebKitErrorDomain" && nsError.code == 102
         if interrupted, let block = pendingExternalBlock, block.navigationID == recorded.navigationID {
-            // A script can also send .other while an unrelated request is
+            // An independent action can arrive while another request is
             // loading. Require the redirected request or failing URL to agree.
             let failedURL = nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL
             let failedString = nsError.userInfo[NSURLErrorFailingURLStringErrorKey] as? String
@@ -2800,10 +2824,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         // callback. Keep the original document and route authorization intact.
         guard view === loadedWebView, !isLoading, !view.isLoading, pendingAddressNavigation == nil,
               loadingErrorPresentation == nil, lastMainFrameFailure == nil, protectionIncident == nil,
-              let committed = liveCommittedRequest,
-              // Only the surviving view may update its address. Never copy its
-              // identity, route approval or replay provenance to the new attempt.
-              isLatestAttempt(committed) || policyCancelledNavigationID == attempt.navigationID,
+              let committed = survivingDocument(in: view),
               let address = view.url, address != url, Self.safeProxyURL(address),
               let origin = BrowserPreferences.origin(committed.url),
               BrowserPreferences.origin(address) == origin else { return }

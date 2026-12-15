@@ -508,6 +508,31 @@ final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
     }
 
     func testBlockedAppRedirectChainPreservesCommittedVideoPageWithoutLoadingError() async throws {
+        try await assertBlockedAppRedirect(script: "location.href = target; return true;")
+    }
+
+    func testSameHostAnchorRedirectBlocksExternalAppButExplicitLinkStillPrompts() async throws {
+        try await assertBlockedAppRedirect(script: """
+            const link = document.createElement('a')
+            link.href = '/store-redirect'
+            document.body.append(link)
+            link.click()
+            return true
+            """, checkExplicitLink: true)
+    }
+
+    func testSameHostFormRedirectBlocksExternalApp() async throws {
+        try await assertBlockedAppRedirect(script: """
+            const form = document.createElement('form')
+            form.method = 'POST'
+            form.action = '/store-post-redirect'
+            document.body.append(form)
+            form.requestSubmit()
+            return true
+            """)
+    }
+
+    private func assertBlockedAppRedirect(script: String, checkExplicitLink: Bool = false) async throws {
         let server = try PolicyRedirectLoopbackServer()
         defer { server.stop() }
         let port = try await server.waitForPort()
@@ -523,6 +548,12 @@ final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
 
         let tab = try XCTUnwrap(session.activeTab)
         windows.attach(tab.webView)
+        if checkExplicitLink {
+            let window = try XCTUnwrap(tab.webView.window)
+            let presenter = UIViewController()
+            window.rootViewController = presenter
+            presenter.view.addSubview(tab.webView)
+        }
         try await tab.prepareContentRulesForTests()
 
         tab.load(videoURL)
@@ -532,7 +563,7 @@ final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
 
         let hopURL = "http://localhost:\(port)/hop"
         _ = try await tab.webView.callAsyncJavaScript(
-            "location.href = target; return true;",
+            script,
             arguments: ["target": hopURL],
             in: nil,
             contentWorld: .page
@@ -553,6 +584,7 @@ final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
         XCTAssertEqual(tab.requestedURL, videoURL)
         XCTAssertEqual(tab.addressBarURL, videoURL)
 
+        XCTAssertNil(tab.javaScriptDialog)
         let inlineReady = try await tab.webView.callAsyncJavaScript(
             "return document.querySelector('video')?.hasAttribute('playsinline') === true;",
             arguments: [:],
@@ -568,9 +600,31 @@ final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
         }
         XCTAssertNil(tab.loadingError)
         XCTAssertEqual(tab.addressBarURL, videoURL)
+
+        if checkExplicitLink {
+            _ = try await tab.webView.evaluateJavaScript("""
+                const direct = document.createElement('a')
+                direct.href = 'itms-appss://apps.apple.com/us/app/test/id1092031003'
+                document.body.append(direct)
+                direct.click()
+                """)
+            try await waitForMediaPolicyCondition(seconds: 5) { tab.javaScriptDialog != nil }
+            let dialog = try XCTUnwrap(tab.javaScriptDialog)
+            XCTAssertTrue(dialog.controller.message?.contains("itms-appss:") == true)
+            dialog.cancel()
+            XCTAssertEqual(tab.addressBarURL, videoURL)
+        }
     }
 
     func testDownloadResponseHandoffDoesNotSurfaceFrameLoadInterruptedError() async throws {
+        try await assertDownloadSurvival(activateFragment: false)
+    }
+
+    func testDownloadSurvivorAcceptsFragmentThenNormalNavigation() async throws {
+        try await assertDownloadSurvival(activateFragment: true)
+    }
+
+    private func assertDownloadSurvival(activateFragment: Bool) async throws {
         let server = try PolicyRedirectLoopbackServer()
         defer { server.stop() }
         let port = try await server.waitForPort()
@@ -613,6 +667,34 @@ final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
         XCTAssertEqual(tab.url, videoURL)
         XCTAssertEqual(tab.requestedURL, videoURL)
         XCTAssertEqual(tab.addressBarURL, videoURL)
+
+        if activateFragment {
+            let chapter = try XCTUnwrap(URL(string: videoURL.absoluteString + "#chapter"))
+            let next = videoURL.deletingLastPathComponent().appendingPathComponent("final-video")
+            let before = server.videoRequestCount
+            _ = try await tab.webView.evaluateJavaScript("""
+                const link = document.createElement('a')
+                link.href = '#chapter'
+                document.body.append(link)
+                link.click()
+                """)
+            try await waitForMediaPolicyCondition(seconds: 5) {
+                !tab.isLoading && tab.addressBarURL == chapter && tab.liveCommittedDocumentURL == chapter
+            }
+            XCTAssertEqual(tab.requestedURL, chapter)
+            XCTAssertEqual(server.videoRequestCount, before)
+            XCTAssertEqual(tab.liveCommittedDocumentSequence, document)
+            XCTAssertNil(tab.websiteRouteControlURL)
+            XCTAssertNil(tab.safeRouteReloadRequest)
+            _ = try await tab.webView.evaluateJavaScript("location.assign('/final-video')")
+            try await waitForMediaPolicyCondition(seconds: 15) {
+                !tab.isLoading && tab.liveCommittedDocumentURL == next && server.videoRequestCount > before
+            }
+            XCTAssertNotEqual(tab.liveCommittedDocumentSequence, document)
+            XCTAssertEqual(tab.addressBarURL, next)
+            XCTAssertNil(tab.loadingError)
+            return
+        }
 
         for (method, path) in [("pushState", "next-video"), ("replaceState", "final-video")] {
             let address = videoURL.deletingLastPathComponent().appendingPathComponent(path)
@@ -665,11 +747,19 @@ final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
     }
 
     func testIndependentDownloadKeepsTimeoutRetry() async throws {
+        try await assertIndependentDownloadKeepsTimeoutRetry(host: "127.0.0.1")
+    }
+
+    func testIndependentDownloadKeepsCrossHostTimeoutRetry() async throws {
+        try await assertIndependentDownloadKeepsTimeoutRetry(host: "localhost")
+    }
+
+    private func assertIndependentDownloadKeepsTimeoutRetry(host: String) async throws {
         let server = try PolicyRedirectLoopbackServer()
         defer { server.stop() }
         let port = try await server.waitForPort()
         let video = URL(string: "http://127.0.0.1:\(port)/video")!
-        let pending = URL(string: "http://127.0.0.1:\(port)/pending")!
+        let pending = URL(string: "http://\(host):\(port)/pending")!
         let session = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil))
         defer { session.closeWindow() }
         let tab = try XCTUnwrap(session.activeTab)
@@ -686,6 +776,9 @@ final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
                     withError: NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut))
         tab.webView.stopLoading()
         let failure = try XCTUnwrap(tab.lastMainFrameFailure)
+        XCTAssertEqual(tab.requestedURL, pending)
+        XCTAssertEqual(tab.liveCommittedDocumentURL, video)
+        let sequence = try XCTUnwrap(tab.liveCommittedDocumentSequence)
         XCTAssertTrue(tab.loadingErrorAllowsProxyRetry)
         _ = try await tab.webView.evaluateJavaScript("""
             const link = document.createElement('a')
@@ -696,6 +789,9 @@ final class BrowserMediaAndPolicyNavigationTests: XCTestCase {
             """)
         try await waitForMediaPolicyCondition(seconds: 5) { !downloads.isEmpty }
         XCTAssertEqual(downloads, [URL(string: "http://127.0.0.1:\(port)/clip.bin")!])
+        XCTAssertEqual(tab.liveCommittedDocumentSequence, sequence)
+        XCTAssertEqual(tab.requestedURL, pending)
+        XCTAssertFalse(tab.isLoading)
         XCTAssertEqual(tab.lastMainFrameFailure?.failureID, failure.failureID)
         XCTAssertTrue(tab.loadingErrorAllowsProxyRetry)
         XCTAssertEqual(tab.websiteRouteControlURL, pending)
@@ -824,6 +920,8 @@ private final class PolicyRedirectLoopbackServer: @unchecked Sendable {
                 response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
             case "/hop":
                 response = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:\(port)/store-redirect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            case "/store-post-redirect":
+                response = "HTTP/1.1 307 Temporary Redirect\r\nLocation: itms-appss://apps.apple.com/us/app/test/id1092031003\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             case "/store-redirect":
                 response = "HTTP/1.1 301 Moved Permanently\r\nLocation: itms-appss://apps.apple.com/us/app/test/id1092031003\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             case "/clip.bin":
