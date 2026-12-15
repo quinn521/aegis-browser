@@ -527,7 +527,7 @@ class MacosDmgTests(unittest.TestCase):
             product = root / 'product'
             env['MACOS_PRODUCT_CHECKOUT'] = str(product)
             lgpl_text = (ROOT / 'scripts/licenses/media/ffmpeg-lgpl-2.1.txt').read_bytes().rstrip()
-            valid_product_notices = (
+            marker_only = (
                 b'product notices\n\n'
                 + b'=' * 72 + b'\n'
                 + b'FFmpeg (Chromium media library) \xe2\x80\x94 LGPL-2.1-or-later\n'
@@ -537,7 +537,22 @@ class MacosDmgTests(unittest.TestCase):
                 + b'at a charge no more than the cost of performing the distribution\n\n'
                 + lgpl_text + b'\n'
             )
+            preset = 'apps/browser/args/aegis-release.gn'
+            release = (ROOT / preset).read_bytes()
+            delimiter = b'\n' + b'=' * 72 + b'\n'
+            base = (ROOT / 'apps/browser/MACOS_THIRD_PARTY_NOTICES.txt').read_bytes()
+            section = next(part for part in base.split(delimiter) if part.startswith(b'FFmpeg ('))
+            valid_product_notices = b'product notices\n' + delimiter + section
+            # 39e3f0fe shipped both stale claims with the current release preset.
+            stale = valid_product_notices.replace(b'proprietary_codecs = true', b'proprietary_codecs = false')
+            stale = stale[:stale.index(b'macOS profiles set')] + (
+                b'Codec scope on this revision: proprietary_codecs = false and ffmpeg_branding = "Chromium". This\n'
+                b'configuration does not enable proprietary codecs, does not bundle OpenH264, and does not include\n'
+                b"FFmpeg's H.264/HEVC/AAC decoders. The LGPL grants no patent license for any patented media format.\n\n"
+                + lgpl_text + b'\n'
+            )
             for relative, content in {
+                preset: release,
                 'apps/browser/scripts/write-build-identity.mjs': b'product verifier',
                 'apps/browser/MACOS_THIRD_PARTY_NOTICES.txt': valid_product_notices,
                 'apps/browser/overlay/third_party/aegis_libtorrent/UPSTREAM_ROUTE_H.txt': b'product route source',
@@ -557,7 +572,7 @@ class MacosDmgTests(unittest.TestCase):
                     self.assertIn(b'do not redistribute', notices_bytes)
                     self.assertIn(f'Product commit: {SHA}'.encode(), notices_bytes)
                     self.assertNotIn(f'https://github.com/quinn521/aegis-browser/tree/{SHA}'.encode(), notices_bytes)
-                    self.assertIn(b'FFmpeg linking mode: could not be statically determined', notices_bytes)
+                    self.assertIn(b'FFmpeg linking mode: non-component build', notices_bytes)
                     self.assertEqual((staged / 'AegisLibtorrentRouteSource.txt').read_bytes(), b'product route source')
                 return runner(command)
 
@@ -565,8 +580,26 @@ class MacosDmgTests(unittest.TestCase):
                 dmg.package(env, runner=inspect)
             self.assertFalse((app / 'Contents/Resources/AegisThirdPartyNotices.txt').exists())
 
+            for label, bad in (
+                ('disabled', release.replace(b'proprietary_codecs = true', b'proprietary_codecs = false', 1)),
+                ('duplicate', release + b'\nmedia_use_openh264 = false\n'),
+                ('expression', release.replace(b'ffmpeg_branding = "Chromium"', b'ffmpeg_branding = branding')),
+                ('else-if', release.replace(b'if (path_exists', b'if (true) {} else if (path_exists')),
+                ('wrong-guard', release.replace(b'VideoToolbox.framework', b'Other.framework')),
+            ):
+                (product / preset).write_bytes(bad)
+                env['MACOS_OUTPUT_DIR'] = str(root / f'output-{label}')
+                calls.clear()
+                with self.subTest(case=label), self.fake_verifier(report):
+                    with self.assertRaisesRegex(ValueError, 'codec|FFmpeg'):
+                        dmg.package(env, runner=runner)
+                self.assertEqual(calls, [])
+            (product / preset).write_bytes(release)
+
             # Older product checkout lacking FFmpeg notices or with truncated LGPL text must be rejected before signing.
             for label, bad_notices, expected_err in (
+                ('stale', stale, 'missing required FFmpeg'),
+                ('markers', marker_only, 'missing required FFmpeg'),
                 ('legacy', b'legacy notices only\n', 'missing required FFmpeg LGPL v2.1 disclosures'),
                 ('truncated', valid_product_notices[:-200] + b'\n', 'missing required FFmpeg LGPL v2.1 disclosures'),
                 (

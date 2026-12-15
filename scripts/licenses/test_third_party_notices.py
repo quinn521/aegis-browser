@@ -391,15 +391,10 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             product.mkdir()
             route_path = "apps/browser/overlay/third_party/aegis_libtorrent/UPSTREAM_ROUTE_H.txt"
 
-            lgpl_verbatim = real_read(notices.ROOT, notices.FFMPEG_LGPL).rstrip()
-            older_notices = (
-                b"older product material\n\n"
-                + b"=" * 72 + b"\n"
-                + b"FFmpeg (Chromium media library) \xe2\x80\x94 LGPL-2.1-or-later\n"
-                + b"Source file: scripts/licenses/media/ffmpeg-lgpl-2.1.txt\n\n"
-                + b"\n".join(notices.REQUIRED_MACOS_FFMPEG_MARKERS) + b"\n\n"
-                + lgpl_verbatim + b"\n"
-            )
+            preset = product / notices.MAC_RELEASE_GN
+            preset.parent.mkdir(parents=True)
+            preset.write_bytes(real_read(notices.ROOT, notices.MAC_RELEASE_GN))
+            older_notices = b"older product material\n" + notices.macos_ffmpeg_section(notices.ROOT).encode()
 
             def read_older_product(root, path):
                 if root == product and path == notices.MAC_OUTPUT:
@@ -784,7 +779,7 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                         check(path, system == "macOS")
 
     @staticmethod
-    def _make_source_binding(checkout_root, commit_sha, repository="quinn521/aegis-browser"):
+    def _make_source_binding(checkout_root, commit_sha, repository="quinn521/aegis-browser", *, explicit="", workflow=None):
         resolved = Path(checkout_root).resolve()
 
         def fake_runner(command, **_kwargs):
@@ -799,6 +794,7 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             raise AssertionError(f"Unexpected git command: {command}")
 
         env = {
+            "MACOS_PRODUCT_CHECKOUT": explicit,
             "GITHUB_ACTIONS": "true",
             "GITHUB_RUN_ID": "42",
             "GITHUB_RUN_ATTEMPT": "1",
@@ -806,8 +802,22 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             "GITHUB_SHA": commit_sha,
         }
         return notices.verify_github_actions_checkout_repository(
-            resolved, commit_sha, repository, env, expected_root=resolved, runner=fake_runner,
+            resolved, commit_sha, repository, env, expected_root=workflow or resolved, runner=fake_runner,
         )
+
+    def test_explicit_workflow_checkout(self):
+        root = Path.cwd().resolve()
+        sha = "a" * 40
+        for path in (".", str(root)):
+            with self.subTest(path=path):
+                self._make_source_binding(root, sha, explicit=path)
+        with tempfile.TemporaryDirectory() as other:
+            with self.assertRaises(ValueError):
+                self._make_source_binding(root, sha, explicit=other)
+            with self.assertRaises(ValueError):
+                self._make_source_binding(other, sha, explicit=other, workflow=root)
+            with self.assertRaises(ValueError):
+                self._make_source_binding(other, sha, explicit=str(root), workflow=root)
 
     def test_install_macos_appends_verified_provenance_and_validates_cli_flags(self):
         fork_sha = "c" * 40
@@ -986,6 +996,16 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             sf_prov = (static_ffmpeg_app / "Contents/Resources/AegisThirdPartyNotices.txt").read_text("utf-8").split(provenance_header, 1)[1]
             self.assertIn("static library target (is_component_ffmpeg = false explicitly overrides", sf_prov)
             self.assertNotIn("separate shared library", sf_prov)
+
+            for mode, expected in (("false", "non-component build"), ("!true", "static library target")):
+                with self.subTest(component_build=mode):
+                    static_ffmpeg_gn.write_text(f"is_component_build = {mode}\nis_component_ffmpeg = false\n")
+                    notices.main(["install-macos", "--gn-args", str(static_ffmpeg_gn), str(static_ffmpeg_app)])
+                    text = (static_ffmpeg_app / "Contents/Resources/AegisThirdPartyNotices.txt").read_text()
+                    provenance = text.split(provenance_header, 1)[1]
+                    self.assertIn(f"{expected} (is_component_ffmpeg = false;", provenance)
+                    self.assertNotIn("is_component_build = true", provenance)
+                    self.assertNotIn("explicitly overrides", provenance)
 
             # read_gn_bool_state must distinguish 'unset' from 'unknown'.
             unset_gn = root / "unset.gn"

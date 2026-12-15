@@ -65,12 +65,7 @@ GITHUB_REMOTE_RE = re.compile(
     r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
     r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}?)(?:\.git)?/?$"
 )
-REQUIRED_MACOS_FFMPEG_MARKERS = (
-    b"FFmpeg (Chromium media library) \xe2\x80\x94 LGPL-2.1-or-later",
-    b"Independent JPEG Group (IJG)",
-    b"modify the combined work containing the Library for your own use",
-    b"at a charge no more than the cost of performing the distribution",
-)
+MAC_RELEASE_GN = "apps/browser/args/aegis-release.gn"
 PROVENANCE_HEADER_LINE = "Build source and FFmpeg LGPL v2.1 Section 6 provenance"
 FORBIDDEN_BASE_PROVENANCE_MARKERS = (
     b"\n" + PROVENANCE_HEADER_LINE.encode("ascii") + b"\n",
@@ -223,7 +218,8 @@ def verify_github_actions_checkout_repository(
         raise ValueError("GITHUB_REPOSITORY does not match the requested product repository")
     if environment.get("GITHUB_SHA") != commit_sha:
         raise ValueError("GITHUB_SHA does not match the verified product commit")
-    if environment.get("MACOS_PRODUCT_CHECKOUT"):
+    explicit = environment.get("MACOS_PRODUCT_CHECKOUT")
+    if explicit and (expected_root is None or Path(explicit).resolve() != Path(expected_root).resolve()):
         raise ValueError("Separate MACOS_PRODUCT_CHECKOUT cannot be bound to a GitHub repository offline")
     resolved_checkout = Path(checkout_root).resolve()
     if expected_root is not None and resolved_checkout != Path(expected_root).resolve():
@@ -241,20 +237,21 @@ def _tokenize_gn(text):
         in_string = False
         escaped = False
         buf = []
-        has_interpolation = False
+        nonliteral = False
         for ch in line:
             if in_string:
                 if escaped:
                     buf.append(ch)
                     escaped = False
                 elif ch == "\\":
+                    nonliteral = True
                     escaped = True
                 elif ch == '"':
                     in_string = False
-                    captured.append(None if has_interpolation else "".join(buf))
+                    captured.append(None if nonliteral else "".join(buf))
                 else:
                     if ch == "$":
-                        has_interpolation = True
+                        nonliteral = True
                     buf.append(ch)
                 continue
             if ch == "#":
@@ -262,7 +259,7 @@ def _tokenize_gn(text):
             if ch == '"':
                 in_string = True
                 buf = []
-                has_interpolation = False
+                nonliteral = False
                 out.append(' "" ')
                 continue
             out.append(ch)
@@ -287,7 +284,10 @@ def _read_gn_literal_state(path, name, kind):
     tokenized = _tokenize_gn(text)
     if tokenized is None:
         return ("unknown", None)
-    tokens, string_values = tokenized
+    return _gn_literal_state(*tokenized, name, kind)
+
+
+def _gn_literal_state(tokens, string_values, name, kind):
     brace_depth = 0
     paren_depth = 0
     bracket_depth = 0
@@ -473,10 +473,15 @@ def render_macos_provenance(
                 "FFmpeg linking mode: non-component build (is_component_ffmpeg = false; FFmpeg is "
                 "statically linked in Chromium's non-component macOS layout)."
             )
-        else:
+        elif component_build is True:
             lines.append(
                 "FFmpeg linking mode: static library target (is_component_ffmpeg = false explicitly "
                 "overrides the is_component_build = true default; verify the packaged binary directly)."
+            )
+        else:
+            lines.append(
+                "FFmpeg linking mode: static library target (is_component_ffmpeg = false; "
+                "verify the packaged binary directly)."
             )
     elif component_ffmpeg == "unknown":
         lines.append(
@@ -683,6 +688,86 @@ def render_access_runtime(platform, root=ROOT, *, build_info=None):
     return "\n".join(sections)
 
 
+def macos_ffmpeg_section(root):
+    return notice_section(
+        root,
+        "FFmpeg (Chromium media library) — LGPL-2.1-or-later",
+        FFMPEG_LGPL,
+        "In verified non-component macOS release builds (is_component_build = false), Chromium statically\n"
+        "links its fork of FFmpeg by default (unless overridden by is_component_ffmpeg = true) for\n"
+        "open-format media (for example Opus, Vorbis, FLAC), configured with\n"
+        "proprietary_codecs = true and ffmpeg_branding = \"Chromium\" — without GPL, non-free, or LGPL-3\n"
+        "options (CONFIG_GPL=0, CONFIG_NONFREE=0, CONFIG_VERSION3=0) — under the GNU Lesser General Public\n"
+        "License version 2.1 or later. Developer-only component builds (is_component_build = true) link\n"
+        "FFmpeg as a separate shared library by default unless overridden by is_component_ffmpeg = false.\n"
+        "Full file-level notices (third_party/ffmpeg/CREDITS.chromium) are generated into chrome://credits\n"
+        "only when generate_about_credits = true, or when is_official_build = true and\n"
+        "generate_about_credits is not set to false; builds without generated credits embed Chromium's\n"
+        "sample_credits.html placeholder instead.\n"
+        "Upstream FFmpeg source: https://chromium.googlesource.com/chromium/third_party/ffmpeg.git\n"
+        "The exact FFmpeg revision is pinned in Chromium's DEPS at apps/browser/CHROMIUM_COMMIT.\n"
+        "Corresponding Aegis source and relinking (LGPL v2.1 Section 6): for the exact product repository,\n"
+        "commit, immutable source snapshot URL, build mode, and written offer (valid for at least three\n"
+        "years from distribution, at a charge no more than the cost of performing the distribution) for a\n"
+        "packaged copy, see the 'Build source and FFmpeg LGPL v2.1 Section 6 provenance' section appended\n"
+        "by the macOS packager below, or the build's accompanying release metadata. This base notice file\n"
+        "alone does not identify a specific build's repository or commit, and fork or local builds may\n"
+        "differ from the upstream repository.\n"
+        "Modification and debugging permission (LGPL v2.1 Section 6): notwithstanding any other terms, you\n"
+        "may modify the combined work containing the Library for your own use and reverse engineer it to\n"
+        "the extent required for debugging such modifications.\n"
+        "IJG acknowledgment: per Chromium's third_party/ffmpeg/CREDITS.chromium, portions of FFmpeg\n"
+        "(libavcodec/jfdctfst.c, libavcodec/jfdctint_template.c, libavcodec/jrevdct.c) are based in part on\n"
+        "the work of the Independent JPEG Group (IJG).\n"
+        "macOS profiles set aegis_prefer_platform_decoders = true for H.264 and AAC, with\n"
+        "media_use_openh264 = false and enable_ffmpeg_video_decoders = false. FFmpeg can still\n"
+        "demux media. Playback depends on available system decoders and supported profiles.\n"
+        "The LGPL grants no patent license for any patented media format.\n\n",
+    )
+
+
+def validate_macos_codec_preset(root):
+    """Select only the known flat VideoToolbox branch, without executing product GN."""
+    path = root / MAC_RELEASE_GN
+    if path.resolve() != root.resolve() / MAC_RELEASE_GN:
+        raise ValueError("Symlink in product release preset")
+    parsed = _tokenize_gn(read(root, MAC_RELEASE_GN).decode("utf-8"))
+    if parsed is None:
+        raise ValueError("Invalid product release preset")
+    tokens, strings = parsed
+    guard = ["if", "(", "path_exists", "(", '""', ")", ")", "{"]
+    framework = "/System/Library/Frameworks/VideoToolbox.framework"
+    if "path_exists" in tokens:
+        start = tokens.index("path_exists") - 2
+        body = start + len(guard)
+        if (tokens.count("path_exists") != 1 or tokens[start:body] != guard
+                or strings[start + 4] != framework or (start and tokens[start - 1] == "else")
+                or tokens[:start].count("{") != tokens[:start].count("}")):
+            raise ValueError("Ambiguous macOS codec guard")
+        try:
+            end = tokens.index("}", body)
+            fallback_end = tokens.index("}", end + 1)
+        except ValueError as error:
+            raise ValueError("Incomplete macOS codec branches") from error
+        if (tokens[end:end + 3] != ["}", "else", "{"]
+                or "{" in tokens[body:end] or "{" in tokens[end + 3:fallback_end]):
+            raise ValueError("Ambiguous macOS codec branches")
+        # Keep surrounding assignments so duplicates and imports still fail closed.
+        for stream in (tokens, strings):
+            stream[start:fallback_end + 1] = stream[body:end]
+
+    for name, expected in (
+        ("ffmpeg_branding", "Chromium"),
+        ("proprietary_codecs", True),
+        ("aegis_prefer_platform_decoders", True),
+        ("media_use_openh264", False),
+        ("enable_ffmpeg_video_decoders", False),
+    ):
+        kind = "string" if isinstance(expected, str) else "bool"
+        if _gn_literal_state(tokens, strings, name, kind) != ("value", expected):
+            raise ValueError(f"Product release preset conflicts with FFmpeg disclosure: {name}")
+
+
 def render(platform, root=ROOT, *, bundled_xray=False):
     sections = ["GCSA Aegis — Third-party licenses and acknowledgements\n",
                 "Third-party works retain their own licenses. These notices do not change those licenses.\n"]
@@ -698,40 +783,7 @@ def render(platform, root=ROOT, *, bundled_xray=False):
     if platform == "macos":
         sections.append("\nChromium and its bundled dependencies: open chrome://credits in Aegis.\n"
                         "The following notices supplement, and do not replace, Chromium's generated credits.\n")
-        include(
-            "FFmpeg (Chromium media library) — LGPL-2.1-or-later",
-            FFMPEG_LGPL,
-            "In verified non-component macOS release builds (is_component_build = false), Chromium statically\n"
-            "links its fork of FFmpeg by default (unless overridden by is_component_ffmpeg = true) for\n"
-            "open-format media (for example Opus, Vorbis, FLAC), configured with\n"
-            "proprietary_codecs = true and ffmpeg_branding = \"Chromium\" — without GPL, non-free, or LGPL-3\n"
-            "options (CONFIG_GPL=0, CONFIG_NONFREE=0, CONFIG_VERSION3=0) — under the GNU Lesser General Public\n"
-            "License version 2.1 or later. Developer-only component builds (is_component_build = true) link\n"
-            "FFmpeg as a separate shared library by default unless overridden by is_component_ffmpeg = false.\n"
-            "Full file-level notices (third_party/ffmpeg/CREDITS.chromium) are generated into chrome://credits\n"
-            "only when generate_about_credits = true, or when is_official_build = true and\n"
-            "generate_about_credits is not set to false; builds without generated credits embed Chromium's\n"
-            "sample_credits.html placeholder instead.\n"
-            "Upstream FFmpeg source: https://chromium.googlesource.com/chromium/third_party/ffmpeg.git\n"
-            "The exact FFmpeg revision is pinned in Chromium's DEPS at apps/browser/CHROMIUM_COMMIT.\n"
-            "Corresponding Aegis source and relinking (LGPL v2.1 Section 6): for the exact product repository,\n"
-            "commit, immutable source snapshot URL, build mode, and written offer (valid for at least three\n"
-            "years from distribution, at a charge no more than the cost of performing the distribution) for a\n"
-            "packaged copy, see the 'Build source and FFmpeg LGPL v2.1 Section 6 provenance' section appended\n"
-            "by the macOS packager below, or the build's accompanying release metadata. This base notice file\n"
-            "alone does not identify a specific build's repository or commit, and fork or local builds may\n"
-            "differ from the upstream repository.\n"
-            "Modification and debugging permission (LGPL v2.1 Section 6): notwithstanding any other terms, you\n"
-            "may modify the combined work containing the Library for your own use and reverse engineer it to\n"
-            "the extent required for debugging such modifications.\n"
-            "IJG acknowledgment: per Chromium's third_party/ffmpeg/CREDITS.chromium, portions of FFmpeg\n"
-            "(libavcodec/jfdctfst.c, libavcodec/jfdctint_template.c, libavcodec/jrevdct.c) are based in part on\n"
-            "the work of the Independent JPEG Group (IJG).\n"
-            "macOS profiles set aegis_prefer_platform_decoders = true for H.264 and AAC, with\n"
-            "media_use_openh264 = false and enable_ffmpeg_video_decoders = false. FFmpeg can still\n"
-            "demux media. Playback depends on available system decoders and supported profiles.\n"
-            "The LGPL grants no patent license for any patented media format.\n\n",
-        )
+        sections.append(macos_ffmpeg_section(root))
         include("libtorrent-rasterbar 2.1.1 — BSD-3-Clause — https://www.libtorrent.org/",
                 "apps/browser/overlay/third_party/aegis_libtorrent/LICENSE")
         for title, name in [("libtorrent upstream complete license and component notices", "UPSTREAM_LICENSE.txt"),
@@ -1249,18 +1301,13 @@ def install_macos(
     if any(marker in normalized_base for marker in FORBIDDEN_BASE_PROVENANCE_MARKERS):
         raise ValueError("Product checkout macOS notices must not already contain a build provenance section")
     if verified_product:
-        lgpl_text = read(ROOT, FFMPEG_LGPL).rstrip()
         delimiter = b"\n" + b"=" * 72 + b"\n"
-        ffmpeg_sections = [
-            part for part in prefixed_base.split(delimiter)
-            if part.startswith(b"FFmpeg (Chromium media library) \xe2\x80\x94 LGPL-2.1-or-later\n")
-        ]
-        if (
-            len(ffmpeg_sections) != 1
-            or not all(marker in ffmpeg_sections[0] for marker in REQUIRED_MACOS_FFMPEG_MARKERS)
-            or lgpl_text not in ffmpeg_sections[0]
-        ):
+        sections = [part.rstrip() for part in prefixed_base.split(delimiter)
+                    if part.startswith(b"FFmpeg (Chromium media library)")]
+        expected = macos_ffmpeg_section(ROOT).encode().removeprefix(delimiter).rstrip()
+        if sections != [expected]:
             raise ValueError("Product checkout macOS notices are missing required FFmpeg LGPL v2.1 disclosures")
+        validate_macos_codec_preset(root)
     contents = base
     if has_xray:
         runtime_root = root
