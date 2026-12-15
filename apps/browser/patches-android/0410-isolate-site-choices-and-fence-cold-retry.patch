@@ -1,20 +1,96 @@
-From d9b4a2553f4fef0eae58898990ae5644c788f040 Mon Sep 17 00:00:00 2001
+From a2fa7f892dceb22aefbdbbed007eade45c3b411b Mon Sep 17 00:00:00 2001
 From: Quinn <coderquinn@gmail.com>
 Date: Wed, 16 Dec 2026 00:48:48 +0800
 Subject: [PATCH] Limit Android site choices to one tenant and fence cold
  retries
 
 ---
- .../access_network_context_transport.cc       |  38 +++-
- .../access_website_acceleration_controller.cc |  83 +++++--
- ...ebsite_acceleration_controller_unittest.cc | 208 ++++++++++++++++++
+ .../PageInfoAegisAccelerationController.java  |   8 +-
+ ...foAegisAccelerationControllerUnitTest.java |  36 +++
+ .../access_network_context_transport.cc       |  38 ++-
+ .../access_website_acceleration_controller.cc |  97 +++++-
+ .../access_website_acceleration_controller.h  |   6 +
+ ...ebsite_acceleration_controller_unittest.cc | 283 +++++++++++++++++-
  .../browser/chrome_content_browser_client.cc  |   3 +-
  .../ui/webui/aegis/link_account_core.cc       |  17 +-
  .../ui/webui/aegis/link_account_core.h        |   3 +
- .../proxy_host_matching_rules.cc              |  59 +++++
+ .../proxy_host_matching_rules.cc              |  59 ++++
  .../proxy_host_matching_rules.h               |   6 +
- 8 files changed, 397 insertions(+), 20 deletions(-)
+ 11 files changed, 529 insertions(+), 27 deletions(-)
 
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationController.java b/chrome/android/java/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationController.java
+index e8a241565925432ab588a333da1c5b917a6eb2bb..783c0a66d53ea760b700e7ec2eb77bf6439ee53e 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationController.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationController.java
+@@ -232,8 +232,8 @@ public class PageInfoAegisAccelerationController implements PageInfoSubpageContr
+     }
+ 
+     private static boolean isCurrentSiteBlocked(Snapshot snapshot) {
+-        return snapshot.hasTrustedSite
+-                && snapshot.siteAcceleratedEffectively
++        // Automatic rules can block registry hosts that cannot own site choices.
++        return snapshot.siteAcceleratedEffectively
+                 && snapshot.automaticFailClosed
+                 && !snapshot.isOffTheRecord
+                 && !snapshot.enterpriseProxyManaged
+@@ -302,7 +302,9 @@ public class PageInfoAegisAccelerationController implements PageInfoSubpageContr
+                 (group, checkedId) -> {
+                     if (mBindingSnapshot) return;
+                     Snapshot snapshot = mSnapshot;
+-                    if (snapshot == null || snapshot.isOffTheRecord) return;
++                    if (snapshot == null || snapshot.isOffTheRecord || !snapshot.hasTrustedSite) {
++                        return;
++                    }
+                     @SiteChoice int desired;
+                     if (checkedId == R.id.aegis_page_info_choice_use_service) {
+                         desired = SiteChoice.USE_SERVICE;
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationControllerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationControllerUnitTest.java
+index 292f6729657e49a4fc2817851ec50e149069b34f..732ed2dee4b6cb97c53a0061810d990b8a633b5a 100644
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationControllerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationControllerUnitTest.java
+@@ -234,6 +234,42 @@ public class PageInfoAegisAccelerationControllerUnitTest {
+         assertEquals(View.GONE, switchManual.getVisibility());
+     }
+ 
++    @Test
++    public void testBlockedRegistryHostOffersOnlyModeRecovery() {
++        String blocked =
++                buildSnapshotJson(
++                        false, "", "auto", SiteChoice.FOLLOW_MODE, "signed_out",
++                        false, false, true, true, true);
++        String manual =
++                buildSnapshotJson(
++                        false, "", "manual", SiteChoice.FOLLOW_MODE, "signed_out",
++                        false, false, false, false, false);
++        when(mNativeMock.isAvailable(mWebContents)).thenReturn(true);
++        when(mNativeMock.getSnapshotJson(mWebContents)).thenReturn(blocked, manual);
++        var controller =
++                new PageInfoAegisAccelerationController(mMainController, mRowView, mWebContents);
++        View subpage = controller.createViewForSubpage(new FrameLayout(mContext));
++        TextView notice = subpage.findViewById(R.id.aegis_page_info_status_notice);
++        View recovery = subpage.findViewById(R.id.aegis_page_info_switch_manual);
++        View choices = subpage.findViewById(R.id.aegis_page_info_choice_container);
++        assertEquals(View.VISIBLE, notice.getVisibility());
++        assertEquals(
++                mContext.getColor(R.color.default_text_color_error), notice.getCurrentTextColor());
++        assertEquals(
++                mContext.getString(R.string.aegis_page_info_acceleration_status_unavailable),
++                notice.getText().toString());
++        assertEquals(View.VISIBLE, recovery.getVisibility());
++        assertEquals(View.GONE, choices.getVisibility());
++        // A hidden parent does not prevent programmatic radio changes.
++        RadioButton original = subpage.findViewById(R.id.aegis_page_info_choice_original);
++        original.setChecked(true);
++        verify(mNativeMock, never()).setSiteChoice(mWebContents, 1, SiteChoice.USE_ORIGINAL);
++        recovery.performClick();
++        verify(mNativeMock).switchToManual(mWebContents, 1);
++        assertEquals(View.GONE, recovery.getVisibility());
++        assertEquals(View.GONE, choices.getVisibility());
++    }
++
+     @Test
+     public void testIncognitoIsReadOnlyIsolatedAndNeverMutatesRegularProfile() {
+         String incognitoJson =
 diff --git a/chrome/browser/aegis/access/access_network_context_transport.cc b/chrome/browser/aegis/access/access_network_context_transport.cc
 index eb06b6b4be117f2b3123fc87d34daab63f434056..5f50db7cfc01d830bcd577ffe85fba4c2e4d0c22 100644
 --- a/chrome/browser/aegis/access/access_network_context_transport.cc
@@ -105,7 +181,7 @@ index eb06b6b4be117f2b3123fc87d34daab63f434056..5f50db7cfc01d830bcd577ffe85fba4c
    AddAndroidDirectSiteExceptions(config->rules.bypass_rules, portal_host,
                                   original_sites);
 diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.cc b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
-index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..13043c72efbb1f95a49415f545bcc28cc7c0aade 100644
+index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..5c08b3af70f24d480fe7f80e906fd09ffcee7abe 100644
 --- a/chrome/browser/aegis/access/access_website_acceleration_controller.cc
 +++ b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
 @@ -95,6 +95,22 @@ std::string PortalCanonicalHost() {
@@ -131,7 +207,22 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..13043c72efbb1f95a49415f545bcc28c
  bool IsRegistrableAutomaticDomain(std::string_view host) {
    return aegis_access::IsSyntacticallyValidAutomaticRuleDomain(host) &&
           !net::registry_controlled_domains::GetDomainAndRegistry(
-@@ -1589,7 +1605,12 @@ AccessWebsiteAccelerationController::CompileAutomaticRules() const {
+@@ -458,10 +474,13 @@ void AccessWebsiteAccelerationController::OnNodeSourceStateChanged(
+     bool purge_account_state) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   if (purge_account_state) {
+-    PurgeAccountSiteOverrides();
+ #if BUILDFLAG(IS_ANDROID)
++    // An ACK already dispatched to the client can outlive the account.
++    ++partition_publication_id_;
++    partition_reconcile_in_flight_ = false;
+     pending_route_ready_reload_ = false;
+ #endif
++    PurgeAccountSiteOverrides();
+   }
+ #if BUILDFLAG(IS_ANDROID)
+   const auto* source = AccessAccountNodeSource::Get(profile_);
+@@ -1589,7 +1608,12 @@ AccessWebsiteAccelerationController::CompileAutomaticRules() const {
    return aegis_access::MergeAutomaticRuleSources(
        EffectiveNetworkRegion(), IsCommunityRulesEnabled(), community_snapshot_,
        IsGcsaRulesEnabled(), signed_in, gcsa ? &*gcsa : nullptr,
@@ -144,7 +235,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..13043c72efbb1f95a49415f545bcc28c
        &IsRegistrableAutomaticDomain, extensions);
  }
  
-@@ -1674,7 +1695,7 @@ AccessWebsiteAccelerationController::ReadOriginalConnectionSiteSet() const {
+@@ -1674,7 +1698,7 @@ AccessWebsiteAccelerationController::ReadOriginalConnectionSiteSet() const {
      }
      const auto host = MakeAccessSiteHost(item.GetString());
      const auto website =
@@ -153,7 +244,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..13043c72efbb1f95a49415f545bcc28c
      if (website) {
        sites.insert(website->value);
      }
-@@ -1720,7 +1741,7 @@ AccessWebsiteAccelerationController::ReadAcceleratedSiteSet() const {
+@@ -1720,7 +1744,7 @@ AccessWebsiteAccelerationController::ReadAcceleratedSiteSet() const {
      }
      const auto host = MakeAccessSiteHost(item.GetString());
      const auto website =
@@ -162,7 +253,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..13043c72efbb1f95a49415f545bcc28c
      if (website) {
        sites.insert(website->value);
      }
-@@ -1754,7 +1775,7 @@ AccessWebsiteAccelerationController::AcceleratedSites() const {
+@@ -1754,7 +1778,7 @@ AccessWebsiteAccelerationController::AcceleratedSites() const {
  
  bool AccessWebsiteAccelerationController::IsAcceleratedSite(
      const AccessSiteHost& requested_host) const {
@@ -171,7 +262,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..13043c72efbb1f95a49415f545bcc28c
    if (!website.host) {
      return false;
    }
-@@ -1776,7 +1797,7 @@ void AccessWebsiteAccelerationController::RequestFailedNavigationProxy(
+@@ -1776,7 +1800,7 @@ void AccessWebsiteAccelerationController::RequestFailedNavigationProxy(
    }
    const auto resolved = ResolveTrustedNavigationHost(original_url);
    const auto website =
@@ -180,7 +271,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..13043c72efbb1f95a49415f545bcc28c
    if (!website || IsMandatoryBypassHost(website->value)) {
      std::move(completion).Run(false);
      return;
-@@ -1792,16 +1813,40 @@ void AccessWebsiteAccelerationController::RequestFailedNavigationProxy(
+@@ -1792,16 +1816,41 @@ void AccessWebsiteAccelerationController::RequestFailedNavigationProxy(
      std::move(completion).Run(false);
      return;
    }
@@ -206,10 +297,11 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..13043c72efbb1f95a49415f545bcc28c
      SaveRegularAcceleratedSites(accelerated_sites);
    }
 -  NotifyStateObservers();
-+  // Cover sibling tabs during Prepare. Reconciliation defers publication
-+  // during activation/renewal. Its fence ACK must never settle the retry.
++  // Fence siblings during Prepare without superseding a mode publication
++  // and its reload callback. During registration/activation the source folds
++  // this into the live republish. Only the readiness waiter settles retry.
 +  if (owns_retry() && !source->CurrentReadyEndpoint()) {
-+    ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
++    source->ReconcileAndroidSiteAndModeConfig(IsEnterpriseProxyManaged());
 +  }
 +  if (owns_retry()) {
 +    NotifyStateObservers();
@@ -222,7 +314,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..13043c72efbb1f95a49415f545bcc28c
    source->EnsureAndroidAccountRouteReady(base::BindOnce(
        &AccessWebsiteAccelerationController::OnFailedNavigationRetrySettled,
        weak_factory_.GetWeakPtr(), *website, retry_id, previous_choice,
-@@ -1864,7 +1909,7 @@ AccessWebsiteAccelerationController::OriginalConnectionSites() const {
+@@ -1864,7 +1913,7 @@ AccessWebsiteAccelerationController::OriginalConnectionSites() const {
  
  bool AccessWebsiteAccelerationController::IsOriginalConnectionSite(
      const AccessSiteHost& requested_host) const {
@@ -231,7 +323,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..13043c72efbb1f95a49415f545bcc28c
    if (!website.host) {
      return false;
    }
-@@ -1879,7 +1924,7 @@ AccessWebsiteAccelerationController::GetSiteChoice(
+@@ -1879,7 +1928,7 @@ AccessWebsiteAccelerationController::GetSiteChoice(
      return aegis_access::WebsiteSiteRouteChoice::kFollowMode;
    }
  #endif
@@ -240,7 +332,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..13043c72efbb1f95a49415f545bcc28c
    if (!website.host) {
      return aegis_access::WebsiteSiteRouteChoice::kFollowMode;
    }
-@@ -1905,7 +1950,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
+@@ -1905,7 +1954,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
      aegis_access::WebsiteSiteRouteChoice choice,
      base::OnceClosure on_settled) {
    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
@@ -249,7 +341,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..13043c72efbb1f95a49415f545bcc28c
    if (!website.host) {
      return false;
    }
-@@ -1958,8 +2003,8 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
+@@ -1958,8 +2007,8 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
        (choice == aegis_access::WebsiteSiteRouteChoice::kFollowMode &&
         EffectiveMode() == aegis_access::WebsiteAccelerationMode::kAutomatic &&
         aegis_access::EvaluateAutomaticHostRoute(
@@ -260,7 +352,29 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..13043c72efbb1f95a49415f545bcc28c
             aegis_access::AutomaticHostRouteDecision::kProxyRule);
    auto* source = AccessAccountNodeSource::GetOrCreate(profile_);
    if (needs_live_route && source &&
-@@ -2391,9 +2436,12 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
+@@ -2208,7 +2257,12 @@ void AccessWebsiteAccelerationController::OnPartitionConfigPublished(
+     NotifyStateObservers();
+     bool should_reload = accepted && reload_tabs_after_ack;
+ #if BUILDFLAG(IS_ANDROID)
+-    if (accepted && (should_reload || pending_route_ready_reload_)) {
++    // An observer may have signed out or published a newer mode.
++    if (publication_id != partition_publication_id_) {
++      should_reload = false;
++    } else if (!accepted) {
++      pending_route_ready_reload_ = false;
++    } else if (should_reload || pending_route_ready_reload_) {
+       const auto* source = AccessAccountNodeSource::Get(profile_);
+       pending_route_ready_reload_ =
+           has_active_partition_config_ &&
+@@ -2265,6 +2319,7 @@ void AccessWebsiteAccelerationController::ReloadSafeTabsAfterModeChange() {
+                    /*check_for_repost=*/true);
+   };
+ #if BUILDFLAG(IS_ANDROID)
++  ++mode_reload_count_for_testing_;
+   for (TabModel* model : TabModelList::models()) {
+     if (!model || model->GetProfile() != profile_ || model->IsOffTheRecord() ||
+         model->GetTabModelType() == TabModel::TabModelType::kArchived ||
+@@ -2391,9 +2446,12 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
    const auto website =
        resolved.host ? CanonicalWebsiteHost(*resolved.host).host : std::nullopt;
    if (website) {
@@ -276,7 +390,7 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..13043c72efbb1f95a49415f545bcc28c
      snap.mandatory_global_bypass =
          IsMandatoryBypassHost(committed_url.host()) ||
          IsMandatoryBypassHost(website->value);
-@@ -2401,7 +2449,14 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
+@@ -2401,7 +2459,14 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
          aegis_access::WebsiteAccelerationMode::kAutomatic) {
        snap.automatic_site_decision = aegis_access::EvaluateAutomaticHostRoute(
            committed_url.host(), PortalCanonicalHost(),
@@ -292,8 +406,32 @@ index 3f5c3a68d3b536ed8496574f9e4aebae82ae60dd..13043c72efbb1f95a49415f545bcc28c
      }
      snap.site_accelerated_effectively =
          !snap.is_off_the_record && !snap.enterprise_proxy_managed &&
+diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.h b/chrome/browser/aegis/access/access_website_acceleration_controller.h
+index d080bafcc267c6178e7e022204f0167d4925853e..5e29443c79991a993363b90f51c5ffb61fe1ca43 100644
+--- a/chrome/browser/aegis/access/access_website_acceleration_controller.h
++++ b/chrome/browser/aegis/access/access_website_acceleration_controller.h
+@@ -207,6 +207,11 @@ class AccessWebsiteAccelerationController
+   base::DictValue HandleWebUiAction(const base::DictValue& input);
+   base::DictValue BuildWebUiState() const;
+ 
++#if BUILDFLAG(IS_ANDROID)
++  uint64_t mode_reload_count_for_testing() const {
++    return mode_reload_count_for_testing_;
++  }
++#endif
+   void SetEnterpriseProxyManagedForTesting(std::optional<bool> managed_override);
+   void SetDevAlphaExtensionsAllowedForTesting(
+       std::optional<bool> allowed_override);
+@@ -315,6 +320,7 @@ class AccessWebsiteAccelerationController
+ #if BUILDFLAG(IS_ANDROID)
+   bool partition_reconcile_in_flight_ = false;
+   bool pending_route_ready_reload_ = false;
++  uint64_t mode_reload_count_for_testing_ = 0;
+   std::map<std::string, uint64_t> pending_site_retries_;
+ #endif
+   bool has_active_partition_config_ = false;
 diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
-index 57f8dd078ac87056bf37fc642915e44f63cf4e03..04d92643fd3f928cd81ec13fc283878878ccac69 100644
+index 57f8dd078ac87056bf37fc642915e44f63cf4e03..46063c3e9dfc2bd01c5f772eeca35fc7492a78eb 100644
 --- a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
 +++ b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
 @@ -11,6 +11,7 @@
@@ -340,7 +478,35 @@ index 57f8dd078ac87056bf37fc642915e44f63cf4e03..04d92643fd3f928cd81ec13fc2838788
    base::RepeatingCallback<void(std::string)> stopped_;
  };
  
-@@ -774,6 +793,195 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
+@@ -117,6 +136,11 @@ class AutoAckCustomProxyConfigClient final
+       OnCustomProxyConfigUpdatedCallback callback) override {
+     last_config_ = std::move(proxy_config);
+     ++update_count_;
++    if (delay_next_ack_) {
++      delay_next_ack_ = false;
++      delayed_ack_ = std::move(callback);
++      return;
++    }
+     std::move(callback).Run();
+   }
+ 
+@@ -130,11 +154,15 @@ class AutoAckCustomProxyConfigClient final
+     return last_config_;
+   }
+   size_t update_count() const { return update_count_; }
++  void DelayNextAck() { delay_next_ack_ = true; }
++  base::OnceClosure TakeDelayedAck() { return std::move(delayed_ack_); }
+ 
+  private:
+   mojo::Receiver<network::mojom::CustomProxyConfigClient> receiver_;
+   network::mojom::CustomProxyConfigPtr last_config_;
+   size_t update_count_ = 0;
++  bool delay_next_ack_ = false;
++  base::OnceClosure delayed_ack_;
+ };
+ #endif
+ 
+@@ -774,6 +802,227 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
        controller_->IsOriginalConnectionSite(AccessSiteHost{"otr-site.example"}));
  }
  
@@ -477,6 +643,9 @@ index 57f8dd078ac87056bf37fc642915e44f63cf4e03..04d92643fd3f928cd81ec13fc2838788
 +  const auto github =
 +      controller_->SnapshotForCommittedUrl(GURL("https://github.io/"));
 +  EXPECT_FALSE(github.has_trusted_site);
++  EXPECT_EQ(github.account_service_status, "signed_out");
++  EXPECT_TRUE(github.automatic_fail_closed);
++  EXPECT_TRUE(github.offer_switch_to_manual);
 +  EXPECT_FALSE(github.mandatory_global_bypass);
 +  EXPECT_TRUE(github.site_accelerated_effectively);
 +  EXPECT_EQ(github.automatic_site_decision,
@@ -486,6 +655,35 @@ index 57f8dd078ac87056bf37fc642915e44f63cf4e03..04d92643fd3f928cd81ec13fc2838788
 +  EXPECT_FALSE(local.has_trusted_site);
 +  EXPECT_TRUE(local.mandatory_global_bypass);
 +  EXPECT_FALSE(local.site_accelerated_effectively);
++}
++
++TEST_F(AccessWebsiteAccelerationControllerTest,
++       AndroidSignOutInvalidatesDelayedModeAck) {
++  ASSERT_TRUE(proxy_config_client_);
++  aegis::link::SetAccountCoreSessionForTesting(profile_.get(), "acct-late");
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "acct-late",
++       .generation = 1,
++       .nodes = {MakeNode("hk01", "hk1.example.com")}});
++  ASSERT_TRUE(controller_->SetRegionPreference(
++      aegis_access::NetworkRegionSource::kManual,
++      aegis_access::NetworkRegion::kMainlandChina));
++  environment_.RunUntilIdle();
++
++  proxy_config_client_->DelayNextAck();
++  ASSERT_TRUE(
++      controller_->SetMode(aegis_access::WebsiteAccelerationMode::kAutomatic));
++  environment_.RunUntilIdle();
++  auto ack = proxy_config_client_->TakeDelayedAck();
++  ASSERT_TRUE(ack);
++  const auto reloads = controller_->mode_reload_count_for_testing();
++  aegis::link::SetAccountCoreSessionForTesting(profile_.get(), "");
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "", .generation = 0, .session_revoked = true});
++  environment_.RunUntilIdle();
++  std::move(ack).Run();
++  environment_.RunUntilIdle();
++  EXPECT_EQ(controller_->mode_reload_count_for_testing(), reloads);
 +}
 +
 +TEST_F(AccessWebsiteAccelerationControllerTest,
@@ -536,6 +734,63 @@ index 57f8dd078ac87056bf37fc642915e44f63cf4e03..04d92643fd3f928cd81ec13fc2838788
  TEST_F(AccessWebsiteAccelerationControllerTest,
         AndroidFailedNavigationRetryPromotesRollsBackAndRespectsEnterprise) {
    using aegis_access::WebsiteSiteRouteChoice;
+@@ -887,7 +1136,7 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
+       },
+       &pending_activate));
+ 
+-  aegis::link::SetAccountCoreSession(profile_.get(), "acct-deferred");
++  aegis::link::SetAccountCoreSessionForTesting(profile_.get(), "acct-deferred");
+   source_->ApplyCatalogSnapshotForTesting(
+       {.account_id = "acct-deferred",
+        .generation = 1,
+@@ -896,6 +1145,11 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
+        .nodes = {MakeNode("hk01", "hk1.example.com")}});
+   environment_.RunUntilIdle();
+ 
++  ASSERT_TRUE(controller_->SetRegionPreference(
++      aegis_access::NetworkRegionSource::kManual,
++      aegis_access::NetworkRegion::kMainlandChina));
++  environment_.RunUntilIdle();
++
+   // First per-site acceleration must NOT invoke reload callback on the
+   // 127.0.0.1:1 fail-closed fence ACK while core activation is still pending.
+   bool reloaded = false;
+@@ -907,9 +1161,34 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
+   EXPECT_FALSE(reloaded);
+   ASSERT_TRUE(pending_activate);
+ 
+-  // Once Stage 3b activation finishes, reload callback fires and status is ready.
++  // With existing demand, both mode and retry join the live republish.
++  ASSERT_TRUE(proxy_config_client_);
++  const auto reloads = controller_->mode_reload_count_for_testing();
++  base::test::TestFuture<bool> mode;
++  ASSERT_TRUE(controller_->SetMode(
++      aegis_access::WebsiteAccelerationMode::kAutomatic, mode.GetCallback()));
++  base::test::TestFuture<bool> retry;
++  controller_->RequestFailedNavigationProxy(GURL("https://second-site.example/"),
++                                            retry.GetCallback());
++  environment_.RunUntilIdle();
++  EXPECT_FALSE(mode.IsReady());
++  EXPECT_FALSE(retry.IsReady());
++  proxy_config_client_->DelayNextAck();
+   std::move(pending_activate).Run(true);
+   environment_.RunUntilIdle();
++  auto ack = proxy_config_client_->TakeDelayedAck();
++  ASSERT_TRUE(ack);
++  EXPECT_FALSE(reloaded);
++  EXPECT_FALSE(mode.IsReady());
++  EXPECT_FALSE(retry.IsReady());
++  EXPECT_EQ(controller_->mode_reload_count_for_testing(), reloads);
++  std::move(ack).Run();
++  environment_.RunUntilIdle();
++  ASSERT_TRUE(mode.IsReady());
++  EXPECT_TRUE(mode.Get());
++  ASSERT_TRUE(retry.IsReady());
++  EXPECT_TRUE(retry.Get());
++  EXPECT_EQ(controller_->mode_reload_count_for_testing(), reloads + 1);
+   EXPECT_TRUE(reloaded);
+   const auto snap =
+       controller_->SnapshotForCommittedUrl(GURL("https://first-site.example/"));
 diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
 index fb2227e35877b5a460f15da6d910a68cccb8e361..49c4bd5c7ac2be1d778605c2cea6765569342563 100644
 --- a/chrome/browser/chrome_content_browser_client.cc

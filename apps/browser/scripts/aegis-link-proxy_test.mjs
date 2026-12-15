@@ -260,10 +260,15 @@ test("macOS 网站加速面板：支持手动/自动/全局、网络环境与社
   };
 
   panel(true);
+  await answer({ mode: "manual", devAlphaExtensions: true });
+  assert.deepEqual(modes.options.map(o => o.value), ["manual", "auto"]);
+
+  panel(true);
   assert.deepEqual(await answer({
     account: "acct-1",
     mode: "manual",
     automaticSupported: true,
+    globalModeAdmitted: true,
     status: "manual",
     failClosed: false,
     offerSwitchToManual: false,
@@ -281,6 +286,7 @@ test("macOS 网站加速面板：支持手动/自动/全局、网络环境与社
     account: "acct-1",
     mode: "auto",
     automaticSupported: true,
+    globalModeAdmitted: true,
     status: "ready",
     failClosed: false,
     offerSwitchToManual: false,
@@ -304,6 +310,7 @@ test("macOS 网站加速面板：支持手动/自动/全局、网络环境与社
     account: "acct-1",
     mode: "auto",
     automaticSupported: true,
+    globalModeAdmitted: true,
     status: "ready",
     regionChoice: "non_cn",
     effectiveRegion: "non_cn",
@@ -319,6 +326,7 @@ test("macOS 网站加速面板：支持手动/自动/全局、网络环境与社
     account: "",
     mode: "auto",
     automaticSupported: true,
+    globalModeAdmitted: true,
     status: "signed_out",
     failClosed: true,
     offerSwitchToManual: true,
@@ -336,6 +344,7 @@ test("macOS 网站加速面板：支持手动/自动/全局、网络环境与社
     account: "",
     mode: "manual",
     automaticSupported: true,
+    globalModeAdmitted: true,
     status: "manual",
     failClosed: false,
     offerSwitchToManual: false,
@@ -403,8 +412,8 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
   const lifecycle = new AbortController();
   const panel = websiteAccelerationPanel(root, lifecycle.signal, (method, input) => {
     assert.equal(method, "websiteAcceleration");
-    const { promise, resolve } = Promise.withResolvers();
-    requests.push({ input, resolve });
+    const { promise, resolve, reject } = Promise.withResolvers();
+    requests.push({ input, resolve, reject });
     return promise;
   }, true);
   t.after(() => {
@@ -420,6 +429,16 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
   };
 
   // 1) Beta 渠道 (devAlphaExtensions: false, globalModeAdmitted: false)：隐藏按分类、全局模式与本地导入卡片。
+  const modes = fields.get("accelMode");
+  const initialRead = panel(true);
+  assert.equal(modes.disabled, true);
+  assert.deepEqual(modes.options.map(o => o.value), ["manual", "auto"]);
+  requests.shift().reject(new Error("Local state unavailable"));
+  await initialRead;
+  assert.equal(fields.get("accelState").dataset.state, "error");
+  assert.equal(modes.disabled, true);
+  assert.deepEqual(modes.options.map(o => o.value), ["manual", "auto"]);
+
   panel(true);
   await answer({
     account: "acct-beta",
@@ -433,6 +452,8 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
     communityRules: { enabled: true, count: 4474, version: "20261128011702" },
     gcsaRules: { enabled: true, available: true, count: 64, version: "v1-93cffbff" },
   });
+  assert.equal(modes.disabled, false);
+  assert.equal(modes.value, "auto");
   assert.deepEqual(fields.get("accelMode").options.map((o) => o.value), ["manual", "auto"]);
   assert.equal(fields.get("ruleCommunityScopeBox").hidden, true);
   assert.equal(fields.get("ruleCustomCard").hidden, true);
@@ -481,6 +502,7 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
     mode: "auto",
     automaticSupported: true,
     devAlphaExtensions: true,
+    globalModeAdmitted: true,
     status: "ready",
     regionChoice: "non_cn",
     effectiveRegion: "non_cn",
@@ -505,6 +527,7 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
     mode: "auto",
     automaticSupported: true,
     devAlphaExtensions: true,
+    globalModeAdmitted: true,
     status: "ready",
     regionChoice: "non_cn",
     effectiveRegion: "non_cn",
@@ -542,6 +565,7 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
       mode: "auto",
       automaticSupported: true,
       devAlphaExtensions: true,
+      globalModeAdmitted: true,
       status: "ready",
       regionChoice: "cn",
       effectiveRegion: "cn",
@@ -566,6 +590,7 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
     mode: "auto",
     automaticSupported: true,
     devAlphaExtensions: true,
+    globalModeAdmitted: true,
     status: "ready",
     regionChoice: "cn",
     effectiveRegion: "cn",
@@ -602,6 +627,7 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
     mode: "auto",
     automaticSupported: true,
     devAlphaExtensions: true,
+    globalModeAdmitted: true,
     status: "ready",
     regionChoice: "cn",
     effectiveRegion: "cn",
@@ -616,6 +642,7 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
     mode: "auto",
     automaticSupported: true,
     devAlphaExtensions: true,
+    globalModeAdmitted: true,
     status: "ready",
     regionChoice: "cn",
     effectiveRegion: "cn",
@@ -956,7 +983,7 @@ test("macOS 离开设置页后本地和门户回包均不能重新显示内容",
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls.sort(), ["session", "websiteAcceleration"]);
   lifecycle.abort();
-  local.resolve({ mode: "global", offerSwitchToManual: true });
+  local.resolve({ mode: "global", globalModeAdmitted: true, offerSwitchToManual: true });
   session.resolve({ id: "old", email: "old@example.test", websiteAcceleration: true });
   await ready;
   await new Promise(resolve => setImmediate(resolve));

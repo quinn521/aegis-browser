@@ -158,7 +158,8 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
   const manualOption = new Option(t("手动（默认）", "Manual (default)"), "manual");
   const autoOption = new Option(t("自动", "Auto"), "auto");
   const globalOption = new Option(t("全局", "Global"), "global");
-  modes.replaceChildren(manualOption, autoOption, globalOption);
+  modes.replaceChildren(manualOption, autoOption);
+  modes.disabled = true;
   modeLabel.textContent = t("网站加速模式", "Website acceleration mode");
   switchManual.textContent = t("切回手动", "Switch to Manual");
   if (regionLabel && regionSelect) {
@@ -375,8 +376,7 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
   }
 
   function paint(state) {
-    const globalAdmitted = state.globalModeAdmitted !== false &&
-      (state.globalModeAdmitted === true || state.devAlphaExtensions !== false);
+    const globalAdmitted = state.globalModeAdmitted === true;
     const expectedOptions = globalAdmitted
       ? [manualOption, autoOption, globalOption]
       : [manualOption, autoOption];
@@ -489,7 +489,7 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
     try {
       const state = await call("websiteAcceleration", change);
       if (seq !== sequence) return;
-      if (!state || typeof state.mode !== "string") throw Error();
+      if (!["manual", "auto", "global"].includes(state?.mode)) throw Error();
       panel.hidden = false;
       const text = paint(state);
       if (status.textContent !== text) status.textContent = text;
