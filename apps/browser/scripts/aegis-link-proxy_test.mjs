@@ -1001,6 +1001,42 @@ test("macOS 会话过期后立即重读本地状态，撤销 Ready 和 GCSA 并�
   assert.equal(root.hidden, false);
 });
 
+test("macOS 会话核验成功后订阅被拒，立即重读本地状态并等待会话复核再提示登录", async t => {
+  const desktop = desktopSettings();
+  const { root, fields, lifecycle } = accountFixture(t, desktop.html, "MacIntel");
+  root.parentElement = { inert: true };
+  const subscription = Promise.withResolvers();
+  const signin = [];
+  const calls = [];
+  let cleared = false;
+  await desktop.initialize(root, lifecycle.signal, async action => {
+    calls.push(action);
+    if (action === "session") return { id: "a", email: "a@example.test",
+      websiteAcceleration: true, proxyControls: false };
+    if (action === "subscription") return subscription.promise;
+    return cleared
+      ? { mode: "auto", status: "signed_out", offerSwitchToManual: true }
+      : { mode: "auto", status: "ready", gcsaRules: { available: true, enabled: true } };
+  }, "zh-CN", required => signin.push(required));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(calls.includes("subscription"));
+  assert.equal(fields.get("accelState").dataset.state, "ready");
+  assert.equal(fields.get("ruleGcsaEnabled").checked, true);
+  assert.equal(fields.get("accelSwitchManual").hidden, true);
+
+  // 原生层在订阅返回 401/403 时先清除会话，再通知 WebUI。
+  calls.length = 0;
+  cleared = true;
+  subscription.reject("signin");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["websiteAcceleration"]);
+  assert.equal(fields.get("accelState").dataset.state, "error");
+  assert.equal(fields.get("ruleGcsaEnabled").checked, false);
+  assert.equal(fields.get("ruleGcsaEnabled").disabled, true);
+  assert.equal(fields.get("accelSwitchManual").hidden, false);
+  assert.deepEqual(signin, [false]);
+});
+
 test("macOS 切换模式期间确认退出，写入结束后才读取退出状态", async t => {
   const desktop = desktopSettings();
   const { root, fields, lifecycle } = accountFixture(t, desktop.html, "MacIntel");

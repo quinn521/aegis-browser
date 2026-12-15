@@ -893,7 +893,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
         // A subscription response can lose its account binding after a valid session.
         // Confirm the new session before showing the sign-in action.
         clear();
-        if (signedOutWebsiteAccel) showWebsiteAccel(true);
+        if (signedOutWebsiteAccel) showWebsiteAccel(true, true);
         plan.textContent = checking;
         delay = 10000;
       } else {
