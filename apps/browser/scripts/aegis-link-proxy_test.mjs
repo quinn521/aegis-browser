@@ -805,6 +805,8 @@ async function replayAndroidResources() {
       initialize: module.initializeAccountQuotaCard,
       html: readFileSync(join(cwd, dir, "aegis.html"), "utf8"),
     };
+  } catch (error) {
+    throw new Error("Failed to replay Android WebUI resources for the account quota card", { cause: error });
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
