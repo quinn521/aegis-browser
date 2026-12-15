@@ -54,15 +54,20 @@ final class WebsiteEnhancementUITests: XCTestCase {
     XCTAssertTrue(follow.wait(for: \.isHittable, toEqual: true, timeout: 5), app.debugDescription)
     follow.tap()
   }
+  private func isVisibleAndHittable(_ button: XCUIElement, in app: XCUIApplication) -> Bool {
+    guard button.exists else { return false }
+    let frame = button.frame
+    // A restored form can expose an unrealized/offscreen cell with invalid
+    // geometry. Scroll it into the viewport before asking AX for a hit point.
+    guard !frame.isEmpty, !frame.isInfinite, !frame.isNull,
+          frame.origin.x.isFinite, frame.origin.y.isFinite,
+          frame.width.isFinite, frame.height.isFinite,
+          app.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return false }
+    return button.isHittable
+  }
   private func reveal(_ button: XCUIElement, in app: XCUIApplication) {
     for _ in 0..<6 {
-      if button.exists {
-        let frame = button.frame
-        // A restored form can expose an unrealized/offscreen cell with invalid
-        // geometry. Scroll it into the viewport before asking AX for a hit point.
-        if !frame.isEmpty, !frame.isInfinite, !frame.isNull,
-           app.frame.contains(CGPoint(x: frame.midX, y: frame.midY)), button.isHittable { break }
-      }
+      if isVisibleAndHittable(button, in: app) { break }
       // 编辑器内的 TextEditor 会吞掉居中的滑动；沿当前最上层表单边缘滚动。
       let scroll = app.collectionViews.allElementsBoundByIndex.last
         ?? app.scrollViews.allElementsBoundByIndex.last ?? app
@@ -81,7 +86,7 @@ final class WebsiteEnhancementUITests: XCTestCase {
       start.press(forDuration: 0.05, thenDragTo: end)
     }
     XCTAssertTrue(button.waitForExistence(timeout: 5))
-    XCTAssertTrue(button.isHittable)
+    XCTAssertTrue(isVisibleAndHittable(button, in: app))
   }
   private func tapVisible(_ button: XCUIElement, _ app: XCUIApplication, at point: CGVector? = nil) {
     reveal(button, in: app)
@@ -257,14 +262,20 @@ final class WebsiteEnhancementUITests: XCTestCase {
     func savePreset(appending text: String) {
       name.tap()
       name.typeText(text + "\n")
-      let save = app.buttons["preset-save"]
       let form = app.collectionViews.containing(.textField, identifier: "preset-name").firstMatch
+      let save = form.buttons["preset-save"]
       for _ in 0..<3 {
-        if save.wait(for: \.isHittable, toEqual: true, timeout: 1) { break }
+        if isVisibleAndHittable(save, in: app) { break }
         XCTAssertTrue(form.waitForExistence(timeout: 2))
         form.swipeUp()
       }
-      XCTAssertTrue(save.wait(for: \.isHittable, toEqual: true, timeout: 5))
+      let deadline = Date().addingTimeInterval(5)
+      while Date() < deadline && !isVisibleAndHittable(save, in: app) {
+        Thread.sleep(forTimeInterval: 0.1)
+      }
+      let ready = isVisibleAndHittable(save, in: app)
+      XCTAssertTrue(ready, app.debugDescription)
+      guard ready else { return }
       save.tap()
     }
     savePreset(appending: "Paris QA")
