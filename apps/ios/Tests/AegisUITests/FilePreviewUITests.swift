@@ -20,7 +20,9 @@ import XCTest
         let more = app.buttons["browser-more"]
         XCTAssertTrue(more.waitForExistence(timeout: 12))
         more.tap()
-        let open = app.buttons["open-local-file"]
+        let open = app.buttons.matching(
+            NSPredicate(format: "identifier == %@ OR label == %@", "open-local-file", "Open file")
+        ).firstMatch
         XCTAssertTrue(open.waitForExistence(timeout: 5))
         open.tap()
         let picker = app.descendants(matching: .any).matching(NSPredicate(format: "label IN %@", ["Browse", "Recents", "Cancel", "浏览", "最近项目", "取消"])).firstMatch

@@ -1,5 +1,6 @@
 import AegisPolicyKit
 import Combine
+import CoreLocation
 import Foundation
 import Network
 import UIKit
@@ -430,6 +431,8 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     public func webView(_ webView: WKWebView, requestGeolocationPermissionFor origin: WKSecurityOrigin,
                         initiatedByFrame frame: WKFrameInfo, decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void) {
         guard !isDisposed, webView === loadedWebView, webView !== protectedRealm else { decisionHandler(.deny); return }
+        let status = CLLocationManager().authorizationStatus
+        guard status != .denied, status != .restricted else { decisionHandler(.deny); return }
         let frameOrigin = frame.securityOrigin
         decisionHandler(siteLocationDecision(
             top: liveCommittedDocumentURL,

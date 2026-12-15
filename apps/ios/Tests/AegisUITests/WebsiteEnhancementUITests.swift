@@ -25,8 +25,21 @@ final class WebsiteEnhancementUITests: XCTestCase {
   }
   private func open(_ name: String, _ app: XCUIApplication) {
     if !app.buttons[name].isHittable { app.buttons["browser-more"].tap() }
-    XCTAssertTrue(app.buttons[name].waitForExistence(timeout: 5))
-    app.buttons[name].tap()
+    let button = name == "profile-menu"
+      ? app.buttons.matching(NSPredicate(format: "identifier == %@ OR label == %@", name, "普通")).firstMatch
+      : app.buttons[name]
+    XCTAssertTrue(button.waitForExistence(timeout: 5))
+    button.tap()
+  }
+  private func selectFollowDevice(_ app: XCUIApplication) {
+    let follow = app.buttons["跟随设备"]
+    let paris = app.buttons["巴黎"]
+    if !follow.wait(for: \.isHittable, toEqual: true, timeout: 1) {
+      XCTAssertTrue(paris.wait(for: \.isHittable, toEqual: true, timeout: 5))
+      paris.swipeDown()
+    }
+    XCTAssertTrue(follow.wait(for: \.isHittable, toEqual: true, timeout: 5))
+    follow.tap()
   }
   private func reveal(_ button: XCUIElement, in app: XCUIApplication) {
     for _ in 0..<6 {
@@ -144,7 +157,7 @@ final class WebsiteEnhancementUITests: XCTestCase {
     XCTAssertTrue(city.label.contains("巴黎") || (city.value as? String)?.contains("巴黎") == true)
     capture("普通网站选择巴黎")
     city.tap()
-    app.buttons["跟随设备"].tap()
+    selectFollowDevice(app)
     app.buttons["website-done"].tap()
     open("profile-menu", app)
     app.buttons["私密"].tap()
@@ -228,14 +241,23 @@ final class WebsiteEnhancementUITests: XCTestCase {
     app.buttons["site-environment-presets"].tap()
     app.buttons["preset-add"].tap()
     let name = app.textFields["preset-name"]
-    name.tap()
-    name.typeText("Paris QA")
-    tapVisible(app.buttons["preset-save"], app)
+    func savePreset(appending text: String) {
+      name.tap()
+      name.typeText(text + "\n")
+      let save = app.buttons["preset-save"]
+      let form = app.collectionViews.containing(.textField, identifier: "preset-name").firstMatch
+      for _ in 0..<3 {
+        if save.wait(for: \.isHittable, toEqual: true, timeout: 1) { break }
+        XCTAssertTrue(form.waitForExistence(timeout: 2))
+        form.swipeUp()
+      }
+      XCTAssertTrue(save.wait(for: \.isHittable, toEqual: true, timeout: 5))
+      save.tap()
+    }
+    savePreset(appending: "Paris QA")
     XCTAssertTrue(app.staticTexts["Paris QA"].waitForExistence(timeout: 4))
     rowButton("preset-edit-").tap()
-    name.tap()
-    name.typeText(" 2")
-    tapVisible(app.buttons["preset-save"], app)
+    savePreset(appending: " 2")
     XCTAssertTrue(app.staticTexts["Paris QA 2"].waitForExistence(timeout: 4))
     capture("编辑后的自定义预设")
     app.buttons["应用到本站"].tap()
@@ -261,7 +283,7 @@ final class WebsiteEnhancementUITests: XCTestCase {
     let picker = app.buttons["site-environment"]
     picker.tap()
     XCTAssertFalse(app.buttons["Paris QA 2"].exists)
-    app.buttons["跟随设备"].tap()
+    selectFollowDevice(app)
     XCTAssertTrue(summary().contains("设备时区"))
   }
 
