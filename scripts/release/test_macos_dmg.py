@@ -14,7 +14,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, Mock, patch
 
 import importlib.util
 spec = importlib.util.spec_from_file_location('macos_dmg', Path(__file__).with_name('macos-dmg.py'))
@@ -41,6 +41,26 @@ def environment(**extra):
 
 
 class MacosDmgTests(unittest.TestCase):
+    def test_local_media_uses_ad_hoc_signing_executor(self):
+        script = ROOT / 'apps/browser/scripts/build-mac-local-media.sh'
+        program = script.read_text().split("<<'PY'\n", 1)[1].split('\nPY', 1)[0]
+        app = ROOT / 'Fixture.app'
+        info = {'AegisProductVersion': '1', 'AegisProductVersionLabel': 'Local'}
+        versions = {'product_version': lambda _: ('1', 'Local')}
+        delivery = {key: Mock() for key in ('sign_plan', 'xray_provenance_verifier', 'run_sign_commands')}
+        with (patch('sys.argv', ['-', str(app), str(ROOT)]),
+              patch('runpy.run_path', side_effect=[versions, delivery]),
+              patch.object(Path, 'read_text', return_value='fixture'),
+              patch.object(Path, 'read_bytes', return_value=plistlib.dumps(info)),
+              patch.object(subprocess, 'run') as run):
+            exec(compile(program, str(script), 'exec'), {})
+        delivery['sign_plan'].assert_called_once_with(app, '-')
+        delivery['xray_provenance_verifier'].assert_called_once_with({'signing_mode': 'ad-hoc'})
+        delivery['run_sign_commands'].assert_called_once_with(
+            app, delivery['sign_plan'].return_value, ANY, product_root=ROOT, allow_presigned=True,
+            signed_provenance_verifier=delivery['xray_provenance_verifier'].return_value)
+        run.assert_called_once_with(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(app)], check=True)
+
     @unittest.skipUnless(platform.system() == 'Darwin', '需要 macOS 系统签名工具')
     def test_reads_real_codesign_entitlements_as_plist(self):
         with tempfile.TemporaryDirectory() as directory:

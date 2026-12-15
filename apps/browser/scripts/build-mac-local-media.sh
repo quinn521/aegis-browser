@@ -55,9 +55,12 @@ if read_version(header.read_text()) != expected or actual != expected:
     raise SystemExit(f'版本不匹配，产品仓库为 {expected}，编译产物为 {actual}')
 
 # 复用项目的嵌套签名顺序，全程只使用本机临时身份。
-sign_plan = runpy.run_path(str(repo / 'scripts/release/macos-dmg.py'))['sign_plan']
-for command in sign_plan(app, '-'):
-    subprocess.run(command, check=True)
+delivery = runpy.run_path(str(repo / 'scripts/release/macos-dmg.py'))
+verifier = delivery['xray_provenance_verifier']({'signing_mode': 'ad-hoc'})
+delivery['run_sign_commands'](
+    app, delivery['sign_plan'](app, '-'), lambda command: subprocess.run(command, check=True),
+    product_root=repo, allow_presigned=True, signed_provenance_verifier=verifier,
+)
 subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(app)], check=True)
 print(f'{actual[1]} 本机临时签名验证通过：{app}')
 PY
