@@ -1,15 +1,15 @@
-From 856e4f88ce46794f4c4be8517c48b8c814948969 Mon Sep 17 00:00:00 2001
+From d348cad48c25009cad5bf322c4f71c069ac05c96 Mon Sep 17 00:00:00 2001
 From: Quinn <coderquinn@gmail.com>
 Date: Wed, 16 Dec 2026 00:36:21 +0800
 Subject: [PATCH] Keep local mode recovery available during account checks on
  macOS
 
 ---
- .../browser/resources/aegis/account_proxy.js  | 43 ++++++++++++++-----
- 1 file changed, 33 insertions(+), 10 deletions(-)
+ .../browser/resources/aegis/account_proxy.js  | 70 +++++++++++++++----
+ 1 file changed, 56 insertions(+), 14 deletions(-)
 
 diff --git a/chrome/browser/resources/aegis/account_proxy.js b/chrome/browser/resources/aegis/account_proxy.js
-index 4c0625936a915947db9c4f8448a3eb3e4f3e77eb..120cc5d97021e698f022c40f3bd63de66d63895f 100644
+index 4c0625936a915947db9c4f8448a3eb3e4f3e77eb..9b011b9e4196034df9c9b5aedc535aeeec589107 100644
 --- a/chrome/browser/resources/aegis/account_proxy.js
 +++ b/chrome/browser/resources/aegis/account_proxy.js
 @@ -158,7 +158,8 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
@@ -22,7 +22,16 @@ index 4c0625936a915947db9c4f8448a3eb3e4f3e77eb..120cc5d97021e698f022c40f3bd63de6
    modeLabel.textContent = t("网站加速模式", "Website acceleration mode");
    switchManual.textContent = t("切回手动", "Switch to Manual");
    if (regionLabel && regionSelect) {
-@@ -375,13 +376,12 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+@@ -196,6 +197,8 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+   let timer;
+   let sequence = 0;
+   let panelEnabled = false;
++  let pendingLocal = 0;
++  let refreshQueued = false;
+   let localFileError = "";
+ 
+   function regionName(region) {
+@@ -375,13 +378,12 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
    }
  
    function paint(state) {
@@ -38,12 +47,26 @@ index 4c0625936a915947db9c4f8448a3eb3e4f3e77eb..120cc5d97021e698f022c40f3bd63de6
        modes.replaceChildren(...expectedOptions);
      }
      const mode = (state.mode === "global" && globalAdmitted) || state.mode === "auto"
-@@ -485,11 +485,11 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
-   async function update(change = {}) {
+@@ -482,14 +484,24 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+     );
+   }
+ 
+-  async function update(change = {}) {
++  async function update(change = {}, initial = false) {
      clearTimeout(timer);
++    if (signal.aborted || !panelEnabled || document.hidden) {
++      sequence++;
++      return;
++    }
++    const priority = initial || Object.keys(change).length > 0;
++    // 首次读取决定设置页何时可用。会话核验和轮询须等它及本地写入完成后再重读。
++    if (!priority && pendingLocal) {
++      refreshQueued = true;
++      return;
++    }
      const seq = ++sequence;
 -    if (!panelEnabled || document.hidden) return;
-+    if (signal.aborted || !panelEnabled || document.hidden) return;
++    if (priority) pendingLocal++;
      try {
        const state = await call("websiteAcceleration", change);
        if (seq !== sequence) return;
@@ -52,38 +75,81 @@ index 4c0625936a915947db9c4f8448a3eb3e4f3e77eb..120cc5d97021e698f022c40f3bd63de6
        panel.hidden = false;
        const text = paint(state);
        if (status.textContent !== text) status.textContent = text;
-@@ -571,12 +571,13 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+@@ -504,6 +516,11 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+         "Website acceleration status is unavailable. Retrying shortly.",
+       );
+       timer = setTimeout(update, 5000);
++    } finally {
++      if (priority && --pendingLocal === 0 && refreshQueued) {
++        refreshQueued = false;
++        void update();
++      }
+     }
+   }
+ 
+@@ -569,14 +586,17 @@ export function websiteAccelerationPanel(root, signal, call, zh) {
+     };
+   }
    return (enabled) => {
++    const initial = !panelEnabled;
      panelEnabled = Boolean(enabled);
      if (!panelEnabled) {
 +      sequence++;
        clearTimeout(timer);
++      refreshQueued = false;
        panel.hidden = true;
        return;
      }
      panel.hidden = false;
 -    void update();
-+    return update();
++    return update({}, initial);
    };
  }
  
-@@ -679,7 +680,14 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
+@@ -679,7 +699,13 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
    const show = hasProxyNodes
      ? proxyPanel(root, signal, call, zh, () => recheckSession(2000))
      : () => {};
 -  const showWebsiteAccel = websiteAccelerationPanel(root, signal, call, zh);
 +  const setWebsiteAccel = websiteAccelerationPanel(root, signal, call, zh);
 +  let localEnabled = false;
-+  function showWebsiteAccel(enabled) {
-+    // 门户回包不能用重复读取覆盖仍在进行的本地模式切换。
-+    if (signedOutWebsiteAccel && enabled && localEnabled) return;
++  function showWebsiteAccel(enabled, sessionChanged = false) {
++    if (signedOutWebsiteAccel && enabled && localEnabled && !sessionChanged) return;
 +    localEnabled = enabled;
 +    return setWebsiteAccel(enabled);
 +  }
  
    const setSignedOutCopy = (proxyControls) => {
      if (!signedOut) return;
-@@ -866,14 +874,19 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
+@@ -779,7 +805,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
+     root.hidden = Boolean(setSigninRequired && !signedOutWebsiteAccel);
+     summary.hidden = true;
+     if (signedOut) signedOut.hidden = false;
+-    showWebsiteAccel(signedOutWebsiteAccel);
++    showWebsiteAccel(signedOutWebsiteAccel, true);
+   }
+ 
+   function schedule(delay) {
+@@ -839,7 +865,8 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
+     try {
+       const user = await call("session");
+       if (request !== revision) return;
+-      if (user.id !== account) clear();
++      const changed = user.id !== account;
++      if (changed) clear();
+       verified = true;
+       setSigninRequired?.(false);
+       root.hidden = false;
+@@ -850,7 +877,7 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
+       setQuota(undefined, true);
+       if (accountActions) accountActions.hidden = proxyControls;
+       show(proxyControls ? user : null);
+-      showWebsiteAccel(Boolean(user.websiteAcceleration));
++      showWebsiteAccel(Boolean(user.websiteAcceleration), changed);
+       const subscription = await call("subscription", { account });
+       if (request !== revision) return;
+       const { active, status, details } = planDetails(subscription, zh);
+@@ -866,14 +893,19 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
          // A subscription response can lose its account binding after a valid session.
          // Confirm the new session before showing the sign-in action.
          clear();
@@ -105,7 +171,7 @@ index 4c0625936a915947db9c4f8448a3eb3e4f3e77eb..120cc5d97021e698f022c40f3bd63de6
          planStatus.textContent = "";
          plan.textContent = verified
            ? text(
-@@ -905,6 +918,16 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
+@@ -905,6 +937,16 @@ export function initializeAccountQuotaCard(root, signal, call, language = "zh-CN
      clearTimeout(timer);
    }, {once: true});
    document.addEventListener("visibilitychange", () => recheckSession(0), {signal});

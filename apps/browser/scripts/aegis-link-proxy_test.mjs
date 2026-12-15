@@ -790,12 +790,15 @@ async function replayAndroidResources() {
   });
   const cwd = mkdtempSync(join(tmpdir(), "aegis-webui-"));
   try {
+    const env = Object.fromEntries(Object.entries(process.env)
+      .filter(([key]) => !/^GIT_/i.test(key)));
+    execFileSync("git", ["init", "-q"], { cwd, env });
     const dir = "chrome/browser/resources/aegis";
     // 分批传入，避免在 Windows 上超过进程命令行长度限制。
     for (let i = 0; i < files.length; i += 32) {
       execFileSync("git", ["apply", "--whitespace=nowarn",
         "--include=" + dir + "/aegis.html", "--include=" + dir + "/account_proxy.js",
-        "--", ...files.slice(i, i + 32)], { cwd });
+        "--", ...files.slice(i, i + 32)], { cwd, env });
     }
     const module = await import(pathToFileURL(join(cwd, dir, "account_proxy.js")));
     return {
@@ -966,6 +969,106 @@ test("Android 与 macOS 在门户响应前和失败后均可恢复本地模式",
       });
     }
   }
+});
+
+test("macOS 会话过期后立即重读本地状态，撤销 Ready 和 GCSA 并显示恢复入口", async t => {
+  const desktop = desktopSettings();
+  const { root, fields, lifecycle } = accountFixture(t, desktop.html, "MacIntel");
+  root.parentElement = { inert: true };
+  const session = Promise.withResolvers();
+  const calls = [];
+  await desktop.initialize(root, lifecycle.signal, async action => {
+    if (action === "session") return session.promise;
+    calls.push(action);
+    return calls.length === 1
+      ? { mode: "auto", status: "ready", gcsaRules: { available: true, enabled: true } }
+      : { mode: "auto", status: "signed_out", offerSwitchToManual: true };
+  }, "zh-CN", () => {});
+  const status = fields.get("accelState");
+  const gcsa = fields.get("ruleGcsaEnabled");
+  const manual = fields.get("accelSwitchManual");
+  assert.equal(status.dataset.state, "ready");
+  assert.equal(gcsa.disabled, false);
+  assert.equal(manual.hidden, true);
+  session.reject("signin");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["websiteAcceleration", "websiteAcceleration"]);
+  assert.equal(status.dataset.state, "error");
+  assert.match(status.textContent, /请登录/);
+  assert.equal(gcsa.disabled, true);
+  assert.equal(gcsa.checked, false);
+  assert.equal(manual.hidden, false);
+  assert.equal(root.hidden, false);
+});
+
+test("macOS 切换模式期间确认退出，写入结束后才读取退出状态", async t => {
+  const desktop = desktopSettings();
+  const { root, fields, lifecycle } = accountFixture(t, desktop.html, "MacIntel");
+  root.parentElement = { inert: true };
+  const session = Promise.withResolvers();
+  const mutation = Promise.withResolvers();
+  const inputs = [];
+  const signin = [];
+  await desktop.initialize(root, lifecycle.signal, async (action, input) => {
+    if (action === "session") return session.promise;
+    inputs.push(input);
+    if (input.mode) return mutation.promise;
+    return inputs.length === 1 ? { mode: "manual" } :
+      { mode: "auto", status: "signed_out", offerSwitchToManual: true };
+  }, "zh-CN", required => signin.push(required));
+  const modes = fields.get("accelMode");
+  modes.value = "auto";
+  const write = modes.onchange();
+  session.reject("signin");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(signin, [true]);
+  assert.deepEqual(inputs, [{}, { mode: "auto" }]);
+  mutation.resolve({ mode: "auto", status: "ready" });
+  await write;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(inputs, [{}, { mode: "auto" }, {}]);
+  assert.equal(modes.value, "auto");
+  assert.match(fields.get("accelState").textContent, /请登录/);
+  assert.equal(fields.get("accelSwitchManual").hidden, false);
+});
+
+test("账号卡片主动退出等待本地写入后重读，忽略旧套餐回包", async t => {
+  // 原生设置由外壳处理退出，单独覆盖共享卡片的可选退出按钮。
+  const { root, fields, lifecycle } = accountFixture(t,
+    desktopSettings().html + '<button id="signOut"></button>', "MacIntel");
+  const local = Promise.withResolvers();
+  const subscription = Promise.withResolvers();
+  const mutation = Promise.withResolvers();
+  const calls = [];
+  const ready = initializeAccountQuotaCard(root, lifecycle.signal, async (action, input) => {
+    calls.push(action);
+    if (action === "session") return { id: "a", email: "a@example.test",
+      websiteAcceleration: true, proxyControls: false };
+    if (action === "subscription") return subscription.promise;
+    if (action === "logout") return true;
+    if (input.switchToManual) return mutation.promise;
+    if (calls.length === 1) return local.promise;
+    return calls.includes("logout") ? { mode: "manual" } :
+      { mode: "auto", status: "unavailable", offerSwitchToManual: true };
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["websiteAcceleration", "session", "subscription"]);
+  local.resolve({ mode: "auto", status: "signed_out", offerSwitchToManual: true });
+  await ready;
+  assert.equal(calls.at(-1), "websiteAcceleration");
+  assert.equal(fields.get("accelSwitchManual").hidden, false);
+  const write = fields.get("accelSwitchManual").onclick();
+  await fields.get("signOut").onclick();
+  assert.equal(calls.at(-1), "logout");
+  mutation.resolve({ mode: "manual" });
+  await write;
+  subscription.resolve({ plan: "stale" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls.slice(3), ["websiteAcceleration", "websiteAcceleration",
+    "logout", "websiteAcceleration"]);
+  assert.equal(fields.get("identity").textContent, "");
+  assert.equal(fields.get("plan").textContent, "");
+  assert.equal(fields.get("accelMode").value, "manual");
 });
 
 test("macOS 离开设置页后本地和门户回包均不能重新显示内容", async t => {
