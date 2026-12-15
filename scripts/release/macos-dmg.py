@@ -551,6 +551,17 @@ def verify_product_repository(product_root, expected_sha, plan_repository, envir
         ) from error
 
 
+def release_notice_flags(path):
+    component = read_gn_bool_state(path, 'is_component_build')
+    require(component is False, 'Release packaging requires literal is_component_build = false')
+    return {
+        'component_build': component,
+        'component_ffmpeg': read_gn_bool_state(path, 'is_component_ffmpeg'),
+        'official_build': read_gn_bool_state(path, 'is_official_build'),
+        'generate_about_credits': read_gn_bool_state(path, 'generate_about_credits'),
+    }
+
+
 def package(environment, runner=_run):
     plan = normalize(dict(environment, MACOS_OPERATION='package'))
     plan['keychain'] = environment.get('AEGIS_MACOS_SIGNING_KEYCHAIN', '')
@@ -600,10 +611,7 @@ def package_locked(environment, runner, plan):
                   allow_signed_xray=True, signed_provenance_verifier=provenance_verifier,
                   source_binding=product_repository,
                   source_commit=identity['source']['root']['sha'],
-                  component_build=False,
-                  component_ffmpeg=read_gn_bool_state(gn_args_path, 'is_component_ffmpeg'),
-                  official_build=read_gn_bool_state(gn_args_path, 'is_official_build'),
-                  generate_about_credits=read_gn_bool_state(gn_args_path, 'generate_about_credits'))
+                  **release_notice_flags(gn_args_path))
     # Recheck after staging so the app and its notices come from the verified
     # product revision even when the packaging checkout is separate.
     require(verify_app_identity(app, environment) == identity,

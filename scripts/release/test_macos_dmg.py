@@ -520,6 +520,20 @@ class MacosDmgTests(unittest.TestCase):
             self.assertTrue(calls)
             self.assertFalse((app / 'Contents/Resources/AegisThirdPartyNotices.txt').exists())
 
+    def test_candidate_requires_literal_non_component_app_args(self):
+        for mode in ('!false', 'true', None):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                app, env, report, calls, runner = self.package_fixture(root)
+                args = 'is_official_build = false\n'
+                if mode:
+                    args += f'is_component_build = {mode}\n'
+                (app.parent / 'args.gn').write_text(args)
+                with self.fake_verifier(report), self.assertRaisesRegex(ValueError, 'is_component_build'):
+                    dmg.package(env, runner=runner)
+                self.assertEqual(calls, [])
+                self.assertFalse(list(root.rglob('AegisThirdPartyNotices.txt')))
+
     def test_staged_notices_come_from_the_verified_product_checkout(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

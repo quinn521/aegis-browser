@@ -355,6 +355,35 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 notices.install_macos(app)
             self.assertEqual(sorted(p.name for p in outside.iterdir()), ["marker"])
 
+    def test_local_cli_checks_product_codec_disclosure_before_install(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = root / "Diagnostic.app"
+            app.mkdir()
+            preset = root / notices.MAC_RELEASE_GN
+            preset.parent.mkdir(parents=True)
+            args = root / "args.gn"
+            args.write_text("is_component_build = true\nis_official_build = false\n")
+            argv = ["install-macos", "--source-dirty", "--gn-args", str(args), str(app)]
+            resources = app / "Contents/Resources"
+            # Keep the generated notice current while varying only the product release GN.
+            read = notices.read
+
+            def read_product(product, relative):
+                return read(root if relative == notices.MAC_RELEASE_GN else product, relative)
+
+            with patch.object(notices, "read", side_effect=read_product):
+                # Codec assignments from db84d72c.
+                preset.write_text('proprietary_codecs = false\nffmpeg_branding = "Chromium"\n')
+                with self.assertRaisesRegex(ValueError, "FFmpeg disclosure: proprietary_codecs"):
+                    notices.main(argv)
+                self.assertFalse((resources / "AegisThirdPartyNotices.txt").exists())
+                self.assertFalse((resources / "AegisLibtorrentRouteSource.txt").exists())
+                preset.write_bytes(read(notices.ROOT, notices.MAC_RELEASE_GN))
+                notices.main(argv)
+                installed = (resources / "AegisThirdPartyNotices.txt").read_text()
+                self.assertIn("FFmpeg linking mode: component build", installed)
+
     def test_bundled_macos_core_requires_matching_sources_and_includes_runtime_notices(self):
         with tempfile.TemporaryDirectory() as temp:
             app = Path(temp) / "Aegis.app"

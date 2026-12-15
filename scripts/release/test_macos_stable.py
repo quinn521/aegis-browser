@@ -185,6 +185,12 @@ class StableChannelTests(unittest.TestCase):
                   patch.object(pkg, 'notarize'), patch.object(pkg.packager, 'sign_plan', side_effect=sign_plan) as sign,
                   patch.object(pkg.packager, 'verify_product_repository', side_effect=make_binding)):
                 dmg, _ = pkg.stage_package(root, root / 'output', root, public_key, VERSION)
+                preset = root / 'apps/browser/args/aegis-release.gn'
+                preset.parent.mkdir(parents=True)
+                preset.write_text((pkg.ROOT / 'apps/browser/args/aegis-release.gn').read_text().replace(
+                    'is_component_build = false', 'is_component_build = !false'))
+                with patch.object(pkg, 'ROOT', root), self.assertRaisesRegex(ValueError, 'is_component_build'):
+                    pkg.stage_package(root, root / 'ambiguous', root, public_key, VERSION)
                 self.assertEqual(dmg.read_bytes(), b'dmg')
                 sign.assert_called_once()
                 for label, checkout_head, checkout_status in (
@@ -232,6 +238,12 @@ class StableChannelTests(unittest.TestCase):
                   patch.object(pkg.packager, 'sign_plan', side_effect=sign_plan),
                   patch.object(pkg.packager, 'verify_product_repository', side_effect=make_binding)):
                 dmg = pkg.stage_ad_hoc(root, root / 'output', VERSION)
+                preset = root / 'apps/browser/args/aegis-release.gn'
+                preset.parent.mkdir(parents=True)
+                preset.write_text((pkg.ROOT / 'apps/browser/args/aegis-release.gn').read_text().replace(
+                    'is_component_build = false', 'is_component_build = !false'))
+                with patch.object(pkg, 'ROOT', root), self.assertRaisesRegex(ValueError, 'is_component_build'):
+                    pkg.stage_ad_hoc(root, root / 'ambiguous', VERSION)
             self.assertEqual(dmg.read_bytes(), b'ad-hoc')
             receipt = json.loads((root / 'output/ad-hoc.json').read_text())
             self.assertEqual(receipt['identity'], '-')

@@ -210,10 +210,7 @@ def stage_package(inputs, output, distribution, public_key, version):
             staged, ROOT,
             source_binding=source_binding,
             source_commit=os.environ['GITHUB_SHA'],
-            component_build=False,
-            component_ffmpeg=packager.read_gn_bool_state(release_args, 'is_component_ffmpeg'),
-            official_build=packager.read_gn_bool_state(release_args, 'is_official_build'),
-            generate_about_credits=packager.read_gn_bool_state(release_args, 'generate_about_credits'),
+            **packager.release_notice_flags(release_args),
         )
         sparkle.embed(staged, distribution, public_key, None)
         info = plistlib.loads((staged / 'Contents/Info.plist').read_bytes())
@@ -274,10 +271,7 @@ def stage_ad_hoc(inputs, output, version):
             staged, ROOT,
             source_binding=source_binding,
             source_commit=os.environ['GITHUB_SHA'],
-            component_build=False,
-            component_ffmpeg=packager.read_gn_bool_state(release_args, 'is_component_ffmpeg'),
-            official_build=packager.read_gn_bool_state(release_args, 'is_official_build'),
-            generate_about_credits=packager.read_gn_bool_state(release_args, 'generate_about_credits'),
+            **packager.release_notice_flags(release_args),
         )
         sparkle.stamp_app(staged)
         info = plistlib.loads((staged / 'Contents/Info.plist').read_bytes())

@@ -1307,7 +1307,7 @@ def install_macos(
         expected = macos_ffmpeg_section(ROOT).encode().removeprefix(delimiter).rstrip()
         if sections != [expected]:
             raise ValueError("Product checkout macOS notices are missing required FFmpeg LGPL v2.1 disclosures")
-        validate_macos_codec_preset(root)
+    validate_macos_codec_preset(root)
     contents = base
     if has_xray:
         runtime_root = root
