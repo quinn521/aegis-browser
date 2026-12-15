@@ -27,9 +27,11 @@ from third_party_notices import (
     discover_framework_xray_helpers,
     install_macos,
     read as read_notice_input,
+    read_gn_bool_state,
     seal_framework_xray_manifest,
     verify_framework_xray_codesign,
     verify_framework_xray_helper,
+    verify_github_actions_checkout_repository,
 )
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from apple_provisioning import verified_profile
@@ -528,6 +530,38 @@ def app_build_lock(app, environment):
         lock.rmdir()
 
 
+def verify_product_repository(product_root, expected_sha, plan_repository, environment, *, allow_unverified=False):
+    if environment.get('MACOS_PRODUCT_REPOSITORY'):
+        raise DeliveryError(
+            'MACOS_PRODUCT_REPOSITORY is not supported; package from the product commit workflow checkout instead'
+        )
+    require(plan_repository in ALLOWED_REPOSITORIES,
+            'macOS product repository is limited to the fork and upstream repository')
+    wrapper_root = Path(__file__).resolve().parents[2].resolve()
+    try:
+        return verify_github_actions_checkout_repository(
+            product_root, expected_sha, plan_repository, environment,
+            expected_root=wrapper_root, runner=subprocess.run,
+        )
+    except ValueError as error:
+        if allow_unverified:
+            return None
+        raise DeliveryError(
+            f'Verified GitHub Actions same-checkout repository binding is required: {error}'
+        ) from error
+
+
+def release_notice_flags(path):
+    component = read_gn_bool_state(path, 'is_component_build')
+    require(component is False, 'Release packaging requires literal is_component_build = false')
+    return {
+        'component_build': component,
+        'component_ffmpeg': read_gn_bool_state(path, 'is_component_ffmpeg'),
+        'official_build': read_gn_bool_state(path, 'is_official_build'),
+        'generate_about_credits': read_gn_bool_state(path, 'generate_about_credits'),
+    }
+
+
 def package(environment, runner=_run):
     plan = normalize(dict(environment, MACOS_OPERATION='package'))
     plan['keychain'] = environment.get('AEGIS_MACOS_SIGNING_KEYCHAIN', '')
@@ -562,8 +596,22 @@ def package_locked(environment, runner, plan):
         shutil.copytree(app, staged_app, symlinks=True)
     fingerprint = environment.get('AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT') if plan['signing_mode'] == 'developer-id' else None
     provenance_verifier = xray_provenance_verifier(plan, fingerprint)
-    install_macos(staged_app, product_checkout(environment), verified_product=True,
-                  allow_signed_xray=True, signed_provenance_verifier=provenance_verifier)
+    product_root = product_checkout(environment)
+    allow_unverified = plan['signing_mode'] == 'ad-hoc' and not plan['notarization_signing']
+    product_repository = verify_product_repository(
+        product_root, identity['source']['root']['sha'], plan['repository'], environment,
+        allow_unverified=allow_unverified,
+    )
+    gn_args_path = app.parent / 'args.gn'
+    require(not gn_args_path.is_symlink(), 'App args.gn must not be a symlink')
+    if not gn_args_path.exists():
+        gn_args_path = product_root / 'apps/browser/args/aegis-release.gn'
+        require(not gn_args_path.is_symlink(), 'Product release args.gn must not be a symlink')
+    install_macos(staged_app, product_root, verified_product=True,
+                  allow_signed_xray=True, signed_provenance_verifier=provenance_verifier,
+                  source_binding=product_repository,
+                  source_commit=identity['source']['root']['sha'],
+                  **release_notice_flags(gn_args_path))
     # Recheck after staging so the app and its notices come from the verified
     # product revision even when the packaging checkout is separate.
     require(verify_app_identity(app, environment) == identity,

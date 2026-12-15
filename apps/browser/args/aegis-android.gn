@@ -10,6 +10,9 @@ target_cpu = "arm64"
 is_debug = false
 is_component_build = false
 is_official_build = false
+# 非 official 构建默认只嵌入 Chromium 的示例 chrome://credits 页面。
+# 发行的 APK/AAB 必须带上真实的第三方许可（含 FFmpeg 的 LGPL 声明），故显式生成。
+generate_about_credits = true
 symbol_level = 0
 blink_symbol_level = 0
 v8_symbol_level = 0
