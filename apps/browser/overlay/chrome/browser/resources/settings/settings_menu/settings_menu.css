@@ -15,7 +15,7 @@
 :host {
   box-sizing: border-box;
   display: block;
-  padding-bottom: 5px; /* Prevents focus outlines from being cropped. */
+  padding-bottom: 5px;
   padding-top: 8px;
 }
 
@@ -23,8 +23,8 @@
   --cr-nav-menu-item-content-height: 20px;
   line-height: var(--cr-nav-menu-item-content-height);
   padding-block: 14px;
-  padding-inline-end: 16px;
-  padding-inline-start: 8px;
+  padding-inline-end: 24px;
+  padding-inline-start: 16px;
 
   /* Colors */
   --cr-nav-menu-item-background-color-selected: var(--color-settings-nav-menu-item-background);
@@ -34,35 +34,38 @@
   --cr-nav-menu-item-icon-color-selected: var(--color-settings-nav-menu-item-foreground-selected);
 }
 
-/* 选中项沿用主题底色。左右留白计入原有图标缩进，键盘焦点画在行内。 */
+/* 选中背景与点击区域共用圆角，两侧留白在左右书写方向下保持对称。 */
 #menu .cr-nav-menu-item {
+  border-radius: 12px;
   margin-inline: 8px;
-  border-radius: 6px;
-}
-
-.cr-nav-menu-item {
   padding-inline-start: 16px;
 }
 
-#menu .cr-nav-menu-item:focus:not(:focus-visible) {
+#menu .cr-nav-menu-item[selected] {
+  font-weight: 600;
+}
+
+#menu .cr-nav-menu-item:focus {
   outline: none;
 }
 
-#menu .cr-nav-menu-item:focus-visible {
-  outline: 2px solid var(--cr-focus-outline-color);
-  outline-offset: -2px;
+/* 键盘移动使用行底色提示位置，路由选中态仍由菜单组件管理。 */
+#menu .cr-nav-menu-item:focus-visible:not([selected]) {
+  background-color: var(--cr-nav-menu-item-background-color-hover);
 }
 
-#menu .cr-nav-menu-item[selected]:focus-visible {
-  outline-color: currentColor;
+:host([collapsed]) #menu .cr-nav-menu-item {
+  margin-inline: 4px;
+  padding-inline-start: 12px;
 }
 
-.cr-nav-menu-item img {
-  flex-shrink: 0;
-  margin-inline-end: 20px;
+@media (forced-colors: active) {
+  #menu .cr-nav-menu-item:focus-visible .menu-label {
+    text-decoration: underline;
+  }
 }
 
-:host-context([settings-refresh-2026]) .cr-nav-menu-item :is(cr-icon, img) {
+:host-context([settings-refresh-2026]) .cr-nav-menu-item cr-icon {
   height: var(--cr-nav-menu-item-content-height);
   width: var(--cr-nav-menu-item-content-height);
   margin-inline-end: 16px;

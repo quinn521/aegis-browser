@@ -17,6 +17,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 ENHANCEMENTS = "apps/browser/overlay/chrome/browser/resources/aegis/enhancements_shared/vendor"
+FILE_VIEWER = "apps/browser/overlay/chrome/browser/resources/aegis/file_viewer/vendor"
+FILE_VIEWER_NOTICES = ["NOTICE.txt", "Mammoth-LICENSE.txt", "SheetJS-LICENSE.txt"]
 LOCAL_AI = "apps/browser/overlay/chrome/browser/resources/aegis_agent/local_ai"
 RULES = "apps/ios/BrowserKit/Resources"
 SDK = "scripts/licenses/sdk-licenses"
@@ -44,6 +46,8 @@ MAC_CORE_REQUIRED_FLAGS = (
     "localSocks5NoAuth",
 )
 GPLV3 = "scripts/licenses/geosite/xtls-gpl-3.0.txt"
+MEDIA_LICENSES = "scripts/licenses/media"
+FFMPEG_LGPL = f"{MEDIA_LICENSES}/ffmpeg-lgpl-2.1.txt"
 GO_COMPANION_LICENSES = {
     "github.com/juju/ratelimit": (
         "GNU GPL v3 (accompanies the LGPLv3 under section 4(b))", GPLV3),
@@ -55,6 +59,491 @@ IOS_OUTPUT = "apps/ios/AegisApp/ThirdPartyNotices.txt"
 MAC_OUTPUT = "apps/browser/MACOS_THIRD_PARTY_NOTICES.txt"
 JS_LICENSES = ["markdown-it-LICENSE", "DOMPurify-LICENSE", "task-lists-LICENSE",
                "acorn-LICENSE", "highlight-LICENSE"]
+SOURCE_REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
+COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+GITHUB_REMOTE_RE = re.compile(
+    r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+    r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}?)(?:\.git)?/?$"
+)
+MAC_RELEASE_GN = "apps/browser/args/aegis-release.gn"
+PROVENANCE_HEADER_LINE = "Build source and FFmpeg LGPL v2.1 Section 6 provenance"
+FORBIDDEN_BASE_PROVENANCE_MARKERS = (
+    b"\n" + PROVENANCE_HEADER_LINE.encode("ascii") + b"\n",
+    b"\nWritten offer (LGPL v2.1 Section 6(c)):",
+    b"\nPinned source snapshot:",
+    b"\nProduct repository:",
+)
+_SOURCE_BINDING_TOKEN = object()
+_GN_TOKEN_RE = re.compile(
+    r'""|[{}()\[\],.;]|==|!=|<=|>=|\+=|-=|&&|\|\||[=!<>+\-*/]|[A-Za-z_][A-Za-z0-9_]*|[0-9]+|\S'
+)
+_GN_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def validate_source_repository(repository):
+    if (
+        not isinstance(repository, str)
+        or not SOURCE_REPO_RE.fullmatch(repository)
+        or ".." in repository
+        or repository.split("/", 1)[1] in (".", "..")
+    ):
+        raise ValueError("Invalid source repository slug")
+    return repository
+
+
+def validate_source_commit(commit):
+    if not isinstance(commit, str) or not COMMIT_SHA_RE.fullmatch(commit):
+        raise ValueError("Invalid source commit SHA")
+    return commit
+
+
+def parse_github_remote_repository(url):
+    if not isinstance(url, str):
+        return None
+    match = GITHUB_REMOTE_RE.fullmatch(url.strip())
+    if not match:
+        return None
+    try:
+        return validate_source_repository(match.group(1))
+    except ValueError:
+        return None
+
+
+def _sanitized_git_env():
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": "/nonexistent",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+
+def read_local_origin_repository(checkout_root, *, runner=subprocess.run):
+    """Read remote.origin.url strictly from the checkout's local git config without URL rewrites."""
+    try:
+        url = runner(
+            ["git", "-C", str(checkout_root), "config", "--local", "--get", "remote.origin.url"],
+            capture_output=True, text=True, check=True, timeout=30, env=_sanitized_git_env(),
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_github_remote_repository(url)
+
+
+def _verify_checkout_state(resolved_checkout, commit_sha, repository, *, require_clean=False, runner=subprocess.run):
+    """Verify worktree root, HEAD, local remote.origin.url, and optional clean status."""
+    sanitized_env = _sanitized_git_env()
+    try:
+        toplevel = runner(
+            ["git", "-C", str(resolved_checkout), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=True, timeout=30, env=sanitized_env,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("Failed to read checkout Git worktree top-level directory") from error
+    if not toplevel or Path(toplevel).resolve() != resolved_checkout:
+        raise ValueError("Checkout path must be the Git worktree top-level directory")
+    try:
+        head_sha = runner(
+            ["git", "-C", str(resolved_checkout), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True, timeout=30, env=sanitized_env,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("Failed to read checkout HEAD SHA") from error
+    if head_sha != commit_sha:
+        raise ValueError("Checkout HEAD does not match the verified product commit")
+    if read_local_origin_repository(resolved_checkout, runner=runner) != repository:
+        raise ValueError("Checkout local remote.origin.url does not match the requested repository")
+    if require_clean:
+        try:
+            status = runner(
+                ["git", "-C", str(resolved_checkout), "status", "--porcelain", "--untracked-files=normal"],
+                capture_output=True, text=True, check=True, timeout=30, env=sanitized_env,
+            ).stdout
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError("Failed to inspect checkout working tree status") from error
+        if status.strip():
+            raise ValueError(
+                "Checkout working tree is dirty; cannot emit a clean-commit snapshot URL or written offer"
+            )
+
+
+class VerifiedSourceBinding:
+    """Opaque proof of a verified GitHub Actions same-checkout repository and commit."""
+
+    __slots__ = ("repository", "commit", "root", "_runner")
+
+    def __init__(self, repository, commit, root, *, _token=None, _runner=subprocess.run):
+        if _token is not _SOURCE_BINDING_TOKEN:
+            raise ValueError(
+                "VerifiedSourceBinding must be created by verify_github_actions_checkout_repository"
+            )
+        object.__setattr__(self, "repository", validate_source_repository(repository))
+        object.__setattr__(self, "commit", validate_source_commit(commit))
+        object.__setattr__(self, "root", Path(root).resolve())
+        object.__setattr__(self, "_runner", _runner)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("VerifiedSourceBinding is immutable")
+
+
+def verify_github_actions_checkout_repository(
+    checkout_root,
+    commit_sha,
+    repository,
+    environment,
+    *,
+    expected_root=None,
+    runner=subprocess.run,
+):
+    """Verify repository+commit binding from trusted GitHub Actions same-checkout metadata.
+
+    Never trusts cached refs/remotes, synthesized local wrapper defaults, or
+    external git URL-rewrite config.
+    """
+    validate_source_repository(repository)
+    validate_source_commit(commit_sha)
+    if environment.get("AEGIS_SYNTHETIC_GITHUB_ENV"):
+        raise ValueError("Synthesized local GitHub environment variables cannot verify repository attribution")
+    if environment.get("GITHUB_ACTIONS") != "true":
+        raise ValueError("Repository attribution requires a GitHub Actions workflow checkout")
+    run_id = environment.get("GITHUB_RUN_ID", "")
+    run_attempt = environment.get("GITHUB_RUN_ATTEMPT", "")
+    if not (
+        run_id.isascii() and run_id.isdigit() and int(run_id) > 0
+        and run_attempt.isascii() and run_attempt.isdigit() and int(run_attempt) > 0
+    ):
+        raise ValueError("Repository attribution requires positive numeric GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT")
+    if environment.get("GITHUB_REPOSITORY") != repository:
+        raise ValueError("GITHUB_REPOSITORY does not match the requested product repository")
+    if environment.get("GITHUB_SHA") != commit_sha:
+        raise ValueError("GITHUB_SHA does not match the verified product commit")
+    explicit = environment.get("MACOS_PRODUCT_CHECKOUT")
+    if explicit and (expected_root is None or Path(explicit).resolve() != Path(expected_root).resolve()):
+        raise ValueError("Separate MACOS_PRODUCT_CHECKOUT cannot be bound to a GitHub repository offline")
+    resolved_checkout = Path(checkout_root).resolve()
+    if expected_root is not None and resolved_checkout != Path(expected_root).resolve():
+        raise ValueError("Product checkout differs from the workflow wrapper checkout")
+    _verify_checkout_state(resolved_checkout, commit_sha, repository, require_clean=False, runner=runner)
+    return VerifiedSourceBinding(repository, commit_sha, resolved_checkout, _token=_SOURCE_BINDING_TOKEN, _runner=runner)
+
+
+def _tokenize_gn(text):
+    """Strip # comments and replace quoted strings with '\"\"' tokens, returning (tokens, string_values) or None."""
+    cleaned_lines = []
+    captured = []
+    for line in text.splitlines():
+        out = []
+        in_string = False
+        escaped = False
+        buf = []
+        nonliteral = False
+        for ch in line:
+            if in_string:
+                if escaped:
+                    buf.append(ch)
+                    escaped = False
+                elif ch == "\\":
+                    nonliteral = True
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+                    captured.append(None if nonliteral else "".join(buf))
+                else:
+                    if ch == "$":
+                        nonliteral = True
+                    buf.append(ch)
+                continue
+            if ch == "#":
+                break
+            if ch == '"':
+                in_string = True
+                buf = []
+                nonliteral = False
+                out.append(' "" ')
+                continue
+            out.append(ch)
+        if in_string:
+            return None
+        cleaned_lines.append("".join(out))
+    tokens = _GN_TOKEN_RE.findall("\n".join(cleaned_lines))
+    str_iter = iter(captured)
+    string_values = [next(str_iter) if tok == '""' else None for tok in tokens]
+    return tokens, string_values
+
+
+def _read_gn_literal_state(path, name, kind):
+    """Return ('value', val), ('unset', None), or ('unknown', None) for a top-level literal GN assignment."""
+    target = Path(path)
+    if target.is_symlink() or not target.is_file():
+        return ("unknown", None)
+    try:
+        text = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ("unknown", None)
+    tokenized = _tokenize_gn(text)
+    if tokenized is None:
+        return ("unknown", None)
+    return _gn_literal_state(*tokenized, name, kind)
+
+
+def _gn_literal_state(tokens, string_values, name, kind):
+    brace_depth = 0
+    paren_depth = 0
+    bracket_depth = 0
+    values = []
+    total = len(tokens)
+    for index, token in enumerate(tokens):
+        if token == "{":
+            brace_depth += 1
+            continue
+        if token == "}":
+            brace_depth -= 1
+            if brace_depth < 0:
+                return ("unknown", None)
+            continue
+        if token == "(":
+            paren_depth += 1
+            continue
+        if token == ")":
+            paren_depth -= 1
+            if paren_depth < 0:
+                return ("unknown", None)
+            continue
+        if token == "[":
+            bracket_depth += 1
+            continue
+        if token == "]":
+            bracket_depth -= 1
+            if bracket_depth < 0:
+                return ("unknown", None)
+            continue
+        if token in ("import", "forward_variables_from") and index + 1 < total and tokens[index + 1] == "(":
+            return ("unknown", None)
+        if token == name and index + 1 < total and tokens[index + 1] in ("=", "+=", "-="):
+            if brace_depth or paren_depth or bracket_depth or tokens[index + 1] != "=":
+                return ("unknown", None)
+            if index > 0:
+                prev = tokens[index - 1]
+                if prev not in ("}", ")", "]", '""') and not _GN_IDENT_RE.fullmatch(prev) and not prev.isdigit():
+                    return ("unknown", None)
+            if index + 2 >= total:
+                return ("unknown", None)
+            if index + 3 < total and (
+                not _GN_IDENT_RE.fullmatch(tokens[index + 3]) or tokens[index + 3] in ("true", "false")
+            ):
+                return ("unknown", None)
+            if kind == "bool":
+                if tokens[index + 2] not in ("true", "false"):
+                    return ("unknown", None)
+                values.append(tokens[index + 2] == "true")
+            else:
+                if tokens[index + 2] != '""' or string_values[index + 2] is None:
+                    return ("unknown", None)
+                values.append(string_values[index + 2])
+    if brace_depth or paren_depth or bracket_depth or len(values) > 1:
+        return ("unknown", None)
+    if not values:
+        return ("unset", None)
+    return ("value", values[0])
+
+
+def read_gn_bool_state(path, name):
+    """Return True, False, 'unset', or 'unknown' for a boolean GN assignment."""
+    status, value = _read_gn_literal_state(path, name, "bool")
+    return value if status == "value" else status
+
+
+def read_gn_string_state(path, name):
+    """Return ('value', str), ('unset', None), or ('unknown', None) for a string GN assignment."""
+    return _read_gn_literal_state(path, name, "string")
+
+
+def read_gn_bool(path, name):
+    """Read a single unambiguous top-level boolean GN assignment, returning None otherwise."""
+    state = read_gn_bool_state(path, name)
+    return state if isinstance(state, bool) else None
+
+
+def _validate_gn_bool_state(name, value):
+    if value is None or isinstance(value, bool) or value in ("unset", "unknown"):
+        return
+    raise ValueError(f"{name} must be a boolean, 'unset', 'unknown', or None")
+
+
+def render_macos_provenance(
+    *,
+    source_binding=None,
+    source_commit=None,
+    source_dirty=False,
+    component_build=None,
+    component_ffmpeg=None,
+    official_build=None,
+    generate_about_credits=None,
+):
+    if source_binding is not None and not isinstance(source_binding, VerifiedSourceBinding):
+        raise ValueError("source_binding must be a VerifiedSourceBinding from verify_github_actions_checkout_repository")
+    if not isinstance(source_dirty, bool):
+        raise ValueError("source_dirty must be a boolean")
+    if source_binding is not None:
+        if source_commit is not None and source_binding.commit != source_commit:
+            raise ValueError("source_binding commit does not match source_commit")
+        _verify_checkout_state(
+            source_binding.root,
+            source_binding.commit,
+            source_binding.repository,
+            require_clean=not source_dirty,
+            runner=source_binding._runner,
+        )
+        source_repository = source_binding.repository
+        source_commit = source_binding.commit
+    else:
+        source_repository = None
+    lines = [
+        "=" * 72,
+        PROVENANCE_HEADER_LINE,
+        "",
+    ]
+    if source_repository is not None:
+        validate_source_repository(source_repository)
+        lines.append(f"Product repository: {source_repository}")
+        if source_commit is not None:
+            validate_source_commit(source_commit)
+            if source_dirty:
+                lines.append(f"Base product commit: {source_commit} (dirty working tree)")
+                lines.append(
+                    "Corresponding source: packaged from a dirty local checkout; the commit above "
+                    "alone does not reproduce this binary. Obtain the matching modified source "
+                    "directly from the build workspace before any redistribution."
+                )
+            else:
+                lines.append(f"Product commit: {source_commit}")
+                lines.append(f"Pinned source snapshot: https://github.com/{source_repository}/tree/{source_commit}")
+                lines.append(
+                    "Written offer (LGPL v2.1 Section 6(c)): valid for at least three years from "
+                    "distribution, at a charge no more than the cost of performing the distribution, "
+                    "the distributor will provide upon request the complete corresponding "
+                    "machine-readable source code for FFmpeg and the corresponding Aegis/Chromium "
+                    "source and build materials needed to relink a modified FFmpeg for commit "
+                    f"{source_commit} in {source_repository}. Request via "
+                    f"https://github.com/{source_repository}/issues (referencing the commit above)."
+                )
+        elif source_dirty:
+            lines.append(
+                "Working tree: dirty (local diagnostic build; commit not recorded; obtain matching "
+                "source directly from the build workspace before any redistribution)."
+            )
+        else:
+            lines.append("Product commit: not recorded at packaging time.")
+    else:
+        lines.append(
+            "Product repository: not verified at packaging time (separate checkout or offline "
+            "diagnostic/internal package; do not assume the upstream repository matches this "
+            "build, and do not redistribute without accompanying the matching source or a valid "
+            "LGPL v2.1 Section 6(c) written offer)."
+        )
+        if source_commit is not None:
+            validate_source_commit(source_commit)
+            if source_dirty:
+                lines.append(f"Base product commit: {source_commit} (dirty working tree)")
+                lines.append(
+                    "Corresponding source: packaged from a dirty local checkout; the commit above "
+                    "alone does not reproduce this binary."
+                )
+            else:
+                lines.append(f"Product commit: {source_commit}")
+                lines.append(
+                    "Corresponding source: obtain the matching source from the repository hosting "
+                    "the commit above, and accompany any redistribution with the matching source "
+                    "or LGPL v2.1 Section 6(c) written offer."
+                )
+        elif source_dirty:
+            lines.append("Working tree: dirty (local diagnostic build; commit not recorded).")
+        else:
+            lines.append("Product commit: not recorded at packaging time.")
+
+    if component_ffmpeg is True:
+        lines.append(
+            "FFmpeg linking mode: shared component library (is_component_ffmpeg = true; FFmpeg is "
+            "not statically linked into a single self-contained browser binary)."
+        )
+    elif component_ffmpeg is False:
+        if component_build is False:
+            lines.append(
+                "FFmpeg linking mode: non-component build (is_component_ffmpeg = false; FFmpeg is "
+                "statically linked in Chromium's non-component macOS layout)."
+            )
+        elif component_build is True:
+            lines.append(
+                "FFmpeg linking mode: static library target (is_component_ffmpeg = false explicitly "
+                "overrides the is_component_build = true default; verify the packaged binary directly)."
+            )
+        else:
+            lines.append(
+                "FFmpeg linking mode: static library target (is_component_ffmpeg = false; "
+                "verify the packaged binary directly)."
+            )
+    elif component_ffmpeg == "unknown":
+        lines.append(
+            "FFmpeg linking mode: could not be statically determined at packaging time "
+            "(is_component_ffmpeg is conditional, non-literal, duplicated, or unrecorded; "
+            "verify the packaged binary directly)."
+        )
+    elif component_build is True:
+        lines.append(
+            "FFmpeg linking mode: component build (is_component_build = true; developer-only "
+            "layout; FFmpeg defaults to a separate shared library unless overridden by "
+            "is_component_ffmpeg = false)."
+        )
+    elif component_build is False and component_ffmpeg in ("unset", None):
+        lines.append(
+            "FFmpeg linking mode: non-component build (is_component_build = false; FFmpeg is "
+            "statically linked in Chromium's non-component macOS layout unless overridden by "
+            "is_component_ffmpeg = true)."
+        )
+    else:
+        lines.append(
+            "FFmpeg linking mode: not statically determined at packaging time "
+            "(depends on is_component_build and is_component_ffmpeg in args.gn)."
+        )
+
+    if generate_about_credits is True:
+        lines.append(
+            "Chromium chrome://credits: configured to generate full Chromium third-party credits "
+            "(generate_about_credits = true; verify the packaged binary directly)."
+        )
+    elif generate_about_credits is False:
+        lines.append(
+            "Chromium chrome://credits: NOT guaranteed to contain full file-level credits in this "
+            "build (generate_about_credits = false explicitly overrides the default; Chromium "
+            "embeds sample_credits.html by default)."
+        )
+    elif generate_about_credits == "unset":
+        if official_build is True:
+            lines.append(
+                "Chromium chrome://credits: configured to generate full Chromium third-party credits "
+                "(is_official_build = true with generate_about_credits unset; verify the packaged binary directly)."
+            )
+        elif official_build in (False, "unset"):
+            lines.append(
+                "Chromium chrome://credits: NOT guaranteed to contain full file-level credits in this "
+                "build (is_official_build is false/unset with generate_about_credits unset; Chromium "
+                "embeds sample_credits.html by default)."
+            )
+        else:
+            lines.append(
+                "Chromium chrome://credits: could not be statically determined from args.gn "
+                "(is_official_build is conditional, non-literal, duplicated, or unrecorded; "
+                "verify the packaged binary directly)."
+            )
+    else:
+        lines.append(
+            "Chromium chrome://credits: could not be statically determined at packaging time "
+            "(generate_about_credits is conditional, non-literal, duplicated, or unrecorded; "
+            "verify the packaged binary directly)."
+        )
+
+    return "\n".join(lines) + "\n"
 
 
 def read(root, relative):
@@ -97,9 +586,21 @@ def access_core_records(root):
     return records
 
 
-def go_runtime_records(root, platform):
+def go_runtime_records(root, platform, build_info=None):
     inventory = json.loads(read(root, f"{ACCESS}/go-runtime.json"))
-    if platform == "ios":
+    if platform == "android":
+        # 从实际链接的 ELF 读取依赖。Go 的 replace 使用替代模块的版本。
+        inventory["goVersion"] = inventory["androidGoVersion"]
+        go_version = build_info["GoVersion"].removeprefix("go")
+        available = {(item["module"], item["version"]): item
+                     for item in inventory["modules"] + inventory["androidModules"]}
+        modules = []
+        for dep in build_info["Deps"]:
+            if dep["Path"] == "aegis.browser/ios/embeddedcore":
+                continue
+            module = dep.get("Replace", dep)
+            modules.append(available[module["Path"], module["Version"]])
+    elif platform == "ios":
         lock = json.loads(read(root, f"{IOS_CORE}/embedded-core-lock.json"))
         go_version = lock["toolchain"]["go"]
         for name in ("go.mod", "go.sum"):
@@ -113,7 +614,8 @@ def go_runtime_records(root, platform):
         go_version = json.loads(raw_lock)["toolchain"]["go"]
     if go_version != inventory["goVersion"]:
         raise ValueError("Go toolchain changed; refresh the Access runtime license inventory")
-    modules = [item for item in inventory["modules"] if platform == "ios" or item["macos"]]
+    if platform != "android":
+        modules = [item for item in inventory["modules"] if platform == "ios" or item["macos"]]
     paths = [item["module"] for item in modules]
     if len(paths) != len(set(paths)) or "github.com/xtls/xray-core" not in paths:
         raise ValueError("Invalid Access runtime license inventory")
@@ -149,7 +651,7 @@ def notice_section(root, title, path, attribution=""):
             + read(root, path).decode("utf-8").rstrip() + "\n")
 
 
-def render_access_runtime(platform, root=ROOT):
+def render_access_runtime(platform, root=ROOT, *, build_info=None):
     sections = ["\nAccess runtime open-source notices\n"]
 
     def append_license(label, path):
@@ -163,7 +665,7 @@ def render_access_runtime(platform, root=ROOT):
         for item in rest:
             append_license(f"Upstream {item['upstreamFile']}", f"{ACCESS}/{item['file']}")
 
-    inventory, modules = go_runtime_records(root, platform)
+    inventory, modules = go_runtime_records(root, platform, build_info)
     xray = next(item for item in access_core_records(root) if item["identity"] == "Xray-core")
     for item in modules:
         title = f"{item['module']} {item['version']}"
@@ -186,6 +688,86 @@ def render_access_runtime(platform, root=ROOT):
     return "\n".join(sections)
 
 
+def macos_ffmpeg_section(root):
+    return notice_section(
+        root,
+        "FFmpeg (Chromium media library) — LGPL-2.1-or-later",
+        FFMPEG_LGPL,
+        "In verified non-component macOS release builds (is_component_build = false), Chromium statically\n"
+        "links its fork of FFmpeg by default (unless overridden by is_component_ffmpeg = true) for\n"
+        "open-format media (for example Opus, Vorbis, FLAC), configured with\n"
+        "proprietary_codecs = true and ffmpeg_branding = \"Chromium\" — without GPL, non-free, or LGPL-3\n"
+        "options (CONFIG_GPL=0, CONFIG_NONFREE=0, CONFIG_VERSION3=0) — under the GNU Lesser General Public\n"
+        "License version 2.1 or later. Developer-only component builds (is_component_build = true) link\n"
+        "FFmpeg as a separate shared library by default unless overridden by is_component_ffmpeg = false.\n"
+        "Full file-level notices (third_party/ffmpeg/CREDITS.chromium) are generated into chrome://credits\n"
+        "only when generate_about_credits = true, or when is_official_build = true and\n"
+        "generate_about_credits is not set to false; builds without generated credits embed Chromium's\n"
+        "sample_credits.html placeholder instead.\n"
+        "Upstream FFmpeg source: https://chromium.googlesource.com/chromium/third_party/ffmpeg.git\n"
+        "The exact FFmpeg revision is pinned in Chromium's DEPS at apps/browser/CHROMIUM_COMMIT.\n"
+        "Corresponding Aegis source and relinking (LGPL v2.1 Section 6): for the exact product repository,\n"
+        "commit, immutable source snapshot URL, build mode, and written offer (valid for at least three\n"
+        "years from distribution, at a charge no more than the cost of performing the distribution) for a\n"
+        "packaged copy, see the 'Build source and FFmpeg LGPL v2.1 Section 6 provenance' section appended\n"
+        "by the macOS packager below, or the build's accompanying release metadata. This base notice file\n"
+        "alone does not identify a specific build's repository or commit, and fork or local builds may\n"
+        "differ from the upstream repository.\n"
+        "Modification and debugging permission (LGPL v2.1 Section 6): notwithstanding any other terms, you\n"
+        "may modify the combined work containing the Library for your own use and reverse engineer it to\n"
+        "the extent required for debugging such modifications.\n"
+        "IJG acknowledgment: per Chromium's third_party/ffmpeg/CREDITS.chromium, portions of FFmpeg\n"
+        "(libavcodec/jfdctfst.c, libavcodec/jfdctint_template.c, libavcodec/jrevdct.c) are based in part on\n"
+        "the work of the Independent JPEG Group (IJG).\n"
+        "macOS profiles set aegis_prefer_platform_decoders = true for H.264 and AAC, with\n"
+        "media_use_openh264 = false and enable_ffmpeg_video_decoders = false. FFmpeg can still\n"
+        "demux media. Playback depends on available system decoders and supported profiles.\n"
+        "The LGPL grants no patent license for any patented media format.\n\n",
+    )
+
+
+def validate_macos_codec_preset(root):
+    """Select only the known flat VideoToolbox branch, without executing product GN."""
+    path = root / MAC_RELEASE_GN
+    if path.resolve() != root.resolve() / MAC_RELEASE_GN:
+        raise ValueError("Symlink in product release preset")
+    parsed = _tokenize_gn(read(root, MAC_RELEASE_GN).decode("utf-8"))
+    if parsed is None:
+        raise ValueError("Invalid product release preset")
+    tokens, strings = parsed
+    guard = ["if", "(", "path_exists", "(", '""', ")", ")", "{"]
+    framework = "/System/Library/Frameworks/VideoToolbox.framework"
+    if "path_exists" in tokens:
+        start = tokens.index("path_exists") - 2
+        body = start + len(guard)
+        if (tokens.count("path_exists") != 1 or tokens[start:body] != guard
+                or strings[start + 4] != framework or (start and tokens[start - 1] == "else")
+                or tokens[:start].count("{") != tokens[:start].count("}")):
+            raise ValueError("Ambiguous macOS codec guard")
+        try:
+            end = tokens.index("}", body)
+            fallback_end = tokens.index("}", end + 1)
+        except ValueError as error:
+            raise ValueError("Incomplete macOS codec branches") from error
+        if (tokens[end:end + 3] != ["}", "else", "{"]
+                or "{" in tokens[body:end] or "{" in tokens[end + 3:fallback_end]):
+            raise ValueError("Ambiguous macOS codec branches")
+        # Keep surrounding assignments so duplicates and imports still fail closed.
+        for stream in (tokens, strings):
+            stream[start:fallback_end + 1] = stream[body:end]
+
+    for name, expected in (
+        ("ffmpeg_branding", "Chromium"),
+        ("proprietary_codecs", True),
+        ("aegis_prefer_platform_decoders", True),
+        ("media_use_openh264", False),
+        ("enable_ffmpeg_video_decoders", False),
+    ):
+        kind = "string" if isinstance(expected, str) else "bool"
+        if _gn_literal_state(tokens, strings, name, kind) != ("value", expected):
+            raise ValueError(f"Product release preset conflicts with FFmpeg disclosure: {name}")
+
+
 def render(platform, root=ROOT, *, bundled_xray=False):
     sections = ["GCSA Aegis — Third-party licenses and acknowledgements\n",
                 "Third-party works retain their own licenses. These notices do not change those licenses.\n"]
@@ -196,9 +778,12 @@ def render(platform, root=ROOT, *, bundled_xray=False):
     include("Web enhancements — component versions and sources", f"{ENHANCEMENTS}/NOTICE.txt")
     for name in JS_LICENSES:
         include(name, f"{ENHANCEMENTS}/{name}")
+    for name in FILE_VIEWER_NOTICES:
+        include(f"离线文件查看器 — {name}", f"{FILE_VIEWER}/{name}")
     if platform == "macos":
         sections.append("\nChromium and its bundled dependencies: open chrome://credits in Aegis.\n"
                         "The following notices supplement, and do not replace, Chromium's generated credits.\n")
+        sections.append(macos_ffmpeg_section(root))
         include("libtorrent-rasterbar 2.1.1 — BSD-3-Clause — https://www.libtorrent.org/",
                 "apps/browser/overlay/third_party/aegis_libtorrent/LICENSE")
         for title, name in [("libtorrent upstream complete license and component notices", "UPSTREAM_LICENSE.txt"),
@@ -292,6 +877,8 @@ def ipa_members(root=ROOT):
         members[framework + name] = read(root, f"{RULES}/{name}")
     for name in [*JS_LICENSES, "NOTICE.txt"]:
         members[framework + "enhancements_shared/vendor/" + name] = read(root, f"{ENHANCEMENTS}/{name}")
+    for name in [*FILE_VIEWER_NOTICES, "markdown-it-LICENSE", "DOMPurify-LICENSE"]:
+        members["Payload/Aegis.app/file_viewer/vendor/" + name] = read(root, f"{FILE_VIEWER}/{name}")
     members["Payload/Aegis.app/Frameworks/AegisPolicyKit.framework/public_suffix_list.dat"] = read(root, "apps/ios/AegisPolicyKit/Resources/public_suffix_list.dat")
     return members
 
@@ -649,7 +1236,44 @@ def install_macos(
     verified_product=False,
     allow_signed_xray=False,
     signed_provenance_verifier=None,
+    source_binding=None,
+    source_commit=None,
+    source_dirty=False,
+    component_build=None,
+    component_ffmpeg=None,
+    official_build=None,
+    generate_about_credits=None,
 ):
+    if source_binding is not None and not isinstance(source_binding, VerifiedSourceBinding):
+        raise ValueError("source_binding must be a VerifiedSourceBinding from verify_github_actions_checkout_repository")
+    if source_commit is not None:
+        validate_source_commit(source_commit)
+    if not isinstance(source_dirty, bool):
+        raise ValueError("source_dirty must be a boolean")
+    if source_binding is not None:
+        if source_commit is not None and source_binding.commit != source_commit:
+            raise ValueError("source_binding commit does not match source_commit")
+        if source_binding.root != Path(root).resolve():
+            raise ValueError("source_binding checkout does not match product root")
+        _verify_checkout_state(
+            source_binding.root,
+            source_binding.commit,
+            source_binding.repository,
+            require_clean=not source_dirty,
+            runner=source_binding._runner,
+        )
+        source_repository = source_binding.repository
+        source_commit = source_binding.commit
+    else:
+        source_repository = None
+    if component_build is not None and not isinstance(component_build, bool):
+        raise ValueError("component_build must be a boolean or None")
+    for flag_name, flag_value in (
+        ("component_ffmpeg", component_ffmpeg),
+        ("official_build", official_build),
+        ("generate_about_credits", generate_about_credits),
+    ):
+        _validate_gn_bool_state(flag_name, flag_value)
     if bundle.is_symlink():
         raise ValueError("Symlink in staged macOS application path")
     # macOS temporary directories may have the system /var -> /private/var alias.
@@ -672,6 +1296,18 @@ def install_macos(
     base = read(root, MAC_OUTPUT)
     if not verified_product and render("macos", root) != base:
         raise ValueError("Stale generated macOS notices at the product revision")
+    prefixed_base = b"\n" + base
+    normalized_base = b"\n" + base.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    if any(marker in normalized_base for marker in FORBIDDEN_BASE_PROVENANCE_MARKERS):
+        raise ValueError("Product checkout macOS notices must not already contain a build provenance section")
+    if verified_product:
+        delimiter = b"\n" + b"=" * 72 + b"\n"
+        sections = [part.rstrip() for part in prefixed_base.split(delimiter)
+                    if part.startswith(b"FFmpeg (Chromium media library)")]
+        expected = macos_ffmpeg_section(ROOT).encode().removeprefix(delimiter).rstrip()
+        if sections != [expected]:
+            raise ValueError("Product checkout macOS notices are missing required FFmpeg LGPL v2.1 disclosures")
+    validate_macos_codec_preset(root)
     contents = base
     if has_xray:
         runtime_root = root
@@ -681,6 +1317,26 @@ def install_macos(
                 raise ValueError("Bundled macOS Xray has no matching license and source record")
             runtime_root = ROOT
         contents += ("\n" + render_access_runtime("macos", runtime_root)).encode("utf-8")
+    has_provenance = (
+        source_repository is not None
+        or source_commit is not None
+        or source_dirty
+        or component_build is not None
+        or component_ffmpeg is not None
+        or official_build is not None
+        or generate_about_credits is not None
+    )
+    if has_provenance:
+        separator = b"\n" if contents.endswith(b"\n") else b"\n\n"
+        contents += separator + render_macos_provenance(
+            source_binding=source_binding,
+            source_commit=source_commit,
+            source_dirty=source_dirty,
+            component_build=component_build,
+            component_ffmpeg=component_ffmpeg,
+            official_build=official_build,
+            generate_about_credits=generate_about_credits,
+        ).encode("utf-8")
     directory.mkdir(parents=True, exist_ok=True)
     output.write_bytes(contents)
     source_output.write_bytes(read(root, "apps/browser/overlay/third_party/aegis_libtorrent/UPSTREAM_ROUTE_H.txt"))
@@ -688,7 +1344,7 @@ def install_macos(
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=["generate", "check", "install-macos", "verify-ipa"])
+    parser.add_argument("operation", choices=["generate", "check", "install-macos", "verify-ipa", "android-runtime"])
     parser.add_argument("artifact", type=Path, nargs="?")
     parser.add_argument("--allow-signed-xray", action="store_true",
                         help="Accept a previously signed Helpers/xray after codesign provenance verification")
@@ -696,11 +1352,27 @@ def main(argv=None):
                         help="40-hex leaf certificate SHA-1 fingerprint for --allow-signed-xray")
     parser.add_argument("--signing-team", default=None,
                         help="10-character Apple Team ID for --allow-signed-xray")
+    parser.add_argument("--source-repository", default=None,
+                        help="GitHub owner/repo slug that produced the packaged macOS build")
+    parser.add_argument("--source-commit", default=None,
+                        help="40-hex lowercase Git commit SHA that produced the packaged macOS build")
+    parser.add_argument("--source-dirty", action="store_true",
+                        help="Mark the packaged macOS build as coming from a dirty working tree")
+    parser.add_argument("--component-build", action="store_true",
+                        help="Record is_component_build = true (developer-only layout)")
+    parser.add_argument("--non-component-build", action="store_true",
+                        help="Record is_component_build = false (self-contained layout)")
+    parser.add_argument("--gn-args", type=Path, default=None,
+                        help="Path to the build's args.gn file to record official/credits/component flags")
     args = parser.parse_intermixed_args(argv)
     if args.operation != "install-macos" and (
         args.allow_signed_xray or args.signing_identity is not None or args.signing_team is not None
+        or args.source_repository is not None or args.source_commit is not None or args.source_dirty
+        or args.component_build or args.non_component_build or args.gn_args is not None
     ):
-        parser.error("Signed Xray options are only valid with install-macos")
+        parser.error("install-macos options are only valid with install-macos")
+    if args.component_build and args.non_component_build:
+        parser.error("--component-build and --non-component-build are mutually exclusive")
     if (args.signing_identity is None) != (args.signing_team is None):
         parser.error("--signing-identity and --signing-team must be provided together")
     if args.signing_identity is not None and not args.allow_signed_xray:
@@ -712,6 +1384,10 @@ def main(argv=None):
         check_outputs()
     elif args.artifact is None:
         parser.error("artifact is required")
+    elif args.operation == "android-runtime":
+        build_info = json.loads(args.artifact.read_bytes())
+        sys.stdout.write(render_access_runtime("android", build_info=build_info))
+        return
     elif args.operation == "install-macos":
         verifier = None
         if args.allow_signed_xray and args.signing_identity is not None:
@@ -719,10 +1395,42 @@ def main(argv=None):
             verifier = lambda version_dir, binary: verify_framework_xray_codesign(
                 version_dir, binary, (requirement,)
             )
+        component_build = True if args.component_build else (False if args.non_component_build else None)
+        component_ffmpeg = None
+        official_build = None
+        generate_about_credits = None
+        if args.gn_args is not None:
+            if args.gn_args.is_symlink() or not args.gn_args.is_file():
+                raise ValueError(f"Invalid GN args file: {args.gn_args}")
+            gn_component = read_gn_bool_state(args.gn_args, "is_component_build")
+            if isinstance(gn_component, bool) and component_build is not None and component_build != gn_component:
+                raise ValueError("Conflicting component-build flag and GN args")
+            if gn_component == "unknown":
+                component_build = None
+            elif component_build is None and isinstance(gn_component, bool):
+                component_build = gn_component
+            component_ffmpeg = read_gn_bool_state(args.gn_args, "is_component_ffmpeg")
+            official_build = read_gn_bool_state(args.gn_args, "is_official_build")
+            generate_about_credits = read_gn_bool_state(args.gn_args, "generate_about_credits")
+        source_binding = None
+        if args.source_repository is not None:
+            if args.source_commit is None:
+                raise ValueError("--source-repository requires --source-commit")
+            source_binding = verify_github_actions_checkout_repository(
+                ROOT, args.source_commit, args.source_repository, os.environ, expected_root=ROOT,
+            )
         install_macos(
             args.artifact,
+            ROOT,
             allow_signed_xray=args.allow_signed_xray,
             signed_provenance_verifier=verifier,
+            source_binding=source_binding,
+            source_commit=args.source_commit,
+            source_dirty=args.source_dirty,
+            component_build=component_build,
+            component_ffmpeg=component_ffmpeg,
+            official_build=official_build,
+            generate_about_credits=generate_about_credits,
         )
     else:
         with zipfile.ZipFile(args.artifact) as archive:

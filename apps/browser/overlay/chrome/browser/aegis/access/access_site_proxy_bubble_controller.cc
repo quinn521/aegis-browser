@@ -32,14 +32,15 @@
 #include "content/public/browser/web_contents.h"
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/aegis/access/access_account_node_source.h"
-#include "chrome/browser/aegis/access/access_options_service.h"
-#include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
-#include "chrome/common/aegis/pref_names.h"
-#include "components/aegis_access/access_account_node_scheduler.h"
-#include "components/aegis_access/access_website_acceleration_mode.h"
+// 手动节点配置仅在 macOS 编译，弹窗目标按相同条件依赖该服务。
+#include "chrome/browser/aegis/access/access_options_service.h"  // nogncheck
+#include "chrome/browser/ui/webui/aegis/link_portal_origin.h"  // nogncheck
+#include "chrome/common/aegis/pref_names.h"  // nogncheck: 仅 macOS 的依赖。
+#include "components/aegis_access/access_account_node_scheduler.h"  // nogncheck
+#include "components/aegis_access/access_website_acceleration_mode.h"  // nogncheck
 #include "components/prefs/scoped_user_pref_update.h"
 #include "net/base/net_errors.h"
-#include "net/base/schemeful_site.h"
+#include "chrome/browser/aegis/access/access_strict_site_proxy_mac.h"
 #include "net/http/access_proxy_route.h"
 #include "third_party/blink/public/mojom/webshare/webshare.mojom.h"
 #else
@@ -238,8 +239,6 @@ std::string MutationStatusReadableMessage(
 }
 
 #if BUILDFLAG(IS_MAC)
-constexpr char kInvalidStrictSiteBinding[] = "invalid-strict-site-binding";
-
 base::DictValue MakeStrictSiteBindingDict(std::string_view group) {
   return base::DictValue()
       .Set("group", group)
@@ -250,54 +249,6 @@ base::DictValue MakeStrictSiteBindingDict(std::string_view group) {
 #endif
 
 }  // namespace
-
-#if BUILDFLAG(IS_MAC)
-std::optional<std::string> StrictSiteProxyGroupForUrl(Profile* profile,
-                                                      const GURL& url) {
-  if (!profile || !profile->IsRegularProfile()) return std::nullopt;
-  const auto host = ResolveTrustedNavigationHost(url).host;
-  if (!host) return std::nullopt;
-  const auto* prefs = profile->GetPrefs();
-  if (!prefs || !prefs->FindPreference(aegis::prefs::kStrictSiteProxyNodes))
-    return std::nullopt;
-  const auto* value = prefs->GetDict(aegis::prefs::kStrictSiteProxyNodes)
-                          .Find(host->value);
-  if (!value) return std::nullopt;
-  // Legacy plain string pins default to contract_version=1, core_id="xray".
-  if (value->is_string()) {
-    return !value->GetString().empty()
-               ? value->GetString()
-               : std::string(kInvalidStrictSiteBinding);
-  }
-  if (value->is_dict()) {
-    const auto& dict = value->GetDict();
-    const std::string* group = dict.FindString("group");
-    const std::optional<int> version = dict.FindInt("contract_version");
-    const std::string* core_id = dict.FindString("core_id");
-    if (group && !group->empty() && version && *version > 0 && core_id &&
-        aegis_access::EvaluateSiteBindingCompatibility(
-            static_cast<uint32_t>(*version), *core_id) ==
-            aegis_access::SiteBindingCompatibility::kCompatible) {
-      return *group;
-    }
-  }
-  // 损坏或不兼容（未知 contract_version / core_id）的绑定仍受保护并阻断，等待显式重绑。
-  return std::string(kInvalidStrictSiteBinding);
-}
-
-bool StrictSiteProxyMayOwnSite(Profile* profile, const net::SchemefulSite& site) {
-  if (!profile || !profile->IsRegularProfile() || site.opaque()) return false;
-  const auto* prefs = profile->GetPrefs();
-  if (!prefs || !prefs->FindPreference(aegis::prefs::kStrictSiteProxyNodes))
-    return false;
-  const auto site_url = site.GetURL();
-  for (const auto [host, unused] : prefs->GetDict(aegis::prefs::kStrictSiteProxyNodes)) {
-    if (net::SchemefulSite(GURL(std::string(site_url.scheme()) + "://" + std::string(host))) == site)
-      return true;
-  }
-  return false;
-}
-#endif
 
 AccessSiteProxyBubbleController::AccessSiteProxyBubbleController(
     Profile* profile)

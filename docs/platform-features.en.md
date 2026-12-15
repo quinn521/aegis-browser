@@ -65,6 +65,18 @@ Source: supported by source or the product contract. Partial: defined difference
 | Windows account, local core and diagnostic sharing | Not ported | Source | Not ported | Not ported |
 | Mac internal Access Options | Source | Not ported | Not ported | Not ported |
 | Desktop omnibox permission and focus restoration | Source | Source | Not ported | Not ported |
+| macOS per-site language and redirects | Source | Source | Source | Partial |
+| Android Page Info site language | Partial | Partial | Source | Partial |
+| macOS exact-host fingerprint protection exceptions | Source | Source | Source | Partial |
+| macOS cross-site storage isolation | Source | Not ported | Not ported | Not ported |
+| macOS web battery privacy | Source | Not ported | Not ported | Not ported |
+| macOS strict site proxy and preconnect isolation | Source | Not ported | Not ported | Not ported |
+| Desktop shield risk status and site protection control | Source | Source | Not ported | Partial |
+| Windows subscription nodes, site routing and sign-in | Not ported | Source | Not ported | Not ported |
+| Desktop settings navigation and downloads entry | Source | Source | Not ported | Not ported |
+| Desktop internal addresses, icons and branding | Source | Source | Not ported | Not ported |
+| Per-site city, language and time zone | Source | Source | Source | Partial |
+| Per-site shared location and permissions | Source | Partial | Source | Partial |
 | Android Access Options channel admission | Not ported | Not ported | Source | Not ported |
 
 ## iOS scope and evidence
@@ -525,11 +537,107 @@ Source：[apps/browser/release-feature-contract.json](../apps/browser/release-fe
 
 Runtime acceptance not completed for this item in this work。
 
+### macOS per-site language and redirects
+
+`mac-site-content-language` — On Simulator 26.5, city presets changed the page language. The document request header and dedicated worker retained the system language.
+
+Source：[apps/ios/BrowserKit/BrowserPreferences.swift](../apps/ios/BrowserKit/BrowserPreferences.swift) · [apps/ios/AegisApp/WebsiteEnhancementsView.swift](../apps/ios/AegisApp/WebsiteEnhancementsView.swift)
+
+iOS Simulator evidence：[docs/audit/site-settings-ports-2026-12-10.zh-CN.md](../docs/audit/site-settings-ports-2026-12-10.zh-CN.md)
+
+### Android Page Info site language
+
+`android-site-content-language` — On Simulator 26.5, city presets changed the page language. The document request header and dedicated worker retained the system language.
+
+Source：[apps/ios/BrowserKit/BrowserPreferences.swift](../apps/ios/BrowserKit/BrowserPreferences.swift) · [apps/ios/AegisApp/WebsiteEnhancementsView.swift](../apps/ios/AegisApp/WebsiteEnhancementsView.swift)
+
+iOS Simulator evidence：[docs/audit/site-settings-ports-2026-12-10.zh-CN.md](../docs/audit/site-settings-ports-2026-12-10.zh-CN.md)
+
+### macOS exact-host fingerprint protection exceptions
+
+`mac-site-fingerprint-exceptions` — Strict fingerprint protection is present. The regular-tab city picker describes unmodified canvas and audio. Private tabs hide the picker. The four desktop modes are outstanding.
+
+Source：[apps/ios/BrowserKit/BrowserPreferences.swift](../apps/ios/BrowserKit/BrowserPreferences.swift) · [apps/ios/AegisApp/WebsiteEnhancementsView.swift](../apps/ios/AegisApp/WebsiteEnhancementsView.swift)
+
+Runtime acceptance not completed for this item in this work。
+
+### macOS cross-site storage isolation
+
+`mac-storage-partition` — This contract is scoped to macOS and does not register the same implementation here.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+Runtime acceptance not completed for this item in this work。
+
+### macOS web battery privacy
+
+`mac-web-battery` — This contract is scoped to macOS and does not register the same implementation here.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+Runtime acceptance not completed for this item in this work。
+
+### macOS strict site proxy and preconnect isolation
+
+`mac-strict-site-proxy` — This contract is scoped to macOS and does not register the same implementation here.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+Runtime acceptance not completed for this item in this work。
+
+### Desktop shield risk status and site protection control
+
+`desktop-shield-site-protection` — This platform has a separate site settings path with its own scope and acceptance criteria.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json) · [apps/ios/AegisApp/WebsiteEnhancementsView.swift](../apps/ios/AegisApp/WebsiteEnhancementsView.swift)
+
+Runtime acceptance not completed for this item in this work。
+
+### Windows subscription nodes, site routing and sign-in
+
+`windows-subscription-route` — This contract is scoped to Windows and does not register the same implementation here.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+Runtime acceptance not completed for this item in this work。
+
+### Desktop settings navigation and downloads entry
+
+`desktop-settings-navigation` — This contract is scoped to macOS / Windows and does not register the same implementation here.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+Runtime acceptance not completed for this item in this work。
+
+### Desktop internal addresses, icons and branding
+
+`desktop-internal-address-branding` — This contract is scoped to macOS / Windows and does not register the same implementation here.
+
+Source：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+Runtime acceptance not completed for this item in this work。
+
+### Per-site city, language and time zone
+
+`site-regional-formats` — Regular windows offer 14 cities. On Simulator 26.5, Paris changed the page language and time zone. The document header and dedicated worker kept their defaults.
+
+Source：[apps/ios/BrowserKit/BrowserPreferences.swift](../apps/ios/BrowserKit/BrowserPreferences.swift) · [apps/ios/AegisApp/WebsiteEnhancementsView.swift](../apps/ios/AegisApp/WebsiteEnhancementsView.swift)
+
+iOS Simulator evidence：[docs/audit/site-settings-ports-2026-12-10.zh-CN.md](../docs/audit/site-settings-ports-2026-12-10.zh-CN.md)
+
+### Per-site shared location and permissions
+
+`site-location-sharing` — On Simulator 26.5, system denial returned error 1 despite a city preset. View invalidation was verified. Per-site native WebKit denial needs iOS 27.
+
+Source：[apps/ios/BrowserKit/BrowserPreferences.swift](../apps/ios/BrowserKit/BrowserPreferences.swift) · [apps/ios/BrowserKit/BrowserSession.swift](../apps/ios/BrowserKit/BrowserSession.swift)
+
+iOS Simulator evidence：[docs/audit/site-settings-ports-2026-12-10.zh-CN.md](../docs/audit/site-settings-ports-2026-12-10.zh-CN.md)
+
 ### Android Access Options channel admission
 
 `android-access-options-admission` — This entry tracks channel admission for the standard Android APK.
 
-Source：[apps/browser/patches-android/0363-open-android-access-options-from-trusted-tab.patch](../apps/browser/patches-android/0363-open-android-access-options-from-trusted-tab.patch)
+Source：[apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch](../apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch)
 
 Runtime acceptance not completed for this item in this work。
 

@@ -305,6 +305,26 @@ if (is_mac) {
   }
 }
 
+# macOS 的导航和请求工厂直接读持久化绑定，不能依赖会反向使用导航代码的弹窗控制器。
+if (is_mac) {
+  source_set("access_strict_site_proxy_mac") {
+    sources = [
+      "access_strict_site_proxy_mac.cc",
+      "access_strict_site_proxy_mac.h",
+    ]
+    deps = [
+      ":access_site_intent",
+      "//base",
+      "//chrome/browser/profiles:profile",
+      "//chrome/common/aegis",
+      "//components/aegis_access",
+      "//components/prefs",
+      "//net",
+      "//url",
+    ]
+  }
+}
+
 source_set("access_navigation_retry_tab_helper") {
   sources = [
     "access_navigation_retry_tab_helper.cc",
@@ -319,6 +339,9 @@ source_set("access_navigation_retry_tab_helper") {
     "//components/error_page/content/browser",
     "//ui/base",
   ]
+  if (is_mac) {
+    deps += [ ":access_strict_site_proxy_mac" ]
+  }
 }
 
 test("access_navigation_retry_tab_helper_unittests") {
@@ -485,7 +508,10 @@ source_set("access_proxying_url_loader_factory") {
     "//url",
   ]
   if (is_mac) {
-    deps += [ "//components/aegis_access:access_account_node_scheduler" ]
+    deps += [
+      ":access_strict_site_proxy_mac",
+      "//components/aegis_access:access_account_node_scheduler",
+    ]
   }
 }
 
@@ -516,7 +542,7 @@ source_set("access_published_request_runtime") {
     ":access_proxy_selection_generation_source",
     "//base",
     "//chrome/browser/aegis:profile_support",
-    "//chrome/browser/net:impl",
+    "//chrome/browser/net",
     "//chrome/browser/profiles:profile",
     "//content/public/browser",
   ]
@@ -639,6 +665,7 @@ source_set("access_site_proxy_bubble") {
     "//chrome/browser/aegis:profile_support",
     "//chrome/browser/profiles:profile",
     "//chrome/common:channel_info",
+    "//chrome/common/aegis",
     "//components/aegis_access",
     "//components/prefs",
     "//components/version_info:channel",
@@ -655,6 +682,7 @@ source_set("access_site_proxy_bubble") {
     deps += [
       ":access_account_node_source",
       ":access_options_service",
+      ":access_strict_site_proxy_mac",
       "//chrome/browser/ui/webui/aegis:link_configuration",
       "//components/aegis_access:access_account_node_scheduler",
       "//components/aegis_access:access_website_acceleration_mode",
@@ -671,6 +699,12 @@ source_set("access_site_proxy_bubble") {
       "//ui/views",
     ]
     libs = [ "ole32.lib" ]
+  }
+
+  if (is_mac) {
+    deps += [
+      "//chrome/common/aegis",
+    ]
   }
 }
 
@@ -748,6 +782,7 @@ test("access_service_coordinator_unittests") {
       ":access_account_node_source",
       ":access_identity_generation_source",
       ":access_options_service",
+      ":access_strict_site_proxy_mac",
       ":access_website_acceleration_controller",
       "//chrome/browser/ui/webui/aegis:link_configuration",
       "//mojo/public/cpp/bindings",

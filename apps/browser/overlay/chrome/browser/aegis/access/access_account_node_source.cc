@@ -21,7 +21,9 @@
 #endif
 #include "chrome/browser/aegis/aegis_profile_support.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/common/aegis/link_account.h"
 #include "chrome/common/aegis/pref_names.h"
+#include "components/aegis_access/access_website_acceleration_mode.h"
 #include "components/prefs/pref_service.h"
 #include "content/public/browser/browser_thread.h"
 #include "openssl/mem.h"
@@ -206,6 +208,37 @@ void AccessAccountNodeSource::RestoreAfterProcessStartup(Profile* profile) {
       source->SetContinuousDemand(true);
     }
   }
+  aegis::link::RefreshAccountSession(profile);
+#elif BUILDFLAG(IS_MAC)
+  if (!IsAdmittedForProfile(profile)) {
+    return;
+  }
+  const auto* prefs = profile->GetPrefs();
+  if (!prefs) {
+    return;
+  }
+  bool needs_restore = false;
+  if (prefs->FindPreference(aegis::prefs::kWebsiteAccelerationMode)) {
+    const auto mode = aegis_access::ParseWebsiteAccelerationMode(
+        prefs->GetString(aegis::prefs::kWebsiteAccelerationMode));
+    if (mode == aegis_access::WebsiteAccelerationMode::kAutomatic ||
+        mode == aegis_access::WebsiteAccelerationMode::kGlobal) {
+      needs_restore = true;
+    }
+  }
+  if (!needs_restore &&
+      prefs->FindPreference(aegis::prefs::kWebsiteAcceleratedSites) &&
+      !prefs->GetList(aegis::prefs::kWebsiteAcceleratedSites).empty()) {
+    needs_restore = true;
+  }
+  if (!needs_restore && prefs->FindPreference(aegis::link::kEmail) &&
+      !prefs->GetString(aegis::link::kEmail).empty()) {
+    needs_restore = true;
+  }
+  if (!needs_restore) {
+    return;
+  }
+  GetOrCreate(profile);
   aegis::link::RefreshAccountSession(profile);
 #else
   (void)profile;

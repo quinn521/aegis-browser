@@ -210,6 +210,18 @@ public struct AccessLinkSubscriptionSummary: Equatable, Sendable {
         return value
     }
 
+    public static func parseCanonicalUInt128Counter(_ raw: Any?) -> UInt128? {
+        if let fromString = parseCanonicalUInt128(raw) {
+            return fromString
+        }
+        guard let num = raw as? NSNumber,
+              CFGetTypeID(num) != CFBooleanGetTypeID(),
+              let exact = UInt64(exactly: num) else {
+            return nil
+        }
+        return UInt128(exact)
+    }
+
     public static func formatBinaryBytes(_ canonicalDecimal: String) -> String {
         guard let value = parseCanonicalUInt128(canonicalDecimal) else { return placeholderDisplay }
         if value < 1_024 {
@@ -236,13 +248,30 @@ public struct AccessLinkSubscriptionSummary: Equatable, Sendable {
               let rawState = payload["state"] as? String else {
             throw AccessLinkContractError.invalidJSON
         }
-        let state = SubscriptionState(rawValue: rawState) ?? .unknown
+        let normalizedState = rawState.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let state: SubscriptionState
+        switch normalizedState {
+        case "active", "ready":
+            state = .active
+        case "exhausted":
+            state = .exhausted
+        case "expired":
+            state = .expired
+        case "not_subscribed", "no_period":
+            state = .notSubscribed
+        default:
+            state = .unknown
+        }
         let period = payload["current_period"] as? [String: Any]
         let planName = (period?["plan_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let endAt = (period?["end_at"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let measuredAt = (period?["usage_measured_at"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if let period,
+        let hasExplicitUsageKeys = period?["quota_bytes"] != nil
+            || period?["used_bytes"] != nil
+            || period?["remaining_bytes"] != nil
+
+        if hasExplicitUsageKeys, let period,
            let quota = parseCanonicalUInt128(period["quota_bytes"]),
            let used = parseCanonicalUInt128(period["used_bytes"]),
            let remaining = parseCanonicalUInt128(period["remaining_bytes"]) {
@@ -253,6 +282,24 @@ public struct AccessLinkSubscriptionSummary: Equatable, Sendable {
                     planName: planName?.isEmpty == false ? planName : nil,
                     endAt: endAt?.isEmpty == false ? endAt : nil,
                     quotaBytes: String(quota),
+                    usedBytes: String(used),
+                    remainingBytes: String(remaining),
+                    usageMeasuredAt: measuredAt?.isEmpty == false ? measuredAt : nil,
+                    hasValidTrafficFields: true
+                )
+            }
+        } else if !hasExplicitUsageKeys, let period,
+                  let total = parseCanonicalUInt128Counter(period["total_bytes"]),
+                  let up = parseCanonicalUInt128Counter(period["up_bytes"]),
+                  let down = parseCanonicalUInt128Counter(period["down_bytes"]) {
+            let (used, overflow) = up.addingReportingOverflow(down)
+            if !overflow {
+                let remaining: UInt128 = total > used ? (total - used) : 0
+                return AccessLinkSubscriptionSummary(
+                    state: state,
+                    planName: planName?.isEmpty == false ? planName : nil,
+                    endAt: endAt?.isEmpty == false ? endAt : nil,
+                    quotaBytes: String(total),
                     usedBytes: String(used),
                     remainingBytes: String(remaining),
                     usageMeasuredAt: measuredAt?.isEmpty == false ? measuredAt : nil,

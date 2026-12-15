@@ -63,9 +63,11 @@
 #include "base/test/task_environment.h"
 #include "base/uuid.h"
 #include "base/values.h"
-#include "chrome/browser/aegis/access/access_options_service.h"
-#include "chrome/common/aegis/pref_names.h"
-#include "components/aegis_access/access_test_node_test_fixture.h"
+// 手动节点用例及其服务和测试数据均由 is_mac 分支启用。
+#include "chrome/browser/aegis/access/access_options_service.h"  // nogncheck
+#include "chrome/browser/aegis/access/access_strict_site_proxy_mac.h"
+#include "chrome/common/aegis/pref_names.h"  // nogncheck
+#include "components/aegis_access/access_test_node_test_fixture.h"  // nogncheck
 #include "components/prefs/scoped_user_pref_update.h"
 #endif
 

@@ -746,3 +746,34 @@ test("Android A-1 账号与额度卡片：常驻 128-bit 已用/剩余流量（�
   assert.equal(fields.get("quotaRows").hidden, true);
   assert.equal(fields.get("identity").textContent, "");
 });
+
+test("native proxy settings use the shell's sign-in action and recheck a stale quota response", async (t) => {
+  const fields = new Map(["summary", "identity", "planStatus", "plan", "quotaRows",
+    "usedValue", "remainingValue"].map(id => [id, {dataset: {}, textContent: ""}]));
+  const root = {
+    hidden: false,
+    querySelector: selector => selector === "#summary" ? null : fields.get(selector.slice(1)) ?? null,
+  };
+  globalThis.document = {addEventListener() {}, hidden: false};
+  const lifecycle = new AbortController();
+  t.after(() => {
+    lifecycle.abort();
+    delete globalThis.document;
+  });
+  const signIn = [];
+  const init = call => initializeAccountQuotaCard(root, lifecycle.signal, call, "en",
+    required => signIn.push(required));
+
+  await init(async () => { throw "signin"; });
+  assert.deepEqual(signIn, [true]);
+  assert.equal(root.hidden, true);
+
+  await init(async action => {
+    if (action === "session") return {id: "account", email: "fixture@example.test", proxyControls: false};
+    assert.equal(action, "subscription");
+    throw "signin";
+  });
+  assert.deepEqual(signIn, [true, false]);
+  assert.equal(root.hidden, false);
+  assert.equal(fields.get("plan").textContent, "Checking sign-in status…");
+});

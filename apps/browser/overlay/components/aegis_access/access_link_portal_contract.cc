@@ -9,6 +9,8 @@ namespace aegis_access {
 namespace {
 
 constexpr size_t kMaxDecimalDigits = 39;  // Full 128-bit unsigned range.
+constexpr std::string_view kMaxUint128Decimal =
+    "340282366920938463463374607431768211455";
 constexpr size_t kMaxNodeIdLength = 64;
 constexpr size_t kMaxNodeNameLength = 512;
 constexpr size_t kMaxHostLength = 253;
@@ -123,6 +125,35 @@ std::string SubtractCanonicalDecimals(std::string_view lhs,
     reversed.pop_back();
   }
   std::ranges::reverse(reversed);
+  return reversed;
+}
+
+std::optional<std::string> AddCanonicalDecimalsUint128(std::string_view lhs,
+                                                       std::string_view rhs) {
+  if (!IsCanonicalUnsignedDecimal(lhs) || !IsCanonicalUnsignedDecimal(rhs)) {
+    return std::nullopt;
+  }
+  const size_t max_len = std::max(lhs.size(), rhs.size());
+  std::string reversed;
+  reversed.reserve(max_len + 1);
+  int carry = 0;
+  for (size_t idx = 0; idx < max_len; ++idx) {
+    const int lhs_digit =
+        idx < lhs.size() ? (lhs[lhs.size() - 1 - idx] - '0') : 0;
+    const int rhs_digit =
+        idx < rhs.size() ? (rhs[rhs.size() - 1 - idx] - '0') : 0;
+    const int sum = lhs_digit + rhs_digit + carry;
+    reversed.push_back(static_cast<char>('0' + (sum % 10)));
+    carry = sum / 10;
+  }
+  if (carry > 0) {
+    reversed.push_back(static_cast<char>('0' + carry));
+  }
+  std::ranges::reverse(reversed);
+  if (!IsCanonicalUnsignedDecimal(reversed) ||
+      CompareCanonicalDecimals(reversed, kMaxUint128Decimal) > 0) {
+    return std::nullopt;
+  }
   return reversed;
 }
 
@@ -273,6 +304,31 @@ std::optional<PortalSubscriptionUsage> ValidatePortalSubscriptionUsage(
       .remaining_bytes = std::string(*remaining_bytes),
       .usage_measured_at = std::move(measured),
   };
+}
+
+std::optional<PortalSubscriptionUsage>
+ValidatePortalSubscriptionUsageFromDirectionalCounters(
+    std::optional<std::string_view> total_bytes,
+    std::optional<std::string_view> up_bytes,
+    std::optional<std::string_view> down_bytes,
+    std::optional<std::string_view> usage_measured_at) {
+  if (!total_bytes || !up_bytes || !down_bytes ||
+      !IsCanonicalUnsignedDecimal(*total_bytes) ||
+      CompareCanonicalDecimals(*total_bytes, kMaxUint128Decimal) > 0 ||
+      !IsCanonicalUnsignedDecimal(*up_bytes) ||
+      !IsCanonicalUnsignedDecimal(*down_bytes)) {
+    return std::nullopt;
+  }
+  const auto used = AddCanonicalDecimalsUint128(*up_bytes, *down_bytes);
+  if (!used) {
+    return std::nullopt;
+  }
+  const std::string remaining =
+      CompareCanonicalDecimals(*total_bytes, *used) > 0
+          ? SubtractCanonicalDecimals(*total_bytes, *used)
+          : std::string("0");
+  return ValidatePortalSubscriptionUsage(*total_bytes, *used, remaining,
+                                         usage_measured_at);
 }
 
 PortalProxyNodeValidationResult ValidatePortalProxyNodeDetailed(

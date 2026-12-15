@@ -7,7 +7,7 @@
 namespace aegis_access {
 namespace {
 
-constexpr char kBase64Alphabet[] =
+constexpr std::string_view kBase64Alphabet =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 std::string EncodeBase64(std::string_view input) {
@@ -47,9 +47,8 @@ std::string EncodeBase64(std::string_view input) {
 }
 
 void SecureZeroString(std::string& secret) {
-  volatile char* p = secret.data();
-  for (size_t i = 0; i < secret.size(); ++i) {
-    p[i] = 0;
+  for (char& ch : secret) {
+    *static_cast<volatile char*>(&ch) = 0;
   }
   secret.clear();
 }
