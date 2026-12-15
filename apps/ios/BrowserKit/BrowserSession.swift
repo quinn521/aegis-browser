@@ -200,6 +200,12 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     private var provisionalDeadline: Task<Void, Never>?
     private var retiringStoreReleases: [@MainActor () -> Void] = []
     private var deferredDocumentNavigationID: String?
+    private var policyCancelledNavigationID: String?
+    private enum ExternalBlockEvidence {
+        case blocked
+        case tentative(dialogID: UUID?)
+    }
+    private var pendingExternalBlock: (navigationID: String, target: URL, evidence: ExternalBlockEvidence)?
     private var restoreNavigationAwaitingRoute: String?
     private var routePolicyWait: Task<Void, Never>?
     public var isWaitingForRoutePolicy: Bool { routePolicyWait != nil }
@@ -367,7 +373,8 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     private var oneShotPolicyURL: URL?
     private var evaluatingMainFramePolicy = false
     public func authorizesOneShotRequest(to url: URL) -> Bool {
-        guard attempt.isOneShotRecovery, attempt.recoveryOperationID != nil else { return false }
+        guard policyCancelledNavigationID != attempt.navigationID,
+              attempt.isOneShotRecovery, attempt.recoveryOperationID != nil else { return false }
         return evaluatingMainFramePolicy ? oneShotPolicyURL == url : attempt.url == url
     }
     var currentAttemptIDForTests: String { attempt.navigationID }
@@ -668,6 +675,8 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         lastMainFrameFailure = nil
         mainFrameRouteTargetURL = nil
         if pausedRegionLookupURL != nil { pausedRegionLookupURL = nil }
+        policyCancelledNavigationID = nil
+        pendingExternalBlock = nil
         navigationState.begin(url: url, method: method, unsafeReplay: hasReplayableBody, policyType: policyType)
     }
 
@@ -676,9 +685,78 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     private func retireNavigationIdentity(_ navigation: WKNavigation?) { navigationState.retire(navigation) }
     private func retireAllNavigationIdentities() {
         approvedMainFrameNavigationID = nil
+        policyCancelledNavigationID = nil
+        pendingExternalBlock = nil
         provisionalNavigation = nil
         provisionalDeadline?.cancel()
         navigationState.retireAll()
+    }
+
+    // A queued address can already own current while pendingNavigation still
+    // points to the preceding load.
+    private var pendingPolicyOwner: MainFrameAttempt? {
+        guard isLoading, let pendingNavigation,
+              let owner = navigationState.recorded(for: pendingNavigation),
+              isLatestAttempt(owner), committedRequest.map(isLatestAttempt) != true else { return nil }
+        return owner
+    }
+
+    private func handleExternalAppAction(_ action: WKNavigationAction, in view: WKWebView, target: URL) {
+        guard action.sourceFrame.isMainFrame, action.targetFrame?.isMainFrame == true,
+              !action.shouldPerformDownload, let owner = pendingPolicyOwner,
+              navigationState.programmaticPolicyNavigationID == nil else {
+            confirmExternalAppHandoff(target, from: view, action: action)
+            return
+        }
+
+        var confirmed = navigationState.hasConfirmedRedirectPolicy(to: target, type: action.navigationType)
+        #if compiler(>=6.4)
+        if #available(iOS 27.0, *), let navigation = action.mainFrameNavigation {
+            guard navigation === pendingNavigation else {
+                // A second link on the surviving document owns its own policy decision.
+                confirmExternalAppHandoff(target, from: view, action: action)
+                return
+            }
+            confirmed = true
+        }
+        #endif
+
+        guard confirmed || owner.acceptsRedirectPolicy(action.navigationType) else {
+            confirmExternalAppHandoff(target, from: view, action: action)
+            return
+        }
+        if !confirmed, action.navigationType == .linkActivated, view !== protectedRealm {
+            // Older WebKit can report both clicks and redirects as linkActivated.
+            // Only a matching interruption can attribute this target to the load.
+            let previous = javaScriptDialog?.id
+            confirmExternalAppHandoff(target, from: view, action: action)
+            let dialogID = javaScriptDialog?.id
+            pendingExternalBlock = (owner.navigationID, target, .tentative(dialogID: dialogID == previous ? nil : dialogID))
+            return
+        }
+
+        if view !== protectedRealm { lastPolicyIntervention = navigationDecision(target) }
+        pendingExternalBlock = (owner.navigationID, target, .blocked)
+        cancelNavigationForPolicy(for: view, target: target)
+    }
+
+    private func cancelNavigationForPolicy(for webView: WKWebView, target: URL) {
+        guard webView === loadedWebView, let owner = pendingPolicyOwner,
+              owner.url == target else { return }
+        policyCancelledNavigationID = owner.navigationID
+        if provisionalNavigation === pendingNavigation {
+            provisionalNavigation = nil
+            provisionalDeadline?.cancel()
+        }
+        pendingNavigation = nil
+        isLoading = false
+        realignedNavigationURL = nil
+        contentRulesNavigationURL = nil
+        clearPendingAddressNavigation()
+        invalidateDeferredDocumentLoad()
+        loadingErrorAllowsProxyRetry = false
+        updateMainFrameRouteTarget(nil)
+        refreshState()
     }
 
     /// Records the actual main-frame URL/method for policy-allowed navigations,
@@ -1160,7 +1238,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     }
 
     public var safeRouteReloadRequest: URLRequest? {
-        guard !isDisposed, Self.safeProxyURL(attempt.url),
+        guard !isDisposed, policyCancelledNavigationID != attempt.navigationID, Self.safeProxyURL(attempt.url),
               ["GET", "HEAD"].contains(attempt.method), !attempt.hasReplayableBody else { return nil }
         var request = URLRequest(url: attempt.url, timeoutInterval: 30)
         request.httpMethod = attempt.method
@@ -1837,17 +1915,17 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         }
         let localOrInternal = ["aegis", "about"].contains(requestURL.scheme ?? "") ||
             (requestURL.scheme == "http" && ["127.0.0.1", "localhost", "[::1]", "::1"].contains(requestURL.host ?? ""))
+        if ExternalAppURL.isHandOff(requestURL) {
+            handleExternalAppAction(navigationAction, in: webView, target: requestURL)
+            finish(.cancel)
+            return
+        }
         if navigationAction.targetFrame?.isMainFrame != false, !allowsNavigationFromLocationProtectedView(webView, to: requestURL) {
             if navigationAction.targetFrame != nil, isLoading {
                 loadingErrorAllowsProxyRetry = false
                 loadingErrorPresentation = .resource("位置保护已阻止跨网站跳转。")
                 isLoading = false
             }
-            finish(.cancel)
-            return
-        }
-        if ExternalAppURL.isHandOff(requestURL) {
-            confirmExternalAppHandoff(requestURL, from: webView, action: navigationAction)
             finish(.cancel)
             return
         }
@@ -1898,8 +1976,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         if decision.kind == .blocked {
             blockNavigation(decision)
             lastPolicyIntervention = decision
-            pendingNavigation = nil
-            isLoading = false
+            cancelNavigationForPolicy(for: webView, target: requestURL)
             finish(.cancel)
             return
         }
@@ -1942,6 +2019,36 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
             (proxyLandingParent, proxyLandingTarget) = previousLanding
             isLoading = false
             finish(.cancel)
+            return
+        }
+        func handOffActionDownload(_ target: URL) {
+            if webView !== protectedRealm { onDownload?(target) }
+            finish(.cancel)
+        }
+        // The visible page can still initiate its own download after a
+        // different host failed. Its action needs no new document route.
+        if navigationAction.shouldPerformDownload,
+           navigationAction.sourceFrame.isMainFrame, let committed = liveCommittedRequest,
+           let origin = BrowserPreferences.origin(committed.url),
+           BrowserPreferences.origin(requestURL) == origin {
+            // Never turn an unsafe request into a URL-only download, or
+            // fall through to a document load if the cleaned target is invalid.
+            guard safeToReplay, let host = Self.routingHost(of: requestURL),
+                  hostCoordinator?.requiresLocationPrivacy(tab: self, host: host) != true else {
+                finish(.cancel)
+                return
+            }
+            if decision.kind == .sanitized {
+                guard let cleaned = URL(string: decision.effectiveURL), cleaned != requestURL,
+                      BrowserPreferences.origin(cleaned) == origin,
+                      navigationDecision(cleaned, method: method).kind == .allow else {
+                    finish(.cancel)
+                    return
+                }
+                handOffActionDownload(cleaned)
+            } else {
+                handOffActionDownload(requestURL)
+            }
             return
         }
         let hostMismatch = requestedURL.map { Self.routingHost(of: $0) != Self.routingHost(of: requestURL) } ?? false
@@ -2031,8 +2138,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         switch decision.kind {
         case .allow:
             if navigationAction.shouldPerformDownload {
-                if webView !== protectedRealm { onDownload?(requestURL) }
-                finish(.cancel)
+                handOffActionDownload(requestURL)
                 return
             }
             if lastPolicyIntervention?.kind != .sanitized
@@ -2065,8 +2171,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         case .blocked:
             blockNavigation(decision)
             lastPolicyIntervention = decision
-            pendingNavigation = nil
-            isLoading = false
+            cancelNavigationForPolicy(for: webView, target: requestURL)
             finish(.cancel)
         case .sanitized:
             guard let cleanedURL = URL(string: decision.effectiveURL),
@@ -2080,8 +2185,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
                     phishingScore: decision.phishingScore,
                     reasonCodes: decision.reasonCodes + ["invalid_sanitized_target"]
                 )
-                pendingNavigation = nil
-                isLoading = false
+                cancelNavigationForPolicy(for: webView, target: requestURL)
                 finish(.cancel)
                 return
             }
@@ -2102,13 +2206,25 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         }
     }
 
+    // A policy interruption can advance the epoch without replacing the
+    // document. This exception is for address changes only, never route approval.
+    private func survivingDocument(in view: WKWebView) -> MainFrameAttempt? {
+        guard view === loadedWebView, let committed = liveCommittedRequest else { return nil }
+        if isLatestAttempt(committed) {
+            return committedDocument?.epoch == navigationEpoch ? committed : nil
+        }
+        guard policyCancelledNavigationID == attempt.navigationID, !isLoading,
+              pendingNavigation == nil, loadingErrorPresentation == nil,
+              lastMainFrameFailure == nil, protectionIncident == nil else { return nil }
+        return committed
+    }
+
     private func isPageFragmentNavigation(_ action: WKNavigationAction, in view: WKWebView, to target: URL) -> Bool {
         guard action.navigationType == .other || action.navigationType == .linkActivated,
               action.sourceFrame.isMainFrame, (action.request.httpMethod ?? "GET") == "GET",
               Self.canReplayForRoute(action.request), Self.safeProxyURL(target),
               navigationState.programmaticPolicyNavigationID == nil, pendingAddressNavigation == nil,
-              let committed = liveCommittedRequest, isLatestAttempt(committed),
-              committedDocument?.epoch == navigationEpoch, let liveAddress = view.url,
+              let committed = survivingDocument(in: view), let liveAddress = view.url,
               let origin = BrowserPreferences.origin(committed.url), BrowserPreferences.origin(liveAddress) == origin,
               var source = URLComponents(url: liveAddress, resolvingAgainstBaseURL: false),
               var destination = URLComponents(url: target, resolvingAgainstBaseURL: false),
@@ -2178,6 +2294,8 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         guard webView === loadedWebView, isCurrent(navigation) else { return }
         deliveredDocumentLoads.removeAll()
         clearPendingAddressNavigation()
+        policyCancelledNavigationID = nil
+        pendingExternalBlock = nil
         historyNavigation = nil
         provisionalNavigation = nil
         provisionalDeadline?.cancel()
@@ -2209,6 +2327,8 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
             return
         }
         clearPendingAddressNavigation()
+        policyCancelledNavigationID = nil
+        pendingExternalBlock = nil
         retireNavigationIdentity(navigation)
         retireUnboundAttempt(navigationID: attempt.navigationID)
         if deferredDocumentNavigationID == attempt.navigationID {
@@ -2281,17 +2401,38 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
             noteUnidentifiedMainFrameFailure(nsError, for: nil)
             return
         }
+        if let navigation, navigation === provisionalNavigation {
+            provisionalNavigation = nil
+            provisionalDeadline?.cancel()
+        }
         pendingNavigation = nil
         isLoading = false
         clearPendingAddressNavigation()
         invalidateDeferredDocumentLoad()
         retireUnboundAttempt(navigationID: recorded.navigationID)
-        if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
+        let interrupted = nsError.domain == "WebKitErrorDomain" && nsError.code == 102
+        if interrupted, let block = pendingExternalBlock, block.navigationID == recorded.navigationID {
+            // An independent action can arrive while another request is
+            // loading. Require the redirected request or failing URL to agree.
+            let failedURL = nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL
+            let failedString = nsError.userInfo[NSURLErrorFailingURLStringErrorKey] as? String
+            if recorded.url == block.target || failedURL == block.target || failedString == block.target.absoluteString {
+                policyCancelledNavigationID = recorded.navigationID
+                if case let .tentative(dialogID) = block.evidence {
+                    if let dialogID, javaScriptDialog?.id == dialogID { cancelJavaScriptDialog() }
+                    if webView !== protectedRealm { lastPolicyIntervention = navigationDecision(block.target) }
+                }
+            }
+        }
+        pendingExternalBlock = nil
+        if (nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled)
+            || (interrupted && policyCancelledNavigationID == recorded.navigationID) {
             loadingErrorAllowsProxyRetry = false
             refreshState()
             updateMainFrameRouteTarget(nil)
             return
         }
+        policyCancelledNavigationID = nil
         let method = recorded.method.uppercased()
         let failedURL = recorded.url
         let failureID = recorded.failureID
@@ -2345,12 +2486,18 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         self.webView(webView, didFailProvisionalNavigation: navigation, withError: error)
     }
 
+    func handOffDownloadResponse(_ url: URL, in webView: WKWebView) {
+        guard webView === loadedWebView, !isDisposed else { return }
+        cancelNavigationForPolicy(for: webView, target: url)
+        if webView !== protectedRealm { onDownload?(url) }
+    }
+
     public func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
                         decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
         guard webView === loadedWebView, !isDisposed else { decisionHandler(.cancel); return }
         if navigationResponse.isForMainFrame, !navigationResponse.canShowMIMEType,
            let url = navigationResponse.response.url {
-            if webView !== protectedRealm { onDownload?(url) }
+            handOffDownloadResponse(url, in: webView)
             decisionHandler(.cancel)
         } else { decisionHandler(.allow) }
     }
@@ -2492,7 +2639,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     }
 
     private func confirmExternalAppHandoff(_ url: URL, from view: WKWebView, action: WKNavigationAction) {
-        guard Self.canConfirmExternalAppHandoff(
+        guard view !== protectedRealm, Self.canConfirmExternalAppHandoff(
             navigationType: action.navigationType, sourceIsMainFrame: action.sourceFrame.isMainFrame,
             targetIsMainFrame: action.targetFrame?.isMainFrame
         ), let scheme = url.scheme else { return }
@@ -2730,7 +2877,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         // callback. Keep the original document and route authorization intact.
         guard view === loadedWebView, !isLoading, !view.isLoading, pendingAddressNavigation == nil,
               loadingErrorPresentation == nil, lastMainFrameFailure == nil, protectionIncident == nil,
-              let committed = liveCommittedRequest, isLatestAttempt(committed),
+              let committed = survivingDocument(in: view),
               let address = view.url, address != url, Self.safeProxyURL(address),
               let origin = BrowserPreferences.origin(committed.url),
               BrowserPreferences.origin(address) == origin else { return }
@@ -2745,7 +2892,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     private func refreshState() {
         updateTitle(webView.title, url: webView.url)
         url = webView.url
-        if !isLoading, loadingErrorPresentation == nil, let url {
+        if !isLoading, loadingErrorPresentation == nil, policyCancelledNavigationID == nil, let url {
             committedRequest?.url = url
         }
         if let failure = lastMainFrameFailure { requestedURL = failure.url }
@@ -3334,6 +3481,7 @@ public final class BrowserSession: ObservableObject {
             configuration.websiteDataStore = store
             configuration.userContentController = WKUserContentController()
             configuration.preferences.javaScriptCanOpenWindowsAutomatically = preferences.values.allowPopups
+            configuration.allowsInlineMediaPlayback = true
             configuration.mediaTypesRequiringUserActionForPlayback = preferences.values.requireMediaGesture ? .all : []
             configuration.setURLSchemeHandler(FixtureSchemeHandler(), forURLScheme: "aegis")
             runtime.apply(to: configuration)
@@ -3343,6 +3491,7 @@ public final class BrowserSession: ObservableObject {
         if suppliedConfiguration != nil {
             // Preserve WebKit's process pool/opener configuration; isolate our tab-local hooks.
             configuration.userContentController = WKUserContentController()
+            configuration.allowsInlineMediaPlayback = true
         }
 
         #if DEBUG
