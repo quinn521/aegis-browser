@@ -1,6 +1,23 @@
 import XCTest
 
 @MainActor final class FilePreviewUITests: XCTestCase {
+    func testEnglishReaderPreservesChineseDocumentText() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("文件预览-\(UUID().uuidString).txt")
+        try Data("工作表".utf8).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        app.open(url)
+
+        let reader = app.webViews
+        XCTAssertTrue(reader.staticTexts["工作表"].firstMatch.waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertTrue(reader.buttons["Find next"].firstMatch.exists)
+        XCTAssertTrue(reader.buttons["Copy text"].firstMatch.exists)
+        XCTAssertFalse(reader.buttons["查找下一个"].firstMatch.exists)
+        XCTAssertFalse(reader.buttons["复制文本"].firstMatch.exists)
+    }
+
     func testOpenExternalTextFile() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--ui-testing", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]

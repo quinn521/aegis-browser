@@ -9,6 +9,25 @@
   let rowPage = 0, colPage = 0, source = false, match = null, lastQuery = '';
   const notify = value => { $('status').textContent = value; };
 
+  // Only address reader-owned controls. Never translate document nodes, names or input.
+  let ui;
+  function configure(locale) {
+    const {lang, messages} = globalThis.AegisFileI18n.resolve(locale);
+    ui = messages;
+    document.documentElement.lang = lang;
+    document.title = ui.title;
+    $('filename').textContent = ui.title;
+    $('query').placeholder = ui.query;
+    $('query').setAttribute('aria-label', ui.query);
+    $('find-next').textContent = ui.find;
+    $('encoding-name').textContent = ui.encoding;
+    $('encoding').options[0].textContent = ui.auto;
+    $('sheet-name').textContent = ui.sheet;
+    $('sheet-tools').setAttribute('aria-label', ui.sheet);
+    $('pages').setAttribute('aria-label', ui.pages);
+    for (const id of ['copy', 'source', 'cancel', 'previous', 'next', 'left', 'right']) $(id).textContent = ui[id];
+  }
+
   // 仅允许此应用静态 Worker；文档提供的字符串永远不进入脚本 URL。
   const workerPolicy = globalThis.trustedTypes?.createPolicy('aegis-file-scripts', {
     createScriptURL(value) {
@@ -49,13 +68,14 @@
     $('previous').disabled = current === 0; $('next').disabled = current + 1 >= total;
     for (const id of ['left', 'right']) setHidden(id, !horizontal);
     $('left').disabled = column === 0; $('right').disabled = column + 1 >= columns;
-    $('position').textContent = (current + 1) + ' / ' + total + (horizontal ? ' · 列 ' + columnName(column * columnCount) + ' 起' : '');
+    const start = horizontal ? ' · ' + ui.columns.replace('{column}', columnName(column * columnCount)) : '';
+    $('position').textContent = (current + 1) + ' / ' + total + start;
   }
   function showGrid() {
     const sheet = sheets(), start = rowPage * rowCount, left = colPage * columnCount;
     const table = element('table'); table.className = 'grid';
     const header = table.createTHead().insertRow();
-    header.append(element('th', '行'));
+    header.append(element('th', ui.row));
     for (let col = left; col < Math.min(left + columnCount, sheet.columns); col++) header.append(element('th', columnName(col)));
     const body = table.createTBody(), rows = new Map();
     for (let row = start; row < Math.min(start + rowCount, sheet.rows); row++) {
@@ -69,10 +89,10 @@
       if (row < start || !rows.has(row) || col < left || col >= left + columnCount) continue;
       const td = rows.get(row).cells[col - left + 1];
       td.textContent = value;
-      if (missing) td.append(element('small', '（文件未保存计算结果）'));
+      if (missing) td.append(element('small', ui.missing));
       if (match === cell) td.className = 'match';
     }
-    $('page').replaceChildren(sheet.cells.length ? table : element('p', '此工作表为空。'));
+    $('page').replaceChildren(sheet.cells.length ? table : element('p', ui.empty));
     pages(rowPage, Math.max(1, Math.ceil(sheet.rows / rowCount)), colPage, Math.max(1, Math.ceil(sheet.columns / columnCount)));
   }
   function showText() {
@@ -120,8 +140,10 @@
     setHidden('find', false);
     setHidden('copy', !['text', 'markdown'].includes(result.kind));
     setHidden('source', result.kind !== 'markdown');
-    $('source').textContent = '查看原文';
-    if (result.encoding && $('encoding').value === 'auto') $('encoding').options[0].textContent = '自动（' + result.encoding.toUpperCase() + '）';
+    $('source').textContent = ui.source;
+    if (result.encoding && $('encoding').value === 'auto') {
+      $('encoding').options[0].textContent = ui.detected.replace('{encoding}', result.encoding.toUpperCase());
+    }
     if (result.kind === 'sheet') {
       result.sheets.forEach((sheet, i) => { const option = element('option', sheet.name); option.value = i; $('sheet').append(option); });
       setHidden('sheet-tools', false);
@@ -132,7 +154,7 @@
     const encoding = $('encoding').value;
     reset(); $('filename').textContent = file.name;
     setHidden('encoding-label', !/\.(txt|log|json|csv|md|markdown)$/i.test(file.name));
-    notify('正在读取…'); setHidden('cancel', false);
+    notify(ui.reading); setHidden('cancel', false);
     try {
       const url = blobWorker || 'worker.js';
       const current = new Worker(workerPolicy ? workerPolicy.createScriptURL(url) : url);
@@ -140,26 +162,37 @@
       // 回调与本次任务绑定；取消或切换文件后丢弃旧回复。
       current.onmessage = ({data}) => {
         if (current !== job) return;
-        if (data.error) fail(data.error);
-        else { try { receive(data.result); } catch { fail('文件内容无法显示。'); } }
+        if (data.error) {
+          const known = typeof data.error === 'string' && Object.hasOwn(ui, data.error);
+          return fail(known ? ui[data.error] : ui.unknown);
+        }
+        try { receive(data.result); } catch { fail(ui.displayError); }
       };
-      current.onerror = () => { if (current === job) fail('文件读取组件未能启动。'); };
-      timer = setTimeout(() => { if (current === job) fail('读取时间过长，请使用其他应用打开。'); }, 30000);
-      current.postMessage({name: file.name, bytes: file.bytes, encoding});
-    } catch { fail('文件读取组件未能启动。'); }
+      current.onerror = () => { if (current === job) fail(ui.startError); };
+      timer = setTimeout(() => { if (current === job) fail(ui.timeout); }, 30000);
+      current.postMessage({name: file.name, bytes: file.bytes, encoding, unsupportedImage: ui.image});
+    } catch { fail(ui.startError); }
   }
-  function openBytes(name, value) {
-    reset(); file = null; $('encoding').value = 'auto'; $('encoding').options[0].textContent = '自动';
-    if (typeof name !== 'string') return fail('无效的文件名。');
+  function prepare(name, locale) {
+    reset(); file = null; $('encoding').value = 'auto';
+    configure(locale);
+    if (typeof name !== 'string') { fail(ui.invalidName); return false; }
     $('filename').textContent = name;
-    const bytes = new Uint8Array(value);
-    if (bytes.byteLength > maxBytes) return fail('文件超过 20 MiB，请使用其他应用打开。');
+    return true;
+  }
+  function readBytes(name, bytes) {
+    if (bytes.byteLength > maxBytes) return fail(ui.tooLarge);
     file = {name, bytes: bytes.buffer}; load();
   }
-  function openBase64(name, value) {
-    if (typeof value !== 'string' || value.length > 4 * Math.ceil(maxBytes / 3)) { reset(); file = null; return fail('文件超过 20 MiB。'); }
-    try { openBytes(name, Uint8Array.from(atob(value), char => char.charCodeAt(0))); }
-    catch { reset(); file = null; fail('无法读取文件内容。'); }
+  function openBytes(name, value, locale) {
+    if (!prepare(name, locale)) return;
+    readBytes(name, new Uint8Array(value));
+  }
+  function openBase64(name, value, locale) {
+    if (!prepare(name, locale)) return;
+    if (typeof value !== 'string' || value.length > 4 * Math.ceil(maxBytes / 3)) return fail(ui.tooLarge);
+    try { readBytes(name, Uint8Array.from(atob(value), char => char.charCodeAt(0))); }
+    catch { reset(); file = null; fail(ui.readError); }
   }
   function installWorkerSource(sourceCode) {
     if (location.protocol !== 'file:' || typeof sourceCode !== 'string') return;
@@ -203,17 +236,17 @@
       }
     }
     if (found) $('page').querySelector('mark, .match')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
-    notify(found ? '' : '未找到匹配内容。');
+    notify(found ? '' : ui.noMatch);
   }
   $('find').onsubmit = event => { event.preventDefault(); findNext(); };
   $('encoding').onchange = load;
   $('sheet').onchange = () => { rowPage = 0; colPage = 0; match = null; notify(''); draw(); };
-  $('source').onclick = () => { source = !source; match = null; rowPage = 0; $('source').textContent = source ? '查看排版' : '查看原文'; draw(); };
+  $('source').onclick = () => { source = !source; match = null; rowPage = 0; $('source').textContent = source ? ui.formatted : ui.source; draw(); };
   $('copy').onclick = async () => {
-    try { await navigator.clipboard.writeText(result.text); notify('已复制文本。'); }
-    catch { const range = document.createRange(); range.selectNodeContents($('page')); getSelection().removeAllRanges(); getSelection().addRange(range); notify('已选中本页内容，可使用系统复制。'); }
+    try { await navigator.clipboard.writeText(result.text); notify(ui.copied); }
+    catch { const range = document.createRange(); range.selectNodeContents($('page')); getSelection().removeAllRanges(); getSelection().addRange(range); notify(ui.selected); }
   };
-  $('cancel').onclick = () => { stop(); notify('已取消读取。'); };
+  $('cancel').onclick = () => { stop(); notify(ui.cancelled); };
   $('previous').onclick = () => { rowPage--; draw(); };
   $('next').onclick = () => { rowPage++; draw(); };
   $('left').onclick = () => { colPage--; draw(); };
@@ -223,8 +256,11 @@
     addEventListener('message', event => {
       if (event.origin !== chromiumOrigin || event.source !== parent) return;
       const data = event.data;
-      if (data?.type === 'aegis-file-open' && data.bytes instanceof ArrayBuffer) openBytes(data.name, data.bytes);
-      if (data?.type === 'aegis-file-ready-request') parent.postMessage({type: 'aegis-file-ready'}, chromiumOrigin);
+      if (data?.type === 'aegis-file-open' && data.bytes instanceof ArrayBuffer) openBytes(data.name, data.bytes, data.locale);
+      if (data?.type === 'aegis-file-ready-request') {
+        if (!ui) { configure(data.locale); notify(ui.choose); }
+        parent.postMessage({type: 'aegis-file-ready'}, chromiumOrigin);
+      }
     });
     parent.postMessage({type: 'aegis-file-ready'}, chromiumOrigin);
   }

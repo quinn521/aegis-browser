@@ -104,3 +104,21 @@ test('带图片的 Word 提供本地图片数据和正文', async () => {
   assert.match(markup, /data:image\/png;base64,/);
   assert.match(markup, /引用文献/);
 });
+
+test('Word localizes only generated image descriptions, retaining author-supplied alt text', async () => {
+  const {context} = reader();
+  const bytes = readFileSync(new URL('meeting.docx', fixtures));
+  const descriptions = [];
+  context.mammoth = {
+    images: {imgElement: convert => convert},
+    async convertToHtml(input, {convertImage}) {
+      for (const altText of [undefined, '图片格式不受支持']) {
+        const image = await convertImage({contentType: 'image/tiff', altText});
+        descriptions.push(image.alt);
+      }
+      return {value: ''};
+    },
+  };
+  await context.AegisFileParser.parse('会议.docx', Uint8Array.from(bytes).buffer, 'auto', 'Unsupported image format');
+  assert.deepEqual(descriptions, ['Unsupported image format', '图片格式不受支持']);
+});

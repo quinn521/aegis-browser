@@ -405,3 +405,4 @@
 0404-offer-external-file-fallback-400.patch
 0405-fix-android-preview-static-checks-401.patch
 0406-localize-pdf-pagination-402.patch
+0407-localize-offline-file-reader.patch

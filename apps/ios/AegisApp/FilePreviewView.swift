@@ -102,6 +102,7 @@ struct FileReaderWebView: UIViewRepresentable {
         }
         func webView(_ web: WKWebView, didFinish navigation: WKNavigation!) {
             task?.cancel()
+            let locale = AegisLocalization.current.dialect
             task = Task { [weak web, weak self, item] in
                 do {
                     guard let root = self?.page?.deletingLastPathComponent() else { throw FilePreviewItem.Failure.failed }
@@ -112,12 +113,15 @@ struct FileReaderWebView: UIViewRepresentable {
                         """
                         document.getElementById('filename')?.setAttribute('hidden', '');
                         globalThis.AegisFiles.installWorkerSource(worker);
-                        await globalThis.AegisFiles.openBase64(name, encoded);
+                        await globalThis.AegisFiles.openBase64(name, encoded, locale);
                         return true;
                         """,
-                        arguments: ["name": item.url.lastPathComponent, "encoded": encoded, "worker": worker], in: nil, contentWorld: .page)
+                        arguments: ["name": item.url.lastPathComponent, "encoded": encoded, "worker": worker, "locale": locale],
+                        in: nil, contentWorld: .page)
                 } catch {
-                    if !Task.isCancelled { self?.failed(error.localizedDescription) }
+                    if !Task.isCancelled {
+                        self?.failed((error as? FilePreviewItem.Failure ?? .failed).localizedDescription)
+                    }
                 }
             }
         }
@@ -142,7 +146,7 @@ struct FileReaderWebView: UIViewRepresentable {
             return (bytes.base64EncodedString(), worker.joined(separator: "\n;\n"))
         }
         func webView(_ web: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            failed(error.localizedDescription)
+            failed(FilePreviewItem.Failure.failed.localizedDescription)
         }
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             failed(FilePreviewItem.Failure.failed.localizedDescription)

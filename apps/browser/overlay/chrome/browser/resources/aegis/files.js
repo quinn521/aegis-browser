@@ -1,8 +1,22 @@
 // Copyright 2026 GCSA
+import '/strings.m.js';
+import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
+import {resolveFilesLocale} from './files_i18n.js';
 import {sendWithPromise} from 'chrome://resources/js/cr.js';
 
 const $ = id => document.getElementById(id);
 const frame = $('reader');
+const locale = loadTimeData.getString('aegisLocale');
+const {lang, messages: ui} = resolveFilesLocale(locale);
+document.documentElement.lang = lang;
+document.title = ui.open;
+$('file-tools').setAttribute('aria-label', ui.files);
+$('system-picker').textContent = $('local-label').textContent = document.title;
+$('external').textContent = ui.external;
+$('original').textContent = ui.original;
+$('native').textContent = ui.native;
+frame.title = ui.title;
+
 const viewerOrigin = 'chrome-untrusted://aegis-files';
 const maxBytes = 20 * 1024 * 1024;
 const nativeTypes = new Map([
@@ -25,14 +39,14 @@ function deliver() {
   if (!ready || !pending) return;
   const {name, bytes} = pending;
   pending = null; frame.hidden = false;
-  frame.contentWindow.postMessage({type: 'aegis-file-open', name, bytes}, viewerOrigin, [bytes]);
+  frame.contentWindow.postMessage({type: 'aegis-file-open', locale, name, bytes}, viewerOrigin, [bytes]);
 }
 function setFile(name, bytes) { pending = {name, bytes}; say(''); deliver(); }
 addEventListener('message', event => {
   if (event.origin !== viewerOrigin || event.source !== frame.contentWindow) return;
   if (event.data?.type === 'aegis-file-ready') { ready = true; deliver(); }
 });
-function requestReady() { frame.contentWindow.postMessage({type: 'aegis-file-ready-request'}, viewerOrigin); }
+function requestReady() { frame.contentWindow.postMessage({type: 'aegis-file-ready-request', locale}, viewerOrigin); }
 frame.addEventListener('load', requestReady);
 requestReady();
 
@@ -52,11 +66,11 @@ async function choose(file) {
     const open = $('native'); open.href = blobUrl; open.hidden = false;
     say(file.name); return;
   }
-  if (file.size > maxBytes) { say('文件超过 20 MiB，可保存原件或使用系统应用打开。'); return; }
+  if (file.size > maxBytes) { say(ui.localTooLarge); return; }
   try {
     const bytes = await file.arrayBuffer();
     if (generation === ticket) setFile(file.name, bytes);
-  } catch { if (generation === ticket) say('无法读取所选文件。'); }
+  } catch { if (generation === ticket) say(ui.selectedError); }
 }
 const platform = navigator.userAgentData?.platform || navigator.userAgent;
 const desktop = /mac|win/i.test(platform);
@@ -65,7 +79,7 @@ if (desktop || /android/i.test(platform)) {
   $('system-picker').onclick = async () => {
     try { if (await sendWithPromise('aegisPickPreviewFile')) return; } catch {}
     $('system-picker').hidden = true; $('local-picker').hidden = false;
-    say('请点击“打开文件”重新选择。');
+    say(ui.retry);
   };
 }
 $('picker').addEventListener('change', event => { choose(event.target.files[0]); event.target.value = ''; });
@@ -78,29 +92,29 @@ addEventListener('drop', event => {
 async function takeFile() {
   const ticket = reset();
   if (!location.hash) { frame.hidden = false; return; }
-  say('正在读取…');
+  say(ui.reading);
   try {
     const doc = await sendWithPromise('aegisTakePreviewFile');
     if (ticket !== generation) return;
     hasNativeFile = Boolean(doc?.canOpenExternally);
     $('external').hidden = !hasNativeFile;
     if (doc?.error) {
-      const errors = {expired: '文件授权已失效，请重新打开文件。', 'too-large': '文件超过 20 MiB，请使用其他应用打开。', unreadable: '无法读取原文件。'};
-      say(Object.hasOwn(errors, doc.error) ? errors[doc.error] : '无法读取文件，请重新打开。'); return;
+      const errors = {expired: ui.expired, 'too-large': ui.tooLarge, unreadable: ui.unreadable};
+      say(Object.hasOwn(errors, doc.error) ? errors[doc.error] : ui.readError); return;
     }
     if (!doc || typeof doc.name !== 'string' || typeof doc.base64 !== 'string' ||
         doc.base64.length > 4 * Math.ceil(maxBytes / 3)) throw new Error();
     const bytes = Uint8Array.from(atob(doc.base64), ch => ch.charCodeAt(0));
     if (bytes.length > maxBytes) throw new Error();
     setFile(doc.name, bytes.buffer);
-  } catch { if (ticket === generation) say('文件授权已失效，请重新打开文件。'); }
+  } catch { if (ticket === generation) say(ui.expired); }
 }
 $('external').onclick = async () => {
   try {
     if (hasNativeFile) {
-      if (!await sendWithPromise('aegisOpenPreviewExternally')) say('系统无法打开此文件。');
+      if (!await sendWithPromise('aegisOpenPreviewExternally')) say(ui.openError);
     } else if (localFile) await navigator.share({files: [localFile]});
-  } catch (error) { if (error.name !== 'AbortError') say('系统无法打开此文件。'); }
+  } catch (error) { if (error.name !== 'AbortError') say(ui.openError); }
 };
 addEventListener('hashchange', takeFile);
 addEventListener('pagehide', () => { if (blobUrl) URL.revokeObjectURL(blobUrl); });
