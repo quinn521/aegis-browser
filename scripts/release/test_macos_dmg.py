@@ -44,22 +44,68 @@ class MacosDmgTests(unittest.TestCase):
     def test_local_media_uses_ad_hoc_signing_executor(self):
         script = ROOT / 'apps/browser/scripts/build-mac-local-media.sh'
         program = script.read_text().split("<<'PY'\n", 1)[1].split('\nPY', 1)[0]
-        app = ROOT / 'Fixture.app'
+        code = compile(program, str(script), 'exec')
         info = {'AegisProductVersion': '1', 'AegisProductVersionLabel': 'Local'}
         versions = {'product_version': lambda _: ('1', 'Local')}
-        delivery = {key: Mock() for key in ('sign_plan', 'xray_provenance_verifier', 'run_sign_commands')}
-        with (patch('sys.argv', ['-', str(app), str(ROOT)]),
-              patch('runpy.run_path', side_effect=[versions, delivery]),
-              patch.object(Path, 'read_text', return_value='fixture'),
-              patch.object(Path, 'read_bytes', return_value=plistlib.dumps(info)),
-              patch.object(subprocess, 'run') as run):
-            exec(compile(program, str(script), 'exec'), {})
-        delivery['sign_plan'].assert_called_once_with(app, '-')
-        delivery['xray_provenance_verifier'].assert_called_once_with({'signing_mode': 'ad-hoc'})
-        delivery['run_sign_commands'].assert_called_once_with(
-            app, delivery['sign_plan'].return_value, ANY, product_root=ROOT, allow_presigned=True,
-            signed_provenance_verifier=delivery['xray_provenance_verifier'].return_value)
-        run.assert_called_once_with(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(app)], check=True)
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory).resolve() / 'out/AegisMediaLocal'
+            source = out / 'Aegis Browser.app'
+            framework = Path('Contents/Frameworks/Aegis.framework/Versions')
+            helper = framework / 'Current/Helpers/xray'
+            manifest = framework / 'Current/Resources/AegisAccessCore/core-manifest.json'
+            (source / framework / '1/Helpers').mkdir(parents=True)
+            (source / framework / '1/Resources/AegisAccessCore').mkdir(parents=True)
+            (source / framework / 'Current').symlink_to('1')
+            (source / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+            (source / helper).write_bytes(b'locked')
+            (source / manifest).write_bytes(b'original')
+            (out / 'keep').touch()
+
+            def sign(app, *args, **kwargs):
+                self.assertEqual(app.parent.parent, out)
+                self.assertEqual(app.name, source.name)
+                self.assertTrue((app / framework / 'Current').is_symlink())
+                for path, expected in ((helper, b'locked'), (manifest, b'original')):
+                    self.assertFalse((app / path).samefile(source / path))
+                    self.assertEqual((app / path).read_bytes(), expected)
+                    (app / path).write_bytes(app.parent.name.encode())
+
+            def build(fail=False):
+                delivery = {key: Mock() for key in ('sign_plan', 'xray_provenance_verifier', 'run_sign_commands')}
+                delivery['run_sign_commands'].side_effect = sign
+                with (patch('sys.argv', ['-', str(source), str(ROOT)]),
+                      patch('runpy.run_path', side_effect=[versions, delivery]),
+                      patch.object(Path, 'read_text', return_value='fixture'),
+                      patch('builtins.print') as publish,
+                      patch.object(subprocess, 'run') as run):
+                    if fail:
+                        run.side_effect = subprocess.CalledProcessError(1, 'codesign')
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            exec(code, {})
+                        publish.assert_not_called()
+                    else:
+                        exec(code, {})
+                app = delivery['run_sign_commands'].call_args.args[0]
+                delivery['sign_plan'].assert_called_once_with(app, '-')
+                delivery['xray_provenance_verifier'].assert_called_once_with({'signing_mode': 'ad-hoc'})
+                delivery['run_sign_commands'].assert_called_once_with(
+                    app, delivery['sign_plan'].return_value, ANY, product_root=ROOT, allow_presigned=True,
+                    signed_provenance_verifier=delivery['xray_provenance_verifier'].return_value)
+                run.assert_called_once_with(
+                    ['/usr/bin/codesign', '--verify', '--deep', '--strict', str(app)], check=True)
+                self.assertEqual((source / helper).read_bytes(), b'locked')
+                self.assertEqual((source / manifest).read_bytes(), b'original')
+                if not fail:
+                    self.assertIn(str(app), str(publish.call_args_list))
+                return app
+
+            first, second = build(), build()
+            self.assertNotEqual(first, second)
+            self.assertFalse(build(fail=True).parent.exists())
+            self.assertEqual(set(out.iterdir()), {source, out / 'keep', first.parent, second.parent})
+            for app in (first, second):
+                for path in (helper, manifest):
+                    self.assertEqual((app / path).read_bytes(), app.parent.name.encode())
 
     @unittest.skipUnless(platform.system() == 'Darwin', '需要 macOS 系统签名工具')
     def test_reads_real_codesign_entitlements_as_plist(self):
