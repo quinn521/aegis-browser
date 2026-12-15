@@ -19,6 +19,9 @@ Third-party components retain their own licenses and notices.
   and the [corresponding source availability notice](apps/browser/overlay/third_party/aegis_libtorrent/SOURCE_OFFER.txt)
   accompany the Mac App; its unmodified routing header is bundled as a separate resource.
 - **Boost headers** used by the macOS torrent integration: [Boost Software License 1.0](apps/browser/overlay/third_party/aegis_libtorrent/BOOST_LICENSE_1_0.txt). The build still uses host-provided headers; a license notice does not establish a reproducible dependency version.
+- **FFmpeg** (Chromium's fork, [LGPL-2.1-or-later license text](scripts/licenses/media/ffmpeg-lgpl-2.1.txt), [source](https://chromium.googlesource.com/chromium/third_party/ffmpeg.git)): Chromium statically links FFmpeg for open-format media, configured without GPL, non-free or LGPL-3 options. Aegis uses Chromium's own media configuration; H.264/AVC, HEVC and AAC are decoded by the operating system's media frameworks, so this build neither bundles OpenH264 nor FFmpeg's H.264/AAC decoders, and the LGPL grants no patent license for any patented format.
+  - **Source and relinking (LGPL v2.1 Section 6)**: the pinned Chromium revision ([CHROMIUM_COMMIT](apps/browser/CHROMIUM_COMMIT), Android: [ci-pins/android.json](apps/browser/ci-pins/android.json)) determines the FFmpeg revision in Chromium's `DEPS`. Aegis patches, [GN arguments](apps/browser/args/aegis-release.gn) and build scripts are in this repository. For at least three years from distribution, recipients may also request the source and build materials needed to relink a modified FFmpeg via [GitHub issues](https://github.com/gcsagroup/aegis-browser/issues). Modifying FFmpeg for your own use, and reverse engineering to the extent required to debug such modifications, are permitted.
+  - **IJG acknowledgment**: per Chromium's `third_party/ffmpeg/CREDITS.chromium`, portions of FFmpeg (`libavcodec/jfdctfst.c`, `libavcodec/jfdctint_template.c`, `libavcodec/jrevdct.c`) are based in part on the work of the Independent JPEG Group (IJG).
 
 The macOS DMG and stable-channel packagers install [Aegis's additional notices](apps/browser/MACOS_THIRD_PARTY_NOTICES.txt)
 from the verified product checkout into `Contents/Resources/AegisThirdPartyNotices.txt` before signing the staged copy.
@@ -30,6 +33,13 @@ The Chromium metadata in `third_party/aegis_libtorrent` and
 `third_party/aegis_webui_licenses` makes these dependencies discoverable by the
 credits generator on applicable platforms. Source metadata is not proof that a
 particular rebuilt binary contains the generated credits.
+
+Chromium generates the real `chrome://credits` page only when `is_official_build` is true
+([aegis-release.gn](apps/browser/args/aegis-release.gn) does this). The Windows and Android profiles
+([aegis-windows.gn](apps/browser/args/aegis-windows.gn), [aegis-android.gn](apps/browser/args/aegis-android.gn))
+set `is_official_build = false`, so they set `generate_about_credits = true` explicitly; otherwise they would embed
+Chromium's `sample_credits.html` placeholder. The desktop `third_party/aegis_webui_licenses` and
+`third_party/aegis_libtorrent` metadata is registered by a desktop-only patch and is not yet ported to `patches-android/`.
 
 ## Design acknowledgements
 

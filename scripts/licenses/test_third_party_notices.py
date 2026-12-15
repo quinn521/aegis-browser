@@ -662,5 +662,25 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 notices.build_signing_requirement(identity, "bad-team")
 
 
+    def test_macos_notices_include_ffmpeg_lgpl_terms_and_no_bundled_h264_encoder(self):
+        mac_generated = notices.render("macos").decode("utf-8")
+        ios_generated = notices.render("ios").decode("utf-8")
+        for expected in (
+            "FFmpeg (Chromium media library) — LGPL-2.1-or-later",
+            "GNU LESSER GENERAL PUBLIC LICENSE",
+            "Version 2.1, February 1999",
+            "FFmpeg is linked statically into the browser binary",
+            "reverse engineer this software to the extent required to debug",
+            "Independent JPEG Group (IJG)",
+            "decoded by the operating system's media frameworks",
+            "Source file: scripts/licenses/media/ffmpeg-lgpl-2.1.txt",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, mac_generated)
+        # The Chromium media configuration ships no OpenH264, so no notice may claim it.
+        self.assertNotIn("OpenH264", mac_generated)
+        self.assertNotIn("FFmpeg (Chromium media library)", ios_generated)
+
+
 if __name__ == "__main__":
     unittest.main()

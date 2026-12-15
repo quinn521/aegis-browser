@@ -12,6 +12,9 @@ aegis_link_portal = getenv("AEGIS_LINK_PRODUCTION_PORTAL")
 is_debug = false
 is_component_build = false
 is_official_build = false
+# 非 official 构建默认只嵌入 Chromium 的示例 chrome://credits 页面。
+# 发行的 mini_installer 必须带上真实的第三方许可（含 FFmpeg 的 LGPL 声明），故显式生成。
+generate_about_credits = true
 # 非官方 Chromium 即使使用 Release 也默认启用 DCHECK 和昂贵一致性检查。
 # 面向用户的安装包显式关闭调试检查，避免样式与布局热路径重复验证；保留普通 CHECK 和沙箱。
 dcheck_always_on = false

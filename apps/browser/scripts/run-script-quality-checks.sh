@@ -105,6 +105,7 @@ run_check '网页电池隐私验收自测' node ./scripts/verify-web-battery-run
 run_check '桌面设置与订阅分流' node --test ./scripts/aegis-link-proxy_test.mjs ./scripts/settings-aegis-lifecycle_test.mjs
 run_check '桌面产品标识' python3 ./scripts/desktop-branding_test.py
 run_check '桌面产品图标' python3 ./scripts/desktop-product-icons_test.py
+run_check '发行构建的 chrome://credits 配置' node --test ./tests/media/about-credits-profiles.test.mjs
 run_check 'Aegis Link profile sync' node --test ./scripts/aegis-link-sync_test.mjs
 run_check 'Aegis Link proxy and macOS acceleration UI' node --test ./scripts/aegis-link-proxy_test.mjs
 run_check 'Aegis Link package environment' python3 ./scripts/aegis_link_environment_test.py
