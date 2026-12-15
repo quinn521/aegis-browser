@@ -24,21 +24,34 @@ final class WebsiteEnhancementUITests: XCTestCase {
     field.typeText(url + "\n")
   }
   private func open(_ name: String, _ app: XCUIApplication) {
-    if !app.buttons[name].isHittable { app.buttons["browser-more"].tap() }
     let button = name == "profile-menu"
-      ? app.buttons.matching(NSPredicate(format: "identifier == %@ OR label == %@", name, "普通")).firstMatch
+      ? app.descendants(matching: .any).matching(
+        NSPredicate(format: "identifier == %@ OR label == %@", name, "普通")
+      ).firstMatch
       : app.buttons[name]
-    XCTAssertTrue(button.waitForExistence(timeout: 5))
+    if !button.isHittable { app.buttons["browser-more"].tap() }
+    XCTAssertTrue(button.waitForExistence(timeout: 5), app.debugDescription)
     button.tap()
   }
   private func selectFollowDevice(_ app: XCUIApplication) {
     let follow = app.buttons["跟随设备"]
     let paris = app.buttons["巴黎"]
     if !follow.wait(for: \.isHittable, toEqual: true, timeout: 1) {
-      XCTAssertTrue(paris.wait(for: \.isHittable, toEqual: true, timeout: 5))
-      paris.swipeDown()
+      XCTAssertTrue(paris.wait(for: \.isHittable, toEqual: true, timeout: 5), app.debugDescription)
+      let menu = app.collectionViews.containing(.button, identifier: "巴黎").firstMatch
+      let bounds = menu.exists ? menu.frame : .null
+      for _ in 0..<3 {
+        if follow.isHittable { break }
+        let row = paris.isHittable ? paris : app.collectionViews.allElementsBoundByIndex
+          .first { $0.frame == bounds }?.buttons.allElementsBoundByIndex
+          .first { $0.isHittable && bounds.contains($0.frame) }
+        guard let row else { break }
+        let start = row.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let end = start.withOffset(CGVector(dx: 0, dy: app.frame.height * 0.24))
+        start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+      }
     }
-    XCTAssertTrue(follow.wait(for: \.isHittable, toEqual: true, timeout: 5))
+    XCTAssertTrue(follow.wait(for: \.isHittable, toEqual: true, timeout: 5), app.debugDescription)
     follow.tap()
   }
   private func reveal(_ button: XCUIElement, in app: XCUIApplication) {

@@ -431,13 +431,14 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     public func webView(_ webView: WKWebView, requestGeolocationPermissionFor origin: WKSecurityOrigin,
                         initiatedByFrame frame: WKFrameInfo, decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void) {
         guard !isDisposed, webView === loadedWebView, webView !== protectedRealm else { decisionHandler(.deny); return }
-        let status = CLLocationManager().authorizationStatus
-        guard status != .denied, status != .restricted else { decisionHandler(.deny); return }
         let frameOrigin = frame.securityOrigin
-        decisionHandler(siteLocationDecision(
+        // 即使系统拒绝定位，也要先查询网站策略以记录相关来源。
+        let decision = siteLocationDecision(
             top: liveCommittedDocumentURL,
             requester: Self.securityOriginURL(scheme: origin.protocol, host: origin.host, port: origin.port),
-            frame: Self.securityOriginURL(scheme: frameOrigin.protocol, host: frameOrigin.host, port: frameOrigin.port)))
+            frame: Self.securityOriginURL(scheme: frameOrigin.protocol, host: frameOrigin.host, port: frameOrigin.port))
+        let status = CLLocationManager().authorizationStatus
+        decisionHandler(status == .denied || status == .restricted ? .deny : decision)
     }
 #endif
 
