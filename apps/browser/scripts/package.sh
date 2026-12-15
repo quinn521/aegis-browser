@@ -282,6 +282,48 @@ install_macos_notices() {
       exit 1
       ;;
   esac
+  local source_repo="${AEGIS_SOURCE_REPOSITORY:-${GITHUB_REPOSITORY:-}}"
+  local source_commit="" source_dirty="0" source_meta=""
+  if source_meta="$(BUILD_VERIFICATION="$build_verification" python3 - <<'PYSOURCE'
+import json
+import os
+import re
+
+try:
+    data = json.loads(os.environ.get("BUILD_VERIFICATION", ""))
+except Exception:
+    data = {}
+root = data.get("source", {}).get("root", {}) if isinstance(data, dict) else {}
+sha = root.get("sha", "") if isinstance(root, dict) else ""
+dirty = root.get("dirty") is True if isinstance(root, dict) else False
+print(sha if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) else "")
+print("1" if dirty else "0")
+PYSOURCE
+  )"; then
+    source_commit="$(printf '%s\n' "$source_meta" | sed -n '1p')"
+    source_dirty="$(printf '%s\n' "$source_meta" | sed -n '2p')"
+  fi
+  if [[ -n "$source_repo" ]]; then
+    notice_args+=(--source-repository "$source_repo")
+  fi
+  if [[ -n "$source_commit" ]]; then
+    notice_args+=(--source-commit "$source_commit")
+  fi
+  if [[ "$source_dirty" == "1" ]]; then
+    notice_args+=(--source-dirty)
+  fi
+  if [[ "$component" -eq 1 ]]; then
+    notice_args+=(--component-build)
+  else
+    notice_args+=(--non-component-build)
+  fi
+  if [[ -L "$OUT/args.gn" ]]; then
+    echo "Refusing symlink args.gn: $OUT/args.gn" >&2
+    exit 1
+  fi
+  if [[ -f "$OUT/args.gn" ]]; then
+    notice_args+=(--gn-args "$OUT/args.gn")
+  fi
   python3 -B "$REPO_ROOT/scripts/licenses/third_party_notices.py" \
     "${notice_args[@]}" "$app_path"
 }

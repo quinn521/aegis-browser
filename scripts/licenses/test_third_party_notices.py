@@ -662,24 +662,123 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 notices.build_signing_requirement(identity, "bad-team")
 
 
-    def test_macos_notices_include_ffmpeg_lgpl_terms_and_no_bundled_h264_encoder(self):
+    def test_macos_notices_include_ffmpeg_lgpl_terms_and_match_current_gn_profiles(self):
         mac_generated = notices.render("macos").decode("utf-8")
         ios_generated = notices.render("ios").decode("utf-8")
+        delimiter = "\n" + "=" * 72 + "\n"
+        ffmpeg_section = next(
+            part for part in mac_generated.split(delimiter)
+            if part.startswith("FFmpeg (Chromium media library) — LGPL-2.1-or-later")
+        )
         for expected in (
-            "FFmpeg (Chromium media library) — LGPL-2.1-or-later",
             "GNU LESSER GENERAL PUBLIC LICENSE",
             "Version 2.1, February 1999",
-            "FFmpeg is linked statically into the browser binary",
-            "reverse engineer this software to the extent required to debug",
+            "proprietary_codecs = false",
+            'ffmpeg_branding = "Chromium"',
+            "does not bundle OpenH264",
+            "Developer-only component builds (is_component_build = true)",
+            "sample_credits.html",
+            "at a charge no more than the cost of performing the distribution",
+            "modify the combined work containing the Library for your own use",
+            "reverse engineer it to\nthe extent required for debugging such modifications",
             "Independent JPEG Group (IJG)",
-            "decoded by the operating system's media frameworks",
             "Source file: scripts/licenses/media/ffmpeg-lgpl-2.1.txt",
         ):
             with self.subTest(expected=expected):
-                self.assertIn(expected, mac_generated)
-        # The Chromium media configuration ships no OpenH264, so no notice may claim it.
-        self.assertNotIn("OpenH264", mac_generated)
+                self.assertIn(expected, ffmpeg_section)
+        for forbidden in (
+            "decoded by the operating system",
+            "github.com/gcsagroup/aegis-browser",
+            "openh264-LICENSE",
+            "Cisco Systems",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, ffmpeg_section)
         self.assertNotIn("FFmpeg (Chromium media library)", ios_generated)
+
+        # Keep the base FFmpeg notice locked to the actual GN codec settings so
+        # a future upstream media merge cannot leave stale codec claims behind.
+        for profile in ("aegis.gn", "aegis-release.gn", "aegis-windows.gn", "aegis-android.gn"):
+            path = notices.ROOT / "apps/browser/args" / profile
+            text = path.read_text(encoding="utf-8")
+            branding_values = [
+                match.group(1)
+                for line in text.splitlines()
+                if (match := re.fullmatch(r'ffmpeg_branding\s*=\s*"([^"]+)"', line.split("#", 1)[0].strip()))
+            ]
+            with self.subTest(profile=profile):
+                self.assertIs(notices.read_gn_bool(path, "proprietary_codecs"), False)
+                self.assertEqual(branding_values, ["Chromium"])
+
+    def test_install_macos_appends_verified_provenance_and_validates_cli_flags(self):
+        fork_sha = "c" * 40
+        dirty_sha = "d" * 40
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            app = root / "Aegis.app"
+            app.mkdir()
+            notices.install_macos(
+                app,
+                source_repository="quinn521/aegis-browser",
+                source_commit=fork_sha,
+                component_build=False,
+                official_build=True,
+            )
+            provenance_header = "\n" + "=" * 72 + "\nBuild source and FFmpeg LGPL v2.1 Section 6 provenance\n"
+            installed = (app / "Contents/Resources/AegisThirdPartyNotices.txt").read_text("utf-8")
+            self.assertEqual(installed.count(provenance_header), 1)
+            provenance = installed.split(provenance_header, 1)[1]
+            self.assertIn("Product repository: quinn521/aegis-browser", provenance)
+            self.assertIn(f"Product commit: {fork_sha}", provenance)
+            self.assertIn(f"https://github.com/quinn521/aegis-browser/tree/{fork_sha}", provenance)
+            self.assertIn("https://github.com/quinn521/aegis-browser/issues", provenance)
+            self.assertIn("at a charge no more than the cost of performing the distribution", provenance)
+            self.assertIn("non-component build (is_component_build = false", provenance)
+            self.assertIn("configured to generate full Chromium third-party credits", provenance)
+            self.assertNotIn("gcsagroup/aegis-browser", provenance)
+
+            dev_args = root / "args.gn"
+            dev_args.write_text(
+                "is_component_build = true\nis_official_build = false # dev\n",
+                encoding="utf-8",
+            )
+            dev_app = root / "AegisDev.app"
+            dev_app.mkdir()
+            notices.main([
+                "install-macos",
+                "--source-commit", dirty_sha,
+                "--source-dirty",
+                "--component-build",
+                "--gn-args", str(dev_args),
+                str(dev_app),
+            ])
+            dev_installed = (dev_app / "Contents/Resources/AegisThirdPartyNotices.txt").read_text("utf-8")
+            self.assertEqual(dev_installed.count(provenance_header), 1)
+            dev_provenance = dev_installed.split(provenance_header, 1)[1]
+            self.assertIn("not specified at packaging time", dev_provenance)
+            self.assertIn(f"Base product commit: {dirty_sha} (dirty working tree)", dev_provenance)
+            self.assertIn("component build (is_component_build = true", dev_provenance)
+            self.assertIn("NOT guaranteed to contain full file-level credits", dev_provenance)
+            self.assertNotIn("gcsagroup/aegis-browser", dev_provenance)
+
+            args_link = root / "args-link.gn"
+            args_link.symlink_to(dev_args)
+            for bad_argv in (
+                ["check", "--source-commit", fork_sha],
+                ["install-macos", "--component-build", "--non-component-build", str(dev_app)],
+            ):
+                with self.subTest(argv=bad_argv), self.assertRaises(SystemExit):
+                    notices.main(bad_argv)
+            with self.assertRaisesRegex(ValueError, "Invalid GN args file"):
+                notices.main(["install-macos", "--gn-args", str(args_link), str(dev_app)])
+            with self.assertRaisesRegex(ValueError, "Conflicting component-build"):
+                notices.main(["install-macos", "--non-component-build", "--gn-args", str(dev_args), str(dev_app)])
+            for bad_repo in ("../bad", "not-a-slug", "owner/a..b", "owner/repo with space"):
+                with self.subTest(repo=bad_repo), self.assertRaisesRegex(ValueError, "source repository"):
+                    notices.install_macos(dev_app, source_repository=bad_repo)
+            for bad_sha in ("1234", "A" * 40, "z" * 40):
+                with self.subTest(sha=bad_sha), self.assertRaisesRegex(ValueError, "source commit"):
+                    notices.install_macos(dev_app, source_commit=bad_sha)
 
 
 if __name__ == "__main__":

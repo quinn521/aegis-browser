@@ -112,7 +112,7 @@ class StableChannelTests(unittest.TestCase):
                 'CFBundleShortVersionString': pkg.sparkle.short_version(VERSION),
                 'AegisChromiumVersion': '158.0.8127.89',
                 'SUPublicEDKey': public_key, 'SURequireSignedFeed': True, 'SUVerifyUpdateBeforeExtraction': True}
-        env = {'GITHUB_SHA': SOURCE, 'AEGIS_APPLE_TEAM_ID': 'A' * 10,
+        env = {'GITHUB_REPOSITORY': pkg.REPOSITORY, 'GITHUB_SHA': SOURCE, 'AEGIS_APPLE_TEAM_ID': 'A' * 10,
                'AEGIS_MACOS_DEVELOPER_ID': 'fixture identity', 'AEGIS_MACOS_SIGNING_KEYCHAIN': 'fixture keychain'}
         checkout_head = SOURCE
         checkout_status = ''
@@ -132,11 +132,18 @@ class StableChannelTests(unittest.TestCase):
 
         def sign_plan(app, *_):
             resources = app / 'Contents/Resources'
-            for staged, original in (
-                ('AegisThirdPartyNotices.txt', 'apps/browser/MACOS_THIRD_PARTY_NOTICES.txt'),
-                ('AegisLibtorrentRouteSource.txt', 'apps/browser/overlay/third_party/aegis_libtorrent/UPSTREAM_ROUTE_H.txt'),
-            ):
-                self.assertEqual((resources / staged).read_bytes(), (pkg.ROOT / original).read_bytes())
+            installed_notices = (resources / 'AegisThirdPartyNotices.txt').read_bytes()
+            base_notices = (pkg.ROOT / 'apps/browser/MACOS_THIRD_PARTY_NOTICES.txt').read_bytes()
+            self.assertTrue(installed_notices.startswith(base_notices))
+            self.assertIn(f'Product repository: {pkg.REPOSITORY}'.encode(), installed_notices)
+            self.assertIn(f'Product commit: {SOURCE}'.encode(), installed_notices)
+            self.assertIn(f'https://github.com/{pkg.REPOSITORY}/tree/{SOURCE}'.encode(), installed_notices)
+            self.assertIn(b'FFmpeg linking mode: non-component build', installed_notices)
+            self.assertIn(b'configured to generate full Chromium third-party credits', installed_notices)
+            self.assertEqual(
+                (resources / 'AegisLibtorrentRouteSource.txt').read_bytes(),
+                (pkg.ROOT / 'apps/browser/overlay/third_party/aegis_libtorrent/UPSTREAM_ROUTE_H.txt').read_bytes(),
+            )
             return []
 
         with tempfile.TemporaryDirectory() as temporary:

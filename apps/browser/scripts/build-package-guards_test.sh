@@ -56,7 +56,11 @@ if [[ "$FAKE_NODE_MODE" == "fail" ]]; then
   echo "FAKE_NODE_STOP" >&2
   exit 23
 fi
-printf '%s\n' '{"localCandidate":true,"verified":true}'
+if [[ -n "${FAKE_NODE_OUTPUT:-}" ]]; then
+  printf '%s\n' "$FAKE_NODE_OUTPUT"
+else
+  printf '%s\n' '{"localCandidate":true,"verified":true}'
+fi
 EOF
 cat > "$FAKE_BIN/ditto" <<'EOF'
 #!/usr/bin/env bash
@@ -394,6 +398,26 @@ PYVERIFY
       FAKE_REAL_PYTHON="$real_python" bash "$SCRIPT_DIR/package.sh"
   rg -q -- 'install-macos --allow-signed-xray --signing-identity AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA --signing-team LOCALDEV01 ' "$local_acc_notice_log" || \
     fail "package.sh 未透传本地验收签名身份和 Team ID"
+  rg -q -- '--non-component-build --gn-args ' "$local_acc_notice_log" || \
+    fail "package.sh 未透传非 component 构建标记与 args.gn"
+
+  # Component build must forward component/source provenance flags instead of claiming a clean static release.
+  printf '%s\n' 'is_component_build = true' 'is_official_build = false' > "$package_out/args.gn"
+  comp_notice_log="$TEST_ROOT/package/component-notice.log"
+  comp_sha='1111111111111111111111111111111111111111'
+  expect_failure "package component 路径未透传构建与源码来源参数" \
+    "FIXTURE_PRE_SIGN_STOP" \
+    env PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$package_root" \
+      AEGIS_ALLOW_DIRTY_IDENTITY=1 AEGIS_BUILD_MANIFEST_SHA256="$fixed_sha" \
+      ALLOW_COMPONENT_PACKAGE=1 GITHUB_REPOSITORY="quinn521/aegis-browser" \
+      FAKE_NODE_OUTPUT="{\"localCandidate\":true,\"verified\":true,\"source\":{\"root\":{\"sha\":\"${comp_sha}\",\"dirty\":true}}}" \
+      DIST_DIR="$TEST_ROOT/package/component-prov" PACKAGE_FORMATS=app FAKE_NODE_MODE=success \
+      FAKE_NODE_REACHED="$identity_node_marker" FAKE_NODE_LOG="$identity_node_log" \
+      FAKE_DITTO_REACHED="$version_ditto_marker" FAKE_DITTO_MODE=copy \
+      FAKE_NOTICE_LOG="$comp_notice_log" \
+      FAKE_REAL_PYTHON="$real_python" bash "$SCRIPT_DIR/package.sh"
+  rg -q -- "--source-repository quinn521/aegis-browser --source-commit ${comp_sha} --source-dirty --component-build --gn-args " "$comp_notice_log" || \
+    fail "package.sh 未透传 component 构建的仓库、提交、dirty 标记或 args.gn"
   rm -f "$package_out/args.gn"
 fi
 

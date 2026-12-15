@@ -24,6 +24,7 @@ from third_party_notices import (
     discover_framework_xray_helpers,
     install_macos,
     read as read_notice_input,
+    read_gn_bool,
     seal_framework_xray_manifest,
     verify_framework_xray_codesign,
     verify_framework_xray_helper,
@@ -491,8 +492,22 @@ def package_locked(environment, runner, plan):
         shutil.copytree(app, staged_app, symlinks=True)
     fingerprint = environment.get('AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT') if plan['signing_mode'] == 'developer-id' else None
     provenance_verifier = xray_provenance_verifier(plan, fingerprint)
-    install_macos(staged_app, product_checkout(environment), verified_product=True,
-                  allow_signed_xray=True, signed_provenance_verifier=provenance_verifier)
+    product_root = product_checkout(environment)
+    product_repository = environment.get('MACOS_PRODUCT_REPOSITORY') or plan['repository']
+    require(product_repository in ALLOWED_REPOSITORIES,
+            'macOS product repository is limited to the fork and upstream repository')
+    gn_args_path = app.parent / 'args.gn'
+    require(not gn_args_path.is_symlink(), 'App args.gn must not be a symlink')
+    if not gn_args_path.exists():
+        gn_args_path = product_root / 'apps/browser/args/aegis-release.gn'
+        require(not gn_args_path.is_symlink(), 'Product release args.gn must not be a symlink')
+    install_macos(staged_app, product_root, verified_product=True,
+                  allow_signed_xray=True, signed_provenance_verifier=provenance_verifier,
+                  source_repository=product_repository,
+                  source_commit=identity['source']['root']['sha'],
+                  component_build=False,
+                  official_build=read_gn_bool(gn_args_path, 'is_official_build'),
+                  generate_about_credits=read_gn_bool(gn_args_path, 'generate_about_credits'))
     # Recheck after staging so the app and its notices come from the verified
     # product revision even when the packaging checkout is separate.
     require(verify_app_identity(app, environment) == identity,

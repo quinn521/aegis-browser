@@ -57,6 +57,147 @@ IOS_OUTPUT = "apps/ios/AegisApp/ThirdPartyNotices.txt"
 MAC_OUTPUT = "apps/browser/MACOS_THIRD_PARTY_NOTICES.txt"
 JS_LICENSES = ["markdown-it-LICENSE", "DOMPurify-LICENSE", "task-lists-LICENSE",
                "acorn-LICENSE", "highlight-LICENSE"]
+SOURCE_REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
+COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def validate_source_repository(repository):
+    if (
+        not isinstance(repository, str)
+        or not SOURCE_REPO_RE.fullmatch(repository)
+        or ".." in repository
+        or repository.split("/", 1)[1] in (".", "..")
+    ):
+        raise ValueError("Invalid source repository slug")
+    return repository
+
+
+def validate_source_commit(commit):
+    if not isinstance(commit, str) or not COMMIT_SHA_RE.fullmatch(commit):
+        raise ValueError("Invalid source commit SHA")
+    return commit
+
+
+def read_gn_bool(path, name):
+    """Read a single unambiguous boolean GN assignment, returning None otherwise."""
+    target = Path(path)
+    if target.is_symlink() or not target.is_file():
+        return None
+    pattern = re.compile(rf"{re.escape(name)}\s*=\s*(true|false)")
+    values = []
+    for line in target.read_text(encoding="utf-8").splitlines():
+        code = line.split("#", 1)[0].strip()
+        match = pattern.fullmatch(code)
+        if match:
+            values.append(match.group(1) == "true")
+    if len(values) != 1:
+        return None
+    return values[0]
+
+
+def render_macos_provenance(
+    *,
+    source_repository=None,
+    source_commit=None,
+    source_dirty=False,
+    component_build=None,
+    official_build=None,
+    generate_about_credits=None,
+):
+    lines = [
+        "=" * 72,
+        "Build source and FFmpeg LGPL v2.1 Section 6 provenance",
+        "",
+    ]
+    if source_repository is not None:
+        validate_source_repository(source_repository)
+        lines.append(f"Product repository: {source_repository}")
+        if source_commit is not None:
+            validate_source_commit(source_commit)
+            if source_dirty:
+                lines.append(f"Base product commit: {source_commit} (dirty working tree)")
+                lines.append(
+                    "Corresponding source: packaged from a dirty local checkout; the commit above "
+                    "alone does not reproduce this binary. Obtain the matching modified source "
+                    "directly from the build workspace before any redistribution."
+                )
+            else:
+                lines.append(f"Product commit: {source_commit}")
+                lines.append(f"Pinned source snapshot: https://github.com/{source_repository}/tree/{source_commit}")
+                lines.append(
+                    "Written offer (LGPL v2.1 Section 6(c)): valid for at least three years from "
+                    "distribution, at a charge no more than the cost of performing the distribution, "
+                    "the distributor will provide upon request the complete corresponding "
+                    "machine-readable source code for FFmpeg and the corresponding Aegis/Chromium "
+                    "source and build materials needed to relink a modified FFmpeg for commit "
+                    f"{source_commit} in {source_repository}. Request via "
+                    f"https://github.com/{source_repository}/issues (referencing the commit above)."
+                )
+        elif source_dirty:
+            lines.append(
+                "Working tree: dirty (local diagnostic build; commit not recorded; obtain matching "
+                "source directly from the build workspace before any redistribution)."
+            )
+        else:
+            lines.append("Product commit: not recorded at packaging time.")
+    else:
+        lines.append(
+            "Product repository: not specified at packaging time (do not assume the upstream "
+            "repository matches a local or fork build)."
+        )
+        if source_commit is not None:
+            validate_source_commit(source_commit)
+            if source_dirty:
+                lines.append(f"Base product commit: {source_commit} (dirty working tree)")
+                lines.append(
+                    "Corresponding source: packaged from a dirty local checkout; the commit above "
+                    "alone does not reproduce this binary."
+                )
+            else:
+                lines.append(f"Product commit: {source_commit}")
+                lines.append(
+                    "Corresponding source: obtain the matching source from the repository hosting "
+                    "the commit above, and accompany any redistribution with the matching source "
+                    "or LGPL v2.1 Section 6(c) written offer."
+                )
+        elif source_dirty:
+            lines.append("Working tree: dirty (local diagnostic build; commit not recorded).")
+        else:
+            lines.append("Product commit: not recorded at packaging time.")
+
+    if component_build is True:
+        lines.append(
+            "FFmpeg linking mode: component build (is_component_build = true; developer-only "
+            "layout; FFmpeg is not statically linked into a single self-contained browser binary)."
+        )
+    elif component_build is False:
+        lines.append(
+            "FFmpeg linking mode: non-component build (is_component_build = false; FFmpeg is "
+            "statically linked in Chromium's non-component macOS layout)."
+        )
+    else:
+        lines.append(
+            "FFmpeg linking mode: not recorded at packaging time (depends on is_component_build in args.gn)."
+        )
+
+    if official_build is True or generate_about_credits is True:
+        lines.append(
+            "Chromium chrome://credits: configured to generate full Chromium third-party credits "
+            "(is_official_build = true or generate_about_credits = true; verify the packaged binary directly)."
+        )
+    elif official_build is False and generate_about_credits is not True:
+        lines.append(
+            "Chromium chrome://credits: NOT guaranteed to contain full file-level credits in this "
+            "build (is_official_build = false without generate_about_credits = true; Chromium embeds "
+            "sample_credits.html by default)."
+        )
+    else:
+        lines.append(
+            "Chromium chrome://credits: generation setting not recorded at packaging time "
+            "(full credits are generated only when is_official_build = true or generate_about_credits = true)."
+        )
+
+    return "\n".join(lines) + "\n"
 
 
 def read(root, relative):
@@ -204,27 +345,33 @@ def render(platform, root=ROOT, *, bundled_xray=False):
         include(
             "FFmpeg (Chromium media library) — LGPL-2.1-or-later",
             FFMPEG_LGPL,
-            "Chromium statically links its fork of FFmpeg for open-format media (for example Opus, Vorbis, FLAC),\n"
-            "configured without GPL, non-free, or LGPL-3 options (CONFIG_GPL=0, CONFIG_NONFREE=0,\n"
-            "CONFIG_VERSION3=0), under the GNU Lesser General Public License version 2.1 or later.\n"
-            "Full file-level notices are in chrome://credits (third_party/ffmpeg/CREDITS.chromium).\n"
-            "Upstream source: https://chromium.googlesource.com/chromium/third_party/ffmpeg.git\n"
-            "Pinned Chromium revision and Aegis patches, GN arguments and build scripts:\n"
-            "https://github.com/gcsagroup/aegis-browser (apps/browser/CHROMIUM_COMMIT, apps/browser/args/,\n"
-            "apps/browser/patches/, apps/browser/scripts/).\n"
-            "Source and relinking (LGPL v2.1 Section 6): FFmpeg is linked statically into the browser binary.\n"
-            "The corresponding FFmpeg, Chromium and Aegis source code and build instructions are provided in\n"
-            "the repositories above. For at least three years from distribution, recipients may also request\n"
-            "the corresponding source and build materials needed to relink a modified FFmpeg via\n"
-            "https://github.com/gcsagroup/aegis-browser/issues.\n"
-            "Debugging permission (LGPL v2.1 Section 6): notwithstanding any other terms, you may modify\n"
-            "FFmpeg for your own use and reverse engineer this software to the extent required to debug\n"
-            "such modifications.\n"
-            "IJG acknowledgment: per Chromium's notice, portions of FFmpeg (libavcodec/jfdctfst.c,\n"
-            "libavcodec/jfdctint_template.c, libavcodec/jrevdct.c) are based in part on the work of the\n"
-            "Independent JPEG Group (IJG).\n"
-            "H.264/AVC, HEVC and AAC are decoded by the operating system's media frameworks, not by this\n"
-            "FFmpeg build. The LGPL grants no patent license for any patented media format.\n\n",
+            "In verified non-component macOS release builds (is_component_build = false), Chromium statically\n"
+            "links its fork of FFmpeg for open-format media (for example Opus, Vorbis, FLAC), configured with\n"
+            "proprietary_codecs = false and ffmpeg_branding = \"Chromium\" — without GPL, non-free, or LGPL-3\n"
+            "options (CONFIG_GPL=0, CONFIG_NONFREE=0, CONFIG_VERSION3=0) — under the GNU Lesser General Public\n"
+            "License version 2.1 or later. Developer-only component builds (is_component_build = true) link\n"
+            "FFmpeg as a separate shared library instead of statically into the main binary.\n"
+            "Full file-level notices (third_party/ffmpeg/CREDITS.chromium) are generated into chrome://credits\n"
+            "only when is_official_build = true or generate_about_credits = true; non-official developer builds\n"
+            "without generate_about_credits = true embed Chromium's sample_credits.html placeholder instead.\n"
+            "Upstream FFmpeg source: https://chromium.googlesource.com/chromium/third_party/ffmpeg.git\n"
+            "The exact FFmpeg revision is pinned in Chromium's DEPS at apps/browser/CHROMIUM_COMMIT.\n"
+            "Corresponding Aegis source and relinking (LGPL v2.1 Section 6): for the exact product repository,\n"
+            "commit, immutable source snapshot URL, build mode, and written offer (valid for at least three\n"
+            "years from distribution, at a charge no more than the cost of performing the distribution) for a\n"
+            "packaged copy, see the 'Build source and FFmpeg LGPL v2.1 Section 6 provenance' section appended\n"
+            "by the macOS packager below, or the build's accompanying release metadata. This base notice file\n"
+            "alone does not identify a specific build's repository or commit, and fork or local builds may\n"
+            "differ from the upstream repository.\n"
+            "Modification and debugging permission (LGPL v2.1 Section 6): notwithstanding any other terms, you\n"
+            "may modify the combined work containing the Library for your own use and reverse engineer it to\n"
+            "the extent required for debugging such modifications.\n"
+            "IJG acknowledgment: per Chromium's third_party/ffmpeg/CREDITS.chromium, portions of FFmpeg\n"
+            "(libavcodec/jfdctfst.c, libavcodec/jfdctint_template.c, libavcodec/jrevdct.c) are based in part on\n"
+            "the work of the Independent JPEG Group (IJG).\n"
+            "Codec scope on this revision: proprietary_codecs = false and ffmpeg_branding = \"Chromium\". This\n"
+            "configuration does not enable proprietary codecs, does not bundle OpenH264, and does not include\n"
+            "FFmpeg's H.264/HEVC/AAC decoders. The LGPL grants no patent license for any patented media format.\n\n",
         )
         include("libtorrent-rasterbar 2.1.1 — BSD-3-Clause — https://www.libtorrent.org/",
                 "apps/browser/overlay/third_party/aegis_libtorrent/LICENSE")
@@ -676,7 +823,26 @@ def install_macos(
     verified_product=False,
     allow_signed_xray=False,
     signed_provenance_verifier=None,
+    source_repository=None,
+    source_commit=None,
+    source_dirty=False,
+    component_build=None,
+    official_build=None,
+    generate_about_credits=None,
 ):
+    if source_repository is not None:
+        validate_source_repository(source_repository)
+    if source_commit is not None:
+        validate_source_commit(source_commit)
+    if not isinstance(source_dirty, bool):
+        raise ValueError("source_dirty must be a boolean")
+    for flag_name, flag_value in (
+        ("component_build", component_build),
+        ("official_build", official_build),
+        ("generate_about_credits", generate_about_credits),
+    ):
+        if flag_value is not None and not isinstance(flag_value, bool):
+            raise ValueError(f"{flag_name} must be a boolean or None")
     if bundle.is_symlink():
         raise ValueError("Symlink in staged macOS application path")
     # macOS temporary directories may have the system /var -> /private/var alias.
@@ -708,6 +874,24 @@ def install_macos(
                 raise ValueError("Bundled macOS Xray has no matching license and source record")
             runtime_root = ROOT
         contents += ("\n" + render_access_runtime("macos", runtime_root)).encode("utf-8")
+    has_provenance = (
+        source_repository is not None
+        or source_commit is not None
+        or source_dirty
+        or component_build is not None
+        or official_build is not None
+        or generate_about_credits is not None
+    )
+    if has_provenance:
+        separator = b"\n" if contents.endswith(b"\n") else b"\n\n"
+        contents += separator + render_macos_provenance(
+            source_repository=source_repository,
+            source_commit=source_commit,
+            source_dirty=source_dirty,
+            component_build=component_build,
+            official_build=official_build,
+            generate_about_credits=generate_about_credits,
+        ).encode("utf-8")
     directory.mkdir(parents=True, exist_ok=True)
     output.write_bytes(contents)
     source_output.write_bytes(read(root, "apps/browser/overlay/third_party/aegis_libtorrent/UPSTREAM_ROUTE_H.txt"))
@@ -723,11 +907,27 @@ def main(argv=None):
                         help="40-hex leaf certificate SHA-1 fingerprint for --allow-signed-xray")
     parser.add_argument("--signing-team", default=None,
                         help="10-character Apple Team ID for --allow-signed-xray")
+    parser.add_argument("--source-repository", default=None,
+                        help="GitHub owner/repo slug that produced the packaged macOS build")
+    parser.add_argument("--source-commit", default=None,
+                        help="40-hex lowercase Git commit SHA that produced the packaged macOS build")
+    parser.add_argument("--source-dirty", action="store_true",
+                        help="Mark the packaged macOS build as coming from a dirty working tree")
+    parser.add_argument("--component-build", action="store_true",
+                        help="Record is_component_build = true (developer-only layout)")
+    parser.add_argument("--non-component-build", action="store_true",
+                        help="Record is_component_build = false (self-contained layout)")
+    parser.add_argument("--gn-args", type=Path, default=None,
+                        help="Path to the build's args.gn file to record official/credits/component flags")
     args = parser.parse_intermixed_args(argv)
     if args.operation != "install-macos" and (
         args.allow_signed_xray or args.signing_identity is not None or args.signing_team is not None
+        or args.source_repository is not None or args.source_commit is not None or args.source_dirty
+        or args.component_build or args.non_component_build or args.gn_args is not None
     ):
-        parser.error("Signed Xray options are only valid with install-macos")
+        parser.error("install-macos options are only valid with install-macos")
+    if args.component_build and args.non_component_build:
+        parser.error("--component-build and --non-component-build are mutually exclusive")
     if (args.signing_identity is None) != (args.signing_team is None):
         parser.error("--signing-identity and --signing-team must be provided together")
     if args.signing_identity is not None and not args.allow_signed_xray:
@@ -746,10 +946,29 @@ def main(argv=None):
             verifier = lambda version_dir, binary: verify_framework_xray_codesign(
                 version_dir, binary, (requirement,)
             )
+        component_build = True if args.component_build else (False if args.non_component_build else None)
+        official_build = None
+        generate_about_credits = None
+        if args.gn_args is not None:
+            if args.gn_args.is_symlink() or not args.gn_args.is_file():
+                raise ValueError(f"Invalid GN args file: {args.gn_args}")
+            gn_component = read_gn_bool(args.gn_args, "is_component_build")
+            if component_build is not None and gn_component is not None and component_build != gn_component:
+                raise ValueError("Conflicting component-build flag and GN args")
+            if component_build is None:
+                component_build = gn_component
+            official_build = read_gn_bool(args.gn_args, "is_official_build")
+            generate_about_credits = read_gn_bool(args.gn_args, "generate_about_credits")
         install_macos(
             args.artifact,
             allow_signed_xray=args.allow_signed_xray,
             signed_provenance_verifier=verifier,
+            source_repository=args.source_repository,
+            source_commit=args.source_commit,
+            source_dirty=args.source_dirty,
+            component_build=component_build,
+            official_build=official_build,
+            generate_about_credits=generate_about_credits,
         )
     else:
         with zipfile.ZipFile(args.artifact) as archive:

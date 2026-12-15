@@ -200,7 +200,17 @@ def stage_package(inputs, output, distribution, public_key, version):
         run('ditto', '-x', '-k', archive, stage)
         require(plistlib.loads((staged / 'Contents/Info.plist').read_bytes()).get('AegisProductVersion') == version,
                 '包内产品版本不匹配')
-        packager.install_macos(staged, ROOT)
+        source_repository = os.environ.get('GITHUB_REPOSITORY') or REPOSITORY
+        require(source_repository in packager.ALLOWED_REPOSITORIES, 'macOS 打包来源仓库仅限上游或 fork')
+        release_args = ROOT / 'apps/browser/args/aegis-release.gn'
+        packager.install_macos(
+            staged, ROOT,
+            source_repository=source_repository,
+            source_commit=os.environ['GITHUB_SHA'],
+            component_build=False,
+            official_build=packager.read_gn_bool(release_args, 'is_official_build'),
+            generate_about_credits=packager.read_gn_bool(release_args, 'generate_about_credits'),
+        )
         sparkle.embed(staged, distribution, public_key, None)
         info = plistlib.loads((staged / 'Contents/Info.plist').read_bytes())
         require(info.get('CFBundleVersion') == bundle and
@@ -248,7 +258,17 @@ def stage_ad_hoc(inputs, output, version):
         run('ditto', '-x', '-k', archive, stage)
         require(plistlib.loads((staged / 'Contents/Info.plist').read_bytes()).get('AegisProductVersion') == version,
                 '包内产品版本不匹配')
-        packager.install_macos(staged, ROOT)
+        source_repository = os.environ.get('GITHUB_REPOSITORY') or REPOSITORY
+        require(source_repository in packager.ALLOWED_REPOSITORIES, 'macOS 打包来源仓库仅限上游或 fork')
+        release_args = ROOT / 'apps/browser/args/aegis-release.gn'
+        packager.install_macos(
+            staged, ROOT,
+            source_repository=source_repository,
+            source_commit=os.environ['GITHUB_SHA'],
+            component_build=False,
+            official_build=packager.read_gn_bool(release_args, 'is_official_build'),
+            generate_about_credits=packager.read_gn_bool(release_args, 'generate_about_credits'),
+        )
         sparkle.stamp_app(staged)
         info = plistlib.loads((staged / 'Contents/Info.plist').read_bytes())
         require(info.get('CFBundleShortVersionString') == sparkle.short_version(version) and

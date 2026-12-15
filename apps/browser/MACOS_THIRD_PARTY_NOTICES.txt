@@ -342,27 +342,33 @@ The following notices supplement, and do not replace, Chromium's generated credi
 FFmpeg (Chromium media library) — LGPL-2.1-or-later
 Source file: scripts/licenses/media/ffmpeg-lgpl-2.1.txt
 
-Chromium statically links its fork of FFmpeg for open-format media (for example Opus, Vorbis, FLAC),
-configured without GPL, non-free, or LGPL-3 options (CONFIG_GPL=0, CONFIG_NONFREE=0,
-CONFIG_VERSION3=0), under the GNU Lesser General Public License version 2.1 or later.
-Full file-level notices are in chrome://credits (third_party/ffmpeg/CREDITS.chromium).
-Upstream source: https://chromium.googlesource.com/chromium/third_party/ffmpeg.git
-Pinned Chromium revision and Aegis patches, GN arguments and build scripts:
-https://github.com/gcsagroup/aegis-browser (apps/browser/CHROMIUM_COMMIT, apps/browser/args/,
-apps/browser/patches/, apps/browser/scripts/).
-Source and relinking (LGPL v2.1 Section 6): FFmpeg is linked statically into the browser binary.
-The corresponding FFmpeg, Chromium and Aegis source code and build instructions are provided in
-the repositories above. For at least three years from distribution, recipients may also request
-the corresponding source and build materials needed to relink a modified FFmpeg via
-https://github.com/gcsagroup/aegis-browser/issues.
-Debugging permission (LGPL v2.1 Section 6): notwithstanding any other terms, you may modify
-FFmpeg for your own use and reverse engineer this software to the extent required to debug
-such modifications.
-IJG acknowledgment: per Chromium's notice, portions of FFmpeg (libavcodec/jfdctfst.c,
-libavcodec/jfdctint_template.c, libavcodec/jrevdct.c) are based in part on the work of the
-Independent JPEG Group (IJG).
-H.264/AVC, HEVC and AAC are decoded by the operating system's media frameworks, not by this
-FFmpeg build. The LGPL grants no patent license for any patented media format.
+In verified non-component macOS release builds (is_component_build = false), Chromium statically
+links its fork of FFmpeg for open-format media (for example Opus, Vorbis, FLAC), configured with
+proprietary_codecs = false and ffmpeg_branding = "Chromium" — without GPL, non-free, or LGPL-3
+options (CONFIG_GPL=0, CONFIG_NONFREE=0, CONFIG_VERSION3=0) — under the GNU Lesser General Public
+License version 2.1 or later. Developer-only component builds (is_component_build = true) link
+FFmpeg as a separate shared library instead of statically into the main binary.
+Full file-level notices (third_party/ffmpeg/CREDITS.chromium) are generated into chrome://credits
+only when is_official_build = true or generate_about_credits = true; non-official developer builds
+without generate_about_credits = true embed Chromium's sample_credits.html placeholder instead.
+Upstream FFmpeg source: https://chromium.googlesource.com/chromium/third_party/ffmpeg.git
+The exact FFmpeg revision is pinned in Chromium's DEPS at apps/browser/CHROMIUM_COMMIT.
+Corresponding Aegis source and relinking (LGPL v2.1 Section 6): for the exact product repository,
+commit, immutable source snapshot URL, build mode, and written offer (valid for at least three
+years from distribution, at a charge no more than the cost of performing the distribution) for a
+packaged copy, see the 'Build source and FFmpeg LGPL v2.1 Section 6 provenance' section appended
+by the macOS packager below, or the build's accompanying release metadata. This base notice file
+alone does not identify a specific build's repository or commit, and fork or local builds may
+differ from the upstream repository.
+Modification and debugging permission (LGPL v2.1 Section 6): notwithstanding any other terms, you
+may modify the combined work containing the Library for your own use and reverse engineer it to
+the extent required for debugging such modifications.
+IJG acknowledgment: per Chromium's third_party/ffmpeg/CREDITS.chromium, portions of FFmpeg
+(libavcodec/jfdctfst.c, libavcodec/jfdctint_template.c, libavcodec/jrevdct.c) are based in part on
+the work of the Independent JPEG Group (IJG).
+Codec scope on this revision: proprietary_codecs = false and ffmpeg_branding = "Chromium". This
+configuration does not enable proprietary codecs, does not bundle OpenH264, and does not include
+FFmpeg's H.264/HEVC/AAC decoders. The LGPL grants no patent license for any patented media format.
 
                   GNU LESSER GENERAL PUBLIC LICENSE
                        Version 2.1, February 1999

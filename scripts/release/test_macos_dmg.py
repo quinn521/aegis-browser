@@ -324,13 +324,44 @@ class MacosDmgTests(unittest.TestCase):
             def inspect(command):
                 if command[0].endswith('hdiutil'):
                     staged = root / 'output' / 'stage' / app.name / 'Contents/Resources'
-                    self.assertEqual((staged / 'AegisThirdPartyNotices.txt').read_bytes(), b'product notices')
+                    notices_bytes = (staged / 'AegisThirdPartyNotices.txt').read_bytes()
+                    self.assertTrue(notices_bytes.startswith(b'product notices\n'))
+                    self.assertIn(b'Product repository: quinn521/aegis-browser', notices_bytes)
+                    self.assertIn(f'Product commit: {SHA}'.encode(), notices_bytes)
+                    self.assertIn(f'https://github.com/quinn521/aegis-browser/tree/{SHA}'.encode(), notices_bytes)
+                    self.assertIn(b'https://github.com/quinn521/aegis-browser/issues', notices_bytes)
+                    self.assertIn(b'FFmpeg linking mode: non-component build', notices_bytes)
                     self.assertEqual((staged / 'AegisLibtorrentRouteSource.txt').read_bytes(), b'product route source')
                 return runner(command)
 
             with self.fake_verifier(report):
                 dmg.package(env, runner=inspect)
             self.assertFalse((app / 'Contents/Resources/AegisThirdPartyNotices.txt').exists())
+
+    def test_product_repository_override_is_recorded_and_unknown_repo_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            app, env, report, calls, runner = self.package_fixture(root)
+            env['MACOS_PRODUCT_REPOSITORY'] = 'gcsagroup/aegis-browser'
+
+            def inspect(command):
+                if command[0].endswith('hdiutil'):
+                    staged = root / 'output' / 'stage' / app.name / 'Contents/Resources'
+                    notices_bytes = (staged / 'AegisThirdPartyNotices.txt').read_bytes()
+                    self.assertIn(b'Product repository: gcsagroup/aegis-browser', notices_bytes)
+                    self.assertIn(f'https://github.com/gcsagroup/aegis-browser/tree/{SHA}'.encode(), notices_bytes)
+                return runner(command)
+
+            with self.fake_verifier(report):
+                dmg.package(env, runner=inspect)
+
+            bad_root = root / 'bad'
+            bad_app, bad_env, bad_report, bad_calls, bad_runner = self.package_fixture(bad_root)
+            bad_env['MACOS_PRODUCT_REPOSITORY'] = 'other/repo'
+            with self.fake_verifier(bad_report):
+                with self.assertRaisesRegex(dmg.DeliveryError, 'product repository'):
+                    dmg.package(bad_env, runner=bad_runner)
+            self.assertEqual(bad_calls, [])
 
     def test_existing_build_lock_rejects_package_before_output_or_signing(self):
         with tempfile.TemporaryDirectory() as directory:
