@@ -2,9 +2,9 @@ From 4ba6b1812637fa04a731f8b48f2fc7e1a9e715e1 Mon Sep 17 00:00:00 2001
 From: Quinn <coderquinn@gmail.com>
 Date: Sat, 12 Dec 2026 19:38:08 +0800
 Subject: [PATCH] Reconcile fork desktop Access account and routing with
- upstream build 395
+ upstream build 402
 
-Reapply the fork account and routing changes after upstream patch 0712.
+Reapply the fork account and routing changes after upstream patch 0715.
 Keep Windows portal login and the new site settings intact.
 ---
  chrome/browser/aegis/BUILD.gn                 |   10 +-
@@ -131,10 +131,10 @@ Keep Windows portal login and the new site settings intact.
  create mode 100644 chrome/browser/ui/webui/aegis/link_account_core.h
 
 diff --git a/chrome/browser/aegis/BUILD.gn b/chrome/browser/aegis/BUILD.gn
-index 7d3aaefccece54c4251b189144f637145f46982f..ad2513cd1cf17a4cc9a739fa16baa83aa717c717 100644
+index ce642c7cf9134b7ca142ef0fc84e69571162d9ae..30f284d247bdd70e59c436becbd41b73fc8b38cc 100644
 --- a/chrome/browser/aegis/BUILD.gn
 +++ b/chrome/browser/aegis/BUILD.gn
-@@ -310,7 +310,11 @@ source_set("aegis") {
+@@ -329,7 +329,11 @@ source_set("aegis") {
        "//ui/message_center/public/cpp",
      ]
    } else {
@@ -147,7 +147,7 @@ index 7d3aaefccece54c4251b189144f637145f46982f..ad2513cd1cf17a4cc9a739fa16baa83a
    }
    if (is_mac || is_win) {
      sources += [
-@@ -342,6 +346,9 @@ source_set("aegis") {
+@@ -361,6 +365,9 @@ source_set("aegis") {
    }
    if (is_mac) {
      frameworks = [ "AppKit.framework", "Foundation.framework" ]
@@ -157,7 +157,7 @@ index 7d3aaefccece54c4251b189144f637145f46982f..ad2513cd1cf17a4cc9a739fa16baa83a
      sources += [
        "access/access_account_mac.h",
        "access/access_account_mac.mm",
-@@ -351,6 +358,7 @@ source_set("aegis") {
+@@ -370,6 +377,7 @@ source_set("aegis") {
        "aegis_torrent_client.h",
      ]
      deps += [
@@ -17967,7 +17967,7 @@ index d591b2f05c3cb354d8f0409a4a9c084a93895d32..305ccc10a41d5301accc47f3b175f7bb
    std::optional<std::u16string> strict_endpoint_draft_;
    std::u16string strict_notice_;
 diff --git a/chrome/browser/ui/webui/aegis/BUILD.gn b/chrome/browser/ui/webui/aegis/BUILD.gn
-index f04dbd214260f4f1f1197d9704366f60ea5b2c52..a18ab71eebd9e05efe027091da99586eb9f44de3 100644
+index 692d3d39e6ba2b496e4c5c58904a5251e19d01ba..df8f58b2eac8c7fff8c93365b01b8942634ce30a 100644
 --- a/chrome/browser/ui/webui/aegis/BUILD.gn
 +++ b/chrome/browser/ui/webui/aegis/BUILD.gn
 @@ -9,6 +9,53 @@ declare_args() {
@@ -18104,7 +18104,7 @@ index f04dbd214260f4f1f1197d9704366f60ea5b2c52..a18ab71eebd9e05efe027091da99586e
    }
  }
  
-@@ -147,8 +186,12 @@ source_set("aegis") {
+@@ -149,8 +188,12 @@ source_set("aegis") {
      "aegis_ui.h",
      "aegis_ui_handler.cc",
      "aegis_ui_handler.h",
@@ -18117,7 +18117,7 @@ index f04dbd214260f4f1f1197d9704366f60ea5b2c52..a18ab71eebd9e05efe027091da99586e
      "//base",
      "//chrome/browser/aegis",
      "//chrome/browser/aegis:agent_core",
-@@ -175,6 +218,7 @@ source_set("aegis") {
+@@ -186,6 +229,7 @@ source_set("aegis") {
      deps += [
        "//chrome/browser/aegis/access:access_build_channel",
        "//chrome/browser/aegis/access:access_options_service",
@@ -18125,7 +18125,7 @@ index f04dbd214260f4f1f1197d9704366f60ea5b2c52..a18ab71eebd9e05efe027091da99586e
      ]
      sources += [ "aegis_capture_vision.mm" ]
      frameworks = [ "Vision.framework" ]
-@@ -182,10 +226,11 @@ source_set("aegis") {
+@@ -193,10 +237,11 @@ source_set("aegis") {
    if (is_win && current_cpu == "x64") {
      deps += [ ":link_subscription" ]
    }
@@ -18139,7 +18139,7 @@ index f04dbd214260f4f1f1197d9704366f60ea5b2c52..a18ab71eebd9e05efe027091da99586e
        "link_collections.h",
        "link_history.cc",
        "link_history.h",
-@@ -198,8 +243,6 @@ source_set("aegis") {
+@@ -209,8 +254,6 @@ source_set("aegis") {
      ]
      deps += [
        ":link_background_sync",
@@ -18149,12 +18149,12 @@ index f04dbd214260f4f1f1197d9704366f60ea5b2c52..a18ab71eebd9e05efe027091da99586e
        ":link_signout_dialog",
        "//chrome/browser/autofill",
 diff --git a/chrome/browser/ui/webui/aegis/aegis_ui.cc b/chrome/browser/ui/webui/aegis/aegis_ui.cc
-index 0b2b564a0293f6cf6d5aaaf8af1aece3920fe818..d2327862d9f4945196877256f507926f0b215022 100644
+index 0c397c0fc3abea10186164436f742053371e7391..4312b41a150521fb8c92f7f017a58e15e56cd244 100644
 --- a/chrome/browser/ui/webui/aegis/aegis_ui.cc
 +++ b/chrome/browser/ui/webui/aegis/aegis_ui.cc
-@@ -24,9 +24,7 @@
- #include "chrome/browser/profiles/profile.h"
+@@ -26,9 +26,7 @@
  #include "chrome/browser/ui/webui/aegis/aegis_capture_handler.h"
+ #include "chrome/browser/ui/webui/aegis/aegis_file_handler.h"
  #include "chrome/browser/ui/webui/aegis/aegis_ui_handler.h"
 -#if !BUILDFLAG(IS_ANDROID)
  #include "chrome/browser/ui/webui/aegis/link_account_handler.h"
@@ -18162,16 +18162,16 @@ index 0b2b564a0293f6cf6d5aaaf8af1aece3920fe818..d2327862d9f4945196877256f507926f
  #include "chrome/common/webui_url_constants.h"
  #include "chrome/grit/aegis_resources.h"
  #include "chrome/grit/aegis_resources_map.h"
-@@ -722,8 +720,8 @@ AegisUI::AegisUI(content::WebUI* web_ui) : content::WebUIController(web_ui) {
- 
-   webui::SetupWebUIDataSource(source, kAegisResources, IDR_AEGIS_AEGIS_HTML);
+@@ -731,8 +729,8 @@ AegisUI::AegisUI(content::WebUI* web_ui) : content::WebUIController(web_ui) {
+   }
+   web_ui->AddMessageHandler(std::make_unique<AegisFileHandler>());
    web_ui->AddMessageHandler(std::make_unique<AegisUIHandler>());
 -#if !BUILDFLAG(IS_ANDROID)
    web_ui->AddMessageHandler(std::make_unique<LinkAccountHandler>());
 +#if !BUILDFLAG(IS_ANDROID)
    web_ui->AddMessageHandler(std::make_unique<AegisGestureHandler>());
    web_ui->AddMessageHandler(std::make_unique<AegisEnhancementHandler>());
-   web_ui->AddRequestableScheme("chrome-untrusted");
+ #endif
 diff --git a/chrome/browser/ui/webui/aegis/aegis_ui_handler.cc b/chrome/browser/ui/webui/aegis/aegis_ui_handler.cc
 index 9884fdc1cf9f79cdeb4f4c25e1f85ac0df3c3717..3d4b6d6cb9edd9f3d233469cf4ab959aaad29d2b 100644
 --- a/chrome/browser/ui/webui/aegis/aegis_ui_handler.cc

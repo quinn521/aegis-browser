@@ -98,18 +98,15 @@ index 33111533f459856e7f9f2d7cf2d35a420bb87b40..feda252b804cb376fb2e7e24cb3c87ac
    secret.clear();
  }
 diff --git a/tools/gritsettings/resource_ids.spec b/tools/gritsettings/resource_ids.spec
-index f939e24296f724a76b27d60bb97ca25823e259e9..b9eebd9ec230a6a7576659e7c817f4d5ab26995d 100644
+index 7f967bdd6a8bb3689667b719e6357d60fcb60adb..b9eebd9ec230a6a7576659e7c817f4d5ab26995d 100644
 --- a/tools/gritsettings/resource_ids.spec
 +++ b/tools/gritsettings/resource_ids.spec
 @@ -888,7 +888,7 @@
     "includes": [5160],
    },
    "<(SHARED_INTERMEDIATE_DIR)/chrome/browser/resources/aegis/resources.grd": {
--    "META": {"sizes": {"includes": [80]}},
+-    "META": {"sizes": {"includes": [100]}},
 +    "META": {"sizes": {"includes": [128]}},
      "includes": [5170],
    },
    "<(SHARED_INTERMEDIATE_DIR)/chrome/browser/resources/aegis_agent/resources.grd": {
--- 
-2.54.0 (Apple Git-157)
-

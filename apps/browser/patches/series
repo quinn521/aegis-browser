@@ -710,8 +710,11 @@
 0710-layout-desktop-site-shield.patch
 0711-keep-mobile-settings-grid-in-shared-webui.patch
 0712-restore-windows-shield-page-actions.patch
-0713-backflow-desktop-access-account-and-routing.patch
-0714-backflow-webui-capacity-and-build-fixes.patch
-0715-fix-access-live-portal-directional-quota.patch
-0716-fix-macos-rfh-policy-container-before-must-block.patch
-0717-fix-macos-startup-account-session-restore.patch
+0713-offline-file-viewer-assets.patch
+0714-desktop-file-preview.patch
+0715-bump-file-preview-desktop-version.patch
+0716-backflow-desktop-access-account-and-routing.patch
+0717-backflow-webui-capacity-and-build-fixes.patch
+0718-fix-access-live-portal-directional-quota.patch
+0719-fix-macos-rfh-policy-container-before-must-block.patch
+0720-fix-macos-startup-account-session-restore.patch
