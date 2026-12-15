@@ -722,9 +722,13 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
         for expected in (
             "GNU LESSER GENERAL PUBLIC LICENSE",
             "Version 2.1, February 1999",
-            "proprietary_codecs = false",
+            "proprietary_codecs = true",
             'ffmpeg_branding = "Chromium"',
-            "does not bundle OpenH264",
+            "aegis_prefer_platform_decoders = true",
+            "media_use_openh264 = false",
+            "enable_ffmpeg_video_decoders = false",
+            "H.264 and AAC",
+            "The LGPL grants no patent license",
             "Developer-only component builds (is_component_build = true)",
             "sample_credits.html",
             "at a charge no more than the cost of performing the distribution",
@@ -736,6 +740,8 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             with self.subTest(expected=expected):
                 self.assertIn(expected, ffmpeg_section)
         for forbidden in (
+            "proprietary_codecs = false",
+            "does not enable proprietary codecs",
             "decoded by the operating system",
             "github.com/gcsagroup/aegis-browser",
             "openh264-LICENSE",
@@ -745,13 +751,37 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 self.assertNotIn(forbidden, ffmpeg_section)
         self.assertNotIn("FFmpeg (Chromium media library)", ios_generated)
 
-        # Keep the base FFmpeg notice locked to the actual GN codec settings so
-        # a future upstream media merge cannot leave stale codec claims behind.
-        for profile in ("aegis.gn", "aegis-release.gn", "aegis-windows.gn", "aegis-android.gn"):
-            path = notices.ROOT / "apps/browser/args" / profile
-            with self.subTest(profile=profile):
-                self.assertIs(notices.read_gn_bool_state(path, "proprietary_codecs"), False)
-                self.assertEqual(notices.read_gn_string_state(path, "ffmpeg_branding"), ("value", "Chromium"))
+    def test_ffmpeg_profile_routing(self):
+        args = notices.ROOT / "apps/browser/args"
+        host = re.compile(
+            r'^if \(path_exists\("/System/Library/Frameworks/VideoToolbox\.framework"\)\) \{'
+            r'([^{}]*)\} else \{([^{}]*)\}', re.MULTILINE,
+        )
+
+        def check(path, platform):
+            self.assertEqual(notices.read_gn_string_state(path, "ffmpeg_branding"),
+                             ("value", "Chromium" if platform else "Chrome"))
+            self.assertIs(notices.read_gn_bool_state(path, "proprietary_codecs"), True)
+            for key, value in (("aegis_prefer_platform_decoders", True),
+                               ("media_use_openh264", False),
+                               ("enable_ffmpeg_video_decoders", False)):
+                self.assertEqual(notices.read_gn_bool_state(path, key), value if platform else "unset", key)
+
+        for name in ("aegis-windows.gn", "aegis-android.gn", "aegis-mac-local-media.gn"):
+            with self.subTest(profile=name):
+                check(args / name, True)
+
+        # Replace only the known host switch. Keep surrounding assignments in scope.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "args.gn"
+            for name in ("aegis.gn", "aegis-release.gn"):
+                source = (args / name).read_text(encoding="utf-8")
+                for system, branch in (("macOS", 1), ("Linux", 2)):
+                    with self.subTest(profile=name, system=system):
+                        effective, count = host.subn(lambda m: m[branch], source)
+                        self.assertEqual(count, 1)
+                        path.write_text(effective, encoding="utf-8")
+                        check(path, system == "macOS")
 
     @staticmethod
     def _make_source_binding(checkout_root, commit_sha, repository="quinn521/aegis-browser"):

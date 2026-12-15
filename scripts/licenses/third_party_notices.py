@@ -704,7 +704,7 @@ def render(platform, root=ROOT, *, bundled_xray=False):
             "In verified non-component macOS release builds (is_component_build = false), Chromium statically\n"
             "links its fork of FFmpeg by default (unless overridden by is_component_ffmpeg = true) for\n"
             "open-format media (for example Opus, Vorbis, FLAC), configured with\n"
-            "proprietary_codecs = false and ffmpeg_branding = \"Chromium\" — without GPL, non-free, or LGPL-3\n"
+            "proprietary_codecs = true and ffmpeg_branding = \"Chromium\" — without GPL, non-free, or LGPL-3\n"
             "options (CONFIG_GPL=0, CONFIG_NONFREE=0, CONFIG_VERSION3=0) — under the GNU Lesser General Public\n"
             "License version 2.1 or later. Developer-only component builds (is_component_build = true) link\n"
             "FFmpeg as a separate shared library by default unless overridden by is_component_ffmpeg = false.\n"
@@ -727,9 +727,10 @@ def render(platform, root=ROOT, *, bundled_xray=False):
             "IJG acknowledgment: per Chromium's third_party/ffmpeg/CREDITS.chromium, portions of FFmpeg\n"
             "(libavcodec/jfdctfst.c, libavcodec/jfdctint_template.c, libavcodec/jrevdct.c) are based in part on\n"
             "the work of the Independent JPEG Group (IJG).\n"
-            "Codec scope on this revision: proprietary_codecs = false and ffmpeg_branding = \"Chromium\". This\n"
-            "configuration does not enable proprietary codecs, does not bundle OpenH264, and does not include\n"
-            "FFmpeg's H.264/HEVC/AAC decoders. The LGPL grants no patent license for any patented media format.\n\n",
+            "macOS profiles set aegis_prefer_platform_decoders = true for H.264 and AAC, with\n"
+            "media_use_openh264 = false and enable_ffmpeg_video_decoders = false. FFmpeg can still\n"
+            "demux media. Playback depends on available system decoders and supported profiles.\n"
+            "The LGPL grants no patent license for any patented media format.\n\n",
         )
         include("libtorrent-rasterbar 2.1.1 — BSD-3-Clause — https://www.libtorrent.org/",
                 "apps/browser/overlay/third_party/aegis_libtorrent/LICENSE")
