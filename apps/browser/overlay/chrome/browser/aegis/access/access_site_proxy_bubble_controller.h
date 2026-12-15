@@ -25,7 +25,6 @@
 #include "url/gurl.h"
 
 class Profile;
-namespace net { class SchemefulSite; }
 namespace content { class WebContents; }
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 #include "base/callback_list.h"
@@ -39,10 +38,6 @@ namespace content { class WebContents; }
 namespace aegis::access {
 
 #if BUILDFLAG(IS_MAC)
-// 精确主机的节点绑定在启动时即可读取。调用方须传入浏览器确认的顶层 URL。
-std::optional<std::string> StrictSiteProxyGroupForUrl(Profile* profile,
-                                                      const GURL& url);
-bool StrictSiteProxyMayOwnSite(Profile* profile, const net::SchemefulSite& site);
 class AccessOptionsService;
 class TestProfilePublicationAttempt;
 #endif
@@ -122,6 +117,9 @@ class AccessSiteProxyBubbleController : public base::SupportsUserData::Data {
   void OnTestProfileListenerLost(const OwnershipKey& owner,
                                  const std::string& group,
                                  const std::string& registration_id);
+  // Purges account-bound per-site proxy rules on sign-out, 401/403, cookie
+  // deletion, or account switch without touching manual Test Profiles.
+  void PurgeAccountBoundSiteChoices();
 #endif
   // Called only after Browser-owned policy evaluation selects this local
   // group. Restores its runtime binding without mutating persisted intent.
@@ -240,6 +238,19 @@ class AccessSiteProxyBubbleController : public base::SupportsUserData::Data {
   base::OneShotTimer saved_test_profile_publication_timer_;
   bool test_profile_revoker_installed_ = false;
   std::map<AccessSiteHost, std::string> test_profile_sites_;
+  bool UsesManagedAccountNodeSource() const;
+  void ObserveAccountNodeSource();
+  void OnAccountNodeSourceStateChanged(bool purge_account_state);
+  void OnAccountCorePrepared(AccessSiteHost host,
+                             OwnershipKey owner,
+                             AccessLocalCoreReady result);
+  void OnCommittedAccountCoreVerified(AccessSiteHost host,
+                                      uint64_t attempt,
+                                      AccessLocalCoreReady result);
+  void DrainPendingAccountSitePurge();
+  base::CallbackListSubscription account_node_source_subscription_;
+  std::vector<AccessSiteHost> pending_account_purge_hosts_;
+  bool verifying_account_core_ = false;
 #endif
   bool RegisterPreparedCore(const OwnershipKey& owner,
                             const AccessLocalCoreReady& result);

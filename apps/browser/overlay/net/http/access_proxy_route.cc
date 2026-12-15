@@ -47,9 +47,17 @@ scoped_refptr<AccessProxyRoute> AccessProxyRoute::Create(
   }
   const auto& endpoint = proxy.host_port_pair();
   if (proxy.is_https()) {
-    if (FixedHttpsProxyGroup(endpoint.host(), endpoint.port()) != isolation_key.group) {
+#if defined(OFFICIAL_BUILD)
+    return nullptr;
+#else
+    // Channels 0 (kDev) and 1 (kAlpha) only; Beta (2) and Release (3) must
+    // never admit fixed remote HTTPS proxy routes.
+    if (isolation_key.channel > 1 ||
+        FixedHttpsProxyGroup(endpoint.host(), endpoint.port()) !=
+            isolation_key.group) {
       return nullptr;
     }
+#endif
   } else {
     IPAddress address;
     if (isolation_key.group.starts_with("fixed-https:") || !endpoint.port() ||

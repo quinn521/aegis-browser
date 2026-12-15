@@ -1,3 +1,4 @@
+import WebKit
 import XCTest
 @testable import BrowserKit
 
@@ -35,6 +36,39 @@ final class NavigationPolicyIntegrationTests: XCTestCase {
         XCTAssertEqual(decision.kind, .allow)
         XCTAssertEqual(decision.effectiveURL, url.absoluteString)
         XCTAssertEqual(decision.phishingScore, 0)
+    }
+
+    func testExternalAppURLsStayOutOfTheDocument() throws {
+        for rawURL in ["tel:10086", "mailto:person@example.com", "sms:10086", "weixin://dl/business", "itms-apps://apps.apple.com/app/id1"] {
+            let url = try XCTUnwrap(URL(string: rawURL))
+            XCTAssertTrue(ExternalAppURL.isHandOff(url), rawURL)
+            let decision = BrowserNavigationPolicy.evaluate(url)
+            XCTAssertEqual(decision.kind, .blocked, rawURL)
+            XCTAssertTrue(decision.reasonCodes.contains("unsupported_top_level_scheme"), rawURL)
+        }
+        for rawURL in ["javascript:alert(1)", "file:///private/data.txt", "data:text/plain,secret", "https://example.com/path", "gcsa-aegis://open?url=https%3A%2F%2Fexample.com"] {
+            XCTAssertFalse(ExternalAppURL.isHandOff(try XCTUnwrap(URL(string: rawURL))), rawURL)
+        }
+    }
+
+    @MainActor
+    func testExternalAppConfirmationRequiresTopLevelLinkActivation() {
+        for type: WKNavigationType in [.other, .formSubmitted, .formResubmitted, .reload, .backForward] {
+            XCTAssertFalse(BrowserTab.canConfirmExternalAppHandoff(
+                navigationType: type, sourceIsMainFrame: true, targetIsMainFrame: true
+            ))
+            XCTAssertFalse(BrowserTab.canConfirmExternalAppHandoff(
+                navigationType: type, sourceIsMainFrame: true, targetIsMainFrame: nil
+            ))
+        }
+        for targetIsMainFrame: Bool? in [true, false, nil] {
+            XCTAssertFalse(BrowserTab.canConfirmExternalAppHandoff(
+                navigationType: .linkActivated, sourceIsMainFrame: false, targetIsMainFrame: targetIsMainFrame
+            ))
+            XCTAssertEqual(BrowserTab.canConfirmExternalAppHandoff(
+                navigationType: .linkActivated, sourceIsMainFrame: true, targetIsMainFrame: targetIsMainFrame
+            ), targetIsMainFrame != false)
+        }
     }
 
     func testUnsupportedTopLevelSchemesFailClosed() throws {

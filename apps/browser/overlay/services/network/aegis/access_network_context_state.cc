@@ -70,7 +70,12 @@ bool AccessNetworkContextState::EnterRestoring(
 scoped_refptr<AccessRequestRouteState> AccessNetworkContextState::CreateWebSocketRoute(
     const mojom::AegisAccessWebSocketGrant& grant, const GURL& target,
     const net::IsolationInfo& isolation_info) {
-  if (!registry_ || !owner_ || !grant.binding || !grant.request) return nullptr;
+#if defined(OFFICIAL_BUILD)
+  return nullptr;
+#else
+  if (!registry_ || !owner_ ||
+      !aegis_access::ChannelAllowsFixedHttpsProxy(owner_->channel) ||
+      !grant.binding || !grant.request) return nullptr;
   const auto& binding = *grant.binding;
   const auto& request = *grant.request;
   if (!binding.owner || Owner(*binding.owner) != *owner_ ||
@@ -92,6 +97,7 @@ scoped_refptr<AccessRequestRouteState> AccessNetworkContextState::CreateWebSocke
                       g.network_epoch, g.base_proxy_config_generation},
        request.registration_id, *request.required_proxy_source});
   return state && state->uses_fixed_https_route() ? state : nullptr;
+#endif
 }
 
 scoped_refptr<AccessRequestRouteState>

@@ -207,6 +207,28 @@ TEST_F(AccessNetworkContextStateTest, WebSocketGrantBindsDocumentNodeAndRevocati
   other_rule->rule_id = "strict-site:other.page.test:https";
   other_rule->destination_host = "other.page.test";
   snapshot->rules.push_back(std::move(other_rule));
+#if defined(OFFICIAL_BUILD)
+  EXPECT_FALSE(owner_->Install(*snapshot));
+  const GURL target("wss://chat.test/ws");
+  const auto page = url::Origin::Create(GURL("https://secure.page.test"));
+  const auto isolation = net::IsolationInfo::CreateForInternalRequest(page);
+  auto grant = mojom::AegisAccessWebSocketGrant::New();
+  grant->binding = mojom::AegisAccessFactoryBinding::New();
+  grant->binding->owner = snapshot->owner.Clone();
+  grant->binding->incarnation = snapshot->incarnation;
+  grant->binding->attribution = mojom::AegisAccessAttribution::kDocument;
+  grant->binding->document_token = "trusted-document";
+  grant->binding->top_frame_site = net::SchemefulSite(page).GetURL();
+  grant->request = mojom::AegisAccessRequestEnvelope::New();
+  grant->request->target = target;
+  grant->request->method = "GET";
+  grant->request->request_token = "socket1";
+  grant->request->incarnation = snapshot->incarnation;
+  grant->request->required_proxy_source = page.GetURL();
+  grant->request->registration_id = endpoint.registration_id;
+  grant->request->generations = mojom::AegisAccessGenerations::New(2, 1, 1, 1, 1);
+  EXPECT_FALSE(owner_->CreateWebSocketRoute(*grant, target, isolation));
+#else
   ASSERT_TRUE(owner_->Install(*snapshot));
 
   const GURL target("wss://chat.test/ws");
@@ -278,6 +300,7 @@ TEST_F(AccessNetworkContextStateTest, WebSocketGrantBindsDocumentNodeAndRevocati
   EXPECT_EQ(other_revoked, 1);
   EXPECT_FALSE(second->BeginSend(target, "GET", false).route);
   EXPECT_FALSE(owner_->CreateWebSocketRoute(*grant, target, isolation));
+#endif
 }
 
 TEST_F(AccessNetworkContextStateTest, WebSocketRouteEnforcesStrictSiteProxyAndRevocation) {
@@ -310,7 +333,17 @@ TEST_F(AccessNetworkContextStateTest, WebSocketRouteEnforcesStrictSiteProxyAndRe
   test_profile_rule->destination_host = "local.page.test";
   test_profile_rule->proxy_group_id = "internal-test-profile:strict-node";
   snapshot->rules.push_back(std::move(test_profile_rule));
+  const std::string fixed_registration_id = endpoint.registration_id;
+#if defined(OFFICIAL_BUILD)
+  EXPECT_FALSE(owner_->Install(*snapshot));
+  // Removing the disallowed fixed-https entry leaves the strict loopback route
+  // installable and enforceable on official builds.
+  snapshot->endpoints.erase(snapshot->endpoints.begin());
+  snapshot->rules.erase(snapshot->rules.begin());
   ASSERT_TRUE(owner_->Install(*snapshot));
+#else
+  ASSERT_TRUE(owner_->Install(*snapshot));
+#endif
 
   const GURL target("wss://chat.test/ws");
   const auto page = url::Origin::Create(GURL("https://secure.page.test"));
@@ -343,7 +376,8 @@ TEST_F(AccessNetworkContextStateTest, WebSocketRouteEnforcesStrictSiteProxyAndRe
   };
 
   int net_error = net::OK;
-  auto valid_route = make_route(page, endpoint.registration_id);
+#if !defined(OFFICIAL_BUILD)
+  auto valid_route = make_route(page, fixed_registration_id);
   auto state = owner_->CreateWebSocketRoute(*valid_route, target, isolation, &net_error);
   ASSERT_TRUE(state);
   EXPECT_EQ(net_error, net::OK);
@@ -351,6 +385,7 @@ TEST_F(AccessNetworkContextStateTest, WebSocketRouteEnforcesStrictSiteProxyAndRe
   EXPECT_TRUE(state->requires_site_proxy());
   EXPECT_TRUE(state->IsCurrentRouteLive());
   ASSERT_TRUE(state->BeginSend(target, "GET", false).route);
+#endif
 
   // Strict test-profile site bindings must also route WebSockets when ready.
   const auto local_page = url::Origin::Create(GURL("https://local.page.test"));
@@ -369,14 +404,14 @@ TEST_F(AccessNetworkContextStateTest, WebSocketRouteEnforcesStrictSiteProxyAndRe
 
   // Reject cross-group registration substitution on a strict test-profile site.
   net_error = net::OK;
-  auto wrong_reg = make_route(local_page, endpoint.registration_id);
+  auto wrong_reg = make_route(local_page, fixed_registration_id);
   EXPECT_FALSE(owner_->CreateWebSocketRoute(
       *wrong_reg, target, local_isolation, &net_error));
   EXPECT_EQ(net_error, net::ERR_BLOCKED_BY_CLIENT);
 
   // Reject mismatched isolation top_frame_origin.
   net_error = net::OK;
-  auto mismatch_route = make_route(page, endpoint.registration_id);
+  auto mismatch_route = make_route(local_page, "test-profile-registration");
   EXPECT_FALSE(owner_->CreateWebSocketRoute(
       *mismatch_route, target,
       net::IsolationInfo::CreateForInternalRequest(
@@ -386,23 +421,24 @@ TEST_F(AccessNetworkContextStateTest, WebSocketRouteEnforcesStrictSiteProxyAndRe
 
   // Reject missing control receiver and empty registration_id for strict sites.
   net_error = net::OK;
-  auto no_control = make_route(page, endpoint.registration_id, /*with_control=*/false);
-  EXPECT_FALSE(owner_->CreateWebSocketRoute(*no_control, target, isolation, &net_error));
+  auto no_control = make_route(local_page, "test-profile-registration", /*with_control=*/false);
+  EXPECT_FALSE(owner_->CreateWebSocketRoute(*no_control, target, local_isolation, &net_error));
   EXPECT_EQ(net_error, net::ERR_BLOCKED_BY_CLIENT);
 
   net_error = net::OK;
-  auto empty_reg = make_route(page, "");
-  EXPECT_FALSE(owner_->CreateWebSocketRoute(*empty_reg, target, isolation, &net_error));
+  auto empty_reg = make_route(local_page, "");
+  EXPECT_FALSE(owner_->CreateWebSocketRoute(*empty_reg, target, local_isolation, &net_error));
   EXPECT_EQ(net_error, net::ERR_BLOCKED_BY_CLIENT);
 
+  int test_profile_revoked = 0;
+  auto test_profile_subscription = test_profile_state->ObserveRegistrationRevocation(
+      base::BindRepeating([](int* count) { ++*count; }, &test_profile_revoked));
+#if !defined(OFFICIAL_BUILD)
   // Revoking the fixed-HTTPS strict rule marks only that route non-live while
   // keeping the strict test-profile route live until restoration.
   int revoked = 0;
   auto subscription = state->ObserveRegistrationRevocation(
       base::BindRepeating([](int* count) { ++*count; }, &revoked));
-  int test_profile_revoked = 0;
-  auto test_profile_subscription = test_profile_state->ObserveRegistrationRevocation(
-      base::BindRepeating([](int* count) { ++*count; }, &test_profile_revoked));
   snapshot->rules.erase(snapshot->rules.begin());
   ++snapshot->sequence;
   ++snapshot->common_generations->policy_generation;
@@ -412,6 +448,10 @@ TEST_F(AccessNetworkContextStateTest, WebSocketRouteEnforcesStrictSiteProxyAndRe
   environment_.RunUntilIdle();
   EXPECT_EQ(revoked, 1);
   EXPECT_EQ(test_profile_revoked, 0);
+#else
+  EXPECT_FALSE(owner_->CreateWebSocketRoute(*make_route(page, fixed_registration_id),
+                                            target, isolation, &net_error));
+#endif
 
   ASSERT_TRUE(owner_->EnterRestoring(key_, snapshot->incarnation));
   environment_.RunUntilIdle();

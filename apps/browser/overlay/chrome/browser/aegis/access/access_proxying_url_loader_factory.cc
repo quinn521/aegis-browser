@@ -19,14 +19,21 @@
 #include "base/supports_user_data.h"
 #include "base/timer/timer.h"
 #include "chrome/browser/aegis/access/access_browser_request_adapter.h"
+#include "chrome/browser/aegis/access/access_build_channel.h"
 #include "chrome/browser/aegis/access/access_navigation_retry_tab_helper.h"
 #include "chrome/browser/aegis/access/access_site_proxy_bubble_controller.h"
+#if BUILDFLAG(IS_MAC)
+#include "chrome/browser/aegis/access/access_strict_site_proxy_mac.h"
+#endif
 #include "chrome/browser/aegis/access/access_service_coordinator.h"
 #include "chrome/browser/aegis/access/access_network_context_transport.h"
 #include "chrome/browser/aegis/access/access_published_request_runtime.h"
 #include "chrome/browser/aegis/access/access_request_dispatch_state.h"
 #include "chrome/browser/aegis/aegis_profile_support.h"
 #include "chrome/browser/profiles/profile.h"
+#if BUILDFLAG(IS_MAC)
+#include "components/aegis_access/access_account_node_scheduler.h"
+#endif
 #include "components/aegis_access/access_policy_evaluator.h"
 #include "components/aegis_access/published_request_runtime.h"
 #include "content/public/browser/browser_thread.h"
@@ -1068,7 +1075,8 @@ class AccessWebSocketPreparation
     }
 
     const auto is_valid_strict_group = [](const std::string& group) {
-      return group.starts_with("fixed-https:") ||
+      return (group.starts_with("fixed-https:") &&
+              CanUseFixedHttpsProxyForCurrentBuild()) ||
              AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
     };
     const auto match =
@@ -1085,6 +1093,7 @@ class AccessWebSocketPreparation
     const auto& group = match.effective_proxy_group_id;
     if (disposition == MatchedPolicyDisposition::kProxy &&
         (group == AccessSiteProxyBubbleController::LocalProxyGroup(metadata_.owner) ||
+         group == aegis_access::kAccountManagedProxyGroupId ||
          AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group) ||
          group.starts_with("fixed-https:"))) {
       auto* controller =
@@ -1168,7 +1177,8 @@ class AccessWebSocketPreparation
     }
 
     const auto is_valid_strict_group = [](const std::string& group) {
-      return group.starts_with("fixed-https:") ||
+      return (group.starts_with("fixed-https:") &&
+              CanUseFixedHttpsProxyForCurrentBuild()) ||
              AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
     };
     const auto match =
@@ -1548,7 +1558,8 @@ bool AccessProxyingURLLoaderFactory::CanOfferProxyRetry(
 network::mojom::AegisAccessWebSocketGrantPtr
 AccessProxyingURLLoaderFactory::GrantRequiredDocumentConnection(
     content::RenderFrameHost* frame, const GURL& target) {
-  if (!frame || !frame->GetPage().IsPrimary()) return nullptr;
+  if (!CanUseFixedHttpsProxyForCurrentBuild() ||
+      !frame || !frame->GetPage().IsPrimary()) return nullptr;
   auto* profile = Profile::FromBrowserContext(frame->GetBrowserContext());
   const auto source = AccessNavigationRetryTabHelper::RequiredProxySourceForFrame(frame);
   const auto metadata = CaptureProxyFactoryMetadata(profile, frame, std::nullopt);
@@ -1973,7 +1984,8 @@ std::optional<std::string> AccessProxyingURLLoaderFactory::SelectedLocalCoreGrou
   if (group == AccessSiteProxyBubbleController::LocalProxyGroup(factory_owner_))
     return group;
 #if BUILDFLAG(IS_MAC)
-  if (AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group) ||
+  if (group == aegis_access::kAccountManagedProxyGroupId ||
+      AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group) ||
       group.starts_with("fixed-https:")) {
     return group;
   }

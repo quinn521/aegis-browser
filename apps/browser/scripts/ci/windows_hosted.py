@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """一次性 Windows 托管构建：固定基线、完整编译及原生测试，保留失败证据。"""
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -37,10 +38,16 @@ ENHANCEMENT_CASES = frozenset('EnhancementBrowserTest.' + name for name in [
     'EarlyRulesIsolationStorageAndRevocation',
     'TrialDoesNotPersistAndPrivateProfileStartsEmpty',
     'CrossProcessFramesAreMatchedIndividually',
+    # 阅读器源码响应是原生用例，托管试运行必须收到它的成功回执。
+    'MarkdownReaderSourceResponses',
     'MarkdownFirstBrowserOpenRendersWithoutReload',
     'MarkdownFirstLocalLinkRendersWithoutReload',
     'MarkdownFirstFileDropRendersWithoutReload',
     'MarkdownUntrustedFrameRendersAndBlocksExecutableHTML',
+    'LocalFilePreviewUsesUntrustedFrame',
+    'LocalOfficeFileOpensViewerInsteadOfDownloading',
+    'FilePreviewGrantRequiresOwningTabAndDocument',
+    'FileDropFromWebsiteAndPreviewKeepsSystemOriginal',
 ])
 ROUTING_CASES = {
     'access_service_coordinator_unittests':
@@ -48,8 +55,23 @@ ROUTING_CASES = {
     'access_network_context_transport_unittests':
         'AccessPrivatePublicationTest.AccountSitesCoexistWithPrivateLocalSelection',
 }
+# These existing Native tests cover the migrated task/renderer boundary without
+# cloud credentials or a model fixture. Missing/skipped cases must fail the gate.
+ASSISTANT_NATIVE_CASES = frozenset([
+    'AssistantWorkspaceUiLifecycleBrowserTest.QueuedStartCannotRestoreEndedControl',
+    'AssistantWorkspaceUiLifecycleBrowserTest.QueuedMoveCannotRestoreEndedControl',
+    'AssistantWorkspaceUiLifecycleBrowserTest.QueuedClickCannotRestoreEndedControl',
+    'AssistantWorkspaceBrowserTest.WorkspaceHoverCannotDispatchAfterHumanTakeoverOrEnd',
+    'AssistantWorkspaceBrowserTest.WorkspaceNoActorTakeoverCanEndWithoutRevivingLateDone',
+    'AssistantWorkspaceBrowserTest.SettledHumanCompletionRetiresWithoutDoneAndRequiresFreshNextRequest',
+    'AssistantDurationBrowserTest.BackgroundSearchUsesExactValueWithoutTakingFocus',
+    'AssistantDurationBrowserTest.BackgroundTextDoesNotReplaceAChangedField',
+    'AssistantAttributedPopupBrowserTest.ActorWindowOpenCreatesExactRendererChildDespiteSameUrlTab',
+    'AssistantAttributedPopupBrowserTest.ActorWindowOpenChildLosesAuthorityOnCancelDuringInsertion',
+])
 TARGETS = ['chrome', 'mini_installer', 'aegis_browser_unittests',
-           ACCESS_CORE_TESTS, *ROUTING_CASES, 'browser_tests']
+           ACCESS_CORE_TESTS, *ROUTING_CASES, 'browser_tests',
+           'assistant_page_text_tests', 'assistant_action_browsertests']
 
 
 class Runner:
@@ -68,8 +90,14 @@ class Runner:
         with (self.evidence / (label + '.log')).open('w', encoding='utf-8') as log:
             options = ({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP}
                        if os.name == 'nt' else {'start_new_session': True})
-            process = subprocess.Popen([str(x) for x in command], cwd=cwd,
-                                       env=env, stdout=log, stderr=subprocess.STDOUT, **options)
+            # 只有构建机原生 Git 允许按名称定位。工具链及产物均使用调用方选定的绝对路径，
+            # 不从源码工作目录查找程序。参数来自固定构建步骤，独立传递，不接受外部命令文本。
+            if command and command[0] == 'git':
+                command = [candidate.git_executable(), *command[1:]]
+            argv = candidate.command_argv(command, allow_path_lookup=False)
+            # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
+            process = subprocess.Popen(argv, cwd=cwd, env=env, shell=False,  # nosec B603
+                                       stdout=log, stderr=subprocess.STDOUT, **options)
             last_progress = time.monotonic()
             try:
                 while process.poll() is None:
@@ -140,6 +168,18 @@ def check_test_summary(path, expected=None):
                for runs in iteration.values()):
             raise ValueError('测试包含失败或跳过项')
     return len(tests[0])
+
+
+def check_plain_gtest_summary(path, expected):
+    """Reuse the repository's strict validator for GoogleTest's native JSON."""
+    if not expected:
+        raise ValueError('测试清单为空，不能标记通过')
+    spec = importlib.util.spec_from_file_location(
+        'windows_installer_fixture', BROWSER / 'scripts/windows-installer-fixture.py')
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    fixture.validate_results(json.loads(path.read_text(encoding='utf-8')), expected)
+    return len(expected)
 
 
 def prepare_depot(runner, work):
@@ -420,10 +460,25 @@ def build(work, evidence):
             (ACCESS_CORE_TESTS, ACCESS_CORE_CASES, []),
             ('browser_tests', ENHANCEMENT_CASES,
              ['--gtest_filter=EnhancementBrowserTest.*']),
+            ('assistant_page_text_tests', None, []),
+            ('assistant_action_browsertests', ASSISTANT_NATIVE_CASES,
+             ['--gtest_filter=' + ':'.join(sorted(ASSISTANT_NATIVE_CASES))]),
         ]
         for target, case in ROUTING_CASES.items():
             suites.append((target, {case}, ['--gtest_filter=' + case]))
         for target, expected_cases, extra in suites:
+            if target == 'assistant_page_text_tests':
+                # This target has its own InitGoogleTest/RUN_ALL_TESTS main, not
+                # Chromium's multiprocess launcher. Keep its native report ABI.
+                source_text = (BROWSER / 'overlay/chrome/browser/ui/webui/aegis_agent/'
+                               'assistant_page_text_unittest.cc').read_text(encoding='utf-8')
+                declared = {suite + '.' + name for suite, name in re.findall(
+                    r'TEST(?:_F)?\(\s*(\w+)\s*,\s*(\w+)\s*\)', source_text)}
+                summary = evidence / (target + '.gtest.json')
+                runner.run(target, [out / (target + '.exe'),
+                           '--gtest_output=json:' + str(summary)], source, env)
+                result[target] = {'passed': check_plain_gtest_summary(summary, declared)}
+                continue
             summary = evidence / (target + '.json')
             runner.run(target, [out / (target + '.exe'), '--test-launcher-jobs=4',
                        '--test-launcher-retry-limit=0', '--test-launcher-print-test-stdio=always',

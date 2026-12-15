@@ -1692,7 +1692,11 @@ TEST(AccessRuleStoreTest, LegacySchemaMigrationPreservesExactGrantAndPreparedJou
     sql::Database legacy("AegisAccess");
     ASSERT_TRUE(legacy.Open(binding.database_path()));
     ASSERT_TRUE(legacy.Execute("ALTER TABLE access_site_groups DROP COLUMN website_context"));
+    ASSERT_TRUE(legacy.Execute("ALTER TABLE access_site_groups DROP COLUMN contract_version"));
+    ASSERT_TRUE(legacy.Execute("ALTER TABLE access_site_groups DROP COLUMN core_id"));
     ASSERT_TRUE(legacy.Execute("ALTER TABLE access_mutation_journal DROP COLUMN website_context"));
+    ASSERT_TRUE(legacy.Execute("ALTER TABLE access_mutation_journal DROP COLUMN contract_version"));
+    ASSERT_TRUE(legacy.Execute("ALTER TABLE access_mutation_journal DROP COLUMN core_id"));
     ASSERT_TRUE(legacy.Execute("UPDATE access_store_identity SET schema_version=1"));
     ASSERT_TRUE(legacy.Execute("UPDATE access_mutation_journal SET schema_version=1"));
     ASSERT_TRUE(legacy.Execute("UPDATE meta SET value=1 WHERE key IN ('version','last_compatible_version')"));
@@ -1729,7 +1733,11 @@ TEST(AccessRuleStoreTest, LegacySchemaCannotReinterpretUnknownOrdinalAsWebsiteGr
     sql::Database legacy("AegisAccess");
     ASSERT_TRUE(legacy.Open(binding.database_path()));
     ASSERT_TRUE(legacy.Execute("ALTER TABLE access_site_groups DROP COLUMN website_context"));
+    ASSERT_TRUE(legacy.Execute("ALTER TABLE access_site_groups DROP COLUMN contract_version"));
+    ASSERT_TRUE(legacy.Execute("ALTER TABLE access_site_groups DROP COLUMN core_id"));
     ASSERT_TRUE(legacy.Execute("ALTER TABLE access_mutation_journal DROP COLUMN website_context"));
+    ASSERT_TRUE(legacy.Execute("ALTER TABLE access_mutation_journal DROP COLUMN contract_version"));
+    ASSERT_TRUE(legacy.Execute("ALTER TABLE access_mutation_journal DROP COLUMN core_id"));
     ASSERT_TRUE(legacy.Execute("UPDATE access_store_identity SET schema_version=1"));
     ASSERT_TRUE(legacy.Execute("UPDATE meta SET value=1 WHERE key IN ('version','last_compatible_version')"));
     ASSERT_TRUE(legacy.Execute("UPDATE access_rules SET scope=4 WHERE rule_id='future-scope'"));
@@ -1757,6 +1765,101 @@ TEST(AccessRuleStoreTest, LegacySchemaCannotReinterpretUnknownOrdinalAsWebsiteGr
   EXPECT_EQ(restored.scope, PolicyScope::kSite);
   EXPECT_EQ(restored.destination_host, "example.com");
   EXPECT_FALSE(restored.include_subdomains);
+}
+
+TEST(AccessRuleStoreTest, MigratesV3GroupsToV4WithDefaultContractVersionAndXrayCoreId) {
+  base::ScopedTempDir directory;
+  ASSERT_TRUE(directory.CreateUniqueTempDir());
+  const auto binding = AccessRuleStoreTestPeer::Persistent(directory.GetPath());
+  AccessRuleStore store(binding);
+  ASSERT_EQ(store.Open(), StoreStatus::kValid);
+  Commit(&store, Prepare(&store, BubbleWebsiteFixture("v3-enable", "www.example.com", false)));
+  AccessRuleStoreTestPeer::Close(&store);
+  {
+    sql::Database v3("AegisAccess");
+    ASSERT_TRUE(v3.Open(binding.database_path()));
+    ASSERT_TRUE(v3.Execute("ALTER TABLE access_site_groups DROP COLUMN contract_version"));
+    ASSERT_TRUE(v3.Execute("ALTER TABLE access_site_groups DROP COLUMN core_id"));
+    ASSERT_TRUE(v3.Execute("ALTER TABLE access_mutation_journal DROP COLUMN contract_version"));
+    ASSERT_TRUE(v3.Execute("ALTER TABLE access_mutation_journal DROP COLUMN core_id"));
+    ASSERT_TRUE(v3.Execute("UPDATE access_store_identity SET schema_version=3"));
+    ASSERT_TRUE(v3.Execute("UPDATE access_mutation_journal SET schema_version=3"));
+    ASSERT_TRUE(v3.Execute("UPDATE meta SET value=3 WHERE key IN ('version','last_compatible_version')"));
+  }
+  AccessRuleStore migrated(binding);
+  ASSERT_EQ(migrated.Open(), StoreStatus::kValid);
+  const auto restored = migrated.ReadCommittedSnapshot("partition-A");
+  ASSERT_EQ(restored.status, StoreStatus::kValid);
+  ASSERT_TRUE(restored.value);
+  ASSERT_EQ(restored.value->site_groups.size(), 1u);
+  EXPECT_EQ(restored.value->site_groups[0].group.contract_version,
+            aegis_access::kCurrentSiteBindingContractVersion);
+  EXPECT_EQ(restored.value->site_groups[0].group.core_id,
+            aegis_access::kDefaultSiteBindingCoreId);
+}
+
+TEST(AccessRuleStoreTest, UnknownContractVersionOrCoreIdFailsClosedAsRejectWithoutDroppingIntent) {
+  base::ScopedTempDir directory;
+  ASSERT_TRUE(directory.CreateUniqueTempDir());
+  const auto binding = AccessRuleStoreTestPeer::Persistent(directory.GetPath());
+  AccessRuleStore store(binding);
+  ASSERT_EQ(store.Open(), StoreStatus::kValid);
+
+  // Reject creating new mutations with unsupported contract version or core id.
+  auto bad_version = BubbleWebsiteFixture("bad-ver", "badver.example.com", false);
+  bad_version.candidate_group.contract_version = 2;
+  EXPECT_EQ(store.PrepareSiteGroupMutation(bad_version).status,
+            StoreStatus::kInvalidArgument);
+  auto bad_core = BubbleWebsiteFixture("bad-core", "badcore.example.com", false);
+  bad_core.candidate_group.core_id = "sing-box";
+  EXPECT_EQ(store.PrepareSiteGroupMutation(bad_core).status,
+            StoreStatus::kInvalidArgument);
+
+  Commit(&store, Prepare(&store, BubbleWebsiteFixture("ok-site", "ok.example.com", false)));
+  Commit(&store, Prepare(&store, BubbleWebsiteFixture("ver-site", "futurever.example.com", false)));
+  Commit(&store, Prepare(&store, BubbleWebsiteFixture("core-site", "singbox.example.com", false)));
+  AccessRuleStoreTestPeer::Close(&store);
+  {
+    sql::Database db("AegisAccess");
+    ASSERT_TRUE(db.Open(binding.database_path()));
+    ASSERT_TRUE(db.Execute(
+        "UPDATE access_site_groups SET contract_version=2 "
+        "WHERE canonical_host='futurever.example.com'"));
+    ASSERT_TRUE(db.Execute(
+        "UPDATE access_site_groups SET core_id='sing-box' "
+        "WHERE canonical_host='singbox.example.com'"));
+  }
+
+  AccessRuleStore reopened(binding);
+  ASSERT_EQ(reopened.Open(), StoreStatus::kValid);
+  const auto restored = reopened.ReadCommittedSnapshot("partition-A");
+  ASSERT_EQ(restored.status, StoreStatus::kValid);
+  ASSERT_TRUE(restored.value);
+  ASSERT_EQ(restored.value->site_groups.size(), 3u);
+
+  const auto adapted = AccessRuleStore::AdaptMatcherSnapshot(*restored.value);
+  ASSERT_EQ(adapted.status, StoreStatus::kValid);
+  ASSERT_TRUE(adapted.value);
+  int ok_proxy_rules = 0;
+  int future_ver_reject_rules = 0;
+  int singbox_reject_rules = 0;
+  for (const auto& rule : adapted.value->rules) {
+    if (rule.destination_host == "ok.example.com") {
+      EXPECT_EQ(rule.mode, AccessMode::kProxy);
+      ++ok_proxy_rules;
+    } else if (rule.destination_host == "futurever.example.com") {
+      EXPECT_EQ(rule.mode, AccessMode::kReject);
+      EXPECT_TRUE(rule.proxy_group_id.empty());
+      ++future_ver_reject_rules;
+    } else if (rule.destination_host == "singbox.example.com") {
+      EXPECT_EQ(rule.mode, AccessMode::kReject);
+      EXPECT_TRUE(rule.proxy_group_id.empty());
+      ++singbox_reject_rules;
+    }
+  }
+  EXPECT_EQ(ok_proxy_rules, 2);
+  EXPECT_EQ(future_ver_reject_rules, 2);
+  EXPECT_EQ(singbox_reject_rules, 2);
 }
 
 }  // namespace

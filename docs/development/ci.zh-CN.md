@@ -52,7 +52,7 @@ PR 标题由独立的 `PR Title Policy` 元数据 workflow 自动守护。已经
 
 `quality.yml` 继续验证 develop/main 的 Ready PR 与 push；Draft PR 暂缓自动测试，转为 Ready 后触发。检查身份按仓库、事件、SHA 分开记录。个人 main 的 push CI 不作为镜像同步的前置条件，避免循环等待；它也不能替代上游 S 的验证。服务端默认分支、保护和 Codacy 范围须独立回读，不能由 YAML 或徽章证明。
 
-iOS 维护线由 `scripts/ci/ios-release-lines.json` 显式列出，当前为 `releases/ios/1.0`。维护线 push、CI 身份校验和交付准入共用这份名单；质量 PR 目标仍仅限 main/develop。维护线的质量运行使用托管 `macos-15`，不扩大私有测试 runner 的分支准入。维护包必须绑定自身维护线的 tip 和该线的实际 push quality，不能借用当前 main 的绿灯；质量 push 不授权签名、上传或发布。
+iOS 交付线由 `scripts/ci/ios-release-lines.json` 显式列出。1.0 维护线已整合，当前从 `main` 交付。新增维护线时须同时登记质量工作流的 push 分支。维护线 push、CI 身份校验和交付准入共用这份名单；质量 PR 目标仍仅限 main/develop。维护线的质量运行使用托管 `macos-15`，不扩大私有测试 runner 的分支准入。维护包必须绑定自身维护线的 tip 和该线的实际 push quality，不能借用当前 main 的绿灯；质量 push 不授权签名、上传或发布。
 
 ## Dependabot 第一阶段
 
@@ -289,6 +289,10 @@ iOS 合同在自己的 impact 成功且 `ios && integrate` 时启动，unsigned 
 基础 quality 成功且 `integrate` 为真时，Android、Windows、Linux 任一被选中就分配一个 Ubuntu runner。这个 runner 只执行选中的合同，每个平台单独显示一个步骤。多平台改动共用一次 checkout 和 Node 安装。一个合同失败后，其余已选合同继续运行。取消或环境准备失败时停止。步骤保留各自的失败状态，作业级 `continue-on-error` 让该作业提供诊断。Linux 合同执行真实 Bash 父子 fixture，并用样例验证报告过滤、零命中和缺项拒绝。kcov、Pester、Android instrumentation 和 iOS Simulator 的覆盖率报告及触发条件见本指南的「PR、develop/main 与证据身份」。
 
 `Platform CI` 使用一次路由结果分配五个合同作业。Linux 和 Windows 复用现有覆盖率 workflow 的对应入口。汇总检查始终核对实际结果。被选中作业只有明确成功才可通过。未选作业记录为不适用，缺失、失败、取消、超时及被选作业意外跳过均应报错。iOS unsigned archive、Android 模拟器、全量 Chromium、真机、签名和发布使用各自的证据。
+
+上游仓库变量 `AEGIS_WINDOWS_PR_RUNNER=aegis-windows-32` 启用组织 Windows runner。仅当 `gcsagroup/aegis-browser` 的同仓 Ready PR 由 `Platform CI` 选中 Windows 合同时，`windows / powershell-coverage` 才分配该 runner。常规 Windows 路由为 `windows-2025`。原生安装器、WinRM 与 Pester 检查仍以该次运行的被测 SHA 为输入，组织 runner 的作业时限为 20 分钟并计入现有 Actions 预算。
+
+在组织的 `aegis-windows-trial` runner 组使用所选工作流准入。将 `platform-gate.yml` 中 Windows 调用的完整 SHA 对应的 `gcsagroup/aegis-browser/.github/workflows/other-platform-coverage.yml@<SHA>` 加入现有名单。更新 Windows 可复用工作流时，同步更新调用 SHA、合约测试的摘要和组织准入，并验证作业的 runner、组名与结果。上游使用 merge commit 保留被引用提交的历史。清除仓库变量即可将后续运行恢复到标准 Windows 路由。
 
 ### 观察、启用与回退
 

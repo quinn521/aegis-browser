@@ -19,6 +19,7 @@ public enum AccessEmbeddedProxyEntryFactory {
         verifiedCore: (any AccessEmbeddedCoreControlling)? = nil,
         isolatedCore: Bool = false,
         parameters: (@MainActor () async throws -> AccessRealityVisionParameters)? = nil,
+        outboundNode: (@MainActor () async throws -> AccessOutboundNode)? = nil,
         connectionAllowed: (@MainActor () -> Bool)? = nil,
         retireDocuments: (@MainActor (String, @escaping @MainActor () -> Void) -> Void)? = nil,
         transport: AccessInboundTransport = .http
@@ -29,7 +30,9 @@ public enum AccessEmbeddedProxyEntryFactory {
             }
             let core = try validatedCore(lockData: lockData, supplied: verifiedCore, transport: transport, isolated: isolatedCore)
             let session: AccessEmbeddedProxyEntrySession
-            if let parameters {
+            if let outboundNode {
+                session = AccessEmbeddedProxyEntrySession(core: core, internalNode: outboundNode, retireDocuments: retireDocuments, transport: transport)
+            } else if let parameters {
                 session = AccessEmbeddedProxyEntrySession(core: core, parameters: parameters, retireDocuments: retireDocuments, transport: transport)
             } else {
                 guard let configPath else { return AccessFailClosedProxyEntryPublisher() }

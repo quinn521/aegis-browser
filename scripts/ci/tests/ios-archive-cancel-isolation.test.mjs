@@ -820,7 +820,7 @@ for scenario in ("normal", "slow-census", "census", "identity"):
 `, supervisorScript], {encoding: 'utf8'});
 });
 
-test('slow process snapshots permit startup and two confirmed empty scans after helper escalation', () => {
+test('slow ps snapshots permit startup and two confirmed empty scans after helper escalation', () => {
   execFileSync('python3', ['-B', '-c', String.raw`
 import importlib.util, os, signal, subprocess, sys
 from unittest.mock import patch
@@ -854,7 +854,8 @@ def signal_worker(pid, session, signum):
     assert (pid, session, signum) == (202, 101, signal.SIGKILL)
     alive = False
 
-with patch.object(subprocess, "check_output", snapshot), patch.object(supervisor, "in_session", lambda *_: True), \
+with patch.object(supervisor.sys, "platform", "linux"), \
+     patch.object(subprocess, "check_output", snapshot), patch.object(supervisor, "in_session", lambda *_: True), \
      patch.object(supervisor.time, "monotonic", lambda: now), patch.object(supervisor.time, "sleep", sleep), \
      patch.object(os, "getpgid", return_value=202), patch.object(os, "killpg") as primary, \
      patch.object(os, "waitpid", return_value=(101, 0)) as reap:
@@ -865,6 +866,74 @@ with patch.object(subprocess, "check_output", snapshot), patch.object(supervisor
     primary.assert_any_call(101, signal.SIGKILL)
     reap.assert_called_once_with(101, os.WNOHANG)
 `, supervisorScript], {encoding: 'utf8'});
+});
+
+test('macOS census checks the live session and excludes zombies without starting ps', {
+  skip: process.platform !== 'darwin',
+}, () => {
+  execFileSync('python3', ['-B', '-c', String.raw`
+import importlib.util, os, subprocess, sys
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location("supervisor", sys.argv[1])
+supervisor = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(supervisor)
+
+with patch.object(subprocess, "check_output", side_effect=AssertionError("census spawned ps")), \
+     patch.object(supervisor, "in_session", side_effect=AssertionError("control thread rescanned session membership")):
+    assert (os.getpid(), "") in supervisor.process_states()
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    try:
+        assert child.pid in supervisor.session_workers(child.pid, 4)
+        assert os.getpid() not in supervisor.session_workers(child.pid, 4)
+        child.terminate()
+        supervisor.wait_until_exit(child.pid, lambda: False)
+        assert supervisor.session_workers(child.pid, 4) == []
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+`, supervisorScript], {encoding: 'utf8', timeout: 15000});
+});
+
+test('macOS supervisor escalates before a stalled census completes and discards that snapshot', {
+  skip: process.platform !== 'darwin',
+}, () => {
+  execFileSync('python3', ['-B', '-c', String.raw`
+import importlib.util, os, signal, sys, threading
+from unittest.mock import Mock, patch
+
+spec = importlib.util.spec_from_file_location("supervisor", sys.argv[1])
+supervisor = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(supervisor)
+
+escalated = threading.Event()
+snapshots = []
+released_by_escalation = []
+
+def stalled_reader(session, timeout):
+    assert session == 101
+    snapshots.append(threading.get_ident())
+    if len(snapshots) == 1:
+        released_by_escalation.append(escalated.wait(3))
+    return []
+
+def signal_group(pid, signum):
+    assert pid == 101
+    if signum == signal.SIGKILL:
+        escalated.set()
+
+census = supervisor.DarwinProcessCensus()
+with patch.multiple(supervisor, darwin_census=lambda: census, darwin_process_states=stalled_reader,
+                    signal_primary_group=signal_group), patch.object(os, "waitpid", return_value=(101, 0)) as reap, \
+     patch.object(supervisor, "wait", wraps=supervisor.wait) as waits:
+    assert supervisor.stop_and_reap(101, Mock()) == 0
+    reap.assert_called_once_with(101, os.WNOHANG)
+    assert 0 < waits.call_args_list[0].kwargs["timeout"] <= supervisor.TERM_GRACE
+assert released_by_escalation == [True], "the stalled reader finished before SIGKILL"
+assert len(snapshots) == 3 and len(set(snapshots)) == 1
+assert snapshots[0] != threading.get_ident()
+`, supervisorScript], {encoding: 'utf8', timeout: 15000});
 });
 
 test('workflow keeps unsigned archive compilation behind the cancel-safe wrapper', () => {

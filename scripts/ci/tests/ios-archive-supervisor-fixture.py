@@ -23,14 +23,14 @@ def cancel_before_spawn():
     return []
 
 
-def slow_startup_census(*args):
+def slow_startup_census(*args, **kwargs):
     global startup_attempts
     if not args:
         startup_attempts += 1
         if startup_attempts % supervisor.CENSUS_START_ATTEMPTS:
             time.sleep(supervisor.CENSUS_TIMEOUT)
             raise subprocess.TimeoutExpired("/bin/ps", supervisor.CENSUS_TIMEOUT)
-    return process_states(*args)
+    return process_states(*args, **kwargs)
 
 
 def reap_then_cancel(pid, signal_worker, cancelled_at=lambda: None):
@@ -48,7 +48,7 @@ def fail_log_write(_descriptor, _data):
 
 if os.environ.get("ARCHIVE_TEST_LEAF_COMPILER") == "1":
     # Only for synthetic leaf commands. Tests with descendants use the native census.
-    supervisor.process_states = lambda *_args: []
+    supervisor.process_states = lambda *_args, **_kwargs: []
 if os.environ.get("ARCHIVE_TEST_SLOW_CENSUS") == "1":
     supervisor.process_states = slow_startup_census
 cancellation = os.environ.get("ARCHIVE_TEST_CANCELLATION")

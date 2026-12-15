@@ -2,6 +2,15 @@ package main
 
 /*
 #include <stdint.h>
+#include <string.h>
+
+// 两侧的缓冲区由调用方持有，只在本次调用内复制已校验的字节数。
+static inline void copyCoreInput(unsigned char *dest, const char *src, size_t length) {
+    memcpy(dest, src, length);
+}
+static inline void copyCoreOutput(char *dest, const unsigned char *src, size_t length) {
+    memcpy(dest, src, length);
+}
 
 enum AegisAndroidCoreStatus {
   AEGIS_ANDROID_CORE_OK = 0,
@@ -21,7 +30,6 @@ import (
 	"bytes"
 	"time"
 	"unicode/utf8"
-	"unsafe"
 )
 
 const (
@@ -32,6 +40,15 @@ const (
 )
 
 var cores coreRegistry
+
+// 调用者已按 ABI 限制校验长度。生成独立副本，避免 C 缓冲区存活期影响 Go。
+func coreInput(src *C.char, size C.int) []byte {
+	data := make([]byte, int(size))
+	if len(data) > 0 {
+		C.copyCoreInput((*C.uchar)(&data[0]), src, C.size_t(size))
+	}
+	return data
+}
 
 const (
 	loopbackHTTP   = loopbackProtocol(C.AEGIS_ANDROID_LOOPBACK_HTTP_CONNECT)
@@ -57,7 +74,7 @@ func AegisAndroidCoreStart(id C.uint64_t, config *C.char, size C.int) C.int {
 	if instance == nil {
 		return C.AEGIS_ANDROID_CORE_UNAVAILABLE
 	}
-	raw := C.GoBytes(unsafe.Pointer(config), size)
+	raw := coreInput(config, size)
 	if !utf8.Valid(raw) {
 		return C.AEGIS_ANDROID_CORE_INVALID_ARGUMENT
 	}
@@ -87,7 +104,7 @@ func AegisAndroidCoreDial(id C.uint64_t, host *C.char, length C.int, port C.uint
 	if host == nil || length <= 0 || length > 253 || port == 0 {
 		return C.AEGIS_ANDROID_CORE_INVALID_ARGUMENT
 	}
-	destination := C.GoBytes(unsafe.Pointer(host), length)
+	destination := coreInput(host, length)
 	if !utf8.Valid(destination) || bytes.IndexByte(destination, 0) >= 0 || !validDialHost(string(destination)) {
 		return C.AEGIS_ANDROID_CORE_INVALID_ARGUMENT
 	}
@@ -118,7 +135,12 @@ func AegisAndroidCoreRead(id C.uint64_t, stream C.int64_t, output *C.char, capac
 	if err != nil {
 		return C.AEGIS_ANDROID_CORE_ERROR
 	}
-	copy(unsafe.Slice((*byte)(unsafe.Pointer(output)), int(capacity)), data)
+	if len(data) > int(capacity) {
+		return C.AEGIS_ANDROID_CORE_ERROR
+	}
+	if len(data) > 0 {
+		C.copyCoreOutput(output, (*C.uchar)(&data[0]), C.size_t(len(data)))
+	}
 	return C.int(len(data))
 }
 
@@ -133,7 +155,7 @@ func AegisAndroidCoreWrite(id C.uint64_t, stream C.int64_t, input *C.char, size 
 	if instance == nil {
 		return C.AEGIS_ANDROID_CORE_UNAVAILABLE
 	}
-	if err := instance.write(int64(stream), C.GoBytes(unsafe.Pointer(input), size)); err != nil {
+	if err := instance.write(int64(stream), coreInput(input, size)); err != nil {
 		return C.AEGIS_ANDROID_CORE_ERROR
 	}
 	return C.AEGIS_ANDROID_CORE_OK
@@ -166,6 +188,40 @@ func AegisAndroidCorePrepareLoopback(id C.uint64_t, protocol C.int, requestedPor
 		return C.AEGIS_ANDROID_CORE_UNAVAILABLE
 	}
 	return C.int(instance.prepareLoopback(loopbackProtocol(protocol), uint16(requestedPort)))
+}
+
+// AegisAndroidCorePrepareAuthenticatedHTTPLoopback reserves one paused 127.0.0.1
+// HTTP loopback listener that requires RFC 7617 Basic Proxy-Authorization matching
+// the supplied per-session username and password (fixed realm "proxy") before
+// dialing or forwarding any request. Returns the actual positive port or a negative status.
+//
+//export AegisAndroidCorePrepareAuthenticatedHTTPLoopback
+func AegisAndroidCorePrepareAuthenticatedHTTPLoopback(
+	id C.uint64_t,
+	requestedPort C.uint16_t,
+	username *C.char,
+	usernameLength C.int,
+	password *C.char,
+	passwordLength C.int,
+) C.int {
+	if username == nil || password == nil ||
+		usernameLength <= 0 || usernameLength > maxLoopbackBasicAuthComponent ||
+		passwordLength <= 0 || passwordLength > maxLoopbackBasicAuthComponent {
+		return C.AEGIS_ANDROID_CORE_INVALID_ARGUMENT
+	}
+	userBytes := coreInput(username, usernameLength)
+	passBytes := coreInput(password, passwordLength)
+	defer clear(userBytes)
+	defer clear(passBytes)
+	if !utf8.Valid(userBytes) || !utf8.Valid(passBytes) {
+		return C.AEGIS_ANDROID_CORE_INVALID_ARGUMENT
+	}
+	instance := cores.lookup(uint64(id))
+	if instance == nil {
+		return C.AEGIS_ANDROID_CORE_UNAVAILABLE
+	}
+	return C.int(instance.prepareAuthenticatedHTTPLoopback(
+		uint16(requestedPort), string(userBytes), string(passBytes)))
 }
 
 // AegisAndroidCoreActivateLoopback begins accepting tunnels for the remaining

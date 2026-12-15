@@ -58,11 +58,15 @@ TEST(AccessProxyTunnelContextTest, FixedHttpsTunnelAuthenticatesTheRegisteredPee
   auto proxy = net::ProxyChain::FromSchemeHostAndPort(
       net::ProxyServer::SCHEME_HTTPS, "node.test", 8443);
   auto route = net::AccessProxyRoute::Create(key, proxy);
+#if defined(OFFICIAL_BUILD)
+  EXPECT_FALSE(route);
+#else
   ASSERT_TRUE(route);
   auto params = Tunnel(route, proxy);
   ASSERT_TRUE(params->is_over_ssl());
   EXPECT_EQ(params->ssl_params()->host_and_port(), proxy.First().host_port_pair());
   EXPECT_CHECK_DEATH(Tunnel(route, proxy, net::HostPortPair("wrong.test", 8443)));
+#endif
 }
 
 TEST(AccessProxyTunnelContextTest, TunnelRetainsOriginalRoute) {

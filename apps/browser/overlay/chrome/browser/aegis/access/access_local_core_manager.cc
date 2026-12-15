@@ -1,10 +1,12 @@
 // Copyright 2026 GCSA
+// 本地核心在独立 IO 线程启动、校验并清理，网页代理和手动测速各自持有实例。
 #include "chrome/browser/aegis/access/access_local_core_manager.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <string_view>
 #include <vector>
 
 #include "base/barrier_closure.h"
@@ -55,12 +57,16 @@
 
 #if BUILDFLAG(IS_WIN)
 #include "chrome/browser/aegis/access/access_local_core_win.h"
+#include "chrome/browser/aegis/access/access_private_files_win.h"
 #else
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "base/files/file_descriptor_watcher_posix.h"
 #include "base/posix/eintr_wrapper.h"
+#include "openssl/mem.h"
 #endif
 #include "chrome/browser/aegis/access/access_core_log_share.h"
 
@@ -87,40 +93,281 @@ std::optional<AccessLocalCoreInput> ResolveAccessLocalCoreInput() {
 #endif
 }
 #if BUILDFLAG(IS_MAC)
-bool CanResolveAccessInternalTestCoreInput() {
-#if BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED)
-  if (!CanUseAccessOptionsForCurrentBuild(aegis_access::AccessOptionsOperation::kActivate) ||
-      AccessBuildIdentityForCurrentBuild().product != aegis_access::AccessProductChannel::kDebug)
-    return false;
-  const auto* command = base::CommandLine::ForCurrentProcess();
-  const auto manifest = command->GetSwitchValuePath("aegis-access-dev-core-manifest");
-  const GURL canary(command->GetSwitchValueASCII("aegis-access-dev-canary-base-url"));
-  return manifest.IsAbsolute() && !manifest.ReferencesParent() && canary.is_valid() &&
-         canary.SchemeIs("https") && canary.has_host() && !canary.has_username() &&
-         !canary.has_password() && !canary.has_ref() && !canary.has_query() &&
+namespace {
+constexpr std::string_view kFrameworkExtension = ".framework";
+
+bool HasValidInternalCanaryBaseUrl(const base::CommandLine* command) {
+  const GURL canary(
+      command->GetSwitchValueASCII("aegis-access-dev-canary-base-url"));
+  return canary.is_valid() && canary.SchemeIs("https") && canary.has_host() &&
+         !canary.has_username() && !canary.has_password() &&
+         !canary.has_ref() && !canary.has_query() &&
          canary.spec().size() <= 1900;
+}
+
+// Pure lexical path resolution safe on BrowserThread::UI (no blocking disk
+// I/O). Canonicalization, symlink rejection, manifest parsing, and SHA-256
+// pinning execute on AccessLocalCoreManager's blocking worker thread inside
+// LaunchAccessInternalTestCoreMac.
+std::optional<base::FilePath> ResolveBundledAccessInternalCoreManifestMac() {
+  base::FilePath assets;
+  if (!base::PathService::Get(base::DIR_ASSETS, &assets))
+    return std::nullopt;
+  assets = assets.StripTrailingSeparators();
+  if (assets.empty() || !assets.IsAbsolute() || assets.ReferencesParent() ||
+      assets.BaseName().value() != "Resources") {
+    return std::nullopt;
+  }
+  const base::FilePath version_dir = assets.DirName();
+  const base::FilePath versions_dir = version_dir.DirName();
+  const base::FilePath framework_dir = versions_dir.DirName();
+  const std::string framework_name = framework_dir.BaseName().value();
+  if (version_dir.empty() || version_dir.BaseName().value() == "Current" ||
+      versions_dir.BaseName().value() != "Versions" ||
+      framework_name.size() <= kFrameworkExtension.size() ||
+      !framework_name.ends_with(kFrameworkExtension)) {
+    return std::nullopt;
+  }
+  return assets.AppendASCII("AegisAccessCore")
+      .AppendASCII("core-manifest.json");
+}
+
+std::optional<base::FilePath> ResolveSelectedAccessInternalCoreManifestMac() {
+  const auto identity = AccessBuildIdentityForCurrentBuild();
+  if (!aegis_access::CanUseAccessOptions(
+          identity, aegis_access::AccessOptionsOperation::kActivate)) {
+    return std::nullopt;
+  }
+  const auto* command = base::CommandLine::ForCurrentProcess();
+  if (command->HasSwitch("aegis-access-dev-core-manifest")) {
+#if BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED)
+    if (identity.product != aegis_access::AccessProductChannel::kDebug)
+      return std::nullopt;
+    const auto manifest =
+        command->GetSwitchValuePath("aegis-access-dev-core-manifest");
+    if (!manifest.empty() && manifest.IsAbsolute() &&
+        !manifest.ReferencesParent()) {
+      return manifest;
+    }
+#endif
+    return std::nullopt;
+  }
+  return ResolveBundledAccessInternalCoreManifestMac();
+}
+
+constexpr size_t kMaxAccountManifestBytesMac = 65536;
+constexpr size_t kMaxAccountExecutableBytesMac = 128 * 1024 * 1024;
+
+bool IsLowerHexSha256Mac(std::string_view value) {
+  return value.size() == 64 &&
+         std::ranges::all_of(value, [](char ch) {
+           return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+         });
+}
+
+bool IsNonSymlinkEntryMac(const base::FilePath& path) {
+  struct stat info{};
+  return lstat(path.value().c_str(), &info) == 0 && !S_ISLNK(info.st_mode);
+}
+
+bool ReadRegularNoFollowMac(const base::FilePath& path,
+                            size_t max_bytes,
+                            bool require_executable,
+                            std::vector<uint8_t>& out) {
+  base::ScopedFD fd(HANDLE_EINTR(
+      open(path.value().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)));
+  if (!fd.is_valid()) {
+    return false;
+  }
+  struct stat info{};
+  if (fstat(fd.get(), &info) != 0 || !S_ISREG(info.st_mode) ||
+      info.st_size <= 0 || static_cast<uint64_t>(info.st_size) > max_bytes ||
+      (require_executable && (info.st_mode & S_IXUSR) == 0)) {
+    return false;
+  }
+  const size_t expected_size = static_cast<size_t>(info.st_size);
+  out.resize(expected_size);
+  size_t offset = 0;
+  while (offset < expected_size) {
+    base::span<uint8_t> remaining = base::span(out).subspan(offset);
+    const ssize_t read_bytes =
+        HANDLE_EINTR(read(fd.get(), remaining.data(), remaining.size()));
+    if (read_bytes <= 0) {
+      return false;
+    }
+    offset += static_cast<size_t>(read_bytes);
+  }
+  uint8_t extra = 0;
+  return HANDLE_EINTR(read(fd.get(), &extra, 1)) == 0;
+}
+
+bool ResolveAccountExecutableFromManifestMac(
+    const base::FilePath& manifest_path,
+    const base::DictValue& manifest,
+    base::FilePath& executable) {
+  const auto* binary_path = manifest.FindString("binaryPath");
+  const auto* relative_path = manifest.FindString("binaryRelativePath");
+  if ((binary_path != nullptr) == (relative_path != nullptr)) {
+    return false;
+  }
+  if (const auto* source_pin = manifest.FindString("sourceArtifactSha256")) {
+    if (!IsLowerHexSha256Mac(*source_pin)) {
+      return false;
+    }
+  }
+  if (relative_path) {
+    if (*relative_path != "Helpers/xray" ||
+        manifest_path.BaseName().value() != "core-manifest.json") {
+      return false;
+    }
+    const base::FilePath core_dir = manifest_path.DirName();
+    const base::FilePath resources_dir = core_dir.DirName();
+    const base::FilePath version_dir = resources_dir.DirName();
+    const base::FilePath versions_dir = version_dir.DirName();
+    const base::FilePath framework_dir = versions_dir.DirName();
+    const std::string framework_name = framework_dir.BaseName().value();
+    if (core_dir.BaseName().value() != "AegisAccessCore" ||
+        resources_dir.BaseName().value() != "Resources" ||
+        version_dir.empty() || version_dir.BaseName().value() == "Current" ||
+        versions_dir.BaseName().value() != "Versions" ||
+        framework_name.size() <= kFrameworkExtension.size() ||
+        !framework_name.ends_with(kFrameworkExtension)) {
+      return false;
+    }
+    const base::FilePath helpers_dir = version_dir.AppendASCII("Helpers");
+    const base::FilePath candidate = helpers_dir.AppendASCII("xray");
+    for (const auto& entry : {framework_dir, versions_dir, version_dir,
+                              resources_dir, core_dir, manifest_path,
+                              helpers_dir, candidate}) {
+      if (!IsNonSymlinkEntryMac(entry)) {
+        return false;
+      }
+    }
+    const base::FilePath canonical_version =
+        base::MakeAbsoluteFilePath(version_dir);
+    const base::FilePath canonical_manifest =
+        base::MakeAbsoluteFilePath(manifest_path);
+    const base::FilePath canonical_candidate =
+        base::MakeAbsoluteFilePath(candidate);
+    const base::FilePath canonical_versions = canonical_version.DirName();
+    const std::string canonical_framework_name =
+        canonical_versions.DirName().BaseName().value();
+    if (canonical_version.empty() ||
+        canonical_version.BaseName().value() == "Current" ||
+        canonical_versions.BaseName().value() != "Versions" ||
+        canonical_framework_name.size() <= kFrameworkExtension.size() ||
+        !canonical_framework_name.ends_with(kFrameworkExtension) ||
+        canonical_manifest !=
+            canonical_version.AppendASCII("Resources")
+                .AppendASCII("AegisAccessCore")
+                .AppendASCII("core-manifest.json") ||
+        canonical_candidate !=
+            canonical_version.AppendASCII("Helpers").AppendASCII("xray")) {
+      return false;
+    }
+    executable = canonical_candidate;
+    return true;
+  }
+#if BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED)
+  if (binary_path->find('\0') != std::string::npos) {
+    return false;
+  }
+  const base::FilePath candidate = base::FilePath::FromUTF8Unsafe(*binary_path);
+  if (!candidate.IsAbsolute() || candidate.ReferencesParent() ||
+      !IsNonSymlinkEntryMac(candidate)) {
+    return false;
+  }
+  const base::FilePath canonical_candidate =
+      base::MakeAbsoluteFilePath(candidate);
+  if (canonical_candidate.empty()) {
+    return false;
+  }
+  executable = canonical_candidate;
+  return true;
 #else
   return false;
 #endif
 }
+
+bool VerifyAndResolveMacAccountCoreExecutable(base::FilePath& executable) {
+  const auto manifest_path = ResolveAccessAccountCoreManifestMac();
+  if (!manifest_path || !manifest_path->IsAbsolute() ||
+      manifest_path->ReferencesParent()) {
+    return false;
+  }
+  std::vector<uint8_t> manifest_bytes;
+  if (!ReadRegularNoFollowMac(*manifest_path, kMaxAccountManifestBytesMac,
+                              /*require_executable=*/false, manifest_bytes)) {
+    return false;
+  }
+  const std::string_view manifest_json(
+      reinterpret_cast<const char*>(manifest_bytes.data()),
+      manifest_bytes.size());
+  const auto manifest =
+      base::JSONReader::ReadDict(manifest_json, base::JSON_PARSE_RFC);
+  if (!manifest || manifest->FindInt("schemaVersion") != 2) {
+    return false;
+  }
+  const auto* pin = manifest->FindString("binarySha256");
+  base::FilePath candidate;
+  if (!pin || !IsLowerHexSha256Mac(*pin) ||
+      !ResolveAccountExecutableFromManifestMac(*manifest_path, *manifest,
+                                               candidate)) {
+    return false;
+  }
+  std::vector<uint8_t> binary_bytes;
+  if (!ReadRegularNoFollowMac(candidate, kMaxAccountExecutableBytesMac,
+                              /*require_executable=*/true, binary_bytes) ||
+      base::HexEncodeLower(crypto::hash::Sha256(binary_bytes)) != *pin) {
+    return false;
+  }
+  executable = std::move(candidate);
+  return true;
+}
+}  // namespace
+
+std::optional<base::FilePath> ResolveAccessAccountCoreManifestMac() {
+  if (!CanUseAccountAccelerationForCurrentBuild()) {
+    return std::nullopt;
+  }
+  const auto* command = base::CommandLine::ForCurrentProcess();
+  if (command->HasSwitch("aegis-access-dev-core-manifest")) {
+#if BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED)
+    const auto manifest =
+        command->GetSwitchValuePath("aegis-access-dev-core-manifest");
+    if (!manifest.empty() && manifest.IsAbsolute() &&
+        !manifest.ReferencesParent()) {
+      return manifest;
+    }
+#endif
+    return std::nullopt;
+  }
+  return ResolveBundledAccessInternalCoreManifestMac();
+}
+
+bool CanResolveAccessInternalTestCoreInput() {
+  const auto* command = base::CommandLine::ForCurrentProcess();
+  return HasValidInternalCanaryBaseUrl(command) &&
+         ResolveSelectedAccessInternalCoreManifestMac().has_value();
+}
 std::optional<AccessLocalCoreInput> ResolveAccessInternalTestCoreInput(
     AccessInternalTestCoreBindingMac binding) {
-#if BUILDFLAG(AEGIS_DEV_LOCAL_NODE_ALLOWED)
-  if (!CanResolveAccessInternalTestCoreInput()) return std::nullopt;
   const auto* command = base::CommandLine::ForCurrentProcess();
-  const auto manifest = command->GetSwitchValuePath("aegis-access-dev-core-manifest");
-  const GURL canary(command->GetSwitchValueASCII("aegis-access-dev-canary-base-url"));
+  if (!HasValidInternalCanaryBaseUrl(command))
+    return std::nullopt;
+  const auto manifest = ResolveSelectedAccessInternalCoreManifestMac();
+  if (!manifest)
+    return std::nullopt;
+  const GURL canary(
+      command->GetSwitchValueASCII("aegis-access-dev-canary-base-url"));
   binding.canary_marker = base::Uuid::GenerateRandomV4().AsLowercaseString();
   std::erase(binding.canary_marker, '-');
   binding.canary_url = net::AppendQueryParameter(canary, "nonce", binding.canary_marker);
   AccessLocalCoreInput input;
   input.source = AccessLocalCoreSource::kInternalTestProfile;
-  input.manifest = manifest;
+  input.manifest = *manifest;
   input.internal_test_profile = std::move(binding);
   return input;
-#else
-  return std::nullopt;
-#endif
 }
 #endif
 namespace {
@@ -134,8 +381,26 @@ const base::DictValue* SelectedOutbound(const base::DictValue& node) {
   const auto* protocol = outbound.FindString("protocol");
   const auto* transport = outbound.FindStringByDottedPath("streamSettings.network");
   const auto* security = outbound.FindStringByDottedPath("streamSettings.security");
-  return protocol && *protocol == "vless" && transport && *transport == "tcp" &&
-                 security && *security == "reality" ? &outbound : nullptr;
+  if (!protocol || !transport || !security) {
+    return nullptr;
+  }
+  if (*protocol == "vless" && *transport == "tcp" && *security == "reality") {
+    return &outbound;
+  }
+  const bool tls_insecure =
+      outbound.FindBoolByDottedPath("streamSettings.tlsSettings.allowInsecure")
+          .value_or(false);
+  if (tls_insecure) {
+    return nullptr;
+  }
+  if (*protocol == "hysteria" && *transport == "hysteria" &&
+      *security == "tls") {
+    return &outbound;
+  }
+  if (*protocol == "vless" && *transport == "xhttp" && *security == "tls") {
+    return &outbound;
+  }
+  return nullptr;
 }
 
 }  // namespace
@@ -163,19 +428,20 @@ std::string ReadConfiguredAccessNodeId(const AccessLocalCoreInput& input) {
 }
 
 namespace {
-constexpr auto kCanaryAnnotation = net::DefineNetworkTrafficAnnotation(
-    "aegis_access_local_core_canary", R"(
+constexpr auto kCanaryAnnotation =
+    net::DefineNetworkTrafficAnnotation("aegis_access_local_core_canary", R"(
       semantics {
         sender: "Aegis Access local core"
-        description: "Checks the authorized Alpha or DEV proxy before retrying a failed navigation."
-        trigger: "User asks to retry through the proxy."
+        description: "Validates a proxy connection or measures subscription latency."
+        trigger: "User enables site proxy, visits an enabled site or tests nodes."
         data: "A fixed HTTPS connectivity request and process-local proxy authentication. No browsing URL or cookies."
-        destination: GOOGLE_OWNED_SERVICE
+        destination: OTHER
+        destination_other: "Huawei connectivity check for subscription nodes, Google for test nodes"
       }
       policy {
         cookies_allowed: NO
-        setting: "Only the explicitly enabled DEV local-node binding can start this check."
-        policy_exception_justification: "User-initiated DEV proxy validation."
+        setting: "Disable the site proxy or clear the selected node."
+        policy_exception_justification: "User-initiated site proxy validation."
       })");
 constexpr char kCanary[] = "https://www.gstatic.com/generate_204";
 constexpr auto kInternalCanaryAnnotation = net::DefineNetworkTrafficAnnotation(
@@ -257,11 +523,13 @@ class AccessLocalCoreManager::ShutdownHandle
 
 class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
  public:
-  Worker(AccessLocalCoreInput input, std::shared_ptr<ShutdownHandle> shutdown
+  Worker(AccessLocalCoreInput input, std::string subscription,
+         std::shared_ptr<ShutdownHandle> shutdown
 #if BUILDFLAG(IS_MAC)
       , std::shared_ptr<AccessTestNodeVaultMac::RuntimeLease> reference_lease
 #endif
-      ) : input_(std::move(input)), shutdown_(std::move(shutdown))
+      ) : input_(std::move(input)), subscription_(std::move(subscription)),
+          shutdown_(std::move(shutdown))
 #if BUILDFLAG(IS_MAC)
       , runtime_reference_lease_(std::move(reference_lease))
 #endif
@@ -269,9 +537,11 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
     shutdown_->SetWorker(this);
   }
   ~Worker() override {
-    const bool retired = StopChild();
+    // 各平台都要回收子进程；macOS 还需隔离无法确认退出的内部核心。
 #if BUILDFLAG(IS_MAC)
-    if (!retired) QuarantineInternalCore();
+    if (!StopChild()) QuarantineInternalCore();
+#else
+    StopChild();
 #endif
     shutdown_->SetWorker(nullptr);
     // The worker is going away. Record confirmed reap while its handle can
@@ -342,6 +612,25 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
           "Proxy connectivity check timed out."));
     }
     StartProbe();
+  }
+
+  // 复用正式连接的校验与清理流程，拒绝在已经服务网页的核心上测速。
+  void Measure(base::OnceCallback<void(std::optional<int>)> done) {
+    if (subscription_.empty() || completion_ || Running()) {
+      std::move(done).Run(std::nullopt);
+      return;
+    }
+    Prepare(base::BindOnce(
+        [](Worker* worker, base::OnceCallback<void(std::optional<int>)> done,
+           AccessLocalCoreReady result) {
+          std::optional<int> delay;
+          if (result.ready) {
+            delay = worker->probe_delay_ms_;
+            worker->StopChild();
+          }
+          std::move(done).Run(delay);
+        },
+        base::Unretained(this), std::move(done)));
   }
 
   void Verify(base::OnceCallback<void(AccessLocalCoreReady)> completion) {
@@ -462,54 +751,109 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
         input_.source != AccessLocalCoreSource::kPrivateTestBundle) return false;
     std::string manifest_json;
     std::string node_json;
-    if (!base::ReadFileToStringWithMaxSize(input_.manifest, &manifest_json, 65536) ||
+    base::FilePath binary;
+#if BUILDFLAG(IS_MAC)
+    bool mac_account_core_verified = false;
+#endif
+    // 订阅仅提供握手参数。核心路径与摘要校验由客户端固定（Windows 使用安装目录
+    // AegisLink/xray.exe，macOS 使用签名包内 Framework Helpers/xray 原地运行），
+    // 绝不启动服务器指定的程序或把 Helpers/xray 复制出签名包。
+    if (!subscription_.empty()) {
+#if BUILDFLAG(IS_WIN)
+      base::FilePath root;
+      // Windows 安装器按版本部署 chrome.dll 和订阅核心；解包预览的两者也在同一资源根目录。
+#if BUILDFLAG(IS_WIN)
+      if (!base::PathService::Get(base::DIR_ASSETS, &root)) return false;
+#else
+      if (!base::PathService::Get(base::DIR_EXE, &root)) return false;
+#endif
+      base::DictValue bundled;
+      bundled.Set("binaryPath", root.AppendASCII("AegisLink")
+                                    .AppendASCII("xray.exe").AsUTF8Unsafe());
+      bundled.Set("binarySha256",
+                  "b6ebf3076226c8670af6f37e93508fabe6582744facf4637946fc3b451f5b07e");
+      manifest_json = base::WriteJson(bundled).value_or("");
+      node_json = subscription_;
+#elif BUILDFLAG(IS_MAC)
+      if (!VerifyAndResolveMacAccountCoreExecutable(binary)) return false;
+      mac_account_core_verified = true;
+      node_json = subscription_;
+#else
+      return false;
+#endif
+    } else if (!base::ReadFileToStringWithMaxSize(input_.manifest, &manifest_json, 65536) ||
         !base::ReadFileToStringWithMaxSize(input_.node_config, &node_json, 1024 * 1024))
       return false;
-    auto manifest = base::JSONReader::ReadDict(manifest_json, base::JSON_PARSE_RFC);
     auto node = base::JSONReader::ReadDict(node_json, base::JSON_PARSE_RFC);
-    if (!manifest || !node) return false;
-    base::FilePath binary;
-    if (input_.source == AccessLocalCoreSource::kPrivateTestBundle) {
+    if (!node) return false;
+#if BUILDFLAG(IS_WIN)
+    std::optional<std::vector<uint8_t>> bytes;
+#endif
+    if (
+#if BUILDFLAG(IS_MAC)
+        !mac_account_core_verified
+#else
+        true
+#endif
+    ) {
+      auto manifest = base::JSONReader::ReadDict(manifest_json, base::JSON_PARSE_RFC);
+      if (!manifest) return false;
+      if (input_.source == AccessLocalCoreSource::kPrivateTestBundle) {
 #if BUILDFLAG(AEGIS_PRIVATE_TEST_NODE_ENABLED)
-      const auto* channel = manifest->FindString("channel");
-      const auto* relative = manifest->FindString("binaryRelativePath");
+        const auto* channel = manifest->FindString("channel");
+        const auto* relative = manifest->FindString("binaryRelativePath");
 #if BUILDFLAG(IS_WIN)
-      constexpr char kPrivateExecutable[] = "xray.exe";
+        constexpr char kPrivateExecutable[] = "xray.exe";
 #else
-      constexpr char kPrivateExecutable[] = "xray";
+        constexpr char kPrivateExecutable[] = "xray";
 #endif
-      const auto* node_name = manifest->FindString("nodeConfigRelativePath");
-      const auto* node_pin = manifest->FindString("nodeConfigSha256");
-      if (manifest->FindInt("schemaVersion") != 1 || !channel ||
-          *channel != LocalAccessIdentityChannel(BundledAccessTestChannel()) ||
-          !relative || *relative != kPrivateExecutable || !node_name || *node_name != "node.json" ||
-          input_.node_config != input_.manifest.DirName().AppendASCII("node.json") ||
-          !node_pin || base::HexEncodeLower(crypto::hash::Sha256(base::as_byte_span(node_json))) != *node_pin)
+        const auto* node_name = manifest->FindString("nodeConfigRelativePath");
+        const auto* node_pin = manifest->FindString("nodeConfigSha256");
+        if (manifest->FindInt("schemaVersion") != 1 || !channel ||
+            *channel != LocalAccessIdentityChannel(BundledAccessTestChannel()) ||
+            !relative || *relative != kPrivateExecutable || !node_name || *node_name != "node.json" ||
+            input_.node_config != input_.manifest.DirName().AppendASCII("node.json") ||
+            !node_pin || base::HexEncodeLower(crypto::hash::Sha256(base::as_byte_span(node_json))) != *node_pin)
+          return false;
+        binary = input_.manifest.DirName().AppendASCII(kPrivateExecutable);
+#else
         return false;
-      binary = input_.manifest.DirName().AppendASCII(kPrivateExecutable);
-#else
-      return false;
 #endif
-    } else {
-      const auto* path = manifest->FindString("binaryPath");
-      if (!path) return false;
-      if (path->find('\0') != std::string::npos) return false;
-      binary = base::FilePath::FromUTF8Unsafe(*path);
-    }
-    const auto* pin = manifest->FindString("binarySha256");
-    if (!pin || !binary.IsAbsolute()) return false;
+      } else {
+        const auto* path = manifest->FindString("binaryPath");
+        if (!path) return false;
+        if (path->find('\0') != std::string::npos) return false;
+        binary = base::FilePath::FromUTF8Unsafe(*path);
+      }
+      const auto* pin = manifest->FindString("binarySha256");
+      if (!pin || !binary.IsAbsolute()) return false;
 #if BUILDFLAG(IS_WIN)
-    if (!binary.MatchesExtension(FILE_PATH_LITERAL(".exe"))) return false;
+      if (!binary.MatchesExtension(FILE_PATH_LITERAL(".exe"))) return false;
 #endif
-    auto bytes = base::ReadFileToBytes(binary);
-    if (!bytes || base::HexEncodeLower(crypto::hash::Sha256(*bytes)) != *pin)
-      return false;
+      auto read_bytes = base::ReadFileToBytes(binary);
+      if (!read_bytes || base::HexEncodeLower(crypto::hash::Sha256(*read_bytes)) != *pin)
+        return false;
+#if BUILDFLAG(IS_WIN)
+      bytes = std::move(read_bytes);
+#endif
+    }
     const auto* outbound = SelectedOutbound(*node);
     if (!outbound) return false;
     // The selected outbound is copied privately; no subscription, system
     // routing, original V2Ray process or original input file is changed.
 #if BUILDFLAG(IS_WIN)
-    if (!CreatePrivateCoreDirectory(directory_)) return false;
+    if (!CreatePrivateCoreDirectory(directory_)) {
+      base::FilePath home;
+      if (subscription_.empty() || !base::PathService::Get(base::DIR_HOME, &home) ||
+          !IsSafeSubscriptionRoot(home)) return false;
+      // 只创建全新的当前用户独占目录，绝不复用已有路径。
+      const auto path = home.AppendASCII("AegisAccess-" + Token());
+      if (!CreatePrivateAccessDirectory(path)) return false;
+      if (!directory_.Set(path)) {
+        base::DeleteFile(path);
+        return false;
+      }
+    }
     // Launch the exact bytes that passed the pin, from the private directory.
     binary = directory_.GetPath().AppendASCII("xray.exe");
     {
@@ -555,11 +899,24 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
     const auto config_path = directory_.GetPath().AppendASCII("config.json");
     std::string serialized;
     if (!base::JSONWriter::Write(config, &serialized)) return false;
+#if !BUILDFLAG(IS_WIN)
+    base::ScopedClosureRunner cleanse_serialized(base::BindOnce(
+        [](std::string* secret) {
+          if (!secret->empty()) {
+            OPENSSL_cleanse(secret->data(), secret->size());
+          }
+        },
+        &serialized));
+    // Atomically create 0600 with O_NOFOLLOW before writing any secret bytes.
+    base::ScopedFD raw_fd(HANDLE_EINTR(
+        open(config_path.value().c_str(),
+             O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600)));
+    if (!raw_fd.is_valid()) return false;
+    base::File file(std::move(raw_fd));
+#else
     // Create private before writing secret bytes, rather than chmod after.
     base::File file(config_path, base::File::FLAG_CREATE | base::File::FLAG_WRITE);
     if (!file.IsValid()) return false;
-#if BUILDFLAG(IS_MAC)
-    if (!base::SetPosixFilePermissions(config_path, 0600)) return false;
 #endif
     if (!file.WriteAtCurrentPosAndCheck(base::as_byte_span(serialized))) return false;
     file.Close();
@@ -600,6 +957,11 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
     }
     options.fds_to_remap = {{output, STDOUT_FILENO}, {output, STDERR_FILENO}};
     process_ = base::LaunchProcess(command, options);
+#if BUILDFLAG(IS_MAC)
+    if (process_.IsValid()) {
+      owned_child_ = CaptureAccessOwnedChildMac(process_.Pid());
+    }
+#endif
 #endif
     return process_.IsValid();
   }
@@ -724,7 +1086,8 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
       context_ = builder.Build();
     }
     auth_attempts_ = 0;
-    GURL target(kCanary);
+    GURL target(subscription_.empty() ? kCanary :
+        "https://connectivitycheck.platform.hicloud.com/generate_204");
 #if BUILDFLAG(IS_MAC)
     if (IsInternal()) target = input_.internal_test_profile->canary_url;
 #endif
@@ -777,6 +1140,9 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
                    base::BindOnce(&Worker::StartProbe, base::Unretained(this)));
       return;
     }
+    // 每次重试都会新建请求，只计最终请求到响应头的时间，排除核心启动和等待。
+    probe_delay_ms_ = static_cast<int>(
+        (base::TimeTicks::Now() - request->creation_time()).InMilliseconds());
     Complete(error == net::OK && request->GetResponseCode() == 204 && authenticated_,
               "The authorized proxy could not complete the HTTPS check.");
   }
@@ -816,6 +1182,13 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
         AccessHeldListenerStillMatchesMac(held_listener_lease_.get(), *listener_proof_) &&
         AccessOwnedListenerStillMatchesMac(*owned_child_, *listener_proof_);
 #endif
+    // 首次认证成功说明进程已读取配置。立即移除磁盘上的握手资料，
+    // 后续复核不需要文件；删除失败就停止核心并清理整个私有目录。
+    if (ready && !subscription_.empty() &&
+        !base::DeleteFile(directory_.GetPath().AppendASCII("config.json"))) {
+      ready = false;
+      error = "Cannot remove the private proxy configuration.";
+    }
     timeout_.Stop();
     retry_.Stop();
     request_.reset();
@@ -1036,6 +1409,7 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
   }
 
   AccessLocalCoreInput input_;
+  const std::string subscription_;
   std::shared_ptr<ShutdownHandle> shutdown_;
 #if BUILDFLAG(IS_WIN)
   base::win::ScopedHandle job_;
@@ -1058,6 +1432,7 @@ class AccessLocalCoreManager::Worker : public net::URLRequest::Delegate {
   bool authenticated_ = false;
   bool retirement_pending_ = false;
   bool child_reaped_ = false;
+  int probe_delay_ms_ = 0;
   int auth_attempts_ = 0;
   base::TimeTicks started_;
   base::TimeTicks probe_deadline_;
@@ -1096,7 +1471,10 @@ void AccessLocalCoreManager::ShutdownHandle::StopOnCoreThread() {
   }, shared_from_this()));
 }
 
-AccessLocalCoreManager::AccessLocalCoreManager(AccessLocalCoreInput input) {
+AccessLocalCoreManager::AccessLocalCoreManager(AccessLocalCoreInput input)
+    : AccessLocalCoreManager(std::move(input), {}) {}
+AccessLocalCoreManager::AccessLocalCoreManager(AccessLocalCoreInput input,
+                                               std::string subscription) {
   base::Thread::Options options;
   options.message_pump_type = base::MessagePumpType::IO;
   thread_ = std::make_unique<base::Thread>("AccessLocalCore");
@@ -1119,7 +1497,7 @@ AccessLocalCoreManager::AccessLocalCoreManager(AccessLocalCoreInput input) {
   }
 #endif
   worker_ = base::SequenceBound<Worker>(thread_->task_runner(), std::move(input),
-                                      shutdown_
+                                      std::move(subscription), shutdown_
 #if BUILDFLAG(IS_MAC)
                                       , std::move(reference_lease)
 #endif
@@ -1138,6 +1516,11 @@ void AccessLocalCoreManager::Prepare(
     base::OnceCallback<void(AccessLocalCoreReady)> completion) {
   worker_.AsyncCall(&Worker::Prepare).WithArgs(
       base::BindPostTaskToCurrentDefault(std::move(completion)));
+}
+void AccessLocalCoreManager::Measure(
+    base::OnceCallback<void(std::optional<int>)> completion) {
+  worker_.AsyncCall(&Worker::Measure)
+      .WithArgs(base::BindPostTaskToCurrentDefault(std::move(completion)));
 }
 void AccessLocalCoreManager::Verify(
     base::OnceCallback<void(AccessLocalCoreReady)> completion) {
