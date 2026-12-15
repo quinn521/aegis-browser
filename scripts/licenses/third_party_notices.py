@@ -65,10 +65,9 @@ GITHUB_REMOTE_RE = re.compile(
 )
 REQUIRED_MACOS_FFMPEG_MARKERS = (
     b"FFmpeg (Chromium media library) \xe2\x80\x94 LGPL-2.1-or-later",
-    b"GNU LESSER GENERAL PUBLIC LICENSE",
-    b"Version 2.1, February 1999",
     b"Independent JPEG Group (IJG)",
     b"modify the combined work containing the Library for your own use",
+    b"at a charge no more than the cost of performing the distribution",
 )
 
 
@@ -101,49 +100,70 @@ def parse_github_remote_repository(url):
         return None
 
 
-def _matching_github_remotes(checkout_root, repository, *, runner=subprocess.run):
-    validate_source_repository(repository)
-    remotes_out = runner(
-        ["git", "-C", str(checkout_root), "remote", "-v"],
-        capture_output=True, text=True, check=True, timeout=30,
-    ).stdout
-    matching = set()
-    for line in remotes_out.splitlines():
-        parts = line.split()
-        if len(parts) >= 3 and parts[2] == "(fetch)" and parse_github_remote_repository(parts[1]) == repository:
-            matching.add(parts[0])
-    return matching
-
-
-def checkout_has_github_remote(checkout_root, repository, *, runner=subprocess.run):
+def read_local_origin_repository(checkout_root, *, runner=subprocess.run):
+    """Read remote.origin.url strictly from the checkout's local git config without URL rewrites."""
+    sanitized_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": "/nonexistent",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
     try:
-        return bool(_matching_github_remotes(checkout_root, repository, runner=runner))
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return False
+        url = runner(
+            ["git", "-C", str(checkout_root), "config", "--local", "--get", "remote.origin.url"],
+            capture_output=True, text=True, check=True, timeout=30, env=sanitized_env,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_github_remote_repository(url)
 
 
-def verify_checkout_repository(checkout_root, commit_sha, repository, *, runner=subprocess.run):
-    """Verify checkout_root has a remote-tracking ref for repository containing commit_sha."""
+def verify_github_actions_checkout_repository(
+    checkout_root,
+    commit_sha,
+    repository,
+    environment,
+    *,
+    expected_root=None,
+    runner=subprocess.run,
+):
+    """Verify repository+commit binding from trusted GitHub Actions same-checkout metadata.
+
+    Never trusts cached refs/remotes or external git URL-rewrite config.
+    """
     validate_source_repository(repository)
     validate_source_commit(commit_sha)
+    if environment.get("GITHUB_ACTIONS") != "true":
+        raise ValueError("Repository attribution requires a GitHub Actions workflow checkout")
+    if environment.get("GITHUB_REPOSITORY") != repository:
+        raise ValueError("GITHUB_REPOSITORY does not match the requested product repository")
+    if environment.get("GITHUB_SHA") != commit_sha:
+        raise ValueError("GITHUB_SHA does not match the verified product commit")
+    if environment.get("MACOS_PRODUCT_CHECKOUT"):
+        raise ValueError("Separate MACOS_PRODUCT_CHECKOUT cannot be bound to a GitHub repository offline")
+    resolved_checkout = Path(checkout_root).resolve()
+    if expected_root is not None and resolved_checkout != Path(expected_root).resolve():
+        raise ValueError("Product checkout differs from the workflow wrapper checkout")
+    sanitized_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": "/nonexistent",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
     try:
-        matching_remotes = _matching_github_remotes(checkout_root, repository, runner=runner)
-        refs_out = runner(
-            ["git", "-C", str(checkout_root), "for-each-ref", "--contains", commit_sha,
-             "--format=%(refname)", "refs/remotes"],
-            capture_output=True, text=True, check=True, timeout=30,
-        ).stdout
+        head_sha = runner(
+            ["git", "-C", str(resolved_checkout), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True, timeout=30, env=sanitized_env,
+        ).stdout.strip()
     except (OSError, subprocess.SubprocessError) as error:
-        raise ValueError(f"Failed to verify checkout repository for {commit_sha}") from error
-    if not matching_remotes:
-        raise ValueError(f"Checkout has no GitHub fetch remote matching {repository}")
-    for ref in refs_out.splitlines():
-        ref = ref.strip()
-        if ref.startswith("refs/remotes/"):
-            remote_name = ref[len("refs/remotes/"):].split("/", 1)[0]
-            if remote_name in matching_remotes:
-                return repository
-    raise ValueError(f"Commit {commit_sha} is not contained in any remote-tracking ref for {repository}")
+        raise ValueError("Failed to read checkout HEAD SHA") from error
+    if head_sha != commit_sha:
+        raise ValueError("Checkout HEAD does not match the verified product commit")
+    if read_local_origin_repository(resolved_checkout, runner=runner) != repository:
+        raise ValueError("Checkout local remote.origin.url does not match the requested repository")
+    return repository
 
 
 def _scan_gn_line(line):
@@ -184,36 +204,54 @@ def _scan_gn_line(line):
     return "".join(out).strip(), delta, min_delta, saw_brace
 
 
-def read_gn_bool(path, name):
-    """Read a single unambiguous top-level boolean GN assignment, returning None otherwise."""
+def read_gn_bool_state(path, name):
+    """Return True, False, 'unset', or 'unknown' for a boolean GN assignment."""
     target = Path(path)
     if target.is_symlink() or not target.is_file():
-        return None
+        return "unknown"
+    try:
+        text = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return "unknown"
     assign_re = re.compile(rf"^{re.escape(name)}\s*=\s*(true|false)$")
     any_assign_re = re.compile(rf"\b{re.escape(name)}\s*(?:\+|-)?=")
     import_re = re.compile(r"\bimport\s*\(")
     brace_depth = 0
     values = []
-    for raw_line in target.read_text(encoding="utf-8").splitlines():
+    for raw_line in text.splitlines():
         scanned = _scan_gn_line(raw_line)
         if scanned is None:
-            return None
+            return "unknown"
         code, delta, min_delta, saw_brace = scanned
         if brace_depth + min_delta < 0 or import_re.search(code):
-            return None
+            return "unknown"
         if brace_depth > 0 or saw_brace:
             if any_assign_re.search(code):
-                return None
+                return "unknown"
         else:
             match = assign_re.fullmatch(code)
             if match:
                 values.append(match.group(1) == "true")
             elif any_assign_re.search(code):
-                return None
+                return "unknown"
         brace_depth += delta
-    if brace_depth != 0 or len(values) != 1:
-        return None
+    if brace_depth != 0 or len(values) > 1:
+        return "unknown"
+    if not values:
+        return "unset"
     return values[0]
+
+
+def read_gn_bool(path, name):
+    """Read a single unambiguous top-level boolean GN assignment, returning None otherwise."""
+    state = read_gn_bool_state(path, name)
+    return state if isinstance(state, bool) else None
+
+
+def _validate_gn_bool_state(name, value):
+    if value is None or isinstance(value, bool) or value in ("unset", "unknown"):
+        return
+    raise ValueError(f"{name} must be a boolean, 'unset', 'unknown', or None")
 
 
 def render_macos_provenance(
@@ -222,6 +260,7 @@ def render_macos_provenance(
     source_commit=None,
     source_dirty=False,
     component_build=None,
+    component_ffmpeg=None,
     official_build=None,
     generate_about_credits=None,
 ):
@@ -263,10 +302,10 @@ def render_macos_provenance(
             lines.append("Product commit: not recorded at packaging time.")
     else:
         lines.append(
-            "Product repository: not specified or unverified at packaging time (isolated "
-            "diagnostic-only package; do not assume the upstream repository matches a local or "
-            "fork build, and do not redistribute without matching source or a valid LGPL v2.1 "
-            "Section 6(c) written offer)."
+            "Product repository: not verified at packaging time (separate checkout or offline "
+            "diagnostic/internal package; do not assume the upstream repository matches this "
+            "build, and do not redistribute without accompanying the matching source or a valid "
+            "LGPL v2.1 Section 6(c) written offer)."
         )
         if source_commit is not None:
             validate_source_commit(source_commit)
@@ -288,47 +327,68 @@ def render_macos_provenance(
         else:
             lines.append("Product commit: not recorded at packaging time.")
 
-    if component_build is True:
+    if component_ffmpeg is True:
+        lines.append(
+            "FFmpeg linking mode: shared component library (is_component_ffmpeg = true; FFmpeg is "
+            "not statically linked into a single self-contained browser binary)."
+        )
+    elif component_ffmpeg == "unknown":
+        lines.append(
+            "FFmpeg linking mode: could not be statically determined at packaging time "
+            "(is_component_ffmpeg is conditional, non-literal, duplicated, or unrecorded; "
+            "verify the packaged binary directly)."
+        )
+    elif component_build is True:
         lines.append(
             "FFmpeg linking mode: component build (is_component_build = true; developer-only "
             "layout; FFmpeg is not statically linked into a single self-contained browser binary)."
         )
-    elif component_build is False:
+    elif component_build is False and component_ffmpeg in (False, "unset", None):
         lines.append(
             "FFmpeg linking mode: non-component build (is_component_build = false; FFmpeg is "
-            "statically linked in Chromium's non-component macOS layout)."
+            "statically linked in Chromium's non-component macOS layout unless overridden by "
+            "is_component_ffmpeg = true)."
         )
     else:
         lines.append(
-            "FFmpeg linking mode: not recorded at packaging time (depends on is_component_build in args.gn)."
+            "FFmpeg linking mode: not statically determined at packaging time "
+            "(depends on is_component_build and is_component_ffmpeg in args.gn)."
         )
 
-    effective_credits = generate_about_credits if generate_about_credits is not None else official_build
-    if effective_credits is True:
-        reason = (
-            "generate_about_credits = true"
-            if generate_about_credits is True
-            else "is_official_build = true without generate_about_credits = false"
-        )
+    if generate_about_credits is True:
         lines.append(
             "Chromium chrome://credits: configured to generate full Chromium third-party credits "
-            f"({reason}; verify the packaged binary directly)."
+            "(generate_about_credits = true; verify the packaged binary directly)."
         )
-    elif effective_credits is False:
-        reason = (
-            "generate_about_credits = false explicitly overrides the default"
-            if generate_about_credits is False
-            else "is_official_build = false without generate_about_credits = true"
-        )
+    elif generate_about_credits is False:
         lines.append(
             "Chromium chrome://credits: NOT guaranteed to contain full file-level credits in this "
-            f"build ({reason}; Chromium embeds sample_credits.html by default)."
+            "build (generate_about_credits = false explicitly overrides the default; Chromium "
+            "embeds sample_credits.html by default)."
         )
+    elif generate_about_credits == "unset":
+        if official_build is True:
+            lines.append(
+                "Chromium chrome://credits: configured to generate full Chromium third-party credits "
+                "(is_official_build = true with generate_about_credits unset; verify the packaged binary directly)."
+            )
+        elif official_build in (False, "unset"):
+            lines.append(
+                "Chromium chrome://credits: NOT guaranteed to contain full file-level credits in this "
+                "build (is_official_build is false/unset with generate_about_credits unset; Chromium "
+                "embeds sample_credits.html by default)."
+            )
+        else:
+            lines.append(
+                "Chromium chrome://credits: could not be statically determined from args.gn "
+                "(is_official_build is conditional, non-literal, duplicated, or unrecorded; "
+                "verify the packaged binary directly)."
+            )
     else:
         lines.append(
-            "Chromium chrome://credits: generation setting not recorded at packaging time "
-            "(full credits are generated only when generate_about_credits = true, or when "
-            "is_official_build = true and generate_about_credits is not set to false)."
+            "Chromium chrome://credits: could not be statically determined at packaging time "
+            "(generate_about_credits is conditional, non-literal, duplicated, or unrecorded; "
+            "verify the packaged binary directly)."
         )
 
     return "\n".join(lines) + "\n"
@@ -962,6 +1022,7 @@ def install_macos(
     source_commit=None,
     source_dirty=False,
     component_build=None,
+    component_ffmpeg=None,
     official_build=None,
     generate_about_credits=None,
 ):
@@ -971,13 +1032,14 @@ def install_macos(
         validate_source_commit(source_commit)
     if not isinstance(source_dirty, bool):
         raise ValueError("source_dirty must be a boolean")
+    if component_build is not None and not isinstance(component_build, bool):
+        raise ValueError("component_build must be a boolean or None")
     for flag_name, flag_value in (
-        ("component_build", component_build),
+        ("component_ffmpeg", component_ffmpeg),
         ("official_build", official_build),
         ("generate_about_credits", generate_about_credits),
     ):
-        if flag_value is not None and not isinstance(flag_value, bool):
-            raise ValueError(f"{flag_name} must be a boolean or None")
+        _validate_gn_bool_state(flag_name, flag_value)
     if bundle.is_symlink():
         raise ValueError("Symlink in staged macOS application path")
     # macOS temporary directories may have the system /var -> /private/var alias.
@@ -1000,8 +1062,19 @@ def install_macos(
     base = read(root, MAC_OUTPUT)
     if not verified_product and render("macos", root) != base:
         raise ValueError("Stale generated macOS notices at the product revision")
-    if verified_product and not all(marker in base for marker in REQUIRED_MACOS_FFMPEG_MARKERS):
-        raise ValueError("Product checkout macOS notices are missing required FFmpeg LGPL v2.1 disclosures")
+    if verified_product:
+        lgpl_text = read(ROOT, FFMPEG_LGPL).rstrip()
+        delimiter = b"\n" + b"=" * 72 + b"\n"
+        ffmpeg_sections = [
+            part for part in (b"\n" + base).split(delimiter)
+            if part.startswith(b"FFmpeg (Chromium media library) \xe2\x80\x94 LGPL-2.1-or-later\n")
+        ]
+        if (
+            len(ffmpeg_sections) != 1
+            or not all(marker in ffmpeg_sections[0] for marker in REQUIRED_MACOS_FFMPEG_MARKERS)
+            or lgpl_text not in ffmpeg_sections[0]
+        ):
+            raise ValueError("Product checkout macOS notices are missing required FFmpeg LGPL v2.1 disclosures")
     contents = base
     if has_xray:
         runtime_root = root
@@ -1016,6 +1089,7 @@ def install_macos(
         or source_commit is not None
         or source_dirty
         or component_build is not None
+        or component_ffmpeg is not None
         or official_build is not None
         or generate_about_credits is not None
     )
@@ -1026,6 +1100,7 @@ def install_macos(
             source_commit=source_commit,
             source_dirty=source_dirty,
             component_build=component_build,
+            component_ffmpeg=component_ffmpeg,
             official_build=official_build,
             generate_about_credits=generate_about_credits,
         ).encode("utf-8")
@@ -1084,18 +1159,22 @@ def main(argv=None):
                 version_dir, binary, (requirement,)
             )
         component_build = True if args.component_build else (False if args.non_component_build else None)
+        component_ffmpeg = None
         official_build = None
         generate_about_credits = None
         if args.gn_args is not None:
             if args.gn_args.is_symlink() or not args.gn_args.is_file():
                 raise ValueError(f"Invalid GN args file: {args.gn_args}")
-            gn_component = read_gn_bool(args.gn_args, "is_component_build")
-            if component_build is not None and gn_component is not None and component_build != gn_component:
+            gn_component = read_gn_bool_state(args.gn_args, "is_component_build")
+            if isinstance(gn_component, bool) and component_build is not None and component_build != gn_component:
                 raise ValueError("Conflicting component-build flag and GN args")
-            if component_build is None:
+            if gn_component == "unknown":
+                component_build = None
+            elif component_build is None and isinstance(gn_component, bool):
                 component_build = gn_component
-            official_build = read_gn_bool(args.gn_args, "is_official_build")
-            generate_about_credits = read_gn_bool(args.gn_args, "generate_about_credits")
+            component_ffmpeg = read_gn_bool_state(args.gn_args, "is_component_ffmpeg")
+            official_build = read_gn_bool_state(args.gn_args, "is_official_build")
+            generate_about_credits = read_gn_bool_state(args.gn_args, "generate_about_credits")
         install_macos(
             args.artifact,
             allow_signed_xray=args.allow_signed_xray,
@@ -1104,6 +1183,7 @@ def main(argv=None):
             source_commit=args.source_commit,
             source_dirty=args.source_dirty,
             component_build=component_build,
+            component_ffmpeg=component_ffmpeg,
             official_build=official_build,
             generate_about_credits=generate_about_credits,
         )

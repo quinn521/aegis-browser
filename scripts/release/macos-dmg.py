@@ -21,15 +21,14 @@ from third_party_notices import (
     MAC_CORE_DEFAULT_BUILD_REQUIREMENT,
     MAC_CORE_LOCK,
     ROOT as NOTICE_ROOT,
-    checkout_has_github_remote,
     discover_framework_xray_helpers,
     install_macos,
     read as read_notice_input,
-    read_gn_bool,
+    read_gn_bool_state,
     seal_framework_xray_manifest,
-    verify_checkout_repository,
     verify_framework_xray_codesign,
     verify_framework_xray_helper,
+    verify_github_actions_checkout_repository,
 )
 
 VERSION = re.compile(r'(?:0|[1-9][0-9]{0,9})(?:\.(?:0|[1-9][0-9]{0,9})){1,3}')
@@ -460,24 +459,25 @@ def app_build_lock(app, environment):
         lock.rmdir()
 
 
-def verify_product_repository(product_root, expected_sha, plan_repository, environment):
-    requested = environment.get('MACOS_PRODUCT_REPOSITORY') or plan_repository
-    require(requested in ALLOWED_REPOSITORIES,
+def verify_product_repository(product_root, expected_sha, plan_repository, environment, *, allow_unverified=False):
+    if environment.get('MACOS_PRODUCT_REPOSITORY'):
+        raise DeliveryError(
+            'MACOS_PRODUCT_REPOSITORY is not supported; package from the product commit workflow checkout instead'
+        )
+    require(plan_repository in ALLOWED_REPOSITORIES,
             'macOS product repository is limited to the fork and upstream repository')
+    wrapper_root = Path(__file__).resolve().parents[2].resolve()
     try:
-        return verify_checkout_repository(product_root, expected_sha, requested, runner=subprocess.run)
+        return verify_github_actions_checkout_repository(
+            product_root, expected_sha, plan_repository, environment,
+            expected_root=wrapper_root, runner=subprocess.run,
+        )
     except ValueError as error:
-        wrapper_root = Path(__file__).resolve().parents[2].resolve()
-        if (
-            environment.get('GITHUB_ACTIONS') == 'true'
-            and not environment.get('MACOS_PRODUCT_CHECKOUT')
-            and product_root == wrapper_root
-            and expected_sha == environment.get('GITHUB_SHA')
-            and requested == plan_repository
-            and checkout_has_github_remote(product_root, requested, runner=subprocess.run)
-        ):
-            return requested
-        raise DeliveryError(str(error)) from error
+        if allow_unverified:
+            return None
+        raise DeliveryError(
+            f'Verified GitHub Actions same-checkout repository binding is required: {error}'
+        ) from error
 
 
 def package(environment, runner=_run):
@@ -515,8 +515,10 @@ def package_locked(environment, runner, plan):
     fingerprint = environment.get('AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT') if plan['signing_mode'] == 'developer-id' else None
     provenance_verifier = xray_provenance_verifier(plan, fingerprint)
     product_root = product_checkout(environment)
+    allow_unverified = plan['signing_mode'] == 'ad-hoc' and not plan['notarization_signing']
     product_repository = verify_product_repository(
         product_root, identity['source']['root']['sha'], plan['repository'], environment,
+        allow_unverified=allow_unverified,
     )
     gn_args_path = app.parent / 'args.gn'
     require(not gn_args_path.is_symlink(), 'App args.gn must not be a symlink')
@@ -528,8 +530,9 @@ def package_locked(environment, runner, plan):
                   source_repository=product_repository,
                   source_commit=identity['source']['root']['sha'],
                   component_build=False,
-                  official_build=read_gn_bool(gn_args_path, 'is_official_build'),
-                  generate_about_credits=read_gn_bool(gn_args_path, 'generate_about_credits'))
+                  component_ffmpeg=read_gn_bool_state(gn_args_path, 'is_component_ffmpeg'),
+                  official_build=read_gn_bool_state(gn_args_path, 'is_official_build'),
+                  generate_about_credits=read_gn_bool_state(gn_args_path, 'generate_about_credits'))
     # Recheck after staging so the app and its notices come from the verified
     # product revision even when the packaging checkout is separate.
     require(verify_app_identity(app, environment) == identity,

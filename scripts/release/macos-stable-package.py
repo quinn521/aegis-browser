@@ -203,6 +203,7 @@ def stage_package(inputs, output, distribution, public_key, version):
         source_repository = os.environ.get('GITHUB_REPOSITORY') or REPOSITORY
         source_repository = packager.verify_product_repository(
             ROOT, os.environ['GITHUB_SHA'], source_repository, os.environ,
+            allow_unverified=False,
         )
         release_args = ROOT / 'apps/browser/args/aegis-release.gn'
         packager.install_macos(
@@ -210,8 +211,9 @@ def stage_package(inputs, output, distribution, public_key, version):
             source_repository=source_repository,
             source_commit=os.environ['GITHUB_SHA'],
             component_build=False,
-            official_build=packager.read_gn_bool(release_args, 'is_official_build'),
-            generate_about_credits=packager.read_gn_bool(release_args, 'generate_about_credits'),
+            component_ffmpeg=packager.read_gn_bool_state(release_args, 'is_component_ffmpeg'),
+            official_build=packager.read_gn_bool_state(release_args, 'is_official_build'),
+            generate_about_credits=packager.read_gn_bool_state(release_args, 'generate_about_credits'),
         )
         sparkle.embed(staged, distribution, public_key, None)
         info = plistlib.loads((staged / 'Contents/Info.plist').read_bytes())
@@ -263,6 +265,7 @@ def stage_ad_hoc(inputs, output, version):
         source_repository = os.environ.get('GITHUB_REPOSITORY') or REPOSITORY
         source_repository = packager.verify_product_repository(
             ROOT, os.environ['GITHUB_SHA'], source_repository, os.environ,
+            allow_unverified=False,
         )
         release_args = ROOT / 'apps/browser/args/aegis-release.gn'
         packager.install_macos(
@@ -270,8 +273,9 @@ def stage_ad_hoc(inputs, output, version):
             source_repository=source_repository,
             source_commit=os.environ['GITHUB_SHA'],
             component_build=False,
-            official_build=packager.read_gn_bool(release_args, 'is_official_build'),
-            generate_about_credits=packager.read_gn_bool(release_args, 'generate_about_credits'),
+            component_ffmpeg=packager.read_gn_bool_state(release_args, 'is_component_ffmpeg'),
+            official_build=packager.read_gn_bool_state(release_args, 'is_official_build'),
+            generate_about_credits=packager.read_gn_bool_state(release_args, 'generate_about_credits'),
         )
         sparkle.stamp_app(staged)
         info = plistlib.loads((staged / 'Contents/Info.plist').read_bytes())

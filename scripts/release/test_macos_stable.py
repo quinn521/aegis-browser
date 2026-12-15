@@ -152,7 +152,7 @@ class StableChannelTests(unittest.TestCase):
             with (patch.dict(os.environ, env), patch.object(pkg, 'check_inputs', return_value=archive),
                   patch.object(pkg, 'run', side_effect=command), patch.object(pkg.sparkle, 'embed'),
                   patch.object(pkg, 'notarize'), patch.object(pkg.packager, 'sign_plan', side_effect=sign_plan) as sign,
-                  patch.object(pkg.packager, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e: repo)):
+                  patch.object(pkg.packager, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e, **_kw: repo)):
                 dmg, _ = pkg.stage_package(root, root / 'output', root, public_key, VERSION)
                 self.assertEqual(dmg.read_bytes(), b'dmg')
                 sign.assert_called_once()
@@ -199,7 +199,7 @@ class StableChannelTests(unittest.TestCase):
             with (patch.dict(os.environ, env), patch.object(pkg, 'check_inputs', return_value=archive),
                   patch.object(pkg, 'run', side_effect=command),
                   patch.object(pkg.packager, 'sign_plan', side_effect=sign_plan),
-                  patch.object(pkg.packager, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e: repo)):
+                  patch.object(pkg.packager, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e, **_kw: repo)):
                 dmg = pkg.stage_ad_hoc(root, root / 'output', VERSION)
             self.assertEqual(dmg.read_bytes(), b'ad-hoc')
             receipt = json.loads((root / 'output/ad-hoc.json').read_text())
@@ -280,7 +280,7 @@ class StableChannelTests(unittest.TestCase):
                   patch.object(pkg, 'run', side_effect=command), patch.object(pkg.sparkle, 'embed'),
                   patch.object(pkg, 'notarize'), patch('third_party_notices.read', side_effect=read_fixture),
                   patch.object(pkg.packager, 'read_notice_input', side_effect=read_fixture),
-                  patch.object(pkg.packager, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e: repo)):
+                  patch.object(pkg.packager, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e, **_kw: repo)):
                 dmg_out, _ = pkg.stage_package(root, root / 'output', root, public_key, VERSION)
                 self.assertEqual(dmg_out.read_bytes(), b'dmg')
                 self.assertEqual(observed['manifest']['binaryRelativePath'], 'Helpers/xray')
@@ -323,7 +323,7 @@ class StableChannelTests(unittest.TestCase):
                   patch.object(pkg, 'run', side_effect=forged_command), patch.object(pkg.sparkle, 'embed'),
                   patch.object(pkg, 'notarize'), patch('third_party_notices.read', side_effect=read_fixture),
                   patch.object(pkg.packager, 'read_notice_input', side_effect=read_fixture),
-                  patch.object(pkg.packager, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e: repo)):
+                  patch.object(pkg.packager, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e, **_kw: repo)):
                 with self.assertRaisesRegex(ValueError, 'no matching license and source record'):
                     pkg.stage_package(root, root / 'output-forged', root, public_key, VERSION)
                 self.assertEqual(codesign_calls, [])

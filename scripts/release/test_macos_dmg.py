@@ -80,7 +80,7 @@ class MacosDmgTests(unittest.TestCase):
                     roles.append(path.name)
 
             with patch.object(dmg, 'verify_app_identity', return_value=report), \
-                    patch.object(dmg, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e: repo):
+                    patch.object(dmg, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e, **_kw: repo):
                 receipt = dmg.package(env, inspect)
             signing = [command for command in calls if '--force' in command]
             self.assertTrue(all('--timestamp' in command and '--timestamp=none' not in command and
@@ -175,7 +175,7 @@ class MacosDmgTests(unittest.TestCase):
                     runner(command)
 
                 with patch.object(dmg, 'verify_app_identity', return_value=report), \
-                        patch.object(dmg, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e: repo), \
+                        patch.object(dmg, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e, **_kw: repo), \
                         patch('third_party_notices.read', side_effect=read_fixture), \
                         patch.object(dmg, 'read_notice_input', side_effect=read_fixture):
                     dmg.package(env, sign_mutating_runner)
@@ -228,7 +228,7 @@ class MacosDmgTests(unittest.TestCase):
                     return real_read(checkout_root, rel_path)
 
                 with patch.object(dmg, 'verify_app_identity', return_value=report), \
-                        patch.object(dmg, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e: repo), \
+                        patch.object(dmg, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e, **_kw: repo), \
                         patch('third_party_notices.read', side_effect=read_fixture), \
                         patch.object(dmg, 'read_notice_input', side_effect=read_fixture):
                     with self.assertRaises(ValueError):
@@ -243,7 +243,7 @@ class MacosDmgTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             app, env, report, _, _ = self.package_fixture(Path(directory).resolve())
             with patch.object(dmg, 'verify_app_identity', return_value=report), \
-                    patch.object(dmg, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e: repo):
+                    patch.object(dmg, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e, **_kw: repo):
                 with self.assertRaisesRegex(RuntimeError, 'fixture failure'):
                     dmg.package(env, lambda _command: (_ for _ in ()).throw(RuntimeError('fixture failure')))
             self.assertTrue((Path(env['MACOS_OUTPUT_DIR']) / 'stage' / app.name).is_dir())
@@ -279,9 +279,8 @@ class MacosDmgTests(unittest.TestCase):
                           MACOS_EXPECTED_SOURCE_SHA=SHA)
         return app, env, report, calls, runner
 
-    def fake_verifier(self, report, *, remote_repo='quinn521/aegis-browser', remote_refs=None):
+    def fake_verifier(self, report, *, origin_repo='quinn521/aegis-browser', head_sha=SHA):
         real_run = subprocess.run
-        refs = 'refs/remotes/origin/develop\n' if remote_refs is None else remote_refs
 
         def run(command, **kwargs):
             if command[0] == "/bin/cp":
@@ -289,12 +288,12 @@ class MacosDmgTests(unittest.TestCase):
             if command[0] == 'git':
                 if 'status' in command:
                     value = ''
-                elif 'remote' in command:
-                    value = f'origin\thttps://github.com/{remote_repo}.git (fetch)\n' if remote_repo else ''
-                elif 'for-each-ref' in command:
-                    value = refs
+                elif 'config' in command and 'remote.origin.url' in command:
+                    if not origin_repo:
+                        raise subprocess.CalledProcessError(1, command)
+                    value = f'https://github.com/{origin_repo}.git\n'
                 else:
-                    value = SHA + '\n'
+                    value = head_sha + '\n'
             else:
                 value = json.dumps(report)
             return subprocess.CompletedProcess(command, 0, value, '')
@@ -327,13 +326,16 @@ class MacosDmgTests(unittest.TestCase):
             app, env, report, calls, runner = self.package_fixture(root)
             product = root / 'product'
             env['MACOS_PRODUCT_CHECKOUT'] = str(product)
+            lgpl_text = (ROOT / 'scripts/licenses/media/ffmpeg-lgpl-2.1.txt').read_bytes().rstrip()
             valid_product_notices = (
-                b'product notices\n'
-                b'FFmpeg (Chromium media library) \xe2\x80\x94 LGPL-2.1-or-later\n'
-                b'GNU LESSER GENERAL PUBLIC LICENSE\n'
-                b'Version 2.1, February 1999\n'
-                b'Independent JPEG Group (IJG)\n'
-                b'modify the combined work containing the Library for your own use\n'
+                b'product notices\n\n'
+                + b'=' * 72 + b'\n'
+                + b'FFmpeg (Chromium media library) \xe2\x80\x94 LGPL-2.1-or-later\n'
+                + b'Source file: scripts/licenses/media/ffmpeg-lgpl-2.1.txt\n\n'
+                + b'Independent JPEG Group (IJG)\n'
+                + b'modify the combined work containing the Library for your own use\n'
+                + b'at a charge no more than the cost of performing the distribution\n\n'
+                + lgpl_text + b'\n'
             )
             for relative, content in {
                 'apps/browser/scripts/write-build-identity.mjs': b'product verifier',
@@ -349,11 +351,13 @@ class MacosDmgTests(unittest.TestCase):
                     staged = root / 'output' / 'stage' / app.name / 'Contents/Resources'
                     notices_bytes = (staged / 'AegisThirdPartyNotices.txt').read_bytes()
                     self.assertTrue(notices_bytes.startswith(valid_product_notices))
-                    self.assertIn(b'Product repository: quinn521/aegis-browser', notices_bytes)
+                    # Separate checkout cannot verify GitHub repository attribution offline;
+                    # ad-hoc DMG records the commit without fabricating a snapshot URL or written offer.
+                    self.assertIn(b'Product repository: not verified at packaging time', notices_bytes)
+                    self.assertIn(b'do not redistribute', notices_bytes)
                     self.assertIn(f'Product commit: {SHA}'.encode(), notices_bytes)
-                    self.assertIn(f'https://github.com/quinn521/aegis-browser/tree/{SHA}'.encode(), notices_bytes)
-                    self.assertIn(b'https://github.com/quinn521/aegis-browser/issues', notices_bytes)
-                    self.assertIn(b'FFmpeg linking mode: non-component build', notices_bytes)
+                    self.assertNotIn(f'https://github.com/quinn521/aegis-browser/tree/{SHA}'.encode(), notices_bytes)
+                    self.assertIn(b'FFmpeg linking mode: could not be statically determined', notices_bytes)
                     self.assertEqual((staged / 'AegisLibtorrentRouteSource.txt').read_bytes(), b'product route source')
                 return runner(command)
 
@@ -361,42 +365,58 @@ class MacosDmgTests(unittest.TestCase):
                 dmg.package(env, runner=inspect)
             self.assertFalse((app / 'Contents/Resources/AegisThirdPartyNotices.txt').exists())
 
-            # Older product checkout lacking FFmpeg LGPL v2.1 disclosures must be rejected before signing.
-            (product / 'apps/browser/MACOS_THIRD_PARTY_NOTICES.txt').write_bytes(b'legacy notices only\n')
-            env['MACOS_OUTPUT_DIR'] = str(root / 'output-legacy')
-            calls.clear()
-            with self.fake_verifier(report):
-                with self.assertRaisesRegex(ValueError, 'missing required FFmpeg LGPL v2.1 disclosures'):
-                    dmg.package(env, runner=runner)
-            self.assertEqual(calls, [])
+            # Older product checkout lacking FFmpeg notices or with truncated LGPL text must be rejected before signing.
+            for label, bad_notices in (
+                ('legacy', b'legacy notices only\n'),
+                ('truncated', valid_product_notices[:-200] + b'\n'),
+            ):
+                (product / 'apps/browser/MACOS_THIRD_PARTY_NOTICES.txt').write_bytes(bad_notices)
+                env['MACOS_OUTPUT_DIR'] = str(root / f'output-{label}')
+                calls.clear()
+                with self.subTest(case=label), self.fake_verifier(report):
+                    with self.assertRaisesRegex(ValueError, 'missing required FFmpeg LGPL v2.1 disclosures'):
+                        dmg.package(env, runner=runner)
+                self.assertEqual(calls, [])
 
-    def test_product_repository_override_requires_matching_remote_and_real_git_ref(self):
+    def test_product_repository_binding_rejects_unverified_developer_id_and_overrides(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            app, env, report, calls, runner = self.package_fixture(root)
-            env['MACOS_PRODUCT_REPOSITORY'] = 'gcsagroup/aegis-browser'
+            keychain = root / 'developer-id.keychain-db'
+            keychain.touch()
 
-            def inspect(command):
-                if command[0].endswith('hdiutil'):
-                    staged = root / 'output' / 'stage' / app.name / 'Contents/Resources'
-                    notices_bytes = (staged / 'AegisThirdPartyNotices.txt').read_bytes()
-                    self.assertIn(b'Product repository: gcsagroup/aegis-browser', notices_bytes)
-                    self.assertIn(f'https://github.com/gcsagroup/aegis-browser/tree/{SHA}'.encode(), notices_bytes)
-                return runner(command)
-
-            with self.fake_verifier(report, remote_repo='gcsagroup/aegis-browser'):
-                dmg.package(env, runner=inspect)
-
-            # Reject when requested repository is not in ALLOWED_REPOSITORIES.
-            bad_root = root / 'bad'
-            _, bad_env, bad_report, bad_calls, bad_runner = self.package_fixture(bad_root)
-            bad_env['MACOS_PRODUCT_REPOSITORY'] = 'other/repo'
+            # Reject unsupported MACOS_PRODUCT_REPOSITORY override.
+            _, bad_env, bad_report, bad_calls, bad_runner = self.package_fixture(root / 'override')
+            bad_env['MACOS_PRODUCT_REPOSITORY'] = 'gcsagroup/aegis-browser'
             with self.fake_verifier(bad_report):
-                with self.assertRaisesRegex(dmg.DeliveryError, 'product repository'):
+                with self.assertRaisesRegex(dmg.DeliveryError, 'MACOS_PRODUCT_REPOSITORY'):
                     dmg.package(bad_env, runner=bad_runner)
             self.assertEqual(bad_calls, [])
 
-            # Reject cross-repo claim when the checkout only contains the commit on the fork remote (real git).
+            # Reject developer-id packaging when offline (no GITHUB_ACTIONS=true) or using a separate checkout.
+            for label, extra in (
+                ('offline', {}),
+                ('sha-mismatch', {'GITHUB_ACTIONS': 'true', 'GITHUB_SHA': 'b' * 40}),
+                ('separate-checkout', {'GITHUB_ACTIONS': 'true', 'GITHUB_SHA': SHA,
+                                       'MACOS_PRODUCT_CHECKOUT': str(root / 'sep-product')}),
+            ):
+                if 'MACOS_PRODUCT_CHECKOUT' in extra:
+                    sep = Path(extra['MACOS_PRODUCT_CHECKOUT'])
+                    (sep / 'apps/browser/scripts').mkdir(parents=True)
+                    (sep / 'apps/browser/scripts/write-build-identity.mjs').write_text('x', encoding='utf-8')
+                _, d_env, d_report, d_calls, d_runner = self.package_fixture(root / label)
+                d_env.update(
+                    MACOS_SIGNING_MODE='developer-id',
+                    AEGIS_MACOS_DEVELOPER_ID='Developer ID Application: Example (ABCDE12345)',
+                    AEGIS_MACOS_SIGNING_KEYCHAIN=str(keychain),
+                    AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT='C' * 40,
+                    **extra,
+                )
+                with self.subTest(case=label), self.fake_verifier(d_report):
+                    with self.assertRaisesRegex(dmg.DeliveryError, 'GitHub Actions same-checkout'):
+                        dmg.package(d_env, runner=d_runner)
+                self.assertEqual(d_calls, [])
+
+            # Real git repo: stale cached remote refs and GIT_CONFIG_PARAMETERS insteadOf cannot spoof upstream.
             repo = root / 'real-repo'
             subprocess.run(['git', 'init', '-q', str(repo)], check=True)
             (repo / 'f').write_text('one\n', encoding='utf-8')
@@ -406,27 +426,29 @@ class MacosDmgTests(unittest.TestCase):
             head1 = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
             subprocess.run(['git', '-C', str(repo), 'remote', 'add', 'origin',
                             'https://github.com/quinn521/aegis-browser.git'], check=True)
-            subprocess.run(['git', '-C', str(repo), 'remote', 'add', 'upstream',
-                            'https://github.com/gcsagroup/aegis-browser.git'], check=True)
-            subprocess.run(['git', '-C', str(repo), 'update-ref', 'refs/remotes/origin/develop', head1], check=True)
-            self.assertEqual(
-                dmg.verify_product_repository(repo, head1, 'quinn521/aegis-browser', {}),
-                'quinn521/aegis-browser',
-            )
-            with self.assertRaisesRegex(dmg.DeliveryError, 'not contained in any remote-tracking ref'):
-                dmg.verify_product_repository(repo, head1, 'gcsagroup/aegis-browser', {})
-            with self.assertRaisesRegex(dmg.DeliveryError, 'not contained in any remote-tracking ref'):
-                dmg.verify_product_repository(
-                    repo, head1, 'quinn521/aegis-browser',
-                    {'MACOS_PRODUCT_REPOSITORY': 'gcsagroup/aegis-browser'},
+            subprocess.run(['git', '-C', str(repo), 'update-ref', 'refs/remotes/origin/main', head1], check=True)
+            fake_wrapper = repo / 'scripts/release/macos-dmg.py'
+            fake_wrapper.parent.mkdir(parents=True)
+            fake_wrapper.touch()
+            rewrite_env = {
+                'GIT_CONFIG_PARAMETERS': (
+                    "'url.https://github.com/gcsagroup/aegis-browser.git.insteadOf="
+                    "https://github.com/quinn521/aegis-browser.git'"
                 )
-            (repo / 'f').write_text('two\n', encoding='utf-8')
-            subprocess.run(['git', '-C', str(repo), 'add', 'f'], check=True)
-            subprocess.run(['git', '-C', str(repo), '-c', 'user.name=T', '-c', 'user.email=t@example.invalid',
-                            'commit', '-qm', 'two'], check=True)
-            head2 = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
-            with self.assertRaisesRegex(dmg.DeliveryError, 'not contained in any remote-tracking ref'):
-                dmg.verify_product_repository(repo, head2, 'quinn521/aegis-browser', {})
+            }
+            with patch.object(dmg, '__file__', str(fake_wrapper)), patch.dict(os.environ, rewrite_env):
+                self.assertEqual(
+                    dmg.verify_product_repository(
+                        repo, head1, 'quinn521/aegis-browser',
+                        {'GITHUB_ACTIONS': 'true', 'GITHUB_REPOSITORY': 'quinn521/aegis-browser', 'GITHUB_SHA': head1},
+                    ),
+                    'quinn521/aegis-browser',
+                )
+                with self.assertRaisesRegex(dmg.DeliveryError, 'remote.origin.url'):
+                    dmg.verify_product_repository(
+                        repo, head1, 'gcsagroup/aegis-browser',
+                        {'GITHUB_ACTIONS': 'true', 'GITHUB_REPOSITORY': 'gcsagroup/aegis-browser', 'GITHUB_SHA': head1},
+                    )
 
     def test_existing_build_lock_rejects_package_before_output_or_signing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -450,11 +472,20 @@ class MacosDmgTests(unittest.TestCase):
             keychain = root / 'developer-id.keychain-db'
             keychain.touch()
             fingerprint = 'C' * 40
-            env.update(MACOS_SIGNING_MODE='developer-id',
+            env.update(GITHUB_ACTIONS='true', GITHUB_SHA=SHA,
+                       MACOS_SIGNING_MODE='developer-id',
                        AEGIS_MACOS_DEVELOPER_ID='Developer ID Application: Example (ABCDE12345)',
                        AEGIS_MACOS_SIGNING_KEYCHAIN=str(keychain), AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT=fingerprint)
+            def inspect_dev_id(command):
+                if command[0].endswith('hdiutil'):
+                    staged = root / 'output' / 'stage' / app.name / 'Contents/Resources'
+                    notices_bytes = (staged / 'AegisThirdPartyNotices.txt').read_bytes()
+                    self.assertIn(f'https://github.com/quinn521/aegis-browser/tree/{SHA}'.encode(), notices_bytes)
+                    self.assertIn(b'https://github.com/quinn521/aegis-browser/issues', notices_bytes)
+                    self.assertIn(b'FFmpeg linking mode: non-component build', notices_bytes)
+                return runner(command)
             with self.fake_verifier(report):
-                receipt = dmg.package(env, runner=runner)
+                receipt = dmg.package(env, runner=inspect_dev_id)
             self.assertEqual(receipt['signingCertificateSha1'], fingerprint)
             signing = [call for call in calls if '--sign' in call]
             self.assertEqual(len(signing), 2)
@@ -523,7 +554,7 @@ class MacosDmgTests(unittest.TestCase):
 
             with patch.object(dmg, 'verify_app_identity', return_value={
                     'source': {'root': {'sha': SHA}}}), \
-                    patch.object(dmg, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e: repo):
+                    patch.object(dmg, 'verify_product_repository', side_effect=lambda _r, _s, repo, _e, **_kw: repo):
                 receipt = dmg.package(environment(
                 MACOS_OPERATION='package',
                 MACOS_APP_PATH=str(app),

@@ -226,28 +226,32 @@ if [[ "${AEGIS_ALLOW_DIRTY_IDENTITY:-0}" != "1" ]]; then
     exit 1
   fi
   python3 -B - "$REPO_ROOT" "$PACKAGE_SOURCE_COMMIT" "$PACKAGE_SOURCE_REPO" <<'PYVERIFYREPO'
+import os
 from pathlib import Path
 import sys
 root = Path(sys.argv[1])
 sys.path.insert(0, str(root / "scripts/licenses"))
 import third_party_notices as notices
 try:
-    notices.verify_checkout_repository(root, sys.argv[2], sys.argv[3])
+    notices.verify_github_actions_checkout_repository(
+        root, sys.argv[2], sys.argv[3], os.environ, expected_root=root,
+    )
 except ValueError as error:
     sys.exit(f"Refusing non-diagnostic package with unverified source repository: {error}")
 PYVERIFYREPO
 elif [[ -n "$PACKAGE_SOURCE_REPO" ]]; then
-  if [[ -z "$PACKAGE_SOURCE_COMMIT" ]] || {
-    [[ "$PACKAGE_SOURCE_DIRTY" == "0" ]] &&
-    ! python3 -B - "$REPO_ROOT" "$PACKAGE_SOURCE_COMMIT" "$PACKAGE_SOURCE_REPO" >/dev/null 2>&1 <<'PYVERIFYREPO'
+  if [[ -z "$PACKAGE_SOURCE_COMMIT" ]] || ! python3 -B - "$REPO_ROOT" "$PACKAGE_SOURCE_COMMIT" "$PACKAGE_SOURCE_REPO" >/dev/null 2>&1 <<'PYVERIFYREPO'
+import os
 from pathlib import Path
 import sys
 root = Path(sys.argv[1])
 sys.path.insert(0, str(root / "scripts/licenses"))
 import third_party_notices as notices
-notices.verify_checkout_repository(root, sys.argv[2], sys.argv[3])
+notices.verify_github_actions_checkout_repository(
+    root, sys.argv[2], sys.argv[3], os.environ, expected_root=root,
+)
 PYVERIFYREPO
-  }; then
+  then
     PACKAGE_SOURCE_REPO=""
   fi
 fi

@@ -391,10 +391,14 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             product.mkdir()
             route_path = "apps/browser/overlay/third_party/aegis_libtorrent/UPSTREAM_ROUTE_H.txt"
 
+            lgpl_verbatim = real_read(notices.ROOT, notices.FFMPEG_LGPL).rstrip()
             older_notices = (
-                b"older product material\n"
-                + b"\n".join(notices.REQUIRED_MACOS_FFMPEG_MARKERS)
-                + b"\n"
+                b"older product material\n\n"
+                + b"=" * 72 + b"\n"
+                + b"FFmpeg (Chromium media library) \xe2\x80\x94 LGPL-2.1-or-later\n"
+                + b"Source file: scripts/licenses/media/ffmpeg-lgpl-2.1.txt\n\n"
+                + b"\n".join(notices.REQUIRED_MACOS_FFMPEG_MARKERS) + b"\n\n"
+                + lgpl_verbatim + b"\n"
             )
 
             def read_older_product(root, path):
@@ -411,14 +415,21 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                              older_notices + supplemental)
             self.assertEqual((resources / "AegisLibtorrentRouteSource.txt").read_bytes(), b"older product material\n")
 
-            def read_incomplete_older_product(root, path):
-                if root == product and path in (notices.MAC_OUTPUT, route_path):
-                    return b"older product material without ffmpeg\n"
-                return read_fixture(root, path)
+            truncated_notices = older_notices[:-200] + b"\n"
+            for label, bad_payload in (
+                ("missing-ffmpeg", b"older product material without ffmpeg\n"),
+                ("truncated-lgpl", truncated_notices),
+            ):
+                def read_bad_older_product(root, path, payload=bad_payload):
+                    if root == product and path == notices.MAC_OUTPUT:
+                        return payload
+                    if root == product and path == route_path:
+                        return b"older product material\n"
+                    return read_fixture(root, path)
 
-            with patch.object(notices, "read", side_effect=read_incomplete_older_product):
-                with self.assertRaisesRegex(ValueError, "missing required FFmpeg LGPL v2.1 disclosures"):
-                    notices.install_macos(app, product, verified_product=True)
+                with self.subTest(case=label), patch.object(notices, "read", side_effect=read_bad_older_product):
+                    with self.assertRaisesRegex(ValueError, "missing required FFmpeg LGPL v2.1 disclosures"):
+                        notices.install_macos(app, product, verified_product=True)
 
             def read_different_lock(root, path):
                 if root == product and path == lock_path:
@@ -739,7 +750,9 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 source_repository="quinn521/aegis-browser",
                 source_commit=fork_sha,
                 component_build=False,
+                component_ffmpeg="unset",
                 official_build=True,
+                generate_about_credits="unset",
             )
             provenance_header = "\n" + "=" * 72 + "\nBuild source and FFmpeg LGPL v2.1 Section 6 provenance\n"
             installed = (app / "Contents/Resources/AegisThirdPartyNotices.txt").read_text("utf-8")
@@ -772,7 +785,7 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             dev_installed = (dev_app / "Contents/Resources/AegisThirdPartyNotices.txt").read_text("utf-8")
             self.assertEqual(dev_installed.count(provenance_header), 1)
             dev_provenance = dev_installed.split(provenance_header, 1)[1]
-            self.assertIn("not specified or unverified at packaging time", dev_provenance)
+            self.assertIn("not verified at packaging time", dev_provenance)
             self.assertIn(f"Base product commit: {dirty_sha} (dirty working tree)", dev_provenance)
             self.assertIn("component build (is_component_build = true", dev_provenance)
             self.assertIn("NOT guaranteed to contain full file-level credits", dev_provenance)
@@ -805,7 +818,42 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             self.assertIn("NOT guaranteed to contain full file-level credits", override_prov)
             self.assertIn("generate_about_credits = false explicitly overrides the default", override_prov)
 
-            # read_gn_bool must ignore or reject conditional/imported/non-literal assignments.
+            # Unknown/unparseable or unrecorded generate_about_credits must NOT inherit official_build = true.
+            for label, gn_body in (
+                ("non-literal-credits", "is_official_build = true\ngenerate_about_credits = !is_official_build\n"),
+                ("cond-credits", "is_official_build = true\nif (true) { generate_about_credits = false }\n"),
+            ):
+                gn_file = root / f"{label}.gn"
+                gn_file.write_text(gn_body, encoding="utf-8")
+                target_app = root / f"Aegis-{label}.app"
+                target_app.mkdir()
+                notices.main(["install-macos", "--non-component-build", "--gn-args", str(gn_file), str(target_app)])
+                prov = (target_app / "Contents/Resources/AegisThirdPartyNotices.txt").read_text("utf-8").split(provenance_header, 1)[1]
+                with self.subTest(label=label):
+                    self.assertIn("could not be statically determined", prov)
+                    self.assertNotIn("configured to generate full Chromium third-party credits", prov)
+
+            none_app = root / "AegisNoneCredits.app"
+            none_app.mkdir()
+            notices.install_macos(none_app, official_build=True, generate_about_credits=None)
+            none_prov = (none_app / "Contents/Resources/AegisThirdPartyNotices.txt").read_text("utf-8").split(provenance_header, 1)[1]
+            self.assertIn("could not be statically determined", none_prov)
+
+            comp_ffmpeg_gn = root / "comp-ffmpeg.gn"
+            comp_ffmpeg_gn.write_text("is_component_build = false\nis_component_ffmpeg = true\n", encoding="utf-8")
+            comp_ffmpeg_app = root / "AegisCompFfmpeg.app"
+            comp_ffmpeg_app.mkdir()
+            notices.main(["install-macos", "--non-component-build", "--gn-args", str(comp_ffmpeg_gn), str(comp_ffmpeg_app)])
+            cf_prov = (comp_ffmpeg_app / "Contents/Resources/AegisThirdPartyNotices.txt").read_text("utf-8").split(provenance_header, 1)[1]
+            self.assertIn("shared component library (is_component_ffmpeg = true", cf_prov)
+            self.assertNotIn("statically linked in Chromium's non-component", cf_prov)
+
+            # read_gn_bool_state must distinguish 'unset' from 'unknown'.
+            unset_gn = root / "unset.gn"
+            unset_gn.write_text("is_official_build = true\n", encoding="utf-8")
+            self.assertIs(notices.read_gn_bool_state(unset_gn, "is_official_build"), True)
+            self.assertEqual(notices.read_gn_bool_state(unset_gn, "generate_about_credits"), "unset")
+
             gn_cases = {
                 "cond-multiline": "if (false) {\n  generate_about_credits = true\n}\n",
                 "cond-singleline": "if (false) { generate_about_credits = true }\n",
@@ -820,6 +868,22 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 with self.subTest(gn_case=label):
                     self.assertIsNone(notices.read_gn_bool(gn_file, "generate_about_credits"))
                     self.assertIsNone(notices.read_gn_bool(gn_file, "is_official_build"))
+            self.assertEqual(notices.read_gn_bool_state(root / "cond-override.gn", "is_official_build"), "unknown")
+            self.assertEqual(notices.read_gn_bool_state(root / "imported.gn", "generate_about_credits"), "unknown")
+
+            # read_local_origin_repository must ignore external GIT_CONFIG_PARAMETERS insteadOf rewrites.
+            git_repo = root / "git-repo"
+            subprocess.run(["git", "init", "-q", str(git_repo)], check=True)
+            subprocess.run(["git", "-C", str(git_repo), "remote", "add", "origin",
+                            "https://github.com/quinn521/aegis-browser.git"], check=True)
+            rewrite_env = {
+                "GIT_CONFIG_PARAMETERS": (
+                    "'url.https://github.com/gcsagroup/aegis-browser.git.insteadOf="
+                    "https://github.com/quinn521/aegis-browser.git'"
+                )
+            }
+            with patch.dict(os.environ, rewrite_env):
+                self.assertEqual(notices.read_local_origin_repository(git_repo), "quinn521/aegis-browser")
 
 
 if __name__ == "__main__":
