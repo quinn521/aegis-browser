@@ -527,7 +527,7 @@ def package_locked(environment, runner, plan):
         require(not gn_args_path.is_symlink(), 'Product release args.gn must not be a symlink')
     install_macos(staged_app, product_root, verified_product=True,
                   allow_signed_xray=True, signed_provenance_verifier=provenance_verifier,
-                  source_repository=product_repository,
+                  source_binding=product_repository,
                   source_commit=identity['source']['root']['sha'],
                   component_build=False,
                   component_ffmpeg=read_gn_bool_state(gn_args_path, 'is_component_ffmpeg'),

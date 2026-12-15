@@ -201,14 +201,14 @@ def stage_package(inputs, output, distribution, public_key, version):
         require(plistlib.loads((staged / 'Contents/Info.plist').read_bytes()).get('AegisProductVersion') == version,
                 '包内产品版本不匹配')
         source_repository = os.environ.get('GITHUB_REPOSITORY') or REPOSITORY
-        source_repository = packager.verify_product_repository(
+        source_binding = packager.verify_product_repository(
             ROOT, os.environ['GITHUB_SHA'], source_repository, os.environ,
             allow_unverified=False,
         )
         release_args = ROOT / 'apps/browser/args/aegis-release.gn'
         packager.install_macos(
             staged, ROOT,
-            source_repository=source_repository,
+            source_binding=source_binding,
             source_commit=os.environ['GITHUB_SHA'],
             component_build=False,
             component_ffmpeg=packager.read_gn_bool_state(release_args, 'is_component_ffmpeg'),
@@ -263,14 +263,14 @@ def stage_ad_hoc(inputs, output, version):
         require(plistlib.loads((staged / 'Contents/Info.plist').read_bytes()).get('AegisProductVersion') == version,
                 '包内产品版本不匹配')
         source_repository = os.environ.get('GITHUB_REPOSITORY') or REPOSITORY
-        source_repository = packager.verify_product_repository(
+        source_binding = packager.verify_product_repository(
             ROOT, os.environ['GITHUB_SHA'], source_repository, os.environ,
             allow_unverified=False,
         )
         release_args = ROOT / 'apps/browser/args/aegis-release.gn'
         packager.install_macos(
             staged, ROOT,
-            source_repository=source_repository,
+            source_binding=source_binding,
             source_commit=os.environ['GITHUB_SHA'],
             component_build=False,
             component_ffmpeg=packager.read_gn_bool_state(release_args, 'is_component_ffmpeg'),

@@ -431,6 +431,27 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                     with self.assertRaisesRegex(ValueError, "missing required FFmpeg LGPL v2.1 disclosures"):
                         notices.install_macos(app, product, verified_product=True)
 
+            for label, dup_payload in (
+                (
+                    "existing-provenance-header",
+                    older_notices + b"\n" + b"=" * 72 + b"\n" + notices.PROVENANCE_HEADER_LINE.encode("ascii") + b"\n",
+                ),
+                (
+                    "existing-written-offer-crlf",
+                    older_notices + b"\r\nWritten offer (LGPL v2.1 Section 6(c)): stale offer\r\n",
+                ),
+            ):
+                def read_dup_older_product(root, path, payload=dup_payload):
+                    if root == product and path == notices.MAC_OUTPUT:
+                        return payload
+                    if root == product and path == route_path:
+                        return b"older product material\n"
+                    return read_fixture(root, path)
+
+                with self.subTest(case=label), patch.object(notices, "read", side_effect=read_dup_older_product):
+                    with self.assertRaisesRegex(ValueError, "must not already contain a build provenance section"):
+                        notices.install_macos(app, product, verified_product=True)
+
             def read_different_lock(root, path):
                 if root == product and path == lock_path:
                     return fixture_lock + b"\n"
@@ -738,6 +759,28 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 self.assertIs(notices.read_gn_bool(path, "proprietary_codecs"), False)
                 self.assertEqual(branding_values, ["Chromium"])
 
+    @staticmethod
+    def _make_source_binding(checkout_root, commit_sha, repository="quinn521/aegis-browser"):
+        resolved = Path(checkout_root).resolve()
+
+        def fake_runner(command, **_kwargs):
+            if "rev-parse" in command:
+                return subprocess.CompletedProcess(command, 0, commit_sha + "\n", "")
+            if "remote.origin.url" in command:
+                return subprocess.CompletedProcess(command, 0, f"https://github.com/{repository}.git\n", "")
+            raise AssertionError(f"Unexpected git command: {command}")
+
+        env = {
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_RUN_ID": "42",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_REPOSITORY": repository,
+            "GITHUB_SHA": commit_sha,
+        }
+        return notices.verify_github_actions_checkout_repository(
+            resolved, commit_sha, repository, env, expected_root=resolved, runner=fake_runner,
+        )
+
     def test_install_macos_appends_verified_provenance_and_validates_cli_flags(self):
         fork_sha = "c" * 40
         dirty_sha = "d" * 40
@@ -745,16 +788,17 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             root = Path(temp)
             app = root / "Aegis.app"
             app.mkdir()
+            binding = self._make_source_binding(notices.ROOT, fork_sha, "quinn521/aegis-browser")
             notices.install_macos(
                 app,
-                source_repository="quinn521/aegis-browser",
+                source_binding=binding,
                 source_commit=fork_sha,
                 component_build=False,
                 component_ffmpeg="unset",
                 official_build=True,
                 generate_about_credits="unset",
             )
-            provenance_header = "\n" + "=" * 72 + "\nBuild source and FFmpeg LGPL v2.1 Section 6 provenance\n"
+            provenance_header = "\n" + "=" * 72 + f"\n{notices.PROVENANCE_HEADER_LINE}\n"
             installed = (app / "Contents/Resources/AegisThirdPartyNotices.txt").read_text("utf-8")
             self.assertEqual(installed.count(provenance_header), 1)
             provenance = installed.split(provenance_header, 1)[1]
@@ -805,10 +849,61 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 notices.main(["install-macos", "--non-component-build", "--gn-args", str(dev_args), str(dev_app)])
             for bad_repo in ("../bad", "not-a-slug", "owner/a..b", "owner/repo with space"):
                 with self.subTest(repo=bad_repo), self.assertRaisesRegex(ValueError, "source repository"):
-                    notices.install_macos(dev_app, source_repository=bad_repo)
+                    notices.validate_source_repository(bad_repo)
+                with self.subTest(verify_repo=bad_repo), self.assertRaisesRegex(ValueError, "source repository"):
+                    notices.verify_github_actions_checkout_repository(notices.ROOT, fork_sha, bad_repo, {})
             for bad_sha in ("1234", "A" * 40, "z" * 40):
                 with self.subTest(sha=bad_sha), self.assertRaisesRegex(ValueError, "source commit"):
                     notices.install_macos(dev_app, source_commit=bad_sha)
+
+            # VerifiedSourceBinding cannot be forged directly, substituted with a raw string,
+            # or reused across a mismatched commit or checkout root.
+            with self.assertRaisesRegex(ValueError, "verify_github_actions_checkout_repository"):
+                notices.VerifiedSourceBinding("quinn521/aegis-browser", fork_sha, notices.ROOT)
+            with self.assertRaisesRegex(ValueError, "VerifiedSourceBinding"):
+                notices.install_macos(dev_app, source_binding="quinn521/aegis-browser")
+            with self.assertRaisesRegex(ValueError, "does not match source_commit"):
+                notices.install_macos(dev_app, source_binding=binding, source_commit="e" * 40)
+            other_checkout = root / "other-checkout"
+            other_checkout.mkdir()
+            with self.assertRaisesRegex(ValueError, "does not match product root"):
+                notices.install_macos(dev_app, other_checkout, source_binding=binding)
+
+            # Offline CLI install-macos must not emit a fabricated snapshot URL or written offer.
+            offline_app = root / "AegisOffline.app"
+            offline_app.mkdir()
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+            with patch.dict(os.environ, clean_env, clear=True):
+                with self.assertRaisesRegex(ValueError, "--source-repository requires --source-commit"):
+                    notices.main(["install-macos", "--source-repository", "gcsagroup/aegis-browser", str(offline_app)])
+                with self.assertRaisesRegex(ValueError, "GitHub Actions workflow checkout"):
+                    notices.main([
+                        "install-macos",
+                        "--source-repository", "gcsagroup/aegis-browser",
+                        "--source-commit", "0" * 40,
+                        str(offline_app),
+                    ])
+            self.assertFalse((offline_app / "Contents/Resources/AegisThirdPartyNotices.txt").exists())
+
+            # Synthesized wrapper env and missing/non-positive run metadata must fail verification.
+            base_gha_env = {
+                "GITHUB_ACTIONS": "true",
+                "GITHUB_RUN_ID": "42",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_REPOSITORY": "quinn521/aegis-browser",
+                "GITHUB_SHA": fork_sha,
+            }
+            for label, overrides, expected_err in (
+                ("synthetic", {"AEGIS_SYNTHETIC_GITHUB_ENV": "1"}, "Synthesized local GitHub"),
+                ("missing-run-id", {"GITHUB_RUN_ID": ""}, "GITHUB_RUN_ID"),
+                ("missing-run-attempt", {"GITHUB_RUN_ATTEMPT": ""}, "GITHUB_RUN_ATTEMPT"),
+                ("zero-run-id", {"GITHUB_RUN_ID": "0"}, "GITHUB_RUN_ID"),
+            ):
+                bad_env = dict(base_gha_env, **overrides)
+                with self.subTest(gha_env=label), self.assertRaisesRegex(ValueError, expected_err):
+                    notices.verify_github_actions_checkout_repository(
+                        notices.ROOT, fork_sha, "quinn521/aegis-browser", bad_env, expected_root=notices.ROOT,
+                    )
 
             # Explicit generate_about_credits = false must override is_official_build = true.
             override_app = root / "AegisOverride.app"
@@ -822,6 +917,7 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             for label, gn_body in (
                 ("non-literal-credits", "is_official_build = true\ngenerate_about_credits = !is_official_build\n"),
                 ("cond-credits", "is_official_build = true\nif (true) { generate_about_credits = false }\n"),
+                ("multiline-and-credits", "is_official_build = true\ngenerate_about_credits = true\n  && false\n"),
             ):
                 gn_file = root / f"{label}.gn"
                 gn_file.write_text(gn_body, encoding="utf-8")
@@ -859,8 +955,11 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 "cond-singleline": "if (false) { generate_about_credits = true }\n",
                 "cond-override": "is_official_build = true\nif (x) {\n  is_official_build = false\n}\n",
                 "imported": 'import("//other.gni")\nis_official_build = true\n',
+                "forwarded": 'forward_variables_from(s, "*")\nis_official_build = true\n',
+                "multiline-and": "is_official_build = true\n  && false\ngenerate_about_credits = true\n  || false\n",
                 "non-literal": "is_official_build = some_var\n",
                 "duplicate": "is_official_build = true\nis_official_build = true\n",
+                "prefixed-op": "foo = 1 +\nis_official_build = true\n",
             }
             for label, body in gn_cases.items():
                 gn_file = root / f"{label}.gn"
@@ -870,6 +969,22 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                     self.assertIsNone(notices.read_gn_bool(gn_file, "is_official_build"))
             self.assertEqual(notices.read_gn_bool_state(root / "cond-override.gn", "is_official_build"), "unknown")
             self.assertEqual(notices.read_gn_bool_state(root / "imported.gn", "generate_about_credits"), "unknown")
+            self.assertEqual(notices.read_gn_bool_state(root / "forwarded.gn", "is_official_build"), "unknown")
+            self.assertEqual(notices.read_gn_bool_state(root / "multiline-and.gn", "generate_about_credits"), "unknown")
+            self.assertEqual(notices.read_gn_bool_state(root / "prefixed-op.gn", "is_official_build"), "unknown")
+
+            # Multiline literal assignments must still be recognized as their literal boolean value.
+            multiline_false_gn = root / "multiline-false.gn"
+            multiline_false_gn.write_text("is_official_build = true\ngenerate_about_credits\n  = false\n", encoding="utf-8")
+            self.assertIs(notices.read_gn_bool_state(multiline_false_gn, "generate_about_credits"), False)
+            multiline_rhs_gn = root / "multiline-rhs.gn"
+            multiline_rhs_gn.write_text("generate_about_credits =\n  false\n", encoding="utf-8")
+            self.assertIs(notices.read_gn_bool_state(multiline_rhs_gn, "generate_about_credits"), False)
+            multiline_app = root / "AegisMultilineFalse.app"
+            multiline_app.mkdir()
+            notices.main(["install-macos", "--non-component-build", "--gn-args", str(multiline_false_gn), str(multiline_app)])
+            ml_prov = (multiline_app / "Contents/Resources/AegisThirdPartyNotices.txt").read_text("utf-8").split(provenance_header, 1)[1]
+            self.assertIn("NOT guaranteed to contain full file-level credits", ml_prov)
 
             # read_local_origin_repository must ignore external GIT_CONFIG_PARAMETERS insteadOf rewrites.
             git_repo = root / "git-repo"

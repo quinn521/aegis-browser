@@ -69,6 +69,18 @@ REQUIRED_MACOS_FFMPEG_MARKERS = (
     b"modify the combined work containing the Library for your own use",
     b"at a charge no more than the cost of performing the distribution",
 )
+PROVENANCE_HEADER_LINE = "Build source and FFmpeg LGPL v2.1 Section 6 provenance"
+FORBIDDEN_BASE_PROVENANCE_MARKERS = (
+    b"\n" + PROVENANCE_HEADER_LINE.encode("ascii") + b"\n",
+    b"\nWritten offer (LGPL v2.1 Section 6(c)):",
+    b"\nPinned source snapshot:",
+    b"\nProduct repository:",
+)
+_SOURCE_BINDING_TOKEN = object()
+_GN_TOKEN_RE = re.compile(
+    r'""|[{}()\[\],.;]|==|!=|<=|>=|\+=|-=|&&|\|\||[=!<>+\-*/]|[A-Za-z_][A-Za-z0-9_]*|[0-9]+|\S'
+)
+_GN_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def validate_source_repository(repository):
@@ -119,6 +131,21 @@ def read_local_origin_repository(checkout_root, *, runner=subprocess.run):
     return parse_github_remote_repository(url)
 
 
+class VerifiedSourceBinding:
+    """Opaque proof of a verified GitHub Actions same-checkout repository and commit."""
+
+    __slots__ = ("repository", "commit", "root")
+
+    def __init__(self, repository, commit, root, *, _token=None):
+        if _token is not _SOURCE_BINDING_TOKEN:
+            raise ValueError(
+                "VerifiedSourceBinding must be created by verify_github_actions_checkout_repository"
+            )
+        self.repository = validate_source_repository(repository)
+        self.commit = validate_source_commit(commit)
+        self.root = Path(root).resolve()
+
+
 def verify_github_actions_checkout_repository(
     checkout_root,
     commit_sha,
@@ -130,12 +157,22 @@ def verify_github_actions_checkout_repository(
 ):
     """Verify repository+commit binding from trusted GitHub Actions same-checkout metadata.
 
-    Never trusts cached refs/remotes or external git URL-rewrite config.
+    Never trusts cached refs/remotes, synthesized local wrapper defaults, or
+    external git URL-rewrite config.
     """
     validate_source_repository(repository)
     validate_source_commit(commit_sha)
+    if environment.get("AEGIS_SYNTHETIC_GITHUB_ENV"):
+        raise ValueError("Synthesized local GitHub environment variables cannot verify repository attribution")
     if environment.get("GITHUB_ACTIONS") != "true":
         raise ValueError("Repository attribution requires a GitHub Actions workflow checkout")
+    run_id = environment.get("GITHUB_RUN_ID", "")
+    run_attempt = environment.get("GITHUB_RUN_ATTEMPT", "")
+    if not (
+        run_id.isascii() and run_id.isdigit() and int(run_id) > 0
+        and run_attempt.isascii() and run_attempt.isdigit() and int(run_attempt) > 0
+    ):
+        raise ValueError("Repository attribution requires positive numeric GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT")
     if environment.get("GITHUB_REPOSITORY") != repository:
         raise ValueError("GITHUB_REPOSITORY does not match the requested product repository")
     if environment.get("GITHUB_SHA") != commit_sha:
@@ -163,45 +200,36 @@ def verify_github_actions_checkout_repository(
         raise ValueError("Checkout HEAD does not match the verified product commit")
     if read_local_origin_repository(resolved_checkout, runner=runner) != repository:
         raise ValueError("Checkout local remote.origin.url does not match the requested repository")
-    return repository
+    return VerifiedSourceBinding(repository, commit_sha, resolved_checkout, _token=_SOURCE_BINDING_TOKEN)
 
 
-def _scan_gn_line(line):
-    """Strip # comments and string contents, returning (code, delta, min_delta, saw_brace) or None."""
-    out = []
-    in_string = False
-    escaped = False
-    delta = 0
-    min_delta = 0
-    saw_brace = False
-    for ch in line:
+def _tokenize_gn(text):
+    """Strip # comments and replace quoted strings with empty-string tokens, or return None."""
+    cleaned_lines = []
+    for line in text.splitlines():
+        out = []
+        in_string = False
+        escaped = False
+        for ch in line:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == "#":
+                break
+            if ch == '"':
+                in_string = True
+                out.append(' "" ')
+                continue
+            out.append(ch)
         if in_string:
-            out.append(" ")
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            continue
-        if ch == "#":
-            break
-        if ch == '"':
-            in_string = True
-            out.append(" ")
-            continue
-        if ch == "{":
-            delta += 1
-            saw_brace = True
-        elif ch == "}":
-            delta -= 1
-            saw_brace = True
-            if delta < min_delta:
-                min_delta = delta
-        out.append(ch)
-    if in_string:
-        return None
-    return "".join(out).strip(), delta, min_delta, saw_brace
+            return None
+        cleaned_lines.append("".join(out))
+    return _GN_TOKEN_RE.findall("\n".join(cleaned_lines))
 
 
 def read_gn_bool_state(path, name):
@@ -213,29 +241,56 @@ def read_gn_bool_state(path, name):
         text = target.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return "unknown"
-    assign_re = re.compile(rf"^{re.escape(name)}\s*=\s*(true|false)$")
-    any_assign_re = re.compile(rf"\b{re.escape(name)}\s*(?:\+|-)?=")
-    import_re = re.compile(r"\bimport\s*\(")
+    tokens = _tokenize_gn(text)
+    if tokens is None:
+        return "unknown"
     brace_depth = 0
+    paren_depth = 0
+    bracket_depth = 0
     values = []
-    for raw_line in text.splitlines():
-        scanned = _scan_gn_line(raw_line)
-        if scanned is None:
-            return "unknown"
-        code, delta, min_delta, saw_brace = scanned
-        if brace_depth + min_delta < 0 or import_re.search(code):
-            return "unknown"
-        if brace_depth > 0 or saw_brace:
-            if any_assign_re.search(code):
+    total = len(tokens)
+    for index, token in enumerate(tokens):
+        if token == "{":
+            brace_depth += 1
+            continue
+        if token == "}":
+            brace_depth -= 1
+            if brace_depth < 0:
                 return "unknown"
-        else:
-            match = assign_re.fullmatch(code)
-            if match:
-                values.append(match.group(1) == "true")
-            elif any_assign_re.search(code):
+            continue
+        if token == "(":
+            paren_depth += 1
+            continue
+        if token == ")":
+            paren_depth -= 1
+            if paren_depth < 0:
                 return "unknown"
-        brace_depth += delta
-    if brace_depth != 0 or len(values) > 1:
+            continue
+        if token == "[":
+            bracket_depth += 1
+            continue
+        if token == "]":
+            bracket_depth -= 1
+            if bracket_depth < 0:
+                return "unknown"
+            continue
+        if token in ("import", "forward_variables_from") and index + 1 < total and tokens[index + 1] == "(":
+            return "unknown"
+        if token == name and index + 1 < total and tokens[index + 1] in ("=", "+=", "-="):
+            if brace_depth or paren_depth or bracket_depth or tokens[index + 1] != "=":
+                return "unknown"
+            if index > 0:
+                prev = tokens[index - 1]
+                if prev not in ("}", ")", "]", '""') and not _GN_IDENT_RE.fullmatch(prev) and not prev.isdigit():
+                    return "unknown"
+            if index + 2 >= total or tokens[index + 2] not in ("true", "false"):
+                return "unknown"
+            if index + 3 < total and (
+                not _GN_IDENT_RE.fullmatch(tokens[index + 3]) or tokens[index + 3] in ("true", "false")
+            ):
+                return "unknown"
+            values.append(tokens[index + 2] == "true")
+    if brace_depth or paren_depth or bracket_depth or len(values) > 1:
         return "unknown"
     if not values:
         return "unset"
@@ -266,7 +321,7 @@ def render_macos_provenance(
 ):
     lines = [
         "=" * 72,
-        "Build source and FFmpeg LGPL v2.1 Section 6 provenance",
+        PROVENANCE_HEADER_LINE,
         "",
     ]
     if source_repository is not None:
@@ -1018,7 +1073,7 @@ def install_macos(
     verified_product=False,
     allow_signed_xray=False,
     signed_provenance_verifier=None,
-    source_repository=None,
+    source_binding=None,
     source_commit=None,
     source_dirty=False,
     component_build=None,
@@ -1026,10 +1081,19 @@ def install_macos(
     official_build=None,
     generate_about_credits=None,
 ):
-    if source_repository is not None:
-        validate_source_repository(source_repository)
+    if source_binding is not None and not isinstance(source_binding, VerifiedSourceBinding):
+        raise ValueError("source_binding must be a VerifiedSourceBinding from verify_github_actions_checkout_repository")
     if source_commit is not None:
         validate_source_commit(source_commit)
+    if source_binding is not None:
+        if source_commit is not None and source_binding.commit != source_commit:
+            raise ValueError("source_binding commit does not match source_commit")
+        if source_binding.root != Path(root).resolve():
+            raise ValueError("source_binding checkout does not match product root")
+        source_repository = source_binding.repository
+        source_commit = source_binding.commit
+    else:
+        source_repository = None
     if not isinstance(source_dirty, bool):
         raise ValueError("source_dirty must be a boolean")
     if component_build is not None and not isinstance(component_build, bool):
@@ -1062,11 +1126,15 @@ def install_macos(
     base = read(root, MAC_OUTPUT)
     if not verified_product and render("macos", root) != base:
         raise ValueError("Stale generated macOS notices at the product revision")
+    prefixed_base = b"\n" + base
+    normalized_base = b"\n" + base.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    if any(marker in normalized_base for marker in FORBIDDEN_BASE_PROVENANCE_MARKERS):
+        raise ValueError("Product checkout macOS notices must not already contain a build provenance section")
     if verified_product:
         lgpl_text = read(ROOT, FFMPEG_LGPL).rstrip()
         delimiter = b"\n" + b"=" * 72 + b"\n"
         ffmpeg_sections = [
-            part for part in (b"\n" + base).split(delimiter)
+            part for part in prefixed_base.split(delimiter)
             if part.startswith(b"FFmpeg (Chromium media library) \xe2\x80\x94 LGPL-2.1-or-later\n")
         ]
         if (
@@ -1175,11 +1243,18 @@ def main(argv=None):
             component_ffmpeg = read_gn_bool_state(args.gn_args, "is_component_ffmpeg")
             official_build = read_gn_bool_state(args.gn_args, "is_official_build")
             generate_about_credits = read_gn_bool_state(args.gn_args, "generate_about_credits")
+        source_binding = None
+        if args.source_repository is not None:
+            if args.source_commit is None:
+                raise ValueError("--source-repository requires --source-commit")
+            source_binding = verify_github_actions_checkout_repository(
+                ROOT, args.source_commit, args.source_repository, os.environ, expected_root=ROOT,
+            )
         install_macos(
             args.artifact,
             allow_signed_xray=args.allow_signed_xray,
             signed_provenance_verifier=verifier,
-            source_repository=args.source_repository,
+            source_binding=source_binding,
             source_commit=args.source_commit,
             source_dirty=args.source_dirty,
             component_build=component_build,
