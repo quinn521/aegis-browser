@@ -6,6 +6,36 @@ final class FilePreviewItem: Identifiable, Sendable {
     static let readerExtensions: Set<String> = ["txt", "log", "json", "csv", "docx", "xls", "xlsx"]
     static let systemExtensions: Set<String> = ["pdf", "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tif", "tiff"]
     static let shareTypes = (readerExtensions.union(systemExtensions).sorted()).compactMap { UTType(filenameExtension: $0) }
+
+    enum ShareRepresentation: Equatable {
+        case file(String)
+        case document(UTType)
+        case link(UTType)
+    }
+
+    static func selectShare(from providers: [NSItemProvider]) -> (provider: NSItemProvider, representation: ShareRepresentation)? {
+        let markdown = "net.daringfireball.markdown"
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(markdown) { return (provider, .file(markdown)) }
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                return (provider, .file(UTType.fileURL.identifier))
+            }
+        }
+        // 链接也可能带有建议名称，不能据此把它的纯文本副本当作文件。
+        if let provider = providers.first, let type = shareTypes.first(where: { type in
+            guard provider.hasItemConformingToTypeIdentifier(type.identifier) else { return false }
+            guard type == .plainText else { return true }
+            return provider.suggestedName != nil && !provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
+        }) {
+            return (provider, .document(type))
+        }
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) { return (provider, .link(.url)) }
+            if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) { return (provider, .link(.plainText)) }
+        }
+        return nil
+    }
+
     let id = UUID()
     let url: URL
     private let hasScope: Bool

@@ -144,6 +144,61 @@ test('iOS base64 opening applies all 14 languages to controls and live messages 
   }
 });
 
+test('text pages mark only the visible part of the submitted match and keep selection exact', async t => {
+  const {w, $, jobs} = viewer(t);
+  const text = 'x'.repeat(32767) + 'ABCDyyyy';
+  w.AegisFiles.openBytes('pages.txt', [], 'it');
+  jobs[0].reply({result: {kind: 'text', text}});
+  const page = $('page');
+  $('query').value = 'ABCD';
+  $('find-next').click();
+  const first = page.textContent;
+  assert.equal(page.querySelector('mark').textContent, 'A');
+  assert.equal(first, text.slice(0, 32768));
+  await $('copy').onclick();
+  assert.equal($('status').textContent, resolve('it').messages.selected);
+  assert.equal(w.getSelection().toString(), first);
+
+  $('query').value = 'ABCDyyyy';
+  $('next').click();
+  assert.equal(page.querySelector('mark').textContent, 'BCD');
+  assert.equal(first + page.textContent, text);
+  $('previous').click();
+  assert.equal(page.querySelector('mark').textContent, 'A');
+  $('find-next').click();
+  $('next').click();
+  assert.equal(page.querySelector('mark').textContent, 'BCDyyyy');
+  assert.equal(first + page.textContent, text);
+});
+
+test('find-next advances and wraps across a page boundary adjusted for a surrogate pair', t => {
+  const {w, $, jobs} = viewer(t);
+  const text = 'x'.repeat(32767) + '😀AB..😀AB';
+  w.AegisFiles.openBytes('pages.txt', [], 'en');
+  jobs[0].reply({result: {kind: 'text', text}});
+  const page = $('page');
+  $('query').value = '😀AB';
+  $('find-next').click();
+  const first = page.textContent;
+  assert.equal(page.querySelector('mark').textContent, '😀');
+  assert.equal(first, text.slice(0, 32769));
+  $('next').click();
+  assert.equal(page.querySelector('mark').textContent, 'AB');
+  assert.equal(first + page.textContent, text);
+  $('find-next').click();
+  assert.equal(page.querySelector('mark').textContent, '😀AB');
+  assert.equal(page.textContent, 'AB..😀AB');
+  $('find-next').click();
+  assert.equal($('position').textContent, '1 / 2');
+  assert.equal(page.querySelector('mark').textContent, '😀');
+  $('query').value = 'AB';
+  $('find-next').click();
+  assert.equal($('position').textContent, '2 / 2');
+  assert.equal(page.querySelector('mark').textContent, 'AB');
+  $('previous').click();
+  assert.equal(page.querySelector('mark'), null);
+});
+
 test('sheet names, cells, markup and source stay verbatim while reader annotations change', t => {
   const {w, $, jobs} = viewer(t);
   w.AegisFiles.openBytes('工作表.xlsx', [], 'en');

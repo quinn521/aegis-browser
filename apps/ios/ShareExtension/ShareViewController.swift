@@ -52,9 +52,12 @@ final class ShareViewController: UIViewController {
     private func receiveURL() {
         let items = extensionContext?.inputItems.compactMap { $0 as? NSExtensionItem } ?? []
         let providers = items.flatMap { $0.attachments ?? [] }
-        let markdownType = "net.daringfireball.markdown"
-        if let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(markdownType) || $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) {
-            let type = provider.hasItemConformingToTypeIdentifier(markdownType) ? markdownType : UTType.fileURL.identifier
+        guard let (provider, representation) = FilePreviewItem.selectShare(from: providers) else {
+            finish(error: ShareInboxError.invalidEnvelope)
+            return
+        }
+        switch representation {
+        case .file(let type):
             provider.loadItem(forTypeIdentifier: type, options: nil) { [weak self] item, failure in
                 let result: Result<(String, Data), Error>
                 do {
@@ -97,13 +100,7 @@ final class ShareViewController: UIViewController {
                     } catch { self.finish(error: error) }
                 }
             }
-            return
-        }
-        // Files 等提供方还可以直接提供文档 UTI，而不提供 public.file-url。
-        if let provider = providers.first, let type = FilePreviewItem.shareTypes.first(where: {
-            provider.hasItemConformingToTypeIdentifier($0.identifier) &&
-                (!$0.conforms(to: .plainText) || provider.suggestedName != nil || $0 != .plainText)
-        }) {
+        case .document(let type):
             let suggested = provider.suggestedName
             provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { [weak self] url, error in
                 guard let self else { return }
@@ -116,19 +113,13 @@ final class ShareViewController: UIViewController {
                 if (name as NSString).pathExtension.isEmpty, let suffix = type.preferredFilenameExtension { name += "." + suffix }
                 self.stageFile(url, name: name)
             }
-            return
+        case .link(let type):
+            loadLink(from: provider, type: type)
         }
-        guard let provider = providers.first(where: {
-            $0.hasItemConformingToTypeIdentifier(UTType.url.identifier)
-                || $0.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
-        }) else {
-            finish(error: ShareInboxError.invalidEnvelope)
-            return
-        }
-        let type = provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
-            ? UTType.url.identifier
-            : UTType.plainText.identifier
-        provider.loadItem(forTypeIdentifier: type, options: nil) { [weak self] (item: NSSecureCoding?, error: Error?) in
+    }
+
+    private func loadLink(from provider: NSItemProvider, type: UTType) {
+        provider.loadItem(forTypeIdentifier: type.identifier, options: nil) { [weak self] (item: NSSecureCoding?, error: Error?) in
             let value: String?
             if let url = item as? URL {
                 value = url.absoluteString

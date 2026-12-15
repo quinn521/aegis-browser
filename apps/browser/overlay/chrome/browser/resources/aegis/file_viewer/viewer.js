@@ -101,9 +101,10 @@
     if (start && /[\uDC00-\uDFFF]/.test(text.charAt(start))) start++;
     if (end < text.length && /[\uDC00-\uDFFF]/.test(text.charAt(end))) end++;
     const pre = element('pre');
-    if (typeof match === 'number' && match >= start && match < end) {
-      const length = $('query').value.length;
-      pre.append(text.slice(start, match), element('mark', text.slice(match, match + length)), text.slice(match + length, end));
+    if (typeof match === 'number' && match < end && match + lastQuery.length > start) {
+      const markStart = Math.max(start, match);
+      const markEnd = Math.min(end, match + lastQuery.length);
+      pre.append(text.slice(start, markStart), element('mark', text.slice(markStart, markEnd)), text.slice(markEnd, end));
     } else pre.textContent = text.slice(start, end);
     $('page').replaceChildren(pre);
     pages(rowPage, Math.max(1, Math.ceil(text.length / pageSize)), 0, 1);

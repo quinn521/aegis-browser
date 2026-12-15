@@ -719,3 +719,4 @@
 0719-fix-macos-rfh-policy-container-before-must-block.patch
 0720-fix-macos-startup-account-session-restore.patch
 0721-localize-offline-file-reader.patch
+0722-bound-file-reader-search-highlights.patch

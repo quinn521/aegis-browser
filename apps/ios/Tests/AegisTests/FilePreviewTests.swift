@@ -1,9 +1,50 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 import XCTest
 @testable import Aegis
 
 @MainActor final class FilePreviewTests: XCTestCase {
+    private func shareProvider(_ types: [UTType], name: String? = nil) -> NSItemProvider {
+        let provider = NSItemProvider()
+        provider.suggestedName = name
+        for type in types {
+            provider.registerDataRepresentation(forTypeIdentifier: type.identifier, visibility: .all) { completion in
+                completion(Data("https://example.com/".utf8), nil)
+                return nil
+            }
+        }
+        return provider
+    }
+
+    func test带名称的链接优先使用URL而非纯文本副本() {
+        let mixed = shareProvider([.plainText, .url], name: "Example")
+        XCTAssertEqual(FilePreviewItem.selectShare(from: [mixed])?.representation, .link(.url))
+    }
+
+    func test纯文本按名称区分文件和链接且保留具体文档类型() {
+        let named = shareProvider([.plainText], name: "notes.txt")
+        let unnamed = shareProvider([.plainText])
+        XCTAssertEqual(FilePreviewItem.selectShare(from: [named])?.representation, .document(.plainText))
+        XCTAssertEqual(FilePreviewItem.selectShare(from: [unnamed])?.representation, .link(.plainText))
+        for type in [UTType.pdf, .json, .commaSeparatedText] {
+            let document = shareProvider([type, .url])
+            XCTAssertEqual(FilePreviewItem.selectShare(from: [document])?.representation, .document(type))
+        }
+    }
+
+    func test仅选择一个提供方并优先使用显式文件和Markdown() throws {
+        let link = shareProvider([.url])
+        let file = shareProvider([.fileURL, .plainText], name: "notes.txt")
+        let selected = try XCTUnwrap(FilePreviewItem.selectShare(from: [link, file]))
+        XCTAssertTrue(selected.provider === file)
+        XCTAssertEqual(selected.representation, .file(UTType.fileURL.identifier))
+
+        let markdown = UTType(importedAs: "net.daringfireball.markdown")
+        let note = shareProvider([.fileURL, markdown, .url])
+        XCTAssertEqual(FilePreviewItem.selectShare(from: [note])?.representation, .file(markdown.identifier))
+    }
+
     func test中文文档及工作簿在实际阅读器中显示() async throws {
         for (file, ext, expected) in [("meeting", "docx", "会议表格内容"), ("ledger", "xlsx", "本期复式账簿")] {
             let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: file, withExtension: ext, subdirectory: "Fixtures/file-viewer"))
