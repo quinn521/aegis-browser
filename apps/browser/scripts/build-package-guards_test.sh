@@ -401,7 +401,7 @@ PYVERIFY
   rg -q -- '--non-component-build --gn-args ' "$local_acc_notice_log" || \
     fail "package.sh 未透传非 component 构建标记与 args.gn"
 
-  # Component build must forward component/source provenance flags instead of claiming a clean static release.
+  # Component build with dirty Chromium/V8 must forward --source-dirty even when root is clean.
   printf '%s\n' 'is_component_build = true' 'is_official_build = false' > "$package_out/args.gn"
   comp_notice_log="$TEST_ROOT/package/component-notice.log"
   comp_sha='1111111111111111111111111111111111111111'
@@ -410,7 +410,7 @@ PYVERIFY
     env PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$package_root" \
       AEGIS_ALLOW_DIRTY_IDENTITY=1 AEGIS_BUILD_MANIFEST_SHA256="$fixed_sha" \
       ALLOW_COMPONENT_PACKAGE=1 GITHUB_REPOSITORY="quinn521/aegis-browser" \
-      FAKE_NODE_OUTPUT="{\"localCandidate\":true,\"verified\":true,\"source\":{\"root\":{\"sha\":\"${comp_sha}\",\"dirty\":true}}}" \
+      FAKE_NODE_OUTPUT="{\"localCandidate\":false,\"verified\":true,\"qualification\":\"diagnostic-only\",\"source\":{\"root\":{\"sha\":\"${comp_sha}\",\"dirty\":false},\"chromium\":{\"dirty\":true},\"v8\":{\"checkout\":{\"dirty\":false}}}}" \
       DIST_DIR="$TEST_ROOT/package/component-prov" PACKAGE_FORMATS=app FAKE_NODE_MODE=success \
       FAKE_NODE_REACHED="$identity_node_marker" FAKE_NODE_LOG="$identity_node_log" \
       FAKE_DITTO_REACHED="$version_ditto_marker" FAKE_DITTO_MODE=copy \
@@ -418,6 +418,30 @@ PYVERIFY
       FAKE_REAL_PYTHON="$real_python" bash "$SCRIPT_DIR/package.sh"
   rg -q -- "--source-repository quinn521/aegis-browser --source-commit ${comp_sha} --source-dirty --component-build --gn-args " "$comp_notice_log" || \
     fail "package.sh 未透传 component 构建的仓库、提交、dirty 标记或 args.gn"
+  rm -f "$package_out/args.gn"
+
+  # Non-diagnostic packaging must fail closed before creating DIST_DIR when repository or commit is missing/unverified.
+  nondiag_dist="$TEST_ROOT/package/nondiag-missing-repo"
+  expect_failure "非诊断打包缺少源码仓库时未拒绝" \
+    "Non-diagnostic packaging requires clean root/chromium/v8 checkouts" \
+    env -u GITHUB_REPOSITORY -u AEGIS_SOURCE_REPOSITORY PATH="$FAKE_BIN:$PATH" \
+      CHROMIUM_ROOT="$package_root" AEGIS_BUILD_MANIFEST_SHA256="$fixed_sha" \
+      FAKE_NODE_OUTPUT="{\"localCandidate\":true,\"verified\":true,\"qualification\":\"candidate\",\"source\":{\"root\":{\"sha\":\"${comp_sha}\",\"dirty\":false},\"chromium\":{\"dirty\":false},\"v8\":{\"checkout\":{\"dirty\":false}}}}" \
+      DIST_DIR="$nondiag_dist" PACKAGE_FORMATS=app FAKE_NODE_MODE=success \
+      FAKE_NODE_REACHED="$identity_node_marker" FAKE_NODE_LOG="$identity_node_log" \
+      FAKE_REAL_PYTHON="$real_python" bash "$SCRIPT_DIR/package.sh"
+  [[ ! -e "$nondiag_dist" ]] || fail "非诊断打包缺少仓库时提前创建了 dist"
+
+  nondiag_unverified_dist="$TEST_ROOT/package/nondiag-unverified-repo"
+  expect_failure "非诊断打包传入未验证仓库/提交时未拒绝" \
+    "Refusing non-diagnostic package with unverified source repository" \
+    env PATH="$FAKE_BIN:$PATH" CHROMIUM_ROOT="$package_root" \
+      AEGIS_BUILD_MANIFEST_SHA256="$fixed_sha" GITHUB_REPOSITORY="gcsagroup/aegis-browser" \
+      FAKE_NODE_OUTPUT="{\"localCandidate\":true,\"verified\":true,\"qualification\":\"candidate\",\"source\":{\"root\":{\"sha\":\"${comp_sha}\",\"dirty\":false},\"chromium\":{\"dirty\":false},\"v8\":{\"checkout\":{\"dirty\":false}}}}" \
+      DIST_DIR="$nondiag_unverified_dist" PACKAGE_FORMATS=app FAKE_NODE_MODE=success \
+      FAKE_NODE_REACHED="$identity_node_marker" FAKE_NODE_LOG="$identity_node_log" \
+      FAKE_REAL_PYTHON="$real_python" bash "$SCRIPT_DIR/package.sh"
+  [[ ! -e "$nondiag_unverified_dist" ]] || fail "非诊断打包未验证仓库时提前创建了 dist"
   rm -f "$package_out/args.gn"
 fi
 

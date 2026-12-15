@@ -201,7 +201,9 @@ def stage_package(inputs, output, distribution, public_key, version):
         require(plistlib.loads((staged / 'Contents/Info.plist').read_bytes()).get('AegisProductVersion') == version,
                 '包内产品版本不匹配')
         source_repository = os.environ.get('GITHUB_REPOSITORY') or REPOSITORY
-        require(source_repository in packager.ALLOWED_REPOSITORIES, 'macOS 打包来源仓库仅限上游或 fork')
+        source_repository = packager.verify_product_repository(
+            ROOT, os.environ['GITHUB_SHA'], source_repository, os.environ,
+        )
         release_args = ROOT / 'apps/browser/args/aegis-release.gn'
         packager.install_macos(
             staged, ROOT,
@@ -259,7 +261,9 @@ def stage_ad_hoc(inputs, output, version):
         require(plistlib.loads((staged / 'Contents/Info.plist').read_bytes()).get('AegisProductVersion') == version,
                 '包内产品版本不匹配')
         source_repository = os.environ.get('GITHUB_REPOSITORY') or REPOSITORY
-        require(source_repository in packager.ALLOWED_REPOSITORIES, 'macOS 打包来源仓库仅限上游或 fork')
+        source_repository = packager.verify_product_repository(
+            ROOT, os.environ['GITHUB_SHA'], source_repository, os.environ,
+        )
         release_args = ROOT / 'apps/browser/args/aegis-release.gn'
         packager.install_macos(
             staged, ROOT,

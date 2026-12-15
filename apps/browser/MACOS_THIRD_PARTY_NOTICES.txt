@@ -349,8 +349,9 @@ options (CONFIG_GPL=0, CONFIG_NONFREE=0, CONFIG_VERSION3=0) — under the GNU Le
 License version 2.1 or later. Developer-only component builds (is_component_build = true) link
 FFmpeg as a separate shared library instead of statically into the main binary.
 Full file-level notices (third_party/ffmpeg/CREDITS.chromium) are generated into chrome://credits
-only when is_official_build = true or generate_about_credits = true; non-official developer builds
-without generate_about_credits = true embed Chromium's sample_credits.html placeholder instead.
+only when generate_about_credits = true, or when is_official_build = true and
+generate_about_credits is not set to false; builds without generated credits embed Chromium's
+sample_credits.html placeholder instead.
 Upstream FFmpeg source: https://chromium.googlesource.com/chromium/third_party/ffmpeg.git
 The exact FFmpeg revision is pinned in Chromium's DEPS at apps/browser/CHROMIUM_COMMIT.
 Corresponding Aegis source and relinking (LGPL v2.1 Section 6): for the exact product repository,

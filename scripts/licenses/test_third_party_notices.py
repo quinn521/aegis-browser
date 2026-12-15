@@ -391,8 +391,16 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             product.mkdir()
             route_path = "apps/browser/overlay/third_party/aegis_libtorrent/UPSTREAM_ROUTE_H.txt"
 
+            older_notices = (
+                b"older product material\n"
+                + b"\n".join(notices.REQUIRED_MACOS_FFMPEG_MARKERS)
+                + b"\n"
+            )
+
             def read_older_product(root, path):
-                if root == product and path in (notices.MAC_OUTPUT, route_path):
+                if root == product and path == notices.MAC_OUTPUT:
+                    return older_notices
+                if root == product and path == route_path:
                     return b"older product material\n"
                 return read_fixture(root, path)
 
@@ -400,8 +408,17 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 notices.install_macos(app, product, verified_product=True)
             supplemental = bundled[len(real_read(notices.ROOT, notices.MAC_OUTPUT)):]
             self.assertEqual((resources / "AegisThirdPartyNotices.txt").read_bytes(),
-                             b"older product material\n" + supplemental)
+                             older_notices + supplemental)
             self.assertEqual((resources / "AegisLibtorrentRouteSource.txt").read_bytes(), b"older product material\n")
+
+            def read_incomplete_older_product(root, path):
+                if root == product and path in (notices.MAC_OUTPUT, route_path):
+                    return b"older product material without ffmpeg\n"
+                return read_fixture(root, path)
+
+            with patch.object(notices, "read", side_effect=read_incomplete_older_product):
+                with self.assertRaisesRegex(ValueError, "missing required FFmpeg LGPL v2.1 disclosures"):
+                    notices.install_macos(app, product, verified_product=True)
 
             def read_different_lock(root, path):
                 if root == product and path == lock_path:
@@ -755,7 +772,7 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             dev_installed = (dev_app / "Contents/Resources/AegisThirdPartyNotices.txt").read_text("utf-8")
             self.assertEqual(dev_installed.count(provenance_header), 1)
             dev_provenance = dev_installed.split(provenance_header, 1)[1]
-            self.assertIn("not specified at packaging time", dev_provenance)
+            self.assertIn("not specified or unverified at packaging time", dev_provenance)
             self.assertIn(f"Base product commit: {dirty_sha} (dirty working tree)", dev_provenance)
             self.assertIn("component build (is_component_build = true", dev_provenance)
             self.assertIn("NOT guaranteed to contain full file-level credits", dev_provenance)
@@ -779,6 +796,30 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             for bad_sha in ("1234", "A" * 40, "z" * 40):
                 with self.subTest(sha=bad_sha), self.assertRaisesRegex(ValueError, "source commit"):
                     notices.install_macos(dev_app, source_commit=bad_sha)
+
+            # Explicit generate_about_credits = false must override is_official_build = true.
+            override_app = root / "AegisOverride.app"
+            override_app.mkdir()
+            notices.install_macos(override_app, official_build=True, generate_about_credits=False)
+            override_prov = (override_app / "Contents/Resources/AegisThirdPartyNotices.txt").read_text("utf-8").split(provenance_header, 1)[1]
+            self.assertIn("NOT guaranteed to contain full file-level credits", override_prov)
+            self.assertIn("generate_about_credits = false explicitly overrides the default", override_prov)
+
+            # read_gn_bool must ignore or reject conditional/imported/non-literal assignments.
+            gn_cases = {
+                "cond-multiline": "if (false) {\n  generate_about_credits = true\n}\n",
+                "cond-singleline": "if (false) { generate_about_credits = true }\n",
+                "cond-override": "is_official_build = true\nif (x) {\n  is_official_build = false\n}\n",
+                "imported": 'import("//other.gni")\nis_official_build = true\n',
+                "non-literal": "is_official_build = some_var\n",
+                "duplicate": "is_official_build = true\nis_official_build = true\n",
+            }
+            for label, body in gn_cases.items():
+                gn_file = root / f"{label}.gn"
+                gn_file.write_text(body, encoding="utf-8")
+                with self.subTest(gn_case=label):
+                    self.assertIsNone(notices.read_gn_bool(gn_file, "generate_about_credits"))
+                    self.assertIsNone(notices.read_gn_bool(gn_file, "is_official_build"))
 
 
 if __name__ == "__main__":

@@ -59,6 +59,17 @@ JS_LICENSES = ["markdown-it-LICENSE", "DOMPurify-LICENSE", "task-lists-LICENSE",
                "acorn-LICENSE", "highlight-LICENSE"]
 SOURCE_REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
 COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+GITHUB_REMOTE_RE = re.compile(
+    r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+    r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}?)(?:\.git)?/?$"
+)
+REQUIRED_MACOS_FFMPEG_MARKERS = (
+    b"FFmpeg (Chromium media library) \xe2\x80\x94 LGPL-2.1-or-later",
+    b"GNU LESSER GENERAL PUBLIC LICENSE",
+    b"Version 2.1, February 1999",
+    b"Independent JPEG Group (IJG)",
+    b"modify the combined work containing the Library for your own use",
+)
 
 
 def validate_source_repository(repository):
@@ -78,19 +89,129 @@ def validate_source_commit(commit):
     return commit
 
 
+def parse_github_remote_repository(url):
+    if not isinstance(url, str):
+        return None
+    match = GITHUB_REMOTE_RE.fullmatch(url.strip())
+    if not match:
+        return None
+    try:
+        return validate_source_repository(match.group(1))
+    except ValueError:
+        return None
+
+
+def _matching_github_remotes(checkout_root, repository, *, runner=subprocess.run):
+    validate_source_repository(repository)
+    remotes_out = runner(
+        ["git", "-C", str(checkout_root), "remote", "-v"],
+        capture_output=True, text=True, check=True, timeout=30,
+    ).stdout
+    matching = set()
+    for line in remotes_out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[2] == "(fetch)" and parse_github_remote_repository(parts[1]) == repository:
+            matching.add(parts[0])
+    return matching
+
+
+def checkout_has_github_remote(checkout_root, repository, *, runner=subprocess.run):
+    try:
+        return bool(_matching_github_remotes(checkout_root, repository, runner=runner))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
+def verify_checkout_repository(checkout_root, commit_sha, repository, *, runner=subprocess.run):
+    """Verify checkout_root has a remote-tracking ref for repository containing commit_sha."""
+    validate_source_repository(repository)
+    validate_source_commit(commit_sha)
+    try:
+        matching_remotes = _matching_github_remotes(checkout_root, repository, runner=runner)
+        refs_out = runner(
+            ["git", "-C", str(checkout_root), "for-each-ref", "--contains", commit_sha,
+             "--format=%(refname)", "refs/remotes"],
+            capture_output=True, text=True, check=True, timeout=30,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f"Failed to verify checkout repository for {commit_sha}") from error
+    if not matching_remotes:
+        raise ValueError(f"Checkout has no GitHub fetch remote matching {repository}")
+    for ref in refs_out.splitlines():
+        ref = ref.strip()
+        if ref.startswith("refs/remotes/"):
+            remote_name = ref[len("refs/remotes/"):].split("/", 1)[0]
+            if remote_name in matching_remotes:
+                return repository
+    raise ValueError(f"Commit {commit_sha} is not contained in any remote-tracking ref for {repository}")
+
+
+def _scan_gn_line(line):
+    """Strip # comments and string contents, returning (code, delta, min_delta, saw_brace) or None."""
+    out = []
+    in_string = False
+    escaped = False
+    delta = 0
+    min_delta = 0
+    saw_brace = False
+    for ch in line:
+        if in_string:
+            out.append(" ")
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == "#":
+            break
+        if ch == '"':
+            in_string = True
+            out.append(" ")
+            continue
+        if ch == "{":
+            delta += 1
+            saw_brace = True
+        elif ch == "}":
+            delta -= 1
+            saw_brace = True
+            if delta < min_delta:
+                min_delta = delta
+        out.append(ch)
+    if in_string:
+        return None
+    return "".join(out).strip(), delta, min_delta, saw_brace
+
+
 def read_gn_bool(path, name):
-    """Read a single unambiguous boolean GN assignment, returning None otherwise."""
+    """Read a single unambiguous top-level boolean GN assignment, returning None otherwise."""
     target = Path(path)
     if target.is_symlink() or not target.is_file():
         return None
-    pattern = re.compile(rf"{re.escape(name)}\s*=\s*(true|false)")
+    assign_re = re.compile(rf"^{re.escape(name)}\s*=\s*(true|false)$")
+    any_assign_re = re.compile(rf"\b{re.escape(name)}\s*(?:\+|-)?=")
+    import_re = re.compile(r"\bimport\s*\(")
+    brace_depth = 0
     values = []
-    for line in target.read_text(encoding="utf-8").splitlines():
-        code = line.split("#", 1)[0].strip()
-        match = pattern.fullmatch(code)
-        if match:
-            values.append(match.group(1) == "true")
-    if len(values) != 1:
+    for raw_line in target.read_text(encoding="utf-8").splitlines():
+        scanned = _scan_gn_line(raw_line)
+        if scanned is None:
+            return None
+        code, delta, min_delta, saw_brace = scanned
+        if brace_depth + min_delta < 0 or import_re.search(code):
+            return None
+        if brace_depth > 0 or saw_brace:
+            if any_assign_re.search(code):
+                return None
+        else:
+            match = assign_re.fullmatch(code)
+            if match:
+                values.append(match.group(1) == "true")
+            elif any_assign_re.search(code):
+                return None
+        brace_depth += delta
+    if brace_depth != 0 or len(values) != 1:
         return None
     return values[0]
 
@@ -142,8 +263,10 @@ def render_macos_provenance(
             lines.append("Product commit: not recorded at packaging time.")
     else:
         lines.append(
-            "Product repository: not specified at packaging time (do not assume the upstream "
-            "repository matches a local or fork build)."
+            "Product repository: not specified or unverified at packaging time (isolated "
+            "diagnostic-only package; do not assume the upstream repository matches a local or "
+            "fork build, and do not redistribute without matching source or a valid LGPL v2.1 "
+            "Section 6(c) written offer)."
         )
         if source_commit is not None:
             validate_source_commit(source_commit)
@@ -180,21 +303,32 @@ def render_macos_provenance(
             "FFmpeg linking mode: not recorded at packaging time (depends on is_component_build in args.gn)."
         )
 
-    if official_build is True or generate_about_credits is True:
+    effective_credits = generate_about_credits if generate_about_credits is not None else official_build
+    if effective_credits is True:
+        reason = (
+            "generate_about_credits = true"
+            if generate_about_credits is True
+            else "is_official_build = true without generate_about_credits = false"
+        )
         lines.append(
             "Chromium chrome://credits: configured to generate full Chromium third-party credits "
-            "(is_official_build = true or generate_about_credits = true; verify the packaged binary directly)."
+            f"({reason}; verify the packaged binary directly)."
         )
-    elif official_build is False and generate_about_credits is not True:
+    elif effective_credits is False:
+        reason = (
+            "generate_about_credits = false explicitly overrides the default"
+            if generate_about_credits is False
+            else "is_official_build = false without generate_about_credits = true"
+        )
         lines.append(
             "Chromium chrome://credits: NOT guaranteed to contain full file-level credits in this "
-            "build (is_official_build = false without generate_about_credits = true; Chromium embeds "
-            "sample_credits.html by default)."
+            f"build ({reason}; Chromium embeds sample_credits.html by default)."
         )
     else:
         lines.append(
             "Chromium chrome://credits: generation setting not recorded at packaging time "
-            "(full credits are generated only when is_official_build = true or generate_about_credits = true)."
+            "(full credits are generated only when generate_about_credits = true, or when "
+            "is_official_build = true and generate_about_credits is not set to false)."
         )
 
     return "\n".join(lines) + "\n"
@@ -352,8 +486,9 @@ def render(platform, root=ROOT, *, bundled_xray=False):
             "License version 2.1 or later. Developer-only component builds (is_component_build = true) link\n"
             "FFmpeg as a separate shared library instead of statically into the main binary.\n"
             "Full file-level notices (third_party/ffmpeg/CREDITS.chromium) are generated into chrome://credits\n"
-            "only when is_official_build = true or generate_about_credits = true; non-official developer builds\n"
-            "without generate_about_credits = true embed Chromium's sample_credits.html placeholder instead.\n"
+            "only when generate_about_credits = true, or when is_official_build = true and\n"
+            "generate_about_credits is not set to false; builds without generated credits embed Chromium's\n"
+            "sample_credits.html placeholder instead.\n"
             "Upstream FFmpeg source: https://chromium.googlesource.com/chromium/third_party/ffmpeg.git\n"
             "The exact FFmpeg revision is pinned in Chromium's DEPS at apps/browser/CHROMIUM_COMMIT.\n"
             "Corresponding Aegis source and relinking (LGPL v2.1 Section 6): for the exact product repository,\n"
@@ -865,6 +1000,8 @@ def install_macos(
     base = read(root, MAC_OUTPUT)
     if not verified_product and render("macos", root) != base:
         raise ValueError("Stale generated macOS notices at the product revision")
+    if verified_product and not all(marker in base for marker in REQUIRED_MACOS_FFMPEG_MARKERS):
+        raise ValueError("Product checkout macOS notices are missing required FFmpeg LGPL v2.1 disclosures")
     contents = base
     if has_xray:
         runtime_root = root

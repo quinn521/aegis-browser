@@ -181,6 +181,77 @@ if [[ "${AEGIS_ALLOW_DIRTY_IDENTITY:-0}" != "1" ]]; then
   fi
 fi
 
+PACKAGE_SOURCE_REPO="${AEGIS_SOURCE_REPOSITORY:-${GITHUB_REPOSITORY:-}}"
+PACKAGE_SOURCE_COMMIT=""
+PACKAGE_SOURCE_DIRTY="0"
+source_meta="$(BUILD_VERIFICATION="$build_verification" python3 - <<'PYSOURCE'
+import json
+import os
+import re
+
+try:
+    data = json.loads(os.environ.get("BUILD_VERIFICATION", ""))
+except Exception:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+source = data.get("source")
+has_source = isinstance(source, dict) and bool(source)
+root = source.get("root") if isinstance(source, dict) and isinstance(source.get("root"), dict) else {}
+chromium = source.get("chromium") if isinstance(source, dict) and isinstance(source.get("chromium"), dict) else {}
+v8 = source.get("v8") if isinstance(source, dict) and isinstance(source.get("v8"), dict) else {}
+v8_checkout = v8.get("checkout") if isinstance(v8.get("checkout"), dict) else {}
+sha = root.get("sha", "")
+qualification = data.get("qualification")
+dirty = (
+    root.get("dirty") is True
+    or chromium.get("dirty") is True
+    or v8_checkout.get("dirty") is True
+    or (qualification is not None and qualification != "candidate")
+    or (has_source and not (
+        root.get("dirty") is False
+        and chromium.get("dirty") is False
+        and v8_checkout.get("dirty") is False
+    ))
+)
+print(sha if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) else "")
+print("1" if dirty else "0")
+PYSOURCE
+)"
+PACKAGE_SOURCE_COMMIT="$(printf '%s\n' "$source_meta" | sed -n '1p')"
+PACKAGE_SOURCE_DIRTY="$(printf '%s\n' "$source_meta" | sed -n '2p')"
+if [[ "${AEGIS_ALLOW_DIRTY_IDENTITY:-0}" != "1" ]]; then
+  if [[ -z "$PACKAGE_SOURCE_REPO" || -z "$PACKAGE_SOURCE_COMMIT" || "$PACKAGE_SOURCE_DIRTY" == "1" ]]; then
+    echo "Non-diagnostic packaging requires clean root/chromium/v8 checkouts, a 40-hex product commit, and AEGIS_SOURCE_REPOSITORY or GITHUB_REPOSITORY." >&2
+    exit 1
+  fi
+  python3 -B - "$REPO_ROOT" "$PACKAGE_SOURCE_COMMIT" "$PACKAGE_SOURCE_REPO" <<'PYVERIFYREPO'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root / "scripts/licenses"))
+import third_party_notices as notices
+try:
+    notices.verify_checkout_repository(root, sys.argv[2], sys.argv[3])
+except ValueError as error:
+    sys.exit(f"Refusing non-diagnostic package with unverified source repository: {error}")
+PYVERIFYREPO
+elif [[ -n "$PACKAGE_SOURCE_REPO" ]]; then
+  if [[ -z "$PACKAGE_SOURCE_COMMIT" ]] || {
+    [[ "$PACKAGE_SOURCE_DIRTY" == "0" ]] &&
+    ! python3 -B - "$REPO_ROOT" "$PACKAGE_SOURCE_COMMIT" "$PACKAGE_SOURCE_REPO" >/dev/null 2>&1 <<'PYVERIFYREPO'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root / "scripts/licenses"))
+import third_party_notices as notices
+notices.verify_checkout_repository(root, sys.argv[2], sys.argv[3])
+PYVERIFYREPO
+  }; then
+    PACKAGE_SOURCE_REPO=""
+  fi
+fi
+
 mkdir -p "$DIST_ROOT"
 if [[ "$(cd "$DIST_ROOT" && pwd -P)" != "$DIST_ROOT" ]]; then
   echo "DIST_DIR resolved unexpectedly after creation: $DIST_ROOT" >&2
@@ -282,34 +353,13 @@ install_macos_notices() {
       exit 1
       ;;
   esac
-  local source_repo="${AEGIS_SOURCE_REPOSITORY:-${GITHUB_REPOSITORY:-}}"
-  local source_commit="" source_dirty="0" source_meta=""
-  if source_meta="$(BUILD_VERIFICATION="$build_verification" python3 - <<'PYSOURCE'
-import json
-import os
-import re
-
-try:
-    data = json.loads(os.environ.get("BUILD_VERIFICATION", ""))
-except Exception:
-    data = {}
-root = data.get("source", {}).get("root", {}) if isinstance(data, dict) else {}
-sha = root.get("sha", "") if isinstance(root, dict) else ""
-dirty = root.get("dirty") is True if isinstance(root, dict) else False
-print(sha if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) else "")
-print("1" if dirty else "0")
-PYSOURCE
-  )"; then
-    source_commit="$(printf '%s\n' "$source_meta" | sed -n '1p')"
-    source_dirty="$(printf '%s\n' "$source_meta" | sed -n '2p')"
+  if [[ -n "$PACKAGE_SOURCE_REPO" ]]; then
+    notice_args+=(--source-repository "$PACKAGE_SOURCE_REPO")
   fi
-  if [[ -n "$source_repo" ]]; then
-    notice_args+=(--source-repository "$source_repo")
+  if [[ -n "$PACKAGE_SOURCE_COMMIT" ]]; then
+    notice_args+=(--source-commit "$PACKAGE_SOURCE_COMMIT")
   fi
-  if [[ -n "$source_commit" ]]; then
-    notice_args+=(--source-commit "$source_commit")
-  fi
-  if [[ "$source_dirty" == "1" ]]; then
+  if [[ "$PACKAGE_SOURCE_DIRTY" == "1" ]]; then
     notice_args+=(--source-dirty)
   fi
   if [[ "$component" -eq 1 ]]; then

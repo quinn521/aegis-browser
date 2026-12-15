@@ -21,11 +21,13 @@ from third_party_notices import (
     MAC_CORE_DEFAULT_BUILD_REQUIREMENT,
     MAC_CORE_LOCK,
     ROOT as NOTICE_ROOT,
+    checkout_has_github_remote,
     discover_framework_xray_helpers,
     install_macos,
     read as read_notice_input,
     read_gn_bool,
     seal_framework_xray_manifest,
+    verify_checkout_repository,
     verify_framework_xray_codesign,
     verify_framework_xray_helper,
 )
@@ -458,6 +460,26 @@ def app_build_lock(app, environment):
         lock.rmdir()
 
 
+def verify_product_repository(product_root, expected_sha, plan_repository, environment):
+    requested = environment.get('MACOS_PRODUCT_REPOSITORY') or plan_repository
+    require(requested in ALLOWED_REPOSITORIES,
+            'macOS product repository is limited to the fork and upstream repository')
+    try:
+        return verify_checkout_repository(product_root, expected_sha, requested, runner=subprocess.run)
+    except ValueError as error:
+        wrapper_root = Path(__file__).resolve().parents[2].resolve()
+        if (
+            environment.get('GITHUB_ACTIONS') == 'true'
+            and not environment.get('MACOS_PRODUCT_CHECKOUT')
+            and product_root == wrapper_root
+            and expected_sha == environment.get('GITHUB_SHA')
+            and requested == plan_repository
+            and checkout_has_github_remote(product_root, requested, runner=subprocess.run)
+        ):
+            return requested
+        raise DeliveryError(str(error)) from error
+
+
 def package(environment, runner=_run):
     plan = normalize(dict(environment, MACOS_OPERATION='package'))
     plan['keychain'] = environment.get('AEGIS_MACOS_SIGNING_KEYCHAIN', '')
@@ -493,9 +515,9 @@ def package_locked(environment, runner, plan):
     fingerprint = environment.get('AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT') if plan['signing_mode'] == 'developer-id' else None
     provenance_verifier = xray_provenance_verifier(plan, fingerprint)
     product_root = product_checkout(environment)
-    product_repository = environment.get('MACOS_PRODUCT_REPOSITORY') or plan['repository']
-    require(product_repository in ALLOWED_REPOSITORIES,
-            'macOS product repository is limited to the fork and upstream repository')
+    product_repository = verify_product_repository(
+        product_root, identity['source']['root']['sha'], plan['repository'], environment,
+    )
     gn_args_path = app.parent / 'args.gn'
     require(not gn_args_path.is_symlink(), 'App args.gn must not be a symlink')
     if not gn_args_path.exists():
