@@ -144,6 +144,61 @@ test('iOS base64 opening applies all 14 languages to controls and live messages 
   }
 });
 
+function checkTextPage($, current, total, text) {
+  assert.equal($('position').textContent, current + ' / ' + total);
+  assert.equal($('pages').hidden, total === 1);
+  assert.equal($('previous').disabled, current === 1);
+  assert.equal($('next').disabled, current === total);
+  assert.equal($('page').querySelector('pre').textContent, text);
+}
+
+function find($, query) {
+  $('query').value = query;
+  $('find-next').click();
+}
+
+test('a final emoji spanning the first or a later boundary never adds an empty page', t => {
+  const {w, $, jobs} = viewer(t);
+  const first = 'x'.repeat(32767) + '😀';
+  const second = 'y'.repeat(32766) + '😀';
+  for (const parts of [[first], [first, second], [first, second, 'Z']]) {
+    w.AegisFiles.openBytes('pages.txt', [], 'en');
+    jobs.at(-1).reply({result: {kind: 'text', text: parts.join('')}});
+    for (const [i, part] of parts.entries()) {
+      if (i) $('next').click();
+      checkTextPage($, i + 1, parts.length, part);
+    }
+    $('next').click();
+    checkTextPage($, parts.length, parts.length, parts.at(-1));
+    for (let i = parts.length - 2; i >= 0; i--) {
+      $('previous').click();
+      checkTextPage($, i + 1, parts.length, parts[i]);
+    }
+    for (const i of [0, 1, 0]) {
+      find($, '😀');
+      const index = Math.min(i, parts.length - 1);
+      checkTextPage($, index + 1, parts.length, parts[index]);
+      assert.equal($('page').querySelector('mark').textContent, '😀');
+    }
+  }
+});
+
+test('encoding changes reset the page and recompute the final boundary', t => {
+  const {w, $, jobs} = viewer(t);
+  const first = 'x'.repeat(32767) + '😀';
+  w.AegisFiles.openBytes('pages.txt', [], 'en');
+  jobs[0].reply({result: {kind: 'text', text: first + 'Z'}});
+  find($, 'Z');
+  checkTextPage($, 2, 2, 'Z');
+  $('encoding').value = 'utf-8';
+  $('encoding').onchange();
+  assert.equal(jobs[1].input.encoding, 'utf-8');
+  jobs[1].reply({result: {kind: 'text', text: first}});
+  checkTextPage($, 1, 1, first);
+  assert.equal($('query').value, '');
+  assert.equal($('page').querySelector('mark'), null);
+});
+
 test('text pages mark only the visible part of the submitted match and keep selection exact', async t => {
   const {w, $, jobs} = viewer(t);
   const text = 'x'.repeat(32767) + 'ABCDyyyy';
@@ -197,6 +252,103 @@ test('find-next advances and wraps across a page boundary adjusted for a surroga
   assert.equal(page.querySelector('mark').textContent, 'AB');
   $('previous').click();
   assert.equal(page.querySelector('mark'), null);
+});
+
+test('clearing a first-page hit preserves the selected text and restarts find-next', t => {
+  const {w, $, jobs} = viewer(t);
+  const text = 'hit then hit';
+  w.AegisFiles.openBytes('first.txt', [], 'en');
+  jobs[0].reply({result: {kind: 'text', text}});
+  for (const query of ['notfound', '']) {
+    find($, 'hit');
+    const mark = $('page').querySelector('mark');
+    assert.equal(mark.previousSibling.textContent, '');
+    w.getSelection().setBaseAndExtent(mark.firstChild, 1, mark.firstChild, 3);
+    find($, query);
+    checkTextPage($, 1, 1, text);
+    assert.equal($('page').querySelector('mark'), null);
+    assert.equal(w.getSelection().toString(), 'it');
+    assert.equal($('status').textContent, resolve('en').messages.noMatch);
+  }
+});
+
+test('failed and empty searches clear clipped hits without moving the page or selection', async t => {
+  const {w, $, jobs} = viewer(t);
+  const first = 'x'.repeat(32767) + 'A', second = 'BCDyyyy';
+  w.AegisFiles.openBytes('pages.txt', [], 'it');
+  jobs[0].reply({result: {kind: 'text', text: first + second}});
+  for (const query of ['notfound', '']) {
+    find($, 'ABCD');
+    assert.equal($('status').textContent, '');
+    assert.equal($('page').querySelector('mark').textContent, 'A');
+    $('next').click();
+    assert.equal($('page').querySelector('mark').textContent, 'BCD');
+    await $('copy').onclick();
+    find($, query);
+    checkTextPage($, 2, 2, second);
+    assert.equal(w.getSelection().toString(), second);
+    assert.equal($('page').querySelector('mark'), null);
+    assert.equal($('status').textContent, resolve('it').messages.noMatch);
+    $('previous').click();
+    checkTextPage($, 1, 2, first);
+    assert.equal($('page').querySelector('mark'), null);
+    assert.equal($('status').textContent, resolve('it').messages.noMatch);
+  }
+});
+
+test('failed and empty searches clear the cell hit on the selected sheet and grid page', t => {
+  const {w, $, jobs} = viewer(t);
+  w.AegisFiles.openBytes('pages.xlsx', [], 'en');
+  jobs[0].reply({result: {kind: 'sheet', sheets: [
+    {name: 'First', rows: 1, columns: 1, cells: [[0, 0, 'notfound']]},
+    {name: 'Second', rows: 81, columns: 17, cells: [[80, 16, 'target']]},
+  ]}});
+  $('sheet').selectedIndex = 1;
+  $('sheet').onchange();
+  for (const query of ['notfound', '']) {
+    find($, 'target');
+    assert.equal($('page').querySelector('td.match').textContent, 'target');
+    assert.equal($('status').textContent, '');
+    find($, query);
+    assert.equal($('sheet').selectedIndex, 1);
+    assert.equal($('position').textContent, '2 / 2 · From column Q');
+    assert.equal($('previous').disabled, false);
+    assert.equal($('next').disabled, true);
+    assert.equal($('left').disabled, false);
+    assert.equal($('right').disabled, true);
+    assert.equal($('page').textContent, 'RowQ81target');
+    assert.equal($('page').querySelector('.match'), null);
+    assert.equal($('status').textContent, resolve('en').messages.noMatch);
+  }
+});
+
+test('rendered Markdown clears stale hits and source toggles keep exact emoji pages', t => {
+  const {w, $, jobs} = viewer(t);
+  const first = '**hit**' + 'x'.repeat(32761), second = 'y'.repeat(32767) + '😀';
+  const markupBytes = new TextEncoder().encode('<p><strong>hit</strong> then hit</p>');
+  w.AegisFiles.openBytes('pages.md', [], 'en');
+  jobs[0].reply({result: {kind: 'markdown', text: first + second, markupBytes}});
+  for (const query of ['notfound', '']) {
+    for (const selector of ['strong mark', 'p > mark', 'strong mark']) {
+      find($, 'hit');
+      assert.equal($('page').querySelector(selector).textContent, 'hit');
+    }
+    w.getSelection().selectAllChildren($('page').querySelector(query ? 'mark' : 'strong'));
+    find($, query);
+    assert.equal($('page').querySelector('mark'), null);
+    assert.equal($('page').textContent, 'hit then hit');
+    assert.equal(w.getSelection().toString(), 'hit');
+    assert.equal($('status').textContent, resolve('en').messages.noMatch);
+    $('source').click();
+    checkTextPage($, 1, 2, first);
+    find($, '😀');
+    checkTextPage($, 2, 2, second);
+    assert.equal($('page').querySelector('mark').textContent, '😀');
+    $('source').click();
+    assert.equal($('pages').hidden, true);
+    assert.equal($('page').querySelector('mark'), null);
+    assert.equal($('page').textContent, 'hit then hit');
+  }
 });
 
 test('sheet names, cells, markup and source stay verbatim while reader annotations change', t => {

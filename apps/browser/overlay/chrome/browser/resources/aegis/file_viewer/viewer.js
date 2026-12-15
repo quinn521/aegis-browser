@@ -95,11 +95,18 @@
     $('page').replaceChildren(sheet.cells.length ? table : element('p', ui.empty));
     pages(rowPage, Math.max(1, Math.ceil(sheet.rows / rowCount)), colPage, Math.max(1, Math.ceil(sheet.columns / columnCount)));
   }
+  function textBoundary(page) {
+    const offset = Math.min(result.text.length, page * pageSize);
+    return offset && /[\uDC00-\uDFFF]/.test(result.text.charAt(offset)) ? offset + 1 : offset;
+  }
+  function textPage(index) {
+    const page = Math.floor(index / pageSize);
+    // A low surrogate at the nominal boundary belongs to the preceding page.
+    return index < textBoundary(page) ? page - 1 : page;
+  }
   function showText() {
     const text = result.text;
-    let start = rowPage * pageSize, end = Math.min(text.length, start + pageSize);
-    if (start && /[\uDC00-\uDFFF]/.test(text.charAt(start))) start++;
-    if (end < text.length && /[\uDC00-\uDFFF]/.test(text.charAt(end))) end++;
+    const start = textBoundary(rowPage), end = textBoundary(rowPage + 1);
     const pre = element('pre');
     if (typeof match === 'number' && match < end && match + lastQuery.length > start) {
       const markStart = Math.max(start, match);
@@ -107,7 +114,7 @@
       pre.append(text.slice(start, markStart), element('mark', text.slice(markStart, markEnd)), text.slice(markEnd, end));
     } else pre.textContent = text.slice(start, end);
     $('page').replaceChildren(pre);
-    pages(rowPage, Math.max(1, Math.ceil(text.length / pageSize)), 0, 1);
+    pages(rowPage, text.length ? textPage(text.length - 1) + 1 : 1, 0, 1);
   }
   const allowedTags = ['p', 'div', 'span', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li',
     'table', 'tbody', 'thead', 'tr', 'td', 'th', 'strong', 'em', 'b', 'i', 'u', 's', 'del', 'sup', 'sub',
@@ -117,12 +124,15 @@
         !/^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/=]+$/i.test(attr.attrValue))) attr.keepAttr = false;
     if (['colspan', 'rowspan'].includes(attr.attrName) && !/^[1-9]\d{0,2}$/.test(attr.attrValue)) attr.keepAttr = false;
   });
+  function showArticle(fragment) {
+    const article = element('article'); article.append(fragment); $('page').replaceChildren(article);
+    setHidden('pages', true);
+  }
   function draw() {
     if (!result) return;
     if (result.kind === 'sheet') return showGrid();
     if (plain()) return showText();
-    const article = element('article'); article.append(result.fragment.cloneNode(true)); $('page').replaceChildren(article);
-    setHidden('pages', true);
+    showArticle(result.fragment.cloneNode(true));
   }
   function receive(value) {
     stop();
@@ -200,10 +210,29 @@
     if (blobWorker) URL.revokeObjectURL(blobWorker);
     blobWorker = URL.createObjectURL(new Blob([sourceCode], {type: 'text/javascript'}));
   }
+  function noMatch() {
+    match = null;
+    // Remove only the highlight so the current page and selection stay in place.
+    const hit = $('page').querySelector('mark, td.match');
+    if (hit?.matches('mark')) {
+      const selection = getSelection();
+      const {anchorNode, anchorOffset, focusNode, focusOffset} = selection;
+      const parent = hit.parentNode;
+      const text = hit.firstChild;
+      // Each mark wraps a single text node. Map its two edges to text offsets.
+      const endpoint = (node, offset) => node === hit ? [text, offset ? text.length : 0] : [node, offset];
+      const restore = parent.contains(anchorNode) || parent.contains(focusNode);
+      hit.replaceWith(text);
+      if (restore)
+        selection.setBaseAndExtent(...endpoint(anchorNode, anchorOffset), ...endpoint(focusNode, focusOffset));
+    } else hit?.classList.remove('match');
+    notify(ui.noMatch);
+  }
   function findNext() {
     const query = $('query').value;
-    if (!query || !result) return;
+    if (!result) return;
     if (query !== lastQuery) { match = null; lastQuery = query; }
+    if (!query) return noMatch();
     let found = false;
     if (result.kind === 'sheet') {
       const cells = sheets().cells;
@@ -217,10 +246,10 @@
     } else if (plain()) {
       let index = result.text.indexOf(query, typeof match === 'number' ? match + 1 : 0);
       if (index < 0) index = result.text.indexOf(query);
-      if (index >= 0) { match = index; rowPage = Math.floor(index / pageSize); showText(); found = true; }
+      if (index >= 0) { match = index; rowPage = textPage(index); showText(); found = true; }
     } else {
-      draw();
-      const walker = document.createTreeWalker($('page'), NodeFilter.SHOW_TEXT);
+      const fragment = result.fragment.cloneNode(true);
+      const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_TEXT);
       let count = 0, first = null, chosen = null;
       for (let node; (node = walker.nextNode()) && !chosen;) {
         for (let pos = node.data.indexOf(query); pos >= 0; pos = node.data.indexOf(query, pos + query.length)) {
@@ -234,10 +263,12 @@
         const range = document.createRange();
         range.setStart(hit.node, hit.pos); range.setEnd(hit.node, hit.pos + query.length);
         range.surroundContents(element('mark')); match = hit.count; found = true;
+        showArticle(fragment);
       }
     }
-    if (found) $('page').querySelector('mark, .match')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
-    notify(found ? '' : ui.noMatch);
+    if (!found) return noMatch();
+    $('page').querySelector('mark, .match')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
+    notify('');
   }
   $('find').onsubmit = event => { event.preventDefault(); findNext(); };
   $('encoding').onchange = load;

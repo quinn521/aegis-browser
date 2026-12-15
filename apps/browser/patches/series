@@ -720,3 +720,4 @@
 0720-fix-macos-startup-account-session-restore.patch
 0721-localize-offline-file-reader.patch
 0722-bound-file-reader-search-highlights.patch
+0723-align-text-pagination-and-search-state.patch

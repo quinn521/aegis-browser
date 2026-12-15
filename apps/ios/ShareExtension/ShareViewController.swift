@@ -104,13 +104,16 @@ final class ShareViewController: UIViewController {
             let suggested = provider.suggestedName
             provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { [weak self] url, error in
                 guard let self else { return }
-                guard let url else {
+                guard error == nil, let url, url.isFileURL else {
                     let message = error?.localizedDescription ?? FilePreviewItem.Failure.failed.localizedDescription
                     Task { @MainActor in self.finish(error: NSError(domain: "AegisShare", code: 1, userInfo: [NSLocalizedDescriptionKey: message])) }
                     return
                 }
-                var name = (suggested?.isEmpty == false ? suggested : nil) ?? url.lastPathComponent
-                if (name as NSString).pathExtension.isEmpty, let suffix = type.preferredFilenameExtension { name += "." + suffix }
+                let candidate = (suggested?.isEmpty == false ? suggested : nil) ?? url.lastPathComponent
+                guard let name = FilePreviewItem.documentName(candidate, for: type) else {
+                    Task { @MainActor in self.finish(error: ShareInboxError.invalidEnvelope) }
+                    return
+                }
                 self.stageFile(url, name: name)
             }
         case .link(let type):

@@ -407,3 +407,4 @@
 0406-localize-pdf-pagination-402.patch
 0407-localize-offline-file-reader.patch
 0408-preserve-text-file-previews.patch
+0409-preserve-plain-text-routing-and-download-access.patch
