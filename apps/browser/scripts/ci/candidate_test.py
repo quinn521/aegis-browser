@@ -261,7 +261,7 @@ finally:
 
             def run(command, cwd, log, *_args, **_options):
                 self.assertEqual(cwd, src)
-                if log.name in ('gn.log', 'build.log'):
+                if log.name in ('gn.log', 'android-access-core.log', 'build.log'):
                     self.assertIn(out, command)
                 if log.name == 'build.log':
                     self.assertEqual(command[-2:], ['chrome_public_apk', 'aegis_agent_core_unittests'])
@@ -352,7 +352,7 @@ finally:
                 self.assertEqual(stat.S_IMODE((out / 'args.gn').stat().st_mode), 0o644)
                 self.assertFalse((coordination / 'android-build-counter.json').exists())
                 self.assertEqual([row.args[2].name for row in invoke.call_args_list],
-                                 ['gn.log', 'build.log', 'acceptance.log'])
+                                 ['gn.log', 'android-access-core.log', 'build.log', 'acceptance.log'])
                 result = json.loads((evidence / 'result.json').read_bytes())
                 self.assertEqual(result['status'], 'candidate_validated')
                 self.assertEqual(result['artifactSha256'], ci.sha256(evidence / 'candidate.apk'))
@@ -681,7 +681,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                       'consume_android_number': lambda *a: None}
 
             def invoke(command, cwd, log, disk_path, minimum, **options):
-                if log.name in ('gn.log', 'build.log'):
+                if log.name in ('gn.log', 'android-access-core.log', 'build.log'):
                     self.assertEqual(options['site_fd'], 8)
                 if log.name == 'build.log':
                     self.assertEqual(command[-2:], ['chrome_public_apk', 'aegis_agent_core_unittests'])
@@ -731,8 +731,9 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     lambda job, site, verified, profile: {**verified, 'profile': profile})
                 ci.build('android', evidence)
 
-            self.assertEqual([invocation.args[0][0] for invocation in run.call_args_list[:2]],
-                             [job / 'src/buildtools/linux64/gn', job / 'src/third_party/ninja/ninja'])
+            self.assertEqual([invocation.args[0][0] for invocation in run.call_args_list[:3]],
+                             [job / 'src/buildtools/linux64/gn', '/bin/bash', job / 'src/third_party/ninja/ninja'])
+            self.assertEqual(run.call_args_list[1].args[0][1].name, 'build-android-access-core.sh')
             self.assertEqual(snapshot['create_snapshot'].call_args.kwargs['profile'], 'internal')
             snapshot['verify_private_inputs'].assert_called_once_with(job, site, identity, 'internal')
             inputs = {**identity, 'profile': 'internal'}

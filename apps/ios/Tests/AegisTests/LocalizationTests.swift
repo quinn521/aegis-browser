@@ -20,6 +20,7 @@ final class LocalizationTests: XCTestCase {
         let websiteAccelerationAddedKeys: [String]
         let deviceEnrollmentAddedKeys: [String]
         let siteEnvironmentAddedKeys: [String]
+        let externalAppAddedKeys: [String]
         let filePreviewAddedKeys: [String]
         let identicalEnglishAllowlist: [String: [String: Exception]]
 
@@ -27,7 +28,8 @@ final class LocalizationTests: XCTestCase {
             let addedKeyGroups = [
                 languageSelectorAddedKeys, paidAccessAddedKeys, addressProxyAddedKeys, subscriptionQuotaAddedKeys,
                 locationPrivacyAddedKeys, browserReloadAddedKeys, markdownInputAddedKeys, ocrMarkdownAddedKeys,
-                websiteAccelerationAddedKeys, deviceEnrollmentAddedKeys, siteEnvironmentAddedKeys, filePreviewAddedKeys,
+                websiteAccelerationAddedKeys, deviceEnrollmentAddedKeys, siteEnvironmentAddedKeys,
+                externalAppAddedKeys, filePreviewAddedKeys,
             ]
             return catalogKeyCount + Set(addedKeyGroups.joined()).count
         }

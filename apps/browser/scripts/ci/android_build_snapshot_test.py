@@ -2570,6 +2570,7 @@ class SnapshotTests(unittest.TestCase):
                 (browser / 'args/aegis-android.gn').write_text('is_debug = false\n')
                 original = Path(__file__).resolve().parents[1] / 'build-android.sh'
                 shutil.copyfile(original, scripts / original.name)
+                (scripts / 'build-android-access-core.sh').write_text('echo core >> "$FIXTURE_TRACE"\n')
                 shutil.copyfile(original.with_name('common.sh'), scripts / 'common.sh')
                 (browser / 'CHROMIUM_VERSION').write_text('153.0.0.0\n')
                 depot_tools = root / 'depot tools'
@@ -2616,7 +2617,8 @@ fi
                 args = ('--app-bundle', 'beta') if bundle else ()
                 result = run_build_shell_fixture(scripts / original.name, tools, env, *args)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual((root / 'trace').read_text().splitlines(), ['inputs', 'source', 'gn', 'ninja'])
+                steps = ['core', 'gn'] if bundle else ['gn', 'core']
+                self.assertEqual((root / 'trace').read_text().splitlines(), ['inputs', 'source', *steps, 'ninja'])
                 self.assertEqual((root / 'private-gn-used').read_text().strip(), str(job / 'src/buildtools'))
                 self.assertFalse((root / 'hostile-gn-used').exists())
 
