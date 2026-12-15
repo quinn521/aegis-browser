@@ -50,10 +50,10 @@ def write_generated_files(job):
     return generated
 
 
-def run_build_shell_fixture(script, tools, env, *args):
+def run_build_shell_fixture(script, tools, env, *args, cwd=None):
     # Use fixture stubs and system utilities with a stable locale, without
     # inheriting runner tool wrappers or startup hooks such as BASH_ENV.
-    return subprocess.run(['bash', str(script), *args],
+    return subprocess.run(['bash', str(script), *args], cwd=cwd,
                           env={**env, 'PATH': os.pathsep.join((str(tools), os.defpath)),
                                'LC_ALL': 'C', 'TMPDIR': str(tools.parent)},
                           capture_output=True, encoding='utf-8', errors='backslashreplace')
@@ -2608,8 +2608,9 @@ cat runtime.go ../../ios/EmbeddedCore/bridge/bridge.go > "$2"
 ''')
             go.chmod(0o755)
 
-            def invoke(*options, success=True):
-                result = run_build_shell_fixture(helper, tools, {'HOME': str(root)}, src, out, *options)
+            def invoke(*options, success=True, relative=None):
+                paths = (src, out) if relative is None else ('.', relative)
+                result = run_build_shell_fixture(helper, tools, {'HOME': str(root)}, *paths, *options, cwd=src)
                 self.assertEqual(result.returncode == 0, success, result.stderr)
 
             external = root / 'external'
@@ -2651,6 +2652,23 @@ cat runtime.go ../../ios/EmbeddedCore/bridge/bridge.go > "$2"
             invoke('--cleanup')
             self.assertFalse(stage.exists())
             self.assertTrue(stage.parent.is_dir())
+
+            relative = 'out/Example'
+            invoke('--cleanup', relative=relative)
+            self.assertFalse(stage.exists())
+            invoke('--product', product, commit, relative=relative)
+            self.assertEqual(library.read_text(), 'corebridge$Format:%H$')
+            redirect = out.parent / 'redirect'
+            redirect.symlink_to(external)
+            for invalid in ('out/redirect', 'out/redirect/../Example', 'out/../out/Example', '../Example'):
+                with self.subTest(output=invalid):
+                    invoke(relative=invalid, success=False)
+                    invoke('--cleanup', relative=invalid, success=False)
+                    self.assertTrue(library.is_file())
+                    self.assertFalse(list(external.iterdir()))
+            redirect.unlink()
+            invoke('--cleanup', relative=relative)
+            self.assertFalse(stage.exists())
 
     def test_build_script_selects_snapshot_gn_and_configured_depot_tools(self):
         """Exercise shell command selection; validation/Ninja are fixture stubs."""

@@ -81,6 +81,9 @@ output="$(python3 -ISB - "$product" "$source_dir" "$build_dir" "${1:-}" <<'PY'
 import runpy, sys
 from pathlib import Path
 product, src, build = map(Path, sys.argv[1:4])
+# Anchor at the caller without collapsing ".." across a possible symlink.
+if not build.is_absolute():
+    build = Path.cwd() / build
 if build.parent != src / "out" or build.name in ("..", ".aegis-access-input") or "\n" in build.name:
     raise ValueError("Expected a direct child of Chromium src/out")
 directory = build.parent / ".aegis-access-input" / build.name
