@@ -209,6 +209,24 @@ class LegacyAndroidSiteTests(unittest.TestCase):
                 self.assertFalse(self.lock.exists())
                 metadata.unlink()
 
+    def test_access_input_guard_rejects_mounts_and_foreign_owners(self):
+        stage = self.output.parent / '.aegis-access-input' / self.output.name
+        stage.mkdir(parents=True)
+        library = stage / 'libaegis_android_access_core.so'
+        library.touch()
+
+        def verify():
+            cipd.require_legacy_android_output(self.site, self.source, stage, access_inputs=True)
+
+        verify()
+        for path in (stage.parent, stage, library):
+            with self.subTest(path=path), self.other_owner(path), self.assertRaises(ValueError):
+                verify()
+            with (self.subTest(mount=path), patch.object(cipd.sys, 'platform', 'linux'),
+                  patch.object(cipd, 'linux_mounts', return_value=[(b'0:1', Path('/'), path)]),
+                  patch.object(cipd, 'require_owned_mount'), self.assertRaisesRegex(ValueError, 'Unexpected mount')):
+                verify()
+
     def test_reused_output_validates_graph_and_artifacts(self):
         def verify():
             cipd.require_legacy_android_output(self.site, self.source, self.output)

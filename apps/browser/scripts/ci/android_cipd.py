@@ -1177,7 +1177,10 @@ def open_legacy_android_site_lock(site, source, *, expected_identity, exclusive=
         raise
 
 
-def require_legacy_android_output(site, source, output):
+ANDROID_ACCESS_INPUTS = ('AegisAccessNotices.txt', 'libaegis_android_access_core.so')
+
+
+def require_legacy_android_output(site, source, output, *, access_inputs=False):
     """Check legacy output directories, Ninja graphs and artifacts under the lease."""
     site, source, output = map(Path, (site, source, output))
     parent = source / 'out'
@@ -1187,6 +1190,11 @@ def require_legacy_android_output(site, source, output):
         raise ValueError('Android output must be a physical child of the checkout out directory')
     mounts = list(linux_mounts()) if sys.platform.startswith('linux') else []
     require_sync_solutions(site, [str(output.relative_to(site))], mounts=mounts)
+    if access_inputs:
+        if output.parent != parent / '.aegis-access-input':
+            raise ValueError('Expected an Android Access input directory')
+        if any(target == output.parent or target.is_relative_to(output) for _, _, target in mounts):
+            raise ValueError('Unexpected mount in Android Access inputs')
     require_registered_mount_view(site, output, subtrees=True, mounts=mounts)
     uid = os.geteuid()
     error = 'Untrusted legacy Android output ownership, permissions or file type'
@@ -1207,6 +1215,19 @@ def require_legacy_android_output(site, source, output):
         except FileNotFoundError:
             return
         check_directory(path, entry)
+
+    if access_inputs:
+        # Ninja can hardlink these files into its output. Only replace or unlink
+        # their directory entries, never write through an existing link.
+        for name in ANDROID_ACCESS_INPUTS:
+            path = output / name
+            try:
+                entry = path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(entry.st_mode) or entry.st_uid != uid or entry.st_mode & 0o022:
+                raise ValueError(f'{error}: {path}')
+        return
 
     hardlinks = {}
     pending = [output]

@@ -2806,11 +2806,19 @@ def build(name, evidence, *, mac_upstream=False):
                                                    site_fd=site_fd, supervisor=supervisor)
                         require_android_candidate_paths(out)
                     if name == 'android':
-                        run(['/bin/bash', BROWSER / 'scripts/build-android-access-core.sh', src, out],
-                            src, evidence / 'android-access-core.log', out, minimum,
+                        core_script = evidence / 'build-android-access-core.sh'
+                        replace_file(core_script, _git_blob(
+                            ROOT, f'{product_commit}:apps/browser/scripts/build-android-access-core.sh',
+                            BROWSER / 'scripts/build-android-access-core.sh'))
+                        core = ['/bin/bash', core_script, src, out, '--product', ROOT, product_commit]
+                        run(core, src, evidence / 'android-access-core.log', out, minimum,
                             site_fd=site_fd, supervisor=supervisor)
-                    run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src,
-                        evidence / 'build.log', out, minimum, site_fd=site_fd, supervisor=supervisor)
+                    try:
+                        run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src,
+                            evidence / 'build.log', out, minimum, site_fd=site_fd, supervisor=supervisor)
+                    finally:
+                        if name == 'android' and os.path.lexists(out.parent / '.aegis-access-input'):
+                            subprocess.run([*core, '--cleanup'], cwd=src, check=True, stdin=subprocess.DEVNULL)
                     if name == 'android':
                         require_android_candidate_paths(out)
                         if args_file.read_text(encoding='utf-8') != expected_args:

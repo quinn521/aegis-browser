@@ -227,6 +227,29 @@ if ! grep -q "android" "$CHROMIUM_ROOT/.gclient" 2>/dev/null; then
   exit 1
 fi
 
+android_access_core() {
+  if [[ -n "$product_commit" ]]; then
+    bash -c "$core_script" build-android-access-core.sh "$SRC" "$OUT" --product "$product_top" "$product_commit" "$@" </dev/null
+  else
+    bash "$ROOT_DIR/scripts/build-android-access-core.sh" "$SRC" "$OUT" "$@"
+  fi
+}
+
+cleanup_access_core() {
+  trap - EXIT
+  if [[ -L "$SRC/out/.aegis-access-input" || -e "$SRC/out/.aegis-access-input" ]]; then
+    android_access_core --cleanup
+  fi
+}
+
+stage_access_core() {
+  if [[ -n "$product_commit" ]]; then
+    core_script="$(git --no-replace-objects -C "$product_top" show "${product_commit}:${rel_prefix}scripts/build-android-access-core.sh")"
+  fi
+  android_access_core
+  trap cleanup_access_core EXIT
+}
+
 verify_bundle_source_drivers() {
   if [[ -z "$product_top" ]]; then return 0; fi
   local driver
@@ -288,12 +311,13 @@ if [[ -n "$bundle_profile" ]]; then
   fi
   args="$(printf '%s\n%s' "$args" 'debuggable_apks = false')"
   if [[ "$bundle_profile" != release ]]; then
-    bash "$ROOT_DIR/scripts/build-android-access-core.sh" "$SRC" "$OUT"
+    stage_access_core
   fi
   configure_delivery_ccache
   "$GN" gen "$OUT" --args="$args"
   if (( has_profile_helper )); then aegis_android_verify_gn_args "$OUT" "bundle-$bundle_profile" "$GN"; fi
   autoninja -C "$OUT" chrome_public_bundle
+  if [[ "$bundle_profile" != release ]]; then cleanup_access_core; fi
   if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
     verify_bundle_source_drivers
     if ! python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android >/dev/null ||
@@ -348,9 +372,10 @@ else
 fi
 if (( has_profile_helper )); then aegis_android_verify_gn_args "$OUT" "$selected_profile" "$GN"; fi
 
-bash "$ROOT_DIR/scripts/build-android-access-core.sh" "$SRC" "$OUT"
+stage_access_core
 echo "Building ${apk_targets[*]} at $OUT…"
 autoninja -C "$OUT" "${apk_targets[@]}"
+cleanup_access_core
 if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]] || (( has_profile_helper )); then
   apk_args_match <(printf '%s\n' "$profile_args") "$OUT/args.gn" || {
     echo 'Android APK build args changed or differ from the product template.' >&2

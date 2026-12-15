@@ -733,7 +733,8 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
 
             self.assertEqual([invocation.args[0][0] for invocation in run.call_args_list[:3]],
                              [job / 'src/buildtools/linux64/gn', '/bin/bash', job / 'src/third_party/ninja/ninja'])
-            self.assertEqual(run.call_args_list[1].args[0][1].name, 'build-android-access-core.sh')
+            self.assertEqual(run.call_args_list[1].args[0][1], evidence / 'build-android-access-core.sh')
+            self.assertEqual(run.call_args_list[1].args[0][-3:], ['--product', ci.ROOT, head])
             self.assertEqual(snapshot['create_snapshot'].call_args.kwargs['profile'], 'internal')
             snapshot['verify_private_inputs'].assert_called_once_with(job, site, identity, 'internal')
             inputs = {**identity, 'profile': 'internal'}
@@ -2242,6 +2243,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             ('aarch64', 'import("//internal.gni")\n', 'gn-profile.log', 'aegis_android_internal_access_options = false', None),
             ('x86_64', 'aegis_android_internal_access_options = false\n', 'gn-profile-template.log',
              'Android 基础参数不得开启内部 Access Options', None),
+            ('x86_64', '', 'build.log', 'ninja failed', 'ninja'),
             ('x86_64', '', None, 'Android Git dependencies changed during compilation', 'dependencies'),
             ('x86_64', '', None, 'Android candidate GN arguments changed during compilation', 'args'),
             ('x86_64', '', 'gn-profile-after.log', 'aegis_android_internal_access_options = false', 'effective'),
@@ -2283,7 +2285,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     (ci.BROWSER / 'scripts/ci/android_cipd.py').read_bytes())
                 supervisor_contents = (ci.BROWSER / 'scripts/build_processes.py').read_text()
                 (browser / 'scripts/build_processes.py').write_text('raise SystemExit(99)')
-                (browser / 'scripts/build-android-access-core.sh').write_text('touch "$2/core-built"\n')
+                (browser / 'scripts/build-android-access-core.sh').write_text('exit 97\n')
                 verifier = ci.BROWSER / 'scripts/android-build-profile.sh'
                 verifier_contents = verifier.read_bytes()
                 (browser / 'scripts' / verifier.name).write_text('echo changed-helper >&2; exit 99\n')
@@ -2309,6 +2311,9 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                               '[ "$5" = --json ] && [ "$6" = -q ] &&\n'
                               'cat effective-args.json\n')
                 ninja_script = '#!/bin/sh\ntouch ninja-invoked\n'
+                ninja_script += 'ln "$2/../.aegis-access-input/${2##*/}/input" "$2/copy" || exit 98\n'
+                if drift == 'ninja':
+                    ninja_script += 'echo "ninja failed"; exit 42\n'
                 if drift == 'stale':
                     ninja_script += 'test ! -e "$2/obj/browser.dex" || exit 91\n'
                 if drift == 'args':
@@ -2340,6 +2345,18 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                         return template.encode()
                     if args == ('show', f'{commit}:apps/browser/scripts/build_processes.py'):
                         return supervisor_contents
+                    if args == ('show', f'{commit}:apps/browser/scripts/build-android-access-core.sh'):
+                        self.assertEqual(source_path, ci.ROOT)
+                        self.assertTrue(binary)
+                        return b'''set -eu
+stage="$1/out/.aegis-access-input/${2##*/}"
+if [ "${6:-}" = --cleanup ]; then
+  unlink "$stage/input"
+else
+  mkdir -p "$stage"
+  touch "$stage/input" "$2/core-built"
+fi
+'''
                     if args == ('show', f'{commit}:apps/browser/scripts/android-build-profile.sh'):
                         self.assertEqual(source_path, ci.ROOT)
                         self.assertTrue(binary)
@@ -2379,6 +2396,8 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 self.assertEqual((evidence / verifier.name).read_bytes(), verifier_contents)
                 if (source / 'generated-args.gn').exists():
                     self.assertNotIn('android_static_analysis', (source / 'generated-args.gn').read_text())
+                if compile_apk:
+                    self.assertEqual((output / 'copy').stat().st_nlink, 1)
                 self.assertEqual((output / 'core-built').exists(), compile_apk)
                 self.assertEqual((source / 'ninja-invoked').exists(), compile_apk)
                 if log:

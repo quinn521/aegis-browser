@@ -48,6 +48,17 @@ test('selected jobs must succeed and a skipped job is valid only for an unselect
   assert.deepEqual(checkPlatformResults([], {...needs, android: {result: 'skipped'}, windows: {result: 'skipped'}}).required, []);
 });
 
+test('Android installs the module toolchain for local Go tests and linking', () => {
+  const {jobs: {android}} = YAML.parse(readFileSync('.github/workflows/platform-gate.yml', 'utf8'));
+  const setup = android.steps.find(step => step.uses?.startsWith('actions/setup-go@'));
+  assert.deepEqual(setup.with, {
+    'go-version-file': 'apps/browser/access-android-core/go.mod',
+    'cache-dependency-path': 'apps/browser/access-android-core/go.sum',
+  });
+  const core = android.steps.filter(step => step['working-directory'] === 'apps/browser/access-android-core');
+  assert.deepEqual(core.map(step => step.env.GOTOOLCHAIN), ['local', 'local']);
+});
+
 test('the observational check is separate from quality and always summarizes its own five jobs', () => {
   const workflow = YAML.parse(readFileSync('.github/workflows/platform-gate.yml', 'utf8'));
   assert.deepEqual(Object.keys(workflow.on).sort(), ['pull_request', 'push']);
