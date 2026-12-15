@@ -70,6 +70,59 @@ final class BrowserPreferenceMergeTests: XCTestCase {
 
 @MainActor
 final class SiteEnvironmentDateTests: XCTestCase {
+    func testSiteDefaultsPreserveNativeLocaleFormattingAndOptionAccess() throws {
+        for zone in ["", "America/New_York"] {
+            let context = try XCTUnwrap(JSContext())
+            let environment = SiteEnvironment(language: "fr", timeZone: zone)
+            assertScript(context, """
+            globalThis.location = {origin: "https://example.test"};
+            globalThis.Navigator = function Navigator() {};
+            const date = new Date("2026-07-01T01:02:03.456Z");
+            const methods = ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"];
+            const outcome = (call) => {
+              try { return call(); } catch (error) { return error.name; }
+            };
+            const snapshot = (locale, zone) => {
+              const reads = [];
+              const inherited = Object.create({
+                get weekday() { reads.push("weekday"); return "long"; },
+                get timeZone() { reads.push("timeZone"); return "UTC"; }
+              });
+              Object.defineProperty(inherited, "unused", {
+                enumerable: true, get() { throw new Error("unrelated getter"); }
+              });
+              Object.freeze(inherited);
+              const frozen = Object.freeze({fractionalSecondDigits: 3, timeZone: zone});
+              const poison = {get timeZone() { throw new Error("early option read"); }};
+              const defaults = zone === undefined ? undefined : {timeZone: zone};
+              return {
+                weekday: date.toLocaleDateString("en-US", {weekday: "long", timeZone: "UTC"}),
+                defaults: methods.map(method => date[method](locale, defaults)),
+                fraction: date.toLocaleTimeString(locale, frozen),
+                inherited: date.toLocaleDateString(locale, inherited),
+                intl: new Intl.DateTimeFormat(locale, inherited).format(date),
+                intlDefaults: new Intl.DateTimeFormat(locale, defaults).format(date),
+                reads,
+                invalidZone: outcome(() => date.toLocaleString(locale, {timeZone: ""})),
+                invalidIntlZone: outcome(() => new Intl.DateTimeFormat(locale, {timeZone: ""})),
+                invalidDates: methods.map(method => new Date(NaN)[method](undefined, poison)),
+                invalidReceivers: methods.map(method =>
+                  outcome(() => Date.prototype[method].call({}, undefined, poison)))
+              };
+            };
+            const expected = snapshot("fr", "\(zone)" || undefined);
+            \(environment.pageScript(origin: "https://example.test"))
+            const actual = snapshot(undefined, undefined);
+            for (const key of Object.keys(expected)) {
+              if (JSON.stringify(actual[key]) !== JSON.stringify(expected[key])) {
+                throw new Error(key + " changed with site zone '\(zone)'");
+              }
+            }
+            true;
+            """)
+        }
+    }
+
     func testLegacyInvalidLanguageKeepsNativeLocaleAndSiteTimeZone() throws {
         let context = try XCTUnwrap(JSContext())
         let environment = SiteEnvironment(language: "de-1996-1996", timeZone: "America/New_York")

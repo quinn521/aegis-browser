@@ -364,10 +364,21 @@ extension SiteEnvironment {
             const asUTC = Date.UTC(local.year, local.month, local.day, local.hour, local.minute, local.second);
             return Math.round((timestamp - asUTC) / 60000);
           };
+          const siteOptions = (options) => {
+            if (!tz || options === null) return options;
+            if (options === undefined) return {__proto__: null, timeZone: tz};
+            // Read only what native formatting requests. A separate target also permits
+            // defaulting a frozen timeZone property whose value is undefined.
+            const source = Object(options);
+            return new Proxy(Object.create(null), {
+              get(_, key) {
+                const value = source[key];
+                return key === "timeZone" && value === undefined ? tz : value;
+              }
+            });
+          };
           const wrapped = function(locales, options) {
-            const next = Object.assign({}, options);
-            if (!next.timeZone) next.timeZone = tz;
-            return new OriginalFormat(locales === undefined ? lang : locales, next);
+            return new OriginalFormat(locales === undefined ? lang : locales, siteOptions(options));
           };
           wrapped.prototype = OriginalFormat.prototype;
           wrapped.supportedLocalesOf = OriginalFormat.supportedLocalesOf.bind(OriginalFormat);
@@ -389,23 +400,13 @@ extension SiteEnvironment {
             Date.prototype.getSeconds = localGetter((timestamp) => readParts(timestamp).second);
             Date.prototype.getTimezoneOffset = localGetter(zoneOffset);
           }
-          const formatInCity = (kind, original) => function(locales, options) {
-            const timestamp = timeValue(this);
-            if (Number.isNaN(timestamp)) return original.call(this, locales, options);
-            const next = Object.assign({}, options);
-            if (!next.timeZone) next.timeZone = tz;
-            const hasFields = next.year || next.month || next.day || next.hour || next.minute
-              || next.second || next.dateStyle || next.timeStyle;
-            if (!hasFields) {
-              if (kind !== "time") next.dateStyle = "short";
-              if (kind !== "date") next.timeStyle = "medium";
-            }
-            return new OriginalFormat(locales === undefined ? lang : locales, next).format(timestamp);
+          const formatInCity = (original) => function(locales, options) {
+            return original.call(this, locales === undefined ? lang : locales, siteOptions(options));
           };
           if (tz || lang) {
-            Date.prototype.toLocaleString = formatInCity("both", Date.prototype.toLocaleString);
-            Date.prototype.toLocaleDateString = formatInCity("date", Date.prototype.toLocaleDateString);
-            Date.prototype.toLocaleTimeString = formatInCity("time", Date.prototype.toLocaleTimeString);
+            Date.prototype.toLocaleString = formatInCity(Date.prototype.toLocaleString);
+            Date.prototype.toLocaleDateString = formatInCity(Date.prototype.toLocaleDateString);
+            Date.prototype.toLocaleTimeString = formatInCity(Date.prototype.toLocaleTimeString);
           }
           const report = (success) => success({
             coords: {latitude: \(latitude ?? 0), longitude: \(longitude ?? 0), accuracy: 50,
