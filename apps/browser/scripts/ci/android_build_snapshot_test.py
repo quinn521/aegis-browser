@@ -2574,7 +2574,7 @@ class SnapshotTests(unittest.TestCase):
             inputs = {
                 'apps/browser/access-android-core/go.mod': 'go 1.27.4',
                 'apps/browser/access-android-core/runtime.go': 'core',
-                'apps/ios/EmbeddedCore/bridge/bridge.go': 'bridge',
+                'apps/ios/EmbeddedCore/bridge/bridge.go': 'bridge$Format:%H$',
                 'scripts/licenses/access-core/license': 'notice',
                 'scripts/licenses/geosite/license': 'geosite',
                 'scripts/licenses/third_party_notices.py':
@@ -2587,6 +2587,10 @@ class SnapshotTests(unittest.TestCase):
                 path.write_text(content)
             snapshot_git(product, 'init', '-q')
             commit = self.cli_commit(product, 'Access inputs')
+            (product / '.git/info').mkdir(exist_ok=True)
+            (product / '.git/info/attributes').write_text(
+                'apps/browser/access-android-core/runtime.go export-ignore\n'
+                'apps/ios/EmbeddedCore/bridge/bridge.go export-subst\n')
             snapshot_git(product, 'update-index', '--skip-worktree', '--', *inputs)
             for name in inputs:
                 (product / name).write_text('changed')
@@ -2619,6 +2623,7 @@ cat runtime.go ../../ios/EmbeddedCore/bridge/bridge.go > "$2"
                 redirect.symlink_to(external)
                 invoke(success=False)
                 invoke(*cleanup, success=False)
+                invoke("--cleanup", success=False)
                 self.assertTrue(redirect.is_symlink())
                 self.assertFalse(list(external.iterdir()))
                 redirect.unlink()
@@ -2632,7 +2637,7 @@ cat runtime.go ../../ios/EmbeddedCore/bridge/bridge.go > "$2"
             clang.parent.mkdir(parents=True)
             clang.touch(mode=0o755)
             invoke('--ndk', ndk)
-            self.assertEqual(library.read_text(), 'corebridge')
+            self.assertEqual(library.read_text(), 'corebridge$Format:%H$')
             self.assertEqual(notices.read_text(), 'notice geosite\n')
             os.link(library, out / 'copy')
             invoke('--product', product, commit)
@@ -2640,10 +2645,10 @@ cat runtime.go ../../ios/EmbeddedCore/bridge/bridge.go > "$2"
             invoke(*cleanup)
             self.assertEqual(list(stage.iterdir()), [stage / 'keep'])
             self.assertEqual((out / 'second-copy').stat().st_nlink, 1)
-            self.assertEqual((out / 'copy').read_text(), 'corebridge')
+            self.assertEqual((out / 'copy').read_text(), 'corebridge$Format:%H$')
             (stage / 'keep').unlink()
             invoke('--product', product, commit)
-            invoke(*cleanup)
+            invoke('--cleanup')
             self.assertFalse(stage.exists())
             self.assertTrue(stage.parent.is_dir())
 

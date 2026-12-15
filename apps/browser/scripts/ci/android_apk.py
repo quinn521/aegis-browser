@@ -11,7 +11,7 @@ import tempfile
 from android_cipd import (
     android_build_uses_private_inputs, check_site_lock, installed_regular_file,
     open_legacy_android_site_lock, read_android_site_config, require_legacy_android_output,
-    require_sync_solutions, site_lock_mode, stream_digest,
+    require_sync_solutions, retire_android_access_inputs, site_lock_mode, stream_digest,
 )
 
 
@@ -169,6 +169,8 @@ def main():
     else:
         check_site_lock(source.parent, 8)
     if args.operation in ('begin', 'seal'):
+        if args.operation == 'begin':
+            retire_android_access_inputs(source.parent, source, output)
         verify_output_paths(source, output)
     elif args.operation == 'status':
         if not os.path.lexists(path):

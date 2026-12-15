@@ -2640,11 +2640,12 @@ def build(name, evidence, *, mac_upstream=False):
                 if name == 'android':
                     from android_cipd import (
                         android_build_uses_private_inputs, require_legacy_android_output,
-                        require_sync_solutions, trusted_build_directory,
+                        require_sync_solutions, retire_android_access_inputs, trusted_build_directory,
                     )
                     private_inputs = android_build_uses_private_inputs(site, src, descriptor=site_fd,
                                                                        expected_identity=expected_identity)
                     if not private_inputs:
+                        retire_android_access_inputs(site, src, out)
                         require_legacy_android_output(site, src, out)
                         counter = tracking / 'build-number.json'
                         require_sync_solutions(site, [], files=[('src', counter.relative_to(src).as_posix())])

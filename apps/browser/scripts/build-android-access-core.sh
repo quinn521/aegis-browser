@@ -3,9 +3,9 @@
 set -euo pipefail
 
 case "$#:${3:-}:${6:-}" in
-  2::|4:--ndk:|5:--product:|6:--product:--cleanup) ;;
+  2::|3:--cleanup:|4:--ndk:|5:--product:|6:--product:--cleanup) ;;
   *)
-    echo '用法：build-android-access-core.sh <Chromium src> <GN 输出目录> [--ndk <完整 Android NDK>]' >&2
+    echo '用法：build-android-access-core.sh <Chromium src> <GN 输出目录> [--ndk <完整 Android NDK> | --cleanup]' >&2
     exit 2
     ;;
 esac
@@ -31,20 +31,51 @@ if [[ ${1:-} != --cleanup ]]; then
 fi
 product="$(mktemp -d "${TMPDIR:-/tmp}/aegis-access.XXXXXXXX")"
 trap 'rm -rf -- "$product"' EXIT
-git --no-replace-objects -C "$product_root" archive "$commit" -- "${inputs[@]}" |
-  python3 -ISB -c '
-import pathlib, sys, tarfile
-root = pathlib.Path(sys.argv[1])
-with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
-    for item in archive:
-        path = root / item.name
-        if not path.is_relative_to(root) or ".." in path.parts or not (item.isdir() or item.isfile()):
-            raise ValueError("Unsafe Android Access archive member")
-        if item.isfile():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("xb") as output:
-                output.write(archive.extractfile(item).read())
-' "$product"
+python3 -ISB - "$product_root" "$commit" "$product" "${inputs[@]}" <<'PY'
+import io
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+repo, commit, destination, *selected = sys.argv[1:]
+git = ["git", "--no-replace-objects", "-C", repo]
+tree = subprocess.check_output([*git, "ls-tree", "-rz", "--full-tree", commit, "--", *selected])
+if not tree.endswith(b"\0"):
+    raise ValueError("Missing or truncated Android Access tree")
+entries = []
+missing = set(selected)
+for record in tree[:-1].split(b"\0"):
+    header, raw = record.split(b"\t", 1)
+    match = re.fullmatch(rb"(100644|100755) blob ([0-9a-f]{40})", header)
+    name = raw.decode("utf-8")
+    selection = next((item for item in selected if name == item or name.startswith(item + "/")), None)
+    if (not match or not selection or "\\" in name
+            or any(part in ("", ".", "..", ".git") for part in name.split("/"))):
+        raise ValueError(f"Unsafe Android Access tree entry: {record!r}")
+    missing.discard(selection)
+    entries.append((Path(destination) / name, *match.groups()))
+if missing:
+    raise ValueError(f"Missing Android Access inputs: {sorted(missing)}")
+
+requests = b"".join(oid + b"\n" for _, _, oid in entries)
+objects = io.BytesIO(subprocess.check_output([*git, "cat-file", "--batch"], input=requests))
+for path, mode, oid in entries:
+    header = re.fullmatch(oid + rb" blob ([0-9]+)\n", objects.readline())
+    if not header:
+        raise ValueError(f"Unexpected Android Access object for {path}")
+    size = int(header[1])
+    data = objects.read(size)
+    if len(data) != size or objects.read(1) != b"\n":
+        raise ValueError(f"Truncated Android Access object for {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as output:
+        output.write(data)
+    if mode == b"100755":
+        path.chmod(0o755)
+if objects.read(1):
+    raise ValueError("Trailing Android Access object data")
+PY
 
 output="$(python3 -ISB - "$product" "$source_dir" "$build_dir" "${1:-}" <<'PY'
 import runpy, sys
@@ -54,17 +85,10 @@ if build.parent != src / "out" or build.name in ("..", ".aegis-access-input") or
     raise ValueError("Expected a direct child of Chromium src/out")
 directory = build.parent / ".aegis-access-input" / build.name
 guard = runpy.run_path(str(product / "apps/browser/scripts/ci/android_cipd.py"))
-guard["require_legacy_android_output"](src.parent, src, directory, access_inputs=True)
 if sys.argv[4] == "--cleanup":
-    import errno
-    for name in guard["ANDROID_ACCESS_INPUTS"]:
-        (directory / name).unlink(missing_ok=True)
-    try:
-        directory.rmdir()
-    except OSError as error:
-        if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
-            raise
+    guard["retire_android_access_inputs"](src.parent, src, build)
 else:
+    guard["require_legacy_android_output"](src.parent, src, directory, access_inputs=True)
     if build.is_symlink():
         raise ValueError("Expected a physical GN output")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)

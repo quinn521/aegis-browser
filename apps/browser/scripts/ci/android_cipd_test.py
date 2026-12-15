@@ -209,6 +209,27 @@ class LegacyAndroidSiteTests(unittest.TestCase):
                 self.assertFalse(self.lock.exists())
                 metadata.unlink()
 
+    def test_apk_begin_retires_stale_ninja_input_before_output_check(self):
+        import android_apk
+
+        self.make_output()
+        stage = self.output.parent / '.aegis-access-input' / self.output.name
+        stage.mkdir(parents=True)
+        library = stage / 'libaegis_android_access_core.so'
+        library.write_bytes(b'previous build')
+        copy = self.output / 'copy'
+        os.link(library, copy)
+        with self.assertRaisesRegex(ValueError, 'hardlinks'):
+            android_apk.verify_output_paths(self.source, self.output)
+        argv = ['android_apk.py', 'begin', str(self.source), str(self.output)]
+        with (patch.object(sys, 'argv', argv), patch.object(android_apk, 'check_site_lock'),
+              patch.object(android_apk, 'site_lock_mode', return_value='exclusive'),
+              patch.object(android_apk, 'source_identity', return_value={})):
+            android_apk.main()
+        self.assertFalse(stage.exists())
+        self.assertEqual(copy.stat().st_nlink, 1)
+        self.assertEqual(copy.read_bytes(), b'previous build')
+
     def test_access_input_guard_rejects_mounts_and_foreign_owners(self):
         stage = self.output.parent / '.aegis-access-input' / self.output.name
         stage.mkdir(parents=True)

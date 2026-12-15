@@ -1180,6 +1180,26 @@ def open_legacy_android_site_lock(site, source, *, expected_identity, exclusive=
 ANDROID_ACCESS_INPUTS = ('AegisAccessNotices.txt', 'libaegis_android_access_core.so')
 
 
+def retire_android_access_inputs(site, source, output):
+    """Remove only known Ninja inputs while the caller has exclusive use."""
+    parent = source / 'out'
+    if output.parent != parent or output.name in ('..', '.aegis-access-input'):
+        raise ValueError('Expected a direct Android output under src/out')
+    directory = parent / '.aegis-access-input' / output.name
+    require_legacy_android_output(site, source, directory, access_inputs=True)
+    if output.is_symlink():
+        raise ValueError('Expected a physical GN output')
+    if not directory.exists():
+        return
+    for name in ANDROID_ACCESS_INPUTS:
+        (directory / name).unlink(missing_ok=True)
+    try:
+        directory.rmdir()
+    except OSError as error:
+        if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+            raise
+
+
 def require_legacy_android_output(site, source, output, *, access_inputs=False):
     """Check legacy output directories, Ninja graphs and artifacts under the lease."""
     site, source, output = map(Path, (site, source, output))
