@@ -749,21 +749,17 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
         # a future upstream media merge cannot leave stale codec claims behind.
         for profile in ("aegis.gn", "aegis-release.gn", "aegis-windows.gn", "aegis-android.gn"):
             path = notices.ROOT / "apps/browser/args" / profile
-            text = path.read_text(encoding="utf-8")
-            branding_values = [
-                match.group(1)
-                for line in text.splitlines()
-                if (match := re.fullmatch(r'ffmpeg_branding\s*=\s*"([^"]+)"', line.split("#", 1)[0].strip()))
-            ]
             with self.subTest(profile=profile):
-                self.assertIs(notices.read_gn_bool(path, "proprietary_codecs"), False)
-                self.assertEqual(branding_values, ["Chromium"])
+                self.assertIs(notices.read_gn_bool_state(path, "proprietary_codecs"), False)
+                self.assertEqual(notices.read_gn_string_state(path, "ffmpeg_branding"), ("value", "Chromium"))
 
     @staticmethod
     def _make_source_binding(checkout_root, commit_sha, repository="quinn521/aegis-browser"):
         resolved = Path(checkout_root).resolve()
 
         def fake_runner(command, **_kwargs):
+            if "--show-toplevel" in command:
+                return subprocess.CompletedProcess(command, 0, str(resolved) + "\n", "")
             if "rev-parse" in command:
                 return subprocess.CompletedProcess(command, 0, commit_sha + "\n", "")
             if "remote.origin.url" in command:
@@ -952,6 +948,15 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             self.assertIn("shared component library (is_component_ffmpeg = true", cf_prov)
             self.assertNotIn("statically linked in Chromium's non-component", cf_prov)
 
+            static_ffmpeg_gn = root / "static-ffmpeg.gn"
+            static_ffmpeg_gn.write_text("is_component_build = true\nis_component_ffmpeg = false\n", encoding="utf-8")
+            static_ffmpeg_app = root / "AegisStaticFfmpeg.app"
+            static_ffmpeg_app.mkdir()
+            notices.main(["install-macos", "--gn-args", str(static_ffmpeg_gn), str(static_ffmpeg_app)])
+            sf_prov = (static_ffmpeg_app / "Contents/Resources/AegisThirdPartyNotices.txt").read_text("utf-8").split(provenance_header, 1)[1]
+            self.assertIn("static library target (is_component_ffmpeg = false explicitly overrides", sf_prov)
+            self.assertNotIn("separate shared library", sf_prov)
+
             # read_gn_bool_state must distinguish 'unset' from 'unknown'.
             unset_gn = root / "unset.gn"
             unset_gn.write_text("is_official_build = true\n", encoding="utf-8")
@@ -993,6 +998,20 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
             notices.main(["install-macos", "--non-component-build", "--gn-args", str(multiline_false_gn), str(multiline_app)])
             ml_prov = (multiline_app / "Contents/Resources/AegisThirdPartyNotices.txt").read_text("utf-8").split(provenance_header, 1)[1]
             self.assertIn("NOT guaranteed to contain full file-level credits", ml_prov)
+
+            # read_gn_string_state must catch conditional, multiline, interpolated, and duplicate overrides.
+            for label, body, expected_state in (
+                ("str-cond", 'ffmpeg_branding = "Chromium"\nif (true) { ffmpeg_branding = "Chrome" }\n', ("unknown", None)),
+                ("str-concat", 'ffmpeg_branding = "Chrom"\n  + "ium"\n', ("unknown", None)),
+                ("str-interp", 'ffmpeg_branding = "$branding"\n', ("unknown", None)),
+                ("str-dup", 'ffmpeg_branding = "Chromium"\nffmpeg_branding = "Chrome"\n', ("unknown", None)),
+                ("str-unset", "is_official_build = true\n", ("unset", None)),
+                ("str-multiline", 'ffmpeg_branding\n  = "Chromium"\n', ("value", "Chromium")),
+            ):
+                gn_file = root / f"{label}.gn"
+                gn_file.write_text(body, encoding="utf-8")
+                with self.subTest(gn_str_case=label):
+                    self.assertEqual(notices.read_gn_string_state(gn_file, "ffmpeg_branding"), expected_state)
 
             # read_local_origin_repository must ignore external GIT_CONFIG_PARAMETERS insteadOf rewrites.
             git_repo = root / "git-repo"
@@ -1057,6 +1076,16 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 notices.render_macos_provenance(source_binding=real_binding)
             with self.assertRaisesRegex(ValueError, "Checkout HEAD does not match"):
                 notices.install_macos(dirty_cli_app, git_repo, source_binding=real_binding)
+
+            # A subdirectory inside a Git repository must not inherit the parent worktree's binding.
+            head2 = subprocess.check_output(["git", "-C", str(git_repo), "rev-parse", "HEAD"], text=True).strip()
+            subdir = git_repo / ".ignored-copy"
+            subdir.mkdir()
+            subdir_env = dict(real_gha_env, GITHUB_SHA=head2)
+            with self.assertRaisesRegex(ValueError, "top-level directory"):
+                notices.verify_github_actions_checkout_repository(
+                    subdir, head2, "quinn521/aegis-browser", subdir_env, expected_root=subdir,
+                )
 
 
 if __name__ == "__main__":

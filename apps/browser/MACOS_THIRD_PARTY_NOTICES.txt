@@ -343,11 +343,12 @@ FFmpeg (Chromium media library) — LGPL-2.1-or-later
 Source file: scripts/licenses/media/ffmpeg-lgpl-2.1.txt
 
 In verified non-component macOS release builds (is_component_build = false), Chromium statically
-links its fork of FFmpeg for open-format media (for example Opus, Vorbis, FLAC), configured with
+links its fork of FFmpeg by default (unless overridden by is_component_ffmpeg = true) for
+open-format media (for example Opus, Vorbis, FLAC), configured with
 proprietary_codecs = false and ffmpeg_branding = "Chromium" — without GPL, non-free, or LGPL-3
 options (CONFIG_GPL=0, CONFIG_NONFREE=0, CONFIG_VERSION3=0) — under the GNU Lesser General Public
 License version 2.1 or later. Developer-only component builds (is_component_build = true) link
-FFmpeg as a separate shared library instead of statically into the main binary.
+FFmpeg as a separate shared library by default unless overridden by is_component_ffmpeg = false.
 Full file-level notices (third_party/ffmpeg/CREDITS.chromium) are generated into chrome://credits
 only when generate_about_credits = true, or when is_official_build = true and
 generate_about_credits is not set to false; builds without generated credits embed Chromium's

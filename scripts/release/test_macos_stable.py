@@ -36,6 +36,8 @@ def make_binding(checkout_root, sha, repo, _env=None, **_kw):
     resolved = Path(checkout_root).resolve()
 
     def fake_runner(command, **_kwargs):
+        if '--show-toplevel' in command:
+            return subprocess.CompletedProcess(command, 0, str(resolved) + '\n', '')
         if 'rev-parse' in command:
             return subprocess.CompletedProcess(command, 0, sha + '\n', '')
         if 'remote.origin.url' in command:

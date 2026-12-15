@@ -135,8 +135,17 @@ def read_local_origin_repository(checkout_root, *, runner=subprocess.run):
 
 
 def _verify_checkout_state(resolved_checkout, commit_sha, repository, *, require_clean=False, runner=subprocess.run):
-    """Verify HEAD, local remote.origin.url, and optionally clean working tree on resolved_checkout."""
+    """Verify worktree root, HEAD, local remote.origin.url, and optional clean status."""
     sanitized_env = _sanitized_git_env()
+    try:
+        toplevel = runner(
+            ["git", "-C", str(resolved_checkout), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=True, timeout=30, env=sanitized_env,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("Failed to read checkout Git worktree top-level directory") from error
+    if not toplevel or Path(toplevel).resolve() != resolved_checkout:
+        raise ValueError("Checkout path must be the Git worktree top-level directory")
     try:
         head_sha = runner(
             ["git", "-C", str(resolved_checkout), "rev-parse", "HEAD"],
@@ -222,46 +231,61 @@ def verify_github_actions_checkout_repository(
 
 
 def _tokenize_gn(text):
-    """Strip # comments and replace quoted strings with empty-string tokens, or return None."""
+    """Strip # comments and replace quoted strings with '\"\"' tokens, returning (tokens, string_values) or None."""
     cleaned_lines = []
+    captured = []
     for line in text.splitlines():
         out = []
         in_string = False
         escaped = False
+        buf = []
+        has_interpolation = False
         for ch in line:
             if in_string:
                 if escaped:
+                    buf.append(ch)
                     escaped = False
                 elif ch == "\\":
                     escaped = True
                 elif ch == '"':
                     in_string = False
+                    captured.append(None if has_interpolation else "".join(buf))
+                else:
+                    if ch == "$":
+                        has_interpolation = True
+                    buf.append(ch)
                 continue
             if ch == "#":
                 break
             if ch == '"':
                 in_string = True
+                buf = []
+                has_interpolation = False
                 out.append(' "" ')
                 continue
             out.append(ch)
         if in_string:
             return None
         cleaned_lines.append("".join(out))
-    return _GN_TOKEN_RE.findall("\n".join(cleaned_lines))
+    tokens = _GN_TOKEN_RE.findall("\n".join(cleaned_lines))
+    str_iter = iter(captured)
+    string_values = [next(str_iter) if tok == '""' else None for tok in tokens]
+    return tokens, string_values
 
 
-def read_gn_bool_state(path, name):
-    """Return True, False, 'unset', or 'unknown' for a boolean GN assignment."""
+def _read_gn_literal_state(path, name, kind):
+    """Return ('value', val), ('unset', None), or ('unknown', None) for a top-level literal GN assignment."""
     target = Path(path)
     if target.is_symlink() or not target.is_file():
-        return "unknown"
+        return ("unknown", None)
     try:
         text = target.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
-        return "unknown"
-    tokens = _tokenize_gn(text)
-    if tokens is None:
-        return "unknown"
+        return ("unknown", None)
+    tokenized = _tokenize_gn(text)
+    if tokenized is None:
+        return ("unknown", None)
+    tokens, string_values = tokenized
     brace_depth = 0
     paren_depth = 0
     bracket_depth = 0
@@ -274,7 +298,7 @@ def read_gn_bool_state(path, name):
         if token == "}":
             brace_depth -= 1
             if brace_depth < 0:
-                return "unknown"
+                return ("unknown", None)
             continue
         if token == "(":
             paren_depth += 1
@@ -282,7 +306,7 @@ def read_gn_bool_state(path, name):
         if token == ")":
             paren_depth -= 1
             if paren_depth < 0:
-                return "unknown"
+                return ("unknown", None)
             continue
         if token == "[":
             bracket_depth += 1
@@ -290,29 +314,47 @@ def read_gn_bool_state(path, name):
         if token == "]":
             bracket_depth -= 1
             if bracket_depth < 0:
-                return "unknown"
+                return ("unknown", None)
             continue
         if token in ("import", "forward_variables_from") and index + 1 < total and tokens[index + 1] == "(":
-            return "unknown"
+            return ("unknown", None)
         if token == name and index + 1 < total and tokens[index + 1] in ("=", "+=", "-="):
             if brace_depth or paren_depth or bracket_depth or tokens[index + 1] != "=":
-                return "unknown"
+                return ("unknown", None)
             if index > 0:
                 prev = tokens[index - 1]
                 if prev not in ("}", ")", "]", '""') and not _GN_IDENT_RE.fullmatch(prev) and not prev.isdigit():
-                    return "unknown"
-            if index + 2 >= total or tokens[index + 2] not in ("true", "false"):
-                return "unknown"
+                    return ("unknown", None)
+            if index + 2 >= total:
+                return ("unknown", None)
             if index + 3 < total and (
                 not _GN_IDENT_RE.fullmatch(tokens[index + 3]) or tokens[index + 3] in ("true", "false")
             ):
-                return "unknown"
-            values.append(tokens[index + 2] == "true")
+                return ("unknown", None)
+            if kind == "bool":
+                if tokens[index + 2] not in ("true", "false"):
+                    return ("unknown", None)
+                values.append(tokens[index + 2] == "true")
+            else:
+                if tokens[index + 2] != '""' or string_values[index + 2] is None:
+                    return ("unknown", None)
+                values.append(string_values[index + 2])
     if brace_depth or paren_depth or bracket_depth or len(values) > 1:
-        return "unknown"
+        return ("unknown", None)
     if not values:
-        return "unset"
-    return values[0]
+        return ("unset", None)
+    return ("value", values[0])
+
+
+def read_gn_bool_state(path, name):
+    """Return True, False, 'unset', or 'unknown' for a boolean GN assignment."""
+    status, value = _read_gn_literal_state(path, name, "bool")
+    return value if status == "value" else status
+
+
+def read_gn_string_state(path, name):
+    """Return ('value', str), ('unset', None), or ('unknown', None) for a string GN assignment."""
+    return _read_gn_literal_state(path, name, "string")
 
 
 def read_gn_bool(path, name):
@@ -423,6 +465,17 @@ def render_macos_provenance(
             "FFmpeg linking mode: shared component library (is_component_ffmpeg = true; FFmpeg is "
             "not statically linked into a single self-contained browser binary)."
         )
+    elif component_ffmpeg is False:
+        if component_build is False:
+            lines.append(
+                "FFmpeg linking mode: non-component build (is_component_ffmpeg = false; FFmpeg is "
+                "statically linked in Chromium's non-component macOS layout)."
+            )
+        else:
+            lines.append(
+                "FFmpeg linking mode: static library target (is_component_ffmpeg = false explicitly "
+                "overrides the is_component_build = true default; verify the packaged binary directly)."
+            )
     elif component_ffmpeg == "unknown":
         lines.append(
             "FFmpeg linking mode: could not be statically determined at packaging time "
@@ -432,9 +485,10 @@ def render_macos_provenance(
     elif component_build is True:
         lines.append(
             "FFmpeg linking mode: component build (is_component_build = true; developer-only "
-            "layout; FFmpeg is not statically linked into a single self-contained browser binary)."
+            "layout; FFmpeg defaults to a separate shared library unless overridden by "
+            "is_component_ffmpeg = false)."
         )
-    elif component_build is False and component_ffmpeg in (False, "unset", None):
+    elif component_build is False and component_ffmpeg in ("unset", None):
         lines.append(
             "FFmpeg linking mode: non-component build (is_component_build = false; FFmpeg is "
             "statically linked in Chromium's non-component macOS layout unless overridden by "
@@ -631,11 +685,12 @@ def render(platform, root=ROOT, *, bundled_xray=False):
             "FFmpeg (Chromium media library) — LGPL-2.1-or-later",
             FFMPEG_LGPL,
             "In verified non-component macOS release builds (is_component_build = false), Chromium statically\n"
-            "links its fork of FFmpeg for open-format media (for example Opus, Vorbis, FLAC), configured with\n"
+            "links its fork of FFmpeg by default (unless overridden by is_component_ffmpeg = true) for\n"
+            "open-format media (for example Opus, Vorbis, FLAC), configured with\n"
             "proprietary_codecs = false and ffmpeg_branding = \"Chromium\" — without GPL, non-free, or LGPL-3\n"
             "options (CONFIG_GPL=0, CONFIG_NONFREE=0, CONFIG_VERSION3=0) — under the GNU Lesser General Public\n"
             "License version 2.1 or later. Developer-only component builds (is_component_build = true) link\n"
-            "FFmpeg as a separate shared library instead of statically into the main binary.\n"
+            "FFmpeg as a separate shared library by default unless overridden by is_component_ffmpeg = false.\n"
             "Full file-level notices (third_party/ffmpeg/CREDITS.chromium) are generated into chrome://credits\n"
             "only when generate_about_credits = true, or when is_official_build = true and\n"
             "generate_about_credits is not set to false; builds without generated credits embed Chromium's\n"

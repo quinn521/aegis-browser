@@ -27,6 +27,8 @@ def make_binding(checkout_root, sha, repo, _env=None, **_kw):
     resolved = Path(checkout_root).resolve()
 
     def fake_runner(command, **_kwargs):
+        if '--show-toplevel' in command:
+            return subprocess.CompletedProcess(command, 0, str(resolved) + '\n', '')
         if 'rev-parse' in command:
             return subprocess.CompletedProcess(command, 0, sha + '\n', '')
         if 'remote.origin.url' in command:
@@ -316,6 +318,8 @@ class MacosDmgTests(unittest.TestCase):
             if command[0] == 'git':
                 if 'status' in command:
                     value = ''
+                elif '--show-toplevel' in command:
+                    value = str(Path(command[command.index('-C') + 1]).resolve()) + '\n'
                 elif 'config' in command and 'remote.origin.url' in command:
                     if not origin_repo:
                         raise subprocess.CalledProcessError(1, command)
