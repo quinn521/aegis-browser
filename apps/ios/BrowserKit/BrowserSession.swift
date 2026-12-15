@@ -1872,27 +1872,29 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         }
         let localOrInternal = ["aegis", "about"].contains(requestURL.scheme ?? "") ||
             (requestURL.scheme == "http" && ["127.0.0.1", "localhost", "[::1]", "::1"].contains(requestURL.host ?? ""))
-        if navigationAction.targetFrame?.isMainFrame != false, !allowsNavigationFromLocationProtectedView(webView, to: requestURL) {
-            if navigationAction.targetFrame != nil, isLoading {
-                loadingErrorAllowsProxyRetry = false
-                loadingErrorPresentation = .resource("位置保护已阻止跨网站跳转。")
-                isLoading = false
-            }
-            finish(.cancel)
-            return
-        }
         if ExternalAppURL.isHandOff(requestURL) {
             if navigationAction.sourceFrame.isMainFrame,
                navigationAction.targetFrame?.isMainFrame == true, !navigationAction.shouldPerformDownload,
                let owner = pendingPolicyOwner, navigationState.programmaticPolicyNavigationID == nil,
                owner.acceptsRedirectPolicy(navigationAction.navigationType) {
-                lastPolicyIntervention = navigationDecision(requestURL)
+                // Keep protected redirect targets private while attributing
+                // the interruption exactly as for an ordinary view.
+                if webView !== protectedRealm { lastPolicyIntervention = navigationDecision(requestURL) }
                 // Policy may precede didReceiveServerRedirect. Until WebKit
                 // identifies the interrupted navigation, leave the load intact.
                 pendingExternalBlock = (owner.navigationID, requestURL)
                 cancelNavigationForPolicy(for: webView, target: requestURL)
             } else {
                 confirmExternalAppHandoff(requestURL, from: webView, action: navigationAction)
+            }
+            finish(.cancel)
+            return
+        }
+        if navigationAction.targetFrame?.isMainFrame != false, !allowsNavigationFromLocationProtectedView(webView, to: requestURL) {
+            if navigationAction.targetFrame != nil, isLoading {
+                loadingErrorAllowsProxyRetry = false
+                loadingErrorPresentation = .resource("位置保护已阻止跨网站跳转。")
+                isLoading = false
             }
             finish(.cancel)
             return
@@ -1989,17 +1991,34 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
             finish(.cancel)
             return
         }
-        func handOffActionDownload() {
-            if webView !== protectedRealm { onDownload?(requestURL) }
+        func handOffActionDownload(_ target: URL) {
+            if webView !== protectedRealm { onDownload?(target) }
             finish(.cancel)
         }
         // The visible page can still initiate its own download after a
         // different host failed. Its action needs no new document route.
-        if decision.kind == .allow, navigationAction.shouldPerformDownload,
+        if navigationAction.shouldPerformDownload,
            navigationAction.sourceFrame.isMainFrame, let committed = liveCommittedRequest,
            let origin = BrowserPreferences.origin(committed.url),
            BrowserPreferences.origin(requestURL) == origin {
-            handOffActionDownload()
+            // Never turn an unsafe request into a URL-only download, or
+            // fall through to a document load if the cleaned target is invalid.
+            guard safeToReplay, let host = Self.routingHost(of: requestURL),
+                  hostCoordinator?.requiresLocationPrivacy(tab: self, host: host) != true else {
+                finish(.cancel)
+                return
+            }
+            if decision.kind == .sanitized {
+                guard let cleaned = URL(string: decision.effectiveURL), cleaned != requestURL,
+                      BrowserPreferences.origin(cleaned) == origin,
+                      navigationDecision(cleaned, method: method).kind == .allow else {
+                    finish(.cancel)
+                    return
+                }
+                handOffActionDownload(cleaned)
+            } else {
+                handOffActionDownload(requestURL)
+            }
             return
         }
         let hostMismatch = requestedURL.map { Self.routingHost(of: $0) != Self.routingHost(of: requestURL) } ?? false
@@ -2089,7 +2108,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         switch decision.kind {
         case .allow:
             if navigationAction.shouldPerformDownload {
-                handOffActionDownload()
+                handOffActionDownload(requestURL)
                 return
             }
             if lastPolicyIntervention?.kind != .sanitized
@@ -2586,7 +2605,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     }
 
     private func confirmExternalAppHandoff(_ url: URL, from view: WKWebView, action: WKNavigationAction) {
-        guard Self.canConfirmExternalAppHandoff(
+        guard view !== protectedRealm, Self.canConfirmExternalAppHandoff(
             navigationType: action.navigationType, sourceIsMainFrame: action.sourceFrame.isMainFrame,
             targetIsMainFrame: action.targetFrame?.isMainFrame
         ), let scheme = url.scheme else { return }
