@@ -41,6 +41,33 @@ def environment(**extra):
 
 
 class MacosDmgTests(unittest.TestCase):
+    @unittest.skipUnless(platform.system() == 'Darwin', 'requires macOS lockf')
+    def test_local_media_relative_chromium_root_survives_lock_reentry(self):
+        script = ROOT / 'apps/browser/scripts/build-mac-local-media.sh'
+        with tempfile.TemporaryDirectory() as directory:
+            caller = Path(directory).resolve()
+            checkout = caller / 'physical checkout'
+            src = checkout / 'src'
+            release = src / 'out/AegisRelease'
+            release.mkdir(parents=True)
+            (release / 'args.gn').touch()
+            (caller / 'chromium').symlink_to(checkout)
+            for tool, body in [
+                ('buildtools/mac/gn', 'echo "$CHROMIUM_ROOT"; pwd -P; echo "$1 $2"'),
+                ('third_party/ninja/ninja', 'exit 42'),
+            ]:
+                stub = src / tool
+                stub.parent.mkdir(parents=True)
+                stub.write_text('#!/bin/bash\n' + body + '\n')
+                stub.chmod(0o755)
+            result = subprocess.run(
+                ['/bin/bash', str(script)], cwd=caller, capture_output=True, text=True,
+                env=dict(os.environ, CHROMIUM_ROOT='chromium', DEPOT_TOOLS_DIR=str(caller / 'tools'),
+                         AEGIS_MAC_LOCAL_MEDIA_JOBS='1'),
+            )
+            self.assertEqual(result.returncode, 42, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [str(checkout), str(src), 'gen out/AegisMediaLocal'])
+
     def test_local_media_uses_ad_hoc_signing_executor(self):
         script = ROOT / 'apps/browser/scripts/build-mac-local-media.sh'
         program = script.read_text().split("<<'PY'\n", 1)[1].split('\nPY', 1)[0]

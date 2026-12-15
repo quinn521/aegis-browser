@@ -3,6 +3,8 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
+CHROMIUM_ROOT="$(CDPATH= cd -P -- "$CHROMIUM_ROOT" && pwd -P)"
+export CHROMIUM_ROOT
 cd "$CHROMIUM_ROOT/src"
 base_args=out/AegisRelease/args.gn
 if [[ "$(uname -s)" != Darwin || ! -f "$base_args" ]]; then
