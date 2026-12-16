@@ -721,6 +721,18 @@ def linux_mounts():
         yield b'0:0', Path('/'), fixture_src
 """)
         (self.scripts / 'fix-vpython-network.sh').write_text(':\n')
+        (self.scripts / 'verify-build-source.py').write_text(
+            'import os, sys\n'
+            'src = os.path.realpath(os.path.join(os.environ["CHROMIUM_ROOT"], "src"))\n'
+            'if not sys.dont_write_bytecode or sys.argv[1:] != ["--source", src]:\n'
+            '    sys.exit(f"Unexpected verify-build-source args: {sys.argv!r}")\n')
+        (self.scripts / 'verify-file-viewer-resources.py').write_text(
+            'import os, sys\n'
+            'src = os.path.realpath(os.path.join(os.environ["CHROMIUM_ROOT"], "src"))\n'
+            'out = os.path.join(src, "out", "AegisRelease")\n'
+            'if not sys.dont_write_bytecode or sys.argv[1:] != [\n'
+            '        "--product", "--src", src, "--out", out, os.path.join(out, "Aegis Browser.app")]:\n'
+            '    sys.exit(f"Unexpected verify-file-viewer-resources args: {sys.argv!r}")\n')
         self.pin = 'a' * 40
         (self.scripts.parent / 'CHROMIUM_COMMIT').write_text(self.pin + '\n')
         (self.scripts.parent / 'CHROMIUM_VERSION').write_text('158.0.0.0\n')
@@ -2868,8 +2880,17 @@ class AndroidCipdTests(unittest.TestCase):
         node = self.job / 'node'
         node.write_text('#!/bin/sh\nexit 0\n')
         node.chmod(0o755)
+        python3 = self.job / 'python3'
+        python3.write_text(
+            '#!/bin/sh\n'
+            'if [ "$#" -eq 4 ] && [ "$1" = -B ] && [ "$2" = "$VERIFY_SOURCE" ] '
+            '&& [ "$3" = --source ] && [ "$4" = "$VERIFY_SRC" ]; then exit 0; fi\n'
+            'exec "$REAL_PYTHON" "$@"\n')
+        python3.chmod(0o755)
         env = {**os.environ, 'PATH': str(self.job) + os.pathsep + os.environ['PATH'],
-               'DEPOT_TOOLS_DIR': str(self.job), 'CHROMIUM_ROOT': str(self.site), 'CALLS': str(marker)}
+               'DEPOT_TOOLS_DIR': str(self.job), 'CHROMIUM_ROOT': str(self.site), 'CALLS': str(marker),
+               'REAL_PYTHON': sys.executable, 'VERIFY_SOURCE': str(scripts / 'verify-build-source.py'),
+               'VERIFY_SRC': str(self.source.resolve())}
         env.pop('OUT_DIR', None)
         for script in ('build.sh', 'build-release.sh'):
             command = ['bash', str(scripts / script)]

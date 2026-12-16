@@ -2906,8 +2906,20 @@ ensure_depot_tools_on_path() { :; }
                                patch.object(ci.runpy, 'run_path', side_effect=run_path)]
                     for change in changes:
                         stack.enter_context(change)
+                    expected_src = fixture.job / 'src'
+                    expected_out = expected_src / 'out/AegisAndroid'
+                    torrent_command = ['/bin/bash', ci.BROWSER / 'scripts/build-android-torrent.sh', expected_out]
+                    gn_command = [expected_src / 'buildtools/linux64/gn', 'gen', expected_out, '--check']
+
+                    def run_step(command, cwd, *rest, **kwargs):
+                        if command == torrent_command and cwd == expected_src:
+                            return None
+                        if command == gn_command and cwd == expected_src:
+                            raise RuntimeError('fixture stopped at admitted GN')
+                        raise AssertionError(f'Unexpected candidate command: {command!r} in {cwd!r}')
+
                     copying = stack.enter_context(patch('android_build_snapshot.create_snapshot', return_value=fixture.job))
-                    compiling = stack.enter_context(patch.object(ci, 'run', side_effect=RuntimeError('fixture stopped at admitted GN')))
+                    compiling = stack.enter_context(patch.object(ci, 'run', side_effect=run_step))
                     message = 'GCS payload' if tampering else 'fixture stopped at admitted GN'
                     with self.assertRaisesRegex((ValueError, RuntimeError), message):
                         ci.build('android', evidence)
@@ -2917,8 +2929,11 @@ ensure_depot_tools_on_path() { :; }
                     if tampering:
                         compiling.assert_not_called()
                     else:
-                        compiling.assert_called_once()
-                        self.assertEqual(compiling.call_args.args[0][0], fixture.job / 'src/buildtools/linux64/gn')
+                        self.assertEqual(
+                            [(invocation.args[0], invocation.args[1], invocation.args[3])
+                             for invocation in compiling.call_args_list],
+                            [(torrent_command, expected_src, expected_out),
+                             (gn_command, expected_src, expected_out)])
 
     def test_gcs_receipt_rejects_changed_compiler_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
