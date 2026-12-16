@@ -122,6 +122,7 @@ if [[ -e "$OUTPUT" || -L "$OUTPUT" ]]; then
   exit 2
 fi
 
+caller_github_actions="${GITHUB_ACTIONS:-}"
 if [[ -z "${GITHUB_REPOSITORY:-}" || -z "${GITHUB_EVENT_NAME:-}" || -z "${GITHUB_SHA:-}" ]]; then
   # Local defaults must never masquerade as verified GitHub Actions metadata.
   export AEGIS_SYNTHETIC_GITHUB_ENV=1
@@ -138,16 +139,13 @@ export AEGIS_MACOS_APP_ROOT="$APP_ROOT"
 export AEGIS_IOS_RUNNER_LABEL="${AEGIS_IOS_RUNNER_LABEL:-aegis-ios-fork-migration}"
 export MACOS_ACTUAL_ARCH="$(uname -m)"
 export MACOS_OUTPUT_DIR="$OUTPUT"
-is_positive_ascii_int() {
-  local LC_ALL=C
-  [[ "$1" =~ ^[1-9][0-9]*$ ]]
-}
-# Local non-Actions internal drills cannot satisfy same-checkout GitHub Actions
-# provenance, so only they default to ad-hoc; real Actions and explicit mode keep developer-id.
+# Only non-Actions local internal drills default to ad-hoc. Any GitHub Actions
+# environment (even with incomplete or synthetic-marked metadata) keeps
+# developer-id so downstream provenance verification fails closed instead of
+# silently downgrading; callers must pass MACOS_SIGNING_MODE=ad-hoc explicitly.
 default_signing=ad-hoc
-if [[ -z "${AEGIS_SYNTHETIC_GITHUB_ENV:-}" && "${GITHUB_ACTIONS:-}" == true ]] && \
-   is_positive_ascii_int "${GITHUB_RUN_ID:-}" && \
-   is_positive_ascii_int "${GITHUB_RUN_ATTEMPT:-}"; then
+if [[ "$caller_github_actions" == true || -n "${GITHUB_RUN_ID:-}" || -n "${GITHUB_RUN_ATTEMPT:-}" || \
+      "${RUNNER_ENVIRONMENT:-}" == github-hosted || "${RUNNER_ENVIRONMENT:-}" == self-hosted ]]; then
   default_signing=developer-id
 fi
 signing="${MACOS_SIGNING_MODE:-$default_signing}"

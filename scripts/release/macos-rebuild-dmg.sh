@@ -12,20 +12,13 @@ if [[ "$ARCH" != arm64 ]]; then
   printf 'This release runner/build supports arm64 only.\n' >&2
   exit 2
 fi
-is_positive_ascii_int() {
-  local LC_ALL=C
-  [[ "$1" =~ ^[1-9][0-9]*$ ]]
-}
-is_github_actions_run() {
-  [[ -z "${AEGIS_SYNTHETIC_GITHUB_ENV:-}" && "${GITHUB_ACTIONS:-}" == true && \
-     -n "${GITHUB_REPOSITORY:-}" && -n "${GITHUB_EVENT_NAME:-}" && -n "${GITHUB_SHA:-}" ]] && \
-    is_positive_ascii_int "${GITHUB_RUN_ID:-}" && \
-    is_positive_ascii_int "${GITHUB_RUN_ATTEMPT:-}"
-}
-# Local non-Actions internal drills cannot satisfy same-checkout GitHub Actions
-# provenance, so only they default to ad-hoc; real Actions and explicit mode keep developer-id.
+# Only non-Actions local internal drills default to ad-hoc. Any GitHub Actions
+# environment (even with incomplete or synthetic-marked metadata) keeps
+# developer-id so downstream signing and provenance checks fail closed instead of
+# silently downgrading; callers must pass MACOS_SIGNING_MODE=ad-hoc explicitly.
 default_signing=ad-hoc
-if is_github_actions_run; then
+if [[ "${GITHUB_ACTIONS:-}" == true || -n "${GITHUB_RUN_ID:-}" || -n "${GITHUB_RUN_ATTEMPT:-}" || \
+      "${RUNNER_ENVIRONMENT:-}" == github-hosted || "${RUNNER_ENVIRONMENT:-}" == self-hosted ]]; then
   default_signing=developer-id
 fi
 build_args=()

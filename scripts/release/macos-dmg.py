@@ -25,6 +25,7 @@ from third_party_notices import (
     MAC_CORE_DEFAULT_BUILD_REQUIREMENT,
     MAC_CORE_LOCK,
     ROOT as NOTICE_ROOT,
+    default_build_signing_requirements,
     discover_framework_xray_helpers,
     install_macos,
     read as read_notice_input,
@@ -328,23 +329,29 @@ def sign_plan(app, identity, keychain='', notarization_signing=False, entitlemen
 
 
 def xray_provenance_verifier(plan, fingerprint=None):
+    mode = plan['signing_mode']
+    require(mode in SIGNING_MODES, 'Signing mode must be ad-hoc or developer-id')
+    if mode == 'ad-hoc':
+        require(not fingerprint, '临时签名无法使用 Developer ID 证书指纹')
+        return lambda version_dir, binary: verify_framework_xray_codesign(
+            version_dir, binary, default_build_signing_requirements()
+        )
     requirements = [MAC_CORE_DEFAULT_BUILD_REQUIREMENT]
-    if plan['signing_mode'] == 'developer-id':
-        identity = plan['identity']
-        if fingerprint:
-            require(re.fullmatch(r'[0-9a-fA-F]{40}', fingerprint),
-                    '需要已核验的 Developer ID 证书指纹')
-            requirements.append(
-                f'=anchor apple generic and certificate leaf = H"{fingerprint}" '
-                f'and certificate leaf[subject.CN] = {json.dumps(identity, ensure_ascii=False)} '
-                'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
-            )
-        else:
-            requirements.append(
-                '=anchor apple generic '
-                f'and certificate leaf[subject.CN] = {json.dumps(identity, ensure_ascii=False)} '
-                'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
-            )
+    identity = plan['identity']
+    if fingerprint:
+        require(re.fullmatch(r'[0-9a-fA-F]{40}', fingerprint),
+                '需要已核验的 Developer ID 证书指纹')
+        requirements.append(
+            f'=anchor apple generic and certificate leaf = H"{fingerprint}" '
+            f'and certificate leaf[subject.CN] = {json.dumps(identity, ensure_ascii=False)} '
+            'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+        )
+    else:
+        requirements.append(
+            '=anchor apple generic '
+            f'and certificate leaf[subject.CN] = {json.dumps(identity, ensure_ascii=False)} '
+            'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+        )
     trusted = tuple(requirements)
     return lambda version_dir, binary: verify_framework_xray_codesign(version_dir, binary, trusted)
 
