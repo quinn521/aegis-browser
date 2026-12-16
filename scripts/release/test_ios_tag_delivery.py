@@ -163,6 +163,65 @@ class OccupationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'high-water'):
                 tag.claim_dispatch(self.store, '1.2', '207', self.refs(), 208, '23')
 
+    def test_dispatch_draft_excludes_only_exact_legacy_tag(self):
+        self.claim(build='205')
+        old_tag = 'candidate/ios/1.2-alpha.206'
+        old_ref = 'refs/tags/' + old_tag
+        env = {
+            'GITHUB_EVENT_NAME': 'workflow_dispatch',
+            'GITHUB_REF': 'refs/heads/main',
+            'RELEASE_OPERATION': 'package',
+            'RELEASE_DESTINATION': 'github-draft',
+            'RELEASE_VERSION': '1.2',
+            'RELEASE_PROFILE': 'alpha',
+            'RELEASE_BUILD': '206',
+            'RELEASE_TAG': old_tag,
+        }
+        for bad in (
+            {k: v for k, v in env.items() if k != 'RELEASE_TAG'},
+            {**env, 'RELEASE_TAG': ''},
+            {**env, 'RELEASE_TAG': 'candidate/ios/1.3-alpha.206'},
+            {**env, 'RELEASE_TAG': 'candidate/ios/1.2-beta.206'},
+            {**env, 'RELEASE_TAG': 'candidate/ios/1.2-alpha.205'},
+            {**env, 'RELEASE_TAG': old_ref},
+            {**env, 'RELEASE_TAG': 'candidate/ios/v1.2.0.206-alpha'},
+            {**env, 'RELEASE_VERSION': '1.2.0', 'RELEASE_TAG': 'candidate/ios/v1.2.0.206-alpha'},
+            {**env, 'RELEASE_PROFILE': '', 'RELEASE_TAG': 'candidate/ios/1.2-.206'},
+        ):
+            with self.subTest(bad=bad.get('RELEASE_TAG')), self.assertRaisesRegex(ValueError, 'exact legacy Draft'):
+                tag.dispatch_triggering_ref(bad)
+        for other in (
+            {**env, 'RELEASE_DESTINATION': 'testflight'},
+            {k: v for k, v in env.items() if k != 'RELEASE_DESTINATION'},
+            {**env, 'RELEASE_OPERATION': 'package-upload'},
+            {**env, 'RELEASE_OPERATION': 'upload'},
+        ):
+            with self.subTest(other=(other['RELEASE_OPERATION'], other.get('RELEASE_DESTINATION'))):
+                self.assertIsNone(tag.dispatch_triggering_ref(other))
+        push_env = {'GITHUB_EVENT_NAME': 'push', 'GITHUB_REF': old_ref, 'RELEASE_OPERATION': 'package', 'RELEASE_TAG': old_tag}
+        self.assertEqual(tag.dispatch_triggering_ref(push_env), old_ref)
+        for invalid in (
+            {**push_env, 'GITHUB_REF': 'refs/heads/main'},
+            {**push_env, 'RELEASE_OPERATION': 'package-upload'},
+            {**env, 'RELEASE_OPERATION': 'recover-delivery'},
+        ):
+            with self.assertRaisesRegex(ValueError, 'Invalid dispatch allocation'):
+                tag.dispatch_triggering_ref(invalid)
+
+        triggering_ref = tag.dispatch_triggering_ref(env)
+        self.assertEqual(triggering_ref, old_ref)
+        with self.assertRaisesRegex(ValueError, 'exact legacy Draft'):
+            tag.claim_dispatch(self.store, '1.2', '206', self.refs(), '0', '21', triggering_ref=triggering_ref)
+        for conflict in (ref('alpha', build='206'), 'refs/tags/candidate/ios/1.2-beta.206'):
+            with self.subTest(conflict=conflict), self.assertRaisesRegex(ValueError, 'high-water'):
+                tag.claim_dispatch(self.store, '1.2', '206', self.refs() + [old_ref, conflict], '0', '21',
+                                   triggering_ref=triggering_ref)
+        with self.assertRaisesRegex(ValueError, 'high-water'):
+            tag.claim_dispatch(self.store, '1.2', '206', self.refs() + [old_ref], '0', '21')
+        tag.claim_dispatch(self.store, '1.2', '206', self.refs() + [old_ref], '0', '21', triggering_ref=triggering_ref)
+        with self.assertRaisesRegex(ValueError, 'high-water'):
+            tag.claim_dispatch(self.store, '1.2', '206', self.refs() + [old_ref], '0', '22', triggering_ref=triggering_ref)
+
     def test_competing_claims_with_stale_refs_cannot_advance_or_export_twice(self):
         stale = self.refs()
         self.claim(build='201', refs=stale)
@@ -280,6 +339,217 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotEqual(resolved['recovery_kind'], 'tag-cloud')
 
 
+class TagRecoveryProducerChainTests(unittest.TestCase):
+    def setUp(self):
+        import ios_manual_delivery as recovery
+        from test_ios_durable import action
+
+        self.action = action
+        self.durable = action.durable
+        self.recovery = recovery
+        self.claim = {
+            'status': 'claimed',
+            'tag': 'candidate/ios/v1.2.0.201-alpha',
+            'version': '1.2.0',
+            'build': '201',
+            'channel': 'alpha',
+            'signingMode': 'manual',
+            'runId': '10',
+            'attempt': '1',
+            'sourceSha': SHA,
+            'sourceTree': TREE,
+            'line': 'main',
+        }
+        self.start = {
+            'schema': recovery.SCHEMA,
+            'kind': 'standard',
+            'run_id': '10',
+            'attempt': '1',
+            'version': '1.2.0',
+            'build': '201',
+            'profile': 'alpha',
+            'source': dict(SOURCE),
+            'runner': 'mac-1',
+            'host_sha256': '3' * 64,
+            'signing_sha256': '1' * 64,
+            'archive_settings_sha256': '2' * 64,
+            'input_sha256': None,
+        }
+        self.recovered = {
+            **self.start,
+            'run_id': '20',
+            'attempt': '1',
+            'original_run': '10',
+        }
+        self.push_run = {
+            'id': 10,
+            'run_attempt': 1,
+            'event': 'push',
+            'head_branch': self.claim['tag'],
+            'status': 'completed',
+            'conclusion': 'failure',
+            'path': '.github/workflows/ios-delivery.yml',
+            'head_sha': SHA,
+            'repository': {'id': self.durable.REPOSITORY_ID},
+            'head_repository': {'id': self.durable.REPOSITORY_ID},
+        }
+        self.recovery_run = {
+            'id': 20,
+            'run_attempt': 1,
+            'event': 'workflow_dispatch',
+            'head_branch': 'main',
+            'display_title': f'iOS Delivery {recovery.RECOVERY} 1.2.0(201)',
+            'status': 'completed',
+            'conclusion': 'success',
+            'path': '.github/workflows/ios-delivery.yml',
+            'head_sha': SHA,
+            'repository': {'id': self.durable.REPOSITORY_ID},
+            'head_repository': {'id': self.durable.REPOSITORY_ID},
+        }
+
+    def test_accepts_direct_and_valid_replacement_chain(self):
+        self.assertEqual(self.durable.tag_producer(self.claim), ('10', '1', False))
+        self.assertEqual(self.durable.tag_producer(self.claim, self.start, self.recovered), ('20', '1', True))
+        self.assertTrue(self.durable.valid_tag_run(self.claim, self.push_run, '10', '1'))
+        self.assertTrue(self.durable.valid_tag_run(self.claim, self.recovery_run, '20', '1', recovered=True))
+
+    def test_rejects_invalid_replacement_chain_records(self):
+        cases = [
+            ({**self.claim, 'signingMode': 'cloud'}, self.start, self.recovered),
+            ({**self.claim, 'line': 'releases/ios/1.0'}, self.start, self.recovered),
+            ({**self.claim, 'status': 'retired'}, self.start, self.recovered),
+            (self.claim, None, self.recovered),
+            (self.claim, {**self.start, 'run_id': '11'}, self.recovered),
+            (self.claim, {**self.start, 'attempt': '2'}, self.recovered),
+            (self.claim, {**self.start, 'kind': 'private-alpha'}, self.recovered),
+            (self.claim, self.start, {**self.recovered, 'original_run': '11'}),
+            (self.claim, self.start, {**self.recovered, 'run_id': '10'}),
+            (self.claim, self.start, {**self.recovered, 'attempt': '0'}),
+            (self.claim, self.start, {**self.recovered, 'attempt': '2'}),
+            (self.claim, self.start, {**self.recovered, 'schema': 'other'}),
+            (self.claim, self.start, {**self.recovered, 'source': {'sha': 'c' * 40, 'tree': TREE}}),
+            (self.claim, self.start, {**self.recovered, 'signing_sha256': '9' * 64}),
+            (self.claim, self.start, {**self.recovered, 'archive_settings_sha256': '8' * 64}),
+            (self.claim, self.start, {**self.recovered, 'runner': 'mac-2'}),
+            (self.claim, self.start, {**self.recovered, 'host_sha256': '4' * 64}),
+            (self.claim, {**self.start, 'version': '1.2.1'}, {**self.recovered, 'version': '1.2.1'}),
+            (self.claim, {**self.start, 'build': '202'}, {**self.recovered, 'build': '202'}),
+            (self.claim, self.start, {**self.recovered, 'version': '1.2.1'}),
+            (self.claim, self.start, {**self.recovered, 'build': '202'}),
+            (self.claim, {**self.start, 'input_sha256': 'e' * 64}, {**self.recovered, 'input_sha256': 'e' * 64}),
+            (self.claim, self.start, {**self.recovered, 'input_sha256': 'e' * 64}),
+        ]
+        for field in ('runner', 'host_sha256', 'signing_sha256', 'archive_settings_sha256'):
+            cases.append((self.claim, {**self.start, field: ''}, {**self.recovered, field: ''}))
+            cases.append((self.claim, {**self.start, field: None}, {**self.recovered, field: None}))
+        for claim, start, recovered in cases:
+            with self.assertRaises(ValueError):
+                self.durable.tag_producer(claim, start, recovered)
+
+    def test_rejects_mismatched_push_and_recovery_runs(self):
+        for mutation in (
+            {'id': 11},
+            {'run_attempt': 2},
+            {'run_attempt': True},
+            {'head_sha': 'c' * 40},
+            {'repository': {'id': 999}},
+            {'head_repository': None},
+            {'path': '.github/workflows/ios-delivery-full.yml'},
+            {'event': 'workflow_dispatch'},
+            {'head_branch': 'main'},
+            {'status': 'in_progress'},
+        ):
+            self.assertFalse(self.durable.valid_tag_run(self.claim, {**self.push_run, **mutation}, '10', '1'))
+        self.assertFalse(self.durable.valid_tag_run(self.claim, {**self.push_run, 'id': 11}, '11', '1'))
+        for mutation in (
+            {'id': 21},
+            {'run_attempt': 2},
+            {'head_sha': 'c' * 40},
+            {'repository': {'id': 999}},
+            {'head_repository': {'id': 999}},
+            {'path': '.github/workflows/ios-delivery-full.yml'},
+            {'event': 'push'},
+            {'head_branch': 'releases/ios/1.0'},
+            {'display_title': 'iOS Delivery Package and upload 1.2.0(201)'},
+            {'status': 'in_progress'},
+        ):
+            self.assertFalse(
+                self.durable.valid_tag_run(self.claim, {**self.recovery_run, **mutation}, '20', '1', recovered=True))
+        self.assertFalse(self.durable.valid_tag_run(
+            self.claim, {**self.recovery_run, 'run_attempt': 2}, '20', '2', recovered=True))
+        self.assertFalse(self.durable.valid_tag_run(self.claim, None, '20', '1', recovered=True))
+        self.assertFalse(self.durable.valid_tag_run(
+            self.claim, {**self.recovery_run, 'head_sha': 'c' * 40}, '20', '1', recovered=True, sha='c' * 40))
+        self.assertFalse(self.durable.valid_tag_run(
+            {**self.claim, 'signingMode': 'cloud'}, self.recovery_run, '20', '1', recovered=True))
+
+    def test_tag_terminal_accepts_replacement_and_rejects_stale_or_unchained(self):
+        manifest_sha = 'c' * 64
+        ipa_sha = 'd' * 64
+        origin = {
+            'repository': self.durable.REPOSITORY,
+            'runId': 20,
+            'attempt': 1,
+            'runIdLocal': 'ios-gh-20-1',
+            'sourceSha': SHA,
+            'sourceTree': TREE,
+            'manifestSha256': manifest_sha,
+        }
+        package = {
+            'origin': origin,
+            'version': '1.2.0',
+            'build': '201',
+            'profile': 'alpha',
+            'signingMode': 'manual',
+            'ipa': {'sha256': ipa_sha},
+        }
+        terminal = {'ok': True}
+        intent = {'parameters': {'uploadRun': '20'}}
+        records = {
+            ('package', 'k'): package,
+            ('upload-result', 'k'): terminal,
+            ('upload-start', 'k'): intent,
+            ('export-start', 'k'): self.start,
+            ('archive-recovery', 'k'): self.recovered,
+        }
+        store = SimpleNamespace(application=self.durable.APPLICATION, read=lambda kind, item: records.get((kind, item)))
+        env = {
+            'RELEASE_VERSION': '1.2.0',
+            'RELEASE_BUILD': '201',
+            'RELEASE_PROFILE': 'alpha',
+            'RELEASE_MANIFEST_SHA256': manifest_sha,
+            'GITHUB_REF': 'refs/heads/main',
+            'PACKAGE_RUN_ID': '20',
+            'UPLOAD_RUN_ID': '20',
+        }
+        calls = []
+        tools = SimpleNamespace(verify_upload=lambda *args, **kwargs: calls.append(kwargs['parameters']))
+        with (patch.dict(os.environ, env, clear=True),
+              patch.object(self.action, 'source', return_value=(SHA, TREE)),
+              patch.object(self.action, 'tag_tools', return_value=tools)):
+            self.assertEqual(self.action.tag_terminal(store, 'k', self.claim, origin), terminal)
+            self.assertEqual(self.action.tag_terminal(store, 'k', self.claim, origin, ('20', '1')), terminal)
+            expected = {
+                'manualDeliverySchema': self.recovery.SCHEMA,
+                'producerRun': '20',
+                'producerAttempt': '1',
+                'uploadRun': '20',
+                'uploadAttempt': '1',
+                'ipaSha256': ipa_sha,
+                'inputSha256': None,
+            }
+            self.assertEqual(calls, [expected, expected])
+            stale = {**origin, 'runId': 10, 'attempt': 1, 'runIdLocal': 'ios-gh-10-1'}
+            records[('package', 'k')] = {**package, 'origin': stale}
+            with patch.dict(os.environ, {'PACKAGE_RUN_ID': '10'}):
+                with self.assertRaises(ValueError):
+                    self.action.tag_terminal(store, 'k', self.claim, stale)
+            records[('package', 'k')] = package
+            records.pop(('archive-recovery', 'k'))
+            with self.assertRaises(ValueError):
+                self.action.tag_terminal(store, 'k', self.claim, origin)
+
+
 class CloudWorkflowTests(unittest.TestCase):
     def setUp(self):
         from test_ios_durable import ProductAPI, action, durable
@@ -387,7 +657,7 @@ class CloudWorkflowTests(unittest.TestCase):
                    RELEASE_STAGE='distribute', RELEASE_DESTINATION='testflight-internal', RELEASE_LINE='main',
                    RELEASE_TAG_OBJECT=SHA, RELEASE_GROUPS='Internal', IMPORT_KIND='tag-distribute')
         with (patch.dict(os.environ, env, clear=True), patch.object(action.durable, 'records', return_value=self.store),
-              patch.object(action, 'run') as runner):
+              patch.object(action, 'run', side_effect=self._invoke_tag_distribute_start) as runner):
             action.stage()
             args = runner.call_args.args
             self.assertEqual(args[args.index('--tag') + 1], env['RELEASE_TAG'])
@@ -493,7 +763,8 @@ class CloudWorkflowTests(unittest.TestCase):
         with (patch.dict(os.environ, env, clear=True), patch.object(action, 'ROOT', self.root),
               patch.object(action, 'source', return_value=(SHA, TREE)), patch.object(action, 'api', side_effect=api),
               patch.object(action.durable, 'records', return_value=self.store), patch.object(action, 'output') as out,
-              patch.object(action, 'run') as runner, patch.object(action.subprocess, 'run', side_effect=download)):
+              patch.object(action, 'run', side_effect=self._invoke_tag_distribute_start) as runner,
+              patch.object(action.subprocess, 'run', side_effect=download)):
             action.import_package()
             path = action.directory()/'apple-upload-result.json'
             self.assertEqual(json.loads(path.read_text()), self.store.read('upload-result', self.key))
@@ -545,6 +816,11 @@ class CloudWorkflowTests(unittest.TestCase):
                                RELEASE_GROUPS='Outside')
         return claim, internal, pushed, external, pushed_external
 
+    def _invoke_tag_distribute_start(self, *args, environment=None, **kwargs):
+        if environment and environment.get('RELEASE_TAG_DISTRIBUTE_START') == 'true':
+            with patch.dict(os.environ, environment, clear=True):
+                self.action.tag_distribute_start()
+
     def _run_tag_distribution_context(self, env):
         action = self.action
         protected = dict(id=55, name='aegis-ios-tag-beta-external')
@@ -564,7 +840,7 @@ class CloudWorkflowTests(unittest.TestCase):
         self.enterContext(patch.object(action, 'api', side_effect=api))
         self.enterContext(patch.object(action.durable, 'records', return_value=self.store))
         self.enterContext(patch.object(action, 'output'))
-        runner = self.enterContext(patch.object(action, 'run'))
+        runner = self.enterContext(patch.object(action, 'run', side_effect=self._invoke_tag_distribute_start))
         self.enterContext(patch.object(action.subprocess, 'run', side_effect=download))
         action.import_package()
         return action, runner
@@ -584,7 +860,10 @@ class CloudWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Allocation already recorded'):
             action.stage()
         runner.assert_called_once()
-        runner.side_effect = RuntimeError('lost response')
+        def lost_reply(*args, **kwargs):
+            self._invoke_tag_distribute_start(*args, **kwargs)
+            raise RuntimeError('lost response')
+        runner.side_effect = lost_reply
         with patch.dict(os.environ, pushed_external, clear=True), self.assertRaises(RuntimeError):
             action.stage()
         self.assertEqual(runner.call_count, 2)
@@ -592,7 +871,7 @@ class CloudWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(external_start)
         self.assertEqual((external_start['route'], external_start['job']), ('external', 'tag-beta-external'))
         self.assertIsNone(self.store.read('tag-distribute-external-result', self.key))
-        runner.side_effect = None
+        runner.side_effect = self._invoke_tag_distribute_start
         with (patch.dict(os.environ, external, clear=True),
               self.assertRaisesRegex(ValueError, 'Allocation already recorded')):
             action.stage()
@@ -612,12 +891,37 @@ class CloudWorkflowTests(unittest.TestCase):
               patch.object(self.store.api, 'request', side_effect=drop_ref),
               self.assertRaises(RuntimeError)):
             action.stage()
-        runner.assert_not_called()
+        runner.assert_called_once()
         self.assertIsNotNone(self.store.read('tag-distribute-internal-start', self.key))
         self.assertIsNone(self.store.read('tag-distribute-internal-result', self.key))
         with self.assertRaisesRegex(ValueError, 'Allocation already recorded'):
             action.stage()
-        runner.assert_not_called()
+        runner.assert_called_once()
+
+    def test_tag_distribute_missing_group_before_start_allows_retry(self):
+        claim, internal, pushed, _, _ = self._tag_distribution_env()
+        action, runner = self._run_tag_distribution_context(internal)
+        runner.side_effect = ValueError('TestFlight group missing or ambiguous')
+        with patch.dict(os.environ, pushed, clear=True), self.assertRaisesRegex(ValueError, 'group missing'):
+            action.stage()
+        runner.assert_called_once()
+        self.assertIsNone(self.store.read('tag-distribute-internal-start', self.key))
+        self.assertIsNone(self.store.read('tag-distribute-internal-result', self.key))
+        runner.side_effect = None
+        with patch.dict(os.environ, pushed, clear=True), self.assertRaisesRegex(ValueError, 'start record'):
+            action.stage()
+        self.assertEqual(runner.call_count, 2)
+        self.assertIsNone(self.store.read('tag-distribute-internal-start', self.key))
+        self.assertIsNone(self.store.read('tag-distribute-internal-result', self.key))
+        runner.side_effect = self._invoke_tag_distribute_start
+        with patch.dict(os.environ, pushed, clear=True):
+            action.stage()
+        self.assertEqual(runner.call_count, 3)
+        start = self.store.read('tag-distribute-internal-start', self.key)
+        self.assertIsNotNone(start)
+        self.assertEqual((start['route'], start['event'], start['runId']), ('internal', 'push', claim['runId']))
+        self.assertEqual(self.store.read('tag-distribute-internal-result', self.key),
+                         dict(intent=start, status='completed'))
 
     def test_c2_exact_sealed_reservation(self):
         row = dict(id=self.proof['reservations'][0]['id'], state='AWAITING_UPLOAD', errors=[], buildId=None)

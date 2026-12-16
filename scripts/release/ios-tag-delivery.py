@@ -161,6 +161,23 @@ def previous_claim(store, train, refs, *, owner=None):
     return int(row['n'])
 
 
+def dispatch_triggering_ref(env):
+    operation = env['RELEASE_OPERATION']
+    event = env['GITHUB_EVENT_NAME']
+    legacy = event == 'push' and operation == 'package' and env['GITHUB_REF'] == 'refs/tags/' + env['RELEASE_TAG']
+    require(legacy or (event == 'workflow_dispatch' and operation in {'package', 'package-upload', 'upload'}),
+            'Invalid dispatch allocation')
+    if legacy:
+        return env['GITHUB_REF']
+    if operation == 'package' and env.get('RELEASE_DESTINATION') == 'github-draft':
+        profile = env.get('RELEASE_PROFILE', '')
+        expected = f"candidate/ios/{env['RELEASE_VERSION']}-{profile}.{env['RELEASE_BUILD']}"
+        require(bool(profile) and env.get('RELEASE_TAG') == expected,
+                'Only the exact legacy Draft trigger may exclude itself')
+        return 'refs/tags/' + expected
+    return None
+
+
 def claim_dispatch(store, version, build, refs, asc_max, run_id, *, triggering_ref=None, imported=False):
     # Keep the dispatch export schema and host binding owned by the existing producer.
     train = high_water_key(store.application, version)
@@ -449,17 +466,14 @@ def main():
         refs = remote_tag_refs()
         if command == 'claim-dispatch':
             operation = os.environ['RELEASE_OPERATION']
-            event = os.environ['GITHUB_EVENT_NAME']
-            legacy = event == 'push' and operation == 'package' and os.environ['GITHUB_REF'] == 'refs/tags/' + os.environ['RELEASE_TAG']
-            require(legacy or (event == 'workflow_dispatch' and operation in {'package', 'package-upload', 'upload'}),
-                    'Invalid dispatch allocation')
+            triggering_ref = dispatch_triggering_ref(os.environ)
             if operation != 'package':
                 require(os.environ['GITHUB_RUN_ATTEMPT'] == '1', 'Invalid allocation attempt')
             imported = operation == 'upload'
             claim_dispatch(store, os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'], refs,
                            '0' if operation == 'package' else os.environ['ASC_MAX_BUILD'],
                            os.environ['PACKAGE_RUN_ID'] if imported else os.environ['GITHUB_RUN_ID'],
-                           triggering_ref=os.environ['GITHUB_REF'] if legacy else None, imported=imported)
+                           triggering_ref=triggering_ref, imported=imported)
             return
         require(os.environ['GITHUB_EVENT_NAME'] == 'push' and os.environ['GITHUB_REF'] in refs
                 and os.environ['GITHUB_REF'] == 'refs/tags/' + os.environ['RELEASE_TAG'],

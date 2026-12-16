@@ -1198,7 +1198,7 @@ def cloud_upload_source(store):
     return package
 
 
-def tag_terminal(store, key, claim, origin):
+def tag_terminal(store, key, claim, origin, producer=None):
     package = store.read('package', key)
     terminal = store.read('upload-result', key)
     version, build, profile = (os.environ['RELEASE_' + k] for k in ('VERSION', 'BUILD', 'PROFILE'))
@@ -1206,18 +1206,34 @@ def tag_terminal(store, key, claim, origin):
             or claim.get('status') != 'claimed' or claim['tag'] != f'candidate/ios/v{version}.{build}-{profile}'
             or (claim['version'], claim['build'], claim['channel']) != (version, build, profile)
             or (package['version'], package['build'], package['profile']) != (version, build, profile)
+            or claim['signingMode'] not in {'manual', 'cloud'}
             or package['signingMode'] != claim['signingMode'] or claim['attempt'] != '1'
             or (claim['sourceSha'], claim['sourceTree']) != source()
             or os.environ['GITHUB_REF'] != 'refs/heads/' + claim['line']
-            or origin != dict(repository=durable.REPOSITORY, runId=int(claim['runId']), attempt=1,
-                              runIdLocal=f"ios-gh-{claim['runId']}-1", sourceSha=claim['sourceSha'],
+            or not os.environ.get('UPLOAD_RUN_ID')):
+        raise ValueError('Uploaded receipt differs from tag allocation')
+    if producer is None:
+        recovered = store.read('archive-recovery', key)
+        start = store.read('export-start', key) if recovered is not None else None
+        try:
+            producer_run, producer_attempt, _ = durable.tag_producer(claim, start, recovered)
+        except ValueError as error:
+            raise ValueError('Uploaded receipt differs from tag allocation') from error
+    else:
+        producer_run, producer_attempt = producer
+    if (not isinstance(origin, dict)
+            or type(origin.get('runId')) is not int or origin['runId'] <= 0
+            or type(origin.get('attempt')) is not int or origin['attempt'] <= 0
+            or producer_run != str(origin['runId']) or producer_attempt != str(origin['attempt'])
+            or origin != dict(repository=durable.REPOSITORY, runId=origin['runId'], attempt=origin['attempt'],
+                              runIdLocal=f'ios-gh-{producer_run}-{producer_attempt}', sourceSha=claim['sourceSha'],
                               sourceTree=claim['sourceTree'], manifestSha256=os.environ['RELEASE_MANIFEST_SHA256'])
-            or claim['runId'] != os.environ['PACKAGE_RUN_ID'] or not os.environ.get('UPLOAD_RUN_ID')):
+            or producer_run != os.environ['PACKAGE_RUN_ID']):
         raise ValueError('Uploaded receipt differs from tag allocation')
     intent = store.read('upload-start', key)
     parameters = {}
     if claim['signingMode'] == 'manual' and claim['line'] == 'main':
-        parameters = dict(manualDeliverySchema=recovery.SCHEMA, producerRun=claim['runId'], producerAttempt='1',
+        parameters = dict(manualDeliverySchema=recovery.SCHEMA, producerRun=producer_run, producerAttempt=producer_attempt,
                           uploadRun=intent['parameters']['uploadRun'], uploadAttempt='1',
                           ipaSha256=package['ipa']['sha256'], inputSha256=None)
     tag_tools().verify_upload(claim, package, intent, terminal, store.application, parameters=parameters)
@@ -1326,13 +1342,35 @@ def import_package():
                 raise ValueError('Original cloud reservation differs')
             output('reservation', json.dumps(proof, separators=(',', ':')))
         if claim:
-            if (original.get('event') != 'push' or original.get('head_branch') != claim['tag']
-                    or original.get('status') != 'completed' or original.get('run_attempt') != 1
-                    or original.get('path') != '.github/workflows/ios-delivery.yml'
-                    or original.get('id') != package_run or original.get('head_sha') != sha
-                    or any(original.get(k, {}).get('id') != durable.REPOSITORY_ID for k in ('repository', 'head_repository'))):
-                raise ValueError('Tag producer changed')
-            terminal = tag_terminal(store, budget, claim, origin)
+            recovered = store.read('archive-recovery', budget)
+            if recovered is not None:
+                try:
+                    producer_run, producer_attempt, _ = durable.tag_producer(
+                        claim, store.read('export-start', budget), recovered)
+                except ValueError as error:
+                    raise ValueError('Tag producer changed') from error
+                if (repository != durable.REPOSITORY
+                        or producer_run != str(package_run) or producer_attempt != str(origin['attempt'])
+                        or type(origin.get('runId')) is not int or type(origin.get('attempt')) is not int
+                        or (claim['sourceSha'], claim['sourceTree']) != (sha, tree)
+                        or (claim['version'], claim['build'], claim['channel']) != (
+                            os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'], os.environ['RELEASE_PROFILE'])):
+                    raise ValueError('Tag producer changed')
+                push_run = api(f"actions/runs/{claim['runId']}/attempts/1")
+                recovery_run = (original if original.get('run_attempt') == int(producer_attempt)
+                                else api(f'actions/runs/{package_run}/attempts/{producer_attempt}'))
+                if (not durable.valid_tag_run(claim, push_run, claim['runId'], '1', sha=sha)
+                        or not durable.valid_tag_run(claim, recovery_run, producer_run, producer_attempt,
+                                                     recovered=True, sha=sha)):
+                    raise ValueError('Tag producer changed')
+            else:
+                producer_run, producer_attempt = claim.get('runId'), '1'
+                if (producer_run != str(package_run)
+                        or type(origin.get('runId')) is not int or type(origin.get('attempt')) is not int
+                        or origin['attempt'] != 1
+                        or not durable.valid_tag_run(claim, original, producer_run, '1', sha=sha)):
+                    raise ValueError('Tag producer changed')
+            terminal = tag_terminal(store, budget, claim, origin, (producer_run, producer_attempt))
             path = staged/'apple-upload-result.json'
             if sealed is not None:
                 if any(transport.RECORD.fullmatch(item.name) for item in staged.iterdir()):
@@ -1457,23 +1495,84 @@ def stage():
         with input_file.open('x') as f:
             f.write(os.environ['RELEASE_INPUT'])
         args += ['--input', str(input_file)]
+    dist_env = {}
     if distribution is not None:
         dist_store, dist_key, prefix, intent = distribution
-        if dist_store.read(f'{prefix}-result', dist_key) is not None:
+        if (dist_store.read(f'{prefix}-result', dist_key) is not None
+                or dist_store.read(f'{prefix}-start', dist_key) is not None):
             raise ValueError('Allocation already recorded; reconcile instead of replaying')
-        dist_store.create(f'{prefix}-start', dist_key, intent)
+        dist_env = {
+            TAG_DISTRIBUTE_START_FLAG: 'true',
+            TAG_DISTRIBUTE_START_JSON: json.dumps(dict(key=dist_key, prefix=prefix, intent=intent), sort_keys=True),
+        }
     if manual_delivery():
         with runner_job_scratch('aegis-ios-upload-') as scratch:
-            environment = dict(os.environ, TMPDIR=str(scratch))
+            environment = {k: v for k, v in os.environ.items() if k not in TAG_DISTRIBUTE_ENV}
+            environment['TMPDIR'] = str(scratch)
+            environment.update(dist_env)
             if os.environ.get('RELEASE_RECOVERY_KIND') in recovery.ALPHA_KINDS:
                 delivery = recoverable_delivery()
                 _, owner = delivery.owners()
                 environment['AEGIS_IOS_MANUAL_ALPHA_INPUTS'] = str(delivery.attempt(owner) / 'inputs')
             run(ROOT/'release', 'ios', operation, *args, environment=environment)
+    elif dist_env or any(k in os.environ for k in TAG_DISTRIBUTE_ENV):
+        environment = {k: v for k, v in os.environ.items() if k not in TAG_DISTRIBUTE_ENV}
+        environment.update(dist_env)
+        run(ROOT/'release', 'ios', 'upload' if operation == 'draft' else operation, *args, environment=environment)
     else:
         run(ROOT/'release', 'ios', 'upload' if operation == 'draft' else operation, *args)
     if distribution is not None:
+        if dist_store.read(f'{prefix}-start', dist_key) != intent:
+            raise ValueError('Tag distribution start record missing or changed; reconcile before recording result')
         dist_store.create(f'{prefix}-result', dist_key, dict(intent=intent, status='completed'))
+
+
+TAG_DISTRIBUTE_START_FLAG = 'RELEASE_TAG_DISTRIBUTE_START'
+TAG_DISTRIBUTE_START_JSON = 'RELEASE_TAG_DISTRIBUTE_START_JSON'
+TAG_DISTRIBUTE_ENV = (TAG_DISTRIBUTE_START_FLAG, TAG_DISTRIBUTE_START_JSON)
+TAG_DISTRIBUTE_INTENT_KEYS = frozenset({
+    'route', 'destination', 'tag', 'channel', 'version', 'build',
+    'manifestSha256', 'event', 'job', 'runId', 'attempt',
+})
+
+
+def tag_distribute_start():
+    if os.environ.get(TAG_DISTRIBUTE_START_FLAG) != 'true':
+        raise ValueError('Tag distribution start guard is not enabled')
+    raw = os.environ.get(TAG_DISTRIBUTE_START_JSON)
+    if not raw:
+        raise ValueError('Missing tag distribution start payload')
+    data = json.loads(raw)
+    if not isinstance(data, dict) or set(data) != {'key', 'prefix', 'intent'}:
+        raise ValueError('Invalid tag distribution start payload')
+    key, prefix, intent = data['key'], data['prefix'], data['intent']
+    if (not isinstance(key, str) or not isinstance(prefix, str) or not isinstance(intent, dict)
+            or set(intent) != TAG_DISTRIBUTE_INTENT_KEYS
+            or not all(isinstance(v, str) for v in intent.values())):
+        raise ValueError('Invalid tag distribution start payload')
+    route = intent['route']
+    expected_destination = 'testflight-external' if route == 'external' else 'testflight-internal'
+    if (route not in {'internal', 'external'}
+            or prefix != f'tag-distribute-{route}'
+            or intent['destination'] != expected_destination
+            or key != durable.key(intent['version'], intent['build'])
+            or os.environ.get('RELEASE_STAGE') != 'distribute'
+            or os.environ.get('RELEASE_VERSION') != intent['version']
+            or os.environ.get('RELEASE_BUILD') != intent['build']
+            or os.environ.get('RELEASE_MANIFEST_SHA256') != intent['manifestSha256']
+            or os.environ.get('RELEASE_DESTINATION', 'testflight') != intent['destination']
+            or os.environ.get('GITHUB_EVENT_NAME', '') != intent['event']
+            or os.environ.get('GITHUB_JOB', '') != intent['job']
+            or os.environ.get('GITHUB_RUN_ID', '') != intent['runId']
+            or os.environ.get('GITHUB_RUN_ATTEMPT') != intent['attempt']):
+        raise ValueError('Tag distribution start payload differs from environment')
+    store = durable.records()
+    claim = store.read('tag-delivery', key)
+    if not isinstance(claim, dict) or (claim.get('tag') or '') != intent['tag'] or (claim.get('channel') or '') != intent['channel']:
+        raise ValueError('Tag distribution start payload differs from claimed package')
+    if store.read(f'{prefix}-result', key) is not None:
+        raise ValueError('Allocation already recorded; reconcile instead of replaying')
+    store.create(f'{prefix}-start', key, intent)
 
 
 if __name__ == '__main__':
@@ -1489,4 +1588,5 @@ if __name__ == '__main__':
      'cleanup-private-beta-restore': cleanup_private_beta_restore,
      'private-beta-evidence': private_beta_evidence, 'cleanup-private-beta': cleanup_private_beta,
      'retain-private-beta': retain_private_beta, 'restore-private-beta': restore_private_beta,
-     'cleanup-private-beta-handoff': cleanup_private_beta_handoff}[sys.argv[1]]()
+     'cleanup-private-beta-handoff': cleanup_private_beta_handoff,
+     'tag-distribute-start': tag_distribute_start}[sys.argv[1]]()
