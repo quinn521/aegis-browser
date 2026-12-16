@@ -151,6 +151,16 @@ class ProductDeliveryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.read('export-start', self.key)
 
+    def test_tag_claims_and_retirements_are_create_only(self):
+        for kind, key in (('tag-delivery', self.key), ('build-high-water', self.key + '/0'), ('tag-retired', self.key)):
+            self.store.create(kind, key, {'n': '48'})
+            self.assertEqual(self.store.read(kind, key), {'n': '48'})
+            with self.assertRaises(ValueError):
+                self.store.create(kind, key, {'n': '49'})
+        for kind, key in (('not-a-kind', self.key), ('export-start', self.key + '/1'), ('build-high-water', self.key + '/01')):
+            with self.assertRaises(ValueError):
+                self.store.path(kind, key)
+
 
 if __name__ == '__main__':
     unittest.main()

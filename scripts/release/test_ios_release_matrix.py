@@ -554,7 +554,7 @@ class ManualRecoveryAndReconcileCartesianMatrix(unittest.TestCase):
                     source_sha=SHA,
                 )
                 with self.assertRaises(ValueError):
-                    plan.resolve_recovery(planned, store)
+                    plan.resolve_recovery(planned, store, ref='refs/heads/main')
                 continue
 
             self._seed_allocation(api, store, profile=profile, kind=kind, runner=runner, build=build)
@@ -563,7 +563,7 @@ class ManualRecoveryAndReconcileCartesianMatrix(unittest.TestCase):
                 {'operation': '恢复交付', 'version': VERSION, 'build': build, 'original_run_id': '3901'},
                 source_sha=SHA,
             )
-            plan.resolve_recovery(planned, store)
+            plan.resolve_recovery(planned, store, ref='refs/heads/main')
             plan.signing_runner(planned, {
                 'SHARED_IOS_LABEL': 'aegis-ios-upstream-migration',
                 'PRIVATE_ALPHA_LABEL': 'homeguard-release',

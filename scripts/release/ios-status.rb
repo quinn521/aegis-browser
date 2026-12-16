@@ -7,17 +7,23 @@ source = AegisRelease.source
 AegisRelease.command('node', File.join(AegisRelease::ROOT, 'scripts/ci/ios-release-preflight.mjs'), '--sha', source.fetch('sha'))
 require 'spaceship'
 mode = ENV.fetch('RELEASE_QUERY_MODE', 'status')
-AegisRelease.require!(%w[status wait release-wait unused manual-precheck manual-recovery].include?(mode), 'Unknown read-only query mode')
+AegisRelease.require!(%w[status wait release-wait unused manual-precheck manual-recovery recovery-unused max-build].include?(mode), 'Unknown read-only query mode')
 begin
   token = Spaceship::ConnectAPI::Token.create(**AegisRelease::BuildStatus.token_options)
   api = AegisRelease::AscApi.new(token: token, read_only: true)
   query = AegisRelease::BuildStatus.new(version: ENV.fetch('RELEASE_VERSION'), build: ENV.fetch('RELEASE_BUILD'), api: api)
-  if mode == 'manual-precheck'
+  if mode == 'recovery-unused'
+    query.verify_cloud_inventory!(query.delivery_inventory, JSON.parse(ENV.fetch('SEALED_RESERVATION')), source)
+    exit
+  elsif mode == 'manual-precheck'
     occupied = query.delivery_occupied?
   elsif mode == 'manual-recovery' && ENV['RELEASE_WAIT_FOR_UPLOAD_VISIBILITY'] == 'true'
     inventory = query.wait_for_delivery_visibility
   elsif mode == 'manual-recovery'
     inventory = query.delivery_inventory(checksum: true)
+    if !ENV['SEALED_RESERVATION'].to_s.empty? && !inventory.fetch('uploads').empty?
+      query.verify_cloud_inventory!(inventory, JSON.parse(ENV.fetch('SEALED_RESERVATION')), source)
+    end
   end
 rescue StandardError
   raise unless mode == 'manual-precheck'
@@ -26,6 +32,13 @@ rescue StandardError
 end
 if mode == 'manual-precheck'
   abort 'Apple already has this build or upload; use Status or Recover delivery.' if occupied
+  exit
+elsif mode == 'max-build'
+  maximum = query.maximum_build
+  File.open(ENV.fetch('GITHUB_OUTPUT'), 'a') { |file| file.puts("max=#{maximum}") }
+  build = ENV.fetch('RELEASE_BUILD').to_i
+  imported = ENV['IMPORT_KIND'] == 'store' && ENV['RELEASE_STAGE'] == 'upload'
+  abort "Build fails App Store Connect ordering at #{maximum}." if build < maximum || (build == maximum && !imported)
   exit
 elsif mode == 'manual-recovery'
   File.open(ENV.fetch('GITHUB_OUTPUT'), 'a') { |f| f.puts("inventory=#{JSON.generate(inventory)}") }

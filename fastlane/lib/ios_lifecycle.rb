@@ -249,6 +249,12 @@ module AegisRelease
       item = ready_build
       external = @request.destination == 'testflight-external'
       # Resolve IDs before journaling. Submit external beta review only on this explicit route.
+      item.fetch('id')
+      selected.each { |g| g.fetch('id') }
+      if ENV['RELEASE_TAG_DISTRIBUTE_START'] == 'true'
+        AegisRelease.command('python3', File.join(@request.root, 'scripts/release/ios-action.py'),
+                             'tag-distribute-start', cwd: @request.root)
+      end
       @http.post('betaAppReviewSubmissions', 'data' => { 'type' => 'betaAppReviewSubmissions',
                  'relationships' => { 'build' => { 'data' => { 'type' => 'builds', 'id' => item.fetch('id') } } } }) if external
       @http.post("builds/#{item.fetch('id')}/relationships/betaGroups", 'data' => selected.map { |g| { 'type' => 'betaGroups', 'id' => g.fetch('id') } })

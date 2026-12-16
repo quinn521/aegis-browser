@@ -10,10 +10,9 @@ New packages default to **cloud** in both forms, the CLI, Fastlane and candidate
 tags. Use **manual** explicitly for the existing certificate/profile fallback:
 Actions **Signing mode → manual**, CLI `--signing-mode manual`, Fastlane
 `signing_mode:manual`. Cloud packaging uses the admitted macOS runners configured
-in the workflow without importing a Distribution P12. Cloud failure stops the attempt;
-manual is an operator selection, with a new run ID and an unused build.
+in the workflow without importing a Distribution P12. After interruption, reconcile an existing upload intent read-only. For a non-tag cloud package sealed and proven never uploaded, **Full → Upload** can use the original receipt and IPA after source, artifact, Apple state and replay checks pass. Repackaging with manual signing requires a new run ID and an unused build.
 
-两个表单、CLI、Fastlane 和 candidate tag 的新包均默认 **cloud**。显式回退选择：Actions 的 **Signing mode → manual**、CLI 的 `--signing-mode manual`、Fastlane 的 `signing_mode:manual`。cloud 使用工作流指定且通过准入的 macOS runner，不导入分发 P12；失败后停止，由操作者核对状态并选择 manual、未占用 build 与新 run ID。
+两个表单、CLI、Fastlane 和 candidate tag 的新包均默认 **cloud**。显式回退选择：Actions 的 **Signing mode → manual**、CLI 的 `--signing-mode manual`、Fastlane 的 `signing_mode:manual`。cloud 使用通过准入的 macOS runner，不导入分发 P12。中断后已有上传意向时只读对账。非 Tag 的 cloud 包若已封存且能证明未上传，源码、工件、Apple 状态及防重传检查通过后，可凭原回执走 **Full → Upload** 上传原 IPA。改用 manual 重新打包才需未占用的 build 和新 run ID。
 
 Signing mode applies only to **Package**, **Package and upload**, and **Draft**.
 Leave it at the default for **Status**, **Wait** and existing-package stages;
@@ -21,6 +20,19 @@ those routes use the retained package evidence. Lightweight and ordinary
 annotated tags select cloud; see the [explicit manual tag format](ios-cloud-signing-poc.md#current-signing-default-and-manual-fallback).
 
 签名模式仅作用于 **Package**、**Package and upload** 和 **Draft**。**Status**、**Wait** 及已有包阶段可保持默认，按保留的包身份和签名证据处理。轻量或普通注释 tag 默认 cloud；显式 manual tag 格式见上述指南。
+
+## Candidate tags / 候选标签
+
+Legacy `candidate/ios/<version>-<profile>.<build>` ends at a private Draft. New `candidate/ios/vA.B.C.N-<channel>` delivery is off by default. An Admin must push the exact project version and build at the unique admitted line tip. Neither the fork `1.5 (194)` nor upstream main `12.0 (450)` matches the three-component requirement. Proposal #374 remains open.
+
+- Require `AEGIS_IOS_RELEASE_ENABLED=true`, an explicit comma-separated `AEGIS_IOS_TAG_DELIVERY_CHANNELS` list and existing internal groups in `AEGIS_IOS_TAG_ALPHA_GROUPS`, `AEGIS_IOS_TAG_BETA_GROUPS` or `AEGIS_IOS_TAG_RELEASE_GROUPS`. Confirm the signing Mac is online. Manual signing on main requires the named signing runner.
+- After upload and Wait, internal distribution uses the verified upload receipt. Leave `AEGIS_IOS_TAG_BETA_EXTERNAL_GROUPS` empty to skip external Beta. To enable it, protect `aegis-ios-tag-beta-external` with required reviewers and configure the same ASC key ID, issuer and Base64 key there. Approval permits external assignment and Beta Review. No App Store submission or public release is included.
+- Build ordering remains active when tag channels are disabled. Legacy Draft and Package check historical tags and permanent claims. New dispatch uploads also check ASC. Standalone Full uploads can retain their own allocation.
+- Use **Simple → 恢复交付** on the original line with version, build and original run ID. Cloud recovery requires the original sealed IPA within 30 days, an unexpired artifact, unchanged source, no intent, pending writer or Apple build, and an exact match to the sealed empty Xcode reservation inventory. Confirmed artifact loss or expiry permits retirement only after Apple reports no build or upload.
+- After upload intent, never resend. If both Apple inventories are empty, start a separate recovery at least 60 minutes after the first observation. Continued absence retires the number. Successful reconciliation or verification of a completed upload produces a Full receipt in the recovery summary. Import still requires the original source and sealed package.
+- Use Full with the original internal groups. **Distribute external** for a Beta tag requires the enabled channel, the same external groups recorded at allocation and configured now, and approval for this run by a named User reviewer of `aegis-ios-tag-beta-external`. Tag Wait only observes processing. The public release validator requires a main dispatch producer and separate Release Wait evidence.
+
+旧格式只生成私有 Draft。新格式按通道显式开启，须由 Admin 推送，工程版本和 build、发布线 tip 与质量检查均须匹配。先确认签名 Mac 在线。上传并等待处理后按通道分发至内部组。Beta 外测另需指定外部组、配置受保护环境的 ASC 凭据并获得审批。恢复时在原发布线选 Simple → 恢复交付，填写原 run ID、版本和 build。有上传意向只对账，禁止重传。详见 [SDD §8](../plans/ios-tag-delivery/SDD.zh-CN.md)。
 
 ## Simple / 日常操作
 
@@ -32,8 +44,10 @@ Enter **Version** and **Build** separately. For a new package, choose **Product*
 | --- | --- | --- |
 | **Status** (default) | Query the exact version and build in TestFlight. Leave **Product** at its default. | 查询指定版本和构建号的 TestFlight 状态，**Product** 保持默认。 |
 | **Wait** | Wait up to 30 minutes for processing. Leave **Product** at its default. | 等待处理，最多 30 分钟，**Product** 保持默认。 |
+| **Release Wait** | Simple on upstream main only. Wait read-only for up to 30 minutes. Success writes the minimized Apple status receipt for GitHub Release. Failure or timeout produces no release receipt. | 仅上游 main 的 Simple。只读等待最多 30 分钟，成功后生成 GitHub Release 专用的精简 Apple 回执，失败或超时不生成发布回执。 |
 | **Package** | Produce an IPA, dSYM and manifest for an unused build number. | 使用未占用的构建号，生成 IPA、dSYM 和清单。 |
-| **Package and upload** | Check availability, package once and upload that IPA to TestFlight. Check **Status** before retrying after an uncertain result. | 检查构建号是否可用，打包后将同一份 IPA 上传至 TestFlight。结果不明时，先用 **Status** 核对状态。 |
+| **Package and upload** | Check availability, package once and upload that IPA to TestFlight. Reconcile uncertain outcomes read-only. | 检查构建号是否可用，打包后将同一份 IPA 上传至 TestFlight。结果不明时只读对账。 |
+| **恢复交付** | Direct Simple dispatch on upstream main for an enrolled manual **Package and upload**. Enter version, build and the original allocation run ID. Recovery uses the original signing Mac and reconciles read-only if upload started or Apple evidence is inconclusive. | 仅从上游 main 的 Simple 直接发起，适用于已登记的 manual **Package and upload**。输入版本、build 和原占号 run ID。恢复绑定原签名机；上传已开始或 Apple 证据不明确时只读对账。 |
 
 **Status** and receipt-free **Wait** use only the exact version and build. Both are read-only.
 
@@ -273,11 +287,28 @@ runner recorded by the original attempt.
   original IPA remains on the signing Mac and the upload is blocked.
 - Once the intent exists, the recovery run reads Apple only. A temporarily absent
   Apple upload gets a bounded wait with the last observation in the Summary.
-  A missing Apple IPA SHA-256 leaves package provenance unverified.
+  To confirm provenance, recovery requires exactly one matching upload linked
+  to the exact Apple build, with a receipt for a single IPA asset. Apple's IPA
+  SHA-256 can match the permanent seal directly. For an altool MD5 receipt,
+  recovery needs the retained IPA under its formal filename on the original
+  signing Mac. It checks the sealed size and computes both hashes in one read.
+  Only after the SHA-256 matches the seal can the local MD5 confirm Apple's MD5.
+- A missing Apple MD5 is acceptable if the SHA-256 matches. A reported MD5
+  without a matching local MD5, or a conflicting SHA-256, rejects that upload.
+  Apple may omit the filename or size. When present in both records, each must
+  match. If neither checksum can establish a unique match, keep the outcome
+  unverified and reconcile read-only. Do not reupload.
 
 只供内测的构建统一使用 **Alpha**。选择 Alpha、Beta 或 Release 后，从 **Package and
 upload / manual** 开始。恢复只需填写版本、build 和首次占号的 run ID。当前源码必须与
 原交付完全一致才允许归档或上传。已开始上传的旧源码交付仍可只读对账。
+
+确认来源需要原上传意向，以及唯一一条关联到该 Apple build 且文件回执只含一份 IPA 资产的匹配上传记录。
+Apple 的 SHA-256 可直接与封存摘要核对。若 altool 只返回 MD5，原签名机须保留正式文件名的 IPA。
+核对封存大小后，在同一次读取中计算 SHA-256 和 MD5，只有 SHA-256 与封存值一致，才用该 MD5 比对 Apple 回执。
+Apple 缺少 MD5 时可凭匹配的 SHA-256 确认。已报告的 MD5 无法在本地验证、任一摘要冲突，
+或双方都有的文件名、大小不符，均排除该条记录。Apple 缺少文件名或大小本身不影响摘要匹配。
+缺少可核实的摘要、没有唯一匹配或读取不完整时，只读对账，不重传。
 
 Sealed packages are retained under
 `~/.local/share/aegis-ios-manual-delivery/VERSION/BUILD/UTC-runID-ATTEMPT/package/`
@@ -429,9 +460,8 @@ The **iOS Delivery · Bot** controller reuses the existing Simple/Full engine. A
 Admin starts it on current `main`, selecting the exact version/build, product and
 operation. **Package and upload** monitors its exact producer run and then starts
 read-only **Wait** for that same coordinate. **Draft** uses the existing Full route
-and requires an administrator-created, source-matching candidate tag. The Bot
-cannot create candidate tags, distribute to external testers, submit App Review
-or publish a public GitHub Release.
+and requires an administrator-created, source-matching candidate tag. External
+TestFlight distribution and App Store submission require separate authorization.
 
 Register a dedicated GitHub App with only repository **Actions: write**,
 **Contents: read** and implicit **Metadata: read**. Install it on an explicitly
@@ -454,8 +484,17 @@ limited to the canonical repository and required permissions; the key is never
 passed to delivery jobs. Signing and store jobs continue using their existing
 environments and credentials.
 
-The Bot's five permitted operations are **Package**, **Package and upload**,
-**Draft**, **Status**, and **Wait**. External App clients must supply
+The controller offers eight options. **Package**, **Package and upload**,
+**Draft**, **Status**, and **Wait** operate on delivery or Apple status.
+**Preview GitHub release**, **Publish prerelease**, and **Promote to stable**
+each require a separate human Admin request for the Release product. For these
+three the pinned App dispatches **Release Wait**, then dispatches the release
+child with the successful status run ID, approved source SHA and controller
+identity. Preview is read-only. The child uses its own job-scoped
+`GITHUB_TOKEN` for publication. Stable promotion also requires production
+Environment approval of the exact plan. [Publication operations](ios-github-public-releases.md)
+
+External App clients invoking admitted Simple/Full operations must supply
 `approved_source_sha` with the exact current main SHA to Simple/Full. Every
 protected delivery job checks the Bot identity and that source again. Human
 operators retain their existing Admin requirement. Coverage, validation, cleanup,
@@ -483,10 +522,13 @@ moves, the pinned request fails closed. Installation, credentials, required
 approvals and an actual App-triggered delivery are live acceptance gates; checked-in
 source alone does not establish that the Bot is enabled.
 
-专用 Bot 只负责受限触发和状态跟踪，继续使用既有签名、上传、验包与防重复机制。
-管理员从当前 main 发起；打包上传成功后，自动等待同一版本/build 的 Apple 处理。
-失败或结果不明时保留原始运行和回执，先查询对账。公开 Release、外测分发与正式送审
-保持管理员显式操作，不能由 Bot 自动推进。
+控制器有八个选项。**Package**、**Package and upload**、**Draft**、**Status** 和 **Wait**
+用于交付或查询。普通打包上传成功后只会自动派发同一版本/build 的只读 **Wait**。
+**Preview GitHub release**、**Publish prerelease** 和 **Promote to stable** 须由真人 Admin
+在当前 main 的控制器上分别对 Release 产品发起。固定 App 身份先派发 **Release Wait**，
+再将成功的状态 run ID、批准的源码 SHA 和控制器身份传给发布子工作流。预览为只读；
+实际发布使用子工作流发布作业的 `GITHUB_TOKEN`，提升 stable 还须通过绑定计划摘要的生产环境审批。
+失败或结果不明时保留运行和回执，先只读对账。外测分发与正式送审仍需单独授权。
 
 The checked-in Actions, release scripts and Fastlane lanes execute independently
 of an AI assistant. Once the exact current main has passed admission and signing

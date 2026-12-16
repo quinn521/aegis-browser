@@ -114,7 +114,7 @@ module AegisRelease
       @repository = options.fetch(:repository, REPOSITORY).to_s
       AegisRelease.require!(/\A[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*\z/.match?(repository), 'Invalid GitHub repository')
       AegisRelease.require!(!options[:repository] || destination == 'github-draft', '--repository is only for GitHub Draft')
-      native_version, native_build = native_identity
+      native_version, native_build = self.class.native_identity(root)
       @version = options.fetch(:version, native_version).to_s
       @build = options.fetch(:build, native_build).to_s
       pattern = /\A\d+\.\d+(?:\.\d+)?\z/
@@ -125,18 +125,23 @@ module AegisRelease
       @tag = options[:tag]&.to_s
       if destination == "github-draft"
         AegisRelease.require!(tag && /\Acandidate\/#{platform}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\z/.match?(tag) && !tag.include?(".."), "GitHub Draft requires --tag candidate/#{platform}/<version-build>")
-      else
-        AegisRelease.require!(tag.nil?, "--tag is only supported for github-draft")
-      end
-      if tag
         expected_tag = "candidate/ios/#{version}-#{profile}.#{build}"
         AegisRelease.require!(tag == expected_tag, 'Candidate tag identity must match version, profile and build')
+      elsif tag
+        AegisRelease.require!(ENV['GITHUB_ACTIONS'] == 'true' && ENV['GITHUB_EVENT_NAME'] == 'push' &&
+                              ENV['GITHUB_REF'] == "refs/tags/#{tag}" && ENV['RELEASE_TAG'] == tag &&
+                              tag == "candidate/ios/v#{version}.#{build}-#{profile}" &&
+                              /\A(?:0|[1-9]\d{0,9})(?:\.(?:0|[1-9]\d{0,9})){2}\z/.match?(version) &&
+                              (%w[testflight testflight-internal].include?(destination) ||
+                               (destination == 'testflight-external' && profile == 'beta')),
+                              'TestFlight requires the exact pushed candidate')
+        self.class.require_native_identity!(root, version, build)
       end
       @expected_digest = options[:manifest_sha256]&.to_s
       AegisRelease.require!(!expected_digest || /\A[0-9a-f]{64}\z/.match?(expected_digest), "Invalid manifest SHA-256")
     end
 
-    def native_identity
+    def self.native_identity(root = ROOT)
       # Read scalar text, not YAML-coerced floats (1.10 must not become 1.1).
       # Psych's syntax tree never constructs tagged objects or expands aliases.
       stream = Psych.parse_stream(File.read(File.join(root, 'apps/ios/project.yml')))
@@ -158,7 +163,7 @@ module AegisRelease
       raise Error, "Invalid native project YAML: #{e.class}"
     end
 
-    def native_yaml_value(node, key)
+    def self.native_yaml_value(node, key)
       AegisRelease.require!(node.is_a?(Psych::Nodes::Mapping), 'Expected native project settings mapping')
       pairs = node.children.each_slice(2).to_a
       AegisRelease.require!(pairs.all? { |k, _| k.is_a?(Psych::Nodes::Scalar) }, 'Invalid native project mapping key')
@@ -167,14 +172,20 @@ module AegisRelease
       matches.first&.last
     end
 
-    def native_scalar(node)
+    def self.native_scalar(node)
       AegisRelease.require!(node.is_a?(Psych::Nodes::Scalar) &&
                            [nil, 'tag:yaml.org,2002:str', 'tag:yaml.org,2002:int', 'tag:yaml.org,2002:float'].include?(node.tag),
                            'Expected native identity scalar')
       node.value
     end
 
-    private :native_yaml_value, :native_scalar
+    private_class_method :native_yaml_value, :native_scalar
+
+    def self.require_native_identity!(root, version, build)
+      expected_version, expected_build = native_identity(root)
+      AegisRelease.require!([version, build] == [expected_version, expected_build],
+                            "Packaging requires #{expected_version} (#{expected_build}) from apps/ios/project.yml; got #{version} (#{build})")
+    end
 
     def directory
       if platform == 'ios' && ENV['RELEASE_RECOVERABLE'] == 'true' && ENV['RELEASE_STAGE'] == 'package'
@@ -626,7 +637,9 @@ module AegisRelease
 
     def admit_source!(require_active_upload: false)
       sha = AegisRelease.source(request.root).fetch('sha')
-      env = { 'RELEASE_DESTINATION' => request.destination, 'RELEASE_TAG' => request.tag }
+      tag = ENV['IMPORT_KIND'] == 'tag-cloud' ? ENV.fetch('RELEASE_TAG') : request.tag
+      env = { 'RELEASE_DESTINATION' => request.destination, 'RELEASE_TAG' => tag,
+              'RELEASE_PROFILE' => request.profile, 'RELEASE_VERSION' => request.version, 'RELEASE_BUILD' => request.build }
       env['RELEASE_REQUIRE_ACTIVE_UPLOAD'] = 'true' if require_active_upload
       run('node', File.join(request.root, 'scripts/ci/ios-release-preflight.mjs'), '--sha', sha,
           env: env)
@@ -708,7 +721,9 @@ module AegisRelease
       selected = stage == 'distribute' ? client.groups : []
       parameters = { 'destination' => request.destination, 'groupIds' => selected.map { |g| g.fetch('id') },
                      'inputSha256' => value && Digest::SHA256.hexdigest(JSON.generate(value)) }
-      result = Journal.new(request, request.expected_digest).perform("ios-#{stage}", parameters) { yield client, value, selected }
+      tag_recovery = ENV['GITHUB_JOB'] == 'tag-beta-recovery' && ENV['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
+      operation = stage == 'distribute' && (request.tag || tag_recovery) && request.destination == 'testflight-external' ? 'ios-distribute-external' : "ios-#{stage}"
+      result = Journal.new(request, request.expected_digest).perform(operation, parameters) { yield client, value, selected }
       puts JSON.pretty_generate(result)
       result
     end

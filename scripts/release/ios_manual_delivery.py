@@ -292,9 +292,19 @@ class Delivery:
         if prior_recovery and isinstance(title, str) and title.startswith(prefix):
             match = COORDINATE.fullmatch(title[len(prefix):])
             matches_title = match is not None and allocation(self.store.application, *match.groups()) == self.key
+        if run.get('event') == 'push' and operation == PRIMARY and self.kind == 'standard':
+            tag = f'candidate/ios/v{self.version}.{self.build}-{self.profile}'
+            claim = self.store.read('tag-delivery', self.key) or {}
+            matches_title = (title == 'iOS Delivery package ' + tag and run.get('head_branch') == tag
+                             and run.get('path') == '.github/workflows/ios-delivery.yml'
+                             and claim.get('tag') == tag and claim.get('line') == 'main'
+                             and claim.get('signingMode') == 'manual' and claim.get('runId') == str(run_id)
+                             and claim.get('sourceSha') == self.source['sha'] and claim.get('sourceTree') == self.source['tree'])
+        else:
+            matches_title = matches_title and run.get('head_branch') == 'main' and run.get('event') == 'workflow_dispatch'
         if (run.get('id') != int(run_id) or run.get('run_attempt') != (attempt or 1) or run.get('head_sha') != self.source['sha']
-                or (status is not None and run.get('status') != status) or run.get('head_branch') != 'main'
-                or run.get('event') != 'workflow_dispatch' or run.get('path') not in WORKFLOWS
+                or (status is not None and run.get('status') != status)
+                or run.get('path') not in WORKFLOWS
                 or not matches_title
                 or any(run.get(k, {}).get('id') != self.store.repository_id for k in ('repository', 'head_repository'))):
             raise ValueError(f'GitHub run {run_id} is missing, changed, or still active')
