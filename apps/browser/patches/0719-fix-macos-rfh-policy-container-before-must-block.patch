@@ -12,10 +12,10 @@ SetPolicyContainerHost() before the MustBlockUnproxiedTransport() check
 so active document commits always have their policy container initialized.
 ---
 diff --git a/content/browser/renderer_host/render_frame_host_impl.cc b/content/browser/renderer_host/render_frame_host_impl.cc
-index 776cfed3d20c73d19de431ec1675500918968e65..baf9eb2cc154900be789777b47603ea2933a7ce5 100644
+index b4b94a65067c7e2711b521a9eb9ca2ee7e9c9acf..d55774bf446eb0473d3a7b70af7af570228a1584 100644
 --- a/content/browser/renderer_host/render_frame_host_impl.cc
 +++ b/content/browser/renderer_host/render_frame_host_impl.cc
-@@ -17389,6 +17389,18 @@ void RenderFrameHostImpl::TakeNewDocumentPropertiesFromNavigation(
+@@ -17391,6 +17391,18 @@ void RenderFrameHostImpl::TakeNewDocumentPropertiesFromNavigation(
    reporting_endpoints_.clear();
    CHECK(navigation_request);
  
@@ -34,7 +34,7 @@ index 776cfed3d20c73d19de431ec1675500918968e65..baf9eb2cc154900be789777b47603ea2
    // Reporting API: If a Reporting-Endpoints header was received with this
    // document over secure connection, send it to the network service to
    // configure the endpoints in the reporting cache.
-@@ -17410,15 +17422,6 @@ void RenderFrameHostImpl::TakeNewDocumentPropertiesFromNavigation(
+@@ -17412,15 +17424,6 @@ void RenderFrameHostImpl::TakeNewDocumentPropertiesFromNavigation(
          GetReportingSource(), origin, isolation_info_, endpoints);
    }
  

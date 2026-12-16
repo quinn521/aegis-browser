@@ -76,13 +76,22 @@ aegis_android_gn_args_match() {
 aegis_android_gn_args() {
   local args_file="$1"
   local profile="$2" host_arch="${3:-}"
-  local args tokens channel product
+  local args tokens channel product base_args
   args="$(cat "$args_file")" || return 1
-  tokens="$(aegis_android_gn_scan "" <<< "$args")" || return 1
+  # The committed sideload template uses DEV without enabling internal options.
+  # Normalize only this explicit pair before deriving a different profile.
+  base_args="$args"
+  if grep -Fxq 'android_channel = "dev"' <<< "$args" &&
+     [[ "$(grep -Fxc 'aegis_android_access_product_channel = "debug"' <<< "$args")" == 1 ]]; then
+    base_args="$(sed -e 's/^android_channel = "dev"$/android_channel = "default"/' \
+      -e '/^aegis_android_access_product_channel = "debug"$/d' <<< "$args")"
+  fi
+  tokens="$(aegis_android_gn_scan "" <<< "$base_args")" || return 1
   if grep -Exq 'aegis_android_(internal_access_options|access_product_channel)' <<< "$tokens"; then
     echo "Android 基础参数不得开启内部 Access Options。" >&2
     return 1
   fi
+  if [[ "$profile" != default ]]; then args="$base_args"; fi
   # The pinned Linux Rust and Clang host tools are x86-64 even when
   # they execute through QEMU on Linux ARM64.
   if [[ "$host_arch" == aarch64 || "$host_arch" == arm64 ]]; then
@@ -114,7 +123,10 @@ aegis_android_verify_gn_args() {
   local effective_args enabled product channel
   local -a expected_args
   case "$profile" in
-    default) enabled=false product=unknown channel=default ;;
+    default) enabled=false product=debug channel=dev ;;
+    bundle-alpha) enabled=false product=alpha channel=canary ;;
+    bundle-beta) enabled=false product=beta channel=beta ;;
+    bundle-release) enabled=false product=stable channel=stable ;;
     internal-alpha) enabled=true product=alpha channel=canary ;;
     internal-debug) enabled=true product=debug channel=dev ;;
     *) return 1 ;;

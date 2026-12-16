@@ -43,12 +43,8 @@ test('Android delivery runs on canonical main and records the sealed package bef
   assert(simple.jobs.delivery.if.includes("github.ref == 'refs/heads/main'"));
   assert(simple.jobs.delivery.if.includes("github.repository == 'gcsagroup/aegis-browser'"));
   assert(!simple.jobs.delivery.if.includes('android-release-acceptance'));
-  assert.deepEqual(simple.on.push.branches, [
-    'codex/android-release-handoff',
-    'codex/android-delivery-modes',
-    'codex/android-github-public-release-20261119',
-  ]);
-  assert.equal(simple.jobs.contracts.if, "${{ github.repository == 'gcsagroup/aegis-browser' && github.event_name == 'push' }}");
+  assert.deepEqual(Object.keys(simple.on), ['workflow_dispatch']);
+  assert.deepEqual(Object.keys(simple.jobs), ['delivery']);
   assert(full.jobs.delivery.if.includes("github.ref == 'refs/heads/main'"));
   assert(full.jobs.delivery.if.includes("github.repository == 'gcsagroup/aegis-browser'"));
   assert(simple.on.workflow_dispatch.inputs.operation.options.includes('发布核对 / Release Wait'));
