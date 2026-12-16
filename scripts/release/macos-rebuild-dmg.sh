@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rebuild GCSA Aegis.app from a Chromium checkout on this Mac, then ad-hoc sign a DMG.
+# 重新构建 Mac 应用，只有显式指定的隔离演练才会临时签名。
 # Does not fetch Chromium and does not invent an app when the checkout is absent.
 set -euo pipefail
 
@@ -12,9 +12,23 @@ if [[ "$ARCH" != arm64 ]]; then
   printf 'This release runner/build supports arm64 only.\n' >&2
   exit 2
 fi
+# Only non-Actions local internal drills default to ad-hoc. Any GitHub Actions
+# environment (even with incomplete or synthetic-marked metadata) keeps
+# developer-id so downstream signing and provenance checks fail closed instead of
+# silently downgrading; callers must pass MACOS_SIGNING_MODE=ad-hoc explicitly.
+default_signing=ad-hoc
+if [[ "${GITHUB_ACTIONS:-}" == true || -n "${GITHUB_RUN_ID:-}" || -n "${GITHUB_RUN_ATTEMPT:-}" || \
+      "${RUNNER_ENVIRONMENT:-}" == github-hosted || "${RUNNER_ENVIRONMENT:-}" == self-hosted ]]; then
+  default_signing=developer-id
+fi
 build_args=()
 case "${3:-}" in
-  "") ;;
+  "")
+    if [[ "${MACOS_SIGNING_MODE:-$default_signing}" == ad-hoc ]]; then
+      export MACOS_SIGNING_MODE=ad-hoc
+      build_args=(--ad-hoc-dmg)
+    fi
+    ;;
   --ad-hoc-cd)
     if [[ "${MACOS_SIGNING_MODE:-ad-hoc}" != ad-hoc || -z "${CHROMIUM_ROOT:-}" || -z "${DEPOT_TOOLS_DIR:-}" ]]; then
       printf 'Ad-hoc CD requires ad-hoc signing and explicit source and depot_tools roots.\n' >&2

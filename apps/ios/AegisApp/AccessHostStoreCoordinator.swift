@@ -2487,7 +2487,8 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             // owned by the previous document's site toggle.
             let targetHost = current.isLoading
                 ? current.addressBarURL.flatMap(Self.httpHost) : host(for: current)
-            return current.browsingScopeID == key.scopeID && current.profile.isPrivate == key.isPrivate
+            return current.hostCoordinator === self && !current.isDisposed
+                && current.browsingScopeID == key.scopeID && current.profile.isPrivate == key.isPrivate
                 && targetHost == key.host
         }
         let reloads = affected.compactMap { current -> (BrowserTab, URLRequest)? in
@@ -2778,8 +2779,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         let key = AccessHostStoreKey(scopeID: tab.browsingScopeID, host: host, isPrivate: tab.profile.isPrivate)
         switch websiteRoute(tab: tab, url: url, key: key) {
         case .service, .overseas, .landing:
-            let canSend = tab.boundHostName == host.rawValue && readyWebsiteEndpoint(for: key) != nil
-                && registry.isBound(tab.instanceID.uuidString, to: key)
+            let canSend = readyWebsiteEndpoint(for: key) != nil && ownsHostStore(tab: tab, key: key)
             if canSend, AccessAccountNodeScheduler.isHighBandwidthVideoHost(host.rawValue) {
                 linkPortalSession?.recordHighBandwidthVideoDemand()
             }
@@ -3088,7 +3088,9 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         for tab: BrowserTab,
         members: [AccessSiteHost] = []
     ) -> AccessAutoRecoveryChange {
-        guard let host = host(for: tab) else { return .rejected(.noTrustedHost) }
+        guard tab.hostCoordinator === self, !tab.isDisposed, let host = host(for: tab) else {
+            return .rejected(.noTrustedHost)
+        }
         let scopeID = tab.browsingScopeID
         let isPrivate = tab.profile.isPrivate
         if !enabled {
@@ -3137,7 +3139,9 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
 
     @discardableResult
     func appendAutoRecoveryMember(_ member: AccessSiteHost, for tab: BrowserTab) -> AccessAutoRecoveryChange {
-        guard let host = host(for: tab) else { return .rejected(.noTrustedHost) }
+        guard tab.hostCoordinator === self, !tab.isDisposed, let host = host(for: tab) else {
+            return .rejected(.noTrustedHost)
+        }
         guard let prior = ruleGroups.group(
             primaryHost: host,
             scopeID: tab.browsingScopeID,
@@ -3163,7 +3167,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     func autoRecoveryGroups(for tab: BrowserTab) -> [AccessSiteRuleGroup] {
-        guard let host = host(for: tab) else { return [] }
+        guard tab.hostCoordinator === self, !tab.isDisposed, let host = host(for: tab) else { return [] }
         return ruleGroups.groups(
             containing: host,
             scopeID: tab.browsingScopeID,
@@ -3192,7 +3196,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     /// DEV/Alpha manual probe. Suggestions only; does not publish groups or prepare entries.
     @discardableResult
     func runProbe(for tab: BrowserTab, candidates: [AccessSiteHost]? = nil) -> Bool {
-        guard !tab.isDisposed, showsDebugSiteGroupDetails else { return false }
+        guard !tab.isDisposed, tab.hostCoordinator === self, showsDebugSiteGroupDetails else { return false }
         let tabID = tab.instanceID.uuidString
         let currentHost = host(for: tab)
         if probeBusyTabs.contains(tabID) {
@@ -3237,22 +3241,23 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 alreadyRequiringProxy: [],
                 requiresProxy: { [weak self] host in
                     await MainActor.run {
-                        self?.hostRequiresProxy(
-                            host,
-                            scopeID: scopeID,
-                            isPrivate: isPrivate
-                        ) ?? false
+                        // 任务已撤销或窗口已换站时，也禁止探测器走直连。
+                        guard let self, self.probeGenerations[tabID] == generation, !tab.isDisposed,
+                              tab.hostCoordinator === self, tab.browsingScopeID == scopeID,
+                              self.host(for: tab) == siteHost else { return true }
+                        return self.hostRequiresProxy(host, scopeID: scopeID, isPrivate: isPrivate)
                     }
                 }
             )
             guard !Task.isCancelled else { return }
             guard self.probeGenerations[tabID] == generation else { return }
-            if let siteHost, self.host(for: tab) != siteHost {
-                // In-place navigation left the originating site; drop stale suggestions.
+            if tab.isDisposed || tab.hostCoordinator !== self || tab.browsingScopeID != scopeID
+                || self.host(for: tab) != siteHost {
+                // 探测结果只属于发起时的标签、站点及代理会话。
                 self.probeLines[tabID] = nil
                 self.probeSiteHosts[tabID] = nil
             } else {
-                self.probeLines[tabID] = report.suggestionLines
+                self.probeLines[tabID] = report.suggestionLines { AegisLocalization.additional(String.LocalizationValue($0)) }
                 if let siteHost {
                     self.probeSiteHosts[tabID] = siteHost
                 }
@@ -3270,6 +3275,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         isPrivate: Bool
     ) -> Bool {
         let key = AccessHostStoreKey(scopeID: scopeID, host: host, isPrivate: isPrivate)
+        if protectedSites.contains(key) { return true }
         if websiteChoice(for: key) == .original { return false }
         if isMandatoryPortalOrRegionBypassHost(host.rawValue) { return false }
         if websiteChoice(for: key) == .service { return true }
@@ -3286,7 +3292,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
             }
         }
         if BrowserSession.openTabs().contains(where: {
-            $0.browsingScopeID == scopeID && $0.profile.isPrivate == isPrivate &&
+            $0.hostCoordinator === self && !$0.isDisposed && $0.browsingScopeID == scopeID && $0.profile.isPrivate == isPrivate &&
                 $0.boundHostName == host.rawValue && $0.proxyLandingParent != nil
         }) { return true }
         if websitePrivacyEnabled(for: key) { return true }
@@ -3579,9 +3585,10 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         }
         for key in affectedKeys { releaseUnstoredConsumerIfUnused(key) }
         tab.invalidateDeferredDocumentLoad()
-        if phases[tabID] == .preparing || phases[tabID] == .sent {
-            phases[tabID] = nil
-        }
+        // 新窗口构造首个标签时也走到这里。没有待恢复状态就不触发界面更新。
+        let clearsPhase = phases[tabID] == .preparing || phases[tabID] == .sent
+        guard clearsPhase || !affectedKeys.isEmpty else { return }
+        if clearsPhase { phases[tabID] = nil }
         revision &+= 1
     }
 
@@ -3618,7 +3625,14 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     func endPrivateSession(scopeID: String) {
-        protectedSites = protectedSites.filter { !$0.isPrivate || $0.scopeID != scopeID }
+        func belongsToSession(_ key: AccessHostStoreKey) -> Bool { key.isPrivate && key.scopeID == scopeID }
+        protectedSites = protectedSites.filter { !belongsToSession($0) }
+        websiteOnlyEndpoints = websiteOnlyEndpoints.filter { !belongsToSession($0) }
+        defaultProtectedHosts = defaultProtectedHosts.filter { !belongsToSession($0) }
+        websiteBindings = websiteBindings.filter { !belongsToSession($0.value.key) }
+        landingBindings = landingBindings.filter { !belongsToSession($0.value.parent) && !belongsToSession($0.value.destination) }
+        approvedOverseasGrants = approvedOverseasGrants.filter { !belongsToSession($0.value.key) }
+        committedOverseasGrants = committedOverseasGrants.filter { !belongsToSession($0.value.key) }
         for group in ruleGroups.revokeAll(scopeID: scopeID, isPrivate: true) {
             invalidateOperations(groupID: group.groupID)
         }
@@ -3640,7 +3654,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 publisher.release(for: operation.key)
             }
             executingTabs.removeValue(forKey: operation.tabID)
-            if let tab = BrowserSession.openTabs().first(where: { $0.instanceID.uuidString == operation.tabID }) {
+            if let tab = tabOwning(operation) {
                 tab.invalidateDeferredDocumentLoad()
             }
         }
@@ -3731,7 +3745,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 // A synchronous Stop/Off may run before this task gets its first turn.
                 guard let operation = self?.operations[operationID], operation.state == .preparing else { return }
                 if case .website? = operation.routePreparation, self?.tabOwning(operation) == nil {
-                    self?.fail(operationID, reason: "这次准备已经失效")
+                    self?.fail(operationID, reason: AegisLocalization.additional("这次准备已经失效"))
                     return
                 }
                 // Cancellation or owner teardown can race the awaited preparation.
@@ -3743,7 +3757,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                     )
                     self?.finishPrepare(operationID, result: result)
                 } catch {
-                    self?.fail(operationID, reason: (error as? AccessSiteSessionError)?.readableMessage ?? "代理没有就绪")
+                    self?.fail(operationID, reason: (error as? AccessSiteSessionError)?.readableMessage ?? AegisLocalization.additional("代理没有就绪"))
                 }
             }
         }
@@ -3754,15 +3768,15 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     private func finishPrepare(_ operationID: UUID, result: AccessProxyEntryPrepareResult) {
         guard var operation = operations[operationID], operation.state == .preparing else { return }
         guard clock.now < operation.deadline else {
-            fail(operationID, reason: "代理在 15 秒内没有就绪")
+            fail(operationID, reason: AegisLocalization.additional("代理在 15 秒内没有就绪"))
             return
         }
         guard hostRevisions[operation.key] ?? 0 == operation.hostRevision else {
-            fail(operationID, reason: "这次准备已经失效")
+            fail(operationID, reason: AegisLocalization.additional("这次准备已经失效"))
             return
         }
         guard let tab = tabOwning(operation), authorizationStillValid(operation, tab: tab) else {
-            fail(operationID, reason: "这次准备已经失效")
+            fail(operationID, reason: AegisLocalization.additional("这次准备已经失效"))
             return
         }
         if let pending = operation.addressNavigation, !tab.matchesPendingAddressNavigation(pending) {
@@ -3777,7 +3791,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         guard result.operationID == operationID,
               result.endpoint.generation >= (endpoint(for: operation.key)?.generation ?? 0),
               publisher.validateReady(result), retainLandingEndpoint(result.endpoint, for: operation.key) else {
-            fail(operationID, reason: "代理入口还不能使用")
+            fail(operationID, reason: AegisLocalization.additional("代理入口还不能使用"))
             return
         }
         if operation.routePreparation?.isWebsite == true || operation.oneShot {
@@ -3821,7 +3835,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
                 return
             }
             guard let self, self.operations[operationID]?.state == .preparing else { return }
-            self.fail(operationID, reason: "代理在 15 秒内没有就绪")
+            self.fail(operationID, reason: AegisLocalization.additional("代理在 15 秒内没有就绪"))
             self.publisher.cancel(operationID: operationID)
         }
     }
@@ -4112,7 +4126,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         executing.remove(key)
         hostRevisions[key, default: 0] += 1
         cancelOperations(for: key, preservingDefaultPreparation: preservingDefaultPreparation)
-        let tabs = BrowserSession.openTabs()
+        let tabs = BrowserSession.openTabs().filter { $0.hostCoordinator === self && !$0.isDisposed }
         for tab in tabs where tab.browsingScopeID == key.scopeID && tab.profile.isPrivate == key.isPrivate
             && tab.boundHostName == key.host.rawValue {
             if let release = registry.retainRetiringDocument(scopeID: key.scopeID, host: key.host, isPrivate: key.isPrivate) {
@@ -4215,7 +4229,7 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
     }
 
     func canManageRecovery(for tab: BrowserTab, displayedHost: AccessSiteHost?) -> Bool {
-        guard let displayedHost else { return false }
+        guard let displayedHost, !tab.isDisposed, tab.hostCoordinator === self else { return false }
         return displayedHost == host(for: tab)
     }
 

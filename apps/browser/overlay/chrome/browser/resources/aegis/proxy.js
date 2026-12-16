@@ -3,8 +3,8 @@ import { sendWithPromise } from "chrome://resources/js/cr.js";
 import { initializeAccountQuotaCard } from "./account_proxy.js";
 
 // 原生设置决定何时展示登录入口，Android 卡片可自行展示。
-export function initializeProxy(root, signal, setSigninRequired) {
-  const lang = document.documentElement.lang || navigator.language || "zh-CN";
+export function initializeProxy(root, signal, setSigninRequired, locale) {
+  const lang = locale || document.documentElement.lang || navigator.language || "zh-CN";
   return initializeAccountQuotaCard(
     root,
     signal,

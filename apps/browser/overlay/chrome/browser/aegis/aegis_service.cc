@@ -31,15 +31,20 @@
 #include "build/build_config.h"
 #include "chrome/browser/aegis/aegis_ai_control.h"
 #include "chrome/browser/aegis/aegis_bounce_observer.h"
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+#include "chrome/browser/aegis/aegis_city_presets.h"
+#include "content/public/browser/site_geolocation_pin.h"
+#endif
 #include "chrome/browser/aegis/aegis_cookie_janitor.h"
 #include "chrome/browser/aegis/aegis_service_factory.h"
 #include "chrome/browser/aegis/agent/aegis_agent_service.h"
 #include "chrome/browser/aegis/agent/aegis_agent_service_factory.h"
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+#include "chrome/browser/aegis/aegis_torrent_client.h"
+#endif
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/aegis/access/access_account_node_source.h"
 #include "chrome/browser/aegis/access/access_website_acceleration_controller.h"
-#include "chrome/browser/aegis/aegis_torrent_client.h"
-#include "content/public/browser/site_geolocation_pin.h"
 #elif BUILDFLAG(IS_ANDROID)
 #include "chrome/browser/aegis/access/access_account_node_source.h"
 #endif
@@ -70,6 +75,7 @@
 #include "content/public/browser/global_routing_id.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
+#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "url/gurl.h"
 
@@ -450,7 +456,7 @@ AegisService::AegisService(Profile* profile)
   }
   prefs_ = profile->GetPrefs();
   initialized_ = true;
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   content::SetSiteGeolocationPinLookup(
       profile,
       base::BindRepeating(
@@ -479,6 +485,9 @@ AegisService::AegisService(Profile* profile)
     prefs_->SetDict(prefs::kModelApiKeyCiphertexts, base::DictValue());
   } else {
     MigrateLegacyOllamaSettings(prefs_);
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+    MigrateCityLanguages(profile, *this);
+#endif
   }
   // Public rule caches are maintained once by the original Profile. Incognito
   // services consume the in-memory matcher/index without writing to the
@@ -689,7 +698,7 @@ void AegisService::ShutdownForProfile() {
     profile_ = nullptr;
     return;
   }
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   // The utility process outlives chrome://aegis pages. Revoke this Profile's
   // capability before clearing any state so a late StartTorrent callback is
   // immediately cancelled. Already-written user files are intentionally kept.
@@ -1817,7 +1826,8 @@ void AegisService::OnMinerSignals(std::string document_id,
 namespace {
 
 std::string NormalizeLocale(const std::string& locale) {
-  if (locale.starts_with("zh-TW") || locale.starts_with("zh-HK")) {
+  if (locale.starts_with("zh-TW") || locale.starts_with("zh-HK") ||
+      locale.starts_with("zh-MO") || locale.starts_with("zh-Hant")) {
     return "zh-TW";
   }
   if (locale.starts_with("zh")) {
@@ -2782,7 +2792,9 @@ void AegisService::RecordDeletedCookie(const std::string& name,
   PushPrivacyEvent(std::move(event));
 }
 
-void AegisService::RecordBounceClear(const std::string& site) {
+void AegisService::RecordBounceClear(const std::string& site,
+                                     const std::string& initial_site,
+                                     const std::string& final_site) {
   if (site.empty()) {
     return;
   }
@@ -2791,6 +2803,24 @@ void AegisService::RecordBounceClear(const std::string& site) {
   event.kind = "bounce";
   event.reason = "storage-clear";
   event.display_domain = SiteKeyForHost(site);
+  // 只给普通资料本次会话的详情补充首尾站点。不保留 IP、内网单标签、
+  // 子域名或带路径、查询参数的输入。缺一端时仍显示原有的清理记录。
+  if (profile_ && profile_->IsRegularProfile() && !profile_->IsOffTheRecord()) {
+    const auto registrable = [](const std::string& value) -> std::string {
+      if (value.empty() || value.size() > 253 ||
+          !std::ranges::all_of(value, [](char c) {
+            return base::IsAsciiAlphaNumeric(c) || c == '.' || c == '-';
+          })) {
+        return {};
+      }
+      return net::registry_controlled_domains::GetDomainAndRegistry(
+          value, net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
+    };
+    auto from = registrable(initial_site);
+    auto to = registrable(final_site);
+    if (!from.empty() && !to.empty())
+      event.details = {from, to};
+  }
   event.first_unix_seconds = NowUnixSeconds();
   event.last_unix_seconds = event.first_unix_seconds;
   PushPrivacyEvent(std::move(event));

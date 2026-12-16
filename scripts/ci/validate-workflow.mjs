@@ -321,7 +321,7 @@ try {
   }
   if (quality.name !== 'quality') fail('Quality job check name must be quality');
   const selfHostedTestRoute = "vars.AEGIS_SELF_HOSTED_TEST_REPOSITORY != '' && github.repository == vars.AEGIS_SELF_HOSTED_TEST_REPOSITORY && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)";
-  const selfHostedQualityRoute = selfHostedTestRoute + " && " +
+  const selfHostedQualityRoute = "github.run_attempt == '1' && " + selfHostedTestRoute + " && " +
     "(github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')";
   const selfHostedTestLabels = 'fromJSON(\'["self-hosted", "macOS", "ARM64", "aegis-test"]\')';
   const testRunner = `\${{ ${selfHostedTestRoute} && ${selfHostedTestLabels} || 'macos-15' }}`;

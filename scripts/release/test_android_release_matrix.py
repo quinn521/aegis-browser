@@ -475,6 +475,8 @@ class PrivateSnapshotDelivery(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(delivery.ROOT / 'apps/browser' / name, target)
         (browser / 'scripts/build-android-access-core.sh').write_text('test -d "$2"\n')
+        (browser / 'scripts/build-android-torrent.sh').write_text('exit 0\n')
+        (browser / 'scripts/verify-file-viewer-resources.py').write_text('import sys\nsys.exit(0)\n')
         v8 = source / 'v8'
         v8.mkdir(mode=0o755)
         patches = browser / 'patches-android'
@@ -1631,6 +1633,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
             def git(*args):
                 return subprocess.check_output(['git', '-C', str(checkout), *args], text=True).strip()
             (browser / 'scripts/build-android-access-core.sh').write_text('touch "$2/core-built"\n')
+            (browser / 'scripts/build-android-torrent.sh').write_text('exit 0\n')
             git('init', '--quiet')
             git('add', 'apps/browser')
             git('-c', 'user.name=CI test', '-c', 'user.email=ci@example.invalid',
@@ -1653,6 +1656,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
             commands = {
                 'uname': '#!/bin/bash\nif [[ "$1" == "-s" ]]; then echo Linux; else echo "$TEST_HOST_ARCH"; fi\n',
                 'python3': '#!/bin/bash\n'
+                           'if [[ "$1" == -B && "$2" == */verify-file-viewer-resources.py ]]; then exit 0; fi\n'
                            'if [[ "$1" == */verify-build-source.py ]]; then\n'
                            '  if [[ -f "$TEST_GN_ARGS" ]]; then\n'
                            '    [[ "${TEST_SOURCE_DRIFT:-}" != 1 ]] || exit 1\n'

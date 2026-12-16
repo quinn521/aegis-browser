@@ -214,6 +214,9 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     @Published public private(set) var pendingAddressNavigation: BrowserPendingAddressNavigation?
     /// App-issued document loads already handed to WebKit, newest last.
     private var deliveredDocumentLoads: [(navigationID: String, url: URL)] = []
+    /// WebKit 会将手动指定的语言头带到重定向目标。仅在本次主文档导航中记录来源。
+    private var documentLanguageOrigin: String?
+    private var languageRedirects = 0
     /// A sent or policy-approved main-frame load. A staged address hold is
     /// not active merely because the pending address is visible.
     public var activeMainFrameNavigationURL: URL? {
@@ -554,6 +557,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     @Published public private(set) var lastPolicyIntervention: BrowserNavigationPolicyDecision?
     @Published private var loadingErrorPresentation: AegisLocalizedMessage?
     public var loadingError: String? { loadingErrorPresentation?.text }
+    private(set) var documentStatus: (url: URL, code: Int)?
     @Published public private(set) var reloadRequiresResubmission = false
     @Published public private(set) var trackingProtectionReady = false
     @Published public internal(set) var groupID: UUID?
@@ -638,6 +642,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
 
     private func installContentHooks() {
         contentHooksNeedReinstall = false
+        preferences.cookieCleaner.track(configuration.websiteDataStore)
         PageProtection.applySystem(configuration, hardened: preferences.values.hardenedSecurity ?? false)
         configuration.userContentController.addUserScript(WKUserScript(source: """
         globalThis.__aegisHasEdits = false;
@@ -822,7 +827,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         guard store == nil,
               parentForProxyLanding(url) != nil || hostCoordinator?.requiresProxy(tab: self, url: url) == true
         else { return false }
-        loadingErrorPresentation = .resource("代理入口还不能使用")
+        loadingErrorPresentation = .resource(LocalizedStringResource("代理入口还不能使用", table: "UIExtras"))
         loadingErrorAllowsProxyRetry = false
         isLoading = false
         return true
@@ -1100,7 +1105,17 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
             if deliveredDocumentLoads.count > 4 { deliveredDocumentLoads.removeFirst() }
         }
         navigationState.programmaticPolicyNavigationID = recorded.navigationID
-        let navigation = webView.load(request)
+        var document = request
+        documentLanguageOrigin = nil
+        if !profile.isPrivate, Self.canReplayForRoute(request), let url = request.url,
+           let language = try? preferences.site(for: url).resolvedEnvironment?.validated().language,
+           !language.isEmpty {
+            documentLanguageOrigin = BrowserPreferences.origin(url)
+            document.setValue(language, forHTTPHeaderField: "Accept-Language")
+        }
+        // 先设置 WebKit 标识，首个请求和页面脚本使用相同值。无痕与站外导航恢复系统默认。
+        webView.customUserAgent = profile.isPrivate ? nil : preferences.site(for: request.url).userAgent
+        let navigation = webView.load(document)
         pendingNavigation = navigation
         if let navigation {
             // A synchronous policy acknowledgment can add request details before load returns.
@@ -1166,6 +1181,10 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     /// Only the address field creates this early choice; page links, forms,
     /// restored tabs and arbitrary programmatic loads cannot acquire it.
     public func loadFromAddressBar(_ url: URL) {
+        if url.scheme?.lowercased() == "magnet" {
+            if permitsTorrentDownload { onDownload?(url) }
+            return
+        }
         load(url)
         // An authorized route either sends directly to its entry or has already
         // installed a preparation hold. Do not offer a second proxy choice.
@@ -1222,7 +1241,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         pendingProxyRequest = nil
         historyNavigation = nil
         isLoading = false
-        loadingErrorPresentation = .resource("代理入口还不能使用")
+        loadingErrorPresentation = .resource(LocalizedStringResource("代理入口还不能使用", table: "UIExtras"))
         lastMainFrameFailure = BrowserMainFrameFailure(failureID: UUID(), navigationID: attempt.navigationID,
             url: attempt.url, method: attempt.method)
         loadingErrorAllowsProxyRetry = true
@@ -1252,7 +1271,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         attempt.method = method
         attempt.hasReplayableBody = unsafeReplay
         terminateCurrentDocument()
-        loadingErrorPresentation = .resource("无法在切换连接时保留这次提交，请返回后重新提交。")
+        loadingErrorPresentation = .resource(LocalizedStringResource("无法在切换连接时保留这次提交，请返回后重新提交。", table: "UIExtras"))
     }
 
     /// Cancel the load and keep the verified address available for editing the next route.
@@ -1305,7 +1324,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         // Stop also cancels navigation waiting behind an older document's
         // terminal receipt and invalidates any in-flight proxy recovery.
         stop()
-        loadingErrorPresentation = .resource("代理入口还不能使用")
+        loadingErrorPresentation = .resource(LocalizedStringResource("代理入口还不能使用", table: "UIExtras"))
         let hasDocument = loadedWebView != nil
         afterCurrentDocumentBecomesInert(acknowledge)
         if hasDocument { terminateCurrentDocument() }
@@ -1543,6 +1562,18 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     }
 
     /// 不读取或保存表单值；只判断是否编辑过表单、是否正在播放媒体。
+    // 自动刷新不能替用户提交表单，也不能覆盖输入或打断媒体播放。
+    func safeForScheduledReload() async -> Bool {
+        guard !isDisposed, !isLoading, !assistantPinned, let view = loadedWebView else { return false }
+        let script = """
+        return globalThis.__aegisHasEdits === false &&
+            !document.querySelector('input[type=password], input[autocomplete=one-time-code], input[autocomplete^=cc-]') &&
+            ![...document.querySelectorAll('video,audio')].some(m => !m.paused && !m.ended);
+        """
+        let result = try? await view.callAsyncJavaScript(script, arguments: [:], in: nil, contentWorld: .defaultClient)
+        return view === loadedWebView && !isLoading && (result as? Bool) == true
+    }
+
     @discardableResult
     func suspendIfSafe() async -> Bool {
         guard !profile.isPrivate, !isActive, !isLoading, snapshotReaders == 0, !assistantPinned, let view = loadedWebView,
@@ -1562,7 +1593,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     }
 
     public func setInspectionEnabled(_ enabled: Bool) throws {
-        guard let current = webView.url, ScriptMatch.origin(current) != nil else { throw EnhancementError.invalid("只能检查当前 HTTP/HTTPS 网页。") }
+        guard let current = webView.url, ScriptMatch.origin(current) != nil else { throw EnhancementError.invalid(AegisLocalization.additional("只能检查当前 HTTP/HTTPS 网页。")) }
         inspectionEnabled = enabled; webView.isInspectable = enabled
     }
 
@@ -1764,6 +1795,12 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         navigateHistory(to: webView.backForwardList.backItem)
     }
 
+    /// 空白起始页是新标签的占位页，不作为首个网站之前的浏览记录。
+    public var hasPreviousPage: Bool {
+        guard canGoBack, let list = loadedWebView?.backForwardList else { return false }
+        return list.backList.count > 1 || list.backItem?.url.absoluteString != "aegis://start"
+    }
+
     public func goForward() {
         navigateHistory(to: webView.backForwardList.forwardItem)
     }
@@ -1837,7 +1874,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     }
 
     private func explainUnreplayableRequest() {
-        loadingErrorPresentation = .resource("无法在切换连接时保留这次提交，请返回后重新提交。")
+        loadingErrorPresentation = .resource(LocalizedStringResource("无法在切换连接时保留这次提交，请返回后重新提交。", table: "UIExtras"))
         loadingErrorAllowsProxyRetry = false
     }
 
@@ -1913,6 +1950,15 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
             finish(.allow)
             return
         }
+        if requestURL.scheme?.lowercased() == "magnet" {
+            // 不向外部 App、搜索引擎或后台标签转交。只有主框架中的主动点按可请求离线预览。
+            if isActive, permitsTorrentDownload, navigationAction.navigationType == .linkActivated,
+               navigationAction.sourceFrame.isMainFrame, navigationAction.targetFrame?.isMainFrame != false {
+                onDownload?(requestURL)
+            }
+            finish(.cancel)
+            return
+        }
         let localOrInternal = ["aegis", "about"].contains(requestURL.scheme ?? "") ||
             (requestURL.scheme == "http" && ["127.0.0.1", "localhost", "[::1]", "::1"].contains(requestURL.host ?? ""))
         if ExternalAppURL.isHandOff(requestURL) {
@@ -1932,6 +1978,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         if localOrInternal { webPreferences.preferredHTTPSNavigationPolicy = .keepAsRequested }
         // `targetFrame == nil` is a new window / `_blank`, not this tab's main frame.
         if navigationAction.targetFrame == nil {
+            if TrackingProtection.shared.blocksPopup(requestURL, from: webView.url) { finish(.cancel); return }
             let decision = navigationDecision(requestURL, method: navigationAction.request.httpMethod ?? "GET")
             finish(decision.kind == .blocked ? .cancel : .allow)
             return
@@ -1969,6 +2016,9 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
             webPreferences.preferredHTTPSNavigationPolicy = .keepAsRequested
         }
 #endif
+        let targetAgent = profile.isPrivate ? nil : site.userAgent
+        // WebKit 可能把系统默认标识读回为空串。不能反复取消并重发同一请求。
+        let changeAgent = (webView.customUserAgent ?? "") != (targetAgent ?? "")
         webPreferences.preferredContentMode = (site.desktop ?? preferences.values.desktop) ? .desktop : .recommended
         webPreferences.allowsContentJavaScript = site.javaScript ?? preferences.values.javaScript
         let decision = navigationDecision(requestURL, method: navigationAction.request.httpMethod ?? "GET")
@@ -2003,6 +2053,36 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         oneShotPolicyURL = confirmsOneShotRedirect || acknowledgesOneShot ? requestURL : nil
         defer { (evaluatingMainFramePolicy, oneShotPolicyURL) = previousRecoveryPolicy }
         let continuesRecovery = attempt.recoveryOperationID != nil && (!attempt.isOneShotRecovery || oneShotPolicyURL != nil)
+        if !profile.isPrivate, safeToReplay, !navigationAction.shouldPerformDownload {
+            let inherited = navigationAction.navigationType == .other && documentLanguageOrigin != nil
+                && BrowserPreferences.origin(requestURL) != documentLanguageOrigin
+                && navigationAction.request.value(forHTTPHeaderField: "Accept-Language") != nil
+            let localizedLink = navigationAction.navigationType == .linkActivated
+                && site.resolvedEnvironment?.language.isEmpty == false
+                && !isPageFragmentNavigation(navigationAction, in: webView, to: requestURL)
+            if inherited || localizedLink || changeAgent {
+                // 新的 load 会重置 WebKit 的跳转上限，跨来源改写同样需要限制次数。
+                if inherited || changeAgent { languageRedirects += 1 }
+                guard languageRedirects <= 20 else {
+                    languageRedirects = 0
+                    documentLanguageOrigin = nil
+                    isLoading = false
+                    loadingErrorPresentation = .error(URLError(.httpTooManyRedirects))
+                    finish(.cancel)
+                    return
+                }
+                // 请求尚未发出，先去掉旧站语言，再走原本的主文档策略。
+                var next = navigationAction.request
+                next.setValue(nil, forHTTPHeaderField: "Accept-Language")
+                if changeAgent { next.setValue(nil, forHTTPHeaderField: "User-Agent") }
+                finish(.cancel)
+                commitPreservingMethod(next, continuesAttempt: continuesRecovery)
+                return
+            }
+        }
+        if changeAgent && !navigationAction.shouldPerformDownload {
+            webView.customUserAgent = targetAgent
+        }
         let previousLanding = (proxyLandingParent, proxyLandingTarget)
         if decision.kind != .blocked, navigationAction.navigationType == .other,
            boundHostName != nil, let parent = proxyLandingParent ?? boundHostName, let target = Self.routingHost(of: requestURL),
@@ -2282,6 +2362,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
             attempt = recorded
             pendingNavigation = navigation
         }
+        documentStatus = nil
         isLoading = true
         userScripts?.navigated()
         inspectionEnabled = false; webView.isInspectable = false
@@ -2293,6 +2374,8 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard webView === loadedWebView, isCurrent(navigation) else { return }
         deliveredDocumentLoads.removeAll()
+        documentLanguageOrigin = nil
+        languageRedirects = 0
         clearPendingAddressNavigation()
         policyCancelledNavigationID = nil
         pendingExternalBlock = nil
@@ -2325,6 +2408,9 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         guard isCurrent(navigation) else {
             retireNavigationIdentity(navigation)
             return
+        }
+        if preferences.cookieCleaner.enabled {
+            preferences.cookieCleaner.cookiesDidChange(in: websiteDataStore.httpCookieStore)
         }
         clearPendingAddressNavigation()
         policyCancelledNavigationID = nil
@@ -2495,6 +2581,10 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
     public func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
                         decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
         guard webView === loadedWebView, !isDisposed else { decisionHandler(.cancel); return }
+        if navigationResponse.isForMainFrame, let response = navigationResponse.response as? HTTPURLResponse,
+           let url = response.url {
+            documentStatus = (url, response.statusCode)
+        }
         if navigationResponse.isForMainFrame, !navigationResponse.canShowMIMEType,
            let url = navigationResponse.response.url {
             handOffDownloadResponse(url, in: webView)
@@ -2506,6 +2596,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
                         for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard webView === loadedWebView, !isDisposed, isActive,
               navigationAction.targetFrame == nil, let url = navigationAction.request.url else { return nil }
+        guard !TrackingProtection.shared.blocksPopup(url, from: webView.url) else { return nil }
         guard allowsNavigationFromLocationProtectedView(webView, to: url) else { return nil }
         guard navigationAction.navigationType == .linkActivated || preferences.values.allowPopups else { return nil }
         if ExternalAppURL.isHandOff(url) {
@@ -2525,7 +2616,7 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         switch onNewWindow?(configuration, request, activeHardenedSecurity) ?? .declined {
         case .opened(let child): return child
         case .declined:
-            loadingErrorPresentation = .resource("无法在切换连接时保留这次提交，请返回后重新提交。")
+            loadingErrorPresentation = .resource(LocalizedStringResource("无法在切换连接时保留这次提交，请返回后重新提交。", table: "UIExtras"))
             return nil
         }
     }
@@ -2630,6 +2721,17 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
 
     public func applyDisplayPreferences() {
         loadedWebView?.pageZoom = preferences.site(for: requestedURL ?? url).zoom ?? preferences.values.zoom
+    }
+
+    /// BT 使用独立的直连传输，代理页、定位保护页和私密标签不能发起请求。
+    public var permitsTorrentDownload: Bool {
+        guard !isDisposed, !profile.isPrivate, selectedAccessHost == nil, proxyLandingParent == nil,
+              protectedRealm == nil, pendingProxyRequest == nil, websiteDataStore.proxyConfigurations.isEmpty else { return false }
+        for target in [url, requestedURL].compactMap({ $0 }) where ["https", "http"].contains(target.scheme ?? "") {
+            guard hostCoordinator?.requiresProxy(tab: self, url: target) != true,
+                  hostCoordinator?.isMainFrameRouteIndeterminate(tab: self, url: target) != true else { return false }
+        }
+        return true
     }
 
     static func canConfirmExternalAppHandoff(
@@ -2758,8 +2860,9 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         otherScripts.forEach(controller.addUserScript)
         let site = preferences.site(for: url)
         let city = profile.isPrivate ? nil : site.resolvedEnvironment
-        let strict = site.strictFingerprinting ?? preferences.values.strictFingerprinting ?? false
-        let script = WKUserScript(source: PageProtection.fingerprintScript.replacingOccurrences(of: "__STRICT__", with: strict ? "true" : "false"),
+        let source = PageProtection.fingerprintScript(site: site, origin: BrowserPreferences.origin(url) ?? "",
+            privateMode: profile.isPrivate, globalStrict: preferences.values.strictFingerprinting ?? false)
+        let script = WKUserScript(source: source,
             injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
         protectionUserScript = script; controller.addUserScript(script)
         if let city, let origin = BrowserPreferences.origin(url) {
@@ -2938,7 +3041,12 @@ public final class BrowserSession: ObservableObject {
         }
     }
     @Published public var profile: BrowserProfile = .standard {
-        didSet { if oldValue != profile { publishGeoSiteForeground() } }
+        didSet {
+            if oldValue != profile {
+                publishGeoSiteForeground()
+                pageWatches.setForeground(windowInForeground && profile == .standard && !isWindowClosed, tabs: standardTabs)
+            }
+        }
     }
     @Published public private(set) var extensionStatus = "WebExtension 正在初始化"
     @Published public private(set) var bookmarkIsActive = false
@@ -3041,6 +3149,7 @@ public final class BrowserSession: ObservableObject {
     private var evictionTask: Task<Void, Never>?
     public var residentTabCount: Int { (standardTabs + privateTabs).filter(\.isResident).count }
     public let windowID: UUID
+    public let pageWatches: SavedPageWatches
     @Published public private(set) var isWindowClosed = false
     private let windowStore: BrowserWindowStore?
 
@@ -3061,6 +3170,8 @@ public final class BrowserSession: ObservableObject {
     public func setWindowForeground(_ active: Bool) {
         guard windowInForeground != active else { return }
         windowInForeground = active
+        pageWatches.setForeground(active && profile == .standard && !isWindowClosed, tabs: standardTabs)
+        preferences.cookieCleaner.setForeground(active, window: windowID)
         publishGeoSiteForeground()
     }
 
@@ -3089,13 +3200,15 @@ public final class BrowserSession: ObservableObject {
         self.workspaceStore = workspaceStore
         self.windowID = windowID
         self.windowStore = windowStore
+        self.pageWatches = preferences.makePageWatches(window: windowID)
         self.preferences = preferences
         self.hostCoordinator = hostCoordinator
         self.standardEnhancements = enhancementStore
         standardRuntime = WebExtensionRuntime(isPrivate: false)
         privateRuntime = WebExtensionRuntime(isPrivate: true)
         let snapshot = windowStore?.snapshot(windowID)
-        let restored = preferences.values.startup == .restore ? (snapshot?.tabs ?? (windowStore == nil ? workspaceStore.sessionURLs.map {
+        let explicitLaunch = windowStore?.consumeApplicationLaunch(windowID) == true
+        let restored = explicitLaunch || preferences.values.startup == .restore ? (snapshot?.tabs ?? (windowStore == nil ? workspaceStore.sessionURLs.map {
             SavedBrowserTab(id: UUID(), url: $0, groupID: nil)
         } : [])) : []
         standardGroups = preferences.values.startup == .restore ? snapshot?.groups ?? [] : []
@@ -3135,7 +3248,10 @@ public final class BrowserSession: ObservableObject {
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in _ = await self?.releaseInactiveTabs(keeping: 1) }
             }
-        Task { await loadWebExtensions() }
+        Task { [weak self] in
+            guard let self, !self.isWindowClosed else { return }
+            await self.loadWebExtensions()
+        }
         Self.sessions.removeAll { $0.value == nil }
         Self.sessions.append(WeakSession(self))
     }
@@ -3217,6 +3333,8 @@ public final class BrowserSession: ObservableObject {
         guard !isWindowClosed else { return }
         persistSession()
         isWindowClosed = true
+        pageWatches.setForeground(false, tabs: [])
+        preferences.cookieCleaner.setForeground(false, window: windowID)
         publishGeoSiteForeground()
         presentedAccessDownloads.removeAll(); presentedAccessDownloadOrder.removeAll()
         pendingDownloadURL = nil; pendingMarkdown = nil
@@ -3249,6 +3367,7 @@ public final class BrowserSession: ObservableObject {
             endingPrivateSessions[scope] = { coordinator?.endPrivateSession(scopeID: scope) }
         }
         for tab in tabs {
+            if !isWindowClosed && !tab.profile.isPrivate { pageWatches.remove(tab.id) }
             let store = tab.websiteDataStore
             pendingTabDisposals.insert(tab.instanceID)
             if !tab.profile.isPrivate { ordinaryDisposalStores[tab.instanceID] = store }
@@ -3335,10 +3454,53 @@ public final class BrowserSession: ObservableObject {
         persistSession()
     }
 
+    /// 撤销时只重新打开普通网页，不保留 WebView、私密记录、请求头或表单。
+    public struct ClosedTab: Identifiable {
+        public let id = UUID()
+        fileprivate let saved: SavedBrowserTab
+        fileprivate let index: Int
+        fileprivate let replacement: UUID?
+        fileprivate let group: UUID?
+        public let next: UUID
+    }
+
+    public func closeFromToolbar(_ tab: BrowserTab) -> ClosedTab? {
+        guard activeTab === tab, !isWindowClosed, !tab.isDisposed, !tab.hasPreviousPage,
+              let index = visibleTabs.firstIndex(where: { $0 === tab }) else { return nil }
+        let wasOnlyTab = visibleTabs.count == 1
+        let group = selectedGroupID
+        let request = tab.safeRouteReloadRequest
+        let address = tab.addressBarURL
+        let saved = SavedBrowserTab(id: tab.id, url: address, groupID: tab.groupID,
+                                    title: tab.title, scrollOffset: tab.scrollOffset)
+        close(tab.id)
+        if displayedTabs.isEmpty { selectGroup(nil) }
+        guard !profile.isPrivate, let next = activeTab?.id,
+              address?.absoluteString == "aegis://start" ||
+                (request?.httpMethod == "GET" && address != nil && request?.url == address) else { return nil }
+        return ClosedTab(saved: saved, index: index, replacement: wasOnlyTab ? next : nil, group: group, next: next)
+    }
+
+    public func undoClose(_ closed: ClosedTab) {
+        let saved = closed.saved
+        guard !isWindowClosed, !profile.isPrivate, activeTab?.id == closed.next,
+              saved.groupID == nil || groups.contains(where: { $0.id == saved.groupID }) else { return }
+        let restored = makeTab(profile: .standard)
+        restored.groupID = saved.groupID
+        restored.prepareForRestore(url: saved.url, title: saved.title, scrollOffset: saved.scrollOffset)
+        standardTabs.insert(restored, at: min(closed.index, standardTabs.count))
+        if let replacement = closed.replacement, activeTab?.addressBarURL == nil || activeTab?.addressBarURL?.absoluteString == "aegis://start" {
+            close(replacement)
+        }
+        if selectedGroupID != closed.group { selectGroup(closed.group) }
+        activate(restored.id)
+    }
+
     public func close(_ tabID: UUID) {
         let closingPrivate = profile == .privateMode
         let endingScope = privateSessionID.uuidString
         guard let tab = visibleTabs.first(where: { $0.id == tabID }) else { return }
+        let index = displayedTabs.firstIndex { $0.id == tabID } ?? 0
         disposeTabs([tab], endingPrivateScopeID: closingPrivate && privateTabs.count == 1 ? endingScope : nil)
         if profile == .standard {
             standardTabs.removeAll { $0.id == tabID }
@@ -3351,7 +3513,10 @@ public final class BrowserSession: ObservableObject {
                 privateTabs = [makeTab(profile: .privateMode)]
             }
         }
-        if activeTabID == tabID { activeTabID = displayedTabs.first?.id }
+        if activeTabID == tabID {
+            let remaining = displayedTabs
+            activeTabID = remaining.isEmpty ? nil : remaining[min(index, remaining.count - 1)].id
+        }
         refreshBookmarkState()
         persistSession()
     }
@@ -3437,11 +3602,17 @@ public final class BrowserSession: ObservableObject {
             } else { try workspaceStore.saveSession(urls: standardTabs.compactMap { $0.requestedURL ?? $0.url }) }
             sessionError = nil
         }
-        catch { sessionError = "普通标签保存失败：\(error.localizedDescription)" }
+        catch { sessionError = AegisLocalization.additional("普通标签保存失败：\(error.localizedDescription)") }
     }
 
     public func navigate(address: String) {
         guard let tab = activeTab else { return }
+        let input = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if input.prefix(7).lowercased() == "magnet:" {
+            guard input.utf8.count <= 16 * 1024, let url = URL(string: input) else { return }
+            tab.loadFromAddressBar(url)
+            return
+        }
         guard let url = Self.normalizedURL(from: address, preferences: preferences.values) else {
             if preferences.values.availableSearchEngines.isEmpty {
                 sessionErrorPresentation = .resource("尚未启用搜索引擎，请输入网址，或在浏览设置中恢复搜索引擎。")
@@ -3624,9 +3795,12 @@ public final class BrowserSession: ObservableObject {
         let resources = Bundle.main.bundleURL
         do {
             try await standardRuntime.loadSharedResources(from: resources)
+            guard !isWindowClosed else { return }
             try await privateRuntime.loadSharedResources(from: resources)
+            guard !isWindowClosed else { return }
             extensionStatus = standardRuntime.status
         } catch {
+            guard !isWindowClosed else { return }
             extensionStatus = "WebExtension 不可用：\(error.localizedDescription)"
         }
     }

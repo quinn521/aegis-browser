@@ -352,7 +352,8 @@ finally:
                 self.assertEqual(stat.S_IMODE((out / 'args.gn').stat().st_mode), 0o644)
                 self.assertFalse((coordination / 'android-build-counter.json').exists())
                 self.assertEqual([row.args[2].name for row in invoke.call_args_list],
-                                 ['gn.log', 'android-access-core.log', 'build.log', 'acceptance.log'])
+                                 ['android-torrent.log', 'gn.log', 'android-access-core.log', 'build.log',
+                                  'product-resources.log', 'acceptance.log'])
                 result = json.loads((evidence / 'result.json').read_bytes())
                 self.assertEqual(result['status'], 'candidate_validated')
                 self.assertEqual(result['artifactSha256'], ci.sha256(evidence / 'candidate.apk'))
@@ -681,7 +682,8 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                       'consume_android_number': lambda *a: None}
 
             def invoke(command, cwd, log, disk_path, minimum, **options):
-                if log.name in ('gn.log', 'android-access-core.log', 'build.log'):
+                if log.name in ('android-torrent.log', 'gn.log', 'android-access-core.log', 'build.log',
+                                'product-resources.log'):
                     self.assertEqual(options['site_fd'], 8)
                 if log.name == 'build.log':
                     self.assertEqual(command[-2:], ['chrome_public_apk', 'aegis_agent_core_unittests'])
@@ -731,10 +733,12 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     lambda job, site, verified, profile: {**verified, 'profile': profile})
                 ci.build('android', evidence)
 
-            self.assertEqual([invocation.args[0][0] for invocation in run.call_args_list[:3]],
-                             [job / 'src/buildtools/linux64/gn', '/bin/bash', job / 'src/third_party/ninja/ninja'])
-            self.assertEqual(run.call_args_list[1].args[0][1], evidence / 'build-android-access-core.sh')
-            self.assertEqual(run.call_args_list[1].args[0][-3:], ['--product', ci.ROOT, head])
+            self.assertEqual([invocation.args[0][0] for invocation in run.call_args_list[:5]],
+                             ['/bin/bash', job / 'src/buildtools/linux64/gn', '/bin/bash',
+                              job / 'src/third_party/ninja/ninja', sys.executable])
+            self.assertEqual(run.call_args_list[0].args[0][1], ci.BROWSER / 'scripts/build-android-torrent.sh')
+            self.assertEqual(run.call_args_list[2].args[0][1], evidence / 'build-android-access-core.sh')
+            self.assertEqual(run.call_args_list[2].args[0][-3:], ['--product', ci.ROOT, head])
             self.assertEqual(snapshot['create_snapshot'].call_args.kwargs['profile'], 'internal')
             snapshot['verify_private_inputs'].assert_called_once_with(job, site, identity, 'internal')
             inputs = {**identity, 'profile': 'internal'}
@@ -2286,6 +2290,8 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 supervisor_contents = (ci.BROWSER / 'scripts/build_processes.py').read_text()
                 (browser / 'scripts/build_processes.py').write_text('raise SystemExit(99)')
                 (browser / 'scripts/build-android-access-core.sh').write_text('exit 97\n')
+                (browser / 'scripts/build-android-torrent.sh').write_text('exit 0\n')
+                (browser / 'scripts/verify-file-viewer-resources.py').write_text('import sys\nsys.exit(0)\n')
                 verifier = ci.BROWSER / 'scripts/android-build-profile.sh'
                 verifier_contents = verifier.read_bytes()
                 (browser / 'scripts' / verifier.name).write_text('echo changed-helper >&2; exit 99\n')

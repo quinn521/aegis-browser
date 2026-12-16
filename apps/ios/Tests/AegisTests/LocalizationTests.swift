@@ -22,6 +22,9 @@ final class LocalizationTests: XCTestCase {
         let siteEnvironmentAddedKeys: [String]
         let externalAppAddedKeys: [String]
         let filePreviewAddedKeys: [String]
+        let pageWatchAddedKeys: [String]
+        let webApplicationAddedKeys: [String]
+        let sitePrivacyAddedKeys: [String]
         let identicalEnglishAllowlist: [String: [String: Exception]]
 
         var expectedKeyCount: Int {
@@ -29,7 +32,7 @@ final class LocalizationTests: XCTestCase {
                 languageSelectorAddedKeys, paidAccessAddedKeys, addressProxyAddedKeys, subscriptionQuotaAddedKeys,
                 locationPrivacyAddedKeys, browserReloadAddedKeys, markdownInputAddedKeys, ocrMarkdownAddedKeys,
                 websiteAccelerationAddedKeys, deviceEnrollmentAddedKeys, siteEnvironmentAddedKeys,
-                externalAppAddedKeys, filePreviewAddedKeys,
+                externalAppAddedKeys, filePreviewAddedKeys, pageWatchAddedKeys, sitePrivacyAddedKeys, webApplicationAddedKeys,
             ]
             return catalogKeyCount + Set(addedKeyGroups.joined()).count
         }
@@ -110,7 +113,8 @@ final class LocalizationTests: XCTestCase {
             for key in ["完成", "搜索或输入网址", "安心浏览，清楚掌控。", "正在验证分享链接…", "分享内容已过期"] {
                 XCTAssertNotEqual(localized.localizedString(forKey: key, value: "MISSING", table: nil), "MISSING", "\(locale)/\(key)")
             }
-            for key in ["NSCameraUsageDescription", "NSMicrophoneUsageDescription", "Markdown 文档"] {
+            for key in ["NSCameraUsageDescription", "NSMicrophoneUsageDescription", "NSLocationWhenInUseUsageDescription",
+                        "Markdown 文档", "文件预览"] {
                 XCTAssertNotEqual(localized.localizedString(forKey: key, value: "MISSING", table: "InfoPlist"), "MISSING")
             }
             for name in ["ShareExtension", "SafariWebExtension"] {

@@ -313,11 +313,13 @@ if [[ -n "$bundle_profile" ]]; then
   if [[ "$bundle_profile" != release ]]; then
     stage_access_core
   fi
+  bash "$ROOT_DIR/scripts/build-android-torrent.sh" "$OUT"
   configure_delivery_ccache
   "$GN" gen "$OUT" --args="$args"
   if (( has_profile_helper )); then aegis_android_verify_gn_args "$OUT" "bundle-$bundle_profile" "$GN"; fi
   autoninja -C "$OUT" chrome_public_bundle
   if [[ "$bundle_profile" != release ]]; then cleanup_access_core; fi
+  python3 -B "$ROOT_DIR/scripts/verify-file-viewer-resources.py" --product --src "$SRC" --out "$OUT" "$OUT/apks/ChromePublic.aab"
   if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
     verify_bundle_source_drivers
     if ! python3 "$ROOT_DIR/scripts/verify-build-source.py" --source "$SRC" --platform android >/dev/null ||
@@ -356,6 +358,7 @@ apk_args_match() {
 }
 
 cd "$SRC"
+bash "$ROOT_DIR/scripts/build-android-torrent.sh" "$OUT"
 if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
   # Replace any retained candidate graph from the old shared output before Ninja.
   android_apk_receipt begin "$SRC" "$OUT" --product-commit "$product_commit" --verified-source "$verified_source"
@@ -391,6 +394,7 @@ if [[ -n "$internal_profile" ]]; then
     fi
   done
 fi
+python3 -B "$ROOT_DIR/scripts/verify-file-viewer-resources.py" --product --src "$SRC" --out "$OUT" "$OUT/apks/ChromePublic.apk"
 if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
   android_apk_receipt seal "$SRC" "$OUT"
 fi

@@ -164,6 +164,8 @@ mkdir -p "$fixture/scripts/ci" "$fixture/args" "$fixture_out"
 cp "$SCRIPT_DIR/"{build-android.sh,android-build-profile.sh,build_processes.py,common.sh,release-contract.py,verify-build-source.py} "$fixture/scripts/"
 cp "$SCRIPT_DIR/ci/"{android_apk.py,android_build_snapshot.py,android_cipd.py,candidate.py} "$fixture/scripts/ci/"
 printf '%s\n' 'touch "$2/core-built"' > "$fixture/scripts/build-android-access-core.sh"
+printf '%s\n' 'exit 0' > "$fixture/scripts/build-android-torrent.sh"
+printf '%s\n' 'import sys; sys.exit(0)' > "$fixture/scripts/verify-file-viewer-resources.py"
 git -C "$fixture_product" init -q
 git -C "$fixture_product" config user.name 'Aegis fixture'
 git -C "$fixture_product" config user.email 'fixture@example.invalid'

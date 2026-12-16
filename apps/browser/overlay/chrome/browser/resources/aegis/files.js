@@ -44,7 +44,11 @@ function deliver() {
 function setFile(name, bytes) { pending = {name, bytes}; say(''); deliver(); }
 addEventListener('message', event => {
   if (event.origin !== viewerOrigin || event.source !== frame.contentWindow) return;
-  if (event.data?.type === 'aegis-file-ready') { ready = true; deliver(); }
+  if (event.data?.type === 'aegis-file-ready') {
+    ready = true;
+    frame.contentWindow.postMessage({type: 'aegis-file-locale', locale}, viewerOrigin);
+    deliver();
+  }
 });
 function requestReady() { frame.contentWindow.postMessage({type: 'aegis-file-ready-request', locale}, viewerOrigin); }
 frame.addEventListener('load', requestReady);
@@ -99,8 +103,8 @@ async function takeFile() {
     hasNativeFile = Boolean(doc?.canOpenExternally);
     $('external').hidden = !hasNativeFile;
     if (doc?.error) {
-      const errors = {expired: ui.expired, 'too-large': ui.tooLarge, unreadable: ui.unreadable};
-      say(Object.hasOwn(errors, doc.error) ? errors[doc.error] : ui.readError); return;
+      const errors = new Map([['expired', ui.expired], ['too-large', ui.tooLarge], ['unreadable', ui.unreadable]]);
+      say(errors.get(doc.error) ?? ui.readError); return;
     }
     if (!doc || typeof doc.name !== 'string' || typeof doc.base64 !== 'string' ||
         doc.base64.length > 4 * Math.ceil(maxBytes / 3)) throw new Error();

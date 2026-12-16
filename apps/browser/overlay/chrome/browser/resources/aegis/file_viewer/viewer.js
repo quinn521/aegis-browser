@@ -10,13 +10,16 @@
   const notify = value => { $('status').textContent = value; };
 
   // Only address reader-owned controls. Never translate document nodes, names or input.
-  let ui;
+  let ui, uiMap;
   function configure(locale) {
     const {lang, messages} = globalThis.AegisFileI18n.resolve(locale);
     ui = messages;
+    uiMap = new Map(Object.entries(messages));
     document.documentElement.lang = lang;
     document.title = ui.title;
     $('filename').textContent = ui.title;
+    const readOnly = $('read-only');
+    if (readOnly) readOnly.textContent = ui.readOnly;
     $('query').placeholder = ui.query;
     $('query').setAttribute('aria-label', ui.query);
     $('find-next').textContent = ui.find;
@@ -25,7 +28,22 @@
     $('sheet-name').textContent = ui.sheet;
     $('sheet-tools').setAttribute('aria-label', ui.sheet);
     $('pages').setAttribute('aria-label', ui.pages);
-    for (const id of ['copy', 'source', 'cancel', 'previous', 'next', 'left', 'right']) $(id).textContent = ui[id];
+    for (const id of ['copy', 'source', 'cancel', 'previous', 'next', 'left', 'right']) $(id).textContent = uiMap.get(id);
+  }
+  function setLocale(locale) {
+    if (typeof locale !== 'string') return;
+    const currentName = file ? $('filename').textContent : null;
+    configure(locale);
+    if (currentName !== null) $('filename').textContent = currentName;
+    if (!file) {
+      notify(ui.choose);
+    } else if (result) {
+      $('source').textContent = source ? ui.formatted : ui.source;
+      if (result.encoding && $('encoding').value === 'auto') {
+        $('encoding').options[0].textContent = ui.detected.replace('{encoding}', result.encoding.toUpperCase());
+      }
+      if (result.kind === 'sheet' || plain()) draw();
+    }
   }
 
   // 仅允许此应用静态 Worker；文档提供的字符串永远不进入脚本 URL。
@@ -174,8 +192,8 @@
       current.onmessage = ({data}) => {
         if (current !== job) return;
         if (data.error) {
-          const known = typeof data.error === 'string' && Object.hasOwn(ui, data.error);
-          return fail(known ? ui[data.error] : ui.unknown);
+          const message = typeof data.error === 'string' ? uiMap.get(data.error) : undefined;
+          return fail(message ?? ui.unknown);
         }
         try { receive(data.result); } catch { fail(ui.displayError); }
       };
@@ -186,7 +204,12 @@
   }
   function prepare(name, locale) {
     reset(); file = null; $('encoding').value = 'auto';
-    configure(locale);
+    if (locale !== undefined || !ui) {
+      configure(locale);
+    } else {
+      $('filename').textContent = ui.title;
+      $('encoding').options[0].textContent = ui.auto;
+    }
     if (typeof name !== 'string') { fail(ui.invalidName); return false; }
     $('filename').textContent = name;
     return true;
@@ -273,7 +296,22 @@
   $('find').onsubmit = event => { event.preventDefault(); findNext(); };
   $('encoding').onchange = load;
   $('sheet').onchange = () => { rowPage = 0; colPage = 0; match = null; notify(''); draw(); };
-  $('source').onclick = () => { source = !source; match = null; rowPage = 0; $('source').textContent = source ? ui.formatted : ui.source; draw(); };
+  $('source').onclick = () => {
+    // 排版和原文高度不同，以文档比例保留进度。长文本按实际分页换算。
+    const scroller = document.scrollingElement;
+    const progress = scroller ? scroller.scrollTop / Math.max(1, scroller.scrollHeight - scroller.clientHeight) : 0;
+    const count = result.text.length ? textPage(result.text.length - 1) + 1 : 1;
+    const ratio = source ? (rowPage + progress) / count : progress;
+    source = !source;
+    match = null;
+    rowPage = source ? Math.min(count - 1, Math.floor(ratio * count)) : 0;
+    $('source').textContent = source ? ui.formatted : ui.source;
+    draw();
+    if (scroller) {
+      const local = source ? ratio * count - rowPage : ratio;
+      scroller.scrollTop = local * Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    }
+  };
   $('copy').onclick = async () => {
     try { await navigator.clipboard.writeText(result.text); notify(ui.copied); }
     catch { const range = document.createRange(); range.selectNodeContents($('page')); getSelection().removeAllRanges(); getSelection().addRange(range); notify(ui.selected); }
@@ -283,11 +321,12 @@
   $('next').onclick = () => { rowPage++; draw(); };
   $('left').onclick = () => { colPage--; draw(); };
   $('right').onclick = () => { colPage++; draw(); };
-  globalThis.AegisFiles = {openBytes, openBase64, installWorkerSource};
+  globalThis.AegisFiles = {setLocale, openBytes, openBase64, installWorkerSource};
   if (parent !== window) {
     addEventListener('message', event => {
       if (event.origin !== chromiumOrigin || event.source !== parent) return;
       const data = event.data;
+      if (data?.type === 'aegis-file-locale' && !file) setLocale(data.locale);
       if (data?.type === 'aegis-file-open' && data.bytes instanceof ArrayBuffer) openBytes(data.name, data.bytes, data.locale);
       if (data?.type === 'aegis-file-ready-request') {
         if (!ui) { configure(data.locale); notify(ui.choose); }

@@ -253,8 +253,10 @@ def replay_tree(src, base, patch_files, offline_env, *, trust_args=()):
         env = dict(offline_env, GIT_INDEX_FILE=str(temporary / 'index'),
                    GIT_OBJECT_DIRECTORY=str(objects))
         replay_git('read-tree', base, env=env)
-        for patch_file in patch_files:
-            replay_git('apply', '--cached', '--whitespace=nowarn', str(patch_file), env=env)
+        # 按顺序分批重放，避免为每个补丁重写整个 Chromium 索引，也限制 Windows 命令行长度。
+        files = [str(patch_file) for patch_file in patch_files]
+        for start in range(0, len(files), 32):
+            replay_git('apply', '--cached', '--whitespace=nowarn', *files[start:start + 32], env=env)
         return replay_git('write-tree', env=env)
 
 
@@ -2123,7 +2125,7 @@ def build_targets(name, features):
     targets = (['chrome_public_apk', 'aegis_agent_core_unittests'] if name == 'android' else
                ['chrome', 'aegis_agent_core_unittests', 'aegis_github_update_unittests'])
     if name == 'windows':
-        targets.append('mini_installer')
+        targets.extend(['mini_installer', 'aegis_torrent_unittests'])
     for feature in features:
         if RELEASE_PLATFORM[name] in feature['platforms']:
             targets.extend(feature.get('nativeTargets', []))
@@ -2799,6 +2801,14 @@ def build(name, evidence, *, mac_upstream=False):
                         from android_build_snapshot import check_snapshot_lease
                         check_snapshot_lease(snapshot_job, src, site_fd, require_inputs=True,
                                              profile=ANDROID_CANDIDATE_PROFILE)
+                    if name == 'windows':
+                        run([sys.executable, '-B', BROWSER / 'scripts/bootstrap-torrent-deps.py',
+                             '--root', src / 'third_party/aegis_libtorrent'],
+                            src, evidence / 'torrent-dependencies.log', out, minimum)
+                    if name == 'android':
+                        run(['/bin/bash', BROWSER / 'scripts/build-android-torrent.sh', out],
+                            src, evidence / 'android-torrent.log', out, minimum,
+                            site_fd=site_fd, supervisor=supervisor)
                     run([gn, 'gen', out, '--check'], src, evidence / 'gn.log', out, minimum,
                         site_fd=site_fd, supervisor=supervisor)
                     if name == 'android' and gn.is_file():
@@ -2837,7 +2847,15 @@ def build(name, evidence, *, mac_upstream=False):
                             raise ValueError('Android product checkout changed during compilation')
                     result['build'] = 'passed'
                     if name != 'android':
-                        for target in targets[1:3]:
+                        product = out / {'windows': 'resources.pak', 'mac': 'Aegis Browser.app'}[name]
+                        run([sys.executable, '-B', BROWSER / 'scripts/verify-file-viewer-resources.py',
+                             '--product', '--src', src, '--out', out, product],
+                            src, evidence / 'product-resources.log', out, minimum,
+                            site_fd=site_fd, supervisor=supervisor)
+                        native_tests = list(targets[1:3])
+                        if name == 'windows':
+                            native_tests.append('aegis_torrent_unittests')
+                        for target in native_tests:
                             binary = out / (target + ('.exe' if name == 'windows' else ''))
                             run([binary, '--test-launcher-jobs=2', '--test-launcher-print-test-stdio=always'], src,
                                 evidence / (target + '.log'), out, minimum)
@@ -2869,6 +2887,11 @@ def build(name, evidence, *, mac_upstream=False):
                             require_legacy_android_output(site, src, out)
                             if built.is_symlink() or not built.is_file():
                                 raise ValueError(f'Android candidate build did not produce an APK: {built}')
+                        if name == 'android':
+                            run([sys.executable, '-B', BROWSER / 'scripts/verify-file-viewer-resources.py',
+                                 '--product', '--src', src, '--out', out, built],
+                                src, evidence / 'product-resources.log', out, minimum,
+                                site_fd=site_fd, supervisor=supervisor)
                         shutil.copy2(built, artifact)
                     result.update(artifact=artifact.name, artifactSha256=sha256(artifact), status='runtime_pending')
                     write_json(state, result)

@@ -5,6 +5,7 @@
   const messages = {
     'en': {
       title: 'File preview',
+      readOnly: 'On device · Read-only',
       query: 'Find in file',
       find: 'Find next',
       encoding: 'Encoding',
@@ -59,6 +60,7 @@
     },
     'de': {
       title: 'Dateivorschau',
+      readOnly: 'Auf dem Gerät · Schreibgeschützt',
       query: 'In Datei suchen',
       find: 'Weitersuchen',
       encoding: 'Zeichenkodierung',
@@ -113,6 +115,7 @@
     },
     'es': {
       title: 'Vista previa del archivo',
+      readOnly: 'En el dispositivo · Solo lectura',
       query: 'Buscar en el archivo',
       find: 'Buscar siguiente',
       encoding: 'Codificación',
@@ -167,6 +170,7 @@
     },
     'fr': {
       title: 'Aperçu du fichier',
+      readOnly: 'Sur l’appareil · Lecture seule',
       query: 'Rechercher dans le fichier',
       find: 'Rechercher le suivant',
       encoding: 'Encodage',
@@ -221,6 +225,7 @@
     },
     'id': {
       title: 'Pratinjau file',
+      readOnly: 'Di perangkat · Hanya baca',
       query: 'Cari dalam file',
       find: 'Cari berikutnya',
       encoding: 'Pengodean',
@@ -275,6 +280,7 @@
     },
     'it': {
       title: 'Anteprima del file',
+      readOnly: 'Sul dispositivo · Sola lettura',
       query: 'Cerca nel file',
       find: 'Trova successivo',
       encoding: 'Codifica',
@@ -329,6 +335,7 @@
     },
     'ja': {
       title: 'ファイルのプレビュー',
+      readOnly: '端末内 · 読み取り専用',
       query: 'ファイル内を検索',
       find: '次を検索',
       encoding: '文字コード',
@@ -383,6 +390,7 @@
     },
     'ko': {
       title: '파일 미리보기',
+      readOnly: '기기 내 · 읽기 전용',
       query: '파일에서 찾기',
       find: '다음 찾기',
       encoding: '인코딩',
@@ -437,6 +445,7 @@
     },
     'ms': {
       title: 'Pratonton fail',
+      readOnly: 'Pada peranti · Baca sahaja',
       query: 'Cari dalam fail',
       find: 'Cari seterusnya',
       encoding: 'Pengekodan',
@@ -491,6 +500,7 @@
     },
     'pt': {
       title: 'Pré-visualização do ficheiro',
+      readOnly: 'No dispositivo · Só de leitura',
       query: 'Procurar no ficheiro',
       find: 'Procurar seguinte',
       encoding: 'Codificação',
@@ -545,6 +555,7 @@
     },
     'th': {
       title: 'ตัวอย่างไฟล์',
+      readOnly: 'บนอุปกรณ์ · อ่านอย่างเดียว',
       query: 'ค้นหาในไฟล์',
       find: 'ค้นหาถัดไป',
       encoding: 'การเข้ารหัสอักขระ',
@@ -599,6 +610,7 @@
     },
     'vi': {
       title: 'Xem trước tệp',
+      readOnly: 'Trên thiết bị · Chỉ đọc',
       query: 'Tìm trong tệp',
       find: 'Tìm tiếp',
       encoding: 'Bảng mã',
@@ -653,6 +665,7 @@
     },
     'zh-Hans': {
       title: '文件预览',
+      readOnly: '本机预览 · 只读',
       query: '查找内容',
       find: '查找下一个',
       encoding: '编码',
@@ -707,6 +720,7 @@
     },
     'zh-Hant': {
       title: '檔案預覽',
+      readOnly: '本機預覽 · 唯讀',
       query: '尋找內容',
       find: '尋找下一個',
       encoding: '編碼',
@@ -761,6 +775,7 @@
     },
   };
 
+  const catalog = new Map(Object.entries(messages));
   function resolve(locale) {
     let lang = 'en';
     try {
@@ -768,11 +783,11 @@
       if (language === 'zh') {
         const traditional = script === 'Hant' || (script !== 'Hans' && ['TW', 'HK', 'MO'].includes(region));
         lang = traditional ? 'zh-Hant' : 'zh-Hans';
-      } else if (Object.hasOwn(messages, language)) {
+      } else if (catalog.has(language)) {
         lang = language;
       }
     } catch { /* Missing or invalid locale: use English. */ }
-    return {lang, messages: messages[lang]};
+    return {lang, messages: catalog.get(lang)};
   }
   globalThis.AegisFileI18n = Object.freeze({resolve});
 })();

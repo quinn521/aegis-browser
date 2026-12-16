@@ -68,7 +68,7 @@ class AccessProxyingURLTrackedRequest;
 // previously committed document identity.
 class AccessProxyingURLLoaderFactory : public network::mojom::URLLoaderFactory {
  public:
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   static bool HandleNavigationPreconnect(
       content::RenderFrameHost* frame, content::RenderFrameHost* parent,
       const GURL& target, const net::NetworkAnonymizationKey& key);
@@ -103,7 +103,7 @@ class AccessProxyingURLLoaderFactory : public network::mojom::URLLoaderFactory {
       const AccessProxyingURLLoaderFactory&) = delete;
   ~AccessProxyingURLLoaderFactory() override;
 
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   static void PrepareWebSocketAccessRoute(
       content::RenderProcessHost& process,
       content::RenderFrameHost* creator_frame,

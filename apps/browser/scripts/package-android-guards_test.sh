@@ -352,6 +352,8 @@ cp "$SCRIPT_DIR"/{aegis-mac-app.mjs,android-build-profile.sh,apply-patches.sh,bu
   "$identity_browser/scripts/"
 cp "$SCRIPT_DIR"/ci/{android_apk.py,android_build_snapshot.py,android_cipd.py,candidate.py} "$identity_browser/scripts/ci/"
 printf '%s\n' 'test -d "$2"' > "$identity_browser/scripts/build-android-access-core.sh"
+printf '%s\n' 'exit 0' > "$identity_browser/scripts/build-android-torrent.sh"
+printf '%s\n' 'import sys; sys.exit(0)' > "$identity_browser/scripts/verify-file-viewer-resources.py"
 # Use fixed fixture metadata so production version bumps do not change this test.
 sed -e 's/^android_override_version_name = .*/android_override_version_name = "Ver 7.5 (346)"/' \
   -e 's/^android_override_version_code = .*/android_override_version_code = "2007000346"/' \
