@@ -12,10 +12,27 @@ if [[ "$ARCH" != arm64 ]]; then
   printf 'This release runner/build supports arm64 only.\n' >&2
   exit 2
 fi
+is_positive_ascii_int() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[1-9][0-9]*$ ]]
+}
+is_github_actions_run() {
+  [[ -z "${AEGIS_SYNTHETIC_GITHUB_ENV:-}" && "${GITHUB_ACTIONS:-}" == true && \
+     -n "${GITHUB_REPOSITORY:-}" && -n "${GITHUB_EVENT_NAME:-}" && -n "${GITHUB_SHA:-}" ]] && \
+    is_positive_ascii_int "${GITHUB_RUN_ID:-}" && \
+    is_positive_ascii_int "${GITHUB_RUN_ATTEMPT:-}"
+}
+# Local non-Actions internal drills cannot satisfy same-checkout GitHub Actions
+# provenance, so only they default to ad-hoc; real Actions and explicit mode keep developer-id.
+default_signing=ad-hoc
+if is_github_actions_run; then
+  default_signing=developer-id
+fi
 build_args=()
 case "${3:-}" in
   "")
-    if [[ "${MACOS_SIGNING_MODE:-developer-id}" == ad-hoc ]]; then
+    if [[ "${MACOS_SIGNING_MODE:-$default_signing}" == ad-hoc ]]; then
+      export MACOS_SIGNING_MODE=ad-hoc
       build_args=(--ad-hoc-dmg)
     fi
     ;;
