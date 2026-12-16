@@ -243,6 +243,7 @@ function apiFixture({moved = false, parent = repository, pending = false} = {}) 
       if (name === 'main') return {object: {sha: moved && ++reads > 1 ? 'b'.repeat(40) : sha}};
       return {object: {sha: 'c'.repeat(40)}};
     }
+    if (path.startsWith('/git/ref/tags/')) return {object: {sha}};
     if (path.startsWith('/commits/')) return {sha: moved ? 'b'.repeat(40) : sha};
     const run = {id: 12, run_attempt: 2, head_sha: sha, head_branch: 'codex/ios-release-upstream-20261030',
       repository: {full_name: repo}, event: 'push', path: '.github/workflows/ios-release-validation.yml', status: pending ? 'in_progress' : 'completed', conclusion: pending ? null : 'success'};
@@ -602,7 +603,7 @@ test('public package upload is bound to the successful same-run producer', () =>
   assert(!JSON.stringify(packageJob.env).includes('AEGIS_ASC'));
   assert(packageJob.steps.find(s => s.name === 'Install signing material on the ephemeral runner').if.includes("== 'manual'"));
   const fresh = doc.jobs['check-unused'];
-  assert.equal(fresh.env.RELEASE_QUERY_MODE, "${{ needs.admission.outputs.recoverable == 'true' && 'manual-precheck' || 'unused' }}");
+  assert.equal(fresh.env.RELEASE_QUERY_MODE, "${{ needs.admission.outputs.tag_delivery != 'true' && needs.admission.outputs.recoverable == 'true' && 'manual-precheck' || 'unused' }}");
   assert.equal(fresh.environment, 'aegis-ios-store');
   const upload = doc.jobs['upload-new'];
   assert.deepEqual(upload.needs, ['admission', 'ios-package', 'seal-package', 'delivery-recovery']);
@@ -883,7 +884,9 @@ test('four-part candidate tags are admitted and quality can wait or time out wit
   const tag = 'candidate/ios/v1.2.0.201-alpha';
   const admitted = await iosReleasePreflight(sha, {
     authorize: async () => true,
-    environment: {...environment, GITHUB_EVENT_NAME: 'push', GITHUB_REF: `refs/tags/${tag}`, RELEASE_TAG: tag, RELEASE_DESTINATION: 'testflight'},
+    environment: {...environment, GITHUB_EVENT_NAME: 'push', GITHUB_REF: `refs/tags/${tag}`, RELEASE_TAG: tag, RELEASE_DESTINATION: 'testflight',
+      RELEASE_PROFILE: 'alpha', RELEASE_VERSION: '1.2.0', RELEASE_BUILD: '201', RELEASE_TAG_OBJECT: sha,
+      GITHUB_RUN_ATTEMPT: '1', AEGIS_IOS_TAG_DELIVERY_CHANNELS: 'alpha'},
     api: apiFixture(), quality: async () => true,
   });
   assert.equal(admitted.line, 'main');
@@ -910,4 +913,84 @@ test('four-part candidate tags are admitted and quality can wait or time out wit
   const pushed = parse(readFileSync('.github/workflows/quality.yml', 'utf8')).on.push.branches.slice().sort();
   assert.deepEqual(pushed, qualityBranchNames().slice().sort());
   assert.notDeepEqual(pushed, qualityBranchNames(extra).slice().sort());
+});
+
+test('tag admission alone can defer quality and only active exact push can authorize manual transfer', async () => {
+  const {iosReleasePreflight} = await load();
+  const tag = 'candidate/ios/v1.2.0.201-beta';
+  const base = {...environment, GITHUB_JOB: 'admission', RELEASE_TAG: tag, RELEASE_TAG_OBJECT: sha,
+    GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/tags/' + tag, GITHUB_RUN_ATTEMPT: '1', GITHUB_RUN_ID: '7',
+    RELEASE_VERSION: '1.2.0', RELEASE_BUILD: '201', RELEASE_PROFILE: 'beta', RELEASE_DESTINATION: 'testflight',
+    AEGIS_IOS_TAG_DELIVERY_CHANNELS: 'beta'};
+  const check = (patch, run = {}) => iosReleasePreflight(sha, {environment: {...base, ...patch},
+    api: async (repo, path) => path === '/actions/runs/7' ? {id: 7, status: 'in_progress', run_attempt: 1, head_sha: sha,
+      event: 'push', path: '.github/workflows/ios-delivery.yml', head_branch: tag, ...run} : apiFixture()(repo, path),
+    quality: async () => true});
+  const defer = {AEGIS_IOS_SKIP_QUALITY: 'true'};
+  assert.equal((await check(defer)).admission, 'quality_deferred');
+  for (const patch of [{...defer, GITHUB_JOB: 'ios-package'}, {...defer, GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main'},
+    {RELEASE_TAG_OBJECT: 'c'.repeat(40)}, {RELEASE_VERSION: '1.2.1'}, {RELEASE_BUILD: '200'}, {RELEASE_PROFILE: 'alpha'},
+    {GITHUB_RUN_ATTEMPT: '2'}, {AEGIS_IOS_TAG_DELIVERY_CHANNELS: ''}, {RELEASE_LINE: 'releases/ios/1.2'},
+    {RELEASE_DESTINATION: 'testflight-external'}, {RELEASE_DESTINATION: 'github-draft'}]) await assert.rejects(check(patch));
+  const active = {GITHUB_JOB: 'upload-new', RELEASE_REQUIRE_ACTIVE_UPLOAD: 'true'};
+  await check(active);
+  const cloud = {IMPORT_KIND: 'tag-cloud', GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main',
+    GITHUB_JOB: 'tag-cloud-upload', RELEASE_STAGE: 'upload'};
+  const dispatch = {event: 'workflow_dispatch', head_branch: 'main'};
+  await check(cloud, dispatch);
+  await assert.rejects(check({...cloud, RELEASE_TAG_OBJECT: 'c'.repeat(40)}, dispatch));
+  await assert.rejects(check(cloud, {...dispatch, status: 'completed'}));
+  await assert.rejects(check(cloud, {...dispatch, path: '.github/workflows/ios-delivery-full.yml'}));
+  for (const run of [{event: 'workflow_dispatch'}, {head_branch: 'main'}, {status: 'completed'}, {run_attempt: 2}]) {
+    await assert.rejects(check(active, run));
+  }
+  for (const [job, destination] of [['tag-distribute', 'testflight-internal'], ['tag-beta-external', 'testflight-external']]) {
+    const stage = {GITHUB_JOB: job, RELEASE_DESTINATION: destination, RELEASE_STAGE: 'distribute'};
+    await check(stage);
+    await assert.rejects(check({...stage, GITHUB_JOB: 'store'}));
+  }
+});
+
+test('tag graph requires successful gates across skipped ancestors and restores upload evidence before secrets', () => {
+  const {jobs} = parse(readFileSync('.github/workflows/ios-delivery.yml', 'utf8'));
+  const eligible = (name, tag = 'true', failed = '', cancelled = false) => {
+    const job = jobs[name];
+    const needs = Object.fromEntries(job.needs.map(key => [key, {result: key === failed ? 'failure' : 'success', outputs: {}}]));
+    needs.admission.outputs = {operation: 'package-upload', profile: 'beta', tag_delivery: tag, private_alpha: 'false', signing_mode: 'manual'};
+    if (tag !== 'true' && needs['tag-quality']) needs['tag-quality'].result = 'skipped';
+    assert(job.if.includes('!cancelled()'));
+    return runInNewContext(job.if.slice(3, -2).replace(/needs\.([a-z-]+)/gu, 'needs["$1"]'),
+      {needs, cancelled: () => cancelled, vars: {AEGIS_IOS_TAG_BETA_EXTERNAL_GROUPS: 'External'}});
+  };
+  assert(eligible('check-unused', 'false'));
+  for (const name of ['check-unused', 'ios-package', 'tag-wait', 'tag-distribute', 'tag-beta-external']) {
+    assert(eligible(name));
+    assert(!eligible(name, 'true', 'admission'));
+    assert(!eligible(name, 'true', '', true));
+    assert(jobs[name].env.RELEASE_TAG && jobs[name].env.RELEASE_TAG_OBJECT && jobs[name].env.RELEASE_DESTINATION);
+  }
+  for (const [job, gate] of [['check-unused', 'tag-quality'], ['ios-package', 'tag-claim'], ['tag-wait', 'upload-new'],
+    ['tag-distribute', 'tag-wait'], ['tag-beta-external', 'tag-distribute']]) assert(!eligible(job, 'true', gate));
+  for (const id of ['tag-distribute', 'tag-beta-external']) {
+    const job = jobs[id];
+    assert(job.needs.includes('ios-package') && job.needs.includes('upload-new'));
+    assert.equal(job.steps.find(s => s.uses?.startsWith('actions/download-artifact')).with.name,
+      'ios-delivery-${{ github.run_id }}-${{ github.run_attempt }}');
+    const stage = job.steps.findIndex(s => s.id === 'distribution');
+    const restore = job.steps.findIndex(s => s.env?.IMPORT_KIND === 'tag-distribute');
+    assert(restore >= 0 && restore < stage);
+    assert.match(job.steps[restore].run, /preflight.*ios-restore.*upload-check/su);
+    assert(job.steps[stage].env.AEGIS_ASC_KEY_BASE64);
+    assert(job.steps.some(s => s.uses === './.github/actions/ensure-ios-ruby'));
+    if (id === 'tag-beta-external') assert(job.steps.slice(0, stage).some(s => s.run?.includes('/approvals')));
+  }
+  const recovery = jobs['tag-cloud-recovery'];
+  assert.equal(recovery.env.RELEASE_QUERY_MODE, 'manual-recovery');
+  assert.equal(recovery.steps.at(-1).env.RELEASE_RECOVERY_APPLE, '${{ steps.apple.outputs.inventory }}');
+  const cloud = jobs['tag-cloud-upload'];
+  assert.equal(cloud.env.IMPORT_KIND, 'tag-cloud');
+  const restore = cloud.steps.findIndex(s => s.id === 'restore');
+  assert(restore > 0 && !JSON.stringify(cloud.steps[restore]).includes('secrets.'));
+  assert(cloud.steps[restore + 1].env.RELEASE_QUERY_MODE === 'recovery-unused');
+  assert.equal(cloud.steps[restore + 2].env.RELEASE_RUN_ID, '${{ steps.restore.outputs.run_id }}');
 });

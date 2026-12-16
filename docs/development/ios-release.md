@@ -15,7 +15,7 @@ importing a Distribution P12.
 Select `manual` explicitly for the existing Distribution key/profile flow:
 `--signing-mode manual` in the CLI, `signing_mode:manual` in Fastlane, or
 **Signing mode → manual** in Actions. Local packaging uses this explicit
-fallback. If a cloud delivery stops, inspect its receipts and Apple status. An existing upload intent permits read-only reconciliation. If the original cloud IPA is sealed and the records prove upload never started, use **Full → Upload** with the original delivery receipt after source, artifact, Apple state and replay checks pass. Choose an unused build and a new run ID only when repackaging with manual signing.
+fallback. If a cloud delivery stops, inspect its receipts and Apple status. An existing upload intent permits read-only reconciliation. For new-format tags use **Simple → 恢复交付** with the original run ID. If a non-tag cloud IPA is sealed and the records prove upload never started, use **Full → Upload** with the original delivery receipt after source, artifact, Apple state and replay checks pass. Choose an unused build and a new run ID only when repackaging with manual signing.
 
 Status/Wait and existing-package stages use retained package identity and
 signing evidence. Legacy manual receipts retain their certificate/profile
@@ -93,7 +93,7 @@ Full adds explicit private Draft, existing-package Upload, receipt-bound Wait, M
 
 The original `aegis-ios-v1` receipt remains valid. A completed upload within its original package run emits `aegis-ios-v2:...:uploaded` to preserve completed-upload state when producer and state run IDs coincide. Both retain immutable profile/version/build, original producer, exact state attempt and independently pinned manifest digest. Receipts grant no permission; repository Admin, producer success, source/tree, artifact and journal/replay checks remain independent. Later-stage receipts and legacy unsealed package receipts require a successful source run.
 
-Alpha is internal-only; Beta allows internal/external testing and blocks formal App Store submission; Release requires explicit stages. External distribution requests Beta Review and needs separate authorization. Neither workflow offers formal submission or public publishing. Candidate tags still only create packages and private Drafts.
+Alpha is internal-only; Beta allows internal/external testing and blocks formal App Store submission; Release requires explicit stages. External distribution requests Beta Review and needs separate authorization. Neither workflow offers formal submission or public publishing. Only the legacy format creates a private Draft. The new `candidate/ios/vA.B.C.N-<channel>` format defaults to disabled. An Admin push on an enabled channel with matching project and source can upload to TestFlight and distribute internally. External Beta requires separate approval. See the [operator guide](ios-delivery-actions.md).
 
 The uncredentialed import job checks repository, admitted workflow, latest attempt, successful producer, original package origin, SHA/tree, manifest/assets and completed upload receipt. Protected jobs independently recheck identity and authorization before loading ASC credentials. External TF distribution requests Beta App Review and needs separate authorization. Formal App Store review remains a separate explicit Release-only local stage; neither review is an automatic acceptance test.
 

@@ -78,8 +78,10 @@ def normalize(event, ref, inputs, mode='simple', source_sha=None, tag_env=None):
     original_run = inputs.get('original_run_id', '')
     if inputs.get('operation') == '恢复交付':
         version, build = inputs.get('version', ''), inputs.get('build', '')
-        require(mode == 'simple' and ref == 'refs/heads/main' and not approved,
-                'Recover delivery requires a direct Simple dispatch on main')
+        require(mode == 'simple' and not approved and
+                (ref == 'refs/heads/main' or (len(version.split('.')) == 3 and
+                 ref == 'refs/heads/releases/ios/' + version.rsplit('.', 1)[0])),
+                'Recover delivery requires a direct Simple dispatch')
         require(re.fullmatch(r'[1-9][0-9]{0,19}', original_run) is not None
                 and re.fullmatch(r'[0-9]{1,10}\.[0-9]{1,10}(?:\.[0-9]{1,10})?', version) is not None
                 and re.fullmatch(r'[1-9][0-9]{0,9}', build) is not None,
@@ -248,6 +250,8 @@ def resolve_recovery(values, store):
         require(tag_delivery.attach_cloud_recovery(values, store, store.application),
                 'Original run did not reserve this version/build in the manual recovery workflow')
         return
+    require(os.environ.get('GITHUB_REF', 'refs/heads/main') == 'refs/heads/main',
+            'Manual recovery requires main')
     kind, profile = record.get('kind'), record.get('profile')
     require(record.get('schema') == recovery.SCHEMA and record.get('run_id') == values['original_run_id']
             and (record.get('version'), record.get('build')) == (values['version'], values['build'])
@@ -279,11 +283,13 @@ def signing_runner(values, environment):
     values['signing_runner_labels'] = json.dumps(labels)
 
 
-def tag_signing_mode(repository, tag, sha, api):
+def tag_signing_mode(repository, tag, sha, api, values=None):
     require(repository == 'gcsagroup/aegis-browser' and re.fullmatch(r'[0-9a-f]{40}', sha) is not None,
             'Canonical tag/source required')
     ref = api('git/ref/tags/' + tag)
     item = ref['object']
+    if values is not None:
+        values['tag_object'] = item['sha']
     if item['type'] == 'commit':
         require(item['sha'] == sha, 'Candidate commit differs')
         return 'cloud'
@@ -303,6 +309,15 @@ def tag_signing_mode(repository, tag, sha, api):
     return options['signingMode']
 
 
+def bind_push_signing(values, environment, api):
+    sha = environment['GITHUB_SHA']
+    values['signing_mode'] = tag_signing_mode(environment['GITHUB_REPOSITORY'], values['tag'], sha, api, values)
+    if values['tag_delivery'] == 'true' and values['signing_mode'] == 'manual':
+        values['archive_signing'] = ''
+        if api('git/ref/heads/main')['object']['sha'] == sha:
+            values.update(recoverable='true', recovery_kind='standard')
+
+
 if __name__ == '__main__':
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
     raw = os.environ.get('DELIVERY_INPUTS')
@@ -315,7 +330,7 @@ if __name__ == '__main__':
             result = subprocess.run(['gh', 'api', 'repos/' + os.environ['GITHUB_REPOSITORY'] + '/' + path], capture_output=True)
             require(result.returncode == 0, 'Cannot read candidate signing annotation')
             return json.loads(result.stdout)
-        values['signing_mode'] = tag_signing_mode(os.environ['GITHUB_REPOSITORY'], values['tag'], os.environ['GITHUB_SHA'], github)
+        bind_push_signing(values, os.environ, github)
     require(values['operation'] not in {'package-upload', 'recover-delivery'} or os.environ.get('GITHUB_RUN_ATTEMPT', '1') == '1',
             'New package upload cannot be rerun; reconcile the original run before selecting a new build')
     if values['operation'] == 'recover-delivery':

@@ -85,6 +85,8 @@ def package():
                        '--signing-mode', os.environ.get('RELEASE_SIGNING_MODE', 'cloud')]
     if os.environ.get('RELEASE_DESTINATION') == 'github-draft':
         args += ['--tag', os.environ['RELEASE_TAG'], '--repository', os.environ['GITHUB_REPOSITORY']]
+    elif os.environ.get('GITHUB_EVENT_NAME') == 'push':
+        args += ['--tag', os.environ['RELEASE_TAG']]
     command = [ROOT/'release', 'ios', 'package', *args]
     if os.environ.get('RELEASE_PACKAGE_ENTRYPOINT', 'actions') == 'fastlane':
         names = {'--profile': 'profile', '--version': 'version', '--build': 'build', '--run-id': 'run_id',
@@ -156,10 +158,15 @@ def manual_delivery():
 
 
 def recoverable_delivery(store=None):
+    tag = os.environ.get('RELEASE_TAG')
+    pushed = (os.environ.get('GITHUB_EVENT_NAME') == 'push' and os.environ.get('RELEASE_OPERATION') == 'package-upload'
+              and os.environ.get('RELEASE_RECOVERY_KIND') == 'standard' and os.environ.get('RELEASE_LINE') == 'main'
+              and tag == f"candidate/ios/v{os.environ['RELEASE_VERSION']}.{os.environ['RELEASE_BUILD']}-{os.environ['RELEASE_PROFILE']}"
+              and os.environ.get('GITHUB_REF') == 'refs/tags/' + tag)
+    dispatched = os.environ.get('GITHUB_REF') == 'refs/heads/main' and os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
     if (not manual_delivery() or os.environ.get('GITHUB_REPOSITORY') != durable.REPOSITORY
             or os.environ.get('RELEASE_DESTINATION') != 'testflight' or os.environ.get('RELEASE_SIGNING_MODE') != 'manual'
-            or os.environ.get('GITHUB_REF') != 'refs/heads/main'
-            or os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
+            or not (pushed or dispatched)
             or os.environ.get('RUNNER_ENVIRONMENT') != 'self-hosted' or os.environ.get('RUNNER_OS') != 'macOS'
             or os.environ.get('GITHUB_RUN_ATTEMPT') != '1' or not os.environ.get('RUNNER_NAME')
             or os.environ.get('RUNNER_NAME') != os.environ.get('RELEASE_SIGNING_RUNNER_NAME')
@@ -990,6 +997,10 @@ def check_prior_stage_runs(stage, state_run):
             raise ValueError('Cannot prove complete prior-stage inventory')
 
 
+def tag_tools():
+    return alpha.load('ios_tag_adapter', Path(__file__).with_name('ios-tag-delivery.py'))
+
+
 def check_new_upload_runs(manual_delivery_owners=(), *, delivery=None):
     current = int(os.environ['GITHUB_RUN_ID'])
     if int(os.environ['GITHUB_RUN_ATTEMPT']) != 1:
@@ -1002,6 +1013,12 @@ def check_new_upload_runs(manual_delivery_owners=(), *, delivery=None):
             rows = api(f'actions/workflows/{workflow}/runs?per_page=100&page={page}')['workflow_runs']
             for row in rows:
                 if row['id'] == current or str(row['id']) in manual_delivery_owners:
+                    continue
+                if row.get('event') == 'push' and str(row.get('head_branch')).startswith('candidate/ios/v'):
+                    candidate = tag_tools().release_identity('refs/tags/' + row['head_branch'])
+                    if (candidate and durable.key(candidate['version'], candidate['build']) == durable.key(version, build)
+                            and not unstarted_store_run(row)):
+                        raise ValueError('Earlier upload for this version/build may have executed')
                     continue
                 title = row.get('display_title')
                 if not isinstance(title, str) or not title.startswith('iOS Delivery '):
@@ -1141,7 +1158,7 @@ def unstarted_store_run(row):
             name = str(job.get('name', '')).rsplit(' / ', 1)[-1]
             if name == 'private-alpha-package' and private_alpha_stopped_before_allocation(record, job):
                 continue
-            if name in {'store', 'upload-new', 'private-beta-store', 'private-alpha',
+            if name in {'store', 'upload-new', 'tag-cloud-upload', 'private-beta-store', 'private-alpha',
                         'private-alpha-package', 'private-alpha-store'}:
                 if name == 'private-beta-store' and private_beta_stopped_before_upload(record, job, attempt):
                     continue
@@ -1167,12 +1184,33 @@ def private_alpha_stopped_before_allocation(record, job):
                               owner.get('run_id') != str(record['id'])))
 
 
+def cloud_upload_source(store):
+    tools = tag_tools()
+    key, tag, package, run_record = tools.cloud_origin(store, os.environ)
+    if (not package or store.read('upload-start', key) is not None or store.read('upload-result', key) is not None
+            or package['origin']['manifestSha256'] != os.environ['RELEASE_MANIFEST_SHA256']
+            or source() != (tag['sourceSha'], tag['sourceTree'])
+            or os.environ['SOURCE_ATTEMPT'] != '1' or os.environ.get('UPLOAD_RUN_ID')):
+        raise ValueError('Cloud recovery requires the original unstarted sealed IPA')
+    tools.verify_cloud_source(store, tag, package, run_record, os.environ)
+    run('ruby', ROOT/'scripts/release/ios-project-version.rb', ROOT, tag['version'], tag['build'])
+    check_new_upload_runs((tag['runId'],))
+    return package
+
+
 def import_package():
     sha, tree = source()
     repository = os.environ['GITHUB_REPOSITORY']
+    cloud = os.environ.get('IMPORT_KIND') == 'tag-cloud'
+    expected_package = None
     if os.environ.get('RELEASE_STAGE') == 'upload':
         budget = durable.key(os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'])
-        if (durable.records().read('export-start', budget) or {}).get('schema') == recovery.SCHEMA:
+        store = durable.records()
+        if cloud:
+            expected_package = cloud_upload_source(store)
+        elif store.read('tag-delivery', budget) is not None:
+            raise ValueError('Use Recover delivery for this tag package')
+        if (store.read('export-start', budget) or {}).get('schema') == recovery.SCHEMA:
             raise ValueError('Use Recover delivery for this enrolled manual package')
     package_run = int(os.environ['PACKAGE_RUN_ID'])
     state_run = int(os.environ.get('UPLOAD_RUN_ID') or package_run)
@@ -1180,6 +1218,8 @@ def import_package():
     # Explicit attempt prevents a successful historical attempt masking a later rerun.
     attempt = int(os.environ['SOURCE_ATTEMPT'])
     sealed = verify_package_run(record, repository, sha, state_run, attempt) if state_run == package_run else None
+    if cloud and (sealed is None or sealed != expected_package):
+        raise ValueError('Only the original immutable tag artifact is eligible')
     if state_run != package_run:
         transport.verify_run(record, repository, sha, state_run, attempt)
     if state_run == package_run and record['path'] not in transport.PACKAGE_WORKFLOWS:
@@ -1218,6 +1258,9 @@ def import_package():
         if [manifest[k] for k in ['profile', 'version', 'build']] != [os.environ[k] for k in ['RELEASE_PROFILE', 'RELEASE_VERSION', 'RELEASE_BUILD']]:
             raise ValueError('Requested package identity mismatch')
         origin = json.loads((staged/'package-origin.json').read_text())
+        if cloud and (origin != sealed['origin'] or manifest.get('details', {}).get('signingMode') != 'cloud'
+                      or any(transport.RECORD.fullmatch(path.name) for path in staged.iterdir())):
+            raise ValueError('Cloud recovery origin, signature mode or package journal differs')
         original = api(f'actions/runs/{package_run}')
         verify_package_run(original, repository, sha, package_run, int(origin['attempt']))
         if original['path'] not in transport.PACKAGE_WORKFLOWS or origin['repository'] != repository or origin['runId'] != package_run or origin['sourceSha'] != sha or origin['sourceTree'] != tree or origin['manifestSha256'] != digest:
@@ -1244,7 +1287,8 @@ def import_package():
 
 
 def verify_package_run(record, repository, sha, run_id, attempt):
-    if record.get('conclusion') == 'success' and record.get('run_attempt') == attempt:
+    if (os.environ.get('IMPORT_KIND') != 'tag-cloud' and record.get('conclusion') == 'success'
+            and record.get('run_attempt') == attempt):
         transport.verify_run(record, repository, sha, run_id, attempt)
         return None
     store = durable.records()
@@ -1262,6 +1306,15 @@ def verify_package_run(record, repository, sha, run_id, attempt):
 
 
 def stage():
+    if os.environ.get('IMPORT_KIND') == 'tag-cloud':
+        sealed = cloud_upload_source(durable.records())
+        origin = sealed['origin']
+        if os.environ['RELEASE_STAGE'] != 'upload' or origin['runIdLocal'] != os.environ['RELEASE_RUN_ID']:
+            raise ValueError('Recovered cloud upload lost its original local run identity')
+        transport.verify_package(directory(), origin['sourceSha'], origin['sourceTree'], origin['manifestSha256'])
+        if (json.loads((directory()/'package-origin.json').read_text()) != origin
+                or any(transport.RECORD.fullmatch(path.name) for path in directory().iterdir())):
+            raise ValueError('Cloud package state changed after import')
     if os.environ.get('IMPORT_KIND') == 'new-upload' and not manual_delivery():
         check_new_upload_runs()
     operation = os.environ['RELEASE_STAGE']
@@ -1273,6 +1326,32 @@ def stage():
     args += ['--destination', destination]
     if operation == 'draft':
         args += ['--tag', os.environ['RELEASE_TAG'], '--repository', os.environ['GITHUB_REPOSITORY']]
+    elif os.environ.get('GITHUB_EVENT_NAME') == 'push':
+        args += ['--tag', os.environ['RELEASE_TAG']]
+    pushed = os.environ.get('GITHUB_EVENT_NAME') == 'push' and operation != 'draft'
+    if pushed or operation == 'distribute':
+        key = durable.key(os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'])
+        store = durable.records()
+        claim = store.read('tag-delivery', key)
+        if pushed:
+            expected = dict(tag=os.environ['RELEASE_TAG'], channel=os.environ['RELEASE_PROFILE'],
+                            version=os.environ['RELEASE_VERSION'], build=os.environ['RELEASE_BUILD'],
+                            tagObject=os.environ['RELEASE_TAG_OBJECT'], line=os.environ['RELEASE_LINE'],
+                            sourceSha=os.environ['GITHUB_SHA'], attempt='1', runId=os.environ['GITHUB_RUN_ID'])
+            package = store.read('package', key) or {}
+            if (not claim or any(claim.get(k) != v for k, v in expected.items())
+                    or package.get('origin', {}).get('manifestSha256') != os.environ['RELEASE_MANIFEST_SHA256']
+                    or operation not in {'upload', 'distribute'}
+                    or (operation == 'upload' and destination != 'testflight')):
+                raise ValueError('Tag stage differs from the claimed package')
+        if claim and store.read('tag-retired', key) is not None:
+            raise ValueError('Retired tag package')
+        if claim and operation == 'distribute':
+            internal = destination == 'testflight-internal' and os.environ.get('RELEASE_GROUPS') == claim['groups']
+            external = (pushed and destination == 'testflight-external' and claim['channel'] == 'beta'
+                        and os.environ.get('GITHUB_JOB') == 'tag-beta-external')
+            if not (internal or external):
+                raise ValueError('Tag group or approved distribution route differs')
     if os.environ.get('RELEASE_GROUPS'):
         args += ['--groups', os.environ['RELEASE_GROUPS']]
     args += ['--manifest-sha256', os.environ['RELEASE_MANIFEST_SHA256']]

@@ -7,12 +7,15 @@ source = AegisRelease.source
 AegisRelease.command('node', File.join(AegisRelease::ROOT, 'scripts/ci/ios-release-preflight.mjs'), '--sha', source.fetch('sha'))
 require 'spaceship'
 mode = ENV.fetch('RELEASE_QUERY_MODE', 'status')
-AegisRelease.require!(%w[status wait release-wait unused manual-precheck manual-recovery max-build].include?(mode), 'Unknown read-only query mode')
+AegisRelease.require!(%w[status wait release-wait unused manual-precheck manual-recovery recovery-unused max-build].include?(mode), 'Unknown read-only query mode')
 begin
   token = Spaceship::ConnectAPI::Token.create(**AegisRelease::BuildStatus.token_options)
   api = AegisRelease::AscApi.new(token: token, read_only: true)
   query = AegisRelease::BuildStatus.new(version: ENV.fetch('RELEASE_VERSION'), build: ENV.fetch('RELEASE_BUILD'), api: api)
-  if mode == 'manual-precheck'
+  if mode == 'recovery-unused'
+    abort 'Apple build or upload blocks recovery' if query.delivery_occupied?
+    exit
+  elsif mode == 'manual-precheck'
     occupied = query.delivery_occupied?
   elsif mode == 'manual-recovery' && ENV['RELEASE_WAIT_FOR_UPLOAD_VISIBILITY'] == 'true'
     inventory = query.wait_for_delivery_visibility

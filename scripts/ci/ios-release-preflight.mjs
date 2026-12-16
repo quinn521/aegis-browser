@@ -50,7 +50,29 @@ export async function iosReleasePreflight(sha, {environment = process.env, api =
   await authorize({environment, context: authorizationContext});
   const tagPush = environment.GITHUB_EVENT_NAME === 'push' && environment.GITHUB_REF === `refs/tags/${environment.RELEASE_TAG}`;
   const draftCandidate = tagPush && environment.RELEASE_DESTINATION === 'github-draft';
-  const deliveryCandidate = tagPush && environment.RELEASE_DESTINATION === 'testflight' && exactDeliveryTag(environment.RELEASE_TAG);
+  const deliveryCandidate = tagPush && exactDeliveryTag(environment.RELEASE_TAG);
+  const cloudRecovery = environment.IMPORT_KIND === 'tag-cloud';
+  if (cloudRecovery && (environment.GITHUB_EVENT_NAME !== 'workflow_dispatch' ||
+      environment.GITHUB_JOB !== 'tag-cloud-upload' || environment.RELEASE_STAGE !== 'upload' ||
+      environment.RELEASE_DESTINATION !== 'testflight' || !exactDeliveryTag(environment.RELEASE_TAG))) {
+    throw new Error('Invalid cloud recovery context');
+  }
+  if (deliveryCandidate || cloudRecovery) {
+    const {RELEASE_TAG: tag, RELEASE_PROFILE: profile, RELEASE_DESTINATION: destination} = environment;
+    const channels = (environment.AEGIS_IOS_TAG_DELIVERY_CHANNELS || '').split(',').map(item => item.trim());
+    const allowed = (destination === 'testflight' && environment.RELEASE_STAGE !== 'distribute' &&
+      !['tag-distribute', 'tag-beta-external'].includes(environment.GITHUB_JOB)) ||
+      (environment.RELEASE_STAGE === 'distribute' && (
+        (destination === 'testflight-internal' && environment.GITHUB_JOB === 'tag-distribute') ||
+        (destination === 'testflight-external' && profile === 'beta' && environment.GITHUB_JOB === 'tag-beta-external')));
+    if (!allowed || authorizationContext !== 'delivery' || environment.GITHUB_ACTIONS !== 'true' ||
+        environment.GITHUB_RUN_ATTEMPT !== '1' || !channels.includes(profile) ||
+        channels.some(item => !['alpha', 'beta', 'release'].includes(item)) || new Set(channels).size !== channels.length ||
+        tag !== `candidate/ios/v${environment.RELEASE_VERSION}.${environment.RELEASE_BUILD}-${profile}` ||
+        !/^[0-9a-f]{40}$/u.test(environment.RELEASE_TAG_OBJECT || '')) {
+      throw new Error('Invalid or disabled TestFlight candidate identity');
+    }
+  }
   const candidate = draftCandidate || deliveryCandidate;
   const dispatchLine = lines.find(line => line.ref === environment.GITHUB_REF);
   if (environment.GITHUB_ACTIONS === 'true' && (environment.GITHUB_SHA !== sha || (!candidate && environment.GITHUB_EVENT_NAME !== 'workflow_dispatch'))) {
@@ -59,8 +81,9 @@ export async function iosReleasePreflight(sha, {environment = process.env, api =
   const repo = await api(repository, '', {token});
   const assertTag = async () => {
     const tag = environment.RELEASE_TAG;
-    if (environment.RELEASE_DESTINATION === 'testflight' && tagPush) {
-      if (!exactDeliveryTag(tag)) throw new Error('Exact iOS candidate tag required');
+    if (deliveryCandidate || cloudRecovery) {
+      const ref = await api(repository, `/git/ref/tags/${tag}`, {token});
+      if (ref?.object?.sha !== environment.RELEASE_TAG_OBJECT) throw new Error('Candidate object changed');
     } else if (environment.RELEASE_DESTINATION !== 'github-draft') return;
     else if (!exactCandidateTag(tag)) throw new Error('Exact iOS candidate tag required');
     const tagged = await api(repository, `/commits/${encodeURIComponent(tag)}`, {token});
@@ -83,29 +106,42 @@ export async function iosReleasePreflight(sha, {environment = process.env, api =
     return matched[0];
   };
   const line = await assertLine();
+  if (deliveryCandidate || cloudRecovery) {
+    const minor = environment.RELEASE_VERSION.split('.').slice(0, 2).join('.');
+    const owner = lines.find(item => item.name === 'releases/ios/' + minor)?.name || 'main';
+    if (owner !== line.name || (line.name !== 'main' && environment.RELEASE_PROFILE === 'alpha') ||
+        (environment.RELEASE_LINE && line.name !== environment.RELEASE_LINE)) throw new Error('Candidate release line changed');
+  }
   await assertTag();
   if (environment.AEGIS_IOS_SKIP_QUALITY === 'true') {
-    if (environment.AEGIS_IOS_QUALITY_WAIT === 'true') throw new Error('Quality cannot be both skipped and waited');
+    if (!deliveryCandidate || environment.GITHUB_JOB !== 'admission' || environment.RELEASE_DESTINATION !== 'testflight' ||
+        environment.AEGIS_IOS_QUALITY_WAIT === 'true' || environment.RELEASE_REQUIRE_ACTIVE_UPLOAD === 'true') {
+      throw new Error('Quality may only be deferred to tag-quality during tag admission');
+    }
   } else {
     const ready = environment.AEGIS_IOS_QUALITY_WAIT === 'true'
       ? await pollExactQuality(() => quality(repository, line.name, sha, token, api))
       : await quality(repository, line.name, sha, token, api);
     if (!ready) throw new Error(environment.AEGIS_IOS_QUALITY_WAIT === 'true' ? 'Exact-source quality wait timed out' : 'Latest exact-source upstream quality has not passed');
   }
-  if (environment.RELEASE_REQUIRE_ACTIVE_UPLOAD === 'true') {
+  if (environment.RELEASE_REQUIRE_ACTIVE_UPLOAD === 'true' || cloudRecovery) {
     const runId = environment.GITHUB_RUN_ID;
     if (!/^[1-9][0-9]{0,19}$/u.test(runId ?? '') || environment.GITHUB_ACTIONS !== 'true') {
       throw new Error('Final upload admission requires a protected GitHub run');
     }
     const run = await api(repository, `/actions/runs/${runId}`, {token});
     if (String(run?.id) !== runId || run?.run_attempt !== 1 || run.status !== 'in_progress'
-        || run.head_sha !== sha || run.head_branch !== line.name || run.event !== 'workflow_dispatch') {
+        || run.head_sha !== sha || (deliveryCandidate
+          ? run.head_branch !== environment.RELEASE_TAG || run.event !== 'push' || run.path !== '.github/workflows/ios-delivery.yml' ||
+            line.name !== 'main' || environment.RELEASE_DESTINATION !== 'testflight'
+          : run.head_branch !== line.name || run.event !== 'workflow_dispatch' ||
+            (cloudRecovery && run.path !== '.github/workflows/ios-delivery.yml'))) {
       throw new Error('The admitted upload run is no longer active');
     }
   }
   if ((await assertLine()).name !== line.name) throw new Error('Source must equal the admitted release line tip');
   await assertTag();
-  return {repository, sha, line: line.name, admission: 'upstream_quality_verified', releaseReady: false};
+  return {repository, sha, line: line.name, admission: environment.AEGIS_IOS_SKIP_QUALITY === 'true' ? 'quality_deferred' : 'upstream_quality_verified', releaseReady: false};
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {

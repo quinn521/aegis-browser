@@ -6,6 +6,39 @@ require_relative '../lib/ios_status'
 class IosStatusTest < Minitest::Test
   Api = IosLifecycleTest::Api
 
+  def test_push_request_pins_project_and_forwards_identity_to_each_preflight
+    tag = 'candidate/ios/v1.2.0.201-beta'
+    env = { 'GITHUB_ACTIONS' => 'true', 'GITHUB_EVENT_NAME' => 'push', 'GITHUB_REF' => "refs/tags/#{tag}", 'RELEASE_TAG' => tag }
+    previous = ENV.to_h
+    ENV.update(env)
+    Dir.mktmpdir do |root|
+      FileUtils.mkdir_p(File.join(root, 'apps/ios'))
+      project = File.join(root, 'apps/ios/project.yml')
+      File.write(project, "MARKETING_VERSION: 1.2.0\nCURRENT_PROJECT_VERSION: 201\n")
+      options = { run_id: 'fixture', profile: 'beta', version: '1.2.0', build: '201', tag: tag, destination: 'testflight' }
+      AegisRelease.stub(:source, { 'sha' => 'a' * 40 }) do
+        %w[testflight testflight-internal testflight-external].each do |destination|
+          request = AegisRelease::Request.new('ios', options.merge(destination: destination), root: root)
+          pipeline = AegisRelease::Pipeline.new(request, nil)
+          forwarded = nil
+          pipeline.stub(:run, ->(*_args, env:) { forwarded = env }) { pipeline.admit_source! }
+          assert_equal [tag, 'beta', '1.2.0', '201', destination],
+                       forwarded.values_at('RELEASE_TAG', 'RELEASE_PROFILE', 'RELEASE_VERSION', 'RELEASE_BUILD', 'RELEASE_DESTINATION')
+        end
+        [{ build: '202' }, { profile: 'alpha' }, { destination: 'artifacts' }, { destination: 'github-draft' }].each do |change|
+          assert_raises(AegisRelease::Error) { AegisRelease::Request.new('ios', options.merge(change), root: root) }
+        end
+        ENV['GITHUB_EVENT_NAME'] = 'workflow_dispatch'
+        assert_raises(AegisRelease::Error) { AegisRelease::Request.new('ios', options, root: root) }
+        ENV.update(env)
+        File.write(project, "MARKETING_VERSION: 1.2.0\nCURRENT_PROJECT_VERSION: 202\n")
+        assert_raises(AegisRelease::Error) { AegisRelease::Request.new('ios', options, root: root) }
+      end
+    end
+  ensure
+    ENV.replace(previous)
+  end
+
   def raw_build(audience: 'APP_STORE_ELIGIBLE')
     { 'data' => [{ 'type' => 'builds', 'id' => 'exact-build', 'attributes' => {
       'version' => '69', 'processingState' => 'VALID', 'expired' => false,

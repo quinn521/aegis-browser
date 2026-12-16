@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Decisions for an Admin candidate tag that delivers itself."""
+from datetime import datetime, timezone, timedelta
 import hashlib
+import ios_manual_delivery as recovery
 import json
 import os
 from pathlib import Path
@@ -67,7 +69,7 @@ def enabled_channels(raw):
 def groups_for(channel, environment):
     raw = environment.get(GROUP_ENV[channel], '')
     require(isinstance(raw, str), 'Tag delivery groups are invalid')
-    groups = [item.strip() for item in raw.split(',') if item.strip()]
+    groups = [item.strip() for item in raw.split(',')]
     require(1 <= len(groups) <= 100 and len(groups) == len(set(groups)), 'Tag delivery groups are invalid')
     require(all(1 <= len(group) <= 100 and not any(ord(char) < 32 or ord(char) == 127 for char in group) for group in groups),
             'Tag delivery groups are invalid')
@@ -139,7 +141,8 @@ def require_release_progression(channel, version, refs):
 
 
 def high_water_key(application, version):
-    return hashlib.sha256(canonical([application, 'IOS', version, 'build-high-water']).encode()).hexdigest()
+    normalized = '.'.join(map(str, version_tuple(version)))
+    return hashlib.sha256(canonical([application, 'IOS', normalized, 'build-high-water']).encode()).hexdigest()
 
 
 def previous_claim(store, train, refs):
@@ -156,9 +159,27 @@ def previous_claim(store, train, refs):
     return int(row['n'])
 
 
+def claim_dispatch(store, version, build, refs, asc_max, run_id):
+    # Keep the dispatch export schema and host binding owned by the existing producer.
+    train = high_water_key(store.application, version)
+    previous = previous_claim(store, train, refs)
+    key = allocation(store.application, version, build)
+    require(int(build) > max(previous, historical_build_max(refs, version, ''), int(asc_max)),
+            'Dispatch build is not above the high-water for this version')
+    require(all(store.read(kind, key) is None for kind in
+                ('export-start', 'package', 'upload-start', 'upload-result', 'tag-delivery', 'tag-retired')),
+            'Build already has durable delivery state')
+    store.create('build-high-water', f'{train}/{previous}',
+                 dict(previous=str(previous), n=build, runId=run_id))
+
+
 def claim_build(store, *, application, version, build, channel, tag, source, run_id, attempt,
-                asc_max, public_refs, groups, line_name, lines):
+                asc_max, public_refs, groups, line_name, lines, signing='cloud', tag_object=None, actor=None):
     """Occupy N only after every supplied gate has passed. A rejection writes nothing."""
+    require_first_attempt('package-upload', attempt)
+    parsed = parse_candidate('refs/tags/' + tag)
+    require(parsed['kind'] == 'new' and (version, build, channel) == (parsed['version'], parsed['build'], parsed['channel'])
+            and signing in {'manual', 'cloud'}, 'Candidate allocation identity differs')
     require_line_version(line_name, version, channel, lines)
     require_release_progression(channel, version, public_refs)
     number = int(build)
@@ -169,16 +190,22 @@ def claim_build(store, *, application, version, build, channel, tag, source, run
     key = allocation(application, version, build)
     require(store.read('export-start', key) is None, 'Allocation already recorded; reconcile instead of replaying')
     require(store.read('tag-delivery', key) is None, 'Allocation already recorded; reconcile instead of replaying')
+    require(all(store.read(kind, key) is None for kind in ('package', 'upload-start', 'upload-result', 'tag-retired')),
+            'Build already has durable delivery state')
     export_payload = {'source': source, 'profile': channel, 'run_id': str(run_id), 'attempt': str(attempt)}
     tag_payload = {
         'tag': tag, 'channel': channel, 'version': version, 'build': str(number),
         'sourceSha': source['sha'], 'sourceTree': source['tree'], 'groups': groups,
         'runId': str(run_id), 'attempt': str(attempt), 'status': 'claimed',
-        'line': line_name, 'artifactExpiresAt': '',
+        'line': line_name, 'signingMode': signing, 'tagObject': tag_object, 'actor': actor,
     }
     water_payload = {'n': str(number), 'previous': str(previous), 'runId': str(run_id)}
     store.create('build-high-water', f'{train}/{previous}', water_payload)
-    store.create('export-start', key, export_payload)
+    # The enrolled Mac writes the richer manual export-start with host and signing proof.
+    if signing == 'manual' and line_name == 'main':
+        export_payload = None
+    else:
+        store.create('export-start', key, export_payload)
     store.create('tag-delivery', key, tag_payload)
     return {'allocation': key, 'export': export_payload, 'tag': tag_payload, 'highWater': water_payload}
 
@@ -186,34 +213,6 @@ def claim_build(store, *, application, version, build, channel, tag, source, run
 def require_first_attempt(operation, attempt):
     require(operation not in {'package-upload', 'recover-delivery'} or str(attempt) == '1',
             'New package upload cannot be rerun; reconcile the original run before selecting a new build')
-
-
-def classify_cloud(state):
-    """Return the first matching cloud recovery route. This never uploads."""
-    require(state.get('manual_schema') is not True, 'Manual recovery stays on the enrolled route')
-    require(state.get('event') == 'push' and isinstance(state.get('ref'), str)
-            and state['ref'].startswith('refs/tags/candidate/ios/v'),
-            'Cloud recovery requires the original tag push')
-    if not state.get('export_start'):
-        return {'state': 'C0', 'route': 'repush', 'upload': False, 'write': False}
-    if not state.get('package'):
-        return {'state': 'C1', 'route': 'retire', 'upload': False, 'write': False}
-    if not state.get('upload_start'):
-        moved = state.get('line_tip_sha') != state.get('source_sha') or state.get('head_sha') != state.get('source_sha')
-        intact = (state.get('artifact_valid') is True and state.get('digest_matches') is True
-                  and state.get('manifest_matches') is True and not moved)
-        if intact:
-            return {'state': 'C2', 'route': 'upload', 'upload': True, 'write': False}
-        return {'state': 'C2x', 'route': 'retire', 'upload': False, 'write': False}
-    if not state.get('upload_result'):
-        if state.get('apple_present') is True and state.get('apple_checksum_matches') is True:
-            return {'state': 'C3', 'route': 'reconcile', 'upload': False, 'write': True}
-        if state.get('apple_present') is True:
-            return {'state': 'C3', 'route': 'stop', 'upload': False, 'write': False}
-        if state.get('recheck_due') is True:
-            return {'state': 'C3', 'route': 'retire', 'upload': False, 'write': False}
-        return {'state': 'C3', 'route': 'wait', 'upload': False, 'write': False}
-    return {'state': 'C4', 'route': 'status', 'upload': False, 'write': False}
 
 
 def attach_cloud_recovery(values, store, application):
@@ -229,10 +228,14 @@ def attach_cloud_recovery(values, store, application):
     require(tag.get('runId') == values.get('original_run_id'), 'Recovery run does not match the tag delivery')
     require(tag.get('version') == values['version'] and tag.get('build') == values['build'],
             'Recovery version differs from the tag delivery')
+    require(re.fullmatch('[0-9a-f]{40}', tag.get('tagObject') or '') and tag.get('signingMode') == 'cloud' and tag.get('attempt') == '1'
+            and tag.get('tag') == f"candidate/ios/v{values['version']}.{values['build']}-{tag['channel']}"
+            and export == dict(source=dict(sha=tag['sourceSha'], tree=tag['sourceTree']), profile=tag['channel'],
+                               run_id=tag['runId'], attempt='1'), 'Invalid original cloud allocation')
     values.update(profile=tag['channel'], recovery_kind='tag-cloud', recoverable='false', signing_mode='cloud',
                   recovery_route='classify', private_alpha='false', alpha_presets='false',
                   private_beta='false', external_beta='false', tag=tag.get('tag', ''),
-                  tag_groups=tag.get('groups', ''), tag_delivery='true')
+                  tag_object=tag['tagObject'], tag_groups=tag.get('groups', ''), tag_delivery='false')
     return True
 
 
@@ -247,7 +250,7 @@ def remote_tag_refs():
     result = subprocess.run(
         ['gh', 'api', '--paginate', '--jq', '.[].ref', 'repos/gcsagroup/aegis-browser/git/matching-refs/tags'],
         capture_output=True, text=True, timeout=60)
-    require(result.returncode == 0 and result.stdout, 'Cannot read existing tags')
+    require(result.returncode == 0, 'Cannot read existing tags')
     return result.stdout.splitlines()
 
 
@@ -258,47 +261,91 @@ def historical_build_max(refs, version, triggering_ref):
     return max(builds, default=0)
 
 
-def github_json(path):
-    result = subprocess.run(
-        ['gh', 'api', 'repos/gcsagroup/aegis-browser/' + path],
-        capture_output=True, text=True, timeout=60)
-    require(result.returncode == 0 and result.stdout, 'Cannot read GitHub delivery state')
-    return json.loads(result.stdout)
-
-
-def observed_artifact_ok(package):
-    if not package or not isinstance(package.get('artifact_id'), int):
-        return False
-    row = github_json('actions/artifacts/' + str(package['artifact_id']))
-    return row.get('expired') is False and row.get('digest') == package.get('artifact_digest')
-
-
-def recovery_state(store, application, version, build, head_sha, line_tip, artifact_ok):
-    key = allocation(application, version, build)
-    export = store.read('export-start', key) or {}
+def cloud_origin(store, env):
+    version, build = env['RELEASE_VERSION'], env['RELEASE_BUILD']
+    key = allocation(store.application, version, build)
+    original = env['PACKAGE_RUN_ID']
+    values = dict(version=version, build=build, original_run_id=original)
+    require(attach_cloud_recovery(values, store, store.application), 'Missing original cloud allocation')
+    tag = store.read('tag-delivery', key)
+    require(env['GITHUB_EVENT_NAME'] == 'workflow_dispatch' and env['GITHUB_RUN_ATTEMPT'] == '1'
+            and env['GITHUB_REF'] == 'refs/heads/' + tag['line'] and values['tag'] == env['RELEASE_TAG']
+            and env['RELEASE_PROFILE'] == values['profile'], 'Recovery dispatch differs from original line or tag')
+    lines = json.loads((PROJECT_ROOT/'scripts/ci/ios-release-lines.json').read_text())['lines']
+    require_line_version(tag['line'], version, tag['channel'], lines)
+    run = store.api.request('actions/runs/' + original)
+    require(run.get('id') == int(original) and run.get('run_attempt') == 1 and run.get('status') == 'completed'
+            and run.get('event') == 'push' and run.get('head_branch') == tag['tag']
+            and run.get('path') == '.github/workflows/ios-delivery.yml' and run.get('head_sha') == tag['sourceSha']
+            and all(run.get(k, {}).get('id') == store.repository_id for k in ('repository', 'head_repository')),
+            'Invalid original push run')
     package = store.read('package', key)
-    tag = store.read('tag-delivery', key) or {}
-    source = export.get('source') if isinstance(export.get('source'), dict) else {}
-    apple = os.environ.get('IOS_APPLE_PRESENT', '')
-    checksum = os.environ.get('IOS_APPLE_CHECKSUM', '')
-    return {
-        'manual_schema': bool(export.get('schema')),
-        'event': 'push',
-        'ref': 'refs/tags/' + tag['tag'] if tag.get('tag') else '',
-        'export_start': bool(export),
-        'package': package is not None,
-        'upload_start': store.read('upload-start', key) is not None,
-        'upload_result': store.read('upload-result', key) is not None,
-        'artifact_valid': artifact_ok,
-        'digest_matches': artifact_ok,
-        'manifest_matches': bool(package and package.get('origin', {}).get('manifestSha256')),
-        'line_tip_sha': line_tip,
-        'source_sha': source.get('sha'),
-        'head_sha': head_sha,
-        'apple_present': {'true': True, 'false': False}.get(apple),
-        'apple_checksum_matches': {'true': True, 'false': False}.get(checksum),
-        'recheck_due': os.environ.get('IOS_RECHECK_DUE') == 'true',
-    }
+    if package is not None:
+        origin = package['origin']
+        require(origin == dict(repository='gcsagroup/aegis-browser', runId=int(original), attempt=1,
+                               runIdLocal=f'ios-gh-{original}-1', sourceSha=tag['sourceSha'], sourceTree=tag['sourceTree'],
+                               manifestSha256=origin['manifestSha256'])
+                and re.fullmatch('[0-9a-f]{64}', origin['manifestSha256'])
+                and package['artifact_name'] == f'ios-package-{original}-1'
+                and re.fullmatch('sha256:[0-9a-f]{64}', package['artifact_digest'])
+                and (package['version'], package['build'], package['profile']) == (version, build, tag['channel'])
+                and re.fullmatch('[0-9a-f]{64}', package['ipa']['sha256'])
+                and re.fullmatch('[0-9a-f]{32}', package['ipaMd5'])
+                and package['signingMode'] == 'cloud', 'Sealed package does not match original push')
+    return key, tag, package, run
+
+
+def verify_cloud_source(store, tag, package, run, env):
+    require(tag['channel'] in enabled_channels(env.get('AEGIS_IOS_TAG_DELIVERY_CHANNELS')),
+            'Tag delivery channel is disabled')
+    require(env['GITHUB_SHA'] == tag['sourceSha']
+            and store.api.request('git/ref/heads/' + tag['line'])['object']['sha'] == tag['sourceSha']
+            and env['RELEASE_TAG_OBJECT'] == tag['tagObject']
+            and store.api.request('git/ref/tags/' + tag['tag'])['object']['sha'] == tag['tagObject'],
+            'Original tag or release line moved')
+    deadline = min(datetime.fromisoformat(run['created_at'].replace('Z', '+00:00')) + timedelta(days=30),
+                   datetime.fromisoformat(package['artifactExpiresAt'].replace('Z', '+00:00')))
+    require(datetime.now(timezone.utc) < deadline, 'Original package recovery period expired')
+    row = store.api.request('actions/artifacts/' + str(package['artifact_id']))
+    require(row.get('expired') is False and row.get('digest') == package['artifact_digest']
+            and row.get('id') == package['artifact_id'] and row.get('name') == package['artifact_name']
+            and row.get('workflow_run', {}).get('id') == run['id'], 'Original immutable artifact unavailable')
+
+
+def recover_cloud(store, env, apple):
+    key, tag, package, run = cloud_origin(store, env)
+    require(apple.get('version') == tag['version'] and apple.get('build') == tag['build']
+            and apple.get('appId') == store.application and not apple.get('waitReadIncomplete')
+            and isinstance(apple.get('uploads'), list) and apple.get('observedAt'), 'Incomplete Apple inventory')
+    observed = datetime.fromisoformat(apple['observedAt'].replace('Z', '+00:00'))
+    require(-120 <= (datetime.now(timezone.utc) - observed).total_seconds() <= 900, 'Stale Apple inventory')
+    intent = store.read('upload-start', key)
+    result = store.read('upload-result', key)
+    if intent is not None or result is not None:
+        require(package and intent == dict(operation='apple-upload', platform='ios', applicationId='com.gcsa.aegis',
+                format='ipa', version=tag['version'], build=tag['build'], profile=tag['channel'],
+                manifestSha256=package['origin']['manifestSha256'], parameters={}), 'Invalid cloud upload intent')
+        if result is not None:
+            require(result.get('intent') == intent and result.get('result', {}).get('status') == 'uploaded_processing_unverified',
+                    'Upload result has no matching intent')
+            return 'status'
+        audience = 'INTERNAL_ONLY' if tag['channel'] == 'alpha' else 'APP_STORE_ELIGIBLE'
+        report = recovery.reconcile(apple, package, intent, None, audience, ipa_md5=package['ipaMd5'])
+        require(report.get('appleUploadId') and apple.get('buildId') and len(apple['uploads']) == 1
+                and apple['uploads'][0]['state'] == 'COMPLETE' and apple['buildAudienceType'] == audience,
+                'C3 upload outcome unverified. Recheck after 60 minutes. Never resend.')
+        terminal = dict(intent=intent, durableRecordSchema='ios-product-delivery-v1',
+                        completedAt=datetime.now(timezone.utc).isoformat(), reconciledBy=env['GITHUB_RUN_ID'],
+                        result=dict(status='uploaded_processing_unverified', appId=apple['appId'],
+                                    reviewSubmitted=False, buildId=apple['buildId'], uploadId=report['appleUploadId']))
+        store.create('upload-result', key, terminal)
+        return 'reconcile'
+    require(recovery.recent_apple_absence(apple), 'Apple build or pending upload blocks cloud recovery')
+    if package is None or tag['sourceSha'] != env['GITHUB_SHA']:
+        retire(store, store.application, tag['version'], tag['build'], 'C1' if package is None else 'C2x', env['GITHUB_RUN_ID'])
+        return 'retire'
+    verify_cloud_source(store, tag, package, run, env)
+    return 'upload'
 
 
 def main():
@@ -308,50 +355,57 @@ def main():
         require_line_version(payload['line'], os.environ['RELEASE_VERSION'], os.environ['RELEASE_PROFILE'],
                              json.loads(Path(os.environ['IOS_RELEASE_LINES']).read_text())['lines'])
         return
-    if command == 'claim':
+    if command in {'claim', 'claim-dispatch'}:
         from product_delivery import GitHub, Records
         store = Records(GitHub('gcsagroup/aegis-browser'), 1348409663, '6827988433')
         refs = remote_tag_refs()
+        if command == 'claim-dispatch':
+            require(os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch' and os.environ['GITHUB_RUN_ATTEMPT'] == '1'
+                    and os.environ['RELEASE_OPERATION'] == 'package-upload', 'Invalid dispatch allocation')
+            claim_dispatch(store, os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'], refs,
+                           os.environ['ASC_MAX_BUILD'], os.environ['GITHUB_RUN_ID'])
+            return
+        require(os.environ['GITHUB_EVENT_NAME'] == 'push' and os.environ['GITHUB_REF'] in refs
+                and os.environ['GITHUB_REF'] == 'refs/tags/' + os.environ['RELEASE_TAG'],
+                'Candidate missing from tag inventory')
         source = {'sha': os.environ['GITHUB_SHA'], 'tree': os.environ['SOURCE_TREE']}
         lines = json.loads(Path('scripts/ci/ios-release-lines.json').read_text())['lines']
-        claim_build(
-            store, application='6827988433', version=os.environ['RELEASE_VERSION'], build=os.environ['RELEASE_BUILD'],
+        signing = os.environ['RELEASE_SIGNING_MODE']
+        require((os.environ['RELEASE_RECOVERABLE'] == 'true') == (signing == 'manual' and os.environ['RELEASE_LINE'] == 'main'),
+                'Manual recovery enrollment does not match admitted line')
+        claimed = claim_build(
+            signing=signing, tag_object=os.environ['RELEASE_TAG_OBJECT'],
+            actor=dict(id=os.environ['GITHUB_ACTOR_ID'], login=os.environ['GITHUB_ACTOR']),
+            store=store, application='6827988433', version=os.environ['RELEASE_VERSION'], build=os.environ['RELEASE_BUILD'],
             channel=os.environ['RELEASE_PROFILE'], tag=os.environ['RELEASE_TAG'], source=source,
             run_id=os.environ['GITHUB_RUN_ID'], attempt=os.environ['GITHUB_RUN_ATTEMPT'],
             asc_max=os.environ['ASC_MAX_BUILD'],
             public_refs=refs, groups=os.environ['TAG_GROUPS'], line_name=os.environ['RELEASE_LINE'], lines=lines,
         )
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+            summary.write('### Candidate allocation\n\n```json\n' + canonical(claimed) + '\n```\n')
         return
     if command == 'classify':
         from product_delivery import GitHub, Records
         store = Records(GitHub('gcsagroup/aegis-browser'), 1348409663, '6827988433')
-        key = allocation('6827988433', os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'])
-        tag = store.read('tag-delivery', key) or {}
-        package = store.read('package', key)
-        require(tag.get('line') and tag.get('tag'), 'Tag delivery record is missing')
-        require(tag.get('status') != 'retired' and store.read('tag-retired', key) is None, 'Tag delivery is retired')
-        line_tip = github_json('git/ref/heads/' + tag['line'])['object']['sha']
-        decision = classify_cloud(recovery_state(
-            store, '6827988433', os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'],
-            os.environ['GITHUB_SHA'], line_tip, observed_artifact_ok(package)))
+        apple = recovery.unpack_apple(os.environ['RELEASE_RECOVERY_APPLE'], os.environ['RELEASE_VERSION'],
+                                      os.environ['RELEASE_BUILD'])
+        route = recover_cloud(store, os.environ, apple)
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-            output.write('route=' + decision['route'] + '\n')
-            output.write('state=' + decision['state'] + '\n')
-            manifest = (package or {}).get('origin', {}).get('manifestSha256', '')
-            if manifest:
-                output.write('manifest=' + manifest + '\n')
-        if decision['route'] == 'upload':
-            return
-        if decision['route'] == 'retire':
-            retire(store, '6827988433', os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'],
-                   decision['state'], os.environ['GITHUB_RUN_ID'])
+            output.write('route=' + route + '\n')
+            if route == 'upload':
+                key = allocation(store.application, os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'])
+                output.write('manifest=' + store.read('package', key)['origin']['manifestSha256'] + '\n')
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+            summary.write(f"Cloud recovery of run {os.environ['PACKAGE_RUN_ID']} → {route} (run {os.environ['GITHUB_RUN_ID']})\n")
+        print('Cloud recovery route:', route)
         return
     raise ValueError('Unknown tag delivery command')
 
 
 def sys_argv():
     import sys
-    require(len(sys.argv) == 2, 'Usage: ios-tag-delivery.py admit-line|claim|classify')
+    require(len(sys.argv) == 2, 'Usage: ios-tag-delivery.py admit-line|claim|claim-dispatch|classify')
     return sys.argv[1]
 
 

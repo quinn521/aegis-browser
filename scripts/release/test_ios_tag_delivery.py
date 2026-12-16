@@ -1,4 +1,10 @@
-"""SDD v0.4 tag-delivery decisions. The current session model substitutes for the requested coder."""
+"""Offline admission, allocation and recovery fixtures for candidate delivery."""
+from datetime import datetime, timedelta, timezone
+import hashlib
+import io
+import os
+from types import SimpleNamespace
+import zipfile
 import importlib.util
 import json
 from pathlib import Path
@@ -89,6 +95,28 @@ class TagSyntaxTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan.normalize('push', ref('alpha'), {'product': 'Release'}, tag_env=ENV)
 
+    def test_manual_annotation_pins_tag_object_and_enrolls_only_main(self):
+        env = dict(ENV, GITHUB_SHA=SHA, GITHUB_REPOSITORY='gcsagroup/aegis-browser',
+                   SHARED_IOS_LABEL='shared', SHARED_IOS_RUNNER_NAME='SigningMac')
+        candidate = ref('beta', build='48', version='1.1.0')
+        annotation = dict(object=dict(type='commit', sha=SHA),
+                          message='aegis-ios-signing-v1\n'+json.dumps(dict(signingMode='manual', sourceSha=SHA)))
+        api = {'git/ref/heads/main': dict(object=dict(sha=SHA)), 'git/tags/'+TREE: annotation,
+               'git/ref/'+candidate.removeprefix('refs/'): dict(object=dict(type='tag', sha=TREE))}
+        values = plan.normalize('push', candidate, {}, tag_env=env)
+        plan.bind_push_signing(values, env, api.__getitem__)
+        plan.signing_runner(values, env)
+        self.assertEqual((values['tag_object'], values['signing_mode'], values['recoverable'],
+                          values['recovery_kind'], values['signing_runner_name']),
+                         (TREE, 'manual', 'true', 'standard', 'SigningMac'))
+        api['git/ref/heads/main']['object']['sha'] = TREE
+        values = plan.normalize('push', candidate, {}, tag_env=env)
+        plan.bind_push_signing(values, env, api.__getitem__)
+        self.assertNotEqual(values['recoverable'], 'true')
+        annotation['message'] = annotation['message'].replace(SHA, TREE)
+        with self.assertRaises(ValueError):
+            plan.bind_push_signing(values, env, api.__getitem__)
+
     def test_push_rerun_is_rejected(self):
         with self.assertRaisesRegex(ValueError, 'cannot be rerun'):
             tag.require_first_attempt('package-upload', '2')
@@ -127,6 +155,29 @@ class OccupationTests(unittest.TestCase):
             self.claim(build='202', refs=stale)
         self.assertEqual(set(self.store.api.refs), before)
         self.assertEqual(self.claim(build='202')['highWater']['previous'], '201')
+
+    def test_dispatch_shares_normalized_water_and_manual_tag_leaves_export_to_enrolled_mac(self):
+        tag.claim_dispatch(self.store, '1.2', '201', self.refs(), 200, '77')
+        with self.assertRaisesRegex(ValueError, 'high-water'):
+            self.claim()
+        claim = tag.claim_build(self.store, application='456', version='1.2.0', build='202', channel='alpha',
+                                tag='candidate/ios/v1.2.0.202-alpha', source=SOURCE, run_id='78', attempt='1',
+                                asc_max=200, public_refs=self.refs(), groups='Internal', line_name='main',
+                                lines=LINES, signing='manual', tag_object=SHA)
+        self.assertIsNone(self.store.read('export-start', claim['allocation']))
+        self.assertEqual(claim['highWater']['previous'], '201')
+        with self.assertRaisesRegex(ValueError, 'high-water'):
+            tag.claim_dispatch(self.store, '1.2', '202', self.refs(), 200, '79')
+        delivery = plan.recovery.Delivery(self.store, '1.2.0', '202', SOURCE, '78', 'Mac', Path('fixture'))
+        run = dict(id=78, run_attempt=1, head_sha=SHA, event='push', head_branch=claim['tag']['tag'],
+                   display_title='iOS Delivery package ' + claim['tag']['tag'], status='in_progress',
+                   path='.github/workflows/ios-delivery.yml', repository={'id': 123}, head_repository={'id': 123})
+        original = self.store.api.request
+        with patch.object(self.store.api, 'request', side_effect=lambda path, **kw: run if path == 'actions/runs/78' else original(path, **kw)):
+            delivery.workflow('78', plan.recovery.PRIMARY, 'in_progress')
+            run['head_branch'] = 'main'
+            with self.assertRaises(ValueError):
+                delivery.workflow('78', plan.recovery.PRIMARY, 'in_progress')
 
     def test_rejection_does_not_write_and_reuse_is_rejected(self):
         before = len(self.store.api.refs)
@@ -185,55 +236,12 @@ class LineTests(unittest.TestCase):
 
 
 class RecoveryTests(unittest.TestCase):
-    def state(self, **overrides):
-        value = {
-            'manual_schema': False, 'event': 'push', 'ref': ref('alpha'),
-            'export_start': True, 'package': True, 'upload_start': False, 'upload_result': False,
-            'artifact_valid': True, 'digest_matches': True, 'manifest_matches': True,
-            'line_tip_sha': SHA, 'source_sha': SHA, 'head_sha': SHA,
-            'apple_present': None, 'apple_checksum_matches': None, 'recheck_due': False,
-        }
-        value.update(overrides)
-        return value
-
-    def test_cloud_routes_do_not_upload_except_for_an_intact_c2(self):
-        cases = {
-            'C1': self.state(package=False),
-            'C2': self.state(),
-            'C2-digest': self.state(digest_matches=False),
-            'C2-manifest': self.state(manifest_matches=False),
-            'C2x': self.state(artifact_valid=False),
-            'moved': self.state(line_tip_sha='c' * 40),
-            'head': self.state(head_sha='d' * 40),
-        }
-        self.assertEqual(tag.classify_cloud(self.state(export_start=False))['route'], 'repush')
-        self.assertEqual(tag.classify_cloud(cases['C1'])['route'], 'retire')
-        self.assertTrue(tag.classify_cloud(cases['C2'])['upload'])
-        for name in ('C2-digest', 'C2-manifest', 'C2x', 'moved', 'head'):
-            decision = tag.classify_cloud(cases[name])
-            self.assertEqual(decision['state'], 'C2x')
-            self.assertFalse(decision['upload'])
-
-    def test_c3_reconciles_only_a_matching_apple_build(self):
-        matched = tag.classify_cloud(self.state(upload_start=True, apple_present=True, apple_checksum_matches=True))
-        mismatch = tag.classify_cloud(self.state(upload_start=True, apple_present=True, apple_checksum_matches=False))
-        absent = tag.classify_cloud(self.state(upload_start=True, apple_present=False))
-        due = tag.classify_cloud(self.state(upload_start=True, apple_present=False, recheck_due=True))
-        self.assertEqual((matched['route'], matched['write'], matched['upload']), ('reconcile', True, False))
-        self.assertEqual((mismatch['route'], mismatch['write']), ('stop', False))
-        self.assertEqual(absent['route'], 'wait')
-        self.assertEqual(due['route'], 'retire')
-        done = tag.classify_cloud(self.state(upload_start=True, upload_result=True))
-        self.assertEqual(done['route'], 'status')
-
     def test_manual_schema_stays_manual_and_cloud_recovery_does_not_pin_a_runner(self):
-        with self.assertRaisesRegex(ValueError, 'Manual recovery'):
-            tag.classify_cloud(self.state(manual_schema=True))
         store = Records(FakeGitHub(), 123, '456')
         tag.claim_build(
             store, application='456', version='1.2.0', build='201', channel='alpha',
             tag='candidate/ios/v1.2.0.201-alpha', source=SOURCE, run_id='3701', attempt='1',
-            asc_max=0, public_refs=[], groups='Alpha Internal', line_name='main',
+            asc_max=0, public_refs=[], groups='Alpha Internal', line_name='main', tag_object=SHA,
             lines=[{'name': 'main', 'ref': 'refs/heads/main'}],
         )
         values = dict.fromkeys(plan.FIELDS, '')
@@ -255,9 +263,186 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(resolved['recovery_kind'], 'standard')
         self.assertNotEqual(resolved['recovery_kind'], 'tag-cloud')
 
-    def test_tag_push_without_the_original_source_is_rejected(self):
+
+class CloudWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        from test_ios_durable import ProductAPI, action, durable
+        self.action = action
+        self.api = ProductAPI()
+        self.store = Records(self.api, durable.REPOSITORY_ID, durable.APPLICATION)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        now = datetime.now(timezone.utc)
+        name = 'candidate/ios/v1.2.0.201-alpha'
+        self.env = dict(ENV, GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_REF='refs/heads/main',
+                        GITHUB_RUN_ID='11', GITHUB_RUN_ATTEMPT='1', GITHUB_SHA=SHA, GITHUB_REPOSITORY=durable.REPOSITORY,
+                        PACKAGE_RUN_ID='10', RELEASE_TAG=name, RELEASE_TAG_OBJECT=SHA, RELEASE_VERSION='1.2.0', RELEASE_BUILD='201',
+                        RELEASE_PROFILE='alpha', SOURCE_ATTEMPT='1', RELEASE_STAGE='upload', IMPORT_KIND='tag-cloud',
+                        RELEASE_RUN_ID='ios-gh-11-1', RELEASE_DESTINATION='testflight')
+        self.api.run.update(event='push', head_branch=name, created_at=now.isoformat())
+        self.api.refs['heads/main'] = self.api.refs['tags/' + name] = {'object': {'sha': SHA}}
+        self.api.artifact.update(expires_at=(now + timedelta(days=29)).isoformat(), workflow_run=dict(id=10))
+        self.key = tag.claim_build(self.store, application=durable.APPLICATION, version='1.2.0', build='201',
+                                   channel='alpha', tag=name, source=SOURCE, run_id='10', attempt='1', asc_max=200,
+                                   public_refs=[], groups='Internal', line_name='main', lines=LINES, tag_object=SHA)['allocation']
+        directory = self.root/'original'
+        directory.mkdir()
+        assets = []
+        for member in ['app.ipa', *sorted(action.transport.CLOUD_EVIDENCE)]:
+            (directory/member).write_bytes(b'fixture')
+            assets.append(dict(name=member, size=7, sha256=action.transport.digest(directory/member)))
+        manifest = dict(repository=durable.REPOSITORY, source=dict(SOURCE, dirty=False), platform='ios',
+                        applicationId='com.gcsa.aegis', format='ipa', version='1.2.0', build='201', profile='alpha',
+                        assets=assets, details=dict(signingMode='cloud'))
+        (directory/'ios-manifest.json').write_text(json.dumps(manifest))
+        digest = self.env['RELEASE_MANIFEST_SHA256'] = action.transport.digest(directory/'ios-manifest.json')
+        (directory/'ios-manifest.json.sha256').write_text(digest + '  ios-manifest.json\n')
+        origin = dict(repository=durable.REPOSITORY, runId=10, attempt=1, sourceSha=SHA, sourceTree=TREE,
+                      manifestSha256=digest, runIdLocal='ios-gh-10-1')
+        (directory/'package-origin.json').write_text(json.dumps(origin))
+        inner, outer = io.BytesIO(), io.BytesIO()
+        with zipfile.ZipFile(inner, 'w') as payload:
+            for path in directory.iterdir():
+                payload.writestr(path.name, path.read_bytes())
+        with zipfile.ZipFile(outer, 'w') as artifact:
+            artifact.writestr('package.zip', inner.getvalue())
+        self.payload = outer.getvalue()
+        self.api.artifact.update(digest='sha256:' + hashlib.sha256(self.payload).hexdigest())
+        with patch.object(durable, 'source', return_value=SOURCE), patch.object(durable, 'records', return_value=self.store):
+            durable.seal(directory, dict(GITHUB_EVENT_NAME='push', RELEASE_TAG=name, GITHUB_STEP_SUMMARY=self.root/'summary'))
+        original = self.api.request
+        def request(path, *args, **kwargs):
+            if path == 'actions/artifacts/30':
+                return self.api.artifact
+            if path.startswith('actions/workflows/'):
+                return dict(workflow_runs=[self.api.run])
+            return original(path, *args, **kwargs)
+        self.enterContext(patch.object(self.api, 'request', side_effect=request))
+        self.apple = dict(buildId=None, uploads=[], processingState='NOT_FOUND', observedAt=now.isoformat(),
+                          appId=durable.APPLICATION, version='1.2.0', build='201')
+        self.intent = dict(operation='apple-upload', applicationId='com.gcsa.aegis', platform='ios', format='ipa',
+                           version='1.2.0', build='201', profile='alpha', manifestSha256=digest, parameters={})
+
+    def test_c1_unsealed_claim_is_retired_without_upload(self):
+        del self.api.refs[self.store.path('package', self.key)]
+        self.assertEqual(tag.recover_cloud(self.store, self.env, self.apple), 'retire')
+        self.assertEqual(self.store.read('tag-retired', self.key)['retireReason'], 'C1')
+        self.assertIsNone(self.store.read('upload-start', self.key))
+
+    def test_package_command_and_pending_tag_writer(self):
+        action = self.action
+        env = dict(self.env, GITHUB_EVENT_NAME='push', RELEASE_STAGE='package', RELEASE_SIGNING_MODE='manual')
+        with patch.dict(os.environ, env, clear=True), patch.object(action, 'run', side_effect=InterruptedError) as runner:
+            with self.assertRaises(InterruptedError):
+                action.package()
+            args = runner.call_args.args
+            self.assertEqual(args[args.index('--tag') + 1], env['RELEASE_TAG'])
+            self.assertEqual(args[args.index('--signing-mode') + 1], 'manual')
+            self.assertNotIn('--repository', args)
+        other = dict(self.api.run, id=42, status='in_progress', head_branch='candidate/ios/v1.2.0.201-beta')
+        def api(path):
+            return other if path == 'actions/runs/42' else dict(workflow_runs=[other])
+        with patch.dict(os.environ, env, clear=True), patch.object(action, 'api', side_effect=api):
+            with self.assertRaisesRegex(ValueError, 'Earlier upload'):
+                action.check_new_upload_runs()
+
+    def test_preclaim_only_matches_the_original_export(self):
+        from test_ios_durable import durable
+        args = ['ios-durable.py', 'export-start', '--version', '1.2.0', '--build', '201', '--profile', 'alpha']
+        env = dict(self.env, GITHUB_RUN_ID='10', GITHUB_EVENT_NAME='push')
+        with (patch.object(durable, 'records', return_value=self.store), patch.object(durable, 'source', return_value=SOURCE),
+              patch.dict(os.environ, env, clear=True), patch('sys.argv', args)):
+            with self.assertRaises(ValueError):
+                durable.main()
+            del self.api.refs[self.store.path('package', self.key)]
+            durable.main()
+            for change in [dict(GITHUB_RUN_ID='12'), dict(GITHUB_EVENT_NAME='workflow_dispatch'), dict(RELEASE_TAG='other')]:
+                with patch.dict(os.environ, change), self.assertRaises(ValueError):
+                    durable.main()
+
+    def test_push_forwards_the_claimed_tag_and_groups_only(self):
+        action = self.action
+        env = dict(self.env, GITHUB_EVENT_NAME='push', GITHUB_RUN_ID='10', RELEASE_RUN_ID='ios-gh-10-1',
+                   RELEASE_STAGE='distribute', RELEASE_DESTINATION='testflight-internal', RELEASE_LINE='main',
+                   RELEASE_TAG_OBJECT=SHA, RELEASE_GROUPS='Internal', IMPORT_KIND='tag-distribute')
+        with (patch.dict(os.environ, env, clear=True), patch.object(action.durable, 'records', return_value=self.store),
+              patch.object(action, 'run') as runner):
+            action.stage()
+            args = runner.call_args.args
+            self.assertEqual(args[args.index('--tag') + 1], env['RELEASE_TAG'])
+            self.assertEqual(args[args.index('--groups') + 1], 'Internal')
+            for change in [dict(RELEASE_GROUPS='Other'), dict(GITHUB_RUN_ID='11'), dict(RELEASE_TAG_OBJECT=TREE),
+                           dict(RELEASE_DESTINATION='testflight-external'), dict(RELEASE_MANIFEST_SHA256='f'*64)]:
+                with patch.dict(os.environ, change), self.assertRaises(ValueError):
+                    action.stage()
+            runner.assert_called_once()
+
+    def test_c2_import_preserves_original_identity_and_only_accepts_the_sealed_envelope(self):
+        self.assertEqual(tag.recover_cloud(self.store, self.env, self.apple), 'upload')
+        action = self.action
+        def download(args, stdout, **kwargs):
+            stdout.write(self.payload)
+            return SimpleNamespace(returncode=0)
+        with (patch.dict(os.environ, self.env, clear=True), patch.object(action, 'ROOT', self.root),
+              patch.object(action, 'source', return_value=(SHA, TREE)), patch.object(action, 'api', side_effect=self.api.request),
+              patch.object(action.durable, 'records', return_value=self.store), patch.object(action, 'output') as output,
+              patch.object(action, 'run') as runner, patch.object(action.subprocess, 'run', side_effect=download)):
+            self.payload += b'x'
+            with self.assertRaisesRegex(ValueError, 'artifact bytes'):
+                action.import_package()
+            self.payload = self.payload[:-1]
+            action.import_package()
+            output.assert_any_call('run_id', 'ios-gh-10-1')
+            self.assertEqual((action.directory()/'app.ipa').read_bytes(), b'fixture')
+            with patch.dict(os.environ, RELEASE_RUN_ID='ios-gh-11-1'), self.assertRaises(ValueError):
+                action.stage()
+            action.stage()
+            args = runner.call_args.args
+            self.assertEqual(args[args.index('--run-id') + 1], 'ios-gh-10-1')
+            self.store.create('upload-start', self.key, self.intent)
+            with self.assertRaises(ValueError):
+                action.stage()
+
+    def test_c2_rejects_pending_upload_changed_origin_artifact_or_tag(self):
         with self.assertRaises(ValueError):
-            tag.classify_cloud(self.state(event='workflow_dispatch', ref='refs/heads/main'))
+            tag.recover_cloud(self.store, self.env, dict(self.apple, uploads=[{'state': 'AWAITING_UPLOAD'}]))
+        for obj, patch_values in [(self.api.run, dict(event='workflow_dispatch')), (self.api.artifact, dict(expired=True)),
+                                  (self.api.artifact, dict(digest='sha256:' + '0'*64)), (self.env, dict(PACKAGE_RUN_ID='99')),
+                                  (self.env, dict(GITHUB_REF='refs/heads/other')), (self.api.run, dict(run_attempt=2))]:
+            with patch.dict(obj, patch_values), self.assertRaises(ValueError):
+                tag.recover_cloud(self.store, self.env, self.apple)
+        self.api.refs['tags/' + self.env['RELEASE_TAG']] = {'object': {'sha': TREE}}
+        with self.assertRaises(ValueError):
+            tag.recover_cloud(self.store, self.env, self.apple)
+        self.assertIsNone(self.store.read('upload-start', self.key))
+
+    def test_missing_or_stale_inventory_cannot_authorize_a_transfer_or_reconciliation(self):
+        for apple in [{}, dict(self.apple, appId='wrong'), dict(self.apple, observedAt='2000-01-01T00:00:00Z')]:
+            with self.assertRaises(ValueError):
+                tag.recover_cloud(self.store, self.env, apple)
+        self.assertIsNone(self.store.read('upload-start', self.key))
+
+    def test_moved_line_retires_after_fresh_absence_only(self):
+        env = dict(self.env, GITHUB_SHA=TREE)
+        with self.assertRaises(ValueError):
+            tag.recover_cloud(self.store, env, dict(self.apple, uploads=[{'state': 'AWAITING_UPLOAD'}]))
+        self.assertIsNone(self.store.read('tag-retired', self.key))
+        self.assertEqual(tag.recover_cloud(self.store, env, self.apple), 'retire')
+        self.assertEqual(self.store.read('tag-retired', self.key)['retireReason'], 'C2x')
+
+    def test_c3_real_reconciliation_requires_checksum_linkage_and_never_returns_upload(self):
+        self.store.create('upload-start', self.key, self.intent)
+        with self.assertRaises(ValueError):
+            tag.recover_cloud(self.store, self.env, self.apple)
+        row = dict(id='upload', buildId='build', state='COMPLETE', ipaSha256='a'*64)
+        self.apple.update(buildId='build', processingState='VALID', expired=False, buildAudienceType='INTERNAL_ONLY',
+                          internalState='READY_FOR_BETA_TESTING', uploads=[row])
+        with self.assertRaises(ValueError):
+            tag.recover_cloud(self.store, self.env, self.apple)
+        self.assertIsNone(self.store.read('upload-result', self.key))
+        row.update(ipaSha256=None, ipaMd5=hashlib.md5(b'fixture', usedforsecurity=False).hexdigest())
+        self.assertEqual(tag.recover_cloud(self.store, self.env, self.apple), 'reconcile')
+        self.assertEqual(self.store.read('upload-result', self.key)['intent'], self.intent)
+        self.assertEqual(tag.recover_cloud(self.store, self.env, self.apple), 'status')
 
 
 class HistoricalTagTests(unittest.TestCase):

@@ -10,7 +10,7 @@ Alpha 固定仅内测，原生导出开启 `testFlightInternalTestingOnly`，上
 
 CLI、Fastlane、Simple/Full Actions 和 candidate tag 创建的新 iOS 包默认使用 `cloud`。云签名在获准的自托管 macOS runner 上使用 Xcode 27.2（build 27B52，`/Applications/Xcode.app`）和有 cloud-managed Distribution 权限的 ASC key，执行新的 archive→export，不导入分发 P12。
 
-需要回退时显式选择：CLI 使用 `--signing-mode manual`，Fastlane 使用 `signing_mode:manual`，Actions 将 **Signing mode** 选为 **manual**。本机打包使用此显式回退。cloud 交付中断后，先核对原回执与 Apple 状态。已有上传意向时只读对账。若原 cloud IPA 已封存且能证明尚未开始上传，原源码、工件、Apple 状态及防重传检查通过后，可凭原交付回执走 **Full → Upload** 上传同一份 IPA。只有决定改用 manual 重新打包时，才选未占用的 build 和新 run ID。
+需要回退时显式选择：CLI 使用 `--signing-mode manual`，Fastlane 使用 `signing_mode:manual`，Actions 将 **Signing mode** 选为 **manual**。本机打包使用此显式回退。cloud 交付中断后，先核对原回执与 Apple 状态。已有上传意向时只读对账。新格式 Tag 走 **Simple → 恢复交付**，填写原 run ID。若非 Tag 的 cloud IPA 已封存且能证明尚未开始上传，原源码、工件、Apple 状态及防重传检查通过后，可凭原交付回执走 **Full → Upload** 上传同一份 IPA。只有决定改用 manual 重新打包时，才选未占用的 build 和新 run ID。
 
 签名选择仅用于新包。Status/Wait 及已有包的后续阶段按原有身份和签名收据工作；旧 manual 收据继续校验证书指纹与 profile。manual tag 使用[云签名指南](ios-cloud-signing-poc.md#current-signing-default-and-manual-fallback)中的来源绑定注释。
 
@@ -71,7 +71,7 @@ python3 scripts/release/local-ios-signing.py --team "$AEGIS_APPLE_TEAM_ID" --cer
 
 凭据仍固定包型、版本/build、原始 producer、最新状态 run/attempt 与原始清单摘要；不授予权限。旧 `aegis-ios-v1` 凭据继续可用。同一次运行完成新包上传时输出 `aegis-ios-v2:...:uploaded`，用来区分“只有原包”和“同一 run 已上传”；它同样依赖成功 producer、清单和上传记录独立复验。仅版本/build 不能授权上传或其他写操作。
 
-标准包的原包与上传状态分别作为 Actions 工件保留，摘要由成功打包作业交给上传作业。私有 Alpha 原包保留在原签名 Mac；external Beta 另存只含交付证据的回执工件，不含 IPA。输入不可更改原始来源。运行重试不能重复打包上传；结果未知先读回对账。Package 和候选 Tag 仍只产生包/私有 Draft；新包选 Package and upload 才会在该流程上传，已有包另走获准的 Full Upload。
+标准包的原包与上传状态分别作为 Actions 工件保留，摘要由成功打包作业交给上传作业。私有 Alpha 原包保留在原签名 Mac；external Beta 另存只含交付证据的回执工件，不含 IPA。输入不可更改原始来源。运行重试不能重复打包上传；结果未知先读回对账。手动 Package 只打包，Package and upload 可上传新包。旧格式只创建私有 Draft。新格式 `candidate/ios/vA.B.C.N-<channel>` 默认关闭。启用通道后，Admin 推送且源码和工程版本匹配时才可上传 TestFlight 并内部分发。Beta 外测须单独审批。见[操作指南](ios-delivery-actions.md)。
 
 Alpha 只内测；Beta 可内外测、禁止正式送审；Release 通用但每阶段显式选择。外测分发会发起 Beta Review，仍需要另行授权；表单不提供正式送审或公开发布操作。
 

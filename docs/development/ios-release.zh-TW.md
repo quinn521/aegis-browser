@@ -10,7 +10,7 @@ Alpha 固定僅供內部測試，原生匯出開啟 `testFlightInternalTestingOn
 
 CLI、Fastlane、Simple/Full Actions 和 candidate tag 建立的新 iOS 套件預設使用 `cloud`。雲端簽章在獲准的自托管 macOS runner 使用 Xcode 27.2（build 27B52，`/Applications/Xcode.app`）和具 cloud-managed Distribution 權限的 ASC key，執行新的 archive→export，不匯入分發 P12。
 
-需要回退時明確選擇：CLI 使用 `--signing-mode manual`，Fastlane 使用 `signing_mode:manual`，Actions 將 **Signing mode** 選為 **manual**。本機打包使用此明確回退。cloud 交付中斷後，先核對原回執與 Apple 狀態。已有上傳意向時只能唯讀核對。若原 cloud IPA 已封存且能證明尚未開始上傳，原始碼、產物、Apple 狀態及防重傳檢查均通過後，可憑原交付回執選擇 **Full → Upload** 上傳同一份 IPA。只有決定改用 manual 重新封裝時，才選擇未占用的 build 與新 run ID。
+需要回退時明確選擇：CLI 使用 `--signing-mode manual`，Fastlane 使用 `signing_mode:manual`，Actions 將 **Signing mode** 選為 **manual**。本機打包使用此明確回退。cloud 交付中斷後，先核對原回執與 Apple 狀態。已有上傳意向時只能唯讀核對。新格式標籤使用 **Simple → 恢复交付**，填寫原 run ID。若非 Tag 的 cloud IPA 已封存且能證明尚未開始上傳，原始碼、產物、Apple 狀態及防重傳檢查均通過後，可憑原交付回執選擇 **Full → Upload** 上傳同一份 IPA。只有決定改用 manual 重新封裝時，才選擇未占用的 build 與新 run ID。
 
 簽章選擇僅用於新套件。Status/Wait 與既有套件的後續階段依原有身分與簽章回執運作；舊 manual 回執仍驗證憑證指紋與 profile。manual tag 使用[雲端簽章指南](ios-cloud-signing-poc.md#current-signing-default-and-manual-fallback)的來源綁定註解。
 
@@ -33,7 +33,7 @@ Actions 的封裝與上傳統一使用 **iOS Delivery**；獨立保留 **iOS Rel
 
 操作依表單上的選項原文顯示。本地 CLI 維持原有介面。欄位、選項與執行步驟見[中英文操作指南](ios-delivery-actions.md)。
 
-交付憑據保留包型、版本、build、原封裝 run、最新狀態 run、精確 attempt 與獨立固定的 manifest 摘要。憑據不提供權限，也不取代來源、成功生產者、完整性或防重複檢查。封裝與封存作業成功後，即使後續階段失敗，仍可用原套件回執複驗。其他階段的狀態回執須取自成功執行的 Summary。結果不明時先唯讀核對。推送 `candidate/ios/版本-profile.build` 仍只封裝至私有 Draft，不自動上傳 TF，正常 Draft 優先使用 Tag 觸發。先驗證來源與產物，再載入 ASC 憑證；外測 Beta Review 與正式送審仍須獨立授權。
+交付憑據保留包型、版本、build、原封裝 run、最新狀態 run、精確 attempt 與獨立固定的 manifest 摘要。憑據不提供權限，也不取代來源、成功生產者、完整性或防重複檢查。封裝與封存作業成功後，即使後續階段失敗，仍可用原套件回執複驗。其他階段的狀態回執須取自成功執行的 Summary。結果不明時先唯讀核對。推送 `candidate/ios/版本-profile.build` 仍只封裝至私有 Draft，不自動上傳 TF，正常 Draft 優先使用舊格式。舊格式只建立私有 Draft。新格式 `candidate/ios/vA.B.C.N-<channel>` 預設停用。啟用通道後，Admin 推送且原始碼和專案版本相符時才可上傳 TestFlight 並內部分發。Beta 外測須另行核准。見[操作指南](ios-delivery-actions.md)。先驗證來源與產物，再載入 ASC 憑證；外測 Beta Review 與正式送審仍須獨立授權。
 
 上游合併前通過必需 CI；合併後追蹤新 main CI，重新測試託管 Fastlane、Actions、Tag→私有 Draft 三種方法及 Alpha/Beta/Release 三種封裝，下載驗證每份產物並讀回 TF 結果。外測 Beta Review 與正式送審不在自動驗收中執行。上游通過後僅停用 fork 的 iOS 入口，保留歷史與回復快照，不影響其他平台。完整設定、JSON 範例及復原步驟見 [iOS operations](ios-release.md)。
 

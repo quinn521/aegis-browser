@@ -102,6 +102,17 @@ def seal(directory, environment):
             or start['profile'] != manifest['profile'] or start['run_id'] != str(origin['runId'])
             or start['attempt'] != str(origin['attempt'])):
         raise ValueError('Package has no matching export allocation')
+    if environment.get('GITHUB_EVENT_NAME') == 'push' and environment.get('RELEASE_TAG', '').startswith('candidate/ios/v'):
+        tag = store.read('tag-delivery', budget)
+        ipa = next(asset for asset in manifest['assets'] if asset['name'].endswith('.ipa'))
+        if (not tag or tag['tag'] != environment['RELEASE_TAG'] or tag['runId'] != str(origin['runId'])
+                or tag['signingMode'] != manifest['details']['signingMode']):
+            raise ValueError('Package seal differs from the tag claim')
+        with (directory / ipa['name']).open('rb') as content:
+            md5 = hashlib.file_digest(content, lambda: hashlib.md5(usedforsecurity=False)).hexdigest()
+        payload.update(ipa=ipa, ipaMd5=md5, signingMode=tag['signingMode'], artifactExpiresAt=rows[0]['expires_at'])
+        with open(environment['GITHUB_STEP_SUMMARY'], 'a') as summary:
+            summary.write(f"Package {rows[0]['id']} expires {rows[0]['expires_at']}. Keep the release line unchanged until recovery completes.\n")
     store.create('package', budget, payload)
 
 
@@ -186,7 +197,12 @@ def main(*, action=None):
         budget = key(args.version, args.build)
         existing = store.read('export-start', budget)
         if existing is not None:
-            if existing != payload:
+            tag = store.read('tag-delivery', budget) or {}
+            if (existing != payload or os.environ.get('GITHUB_EVENT_NAME') != 'push'
+                    or tag.get('tag') != f'candidate/ios/v{args.version}.{args.build}-{args.profile}'
+                    or tag['tag'] != os.environ.get('RELEASE_TAG') or tag['runId'] != payload['run_id']
+                    or tag['attempt'] != payload['attempt'] or store.read('tag-retired', budget) is not None
+                    or store.read('package', budget) is not None or store.read('upload-start', budget) is not None):
                 raise ValueError('Allocation already recorded; reconcile instead of replaying')
             return
         store.create('export-start', budget, payload)

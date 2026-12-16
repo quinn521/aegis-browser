@@ -10,9 +10,9 @@ New packages default to **cloud** in both forms, the CLI, Fastlane and candidate
 tags. Use **manual** explicitly for the existing certificate/profile fallback:
 Actions **Signing mode → manual**, CLI `--signing-mode manual`, Fastlane
 `signing_mode:manual`. Cloud packaging uses the admitted macOS runners configured
-in the workflow without importing a Distribution P12. After interruption, reconcile an existing upload intent read-only. For a sealed cloud package proven never uploaded, **Full → Upload** can use the original receipt and IPA after source, artifact, Apple state and replay checks pass. Repackaging with manual signing requires a new run ID and an unused build.
+in the workflow without importing a Distribution P12. After interruption, reconcile an existing upload intent read-only. For a non-tag cloud package sealed and proven never uploaded, **Full → Upload** can use the original receipt and IPA after source, artifact, Apple state and replay checks pass. Repackaging with manual signing requires a new run ID and an unused build.
 
-两个表单、CLI、Fastlane 和 candidate tag 的新包均默认 **cloud**。显式回退选择：Actions 的 **Signing mode → manual**、CLI 的 `--signing-mode manual`、Fastlane 的 `signing_mode:manual`。cloud 使用通过准入的 macOS runner，不导入分发 P12。中断后已有上传意向时只读对账。若已封存且能证明未上传，源码、工件、Apple 状态及防重传检查通过后，可凭原回执走 **Full → Upload** 上传原 IPA。改用 manual 重新打包才需未占用的 build 和新 run ID。
+两个表单、CLI、Fastlane 和 candidate tag 的新包均默认 **cloud**。显式回退选择：Actions 的 **Signing mode → manual**、CLI 的 `--signing-mode manual`、Fastlane 的 `signing_mode:manual`。cloud 使用通过准入的 macOS runner，不导入分发 P12。中断后已有上传意向时只读对账。非 Tag 的 cloud 包若已封存且能证明未上传，源码、工件、Apple 状态及防重传检查通过后，可凭原回执走 **Full → Upload** 上传原 IPA。改用 manual 重新打包才需未占用的 build 和新 run ID。
 
 Signing mode applies only to **Package**, **Package and upload**, and **Draft**.
 Leave it at the default for **Status**, **Wait** and existing-package stages;
@@ -20,6 +20,16 @@ those routes use the retained package evidence. Lightweight and ordinary
 annotated tags select cloud; see the [explicit manual tag format](ios-cloud-signing-poc.md#current-signing-default-and-manual-fallback).
 
 签名模式仅作用于 **Package**、**Package and upload** 和 **Draft**。**Status**、**Wait** 及已有包阶段可保持默认，按保留的包身份和签名证据处理。轻量或普通注释 tag 默认 cloud；显式 manual tag 格式见上述指南。
+
+## Candidate tags / 候选标签
+
+Legacy `candidate/ios/<version>-<profile>.<build>` ends at a private Draft. New `candidate/ios/vA.B.C.N-<channel>` delivery is off by default. An Admin must push the exact project version and build at the unique admitted line tip. Neither the fork `1.5 (194)` nor upstream main `12.0 (450)` matches the three-component requirement. Proposal #374 remains open.
+
+- Require `AEGIS_IOS_RELEASE_ENABLED=true`, an explicit comma-separated `AEGIS_IOS_TAG_DELIVERY_CHANNELS` list and existing internal groups in `AEGIS_IOS_TAG_ALPHA_GROUPS`, `AEGIS_IOS_TAG_BETA_GROUPS` or `AEGIS_IOS_TAG_RELEASE_GROUPS`. Confirm the signing Mac is online. Manual signing on main requires the named signing runner.
+- After upload and Wait, internal distribution uses the verified upload receipt. Leave `AEGIS_IOS_TAG_BETA_EXTERNAL_GROUPS` empty to skip external Beta. To enable it, protect `aegis-ios-tag-beta-external` with required reviewers and configure the same ASC key ID, issuer and Base64 key there. Approval permits external assignment and Beta Review. No App Store submission or public release is included.
+- Use **Simple → 恢复交付** on the original release line with version, build and original run ID. Cloud recovery can upload only the verified original IPA within 30 days and before artifact expiry or line movement, with no prior intent, pending writer, Apple build or upload. An existing intent allows reconciliation only. Missing evidence blocks transfer. Recovery stops before distribution.
+
+旧格式只生成私有 Draft。新格式按通道显式开启，须由 Admin 推送，工程版本和 build、发布线 tip 与质量检查均须匹配。先确认签名 Mac 在线。上传并等待处理后按通道分发至内部组。Beta 外测另需指定外部组、配置受保护环境的 ASC 凭据并获得审批。恢复时在原发布线选 Simple → 恢复交付，填写原 run ID、版本和 build。有上传意向只对账，禁止重传。详见 [SDD §8](../plans/ios-tag-delivery/SDD.zh-CN.md)。
 
 ## Simple / 日常操作
 
