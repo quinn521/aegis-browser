@@ -520,6 +520,105 @@ class CloudWorkflowTests(unittest.TestCase):
         self.assertEqual(tag.recover_cloud(self.store, self.env, self.apple), 'status')
         self.full_distribution('Outside', external=True)
 
+    def _tag_distribution_env(self):
+        self.store.create('upload-start', self.key, self.intent)
+        self.store.create('upload-result', self.key, dict(intent=self.intent, completedAt=self.apple['observedAt'],
+                          durableRecordSchema='ios-product-delivery-v1', result=dict(appId=self.store.application,
+                          status='uploaded_processing_unverified', reviewSubmitted=False)))
+        claim = self.store.read('tag-delivery', self.key)
+        package = self.store.read('package', self.key)
+        token = tag.uploaded_receipt(self.store, self.env)
+        values = plan.normalize('workflow_dispatch', 'refs/heads/main',
+                                dict(operation='Distribute internal', source=token, groups=claim['groups']), mode='full')
+        internal = dict(self.env, IMPORT_KIND='store', RELEASE_STAGE=values['operation'], RELEASE_TAG='',
+                        GITHUB_JOB='store', RELEASE_DESTINATION=values['destination'], RELEASE_GROUPS=values['groups'],
+                        UPLOAD_RUN_ID=values['upload_run_id'], RELEASE_RUN_ID=package['origin']['runIdLocal'],
+                        AEGIS_IOS_TAG_BETA_EXTERNAL_GROUPS='Outside')
+        pushed = dict(internal, GITHUB_EVENT_NAME='push', GITHUB_JOB='tag-distribute', GITHUB_RUN_ATTEMPT='1',
+                      GITHUB_RUN_ID=claim['runId'], GITHUB_SHA=claim['sourceSha'], RELEASE_TAG=claim['tag'],
+                      RELEASE_TAG_OBJECT=claim['tagObject'], RELEASE_LINE=claim['line'], RELEASE_PROFILE=claim['channel'],
+                      RELEASE_VERSION=claim['version'], RELEASE_BUILD=claim['build'], RELEASE_GROUPS=claim['groups'],
+                      RELEASE_MANIFEST_SHA256=package['origin']['manifestSha256'])
+        external = dict(internal, GITHUB_JOB='tag-beta-recovery', RELEASE_DESTINATION='testflight-external',
+                        RELEASE_GROUPS='Outside')
+        pushed_external = dict(pushed, GITHUB_JOB='tag-beta-external', RELEASE_DESTINATION='testflight-external',
+                               RELEASE_GROUPS='Outside')
+        return claim, internal, pushed, external, pushed_external
+
+    def _run_tag_distribution_context(self, env):
+        action = self.action
+        protected = dict(id=55, name='aegis-ios-tag-beta-external')
+        def download(args, stdout, **kwargs):
+            stdout.write(self.payload)
+            return SimpleNamespace(returncode=0)
+        def api(path):
+            if path.startswith('environments/'):
+                return dict(protected, protection_rules=[dict(type='required_reviewers',
+                            reviewers=[dict(type='User', reviewer=dict(id=77))])])
+            if path.endswith('/approvals'):
+                return [dict(state='approved', user=dict(id=77), environments=[protected])]
+            return self.api.request(path)
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        self.enterContext(patch.object(action, 'ROOT', self.root))
+        self.enterContext(patch.object(action, 'source', return_value=(SHA, TREE)))
+        self.enterContext(patch.object(action, 'api', side_effect=api))
+        self.enterContext(patch.object(action.durable, 'records', return_value=self.store))
+        self.enterContext(patch.object(action, 'output'))
+        runner = self.enterContext(patch.object(action, 'run'))
+        self.enterContext(patch.object(action.subprocess, 'run', side_effect=download))
+        action.import_package()
+        return action, runner
+
+    def test_beta_tag_distribute_guards_reject_replay_and_isolate_routes(self):
+        claim, internal, pushed, external, pushed_external = self._tag_distribution_env()
+        action, runner = self._run_tag_distribution_context(internal)
+        with patch.dict(os.environ, pushed, clear=True):
+            action.stage()
+        runner.assert_called_once()
+        internal_start = self.store.read('tag-distribute-internal-start', self.key)
+        self.assertIsNotNone(internal_start)
+        self.assertEqual((internal_start['route'], internal_start['event'], internal_start['runId']),
+                         ('internal', 'push', claim['runId']))
+        self.assertEqual(self.store.read('tag-distribute-internal-result', self.key),
+                         dict(intent=internal_start, status='completed'))
+        with self.assertRaisesRegex(ValueError, 'Allocation already recorded'):
+            action.stage()
+        runner.assert_called_once()
+        runner.side_effect = RuntimeError('lost response')
+        with patch.dict(os.environ, pushed_external, clear=True), self.assertRaises(RuntimeError):
+            action.stage()
+        self.assertEqual(runner.call_count, 2)
+        external_start = self.store.read('tag-distribute-external-start', self.key)
+        self.assertIsNotNone(external_start)
+        self.assertEqual((external_start['route'], external_start['job']), ('external', 'tag-beta-external'))
+        self.assertIsNone(self.store.read('tag-distribute-external-result', self.key))
+        runner.side_effect = None
+        with (patch.dict(os.environ, external, clear=True),
+              self.assertRaisesRegex(ValueError, 'Allocation already recorded')):
+            action.stage()
+        self.assertEqual(runner.call_count, 2)
+        self.assertIsNone(self.store.read('tag-distribute-external-result', self.key))
+
+    def test_tag_distribute_start_record_response_loss_rejects_replay(self):
+        _, internal, pushed, _, _ = self._tag_distribution_env()
+        action, runner = self._run_tag_distribution_context(internal)
+        orig_request = self.store.api.request
+        def drop_ref(*args, **kwargs):
+            result = orig_request(*args, **kwargs)
+            if args and args[0] == 'git/refs':
+                raise RuntimeError('lost response')
+            return result
+        with (patch.dict(os.environ, pushed, clear=True),
+              patch.object(self.store.api, 'request', side_effect=drop_ref),
+              self.assertRaises(RuntimeError)):
+            action.stage()
+        runner.assert_not_called()
+        self.assertIsNotNone(self.store.read('tag-distribute-internal-start', self.key))
+        self.assertIsNone(self.store.read('tag-distribute-internal-result', self.key))
+        with self.assertRaisesRegex(ValueError, 'Allocation already recorded'):
+            action.stage()
+        runner.assert_not_called()
+
     def test_c2_exact_sealed_reservation(self):
         row = dict(id=self.proof['reservations'][0]['id'], state='AWAITING_UPLOAD', errors=[], buildId=None)
         apple = dict(self.apple, uploads=[row], verifiedReservation=self.proof)

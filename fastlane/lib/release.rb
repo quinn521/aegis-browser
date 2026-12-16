@@ -721,7 +721,8 @@ module AegisRelease
       selected = stage == 'distribute' ? client.groups : []
       parameters = { 'destination' => request.destination, 'groupIds' => selected.map { |g| g.fetch('id') },
                      'inputSha256' => value && Digest::SHA256.hexdigest(JSON.generate(value)) }
-      operation = stage == 'distribute' && request.tag && request.destination == 'testflight-external' ? 'ios-distribute-external' : "ios-#{stage}"
+      tag_recovery = ENV['GITHUB_JOB'] == 'tag-beta-recovery' && ENV['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
+      operation = stage == 'distribute' && (request.tag || tag_recovery) && request.destination == 'testflight-external' ? 'ios-distribute-external' : "ios-#{stage}"
       result = Journal.new(request, request.expected_digest).perform(operation, parameters) { yield client, value, selected }
       puts JSON.pretty_generate(result)
       result

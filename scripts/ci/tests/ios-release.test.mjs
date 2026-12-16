@@ -70,12 +70,31 @@ test('private Alpha hands off to the protected store without publishing artifact
   assert(admissionIds.indexOf('shared-runner') < admissionIds.indexOf('private-alpha-runner'));
   assert.equal(sharedAdmission.env.SHARED_IOS_LABEL, '${{ vars.AEGIS_IOS_RUNNER_LABEL }}');
   assert.equal(sharedAdmission.env.PRIVATE_ALPHA_LABEL, '${{ vars.AEGIS_IOS_PRIVATE_ALPHA_RUNNER_LABEL }}');
-  // Jobs outside manual recovery retain their exact shared selector.
+  // Shared-runner jobs, including tag-beta-recovery, retain their exact shared selector.
   const sharedJobs = Object.entries(jobs).filter(([, value]) => JSON.stringify(value['runs-on'] ?? '').includes('AEGIS_IOS_RUNNER_LABEL'));
-  assert.deepEqual(sharedJobs.map(([name]) => name), ['ios-archive', 'store']);
+  assert.deepEqual(sharedJobs.map(([name]) => name), ['ios-archive', 'store', 'tag-beta-recovery']);
   for (const [name, value] of sharedJobs) {
     assert.deepEqual(value['runs-on'], ['self-hosted', 'macOS', 'ARM64', '${{ vars.AEGIS_IOS_RUNNER_LABEL }}'], name);
   }
+  const tagBetaRecovery = jobs['tag-beta-recovery'];
+  assert.deepEqual(tagBetaRecovery.needs, ['admission', 'import']);
+  assert.equal(tagBetaRecovery.environment, 'aegis-ios-tag-beta-external');
+  assert.equal(
+    tagBetaRecovery.if,
+    "${{ needs.import.outputs.tag_external == 'true' && needs.admission.outputs.operation == 'distribute' && needs.admission.outputs.destination == 'testflight-external' && needs.admission.outputs.profile == 'beta' }}",
+    'tag-beta-recovery must require verified tag_external import, distribute, testflight-external, and beta only');
+  assert(!/alpha/i.test(tagBetaRecovery.if) && !JSON.stringify(tagBetaRecovery['runs-on']).includes('PRIVATE_ALPHA'),
+    'tag-beta-recovery cannot run for private Alpha');
+  const storeGateClauses = (jobs.store.if ?? '').replace(/^\$\{\{\s*|\s*\}\}$/g, '').split('&&').map(clause => clause.trim());
+  assert(storeGateClauses.includes("needs.import.outputs.tag_external != 'true'") && !jobs.store.if.includes('||'),
+    'store must exclude verified tag_external routes');
+  const tagBetaApprovalIndex = tagBetaRecovery.steps.findIndex(
+    step => step.run === 'python3 scripts/release/ios-action.py external-approval');
+  const tagBetaStageIndex = tagBetaRecovery.steps.findIndex(
+    step => step.run === 'python3 scripts/release/ios-action.py stage');
+  assert(tagBetaApprovalIndex >= 0, 'tag-beta-recovery must run external-approval');
+  assert(tagBetaStageIndex > tagBetaApprovalIndex, 'external-approval must run before the ASC stage');
+  assert.equal(tagBetaRecovery.steps[tagBetaApprovalIndex].if, "${{ github.job == 'tag-beta-recovery' }}");
   assert(!readFileSync('.github/workflows/ios-delivery.yml', 'utf8').includes('fromJSON(format('),
     'delivery runner selectors must be serialized from structured values');
   assert.equal(jobs.admission.outputs.private_alpha_runner, '${{ steps.private-alpha-runner.outputs.runner }}');

@@ -71,6 +71,77 @@ class IosStatusTest < Minitest::Test
     end
   end
 
+  def test_verify_cloud_inventory_accepts_only_sealed_empty_reservation
+    reservation_id = '11111111-1111-4111-8111-111111111111'
+    other_id = '22222222-2222-4222-8222-222222222222'
+    source = { 'sha' => 'a' * 40, 'tree' => 'b' * 40 }
+    reservation = { 'id' => reservation_id, 'createdDate' => '2026-12-16T00:00:30Z' }
+    proof = {
+      'source' => source, 'version' => '3.2', 'build' => '69', 'absentBeforeExport' => true,
+      'observedAt' => '2026-12-16T00:00:00Z', 'capturedAt' => '2026-12-16T00:01:00Z',
+      'reservations' => [reservation]
+    }
+    upload = lambda do |id: reservation_id, version: '3.2', state: 'AWAITING_UPLOAD', build_id: nil, errors: []|
+      { 'id' => id, 'version' => version, 'state' => state, 'buildId' => build_id, 'errors' => errors }
+    end
+    inventory = lambda do |build_id: nil, state: 'NOT_FOUND', uploads: [upload.call]|
+      { 'buildId' => build_id, 'processingState' => state, 'uploads' => uploads }
+    end
+    status = AegisRelease::BuildStatus.new(version: '3.2', build: '69', api: nil)
+    store = Object.new
+    store.define_singleton_method(:manual_delivery_app!) { nil }
+
+    events = nil
+    verified = nil
+    run_verify = lambda do |candidate, current_proof = proof|
+      events = []
+      verified = nil
+      verifier = lambda do |got_store, identity, got_source, got_proof|
+        events << :verify
+        verified = [got_store, identity, got_source, got_proof]
+      end
+      status.stub(:apple_store, -> { events << :apple_store; store }) do
+        store.stub(:manual_delivery_app!, -> { events << :manual_delivery_app }) do
+          AegisRelease::CloudReservations.stub(:verify!, verifier) do
+            status.verify_cloud_inventory!(candidate, current_proof, source)
+          end
+        end
+      end
+    end
+    assert_delegated = lambda do |current_proof, label|
+      assert_equal %i[apple_store manual_delivery_app verify], events, label
+      assert_same store, verified[0], label
+      assert_equal %w[3.2 69], [verified[1].version, verified[1].build], label
+      assert_same source, verified[2], label
+      assert_same current_proof, verified[3], label
+    end
+
+    matching = inventory.call
+    assert_same proof, run_verify.call(matching)
+    assert_same proof, matching['verifiedReservation']
+    assert_delegated.call(proof, 'matching sealed reservation')
+
+    altered_proof = proof.merge('reservations' => [reservation.merge('id' => other_id)])
+    alias_upload = upload.call(id: other_id, version: '3.2.0')
+    blocked_cases = {
+      'altered inventory upload ID' => [inventory.call(uploads: [upload.call(id: other_id)]), proof],
+      'altered proof reservation ID' => [inventory.call, altered_proof],
+      'additional upload under version alias' => [inventory.call(uploads: [upload.call, alias_upload]), proof],
+      'missing reserved upload' => [inventory.call(uploads: []), proof],
+      'existing build ID' => [inventory.call(build_id: 'exact-build'), proof],
+      'existing processing state' => [inventory.call(state: 'VALID'), proof],
+      'upload state with activity' => [inventory.call(uploads: [upload.call(state: 'COMPLETE')]), proof],
+      'upload linked to build' => [inventory.call(uploads: [upload.call(build_id: 'exact-build')]), proof],
+      'upload with errors' => [inventory.call(uploads: [upload.call(errors: [{ 'code' => 'ERROR' }])]), proof]
+    }
+    blocked_cases.each do |label, (candidate, current_proof)|
+      error = assert_raises(AegisRelease::Error, label) { run_verify.call(candidate, current_proof) }
+      assert_equal 'Another Apple build or upload blocks cloud recovery', error.message, label
+      refute candidate.key?('verifiedReservation'), label
+      assert_delegated.call(current_proof, label)
+    end
+  end
+
   def test_maximum_build_counts_this_ios_train_and_its_pending_uploads
     app_id = AegisRelease::IOS_ASC_APPLICATION_ID
     builds = raw_build

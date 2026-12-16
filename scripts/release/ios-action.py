@@ -1404,6 +1404,7 @@ def stage():
         args += ['--tag', os.environ['RELEASE_TAG'], '--repository', os.environ['GITHUB_REPOSITORY']]
     elif os.environ.get('GITHUB_EVENT_NAME') == 'push':
         args += ['--tag', os.environ['RELEASE_TAG']]
+    distribution = None
     pushed = os.environ.get('GITHUB_EVENT_NAME') == 'push' and operation != 'draft'
     if pushed or operation == 'distribute':
         key = durable.key(os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'])
@@ -1440,6 +1441,14 @@ def stage():
                 require_external_approval()
             if not (internal or external):
                 raise ValueError('Tag group or approved distribution route differs')
+            route = 'external' if external else 'internal'
+            distribution = (store, key, f'tag-distribute-{route}', dict(
+                route=route, destination=destination, tag=claim.get('tag') or '',
+                channel=claim.get('channel') or '', version=os.environ['RELEASE_VERSION'],
+                build=os.environ['RELEASE_BUILD'], manifestSha256=os.environ['RELEASE_MANIFEST_SHA256'],
+                event=os.environ.get('GITHUB_EVENT_NAME', ''), job=os.environ.get('GITHUB_JOB', ''),
+                runId=os.environ.get('GITHUB_RUN_ID', ''), attempt=os.environ['GITHUB_RUN_ATTEMPT'],
+            ))
     if os.environ.get('RELEASE_GROUPS'):
         args += ['--groups', os.environ['RELEASE_GROUPS']]
     args += ['--manifest-sha256', os.environ['RELEASE_MANIFEST_SHA256']]
@@ -1448,6 +1457,11 @@ def stage():
         with input_file.open('x') as f:
             f.write(os.environ['RELEASE_INPUT'])
         args += ['--input', str(input_file)]
+    if distribution is not None:
+        dist_store, dist_key, prefix, intent = distribution
+        if dist_store.read(f'{prefix}-result', dist_key) is not None:
+            raise ValueError('Allocation already recorded; reconcile instead of replaying')
+        dist_store.create(f'{prefix}-start', dist_key, intent)
     if manual_delivery():
         with runner_job_scratch('aegis-ios-upload-') as scratch:
             environment = dict(os.environ, TMPDIR=str(scratch))
@@ -1458,6 +1472,8 @@ def stage():
             run(ROOT/'release', 'ios', operation, *args, environment=environment)
     else:
         run(ROOT/'release', 'ios', 'upload' if operation == 'draft' else operation, *args)
+    if distribution is not None:
+        dist_store.create(f'{prefix}-result', dist_key, dict(intent=intent, status='completed'))
 
 
 if __name__ == '__main__':

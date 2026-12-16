@@ -1008,7 +1008,7 @@ jobs:
     needs: [admission, import]
     if: ${{ needs.import.outputs.tag_external == 'true' && needs.admission.outputs.operation == 'distribute' && needs.admission.outputs.destination == 'testflight-external' && needs.admission.outputs.profile == 'beta' }}
     permissions:
-      contents: read
+      contents: write
       actions: read
     runs-on: [self-hosted, macOS, ARM64, '${{ vars.AEGIS_IOS_RUNNER_LABEL }}']
     environment: aegis-ios-tag-beta-external
@@ -1353,7 +1353,7 @@ jobs:
     needs: [admission, upload-new, tag-wait, ios-package]
     if: ${{ !cancelled() && needs.admission.result == 'success' && needs.admission.outputs.tag_delivery == 'true' && needs.upload-new.result == 'success' && needs.ios-package.result == 'success' && needs.tag-wait.result == 'success' }}
     permissions:
-      contents: read
+      contents: write
       actions: read
     runs-on: ${{ fromJSON(needs.admission.outputs.signing_runner_labels) }}
     environment: aegis-ios-store
@@ -1416,7 +1416,7 @@ jobs:
     needs: [admission, tag-distribute, upload-new, ios-package]
     if: ${{ !cancelled() && needs.admission.result == 'success' && needs.upload-new.result == 'success' && needs.admission.outputs.tag_delivery == 'true' && vars.AEGIS_IOS_TAG_BETA_EXTERNAL_GROUPS != '' && needs.admission.outputs.profile == 'beta' && needs.tag-distribute.result == 'success' }}
     permissions:
-      contents: read
+      contents: write
       actions: read
     runs-on: ${{ fromJSON(needs.admission.outputs.signing_runner_labels) }}
     environment: aegis-ios-tag-beta-external
