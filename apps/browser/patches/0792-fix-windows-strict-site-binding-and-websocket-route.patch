@@ -18,11 +18,11 @@ and fail-closed behavior with no direct bypass.
 ---
  .../access_proxying_url_loader_factory.cc     |  64 +++--
  .../access_proxying_url_loader_factory.h      |   2 +-
- ...proxying_url_loader_factory_browsertest.cc | 255 +++++++++++++++++-
+ ...proxying_url_loader_factory_browsertest.cc | 259 +++++++++++++++++-
  .../access_site_proxy_bubble_controller.cc    |   2 +-
  .../access_site_proxy_product_unittest.cc     |  37 ++-
  .../browser/chrome_content_browser_client.cc  |   2 +-
- 6 files changed, 328 insertions(+), 34 deletions(-)
+ 6 files changed, 330 insertions(+), 36 deletions(-)
 
 diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
 index e7635a16d8b65d0ed09c13ded795e068738b8527..62741c46862aaa1a5fd7fcda80331bf0e0a929e5 100644
@@ -193,7 +193,7 @@ index fc50b0dc76644c9c30e47f6a224ed413987ac8b1..b0c6c2c05a8bd2c4db2d30e7906bbf9c
        content::RenderProcessHost& process,
        content::RenderFrameHost* creator_frame,
 diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
-index 542f19f197f1a008e8fab8d33f1f3b7463d9cabc..043d71abc93a53705fdabdb6377512f7d39fa50d 100644
+index 542f19f197f1a008e8fab8d33f1f3b7463d9cabc..bf80f55a88929e67385fba88970c15a8922c7930 100644
 --- a/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
 +++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
 @@ -25,6 +25,7 @@
@@ -212,6 +212,17 @@ index 542f19f197f1a008e8fab8d33f1f3b7463d9cabc..043d71abc93a53705fdabdb6377512f7
  #include "content/public/browser/navigation_controller.h"
  #include "content/public/browser/navigation_handle.h"
  #include "content/public/browser/render_frame_host.h"
+@@ -658,8 +660,8 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
+     transport_ = AccessNetworkContextTransport::Get(browser()->GetProfile());
+     ASSERT_NE(transport_, nullptr);
+ 
+-    owner_ = transport_->OwnerForPartition(
+-        aegis_access::ChannelNamespace::kDev, base::FilePath());
++    owner_ = transport_->OwnerForPartition(AccessChannelForCurrentBuild(),
++                                           base::FilePath());
+     ASSERT_TRUE(owner_.has_value());
+     ASSERT_TRUE(transport_->OwnsConfiguredPartition(*owner_));
+ 
 @@ -790,15 +792,16 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
  
    bool FetchTarget() { return Fetch(target_url()); }

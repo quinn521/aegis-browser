@@ -660,8 +660,8 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
     transport_ = AccessNetworkContextTransport::Get(browser()->GetProfile());
     ASSERT_NE(transport_, nullptr);
 
-    owner_ = transport_->OwnerForPartition(
-        aegis_access::ChannelNamespace::kDev, base::FilePath());
+    owner_ = transport_->OwnerForPartition(AccessChannelForCurrentBuild(),
+                                           base::FilePath());
     ASSERT_TRUE(owner_.has_value());
     ASSERT_TRUE(transport_->OwnsConfiguredPartition(*owner_));
 
