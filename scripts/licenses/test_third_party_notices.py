@@ -169,6 +169,7 @@ for notice in document.notices.dropFirst(6) {
 precondition(presented.contains { $0.body.contains("Source snapshot: https://github.com/publicsuffix/list/blob/") })
 precondition(presented.contains { $0.title.contains("Xray-core") && $0.body.contains("Mozilla Public License Version 2.0") })
 precondition(presented.contains { $0.title.contains("libXray") && $0.body.contains("MIT License") })
+precondition(presented.contains { $0.title.contains("amneziawg-go") && $0.body.contains("WireGuard LLC") })
 precondition(presented.contains {
     $0.title == "google.golang.org/protobuf v1.36.12"
         && $0.body.contains("Copyright (c) 2018 The Go Authors.")

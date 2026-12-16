@@ -162,12 +162,12 @@ struct AccessAccountClient: Sendable {
         return result
     }
 
-    func tcpRoutes(_ credential: AccessAccountCredential, period: String?) async throws -> AccessTCPGrant {
+    func tcpRoutes(_ credential: AccessAccountCredential, period: String?, awg: Bool = false) async throws -> AccessTCPGrant {
         let start = ContinuousClock.now
-        let url = endpoint.deletingLastPathComponent().appendingPathComponent("tcp-routes")
+        let url = endpoint.deletingLastPathComponent().appendingPathComponent(awg ? "awg-routes" : "tcp-routes")
         let data = try await request(credential, url: url, method: "GET", maximumBytes: 2 * 1024 * 1024, accepted: [200])
         return try JSONDecoder().decode(AccessTCPCatalogue.self, from: data)
-            .validated(account: credential.accountID, period: period, since: start)
+            .validated(account: credential.accountID, period: period, since: start, awg: awg)
     }
 
     private func request(_ credential: AccessAccountCredential, url: URL, method: String,
