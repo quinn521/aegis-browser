@@ -1,3 +1,5 @@
+//go:build !android
+
 package embeddedcore
 
 import (
@@ -42,6 +44,11 @@ func awgKey(value string) (string, error) {
 		return "", errAWGProfile
 	}
 	return hex.EncodeToString(raw), nil
+}
+
+func validAWGKeepalive(value string) bool {
+	var r device.UintRange
+	return r.FromString(value) == nil
 }
 
 // ValidateAWGProfile checks the single-peer import grammar without opening the tunnel.
@@ -141,6 +148,9 @@ func parseAWG(text string) (*awgProfile, error) {
 				p.peer = append(p.peer, "allowed_ip="+prefix.String())
 			}
 		case "[peer]persistentkeepalive":
+			if !validAWGKeepalive(value) {
+				return nil, errAWGProfile
+			}
 			p.peer = append(p.peer, "persistent_keepalive_interval="+value)
 		default:
 			wire, ok := awgOptions[key]
@@ -153,6 +163,9 @@ func parseAWG(text string) (*awgProfile, error) {
 				if err != nil {
 					return nil, err
 				}
+			}
+			if wire == "keepalive_timeout" && !validAWGKeepalive(value) {
+				return nil, errAWGProfile
 			}
 			p.device = append(p.device, wire+"="+value)
 			options[wire] = value

@@ -1,3 +1,5 @@
+//go:build !android
+
 package embeddedcore
 
 import (
@@ -19,6 +21,73 @@ func fixtureAWGProfile() string {
 	key := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("a", 32)))
 	return "[Interface]\nPrivateKey=" + key + "\nAddress=10.0.0.2/32\nDNS=10.0.0.1\nJc=4\n" +
 		"[Peer]\nPublicKey=" + key + "\nEndpoint=peer.example:51820\nAllowedIPs=0.0.0.0/0\n"
+}
+
+func TestAWGProfileKeepaliveRanges(t *testing.T) {
+	base := fixtureAWGProfile()
+	fields := []struct {
+		name  string
+		wire  string
+		peer  bool
+		apply func(string) string
+	}{
+		{"PersistentKeepalive", "persistent_keepalive_interval", true, func(v string) string {
+			return base + "PersistentKeepalive=" + v + "\n"
+		}},
+		{"KeepaliveTimeout", "keepalive_timeout", false, func(v string) string {
+			return strings.Replace(base, "Jc=4\n", "Jc=4\nKeepaliveTimeout="+v+"\n", 1)
+		}},
+	}
+	cases := []struct {
+		name  string
+		value string
+		valid bool
+	}{
+		{"zero", "0", true},
+		{"single", "25", true},
+		{"range", "15-30", true},
+		{"empty", "", false},
+		{"alpha", "abc", false},
+		{"spaces", "15 - 30", false},
+		{"plus", "+25", false},
+		{"negative", "-5", false},
+		{"missing_hi", "15-", false},
+		{"missing_lo", "-30", false},
+		{"extra_dash", "1-2-3", false},
+		{"hex", "0x10", false},
+		{"descending", "30-15", false},
+		{"single above uint16 max", "65536", true},
+		{"range above uint16 max", "15-65536", true},
+		{"overflow_u32", "4294967296", false},
+		{"overflow_u32_range", "15-4294967296", false},
+	}
+	for _, f := range fields {
+		for _, tc := range cases {
+			t.Run(f.name+"/"+tc.name, func(t *testing.T) {
+				profile := f.apply(tc.value)
+				if got := ValidateAWGProfile(profile); got != tc.valid {
+					t.Fatalf("ValidateAWGProfile(%s=%q) = %v, want %v", f.name, tc.value, got, tc.valid)
+				}
+				if !tc.valid {
+					return
+				}
+				parsed, err := parseAWG(profile)
+				if err != nil {
+					t.Fatalf("parseAWG(%s=%q) = %v", f.name, tc.value, err)
+				}
+				lines := parsed.device
+				if f.peer {
+					lines = parsed.peer
+				}
+				if !slices.Contains(lines, f.wire+"="+tc.value) {
+					t.Fatalf("missing %s=%s in %v", f.wire, tc.value, lines)
+				}
+			})
+		}
+	}
+	if !ValidateAWGProfile(base + "PersistentKeepalive=65535\n") {
+		t.Fatal("PersistentKeepalive=65535 should be admitted")
+	}
 }
 
 func TestAWGProfileRejectsExtraPeersAndHostConfiguration(t *testing.T) {
