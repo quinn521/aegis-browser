@@ -923,6 +923,222 @@ class CloudWorkflowTests(unittest.TestCase):
         self.assertEqual(self.store.read('tag-distribute-internal-result', self.key),
                          dict(intent=start, status='completed'))
 
+    def _run_record(self, run_id, title, path, *, branch='main', sha=SHA, event='workflow_dispatch',
+                    status='completed', conclusion='failure', attempt=1):
+        rid = self.action.durable.REPOSITORY_ID
+        return dict(id=run_id, display_title=title, path=path, head_branch=branch, head_sha=sha, event=event,
+                    status=status, conclusion=conclusion, run_attempt=attempt,
+                    repository=dict(id=rid), head_repository=dict(id=rid))
+
+    def _actions_api(self, workflow_runs, records, jobs=None):
+        jobs = jobs or {}
+        reads = {key: list(value) if isinstance(value, list) else value for key, value in records.items()}
+
+        def fake(path):
+            if path.startswith('actions/workflows/'):
+                return dict(workflow_runs=list(workflow_runs.get(path.split('/', 3)[2], ())))
+            if '/attempts/' in path:
+                parts = path.split('/')
+                entry = jobs.get((int(parts[2]), int(parts[4])), [])
+                return entry if isinstance(entry, dict) else dict(total_count=len(entry), jobs=entry)
+            if path.startswith('actions/runs/'):
+                entry = reads[int(path.split('/')[2])]
+                if isinstance(entry, list):
+                    return entry.pop(0) if len(entry) > 1 else entry[0]
+                return entry
+            raise AssertionError(f'Unexpected API path: {path}')
+
+        return fake
+
+    def test_beta_prior_distribution_runs_retry_and_audience_guards(self):
+        claim, internal, _, external, _ = self._tag_distribution_env()
+        action = self.action
+        token = tag.uploaded_receipt(self.store, self.env)
+        digest = internal['RELEASE_MANIFEST_SHA256']
+        full_path = '.github/workflows/ios-delivery-full.yml'
+        internal_env = dict(internal, GITHUB_RUN_ID='13')
+        external_env = dict(external, GITHUB_RUN_ID='13')
+        state_run = int(internal['UPLOAD_RUN_ID'])
+        ran_store = [dict(name='store', run_id=12, run_attempt=1, head_sha=SHA, status='completed',
+                          conclusion='failure', steps=[dict(name='Stage', status='completed', conclusion='failure')])]
+        skipped_store = dict(name='store', run_id=12, run_attempt=1, head_sha=SHA, status='completed',
+                             conclusion='skipped', steps=[])
+        ran_external = dict(name='tag-beta-recovery', run_id=12, run_attempt=1, head_sha=SHA, status='completed',
+                            conclusion='failure', steps=[dict(name='Stage', status='completed', conclusion='failure')])
+
+        def check(run_env, rec, *, wf='ios-delivery-full.yml', stage='distribute', state=state_run,
+                  claim_arg=claim, job_list=ran_store, records_seq=None):
+            api_fn = self._actions_api({wf: [rec]}, {12: records_seq or rec}, {(12, 1): job_list})
+            with (patch.dict(os.environ, run_env, clear=True), patch.object(action, 'api', api_fn),
+                  patch.object(action.durable, 'records', return_value=self.store)):
+                action.check_prior_stage_runs(stage, state, tag_claim=claim_arg)
+
+        base = self._run_record(12, f'iOS Delivery Distribute internal {token}', full_path)
+        check(internal_env, base)
+        check(internal_env, dict(base, display_title=f'iOS Delivery 内测分发 / Distribute internal {token}'))
+        maint_claim = dict(claim, line='releases/ios/1.0')
+        maint_env = dict(internal_env, GITHUB_REF='refs/heads/releases/ios/1.0')
+        check(maint_env, dict(base, head_branch='releases/ios/1.0'), claim_arg=maint_claim)
+        with self.assertRaisesRegex(ValueError, 'Earlier identical stage run'):
+            check(maint_env, base, claim_arg=maint_claim)
+        with self.assertRaisesRegex(ValueError, 'Earlier identical stage run'):
+            check(internal_env, base, claim_arg=None)
+
+        bad_sha = 'c' * 40
+        other_version = action.receipt_codec.encode('beta', '1.2.1', '201', '10', '10', '1', digest, uploaded=True)
+        other_state = action.receipt_codec.encode('beta', '1.2.0', '201', '10', '9', '1', digest)
+        bad_cases = [
+            (dict(base, head_sha=bad_sha), 'ios-delivery-full.yml', [dict(ran_store[0], head_sha=bad_sha)]),
+            (dict(base, head_branch='other'), 'ios-delivery-full.yml', ran_store),
+            (dict(base, head_repository=dict(id=action.durable.REPOSITORY_ID + 1)), 'ios-delivery-full.yml', ran_store),
+            (dict(base, head_repository=None), 'ios-delivery-full.yml', ran_store),
+            (dict(base, path='.github/workflows/ios-delivery.yml'), 'ios-delivery-full.yml', ran_store),
+            (base, 'ios-delivery.yml', ran_store),
+            (dict(base, event='push'), 'ios-delivery-full.yml', ran_store),
+            (dict(base, run_attempt=2), 'ios-delivery-full.yml', ran_store),
+            (dict(base, status='in_progress', conclusion=None), 'ios-delivery-full.yml', ran_store),
+            (dict(base, conclusion='success'), 'ios-delivery-full.yml', ran_store),
+            (dict(base, display_title=f'iOS Delivery distribute {digest}'), 'ios-delivery-full.yml', ran_store),
+            (dict(base, display_title=f'iOS Delivery Distribute internal {other_version}'), 'ios-delivery-full.yml', ran_store),
+            (dict(base, display_title=f'iOS Delivery Distribute internal {other_state}'), 'ios-delivery-full.yml', ran_store),
+        ]
+        for bad_rec, wf, bad_jobs in bad_cases:
+            with self.assertRaisesRegex(ValueError, 'Earlier identical stage run'):
+                check(internal_env, bad_rec, wf=wf, job_list=bad_jobs)
+        with self.assertRaisesRegex(ValueError, 'Earlier identical stage run'):
+            check(internal_env, base, records_seq=[base, dict(base, run_attempt=2, status='in_progress')])
+        meta_rec = self._run_record(12, f'iOS Delivery Metadata {token}', full_path)
+        with self.assertRaisesRegex(ValueError, 'Earlier identical stage run'):
+            check(dict(internal_env, RELEASE_STAGE='metadata'), meta_rec, stage='metadata')
+
+        self.store.create('tag-distribute-internal-start', self.key, dict(route='internal'))
+        with self.assertRaisesRegex(ValueError, 'Earlier identical stage run'):
+            check(internal_env, base)
+        self.store.create('tag-distribute-internal-result', self.key, dict(status='completed'))
+        succeeded_internal = dict(base, conclusion='success', head_sha='d' * 40)
+        check(external_env, succeeded_internal)
+        check(dict(external_env, UPLOAD_RUN_ID='14'), succeeded_internal, state=14)
+        with self.assertRaisesRegex(ValueError, 'Earlier identical stage run'):
+            check(external_env, dict(succeeded_internal, head_branch='other'))
+        with self.assertRaisesRegex(ValueError, 'Earlier identical stage run'):
+            check(external_env, succeeded_internal, claim_arg=None)
+
+        failed_ext = self._run_record(12, f'iOS Delivery Distribute external {token}', full_path)
+        check(external_env, failed_ext, job_list=[skipped_store, ran_external])
+        self.store.create('tag-distribute-external-result', self.key, dict(status='completed'))
+        with self.assertRaisesRegex(ValueError, 'Earlier identical stage run'):
+            check(external_env, failed_ext, job_list=[skipped_store, ran_external])
+
+    def test_cloud_recovery_prior_upload_runs_and_guards(self):
+        from test_ios_durable import ProductAPI
+        action = self.action
+        claim = self.store.read('tag-delivery', self.key)
+        package = self.store.read('package', self.key)
+        title = f'iOS Delivery {action.recovery.RECOVERY} 1.2.0(201)'
+        path = '.github/workflows/ios-delivery.yml'
+        env = dict(self.env, GITHUB_RUN_ID='12')
+        upload_step = 'Upload only the verified original IPA'
+
+        def cloud_jobs(*, steps=None, sha=SHA, job_name='tag-cloud-upload', extra=()):
+            if steps is None:
+                steps = [
+                    dict(name='Verify and import the immutable original without Apple credentials',
+                         status='completed', conclusion='success'),
+                    dict(name='Recheck exact Apple absence immediately before recovery',
+                         status='completed', conclusion='failure'),
+                    dict(name=upload_step, status='completed', conclusion='skipped'),
+                ]
+            return [
+                dict(name='admission', run_id=11, run_attempt=1, head_sha=sha, status='completed', conclusion='success', steps=[]),
+                dict(name='tag-cloud-recovery', run_id=11, run_attempt=1, head_sha=sha, status='completed', conclusion='success', steps=[]),
+                dict(name=job_name, run_id=11, run_attempt=1, head_sha=sha, status='completed', conclusion='failure', steps=steps),
+                dict(name='store', run_id=11, run_attempt=1, head_sha=sha, status='completed', conclusion='skipped', steps=[]),
+                *extra,
+            ]
+
+        def run_check(run_env, rec, job_entry, *, wf='ios-delivery.yml', cloud_tag=claim,
+                      store=self.store, via_source=False, records_seq=None):
+            current_rec = self._run_record(12, title, path, status='in_progress', conclusion=None)
+            api_fn = self._actions_api({wf: [rec]}, {11: records_seq or rec, 12: current_rec}, {(11, 1): job_entry})
+            tools = SimpleNamespace(
+                cloud_origin=lambda s, e: (self.key, cloud_tag, package, self.api.run),
+                verify_cloud_source=lambda *a: None,
+                release_identity=tag.release_identity,
+            )
+            with patch.dict(os.environ, run_env, clear=True), patch.object(action, 'api', api_fn):
+                if via_source:
+                    with (patch.object(action, 'tag_tools', return_value=tools),
+                          patch.object(action, 'source', return_value=(SHA, TREE)),
+                          patch.object(action, 'run')):
+                        return action.cloud_upload_source(store)
+                with patch.object(action.durable, 'records', return_value=store):
+                    action.check_new_upload_runs(('10',), cloud_tag=cloud_tag)
+
+        base = self._run_record(11, title, path)
+        self.assertEqual(run_check(env, base, cloud_jobs(), via_source=True), package)
+        maint_claim = dict(claim, line='releases/ios/1.0')
+        maint_env = dict(env, GITHUB_REF='refs/heads/releases/ios/1.0', RELEASE_LINE='releases/ios/1.0')
+        maint_rec = self._run_record(11, title, path, branch='releases/ios/1.0')
+        self.assertEqual(run_check(maint_env, maint_rec, cloud_jobs(), cloud_tag=maint_claim, via_source=True), package)
+        run_check(maint_env, base, cloud_jobs(), cloud_tag=maint_claim)
+        with self.assertRaisesRegex(ValueError, 'Earlier upload'):
+            run_check(maint_env, dict(base, head_branch='releases/ios/1.1'), cloud_jobs(), cloud_tag=maint_claim)
+        with self.assertRaisesRegex(ValueError, 'Earlier upload'):
+            run_check(env, base, cloud_jobs(), cloud_tag=None)
+        with self.assertRaisesRegex(ValueError, 'Earlier upload'):
+            run_check(dict(env, GITHUB_REF='refs/heads/feature/x'), dict(base, head_branch='feature/x'),
+                      cloud_jobs(), cloud_tag=dict(claim, line='feature/x'))
+
+        bad_jobs_cases = [
+            cloud_jobs(steps=[dict(name='Recheck exact Apple absence immediately before recovery',
+                                   status='completed', conclusion='failure')]),
+            cloud_jobs(steps=[]),
+            cloud_jobs(steps=[dict(name=upload_step, status='in_progress', conclusion='skipped')]),
+            cloud_jobs(steps=[dict(name=upload_step, status='completed', conclusion='skipped')] * 2),
+            dict(total_count=9, jobs=cloud_jobs()),
+            cloud_jobs(job_name='Wrapper / tag-cloud-upload'),
+            cloud_jobs(extra=(cloud_jobs()[2],)),
+            cloud_jobs(steps=[dict(name=upload_step, status='completed', conclusion='failure')]),
+            cloud_jobs(steps=[dict(name=upload_step, status='completed', conclusion='success')]),
+            cloud_jobs(steps=[dict(name=upload_step, status='completed', conclusion='cancelled')]),
+            cloud_jobs(extra=(dict(name='ios-package', run_id=11, run_attempt=1, head_sha=SHA,
+                                   status='completed', conclusion='success',
+                                   steps=[dict(name='Build', status='completed', conclusion='success')]),)),
+            cloud_jobs(extra=(dict(name='upload-new', run_id=11, run_attempt=1, head_sha=SHA,
+                                   status='completed', conclusion='cancelled', steps=[]),)),
+        ]
+        for bad_jobs in bad_jobs_cases:
+            with self.assertRaisesRegex(ValueError, 'Earlier upload'):
+                run_check(env, base, bad_jobs)
+
+        bad_sha = 'c' * 40
+        bad_records = [
+            (dict(base, head_sha=bad_sha), 'ios-delivery.yml', cloud_jobs(sha=bad_sha)),
+            (dict(base, head_branch='releases/ios/1.0'), 'ios-delivery.yml', cloud_jobs()),
+            (dict(base, head_branch='feature/x'), 'ios-delivery.yml', cloud_jobs()),
+            (dict(base, head_repository=dict(id=action.durable.REPOSITORY_ID + 1)), 'ios-delivery.yml', cloud_jobs()),
+            (dict(base, path='.github/workflows/ios-delivery-full.yml'), 'ios-delivery.yml', cloud_jobs()),
+            (base, 'ios-delivery-full.yml', cloud_jobs()),
+            (dict(base, event='push'), 'ios-delivery.yml', cloud_jobs()),
+            (dict(base, run_attempt=2), 'ios-delivery.yml', cloud_jobs()),
+            (dict(base, status='in_progress', conclusion=None), 'ios-delivery.yml', cloud_jobs()),
+            (dict(base, conclusion='success'), 'ios-delivery.yml', cloud_jobs()),
+            (dict(base, display_title='iOS Delivery Package and upload 1.2.0(201)'), 'ios-delivery.yml', cloud_jobs()),
+        ]
+        for bad_rec, wf, jobs in bad_records:
+            with self.assertRaisesRegex(ValueError, 'Earlier upload'):
+                run_check(env, bad_rec, jobs, wf=wf)
+        with self.assertRaisesRegex(ValueError, 'Earlier upload'):
+            run_check(env, base, cloud_jobs(), records_seq=[base, dict(base, run_attempt=2, status='in_progress')])
+
+        self.store.create('upload-start', self.key, self.intent)
+        with self.assertRaisesRegex(ValueError, 'Earlier upload'):
+            run_check(env, base, cloud_jobs())
+        result_only = Records(ProductAPI(), action.durable.REPOSITORY_ID, action.durable.APPLICATION)
+        result_only.create('upload-result', self.key, dict(status='completed'))
+        with self.assertRaisesRegex(ValueError, 'Earlier upload'):
+            run_check(env, base, cloud_jobs(), store=result_only)
+
     def test_c2_exact_sealed_reservation(self):
         row = dict(id=self.proof['reservations'][0]['id'], state='AWAITING_UPLOAD', errors=[], buildId=None)
         apple = dict(self.apple, uploads=[row], verifiedReservation=self.proof)

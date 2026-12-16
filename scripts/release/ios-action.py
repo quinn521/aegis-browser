@@ -951,23 +951,70 @@ def receipt(package_root=None):
     print(value)  # Same non-secret pin in job logs for CLI operators and evidence readback.
 
 
-def matches_stage_title(title, stage, digest):
-    prefix = 'iOS Delivery '
-    if title == f'{prefix}{stage} {digest}':
-        return True  # Legacy run names remain part of the replay inventory.
-    if not isinstance(title, str) or not title.startswith(prefix):
+_STORE_JOBS = frozenset({
+    'store', 'upload-new', 'tag-cloud-upload', 'private-beta-store', 'private-alpha',
+    'private-alpha-package', 'private-alpha-store', 'tag-beta-recovery',
+})
+_TAG_CLOUD_UPLOAD_STEP = 'Upload only the verified original IPA'
+_TAG_DISTRIBUTE_ROUTES = {
+    'testflight-internal': ('internal', 'distribute-internal'),
+    'testflight-external': ('external', 'distribute-external'),
+}
+
+
+def _is_sha(value):
+    return isinstance(value, str) and len(value) == 40 and all(ch in '0123456789abcdef' for ch in value)
+
+
+def _same_repo(record):
+    return all(isinstance(record.get(key), dict) and type(record[key].get('id')) is int
+               and record[key]['id'] == durable.REPOSITORY_ID for key in ('repository', 'head_repository'))
+
+
+def _admitted_tag_line(line):
+    if not isinstance(line, str):
         return False
+    if line == 'main':
+        return True
+    prefix = 'releases/ios/'
+    suffix = line[len(prefix):] if line.startswith(prefix) else ''
+    return bool(suffix) and '/' not in suffix and all(part.isascii() and part.isdigit() for part in suffix.split('.'))
+
+
+def _current_branch():
+    ref = os.environ.get('GITHUB_REF', '')
+    return ref[len('refs/heads/'):] if ref.startswith('refs/heads/') else ''
+
+
+def _same_failed_attempt_one(record, run_id, sha, title):
+    return (type(record.get('id')) is int and record['id'] == run_id
+            and type(record.get('run_attempt')) is int and record['run_attempt'] == 1
+            and record.get('status') == 'completed' and record.get('conclusion') == 'failure'
+            and record.get('head_sha') == sha and record.get('display_title') == title)
+
+
+def _parse_stage_title(title):
+    prefix = 'iOS Delivery '
+    if not isinstance(title, str) or not title.startswith(prefix):
+        return None
     operation, separator, token = title[len(prefix):].rpartition(' ')
     if not separator:
-        return False
+        return None
     try:
-        operation = receipt_codec.canonical(operation, receipt_codec.OPERATION_LABELS)
-        selected = 'distribute' if operation in {'distribute-internal', 'distribute-external'} else operation
-        if selected != stage:
-            return False
-        return receipt_codec.decode(token)['manifest_sha256'] == digest
+        return receipt_codec.canonical(operation, receipt_codec.OPERATION_LABELS), receipt_codec.decode(token)
     except ValueError:
+        return None
+
+
+def matches_stage_title(title, stage, digest):
+    if title == f'iOS Delivery {stage} {digest}':
+        return True  # Legacy run names remain part of the replay inventory.
+    parsed = _parse_stage_title(title)
+    if not parsed:
         return False
+    operation, pinned = parsed
+    selected = 'distribute' if operation in {'distribute-internal', 'distribute-external'} else operation
+    return selected == stage and pinned['manifest_sha256'] == digest
 
 
 def validate_mutation_attempt(stage, attempt, directory=None):
@@ -978,7 +1025,51 @@ def validate_mutation_attempt(stage, attempt, directory=None):
         raise ValueError('Mutation rerun requires recovered completed journal; reconcile prior attempt first')
 
 
-def check_prior_stage_runs(stage, state_run):
+def prior_tag_distribution_safe(workflow, row, state_run, digest, tag_claim, store=None):
+    title = row.get('display_title')
+    parsed = _parse_stage_title(title) if workflow == 'ios-delivery-full.yml' else None
+    target = _TAG_DISTRIBUTE_ROUTES.get(os.environ.get('RELEASE_DESTINATION'))
+    line = tag_claim.get('line') if isinstance(tag_claim, dict) else None
+    branch, sha = _current_branch(), os.environ.get('GITHUB_SHA', '')
+    version, build = os.environ.get('RELEASE_VERSION'), os.environ.get('RELEASE_BUILD')
+    profile, package_run = os.environ.get('RELEASE_PROFILE'), os.environ.get('PACKAGE_RUN_ID')
+    upload_run, source_attempt = os.environ.get('UPLOAD_RUN_ID'), os.environ.get('SOURCE_ATTEMPT')
+    if (not parsed or not target or type(row.get('id')) is not int
+            or not _admitted_tag_line(line) or branch not in {'main', line} or not _is_sha(sha)
+            or os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
+            or not (version and build and profile and package_run and source_attempt and upload_run == str(state_run))
+            or tag_claim.get('version') != version or tag_claim.get('build') != build
+            or tag_claim.get('channel') != profile):
+        return False
+    operation, pinned = parsed
+    route, expected_operation = target
+    if (operation not in {'distribute-internal', 'distribute-external'}
+            or (pinned['profile'], pinned['version'], pinned['build'], pinned['package_run_id'], pinned['manifest_sha256'])
+            != (profile, version, build, package_run, digest) or not pinned['upload_run_id']):
+        return False
+    if operation == expected_operation and (
+            pinned['upload_run_id'] != upload_run or pinned['source_attempt'] != source_attempt):
+        return False
+    record = api(f'actions/runs/{row["id"]}')
+    if (type(record.get('id')) is not int or record['id'] != row['id']
+            or record.get('path') != '.github/workflows/ios-delivery-full.yml'
+            or record.get('event') != 'workflow_dispatch' or record.get('display_title') != title
+            or record.get('status') != 'completed' or not _is_sha(record.get('head_sha'))
+            or not _same_repo(record)):
+        return False
+    if operation != expected_operation:
+        return record.get('head_branch') in {'main', line}
+    if not _same_failed_attempt_one(record, row['id'], sha, title) or record.get('head_branch') != branch:
+        return False
+    budget = durable.key(version, build)
+    records = durable.records() if store is None else store
+    if (records.read(f'tag-distribute-{route}-start', budget) is not None
+            or records.read(f'tag-distribute-{route}-result', budget) is not None):
+        return False
+    return _same_failed_attempt_one(api(f'actions/runs/{row["id"]}'), record['id'], sha, title)
+
+
+def check_prior_stage_runs(stage, state_run, *, tag_claim=None, store=None):
     # A lost job/transport response is not permission to replay the mutation in another run.
     validate_mutation_attempt(stage, int(os.environ.get('GITHUB_RUN_ATTEMPT', '1')))
     current = int(os.environ['GITHUB_RUN_ID'])
@@ -989,7 +1080,10 @@ def check_prior_stage_runs(stage, state_run):
             for row in rows:
                 if row['id'] == current or not matches_stage_title(row.get('display_title'), stage, digest):
                     continue
-                if row['id'] != state_run and not unstarted_store_run(row):
+                if (row['id'] != state_run
+                        and not (stage == 'distribute' and tag_claim
+                                 and prior_tag_distribution_safe(workflow, row, state_run, digest, tag_claim, store))
+                        and not unstarted_store_run(row)):
                     raise ValueError('Earlier identical stage run exists outside imported state; read back and reconcile before retry')
             if len(rows) < 100:
                 break
@@ -1001,7 +1095,66 @@ def tag_tools():
     return alpha.load('ios_tag_adapter', Path(__file__).with_name('ios-tag-delivery.py'))
 
 
-def check_new_upload_runs(manual_delivery_owners=(), *, delivery=None):
+def prior_tag_cloud_recovery_safe(row, cloud_tag, version, build, store=None):
+    expected_title = f'iOS Delivery {recovery.RECOVERY} {version}({build})'
+    line = cloud_tag.get('line') if isinstance(cloud_tag, dict) else None
+    branch, sha = _current_branch(), os.environ.get('GITHUB_SHA', '')
+    if (type(row.get('id')) is not int or row.get('display_title') != expected_title
+            or row.get('status') != 'completed'
+            or not _admitted_tag_line(line) or branch not in {'main', line}
+            or os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
+            or os.environ.get('IMPORT_KIND') != 'tag-cloud' or os.environ.get('RELEASE_STAGE') != 'upload'
+            or os.environ.get('SOURCE_ATTEMPT') != '1' or os.environ.get('UPLOAD_RUN_ID')
+            or not _is_sha(sha) or cloud_tag.get('sourceSha') != sha
+            or cloud_tag.get('version') != version or cloud_tag.get('build') != build
+            or cloud_tag.get('channel') != os.environ.get('RELEASE_PROFILE')
+            or cloud_tag.get('tag') != os.environ.get('RELEASE_TAG')
+            or cloud_tag.get('runId') != os.environ.get('PACKAGE_RUN_ID')
+            or (os.environ.get('RELEASE_LINE') and os.environ['RELEASE_LINE'] != line)):
+        return False
+    record = api(f'actions/runs/{row["id"]}')
+    if (not _same_failed_attempt_one(record, row['id'], sha, expected_title)
+            or record.get('path') != '.github/workflows/ios-delivery.yml'
+            or record.get('event') != 'workflow_dispatch'
+            or record.get('head_branch') not in {'main', line} or not _same_repo(record)):
+        return False
+    inventory = api(f'actions/runs/{row["id"]}/attempts/1/jobs?per_page=100')
+    jobs = inventory.get('jobs')
+    if (not isinstance(jobs, list) or type(inventory.get('total_count')) is not int
+            or inventory['total_count'] != len(jobs) or not 1 <= len(jobs) <= 100):
+        return False
+    cloud_jobs = 0
+    for job in jobs:
+        if (not isinstance(job, dict) or type(job.get('run_id')) is not int or job['run_id'] != record['id']
+                or type(job.get('run_attempt')) is not int or job['run_attempt'] != 1
+                or job.get('head_sha') != sha or job.get('status') != 'completed'
+                or not isinstance(job.get('name'), str)):
+            return False
+        if job['name'] == 'tag-cloud-upload':
+            steps = job.get('steps')
+            if (job.get('conclusion') != 'failure' or not isinstance(steps, list)
+                    or not all(isinstance(step, dict) for step in steps)):
+                return False
+            upload_steps = [step for step in steps if step.get('name') == _TAG_CLOUD_UPLOAD_STEP]
+            if (len(upload_steps) != 1 or upload_steps[0].get('status') != 'completed'
+                    or upload_steps[0].get('conclusion') != 'skipped'):
+                return False
+            cloud_jobs += 1
+            continue
+        name = job['name'].rsplit(' / ', 1)[-1]
+        if (name in _STORE_JOBS or name == 'ios-package') and (
+                job.get('conclusion') != 'skipped' or job.get('steps') != []):
+            return False
+    if cloud_jobs != 1:
+        return False
+    budget = durable.key(version, build)
+    records = durable.records() if store is None else store
+    if records.read('upload-start', budget) is not None or records.read('upload-result', budget) is not None:
+        return False
+    return _same_failed_attempt_one(api(f'actions/runs/{row["id"]}'), record['id'], sha, expected_title)
+
+
+def check_new_upload_runs(manual_delivery_owners=(), *, delivery=None, cloud_tag=None, store=None):
     current = int(os.environ['GITHUB_RUN_ID'])
     if int(os.environ['GITHUB_RUN_ATTEMPT']) != 1:
         raise ValueError('New-package upload cannot be rerun; reconcile the original run')
@@ -1038,6 +1191,9 @@ def check_new_upload_runs(manual_delivery_owners=(), *, delivery=None):
                 except ValueError:
                     matches = False
                 if not matches:
+                    continue
+                if (cloud_tag and not delivery and operation == recovery.RECOVERY and workflow == 'ios-delivery.yml'
+                        and prior_tag_cloud_recovery_safe(row, cloud_tag, version, build, store)):
                     continue
                 if (source_sha and operation == recovery.RECOVERY and workflow == 'ios-delivery.yml'
                         and row.get('head_branch') == 'main' and row.get('head_sha') == source_sha):
@@ -1158,8 +1314,7 @@ def unstarted_store_run(row):
             name = str(job.get('name', '')).rsplit(' / ', 1)[-1]
             if name == 'private-alpha-package' and private_alpha_stopped_before_allocation(record, job):
                 continue
-            if name in {'store', 'upload-new', 'tag-cloud-upload', 'private-beta-store', 'private-alpha',
-                        'private-alpha-package', 'private-alpha-store'}:
+            if name in _STORE_JOBS:
                 if name == 'private-beta-store' and private_beta_stopped_before_upload(record, job, attempt):
                     continue
                 cancelled_upload = name in {'store', 'upload-new'} and job.get('conclusion') == 'cancelled'
@@ -1194,7 +1349,7 @@ def cloud_upload_source(store):
         raise ValueError('Cloud recovery requires the original unstarted sealed IPA')
     tools.verify_cloud_source(store, tag, package, run_record, os.environ)
     run('ruby', ROOT/'scripts/release/ios-project-version.rb', ROOT, tag['version'], tag['build'])
-    check_new_upload_runs((tag['runId'],))
+    check_new_upload_runs((tag['runId'],), cloud_tag=tag, store=store)
     return package
 
 
@@ -1268,6 +1423,7 @@ def import_package():
     expected_package = None
     stage = os.environ.get('RELEASE_STAGE', '')
     claim = None
+    tag_claim = None
     if stage in {'distribute', 'metadata', 'compliance', 'wait'} and os.environ.get('UPLOAD_RUN_ID'):
         store = durable.records()
         budget = durable.key(os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'])
@@ -1381,6 +1537,7 @@ def import_package():
             if stage == 'distribute' and os.environ['RELEASE_DESTINATION'] == 'testflight-external':
                 require_external_groups(claim)
                 output('tag_external', 'true')
+            tag_claim = claim if stage == 'distribute' else None
         os.environ['RELEASE_RUN_ID'] = origin['runIdLocal']
         target = directory()
         if target.exists():
@@ -1397,7 +1554,7 @@ def import_package():
                 raise ValueError('Later mutation requires exact completed upload receipt')
             receipt = 'apple-upload' if stage == 'upload' else 'ios-'+stage
             if not (target/(receipt+'-result.json')).is_file():
-                check_prior_stage_runs(stage, state_run)
+                check_prior_stage_runs(stage, state_run, tag_claim=tag_claim, store=store if tag_claim else None)
 
 
 def verify_package_run(record, repository, sha, run_id, attempt, *, force_seal=False):
