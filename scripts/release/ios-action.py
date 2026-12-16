@@ -1399,7 +1399,8 @@ def require_external_groups(claim):
     tools = tag_tools()
     configured = tools.groups_for('beta', {tools.GROUP_ENV['beta']: os.environ.get('AEGIS_IOS_TAG_BETA_EXTERNAL_GROUPS', '')})
     if (claim['channel'] != 'beta' or 'beta' not in tools.enabled_channels(os.environ.get('AEGIS_IOS_TAG_DELIVERY_CHANNELS'))
-            or claim.get('externalGroups') != configured or os.environ['RELEASE_GROUPS'] != configured):
+            or claim.get('externalGroups') != configured
+            or tools.groups_for('beta', {tools.GROUP_ENV['beta']: os.environ.get('RELEASE_GROUPS', '')}) != configured):
         raise ValueError('External Beta requires the original configured groups and enabled channel')
 
 

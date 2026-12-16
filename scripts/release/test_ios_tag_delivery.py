@@ -793,6 +793,22 @@ class CloudWorkflowTests(unittest.TestCase):
         self.assertEqual(tag.recover_cloud(self.store, self.env, self.apple), 'status')
         self.full_distribution('Outside', external=True)
 
+    def test_require_external_groups_normalizes_release_groups(self):
+        from unittest.mock import patch
+
+        claim = {'channel': 'beta', 'externalGroups': 'Beta A,Beta B'}
+        env = {
+            'AEGIS_IOS_TAG_BETA_EXTERNAL_GROUPS': ' Beta A , Beta B ',
+            'AEGIS_IOS_TAG_DELIVERY_CHANNELS': 'beta',
+            'RELEASE_GROUPS': '  Beta A,  Beta B  ',
+        }
+        with patch.dict('os.environ', env, clear=False):
+            self.action.require_external_groups(claim)
+        for groups in ('Beta A, Beta C', 'Beta B, Beta A', 'Beta A, Beta A', 'Beta A, Beta B, Beta A'):
+            with patch.dict('os.environ', {**env, 'RELEASE_GROUPS': groups}, clear=False):
+                with self.assertRaises(ValueError):
+                    self.action.require_external_groups(claim)
+
     def _tag_distribution_env(self):
         self.store.create('upload-start', self.key, self.intent)
         self.store.create('upload-result', self.key, dict(intent=self.intent, completedAt=self.apple['observedAt'],
