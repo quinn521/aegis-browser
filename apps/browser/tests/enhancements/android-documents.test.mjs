@@ -6,7 +6,7 @@ import {patchedResources} from './patch-resources.mjs';
 
 const dir = 'chrome/browser/resources/aegis/';
 const files = patchedResources('patches-android',
-  ['files.js', 'files.html', 'enhancements_shared/i18n.js'].map(f => dir + f),
+  ['files.js', 'files.html', 'files_i18n.js', 'enhancements_shared/i18n.js'].map(f => dir + f),
   '-offline-file-viewer-assets.patch');
 const reader = 'chrome-untrusted://aegis-files';
 
@@ -29,6 +29,7 @@ async function open(t, filename, data, locale = 'zh-CN') {
   el('reading').showModal = () => { el('reading').open = true; };
   el('reading').close = () => { el('reading').open = false; el('reading').onclose(); };
   w.eval(files.get(dir + 'enhancements_shared/i18n.js'));
+  w.eval(files.get(dir + 'files_i18n.js').replace('export function', 'function'));
   w.eval(files.get(dir + 'files.js').replace(/^import .*;$/gm, ''));
   await new Promise(resolve => setImmediate(resolve));
   const frame = w.document.querySelector('iframe[src$="markdown/viewer.html"]');

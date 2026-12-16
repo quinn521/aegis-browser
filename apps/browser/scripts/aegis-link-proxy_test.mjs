@@ -674,6 +674,21 @@ test("DEV/Alpha 渠道开放按分类与本地 .txt 规则导入，Beta/Release 
 test("Android A-1 账号与额度卡片：常驻 128-bit 已用/剩余流量（缺失回退 —）、原生登录与退出、零节点暴露", async (t) => {
   const { initialize, html } = await androidResources();
   const { fields, root, lifecycle } = accountFixture(t, html, "Linux armv8l");
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const timers = new Map();
+  let nextTimerId = 0;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = (callback, delay) => {
+    const id = ++nextTimerId;
+    timers.set(id, { callback, delay });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => { timers.delete(id); };
+  t.after(() => {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  });
   const requests = [];
   const call = (action, input = {}) => {
     if (action === "websiteAcceleration") {
@@ -693,9 +708,10 @@ test("Android A-1 账号与额度卡片：常驻 128-bit 已用/剩余流量（�
   assert.equal(fields.get("signOut").textContent, "退出登录");
 
   // 1) 未登录（401 -> signin）：展示登录入口，点击按钮发起原生 login。
+  await tick();
   assert.equal(requests[0].action, "session");
   requests.shift().reject("signin");
-  await Promise.resolve();
+  await tick();
   assert.equal(fields.get("signedOut").hidden, false);
   assert.equal(fields.get("summary").hidden, true);
   assert.equal(fields.get("quotaRows").hidden, true);
@@ -703,22 +719,32 @@ test("Android A-1 账号与额度卡片：常驻 128-bit 已用/剩余流量（�
   fields.get("login").onclick();
   assert.equal(requests[0].action, "login");
   requests.shift().resolve(true);
-  await Promise.resolve();
+  await tick();
 
   // 2) 重新核验登录成功：套餐返回前流量两行即常驻显示「—」，返回有效 128-bit 计数后精确格式化。
+  const user = {
+    id: "user-android-1",
+    email: "user@example.com",
+    origin: "https://link.gcsa.com",
+    proxyControls: false,
+  };
+  const subscription = {
+    state: "active",
+    plan: "Aegis Pro",
+    end: "2026-12-31T00:00:00Z",
+    quotaBytes: "340282366920938463463374607431768211455",
+    usedBytes: "1073741824",
+    remainingBytes: "340282366920938463463374607430694469631",
+  };
   lifecycle.abort();
   const signedInLifecycle = new AbortController();
   t.after(() => signedInLifecycle.abort());
   initialize(root, signedInLifecycle.signal, call, "zh-CN");
 
+  await tick();
   assert.equal(requests[0].action, "session");
-  requests.shift().resolve({
-    id: "user-android-1",
-    email: "user@example.com",
-    origin: "https://link.gcsa.com",
-    proxyControls: false,
-  });
-  await Promise.resolve();
+  requests.shift().resolve(user);
+  await tick();
   assert.equal(fields.get("identity").textContent, "user@example.com");
   assert.equal(fields.get("quotaRows").hidden, false);
   assert.equal(fields.get("usedValue").textContent, "—");
@@ -727,23 +753,17 @@ test("Android A-1 账号与额度卡片：常驻 128-bit 已用/剩余流量（�
 
   assert.equal(requests[0].action, "subscription");
   assert.deepEqual(requests[0].input, { account: "user-android-1" });
-  requests.shift().resolve({
-    state: "active",
-    plan: "Aegis Pro",
-    end: "2026-12-31T00:00:00Z",
-    quotaBytes: "340282366920938463463374607431768211455",
-    usedBytes: "1073741824",
-    remainingBytes: "340282366920938463463374607430694469631",
-  });
-  await Promise.resolve();
+  requests.shift().resolve(subscription);
+  await tick();
   assert.equal(fields.get("planStatus").textContent, "订阅有效");
   assert.equal(fields.get("planStatus").dataset.active, "true");
   assert.equal(fields.get("usedValue").textContent, "1.00 GiB");
   assert.notEqual(fields.get("remainingValue").textContent, "—");
 
-  // 3) 退出登录暂时断网时保留已核验状态并提示重试；随后退出成功立即撤销展示并切回未登录。
+  // 3) 退出登录暂时断网时先撤销旧预览并提示重试（不误切未登录），待定时复核恢复会话后再次退出立即撤销展示并切回未登录。
   const firstSignOut = fields.get("signOut").onclick();
   assert.equal(fields.get("signOut").disabled, true);
+  await tick();
   assert.equal(requests[0].action, "logout");
   assert.deepEqual(requests[0].input, { account: "user-android-1" });
   requests.shift().reject("network");
@@ -752,7 +772,20 @@ test("Android A-1 账号与额度卡片：常驻 128-bit 已用/剩余流量（�
   assert.equal(fields.get("signedOut").hidden, true);
   assert.match(fields.get("plan").textContent, /退出登录失败/);
 
+  const recheck = [...timers.entries()].find(([, entry]) => entry.delay === 10000);
+  assert.ok(recheck, "退出失败后应安排 10 秒会话复核");
+  timers.delete(recheck[0]);
+  recheck[1].callback();
+  await tick();
+  assert.equal(requests[0].action, "session");
+  requests.shift().resolve(user);
+  await tick();
+  assert.equal(requests[0].action, "subscription");
+  requests.shift().resolve(subscription);
+  await tick();
+
   const secondSignOut = fields.get("signOut").onclick();
+  await tick();
   assert.equal(requests[0].action, "logout");
   requests.shift().resolve(true);
   await secondSignOut;
@@ -878,7 +911,7 @@ function desktopSettings() {
     .replace(/^import .*$/gm, "").replace("export function", "function");
   const createProxy = new Function("sendWithPromise", "initializeAccountQuotaCard",
     bridge + "return {initializeProxy};");
-  const Page = new Function("load", "loadTimeData", "globalThis",
+  const Page = new Function("load", "loadTimeData", "globalThis", "window",
     "return " + stripTypeScriptTypes("class Page { " + methods + " }"));
   return {
     html: html.split('id="proxy-root"')[1].split("</template>")[0]
@@ -888,8 +921,16 @@ function desktopSettings() {
         assert.equal(message, "aegisLinkAccount");
         return call(action, input);
       }, initializeAccountQuotaCard);
+      const fakeWindow = {
+        setTimeout: (...args) => globalThis.setTimeout(...args),
+        clearTimeout: id => globalThis.clearTimeout(id),
+        requestAnimationFrame: fn => globalThis.setTimeout(fn, 0),
+        cancelAnimationFrame: id => globalThis.clearTimeout(id),
+      };
       const Settings = Page(async path => path === "/aegis/proxy.js" ? proxy : {},
-        { getString: () => lang }, { AegisI18n: { setLocale() {}, translate() {}, t: x => x } });
+        { getString: () => lang },
+        { AegisI18n: { setLocale() {}, translate() {}, t: x => x } },
+        fakeWindow);
       const elements = { "proxy-root": root, "feature-content": root.parentElement,
         "load-retry": {}, "load-message": {} };
       const settings = new Settings();
