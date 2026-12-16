@@ -103,7 +103,7 @@ class AccessProxyingURLLoaderFactory : public network::mojom::URLLoaderFactory {
       const AccessProxyingURLLoaderFactory&) = delete;
   ~AccessProxyingURLLoaderFactory() override;
 
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   static void PrepareWebSocketAccessRoute(
       content::RenderProcessHost& process,
       content::RenderFrameHost* creator_frame,

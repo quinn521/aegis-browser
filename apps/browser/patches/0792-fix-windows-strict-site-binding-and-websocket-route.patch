@@ -1,0 +1,638 @@
+From a1700469b65f9036a633562d0ee2225220d3f94f Mon Sep 17 00:00:00 2001
+From: Quinn <coderquinn@gmail.com>
+Date: Wed, 16 Dec 2026 18:10:00 +0800
+Subject: [PATCH] Fix Windows strict-site binding helper and WebSocket route
+ preparation
+
+Define MakeStrictSiteBindingDict under IS_MAC || IS_WIN to match its
+SetFixedHttpsProxyForSite caller on Windows, and enable
+PrepareWebSocketAccessRoute on Windows so DEV/Alpha strict fixed-HTTPS
+site-proxy handshakes succeed instead of being rejected with a null
+route after 0783.
+
+Keep Mac-only test-profile, managed account proxy group, and listener
+auth-fault hooks guarded by IS_MAC. On Windows, strict WebSocket routes
+admit only fixed-https: endpoints on permitted DEV/Alpha builds and
+owner channels, preserving document identity, control-pipe revocation,
+and fail-closed behavior with no direct bypass.
+---
+ .../access_proxying_url_loader_factory.cc     |  64 +++--
+ .../access_proxying_url_loader_factory.h      |   2 +-
+ ...proxying_url_loader_factory_browsertest.cc | 255 +++++++++++++++++-
+ .../access_site_proxy_bubble_controller.cc    |   2 +-
+ .../access_site_proxy_product_unittest.cc     |  37 ++-
+ .../browser/chrome_content_browser_client.cc  |   2 +-
+ 6 files changed, 328 insertions(+), 34 deletions(-)
+
+diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
+index e7635a16d8b65d0ed09c13ded795e068738b8527..62741c46862aaa1a5fd7fcda80331bf0e0a929e5 100644
+--- a/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
++++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory.cc
+@@ -360,7 +360,7 @@ class PendingDocumentFactory : public content::WebContentsObserver {
+   CompletionCallback on_complete_;
+ };
+ 
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+ class AccessWebSocketPreparation;
+ #endif
+ 
+@@ -370,7 +370,7 @@ class BrowserContextData : public base::SupportsUserData::Data {
+   BrowserContextData& operator=(const BrowserContextData&) = delete;
+   ~BrowserContextData() override;
+ 
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+   static bool ReserveWebSocketPreparation(
+       Profile* profile,
+       scoped_refptr<AccessWebSocketPreparation> preparation);
+@@ -646,7 +646,7 @@ class BrowserContextData : public base::SupportsUserData::Data {
+   std::set<std::unique_ptr<AccessProxyingURLLoaderFactory>, base::UniquePtrComparator> proxies_;
+   std::map<uint64_t, std::unique_ptr<PendingDocumentFactory>> pending_documents_;
+   uint64_t next_pending_id_ = 0;
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+   static constexpr size_t kMaxPendingWebSocketPreparations = 128;
+   size_t pending_websocket_context_binds_ = 0;
+   std::map<const AccessWebSocketPreparation*,
+@@ -866,12 +866,40 @@ void AccessProxyingURLLoaderFactory::BindPrivateFactoryForTesting(
+ }
+ #endif
+ 
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+ namespace {
+ 
+ using SocketRouteCallback =
+     base::OnceCallback<void(int, network::mojom::AegisAccessWebSocketRoutePtr)>;
+ 
++bool IsValidStrictWebSocketGroup(const aegis_access::OwnershipKey& owner,
++                                 const std::string& group) {
++  if (group.starts_with("fixed-https:") &&
++      CanUseFixedHttpsProxyForCurrentBuild() &&
++      aegis_access::ChannelAllowsFixedHttpsProxy(owner.channel)) {
++    return true;
++  }
++#if BUILDFLAG(IS_MAC)
++  return AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
++#else
++  return false;
++#endif
++}
++
++bool RequiresWebSocketLocalCore(const aegis_access::OwnershipKey& owner,
++                                const std::string& group) {
++  if (group == AccessSiteProxyBubbleController::LocalProxyGroup(owner) ||
++      group.starts_with("fixed-https:")) {
++    return true;
++  }
++#if BUILDFLAG(IS_MAC)
++  return group == aegis_access::kAccountManagedProxyGroupId ||
++         AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
++#else
++  return false;
++#endif
++}
++
+ class AccessWebSocketTermination final
+     : public aegis_access::RequestTerminationHandle {
+  public:
+@@ -1074,11 +1102,6 @@ class AccessWebSocketPreparation
+       return;
+     }
+ 
+-    const auto is_valid_strict_group = [](const std::string& group) {
+-      return (group.starts_with("fixed-https:") &&
+-              CanUseFixedHttpsProxyForCurrentBuild()) ||
+-             AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
+-    };
+     const auto match =
+         MatchPagePolicy(profile_.get(), *canonical.context, *policy,
+                         required_source);
+@@ -1086,16 +1109,14 @@ class AccessWebSocketPreparation
+     if (disposition == MatchedPolicyDisposition::kBlock ||
+         (!required_source.is_empty() &&
+          (disposition != MatchedPolicyDisposition::kProxy ||
+-          !is_valid_strict_group(match.effective_proxy_group_id)))) {
++          !IsValidStrictWebSocketGroup(metadata_.owner,
++                                       match.effective_proxy_group_id)))) {
+       Finish(net::ERR_BLOCKED_BY_CLIENT);
+       return;
+     }
+     const auto& group = match.effective_proxy_group_id;
+     if (disposition == MatchedPolicyDisposition::kProxy &&
+-        (group == AccessSiteProxyBubbleController::LocalProxyGroup(metadata_.owner) ||
+-         group == aegis_access::kAccountManagedProxyGroupId ||
+-         AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group) ||
+-         group.starts_with("fixed-https:"))) {
++        RequiresWebSocketLocalCore(metadata_.owner, group)) {
+       auto* controller =
+           AccessSiteProxyBubbleController::GetOrCreate(profile_.get());
+       if (!controller) {
+@@ -1176,11 +1197,6 @@ class AccessWebSocketPreparation
+       return;
+     }
+ 
+-    const auto is_valid_strict_group = [](const std::string& group) {
+-      return (group.starts_with("fixed-https:") &&
+-              CanUseFixedHttpsProxyForCurrentBuild()) ||
+-             AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
+-    };
+     const auto match =
+         MatchPagePolicy(profile_.get(), *canonical.context, *policy,
+                         required_source);
+@@ -1188,7 +1204,8 @@ class AccessWebSocketPreparation
+     if (disposition == MatchedPolicyDisposition::kBlock ||
+         (!required_source.is_empty() &&
+          (disposition != MatchedPolicyDisposition::kProxy ||
+-          !is_valid_strict_group(match.effective_proxy_group_id)))) {
++          !IsValidStrictWebSocketGroup(metadata_.owner,
++                                       match.effective_proxy_group_id)))) {
+       Finish(net::ERR_BLOCKED_BY_CLIENT);
+       return;
+     }
+@@ -1202,7 +1219,10 @@ class AccessWebSocketPreparation
+           metadata_.owner, match.effective_proxy_group_id,
+           canonical.context->exact_host());
+       if (!selected.generations || !endpoint ||
+-          endpoint->generations != *selected.generations) {
++          endpoint->generations != *selected.generations ||
++          (match.effective_proxy_group_id.starts_with("fixed-https:") &&
++           endpoint->transport !=
++               aegis_access::RegisteredProxyTransport::kHttps)) {
+         Finish(net::ERR_PROXY_CONNECTION_FAILED);
+         return;
+       }
+@@ -1279,6 +1299,7 @@ class AccessWebSocketPreparation
+     if (!profile)
+       return;
+     BrowserContextData::ConfirmWebSocketClose(profile.get(), record.request_id);
++#if BUILDFLAG(IS_MAC)
+     if (!registration.empty() &&
+         reason == network::mojom::kAegisAccessWebSocketListenerAuthFault) {
+       if (auto* controller = AccessSiteProxyBubbleController::Get(profile.get())) {
+@@ -1286,6 +1307,7 @@ class AccessWebSocketPreparation
+             record.owner, record.generations, registration);
+       }
+     }
++#endif
+     CompleteOwnership(profile, record);
+   }
+ 
+diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory.h b/chrome/browser/aegis/access/access_proxying_url_loader_factory.h
+index fc50b0dc76644c9c30e47f6a224ed413987ac8b1..b0c6c2c05a8bd2c4db2d30e7906bbf9c6a9a0378 100644
+--- a/chrome/browser/aegis/access/access_proxying_url_loader_factory.h
++++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory.h
+@@ -103,7 +103,7 @@ class AccessProxyingURLLoaderFactory : public network::mojom::URLLoaderFactory {
+       const AccessProxyingURLLoaderFactory&) = delete;
+   ~AccessProxyingURLLoaderFactory() override;
+ 
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+   static void PrepareWebSocketAccessRoute(
+       content::RenderProcessHost& process,
+       content::RenderFrameHost* creator_frame,
+diff --git a/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc b/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
+index 542f19f197f1a008e8fab8d33f1f3b7463d9cabc..043d71abc93a53705fdabdb6377512f7d39fa50d 100644
+--- a/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
++++ b/chrome/browser/aegis/access/access_proxying_url_loader_factory_browsertest.cc
+@@ -25,6 +25,7 @@
+ #include "base/run_loop.h"
+ #include "base/synchronization/lock.h"
+ #include "base/unguessable_token.h"
++#include "base/values.h"
+ #include "base/test/bind.h"
+ #include "base/test/run_until.h"
+ #include "base/test/scoped_feature_list.h"
+@@ -76,6 +77,7 @@
+ #include "components/aegis_access/access_proxy_selection_generation_state.h"
+ #include "components/aegis_access/request_policy_context.h"
+ #include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/navigation_handle.h"
+ #include "content/public/browser/render_frame_host.h"
+@@ -790,15 +792,16 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
+ 
+   bool FetchTarget() { return Fetch(target_url()); }
+ 
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+   GURL WebSocketTarget() const {
+     return net::test_server::GetWebSocketURL(
+         target_origin_, kTargetHost, "/echo-with-no-extension");
+   }
+ 
+-  std::string ConnectWebSocket(const GURL& url) {
++  std::string ConnectWebSocketInFrame(content::RenderFrameHost* frame,
++                                      const GURL& url) {
+     return content::EvalJs(
+-               web_contents(),
++               frame,
+                content::JsReplace(R"(
+           new Promise(resolve => {
+             const socket = new WebSocket($1);
+@@ -817,6 +820,10 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
+                                   url))
+         .ExtractString();
+   }
++
++  std::string ConnectWebSocket(const GURL& url) {
++    return ConnectWebSocketInFrame(web_contents()->GetPrimaryMainFrame(), url);
++  }
+ #endif
+ 
+   int FetchWithFactory(network::mojom::URLLoaderFactory* factory,
+@@ -1469,7 +1476,7 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
+   std::optional<aegis_access::OwnershipKey> owner_;
+ };
+ 
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+ // 两个独立 HTTPS 接收端使用同一域名和端口。浏览器的普通解析指向
+ // ::1，受控 HTTP CONNECT 节点只转发到 127.0.0.1。断开节点时，两台
+ // HTTPS 接收端继续运行，普通标签页可立即对同一资源做正对照。
+@@ -1589,6 +1596,7 @@ class AccessStrictSiteProxyBrowserTest
+     }
+   }
+ 
++#if BUILDFLAG(IS_MAC)
+   void CheckFetch(content::RenderFrameHost* page,
+                   const std::string& path,
+                   const std::string& expected,
+@@ -1605,6 +1613,7 @@ class AccessStrictSiteProxyBrowserTest
+     EXPECT_EQ(node_paths_[path], node_hits) << path;
+     EXPECT_EQ(ordinary_paths_[path], ordinary_hits) << path;
+   }
++#endif
+ 
+   void OpenOrdinaryPage() {
+     ASSERT_TRUE(ui_test_utils::NavigateToURL(
+@@ -1625,6 +1634,241 @@ class AccessStrictSiteProxyBrowserTest
+   raw_ptr<content::RenderFrameHost> regular_page_ = nullptr;
+ };
+ 
++IN_PROC_BROWSER_TEST_F(
++    AccessStrictSiteProxyBrowserTest,
++    StrictFixedHttpsWebSocketRoutesThroughPinnedNodeAndFailsClosed) {
++  ordinary_connections_ =
++      std::make_unique<net::test_server::ConnectionTracker>(&ordinary_);
++  net::test_server::InstallDefaultWebSocketHandlers(&via_node_);
++  net::test_server::InstallDefaultWebSocketHandlers(&ordinary_);
++  ASSERT_NO_FATAL_FAILURE(StartReceivers());
++  ASSERT_NO_FATAL_FAILURE(StartNode());
++  ASSERT_NO_FATAL_FAILURE(InstallPin());
++  ASSERT_NO_FATAL_FAILURE(OpenOrdinaryPage());
++
++  const GURL protected_url = via_node_.GetURL(kProtected, "/page");
++  auto* protected_page = ui_test_utils::NavigateToURLWithDisposition(
++      browser(), protected_url, WindowOpenDisposition::kNewForegroundTab,
++      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP);
++  ASSERT_TRUE(protected_page);
++  ASSERT_EQ(content::EvalJs(protected_page, "document.title"), "node");
++
++  const GURL ws_url = net::test_server::GetWebSocketURL(
++      via_node_, kCdn, "/echo-with-no-extension");
++  auto cdn_connects = [&] {
++    base::AutoLock lock(lock_);
++    return connects_[kCdn];
++  };
++  auto prepare = [&](content::RenderFrameHost* frame, const GURL& url) {
++    mojo::MessagePipe pipe;
++    const auto handshake_pipe = pipe.handle0.get();
++    base::test::TestFuture<int, network::mojom::AegisAccessWebSocketRoutePtr>
++        prepared;
++    AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
++        *frame->GetProcess(), frame, url, handshake_pipe,
++        prepared.GetCallback());
++    EXPECT_TRUE(prepared.Wait());
++    return prepared.Take();
++  };
++
++  const int connects_before = cdn_connects();
++  const size_t ordinary_before =
++      ordinary_connections_->GetAcceptedSocketCount();
++  EXPECT_EQ(ConnectWebSocketInFrame(protected_page, ws_url), "native echo");
++  EXPECT_GT(cdn_connects(), connects_before);
++  EXPECT_EQ(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
++
++  {
++    auto [error, route] = prepare(protected_page, ws_url);
++    EXPECT_EQ(error, net::OK);
++    ASSERT_TRUE(route);
++    ASSERT_TRUE(route->binding);
++    ASSERT_TRUE(route->envelope);
++    EXPECT_EQ(route->binding->attribution,
++              network::mojom::AegisAccessAttribution::kDocument);
++    EXPECT_FALSE(route->binding->document_token.empty());
++    EXPECT_EQ(route->binding->top_frame_site, GURL("https://a.test/"));
++    EXPECT_EQ(route->envelope->required_proxy_source,
++              url::Origin::Create(protected_url).GetURL());
++    EXPECT_FALSE(route->envelope->registration_id.empty());
++    EXPECT_TRUE(route->control.is_valid());
++    route.reset();
++    base::RunLoop().RunUntilIdle();
++  }
++
++  // Disallowed channel (Beta/Release/official) must fail closed without bypass.
++  {
++    ScopedDisallowFixedHttpsProxyForTesting denied;
++    auto [error, route] = prepare(protected_page, ws_url);
++    EXPECT_EQ(error, net::ERR_BLOCKED_BY_CLIENT);
++    EXPECT_FALSE(route);
++    EXPECT_EQ(ConnectWebSocketInFrame(protected_page, ws_url), "error");
++    EXPECT_EQ(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
++  }
++
++  Profile* profile = browser()->GetProfile();
++  const base::DictValue original_binding =
++      profile->GetPrefs()
++          ->GetDict(aegis::prefs::kStrictSiteProxyNodes)
++          .FindDict(kProtected)
++          ->Clone();
++  const std::string group = *original_binding.FindString("group");
++  const std::string original_endpoint =
++      *profile->GetPrefs()
++           ->GetDict(aegis::prefs::kStrictHttpsProxyEndpoints)
++           .FindString(group);
++
++  // Incompatible strict binding metadata must fail closed without bypass.
++  {
++    ScopedDictPrefUpdate pins(profile->GetPrefs(),
++                              aegis::prefs::kStrictSiteProxyNodes);
++    pins->Set(kProtected,
++              base::DictValue()
++                  .Set("group", group)
++                  .Set("contract_version", 2)
++                  .Set("core_id", aegis_access::kDefaultSiteBindingCoreId));
++  }
++  {
++    auto [error, route] = prepare(protected_page, ws_url);
++    EXPECT_EQ(error, net::ERR_BLOCKED_BY_CLIENT);
++    EXPECT_FALSE(route);
++    EXPECT_EQ(ConnectWebSocketInFrame(protected_page, ws_url), "error");
++    EXPECT_EQ(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
++  }
++
++#if BUILDFLAG(IS_WIN)
++  // Non-fixed-HTTPS strict binding groups are never admitted on Windows.
++  {
++    ScopedDictPrefUpdate pins(profile->GetPrefs(),
++                              aegis::prefs::kStrictSiteProxyNodes);
++    pins->Set(
++        kProtected,
++        base::DictValue()
++            .Set("group", "internal-test-profile:node-1")
++            .Set("contract_version",
++                 static_cast<int>(
++                     aegis_access::kCurrentSiteBindingContractVersion))
++            .Set("core_id", aegis_access::kDefaultSiteBindingCoreId));
++  }
++  {
++    auto [error, route] = prepare(protected_page, ws_url);
++    EXPECT_EQ(error, net::ERR_BLOCKED_BY_CLIENT);
++    EXPECT_FALSE(route);
++    EXPECT_EQ(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
++  }
++#endif
++
++  // Restore the pin, then remove the saved HTTPS endpoint record.
++  {
++    ScopedDictPrefUpdate pins(profile->GetPrefs(),
++                              aegis::prefs::kStrictSiteProxyNodes);
++    pins->Set(kProtected, original_binding.Clone());
++    ScopedDictPrefUpdate endpoints(profile->GetPrefs(),
++                                   aegis::prefs::kStrictHttpsProxyEndpoints);
++    endpoints->Remove(group);
++  }
++  {
++    auto [error, route] = prepare(protected_page, ws_url);
++    EXPECT_EQ(error, net::ERR_PROXY_CONNECTION_FAILED);
++    EXPECT_FALSE(route);
++    EXPECT_EQ(ConnectWebSocketInFrame(protected_page, ws_url), "error");
++    EXPECT_EQ(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
++  }
++  {
++    ScopedDictPrefUpdate endpoints(profile->GetPrefs(),
++                                   aegis::prefs::kStrictHttpsProxyEndpoints);
++    endpoints->Set(group, original_endpoint);
++  }
++
++  // Stopping the pinned HTTPS node must block the strict tab while preserving
++  // the unpinned sibling tab.
++  ASSERT_TRUE(tunnel_->ShutdownAndWaitUntilComplete());
++  auto stopped_node = std::move(tunnel_);
++  EXPECT_EQ(ConnectWebSocketInFrame(protected_page, ws_url), "error");
++  EXPECT_EQ(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
++  EXPECT_EQ(ConnectWebSocketInFrame(regular_page_, ws_url), "native echo");
++  EXPECT_GT(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
++}
++
++IN_PROC_BROWSER_TEST_F(AccessStrictSiteProxyBrowserTest,
++                       StrictFixedHttpsWebSocketClosesOnBarrierAndStaleDocument) {
++  ordinary_connections_ =
++      std::make_unique<net::test_server::ConnectionTracker>(&ordinary_);
++  net::test_server::InstallDefaultWebSocketHandlers(&via_node_);
++  net::test_server::InstallDefaultWebSocketHandlers(&ordinary_);
++  ASSERT_NO_FATAL_FAILURE(StartReceivers());
++  ASSERT_NO_FATAL_FAILURE(StartNode());
++  ASSERT_NO_FATAL_FAILURE(InstallPin());
++
++  auto* protected_page = ui_test_utils::NavigateToURLWithDisposition(
++      browser(), via_node_.GetURL(kProtected, "/page"),
++      WindowOpenDisposition::kNewForegroundTab,
++      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP);
++  ASSERT_TRUE(protected_page);
++  ASSERT_EQ(web_contents()->GetPrimaryMainFrame(), protected_page);
++  ASSERT_EQ(content::EvalJs(protected_page, "document.title"), "node");
++
++  const GURL ws_url = net::test_server::GetWebSocketURL(
++      via_node_, kCdn, "/echo-with-no-extension");
++  ASSERT_EQ(content::EvalJs(protected_page, content::JsReplace(R"(
++    new Promise(resolve => {
++      const socket = new WebSocket($1);
++      window.accessSocket = socket;
++      window.accessSocketClosed = new Promise(done => {
++        socket.onclose = () => done(true);
++      });
++      socket.onopen = () => resolve("open");
++      socket.onerror = () => resolve("error");
++    });
++  )", ws_url)), "open");
++
++  Profile* profile = browser()->GetProfile();
++  auto* dispatch = AccessRequestDispatchState::Get(profile);
++  ASSERT_TRUE(dispatch);
++  aegis_access::RequestCancellationSelector selector;
++  BuildCancellationSelector(ws_url, &selector);
++  const aegis_access::RequestDispatchBarrier barrier{
++      "strict-fixed-https-websocket", 1, selector};
++  const auto result = dispatch->InstallBlockBarrierAndCancelMatching(barrier);
++  EXPECT_EQ(result.barrier_status,
++            aegis_access::RequestDispatchBarrierStatus::kOk);
++  EXPECT_EQ(result.matched_requests, 1u);
++  EXPECT_EQ(content::EvalJs(protected_page, "window.accessSocketClosed"), true);
++  ASSERT_TRUE(base::test::RunUntil([&] {
++    return !dispatch->ownership().HasPendingTerminations(selector);
++  }));
++
++  const size_t ordinary_before =
++      ordinary_connections_->GetAcceptedSocketCount();
++  EXPECT_EQ(ConnectWebSocketInFrame(protected_page, ws_url), "error");
++  EXPECT_EQ(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
++
++  // Closing the initiating document while preparation is in flight must reject
++  // without issuing a route.
++  mojo::MessagePipe pipe;
++  const auto handshake_pipe = pipe.handle0.get();
++  base::test::TestFuture<int, network::mojom::AegisAccessWebSocketRoutePtr>
++      stale;
++  AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
++      *protected_page->GetProcess(), protected_page, ws_url, handshake_pipe,
++      stale.GetCallback());
++  ASSERT_EQ(AccessProxyingURLLoaderFactory::PendingWebSocketPreparationsForTesting(
++                profile),
++            1u);
++  ASSERT_GT(browser()->tab_strip_model()->count(), 1);
++  browser()->tab_strip_model()->CloseWebContentsAt(
++      browser()->tab_strip_model()->active_index(), TabCloseTypes::CLOSE_NONE);
++  ASSERT_TRUE(stale.Wait());
++  auto [error, route] = stale.Take();
++  EXPECT_EQ(error, net::ERR_NETWORK_CHANGED);
++  EXPECT_FALSE(route);
++  EXPECT_EQ(AccessProxyingURLLoaderFactory::PendingWebSocketPreparationsForTesting(
++                profile),
++            0u);
++  EXPECT_EQ(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
++}
++
++#if BUILDFLAG(IS_MAC)
+ class AccessSearchPreconnectBrowserTest : public AccessStrictSiteProxyBrowserTest {
+  protected:
+   AccessSearchPreconnectBrowserTest() {
+@@ -1863,6 +2107,7 @@ IN_PROC_BROWSER_TEST_F(AccessStrictSiteProxyBrowserTest,
+   ASSERT_NO_FATAL_FAILURE(probe(regular_page_, true));
+ }
+ #endif  // BUILDFLAG(IS_MAC)
++#endif  // BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+ 
+ // P-mac-5 browser fixture: controlled node/runtime fault must not open the
+ // origin via DIRECT; recovery restores the PROXY path; OFF returns native.
+@@ -3220,7 +3465,7 @@ IN_PROC_BROWSER_TEST_F(AccessProxyingURLLoaderFactoryBrowserTest,
+   EXPECT_EQ(origin_requests_.load(std::memory_order_relaxed), origin_before);
+ }
+ 
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+ IN_PROC_BROWSER_TEST_F(AccessProxyingURLLoaderFactoryBrowserTest,
+                        AbandonedWebSocketReleasesPreparation) {
+   auto* profile = browser()->GetProfile();
+diff --git a/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc b/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc
+index 1fda823b77ca53d3cbbb7727c61928f73a0b5157..a56d23a07ad08cf19f3eca556b004fd794bbcb00 100644
+--- a/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc
++++ b/chrome/browser/aegis/access/access_site_proxy_bubble_controller.cc
+@@ -244,7 +244,7 @@ std::string MutationStatusReadableMessage(
+       base::NumberToString(static_cast<int>(status)));
+ }
+ 
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+ base::DictValue MakeStrictSiteBindingDict(std::string_view group) {
+   return base::DictValue()
+       .Set("group", group)
+diff --git a/chrome/browser/aegis/access/access_site_proxy_product_unittest.cc b/chrome/browser/aegis/access/access_site_proxy_product_unittest.cc
+index 12f33424a58725664ce7abc93d7e7b55e51cd5aa..b2938583692e50ed7fde775be72818995181347b 100644
+--- a/chrome/browser/aegis/access/access_site_proxy_product_unittest.cc
++++ b/chrome/browser/aegis/access/access_site_proxy_product_unittest.cc
+@@ -53,6 +53,12 @@
+ #include "services/network/test/test_network_context.h"
+ #include "services/network/test/test_url_loader_client.h"
+ #include "testing/gtest/include/gtest/gtest.h"
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#include "base/values.h"
++#include "chrome/browser/aegis/access/access_strict_site_proxy_mac.h"
++#include "chrome/common/aegis/pref_names.h"  // nogncheck
++#include "components/prefs/scoped_user_pref_update.h"
++#endif
+ #if BUILDFLAG(IS_MAC)
+ #include <map>
+ 
+@@ -62,13 +68,9 @@
+ #include "base/test/simple_test_tick_clock.h"
+ #include "base/test/task_environment.h"
+ #include "base/uuid.h"
+-#include "base/values.h"
+ // 手动节点用例及其服务和测试数据均由 is_mac 分支启用。
+ #include "chrome/browser/aegis/access/access_options_service.h"  // nogncheck
+-#include "chrome/browser/aegis/access/access_strict_site_proxy_mac.h"
+-#include "chrome/common/aegis/pref_names.h"  // nogncheck
+ #include "components/aegis_access/access_test_node_test_fixture.h"  // nogncheck
+-#include "components/prefs/scoped_user_pref_update.h"
+ #endif
+ 
+ namespace aegis::access {
+@@ -586,7 +588,7 @@ class AccessSiteProxyProductTest : public testing::Test {
+   OwnershipKey owner_;
+ };
+ 
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+ namespace {
+ class AccessFixedHttpsSiteProductTest : public AccessSiteProxyProductTest {
+  protected:
+@@ -616,6 +618,17 @@ TEST_F(AccessFixedHttpsSiteProductTest, SavesExactHostAndKeepsPinAfterProxyFault
+   ASSERT_TRUE(bubble_->SetFixedHttpsProxyForSite(host, endpoint, bound.GetCallback()));
+   const auto group = StrictSiteProxyGroupForUrl(profile_.get(), site);
+   ASSERT_TRUE(group);
++  const auto* binding =
++      profile_->GetPrefs()->GetDict(aegis::prefs::kStrictSiteProxyNodes)
++          .FindDict(host.value);
++  ASSERT_TRUE(binding);
++  ASSERT_TRUE(binding->FindString("group"));
++  EXPECT_EQ(*binding->FindString("group"), *group);
++  EXPECT_EQ(binding->FindInt("contract_version"),
++            static_cast<int>(aegis_access::kCurrentSiteBindingContractVersion));
++  ASSERT_TRUE(binding->FindString("core_id"));
++  EXPECT_EQ(*binding->FindString("core_id"),
++            aegis_access::kDefaultSiteBindingCoreId);
+   EXPECT_EQ(bubble_->SavedFixedHttpsProxy(*group), endpoint);
+   EXPECT_FALSE(StrictSiteProxyGroupForUrl(profile_.get(), GURL("https://other.example.com/")));
+   ASSERT_TRUE(bound.Wait());
+@@ -746,7 +759,21 @@ TEST_F(AccessFixedHttpsSiteProductTest,
+   EXPECT_TRUE(bubble_->SetStrictSiteProxy(host, std::nullopt, {}));
+   EXPECT_FALSE(StrictSiteProxyGroupForUrl(profile_.get(), site));
+ }
++#if BUILDFLAG(IS_WIN)
++TEST_F(AccessFixedHttpsSiteProductTest,
++       RejectsNonFixedHttpsStrictSiteBindingOnWindows) {
++  const AccessSiteHost host{"app.example.com"};
++  EXPECT_FALSE(bubble_->SetStrictSiteProxy(
++      host, std::string("internal-test-profile:node-1"), {}));
++  EXPECT_FALSE(StrictSiteProxyGroupForUrl(profile_.get(),
++                                          GURL("https://app.example.com/")));
++}
++#endif
++}  // namespace
++#endif
+ 
++#if BUILDFLAG(IS_MAC)
++namespace {
+ class SavedProfileTestVault final : public AccessTestNodeVaultMac::Backend {
+  public:
+   using Rows = std::map<std::pair<std::string, std::string>, std::string>;
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index b87682b022d96b2a8b93b27bc4143920f26e451c..4de1bf8fbccd8440ad7f19790234402c1fc711b6 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -7376,7 +7376,7 @@ void ChromeContentBrowserClient::PrepareWebSocketAccessRoute(
+     const GURL& url,
+     mojo::MessagePipeHandle handshake_pipe,
+     WebSocketAccessRouteCallback callback) {
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+   aegis::access::AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
+       process, creator_frame, url, handshake_pipe, std::move(callback));
+ #else
+-- 
+2.54.0 (Apple Git-157)
+

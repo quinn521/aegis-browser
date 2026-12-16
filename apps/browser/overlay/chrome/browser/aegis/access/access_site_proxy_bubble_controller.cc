@@ -244,7 +244,7 @@ std::string MutationStatusReadableMessage(
       base::NumberToString(static_cast<int>(status)));
 }
 
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 base::DictValue MakeStrictSiteBindingDict(std::string_view group) {
   return base::DictValue()
       .Set("group", group)

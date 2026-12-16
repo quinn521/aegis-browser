@@ -25,6 +25,7 @@
 #include "base/run_loop.h"
 #include "base/synchronization/lock.h"
 #include "base/unguessable_token.h"
+#include "base/values.h"
 #include "base/test/bind.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
@@ -76,6 +77,7 @@
 #include "components/aegis_access/access_proxy_selection_generation_state.h"
 #include "components/aegis_access/request_policy_context.h"
 #include "components/prefs/pref_service.h"
+#include "components/prefs/scoped_user_pref_update.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_frame_host.h"
@@ -790,15 +792,16 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
 
   bool FetchTarget() { return Fetch(target_url()); }
 
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   GURL WebSocketTarget() const {
     return net::test_server::GetWebSocketURL(
         target_origin_, kTargetHost, "/echo-with-no-extension");
   }
 
-  std::string ConnectWebSocket(const GURL& url) {
+  std::string ConnectWebSocketInFrame(content::RenderFrameHost* frame,
+                                      const GURL& url) {
     return content::EvalJs(
-               web_contents(),
+               frame,
                content::JsReplace(R"(
           new Promise(resolve => {
             const socket = new WebSocket($1);
@@ -816,6 +819,10 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
         )",
                                   url))
         .ExtractString();
+  }
+
+  std::string ConnectWebSocket(const GURL& url) {
+    return ConnectWebSocketInFrame(web_contents()->GetPrimaryMainFrame(), url);
   }
 #endif
 
@@ -1469,7 +1476,7 @@ class AccessProxyingURLLoaderFactoryBrowserTest : public InProcessBrowserTest {
   std::optional<aegis_access::OwnershipKey> owner_;
 };
 
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 // 两个独立 HTTPS 接收端使用同一域名和端口。浏览器的普通解析指向
 // ::1，受控 HTTP CONNECT 节点只转发到 127.0.0.1。断开节点时，两台
 // HTTPS 接收端继续运行，普通标签页可立即对同一资源做正对照。
@@ -1589,6 +1596,7 @@ class AccessStrictSiteProxyBrowserTest
     }
   }
 
+#if BUILDFLAG(IS_MAC)
   void CheckFetch(content::RenderFrameHost* page,
                   const std::string& path,
                   const std::string& expected,
@@ -1605,6 +1613,7 @@ class AccessStrictSiteProxyBrowserTest
     EXPECT_EQ(node_paths_[path], node_hits) << path;
     EXPECT_EQ(ordinary_paths_[path], ordinary_hits) << path;
   }
+#endif
 
   void OpenOrdinaryPage() {
     ASSERT_TRUE(ui_test_utils::NavigateToURL(
@@ -1625,6 +1634,241 @@ class AccessStrictSiteProxyBrowserTest
   raw_ptr<content::RenderFrameHost> regular_page_ = nullptr;
 };
 
+IN_PROC_BROWSER_TEST_F(
+    AccessStrictSiteProxyBrowserTest,
+    StrictFixedHttpsWebSocketRoutesThroughPinnedNodeAndFailsClosed) {
+  ordinary_connections_ =
+      std::make_unique<net::test_server::ConnectionTracker>(&ordinary_);
+  net::test_server::InstallDefaultWebSocketHandlers(&via_node_);
+  net::test_server::InstallDefaultWebSocketHandlers(&ordinary_);
+  ASSERT_NO_FATAL_FAILURE(StartReceivers());
+  ASSERT_NO_FATAL_FAILURE(StartNode());
+  ASSERT_NO_FATAL_FAILURE(InstallPin());
+  ASSERT_NO_FATAL_FAILURE(OpenOrdinaryPage());
+
+  const GURL protected_url = via_node_.GetURL(kProtected, "/page");
+  auto* protected_page = ui_test_utils::NavigateToURLWithDisposition(
+      browser(), protected_url, WindowOpenDisposition::kNewForegroundTab,
+      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP);
+  ASSERT_TRUE(protected_page);
+  ASSERT_EQ(content::EvalJs(protected_page, "document.title"), "node");
+
+  const GURL ws_url = net::test_server::GetWebSocketURL(
+      via_node_, kCdn, "/echo-with-no-extension");
+  auto cdn_connects = [&] {
+    base::AutoLock lock(lock_);
+    return connects_[kCdn];
+  };
+  auto prepare = [&](content::RenderFrameHost* frame, const GURL& url) {
+    mojo::MessagePipe pipe;
+    const auto handshake_pipe = pipe.handle0.get();
+    base::test::TestFuture<int, network::mojom::AegisAccessWebSocketRoutePtr>
+        prepared;
+    AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
+        *frame->GetProcess(), frame, url, handshake_pipe,
+        prepared.GetCallback());
+    EXPECT_TRUE(prepared.Wait());
+    return prepared.Take();
+  };
+
+  const int connects_before = cdn_connects();
+  const size_t ordinary_before =
+      ordinary_connections_->GetAcceptedSocketCount();
+  EXPECT_EQ(ConnectWebSocketInFrame(protected_page, ws_url), "native echo");
+  EXPECT_GT(cdn_connects(), connects_before);
+  EXPECT_EQ(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
+
+  {
+    auto [error, route] = prepare(protected_page, ws_url);
+    EXPECT_EQ(error, net::OK);
+    ASSERT_TRUE(route);
+    ASSERT_TRUE(route->binding);
+    ASSERT_TRUE(route->envelope);
+    EXPECT_EQ(route->binding->attribution,
+              network::mojom::AegisAccessAttribution::kDocument);
+    EXPECT_FALSE(route->binding->document_token.empty());
+    EXPECT_EQ(route->binding->top_frame_site, GURL("https://a.test/"));
+    EXPECT_EQ(route->envelope->required_proxy_source,
+              url::Origin::Create(protected_url).GetURL());
+    EXPECT_FALSE(route->envelope->registration_id.empty());
+    EXPECT_TRUE(route->control.is_valid());
+    route.reset();
+    base::RunLoop().RunUntilIdle();
+  }
+
+  // Disallowed channel (Beta/Release/official) must fail closed without bypass.
+  {
+    ScopedDisallowFixedHttpsProxyForTesting denied;
+    auto [error, route] = prepare(protected_page, ws_url);
+    EXPECT_EQ(error, net::ERR_BLOCKED_BY_CLIENT);
+    EXPECT_FALSE(route);
+    EXPECT_EQ(ConnectWebSocketInFrame(protected_page, ws_url), "error");
+    EXPECT_EQ(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
+  }
+
+  Profile* profile = browser()->GetProfile();
+  const base::DictValue original_binding =
+      profile->GetPrefs()
+          ->GetDict(aegis::prefs::kStrictSiteProxyNodes)
+          .FindDict(kProtected)
+          ->Clone();
+  const std::string group = *original_binding.FindString("group");
+  const std::string original_endpoint =
+      *profile->GetPrefs()
+           ->GetDict(aegis::prefs::kStrictHttpsProxyEndpoints)
+           .FindString(group);
+
+  // Incompatible strict binding metadata must fail closed without bypass.
+  {
+    ScopedDictPrefUpdate pins(profile->GetPrefs(),
+                              aegis::prefs::kStrictSiteProxyNodes);
+    pins->Set(kProtected,
+              base::DictValue()
+                  .Set("group", group)
+                  .Set("contract_version", 2)
+                  .Set("core_id", aegis_access::kDefaultSiteBindingCoreId));
+  }
+  {
+    auto [error, route] = prepare(protected_page, ws_url);
+    EXPECT_EQ(error, net::ERR_BLOCKED_BY_CLIENT);
+    EXPECT_FALSE(route);
+    EXPECT_EQ(ConnectWebSocketInFrame(protected_page, ws_url), "error");
+    EXPECT_EQ(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
+  }
+
+#if BUILDFLAG(IS_WIN)
+  // Non-fixed-HTTPS strict binding groups are never admitted on Windows.
+  {
+    ScopedDictPrefUpdate pins(profile->GetPrefs(),
+                              aegis::prefs::kStrictSiteProxyNodes);
+    pins->Set(
+        kProtected,
+        base::DictValue()
+            .Set("group", "internal-test-profile:node-1")
+            .Set("contract_version",
+                 static_cast<int>(
+                     aegis_access::kCurrentSiteBindingContractVersion))
+            .Set("core_id", aegis_access::kDefaultSiteBindingCoreId));
+  }
+  {
+    auto [error, route] = prepare(protected_page, ws_url);
+    EXPECT_EQ(error, net::ERR_BLOCKED_BY_CLIENT);
+    EXPECT_FALSE(route);
+    EXPECT_EQ(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
+  }
+#endif
+
+  // Restore the pin, then remove the saved HTTPS endpoint record.
+  {
+    ScopedDictPrefUpdate pins(profile->GetPrefs(),
+                              aegis::prefs::kStrictSiteProxyNodes);
+    pins->Set(kProtected, original_binding.Clone());
+    ScopedDictPrefUpdate endpoints(profile->GetPrefs(),
+                                   aegis::prefs::kStrictHttpsProxyEndpoints);
+    endpoints->Remove(group);
+  }
+  {
+    auto [error, route] = prepare(protected_page, ws_url);
+    EXPECT_EQ(error, net::ERR_PROXY_CONNECTION_FAILED);
+    EXPECT_FALSE(route);
+    EXPECT_EQ(ConnectWebSocketInFrame(protected_page, ws_url), "error");
+    EXPECT_EQ(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
+  }
+  {
+    ScopedDictPrefUpdate endpoints(profile->GetPrefs(),
+                                   aegis::prefs::kStrictHttpsProxyEndpoints);
+    endpoints->Set(group, original_endpoint);
+  }
+
+  // Stopping the pinned HTTPS node must block the strict tab while preserving
+  // the unpinned sibling tab.
+  ASSERT_TRUE(tunnel_->ShutdownAndWaitUntilComplete());
+  auto stopped_node = std::move(tunnel_);
+  EXPECT_EQ(ConnectWebSocketInFrame(protected_page, ws_url), "error");
+  EXPECT_EQ(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
+  EXPECT_EQ(ConnectWebSocketInFrame(regular_page_, ws_url), "native echo");
+  EXPECT_GT(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
+}
+
+IN_PROC_BROWSER_TEST_F(AccessStrictSiteProxyBrowserTest,
+                       StrictFixedHttpsWebSocketClosesOnBarrierAndStaleDocument) {
+  ordinary_connections_ =
+      std::make_unique<net::test_server::ConnectionTracker>(&ordinary_);
+  net::test_server::InstallDefaultWebSocketHandlers(&via_node_);
+  net::test_server::InstallDefaultWebSocketHandlers(&ordinary_);
+  ASSERT_NO_FATAL_FAILURE(StartReceivers());
+  ASSERT_NO_FATAL_FAILURE(StartNode());
+  ASSERT_NO_FATAL_FAILURE(InstallPin());
+
+  auto* protected_page = ui_test_utils::NavigateToURLWithDisposition(
+      browser(), via_node_.GetURL(kProtected, "/page"),
+      WindowOpenDisposition::kNewForegroundTab,
+      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP);
+  ASSERT_TRUE(protected_page);
+  ASSERT_EQ(web_contents()->GetPrimaryMainFrame(), protected_page);
+  ASSERT_EQ(content::EvalJs(protected_page, "document.title"), "node");
+
+  const GURL ws_url = net::test_server::GetWebSocketURL(
+      via_node_, kCdn, "/echo-with-no-extension");
+  ASSERT_EQ(content::EvalJs(protected_page, content::JsReplace(R"(
+    new Promise(resolve => {
+      const socket = new WebSocket($1);
+      window.accessSocket = socket;
+      window.accessSocketClosed = new Promise(done => {
+        socket.onclose = () => done(true);
+      });
+      socket.onopen = () => resolve("open");
+      socket.onerror = () => resolve("error");
+    });
+  )", ws_url)), "open");
+
+  Profile* profile = browser()->GetProfile();
+  auto* dispatch = AccessRequestDispatchState::Get(profile);
+  ASSERT_TRUE(dispatch);
+  aegis_access::RequestCancellationSelector selector;
+  BuildCancellationSelector(ws_url, &selector);
+  const aegis_access::RequestDispatchBarrier barrier{
+      "strict-fixed-https-websocket", 1, selector};
+  const auto result = dispatch->InstallBlockBarrierAndCancelMatching(barrier);
+  EXPECT_EQ(result.barrier_status,
+            aegis_access::RequestDispatchBarrierStatus::kOk);
+  EXPECT_EQ(result.matched_requests, 1u);
+  EXPECT_EQ(content::EvalJs(protected_page, "window.accessSocketClosed"), true);
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return !dispatch->ownership().HasPendingTerminations(selector);
+  }));
+
+  const size_t ordinary_before =
+      ordinary_connections_->GetAcceptedSocketCount();
+  EXPECT_EQ(ConnectWebSocketInFrame(protected_page, ws_url), "error");
+  EXPECT_EQ(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
+
+  // Closing the initiating document while preparation is in flight must reject
+  // without issuing a route.
+  mojo::MessagePipe pipe;
+  const auto handshake_pipe = pipe.handle0.get();
+  base::test::TestFuture<int, network::mojom::AegisAccessWebSocketRoutePtr>
+      stale;
+  AccessProxyingURLLoaderFactory::PrepareWebSocketAccessRoute(
+      *protected_page->GetProcess(), protected_page, ws_url, handshake_pipe,
+      stale.GetCallback());
+  ASSERT_EQ(AccessProxyingURLLoaderFactory::PendingWebSocketPreparationsForTesting(
+                profile),
+            1u);
+  ASSERT_GT(browser()->tab_strip_model()->count(), 1);
+  browser()->tab_strip_model()->CloseWebContentsAt(
+      browser()->tab_strip_model()->active_index(), TabCloseTypes::CLOSE_NONE);
+  ASSERT_TRUE(stale.Wait());
+  auto [error, route] = stale.Take();
+  EXPECT_EQ(error, net::ERR_NETWORK_CHANGED);
+  EXPECT_FALSE(route);
+  EXPECT_EQ(AccessProxyingURLLoaderFactory::PendingWebSocketPreparationsForTesting(
+                profile),
+            0u);
+  EXPECT_EQ(ordinary_connections_->GetAcceptedSocketCount(), ordinary_before);
+}
+
+#if BUILDFLAG(IS_MAC)
 class AccessSearchPreconnectBrowserTest : public AccessStrictSiteProxyBrowserTest {
  protected:
   AccessSearchPreconnectBrowserTest() {
@@ -1863,6 +2107,7 @@ IN_PROC_BROWSER_TEST_F(AccessStrictSiteProxyBrowserTest,
   ASSERT_NO_FATAL_FAILURE(probe(regular_page_, true));
 }
 #endif  // BUILDFLAG(IS_MAC)
+#endif  // BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 
 // P-mac-5 browser fixture: controlled node/runtime fault must not open the
 // origin via DIRECT; recovery restores the PROXY path; OFF returns native.
@@ -3220,7 +3465,7 @@ IN_PROC_BROWSER_TEST_F(AccessProxyingURLLoaderFactoryBrowserTest,
   EXPECT_EQ(origin_requests_.load(std::memory_order_relaxed), origin_before);
 }
 
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 IN_PROC_BROWSER_TEST_F(AccessProxyingURLLoaderFactoryBrowserTest,
                        AbandonedWebSocketReleasesPreparation) {
   auto* profile = browser()->GetProfile();

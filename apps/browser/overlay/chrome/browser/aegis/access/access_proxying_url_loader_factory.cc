@@ -360,7 +360,7 @@ class PendingDocumentFactory : public content::WebContentsObserver {
   CompletionCallback on_complete_;
 };
 
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 class AccessWebSocketPreparation;
 #endif
 
@@ -370,7 +370,7 @@ class BrowserContextData : public base::SupportsUserData::Data {
   BrowserContextData& operator=(const BrowserContextData&) = delete;
   ~BrowserContextData() override;
 
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   static bool ReserveWebSocketPreparation(
       Profile* profile,
       scoped_refptr<AccessWebSocketPreparation> preparation);
@@ -646,7 +646,7 @@ class BrowserContextData : public base::SupportsUserData::Data {
   std::set<std::unique_ptr<AccessProxyingURLLoaderFactory>, base::UniquePtrComparator> proxies_;
   std::map<uint64_t, std::unique_ptr<PendingDocumentFactory>> pending_documents_;
   uint64_t next_pending_id_ = 0;
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   static constexpr size_t kMaxPendingWebSocketPreparations = 128;
   size_t pending_websocket_context_binds_ = 0;
   std::map<const AccessWebSocketPreparation*,
@@ -866,11 +866,39 @@ void AccessProxyingURLLoaderFactory::BindPrivateFactoryForTesting(
 }
 #endif
 
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 namespace {
 
 using SocketRouteCallback =
     base::OnceCallback<void(int, network::mojom::AegisAccessWebSocketRoutePtr)>;
+
+bool IsValidStrictWebSocketGroup(const aegis_access::OwnershipKey& owner,
+                                 const std::string& group) {
+  if (group.starts_with("fixed-https:") &&
+      CanUseFixedHttpsProxyForCurrentBuild() &&
+      aegis_access::ChannelAllowsFixedHttpsProxy(owner.channel)) {
+    return true;
+  }
+#if BUILDFLAG(IS_MAC)
+  return AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
+#else
+  return false;
+#endif
+}
+
+bool RequiresWebSocketLocalCore(const aegis_access::OwnershipKey& owner,
+                                const std::string& group) {
+  if (group == AccessSiteProxyBubbleController::LocalProxyGroup(owner) ||
+      group.starts_with("fixed-https:")) {
+    return true;
+  }
+#if BUILDFLAG(IS_MAC)
+  return group == aegis_access::kAccountManagedProxyGroupId ||
+         AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
+#else
+  return false;
+#endif
+}
 
 class AccessWebSocketTermination final
     : public aegis_access::RequestTerminationHandle {
@@ -1074,11 +1102,6 @@ class AccessWebSocketPreparation
       return;
     }
 
-    const auto is_valid_strict_group = [](const std::string& group) {
-      return (group.starts_with("fixed-https:") &&
-              CanUseFixedHttpsProxyForCurrentBuild()) ||
-             AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
-    };
     const auto match =
         MatchPagePolicy(profile_.get(), *canonical.context, *policy,
                         required_source);
@@ -1086,16 +1109,14 @@ class AccessWebSocketPreparation
     if (disposition == MatchedPolicyDisposition::kBlock ||
         (!required_source.is_empty() &&
          (disposition != MatchedPolicyDisposition::kProxy ||
-          !is_valid_strict_group(match.effective_proxy_group_id)))) {
+          !IsValidStrictWebSocketGroup(metadata_.owner,
+                                       match.effective_proxy_group_id)))) {
       Finish(net::ERR_BLOCKED_BY_CLIENT);
       return;
     }
     const auto& group = match.effective_proxy_group_id;
     if (disposition == MatchedPolicyDisposition::kProxy &&
-        (group == AccessSiteProxyBubbleController::LocalProxyGroup(metadata_.owner) ||
-         group == aegis_access::kAccountManagedProxyGroupId ||
-         AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group) ||
-         group.starts_with("fixed-https:"))) {
+        RequiresWebSocketLocalCore(metadata_.owner, group)) {
       auto* controller =
           AccessSiteProxyBubbleController::GetOrCreate(profile_.get());
       if (!controller) {
@@ -1176,11 +1197,6 @@ class AccessWebSocketPreparation
       return;
     }
 
-    const auto is_valid_strict_group = [](const std::string& group) {
-      return (group.starts_with("fixed-https:") &&
-              CanUseFixedHttpsProxyForCurrentBuild()) ||
-             AccessSiteProxyBubbleController::IsTestProfileProxyGroup(group);
-    };
     const auto match =
         MatchPagePolicy(profile_.get(), *canonical.context, *policy,
                         required_source);
@@ -1188,7 +1204,8 @@ class AccessWebSocketPreparation
     if (disposition == MatchedPolicyDisposition::kBlock ||
         (!required_source.is_empty() &&
          (disposition != MatchedPolicyDisposition::kProxy ||
-          !is_valid_strict_group(match.effective_proxy_group_id)))) {
+          !IsValidStrictWebSocketGroup(metadata_.owner,
+                                       match.effective_proxy_group_id)))) {
       Finish(net::ERR_BLOCKED_BY_CLIENT);
       return;
     }
@@ -1202,7 +1219,10 @@ class AccessWebSocketPreparation
           metadata_.owner, match.effective_proxy_group_id,
           canonical.context->exact_host());
       if (!selected.generations || !endpoint ||
-          endpoint->generations != *selected.generations) {
+          endpoint->generations != *selected.generations ||
+          (match.effective_proxy_group_id.starts_with("fixed-https:") &&
+           endpoint->transport !=
+               aegis_access::RegisteredProxyTransport::kHttps)) {
         Finish(net::ERR_PROXY_CONNECTION_FAILED);
         return;
       }
@@ -1279,6 +1299,7 @@ class AccessWebSocketPreparation
     if (!profile)
       return;
     BrowserContextData::ConfirmWebSocketClose(profile.get(), record.request_id);
+#if BUILDFLAG(IS_MAC)
     if (!registration.empty() &&
         reason == network::mojom::kAegisAccessWebSocketListenerAuthFault) {
       if (auto* controller = AccessSiteProxyBubbleController::Get(profile.get())) {
@@ -1286,6 +1307,7 @@ class AccessWebSocketPreparation
             record.owner, record.generations, registration);
       }
     }
+#endif
     CompleteOwnership(profile, record);
   }
 
