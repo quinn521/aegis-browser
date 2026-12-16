@@ -334,7 +334,9 @@ class RecoveryTests(unittest.TestCase):
         })
         resolved = dict.fromkeys(plan.FIELDS, '')
         resolved.update(version='1.2.0', build='201', original_run_id='3701')
-        plan.resolve_recovery(resolved, manual)
+        with self.assertRaisesRegex(ValueError, 'Manual recovery requires main'):
+            plan.resolve_recovery(dict(resolved), manual, ref='refs/heads/releases/ios/1.2')
+        plan.resolve_recovery(resolved, manual, ref='refs/heads/main')
         self.assertEqual(resolved['recovery_kind'], 'standard')
         self.assertNotEqual(resolved['recovery_kind'], 'tag-cloud')
 

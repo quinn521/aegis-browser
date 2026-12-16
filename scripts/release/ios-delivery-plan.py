@@ -243,14 +243,14 @@ def _normalize_stage(event, ref, inputs, tag_env=None):
     return values
 
 
-def resolve_recovery(values, store):
+def resolve_recovery(values, store, *, ref):
     key = allocation(store.application, values['version'], values['build'])
     record = store.read('export-start', key) or {}
     if not record.get('schema'):
         require(tag_delivery.attach_cloud_recovery(values, store, store.application),
                 'Original run did not reserve this version/build in the manual recovery workflow')
         return
-    require(os.environ.get('GITHUB_REF', 'refs/heads/main') == 'refs/heads/main',
+    require(ref == 'refs/heads/main',
             'Manual recovery requires main')
     kind, profile = record.get('kind'), record.get('profile')
     require(record.get('schema') == recovery.SCHEMA and record.get('run_id') == values['original_run_id']
@@ -334,7 +334,7 @@ if __name__ == '__main__':
     require(values['operation'] not in {'package-upload', 'recover-delivery'} or os.environ.get('GITHUB_RUN_ATTEMPT', '1') == '1',
             'New package upload cannot be rerun; reconcile the original run before selecting a new build')
     if values['operation'] == 'recover-delivery':
-        resolve_recovery(values, Records(GitHub('gcsagroup/aegis-browser'), 1348409663, '6827988433'))
+        resolve_recovery(values, Records(GitHub('gcsagroup/aegis-browser'), 1348409663, '6827988433'), ref=os.environ['GITHUB_REF'])
     signing_runner(values, os.environ)
     with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
         for key, value in sorted(values.items()):
