@@ -7,14 +7,21 @@ from pathlib import Path
 import re
 import subprocess
 
+import ios_manual_delivery as recovery
+from product_delivery import GitHub, Records, allocation
+
 spec = importlib.util.spec_from_file_location('ios_delivery_receipt', Path(__file__).with_name('ios-delivery-receipt.py'))
 receipt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(receipt)
+tag_spec = importlib.util.spec_from_file_location('ios_tag_delivery', Path(__file__).with_name('ios-tag-delivery.py'))
+tag_delivery = importlib.util.module_from_spec(tag_spec)
+tag_spec.loader.exec_module(tag_delivery)
 
 STAGE_INPUTS = {'operation', 'product', 'version', 'source', 'groups', 'stage_input'}
 FIELDS = {'operation', 'profile', 'version', 'build', 'destination', 'tag', 'package_run_id',
           'upload_run_id', 'source_attempt', 'manifest_sha256', 'groups', 'stage_input', 'signing_mode',
-          'archive_signing', 'package_entrypoint', 'private_alpha', 'private_beta', 'external_beta'}
+          'archive_signing', 'package_entrypoint', 'private_alpha', 'alpha_presets', 'private_beta', 'external_beta',
+          'recoverable', 'recovery_kind', 'original_run_id', 'tag_delivery', 'tag_groups', 'recovery_route'}
 ARCHIVE_SIGNING = {'development', 'ad-hoc', 'unsigned'}
 
 
@@ -48,10 +55,10 @@ def reject_constant(_value):
     raise ValueError('Non-finite Full JSON is not allowed')
 
 
-def normalize(event, ref, inputs, mode='simple', source_sha=None):
+def normalize(event, ref, inputs, mode='simple', source_sha=None, tag_env=None):
     allowed = {'operation', 'product', 'version', 'build', 'signing_mode', 'archive_signing', 'private_beta', 'approved_source_sha'}
     if mode == 'simple':
-        allowed.add('private_alpha')
+        allowed.update({'private_alpha', 'original_run_id'})
     if mode == 'full':
         allowed |= {'source', 'groups', 'stage_input', 'package_entrypoint'}
     require(mode in {'simple', 'full'}, 'Unknown delivery mode')
@@ -63,24 +70,41 @@ def normalize(event, ref, inputs, mode='simple', source_sha=None):
                 'Approved source differs from this workflow source')
     if event == 'push':
         require(mode == 'simple', 'Only the canonical entrypoint accepts candidate tags')
-        return _normalize_stage(event, ref, inputs)
+        return _normalize_stage(event, ref, inputs, tag_env)
     require_admitted_dispatch(event, ref)
     release_wait = inputs.get('operation') == 'Release Wait'
     require(not release_wait or (mode == 'simple' and ref == 'refs/heads/main'),
             'Release Wait is limited to Simple on canonical main')
+    original_run = inputs.get('original_run_id', '')
+    if inputs.get('operation') == '恢复交付':
+        version, build = inputs.get('version', ''), inputs.get('build', '')
+        require(mode == 'simple' and not approved and
+                (ref == 'refs/heads/main' or (len(version.split('.')) == 3 and
+                 ref == 'refs/heads/releases/ios/' + version.rsplit('.', 1)[0])),
+                'Recover delivery requires a direct Simple dispatch')
+        require(re.fullmatch(r'[1-9][0-9]{0,19}', original_run) is not None
+                and re.fullmatch(r'[0-9]{1,10}\.[0-9]{1,10}(?:\.[0-9]{1,10})?', version) is not None
+                and re.fullmatch(r'[1-9][0-9]{0,9}', build) is not None,
+                'Recovery requires version, build and original GitHub run ID')
+        values = dict.fromkeys(FIELDS, '')
+        values.update(operation='recover-delivery', version=version, build=build, signing_mode='manual',
+                      destination='testflight', recoverable='true', original_run_id=original_run,
+                      package_entrypoint='actions')
+        return values
+    require(not original_run, 'Original run ID applies only to Recover delivery')
     operation = 'wait' if release_wait else receipt.canonical(inputs.get('operation') or 'status', receipt.OPERATION_LABELS)
     new_package = operation in {'package', 'package-upload', 'draft'}
     signing_mode = inputs.get('signing_mode') or 'cloud'
     archive_signing = inputs.get('archive_signing') or 'development'
     private_beta = inputs.get('private_beta') or 'no'
-    require(private_beta in {'no', 'yes', 'external'}, 'Invalid private Beta selection')
+    require(private_beta in {'no', 'external'}, 'Internal-only delivery uses Alpha; Beta may select the external catalogue')
     require(private_beta != 'external' or (mode == 'simple' and ref == 'refs/heads/main'),
             'External Beta catalogue requires Simple on main')
     require(private_beta == 'no' or (operation == 'package-upload' and signing_mode == 'manual'
             and receipt.canonical(inputs.get('product') or 'auto', receipt.PRODUCT_LABELS) == 'beta'),
             'Private Beta requires Beta, manual signing, and Package and upload')
     private_alpha = inputs.get('private_alpha', 'no')
-    require(private_alpha in {'no', 'yes'}, 'Invalid private Alpha selection')
+    require(private_alpha in {'no', 'yes', 'presets'}, 'Invalid private Alpha selection')
     require(private_alpha == 'no' or (mode == 'simple' and ref == 'refs/heads/main'
             and operation == 'package-upload' and signing_mode == 'manual' and private_beta == 'no'
             and receipt.canonical(inputs.get('product') or 'auto', receipt.PRODUCT_LABELS) == 'alpha'),
@@ -131,28 +155,41 @@ def normalize(event, ref, inputs, mode='simple', source_sha=None):
     values['signing_mode'] = signing_mode if new_package else ''
     values['archive_signing'] = archive_signing if new_package and signing_mode == 'cloud' else ''
     values['package_entrypoint'] = entrypoint
-    values['private_alpha'] = 'true' if private_alpha == 'yes' else 'false'
+    values['private_alpha'] = 'true' if private_alpha != 'no' else 'false'
+    values['alpha_presets'] = 'true' if private_alpha == 'presets' else 'false'
     values['private_beta'] = 'true' if private_beta != 'no' else 'false'
     values['external_beta'] = 'true' if private_beta == 'external' else 'false'
     if package_upload:
         values.update(operation='package-upload', destination='testflight')
+    eligible = package_upload and signing_mode == 'manual' and ref == 'refs/heads/main'
+    kind = ('private-alpha-presets' if private_alpha == 'presets' else
+            'private-alpha' if private_alpha == 'yes' else
+            'external-beta' if private_beta == 'external' else 'standard')
+    values.update(recoverable=str(eligible).lower(), recovery_kind=kind if eligible else '')
     return values
 
 
-def _normalize_stage(event, ref, inputs):
+def _normalize_stage(event, ref, inputs, tag_env=None):
     require(isinstance(inputs, dict) and not inputs.keys()-STAGE_INPUTS and all(isinstance(v, str) for v in inputs.values()), 'Unknown or invalid stage inputs')
     values = {key: inputs.get(key, '') for key in FIELDS}
     if event == 'push':
         require(not inputs, 'Tag delivery cannot accept manual overrides')
-        require(isinstance(ref, str) and len(ref) < 130, 'Invalid candidate tag')
-        match = re.fullmatch(r'refs/tags/(candidate/ios/([0-9]{1,10}\.[0-9]{1,10}(?:\.[0-9]{1,10})?)-(alpha|beta|release)\.([1-9][0-9]{0,9}))', ref)
-        require(match is not None, 'Invalid exact iOS candidate tag')
-        tag, version, profile, build = match.groups()
-        values.update(operation='package', profile=profile, version=version, build=build, destination='github-draft', tag=tag)
+        parsed = tag_delivery.parse_candidate(ref)
+        if parsed['kind'] == 'new':
+            environment = os.environ if tag_env is None else tag_env
+            decision = tag_delivery.admit_push(parsed, environment)
+            values.update(operation='package-upload', profile=parsed['channel'], version=parsed['version'],
+                          build=parsed['build'], destination='testflight', tag=parsed['tag'],
+                          tag_delivery='true', tag_groups=decision['groups'])
+        else:
+            values.update(operation='package', profile=parsed['channel'], version=parsed['version'],
+                          build=parsed['build'], destination='github-draft', tag=parsed['tag'],
+                          tag_delivery='false')
         values['signing_mode'] = 'cloud'
         values['archive_signing'] = 'development'
         values['package_entrypoint'] = 'actions'
         values['private_alpha'] = 'false'
+        values['alpha_presets'] = 'false'
         values['private_beta'] = 'false'
     else:
         require_admitted_dispatch(event, ref)
@@ -206,11 +243,53 @@ def _normalize_stage(event, ref, inputs):
     return values
 
 
-def tag_signing_mode(repository, tag, sha, api):
+def resolve_recovery(values, store, *, ref):
+    key = allocation(store.application, values['version'], values['build'])
+    record = store.read('export-start', key) or {}
+    if not record.get('schema'):
+        require(tag_delivery.attach_cloud_recovery(values, store, store.application),
+                'Original run did not reserve this version/build in the manual recovery workflow')
+        return
+    require(ref == 'refs/heads/main',
+            'Manual recovery requires main')
+    kind, profile = record.get('kind'), record.get('profile')
+    require(record.get('schema') == recovery.SCHEMA and record.get('run_id') == values['original_run_id']
+            and (record.get('version'), record.get('build')) == (values['version'], values['build'])
+            and (kind, profile) in {('standard', 'alpha'), ('standard', 'beta'), ('standard', 'release'),
+                                    ('private-alpha', 'alpha'), ('private-alpha-presets', 'alpha'),
+                                    ('external-beta', 'beta')},
+            'Original run did not reserve this version/build in the manual recovery workflow')
+    private_alpha = kind in recovery.ALPHA_KINDS
+    alpha_presets = kind == 'private-alpha-presets'
+    external_beta = kind == 'external-beta'
+    values.update(profile=profile, recovery_kind=kind, private_alpha=str(private_alpha).lower(),
+                  alpha_presets=str(alpha_presets).lower(),
+                  private_beta=str(external_beta).lower(), external_beta=str(external_beta).lower(),
+                  signing_runner_name=record.get('runner'))
+
+
+def signing_runner(values, environment):
+    dedicated_alpha = values.get('private_alpha') == 'true' and values.get('alpha_presets') != 'true'
+    label_variable = 'PRIVATE_ALPHA_LABEL' if dedicated_alpha else 'SHARED_IOS_LABEL'
+    labels = ['self-hosted', 'macOS', 'ARM64', environment.get(label_variable, '')]
+    if values.get('recoverable') == 'true':
+        if values['operation'] == 'recover-delivery':
+            name = values['signing_runner_name']
+        else:
+            name_variable = 'PRIVATE_ALPHA_RUNNER_NAME' if dedicated_alpha else 'SHARED_IOS_RUNNER_NAME'
+            name = environment.get(name_variable)
+        labels.append(recovery.signing_runner_label(name))
+        values['signing_runner_name'] = name
+    values['signing_runner_labels'] = json.dumps(labels)
+
+
+def tag_signing_mode(repository, tag, sha, api, values=None):
     require(repository == 'gcsagroup/aegis-browser' and re.fullmatch(r'[0-9a-f]{40}', sha) is not None,
             'Canonical tag/source required')
     ref = api('git/ref/tags/' + tag)
     item = ref['object']
+    if values is not None:
+        values['tag_object'] = item['sha']
     if item['type'] == 'commit':
         require(item['sha'] == sha, 'Candidate commit differs')
         return 'cloud'
@@ -230,6 +309,15 @@ def tag_signing_mode(repository, tag, sha, api):
     return options['signingMode']
 
 
+def bind_push_signing(values, environment, api):
+    sha = environment['GITHUB_SHA']
+    values['signing_mode'] = tag_signing_mode(environment['GITHUB_REPOSITORY'], values['tag'], sha, api, values)
+    if values['tag_delivery'] == 'true' and values['signing_mode'] == 'manual':
+        values['archive_signing'] = ''
+        if api('git/ref/heads/main')['object']['sha'] == sha:
+            values.update(recoverable='true', recovery_kind='standard')
+
+
 if __name__ == '__main__':
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
     raw = os.environ.get('DELIVERY_INPUTS')
@@ -242,9 +330,12 @@ if __name__ == '__main__':
             result = subprocess.run(['gh', 'api', 'repos/' + os.environ['GITHUB_REPOSITORY'] + '/' + path], capture_output=True)
             require(result.returncode == 0, 'Cannot read candidate signing annotation')
             return json.loads(result.stdout)
-        values['signing_mode'] = tag_signing_mode(os.environ['GITHUB_REPOSITORY'], values['tag'], os.environ['GITHUB_SHA'], github)
-    require(values['operation'] != 'package-upload' or os.environ.get('GITHUB_RUN_ATTEMPT', '1') == '1',
+        bind_push_signing(values, os.environ, github)
+    require(values['operation'] not in {'package-upload', 'recover-delivery'} or os.environ.get('GITHUB_RUN_ATTEMPT', '1') == '1',
             'New package upload cannot be rerun; reconcile the original run before selecting a new build')
+    if values['operation'] == 'recover-delivery':
+        resolve_recovery(values, Records(GitHub('gcsagroup/aegis-browser'), 1348409663, '6827988433'), ref=os.environ['GITHUB_REF'])
+    signing_runner(values, os.environ)
     with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
         for key, value in sorted(values.items()):
             output.write(key+'='+value+'\n')

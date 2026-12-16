@@ -65,6 +65,14 @@ class HostedTrialTest(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.runner.run('timeout', [sys.executable, '-c', 'import time;time.sleep(30)'], self.root)
 
+    def test_runner_rejects_tool_names_from_working_directory(self):
+        # 同名程序即使在 checkout 内存在，也不能被当作托管机工具启动。
+        (self.root / 'compiler').write_text('fixture')
+        with patch.object(hosted.subprocess, 'Popen') as launch:
+            with self.assertRaisesRegex(ValueError, '绝对'):
+                self.runner.run('unexpected', ['compiler'], self.root)
+            launch.assert_not_called()
+
     def test_windows_cleanup_error_preserves_original_timeout(self):
         # 重现远端 taskkill 返回 255，以及清理命令本身无法启动两种情形。
         for cleanup_error in [subprocess.CalledProcessError(255, ['taskkill']),
@@ -74,6 +82,7 @@ class HostedTrialTest(unittest.TestCase):
                 process.poll.return_value = None
                 self.runner.deadline = 1
                 with patch.object(hosted.os, 'name', 'nt'), \
+                     patch.object(hosted.candidate, 'command_argv', return_value=['compiler']), \
                      patch.object(hosted.subprocess, 'CREATE_NEW_PROCESS_GROUP', 512, create=True), \
                      patch.object(hosted.subprocess, 'Popen', return_value=process), \
                      patch.object(hosted.time, 'monotonic', side_effect=[0, 0, 2]), \
@@ -162,6 +171,43 @@ class HostedTrialTest(unittest.TestCase):
         })
         self.assertIn(hosted.ACCESS_CORE_TESTS, hosted.TARGETS)
 
+    def test_selected_assistant_gate_cases_exist_in_the_actual_native_sources(self):
+        source = hosted.BROWSER / 'overlay/chrome/browser/ui/webui/aegis_agent'
+        text = '\n'.join((source / name).read_text(encoding='utf-8') for name in (
+            'assistant_page_actions_browsertest.cc', 'assistant_workspace_browsertest.cc'))
+        actual = {suite + '.' + name for suite, name in re.findall(
+            r'IN_PROC_BROWSER_TEST_F\(\s*(\w+)\s*,\s*(\w+)\s*\)', text)}
+        self.assertTrue(hosted.ASSISTANT_NATIVE_CASES <= actual,
+                        hosted.ASSISTANT_NATIVE_CASES - actual)
+        self.assertIn('assistant_action_browsertests', hosted.TARGETS)
+        self.assertIn('assistant_page_text_tests', hosted.TARGETS)
+
+    def test_plain_gtest_receipt_rejects_missing_partial_duplicate_and_skipped_cases(self):
+        expected = {'Text.A', 'Text.B'}
+        receipt = self.root / 'gtest.json'
+        def report(names, **changes):
+            value = {'tests': len(names), 'failures': 0, 'disabled': 0, 'errors': 0,
+                     'testsuites': [{'name': 'Text', 'testsuite': [
+                         {'name': name, 'status': 'RUN', 'result': 'COMPLETED'} for name in names]}]}
+            value.update(changes)
+            return value
+        good = report(['A', 'B'])
+        receipt.write_text(json.dumps(good))
+        self.assertEqual(hosted.check_plain_gtest_summary(receipt, expected), 2)
+        skipped = report(['A', 'B']); skipped['testsuites'][0]['testsuite'][1]['status'] = 'NOTRUN'
+        late_error = report(['A', 'B']); late_error['testsuites'][0]['testsuite'][1]['failures'] = [{'failure': 'error'}]
+        for value in [report([]), report(['A']), report(['A', 'B', 'B']),
+                      report(['A', 'B'], tests=3), report(['A', 'B'], disabled=1),
+                      report(['A', 'B'], errors=1), skipped, late_error]:
+            receipt.write_text(json.dumps(value))
+            with self.assertRaises(RuntimeError):
+                hosted.check_plain_gtest_summary(receipt, expected)
+        with self.assertRaises(ValueError):
+            hosted.check_plain_gtest_summary(receipt, set())
+        receipt.unlink()
+        with self.assertRaises(FileNotFoundError):
+            hosted.check_plain_gtest_summary(receipt, expected)
+
     def test_windows_routing_regressions_are_in_the_execution_plan(self):
         source = hosted.BROWSER / 'overlay/chrome/browser/aegis/access'
         files = {
@@ -195,10 +241,10 @@ class HostedTrialTest(unittest.TestCase):
         patches.mkdir()
         (patches / 'series').write_text('sample.patch\n')
         (patches / 'sample.patch').write_text(diff)
-        (source / 'unrelated.txt').write_text('保留')
+        (source / 'unrelated.txt').write_text('保留', encoding='utf-8')
         with self.assertRaisesRegex(ValueError, '有改动'):
             hosted.patch_checkout(self.runner, source, base, patches, 'dirty')
-        self.assertEqual((source / 'unrelated.txt').read_text(), '保留')
+        self.assertEqual((source / 'unrelated.txt').read_text(encoding='utf-8'), '保留')
         (source / 'unrelated.txt').unlink()
         tree = hosted.patch_checkout(self.runner, source, base, patches, 'patch')
         self.assertEqual(tree, git('rev-parse', 'HEAD^{tree}'))
@@ -211,7 +257,7 @@ class HostedTrialTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '托管 Windows'):
                 hosted.build(work, evidence)
         self.assertFalse(work.exists())
-        result = json.loads((evidence / 'result.json').read_text())
+        result = json.loads((evidence / 'result.json').read_text(encoding='utf-8'))
         self.assertEqual(result['status'], 'failed')
         self.assertEqual(result['uiAcceptance'], 'pending')
 
@@ -257,7 +303,7 @@ class HostedTrialTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '托管 Windows'):
                 hosted.preflight(work, evidence)
         self.assertFalse(work.exists())
-        self.assertEqual(json.loads((evidence / 'toolchain-result.json').read_text())['status'], 'failed')
+        self.assertEqual(json.loads((evidence / 'toolchain-result.json').read_text(encoding='utf-8'))['status'], 'failed')
 
 
 if __name__ == '__main__':

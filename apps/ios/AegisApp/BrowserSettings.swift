@@ -53,7 +53,19 @@ struct BrowserSettingsView: View {
     @EnvironmentObject private var settings: BrowserSettings
     @EnvironmentObject private var browser: BrowserSession
     @EnvironmentObject private var hostStores: AccessHostStoreCoordinator
+    @EnvironmentObject private var accessAccount: AccessAccountSession
     @Environment(\.dismiss) private var dismiss
+    @State private var pairedPage: PairedPage?
+
+    private enum PairedPage: Hashable {
+        case usage, diagnostics, websiteSettings
+    }
+
+    // Form 会将同一行中的多个 NavigationLink 当成一个入口；另一列通过自己的按钮导航。
+    private func pairedLink(_ title: LocalizedStringKey, page: PairedPage, identifier: String) -> some View {
+        Button { pairedPage = page } label: { SettingsTileLabel(title, symbol: "chevron.forward") }
+            .accessibilityIdentifier(identifier)
+    }
 
     @Environment(\.locale) private var localizationLocale
     var body: some View {
@@ -61,34 +73,46 @@ struct BrowserSettingsView: View {
         NavigationStack {
             Form {
                 Section("浏览") {
-                    NavigationLink("搜索、主页与浏览方式") { BrowserGeneralSettingsView(preferences: browser.preferences) }
+                    SettingsColumns {
+                        NavigationLink {
+                            BrowserGeneralSettingsView(preferences: browser.preferences)
+                        } label: { SettingsTileLabel("浏览设置", detail: AegisLocalization.string("搜索、主页与浏览方式")) }
                         .accessibilityIdentifier("general-browser-settings")
-                    Button("打开系统 App 设置") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                    }
+                        Button {
+                            if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                        } label: { SettingsTileLabel("打开系统 App 设置", symbol: "arrow.up.forward") }
+                        .accessibilityIdentifier("system-app-settings")
+                    }.buttonStyle(.plain)
                 }
                 Section("网络加速") {
                     if let tab = browser.activeTab, hostStores.offersWebsiteAcceleration(for: tab) {
-                        AccessNetworkCountryLink(tab: tab) {
-                            AccessRegionSettingsView(tab: tab)
-                        }
-                        .accessibilityIdentifier("access-region-link")
-                        NavigationLink("网站加速") { WebsiteAccelerationSettingsView(tab: tab) }
-                            .accessibilityIdentifier("domestic-acceleration-link")
+                        AccessNetworkCountryLink(tab: tab) { AccessRegionSettingsView(tab: tab) }
+                            .accessibilityIdentifier("access-region-link")
                     }
-                    NavigationLink {
-                        AccessUsagePage(isPrivate: browser.profile.isPrivate)
-                    } label: { Label("流量管理", systemImage: "chart.bar") }
-                        .accessibilityIdentifier("access-usage-link")
-                    AccessTestNodeOptionsLink(isPrivate: browser.profile.isPrivate)
+                    SettingsColumns {
+                        if let tab = browser.activeTab, hostStores.offersWebsiteAcceleration(for: tab) {
+                            NavigationLink {
+                                WebsiteAccelerationSettingsView(tab: tab)
+                            } label: { SettingsTileLabel("网站加速") }
+                            .accessibilityIdentifier("domestic-acceleration-link")
+                        }
+                        pairedLink("流量管理", page: .usage, identifier: "access-usage-link")
+                    }.buttonStyle(.plain)
+                    SettingsColumns {
+                        AccessTestNodeOptionsLink(isPrivate: browser.profile.isPrivate)
+                        AccessReadyBetaNodesLink(isPrivate: browser.profile.isPrivate,
+                                                 usesAccountTCPRoutes: accessAccount.supportsTCPRoutes)
+                        pairedLink("日志诊断", page: .diagnostics, identifier: "access-diagnostics-settings")
+                    }.buttonStyle(.plain)
                 }
                 Section("隐私保护") {
-                    NavigationLink {
-                        if let tab = browser.activeTab { SiteLocationPrivacySettingsView(tab: tab) }
-                    } label: { Label("隐藏地理位置", systemImage: "location.slash") }
+                    SettingsColumns {
+                        NavigationLink {
+                            if let tab = browser.activeTab { SiteLocationPrivacySettingsView(tab: tab) }
+                        } label: { SettingsTileLabel("隐藏地理位置") }
                         .accessibilityIdentifier("site-location-privacy-link")
-                    NavigationLink("网站设置与权限") { WebsiteSettingsView(preferences: browser.preferences) }
-                        .accessibilityIdentifier("website-settings")
+                        pairedLink("网站设置与权限", page: .websiteSettings, identifier: "website-settings")
+                    }.buttonStyle(.plain)
                     NavigationLink("网站数据管理") { WebsiteDataSettingsView() }
                         .accessibilityIdentifier("website-data-settings")
                 }
@@ -101,36 +125,39 @@ struct BrowserSettingsView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }.padding(.vertical, 5)
                     }.accessibilityIdentifier("aegis-feature-settings")
-                    NavigationLink("服务诊断") { AccessDiagnosticsView() }
-                        .accessibilityIdentifier("access-diagnostics-settings")
                 }
                 Section("外观") {
-                    SettingsPicker("主题", selection: $settings.appearance,
-                                   value: settings.appearance == "dark" ? "深色" : settings.appearance == "light" ? "浅色" : "跟随系统") {
-                        Text("跟随系统").tag("system")
-                        Text("浅色").tag("light")
-                        Text("深色").tag("dark")
-                    }
-                    NavigationLink("语言") { LanguageSettingsView() }
-                        .accessibilityIdentifier("language-settings-link")
+                    SettingsColumns {
+                        SettingsPicker("主题", selection: $settings.appearance,
+                                       value: settings.appearance == "dark" ? "深色" : settings.appearance == "light" ? "浅色" : "跟随系统") {
+                            Text("跟随系统").tag("system")
+                            Text("浅色").tag("light")
+                            Text("深色").tag("dark")
+                        }
+                        NavigationLink { LanguageSettingsView() } label: { SettingsTileLabel("语言") }
+                            .accessibilityIdentifier("language-settings-link")
+                    }.buttonStyle(.plain)
                 }
                 Section("关于") {
-                    LabeledContent(
-                        "应用",
-                        value: Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Aegis Browser"
-                    )
-                    LabeledContent("版本", value: version)
+                    SettingsColumns {
+                        SettingsField("应用") {
+                            Text(verbatim: Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Aegis Browser")
+                        }.accessibilityElement(children: .combine)
+                        SettingsField("版本") { Text(verbatim: version) }.accessibilityElement(children: .combine)
+                    }
                     LabeledContent("网页引擎") { Text("系统 WebKit") }
                     NavigationLink("开源许可与鸣谢") { ThirdPartyNoticesView() }
                         .accessibilityIdentifier("third-party-notices-link")
-                    if let website = URL(string: "https://www.gcsa.com/") {
-                        Link("官方网站", destination: website)
-                            .accessibilityIdentifier("aegis-website-link")
-                    }
-                    if let support = URL(string: "https://www.gcsa.com/about#contact") {
-                        Link("技术支持", destination: support)
-                            .accessibilityIdentifier("aegis-support-link")
-                    }
+                    SettingsColumns {
+                        if let website = URL(string: "https://www.gcsa.com/") {
+                            Link(destination: website) { SettingsTileLabel("官方网站", symbol: "arrow.up.forward") }
+                                .accessibilityIdentifier("aegis-website-link")
+                        }
+                        if let support = URL(string: "https://www.gcsa.com/about#contact") {
+                            Link(destination: support) { SettingsTileLabel("技术支持", symbol: "arrow.up.forward") }
+                                .accessibilityIdentifier("aegis-support-link")
+                        }
+                    }.buttonStyle(.plain)
                     if let privacyPolicy = URL(string: "https://gist.github.com/GCSA-ToolsTeam/7d8772461740216defce94e5be654cc5") {
                         Link("隐私政策", destination: privacyPolicy)
                             .accessibilityIdentifier("aegis-privacy-policy-link")
@@ -140,6 +167,13 @@ struct BrowserSettingsView: View {
 #endif
                     Text("私密浏览不自动保存历史和会话。主动保存的收藏、工作区、下载和分析结果会继续保留。")
                         .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            .navigationDestination(item: $pairedPage) { page in
+                switch page {
+                case .usage: AccessUsagePage(isPrivate: browser.profile.isPrivate)
+                case .diagnostics: AccessDiagnosticsView()
+                case .websiteSettings: WebsiteSettingsView(preferences: browser.preferences)
                 }
             }
             .localizedNavigationTitle("设置")
@@ -155,37 +189,86 @@ struct BrowserSettingsView: View {
 
 
 private struct WebsiteAccelerationSettingsView: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessLinkPortalSession) private var linkPortal
     @EnvironmentObject private var browser: BrowserSession
     @EnvironmentObject private var hostStores: AccessHostStoreCoordinator
     @ObservedObject var tab: BrowserTab
     @State private var refreshSaveFailed = false
+    @State private var ruleUpdateRequestRejected = false
+    @State private var isVisible = false
     @State private var modeSaveFailed = false
     @State private var confirmsOriginal = false
 
+    private var canEdit: Bool {
+        browser.activeTab === tab && hostStores.offersWebsiteAcceleration(for: tab)
+    }
+
+    private var ruleUpdatePresentation: GeoSiteRuleUpdatePresentation {
+        .init(state: hostStores.ruleUpdateState, awaitsConfirmation: hostStores.ruleUpdateAwaitsConfirmation)
+    }
+
+    private var ruleUpdatePaused: Bool {
+        guard hostStores.overseasSettings.remotelyPaused, let cache = hostStores.geoSiteCache,
+              cache.runtimeStatus == .ready else { return false }
+        return cache.ruleUpdateNowContext() == nil
+    }
+
+    private var ruleUpdateActionTitle: LocalizedStringKey {
+        if ruleUpdatePaused { return "立即更新" }
+        return switch hostStores.ruleUpdateState {
+        case .interrupted: "继续下载"
+        case .failed: "重试"
+        default: "立即更新"
+        }
+    }
+
     var body: some View {
         Form {
-            if browser.activeTab === tab, hostStores.offersWebsiteAcceleration(for: tab) {
+            if canEdit {
                 Section {
-                    choiceButton("手动", selected: !hostStores.automaticSelected) {
+                    choiceButton("手动", selected: !hostStores.automaticSelected && !hostStores.globalSelected) {
                         do {
                             try hostStores.selectManual(for: tab)
                             modeSaveFailed = false
-                        } catch { modeSaveFailed = true }
-                    }
-                    .accessibilityIdentifier("website-acceleration-manual")
-                    NavigationLink {
-                        RegionalAccelerationSettingsView(tab: tab)
-                    } label: {
-                        HStack {
-                            Text("自动")
-                            Spacer()
-                            if hostStores.automaticSelected { Image(systemName: "checkmark").accessibilityHidden(true) }
+                        } catch {
+                            hostStores.setWebsiteAccelerationMode(.manual, for: tab)
+                            modeSaveFailed = false
                         }
                     }
-                    .accessibilityAddTraits(hostStores.automaticSelected ? .isSelected : [])
-                    .accessibilityIdentifier("website-acceleration-automatic")
+                    .accessibilityIdentifier("website-acceleration-manual")
+                    if let portal = linkPortal, portal.isAdmitted {
+                        choiceButton("自动", selected: hostStores.automaticSelected) {
+                            hostStores.setWebsiteAccelerationMode(.smart, for: tab)
+                            modeSaveFailed = false
+                        }
+                        .accessibilityIdentifier("website-acceleration-automatic")
+                    } else {
+                        NavigationLink {
+                            RegionalAccelerationSettingsView(tab: tab)
+                        } label: {
+                            HStack {
+                                Text("自动")
+                                Spacer()
+                                if hostStores.automaticSelected { Image(systemName: "checkmark").accessibilityHidden(true) }
+                            }
+                        }
+                        .accessibilityAddTraits(hostStores.automaticSelected ? .isSelected : [])
+                        .accessibilityIdentifier("website-acceleration-automatic")
+                    }
+                    if hostStores.supportsGlobalAccelerationMode {
+                        choiceButton("全局", selected: hostStores.globalSelected) {
+                            do {
+                                try hostStores.selectGlobal(for: tab)
+                                modeSaveFailed = false
+                            } catch { modeSaveFailed = true }
+                        }
+                        .accessibilityIdentifier("website-acceleration-global")
+                    }
                 } footer: {
-                    if !hostStores.automaticSelected {
+                    if hostStores.globalSelected {
+                        Text("普通窗口除门户、本机/局域网及显式原连接站点外，全部使用连接服务；私密窗口保持独立默认手动。")
+                    } else if !hostStores.automaticSelected {
                         Text("默认使用原有连接。加载失败时可选择加速重试。")
                     } else if hostStores.websiteSelection?.needsManualRegion == true {
                         Text("请设置网络环境以应用地区规则。")
@@ -198,30 +281,36 @@ private struct WebsiteAccelerationSettingsView: View {
                         Text("设置未保存，请重试。")
                     }
                 }
-                if hostStores.geoSiteCache != nil {
+                if hostStores.isGlobalFailClosed {
                     Section {
-                        SettingsPicker("规则更新周期", selection: Binding(
-                            get: { hostStores.geoSiteRefreshDays },
-                            set: { days in
-                                do {
-                                    try hostStores.setGeoSiteRefreshDays(days, for: tab)
-                                    refreshSaveFailed = false
-                                } catch {
-                                    refreshSaveFailed = true
-                                }
-                            }), value: refreshIntervalLabel(hostStores.geoSiteRefreshDays)) {
-                            ForEach(AccessGeoSiteRefreshPolicy.supportedDays, id: \.self) { days in
-                                Text(LocalizedStringKey(refreshIntervalLabel(days))).tag(days)
-                            }
+                        Text("全局模式下当前未登录、流量耗尽或无可用连接服务，请求已安全阻断（不会静默回退原连接）。")
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("website-acceleration-global-fail-closed")
+                        Button("切回手动") {
+                            hostStores.switchGlobalBackToManual(for: tab)
                         }
-                        .accessibilityLabel("规则更新周期")
-                        .accessibilityValue(LocalizedStringKey(refreshIntervalLabel(hostStores.geoSiteRefreshDays)))
-                        .accessibilityIdentifier("geosite-refresh-interval")
-                    } footer: {
-                        if refreshSaveFailed { Text("设置未保存，请重试。") }
-                        if hostStores.geoSiteRefreshDays == 7 { Text("为保证规则有效，可能会提前更新。") }
+                        .accessibilityIdentifier("website-acceleration-switch-to-manual")
                     }
                 }
+                if let portal = linkPortal, portal.isAdmitted, hostStores.automaticSelected {
+                    AccessLinkDualRuleSourcesSection(
+                        portal: portal,
+                        hostStores: hostStores,
+                        tab: tab,
+                        communityEnabled: Binding(
+                            get: { hostStores.communityRulesEnabled },
+                            set: { hostStores.setCommunityRulesEnabled($0, for: tab) }
+                        ),
+                        gcsaEnabled: Binding(
+                            get: { hostStores.gcsaRulesEnabled },
+                            set: { hostStores.setGcsaRulesEnabled($0, for: tab) }
+                        ),
+                        communityVersion: AccessGeoSiteCatalogue.bundled.tag,
+                        communityUpdatedAt: AccessGeoSiteCatalogue.bundled.publishedAt,
+                        communityEntryCount: hostStores.activeCommunityDisplayEntryCount
+                    )
+                }
+                if hostStores.geoSiteCache != nil { ruleUpdateSection }
                 if let host = hostStores.websiteAccelerationHost(for: tab) {
                     Section {
                         LabeledContent("当前网站", value: host.rawValue)
@@ -254,6 +343,81 @@ private struct WebsiteAccelerationSettingsView: View {
             }
         }
         .localizedNavigationTitle("网站加速")
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
+        .task(id: canEdit && scenePhase == .active) {
+            if canEdit && scenePhase == .active { await hostStores.restoreRuleDownloadStatus() }
+        }
+        .onChange(of: ruleUpdateAnnouncement) { _, announcement in
+            ruleUpdateRequestRejected = false
+            if isVisible, canEdit, scenePhase == .active, let announcement {
+                AccessibilityNotification.Announcement(announcement).post()
+            }
+        }
+        .onChange(of: browser.tabSelectionRevision) { _, _ in ruleUpdateRequestRejected = false }
+    }
+
+    private var ruleUpdateAnnouncement: String? {
+        if ruleUpdatePaused {
+            return AegisLocalization.string("已启用的海外规则已暂停，暂时无法更新。")
+        }
+        return ruleUpdatePresentation.announcement
+    }
+
+    private var ruleUpdateSection: some View {
+        Section {
+            SettingsPicker("规则更新周期", selection: Binding(
+                get: { hostStores.geoSiteRefreshDays },
+                set: { days in
+                    do {
+                        try hostStores.setGeoSiteRefreshDays(days, for: tab)
+                        refreshSaveFailed = false
+                    } catch {
+                        refreshSaveFailed = true
+                    }
+                }), value: refreshIntervalLabel(hostStores.geoSiteRefreshDays)) {
+                ForEach(AccessGeoSiteRefreshPolicy.supportedDays, id: \.self) { days in
+                    Text(LocalizedStringKey(refreshIntervalLabel(days))).tag(days)
+                }
+            }
+            .accessibilityLabel("规则更新周期")
+            .accessibilityValue(LocalizedStringKey(refreshIntervalLabel(hostStores.geoSiteRefreshDays)))
+            .accessibilityIdentifier("geosite-refresh-interval")
+            Button(ruleUpdateActionTitle, action: requestRuleUpdate)
+                .disabled(ruleUpdatePresentation.isRunning || !hostStores.canRequestRuleUpdateNow(for: browser))
+                .accessibilityIdentifier("geosite-update-now")
+            if ruleUpdatePaused {
+                Text("已启用的海外规则已暂停，暂时无法更新。")
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("geosite-update-paused")
+            } else {
+                GeoSiteRuleUpdateFeedback(presentation: ruleUpdatePresentation)
+                if hostStores.ruleUpdateExpansionTooLarge {
+                    Text("新增范围过大，无法批准。")
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("geosite-update-expansion-too-large")
+                }
+                if hostStores.canCancelRuleUpdateNow(for: browser) {
+                    Button("取消") { hostStores.cancelRuleUpdateNow(for: browser) }
+                        .accessibilityIdentifier("geosite-cancel-update")
+                }
+                if ruleUpdateRequestRejected {
+                    Text("暂不可用").foregroundStyle(.secondary)
+                }
+            }
+        } footer: {
+            if refreshSaveFailed { Text("设置未保存，请重试。") }
+            if hostStores.geoSiteRefreshDays == 7 { Text("为保证规则有效，可能会提前更新。") }
+        }
+    }
+
+    private func requestRuleUpdate() {
+        do {
+            try hostStores.requestRuleUpdateNow(for: browser)
+            ruleUpdateRequestRejected = false
+        } catch {
+            ruleUpdateRequestRejected = true
+        }
     }
 
     private func refreshIntervalLabel(_ days: Int) -> String {
@@ -778,7 +942,7 @@ private struct AccessDiagnosticsView: View {
                 if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
             }
         }
-        .localizedNavigationTitle("服务诊断")
+        .localizedNavigationTitle("日志诊断")
         .onChange(of: level) { _, value in
             if value == AccessLogLevel.none.rawValue { AccessDiagnosticLog.shared.disableAndClear(); log = "" }
         }

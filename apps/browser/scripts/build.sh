@@ -2,6 +2,7 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
+lock_registered_checkout_for_change desktop-output
 ensure_depot_tools_on_path
 
 SRC="$CHROMIUM_ROOT/src"
@@ -15,7 +16,9 @@ fi
 
 cd "$SRC"
 
-if [[ ! -f "$OUT/build.ninja" ]]; then
+if [[ ! -f "$OUT/build.ninja" ]] || {
+  [[ "$OUT" == "$SRC/out/AegisLocalDev" ]] && ! gn_args_match "$ARGS_FILE" "$OUT/args.gn"
+}; then
   echo "Generating $OUT with aegis.gn args…"
   gn gen "$OUT" --args="$(cat "$ARGS_FILE")"
 fi

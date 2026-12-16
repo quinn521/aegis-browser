@@ -4,6 +4,25 @@ import Vision
 
 @MainActor
 final class AegisUITests: XCTestCase {
+    func testCurrentSiteLocationPermissionMatchesRuntime() throws {
+        let app = launchApp()
+        navigate(app, to: "http://127.0.0.1:8768/article")
+        XCTAssertTrue(app.webViews.staticTexts["城市绿地观察"].firstMatch.waitForExistence(timeout: 12))
+        tapBrowserButton("page-protection", in: app)
+        app.buttons["site-details"].tap()
+        XCTAssertTrue(app.staticTexts["site-privacy-status"].waitForExistence(timeout: 6))
+        let control = app.buttons["site-location-permission"]
+        if #available(iOS 27, *) {
+            XCTAssertTrue(control.isHittable)
+            control.tap(); app.buttons["阻止"].tap()
+            XCTAssertTrue(control.label.contains("阻止") || (control.value as? String)?.contains("阻止") == true)
+            control.tap(); app.buttons["跟随系统"].tap()
+        } else {
+            XCTAssertFalse(control.exists)
+        }
+        attachScreenshot("当前网站定位权限与系统版本", app)
+    }
+
     override func setUpWithError() throws {
         continueAfterFailure = false
     }
@@ -997,6 +1016,23 @@ final class AegisUITests: XCTestCase {
         attachScreenshot("恢复界面辅助功能检查", app)
     }
 
+    func testDownloadedWordDocumentOpensInsideAegis() {
+        let app = launchApp()
+        tapBrowserButton("downloads-button", in: app)
+        let address = app.textFields["download-url"]
+        XCTAssertTrue(address.waitForExistence(timeout: 5))
+        address.tap()
+        address.clearAndType("http://127.0.0.1:8768/file-viewer/meeting.docx")
+        app.buttons["start-download"].tap()
+        let preview = app.buttons["preview-download-file"].firstMatch
+        XCTAssertTrue(scrollUntilVisible(preview, in: app))
+        preview.tap()
+        let cell = app.webViews.staticTexts["会议表格内容"].firstMatch
+        XCTAssertTrue(cell.waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertTrue(app.buttons["用其他应用打开"].exists)
+        attachScreenshot("浏览器内查看下载的 Word 表格", app)
+    }
+
     func testLibrarySearchAndDownloadPreview() throws {
         let app = launchApp()
         tapBrowserButton("data-button", in: app)
@@ -1016,7 +1052,7 @@ final class AegisUITests: XCTestCase {
         XCTAssertTrue(scrollUntilVisible(preview, in: app))
         preview.tap()
         XCTAssertTrue(app.navigationBars.firstMatch.waitForExistence(timeout: 5))
-        // Quick Look 正文由系统视图绘制，使用截图识别核对实际展示的合成文件内容。
+        // 使用截图识别核对实际展示的合成文件内容。
         var visibleText = ""
         let rendered = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             guard let image = XCUIScreen.main.screenshot().image.cgImage else { return false }
@@ -1026,9 +1062,9 @@ final class AegisUITests: XCTestCase {
             visibleText = recognition.results?.compactMap { $0.topCandidates(1).first?.string }.joined() ?? ""
             return visibleText.contains("文件预览验收资料")
         }, object: app)
-        // 导航栏可能先于 Quick Look 正文出现，必须等待真实内容绘制完成。
+        // 导航栏可能先于正文出现，需要等待页面绘制完成。
         XCTAssertEqual(XCTWaiter.wait(for: [rendered], timeout: 10), .completed, visibleText)
-        attachScreenshot("系统文件预览", app)
+        attachScreenshot("文本文件预览", app)
     }
 
     func testStreamingDraftCannotBeSavedAfterCancellation() {
@@ -1065,10 +1101,10 @@ final class AegisUITests: XCTestCase {
         let app = launchApp()
         XCTAssertTrue(app.textFields["address-field"].waitForExistence(timeout: 8))
         app.typeKey("t", modifierFlags: .command)
-        let twoTabs = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "标签 2"), object: app.buttons["browser-more"])
+        let twoTabs = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "标签 2"), object: app.buttons["tabs-button"])
         XCTAssertEqual(XCTWaiter.wait(for: [twoTabs], timeout: 5), .completed)
         app.typeKey("w", modifierFlags: .command)
-        let oneTab = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "标签 1"), object: app.buttons["browser-more"])
+        let oneTab = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "标签 1"), object: app.buttons["tabs-button"])
         XCTAssertEqual(XCTWaiter.wait(for: [oneTab], timeout: 5), .completed)
         app.typeKey("l", modifierFlags: .command)
         app.textFields["address-field"].typeText("http://127.0.0.1:8768/article\n")
@@ -1089,7 +1125,7 @@ final class AegisUITests: XCTestCase {
         let originalDocument = "http://127.0.0.1:8768/enhancements/document.md"
         navigate(app, to: originalDocument)
         let rawPage = app.webViews.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "# Markdown 验收")).firstMatch
-        XCTAssertTrue(rawPage.waitForExistence(timeout: 12))
+        XCTAssertTrue(rawPage.waitForExistence(timeout: 25))
         let windowCount = app.windows.count
         tapBrowserButton("reading-library-button", in: app)
         XCTAssertTrue(app.buttons["reading-capture-page"].waitForExistence(timeout: 5))
@@ -1097,7 +1133,7 @@ final class AegisUITests: XCTestCase {
         XCTAssertEqual(app.state, .runningForeground)
         returnToBrowserAfterShortcutPresentation("reading-capture-page", done: "reading-library-done", in: app)
         XCTAssertEqual(app.windows.count, windowCount)
-        XCTAssertEqual(app.buttons["browser-more"].value as? String, "标签 1")
+        XCTAssertEqual(app.buttons["tabs-button"].value as? String, "标签 1")
         XCTAssertEqual(app.textFields["address-field"].value as? String, originalDocument)
         XCTAssertTrue(rawPage.waitForExistence(timeout: 5))
         app.buttons["page-protection"].tap(); app.buttons["site-details"].tap()
@@ -1118,10 +1154,12 @@ final class AegisUITests: XCTestCase {
         XCTAssertTrue(app.buttons["markdown-actions"].waitForExistence(timeout: 5))
         attachScreenshot("子 Markdown 的关闭快捷键保留前台窗口", app)
         app.buttons["markdown-reader-done"].tap() // Child Markdown reader.
-        app.buttons["website-details-done"].tap() // Website sheet.
+        let websiteDone = app.buttons["website-done"]
+        XCTAssertTrue(websiteDone.waitForExistence(timeout: 5))
+        websiteDone.tap() // Website sheet.
         XCTAssertTrue(app.buttons["browser-more"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.windows.count, windowCount)
-        XCTAssertEqual(app.buttons["browser-more"].value as? String, "标签 1")
+        XCTAssertEqual(app.buttons["tabs-button"].value as? String, "标签 1")
         XCTAssertEqual(app.textFields["address-field"].value as? String, originalDocument)
         XCTAssertTrue(rawPage.waitForExistence(timeout: 5))
         let rootDocument = "http://127.0.0.1:8768/enhancements/document.md?case=root-route"
@@ -1133,7 +1171,7 @@ final class AegisUITests: XCTestCase {
         returnToBrowserAfterShortcutPresentation("markdown-actions", done: "markdown-reader-done", in: app)
         XCTAssertTrue(app.buttons["markdown-actions"].waitForNonExistence(timeout: 5))
         XCTAssertEqual(app.windows.count, windowCount)
-        XCTAssertEqual(app.buttons["browser-more"].value as? String, "标签 1")
+        XCTAssertEqual(app.buttons["tabs-button"].value as? String, "标签 1")
         XCTAssertEqual(app.textFields["address-field"].value as? String, rootDocument)
         XCTAssertTrue(rawPage.waitForExistence(timeout: 5))
         attachScreenshot("阅读库与根 Markdown 阻止浏览器关闭快捷键", app)

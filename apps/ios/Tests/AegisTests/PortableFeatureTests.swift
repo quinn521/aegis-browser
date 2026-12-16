@@ -26,6 +26,86 @@ final class PortableFeatureTests: XCTestCase {
         defaults.removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: folder)
     }
+    func testSiteEnvironmentLanguageValidationOnSave() throws {
+        let prefs = BrowserPreferences(defaults: defaults)
+        let site = try XCTUnwrap(URL(string: "https://example.org"))
+        let longTag = "en-x" + String(repeating: "-abcdefgh", count: 14)
+        for tag in ["enUS", "zhCN", "de-1996-1996", "en_US", "en-u", longTag] {
+            let environment = SiteEnvironment(language: tag)
+            let preset = SiteEnvironmentPreset(name: "Test", region: "亚洲", environment: environment)
+            XCTAssertThrowsError(try prefs.applyEnvironment(environment, to: site), tag)
+            XCTAssertThrowsError(try prefs.storePreset(preset, replacing: false), tag)
+        }
+        XCTAssertNil(prefs.site(for: site).environment)
+        XCTAssertTrue(prefs.environmentPresets.isEmpty)
+        for tag in ["", "zh-Hant-TW", "es-419", "de-1996", "en-US-u-ca-gregory-nu-latn", "fr-x-test"] {
+            try prefs.applyEnvironment(.init(language: " \(tag) ", timeZone: "UTC"), to: site)
+            XCTAssertEqual(prefs.site(for: site).environment?.language, tag)
+        }
+    }
+
+    func testSiteEnvironmentPresetSnapshotsSurviveEditingDeletionAndRestart() throws {
+        let prefs = BrowserPreferences(defaults: defaults)
+        let site = try XCTUnwrap(URL(string: "https://example.org/a"))
+        let other = try XCTUnwrap(URL(string: "https://example.org:8443/a"))
+        try prefs.setPrivacyCity("paris", for: site)
+        let paris = try XCTUnwrap(SiteEnvironmentCity.find("paris")).environment
+        XCTAssertEqual(prefs.site(for: site).resolvedEnvironment, paris)
+        XCTAssertNil(prefs.site(for: other).resolvedEnvironment)
+        var template = SiteEnvironmentPreset(name: "巴黎办公", region: "欧洲", environment: paris)
+        try prefs.storePreset(template, replacing: false)
+        try prefs.applyEnvironment(template.environment, presetID: template.id, to: site)
+        template.environment.language = "fr-CA"
+        template.environment.latitude = nil
+        template.environment.longitude = nil
+        try prefs.storePreset(template, replacing: true)
+        let restarted = BrowserPreferences(defaults: defaults)
+        XCTAssertEqual(restarted.site(for: site).resolvedEnvironment, paris)
+        XCTAssertEqual(restarted.environmentPresets, [template])
+        XCTAssertNil(restarted.site(for: site).environmentPresetID)
+        XCTAssertThrowsError(try restarted.storePreset(.init(name: template.name, region: "欧洲", environment: paris), replacing: false))
+        try restarted.deletePreset(template.id)
+        XCTAssertThrowsError(try restarted.storePreset(template, replacing: true))
+        let deleted = BrowserPreferences(defaults: defaults)
+        XCTAssertTrue(deleted.environmentPresets.isEmpty)
+        XCTAssertEqual(deleted.site(for: site).resolvedEnvironment, paris)
+        XCTAssertNil(deleted.site(for: site).environmentPresetID)
+        var invalid = paris
+        invalid.latitude = 91
+        XCTAssertThrowsError(try deleted.applyEnvironment(invalid, to: site))
+        invalid = paris
+        invalid.timeZone = "invalid/timezone"
+        XCTAssertThrowsError(try deleted.applyEnvironment(invalid, to: site))
+        invalid = paris
+        invalid.language = "not a tag"
+        XCTAssertThrowsError(try deleted.applyEnvironment(invalid, to: site))
+        XCTAssertEqual(deleted.site(for: site).resolvedEnvironment, paris)
+        try deleted.applyEnvironment(nil, to: site)
+        XCTAssertNil(deleted.site(for: site).resolvedEnvironment)
+        let device = SiteEnvironmentPreset(name: "默认办公", region: "亚洲", environment: .init())
+        try deleted.storePreset(device, replacing: false)
+        try deleted.applyEnvironment(device.environment, presetID: device.id, to: site)
+        XCTAssertEqual(deleted.site(for: site).environmentPresetID, device.id)
+        XCTAssertEqual(deleted.site(for: site).resolvedEnvironment, SiteEnvironment())
+    }
+
+    func testCustomRegionalValuesRespectStrictProtectionInWebKit() async throws {
+        let prefs = BrowserPreferences(defaults: defaults)
+        let site = try XCTUnwrap(URL(string: "http://127.0.0.1:8768/article"))
+        var values = prefs.values
+        values.strictFingerprinting = true
+        try prefs.save(values)
+        try prefs.applyEnvironment(.init(city: "办公室", language: "fr-CA", timeZone: "Europe/Paris"), to: site)
+        let tab = try await loaded(session(prefs))
+        let result = try await tab.webView.callAsyncJavaScript("""
+            let canvas;
+            try { document.createElement('canvas').toDataURL(); canvas = 'allowed'; }
+            catch (e) { canvas = e.name; }
+            return [navigator.language, new Intl.DateTimeFormat().resolvedOptions().timeZone, canvas];
+            """, arguments: [:], in: nil, contentWorld: .page)
+        XCTAssertEqual(result as? [String], ["fr-CA", "Europe/Paris", "SecurityError"])
+    }
+
     private func session(_ preferences: BrowserPreferences? = nil) -> BrowserSession {
         let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil),
             workspaceStore: WorkspaceStore(persistenceURL: folder.appendingPathComponent("workspaces.json")),
@@ -137,6 +217,59 @@ final class PortableFeatureTests: XCTestCase {
         XCTAssertThrowsError(try prefs.setSite(rule, for: URL(string: "file:///tmp/local")!))
         try prefs.setSite(nil, for: URL(string: "https://example.com")!)
         XCTAssertTrue(prefs.values.sites.isEmpty)
+    }
+
+    func testSiteGeolocationPolicyRespectsBothOriginsAndRestoresOnlyLocation() throws {
+        let prefs = BrowserPreferences(defaults: defaults)
+        let tab = try XCTUnwrap(session(prefs).activeTab)
+        let top = URL(string: "https://a.example.test")!, child = URL(string: "https://b.example.test:8443")!
+        let otherPort = URL(string: "https://b.example.test")!
+        var preserved = SitePreferences(); preserved.camera = .deny
+        try prefs.setSite(preserved, for: child)
+        XCTAssertEqual(tab.siteLocationDecision(top: top, requester: child, frame: child), .prompt)
+        try prefs.setGeolocationBlocked(true, for: child)
+        XCTAssertEqual(tab.siteLocationDecision(top: top, requester: child, frame: child), .deny)
+        XCTAssertEqual(tab.siteLocationDecision(top: top, requester: otherPort, frame: otherPort), .prompt)
+        XCTAssertEqual(tab.siteLocationDecision(top: top, requester: child, frame: top), .deny)
+        XCTAssertEqual(tab.siteLocationDecision(top: nil, requester: child, frame: child), .deny)
+        try prefs.setGeolocationBlocked(false, for: child)
+        XCTAssertEqual(BrowserPreferences(defaults: defaults).site(for: child), preserved)
+        try prefs.setGeolocationBlocked(true, for: top)
+        XCTAssertEqual(tab.siteLocationDecision(top: top, requester: child, frame: child), .deny)
+        try prefs.setGeolocationBlocked(false, for: top)
+        XCTAssertNil(prefs.values.sites[BrowserPreferences.origin(top)!])
+        XCTAssertEqual(tab.siteLocationDecision(top: top, requester: child, frame: child), .prompt)
+    }
+
+    func testLocationPermissionChangeEndsAnExistingWebViewWithoutReplayingItsRequest() throws {
+        let prefs = BrowserPreferences(defaults: defaults)
+        let tab = try XCTUnwrap(session(prefs).activeTab)
+        let oldView = tab.webView
+        let url = URL(string: "https://a.example.test")!
+        XCTAssertEqual(tab.siteLocationDecision(top: url, requester: url, frame: url), .prompt)
+        try prefs.setGeolocationBlocked(true, for: URL(string: "https://b.example.test")!)
+        XCTAssertTrue(tab.webView === oldView)
+        try prefs.setGeolocationBlocked(true, for: url)
+        XCTAssertFalse(tab.isResident)
+        XCTAssertNotNil(tab.loadingError)
+    }
+
+    func testPrivateTabHonorsAnExistingLocationBlockWithoutWritingSiteHistory() throws {
+        let prefs = BrowserPreferences(defaults: defaults), browser = session(prefs)
+        let normal = URL(string: "https://normal.example.test")!
+        let privateOnly = URL(string: "https://private.example.test")!
+        try prefs.setGeolocationBlocked(true, for: normal)
+        let bytes = defaults.data(forKey: "browser.preferences.v1")
+        browser.switchProfile(to: .privateMode)
+        let tab = try XCTUnwrap(browser.activeTab)
+        XCTAssertTrue(tab.profile.isPrivate)
+        XCTAssertNil(tab.siteLocationControlURL)
+        XCTAssertEqual(tab.siteLocationDecision(top: privateOnly, requester: normal, frame: normal), .deny)
+        XCTAssertEqual(tab.siteLocationDecision(top: privateOnly, requester: privateOnly, frame: privateOnly), .prompt)
+        XCTAssertThrowsError(try tab.setSiteLocationBlocked(true, for: privateOnly))
+        XCTAssertThrowsError(try tab.setSiteLocationBlocked(false, for: normal))
+        XCTAssertNil(prefs.values.sites[BrowserPreferences.origin(privateOnly)!])
+        XCTAssertEqual(bytes, defaults.data(forKey: "browser.preferences.v1"))
     }
 
     func testCorruptPreferencesRemainUntouchedUntilExplicitSave() throws {

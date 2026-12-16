@@ -1,5 +1,6 @@
 @testable import AccessKit
 import CryptoKit
+import CoreLocation
 import Network
 import SwiftUI
 import os
@@ -13,6 +14,122 @@ import XCTest
 /// Failed page reloads through the app HTTP CONNECT listener, not a test-only proxy socket.
 @MainActor
 final class AccessHostRecoveryWebKitTests: XCTestCase {
+    func testCityFormatsStayWithinTheSelectedWebsite() async throws {
+        let server = OriginReceipt(port: 0, body: "<title>站点格式</title>", echoRequestLanguage: true)
+        try await server.start()
+        defer { server.stop() }
+        let site = try XCTUnwrap(URL(string: "http://127.0.0.1:\(server.port)/"))
+        let other = try XCTUnwrap(URL(string: "http://localhost:\(server.port)/"))
+        let suite = "site-formats-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = BrowserPreferences(defaults: defaults)
+        try preferences.setPrivacyCity("paris", for: site)
+        let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), preferences: preferences)
+        defer { browser.closeWindow() }
+        let tab = try XCTUnwrap(browser.activeTab)
+        let window = show(tab.webView)
+        defer { window.isHidden = true }
+
+        func read(_ url: URL) async throws -> [String: String] {
+            tab.load(url)
+            try await waitUntil({ tab.liveCommittedDocumentURL == url && !tab.isLoading }, message: "等待站点提交")
+            let result = try await tab.webView.callAsyncJavaScript("""
+                const workerURL = URL.createObjectURL(new Blob([
+                    'onmessage=()=>postMessage([navigator.language,new Intl.DateTimeFormat().resolvedOptions().timeZone])'
+                ], {type: 'text/javascript'}));
+                const worker = new Worker(workerURL);
+                try {
+                    const [workerLanguage, workerZone] = await new Promise((resolve,reject) => {
+                        const timer = setTimeout(() => reject(Error('Worker 超时')), 5000);
+                        worker.onmessage = e => { clearTimeout(timer); resolve(e.data); };
+                        worker.onerror = e => { clearTimeout(timer); reject(Error(e.message)); };
+                        worker.postMessage(1);
+                    });
+                    return {language:navigator.language, zone:new Intl.DateTimeFormat().resolvedOptions().timeZone,
+                        utc:new Intl.DateTimeFormat('en',{timeZone:'UTC'}).resolvedOptions().timeZone,
+                        documentHeader:atob(document.querySelector('meta[name="request-language"]').content),
+                        workerLanguage, workerZone};
+                } finally { worker.terminate(); URL.revokeObjectURL(workerURL); }
+                """, arguments: [:], in: nil, contentWorld: .page)
+            return try XCTUnwrap(result as? [String: String])
+        }
+
+        let baseline = try await read(other.appendingPathComponent("baseline"))
+        let selected = try await read(site.appendingPathComponent("selected"))
+        let neighbor = try await read(other.appendingPathComponent("neighbor"))
+        XCTAssertFalse(try XCTUnwrap(baseline["documentHeader"]).isEmpty)
+        XCTAssertEqual(selected["language"], "fr")
+        XCTAssertEqual(selected["zone"], "Europe/Paris")
+        XCTAssertEqual(selected["utc"], "UTC")
+        XCTAssertEqual(neighbor, baseline)
+        try preferences.setPrivacyCity(nil, for: site)
+        let restored = try await read(site.appendingPathComponent("restored"))
+        XCTAssertEqual(restored, baseline)
+        let data = try JSONEncoder().encode(["baseline": baseline, "paris": selected, "neighbor": neighbor, "restored": restored])
+        let receipt = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
+        receipt.name = "iOS-站点与Worker格式"
+        receipt.lifetime = .keepAlways
+        add(receipt)
+    }
+
+    func testDeniedDeviceLocationWithCityPresetReturnsPermissionError() async throws {
+        guard CLLocationManager().authorizationStatus == .denied else {
+            throw XCTSkip("请先在专用验收设备拒绝 Aegis 的系统定位权限")
+        }
+        let server = OriginReceipt(port: 0, body: "<title>定位权限</title>")
+        try await server.start()
+        defer { server.stop() }
+        let site = try XCTUnwrap(URL(string: "http://127.0.0.1:\(server.port)/denied-location"))
+        let suite = "site-denied-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = BrowserPreferences(defaults: defaults)
+        try preferences.setPrivacyCity("paris", for: site)
+        let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), preferences: preferences)
+        defer { browser.closeWindow() }
+        let tab = try XCTUnwrap(browser.activeTab)
+        let window = show(tab.webView)
+        defer { window.isHidden = true }
+        tab.load(site)
+        try await waitUntil({ tab.liveCommittedDocumentURL == site && !tab.isLoading }, message: "等待定位测试网页")
+        let result = try await tab.webView.callAsyncJavaScript("""
+            const position = new Promise(resolve => navigator.geolocation.getCurrentPosition(
+                () => resolve(0), error => resolve(error.code), {timeout:4000}));
+            const code = await Promise.race([position,new Promise(resolve=>setTimeout(()=>resolve(-1),6000))]);
+            return {language:navigator.language, code};
+            """, arguments: [:], in: nil, contentWorld: .page)
+        let reading = try XCTUnwrap(result as? [String: Any])
+        XCTAssertEqual(reading["language"] as? String, "fr")
+        XCTAssertEqual(reading["code"] as? Int, 1, "系统拒绝定位后，网页应收到权限拒绝")
+    }
+
+    func testNativeSiteGeolocationDenialReachesWebKitPage() async throws {
+        guard BrowserTab.supportsSiteLocationPrivacy else { throw XCTSkip("需要 iOS 27 的 WebKit 定位权限回调") }
+        let server = OriginReceipt(port: 18_289, body: "<html><title>Location</title></html>")
+        try await server.start(); defer { server.stop() }
+        let home = try XCTUnwrap(URL(string: "http://127.0.0.1:\(server.port)/"))
+        let suite = "site-location-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = BrowserPreferences(defaults: defaults)
+        try prefs.setGeolocationBlocked(true, for: home)
+        let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), preferences: prefs)
+        defer { browser.closeWindow() }
+        let tab = try XCTUnwrap(browser.activeTab)
+        let view = tab.webView, window = show(view)
+        defer { window.isHidden = true }
+        tab.load(home)
+        try await waitUntil({ tab.liveCommittedDocumentURL == home && !tab.isLoading }, message: "本机定位测试页已提交")
+        let result = try await view.callAsyncJavaScript("""
+            return await new Promise(resolve => navigator.geolocation.getCurrentPosition(
+              () => resolve(0), e => resolve(e.code), {timeout: 3000}));
+            """, arguments: [:], in: nil, contentWorld: .page)
+        XCTAssertEqual(result as? Int, 1)
+        try prefs.setGeolocationBlocked(false, for: home)
+        // 恢复后旧页面需重新打开，这也证明上述拒绝确实经过我们的原生权限决定。
+        XCTAssertFalse(tab.isResident)
+    }
     func testSameDocumentHistoryUpdatesVisibleAddressWithoutReauthorizingRoute() async throws {
         let server = OriginReceipt(port: 18_291, body: "<html><title>History</title><p>Home</p></html>")
         try await server.start()
@@ -2043,13 +2160,15 @@ private final class OriginReceipt: @unchecked Sendable {
     private let tls: NWProtocolTLS.Options?
     private let redirects: [String: URL]
     private let responseDelay: TimeInterval
+    private let echoRequestLanguage: Bool
     init(port: UInt16, body: String = "ok", tls: NWProtocolTLS.Options? = nil, redirects: [String: URL] = [:],
-         responseDelay: TimeInterval = 0) {
+         responseDelay: TimeInterval = 0, echoRequestLanguage: Bool = false) {
         requestedPort = port
         self.body = body
         self.tls = tls
         self.redirects = redirects
         self.responseDelay = responseDelay
+        self.echoRequestLanguage = echoRequestLanguage
     }
 
     var transcript: String { lock.withLock { $0 } }
@@ -2115,23 +2234,33 @@ private final class OriginReceipt: @unchecked Sendable {
             guard let self, error == nil else { connection.cancel(); return }
             var request = prefix
             if let data { request.append(data) }
-            guard let end = request.range(of: Data([13, 10])) else {
+            let delimiter = self.echoRequestLanguage ? Data([13, 10, 13, 10]) : Data([13, 10])
+            guard let end = request.range(of: delimiter) else {
                 if complete { connection.cancel() }
                 else { self.receiveRequestLine(connection, prefix: request) }
                 return
             }
-            self.respond(connection, requestLine: String(decoding: request[..<end.lowerBound], as: UTF8.self))
+            let lines = String(decoding: request[..<end.lowerBound], as: UTF8.self).components(separatedBy: "\r\n")
+            var language: String?
+            if self.echoRequestLanguage {
+                language = lines.dropFirst().first { $0.lowercased().hasPrefix("accept-language:") }
+                    .map { $0.dropFirst("accept-language:".count).trimmingCharacters(in: .whitespaces) } ?? ""
+            }
+            self.respond(connection, requestLine: lines[0], language: language)
         }
     }
 
-    private func respond(_ connection: NWConnection, requestLine: String) {
+    private func respond(_ connection: NWConnection, requestLine: String, language: String?) {
         lock.withLock { $0.append(requestLine + "\r\n") }
         let path = requestLine.split(separator: " ", maxSplits: 2).dropFirst().first.map(String.init)
         let response: String
         if let path, let target = redirects[path] {
             response = "HTTP/1.1 302 Found\r\nLocation: \(target.absoluteString)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         } else {
-            response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            // 只给站点格式测试返回服务端收到的语言。编码后的值可以安全放入 HTML 属性。
+            let marker = language.map { "<meta name=\"request-language\" content=\"\(Data($0.utf8).base64EncodedString())\">" } ?? ""
+            let page = marker + body
+            response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: \(page.utf8.count)\r\nConnection: close\r\n\r\n\(page)"
         }
         queue.asyncAfter(deadline: .now() + responseDelay) {
             connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
@@ -4188,8 +4317,12 @@ extension AccessHostRecoveryWebKitTests {
         try await checkOverseasCategoryExits(.signedPause)
     }
 
+    func testYouTubeSignInKeepsGoogleAccountLandingOnTheApprovedVideoRoute() async throws {
+        try await checkOverseasCategoryExits(.youtubeSignIn)
+    }
+
     private enum OverseasExitScenario {
-        case categories, officialCategories, legacyReuse, canonicalLanding, domesticOverlap, domesticManual, signedPause
+        case categories, officialCategories, legacyReuse, canonicalLanding, domesticOverlap, domesticManual, signedPause, youtubeSignIn
     }
 
     private func checkOverseasCategoryExits(_ scenario: OverseasExitScenario) async throws {
@@ -4202,7 +4335,9 @@ extension AccessHostRecoveryWebKitTests {
             (.reference, "archive.org", "ARCHIVE"), (.cloud, "www.dropbox.com", "DROPBOX")
         ]
         let domesticHost = "www.debian.org"
-        let hosts = Set(choices.map(\.host)).union(["google.com", domesticHost])
+        let googleAccountHost = "accounts.google.com"
+        var hosts = Set(choices.map(\.host)).union(["google.com", domesticHost])
+        if scenario == .youtubeSignIn { hosts.insert(googleAccountHost) }
         let candidate: AccessGeoSiteAdmission.Candidate
         if scenario == .officialCategories {
             let (metadata, database, checksum) = try await Vector.frozenOfficialAssets()
@@ -4212,11 +4347,16 @@ extension AccessHostRecoveryWebKitTests {
             XCTAssertEqual(candidate.receipt.tag, "20261120235103")
         } else {
             let domestic = scenario == .domesticOverlap ? Vector.selectedProjection : Data()
-            let positives = choices.map { Vector.rule(3, $0.host) } + [Vector.rule(3, domesticHost)]
+            var positives = choices.map { Vector.rule(3, $0.host) } + [Vector.rule(3, domesticHost)]
+            if scenario == .youtubeSignIn { positives.append(Vector.rule(3, googleAccountHost)) }
             let data = domestic + Vector.group("GFWLIST-CN", rules: positives)
                 + Vector.group("GFWLIST-CN-EXCLUDE", rules: [])
                 + choices.reduce(into: Data()) { data, entry in
-                    data.append(Vector.group(entry.source, rules: [Vector.rule(3, entry.host)]))
+                    var rules = [Vector.rule(3, entry.host)]
+                    if scenario == .youtubeSignIn && entry.source == "GOOGLE" {
+                        rules.append(Vector.rule(3, googleAccountHost))
+                    }
+                    data.append(Vector.group(entry.source, rules: rules))
                 }
             candidate = try Vector.admit(data, newer: true, includeOverseas: true)
         }
@@ -4237,8 +4377,10 @@ extension AccessHostRecoveryWebKitTests {
               if (location.pathname === '/selected-DEV') history.replaceState({}, '', '/repo');
             </script>
             """ : "<title>Managed category</title>"
-        let managed = OriginReceipt(port: 0, body: managedBody, tls: managedTLS,
-                                    redirects: ["/web-apex": landing])
+        let googleSignIn = try XCTUnwrap(URL(string: "https://\(googleAccountHost)/ServiceLogin?service=youtube"))
+        var redirects = ["/web-apex": landing]
+        if scenario == .youtubeSignIn { redirects["/youtube-sign-in"] = googleSignIn }
+        let managed = OriginReceipt(port: 0, body: managedBody, tls: managedTLS, redirects: redirects)
         let original = OriginReceipt(port: 0, body: "<title>Original category</title>", tls: originalTLS)
         try await managed.start()
         defer { managed.stop() }
@@ -4252,6 +4394,7 @@ extension AccessHostRecoveryWebKitTests {
         case .officialCategories: 18_708
         case .domesticManual: 18_710
         case .signedPause: 18_712
+        case .youtubeSignIn: 18_714
         }
         let originalPort = managedPort + 1
         let proxy = try await makeListener(port: managedPort, tunnels: FixtureOriginTunnels(port: managed.port, hosts: hosts, connectDelay: .milliseconds(350)))
@@ -4296,6 +4439,31 @@ extension AccessHostRecoveryWebKitTests {
             XCTAssertFalse(other.transcript.contains(marker))
         }
 
+        if scenario == .youtubeSignIn {
+            try await choose(.ai)
+            try await witness(googleAccountHost, path: "unapproved-google-account", managed: false)
+            try await choose(.video)
+            try await witness("www.youtube.com", path: "youtube-home", managed: true)
+            _ = try await tab.webView.evaluateJavaScript("""
+                const login = document.createElement('a');
+                login.href = '/youtube-sign-in';
+                login.textContent = 'Sign in';
+                document.body.appendChild(login);
+                login.click();
+                true;
+                """)
+            try await waitUntil(seconds: 45, {
+                let view = tab.webView
+                if view.navigationDelegate !== navigation { view.navigationDelegate = navigation }
+                attach(view, to: window)
+                return tab.liveCommittedDocumentURL == googleSignIn && !tab.isLoading
+            }, message: "Expected the YouTube sign-in link to reach Google Accounts")
+            XCTAssertTrue(managed.transcript.contains("GET /youtube-sign-in "))
+            XCTAssertTrue(managed.transcript.contains("GET /ServiceLogin?service=youtube "))
+            XCTAssertFalse(original.transcript.contains("GET /ServiceLogin?service=youtube "))
+            XCTAssertEqual(coordinator.snapshot(for: tab).overseasGrant, .categories([.video], release: candidate.receipt.tag))
+            return
+        }
         if scenario == .domesticOverlap {
             try await witness(domesticHost, path: "domestic-only", managed: true)
             XCTAssertNil(coordinator.snapshot(for: tab).overseasGrant)

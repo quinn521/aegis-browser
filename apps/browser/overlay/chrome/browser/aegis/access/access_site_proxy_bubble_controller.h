@@ -99,6 +99,16 @@ class AccessSiteProxyBubbleController : public base::SupportsUserData::Data {
   // prepared listener awaits its first publication, or the active acknowledged
   // listener can be reused for this site without re-registration.
   bool CanSelectTestProfileForSite(const AccessSiteHost& host) const;
+  std::optional<std::string> SelectableStrictProxyGroup() const;
+  bool IsStrictBindingReady(const AccessSiteHost& host,
+                            const std::string& group) const;
+  bool SetStrictSiteProxy(const AccessSiteHost& host,
+                          const std::optional<std::string>& group,
+                          base::OnceClosure reload);
+  bool SetFixedHttpsProxyForSite(const AccessSiteHost& host,
+                                 const GURL& endpoint, base::OnceClosure on_bound);
+  std::optional<GURL> SavedFixedHttpsProxy(const std::string& group) const;
+  void ObserveFixedHttpsProxyResult(const std::string& group, int net_error);
   bool RequestTestProfileForSite(const AccessSiteHost& host);
   void OnTestProfileListenerAuthFault(
       const OwnershipKey& owner, const aegis_access::GenerationTuple& observed,
@@ -107,6 +117,9 @@ class AccessSiteProxyBubbleController : public base::SupportsUserData::Data {
   void OnTestProfileListenerLost(const OwnershipKey& owner,
                                  const std::string& group,
                                  const std::string& registration_id);
+  // Purges account-bound per-site proxy rules on sign-out, 401/403, cookie
+  // deletion, or account switch without touching manual Test Profiles.
+  void PurgeAccountBoundSiteChoices();
 #endif
   // Called only after Browser-owned policy evaluation selects this local
   // group. Restores its runtime binding without mutating persisted intent.
@@ -145,6 +158,21 @@ class AccessSiteProxyBubbleController : public base::SupportsUserData::Data {
   // Original-tab retry admission for a manual Test Profile binding that does
   // not depend on the legacy DEV node file. Route checks stay at preparation.
   bool HasManualTestProfileRetryBinding() const;
+  void PublishStrictSiteProxy(AccessSiteHost host, OwnershipKey owner,
+                              AccessLocalCoreReady selected,
+                              std::optional<uint64_t> revision,
+                              base::OnceClosure reload, bool restored);
+  void PublishFixedHttpsSite(AccessSiteHost host, OwnershipKey owner,
+                             std::string group, base::OnceClosure on_bound, bool restored);
+  void FlushStrictPinAndInitialize(const OwnershipKey& owner,
+                                   base::OnceCallback<void(bool)> publish);
+  void RestoreFixedHttpsProxy(const OwnershipKey& owner, const std::string& group,
+                              base::OnceCallback<void(bool)> completion);
+  std::optional<aegis_access::RegisteredProxyEndpoint> RegisterFixedHttpsProxy(
+      const OwnershipKey& owner, const std::string& group,
+      const aegis_access::GenerationTuple& common);
+  std::set<std::string> unavailable_fixed_groups_;
+  std::map<std::string, std::vector<base::OnceCallback<void(bool)>>> fixed_proxy_waiters_;
   // |host| null: any committed site rule selects a Test Profile group.
   bool HasCommittedTestProfileSite(const AccessSiteHost* host) const;
 #endif
@@ -210,6 +238,19 @@ class AccessSiteProxyBubbleController : public base::SupportsUserData::Data {
   base::OneShotTimer saved_test_profile_publication_timer_;
   bool test_profile_revoker_installed_ = false;
   std::map<AccessSiteHost, std::string> test_profile_sites_;
+  bool UsesManagedAccountNodeSource() const;
+  void ObserveAccountNodeSource();
+  void OnAccountNodeSourceStateChanged(bool purge_account_state);
+  void OnAccountCorePrepared(AccessSiteHost host,
+                             OwnershipKey owner,
+                             AccessLocalCoreReady result);
+  void OnCommittedAccountCoreVerified(AccessSiteHost host,
+                                      uint64_t attempt,
+                                      AccessLocalCoreReady result);
+  void DrainPendingAccountSitePurge();
+  base::CallbackListSubscription account_node_source_subscription_;
+  std::vector<AccessSiteHost> pending_account_purge_hosts_;
+  bool verifying_account_core_ = false;
 #endif
   bool RegisterPreparedCore(const OwnershipKey& owner,
                             const AccessLocalCoreReady& result);
@@ -231,7 +272,8 @@ class AccessSiteProxyBubbleController : public base::SupportsUserData::Data {
       AccessSiteProxyLocalProxyReadyInfo* out) const;
   void BeginEnablePublication(const AccessSiteHost& host,
       AccessSiteProxyLocalProxyReadyInfo ready,
-      base::OnceCallback<void(AccessMutationTransactionResult)> completion = {});
+      base::OnceCallback<void(AccessMutationTransactionResult)> completion = {},
+      bool strict = false);
   void BeginDisablePublication(const AccessSiteHost& host, base::OnceClosure on_disabled);
   void OnPublicationComplete(AccessSiteHost host,
                              bool enabling,

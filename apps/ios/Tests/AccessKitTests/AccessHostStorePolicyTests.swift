@@ -416,6 +416,48 @@ final class AccessHostStorePolicyTests: XCTestCase {
         XCTAssertEqual(registry.endpoint(scopeID: "ordinary", host: host, isPrivate: false)?.port, 18081)
     }
 
+    @MainActor
+    func testIncompatibleBindingContractOrCoreEndpointIsRejectedFailClosed() throws {
+        let registry = AccessHostDataStoreRegistry()
+        let host = try self.host("example.com")
+
+        let unsupportedVersion = AccessManagedProxyEndpoint(
+            identity: "entry-v2",
+            generation: 1,
+            loopbackHost: "127.0.0.1",
+            port: 18081,
+            state: .ready,
+            contractVersion: 2,
+            coreID: "xray"
+        )
+        XCTAssertEqual(unsupportedVersion.bindingCompatibility, .requiresRebindUnsupportedVersion)
+        XCTAssertFalse(unsupportedVersion.hasAdmittedBinding)
+        XCTAssertFalse(registry.setEndpoint(unsupportedVersion, scopeID: "ordinary", host: host, isPrivate: false))
+        XCTAssertEqual(registry.endpoint(scopeID: "ordinary", host: host, isPrivate: false)?.state, .failed)
+        XCTAssertNil(registry.storeForTab(
+            tabID: "a", scopeID: "ordinary", isPrivate: false,
+            targetHost: host, boundHost: nil, intent: .on
+        ))
+
+        let unsupportedCore = AccessManagedProxyEndpoint(
+            identity: "entry-other-core",
+            generation: 2,
+            loopbackHost: "127.0.0.1",
+            port: 18082,
+            state: .ready,
+            contractVersion: 1,
+            coreID: "sing-box"
+        )
+        XCTAssertEqual(unsupportedCore.bindingCompatibility, .requiresRebindUnsupportedCore)
+        XCTAssertFalse(unsupportedCore.hasAdmittedBinding)
+        XCTAssertFalse(registry.setEndpoint(unsupportedCore, scopeID: "ordinary", host: host, isPrivate: false))
+        XCTAssertEqual(registry.endpoint(scopeID: "ordinary", host: host, isPrivate: false)?.state, .failed)
+        XCTAssertNil(registry.storeForTab(
+            tabID: "a", scopeID: "ordinary", isPrivate: false,
+            targetHost: host, boundHost: nil, intent: .on
+        ))
+    }
+
     private func readyEndpoint(
         generation: UInt64,
         port: UInt16 = 18081,

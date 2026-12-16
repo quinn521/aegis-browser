@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updated": "2026-11-27",
+  "updated": "2026-12-11",
   "platforms": [
     "macOS",
     "Windows",
@@ -1386,16 +1386,21 @@
         "Android": {
           "status": "source",
           "reason": {
-            "zh-CN": "已纳入共享 Chromium 功能合同；本轮未重跑该端原生验收。",
-            "en": "Included in the shared Chromium feature contract; native acceptance was not rerun for this platform.",
-            "zh-TW": "已納入共享 Chromium 功能合同；本輪未重跑該端原生驗收。"
+            "zh-CN": "安卓通过账户节点为单个网站选择直连或服务节点，也可跟随智能加速规则。",
+            "en": "Android supports direct or account-node routing per site and automatic acceleration rules.",
+            "zh-TW": "Android 可為個別網站選擇直連或帳戶節點，也可跟隨智慧加速規則。"
           },
           "source": [
             "apps/browser/release-feature-contract.json",
-            "apps/browser/overlay/chrome/browser/aegis/aegis_prefs.cc"
+            "apps/browser/overlay/chrome/browser/aegis/aegis_prefs.cc",
+            "apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch",
+            "apps/browser/patches-android/0375-integrate-access-a3-manual-and-automatic.patch",
+            "apps/browser/patches-android/0376-package-android-access-core.patch"
           ],
-          "validation": "not-run",
-          "evidence": []
+          "validation": "emulator",
+          "evidence": [
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ]
         },
         "iOS": {
           "status": "partial",
@@ -1545,6 +1550,138 @@
           },
           "source": [
             "apps/ios/AegisApp/Info.plist"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "macos-sparkle-update",
+      "name": {
+        "zh-CN": "Mac 手动升级与 Sparkle 更新",
+        "en": "Mac manual and Sparkle updates",
+        "zh-TW": "Mac 手動升級與 Sparkle 更新"
+      },
+      "platforms": {
+        "macOS": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "旧客户端保留手动升级入口，Sparkle 客户端可下载并经用户确认安装。正式签名包的升级回读待验。",
+            "en": "Legacy clients retain manual updates. Sparkle clients can download an update and ask for installation. Upgrading to a signed release still needs verification.",
+            "zh-TW": "舊版用戶端保留手動升級入口，Sparkle 用戶端可下載更新並請使用者確認安裝。正式簽署套件的升級結果待驗。"
+          },
+          "source": [
+            "apps/browser/overlay/chrome/browser/mac/aegis_update/sparkle_updater.mm",
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Windows": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "Windows 使用桌面 GitHub 更新入口。Sparkle 属于 Mac 发行链路。",
+            "en": "Windows uses the desktop GitHub updater. Sparkle serves the Mac release channel.",
+            "zh-TW": "Windows 使用桌面 GitHub 更新入口。Sparkle 用於 Mac 發行管道。"
+          },
+          "source": [
+            "apps/browser/overlay/chrome/browser/ui/webui/help/aegis_github_update.cc",
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Android": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "Android 通过本平台的应用包和分发流程交付更新。",
+            "en": "Android delivers updates through its own package and distribution flow.",
+            "zh-TW": "Android 透過本平台的應用程式套件及分發流程交付更新。"
+          },
+          "source": [
+            "scripts/release/android-delivery.py",
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "iOS": {
+          "status": "system",
+          "reason": {
+            "zh-CN": "iOS 安装和更新遵循系统分发流程。",
+            "en": "iOS installation and updates follow the system distribution flow.",
+            "zh-TW": "iOS 安裝和更新遵循系統分發流程。"
+          },
+          "source": [
+            "apps/ios/AegisApp/Info.plist",
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "aegis-link-desktop-sync",
+      "name": {
+        "zh-CN": "Aegis Link 桌面账号与资料同步",
+        "en": "Aegis Link desktop accounts and profile sync",
+        "zh-TW": "Aegis Link 桌面帳號與設定檔同步"
+      },
+      "platforms": {
+        "macOS": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "桌面账号页实现登录及加密书签同步。正式包的双资料同步与旧资料迁移待验。",
+            "en": "The desktop account page supports sign-in and encrypted bookmark sync. Sync between profiles and migration of legacy data still need release-package testing.",
+            "zh-TW": "桌面帳號頁實作登入及加密書籤同步。正式套件的跨設定檔同步及舊資料遷移待驗。"
+          },
+          "source": [
+            "apps/browser/overlay/chrome/browser/ui/webui/aegis/link_account_handler.cc",
+            "apps/browser/overlay/chrome/browser/resources/aegis/account_sync.js",
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Windows": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "桌面账号页实现登录及加密书签同步。正式包的双资料同步与旧资料迁移待验。",
+            "en": "The desktop account page supports sign-in and encrypted bookmark sync. Sync between profiles and migration of legacy data still need release-package testing.",
+            "zh-TW": "桌面帳號頁實作登入及加密書籤同步。正式套件的跨設定檔同步及舊資料遷移待驗。"
+          },
+          "source": [
+            "apps/browser/overlay/chrome/browser/ui/webui/aegis/link_account_handler.cc",
+            "apps/browser/overlay/chrome/browser/resources/aegis/account_sync.js",
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Android": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "当前 Aegis Link 账号与资料同步的发布范围限于 Mac 和 Windows。",
+            "en": "The current Aegis Link account and profile sync release scope covers Mac and Windows.",
+            "zh-TW": "目前 Aegis Link 帳號與設定檔同步的發行範圍涵蓋 Mac 與 Windows。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "iOS": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "当前 Aegis Link 账号与资料同步的发布范围限于 Mac 和 Windows。",
+            "en": "The current Aegis Link account and profile sync release scope covers Mac and Windows.",
+            "zh-TW": "目前 Aegis Link 帳號與設定檔同步的發行範圍涵蓋 Mac 與 Windows。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
           ],
           "validation": "not-run",
           "evidence": []
@@ -3609,6 +3746,870 @@
             "apps/browser/release-feature-contract.json",
             "apps/browser/patches/0555-complete-aim-permission-dismissal-focus.patch",
             "apps/browser/patches/0556-complete-permission-focus-across-voice-and-window-handoff.patch"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "mac-site-content-language",
+      "name": {
+        "zh-CN": "Mac 站点内容语言与重定向范围",
+        "en": "macOS per-site language and redirects",
+        "zh-TW": "Mac 站點內容語言與重新導向範圍"
+      },
+      "platforms": {
+        "macOS": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "381 已核对法语主文档和德语子框架的请求，并回读主页面语言。",
+            "en": "Build 381 checked French document and German subframe headers and the page language.",
+            "zh-TW": "381 已核對法語主文件與德語子框架的請求，並讀回主頁面的語言。"
+          },
+          "source": [
+            "apps/browser/patches/0677-site-environment-engine.patch",
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ],
+          "validation": "native",
+          "evidence": [
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ]
+        },
+        "Windows": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "Windows x64 测试包验证过三个站点的语言与时区，重定向和所有 Worker 组合仍待复测。",
+            "en": "A Windows x64 build tested language and time zones on three sites. Redirects and all worker combinations still need coverage.",
+            "zh-TW": "Windows x64 測試包已驗證三個網站的語言與時區，重新導向和各類 Worker 仍待複測。"
+          },
+          "source": [
+            "apps/browser/patches/0677-site-environment-engine.patch",
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ],
+          "validation": "native",
+          "evidence": [
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ]
+        },
+        "Android": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "385 在 Pixel 9 Pro Fold 与模拟器通过请求头、网页、三类 Worker、跨站与重启检查。",
+            "en": "Build 385 passed header, page, three worker types, cross-site and restart checks on Pixel 9 Pro Fold and the emulator.",
+            "zh-TW": "385 在 Pixel 9 Pro Fold 與模擬器通過請求標頭、網頁、三類 Worker、跨站與重新啟動檢查。"
+          },
+          "source": [
+            "apps/browser/patches-android/0395-integrate-validated-site-settings.patch",
+            "apps/browser/patches-android/v8/0004-site-formatting.patch",
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ],
+          "validation": "native",
+          "evidence": [
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ]
+        },
+        "iOS": {
+          "status": "partial",
+          "reason": {
+            "zh-CN": "26.5 模拟器中，城市预设改变页面语言。主文档请求头与专用 Worker 仍用系统默认语言。",
+            "en": "On Simulator 26.5, city presets changed the page language. The document request header and dedicated worker retained the system language.",
+            "zh-TW": "26.5 模擬器中，城市預設改變頁面語言，主文件請求標頭及專用 Worker 保留系統預設語言。"
+          },
+          "source": [
+            "apps/ios/BrowserKit/BrowserPreferences.swift",
+            "apps/ios/AegisApp/WebsiteEnhancementsView.swift"
+          ],
+          "validation": "simulator",
+          "evidence": [
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ]
+        }
+      }
+    },
+    {
+      "id": "android-site-content-language",
+      "name": {
+        "zh-CN": "Android 网页信息中的站点内容语言",
+        "en": "Android Page Info site language",
+        "zh-TW": "Android 網頁資訊中的站點內容語言"
+      },
+      "platforms": {
+        "macOS": {
+          "status": "partial",
+          "reason": {
+            "zh-CN": "本端有独立的网站设置入口，适用范围和验收按该端实现核对。",
+            "en": "This platform has a separate site settings path with its own scope and acceptance criteria.",
+            "zh-TW": "本端有獨立的網站設定入口，適用範圍與驗收依該端實作核對。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json",
+            "apps/browser/overlay/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Windows": {
+          "status": "partial",
+          "reason": {
+            "zh-CN": "Windows x64 测试包验证过三个站点的语言与时区，重定向和所有 Worker 组合仍待复测。",
+            "en": "A Windows x64 build tested language and time zones on three sites. Redirects and all worker combinations still need coverage.",
+            "zh-TW": "Windows x64 測試包已驗證三個網站的語言與時區，重新導向和各類 Worker 仍待複測。"
+          },
+          "source": [
+            "apps/browser/patches/0677-site-environment-engine.patch",
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ],
+          "validation": "native",
+          "evidence": [
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ]
+        },
+        "Android": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "385 在 Pixel 9 Pro Fold 与模拟器通过请求头、网页、三类 Worker、跨站与重启检查。",
+            "en": "Build 385 passed header, page, three worker types, cross-site and restart checks on Pixel 9 Pro Fold and the emulator.",
+            "zh-TW": "385 在 Pixel 9 Pro Fold 與模擬器通過請求標頭、網頁、三類 Worker、跨站與重新啟動檢查。"
+          },
+          "source": [
+            "apps/browser/patches-android/0395-integrate-validated-site-settings.patch",
+            "apps/browser/patches-android/v8/0004-site-formatting.patch",
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ],
+          "validation": "native",
+          "evidence": [
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ]
+        },
+        "iOS": {
+          "status": "partial",
+          "reason": {
+            "zh-CN": "26.5 模拟器中，城市预设改变页面语言。主文档请求头与专用 Worker 仍用系统默认语言。",
+            "en": "On Simulator 26.5, city presets changed the page language. The document request header and dedicated worker retained the system language.",
+            "zh-TW": "26.5 模擬器中，城市預設改變頁面語言，主文件請求標頭及專用 Worker 保留系統預設語言。"
+          },
+          "source": [
+            "apps/ios/BrowserKit/BrowserPreferences.swift",
+            "apps/ios/AegisApp/WebsiteEnhancementsView.swift"
+          ],
+          "validation": "simulator",
+          "evidence": [
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ]
+        }
+      }
+    },
+    {
+      "id": "mac-site-fingerprint-exceptions",
+      "name": {
+        "zh-CN": "Mac 精确主机指纹防护例外",
+        "en": "macOS exact-host fingerprint protection exceptions",
+        "zh-TW": "Mac 精確主機指紋防護例外"
+      },
+      "platforms": {
+        "macOS": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "发行合同列有本端的实现和回归要求。",
+            "en": "The release contract defines implementation and regression coverage for this platform.",
+            "zh-TW": "發行合約列有本端的實作與回歸要求。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json",
+            "apps/browser/overlay/third_party/blink/common/aegis/fingerprint_guard.cc"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Windows": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "桌面盾牌已接入各站点的指纹保护模式；尚缺 Windows 跨重启及跨站的本机复测。",
+            "en": "The desktop shield exposes per-site fingerprint protection modes. Cross-restart and cross-site Windows tests remain open.",
+            "zh-TW": "桌面盾牌已接入各網站的指紋保護模式；仍待 Windows 跨重新啟動及跨站的實機複測。"
+          },
+          "source": [
+            "apps/browser/patches/0677-site-environment-engine.patch",
+            "apps/browser/overlay/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Android": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "Android 的「本站设置与权限」已接入跟随全局、本站固定、每次启动随机和本站关闭四档。",
+            "en": "The Android site settings panel supports the global default, a fixed value for this host, a new value per launch, and switching protection off for this host.",
+            "zh-TW": "Android 的「本站設定與權限」已接入跟隨全域、本站固定、每次啟動隨機與本站關閉四種模式。"
+          },
+          "source": [
+            "apps/browser/patches-android/0395-integrate-validated-site-settings.patch"
+          ],
+          "validation": "native",
+          "evidence": [
+            "docs/audit/android-site-fingerprint-passkeys-2026-12-10.zh-CN.md"
+          ]
+        },
+        "iOS": {
+          "status": "partial",
+          "reason": {
+            "zh-CN": "已有严格指纹防护。普通标签的城市预设说明画布和音频保持原样，私密标签隐藏城市选择。桌面四档尚未移植。",
+            "en": "Strict fingerprint protection is present. The regular-tab city picker describes unmodified canvas and audio. Private tabs hide the picker. The four desktop modes are outstanding.",
+            "zh-TW": "已有嚴格指紋防護。一般標籤的城市預設說明畫布及音訊維持原樣，私密標籤隱藏城市選擇。桌面四種模式尚未移植。"
+          },
+          "source": [
+            "apps/ios/BrowserKit/BrowserPreferences.swift",
+            "apps/ios/AegisApp/WebsiteEnhancementsView.swift"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "mac-storage-partition",
+      "name": {
+        "zh-CN": "Mac 跨站存储隔离",
+        "en": "macOS cross-site storage isolation",
+        "zh-TW": "Mac 跨站儲存隔離"
+      },
+      "platforms": {
+        "macOS": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "发行合同列有本端的实现和回归要求。",
+            "en": "The release contract defines implementation and regression coverage for this platform.",
+            "zh-TW": "發行合約列有本端的實作與回歸要求。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json",
+            "apps/browser/scripts/verify-storage-partition-runtime.mjs"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Windows": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 macOS，本端没有登记同一实现。",
+            "en": "This contract is scoped to macOS and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 macOS，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Android": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 macOS，本端没有登记同一实现。",
+            "en": "This contract is scoped to macOS and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 macOS，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "iOS": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 macOS，本端没有登记同一实现。",
+            "en": "This contract is scoped to macOS and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 macOS，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "mac-web-battery",
+      "name": {
+        "zh-CN": "Mac 网页电池信息保护",
+        "en": "macOS web battery privacy",
+        "zh-TW": "Mac 網頁電池資訊保護"
+      },
+      "platforms": {
+        "macOS": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "发行合同列有本端的实现和回归要求。",
+            "en": "The release contract defines implementation and regression coverage for this platform.",
+            "zh-TW": "發行合約列有本端的實作與回歸要求。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json",
+            "apps/browser/scripts/verify-web-battery-runtime.mjs"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Windows": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 macOS，本端没有登记同一实现。",
+            "en": "This contract is scoped to macOS and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 macOS，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Android": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 macOS，本端没有登记同一实现。",
+            "en": "This contract is scoped to macOS and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 macOS，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "iOS": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 macOS，本端没有登记同一实现。",
+            "en": "This contract is scoped to macOS and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 macOS，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "mac-strict-site-proxy",
+      "name": {
+        "zh-CN": "Mac 严格站点代理与预连接隔离",
+        "en": "macOS strict site proxy and preconnect isolation",
+        "zh-TW": "Mac 嚴格站點代理與預連線隔離"
+      },
+      "platforms": {
+        "macOS": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "发行合同列有本端的实现和回归要求。",
+            "en": "The release contract defines implementation and regression coverage for this platform.",
+            "zh-TW": "發行合約列有本端的實作與回歸要求。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json",
+            "apps/browser/overlay/chrome/browser/aegis/access/access_strict_site_proxy_mac.cc"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Windows": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 macOS，本端没有登记同一实现。",
+            "en": "This contract is scoped to macOS and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 macOS，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Android": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 macOS，本端没有登记同一实现。",
+            "en": "This contract is scoped to macOS and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 macOS，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "iOS": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 macOS，本端没有登记同一实现。",
+            "en": "This contract is scoped to macOS and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 macOS，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "desktop-shield-site-protection",
+      "name": {
+        "zh-CN": "桌面盾牌风险和站点防护开关",
+        "en": "Desktop shield risk status and site protection control",
+        "zh-TW": "桌面盾牌風險和站點防護開關"
+      },
+      "platforms": {
+        "macOS": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "发行合同列有本端的实现和回归要求。",
+            "en": "The release contract defines implementation and regression coverage for this platform.",
+            "zh-TW": "發行合約列有本端的實作與回歸要求。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json",
+            "apps/browser/overlay/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Windows": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "发行合同列有本端的实现和回归要求。",
+            "en": "The release contract defines implementation and regression coverage for this platform.",
+            "zh-TW": "發行合約列有本端的實作與回歸要求。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json",
+            "apps/browser/overlay/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Android": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 macOS / Windows，本端没有登记同一实现。",
+            "en": "This contract is scoped to macOS / Windows and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 macOS / Windows，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "iOS": {
+          "status": "partial",
+          "reason": {
+            "zh-CN": "本端有独立的网站设置入口，适用范围和验收按该端实现核对。",
+            "en": "This platform has a separate site settings path with its own scope and acceptance criteria.",
+            "zh-TW": "本端有獨立的網站設定入口，適用範圍與驗收依該端實作核對。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json",
+            "apps/ios/AegisApp/WebsiteEnhancementsView.swift"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "windows-subscription-route",
+      "name": {
+        "zh-CN": "Windows 订阅节点、本站分流与登录入口",
+        "en": "Windows subscription nodes, site routing and sign-in",
+        "zh-TW": "Windows 訂閱節點、本站分流與登入入口"
+      },
+      "platforms": {
+        "macOS": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 Windows，本端没有登记同一实现。",
+            "en": "This contract is scoped to Windows and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 Windows，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Windows": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "发行合同列有本端的实现和回归要求。",
+            "en": "The release contract defines implementation and regression coverage for this platform.",
+            "zh-TW": "發行合約列有本端的實作與回歸要求。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json",
+            "apps/browser/overlay/chrome/browser/ui/webui/aegis/link_subscription.cc"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Android": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 Windows，本端没有登记同一实现。",
+            "en": "This contract is scoped to Windows and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 Windows，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "iOS": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 Windows，本端没有登记同一实现。",
+            "en": "This contract is scoped to Windows and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 Windows，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "desktop-settings-navigation",
+      "name": {
+        "zh-CN": "桌面原生设置、下载入口与返回行为",
+        "en": "Desktop settings navigation and downloads entry",
+        "zh-TW": "桌面原生設定、下載入口與返回行為"
+      },
+      "platforms": {
+        "macOS": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "发行合同列有本端的实现和回归要求。",
+            "en": "The release contract defines implementation and regression coverage for this platform.",
+            "zh-TW": "發行合約列有本端的實作與回歸要求。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json",
+            "apps/browser/overlay/chrome/browser/resources/settings/settings_main/settings_main.ts"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Windows": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "发行合同列有本端的实现和回归要求。",
+            "en": "The release contract defines implementation and regression coverage for this platform.",
+            "zh-TW": "發行合約列有本端的實作與回歸要求。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json",
+            "apps/browser/overlay/chrome/browser/resources/settings/settings_main/settings_main.ts"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Android": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 macOS / Windows，本端没有登记同一实现。",
+            "en": "This contract is scoped to macOS / Windows and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 macOS / Windows，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "iOS": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 macOS / Windows，本端没有登记同一实现。",
+            "en": "This contract is scoped to macOS / Windows and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 macOS / Windows，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "desktop-internal-address-branding",
+      "name": {
+        "zh-CN": "桌面内置页地址、图标和产品标识",
+        "en": "Desktop internal addresses, icons and branding",
+        "zh-TW": "桌面內建頁面位址、圖示和產品標識"
+      },
+      "platforms": {
+        "macOS": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "发行合同列有本端的实现和回归要求。",
+            "en": "The release contract defines implementation and regression coverage for this platform.",
+            "zh-TW": "發行合約列有本端的實作與回歸要求。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json",
+            "apps/browser/overlay/components/resources/gcsa_aegis/desktop_icon.gni"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Windows": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "发行合同列有本端的实现和回归要求。",
+            "en": "The release contract defines implementation and regression coverage for this platform.",
+            "zh-TW": "發行合約列有本端的實作與回歸要求。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json",
+            "apps/browser/overlay/components/resources/gcsa_aegis/desktop_icon.gni"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Android": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 macOS / Windows，本端没有登记同一实现。",
+            "en": "This contract is scoped to macOS / Windows and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 macOS / Windows，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "iOS": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项合同限定于 macOS / Windows，本端没有登记同一实现。",
+            "en": "This contract is scoped to macOS / Windows and does not register the same implementation here.",
+            "zh-TW": "此項合約限定於 macOS / Windows，本端未登記同一實作。"
+          },
+          "source": [
+            "apps/browser/release-feature-contract.json"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "site-regional-formats",
+      "name": {
+        "zh-CN": "本站城市、语言与时区",
+        "en": "Per-site city, language and time zone",
+        "zh-TW": "本站城市、語言與時區"
+      },
+      "platforms": {
+        "macOS": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "桌面盾牌有城市、独立语言与时区。",
+            "en": "The desktop shield offers cities and separate language and time-zone settings.",
+            "zh-TW": "桌面盾牌提供城市、獨立語言與時區。"
+          },
+          "source": [
+            "apps/browser/patches/0677-site-environment-engine.patch",
+            "apps/browser/overlay/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Windows": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "Windows x64 测试包验证过三个站点的语言与时区，重定向和所有 Worker 组合仍待复测。",
+            "en": "A Windows x64 build tested language and time zones on three sites. Redirects and all worker combinations still need coverage.",
+            "zh-TW": "Windows x64 測試包已驗證三個網站的語言與時區，重新導向和各類 Worker 仍待複測。"
+          },
+          "source": [
+            "apps/browser/patches/0677-site-environment-engine.patch",
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ],
+          "validation": "native",
+          "evidence": [
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ]
+        },
+        "Android": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "385 提供 14 个城市及独立语言、时区。Pixel 9 Pro Fold 与模拟器已测柏林、法语配东京和恢复默认。",
+            "en": "Build 385 offers 14 cities and separate language and time zone controls. Berlin, French with Tokyo, and restore were tested on Pixel 9 Pro Fold and the emulator.",
+            "zh-TW": "385 提供 14 個城市及獨立語言、時區。Pixel 9 Pro Fold 與模擬器已測柏林、法語配東京及還原預設。"
+          },
+          "source": [
+            "apps/browser/patches-android/0395-integrate-validated-site-settings.patch",
+            "apps/browser/patches-android/v8/0004-site-formatting.patch"
+          ],
+          "validation": "native",
+          "evidence": [
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ]
+        },
+        "iOS": {
+          "status": "partial",
+          "reason": {
+            "zh-CN": "普通窗口有 14 个城市。26.5 模拟器上，巴黎预设改变页面语言和时区，文档请求头与专用 Worker 保持默认。",
+            "en": "Regular windows offer 14 cities. On Simulator 26.5, Paris changed the page language and time zone. The document header and dedicated worker kept their defaults.",
+            "zh-TW": "一般視窗有 14 個城市。26.5 模擬器中，巴黎預設改變頁面語言與時區，文件請求標頭和專用 Worker 保持預設。"
+          },
+          "source": [
+            "apps/ios/BrowserKit/BrowserPreferences.swift",
+            "apps/ios/AegisApp/WebsiteEnhancementsView.swift"
+          ],
+          "validation": "simulator",
+          "evidence": [
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ]
+        }
+      }
+    },
+    {
+      "id": "site-location-sharing",
+      "name": {
+        "zh-CN": "本站共享位置与定位权限",
+        "en": "Per-site shared location and permissions",
+        "zh-TW": "本站共享位置與定位權限"
+      },
+      "platforms": {
+        "macOS": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "381 有独立于系统坐标的手选点，浏览器按当前文档的定位许可供给坐标。",
+            "en": "Build 381 offers manual positions subject to the current document’s location permission.",
+            "zh-TW": "381 支援手選位置，瀏覽器依目前文件的定位許可提供座標。"
+          },
+          "source": [
+            "apps/browser/patches/0707-macos-site-geolocation-pin-permissions.patch"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Windows": {
+          "status": "partial",
+          "reason": {
+            "zh-CN": "桌面有地图控件；381 的定位权限修复只在 Mac 接入。",
+            "en": "The desktop map control is present. Build 381’s permission changes were wired on Mac.",
+            "zh-TW": "桌面有地圖控制項；381 的定位權限修正僅在 Mac 接入。"
+          },
+          "source": [
+            "apps/browser/patches/0677-site-environment-engine.patch",
+            "apps/browser/patches/0707-macos-site-geolocation-pin-permissions.patch",
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Android": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "385 在模拟器验证网站拒绝、双重单次允许及切换来源后旧监听终止。Pixel 真机也验证了拒绝。",
+            "en": "Build 385 verified site denial, one-time grants at both levels, and watch termination on source change on the emulator. Site denial also passed on Pixel.",
+            "zh-TW": "385 在模擬器驗證網站拒絕、雙層單次允許及切換來源後舊監聽終止。Pixel 實機也驗證了拒絕。"
+          },
+          "source": [
+            "apps/browser/patches-android/0395-integrate-validated-site-settings.patch"
+          ],
+          "validation": "native",
+          "evidence": [
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ]
+        },
+        "iOS": {
+          "status": "partial",
+          "reason": {
+            "zh-CN": "26.5 模拟器中，系统拒绝时，已选城市的网页收到错误码 1。旧视图终止已验证；按网站的 WebKit 原生拒绝回调需要 iOS 27。",
+            "en": "On Simulator 26.5, system denial returned error 1 despite a city preset. View invalidation was verified. Per-site native WebKit denial needs iOS 27.",
+            "zh-TW": "26.5 模擬器中，系統拒絕時，已選城市的網頁收到錯誤碼 1。舊視圖終止已驗證；依網站的 WebKit 原生拒絕回呼需要 iOS 27。"
+          },
+          "source": [
+            "apps/ios/BrowserKit/BrowserPreferences.swift",
+            "apps/ios/BrowserKit/BrowserSession.swift"
+          ],
+          "validation": "simulator",
+          "evidence": [
+            "docs/audit/site-settings-ports-2026-12-10.zh-CN.md"
+          ]
+        }
+      }
+    },
+    {
+      "id": "android-access-options-admission",
+      "name": {
+        "zh-CN": "Android Access Options 渠道准入",
+        "en": "Android Access Options channel admission",
+        "zh-TW": "Android Access Options 渠道准入"
+      },
+      "platforms": {
+        "macOS": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项跟踪 Android 普通 APK 的渠道准入。",
+            "en": "This entry tracks channel admission for the standard Android APK.",
+            "zh-TW": "此項追蹤 Android 一般 APK 的渠道准入。"
+          },
+          "source": [
+            "apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Windows": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项跟踪 Android 普通 APK 的渠道准入。",
+            "en": "This entry tracks channel admission for the standard Android APK.",
+            "zh-TW": "此項追蹤 Android 一般 APK 的渠道准入。"
+          },
+          "source": [
+            "apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "Android": {
+          "status": "source",
+          "reason": {
+            "zh-CN": "DEV 和内部 Alpha 源码接入只读入口。普通产品 APK 的菜单和对话框拒绝仍待真机验收。",
+            "en": "DEV and internal Alpha include the read-only entry. Denial of the menu entry and dialog in the standard APK awaits physical-device acceptance.",
+            "zh-TW": "DEV 與內部 Alpha 原始碼接入唯讀入口。一般產品 APK 的選單與對話框拒絕仍待實機驗收。"
+          },
+          "source": [
+            "apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch",
+            "apps/browser/scripts/android-build-profile_test.sh"
+          ],
+          "validation": "not-run",
+          "evidence": []
+        },
+        "iOS": {
+          "status": "not-ported",
+          "reason": {
+            "zh-CN": "此项跟踪 Android 普通 APK 的渠道准入。",
+            "en": "This entry tracks channel admission for the standard Android APK.",
+            "zh-TW": "此項追蹤 Android 一般 APK 的渠道准入。"
+          },
+          "source": [
+            "apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch"
           ],
           "validation": "not-run",
           "evidence": []

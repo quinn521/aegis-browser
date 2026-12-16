@@ -59,6 +59,9 @@ def validate_catalog(contract, catalog, probes):
     additions.update(contract["ocrMarkdownAddedKeys"])
     additions.update(contract["websiteAccelerationAddedKeys"])
     additions.update(contract["deviceEnrollmentAddedKeys"])
+    additions.update(contract["siteEnvironmentAddedKeys"])
+    additions.update(contract["externalAppAddedKeys"])
+    additions.update(contract["filePreviewAddedKeys"])
     require(additions <= set(strings), 'Guard failed: additions <= set(strings)')
     require(len(strings) == contract["catalogKeyCount"] + len(additions), 'Guard failed: len(strings) == contract["catalogKeyCount"] + len(additions)')
     require(digest(sorted(set(strings) - additions)) == contract["catalogInventorySHA256"], "Catalog key inventory changed")
@@ -110,7 +113,7 @@ def validate_sources(contract, catalog, probes):
         require(plist(ROOT / target / "Info.plist")["CFBundleDevelopmentRegion"] == "zh-Hans", 'Guard failed: plist(ROOT / target / "Info.plist")["CFBundleDevelopmentRegion"] == "zh-Hans"')
         for locale in locales:
             values = plist(ROOT / target / f"{locale}.lproj/InfoPlist.strings")
-            expected = {"NSCameraUsageDescription", "NSMicrophoneUsageDescription", "Markdown 文档"} if target == "AegisApp" else {"CFBundleDisplayName"}
+            expected = {"NSCameraUsageDescription", "NSMicrophoneUsageDescription", "NSLocationWhenInUseUsageDescription", "Markdown 文档"} if target == "AegisApp" else {"CFBundleDisplayName"}
             require(set(values) == expected and all(values.values()), (target, locale))
 
 

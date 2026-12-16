@@ -69,9 +69,10 @@ public enum AccessHostRoutingPolicy {
     }
 }
 
-public enum AccessWebsiteAccelerationMode: String, Codable, Sendable {
+public enum AccessWebsiteAccelerationMode: String, Codable, Sendable, CaseIterable {
     case manual
     case smart
+    case global
 }
 
 public enum AccessWebsiteRouteChoice: String, Sendable {

@@ -98,6 +98,7 @@ const integrateTypes = new Set(['feat', 'fix', 'perf', 'refactor', 'build', 'tes
 const deepTypes = new Set(['feat', 'fix', 'perf', 'refactor', 'build', 'revert']);
 const blankPlatforms = () => ({ios: false, android: false, macos: false, windows: false, linux: false});
 const browserCommonScript = 'apps/browser/scripts/common.sh';
+const androidCipdGuard = 'apps/browser/scripts/ci/android_cipd.py';
 // These iOS release inputs have names outside the ios- / ios_ families.
 // Keep ownership explicit so a new, unidentified release tool retains the unknown-path fallback.
 const iosReleaseInputs = new Set([
@@ -139,11 +140,13 @@ const iosReleaseInputs = new Set([
   'scripts/release/verify-ios-archive.py',
   'scripts/release/verify-ios-dsyms.py',
   'scripts/release/verify-ipa.py',
+  'scripts/release/apple_provisioning.py',
   'scripts/release/verify-signed-ios.py',
 ]);
 const sharedIosTestInput = 'packages/core/src/agent/contracts/v1/agent-contract-v1.vectors.json';
 const sharedIosProductInput = path => path === 'packages/core/src/tracker/builtin-rules.ts'
-  || path.startsWith('apps/browser/overlay/chrome/browser/resources/aegis/enhancements_shared/');
+  || path.startsWith('apps/browser/overlay/chrome/browser/resources/aegis/enhancements_shared/')
+  || path.startsWith('apps/browser/overlay/chrome/browser/resources/aegis/file_viewer/');
 const chromiumVersion = 'apps/browser/CHROMIUM_VERSION';
 const productVersionHeader = 'apps/browser/overlay/chrome/browser/ui/webui/help/aegis_github_update.h';
 const desktopPins = new Set(['apps/browser/CHROMIUM_COMMIT', chromiumVersion]);
@@ -151,6 +154,8 @@ const candidateInputs = new Set([
   '.github/workflows/chromium-candidate.yml',
   'apps/browser/scripts/ci/candidate.py',
   'apps/browser/scripts/ci/candidate_test.py',
+  'apps/browser/scripts/ci/android_build_snapshot.py',
+  'apps/browser/scripts/ci/android_build_snapshot_test.py',
   'apps/browser/scripts/release-contract.py',
   'apps/browser/scripts/release-contract_test.py',
   'apps/browser/release-feature-contract.json',
@@ -194,6 +199,7 @@ const iosArchiveInputs = new Set([
   'scripts/release/test_ios_profile_trust.py',
   'scripts/release/test_verify_ios_archive.py',
   'scripts/release/verify-ios-archive.py',
+  'scripts/release/apple_provisioning.py',
   'scripts/release/verify-signed-ios.py',
 ]);
 const iosReleaseContracts = new Set([
@@ -219,6 +225,8 @@ const iosReleaseContracts = new Set([
 ]);
 // Match the top-level Ruby tests discovered by ios-release-validation.yml.
 const iosFastlaneTest = /^fastlane\/tests\/(?!\.)[^/]*_test\.rb$/u;
+const accessNoticeInput = path => path === 'scripts/licenses/third_party_notices.py'
+  || path.startsWith('scripts/licenses/access-core/');
 const selectsIos = path => path.startsWith('apps/ios/')
   || path.startsWith('.github/workflows/ios-')
   || path.startsWith('scripts/ci/ios-')
@@ -226,6 +234,7 @@ const selectsIos = path => path.startsWith('apps/ios/')
   || path.startsWith('scripts/ci/tests/ios-')
   || nodeWorkspaceInputs.has(path)
   || iosArchiveInputs.has(path)
+  || accessNoticeInput(path)
   || iosReleaseContracts.has(path)
   || path === sharedIosTestInput
   || sharedIosProductInput(path)
@@ -236,13 +245,19 @@ const selectsIos = path => path.startsWith('apps/ios/')
   || iosFastlaneTest.test(path)
   || iosReleaseInputs.has(path);
 const needsIosCompile = path => sharedIosProductInput(path)
+  || accessNoticeInput(path)
   || iosArchiveRuntime.has(path)
   || (path.startsWith('apps/ios/') && !path.startsWith('apps/ios/Tests/')
     && !iosSimulatorTools.has(path) && !path.endsWith('.md'))
   || (iosArchiveInputs.has(path) && !path.startsWith('scripts/release/test_'))
   || path === '.github/workflows/ios-release-validation.yml';
 const selectsAndroid = path => path.startsWith('apps/browser/patches-android/')
+  || path.startsWith('apps/browser/access-android-core/')
+  || path.startsWith('apps/ios/EmbeddedCore/bridge/')
   || path === 'apps/browser/ci-pins/android.json'
+  || path === 'apps/browser/ci-pins/android-cipd-linux-amd64.json'
+  || path === 'apps/browser/ci-pins/android-cipd-linux-amd64.versions'
+  || path === 'apps/browser/config/android-cipd-build-inputs.json'
   || path === 'apps/browser/args/aegis-android.gn'
   || path === 'apps/browser/args/android-delivery-version.json'
   || path === 'docs/development/android-github-public-releases.md'
@@ -256,6 +271,16 @@ const selectsAndroid = path => path.startsWith('apps/browser/patches-android/')
   || path === productVersionHeader
   || (path.startsWith('apps/browser/scripts/') && path.toLowerCase().includes('android'))
   || path === browserCommonScript
+  || path === 'apps/browser/scripts/fetch-chromium.sh'
+  || path === 'apps/browser/scripts/seed-webui-patch.sh'
+  || path === 'apps/browser/scripts/seed-overlay-patch.sh'
+  || path === 'apps/browser/scripts/apply-patches.sh'
+  // Status also resolves retained Android outputs before checking source lineage.
+  || path === 'apps/browser/scripts/status.sh'
+  || path === 'apps/browser/scripts/fetch-chromium-detached.sh'
+  || path === 'apps/browser/scripts/fix-vpython-network.sh'
+  || path === 'apps/browser/scripts/local-pypi-proxy.py'
+  || path === 'apps/browser/scripts/fetch-toolchain_test.sh'
   || path.startsWith('.github/workflows/android-')
   || path.startsWith('scripts/ci/android-')
   || path.startsWith('scripts/ci/run-android-')
@@ -267,16 +292,22 @@ const selectsAndroid = path => path.startsWith('apps/browser/patches-android/')
   || path === 'scripts/release/verify-aab.py'
   || path === 'scripts/release/VerifiedAabCertificate.java';
 const selectsMacos = path => path.startsWith('.github/workflows/macos-')
+  || accessNoticeInput(path)
   || desktopPins.has(path)
   || candidateInputs.has(path)
   || path === browserCommonScript
+  || path === androidCipdGuard
+  || path === 'apps/browser/scripts/local-pypi-proxy.py'
   || (browserShellInput(path) && !path.toLowerCase().includes('android'))
   || nodeWorkspaceInputs.has(path)
   || /^scripts\/ci\/(?:run-|tests\/)?macos-/u.test(path)
   || path === 'scripts/ci/ios-delivery-bot.mjs'
+  || path === 'scripts/release/apple_provisioning.py'
   || (path.startsWith('scripts/release/') && path.toLowerCase().includes('macos'));
 const desktopTestSource = path => path.startsWith('apps/browser/overlay/') && path.endsWith('test.cc');
 const selectsWindows = path => path.endsWith('.ps1')
+  || path === androidCipdGuard
+  || path === 'apps/browser/scripts/ci/android_cipd_test.py'
   || desktopTestSource(path)
   || desktopPins.has(path)
   || candidateInputs.has(path)
@@ -290,6 +321,7 @@ const selectsWindows = path => path.endsWith('.ps1')
   || path.startsWith('apps/browser/scripts/ci/windows')
   || (path.startsWith('apps/browser/scripts/') && path.toLowerCase().includes('winrm'));
 const selectsLinux = path => path === 'scripts/ci/run-shell-coverage.sh'
+  || path === androidCipdGuard
   || path === 'scripts/ci/tests/shell-coverage.test.mjs'
   || path === 'scripts/ci/install-ripgrep.sh'
   || nodeWorkspaceInputs.has(path)

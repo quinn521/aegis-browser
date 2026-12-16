@@ -6,6 +6,8 @@ import subprocess
 
 EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 SCHEMA = 'ios-product-delivery-v1'
+RECORD_REFS = 'tags/ios-delivery-records/'
+LEGACY_RECORD_REFS = 'heads/ios-delivery/'
 
 
 def canonical(value):
@@ -54,19 +56,35 @@ class Records:
             raise ValueError('Delivery repository identity differs')
 
     def path(self, kind, key):
-        if kind not in {'export-start', 'package', 'upload-start', 'upload-result'} or not re.fullmatch(r'[0-9a-f]{64}', key):
+        kinds = {'export-start', 'package', 'upload-start', 'upload-result', 'archive-recovery',
+                 'manual-sealed', 'tag-delivery', 'tag-retired', 'tag-absence', 'build-high-water',
+                 'tag-distribute-internal-start', 'tag-distribute-internal-result',
+                 'tag-distribute-external-start', 'tag-distribute-external-result'}
+        pattern = r'[0-9a-f]{64}/(?:0|[1-9][0-9]{0,9})' if kind == 'build-high-water' else r'[0-9a-f]{64}'
+        if kind not in kinds or not re.fullmatch(pattern, key):
             raise ValueError('Invalid delivery record path')
-        return 'heads/ios-delivery/' + kind + '/' + key
+        return RECORD_REFS + kind + '/' + key
 
     def read(self, kind, key):
-        path = self.path(kind, key)
-        ref = self.api.request('git/ref/' + path, missing=True)
-        if ref is None:
+        tag = self.path(kind, key)
+        legacy = LEGACY_RECORD_REFS + kind + '/' + key
+        sha = None
+        for path in (tag, legacy):
+            ref = self.api.request('git/ref/' + path, missing=True)
+            if ref is None:
+                continue
+            obj = ref.get('object') if isinstance(ref, dict) else None
+            if (not isinstance(obj, dict) or ref.get('ref') != 'refs/' + path
+                    or obj.get('type') != 'commit' or not isinstance(obj.get('sha'), str)
+                    or not re.fullmatch(r'[0-9a-f]{40}', obj['sha'])):
+                raise ValueError('Invalid delivery record ref')
+            if sha is not None and sha != obj['sha']:
+                raise ValueError('Conflicting delivery records; reconcile before continuing')
+            sha = obj['sha']
+        if sha is None:
             return None
-        if ref.get('ref') != 'refs/' + path or ref.get('object', {}).get('type') != 'commit':
-            raise ValueError('Invalid delivery record ref')
-        commit = self.api.request('git/commits/' + ref['object']['sha'])
-        if (commit.get('sha') != ref['object']['sha'] or commit.get('parents') != []
+        commit = self.api.request('git/commits/' + sha)
+        if (commit.get('sha') != sha or commit.get('parents') != []
                 or commit.get('tree', {}).get('sha') != EMPTY_TREE):
             raise ValueError('Invalid delivery record commit')
         value = json.loads(commit['message'])
@@ -78,7 +96,7 @@ class Records:
             raise ValueError('Delivery record identity differs')
         return value['payload']
 
-    def create(self, kind, key, payload):
+    def create(self, kind, key, payload, *, before_ref=None):
         """Read, create without update, then compare the original committed bytes."""
         if self.read(kind, key) is not None:
             raise ValueError('Allocation already recorded; reconcile instead of replaying')
@@ -90,6 +108,8 @@ class Records:
         commit = self.api.request('git/commits', dict(message=message, tree=EMPTY_TREE, parents=[]))
         if not re.fullmatch(r'[0-9a-f]{40}', commit.get('sha', '')):
             raise ValueError('Unknown record creation outcome')
+        if before_ref is not None:
+            before_ref()
         self.api.request('git/refs', dict(ref='refs/' + self.path(kind, key), sha=commit['sha']))
         if self.read(kind, key) != payload:
             raise ValueError('Unknown record readback; no side effect is authorized')

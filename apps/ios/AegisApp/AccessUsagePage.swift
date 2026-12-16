@@ -3,6 +3,8 @@ import SwiftUI
 /// Current product usage comes from the same 3X-UI subscription as webpage routing.
 struct AccessUsagePage: View {
     let isPrivate: Bool
+    private let injectedPortal: AccessLinkPortalSession?
+    @Environment(\.accessLinkPortalSession) private var envPortal
     @EnvironmentObject private var account: AccessAccountSession
     @EnvironmentObject private var subscription: AccessSubscriptionUsageSession
     @ObservedObject private var alphaNodes: AccessAlphaNodeCatalogue
@@ -11,9 +13,18 @@ struct AccessUsagePage: View {
     @State private var grantSaved = false
     @State private var grantFailed = false
 
-    init(isPrivate: Bool, alphaNodes: AccessAlphaNodeCatalogue = .shared) {
+    init(
+        isPrivate: Bool,
+        alphaNodes: AccessAlphaNodeCatalogue = .shared,
+        linkPortal: AccessLinkPortalSession? = nil
+    ) {
         self.isPrivate = isPrivate
         self.alphaNodes = alphaNodes
+        self.injectedPortal = linkPortal
+    }
+
+    private var activePortal: AccessLinkPortalSession? {
+        injectedPortal ?? envPortal
     }
 
     var body: some View {
@@ -23,6 +34,9 @@ struct AccessUsagePage: View {
                     Label("私密会话不显示普通账户的额度；请在普通窗口查询。", systemImage: "lock")
                         .accessibilityIdentifier("access-usage-private")
                 }
+            } else if let portal = activePortal,
+                      portal.isAdmitted || (portal.isChannelAdmitted && !account.supportsTCPRoutes && !alphaNodes.isConfigured && !subscription.isSelected) {
+                AccessLinkPortalUsageView(portal: portal)
             } else if account.supportsTCPRoutes {
                 AccessAccountUsageView(session: account)
             } else {
@@ -48,7 +62,7 @@ struct AccessUsagePage: View {
                         }
                     }
                     .task { request = try? alphaNodes.enrollmentRequest() }
-                } else if alphaNodes.isConfigured {
+                } else if alphaNodes.isConfigured, !alphaNodes.managesReadyNodes {
                     Section("可用连接") {
                         if alphaNodes.entries.isEmpty {
                             Text("暂不可用")
@@ -87,7 +101,7 @@ struct AccessUsagePage: View {
                         }
                     }
                 }
-                if alphaNodes.isBetaCatalogue, alphaNodes.selectedEntry?.usesSubscription != true {
+                if alphaNodes.isReadyAlpha || (alphaNodes.isBetaCatalogue && alphaNodes.selectedEntry?.usesSubscription != true) {
                     Section("流量管理") {
                         AccessUnavailableUsage(quotaBytes: alphaNodes.selectedEntry?.quotaBytes)
                     }

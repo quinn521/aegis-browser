@@ -5,8 +5,11 @@ Early delivery only. This does not call notarytool, staple a ticket, or
 publish a GitHub Release. The .app must already exist on the Mac runner.
 """
 from contextlib import contextmanager
+import base64
+from datetime import datetime, timezone
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import plistlib
@@ -15,6 +18,23 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'licenses'))
+from third_party_notices import (
+    MAC_CORE_DEFAULT_BUILD_REQUIREMENT,
+    MAC_CORE_LOCK,
+    ROOT as NOTICE_ROOT,
+    discover_framework_xray_helpers,
+    install_macos,
+    read as read_notice_input,
+    read_gn_bool_state,
+    seal_framework_xray_manifest,
+    verify_framework_xray_codesign,
+    verify_framework_xray_helper,
+    verify_github_actions_checkout_repository,
+)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apple_provisioning import verified_profile
 
 VERSION = re.compile(r'(?:0|[1-9][0-9]{0,9})(?:\.(?:0|[1-9][0-9]{0,9})){1,3}')
 SIGNING_MODES = frozenset({'ad-hoc', 'developer-id'})
@@ -169,8 +189,74 @@ def signing_entitlements(app, identity, output, enabled):
         yield paths
 
 
-def sign_plan(app, identity, keychain='', notarization_signing=False, entitlements=None):
+def read_signed_entitlements(bundle):
+    result = _run(['/usr/bin/codesign', '--display', '--entitlements', '-', '--xml', str(bundle)])
+    return plistlib.loads(result.stdout)
+
+
+def touch_id_claims(profile, team, bundle_id, fingerprint):
+    require(re.fullmatch('[A-Z0-9]{10}', team) and bundle_id == 'app.gcsa.aegis' and
+            re.fullmatch('[A-Fa-f0-9]{40}', fingerprint), 'Touch ID 需要正式应用、团队及签名证书')
+    require(profile.get('Platform') and 'OSX' in profile['Platform'] and profile.get('ProvisionsAllDevices') is True and
+            team in profile.get('TeamIdentifier', []) and team in profile.get('ApplicationIdentifierPrefix', []),
+            'Touch ID 描述文件的平台、分发范围或团队不符')
+    expires = profile.get('ExpirationDate')
+    require(isinstance(expires, datetime) and expires.replace(tzinfo=timezone.utc) > datetime.now(timezone.utc),
+            'Touch ID 描述文件已过期或缺少到期时间')
+    require(any(hashlib.sha1(cert).hexdigest().upper() == fingerprint.upper()
+                for cert in profile.get('DeveloperCertificates', [])), 'Touch ID 描述文件未授权所选证书')
+    app_id = f'{team}.{bundle_id}'
+    group = app_id + '.webauthn'
+    allowed = profile['Entitlements']
+    require(allowed.get('com.apple.application-identifier') in (app_id, team + '.*') and
+            allowed.get('com.apple.developer.team-identifier') == team, 'Touch ID 描述文件未授权此应用')
+    patterns = allowed.get('keychain-access-groups', [])
+    require(any(pattern == group or (pattern.startswith(team + '.') and pattern.endswith('*') and
+                group.startswith(pattern[:-1])) for pattern in patterns), 'Touch ID 描述文件未授权本机钥匙串组')
+    return {'com.apple.application-identifier': app_id, 'com.apple.developer.team-identifier': team,
+            'keychain-access-groups': [group]}
+
+
+@contextmanager
+def touch_id_entitlements(app, entitlements, environment, directory):
+    encoded = environment.get('AEGIS_MACOS_TOUCH_ID_PROFILE_BASE64', '')
+    if not encoded:
+        yield entitlements
+        return
+    raw = base64.b64decode(encoded, validate=True)
+    team = environment.get('AEGIS_APPLE_TEAM_ID', '')
+    fingerprint = environment.get('AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT', '')
+    identity = environment.get('AEGIS_MACOS_DEVELOPER_ID', '')
+    require(identity.startswith('Developer ID Application: ') and identity.endswith(f' ({team})'),
+            'Touch ID 需要匹配团队的 Developer ID')
+    contents = app / 'Contents'
+    info = plistlib.loads((contents / 'Info.plist').read_bytes())
+    claims = touch_id_claims(verified_profile(raw, macos=True), team, info['CFBundleIdentifier'], fingerprint)
+    # 旧包使用空的编译期团队标识；仅修改签名无法修复其 Chromium 本机验证器。
+    framework_name = info['CFBundleExecutable'] + ' Framework'
+    framework = contents / 'Frameworks' / (framework_name + '.framework') / framework_name
+    require(framework.resolve().is_relative_to(contents.resolve()) and framework.is_file() and
+            framework.stat().st_size > 0, 'Touch ID 缺少应用内的 Chromium 框架')
+    with framework.open('rb') as binary, mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        group = claims['keychain-access-groups'][0]
+        require(data.find(group.encode('ascii') + b'\0') >= 0, '内核编译的钥匙串组与签名团队不匹配，需要重新构建')
+    with tempfile.TemporaryDirectory(dir=directory) as temporary:
+        app_entitlements = Path(temporary) / 'app-touch-id.plist'
+        original = plistlib.loads(Path(entitlements['app']).read_bytes()) if entitlements else {}
+        app_entitlements.write_bytes(plistlib.dumps({**original, **claims}))
+        destination = contents / 'embedded.provisionprofile'
+        destination.unlink(missing_ok=True)
+        destination.write_bytes(raw)
+        yield {**(entitlements or {}), 'app': str(app_entitlements)}
+        actual = read_signed_entitlements(app)
+        require(all(actual.get(key) == value for key, value in claims.items()), '签名后本机 Touch ID 权限不符')
+
+
+def sign_plan(app, identity, keychain='', notarization_signing=False, entitlements=None, fingerprint=None):
     require(identity == '-' or identity.startswith('Developer ID Application:'), 'Refusing an unexpected signing identity')
+    if fingerprint:
+        require(identity != '-' and re.fullmatch(r'[0-9a-fA-F]{40}', fingerprint),
+                '需要已核验的 Developer ID 证书指纹')
     if identity != '-':
         require(keychain and Path(keychain).is_absolute() and Path(keychain).is_file(),
                 'Verified job-local signing keychain is required for Developer ID')
@@ -179,6 +265,10 @@ def sign_plan(app, identity, keychain='', notarization_signing=False, entitlemen
     if notarization_signing:
         require(identity != '-' and entitlements and set(entitlements) == {'app', 'renderer', 'gpu'},
                 'Notarization signing requires Developer ID and pinned entitlements')
+    try:
+        xray_helpers = {binary.resolve() for _, binary, _ in discover_framework_xray_helpers(Path(app))}
+    except ValueError as error:
+        raise DeliveryError(str(error)) from error
     for dirpath, dirnames, filenames in os.walk(app, followlinks=False):
         current = Path(dirpath)
         kept = []
@@ -192,11 +282,16 @@ def sign_plan(app, identity, keychain='', notarization_signing=False, entitlemen
         dirnames[:] = kept
         if notarization_signing:
             binaries.extend(current / name for name in filenames if is_macho(current / name))
+        elif xray_helpers:
+            binaries.extend(
+                current / name for name in filenames
+                if is_macho(current / name) and (current / name).resolve() in xray_helpers
+            )
     ordered = sorted(bundles + binaries, key=lambda path: (-len(path.parts), str(path)))
     ordered.append(Path(app))
     commands = []
     for path in ordered:
-        command = ['/usr/bin/codesign', '--force', '--sign', identity]
+        command = ['/usr/bin/codesign', '--force', '--sign', fingerprint or identity]
         if identity != '-':
             command.extend(['--keychain', keychain])
         if notarization_signing:
@@ -208,12 +303,122 @@ def sign_plan(app, identity, keychain='', notarization_signing=False, entitlemen
                 command.extend(['--entitlements', entitlements[role]])
         else:
             command.append('--timestamp=none')
+            if path == Path(app) and entitlements:
+                require(identity != '-', '临时签名无法授权本机 Touch ID 钥匙串组')
+                command.extend(['--entitlements', entitlements['app']])
         commands.append(command + [str(path)])
-    commands.append(['/usr/bin/codesign', '--verify', '--strict', str(app)])
+    verify = ['/usr/bin/codesign', '--verify', '--strict']
+    if fingerprint:
+        verify.extend(['--test-requirement', f'=anchor apple generic and certificate leaf = H"{fingerprint}" '
+                       f'and certificate leaf[subject.CN] = {json.dumps(identity, ensure_ascii=False)} '
+                       'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'])
+    commands.append(verify + [str(app)])
     for command in commands:
         require(NOTARIZE_TOOLS.isdisjoint(Path(part).name for part in command), 'Notarization commands are refused')
         require('--deep' not in command, 'Delivery signing does not use codesign --deep')
     return commands
+
+
+def xray_provenance_verifier(plan, fingerprint=None):
+    requirements = [MAC_CORE_DEFAULT_BUILD_REQUIREMENT]
+    if plan['signing_mode'] == 'developer-id':
+        identity = plan['identity']
+        if fingerprint:
+            require(re.fullmatch(r'[0-9a-fA-F]{40}', fingerprint),
+                    '需要已核验的 Developer ID 证书指纹')
+            requirements.append(
+                f'=anchor apple generic and certificate leaf = H"{fingerprint}" '
+                f'and certificate leaf[subject.CN] = {json.dumps(identity, ensure_ascii=False)} '
+                'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+            )
+        else:
+            requirements.append(
+                '=anchor apple generic '
+                f'and certificate leaf[subject.CN] = {json.dumps(identity, ensure_ascii=False)} '
+                'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+            )
+    trusted = tuple(requirements)
+    return lambda version_dir, binary: verify_framework_xray_codesign(version_dir, binary, trusted)
+
+
+def run_sign_commands(
+    app,
+    commands,
+    runner,
+    product_root=None,
+    *,
+    allow_presigned=False,
+    signed_provenance_verifier=None,
+):
+    app = Path(app)
+    try:
+        helpers = discover_framework_xray_helpers(app)
+    except ValueError as error:
+        raise DeliveryError(str(error)) from error
+    by_binary = {}
+    source_sha256 = None
+    if helpers:
+        lock_root = Path(product_root) if product_root and (Path(product_root) / MAC_CORE_LOCK).is_file() else NOTICE_ROOT
+        try:
+            source_sha256 = json.loads(read_notice_input(lock_root, MAC_CORE_LOCK))['artifact']['sha256']
+            for version_dir, binary, manifest_path in helpers:
+                verify_framework_xray_helper(
+                    version_dir,
+                    binary,
+                    manifest_path,
+                    source_sha256,
+                    allow_signed=allow_presigned,
+                    signed_provenance_verifier=signed_provenance_verifier,
+                )
+                by_binary[binary.resolve()] = (version_dir, binary, manifest_path)
+        except (OSError, ValueError, KeyError) as error:
+            raise DeliveryError(str(error)) from error
+    sealed_digests = {}
+    has_force_sign = any('--force' in command for command in commands)
+    for command in commands:
+        if by_binary and '--force' in command:
+            target = Path(command[-1])
+            if target.name.endswith('.framework') and not target.is_symlink() and target.exists():
+                resolved_fw = target.resolve()
+                for resolved_bin, (version_dir, _, _) in by_binary.items():
+                    if os.path.commonpath([str(resolved_fw), str(version_dir.resolve())]) == str(resolved_fw):
+                        require(resolved_bin in sealed_digests,
+                                'Bundled Xray helper must be signed and sealed before its Framework')
+        runner(command)
+        if by_binary and '--force' in command:
+            target = Path(command[-1])
+            if not target.is_symlink() and target.exists():
+                resolved_target = target.resolve()
+                entry = by_binary.get(resolved_target)
+                if entry is not None:
+                    require(resolved_target not in sealed_digests,
+                            'Bundled Xray helper cannot be signed more than once')
+                    try:
+                        seal_framework_xray_manifest(entry[0], source_sha256)
+                        sealed_digests[resolved_target] = hashlib.sha256(entry[1].read_bytes()).hexdigest()
+                    except (OSError, ValueError) as error:
+                        raise DeliveryError(str(error)) from error
+    if by_binary and has_force_sign:
+        require(set(sealed_digests) == set(by_binary), 'Every bundled Xray helper must be signed and sealed')
+        for version_dir, binary, manifest_path in helpers:
+            expected_sealed = sealed_digests[binary.resolve()]
+
+            def verify_sealed_in_run(_version_dir, candidate, expected=expected_sealed):
+                if hashlib.sha256(candidate.read_bytes()).hexdigest() != expected:
+                    raise ValueError('Bundled macOS Xray changed after sealing its manifest')
+
+            try:
+                verify_framework_xray_helper(
+                    version_dir,
+                    binary,
+                    manifest_path,
+                    source_sha256,
+                    allow_signed=True,
+                    require_manifest=True,
+                    signed_provenance_verifier=verify_sealed_in_run,
+                )
+            except (OSError, ValueError) as error:
+                raise DeliveryError(str(error)) from error
 
 
 def dmg_plan(stage, dmg):
@@ -240,6 +445,10 @@ def _run(command):
     return result
 
 
+def product_checkout(environment):
+    return Path(environment.get('MACOS_PRODUCT_CHECKOUT') or Path(__file__).resolve().parents[2]).resolve()
+
+
 def verify_app_identity(app, environment):
     out = app.parent
     manifest = out / '.aegis' / 'build-manifest.json'
@@ -249,8 +458,7 @@ def verify_app_identity(app, environment):
     require(re.fullmatch(r'[0-9a-f]{40}', expected) is not None, 'Expected app source identity SHA required')
     # The verifier's own checkout is part of the build identity. An explicit
     # existing product checkout is needed when it differs from the wrapper.
-    product_root = Path(environment.get('MACOS_PRODUCT_CHECKOUT') or
-                        Path(__file__).resolve().parents[2]).resolve()
+    product_root = product_checkout(environment)
     verifier = product_root / 'apps/browser/scripts/write-build-identity.mjs'
     require(verifier.is_file() and not verifier.is_symlink(),
             'Product checkout build identity verifier required')
@@ -322,6 +530,38 @@ def app_build_lock(app, environment):
         lock.rmdir()
 
 
+def verify_product_repository(product_root, expected_sha, plan_repository, environment, *, allow_unverified=False):
+    if environment.get('MACOS_PRODUCT_REPOSITORY'):
+        raise DeliveryError(
+            'MACOS_PRODUCT_REPOSITORY is not supported; package from the product commit workflow checkout instead'
+        )
+    require(plan_repository in ALLOWED_REPOSITORIES,
+            'macOS product repository is limited to the fork and upstream repository')
+    wrapper_root = Path(__file__).resolve().parents[2].resolve()
+    try:
+        return verify_github_actions_checkout_repository(
+            product_root, expected_sha, plan_repository, environment,
+            expected_root=wrapper_root, runner=subprocess.run,
+        )
+    except ValueError as error:
+        if allow_unverified:
+            return None
+        raise DeliveryError(
+            f'Verified GitHub Actions same-checkout repository binding is required: {error}'
+        ) from error
+
+
+def release_notice_flags(path):
+    component = read_gn_bool_state(path, 'is_component_build')
+    require(component is False, 'Release packaging requires literal is_component_build = false')
+    return {
+        'component_build': component,
+        'component_ffmpeg': read_gn_bool_state(path, 'is_component_ffmpeg'),
+        'official_build': read_gn_bool_state(path, 'is_official_build'),
+        'generate_about_credits': read_gn_bool_state(path, 'generate_about_credits'),
+    }
+
+
 def package(environment, runner=_run):
     plan = normalize(dict(environment, MACOS_OPERATION='package'))
     plan['keychain'] = environment.get('AEGIS_MACOS_SIGNING_KEYCHAIN', '')
@@ -354,8 +594,26 @@ def package_locked(environment, runner, plan):
         _run(['/bin/cp', '-cRpP', str(app), str(staged_app)])
     else:
         shutil.copytree(app, staged_app, symlinks=True)
-    # Recheck source after copying so a concurrent modification cannot silently
-    # turn an admitted identity into a different package input.
+    fingerprint = environment.get('AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT') if plan['signing_mode'] == 'developer-id' else None
+    provenance_verifier = xray_provenance_verifier(plan, fingerprint)
+    product_root = product_checkout(environment)
+    allow_unverified = plan['signing_mode'] == 'ad-hoc' and not plan['notarization_signing']
+    product_repository = verify_product_repository(
+        product_root, identity['source']['root']['sha'], plan['repository'], environment,
+        allow_unverified=allow_unverified,
+    )
+    gn_args_path = app.parent / 'args.gn'
+    require(not gn_args_path.is_symlink(), 'App args.gn must not be a symlink')
+    if not gn_args_path.exists():
+        gn_args_path = product_root / 'apps/browser/args/aegis-release.gn'
+        require(not gn_args_path.is_symlink(), 'Product release args.gn must not be a symlink')
+    install_macos(staged_app, product_root, verified_product=True,
+                  allow_signed_xray=True, signed_provenance_verifier=provenance_verifier,
+                  source_binding=product_repository,
+                  source_commit=identity['source']['root']['sha'],
+                  **release_notice_flags(gn_args_path))
+    # Recheck after staging so the app and its notices come from the verified
+    # product revision even when the packaging checkout is separate.
     require(verify_app_identity(app, environment) == identity,
             'App build identity changed while staging')
     (stage / 'Applications').symlink_to('/Applications')
@@ -364,10 +622,12 @@ def package_locked(environment, runner, plan):
         f'Version: {plan["version"]}\n'
         f'Signing: {plan["signing_mode"]}\n'
         'Notarization: not performed. Gatekeeper may refuse this disk image.\n')
-    with signing_entitlements(app, identity, output, plan['notarization_signing']) as entitlements:
-        for command in sign_plan(staged_app, plan['identity'], plan['keychain'],
-                                 plan['notarization_signing'], entitlements):
-            runner(command)
+    with signing_entitlements(app, identity, output, plan['notarization_signing']) as base_entitlements:
+        with touch_id_entitlements(staged_app, base_entitlements, environment, output) as entitlements:
+            commands = sign_plan(staged_app, plan['identity'], plan['keychain'],
+                                 plan['notarization_signing'], entitlements, fingerprint)
+            run_sign_commands(staged_app, commands, runner, product_checkout(environment),
+                              allow_presigned=True, signed_provenance_verifier=provenance_verifier)
     dmg = output / plan['dmg_name']
     runner(dmg_plan(stage, dmg))
     require(dmg.is_file() and not dmg.is_symlink(), 'DMG was not created')
@@ -386,6 +646,8 @@ def package_locked(environment, runner, plan):
         'arch': plan['arch'],
         'dmg': {'name': plan['dmg_name'], 'sha256': digest},
     }
+    if fingerprint:
+        receipt['signingCertificateSha1'] = fingerprint
     require(re.fullmatch(r'[0-9a-f]{40}', receipt['sourceSha']) is not None, 'Full source SHA required')
     (output / 'macos-delivery-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
     # Only this invocation's copied app and generated staging files are removed.
@@ -403,7 +665,7 @@ def main(argv):
             package(os.environ)
             return 0
         raise DeliveryError('Expected plan or package')
-    except DeliveryError as error:
+    except (OSError, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 1
 

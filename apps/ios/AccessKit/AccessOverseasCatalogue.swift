@@ -65,6 +65,7 @@ public struct AccessOverseasCatalogue: Sendable {
         // WebKit on iPhone is redirected to these hosts from the entries above.
         // Each is still proven by GFWLIST-CN and its own service group.
         .init(category: .video, host: "m.youtube.com", source: "YOUTUBE"),
+        .init(category: .video, host: "accounts.google.com", source: "GOOGLE"),
         .init(category: .video, host: "m.twitch.tv", source: "TWITCH"),
         .init(category: .ai, host: "chatgpt.com", source: "OPENAI"),
         .init(category: .ai, host: "openai.com", source: "OPENAI"),
@@ -208,6 +209,10 @@ public struct AccessOverseasCatalogue: Sendable {
         public func matches(_ url: URL) -> Bool {
             guard let host = AccessOverseasCatalogue.eligibleHost(url) else { return false }
             return positive.contains(host) && !isExcluded(host)
+        }
+
+        public func excludes(_ host: String) -> Bool {
+            isExcluded(host.lowercased())
         }
 
         private func isExcluded(_ host: String) -> Bool {
@@ -458,6 +463,11 @@ public struct AccessOverseasCatalogue: Sendable {
         case .categories(let categories):
             return categories.contains { hosts[$0]?.contains(host) == true }
         }
+    }
+
+    public func excludes(_ host: String) -> Bool {
+        let normalized = host.lowercased()
+        return exclusions.contains(normalized) || exclusionKeywords.contains { normalized.contains($0) }
     }
 
     public static func eligibleHost(_ url: URL) -> String? {

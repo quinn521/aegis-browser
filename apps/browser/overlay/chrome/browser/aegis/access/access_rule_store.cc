@@ -21,8 +21,8 @@
 namespace aegis::access {
 namespace {
 
-constexpr int kSchemaVersion = 2;
-constexpr int kCompatibleVersion = 2;
+constexpr int kSchemaVersion = 4;
+constexpr int kCompatibleVersion = 4;
 constexpr int kPrepared = 0;
 constexpr int kCommitted = 1;
 constexpr int kSuperseded = 2;
@@ -62,9 +62,14 @@ constexpr char kCreateGroupsSql[] = R"sql(
     last_operation_sequence INTEGER NOT NULL,
     committed_policy_generation INTEGER NOT NULL,
     website_context INTEGER NOT NULL DEFAULT 0 CHECK(website_context IN (0,1)),
-    PRIMARY KEY(storage_partition_token, site_toggle_id),
-    UNIQUE(storage_partition_token, canonical_host)
+    contract_version INTEGER NOT NULL DEFAULT 1 CHECK(contract_version > 0),
+    core_id TEXT NOT NULL DEFAULT 'xray' CHECK(length(core_id) > 0),
+    PRIMARY KEY(storage_partition_token, site_toggle_id)
   ))sql";
+
+constexpr char kCreateGroupHostIndexSql[] =
+    "CREATE UNIQUE INDEX access_group_host_kind ON access_site_groups("
+    "storage_partition_token,canonical_host,(site_toggle_id GLOB 'strict-site:*'))";
 
 constexpr char kCreateRulesSql[] = R"sql(
   CREATE TABLE access_rules(
@@ -119,7 +124,9 @@ constexpr char kCreateJournalSql[] = R"sql(
     completed_at_micros INTEGER NOT NULL,
     before_image TEXT NOT NULL,
     after_image TEXT NOT NULL,
-    website_context INTEGER NOT NULL DEFAULT 0 CHECK(website_context IN (0,1))
+    website_context INTEGER NOT NULL DEFAULT 0 CHECK(website_context IN (0,1)),
+    contract_version INTEGER NOT NULL DEFAULT 1,
+    core_id TEXT NOT NULL DEFAULT 'xray'
   ))sql";
 
 bool IsKnownStoreChannel(ChannelNamespace channel) {
@@ -431,6 +438,11 @@ std::string GroupImage(const StoredSiteGroup* stored) {
   }
   // Keep legacy journal images byte-identical across the schema migration.
   if (group.website_context) AppendImageField(&result, "website-context-v1");
+  if (group.contract_version != aegis_access::kCurrentSiteBindingContractVersion ||
+      group.core_id != aegis_access::kDefaultSiteBindingCoreId) {
+    AppendImageField(&result, "binding-v" + std::to_string(group.contract_version));
+    AppendImageField(&result, group.core_id);
+  }
   return result;
 }
 
@@ -692,7 +704,7 @@ StoreStatus AccessRuleStore::Open() {
     }
     stored_version = version.ColumnInt(0);
     const int stored_compatible = compatible.ColumnInt(0);
-    if ((stored_version != 1 && stored_version != kSchemaVersion) ||
+    if ((stored_version < 1 || stored_version > kSchemaVersion) ||
         stored_compatible != stored_version) {
       terminal_status_ = StoreStatus::kIncompatible;
       return terminal_status_;
@@ -713,6 +725,7 @@ StoreStatus AccessRuleStore::Open() {
   if (initialize_schema && (!database_.Execute(kCreateIdentitySql) ||
                             !database_.Execute(kCreateCountersSql) ||
                             !database_.Execute(kCreateGroupsSql) ||
+                            !database_.Execute(kCreateGroupHostIndexSql) ||
                             !database_.Execute(kCreateRulesSql) ||
                             !database_.Execute(kCreateJournalSql))) {
     terminal_status_ = StoreStatus::kIoError;
@@ -777,7 +790,57 @@ StoreStatus AccessRuleStore::Open() {
         !database_.Execute("ALTER TABLE access_mutation_journal ADD COLUMN "
           "website_context INTEGER NOT NULL DEFAULT 0") ||
         !database_.Execute("UPDATE access_store_identity SET schema_version=2 WHERE schema_version=1") ||
-        !database_.Execute("UPDATE access_mutation_journal SET schema_version=2 WHERE schema_version=1") ||
+        !database_.Execute("UPDATE access_mutation_journal SET schema_version=2 WHERE schema_version=1")) {
+      terminal_status_ = StoreStatus::kIoError;
+      return terminal_status_;
+    }
+  }
+  if (stored_version < 3) {
+    // 已有网站选择和精确节点绑定可共存。迁移与日志版本共用当前事务。
+    if (!database_.Execute("ALTER TABLE access_site_groups RENAME TO access_site_groups_old") ||
+        !database_.Execute(kCreateGroupsSql) ||
+        !database_.Execute(
+            "INSERT INTO access_site_groups(channel,durable_profile_id,"
+            "storage_partition_token,site_toggle_id,canonical_host,"
+            "http_top_level_site,https_top_level_site,http_member_rule_id,"
+            "https_member_rule_id,revision,last_operation_sequence,"
+            "committed_policy_generation,website_context) "
+            "SELECT channel,durable_profile_id,storage_partition_token,"
+            "site_toggle_id,canonical_host,http_top_level_site,"
+            "https_top_level_site,http_member_rule_id,https_member_rule_id,"
+            "revision,last_operation_sequence,committed_policy_generation,"
+            "website_context FROM access_site_groups_old") ||
+        !database_.Execute("DROP TABLE access_site_groups_old") ||
+        !database_.Execute(kCreateGroupHostIndexSql) ||
+        !database_.Execute("UPDATE access_store_identity SET schema_version=3 WHERE schema_version=2") ||
+        !database_.Execute("UPDATE access_mutation_journal SET schema_version=3 WHERE schema_version=2")) {
+      terminal_status_ = StoreStatus::kIoError;
+      return terminal_status_;
+    }
+  }
+  if (stored_version < 4) {
+    // 首轮 Xray 绑定写入合同版本与核心标识，便于未来多核心演进时保持未知绑定 fail-closed。
+    const bool groups_migrated =
+        (database_.DoesColumnExist("access_site_groups", "contract_version") ||
+         database_.Execute(
+             "ALTER TABLE access_site_groups ADD COLUMN contract_version "
+             "INTEGER NOT NULL DEFAULT 1")) &&
+        (database_.DoesColumnExist("access_site_groups", "core_id") ||
+         database_.Execute(
+             "ALTER TABLE access_site_groups ADD COLUMN core_id "
+             "TEXT NOT NULL DEFAULT 'xray'"));
+    const bool journal_migrated =
+        (database_.DoesColumnExist("access_mutation_journal", "contract_version") ||
+         database_.Execute(
+             "ALTER TABLE access_mutation_journal ADD COLUMN contract_version "
+             "INTEGER NOT NULL DEFAULT 1")) &&
+        (database_.DoesColumnExist("access_mutation_journal", "core_id") ||
+         database_.Execute(
+             "ALTER TABLE access_mutation_journal ADD COLUMN core_id "
+             "TEXT NOT NULL DEFAULT 'xray'"));
+    if (!groups_migrated || !journal_migrated ||
+        !database_.Execute("UPDATE access_store_identity SET schema_version=4 WHERE schema_version<4") ||
+        !database_.Execute("UPDATE access_mutation_journal SET schema_version=4 WHERE schema_version<4") ||
         !meta_table.SetVersionNumber(kSchemaVersion) ||
         !meta_table.SetCompatibleVersionNumber(kCompatibleVersion)) {
       terminal_status_ = StoreStatus::kIoError;
@@ -918,7 +981,8 @@ AccessRuleStore::ReadCommittedSnapshotInternal(const std::string& partition,
       "SELECT channel,durable_profile_id,site_toggle_id,canonical_host,"
       "http_top_level_site,https_top_level_site,http_member_rule_id,"
       "https_member_rule_id,revision,last_operation_sequence,"
-      "committed_policy_generation,website_context FROM access_site_groups WHERE "
+      "committed_policy_generation,website_context,contract_version,core_id "
+      "FROM access_site_groups WHERE "
       "storage_partition_token=? ORDER BY site_toggle_id"));
   groups.BindString(0, partition);
   while (groups.Step()) {
@@ -940,6 +1004,15 @@ AccessRuleStore::ReadCommittedSnapshotInternal(const std::string& partition,
     if (groups.ColumnInt(11) != 0 && groups.ColumnInt(11) != 1)
       return SnapshotError(StoreStatus::kCorrupt, "invalid_website_context");
     stored.group.website_context = groups.ColumnBool(11);
+    const int64_t contract_version = groups.ColumnInt64(12);
+    const std::string core_id = groups.ColumnString(13);
+    if (contract_version <= 0 ||
+        contract_version > std::numeric_limits<uint32_t>::max() ||
+        !Bounded(core_id)) {
+      return SnapshotError(StoreStatus::kCorrupt, "invalid_binding_contract");
+    }
+    stored.group.contract_version = static_cast<uint32_t>(contract_version);
+    stored.group.core_id = core_id;
     if (revision <= 0 || sequence <= 0 || generation <= 0 ||
         generation != sequence ||
         !group_ids.insert(stored.group.site_toggle_id).second) {
@@ -1130,6 +1203,13 @@ StoreResult<PendingMutationRecord> AccessRuleStore::PrepareSiteGroupMutation(
       !FitsSqlInt64(request.expected_revision)) {
     return MutationError(StoreStatus::kInvalidArgument, "invalid_request");
   }
+  if (aegis_access::EvaluateSiteBindingCompatibility(
+          request.candidate_group.contract_version,
+          request.candidate_group.core_id) !=
+      aegis_access::SiteBindingCompatibility::kCompatible) {
+    return MutationError(StoreStatus::kInvalidArgument,
+                         "unsupported_binding_contract");
+  }
   const OwnershipKey expected_owner = request.candidate_group.owner;
   if (!IsBoundedStoreOwner(expected_owner) ||
       expected_owner.channel != binding_.channel() ||
@@ -1203,6 +1283,8 @@ StoreResult<PendingMutationRecord> AccessRuleStore::PrepareSiteGroupMutation(
   const StoredSiteGroup* before = nullptr;
   if (current.value.has_value()) {
     for (const StoredSiteGroup& group : current.value->site_groups) {
+      if (request.candidate_group.site_toggle_id.starts_with("strict-site:") !=
+          group.group.site_toggle_id.starts_with("strict-site:")) continue;
       if (ReplacedLegacyAlias(request.candidate_group, group.group)) continue;
       if (!request.candidate_group.website_context && group.group.website_context &&
           group.group.http_top_level_site == request.candidate_group.http_top_level_site &&
@@ -1359,7 +1441,8 @@ StoreResult<PendingMutationRecord> AccessRuleStore::PrepareSiteGroupMutation(
       "https_member_rule_id,target_mode,proxy_group_id,expected_revision,"
       "target_revision,operation_sequence,committed_policy_generation,"
       "created_at_micros,completed_at_micros,before_image,"
-      "after_image,website_context) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"));
+      "after_image,website_context,contract_version,core_id) "
+      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"));
   insert.BindString(0, record.operation_id);
   insert.BindString(1, record.request_fingerprint);
   insert.BindInt(2, kPrepared);
@@ -1387,6 +1470,8 @@ StoreResult<PendingMutationRecord> AccessRuleStore::PrepareSiteGroupMutation(
   insert.BindString(22, record.before_image);
   insert.BindString(23, record.after_image);
   insert.BindBool(24, record.candidate.group.website_context);
+  insert.BindInt64(25, record.candidate.group.contract_version);
+  insert.BindString(26, record.candidate.group.core_id);
   if (!insert.Run() ||
       ShouldFail(FailurePointForTesting::kPrepareAfterJournalInsert) ||
       !transaction.Commit()) {
@@ -1409,7 +1494,8 @@ StoreResult<PendingMutationRecord> AccessRuleStore::LoadMutation(
       "http_member_rule_id,https_member_rule_id,target_mode,proxy_group_id,"
       "expected_revision,target_revision,operation_sequence,"
       "committed_policy_generation,created_at_micros,completed_at_micros,"
-      "before_image,after_image,website_context FROM access_mutation_journal WHERE "
+      "before_image,after_image,website_context,contract_version,core_id "
+      "FROM access_mutation_journal WHERE "
       "operation_id=?"));
   row.BindString(0, operation_id);
   if (!row.Step()) {
@@ -1473,6 +1559,13 @@ StoreResult<PendingMutationRecord> AccessRuleStore::LoadMutation(
   record.after_image = row.ColumnString(22);
   if (row.ColumnInt(23) != 0 && row.ColumnInt(23) != 1)
     return MutationError(StoreStatus::kCorrupt, "invalid_website_context");
+  const int64_t journal_contract_version = row.ColumnInt64(24);
+  const std::string journal_core_id = row.ColumnString(25);
+  if (journal_contract_version <= 0 ||
+      journal_contract_version > std::numeric_limits<uint32_t>::max() ||
+      !Bounded(journal_core_id)) {
+    return MutationError(StoreStatus::kCorrupt, "invalid_binding_contract");
+  }
   record.candidate.group = {
       .site_toggle_id = row.ColumnString(7),
       .canonical_host = row.ColumnString(8),
@@ -1483,6 +1576,8 @@ StoreResult<PendingMutationRecord> AccessRuleStore::LoadMutation(
       .revision = record.target_revision,
       .last_operation_sequence = record.operation_sequence,
       .website_context = row.ColumnBool(23),
+      .contract_version = static_cast<uint32_t>(journal_contract_version),
+      .core_id = journal_core_id,
   };
   record.candidate.policy_generation = record.operation_sequence;
   const std::string proxy_group_id = row.ColumnString(14);
@@ -1719,7 +1814,8 @@ StoreResult<PendingMutationRecord> AccessRuleStore::CommitPreparedMutation(
       "storage_partition_token,site_toggle_id,canonical_host,"
       "http_top_level_site,https_top_level_site,http_member_rule_id,"
       "https_member_rule_id,revision,last_operation_sequence,"
-      "committed_policy_generation,website_context) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)"));
+      "committed_policy_generation,website_context,contract_version,core_id) "
+      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"));
   insert_group.BindInt(0, static_cast<int>(record.owner.channel));
   insert_group.BindString(1, binding_.durable_profile_id());
   insert_group.BindString(2, record.owner.storage_partition_token);
@@ -1733,6 +1829,8 @@ StoreResult<PendingMutationRecord> AccessRuleStore::CommitPreparedMutation(
   insert_group.BindInt64(10, group.last_operation_sequence);
   insert_group.BindInt64(11, committed_policy_generation);
   insert_group.BindBool(12, group.website_context);
+  insert_group.BindInt64(13, group.contract_version);
+  insert_group.BindString(14, group.core_id);
   if (!insert_group.Run() ||
       ShouldFail(FailurePointForTesting::kCommitAfterGroupInsert)) {
     return MutationError(StoreStatus::kIoError, "group_insert_failed");
@@ -1799,6 +1897,7 @@ StoreResult<MatcherRuleSetCandidate> AccessRuleStore::AdaptMatcherSnapshot(
         std::to_string(SchemeMask(rule.policy.schemes)) + "\n" +
         std::to_string(static_cast<int>(rule.policy.ports.scope)) + "\n" +
         SerializePorts(rule.policy.ports.explicit_ports);
+    if (rule.site_toggle_id.starts_with("strict-site:")) key += "\nstrict";
     if (!rule_ids.insert(rule.policy.rule_id).second ||
         !normalized_keys.insert(std::move(key)).second) {
       return StoreStatus::kConflict;
@@ -1842,7 +1941,24 @@ StoreResult<MatcherRuleSetCandidate> AccessRuleStore::AdaptMatcherSnapshot(
     if (validation.error != GroupValidationError::kNone) {
       return {StoreStatus::kCorrupt, std::nullopt, "invalid_site_group"};
     }
+    const bool incompatible_binding =
+        aegis_access::EvaluateSiteBindingCompatibility(
+            group.group.contract_version, group.group.core_id) !=
+        aegis_access::SiteBindingCompatibility::kCompatible;
     for (const StoredAccessRule& rule : group.members) {
+      if (incompatible_binding && rule.policy.mode == AccessMode::kProxy) {
+        // Keep the site's protection intent fail-closed ("requires rebind")
+        // instead of silently falling back to Xray or direct connections.
+        StoredAccessRule blocked = rule;
+        blocked.policy.mode = AccessMode::kReject;
+        blocked.policy.proxy_group_id.clear();
+        blocked.policy.protection_override = ProtectionOverride::kNone;
+        const StoreStatus status = append_rule(blocked, false);
+        if (status != StoreStatus::kValid) {
+          return {status, std::nullopt, "invalid_group_rule"};
+        }
+        continue;
+      }
       const StoreStatus status = append_rule(rule, false);
       if (status != StoreStatus::kValid) {
         return {status, std::nullopt, "invalid_group_rule"};

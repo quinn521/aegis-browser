@@ -20,6 +20,7 @@ public enum AccessEmbeddedProxyEntryFactory {
         isolatedCore: Bool = false,
         parameters: (@MainActor () async throws -> AccessRealityVisionParameters)? = nil,
         accountNode: (@MainActor () async throws -> AccessAccountWebNode)? = nil,
+        outboundNode: (@MainActor () async throws -> AccessOutboundNode)? = nil,
         connectionAllowed: (@MainActor () -> Bool)? = nil,
         retireDocuments: (@MainActor (String, @escaping @MainActor () -> Void) -> Void)? = nil,
         transport: AccessInboundTransport = .http
@@ -32,6 +33,8 @@ public enum AccessEmbeddedProxyEntryFactory {
             let session: AccessEmbeddedProxyEntrySession
             if let accountNode {
                 session = AccessEmbeddedProxyEntrySession(core: core, accountNode: accountNode, retireDocuments: retireDocuments, transport: transport)
+            } else if let outboundNode {
+                session = AccessEmbeddedProxyEntrySession(core: core, internalNode: outboundNode, retireDocuments: retireDocuments, transport: transport)
             } else if let parameters {
                 session = AccessEmbeddedProxyEntrySession(core: core, parameters: parameters, retireDocuments: retireDocuments, transport: transport)
             } else {

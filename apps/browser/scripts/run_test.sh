@@ -175,6 +175,78 @@ direct_launch_output="$(CHROMIUM_ROOT="$CHROMIUM_ROOT" OUT_DIR="$fixture_out" \
 [[ "$direct_launch_output" == *"独立 Profile：$launch_profile"* ]] || \
   fail "直接 run.sh 必须保留独立资料目录"
 
+launch_stub_dir="$fixture_root/launch-stubs"
+mkdir -p "$launch_stub_dir"
+launch_log="$fixture_root/launch.log"
+cat > "$launch_stub_dir/codesign" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+exit 0
+EOF
+cat > "$launch_stub_dir/open" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'OPEN:' >> "${AEGIS_TEST_LAUNCH_LOG:?}"
+printf ' [%s]' "$@" >> "${AEGIS_TEST_LAUNCH_LOG:?}"
+printf '\n' >> "${AEGIS_TEST_LAUNCH_LOG:?}"
+EOF
+chmod +x "$launch_stub_dir/codesign" "$launch_stub_dir/open"
+cat > "$fixture_binary" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'DIRECT:' >> "${AEGIS_TEST_LAUNCH_LOG:?}"
+printf ' [%s]' "$@" >> "${AEGIS_TEST_LAUNCH_LOG:?}"
+printf '\n' >> "${AEGIS_TEST_LAUNCH_LOG:?}"
+EOF
+chmod +x "$fixture_binary"
+touch "$fixture_binary"
+fixture_app="$(desktop_app_path "$fixture_out")"
+mkdir -p "$fixture_app"
+
+: > "$launch_log"
+PATH="$launch_stub_dir:$PATH" \
+  CODESIGN="$launch_stub_dir/codesign" \
+  AEGIS_TEST_LAUNCH_LOG="$launch_log" \
+  CHROMIUM_ROOT="$CHROMIUM_ROOT" OUT_DIR="$fixture_out" \
+  AEGIS_USER_DATA_DIR="$launch_profile" \
+  bash "$SCRIPT_DIR/run.sh" -- --flag-a "with space" >/dev/null
+[[ "$(cat "$launch_log")" == "OPEN: [-n] [$fixture_app] [--args] [--user-data-dir=$launch_profile] [--flag-a] [with space]" ]] || \
+  fail "默认模式应通过 open -n 启动应用包并转发参数"
+
+: > "$launch_log"
+PATH="$launch_stub_dir:$PATH" \
+  CODESIGN="$launch_stub_dir/codesign" \
+  AEGIS_TEST_LAUNCH_LOG="$launch_log" \
+  CHROMIUM_ROOT="$CHROMIUM_ROOT" OUT_DIR="$fixture_out" \
+  AEGIS_USER_DATA_DIR="$launch_profile" \
+  AEGIS_RUN_DIRECT_BINARY=0 \
+  bash "$SCRIPT_DIR/run.sh" -- --flag-b >/dev/null
+[[ "$(cat "$launch_log")" == "OPEN: [-n] [$fixture_app] [--args] [--user-data-dir=$launch_profile] [--flag-b]" ]] || \
+  fail "AEGIS_RUN_DIRECT_BINARY 非 1 时应保持 open -n 默认行为"
+
+: > "$launch_log"
+PATH="$launch_stub_dir:$PATH" \
+  CODESIGN="$launch_stub_dir/codesign" \
+  AEGIS_TEST_LAUNCH_LOG="$launch_log" \
+  CHROMIUM_ROOT="$CHROMIUM_ROOT" OUT_DIR="$fixture_out" \
+  AEGIS_USER_DATA_DIR="$launch_profile" \
+  AEGIS_RUN_DIRECT_BINARY=1 \
+  bash "$SCRIPT_DIR/run.sh" -- --flag-c "with space" >/dev/null
+[[ "$(cat "$launch_log")" == "DIRECT: [--user-data-dir=$launch_profile] [--flag-c] [with space]" ]] || \
+  fail "AEGIS_RUN_DIRECT_BINARY=1 应直接执行二进制并转发参数，而非调用 open"
+
+custom_profile="$fixture_root/custom-profile"
+: > "$launch_log"
+PATH="$launch_stub_dir:$PATH" \
+  CODESIGN="$launch_stub_dir/codesign" \
+  AEGIS_TEST_LAUNCH_LOG="$launch_log" \
+  CHROMIUM_ROOT="$CHROMIUM_ROOT" OUT_DIR="$fixture_out" \
+  AEGIS_USER_DATA_DIR="$launch_profile" \
+  AEGIS_RUN_DIRECT_BINARY=1 \
+  bash "$SCRIPT_DIR/run.sh" -- "--user-data-dir=$custom_profile" --flag-d >/dev/null
+[[ "$(cat "$launch_log")" == "DIRECT: [--user-data-dir=$custom_profile] [--flag-d]" ]] || \
+  fail "AEGIS_RUN_DIRECT_BINARY=1 应保留显式 --user-data-dir 且不重复注入"
+
 manifest="$fixture_out/.aegis/build-manifest.json"
 mkdir -p "$(dirname "$manifest")"
 printf '{"schemaVersion":2,"kind":"incomplete"}\n' > "$manifest"

@@ -1,8 +1,11 @@
 # Exported mail patches contain their own diff markers and standard `-- `
 # footer. Preserve that byte stream and avoid treating nested patch syntax as
 # whitespace errors in the repository that stores it.
-apps/browser/patches/*.patch whitespace=-blank-at-eol,-blank-at-eof
-apps/browser/patches/v8/*.patch whitespace=-blank-at-eol,-blank-at-eof
+# -text preserves exported patch bytes even when core.autocrlf is enabled.
+apps/browser/patches/*.patch -text whitespace=-blank-at-eol,-blank-at-eof
+apps/browser/patches/v8/*.patch -text whitespace=-blank-at-eol,-blank-at-eof
+# Generated from the installer image; keep byte identity across host checkouts.
+apps/browser/overlay/components/webui/version/resources/aegis_product_logo.svg -text
 apps/browser/patches-android/*.patch whitespace=-blank-at-eol,-blank-at-eof
 apps/browser/patches-android/v8/*.patch whitespace=-blank-at-eol,-blank-at-eof
 apps/browser/access-owned-core/patches/*.patch -text whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
@@ -12,6 +15,10 @@ apps/browser/patches/archive/main-20261024/*.patch whitespace=-blank-at-eol,-bla
 apps/browser/patches-android/archive/main-20261024/*.patch whitespace=-blank-at-eol,-blank-at-eof
 apps/browser/patches/archive/main-20261026/*.patch whitespace=-blank-at-eol,-blank-at-eof
 apps/browser/patches-android/archive/main-20261026/*.patch whitespace=-blank-at-eol,-blank-at-eof
+
+# Assistant SDK patches are byte-pinned by the runtime manifest. Keep LF on
+# Windows checkouts; leading context markers before upstream tabs are patch data.
+apps/assistant/patches/*.patch text eol=lf whitespace=-space-before-tab
 
 # 订阅规则保留上游原始字节，包括注释末尾空格，便于核对来源与哈希。
 apps/ios/BrowserKit/Resources/easylist.txt whitespace=-blank-at-eol
@@ -27,6 +34,8 @@ apps/browser/overlay/chrome/browser/resources/aegis_agent/local_ai/vendor/ort-wa
 # Imported SDK licenses and generated compilations preserve upstream legal text.
 scripts/licenses/sdk-licenses/*.txt whitespace=-blank-at-eol,-blank-at-eof
 scripts/licenses/geosite/*.txt whitespace=-blank-at-eol,-blank-at-eof
+scripts/licenses/access-core/*.txt -text whitespace=-blank-at-eol,-blank-at-eof
+scripts/licenses/history/*.txt -text whitespace=-blank-at-eol,-blank-at-eof
 apps/ios/AegisApp/ThirdPartyNotices.txt whitespace=-blank-at-eol,-blank-at-eof
 apps/browser/MACOS_THIRD_PARTY_NOTICES.txt whitespace=-blank-at-eol,-blank-at-eof
 apps/browser/overlay/chrome/browser/resources/aegis_agent/local_ai/vendor/onnxruntime-web-NOTICES whitespace=-blank-at-eol,-blank-at-eof
@@ -39,3 +48,9 @@ apps/browser/overlay/chrome/browser/resources/aegis/ocr_assets/tesseract-core-LI
 
 # Unified diff context includes blank lines and tab-indented plist entries.
 apps/ios/scripts/paired-probe/device-trace.patch whitespace=-blank-at-eol,-space-before-tab
+
+# Preserve the CIPD resolver output used for byte-for-byte offline verification.
+apps/browser/ci-pins/android-cipd-linux-amd64.versions -text
+
+# 文件查看器的上游脚本与许可在所有平台保留原始字节。
+apps/browser/overlay/chrome/browser/resources/aegis/file_viewer/vendor/* -text whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab

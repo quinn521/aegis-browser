@@ -78,7 +78,7 @@ final class AccessSubscriptionUsageTests: XCTestCase {
         privateSession.setActive(false)
     }
 
-    func testOnlyAlphaSelectsTheLegacyBundledNodeQuota() throws {
+    func testLegacyBundledNodeQuotaIsOnlySelectedForAlpha() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         for channel in ["alpha", "beta", "release", "prod", ""] {
@@ -94,8 +94,7 @@ final class AccessSubscriptionUsageTests: XCTestCase {
             try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
                 .write(to: directory.appendingPathComponent("Info.plist"))
             let session = AccessSubscriptionUsageSession.product(bundle: try XCTUnwrap(Bundle(url: directory)))
-            // Beta requires a sealed device grant. This fixture contains only the legacy Alpha resources.
-            XCTAssertEqual(session.isSelected, channel == "alpha", "channel=\(channel)")
+            XCTAssertEqual(session.isSelected, channel == "alpha")
         }
     }
 

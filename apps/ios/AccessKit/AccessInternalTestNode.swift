@@ -100,6 +100,7 @@ extension AccessOutboundNode {
         case .realityVision(let parameters):
             [parameters.userID, AccessDiagnosticLog.relayFilter(parameters.address), parameters.publicKey, parameters.shortID]
         case .vlessWebSocketTLS(let parameters): parameters.diagnosticSecrets
+        case .vlessXHTTPTLS(let parameters): parameters.diagnosticSecrets
         case .vlessTCPTLSVision(let parameters): parameters.diagnosticSecrets
         case .vlessGRPCReality(let parameters): parameters.diagnosticSecrets
         case .additionalTLS(let parameters): parameters.diagnosticSecrets
@@ -119,6 +120,8 @@ extension AccessOutboundNode {
             ["reality", p.address, String(p.port), p.userID, p.serverName, p.publicKey, p.shortID, p.spiderX, p.fingerprint.lowercased()]
         case .vlessWebSocketTLS(let p):
             ["ws-tls", p.address, String(p.port), p.userID, p.serverName, p.requestHost, p.path, p.fingerprint, p.alpn]
+        case .vlessXHTTPTLS(let p):
+            ["xhttp-tls", p.address, String(p.port), p.userID, p.serverName, p.requestHost, p.path, p.mode, p.fingerprint.lowercased()]
         case .vlessTCPTLSVision(let p):
             ["tcp-tls-vision", p.address, String(p.port), p.userID, p.serverName, p.fingerprint.lowercased()]
         case .vlessGRPCReality(let p):
@@ -376,11 +379,73 @@ extension AccessOutboundNode {
         case .vlessRawReality: "VLESS / TCP / REALITY / Vision"
         case .vlessRawTls: "VLESS / TCP / TLS / Vision"
         case .vlessWsTls: "VLESS / WS / TLS"
+        case .vlessXhttpTls: "VLESS / XHTTP / TLS"
         case .vlessGrpcReality: "VLESS / gRPC / REALITY"
         case .vmessWsTls: "VMess / WS / TLS"
         case .vmessHTTPUpgradeTLS: "VMess / HTTPUpgrade / TLS"
         case .trojanRawTLS: "Trojan / TCP / TLS"
         case .hysteria2: "Hysteria2 / QUIC / TLS"
+        }
+    }
+}
+
+public struct AccessVLESSXHTTPTLSParameters: Equatable, Sendable {
+    public let address: String
+    public let port: UInt16
+    public let userID: String
+    public let serverName: String
+    public let requestHost: String
+    public let path: String
+    public let mode: String
+    public let fingerprint: String
+
+    private static let allowedModes: Set<String> = ["auto", "packet-up", "stream-up", "stream-one"]
+    private static let allowedFingerprints: Set<String> = ["", "chrome", "firefox", "safari", "ios", "android", "edge", "random"]
+
+    public init(
+        address: String,
+        port: UInt16,
+        userID: String,
+        serverName: String,
+        requestHost: String,
+        path: String,
+        mode: String = "auto",
+        fingerprint: String = "chrome"
+    ) throws {
+        let endpoint = try AccessInternalNodeFields.endpoint(address: address, port: port, userID: userID)
+        let normalizedMode = mode.isEmpty ? "auto" : mode.lowercased()
+        let normalizedFingerprint = fingerprint.isEmpty ? "chrome" : fingerprint.lowercased()
+        guard AccessInternalNodeFields.isDNSName(serverName),
+              AccessInternalNodeFields.isDNSName(requestHost),
+              Self.isSafeXhttpPath(path),
+              Self.allowedModes.contains(normalizedMode),
+              Self.allowedFingerprints.contains(normalizedFingerprint) else {
+            throw AccessLocalV2RayConfigError.fieldNotCanonical("xhttp")
+        }
+        self.address = endpoint.address
+        self.port = port
+        self.userID = endpoint.userID
+        self.serverName = serverName
+        self.requestHost = requestHost
+        self.path = path
+        self.mode = normalizedMode
+        self.fingerprint = normalizedFingerprint
+    }
+
+    var diagnosticSecrets: [String] {
+        [userID, AccessDiagnosticLog.relayFilter(address), serverName, requestHost]
+    }
+
+    private static func isSafeXhttpPath(_ path: String) -> Bool {
+        guard path.hasPrefix("/"),
+              path.utf8.count <= 256,
+              !path.contains(".."),
+              !path.contains("//") else {
+            return false
+        }
+        return path.utf8.allSatisfy { b in
+            (48...57).contains(b) || (65...90).contains(b) || (97...122).contains(b)
+                || b == 47 || b == 95 || b == 45 || b == 46 || b == 126
         }
     }
 }

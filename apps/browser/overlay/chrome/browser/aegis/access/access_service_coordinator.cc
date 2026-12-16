@@ -8,14 +8,16 @@
 #include <utility>
 
 #include "base/check.h"
+#include "base/command_line.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/time/time.h"
+#include "build/build_config.h"
 #include "chrome/browser/aegis/access/access_build_channel.h"
-#include "chrome/browser/aegis/access/access_network_context_transport.h"
 #include "chrome/browser/aegis/access/access_identity_generation_source.h"
-#include "chrome/browser/aegis/access/access_published_request_runtime.h"
+#include "chrome/browser/aegis/access/access_network_context_transport.h"
 #include "chrome/browser/aegis/access/access_proxy_selection_generation_source.h"
+#include "chrome/browser/aegis/access/access_published_request_runtime.h"
 #include "chrome/browser/aegis/access/access_request_dispatch_state.h"
 #include "chrome/browser/aegis/aegis_profile_support.h"
 #include "chrome/browser/profiles/profile.h"
@@ -203,6 +205,19 @@ void AccessServiceCoordinator::OnStoreInitialized(
         {aegis_access::AccessIdentityKind::kSignedOut, {}, {},
          LocalAccessIdentityChannel(owner.channel),
          "authorized-local-node"});
+#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+    // Windows 账号代理已改为全局选择。仅忽略旧弹窗产生的代理规则，
+    // 保留独立的阻断策略和原数据库，显式开发核心仍可回归逐站流程。
+    if (profile_->IsRegularProfile() &&
+        !base::CommandLine::ForCurrentProcess()->HasSwitch(
+            "aegis-access-dev-node-config")) {
+      std::erase_if(result.publication->rules, [](const auto& rule) {
+        return rule.mode == aegis_access::AccessMode::kProxy &&
+               (rule.rule_id.starts_with("bubble-site:") ||
+                rule.rule_id.starts_with("bubble:"));
+      });
+    }
+#endif
     const auto published = runtime->PublishRestoredPolicyCandidate(*result.publication);
     ready = published.status == AccessPolicyPublicationStatus::kPublished ||
             published.status == AccessPolicyPublicationStatus::kUnchanged;
@@ -383,7 +398,8 @@ std::optional<AccessMutationTransactionResult>
 AccessServiceCoordinator::ValidateTransportScope(
     const MutationTransaction& transaction,
     AccessMode mode) const {
-  if (transaction.pending.candidate.group.website_context) {
+  if (transaction.pending.candidate.group.website_context ||
+      transaction.pending.candidate.group.site_toggle_id.starts_with("strict-site:")) {
     auto* transport = AccessNetworkContextTransport::Get(profile_);
     return transport && transport->HasReadyPrivateContext(transaction.pending.owner)
         ? std::nullopt
@@ -400,7 +416,8 @@ AccessServiceCoordinator::ValidateTransportScope(
       transaction.pending.candidate.members.front().policy.proxy_group_id};
   const bool incompatible = std::ranges::any_of(
       matcher.value->rules, [&](const AccessPolicyRule& rule) {
-        return !aegis_access::IsSiteProxyTransportCompatible(
+        return !rule.rule_id.starts_with("strict-site:") &&
+               !aegis_access::IsSiteProxyTransportCompatible(
             candidate, {rule.destination_host, rule.include_subdomains,
                         rule.mode, rule.proxy_group_id});
       });

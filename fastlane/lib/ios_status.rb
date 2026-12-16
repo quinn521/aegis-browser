@@ -1,11 +1,16 @@
 # frozen_string_literal: true
 require_relative 'release'
 require 'base64'
+require 'timeout'
 
 module AegisRelease
   # Lookup identity is deliberately independent of package profiles and retained artifacts.
   class BuildStatus
     WAIT_TIMEOUT = 1800
+
+    # The inventory deadline must pass through AscApi's transport timeout handling.
+    class DeliveryReadTimeout < StandardError; end
+    private_constant :DeliveryReadTimeout
 
     class WaitTimeout < Error
       attr_reader :status, :timeout
@@ -36,12 +41,95 @@ module AegisRelease
       @identity, @api = Identity.new(version: version, build: build), api
     end
 
-    def call
+    def apple_store
       apps = @api.collection('apps', 'filter[bundleId]' => APP_ID).fetch('data')
       AegisRelease.require!(apps.size == 1 && apps.first.dig('attributes', 'bundleId') == APP_ID,
                             'Unique ASC application required for the exact bundle ID')
       app_id = apps.first.fetch('id')
-      remote = AppleStore.new(@identity, nil, api: @api, app_id: app_id).status
+      AppleStore.new(@identity, nil, api: @api, app_id: app_id)
+    end
+
+    def delivery_inventory(checksum: false)
+      apple_store.manual_delivery_inventory(checksum: checksum)
+    end
+
+    def verify_cloud_inventory!(inventory, proof, source)
+      store = apple_store
+      store.manual_delivery_app!
+      CloudReservations.verify!(store, @identity, source, proof)
+      # The normalized train query must not hide an additional upload under a version alias.
+      rows = inventory.fetch('uploads')
+      AegisRelease.require!(inventory.fetch('buildId').nil? && inventory.fetch('processingState') == 'NOT_FOUND' &&
+                            rows.map { |row| row.fetch('id') } == proof.fetch('reservations').map { |row| row.fetch('id') } &&
+                            rows.all? { |row| row['state'] == 'AWAITING_UPLOAD' && row.fetch('buildId').nil? && row['errors'] == [] },
+                            'Another Apple build or upload blocks cloud recovery')
+      inventory['verifiedReservation'] = proof
+    end
+
+    def delivery_occupied?
+      apple_store.manual_delivery_occupied?
+    end
+
+    def wait_for_delivery_visibility(timeout: 120, interval: 15,
+                                 clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) },
+                                 sleeper: ->(seconds) { sleep(seconds) })
+      deadline = clock.call + timeout
+      value = nil
+      incomplete = false
+      loop do
+        remaining = deadline - clock.call
+        break unless remaining.positive?
+
+        begin
+          inventory = Timeout.timeout(remaining, DeliveryReadTimeout) { delivery_inventory(checksum: true) }
+          raise DeliveryReadTimeout if clock.call > deadline
+
+          value = inventory
+        rescue DeliveryReadTimeout
+          incomplete = true
+          break
+        end
+        return value if value['buildId'] || !value.fetch('uploads').empty?
+        remaining = deadline - clock.call
+        break unless remaining.positive?
+
+        sleeper.call([interval, remaining].min)
+      end
+      evidence = (value || { 'version' => @identity.version, 'build' => @identity.build }).merge(
+        'waitOutcome' => 'timed_out', 'waitTimeoutSeconds' => timeout
+      )
+      evidence['waitReadIncomplete'] = true if incomplete || value.nil?
+      evidence
+    end
+
+    def maximum_build
+      store = apple_store
+      store.manual_delivery_app!
+      train = store.delivery_version_key(@identity.version)
+      builds = @api.collection('builds', 'filter[app]' => store.app_id, 'include' => 'preReleaseVersion')
+      trains = builds.fetch('included', []).select { |row| row['type'] == 'preReleaseVersions' }
+                    .to_h { |row| [row.fetch('id'), row.fetch('attributes')] }
+      numbers = builds.fetch('data').filter_map do |row|
+        info = trains.fetch(row.dig('relationships', 'preReleaseVersion', 'data', 'id'))
+        next unless info.fetch('platform') == 'IOS' && store.delivery_version_key(info.fetch('version')) == train
+
+        row.fetch('attributes').fetch('version')
+      end
+      uploads = @api.collection("apps/#{store.app_id}/buildUploads", 'filter[platform]' => 'IOS')
+      uploads.fetch('data').each do |row|
+        attrs = row.fetch('attributes')
+        AegisRelease.require!(attrs.fetch('platform') == 'IOS', 'ASC returned a different upload platform')
+        numbers << attrs.fetch('cfBundleVersion') if store.delivery_version_key(attrs.fetch('cfBundleShortVersionString')) == train
+      end
+      numbers.map do |number|
+        AegisRelease.require!(number.is_a?(String) && /\A(?:0|[1-9][0-9]{0,9})\z/.match?(number),
+                              'ASC build version is not an integer')
+        number.to_i
+      end.max || 0
+    end
+
+    def call
+      remote = apple_store.status
       { 'platform' => 'ios', 'applicationId' => APP_ID, 'version' => @identity.version, 'build' => @identity.build,
         'readOnly' => true, 'packageProvenanceVerified' => false, 'remote' => remote }
     end

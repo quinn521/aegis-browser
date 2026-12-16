@@ -5,6 +5,8 @@
 
 #include <string>
 
+#include "build/build_config.h"
+
 #include "chrome/browser/aegis/access/access_build_channel.h"
 #include "chrome/browser/aegis/gestures/gesture_settings.h"
 #include "chrome/common/aegis/features.h"
@@ -16,6 +18,9 @@ namespace aegis {
 
 void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
   // 账号标识和书签映射只属于本机 Profile，不参与 Chromium 的云偏好同步。
+  // 节点选择限定本 Profile，不同步到其他设备。
+  registry->RegisterDictionaryPref(link::kProxyChoices);
+  registry->RegisterDictionaryPref(link::kProxyRuleCache);
   registry->RegisterStringPref(link::kEmail, "");
   registry->RegisterStringPref(link::kDisplayName, "");
   registry->RegisterBooleanPref(link::kWelcomeSeen, false);
@@ -24,12 +29,51 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
   const std::string core_log_level(access::DefaultCoreLogLevelForCurrentBuild());
   registry->RegisterStringPref(kAccessCoreLogLevel, core_log_level);
   registry->RegisterStringPref(kAccessPrivateCoreLogLevel, core_log_level);
+  registry->RegisterDictionaryPref(prefs::kStrictSiteProxyNodes);
+  registry->RegisterDictionaryPref(prefs::kStrictHttpsProxyEndpoints);
+  registry->RegisterStringPref(prefs::kWebsiteAccelerationMode, "manual");
+  registry->RegisterListPref(prefs::kWebsiteOriginalConnectionSites);
+  registry->RegisterListPref(prefs::kWebsiteAcceleratedSites);
+  registry->RegisterStringPref(prefs::kWebsiteAccelerationRegionSource, "auto");
+  registry->RegisterStringPref(prefs::kWebsiteAccelerationManualRegion, "");
+  registry->RegisterBooleanPref(
+      prefs::kWebsiteAccelerationCommunityRulesEnabled, true);
+  registry->RegisterBooleanPref(prefs::kWebsiteAccelerationGcsaRulesEnabled,
+                                true);
+  registry->RegisterDictionaryPref(
+      prefs::kWebsiteAccelerationCommunityRulesCache);
+  registry->RegisterStringPref(prefs::kWebsiteAccelerationCommunityScope,
+                               "all");
+  {
+    base::ListValue default_overseas;
+    for (const char* id : {"VIDEO", "AI", "WEB", "SOCIAL", "NEWS", "DEV",
+                           "REFERENCE", "CLOUD"}) {
+      default_overseas.Append(id);
+    }
+    registry->RegisterListPref(prefs::kWebsiteAccelerationOverseasCategories,
+                               std::move(default_overseas));
+  }
+  {
+    base::ListValue default_mainland;
+    for (const char* id : {"DOUBAN", "MEITUAN"}) {
+      default_mainland.Append(id);
+    }
+    registry->RegisterListPref(prefs::kWebsiteAccelerationMainlandCategories,
+                               std::move(default_mainland));
+  }
+  registry->RegisterBooleanPref(prefs::kWebsiteAccelerationCustomRulesEnabled,
+                                false);
+  registry->RegisterDictionaryPref(prefs::kWebsiteAccelerationCustomRulesLocal);
   registry->RegisterDictionaryPref(kMouseGesturesPref,
                                    GestureSettings::Defaults().ToValue());
   registry->RegisterBooleanPref(prefs::kTrackerBlockingEnabled, true);
   registry->RegisterBooleanPref(prefs::kPhishInterstitialEnabled, true);
   // FingerprintGuard on by default when the feature is enabled.
   registry->RegisterBooleanPref(prefs::kFingerprintGuardEnabled, true);
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
+  registry->RegisterListPref(prefs::FingerprintDisabledHostsPref(false));
+  registry->RegisterListPref(prefs::FingerprintDisabledHostsPref(true));
+#endif
   registry->RegisterBooleanPref(prefs::kMinerGuardEnabled, true);
   // Profile 本地密钥；不设置 SYNCABLE_PREF，避免跨设备同步。
   registry->RegisterStringPref(prefs::kFingerprintFarblingSecret,
@@ -72,6 +116,16 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
   registry->RegisterStringPref("aegis.reading_library", std::string());
   registry->RegisterBooleanPref("aegis.research_minim_enabled", false);
   registry->RegisterBooleanPref("aegis.research_phishlang_enabled", false);
+  registry->RegisterDictionaryPref(prefs::kSiteContentLanguages);
+  registry->RegisterDictionaryPref(prefs::kSiteTimeZones);
+  registry->RegisterDictionaryPref(prefs::kSiteGeolocationPins);
+  registry->RegisterDictionaryPref(prefs::kSiteUserAgents);
+  registry->RegisterDictionaryPref(prefs::kSitePrivacyPresets);
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+  registry->RegisterDictionaryPref(kCityLibrary);
+  registry->RegisterDictionaryPref(kPrivateCityLibrary);
+#endif
+  registry->RegisterDictionaryPref(prefs::kFingerprintSampleModes);
   registry->RegisterStringPref(prefs::kPausedSites, std::string());
   registry->RegisterBooleanPref(prefs::kAwarenessIntroShown, false);
   registry->RegisterBooleanPref(prefs::kTorrentDisclosureAcknowledged, false);

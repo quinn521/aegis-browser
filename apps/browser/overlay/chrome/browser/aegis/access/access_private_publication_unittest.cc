@@ -23,14 +23,15 @@
 
 #if BUILDFLAG(IS_MAC)
 #include "base/functional/bind.h"
-#include "chrome/browser/aegis/access/access_build_channel.h"
-#include "chrome/browser/aegis/access/access_proxying_url_loader_factory.h"
-#include "chrome/browser/aegis/access/access_service_coordinator.h"
+// 以下私有发布测试依赖与 BUILD.gn 的 is_mac 分支一致。
+#include "chrome/browser/aegis/access/access_build_channel.h"  // nogncheck
+#include "chrome/browser/aegis/access/access_proxying_url_loader_factory.h"  // nogncheck
+#include "chrome/browser/aegis/access/access_service_coordinator.h"  // nogncheck
 #include "chrome/browser/net/profile_network_context_service.h"
 #include "chrome/browser/net/profile_network_context_service_factory.h"
 #include "components/prefs/pref_service.h"
-#include "components/proxy_config/proxy_config_dictionary.h"
-#include "components/proxy_config/proxy_config_pref_names.h"
+#include "components/proxy_config/proxy_config_dictionary.h"  // nogncheck
+#include "components/proxy_config/proxy_config_pref_names.h"  // nogncheck
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/system/message_pipe.h"
 #include "services/network/public/cpp/originating_process_id.h"
@@ -78,7 +79,7 @@ class HeldPrivateContext final : public network::TestNetworkContext,
           network::mojom::AegisAccessRegistrationAck::New(
               endpoint->proxy_group_id, endpoint->registration_id,
               endpoint->selection_generation, endpoint->transport,
-              endpoint->numeric_loopback_host, endpoint->port, endpoint->listener_binding.Clone()));
+              endpoint->canonical_host, endpoint->port, endpoint->listener_binding.Clone()));
     }
     for (const auto& unavailable : snapshot->unavailable_groups)
       ack->unavailable_groups.push_back(unavailable.Clone());

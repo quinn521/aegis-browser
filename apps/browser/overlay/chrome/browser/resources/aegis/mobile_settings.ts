@@ -1,7 +1,13 @@
 // Copyright 2026 GCSA
 // 移动端复用现有控件与配置，只调整入口和分组。
+export interface MobileSettingsOptions {
+  accountQuotaAvailable?: boolean;
+  onAccountActiveChange?: (active: boolean) => void;
+}
+
 export function initializeMobileSettings(
-    openAgent: (section: string) => Promise<unknown>) {
+    openAgent: (section: string) => Promise<unknown>,
+    options: MobileSettingsOptions = {}) {
   const main = document.querySelector<HTMLElement>('main');
   if (!main) throw Error('缺少移动设置主区域');
   if (main.classList.contains('mobile-settings')) return;
@@ -9,7 +15,16 @@ export function initializeMobileSettings(
   const text = (zh: string, en: string, tw: string) =>
       !language.startsWith('zh') ? en : /^zh-(?:TW|HK|Hant)/i.test(language) ? tw : zh;
   const title = text('Aegis 设置', 'Aegis settings', 'Aegis 設定');
+  const accountSection = main.querySelector<HTMLElement>('#account-quota-settings');
+  const accountAvailable = Boolean(options.accountQuotaAvailable && accountSection);
+  if (accountSection) accountSection.hidden = !accountAvailable;
   const groups = [
+    ...(accountAvailable ? [{
+      id: 'account',
+      title: text('账号与额度', 'Account and quota', '帳號與額度'),
+      hint: text('Aegis Link 套餐状态与已用/剩余流量', 'Aegis Link plan status and used/remaining traffic', 'Aegis Link 方案狀態與已用/剩餘流量'),
+      selectors: '#account-quota-settings',
+    }] : []),
     {id: 'privacy', title: text('隐私与防护', 'Privacy and protection', '隱私與防護'),
       hint: text('跟踪拦截、广告过滤与网站防护', 'Trackers, filters and website protection', '追蹤攔截、廣告過濾與網站防護'),
       selectors: '.overview, .activity, .modules, .diagnostics, .filters'},
@@ -37,9 +52,10 @@ export function initializeMobileSettings(
       'Manage downloads, Metalink mirrors and download history. Torrents and magnet links are not supported on Android.',
       '管理一般下載、Metalink 鏡像下載與下載記錄。Android 版暫不支援種子或磁力連結。');
   const back = document.createElement('a');
-  back.className = 'mobile-settings-back';
+  back.className = 'mobile-settings-back settings-back';
   back.href = '#home';
-  back.textContent = '← ' + title;
+  back.title = title;
+  back.setAttribute('aria-label', title);
   header.before(back);
   const nav = document.createElement('nav');
   nav.className = 'mobile-settings-nav';
@@ -63,7 +79,7 @@ export function initializeMobileSettings(
       for (const node of main.querySelectorAll(group.selectors)) page.append(node);
     } else {
       const card = document.createElement('section');
-      card.className = 'mobile-settings-card';
+      card.className = 'mobile-settings-card settings-card';
       const description = document.createElement('p');
       description.textContent = group.id === 'reading' ? text(
           '整理已打开网页、保存阅读资料和批注，或管理本机翻译语言包。',
@@ -95,6 +111,7 @@ export function initializeMobileSettings(
   main.classList.add('mobile-settings');
   document.body.classList.add('mobile-settings-shell');
   main.querySelector<HTMLElement>(':scope > .note')?.setAttribute('hidden', '');
+  let accountActive = false;
   const render = (focus: boolean) => {
     const fragment = location.hash.slice(1);
     const legacy = new Map([['overview-title', 'privacy'], ['activity-log', 'privacy'], ['fp-probe', 'privacy'], ['privacy-result', 'ai']]);
@@ -107,6 +124,11 @@ export function initializeMobileSettings(
         '按功能分类管理浏览器设置。', 'Manage browser settings by category.', '依功能分類管理瀏覽器設定。');
     document.title = heading.textContent;
     for (const [key, page] of pages) page.hidden = key !== group?.id;
+    const nextAccountActive = accountAvailable && group?.id === 'account';
+    if (nextAccountActive !== accountActive) {
+      accountActive = nextAccountActive;
+      options.onAccountActiveChange?.(accountActive);
+    }
     if (focus) {
       window.scrollTo(0, 0);
       heading.focus({preventScroll: true});

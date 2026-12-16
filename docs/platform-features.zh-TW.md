@@ -31,6 +31,8 @@
 | 網絡訪問規則和權限 | 原始碼接入 | 原始碼接入 | 原始碼接入 | 部分 |
 | 舊資料、隱私模式和重啓兼容 | 原始碼接入 | 原始碼接入 | 原始碼接入 | 部分 |
 | 已有更新入口、摘要校驗和失敗恢復 | 原始碼接入 | 原始碼接入 | 原始碼接入 | 系統 |
+| Mac 手動升級與 Sparkle 更新 | 原始碼接入 | 未移植 | 未移植 | 系統 |
+| Aegis Link 桌面帳號與設定檔同步 | 原始碼接入 | 原始碼接入 | 未移植 | 未移植 |
 | 桌面右鍵手勢、配置持久化、練習區與PDF動作 | 原始碼接入 | 原始碼接入 | 未移植 | 未移植 |
 | 搜索、主頁與啓動 | 原始碼接入 | 原始碼接入 | 原始碼接入 | 原始碼接入 |
 | 網頁顯示與網站權限 | 原始碼接入 | 原始碼接入 | 原始碼接入 | 部分 |
@@ -63,6 +65,19 @@
 | Windows帳戶、本機核心與診斷分享 | 未移植 | 原始碼接入 | 未移植 | 未移植 |
 | Mac內部Access Options | 原始碼接入 | 未移植 | 未移植 | 未移植 |
 | 桌面網址列權限與焦點恢復 | 原始碼接入 | 原始碼接入 | 未移植 | 未移植 |
+| Mac 站點內容語言與重新導向範圍 | 原始碼接入 | 原始碼接入 | 原始碼接入 | 部分 |
+| Android 網頁資訊中的站點內容語言 | 部分 | 部分 | 原始碼接入 | 部分 |
+| Mac 精確主機指紋防護例外 | 原始碼接入 | 原始碼接入 | 原始碼接入 | 部分 |
+| Mac 跨站儲存隔離 | 原始碼接入 | 未移植 | 未移植 | 未移植 |
+| Mac 網頁電池資訊保護 | 原始碼接入 | 未移植 | 未移植 | 未移植 |
+| Mac 嚴格站點代理與預連線隔離 | 原始碼接入 | 未移植 | 未移植 | 未移植 |
+| 桌面盾牌風險和站點防護開關 | 原始碼接入 | 原始碼接入 | 未移植 | 部分 |
+| Windows 訂閱節點、本站分流與登入入口 | 未移植 | 原始碼接入 | 未移植 | 未移植 |
+| 桌面原生設定、下載入口與返回行為 | 原始碼接入 | 原始碼接入 | 未移植 | 未移植 |
+| 桌面內建頁面位址、圖示和產品標識 | 原始碼接入 | 原始碼接入 | 未移植 | 未移植 |
+| 本站城市、語言與時區 | 原始碼接入 | 原始碼接入 | 原始碼接入 | 部分 |
+| 本站共享位置與定位權限 | 原始碼接入 | 部分 | 原始碼接入 | 部分 |
+| Android Access Options 渠道准入 | 未移植 | 未移植 | 原始碼接入 | 未移植 |
 
 ## iOS 範圍與依據
 
@@ -247,6 +262,22 @@ iOS 模擬器證據：[docs/audit/ios-portable-features-2026-10-11.zh-CN.md](../
 `release-update` — 安裝和更新依賴 iOS 分發資格；無桌面式自更新器。
 
 原始碼：[apps/ios/AegisApp/Info.plist](../apps/ios/AegisApp/Info.plist)
+
+本項未完成本輪執行驗收。
+
+### Mac 手動升級與 Sparkle 更新
+
+`macos-sparkle-update` — iOS 安裝和更新遵循系統分發流程。
+
+原始碼：[apps/ios/AegisApp/Info.plist](../apps/ios/AegisApp/Info.plist) · [apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+本項未完成本輪執行驗收。
+
+### Aegis Link 桌面帳號與設定檔同步
+
+`aegis-link-desktop-sync` — 目前 Aegis Link 帳號與設定檔同步的發行範圍涵蓋 Mac 與 Windows。
+
+原始碼：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
 
 本項未完成本輪執行驗收。
 
@@ -503,6 +534,110 @@ iOS 模擬器證據：[docs/audit/site-enhancement-markdown-2026-10-13.zh-CN.md]
 `desktop-omnibox-permission-focus` — 本條目僅涵蓋桌面 Views/WebUI 網址列視窗，不適用於本端；行動端權限及焦點行為須獨立驗收。
 
 原始碼：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json) · [apps/browser/patches/0555-complete-aim-permission-dismissal-focus.patch](../apps/browser/patches/0555-complete-aim-permission-dismissal-focus.patch) · [apps/browser/patches/0556-complete-permission-focus-across-voice-and-window-handoff.patch](../apps/browser/patches/0556-complete-permission-focus-across-voice-and-window-handoff.patch)
+
+本項未完成本輪執行驗收。
+
+### Mac 站點內容語言與重新導向範圍
+
+`mac-site-content-language` — 26.5 模擬器中，城市預設改變頁面語言，主文件請求標頭及專用 Worker 保留系統預設語言。
+
+原始碼：[apps/ios/BrowserKit/BrowserPreferences.swift](../apps/ios/BrowserKit/BrowserPreferences.swift) · [apps/ios/AegisApp/WebsiteEnhancementsView.swift](../apps/ios/AegisApp/WebsiteEnhancementsView.swift)
+
+iOS 模擬器證據：[docs/audit/site-settings-ports-2026-12-10.zh-CN.md](../docs/audit/site-settings-ports-2026-12-10.zh-CN.md)
+
+### Android 網頁資訊中的站點內容語言
+
+`android-site-content-language` — 26.5 模擬器中，城市預設改變頁面語言，主文件請求標頭及專用 Worker 保留系統預設語言。
+
+原始碼：[apps/ios/BrowserKit/BrowserPreferences.swift](../apps/ios/BrowserKit/BrowserPreferences.swift) · [apps/ios/AegisApp/WebsiteEnhancementsView.swift](../apps/ios/AegisApp/WebsiteEnhancementsView.swift)
+
+iOS 模擬器證據：[docs/audit/site-settings-ports-2026-12-10.zh-CN.md](../docs/audit/site-settings-ports-2026-12-10.zh-CN.md)
+
+### Mac 精確主機指紋防護例外
+
+`mac-site-fingerprint-exceptions` — 已有嚴格指紋防護。一般標籤的城市預設說明畫布及音訊維持原樣，私密標籤隱藏城市選擇。桌面四種模式尚未移植。
+
+原始碼：[apps/ios/BrowserKit/BrowserPreferences.swift](../apps/ios/BrowserKit/BrowserPreferences.swift) · [apps/ios/AegisApp/WebsiteEnhancementsView.swift](../apps/ios/AegisApp/WebsiteEnhancementsView.swift)
+
+本項未完成本輪執行驗收。
+
+### Mac 跨站儲存隔離
+
+`mac-storage-partition` — 此項合約限定於 macOS，本端未登記同一實作。
+
+原始碼：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+本項未完成本輪執行驗收。
+
+### Mac 網頁電池資訊保護
+
+`mac-web-battery` — 此項合約限定於 macOS，本端未登記同一實作。
+
+原始碼：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+本項未完成本輪執行驗收。
+
+### Mac 嚴格站點代理與預連線隔離
+
+`mac-strict-site-proxy` — 此項合約限定於 macOS，本端未登記同一實作。
+
+原始碼：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+本項未完成本輪執行驗收。
+
+### 桌面盾牌風險和站點防護開關
+
+`desktop-shield-site-protection` — 本端有獨立的網站設定入口，適用範圍與驗收依該端實作核對。
+
+原始碼：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json) · [apps/ios/AegisApp/WebsiteEnhancementsView.swift](../apps/ios/AegisApp/WebsiteEnhancementsView.swift)
+
+本項未完成本輪執行驗收。
+
+### Windows 訂閱節點、本站分流與登入入口
+
+`windows-subscription-route` — 此項合約限定於 Windows，本端未登記同一實作。
+
+原始碼：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+本項未完成本輪執行驗收。
+
+### 桌面原生設定、下載入口與返回行為
+
+`desktop-settings-navigation` — 此項合約限定於 macOS / Windows，本端未登記同一實作。
+
+原始碼：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+本項未完成本輪執行驗收。
+
+### 桌面內建頁面位址、圖示和產品標識
+
+`desktop-internal-address-branding` — 此項合約限定於 macOS / Windows，本端未登記同一實作。
+
+原始碼：[apps/browser/release-feature-contract.json](../apps/browser/release-feature-contract.json)
+
+本項未完成本輪執行驗收。
+
+### 本站城市、語言與時區
+
+`site-regional-formats` — 一般視窗有 14 個城市。26.5 模擬器中，巴黎預設改變頁面語言與時區，文件請求標頭和專用 Worker 保持預設。
+
+原始碼：[apps/ios/BrowserKit/BrowserPreferences.swift](../apps/ios/BrowserKit/BrowserPreferences.swift) · [apps/ios/AegisApp/WebsiteEnhancementsView.swift](../apps/ios/AegisApp/WebsiteEnhancementsView.swift)
+
+iOS 模擬器證據：[docs/audit/site-settings-ports-2026-12-10.zh-CN.md](../docs/audit/site-settings-ports-2026-12-10.zh-CN.md)
+
+### 本站共享位置與定位權限
+
+`site-location-sharing` — 26.5 模擬器中，系統拒絕時，已選城市的網頁收到錯誤碼 1。舊視圖終止已驗證；依網站的 WebKit 原生拒絕回呼需要 iOS 27。
+
+原始碼：[apps/ios/BrowserKit/BrowserPreferences.swift](../apps/ios/BrowserKit/BrowserPreferences.swift) · [apps/ios/BrowserKit/BrowserSession.swift](../apps/ios/BrowserKit/BrowserSession.swift)
+
+iOS 模擬器證據：[docs/audit/site-settings-ports-2026-12-10.zh-CN.md](../docs/audit/site-settings-ports-2026-12-10.zh-CN.md)
+
+### Android Access Options 渠道准入
+
+`android-access-options-admission` — 此項追蹤 Android 一般 APK 的渠道准入。
+
+原始碼：[apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch](../apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch)
 
 本項未完成本輪執行驗收。
 

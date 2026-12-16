@@ -1,3 +1,4 @@
+import CoreLocation
 import UIKit
 import XCTest
 
@@ -8,7 +9,7 @@ final class WebsiteEnhancementUITests: XCTestCase {
     let app = XCUIApplication()
     app.launchArguments =
       ["--ui-testing", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
-      + (reset ? ["--ui-testing-enhancements-reset"] : [])
+      + (reset ? ["--ui-testing-enhancements-reset"] : ["--ui-testing-preferences-keep"])
     if let accountOrigin { app.launchEnvironment["AEGIS_ACCOUNT_SIM_ORIGIN"] = accountOrigin }
     app.launch()
     return app
@@ -23,23 +24,56 @@ final class WebsiteEnhancementUITests: XCTestCase {
     field.typeText(url + "\n")
   }
   private func open(_ name: String, _ app: XCUIApplication) {
-    if !app.buttons[name].isHittable { app.buttons["browser-more"].tap() }
-    XCTAssertTrue(app.buttons[name].waitForExistence(timeout: 5))
-    app.buttons[name].tap()
+    let button = name == "profile-menu"
+      ? app.descendants(matching: .any).matching(
+        NSPredicate(format: "identifier == %@ OR label == %@", name, "普通")
+      ).firstMatch
+      : app.buttons[name]
+    if !button.isHittable { app.buttons["browser-more"].tap() }
+    XCTAssertTrue(button.waitForExistence(timeout: 5), app.debugDescription)
+    button.tap()
   }
-  private func tapVisible(_ button: XCUIElement, _ app: XCUIApplication) {
-    for _ in 0..<6 {
-      if button.exists {
-        let frame = button.frame
-        // A restored form can expose an unrealized/offscreen cell with invalid
-        // geometry. Scroll it into the viewport before asking AX for a hit point.
-        if !frame.isEmpty, !frame.isInfinite, !frame.isNull,
-           app.frame.contains(CGPoint(x: frame.midX, y: frame.midY)), button.isHittable { break }
+  private func selectFollowDevice(_ app: XCUIApplication) {
+    let follow = app.buttons["跟随设备"]
+    let paris = app.buttons["巴黎"]
+    if !follow.wait(for: \.isHittable, toEqual: true, timeout: 1) {
+      XCTAssertTrue(paris.wait(for: \.isHittable, toEqual: true, timeout: 5), app.debugDescription)
+      let menu = app.collectionViews.containing(.button, identifier: "巴黎").firstMatch
+      let bounds = menu.exists ? menu.frame : .null
+      for _ in 0..<3 {
+        if follow.isHittable { break }
+        let row = paris.isHittable ? paris : app.collectionViews.allElementsBoundByIndex
+          .first { $0.frame == bounds }?.buttons.allElementsBoundByIndex
+          .first { $0.isHittable && bounds.contains($0.frame) }
+        guard let row else { break }
+        let start = row.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let end = start.withOffset(CGVector(dx: 0, dy: app.frame.height * 0.24))
+        start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
       }
+    }
+    XCTAssertTrue(follow.wait(for: \.isHittable, toEqual: true, timeout: 5), app.debugDescription)
+    follow.tap()
+  }
+  private func isVisibleAndHittable(_ button: XCUIElement, in app: XCUIApplication) -> Bool {
+    guard button.exists else { return false }
+    let frame = button.frame
+    // A restored form can expose an unrealized/offscreen cell with invalid
+    // geometry. Scroll it into the viewport before asking AX for a hit point.
+    guard !frame.isEmpty, !frame.isInfinite, !frame.isNull,
+          frame.origin.x.isFinite, frame.origin.y.isFinite,
+          frame.width.isFinite, frame.height.isFinite,
+          app.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return false }
+    return button.isHittable
+  }
+  private func reveal(_ button: XCUIElement, in app: XCUIApplication) {
+    for _ in 0..<6 {
+      if isVisibleAndHittable(button, in: app) { break }
       // 编辑器内的 TextEditor 会吞掉居中的滑动；沿当前最上层表单边缘滚动。
       let scroll = app.collectionViews.allElementsBoundByIndex.last
         ?? app.scrollViews.allElementsBoundByIndex.last ?? app
-      var bounds = scroll.frame.intersection(app.frame)
+      // 导航动画可能已经移除刚才枚举的表单。快照失效时，使用窗口范围完成当前滚动。
+      let viewport = (try? scroll.snapshot())?.frame ?? app.frame
+      var bounds = viewport.intersection(app.frame)
       if app.keyboards.firstMatch.exists {
         bounds.size.height = max(0, min(bounds.maxY, app.keyboards.firstMatch.frame.minY) - bounds.minY)
       }
@@ -52,8 +86,11 @@ final class WebsiteEnhancementUITests: XCTestCase {
       start.press(forDuration: 0.05, thenDragTo: end)
     }
     XCTAssertTrue(button.waitForExistence(timeout: 5))
-    XCTAssertTrue(button.isHittable)
-    button.tap()
+    XCTAssertTrue(isVisibleAndHittable(button, in: app))
+  }
+  private func tapVisible(_ button: XCUIElement, _ app: XCUIApplication, at point: CGVector? = nil) {
+    reveal(button, in: app)
+    if let point { button.coordinate(withNormalizedOffset: point).tap() } else { button.tap() }
   }
   private func capture(_ name: String) {
     let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
@@ -62,13 +99,225 @@ final class WebsiteEnhancementUITests: XCTestCase {
     add(a)
   }
 
+  func testSettingsColumnsAdaptToTextSize() {
+    for large in [false, true] {
+      let app = XCUIApplication()
+      app.launchArguments = ["--ui-testing", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
+                             "-UIPreferredContentSizeCategoryName", large ? "UICTContentSizeCategoryAccessibilityXXXL" : "UICTContentSizeCategoryL"]
+      app.launch()
+      open("设置", app)
+      let general = app.buttons["general-browser-settings"]
+      let system = app.buttons["system-app-settings"]
+      XCTAssertTrue(general.waitForExistence(timeout: 5))
+      XCTAssertTrue(system.exists)
+      if large {
+        XCTAssertLessThanOrEqual(general.frame.maxY, system.frame.minY + 1)
+      } else {
+        XCTAssertEqual(general.frame.midY, system.frame.midY, accuracy: 3)
+        XCTAssertLessThanOrEqual(general.frame.maxX, system.frame.minX + 1)
+        let access = app.buttons["access-test-node-options"]
+        let diagnostics = app.buttons["access-diagnostics-settings"]
+        if access.isHittable && diagnostics.isHittable {
+          XCTAssertEqual(access.frame.midY, diagnostics.frame.midY, accuracy: 3)
+        }
+      }
+      capture(large ? "全局设置-辅助字号" : "全局设置-横排")
+      general.tap()
+      XCTAssertTrue(app.descendants(matching: .any)["search-engine-picker"].waitForExistence(timeout: 5))
+      app.terminate()
+    }
+  }
+
+  func testPairedSettingsLinksOpenTheirOwnDestinations() {
+    let app = launch()
+    open("设置", app)
+    let links = [
+      ("domestic-acceleration-link", "网站加速"), ("access-usage-link", "流量管理"),
+      ("access-test-node-options", "Access 连接设置"), ("access-diagnostics-settings", "日志诊断"),
+      ("site-location-privacy-link", "隐藏地理位置"), ("website-settings", "网站设置与权限"),
+    ]
+    for (identifier, title) in links {
+      let link = app.buttons[identifier]
+      if identifier == "access-test-node-options", !link.exists { continue }
+      tapVisible(link, app)
+      let destination = app.navigationBars[title]
+      guard destination.waitForExistence(timeout: 5) else {
+        XCTFail("点按 " + identifier + " 应进入" + title + "，实际导航栏为" + app.navigationBars.firstMatch.identifier)
+        return
+      }
+      destination.buttons.firstMatch.tap()
+    }
+  }
+
+  func testCityPickerInNormalAndPrivateTabs() {
+    let app = launch()
+    let url = "http://127.0.0.1:8768/article"
+    func openSite() {
+      navigate(app, url)
+      XCTAssertTrue(app.webViews.staticTexts["城市绿地观察"].firstMatch.waitForExistence(timeout: 12))
+      open("page-protection", app)
+    }
+    openSite()
+    let city = app.buttons["site-environment"]
+    XCTAssertTrue(city.waitForExistence(timeout: 5))
+    XCTAssertFalse(app.textFields["env-city"].exists)
+    let presets = app.buttons["site-environment-presets"]
+    let advanced = app.buttons["site-environment-advanced"]
+    XCTAssertTrue(presets.isHittable && advanced.isHittable)
+    XCTAssertEqual(presets.frame.midY, advanced.frame.midY, accuracy: 3)
+    XCTAssertLessThanOrEqual(presets.frame.maxX, advanced.frame.minX + 1)
+    capture("盾牌单行城市选择框")
+    city.tap()
+    let paris = app.buttons["巴黎"]
+    XCTAssertTrue(paris.waitForExistence(timeout: 5))
+    capture("本站原生城市选项")
+    paris.tap()
+    XCTAssertTrue(city.label.contains("巴黎") || (city.value as? String)?.contains("巴黎") == true)
+    capture("普通网站选择巴黎")
+    city.tap()
+    selectFollowDevice(app)
+    app.buttons["website-done"].tap()
+    open("profile-menu", app)
+    app.buttons["私密"].tap()
+    openSite()
+    XCTAssertTrue(app.staticTexts["site-privacy-status"].waitForExistence(timeout: 5))
+    XCTAssertFalse(city.exists)
+    capture("私密网站的隐私设置")
+  }
+
+  func testWebLocationWithConsentUsesTheSelectedCity() {
+    let permissions = XCUIApplication()
+    permissions.resetAuthorizationStatus(for: .location)
+    defer { permissions.resetAuthorizationStatus(for: .location) }
+    let device = XCUIDevice.shared
+    let previousLocation = device.location
+    device.location = XCUILocation(location: CLLocation(latitude: 35.681, longitude: 139.767))
+    defer { device.location = previousLocation }
+
+    let app = launch()
+    let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+    navigate(app, "http://localhost:8768/site-location-check")
+    XCTAssertTrue(app.webViews.staticTexts["本站定位读数"].firstMatch.waitForExistence(timeout: 10))
+
+    func read(_ expected: String) {
+      app.webViews.buttons["读取网页位置"].tap()
+      let result = app.webViews.staticTexts[expected].firstMatch
+      let allowed = ["使用 App 时允许", "使用App时允许", "使用期间允许", "使用应用时允许", "允许一次", "允许",
+                     "Allow While Using App", "Allow Once", "Allow"]
+      for _ in 0..<12 {
+        if result.waitForExistence(timeout: 1) { return }
+        for owner in [system, app] {
+          let alert = owner.alerts.firstMatch
+          guard alert.exists else { continue }
+          let button = alert.buttons.matching(NSPredicate(format: "label IN %@", allowed)).firstMatch
+          if button.exists {
+            capture("同意本机验收网页使用位置")
+            button.tap()
+          }
+        }
+      }
+      XCTFail("网页未返回预期坐标：" + expected + "。实际页面：" + app.webViews.firstMatch.debugDescription)
+    }
+
+    read("网页坐标 35.681, 139.767")
+    capture("跟随系统时网页返回东京测试坐标")
+    open("page-protection", app)
+    app.buttons["site-environment"].tap()
+    app.buttons["巴黎"].tap()
+    app.buttons["website-done"].tap()
+    read("网页坐标 48.857, 2.352")
+    capture("授权后网页返回巴黎预设坐标")
+  }
+
+  func testCustomCityPresetLifecycle() {
+    var app = launch()
+    let url = "http://127.0.0.1:8768/article"
+    func enterSite() {
+      navigate(app, url)
+      XCTAssertTrue(app.webViews.staticTexts["城市绿地观察"].firstMatch.waitForExistence(timeout: 12))
+      open("page-protection", app)
+      XCTAssertTrue(app.buttons["site-environment"].waitForExistence(timeout: 6))
+    }
+    func rowButton(_ prefix: String) -> XCUIElement {
+      app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", prefix)).firstMatch
+    }
+    func summary() -> String {
+      app.descendants(matching: .any).matching(identifier: "site-environment-summary").firstMatch.label
+    }
+
+    enterSite()
+    app.buttons["site-environment"].tap()
+    app.buttons["巴黎"].tap()
+    XCTAssertTrue(summary().contains("Europe/Paris"))
+    app.buttons["site-environment-advanced"].tap()
+    XCTAssertTrue(app.textFields["env-language"].waitForExistence(timeout: 4))
+    XCTAssertEqual(app.textFields["env-zone"].value as? String, "Europe/Paris")
+    XCTAssertEqual(app.textFields["env-latitude"].value as? String, "48.857")
+    capture("高级设置显示巴黎的四项值")
+    app.buttons["site-environment-advanced"].tap()
+
+    app.buttons["site-environment-presets"].tap()
+    app.buttons["preset-add"].tap()
+    let name = app.textFields["preset-name"]
+    func savePreset(appending text: String) {
+      name.tap()
+      name.typeText(text + "\n")
+      let form = app.collectionViews.containing(.textField, identifier: "preset-name").firstMatch
+      let save = form.buttons["preset-save"]
+      for _ in 0..<3 {
+        if isVisibleAndHittable(save, in: app) { break }
+        XCTAssertTrue(form.waitForExistence(timeout: 2))
+        form.swipeUp()
+      }
+      let deadline = Date().addingTimeInterval(5)
+      while Date() < deadline && !isVisibleAndHittable(save, in: app) {
+        Thread.sleep(forTimeInterval: 0.1)
+      }
+      let ready = isVisibleAndHittable(save, in: app)
+      XCTAssertTrue(ready, app.debugDescription)
+      guard ready else { return }
+      save.tap()
+    }
+    savePreset(appending: "Paris QA")
+    XCTAssertTrue(app.staticTexts["Paris QA"].waitForExistence(timeout: 4))
+    rowButton("preset-edit-").tap()
+    savePreset(appending: " 2")
+    XCTAssertTrue(app.staticTexts["Paris QA 2"].waitForExistence(timeout: 4))
+    capture("编辑后的自定义预设")
+    app.buttons["应用到本站"].tap()
+    XCTAssertTrue(app.buttons["site-environment"].waitForExistence(timeout: 5))
+    app.terminate()
+
+    app = launch(reset: false)
+    enterSite()
+    XCTAssertFalse(app.textFields["env-city"].exists)
+    app.buttons["site-environment"].tap()
+    XCTAssertTrue(app.buttons["Paris QA 2"].waitForExistence(timeout: 4))
+    app.buttons["Paris QA 2"].tap()
+    app.buttons["site-environment-presets"].tap()
+    rowButton("preset-delete-").tap()
+    app.alerts.buttons["取消"].tap()
+    XCTAssertTrue(app.staticTexts["Paris QA 2"].exists)
+    rowButton("preset-delete-").tap()
+    capture("删除预设前的确认")
+    app.alerts.buttons["删除预设"].tap()
+    XCTAssertTrue(app.staticTexts["还没有自定义预设"].waitForExistence(timeout: 4))
+    app.navigationBars.buttons.element(boundBy: 0).tap()
+    XCTAssertTrue(summary().contains("Europe/Paris"))
+    let picker = app.buttons["site-environment"]
+    picker.tap()
+    XCTAssertFalse(app.buttons["Paris QA 2"].exists)
+    selectFollowDevice(app)
+    XCTAssertTrue(summary().contains("设备时区"))
+  }
+
   func testWebsiteSettingSurvivesRestartAndPrivateProfileIsEmpty() {
     var app = launch()
     navigate(app, "http://127.0.0.1:8768/enhancements/page")
     XCTAssertTrue(app.webViews.staticTexts["网站增强验收文章"].firstMatch.waitForExistence(timeout: 12))
     app.buttons["page-protection"].tap()
     app.buttons["site-details"].tap()
-    app.switches["site-copy"].coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+    tapVisible(app.switches["site-copy"], app, at: CGVector(dx: 0.94, dy: 0.5))
     XCTAssertEqual(app.switches["site-copy"].value as? String, "1")
     XCTAssertTrue(app.staticTexts["site-rule-result"].waitForExistence(timeout: 5))
     capture("网站设置已保存")
@@ -78,14 +327,16 @@ final class WebsiteEnhancementUITests: XCTestCase {
     XCTAssertTrue(app.webViews.staticTexts["网站增强验收文章"].firstMatch.waitForExistence(timeout: 12))
     app.buttons["page-protection"].tap()
     app.buttons["site-details"].tap()
+    reveal(app.switches["site-copy"], in: app)
     XCTAssertEqual(app.switches["site-copy"].value as? String, "1")
-    app.navigationBars["当前网站"].buttons["完成"].tap()
+    app.buttons["website-done"].tap()
     open("profile-menu", app)
     app.buttons["私密"].tap()
     navigate(app, "http://127.0.0.1:8768/enhancements/page")
     XCTAssertTrue(app.webViews.staticTexts["网站增强验收文章"].firstMatch.waitForExistence(timeout: 12))
     app.buttons["page-protection"].tap()
     app.buttons["site-details"].tap()
+    reveal(app.switches["site-copy"], in: app)
     XCTAssertEqual(app.switches["site-copy"].value as? String, "0")
     capture("私密设置没有继承")
   }
@@ -143,7 +394,7 @@ final class WebsiteEnhancementUITests: XCTestCase {
 
   private func openLocationServiceFromWebsite(_ app: XCUIApplication) {
     XCTAssertFalse(app.buttons["access-usage-link"].exists)
-    app.navigationBars["当前网站"].buttons["完成"].tap()
+    app.buttons["website-done"].tap()
     app.buttons["browser-more"].tap()
     tapMenuItem(labels: ["设置"], in: app)
     tapVisible(app.buttons["access-usage-link"], app)
@@ -166,7 +417,7 @@ final class WebsiteEnhancementUITests: XCTestCase {
     XCTAssertTrue(toggle.waitForExistence(timeout: 5))
     XCTAssertFalse(toggle.isEnabled)
     XCTAssertEqual(toggle.value as? String, "0")
-    app.navigationBars["当前网站"].buttons["完成"].tap()
+    app.buttons["website-done"].tap()
     app.buttons["browser-more"].tap()
     let modeMenu = app.descendants(matching: .any).matching(
       NSPredicate(format: "identifier == %@ OR label == %@", "profile-menu", "普通")
@@ -224,7 +475,7 @@ final class WebsiteEnhancementUITests: XCTestCase {
     XCTAssertTrue(app.alerts["在真实页面试运行？"].waitForExistence(timeout: 5))
     app.alerts.buttons["试运行"].tap()
     app.navigationBars["编辑用户脚本"].buttons["完成"].tap()
-    app.navigationBars["当前网站"].buttons["完成"].tap()
+    app.buttons["website-done"].tap()
     XCTAssertTrue(app.webViews.staticTexts["SCRIPT_APPLIED"].waitForExistence(timeout: 8))
     capture("脚本试运行效果")
     app.buttons["page-protection"].tap()
@@ -236,7 +487,7 @@ final class WebsiteEnhancementUITests: XCTestCase {
     tapVisible(app.buttons["停用全部脚本并恢复当前页"], app)
     app.alerts.buttons["停用并恢复"].tap()
     app.navigationBars.buttons.element(boundBy: 0).tap()
-    app.navigationBars["当前网站"].buttons["完成"].tap()
+    app.buttons["website-done"].tap()
     XCTAssertTrue(app.webViews.staticTexts["网站增强验收文章"].firstMatch.waitForExistence(timeout: 12))
     XCTAssertFalse(app.webViews.staticTexts["SCRIPT_APPLIED"].exists)
   }
@@ -294,7 +545,7 @@ final class WebsiteEnhancementUITests: XCTestCase {
     XCTAssertTrue(app.alerts["确认发送给模型服务？"].waitForExistence(timeout: 5))
     app.alerts.buttons["取消"].tap()
     app.navigationBars["编辑用户脚本"].buttons["完成"].tap()
-    app.navigationBars["当前网站"].buttons["完成"].tap()
+    app.buttons["website-done"].tap()
     // The reader accepts raw Markdown, not the HTML article used for script editing.
     navigate(app, "http://127.0.0.1:8768/enhancements/document.md")
     XCTAssertTrue(app.webViews.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Markdown 验收'")).firstMatch.waitForExistence(timeout: 12))

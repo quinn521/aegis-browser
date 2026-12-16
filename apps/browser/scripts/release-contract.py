@@ -23,7 +23,8 @@ def validate_evolution(current, previous):
 
 def load(browser, enforce_history=False):
     path = Path(browser) / 'release-feature-contract.json'
-    contract = json.loads(path.read_text())
+    content = path.read_bytes()
+    contract = json.loads(content)
     if contract.get('schemaVersion') != 1 or not contract.get('features'):
         raise ValueError('缺少有效的发行功能清单')
     ids = set()
@@ -44,8 +45,22 @@ def load(browser, enforce_history=False):
                 raise ValueError('功能测试过滤器无效：' + name)
         if any(not filters for filters in selections.values()):
             raise ValueError('功能测试选择不能为空：' + name)
+        targets = feature.get('nativeTargets', [])
+        if (not isinstance(targets, list) or
+                not all(isinstance(t, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', t) for t in targets)
+                or len(set(targets)) != len(targets)):
+            raise ValueError('原生构建目标无效：' + name)
+        scripts = feature.get('regressionScripts', [])
+        if not isinstance(scripts, list):
+            raise ValueError('功能回归脚本清单无效：' + name)
+        for relative in scripts:
+            if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
+                raise ValueError('功能回归脚本路径无效：' + name)
+            script = (Path(browser) / relative).resolve()
+            if not script.is_relative_to(Path(browser).resolve()) or not script.is_file():
+                raise ValueError('缺少产品目录内的功能回归脚本：' + name)
     header = Path(browser) / 'overlay/chrome/common/aegis/features.h'
-    declared = set(re.findall(r'BASE_DECLARE_FEATURE\((\w+)\)', header.read_text()))
+    declared = set(re.findall(r'BASE_DECLARE_FEATURE\((\w+)\)', header.read_text(encoding='utf-8')))
     if not declared or not declared <= ids:
         raise ValueError('新增功能开关尚未纳入发行验收清单：' + ', '.join(sorted(declared - ids)))
     if enforce_history:
@@ -58,15 +73,15 @@ def load(browser, enforce_history=False):
         # 固定 log/show 子命令；路径独立传参，历史修订只来自 Git 自身。
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         revisions = subprocess.check_output(  # nosec B603 - 可执行文件已解析，参数数组不经 shell。
-            [executable, '-C', str(root), 'log', '-2', '--format=%H', '--', relative],
-            text=True, timeout=30, shell=False).splitlines()
+            [executable, '--no-replace-objects', '-C', str(root), 'log', '-2', '--format=%H', '--', relative],
+            text=True, encoding='utf-8', timeout=30, shell=False).splitlines()
         if len(revisions) == 2:
             # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
             previous = subprocess.check_output(  # nosec B603 - 可执行文件已解析，参数数组不经 shell。
-                [executable, '-C', str(root), 'show', revisions[1] + ':' + relative],
-                text=True, timeout=30, shell=False)
+                [executable, '--no-replace-objects', '-C', str(root), 'show', revisions[1] + ':' + relative],
+                text=True, encoding='utf-8', timeout=30, shell=False)
             validate_evolution(contract, json.loads(previous))
-    return contract, digest(path)
+    return contract, hashlib.sha256(content).hexdigest()
 
 
 def validate_features(receipt, contract, contract_hash, platform, evidence_root):
@@ -94,10 +109,11 @@ def validate_features(receipt, contract, contract_hash, platform, evidence_root)
 VERSION_HEADER = Path('chrome/browser/ui/webui/help/aegis_github_update.h')
 
 
-def android_version_header(browser):
+def android_version_header(browser, patches=None):
     """仅重放真正编入 Android 的版本头，以支持平台独立递增。"""
-    patches = browser / 'patches-android'
-    names = [name.strip() for name in (patches / 'series').read_text().splitlines()
+    if patches is None:
+        patches = browser / 'patches-android'
+    names = [name.strip() for name in (patches / 'series').read_text(encoding='utf-8').splitlines()
              if name.strip() and not name.lstrip().startswith('#')]
     if not names or not all(re.fullmatch(r'[0-9]{4,}-[\w.-]+\.patch', name) for name in names):
         raise ValueError('Android 活动补丁名称无效')
@@ -119,7 +135,7 @@ def android_version_header(browser):
         path = Path(scratch) / VERSION_HEADER
         if path.is_symlink() or not path.is_file():
             raise ValueError('Android 活动补丁必须生成普通版本头文件')
-        return path.read_text()
+        return path.read_text(encoding='utf-8')
 
 
 def read_version(text):
@@ -133,24 +149,35 @@ def read_version(text):
     return '.'.join(match.groups()), number, label
 
 
-def validate_version(src, browser, previous=0, enforce_history=False, platform='desktop'):
-    """按目标平台验证源码、安装元数据及连续构建号。"""
-    browser = Path(browser)
-    desktop = (browser / 'overlay' / VERSION_HEADER).read_text()
-    android = android_version_header(browser)
-    expected = android if platform == 'android' else desktop
-    if (Path(src) / VERSION_HEADER).read_text() != expected:
-        raise ValueError('源码与对应平台的版本头不一致')
-    desktop_version, desktop_number, _ = read_version(desktop)
-    android_version, android_number, android_label = read_version(android)
-    package = (browser / 'scripts/package.sh').read_text()
-    args = (browser / 'args/aegis-android.gn').read_text()
-    code_match = re.search(r'^android_override_version_code = "(\d+)"$', args, re.M)
-    code = int(code_match[1]) if code_match else 0
+def android_install_version(browser, header, *, android_args=None):
+    version, number, label = read_version(header)
+    args = ((Path(browser) / 'args/aegis-android.gn').read_text(encoding='utf-8')
+            if android_args is None else android_args)
+    # Android 已有连续的 200xxxxxxx 编号，独立于产品主版本。
+    codes = re.findall(r'^android_override_version_code = "([0-9]+)"$', args, re.M)
+    names = re.findall(r'^android_override_version_name = "([^"\n]+)"$', args, re.M)
+    code = int(codes[0]) if len(codes) == 1 else 0
     if not 1 <= code <= 2100000000:
         raise ValueError('Android版本号超出发行范围，需保持升级连续性的版本迁移')
-    if (code % 10000 != android_number or f'android_override_version_name = "{android_label}"' not in args
-            or '${AEGIS_PACKAGE_VERSION:-' + desktop_version + '}' not in package):
+    if code % 10000 != number or names != [label] or str(code) != codes[0]:
+        raise ValueError('产品版本与对应平台的打包元数据不一致')
+    return version, number, label, code
+
+
+def validate_version(src, browser, previous=0, enforce_history=False, platform='desktop', *,
+                     android_args=None, android_patches=None):
+    """按目标平台验证源码、安装元数据及连续构建号。"""
+    browser = Path(browser)
+    desktop = (browser / 'overlay' / VERSION_HEADER).read_text(encoding='utf-8')
+    android = android_version_header(browser, android_patches)
+    expected = android if platform == 'android' else desktop
+    if (Path(src) / VERSION_HEADER).read_text(encoding='utf-8') != expected:
+        raise ValueError('源码与对应平台的版本头不一致')
+    desktop_version, desktop_number, _ = read_version(desktop)
+    android_version, android_number, android_label, code = android_install_version(
+        browser, android, android_args=android_args)
+    package = (browser / 'scripts/package.sh').read_text(encoding='utf-8')
+    if '${AEGIS_PACKAGE_VERSION:-' + desktop_version + '}' not in package:
         raise ValueError('产品版本与对应平台的打包元数据不一致')
     if enforce_history:
         validate_android_history(browser, code, android_label)
@@ -172,8 +199,8 @@ def validate_android_history(browser, code, label):
     def git(*args):
         # 固定只读命令，修订来自 Git 自身，不经 shell。
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
-        return subprocess.check_output([executable, '-C', str(root), *args],  # nosec B603
-                                       text=True, timeout=30, shell=False)
+        return subprocess.check_output([executable, '--no-replace-objects', '-C', str(root), *args],  # nosec B603
+                                       text=True, encoding='utf-8', timeout=30, shell=False)
     if git('rev-parse', '--is-shallow-repository').strip() != 'false':
         raise ValueError('Android版本历史不完整：浅克隆必须补齐历史后再构建')
     for revision in git('log', '--format=%H', '--', relative).splitlines():

@@ -320,20 +320,36 @@ try {
     ) fail(`Android coverage evidence must use the verified ${field}`);
   }
   if (quality.name !== 'quality') fail('Quality job check name must be quality');
-  const testRunner = "${{ vars.AEGIS_SELF_HOSTED_TEST_REPOSITORY != '' && github.repository == vars.AEGIS_SELF_HOSTED_TEST_REPOSITORY && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('[\"self-hosted\", \"macOS\", \"ARM64\", \"aegis-test\"]') || 'macos-15' }}";
-  const qualityRunner = testRunner.replace(" && fromJSON", " && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && fromJSON");
-  const routedRunner = qualityRunner.replace('${{ ', "${{ needs.impact.outputs.docs == 'true' && 'ubuntu-24.04' || (").replace("|| 'macos-15' }}", "|| 'macos-15') }}");
+  const selfHostedTestRoute = "vars.AEGIS_SELF_HOSTED_TEST_REPOSITORY != '' && github.repository == vars.AEGIS_SELF_HOSTED_TEST_REPOSITORY && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)";
+  const selfHostedQualityRoute = selfHostedTestRoute + " && " +
+    "(github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')";
+  const selfHostedTestLabels = 'fromJSON(\'["self-hosted", "macOS", "ARM64", "aegis-test"]\')';
+  const testRunner = `\${{ ${selfHostedTestRoute} && ${selfHostedTestLabels} || 'macos-15' }}`;
+  const routedRunner = `\${{ needs.impact.outputs.docs == 'true' && 'ubuntu-24.04' || (${selfHostedQualityRoute} && ${selfHostedTestLabels} || 'macos-15') }}`;
   if (quality['runs-on'] !== routedRunner) fail('Quality job must use the trusted macOS test route with hosted maintenance branches');
   const pnpmSetup = array(quality.steps).find((step) => String(step.uses ?? '').startsWith('pnpm/action-setup@'));
   if (pnpmSetup?.with?.dest !== '${{ runner.temp }}/setup-pnpm') {
     fail('pnpm setup must use the per-job runner temporary directory');
   }
-  if (quality['timeout-minutes'] !== 55) fail('完整质量检查的任务时限须为 55 分钟');
+  const qualityTimeout = `\${{ needs.impact.outputs.docs != 'true' && ${selfHostedQualityRoute} && 90 || 55 }}`;
+  if (quality['timeout-minutes'] !== qualityTimeout) {
+    fail('完整质量检查的时限须为自托管 Mac 90 分钟，其余 55 分钟');
+  }
+  const windowsPrRunner = [
+    "vars.AEGIS_WINDOWS_PR_RUNNER == 'aegis-windows-32'",
+    "github.repository == 'gcsagroup/aegis-browser'",
+    "github.event_name == 'pull_request'",
+    "toJSON(github.event.pull_request.draft) == 'false'",
+    'github.event.pull_request.head.repo.full_name == github.repository',
+    "inputs.lane == 'windows'",
+    "github.workflow_ref == format('gcsagroup/aegis-browser/.github/workflows/platform-gate.yml@{0}', github.ref)",
+    "'aegis-windows-32' || 'windows-2025'",
+  ].join(' && ');
   for (const [id, job, runner, timeout] of [
     ['android-java-coverage', androidCoverage, 'ubuntu-24.04', 35],
     ['ios-coverage', iosCoverage, 'macos-26', 360],
     ['shell-coverage', shellCoverage, 'ubuntu-24.04', 30],
-    ['powershell-coverage', powershellCoverage, 'windows-2025', 20],
+    ['powershell-coverage', powershellCoverage, '${{ ' + windowsPrRunner + ' }}', 20],
   ]) {
     if (job?.name !== id) fail(`${id} job check name must be ${id}`);
     if (job?.['runs-on'] !== runner) fail(`${id} job must use ${runner}`);

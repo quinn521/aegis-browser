@@ -42,10 +42,18 @@ class ContractTests(unittest.TestCase):
     @staticmethod
     def write(path, text):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        path.write_text(text, encoding='utf-8')
 
     def save_features(self):
         self.write(self.browser / 'release-feature-contract.json', json.dumps(self.features))
+
+    def test_native_targets_require_distinct_build_target_names(self):
+        for targets in ('unit_tests', ['-t'], ['../target'], ['x', 'x'], [None]):
+            with self.subTest(targets=targets):
+                self.features['features'][0]['nativeTargets'] = targets
+                self.save_features()
+                with self.assertRaisesRegex(ValueError, '原生构建目标'):
+                    contract.load(self.browser)
 
     def receipt(self):
         _, sha = contract.load(self.browser)
@@ -61,6 +69,15 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(contract.validate_version(self.src, self.browser, 125), ('2.1.0.126', 126))
         with self.assertRaisesRegex(ValueError, '递增'):
             contract.validate_version(self.src, self.browser, 126)
+
+    def test_version_can_validate_the_pinned_android_args_used_by_the_builder(self):
+        path = self.browser / 'args/aegis-android.gn'
+        committed_args = path.read_text()
+        path.write_text(committed_args.replace('2001000126', '0'))
+        self.assertEqual(contract.validate_version(self.src, self.browser, 125, android_args=committed_args),
+                         ('2.1.0.126', 126))
+        with self.assertRaisesRegex(ValueError, '超出发行范围'):
+            contract.validate_version(self.src, self.browser, 125)
 
     def test_repository_package_default_matches_product_version(self):
         # Read the actual product files, not a self-consistent synthetic version.
@@ -144,16 +161,75 @@ class ContractTests(unittest.TestCase):
         for path in (browser / 'overlay').rglob('*test.cc'):
             for fixture, name in re.findall(
                     r'(?:IN_PROC_BROWSER_TEST_F|TEST_F|TEST)\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)',
-                    path.read_text()):
+                    path.read_text(encoding='utf-8')):
                 tests.add(fixture + '.' + name)
         for key in ['reading-library', 'reading-translation', 'pdf-text-notes',
                     'foreground-page-watch', 'kAegisWebsiteEnhancements',
-                    'kAegisUserScripts', 'kAegisMarkdownReader']:
+                    'kAegisUserScripts', 'kAegisMarkdownReader',
+                    'mac-site-content-language', 'mac-site-fingerprint-exceptions',
+                    'mac-strict-site-proxy']:
             row = by_id[key]
-            for platform in ['mac-arm64', 'win-x64']:
-                for pattern in row['testFiltersByPlatform'][platform]:
+            platforms = ['mac-arm64'] if key.startswith('mac-') else ['mac-arm64', 'win-x64']
+            for platform in platforms:
+                patterns = row['testFiltersByPlatform'][platform]
+                self.assertTrue(patterns, key)
+                for pattern in patterns:
                     self.assertTrue(any(fnmatch.fnmatchcase(name, pattern) for name in tests), pattern)
         self.assertNotIn('android-arm64', by_id['kAegisMarkdownReader']['platforms'])
+
+    def test_site_language_and_privacy_regressions_use_their_own_platform(self):
+        browser = Path(__file__).resolve().parents[1]
+        features, _ = contract.load(browser)
+        rows = {row['id']: row for row in features['features']}
+        quality = (browser / 'scripts/run-script-quality-checks.sh').read_text()
+        for key, script in [('mac-site-content-language', 'verify-site-language-runtime.mjs'),
+                            ('mac-storage-partition', 'verify-storage-partition-runtime.mjs'),
+                            ('mac-web-battery', 'verify-web-battery-runtime.mjs')]:
+            self.assertEqual(rows[key]['platforms'], ['mac-arm64'])
+            self.assertIn('scripts/' + script, rows[key]['regressionScripts'])
+            self.assertIn('./scripts/' + script + ' --self-test', quality)
+        row = rows['android-site-content-language']
+        self.assertEqual(row['platforms'], ['android-arm64'])
+        filters = row['testFiltersByPlatform']['android-arm64']
+        self.assertIn('org.chromium.chrome.browser.page_info.PageInfoViewTest.'
+                      'testSiteContentLanguageFromPageInfo', filters)
+        self.assertIn('AegisServiceModelSettingsTest.'
+                      'SiteContentLanguageIsolatesExactHostAndPrivateProfile', filters)
+
+    def test_desktop_sync_and_mac_update_have_scheduled_regressions(self):
+        browser = Path(__file__).resolve().parents[1]
+        features, _ = contract.load(browser)
+        rows = {row['id']: row for row in features['features']}
+        quality = (browser / 'scripts/run-script-quality-checks.sh').read_text()
+        for name, platforms in [('macos-sparkle-update', ['mac-arm64']),
+                                ('aegis-link-desktop-sync', ['mac-arm64', 'win-x64'])]:
+            self.assertEqual(rows[name]['platforms'], platforms)
+            self.assertTrue(rows[name]['regressionScripts'])
+            for script in rows[name]['regressionScripts']:
+                self.assertIn('./' + script, quality)
+
+    def test_desktop_routes_preserve_the_windows_only_subscription_menu(self):
+        browser = Path(__file__).resolve().parents[1]
+        features, _ = contract.load(browser)
+        rows = {row['id']: row for row in features['features']}
+        menu = rows['windows-subscription-route']
+        self.assertEqual(menu['platforms'], ['win-x64'])
+        self.assertIn('unit_tests', menu['nativeTargets'])
+        self.assertIn('AegisProxyMenuTest.*', menu['testFilters'])
+        self.assertEqual(rows['mac-strict-site-proxy']['platforms'], ['mac-arm64'])
+        for name, native_case in [
+                ('desktop-internal-address-branding', 'BrowserNavigatorTest.AegisWebUIBookmark'),
+                ('desktop-shield-site-protection', 'AegisPrivacyProtectionBrowserTest.ShieldSeparatesActivityFromCurrentRisk'),
+                ('aegis-link-desktop-sync', 'AegisUIHandlerTest.LinkStorageBelongsToTheNativeAccountView'),
+                ('desktop-settings-navigation', 'AegisUIHandlerTest.SettingsSignInRequiresAnActionAndKeepsTheDetailPage')]:
+            self.assertEqual(set(rows[name]['platforms']), {'mac-arm64', 'win-x64'})
+            self.assertIn(native_case, rows[name]['testFilters'])
+
+    def test_missing_regression_script_invalidates_the_baseline(self):
+        self.features['features'][0]['regressionScripts'] = ['scripts/missing_test.py']
+        self.save_features()
+        with self.assertRaisesRegex(ValueError, '缺少.*回归脚本'):
+            contract.load(self.browser)
 
     def test_single_header_bump_cannot_build(self):
         self.write(self.src / self.header, 'kProductVersion[] = "2.1.0.127"; // Ver 2.1 (127)')
@@ -191,6 +267,21 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'new-function'):
             self.validate(receipt)
 
+    def test_android_receipt_requires_default_access_options_admission(self):
+        browser = Path(__file__).resolve().parents[1]
+        features, sha = contract.load(browser)
+        feature_id = 'android-access-options-admission'
+        admission = next(feature for feature in features['features'] if feature['id'] == feature_id)
+        self.assertEqual(admission['platforms'], ['android-arm64'])
+        entry = self.receipt()['featureChecks']['kAegisEnabled']
+        receipt = {'featureContractSha256': sha, 'featureChecks': {
+            feature['id']: entry for feature in features['features'] if feature['id'] != feature_id}}
+        with self.assertRaisesRegex(ValueError, feature_id):
+            contract.validate_features(receipt, features, sha, 'android-arm64', self.root)
+        contract.validate_features(receipt, features, sha, 'mac-arm64', self.root)
+        receipt['featureChecks'][feature_id] = entry
+        contract.validate_features(receipt, features, sha, 'android-arm64', self.root)
+
     def test_passed_receipt_needs_nonzero_real_log(self):
         good = self.receipt()
         self.validate(good)
@@ -199,7 +290,7 @@ class ContractTests(unittest.TestCase):
             receipt['featureChecks']['kAegisEnabled']['executed'] = count
             with self.assertRaisesRegex(ValueError, '实际执行'):
                 self.validate(receipt)
-        (self.root / 'native.log').write_text('日志已被修改')
+        (self.root / 'native.log').write_text('日志已被修改', encoding='utf-8')
         with self.assertRaisesRegex(ValueError, '摘要不一致'):
             self.validate(good)
 

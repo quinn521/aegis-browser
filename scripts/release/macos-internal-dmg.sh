@@ -122,6 +122,11 @@ if [[ -e "$OUTPUT" || -L "$OUTPUT" ]]; then
   exit 2
 fi
 
+if [[ -z "${GITHUB_REPOSITORY:-}" || -z "${GITHUB_EVENT_NAME:-}" || -z "${GITHUB_SHA:-}" ]]; then
+  # Local defaults must never masquerade as verified GitHub Actions metadata.
+  export AEGIS_SYNTHETIC_GITHUB_ENV=1
+  unset GITHUB_ACTIONS
+fi
 export GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-quinn521/aegis-browser}"
 export GITHUB_EVENT_NAME="${GITHUB_EVENT_NAME:-workflow_dispatch}"
 export GITHUB_SHA="${GITHUB_SHA:-$(git rev-parse HEAD)}"

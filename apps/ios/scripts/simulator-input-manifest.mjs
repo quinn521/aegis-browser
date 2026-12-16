@@ -10,9 +10,11 @@ export function writeInputManifest(repoRoot, destination, embeddedProducts) {
     'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--',
     'apps/ios', 'packages/core',
     'apps/browser/overlay/chrome/browser/resources/aegis/enhancements_shared',
+    'apps/browser/overlay/chrome/browser/resources/aegis/file_viewer',
     'scripts/release/prepare-ios-package-core.sh', 'scripts/release/prepare-ios-access-core.sh',
     'scripts/release/build-ios-access-core.sh', 'scripts/release/record-ios-access-core-digests.sh',
     'scripts/release/ios_embedded_core.py', 'scripts/release/ios_core_build.py',
+    'scripts/licenses/third_party_notices.py', 'scripts/licenses/access-core',
   ], {cwd: repoRoot, maxBuffer: 16 * 1024 * 1024}).toString('utf8');
   const files = [...new Set(output.split('\0').filter(Boolean))].map(file => [file, path.join(repoRoot, file)]);
   if (embeddedProducts) {

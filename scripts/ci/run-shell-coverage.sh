@@ -129,11 +129,12 @@ fixture_output="$work_dir/fixture-coverage"
   printf '%s\n' 'kcov entrypoint fixture must remain a non-executable regular file' >&2
   exit 1
 }
+# BASH_ENV instruments Bash subprocesses. kcov v43's optional /bin/sh
+# redirector would also insert argv[0] into a POSIX helper's arguments.
 "$kcov_bin" \
   --include-path="$FIXTURE_DIR" \
   --bash-parser=/bin/bash \
   --bash-parse-files-in-dir="$FIXTURE_DIR" \
-  --bash-handle-sh-invocation \
   "$fixture_output" "$FIXTURE_DIR/kcov-parent-fixture.sh" >/dev/null
 fixture_cobertura="$(find "$fixture_output" -type f -name cobertura.xml -print -quit)"
 [[ -n "$fixture_cobertura" && -s "$fixture_cobertura" ]] || {
@@ -175,6 +176,7 @@ tests=(
   apply-patches_test.sh
   build-package-guards_test.sh
   package-android-guards_test.sh
+  android-build-profile_test.sh
   sign-chromium-app_test.sh
 )
 coverage_inputs=()
@@ -194,7 +196,6 @@ for test_name in "${tests[@]}"; do
     --exclude-pattern=_test.sh \
     --bash-parser=/bin/bash \
     --bash-parse-files-in-dir="$BROWSER_SCRIPTS" \
-    --bash-handle-sh-invocation \
     "$output" "$test_path"
   coverage_inputs+=("$output")
   printf '%s\tPASS\n' "$test_name" >> "$test_results_file"
