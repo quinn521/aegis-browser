@@ -882,9 +882,12 @@ class CloudWorkflowTests(unittest.TestCase):
             self._invoke_tag_distribute_start(*args, **kwargs)
             raise RuntimeError('lost response')
         runner.side_effect = lost_reply
+        pushed_external['RELEASE_GROUPS'] = '\u00a0Outside\u00a0'
         with patch.dict(os.environ, pushed_external, clear=True), self.assertRaises(RuntimeError):
             action.stage()
         self.assertEqual(runner.call_count, 2)
+        call_args = runner.call_args.args
+        self.assertEqual(call_args[call_args.index('--groups') + 1], 'Outside')
         external_start = self.store.read('tag-distribute-external-start', self.key)
         self.assertIsNotNone(external_start)
         self.assertEqual((external_start['route'], external_start['job']), ('external', 'tag-beta-external'))

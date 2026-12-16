@@ -1602,6 +1602,7 @@ def stage():
         args += ['--tag', os.environ['RELEASE_TAG']]
     distribution = None
     pushed = os.environ.get('GITHUB_EVENT_NAME') == 'push' and operation != 'draft'
+    release_groups = os.environ.get('RELEASE_GROUPS')
     if pushed or operation == 'distribute':
         key = durable.key(os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'])
         store = durable.records()
@@ -1634,6 +1635,7 @@ def stage():
                 if os.environ.get('GITHUB_JOB') != job or (not pushed and os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'):
                     raise ValueError('Protected external Beta job required')
                 require_external_groups(claim)
+                release_groups = claim['externalGroups']
                 require_external_approval()
             if not (internal or external):
                 raise ValueError('Tag group or approved distribution route differs')
@@ -1645,8 +1647,8 @@ def stage():
                 event=os.environ.get('GITHUB_EVENT_NAME', ''), job=os.environ.get('GITHUB_JOB', ''),
                 runId=os.environ.get('GITHUB_RUN_ID', ''), attempt=os.environ['GITHUB_RUN_ATTEMPT'],
             ))
-    if os.environ.get('RELEASE_GROUPS'):
-        args += ['--groups', os.environ['RELEASE_GROUPS']]
+    if release_groups:
+        args += ['--groups', release_groups]
     args += ['--manifest-sha256', os.environ['RELEASE_MANIFEST_SHA256']]
     if operation in {'metadata', 'compliance'}:
         input_file = ROOT/'.artifacts/stage-input.json'
