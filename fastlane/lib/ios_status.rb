@@ -53,6 +53,19 @@ module AegisRelease
       apple_store.manual_delivery_inventory(checksum: checksum)
     end
 
+    def verify_cloud_inventory!(inventory, proof, source)
+      store = apple_store
+      store.manual_delivery_app!
+      CloudReservations.verify!(store, @identity, source, proof)
+      # The normalized train query must not hide an additional upload under a version alias.
+      rows = inventory.fetch('uploads')
+      AegisRelease.require!(inventory.fetch('buildId').nil? && inventory.fetch('processingState') == 'NOT_FOUND' &&
+                            rows.map { |row| row.fetch('id') } == proof.fetch('reservations').map { |row| row.fetch('id') } &&
+                            rows.all? { |row| row['state'] == 'AWAITING_UPLOAD' && row.fetch('buildId').nil? && row['errors'] == [] },
+                            'Another Apple build or upload blocks cloud recovery')
+      inventory['verifiedReservation'] = proof
+    end
+
     def delivery_occupied?
       apple_store.manual_delivery_occupied?
     end

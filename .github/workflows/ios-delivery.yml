@@ -102,6 +102,7 @@ env:
   DELIVERY_MODE: ${{ inputs.delivery_mode || 'simple' }}
   DELIVERY_INPUTS: ${{ github.event_name == 'push' && '{}' || inputs.delivery_inputs || toJSON(inputs) }}
   AEGIS_IOS_RELEASE_ENABLED: ${{ vars.AEGIS_IOS_RELEASE_ENABLED }}
+  AEGIS_IOS_TAG_BETA_EXTERNAL_GROUPS: ${{ vars.AEGIS_IOS_TAG_BETA_EXTERNAL_GROUPS }}
   AEGIS_IOS_TAG_DELIVERY_CHANNELS: ${{ vars.AEGIS_IOS_TAG_DELIVERY_CHANNELS }}
   AEGIS_IOS_DELIVERY_BOT: ${{ vars.AEGIS_IOS_DELIVERY_BOT }}
   AEGIS_GEOSITE_POLICY_URL: ${{ vars.AEGIS_GEOSITE_POLICY_URL }}
@@ -525,7 +526,7 @@ jobs:
           xcodebuild -version
       - &dispatch-water
         name: Reserve the shared build number for dispatch
-        if: ${{ github.event_name == 'workflow_dispatch' && env.RELEASE_OPERATION == 'package-upload' && vars.AEGIS_IOS_TAG_DELIVERY_CHANNELS != '' }}
+        if: ${{ (github.event_name == 'workflow_dispatch' && env.RELEASE_OPERATION == 'package-upload') || env.RELEASE_OPERATION == 'package' }}
         env:
           ASC_MAX_BUILD: ${{ needs.check-unused.outputs.max }}
         run: python3 scripts/release/ios-tag-delivery.py claim-dispatch
@@ -884,6 +885,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
+      tag_external: ${{ steps.import.outputs.tag_external }}
       run_id: ${{ steps.import.outputs.run_id }}
     env:
       RELEASE_STAGE: ${{ needs.admission.outputs.operation }}
@@ -932,7 +934,7 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64, '${{ vars.AEGIS_IOS_RUNNER_LABEL }}']
     environment: aegis-ios-store
     timeout-minutes: 45
-    env:
+    env: &full-store-env
       RELEASE_STAGE: ${{ needs.admission.outputs.operation }}
       RELEASE_PROFILE: ${{ needs.admission.outputs.profile }}
       RELEASE_VERSION: ${{ needs.admission.outputs.version }}
@@ -948,7 +950,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RELEASE_RUN_ID: ${{ needs.import.outputs.run_id }}
       IMPORT_KIND: store
-    steps:
+    steps: &full-store-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -965,6 +967,24 @@ jobs:
         run: |
           python3 scripts/release/ios-restore.py
           node scripts/ci/ios-release-preflight.mjs --sha "$GITHUB_SHA"
+      - id: import-max
+        if: ${{ env.RELEASE_STAGE == 'upload' }}
+        name: Check Apple ordering before standalone Full upload
+        env:
+          RELEASE_QUERY_MODE: max-build
+          AEGIS_ASC_KEY_ID: ${{ secrets.AEGIS_ASC_KEY_ID }}
+          AEGIS_ASC_ISSUER_ID: ${{ secrets.AEGIS_ASC_ISSUER_ID }}
+          AEGIS_ASC_KEY_BASE64: ${{ secrets.AEGIS_ASC_KEY_BASE64 }}
+        run: bundle exec ruby scripts/release/ios-status.rb
+      - name: Verify or reserve the imported producer's build number
+        if: ${{ env.RELEASE_STAGE == 'upload' }}
+        env:
+          ASC_MAX_BUILD: ${{ steps.import-max.outputs.max }}
+          RELEASE_OPERATION: upload
+        run: python3 scripts/release/ios-tag-delivery.py claim-dispatch
+      - name: Require a reviewer of the protected external Beta environment
+        if: ${{ github.job == 'tag-beta-recovery' }}
+        run: python3 scripts/release/ios-action.py external-approval
       - name: Execute only the selected stage with protected ASC credentials
         env:
           AEGIS_ASC_KEY_ID: ${{ secrets.AEGIS_ASC_KEY_ID }}
@@ -983,7 +1003,18 @@ jobs:
           path: .artifacts/ios-delivery/package.zip
           if-no-files-found: error
           retention-days: 30
-    if: ${{ needs.admission.outputs.operation != 'package' && needs.admission.outputs.operation != 'package-upload' && needs.admission.outputs.operation != 'recover-delivery' && needs.admission.outputs.operation != 'status-query' && needs.admission.outputs.operation != 'status-wait' && needs.admission.outputs.operation != 'status-release-wait' }}
+    if: ${{ needs.import.outputs.tag_external != 'true' && needs.admission.outputs.operation != 'package' && needs.admission.outputs.operation != 'package-upload' && needs.admission.outputs.operation != 'recover-delivery' && needs.admission.outputs.operation != 'status-query' && needs.admission.outputs.operation != 'status-wait' && needs.admission.outputs.operation != 'status-release-wait' }}
+  tag-beta-recovery:
+    needs: [admission, import]
+    if: ${{ needs.import.outputs.tag_external == 'true' && needs.admission.outputs.operation == 'distribute' && needs.admission.outputs.destination == 'testflight-external' && needs.admission.outputs.profile == 'beta' }}
+    permissions:
+      contents: read
+      actions: read
+    runs-on: [self-hosted, macOS, ARM64, '${{ vars.AEGIS_IOS_RUNNER_LABEL }}']
+    environment: aegis-ios-tag-beta-external
+    timeout-minutes: 45
+    env: *full-store-env
+    steps: *full-store-steps
   upload-new:
     permissions:
       contents: write
@@ -1160,7 +1191,7 @@ jobs:
           AEGIS_ASC_KEY_BASE64: ${{ secrets.AEGIS_ASC_KEY_BASE64 }}
         run: bundle exec ruby scripts/release/ios-status.rb
       - id: dispatch-max
-        if: ${{ github.event_name == 'workflow_dispatch' && vars.AEGIS_IOS_TAG_DELIVERY_CHANNELS != '' }}
+        if: ${{ github.event_name == 'workflow_dispatch' }}
         name: Apply the shared ASC high-water to new dispatch uploads
         env:
           RELEASE_QUERY_MODE: max-build
@@ -1431,6 +1462,7 @@ jobs:
       - name: Verify the external environment approval before using its ASC key
         run: |
           test -n "$RELEASE_GROUPS"
+          python3 scripts/release/ios-action.py external-approval
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" |
             jq -e 'any(.[]; .state == "approved" and any(.environments[]; .name == "aegis-ios-tag-beta-external"))' >/dev/null
       - id: distribution
@@ -1483,9 +1515,13 @@ jobs:
           RELEASE_DESTINATION: testflight
         run: node scripts/ci/ios-release-preflight.mjs --sha "$GITHUB_SHA"
       - uses: ./.github/actions/ensure-ios-ruby
+      - id: reservation
+        name: Read the original sealed reservation before loading Apple credentials
+        run: python3 scripts/release/ios-tag-delivery.py reservation
       - id: apple
         name: Read the exact Apple build, linked upload and checksums using GET only
         env:
+          SEALED_RESERVATION: ${{ steps.reservation.outputs.proof }}
           AEGIS_ASC_KEY_ID: ${{ secrets.AEGIS_ASC_KEY_ID }}
           AEGIS_ASC_ISSUER_ID: ${{ secrets.AEGIS_ASC_ISSUER_ID }}
           AEGIS_ASC_KEY_BASE64: ${{ secrets.AEGIS_ASC_KEY_BASE64 }}
@@ -1538,6 +1574,7 @@ jobs:
         run: python3 scripts/release/ios-action.py import
       - name: Recheck exact Apple absence immediately before recovery
         env:
+          SEALED_RESERVATION: ${{ steps.restore.outputs.reservation }}
           RELEASE_QUERY_MODE: recovery-unused
           AEGIS_ASC_KEY_ID: ${{ secrets.AEGIS_ASC_KEY_ID }}
           AEGIS_ASC_ISSUER_ID: ${{ secrets.AEGIS_ASC_ISSUER_ID }}

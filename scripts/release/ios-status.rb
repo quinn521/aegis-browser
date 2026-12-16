@@ -13,7 +13,7 @@ begin
   api = AegisRelease::AscApi.new(token: token, read_only: true)
   query = AegisRelease::BuildStatus.new(version: ENV.fetch('RELEASE_VERSION'), build: ENV.fetch('RELEASE_BUILD'), api: api)
   if mode == 'recovery-unused'
-    abort 'Apple build or upload blocks recovery' if query.delivery_occupied?
+    query.verify_cloud_inventory!(query.delivery_inventory, JSON.parse(ENV.fetch('SEALED_RESERVATION')), source)
     exit
   elsif mode == 'manual-precheck'
     occupied = query.delivery_occupied?
@@ -21,6 +21,9 @@ begin
     inventory = query.wait_for_delivery_visibility
   elsif mode == 'manual-recovery'
     inventory = query.delivery_inventory(checksum: true)
+    if !ENV['SEALED_RESERVATION'].to_s.empty? && !inventory.fetch('uploads').empty?
+      query.verify_cloud_inventory!(inventory, JSON.parse(ENV.fetch('SEALED_RESERVATION')), source)
+    end
   end
 rescue StandardError
   raise unless mode == 'manual-precheck'
@@ -33,7 +36,9 @@ if mode == 'manual-precheck'
 elsif mode == 'max-build'
   maximum = query.maximum_build
   File.open(ENV.fetch('GITHUB_OUTPUT'), 'a') { |file| file.puts("max=#{maximum}") }
-  abort "Build is not above the App Store Connect maximum #{maximum}." if ENV.fetch('RELEASE_BUILD').to_i <= maximum
+  build = ENV.fetch('RELEASE_BUILD').to_i
+  imported = ENV['IMPORT_KIND'] == 'store' && ENV['RELEASE_STAGE'] == 'upload'
+  abort "Build fails App Store Connect ordering at #{maximum}." if build < maximum || (build == maximum && !imported)
   exit
 elsif mode == 'manual-recovery'
   File.open(ENV.fetch('GITHUB_OUTPUT'), 'a') { |f| f.puts("inventory=#{JSON.generate(inventory)}") }

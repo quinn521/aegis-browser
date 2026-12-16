@@ -1198,11 +1198,64 @@ def cloud_upload_source(store):
     return package
 
 
+def tag_terminal(store, key, claim, origin):
+    package = store.read('package', key)
+    terminal = store.read('upload-result', key)
+    version, build, profile = (os.environ['RELEASE_' + k] for k in ('VERSION', 'BUILD', 'PROFILE'))
+    if (not terminal or not package or package['origin'] != origin or store.read('tag-retired', key) is not None
+            or claim.get('status') != 'claimed' or claim['tag'] != f'candidate/ios/v{version}.{build}-{profile}'
+            or (claim['version'], claim['build'], claim['channel']) != (version, build, profile)
+            or (package['version'], package['build'], package['profile']) != (version, build, profile)
+            or package['signingMode'] != claim['signingMode'] or claim['attempt'] != '1'
+            or (claim['sourceSha'], claim['sourceTree']) != source()
+            or os.environ['GITHUB_REF'] != 'refs/heads/' + claim['line']
+            or origin != dict(repository=durable.REPOSITORY, runId=int(claim['runId']), attempt=1,
+                              runIdLocal=f"ios-gh-{claim['runId']}-1", sourceSha=claim['sourceSha'],
+                              sourceTree=claim['sourceTree'], manifestSha256=os.environ['RELEASE_MANIFEST_SHA256'])
+            or claim['runId'] != os.environ['PACKAGE_RUN_ID'] or not os.environ.get('UPLOAD_RUN_ID')):
+        raise ValueError('Uploaded receipt differs from tag allocation')
+    intent = store.read('upload-start', key)
+    parameters = {}
+    if claim['signingMode'] == 'manual' and claim['line'] == 'main':
+        parameters = dict(manualDeliverySchema=recovery.SCHEMA, producerRun=claim['runId'], producerAttempt='1',
+                          uploadRun=intent['parameters']['uploadRun'], uploadAttempt='1',
+                          ipaSha256=package['ipa']['sha256'], inputSha256=None)
+    tag_tools().verify_upload(claim, package, intent, terminal, store.application, parameters=parameters)
+    return terminal
+
+
+def require_external_groups(claim):
+    tools = tag_tools()
+    configured = tools.groups_for('beta', {tools.GROUP_ENV['beta']: os.environ.get('AEGIS_IOS_TAG_BETA_EXTERNAL_GROUPS', '')})
+    if (claim['channel'] != 'beta' or 'beta' not in tools.enabled_channels(os.environ.get('AEGIS_IOS_TAG_DELIVERY_CHANNELS'))
+            or claim.get('externalGroups') != configured or os.environ['RELEASE_GROUPS'] != configured):
+        raise ValueError('External Beta requires the original configured groups and enabled channel')
+
+
+def require_external_approval():
+    name = 'aegis-ios-tag-beta-external'
+    environment = api('environments/' + name)
+    reviewers = {item['reviewer']['id'] for rule in environment['protection_rules']
+                 if rule['type'] == 'required_reviewers' for item in rule['reviewers'] if item['type'] == 'User'}
+    approvals = api(f"actions/runs/{os.environ['GITHUB_RUN_ID']}/approvals")
+    if (os.environ['GITHUB_RUN_ATTEMPT'] != '1' or environment['name'] != name or not reviewers
+            or not any(row['state'] == 'approved' and row['user']['id'] in reviewers
+                       and any(e['name'] == name and e['id'] == environment['id'] for e in row['environments'])
+                       for row in approvals)):
+        raise ValueError('Required external Beta environment reviewer approval missing')
+
+
 def import_package():
     sha, tree = source()
     repository = os.environ['GITHUB_REPOSITORY']
     cloud = os.environ.get('IMPORT_KIND') == 'tag-cloud'
     expected_package = None
+    stage = os.environ.get('RELEASE_STAGE', '')
+    claim = None
+    if stage in {'distribute', 'metadata', 'compliance', 'wait'} and os.environ.get('UPLOAD_RUN_ID'):
+        store = durable.records()
+        budget = durable.key(os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'])
+        claim = store.read('tag-delivery', budget)
     if os.environ.get('RELEASE_STAGE') == 'upload':
         budget = durable.key(os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'])
         store = durable.records()
@@ -1217,7 +1270,7 @@ def import_package():
     record = api(f'actions/runs/{state_run}')
     # Explicit attempt prevents a successful historical attempt masking a later rerun.
     attempt = int(os.environ['SOURCE_ATTEMPT'])
-    sealed = verify_package_run(record, repository, sha, state_run, attempt) if state_run == package_run else None
+    sealed = verify_package_run(record, repository, sha, state_run, attempt, force_seal=bool(claim)) if state_run == package_run else None
     if cloud and (sealed is None or sealed != expected_package):
         raise ValueError('Only the original immutable tag artifact is eligible')
     if state_run != package_run:
@@ -1267,6 +1320,29 @@ def import_package():
             raise ValueError('Original package run/source/manifest mismatch')
         if state_run == package_run and origin['attempt'] != attempt:
             raise ValueError('Original package attempt mismatch')
+        if cloud:
+            proof = json.loads((staged/'cloud-upload-reservation.json').read_text())
+            if proof != sealed['cloudReservation']:
+                raise ValueError('Original cloud reservation differs')
+            output('reservation', json.dumps(proof, separators=(',', ':')))
+        if claim:
+            if (original.get('event') != 'push' or original.get('head_branch') != claim['tag']
+                    or original.get('status') != 'completed' or original.get('run_attempt') != 1
+                    or original.get('path') != '.github/workflows/ios-delivery.yml'
+                    or original.get('id') != package_run or original.get('head_sha') != sha
+                    or any(original.get(k, {}).get('id') != durable.REPOSITORY_ID for k in ('repository', 'head_repository'))):
+                raise ValueError('Tag producer changed')
+            terminal = tag_terminal(store, budget, claim, origin)
+            path = staged/'apple-upload-result.json'
+            if sealed is not None:
+                if any(transport.RECORD.fullmatch(item.name) for item in staged.iterdir()):
+                    raise ValueError('Unexpected state in sealed package')
+                path.write_text(json.dumps(terminal))
+            elif json.loads(path.read_text()) != terminal:
+                raise ValueError('Imported upload differs from Records')
+            if stage == 'distribute' and os.environ['RELEASE_DESTINATION'] == 'testflight-external':
+                require_external_groups(claim)
+                output('tag_external', 'true')
         os.environ['RELEASE_RUN_ID'] = origin['runIdLocal']
         target = directory()
         if target.exists():
@@ -1286,8 +1362,8 @@ def import_package():
                 check_prior_stage_runs(stage, state_run)
 
 
-def verify_package_run(record, repository, sha, run_id, attempt):
-    if (os.environ.get('IMPORT_KIND') != 'tag-cloud' and record.get('conclusion') == 'success'
+def verify_package_run(record, repository, sha, run_id, attempt, *, force_seal=False):
+    if (not force_seal and os.environ.get('IMPORT_KIND') != 'tag-cloud' and record.get('conclusion') == 'success'
             and record.get('run_attempt') == attempt):
         transport.verify_run(record, repository, sha, run_id, attempt)
         return None
@@ -1346,10 +1422,22 @@ def stage():
                 raise ValueError('Tag stage differs from the claimed package')
         if claim and store.read('tag-retired', key) is not None:
             raise ValueError('Retired tag package')
+        if os.environ.get('GITHUB_JOB') == 'tag-beta-recovery' and (
+                not claim or operation != 'distribute' or destination != 'testflight-external'):
+            raise ValueError('Protected recovery requires an external tag receipt')
         if claim and operation == 'distribute':
             internal = destination == 'testflight-internal' and os.environ.get('RELEASE_GROUPS') == claim['groups']
-            external = (pushed and destination == 'testflight-external' and claim['channel'] == 'beta'
-                        and os.environ.get('GITHUB_JOB') == 'tag-beta-external')
+            external = destination == 'testflight-external'
+            if not pushed:
+                origin = json.loads((directory()/'package-origin.json').read_text())
+                if json.loads((directory()/'apple-upload-result.json').read_text()) != tag_terminal(store, key, claim, origin):
+                    raise ValueError('Restored tag terminal differs from Records')
+            if external:
+                job = 'tag-beta-external' if pushed else 'tag-beta-recovery'
+                if os.environ.get('GITHUB_JOB') != job or (not pushed and os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'):
+                    raise ValueError('Protected external Beta job required')
+                require_external_groups(claim)
+                require_external_approval()
             if not (internal or external):
                 raise ValueError('Tag group or approved distribution route differs')
     if os.environ.get('RELEASE_GROUPS'):
@@ -1373,7 +1461,7 @@ def stage():
 
 
 if __name__ == '__main__':
-    {'package': package, 'export': export, 'import': import_package, 'stage': stage, 'receipt': receipt,
+    {'external-approval': require_external_approval, 'package': package, 'export': export, 'import': import_package, 'stage': stage, 'receipt': receipt,
      'check-new-upload': check_new_upload_runs, 'private-beta-upload': private_beta_upload,
      'recover-delivery': recover_manual_delivery, 'check-manual-archive': check_manual_archive,
      'read-manual-upload-intent': read_manual_delivery_intent,

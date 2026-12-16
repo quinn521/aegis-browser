@@ -111,6 +111,15 @@ def seal(directory, environment):
         with (directory / ipa['name']).open('rb') as content:
             md5 = hashlib.file_digest(content, lambda: hashlib.md5(usedforsecurity=False)).hexdigest()
         payload.update(ipa=ipa, ipaMd5=md5, signingMode=tag['signingMode'], artifactExpiresAt=rows[0]['expires_at'])
+        if tag['signingMode'] == 'cloud':
+            if manifest['details'].get('cloudReservation') != 'cloud-upload-reservation.json':
+                raise ValueError('Missing manifest-bound cloud reservation')
+            proof = json.loads((directory / 'cloud-upload-reservation.json').read_text())
+            if (proof.get('source') != start['source'] or proof.get('version') != manifest['version']
+                    or proof.get('build') != manifest['build'] or proof.get('absentBeforeExport') is not True
+                    or not isinstance(proof.get('reservations'), list) or len(proof['reservations']) > 1):
+                raise ValueError('Cloud reservation differs from sealed source')
+            payload['cloudReservation'] = proof
         with open(environment['GITHUB_STEP_SUMMARY'], 'a') as summary:
             summary.write(f"Package {rows[0]['id']} expires {rows[0]['expires_at']}. Keep the release line unchanged until recovery completes.\n")
     store.create('package', budget, payload)

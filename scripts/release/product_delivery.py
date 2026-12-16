@@ -57,7 +57,7 @@ class Records:
 
     def path(self, kind, key):
         kinds = {'export-start', 'package', 'upload-start', 'upload-result', 'archive-recovery',
-                 'manual-sealed', 'tag-delivery', 'tag-retired', 'build-high-water'}
+                 'manual-sealed', 'tag-delivery', 'tag-retired', 'tag-absence', 'build-high-water'}
         pattern = r'[0-9a-f]{64}/(?:0|[1-9][0-9]{0,9})' if kind == 'build-high-water' else r'[0-9a-f]{64}'
         if kind not in kinds or not re.fullmatch(pattern, key):
             raise ValueError('Invalid delivery record path')

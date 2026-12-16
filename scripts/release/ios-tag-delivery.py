@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 
-from product_delivery import RECORD_REFS, allocation, canonical
+from product_delivery import LEGACY_RECORD_REFS, RECORD_REFS, allocation, canonical
 
 NEW_TAG = re.compile(
     r'^refs/tags/(candidate/ios/v(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.([1-9][0-9]{0,9})-(alpha|beta|release))$'
@@ -145,10 +145,10 @@ def high_water_key(application, version):
     return hashlib.sha256(canonical([application, 'IOS', normalized, 'build-high-water']).encode()).hexdigest()
 
 
-def previous_claim(store, train, refs):
+def previous_claim(store, train, refs, *, owner=None):
     # Each new claim appends to the previous number. Competing jobs must create the same ref.
-    prefix = f'refs/{RECORD_REFS}build-high-water/{train}/'
-    predecessors = [ref[len(prefix):] for ref in refs if ref.startswith(prefix)]
+    prefixes = [f'refs/{root}build-high-water/{train}/' for root in (RECORD_REFS, LEGACY_RECORD_REFS)]
+    predecessors = [ref[len(prefix):] for prefix in prefixes for ref in refs if ref.startswith(prefix)]
     if not predecessors:
         return 0
     require(all(re.fullmatch(r'0|[1-9][0-9]{0,9}', item) for item in predecessors), 'Invalid high-water ref')
@@ -156,25 +156,37 @@ def previous_claim(store, train, refs):
     row = store.read('build-high-water', f'{train}/{latest}')
     require(row and row.get('previous') == latest and re.fullmatch(r'[1-9][0-9]{0,9}', row.get('n', ''))
             and int(row['n']) > int(latest), 'Invalid high-water record')
+    if owner is not None and row['n'] == owner[0]:
+        require(str(row['runId']) == owner[1], 'High-water belongs to a different producer')
     return int(row['n'])
 
 
-def claim_dispatch(store, version, build, refs, asc_max, run_id):
+def claim_dispatch(store, version, build, refs, asc_max, run_id, *, triggering_ref=None, imported=False):
     # Keep the dispatch export schema and host binding owned by the existing producer.
     train = high_water_key(store.application, version)
-    previous = previous_claim(store, train, refs)
+    previous = previous_claim(store, train, refs, owner=(build, run_id) if imported else None)
     key = allocation(store.application, version, build)
-    require(int(build) > max(previous, historical_build_max(refs, version, ''), int(asc_max)),
-            'Dispatch build is not above the high-water for this version')
-    require(all(store.read(kind, key) is None for kind in
-                ('export-start', 'package', 'upload-start', 'upload-result', 'tag-delivery', 'tag-retired')),
-            'Build already has durable delivery state')
+    if triggering_ref:
+        parsed = parse_candidate(triggering_ref)
+        require(parsed['kind'] == 'old' and triggering_ref in refs and (parsed['version'], parsed['build']) == (version, build),
+                'Only the exact legacy Draft trigger may exclude itself')
+    historical = historical_build_max(refs, version, triggering_ref)
+    if imported:
+        # The imported package can already own N and its Xcode reservation. Never advance backwards.
+        require(int(build) >= max(previous, historical, int(asc_max)), 'Imported build below shared high-water')
+        if previous == int(build):
+            return
+    else:
+        require(int(build) > max(previous, historical, int(asc_max)), 'Dispatch build is not above the high-water for this version')
+        require(all(store.read(kind, key) is None for kind in
+                    ('export-start', 'package', 'upload-start', 'upload-result', 'tag-delivery', 'tag-retired')),
+                'Build already has durable delivery state')
     store.create('build-high-water', f'{train}/{previous}',
                  dict(previous=str(previous), n=build, runId=run_id))
 
 
 def claim_build(store, *, application, version, build, channel, tag, source, run_id, attempt,
-                asc_max, public_refs, groups, line_name, lines, signing='cloud', tag_object=None, actor=None):
+                asc_max, public_refs, groups, line_name, lines, signing='cloud', tag_object=None, actor=None, external_groups=''):
     """Occupy N only after every supplied gate has passed. A rejection writes nothing."""
     require_first_attempt('package-upload', attempt)
     parsed = parse_candidate('refs/tags/' + tag)
@@ -199,6 +211,8 @@ def claim_build(store, *, application, version, build, channel, tag, source, run
         'runId': str(run_id), 'attempt': str(attempt), 'status': 'claimed',
         'line': line_name, 'signingMode': signing, 'tagObject': tag_object, 'actor': actor,
     }
+    if channel == 'beta' and external_groups:
+        tag_payload['externalGroups'] = groups_for('beta', {GROUP_ENV['beta']: external_groups})
     water_payload = {'n': str(number), 'previous': str(previous), 'runId': str(run_id)}
     store.create('build-high-water', f'{train}/{previous}', water_payload)
     # The enrolled Mac writes the richer manual export-start with host and signing proof.
@@ -247,11 +261,14 @@ def retire(store, application, version, build, reason, run_id):
 
 
 def remote_tag_refs():
-    result = subprocess.run(
-        ['gh', 'api', '--paginate', '--jq', '.[].ref', 'repos/gcsagroup/aegis-browser/git/matching-refs/tags'],
-        capture_output=True, text=True, timeout=60)
-    require(result.returncode == 0, 'Cannot read existing tags')
-    return result.stdout.splitlines()
+    refs = []
+    for prefix in ('tags', LEGACY_RECORD_REFS + 'build-high-water/'):
+        result = subprocess.run(
+            ['gh', 'api', '--paginate', '--jq', '.[].ref', 'repos/gcsagroup/aegis-browser/git/matching-refs/' + prefix],
+            capture_output=True, text=True, timeout=60)
+        require(result.returncode == 0, 'Cannot read existing delivery refs')
+        refs.extend(result.stdout.splitlines())
+    return refs
 
 
 def historical_build_max(refs, version, triggering_ref):
@@ -295,6 +312,10 @@ def cloud_origin(store, env):
     return key, tag, package, run
 
 
+class ArtifactLost(ValueError):
+    """Definitive evidence only. Transport and malformed responses must propagate."""
+
+
 def verify_cloud_source(store, tag, package, run, env):
     require(tag['channel'] in enabled_channels(env.get('AEGIS_IOS_TAG_DELIVERY_CHANNELS')),
             'Tag delivery channel is disabled')
@@ -305,11 +326,54 @@ def verify_cloud_source(store, tag, package, run, env):
             'Original tag or release line moved')
     deadline = min(datetime.fromisoformat(run['created_at'].replace('Z', '+00:00')) + timedelta(days=30),
                    datetime.fromisoformat(package['artifactExpiresAt'].replace('Z', '+00:00')))
-    require(datetime.now(timezone.utc) < deadline, 'Original package recovery period expired')
-    row = store.api.request('actions/artifacts/' + str(package['artifact_id']))
-    require(row.get('expired') is False and row.get('digest') == package['artifact_digest']
-            and row.get('id') == package['artifact_id'] and row.get('name') == package['artifact_name']
-            and row.get('workflow_run', {}).get('id') == run['id'], 'Original immutable artifact unavailable')
+    if datetime.now(timezone.utc) >= deadline:
+        raise ArtifactLost('Original package recovery period expired')
+    row = store.api.request('actions/artifacts/' + str(package['artifact_id']), missing=True)
+    if row is None:
+        # Confirm a 404 against a complete, readable inventory (permissions can mask resources).
+        inventory = store.api.request(f"actions/runs/{run['id']}/artifacts?per_page=100")
+        rows = inventory['artifacts']
+        require(len(rows) == inventory['total_count'] and all(item['id'] != package['artifact_id'] for item in rows),
+                'Original artifact availability is ambiguous')
+        raise ArtifactLost('Original artifact missing')
+    require(row.get('id') == package['artifact_id'] and row.get('name') == package['artifact_name']
+            and row.get('workflow_run', {}).get('id') == run['id'], 'Original immutable artifact identity differs')
+    if row.get('expired') is True:
+        raise ArtifactLost('Original artifact expired')
+    require(row.get('expired') is False and re.fullmatch('sha256:[0-9a-f]{64}', row.get('digest') or ''),
+            'Incomplete immutable artifact metadata')
+    if row['digest'] != package['artifact_digest']:
+        raise ArtifactLost('Original immutable artifact digest differs')
+
+
+def verify_upload(tag, package, intent, terminal, application, *, parameters=None):
+    require(package and intent == dict(operation='apple-upload', platform='ios', applicationId='com.gcsa.aegis',
+            format='ipa', version=tag['version'], build=tag['build'], profile=tag['channel'],
+            manifestSha256=package['origin']['manifestSha256'], parameters=parameters or {}), 'Invalid tag upload intent')
+    if terminal is not None:
+        result = terminal.get('result', {})
+        require(terminal.get('intent') == intent and terminal.get('durableRecordSchema') == 'ios-product-delivery-v1'
+                and result.get('status') == 'uploaded_processing_unverified' and result.get('appId') == application
+                and result.get('reviewSubmitted') is False and terminal.get('completedAt'),
+                'Upload result has no matching intent')
+        if 'reconciledBy' in terminal:
+            require(result.get('buildId') and result.get('uploadId'), 'Incomplete reconciled terminal')
+
+
+def observe_absence(store, key, env, intent, apple):
+    current = dict(runId=env['GITHUB_RUN_ID'], observedAt=apple['observedAt'], intent=intent)
+    first = store.read('tag-absence', key)
+    if first is None:
+        store.create('tag-absence', key, current)
+        return 'recheck'
+    require(first['intent'] == intent and first['runId'] != current['runId'], 'Independent recovery GET required')
+    times = [datetime.fromisoformat(row['observedAt'].replace('Z', '+00:00')) for row in (first, current)]
+    if times[1] - times[0] < timedelta(minutes=60):
+        return 'recheck'
+    require(store.read('upload-result', key) is None and recovery.recent_apple_absence(apple),
+            'Recheck the upload outcome before retirement')
+    store.create('tag-retired', key, dict(retireReason='C3', retireRunId=current['runId'], observations=[first, current]))
+    return 'retire'
 
 
 def recover_cloud(store, env, apple):
@@ -322,13 +386,11 @@ def recover_cloud(store, env, apple):
     intent = store.read('upload-start', key)
     result = store.read('upload-result', key)
     if intent is not None or result is not None:
-        require(package and intent == dict(operation='apple-upload', platform='ios', applicationId='com.gcsa.aegis',
-                format='ipa', version=tag['version'], build=tag['build'], profile=tag['channel'],
-                manifestSha256=package['origin']['manifestSha256'], parameters={}), 'Invalid cloud upload intent')
+        verify_upload(tag, package, intent, result, store.application)
         if result is not None:
-            require(result.get('intent') == intent and result.get('result', {}).get('status') == 'uploaded_processing_unverified',
-                    'Upload result has no matching intent')
             return 'status'
+        if recovery.recent_apple_absence(apple):
+            return observe_absence(store, key, env, intent, apple)
         audience = 'INTERNAL_ONLY' if tag['channel'] == 'alpha' else 'APP_STORE_ELIGIBLE'
         report = recovery.reconcile(apple, package, intent, None, audience, ipa_md5=package['ipaMd5'])
         require(report.get('appleUploadId') and apple.get('buildId') and len(apple['uploads']) == 1
@@ -340,12 +402,38 @@ def recover_cloud(store, env, apple):
                                     reviewSubmitted=False, buildId=apple['buildId'], uploadId=report['appleUploadId']))
         store.create('upload-result', key, terminal)
         return 'reconcile'
-    require(recovery.recent_apple_absence(apple), 'Apple build or pending upload blocks cloud recovery')
-    if package is None or tag['sourceSha'] != env['GITHUB_SHA']:
-        retire(store, store.application, tag['version'], tag['build'], 'C1' if package is None else 'C2x', env['GITHUB_RUN_ID'])
-        return 'retire'
-    verify_cloud_source(store, tag, package, run, env)
-    return 'upload'
+    absent = recovery.recent_apple_absence(apple)
+    proof = package and package.get('cloudReservation')
+    if not absent:
+        require(proof and apple.get('verifiedReservation') == proof and apple['buildId'] is None
+                and apple['processingState'] == 'NOT_FOUND' and len(apple['uploads']) == 1
+                and apple['uploads'][0]['state'] == 'AWAITING_UPLOAD'
+                and [apple['uploads'][0]['id']] == [item['id'] for item in proof['reservations']],
+                'Apple build or pending upload blocks cloud recovery')
+    if package and tag['sourceSha'] == env['GITHUB_SHA']:
+        try:
+            verify_cloud_source(store, tag, package, run, env)
+        except ArtifactLost:
+            pass
+        else:
+            require(proof and (not absent or proof['reservations'] == []), 'Sealed reservation changed or missing')
+            return 'upload'
+    require(absent and store.read('upload-start', key) is None, 'Retirement requires Apple absence and no intent')
+    retire(store, store.application, tag['version'], tag['build'], 'C1' if package is None else 'C2x', env['GITHUB_RUN_ID'])
+    return 'retire'
+
+
+def uploaded_receipt(store, env):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('receipt', Path(__file__).with_name('ios-delivery-receipt.py'))
+    codec = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(codec)
+    key, tag, package, run = cloud_origin(store, env)
+    terminal = store.read('upload-result', key)
+    require(terminal, 'Missing durable upload result')
+    verify_upload(tag, package, store.read('upload-start', key), terminal, store.application)
+    return codec.encode(tag['channel'], tag['version'], tag['build'], run['id'], run['id'], 1,
+                        package['origin']['manifestSha256'], uploaded=True)
 
 
 def main():
@@ -360,10 +448,18 @@ def main():
         store = Records(GitHub('gcsagroup/aegis-browser'), 1348409663, '6827988433')
         refs = remote_tag_refs()
         if command == 'claim-dispatch':
-            require(os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch' and os.environ['GITHUB_RUN_ATTEMPT'] == '1'
-                    and os.environ['RELEASE_OPERATION'] == 'package-upload', 'Invalid dispatch allocation')
+            operation = os.environ['RELEASE_OPERATION']
+            event = os.environ['GITHUB_EVENT_NAME']
+            legacy = event == 'push' and operation == 'package' and os.environ['GITHUB_REF'] == 'refs/tags/' + os.environ['RELEASE_TAG']
+            require(legacy or (event == 'workflow_dispatch' and operation in {'package', 'package-upload', 'upload'}),
+                    'Invalid dispatch allocation')
+            if operation != 'package':
+                require(os.environ['GITHUB_RUN_ATTEMPT'] == '1', 'Invalid allocation attempt')
+            imported = operation == 'upload'
             claim_dispatch(store, os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'], refs,
-                           os.environ['ASC_MAX_BUILD'], os.environ['GITHUB_RUN_ID'])
+                           '0' if operation == 'package' else os.environ['ASC_MAX_BUILD'],
+                           os.environ['PACKAGE_RUN_ID'] if imported else os.environ['GITHUB_RUN_ID'],
+                           triggering_ref=os.environ['GITHUB_REF'] if legacy else None, imported=imported)
             return
         require(os.environ['GITHUB_EVENT_NAME'] == 'push' and os.environ['GITHUB_REF'] in refs
                 and os.environ['GITHUB_REF'] == 'refs/tags/' + os.environ['RELEASE_TAG'],
@@ -374,6 +470,7 @@ def main():
         require((os.environ['RELEASE_RECOVERABLE'] == 'true') == (signing == 'manual' and os.environ['RELEASE_LINE'] == 'main'),
                 'Manual recovery enrollment does not match admitted line')
         claimed = claim_build(
+            external_groups=os.environ.get('AEGIS_IOS_TAG_BETA_EXTERNAL_GROUPS', ''),
             signing=signing, tag_object=os.environ['RELEASE_TAG_OBJECT'],
             actor=dict(id=os.environ['GITHUB_ACTOR_ID'], login=os.environ['GITHUB_ACTOR']),
             store=store, application='6827988433', version=os.environ['RELEASE_VERSION'], build=os.environ['RELEASE_BUILD'],
@@ -385,19 +482,32 @@ def main():
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
             summary.write('### Candidate allocation\n\n```json\n' + canonical(claimed) + '\n```\n')
         return
-    if command == 'classify':
+    if command in {'classify', 'reservation'}:
         from product_delivery import GitHub, Records
         store = Records(GitHub('gcsagroup/aegis-browser'), 1348409663, '6827988433')
+        if command == 'reservation':
+            key, _, package, _ = cloud_origin(store, os.environ)
+            if package and package.get('cloudReservation') and store.read('upload-start', key) is None:
+                with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+                    output.write('proof=' + canonical(package['cloudReservation']) + '\n')
+            return
         apple = recovery.unpack_apple(os.environ['RELEASE_RECOVERY_APPLE'], os.environ['RELEASE_VERSION'],
                                       os.environ['RELEASE_BUILD'])
         route = recover_cloud(store, os.environ, apple)
+        token = uploaded_receipt(store, os.environ) if route in {'reconcile', 'status'} else None
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+            if token:
+                output.write('delivery_receipt=' + token + '\n')
             output.write('route=' + route + '\n')
             if route == 'upload':
                 key = allocation(store.application, os.environ['RELEASE_VERSION'], os.environ['RELEASE_BUILD'])
                 output.write('manifest=' + store.read('package', key)['origin']['manifestSha256'] + '\n')
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
             summary.write(f"Cloud recovery of run {os.environ['PACKAGE_RUN_ID']} → {route} (run {os.environ['GITHUB_RUN_ID']})\n")
+            if token:
+                summary.write(f'Full uploaded receipt (requires original artifact and source)\n\n```text\n{token}\n```\n')
+            if route == 'recheck':
+                summary.write('Run Recover delivery again at least 60 minutes after the first absence. Never resend.\n')
         print('Cloud recovery route:', route)
         return
     raise ValueError('Unknown tag delivery command')
@@ -405,7 +515,7 @@ def main():
 
 def sys_argv():
     import sys
-    require(len(sys.argv) == 2, 'Usage: ios-tag-delivery.py admit-line|claim|claim-dispatch|classify')
+    require(len(sys.argv) == 2, 'Usage: ios-tag-delivery.py admit-line|claim|claim-dispatch|reservation|classify')
     return sys.argv[1]
 
 

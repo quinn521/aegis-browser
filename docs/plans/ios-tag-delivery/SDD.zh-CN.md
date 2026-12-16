@@ -153,9 +153,9 @@ admission 按顺序执行，任何一步失败都不写占用：
 | 入口 | 处理 |
 | --- | --- |
 | 旧语法 `candidate/ios/<ver>-<profile>.<build>` | 迁移期保留，仍只进私有 Draft；新语法稳定后拒绝 |
-| Simple / Full | 保留，作为 Status、Wait、恢复、Metadata、Compliance、Distribute 的手工工具；启用 Tag 通道后 Package and upload 共用同一 high-water |
+| Simple / Full | 保留原入口。关闭 Tag 通道后仍执行共享 build 排序。Package 与旧 Draft 核对历史 tag 和 Records。Package and upload 还核对 ASC 最大值。Full → Upload 允许原生产者使用自己已占用的 N，不能低于现有上限 |
 | Bot | 保留；Package and upload 标为次选入口 |
-| GitHub Release | 不变；仍需独立执行 Release Wait，tag-wait 不作为发布凭证 |
+| GitHub Release | 现有验证器要求 main 上的 dispatch 生产包和独立的 Simple → Release Wait 回执。tag-wait 只观察 TestFlight。补做 Release Wait 也不能使 push 生产的包符合公开发布条件 |
 | Release Validation `cloud-poc` | 不变 |
 
 迁移步骤：
@@ -218,26 +218,26 @@ admission 按顺序执行，任何一步失败都不写占用：
 | C0 | 无 `export-start` | 未占用，按第 8 节重推 |
 | C1 | 有 `export-start`，无 `package` | `retire`：IPA 未封存，上传 job 不会启动。只读查询 ASC，确认没有 `A.B.C (N)` 后记录作废，用 N+1 打新 tag |
 | C2 | 有 `package`，无 `upload-start`，工件未过期且 digest 一致，原准入线的 tip 仍等于原 `sourceSha` | `upload`：上传同一份原 IPA |
-| C2x | 有 `package`，无 `upload-start`，原准入线已前进，或工件过期、缺失、digest 不符 | 线前进且 ASC 确认无占用时 `retire`，工件证据异常则阻断并保留占号 |
+| C2x | 有 `package`，无 `upload-start`，原准入线已前进，或工件过期、确认缺失、有效 digest 不符 | 仅在 ASC 新鲜查询确认无 build 和上传记录时作废。404 须用完整工件清单交叉核对。超时、权限错误、元数据不全均保留现场 |
 | C3 | 有 `upload-start`，无 `upload-result` | `reconcile`：只读对账，不重传 |
 | C4 | 有 `upload-result` | 已上传；按第 8 节做 Status、Wait、Distribute |
 
 **各路线规则**
 
 - **C1 不复用 N**：同一运行只允许 attempt 1。如果新运行要复用 N，需要像 `external_beta_export_start()` 那样做一次性替换占用。作废只损失一个号，所以 v1 直接作废。
-- **C2 上传前检查**：`tag-delivery` 记录与原运行一致；`package` 记录的 `origin.runId` 等于记录中的 run ID；工件 ID、digest 一致且未过期；manifest SHA-256 一致；ASC 没有 `A.B.C (N)`；`check_new_upload_runs` 没有未决上传；当前 HEAD 等于原 `sourceSha`。通过后由 tag-cloud-upload 复用 import 和 stage，保留原运行的本地目录身份，先写 `upload-start` 再上传。
+- **C2 上传前检查**：核对原运行、源码、tag 对象、工件 ID、期限、digest、manifest 和未决写入者。封存时把 manifest 覆盖的 Xcode 预留证明写入 `package`。分类时只允许与证明一致的空清单或唯一空预留。对预留调用 `CloudReservations.verify!` 核对来源、ID、创建时间、状态、错误和文件，另查归一化版本以排除其他上传。导入核对原件，上传前再次验证。缺失证明或预留变化均阻断上传。
 - **C3 对账**：用 GET 查询 `A.B.C (N)`。
   - Apple 有该 build，且按恢复 SDD 的 SHA-256 / MD5 规则与密封 IPA 一致：补写 `upload-result`（标记为对账得出），进入 C4。
   - Apple 有该 build，但校验不一致：停止，报警，人工调查，不做任何写操作。
-  - Apple 没有该 build：无法证明传输没有开始，不重传。至少 60 分钟后用 Status Wait 再查一次；仍然没有，保持阻断，人工核对后作废 N。之后如果 N 迟到出现在 TestFlight，只记录，不分发。
+  - 首次新鲜 GET 确认无 build 且无上传时，将意向、观察时间和运行 ID 写入 `tag-absence`。至少 60 分钟后另起一次 Simple → 恢复交付。若独立 GET 仍确认两者都为空，且没有上传结果，将两次观察写入作废记录。提前复查不重置计时。任何时候都不重传，作废后不分发。
 - **不绑定原机**：判定 job 在 `ubuntu-24.04` 上运行，使用 `aegis-ios-store`（只读 ASC），不加载签名 secret。C2 的上传仍需要 Xcode，在共享标签 `AEGIS_IOS_RUNNER_LABEL` 的任意 Mac 上运行。包的身份由 digest 和 manifest 锁定，与机器无关。
 - **入口**：沿用 Simple 的 `恢复交付`，由 Admin 手动 dispatch，并填写原 run ID。admission 按占用记录分流：带手动 schema 的走现有 manual 恢复；否则原运行必须是 `push` 事件、ref 为 `refs/tags/candidate/ios/v…`，并且在 `tag-delivery` 中有记录，此时走 cloud 判定。
 - **源码一致**：`import_package()` 要求检出的 HEAD 等于原 `sourceSha`，而 dispatch 只能来自准入线分支（tag ref 无法 dispatch，见 §2）。所以恢复 dispatch 必须在原准入线上发起，并且只有在该线 tip 仍等于原 `sourceSha` 时才走 C2；线一旦前进，就按 C2x 作废 N。v1 不新增签出原 `sourceSha` 的只上传路径。
 - **并发与重跑**：使用同一个并发组 `ios-delivery-<repo>`，只允许 attempt 1。
 - **期限**：C2 的窗口是“原运行起 30 天（包工件保留期）”和“原准入线前进之前”中先到的那个，过期禁止上传。`package` 记录写入 `artifactExpiresAt`，run summary 提示截止时间，并提醒恢复完成前不要合并到该线。
-- **通道后续**：恢复只到上传结果。有成功的上传状态回执时，Admin 可用 Full 的 Distribute 分发到原内部组。仅补写对账记录不会生成可导入的状态工件。Full 不支持绕过审批向 Tag 外部组分发。v1 不自动续跑分发。
+- **通道后续**：C3 对账成功或 C4 核实已有结果后，恢复摘要提供 Full 可用的 uploaded 回执。原运行后续失败时，Full 仍需原源码和可验证的封存包，按 Records 中的意向、结果、来源和 manifest 恢复上传终态。内部组须与原记录一致。Beta 外测须保持通道开启，组名与占号时及当前配置一致，且本次运行经 `aegis-ios-tag-beta-external` 当前具名 reviewer 审批。ASC 继续核对组名和类型。恢复不会自动分发。
 - **作废记录**：保留原 `tag-delivery`，在相同占用键追加 `tag-retired`，保存原因和 run ID。该坐标仍占用。
-- **Records 类型**：`tag-delivery`、`build-high-water` 和 `tag-retired` 使用现有的只创建记录存储。
+- **Records 类型**：`tag-delivery`、`build-high-water`、`tag-absence` 和 `tag-retired` 使用现有的只创建记录存储。
 
 **不在 v1 范围**：用同一 N 重新导出、工件过期后的恢复、private Alpha 和 `external-beta`。
 
@@ -273,9 +273,9 @@ admission 按顺序执行，任何一步失败都不写占用：
 18. 注解 tag 指定 `manual` 时走手动签名，`sourceSha` 不一致时拒绝。
 19. cloud C1（有 `export-start`、无 `package`）判定为 `retire`，不调用任何上传。
 20. cloud C2 在工件有效期内判定为 `upload`，上传的是原 IPA；digest 或 manifest 不一致时拒绝。
-21. cloud C2x（工件过期或缺失）阻断上传并保留占号。
+21. cloud C2x 在确认工件失效且 ASC 无占用后作废。临时错误阻断上传，保留占号。
 22. cloud C3 只发 GET；Apple 有该 build 且校验一致时补写 `upload-result`，不一致时停止且不写。
-23. cloud C3 中 Apple 没有该 build 时不重传；复查后仍没有则保持阻断。
+23. cloud C3 在两次独立查询相隔至少 60 分钟且均无 build 和上传记录后作废，禁止重传。
 24. 原运行为 tag push 时接受恢复；检出 HEAD 不等于原 `sourceSha` 时拒绝。
 25. cloud 恢复不要求原签名 runner 标签；带手动 schema 的占用仍进入 manual 恢复。
 26. 同一占用键的两次恢复并发时，后一次被拒绝。
