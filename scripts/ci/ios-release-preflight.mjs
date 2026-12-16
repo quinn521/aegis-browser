@@ -1,3 +1,4 @@
+import {setTimeout} from 'node:timers';
 import {pathToFileURL} from 'node:url';
 import {githubApi} from './promotion-github.mjs';
 import {requireGreenQuality} from './promotion-quality.mjs';
