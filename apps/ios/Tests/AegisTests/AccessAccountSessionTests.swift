@@ -1,3 +1,5 @@
+import AccessKit
+import WebKit
 import XCTest
 @testable import BrowserKit
 @testable import Aegis
@@ -137,7 +139,179 @@ final class AccessAccountSessionTests: XCTestCase {
         XCTAssertEqual(session.state, .signedOut)
     }
 
+    private var fixtureRealityLink: String {
+        "vless://ca254b1c-ccc6-4a40-a931-16a08d7402a9@node.example:443"
+            + "?security=reality&type=tcp&flow=xtls-rprx-vision&sni=example.com&pbk="
+            + Data(repeating: 1, count: 32).base64EncodedString().replacingOccurrences(of: "=", with: "")
+            + "&sid=0123456789abcdef&fp=chrome"
+    }
+
+    private func productSession(tcpEnabled: Bool, origin: String) throws -> AccessAccountSession {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".bundle")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let info = ["CFBundleIdentifier": "test." + UUID().uuidString,
+                    "AegisAccessAccountTCPRoutes": tcpEnabled ? "YES" : "NO", "AegisAccountServiceOrigin": origin]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: directory.appendingPathComponent("Info.plist"))
+        return AccessAccountSession.product(bundle: try XCTUnwrap(Bundle(url: directory)), environment: [:],
+                                            keychain: isolatedStore())
+    }
+
+    func testEnabledTCPWithInvalidOriginCannotUseWorkingLegacyEntry() async throws {
+        let session = try productSession(tcpEnabled: true, origin: "http://invalid.example")
+        let standard = AccessProxyEntryPublisher { generation, _ in
+            .init(endpoint: .init(identity: "legacy", generation: generation, loopbackHost: "127.0.0.1",
+                                  port: 9123, state: .ready), listenerReady: true, runtimeHealthy: true, bridgeInstalled: true)
+        }
+        let publisher = session.webPublisher(standard: standard) { _, finish in finish() }
+        let privateRequest = AccessProxyEntryPrepareRequest(operationID: UUID(), deadline: .seconds(2), isPrivate: true)
+        let existing = try await publisher.prepare(privateRequest)
+        defer { publisher.cancel(operationID: privateRequest.operationID) }
+        XCTAssertTrue(publisher.validateReady(existing))
+        do {
+            _ = try await publisher.prepare(.init(operationID: UUID(), deadline: .seconds(2)))
+            XCTFail("Ordinary browsing used a legacy node")
+        } catch { XCTAssertNil(publisher.currentEndpoint) }
+    }
+
+    func testValidOriginAloneCannotEnableAccountDownloadsInEitherWindow() async throws {
+        for enabled in [false, true] {
+            let session = try productSession(tcpEnabled: enabled, origin: "https://account.example.test")
+            XCTAssertFalse(session.supportsAccountAuthorization)
+            XCTAssertEqual(session.supportsTCPRoutes, enabled)
+            for isPrivate in [false, true] {
+                let tab = UUID()
+                let selected = await session.selectProxy(for: tab, host: "example.com", privateMode: isPrivate).value
+                XCTAssertFalse(selected)
+                XCTAssertFalse(session.hasSelectedProxy(for: tab, host: "example.com"))
+            }
+        }
+    }
+
+    func testPeriodChangeRetiresListenerBeforeCatalogueReturnsEvenForSameNode() async throws {
+        let reads = DelayedAccountReads(), catalogueGate = DelayedAccountReads()
+        let client = try AccessAccountClient(origin: "https://account.example.test")
+        let link = fixtureRealityLink
+        let session = AccessAccountSession(client: client, keychain: isolatedStore(), supportsTCPRoutes: true,
+            fetchTCPRoutes: { _, _, period in
+                if period == "next" { _ = try await catalogueGate.fetch("next") }
+                return try AccessTCPCatalogue(accountId: "A", periodId: period, issuedAt: 0, expiresAt: 60_000,
+                                              nodes: [link]).validated(account: "A", period: period, since: .now)
+            }, fetch: { _, credential in try await reads.fetch(credential.token) })
+        defer { session.signOut() }
+        func respond(period: String) async {
+            await reads.started("token")
+            await reads.respond("token", with: .init(entitlementAccountId: "A", status: .active, planId: "p",
+                periodId: period, periodStart: 0, periodEnd: 100, expiresAt: 99, quotaBytes: "5",
+                uploadedBytes: "0", downloadedBytes: "0", usedBytes: "0", remainingBytes: "5",
+                measuredAt: 10, receivedAt: 10, snapshotAgeMs: 0, freshness: .current))
+        }
+        let publisher = session.webPublisher(standard: AccessFailClosedProxyEntryPublisher()) { _, finish in finish() }
+        let bind = try XCTUnwrap(session.bind(accountID: "A", token: "token"))
+        await respond(period: "current")
+        await bind.value
+        let old = try await publisher.prepare(.init(operationID: UUID(), deadline: .seconds(5)))
+        defer { publisher.cancel(operationID: old.operationID) }
+        let refresh = try XCTUnwrap(session.refresh())
+        await respond(period: "next")
+        await catalogueGate.started("next")
+        XCTAssertNil(session.tcpRoutes.current)
+        XCTAssertFalse(publisher.validateReady(old))
+        await catalogueGate.respond("next", with: account("A"))
+        await refresh.value
+        let renewed = try await publisher.prepare(.init(operationID: UUID(), deadline: .seconds(5)))
+        defer { publisher.cancel(operationID: renewed.operationID) }
+        XCTAssertTrue(publisher.validateReady(renewed))
+        XCTAssertNotEqual(old.endpoint.identity, renewed.endpoint.identity)
+        XCTAssertGreaterThan(renewed.endpoint.generation, old.endpoint.generation)
+    }
+
+    func testTCPCatalogueRejectsForeignExpiredAndMalformedGrants() throws {
+        let link = fixtureRealityLink
+        let catalogue = AccessTCPCatalogue(accountId: "C", periodId: "p", issuedAt: 0, expiresAt: 500, nodes: [link])
+        let routes = AccessAccountTCPRoutes()
+        let grant = try catalogue.validated(account: "C", period: "p", since: .now)
+        routes.replace(grant)
+        XCTAssertNotNil(routes.current)
+        XCTAssertThrowsError(try catalogue.validated(account: "B", period: "p", since: .now))
+        XCTAssertThrowsError(try catalogue.validated(account: "C", period: "old", since: .now))
+        XCTAssertThrowsError(try catalogue.validated(account: "C", period: "p", since: .now.advanced(by: .seconds(-1))))
+        let mixed = AccessTCPCatalogue(accountId: "C", periodId: "p", issuedAt: 0, expiresAt: 500, nodes: [link, "invalid"])
+        XCTAssertThrowsError(try mixed.validated(account: "C", period: "p", since: .now))
+        routes.replace(AccessTCPGrant(nodes: grant.nodes, deadline: .now))
+        XCTAssertNil(routes.current)
+    }
+
 #if DEBUG && targetEnvironment(simulator)
+    func testTCPRouteUsesBoundSessionAndClearsOnLogout() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let origin = env["AEGIS_S1_FIXTURE_ORIGIN"] else { throw XCTSkip("Requires account fixture") }
+        let session = AccessAccountSession.product(environment: [
+            "AEGIS_ACCOUNT_SIM_ORIGIN": origin, "AEGIS_ACCOUNT_SIM_TCP_ROUTES": "YES",
+            "AEGIS_ACCOUNT_SIM_ACTION": "bind", "AEGIS_ACCOUNT_SIM_ID": "C",
+            "AEGIS_ACCOUNT_SIM_TOKEN": try XCTUnwrap(env["AEGIS_S1_FIXTURE_C"])
+        ], keychain: isolatedStore())
+        await session.refresh()?.value
+        XCTAssertTrue(session.supportsTCPRoutes)
+        XCTAssertNotNil(session.tcpRoutes.current)
+        session.signOut()
+        XCTAssertNil(session.tcpRoutes.current)
+        await session.bind(accountID: "A", token: try XCTUnwrap(env["AEGIS_S1_FIXTURE_A"]))?.value
+        XCTAssertNil(session.tcpRoutes.current)
+    }
+
+    func testOperatorTCPRouteLoadsHTTPSInWebKit() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["AEGIS_S1_FIXTURE_WEB"] == "YES" else { throw XCTSkip("Requires an operator TCP node") }
+        let session = AccessAccountSession.product(environment: [
+            "AEGIS_ACCOUNT_SIM_ORIGIN": try XCTUnwrap(env["AEGIS_S1_FIXTURE_ORIGIN"]),
+            "AEGIS_ACCOUNT_SIM_TCP_ROUTES": "YES", "AEGIS_ACCOUNT_SIM_ACTION": "bind",
+            "AEGIS_ACCOUNT_SIM_ID": "C", "AEGIS_ACCOUNT_SIM_TOKEN": try XCTUnwrap(env["AEGIS_S1_FIXTURE_C"])
+        ], keychain: isolatedStore())
+        await session.refresh()?.value
+        defer { session.signOut() }
+        let registry = AccessHostDataStoreRegistry()
+        let publisher = session.tcpRoutes.makePublisher(privateEntry: AccessFailClosedProxyEntryPublisher()) { identity, finish in
+            _ = registry.retireListener(identity: identity, finish: finish)
+        }
+        let request = AccessProxyEntryPrepareRequest(operationID: UUID(), deadline: .seconds(15))
+        let entry = try await publisher.prepare(request)
+        defer { publisher.cancel(operationID: request.operationID) }
+        XCTAssertTrue(publisher.validateReady(entry))
+        XCTAssertEqual(entry.endpoint.transport, .http)
+        let host = try AccessSiteHost("example.com")
+        let key = AccessHostStoreKey(scopeID: "ordinary", host: host, isPrivate: false)
+        XCTAssertTrue(publisher.retain(entry.endpoint, for: key))
+        defer { publisher.release(for: key) }
+        XCTAssertTrue(registry.setEndpoint(entry.endpoint, scopeID: key.scopeID, host: host, isPrivate: false))
+        let store = try XCTUnwrap(registry.storeForTab(tabID: "tcp", scopeID: key.scopeID, isPrivate: false,
+                                                      targetHost: host, boundHost: nil, intent: .on))
+        defer { registry.unbind("tcp") }
+        XCTAssertEqual(store.proxyConfigurations.count, 1)
+        XCTAssertEqual(store.proxyConfigurations.first?.allowFailover, false)
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = store
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        let view = WKWebView(frame: window.bounds, configuration: configuration)
+        controller.view = view
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; previous?.makeKeyAndVisible() }
+        let url = try XCTUnwrap(URL(string: "https://example.com/"))
+        view.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(25))
+        repeat {
+            try await Task.sleep(for: .milliseconds(100))
+            if !view.isLoading, view.title == "Example Domain" { break }
+        } while ContinuousClock.now < deadline
+        XCTAssertEqual(view.url?.host, host.rawValue)
+        XCTAssertEqual(view.title, "Example Domain")
+    }
+
     func testSimulatorProductEntryAgainstProvisionedAccountService() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let origin = env["AEGIS_S1_FIXTURE_ORIGIN"] else {

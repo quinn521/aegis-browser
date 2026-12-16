@@ -1,16 +1,19 @@
 # Aegis Android GitHub 公开发布
 
-这套流程从已经上传过的 Android Release 包发布 GitHub tag 与 Release，不会重新打 App Bundle。入口是带管理员门禁的 `Android Delivery · Bot` 控制器。
+管理员通过 [Android Delivery · Bot](../../.github/workflows/android-delivery-bot.yml) 发起 GitHub 公开发布，复用已上传的 Release AAB。后续自动化见 [Android 持续交付提案](../plans/android-cd-sdd/SDD.zh-CN.md)。
+
+- [Simple](../../.github/workflows/android-delivery.yml) 提供 Package、Package and upload、Status、Wait 和 Release Wait。管理员可直接运行，也可通过 [Bot 控制器](../../scripts/ci/android-delivery-bot.mjs) 派发。Bot 在打包并上传成功后追加 Wait。
+- 管理员直接运行 [Full](../../.github/workflows/android-delivery-full.yml) 可选 Package、Status 或单独 Upload。Full JSON 还支持 Wait、Release Wait、候选 `draft`、`distribute` 和 `submit`。打包和查询填 `version(versionCode)`，Upload 用打包回执，变更轨道用上传回执。
 
 ## 上游晋升后，再在上游实测
 
-Android 交付与公开发布实现经 fork 分支 PR 进入 `gcsagroup/aegis-browser` 的 `main`。PR 上保持无凭据合同与 Android 矩阵绿：`scripts/release/test_android*.py`、`scripts/ci/tests/android-*.test.mjs`。Play 上传、candidate Draft、公开 GitHub Release 仍只允许上游 `gcsagroup/aegis-browser` / `1348409663` 的当前 `main`。合并并配齐下方门禁之前，不要打开 `AEGIS_ANDROID_RELEASE_ENABLED` 或 `AEGIS_ANDROID_GITHUB_RELEASE_ENABLED`；真实打包、签名与分渠道上传在合并后的上游上执行。
+Android 交付与公开发布实现经 fork 分支 PR 进入 `gcsagroup/aegis-browser` 的 `main`。PR 须通过 `scripts/release/test_android*.py` 和 `scripts/ci/tests/android-*.test.mjs` 的无凭据合同与 Android 矩阵检查。Play 上传、candidate Draft、公开 GitHub Release 仍只允许上游 `gcsagroup/aegis-browser` / `1348409663` 的当前 `main`。合并并配齐下方门禁之前，不要打开 `AEGIS_ANDROID_RELEASE_ENABLED` 或 `AEGIS_ANDROID_GITHUB_RELEASE_ENABLED`。真实打包、签名与分渠道上传在合并后的上游上执行。
 
 ## 固定仅打包候选
 
 管理员在上游 **Android Delivery · Simple → Package** 填写 **Expected source SHA**，使用受保护 `main` 当前提交的完整 SHA。派发源码、准入时的分支 tip 和提交内的 versionName、versionCode 都须匹配。准入记录绑定首次运行、源码树和对应的质量及密钥扫描运行。
 
-准入后，签名及登记可随 `main` 正常快进继续。每次都核对候选仍是受保护 `main` 的祖先、原检查仍通过、原操作者仍为管理员，且准入未超过 96 小时。若候选需撤销，将完整源码 SHA 录入当前 `main` 的 [撤销清单](../../scripts/ci/android-package-revocations.json)。新包的 versionCode 须大于已登记的包，准备上传时仍要核对 Play 侧占用。
+准入后，签名及登记可随 `main` 正常快进继续。每次都核对候选仍是受保护 `main` 的祖先、原检查仍通过、原操作者仍为管理员，且距准入不足 96 小时。若候选需撤销，将完整源码 SHA 录入当前 `main` 的 [撤销清单](../../scripts/ci/android-package-revocations.json)。新包的 versionCode 须大于已登记的包，准备上传时仍要核对 Play 侧占用。
 
 ## 操作
 
@@ -20,7 +23,7 @@ Android 交付与公开发布实现经 fork 分支 PR 进入 `gcsagroup/aegis-br
 - 产品选 **Release**，操作 **Publish prerelease**：创建公开 tag 与 GitHub prerelease。不会成为 Latest，也不进入 production Environment。
 - 产品选 **Release**，操作 **Promote to stable**：审核后把同一条 Release 标为正式版。发起控制器的 Admin 可以批准这份精确的晋升计划。Alpha / Beta 包不会公开发布。
 
-每次操作都会先跑 **Release Wait**（只读查询 Play `generatedApks`）。只有近期 `VALID`、且密封的 Release 包、Play draft 记录与状态证据都对齐当前 `main` 的 versionCode 才能发布。没有「仅预览」坐标。生产者必须是当前 `main`。
+每次操作先跑 **Release Wait**。[Play 客户端](../../scripts/release/android-play.py#L58-L103) 将 `generatedApks` 返回有效下载 ID 的结果映射为 `VALID` / `COMPLETE`。这项只读查询仅核对一个 versionCode，实际分发另查轨道。预览和发布都要求密封的 Release 包、Play 草稿记录和[状态证据](../../scripts/release/android-github-release.py#L169-L236)与当前 `main` 一致，观测时间距今不超过 30 分钟。
 
 公开 tag 形如 `android/<version>-release.<versionCode>`，例如 `android/7.2.0.339-release.2007000339`。首次发布设 `prerelease=true`、`make_latest=false`。提升 stable 保留同一 tag，将同一条 GitHub Release 改为 `prerelease=false`，保持 `make_latest=false`。stable 预览显示精确的 GitHub Release ID，并将其绑定到审批用的 plan digest。发布器重算计划时重新查找公开 Release，更新前按审批的 ID 回读，核验公开 prerelease、tag 和资产清单。即使 tag 和所有资产一致，替换 Release 也需要重新预览和审批。仓库的 Latest 入口供桌面端更新使用。审批用的 plan digest 绑定源码 commit/tree、打包、上传和状态检查运行、两份 Actions artifact ID 与 ZIP 的 SHA-256、Play 构建身份，以及公开资产哈希。即便公开内容相同，替换过的 artifact 也要重新预览并重新审批。release identity digest 绑定不可变的包、上传运行、源码与公开资产哈希，在晋升前后保持一致。GitHub Release ID 只纳入 stable 审批计划。
 
@@ -30,29 +33,31 @@ Android 交付与公开发布实现经 fork 分支 PR 进入 `gcsagroup/aegis-br
 
 仅打包运行已经签名并上传制品，但 `delivery / record` 失败时，用 **Re-run failed jobs** 恢复登记。登记会下载原 attempt 的制品并重新验证。如果回执已写入，登记会读回并校验既有记录后重发回执。原操作者和重试者仍需通过管理员校验，固定候选仍需具备有效准入。制品过期或记录冲突时进入对账。
 
-完整模式根据记录中的运行、作业、制品摘要和源码树核对此次获准的 main 提交，在接触 Play 前导入并保留原始压缩包。单独运行 Upload 时，复制成功 `delivery / record` 作业中的回执。运行 **distribute** 或 **submit** 时，复制成功上传的回执，流程会核验 Play draft 的不可变结果和该次运行中成功的 store 作业。写入 Play edit 前复核当前 main。公开 Release 核验支持分次执行打包与上传。候选 Draft 每次写入资产前复核 tag 和草稿状态，最后下载并计算全部资产的摘要。
+Full 根据记录中的运行、作业、制品摘要和源码树核对获准的 `main` 提交，在接触 Play 前导入并保留原始压缩包。源码仍为当前 `main` 且 `upload-start` 和 `upload-result` 均不存在时，可用成功的 `delivery / record` 回执单独运行 Upload。已有上传意图或结果时先对账，禁止重复上传。**distribute** 和 **submit** 使用成功上传的回执，[核验草稿意图和结果](../../scripts/release/android-github-release.py#L145-L160)，要求上传运行及其 `store` 作业均在首次尝试成功。写入 Play edit 前复核当前 `main`。公开 Release 核验支持分次执行打包与上传。候选 `draft` 会重新打包，须预先确认 `candidate/android/<version>-<profile>.<versionCode>` 指向该次源码。候选和公开预发布每次写入资产前复核 tag 和草稿状态，候选最后还会下载并计算全部资产的摘要。
 
-每次新打包都要求应用的 versionCode 尚未被占用。按 versionCode 建立的收据写入 `refs/tags/android-delivery-records/`。历史 `refs/heads/android-delivery-v2/` 收据仍计入版本递增与重复上传检查；原 `android-delivery/` 命名空间必须为空。如果已有旧记录，先核对这些版本号的保留状态。
+同一应用的 Alpha、Beta 和 Release 共用版本码，每次打包都须使用尚未占用的 versionCode。按 versionCode 建立的回执写入 `refs/tags/android-delivery-records/`。历史 `refs/heads/android-delivery-v2/` 回执仍计入版本递增与重复上传检查。原 `refs/heads/android-delivery/` 命名空间必须为空。如果已有旧记录，先核对这些版本号的保留状态。
 
-简单模式对 Release 的 **打包并上传** 只把 AAB 传到 Play `internal` 轨道，状态为 `draft`，不会 rollout production。Alpha 只走 `internal`。Beta 可用 `internal` 或 `beta`。production 的 `completed` 只允许完整模式里显式的 **submit**，且必须在 Play 已报告 `VALID` 之后。
+Simple **打包并上传** 只创建 Play `draft`。Alpha 和 Release 默认走 `internal`，Beta 默认走 `beta`。Full 的 Upload 沿用相同默认值。[Full JSON](../../scripts/release/android-delivery-plan.py#L183-L212) 允许 Alpha 在 `internal` 上传和分发，Beta 和 Release 可选 `internal` 或 `beta`。只有 Release 能显式 `submit` 到 `production`，固定为 `completed`，不带比例。分发和提交均要求本地判定 `VALID`。内测还需执行 `distribute`，读回在发版本码，并用已加入测试的账号验证安装。
 
 ## 仓库配置要求
 
 除非 `AEGIS_ANDROID_RELEASE_ENABLED`，以及公开发布所需的 `AEGIS_ANDROID_GITHUB_RELEASE_ENABLED`，取值恰好为 `true`，否则工作流保持关闭。在 `gcsagroup/aegis-browser` 配好下列门禁之前不要打开。这次源码改动本身不创建 ruleset、Environment、变量、tag 或 Release，也不发布任何包。
 
-1. 按 [`.github/android-public-release-tag-ruleset.json`](../../.github/android-public-release-tag-ruleset.json) 创建生效中的 tag ruleset。旁路只保留 Admin。保护 tag 的 update 与 deletion。创建创建保持开放，以便 job 作用域的 Actions token 能新建 tag。include 为 `refs/tags/android/*`，不覆盖 `candidate/android/*`。
-2. 创建 Environment `aegis-android-github-production`。要求一名或多名命名的 User 审核人；关闭 **Prevent self-review**，以便发起的 Admin 可以批准；关闭 **Allow administrators to bypass configured protection rules**；部署限制在受保护分支。prerelease 发布不进入该 Environment。
+1. 按 [`.github/android-public-release-tag-ruleset.json`](../../.github/android-public-release-tag-ruleset.json) 创建生效中的 tag ruleset。旁路只保留 Admin。保护 tag 的 update 与 deletion。tag 创建保持开放，以便 job 作用域的 Actions token 能新建 tag。include 为 `refs/tags/android/*`，不覆盖 `candidate/android/*`。
+2. 创建 Environment `aegis-android-github-production`。要求一名或多名命名的 User 审核人。关闭 **Prevent self-review**，以便发起的 Admin 可以批准。关闭 **Allow administrators to bypass configured protection rules**。部署限制在受保护分支。prerelease 发布不进入该 Environment。
 3. 将 `AEGIS_ANDROID_GITHUB_RELEASE_ADMIN_IDS` 设为晋升审核人的逗号分隔数字 ID。当前 Environment 审核人与批准人都必须仍是仓库 Admin，且在该列表中。发起的 Admin 可以是批准人。
 4. 设置 `AEGIS_ANDROID_DELIVERY_BOT` 为固定 App `{actorId, appId, slug}`，以及 `AEGIS_ANDROID_BOT_INSTALLATION_ID` 和密钥 `AEGIS_ANDROID_BOT_PRIVATE_KEY`。安装令牌仅限 Actions write 与 contents read。为控制器创建 Environment `aegis-android-bot`。不要把 GitHub App 权限扩到 dispatch 以外。
 5. 保留既有 Play 相关 Environment：打包用 `aegis-release-android`，draft 上传与状态用 `aegis-play`，以及 `aegis-android-distribute`、`aegis-android-submit`，candidate-tag draft 用 `aegis-android-draft`。在 `AEGIS_ANDROID_RELEASE_RUNNERS_READY` 恰好为 `true` 之前，runner 保持关闭。
 6. 将 `AEGIS_ANDROID_RELEASE_RUNNER_NAME` 设为专用构建 runner 的注册名，并为它添加 `aegis-android-host-<runner-name>` 标签。名称由小写字母、数字和连字符组成，以字母或数字开头。
 
+[quinn521/aegis-browser#444](https://github.com/quinn521/aegis-browser/pull/444) 已合入 fork，生产切换需单独验收。[fork 编译入口](../../scripts/release/android-delivery.py#L919-L949) 仍允许受信单账号站点为两种签名路线编译 AAB。Actions 使用同一 runner 时，签包和首次登记均持站点共享锁取用 bundletool。已登记的分账号站点须先通过 provider API 2 和同步准入，再分配输出或交接槽位。部署前提见 [Android 构建指南](../../apps/browser/docs/android.zh-CN.md)。
+
 ### Alpha 仅打包，由运维在 VM 内签名
 
 1. 用宿主现有的 `quinn` 管理独立 Linux ARM64 VM。宿主侧保护 VM 磁盘与启动配置，普通 CI 进程和编译 VM 均无权修改。签名 VM 仅挂载下文第 2 步的只读 virtiofs 交接目录。VM 内使用无管理权限的 `quinn`、私有工具和上传密钥，先完成临时密钥小包演练，再移除编译机对真实密钥的访问。此模式无需把签名 VM 注册到 GitHub。
-2. 在仓库配置已有的编译 runner 参数及 `AEGIS_ANDROID_HANDOFF_ROOT`。选择 **Android Delivery · Simple → 仅打包 / Package → Alpha**，填写版本、build、完整 **Expected source SHA**，选择 **Signing route → operator-vm**。Actions 将未签名 AAB 保存在编译侧交接目录；成功的 `delivery / vm-handoff` 为该 versionCode 创建一次性占用记录，并将其摘要保存在该 run 的 Actions 制品中。直到 VM 封存完成，状态均为待签名。
+2. 在仓库配置已有的编译 runner 参数及 `AEGIS_ANDROID_HANDOFF_ROOT`。选择 **Android Delivery · Simple → 仅打包 / Package → Alpha**，填写版本、build、完整 **Expected source SHA**，选择 **Signing route → operator-vm**。Actions 将未签名 AAB 保存在编译侧交接目录。成功的 `delivery / vm-handoff` 为该 versionCode 创建一次性占用记录，并将其摘要保存在该 run 的 Actions 制品中。直到 VM 封存完成，状态均为待签名。
 3. 在 VM 的私有干净 checkout 中检出操作员核准的同一 SHA。配置 `AEGIS_ANDROID_HANDOFF_ROOT`、`AEGIS_ANDROID_RELEASE_RUNNER_NAME`、`AEGIS_ANDROID_SIGNER_BUNDLETOOL_SHA256`、`AEGIS_ANDROID_KEYSTORE`、`AEGIS_ANDROID_KEY_ALIAS`、`AEGIS_ANDROID_CERT_SHA256`，以及仅对本仓库有 Actions、Contents、Variables 和成员准入查询读取能力的 `GH_TOKEN`。按下节在 VM 本机安装工具。在 VM 终端执行 `python3 scripts/release/android-vm-package.py seal --run-id RUN_ID`，交互输入密钥口令。VM 将 GitHub 首次运行、编译 runner、交接回执和私有副本的 SHA-256 逐一匹配，签名前和封存前复核原管理员、源码树、质量门禁、撤销及 96 小时时限。
-4. 验收 `/home/quinn/sealed-alpha/<versionCode>/package.zip` 和 `receipt.json`。原子发布前会重新打开 ZIP、验证其中 AAB 的全部载荷签名、证书指纹、包名、版本及 debuggable 标志。备份这两个文件到受控存储并核对回执中的包摘要，再清理该 run 的编译和交接目录。保护此唯一签名 VM 的持久磁盘。并发调用串行化，同一次 run 重试会复核已封存字节。输入损坏或签名中断时保留原交接；已占用的 build 不得跨 run 复用。准入过期、来源撤销、运行重跑或交接证据不完整时，核对记录，使用新 build 重新准入。此回执仅用于本地 Alpha 包，Play 和 Tag Release 单独办理。
+4. 验收 `/home/quinn/sealed-alpha/<versionCode>/package.zip` 和 `receipt.json`。原子发布前会重新打开 ZIP、验证其中 AAB 的全部载荷签名、证书指纹、包名、版本及 debuggable 标志。备份这两个文件到受控存储并核对回执中的包摘要，再清理该 run 的编译和交接目录。保护此唯一签名 VM 的持久磁盘。并发调用串行化，同一次 run 重试会复核已封存字节。输入损坏或签名中断时保留原交接。已占用的 build 不得跨 run 复用。准入过期、来源撤销、运行重跑或交接证据不完整时，核对记录，使用新 build 重新准入。此回执仅用于本地 Alpha 包，Play 和 Tag Release 单独办理。
 
 ### 独立 CI 签名 VM
 
@@ -75,6 +80,6 @@ Android 交付与公开发布实现经 fork 分支 PR 进入 `gcsagroup/aegis-br
 
 Android 交付从 `apps/browser/args/android-delivery-version.json` 读取三段式 `versionName` 和独立的 `versionCode`。当前测试版本是 `0.8.0` / `1`。版本代码必须在 1 到 2100000000 之间，并满足 Play 对该应用的升级顺序。历史四段式凭据继续要求版本代码末四位与版本第四段一致。
 
-英文说明见 [android-github-public-releases.md](android-github-public-releases.md)。
+Full 模式下，`distribute` 会在写入前读取测试轨道。对支持分阶段更新的轨道，传入合法的 `userFraction` 时，会保留现有已完成的发布，仅对本次上传的版本按比例分发。省略 `userFraction` 时，会完成分发，并在已完成的发布中保留现有 versionCode。若有其他版本的草稿或进行中的分发，需要先核对处理。
 
-Full 模式下，`distribute` 会在写入前读取测试轨道。传入合法的 `userFraction` 时，会保留现有已完成的发布，仅对本次上传的版本按比例分发。省略 `userFraction` 时，会完成分发，并在已完成的发布中保留现有 versionCode。若有其他版本的草稿或进行中的分发，需要先核对处理。
+英文说明见 [android-github-public-releases.md](android-github-public-releases.md)。

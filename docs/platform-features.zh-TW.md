@@ -8,10 +8,10 @@
 
 | 平台 | 原始碼接入 | 部分 | 未移植 | 系統 | 不適用 | 有執行紀錄 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| macOS | 69 | 6 | 0 | 0 | 5 | 64 |
-| Windows | 65 | 10 | 1 | 1 | 3 | 5 |
-| Android | 49 | 20 | 1 | 1 | 9 | 41 |
-| iOS | 16 | 41 | 4 | 8 | 11 | 58 |
+| macOS | 69 | 6 | 1 | 0 | 5 | 64 |
+| Windows | 65 | 10 | 2 | 1 | 3 | 5 |
+| Android | 50 | 20 | 1 | 1 | 9 | 41 |
+| iOS | 16 | 41 | 5 | 8 | 11 | 58 |
 
 執行紀錄包括舊版、模擬器、獨立元件及部分流程，可能包含失敗結果。此欄與實作狀態重疊，不能相加或作為通過率。
 
@@ -97,6 +97,7 @@
 | 78 | [圖片識別服務選擇與上傳確認](#item-ocr-service-choice) | 原始碼接入 | 原始碼接入 | 原始碼接入 | 原始碼接入 |
 | 79 | [外部模型接口格式](#item-model-provider-formats) | 原始碼接入 | 原始碼接入 | 原始碼接入 | 原始碼接入 |
 | 80 | [無痕窗口的服務與數據隔離](#item-private-profile-isolation) | 部分 | 部分 | 部分 | 部分 |
+| 81 | [Android Access Options 渠道准入](#item-android-access-options-admission) | 未移植 | 未移植 | 原始碼接入 | 未移植 |
 
 ## 四端實作與驗證
 
@@ -979,5 +980,16 @@
 | Windows | **部分** · 常規與無痕配置各自創建服務。仍需復驗無痕入口、憑據、指令碼和關閉後清理。 | [aegis_service_factory.cc](../apps/browser/overlay/chrome/browser/aegis/aegis_service_factory.cc) | 未登記執行紀錄 |
 | Android | **部分** · 412 模擬器中普通指令碼未注入無痕標籤。該項僅覆蓋指令碼，憑據、服務及關閉後清理須另驗。 | [0079-feat-aegis-isolate-primary-incognito-profiles.patch](../apps/browser/patches-android/0079-feat-aegis-isolate-primary-incognito-profiles.patch) | Android 模擬器證據 · [android-userjs-parity-2026-12-14.zh-CN.md](../docs/audit/android-userjs-parity-2026-12-14.zh-CN.md) · [feature-review-80-2026-12-14.zh-CN.md](../docs/audit/feature-review-80-2026-12-14.zh-CN.md) · [v11-platform-acceptance-2026-12-14.zh-CN.md](../docs/audit/v11-platform-acceptance-2026-12-14.zh-CN.md) |
 | iOS | **部分** · 一般和私密網頁資料分開。共用診斷隱藏存取目標和中繼地址，保留時間與事件類型，記錄尚未按視窗分開。 | [BrowserSettings.swift](../apps/ios/AegisApp/BrowserSettings.swift) · [AccessDiagnosticLog.swift](../apps/ios/AccessKit/AccessDiagnosticLog.swift) · [BrowserSession.swift](../apps/ios/BrowserKit/BrowserSession.swift) | iOS 模擬器證據 · [feature-review-80-2026-12-14.zh-CN.md](../docs/audit/feature-review-80-2026-12-14.zh-CN.md) · [v11-platform-acceptance-2026-12-14.zh-CN.md](../docs/audit/v11-platform-acceptance-2026-12-14.zh-CN.md) |
+
+<a id="item-android-access-options-admission"></a>
+
+### Android Access Options 渠道准入
+
+| `android-access-options-admission` | 四端實作與驗證 | 原始碼 | 驗收依據 |
+| --- | --- | --- | --- |
+| macOS | **未移植** · 此項追蹤 Android 一般 APK 的渠道准入。 | [0371-backflow-android-access-options-and-account.patch](../apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch) | 未登記執行紀錄 |
+| Windows | **未移植** · 此項追蹤 Android 一般 APK 的渠道准入。 | [0371-backflow-android-access-options-and-account.patch](../apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch) | 未登記執行紀錄 |
+| Android | **原始碼接入** · DEV 與內部 Alpha 原始碼接入唯讀入口。一般產品 APK 的選單與對話框拒絕仍待實機驗收。 | [0371-backflow-android-access-options-and-account.patch](../apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch) · [android-build-profile_test.sh](../apps/browser/scripts/android-build-profile_test.sh) | 未登記執行紀錄 |
+| iOS | **未移植** · 此項追蹤 Android 一般 APK 的渠道准入。 | [0371-backflow-android-access-options-and-account.patch](../apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch) | 未登記執行紀錄 |
 
 維護方式：修改 JSON 後執行 `node scripts/check-platform-features.mjs --write` 產生三語頁面，再執行 `node scripts/check-platform-features.mjs` 檢查。現有發行合同新增功能時，缺少任意一端的說明會使儲存庫檢查失敗。

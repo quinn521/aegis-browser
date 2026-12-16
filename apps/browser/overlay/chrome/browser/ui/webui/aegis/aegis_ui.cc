@@ -26,9 +26,7 @@
 #include "chrome/browser/ui/webui/aegis/aegis_capture_handler.h"
 #include "chrome/browser/ui/webui/aegis/aegis_file_handler.h"
 #include "chrome/browser/ui/webui/aegis/aegis_ui_handler.h"
-#if !BUILDFLAG(IS_ANDROID)
 #include "chrome/browser/ui/webui/aegis/link_account_handler.h"
-#endif
 #include "chrome/common/webui_url_constants.h"
 #include "chrome/grit/aegis_resources.h"
 #include "chrome/grit/aegis_resources_map.h"
@@ -732,8 +730,8 @@ AegisUI::AegisUI(content::WebUI* web_ui) : content::WebUIController(web_ui) {
   }
   web_ui->AddMessageHandler(std::make_unique<AegisFileHandler>());
   web_ui->AddMessageHandler(std::make_unique<AegisUIHandler>());
-#if !BUILDFLAG(IS_ANDROID)
   web_ui->AddMessageHandler(std::make_unique<LinkAccountHandler>());
+#if !BUILDFLAG(IS_ANDROID)
   web_ui->AddMessageHandler(std::make_unique<AegisGestureHandler>());
   web_ui->AddMessageHandler(std::make_unique<AegisEnhancementHandler>());
 #endif

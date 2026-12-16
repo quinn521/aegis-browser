@@ -17,6 +17,8 @@ class SchemefulSite;
 
 namespace aegis::access {
 
+inline constexpr char kInvalidStrictSiteBinding[] = "invalid-strict-site-binding";
+
 // 只读取普通 Profile 已保存的精确主机绑定。调用方传入浏览器确认的 URL。
 std::optional<std::string> StrictSiteProxyGroupForUrl(
     content::BrowserContext* context,

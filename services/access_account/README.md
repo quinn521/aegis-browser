@@ -536,3 +536,36 @@ python3 -m services.access_account.tests.wire.cutoff \
   --client /path/to/xray-stock --server /path/to/xray-quota \
   --receipt /path/to/new-cutoff-receipt.jsonl
 ```
+
+## TCP REALITY for iOS webpages
+
+The native login completion calls `AccessAccountSession.bind(accountID:token:)` with
+the issued account session. For this integration the simulator invokes the same
+callback with a mock login. To enable the ordinary-window route in a signed build,
+set `AEGIS_ACCOUNT_SERVICE_ORIGIN` to the account service's HTTPS origin and
+`AEGIS_ACCESS_ACCOUNT_TCP_ROUTES=YES`. The default is off.
+
+Initialize the optional table with `sqlite3 accounts.sqlite < services/access_account/tcp_routes.sql`.
+Provision the ordered links for the authenticated session hash, account and billing
+period in one transaction. `GET /v1/me/tcp-routes` uses the entitlement bearer token
+and responds with `accountId`, `periodId`, `issuedAt`, `expiresAt` (Unix milliseconds)
+and `nodes` (up to 128 ordered VLESS TCP REALITY Vision share links). Inactive
+entitlements and unavailable usage readings yield an empty list. Grants last at
+most 60 seconds and expire sooner at a session, plan or entitlement boundary.
+The iOS app validates the whole list, uses the first node, and retires its local
+CONNECT listener when that selection changes, expires, or the account signs out.
+
+The simulator fixture reads a private operator JSON file at runtime. Its version 1
+format has a top-level `schemaVersion` and a `nodes` array. Each share-link record
+has `protocol` and `shareURI`. Other protocols may be inventoried using their native
+`clientConfig`. Only compatible, distinct REALITY links enter the mock response.
+Pass `--node-file ~/Downloads/Aegis-Mock-Nodes.json` before the test command in
+`apps/ios/scripts/account-entitlement-fixture.py`. Add `--verify-web` to enable
+the WebKit HTTPS test on a reachable operator node. Keep the private input on the
+fixture host, outside the app bundle and source tree.
+
+### Follow-up
+
+- [ ] Verify the production identity provider callback and session-scoped node provisioning on a signed device.
+- [ ] Validate webpage UDP and HTTP/3 with a publicly trusted relay and no user-installed certificate.
+- [ ] Implement mixed routing with TCP over REALITY and webpage UDP over AmneziaWG.

@@ -1,0 +1,1493 @@
+From 879e976b06ee6508f09308a15718c8d15ae72b04 Mon Sep 17 00:00:00 2001
+From: Quinn <coderquinn@gmail.com>
+Date: Wed, 16 Dec 2026 00:48:48 +0800
+Subject: [PATCH] Limit Android site choices to one tenant and fence cold
+ retries
+
+---
+ .../PageInfoAegisAccelerationController.java  |   8 +-
+ ...foAegisAccelerationControllerUnitTest.java |  36 ++
+ .../access/access_account_node_source.cc      |  60 ++-
+ .../aegis/access/access_account_node_source.h |   6 +-
+ .../access_account_node_source_unittest.cc    |  68 ++-
+ .../access_network_context_transport.cc       |  76 +++-
+ .../access/access_network_context_transport.h |   6 +
+ .../access_website_acceleration_controller.cc | 126 ++++--
+ .../access_website_acceleration_controller.h  |   6 +
+ ...ebsite_acceleration_controller_unittest.cc | 416 +++++++++++++++++-
+ .../browser/chrome_content_browser_client.cc  |   3 +-
+ .../ui/webui/aegis/link_account_core.cc       |  17 +-
+ .../ui/webui/aegis/link_account_core.h        |   3 +
+ .../proxy_host_matching_rules.cc              |  59 +++
+ .../proxy_host_matching_rules.h               |   6 +
+ 15 files changed, 833 insertions(+), 63 deletions(-)
+
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationController.java b/chrome/android/java/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationController.java
+index 14bfa0bb0bec8637a1086c4910b88005cee5a080..aa5273ef5fbea7edc89d35d04183ef198472be27 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationController.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationController.java
+@@ -269,8 +269,8 @@ public class PageInfoAegisAccelerationController implements PageInfoSubpageContr
+     }
+ 
+     private static boolean isCurrentSiteBlocked(Snapshot snapshot) {
+-        return snapshot.hasTrustedSite
+-                && snapshot.siteAcceleratedEffectively
++        // Automatic rules can block registry hosts that cannot own site choices.
++        return snapshot.siteAcceleratedEffectively
+                 && snapshot.automaticFailClosed
+                 && !snapshot.isOffTheRecord
+                 && !snapshot.enterpriseProxyManaged
+@@ -339,7 +339,9 @@ public class PageInfoAegisAccelerationController implements PageInfoSubpageContr
+                 (group, checkedId) -> {
+                     if (mBindingSnapshot) return;
+                     Snapshot snapshot = mSnapshot;
+-                    if (snapshot == null || snapshot.isOffTheRecord) return;
++                    if (snapshot == null || snapshot.isOffTheRecord || !snapshot.hasTrustedSite) {
++                        return;
++                    }
+                     @SiteChoice int desired;
+                     if (checkedId == R.id.aegis_page_info_choice_use_service) {
+                         desired = SiteChoice.USE_SERVICE;
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationControllerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationControllerUnitTest.java
+index 292f6729657e49a4fc2817851ec50e149069b34f..732ed2dee4b6cb97c53a0061810d990b8a633b5a 100644
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationControllerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/page_info/PageInfoAegisAccelerationControllerUnitTest.java
+@@ -234,6 +234,42 @@ public class PageInfoAegisAccelerationControllerUnitTest {
+         assertEquals(View.GONE, switchManual.getVisibility());
+     }
+ 
++    @Test
++    public void testBlockedRegistryHostOffersOnlyModeRecovery() {
++        String blocked =
++                buildSnapshotJson(
++                        false, "", "auto", SiteChoice.FOLLOW_MODE, "signed_out",
++                        false, false, true, true, true);
++        String manual =
++                buildSnapshotJson(
++                        false, "", "manual", SiteChoice.FOLLOW_MODE, "signed_out",
++                        false, false, false, false, false);
++        when(mNativeMock.isAvailable(mWebContents)).thenReturn(true);
++        when(mNativeMock.getSnapshotJson(mWebContents)).thenReturn(blocked, manual);
++        var controller =
++                new PageInfoAegisAccelerationController(mMainController, mRowView, mWebContents);
++        View subpage = controller.createViewForSubpage(new FrameLayout(mContext));
++        TextView notice = subpage.findViewById(R.id.aegis_page_info_status_notice);
++        View recovery = subpage.findViewById(R.id.aegis_page_info_switch_manual);
++        View choices = subpage.findViewById(R.id.aegis_page_info_choice_container);
++        assertEquals(View.VISIBLE, notice.getVisibility());
++        assertEquals(
++                mContext.getColor(R.color.default_text_color_error), notice.getCurrentTextColor());
++        assertEquals(
++                mContext.getString(R.string.aegis_page_info_acceleration_status_unavailable),
++                notice.getText().toString());
++        assertEquals(View.VISIBLE, recovery.getVisibility());
++        assertEquals(View.GONE, choices.getVisibility());
++        // A hidden parent does not prevent programmatic radio changes.
++        RadioButton original = subpage.findViewById(R.id.aegis_page_info_choice_original);
++        original.setChecked(true);
++        verify(mNativeMock, never()).setSiteChoice(mWebContents, 1, SiteChoice.USE_ORIGINAL);
++        recovery.performClick();
++        verify(mNativeMock).switchToManual(mWebContents, 1);
++        assertEquals(View.GONE, recovery.getVisibility());
++        assertEquals(View.GONE, choices.getVisibility());
++    }
++
+     @Test
+     public void testIncognitoIsReadOnlyIsolatedAndNeverMutatesRegularProfile() {
+         String incognitoJson =
+diff --git a/chrome/browser/aegis/access/access_account_node_source.cc b/chrome/browser/aegis/access/access_account_node_source.cc
+index a81f5b42d7fb60141ca7cc9206cc908c38f453c3..9a0674c132404c7154ca880c1549e89debaf0716 100644
+--- a/chrome/browser/aegis/access/access_account_node_source.cc
++++ b/chrome/browser/aegis/access/access_account_node_source.cc
+@@ -454,7 +454,11 @@ void AccessAccountNodeSource::ReconcileAndroidSiteAndModeConfig(
+     bool enterprise_proxy_managed,
+     base::OnceCallback<void(bool)> completion) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+-  if (destroying_ || in_transition_) {
++  // Cold retry rollback in SettleAllWaiters may need to refresh the fence
++  // after removal. Never re-enter core teardown or start another attempt.
++  const bool refresh_retired_fence = in_transition_ && !completion && !core_ &&
++                                     !preparing_ && !scheduler_.active_node();
++  if (destroying_ || (in_transition_ && !refresh_retired_fence)) {
+     if (completion) {
+       // 账号正在撤销，尚未发布新路由，不能向站点回复已就绪。
+       std::move(completion).Run(false);
+@@ -474,6 +478,10 @@ void AccessAccountNodeSource::ReconcileAndroidSiteAndModeConfig(
+       AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
+           profile_);
+   continuous_demand_ = has_intent;
++  if (refresh_retired_fence) {
++    transport->ClearOrFenceAccountLoopbackWithAck(has_intent, base::DoNothing());
++    return;
++  }
+ 
+   if (!has_intent) {
+     if (core_ || lease_controller_ || preparing_ ||
+@@ -497,6 +505,14 @@ void AccessAccountNodeSource::ReconcileAndroidSiteAndModeConfig(
+   // During renewal the ready endpoint still names the old port until the
+   // standby registration is acknowledged and its core is activated.
+   if (renewal_published_to_network_ || (preparing_ && lease_controller_)) {
++    // Keep the registration ACK and the post-activation ACK independent
++    // of this interim update, even when the old core is still ready.
++    if (!transport->RefreshPendingAndroidAccountRules()) {
++      if (completion) {
++        std::move(completion).Run(false);
++      }
++      return;
++    }
+     android_config_republish_pending_ = true;
+     if (completion) {
+       android_republish_waiters_.push_back(std::move(completion));
+@@ -513,7 +529,19 @@ void AccessAccountNodeSource::ReconcileAndroidSiteAndModeConfig(
+       last_published_gcsa_rules_version_ = gcsa ? gcsa->version : std::string();
+       transport->PublishAccountLoopbackRegistrationWithAck(
+           *bound_owner_, ready->port, auth_header,
+-          completion ? std::move(completion) : base::DoNothing());
++          base::BindOnce(
++              [](base::WeakPtr<AccessAccountNodeSource> source,
++                 uint64_t attempt, base::OnceCallback<void(bool)> done,
++                 bool accepted) {
++                if (done) {
++                  const bool current =
++                      source && source->core_attempt_id_ == attempt &&
++                      source->CurrentReadyEndpoint().has_value();
++                  std::move(done).Run(accepted && current);
++                }
++              },
++              weak_factory_.GetWeakPtr(), core_attempt_id_,
++              std::move(completion)));
+       CleanseSecretString(auth_header);
+       return;
+     }
+@@ -537,7 +565,8 @@ void AccessAccountNodeSource::ReconcileAndroidSiteAndModeConfig(
+ }
+ 
+ void AccessAccountNodeSource::EnsureAndroidAccountRouteReady(
+-    base::OnceCallback<void(bool)> completion) {
++    base::OnceCallback<void(bool)> completion,
++    bool refresh_site_rules) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   auto* transport = AccessNetworkContextTransport::GetOrCreate(profile_);
+   const auto owner =
+@@ -550,9 +579,17 @@ void AccessAccountNodeSource::EnsureAndroidAccountRouteReady(
+     std::move(completion).Run(false);
+     return;
+   }
++  if (refresh_site_rules &&
++      (in_transition_ || !transport->HasDefaultPartitionClients() ||
++       !AccessNetworkContextTransport::ProfileHasPersistedAccountProtectionIntent(
++           profile_))) {
++    std::move(completion).Run(false);
++    return;
++  }
+   continuous_demand_ = true;
+   ReconcileLeaseAfterSuspendOrClockAdvance();
+-  if (CurrentReadyEndpoint().has_value()) {
++  if (CurrentReadyEndpoint().has_value() || renewal_published_to_network_ ||
++      (refresh_site_rules && preparing_ && lease_controller_)) {
+     ReconcileAndroidSiteAndModeConfig(/*enterprise_proxy_managed=*/false,
+                                       std::move(completion));
+     return;
+@@ -562,6 +599,10 @@ void AccessAccountNodeSource::EnsureAndroidAccountRouteReady(
+     android_republish_waiters_.push_back(std::move(completion));
+     return;
+   }
++  if (refresh_site_rules) {
++    // Install the fence before Prepare, which may complete synchronously.
++    transport->ClearOrFenceAccountLoopbackWithAck(true, base::DoNothing());
++  }
+   EnsureReadyForRequest(*owner, std::move(completion));
+ }
+ #endif
+@@ -891,8 +932,15 @@ void AccessAccountNodeSource::FenceAndRetireCurrentCore(
+   android_config_republish_pending_ = false;
+   auto republish_callbacks = std::move(android_republish_waiters_);
+   android_republish_waiters_.clear();
+-  for (auto& callback : republish_callbacks) {
+-    std::move(callback).Run(false);
++  {
++    // Retry rollback may change preferences synchronously. The removal below
++    // owns this core and will build its fence from the rolled-back choices.
++#if BUILDFLAG(IS_ANDROID)
++    base::AutoReset<bool> retiring_guard(&in_transition_, true);
++#endif
++    for (auto& callback : republish_callbacks) {
++      std::move(callback).Run(false);
++    }
+   }
+ 
+   auto verify_callbacks = std::move(verify_waiters_);
+diff --git a/chrome/browser/aegis/access/access_account_node_source.h b/chrome/browser/aegis/access/access_account_node_source.h
+index aa2550b82f2893342e2b322ce077f25b079d5bc2..8f3dcab84abe2a3f8b6b9aef5fed246eb5db29d0 100644
+--- a/chrome/browser/aegis/access/access_account_node_source.h
++++ b/chrome/browser/aegis/access/access_account_node_source.h
+@@ -144,8 +144,10 @@ class AccessAccountNodeSource
+ 
+   // Ensures the Android authenticated loopback core is prepared, registered
+   // with the latest profile preferences, and activated before completing
+-  // failed-navigation accelerated retry.
+-  void EnsureAndroidAccountRouteReady(base::OnceCallback<void(bool)> completion);
++  // failed-navigation accelerated retry. Set |refresh_site_rules| when the
++  // caller has just changed prefs without a separate reconciliation.
++  void EnsureAndroidAccountRouteReady(base::OnceCallback<void(bool)> completion,
++                                      bool refresh_site_rules = false);
+ #endif
+ 
+   bool HasAcknowledgedEndpoint(
+diff --git a/chrome/browser/aegis/access/access_account_node_source_unittest.cc b/chrome/browser/aegis/access/access_account_node_source_unittest.cc
+index c89b97d2dc2e90e0f85ad4086e9981df100512c0..14d444a4bf49dfbb05854a45b09ab8611aa02386 100644
+--- a/chrome/browser/aegis/access/access_account_node_source_unittest.cc
++++ b/chrome/browser/aegis/access/access_account_node_source_unittest.cc
+@@ -1565,20 +1565,47 @@ TEST_F(AccessAccountNodeSourceTest,
+   EXPECT_FALSE(staged_launched_[1]->activated);
+   EXPECT_FALSE(staged_launched_[0]->stopped);
+ 
+-  // A site choice made during cutover must wait for the standby core instead
+-  // of republishing the port that the upcoming ACK will retire.
++  // The ready snapshot still refers to core #1. A retry must refresh the
++  // already published standby registration without waiting for cutover.
++  const auto auth =
++      client.updates.front().config->connect_tunnel_headers.GetHeader(
++          net::HttpRequestHeaders::kProxyAuthorization);
++  ASSERT_TRUE(auth && !auth->empty());
+   base::ListValue changed_sites;
+-  changed_sites.Append("second.org");
++  changed_sites.Append("amazonaws.com");
++  changed_sites.Append("tenant.s3.amazonaws.com");
+   profile_->GetPrefs()->SetList(aegis::prefs::kWebsiteAcceleratedSites,
+                                 std::move(changed_sites));
+-  base::test::TestFuture<bool> reconcile_done;
+-  source_->ReconcileAndroidSiteAndModeConfig(
+-      /*enterprise_proxy_managed=*/false, reconcile_done.GetCallback());
++  base::test::TestFuture<bool> retry;
++  source_->EnsureAndroidAccountRouteReady(retry.GetCallback(),
++                                          /*refresh_site_rules=*/true);
+   environment_.RunUntilIdle();
+-  ASSERT_EQ(client.updates.size(), 1u);
+-  EXPECT_FALSE(reconcile_done.IsReady());
++  auto check_standby = [&] {
++    const auto& config = client.updates.back().config;
++    EXPECT_EQ(config->connect_tunnel_headers.GetHeader(
++                  net::HttpRequestHeaders::kProxyAuthorization),
++              auth);
++    net::ProxyInfo tenant;
++    config->rules.Apply(GURL("https://api.tenant.s3.amazonaws.com/"), &tenant);
++    ASSERT_FALSE(tenant.is_direct());
++    EXPECT_EQ(tenant.proxy_chain().First().GetPort(), staged_launched_[1]->port);
++    net::ProxyInfo other;
++    config->rules.Apply(GURL("https://other.s3.amazonaws.com/"), &other);
++    EXPECT_TRUE(other.is_direct());
++  };
++  ASSERT_EQ(client.updates.size(), 2u);
++  check_standby();
++  EXPECT_EQ(source_->active_port(), staged_launched_[0]->port);
++  EXPECT_FALSE(staged_launched_[1]->activated);
++  EXPECT_FALSE(retry.IsReady());
+ 
+-  // Single cutover ACK retires old core #1 and immediately activates core #2.
++  // The interim ACK cannot promote standby or settle retry.
++  auto interim = std::move(client.updates.back().callback);
++  client.updates.pop_back();
++  std::move(interim).Run();
++  environment_.RunUntilIdle();
++  EXPECT_FALSE(staged_launched_[1]->activated);
++  EXPECT_FALSE(retry.IsReady());
+   client.FlushNextAck();
+   environment_.RunUntilIdle();
+   EXPECT_TRUE(staged_launched_[0]->revoked_forwarding);
+@@ -1587,13 +1614,10 @@ TEST_F(AccessAccountNodeSourceTest,
+   EXPECT_TRUE(source_->is_ready());
+   EXPECT_EQ(source_->active_port(), staged_launched_[1]->port);
+   ASSERT_EQ(client.updates.size(), 1u);
+-  net::ProxyInfo new_site;
+-  client.updates.front().config->rules.Apply(GURL("https://second.org/"),
+-                                             &new_site);
+-  EXPECT_EQ(new_site.proxy_chain().First().GetPort(), staged_launched_[1]->port);
+-  EXPECT_FALSE(reconcile_done.IsReady());
++  check_standby();
++  EXPECT_FALSE(retry.IsReady());
+   client.FlushNextAck();
+-  EXPECT_TRUE(reconcile_done.Get());
++  EXPECT_TRUE(retry.Get());
+ }
+ 
+ TEST_F(
+@@ -1802,7 +1826,7 @@ TEST_F(AccessAccountNodeSourceTest,
+   EXPECT_TRUE(other_route.is_direct());
+ 
+   // While Stage 3b is still in flight, add a second site and trigger reconcile.
+-  // Must defer republish without fencing over the activating port.
++  // Refresh matching immediately without fencing over the activating port.
+   {
+     base::ListValue sites;
+     sites.Append("example.com");
+@@ -1813,7 +1837,12 @@ TEST_F(AccessAccountNodeSourceTest,
+   source_->ReconcileAndroidSiteAndModeConfig(
+       /*enterprise_proxy_managed=*/false, reconcile_done.GetCallback());
+   environment_.RunUntilIdle();
+-  EXPECT_EQ(client.updates.size(), 1u);
++  ASSERT_EQ(client.updates.size(), 2u);
++  net::ProxyInfo interim;
++  client.updates.back().config->rules.Apply(GURL("https://app.second.org/"),
++                                            &interim);
++  ASSERT_FALSE(interim.is_direct());
++  EXPECT_EQ(interim.proxy_chain().First().GetPort(), staged_launched_[0]->port);
+   EXPECT_FALSE(reconcile_done.IsReady());
+ 
+   // Flushing Stage 3a ACK activates the core and immediately triggers a single
+@@ -1824,6 +1853,11 @@ TEST_F(AccessAccountNodeSourceTest,
+   EXPECT_TRUE(staged_launched_[0]->activated);
+   EXPECT_FALSE(ready.IsReady());
+   EXPECT_FALSE(reconcile_done.IsReady());
++  ASSERT_EQ(client.updates.size(), 2u);
++  client.FlushNextAck();  // Interim rules only.
++  environment_.RunUntilIdle();
++  EXPECT_FALSE(ready.IsReady());
++  EXPECT_FALSE(reconcile_done.IsReady());
+   ASSERT_EQ(client.updates.size(), 1u);
+ 
+   net::ProxyInfo second_route;
+diff --git a/chrome/browser/aegis/access/access_network_context_transport.cc b/chrome/browser/aegis/access/access_network_context_transport.cc
+index 909e1ce16a5088c4a54dd62b56bb76edf0eea49a..32674b30cb7697f43c354e4197012da05b23a7ad 100644
+--- a/chrome/browser/aegis/access/access_network_context_transport.cc
++++ b/chrome/browser/aegis/access/access_network_context_transport.cc
+@@ -132,6 +132,11 @@ bool IsEnterpriseProxyManaged(const PrefService* prefs) {
+   return pref && pref->IsManaged();
+ }
+ 
++#if BUILDFLAG(IS_ANDROID)
++bool IsMandatoryDirectHost(std::string_view host, std::string_view portal_host);
++std::string PortalCanonicalHost();
++#endif
++
+ std::optional<std::string> CanonicalizeSiteHost(std::string_view raw) {
+   std::string_view trimmed = base::TrimWhitespaceASCII(raw, base::TRIM_ALL);
+   while (!trimmed.empty() && trimmed.back() == '.') {
+@@ -150,6 +155,20 @@ std::optional<std::string> CanonicalizeSiteHost(std::string_view raw) {
+   while (!canonical.empty() && canonical.back() == '.') {
+     canonical.pop_back();
+   }
++#if BUILDFLAG(IS_ANDROID)
++  // Legacy lists can contain mixed case and a trailing dot. Reject URL
++  // syntax (including default ports) before widening a host to its site.
++  if (canonical != base::ToLowerASCII(trimmed) ||
++      canonical.starts_with('.') || canonical.find("..") != std::string::npos ||
++      canonical.find('*') != std::string::npos ||
++      IsMandatoryDirectHost(canonical, PortalCanonicalHost())) {
++    return std::nullopt;
++  }
++  if (!url.HostIsIPAddress()) {
++    canonical = net::registry_controlled_domains::GetDomainAndRegistry(
++        canonical, net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
++  }
++#endif
+   return IsCanonicalExactHost(canonical)
+              ? std::optional<std::string>(std::move(canonical))
+              : std::nullopt;
+@@ -213,6 +232,15 @@ bool MatchesSiteOrSubdomain(std::string_view host,
+     if (host == domain ||
+         (host.size() > domain.size() + 1 && host.ends_with(domain) &&
+          host[host.size() - domain.size() - 1] == '.')) {
++#if BUILDFLAG(IS_ANDROID)
++      using net::registry_controlled_domains::GetDomainAndRegistry;
++      using net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES;
++      if (host != domain &&
++          GetDomainAndRegistry(host, INCLUDE_PRIVATE_REGISTRIES) !=
++              GetDomainAndRegistry(domain, INCLUDE_PRIVATE_REGISTRIES)) {
++        continue;
++      }
++#endif
+       return true;
+     }
+   }
+@@ -355,10 +383,17 @@ aegis_access::MergedAutomaticRules CompileAndroidAutomaticRulesFromPrefs(
+   return aegis_access::MergeAutomaticRuleSources(
+       effective_region, community_enabled,
+       aegis_access::BundledCommunityGeoSiteSnapshot(), gcsa_enabled, signed_in,
+-      gcsa ? &*gcsa : nullptr, original_sites, portal_host,
++      gcsa ? &*gcsa : nullptr,
++#if BUILDFLAG(IS_ANDROID)
++      // Preferences are applied separately. Catalog domains span registries.
++      {}, portal_host,
++#else
++      original_sites, portal_host,
++#endif
+       &IsRegistrableAutomaticDomain, extensions);
+ }
+ 
++#if !BUILDFLAG(IS_ANDROID)
+ void AddBypassDomainAndSubdomains(net::ProxyHostMatchingRules& rules,
+                                   const std::string& host) {
+   if (host.empty()) {
+@@ -370,6 +405,8 @@ void AddBypassDomainAndSubdomains(net::ProxyHostMatchingRules& rules,
+     rules.AddRuleFromString("*." + host + ".");
+   }
+ }
++#endif
++
+ // Append after the proxy rules: the last matching rule wins.
+ void AddAndroidDirectSiteExceptions(net::ProxyHostMatchingRules& rules,
+                                     const std::string& portal_host,
+@@ -383,7 +420,11 @@ void AddAndroidDirectSiteExceptions(net::ProxyHostMatchingRules& rules,
+   rules.AddAegisDirectSite("ip.gcsa.com");
+   rules.AddAegisDirectSite("ip.erjinyi.com");
+   for (const auto& host : original_sites) {
++#if BUILDFLAG(IS_ANDROID)
++    rules.AddAegisSitePreference(host, /*direct=*/true);
++#else
+     rules.AddAegisDirectSite(host);
++#endif
+   }
+ }
+ 
+@@ -952,7 +993,11 @@ AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
+     return nullptr;
+   }
+   for (const auto& site : manual_sites) {
++#if BUILDFLAG(IS_ANDROID)
++    config->rules.bypass_rules.AddAegisSitePreference(site, /*direct=*/false);
++#else
+     AddBypassDomainAndSubdomains(config->rules.bypass_rules, site);
++#endif
+   }
+   AddAndroidDirectSiteExceptions(config->rules.bypass_rules, portal_host,
+                                  original_sites);
+@@ -978,6 +1023,35 @@ AccessNetworkContextTransport::GetAndroidAutomaticRules(
+                                                portal_host);
+ }
+ 
++#if BUILDFLAG(IS_ANDROID)
++// static
++std::optional<std::string> AccessNetworkContextTransport::RestoredAndroidSite(
++    std::string_view raw) {
++  return CanonicalizeSiteHost(raw);
++}
++
++bool AccessNetworkContextTransport::RefreshPendingAndroidAccountRules() {
++  if (!android_account_config_managed_ || !HasDefaultPartitionClients()) {
++    return false;
++  }
++  auto& state = partitions_.at("<default>");
++  if (!state.account_config) {
++    return false;
++  }
++  // During cutover the published endpoint may already be the standby.
++  // Never recover credentials from the old core or replace a scrubbed port.
++  auto updated = BuildAndroidAccountProxyConfig(profile_, /*port=*/1, "");
++  if (!updated) {
++    return false;
++  }
++  state.account_config->rules.bypass_rules =
++      std::move(updated->rules.bypass_rules);
++  state.account_config->rules.reverse_bypass = updated->rules.reverse_bypass;
++  Broadcast(state);
++  return true;
++}
++#endif
++
+ bool AccessNetworkContextTransport::IsAndroidAccountConfigManaged() const {
+   return android_account_config_managed_;
+ }
+diff --git a/chrome/browser/aegis/access/access_network_context_transport.h b/chrome/browser/aegis/access/access_network_context_transport.h
+index 91abf3a6fc5649b6ee4b6976f08d8c3642da9ffa..9ed93430e4aafdbbf5878a9baed631ea8e4c66e1 100644
+--- a/chrome/browser/aegis/access/access_network_context_transport.h
++++ b/chrome/browser/aegis/access/access_network_context_transport.h
+@@ -115,6 +115,12 @@ class AccessNetworkContextTransport
+       base::RepeatingCallback<aegis_access::MergedAutomaticRules()> compiler);
+   bool IsAndroidAccountConfigManaged() const;
+   void EnsureAndroidAccountFenceIfNeeded();
++#if BUILDFLAG(IS_ANDROID)
++  static std::optional<std::string> RestoredAndroidSite(
++      std::string_view raw);
++  // Refresh only the match rules. Registration and activation own their ACKs.
++  bool RefreshPendingAndroidAccountRules();
++#endif
+ #endif
+ 
+   // Returns the trusted runtime owner key for the partition. The Profile token
+diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.cc b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
+index 5ddfb74c5a4ef9d61bad4fec2b772d8068d914f1..32b1d269a0cb5f064113300d775d10bdf191fa2f 100644
+--- a/chrome/browser/aegis/access/access_website_acceleration_controller.cc
++++ b/chrome/browser/aegis/access/access_website_acceleration_controller.cc
+@@ -95,6 +95,22 @@ std::string PortalCanonicalHost() {
+                          : std::string(portal.host());
+ }
+ 
++AccessSiteHostResult CanonicalChoiceHost(const AccessSiteHost& host) {
++  auto site = CanonicalWebsiteHost(host);
++#if BUILDFLAG(IS_ANDROID)
++  // SchemefulSite falls back to the host for registry-only names. Such
++  // names cannot own a choice inherited by all their tenants.
++  if (site.host && !GURL("https://" + site.host->value).HostIsIPAddress() &&
++      net::registry_controlled_domains::GetDomainAndRegistry(
++          site.host->value,
++          net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES)
++          .empty()) {
++    return {.status = AccessSiteHostStatus::kNotCanonical};
++  }
++#endif
++  return site;
++}
++
+ bool IsRegistrableAutomaticDomain(std::string_view host) {
+   return aegis_access::IsSyntacticallyValidAutomaticRuleDomain(host) &&
+          !net::registry_controlled_domains::GetDomainAndRegistry(
+@@ -458,10 +474,13 @@ void AccessWebsiteAccelerationController::OnNodeSourceStateChanged(
+     bool purge_account_state) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   if (purge_account_state) {
+-    PurgeAccountSiteOverrides();
+ #if BUILDFLAG(IS_ANDROID)
++    // An ACK already dispatched to the client can outlive the account.
++    ++partition_publication_id_;
++    partition_reconcile_in_flight_ = false;
+     pending_route_ready_reload_ = false;
+ #endif
++    PurgeAccountSiteOverrides();
+   }
+ #if BUILDFLAG(IS_ANDROID)
+   const auto* source = AccessAccountNodeSource::Get(profile_);
+@@ -1589,7 +1608,12 @@ AccessWebsiteAccelerationController::CompileAutomaticRules() const {
+   return aegis_access::MergeAutomaticRuleSources(
+       EffectiveNetworkRegion(), IsCommunityRulesEnabled(), community_snapshot_,
+       IsGcsaRulesEnabled(), signed_in, gcsa ? &*gcsa : nullptr,
++#if BUILDFLAG(IS_ANDROID)
++      // Preferences are applied separately. Catalog domains span registries.
++      {}, PortalCanonicalHost(),
++#else
+       ReadOriginalConnectionSiteSet(), PortalCanonicalHost(),
++#endif
+       &IsRegistrableAutomaticDomain, extensions);
+ }
+ 
+@@ -1672,12 +1696,19 @@ AccessWebsiteAccelerationController::ReadOriginalConnectionSiteSet() const {
+     if (!item.is_string()) {
+       continue;
+     }
++#if BUILDFLAG(IS_ANDROID)
++    if (auto site = AccessNetworkContextTransport::RestoredAndroidSite(
++            item.GetString())) {
++      sites.insert(std::move(*site));
++    }
++#else
+     const auto host = MakeAccessSiteHost(item.GetString());
+     const auto website =
+-        host.host ? CanonicalWebsiteHost(*host.host).host : std::nullopt;
++        host.host ? CanonicalChoiceHost(*host.host).host : std::nullopt;
+     if (website) {
+       sites.insert(website->value);
+     }
++#endif
+   }
+   return sites;
+ }
+@@ -1718,11 +1749,9 @@ AccessWebsiteAccelerationController::ReadAcceleratedSiteSet() const {
+     if (!item.is_string()) {
+       continue;
+     }
+-    const auto host = MakeAccessSiteHost(item.GetString());
+-    const auto website =
+-        host.host ? CanonicalWebsiteHost(*host.host).host : std::nullopt;
+-    if (website) {
+-      sites.insert(website->value);
++    if (auto site = AccessNetworkContextTransport::RestoredAndroidSite(
++            item.GetString())) {
++      sites.insert(std::move(*site));
+     }
+   }
+   return sites;
+@@ -1754,7 +1783,7 @@ AccessWebsiteAccelerationController::AcceleratedSites() const {
+ 
+ bool AccessWebsiteAccelerationController::IsAcceleratedSite(
+     const AccessSiteHost& requested_host) const {
+-  const auto website = CanonicalWebsiteHost(requested_host);
++  const auto website = CanonicalChoiceHost(requested_host);
+   if (!website.host) {
+     return false;
+   }
+@@ -1776,7 +1805,7 @@ void AccessWebsiteAccelerationController::RequestFailedNavigationProxy(
+   }
+   const auto resolved = ResolveTrustedNavigationHost(original_url);
+   const auto website =
+-      resolved.host ? CanonicalWebsiteHost(*resolved.host).host : std::nullopt;
++      resolved.host ? CanonicalChoiceHost(*resolved.host).host : std::nullopt;
+   if (!website || IsMandatoryBypassHost(website->value)) {
+     std::move(completion).Run(false);
+     return;
+@@ -1792,20 +1821,42 @@ void AccessWebsiteAccelerationController::RequestFailedNavigationProxy(
+     std::move(completion).Run(false);
+     return;
+   }
++  const auto weak = weak_factory_.GetWeakPtr();
++  const auto owns_retry = [&] {
++    if (!weak) {
++      return false;
++    }
++    const auto it = pending_site_retries_.find(website->value);
++    return it != pending_site_retries_.end() && it->second == retry_id;
++  };
+   const auto previous_choice = GetSiteChoice(*website);
+   auto original_sites = ReadOriginalConnectionSiteSet();
+   if (original_sites.erase(website->value) > 0) {
+     SaveRegularOriginalConnectionSites(original_sites);
++    if (!owns_retry()) {
++      std::move(completion).Run(false);
++      return;
++    }
+   }
+   auto accelerated_sites = ReadAcceleratedSiteSet();
+   if (accelerated_sites.insert(website->value).second) {
+     SaveRegularAcceleratedSites(accelerated_sites);
+   }
+-  NotifyStateObservers();
+-  source->EnsureAndroidAccountRouteReady(base::BindOnce(
+-      &AccessWebsiteAccelerationController::OnFailedNavigationRetrySettled,
+-      weak_factory_.GetWeakPtr(), *website, retry_id, previous_choice,
+-      std::move(completion)));
++  if (!owns_retry()) {
++    std::move(completion).Run(false);
++    return;
++  }
++  // Publish before notifying observers, including during standby cutover.
++  // The readiness callback may settle or replace this retry synchronously.
++  source->EnsureAndroidAccountRouteReady(
++      base::BindOnce(
++          &AccessWebsiteAccelerationController::OnFailedNavigationRetrySettled,
++          weak_factory_.GetWeakPtr(), *website, retry_id, previous_choice,
++          std::move(completion)),
++      /*refresh_site_rules=*/true);
++  if (owns_retry()) {
++    NotifyStateObservers();
++  }
+ }
+ 
+ void AccessWebsiteAccelerationController::OnFailedNavigationRetrySettled(
+@@ -1821,6 +1872,12 @@ void AccessWebsiteAccelerationController::OnFailedNavigationRetrySettled(
+     return;
+   }
+   pending_site_retries_.erase(pending);
++  // Account retirement clears prefs before draining registration waiters.
++  // Never restore an exception belonging to the purged account.
++  if (!IsAcceleratedSite(host)) {
++    std::move(completion).Run(false);
++    return;
++  }
+   if (ready) {
+     ++state_revision_;
+     NotifyStateObservers();
+@@ -1843,8 +1900,11 @@ void AccessWebsiteAccelerationController::OnFailedNavigationRetrySettled(
+   SaveRegularAcceleratedSites(accelerated_sites);
+   SaveRegularOriginalConnectionSites(original_sites);
+   ++state_revision_;
++  // Rollback must not supersede a pending mode publication or its reload.
++  if (auto* source = AccessAccountNodeSource::Get(profile_)) {
++    source->ReconcileAndroidSiteAndModeConfig(IsEnterpriseProxyManaged());
++  }
+   NotifyStateObservers();
+-  ReconcilePartitionRoute(/*reload_tabs_after_ack=*/false);
+   std::move(completion).Run(false);
+ }
+ 
+@@ -1864,7 +1924,7 @@ AccessWebsiteAccelerationController::OriginalConnectionSites() const {
+ 
+ bool AccessWebsiteAccelerationController::IsOriginalConnectionSite(
+     const AccessSiteHost& requested_host) const {
+-  const auto website = CanonicalWebsiteHost(requested_host);
++  const auto website = CanonicalChoiceHost(requested_host);
+   if (!website.host) {
+     return false;
+   }
+@@ -1879,7 +1939,7 @@ AccessWebsiteAccelerationController::GetSiteChoice(
+     return aegis_access::WebsiteSiteRouteChoice::kFollowMode;
+   }
+ #endif
+-  const auto website = CanonicalWebsiteHost(requested_host);
++  const auto website = CanonicalChoiceHost(requested_host);
+   if (!website.host) {
+     return aegis_access::WebsiteSiteRouteChoice::kFollowMode;
+   }
+@@ -1905,7 +1965,7 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
+     aegis_access::WebsiteSiteRouteChoice choice,
+     base::OnceClosure on_settled) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+-  const auto website = CanonicalWebsiteHost(requested_host);
++  const auto website = CanonicalChoiceHost(requested_host);
+   if (!website.host) {
+     return false;
+   }
+@@ -1958,8 +2018,8 @@ bool AccessWebsiteAccelerationController::SetSiteChoice(
+       (choice == aegis_access::WebsiteSiteRouteChoice::kFollowMode &&
+        EffectiveMode() == aegis_access::WebsiteAccelerationMode::kAutomatic &&
+        aegis_access::EvaluateAutomaticHostRoute(
+-           requested_host.value, PortalCanonicalHost(), original_sites,
+-           CompileAutomaticRules()) ==
++           requested_host.value, PortalCanonicalHost(),
++           /*original_connection_sites=*/{}, CompileAutomaticRules()) ==
+            aegis_access::AutomaticHostRouteDecision::kProxyRule);
+   // 代理准备期间用户可能切换站点策略或退出账号。只允许最初选定
+   // 的普通站点在当前路由有效时重载，原导航身份由标签助手再核对。
+@@ -2240,7 +2300,12 @@ void AccessWebsiteAccelerationController::OnPartitionConfigPublished(
+     NotifyStateObservers();
+     bool should_reload = accepted && reload_tabs_after_ack;
+ #if BUILDFLAG(IS_ANDROID)
+-    if (accepted && (should_reload || pending_route_ready_reload_)) {
++    // An observer may have signed out or published a newer mode.
++    if (publication_id != partition_publication_id_) {
++      should_reload = false;
++    } else if (!accepted) {
++      pending_route_ready_reload_ = false;
++    } else if (should_reload || pending_route_ready_reload_) {
+       const auto* source = AccessAccountNodeSource::Get(profile_);
+       pending_route_ready_reload_ =
+           has_active_partition_config_ &&
+@@ -2297,6 +2362,7 @@ void AccessWebsiteAccelerationController::ReloadSafeTabsAfterModeChange() {
+                    /*check_for_repost=*/true);
+   };
+ #if BUILDFLAG(IS_ANDROID)
++  ++mode_reload_count_for_testing_;
+   for (TabModel* model : TabModelList::models()) {
+     if (!model || model->GetProfile() != profile_ || model->IsOffTheRecord() ||
+         model->GetTabModelType() == TabModel::TabModelType::kArchived ||
+@@ -2423,9 +2489,12 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
+   const auto website =
+       resolved.host ? CanonicalWebsiteHost(*resolved.host).host : std::nullopt;
+   if (website) {
+-    snap.has_trusted_site = true;
+-    snap.website_host = *website;
+-    snap.site_choice = GetSiteChoice(*website);
++    // Catalog routes and mandatory bypass also apply to registry-only hosts.
++    if (CanonicalChoiceHost(*website).host) {
++      snap.has_trusted_site = true;
++      snap.website_host = *website;
++      snap.site_choice = GetSiteChoice(*website);
++    }
+     snap.mandatory_global_bypass =
+         IsMandatoryBypassHost(committed_url.host()) ||
+         IsMandatoryBypassHost(website->value);
+@@ -2433,7 +2502,14 @@ AccessWebsiteAccelerationController::SnapshotForCommittedUrl(
+         aegis_access::WebsiteAccelerationMode::kAutomatic) {
+       snap.automatic_site_decision = aegis_access::EvaluateAutomaticHostRoute(
+           committed_url.host(), PortalCanonicalHost(),
+-          ReadOriginalConnectionSiteSet(), compiled);
++#if BUILDFLAG(IS_ANDROID)
++          snap.site_choice == aegis_access::WebsiteSiteRouteChoice::kUseOriginal
++              ? std::set<std::string>{snap.website_host.value}
++              : std::set<std::string>{},
++#else
++          ReadOriginalConnectionSiteSet(),
++#endif
++          compiled);
+     }
+     snap.site_accelerated_effectively =
+         !snap.is_off_the_record && !snap.enterprise_proxy_managed &&
+diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller.h b/chrome/browser/aegis/access/access_website_acceleration_controller.h
+index d080bafcc267c6178e7e022204f0167d4925853e..5e29443c79991a993363b90f51c5ffb61fe1ca43 100644
+--- a/chrome/browser/aegis/access/access_website_acceleration_controller.h
++++ b/chrome/browser/aegis/access/access_website_acceleration_controller.h
+@@ -207,6 +207,11 @@ class AccessWebsiteAccelerationController
+   base::DictValue HandleWebUiAction(const base::DictValue& input);
+   base::DictValue BuildWebUiState() const;
+ 
++#if BUILDFLAG(IS_ANDROID)
++  uint64_t mode_reload_count_for_testing() const {
++    return mode_reload_count_for_testing_;
++  }
++#endif
+   void SetEnterpriseProxyManagedForTesting(std::optional<bool> managed_override);
+   void SetDevAlphaExtensionsAllowedForTesting(
+       std::optional<bool> allowed_override);
+@@ -315,6 +320,7 @@ class AccessWebsiteAccelerationController
+ #if BUILDFLAG(IS_ANDROID)
+   bool partition_reconcile_in_flight_ = false;
+   bool pending_route_ready_reload_ = false;
++  uint64_t mode_reload_count_for_testing_ = 0;
+   std::map<std::string, uint64_t> pending_site_retries_;
+ #endif
+   bool has_active_partition_config_ = false;
+diff --git a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
+index 0cb0267313235623568954b060ca94adc6ed101d..69291329c81501fbdb73d9fd02d647114ebe9cdd 100644
+--- a/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
++++ b/chrome/browser/aegis/access/access_website_acceleration_controller_unittest.cc
+@@ -11,6 +11,7 @@
+ #include "base/json/json_writer.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/test/test_future.h"
++#include "base/values.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/aegis/access/access_account_node_source.h"
+ #include "chrome/browser/aegis/access/access_build_channel.h"
+@@ -63,10 +64,25 @@ class FakeGlobalCoreAdapter final
+     : public AccessAccountNodeSource::CoreAdapter {
+  public:
+   explicit FakeGlobalCoreAdapter(uint16_t port) : port_(port) {}
++#if BUILDFLAG(IS_ANDROID)
++  FakeGlobalCoreAdapter(uint16_t port, base::OnceClosure* resume)
++      : port_(port), resume_(resume) {}
++#endif
+   ~FakeGlobalCoreAdapter() override = default;
+ 
+   void Prepare(
+       base::OnceCallback<void(AccessLocalCoreReady)> completion) override {
++#if BUILDFLAG(IS_ANDROID)
++    if (resume_) {
++      *resume_ = base::BindOnce(
++          [](uint16_t port, base::OnceCallback<void(AccessLocalCoreReady)> cb) {
++            FakeGlobalCoreAdapter(port).Prepare(std::move(cb));
++          },
++          port_, std::move(completion));
++      resume_ = nullptr;
++      return;
++    }
++#endif
+     std::move(completion)
+         .Run({.ready = true,
+               .port = port_,
+@@ -101,6 +117,9 @@ class FakeGlobalCoreAdapter final
+ 
+  private:
+   uint16_t port_ = 0;
++#if BUILDFLAG(IS_ANDROID)
++  raw_ptr<base::OnceClosure> resume_ = nullptr;
++#endif
+   base::RepeatingCallback<void(std::string)> stopped_;
+ };
+ 
+@@ -117,6 +136,11 @@ class AutoAckCustomProxyConfigClient final
+       OnCustomProxyConfigUpdatedCallback callback) override {
+     last_config_ = std::move(proxy_config);
+     ++update_count_;
++    if (delay_next_ack_) {
++      delay_next_ack_ = false;
++      delayed_ack_ = std::move(callback);
++      return;
++    }
+     std::move(callback).Run();
+   }
+ 
+@@ -130,11 +154,15 @@ class AutoAckCustomProxyConfigClient final
+     return last_config_;
+   }
+   size_t update_count() const { return update_count_; }
++  void DelayNextAck() { delay_next_ack_ = true; }
++  base::OnceClosure TakeDelayedAck() { return std::move(delayed_ack_); }
+ 
+  private:
+   mojo::Receiver<network::mojom::CustomProxyConfigClient> receiver_;
+   network::mojom::CustomProxyConfigPtr last_config_;
+   size_t update_count_ = 0;
++  bool delay_next_ack_ = false;
++  base::OnceClosure delayed_ack_;
+ };
+ #endif
+ 
+@@ -806,6 +834,328 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
+       controller_->IsOriginalConnectionSite(AccessSiteHost{"otr-site.example"}));
+ }
+ 
++TEST_F(AccessWebsiteAccelerationControllerTest,
++       AndroidRegistrySuffixCannotOwnRoutesOrDirectExceptions) {
++  using Choice = aegis_access::WebsiteSiteRouteChoice;
++  aegis::link::SetAccountCoreSessionForTesting(profile_.get(), "acct-suffix");
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "acct-suffix",
++       .generation = 1,
++       .loading = false,
++       .failed = false,
++       .nodes = {MakeNode("hk01", "hk1.example.com")}});
++  environment_.RunUntilIdle();
++
++  base::ListValue invalid;
++  for (const std::string suffix : {"co.uk", "github.io"}) {
++    invalid.Append(suffix);
++    EXPECT_FALSE(controller_->SetSiteChoice(AccessSiteHost{suffix},
++                                            Choice::kUseService));
++    EXPECT_FALSE(controller_->SetSiteChoice(AccessSiteHost{suffix},
++                                            Choice::kUseOriginal));
++    base::test::TestFuture<bool> retry;
++    controller_->RequestFailedNavigationProxy(GURL("https://" + suffix + "/"),
++                                               retry.GetCallback());
++    EXPECT_FALSE(retry.Get());
++  }
++  auto* prefs = profile_->GetPrefs();
++  prefs->SetList(aegis::prefs::kWebsiteAcceleratedSites, invalid.Clone());
++  EXPECT_TRUE(controller_->AcceleratedSites().empty());
++  EXPECT_FALSE(AccessNetworkContextTransport::
++                   ProfileHasPersistedAccountProtectionIntent(profile_.get()));
++
++  auto sites = invalid.Clone();
++  sites.Append("one.github.io");
++  sites.Append("one.co.uk");
++  sites.Append("8.8.8.8");
++  prefs->SetList(aegis::prefs::kWebsiteAcceleratedSites, std::move(sites));
++  auto config = AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
++      profile_.get(), 1, "");
++  ASSERT_TRUE(config);
++  auto proxied = [&](const char* url) {
++    net::ProxyInfo route;
++    config->rules.Apply(GURL(url), &route);
++    return !route.is_direct();
++  };
++  EXPECT_TRUE(proxied("https://sub.one.github.io/"));
++  EXPECT_TRUE(proxied("https://one.co.uk/"));
++  EXPECT_FALSE(proxied("https://two.github.io/"));
++  EXPECT_FALSE(proxied("https://two.co.uk/"));
++  EXPECT_TRUE(proxied("https://8.8.8.8/"));
++  EXPECT_FALSE(proxied("https://8.8.4.4/"));
++
++  // Invalid direct exceptions must not suppress valid tenant routes.
++  prefs->SetList(aegis::prefs::kWebsiteOriginalConnectionSites,
++                 std::move(invalid));
++  EXPECT_TRUE(controller_->OriginalConnectionSites().empty());
++  config = AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
++      profile_.get(), 1, "");
++  ASSERT_TRUE(config);
++  EXPECT_TRUE(proxied("https://sub.one.github.io/"));
++  EXPECT_TRUE(proxied("https://one.co.uk/"));
++}
++
++TEST_F(AccessWebsiteAccelerationControllerTest,
++       AndroidRestoredSubdomainsMatchPageInfoAndNetworkRules) {
++  using Choice = aegis_access::WebsiteSiteRouteChoice;
++  auto* prefs = profile_->GetPrefs();
++  base::ListValue accelerated;
++  accelerated.Append("WWW.TENANT.S3.AMAZONAWS.COM.");
++  accelerated.Append("ip.erjinyi.com");
++  accelerated.Append("bad.example:443");
++  accelerated.Append("https://unsafe.example/");
++  prefs->SetList(aegis::prefs::kWebsiteAcceleratedSites, std::move(accelerated));
++  EXPECT_EQ(controller_->AcceleratedSites(),
++            std::vector<std::string>{"tenant.s3.amazonaws.com"});
++  EXPECT_EQ(controller_->GetSiteChoice(AccessSiteHost{"tenant.s3.amazonaws.com"}),
++            Choice::kUseService);
++  auto config = AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
++      profile_.get(), 1, "");
++  ASSERT_TRUE(config);
++  auto proxied = [&](const char* url) {
++    net::ProxyInfo route;
++    config->rules.Apply(GURL(url), &route);
++    return !route.is_direct();
++  };
++  EXPECT_TRUE(proxied("https://tenant.s3.amazonaws.com/"));
++  EXPECT_TRUE(proxied("https://api.tenant.s3.amazonaws.com/"));
++  EXPECT_FALSE(proxied("https://other.s3.amazonaws.com/"));
++  EXPECT_FALSE(proxied("https://ip.erjinyi.com/"));
++  EXPECT_FALSE(proxied("https://erjinyi.com/"));
++
++  ASSERT_TRUE(controller_->SetRegionPreference(
++      aegis_access::NetworkRegionSource::kManual,
++      aegis_access::NetworkRegion::kMainlandChina));
++  ASSERT_TRUE(
++      controller_->SetMode(aegis_access::WebsiteAccelerationMode::kAutomatic));
++  config = AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
++      profile_.get(), 1, "");
++  ASSERT_TRUE(config);
++  ASSERT_TRUE(proxied("https://github.com/"));
++  base::ListValue direct;
++  direct.Append("www.github.com");
++  prefs->SetList(aegis::prefs::kWebsiteOriginalConnectionSites,
++                 std::move(direct));
++  EXPECT_EQ(controller_->GetSiteChoice(AccessSiteHost{"github.com"}),
++            Choice::kUseOriginal);
++  config = AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
++      profile_.get(), 1, "");
++  ASSERT_TRUE(config);
++  EXPECT_FALSE(proxied("https://github.com/"));
++  EXPECT_FALSE(proxied("https://gist.github.com/"));
++  EXPECT_FALSE(proxied(AEGIS_LINK_PORTAL_ORIGIN));
++  EXPECT_FALSE(proxied("https://ip.gcsa.com/"));
++}
++
++TEST_F(AccessWebsiteAccelerationControllerTest,
++       AndroidPreferencesStayWithinPrivateRegistryAfterRoundTrip) {
++  aegis::link::SetAccountCoreSessionForTesting(profile_.get(), "acct-nested");
++  auto* prefs = profile_->GetPrefs();
++  auto set_sites = [&](const char* accelerated, const char* direct) {
++    base::ListValue sites;
++    sites.Append(accelerated);
++    prefs->SetList(aegis::prefs::kWebsiteAcceleratedSites, std::move(sites));
++    base::ListValue exceptions;
++    exceptions.Append(direct);
++    prefs->SetList(aegis::prefs::kWebsiteOriginalConnectionSites,
++                   std::move(exceptions));
++  };
++  auto check = [&](bool parent_proxy, bool tenant_proxy, bool other_proxy) {
++    auto config = AccessNetworkContextTransport::BuildAndroidAccountProxyConfig(
++        profile_.get(), 1, "");
++    ASSERT_TRUE(config);
++    auto& rules = config->rules.bypass_rules;
++    const std::string serialized = rules.ToString();
++    rules.ParseFromString(serialized);
++    EXPECT_EQ(serialized, rules.ToString());
++    auto proxied = [&](const char* url) {
++      net::ProxyInfo route;
++      config->rules.Apply(GURL(url), &route);
++      return !route.is_direct();
++    };
++    EXPECT_EQ(parent_proxy, proxied("https://www.amazonaws.com./"));
++    EXPECT_EQ(tenant_proxy, proxied("https://sub.tenant.s3.amazonaws.com/"));
++    EXPECT_EQ(other_proxy, proxied("https://other.s3.amazonaws.com/"));
++  };
++  set_sites("amazonaws.com", "s3.amazonaws.com");
++  check(true, false, false);
++  set_sites("tenant.s3.amazonaws.com", "amazonaws.com");
++  check(false, true, false);
++
++  // The catalog still covers the entire domain. A parent preference must
++  // override it only for that site, including after string deserialization.
++  const std::string body = "+amazonaws.com\n";
++  const auto sha = base::HexEncodeLower(crypto::hash::Sha256(body));
++  auto gcsa = aegis_access::ParseAndVerifyGcsaPortalRules(
++      "v1-" + sha, body, sha, "2026-12-08T01:00:00Z");
++  ASSERT_TRUE(gcsa.has_value());
++  aegis::link::SetAccountGcsaRulesForTesting(profile_.get(), *gcsa);
++  prefs->ClearPref(aegis::prefs::kWebsiteAcceleratedSites);
++  ASSERT_TRUE(controller_->SetRegionPreference(
++      aegis_access::NetworkRegionSource::kManual,
++      aegis_access::NetworkRegion::kMainlandChina));
++  ASSERT_TRUE(
++      controller_->SetMode(aegis_access::WebsiteAccelerationMode::kAutomatic));
++  check(false, true, true);
++  const auto tenant = controller_->SnapshotForCommittedUrl(
++      GURL("https://sub.tenant.s3.amazonaws.com/"));
++  EXPECT_EQ(tenant.automatic_site_decision,
++            aegis_access::AutomaticHostRouteDecision::kProxyRule);
++  EXPECT_TRUE(tenant.site_accelerated_effectively);
++  const auto parent =
++      controller_->SnapshotForCommittedUrl(GURL("https://www.amazonaws.com/"));
++  EXPECT_EQ(parent.automatic_site_decision,
++            aegis_access::AutomaticHostRouteDecision::kDirectPerSiteOriginal);
++  EXPECT_FALSE(parent.site_accelerated_effectively);
++}
++
++TEST_F(AccessWebsiteAccelerationControllerTest,
++       AndroidAutomaticStatusIndependentOfChoiceEligibility) {
++  ASSERT_TRUE(controller_->SetRegionPreference(
++      aegis_access::NetworkRegionSource::kManual,
++      aegis_access::NetworkRegion::kMainlandChina));
++  ASSERT_TRUE(
++      controller_->SetMode(aegis_access::WebsiteAccelerationMode::kAutomatic));
++  const auto github =
++      controller_->SnapshotForCommittedUrl(GURL("https://github.io/"));
++  EXPECT_FALSE(github.has_trusted_site);
++  EXPECT_EQ(github.account_service_status, "signed_out");
++  EXPECT_TRUE(github.automatic_fail_closed);
++  EXPECT_TRUE(github.offer_switch_to_manual);
++  EXPECT_FALSE(github.mandatory_global_bypass);
++  EXPECT_TRUE(github.site_accelerated_effectively);
++  EXPECT_EQ(github.automatic_site_decision,
++            aegis_access::AutomaticHostRouteDecision::kProxyRule);
++  const auto local =
++      controller_->SnapshotForCommittedUrl(GURL("http://intranet/"));
++  EXPECT_FALSE(local.has_trusted_site);
++  EXPECT_TRUE(local.mandatory_global_bypass);
++  EXPECT_FALSE(local.site_accelerated_effectively);
++}
++
++TEST_F(AccessWebsiteAccelerationControllerTest,
++       AndroidSignOutInvalidatesDelayedModeAck) {
++  ASSERT_TRUE(proxy_config_client_);
++  aegis::link::SetAccountCoreSessionForTesting(profile_.get(), "acct-late");
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "acct-late",
++       .generation = 1,
++       .nodes = {MakeNode("hk01", "hk1.example.com")}});
++  ASSERT_TRUE(controller_->SetRegionPreference(
++      aegis_access::NetworkRegionSource::kManual,
++      aegis_access::NetworkRegion::kMainlandChina));
++  environment_.RunUntilIdle();
++
++  proxy_config_client_->DelayNextAck();
++  ASSERT_TRUE(
++      controller_->SetMode(aegis_access::WebsiteAccelerationMode::kAutomatic));
++  environment_.RunUntilIdle();
++  auto ack = proxy_config_client_->TakeDelayedAck();
++  ASSERT_TRUE(ack);
++  const auto reloads = controller_->mode_reload_count_for_testing();
++  aegis::link::SetAccountCoreSessionForTesting(profile_.get(), "");
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "", .generation = 0, .session_revoked = true});
++  environment_.RunUntilIdle();
++  std::move(ack).Run();
++  environment_.RunUntilIdle();
++  EXPECT_EQ(controller_->mode_reload_count_for_testing(), reloads);
++}
++
++TEST_F(AccessWebsiteAccelerationControllerTest,
++       AndroidSignOutDuringRenewalCannotRestoreRetryException) {
++  using Choice = aegis_access::WebsiteSiteRouteChoice;
++  aegis::link::SetAccountCoreSessionForTesting(profile_.get(), "acct-renew");
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "acct-renew",
++       .generation = 1,
++       .nodes = {MakeNode("hk01", "hk1.example.com")}});
++  ASSERT_TRUE(controller_->SetSiteChoice(AccessSiteHost{"amazonaws.com"},
++                                         Choice::kUseService));
++  environment_.RunUntilIdle();
++  const AccessSiteHost tenant{"tenant.s3.amazonaws.com"};
++  ASSERT_TRUE(controller_->SetSiteChoice(tenant, Choice::kUseOriginal));
++  environment_.RunUntilIdle();
++  ASSERT_TRUE(source_->is_ready());
++  ASSERT_TRUE(proxy_config_client_);
++  proxy_config_client_->DelayNextAck();
++  source_->TriggerLeaseRenewalForTesting();
++  environment_.RunUntilIdle();
++  auto cutover = proxy_config_client_->TakeDelayedAck();
++  ASSERT_TRUE(cutover);
++  base::test::TestFuture<bool> retry;
++  controller_->RequestFailedNavigationProxy(
++      GURL("https://tenant.s3.amazonaws.com/"), retry.GetCallback());
++  environment_.RunUntilIdle();
++  EXPECT_FALSE(retry.IsReady());
++  net::ProxyInfo pending;
++  proxy_config_client_->last_config()->rules.Apply(
++      GURL("https://api.tenant.s3.amazonaws.com/"), &pending);
++  EXPECT_FALSE(pending.is_direct());
++
++  aegis::link::SetAccountCoreSessionForTesting(profile_.get(), "");
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "", .generation = 0, .session_revoked = true});
++  environment_.RunUntilIdle();
++  ASSERT_TRUE(retry.IsReady());
++  EXPECT_FALSE(retry.Get());
++  std::move(cutover).Run();
++  environment_.RunUntilIdle();
++  EXPECT_FALSE(source_->is_ready());
++  EXPECT_TRUE(controller_->OriginalConnectionSites().empty());
++  EXPECT_TRUE(controller_->AcceleratedSites().empty());
++  net::ProxyInfo removed;
++  removed.UseDirect();
++  proxy_config_client_->last_config()->rules.Apply(
++      GURL("https://api.tenant.s3.amazonaws.com/"), &removed);
++  EXPECT_TRUE(removed.is_direct());
++}
++
++TEST_F(AccessWebsiteAccelerationControllerTest,
++       AndroidRetryFencesSiblingDuringPrepareAndWaitsForLiveRoute) {
++  base::OnceClosure resume;
++  source_->SetCoreFactoryForTesting(base::BindRepeating(
++      [](base::OnceClosure* out, scoped_refptr<AccessCoreLogStore>,
++         const std::string&)
++          -> std::unique_ptr<AccessAccountNodeSource::CoreAdapter> {
++        return std::make_unique<FakeGlobalCoreAdapter>(23998, out);
++      },
++      &resume));
++  aegis::link::SetAccountCoreSessionForTesting(profile_.get(), "acct-cold");
++  source_->ApplyCatalogSnapshotForTesting(
++      {.account_id = "acct-cold",
++       .generation = 1,
++       .loading = false,
++       .failed = false,
++       .nodes = {MakeNode("hk01", "hk1.example.com")}});
++  environment_.RunUntilIdle();
++
++  base::test::TestFuture<bool> retry;
++  controller_->RequestFailedNavigationProxy(GURL("https://www.cold.example/"),
++                                             retry.GetCallback());
++  environment_.RunUntilIdle();
++  ASSERT_TRUE(resume);
++  EXPECT_FALSE(retry.IsReady());
++  auto check_routes = [&](uint16_t port) {
++    ASSERT_TRUE(proxy_config_client_ && proxy_config_client_->last_config());
++    const auto& rules = proxy_config_client_->last_config()->rules;
++    net::ProxyInfo sibling;
++    rules.Apply(GURL("https://api.cold.example/"), &sibling);
++    ASSERT_FALSE(sibling.is_direct());
++    EXPECT_EQ(sibling.proxy_chain().First().GetHost(), "127.0.0.1");
++    EXPECT_EQ(sibling.proxy_chain().First().GetPort(), port);
++    net::ProxyInfo other;
++    rules.Apply(GURL("https://other.example/"), &other);
++    EXPECT_TRUE(other.is_direct());
++  };
++  check_routes(1);
++  std::move(resume).Run();
++  environment_.RunUntilIdle();
++  ASSERT_TRUE(retry.IsReady());
++  EXPECT_TRUE(retry.Get());
++  check_routes(23998);
++}
++
+ TEST_F(AccessWebsiteAccelerationControllerTest,
+        AndroidFailedNavigationRetryPromotesRollsBackAndRespectsEnterprise) {
+   using aegis_access::WebsiteSiteRouteChoice;
+@@ -862,6 +1212,12 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
+   EXPECT_FALSE(retry_fail.Get());
+   EXPECT_FALSE(
+       controller_->IsAcceleratedSite(AccessSiteHost{"rollback-site.org"}));
++  environment_.RunUntilIdle();
++  ASSERT_TRUE(proxy_config_client_ && proxy_config_client_->last_config());
++  net::ProxyInfo rolled_back;
++  proxy_config_client_->last_config()->rules.Apply(
++      GURL("https://api.rollback-site.org/"), &rolled_back);
++  EXPECT_TRUE(rolled_back.is_direct());
+ }
+ 
+ TEST_F(AccessWebsiteAccelerationControllerTest,
+@@ -919,7 +1275,7 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
+       },
+       &pending_activate));
+ 
+-  aegis::link::SetAccountCoreSession(profile_.get(), "acct-deferred");
++  aegis::link::SetAccountCoreSessionForTesting(profile_.get(), "acct-deferred");
+   source_->ApplyCatalogSnapshotForTesting(
+       {.account_id = "acct-deferred",
+        .generation = 1,
+@@ -928,23 +1284,75 @@ TEST_F(AccessWebsiteAccelerationControllerTest,
+        .nodes = {MakeNode("hk01", "hk1.example.com")}});
+   environment_.RunUntilIdle();
+ 
++  ASSERT_TRUE(controller_->SetRegionPreference(
++      aegis_access::NetworkRegionSource::kManual,
++      aegis_access::NetworkRegion::kMainlandChina));
++  environment_.RunUntilIdle();
++
+   // First per-site acceleration must NOT invoke reload callback on the
+   // 127.0.0.1:1 fail-closed fence ACK while core activation is still pending.
+   bool reloaded = false;
+   ASSERT_TRUE(controller_->SetSiteChoice(
+-      AccessSiteHost{"first-site.example"},
++      AccessSiteHost{"amazonaws.com"},
+       WebsiteSiteRouteChoice::kUseService,
+       base::BindOnce([](bool* flag) { *flag = true; }, &reloaded)));
+   environment_.RunUntilIdle();
+   EXPECT_FALSE(reloaded);
+   ASSERT_TRUE(pending_activate);
+ 
+-  // Once Stage 3b activation finishes, reload callback fires and status is ready.
++  ASSERT_TRUE(proxy_config_client_ && proxy_config_client_->last_config());
++  auto check_tenant = [&](bool expected) {
++    net::ProxyInfo route;
++    proxy_config_client_->last_config()->rules.Apply(
++        GURL("https://api.tenant.s3.amazonaws.com/"), &route);
++    ASSERT_EQ(!route.is_direct(), expected);
++    if (expected) {
++      EXPECT_EQ(route.proxy_chain().First().GetPort(), 23999u);
++    }
++  };
++  check_tenant(false);
++  base::test::TestFuture<bool> retry;
++  controller_->RequestFailedNavigationProxy(
++      GURL("https://tenant.s3.amazonaws.com/"), retry.GetCallback());
++  environment_.RunUntilIdle();
++  check_tenant(true);
++  EXPECT_FALSE(retry.IsReady());
++
++  // A mode change joins the same final publication.
++  const auto reloads = controller_->mode_reload_count_for_testing();
++  base::test::TestFuture<bool> mode;
++  ASSERT_TRUE(controller_->SetMode(
++      aegis_access::WebsiteAccelerationMode::kAutomatic, mode.GetCallback()));
++  base::test::TestFuture<bool> second_retry;
++  controller_->RequestFailedNavigationProxy(
++      GURL("https://second-site.example/"), second_retry.GetCallback());
++  environment_.RunUntilIdle();
++  check_tenant(true);
++  EXPECT_FALSE(second_retry.IsReady());
++  EXPECT_FALSE(mode.IsReady());
++  EXPECT_FALSE(retry.IsReady());
++  proxy_config_client_->DelayNextAck();
+   std::move(pending_activate).Run(true);
+   environment_.RunUntilIdle();
++  auto ack = proxy_config_client_->TakeDelayedAck();
++  ASSERT_TRUE(ack);
++  EXPECT_FALSE(reloaded);
++  EXPECT_FALSE(mode.IsReady());
++  EXPECT_FALSE(retry.IsReady());
++  EXPECT_EQ(controller_->mode_reload_count_for_testing(), reloads);
++  std::move(ack).Run();
++  environment_.RunUntilIdle();
++  ASSERT_TRUE(mode.IsReady());
++  EXPECT_TRUE(mode.Get());
++  ASSERT_TRUE(retry.IsReady());
++  EXPECT_TRUE(retry.Get());
++  ASSERT_TRUE(second_retry.IsReady());
++  EXPECT_TRUE(second_retry.Get());
++  check_tenant(true);
++  EXPECT_EQ(controller_->mode_reload_count_for_testing(), reloads + 1);
+   EXPECT_TRUE(reloaded);
+   const auto snap =
+-      controller_->SnapshotForCommittedUrl(GURL("https://first-site.example/"));
++      controller_->SnapshotForCommittedUrl(GURL("https://amazonaws.com/"));
+   EXPECT_EQ(snap.account_service_status, "ready");
+ }
+ #endif  // !BUILDFLAG(IS_ANDROID)
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index 1f61ef2b3cf346d17570f8273ce68a26da9ccd0d..829bf3470325dbc24be1202c215df9fc5bd3ca21 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -9245,7 +9245,8 @@ ChromeContentBrowserClient::GetAlternativeErrorPageOverrideInfo(
+           suppress_retry = true;
+         }
+ #if BUILDFLAG(IS_ANDROID)
+-        if (!aegis::access::AccessAccountNodeSource::HasActiveAccountSession(
++        if (!snap.has_trusted_site ||
++            !aegis::access::AccessAccountNodeSource::HasActiveAccountSession(
+                 profile)) {
+           suppress_retry = true;
+         }
+diff --git a/chrome/browser/ui/webui/aegis/link_account_core.cc b/chrome/browser/ui/webui/aegis/link_account_core.cc
+index 3bc39a4fa964308ae979495a60df645080866ebc..5dba578d8d12ad4dee4366293243e80577f36dcd 100644
+--- a/chrome/browser/ui/webui/aegis/link_account_core.cc
++++ b/chrome/browser/ui/webui/aegis/link_account_core.cc
+@@ -157,7 +157,7 @@ class AccountCore final
+     net::NetworkChangeNotifier::RemoveNetworkChangeObserver(this);
+   }
+ 
+-  void Bind(const std::string& account) {
++  void Bind(const std::string& account, bool refresh = true) {
+     const std::string admitted =
+         IsAccountAccelerationAdmitted(profile_) ? account : std::string();
+     session_verification_pending_ = false;
+@@ -194,9 +194,11 @@ class AccountCore final
+       observers_.Notify();
+       return;
+     }
+-    RestoreCachedRulesForSession();
+-    BindCookieChangeListener();
+-    Refresh();
++    if (refresh) {
++      RestoreCachedRulesForSession();
++      BindCookieChangeListener();
++      Refresh();
++    }
+     observers_.Notify();
+   }
+ 
+@@ -680,6 +682,13 @@ void SetAccountCoreSession(Profile* profile, const std::string& account) {
+   }
+ }
+ 
++void SetAccountCoreSessionForTesting(Profile* profile,
++                                     const std::string& account) {
++  if (auto* core = GetOrCreate(profile)) {
++    core->Bind(account, /*refresh=*/false);
++  }
++}
++
+ std::string GetAccountCoreAccount(Profile* profile) {
+   const auto* core = Get(profile);
+   return core ? core->account() : std::string();
+diff --git a/chrome/browser/ui/webui/aegis/link_account_core.h b/chrome/browser/ui/webui/aegis/link_account_core.h
+index ab0a6bfc11879fe3201c268518822aa012731295..52408faa925c25dba516c5093d52e4604888407e 100644
+--- a/chrome/browser/ui/webui/aegis/link_account_core.h
++++ b/chrome/browser/ui/webui/aegis/link_account_core.h
+@@ -36,6 +36,9 @@ bool IsAccountAccelerationAdmitted(Profile* profile);
+ // 仅接受门户 /api/v1/auth/session 核验通过的账号 ID；空串或渠道不满足时立即撤销。
+ void SetAccountCoreSession(Profile* profile, const std::string& account);
+ 
++// Bind a test account without cookie observation or catalog requests.
++void SetAccountCoreSessionForTesting(Profile* profile, const std::string& account);
++
+ // 返回当前普通 Profile 已绑定的核验账号 ID（未登录或已撤销时为空串）。
+ std::string GetAccountCoreAccount(Profile* profile);
+ 
+diff --git a/net/proxy_resolution/proxy_host_matching_rules.cc b/net/proxy_resolution/proxy_host_matching_rules.cc
+index 431b72aeec9e8cdccaa4da821552aaaf5ebbe336..9473e1b48c574322d7a912b7ee3abe18bb401e28 100644
+--- a/net/proxy_resolution/proxy_host_matching_rules.cc
++++ b/net/proxy_resolution/proxy_host_matching_rules.cc
+@@ -110,6 +110,45 @@ class AegisSiteRule final : public SchemeHostPortMatcherRule {
+   const bool direct_tree_;
+ };
+ 
++#if BUILDFLAG(IS_ANDROID)
++constexpr std::string_view kProxyPreference = "<aegis-pref-proxy:";
++constexpr std::string_view kDirectPreference = "<aegis-pref-direct:";
++
++class AegisPreferenceRule final : public SchemeHostPortMatcherRule {
++ public:
++  AegisPreferenceRule(std::string_view host, bool direct)
++      : host_(host),
++        site_(registry_controlled_domains::GetDomainAndRegistry(
++            host, registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES)),
++        direct_(direct) {}
++
++  SchemeHostPortMatcherResult Evaluate(const GURL& url) const override {
++    using Result = SchemeHostPortMatcherResult;
++    const auto host = base::TrimString(url.host(), ".", base::TRIM_TRAILING);
++    if (host != host_ &&
++        (host.size() <= host_.size() || !host.ends_with(host_) ||
++         host[host.size() - host_.size() - 1] != '.' || site_.empty() ||
++         url.HostIsIPAddress() ||
++         registry_controlled_domains::GetDomainAndRegistry(
++             host, registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES) !=
++             site_)) {
++      return Result::kNoMatch;
++    }
++    return direct_ ? Result::kExclude : Result::kInclude;
++  }
++
++  std::string ToString() const override {
++    return std::string(direct_ ? kDirectPreference : kProxyPreference) +
++           host_ + ">";
++  }
++
++ private:
++  const std::string host_;
++  const std::string site_;
++  const bool direct_;
++};
++#endif
++
+ // 自动模式用一个可经 Mojo 往返的规则保存整份快照。按动作分成有序数组，
+ // 查找次数仅与主机名的标签数有关，不逐请求扫描几千条通配符。
+ constexpr std::string_view kLinkPrefix = "<aegis-link-v1:";
+@@ -270,6 +309,19 @@ std::unique_ptr<SchemeHostPortMatcherRule> ParseRule(
+   if (raw.starts_with(kLinkPrefix))
+     return LinkDomainRule::Parse(raw);
+ 
++#if BUILDFLAG(IS_ANDROID)
++  for (auto prefix : {kProxyPreference, kDirectPreference}) {
++    if (raw.starts_with(prefix)) {
++      raw.remove_prefix(prefix.size());
++      if (!raw.ends_with('>') || raw.size() <= 1) {
++        return nullptr;
++      }
++      raw.remove_suffix(1);
++      return std::make_unique<AegisPreferenceRule>(raw,
++                                                   prefix == kDirectPreference);
++    }
++  }
++#endif
+   const bool direct_tree = raw.starts_with(kAegisDirectSitePrefix);
+   if (direct_tree || raw.starts_with(kAegisExactSitePrefix)) {
+     raw.remove_prefix(direct_tree ? kAegisDirectSitePrefix.size()
+@@ -381,6 +433,13 @@ void ProxyHostMatchingRules::AddAegisExactSite(std::string_view canonical_host)
+       std::make_unique<AegisSiteRule>(canonical_host, /*direct_tree=*/false));
+ }
+ 
++#if BUILDFLAG(IS_ANDROID)
++void ProxyHostMatchingRules::AddAegisSitePreference(std::string_view host,
++                                                    bool direct) {
++  matcher_.AddAsLastRule(std::make_unique<AegisPreferenceRule>(host, direct));
++}
++#endif
++
+ void ProxyHostMatchingRules::AddAegisDirectSite(std::string_view canonical_host) {
+   if (!canonical_host.empty()) {
+     matcher_.AddAsLastRule(
+diff --git a/net/proxy_resolution/proxy_host_matching_rules.h b/net/proxy_resolution/proxy_host_matching_rules.h
+index cde37da8007751be5114c8580d57a9b763fa20b6..2bb9bb00ef378d09367f7bc4d56ceefbb73d8656 100644
+--- a/net/proxy_resolution/proxy_host_matching_rules.h
++++ b/net/proxy_resolution/proxy_host_matching_rules.h
+@@ -10,6 +10,7 @@
+ #include <string_view>
+ #include <vector>
+ 
++#include "build/build_config.h"
+ #include "net/base/net_export.h"
+ #include "net/base/scheme_host_port_matcher.h"
+ #include "net/base/scheme_host_port_matcher_rule.h"
+@@ -96,6 +97,11 @@ class NET_EXPORT ProxyHostMatchingRules {
+   // configuration. Append it after the rules that select proxied hosts.
+   void AddAegisDirectSite(std::string_view canonical_host);
+ 
++#if BUILDFLAG(IS_ANDROID)
++  // User preferences inherit only within the same private-aware site.
++  void AddAegisSitePreference(std::string_view host, bool direct);
++#endif
++
+   // Appends rules that "cancels out" the implicit bypass rules. See
+   // GetRulesToSubtractImplicit() for details.
+   void AddRulesToSubtractImplicit();
+-- 
+2.54.0 (Apple Git-157)
+

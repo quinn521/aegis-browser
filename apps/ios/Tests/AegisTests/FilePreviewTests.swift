@@ -1,9 +1,93 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 import XCTest
 @testable import Aegis
 
 @MainActor final class FilePreviewTests: XCTestCase {
+    private func shareProvider(_ types: [UTType], name: String? = nil) -> NSItemProvider {
+        let provider = NSItemProvider()
+        provider.suggestedName = name
+        for type in types {
+            provider.registerDataRepresentation(forTypeIdentifier: type.identifier, visibility: .all) { completion in
+                completion(Data("https://example.com/".utf8), nil)
+                return nil
+            }
+        }
+        return provider
+    }
+
+    func test带名称的链接优先使用URL而非纯文本副本() {
+        for name in ["Example", "notes.TXT", "ledger.xlsx", "notes.md"] {
+            let mixed = shareProvider([.plainText, .url], name: name)
+            XCTAssertEqual(FilePreviewItem.selectShare(from: [mixed])?.representation, .link(.url))
+        }
+    }
+
+    func test工作簿优先于CSV和纯文本副本() throws {
+        let xlsx = try XCTUnwrap(UTType(filenameExtension: "xlsx"))
+        for types in [[.commaSeparatedText, .plainText, xlsx], [.plainText, xlsx], [xlsx, .commaSeparatedText]] {
+            let provider = shareProvider(types, name: "ledger.xlsx")
+            XCTAssertEqual(FilePreviewItem.selectShare(from: [provider])?.representation, .document(xlsx))
+        }
+    }
+
+    func test按建议名称匹配大小写及扩展名别名() throws {
+        let xlsx = try XCTUnwrap(UTType(filenameExtension: "xlsx"))
+        for (name, type) in [("ledger.XlSx", xlsx), ("photo.JPG", .jpeg), ("photo.jPeG", .jpeg),
+                             ("scan.TIF", .tiff), ("scan.TiFf", .tiff), ("notes.TXT", .plainText)] {
+            let provider = shareProvider([.commaSeparatedText, .pdf, type], name: name)
+            XCTAssertEqual(FilePreviewItem.selectShare(from: [provider])?.representation, .document(type), name)
+            XCTAssertEqual(FilePreviewItem.documentName(name, for: type), name)
+        }
+    }
+
+    func test缺少工作簿时只使用实际可提供的格式和扩展名() throws {
+        let name = "ledger.xlsx"
+        let cases: [([UTType], UTType, String)] = [
+            ([.plainText, .commaSeparatedText], .commaSeparatedText, "ledger.csv"),
+            ([.plainText], .plainText, "ledger.txt"),
+            ([.utf8PlainText], .plainText, "ledger.txt"),
+        ]
+        for (types, expected, filename) in cases {
+            let provider = shareProvider(types, name: name)
+            let selected = try XCTUnwrap(FilePreviewItem.selectShare(from: [provider]))
+            guard case .document(let type) = selected.representation else { return XCTFail("应选择文档") }
+            XCTAssertEqual(type, expected)
+            XCTAssertEqual(FilePreviewItem.documentName(name, for: type), filename)
+        }
+        XCTAssertNil(FilePreviewItem.selectShare(from: [shareProvider([.data], name: name)]))
+        XCTAssertEqual(FilePreviewItem.documentName("notes", for: .plainText), "notes.txt")
+        XCTAssertEqual(FilePreviewItem.documentName("notes.md", for: .plainText), "notes.txt")
+        XCTAssertNil(FilePreviewItem.documentName("../ledger.xlsx", for: .plainText))
+        XCTAssertNil(FilePreviewItem.documentName(".ledger.xlsx", for: .plainText))
+        XCTAssertNil(FilePreviewItem.documentName("ledger." + String(repeating: "x", count: 249), for: .plainText))
+        XCTAssertNil(FilePreviewItem.documentName(name, for: .data))
+    }
+
+    func test纯文本按名称区分文件和链接且保留具体文档类型() {
+        let named = shareProvider([.plainText], name: "notes.txt")
+        let unnamed = shareProvider([.plainText])
+        XCTAssertEqual(FilePreviewItem.selectShare(from: [named])?.representation, .document(.plainText))
+        XCTAssertEqual(FilePreviewItem.selectShare(from: [unnamed])?.representation, .link(.plainText))
+        for type in [UTType.pdf, .json, .commaSeparatedText] {
+            let document = shareProvider([type, .url])
+            XCTAssertEqual(FilePreviewItem.selectShare(from: [document])?.representation, .document(type))
+        }
+    }
+
+    func test仅选择一个提供方并优先使用显式文件和Markdown() throws {
+        let link = shareProvider([.url])
+        let file = shareProvider([.fileURL, .plainText], name: "notes.txt")
+        let selected = try XCTUnwrap(FilePreviewItem.selectShare(from: [link, file]))
+        XCTAssertTrue(selected.provider === file)
+        XCTAssertEqual(selected.representation, .file(UTType.fileURL.identifier))
+
+        let markdown = UTType(importedAs: "net.daringfireball.markdown")
+        let note = shareProvider([.fileURL, markdown, .url])
+        XCTAssertEqual(FilePreviewItem.selectShare(from: [note])?.representation, .file(markdown.identifier))
+    }
+
     func test中文文档及工作簿在实际阅读器中显示() async throws {
         for (file, ext, expected) in [("meeting", "docx", "会议表格内容"), ("ledger", "xlsx", "本期复式账簿")] {
             let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: file, withExtension: ext, subdirectory: "Fixtures/file-viewer"))

@@ -80,7 +80,9 @@ AccessRequestDispatchState::InstallBlockBarrierAndCancelMatching(
   result.cancellation_status = cancellations.status;
   result.matched_requests = cancellations.cancellations.size();
   for (const auto& cancellation : cancellations.cancellations) {
-    if (cancellation.termination_invoked) {
+    if (cancellation.termination_pending) {
+      ++result.pending_requests;
+    } else if (cancellation.termination_invoked) {
       ++result.terminated_requests;
     }
   }
@@ -106,19 +108,26 @@ aegis_access::PolicyPublicationAckResult
 AccessRequestDispatchState::MarkPolicyPublicationTerminationsComplete(
     const aegis_access::PolicyPublicationIdentity& identity) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (ownership_.HasPendingTerminations(identity.selector)) {
+    return publication_acks_.Lookup(identity);
+  }
   return publication_acks_.MarkTerminationsComplete(identity);
 }
 
 bool AccessRequestDispatchState::CanCommitPolicyPublication(
     const aegis_access::PolicyPublicationIdentity& identity) const {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  return publication_acks_.CanCommit(identity);
+  return !ownership_.HasPendingTerminations(identity.selector) &&
+         publication_acks_.CanCommit(identity);
 }
 
 aegis_access::PolicyPublicationAckResult
 AccessRequestDispatchState::MarkPolicyPublicationDurablyCommitted(
     const aegis_access::PolicyPublicationIdentity& identity) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (ownership_.HasPendingTerminations(identity.selector)) {
+    return publication_acks_.Lookup(identity);
+  }
   return publication_acks_.MarkDurablyCommitted(identity);
 }
 
@@ -144,6 +153,10 @@ AccessRequestDispatchState::ReleaseBlockBarrierForReadyPublication(
   const auto publication = publication_acks_.Lookup(identity);
   result.publication_status = publication.status;
   if (publication.status != aegis_access::PolicyPublicationAckStatus::kReady) {
+    return result;
+  }
+  if (ownership_.HasPendingTerminations(identity.selector)) {
+    result.publication_status = aegis_access::PolicyPublicationAckStatus::kNotReady;
     return result;
   }
 

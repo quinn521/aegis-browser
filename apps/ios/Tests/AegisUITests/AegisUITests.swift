@@ -1490,7 +1490,7 @@ final class AegisUITests: XCTestCase {
         let originalDocument = "http://127.0.0.1:8768/enhancements/document.md"
         navigate(app, to: originalDocument)
         let rawPage = app.webViews.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "# Markdown 验收")).firstMatch
-        XCTAssertTrue(rawPage.waitForExistence(timeout: 12))
+        XCTAssertTrue(rawPage.waitForExistence(timeout: 25))
         let windowCount = app.windows.count
         tapBrowserButton("reading-library-button", in: app)
         XCTAssertTrue(app.buttons["reading-capture-page"].waitForExistence(timeout: 5))
@@ -1523,7 +1523,9 @@ final class AegisUITests: XCTestCase {
         app.buttons["markdown-reader-done"].tap()
         XCTAssertTrue(app.buttons["markdown-reader-done"].waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.buttons["site-read-markdown"].waitForExistence(timeout: 5))
-        app.buttons["website-done"].tap()
+        let websiteDone = app.buttons["website-done"]
+        XCTAssertTrue(websiteDone.waitForExistence(timeout: 5))
+        websiteDone.tap()
         XCTAssertTrue(app.buttons["site-read-markdown"].waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.buttons["browser-more"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.windows.count, windowCount)

@@ -188,11 +188,12 @@ pnpm browser:verify:web-battery --executable "/path/to/Aegis Browser.app/Content
 
 ## Android
 
-Android 使用[独立的 Chromium 版本和提交](./ci-pins/android.json)，并从干净的 x86-64 Linux checkout 构建。只有完成 APK 精确身份和真机运行记录后才可接受该构建；macOS 和 Windows 不能作为 Chromium Android 构建主机。
+Android 使用[独立的 Chromium 版本和提交](./ci-pins/android.json)，并从干净的 Linux checkout 使用固定的 x86-64 工具链构建（开发前期 `aegis-android-linux-arm64` runner 可通过 QEMU 执行固定的 Linux x86-64 工具链）。只有逐包完成精确身份核对并记录 arm64 真机运行结果后才可接受该构建；macOS 和 Windows 不能作为 Chromium Android 构建主机。
 
 参见 [Android 构建与验收状态](./docs/android.zh-CN.md) 和 [Play Store 准备草案](./docs/play-store.zh-CN.md)。以下是构建入口，本身不构成验收证据：
 
 ```bash
+export AEGIS_ANDROID_ALLOW_ARM64_HOST=1
 pnpm --filter @gcsa-aegis/browser build:android
 pnpm --filter @gcsa-aegis/browser package:android
 ```

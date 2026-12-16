@@ -8,10 +8,10 @@ Source indicates code or contract coverage. Partial indicates a subset or a buil
 
 | Platform | Source | Partial | Not ported | System | N/A | Runtime records |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| macOS | 69 | 6 | 0 | 0 | 5 | 64 |
-| Windows | 65 | 10 | 1 | 1 | 3 | 5 |
-| Android | 49 | 20 | 1 | 1 | 9 | 41 |
-| iOS | 16 | 41 | 4 | 8 | 11 | 58 |
+| macOS | 69 | 6 | 1 | 0 | 5 | 64 |
+| Windows | 65 | 10 | 2 | 1 | 3 | 5 |
+| Android | 50 | 20 | 1 | 1 | 9 | 41 |
+| iOS | 16 | 41 | 5 | 8 | 11 | 58 |
 
 Runtime records may cover older builds, simulators, isolated components, individual steps or failures. They overlap with implementation counts and do not measure a pass rate.
 
@@ -97,6 +97,7 @@ Runtime records may cover older builds, simulators, isolated components, individ
 | 78 | [OCR service selection and upload approval](#item-ocr-service-choice) | Source | Source | Source | Source |
 | 79 | [External model API formats](#item-model-provider-formats) | Source | Source | Source | Source |
 | 80 | [Private browsing services and data isolation](#item-private-profile-isolation) | Partial | Partial | Partial | Partial |
+| 81 | [Android Access Options channel admission](#item-android-access-options-admission) | Not ported | Not ported | Source | Not ported |
 
 ## Implementation and verification by platform
 
@@ -979,5 +980,16 @@ Runtime records may cover older builds, simulators, isolated components, individ
 | Windows | **Partial** · Separate services for regular and private profiles. Recheck private controls, credentials, scripts and disposal. | [aegis_service_factory.cc](../apps/browser/overlay/chrome/browser/aegis/aegis_service_factory.cc) | No runtime record listed |
 | Android | **Partial** · On emulator build 412 a regular script did not execute in an incognito tab. Credentials, services and cleanup require separate checks. | [0079-feat-aegis-isolate-primary-incognito-profiles.patch](../apps/browser/patches-android/0079-feat-aegis-isolate-primary-incognito-profiles.patch) | Android Emulator evidence · [android-userjs-parity-2026-12-14.zh-CN.md](../docs/audit/android-userjs-parity-2026-12-14.zh-CN.md) · [feature-review-80-2026-12-14.zh-CN.md](../docs/audit/feature-review-80-2026-12-14.zh-CN.md) · [v11-platform-acceptance-2026-12-14.zh-CN.md](../docs/audit/v11-platform-acceptance-2026-12-14.zh-CN.md) |
 | iOS | **Partial** · Regular and private website data use separate stores. Shared diagnostics suppress destinations and relay addresses. Times and event types remain in a common log. | [BrowserSettings.swift](../apps/ios/AegisApp/BrowserSettings.swift) · [AccessDiagnosticLog.swift](../apps/ios/AccessKit/AccessDiagnosticLog.swift) · [BrowserSession.swift](../apps/ios/BrowserKit/BrowserSession.swift) | iOS Simulator evidence · [feature-review-80-2026-12-14.zh-CN.md](../docs/audit/feature-review-80-2026-12-14.zh-CN.md) · [v11-platform-acceptance-2026-12-14.zh-CN.md](../docs/audit/v11-platform-acceptance-2026-12-14.zh-CN.md) |
+
+<a id="item-android-access-options-admission"></a>
+
+### Android Access Options channel admission
+
+| `android-access-options-admission` | Implementation and verification by platform | Source | Validation evidence |
+| --- | --- | --- | --- |
+| macOS | **Not ported** · This entry tracks channel admission for the standard Android APK. | [0371-backflow-android-access-options-and-account.patch](../apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch) | No runtime record listed |
+| Windows | **Not ported** · This entry tracks channel admission for the standard Android APK. | [0371-backflow-android-access-options-and-account.patch](../apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch) | No runtime record listed |
+| Android | **Source** · DEV and internal Alpha include the read-only entry. Denial of the menu entry and dialog in the standard APK awaits physical-device acceptance. | [0371-backflow-android-access-options-and-account.patch](../apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch) · [android-build-profile_test.sh](../apps/browser/scripts/android-build-profile_test.sh) | No runtime record listed |
+| iOS | **Not ported** · This entry tracks channel admission for the standard Android APK. | [0371-backflow-android-access-options-and-account.patch](../apps/browser/patches-android/0371-backflow-android-access-options-and-account.patch) | No runtime record listed |
 
 Maintenance: edit the JSON, run `node scripts/check-platform-features.mjs --write` to generate all three pages, then run `node scripts/check-platform-features.mjs`. A new release-contract feature fails repository checks until every platform has a recorded status and explanation.

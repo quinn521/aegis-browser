@@ -75,8 +75,8 @@ struct AegisApp: App {
     @StateObject private var downloads: DownloadManager
     @StateObject private var torrents: TorrentDownloads
     @StateObject private var assistantTasks: AssistantTaskStore
-    // The account-backend adapter is retained for future integration, not enabled in this product.
-    @StateObject private var accountSession = AccessAccountSession(client: nil)
+    @StateObject private var accountSession: AccessAccountSession
+    @StateObject private var linkPortalSession: AccessLinkPortalSession
     @StateObject private var subscriptionUsage: AccessSubscriptionUsageSession
     @StateObject private var readingLibrary: ReadingLibrary
     @StateObject private var accessSiteProxyRegistry: AccessSiteProxyStoreRegistry
@@ -151,19 +151,33 @@ struct AegisApp: App {
         let subscription = AccessSubscriptionUsageSession.product(usesAlphaNodes: alphaNodes.isConfigured,
                                                                   alphaRoutes: alphaNodes.routes)
         _subscriptionUsage = StateObject(wrappedValue: subscription)
+        let account = AccessAccountSession.product()
+        _accountSession = StateObject(wrappedValue: account)
         let hostRegistry = AccessHostDataStoreRegistry()
         weak var retirementOwner: AccessHostStoreCoordinator?
-        let publisher = AccessThreeXUIWebEntry.makePublisher(for: subscription, alphaNodes: alphaNodes) { identity, finish in
+        let retire: @MainActor (String, @escaping @MainActor () -> Void) -> Void = { identity, finish in
             if let retirementOwner {
                 retirementOwner.retireManagedDocuments(identity: identity, finish: finish)
             } else {
                 _ = hostRegistry.retireListener(identity: identity, finish: finish)
             }
         }
+        let standard = AccessThreeXUIWebEntry.makePublisher(for: subscription, alphaNodes: alphaNodes, retireDocuments: retire)
+        let basePublisher = account.webPublisher(standard: standard, retire: retire)
         let channel = AccessProductChannel.resolve()
+        let persistentDomainStores = AccessPersistentDomainStoreRegistry(
+            storage: UserDefaultsAccessPersistentStoreCatalogStorage(defaults: defaults)
+        )
+        let linkPortal = AccessLinkPortalSession.product(
+            channel: channel,
+            defaults: defaults,
+            persistentDomainStores: persistentDomainStores
+        )
+        _linkPortalSession = StateObject(wrappedValue: linkPortal)
+        let publisher = linkPortal.makeWebPublisher(fallback: basePublisher, retire: retire)
         let alphaAcceleration = alphaNodes.enablesWebsiteAcceleration || alphaNodes.isReadyAlpha
         // Enforce saved service routes even while a protected catalogue awaits its device grant.
-        let betaAcceleration = alphaNodes.isBetaCatalogue
+        let betaAcceleration = alphaNodes.isBetaCatalogue || linkPortal.isAdmitted
         let regionalAcceleration = channel == .dev || (channel == .alpha && alphaAcceleration) || betaAcceleration
         let geoSiteCache = regionalAcceleration ? Self.makeGeoSiteCache(isUITest: isTest) : nil
 #if DEBUG && targetEnvironment(simulator)
@@ -177,6 +191,7 @@ struct AegisApp: App {
             channel: channel,
             alphaWebsiteAcceleration: alphaAcceleration,
             privateBetaWebsiteAcceleration: betaAcceleration,
+            accountWebsiteRoutes: account.supportsTCPRoutes || linkPortal.isAdmitted,
             locationPreferences: defaults,
             geoSiteCache: geoSiteCache,
             geoSiteTransport: refreshGeoSite ? AccessGeoSiteUpdateTransport() : nil,
@@ -205,6 +220,7 @@ struct AegisApp: App {
             registry: hostRegistry
         )
         retirementOwner = hostStores
+        hostStores.attachLinkPortalSession(linkPortal)
         registry.hostRouting = hostStores
         hostStores.startForegroundSweep()
         _accessSiteProxyRegistry = StateObject(wrappedValue: registry)
@@ -258,6 +274,10 @@ struct AegisApp: App {
             subscriptionUsage.setActive(phase == .active)
             // 应用级场景状态，避免一个 iPad 窗口退到后台就中断其他前台窗口。
             if phase != .inactive { torrents.setForeground(phase == .active) }
+            if accountSession.supportsTCPRoutes {
+                accountSession.usageRefresh.setActive(phase == .active)
+                if phase == .background { accountSession.suspend() }
+            }
             if phase == .active { hostStores.checkpointGeoSiteClock() }
         }
     }
@@ -277,6 +297,7 @@ struct AegisApp: App {
             .environmentObject(assistantTasks)
             .environmentObject(readingLibrary)
             .environmentObject(accountSession)
+            .environment(\.accessLinkPortalSession, linkPortalSession)
             .environmentObject(subscriptionUsage)
             .environmentObject(accessSiteProxyRegistry)
             .environmentObject(hostStores)

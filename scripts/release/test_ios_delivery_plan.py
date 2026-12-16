@@ -110,7 +110,7 @@ class DeliveryPlanTests(unittest.TestCase):
                          dict(schema=planner.recovery.SCHEMA, version='1.1.0', build='37', run_id='3701',
                               kind=kind, profile=profile, runner='original runner'))
             resolved = dict(planned)
-            planner.resolve_recovery(resolved, store)
+            planner.resolve_recovery(resolved, store, ref='refs/heads/main')
             self.assertEqual((resolved['profile'], resolved['recovery_kind'], resolved['alpha_presets']),
                              (profile, kind, str(kind == 'private-alpha-presets').lower()))
             alpha_choice = ('presets' if kind == 'private-alpha-presets' else

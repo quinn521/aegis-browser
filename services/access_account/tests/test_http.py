@@ -108,6 +108,32 @@ class EntitlementHTTPTest(unittest.TestCase):
         status, _ = self.query(first, self.tokens["A"], ROUTE + "?account=B")
         self.assertGreaterEqual(status, 400)
 
+    def test_tcp_routes_are_ordered_and_bound_to_the_authenticated_session_and_period(self):
+        route = "/v1/me/tcp-routes"
+        self.db.executescript(SCHEMA.with_name("tcp_routes.sql").read_text())
+        token = self.tokens["A"]
+        digest = hashlib.sha256(token.encode()).digest()
+        second_device = self.session("A")
+        self.db.executemany("INSERT INTO tcp_reality_nodes VALUES (?,?,?,?,?)",
+                            [(digest, "A", "period-A", i, uri) for i, uri in [(1, "second"), (0, "first")]])
+        self.db.commit()
+        client = self.client()
+        self.assertEqual(self.query(client, path=route)[0], 401)
+        self.assertEqual(self.query(client, token, route), (200, {
+            "accountId": "A", "periodId": "period-A", "issuedAt": NOW,
+            "expiresAt": NOW + 60_000, "nodes": ["first", "second"]}))
+        for credential in [second_device, self.tokens["B"], self.tokens["empty"]]:
+            self.assertEqual(self.query(client, credential, route)[1]["nodes"], [])
+        self.db.execute("DELETE FROM tcp_reality_nodes WHERE ordinal=0")
+        self.db.commit()
+        self.assertEqual(self.query(client, token, route)[1]["nodes"], ["second"])
+        self.db.execute("UPDATE snapshots SET measured_at=NULL WHERE account_id='A'")
+        self.db.commit()
+        self.assertEqual(self.query(client, token, route)[1]["nodes"], [])
+        self.db.execute("UPDATE sessions SET revoked_at=? WHERE token_hash=?", (NOW, digest))
+        self.db.commit()
+        self.assertEqual(self.query(client, token, route)[0], 401)
+
     def test_exact_exhaustion_without_overage(self):
         self.db.execute("UPDATE snapshots SET downloaded_bytes=1 WHERE account_id='B'")
         self.db.commit()

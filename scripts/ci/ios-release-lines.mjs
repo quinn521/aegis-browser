@@ -18,6 +18,6 @@ export function releaseLines(read = () => readFileSync(join(dirname(fileURLToPat
   return lines;
 }
 
-export function qualityBranchNames() {
-  return ['develop', ...releaseLines().map(line => line.name)];
+export function qualityBranchNames(lines = releaseLines()) {
+  return ['develop', ...lines.map(line => line.name)];
 }

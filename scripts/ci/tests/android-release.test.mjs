@@ -43,12 +43,8 @@ test('Android delivery runs on canonical main and records the sealed package bef
   assert(simple.jobs.delivery.if.includes("github.ref == 'refs/heads/main'"));
   assert(simple.jobs.delivery.if.includes("github.repository == 'gcsagroup/aegis-browser'"));
   assert(!simple.jobs.delivery.if.includes('android-release-acceptance'));
-  assert.deepEqual(simple.on.push.branches, [
-    'codex/android-release-handoff',
-    'codex/android-delivery-modes',
-    'codex/android-github-public-release-20261119',
-  ]);
-  assert.equal(simple.jobs.contracts.if, "${{ github.repository == 'gcsagroup/aegis-browser' && github.event_name == 'push' }}");
+  assert.deepEqual(Object.keys(simple.on), ['workflow_dispatch']);
+  assert.deepEqual(Object.keys(simple.jobs), ['delivery']);
   assert(full.jobs.delivery.if.includes("github.ref == 'refs/heads/main'"));
   assert(full.jobs.delivery.if.includes("github.repository == 'gcsagroup/aegis-browser'"));
   assert(simple.on.workflow_dispatch.inputs.operation.options.includes('发布核对 / Release Wait'));
@@ -114,6 +110,7 @@ test('long Android compilation passes the bundle receipt without signing credent
   assert.equal(compiler.env.AEGIS_ANDROID_RELEASE_RUNNER_NAME, '${{ needs.admission.outputs.runner_name }}');
   assert.equal(signer.env.AEGIS_ANDROID_RELEASE_RUNNER_NAME, compiler.env.AEGIS_ANDROID_RELEASE_RUNNER_NAME);
   assert.equal(compiler.outputs.handoff, '${{ steps.build.outputs.handoff }}');
+  assert.equal(compiler.outputs.producer_site, '${{ steps.build.outputs.producer_site }}');
   const compile = compiler.steps.find(step => step.id === 'build');
   assert.equal(compile.run, 'python3 scripts/release/android-delivery.py compile');
   const sign = signer.steps.find(step => step.run === 'python3 scripts/release/android-delivery.py package');
@@ -134,7 +131,7 @@ test('producer retirement follows independent registration and reports failure',
   assert(!JSON.stringify(registrar).includes('AEGIS_ANDROID_KEYSTORE'));
   assert.deepEqual(registrar.permissions, {contents: 'write', actions: 'read'});
   assert(!registrar.steps.some(step => step.run?.includes('android-delivery.py retire-producer-output')));
-  assert.deepEqual(jobs.retire.needs, ['admission', 'record']);
+  assert.deepEqual(jobs.retire.needs, ['admission', 'compile', 'record']);
   assert(jobs.retire.if.includes("needs.record.result == 'success'"));
   assert.equal(jobs.retire['runs-on'], jobs.compile['runs-on']);
   assert.deepEqual(jobs.retire.permissions, {contents: 'read'});
@@ -142,6 +139,7 @@ test('producer retirement follows independent registration and reports failure',
   assert.match(retirement.name, /Retire/u);
   assert.equal(retirement.if, undefined);
   assert.equal(retirement.env.CHROMIUM_ROOT, '${{ vars.AEGIS_CHROMIUM_ROOT }}');
+  assert.equal(retirement.env.AEGIS_ANDROID_COMPILED_SITE, '${{ needs.compile.outputs.producer_site }}');
   assert.equal(registrar['continue-on-error'], undefined);
   assert.equal(jobs.retire['continue-on-error'], true);
   assert(jobs.draft.if.includes("needs.record.result == 'success'"));

@@ -181,6 +181,81 @@ if [[ "${AEGIS_ALLOW_DIRTY_IDENTITY:-0}" != "1" ]]; then
   fi
 fi
 
+PACKAGE_SOURCE_REPO="${AEGIS_SOURCE_REPOSITORY:-${GITHUB_REPOSITORY:-}}"
+PACKAGE_SOURCE_COMMIT=""
+PACKAGE_SOURCE_DIRTY="0"
+source_meta="$(BUILD_VERIFICATION="$build_verification" python3 - <<'PYSOURCE'
+import json
+import os
+import re
+
+try:
+    data = json.loads(os.environ.get("BUILD_VERIFICATION", ""))
+except Exception:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+source = data.get("source")
+has_source = isinstance(source, dict) and bool(source)
+root = source.get("root") if isinstance(source, dict) and isinstance(source.get("root"), dict) else {}
+chromium = source.get("chromium") if isinstance(source, dict) and isinstance(source.get("chromium"), dict) else {}
+v8 = source.get("v8") if isinstance(source, dict) and isinstance(source.get("v8"), dict) else {}
+v8_checkout = v8.get("checkout") if isinstance(v8.get("checkout"), dict) else {}
+sha = root.get("sha", "")
+qualification = data.get("qualification")
+dirty = (
+    root.get("dirty") is True
+    or chromium.get("dirty") is True
+    or v8_checkout.get("dirty") is True
+    or (qualification is not None and qualification != "candidate")
+    or (has_source and not (
+        root.get("dirty") is False
+        and chromium.get("dirty") is False
+        and v8_checkout.get("dirty") is False
+    ))
+)
+print(sha if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) else "")
+print("1" if dirty else "0")
+PYSOURCE
+)"
+PACKAGE_SOURCE_COMMIT="$(printf '%s\n' "$source_meta" | sed -n '1p')"
+PACKAGE_SOURCE_DIRTY="$(printf '%s\n' "$source_meta" | sed -n '2p')"
+if [[ "${AEGIS_ALLOW_DIRTY_IDENTITY:-0}" != "1" ]]; then
+  if [[ -z "$PACKAGE_SOURCE_REPO" || -z "$PACKAGE_SOURCE_COMMIT" || "$PACKAGE_SOURCE_DIRTY" == "1" ]]; then
+    echo "Non-diagnostic packaging requires clean root/chromium/v8 checkouts, a 40-hex product commit, and AEGIS_SOURCE_REPOSITORY or GITHUB_REPOSITORY." >&2
+    exit 1
+  fi
+  python3 -B - "$REPO_ROOT" "$PACKAGE_SOURCE_COMMIT" "$PACKAGE_SOURCE_REPO" <<'PYVERIFYREPO'
+import os
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root / "scripts/licenses"))
+import third_party_notices as notices
+try:
+    notices.verify_github_actions_checkout_repository(
+        root, sys.argv[2], sys.argv[3], os.environ, expected_root=root,
+    )
+except ValueError as error:
+    sys.exit(f"Refusing non-diagnostic package with unverified source repository: {error}")
+PYVERIFYREPO
+elif [[ -n "$PACKAGE_SOURCE_REPO" ]]; then
+  if [[ -z "$PACKAGE_SOURCE_COMMIT" ]] || ! python3 -B - "$REPO_ROOT" "$PACKAGE_SOURCE_COMMIT" "$PACKAGE_SOURCE_REPO" >/dev/null 2>&1 <<'PYVERIFYREPO'
+import os
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root / "scripts/licenses"))
+import third_party_notices as notices
+notices.verify_github_actions_checkout_repository(
+    root, sys.argv[2], sys.argv[3], os.environ, expected_root=root,
+)
+PYVERIFYREPO
+  then
+    PACKAGE_SOURCE_REPO=""
+  fi
+fi
+
 mkdir -p "$DIST_ROOT"
 if [[ "$(cd "$DIST_ROOT" && pwd -P)" != "$DIST_ROOT" ]]; then
   echo "DIST_DIR resolved unexpectedly after creation: $DIST_ROOT" >&2
@@ -257,6 +332,56 @@ copy_tree() {
   ditto "$1" "$2"
 }
 
+install_macos_notices() {
+  local app_path="$1"
+  local notice_args=(install-macos --allow-signed-xray)
+  case "${AEGIS_MACOS_LOCAL_ACCEPTANCE:-0}" in
+    0) ;;
+    1)
+      if ! grep -Eq '^is_official_build[[:space:]]*=[[:space:]]*false[[:space:]]*$' "$OUT/args.gn" 2>/dev/null; then
+        echo "本机开发证书仅允许用于明确关闭 official build 的本地验收目录" >&2
+        exit 1
+      fi
+      if [[ ! "${AEGIS_MACOS_LOCAL_SIGNING_IDENTITY:-}" =~ ^[0-9A-Fa-f]{40}$ || \
+            ! "${AEGIS_MACOS_LOCAL_SIGNING_TEAM:-}" =~ ^[A-Z0-9]{10}$ ]]; then
+        echo "本地验收需设置 AEGIS_MACOS_LOCAL_SIGNING_IDENTITY（40 位指纹）和 AEGIS_MACOS_LOCAL_SIGNING_TEAM（10 位 Team ID）" >&2
+        exit 1
+      fi
+      notice_args+=(
+        --signing-identity "$AEGIS_MACOS_LOCAL_SIGNING_IDENTITY"
+        --signing-team "$AEGIS_MACOS_LOCAL_SIGNING_TEAM"
+      )
+      ;;
+    *)
+      echo "AEGIS_MACOS_LOCAL_ACCEPTANCE 仅支持 0 或 1" >&2
+      exit 1
+      ;;
+  esac
+  if [[ -n "$PACKAGE_SOURCE_REPO" ]]; then
+    notice_args+=(--source-repository "$PACKAGE_SOURCE_REPO")
+  fi
+  if [[ -n "$PACKAGE_SOURCE_COMMIT" ]]; then
+    notice_args+=(--source-commit "$PACKAGE_SOURCE_COMMIT")
+  fi
+  if [[ "$PACKAGE_SOURCE_DIRTY" == "1" ]]; then
+    notice_args+=(--source-dirty)
+  fi
+  if [[ "$component" -eq 1 ]]; then
+    notice_args+=(--component-build)
+  else
+    notice_args+=(--non-component-build)
+  fi
+  if [[ -L "$OUT/args.gn" ]]; then
+    echo "Refusing symlink args.gn: $OUT/args.gn" >&2
+    exit 1
+  fi
+  if [[ -f "$OUT/args.gn" ]]; then
+    notice_args+=(--gn-args "$OUT/args.gn")
+  fi
+  python3 -B "$REPO_ROOT/scripts/licenses/third_party_notices.py" \
+    "${notice_args[@]}" "$app_path"
+}
+
 if [[ "$component" -eq 1 ]]; then
   # Legacy multi-file package (dev only).
   copy_tree "$SOURCE_APP" "$STAGE/$AEGIS_MAC_APP_BUNDLE_NAME"
@@ -275,7 +400,7 @@ if [[ "$component" -eq 1 ]]; then
   done
   shopt -u nullglob
   APP_PATH="$STAGE/$AEGIS_MAC_APP_BUNDLE_NAME"
-  python3 -B "$REPO_ROOT/scripts/licenses/third_party_notices.py" install-macos "$APP_PATH"
+  install_macos_notices "$APP_PATH"
   bash "$ROOT_DIR/scripts/sign-chromium-app.sh" "$APP_PATH" "$STAGE"
 else
   # Single self-contained app.
@@ -288,7 +413,7 @@ else
       "$APP_PATH/Contents/Info.plist"
   # Keep Aegis-added licenses inside the App so app-only ZIP/DMG copies retain them.
   # This changes only the staged copy and must precede signing.
-  python3 -B "$REPO_ROOT/scripts/licenses/third_party_notices.py" install-macos "$APP_PATH"
+  install_macos_notices "$APP_PATH"
   bash "$ROOT_DIR/scripts/sign-chromium-app.sh" "$APP_PATH" "$STAGE"
 fi
 

@@ -168,3 +168,21 @@ test('文件选择前就显示正确语言，只接收浏览器父页面的消�
   change('chrome://aegis', dom.window, 'zh-Hant-HK');
   assert.equal(status.textContent, '請選擇要檢視的檔案。');
 });
+
+test('Word localizes only generated image descriptions, retaining author-supplied alt text', async () => {
+  const {context} = reader();
+  const bytes = readFileSync(new URL('meeting.docx', fixtures));
+  const descriptions = [];
+  context.mammoth = {
+    images: {imgElement: convert => convert},
+    async convertToHtml(input, {convertImage}) {
+      for (const altText of [undefined, '图片格式不受支持']) {
+        const image = await convertImage({contentType: 'image/tiff', altText});
+        descriptions.push(image.alt);
+      }
+      return {value: ''};
+    },
+  };
+  await context.AegisFileParser.parse('会议.docx', Uint8Array.from(bytes).buffer, 'auto', 'Unsupported image format');
+  assert.deepEqual(descriptions, ['Unsupported image format', '图片格式不受支持']);
+});

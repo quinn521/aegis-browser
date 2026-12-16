@@ -71,7 +71,7 @@ def _response(account, usage, now):
     return result
 
 
-def read_current(database_path, token, clock_ms, *, panel=None):
+def read_current(database_path, token, clock_ms, *, panel=None, project=None):
     """Resolve identity afresh and recheck it after any remote panel request."""
     if not isinstance(token, str) or not token or not token.isascii():
         return None
@@ -80,6 +80,11 @@ def read_current(database_path, token, clock_ms, *, panel=None):
     try:
         with closing(sqlite3.connect(uri, uri=True)) as db:
             db.row_factory = sqlite3.Row
+            # Optional account-scoped data must share the transaction that authorized it.
+            def result(identity, usage, timestamp):
+                snapshot = _response(identity, usage, timestamp)
+                return snapshot if project is None else project(db, identity, digest, snapshot, timestamp)
+
             db.execute('BEGIN')
             now = clock_ms()
             account = db.execute(CURRENT_ACCOUNT_SQL, (digest, now)).fetchone()
@@ -89,9 +94,9 @@ def read_current(database_path, token, clock_ms, *, panel=None):
                 _check_alpha_panel_scope(panel, account["panel_client"])
             binding = settlement.period(db, account['id'], account['period_id'])
             if binding is not None:
-                return _response(account, settlement.reading(db, account, binding), now)
+                return result(account, settlement.reading(db, account, binding), now)
             if panel is None or account["plan_id"] is None:
-                return _response(account, account, now)
+                return result(account, account, now)
             db.commit()
             observed = panel.read(account["panel_client"], clock_ms)
             db.execute('BEGIN')
@@ -104,7 +109,7 @@ def read_current(database_path, token, clock_ms, *, panel=None):
                 raise Unavailable("account or plan changed during panel read")
             binding = settlement.period(db, current['id'], current['period_id'])
             if binding is not None:
-                return _response(current, settlement.reading(db, current, binding), now)
-            return _response(current, observed, now)
+                return result(current, settlement.reading(db, current, binding), now)
+            return result(current, observed, now)
     except sqlite3.Error as error:
         raise Unavailable("account store unavailable") from error

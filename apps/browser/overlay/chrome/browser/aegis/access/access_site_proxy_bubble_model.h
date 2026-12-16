@@ -56,6 +56,8 @@ struct AccessSiteProxyBubbleSnapshot {
   std::string failure_reason;
   std::optional<std::string> strict_group;
   std::optional<std::string> selectable_strict_group;
+  bool fixed_https_admitted = false;
+  bool strict_requires_rebind = false;
   bool strict_binding_ready = false;
   bool strict_last_proxy_error = false;
 

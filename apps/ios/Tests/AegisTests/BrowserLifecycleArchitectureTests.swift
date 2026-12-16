@@ -19,6 +19,7 @@ final class BrowserPresentationCoordinatorTests: XCTestCase {
                 defer { browser.closeWindow() }
                 let tab = try XCTUnwrap(browser.activeTab)
                 let coordinator = AccessHostStoreCoordinator()
+                let url = URL(string: "https://manual-refresh.invalid/submit")!
                 if protected {
                     browser.hostCoordinator = coordinator
                     let host = try AccessSiteHost("manual-refresh.invalid")
@@ -31,7 +32,7 @@ final class BrowserPresentationCoordinatorTests: XCTestCase {
                     XCTAssertEqual(tab.boundHostName, host.rawValue)
                     XCTAssertFalse(tab.websiteDataStore.proxyConfigurations.isEmpty)
                 }
-                var request = URLRequest(url: URL(string: "https://manual-refresh.invalid/submit")!)
+                var request = URLRequest(url: url)
                 request.httpMethod = "POST"; request.httpBody = Data("original=one".utf8)
                 tab.load(request)
                 let identity = tab.currentAttemptIDForTests, store = tab.websiteDataStore

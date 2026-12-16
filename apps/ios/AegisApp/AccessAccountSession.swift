@@ -66,7 +66,10 @@ final class AccessAccountSession: ObservableObject {
         if case .ready = state { return false }
         return true
     }
-    var supportsAccountAuthorization: Bool { client != nil }
+    let supportsAccountAuthorization: Bool
+    let tcpRoutes = AccessAccountTCPRoutes()
+    let supportsTCPRoutes: Bool
+    private let fetchTCPRoutes: @MainActor (AccessAccountClient, AccessAccountCredential, String?) async throws -> AccessTCPGrant
     private let client: AccessAccountClient?
     private let keychain: AccessAccountKeychain
     private let uptime: () -> TimeInterval
@@ -81,13 +84,24 @@ final class AccessAccountSession: ObservableObject {
 
     convenience init(client: AccessAccountClient?, keychain: AccessAccountKeychain = .init(),
                      fetch: @escaping @Sendable (AccessAccountClient, AccessAccountCredential) async throws -> AccessAccountEntitlement = { try await $0.read($1) }) {
-        self.init(client: client, keychain: keychain,
-                  uptime: { ProcessInfo.processInfo.systemUptime }, fetch: fetch)
+        self.init(client: client, keychain: keychain, uptime: { ProcessInfo.processInfo.systemUptime }, fetch: fetch)
+    }
+
+    convenience init(client: AccessAccountClient?, keychain: AccessAccountKeychain = .init(), uptime: @escaping () -> TimeInterval,
+                     fetch: @escaping @Sendable (AccessAccountClient, AccessAccountCredential) async throws -> AccessAccountEntitlement = { try await $0.read($1) }) {
+        self.init(client: client, keychain: keychain, uptime: uptime, supportsTCPRoutes: false, allowsAccountDownloads: true, fetch: fetch)
     }
 
     init(client: AccessAccountClient?, keychain: AccessAccountKeychain = .init(),
-         uptime: @escaping () -> TimeInterval,
+         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         supportsTCPRoutes: Bool, allowsAccountDownloads: Bool = false,
+         fetchTCPRoutes: @escaping @MainActor (AccessAccountClient, AccessAccountCredential, String?) async throws -> AccessTCPGrant = {
+             try await $0.tcpRoutes($1, period: $2)
+         },
          fetch: @escaping @Sendable (AccessAccountClient, AccessAccountCredential) async throws -> AccessAccountEntitlement = { try await $0.read($1) }) {
+        self.supportsTCPRoutes = supportsTCPRoutes
+        self.supportsAccountAuthorization = allowsAccountDownloads && client != nil
+        self.fetchTCPRoutes = fetchTCPRoutes
         self.client = client
         self.keychain = keychain
         self.uptime = uptime
@@ -101,22 +115,23 @@ final class AccessAccountSession: ObservableObject {
         if let controlledOrigin = environment["AEGIS_ACCOUNT_SIM_ORIGIN"] {
             let candidate = try? AccessAccountClient(origin: controlledOrigin, allowSimulatorLoopback: true)
             let client = candidate?.endpoint.host == "127.0.0.1" ? candidate : nil
-            let session = AccessAccountSession(client: client, keychain: keychain)
+            let session = AccessAccountSession(client: client, keychain: keychain,
+                                               supportsTCPRoutes: environment["AEGIS_ACCOUNT_SIM_TCP_ROUTES"] == "YES")
             // Only a trusted local simulator launcher can supply these inputs.
             if environment["AEGIS_ACCOUNT_SIM_ACTION"] == "clear" { session.signOut() }
             if environment["AEGIS_ACCOUNT_SIM_ACTION"] == "bind" {
-                do {
-                    try session.stage(accountID: environment["AEGIS_ACCOUNT_SIM_ID"] ?? "",
-                                      token: environment["AEGIS_ACCOUNT_SIM_TOKEN"] ?? "")
-                } catch { session.signOut() }
+                session.bind(accountID: environment["AEGIS_ACCOUNT_SIM_ID"] ?? "",
+                             token: environment["AEGIS_ACCOUNT_SIM_TOKEN"] ?? "")
             }
             return session
         }
 #endif
-        return AccessAccountSession(client: try? AccessAccountClient(origin: origin), keychain: keychain)
+        return AccessAccountSession(client: try? AccessAccountClient(origin: origin), keychain: keychain,
+                                    supportsTCPRoutes: bundle.object(forInfoDictionaryKey: "AegisAccessAccountTCPRoutes") as? String == "YES")
     }
 
     func suspend() {
+        tcpRoutes.replace(nil)
         usageRefresh.identityDidChange()
         for grant in grants.values { grant.invalidate(client: client) }
         grants = grants.filter { $0.value.mode != .private }
@@ -192,6 +207,17 @@ final class AccessAccountSession: ObservableObject {
                     guard self.generation == generation else { return }
                     guard revalidateIdentity(credential) else { return }
                     try result.validate(for: credential.accountID)
+                    if supportsTCPRoutes {
+                        if lastSnapshot?.periodId != result.periodId { tcpRoutes.replace(nil) }
+                        var grant: AccessTCPGrant?
+                        if result.status == .active && result.freshness != .unavailable {
+                            do { grant = try await fetchTCPRoutes(client, credential, result.periodId) }
+                            catch AccountQueryError.unauthorized { throw AccountQueryError.unauthorized }
+                            catch { grant = nil }
+                        }
+                        guard self.generation == generation, revalidateIdentity(credential) else { return }
+                        tcpRoutes.replace(grant)
+                    }
                     lastSnapshot = result
                     let receivedUptime = uptime()
                     snapshotReceivedUptime = receivedUptime
@@ -205,6 +231,7 @@ final class AccessAccountSession: ObservableObject {
                     guard revalidateIdentity(credential) else { return }
                     if case AccountQueryError.unauthorized = error { signOut() }
                     else {
+                        tcpRoutes.replace(nil)
                         state = .unavailable
                         usageRefresh.didComplete(succeeded: false)
                     }
@@ -278,6 +305,7 @@ extension AccessAccountSession {
     func selectProxy(for tab: UUID, host: String, privateMode: Bool, privateAccount: String = "",
                      privateToken: String = "") -> Task<Bool, Never> {
         closeProxy(for: tab)
+        guard supportsAccountAuthorization else { return Task { false } }
         guard let host = RegisteredDomain.normalizedHost(host) else { return Task { false } }
         let grant = AccessTabGrant(host: host, mode: privateMode ? .private : .regular,
             privateCredential: privateMode ? client.map {
