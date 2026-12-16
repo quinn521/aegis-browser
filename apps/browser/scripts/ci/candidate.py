@@ -296,7 +296,10 @@ def verify_sync_v8(source, patches, incoming_pin):
     global_pin = browser_path + '/CHROMIUM_COMMIT'
     android_pin = browser_path + '/ci-pins/android.json'
     paths = (directory, global_pin, android_pin) if patches.name == 'patches-android' else (directory, global_pin)
-    revisions = product('log', '--first-parent', '--format=%H', 'HEAD', '--', *paths).splitlines()
+    head = product('rev-parse', '--verify', 'HEAD^{commit}')
+    # Follow both sides of a backflow even when a merge carries one parent's
+    # inputs unchanged. Path filtering keeps commits that introduce new inputs.
+    revisions = product('log', '--full-history', '--topo-order', '--format=%H', head, '--', *paths).splitlines()
     offline_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
     replay_trust = {repo: guard['scoped_git_trust'](repo, executable, offline_env) for repo in queries}
     offline_env.update(GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='', GIT_NO_REPLACE_OBJECTS='1',
@@ -306,7 +309,8 @@ def verify_sync_v8(source, patches, incoming_pin):
                        GIT_CONFIG_KEY_1='core.fsmonitor', GIT_CONFIG_VALUE_1='false')
     seen = set()
 
-    for revision in revisions:
+    # Try the current inputs even if the path-limited history omits HEAD.
+    for revision in dict.fromkeys((head, *revisions)):
         if patches.name == 'patches-android' and product('ls-tree', revision, '--', android_pin):
             pin = json.loads(product('cat-file', 'blob', f'{revision}:{android_pin}'))
             if pin.get('patchDirectory') != patches.name:
@@ -2636,11 +2640,12 @@ def build(name, evidence, *, mac_upstream=False):
                 if name == 'android':
                     from android_cipd import (
                         android_build_uses_private_inputs, require_legacy_android_output,
-                        require_sync_solutions, trusted_build_directory,
+                        require_sync_solutions, retire_android_access_inputs, trusted_build_directory,
                     )
                     private_inputs = android_build_uses_private_inputs(site, src, descriptor=site_fd,
                                                                        expected_identity=expected_identity)
                     if not private_inputs:
+                        retire_android_access_inputs(site, src, out)
                         require_legacy_android_output(site, src, out)
                         counter = tracking / 'build-number.json'
                         require_sync_solutions(site, [], files=[('src', counter.relative_to(src).as_posix())])
@@ -2801,8 +2806,20 @@ def build(name, evidence, *, mac_upstream=False):
                                                    src, evidence / 'gn-profile.log', out, minimum,
                                                    site_fd=site_fd, supervisor=supervisor)
                         require_android_candidate_paths(out)
-                    run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src,
-                        evidence / 'build.log', out, minimum, site_fd=site_fd, supervisor=supervisor)
+                    if name == 'android':
+                        core_script = evidence / 'build-android-access-core.sh'
+                        replace_file(core_script, _git_blob(
+                            ROOT, f'{product_commit}:apps/browser/scripts/build-android-access-core.sh',
+                            BROWSER / 'scripts/build-android-access-core.sh'))
+                        core = ['/bin/bash', core_script, src, out, '--product', ROOT, product_commit]
+                        run(core, src, evidence / 'android-access-core.log', out, minimum,
+                            site_fd=site_fd, supervisor=supervisor)
+                    try:
+                        run([ninja, '-C', out, '-j', str(max(1, int(config.get('jobs', 6)))), *targets], src,
+                            evidence / 'build.log', out, minimum, site_fd=site_fd, supervisor=supervisor)
+                    finally:
+                        if name == 'android' and os.path.lexists(out.parent / '.aegis-access-input'):
+                            subprocess.run([*core, '--cleanup'], cwd=src, check=True, stdin=subprocess.DEVNULL)
                     if name == 'android':
                         require_android_candidate_paths(out)
                         if args_file.read_text(encoding='utf-8') != expected_args:

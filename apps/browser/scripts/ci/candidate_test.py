@@ -261,7 +261,7 @@ finally:
 
             def run(command, cwd, log, *_args, **_options):
                 self.assertEqual(cwd, src)
-                if log.name in ('gn.log', 'build.log'):
+                if log.name in ('gn.log', 'android-access-core.log', 'build.log'):
                     self.assertIn(out, command)
                 if log.name == 'build.log':
                     self.assertEqual(command[-2:], ['chrome_public_apk', 'aegis_agent_core_unittests'])
@@ -352,7 +352,7 @@ finally:
                 self.assertEqual(stat.S_IMODE((out / 'args.gn').stat().st_mode), 0o644)
                 self.assertFalse((coordination / 'android-build-counter.json').exists())
                 self.assertEqual([row.args[2].name for row in invoke.call_args_list],
-                                 ['gn.log', 'build.log', 'acceptance.log'])
+                                 ['gn.log', 'android-access-core.log', 'build.log', 'acceptance.log'])
                 result = json.loads((evidence / 'result.json').read_bytes())
                 self.assertEqual(result['status'], 'candidate_validated')
                 self.assertEqual(result['artifactSha256'], ci.sha256(evidence / 'candidate.apk'))
@@ -681,7 +681,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                       'consume_android_number': lambda *a: None}
 
             def invoke(command, cwd, log, disk_path, minimum, **options):
-                if log.name in ('gn.log', 'build.log'):
+                if log.name in ('gn.log', 'android-access-core.log', 'build.log'):
                     self.assertEqual(options['site_fd'], 8)
                 if log.name == 'build.log':
                     self.assertEqual(command[-2:], ['chrome_public_apk', 'aegis_agent_core_unittests'])
@@ -731,8 +731,10 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     lambda job, site, verified, profile: {**verified, 'profile': profile})
                 ci.build('android', evidence)
 
-            self.assertEqual([invocation.args[0][0] for invocation in run.call_args_list[:2]],
-                             [job / 'src/buildtools/linux64/gn', job / 'src/third_party/ninja/ninja'])
+            self.assertEqual([invocation.args[0][0] for invocation in run.call_args_list[:3]],
+                             [job / 'src/buildtools/linux64/gn', '/bin/bash', job / 'src/third_party/ninja/ninja'])
+            self.assertEqual(run.call_args_list[1].args[0][1], evidence / 'build-android-access-core.sh')
+            self.assertEqual(run.call_args_list[1].args[0][-3:], ['--product', ci.ROOT, head])
             self.assertEqual(snapshot['create_snapshot'].call_args.kwargs['profile'], 'internal')
             snapshot['verify_private_inputs'].assert_called_once_with(job, site, identity, 'internal')
             inputs = {**identity, 'profile': 'internal'}
@@ -1283,6 +1285,40 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             self.assertEqual(ci.windows_system_executable('taskkill.exe'),
                              str(taskkill.resolve()))
 
+    def test_pinned_browser_input_bytes_survive_autocrlf_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src, checkout = root / 'export', root / 'checkout'
+            src.mkdir()
+            def git(*args):
+                return ci.git(src, *args)
+            git('init', '-q'); git('config', 'user.name', 'CI test')
+            git('config', 'user.email', 'ci@example.invalid')
+            git('config', 'core.autocrlf', 'false')
+            (src / 'value').write_bytes(b'base\n')
+            git('add', 'value'); git('commit', '-qm', 'base')
+            (src / 'value').write_bytes(b'fixed\n')
+            git('commit', '-qam', 'fix')
+            mail = subprocess.check_output(
+                [ci.git_executable(), '-C', str(src), 'format-patch', '-1', '--stdout'])
+            (src / '.gitattributes').write_bytes((ci.ROOT / '.gitattributes').read_bytes())
+            asset = 'apps/browser/overlay/components/webui/version/resources/aegis_product_logo.svg'
+            inputs = {'apps/browser/patches/fix.patch': mail,
+                      'apps/browser/patches/v8/fix.patch': mail,
+                      asset: (ci.ROOT / asset).read_bytes()}
+            for name, data in inputs.items():
+                destination = src / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(data)
+            git('add', '.gitattributes', *inputs); git('commit', '-qm', 'export pinned browser inputs')
+            # Reproduce the Windows host setting at initial checkout, before any
+            # consumer can normalize or interpret the exported patch stream.
+            subprocess.run([ci.git_executable(), '-c', 'core.autocrlf=true', 'clone',
+                            '-q', str(src), str(checkout)], check=True, shell=False)
+            for name, data in inputs.items():
+                with self.subTest(path=name):
+                    self.assertEqual((checkout / name).read_bytes(), data)
+
     def test_sync_replays_the_outgoing_product_revision_before_accepting_an_incoming_series(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -1307,6 +1343,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 ci.git(repo, 'config', 'user.email', 'test@example.invalid')
                 ci.git(repo, 'config', 'core.autocrlf', 'false')
                 ci.git(repo, 'config', 'commit.gpgsign', 'false')
+            ci.git(product, 'commit', '--allow-empty', '-qm', 'common product ancestor')
             (v8 / 'input').write_bytes(b'base\n')
             ci.git(v8, 'add', 'input')
             ci.git(v8, 'commit', '-qm', 'V8 base')
@@ -1325,6 +1362,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 (folder / 'series').write_text('fixture.patch\n')
             ci.git(product, 'add', '.')
             ci.git(product, 'commit', '-qm', 'accepted product inputs')
+            outgoing_product = ci.git(product, 'rev-parse', 'HEAD')
             ci.git(v8, 'commit', '--amend', '-qm', 'alternate replay identity')
             outgoing_v8 = ci.git(v8, 'rev-parse', 'HEAD')
             outgoing_chromium = ci.git(source, 'rev-parse', 'HEAD')
@@ -1367,6 +1405,28 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 with self.assertRaisesRegex(ValueError, 'authenticated outgoing patch series'):
                     ci.verify_sync_v8(source, patches, incoming)
                 product_boundary.unlink()
+
+                incoming_product = ci.git(product, 'rev-parse', 'HEAD')
+                ci.git(product, 'checkout', '-q', '--detach', outgoing_product + '^')
+                ci.git(product, 'checkout', incoming_product, '--', 'apps/browser')
+                ci.git(product, 'commit', '-qm', 'upstream product inputs')
+                upstream_product = ci.git(product, 'rev-parse', 'HEAD')
+                # The accepted product inputs exist on another branch but are not ancestors yet.
+                with self.assertRaisesRegex(ValueError, 'authenticated outgoing patch series'):
+                    ci.verify_sync_v8(source, patches, incoming)
+
+                # Keep the incoming inputs in the backflow and put the accepted inputs on its second parent.
+                ci.git(product, 'merge', '--no-ff', '-s', 'ours', '-qm', 'backflow', outgoing_product)
+                backflow_product = ci.git(product, 'rev-parse', 'HEAD')
+                with self.subTest(product_revision='backflow head'):
+                    ci.verify_sync_v8(source, patches, incoming)
+                ci.git(product, 'checkout', '-q', '--detach', upstream_product)
+                ci.git(product, 'merge', '--no-ff', '-qm', 'GitHub merge of backflow PR', backflow_product)
+                self.assertEqual(ci.git(product, 'rev-parse', 'HEAD^2^2'), outgoing_product)
+                with self.subTest(product_revision='merged backflow PR'):
+                    ci.verify_sync_v8(source, patches, incoming)
+                self.assertEqual(ci.git(source, 'rev-parse', 'HEAD'), outgoing_chromium)
+                self.assertEqual(ci.git(v8, 'rev-parse', 'HEAD'), outgoing_v8)
 
                 (v8 / 'input').write_bytes(b'changed\n')
                 with self.assertRaisesRegex(ValueError, 'local V8 changes'):
@@ -2183,6 +2243,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
             ('aarch64', 'import("//internal.gni")\n', 'gn-profile.log', 'aegis_android_internal_access_options = false', None),
             ('x86_64', 'aegis_android_internal_access_options = false\n', 'gn-profile-template.log',
              'Android 基础参数不得开启内部 Access Options', None),
+            ('x86_64', '', 'build.log', 'ninja failed', 'ninja'),
             ('x86_64', '', None, 'Android Git dependencies changed during compilation', 'dependencies'),
             ('x86_64', '', None, 'Android candidate GN arguments changed during compilation', 'args'),
             ('x86_64', '', 'gn-profile-after.log', 'aegis_android_internal_access_options = false', 'effective'),
@@ -2224,6 +2285,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     (ci.BROWSER / 'scripts/ci/android_cipd.py').read_bytes())
                 supervisor_contents = (ci.BROWSER / 'scripts/build_processes.py').read_text()
                 (browser / 'scripts/build_processes.py').write_text('raise SystemExit(99)')
+                (browser / 'scripts/build-android-access-core.sh').write_text('exit 97\n')
                 verifier = ci.BROWSER / 'scripts/android-build-profile.sh'
                 verifier_contents = verifier.read_bytes()
                 (browser / 'scripts' / verifier.name).write_text('echo changed-helper >&2; exit 99\n')
@@ -2233,8 +2295,8 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     'aegis_android_access_product_channel = "alpha"\n')
                 effective = {
                     'aegis_android_internal_access_options': 'false' if compile_apk else 'true',
-                    'aegis_android_access_product_channel': '"unknown"' if compile_apk else '"alpha"',
-                    'android_channel': '"default"',
+                    'aegis_android_access_product_channel': '"debug"' if compile_apk else '"alpha"',
+                    'android_channel': '"dev"',
                     'chrome_public_manifest_package': '"com.gcsa.aegis"',
                     'host_cpu': '"x64"',
                     'target_os': '"android"',
@@ -2249,6 +2311,9 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                               '[ "$5" = --json ] && [ "$6" = -q ] &&\n'
                               'cat effective-args.json\n')
                 ninja_script = '#!/bin/sh\ntouch ninja-invoked\n'
+                ninja_script += 'ln "$2/../.aegis-access-input/${2##*/}/input" "$2/copy" || exit 98\n'
+                if drift == 'ninja':
+                    ninja_script += 'echo "ninja failed"; exit 42\n'
                 if drift == 'stale':
                     ninja_script += 'test ! -e "$2/obj/browser.dex" || exit 91\n'
                 if drift == 'args':
@@ -2280,6 +2345,18 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                         return template.encode()
                     if args == ('show', f'{commit}:apps/browser/scripts/build_processes.py'):
                         return supervisor_contents
+                    if args == ('show', f'{commit}:apps/browser/scripts/build-android-access-core.sh'):
+                        self.assertEqual(source_path, ci.ROOT)
+                        self.assertTrue(binary)
+                        return b'''set -eu
+stage="$1/out/.aegis-access-input/${2##*/}"
+if [ "${6:-}" = --cleanup ]; then
+  unlink "$stage/input"
+else
+  mkdir -p "$stage"
+  touch "$stage/input" "$2/core-built"
+fi
+'''
                     if args == ('show', f'{commit}:apps/browser/scripts/android-build-profile.sh'):
                         self.assertEqual(source_path, ci.ROOT)
                         self.assertTrue(binary)
@@ -2319,6 +2396,9 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 self.assertEqual((evidence / verifier.name).read_bytes(), verifier_contents)
                 if (source / 'generated-args.gn').exists():
                     self.assertNotIn('android_static_analysis', (source / 'generated-args.gn').read_text())
+                if compile_apk:
+                    self.assertEqual((output / 'copy').stat().st_nlink, 1)
+                self.assertEqual((output / 'core-built').exists(), compile_apk)
                 self.assertEqual((source / 'ninja-invoked').exists(), compile_apk)
                 if log:
                     self.assertIn(diagnostic, (evidence / log).read_text())

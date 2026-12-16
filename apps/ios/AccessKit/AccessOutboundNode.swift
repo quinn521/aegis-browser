@@ -5,6 +5,7 @@ import Foundation
 public enum AccessOutboundProfileKey: String, Codable, Sendable {
     case vlessRawReality = "vless.raw.reality"
     case vlessWsTls = "vless.ws.tls"
+    case vlessXhttpTls = "vless.xhttp.tls"
     case vlessRawTls = "vless.raw.tls"
     case vlessGrpcReality = "vless.grpc.reality"
 
@@ -30,6 +31,7 @@ public enum AccessOutboundProfileKey: String, Codable, Sendable {
 public enum AccessOutboundNode: Codable, Equatable, Sendable {
     case realityVision(AccessRealityVisionParameters)
     case vlessWebSocketTLS(AccessVLESSWebSocketTLSParameters)
+    case vlessXHTTPTLS(AccessVLESSXHTTPTLSParameters)
     case vlessTCPTLSVision(AccessVLESSTCPTLSVisionParameters)
     case vlessGRPCReality(AccessVLESSGRPCRealityParameters)
 
@@ -72,6 +74,7 @@ public enum AccessOutboundNode: Codable, Equatable, Sendable {
     public enum Transport: Codable, Equatable, Sendable {
         case raw
         case ws(path: String, host: String)
+        case xhttp(path: String, host: String, mode: String)
         case grpc(serviceName: String)
         case httpupgrade(path: String, host: String)
         case hysteria(upMbps: Int, downMbps: Int)
@@ -79,12 +82,18 @@ public enum AccessOutboundNode: Codable, Equatable, Sendable {
         private enum CodingKeys: String, CodingKey {
             case raw = "raw"
             case ws = "ws"
+            case xhttp = "xhttp"
             case grpc = "grpc"
             case httpupgrade, hysteria
         }
         private enum WsCodingKeys: String, CodingKey {
             case path = "path"
             case host = "host"
+        }
+        private enum XhttpCodingKeys: String, CodingKey {
+            case path = "path"
+            case host = "host"
+            case mode = "mode"
         }
         private enum HttpupgradeCodingKeys: String, CodingKey { case path, host }
         private enum HysteriaCodingKeys: String, CodingKey { case upMbps, downMbps }
@@ -120,6 +129,7 @@ public enum AccessOutboundNode: Codable, Equatable, Sendable {
         switch self {
         case .realityVision: .vlessRawReality
         case .vlessWebSocketTLS: .vlessWsTls
+        case .vlessXHTTPTLS: .vlessXhttpTls
         case .vlessTCPTLSVision: .vlessRawTls
         case .vlessGRPCReality: .vlessGrpcReality
         case .additionalTLS(let parameters): parameters.profileKey
@@ -130,6 +140,7 @@ public enum AccessOutboundNode: Codable, Equatable, Sendable {
         switch self {
         case .realityVision(let parameters): Endpoint(address: parameters.address, port: parameters.port)
         case .vlessWebSocketTLS(let parameters): Endpoint(address: parameters.address, port: parameters.port)
+        case .vlessXHTTPTLS(let parameters): Endpoint(address: parameters.address, port: parameters.port)
         case .vlessTCPTLSVision(let parameters): Endpoint(address: parameters.address, port: parameters.port)
         case .vlessGRPCReality(let parameters): Endpoint(address: parameters.address, port: parameters.port)
         case .additionalTLS(let parameters): parameters.endpoint
@@ -144,6 +155,8 @@ public enum AccessOutboundNode: Codable, Equatable, Sendable {
                      publicKey: parameters.publicKey, shortID: parameters.shortID, spiderX: parameters.spiderX)
         case .vlessWebSocketTLS(let parameters):
             .tls(serverName: parameters.serverName, fingerprint: parameters.fingerprint, alpn: parameters.alpn)
+        case .vlessXHTTPTLS(let parameters):
+            .tls(serverName: parameters.serverName, fingerprint: parameters.fingerprint, alpn: "")
         case .vlessTCPTLSVision(let parameters):
             .tls(serverName: parameters.serverName, fingerprint: parameters.fingerprint, alpn: "")
         case .vlessGRPCReality(let parameters):
@@ -156,6 +169,7 @@ public enum AccessOutboundNode: Codable, Equatable, Sendable {
         switch self {
         case .realityVision, .vlessTCPTLSVision: .raw
         case .vlessWebSocketTLS(let parameters): .ws(path: parameters.path, host: parameters.requestHost)
+        case .vlessXHTTPTLS(let parameters): .xhttp(path: parameters.path, host: parameters.requestHost, mode: parameters.mode)
         case .vlessGRPCReality(let parameters): .grpc(serviceName: parameters.serviceName)
         case .additionalTLS(let parameters): parameters.transport
         }
@@ -168,6 +182,8 @@ public enum AccessOutboundNode: Codable, Equatable, Sendable {
             .vless(userID: parameters.userID, encryption: AccessRealityVisionParameters.admittedEncryption,
                    flow: AccessRealityVisionParameters.admittedFlow)
         case .vlessWebSocketTLS(let parameters):
+            .vless(userID: parameters.userID, encryption: "none", flow: nil)
+        case .vlessXHTTPTLS(let parameters):
             .vless(userID: parameters.userID, encryption: "none", flow: nil)
         case .vlessTCPTLSVision(let parameters):
             .vless(userID: parameters.userID, encryption: AccessRealityVisionParameters.admittedEncryption,
@@ -204,6 +220,12 @@ public enum AccessOutboundNode: Codable, Equatable, Sendable {
             self = .vlessWebSocketTLS(try AccessVLESSWebSocketTLSParameters(
                 address: endpoint.address, port: endpoint.port, userID: userID, serverName: serverName,
                 requestHost: host, path: path, fingerprint: fingerprint, alpn: alpn
+            ))
+        case (.vless, .tls(let serverName, let fingerprint, ""), .xhttp(let path, let host, let mode),
+              .vless(let userID, "none", nil)):
+            self = .vlessXHTTPTLS(try AccessVLESSXHTTPTLSParameters(
+                address: endpoint.address, port: endpoint.port, userID: userID, serverName: serverName,
+                requestHost: host, path: path, mode: mode, fingerprint: fingerprint
             ))
         case (.vless, .tls(let serverName, let fingerprint, ""), .raw,
               .vless(let userID, AccessRealityVisionParameters.admittedEncryption,

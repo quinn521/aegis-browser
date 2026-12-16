@@ -351,6 +351,7 @@ mkdir -p "$identity_browser"/{args,ci-pins,config,scripts/ci,patches-android/v8}
 cp "$SCRIPT_DIR"/{aegis-mac-app.mjs,android-build-profile.sh,apply-patches.sh,build-android.sh,common.sh,package-android.sh,patch-lineage.mjs,release-contract.py,status.sh,verify-build-source.py,write-build-identity.mjs} \
   "$identity_browser/scripts/"
 cp "$SCRIPT_DIR"/ci/{android_apk.py,android_build_snapshot.py,android_cipd.py,candidate.py} "$identity_browser/scripts/ci/"
+printf '%s\n' 'test -d "$2"' > "$identity_browser/scripts/build-android-access-core.sh"
 # Use fixed fixture metadata so production version bumps do not change this test.
 sed -e 's/^android_override_version_name = .*/android_override_version_name = "Ver 7.5 (346)"/' \
   -e 's/^android_override_version_code = .*/android_override_version_code = "2007000346"/' \
@@ -550,7 +551,7 @@ case "$1" in
     printf '%s\n' "${3#--args=}" > "$2/args.gn"
     printf '# rebuilt official graph\n' > "$2/build.ninja" ;;
   args)
-    printf '%s\n' '[{"name":"aegis_android_internal_access_options","default":{"value":"false"}},{"name":"aegis_android_access_product_channel","default":{"value":"\"unknown\""}},{"name":"android_channel","default":{"value":"\"default\""}},{"name":"chrome_public_manifest_package","default":{"value":"\"com.gcsa.aegis\""}},{"name":"host_cpu","default":{"value":"\"x64\""}},{"name":"target_os","default":{"value":"\"android\""}},{"name":"target_cpu","default":{"value":"\"arm64\""}}]' ;;
+    printf '%s\n' '[{"name":"aegis_android_internal_access_options","default":{"value":"false"}},{"name":"aegis_android_access_product_channel","default":{"value":"\"debug\""}},{"name":"android_channel","default":{"value":"\"dev\""}},{"name":"chrome_public_manifest_package","default":{"value":"\"com.gcsa.aegis\""}},{"name":"host_cpu","default":{"value":"\"x64\""}},{"name":"target_os","default":{"value":"\"android\""}},{"name":"target_cpu","default":{"value":"\"arm64\""}}]' ;;
   *) echo fixture-tool ;;
 esac
 TOOL
@@ -690,7 +691,25 @@ cp "$identity_out/args.gn" "$TEST_ROOT/bound-args.gn"
 printf '\n# changed args bytes with equivalent GN settings\n' >> "$identity_out/args.gn"
 expect_status_receipt_failure 'does not match the build receipt'
 cp "$TEST_ROOT/bound-args.gn" "$identity_out/args.gn"
-fixture_git "$identity_product" commit --allow-empty -qm 'Different product revision'
+# Advance the clean product checkout after the build selected its staging commit.
+cp "$identity_out/.aegis-apk-build.json" "$TEST_ROOT/before-drift.json"
+cat > "$build_bin/python3" <<'TOOL'
+#!/usr/bin/env bash
+set -eu
+if [[ "$1" == */verify-build-source.py ]]; then
+  "$REAL_PYTHON" "$@"
+  git -C "$DRIFT_PRODUCT" -c user.name=Fixture -c user.email=fixture@example.invalid \
+    commit --no-gpg-sign --allow-empty -qm 'Different product revision'
+  exit 0
+fi
+exec "$REAL_PYTHON" "$@"
+TOOL
+chmod +x "$build_bin/python3"
+DRIFT_PRODUCT="$identity_product" REAL_PYTHON="$REAL_PYTHON" \
+  expect_failure 'Build accepted product drift before staging' 'does not match the Access core commit' identity_build
+unlink "$build_bin/python3"
+cmp "$TEST_ROOT/before-drift.json" "$identity_out/.aegis-apk-build.json"
+cmp "$TEST_ROOT/compiled.apk" "$identity_apk"
 expect_failure 'Package reused a receipt for another product commit' 'product, source or output changed' \
   identity_package "$TEST_ROOT/wrong-product-dist"
 [[ ! -e "$TEST_ROOT/wrong-product-dist" ]]

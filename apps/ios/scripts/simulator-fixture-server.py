@@ -9,6 +9,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.client import HTTPConnection
+from pathlib import Path
 from socketserver import TCPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -67,6 +68,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         query = parse_qs(urlsplit(self.path).query)
+        if path == "/file-viewer/meeting.docx":
+            sample = Path(__file__).resolve().parents[1] / "Tests/Fixtures/file-viewer/meeting.docx"
+            return self.respond(200, sample.read_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                {"Content-Disposition": 'attachment; filename="meeting.docx"'})
         if path in ("/enhancements/page", "/enhancements/frame"):
             html = """<!doctype html><html><head><meta name="viewport" content="width=device-width"><title>网站增强验收</title>
 <script>window.aegisOrder=!!document.documentElement.dataset.early;
@@ -124,6 +129,17 @@ window.addEventListener('copy',e=>{window.copyBlocked=true;e.preventDefault();})
             </script>''', "text/html; charset=utf-8", {"Cache-Control": "no-store"})
         if path == "/security/worker":
             return self.respond(200, "onmessage=()=>{let result={offscreen:typeof OffscreenCanvas!=='undefined'};try{const c=new OffscreenCanvas(4,4);c.getContext('2d').getImageData(0,0,1,1);result.readable=true;}catch{result.readable=false;}postMessage(result)};", "application/javascript")
+        if path == "/site-location-check":
+            return self.respond(200, """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>本站定位读数</title><style>body{font:20px system-ui;margin:24px}button{font:inherit;padding:10px}</style>
+<h1>本站定位读数</h1><button id="read">读取网页位置</button><p id="result" role="status"></p>
+<script>document.querySelector("#read").onclick = () => {
+ const output = document.querySelector("#result");
+ output.textContent = "等候定位";
+ navigator.geolocation.getCurrentPosition(p => {
+   output.textContent = "网页坐标 " + p.coords.latitude.toFixed(3) + ", " + p.coords.longitude.toFixed(3);
+ }, e => { output.textContent = "定位错误 " + e.code; }, {maximumAge:0, timeout:20000});
+};</script>""", "text/html; charset=utf-8", {"Cache-Control": "no-store"})
         if path == "/article":
             marker = query.get("case", [""])[0]
             article = ARTICLE

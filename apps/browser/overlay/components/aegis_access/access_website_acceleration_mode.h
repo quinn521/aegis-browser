@@ -55,11 +55,13 @@ std::optional<WebsiteSiteRouteChoice> ParseWebsiteSiteRouteChoice(
 std::string_view WebsiteSiteRouteChoiceToString(WebsiteSiteRouteChoice choice);
 
 // Resolves effective mode: Private/OTR profiles and builds outside the Beta
-// rollout gate always resolve to kManual without mutating regular prefs.
+// rollout gate always resolve to kManual without mutating regular prefs;
+// Global mode additionally requires `global_mode_admitted` (DEV / Alpha only).
 WebsiteAccelerationMode EffectiveWebsiteAccelerationMode(
     WebsiteAccelerationMode configured_mode,
     bool is_off_the_record,
-    bool account_acceleration_admitted);
+    bool account_acceleration_admitted,
+    bool global_mode_admitted = true);
 
 // Evaluates Global mode availability and fail-closed partition-config posture.
 GlobalModeEvaluation EvaluateWebsiteGlobalMode(
@@ -72,7 +74,8 @@ GlobalModeEvaluation EvaluateWebsiteGlobalMode(
     bool catalog_has_nodes,
     bool core_preparing,
     bool core_ready,
-    bool catalog_failed = false);
+    bool catalog_failed = false,
+    bool global_mode_admitted = true);
 
 // Returns true for hosts that must ALWAYS bypass Global mode proxy routing:
 // - The configured Aegis Link portal domain and its subdomains

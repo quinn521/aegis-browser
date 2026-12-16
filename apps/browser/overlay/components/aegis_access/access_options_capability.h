@@ -140,5 +140,15 @@ inline bool CanUseAutomaticCategoriesAndCustomRules(
   return identity.channel == ChannelNamespace::kDev ||
          identity.channel == ChannelNamespace::kAlpha;
 }
+
+// Global ("全部使用代理") acceleration mode is restricted strictly to DEV and
+// Alpha builds across macOS, iOS, and Android; Beta and Stable/Release builds
+// hide the entry and unconditionally fall back to Manual mode.
+inline bool CanUseGlobalAccelerationMode(
+    const AccessBuildIdentity& identity,
+    bool dev_local_node_allowed) {
+  return CanUseAutomaticCategoriesAndCustomRules(identity,
+                                                 dev_local_node_allowed);
+}
 }  // namespace aegis_access
 #endif

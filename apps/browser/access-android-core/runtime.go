@@ -134,7 +134,7 @@ func validStreamSettings(raw json.RawMessage) bool {
 	for key, value := range stream {
 		switch key {
 		case "network":
-			if !oneOf(value, "tcp", "ws", "grpc", "httpupgrade", "hysteria") {
+			if !oneOf(value, "tcp", "ws", "grpc", "httpupgrade", "hysteria", "xhttp") {
 				return false
 			}
 		case "security":
@@ -151,6 +151,10 @@ func validStreamSettings(raw json.RawMessage) bool {
 			}
 		case "wsSettings", "httpupgradeSettings":
 			if !hasOnlyFields(value, "host", "path") {
+				return false
+			}
+		case "xhttpSettings":
+			if !hasOnlyFields(value, "host", "path", "mode") {
 				return false
 			}
 		case "grpcSettings":
@@ -354,8 +358,17 @@ func (c *coreInstance) close() int {
 		c.listener.revoke()
 	}
 	c.streamsMu.Lock()
+	streamIDs := make([]int64, 0, len(c.streams))
+	for id := range c.streams {
+		streamIDs = append(streamIDs, id)
+	}
 	c.streams = nil
 	c.streamsMu.Unlock()
+	for _, id := range streamIDs {
+		// Interrupt any in-flight Read/Write before stopping the runtime so
+		// callers waiting on MayBlock threads cannot hang after destroy().
+		c.runtime.CloseStream(id)
+	}
 	err := c.runtime.Stop()
 	if c.listener != nil {
 		c.listener.release()

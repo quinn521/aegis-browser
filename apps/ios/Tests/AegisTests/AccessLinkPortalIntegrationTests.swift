@@ -1,4 +1,4 @@
-import AccessKit
+@testable import AccessKit
 import CryptoKit
 import Foundation
 import Network
@@ -16,6 +16,7 @@ private final class LoopbackPortalServer: @unchecked Sendable {
     var authenticated = true
     var accountID = "acct_alpha"
     var includeQuotaFields = true
+    var includeTieredMultiProtocolNodes = false
     var logoutCount = 0
     var rulesText = "+gcsa-accel.example.com\n-google.com\n"
 
@@ -78,6 +79,7 @@ private final class LoopbackPortalServer: @unchecked Sendable {
         let isAuth = authenticated
         let currentAccount = accountID
         let withQuota = includeQuotaFields
+        let useTieredNodes = includeTieredMultiProtocolNodes
         let activeRulesText = rulesText
         if method == "POST" && path == "/api/v1/auth/logout" {
             authenticated = false
@@ -117,6 +119,19 @@ private final class LoopbackPortalServer: @unchecked Sendable {
                 body: #"{"data":{"state":"active","current_period":{"plan_name":"Aegis Beta Pro"}}}"#
             )
         case "/api/v1/me/browser-proxies":
+            if useTieredNodes {
+                return jsonResponse(
+                    status: 200,
+                    body: """
+                    {"data":{"items":[
+                      {"id":"direct-1","host":"198.51.100.11","port":443,"protocol":"vless","transport":"tcp","security":"reality","flow":"xtls-rprx-vision","uuid":"\(Self.uuid1)","server_name":"reality.example.com","public_key":"\(Self.pubKey1)","short_id":"01020304","fingerprint":"chrome"},
+                      {"id":"skip-anytls","host":"198.51.100.15","port":443,"protocol":"anytls","password":"ignored-password"},
+                      {"id":"boost-hy2","host":"hy2.example.com","port":8443,"protocol":"hysteria2","transport":"hysteria","security":"tls","password":"hy2-password","server_name":"hy2.example.com","up_mbps":50,"down_mbps":200},
+                      {"id":"us-xhttp-cf","host":"cf.example.com","port":443,"protocol":"vless","transport":"xhttp","security":"tls","uuid":"\(Self.uuid2)","server_name":"cf.example.com","xhttp_path":"/xhttp","xhttp_host":"cf.example.com","xhttp_mode":"auto","fingerprint":"chrome"}
+                    ]}}
+                    """
+                )
+            }
             return jsonResponse(
                 status: 200,
                 body: """
@@ -321,6 +336,70 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         XCTAssertFalse(cookieSession.permitsManagedConnection)
     }
 
+    func testLoopbackPortalMultiProtocolTieredSchedulingAndNetworkRecovery() async throws {
+        let server = try LoopbackPortalServer()
+        server.includeTieredMultiProtocolNodes = true
+        addTeardownBlock { server.stop() }
+
+        let client = try AccessLinkPortalClient(
+            origin: "http://127.0.0.1:\(server.port)",
+            allowSimulatorLoopback: true
+        )
+        let keychain = AccessLinkPortalKeychain(service: "test.link.tiered." + UUID().uuidString)
+        addTeardownBlock { try? keychain.save(nil) }
+
+        let suiteName = "test.link.tiered.defaults." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+
+        let session = AccessLinkPortalSession(
+            channel: .beta,
+            client: client,
+            keychain: keychain,
+            defaults: defaults
+        )
+        let bindTask = try XCTUnwrap(session.bindSession(accountID: "acct_alpha", sessionToken: "tok_tiered"))
+        await bindTask.value
+
+        // 1. Daily default stays on Tier 1 VLESS REALITY Vision; unsupported anytls row skipped cleanly.
+        guard case .realityVision(let initial) = try session.selectActiveOutboundNodeForDemand() else {
+            return XCTFail("Expected Tier 1 VLESS REALITY Vision daily default")
+        }
+        XCTAssertEqual(initial.address, "198.51.100.11")
+
+        // 2. HD video demand + >=250ms probe promotes to Tier 2 Hysteria2.
+        session.recordHighBandwidthVideoDemand()
+        session.recordHealthProbeResult(statusCode: 204, latencyMs: 320)
+        guard case .additionalTLS(let boosted) = try session.selectActiveOutboundNodeForDemand() else {
+            return XCTFail("Expected Tier 2 Hysteria2 boost")
+        }
+        XCTAssertEqual(boosted.profileKey, .hysteria2)
+        XCTAssertEqual(boosted.endpoint.address, "hy2.example.com")
+
+        // 3. Local UDP throttling (slower than Tier 1 baseline) falls back cleanly to Tier 1 without flapping.
+        session.recordHealthProbeResult(statusCode: 204, latencyMs: 410)
+        guard case .realityVision(let backToPrimary) = try session.selectActiveOutboundNodeForDemand() else {
+            return XCTFail("Expected fallback to Tier 1 after UDP throttle detection")
+        }
+        XCTAssertEqual(backToPrimary.address, "198.51.100.11")
+
+        // 4. Direct outages (2 consecutive failures) fall back straight to Tier 3 US-XHTTP-CF (skipping throttled UDP).
+        session.recordHealthProbeResult(statusCode: 502)
+        session.recordHealthProbeResult(statusCode: 502)
+        guard case .vlessXHTTPTLS(let cdnNode) = try session.selectActiveOutboundNodeForDemand() else {
+            return XCTFail("Expected Tier 3 VLESS XHTTP TLS fallback")
+        }
+        XCTAssertEqual(cdnNode.address, "cf.example.com")
+        XCTAssertEqual(cdnNode.path, "/xhttp")
+
+        // 5. Network change clears UDP throttle and recovers back to Tier 1.
+        session.handleNetworkChanged()
+        guard case .realityVision(let recovered) = try session.selectActiveOutboundNodeForDemand() else {
+            return XCTFail("Expected recovery to Tier 1 after network change")
+        }
+        XCTAssertEqual(recovered.address, "198.51.100.11")
+    }
+
     func testCoordinatorGlobalAndDualSourceAutomaticRoutingWithPortalSession() async throws {
         let server = try LoopbackPortalServer()
         addTeardownBlock { server.stop() }
@@ -337,7 +416,7 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
 
         let portal = AccessLinkPortalSession(
-            channel: .beta,
+            channel: .alpha,
             client: client,
             keychain: keychain,
             defaults: defaults
@@ -358,7 +437,7 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         }
         let coordinator = AccessHostStoreCoordinator(
             publisher: publisher,
-            channel: .beta,
+            channel: .alpha,
             accountWebsiteRoutes: true,
             locationPreferences: defaults,
             websiteRoutePolicy: AccessWebsiteRoutePolicy()
@@ -370,12 +449,13 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         let tab = try XCTUnwrap(browser.activeTab)
 
         // 1. Fresh install defaults to Manual mode.
+        XCTAssertTrue(coordinator.supportsGlobalAccelerationMode)
         XCTAssertFalse(coordinator.automaticSelected)
         XCTAssertFalse(coordinator.globalSelected)
         let ordinaryURL = try XCTUnwrap(URL(string: "https://ordinary.example.com/"))
         XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: ordinaryURL))
 
-        // 2. Global mode while signed out is fail-closed (canSendMainFrame == false),
+        // 2. Global mode (DEV/Alpha only) while signed out is fail-closed (canSendMainFrame == false),
         //    while region-probe & loopback hosts bypass direct, and "切回手动" restores Manual.
         try coordinator.selectGlobal(for: tab)
         XCTAssertTrue(coordinator.globalSelected)
@@ -405,6 +485,130 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         // 4. Sign-out immediately disables GCSA rules in Automatic mode.
         await portal.signOut(remoteLogout: true)
         XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: gcsaProxyURL))
+    }
+
+    func testBetaDisablesGlobalModeAndEnablesFreshInstallBidirectionalReturnToMainland() async throws {
+        let server = try LoopbackPortalServer()
+        addTeardownBlock { server.stop() }
+
+        let client = try AccessLinkPortalClient(
+            origin: "http://127.0.0.1:\(server.port)",
+            allowSimulatorLoopback: true
+        )
+        let keychain = AccessLinkPortalKeychain(service: "test.link.beta.return." + UUID().uuidString)
+        addTeardownBlock { try? keychain.save(nil) }
+
+        let suite = "test.link.beta.return.defaults." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        // Simulate pre-existing stored Global mode from an older DEV/Alpha install.
+        defaults.set(AccessWebsiteAccelerationMode.global.rawValue, forKey: "browser.websiteAcceleration.mode.v1")
+
+        let storageDir = FileManager.default.temporaryDirectory.appendingPathComponent("beta-return-geosite-" + UUID().uuidString)
+        let geoService = "aegis.beta.return.geosite." + UUID().uuidString
+        let storage = AccessGeoSiteStorage(directory: storageDir, service: geoService)
+        defer {
+            SecItemDelete([
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: geoService,
+            ] as CFDictionary)
+            try? FileManager.default.removeItem(at: storageDir)
+        }
+        final class MutableClock: @unchecked Sendable {
+            var now: Date
+            init(_ now: Date) { self.now = now }
+        }
+        let clock = MutableClock(AccessGeoSiteTestVector.now)
+        let cache = AccessGeoSiteCache(
+            storage: storage,
+            time: .init(wall: { clock.now }, uptime: { 1_000_000 })
+        )
+        await cache.restore(migrating: .init(categories: [], automaticScope: .all, mainlandEnabled: false, regionSource: .automatic))
+        XCTAssertEqual(cache.status, .ready)
+
+        let portal = AccessLinkPortalSession(
+            channel: .beta,
+            client: client,
+            keychain: keychain,
+            defaults: defaults
+        )
+        let resolver = AccessNetworkRegionResolver(
+            lookup: { AccessNetworkRegionLookup.Detection(region: .outsideMainland, countryCode: "US") },
+            monitorNetwork: false
+        )
+        let coordinator = AccessHostStoreCoordinator(
+            channel: .beta,
+            accountWebsiteRoutes: true,
+            locationPreferences: defaults,
+            geoSiteCache: cache,
+            networkRegion: resolver
+        )
+        coordinator.attachLinkPortalSession(portal)
+
+        let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: coordinator)
+        defer { browser.closeWindow() }
+        browser.setWindowForeground(true)
+        coordinator.setGeoSiteForeground(window: browser.standardProfileID, eligible: true)
+        let tab = try XCTUnwrap(browser.activeTab)
+
+        // 1. Beta hides and rejects Global mode, even if previously persisted in defaults.
+        XCTAssertFalse(coordinator.supportsGlobalAccelerationMode)
+        XCTAssertFalse(coordinator.globalSelected)
+        XCTAssertFalse(coordinator.isGlobalFailClosed)
+        XCTAssertThrowsError(try coordinator.selectGlobal(for: tab))
+        coordinator.setWebsiteAccelerationMode(.global, for: tab)
+        XCTAssertFalse(coordinator.globalSelected)
+        let ordinaryURL = try XCTUnwrap(URL(string: "https://ordinary.example.com/"))
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: ordinaryURL))
+        XCTAssertTrue(coordinator.canSendMainFrame(tab: tab, url: ordinaryURL))
+
+        // 2. Beta Automatic mode supports full bidirectional cross-region routing on fresh install
+        //    (including "国外回流" outsideMainland -> Mainland China sites even with default mainlandEnabled == false).
+        let bind = try XCTUnwrap(portal.bindSession(accountID: "acct_alpha", sessionToken: "tok_alpha"))
+        await bind.value
+        coordinator.setWebsiteAccelerationMode(.smart, for: tab)
+
+        // With unknown automatic region (no manual override and resolver not yet populated),
+        // unrelated ordinary sites must stay navigable instead of being held as .indeterminate.
+        XCTAssertFalse(coordinator.isMainFrameRouteIndeterminate(tab: tab, url: ordinaryURL))
+        XCTAssertTrue(coordinator.canSendMainFrame(tab: tab, url: ordinaryURL))
+
+        coordinator.setPortalManualRegionOverride(.outsideMainland)
+
+        let doubanURL = try XCTUnwrap(URL(string: "https://www.douban.com/"))
+        let chatgptURL = try XCTUnwrap(URL(string: "https://chatgpt.com/"))
+        let debianURL = try XCTUnwrap(URL(string: "https://debian.org/"))
+        XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: doubanURL))
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: chatgptURL))
+
+        // Switching to Mainland region accelerates overseas sites while keeping Mainland sites original.
+        coordinator.setPortalManualRegionOverride(.mainland)
+        XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: chatgptURL))
+        XCTAssertFalse(coordinator.requiresProxyPreparation(tab: tab, url: doubanURL))
+
+        // Independently selected legacy Debian category stays active in both Mainland and outside-Mainland
+        // regions even while mainlandEnabled == false.
+        var withDebian = try XCTUnwrap(cache.selection)
+        withDebian.mode = .smart
+        withDebian.categories = [.debian]
+        withDebian.mainlandEnabled = false
+        try cache.setSelection(withDebian)
+        XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: debianURL))
+        coordinator.setPortalManualRegionOverride(.outsideMainland)
+        XCTAssertTrue(coordinator.requiresProxyPreparation(tab: tab, url: debianURL))
+
+        // Clock rollback on cache must hold projected overseas default routes instead of proxying blindly,
+        // while leaving unrelated ordinary sites navigable.
+        coordinator.setPortalManualRegionOverride(.mainland)
+        var withoutDebian = try XCTUnwrap(cache.selection)
+        withoutDebian.categories = []
+        try cache.setSelection(withoutDebian)
+        clock.now = AccessGeoSiteTestVector.now.addingTimeInterval(-3600)
+        XCTAssertEqual(cache.runtimeStatus, .clockRollback)
+        XCTAssertTrue(coordinator.isMainFrameRouteIndeterminate(tab: tab, url: chatgptURL))
+        XCTAssertFalse(coordinator.canSendMainFrame(tab: tab, url: chatgptURL))
+        XCTAssertFalse(coordinator.isMainFrameRouteIndeterminate(tab: tab, url: ordinaryURL))
+        XCTAssertTrue(coordinator.canSendMainFrame(tab: tab, url: ordinaryURL))
     }
 
     func testDevAlphaCategoriesAndCustomImportPrecedenceWhileBetaIgnoresBoth() async throws {
@@ -762,5 +966,199 @@ final class AccessLinkPortalIntegrationTests: XCTestCase {
         let recoveryHost = try AccessSiteHost("recovery.example.com")
         coordinator.setProxyEnabled(true, host: recoveryHost, scopeID: tab.browsingScopeID, isPrivate: false)
         XCTAssertTrue(coordinator.canSendMainFrame(tab: tab, url: try XCTUnwrap(URL(string: "https://recovery.example.com/"))))
+    }
+
+    func testLivePortalWireContractInteractiveCookieSignInSoftSubscriptionAndCsrfLogout() async throws {
+        let server = try LiveProtocolPortalServer()
+        defer { server.stop() }
+
+        let client = try AccessLinkPortalClient(
+            origin: "http://127.0.0.1:\(server.port)",
+            allowSimulatorLoopback: true
+        )
+        let keychain = AccessLinkPortalKeychain(service: "test.live.portal." + UUID().uuidString)
+        addTeardownBlock { try? keychain.save(nil) }
+
+        let suite = "test.live.portal.defaults." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let session = AccessLinkPortalSession(
+            channel: .beta,
+            client: client,
+            keychain: keychain,
+            defaults: defaults
+        )
+
+        let signedIn = await session.completeInteractiveSignIn(
+            cookieName: "aegis_dev_user",
+            cookieValue: "live_cookie_tok"
+        )
+        XCTAssertTrue(signedIn)
+        XCTAssertTrue(session.isSignedIn)
+        // Subscription returned 500, yet node catalog succeeded and permits routing per Section 5.1.
+        XCTAssertNil(session.subscriptionSummary)
+        XCTAssertTrue(session.permitsManagedConnection)
+        XCTAssertEqual(try session.selectActiveNodeParametersForDemand().address, "198.51.100.31")
+        XCTAssertEqual(session.gcsaRules?.totalEntryCount, 1)
+        XCTAssertTrue(server.sawProxyAccountHeader)
+        XCTAssertFalse(server.sawBearerOnLiveCookie)
+
+        await session.signOut(remoteLogout: true)
+        XCTAssertEqual(session.state, .signedOut)
+        XCTAssertTrue(server.verifiedCsrfLogout)
+    }
+}
+
+private final class LiveProtocolPortalServer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "test.aegis.ios.live-portal-wire")
+    private(set) var port: UInt16 = 0
+    private(set) var sawProxyAccountHeader = false
+    private(set) var sawBearerOnLiveCookie = false
+    private(set) var verifiedCsrfLogout = false
+
+    private static let rulesBody = "+live-portal-rule.example.com\n"
+    private static let rulesVersion: String = {
+        let digest = SHA256.hash(data: Data(rulesBody.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "v1-\(digest)"
+    }()
+
+    init() throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: params)
+        self.listener = listener
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { ready.signal() }
+        }
+        listener.newConnectionHandler = { [weak self] conn in
+            self?.handle(conn)
+        }
+        listener.start(queue: queue)
+        guard ready.wait(timeout: .now() + 5) == .success, let bound = listener.port?.rawValue, bound != 0 else {
+            throw NSError(domain: "LiveProtocolPortalServer", code: 1)
+        }
+        self.port = bound
+    }
+
+    func stop() {
+        listener.cancel()
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        receiveHTTPRequest(on: conn, buffer: Data())
+    }
+
+    private func receiveHTTPRequest(on conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, _ in
+            guard let self else {
+                conn.cancel()
+                return
+            }
+            var accumulated = buffer
+            if let data {
+                accumulated.append(data)
+            }
+            let separator = Data("\r\n\r\n".utf8)
+            if let range = accumulated.range(of: separator) {
+                let headerData = accumulated[..<range.lowerBound]
+                let bodyData = accumulated[range.upperBound...]
+                let headerString = String(data: headerData, encoding: .utf8) ?? ""
+                let headerLines = headerString.components(separatedBy: "\r\n")
+                let reqLine = (headerLines.first ?? "").split(separator: " ")
+                let method = reqLine.count > 0 ? String(reqLine[0]) : "GET"
+                let path = reqLine.count > 1 ? String(reqLine[1]) : "/"
+                var headers: [String: String] = [:]
+                for line in headerLines.dropFirst() {
+                    if let colon = line.firstIndex(of: ":") {
+                        let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                        let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                        headers[k] = v
+                    }
+                }
+                let expectedLength = headers["content-length"].flatMap(Int.init) ?? 0
+                if bodyData.count >= expectedLength || isComplete {
+                    let bodySlice = bodyData.prefix(expectedLength)
+                    let body = String(data: Data(bodySlice), encoding: .utf8) ?? ""
+                    let resp = self.respond(method: method, path: path, headers: headers, body: body)
+                    conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
+                    return
+                }
+            }
+            if isComplete {
+                conn.cancel()
+                return
+            }
+            self.receiveHTTPRequest(on: conn, buffer: accumulated)
+        }
+    }
+
+    private func respond(method: String, path: String, headers: [String: String], body: String) -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        if headers["authorization"] != nil {
+            sawBearerOnLiveCookie = true
+        }
+        guard headers["cookie"] == "aegis_dev_user=live_cookie_tok" else {
+            return makeHTTP(status: 401, contentType: "application/json", extraHeaders: [], body: #"{"error":"unauthorized"}"#)
+        }
+        if method == "GET" && path == "/api/v1/auth/session" {
+            return makeHTTP(
+                status: 200,
+                contentType: "application/json",
+                extraHeaders: [],
+                body: #"{"data":{"principal":{"kind":"user","id":"acct_live","email":"live@gcsa.test","display_name":"Live User"},"csrf_token":"csrf_live_999"}}"#
+            )
+        }
+        if method == "GET" && path == "/api/v1/me/browser-proxies" {
+            if headers["x-aegis-browser-account"] == "acct_live" {
+                sawProxyAccountHeader = true
+            }
+            let bodyJSON = """
+            {"data":[{"id":"live1","name":"US01 · VLESS + REALITY + Vision","host":"198.51.100.31","port":443,"server_name":"reality.example.com","public_key":"\(LoopbackPortalServer.pubKey1)","short_id":"","uuid":"\(LoopbackPortalServer.uuid1)"}]}
+            """
+            return makeHTTP(
+                status: 200,
+                contentType: "application/json",
+                extraHeaders: ["X-Aegis-Rules-Version: \(Self.rulesVersion)"],
+                body: bodyJSON
+            )
+        }
+        if method == "GET" && path == "/api/v1/me/subscription" {
+            return makeHTTP(status: 500, contentType: "application/json", extraHeaders: [], body: #"{"error":"unavailable"}"#)
+        }
+        if method == "GET" && path == "/api/v1/me/browser-rules" {
+            return makeHTTP(
+                status: 200,
+                contentType: "text/plain; charset=utf-8",
+                extraHeaders: ["X-Aegis-Rules-Version: \(Self.rulesVersion)"],
+                body: Self.rulesBody
+            )
+        }
+        if method == "POST" && path == "/api/v1/auth/logout" {
+            if headers["x-csrf-token"] == "csrf_live_999",
+               headers["x-aegis-browser-account"] == "acct_live",
+               headers["origin"] == "http://127.0.0.1:\(port)",
+               body == "{}" {
+                verifiedCsrfLogout = true
+            }
+            return makeHTTP(status: 200, contentType: "application/json", extraHeaders: [], body: #"{"data":{"logged_out":true}}"#)
+        }
+        return makeHTTP(status: 404, contentType: "application/json", extraHeaders: [], body: #"{"error":"not_found"}"#)
+    }
+
+    private func makeHTTP(status: Int, contentType: String, extraHeaders: [String], body: String) -> Data {
+        let payload = Data(body.utf8)
+        let headerBlock = ([
+            "HTTP/1.1 \(status) OK",
+            "Content-Type: \(contentType)",
+            "Content-Length: \(payload.count)",
+            "Connection: close",
+        ] + extraHeaders).joined(separator: "\r\n") + "\r\n\r\n"
+        return Data(headerBlock.utf8) + payload
     }
 }

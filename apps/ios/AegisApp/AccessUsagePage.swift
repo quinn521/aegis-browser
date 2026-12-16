@@ -34,7 +34,8 @@ struct AccessUsagePage: View {
                     Label("私密会话不显示普通账户的额度；请在普通窗口查询。", systemImage: "lock")
                         .accessibilityIdentifier("access-usage-private")
                 }
-            } else if let portal = activePortal, portal.isAdmitted {
+            } else if let portal = activePortal,
+                      portal.isAdmitted || (portal.isChannelAdmitted && !account.supportsTCPRoutes && !alphaNodes.isConfigured && !subscription.isSelected) {
                 AccessLinkPortalUsageView(portal: portal)
             } else if account.supportsTCPRoutes {
                 AccessAccountUsageView(session: account)

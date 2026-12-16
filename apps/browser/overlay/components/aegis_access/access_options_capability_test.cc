@@ -85,7 +85,9 @@ int main() {
             assert(CanUseAutomaticCategoriesAndCustomRules(identity,
                                                            dev_local_allowed) ==
                    dev_alpha_extensions_expected);
-            ++checks;
+            assert(CanUseGlobalAccelerationMode(identity, dev_local_allowed) ==
+                   dev_alpha_extensions_expected);
+            checks += 2;
           }
           if (product == AccessProductChannel::kUnknown) {
             const auto expected = browser == BrowserReleaseChannel::kUnknown &&

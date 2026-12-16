@@ -1,6 +1,5 @@
 """Verify an exported iOS IPA without signing, credentials or source modification."""
 import argparse
-import ctypes
 import datetime
 import hashlib
 import importlib.util
@@ -14,9 +13,13 @@ import sys
 import tempfile
 import zipfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apple_provisioning import verified_profile
+
 APP_ID = "com.gcsa.aegis"
 TARGETS = {APP_ID: "", APP_ID + ".safari": "PlugIns/SafariWebExtension.appex", APP_ID + ".share": "PlugIns/ShareExtension.appex"}
 SHARED = Path("apps/browser/overlay/chrome/browser/resources/aegis/enhancements_shared")
+FILE_VIEWER = SHARED.parent / "file_viewer"
 
 
 def command(*args):
@@ -24,50 +27,6 @@ def command(*args):
     if result.returncode:
         raise ValueError(Path(args[0]).name + " verification failed")
     return result.stdout
-
-
-def verified_profile(raw):
-    """Verify CMS and the Apple provisioning signer, then decode the verified bytes."""
-    if sys.platform != 'darwin' or not raw or len(raw) > 5 * 1024 * 1024:
-        raise ValueError('Apple provisioning profile trust verification requires macOS and bounded CMS data')
-    core = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
-    security = ctypes.CDLL('/System/Library/Frameworks/Security.framework/Security')
-    try:
-        policy_factory = security.SecPolicyCreateiPhoneProvisioningProfileSigning
-        verify_cms = security.SecCMSVerifyCopyDataAndAttributes
-    except AttributeError:
-        raise ValueError('Required Apple provisioning verification policy is unavailable') from None
-    core.CFDataCreate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long]
-    core.CFDataCreate.restype = ctypes.c_void_p
-    core.CFDataGetLength.argtypes = [ctypes.c_void_p]
-    core.CFDataGetLength.restype = ctypes.c_long
-    core.CFDataGetBytePtr.argtypes = [ctypes.c_void_p]
-    core.CFDataGetBytePtr.restype = ctypes.c_void_p
-    core.CFRelease.argtypes = [ctypes.c_void_p]
-    core.CFRelease.restype = None
-    policy_factory.argtypes = []
-    policy_factory.restype = ctypes.c_void_p
-    verify_cms.argtypes = [ctypes.c_void_p] * 6
-    verify_cms.restype = ctypes.c_int
-    data, policy, content = None, None, ctypes.c_void_p()
-    try:
-        data = core.CFDataCreate(None, ctypes.create_string_buffer(raw), len(raw))
-        policy = policy_factory()
-        if not data or not policy:
-            raise ValueError('Apple provisioning verification policy could not be created')
-        # A NULL policy only decodes; a non-NULL trust output defers trust evaluation.
-        # Keep the explicit Apple profile policy and NULL trust output to verify both.
-        status = verify_cms(data, None, policy, None, ctypes.byref(content), None)
-        if status or not content:
-            raise ValueError('Apple provisioning CMS signature or signer trust failed')
-        length, pointer = core.CFDataGetLength(content), core.CFDataGetBytePtr(content)
-        if not pointer or not 0 < length <= 5 * 1024 * 1024:
-            raise ValueError('Invalid verified provisioning content')
-        return plistlib.loads(ctypes.string_at(pointer, length))
-    finally:
-        for reference in [content, policy, data]:
-            if reference:
-                core.CFRelease(reference)
 
 
 def verify_distribution_signer(bundle, team):
@@ -179,11 +138,14 @@ def verify(ipa, version, build, profile, team, certificate_sha1, profiles, sourc
                 raise ValueError("Native TestFlight audience marker differs from the requested build")
             source_root = Path(source_root).resolve()
             declaration = verify_encryption_declaration(plistlib.loads((source_root/'apps/ios/AegisApp/Info.plist').read_bytes()), info)
-            tracked = command("git", "-C", str(source_root), "ls-files", "-z", str(SHARED)).decode().split("\0")
+            tracked = command("git", "-C", str(source_root), "ls-files", "-z", str(SHARED), str(FILE_VIEWER)).decode().split("\0")
             shared_count = 0
             for relative in filter(None, tracked):
                 source = source_root / relative
-                exported = app / "Frameworks/BrowserKit.framework/enhancements_shared" / Path(relative).relative_to(SHARED)
+                if Path(relative).is_relative_to(FILE_VIEWER):
+                    exported = app / "file_viewer" / Path(relative).relative_to(FILE_VIEWER)
+                else:
+                    exported = app / "Frameworks/BrowserKit.framework/enhancements_shared" / Path(relative).relative_to(SHARED)
                 if not exported.is_file() or hashlib.sha256(source.read_bytes()).digest() != hashlib.sha256(exported.read_bytes()).digest():
                     raise ValueError("Shared resource missing or differs: " + relative)
                 shared_count += 1

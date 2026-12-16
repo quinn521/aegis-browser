@@ -375,6 +375,7 @@ function buildDriverEvidence(platform = 'desktop') {
       'ci-pins/android.json',
       'scripts/android-build-profile.sh',
       'scripts/build-android.sh',
+      'scripts/build-android-access-core.sh',
       'scripts/ci/android_apk.py',
       'scripts/ci/android_build_snapshot.py',
       'scripts/ci/android_cipd.py',
@@ -1426,7 +1427,7 @@ BADGING
           canonical(doc.source.androidPackage) === canonical(pin),
         'Android identity used desktop inputs');
         const androidDrivers = ['ci-pins/android.json', 'scripts/android-build-profile.sh', 'scripts/build-android.sh',
-          'scripts/ci/android_apk.py', 'scripts/ci/android_build_snapshot.py', 'scripts/ci/android_cipd.py',
+          'scripts/build-android-access-core.sh', 'scripts/ci/android_apk.py', 'scripts/ci/android_build_snapshot.py', 'scripts/ci/android_cipd.py',
           'scripts/package-android.sh'];
         const desktopDrivers = buildDriverEvidence();
         const expectedDrivers = desktopDrivers.flatMap(({name}) =>

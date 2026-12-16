@@ -52,14 +52,22 @@ final class ShareViewController: UIViewController {
     private func receiveURL() {
         let items = extensionContext?.inputItems.compactMap { $0 as? NSExtensionItem } ?? []
         let providers = items.flatMap { $0.attachments ?? [] }
-        let markdownType = "net.daringfireball.markdown"
-        if let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(markdownType) || $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) {
-            let type = provider.hasItemConformingToTypeIdentifier(markdownType) ? markdownType : UTType.fileURL.identifier
+        guard let (provider, representation) = FilePreviewItem.selectShare(from: providers) else {
+            finish(error: ShareInboxError.invalidEnvelope)
+            return
+        }
+        switch representation {
+        case .file(let type):
             provider.loadItem(forTypeIdentifier: type, options: nil) { [weak self] item, failure in
                 let result: Result<(String, Data), Error>
                 do {
                     if let failure { throw failure }
-                    guard let url = item as? URL, url.isFileURL, ["md", "markdown"].contains(url.pathExtension.lowercased()) else { throw ShareInboxError.invalidEnvelope }
+                    guard let url = item as? URL, url.isFileURL else { throw ShareInboxError.invalidEnvelope }
+                    guard ["md", "markdown"].contains(url.pathExtension.lowercased()) else {
+                        guard let self else { return }
+                        self.stageFile(url, name: url.lastPathComponent)
+                        return
+                    }
                     let access = url.startAccessingSecurityScopedResource()
                     defer { if access { url.stopAccessingSecurityScopedResource() } }
                     let metadata = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
@@ -92,19 +100,29 @@ final class ShareViewController: UIViewController {
                     } catch { self.finish(error: error) }
                 }
             }
-            return
+        case .document(let type):
+            let suggested = provider.suggestedName
+            provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { [weak self] url, error in
+                guard let self else { return }
+                guard error == nil, let url, url.isFileURL else {
+                    let message = error?.localizedDescription ?? FilePreviewItem.Failure.failed.localizedDescription
+                    Task { @MainActor in self.finish(error: NSError(domain: "AegisShare", code: 1, userInfo: [NSLocalizedDescriptionKey: message])) }
+                    return
+                }
+                let candidate = (suggested?.isEmpty == false ? suggested : nil) ?? url.lastPathComponent
+                guard let name = FilePreviewItem.documentName(candidate, for: type) else {
+                    Task { @MainActor in self.finish(error: ShareInboxError.invalidEnvelope) }
+                    return
+                }
+                self.stageFile(url, name: name)
+            }
+        case .link(let type):
+            loadLink(from: provider, type: type)
         }
-        guard let provider = providers.first(where: {
-            $0.hasItemConformingToTypeIdentifier(UTType.url.identifier)
-                || $0.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
-        }) else {
-            finish(error: ShareInboxError.invalidEnvelope)
-            return
-        }
-        let type = provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
-            ? UTType.url.identifier
-            : UTType.plainText.identifier
-        provider.loadItem(forTypeIdentifier: type, options: nil) { [weak self] (item: NSSecureCoding?, error: Error?) in
+    }
+
+    private func loadLink(from provider: NSItemProvider, type: UTType) {
+        provider.loadItem(forTypeIdentifier: type.identifier, options: nil) { [weak self] (item: NSSecureCoding?, error: Error?) in
             let value: String?
             if let url = item as? URL {
                 value = url.absoluteString
@@ -119,6 +137,22 @@ final class ShareViewController: UIViewController {
             Task { @MainActor [weak self, value, errorMessage] in
                 await self?.handleLoadedValue(value, errorMessage: errorMessage)
             }
+        }
+    }
+
+    nonisolated private func stageFile(_ url: URL, name: String) {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        do {
+            try FilePreviewInbox().store(url, name: name)
+            Task { @MainActor in
+                status = .resource("文档已交给 Aegis，请在 60 秒内打开 App。")
+                refreshLanguage()
+                activity.stopAnimating()
+                extensionContext?.completeRequest(returningItems: nil)
+            }
+        } catch {
+            Task { @MainActor in finish(error: error) }
         }
     }
 

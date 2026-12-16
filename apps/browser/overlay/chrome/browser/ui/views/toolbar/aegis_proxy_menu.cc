@@ -12,6 +12,7 @@
 #include "base/time/time.h"
 #include "cc/paint/paint_flags.h"
 #include "chrome/app/vector_icons/vector_icons.h"
+#include "chrome/browser/ui/views/toolbar/aegis_shield_layout.h"
 #include "components/vector_icons/vector_icons.h"
 #include "ui/accessibility/ax_enums.mojom.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
@@ -34,6 +35,7 @@
 #include "ui/views/layout/box_layout.h"
 #include "ui/views/layout/proposed_layout.h"
 #include "ui/views/style/typography.h"
+#include "ui/views/view_class_properties.h"
 #include "ui/views/view_utils.h"
 
 namespace aegis::link {
@@ -46,6 +48,7 @@ std::string Read(const base::DictValue& state, std::string_view key) {
 constexpr int kHeadingGap = 8;
 constexpr int kIconButtonSize = 28;
 constexpr int kNodeIndicatorSize = 14;
+constexpr int kNodeIndicatorSpacing = 4;
 constexpr int kNodeHeight = 32;
 constexpr int kNodeSpacing = 4;
 constexpr int kVisibleNodes = 5;
@@ -163,33 +166,30 @@ class NodeButton : public views::MdTextButton {
              const base::Value* value,
              bool testing,
              CopyText copy)
-      : views::MdTextButton(std::move(select), name),
+      : views::MdTextButton(std::move(select), name, views::style::CONTEXT_BUTTON_MD,
+                            /*use_text_color_for_icon=*/false),
         selected_(selected),
         switching_hint_(selected && connecting
                             ? copy(u"切换中", u"Switching", u"切換中")
                             : std::u16string()),
         copy_(copy) {
-    SetStyle(selected ? ui::ButtonStyle::kTonal : ui::ButtonStyle::kDefault);
+    // 所有节点使用同一种圆角行；当前节点保留强调底色，其他行使用淡底色。
+    SetStyle(ui::ButtonStyle::kTonal);
     label()->SetTextStyle(views::style::STYLE_BODY_3_MEDIUM);
-    GetViewAccessibility().SetCheckedState(selected ? ax::mojom::CheckedState::kTrue
-                                                  : ax::mojom::CheckedState::kFalse);
-    // 共用原生按钮的前置图标槽。换节点时只有新目标用光圈替代勾号，文字不移位。
-    if (selected) {
-      SetImageLabelSpacing(4);
-      if (switching_hint_.empty()) {
-        SetImageModel(views::Button::STATE_NORMAL,
-                      ui::ImageModel::FromVectorIcon(vector_icons::kCheckCircleFilledIcon,
-                                                     ui::kColorSysPrimary, kNodeIndicatorSize));
-      } else {
-        auto* slot = image_container_view();
-        slot->SetPreferredSize(gfx::Size(kNodeIndicatorSize, kNodeIndicatorSize));
-        slot->SetUseDefaultFillLayout(true);
-        slot->AddChildView(std::make_unique<ProxyActivityIndicator>(
-            ProxyActivityIndicator::Kind::kSwitching));
-      }
-    } else {
+    UpdateAccessibleCheckedState();
+    SetImageLabelSpacing(kNodeIndicatorSpacing);
+    if (!selected) {
       SetBgColorIdOverride(ui::kColorSysSurface2);
       SetEnabledTextColors(ui::kColorLabelForeground);
+    } else if (switching_hint_.empty()) {
+      SetImageModel(views::Button::STATE_NORMAL, ui::ImageModel::FromVectorIcon(
+          vector_icons::kCheckCircleFilledIcon, ui::kColorSysPrimary, kNodeIndicatorSize));
+    } else {
+      auto* slot = image_container_view();
+      slot->SetPreferredSize(gfx::Size(kNodeIndicatorSize, kNodeIndicatorSize));
+      slot->SetUseDefaultFillLayout(true);
+      slot->AddChildView(std::make_unique<ProxyActivityIndicator>(
+          ProxyActivityIndicator::Kind::kSwitching));
     }
     SetCornerRadius(8);
     // 列表边缘与滚动视口重合，键盘焦点圈内收以免被裁掉。
@@ -250,12 +250,20 @@ class NodeButton : public views::MdTextButton {
       GetViewAccessibility().RemoveDescription();
     else
       GetViewAccessibility().SetDescription(description);
-    SetCustomPadding(gfx::Insets::TLBR(6, selected_ ? 12 : 30, 6,
-                                       latency_ ? kResultWidth + 20 : 12));
+    // 未选中行留出勾号及间距的位置，切换节点时两行的名称都不会平移。
+    const int leading = 12 + (selected_ ? 0 : kNodeIndicatorSize + kNodeIndicatorSpacing);
+    SetCustomPadding(gfx::Insets::TLBR(6, leading, 6, latency_ ? kResultWidth + 20 : 12));
     InvalidateLayout();
   }
 
  private:
+  // Views 会在悬停、按下和松开时刷新读屏状态；选中标记始终跟随当前节点。
+  void UpdateAccessibleCheckedState() override {
+    GetViewAccessibility().SetCheckedState(
+        selected_ ? ax::mojom::CheckedState::kTrue
+                  : ax::mojom::CheckedState::kFalse);
+  }
+
   views::ProposedLayout CalculateProposedLayout(
       const views::SizeBounds& bounds) const override {
     auto layout = views::MdTextButton::CalculateProposedLayout(bounds);
@@ -296,6 +304,42 @@ views::Label* Heading(views::View* row, std::u16string text,
   label->SetTextStyle(views::style::STYLE_BODY_2_BOLD);
   label->SetEnabledColor(ui::kColorLabelForeground);
   return label;
+}
+
+// 访客只看到当前连接及一个登录操作。说明列可随窗口宽度换行，按钮保留自然宽度。
+void AppendSignedOutProxyRow(views::View* panel,
+                             CopyText copy,
+                             base::RepeatingClosure sign_in) {
+  auto* row = Row(panel);
+  auto* layout = static_cast<views::BoxLayout*>(row->GetLayoutManager());
+  layout->set_cross_axis_alignment(views::BoxLayout::CrossAxisAlignment::kCenter);
+  layout->set_between_child_spacing(12);
+  layout->set_inside_border_insets(gfx::Insets::VH(4, 0));
+
+  auto* globe = row->AddChildView(std::make_unique<views::ImageView>(
+      ui::ImageModel::FromVectorIcon(vector_icons::kGlobeIcon,
+                                     ui::kColorIconSecondary, 20)));
+  globe->SetPreferredSize(gfx::Size(36, 36));
+  globe->SetBackground(views::CreateRoundedRectBackground(ui::kColorSysSurface2, 18));
+  globe->GetViewAccessibility().SetIsIgnored(true);
+
+  auto* details = row->AddChildView(std::make_unique<views::View>());
+  details->SetLayoutManager(std::make_unique<views::BoxLayout>(
+      views::BoxLayout::Orientation::kVertical, gfx::Insets(), 2));
+  Flex(row, details);
+  auto* status = Caption(details, copy(u"当前直连", u"Direct connection", u"目前直連"));
+  status->SetTextStyle(views::style::STYLE_BODY_2_BOLD);
+  status->SetEnabledColor(ui::kColorLabelForeground);
+  auto* hint = Caption(details, copy(u"登录后可选择订阅节点", u"Sign in to choose proxy nodes",
+                                    u"登入後可選擇訂閱節點"));
+  hint->SetTextStyle(views::style::STYLE_BODY_4);
+  hint->SetMultiLine(true);
+
+  auto* login = Action(row, copy(u"登录 Aegis Link", u"Sign in to Aegis Link",
+                                u"登入 Aegis Link"), std::move(sign_in));
+  login->SetStyle(ui::ButtonStyle::kProminent);
+  login->SetCornerRadius(16);
+  login->SetCustomPadding(gfx::Insets::VH(7, 12));
 }
 
 }  // namespace
@@ -342,8 +386,13 @@ void AppendProxyMenu(
     base::RepeatingCallback<void(std::string)> measure,
     CopyText copy,
     base::RepeatingCallback<void(std::string, std::string)> select,
-    base::RepeatingClosure settings) {
+    base::RepeatingClosure settings,
+    base::RepeatingClosure sign_in) {
   const auto owner = Read(state, "account");
+  if (owner.empty()) {
+    AppendSignedOutProxyRow(panel, copy, std::move(sign_in));
+    return;
+  }
   const auto mode = Read(state, "mode");
   const auto node = Read(state, "node");
   const auto status = Read(state, "status");
@@ -392,9 +441,7 @@ void AppendProxyMenu(
       option(copy(u"全局", u"Global", u"全域"), "global");
   } else {
     auto hint =
-        owner.empty()
-            ? copy(u"登录后可用代理", u"Sign in for proxy", u"登入後可用代理")
-        : state.FindBool("loading").value_or(false)
+        state.FindBool("loading").value_or(false)
             ? copy(u"正在读取订阅…", u"Loading nodes…", u"正在讀取訂閱…")
         : state.FindBool("failed").value_or(false)
             ? copy(u"订阅核验失败", u"Subscription check failed",
@@ -412,6 +459,11 @@ void AppendProxyMenu(
   const bool failed = status == "error";
   auto* bar = available || failed ? Row(panel) : nullptr;
   if (available) {
+    // 模式和节点共用代理面板；补足已有的控件间距，使节点段与下方各段等距。
+    bar->SetProperty(views::kMarginsKey,
+                     gfx::Insets::TLBR(shield::kSectionSpacing -
+                                           shield::kControlSpacing,
+                                       0, 0, 0));
     const auto nodes_title = mode == "direct"
                                  ? copy(u"预选节点", u"Preset nodes", u"預選節點")
                                  : copy(u"代理节点", u"Proxy nodes", u"代理節點");
@@ -446,7 +498,8 @@ void AppendProxyMenu(
       scroll->SetHorizontalScrollBarMode(
           views::ScrollView::ScrollBarMode::kDisabled);
       scroll->SetVerticalScrollBar(std::make_unique<views::OverlayScrollBar>(
-          views::ScrollBar::Orientation::kVertical));
+          views::ScrollBar::Orientation::kVertical,
+          views::OverlayScrollBar::RevealOn::kScroll));
       scroll->ClipHeightTo(0, kVisibleNodes * kNodeHeight +
                                   (kVisibleNodes - 1) * kNodeSpacing);
       list = scroll->SetContents(std::make_unique<views::View>());

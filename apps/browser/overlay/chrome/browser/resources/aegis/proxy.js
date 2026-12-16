@@ -2,13 +2,15 @@
 import { sendWithPromise } from "chrome://resources/js/cr.js";
 import { initializeAccountQuotaCard } from "./account_proxy.js";
 
-export function initializeProxy(root, signal) {
+// 原生设置决定何时展示登录入口，Android 卡片可自行展示。
+export function initializeProxy(root, signal, setSigninRequired) {
   const lang = document.documentElement.lang || navigator.language || "zh-CN";
-  initializeAccountQuotaCard(
+  return initializeAccountQuotaCard(
     root,
     signal,
     (action, input = {}) => sendWithPromise("aegisLinkAccount", action, input),
     lang,
+    setSigninRequired,
   );
 }
 

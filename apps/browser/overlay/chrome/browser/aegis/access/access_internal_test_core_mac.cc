@@ -66,8 +66,9 @@ bool ReadRegularNoFollow(const base::FilePath& path,
   out.resize(expected_size);
   size_t offset = 0;
   while (offset < expected_size) {
-    const ssize_t read_bytes = HANDLE_EINTR(
-        read(fd.get(), out.data() + offset, expected_size - offset));
+    base::span<uint8_t> remaining = base::span(out).subspan(offset);
+    const ssize_t read_bytes =
+        HANDLE_EINTR(read(fd.get(), remaining.data(), remaining.size()));
     if (read_bytes <= 0)
       return false;
     offset += static_cast<size_t>(read_bytes);
